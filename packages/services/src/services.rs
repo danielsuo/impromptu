@@ -203,8 +203,21 @@ impl std::fmt::Debug for AgentServicesInitOpts {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AgentServicesInitOpts")
             .field("cfg_path", &self.cfg_path)
-            .field("store_override", &self.store_override)
-            .field("store_overrides", &self.store_overrides)
+            .field(
+                "store_override",
+                &self
+                    .store_override
+                    .as_deref()
+                    .map(impromptu_core::state::redact_store_path),
+            )
+            .field(
+                "store_overrides",
+                &self
+                    .store_overrides
+                    .iter()
+                    .map(|s| impromptu_core::state::redact_uri_passwords_in_text(s))
+                    .collect::<Vec<_>>(),
+            )
             .field("bashrc_path", &self.bashrc_path)
             .field("open_store", &self.open_store)
             .field("open_default_store", &self.open_default_store)

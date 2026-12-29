@@ -66,7 +66,7 @@
   <key>NSLocalNetworkUsageDescription</key>
   <string>Impromptu connects to self-hosted Impromptu servers that you add on your local network.</string>
   <key>NSMicrophoneUsageDescription</key>
-  <string>Impromptu uses the microphone only when you start voice input or record a video attachment on a paired server.</string>
+  <string>Impromptu uses the microphone only when you start an audio recording, voice input, or record a video attachment.</string>
   <key>NSSupportsLiveActivities</key>
   <true/>
   <key>UIApplicationSceneManifest</key>
@@ -86,6 +86,33 @@
       </array>
     </dict>
   </dict>
+  <key>UIApplicationShortcutItems</key>
+  <array>
+    <dict>
+      <key>UIApplicationShortcutItemIconSymbolName</key>
+      <string>mic.fill</string>
+      <key>UIApplicationShortcutItemTitle</key>
+      <string>Start Recording</string>
+      <key>UIApplicationShortcutItemType</key>
+      <string>$(IMP_BUNDLE_IDENTIFIER).shortcut.record</string>
+    </dict>
+    <dict>
+      <key>UIApplicationShortcutItemIconSymbolName</key>
+      <string>square.and.pencil</string>
+      <key>UIApplicationShortcutItemTitle</key>
+      <string>Quick Capture</string>
+      <key>UIApplicationShortcutItemType</key>
+      <string>$(IMP_BUNDLE_IDENTIFIER).shortcut.capture</string>
+    </dict>
+    <dict>
+      <key>UIApplicationShortcutItemIconSymbolName</key>
+      <string>magnifyingglass</string>
+      <key>UIApplicationShortcutItemTitle</key>
+      <string>Search</string>
+      <key>UIApplicationShortcutItemType</key>
+      <string>$(IMP_BUNDLE_IDENTIFIER).shortcut.search</string>
+    </dict>
+  </array>
   <key>UIBackgroundModes</key>
   <array>
     <string>remote-notification</string>

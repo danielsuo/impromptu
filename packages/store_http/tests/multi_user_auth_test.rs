@@ -13,15 +13,19 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
+use impromptu_store::backend::store_members_is_populated;
 use impromptu_store::orm::{ColSpec, ColType, SqlVal, TableSpec};
 use impromptu_store::{
-    epoch_now_ms, CommitOp, MemoryBackend, Store, StoreBackend, StoreRead, StoreServerAuth,
+    epoch_now_ms, CommitAuthResolver, CommitCallerAuth, CommitOp, CommitPrivilege,
+    CommitProvenance, MemoryBackend, Node, ReadAuthContext, ReadAuthorizer, Store, StoreBackend,
+    StoreFileAction, StoreFileResult, StoreRead, StoreReadFn, StoreServerAuth, POLICY_RBAC,
 };
 use impromptu_store_http::{
-    AuthConfig, AuthScope, DeviceAuthStore, DeviceScope, DigestTokenAuthBackend, OidcAuthConfig,
-    Principal, ProxyAuthConfig, ReadProjectionOpts, ReadRequest, StoreHttpConfig, StoreHttpServer,
-    TailscaleIdentityConfig, TailscaleServeUnixListener, TokenGrant,
-    DEFAULT_MOBILE_OIDC_REDIRECT_URI, PRINCIPAL_HEADER,
+    parse_weak_etag, AuthConfig, AuthScope, DeviceAuthStore, DeviceScope, DigestTokenAuthBackend,
+    LeaseAcquireRequest, OidcAuthConfig, Principal, ProxyAuthConfig, ReadProjectionOpts,
+    ReadRequest, ScopeTokenResponse, StoreHttpConfig, StoreHttpServer, TailscaleIdentityConfig,
+    TailscaleServeUnixListener, TokenGrant, DEFAULT_MOBILE_OIDC_REDIRECT_URI, PRINCIPAL_HEADER,
+    SCOPE_TOKEN_HEADER,
 };
 use p256::ecdsa::signature::Signer as _;
 use p256::ecdsa::{Signature, SigningKey};
@@ -1131,15 +1135,8 @@ async fn send_raw_unix_http(sock: &std::path::Path, req_str: &str) -> (u16, Stri
     (status, body)
 }
 
-#[tokio::test]
-async fn tailscale_unix_socket_peercred_and_whois_identity_auth() {
-    let dir = tempfile::tempdir().unwrap();
-    let uid = std::fs::metadata(dir.path()).unwrap().uid();
-    let tailscaled_sock = dir.path().join("tailscaled.sock");
-    let serve_sock = dir.path().join("serve.sock");
-
-    // Mock tailscaled LocalAPI Unix socket.
-    let ts_listener = UnixListener::bind(&tailscaled_sock).unwrap();
+fn spawn_mock_tailscaled(tailscaled_sock: &std::path::Path) {
+    let ts_listener = UnixListener::bind(tailscaled_sock).unwrap();
     tokio::spawn(async move {
         while let Ok((mut s, _)) = ts_listener.accept().await {
             tokio::spawn(async move {
@@ -1165,6 +1162,17 @@ async fn tailscale_unix_socket_peercred_and_whois_identity_auth() {
             });
         }
     });
+}
+
+#[tokio::test]
+async fn tailscale_unix_socket_peercred_and_whois_identity_auth() {
+    let dir = tempfile::tempdir().unwrap();
+    let uid = std::fs::metadata(dir.path()).unwrap().uid();
+    let tailscaled_sock = dir.path().join("tailscaled.sock");
+    let serve_sock = dir.path().join("serve.sock");
+
+    // Mock tailscaled LocalAPI Unix socket.
+    spawn_mock_tailscaled(&tailscaled_sock);
 
     let backend = MemoryBackend::new();
     ensure_and_upsert_member(&backend, "human:alice", "member", "active");
@@ -1261,9 +1269,13 @@ enum NodeFault {
     Tombstone(impromptu_store::Node),
 }
 
+type CommitHook = Box<dyn FnOnce(&MemoryBackend) + Send>;
+
 struct NodeFaultBackend {
     inner: MemoryBackend,
     faults: Mutex<HashMap<String, NodeFault>>,
+    file_actions: Mutex<Vec<(String, &'static str)>>,
+    on_commit_put_node: Mutex<HashMap<String, CommitHook>>,
 }
 
 impl NodeFaultBackend {
@@ -1271,6 +1283,8 @@ impl NodeFaultBackend {
         Arc::new(Self {
             inner: MemoryBackend::new(),
             faults: Mutex::new(HashMap::new()),
+            file_actions: Mutex::new(Vec::new()),
+            on_commit_put_node: Mutex::new(HashMap::new()),
         })
     }
 
@@ -1280,6 +1294,32 @@ impl NodeFaultBackend {
 
     fn clear_faults(&self) {
         self.faults.lock().unwrap().clear();
+    }
+
+    fn clear_file_actions(&self) {
+        self.file_actions.lock().unwrap().clear();
+    }
+
+    fn file_actions(&self) -> Vec<(String, &'static str)> {
+        self.file_actions.lock().unwrap().clone()
+    }
+
+    fn on_next_put_node(&self, id: &str, hook: impl FnOnce(&MemoryBackend) + Send + 'static) {
+        self.on_commit_put_node
+            .lock()
+            .unwrap()
+            .insert(id.to_string(), Box::new(hook));
+    }
+
+    fn run_commit_hooks(&self, ops: &[CommitOp]) {
+        for op in ops {
+            if let CommitOp::PutNode { id: Some(id), .. } = op {
+                let hook = self.on_commit_put_node.lock().unwrap().remove(id);
+                if let Some(f) = hook {
+                    f(&self.inner);
+                }
+            }
+        }
     }
 }
 
@@ -1297,6 +1337,7 @@ impl StoreBackend for NodeFaultBackend {
         preconditions: &[impromptu_store::Precondition],
         ops: &[CommitOp],
     ) -> Result<impromptu_store::CommitResult, impromptu_store::CommitError> {
+        self.run_commit_hooks(ops);
         self.inner.commit(preconditions, ops)
     }
 
@@ -1307,6 +1348,7 @@ impl StoreBackend for NodeFaultBackend {
         ops: &[CommitOp],
         meta: &impromptu_store::CommitMeta,
     ) -> Result<impromptu_store::CommitResult, impromptu_store::CommitError> {
+        self.run_commit_hooks(ops);
         self.inner.commit_with_meta(caller, preconditions, ops, meta)
     }
 
@@ -1331,6 +1373,20 @@ impl StoreBackend for NodeFaultBackend {
         req: StoreRead,
     ) -> Result<Option<impromptu_store::StoreReadResult>, String> {
         self.inner.try_read_table_spec(spec, req)
+    }
+
+    fn file_action(&self, path: &str, action: StoreFileAction) -> Result<StoreFileResult, String> {
+        let kind = match &action {
+            StoreFileAction::Read => "read",
+            StoreFileAction::Exists => "exists",
+            StoreFileAction::Write { .. } => "write",
+            StoreFileAction::Delete => "delete",
+        };
+        self.file_actions
+            .lock()
+            .unwrap()
+            .push((path.to_string(), kind));
+        self.inner.file_action(path, action)
     }
 
     fn subscribe(&self, handles: &[impromptu_store::Handle]) -> impromptu_store::StoreSubscription {
@@ -1824,4 +1880,1869 @@ async fn oidc_fallback_bearer_keeps_clamped_response_and_tracks_live_promotion_a
     assert_eq!(revoked.status(), StatusCode::FORBIDDEN);
 
     handle.shutdown().await.unwrap();
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    hex::encode(Sha256::digest(data))
+}
+
+fn seed_blob_file(backend: &MemoryBackend, data: &[u8]) -> String {
+    let digest = sha256_hex(data);
+    backend
+        .file_action(
+            &format!("blobs/{digest}"),
+            StoreFileAction::Write {
+                data: data.to_vec(),
+                overwrite: false,
+            },
+        )
+        .expect("seed blob file");
+    digest
+}
+
+fn seed_blob_node(
+    backend: &MemoryBackend,
+    data: &[u8],
+    mime: &str,
+    tags: &[&str],
+    write_file: bool,
+) -> String {
+    let digest = if write_file {
+        seed_blob_file(backend, data)
+    } else {
+        sha256_hex(data)
+    };
+    put_node(
+        backend,
+        &format!("blob:{digest}"),
+        tags,
+        json!({
+            "id": digest,
+            "path": format!("blobs/{digest}"),
+            "mime_type": mime,
+            "filename": digest,
+            "size_bytes": data.len(),
+            "created_ms": 1_700_000_000_000_i64,
+        }),
+    );
+    digest
+}
+
+fn blob_file_exists(backend: &MemoryBackend, digest: &str) -> bool {
+    match backend
+        .file_action(&format!("blobs/{digest}"), StoreFileAction::Exists)
+        .expect("exists check")
+    {
+        StoreFileResult::Exists { exists } => exists,
+        other => panic!("unexpected file_action result: {other:?}"),
+    }
+}
+
+async fn assert_opaque_403(resp: reqwest::Response, head_only: bool, forbidden: &[&str], ctx: &str) {
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{ctx}");
+    assert!(
+        resp.headers().get(axum::http::header::ETAG).is_none(),
+        "{ctx}: unexpected ETag header"
+    );
+    let text = resp.text().await.unwrap();
+    if head_only {
+        assert!(text.is_empty(), "{ctx}: HEAD body must be empty: {text}");
+        return;
+    }
+    for needle in forbidden {
+        assert!(!text.contains(needle), "{ctx}: leaked '{needle}' in {text}");
+    }
+    let body: Value = serde_json::from_str(&text).expect("403 json");
+    assert_eq!(
+        body,
+        json!({
+            "ok": false,
+            "code": "E_PERMISSION_DENIED",
+            "error": "permission denied",
+        }),
+        "{ctx}"
+    );
+}
+
+fn make_bearer_auth(
+    instance_id: &str,
+    grants: &[(&str, &str, AuthScope)],
+) -> Arc<DigestTokenAuthBackend> {
+    let auth = Arc::new(DigestTokenAuthBackend::new(instance_id));
+    for &(tok, principal, scope) in grants {
+        auth.insert(
+            tok,
+            TokenGrant::bearer(Principal::parse(principal).unwrap(), scope),
+        )
+        .unwrap();
+    }
+    auth
+}
+
+async fn spawn_blob_server(
+    store: Store,
+    server_auth: StoreServerAuth,
+    auth: Arc<DigestTokenAuthBackend>,
+) -> impromptu_store_http::StoreHttpHandle {
+    let srv = StoreHttpServer::from_store(store)
+        .server_auth(server_auth)
+        .auth_backend(auth)
+        .build()
+        .unwrap();
+    srv.spawn(TcpListener::bind("127.0.0.1:0").await.unwrap())
+        .unwrap()
+}
+
+fn static_mu_resolver(
+    provenance: CommitProvenance,
+    privilege: CommitPrivilege,
+) -> CommitAuthResolver {
+    CommitAuthResolver::new(move |_backend, _principal| {
+        Ok(Some(CommitCallerAuth {
+            multi_user: true,
+            privilege,
+            provenance: Some(provenance),
+            initiating_principal: None,
+        }))
+    })
+}
+
+fn attach_hook_resolver(store: &Store, resolver: CommitAuthResolver) {
+    store
+        .mutate_hook_context(|ctx| {
+            ctx.extensions.insert(resolver);
+            Ok(())
+        })
+        .expect("attach hook resolver");
+}
+
+async fn assert_blob_writes_denied_without_io(
+    http: &Client,
+    base: &str,
+    fb: &NodeFaultBackend,
+    tok: &str,
+    principal: &str,
+    label: &str,
+) {
+    let new_bytes = format!("new-{label}-{tok}").into_bytes();
+    let new_sha = sha256_hex(&new_bytes);
+    let absent_bytes = format!("absent-{label}-{tok}").into_bytes();
+    let absent_sha = seed_blob_node(&fb.inner, &absent_bytes, "text/plain", &["blob_ref"], false);
+    let non_ref_bytes = format!("nonref-{label}-{tok}").into_bytes();
+    let non_ref_sha = seed_blob_node(&fb.inner, &non_ref_bytes, "text/plain", &["note"], false);
+
+    for (case, data, sha) in [
+        ("new", &new_bytes, &new_sha),
+        ("existing-absent-file", &absent_bytes, &absent_sha),
+        ("existing-non-blob-ref", &non_ref_bytes, &non_ref_sha),
+    ] {
+        for (method, url) in [
+            (reqwest::Method::POST, format!("{base}/api/v1/blobs")),
+            (reqwest::Method::PUT, format!("{base}/api/v1/blobs/{sha}")),
+        ] {
+            fb.clear_file_actions();
+            let resp = http
+                .request(method.clone(), url)
+                .bearer_auth(tok)
+                .header(axum::http::header::CONTENT_TYPE, "text/plain")
+                .body(data.clone())
+                .send()
+                .await
+                .unwrap();
+            let ctx = format!("{label} {principal} {method} {case}");
+            assert_opaque_403(resp, false, &[principal, sha.as_str(), "blobs/"], &ctx).await;
+            assert!(
+                fb.file_actions().is_empty(),
+                "{ctx}: unexpected file_action calls: {:?}",
+                fb.file_actions()
+            );
+            assert!(
+                !blob_file_exists(&fb.inner, sha),
+                "{ctx}: blob file must not exist"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn multi_user_populated_roster_blob_reads_deny_restricted_without_oracle() {
+    let http = no_redirect_client();
+    for mode in ["none", "declarative-unseeded", "declarative-disabled"] {
+        let fb = NodeFaultBackend::new();
+        ensure_and_upsert_member(&fb.inner, "human:alice", "owner", "active");
+        ensure_and_upsert_member(&fb.inner, "human:bob", "member", "active");
+        ensure_and_upsert_member(&fb.inner, "human:guest", "guest", "active");
+        if mode == "declarative-disabled" {
+            put_node(&fb.inner, POLICY_RBAC, &["policy"], json!({ "enabled": false }));
+        }
+
+        let pub_sha = seed_blob_node(&fb.inner, b"public text", "text/plain", &["blob_ref"], true);
+        let pub_etag = format!("\"{pub_sha}\"");
+        let oo_sha = seed_blob_node(
+            &fb.inner,
+            b"owner secret",
+            "text/plain",
+            &["blob_ref", "visibility:owner_only"],
+            true,
+        );
+        let non_ref_sha = seed_blob_node(&fb.inner, b"not a ref", "text/plain", &["note"], true);
+        let deleted_sha =
+            seed_blob_node(&fb.inner, b"deleted text", "text/plain", &["blob_ref"], true);
+        delete_node(&fb.inner, &format!("blob:{deleted_sha}"));
+        let orphan_sha = seed_blob_file(&fb.inner, b"orphan bytes");
+        let missing_sha = sha256_hex(b"missing bytes");
+
+        let store = Store::from_backend(Arc::clone(&fb) as Arc<dyn StoreBackend>);
+        let mut server_auth = StoreServerAuth::with_secret([0x51u8; 32], None);
+        if mode != "none" {
+            let authz = store
+                .declarative_policy_read_authorizer()
+                .expect("declarative authorizer");
+            server_auth = server_auth.with_read_authorizer(authz);
+        }
+        let auth = make_bearer_auth(
+            "inst-blob-ec1",
+            &[
+                ("tok-alice", "human:alice", AuthScope::Owner),
+                ("tok-bob", "human:bob", AuthScope::Peer),
+                ("tok-alice-bot", "agent:alice--bot", AuthScope::Peer),
+                ("tok-bob-bot", "agent:bob--bot", AuthScope::Peer),
+                ("tok-team-bot", "agent:team-bot", AuthScope::Peer),
+                ("tok-guest", "human:guest", AuthScope::Peer),
+                ("tok-unlisted", "human:mallory", AuthScope::Peer),
+                ("tok-guest-bot", "agent:guest--bot", AuthScope::Peer),
+            ],
+        );
+        let handle = spawn_blob_server(store, server_auth, auth).await;
+        let base = handle.base_url();
+
+        let probes: [(&str, &str, &str, Option<&str>); 8] = [
+            ("public", &pub_sha, "", None),
+            ("public-thumb", &pub_sha, "?w=320", None),
+            ("public-inm", &pub_sha, "", Some(pub_etag.as_str())),
+            ("owner-only", &oo_sha, "", None),
+            ("non-blob-ref", &non_ref_sha, "", None),
+            ("deleted", &deleted_sha, "", None),
+            ("orphan", &orphan_sha, "", None),
+            ("missing", &missing_sha, "", None),
+        ];
+
+        for (tok, principal) in [
+            ("tok-guest", "human:guest"),
+            ("tok-unlisted", "human:mallory"),
+            ("tok-guest-bot", "agent:guest--bot"),
+        ] {
+            for (case, sha, query, inm) in probes {
+                for head_only in [false, true] {
+                    let method = if head_only {
+                        reqwest::Method::HEAD
+                    } else {
+                        reqwest::Method::GET
+                    };
+                    fb.clear_file_actions();
+                    let mut req = http
+                        .request(method.clone(), format!("{base}/api/v1/blobs/{sha}{query}"))
+                        .bearer_auth(tok);
+                    if let Some(tag) = inm {
+                        req = req.header(axum::http::header::IF_NONE_MATCH, tag);
+                    }
+                    let resp = req.send().await.unwrap();
+                    let ctx = format!("{mode} {principal} {method} {case}");
+                    assert_opaque_403(resp, head_only, &[principal, sha, "blobs/"], &ctx).await;
+                    assert!(
+                        fb.file_actions().is_empty(),
+                        "{ctx}: unexpected file_action calls: {:?}",
+                        fb.file_actions()
+                    );
+                }
+            }
+        }
+
+        for tok in [
+            "tok-alice",
+            "tok-bob",
+            "tok-alice-bot",
+            "tok-bob-bot",
+            "tok-team-bot",
+        ] {
+            let get = http
+                .get(format!("{base}/api/v1/blobs/{pub_sha}"))
+                .bearer_auth(tok)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(get.status(), StatusCode::OK, "{mode} {tok} GET public");
+            assert_eq!(get.bytes().await.unwrap().as_ref(), b"public text");
+
+            let head = http
+                .head(format!("{base}/api/v1/blobs/{pub_sha}"))
+                .bearer_auth(tok)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(head.status(), StatusCode::OK, "{mode} {tok} HEAD public");
+
+            let inm = http
+                .get(format!("{base}/api/v1/blobs/{pub_sha}"))
+                .bearer_auth(tok)
+                .header(axum::http::header::IF_NONE_MATCH, &pub_etag)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                inm.status(),
+                StatusCode::NOT_MODIFIED,
+                "{mode} {tok} 304 public"
+            );
+
+            for (case, sha) in [
+                ("missing", &missing_sha),
+                ("orphan", &orphan_sha),
+                ("non-blob-ref", &non_ref_sha),
+                ("deleted", &deleted_sha),
+            ] {
+                let resp = http
+                    .get(format!("{base}/api/v1/blobs/{sha}"))
+                    .bearer_auth(tok)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::NOT_FOUND,
+                    "{mode} {tok} GET {case}"
+                );
+            }
+        }
+
+        handle.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn multi_user_empty_roster_and_resolver_blob_writes_fail_closed() {
+    let http = no_redirect_client();
+    let grants = [
+        ("tok-guest", "human:guest", AuthScope::Peer),
+        ("tok-untagged", "human:untagged", AuthScope::Peer),
+        ("tok-guest-bot", "agent:guest--bot", AuthScope::Peer),
+        ("tok-member", "human:member", AuthScope::Peer),
+    ];
+
+    for (label, via_meta, via_flag) in [
+        ("store-meta", true, false),
+        ("with-multi-user", false, true),
+    ] {
+        let fb = NodeFaultBackend::new();
+        if via_meta {
+            put_node(&fb.inner, "store:meta", &[], json!({ "multi_user": true }));
+        }
+        put_node(&fb.inner, "human:guest", &["actor", "human", "role:guest"], json!({}));
+        put_node(&fb.inner, "human:untagged", &["actor", "human"], json!({}));
+        put_node(&fb.inner, "human:member", &["actor", "human", "role:member"], json!({}));
+
+        let store = Store::from_backend(Arc::clone(&fb) as Arc<dyn StoreBackend>);
+        let server_auth = StoreServerAuth::with_secret([0x52u8; 32], None).with_multi_user(via_flag);
+        let handle = spawn_blob_server(store, server_auth, make_bearer_auth("inst-ec2", &grants)).await;
+        let base = handle.base_url();
+
+        for (tok, principal) in [
+            ("tok-guest", "human:guest"),
+            ("tok-untagged", "human:untagged"),
+            ("tok-guest-bot", "agent:guest--bot"),
+        ] {
+            assert_blob_writes_denied_without_io(&http, &base, &fb, tok, principal, label).await;
+        }
+
+        let ok_bytes = b"member payload";
+        let ok_sha = sha256_hex(ok_bytes);
+        let post = http
+            .post(format!("{base}/api/v1/blobs"))
+            .bearer_auth("tok-member")
+            .header(axum::http::header::CONTENT_TYPE, "text/plain")
+            .body(ok_bytes.as_slice())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(post.status(), StatusCode::CREATED, "{label} member POST");
+        assert!(blob_file_exists(&fb.inner, &ok_sha));
+        let put = http
+            .put(format!("{base}/api/v1/blobs/{ok_sha}"))
+            .bearer_auth("tok-member")
+            .header(axum::http::header::CONTENT_TYPE, "text/plain")
+            .body(ok_bytes.as_slice())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put.status(), StatusCode::OK, "{label} member idempotent PUT");
+
+        handle.shutdown().await.unwrap();
+    }
+
+    // CommitAuthResolver UntrustedData via server_auth, hooks fallback, and precedence.
+    type ResolverAuth = Option<(CommitProvenance, CommitPrivilege)>;
+    let resolver_cases: [(&str, ResolverAuth, ResolverAuth, bool); 5] = [
+        (
+            "server-untrusted",
+            Some((CommitProvenance::UntrustedData, CommitPrivilege::None)),
+            None,
+            false,
+        ),
+        (
+            "hook-untrusted",
+            None,
+            Some((CommitProvenance::UntrustedData, CommitPrivilege::None)),
+            false,
+        ),
+        (
+            "server-untrusted-overrides-hook-member",
+            Some((CommitProvenance::UntrustedData, CommitPrivilege::None)),
+            Some((CommitProvenance::Request, CommitPrivilege::None)),
+            false,
+        ),
+        (
+            "server-member-overrides-hook-untrusted",
+            Some((CommitProvenance::Request, CommitPrivilege::None)),
+            Some((CommitProvenance::UntrustedData, CommitPrivilege::None)),
+            true,
+        ),
+        (
+            "hook-owner-allowed",
+            None,
+            Some((CommitProvenance::Directive, CommitPrivilege::Owner)),
+            true,
+        ),
+    ];
+    for (label, server_res, hook_res, expect_allow) in resolver_cases {
+        let fb = NodeFaultBackend::new();
+        put_node(&fb.inner, "human:member", &["actor", "human", "role:member"], json!({}));
+        let store = Store::from_backend(Arc::clone(&fb) as Arc<dyn StoreBackend>);
+        if let Some((prov, priv_)) = hook_res {
+            attach_hook_resolver(&store, static_mu_resolver(prov, priv_));
+        }
+        let mut server_auth = StoreServerAuth::with_secret([0x53u8; 32], None);
+        if let Some((prov, priv_)) = server_res {
+            server_auth = server_auth.with_auth_resolver(static_mu_resolver(prov, priv_));
+        }
+        let handle =
+            spawn_blob_server(store, server_auth, make_bearer_auth("inst-ec2-res", &grants)).await;
+        let base = handle.base_url();
+
+        if expect_allow {
+            let data = format!("allowed-{label}").into_bytes();
+            let sha = sha256_hex(&data);
+            let resp = http
+                .put(format!("{base}/api/v1/blobs/{sha}"))
+                .bearer_auth("tok-untagged")
+                .header(axum::http::header::CONTENT_TYPE, "text/plain")
+                .body(data)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::CREATED, "{label} PUT allowed");
+            assert!(blob_file_exists(&fb.inner, &sha), "{label} file written");
+        } else {
+            assert_blob_writes_denied_without_io(
+                &http,
+                &base,
+                &fb,
+                "tok-member",
+                "human:member",
+                label,
+            )
+            .await;
+        }
+
+        handle.shutdown().await.unwrap();
+    }
+}
+
+struct SelectiveBlobAuthorizer {
+    allowed_ids: Vec<String>,
+    fail_with: Mutex<Option<&'static str>>,
+}
+
+impl ReadAuthorizer for SelectiveBlobAuthorizer {
+    fn name(&self) -> &str {
+        "selective-blob-test"
+    }
+
+    fn enforces_rbac(&self, _read: Option<&StoreReadFn<'_>>) -> Result<bool, String> {
+        if let Some(msg) = *self.fail_with.lock().unwrap() {
+            return Err(msg.to_string());
+        }
+        Ok(true)
+    }
+
+    fn can_read_table(
+        &self,
+        ctx: &ReadAuthContext,
+        table: &str,
+        _read: Option<&StoreReadFn<'_>>,
+    ) -> Result<bool, String> {
+        if let Some(msg) = *self.fail_with.lock().unwrap() {
+            return Err(msg.to_string());
+        }
+        Ok(!(table == "store_members" && ctx.principal == "human:guest"))
+    }
+
+    fn can_read_node(
+        &self,
+        ctx: &ReadAuthContext,
+        node: &Node,
+        _read: Option<&StoreReadFn<'_>>,
+    ) -> Result<bool, String> {
+        if let Some(msg) = *self.fail_with.lock().unwrap() {
+            return Err(msg.to_string());
+        }
+        if ctx.principal == "human:guest" {
+            return Ok(self.allowed_ids.iter().any(|id| id == &node.id));
+        }
+        Ok(true)
+    }
+}
+
+#[tokio::test]
+async fn multi_user_active_rbac_blob_allow_deny_and_conflict_race() {
+    let http = no_redirect_client();
+    let fb = NodeFaultBackend::new();
+    put_node(&fb.inner, "store:meta", &[], json!({ "multi_user": true }));
+    put_node(&fb.inner, "human:guest", &["actor", "human", "role:guest"], json!({}));
+    put_node(&fb.inner, "human:bob", &["actor", "human", "role:member"], json!({}));
+
+    let allow_sha = seed_blob_node(&fb.inner, b"guest allowed", "text/plain", &["blob_ref"], true);
+    let allow_etag = format!("\"{allow_sha}\"");
+    let deny_sha = seed_blob_node(&fb.inner, b"guest denied", "text/plain", &["blob_ref"], true);
+    let non_ref_sha = seed_blob_node(&fb.inner, b"allowed note", "text/plain", &["note"], true);
+    let missing_sha = sha256_hex(b"rbac missing");
+
+    let authz = Arc::new(SelectiveBlobAuthorizer {
+        allowed_ids: vec![format!("blob:{allow_sha}"), format!("blob:{non_ref_sha}")],
+        fail_with: Mutex::new(None),
+    });
+    let store = Store::from_backend(Arc::clone(&fb) as Arc<dyn StoreBackend>);
+    let server_auth = StoreServerAuth::with_secret([0x54u8; 32], None)
+        .with_multi_user(true)
+        .with_read_authorizer(Arc::clone(&authz) as Arc<dyn ReadAuthorizer>);
+    let auth = make_bearer_auth(
+        "inst-ec3",
+        &[
+            ("tok-guest", "human:guest", AuthScope::Peer),
+            ("tok-bob", "human:bob", AuthScope::Peer),
+        ],
+    );
+    let handle = spawn_blob_server(store, server_auth, auth).await;
+    let base = handle.base_url();
+
+    let ok = http
+        .get(format!("{base}/api/v1/blobs/{allow_sha}"))
+        .bearer_auth("tok-guest")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    assert_eq!(ok.bytes().await.unwrap().as_ref(), b"guest allowed");
+
+    let inm = http
+        .get(format!("{base}/api/v1/blobs/{allow_sha}"))
+        .bearer_auth("tok-guest")
+        .header(axum::http::header::IF_NONE_MATCH, &allow_etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(inm.status(), StatusCode::NOT_MODIFIED);
+
+    for (case, sha) in [
+        ("denied-blob-ref", &deny_sha),
+        ("allowed-non-blob-ref", &non_ref_sha),
+        ("missing", &missing_sha),
+    ] {
+        for head_only in [false, true] {
+            let method = if head_only {
+                reqwest::Method::HEAD
+            } else {
+                reqwest::Method::GET
+            };
+            fb.clear_file_actions();
+            let resp = http
+                .request(method.clone(), format!("{base}/api/v1/blobs/{sha}"))
+                .bearer_auth("tok-guest")
+                .send()
+                .await
+                .unwrap();
+            let ctx = format!("rbac guest {method} {case}");
+            assert_opaque_403(resp, head_only, &["human:guest", sha.as_str(), "blobs/"], &ctx)
+                .await;
+            assert!(fb.file_actions().is_empty(), "{ctx}: {:?}", fb.file_actions());
+        }
+    }
+
+    // Even with enforces_rbac == true, Restricted role:guest cannot POST or PUT blobs.
+    assert_blob_writes_denied_without_io(&http, &base, &fb, "tok-guest", "human:guest", "rbac")
+        .await;
+    // Also verify a populated store_members guest under active enforces_rbac == true.
+    ensure_and_upsert_member(&fb.inner, "human:alice", "owner", "active");
+    ensure_and_upsert_member(&fb.inner, "human:guest", "guest", "active");
+    let pop_ok = http
+        .get(format!("{base}/api/v1/blobs/{allow_sha}"))
+        .bearer_auth("tok-guest")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pop_ok.status(), StatusCode::OK);
+    let pop_inm = http
+        .get(format!("{base}/api/v1/blobs/{allow_sha}"))
+        .bearer_auth("tok-guest")
+        .header(axum::http::header::IF_NONE_MATCH, &allow_etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pop_inm.status(), StatusCode::NOT_MODIFIED);
+    for (case, sha) in [
+        ("denied-blob-ref", &deny_sha),
+        ("allowed-non-blob-ref", &non_ref_sha),
+        ("missing", &missing_sha),
+    ] {
+        fb.clear_file_actions();
+        let resp = http
+            .get(format!("{base}/api/v1/blobs/{sha}"))
+            .bearer_auth("tok-guest")
+            .send()
+            .await
+            .unwrap();
+        let ctx = format!("rbac populated guest GET {case}");
+        assert_opaque_403(resp, false, &["human:guest", sha.as_str(), "blobs/"], &ctx).await;
+        assert!(fb.file_actions().is_empty(), "{ctx}: {:?}", fb.file_actions());
+    }
+    handle.shutdown().await.unwrap();
+
+    // CONFLICT branch races: concurrent owner_only blob_ref and concurrent caller demotion.
+    let fb = NodeFaultBackend::new();
+    ensure_and_upsert_member(&fb.inner, "human:alice", "owner", "active");
+    ensure_and_upsert_member(&fb.inner, "human:bob", "member", "active");
+    let store = Store::from_backend(Arc::clone(&fb) as Arc<dyn StoreBackend>);
+    let server_auth = StoreServerAuth::with_secret([0x55u8; 32], None);
+    let auth = make_bearer_auth(
+        "inst-ec3-race",
+        &[("tok-bob", "human:bob", AuthScope::Peer)],
+    );
+    let handle = spawn_blob_server(store, server_auth, auth).await;
+    let base = handle.base_url();
+
+    for (case, tags, demote) in [
+        ("concurrent-owner-only", vec!["blob_ref", "visibility:owner_only"], false),
+        ("demoted-blob-ref", vec!["blob_ref"], true),
+        ("demoted-non-blob-ref", vec!["note"], true),
+    ] {
+        ensure_and_upsert_member(&fb.inner, "human:bob", "member", "active");
+        let data = format!("race-{case}").into_bytes();
+        let sha = sha256_hex(&data);
+        let data_for_hook = data.clone();
+        fb.on_next_put_node(&format!("blob:{sha}"), move |inner| {
+            seed_blob_node(inner, &data_for_hook, "text/plain", &tags, false);
+            if demote {
+                ensure_and_upsert_member(inner, "human:bob", "guest", "active");
+            }
+        });
+        let resp = http
+            .post(format!("{base}/api/v1/blobs"))
+            .bearer_auth("tok-bob")
+            .header(axum::http::header::CONTENT_TYPE, "text/plain")
+            .body(data)
+            .send()
+            .await
+            .unwrap();
+        assert_opaque_403(
+            resp,
+            false,
+            &["human:bob", sha.as_str(), "blobs/"],
+            &format!("conflict {case}"),
+        )
+        .await;
+    }
+
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn blob_single_user_parity_error_fail_closed_and_scope_token_isolation() {
+    let http = no_redirect_client();
+    let fb = NodeFaultBackend::new();
+    let resolver_err: Arc<Mutex<Option<&'static str>>> = Arc::new(Mutex::new(None));
+    let resolver_err_clone = Arc::clone(&resolver_err);
+    let resolver = CommitAuthResolver::new(move |_backend, _principal| {
+        if let Some(msg) = *resolver_err_clone.lock().unwrap() {
+            return Err(msg.to_string());
+        }
+        Ok(None)
+    });
+    let authz = Arc::new(SelectiveBlobAuthorizer {
+        allowed_ids: Vec::new(),
+        fail_with: Mutex::new(None),
+    });
+
+    let store = Store::from_backend(Arc::clone(&fb) as Arc<dyn StoreBackend>);
+    let server_auth = StoreServerAuth::with_secret([0x56u8; 32], None)
+        .with_auth_resolver(resolver)
+        .with_read_authorizer(Arc::clone(&authz) as Arc<dyn ReadAuthorizer>);
+    let auth = make_bearer_auth(
+        "inst-ec4",
+        &[
+            ("tok-owner", "human:owner", AuthScope::Owner),
+            ("tok-agent", "agent:worker", AuthScope::Peer),
+        ],
+    );
+    let handle = spawn_blob_server(store, server_auth, auth).await;
+    let base = handle.base_url();
+
+    // SingleUser POST/PUT/GET/HEAD/304/?w= and 404 missing/orphan + owner_only 403 for agent.
+    let txt = b"single user blob";
+    let txt_sha = sha256_hex(txt);
+    let txt_etag = format!("\"{txt_sha}\"");
+    let post = http
+        .post(format!("{base}/api/v1/blobs"))
+        .bearer_auth("tok-owner")
+        .header(axum::http::header::CONTENT_TYPE, "text/plain")
+        .body(txt.as_slice())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post.status(), StatusCode::CREATED);
+
+    let agent_txt = b"agent blob";
+    let agent_sha = sha256_hex(agent_txt);
+    let put = http
+        .put(format!("{base}/api/v1/blobs/{agent_sha}"))
+        .bearer_auth("tok-agent")
+        .header(axum::http::header::CONTENT_TYPE, "text/plain")
+        .body(agent_txt.as_slice())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put.status(), StatusCode::CREATED);
+
+    // Valid 1x1 RGB PNG for ?w=320 thumbnail parity without extra test crate deps.
+    let png_1x1 = base64::engine::general_purpose::STANDARD
+        .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC")
+        .unwrap();
+    let png_sha = seed_blob_node(&fb.inner, &png_1x1, "image/png", &["blob_ref"], true);
+    let oo_sha = seed_blob_node(
+        &fb.inner,
+        b"owner only",
+        "text/plain",
+        &["blob_ref", "visibility:owner_only"],
+        true,
+    );
+    let orphan_sha = seed_blob_file(&fb.inner, b"su orphan");
+    let missing_sha = sha256_hex(b"su missing");
+
+    for tok in ["tok-owner", "tok-agent"] {
+        assert_eq!(
+            http.get(format!("{base}/api/v1/blobs/{txt_sha}"))
+                .bearer_auth(tok)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            http.head(format!("{base}/api/v1/blobs/{txt_sha}"))
+                .bearer_auth(tok)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            http.get(format!("{base}/api/v1/blobs/{txt_sha}"))
+                .bearer_auth(tok)
+                .header(axum::http::header::IF_NONE_MATCH, &txt_etag)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_MODIFIED
+        );
+        assert_eq!(
+            http.get(format!("{base}/api/v1/blobs/{png_sha}?w=320"))
+                .bearer_auth(tok)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            http.get(format!("{base}/api/v1/blobs/{txt_sha}?w=320"))
+                .bearer_auth(tok)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        for sha in [&orphan_sha, &missing_sha] {
+            assert_eq!(
+                http.get(format!("{base}/api/v1/blobs/{sha}"))
+                    .bearer_auth(tok)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+    }
+    assert_eq!(
+        http.get(format!("{base}/api/v1/blobs/{oo_sha}"))
+            .bearer_auth("tok-owner")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let agent_oo = http
+        .get(format!("{base}/api/v1/blobs/{oo_sha}"))
+        .bearer_auth("tok-agent")
+        .send()
+        .await
+        .unwrap();
+    assert_opaque_403(agent_oo, false, &["agent:worker", &oo_sha, "blobs/"], "su agent oo").await;
+
+    // Resolver, ReadAuthorizer, and backend errors fail closed with sanitized 500 and 0 file_action.
+    let secret = "internal-auth-canary-9917";
+    let err_new = b"must-not-write-on-error";
+    let err_new_sha = sha256_hex(err_new);
+    *resolver_err.lock().unwrap() = Some(secret);
+    for (label, req) in [
+        ("resolver GET", http.get(format!("{base}/api/v1/blobs/{txt_sha}"))),
+        (
+            "resolver GET missing",
+            http.get(format!("{base}/api/v1/blobs/{missing_sha}")),
+        ),
+        (
+            "resolver POST",
+            http.post(format!("{base}/api/v1/blobs")).body(err_new.as_slice()),
+        ),
+        (
+            "resolver PUT",
+            http.put(format!("{base}/api/v1/blobs/{err_new_sha}"))
+                .body(err_new.as_slice()),
+        ),
+    ] {
+        fb.clear_file_actions();
+        let resp = req.bearer_auth("tok-owner").send().await.unwrap();
+        assert_sanitized_500(resp, secret, label).await;
+        assert!(fb.file_actions().is_empty(), "{label}: {:?}", fb.file_actions());
+    }
+    assert!(!blob_file_exists(&fb.inner, &err_new_sha));
+    *resolver_err.lock().unwrap() = None;
+
+    *authz.fail_with.lock().unwrap() = Some(secret);
+    for (label, req) in [
+        ("authz GET", http.get(format!("{base}/api/v1/blobs/{txt_sha}"))),
+        (
+            "authz PUT existing",
+            http.put(format!("{base}/api/v1/blobs/{txt_sha}"))
+                .body(txt.as_slice()),
+        ),
+    ] {
+        fb.clear_file_actions();
+        let resp = req.bearer_auth("tok-owner").send().await.unwrap();
+        assert_sanitized_500(resp, secret, label).await;
+        assert!(fb.file_actions().is_empty(), "{label}: {:?}", fb.file_actions());
+    }
+    *authz.fail_with.lock().unwrap() = None;
+
+    fb.set_fault(&format!("blob:{txt_sha}"), NodeFault::Err(secret));
+    fb.clear_file_actions();
+    let be_resp = http
+        .get(format!("{base}/api/v1/blobs/{txt_sha}"))
+        .bearer_auth("tok-owner")
+        .send()
+        .await
+        .unwrap();
+    assert_sanitized_500(be_resp, secret, "backend GET").await;
+    assert!(fb.file_actions().is_empty(), "backend GET: {:?}", fb.file_actions());
+    fb.clear_faults();
+
+    // Scope-bound lease routes keep working; scope-bound blob routes stay 403.
+    let create_scope = http
+        .post(format!("{base}/api/v1/scopes"))
+        .bearer_auth("tok-owner")
+        .json(&json!({ "scope_id": "proj-blob" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_scope.status(), StatusCode::CREATED);
+    let mint: ScopeTokenResponse = http
+        .post(format!("{base}/api/v1/scope-tokens"))
+        .bearer_auth("tok-owner")
+        .json(&json!({
+            "actor": "agent:worker",
+            "read_scopes": ["proj-blob"],
+            "write_scopes": ["proj-blob"],
+            "expires_at_ms": epoch_now_ms() + 60_000,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let lease = http
+        .post(format!("{base}/api/v1/leases/acquire"))
+        .bearer_auth(&mint.token)
+        .json(&LeaseAcquireRequest {
+            namespace: "work".into(),
+            key: "blob-iso".into(),
+            holder_boot_id: "boot_1".into(),
+            ttl_ms: Some(30_000),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lease.status(), StatusCode::OK);
+
+    for (method, url, body) in [
+        (reqwest::Method::GET, format!("{base}/api/v1/blobs/{txt_sha}"), None),
+        (reqwest::Method::HEAD, format!("{base}/api/v1/blobs/{txt_sha}"), None),
+        (
+            reqwest::Method::POST,
+            format!("{base}/api/v1/blobs"),
+            Some(err_new.as_slice()),
+        ),
+        (
+            reqwest::Method::PUT,
+            format!("{base}/api/v1/blobs/{err_new_sha}"),
+            Some(err_new.as_slice()),
+        ),
+    ] {
+        fb.clear_file_actions();
+        let mut req = http
+            .request(method.clone(), url)
+            .bearer_auth("tok-agent")
+            .header(SCOPE_TOKEN_HEADER, &mint.token);
+        if let Some(b) = body {
+            req = req.body(b);
+        }
+        let resp = req.send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "scoped {method}");
+        assert!(fb.file_actions().is_empty(), "scoped {method}");
+    }
+
+    handle.shutdown().await.unwrap();
+}
+
+fn delete_member(backend: &MemoryBackend, principal: &str) {
+    backend
+        .commit(
+            &[],
+            &[CommitOp::TableDelete {
+                table: "store_members".into(),
+                pk: SqlVal::Text(principal.into()),
+                actor: "store".into(),
+                silent: false,
+            }],
+        )
+        .expect("delete store_members");
+}
+
+fn expected_not_active_member_body() -> Value {
+    json!({
+        "ok": false,
+        "code": "E_PERMISSION_DENIED",
+        "error": "principal is not an active store member",
+    })
+}
+
+async fn assert_not_active_member_403(resp: reqwest::Response, ctx: &str) -> Value {
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{ctx}: status");
+    assert!(
+        resp.headers().get_all(reqwest::header::SET_COOKIE).iter().next().is_none(),
+        "{ctx}: unexpected Set-Cookie header"
+    );
+    assert!(
+        resp.headers().get(reqwest::header::LOCATION).is_none(),
+        "{ctx}: unexpected Location header"
+    );
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body, expected_not_active_member_body(), "{ctx}: body");
+    assert!(body.get("access_token").is_none(), "{ctx}: unexpected access_token");
+    body
+}
+
+fn make_test_oidc_config(issuer: &str) -> OidcAuthConfig {
+    OidcAuthConfig {
+        enabled: true,
+        issuer_url: issuer.to_string(),
+        authorization_endpoint: String::new(),
+        client_id: "impromptu-client".into(),
+        client_secret: "secret-should-not-leak".into(),
+        scopes: vec!["openid".into(), "email".into(), "profile".into()],
+        allowed_domains: vec!["example.com".into()],
+        allowed_groups: vec!["eng".into()],
+        claim_handle: "preferred_username".into(),
+        allowed_redirect_uris: vec![],
+        allow_mobile_redirect: true,
+        allow_insecure_http: true,
+    }
+}
+
+async fn run_oidc_callback(http: &Client, start_url: &str) -> reqwest::Response {
+    let start = http.get(start_url).send().await.unwrap();
+    assert_eq!(start.status(), StatusCode::FOUND, "start {start_url}");
+    let state_cookie = start
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|s| s.starts_with("imp_oidc_state="))
+        .expect("imp_oidc_state cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let authz_url = start
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let cb_url = http
+        .get(&authz_url)
+        .send()
+        .await
+        .unwrap()
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    http.get(&cb_url)
+        .header(reqwest::header::COOKIE, &state_cookie)
+        .send()
+        .await
+        .unwrap()
+}
+
+fn extract_session_cookie(resp: &reqwest::Response) -> String {
+    resp.headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|s| s.starts_with("imp_ui_session=") && !s.contains("Max-Age=0"))
+        .expect("imp_ui_session cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+async fn run_oidc_direct_exchange(
+    http: &Client,
+    base: &str,
+    idp: &MockIdpState,
+    code_name: &str,
+) -> reqwest::Response {
+    let verifier = "e".repeat(48);
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    idp.codes.lock().unwrap().insert(
+        code_name.to_string(),
+        MockAuthCode {
+            redirect_uri: DEFAULT_MOBILE_OIDC_REDIRECT_URI.to_string(),
+            code_challenge: challenge,
+            nonce: None,
+            email: "alice@example.com".into(),
+            preferred_username: "alice".into(),
+            groups: vec!["eng".into()],
+        },
+    );
+    http.post(format!("{base}/api/auth/oidc/exchange"))
+        .json(&json!({
+            "code": code_name,
+            "code_verifier": verifier,
+            "redirect_uri": DEFAULT_MOBILE_OIDC_REDIRECT_URI,
+            "device_label": "Phone",
+            "platform": "ios",
+        }))
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn empty_roster_multi_user_rejects_oidc_and_revokes_on_live_transitions() {
+    let (issuer, idp) = spawn_mock_idp().await;
+    let http = no_redirect_client();
+    let mob_verifier = "m".repeat(48);
+    let mob_challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(mob_verifier.as_bytes()));
+    let mut seq = 0usize;
+
+    for with_device_auth in [false, true] {
+        for (server_mu, meta_mu) in [(true, false), (false, true)] {
+            for ensure_empty in [false, true] {
+                let ctx = format!(
+                    "dev={with_device_auth} server_mu={server_mu} meta_mu={meta_mu} empty={ensure_empty}"
+                );
+                let backend = MemoryBackend::new();
+                if ensure_empty {
+                    backend.ensure_table_spec(&store_members_table()).unwrap();
+                }
+                if meta_mu {
+                    put_node(&backend, "store:meta", &[], json!({ "tenancy": "multi_user" }));
+                }
+                let cfg = StoreHttpConfig {
+                    auth: AuthConfig {
+                        oidc: make_test_oidc_config(&issuer),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let mut builder = StoreHttpServer::builder(Arc::new(backend.clone()))
+                    .config(cfg)
+                    .server_auth(
+                        StoreServerAuth::with_secret([0x51u8; 32], None)
+                            .with_multi_user(server_mu),
+                    );
+                let dev_dir = with_device_auth.then(|| tempfile::tempdir().unwrap());
+                let dev_store = dev_dir
+                    .as_ref()
+                    .map(|d| DeviceAuthStore::open(d.path()).unwrap());
+                if let Some(ref ds) = dev_store {
+                    builder = builder.device_auth(ds.clone());
+                }
+                let handle = builder
+                    .build()
+                    .unwrap()
+                    .spawn(TcpListener::bind("127.0.0.1:0").await.unwrap())
+                    .unwrap();
+                let base = handle.base_url();
+
+                // Web callback, mobile handoff callback, and direct exchange all fail closed
+                // with zero session cookies, zero handoff redirects, zero tokens, and zero devices.
+                let web_cb =
+                    run_oidc_callback(&http, &format!("{base}/api/auth/oidc/start")).await;
+                let web_body = assert_not_active_member_403(web_cb, &format!("{ctx} web cb")).await;
+
+                let mob_url = format!(
+                    "{base}/api/auth/oidc/start?redirect_uri=impromptu%3A%2F%2Fauth%2Fcallback&code_challenge={mob_challenge}&code_challenge_method=S256"
+                );
+                let mob_cb = run_oidc_callback(&http, &mob_url).await;
+                let mob_body = assert_not_active_member_403(mob_cb, &format!("{ctx} mob cb")).await;
+
+                seq += 1;
+                let ex =
+                    run_oidc_direct_exchange(&http, &base, &idp, &format!("empty_ex_{seq}")).await;
+                let ex_body = assert_not_active_member_403(ex, &format!("{ctx} exchange")).await;
+
+                // Compare against populated-roster unlisted SSO for identical 403 JSON.
+                ensure_and_upsert_member(&backend, "human:carol", "owner", "active");
+                seq += 1;
+                let pop_ex =
+                    run_oidc_direct_exchange(&http, &base, &idp, &format!("pop_ex_{seq}")).await;
+                let pop_body =
+                    assert_not_active_member_403(pop_ex, &format!("{ctx} populated")).await;
+                assert_eq!(web_body, pop_body, "{ctx} web vs populated");
+                assert_eq!(mob_body, pop_body, "{ctx} mob vs populated");
+                assert_eq!(ex_body, pop_body, "{ctx} ex vs populated");
+
+                if let Some(ref ds) = dev_store {
+                    assert!(
+                        ds.list_devices(None).unwrap().is_empty(),
+                        "{ctx}: expected 0 minted devices"
+                    );
+                }
+                handle.shutdown().await.unwrap();
+            }
+        }
+    }
+
+    // Sole-member deletion invalidates OIDC session cookie, fallback bearer, and live SSE.
+    for (server_mu, meta_mu) in [(true, false), (false, true)] {
+        let ctx = format!("sole-del server_mu={server_mu} meta_mu={meta_mu}");
+        let backend = MemoryBackend::new();
+        if meta_mu {
+            put_node(&backend, "store:meta", &[], json!({ "tenancy": "multi_user" }));
+        }
+        ensure_and_upsert_member(&backend, "human:alice", "owner", "active");
+        let cfg = StoreHttpConfig {
+            sse_revocation_poll_ms: 50,
+            auth: AuthConfig {
+                oidc: make_test_oidc_config(&issuer),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let handle = StoreHttpServer::builder(Arc::new(backend.clone()))
+            .config(cfg)
+            .server_auth(
+                StoreServerAuth::with_secret([0x52u8; 32], None).with_multi_user(server_mu),
+            )
+            .build()
+            .unwrap()
+            .spawn(TcpListener::bind("127.0.0.1:0").await.unwrap())
+            .unwrap();
+        let base = handle.base_url();
+
+        let cb = run_oidc_callback(&http, &format!("{base}/api/auth/oidc/start")).await;
+        assert_eq!(cb.status(), StatusCode::OK, "{ctx} cb");
+        let sess_cookie = extract_session_cookie(&cb);
+
+        seq += 1;
+        let ex = run_oidc_direct_exchange(&http, &base, &idp, &format!("sole_ex_{seq}")).await;
+        assert_eq!(ex.status(), StatusCode::OK, "{ctx} ex");
+        let ex_json: Value = ex.json().await.unwrap();
+        let bearer = ex_json["access_token"].as_str().unwrap().to_string();
+
+        // Also obtain a mobile handoff code before deletion and ensure /exchange rejects it after.
+        let mob_url = format!(
+            "{base}/api/auth/oidc/start?redirect_uri=impromptu%3A%2F%2Fauth%2Fcallback&code_challenge={mob_challenge}&code_challenge_method=S256"
+        );
+        let mob_cb = run_oidc_callback(&http, &mob_url).await;
+        assert_eq!(mob_cb.status(), StatusCode::FOUND, "{ctx} mob handoff");
+        let handoff_code = mob_cb
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split("code=")
+            .nth(1)
+            .unwrap()
+            .split('&')
+            .next()
+            .unwrap()
+            .to_string();
+
+        let sse = open_sse(&http, &base, &bearer).await;
+        delete_member(&backend, "human:alice");
+        assert_eq!(store_members_is_populated(&backend), Ok(false));
+
+        let cookie_after = http
+            .get(format!("{base}/api/auth/status"))
+            .header(reqwest::header::COOKIE, &sess_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_not_active_member_403(cookie_after, &format!("{ctx} cookie after")).await;
+
+        let bearer_after = http
+            .get(format!("{base}/api/auth/status"))
+            .bearer_auth(&bearer)
+            .send()
+            .await
+            .unwrap();
+        assert_not_active_member_403(bearer_after, &format!("{ctx} bearer after")).await;
+
+        let handoff_after = http
+            .post(format!("{base}/api/auth/oidc/exchange"))
+            .json(&json!({
+                "code": handoff_code,
+                "code_verifier": mob_verifier,
+                "redirect_uri": DEFAULT_MOBILE_OIDC_REDIRECT_URI,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_not_active_member_403(handoff_after, &format!("{ctx} handoff after")).await;
+
+        assert_sse_closes(sse, format!("{ctx} sse")).await;
+        handle.shutdown().await.unwrap();
+    }
+
+    // SingleUser SSO succeeds, then fails closed once store:meta flips to MultiUser while empty.
+    for ensure_empty in [false, true] {
+        let ctx = format!("su-flip empty={ensure_empty}");
+        let backend = MemoryBackend::new();
+        if ensure_empty {
+            backend.ensure_table_spec(&store_members_table()).unwrap();
+        }
+        let cfg = StoreHttpConfig {
+            sse_revocation_poll_ms: 50,
+            auth: AuthConfig {
+                oidc: make_test_oidc_config(&issuer),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let handle = StoreHttpServer::builder(Arc::new(backend.clone()))
+            .config(cfg)
+            .server_auth(StoreServerAuth::with_secret([0x53u8; 32], None))
+            .build()
+            .unwrap()
+            .spawn(TcpListener::bind("127.0.0.1:0").await.unwrap())
+            .unwrap();
+        let base = handle.base_url();
+
+        let cb = run_oidc_callback(&http, &format!("{base}/api/auth/oidc/start")).await;
+        assert_eq!(cb.status(), StatusCode::OK, "{ctx} su cb");
+        let sess_cookie = extract_session_cookie(&cb);
+        let su_status: Value = http
+            .get(format!("{base}/api/auth/status"))
+            .header(reqwest::header::COOKIE, &sess_cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(su_status["principal"], "human:alice");
+        assert_eq!(su_status["scope"], "owner");
+
+        seq += 1;
+        let ex = run_oidc_direct_exchange(&http, &base, &idp, &format!("su_ex_{seq}")).await;
+        assert_eq!(ex.status(), StatusCode::OK, "{ctx} su ex");
+        let bearer = ex.json::<Value>().await.unwrap()["access_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let sse = open_sse(&http, &base, &bearer).await;
+
+        put_node(&backend, "store:meta", &[], json!({ "tenancy": "multi_user" }));
+        assert_eq!(store_members_is_populated(&backend), Ok(false));
+
+        let cookie_after = http
+            .get(format!("{base}/api/auth/status"))
+            .header(reqwest::header::COOKIE, &sess_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_not_active_member_403(cookie_after, &format!("{ctx} cookie after")).await;
+
+        let bearer_after = http
+            .get(format!("{base}/api/auth/status"))
+            .bearer_auth(&bearer)
+            .send()
+            .await
+            .unwrap();
+        assert_not_active_member_403(bearer_after, &format!("{ctx} bearer after")).await;
+
+        assert_sse_closes(sse, format!("{ctx} sse")).await;
+        handle.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn empty_roster_multi_user_rejects_proxy_sso_and_keeps_bootstrap_and_single_user_parity() {
+    let http = no_redirect_client();
+
+    // SingleUser trusted proxy SSO keeps working unchanged.
+    {
+        let backend = MemoryBackend::new();
+        let cfg = StoreHttpConfig {
+            trusted_proxies: vec!["127.0.0.1/32".parse().unwrap()],
+            auth: AuthConfig {
+                proxy: ProxyAuthConfig {
+                    enabled: true,
+                    header: "x-auth-request-email".into(),
+                    allowed_domains: vec!["example.com".into()],
+                    default_scope: DeviceScope::Full,
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let handle = StoreHttpServer::builder(Arc::new(backend))
+            .config(cfg)
+            .server_auth(StoreServerAuth::with_secret([0x54u8; 32], None))
+            .build()
+            .unwrap()
+            .spawn(TcpListener::bind("127.0.0.1:0").await.unwrap())
+            .unwrap();
+        let resp = http
+            .get(format!("{}/api/auth/status", handle.base_url()))
+            .header("x-auth-request-email", "alice@example.com")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["principal"], "human:alice");
+        assert_eq!(body["scope"], "owner");
+        handle.shutdown().await.unwrap();
+    }
+
+    for default_scope in [DeviceScope::Full, DeviceScope::ReadOnly] {
+        for (server_mu, meta_mu) in [(true, false), (false, true)] {
+            for ensure_empty in [false, true] {
+                let ctx = format!(
+                    "scope={default_scope:?} server_mu={server_mu} meta_mu={meta_mu} empty={ensure_empty}"
+                );
+                let backend = MemoryBackend::new();
+                if ensure_empty {
+                    backend.ensure_table_spec(&store_members_table()).unwrap();
+                }
+                if meta_mu {
+                    put_node(&backend, "store:meta", &[], json!({ "tenancy": "multi_user" }));
+                }
+                let auth = make_matrix_auth("inst-proxy-empty");
+                let dev_dir = tempfile::tempdir().unwrap();
+                let dev_store = DeviceAuthStore::open(dev_dir.path()).unwrap();
+                let dev_pair = dev_store
+                    .issue_direct_device_tokens(
+                        "human:alice",
+                        DeviceScope::Full,
+                        Some("Bootstrap"),
+                        Some("linux"),
+                        None,
+                        "inst-proxy-empty",
+                    )
+                    .unwrap();
+
+                let cfg = StoreHttpConfig {
+                    trusted_proxies: vec!["127.0.0.1/32".parse().unwrap()],
+                    auth: AuthConfig {
+                        proxy: ProxyAuthConfig {
+                            enabled: true,
+                            header: "x-auth-request-email".into(),
+                            allowed_domains: vec!["example.com".into()],
+                            default_scope,
+                        },
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let handle = StoreHttpServer::builder(Arc::new(backend.clone()))
+                    .config(cfg)
+                    .server_auth(
+                        StoreServerAuth::with_secret([0x55u8; 32], None)
+                            .with_multi_user(server_mu),
+                    )
+                    .auth_backend(auth)
+                    .device_auth(dev_store)
+                    .build()
+                    .unwrap()
+                    .spawn(TcpListener::bind("127.0.0.1:0").await.unwrap())
+                    .unwrap();
+                let base = handle.base_url();
+
+                let st = http
+                    .get(format!("{base}/api/auth/status"))
+                    .header("x-auth-request-email", "alice@example.com")
+                    .send()
+                    .await
+                    .unwrap();
+                let st_body = assert_not_active_member_403(st, &format!("{ctx} status")).await;
+
+                let export = http
+                    .post(format!("{base}/api/v1/admin/export"))
+                    .header("x-auth-request-email", "alice@example.com")
+                    .json(&json!({}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_not_active_member_403(export, &format!("{ctx} export")).await;
+
+                let invite = http
+                    .post(format!("{base}/api/v1/invites"))
+                    .header("x-auth-request-email", "alice@example.com")
+                    .json(&json!({ "role": "owner" }))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_not_active_member_403(invite, &format!("{ctx} invite")).await;
+
+                // Non-SSO bearer and device bootstrap stay intact, and zero invites were created.
+                let invites_list: Value = http
+                    .get(format!("{base}/api/v1/invites"))
+                    .bearer_auth("tok-alice")
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                assert_eq!(invites_list["invites"], json!([]), "{ctx} zero invites");
+
+                let alice_st: Value = http
+                    .get(format!("{base}/api/auth/status"))
+                    .bearer_auth("tok-alice")
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                assert_eq!(alice_st["scope"], "owner", "{ctx} bearer alice");
+
+                let dev_st: Value = http
+                    .get(format!("{base}/api/auth/status"))
+                    .bearer_auth(&dev_pair.access_token)
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                assert_eq!(dev_st["scope"], "owner", "{ctx} device alice");
+
+                let team_st: Value = http
+                    .get(format!("{base}/api/auth/status"))
+                    .bearer_auth("tok-team")
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                assert_eq!(team_st["scope"], "peer", "{ctx} bearer team");
+
+                let owner_st = http
+                    .get(format!("{base}/api/auth/status"))
+                    .bearer_auth("tok-owner")
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(owner_st.status(), StatusCode::FORBIDDEN, "{ctx} human:owner");
+                assert_eq!(
+                    owner_st.json::<Value>().await.unwrap()["error"],
+                    "principal is not permitted in MultiUser mode",
+                    "{ctx} human:owner reason"
+                );
+
+                // Revoked principal node still fails closed before the empty-roster SSO check.
+                put_node(&backend, "human:alice", &["rbac:denied"], json!({}));
+                let rev = http
+                    .get(format!("{base}/api/auth/status"))
+                    .header("x-auth-request-email", "alice@example.com")
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(rev.status(), StatusCode::FORBIDDEN, "{ctx} revoked");
+                assert_eq!(
+                    rev.json::<Value>().await.unwrap()["error"],
+                    "store member is revoked or suspended",
+                    "{ctx} revoked reason"
+                );
+                delete_node(&backend, "human:alice");
+
+                // Matches populated-roster unlisted SSO 403 payload verbatim.
+                ensure_and_upsert_member(&backend, "human:carol", "owner", "active");
+                let pop = http
+                    .get(format!("{base}/api/auth/status"))
+                    .header("x-auth-request-email", "alice@example.com")
+                    .send()
+                    .await
+                    .unwrap();
+                let pop_body = assert_not_active_member_403(pop, &format!("{ctx} populated")).await;
+                assert_eq!(st_body, pop_body, "{ctx} empty vs populated");
+
+                handle.shutdown().await.unwrap();
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn empty_roster_multi_user_rejects_tailscale_allowlists_but_preserves_mode_a_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let uid = std::fs::metadata(dir.path()).unwrap().uid();
+    let tailscaled_sock = dir.path().join("ts.sock");
+    spawn_mock_tailscaled(&tailscaled_sock);
+    let mut idx = 0usize;
+
+    let alice_req = "GET /api/auth/status HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 100.64.0.1\r\nTailscale-User-Login: alice@example.com\r\nConnection: close\r\n\r\n";
+    let bob_req = "GET /api/auth/status HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 100.64.0.2\r\nTailscale-User-Login: bob@example.com\r\nConnection: close\r\n\r\n";
+
+    // SingleUser non-Mode-A Tailscale allowlist parity.
+    {
+        idx += 1;
+        let serve_sock = dir.path().join(format!("s{idx}.sock"));
+        let cfg = StoreHttpConfig {
+            auth: AuthConfig {
+                tailscale: TailscaleIdentityConfig {
+                    identity_auth: true,
+                    serve_socket: serve_sock.display().to_string(),
+                    tailscaled_socket: tailscaled_sock.display().to_string(),
+                    expected_daemon_uid: Some(uid),
+                    allow_users: vec!["alice@example.com".into()],
+                    read_only_users: vec!["bob@example.com".into()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let srv = StoreHttpServer::builder(Arc::new(MemoryBackend::new()))
+            .config(cfg)
+            .server_auth(StoreServerAuth::with_secret([0x56u8; 32], None))
+            .build()
+            .unwrap();
+        let handle = srv
+            .spawn_tailscale_unix(TailscaleServeUnixListener::bind(&serve_sock, uid).unwrap())
+            .unwrap();
+        let (st, body) = send_raw_unix_http(&serve_sock, alice_req).await;
+        assert_eq!(st, 200, "su alice: {body}");
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["scope"], "owner");
+        let (st, body) = send_raw_unix_http(&serve_sock, bob_req).await;
+        assert_eq!(st, 200, "su bob: {body}");
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["scope"], "read_only");
+        handle.shutdown().await.unwrap();
+    }
+
+    // Non-Mode-A allow_users and read_only_users fail closed on empty-roster MultiUser.
+    for (server_mu, meta_mu) in [(true, false), (false, true)] {
+        for ensure_empty in [false, true] {
+            idx += 1;
+            let ctx = format!("ts-allow server_mu={server_mu} meta_mu={meta_mu} empty={ensure_empty}");
+            let serve_sock = dir.path().join(format!("s{idx}.sock"));
+            let backend = MemoryBackend::new();
+            if ensure_empty {
+                backend.ensure_table_spec(&store_members_table()).unwrap();
+            }
+            if meta_mu {
+                put_node(&backend, "store:meta", &[], json!({ "tenancy": "multi_user" }));
+            }
+            let cfg = StoreHttpConfig {
+                auth: AuthConfig {
+                    tailscale: TailscaleIdentityConfig {
+                        identity_auth: true,
+                        serve_socket: serve_sock.display().to_string(),
+                        tailscaled_socket: tailscaled_sock.display().to_string(),
+                        expected_daemon_uid: Some(uid),
+                        allow_users: vec!["alice@example.com".into()],
+                        read_only_users: vec!["bob@example.com".into()],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let srv = StoreHttpServer::builder(Arc::new(backend.clone()))
+                .config(cfg)
+                .server_auth(
+                    StoreServerAuth::with_secret([0x57u8; 32], None).with_multi_user(server_mu),
+                )
+                .build()
+                .unwrap();
+            let handle = srv
+                .spawn_tailscale_unix(TailscaleServeUnixListener::bind(&serve_sock, uid).unwrap())
+                .unwrap();
+
+            for (who, req) in [("allow_users", alice_req), ("read_only_users", bob_req)] {
+                let (st, body) = send_raw_unix_http(&serve_sock, req).await;
+                assert_eq!(st, 403, "{ctx} {who}: {body}");
+                assert_eq!(
+                    serde_json::from_str::<Value>(&body).unwrap(),
+                    expected_not_active_member_body(),
+                    "{ctx} {who}"
+                );
+            }
+            assert_eq!(store_members_is_populated(&backend), Ok(false), "{ctx}");
+            handle.shutdown().await.unwrap();
+        }
+    }
+
+    // Mode A (auto_claim_owner or owner_login) atomically seeds store_members and still succeeds.
+    for (auto_claim_owner, owner_login) in [(true, ""), (false, "alice@example.com")] {
+        for (server_mu, meta_mu) in [(true, false), (false, true)] {
+            idx += 1;
+            let ctx = format!(
+                "ts-mode-a auto={auto_claim_owner} pin={owner_login} server_mu={server_mu} meta_mu={meta_mu}"
+            );
+            let serve_sock = dir.path().join(format!("s{idx}.sock"));
+            let backend = MemoryBackend::new();
+            if meta_mu {
+                put_node(&backend, "store:meta", &[], json!({ "tenancy": "multi_user" }));
+            }
+            let cfg = StoreHttpConfig {
+                auth: AuthConfig {
+                    tailscale: TailscaleIdentityConfig {
+                        identity_auth: true,
+                        serve_socket: serve_sock.display().to_string(),
+                        tailscaled_socket: tailscaled_sock.display().to_string(),
+                        expected_daemon_uid: Some(uid),
+                        auto_claim_owner,
+                        owner_login: owner_login.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let srv = StoreHttpServer::builder(Arc::new(backend.clone()))
+                .config(cfg)
+                .server_auth(
+                    StoreServerAuth::with_secret([0x58u8; 32], None).with_multi_user(server_mu),
+                )
+                .build()
+                .unwrap();
+            let handle = srv
+                .spawn_tailscale_unix(TailscaleServeUnixListener::bind(&serve_sock, uid).unwrap())
+                .unwrap();
+
+            let (st, body) = send_raw_unix_http(&serve_sock, alice_req).await;
+            assert_eq!(st, 200, "{ctx} alice: {body}");
+            let v: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["principal"], "human:alice", "{ctx}");
+            assert_eq!(v["scope"], "owner", "{ctx}");
+            assert_eq!(store_members_is_populated(&backend), Ok(true), "{ctx}");
+
+            // A second distinct tailnet user remains rejected after the claim.
+            let (bob_st, bob_body) = send_raw_unix_http(&serve_sock, bob_req).await;
+            assert_eq!(bob_st, 403, "{ctx} bob: {bob_body}");
+            handle.shutdown().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn empty_roster_multi_user_separates_weak_etag_viewer_segment_on_read() {
+    let backend = MemoryBackend::new();
+    put_node(&backend, "doc:stable", &["note"], json!({ "v": 1 }));
+
+    let auth = Arc::new(DigestTokenAuthBackend::new("inst-etag-mu"));
+    for (tok, principal, scope, tag) in [
+        ("tok-alice", "human:alice", AuthScope::Owner, None),
+        ("tok-alice-tagged", "human:alice", AuthScope::Owner, Some("prev")),
+        ("tok-team", "agent:team", AuthScope::Peer, None),
+        ("tok-eve", "human:eve", AuthScope::ReadOnly, None),
+    ] {
+        let mut grant = TokenGrant::bearer(Principal::parse(principal).unwrap(), scope);
+        grant.viewer_acl_tag = tag.map(str::to_string);
+        auth.insert(tok, grant).unwrap();
+    }
+
+    let su_handle = StoreHttpServer::builder(Arc::new(backend.clone()))
+        .rev_epoch("etag-mu-epoch")
+        .server_auth(StoreServerAuth::with_secret([0x59u8; 32], None))
+        .auth_backend(auth.clone())
+        .build()
+        .unwrap()
+        .spawn(TcpListener::bind("127.0.0.1:0").await.unwrap())
+        .unwrap();
+    let mu_handle = StoreHttpServer::builder(Arc::new(backend.clone()))
+        .rev_epoch("etag-mu-epoch")
+        .server_auth(StoreServerAuth::with_secret([0x59u8; 32], None).with_multi_user(true))
+        .auth_backend(auth)
+        .build()
+        .unwrap()
+        .spawn(TcpListener::bind("127.0.0.1:0").await.unwrap())
+        .unwrap();
+    let su_base = su_handle.base_url();
+    let mu_base = mu_handle.base_url();
+    let http = no_redirect_client();
+    let read_req = ReadRequest::Read {
+        read: StoreRead::Node {
+            id: "doc:stable".into(),
+        },
+        opts: ReadProjectionOpts::default(),
+    };
+    let read_with_inm = |base: String, tok: &'static str, inm: Option<String>| {
+        let mut req = http
+            .post(format!("{base}/api/v1/read"))
+            .bearer_auth(tok)
+            .json(&read_req);
+        if let Some(etag) = inm {
+            req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+        }
+        req.send()
+    };
+
+    let mut su_etags = HashMap::new();
+    let mut empty_etags = HashMap::new();
+    let tokens = ["tok-alice", "tok-alice-tagged", "tok-team", "tok-eve"];
+
+    for tok in tokens {
+        let r_su = read_with_inm(su_base.clone(), tok, None).await.unwrap();
+        assert_eq!(r_su.status(), StatusCode::OK, "su {tok}");
+        let su_etag = r_su
+            .headers()
+            .get(reqwest::header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            read_with_inm(su_base.clone(), tok, Some(su_etag.clone()))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_MODIFIED,
+            "su repeat {tok}"
+        );
+
+        // Presenting the SingleUser ETag to a server with server_multi_user = true over the
+        // exact same backend and rev_epoch must return 200 (not 304) with a distinct viewer tag.
+        let r_mu = read_with_inm(mu_base.clone(), tok, Some(su_etag.clone()))
+            .await
+            .unwrap();
+        assert_eq!(r_mu.status(), StatusCode::OK, "su -> server_mu {tok}");
+        let mu_etag = r_mu
+            .headers()
+            .get(reqwest::header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let p_su = parse_weak_etag(&su_etag).unwrap();
+        let p_mu = parse_weak_etag(&mu_etag).unwrap();
+        assert_ne!(p_su.viewer, p_mu.viewer, "su vs empty viewer {tok}");
+        assert_eq!(
+            (p_su.domain, p_su.uid, p_su.domain_rev, p_su.viewer_rev, p_su.qhash),
+            (p_mu.domain, p_mu.uid, p_mu.domain_rev, p_mu.viewer_rev, p_mu.qhash),
+            "only viewer segment should differ for {tok}"
+        );
+
+        su_etags.insert(tok, su_etag);
+        empty_etags.insert(tok, mu_etag);
+    }
+
+    // Pre-existing viewer_acl_tag stays preserved alongside mu:unseeded:Owner.
+    assert_ne!(
+        parse_weak_etag(&empty_etags["tok-alice"]).unwrap().viewer,
+        parse_weak_etag(&empty_etags["tok-alice-tagged"]).unwrap().viewer,
+    );
+
+    // Flipping store:meta to MultiUser on the original server also invalidates the SingleUser ETag.
+    put_node(&backend, "store:meta", &[], json!({ "tenancy": "multi_user" }));
+    for tok in tokens {
+        let r_meta = read_with_inm(su_base.clone(), tok, Some(su_etags[tok].clone()))
+            .await
+            .unwrap();
+        assert_eq!(r_meta.status(), StatusCode::OK, "su -> meta_mu {tok}");
+        let meta_etag = r_meta
+            .headers()
+            .get(reqwest::header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            parse_weak_etag(&meta_etag).unwrap().viewer,
+            parse_weak_etag(&empty_etags[tok]).unwrap().viewer,
+            "meta_mu matches server_mu empty viewer {tok}"
+        );
+    }
+
+    // Populating store_members moves every caller to a third distinct viewer segment.
+    ensure_and_upsert_member(&backend, "human:alice", "owner", "active");
+    for tok in tokens {
+        let r_pop = read_with_inm(mu_base.clone(), tok, Some(empty_etags[tok].clone()))
+            .await
+            .unwrap();
+        assert_eq!(r_pop.status(), StatusCode::OK, "empty -> populated {tok}");
+        let pop_etag = r_pop
+            .headers()
+            .get(reqwest::header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let viewers = std::collections::BTreeSet::from([
+            parse_weak_etag(&su_etags[tok]).unwrap().viewer,
+            parse_weak_etag(&empty_etags[tok]).unwrap().viewer,
+            parse_weak_etag(&pop_etag).unwrap().viewer,
+        ]);
+        assert_eq!(viewers.len(), 3, "distinct viewer segments for {tok}");
+    }
+
+    su_handle.shutdown().await.unwrap();
+    mu_handle.shutdown().await.unwrap();
 }

@@ -5,7 +5,7 @@ cmd = ["impromptu-models"]
 handshake = true
 handshake_timeout_ms = 15000
 description = "L1 model catalog, pure catalog/quota/usage wire contracts, branch-local virtual-model router, advisor tool, normalized Store quota/catalog applier, and decoupled QuotaGuard policy."
-emits = ["catalog.delta", "trace.quota_cooldown", "trace.quota_warning"]
+emits = ["catalog.delta", "trace.quota_cooldown", "trace.quota_warning", "model.advisor.completed"]
 
 [config_schema]
 type = "object"
@@ -84,6 +84,7 @@ default_enabled = true
 on = ["catalog.delta", "models.refresh", "model.swap", "model.fork", "model.call", "model.done", "model.error", "*.discovered", "*.usage"]
 # L1 `models` owns the `<provider>.discovered` discovery event contract so all
 # `model_provider` plugins can stay opt-in (`default_enabled = false`) cleanly.
+emits = ["model.advisor.completed"]
 lifecycle_emits = ["models.refresh", "catalog.delta", "model.swap", "model.fork", "*.discovered"]
 state_reads = ["model_hint", "models.active", "models.branch", "models.virtual.*", "tape"]
 state_writes = ["model_hint", "models.active", "models.branch", "models.virtual.*"]
@@ -215,7 +216,7 @@ write = ["quota.mark.*", "quota.cleared.*", "quota.budget", "model_hint", "model
 
 [capabilities]
 allow = ["models", "tools", "events.blocking", "events.observe", "events.emit", "tables"]
-emit_allow = ["catalog.delta", "trace.quota_cooldown", "trace.quota_warning", "quota.cleared", "quota.updated", "model.swap", "model.fork"]
+emit_allow = ["catalog.delta", "trace.quota_cooldown", "trace.quota_warning", "quota.cleared", "quota.updated", "model.swap", "model.fork", "model.advisor.completed"]
 read_tables = ["models", "quota_profiles", "quota_snapshots"]
 write_tables = ["models", "quota_profiles", "quota_snapshots"]
 allow_in_subagent = true
@@ -340,7 +341,7 @@ title = "Quota"
 description = "Open shared-slot Quota, guardrails & historical telemetry view."
 icon = "gauge"
 aria_label = "Quota"
-nav = "primary"
+nav = "none"
 nav_order = 50
 nav_widget = "models.quota_pill"
 default_priority = 50

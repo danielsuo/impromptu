@@ -251,6 +251,15 @@ async function startServer(opts: StartServerOptions = {}): Promise<StartedServer
       if (!ready) await new Promise((r) => setTimeout(r, 100));
     }
     assert.equal(ready, true, `imp ui did not become ready: ${log}`);
+    await fetch(`${baseUrl}/stores/default/api/v1/commit`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', Origin: baseUrl },
+      body: JSON.stringify({
+        client_op_id: 'plugin-owned-pages-cdp-seed-prefs',
+        preconditions: [{ NodeVersion: { id: 'state:human:owner:ui.prefs', expected: 0 } }],
+        ops: [{ PutNode: { id: 'state:human:owner:ui.prefs', tags: ['state', 'visibility:self'], owner: 'human:owner', body: { nav_rail: { order: ['chat', 'brief', 'tasks', 'agents', 'quota', 'settings'] } } } }],
+      }),
+    }).catch(() => undefined);
   } catch (err) {
     await stopProc(proc);
     rmSync(tmpDir, { recursive: true, force: true });

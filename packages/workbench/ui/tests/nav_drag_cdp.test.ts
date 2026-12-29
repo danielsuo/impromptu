@@ -353,6 +353,8 @@ describe('drag views from /?view=views onto desktop & mobile nav bar CDP (task-4
     await setVp(1440, 900, false);
     await cdp.send('Page.navigate', { url: `${baseUrl}/?view=views` });
     await waitViewsReady();
+    assert.deepEqual(await getSlots(), ['chat', 'brief', 'settings']);
+    await ev(`for (const id of ['tasks', 'agents', 'quota']) window.__impWorkbench.nav.setPinned(id, true, { silent: true });`);
     assert.deepEqual(await getSlots(), DEFAULT_SLOTS);
     await assertCleanDragResidue('initial');
     await resetCls();
@@ -506,7 +508,7 @@ describe('drag views from /?view=views onto desktop & mobile nav bar CDP (task-4
     }
 
     // 1024x768 collapsed rail + reduced motion + RTL.
-    await ev(`window.__impWorkbench.nav.reset({ silent: true });`);
+    await ev(`window.__impWorkbench.nav.reset({ silent: true }); for (const id of ['tasks', 'agents', 'quota']) window.__impWorkbench.nav.setPinned(id, true, { silent: true });`);
     await setVp(1024, 768, false);
     await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
     await ev(`await window.__impWorkbench.dispatcher.dispatch('workbench.nav.toggle_rail', { expanded: false }); document.documentElement.dir = 'rtl'; await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));`);
@@ -535,13 +537,13 @@ describe('drag views from /?view=views onto desktop & mobile nav bar CDP (task-4
     await assertLayoutOk('1024x768 collapsed RTL', false);
     await assertCleanDragResidue('after 1024 collapsed RTL drop');
 
-    await ev(`document.documentElement.removeAttribute('dir'); await window.__impWorkbench.dispatcher.dispatch('workbench.nav.toggle_rail', { expanded: true }); window.__impWorkbench.nav.reset({ silent: true });`);
+    await ev(`document.documentElement.removeAttribute('dir'); await window.__impWorkbench.dispatcher.dispatch('workbench.nav.toggle_rail', { expanded: true }); window.__impWorkbench.nav.reset({ silent: true }); for (const id of ['tasks', 'agents', 'quota']) window.__impWorkbench.nav.setPinned(id, true, { silent: true });`);
     await cdp.send('Emulation.setEmulatedMedia', { features: [] });
   });
 
   it('2. promoted & unpromoted user View Classes: exact slot, 0 ms optimistic slot, live /?view=v_<slug>, single Undo, API/403 rollback, guards & Pin parity', async () => {
     await setVp(1440, 900, false);
-    await ev(`window.__impWorkbench.nav.reset({ silent: true });`);
+    await ev(`window.__impWorkbench.nav.reset({ silent: true }); for (const id of ['tasks', 'agents', 'quota']) window.__impWorkbench.nav.setPinned(id, true, { silent: true });`);
     // Seed promoted (page_nav=none), unpromoted declarative, grid-only, and tainted classes.
     await apiJson('POST', '/api/views/classes', {
       slug: 'drag-promo', title: 'Drag Promo', paradigm: 'imp.markdown@1', spec: { title: 'Promo', content: 'Promo body' },
@@ -739,7 +741,7 @@ describe('drag views from /?view=views onto desktop & mobile nav bar CDP (task-4
     await waitFor(`Boolean([...document.querySelectorAll('imp-toast[undo]')].find((t) => !t.dismissed && (t.message || '').includes('Drag Fresh')))`, 'Pin button Undo toast');
     await ev(`[...document.querySelectorAll('imp-toast[undo]')].find((t) => !t.dismissed && (t.message || '').includes('Drag Fresh')).triggerUndo();`);
     await waitFor(`!window.__impWorkbench.inspect().pages.includes('v_drag-fresh')`, 'Pin button Undo removes v_drag-fresh');
-    await ev(`window.__impWorkbench.nav.reset({ silent: true });`);
+    await ev(`window.__impWorkbench.nav.reset({ silent: true }); for (const id of ['tasks', 'agents', 'quota']) window.__impWorkbench.nav.setPinned(id, true, { silent: true });`);
   });
 
   it('3. mobile 443x862 & 375x812: vertical touch scroll, <= 20px OS edge, long-press drag to exact slot + More spill, drop onto More, RTL, >= 44px, 0px overflow & CLS <= 0.01', async () => {
@@ -749,12 +751,12 @@ describe('drag views from /?view=views onto desktop & mobile nav bar CDP (task-4
         slug: `scroll-pad-${i}`, title: `Scroll Pad ${i}`, paradigm: 'imp.markdown@1', spec: { title: `P${i}`, content: `Pad ${i}` },
       });
     }
-    await ev(`window.__impWorkbench.nav.reset({ silent: true }); window.__impWorkbench.navigateView('views');`);
+    await ev(`window.__impWorkbench.nav.reset({ silent: true }); for (const id of ['tasks', 'agents', 'quota']) window.__impWorkbench.nav.setPinned(id, true, { silent: true }); window.__impWorkbench.navigateView('views');`);
     await waitFor(`Boolean(document.querySelector('[data-class-id="vc_scroll-pad-5"]'))`, 'scroll pad rows rendered');
 
     for (const [w, h] of [[443, 862], [375, 812]] as const) {
       await setVp(w, h, true);
-      await ev(`window.__impWorkbench.nav.reset({ silent: true }); document.querySelector('.vw-catalog .vw-scroll').scrollTop = 0;`);
+      await ev(`window.__impWorkbench.nav.reset({ silent: true }); for (const id of ['tasks', 'agents', 'quota']) window.__impWorkbench.nav.setPinned(id, true, { silent: true }); document.querySelector('.vw-catalog .vw-scroll').scrollTop = 0;`);
       await clearToasts();
       await resetCls();
       assert.deepEqual(await getSlots(), DEFAULT_MOBILE_SLOTS);

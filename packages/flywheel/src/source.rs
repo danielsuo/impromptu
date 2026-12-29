@@ -220,6 +220,9 @@ pub(crate) fn build_source_with_context(
             true,
             peer,
         )?))),
+        "feature_map" => Ok(Some(Arc::new(crate::feature_map::FeatureMapSource::new(
+            cfg.clone(),
+        )?))),
         "command" => Ok(Some(Arc::new(CommandSource::new(cfg.clone())?))),
         "self" | "external" => Ok(None),
         other => Err(format!(

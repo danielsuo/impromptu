@@ -1,32 +1,46 @@
-//! Outbound-only `imp agent` CLI, fail-closed multi-store bipartite pool
-//! ([`AgentStorePool`]), and zero-interrupt `imp store --http` SSE/lease loop.
+//! Outbound-only `imp agent` CLI, fail-closed multi-backend, multi-store pool
+//! ([`AgentStorePool`]), and event-watch/lease loop.
 //!
-//! Performs a strictly subsystem-scoped boot: zero UI asset registration, zero
-//! `imp_ui` HTTP listeners, zero inbound TCP sockets, and zero direct SQLite or
-//! Postgres drivers/credentials.
+//! Connects cleanly to `http(s)://` (`HttpStoreBackend`), `postgres(ql)://`
+//! (local Unix socket or remote TCP+TLS via `impromptu_postgres_store`),
+//! `sqlite://` / local file paths, `memory://`, and registered/OOP store
+//! plugins via [`AgentStoreTarget`]. Performs a strictly subsystem-scoped boot:
+//! zero UI asset registration, zero `imp_ui` HTTP listeners, and zero inbound
+//! TCP sockets (and when targeting `http(s)://`, opens zero local DB files or
+//! drivers).
 
 use crate::cli::{AgentCli, EngineCommand, EngineOpts, OutputFormat};
 use crate::scope_binding::{attach_scope_token_to_http_config, read_scope_token_from_env};
 use crate::store_server::{
-    debug_env_var_name, read_bounded_text_file, read_non_empty_env, sanitize_parse_message,
-    try_run_store_cli_from_env, validate_env_var_name,
+    debug_env_var_name, open_plugin_store_blocking, open_postgres_config_blocking,
+    read_bounded_text_file, read_non_empty_env, resolve_http_bearer_from_env_or_config,
+    sanitize_parse_message, try_run_store_cli_from_env, validate_env_var_name,
+    wrap_opened_http_store, StoreBackendRegistry,
 };
 use async_trait::async_trait;
 use clap::{Args, Parser};
 use crate::runtime::spawn_signal_shutdown;
 use impromptu_core::pkg::runtime::is_loopback_host;
-use impromptu_postgres_store::validate_argv_url_no_password;
+use impromptu_postgres_store::{
+    read_password_secret_file, validate_argv_url_no_password, PostgresConfig, PostgresStoreOptions,
+};
 use impromptu_store::adapter::StoreAccessMode;
 use impromptu_store::backend::is_valid_store_uid;
 use impromptu_store::{
-    generate_store_secret, redact_store_uri, redact_uri_passwords_in_text, validate_identifier,
-    Caller, CommitError, CommitMeta, CommitOp, CommitResult, Precondition, Store, StoreBackend,
-    StoreEvent, StoreRouter, StoreSlot, StoreSyncMeta,
+    generate_store_secret, is_memory_target, is_remote_store_target, read_store_secret_file,
+    redact_store_url_secrets, redact_uri_passwords_in_text, resolve_store_url_from_env_lookup,
+    validate_identifier, Caller, CommitError, CommitMeta, CommitOp, CommitResult,
+    MemoryStoreServerOpener, Precondition, RedactedStoreUrl, Store, StoreBackend,
+    StoreBackendKind, StoreConfig, StoreEvent, StoreOpenParams, StoreRouter, StoreServerAuth,
+    StoreServerOpener, StoreSlot, StoreSyncMeta, StoreTarget, STORE_ENV_PASSWORD_FILE,
+    STORE_ENV_TOKEN, STORE_ENV_TOKEN_FILE, STORE_ENV_URL, STORE_ENV_URL_FILE,
 };
 use impromptu_store_http::{
+    acquire_lease_on_store, classify_resync_reason, release_lease_on_store, renew_lease_on_store,
     validate_http_base_url, AuthStatusResponse, BearerToken, HelloResponse, HttpEventStream,
     HttpStoreBackend, HttpStoreClientConfig, HttpStoreError, HttpWatchOptions, LeaseAcquireRequest,
-    LeaseReleaseRequest, LeaseRenewRequest, LeaseResponse, ReconnectBackoff, SseMessage,
+    LeaseReleaseRequest, LeaseRenewRequest, LeaseResponse, ReconnectBackoff, ResyncReason,
+    SseHello, SseMessage, SseResync,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -56,19 +70,32 @@ const DEFAULT_RETRY_ATTEMPTS: usize = 16;
 const LEASE_RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
 const SSE_FANIN_CAPACITY: usize = 256;
 const DEFAULT_AFTER_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
+const DIRECT_WATCH_CATCHUP_INTERVAL: Duration = Duration::from_millis(500);
+const DIRECT_WATCH_BATCH_LIMIT: usize = 256;
+const DIRECT_WATCH_MAX_GAP: u64 = 2_000;
 const REDACTED: &str = "<redacted>";
+const STORE_URL_SECRET_HINT: &str =
+    "IMP_STORE_URL, IMP_STORE_URL_FILE, --store-url-file, or IMP_STORE_PASSWORD_FILE";
 
 /// CLI arguments for `imp agent` (`EngineCommand::Agent`).
 ///
 /// Secrets are never accepted on `argv`: `--store-token-env` and
 /// `--secondary-token-env` accept only environment variable names, URLs reject
-/// embedded passwords, and all `Debug` output redacts sensitive fields.
+/// embedded passwords/tokens, and all `Debug` output redacts sensitive fields.
 #[derive(Args, Clone, Default, PartialEq, Eq)]
 pub struct AgentArgs {
-    /// Primary Store HTTP(S) base URL (mutually exclusive with `--stores-config`).
-    #[arg(long = "store-url", value_name = "URL", conflicts_with = "stores_config")]
+    /// Primary Store target (`http(s)://`, `postgres(ql)://`, `sqlite://`, local path, `memory://`,
+    /// or `<plugin>://`) without embedded credentials (mutually exclusive with `--stores-config`
+    /// and `--store-url-file`).
+    #[arg(long = "store-url", value_name = "URL", conflicts_with_all = ["stores_config", "store_url_file"])]
     pub store_url: Option<String>,
-    /// Environment variable name holding the primary Store Bearer token (never pass a raw secret).
+    /// Path to a regular file holding the primary Store target URL (keeps credentials out of `argv`).
+    #[arg(long = "store-url-file", value_name = "PATH", conflicts_with_all = ["stores_config", "store_url"])]
+    pub store_url_file: Option<PathBuf>,
+    /// Path to a regular file holding the primary PostgreSQL Store password when omitted from the URL.
+    #[arg(long = "store-password-file", value_name = "PATH", conflicts_with = "stores_config")]
+    pub store_password_file: Option<PathBuf>,
+    /// Environment variable name holding the primary HTTP Store Bearer token (never pass a raw secret).
     #[arg(long = "store-token-env", value_name = "VAR", conflicts_with = "stores_config")]
     pub store_token_env: Option<String>,
     /// Optional pinned 32-hex-char `store_uid` for the primary Store.
@@ -77,13 +104,13 @@ pub struct AgentArgs {
     /// Repeatable secondary Store attachment (`<id>=<url>`).
     #[arg(long = "secondary-store", value_name = "ID=URL", conflicts_with = "stores_config")]
     pub secondary_stores: Vec<String>,
-    /// Repeatable secondary Store Bearer token env-var mapping (`<id>=<VAR>`).
+    /// Repeatable secondary HTTP Store Bearer token env-var mapping (`<id>=<VAR>`).
     #[arg(long = "secondary-token-env", value_name = "ID=VAR", conflicts_with = "stores_config")]
     pub secondary_token_envs: Vec<String>,
     /// TOML or JSON config file binding primary and 0..N secondary Stores (`deny_unknown_fields`).
     #[arg(long = "stores-config", value_name = "PATH")]
     pub stores_config: Option<PathBuf>,
-    /// Agent identity name (canonicalized as `agent:<name>`).
+    /// Agent identity name (canonicalized as `agent:<name>`; required for non-HTTP primary stores).
     #[arg(long)]
     pub name: Option<String>,
     /// Optional agent role label (e.g. `worker`, `reviewer`, `lead`).
@@ -92,19 +119,22 @@ pub struct AgentArgs {
     /// Opt-in flag allowing plaintext `http://` to non-loopback hosts (use `https://` in production).
     #[arg(long = "allow-insecure-http")]
     pub allow_insecure_http: bool,
+    /// Opt-in dev/test flag allowing `sslmode=disable|prefer` on non-loopback TCP PostgreSQL hosts.
+    #[arg(long = "allow-insecure-tls")]
+    pub allow_insecure_tls: bool,
     /// Connect, verify auth/handshake and optional lease, print status, and exit cleanly.
     #[arg(long, conflicts_with = "keep_alive")]
     pub once: bool,
-    /// Keep running as a standing SSE-subscribing peer until SIGINT/SIGTERM (default when `--once` is omitted).
+    /// Keep running as a standing event-subscribing peer until SIGINT/SIGTERM (default when `--once` is omitted).
     #[arg(long = "keep-alive")]
     pub keep_alive: bool,
 }
 
 fn debug_secondary_entry(raw: &str) -> String {
     if let Some((id, rest)) = raw.split_once('=') {
-        format!("{id}={}", redact_store_uri(rest))
+        format!("{id}={}", redact_store_url_secrets(rest))
     } else {
-        redact_store_uri(raw)
+        redact_store_url_secrets(raw)
     }
 }
 
@@ -123,7 +153,9 @@ impl fmt::Debug for AgentArgs {
         let sec_envs: Vec<String> =
             self.secondary_token_envs.iter().map(|s| debug_secondary_env_entry(s)).collect();
         f.debug_struct("AgentArgs")
-            .field("store_url", &self.store_url.as_deref().map(redact_store_uri))
+            .field("store_url", &self.store_url.as_deref().map(redact_store_url_secrets))
+            .field("store_url_file", &self.store_url_file)
+            .field("store_password_file", &self.store_password_file)
             .field("store_token_env", &self.store_token_env.as_deref().map(debug_env_var_name))
             .field("store_uid", &self.store_uid)
             .field("secondary_stores", &sec_stores)
@@ -132,6 +164,7 @@ impl fmt::Debug for AgentArgs {
             .field("name", &self.name)
             .field("role", &self.role)
             .field("allow_insecure_http", &self.allow_insecure_http)
+            .field("allow_insecure_tls", &self.allow_insecure_tls)
             .field("once", &self.once)
             .field("keep_alive", &self.keep_alive)
             .finish()
@@ -142,6 +175,10 @@ impl fmt::Debug for AgentArgs {
 #[derive(Clone, Default)]
 pub struct AgentCliOpts<'a> {
     pub store_url: Option<&'a str>,
+    pub store_url_file: Option<&'a Path>,
+    pub store_password_file: Option<&'a Path>,
+    pub store_path: Option<&'a Path>,
+    pub config_path: Option<&'a Path>,
     pub store_token_env: Option<&'a str>,
     pub store_uid: Option<&'a str>,
     pub scope_id: Option<&'a str>,
@@ -152,6 +189,7 @@ pub struct AgentCliOpts<'a> {
     pub name: Option<&'a str>,
     pub role: Option<&'a str>,
     pub allow_insecure_http: bool,
+    pub allow_insecure_tls: bool,
     pub once: bool,
     pub keep_alive: bool,
     pub output_format: OutputFormat,
@@ -164,7 +202,14 @@ impl fmt::Debug for AgentCliOpts<'_> {
         let sec_envs: Vec<String> =
             self.secondary_token_envs.iter().map(|s| debug_secondary_env_entry(s)).collect();
         f.debug_struct("AgentCliOpts")
-            .field("store_url", &self.store_url.map(redact_store_uri))
+            .field("store_url", &self.store_url.map(redact_store_url_secrets))
+            .field("store_url_file", &self.store_url_file)
+            .field("store_password_file", &self.store_password_file)
+            .field(
+                "store_path",
+                &self.store_path.map(|p| redact_store_url_secrets(&p.to_string_lossy())),
+            )
+            .field("config_path", &self.config_path)
             .field("store_token_env", &self.store_token_env.map(debug_env_var_name))
             .field("store_uid", &self.store_uid)
             .field("scope_id", &self.scope_id)
@@ -175,6 +220,7 @@ impl fmt::Debug for AgentCliOpts<'_> {
             .field("name", &self.name)
             .field("role", &self.role)
             .field("allow_insecure_http", &self.allow_insecure_http)
+            .field("allow_insecure_tls", &self.allow_insecure_tls)
             .field("once", &self.once)
             .field("keep_alive", &self.keep_alive)
             .field("output_format", &self.output_format)
@@ -191,6 +237,10 @@ impl AgentArgs {
     ) -> AgentCliOpts<'a> {
         AgentCliOpts {
             store_url: self.store_url.as_deref(),
+            store_url_file: self.store_url_file.as_deref(),
+            store_password_file: self.store_password_file.as_deref(),
+            store_path: engine.store.as_deref(),
+            config_path: engine.config.as_deref(),
             store_token_env: self.store_token_env.as_deref(),
             store_uid: self.store_uid.as_deref(),
             scope_id: engine.scope_id.as_deref(),
@@ -201,6 +251,7 @@ impl AgentArgs {
             name: self.name.as_deref().or(engine.principal.as_deref()),
             role: self.role.as_deref().or(global_role),
             allow_insecure_http: self.allow_insecure_http,
+            allow_insecure_tls: self.allow_insecure_tls,
             once: self.once,
             keep_alive: self.keep_alive,
             output_format: engine.output_format,
@@ -209,11 +260,23 @@ impl AgentArgs {
 }
 
 /// Single Store endpoint entry inside [`StoresFileConfig`].
-#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StoreEndpointConfig {
-    pub url: String,
-    pub token_env: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub url_file: Option<PathBuf>,
+    #[serde(default)]
+    pub token_env: Option<String>,
+    #[serde(default)]
+    pub token_file: Option<PathBuf>,
+    #[serde(default)]
+    pub password_file: Option<PathBuf>,
+    #[serde(default)]
+    pub password_env: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
     /// Optional env var holding a signed `st1.*` `ScopeToken` attached via
     /// `HttpStoreClientConfig::with_scope_token` (never a raw token value).
     #[serde(default)]
@@ -229,10 +292,15 @@ pub struct StoreEndpointConfig {
 impl fmt::Debug for StoreEndpointConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let failover_redacted: Vec<String> =
-            self.failover_urls.iter().map(|u| redact_store_uri(u)).collect();
+            self.failover_urls.iter().map(|u| redact_store_url_secrets(u)).collect();
         f.debug_struct("StoreEndpointConfig")
-            .field("url", &redact_store_uri(&self.url))
-            .field("token_env", &debug_env_var_name(&self.token_env))
+            .field("url", &self.url.as_deref().map(redact_store_url_secrets))
+            .field("url_file", &self.url_file)
+            .field("token_env", &self.token_env.as_deref().map(debug_env_var_name))
+            .field("token_file", &self.token_file)
+            .field("password_file", &self.password_file)
+            .field("password_env", &self.password_env.as_deref().map(debug_env_var_name))
+            .field("scope", &self.scope)
             .field(
                 "scope_token_env",
                 &self.scope_token_env.as_deref().map(debug_env_var_name),
@@ -250,6 +318,8 @@ impl fmt::Debug for StoreEndpointConfig {
 pub struct StoresFileConfig {
     #[serde(default)]
     pub allow_insecure_http: bool,
+    #[serde(default)]
+    pub allow_insecure_tls: bool,
     pub primary: StoreEndpointConfig,
     #[serde(default)]
     pub secondary: BTreeMap<String, StoreEndpointConfig>,
@@ -259,9 +329,88 @@ impl fmt::Debug for StoresFileConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StoresFileConfig")
             .field("allow_insecure_http", &self.allow_insecure_http)
+            .field("allow_insecure_tls", &self.allow_insecure_tls)
             .field("primary", &self.primary)
             .field("secondary", &self.secondary)
             .finish()
+    }
+}
+
+/// Typed, validated, credential-redacting backend target resolved from [`StoreTarget`] for
+/// [`AgentStorePool`].
+#[derive(Clone, PartialEq)]
+pub enum AgentStoreTarget {
+    Http(Box<HttpStoreClientConfig>),
+    Sqlite(PathBuf),
+    Memory,
+    Postgres(Box<PostgresConfig>),
+    Plugin {
+        kind: StoreBackendKind,
+        target: RedactedStoreUrl,
+        scope: Option<String>,
+    },
+}
+
+impl AgentStoreTarget {
+    pub fn backend_kind(&self) -> &str {
+        match self {
+            Self::Http(_) => "http",
+            Self::Sqlite(_) => "sqlite",
+            Self::Memory => "memory",
+            Self::Postgres(_) => "postgres",
+            Self::Plugin { kind, .. } => kind.as_str(),
+        }
+    }
+
+    pub fn is_http(&self) -> bool {
+        matches!(self, Self::Http(_))
+    }
+
+    pub fn http_client(&self) -> Option<&HttpStoreClientConfig> {
+        match self {
+            Self::Http(c) => Some(c.as_ref()),
+            _ => None,
+        }
+    }
+
+    pub fn postgres_config(&self) -> Option<&PostgresConfig> {
+        match self {
+            Self::Postgres(c) => Some(c.as_ref()),
+            _ => None,
+        }
+    }
+
+    pub fn redacted_url(&self) -> String {
+        match self {
+            Self::Http(c) => redact_store_url_secrets(&c.base_url),
+            Self::Sqlite(p) => format!("sqlite://{}", p.display()),
+            Self::Memory => "memory://".to_string(),
+            Self::Postgres(c) => c.redacted_url(),
+            Self::Plugin { target, .. } => target.redacted(),
+        }
+    }
+}
+
+impl fmt::Debug for AgentStoreTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Http(c) => f.debug_tuple("Http").field(c).finish(),
+            Self::Sqlite(p) => f.debug_tuple("Sqlite").field(p).finish(),
+            Self::Memory => f.write_str("Memory"),
+            Self::Postgres(c) => f.debug_tuple("Postgres").field(c).finish(),
+            Self::Plugin { kind, target, scope } => f
+                .debug_struct("Plugin")
+                .field("kind", kind)
+                .field("target", target)
+                .field("scope", scope)
+                .finish(),
+        }
+    }
+}
+
+impl fmt::Display for AgentStoreTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.redacted_url())
     }
 }
 
@@ -269,18 +418,28 @@ impl fmt::Debug for StoresFileConfig {
 #[derive(Clone, PartialEq)]
 pub struct AgentStoreEndpointConfig {
     pub id: String,
-    pub client: HttpStoreClientConfig,
+    pub target: AgentStoreTarget,
     pub allow_insecure_http: bool,
+    pub allow_insecure_tls: bool,
+    pub config_path: Option<PathBuf>,
     pub store_uid: Option<String>,
     pub read_only: bool,
+}
+
+impl AgentStoreEndpointConfig {
+    pub fn http_client(&self) -> Option<&HttpStoreClientConfig> {
+        self.target.http_client()
+    }
 }
 
 impl fmt::Debug for AgentStoreEndpointConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AgentStoreEndpointConfig")
             .field("id", &self.id)
-            .field("client", &self.client)
+            .field("target", &self.target)
             .field("allow_insecure_http", &self.allow_insecure_http)
+            .field("allow_insecure_tls", &self.allow_insecure_tls)
+            .field("config_path", &self.config_path)
             .field("store_uid", &self.store_uid)
             .field("read_only", &self.read_only)
             .finish()
@@ -293,6 +452,7 @@ pub struct AgentStorePoolConfig {
     pub agent_name: Option<String>,
     pub role: Option<String>,
     pub allow_insecure_http: bool,
+    pub allow_insecure_tls: bool,
     pub primary: AgentStoreEndpointConfig,
     pub secondary: Vec<AgentStoreEndpointConfig>,
 }
@@ -303,23 +463,32 @@ impl fmt::Debug for AgentStorePoolConfig {
             .field("agent_name", &self.agent_name)
             .field("role", &self.role)
             .field("allow_insecure_http", &self.allow_insecure_http)
+            .field("allow_insecure_tls", &self.allow_insecure_tls)
             .field("primary", &self.primary)
             .field("secondary", &self.secondary)
             .finish()
     }
 }
 
-/// Live outbound-only connection to one `imp store --http` instance inside [`AgentStorePool`].
+#[derive(Clone)]
+struct BoundHttpMeta {
+    backend: Arc<HttpStoreBackend>,
+    hello: HelloResponse,
+    auth_status: AuthStatusResponse,
+}
+
+/// Live connection to one Store instance (HTTP, PostgreSQL, SQLite, memory, or OOP plugin)
+/// inside [`AgentStorePool`].
 #[derive(Clone)]
 pub struct BoundStore {
     id: String,
     primary: bool,
     read_only: bool,
+    backend_kind: String,
     base_url: String,
-    backend: Arc<HttpStoreBackend>,
+    caller_principal: String,
+    http: Option<BoundHttpMeta>,
     store: Store,
-    hello: HelloResponse,
-    auth_status: AuthStatusResponse,
     sync_meta: StoreSyncMeta,
 }
 
@@ -329,8 +498,9 @@ impl fmt::Debug for BoundStore {
             .field("id", &self.id)
             .field("primary", &self.primary)
             .field("read_only", &self.read_only)
-            .field("base_url", &redact_store_uri(&self.base_url))
-            .field("principal", &self.auth_status.principal.as_str())
+            .field("backend_kind", &self.backend_kind)
+            .field("base_url", &redact_store_url_secrets(&self.base_url))
+            .field("principal", &self.caller_principal)
             .field("store_uid", &self.sync_meta.store_uid)
             .field("head_seq", &self.sync_meta.head_seq)
             .finish()
@@ -350,24 +520,29 @@ impl BoundStore {
         self.read_only
     }
 
+    pub fn backend_kind(&self) -> &str {
+        &self.backend_kind
+    }
+
+    /// Returns the credential-redacted endpoint URL/target for this bound Store.
     pub fn base_url(&self) -> &str {
         &self.base_url
     }
 
-    pub fn backend(&self) -> &Arc<HttpStoreBackend> {
-        &self.backend
+    pub fn http_backend(&self) -> Option<&Arc<HttpStoreBackend>> {
+        self.http.as_ref().map(|h| &h.backend)
     }
 
     pub fn store(&self) -> &Store {
         &self.store
     }
 
-    pub fn hello(&self) -> &HelloResponse {
-        &self.hello
+    pub fn hello(&self) -> Option<&HelloResponse> {
+        self.http.as_ref().map(|h| &h.hello)
     }
 
-    pub fn auth_status(&self) -> &AuthStatusResponse {
-        &self.auth_status
+    pub fn auth_status(&self) -> Option<&AuthStatusResponse> {
+        self.http.as_ref().map(|h| &h.auth_status)
     }
 
     pub fn sync_meta(&self) -> &StoreSyncMeta {
@@ -375,12 +550,42 @@ impl BoundStore {
     }
 
     pub fn caller_principal(&self) -> &str {
-        self.auth_status.principal.as_str()
+        &self.caller_principal
+    }
+}
+
+/// Unified event stream over either an HTTP SSE stream or a direct/OOP `StoreBackend`
+/// subscription (`subscribe_all` + bounded cursor catch-up).
+pub enum AgentEventStream {
+    Http(HttpEventStream),
+    Direct(DirectEventStream),
+}
+
+/// Direct `StoreBackend` event subscription pump (cancels its background task on drop).
+pub struct DirectEventStream {
+    rx: mpsc::Receiver<SseMessage>,
+    stop: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for DirectEventStream {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        self.task.abort();
+    }
+}
+
+impl AgentEventStream {
+    pub async fn recv(&mut self) -> Option<SseMessage> {
+        match self {
+            Self::Http(s) => s.recv().await,
+            Self::Direct(s) => s.rx.recv().await,
+        }
     }
 }
 
 /// Multi-store outbound bipartite connection pool binding 1 primary Store and
-/// 0..N secondary Stores via isolated [`HttpStoreBackend`] instances.
+/// 0..N secondary Stores via credential-isolated backend instances.
 #[derive(Clone)]
 pub struct AgentStorePool {
     agent_name: String,
@@ -570,55 +775,311 @@ fn parse_stores_config_file(path: &Path) -> Result<StoresFileConfig, String> {
     }
 }
 
+fn load_bearer_from_file(
+    field: &str,
+    store_id: &str,
+    path: &Path,
+) -> Result<(BearerToken, bool), String> {
+    let secret = read_store_secret_file(field, path)?;
+    let is_scope_token = secret.as_str().starts_with(impromptu_store::SCOPE_TOKEN_PREFIX);
+    let bearer = BearerToken::new(secret.as_str()).map_err(|e| {
+        format!(
+            "invalid Bearer token in {field} '{}' for store '{store_id}': {e}",
+            path.display()
+        )
+    })?;
+    Ok((bearer, is_scope_token))
+}
+
+struct EndpointResolveCtx<'a> {
+    flag: &'a str,
+    token_flag: &'a str,
+    scope_token_flag: &'a str,
+    from_argv: bool,
+    allow_ambient_creds: bool,
+    allow_insecure_http: bool,
+    allow_insecure_tls: bool,
+    config_path: Option<&'a Path>,
+}
+
+fn reject_http_only_fields(id: &str, kind: &str, ep: &StoreEndpointConfig) -> Result<(), String> {
+    if ep.token_env.is_some() || ep.token_file.is_some() {
+        return Err(format!(
+            "store '{id}' ({kind}) does not accept HTTP Bearer token_env/token_file (use {STORE_ENV_PASSWORD_FILE} / password_file / url_file for PostgreSQL)"
+        ));
+    }
+    if !ep.failover_urls.is_empty() {
+        return Err(format!(
+            "store '{id}' ({kind}) does not support failover_urls (HTTP stores only)"
+        ));
+    }
+    if ep.scope_token_env.is_some() {
+        return Err(format!(
+            "store '{id}' ({kind}) does not support --scope-token-env / scope_token_env in 'imp agent' (connect via an HTTP Store or use 'imp --scope-id')"
+        ));
+    }
+    Ok(())
+}
+
+fn reject_postgres_only_fields(id: &str, kind: &str, ep: &StoreEndpointConfig) -> Result<(), String> {
+    if ep.password_file.is_some() || ep.password_env.is_some() {
+        return Err(format!(
+            "store '{id}' ({kind}) does not accept --store-password-file / password_file / password_env (PostgreSQL stores only)"
+        ));
+    }
+    Ok(())
+}
+
 fn resolve_endpoint_config(
     id: String,
-    flag: &str,
-    token_flag: &str,
-    scope_token_flag: &str,
     ep: &StoreEndpointConfig,
-    allow_insecure_http: bool,
+    ctx: &EndpointResolveCtx<'_>,
 ) -> Result<(AgentStoreEndpointConfig, bool), String> {
-    let url = validate_store_http_url(flag, &id, &ep.url, token_flag, allow_insecure_http)?;
-    let mut failover_urls = Vec::with_capacity(ep.failover_urls.len());
-    for raw_fo in &ep.failover_urls {
-        let norm = validate_store_http_url(
-            flag,
-            &id,
-            raw_fo,
-            token_flag,
-            allow_insecure_http,
-        )?;
-        failover_urls.push(norm);
+    let (raw_url, url_from_argv) = match (ep.url.as_deref(), ep.url_file.as_deref()) {
+        (Some(_), Some(_)) => {
+            return Err(format!(
+                "store '{id}': url and url_file are mutually exclusive"
+            ));
+        }
+        (Some(u), None) => {
+            let trimmed = u.trim();
+            if trimmed.is_empty() {
+                return Err(format!("{} must not be empty", ctx.flag));
+            }
+            (RedactedStoreUrl::new(trimmed), ctx.from_argv)
+        }
+        (None, Some(path)) => {
+            let secret = read_store_secret_file(ctx.flag, path)?;
+            (RedactedStoreUrl::new(secret.as_str()), false)
+        }
+        (None, None) => {
+            return Err(format!("store '{id}' requires url or url_file"));
+        }
+    };
+
+    if url_from_argv && is_remote_store_target(raw_url.expose()) {
+        validate_argv_url_no_password(ctx.flag, raw_url.expose(), STORE_URL_SECRET_HINT)?;
     }
+
     let store_uid = match ep.store_uid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(uid) => {
             if !is_valid_store_uid(uid) {
                 return Err(format!(
-                    "store '{id}' has invalid store_uid '{uid}' (expected 32 lowercase hex chars)"
+                    "store '{id}' has invalid store_uid '{}' (expected 32 lowercase hex chars)",
+                    redact_uri_passwords_in_text(uid)
                 ));
             }
             Some(uid.to_string())
         }
         None => None,
     };
-    let (auth, auth_is_scope_token) = load_bearer_from_env(token_flag, &id, &ep.token_env)?;
-    let mut client = build_resilient_client_config(url, failover_urls, auth);
-    let mut has_scope_token = auth_is_scope_token;
-    if let Some(ref raw_scope_var) = ep.scope_token_env {
-        let raw_st = read_scope_token_from_env(scope_token_flag, raw_scope_var)?;
-        client = attach_scope_token_to_http_config(client, raw_st.as_str())
-            .map_err(|e| format!("store '{id}' invalid scope token: {e}"))?;
-        has_scope_token = true;
+
+    let parsed = StoreTarget::parse(raw_url.expose()).map_err(|e| {
+        format!(
+            "store '{id}' invalid target: {}",
+            redact_uri_passwords_in_text(&e)
+        )
+    })?;
+
+    if parsed.is_http() {
+        reject_postgres_only_fields(&id, "http", ep)?;
+        if ep.scope.is_some() {
+            return Err(format!(
+                "store '{id}' (http) does not accept 'scope' (use scope_token_env for scoped HTTP access)"
+            ));
+        }
+        let url = validate_store_http_url(
+            ctx.flag,
+            &id,
+            raw_url.expose(),
+            ctx.token_flag,
+            ctx.allow_insecure_http,
+        )?;
+        let mut failover_urls = Vec::with_capacity(ep.failover_urls.len());
+        for raw_fo in &ep.failover_urls {
+            let norm = validate_store_http_url(
+                ctx.flag,
+                &id,
+                raw_fo,
+                ctx.token_flag,
+                ctx.allow_insecure_http,
+            )?;
+            failover_urls.push(norm);
+        }
+        let (auth, auth_is_scope_token) = match (ep.token_env.as_deref(), ep.token_file.as_deref())
+        {
+            (Some(_), Some(_)) => {
+                return Err(format!(
+                    "store '{id}': token_env and token_file are mutually exclusive"
+                ));
+            }
+            (Some(var), None) => load_bearer_from_env(ctx.token_flag, &id, var)?,
+            (None, Some(path)) => load_bearer_from_file(ctx.token_flag, &id, path)?,
+            (None, None) if ctx.allow_ambient_creds => {
+                resolve_http_bearer_from_env_or_config(&url, ctx.config_path)?.ok_or_else(|| {
+                    format!(
+                        "imp agent requires {} <VAR> (or {STORE_ENV_TOKEN}, {STORE_ENV_TOKEN_FILE}, or [store.http].token_env/token_file) for HTTP store '{id}'",
+                        ctx.token_flag
+                    )
+                })?
+            }
+            (None, None) => {
+                return Err(format!(
+                    "secondary store '{id}' requires its own {} {id}=<VAR> or token_file (primary token is never reused)",
+                    ctx.token_flag
+                ));
+            }
+        };
+        let mut client = build_resilient_client_config(url, failover_urls, auth);
+        let mut has_scope_token = auth_is_scope_token;
+        if let Some(ref raw_scope_var) = ep.scope_token_env {
+            let raw_st = read_scope_token_from_env(ctx.scope_token_flag, raw_scope_var)?;
+            client = attach_scope_token_to_http_config(client, raw_st.as_str())
+                .map_err(|e| format!("store '{id}' invalid scope token: {e}"))?;
+            has_scope_token = true;
+        }
+        return Ok((
+            AgentStoreEndpointConfig {
+                id,
+                target: AgentStoreTarget::Http(Box::new(client)),
+                allow_insecure_http: ctx.allow_insecure_http,
+                allow_insecure_tls: ctx.allow_insecure_tls,
+                config_path: ctx.config_path.map(Path::to_path_buf),
+                store_uid,
+                read_only: ep.read_only,
+            },
+            has_scope_token,
+        ));
     }
+
+    if parsed.is_postgres() {
+        reject_http_only_fields(&id, "postgres", ep)?;
+        if ep.password_file.is_some() && ep.password_env.is_some() {
+            return Err(format!(
+                "store '{id}': password_file and password_env are mutually exclusive"
+            ));
+        }
+        let mut pg_opts = if ctx.allow_ambient_creds {
+            let mut o = crate::builtins::postgres_options_from_process_env()
+                .with_config_path(ctx.config_path.map(Path::to_path_buf));
+            // Explicit endpoint URL overrides ambient default_target so an explicit
+            // `--store-password-file` / `IMP_STORE_PASSWORD_FILE` binds to this target.
+            if ep.password_file.is_some() {
+                o.default_target = Some(raw_url.expose().to_string());
+                o.password_file = ep.password_file.clone();
+            }
+            o
+        } else {
+            // Secondary stores stay strictly credential-isolated from primary env/config.
+            PostgresStoreOptions::default()
+                .with_password_file(ep.password_file.clone())
+        };
+        if ctx.allow_insecure_tls {
+            pg_opts.allow_insecure_tls = true;
+        }
+        if ep.password_env.is_some() {
+            pg_opts.password_file = None;
+            pg_opts.skip_config_password = true;
+        }
+        let mut pg_cfg = pg_opts
+            .resolve_open_params(&StoreOpenParams {
+                target: raw_url.expose().to_string(),
+                scope: ep.scope.clone(),
+                read_only: ep.read_only,
+                ..Default::default()
+            })
+            .map_err(|e| {
+                format!(
+                    "store '{id}' invalid PostgreSQL config: {}",
+                    redact_uri_passwords_in_text(&e)
+                )
+            })?;
+        if let Some(ref raw_var) = ep.password_env {
+            let var = validate_env_var_name("password_env", raw_var)?;
+            if pg_cfg.password().is_none() {
+                let pw = std::env::var(var)
+                    .ok()
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| {
+                        format!(
+                            "password environment variable '{var}' for store '{id}' is missing or empty"
+                        )
+                    })?;
+                pg_cfg = pg_cfg.with_password(pw)?;
+            }
+        } else if let Some(ref pf) = ep.password_file {
+            if pg_cfg.password().is_none() {
+                let pw = read_password_secret_file("password_file", pf)?;
+                pg_cfg = pg_cfg.with_password(pw.as_str())?;
+            }
+        }
+        pg_cfg.validate_tls_policy().map_err(|e| {
+            format!(
+                "store '{id}': {}",
+                redact_uri_passwords_in_text(&e)
+            )
+        })?;
+        let allow_tls = pg_cfg.allow_insecure_tls;
+        return Ok((
+            AgentStoreEndpointConfig {
+                id,
+                target: AgentStoreTarget::Postgres(Box::new(pg_cfg)),
+                allow_insecure_http: ctx.allow_insecure_http,
+                allow_insecure_tls: allow_tls,
+                config_path: ctx.config_path.map(Path::to_path_buf),
+                store_uid,
+                read_only: ep.read_only,
+            },
+            false,
+        ));
+    }
+
+    let target = match parsed {
+        StoreTarget::Memory => {
+            reject_http_only_fields(&id, "memory", ep)?;
+            reject_postgres_only_fields(&id, "memory", ep)?;
+            AgentStoreTarget::Memory
+        }
+        StoreTarget::Sqlite(p) if is_memory_target(&p.to_string_lossy()) => {
+            reject_http_only_fields(&id, "memory", ep)?;
+            reject_postgres_only_fields(&id, "memory", ep)?;
+            AgentStoreTarget::Memory
+        }
+        StoreTarget::Sqlite(p) => {
+            reject_http_only_fields(&id, "sqlite", ep)?;
+            reject_postgres_only_fields(&id, "sqlite", ep)?;
+            if ep.scope.is_some() {
+                return Err(format!("store '{id}' (sqlite) does not accept 'scope'"));
+            }
+            AgentStoreTarget::Sqlite(p)
+        }
+        StoreTarget::Uri(_) => {
+            let kind = parsed.backend_kind().map_err(|e| {
+                format!(
+                    "store '{id}' invalid target: {}",
+                    redact_uri_passwords_in_text(&e)
+                )
+            })?;
+            reject_http_only_fields(&id, kind.as_str(), ep)?;
+            reject_postgres_only_fields(&id, kind.as_str(), ep)?;
+            AgentStoreTarget::Plugin {
+                kind,
+                target: raw_url,
+                scope: ep.scope.clone(),
+            }
+        }
+    };
     Ok((
         AgentStoreEndpointConfig {
             id,
-            client,
-            allow_insecure_http,
+            target,
+            allow_insecure_http: ctx.allow_insecure_http,
+            allow_insecure_tls: ctx.allow_insecure_tls,
+            config_path: ctx.config_path.map(Path::to_path_buf),
             store_uid,
             read_only: ep.read_only,
         },
-        has_scope_token,
+        false,
     ))
 }
 
@@ -631,9 +1092,50 @@ fn require_http_scope_token_if_scoped(
         let clean = impromptu_store::validate_scope_id(raw.trim()).map_err(|e| e.to_string())?;
         if !has_scope_token {
             return Err(format!(
-                "imp agent --scope-id '{clean}' requires a signed ScopeToken for store '{store_id}' (--scope-token-env <VAR>, scope_token_env, or an st1.* token in its token env var) so the HTTP peer never runs unscoped"
+                "imp agent --scope-id '{clean}' requires a signed ScopeToken for store '{store_id}' (--scope-token-env <VAR>, scope_token_env, or an st1.* token in its token env var) so the agent peer never runs unscoped"
             ));
         }
+    }
+    Ok(())
+}
+
+fn fill_identity_from_config(
+    config_path: Option<&Path>,
+    primary: &AgentStoreEndpointConfig,
+    agent_name: &mut Option<String>,
+    role: &mut Option<String>,
+) -> Result<(), String> {
+    let need_name = !primary.target.is_http() && agent_name.is_none();
+    let need_role = role.is_none();
+    if !need_name && !need_role {
+        return Ok(());
+    }
+    let Some(cfg_path) = config_path.filter(|p| p.is_file()) else {
+        return Ok(());
+    };
+    let sc = StoreConfig::load_from_path(Some(cfg_path))?;
+    if need_name {
+        if let Some(p) = sc.principal.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            *agent_name = Some(validate_agent_name(p)?);
+        }
+    }
+    if need_role {
+        if let Some(r) = sc.role.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            *role = Some(validate_agent_role(r)?);
+        }
+    }
+    Ok(())
+}
+
+fn require_agent_name_for_non_http_primary(
+    agent_name: Option<&str>,
+    primary: &AgentStoreEndpointConfig,
+) -> Result<(), String> {
+    if !primary.target.is_http() && agent_name.is_none() {
+        return Err(format!(
+            "imp agent requires --name <NAME> (or --principal / [store].principal) when connecting to a '{}' primary store",
+            primary.target.backend_kind()
+        ));
     }
     Ok(())
 }
@@ -641,11 +1143,13 @@ fn require_http_scope_token_if_scoped(
 /// Resolves and validates an [`AgentStorePoolConfig`] from [`AgentCliOpts`] without
 /// performing any network I/O or loading UI/DB subsystems.
 pub fn resolve_agent_pool_config(opts: &AgentCliOpts<'_>) -> Result<AgentStorePoolConfig, String> {
-    let agent_name = opts.name.map(validate_agent_name).transpose()?;
-    let role = opts.role.map(validate_agent_role).transpose()?;
+    let mut agent_name = opts.name.map(validate_agent_name).transpose()?;
+    let mut role = opts.role.map(validate_agent_role).transpose()?;
 
     if let Some(cfg_path) = opts.stores_config {
         if opts.store_url.is_some()
+            || opts.store_url_file.is_some()
+            || opts.store_password_file.is_some()
             || opts.store_token_env.is_some()
             || opts.store_uid.is_some()
             || opts.scope_token_env.is_some()
@@ -653,21 +1157,30 @@ pub fn resolve_agent_pool_config(opts: &AgentCliOpts<'_>) -> Result<AgentStorePo
             || !opts.secondary_token_envs.is_empty()
         {
             return Err(
-                "--stores-config cannot be combined with --store-url, --store-token-env, --store-uid, --scope-token-env, --secondary-store, or --secondary-token-env"
+                "--stores-config cannot be combined with --store-url, --store-url-file, --store-password-file, --store-token-env, --store-uid, --scope-token-env, --secondary-store, or --secondary-token-env"
                     .into(),
             );
         }
         let file_cfg = parse_stores_config_file(cfg_path)?;
         let allow_http = opts.allow_insecure_http || file_cfg.allow_insecure_http;
+        let allow_tls = opts.allow_insecure_tls || file_cfg.allow_insecure_tls;
         let (primary, primary_scoped) = resolve_endpoint_config(
             PRIMARY_STORE_ID.to_string(),
-            "primary.url",
-            "primary.token_env",
-            "primary.scope_token_env",
             &file_cfg.primary,
-            allow_http,
+            &EndpointResolveCtx {
+                flag: "primary.url",
+                token_flag: "primary.token_env",
+                scope_token_flag: "primary.scope_token_env",
+                from_argv: false,
+                allow_ambient_creds: true,
+                allow_insecure_http: allow_http,
+                allow_insecure_tls: allow_tls,
+                config_path: opts.config_path,
+            },
         )?;
         require_http_scope_token_if_scoped(PRIMARY_STORE_ID, opts.scope_id, primary_scoped)?;
+        fill_identity_from_config(opts.config_path, &primary, &mut agent_name, &mut role)?;
+        require_agent_name_for_non_http_primary(agent_name.as_deref(), &primary)?;
         let mut seen = BTreeSet::new();
         seen.insert(PRIMARY_STORE_ID.to_string());
         let mut secondary = Vec::with_capacity(file_cfg.secondary.len());
@@ -682,11 +1195,17 @@ pub fn resolve_agent_pool_config(opts: &AgentCliOpts<'_>) -> Result<AgentStorePo
             let scope_flag = format!("secondary.{id}.scope_token_env");
             let (sec_ep, sec_scoped) = resolve_endpoint_config(
                 id,
-                &flag,
-                &token_flag,
-                &scope_flag,
                 ep,
-                allow_http,
+                &EndpointResolveCtx {
+                    flag: &flag,
+                    token_flag: &token_flag,
+                    scope_token_flag: &scope_flag,
+                    from_argv: false,
+                    allow_ambient_creds: false,
+                    allow_insecure_http: allow_http,
+                    allow_insecure_tls: allow_tls,
+                    config_path: opts.config_path,
+                },
             )?;
             require_http_scope_token_if_scoped(&sec_ep.id, opts.scope_id, sec_scoped)?;
             secondary.push(sec_ep);
@@ -695,44 +1214,87 @@ pub fn resolve_agent_pool_config(opts: &AgentCliOpts<'_>) -> Result<AgentStorePo
             agent_name,
             role,
             allow_insecure_http: allow_http,
+            allow_insecure_tls: allow_tls,
             primary,
             secondary,
         });
     }
 
-    let raw_primary_url = opts
-        .store_url
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            "imp agent requires --store-url <URL> (with --store-token-env <VAR>) or --stores-config <PATH>"
-                .to_string()
-        })?;
-    let raw_primary_env = opts
-        .store_token_env
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            "imp agent requires --store-token-env <VAR> when --store-url is set".to_string()
-        })?;
+    if opts.store_url.is_some() && opts.store_url_file.is_some() {
+        return Err("--store-url and --store-url-file are mutually exclusive".into());
+    }
+
+    let (primary_url, primary_url_file, primary_scope, primary_flag, primary_from_argv) =
+        if let Some(raw) = opts.store_url {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("--store-url must not be empty".into());
+            }
+            (Some(trimmed.to_string()), None, None, "--store-url", true)
+        } else if let Some(file) = opts.store_url_file {
+            (None, Some(file.to_path_buf()), None, "--store-url-file", false)
+        } else if let Some(sp) = opts.store_path {
+            let trimmed = sp.to_string_lossy().trim().to_string();
+            if trimmed.is_empty() {
+                return Err("--store must not be empty".into());
+            }
+            (Some(trimmed), None, None, "--store", true)
+        } else if let Some(env_url) =
+            resolve_store_url_from_env_lookup(|k| std::env::var(k).ok())?
+        {
+            (
+                Some(env_url.as_str().to_string()),
+                None,
+                None,
+                STORE_ENV_URL,
+                false,
+            )
+        } else if let Some(cfg_path) = opts.config_path {
+            if !cfg_path.is_file() {
+                return Err(format!("--config '{}' does not exist", cfg_path.display()));
+            }
+            let sc = StoreConfig::load_from_path(Some(cfg_path))?;
+            let resolved = sc.resolve_primary_target(None)?;
+            let target = resolved.target.ok_or_else(|| {
+                format!(
+                    "imp agent requires --store-url <URL>, --store-url-file <PATH>, {STORE_ENV_URL}, {STORE_ENV_URL_FILE}, --stores-config <PATH>, or a configured [store] target in '{}'",
+                    cfg_path.display()
+                )
+            })?;
+            (Some(target), None, resolved.scope, "[store]", false)
+        } else {
+            return Err(format!(
+                "imp agent requires --store-url <URL>, --store-url-file <PATH>, {STORE_ENV_URL}, {STORE_ENV_URL_FILE}, --config <PATH> with [store], or --stores-config <PATH>"
+            ));
+        };
 
     let primary_ep = StoreEndpointConfig {
-        url: raw_primary_url.to_string(),
-        token_env: raw_primary_env.to_string(),
+        url: primary_url,
+        url_file: primary_url_file,
+        token_env: opts.store_token_env.map(str::to_string),
+        password_file: opts.store_password_file.map(Path::to_path_buf),
+        scope: primary_scope,
         scope_token_env: opts.scope_token_env.map(str::to_string),
-        failover_urls: Vec::new(),
         store_uid: opts.store_uid.map(str::to_string),
-        read_only: false,
+        ..Default::default()
     };
     let (primary, primary_scoped) = resolve_endpoint_config(
         PRIMARY_STORE_ID.to_string(),
-        "--store-url",
-        "--store-token-env",
-        "--scope-token-env",
         &primary_ep,
-        opts.allow_insecure_http,
+        &EndpointResolveCtx {
+            flag: primary_flag,
+            token_flag: "--store-token-env",
+            scope_token_flag: "--scope-token-env",
+            from_argv: primary_from_argv,
+            allow_ambient_creds: true,
+            allow_insecure_http: opts.allow_insecure_http,
+            allow_insecure_tls: opts.allow_insecure_tls,
+            config_path: opts.config_path,
+        },
     )?;
     require_http_scope_token_if_scoped(PRIMARY_STORE_ID, opts.scope_id, primary_scoped)?;
+    fill_identity_from_config(opts.config_path, &primary, &mut agent_name, &mut role)?;
+    require_agent_name_for_non_http_primary(agent_name.as_deref(), &primary)?;
 
     let mut sec_urls: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut seen_lower = BTreeSet::new();
@@ -765,26 +1327,25 @@ pub fn resolve_agent_pool_config(opts: &AgentCliOpts<'_>) -> Result<AgentStorePo
 
     let mut secondary = Vec::with_capacity(sec_urls.len());
     for (lower, (id, url)) in sec_urls {
-        let (_, token_env) = sec_envs.remove(&lower).ok_or_else(|| {
-            format!(
-                "secondary store '{id}' requires its own --secondary-token-env {id}=<VAR> (primary token is never reused)"
-            )
-        })?;
+        let token_env = sec_envs.remove(&lower).map(|(_, v)| v);
         let ep = StoreEndpointConfig {
-            url,
+            url: Some(url),
             token_env,
-            scope_token_env: None,
-            failover_urls: Vec::new(),
-            store_uid: None,
-            read_only: false,
+            ..Default::default()
         };
         let (sec_ep, sec_scoped) = resolve_endpoint_config(
             id,
-            "--secondary-store",
-            "--secondary-token-env",
-            "--scope-token-env",
             &ep,
-            opts.allow_insecure_http,
+            &EndpointResolveCtx {
+                flag: "--secondary-store",
+                token_flag: "--secondary-token-env",
+                scope_token_flag: "--scope-token-env",
+                from_argv: true,
+                allow_ambient_creds: false,
+                allow_insecure_http: opts.allow_insecure_http,
+                allow_insecure_tls: opts.allow_insecure_tls,
+                config_path: opts.config_path,
+            },
         )?;
         require_http_scope_token_if_scoped(&sec_ep.id, opts.scope_id, sec_scoped)?;
         if opts.scope_token_env.is_some() && !sec_scoped {
@@ -800,70 +1361,172 @@ pub fn resolve_agent_pool_config(opts: &AgentCliOpts<'_>) -> Result<AgentStorePo
         agent_name,
         role,
         allow_insecure_http: opts.allow_insecure_http,
+        allow_insecure_tls: opts.allow_insecure_tls,
         primary,
         secondary,
     })
 }
 
 fn validate_endpoint_security(ep: &AgentStoreEndpointConfig) -> Result<(), String> {
-    let check_url = |raw: &str| -> Result<(), String> {
-        validate_argv_url_no_password("store url", raw, "use token_env")?;
-        let norm = validate_http_base_url(raw)
-            .map_err(|e| format!("store '{}' invalid URL: {}", ep.id, redact_uri_passwords_in_text(&e)))?;
-        if norm.starts_with("http://") {
-            let host = extract_http_host(&norm).unwrap_or("");
-            if !is_loopback_host(host) && !ep.allow_insecure_http {
-                return Err(format!(
-                    "store '{}' uses plaintext http:// to non-loopback host '{host}'; set allow_insecure_http or use https://",
-                    ep.id
-                ));
+    match &ep.target {
+        AgentStoreTarget::Http(client) => {
+            let check_url = |raw: &str| -> Result<(), String> {
+                validate_argv_url_no_password("store url", raw, "use token_env")?;
+                let norm = validate_http_base_url(raw).map_err(|e| {
+                    format!(
+                        "store '{}' invalid URL: {}",
+                        ep.id,
+                        redact_uri_passwords_in_text(&e)
+                    )
+                })?;
+                if norm.starts_with("http://") {
+                    let host = extract_http_host(&norm).unwrap_or("");
+                    if !is_loopback_host(host) && !ep.allow_insecure_http {
+                        return Err(format!(
+                            "store '{}' uses plaintext http:// to non-loopback host '{host}'; set allow_insecure_http or use https://",
+                            ep.id
+                        ));
+                    }
+                }
+                Ok(())
+            };
+            check_url(&client.base_url)?;
+            for fo in &client.failover_urls {
+                check_url(fo)?;
             }
+            Ok(())
         }
-        Ok(())
-    };
-    check_url(&ep.client.base_url)?;
-    for fo in &ep.client.failover_urls {
-        check_url(fo)?;
+        AgentStoreTarget::Postgres(cfg) => cfg
+            .validate_tls_policy()
+            .map_err(|e| format!("store '{}': {}", ep.id, redact_uri_passwords_in_text(&e))),
+        AgentStoreTarget::Sqlite(_) | AgentStoreTarget::Memory | AgentStoreTarget::Plugin { .. } => {
+            Ok(())
+        }
     }
-    Ok(())
 }
 
 fn connect_bound_store(
     ep: &AgentStoreEndpointConfig,
     primary: bool,
     expected_agent_name: Option<&str>,
+    fallback_principal: Option<&str>,
+    registry: &StoreBackendRegistry,
 ) -> Result<BoundStore, String> {
     validate_endpoint_security(ep)?;
-    let backend = Arc::new(
-        HttpStoreBackend::connect(ep.client.clone())
-            .map_err(|e| format!("failed to connect store '{}': {e}", ep.id))?,
-    );
-    let hello = backend
-        .hello()
-        .map_err(|e| format!("store '{}' hello failed: {e}", ep.id))?;
-    let auth_status = backend
-        .auth_status()
-        .map_err(|e| format!("store '{}' auth status failed: {e}", ep.id))?;
+    let backend_kind = ep.target.backend_kind().to_string();
+    let redacted_target = ep.target.redacted_url();
 
-    if primary {
-        if let Some(name) = expected_agent_name {
-            let expected_principal = format!("agent:{name}");
-            let bound_principal = auth_status.principal.as_str();
-            if bound_principal != expected_principal {
-                return Err(format!(
-                    "store '{}' token principal '{bound_principal}' does not match --name '{expected_principal}'",
-                    ep.id
-                ));
+    let (store, base_url, caller_principal, http, auth_read_only) = match &ep.target {
+        AgentStoreTarget::Http(client) => {
+            let backend = Arc::new(
+                HttpStoreBackend::connect((**client).clone()).map_err(|e| {
+                    format!(
+                        "failed to connect store '{}': {}",
+                        ep.id,
+                        redact_uri_passwords_in_text(&e.to_string())
+                    )
+                })?,
+            );
+            let hello = backend
+                .hello()
+                .map_err(|e| format!("store '{}' hello failed: {e}", ep.id))?;
+            let auth_status = backend
+                .auth_status()
+                .map_err(|e| format!("store '{}' auth status failed: {e}", ep.id))?;
+
+            if primary {
+                if let Some(name) = expected_agent_name {
+                    let expected_principal = format!("agent:{name}");
+                    let bound_principal = auth_status.principal.as_str();
+                    if bound_principal != expected_principal {
+                        return Err(format!(
+                            "store '{}' token principal '{bound_principal}' does not match --name '{expected_principal}'",
+                            ep.id
+                        ));
+                    }
+                }
             }
-        }
-    }
 
-    let dyn_backend: Arc<dyn StoreBackend> = Arc::clone(&backend) as Arc<dyn StoreBackend>;
-    let caller = Caller::new(auth_status.principal.as_str());
-    let store = Store::from_backend(dyn_backend).with_caller(caller);
-    let sync_meta = store
-        .sync_meta()
-        .map_err(|e| format!("store '{}' sync_meta failed: {e}", ep.id))?;
+            let principal = auth_status.principal.as_str().to_string();
+            let ro = auth_status.read_only;
+            let active_url = redact_store_url_secrets(&backend.active_base_url());
+            let dyn_backend: Arc<dyn StoreBackend> =
+                Arc::clone(&backend) as Arc<dyn StoreBackend>;
+            let store = Store::from_backend(dyn_backend).with_caller(Caller::new(&principal));
+            (
+                store,
+                active_url,
+                principal,
+                Some(BoundHttpMeta { backend, hello, auth_status }),
+                ro,
+            )
+        }
+        other => {
+            let principal = expected_agent_name
+                .map(|n| format!("agent:{n}"))
+                .or_else(|| fallback_principal.map(str::to_string))
+                .ok_or_else(|| {
+                    format!(
+                        "imp agent requires --name <NAME> (or --principal / [store].principal) when connecting to '{}' store '{}'",
+                        backend_kind, ep.id
+                    )
+                })?;
+            let opened = match other {
+                AgentStoreTarget::Http(_) => unreachable!("handled above"),
+                AgentStoreTarget::Sqlite(path) => {
+                    crate::builtins::open_sqlite_http_store_blocking(
+                        path.to_string_lossy().into_owned(),
+                        ep.read_only,
+                        StoreServerAuth::default(),
+                    )
+                }
+                AgentStoreTarget::Memory => {
+                    let opened = MemoryStoreServerOpener
+                        .open(&StoreOpenParams {
+                            target: "memory://".to_string(),
+                            ..Default::default()
+                        })
+                        .map_err(|e| e.message)?;
+                    wrap_opened_http_store(opened, &StoreServerAuth::default(), ep.read_only)
+                }
+                AgentStoreTarget::Postgres(cfg) => open_postgres_config_blocking(
+                    (**cfg).clone(),
+                    ep.config_path.as_deref(),
+                    ep.read_only,
+                    true,
+                ),
+                AgentStoreTarget::Plugin { kind, target, scope } => open_plugin_store_blocking(
+                    registry,
+                    kind,
+                    target.expose(),
+                    scope.as_deref(),
+                    ep.config_path.as_deref(),
+                    ep.read_only,
+                ),
+            }
+            .map_err(|e| {
+                let clean = redact_uri_passwords_in_text(&e);
+                if clean.contains(&redacted_target) {
+                    format!("failed to connect store '{}': {clean}", ep.id)
+                } else {
+                    format!(
+                        "failed to connect store '{}' ({redacted_target}): {clean}",
+                        ep.id
+                    )
+                }
+            })?;
+            let store = opened.with_caller(Caller::new(&principal));
+            (store, redacted_target, principal, None, false)
+        }
+    };
+
+    let sync_meta = store.sync_meta().map_err(|e| {
+        format!(
+            "store '{}' sync_meta failed: {}",
+            ep.id,
+            redact_uri_passwords_in_text(&e)
+        )
+    })?;
     if let Some(ref pinned) = ep.store_uid {
         if sync_meta.store_uid.trim() != pinned {
             return Err(format!(
@@ -872,16 +1535,16 @@ fn connect_bound_store(
             ));
         }
     }
-    let read_only = ep.read_only || auth_status.read_only;
+    let read_only = ep.read_only || auth_read_only;
     Ok(BoundStore {
         id: ep.id.clone(),
         primary,
         read_only,
-        base_url: backend.active_base_url(),
-        backend,
+        backend_kind,
+        base_url,
+        caller_principal,
+        http,
         store,
-        hello,
-        auth_status,
         sync_meta,
     })
 }
@@ -889,20 +1552,220 @@ fn connect_bound_store(
 fn is_transient_commit_error(err: &CommitError) -> bool {
     match err {
         CommitError::Backend(msg) => {
-            msg.contains("E_UNAVAILABLE") || msg.contains("store_http transport error")
+            msg.contains("E_UNAVAILABLE")
+                || msg.contains("store_http transport error")
+                || msg.contains("postgres connection closed")
         }
         _ => false,
     }
 }
 
+async fn drain_direct_events(
+    store: &Store,
+    cursor: &mut u64,
+    expected_uid: Option<&str>,
+    expected_schema: &mut Option<u64>,
+    tx: &mpsc::Sender<SseMessage>,
+) -> Result<bool, HttpStoreError> {
+    let st = store.clone();
+    let meta = tokio::task::spawn_blocking(move || st.sync_meta())
+        .await
+        .map_err(|e| HttpStoreError::Transport(format!("watch sync_meta task failed: {e}")))?
+        .map_err(|e| HttpStoreError::Transport(redact_uri_passwords_in_text(&e)))?;
+    if let Some(reason) = classify_resync_reason(
+        &meta,
+        *cursor,
+        expected_uid,
+        *expected_schema,
+        DIRECT_WATCH_MAX_GAP,
+    ) {
+        let requested_since = *cursor;
+        *cursor = meta.head_seq;
+        let new_uid = meta.store_uid.clone();
+        let new_schema = meta.schema_version;
+        let msg = SseMessage::Resync(SseResync {
+            store_uid: meta.store_uid,
+            schema_version: new_schema,
+            rev_epoch: String::new(),
+            requested_since,
+            head_seq: meta.head_seq,
+            events_floor_seq: meta.events_floor_seq,
+            max_gap: DIRECT_WATCH_MAX_GAP,
+            reason,
+        });
+        if tx.send(msg).await.is_err() {
+            return Ok(false);
+        }
+        match reason {
+            ResyncReason::StoreChanged => {
+                return Err(HttpStoreError::Transport(format!(
+                    "store_uid changed during watch (expected '{}', got '{new_uid}')",
+                    expected_uid.unwrap_or("")
+                )));
+            }
+            ResyncReason::SchemaChanged => {
+                *expected_schema = Some(new_schema);
+            }
+            _ => {}
+        }
+        return Ok(true);
+    }
+    while *cursor < meta.head_seq {
+        let st = store.clone();
+        let since = *cursor;
+        let batch =
+            tokio::task::spawn_blocking(move || st.events_since(since, Some(DIRECT_WATCH_BATCH_LIMIT)))
+                .await
+                .map_err(|e| HttpStoreError::Transport(format!("watch events task failed: {e}")))?
+                .map_err(|e| HttpStoreError::Transport(redact_uri_passwords_in_text(&e)))?;
+        if batch.is_empty() {
+            break;
+        }
+        let mut advanced = false;
+        for ev in batch {
+            if ev.seq > *cursor {
+                *cursor = ev.seq;
+                advanced = true;
+                if tx.send(SseMessage::Event(ev)).await.is_err() {
+                    return Ok(false);
+                }
+            }
+        }
+        if !advanced {
+            break;
+        }
+    }
+    Ok(true)
+}
+
+fn spawn_direct_event_stream(
+    store: Store,
+    opts: HttpWatchOptions,
+) -> Result<DirectEventStream, HttpStoreError> {
+    if !opts.handles.is_empty() || !opts.topics.is_empty() || opts.filter.is_some() {
+        return Err(HttpStoreError::NotImplemented(
+            "direct store watch_store_events does not support handles, topics, or filter options (use an HTTP Store or filter received events)"
+                .into(),
+        ));
+    }
+    let handle = tokio::runtime::Handle::try_current().map_err(|_| {
+        HttpStoreError::Config("watch_store_events requires an active Tokio runtime".into())
+    })?;
+    let (tx, rx) = mpsc::channel(SSE_FANIN_CAPACITY);
+    let stop = CancellationToken::new();
+    let stop_task = stop.clone();
+    let task = handle.spawn(async move {
+        let init_store = store.clone();
+        let init = tokio::task::spawn_blocking(move || {
+            // Subscribe before reading sync_meta so no commit slips between snapshot and watch.
+            let sub = init_store.backend().subscribe_all();
+            let meta = init_store.sync_meta()?;
+            Ok::<_, String>((sub, meta))
+        })
+        .await;
+        let (mut sub, meta) = match init {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => {
+                let _ = tx
+                    .send(SseMessage::Closed(HttpStoreError::Transport(
+                        redact_uri_passwords_in_text(&e),
+                    )))
+                    .await;
+                return;
+            }
+            Err(e) => {
+                let _ = tx
+                    .send(SseMessage::Closed(HttpStoreError::Transport(format!(
+                        "watch init task failed: {e}"
+                    ))))
+                    .await;
+                return;
+            }
+        };
+        let mut cursor = opts.since_seq.unwrap_or(meta.head_seq);
+        let expected_uid = opts
+            .store_uid
+            .or_else(|| (!meta.store_uid.is_empty()).then(|| meta.store_uid.clone()));
+        let mut expected_schema = opts.schema_version;
+        let hello = SseMessage::Hello(SseHello {
+            store_uid: meta.store_uid,
+            schema_version: meta.schema_version,
+            head_seq: meta.head_seq,
+            events_floor_seq: meta.events_floor_seq,
+            rev_epoch: String::new(),
+        });
+        if tx.send(hello).await.is_err() {
+            return;
+        }
+        match drain_direct_events(
+            &store,
+            &mut cursor,
+            expected_uid.as_deref(),
+            &mut expected_schema,
+            &tx,
+        )
+        .await
+        {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(err) => {
+                let _ = tx.send(SseMessage::Closed(err)).await;
+                return;
+            }
+        }
+        let mut tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + DIRECT_WATCH_CATCHUP_INTERVAL,
+            DIRECT_WATCH_CATCHUP_INTERVAL,
+        );
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                biased;
+                () = stop_task.cancelled() => break,
+                note = sub.recv() => {
+                    if note.is_none() {
+                        let _ = tx
+                            .send(SseMessage::Closed(HttpStoreError::Transport(
+                                "store event subscription closed".into(),
+                            )))
+                            .await;
+                        break;
+                    }
+                    while sub.try_recv().is_some() {}
+                }
+                _ = tick.tick() => {}
+            }
+            match drain_direct_events(
+                &store,
+                &mut cursor,
+                expected_uid.as_deref(),
+                &mut expected_schema,
+                &tx,
+            )
+            .await
+            {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(err) => {
+                    let _ = tx.send(SseMessage::Closed(err)).await;
+                    break;
+                }
+            }
+        }
+    });
+    Ok(DirectEventStream { rx, stop, task })
+}
+
 impl AgentStorePool {
     /// Connects to the primary Store and all 0..N secondary Stores via
-    /// credential-isolated [`HttpStoreBackend`] clients, failing closed on any
-    /// auth, protocol, or pinned `store_uid` error.
+    /// credential-isolated backend instances, failing closed on any auth, TLS,
+    /// protocol, or pinned `store_uid` error.
     pub fn connect(cfg: AgentStorePoolConfig) -> Result<Self, String> {
+        let registry = StoreBackendRegistry::with_defaults();
         let primary_ep = cfg.primary;
         let expected_name = cfg.agent_name.as_deref();
-        let primary = connect_bound_store(&primary_ep, true, expected_name)?;
+        let primary = connect_bound_store(&primary_ep, true, expected_name, None, &registry)?;
+        let agent_principal = primary.caller_principal().to_string();
         let mut secondary = BTreeMap::new();
         let mut seen = BTreeSet::new();
         seen.insert(primary.id.to_ascii_lowercase());
@@ -912,10 +1775,15 @@ impl AgentStorePool {
             if !seen.insert(lower) {
                 return Err(format!("duplicate store id '{clean_id}'"));
             }
-            let bound = connect_bound_store(ep, false, None)?;
+            let bound = connect_bound_store(
+                ep,
+                false,
+                None,
+                Some(agent_principal.as_str()),
+                &registry,
+            )?;
             secondary.insert(clean_id, bound);
         }
-        let agent_principal = primary.caller_principal().to_string();
         let agent_name = cfg.agent_name.unwrap_or_else(|| {
             agent_principal
                 .strip_prefix("agent:")
@@ -998,7 +1866,7 @@ impl AgentStorePool {
         Ok(StoreRouter::from_stores(slots)?.with_modes(modes))
     }
 
-    /// Opens an auto-reconnecting `Last-Event-ID`-resuming SSE stream for `id`.
+    /// Opens an auto-reconnecting `Last-Event-ID`-resuming SSE stream for an HTTP store `id`.
     pub fn watch_events(
         &self,
         id: &str,
@@ -1007,12 +1875,36 @@ impl AgentStorePool {
         let bound = self
             .get(id)
             .ok_or_else(|| HttpStoreError::NotFound(format!("unknown store '{id}'")))?;
-        bound.backend.watch_events(opts)
+        let http = bound.http_backend().ok_or_else(|| {
+            HttpStoreError::NotImplemented(format!(
+                "store '{id}' ({}) is not an HTTP store; call watch_store_events",
+                bound.backend_kind()
+            ))
+        })?;
+        http.watch_events(opts)
+    }
+
+    /// Opens a backend-agnostic event stream for `id` (SSE for `http(s)://`, `subscribe_all()` +
+    /// bounded cursor catch-up for PostgreSQL, SQLite, memory, and OOP store backends).
+    pub fn watch_store_events(
+        &self,
+        id: &str,
+        opts: HttpWatchOptions,
+    ) -> Result<AgentEventStream, HttpStoreError> {
+        let bound = self
+            .get(id)
+            .ok_or_else(|| HttpStoreError::NotFound(format!("unknown store '{id}'")))?;
+        match bound.http_backend() {
+            Some(http) => http.watch_events(opts).map(AgentEventStream::Http),
+            None => spawn_direct_event_stream(bound.store.clone(), opts)
+                .map(AgentEventStream::Direct),
+        }
     }
 
     /// Executes an idempotent `commit_with_meta` (when `meta.client_op_id` is set)
-    /// against `id`, retrying transient transport or `502`/`503`/`504` errors
-    /// across `imp store --http` restarts.
+    /// against `id` through the hooked [`Store`] facade, retrying transient transport
+    /// or `502`/`503`/`504` errors across restarts while surfacing CAS conflicts
+    /// (`CommitError::PreconditionFailed`) and `policy:*` vetoes immediately.
     pub async fn commit_with_retry(
         &self,
         id: &str,
@@ -1040,8 +1932,8 @@ impl AgentStorePool {
             let o = ops_owned.clone();
             let m = meta_owned.clone();
             let res = tokio::task::spawn_blocking(move || {
-                b.backend
-                    .commit_with_meta(b.caller_principal(), &p, &o, &m)
+                let caller = Caller::new(b.caller_principal());
+                b.store.commit_with_meta(&caller, &p, &o, m)
             })
             .await
             .map_err(|e| CommitError::Backend(format!("commit task panicked: {e}")))?;
@@ -1055,6 +1947,9 @@ impl AgentStorePool {
                     tokio::time::sleep(delay).await;
                     delay = delay.saturating_mul(2).min(Duration::from_millis(500));
                 }
+                Err(CommitError::Backend(msg)) => {
+                    return Err(CommitError::Backend(redact_uri_passwords_in_text(&msg)));
+                }
                 Err(err) => return Err(err),
             }
         }
@@ -1063,7 +1958,7 @@ impl AgentStorePool {
         )))
     }
 
-    async fn retry_http_op<T, F>(
+    async fn retry_store_op<T, F>(
         &self,
         id: &str,
         require_writable: bool,
@@ -1071,7 +1966,7 @@ impl AgentStorePool {
     ) -> Result<T, HttpStoreError>
     where
         T: Send + 'static,
-        F: FnMut(&HttpStoreBackend) -> Result<T, HttpStoreError> + Send + Clone + 'static,
+        F: FnMut(&BoundStore) -> Result<T, HttpStoreError> + Send + Clone + 'static,
     {
         let bound = self
             .get(id)
@@ -1084,9 +1979,9 @@ impl AgentStorePool {
         }
         let mut delay = Duration::from_millis(50);
         for attempt in 0..DEFAULT_RETRY_ATTEMPTS {
-            let backend = Arc::clone(&bound.backend);
+            let b = bound.clone();
             let mut f = op.clone();
-            let res = tokio::task::spawn_blocking(move || f(&backend))
+            let res = tokio::task::spawn_blocking(move || f(&b))
                 .await
                 .map_err(|e| HttpStoreError::Transport(format!("store task failed: {e}")))?;
             match res {
@@ -1110,8 +2005,11 @@ impl AgentStorePool {
         req: &LeaseAcquireRequest,
     ) -> Result<LeaseResponse, HttpStoreError> {
         let req = req.clone();
-        self.retry_http_op(id, true, move |b| b.acquire_lease(&req))
-            .await
+        self.retry_store_op(id, true, move |b| match b.http_backend() {
+            Some(http) => http.acquire_lease(&req),
+            None => acquire_lease_on_store(&b.store, b.caller_principal(), &req),
+        })
+        .await
     }
 
     /// Renews an active fenced lease on `id` with transient retry.
@@ -1121,8 +2019,11 @@ impl AgentStorePool {
         req: &LeaseRenewRequest,
     ) -> Result<LeaseResponse, HttpStoreError> {
         let req = req.clone();
-        self.retry_http_op(id, true, move |b| b.renew_lease(&req))
-            .await
+        self.retry_store_op(id, true, move |b| match b.http_backend() {
+            Some(http) => http.renew_lease(&req),
+            None => renew_lease_on_store(&b.store, b.caller_principal(), &req),
+        })
+        .await
     }
 
     /// Releases (or completes) a fenced lease on `id` with transient retry.
@@ -1132,8 +2033,11 @@ impl AgentStorePool {
         req: &LeaseReleaseRequest,
     ) -> Result<LeaseResponse, HttpStoreError> {
         let req = req.clone();
-        self.retry_http_op(id, true, move |b| b.release_lease(&req))
-            .await
+        self.retry_store_op(id, true, move |b| match b.http_backend() {
+            Some(http) => http.release_lease(&req),
+            None => release_lease_on_store(&b.store, b.caller_principal(), &req),
+        })
+        .await
     }
 }
 
@@ -1144,7 +2048,7 @@ fn generate_boot_id() -> Result<String, String> {
 
 async fn await_initial_sse_hello(
     store_id: &str,
-    stream: &mut HttpEventStream,
+    stream: &mut AgentEventStream,
 ) -> Result<u64, String> {
     let deadline = tokio::time::Instant::now() + DEFAULT_POOL_REQUEST_TIMEOUT;
     loop {
@@ -1236,10 +2140,13 @@ async fn release_actor_lease_best_effort(
         fencing_token: tok,
         complete: false,
     };
-    let backend = Arc::clone(pool.primary().backend());
+    let primary = pool.primary().clone();
     let _ = tokio::time::timeout(
         LEASE_RELEASE_TIMEOUT,
-        tokio::task::spawn_blocking(move || backend.release_lease(&req)),
+        tokio::task::spawn_blocking(move || match primary.http_backend() {
+            Some(http) => http.release_lease(&req),
+            None => release_lease_on_store(&primary.store, primary.caller_principal(), &req),
+        }),
     )
     .await;
 }
@@ -1287,8 +2194,8 @@ pub async fn run_agent_cli_with_runner(
             ..Default::default()
         };
         let mut stream = pool
-            .watch_events(bound.id(), watch_opts)
-            .map_err(|e| format!("failed to open SSE stream on store '{}': {e}", bound.id()))?;
+            .watch_store_events(bound.id(), watch_opts)
+            .map_err(|e| format!("failed to open event stream on store '{}': {e}", bound.id()))?;
         let _ = await_initial_sse_hello(bound.id(), &mut stream).await?;
         streams.push((bound.id().to_string(), stream));
     }
@@ -1309,17 +2216,19 @@ pub async fn run_agent_cli_with_runner(
         "principal": pool.agent_principal(),
         "role": pool.role(),
         "primary": pool.primary().id(),
-        "primary_url": redact_store_uri(pool.primary().base_url()),
+        "primary_backend": pool.primary().backend_kind(),
+        "primary_url": redact_store_url_secrets(pool.primary().base_url()),
         "primary_head_seq": pool.primary().sync_meta().head_seq,
         "secondary_ids": sec_ids,
         "fencing_token": fencing_token,
         "listening": false,
     });
     let ready_text = format!(
-        "imp agent '{}' connected outbound-only (principal={}, primary={}, secondaries={:?}, listening=false)",
+        "imp agent '{}' connected outbound-only (principal={}, backend={}, primary={}, secondaries={:?}, listening=false)",
         pool.agent_name(),
         pool.agent_principal(),
-        redact_store_uri(pool.primary().base_url()),
+        pool.primary().backend_kind(),
+        redact_store_url_secrets(pool.primary().base_url()),
         pool.secondary_ids()
     );
     emit_agent_line(fmt, &ready_json, &ready_text);

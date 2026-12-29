@@ -20,6 +20,8 @@ readonly DEFAULT_LIVE_ACTIVITY_NAME="Impromptu Live Activity"
 readonly LIVE_ACTIVITY_BUNDLE_SUFFIX=".LiveActivity"
 readonly DEFAULT_NOTIFICATION_SERVICE_NAME="Impromptu Notification Service"
 readonly NOTIFICATION_SERVICE_BUNDLE_SUFFIX=".NotificationService"
+readonly DEFAULT_SHARE_NAME="Impromptu Share"
+readonly SHARE_BUNDLE_SUFFIX=".share"
 readonly DEFAULT_APP_SKU="impromptu-ios"
 readonly ASC_API_BASE="https://api.appstoreconnect.apple.com/v1"
 readonly ASC_APPS_URL="https://appstoreconnect.apple.com/apps"
@@ -488,7 +490,7 @@ if [[ "${DRY_RUN}" == "1" ]]; then
   asc-jwt:     ES256 P-256 signature generated & staged in 0600 temp config
 
 Planned steps:
-  1. GET/POST ${ASC_API_BASE}/bundleIds (identifier=${BUNDLE_ID} + ${BUNDLE_ID}${LIVE_ACTIVITY_BUNDLE_SUFFIX} + ${BUNDLE_ID}${NOTIFICATION_SERVICE_BUNDLE_SUFFIX}, platform=IOS)
+  1. GET/POST ${ASC_API_BASE}/bundleIds (identifier=${BUNDLE_ID} + ${BUNDLE_ID}${LIVE_ACTIVITY_BUNDLE_SUFFIX} + ${BUNDLE_ID}${NOTIFICATION_SERVICE_BUNDLE_SUFFIX} + ${BUNDLE_ID}${SHARE_BUNDLE_SUFFIX}, platform=IOS)
   2. gh secret set --repo ${REPO} (via stdin): APPLE_DEVELOPMENT_TEAM, ASC_API_KEY_ID, ASC_API_ISSUER_ID, ASC_API_KEY_P8_BASE64
 EOF
   if [[ "${BUNDLE_ID}" != "${DEFAULT_BUNDLE_ID}" ]]; then
@@ -578,11 +580,13 @@ PY
 
 LIVE_ACTIVITY_BUNDLE_ID="${BUNDLE_ID}${LIVE_ACTIVITY_BUNDLE_SUFFIX}"
 NOTIFICATION_SERVICE_BUNDLE_ID="${BUNDLE_ID}${NOTIFICATION_SERVICE_BUNDLE_SUFFIX}"
-printf '[1/4] Checking Bundle IDs %s, %s, and %s in App Store Connect...\n' \
-  "${BUNDLE_ID}" "${LIVE_ACTIVITY_BUNDLE_ID}" "${NOTIFICATION_SERVICE_BUNDLE_ID}"
+SHARE_BUNDLE_ID="${BUNDLE_ID}${SHARE_BUNDLE_SUFFIX}"
+printf '[1/4] Checking Bundle IDs %s, %s, %s, and %s in App Store Connect...\n' \
+  "${BUNDLE_ID}" "${LIVE_ACTIVITY_BUNDLE_ID}" "${NOTIFICATION_SERVICE_BUNDLE_ID}" "${SHARE_BUNDLE_ID}"
 ensure_bundle_id "${BUNDLE_ID}" "${DEFAULT_APP_NAME}"
 ensure_bundle_id "${LIVE_ACTIVITY_BUNDLE_ID}" "${DEFAULT_LIVE_ACTIVITY_NAME}"
 ensure_bundle_id "${NOTIFICATION_SERVICE_BUNDLE_ID}" "${DEFAULT_NOTIFICATION_SERVICE_NAME}"
+ensure_bundle_id "${SHARE_BUNDLE_ID}" "${DEFAULT_SHARE_NAME}"
 
 printf '[2/4] Uploading 4 GitHub Actions signing secrets to %s (via stdin)...\n' "${REPO}"
 printf '%s' "${TEAM_ID}" | gh secret set APPLE_DEVELOPMENT_TEAM --repo "${REPO}"

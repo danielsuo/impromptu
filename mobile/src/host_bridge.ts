@@ -1,6 +1,12 @@
 // Canonical frozen Zone A <-> native `impZoneA` JSON bridge and web/headless fallback
 // (specs/mobile-native.md). Shared 1:1 with native iOS Zone A host.
 
+import {
+  ANDROID_ZONE_A_ORIGIN,
+  type ImpNativeIntakeBridge,
+  detectNativeIntakeBridge,
+  isAndroidZoneAOrigin,
+} from '@imp/components/native_intake';
 import { getWebStorage } from '@imp/core/idb';
 import type { HostConstraintHint, PrefetchScheduler } from '@imp/core/prefetch';
 import {
@@ -307,9 +313,14 @@ export interface StorageLike {
   key?(index: number): string | null;
 }
 
+export { ANDROID_ZONE_A_ORIGIN, type ImpNativeIntakeBridge, detectNativeIntakeBridge, isAndroidZoneAOrigin };
+export type ZoneAHostPlatform = 'ios' | 'android' | 'web';
+
 export interface ZoneAHostBridge {
   readonly version: 1;
   readonly kind: 'webkit' | 'fallback';
+  readonly platform?: ZoneAHostPlatform;
+  readonly nativeIntake?: ImpNativeIntakeBridge | null;
   call<K extends ZoneAOp>(op: K, args: ZoneAOpMap[K]['args']): Promise<ZoneAOpMap[K]['result']>;
   loadRegistry(): Promise<RegistryLoadResult>;
   saveRegistry(registry: InstanceRegistry): Promise<{ readonly ok: true }>;
@@ -340,6 +351,8 @@ export interface FallbackZoneABridgeOptions {
   readonly initialCredentialPairingIds?: readonly string[];
   readonly fetch?: typeof fetch;
   readonly eventTarget?: EventTarget | null;
+  readonly platform?: ZoneAHostPlatform;
+  readonly nativeIntake?: ImpNativeIntakeBridge | null;
   readonly onProbe?: (args: { readonly baseUrl: string; readonly timeoutMs?: number }) => Promise<ServerProbeResult>;
   readonly onScanQr?: () => Promise<string | null>;
   readonly onExchange?: (args: PairExchangeArgs) => Promise<PairExchangeResult>;
@@ -1003,6 +1016,7 @@ function buildFrozenBridge(
   kind: 'webkit' | 'fallback',
   dispatch: <K extends ZoneAOp>(envelope: ZoneARequestEnvelope<K>) => Promise<unknown>,
   eventTarget: EventTarget | null,
+  meta: { readonly platform: ZoneAHostPlatform; readonly nativeIntake: ImpNativeIntakeBridge | null },
 ): ZoneAHostBridge {
   let seq = 0;
 
@@ -1053,6 +1067,8 @@ function buildFrozenBridge(
   return Object.freeze<ZoneAHostBridge>({
     version: ZONE_A_BRIDGE_VERSION,
     kind,
+    platform: meta.platform,
+    nativeIntake: meta.nativeIntake,
     call,
     loadRegistry: () => call('registry.load', {}),
     saveRegistry: (registry) => call('registry.save', { registry }),
@@ -1081,10 +1097,19 @@ function buildFrozenBridge(
 /** Create a frozen bridge backed by `window.webkit.messageHandlers.impZoneA`. */
 export function createWebKitZoneABridge(
   handler: WebKitMessageHandlerLike,
-  opts: { readonly eventTarget?: EventTarget | null } = {},
+  opts: {
+    readonly eventTarget?: EventTarget | null;
+    readonly nativeIntake?: ImpNativeIntakeBridge | null;
+  } = {},
 ): ZoneAHostBridge {
   const target = opts.eventTarget === undefined ? defaultEventTarget() : opts.eventTarget;
-  return buildFrozenBridge('webkit', (envelope) => Promise.resolve(handler.postMessage(envelope)), target);
+  const nativeIntake = opts.nativeIntake === undefined ? detectNativeIntakeBridge() : opts.nativeIntake;
+  return buildFrozenBridge(
+    'webkit',
+    (envelope) => Promise.resolve(handler.postMessage(envelope)),
+    target,
+    { platform: 'ios', nativeIntake },
+  );
 }
 
 function defaultStorage(): StorageLike | null {
@@ -1159,6 +1184,8 @@ export function createFallbackZoneABridge(opts: FallbackZoneABridgeOptions = {})
   const storage = opts.storage === undefined ? defaultStorage() : opts.storage;
   const target = opts.eventTarget === undefined ? defaultEventTarget() : opts.eventTarget;
   const fetchFn = opts.fetch ?? (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null);
+  const platform: ZoneAHostPlatform = opts.platform ?? detectFallbackHostPlatform();
+  const nativeIntake = opts.nativeIntake === undefined ? detectNativeIntakeBridge() : opts.nativeIntake;
   const probedStoreMounts = new Map<string, string>();
   const recordProbedStoreMount = (baseUrl: string, mount: string): void => {
     probedStoreMounts.delete(baseUrl);
@@ -1259,7 +1286,7 @@ export function createFallbackZoneABridge(opts: FallbackZoneABridgeOptions = {})
         const reqBody = JSON.stringify({
           code: args.code,
           device_label: args.deviceLabel,
-          platform: 'web',
+          platform,
           app_version: APP_VERSION,
         });
         const savedInst = readRegistry().instances.find(
@@ -1508,7 +1535,7 @@ export function createFallbackZoneABridge(opts: FallbackZoneABridgeOptions = {})
     }
   }
 
-  return buildFrozenBridge('fallback', dispatch, target);
+  return buildFrozenBridge('fallback', dispatch, target, { platform, nativeIntake });
 }
 
 /** Minimal `:root` element surface used to stamp Zone A constraint attributes. */
@@ -1583,7 +1610,7 @@ export function applyZoneAHostConstraints(
 
 /** Forward native Zone A `host_constraints` events (and initial `:root` state) into `@imp/core/prefetch`. */
 export function attachZoneAHostConstraints(opts: {
-  readonly bridge: Pick<ZoneAHostBridge, 'onEvent'>;
+  readonly bridge: Pick<ZoneAHostBridge, 'onEvent'> & { readonly platform?: ZoneAHostPlatform };
   readonly root?: ZoneAConstraintRootLike | null;
   readonly prefetch?: ZoneAPrefetchConstraintTarget | null;
   readonly globalScope?: Record<symbol, unknown> | null;
@@ -1596,6 +1623,9 @@ export function attachZoneAHostConstraints(opts: {
   dispose(): void;
 } {
   const root = opts.root === undefined ? defaultConstraintRoot() : opts.root;
+  if (root && opts.bridge.platform === 'android' && !root.getAttribute('data-imp-host')) {
+    root.setAttribute('data-imp-host', 'android');
+  }
   let current: ZoneAHostConstraints = opts.initial
     ? Object.freeze({ lowData: opts.initial.lowData === true, lowPower: opts.initial.lowPower === true })
     : readHostConstraintsFromRoot(root);
@@ -1650,21 +1680,50 @@ export function detectWebKitZoneAHandler(): WebKitMessageHandlerLike | null {
   return handler && typeof handler.postMessage === 'function' ? handler : null;
 }
 
-/** Create the active frozen `ZoneAHostBridge` (native WebKit when present, else fallback). */
+/** Detects `'android'` when Zone A runs on `https://appassets.androidplatform.net`, else `'web'`. */
+function detectFallbackHostPlatform(
+  win: { readonly location?: { readonly origin?: string } } | null | undefined =
+    typeof globalThis.window !== 'undefined' ? globalThis.window : null,
+): 'android' | 'web' {
+  return isAndroidZoneAOrigin(win?.location?.origin) ? 'android' : 'web';
+}
+
+/** Detects the active Zone A host platform (`ios`, `android`, or `web`). */
+export function detectZoneAHostPlatform(
+  win: {
+    readonly location?: { readonly origin?: string };
+    readonly webkit?: { readonly messageHandlers?: { readonly impZoneA?: WebKitMessageHandlerLike } };
+  } | null | undefined =
+    typeof globalThis.window !== 'undefined'
+      ? (globalThis.window as unknown as {
+          readonly location?: { readonly origin?: string };
+          readonly webkit?: { readonly messageHandlers?: { readonly impZoneA?: WebKitMessageHandlerLike } };
+        })
+      : null,
+): ZoneAHostPlatform {
+  const handler = win?.webkit?.messageHandlers?.impZoneA;
+  if (handler && typeof handler.postMessage === 'function') return 'ios';
+  return detectFallbackHostPlatform(win);
+}
+
+/** Create the active frozen `ZoneAHostBridge` (native WebKit when present, else Android/web fallback). */
 export function createZoneAHostBridge(opts: {
   readonly handler?: WebKitMessageHandlerLike | null;
   readonly fallback?: FallbackZoneABridgeOptions;
   readonly eventTarget?: EventTarget | null;
+  readonly nativeIntake?: ImpNativeIntakeBridge | null;
 } = {}): ZoneAHostBridge {
   const handler = opts.handler === undefined ? detectWebKitZoneAHandler() : opts.handler;
   if (handler) {
     return createWebKitZoneABridge(handler, {
       ...(opts.eventTarget !== undefined ? { eventTarget: opts.eventTarget } : {}),
+      ...(opts.nativeIntake !== undefined ? { nativeIntake: opts.nativeIntake } : {}),
     });
   }
   return createFallbackZoneABridge({
     ...opts.fallback,
     ...(opts.eventTarget !== undefined ? { eventTarget: opts.eventTarget } : {}),
+    ...(opts.nativeIntake !== undefined ? { nativeIntake: opts.nativeIntake } : {}),
   });
 }
 

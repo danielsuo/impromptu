@@ -553,6 +553,11 @@ describe('shell_boot full Workbench direct-store boot & edge cases', () => {
     readonly localStorage?: Storage;
     readonly sessionStorage?: Storage;
     readonly nativeWarm?: boolean;
+    readonly inlineManifest?: {
+      readonly text: string;
+      readonly tagName?: string;
+      readonly type?: string;
+    };
   }) {
     const metas = opts.metas ?? {};
     const appendedLinks: Array<{ rel: string; href: string; dataset: Record<string, string> }> = [];
@@ -620,14 +625,26 @@ describe('shell_boot full Workbench direct-store boot & edge cases', () => {
     class BootDoc {
       root: BootEl;
       head: BootEl;
+      inlineManifestEl: BootEl | null = null;
       readyState = 'complete';
       constructor() {
         this.root = new BootEl('div', this);
         this.head = new BootEl('head', this);
         if (opts.rootDataset) Object.assign(this.root.dataset, opts.rootDataset);
+        if (opts.inlineManifest) {
+          const el = new BootEl(opts.inlineManifest.tagName ?? 'script', this);
+          el.type = opts.inlineManifest.type ?? 'application/json';
+          el.setAttribute('type', el.type);
+          el.textContent = opts.inlineManifest.text;
+          this.inlineManifestEl = el;
+        }
       }
       createElement(tag: string) { return new BootEl(tag, this); }
-      getElementById(id: string) { return id === 'imp-root' ? this.root : null; }
+      getElementById(id: string) {
+        if (id === 'imp-root') return this.root;
+        if (id === 'imp-mvp-plugins') return this.inlineManifestEl;
+        return null;
+      }
       querySelector(sel: string) {
         const m = /^meta\[name="([^"]+)"\]$/.exec(sel);
         if (m) {
@@ -1529,6 +1546,183 @@ describe('shell_boot full Workbench direct-store boot & edge cases', () => {
       assert.equal((globalThis as Record<string, unknown>)['__impDirectStoreConfig'], undefined);
     } finally {
       disposeMf?.();
+    }
+  });
+
+  it('(m) hydrates coherent inline #imp-mvp-plugins with 0 /api/mvp/plugins fetches and falls back cleanly on invalid/mismatched data', async () => {
+    const wbHash = '1111222233334444';
+    const wbBootUrl = `/imp/plugin-assets/workbench/${wbHash}/ui/dist/boot.js`;
+    const wbCssUrl = `/imp/plugin-assets/workbench/${wbHash}/ui/dist/bundle.css`;
+    const validMf = {
+      ui_version: 'v-inline-1',
+      asset_manifest_hash: 'aaaa1111bbbb2222',
+      feedback_destination: true,
+      feedback_channel: 'ops::feedback',
+      enabled: [{ name: 'workbench', bootUrl: wbBootUrl, styleBundleUrl: wbCssUrl }],
+      disabled: [],
+    };
+    const cfgJson = {
+      base_path: '/imp',
+      default_store: 'main',
+      stores: [{ id: 'main', url: '/imp/stores/main', proxied: true }],
+    };
+
+    // 1. Coherent inline #imp-mvp-plugins boots Workbench with 0 /api/mvp/plugins RTT,
+    //    seeds __impBootPlugins + feedbackChannel, and loads plugin CSS before import.
+    let dispose1: (() => void) | null = null;
+    try {
+      const h = makeBootHarness({
+        origin: 'http://127.0.0.1:1',
+        metas: {
+          'imp-static-shell': '1',
+          'imp-base-path': '/imp',
+          'imp-ui-build-id': 'v-inline-1',
+          'imp-asset-manifest': 'aaaa1111bbbb2222',
+        },
+        inlineManifest: { text: JSON.stringify(validMf) },
+      });
+      const fetched: string[] = [];
+      const imported: string[] = [];
+      let bootPluginsAtImport: unknown;
+      let cfgAtImport: Record<string, unknown> | undefined;
+      await bootStaticShell({
+        doc: h.doc as unknown as Document,
+        win: h.win,
+        loc: h.loc,
+        nav: h.nav,
+        localStorage: h.localStorage,
+        sessionStorage: h.sessionStorage,
+        onDirectBooted: (fn) => { dispose1 = fn; },
+        fetch: (async (input: RequestInfo | URL) => {
+          const raw = String(input);
+          fetched.push(raw);
+          if (raw.endsWith('/config.json')) {
+            return new Response(JSON.stringify(cfgJson), { status: 200, headers: { 'content-type': 'application/json' } });
+          }
+          return new Response('{}', { status: 500 });
+        }) as typeof fetch,
+        importModule: async (url) => {
+          imported.push(url);
+          bootPluginsAtImport = h.win['__impBootPlugins'];
+          delete h.win['__impBootPlugins'];
+          cfgAtImport = (globalThis as Record<string, unknown>)['__impDirectStoreConfig'] as Record<string, unknown> | undefined;
+        },
+      });
+      assert.deepEqual(fetched, ['/imp/config.json'], 'cold / with inline #imp-mvp-plugins must not fetch /api/mvp/plugins');
+      assert.deepEqual(imported, [wbBootUrl]);
+      assert.deepEqual(bootPluginsAtImport, validMf);
+      assert.equal(cfgAtImport?.['feedbackChannel'], 'ops::feedback');
+      assert.equal(h.appendedLinks.some((l) => l.href === wbCssUrl && l.dataset['impCssState'] === 'loaded'), true);
+      assert.equal(h.root.findOne((el) => el.dataset['impDirectShell'] === '1'), null);
+    } finally {
+      dispose1?.();
+    }
+
+    // 2. Coherent inline store-only manifest (enabled: [], no bootUrl) mounts direct-store
+    //    fallback with 0 /api/mvp/plugins fetch and does not reuse a stale session bootUrl.
+    let dispose2: (() => void) | null = null;
+    try {
+      const ls = makeFakeStorage().storage;
+      ls.setItem('imp.wb.v2:default:session', JSON.stringify({
+        uiVersion: 'v-inline-1',
+        bootUrl: wbBootUrl,
+      }));
+      const h = makeBootHarness({
+        origin: 'http://127.0.0.1:1',
+        metas: {
+          'imp-static-shell': '1',
+          'imp-base-path': '/imp',
+          'imp-ui-build-id': 'v-inline-1',
+          'imp-asset-manifest': 'aaaa1111bbbb2222',
+        },
+        localStorage: ls,
+        inlineManifest: {
+          text: JSON.stringify({
+            ui_version: 'v-inline-1',
+            asset_manifest_hash: 'aaaa1111bbbb2222',
+            enabled: [],
+            disabled: ['workbench'],
+          }),
+        },
+      });
+      const fetched: string[] = [];
+      const imported: string[] = [];
+      await bootStaticShell({
+        doc: h.doc as unknown as Document,
+        win: h.win,
+        loc: h.loc,
+        nav: h.nav,
+        localStorage: h.localStorage,
+        sessionStorage: h.sessionStorage,
+        onDirectBooted: (fn) => { dispose2 = fn; },
+        fetch: (async (input: RequestInfo | URL) => {
+          const raw = String(input);
+          fetched.push(raw);
+          if (raw.endsWith('/config.json')) {
+            return new Response(JSON.stringify(cfgJson), { status: 200, headers: { 'content-type': 'application/json' } });
+          }
+          return new Response('{}', { status: 404 });
+        }) as typeof fetch,
+        importModule: async (url) => { imported.push(url); },
+      });
+      assert.equal(fetched.some((u) => u.endsWith('/api/mvp/plugins')), false);
+      assert.deepEqual(imported, [], 'disabled workbench must not import stale session bootUrl');
+      assert.ok(h.root.findOne((el) => el.dataset['impDirectShell'] === '1'), 'expected direct-store fallback shell');
+    } finally {
+      dispose2?.();
+    }
+
+    // 3. Malformed, non-SCRIPT, wrong-type, or version-mismatched #imp-mvp-plugins is ignored
+    //    and falls back to fetching /api/mvp/plugins (and never boots mismatched inline JSON).
+    const badCases = [
+      { label: 'malformed', inlineManifest: { text: '{not-json' } },
+      { label: 'non-script', inlineManifest: { text: JSON.stringify(validMf), tagName: 'div' } },
+      { label: 'wrong-type', inlineManifest: { text: JSON.stringify(validMf), type: 'text/plain' } },
+      { label: 'missing-enabled', inlineManifest: { text: JSON.stringify({ ui_version: 'v-inline-1', asset_manifest_hash: 'aaaa1111bbbb2222' }) } },
+      { label: 'version-mismatch', inlineManifest: { text: JSON.stringify({ ...validMf, ui_version: 'v-stale' }) } },
+      { label: 'hash-mismatch', inlineManifest: { text: JSON.stringify({ ...validMf, asset_manifest_hash: 'deadbeefdeadbeef' }) } },
+    ];
+    for (const tc of badCases) {
+      let disposeBad: (() => void) | null = null;
+      try {
+        const h = makeBootHarness({
+          origin: 'http://127.0.0.1:1',
+          metas: {
+            'imp-static-shell': '1',
+            'imp-base-path': '/imp',
+            'imp-ui-build-id': 'v-inline-1',
+            'imp-asset-manifest': 'aaaa1111bbbb2222',
+          },
+          inlineManifest: tc.inlineManifest,
+        });
+        let mvpHits = 0;
+        const imported: string[] = [];
+        await bootStaticShell({
+          doc: h.doc as unknown as Document,
+          win: h.win,
+          loc: h.loc,
+          nav: h.nav,
+          localStorage: h.localStorage,
+          sessionStorage: h.sessionStorage,
+          onDirectBooted: (fn) => { disposeBad = fn; },
+          fetch: (async (input: RequestInfo | URL) => {
+            const raw = String(input);
+            if (raw.endsWith('/config.json')) {
+              return new Response(JSON.stringify(cfgJson), { status: 200, headers: { 'content-type': 'application/json' } });
+            }
+            if (raw.endsWith('/api/mvp/plugins')) {
+              mvpHits += 1;
+              return new Response(JSON.stringify(validMf), { status: 200, headers: { 'content-type': 'application/json' } });
+            }
+            return new Response('{}', { status: 404 });
+          }) as typeof fetch,
+          importModule: async (url) => { imported.push(url); },
+        });
+        assert.equal(mvpHits, 1, `${tc.label}: must fall back to /api/mvp/plugins`);
+        assert.deepEqual(imported, [wbBootUrl], `${tc.label}: must boot fetched manifest`);
+      } finally {
+        disposeBad?.();
+      }
     }
   });
 });

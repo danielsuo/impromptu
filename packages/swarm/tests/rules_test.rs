@@ -2713,6 +2713,58 @@ fn review_gate_default_required_approvals_backcompat_and_quorum_strip_guard() {
     flip_status(&st0, &lead, "t-compat", STATUS_TODO, "status:approved").unwrap();
     flip_status(&st0, &lead, "t-compat", "status:approved", STATUS_DONE).unwrap();
 
+    // 2b. `default_required_approvals = 0` in `pool` mode skips auto-assignment (no `.max(1)`),
+    //     and clearing `requests_changes` on an `in_review` quorum-0 task advances to `approved`
+    //     with `required_approvals: 0` (while default quorum-1 stays `in_review`).
+    let st0_pool = hooked_store();
+    st0_pool
+        .install_hook_plugin(
+            &Swarm::from_config_value(&json!({
+                "review_gate": {
+                    "default_required_approvals": 0,
+                    "mode": "pool",
+                    "reviewers": ["agent:rev1"]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    put_node(&st0_pool, &lead, "t-q0", &["task", "status:in_review"], json!({"title": "solo"}))
+        .unwrap();
+    assert!(
+        st0_pool.edge_list_kind(Some("t-q0"), None, Some(EDGE_REVIEW_BY)).unwrap().is_empty(),
+        "default_required_approvals = 0 must not auto-assign a reviewer"
+    );
+    st0_pool
+        .edge_put_kind(&rev1, "agent:rev1", &Handle::Node("t-q0".into()), EDGE_REQUESTS_CHANGES)
+        .unwrap();
+    flip_status(&st0_pool, &lead, "t-q0", "status:in_progress", "status:in_review").unwrap();
+    st0_pool
+        .edge_delete_kind(&rev1, "agent:rev1", &Handle::Node("t-q0".into()), EDGE_REQUESTS_CHANGES)
+        .unwrap();
+    assert!(
+        st0_pool.node_get("t-q0").unwrap().unwrap().has_tag("status:approved"),
+        "clearing requests_changes with quorum=0 must advance to approved without .max(1)"
+    );
+    let q0_ev = st0_pool
+        .events_since(0, Some(200))
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == EVENT_TASK_APPROVED && e.target == "t-q0")
+        .expect("task.approved event for t-q0");
+    assert_eq!(q0_ev.payload["required_approvals"], json!(0));
+
+    put_node(&st1, &lead, "t-q1-rc", &["task", "status:in_review"], json!({"title": "def"})).unwrap();
+    st1.edge_put_kind(&rev1, "agent:rev1", &Handle::Node("t-q1-rc".into()), EDGE_REQUESTS_CHANGES)
+        .unwrap();
+    flip_status(&st1, &lead, "t-q1-rc", "status:in_progress", "status:in_review").unwrap();
+    st1.edge_delete_kind(&rev1, "agent:rev1", &Handle::Node("t-q1-rc".into()), EDGE_REQUESTS_CHANGES)
+        .unwrap();
+    assert!(
+        st1.node_get("t-q1-rc").unwrap().unwrap().has_tag("status:in_review"),
+        "default quorum=1 must remain in_review with 0 approvals"
+    );
+
     // 3. Configured `default_required_approvals = 2` is not downgraded by a single `review_by`
     //    edge, and same-batch `review_by` deletion cannot strip quorum for non-human callers.
     let st2 = hooked_store();

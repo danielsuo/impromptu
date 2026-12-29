@@ -24,7 +24,7 @@ import type { ImpMenu, MenuItem } from '@imp/components/menu';
 import { type ImpBadge, defineBadge } from '@imp/components/badge';
 import { type ImpButton, defineButton } from '@imp/components/button';
 import { type DialStageHandle, createDialStage, formatDialPctNumber, syncDialStage } from '@imp/components/dial_helpers';
-import { type ImpIcon, defineIcon, hasIcon } from '@imp/components/icon';
+import { type ImpIcon, defineIcon, hasIcon, makeFeedbackBugIcon } from '@imp/components/icon';
 import { ATTENTION_SIGILS, syncIconCountBadge } from '@imp/components/message_helpers';
 import { type ImpPopover, WHICH_KEY_DELAY_MS, isCoarseOnlyTouch, resolveAuxOpenKey } from '@imp/components/popover';
 import { attachKeyboardScrollAnchor } from '@imp/components/scroll_helpers';
@@ -40,8 +40,6 @@ export const BACK_BUTTON_ID = 'imp-wb-btn-back';
 export const FEEDBACK_BUTTON_ID = 'imp-wb-feedback-btn';
 /** Canonical DOM id for the active feedback modal dialog. */
 export const FEEDBACK_DIALOG_ID = 'workbench-feedback-dialog';
-
-const TOPBAR_SVG_NS = 'http://www.w3.org/2000/svg';
 
 interface HeldAutoPopover {
   readonly el: HTMLElement;
@@ -516,41 +514,7 @@ export function attachFeedbackTriggerGuard(opts: FeedbackTriggerGuardOptions): v
   signal.addEventListener('abort', () => { disarm(); }, { once: true });
 }
 
-/** Builds the stroked multi-part inline SVG bug icon with grouped hover-animated parts. */
-export function makeFeedbackBugIcon(doc: Document): SVGSVGElement {
-  const el = <K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<string, string>, ...kids: SVGElement[]): SVGElementTagNameMap[K] => {
-    const n = doc.createElementNS(TOPBAR_SVG_NS, tag);
-    for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
-    if (kids.length) n.append(...kids);
-    return n;
-  };
-  const p = (d: string) => el('path', { d });
-  const dot = (cx: string, cy: string, r: string) => el('circle', { cx, cy, r, fill: 'currentColor', stroke: 'none' });
-  const g = (cls: string, ...kids: SVGElement[]) => el('g', { class: cls }, ...kids);
-  return el(
-    'svg',
-    {
-      viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.5',
-      'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true',
-      focusable: 'false', class: 'imp-wb-fb-bug-svg',
-    },
-    g('imp-bug-legs-a', p('M8.1 11.4L4.7 9.6'), p('M16.5 14.2H20.1'), p('M8.1 16.9L4.8 19.0')),
-    g('imp-bug-legs-b', p('M15.9 11.4L19.3 9.6'), p('M7.5 14.2H3.9'), p('M15.9 16.9L19.2 19.0')),
-    g(
-      'imp-bug-body',
-      g('imp-bug-ant-l', p('M10.2 6.8L8.2 3.8'), dot('7.9', '3.5', '0.65')),
-      g('imp-bug-ant-r', p('M13.8 6.8L15.8 3.8'), dot('16.1', '3.5', '0.65')),
-      p('M9.1 9.0a2.9 2.9 0 0 1 5.8 0'),
-      el('rect', { x: '7.5', y: '8.8', width: '9', height: '11.4', rx: '4.5' }),
-      p('M7.9 12.1h8.2'),
-      p('M12 12.1v8.0'),
-      dot('10.1', '15.0', '0.55'),
-      dot('13.9', '15.0', '0.55'),
-      dot('10.2', '17.5', '0.45'),
-      dot('13.8', '17.5', '0.45'),
-    ),
-  );
-}
+export { makeFeedbackBugIcon };
 
 export type ChromeRegion = 'top-status' | 'bottom-nav' | 'bottom-actions';
 

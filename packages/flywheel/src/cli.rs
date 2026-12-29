@@ -83,6 +83,45 @@ pub enum FlywheelSubcommand {
     UiLatencyHealth(FlywheelUiLatencyHealthArgs),
     /// Run the advisory, watermarked ecosystem release & new-project idea-sweep audit on demand.
     EcosystemAudit(FlywheelEcosystemAuditArgs),
+    /// Validate and audit the canonical Feature Map manifest, or sweep findings into a Store.
+    FeatureMap(FlywheelFeatureMapArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct FlywheelFeatureMapArgs {
+    /// Optional `config.toml` path (loads `[[plugins.flywheel.sources]]` / `[[flywheel.sources]]`).
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+    /// Optional Store path or URI for idempotent `feature_map` binding intake and auto-resolve.
+    #[arg(long)]
+    pub store: Option<String>,
+    /// Repository root used to resolve relative manifest and feature paths (defaults to `.`).
+    #[arg(long)]
+    pub root: Option<PathBuf>,
+    /// Base Feature Map TOML path (defaults to `specs/feature-map.toml`).
+    #[arg(long)]
+    pub manifest: Option<PathBuf>,
+    /// Additional Feature Map overlay TOML path(s) to merge (repeatable).
+    #[arg(long = "overlay")]
+    pub overlays: Vec<PathBuf>,
+    /// Flywheel source ID (defaults to `feature_map`).
+    #[arg(long)]
+    pub source_id: Option<String>,
+    /// Fail with a non-zero exit status if schema validation fails or any `stale_path` exists.
+    #[arg(long)]
+    pub check: bool,
+    /// Fail with a non-zero exit status if any Feature Map gap finding exists.
+    #[arg(long)]
+    pub fail_on_gaps: bool,
+    /// Preview findings with strictly zero Store writes (implied when `--store` is omitted).
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Print resolved Flywheel sources and supported source kinds without sweeping.
+    #[arg(long)]
+    pub list_sources: bool,
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -1186,6 +1225,174 @@ pub async fn run_cli_from_args_with_host(
                     "{}",
                     crate::health::budgets::format_health_report_text(&report.health_report)
                 );
+            }
+            Ok(())
+        }
+        FlywheelSubcommand::FeatureMap(a) => {
+            let json = a.json || json_default;
+            let fw_cfg = match a.config.as_deref() {
+                Some(path) => Some(crate::config::FlywheelConfig::from_config_path_with_stack(
+                    path, None,
+                )?),
+                None => None,
+            };
+            if a.list_sources {
+                let sources = match fw_cfg.as_ref() {
+                    Some(cfg) => cfg.resolved_sources(),
+                    None => {
+                        let mut stock = crate::config::FlywheelConfig::stock_single_user();
+                        let mut fm = crate::config::FlywheelSourceConfig::stock_feature_map();
+                        fm.enabled = false;
+                        stock.sources.push(fm);
+                        stock.resolved_sources()
+                    }
+                };
+                if json {
+                    let payload = serde_json::json!({
+                        "supported_source_kinds": crate::config::SUPPORTED_SOURCE_KINDS,
+                        "sources": sources,
+                    });
+                    println!(
+                        "{}",
+                        serde_json::to_string(&payload).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    for s in &sources {
+                        let state = if s.enabled { "enabled" } else { "disabled" };
+                        println!("{}\t{}\t{}\t{}", s.id, state, s.kind, s.executor);
+                    }
+                }
+                return Ok(());
+            }
+            let source_id = match a.source_id.as_deref() {
+                Some(raw) => {
+                    crate::config::sanitize_slug("feature-map --source-id", raw)?.to_string()
+                }
+                None => crate::feature_map::DEFAULT_FEATURE_MAP_SOURCE_ID.to_string(),
+            };
+            let matched_src = fw_cfg.as_ref().and_then(|cfg| {
+                cfg.sources.iter().find(|s| {
+                    s.id.trim() == source_id
+                        && s.effective_kind()
+                            .eq_ignore_ascii_case(crate::config::SOURCE_KIND_FEATURE_MAP)
+                })
+            });
+            let repo_root = a
+                .root
+                .clone()
+                .or_else(|| {
+                    matched_src
+                        .and_then(|s| s.repo_root.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from)
+                })
+                .unwrap_or_else(|| PathBuf::from("."));
+            let manifest_path = a
+                .manifest
+                .clone()
+                .or_else(|| {
+                    matched_src
+                        .and_then(|s| s.manifest_path.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from)
+                })
+                .unwrap_or_else(|| {
+                    PathBuf::from(crate::feature_map::DEFAULT_FEATURE_MAP_MANIFEST)
+                });
+            let mut overlay_paths: Vec<PathBuf> = matched_src
+                .map(|s| {
+                    s.overlay_paths
+                        .iter()
+                        .map(|p| p.trim())
+                        .filter(|p| !p.is_empty())
+                        .map(PathBuf::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            for ov in &a.overlays {
+                if !overlay_paths.contains(ov) {
+                    overlay_paths.push(ov.clone());
+                }
+            }
+            let triage_mode = matched_src
+                .map(crate::config::FlywheelSourceConfig::triage_mode)
+                .unwrap_or(crate::config::TriageMode::Manual);
+            let default_executor = match (fw_cfg.as_ref(), matched_src) {
+                (Some(cfg), Some(src)) => cfg.resolve_source_executor(src).map(str::to_string),
+                _ => None,
+            };
+            let store_backend = match a.store.as_deref() {
+                Some(raw_target) => {
+                    let host = store_host.ok_or_else(|| {
+                        format!(
+                            "{}feature-map --store requires a host-injected PluginStoreHost (invoke via `imp flywheel feature-map`)",
+                            impromptu_core::state::PERMISSION_DENIED_PREFIX
+                        )
+                    })?;
+                    let target = impromptu_core::state::StoreTarget::parse(raw_target)?;
+                    let cfg_path = a.config.clone();
+                    let opened = tokio::task::spawn_blocking(move || {
+                        host.open_from_config(&target, cfg_path.as_deref())
+                    })
+                    .await
+                    .map_err(|e| format!("feature-map store open task failed: {e}"))??;
+                    Some(opened)
+                }
+                None => None,
+            };
+            let opts = crate::feature_map::FeatureMapSweepOptions {
+                source_id,
+                repo_root,
+                manifest_path,
+                overlay_paths,
+                triage_mode,
+                default_executor,
+                dry_run: a.dry_run || store_backend.is_none(),
+                now_ms: chrono::Utc::now().timestamp_millis(),
+            };
+            let caller = impromptu_core::state::Caller::raw(crate::BRIDGE_CALLER_PRINCIPAL);
+            let report = tokio::task::spawn_blocking(move || {
+                crate::feature_map::run_feature_map_sweep(
+                    store_backend.as_deref(),
+                    &caller,
+                    &opts,
+                )
+            })
+            .await
+            .map_err(|e| format!("feature-map sweep task failed: {e}"))??;
+            if json {
+                println!("{}", serde_json::to_string(&report).map_err(|e| e.to_string())?);
+            } else {
+                print!(
+                    "{}",
+                    crate::health::budgets::format_health_report_text(&report.health_report)
+                );
+                if !report.dry_run {
+                    println!(
+                        "sweep source={} ingested={} updated={} unchanged={} resolved={} reopened={} resolves_edges={}",
+                        report.source_id,
+                        report.ingested,
+                        report.updated,
+                        report.unchanged,
+                        report.resolved,
+                        report.reopened,
+                        report.resolves_edges_emitted,
+                    );
+                }
+            }
+            if a.check && report.audit.counts.stale_path_findings > 0 {
+                return Err(format!(
+                    "feature-map check failed: {} stale_path finding(s)",
+                    report.audit.counts.stale_path_findings
+                ));
+            }
+            if a.fail_on_gaps && report.audit.counts.total_findings > 0 {
+                return Err(format!(
+                    "feature-map check failed: {} finding(s)",
+                    report.audit.counts.total_findings
+                ));
             }
             Ok(())
         }

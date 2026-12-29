@@ -384,6 +384,9 @@ describe('Chief of Staff Brief real-server CDP (task-417)', { skip: SKIP }, () =
         { urlPattern: '*/api/nodes/*' },
         { urlPattern: '*/api/feed*thread_root_id=th-*' },
         { urlPattern: '*/api/feed*thread_root_id=msg-*' },
+        { urlPattern: '*/api/v1/query*' },
+        { urlPattern: '*/api/v1/read*' },
+        { urlPattern: '*/api/v1/commit*' },
       ],
     });
     fetchCdp.on('Fetch.requestPaused', (p) => {
@@ -428,10 +431,10 @@ describe('Chief of Staff Brief real-server CDP (task-417)', { skip: SKIP }, () =
       };
     `);
     assert.equal(boot.view, 'chat', 'default / remains chat');
-    assert.deepEqual(boot.slots.slice(0, 5), ['chat', 'brief', 'tasks', 'agents', 'quota']);
-    assert.equal(boot.slots.includes('flywheel'), false, 'flywheel omitted from primary nav');
-    assert.equal(boot.slots.includes('drafts'), false, 'drafts omitted from default nav');
-    assert.equal(boot.slots.includes('views'), false, 'views omitted from default nav');
+    assert.deepEqual(boot.slots, ['chat', 'brief', 'settings']);
+    for (const omitted of ['tasks', 'agents', 'quota', 'flywheel', 'drafts', 'views']) {
+      assert.equal(boot.slots.includes(omitted), false, `${omitted} omitted from default nav`);
+    }
     const mvpPlugins = (await (await fetch(`${srv.baseUrl}/api/mvp/plugins`)).json()) as { enabled?: Array<{ name?: string }> };
     const hasViews = Boolean(mvpPlugins.enabled?.some((p) => p.name === 'views'));
     assert.equal(boot.shortcut, hasViews ? 'Control+2' : null);
@@ -558,7 +561,7 @@ describe('Chief of Staff Brief real-server CDP (task-417)', { skip: SKIP }, () =
           legacyCount: legacy.length,
         };
       `);
-      assert.deepEqual(layout.secTitles, ['Waiting on me (2)', 'Needs attention (1)']);
+      assert.deepEqual(layout.secTitles, ['Needs you (3)']);
       assert.deepEqual(layout.renderedIds, ['approval:inbox:inb-1', 'decision:task:t-10', 'triage:binding:b-9'], 'p=2 decision renders above p=1 triage');
       assert.equal(layout.legacyCount, 0, 'zero legacy status-bar/Know/In-motion elements in Brief DOM');
 
@@ -712,10 +715,10 @@ describe('Chief of Staff Brief real-server CDP (task-417)', { skip: SKIP }, () =
       await waitFor(`document.querySelector('[data-part="brief-snooze-menu"]')?.hasAttribute('open')`, 'snooze menu open for select');
       await clickSel('[data-part="brief-snooze-menu"] [role="menuitem"]');
       await waitFor(`!document.querySelector('[data-part="brief-snooze-menu"]')?.hasAttribute('open')`, 'snooze menu closed on selection');
-      await waitFor(`document.querySelector('[data-part="attention-section"]')?.hidden === true && document.querySelector('[data-part="waiting-section"]')?.hidden === false && document.querySelector('[data-part="zero-state"]')?.hidden === true`, 'empty bucket hidden & zero-state stays hidden');
+      await waitFor(`document.querySelector('[data-part="waiting-section"]')?.title === 'Needs you (2)' && document.querySelector('[data-part="waiting-section"]')?.hidden === false && document.querySelector('[data-part="zero-state"]')?.hidden === true`, 'triage snoozed & zero-state stays hidden');
       await waitFor(`Boolean([...document.querySelectorAll('imp-toast[undo]')].find((t) => !t.dismissed && (t.message || '').includes('Snoozed')))`, 'Snoozed Undo toast');
       await ev(`[...document.querySelectorAll('imp-toast[undo]')].find((t) => !t.dismissed && (t.message || '').includes('Snoozed')).triggerUndo();`);
-      await waitFor(`document.querySelector('[data-part="attention-section"]')?.hidden === false && document.querySelectorAll(${JSON.stringify(ROW_SEL)}).length === 3`, 'Snooze Undo restored Needs attention section');
+      await waitFor(`document.querySelector('[data-part="waiting-section"]')?.title === 'Needs you (3)' && document.querySelectorAll(${JSON.stringify(ROW_SEL)}).length === 3`, 'Snooze Undo restored triage row');
 
       const refreshBrief = async (): Promise<void> => {
         await ev(`
@@ -932,7 +935,7 @@ describe('Chief of Staff Brief real-server CDP (task-417)', { skip: SKIP }, () =
       for (let i = 0; i < 60 && !pausedPost; i++) await sleep(20);
       assert.ok(pausedPost, 'snooze POST paused');
       assert.equal(await ev<number>(`return document.querySelectorAll(${JSON.stringify(ROW_SEL)}).length;`), 2, '0 ms row removal');
-      assert.equal(await ev<string>(`return document.querySelector('[data-part="waiting-section"]')?.title || '';`), 'Waiting on me (1)');
+      assert.equal(await ev<string>(`return document.querySelector('[data-part="waiting-section"]')?.title || '';`), 'Needs you (2)');
       assert.deepEqual(await readBadge(), { hidden: false, text: '2' }, '0 ms badge update');
       assert.equal(await ev<string | null>(`return new URLSearchParams(location.search).get('item');`), 'triage:binding:b-9', 'auto-advanced across sections to first Needs attention row');
       priorDecide = fixture['decide'] as unknown[];
@@ -941,7 +944,7 @@ describe('Chief of Staff Brief real-server CDP (task-417)', { skip: SKIP }, () =
       pausedPost = null;
       await waitFor(`Boolean([...document.querySelectorAll('imp-toast[undo]')].find((t) => !t.dismissed && (t.message || '').includes('Snoozed (1h)')))`, 'Snoozed Undo toast');
       await ev(`[...document.querySelectorAll('imp-toast[undo]')].find((t) => !t.dismissed && (t.message || '').includes('Snoozed (1h)')).triggerUndo();`);
-      await waitFor(`document.querySelectorAll('[data-part="waiting-list"] .sb-row').length === 2 && document.querySelector('[data-part="waiting-section"]')?.title === 'Waiting on me (2)'`, 'Undo restored t-10 to Waiting on me');
+      await waitFor(`document.querySelectorAll('[data-part="waiting-list"] .sb-row').length === 3 && document.querySelector('[data-part="waiting-section"]')?.title === 'Needs you (3)'`, 'Undo restored t-10 to Needs you');
 
       // 500 & 409 & 403 rollback restores row into original section and updates counts & badge.
       allowHttpErr = true;
@@ -949,22 +952,22 @@ describe('Chief of Staff Brief real-server CDP (task-417)', { skip: SKIP }, () =
         nextPostStatus = { code, body: { error: `err-${code}` } };
         await snoozeFirst('triage:binding:b-9');
         await waitFor(`Boolean([...document.querySelectorAll('imp-toast')].find((t) => !t.dismissed && ((t.textContent || '') + ' ' + (t.description || '') + ' ' + (t.message || '')).includes('err-${code}')))`, `toast for ${code}`);
-        assert.equal(await ev<number>(`return document.querySelectorAll('[data-part="attention-list"] .sb-row').length;`), 1, `${code} rolled back into Needs attention`);
+        assert.equal(await ev<number>(`return document.querySelectorAll('[data-part="waiting-list"] .sb-row').length;`), 3, `${code} rolled back into Needs you`);
         assert.deepEqual(await readBadge(), { hidden: false, text: '3' });
       }
       allowHttpErr = false;
 
       // #waiting, #attention, #triage, empty-filtered + Clear filter, and Escape clear.
       await ev(`await window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'brief', item: '', q: '#waiting' });`);
-      await waitFor(`document.querySelectorAll('[data-part="waiting-list"] .sb-row').length === 2 && document.querySelector('[data-part="attention-section"]')?.hidden === true && Boolean(document.querySelector('[data-filter-tag="waiting"]'))`, '#waiting filtered');
+      await waitFor(`document.querySelectorAll('[data-part="waiting-list"] .sb-row').length === 2 && Boolean(document.querySelector('[data-filter-tag="waiting"]'))`, '#waiting filtered');
       await ev(`await window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'brief', item: '', q: '#attention' });`);
-      await waitFor(`document.querySelectorAll('[data-part="attention-list"] .sb-row').length === 1 && document.querySelector('[data-part="waiting-section"]')?.hidden === true && Boolean(document.querySelector('[data-filter-tag="attention"]'))`, '#attention filtered');
+      await waitFor(`document.querySelectorAll('[data-part="waiting-list"] .sb-row').length === 1 && Boolean(document.querySelector('[data-filter-tag="attention"]'))`, '#attention filtered');
       await ev(`await window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'brief', item: '', q: '#triage nonexistent-xyz' });`);
       await waitFor(`document.querySelector('section.swarm-br')?.dataset.loadState === 'empty-filtered' && document.querySelector('section.swarm-br [data-part="state-card"]')?.hidden === false`, 'empty-filtered rendered');
       await clickSel('section.swarm-br [data-action="clear-filter-empty"]');
       await waitFor(`document.querySelectorAll(${JSON.stringify(ROW_SEL)}).length === 3 && !new URLSearchParams(location.search).get('q')`, 'Clear filter restored all rows');
       await ev(`await window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'brief', item: '', q: '#triage' });`);
-      await waitFor(`document.querySelectorAll('[data-part="attention-list"] .sb-row').length === 1 && Boolean(document.querySelector('[data-filter-tag="triage"]'))`, '#triage filtered');
+      await waitFor(`document.querySelectorAll('[data-part="waiting-list"] .sb-row').length === 1 && Boolean(document.querySelector('[data-filter-tag="triage"]'))`, '#triage filtered');
       await pressKey('Escape', 'Escape', 27);
       await waitFor(`document.querySelectorAll(${JSON.stringify(ROW_SEL)}).length === 3 && !new URLSearchParams(location.search).get('q')`, 'Escape cleared filter');
 
@@ -1614,6 +1617,11 @@ describe('Chief of Staff Brief real-server CDP (task-417)', { skip: SKIP }, () =
         ...Array.from({ length: 8 }, (_, i) => mkItem(i + 1, 'decision')),
         ...Array.from({ length: 8 }, (_, i) => mkItem(i + 9, 'triage')),
       ],
+      active: Array.from({ length: 24 }, (_, i) => ({
+        id: `task-st-a-${i}`, title: `Active sticky task ${i + 1}`, status: 'in_progress',
+        status_label: 'In progress', tone: 'accent', source: 'chat_tasks', priority: 2,
+        updated_at_ms: now - i * 60_000, route: `/?view=chat&thread=th-sticky&channel=main`,
+      })),
     });
     const longReplies = Array.from({ length: 14 }, (_, i) => ({
       id: `m-st-${i}`,
@@ -1659,7 +1667,7 @@ describe('Chief of Staff Brief real-server CDP (task-417)', { skip: SKIP }, () =
           const root = document.querySelector('[data-widget="swarm.brief"]');
           const scr = root.querySelector('[data-part="scroll"]');
           const wSec = root.querySelector('[data-part="waiting-section"]');
-          const aSec = root.querySelector('[data-part="attention-section"]');
+          const aSec = root.querySelector('[data-part="active-section"]');
           const wHdr = wSec.querySelector(':scope > [data-part="header"]');
           const aHdr = aSec.querySelector(':scope > [data-part="header"]');
           const wTrig = wHdr.querySelector('[data-part="trigger"]');
@@ -3007,6 +3015,179 @@ describe('Chief of Staff Brief real-server CDP (task-417)', { skip: SKIP }, () =
       assert.deepEqual(errors, []);
     } finally {
       intercept = null;
+      await setVp(1440, 900, false).catch(() => {});
+    }
+  });
+
+  it('task-7493: direct-store Brief defaults to Chat-only Needs you + Active, persists Sources toggles across reload, and clears Needs you bidirectionally with Chat', async () => {
+    errors.length = 0;
+    const now = Date.now();
+    const nodes = new Map<string, Record<string, unknown>>([
+      ['task-101', { id: 'task-101', owner: 'human:owner', tags: ['task', 'status:in_progress', 'channel:main'], body: { title: 'Choose rollout window for v2 auth', status: 'in_progress', priority: 1, created_by: 'human:owner', origin_message_id: 'msg-101', thread_id: 'msg-101', channel: 'main', updated_at_ms: now - 12 * 60_000 }, version: 2, updated_at: now - 12 * 60_000 }],
+      ['inb-101', { id: 'inb-101', owner: 'agent:lead', tags: ['inbox', 'status:pending', 'decision:v1', 'waiting:human:owner'], body: { inbox_kind: 'decision_request', status: 'pending', decision_status: 'open', requested_by: 'agent:lead', task_id: 'task-101', thread_id: 'msg-101', channel: 'main', priority: 1, created_at: now - 12 * 60_000, metadata: { message_id: 'msg-101' }, decision_packet: { headline: 'Choose rollout window for v2 auth', context: 'Canary passed 48h soak.', options: [{ id: 'morning', label: 'Tomorrow 9 AM', summary: 'Low traffic.', door: 'two_way' }], recommended_option_id: 'morning' } }, version: 3, updated_at: now - 12 * 60_000 }],
+      ['msg-101', { id: 'msg-101', owner: 'agent:lead', tags: ['message', 'waiting:human:owner', 'attention:human:owner', 'channel:main'], body: { body: 'Choose rollout window for v2 auth?', decision_id: 'inb-101', channel: 'main', created_at: now - 12 * 60_000 }, version: 2, updated_at: now - 12 * 60_000 }],
+      ['task-102', { id: 'task-102', owner: 'human:owner', tags: ['task', 'status:in_progress', 'waiting:human:owner', 'channel:main'], body: { title: 'Confirm export format', description: 'UTC or local?', status: 'in_progress', priority: 2, created_by: 'human:owner', thread_id: 'msg-102', channel: 'main', updated_at_ms: now - 30 * 60_000 }, version: 1, updated_at: now - 30 * 60_000 }],
+      ['msg-102', { id: 'msg-102', owner: 'agent:lead', tags: ['message', 'channel:main'], body: { body: 'Confirm export format: UTC or local?', channel: 'main', created_at: now - 30 * 60_000 }, version: 1, updated_at: now - 30 * 60_000 }],
+      ['task-104', { id: 'task-104', owner: 'agent:worker-1', tags: ['task', 'status:in_progress', 'channel:main'], body: { title: 'Tighten offline sync retry backoff', active_form: 'Running reconnect stress suite', status: 'in_progress', priority: 1, created_by: 'human:owner', thread_id: 'msg-104', channel: 'main', updated_at_ms: now - 4 * 60_000 }, version: 4, updated_at: now - 4 * 60_000 }],
+      ['task-slack-1', { id: 'task-slack-1', owner: 'human:owner', tags: ['task', 'status:blocked', 'source:slack', 'channel:ops'], body: { title: 'Slack: Reply to #infra ping', status: 'blocked', source: 'slack', blocked_reason: 'External thread', created_by: 'human:owner', thread_id: 'sl-1', channel: 'ops', updated_at_ms: now - 8 * 60_000 }, version: 1, updated_at: now - 8 * 60_000 }],
+      ['flywheel_binding:b-9', { id: 'flywheel_binding:b-9', owner: 'agent:flywheel', tags: ['flywheel_binding', 'triage:pending'], body: { title: 'Triage flaky CI suite #42', status: 'pending', source: 'flywheel', priority: 2, updated_at_ms: now - 25 * 60_000 }, version: 1, updated_at: now - 25 * 60_000 }],
+    ]);
+    let seq = 10;
+    const commits: Array<Record<string, unknown>> = [];
+    const applyOps = (ops: Array<Record<string, unknown>>): void => {
+      for (const op of ops) {
+        const put = op['PutNode'] as { id: string; tags?: string[]; body?: Record<string, unknown>; owner?: string } | undefined;
+        if (put) {
+          const cur = nodes.get(put.id);
+          nodes.set(put.id, { ...cur, id: put.id, owner: put.owner ?? cur?.['owner'], tags: put.tags ?? cur?.['tags'] ?? [], body: put.body ?? cur?.['body'] ?? {}, version: Number(cur?.['version'] ?? 0) + 1, updated_at: now });
+        }
+        const patch = op['PatchNode'] as { id: string; patch: Record<string, unknown> } | undefined;
+        if (patch && nodes.has(patch.id)) {
+          const cur = nodes.get(patch.id)!;
+          nodes.set(patch.id, { ...cur, body: { ...(cur['body'] as Record<string, unknown>), ...patch.patch }, version: Number(cur['version']) + 1 });
+        }
+        const rm = op['RemoveTags'] as { id: string; tags: string[] } | undefined;
+        if (rm && nodes.has(rm.id)) {
+          const cur = nodes.get(rm.id)!;
+          nodes.set(rm.id, { ...cur, tags: (cur['tags'] as string[]).filter((t) => !rm.tags.includes(t)), version: Number(cur['version']) + 1 });
+        }
+        const add = op['AddTags'] as { id: string; tags: string[] } | undefined;
+        if (add && nodes.has(add.id)) {
+          const cur = nodes.get(add.id)!;
+          nodes.set(add.id, { ...cur, tags: [...new Set([...(cur['tags'] as string[]), ...add.tags])], version: Number(cur['version']) + 1 });
+        }
+      }
+    };
+    const fwOffSrv = await startServer('[plugins.flywheel]\nenabled = false');
+    const added = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
+      source: `
+        const sym = Symbol.for('imp.briefSources.v1');
+        const map = globalThis[sym] || (globalThis[sym] = new Map());
+        map.set('slack', { label: 'Slack', description: 'Mentions bridged from Slack', enabled: true });
+        map.set('github', { label: 'GitHub', description: 'Assigned PR reviews', enabled: false });
+      `,
+    });
+    intercept = (rid, req) => {
+      if (!req.url.startsWith(fwOffSrv.baseUrl) || req.method !== 'POST') return false;
+      const u = new URL(req.url);
+      let body: Record<string, unknown> = {};
+      try { body = JSON.parse(req.postData || '{}') as Record<string, unknown>; } catch { return false; }
+      const hdrs = [{ name: 'x-imp-store-seq', value: String(seq) }];
+      if (u.pathname.endsWith('/api/v1/query')) {
+        const q = (body['query'] ?? {}) as Record<string, unknown>;
+        const tag = String(q['tag'] ?? '');
+        if (tag === 'task' || tag === 'inbox' || tag === 'triage:pending' || tag === 'message') {
+          const reqTags = Array.isArray(q['require_tags']) ? q['require_tags'] as string[] : [];
+          const items = [...nodes.values()]
+            .filter((n) => { const ts = n['tags'] as string[]; return ts.includes(tag) && reqTags.every((rt) => ts.includes(rt)); })
+            .map((node) => ({ node, out_edges: [] }));
+          fulfill(rid, 200, { result: { items, exhausted: true } }, hdrs);
+          return true;
+        }
+      }
+      if (u.pathname.endsWith('/api/v1/read')) {
+        const rd = (body['read'] ?? {}) as Record<string, unknown>;
+        const nid = (rd['Node'] as { id?: string } | undefined)?.id;
+        if (nid && nodes.has(nid)) { fulfill(rid, 200, { result: { Node: nodes.get(nid) } }, hdrs); return true; }
+        if (rd['Snapshot']) {
+          const reads = (rd['Snapshot'] as { reads: Array<Record<string, unknown>> }).reads;
+          if (reads.some((r) => nodes.has(String((r['Node'] as { id?: string } | undefined)?.id ?? '')))) {
+            const results = reads.map((r) => r['Node'] ? { Node: nodes.get((r['Node'] as { id: string }).id) ?? null } : { Edges: [] });
+            fulfill(rid, 200, { result: { Snapshot: { results } } }, hdrs);
+            return true;
+          }
+        }
+      }
+      if (u.pathname.endsWith('/api/v1/commit')) {
+        const ops = (body['ops'] ?? []) as Array<Record<string, unknown>>;
+        const touches = JSON.stringify(ops);
+        if (touches.includes('inb-101') || touches.includes('msg-101') || touches.includes('task-102')) {
+          commits.push(body);
+          applyOps(ops);
+          seq += 1;
+          fulfill(rid, 200, { ok: true, head_seq: seq }, [{ name: 'x-imp-store-seq', value: String(seq) }]);
+          return true;
+        }
+      }
+      return false;
+    };
+    try {
+      await setVp(1440, 900, false);
+      await cdp.send('Storage.clearDataForOrigin', { origin: fwOffSrv.baseUrl, storageTypes: 'all' }).catch(() => {});
+      await cdp.send('Page.navigate', { url: `${fwOffSrv.baseUrl}/?view=brief` });
+      await waitFor(`document.querySelector('[data-part="waiting-section"]')?.title === 'Needs you (2)' && document.querySelector('[data-part="active-section"]')?.title === 'Active (1)'`, 'default Needs you (2) + Active (1)');
+      assert.equal(await ev<string>(`return document.querySelector('[data-part="brief-summary"]')?.textContent || '';`), '2 need you \u00b7 1 active');
+      assert.equal(await ev<boolean>(`return (document.querySelector('[data-widget="swarm.brief"]')?.textContent || '').includes('Slack: Reply');`), false, 'exogenous Slack excluded by default');
+      assert.equal(await ev<boolean>(`return (document.querySelector('[data-widget="swarm.brief"]')?.textContent || '').includes('Triage flaky CI');`), false, 'Flywheel excluded by default');
+
+      // 0px horizontal overflow at 1440x900 & 390x844 (Light + Dark) and Sources popover lists Chat ON, Slack/GitHub OFF, no Flywheel.
+      for (const [w, h, mob] of [[390, 844, true], [1440, 900, false]] as const) {
+        await setVp(w, h, mob);
+        for (const scheme of ['light', 'dark'] as const) {
+          const ov = await ev<{ doc: number; scr: number }>(`
+            document.documentElement.dataset.scheme = ${JSON.stringify(scheme)};
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const scr = document.querySelector('[data-widget="swarm.brief"] [data-part="scroll"]');
+            return { doc: document.documentElement.scrollWidth - document.documentElement.clientWidth, scr: scr.scrollWidth - scr.clientWidth };
+          `);
+          assert.deepEqual(ov, { doc: 0, scr: 0 }, `${w}x${h} ${scheme}: 0px overflow`);
+        }
+      }
+      await clickSel('[data-action="brief-sources"]');
+      await waitFor(`document.querySelector('[data-part="brief-sources-popover"]')?.hasAttribute('open')`, 'Sources popover open');
+      const srcRows = await ev<Array<[string, string]>>(`
+        return [...document.querySelectorAll('[data-part="brief-sources-popover"] [data-source-id]')].map((r) => [r.dataset.sourceId, r.dataset.enabled]);
+      `);
+      assert.deepEqual(srcRows, [['chat_tasks', 'true'], ['slack', 'false'], ['github', 'false']]);
+
+      // Toggle Slack ON -> live merge without reload, persists across Page.reload!
+      await ev(`window.__t7493NoReload = 1;`);
+      await clickSel('[data-source-toggle="slack"]');
+      await waitFor(`document.querySelector('[data-part="waiting-section"]')?.title === 'Needs you (3)' && (document.querySelector('[data-widget="swarm.brief"]')?.textContent || '').includes('Slack: Reply')`, 'Slack merged live');
+      assert.equal(await ev<number>(`return window.__t7493NoReload;`), 1, 'updated without reload');
+
+      await cdp.send('Page.reload');
+      await waitFor(`document.querySelector('[data-part="waiting-section"]')?.title === 'Needs you (3)' && (document.querySelector('[data-widget="swarm.brief"]')?.textContent || '').includes('Slack: Reply')`, 'Slack persisted across reload');
+
+      // Toggle Slack OFF, then Chat OFF -> all-sources-off zero state; toggle Chat back ON.
+      await clickSel('[data-action="brief-sources"]');
+      await waitFor(`document.querySelector('[data-part="brief-sources-popover"]')?.hasAttribute('open')`, 'Sources reopen');
+      await clickSel('[data-source-toggle="slack"]');
+      await waitFor(`document.querySelector('[data-part="waiting-section"]')?.title === 'Needs you (2)'`, 'Slack removed live');
+      await clickSel('[data-source-toggle="chat_tasks"]');
+      await waitFor(`document.querySelector('[data-part="zero-state"]')?.hidden === false && (document.querySelector('[data-part="zero-state"]')?.description || '').includes('All sources are off')`, 'all sources off empty state');
+      assert.equal(await ev<string>(`return document.querySelector('[data-part="zero-state"]')?.title || '';`), 'Nothing needs you');
+      await clickSel('[data-source-toggle="chat_tasks"]');
+      await waitFor(`document.querySelector('[data-part="waiting-section"]')?.hidden === false && document.querySelector('[data-part="waiting-section"]')?.title === 'Needs you (2)' && Boolean(document.querySelector('[data-widget="swarm.brief"] [data-option-id="morning"]'))`, 'Chat restored');
+      await ev(`document.querySelector('[data-part="brief-sources-popover"]')?.hide?.();`);
+
+      // Answer canonical decision in Brief -> clears Brief AND atomically clears waiting:human:owner on linked Chat msg-101.
+      await clickSel('[data-widget="swarm.brief"] imp-button[data-action="choose-option"][data-option-id="morning"]');
+      await waitFor(`document.querySelector('[data-part="waiting-section"]')?.title === 'Needs you (1)'`, 'Brief dropped answered decision');
+      for (let i = 0; i < 60 && commits.length === 0; i++) await sleep(30);
+      assert.equal((nodes.get('msg-101')!['tags'] as string[]).includes('waiting:human:owner'), false, 'linked Chat msg-101 wait cleared atomically');
+
+      // Clicking an Active row jumps straight to its originating Chat thread.
+      await clickSel('[data-part="active-section"] .sb-act-row[data-task-id="task-104"] .sb-act-title');
+      await waitFor(`(() => { const sp = new URLSearchParams(location.search); return (sp.get('view') === 'chat' || window.__impWorkbench?.view?.peek?.() === 'chat') && sp.get('thread') === 'msg-104'; })()`, 'Active row navigated to Chat thread');
+
+      // Chat -> Brief: open Chat filtered to Needs you, confirm msg-101 is gone and task-102 shows unified Needs you pill,
+      // clear it from Chat, and verify Brief drops to 0 Needs you with all 3 tasks in Active.
+      await cdp.send('Page.navigate', { url: `${fwOffSrv.baseUrl}/?view=chat&channel=main&filter=waiting` });
+      await waitFor(`document.querySelector('.swarm-wait-label')?.textContent === 'Needs you'`, 'Chat displays unified Needs you pill for task-102');
+      assert.equal(await ev<number>(`return document.querySelectorAll('.swarm-wait-pill').length;`), 1, 'only task-102 remains waiting in Chat (msg-101 cleared)');
+      await clickSel('.swarm-wait-clear');
+      for (let i = 0; i < 60 && (nodes.get('task-102')!['tags'] as string[]).includes('waiting:human:owner'); i++) await sleep(30);
+      assert.equal((nodes.get('task-102')!['tags'] as string[]).includes('waiting:human:owner'), false, 'Chat cleared task-102 wait');
+      await waitFor(`(document.body.textContent || '').includes('Nothing needs you in this channel.')`, 'Chat shows Nothing needs you empty state');
+      await cdp.send('Page.navigate', { url: `${fwOffSrv.baseUrl}/?view=brief` });
+      await waitFor(`document.querySelector('[data-part="waiting-section"]')?.hidden === true && document.querySelector('[data-part="active-section"]')?.title === 'Active (3)'`, 'Brief Needs you cleared & all 3 tasks in Active');
+    } finally {
+      intercept = null;
+      if (typeof added['identifier'] === 'string') {
+        await cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: added['identifier'] }).catch(() => {});
+      }
+      await fwOffSrv.stop();
       await setVp(1440, 900, false).catch(() => {});
     }
   });

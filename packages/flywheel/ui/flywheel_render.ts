@@ -3408,6 +3408,21 @@ export interface FlywheelTriageContext {
   readonly acceptHint: string | null;
 }
 
+/** Structured provenance linking a `feature_map` triage binding back to its manifest entry. */
+export interface FlywheelFeatureMapRef {
+  readonly featureId: string;
+  readonly surface: string | null;
+  readonly gapKind: string | null;
+  readonly status: string | null;
+  readonly tier: string | null;
+  readonly category: string | null;
+  readonly manifestRef: string | null;
+  readonly paths: readonly string[];
+  readonly stalePaths: readonly string[];
+  readonly missingLayers: readonly string[];
+  readonly route: string | null;
+}
+
 /** Hydrated triage binding payload for the Triage Finding Detail drawer. */
 export interface FlywheelTriageDetail {
   readonly bindingId: string;
@@ -3438,8 +3453,10 @@ export interface FlywheelTriageDetail {
   readonly suiteId: string | null;
   readonly updatedAtMs: number | null;
   readonly rawItemKind?: string | null;
+  readonly sourceId?: string | null;
   readonly trusted?: boolean;
   readonly context?: FlywheelTriageContext | null;
+  readonly featureMap?: FlywheelFeatureMapRef | null;
 }
 
 export interface FlywheelViewCallbacks {
@@ -3571,6 +3588,7 @@ export function splitInlineCodeSpans(text: string): readonly InlineCodeSpan[] {
 export function formatFlywheelSourceLabel(label: string): string {
   const clean = formatFlywheelStoreLabel(label.trim());
   if (!clean || clean.includes('::')) return clean;
+  if (clean.toLowerCase() === 'feature_map') return 'Feature Map';
   return clean.replace(
     /^([A-Za-z][A-Za-z0-9 _-]*):([A-Za-z0-9])/,
     (_m, prefix: string, ch: string) => `${prefix}: ${ch.toUpperCase()}`,
@@ -3796,6 +3814,22 @@ function isSelfSourceId(raw: string | null | undefined, hasSuite = false): boole
   return hasSuite || lc === 'self' || lc === 'health' || lc === 'shift_left' || lc.startsWith('health:');
 }
 
+/** True iff `raw` identifies the canonical `feature_map` intake source. */
+export function isFeatureMapSourceId(raw: string | null | undefined): boolean {
+  const lc = (raw ?? '').trim().toLowerCase();
+  return lc === 'feature_map' || lc.startsWith('feature_map:');
+}
+
+/** Validates a safe same-origin relative route (e.g. `/?view=diff` or `/pair`) from a Feature Map entry. */
+export function sanitizeFeatureMapRoute(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const s = raw.trim();
+  if (!s.startsWith('/') || s.startsWith('//') || s.includes('\\') || /[\s\u0000-\u001f\u007f]/.test(s)) return null;
+  const pathPart = s.split(/[?#]/, 1)[0] ?? '';
+  if (pathPart.split('/').includes('..')) return null;
+  return s;
+}
+
 function cleanShadowedLayers(raw: readonly string[] | undefined): readonly string[] {
   if (!Array.isArray(raw) || raw.length === 0) return Object.freeze([]);
   const seen = new Set<string>();
@@ -3814,6 +3848,8 @@ function formatSourceKindLabel(kind: string): string {
   switch (kind) {
     case 'store_channel':
       return 'channel';
+    case 'feature_map':
+      return 'feature map';
     case 'github_issues':
       return 'github issues';
     case 'github_prs':
@@ -3924,14 +3960,14 @@ export function projectFlywheelStackModel(d: FlywheelDashboardData): FlywheelSta
     const live = liveSrcById.get(lc);
     const label = formatFlywheelSourceLabel((cs.label ?? live?.label ?? id).trim() || id);
     const kind = (cs.kind ?? live?.kind ?? '').trim().toLowerCase();
-    const triage = (cs.triage ?? live?.triage ?? (kind === 'self' ? 'manual' : '')).trim().toLowerCase();
+    const triage = (cs.triage ?? live?.triage ?? (kind === 'self' || kind === 'feature_map' ? 'manual' : '')).trim().toLowerCase();
     const executor = (cs.executor ?? live?.executor ?? '').trim() || (defaultExec ? defaultExec.id : '');
     const execLc = executor.toLowerCase();
     const executorLabel = executor ? (execLabelById.get(execLc) ?? liveExecById.get(execLc)?.label ?? executor) : '—';
     const enabled = cs.enabled !== undefined ? cs.enabled !== false : live?.enabled !== false;
     const stackLayer = (cs.stack_layer ?? live?.stack_layer ?? '').trim() || null;
     const shadowedLayers = cleanShadowedLayers(cs.shadowed_layers ?? live?.shadowed_layers);
-    const filterId = kind === 'self' ? 'self' : lc;
+    const filterId = kind === 'self' ? 'self' : kind === 'feature_map' ? 'feature_map' : lc;
     const draft = { id, lc, filterId, label, kind, triage, executor, executorLabel, enabled, stackLayer, shadowedLayers, live };
     srcByLc.set(lc, draft);
     srcDrafts.push(draft);
@@ -3941,9 +3977,14 @@ export function projectFlywheelStackModel(d: FlywheelDashboardData): FlywheelSta
     srcDrafts.find((s) => s.enabled && s.kind === 'self')?.lc ??
     srcDrafts.find((s) => s.kind === 'self')?.lc ??
     null;
+  const fmSourceLc =
+    srcDrafts.find((s) => s.enabled && s.kind === 'feature_map')?.lc ??
+    srcDrafts.find((s) => s.kind === 'feature_map')?.lc ??
+    null;
   const mapSourceLc = (raw: string | null | undefined, hasSuite = false): string | null => {
     const lc = (raw ?? '').trim().toLowerCase();
     if (lc && srcByLc.has(lc)) return lc;
+    if (fmSourceLc && isFeatureMapSourceId(lc)) return fmSourceLc;
     if (selfSourceLc && isSelfSourceId(lc, hasSuite)) return selfSourceLc;
     return null;
   };
@@ -4030,6 +4071,9 @@ function findStackSource(
   if (lc) {
     const exact = stack.sources.find((s) => s.id.toLowerCase() === lc);
     if (exact) return exact;
+  }
+  if (isFeatureMapSourceId(lc)) {
+    return stack.sources.find((s) => s.enabled && s.kind === 'feature_map') ?? stack.sources.find((s) => s.kind === 'feature_map') ?? null;
   }
   if (isSelfSourceId(lc, hasSuite)) {
     return stack.sources.find((s) => s.enabled && s.kind === 'self') ?? stack.sources.find((s) => s.kind === 'self') ?? null;
@@ -6674,7 +6718,17 @@ export class ImpFlywheelView extends HTMLElement {
             : null;
         this.openDrawer({ kind: 'triage', id: it.binding_id }, anchor, { focusDrawer: true });
       });
-      m.append(st, titleBtn);
+      m.append(st);
+      if (isFeatureMapSourceId(it.source_name)) {
+        const fb = doc.createElement('imp-badge') as ImpBadge;
+        fb.size = 'sm';
+        fb.tone = 'info';
+        fb.dataset['part'] = 'feature-map-badge';
+        fb.dataset['sourceKind'] = 'feature_map';
+        setText(fb, 'Feature Map');
+        m.append(fb);
+      }
+      m.append(titleBtn);
       const queued = this._bs(it.binding_id);
       if (queued && (queued.status === 'queued' || queued.status === 'inflight')) {
         r.append(m, this._bl(doc, queued));
@@ -7050,9 +7104,15 @@ export class ImpFlywheelView extends HTMLElement {
       this._bu ?? td?.priority ?? att?.priority ?? 2;
     const stack = projectFlywheelStackModel(d);
     const enabledExecutors = stack.executors.filter((ex) => ex.enabled);
-    const rawSourceId = td?.sourceName ?? att?.source_id ?? resolved?.source_name ?? null;
+    const rawSourceId = td?.sourceId ?? td?.sourceName ?? att?.source_id ?? resolved?.source_name ?? null;
+    const rawSourceLabel = td?.sourceName ?? rawSourceId;
     const suiteId = td?.suiteId ?? suiteMatch?.suiteId ?? att?.suite_id ?? null;
     const srcRow = findStackSource(stack, rawSourceId, Boolean(suiteId));
+    const fm = td?.featureMap ?? null;
+    const isFeatureMap = Boolean(fm)
+      || srcRow?.kind === 'feature_map'
+      || isFeatureMapSourceId(rawSourceId)
+      || (td?.rawItemKind ?? '').toLowerCase() === 'feature_map_gap';
     const configuredExec = td?.executorName ?? att?.executor_id ?? srcRow?.executor ?? '';
     const defaultExec = this._au !== null ? this._au : configuredExec;
     const taskId = td?.taskId ?? suiteMatch?.taskId ?? att?.task_id ?? null;
@@ -7063,8 +7123,20 @@ export class ImpFlywheelView extends HTMLElement {
       chip.dataset['tone'] = status === 'pending' ? 'warn' : status === 'accepted' || status === 'auto_resolved' ? 'ok' : 'neutral';
       strip.append(chip);
     }
-    const sourceChipLabel = srcRow?.label || (rawSourceId ? formatFlywheelSourceLabel(rawSourceId) : '');
-    if (sourceChipLabel) strip.append(el(doc, 'span', 'fw-chip', sourceChipLabel));
+    const sourceChipLabel = srcRow?.label || (rawSourceLabel ? formatFlywheelSourceLabel(rawSourceLabel) : '');
+    if (isFeatureMap) {
+      const fb = doc.createElement('imp-badge') as ImpBadge;
+      fb.size = 'sm';
+      fb.tone = 'info';
+      fb.dataset['part'] = 'feature-map-badge';
+      fb.dataset['sourceKind'] = 'feature_map';
+      setText(fb, 'Feature Map');
+      fb.title = fm?.manifestRef ? escapeFwTriageText(fm.manifestRef) : 'Feature Map source';
+      strip.append(fb);
+    }
+    if (sourceChipLabel && !(isFeatureMap && sourceChipLabel.toLowerCase() === 'feature map')) {
+      strip.append(el(doc, 'span', 'fw-chip', sourceChipLabel));
+    }
     if (srcRow?.stackLayer) {
       const lb = doc.createElement('imp-badge') as ImpBadge;
       syncProvenanceBadge(lb, srcRow.stackLayer, srcRow.shadowedLayers);
@@ -7305,6 +7377,31 @@ export class ImpFlywheelView extends HTMLElement {
       parts.push(sec);
     }
 
+    if (fm) {
+      const esc = (s: string) => escapeFwTriageText(s);
+      const fmSec = el(doc, 'div', 'fw-drawer-section');
+      fmSec.dataset['part'] = 'fw-feature-map-provenance';
+      mkFwStickyHead(doc, fmSec, 'fw-subhead', 'Feature Map entry');
+      fmSec.append(
+        this._bz(doc, [
+          ['Feature ID', esc(fm.featureId)],
+          fm.surface ? ['Surface', esc(fm.surface)] : null,
+          fm.gapKind ? ['Gap kind', esc(fm.gapKind)] : null,
+          fm.status ? ['Status', esc(fm.status)] : null,
+          fm.manifestRef ? ['Entry', esc(fm.manifestRef)] : null,
+          fm.missingLayers.length > 0 ? ['Missing layers', esc(fm.missingLayers.join(', '))] : null,
+          fm.stalePaths.length > 0 ? ['Stale paths', esc(fm.stalePaths.join(', '))] : null,
+        ]),
+      );
+      if (fm.paths.length > 0) {
+        const chips = el(doc, 'div', 'fw-facet-chips');
+        chips.dataset['part'] = 'fw-feature-map-paths';
+        for (const p of fm.paths.slice(0, 10)) chips.append(el(doc, 'code', 'fw-code-ref', esc(p)));
+        fmSec.append(chips);
+      }
+      parts.push(fmSec);
+    }
+
     const reason = td?.decisionReason || resolved?.reason;
     parts.push(
       this._bz(doc, [
@@ -7321,13 +7418,35 @@ export class ImpFlywheelView extends HTMLElement {
       ]),
     );
 
-    if (suiteId || (td?.url && isSafeUrl(td.url))) {
+    const fmRoute = sanitizeFeatureMapRoute(fm?.route);
+    const canFilterFm = isFeatureMap && Boolean(this._a.onSelectSource);
+    if (suiteId || fmRoute || canFilterFm || (td?.url && isSafeUrl(td.url))) {
       const links = el(doc, 'div', 'fw-drawer-actions');
       if (suiteId) {
         const sb = el(doc, 'button', 'fw-btn', `Open suite (${suiteId})`);
         sb.dataset['triageAction'] = 'open-suite';
         sb.addEventListener('click', () => this.openDrawer({ kind: 'suite', id: suiteId }, sb));
         links.append(sb);
+      }
+      if (fmRoute) {
+        if (fmRoute.startsWith('/?view=') && this._a.onNavigate) {
+          const rb = el(doc, 'button', 'fw-btn', 'Open feature view');
+          rb.dataset['triageAction'] = 'open-feature-route';
+          rb.dataset['featureRoute'] = fmRoute;
+          rb.addEventListener('click', () => this._a.onNavigate?.(fmRoute));
+          links.append(rb);
+        } else {
+          const rl = el(doc, 'a', 'fw-btn', 'Open feature route');
+          rl.dataset['triageAction'] = 'open-feature-route';
+          rl.href = fmRoute;
+          links.append(rl);
+        }
+      }
+      if (canFilterFm) {
+        const fb = el(doc, 'button', 'fw-btn', 'Filter Feature Map');
+        fb.dataset['triageAction'] = 'filter-feature-map';
+        fb.addEventListener('click', () => this._a.onSelectSource?.('feature_map'));
+        links.append(fb);
       }
       if (td?.url && isSafeUrl(td.url)) {
         const link = el(doc, 'a', 'fw-btn', 'Source link');
@@ -7351,6 +7470,7 @@ export class ImpFlywheelView extends HTMLElement {
       td?.executorName ?? '',
       td?.externalExecutor ? 1 : 0,
       hasCtx && tc ? `${tc.headline ?? ''}:${tc.findings.length}:${tc.recommendation ?? ''}:${tc.downsides ?? ''}:${tc.caveat ?? ''}` : '',
+      fm ? `${fm.featureId}:${fm.gapKind ?? ''}:${fm.manifestRef ?? ''}:${fm.paths.length}` : '',
       queuedEntry ? `${queuedEntry.clientOpId}:${queuedEntry.status}:${queuedEntry.attempts ?? 0}:${queuedEntry.needsProbe ? 1 : 0}` : '',
       outboxConflict?.clientOpId ?? '',
       outboxConflict?.currentRevision ?? '',

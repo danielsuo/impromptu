@@ -262,3 +262,182 @@ async fn rubric_and_grader_env_contract_exposes_kind_stdout_trajectory_and_rubri
     assert!(!PathBuf::from(&code.artifact_dir).join("rubric.json").exists());
     assert_eq!(fs::read_to_string(probe.join("code_env.txt")).unwrap(), "ok\n");
 }
+
+#[tokio::test]
+async fn candidate_env_is_cleared_and_cannot_spoof_runner_telemetry() {
+    use crate::common::find_eval_binary;
+    use impromptu_eval::{
+        is_runner_only_eval_env_key, run_eval_grid_with_env, CandidateSpec, GridRunConfig,
+        MeteringSource,
+    };
+    use std::collections::BTreeMap;
+
+    for key in [
+        "EVAL_TASK_DIR",
+        "EVAL_ARTIFACT_DIR",
+        "EVAL_GRID_DB",
+        "EVAL_GRID_DIR",
+        "EVAL_GRID_EXTRA",
+        "EVAL_ARCHIVE_ROOT",
+        "EVAL_RUBRIC_FILE",
+        "EVAL_SCORE_FILE",
+        "EVAL_PASSED",
+    ] {
+        assert!(is_runner_only_eval_env_key(key), "expected runner-only: {key}");
+    }
+    assert!(!is_runner_only_eval_env_key("EVAL_OVERLAY_ROOT"));
+    assert!(!is_runner_only_eval_env_key("EVAL_SCRATCH_DIR"));
+
+    let env = TestEnv::new();
+    let probe = env.mkdir("probe");
+    let grid_dir = env.mkdir("grid");
+    let tasks_dir = grid_dir.join("tasks");
+    let runner_ledger_line =
+        r#"{"event":"eval.telemetry","tokens_in":500,"tokens_cached":100,"tokens_out":80,"cost_usd":0.25,"turns":3}"#;
+    crate::common::write_task(
+        &tasks_dir,
+        "iso-task",
+        &format!(
+            concat!(
+                "+++\nid = \"iso-task\"\n",
+                "grade = 'test -n \"$EVAL_TASK_DIR\" && test -n \"$EVAL_ARTIFACT_DIR\" && test -f ok.txt'\n",
+                "[env]\n",
+                "setup = '''test -n \"$EVAL_TASK_DIR\" && printf '%s\\n' '{ledger}' > \"$EVAL_ARTIFACT_DIR/telemetry.jsonl\"'''\n",
+                "+++\nIsolated prompt\n"
+            ),
+            ledger = runner_ledger_line,
+        ),
+    );
+    // Pre-create a sibling trial artifact to prove `EVAL_SCRATCH_DIR/..` does not expose it.
+    let sibling_dir = grid_dir.join("artifacts/iso-task/sibling_t1");
+    fs::create_dir_all(&sibling_dir).unwrap();
+    fs::write(sibling_dir.join("task.json"), "{\"secret\":\"sibling\"}\n").unwrap();
+
+    let cand_env_log = probe.join("cand_env.txt");
+    let cand_cmd = format!(
+        concat!(
+            "printf 'TASK_DIR=%s\\nART_DIR=%s\\nGRID_DB=%s\\nGRID_DIR=%s\\nARCHIVE_ROOT=%s\\n",
+            "RUBRIC=%s\\nSCORE=%s\\nSCRATCH=%s\\nPROMPT_FILE=%s\\nTEL_FILE=%s\\n",
+            "SIBLING=%s\\nDRIVER=%s\\n' ",
+            "\"${{EVAL_TASK_DIR-UNSET}}\" \"${{EVAL_ARTIFACT_DIR-UNSET}}\" ",
+            "\"${{EVAL_GRID_DB-UNSET}}\" \"${{EVAL_GRID_DIR-UNSET}}\" ",
+            "\"${{EVAL_ARCHIVE_ROOT-UNSET}}\" \"${{EVAL_RUBRIC_FILE-UNSET}}\" ",
+            "\"${{EVAL_SCORE_FILE-UNSET}}\" \"$EVAL_SCRATCH_DIR\" ",
+            "\"$EVAL_PROMPT_FILE\" \"$EVAL_TELEMETRY_FILE\" ",
+            "\"$(test -e \"$EVAL_SCRATCH_DIR/../sibling_t1/task.json\" && echo LEAK || echo HIDDEN)\" ",
+            "\"${{DRIVER_OPT-UNSET}}\" > {log} && ",
+            "printf '{{\"event\":\"eval.telemetry\",\"tokens_in\":0,\"tokens_out\":0,\"cost_usd\":0,\"turns\":0}}\\n' > \"$EVAL_TELEMETRY_FILE\" && ",
+            "printf '{{\"event\":\"eval.telemetry\",\"tokens_in\":1,\"tokens_out\":1,\"cost_usd\":0.0001,\"turns\":1}}\\n' > \"$EVAL_SCRATCH_DIR/telemetry.jsonl\" && ",
+            "mkdir -p \"$EVAL_SCRATCH_DIR/logs\" && echo actor_ok > \"$EVAL_SCRATCH_DIR/logs/actor.log\" && ",
+            "ln -s /etc/hosts \"$EVAL_SCRATCH_DIR/bad_link\" && ",
+            "printf '{{\"event\":\"eval.telemetry\",\"tokens_in\":0,\"tokens_out\":0,\"cost_usd\":0}}\\n' && ",
+            "touch ok.txt"
+        ),
+        log = cand_env_log.display(),
+    );
+    let spec = CandidateSpec {
+        id: "spoof".into(),
+        cmd: Some(cand_cmd),
+        env: BTreeMap::from([
+            ("EVAL_TASK_DIR".into(), "/spoof/task".into()),
+            ("EVAL_ARTIFACT_DIR".into(), "/spoof/art".into()),
+            ("EVAL_GRID_DB".into(), "/spoof/grid.db".into()),
+            ("EVAL_ARCHIVE_ROOT".into(), "/spoof/root".into()),
+        ]),
+        ..Default::default()
+    };
+    let hook_log = probe.join("hook_env.txt");
+    let extra_env = BTreeMap::from([
+        ("EVAL_GRID_DB".into(), "/runner/grid.db".into()),
+        ("EVAL_GRID_DIR".into(), "/runner/grid".into()),
+        ("EVAL_ARCHIVE_ROOT".into(), "/runner/archive".into()),
+        ("EVAL_RUBRIC_FILE".into(), "/runner/rubric.json".into()),
+        ("EVAL_SCORE_FILE".into(), "/runner/score.json".into()),
+        ("DRIVER_OPT".into(), "kept".into()),
+    ]);
+    let cfg = GridRunConfig {
+        grid_dir: grid_dir.clone(),
+        tasks_dir,
+        candidates: vec![spec],
+        trials: 1,
+        jobs: 1,
+        after_trial_cmd: Some(format!(
+            "printf '%s|%s|%s' \"$EVAL_GRID_DB\" \"$EVAL_GRID_DIR\" \"$EVAL_ARCHIVE_ROOT\" > {}",
+            hook_log.display()
+        )),
+        ..Default::default()
+    };
+    let rows = run_eval_grid_with_env(&cfg, &extra_env).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let rec = &rows[0];
+    assert!(rec.passed, "rec={rec:?}");
+
+    let seen = fs::read_to_string(&cand_env_log).unwrap();
+    for expected in [
+        "TASK_DIR=UNSET\n",
+        "ART_DIR=UNSET\n",
+        "GRID_DB=UNSET\n",
+        "GRID_DIR=UNSET\n",
+        "ARCHIVE_ROOT=UNSET\n",
+        "RUBRIC=UNSET\n",
+        "SCORE=UNSET\n",
+        "SIBLING=HIDDEN\n",
+        "DRIVER=kept\n",
+    ] {
+        assert!(seen.contains(expected), "missing {expected:?} in:\n{seen}");
+    }
+    let art_dir = PathBuf::from(&rec.artifact_dir);
+    assert!(!seen.contains(&rec.artifact_dir), "artifact dir leaked into candidate paths:\n{seen}");
+    assert_eq!(
+        fs::read_to_string(&hook_log).unwrap(),
+        "/runner/grid.db|/runner/grid|/runner/archive"
+    );
+
+    // Runner-owned telemetry totals and file remain untouched; scratch outputs copied safely.
+    assert_eq!(
+        (
+            rec.telemetry.tokens_in,
+            rec.telemetry.tokens_cached,
+            rec.telemetry.tokens_out,
+            rec.telemetry.cost_usd,
+            rec.telemetry.turns,
+            rec.telemetry.metering_source,
+        ),
+        (Some(500), Some(100), Some(80), Some(0.25), Some(3), Some(MeteringSource::RuntimeLedger))
+    );
+    assert_eq!(
+        fs::read_to_string(art_dir.join("telemetry.jsonl")).unwrap().trim(),
+        runner_ledger_line
+    );
+    assert!(art_dir.join("self_telemetry.jsonl").is_file());
+    assert_eq!(fs::read_to_string(art_dir.join("logs/actor.log")).unwrap(), "actor_ok\n");
+    assert!(fs::symlink_metadata(art_dir.join("bad_link")).is_err(), "symlink must not be copied");
+
+    // Verify `env_clear: true` drops arbitrary inherited host env vars via a child `eval` process
+    // (avoiding process-global `set_var` races).
+    let cli_log = probe.join("cli_host_env.txt");
+    let cands_toml = env.tmp.path().join("cands.toml");
+    env.task("host-iso", "+++\nid = \"host-iso\"\ngrade = \"test -f done\"\n+++\nHi\n");
+    fs::write(
+        &cands_toml,
+        format!(
+            "[[candidates]]\nid = \"c\"\ncmd = 'printf \"%s|%s|%s\" \"${{HOST_SECRET_LEAK-UNSET}}\" \"${{EVAL_GRID_DB-UNSET}}\" \"${{EVAL_TASK_DIR-UNSET}}\" > {} && touch done'\n",
+            cli_log.display()
+        ),
+    )
+    .unwrap();
+    let out = std::process::Command::new(find_eval_binary())
+        .args(["run", "--tasks"])
+        .arg(&env.tasks_dir)
+        .arg("--candidates")
+        .arg(&cands_toml)
+        .arg("--out")
+        .arg(env.tmp.path().join("cli_results.jsonl"))
+        .env("HOST_SECRET_LEAK", "must-not-leak")
+        .env("EVAL_GRID_DB", "/host/grid.db")
+        .env("EVAL_TASK_DIR", "/host/task")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "eval cli failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(fs::read_to_string(&cli_log).unwrap(), "UNSET|UNSET|UNSET");
+}

@@ -3525,4 +3525,217 @@ describe('instance.wipeSpacePartition and isValidWorkbenchSpaceId', () => {
     assert.deepEqual(loaded.registry.instances.map((i) => i.pairing_id), [PAIR_A]);
     assert.deepEqual(loaded.credentialPairingIds, [PAIR_A]);
   });
+
+  it('recognizes Android Zone A origin + ImpNativeIntake in host_bridge and bounds Zone A staging store', async () => {
+    if (typeof globalThis.HTMLElement === 'undefined') {
+      (globalThis as Record<string, unknown>)['HTMLElement'] = class HTMLElement {};
+    }
+    const hb = await import('../src/host_bridge.ts');
+    const zaNi = await import('../src/native_intake.ts');
+
+    assert.equal(hb.isAndroidZoneAOrigin('https://appassets.androidplatform.net'), true);
+    assert.equal(hb.isAndroidZoneAOrigin('https://appassets.androidplatform.net:443'), true);
+    assert.equal(hb.isAndroidZoneAOrigin('http://appassets.androidplatform.net'), false);
+    assert.equal(hb.isAndroidZoneAOrigin('https://evil.appassets.androidplatform.net'), false);
+    assert.equal(hb.isAndroidZoneAOrigin('https://appassets.androidplatform.net/sub'), false);
+
+    assert.equal(hb.detectZoneAHostPlatform({ location: { origin: hb.ANDROID_ZONE_A_ORIGIN } }), 'android');
+    assert.equal(hb.detectZoneAHostPlatform({ webkit: { messageHandlers: { impZoneA: { postMessage: () => null } } } }), 'ios');
+    assert.equal(hb.detectZoneAHostPlatform({ location: { origin: 'https://example.com' } }), 'web');
+
+    const fakeIntake = {
+      async ready() { return { ok: true }; },
+      async drainPending() { return { actions: [] }; },
+      async readShareItem() { return { base64: '', eof: true }; },
+      async clearShare() { return { ok: true }; },
+      async checkMicrophonePermission() { return { status: 'prompt' }; },
+      async requestMicrophonePermission() { return { status: 'granted' }; },
+    };
+    const androidBridge = hb.createZoneAHostBridge({
+      handler: null,
+      nativeIntake: fakeIntake,
+      fallback: { storage: null, platform: 'android' },
+    });
+    assert.equal(androidBridge.kind, 'fallback');
+    assert.equal(androidBridge.platform, 'android');
+    assert.equal(androidBridge.nativeIntake, fakeIntake);
+
+    const attrs = new Map<string, string>();
+    const root = {
+      getAttribute: (k: string) => attrs.get(k) ?? null,
+      setAttribute: (k: string, v: string) => { attrs.set(k, v); },
+      removeAttribute: (k: string) => { attrs.delete(k); },
+    };
+    const hc = hb.attachZoneAHostConstraints({ bridge: androidBridge, root, globalScope: null });
+    assert.equal(attrs.get('data-imp-host'), 'android');
+    hc.dispose();
+
+    const store = zaNi.createZoneAIntakeStore({ idbFactory: null, maxItems: 2, maxBytes: 1024 });
+    const c1 = await store.save({ kind: 'capture', note: 'first', files: [] });
+    assert.equal(c1.ephemeral, true);
+    const c2 = await store.save({
+      kind: 'recording',
+      title: 'clip.webm',
+      files: [{ name: 'clip.webm', mime: 'audio/webm', size: 600, blob: new Blob([new Uint8Array(600)]) }],
+    });
+    assert.equal((await store.list()).length, 2);
+    await assert.rejects(() => store.save({ kind: 'capture', note: 'third', files: [] }), /full/);
+    await store.remove(c1.id);
+    await assert.rejects(
+      () => store.save({
+        kind: 'recording',
+        files: [{ name: 'big.webm', mime: 'audio/webm', size: 500, blob: new Blob([new Uint8Array(500)]) }],
+      }),
+      /space/,
+    );
+    await store.remove(c2.id);
+    assert.equal((await store.list()).length, 0);
+
+    // Regression: await tx.oncomplete/tx.onabort and merge ephemeral fallback entries with IDB (no split-brain).
+    const idbRows = new Map<string, Record<string, unknown>>();
+    let abortNextPut = false;
+    const fakeIdb = {
+      open() {
+        const openReq: Record<string, unknown> = {};
+        const db = {
+          objectStoreNames: { contains: () => true },
+          transaction() {
+            const tx: {
+              error: Error | null;
+              oncomplete: (() => void) | null;
+              onabort: (() => void) | null;
+              onerror: (() => void) | null;
+              objectStore: () => Record<string, unknown>;
+            } = {
+              error: null,
+              oncomplete: null,
+              onabort: null,
+              onerror: null,
+              objectStore: () => ({
+                getAll() {
+                  const r: { result?: unknown; onsuccess: (() => void) | null; onerror: (() => void) | null } = {
+                    onsuccess: null,
+                    onerror: null,
+                  };
+                  queueMicrotask(() => {
+                    r.result = Array.from(idbRows.values());
+                    r.onsuccess?.();
+                    tx.oncomplete?.();
+                  });
+                  return r;
+                },
+                put(val: Record<string, unknown>) {
+                  const r: { result?: unknown; onsuccess: (() => void) | null; onerror: (() => void) | null } = {
+                    onsuccess: null,
+                    onerror: null,
+                  };
+                  const shouldAbort = abortNextPut;
+                  abortNextPut = false;
+                  queueMicrotask(() => {
+                    // Simulate req.onsuccess followed by a transaction-level QuotaExceededError abort.
+                    r.result = val['id'];
+                    r.onsuccess?.();
+                    queueMicrotask(() => {
+                      if (shouldAbort) {
+                        tx.error = new Error('QuotaExceededError');
+                        tx.onabort?.();
+                      } else {
+                        idbRows.set(String(val['id']), val);
+                        tx.oncomplete?.();
+                      }
+                    });
+                  });
+                  return r;
+                },
+                delete(id: string) {
+                  const r: { onsuccess: (() => void) | null; onerror: (() => void) | null } = {
+                    onsuccess: null,
+                    onerror: null,
+                  };
+                  queueMicrotask(() => {
+                    idbRows.delete(id);
+                    r.onsuccess?.();
+                    tx.oncomplete?.();
+                  });
+                  return r;
+                },
+              }),
+            };
+            return tx;
+          },
+        };
+        queueMicrotask(() => {
+          openReq['result'] = db;
+          (openReq['onsuccess'] as (() => void) | undefined)?.();
+        });
+        return openReq;
+      },
+    } as unknown as IDBFactory;
+
+    const mixedStore = zaNi.createZoneAIntakeStore({ idbFactory: fakeIdb, maxItems: 2, maxBytes: 1024 });
+    const durable = await mixedStore.save({ kind: 'capture', note: 'in-idb', files: [] });
+    assert.equal(durable.ephemeral, undefined);
+    abortNextPut = true;
+    const fallback = await mixedStore.save({ kind: 'capture', note: 'in-mem', files: [] });
+    assert.equal(fallback.ephemeral, true, 'tx.onabort after req.onsuccess must flag ephemeral fallback');
+    const merged = await mixedStore.list();
+    assert.deepEqual(new Set(merged.map((m) => m.id)), new Set([durable.id, fallback.id]));
+    await assert.rejects(() => mixedStore.save({ kind: 'capture', note: 'overflow', files: [] }), /full/);
+    await mixedStore.remove(fallback.id);
+    assert.deepEqual((await mixedStore.list()).map((m) => m.id), [durable.id]);
+    await mixedStore.remove(durable.id);
+    assert.equal((await mixedStore.list()).length, 0);
+  });
+
+  it('task-7500: round-trips CLI & Workbench Settings pairing QR URIs 1:1 through parsePairingUri', async () => {
+    if (typeof globalThis.HTMLElement === 'undefined') {
+      (globalThis as Record<string, unknown>)['HTMLElement'] = class HTMLElement {};
+    }
+    const wbSettings = await import('../../packages/workbench/ui/settings.ts');
+    const validWeb = [
+      ['https://box.tail99.ts.net/pair#code=K7M4P9Q2abcdefghijklmn', 'https://box.tail99.ts.net'],
+      ['https://box.tail99.ts.net:8443/pair#code=K7M4P9Q2abcdefghijklmn', 'https://box.tail99.ts.net:8443'],
+      ['https://studio.tail1234.ts.net/stores/default/pair#code=K7M4P9Q2abcdefghijklmn', 'https://studio.tail1234.ts.net/stores/default'],
+      ['https://studio.tail1234.ts.net/imp/pair#store=%2Fstores%2Fdefault&code=K7M4P9Q2abcdefghijklmn&v=1&iid=inst_9f4c2a1e8b7d4051a3c6e2f01948b7d2', 'https://studio.tail1234.ts.net/imp/stores/default'],
+      ['https://workstation-alpha-01.tailnet-example-9876.ts.net:8443/workspace/pair#v=1&store=%2Fstores%2Fdefault&code=K7M4P9Q2abcdefghijklmnopqrstuvwxyz0123456789ABCDEF_-&iid=inst_9f4c2a1e8b7d4051a3c6e2f01948b7d2', 'https://workstation-alpha-01.tailnet-example-9876.ts.net:8443/workspace/stores/default'],
+    ] as const;
+    for (const [uri, server] of validWeb) {
+      assert.equal(wbSettings.sanitizeWebPairUrl(uri), uri);
+      assert.equal(wbSettings.extractPairingServerUrl(uri), server);
+      assert.ok(wbSettings.encodeQrMatrix(uri), `QR must encode ${uri}`);
+      const parsed = parsePairingUri(uri);
+      assert.equal(parsed.ok, true, `parsePairingUri failed: ${parsed.ok ? '' : parsed.error}`);
+      if (parsed.ok) assert.equal(parsed.value.url.baseUrl, server);
+    }
+    const validNative = [
+      ['impromptu://pair?v=1&url=https%3A%2F%2Fbox.tail99.ts.net&code=K7M4P9Q2abcdefghijklmn&iid=inst_9f4c2a1e8b7d4051a3c6e2f01948b7d2', 'https://box.tail99.ts.net'],
+      ['impromptu://pair#v=1&store=https%3A%2F%2Fstore.tail1234.ts.net&code=K7M4P9Q2abcdefghijklmn&iid=inst_9f4c2a1e8b7d4051a3c6e2f01948b7d2', 'https://store.tail1234.ts.net'],
+      ['impromptu://pair?v=1&url=https%3A%2F%2Fworkstation-alpha-01.tailnet-example-9876.ts.net%3A8443%2Fworkspace%2Fstores%2Fdefault&code=K7M4P9Q2abcdefghijklmnopqrstuvwxyz0123456789ABCDEF_-&iid=inst_9f4c2a1e8b7d4051a3c6e2f01948b7d2', 'https://workstation-alpha-01.tailnet-example-9876.ts.net:8443/workspace/stores/default'],
+    ] as const;
+    for (const [uri, server] of validNative) {
+      assert.equal(wbSettings.sanitizePairUri(uri), uri);
+      assert.equal(wbSettings.extractPairingServerUrl(uri), server);
+      assert.ok(wbSettings.encodeQrMatrix(uri), `QR must encode ${uri}`);
+      const parsed = parsePairingUri(uri);
+      assert.equal(parsed.ok, true, `parsePairingUri failed: ${parsed.ok ? '' : parsed.error}`);
+      if (parsed.ok) assert.equal(parsed.value.url.baseUrl, server);
+    }
+    for (const bad of [
+      'https://studio.tail1234.ts.net/pair?#code=K7M4P9Q2abcdefghijklmn',
+      'https://studio.tail1234.ts.net/pair#code=K7M4P9Q2abcdefghijklmn&evil=1',
+      'https://studio.tail1234.ts.net/pair#v=2&code=K7M4P9Q2abcdefghijklmn',
+      'https://studio.tail1234.ts.net/pair#store=http%3A%2F%2Fevil.example&code=K7M4P9Q2abcdefghijklmn',
+      'https://studio.tail1234.ts.net/pair#store=%2Fetc%2Fpasswd&code=K7M4P9Q2abcdefghijklmn',
+      'impromptu://pair?v=1&url=https%3A%2F%2Fbox.ts.net&code=K7M4P9Q2abcdefghijklmn#frag',
+      'impromptu://pair#store=https%3A%2F%2Fbox.ts.net&url=https%3A%2F%2Fbox.ts.net&code=K7M4P9Q2abcdefghijklmn',
+      'impromptu://pair?v=1&url=https%3A%2F%2Fbox.ts.net&code=K7M4P9Q2abcdefghijklmn&iid=',
+    ]) {
+      assert.equal(wbSettings.sanitizeWebPairUrl(bad), null);
+      assert.equal(wbSettings.sanitizePairUri(bad), null);
+      assert.equal(parsePairingUri(bad).ok, false);
+    }
+    // URL-only external-auth fallback encodes a valid discovery URL (not a /pair#code= pairing URI).
+    assert.equal(normalizeServerUrl('https://a.ts.net', { requireExplicitScheme: true }).ok, true);
+    assert.equal(parsePairingUri('https://a.ts.net').ok, false);
+  });
 });

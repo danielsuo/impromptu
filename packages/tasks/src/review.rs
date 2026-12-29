@@ -592,7 +592,6 @@ struct StatusFlipSpec<'a> {
     approvals: u32,
     outstanding_changes: u32,
     required_approvals: u32,
-    needed_approvals: u32,
     quorum_met: bool,
     approvers: &'a BTreeSet<String>,
     comment: Option<&'a str>,
@@ -657,7 +656,7 @@ fn build_status_flip(
                 "task_id": task.id,
                 "owner": task.owner,
                 "approvers": approver_list,
-                "required_approvals": spec.needed_approvals,
+                "required_approvals": spec.required_approvals,
             }),
         });
     }
@@ -758,13 +757,12 @@ pub fn review_task_in_store(
         .and_then(Value::as_u64)
         .map(|n| n as u32)
         .unwrap_or_else(|| reviewers_len.max(DEFAULT_REQUIRED_APPROVALS));
-    let needed_approvals = required_approvals.max(1);
     let predicted_approvals = count_distinct_approvers_backend(
         store,
         approvers.difference(&changers).map(String::as_str),
     )? as u32;
     let predicted_changes = changers.len() as u32;
-    let predicted_quorum = predicted_approvals >= needed_approvals && predicted_changes == 0;
+    let predicted_quorum = predicted_approvals >= required_approvals && predicted_changes == 0;
 
     let next_status = match req.verdict {
         ReviewVerdict::Changes
@@ -940,7 +938,6 @@ pub fn review_task_in_store(
                     approvals: predicted_approvals,
                     outstanding_changes: predicted_changes,
                     required_approvals,
-                    needed_approvals,
                     quorum_met: predicted_quorum,
                     approvers: &approvers,
                     comment: comment.as_deref(),
@@ -979,7 +976,6 @@ pub fn review_task_in_store(
                 approvals: predicted_approvals,
                 outstanding_changes: predicted_changes,
                 required_approvals,
-                needed_approvals,
                 quorum_met: predicted_quorum,
                 approvers: &approvers,
                 comment: comment.as_deref(),
@@ -1032,7 +1028,7 @@ pub fn review_task_in_store(
     let outstanding_changes = post_chg.len() as u32;
     let post_status = status_of_node(&updated_node);
     let quorum_met = outstanding_changes == 0
-        && approvals >= needed_approvals
+        && approvals >= required_approvals
         && (prev_status != TaskStatus::InReview || post_status == TaskStatus::Approved);
     Ok(TaskReviewResp {
         task: node_to_task(&updated_node)?,

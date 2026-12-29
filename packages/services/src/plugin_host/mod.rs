@@ -27,10 +27,9 @@ use impromptu_core::plugin::{
 use impromptu_core::rpc::{MethodSpec, RPC_METHODS_METHOD};
 use impromptu_core::{lock_or_recover, matches_event_pattern, Context, Event, Func, Output, Plugin};
 use impromptu_core::state::{
-    check_turn_store_access, is_human_principal, is_memory_target, is_remote_store_target,
-    normalize_store_arg, redact_store_uri, redact_uri_passwords_in_text,
-    turn_store_scope_from_trusted, validate_store_identifier, StoreAccessKind, StoreAccessMode,
-    StoreBackend, TRUSTED_TURN_STORE,
+    check_turn_store_access, is_memory_target, normalize_store_arg, redact_store_uri,
+    redact_uri_passwords_in_text, turn_store_scope_from_trusted, validate_store_identifier,
+    StoreAccessKind, StoreAccessMode, StoreBackend, TRUSTED_TURN_STORE,
 };
 use impromptu_core::tool::{current_tool_auth_context, ContextToolExt, DoorClass};
 use nix::errno::Errno;
@@ -984,16 +983,6 @@ impl PluginHost {
         Ok(())
     }
 
-    fn configured_store_target(&self) -> Option<String> {
-        self.0
-            .config
-            .extra_env
-            .get("IMP_STORE_TARGET")
-            .or_else(|| self.0.config.extra_env.get("IMP_STORE_PATH"))
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-    }
-
     fn active_handle(&self, plugin: &str) -> Option<Arc<PluginChildHandle>> {
         lock_or_recover(&self.0.state)
             .active
@@ -1006,7 +995,7 @@ impl PluginHost {
         &self,
         plugin: &str,
         tool_name: Option<&str>,
-    ) -> Option<(Arc<PluginChildHandle>, Option<StoreAccessKind>, Option<String>)> {
+    ) -> Option<(Arc<PluginChildHandle>, Option<StoreAccessKind>)> {
         let g = lock_or_recover(&self.0.state);
         let active = g.active.get(plugin)?;
         let handle = active.prepared.handle.clone().filter(|h| h.is_alive())?;
@@ -1023,14 +1012,7 @@ impl PluginHost {
                     )
                 })
         });
-        let target = active
-            .prepared
-            .spec
-            .host
-            .store_target
-            .clone()
-            .or_else(|| self.configured_store_target());
-        Some((handle, access, target))
+        Some((handle, access))
     }
 
     fn prepare_scoped_rpc_params(
@@ -1038,9 +1020,8 @@ impl PluginHost {
         method: &str,
         mut params: serde_json::Value,
         tool_access: Option<StoreAccessKind>,
-        host_store_target: Option<&str>,
     ) -> Result<serde_json::Value, String> {
-        use crate::services::{parse_trusted_stores_map, primary_path_matches, TRUSTED_STORES_KEY};
+        use crate::services::{parse_trusted_stores_map, TRUSTED_STORES_KEY};
         use serde_json::{Map, Value};
 
         let is_tool_call = method == METHOD_TOOLS_CALL;
@@ -1112,9 +1093,9 @@ impl PluginHost {
         let mut explicit_alias: Option<String> = None;
         if is_tool_call {
             if let Some(Value::String(raw_store)) = obj.get("args").and_then(|a| a.get("store")) {
-                let access = tool_access.unwrap_or(StoreAccessKind::Write);
+                let alias = normalize_store_arg(raw_store)?;
                 if scope.is_some() || effective_stores.is_some() {
-                    let alias = normalize_store_arg(raw_store)?;
+                    let access = tool_access.unwrap_or(StoreAccessKind::Write);
                     if let Some(ref stores) = effective_stores {
                         if !stores.contains_key(alias) {
                             return Err(format!("permission denied: unknown store '{alias}'"));
@@ -1128,35 +1109,9 @@ impl PluginHost {
                         access,
                     )?;
                     explicit_alias = Some(alias.to_string());
-                } else {
-                    let opt_field = |k: &str| {
-                        trusted_map
-                            .get(k)
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                    };
-                    let caller = opt_field("caller");
-                    let principal = opt_field("principal");
-                    let is_human_relay = match (caller, principal) {
-                        (Some(c), Some(p)) => is_human_principal(c) && is_human_principal(p),
-                        (Some(c), None) | (None, Some(c)) => is_human_principal(c),
-                        (None, None) => self
-                            .0
-                            .config
-                            .principal
-                            .as_deref()
-                            .is_some_and(is_human_principal),
-                    };
-                    let matches_host = host_store_target.is_some_and(|ht| {
-                        ht.trim() == raw_store.trim()
-                            || (!is_remote_store_target(raw_store)
-                                && !is_memory_target(raw_store)
-                                && primary_path_matches(Some(Path::new(ht)), raw_store))
-                    });
-                    if !is_human_relay && !matches_host {
-                        normalize_store_arg(raw_store)?;
-                    }
+                } else if is_memory_target(raw_store) || is_memory_target(alias) {
+                    let scrubbed = redact_uri_passwords_in_text(raw_store);
+                    return Err(format!("permission denied: invalid store alias '{scrubbed}'"));
                 }
             }
         }
@@ -1220,10 +1175,9 @@ impl PluginHost {
             Box::pin(self.reconcile_once()).await?;
             target = self.active_rpc_target(plugin, tool_name);
         }
-        let (handle, tool_access, host_store_target) =
+        let (handle, tool_access) =
             target.ok_or_else(|| format!("plugin '{plugin}' is not running"))?;
-        let params =
-            self.prepare_scoped_rpc_params(method, params, tool_access, host_store_target.as_deref())?;
+        let params = self.prepare_scoped_rpc_params(method, params, tool_access)?;
         handle.call_raw(method, params, timeout).await
     }
 

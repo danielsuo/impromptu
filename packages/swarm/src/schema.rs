@@ -20,7 +20,8 @@ use crate::edges::{
 };
 use impromptu_core::state::{
     ActorHandleKind, Caller, CommitOp, EdgeBackfillReport, EdgeBackfillRule, EdgeKind, EdgeSchema,
-    FieldType, NodeKind, NodeSchema, Precondition, TypedEdge, TypedNode,
+    FieldType, NodeKind, NodeSchema, Precondition, TypedEdge, TypedNode, LEASE_COMPLETED_TAG,
+    LEASE_NODE_KIND,
 };
 use impromptu_core::state::{GraphSchemaProvider, GraphSchemaRegistry, StoreBackend, StoreBackendExt};
 use schemars::JsonSchema;
@@ -571,7 +572,28 @@ pub fn register_swarm_graph_schemas(reg: &mut dyn impromptu_core::state::GraphSc
     register_typed_node_idempotent::<BranchGraphNode>(reg)?;
     register_typed_node_idempotent::<NoteGraphNode>(reg)?;
     register_typed_node_idempotent::<BriefNoteGraphNode>(reg)?;
-    register_typed_node_idempotent::<crate::lease::LeaseGraphNode>(reg)?;
+    register_node_schema_idempotent(
+        reg,
+        NodeSchema::new(node_kind(LEASE_NODE_KIND))
+            .with_required_fields([
+                "holder_principal",
+                "holder_boot_id",
+                "fencing_token",
+                "acquired_at_ms",
+                "expires_at_ms",
+                "ttl_ms",
+            ])
+            .with_field_type("holder_principal", FieldType::String)
+            .with_field_type("holder_boot_id", FieldType::String)
+            .with_field_type("fencing_token", FieldType::Integer)
+            .with_field_type("acquired_at_ms", FieldType::Integer)
+            .with_field_type("expires_at_ms", FieldType::Integer)
+            .with_field_type("ttl_ms", FieldType::Integer)
+            .with_field_type("completed_at_ms", FieldType::Integer)
+            .with_allowed_status_tags([LEASE_COMPLETED_TAG])
+            .with_require_status_tag(false)
+            .with_deny_unknown_fields(true),
+    )?;
     register_node_schema_idempotent(
         reg,
         NodeSchema::new(node_kind(TAG_ACTOR))

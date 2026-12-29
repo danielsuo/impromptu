@@ -214,7 +214,7 @@
 
   .imp-za imp-input > [data-part='control'] {
     min-block-size: calc(var(--imp-touch-min) - 2 * var(--imp-border-width));
-    font-size: var(--imp-fs-md);
+    font-size: max(1rem, var(--imp-fs-md));
   }
 
   .imp-za imp-input > [data-part='control']::placeholder {
@@ -229,7 +229,7 @@
 
   .imp-za imp-textarea textarea {
     min-block-size: var(--imp-touch-min);
-    font-size: var(--imp-fs-md);
+    font-size: max(1rem, var(--imp-fs-md));
   }
 
   .imp-za imp-select {
@@ -585,7 +585,7 @@
   }
 
   .imp-za-omnibox-host .imp-omnibox-input {
-    font-size: var(--imp-fs-md);
+    font-size: max(1rem, var(--imp-fs-md));
   }
 
   .imp-za-nav {
@@ -1070,6 +1070,90 @@
     flex-direction: column;
     gap: var(--imp-space-3);
     min-inline-size: 0;
+  }
+
+  /* Canonical top-right feedback bug icon & structured Send Feedback modal (matches Workbench). */
+  .imp-za-feedback-btn .imp-wb-fb-bug-svg {
+    display: block;
+    inline-size: var(--imp-icon-lg);
+    block-size: var(--imp-icon-lg);
+    overflow: visible;
+    pointer-events: none;
+  }
+
+  .imp-za imp-dialog[data-widget='zone-a.feedback'] .imp-dialog-surface {
+    inline-size: min(26rem, calc(100vi - 2 * (var(--imp-space-3) + max(var(--imp-za-safe-start), var(--imp-za-safe-end)))));
+    max-inline-size: calc(100vi - 2 * (var(--imp-space-3) + max(var(--imp-za-safe-start), var(--imp-za-safe-end))));
+    padding: var(--imp-space-0);
+    gap: var(--imp-space-0);
+    border-radius: var(--imp-radius-lg);
+    background-color: var(--imp-surface-1);
+    overflow: hidden;
+    scrollbar-gutter: auto;
+  }
+
+  .imp-za imp-dialog[data-widget='zone-a.feedback'] .imp-dialog-chrome {
+    position: static;
+    flex: 0 0 auto;
+    align-items: center;
+    gap: var(--imp-space-2);
+    min-block-size: calc(var(--imp-touch-min) + var(--imp-space-2));
+    margin: var(--imp-space-0);
+    padding-block: var(--imp-space-1);
+    padding-inline: var(--imp-space-4);
+    border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
+    background-color: var(--imp-surface-1);
+  }
+
+  .imp-za imp-dialog[data-widget='zone-a.feedback'] .imp-dialog-title {
+    font-size: var(--imp-fs-md);
+    font-weight: var(--imp-fw-semibold);
+    line-height: var(--imp-lh-control);
+    letter-spacing: var(--imp-track-display);
+  }
+
+  .imp-za-fb-title-icon {
+    flex: 0 0 auto;
+    color: var(--imp-fg-muted);
+    pointer-events: none;
+  }
+
+  .imp-za-fb-body {
+    flex: 1 1 auto;
+    display: flex;
+    flex-direction: column;
+    gap: var(--imp-space-3);
+    min-inline-size: 0;
+    min-block-size: 0;
+    padding-block: var(--imp-space-3);
+    padding-inline: var(--imp-space-4);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+    touch-action: pan-y;
+  }
+
+  .imp-za-fb-body > * {
+    flex: 0 0 auto;
+  }
+
+  .imp-za-fb-desc {
+    margin: 0;
+    color: var(--imp-fg-muted);
+    font-size: var(--imp-fs-sm);
+    line-height: var(--imp-lh-prose);
+    text-wrap: pretty;
+    overflow-wrap: anywhere;
+  }
+
+  .imp-za imp-dialog[data-widget='zone-a.feedback'] .imp-dialog-surface > .imp-za-fb-footer {
+    position: static;
+    flex: 0 0 auto;
+    margin: var(--imp-space-0);
+    padding-block: var(--imp-space-2);
+    padding-inline: var(--imp-space-4);
+    border-block-start: var(--imp-border-width) solid var(--imp-border-subtle);
+    background-color: color-mix(in oklab, var(--imp-surface-2) 55%, var(--imp-surface-1));
   }
 
   .imp-za-mono {

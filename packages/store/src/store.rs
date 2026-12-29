@@ -92,11 +92,64 @@ fn first_of<T>(v: Vec<T>, k: &str) -> Result<T, String> {
     v.into_iter().next().ok_or_else(|| format!("no {k}"))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// Zeroized-on-drop Store URL/DSN wrapper whose `Debug` and `Display` implementations always
+/// redact embedded passwords and secret query/fragment parameters. Intentionally omits `Serialize`
+/// so raw credentials cannot be accidentally emitted into JSON, logs, or status payloads.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RedactedStoreUrl(zeroize::Zeroizing<String>);
+
+impl RedactedStoreUrl {
+    pub fn new(raw: impl Into<String>) -> Self {
+        Self(zeroize::Zeroizing::new(raw.into()))
+    }
+
+    /// Returns the unredacted URL/DSN strictly for passing to a backend connector or parser.
+    pub fn expose(&self) -> &str {
+        self.0.as_str()
+    }
+
+    /// Returns the credential-scrubbed representation safe for logs, errors, and status output.
+    pub fn redacted(&self) -> String {
+        crate::adapter::redact_store_url_secrets(self.0.as_str())
+    }
+}
+
+impl std::fmt::Debug for RedactedStoreUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("RedactedStoreUrl").field(&self.redacted()).finish()
+    }
+}
+
+impl std::fmt::Display for RedactedStoreUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.redacted())
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum StoreTarget {
     Sqlite(PathBuf),
     Memory,
     Uri(String),
+}
+
+impl std::fmt::Debug for StoreTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Sqlite(p) => f.debug_tuple("Sqlite").field(p).finish(),
+            Self::Memory => f.write_str("Memory"),
+            Self::Uri(u) => f
+                .debug_tuple("Uri")
+                .field(&crate::adapter::redact_store_url_secrets(u))
+                .finish(),
+        }
+    }
+}
+
+impl std::fmt::Display for StoreTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.redacted())
+    }
 }
 
 impl StoreTarget {
@@ -105,6 +158,56 @@ impl StoreTarget {
             resolve_path(p).unwrap_or_else(|| PathBuf::from(p))
         })
         .map(Self::from)
+    }
+
+    /// Returns the URI scheme for [`StoreTarget::Uri`], or `None` for local SQLite / memory.
+    pub fn scheme(&self) -> Option<&str> {
+        match self {
+            Self::Uri(u) => crate::adapter::parse_store_uri_scheme(u).map(|(s, _)| s),
+            Self::Sqlite(_) | Self::Memory => None,
+        }
+    }
+
+    /// Returns `true` when this target is an `http://` or `https://` remote Store URL.
+    pub fn is_http(&self) -> bool {
+        self.scheme()
+            .is_some_and(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
+    }
+
+    /// Returns `true` when this target is a `postgres://` or `postgresql://` Store URL.
+    pub fn is_postgres(&self) -> bool {
+        self.scheme().is_some_and(|s| {
+            s.eq_ignore_ascii_case("postgres") || s.eq_ignore_ascii_case("postgresql")
+        })
+    }
+
+    /// Resolves the canonical [`crate::StoreBackendKind`] for this target.
+    pub fn backend_kind(&self) -> Result<crate::StoreBackendKind, String> {
+        match self {
+            Self::Sqlite(p) if crate::adapter::is_memory_target(&p.to_string_lossy()) => {
+                Ok(crate::StoreBackendKind::Memory)
+            }
+            Self::Sqlite(_) => Ok(crate::StoreBackendKind::Sqlite),
+            Self::Memory => Ok(crate::StoreBackendKind::Memory),
+            Self::Uri(u) => {
+                let (scheme, _) = crate::adapter::parse_store_uri_scheme(u).ok_or_else(|| {
+                    format!(
+                        "unsupported store URI target '{}'",
+                        crate::adapter::redact_store_url_secrets(u)
+                    )
+                })?;
+                crate::adapter::backend_kind_for_scheme(scheme)
+            }
+        }
+    }
+
+    /// Returns a credential-scrubbed display string safe for logs, errors, and status output.
+    pub fn redacted(&self) -> String {
+        match self {
+            Self::Sqlite(p) => format!("sqlite://{}", p.display()),
+            Self::Memory => "memory://".to_string(),
+            Self::Uri(u) => crate::adapter::redact_store_url_secrets(u),
+        }
     }
 }
 

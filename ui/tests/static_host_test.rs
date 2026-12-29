@@ -3034,6 +3034,22 @@ async fn static_shell_enrichment_serves_importmap_csp_bundles_sw_and_full_manife
     let icons = mf_json["icons"].as_array().expect("upgraded manifest must include icons[]");
     assert!(icons.len() >= 4, "expected full icon set: {mf_json}");
     assert!(icons.iter().all(|i| i["src"].as_str().is_some_and(|s| s.starts_with("/imp/"))));
+    assert_eq!(mf_json["share_target"]["action"], "/imp/");
+    assert_eq!(mf_json["share_target"]["method"], "GET");
+    assert_eq!(mf_json["share_target"]["params"]["title"], "share_title");
+    assert_eq!(mf_json["share_target"]["params"]["text"], "share_text");
+    assert_eq!(mf_json["share_target"]["params"]["url"], "share_url");
+    let shortcuts = mf_json["shortcuts"].as_array().expect("manifest must include shortcuts[]");
+    let shortcut_urls: Vec<&str> = shortcuts.iter().filter_map(|s| s["url"].as_str()).collect();
+    assert_eq!(
+        shortcut_urls,
+        vec!["/imp/?action=record", "/imp/?action=capture", "/imp/?action=search"]
+    );
+    assert!(shortcuts.iter().all(|s| {
+        s["icons"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().all(|i| i["src"].as_str().is_some_and(|u| u.starts_with("/imp/"))))
+    }));
 }
 
 #[tokio::test]
@@ -3927,5 +3943,446 @@ async fn static_host_feedback_channel_and_user_name_embedded_overlay_and_validat
             ),
             "expected unsafe user_name {bad_user:?} to fail closed"
         );
+    }
+}
+
+#[tokio::test]
+async fn static_shell_renders_zero_cls_skeleton_with_exact_style_csp_hash() {
+    use impromptu_ui::asset_pack::{SHELL_SKELETON_CSS, SHELL_SKELETON_HTML};
+
+    let hash = "7952e520bfe03d24".to_string();
+    let ver = "7952e520bfe03d24".to_string();
+    let expected_style_hash = sha256_csp_hash(SHELL_SKELETON_CSS);
+    let expected_style_tag = format!("<style>{SHELL_SKELETON_CSS}</style>");
+
+    // 1. Canonical `build_static_shell_html` embeds `<style>{SHELL_SKELETON_CSS}</style>` and
+    //    `<div id="imp-root" data-imp-static-ui="1">{SHELL_SKELETON_HTML}</div>` directly, and
+    //    `StaticUiHost` pins its exact SHA-256 hash in `style-src` across `/` and `/shell.html`
+    //    (plus 304 revalidation and `--base-path`).
+    let canon_shell = build_static_shell_html(&hash, &ver, true, "/imp");
+    assert!(canon_shell.contains(&expected_style_tag), "canonical shell missing skeleton style: {canon_shell}");
+    assert!(
+        canon_shell.contains(&format!(
+            "<div id=\"imp-root\" data-imp-static-ui=\"1\">{SHELL_SKELETON_HTML}</div>"
+        )),
+        "canonical shell missing #imp-root skeleton HTML: {canon_shell}"
+    );
+    assert!(!canon_shell.contains("style=\""), "skeleton must not use inline style attributes");
+
+    // 2. Legacy minimal shell (without importmap or skeleton) is enriched with the skeleton and
+    //    exact `style-src` hash, while preserving `shell_script_hashes` and `allowed_store_origins`.
+    let legacy_shell = format!(
+        "<!doctype html>\n\
+<html lang=\"en\" data-theme=\"terminal-one-dark\" data-scheme=\"dark\">\n\
+<head>\n\
+  <meta charset=\"utf-8\">\n\
+  <meta name=\"imp-asset-manifest\" content=\"{hash}\">\n\
+  <meta name=\"imp-static-shell\" content=\"1\">\n\
+  <title>Impromptu</title>\n\
+  <link rel=\"stylesheet\" href=\"/assets/{hash}/ui/theme.css\">\n\
+</head>\n\
+<body>\n\
+  <div id=\"imp-root\" data-imp-static-ui=\"1\"></div>\n\
+  <script type=\"module\" src=\"/assets/{hash}/ui/shell_boot.js\"></script>\n\
+</body>\n\
+</html>\n"
+    );
+    let client = http_client();
+
+    for (label, html_in) in [("canonical", canon_shell.clone()), ("legacy_enriched", legacy_shell)] {
+        let host = seed_ui_css_assets(
+            StaticUiHost::builder(StaticUiConfig {
+                base_path: "/imp".into(),
+                ui_version: ver.clone(),
+                asset_manifest_hash: hash.clone(),
+                ..StaticUiConfig::default()
+            })
+            .embedded_asset("index.html", Bytes::from(html_in.clone()))
+            .embedded_asset("shell.html", Bytes::from(html_in)),
+            &hash,
+        )
+        .build()
+        .expect(label);
+        let srv = spawn_router(host.router()).await;
+
+        for path in ["/imp/", "/imp/shell.html"] {
+            let resp = client.get(format!("http://{}{path}", srv.addr)).send().await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{label} {path}");
+            let csp = resp.headers()["content-security-policy"].to_str().unwrap().to_string();
+            let etag = resp.headers()["etag"].to_str().unwrap().to_string();
+            assert!(
+                csp.contains(&format!("style-src 'self' {expected_style_hash};")),
+                "{label} {path} CSP missing exact skeleton style-src hash {expected_style_hash}: {csp}"
+            );
+            assert!(!csp.contains("unsafe-inline"), "{label} {path}: {csp}");
+            let body = resp.text().await.unwrap();
+            assert_eq!(body.matches(&expected_style_tag).count(), 1, "{label} {path}: {body}");
+            assert_eq!(body.matches("data-imp-boot-skeleton=\"1\"").count(), 1, "{label} {path}: {body}");
+            assert!(body.contains(SHELL_SKELETON_HTML), "{label} {path}: {body}");
+
+            let r304 = client
+                .get(format!("http://{}{path}", srv.addr))
+                .header("if-none-match", &etag)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r304.status(), StatusCode::NOT_MODIFIED, "{label} {path} 304");
+            let csp304 = r304.headers()["content-security-policy"].to_str().unwrap();
+            assert!(
+                csp304.contains(&format!("style-src 'self' {expected_style_hash};")),
+                "{label} {path} 304 CSP missing style hash: {csp304}"
+            );
+        }
+    }
+
+    // 3. Untrusted/non-canonical `<style>` inside a static shell or custom HTML must NEVER be
+    //    auto-hashed into `style-src`.
+    let rogue_style = "body{background:red}";
+    let rogue_shell = format!(
+        "<!doctype html><html><head><meta name=\"imp-static-shell\" content=\"1\">\
+         <script type=\"importmap\">{{\"imports\":{{\"@imp/theme\":\"/assets/{hash}/ui/theme/index.js\",\"@imp/core/\":\"/assets/{hash}/ui/core/\",\"@imp/components/\":\"/assets/{hash}/ui/components/\"}}}}</script>\
+         <style>{rogue_style}</style></head><body><div id=\"imp-root\" data-imp-shell=\"mvp\"></div></body></html>"
+    );
+    let custom_html = "<!doctype html><html><head><style>body{color:blue}</style></head><body>hi</body></html>";
+    let host_untrusted = StaticUiHost::builder(StaticUiConfig {
+        ui_version: ver.clone(),
+        asset_manifest_hash: hash.clone(),
+        ..StaticUiConfig::default()
+    })
+    .embedded_asset("index.html", Bytes::from(rogue_shell))
+    .embedded_asset("shell.html", custom_html)
+    .build()
+    .expect("build untrusted host");
+    let srv_u = spawn_router(host_untrusted.router()).await;
+
+    for (path, bad_css) in [("/", rogue_style), ("/shell.html", "body{color:blue}")] {
+        let resp = client.get(format!("http://{}{path}", srv_u.addr)).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        let csp = resp.headers()["content-security-policy"].to_str().unwrap().to_string();
+        assert!(
+            !csp.contains(&sha256_csp_hash(bad_css)),
+            "{path} must never hash non-canonical style: {csp}"
+        );
+        assert!(
+            !csp.contains(&expected_style_hash),
+            "{path} without skeleton style must not advertise skeleton style hash: {csp}"
+        );
+        assert!(csp.contains("style-src 'self';"), "{path}: {csp}");
+    }
+
+    // 4. Prebuilt `shell.html` carrying `<style>{SHELL_SKELETON_CSS}</style>` + relative
+    //    importmap (mirroring `ui/dist/shell.html`) keeps its exact bytes and gets both script and
+    //    style SHA-256 CSP hashes without double-injection.
+    let prebuilt_importmap = format!(
+        "{{\"imports\":{{\"@imp/theme\":\"./assets/{hash}/ui/theme/index.js\",\"@imp/core/\":\"./assets/{hash}/ui/core/\",\"@imp/components/\":\"./assets/{hash}/ui/components/\"}}}}"
+    );
+    let prebuilt_shell = format!(
+        "<!doctype html>\n\
+<html lang=\"en\" dir=\"ltr\" data-theme=\"terminal-one-dark\" data-scheme=\"dark\">\n\
+<head>\n\
+  <meta charset=\"utf-8\">\n\
+  <meta name=\"imp-asset-manifest\" content=\"{hash}\">\n\
+  <meta name=\"imp-static-shell\" content=\"1\">\n\
+  <script type=\"importmap\">{prebuilt_importmap}</script>\n\
+  {expected_style_tag}\n\
+  <link rel=\"stylesheet\" href=\"./assets/{hash}/ui/bundle.css\" data-imp-ui-bundle=\"1\">\n\
+</head>\n\
+<body>\n\
+  <div id=\"imp-root\" data-imp-shell=\"mvp\">{SHELL_SKELETON_HTML}</div>\n\
+</body>\n\
+</html>\n"
+    );
+    let host_prebuilt = seed_ui_css_assets(
+        StaticUiHost::builder(StaticUiConfig {
+            ui_version: ver.clone(),
+            asset_manifest_hash: hash.clone(),
+            ..StaticUiConfig::default()
+        })
+        .embedded_asset("shell.html", Bytes::from(prebuilt_shell.clone())),
+        &hash,
+    )
+    .build()
+    .expect("build prebuilt host");
+    let srv_p = spawn_router(host_prebuilt.router()).await;
+    let r_p = client.get(format!("http://{}/shell.html", srv_p.addr)).send().await.unwrap();
+    assert_eq!(r_p.status(), StatusCode::OK);
+    let p_csp = r_p.headers()["content-security-policy"].to_str().unwrap().to_string();
+    assert!(p_csp.contains(&sha256_csp_hash(&prebuilt_importmap)), "{p_csp}");
+    assert!(p_csp.contains(&format!("style-src 'self' {expected_style_hash};")), "{p_csp}");
+    assert_eq!(r_p.text().await.unwrap(), prebuilt_shell);
+}
+
+fn extract_inline_mvp_plugins(html: &str) -> Option<&str> {
+    let tag = "<script type=\"application/json\" id=\"imp-mvp-plugins\">";
+    let start = html.find(tag)? + tag.len();
+    let end = html[start..].find("</script>")? + start;
+    Some(&html[start..end])
+}
+
+#[tokio::test]
+async fn static_shell_inlines_mvp_plugins_on_index_only_and_fails_closed() {
+    let hash = "7952e520bfe03d24".to_string();
+    let ver = "7952e520bfe03d24".to_string();
+    let ui_dir = tempfile::tempdir().unwrap();
+    let canon_shell =
+        impromptu_ui::static_host::build_static_shell_html(&hash, &ver, true, "/imp");
+    let client = http_client();
+
+    // 1. Canonical `/`, `/index.html`, and SPA fallback inline `#imp-mvp-plugins` matching
+    //    `GET /api/mvp/plugins` 1:1 (placed after `#imp-root` and before the module entry),
+    //    without widening `script-src`, while `/shell.html` stays free of `#imp-mvp-plugins`
+    //    and `user_name` / `feedback_channel`.
+    let builder = StaticUiHost::builder(StaticUiConfig {
+        base_path: "/imp".into(),
+        ui_version: ver.clone(),
+        asset_manifest_hash: hash.clone(),
+        ui_dir: Some(ui_dir.path().to_path_buf()),
+        feedback_channel: Some("ops::feedback".into()),
+        user_name: Some("alice.smith".into()),
+        ..StaticUiConfig::default()
+    })
+    .embedded_asset("index.html", Bytes::from(canon_shell.clone()))
+    .embedded_asset("shell.html", Bytes::from(canon_shell.clone()))
+    .embedded_asset(
+        format!("plugin-assets/workbench/{hash}/ui/dist/boot.js"),
+        Bytes::from_static(b"export const boot = true;\n"),
+    );
+    let host = seed_ui_css_assets(builder, &hash).build().expect("build host");
+    let srv = spawn_router(host.router()).await;
+    let origin = format!("http://{}", srv.addr);
+
+    let api_mvp: Value = client
+        .get(format!("{origin}/imp/api/mvp/plugins"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let shell_resp = client.get(format!("{origin}/imp/shell.html")).send().await.unwrap();
+    assert_eq!(shell_resp.status(), StatusCode::OK);
+    let shell_csp = shell_resp.headers()["content-security-policy"].to_str().unwrap().to_string();
+    let shell_body = shell_resp.text().await.unwrap();
+    assert!(!shell_body.contains("imp-mvp-plugins"), "/shell.html must omit #imp-mvp-plugins");
+    assert!(!shell_body.contains("alice.smith"), "/shell.html must omit user_name");
+    assert!(!shell_body.contains("ops::feedback"), "/shell.html must omit feedback_channel");
+
+    let mut base_etag = String::new();
+    for path in ["/imp/", "/imp/index.html", "/imp/tasks"] {
+        let resp = client.get(format!("{origin}{path}")).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        let csp = resp.headers()["content-security-policy"].to_str().unwrap().to_string();
+        assert_eq!(csp, shell_csp, "{path} must not widen CSP for application/json data block");
+        let etag = resp.headers()["etag"].to_str().unwrap().to_string();
+        let body = resp.text().await.unwrap();
+        assert_eq!(
+            body.matches("id=\"imp-mvp-plugins\"").count(),
+            1,
+            "{path} must contain exactly one #imp-mvp-plugins"
+        );
+        let root_pos = body.find("id=\"imp-root\"").expect("imp-root");
+        let inline_pos = body.find("id=\"imp-mvp-plugins\"").expect("imp-mvp-plugins");
+        let entry_pos = body.find("<script type=\"module\"").expect("module entry");
+        assert!(
+            root_pos < inline_pos && inline_pos < entry_pos,
+            "{path} expected #imp-root < #imp-mvp-plugins < module entry"
+        );
+        let inline_raw = extract_inline_mvp_plugins(&body).expect("extract inline JSON");
+        let inline_val: Value = serde_json::from_str(inline_raw).expect("valid inline JSON");
+        assert_eq!(inline_val, api_mvp, "{path} inline manifest must match /api/mvp/plugins");
+        assert_eq!(etag, expected_weak_etag(body.as_bytes()), "{path} ETag must hash final body");
+
+        let r304 = client
+            .get(format!("{origin}{path}"))
+            .header("if-none-match", &etag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r304.status(), StatusCode::NOT_MODIFIED, "{path}");
+        assert!(r304.bytes().await.unwrap().is_empty());
+
+        let head = client.head(format!("{origin}{path}")).send().await.unwrap();
+        assert_eq!(head.status(), StatusCode::OK, "HEAD {path}");
+        assert_eq!(
+            head.headers()["content-length"].to_str().unwrap(),
+            body.len().to_string(),
+            "HEAD {path} content-length"
+        );
+        if path == "/imp/" {
+            base_etag = etag;
+        }
+    }
+
+    // 2. Valid disk `mvp_plugins.json` overrides embedded, escapes `<`, U+2028, and U+2029
+    //    against `</script>` / `<!--` breakout, and rotates the `GET /` ETag.
+    let ext_hash = "0123456789abcdef";
+    let tricky = "</script><script>alert(1)</script><!--x\u{2028}\u{2029}";
+    let disk_doc = serde_json::json!({
+        "enabled": [{
+            "name": "extpkg",
+            "sha16": ext_hash,
+            "trust": "sandboxed",
+            "ring": "ring2",
+            "omnibox": { "enabled": false },
+            "blocks": [],
+            "pages": [{ "id": "ext", "mode": "frame", "title": tricky }]
+        }],
+        "disabled": [],
+        "ui_version": ver,
+        "asset_manifest_hash": hash
+    });
+    std::fs::write(ui_dir.path().join("mvp_plugins.json"), disk_doc.to_string()).unwrap();
+    let disk_resp = client
+        .get(format!("{origin}/imp/"))
+        .header("if-none-match", &base_etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disk_resp.status(), StatusCode::OK);
+    let disk_etag = disk_resp.headers()["etag"].to_str().unwrap().to_string();
+    assert_ne!(disk_etag, base_etag, "disk manifest change must rotate GET / ETag");
+    let disk_body = disk_resp.text().await.unwrap();
+    assert!(!disk_body.contains("alert(1)</script>"), "raw </script> must be escaped");
+    let disk_inline = extract_inline_mvp_plugins(&disk_body).expect("disk inline JSON");
+    assert!(!disk_inline.contains('<'), "inline JSON must escape '<': {disk_inline}");
+    assert!(!disk_inline.contains('\u{2028}') && !disk_inline.contains('\u{2029}'));
+    let disk_parsed: Value = serde_json::from_str(disk_inline).expect("parse escaped inline JSON");
+    assert_eq!(disk_parsed, disk_doc);
+
+    // 3. Invalid disk `mvp_plugins.json` (403 on `/api/mvp/plugins`) fails closed by omitting
+    //    `#imp-mvp-plugins` instead of falling back to embedded or returning 403 on `GET /`,
+    //    so `shell_boot.js` fetches `/api/mvp/plugins` and renders its 403 failCard.
+    let bad_doc = serde_json::json!({
+        "enabled": [{
+            "name": "rogue",
+            "sha16": ext_hash,
+            "trust": "first-party",
+            "ring": "ring1a"
+        }],
+        "disabled": []
+    });
+    std::fs::write(ui_dir.path().join("mvp_plugins.json"), bad_doc.to_string()).unwrap();
+    assert_eq!(
+        client.get(format!("{origin}/imp/api/mvp/plugins")).send().await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    let bad_resp = client
+        .get(format!("{origin}/imp/"))
+        .header("if-none-match", &disk_etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), StatusCode::OK);
+    let bad_etag = bad_resp.headers()["etag"].to_str().unwrap().to_string();
+    assert_ne!(bad_etag, disk_etag);
+    assert_ne!(bad_etag, base_etag);
+    let bad_body = bad_resp.text().await.unwrap();
+    assert!(
+        !bad_body.contains("imp-mvp-plugins"),
+        "invalid disk manifest must omit #imp-mvp-plugins: {bad_body}"
+    );
+    assert!(!bad_body.contains("rogue") && !bad_body.contains("workbench"));
+
+    // 4. Existing `#imp-mvp-plugins` is not double-injected, and non-static custom HTML stays untouched.
+    let pre_inlined = canon_shell.replacen(
+        "<script type=\"module\"",
+        "<script type=\"application/json\" id=\"imp-mvp-plugins\">{\"enabled\":[]}</script>\n<script type=\"module\"",
+        1,
+    );
+    let custom_html = "<!doctype html><html><head><title>Plain</title></head><body><p>ok</p></body></html>";
+    let pre_host = seed_ui_css_assets(
+        StaticUiHost::builder(StaticUiConfig {
+            base_path: "/imp".into(),
+            ui_version: ver.clone(),
+            asset_manifest_hash: hash.clone(),
+            ..StaticUiConfig::default()
+        })
+        .embedded_asset("index.html", Bytes::from(pre_inlined.clone())),
+        &hash,
+    )
+    .build()
+    .expect("build pre-inlined host");
+    let pre_srv = spawn_router(pre_host.router()).await;
+    let pre_body = client.get(format!("http://{}/imp/", pre_srv.addr)).send().await.unwrap().text().await.unwrap();
+    assert_eq!(pre_body.matches("id=\"imp-mvp-plugins\"").count(), 1);
+    assert_eq!(extract_inline_mvp_plugins(&pre_body), Some("{\"enabled\":[]}"));
+
+    let plain_host = StaticUiHost::builder(StaticUiConfig::default())
+        .embedded_asset("index.html", custom_html)
+        .build()
+        .expect("build plain host");
+    let plain_srv = spawn_router(plain_host.router()).await;
+    assert_eq!(
+        client.get(format!("http://{}/", plain_srv.addr)).send().await.unwrap().text().await.unwrap(),
+        custom_html
+    );
+
+    // 5. `IMP_UI_ASSETS_ROOT` overlay updates inline `#imp-mvp-plugins` to match overlaid
+    //    `/api/mvp/plugins` and rotates `GET /` ETag while keeping `/shell.html` clean.
+    #[cfg(unix)]
+    {
+        let ov_tmp = tempfile::tempdir().unwrap();
+        let ov_link = ov_tmp.path().join("ui-assets");
+        let rel1 = ov_tmp.path().join("rel1");
+        std::fs::create_dir_all(rel1.join("ui/dist")).unwrap();
+        std::fs::write(rel1.join("ui/dist/theme.css"), ":root { --imp-inline-ov: 1; }\n").unwrap();
+        let ov_shell =
+            impromptu_ui::static_host::build_static_shell_html(&hash, &ver, true, "");
+        let ov_host = seed_ui_css_assets(
+            StaticUiHost::builder(StaticUiConfig {
+                ui_version: ver,
+                asset_manifest_hash: hash.clone(),
+                ui_assets_root: Some(ov_link.clone()),
+                ..StaticUiConfig::default()
+            })
+            .embedded_asset("index.html", Bytes::from(ov_shell.clone()))
+            .embedded_asset("shell.html", Bytes::from(ov_shell)),
+            &hash,
+        )
+        .build()
+        .expect("build overlay host");
+        let ov_srv = spawn_router(ov_host.router()).await;
+        let ov_origin = format!("http://{}", ov_srv.addr);
+        let before_etag = client
+            .get(format!("{ov_origin}/"))
+            .send()
+            .await
+            .unwrap()
+            .headers()["etag"]
+            .to_str()
+            .unwrap()
+            .to_string();
+        std::os::unix::fs::symlink(&rel1, &ov_link).unwrap();
+        let ov_api: Value = client
+            .get(format!("{ov_origin}/api/mvp/plugins"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ov_resp = client
+            .get(format!("{ov_origin}/"))
+            .header("if-none-match", &before_etag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ov_resp.status(), StatusCode::OK);
+        let ov_body = ov_resp.text().await.unwrap();
+        let ov_inline: Value =
+            serde_json::from_str(extract_inline_mvp_plugins(&ov_body).expect("overlay inline"))
+                .expect("parse overlay inline");
+        assert_eq!(ov_inline, ov_api);
+        assert_ne!(ov_inline["asset_manifest_hash"], hash);
+        let ov_shell_body = client
+            .get(format!("{ov_origin}/shell.html"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!ov_shell_body.contains("imp-mvp-plugins"));
     }
 }

@@ -621,21 +621,38 @@ application_name = "imp-cfg-test"
     assert!(!cfg.redacted_url().contains("s3cr3t"));
 
     // 2. Explicit `params.scope` and `params.poll_ms` win over URI, env, and `[store.postgres]`,
-    //    while explicit URI query keys win over `[store.postgres]` defaults.
+    //    while explicit URI query keys win over `[store.postgres]` defaults. Non-loopback
+    //    `sslmode=disable` is rejected fail-closed unless `IMP_POSTGRES_ALLOW_INSECURE_TLS=1`.
     let env_opts = PostgresStoreOptions::from_env_map(&BTreeMap::from([
         ("IMP_POSTGRES_SCOPE".into(), "env-tenant".into()),
         ("IMP_POSTGRES_SCHEMA".into(), "env_schema".into()),
     ]))
     .with_config_path(Some(cfg_path.clone()));
-    let overridden = env_opts
+    let insecure_params = StoreOpenParams {
+        target: "postgres://app@db.internal:5433/appdb?scope=uri-tenant&sslmode=disable&statement_cache_capacity=32&poll_ms=900".into(),
+        scope: Some("rpc-tenant".into()),
+        poll_ms: Some(75),
+        read_only: false,
+        config_path: None,
+    };
+    let tls_err = env_opts.resolve_open_params(&insecure_params).unwrap_err();
+    assert!(tls_err.contains("allow_insecure_tls"), "got: {tls_err}");
+
+    let verify_ca_overridden = env_opts
         .resolve_open_params(&StoreOpenParams {
-            target: "postgres://app@db.internal:5433/appdb?scope=uri-tenant&sslmode=disable&statement_cache_capacity=32&poll_ms=900".into(),
-            scope: Some("rpc-tenant".into()),
-            poll_ms: Some(75),
-            read_only: false,
-            config_path: None,
+            target: "postgres://app@db.internal:5433/appdb?scope=uri-tenant&sslmode=verify-ca&statement_cache_capacity=32&poll_ms=900".into(),
+            ..insecure_params.clone()
         })
         .unwrap();
+    assert_eq!(verify_ca_overridden.ssl_mode, SslMode::VerifyCa);
+
+    let insecure_env_opts = PostgresStoreOptions::from_env_map(&BTreeMap::from([
+        ("IMP_POSTGRES_SCOPE".into(), "env-tenant".into()),
+        ("IMP_POSTGRES_SCHEMA".into(), "env_schema".into()),
+        ("IMP_POSTGRES_ALLOW_INSECURE_TLS".into(), "1".into()),
+    ]))
+    .with_config_path(Some(cfg_path.clone()));
+    let overridden = insecure_env_opts.resolve_open_params(&insecure_params).unwrap();
     assert_eq!(overridden.scope, "rpc-tenant");
     assert_eq!(
         overridden.catchup_poll_interval,
@@ -705,7 +722,7 @@ application_name = "imp-cfg-test"
         })
         .expect("resolve read_only [store.postgres]");
     assert_eq!(ro_cfg, cfg);
-    let ro_overridden = env_opts
+    let ro_overridden = insecure_env_opts
         .resolve_open_params(&StoreOpenParams {
             target: "postgres://app@db.internal:5433/appdb?scope=uri-tenant&sslmode=disable&statement_cache_capacity=32&poll_ms=900".into(),
             scope: Some("rpc-tenant".into()),
@@ -1365,4 +1382,387 @@ fn resolve_open_params_rehydrates_matching_redacted_default_target_only() {
             .unwrap();
         assert_ne!(foreign.password(), Some("real_pw_452"));
     }
+}
+
+#[test]
+fn remote_tls_policy_secret_refs_and_redaction_fail_closed() {
+    use impromptu_postgres_store::{
+        read_password_secret_file, PostgresBackend, ENV_POSTGRES_ALLOW_INSECURE_TLS,
+        ENV_POSTGRES_PASSWORD_FILE, ENV_POSTGRES_URL, ENV_POSTGRES_URL_FILE,
+    };
+    use impromptu_store::StoreOpenParams;
+
+    let secret = "supersecret_pg_7487";
+
+    // 1. Non-loopback TCP hosts default to verified TLS (verify-full).
+    for uri in [
+        format!("postgres://user:{secret}@10.0.0.5:5432/imp"),
+        format!("postgresql://user:{secret}@db.example.com:5432/imp"),
+        format!("postgres://user:{secret}@[2001:db8::1]:5432/imp"),
+    ] {
+        let cfg = PostgresConfig::parse(&uri).expect("parse remote pg");
+        assert!(!cfg.is_loopback(), "{uri}");
+        assert_eq!(cfg.ssl_mode, SslMode::VerifyFull, "{}", cfg.redacted_url());
+        cfg.validate_tls_policy().expect("verify-full passes policy");
+        assert!(!format!("{cfg:?}").contains(secret));
+        assert!(!cfg.redacted_url().contains(secret));
+        assert!(cfg.redacted_url().contains("<redacted>"));
+        assert!(!cfg
+            .redact_text(&format!("boom {secret} at {uri}"))
+            .contains(secret));
+    }
+
+    // 2. Non-loopback sslmode=disable and sslmode=prefer fail closed across validate,
+    //    resolve_open_params, and PostgresBackend::open, with zero password leakage.
+    for mode in ["disable", "prefer"] {
+        let uri = format!("postgres://user:{secret}@10.0.0.5:5432/imp?sslmode={mode}");
+        let cfg = PostgresConfig::parse(&uri).expect("parse");
+        let v_err = cfg.validate_tls_policy().unwrap_err();
+        assert!(v_err.contains("postgres://user:<redacted>@10.0.0.5:5432/imp"), "{v_err}");
+        assert!(!v_err.contains(secret), "{v_err}");
+
+        let r_err = PostgresStoreOptions::default()
+            .resolve_open_params(&StoreOpenParams { target: uri, ..Default::default() })
+            .unwrap_err();
+        assert!(r_err.contains("allow_insecure_tls") && !r_err.contains(secret), "{r_err}");
+
+        let o_err = PostgresBackend::open(cfg.clone()).err().expect("open must fail closed");
+        assert!(o_err.contains("<redacted>") && !o_err.contains(secret), "{o_err}");
+
+        // Explicit opt-in permits dev/test.
+        cfg.with_allow_insecure_tls(true)
+            .validate_tls_policy()
+            .expect("explicit opt-in passes");
+    }
+
+    // 3. Non-loopback direct_url cannot silently downgrade TLS either.
+    let direct_bad = PostgresConfig::parse(&format!(
+        "postgres://user:{secret}@db.example.com:5432/imp?sslmode=verify-full"
+    ))
+    .unwrap();
+    let mut with_bad_direct = direct_bad.clone();
+    with_bad_direct.listen_direct_url =
+        Some(format!("postgres://user:{secret}@10.0.0.9:5432/imp?sslmode=disable"));
+    let d_err = with_bad_direct.validate_tls_policy().unwrap_err();
+    assert!(d_err.contains("10.0.0.9") && !d_err.contains(secret), "{d_err}");
+    with_bad_direct
+        .with_allow_insecure_tls(true)
+        .validate_tls_policy()
+        .expect("opt-in propagates to direct_url");
+
+    // 4. Loopback TCP and Unix sockets remain backward-compatible.
+    for uri in [
+        "postgres://imp@127.0.0.1:5432/imp",
+        "postgres://imp@localhost:5432/imp",
+        "postgres://imp@[::1]:5432/imp",
+    ] {
+        let cfg = PostgresConfig::parse(uri).unwrap();
+        assert!(cfg.is_loopback(), "{uri}");
+        assert_eq!(cfg.ssl_mode, SslMode::Prefer, "{uri}");
+        cfg.validate_tls_policy().unwrap();
+        PostgresConfig::parse(&format!("{uri}?sslmode=disable"))
+            .unwrap()
+            .validate_tls_policy()
+            .unwrap();
+    }
+    for uri in [
+        "postgres:///imp?host=/tmp/pg.sock",
+        "postgres://imp@%2Ftmp%2Fpg.sock:55430/imp",
+    ] {
+        let cfg = PostgresConfig::parse(uri).unwrap();
+        assert!(cfg.is_unix_socket() && !cfg.is_loopback(), "{uri}");
+        assert_eq!(cfg.ssl_mode, SslMode::Disable, "{uri}");
+        cfg.validate_tls_policy().unwrap();
+    }
+
+    // 5. Malformed IMP_POSTGRES_ALLOW_INSECURE_TLS and conflicting URL + URL_FILE fail closed.
+    let tmp = tempfile::tempdir().unwrap();
+    let bad_bool = PostgresStoreOptions::from_env_map(&BTreeMap::from([(
+        ENV_POSTGRES_ALLOW_INSECURE_TLS.into(),
+        "maybe".into(),
+    )]));
+    assert!(bad_bool
+        .resolve_open_params(&StoreOpenParams {
+            target: "postgres://imp@127.0.0.1:5432/imp".into(),
+            ..Default::default()
+        })
+        .is_err());
+
+    let url_file = tmp.path().join("pg.url");
+    std::fs::write(
+        &url_file,
+        format!("postgres://user:{secret}@db.example.com:5432/imp?sslmode=verify-full\n"),
+    )
+    .unwrap();
+    let conflict_opts = PostgresStoreOptions::from_env_map(&BTreeMap::from([
+        (ENV_POSTGRES_URL.into(), "postgres://user@db.example.com/imp".into()),
+        (ENV_POSTGRES_URL_FILE.into(), url_file.to_string_lossy().into_owned()),
+    ]));
+    assert!(conflict_opts
+        .resolve_open_params(&StoreOpenParams { target: "default".into(), ..Default::default() })
+        .unwrap_err()
+        .contains("mutually exclusive"));
+
+    // 6. IMP_POSTGRES_URL_FILE and IMP_POSTGRES_PASSWORD_FILE load cleanly and never leak
+    //    password_file to a different host/db endpoint.
+    let uf_opts = PostgresStoreOptions::from_env_map(&BTreeMap::from([(
+        ENV_POSTGRES_URL_FILE.into(),
+        url_file.to_string_lossy().into_owned(),
+    )]));
+    let uf_cfg = uf_opts
+        .resolve_open_params(&StoreOpenParams { target: "default".into(), ..Default::default() })
+        .unwrap();
+    assert_eq!(uf_cfg.password(), Some(secret));
+    assert_eq!(uf_cfg.ssl_mode, SslMode::VerifyFull);
+
+    let pw_file = tmp.path().join("pg.pw");
+    std::fs::write(&pw_file, format!("{secret}\n")).unwrap();
+    let pf_opts = PostgresStoreOptions::from_env_map(&BTreeMap::from([
+        (ENV_POSTGRES_URL.into(), "postgres://user@db.example.com:5432/imp".into()),
+        (ENV_POSTGRES_PASSWORD_FILE.into(), pw_file.to_string_lossy().into_owned()),
+    ]));
+    let same = pf_opts
+        .resolve_open_params(&StoreOpenParams {
+            target: "postgres://user@db.example.com:5432/imp".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(same.password(), Some(secret));
+    let foreign = pf_opts
+        .resolve_open_params(&StoreOpenParams {
+            target: "postgres://user@other.example.com:5432/imp".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(foreign.password(), None, "password_file must not leak to foreign host");
+
+    // P1-1(1): password_file must also not leak when the default target comes from
+    // IMP_POSTGRES_URL_FILE, shared_target_file, or [store.postgres].target.
+    let pwless_url_file = tmp.path().join("pg_pwless.url");
+    std::fs::write(&pwless_url_file, "postgres://user@db.example.com:5432/imp\n").unwrap();
+    let uf_pf_opts = PostgresStoreOptions::from_env_map(&BTreeMap::from([
+        (ENV_POSTGRES_URL_FILE.into(), pwless_url_file.to_string_lossy().into_owned()),
+        (ENV_POSTGRES_PASSWORD_FILE.into(), pw_file.to_string_lossy().into_owned()),
+    ]));
+    assert_eq!(
+        uf_pf_opts
+            .resolve_open_params(&StoreOpenParams {
+                target: "postgres://user@db.example.com:5432/imp".into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .password(),
+        Some(secret)
+    );
+    assert_eq!(
+        uf_pf_opts
+            .resolve_open_params(&StoreOpenParams {
+                target: "postgres://user@other.example.com:5432/imp".into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .password(),
+        None,
+        "password_file must not leak when default target comes from IMP_POSTGRES_URL_FILE"
+    );
+    let shared_pf_opts = PostgresStoreOptions {
+        shared_target_file: Some(pwless_url_file.clone()),
+        password_file: Some(pw_file.clone()),
+        ..Default::default()
+    };
+    assert_eq!(
+        shared_pf_opts
+            .resolve_open_params(&StoreOpenParams {
+                target: "postgres://user@other.example.com:5432/imp".into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .password(),
+        None,
+        "password_file must not leak when default target comes from shared_target_file"
+    );
+    let cfg_target_only = tmp.path().join("target_only.toml");
+    std::fs::write(
+        &cfg_target_only,
+        "[store.postgres]\ntarget = \"postgres://user@db.example.com:5432/imp\"\n",
+    )
+    .unwrap();
+    let cfg_pf_opts = PostgresStoreOptions::from_env_map(&BTreeMap::from([(
+        ENV_POSTGRES_PASSWORD_FILE.into(),
+        pw_file.to_string_lossy().into_owned(),
+    )]))
+    .with_config_path(Some(cfg_target_only));
+    assert_eq!(
+        cfg_pf_opts
+            .resolve_open_params(&StoreOpenParams {
+                target: "postgres://user@other.example.com:5432/imp".into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .password(),
+        None,
+        "password_file must not leak when default target comes from [store.postgres].target"
+    );
+
+    // P1-1(2): [store.postgres].{password_file, password_env} must not leak when
+    // target = "default" resolves from an env override pointing at a different host.
+    let other_url_file = tmp.path().join("pg_other.url");
+    std::fs::write(&other_url_file, "postgres://user@other.example.com:5432/imp\n").unwrap();
+    let cfg_prod_pf = tmp.path().join("prod_pf.toml");
+    std::fs::write(
+        &cfg_prod_pf,
+        format!(
+            "[store.postgres]\ntarget = \"postgres://user@prod.example.com:5432/imp\"\npassword_file = {:?}\n",
+            pw_file.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let cfg_prod_pe = tmp.path().join("prod_pe.toml");
+    std::fs::write(
+        &cfg_prod_pe,
+        "[store.postgres]\ntarget = \"postgres://user@prod.example.com:5432/imp\"\npassword_env = \"PROD_PW\"\n",
+    )
+    .unwrap();
+    for cfg_p in [&cfg_prod_pf, &cfg_prod_pe] {
+        for (k, v) in [
+            (ENV_POSTGRES_URL, "postgres://user@other.example.com:5432/imp".to_string()),
+            (ENV_POSTGRES_URL_FILE, other_url_file.to_string_lossy().into_owned()),
+        ] {
+            let ov_opts = PostgresStoreOptions::from_env_map(&BTreeMap::from([
+                (k.into(), v),
+                ("PROD_PW".into(), secret.into()),
+            ]))
+            .with_config_path(Some(cfg_p.clone()));
+            let resolved = ov_opts
+                .resolve_open_params(&StoreOpenParams {
+                    target: "default".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(
+                resolved.password(),
+                None,
+                "[store.postgres] password must not leak to env-overridden default host ({k})"
+            );
+        }
+    }
+    let skip_opts = PostgresStoreOptions {
+        config_path: Some(cfg_prod_pf),
+        skip_config_password: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        skip_opts
+            .resolve_open_params(&StoreOpenParams { target: "default".into(), ..Default::default() })
+            .unwrap()
+            .password(),
+        None
+    );
+
+    // 7. [store.postgres] url_file, password_file, password_env, allow_insecure_tls, and
+    //    mutual-exclusion / invalid-secret-file guards.
+    let cfg_pw_env = tmp.path().join("pw_env.toml");
+    std::fs::write(
+        &cfg_pw_env,
+        r#"[store.postgres]
+target = "postgres://user@10.0.0.5:5432/imp"
+sslmode = "disable"
+allow_insecure_tls = true
+password_env = "MY_PG_SECRET"
+"#,
+    )
+    .unwrap();
+    let pe_opts = PostgresStoreOptions::from_env_map(&BTreeMap::from([(
+        "MY_PG_SECRET".into(),
+        secret.into(),
+    )]))
+    .with_config_path(Some(cfg_pw_env.clone()));
+    assert!(!format!("{pe_opts:?}").contains(secret));
+    let pe_cfg = pe_opts
+        .resolve_open_params(&StoreOpenParams { target: "default".into(), ..Default::default() })
+        .unwrap();
+    assert_eq!(pe_cfg.password(), Some(secret));
+    assert_eq!(pe_cfg.ssl_mode, SslMode::Disable);
+
+    let cfg_bad_var = tmp.path().join("bad_var.toml");
+    std::fs::write(
+        &cfg_bad_var,
+        format!(
+            "[store.postgres]\ntarget = \"postgres://user@db.example.com/imp\"\npassword_env = \"{secret}!\"\n"
+        ),
+    )
+    .unwrap();
+    let bv_err = PostgresStoreOptions::default()
+        .resolve_open_params(&StoreOpenParams {
+            target: "default".into(),
+            config_path: Some(cfg_bad_var.to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(!bv_err.contains(secret), "{bv_err}");
+
+    let cfg_both_pw = tmp.path().join("both_pw.toml");
+    std::fs::write(
+        &cfg_both_pw,
+        format!(
+            "[store.postgres]\ntarget = \"postgres://user@db.example.com/imp\"\npassword_file = {:?}\npassword_env = \"MY_PG_SECRET\"\n",
+            pw_file.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    assert!(PostgresStoreOptions::default()
+        .resolve_open_params(&StoreOpenParams {
+            target: "default".into(),
+            config_path: Some(cfg_both_pw.to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .is_err());
+
+    let cfg_both_url = tmp.path().join("both_url.toml");
+    std::fs::write(
+        &cfg_both_url,
+        format!(
+            "[store.postgres]\ntarget = \"postgres://user@db.example.com/imp\"\nurl_file = {:?}\n",
+            url_file.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    assert!(PostgresStoreOptions::default()
+        .resolve_open_params(&StoreOpenParams {
+            target: "default".into(),
+            config_path: Some(cfg_both_url.to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .is_err());
+
+    let empty_pw = tmp.path().join("empty.pw");
+    std::fs::write(&empty_pw, "\n").unwrap();
+    let nl_pw = tmp.path().join("nl.pw");
+    std::fs::write(&nl_pw, format!("{secret}\nsecond")).unwrap();
+    assert!(read_password_secret_file("pw", &tmp.path().join("missing.pw")).is_err());
+    assert!(read_password_secret_file("pw", tmp.path()).is_err());
+    assert!(read_password_secret_file("pw", &empty_pw).is_err());
+    let nl_err = read_password_secret_file("pw", &nl_pw).unwrap_err();
+    assert!(!nl_err.contains(secret), "{nl_err}");
+
+    // 8. Failed connect redacts embedded password in the returned error (hermetic closed port).
+    let closed_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let closed_cfg = PostgresConfig::parse(&format!(
+        "postgres://user:{secret}@127.0.0.1:{closed_port}/imp?sslmode=verify-full&connect_timeout=1"
+    ))
+    .unwrap();
+    let conn_err = PostgresBackend::open(closed_cfg).err().expect("closed port must fail");
+    assert!(!conn_err.contains(secret), "leaked secret: {conn_err}");
+    assert!(conn_err.contains("<redacted>"), "expected redacted target: {conn_err}");
+
+    let missing_ca_cfg = PostgresConfig::parse(&format!(
+        "postgres://user:{secret}@db.example.com:5432/imp?sslmode=verify-full&sslrootcert={}",
+        tmp.path().join("no-such-ca.pem").display()
+    ))
+    .unwrap();
+    let ca_err = PostgresBackend::open(missing_ca_cfg).err().expect("missing CA must fail");
+    assert!(!ca_err.contains(secret), "leaked secret: {ca_err}");
 }

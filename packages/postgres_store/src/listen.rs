@@ -132,7 +132,7 @@ pub(crate) struct ListenMuxKey {
     host: String,
     port: u16,
     user: Option<String>,
-    password: Option<String>,
+    password: Option<crate::config::SecretPassword>,
     dbname: Option<String>,
     options: Option<String>,
     ssl_mode: SslMode,

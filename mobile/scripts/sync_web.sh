@@ -304,7 +304,7 @@ try:
 
     csp = (
         f"default-src 'self'; script-src 'self' {' '.join(script_hashes)}; "
-        "style-src 'self'; img-src 'self' data: blob:; font-src 'self'; "
+        "style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; "
         "connect-src 'self'; worker-src 'self'; frame-src 'none'; "
         "object-src 'none'; base-uri 'none'; form-action 'self'"
     )

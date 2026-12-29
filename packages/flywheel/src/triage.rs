@@ -1465,6 +1465,10 @@ pub fn handle_triage_rpc_ext(
                             || b.source_name
                                 .eq_ignore_ascii_case(crate::shift_left::SHIFT_LEFT_SOURCE_NAME)
                             || b.source_name.starts_with("health:")
+                    } else if s.eq_ignore_ascii_case(crate::config::SOURCE_KIND_FEATURE_MAP) {
+                        b.source_name
+                            .eq_ignore_ascii_case(crate::config::SOURCE_KIND_FEATURE_MAP)
+                            || crate::feature_map::is_feature_map_binding(b)
                     } else {
                         b.source_name == s
                     }
@@ -1890,7 +1894,11 @@ pub fn handle_triage_rpc_ext(
                 });
             }
             let is_auto_resolved =
-                binding.metadata.get("health_resolved") == Some(&Value::Bool(true));
+                binding.metadata.get("health_resolved") == Some(&Value::Bool(true))
+                    || binding
+                        .metadata
+                        .get(crate::feature_map::META_FEATURE_MAP_RESOLVED)
+                        == Some(&Value::Bool(true));
             if binding.execution_phase == ExecutionPhase::Landed && !is_auto_resolved {
                 return Err(TriageRpcError::Conflict(format!(
                     "binding '{}' has already landed and cannot be reopened",
@@ -2002,8 +2010,11 @@ pub fn handle_triage_rpc_ext(
             binding.intake_error = None;
             binding.execution_phase = ExecutionPhase::AwaitingTriage;
             binding.last_reported_phase = None;
+            binding.landed_reported = false;
             if let Some(meta) = binding.metadata.as_object_mut() {
                 meta.remove("health_resolved");
+                meta.remove(crate::feature_map::META_FEATURE_MAP_RESOLVED);
+                meta.remove("auto_resolve_reason");
                 meta.remove("resolved_at_ms");
                 meta.remove("resolved_rev");
                 meta.remove("resolved_by_trigger");
@@ -2239,6 +2250,11 @@ fn classify_triage_kind(binding: &FlywheelBinding) -> (&'static str, &'static st
         SourceItemKind::Custom(raw) if raw.eq_ignore_ascii_case("shift_left_ratchet") => {
             ("shift_left", "Recurring defect")
         }
+        SourceItemKind::Custom(raw)
+            if raw.eq_ignore_ascii_case(crate::feature_map::FEATURE_MAP_ITEM_KIND) =>
+        {
+            ("feature_map", "Feature map")
+        }
         SourceItemKind::Custom(raw) if raw.eq_ignore_ascii_case("media") => ("media", "Media"),
         SourceItemKind::Feedback => {
             if src_lc.contains("media") {
@@ -2456,6 +2472,11 @@ pub(crate) fn serialize_triage_binding_with_labels(
         "created_at_ms": binding.created_at_ms,
         "updated_at_ms": binding.updated_at_ms,
     });
+    if crate::feature_map::is_feature_map_binding(binding) && binding.metadata.is_object() {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("feature_map".to_string(), binding.metadata.clone());
+        }
+    }
     if include_body {
         if let Some(obj) = out.as_object_mut() {
             obj.insert("body".to_string(), Value::String(binding.body.clone()));

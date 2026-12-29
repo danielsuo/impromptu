@@ -40,6 +40,9 @@ fn source_matches_filter(binding: &FlywheelBinding, source_lc: &str, filter_lc: 
         source_lc == "self"
             || source_lc == crate::shift_left::SHIFT_LEFT_SOURCE_NAME
             || is_health()
+    } else if filter_lc == crate::config::SOURCE_KIND_FEATURE_MAP {
+        source_lc == crate::config::SOURCE_KIND_FEATURE_MAP
+            || crate::feature_map::is_feature_map_binding(binding)
     } else {
         source_lc == filter_lc
     }
@@ -121,6 +124,10 @@ pub fn build_triage_list_payload(
                 "health"
             } else if src_lc == "shift_left" {
                 "shift_left"
+            } else if src_lc == crate::config::SOURCE_KIND_FEATURE_MAP
+                || crate::feature_map::is_feature_map_binding(binding)
+            {
+                crate::config::SOURCE_KIND_FEATURE_MAP
             } else {
                 "external"
             };

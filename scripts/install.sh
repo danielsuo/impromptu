@@ -1,8 +1,10 @@
 #!/bin/sh
 # Idempotent local & piped entrypoint forwarding to the single-source root `install.sh`.
 #
-# Supports all installer flags (--dry-run, --prefix, --head, --from-source, --with-service,
-# --with-tailscale, --port, --yes, --version, --install-dir, --skip-deps, --no-modify-path),
+# Supports all installer flags (--release, --head, --channel, --src-dir, --from-source,
+# --dry-run, --prefix, --with-service, --tailscale/--with-tailscale, --no-tailscale,
+# --tailscale-port/--https-port, --tailscale-authkey-file, --port/--ui-port,
+# --yes, --version, --install-dir, --skip-deps, --no-modify-path, --no-setup),
 # both locally (`./scripts/install.sh ...`) and piped:
 #   curl -fsSL https://suo.is/imp | sh -s -- ...
 #   curl -fsSL https://raw.githubusercontent.com/danielsuo/impromptu/main/scripts/install.sh | bash -s -- ...
@@ -31,7 +33,7 @@ entry_resolve_local() {
     */*)
       erl_dir="$(dirname "${IMP_ENTRY_INVOKED_AS}")"
       if [ -d "${erl_dir}" ]; then
-        erl_root="$(cd "${erl_dir}/.." 2>/dev/null && pwd || true)"
+        erl_root="$(if cd "${erl_dir}/.." 2>/dev/null; then pwd; fi)"
         if [ -n "${erl_root}" ] && [ -f "${erl_root}/install.sh" ]; then
           printf '%s\n' "${erl_root}/install.sh"
           return 0

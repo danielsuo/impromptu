@@ -1731,3 +1731,740 @@ async fn standalone_oop_fail_closed_inproc_host_parity_no_sibling_and_multi_user
         .is_empty());
     assert_eq!(load_usage_cursors(&mem_primary).unwrap().get(&cur_row.key), Some(&cur_row));
 }
+
+#[tokio::test]
+async fn inproc_remote_principal_bound_session_uses_pooled_store_host_and_enforces_boundaries() {
+    use impromptu_core::rpc::RpcError;
+    use impromptu_core::state::{
+        parse_and_validate_bridge_request, CommitError, CommitMeta, CommitOp, CommitResult, Handle,
+        PluginStoreHost, Precondition, PrimaryStoreConfigMeta, ResolvedTurnChoice,
+        StoreAccessKind, StoreBackend, StoreBackendExt, StoreRead, StoreReadResult,
+        StoreSubscription, StoreTarget, TableSchema, TableSpec, TurnRouteRequest,
+        BRIDGE_STORE_METHODS, REDACTED_URI_PASSWORD, STORE_SOCKET_BACKEND_ENV, STORE_SOCKET_ENV,
+    };
+    use impromptu_store::plugin_bridge::exec_store_bridge_rpc;
+    use impromptu_store::{MemoryBackend, Store};
+    use impromptu_telemetry::contract::{
+        QuotaProfilesParams, QuotaProfilesResult, EVENT_STEP_DONE, METHOD_TELEMETRY_QUOTA_PROFILES,
+    };
+    use impromptu_telemetry::{
+        run_plugin_io_with_env_and_host, UsageEventRecord, TELEMETRY_DB_FILENAME,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct PrincipalBoundBackend {
+        inner: Arc<MemoryBackend>,
+        bound_principal: String,
+        target_path: PathBuf,
+        commit_callers: Arc<Mutex<Vec<String>>>,
+        fail_commit_msg: Arc<Mutex<Option<String>>>,
+    }
+
+    impl StoreBackend for PrincipalBoundBackend {
+        fn ensure_table(&self, schema: &TableSchema) -> Result<(), String> {
+            self.inner.ensure_table(schema)
+        }
+        fn ensure_table_spec(&self, spec: &TableSpec) -> Result<(), String> {
+            self.inner.ensure_table_spec(spec)
+        }
+        fn commit(
+            &self,
+            preconditions: &[Precondition],
+            ops: &[CommitOp],
+        ) -> Result<CommitResult, CommitError> {
+            self.inner.commit(preconditions, ops)
+        }
+        fn commit_with_meta(
+            &self,
+            caller: &str,
+            preconditions: &[Precondition],
+            ops: &[CommitOp],
+            meta: &CommitMeta,
+        ) -> Result<CommitResult, CommitError> {
+            if let Some(msg) = self.fail_commit_msg.lock().unwrap().take() {
+                return Err(CommitError::Backend(msg));
+            }
+            if caller != self.bound_principal {
+                return Err(CommitError::PermissionDenied(format!(
+                    "permission denied: session bound to '{}' cannot commit as '{}'",
+                    self.bound_principal, caller
+                )));
+            }
+            self.commit_callers.lock().unwrap().push(caller.to_string());
+            self.inner.commit_with_meta(caller, preconditions, ops, meta)
+        }
+        fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
+            self.inner.read(req)
+        }
+        fn try_read_table_spec(
+            &self,
+            spec: &TableSpec,
+            req: StoreRead,
+        ) -> Result<Option<StoreReadResult>, String> {
+            self.inner.try_read_table_spec(spec, req)
+        }
+        fn subscribe(&self, handles: &[Handle]) -> StoreSubscription {
+            self.inner.subscribe(handles)
+        }
+        fn subscribe_all(&self) -> StoreSubscription {
+            self.inner.subscribe_all()
+        }
+        fn path(&self) -> Option<&Path> {
+            Some(&self.target_path)
+        }
+        fn is_distributed(&self) -> bool {
+            true
+        }
+        fn open_sibling(&self, _filename: &str) -> Result<Option<Arc<dyn StoreBackend>>, String> {
+            Ok(None)
+        }
+    }
+
+    type HostOpenLog = Arc<Mutex<Vec<(String, Option<PathBuf>)>>>;
+
+    struct RecordingStoreHost {
+        backend: Arc<dyn StoreBackend>,
+        opens: HostOpenLog,
+        fail_open_msg: Arc<Mutex<Option<String>>>,
+    }
+
+    impl PluginStoreHost for RecordingStoreHost {
+        fn in_memory_backend(&self) -> Arc<dyn StoreBackend> {
+            Arc::new(MemoryBackend::new())
+        }
+        fn open_from_config(
+            &self,
+            target: &StoreTarget,
+            cfg_path: Option<&Path>,
+        ) -> Result<Arc<dyn StoreBackend>, String> {
+            self.open_from_config_with_socket(target, cfg_path, None)
+        }
+        fn open_from_config_with_socket(
+            &self,
+            target: &StoreTarget,
+            _cfg_path: Option<&Path>,
+            store_socket: Option<&Path>,
+        ) -> Result<Arc<dyn StoreBackend>, String> {
+            let label = match target {
+                StoreTarget::Uri(u) => u.clone(),
+                StoreTarget::Sqlite(p) => p.to_string_lossy().into_owned(),
+                StoreTarget::Memory => "memory".into(),
+            };
+            self.opens.lock().unwrap().push((label, store_socket.map(Path::to_path_buf)));
+            if let Some(msg) = self.fail_open_msg.lock().unwrap().take() {
+                return Err(msg);
+            }
+            Ok(Arc::clone(&self.backend))
+        }
+        fn load_primary_store_config(
+            &self,
+            _cfg_path: Option<&Path>,
+            _override_target: Option<&StoreTarget>,
+        ) -> Result<PrimaryStoreConfigMeta, String> {
+            Ok(PrimaryStoreConfigMeta::default())
+        }
+        fn has_scoped_router(&self, _ctx: &impromptu_core::Context) -> bool {
+            false
+        }
+        fn resolve_turn_store(
+            &self,
+            _requested: Option<&str>,
+            _input: Option<&impromptu_core::Input>,
+            _access: StoreAccessKind,
+            _opts: &TurnRouteRequest<'_>,
+        ) -> Result<ResolvedTurnChoice, String> {
+            Err("unsupported in test RecordingStoreHost".into())
+        }
+    }
+
+    let sample_event = |dedup: &str, ts_ms: i64| UsageEvent {
+        event_id: format!("ev-{dedup}"),
+        dedup_key: Some(dedup.into()),
+        ts_ms,
+        provenance: ObservationProvenance {
+            source_kind: SourceKind::LiveTurn,
+            source_id: "live".into(),
+            precedence: 3,
+            host: "ws-remote".into(),
+            agent_id: "worker-x".into(),
+            session_id: Some("sess-remote".into()),
+            turn_seq: Some(1),
+            attempt_seq: 0,
+            ..Default::default()
+        },
+        target: ModelTargetRef {
+            provider: "openai".into(),
+            endpoint: "openai-main".into(),
+            bucket_key: "openai:api:gpt-5".into(),
+            model: "gpt-5".into(),
+            context_tier: ContextTier::Standard,
+            ..Default::default()
+        },
+        tokens: Some(TokenUsage::from_openai(Some(100), Some(25), Some(10), Some(0))),
+        cost: None,
+        outcome: CallOutcome {
+            http_attempts: 1,
+            completed_turns: 1,
+            ..Default::default()
+        },
+    };
+
+    // 1. Principal-bound in-proc remote session over shared socket:
+    //    `store_host = Some(...)`, `bridge = Some(...)`, `store_target = postgres://...`,
+    //    `IMP_STORE_SOCKET` + `IMP_STORE_SOCKET_BACKEND=postgres`, `principal = agent:worker-x`.
+    //    Bridge rejects `agent:telemetry` (simulating principal-bound `pg.sock`), while
+    //    `store_host` opens once with `Some(sock)` and commits as `agent:worker-x` with 0 bridge
+    //    commits across `ingest_usage`, live `step.done`, and `ingest_quota`.
+    let remote_state_dir = tempfile::tempdir().unwrap();
+    let remote_uri = "postgres://db.example:5432/impromptu";
+    let fake_sock = PathBuf::from("/tmp/fake-telemetry-pg.sock");
+    let mem = Arc::new(MemoryBackend::new());
+    let host_callers = Arc::new(Mutex::new(Vec::<String>::new()));
+    let fail_commit_msg = Arc::new(Mutex::new(None::<String>));
+    let bound_backend: Arc<dyn StoreBackend> = Arc::new(PrincipalBoundBackend {
+        inner: Arc::clone(&mem),
+        bound_principal: "agent:worker-x".into(),
+        target_path: PathBuf::from(remote_uri),
+        commit_callers: Arc::clone(&host_callers),
+        fail_commit_msg: Arc::clone(&fail_commit_msg),
+    });
+    let host_opens = Arc::new(Mutex::new(Vec::<(String, Option<PathBuf>)>::new()));
+    let fail_open_msg = Arc::new(Mutex::new(None::<String>));
+    let store_host = Arc::new(RecordingStoreHost {
+        backend: Arc::clone(&bound_backend),
+        opens: Arc::clone(&host_opens),
+        fail_open_msg: Arc::clone(&fail_open_msg),
+    });
+    let bridge_commits = Arc::new(AtomicUsize::new(0));
+    let bridge_store = Store::from_backend_unhooked(Arc::clone(&bound_backend));
+
+    let mut env = BTreeMap::new();
+    env.insert(STORE_SOCKET_ENV.into(), fake_sock.to_string_lossy().into_owned());
+    env.insert(STORE_SOCKET_BACKEND_ENV.into(), "postgres".into());
+
+    let (h2p_c, h2p_s) = tokio::io::duplex(65_536);
+    let (p2h_c, p2h_s) = tokio::io::duplex(65_536);
+    let inproc_task = tokio::spawn({
+        let sh = Arc::clone(&store_host);
+        async move {
+            run_plugin_io_with_env_and_host(BufReader::new(h2p_s), p2h_s, None, env, sh).await
+        }
+    });
+
+    let mut reg = RpcRegistry::new();
+    reg.register_notify(METHOD_EVENT_EMIT, |_: EmitMsg| async { Ok(()) }).unwrap();
+    reg.register_rpc(METHOD_STATE_GET, |_params: Value| async { Ok(json!({ "value": null })) })
+        .unwrap();
+    for method in BRIDGE_STORE_METHODS {
+        let st = bridge_store.clone();
+        let bc = Arc::clone(&bridge_commits);
+        reg.register_rpc(method, move |params: Value| {
+            let st = st.clone();
+            let bc = Arc::clone(&bc);
+            async move {
+                if method == BRIDGE_METHOD_STORE_COMMIT {
+                    bc.fetch_add(1, Ordering::AcqRel);
+                }
+                parse_and_validate_bridge_request(
+                    PLUGIN_NAME,
+                    method,
+                    params.clone(),
+                    |table, write, req_file| {
+                        if WRITE_TABLES.contains(&table) {
+                            if req_file != Some(TELEMETRY_DB_FILENAME) {
+                                return Err(format!(
+                                    "table '{table}' bound to telemetry.db, got {req_file:?}"
+                                ));
+                            }
+                            Ok(())
+                        } else if !write && READ_TABLES.contains(&table) && req_file.is_none() {
+                            Ok(())
+                        } else {
+                            Err(format!("table '{table}' (write={write}) denied"))
+                        }
+                    },
+                )?;
+                tokio::task::spawn_blocking(move || {
+                    exec_store_bridge_rpc(&st, PLUGIN_NAME, None, method, params)
+                })
+                .await
+                .unwrap()
+            }
+        })
+        .unwrap();
+    }
+    let peer = RpcPeer::spawn(BufReader::new(p2h_c), h2p_c, reg);
+
+    // 1a. Revoked `tables` capability MUST fail closed with `Forbidden` before opening via
+    //     `store_host` or touching the bridge.
+    let _: HelloReply = serde_json::from_value(
+        peer.call(
+            METHOD_PLUGIN_HELLO,
+            serde_json::to_value(HelloParams {
+                rpc_version: RPC_VERSION,
+                agent_id: "worker-x".into(),
+                runtime_id: 1,
+                granted: vec!["events.observe".into(), "events.emit".into()],
+                host: HostContext {
+                    state_dir: Some(remote_state_dir.path().to_path_buf()),
+                    store_target: Some(remote_uri.into()),
+                    principal: Some("agent:worker-x".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap(),
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let denied_err = peer
+        .call(
+            METHOD_TELEMETRY_INGEST_USAGE,
+            serde_json::to_value(IngestUsageParams {
+                events: vec![sample_event("remote-denied", 1_760_000_000_000)],
+            })
+            .unwrap(),
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .expect_err("revoked tables must fail closed on remote in-proc session");
+    assert_eq!(denied_err.error_code(), Some(RpcErrorCode::Forbidden), "{denied_err}");
+    assert!(host_opens.lock().unwrap().is_empty(), "revoked tables must not call store_host");
+    assert_eq!(bridge_commits.load(Ordering::Acquire), 0);
+
+    // 1b. Grant `tables` and verify `ingest_usage`, live `step.done` (with a drifted trusted
+    //     principal attempt), and `ingest_quota` all route through 1 cached `store_host` handle
+    //     with `Some(fake_sock)`, commit as `agent:worker-x`, and issue 0 bridge commits.
+    let _: HelloReply = serde_json::from_value(
+        peer.call(
+            METHOD_PLUGIN_HELLO,
+            serde_json::to_value(HelloParams {
+                rpc_version: RPC_VERSION,
+                agent_id: "worker-x".into(),
+                runtime_id: 2,
+                granted: HOST_CAPABILITIES.iter().map(|s| (*s).to_string()).collect(),
+                host: HostContext {
+                    state_dir: Some(remote_state_dir.path().to_path_buf()),
+                    store_target: Some(remote_uri.into()),
+                    principal: Some("agent:worker-x".into()),
+                    trace_id: Some("trace-remote-1".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap(),
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+    let ing_res: IngestUsageResult = serde_json::from_value(
+        peer.call(
+            METHOD_TELEMETRY_INGEST_USAGE,
+            serde_json::to_value(IngestUsageParams {
+                events: vec![sample_event("remote-1", now_ms)],
+            })
+            .unwrap(),
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .expect("in-proc remote ingest_usage must succeed as agent:worker-x"),
+    )
+    .unwrap();
+    assert_eq!(ing_res.inserted, 1);
+
+    let iq_res: IngestQuotaResult = serde_json::from_value(
+        peer.call(
+            METHOD_TELEMETRY_INGEST_QUOTA,
+            serde_json::to_value(IngestQuotaParams {
+                profiles: vec![QuotaProfile {
+                    bucket_key: "openai:api:gpt-5".into(),
+                    display_name: "GPT-5".into(),
+                    pool_kind: QuotaPoolKind::Model,
+                    sharing_scope: SharingScope::Isolated,
+                    stale_after_ms: 900_000,
+                    updated_ms: now_ms,
+                    ..Default::default()
+                }],
+                snapshots: vec![QuotaSnapshot {
+                    id: String::new(),
+                    bucket_key: "openai:api:gpt-5".into(),
+                    constraint_id: "5h".into(),
+                    ts_ms: now_ms,
+                    remaining_fraction: Some(0.8),
+                    ..Default::default()
+                }],
+            })
+            .unwrap(),
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .expect("in-proc remote ingest_quota must succeed as agent:worker-x"),
+    )
+    .unwrap();
+    assert_eq!(iq_res.profiles_upserted, 1);
+    assert_eq!(iq_res.snapshots_upserted, 1);
+
+    // Emit live `step.done` (with a foreign `trusted.principal` to verify bound `ctx.principal`
+    // still wins for the Store commit caller) and flush via `app.shutdown`.
+    peer.notify(
+        METHOD_EVENT_OBSERVE,
+        json!({
+            "kind": EVENT_STEP_DONE,
+            "turn": 1,
+            "payload": {
+                "step": 1,
+                "model": "gpt-5",
+                "provider": "openai",
+                "endpoint": "openai-main",
+                "tokens_in": 64,
+                "tokens_out": 16,
+                "ms": 42
+            },
+            "trusted": {
+                "principal": "agent:other-spoof"
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    // Notifications and requests dispatch concurrently on the plugin's RpcPeer, so wait briefly
+    // for the `event/observe` notification to enqueue its `UsageJob::Record` before flushing.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let _: EventHandleResult = serde_json::from_value(
+            peer.call(
+                METHOD_EVENT_HANDLE,
+                serde_json::to_value(EventParams {
+                    kind: EVENT_APP_SHUTDOWN.into(),
+                    turn: 1,
+                    payload: json!({}),
+                    state: None,
+                    state_meta: None,
+                })
+                .unwrap(),
+                Some(Duration::from_secs(5)),
+                None,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let count = mem
+            .try_table_query::<UsageEventRecord>(impromptu_core::state::TableQuery::default())
+            .unwrap()
+            .len();
+        if count >= 2 || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let opens_now = host_opens.lock().unwrap().clone();
+    assert_eq!(
+        opens_now,
+        vec![(remote_uri.to_string(), Some(fake_sock.clone()))],
+        "expected exactly 1 cached store_host open with shared postgres socket"
+    );
+    assert_eq!(
+        bridge_commits.load(Ordering::Acquire),
+        0,
+        "in-proc remote session must make 0 bridge commits"
+    );
+    let callers_now = host_callers.lock().unwrap().clone();
+    assert!(
+        callers_now.len() >= 3 && callers_now.iter().all(|c| c == "agent:worker-x"),
+        "all commits must use bound agent:worker-x caller, got {callers_now:?}"
+    );
+    let stored_events = mem
+        .try_table_query::<UsageEventRecord>(impromptu_core::state::TableQuery::default())
+        .unwrap();
+    assert_eq!(
+        stored_events.len(),
+        2,
+        "expected both ingest_usage and live step.done rows persisted"
+    );
+
+    // 1c. Commit error redacts URI passwords and evicts the cached store handle so the next call
+    //     re-opens cleanly.
+    *fail_commit_msg.lock().unwrap() =
+        Some("commit failed against postgres://alice:topS3cretPw@db.example:5432/imp".into());
+    let commit_err = peer
+        .call(
+            METHOD_TELEMETRY_INGEST_USAGE,
+            serde_json::to_value(IngestUsageParams {
+                events: vec![sample_event("remote-err", 1_760_000_010_000)],
+            })
+            .unwrap(),
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .expect_err("simulated commit error must propagate");
+    assert!(
+        !commit_err.message.contains("topS3cretPw")
+            && commit_err.message.contains(REDACTED_URI_PASSWORD),
+        "commit error must redact URI password: {commit_err}"
+    );
+    // Next call must re-open because `drop_store` evicted the failed cached handle.
+    let qp_res: QuotaProfilesResult = serde_json::from_value(
+        peer.call(
+            METHOD_TELEMETRY_QUOTA_PROFILES,
+            serde_json::to_value(QuotaProfilesParams::default()).unwrap(),
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(qp_res.profiles.len(), 1);
+    assert_eq!(
+        host_opens.lock().unwrap().len(),
+        2,
+        "transient commit failure must evict cached store handle and re-open on next call"
+    );
+
+    // 1d. Open error redacts URI passwords.
+    let cred_uri = "postgres://bob:openS3cretPw@db.example:5432/other";
+    *fail_open_msg.lock().unwrap() = Some(format!("dial {cred_uri} refused"));
+    let _: HelloReply = serde_json::from_value(
+        peer.call(
+            METHOD_PLUGIN_HELLO,
+            serde_json::to_value(HelloParams {
+                rpc_version: RPC_VERSION,
+                agent_id: "worker-x".into(),
+                runtime_id: 3,
+                granted: HOST_CAPABILITIES.iter().map(|s| (*s).to_string()).collect(),
+                host: HostContext {
+                    state_dir: Some(remote_state_dir.path().to_path_buf()),
+                    store_target: Some(cred_uri.into()),
+                    principal: Some("agent:worker-x".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap(),
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let open_err = peer
+        .call(
+            METHOD_TELEMETRY_INGEST_USAGE,
+            serde_json::to_value(IngestUsageParams {
+                events: vec![sample_event("remote-open-err", 1_760_000_020_000)],
+            })
+            .unwrap(),
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .expect_err("open failure must propagate");
+    assert!(
+        !open_err.message.contains("openS3cretPw")
+            && open_err.message.contains(REDACTED_URI_PASSWORD),
+        "open error must redact URI password: {open_err}"
+    );
+
+    peer.close();
+    inproc_task.await.unwrap().unwrap();
+
+    // 2. Socket backend mismatch (`IMP_STORE_SOCKET_BACKEND=sqlite` with `postgres://...` target):
+    //    must NOT pass the SQLite socket to `open_from_config_with_socket`.
+    let mismatch_opens = Arc::new(Mutex::new(Vec::<(String, Option<PathBuf>)>::new()));
+    let mismatch_host = Arc::new(RecordingStoreHost {
+        backend: Arc::clone(&bound_backend),
+        opens: Arc::clone(&mismatch_opens),
+        fail_open_msg: Arc::new(Mutex::new(None)),
+    });
+    let mut mismatch_env = BTreeMap::new();
+    mismatch_env.insert(STORE_SOCKET_ENV.into(), "/tmp/fake-sqlite.sock".into());
+    mismatch_env.insert(STORE_SOCKET_BACKEND_ENV.into(), "sqlite".into());
+    let (mh2p_c, mh2p_s) = tokio::io::duplex(65_536);
+    let (mp2h_c, mp2h_s) = tokio::io::duplex(65_536);
+    let mismatch_task = tokio::spawn({
+        let sh = Arc::clone(&mismatch_host);
+        async move {
+            run_plugin_io_with_env_and_host(BufReader::new(mh2p_s), mp2h_s, None, mismatch_env, sh)
+                .await
+        }
+    });
+    let mut mismatch_reg = RpcRegistry::new();
+    mismatch_reg.register_notify(METHOD_EVENT_EMIT, |_: EmitMsg| async { Ok(()) }).unwrap();
+    let mismatch_peer = RpcPeer::spawn(BufReader::new(mp2h_c), mh2p_c, mismatch_reg);
+    let _: HelloReply = serde_json::from_value(
+        mismatch_peer
+            .call(
+                METHOD_PLUGIN_HELLO,
+                serde_json::to_value(HelloParams {
+                    rpc_version: RPC_VERSION,
+                    agent_id: "worker-x".into(),
+                    runtime_id: 1,
+                    granted: HOST_CAPABILITIES.iter().map(|s| (*s).to_string()).collect(),
+                    host: HostContext {
+                        store_target: Some(remote_uri.into()),
+                        principal: Some("agent:worker-x".into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .unwrap(),
+                Some(Duration::from_secs(5)),
+                None,
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let _: IngestUsageResult = serde_json::from_value(
+        mismatch_peer
+            .call(
+                METHOD_TELEMETRY_INGEST_USAGE,
+                serde_json::to_value(IngestUsageParams {
+                    events: vec![sample_event("remote-mismatch", 1_760_000_030_000)],
+                })
+                .unwrap(),
+                Some(Duration::from_secs(5)),
+                None,
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        *mismatch_opens.lock().unwrap(),
+        vec![(remote_uri.to_string(), None)],
+        "sqlite socket must never be passed to open_from_config_with_socket for postgres:// target"
+    );
+    mismatch_peer.close();
+    mismatch_task.await.unwrap().unwrap();
+
+    // 3. Standalone OOP (`store_host: None`) with remote `store_target` still routes through
+    //    `BridgeStoreBackend` as `agent:telemetry` (accepting only `agent:telemetry`).
+    let oop_callers = Arc::new(Mutex::new(Vec::<String>::new()));
+    let oop_backend: Arc<dyn StoreBackend> = Arc::new(PrincipalBoundBackend {
+        inner: Arc::new(MemoryBackend::new()),
+        bound_principal: "agent:telemetry".into(),
+        target_path: PathBuf::from(remote_uri),
+        commit_callers: Arc::clone(&oop_callers),
+        fail_commit_msg: Arc::new(Mutex::new(None)),
+    });
+    let oop_store = Store::from_backend_unhooked(oop_backend);
+    let oop_bridge_commits = Arc::new(AtomicUsize::new(0));
+    let oop_deny = Arc::new(AtomicBool::new(false));
+    let (oh2p_c, oh2p_s) = tokio::io::duplex(65_536);
+    let (op2h_c, op2h_s) = tokio::io::duplex(65_536);
+    let oop_task = tokio::spawn(async move {
+        impromptu_telemetry::run_plugin_io(BufReader::new(oh2p_s), op2h_s, None).await
+    });
+    let mut oop_reg = RpcRegistry::new();
+    oop_reg.register_notify(METHOD_EVENT_EMIT, |_: EmitMsg| async { Ok(()) }).unwrap();
+    for method in BRIDGE_STORE_METHODS {
+        let st = oop_store.clone();
+        let bc = Arc::clone(&oop_bridge_commits);
+        let deny = Arc::clone(&oop_deny);
+        oop_reg
+            .register_rpc(method, move |params: Value| {
+                let st = st.clone();
+                let bc = Arc::clone(&bc);
+                let deny = Arc::clone(&deny);
+                async move {
+                    if deny.load(Ordering::Acquire) {
+                        return Err(RpcError::new(
+                            RpcErrorCode::Forbidden,
+                            "plugin 'telemetry': capability 'tables' denied",
+                        ));
+                    }
+                    if method == BRIDGE_METHOD_STORE_COMMIT {
+                        bc.fetch_add(1, Ordering::AcqRel);
+                    }
+                    tokio::task::spawn_blocking(move || {
+                        exec_store_bridge_rpc(&st, PLUGIN_NAME, None, method, params)
+                    })
+                    .await
+                    .unwrap()
+                }
+            })
+            .unwrap();
+    }
+    let oop_peer = RpcPeer::spawn(BufReader::new(op2h_c), oh2p_c, oop_reg);
+    let _: HelloReply = serde_json::from_value(
+        oop_peer
+            .call(
+                METHOD_PLUGIN_HELLO,
+                serde_json::to_value(HelloParams {
+                    rpc_version: RPC_VERSION,
+                    agent_id: "worker-x".into(),
+                    runtime_id: 1,
+                    granted: HOST_CAPABILITIES.iter().map(|s| (*s).to_string()).collect(),
+                    host: HostContext {
+                        store_target: Some(remote_uri.into()),
+                        principal: Some("agent:worker-x".into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .unwrap(),
+                Some(Duration::from_secs(5)),
+                None,
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let oop_ing: IngestUsageResult = serde_json::from_value(
+        oop_peer
+            .call(
+                METHOD_TELEMETRY_INGEST_USAGE,
+                serde_json::to_value(IngestUsageParams {
+                    events: vec![sample_event("oop-remote-1", 1_760_000_040_000)],
+                })
+                .unwrap(),
+                Some(Duration::from_secs(5)),
+                None,
+            )
+            .await
+            .expect("standalone OOP remote ingest_usage must bridge as agent:telemetry"),
+    )
+    .unwrap();
+    assert_eq!(oop_ing.inserted, 1);
+    assert!(oop_bridge_commits.load(Ordering::Acquire) >= 1);
+    assert!(
+        oop_callers.lock().unwrap().iter().all(|c| c == "agent:telemetry"),
+        "standalone OOP remote commits must use agent:telemetry"
+    );
+    oop_deny.store(true, Ordering::Release);
+    let oop_denied = oop_peer
+        .call(
+            METHOD_TELEMETRY_INGEST_USAGE,
+            serde_json::to_value(IngestUsageParams {
+                events: vec![sample_event("oop-remote-denied", 1_760_000_050_000)],
+            })
+            .unwrap(),
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .expect_err("standalone OOP denied tables must return Forbidden");
+    assert_eq!(oop_denied.error_code(), Some(RpcErrorCode::Forbidden), "{oop_denied}");
+    oop_peer.close();
+    oop_task.await.unwrap().unwrap();
+}

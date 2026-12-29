@@ -56,8 +56,9 @@ mod wiring;
 pub use agent_cli::{
     resolve_agent_pool_config, run_agent_cli, run_agent_cli_with_runner,
     try_run_agent_cli_from_env, try_run_subsystem_cli_from_env, AgentArgs, AgentCliOpts,
-    AgentCommandRunner, AgentStoreEndpointConfig, AgentStorePool, AgentStorePoolConfig, BoundStore,
-    StoreEndpointConfig, StoresFileConfig, PRIMARY_STORE_ID,
+    AgentCommandRunner, AgentEventStream, AgentStoreEndpointConfig, AgentStorePool,
+    AgentStorePoolConfig, AgentStoreTarget, BoundStore, StoreEndpointConfig, StoresFileConfig,
+    PRIMARY_STORE_ID,
 };
 #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn")))]
 pub async fn try_run_subsystem_cli_from_env() -> Option<Result<(), String>> {
@@ -134,6 +135,7 @@ mod services_host {
     #[derive(Default)]
     pub struct DefaultServicesStoreHost {
         opener: Mutex<Option<Arc<RpcStoreOpener>>>,
+        cfg_path: Mutex<Option<PathBuf>>,
         primary: Mutex<Option<Store>>,
         stores: Mutex<Vec<(String, PathBuf, Store)>>,
     }
@@ -175,6 +177,7 @@ mod services_host {
                     .with_store_plugin_roots(store_plugin_roots.to_vec())
                     .with_optional_store_socket(store_socket),
             );
+            *lock_or_recover(&self.cfg_path) = cfg_path.map(Path::to_path_buf);
             *lock_or_recover(&self.opener) = Some(Arc::clone(&rpc));
             Ok(rpc)
         }
@@ -203,6 +206,26 @@ mod services_host {
                     } else {
                         store_op.open_read_only_sqlite(p)?
                     }
+                }
+                #[cfg(all(
+                    feature = "pkg-store-http",
+                    feature = "pkg-postgres-store",
+                    feature = "pkg-swarm"
+                ))]
+                StoreTarget::Uri(u) if crate::store_server::is_http_store_target(u) => {
+                    if !req.primary {
+                        return Err(format!(
+                            "secondary HTTP store '{}' ({}) cannot inherit ambient primary credentials; use 'imp agent --secondary-store' with '--secondary-token-env' or '--stores-config'",
+                            req.alias,
+                            impromptu_store::redact_store_url_secrets(u),
+                        ));
+                    }
+                    let cfg_p = lock_or_recover(&self.cfg_path).clone();
+                    crate::store_server::open_http_store_from_env_or_config(
+                        u,
+                        cfg_p.as_deref(),
+                        false,
+                    )?
                 }
                 _ => StoreOpener::open(
                     store_op.as_ref(),

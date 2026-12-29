@@ -3,13 +3,19 @@
 
 use crate::local_io::{resolve_path, try_load_config_section};
 use crate::schema::validate_pg_schema;
-use impromptu_core::state::{redact_uri_passwords_in_text, validate_sql_ident};
+use impromptu_core::pkg::runtime::is_loopback_host;
+use impromptu_core::state::{
+    redact_uri_passwords_in_text, validate_sql_ident, REDACTED_URI_PASSWORD,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use zeroize::Zeroizing;
 
 pub const DEFAULT_PG_PORT: u16 = 5432;
 pub const SUPABASE_TX_POOLER_PORT: u16 = 6543;
@@ -32,12 +38,151 @@ pub const MAX_POLL_MS: u64 = 3_600_000;
 pub const MAX_SCOPE_LEN: usize = 256;
 
 pub const ENV_POSTGRES_URL: &str = "IMP_POSTGRES_URL";
+pub const ENV_POSTGRES_URL_FILE: &str = "IMP_POSTGRES_URL_FILE";
+pub const ENV_POSTGRES_PASSWORD_FILE: &str = "IMP_POSTGRES_PASSWORD_FILE";
+pub const ENV_POSTGRES_ALLOW_INSECURE_TLS: &str = "IMP_POSTGRES_ALLOW_INSECURE_TLS";
 pub const ENV_POSTGRES_DATABASE: &str = "IMP_POSTGRES_DATABASE";
 pub const ENV_POSTGRES_TARGET: &str = "IMP_POSTGRES_TARGET";
 pub const ENV_POSTGRES_DIRECT_URL: &str = "IMP_POSTGRES_DIRECT_URL";
 pub const ENV_POSTGRES_SCOPE: &str = "IMP_POSTGRES_SCOPE";
 pub const ENV_POSTGRES_SCHEMA: &str = "IMP_POSTGRES_SCHEMA";
 pub const ENV_DATABASE_URL: &str = "DATABASE_URL";
+pub const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
+
+/// Zeroized-on-drop password wrapper whose `Debug` output is always redacted and which
+/// implements `Hash` so `PostgresConfig` and `ListenMuxKey` can key caches safely.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct SecretPassword(Zeroizing<String>);
+
+impl SecretPassword {
+    pub(crate) fn new(raw: impl Into<String>) -> Self {
+        Self(Zeroizing::new(raw.into()))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl Hash for SecretPassword {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.as_str().hash(state);
+    }
+}
+
+impl fmt::Debug for SecretPassword {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(REDACTED_URI_PASSWORD)
+    }
+}
+
+/// Validates that `raw` is a POSIX-style environment variable identifier (`[A-Za-z_][A-Za-z0-9_]*`)
+/// without echoing the rejected value (in case a caller mistakenly supplied a raw secret).
+pub fn validate_secret_env_var_name<'a>(field: &str, raw: &'a str) -> Result<&'a str, String> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.is_empty()
+        || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        || !bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        return Err(format!(
+            "{field} must be an environment variable name matching [A-Za-z_][A-Za-z0-9_]* (never a raw secret)"
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn expand_tilde_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if raw.starts_with("~/") {
+        resolve_path(&raw).unwrap_or_else(|| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn read_bounded_secret_raw(label: &str, path: &Path) -> Result<(PathBuf, Zeroizing<String>), String> {
+    let resolved = expand_tilde_path(path);
+    // Stat before opening so pointing a secret-file path at a FIFO cannot block `File::open`.
+    let pre_meta = std::fs::metadata(&resolved)
+        .map_err(|e| format!("failed to stat {label} '{}': {e}", resolved.display()))?;
+    if !pre_meta.is_file() {
+        return Err(format!(
+            "{label} '{}' must be a regular file",
+            resolved.display()
+        ));
+    }
+    let file = std::fs::File::open(&resolved)
+        .map_err(|e| format!("failed to open {label} '{}': {e}", resolved.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed to stat {label} '{}': {e}", resolved.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "{label} '{}' must be a regular file",
+            resolved.display()
+        ));
+    }
+    if meta.len() > MAX_SECRET_FILE_BYTES {
+        return Err(format!(
+            "{label} '{}' exceeds {MAX_SECRET_FILE_BYTES} bytes",
+            resolved.display()
+        ));
+    }
+    let mut buf = Zeroizing::new(Vec::new());
+    file.take(MAX_SECRET_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read {label} '{}': {e}", resolved.display()))?;
+    if buf.len() as u64 > MAX_SECRET_FILE_BYTES {
+        return Err(format!(
+            "{label} '{}' exceeds {MAX_SECRET_FILE_BYTES} bytes",
+            resolved.display()
+        ));
+    }
+    let text = std::str::from_utf8(&buf)
+        .map_err(|_| format!("{label} '{}' is not valid UTF-8", resolved.display()))?;
+    Ok((resolved, Zeroizing::new(text.to_string())))
+}
+
+/// Reads a bounded password secret file, stripping trailing `\r`/`\n` while preserving any
+/// intentional spaces, and rejecting empty files or embedded NUL/newline characters.
+pub fn read_password_secret_file(label: &str, path: &Path) -> Result<Zeroizing<String>, String> {
+    let (resolved, raw) = read_bounded_secret_raw(label, path)?;
+    let stripped = raw.trim_end_matches(['\r', '\n']);
+    if stripped.is_empty() {
+        return Err(format!("{label} '{}' is empty", resolved.display()));
+    }
+    if stripped.chars().any(|c| matches!(c, '\0' | '\r' | '\n')) {
+        return Err(format!(
+            "{label} '{}' must not contain NUL or embedded newline characters",
+            resolved.display()
+        ));
+    }
+    Ok(Zeroizing::new(stripped.to_string()))
+}
+
+/// Reads a bounded store URL secret file, trimming surrounding whitespace and rejecting empty
+/// files or embedded control characters.
+pub(crate) fn read_url_secret_file(label: &str, path: &Path) -> Result<Zeroizing<String>, String> {
+    let (resolved, raw) = read_bounded_secret_raw(label, path)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{label} '{}' is empty", resolved.display()));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(format!(
+            "{label} '{}' must not contain embedded control characters",
+            resolved.display()
+        ));
+    }
+    Ok(Zeroizing::new(trimmed.to_string()))
+}
+
+pub(crate) fn parse_bool_env(name: &str, raw: &str) -> Result<bool, String> {
+    parse_bool_param(name, raw)
+}
 
 /// PostgreSQL TLS negotiation mode (`sslmode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, JsonSchema)]
@@ -188,11 +333,15 @@ pub struct PostgresStoreSection {
     pub target: Option<String>,
     pub database: Option<String>,
     pub uri: Option<String>,
+    pub url_file: Option<String>,
+    pub password_file: Option<String>,
+    pub password_env: Option<String>,
     pub direct_url: Option<String>,
     pub scope: Option<String>,
     pub schema: Option<String>,
     pub sslmode: Option<String>,
     pub sslrootcert: Option<String>,
+    pub allow_insecure_tls: Option<bool>,
     pub channel_binding: Option<String>,
     pub statement_cache_capacity: Option<usize>,
     pub max_connections: Option<usize>,
@@ -205,10 +354,16 @@ pub struct PostgresStoreSection {
 
 impl fmt::Debug for PostgresStoreSection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let safe_pw_env = self.password_env.as_deref().map(|v| {
+            validate_secret_env_var_name("password_env", v).unwrap_or(REDACTED_URI_PASSWORD)
+        });
         f.debug_struct("PostgresStoreSection")
             .field("target", &self.target.as_ref().map(|_| "<redacted>"))
             .field("database", &self.database.as_ref().map(|_| "<redacted>"))
             .field("uri", &self.uri.as_ref().map(|_| "<redacted>"))
+            .field("url_file", &self.url_file)
+            .field("password_file", &self.password_file)
+            .field("password_env", &safe_pw_env)
             .field(
                 "direct_url",
                 &self.direct_url.as_ref().map(|_| "<redacted>"),
@@ -217,6 +372,7 @@ impl fmt::Debug for PostgresStoreSection {
             .field("schema", &self.schema)
             .field("sslmode", &self.sslmode)
             .field("sslrootcert", &self.sslrootcert)
+            .field("allow_insecure_tls", &self.allow_insecure_tls)
             .field("channel_binding", &self.channel_binding)
             .field("statement_cache_capacity", &self.statement_cache_capacity)
             .field("max_connections", &self.max_connections)
@@ -258,6 +414,9 @@ impl PostgresStoreSection {
             ("target", self.target.as_deref()),
             ("database", self.database.as_deref()),
             ("uri", self.uri.as_deref()),
+            ("url_file", self.url_file.as_deref()),
+            ("password_file", self.password_file.as_deref()),
+            ("password_env", self.password_env.as_deref()),
             ("direct_url", self.direct_url.as_deref()),
         ] {
             if let Some(raw) = val {
@@ -267,6 +426,21 @@ impl PostgresStoreSection {
                     ));
                 }
             }
+        }
+        if let Some(ref var) = self.password_env {
+            let _ = validate_secret_env_var_name("[store.postgres].password_env", var)?;
+        }
+        if self.url_file.is_some() && self.configured_target().is_some() {
+            return Err(
+                "ambiguous [store.postgres]: specify either url_file or uri/target/database, not both"
+                    .into(),
+            );
+        }
+        if self.password_file.is_some() && self.password_env.is_some() {
+            return Err(
+                "ambiguous [store.postgres]: specify either password_file or password_env, not both"
+                    .into(),
+            );
         }
         Ok(())
     }
@@ -281,6 +455,32 @@ impl PostgresStoreSection {
             .map(str::trim)
             .filter(|s| !s.is_empty())
     }
+
+    /// Returns `true` when either an inline target (`uri`/`target`/`database`) or `url_file` is set.
+    pub fn has_configured_target(&self) -> bool {
+        self.configured_target().is_some()
+            || self
+                .url_file
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    /// Resolves the configured inline target or reads `[store.postgres].url_file` into a zeroized
+    /// buffer.
+    pub fn resolve_configured_target(&self) -> Result<Option<Zeroizing<String>>, String> {
+        if let Some(raw) = self.configured_target() {
+            return Ok(Some(Zeroizing::new(raw.to_string())));
+        }
+        if let Some(file) = self
+            .url_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return read_url_secret_file("[store.postgres].url_file", Path::new(file)).map(Some);
+        }
+        Ok(None)
+    }
 }
 
 /// Validated, credential-redacting configuration for [`crate::PostgresBackend`].
@@ -289,12 +489,13 @@ pub struct PostgresConfig {
     pub host: String,
     pub port: u16,
     pub user: Option<String>,
-    pub(crate) password: Option<String>,
+    pub(crate) password: Option<SecretPassword>,
     pub dbname: Option<String>,
     pub options: Option<String>,
     pub application_name: String,
     pub ssl_mode: SslMode,
     pub ssl_root_cert: Option<PathBuf>,
+    pub allow_insecure_tls: bool,
     pub channel_binding: ChannelBindingMode,
     pub pooler_mode: PoolerMode,
     pub statement_cache_capacity: usize,
@@ -324,6 +525,7 @@ impl fmt::Debug for PostgresConfig {
             .field("application_name", &self.application_name)
             .field("ssl_mode", &self.ssl_mode)
             .field("ssl_root_cert", &self.ssl_root_cert)
+            .field("allow_insecure_tls", &self.allow_insecure_tls)
             .field("channel_binding", &self.channel_binding)
             .field("pooler_mode", &self.pooler_mode)
             .field("statement_cache_capacity", &self.statement_cache_capacity)
@@ -473,7 +675,10 @@ impl PostgresConfig {
             .user
             .or_else(|| p.params.remove("user"))
             .filter(|s| !s.is_empty());
-        let password = p.password.or_else(|| p.params.remove("password"));
+        let password = p
+            .password
+            .or_else(|| p.params.remove("password"))
+            .map(SecretPassword::new);
         let dbname = p
             .dbname
             .or_else(|| p.params.remove("dbname"))
@@ -498,6 +703,7 @@ impl PostgresConfig {
             None if pooler_mode.defaults_to_require_tls() || is_supabase_direct_host(&host) => {
                 SslMode::Require
             }
+            None if !is_loopback_host(&host) => SslMode::VerifyFull,
             None => SslMode::Prefer,
         };
         let ssl_root_cert = p
@@ -627,6 +833,7 @@ impl PostgresConfig {
             application_name,
             ssl_mode,
             ssl_root_cert,
+            allow_insecure_tls: false,
             channel_binding,
             pooler_mode,
             statement_cache_capacity,
@@ -646,23 +853,97 @@ impl PostgresConfig {
     }
 
     pub fn password(&self) -> Option<&str> {
-        self.password.as_deref()
+        self.password.as_ref().map(SecretPassword::as_str)
     }
 
     /// Returns `true` when this config (or its embedded `direct_url`) carries a non-empty password.
     pub fn has_embedded_password(&self) -> bool {
-        if self.password.as_deref().is_some_and(|p| !p.is_empty()) {
+        if self.password().is_some_and(|p| !p.is_empty()) {
             return true;
         }
         self.listen_direct_url
             .as_deref()
             .and_then(|u| Self::parse(u).ok())
-            .is_some_and(|d| d.password.as_deref().is_some_and(|p| !p.is_empty()))
+            .is_some_and(|d| d.password().is_some_and(|p| !p.is_empty()))
     }
 
     /// Returns `true` when `host` refers to a local Unix-domain socket directory (`/...`).
     pub fn is_unix_socket(&self) -> bool {
         self.host.starts_with('/')
+    }
+
+    /// Returns `true` when `host` is a TCP loopback host (`localhost`, `127.0.0.0/8`, or `::1`).
+    pub fn is_loopback(&self) -> bool {
+        !self.is_unix_socket() && is_loopback_host(&self.host)
+    }
+
+    /// Sets the connection password (e.g. loaded from a secret file or environment variable),
+    /// rejecting NUL or newline characters and storing it in a zeroized-on-drop buffer.
+    pub fn with_password(mut self, password: impl Into<String>) -> Result<Self, String> {
+        let pw = Zeroizing::new(password.into());
+        if pw.chars().any(|c| matches!(c, '\0' | '\r' | '\n')) {
+            return Err("postgres password must not contain NUL or newline characters".into());
+        }
+        self.password = Some(SecretPassword(pw));
+        Ok(self)
+    }
+
+    /// Explicitly opts into (or out of) permitting non-TLS / downgradeable `sslmode=disable|prefer`
+    /// connections to non-loopback TCP hosts (intended strictly for isolated dev/test).
+    pub fn with_allow_insecure_tls(mut self, allow: bool) -> Self {
+        self.allow_insecure_tls = allow;
+        self
+    }
+
+    /// Enforces fail-closed TLS policy: non-loopback TCP connections (including any configured
+    /// `direct_url` listener) must use `sslmode=require|verify-ca|verify-full` unless
+    /// `allow_insecure_tls` is explicitly enabled. Unix sockets and loopback TCP remain allowed.
+    pub fn validate_tls_policy(&self) -> Result<(), String> {
+        self.validate_single_tls_policy()?;
+        if self.listen_direct_url.is_some() {
+            let listen_cfg = self.effective_listen_config()?;
+            listen_cfg.validate_single_tls_policy()?;
+        }
+        Ok(())
+    }
+
+    fn validate_single_tls_policy(&self) -> Result<(), String> {
+        if !self.is_unix_socket()
+            && !self.is_loopback()
+            && !self.ssl_mode.requires_tls()
+            && !self.allow_insecure_tls
+        {
+            return Err(format!(
+                "postgres connection to non-loopback host '{}' (target '{}') requires verified TLS, got sslmode={}; use sslmode=verify-full (or require/verify-ca), or explicitly opt in for dev/test via [store.postgres].allow_insecure_tls = true, {ENV_POSTGRES_ALLOW_INSECURE_TLS}=1, or --allow-insecure-tls",
+                self.host,
+                self.redacted_url(),
+                self.ssl_mode.as_str(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Redacts embedded URI passwords plus any exact occurrence of this config's (or its
+    /// `direct_url`'s) non-empty password from `raw`.
+    pub fn redact_text(&self, raw: &str) -> String {
+        let mut out = redact_uri_passwords_in_text(raw);
+        if let Some(pw) = self.password().filter(|p| !p.is_empty()) {
+            if out.contains(pw) {
+                out = out.replace(pw, REDACTED_URI_PASSWORD);
+            }
+        }
+        if let Some(direct) = self
+            .listen_direct_url
+            .as_deref()
+            .and_then(|u| Self::parse(u).ok())
+        {
+            if let Some(pw) = direct.password().filter(|p| !p.is_empty()) {
+                if out.contains(pw) {
+                    out = out.replace(pw, REDACTED_URI_PASSWORD);
+                }
+            }
+        }
+        out
     }
 
     pub fn with_scope(mut self, scope: impl AsRef<str>) -> Result<Self, String> {
@@ -835,6 +1116,7 @@ impl PostgresConfig {
                 if !keys.contains("application_name") {
                     c.application_name = self.application_name.clone();
                 }
+                c.allow_insecure_tls = self.allow_insecure_tls;
                 c.pg_schema = self.pg_schema.clone();
                 c.scope = self.scope.clone();
                 c.notify_channel = self.notify_channel.clone();
@@ -876,7 +1158,7 @@ impl PostgresConfig {
 
     /// Human-safe URL representation with passwords replaced by `<redacted>`.
     pub fn redacted_url(&self) -> String {
-        let auth = match (self.user.as_deref(), self.password.as_deref()) {
+        let auth = match (self.user.as_deref(), self.password()) {
             (Some(u), Some(_)) => format!("{u}:<redacted>@"),
             (Some(u), None) => format!("{u}@"),
             (None, Some(_)) => ":<redacted>@".to_string(),

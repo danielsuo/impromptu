@@ -251,6 +251,7 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
     private var scriptOfflineGuardEnabled = false
     private var loadedFromCachedShell = false
     private var hasCompletedOnlineLoad = false
+    private var nativeIntakeState = NativeIntakeSlotState()
     private var isPaused = false
     private var watchdogTask: Task<Void, Never>?
     private var refreshTimerTask: Task<Void, Never>?
@@ -310,10 +311,16 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         config.defaultWebpagePreferences = pagePrefs
 
         let ucc = WKUserContentController()
+        let weakHandler = WeakScriptMessageHandlerWithReply(delegate: self)
         ucc.addScriptMessageHandler(
-            WeakScriptMessageHandlerWithReply(delegate: self),
+            weakHandler,
             contentWorld: .page,
             name: ImpromptuConstants.impHostHandlerName
+        )
+        ucc.addScriptMessageHandler(
+            weakHandler,
+            contentWorld: .page,
+            name: ImpromptuConstants.nativeIntakeHandlerName
         )
         config.userContentController = ucc
 
@@ -363,6 +370,38 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         hasCompletedOnlineLoad && !isOfflineBootActive && webView != nil
     }
 
+    var nativeIntakeToken: NativeIntakeSurfaceToken {
+        NativeIntakeSurfaceToken(
+            surface: .normalizedZoneB(pairingId),
+            generation: nativeIntakeState.generation
+        )
+    }
+
+    func nativeIntakeTarget() -> NativeIntakeTarget? {
+        guard nativeIntakeState.isReady,
+              !isBootCancelled,
+              !isOfflineBootActive,
+              let webView,
+              let currentURL = webView.url,
+              serverURL.allowsImpHost(for: currentURL) else {
+            return nil
+        }
+        let paired = serverURL
+        return NativeIntakeTarget(
+            token: nativeIntakeToken,
+            webView: webView,
+            isURLAllowed: { url in
+                guard let url else { return false }
+                return paired.allowsImpHost(for: url)
+            }
+        )
+    }
+
+    @discardableResult
+    func markNativeIntakeReady(forGeneration generation: UInt64) -> Bool {
+        nativeIntakeState.markReady(forGeneration: generation)
+    }
+
     func updateInstanceMetadata(instanceId: String, workspaceLabel: String, capabilities: [String]) {
         self.instanceId = instanceId
         self.workspaceLabel = workspaceLabel
@@ -410,6 +449,7 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         isOptimisticBootActive = false
         isBootCancelled = false
         hasCompletedOnlineLoad = false
+        nativeIntakeState.beginOnlineLoad()
         loadedFromCachedShell = false
         isPaused = false
         bootGeneration = nil
@@ -557,6 +597,7 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         if isOfflineBootActive {
             cancelWatchdog()
             isOfflineBootActive = false
+            nativeIntakeState.invalidate()
             webView?.stopLoading()
             setLoadingMask(visible: false)
         }
@@ -586,6 +627,7 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         isOfflineBootActive = true
         isBootCancelled = false
         hasCompletedOnlineLoad = false
+        nativeIntakeState.beginCachedShellBoot()
         loadedFromCachedShell = true
         isPaused = false
         bootGeneration = generation
@@ -675,6 +717,7 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         isOptimisticBootActive = false
         isOfflineBootActive = false
         hasCompletedOnlineLoad = false
+        nativeIntakeState.invalidate()
         completedOfflineOutcome = nil
         cancelPendingOfflineContinuation()
         if let wv = webView {
@@ -683,6 +726,7 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
             wv.uiDelegate = nil
             let ucc = wv.configuration.userContentController
             ucc.removeScriptMessageHandler(forName: ImpromptuConstants.impHostHandlerName, contentWorld: .page)
+            ucc.removeScriptMessageHandler(forName: ImpromptuConstants.nativeIntakeHandlerName, contentWorld: .page)
             ucc.removeAllUserScripts()
             wv.removeFromSuperview()
             webView = nil
@@ -691,6 +735,9 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
     }
 
     func updateInsets(_ insets: SafeInsets) {
+        if insets.keyboard == 0 {
+            resetKeyboardScrollOffsetIfUnzoomed()
+        }
         if insets != latestInsets {
             installBootstrapScript(
                 initialInsets: insets,
@@ -700,6 +747,10 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
             )
         }
         emitEvent(kind: "insets", payload: insets.toJSONValue())
+    }
+
+    func resetKeyboardScrollOffsetIfUnzoomed() {
+        webView?.resetKeyboardScrollOffsetIfUnzoomed()
     }
 
     func updateConstraints(_ constraints: HostConstraints) {
@@ -760,6 +811,12 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
             forMainFrameOnly: true
         )
         ucc.addUserScript(script)
+        let intakeScript = WKUserScript(
+            source: NativeIntakeScripts.makeBootstrapScript(for: serverURL),
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        )
+        ucc.addUserScript(intakeScript)
     }
 
     private func setLoadingMask(visible: Bool) {
@@ -810,6 +867,7 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         case let .revealReady(bufferedRoutes):
             cancelWatchdog()
             isOfflineBootActive = false
+            nativeIntakeState.markCachedShellRevealed()
             setLoadingMask(visible: false)
             emitEvent(kind: "disarmOfflineGuard", payload: nil)
             for route in bufferedRoutes {
@@ -829,6 +887,7 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         case let .fallbackAndClearShell(reason):
             cancelWatchdog()
             isOfflineBootActive = false
+            nativeIntakeState.invalidate()
             webView?.stopLoading()
             if !isOptimisticBootActive {
                 setLoadingMask(visible: false)
@@ -846,6 +905,26 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
         didReceive message: WKScriptMessage,
         replyHandler: @escaping (Any?, String?) -> Void
     ) {
+        if message.name == ImpromptuConstants.nativeIntakeHandlerName {
+            guard let intake = owner?.nativeIntakeController else {
+                replyHandler(nil, BridgeError.encodeReplyError(code: "unauthorized_frame", message: "Bridge unavailable."))
+                return
+            }
+            let frame = message.frameInfo.makeFrameContext(webViewURL: webView?.url)
+            let token = nativeIntakeToken
+            intake.handleMessage(
+                body: message.body,
+                frame: frame,
+                token: token,
+                pairedServer: serverURL,
+                onReady: { [weak self] in
+                    guard let self, !self.isOfflineBootActive, !self.isBootCancelled else { return }
+                    self.nativeIntakeState.markReady(forGeneration: token.generation)
+                },
+                replyHandler: replyHandler
+            )
+            return
+        }
         guard message.name == ImpromptuConstants.impHostHandlerName,
               let owner else {
             replyHandler(nil, BridgeError.encodeReplyError(code: "unauthorized_frame", message: "Bridge unavailable."))
@@ -967,9 +1046,10 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
             }
         } else if !loadedFromCachedShell, let url = webView.url, serverURL.allowsImpHost(for: url) {
             hasCompletedOnlineLoad = true
+            let intakeGen = nativeIntakeState.generation
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                await self.owner?.handleOnlineLoadFinished(for: self)
+                await self.owner?.handleOnlineLoadFinished(for: self, intakeGeneration: intakeGen)
             }
         }
     }
@@ -1013,6 +1093,7 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        nativeIntakeState.invalidate()
         let gen = bootGeneration
         Task { @MainActor [weak self] in
             guard let self, let owner = self.owner, self.webView === webView else { return }
@@ -1023,6 +1104,7 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
                     if self.loadedFromCachedShell {
                         await owner.reloadSlotOnline(self)
                     } else {
+                        self.nativeIntakeState.beginOnlineLoad()
                         webView.reload()
                     }
                 } else {
@@ -1080,6 +1162,7 @@ final class InstanceViewManager {
     let hostContainer: UIView
     let liveActivityManager: LiveActivityManager
     let backgroundEngine: BackgroundEngineController?
+    let nativeIntakeController: NativeIntakeController?
     weak var delegate: InstanceViewManagerDelegate?
 
     private var lru: LRUTracker<String>
@@ -1096,17 +1179,24 @@ final class InstanceViewManager {
         return slots[activePairingId]?.instanceId
     }
 
+    func activeNativeIntakeTarget() -> NativeIntakeTarget? {
+        guard let activePairingId, let slot = slots[activePairingId] else { return nil }
+        return slot.nativeIntakeTarget()
+    }
+
     init(
         coordinator: PairingCoordinator,
         hostContainer: UIView,
         liveActivityManager: LiveActivityManager? = nil,
         backgroundEngine: BackgroundEngineController? = nil,
+        nativeIntakeController: NativeIntakeController? = nil,
         lruCapacity: Int = ImpromptuConstants.maxInstanceViewLRUCapacity
     ) {
         self.coordinator = coordinator
         self.hostContainer = hostContainer
         self.liveActivityManager = liveActivityManager ?? .shared
         self.backgroundEngine = backgroundEngine
+        self.nativeIntakeController = nativeIntakeController
         self.lru = LRUTracker(capacity: lruCapacity)
     }
 
@@ -1350,6 +1440,7 @@ final class InstanceViewManager {
 
     func destroySlot(pairingId: String) {
         let key = pairingId.lowercased()
+        nativeIntakeController?.revokeSurface(.normalizedZoneB(key))
         lru.remove(key)
         let wasActive = activePairingId == key
         if wasActive {
@@ -1382,6 +1473,11 @@ final class InstanceViewManager {
     func updateInsets(_ insets: SafeInsets) {
         guard let id = activePairingId, let slot = slots[id] else { return }
         slot.updateInsets(insets)
+    }
+
+    func resetKeyboardScrollOffsetIfUnzoomed() {
+        guard let id = activePairingId, let slot = slots[id] else { return }
+        slot.resetKeyboardScrollOffsetIfUnzoomed()
     }
 
     func updateConstraints(_ constraints: HostConstraints) {
@@ -1517,7 +1613,11 @@ final class InstanceViewManager {
             }
         case .markNeedsRewarm, .clearOfflineShellOnly:
             delegate?.instanceViewManager(self, didUpdateRegistry: registry)
-        case .none, .startReadyWatchdog, .revealReady, .reloadCachedOnce:
+        case .revealReady:
+            if activePairingId == slot.pairingId {
+                nativeIntakeController?.scheduleFlush()
+            }
+        case .none, .startReadyWatchdog, .reloadCachedOnce:
             break
         }
     }
@@ -1536,7 +1636,7 @@ final class InstanceViewManager {
         )
     }
 
-    fileprivate func handleOnlineLoadFinished(for slot: InstanceWebViewSlot) async {
+    fileprivate func handleOnlineLoadFinished(for slot: InstanceWebViewSlot, intakeGeneration: UInt64) async {
         guard slots[slot.pairingId] === slot, !slot.isBootCancelled else { return }
         let buffered = await coordinator.markOnlineLoadSucceeded(pairingId: slot.pairingId)
         guard slots[slot.pairingId] === slot, !slot.isBootCancelled else { return }
@@ -1544,6 +1644,10 @@ final class InstanceViewManager {
         slot.updateConstraints(currentEnvironment().hostConstraints)
         for route in buffered {
             slot.emitEvent(kind: "deepLink", payload: route.toJSONValue())
+        }
+        if slot.markNativeIntakeReady(forGeneration: intakeGeneration),
+           activePairingId == slot.pairingId {
+            nativeIntakeController?.scheduleFlush()
         }
     }
 
@@ -1824,6 +1928,7 @@ final class InstanceViewManager {
             return existing
         }
         if let stale = slots.removeValue(forKey: key) {
+            nativeIntakeController?.revokeSurface(.normalizedZoneB(key))
             let previousInstanceId = stale.instanceId
             stale.teardown()
             if previousInstanceId != instance.instanceId {

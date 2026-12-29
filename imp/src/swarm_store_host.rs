@@ -869,6 +869,28 @@ impl SwarmStoreHost for DefaultSwarmStoreHost {
                 opener.open_read_only_sqlite(p)?
             }
         } else {
+            #[cfg(all(
+                feature = "pkg-store-http",
+                feature = "pkg-postgres-store",
+                feature = "pkg-services"
+            ))]
+            if let StoreTarget::Uri(u) = req.target {
+                if crate::store_server::is_http_store_target(u) {
+                    if !req.primary {
+                        return Err(format!(
+                            "secondary HTTP store '{}' ({}) cannot inherit ambient primary credentials; use 'imp agent --secondary-store' with '--secondary-token-env' or '--stores-config'",
+                            req.alias,
+                            impromptu_store::redact_store_url_secrets(u),
+                        ));
+                    }
+                    let st = crate::store_server::open_http_store_from_env_or_config(
+                        u,
+                        req.cfg_path,
+                        false,
+                    )?;
+                    return Ok(wrap_host_swarm_store(st));
+                }
+            }
             opener.open(&to_store_target(req.target))?
         };
         Ok(wrap_host_swarm_store(opened.with_caller(req.caller.clone())))

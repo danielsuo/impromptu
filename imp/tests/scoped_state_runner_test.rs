@@ -1115,7 +1115,7 @@ async fn remote_http_cli_and_agent_pool_scope_token_e2e() {
         };
         let resolved =
             resolve_agent_pool_config(&s_args.as_cli_opts(&scoped_cli.opts, None)).unwrap();
-        assert!(resolved.primary.client.scope_token.is_some());
+        assert!(resolved.primary.http_client().unwrap().scope_token.is_some());
         assert!(!format!("{resolved:?}").contains(&minted.token));
 
         // Also verify --stores-config scope_token_env.
@@ -1141,7 +1141,7 @@ async fn remote_http_cli_and_agent_pool_scope_token_e2e() {
         };
         let file_resolved =
             resolve_agent_pool_config(&f_args.as_cli_opts(&file_cli.opts, None)).unwrap();
-        assert!(file_resolved.primary.client.scope_token.is_some());
+        assert!(file_resolved.primary.http_client().unwrap().scope_token.is_some());
 
         // --scope-id also rejects an unscoped secondary store endpoint.
         let bad_sc_path = tmp.path().join("stores-bad-sec.toml");
@@ -1190,7 +1190,7 @@ async fn remote_http_cli_and_agent_pool_scope_token_e2e() {
         resolved
     };
 
-    let client_cfg = pool_cfg.primary.client.clone();
+    let client_cfg = pool_cfg.primary.http_client().unwrap().clone();
     let http_store = tokio::task::spawn_blocking(move || {
         let be = HttpStoreBackend::connect(client_cfg).expect("connect scoped http");
         let st = Store::from_backend_unhooked(Arc::new(be));

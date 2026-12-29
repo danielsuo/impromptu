@@ -98,8 +98,9 @@ const READY_EXPR = `Boolean(
   && document.querySelector('[data-widget="workbench.nav"] button[data-slot-id]')
 )`;
 
-const DEFAULT_SLOTS = ['chat', 'brief', 'tasks', 'agents', 'quota', 'settings'];
-const DEFAULT_MOBILE_SLOTS = DEFAULT_SLOTS.slice(0, 7);
+const DEFAULT_SLOTS = ['chat', 'brief', 'settings'];
+const FULL_SLOTS = ['chat', 'brief', 'tasks', 'agents', 'quota', 'settings'];
+const DEFAULT_MOBILE_SLOTS = FULL_SLOTS.slice(0, 7);
 
 describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }, () => {
   let baseUrl = '';
@@ -268,6 +269,8 @@ describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }
     assert.deepEqual(await getSlots(), DEFAULT_SLOTS);
     await assertBackInTopbarOnly('1440 boot');
     assert.equal(await ev<boolean>(`return Boolean(document.getElementById('imp-wb-nav-customize'));`), true, 'customize button present');
+    await ev(`for (const id of ['tasks', 'agents', 'quota']) window.__impWorkbench.nav.setPinned(id, true, { silent: true });`);
+    assert.deepEqual(await getSlots(), FULL_SLOTS);
 
     // Dragging #imp-wb-rail-toggle never starts a nav drag or reorders.
     const tg = await centerOf('#imp-wb-rail-toggle');
@@ -275,7 +278,7 @@ describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }
     await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: tg.x, y: tg.y + 90, button: 'left', buttons: 1 });
     assert.equal(await ev<string | null>(`return document.getElementById('imp-wb-nav').getAttribute('data-dragging');`), null);
     await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: tg.x, y: tg.y + 90, button: 'left', clickCount: 1 });
-    assert.deepEqual(await getSlots(), DEFAULT_SLOTS);
+    assert.deepEqual(await getSlots(), FULL_SLOTS);
 
     // Drag tasks upward past chat, verify compositor translate3d, then cancel with Escape.
     const chatPt = await centerOf('#imp-wb-nav button[data-slot-id="chat"]');
@@ -294,7 +297,7 @@ describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }
     await pressKey('Escape', 'Escape', 27);
     await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: chatPt.x, y: chatPt.y - 4, button: 'left', clickCount: 1 });
     await sleep(60);
-    assert.deepEqual(await getSlots(), DEFAULT_SLOTS, 'Escape cancels drag without reordering');
+    assert.deepEqual(await getSlots(), FULL_SLOTS, 'Escape cancels drag without reordering');
     assert.equal(await ev<string>(`return window.__impWorkbench.view.peek();`), 'chat', 'cancelled drag does not navigate');
 
     // Also verify pointercancel restores drag state & order cleanly.
@@ -307,7 +310,7 @@ describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }
     `);
     assert.deepEqual(afterCancel, { dragging: null, tf: '' }, 'pointercancel clears drag state');
     await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: chatPt.x, y: chatPt.y - 4, button: 'left', clickCount: 1 });
-    assert.deepEqual(await getSlots(), DEFAULT_SLOTS, 'pointercancel does not reorder');
+    assert.deepEqual(await getSlots(), FULL_SLOTS, 'pointercancel does not reorder');
 
     // Drag flywheel to slot 0 (above chat): commits, suppresses click navigation, shows Undo toast.
     await clearToasts();
@@ -451,8 +454,14 @@ describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }
   });
 
   it('3. mobile 443x862, 375x812 & 320x568: shared tier sync, More overflow + >= 44px + 0px overflow, long-press edit/drag, <= 20px OS edge & RTL', async () => {
-    // Default 6 views fit 443x862 & 375x812 with 0 overflow (Customize button), while 320x568 overflows settings.
+    // Default 3 views fit 443x862, 375x812 & 320x568 with 0 overflow; pin full 6-view layout for overflow matrix.
     await ev(`window.__impWorkbench.nav.reset({ silent: true });`);
+    for (const [w, h] of [[443, 862], [375, 812], [320, 568]] as const) {
+      await setVp(w, h, true);
+      assert.deepEqual(await getSlots(), DEFAULT_SLOTS, `default ${w}x${h} slots`);
+      assert.equal(await ev<string>(`return document.getElementById('imp-wb-nav-customize').dataset.overflow || '';`), 'false');
+    }
+    await ev(`for (const id of ['tasks', 'agents', 'quota']) window.__impWorkbench.nav.setPinned(id, true, { silent: true });`);
     for (const [w, h, expectVis, expectOv, expectOvCount] of [
       [443, 862, 6, 'false', '0'],
       [375, 812, 6, 'false', '0'],
@@ -482,8 +491,8 @@ describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }
       assert.equal(defAudit.overflowCount, expectOvCount, `default ${w}x${h} overflow count`);
     }
 
-    // Pin 3 extra views so 10 views are pinned (overflows diff/runtimes/settings on 443 & 375, and +quota/drafts on 320).
-    for (const id of ['drafts', 'diff', 'runtimes']) {
+    // Pin 4 extra views so 10 views are pinned (overflows diff/runtimes/settings on 443 & 375, and +flywheel/drafts on 320).
+    for (const id of ['flywheel', 'drafts', 'diff', 'runtimes']) {
       await ev(`window.__impWorkbench.nav.setPinned(${JSON.stringify(id)}, true, { silent: true });`);
     }
     await ev(`
@@ -523,7 +532,7 @@ describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }
       assert.ok(audit.navOv <= 0, `${w}x${h} nav overflow`);
       assert.ok(audit.minW >= 44 && audit.minH >= 44, `${w}x${h} min target ${audit.minW}x${audit.minH}`);
       assert.equal(audit.overflow, 'true');
-      assert.equal(audit.overflowCount, String(DEFAULT_SLOTS.length + 3 - expectVis));
+      assert.equal(audit.overflowCount, String(FULL_SLOTS.length + 4 - expectVis));
       assert.equal(audit.active, 'true', `${w}x${h} More active for overflowed diff`);
       assert.equal(audit.badgeText, '5', `${w}x${h} More badge shows overflowed unread`);
     }
@@ -551,6 +560,8 @@ describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }
     await clickSel('[data-part="nav-customize-overlay"] [data-action="nav-reset"]');
     await clickSel('[data-part="nav-customize-overlay"] [data-action="nav-done"]');
     await waitFor(`!document.querySelector('[data-part="nav-customize-overlay"][open]')`, 'Customize sheet closed');
+    assert.deepEqual(await getSlots(), DEFAULT_SLOTS, 'Customize sheet reset restores simplified default');
+    await ev(`for (const id of ['tasks', 'agents', 'quota']) window.__impWorkbench.nav.setPinned(id, true, { silent: true });`);
 
     // Touch long-press inside <= 20px OS edge must NOT enter edit mode.
     await setVp(443, 862, true);
@@ -582,9 +593,10 @@ describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }
     const holdState = await ev<{ hasStrip: boolean; outline: string; ta: string }>(`
       const nav = document.getElementById('imp-wb-nav');
       const btn = nav.querySelector('button[data-slot-id="agents"]');
+      const outlined = btn.closest('.imp-wb-slot-host[data-nav-page="true"]') || btn;
       return {
         hasStrip: Boolean(document.querySelector('[data-part="nav-edit-bar"]')),
-        outline: getComputedStyle(btn).outlineStyle,
+        outline: getComputedStyle(outlined).outlineStyle,
         ta: getComputedStyle(nav).touchAction,
       };
     `);
@@ -605,7 +617,7 @@ describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }
     assert.equal(await ev<string | null>(`return document.getElementById('imp-wb-nav').getAttribute('data-editing');`), null, 'release dismisses edit mode immediately');
     assert.equal(await ev<boolean>(`return Boolean(document.querySelector('[data-part="nav-edit-bar"]'));`), false);
     assert.deepEqual(await getSlots(), ['chat', 'brief', 'agents', 'tasks', 'quota', 'settings']);
-    await waitFor(`(() => { const b = document.querySelector('#imp-wb-nav button[data-slot-id="agents"]'); return Boolean(b && b.getAnimations().length === 0 && b.style.transform === ''); })()`, 'mobile drop spring settled');
+    await waitFor(`(() => { const b = document.querySelector('#imp-wb-nav button[data-slot-id="agents"]'); const h = b?.closest('.imp-wb-slot-host[data-nav-page="true"]') || b; return Boolean(h && h.getAnimations().length === 0 && h.style.transform === ''); })()`, 'mobile drop spring settled');
     assert.equal(await ev<string>(`return window.__impWorkbench.view.peek();`), 'tasks', 'drop suppresses click navigation');
     const noOverlap = await ev<boolean>(`
       const c = document.querySelector('#imp-wb-nav button[data-slot-id="chat"]').getBoundingClientRect();
@@ -959,6 +971,7 @@ describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }
     await clearToasts();
     await ev(`
       window.__impWorkbench.nav.reset({ silent: true });
+      for (const id of ['tasks', 'agents', 'quota']) window.__impWorkbench.nav.setPinned(id, true, { silent: true });
       window.__impWorkbench.nav.setPinned('drafts', false, { silent: true });
       window.__impWorkbench.nav.setPinned('views', false, { silent: true });
       window.__impWorkbench.navigateView('tasks', { tab: 'pipeline' });
@@ -1107,6 +1120,7 @@ describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }
     await clearToasts();
     await ev(`
       window.__impWorkbench.nav.reset({ silent: true });
+      for (const id of ['tasks', 'agents', 'quota']) window.__impWorkbench.nav.setPinned(id, true, { silent: true });
       window.__impWorkbench.nav.setPinned('drafts', true, { silent: true });
       window.__impWorkbench.nav.setPinned('diff', true, { silent: true });
       window.__impWorkbench.navigateView('tasks');
@@ -1173,6 +1187,7 @@ describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }
     await setVp(1440, 900, false);
     await ev(`
       window.__impWorkbench.nav.reset({ silent: true });
+      for (const id of ['tasks', 'agents', 'quota']) window.__impWorkbench.nav.setPinned(id, true, { silent: true });
       window.__impWorkbench.nav.setPinned('views', false, { silent: true });
       window.__impWorkbench.nav.setPinned('settings', false, { silent: true });
       window.__impWorkbench.navigateView('chat');
@@ -1347,6 +1362,7 @@ describe('desktop & mobile nav bar customization CDP (task-385)', { skip: SKIP }
     await clearToasts();
     await ev(`
       window.__impWorkbench.nav.reset({ silent: true });
+      for (const id of ['tasks', 'agents', 'quota']) window.__impWorkbench.nav.setPinned(id, true, { silent: true });
       window.__impWorkbench.nav.setPinned('views', false, { silent: true });
       window.__impWorkbench.nav.setPinned('settings', false, { silent: true });
       window.__impWorkbench.nav.setPinned('quota', false, { silent: true });

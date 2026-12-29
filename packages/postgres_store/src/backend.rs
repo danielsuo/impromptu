@@ -229,13 +229,22 @@ impl PostgresBackend {
     /// `config.auto_migrate` is `true` (default).
     pub fn open(config: PostgresConfig) -> Result<Self, String> {
         let driver = Self::open_default_driver(config.clone())?;
+        let redact_cfg = config.clone();
         Self::from_driver_with_mux(
             driver,
             config,
             current_or_new_listen_mux(),
             SchemaBootstrap::Migrate,
         )
-        .map_err(SchemaOpenError::into_message)
+        .map_err(|e| {
+            let msg = redact_cfg.redact_text(&e.into_message());
+            let redacted = redact_cfg.redacted_url();
+            if msg.contains(&redacted) {
+                msg
+            } else {
+                format!("{msg} (target '{redacted}')")
+            }
+        })
     }
 
     /// Opens a pooled PostgreSQL backend with strictly read-only schema verification (zero DDL,
@@ -243,7 +252,8 @@ impl PostgresBackend {
     /// `crate::migrate::open_postgres_read_only` to keep the inherent `StoreBackend` surface fixed.
     pub(crate) fn open_read_only(config: PostgresConfig) -> Result<Self, String> {
         let driver = Self::open_default_driver(config.clone())?;
-        Self::from_driver_read_only(driver, config)
+        let redact_cfg = config.clone();
+        Self::from_driver_read_only(driver, config).map_err(|e| redact_cfg.redact_text(&e))
     }
 
     pub(crate) fn from_driver_read_only(
@@ -269,6 +279,7 @@ impl PostgresBackend {
     pub(crate) fn open_default_driver(config: PostgresConfig) -> Result<Arc<dyn PgDriver>, String> {
         validate_pg_schema(&config.pg_schema)?;
         let _ = validate_scope(&config.scope)?;
+        config.validate_tls_policy()?;
         Err(format!(
             "cannot connect to '{}': impromptu_postgres_store was {}postgres-client' driver feature (build with Cargo default features, or point IMP_POSTGRES_STORE_BIN / [plugins.postgres_store].cmd at a Cargo-built impromptu-postgres-store binary)",
             config.redacted_url(),

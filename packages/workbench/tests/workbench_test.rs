@@ -126,6 +126,7 @@ fn manifest_schema_and_default_config_match_1_to_1() {
         "ui/dist/drafts.js",
         "ui/dist/index.js",
         "ui/dist/ios_shell_warm.js",
+        "ui/dist/native_intake.js",
         DEFAULT_LAYOUT_PATH,
     ] {
         let bytes = fs::read(pkg_root.join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"));

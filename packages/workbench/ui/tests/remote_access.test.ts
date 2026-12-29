@@ -39,11 +39,12 @@ if (typeof globalThis.HTMLElement === 'undefined') {
   (globalThis as Record<string, unknown>)['HTMLElement'] = class HTMLElement {};
 }
 
-const [{ createImpClient }, { signal }, { MISSING_VALUE, formatRelativeTime }, settings] = await Promise.all([
+const [{ createImpClient }, { signal }, { MISSING_VALUE, formatRelativeTime }, settings, directStore] = await Promise.all([
   import('@imp/core/host/client'),
   import('@imp/core/reactive'),
   import('@imp/core/format'),
   import('../settings.ts'),
+  import('../direct_store.ts'),
 ]);
 
 type Listener = (ev: Record<string, unknown>) => void;
@@ -226,20 +227,20 @@ class FakeDoc {
   readonly defaultView: {
     readonly innerWidth: number;
     readonly navigator: { readonly onLine: boolean };
-    readonly location: { hash: string };
+    readonly location: { hash: string; origin?: string };
     addEventListener(type: string, fn: Listener, opts?: { signal?: AbortSignal }): void;
     dispatchEvent(ev: Record<string, unknown>): void;
   };
   activeElement: FakeEl | null = null;
   private readonly winListeners = new Map<string, Set<Listener>>();
-  constructor(initialHash = '') {
+  constructor(initialHash = '', initialOrigin?: string) {
     this.body = new FakeEl('body', this);
     this.documentElement = new FakeEl('html', this);
     const self = this;
     this.defaultView = {
       innerWidth: 1280,
       navigator: { onLine: true },
-      location: { hash: initialHash },
+      location: { hash: initialHash, ...(initialOrigin !== undefined ? { origin: initialOrigin } : {}) },
       addEventListener(type: string, fn: Listener, opts?: { signal?: AbortSignal }) {
         if (opts?.signal?.aborted) return;
         const set = self.winListeners.get(type) ?? new Set();
@@ -638,6 +639,8 @@ describe('Settings Remote Access & Connect Phone QR pairing (task-433)', () => {
     byAction(dlg, 'pair-generate')!.click();
     await flush();
     assert.equal(byPart(dlg, 'pair-body')!.dataset['pairQrMode'], 'web');
+    assert.equal(byPart(dlg, 'pair-server-url')!.textContent, 'https://studio.tail1234.ts.net');
+    assert.equal(byPart(dlg, 'pair-server-row')!.hidden, false);
     assert.equal(byPart(dlg, 'pair-uri')!.textContent, 'https://studio.tail1234.ts.net/pair#code=K7M4P9Q2abcdefghijklmn');
     const qrPathWeb = findAll(byPart(dlg, 'pair-qr')!, (el) => el.tagName === 'PATH')[0]!.getAttribute('d');
     assert.ok((qrPathWeb ?? '').length > 100);
@@ -740,5 +743,427 @@ describe('Settings Remote Access & Connect Phone QR pairing (task-433)', () => {
     assert.equal(byAction(curRow, 'revoke-device')!.dataset['offlineCode'], 'E_OFFLINE_ONE_WAY');
 
     ac.abort();
+  });
+
+  it('3. task-7500: aligns pairing URI sanitizers 1:1 with mobile/src/pairing.ts and decodes SVG QR paths across short/medium/200+ URLs', () => {
+    const validWeb = [
+      {
+        uri: 'https://studio.tail1234.ts.net/pair#code=K7M4P9Q2abcdefghijklmn',
+        server: 'https://studio.tail1234.ts.net',
+      },
+      {
+        uri: 'https://studio.tail1234.ts.net/stores/default/pair#code=K7M4P9Q2abcdefghijklmn',
+        server: 'https://studio.tail1234.ts.net/stores/default',
+      },
+      {
+        uri: 'https://studio.tail1234.ts.net/imp/pair#store=%2Fstores%2Fdefault&code=K7M4P9Q2abcdefghijklmn&v=1&iid=inst_9f4c2a1e8b7d4051a3c6e2f01948b7d2',
+        server: 'https://studio.tail1234.ts.net/imp/stores/default',
+      },
+      {
+        uri: 'https://workstation-alpha-01.tailnet-example-9876.ts.net:8443/workspace/pair#v=1&store=%2Fstores%2Fdefault&code=K7M4P9Q2abcdefghijklmnopqrstuvwxyz0123456789ABCDEF_-&iid=inst_9f4c2a1e8b7d4051a3c6e2f01948b7d2',
+        server: 'https://workstation-alpha-01.tailnet-example-9876.ts.net:8443/workspace/stores/default',
+      },
+    ];
+    for (const { uri, server } of validWeb) {
+      assert.equal(settings.sanitizeWebPairUrl(uri), uri);
+      assert.equal(settings.extractPairingServerUrl(uri), server);
+      assert.equal(settings.extractPairingServerUrl(uri)!.includes('K7M4P9Q2'), false);
+    }
+    for (const bad of [
+      'https://studio.tail1234.ts.net/pair?#code=K7M4P9Q2abcdefghijklmn',
+      'https://studio.tail1234.ts.net/pair#code=K7M4P9Q2abcdefghijklmn&evil=1',
+      'https://studio.tail1234.ts.net/pair#code=K7M4P9Q2abcdefghijklmn&code=dup',
+      'https://studio.tail1234.ts.net/pair#code=K7M4P9Q2abcdefghijklmn#extra',
+      'https://studio.tail1234.ts.net/pair#v=2&code=K7M4P9Q2abcdefghijklmn',
+      'https://studio.tail1234.ts.net/pair#store=http%3A%2F%2Fevil.example&code=K7M4P9Q2abcdefghijklmn',
+      'https://studio.tail1234.ts.net/pair#store=javascript%3Aalert(1)&code=K7M4P9Q2abcdefghijklmn',
+      'https://studio.tail1234.ts.net/pair#store=%2Fetc%2Fpasswd&code=K7M4P9Q2abcdefghijklmn',
+      'https://studio.tail1234.ts.net\\pair#code=K7M4P9Q2abcdefghijklmn',
+    ]) {
+      assert.equal(settings.sanitizeWebPairUrl(bad), null, `must reject web pair URL: ${bad}`);
+    }
+
+    const validNative = [
+      {
+        uri: 'impromptu://pair?v=1&url=https%3A%2F%2Fbox.example.ts.net%2Fimp&code=K7M4P9Q2abcdefghijklmn&iid=inst_9f4c2a1e8b7d4051a3c6e2f01948b7d2',
+        server: 'https://box.example.ts.net/imp',
+      },
+      {
+        uri: 'impromptu://pair#v=1&store=https%3A%2F%2Fstore.tail1234.ts.net&code=K7M4P9Q2abcdefghijklmn&iid=inst_9f4c2a1e8b7d4051a3c6e2f01948b7d2',
+        server: 'https://store.tail1234.ts.net',
+      },
+      {
+        uri: 'impromptu://pair?v=1&url=https%3A%2F%2Fworkstation-alpha-01.tailnet-example-9876.ts.net%3A8443%2Fworkspace%2Fstores%2Fdefault&code=K7M4P9Q2abcdefghijklmnopqrstuvwxyz0123456789ABCDEF_-&iid=inst_9f4c2a1e8b7d4051a3c6e2f01948b7d2',
+        server: 'https://workstation-alpha-01.tailnet-example-9876.ts.net:8443/workspace/stores/default',
+      },
+    ];
+    for (const { uri, server } of validNative) {
+      assert.equal(settings.sanitizePairUri(uri), uri);
+      assert.equal(settings.extractPairingServerUrl(uri), server);
+    }
+    for (const bad of [
+      'impromptu://pair?v=1&url=https%3A%2F%2Fbox.ts.net&code=K7M4P9Q2abcdefghijklmn#frag',
+      'impromptu://pair#store=https%3A%2F%2Fbox.ts.net&url=https%3A%2F%2Fbox.ts.net&code=K7M4P9Q2abcdefghijklmn',
+      'impromptu://pair#store=https%3A%2F%2Fbox.ts.net&code=K7M4P9Q2abcdefghijklmn&v=2',
+      'impromptu://pair#store=https%3A%2F%2Fbox.ts.net?x=1&code=K7M4P9Q2abcdefghijklmn',
+      'impromptu://pair?v=2&url=https%3A%2F%2Fbox.ts.net&code=K7M4P9Q2abcdefghijklmn',
+      'impromptu://pair?v=1&v=1&url=https%3A%2F%2Fbox.ts.net&code=K7M4P9Q2abcdefghijklmn',
+      'impromptu://pair?v=1&url=javascript%3Aalert(1)&code=K7M4P9Q2abcdefghijklmn',
+      'impromptu://pair?v=1&url=https%3A%2F%2Fu%3Ap%40box.ts.net&code=K7M4P9Q2abcdefghijklmn',
+      'impromptu://pair?v=1&url=https%3A%2F%2Fbox.ts.net&code=K7M4P9Q2abcdefghijklmn&iid=',
+    ]) {
+      assert.equal(settings.sanitizePairUri(bad), null, `must reject native pair URI: ${bad}`);
+    }
+
+    // New discoverability search queries and section/hash aliases.
+    for (const q of ['connect mobile', 'state server', 'store url', 'ios', 'android', 'scan']) {
+      assert.equal(settings.matchesPairedDevicesFilter(q, false, '', []), true, `query "${q}" must match`);
+    }
+    for (const sec of ['connect-mobile', 'connect_mobile', 'pair', 'pair-device', 'qr']) {
+      assert.equal(settings.matchesPairedDevicesFilter('', false, sec, []), true, `section "${sec}" must match`);
+    }
+
+    // Independent SVG path rasterizer + 4-module quiet zone + finder + ISO/IEC 18004 BCH & RS-syndrome decoder.
+    const ecPerBlock = [10, 16, 26, 18, 24, 16, 18, 22, 22, 26, 30, 22, 22, 24, 24, 28];
+    const numBlocksTbl = [1, 1, 1, 2, 2, 4, 4, 4, 5, 5, 5, 8, 9, 9, 10, 10];
+    const totalCwTbl = [26, 44, 70, 100, 134, 172, 196, 242, 292, 346, 404, 466, 532, 581, 655, 733];
+    const exp = new Uint8Array(512);
+    const log = new Uint8Array(256);
+    for (let i = 0, x = 1; i < 255; i++) {
+      exp[i] = x;
+      exp[i + 255] = x;
+      log[x] = i;
+      x = (x << 1) ^ (x & 0x80 ? 0x11d : 0);
+    }
+    const gfMul = (a: number, b: number): number => (a === 0 || b === 0 ? 0 : exp[log[a]! + log[b]!]!);
+    const polyMod = (val: number, gen: number, deg: number): number => {
+      let r = val;
+      for (let b = 30; b >= deg; b--) if ((r >>> b) & 1) r ^= gen << (b - deg);
+      return r;
+    };
+    const decodeSvgQr = (d: string, dim: number, quiet = 4): string => {
+      const grid = new Uint8Array(dim * dim);
+      const re = /M(\d+) (\d+)h(\d+)v1h-(\d+)z/g;
+      let consumed = 0;
+      for (const m of d.matchAll(re)) {
+        assert.equal(m.index, consumed, 'unexpected SVG path token');
+        consumed += m[0].length;
+        const x = Number(m[1]);
+        const y = Number(m[2]);
+        const w = Number(m[3]);
+        assert.equal(w, Number(m[4]));
+        assert.ok(x >= quiet && y >= quiet && x + w <= dim - quiet && y < dim - quiet, 'quiet zone violated');
+        for (let k = 0; k < w; k++) grid[y * dim + x + k] = 1;
+      }
+      assert.equal(consumed, d.length, 'trailing SVG path tokens');
+      const n = dim - quiet * 2;
+      const v = (n - 17) / 4;
+      assert.ok(Number.isInteger(v) && v >= 1 && v <= 16);
+      const get = (x: number, y: number): number => grid[(y + quiet) * dim + (x + quiet)]!;
+      // Verify 3 finders + separators and mark function modules.
+      const isFunc = new Uint8Array(n * n);
+      const mark = (x: number, y: number): void => { if (x >= 0 && y >= 0 && x < n && y < n) isFunc[y * n + x] = 1; };
+      for (const [cx, cy] of [[3, 3], [n - 4, 3], [3, n - 4]] as const) {
+        for (let dy = -4; dy <= 4; dy++) {
+          for (let dx = -4; dx <= 4; dx++) {
+            const x = cx + dx;
+            const y = cy + dy;
+            if (x < 0 || y < 0 || x >= n || y >= n) continue;
+            const dist = Math.max(Math.abs(dx), Math.abs(dy));
+            assert.equal(get(x, y), dist !== 2 && dist !== 4 ? 1 : 0, `finder (${x},${y})`);
+            mark(x, y);
+          }
+        }
+      }
+      for (let i = 0; i < n; i++) { mark(i, 6); mark(6, i); }
+      if (v >= 2) {
+        const cnt = Math.floor(v / 7) + 2;
+        const step = Math.ceil((n - 13) / (2 * cnt - 2)) * 2;
+        const pos = [6];
+        for (let i = 0, p = n - 7; i < cnt - 1; i++, p -= step) pos.splice(1, 0, p);
+        for (let i = 0; i < pos.length; i++) {
+          for (let j = 0; j < pos.length; j++) {
+            if ((i === 0 && j === 0) || (i === 0 && j === pos.length - 1) || (i === pos.length - 1 && j === 0)) continue;
+            for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) mark(pos[i]! + dx, pos[j]! + dy);
+          }
+        }
+      }
+      for (let i = 0; i < 9; i++) { mark(8, i); mark(i, 8); }
+      for (let i = 0; i < 8; i++) { mark(n - 1 - i, 8); mark(8, n - 1 - i); }
+      assert.equal(get(8, 4 * v + 9), 1);
+      if (v >= 7) {
+        let vi1 = 0;
+        let vi2 = 0;
+        for (let i = 0; i < 18; i++) {
+          const a = n - 11 + (i % 3);
+          const b = Math.floor(i / 3);
+          vi1 |= get(a, b) << i;
+          vi2 |= get(b, a) << i;
+          mark(a, b);
+          mark(b, a);
+        }
+        assert.equal(vi1, vi2);
+        assert.equal(polyMod(vi1, 0x1f25, 12), 0);
+        assert.equal(vi1 >>> 12, v);
+      }
+      let fmt = 0;
+      for (let i = 0; i <= 5; i++) fmt |= get(8, i) << i;
+      fmt |= (get(8, 7) << 6) | (get(8, 8) << 7) | (get(7, 8) << 8);
+      for (let i = 9; i < 15; i++) fmt |= get(14 - i, 8) << i;
+      const unmasked = fmt ^ 0x5412;
+      assert.equal(polyMod(unmasked, 0x537, 10), 0);
+      assert.equal(unmasked >>> 13, 0);
+      const mask = (unmasked >>> 10) & 7;
+      const maskBit = (x: number, y: number): number => {
+        switch (mask) {
+          case 0: return (x + y) % 2 === 0 ? 1 : 0;
+          case 1: return y % 2 === 0 ? 1 : 0;
+          case 2: return x % 3 === 0 ? 1 : 0;
+          case 3: return (x + y) % 3 === 0 ? 1 : 0;
+          case 4: return (Math.floor(x / 3) + Math.floor(y / 2)) % 2 === 0 ? 1 : 0;
+          case 5: return ((x * y) % 2) + ((x * y) % 3) === 0 ? 1 : 0;
+          case 6: return (((x * y) % 2) + ((x * y) % 3)) % 2 === 0 ? 1 : 0;
+          default: return (((x + y) % 2) + ((x * y) % 3)) % 2 === 0 ? 1 : 0;
+        }
+      };
+      const totalCw = totalCwTbl[v - 1]!;
+      const cws = new Uint8Array(totalCw);
+      let bi = 0;
+      for (let right = n - 1; right >= 1; right -= 2) {
+        if (right === 6) right = 5;
+        const up = ((right + 1) & 2) === 0;
+        for (let vert = 0; vert < n; vert++) {
+          const y = up ? n - 1 - vert : vert;
+          for (let j = 0; j < 2; j++) {
+            const x = right - j;
+            if (isFunc[y * n + x]) continue;
+            const bit = get(x, y) ^ maskBit(x, y);
+            if (bi < totalCw * 8) cws[bi >>> 3] = cws[bi >>> 3]! | (bit << (7 - (bi & 7)));
+            bi++;
+          }
+        }
+      }
+      const ecLen = ecPerBlock[v - 1]!;
+      const nb = numBlocksTbl[v - 1]!;
+      const dataCw = totalCw - ecLen * nb;
+      const shortLen = Math.floor(dataCw / nb);
+      const numShort = nb - (dataCw % nb);
+      const blocks: number[][] = Array.from({ length: nb }, () => []);
+      let p = 0;
+      for (let i = 0; i <= shortLen; i++) {
+        for (let b = 0; b < nb; b++) if (i < shortLen + (b >= numShort ? 1 : 0)) blocks[b]!.push(cws[p++]!);
+      }
+      const data: number[] = blocks.flat();
+      for (let i = 0; i < ecLen; i++) for (let b = 0; b < nb; b++) blocks[b]!.push(cws[p++]!);
+      for (const blk of blocks) {
+        for (let i = 0; i < ecLen; i++) {
+          let syn = 0;
+          for (const c of blk) syn = gfMul(syn, exp[i]!) ^ c;
+          assert.equal(syn, 0, `RS syndrome S_${i} != 0`);
+        }
+      }
+      let off = 0;
+      const readBits = (len: number): number => {
+        let out = 0;
+        for (let i = 0; i < len; i++, off++) out = (out << 1) | ((data[off >>> 3]! >>> (7 - (off & 7))) & 1);
+        return out;
+      };
+      assert.equal(readBits(4), 0b0100);
+      const count = readBits(v <= 9 ? 8 : 16);
+      const bytes = new Uint8Array(count);
+      for (let i = 0; i < count; i++) bytes[i] = readBits(8);
+      return new TextDecoder().decode(bytes);
+    };
+
+    const payloads = ['https://a.ts.net', validNative[0]!.uri, validNative[2]!.uri, validWeb[3]!.uri];
+    assert.ok(validNative[2]!.uri.length > 200 && validWeb[3]!.uri.length > 200);
+    for (const payload of payloads) {
+      const qr = settings.encodeQrMatrix(payload)!;
+      assert.ok(qr);
+      const d = settings.qrMatrixToSvgPath(qr, 4);
+      assert.equal(decodeSvgQr(d, qr.size + 8, 4), payload);
+    }
+  });
+
+  it('4. task-7500: routes boundClient getRemoteAccess via Direct-Store and renders URL-only fallback + targeted setup hint', async () => {
+    const flush = async (): Promise<void> => {
+      for (let i = 0; i < 3; i++) await new Promise((r) => setTimeout(r, 0));
+    };
+    const mkSnap = (publicUrl?: string): import('../index.ts').SettingsSnapshot => ({
+      file: { path: '/tmp/config.toml', exists: true, writable: true, baseHash: 'h1', overrideCount: 0 },
+      pendingRestartKeys: [],
+      allowRestart: false,
+      unmodeledSections: [],
+      sections: [{
+        id: 'ui', category: 'general', title: 'UI', order: 1,
+        fields: [
+          {
+            path: 'ui.device_auth', key: 'device_auth', title: 'Device Auth', description: 'Per-device auth',
+            owner: { kind: 'core', id: 'ui' }, control: 'boolean', schema: { type: 'boolean' },
+            defaultValue: false, effectiveValue: false, source: 'default', locked: false, modified: false,
+            reload: 'restart', pendingRestart: false, door: 'one-way',
+          },
+          ...(publicUrl ? [{
+            path: 'store.http.public_url', key: 'public_url', title: 'Store Public URL', description: 'Public URL',
+            owner: { kind: 'core' as const, id: 'store' }, control: 'text' as const, schema: { type: 'string' },
+            defaultValue: '', effectiveValue: publicUrl, source: 'user' as const, locked: false, modified: true,
+            reload: 'restart' as const, pendingRestart: false, door: 'two-way' as const,
+          }] : []),
+        ],
+      }],
+    });
+
+    // (a) boundClient fallback (no api.getRemoteAccess, mirroring shell.ts) routes through Direct-Store.
+    {
+      const seen: string[] = [];
+      const client = createImpClient({
+        baseUrl: '',
+        fetch: async (input) => {
+          const url = String(input);
+          seen.push(url);
+          if (url === '/stores/default/api/auth/remote-access') {
+            return new Response(JSON.stringify({
+              ok: true, state: 'active', https_url: 'https://box.tail99.ts.net',
+              device_auth: true, trusted_proxies_configured: true,
+            }), { status: 200, headers: { 'content-type': 'application/json' } });
+          }
+          return new Response(JSON.stringify({ error: 'not found' }), { status: 404 });
+        },
+      });
+      const cfg = { stores: [{ id: 'default', url: '/stores/default' }] };
+      await directStore.resolveDirectStoreBinding(client, { config: cfg, basePath: '' });
+      (globalThis as Record<string, unknown>)['__impDirectStoreConfig'] = cfg;
+      const ac = new AbortController();
+      try {
+        const doc = new FakeDoc('#connect-mobile');
+        const root = doc.createElement('div');
+        doc.body.append(root);
+        const snap = signal<import('../index.ts').SettingsSnapshot | null>(mkSnap());
+        const getHello = async () => ({ capabilities: ['auth.device_tokens'] });
+        settings.bindDeviceAuthClient(getHello, client);
+        settings.mountWorkbenchSettings(root as unknown as HTMLElement, {
+          api: {
+            getHello,
+            listDevices: async () => [],
+            getSettings: async () => snap.peek()!,
+            getRawSettings: async () => ({ file: snap.peek()!.file, toml: '' }),
+            patchSettings: async () => ({ ok: true, changedPaths: [], wrote: false, snapshot: snap.peek()! }),
+            requestRestart: async () => false,
+          },
+          versions: false,
+          cloud: false,
+          pluginSetup: false,
+          snapshot: snap,
+          query: signal(''),
+          modifiedOnly: signal(false),
+          section: signal(''),
+          setQuery: () => {},
+          setModifiedOnly: () => {},
+          onSnapshotCommitted: () => {},
+          signal: ac.signal,
+        });
+        await flush();
+        assert.ok(seen.includes('/stores/default/api/auth/remote-access'), `expected direct-store hit, got ${JSON.stringify(seen)}`);
+        assert.equal(seen.includes('/api/auth/remote-access'), false, 'must not hit static-host /api/auth/remote-access');
+        const sec = byPart(root, 'paired-devices')!;
+        assert.equal(byPart(sec, 'remote-access-url')!.textContent, 'https://box.tail99.ts.net');
+      } finally {
+        ac.abort();
+        delete (globalThis as Record<string, unknown>)['__impDirectStoreConfig'];
+      }
+    }
+
+    // (b) External auth / HTTPS origin with device_auth disabled surfaces URL-only Show QR without calling listDevices.
+    {
+      const doc = new FakeDoc('#qr', 'https://app.example.com');
+      const root = doc.createElement('div');
+      doc.body.append(root);
+      const ac = new AbortController();
+      const snap = signal<import('../index.ts').SettingsSnapshot | null>(mkSnap('https://store.tail99.ts.net'));
+      let listCalls = 0;
+      const mounted = settings.mountWorkbenchSettings(root as unknown as HTMLElement, {
+        api: {
+          getHello: async () => ({ auth_modes: ['tailscale'], capabilities: ['store.http_v1'] }),
+          listDevices: async () => { listCalls++; return []; },
+          getSettings: async () => snap.peek()!,
+          getRawSettings: async () => ({ file: snap.peek()!.file, toml: '' }),
+          patchSettings: async () => ({ ok: true, changedPaths: [], wrote: false, snapshot: snap.peek()! }),
+          requestRestart: async () => false,
+        },
+        snapshot: snap,
+        query: signal(''),
+        modifiedOnly: signal(false),
+        section: signal(''),
+        setQuery: () => {},
+        setModifiedOnly: () => {},
+        onSnapshotCommitted: () => {},
+        signal: ac.signal,
+      });
+      await flush();
+      const sec = byPart(root, 'paired-devices')!;
+      assert.equal(sec.hidden, false);
+      assert.equal(listCalls, 0);
+      assert.equal(byPart(sec, 'devices-state')!.title, 'Connect via server URL');
+      assert.equal(byAction(sec, 'show-server-qr')!.hidden, false);
+      assert.equal(byAction(sec, 'copy-server-url')!.hidden, false);
+      byAction(sec, 'show-server-qr')!.click();
+      const dlg = findAll(doc.body, (el) => el.id === 'workbench-settings-pair-dialog')[0]!;
+      assert.ok(dlg && dlg.open);
+      assert.equal(byPart(dlg, 'pair-body')!.dataset['pairState'], 'url-only');
+      assert.equal(byPart(dlg, 'pair-uri')!.textContent, 'https://store.tail99.ts.net');
+      assert.equal(byPart(dlg, 'pair-secret')!.getAttribute('data-imp-secret'), null);
+      assert.ok((findAll(byPart(dlg, 'pair-qr')!, (el) => el.tagName === 'PATH')[0]!.getAttribute('d') ?? '').length > 50);
+      // Background reprobe keeps the secret-free URL-only dialog open.
+      await mounted.refreshDevices({ reprobe: true });
+      await flush();
+      assert.equal(dlg.open, true);
+      assert.equal(listCalls, 0);
+      byAction(dlg, 'pair-done')!.click();
+      assert.equal(doc.activeElement, byAction(sec, 'show-server-qr'));
+      ac.abort();
+    }
+
+    // (c) Loopback with device_auth disabled stays hidden until explicitly searched for pairing/QR.
+    {
+      const doc = new FakeDoc('', 'http://127.0.0.1:7700');
+      const root = doc.createElement('div');
+      doc.body.append(root);
+      const ac = new AbortController();
+      const snap = signal<import('../index.ts').SettingsSnapshot | null>(mkSnap());
+      const q = signal('');
+      settings.mountWorkbenchSettings(root as unknown as HTMLElement, {
+        api: {
+          getHello: async () => ({ auth_modes: ['bearer_token'], capabilities: ['store.http_v1'] }),
+          listDevices: async () => [],
+          getSettings: async () => snap.peek()!,
+          getRawSettings: async () => ({ file: snap.peek()!.file, toml: '' }),
+          patchSettings: async () => ({ ok: true, changedPaths: [], wrote: false, snapshot: snap.peek()! }),
+          requestRestart: async () => false,
+        },
+        snapshot: snap,
+        query: q,
+        modifiedOnly: signal(false),
+        section: signal(''),
+        setQuery: (v) => { q.value = v; },
+        setModifiedOnly: () => {},
+        onSnapshotCommitted: () => {},
+        signal: ac.signal,
+      });
+      await flush();
+      const sec = byPart(root, 'paired-devices')!;
+      assert.equal(sec.hidden, true);
+      q.value = 'a';
+      await flush();
+      assert.equal(sec.hidden, true, 'single-char query must not pop up disabled pairing section');
+      q.value = 'connect mobile';
+      await flush();
+      assert.equal(sec.hidden, false);
+      if (byAction(sec, 'toggle-disclosure')!.getAttribute('aria-expanded') === 'false') {
+        byAction(sec, 'toggle-disclosure')!.click();
+      }
+      assert.equal(byPart(sec, 'devices-state')!.title, 'Device pairing is off');
+      assert.equal(byAction(sec, 'show-server-qr')!.hidden, true);
+      ac.abort();
+    }
   });
 });

@@ -371,6 +371,8 @@ function bindingStatusFromNode(n: StoreRawNode): 'pending' | 'accepted' | 'defer
 interface ProjectedBindingRow {
   readonly binding_id: string;
   readonly source_id: string;
+  readonly source_name?: string;
+  readonly source_kind?: string;
   readonly source_label: string;
   readonly source_ref: string;
   readonly item_kind: string;
@@ -380,32 +382,80 @@ interface ProjectedBindingRow {
   readonly priority: number;
   readonly executor: string;
   readonly verdict: string;
+  readonly triage_status?: string;
   readonly expected_revision: string;
+  readonly revision_fingerprint?: string;
+  readonly author?: string;
+  readonly trusted_author?: boolean;
+  readonly labels?: readonly string[];
+  readonly file_scopes?: readonly string[];
   readonly task_id?: string;
   readonly task_status?: string;
   readonly reason?: string;
   readonly deferred_until_ms?: number;
   readonly context?: Record<string, unknown>;
+  readonly metadata?: Record<string, unknown>;
   readonly updated_at_ms: number;
+}
+
+function bindingRevFromNode(n: StoreRawNode): string {
+  return strOf(n.body['revision'], strOf(n.body['source_revision'], strOf(n.body['revision_fingerprint'], String(n.version))));
+}
+
+function isFeatureMapRow(f: ProjectedBindingRow): boolean {
+  const sid = f.source_id.trim().toLowerCase();
+  return f.source_kind === 'feature_map' || f.item_kind.toLowerCase() === 'feature_map_gap' || sid === 'feature_map' || sid.startsWith('feature_map:');
+}
+
+function matchesSourceFilter(f: ProjectedBindingRow, rawFilter: string): boolean {
+  const want = rawFilter.trim().toLowerCase();
+  if (!want || want === 'all') return true;
+  const sid = f.source_id.trim().toLowerCase();
+  if (want === 'feature_map') return isFeatureMapRow(f);
+  if (want === 'health') return sid === 'health' || sid.startsWith('health:');
+  if (want === 'self') return sid === 'self' || sid === 'health' || sid === 'shift_left' || sid.startsWith('health:');
+  return sid === want;
 }
 
 function mapBindingToTriageRow(n: StoreRawNode): ProjectedBindingRow {
   const b = n.body;
   const st = bindingStatusFromNode(n);
   const verdict = strOf(b['verdict'], st === 'pending' ? 'pending' : st);
+  const meta = isRec(b['metadata']) ? b['metadata'] : null;
+  const rawIk = b['item_kind'];
+  const itemKind = isRec(rawIk) ? strOf(rawIk['custom'], 'finding') : strOf(rawIk, 'finding');
+  const sourceId = strOf(b['source_id'], strOf(b['source_name'], strOf(b['source'], 'flywheel')));
+  const metaKind = meta ? strOf(meta['source_kind']).trim().toLowerCase() : '';
+  const isFm = metaKind === 'feature_map' || itemKind.toLowerCase() === 'feature_map_gap' || sourceId.toLowerCase() === 'feature_map';
+  const sourceKind = isFm ? 'feature_map' : (metaKind || undefined);
+  const defaultLabel = isFm ? 'Feature Map' : strOf(b['source_name'], strOf(b['source'], 'Flywheel'));
+  const rev = bindingRevFromNode(n);
+  const strList = (v: unknown): string[] | undefined =>
+    Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : undefined;
+  const labels = strList(b['labels']);
+  const fileScopes = strList(b['file_scopes']);
+  const isAutoRes = st === 'resolved' && (meta?.['feature_map_resolved'] === true || meta?.['health_resolved'] === true);
   return {
     binding_id: strOf(b['binding_id'], n.id),
-    source_id: strOf(b['source_id'], strOf(b['source'], 'flywheel')),
-    source_label: strOf(b['source_label'], strOf(b['source'], 'Flywheel')),
-    source_ref: strOf(b['source_ref']),
-    item_kind: strOf(b['item_kind'], 'finding'),
+    source_id: sourceId,
+    ...(typeof b['source_name'] === 'string' ? { source_name: b['source_name'] } : {}),
+    ...(sourceKind ? { source_kind: sourceKind } : {}),
+    source_label: strOf(b['source_label'], defaultLabel),
+    source_ref: strOf(b['source_ref'], meta ? strOf(meta['manifest_ref']) : ''),
+    item_kind: itemKind,
     title: strOf(b['title'], n.id),
-    summary: strOf(b['summary']),
+    summary: strOf(b['summary'], strOf(b['body'])),
     severity: strOf(b['severity'], 'medium'),
     priority: numOf(b['priority'], 2),
-    executor: strOf(b['executor'], 'impromptu'),
+    executor: strOf(b['executor'], strOf(b['executor_name'], 'impromptu')),
     verdict,
-    expected_revision: strOf(b['revision'], strOf(b['source_revision'], String(n.version))),
+    triage_status: isAutoRes ? 'auto_resolved' : st,
+    expected_revision: rev,
+    ...(typeof b['revision_fingerprint'] === 'string' ? { revision_fingerprint: b['revision_fingerprint'] } : {}),
+    ...(typeof b['author'] === 'string' ? { author: b['author'] } : {}),
+    ...(typeof b['trusted_author'] === 'boolean' ? { trusted_author: b['trusted_author'] } : {}),
+    ...(labels ? { labels } : {}),
+    ...(fileScopes ? { file_scopes: fileScopes } : {}),
     ...(typeof b['task_id'] === 'string' ? { task_id: b['task_id'] } : {}),
     ...(typeof b['task_status'] === 'string' ? { task_status: b['task_status'] } : {}),
     ...(typeof b['decision_reason'] === 'string' ? { reason: b['decision_reason'] } : {}),
@@ -413,6 +463,7 @@ function mapBindingToTriageRow(n: StoreRawNode): ProjectedBindingRow {
     ...(typeof b['deferred_until_ms'] === 'number' ? { deferred_until_ms: b['deferred_until_ms'] } : {}),
     ...(typeof b['until_ms'] === 'number' ? { deferred_until_ms: b['until_ms'] } : {}),
     ...(isRec(b['context']) ? { context: b['context'] } : {}),
+    ...(meta ? { metadata: meta } : {}),
     updated_at_ms: numOf(b['updated_at_ms'], n.updated_at),
   };
 }
@@ -462,10 +513,34 @@ function projectDashboardFromNodes(
 ): FlywheelDashboardData {
   const now = Date.now();
   const attention_items: FlywheelAttentionItem[] = [];
+  const srcMap = new Map<string, {
+    id: string; label: string; kind?: string; executor: string;
+    pending_count: number; active_count: number; landed_count: number;
+  }>();
   let pending = 0, accepted = 0, deferred = 0, rejected = 0;
   for (const bn of bindings) {
     const f = mapBindingToTriageRow(bn);
     const st = bindingStatusFromNode(bn);
+    const sk = f.source_id.trim().toLowerCase();
+    if (sk) {
+      let entry = srcMap.get(sk);
+      if (!entry) {
+        entry = {
+          id: f.source_id,
+          label: f.source_label,
+          ...(f.source_kind ? { kind: f.source_kind } : {}),
+          executor: f.executor,
+          pending_count: 0,
+          active_count: 0,
+          landed_count: 0,
+        };
+        srcMap.set(sk, entry);
+      }
+      if (st === 'pending') entry.pending_count += 1;
+      else if (st === 'accepted') entry.active_count += 1;
+      else if (st === 'resolved') entry.landed_count += 1;
+    }
+    if (!matchesSourceFilter(f, sourceFilter)) continue;
     if (st === 'pending') {
       pending += 1;
       attention_items.push({
@@ -556,7 +631,7 @@ function projectDashboardFromNodes(
       train_paused: trainNode?.body['paused'] === true,
       live_revision: trainRev || undefined,
     },
-    sources: [],
+    sources: [...srcMap.values()],
     executors: [],
   } as unknown as FlywheelDashboardData;
 }
@@ -898,9 +973,10 @@ export async function flywheelDirectGet(
   }
   if (path === '/api/flywheel/triage') {
     const wantStatus = (parsedUrl.searchParams.get('status') ?? 'all').toLowerCase();
+    const wantSource = (parsedUrl.searchParams.get('source') ?? 'all').trim().toLowerCase();
     const bRes = await v1QueryNodes(client, ds, ['flywheel_binding'], sig, 200, fx);
     if (!bRes.resp.ok) return { status: bRes.resp.status, ok: false, etag: null, sentEtag, body: bRes.data, fallback: null };
-    const meta = await deriveCompositeMeta(path, canonicalQueryParams(parsedUrl.searchParams, { status: wantStatus }), ds.storeId, [bRes.resps]);
+    const meta = await deriveCompositeMeta(path, canonicalQueryParams(parsedUrl.searchParams, { status: wantStatus, ...(wantSource !== 'all' ? { source: wantSource } : {}) }), ds.storeId, [bRes.resps]);
     if (ifNoneMatchMatches(sentEtag, meta.etag)) {
       return { status: 304, ok: false, etag: meta.etag, sentEtag, body: null, fallback: null, headers: meta.headers };
     }
@@ -910,7 +986,7 @@ export async function flywheelDirectGet(
       if (wantStatus === 'pending' && numOf(n.body['snoozed_until_ms'], 0) > now) return false;
       return wantStatus === 'resolved' ? (st === 'accepted' || st === 'rejected' || st === 'resolved') : st === wantStatus;
     });
-    const items = matched.map(mapBindingToTriageRow);
+    const items = matched.map(mapBindingToTriageRow).filter((f) => matchesSourceFilter(f, wantSource));
     return { status: 200, ok: true, etag: meta.etag, sentEtag, body: { ok: true, items, total: items.length }, fallback: null, headers: meta.headers };
   }
   if (path.startsWith('/api/tasks/')) {
@@ -946,7 +1022,7 @@ async function commitTriageNode(
   if (!rd.resp.ok) return { resp: rd.resp, data: rd.data };
   if (!rd.node) return { resp: jsonResp(404, { error: `Binding '${bindingId}' not found` }), data: { error: `Binding '${bindingId}' not found` } };
   const expRev = strOf(payload['expected_revision']).trim();
-  const curRev = strOf(rd.node.body['revision'], strOf(rd.node.body['source_revision'], String(rd.node.version))).trim();
+  const curRev = bindingRevFromNode(rd.node).trim();
   if (expRev && curRev && expRev !== curRev) {
     const errBody = { ok: false, code: 'E_CONFLICT', error: `Revision mismatch [current_revision=${curRev}]` };
     return { resp: jsonResp(409, errBody), data: errBody };

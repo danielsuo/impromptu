@@ -19,16 +19,8 @@ export const ICON_GLYPHS = Object.freeze({
   'shield-alert': ['M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z', 'M12 8v4', 'M12 16h.01'],
   info: ['M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20Z', 'M12 16v-4', 'M12 8h.01'],
   gauge: ['m12 14 4-4', 'M3.34 19a10 10 0 1 1 17.32 0'],
-  hourglass: [
-    'M5 22h14',
-    'M5 2h14',
-    'M17 22v-4.172a2 2 0 0 0-.586-1.414L12 12l-4.414 4.414A2 2 0 0 0 7 17.828V22',
-    'M7 2v4.172a2 2 0 0 0 .586 1.414L12 12l4.414-4.414A2 2 0 0 0 17 6.172V2',
-  ],
-  pinwheel: [
-    'M10.827 16.379a6.082 6.082 0 0 1-8.618-7.002l5.412 1.45a6.082 6.082 0 0 1 7.002-8.618l-1.45 5.412a6.082 6.082 0 0 1 8.618 7.002l-5.412-1.45a6.082 6.082 0 0 1-7.002 8.618l1.45-5.412Z',
-    'M12 12v.01',
-  ],
+  hourglass: ['M5 22h14', 'M5 2h14', 'M17 22v-4.172a2 2 0 0 0-.586-1.414L12 12l-4.414 4.414A2 2 0 0 0 7 17.828V22', 'M7 2v4.172a2 2 0 0 0 .586 1.414L12 12l4.414-4.414A2 2 0 0 0 17 6.172V2'],
+  pinwheel: ['M10.827 16.379a6.082 6.082 0 0 1-8.618-7.002l5.412 1.45a6.082 6.082 0 0 1 7.002-8.618l-1.45 5.412a6.082 6.082 0 0 1 8.618 7.002l-5.412-1.45a6.082 6.082 0 0 1-7.002 8.618l1.45-5.412Z', 'M12 12v.01'],
   target: ['M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20Z', 'M12 18a6 6 0 1 0 0-12 6 6 0 0 0 0 12Z', 'M12 14a2 2 0 1 0 0-4 2 2 0 0 0 0 4Z'],
   bot: ['M12 8V4H8', 'M6 8h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2Z', 'M2 14h2', 'M20 14h2', 'M9 13v2', 'M15 13v2'],
   cat: ['M12 5c.67 0 1.35.09 2 .26 1.78-2 5.03-2.84 6.42-2.26 1.4.58-.42 7-.42 7 .57 1.07 1 2.24 1 3.44C21 17.9 16.97 21 12 21s-9-3.1-9-7.56c0-1.25.5-2.4 1-3.44 0 0-1.89-6.42-.5-7 1.39-.58 4.72.23 6.5 2.23A9.04 9.04 0 0 1 12 5Z', 'M9 14h.01', 'M15 14h.01', 'M11 16.5c.6.5 1.4.5 2 0'],
@@ -72,6 +64,7 @@ export const ICON_GLYPHS = Object.freeze({
   pin: ['M12 17v5', 'M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z'],
   'pin-off': ['M12 17v5', 'M15 9.34V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H7.89', 'm2 2 20 20', 'M9 9v1.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h11'],
   sliders: ['M21 4h-7', 'M10 4H3', 'M21 12h-9', 'M8 12H3', 'M21 20h-5', 'M12 20H3', 'M14 2v4', 'M8 10v4', 'M16 18v4'],
+  bug: ['M10.2 6.8 8.2 3.8', 'M13.8 6.8 15.8 3.8', 'M9.1 9a2.9 2.9 0 0 1 5.8 0', 'M12 8.8a4.5 4.5 0 0 1 4.5 4.5v2.4a4.5 4.5 0 0 1-9 0v-2.4A4.5 4.5 0 0 1 12 8.8Z', 'M7.9 12.1h8.2', 'M12 12.1v8', 'M8.1 11.4 4.7 9.6', 'M15.9 11.4 19.3 9.6', 'M7.5 14.2H3.9', 'M16.5 14.2h3.6', 'M8.1 16.9 4.8 19', 'M15.9 16.9 19.2 19'],
 } as const satisfies Record<string, readonly string[]>);
 
 export type IconName = keyof typeof ICON_GLYPHS;
@@ -93,6 +86,16 @@ export function renderIconSvg(doc: Document, name: string, size: IconSize | numb
   for (const [k, v] of [['viewBox', '0 0 24 24'], ['width', px], ['height', px], ['fill', 'none'], ['stroke', 'currentColor'], ['stroke-width', '1.5'], ['stroke-linecap', 'round'], ['stroke-linejoin', 'round'], ['aria-hidden', 'true'], ['focusable', 'false']] as const) svg.setAttribute(k, v);
   if (hasIcon(name)) for (const d of ICON_GLYPHS[name]) { const p = doc.createElementNS(SVG_NS, 'path'); p.setAttribute('d', d); svg.appendChild(p); }
   return svg;
+}
+
+/** Builds the stroked multi-part inline SVG bug icon with grouped hover-animated parts. */
+export function makeFeedbackBugIcon(doc: Document): SVGSVGElement {
+  const el = <K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<string, string>, ...kids: SVGElement[]): SVGElementTagNameMap[K] => { const n = doc.createElementNS(SVG_NS, tag); for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v); if (kids.length) n.append(...kids); return n; };
+  const p = (d: string) => el('path', { d }); const dot = (cx: string, cy: string, r: string) => el('circle', { cx, cy, r, fill: 'currentColor', stroke: 'none' }); const g = (cls: string, ...kids: SVGElement[]) => el('g', { class: cls }, ...kids);
+  return el('svg', { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.5', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true', focusable: 'false', class: 'imp-wb-fb-bug-svg' },
+    g('imp-bug-legs-a', p('M8.1 11.4L4.7 9.6'), p('M16.5 14.2H20.1'), p('M8.1 16.9L4.8 19.0')),
+    g('imp-bug-legs-b', p('M15.9 11.4L19.3 9.6'), p('M7.5 14.2H3.9'), p('M15.9 16.9L19.2 19.0')),
+    g('imp-bug-body', g('imp-bug-ant-l', p('M10.2 6.8L8.2 3.8'), dot('7.9', '3.5', '0.65')), g('imp-bug-ant-r', p('M13.8 6.8L15.8 3.8'), dot('16.1', '3.5', '0.65')), p('M9.1 9.0a2.9 2.9 0 0 1 5.8 0'), el('rect', { x: '7.5', y: '8.8', width: '9', height: '11.4', rx: '4.5' }), p('M7.9 12.1h8.2'), p('M12 12.1v8.0'), dot('10.1', '15.0', '0.55'), dot('13.9', '15.0', '0.55'), dot('10.2', '17.5', '0.45'), dot('13.8', '17.5', '0.45')));
 }
 
 export class ImpIcon extends HTMLElement {

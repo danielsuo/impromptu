@@ -383,7 +383,7 @@ describe('packages/swarm/ui Brief (task-417)', () => {
     }
 
     const distDir = resolve(SWARM_UI, 'dist');
-    for (const f of ['brief.js', 'brief_detail.js']) {
+    for (const f of ['brief.js', 'brief_detail.js', 'brief_sources.js']) {
       const p = resolve(distDir, f);
       assert.equal(existsSync(p), true, `dist/${f} built`);
       const gz = gzipSync(readFileSync(p), { level: 9 }).byteLength;
@@ -404,7 +404,7 @@ describe('packages/swarm/ui Brief (task-417)', () => {
     }
 
     // Brief inline CSS & I/O hygiene (including single-bounded-scroller contract: no overflow-x:clip with overflow-y:auto).
-    for (const sf of ['brief.ts', 'brief_detail.ts']) {
+    for (const sf of ['brief.ts', 'brief_detail.ts', 'brief_sources.ts']) {
       const src = readFileSync(resolve(SWARM_UI, sf), 'utf8');
       const noComments = src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
       assert.doesNotMatch(noComments, /!important|#[0-9a-fA-F]{3,8}\b|\b100v[hw]\b|\b(?:rgba?|hsla?|oklch)\s*\(/i, `${sf} CSS hygiene`);
@@ -446,7 +446,7 @@ describe('packages/swarm/ui Brief (task-417)', () => {
     assert.equal('formatInMotionSummary' in brief, false);
     assert.deepEqual(
       brief.BRIEF_SEARCH_TAGS.map((t: { tag: string }) => t.tag),
-      ['waiting', 'attention', 'approval', 'decision', 'review', 'blocked', 'triage'],
+      ['waiting', 'active', 'attention', 'approval', 'decision', 'review', 'blocked', 'triage'],
     );
 
     // Decide-only ID check for omnibox reply targeting.
@@ -856,14 +856,17 @@ describe('packages/swarm/ui Brief (task-417)', () => {
     const readyAux = aux.buildBriefAuxSnapshot(reordered, { offline: false });
     assert.equal(readyAux.state, 'ready');
     assert.equal(readyAux.badge, '3');
-    assert.equal(readyAux.kpi, '2 waiting \u00b7 1 attention');
+    assert.equal(readyAux.kpi, '3 need you');
     assert.equal(readyAux.meta, undefined, 'know meta dropped from Brief aux snapshot');
     assert.deepEqual(
       readyAux.rows?.map((r: { key: string }) => r.key),
       ['approval:inbox:aux-a', 'decision:task:aux-d', 'blocked:task:aux-b'],
-      'aux rows ordered Waiting on me then Needs attention',
+      'aux rows ordered decisions/approvals before blocked',
     );
     assert.equal(readyAux.actionLabel, 'Open Brief');
+    const withActiveAux = aux.buildBriefAuxSnapshot({ ...reordered, active: [{ id: 't-a1' }, { id: 't-a2' }] }, { offline: false });
+    assert.equal(withActiveAux.kpi, '3 need you \u00b7 2 active');
+    assert.equal(withActiveAux.badge, '3', 'active tasks never inflate Decide-only badge');
 
     const emptyParsed = brief.parseBriefResponse(sampleBrief({ decide_count: 0, decide: [] }))!;
     const emptyAux = aux.buildBriefAuxSnapshot(emptyParsed, { offline: false });
@@ -2542,6 +2545,7 @@ describe('packages/swarm/ui Brief (task-417)', () => {
                 items: [
                   { node: { id: 'task-w', owner: 'agent:lead', tags: ['task', 'waiting:human:owner'], body: { title: 'Confirm rollout', description: 'Ready for sign-off', status: 'in_progress', priority: 1, thread_id: 'th-w', updated_at_ms: NOW - 60_000 }, version: 1, updated_at: NOW - 60_000 }, out_edges: [] },
                   { node: { id: 'task-b', owner: 'agent:lead', tags: ['task', 'status:blocked'], body: { title: 'Unblock build', blocked_reason: 'Missing token', status: 'blocked', priority: 1, updated_at_ms: NOW - 120_000 }, version: 1, updated_at: NOW - 120_000 }, out_edges: [] },
+                  { node: { id: 'task-a', owner: 'agent:worker', tags: ['task', 'status:in_progress', 'channel:main'], body: { title: 'Ship retry backoff', active_form: 'Running tests', status: 'in_progress', priority: 1, created_by: 'human:owner', thread_id: 'th-a', channel: 'main', updated_at_ms: NOW - 45_000 }, version: 1, updated_at: NOW - 45_000 }, out_edges: [] },
                 ],
                 exhausted: true,
               },
@@ -2610,6 +2614,10 @@ describe('packages/swarm/ui Brief (task-417)', () => {
 
     const origErr = console.error;
     const errors: unknown[] = [];
+    const g = globalThis as Record<string, unknown>;
+    const hadBoot = Object.hasOwn(g, '__impBootPlugins');
+    const prevBoot = g['__impBootPlugins'];
+    g['__impBootPlugins'] = { enabled: ['swarm', 'tasks', 'flywheel', 'models', 'diff', 'views'] };
     console.error = (...args: unknown[]) => { errors.push(args); };
     try {
       brief.createSwarmBriefFactory({ client: dsClient, cache: null, now: () => NOW, notify: () => {} })(root as unknown as HTMLElement, ctx);
@@ -2630,7 +2638,11 @@ describe('packages/swarm/ui Brief (task-417)', () => {
       const wrap = root.children[0]!;
       assert.equal(wrap.dataset['loadState'], 'content');
       assert.equal(findPart(root, 'waiting-section')?.hidden, false);
-      assert.equal(findPart(root, 'attention-section')?.hidden, false);
+      assert.equal(findPart(root, 'waiting-section')?.title, 'Needs you (4)');
+      assert.equal(findPart(root, 'active-section')?.hidden, false);
+      assert.equal(findPart(root, 'active-section')?.title, 'Active (1)');
+      assert.equal(findPart(root, 'attention-section'), undefined);
+      assert.equal(findPart(root, 'brief-summary')?.textContent, '4 need you \u00b7 1 active');
       assert.equal(findPart(root, 'zero-state')?.hidden, true);
       const cards = findAll(root, (e) => e.tagName === 'IMP-DECISION-CARD');
       assert.equal(cards.length, 4);
@@ -2648,20 +2660,107 @@ describe('packages/swarm/ui Brief (task-417)', () => {
       assert.equal(findPart(detailRoot, 'detail-body')?.hidden, false);
       assert.equal(findPart(detailRoot, 'detail-title')?.textContent, 'Choose rollout window');
 
-      // Empty decide: [] renders the clean zero-state card (never blank).
+      // Empty decide: [] + active: [] renders the clean zero-state card (never blank).
       mode = 'empty';
       await ctl.refresh({ invalidate: true });
       assert.equal(wrap.dataset['loadState'], 'empty');
       assert.equal(findPart(root, 'waiting-section')?.hidden, true);
-      assert.equal(findPart(root, 'attention-section')?.hidden, true);
+      assert.equal(findPart(root, 'active-section')?.hidden, true);
       const zero = findPart(root, 'zero-state')!;
       assert.equal(zero.hidden, false);
       assert.equal(zero.title, 'Nothing needs you');
-      assert.equal(zero.description, 'All decisions and approvals are clear.');
+      assert.equal(zero.description, 'All decisions and active work are clear.');
       assert.equal(errors.length, 0);
     } finally {
+      if (hadBoot) g['__impBootPlugins'] = prevBoot;
+      else delete g['__impBootPlugins'];
       console.error = origErr;
       ac.abort();
     }
+  });
+
+  it('17. task-7493: flywheel defaults disabled, Sources control persists via state.local(persisted), and #active filters Active rows', async () => {
+    const brief = await import('../brief.ts');
+    const briefSrc = await import('../brief_sources.ts');
+    const { signal } = await import('../../../../ui/core/reactive.ts');
+
+    // packages/flywheel/plugin.toml sets default_enabled = false at top level AND on [[groups]] name = "flywheel".
+    const fwToml = readFileSync(resolve(REPO_ROOT, 'packages/flywheel/plugin.toml'), 'utf8');
+    assert.match(fwToml, /^default_enabled\s*=\s*false$/m);
+    assert.match(fwToml, /\[\[groups\]\]\nname = "flywheel"\nscope = "agent"\nkind = "capability"\ndefault_enabled = false/);
+    assert.equal(brief.BRIEF_WAITING_LABEL, 'Needs you');
+    assert.equal(brief.BRIEF_ACTIVE_LABEL, 'Active');
+    assert.equal(brief.BRIEF_EMPTY_TITLE, 'Nothing needs you');
+
+    // Fresh default: flywheel & cos off, only Chat listed and enabled; registered source stays OFF even if enabled: true passed.
+    const g = globalThis as Record<string, unknown>;
+    const hadBoot = Object.hasOwn(g, '__impBootPlugins');
+    const prevBoot = g['__impBootPlugins'];
+    delete g['__impBootPlugins'];
+    const unregSlack = briefSrc.registerBriefSource('slack', { label: 'Slack', description: 'Slack threads', enabled: true });
+    const unregGated = briefSrc.registerBriefSource('fw_extra', { label: 'FW Extra', plugin: 'flywheel' });
+    try {
+      assert.equal(briefSrc.readBriefPlugins().flywheel, false);
+      assert.deepEqual([...briefSrc.resolveBriefSources()], ['chat_tasks']);
+      assert.deepEqual([...briefSrc.resolveBriefSources(['chat_tasks', 'flywheel', 'fw_extra'])], ['chat_tasks']);
+      assert.deepEqual([...briefSrc.resolveBriefSources([])], []);
+      assert.deepEqual([...briefSrc.resolveBriefSources(['none'])], []);
+      assert.equal(briefSrc.withBriefSources('/api/brief', null), '/api/brief');
+      assert.equal(briefSrc.withBriefSources('/api/brief', []), '/api/brief?sources=none');
+      assert.equal(briefSrc.withBriefSources('/api/brief?store_id=s1', ['slack', 'chat_tasks']), '/api/brief?store_id=s1&sources=chat_tasks,slack');
+
+      const listed = briefSrc.listBriefSources(briefSrc.resolveBriefSources());
+      assert.deepEqual(listed.map((d) => [d.id, d.label, d.enabled]), [
+        ['chat_tasks', 'Chat', true],
+        ['slack', 'Slack', false],
+      ]);
+
+      // Enabling flywheel package exposes it in Sources, still strictly OFF until opted in.
+      g['__impBootPlugins'] = { enabled: ['swarm', 'tasks', 'flywheel'] };
+      assert.deepEqual([...briefSrc.resolveBriefSources()], ['chat_tasks']);
+      assert.deepEqual(
+        briefSrc.listBriefSources(briefSrc.resolveBriefSources()).map((d) => [d.id, d.enabled]),
+        [['chat_tasks', true], ['flywheel', false], ['slack', false], ['fw_extra', false]],
+      );
+      assert.deepEqual([...briefSrc.resolveBriefSources(['chat_tasks', 'flywheel'])].sort(), ['chat_tasks', 'flywheel']);
+    } finally {
+      unregSlack();
+      unregGated();
+      if (hadBoot) g['__impBootPlugins'] = prevBoot;
+      else delete g['__impBootPlugins'];
+    }
+
+    // Per-store persistence via state.local('persisted', 'swarm.brief.sources', null) + proto-key safety.
+    const persisted = signal<unknown>(JSON.parse('{"v":1,"s":{"__proto__":["bad"],"s1":["slack","chat_tasks","INVALID ID"]}}'));
+    const syncSig = signal({ storeId: 's1' });
+    const seen: Array<[readonly string[] | null, boolean]> = [];
+    const ac = new AbortController();
+    const save = briefSrc.bindBriefSourcesPref(
+      { sync: syncSig, local: (_scope: string, key: string) => { assert.equal(key, briefSrc.BRIEF_SOURCES_STORAGE_KEY); return persisted; } },
+      () => syncSig.peek().storeId,
+      (next, init) => seen.push([next, init]),
+      ac.signal,
+    );
+    assert.deepEqual(seen, [[['chat_tasks', 'slack'], true]]);
+    save([]);
+    assert.deepEqual(seen.at(-1), [[], false]);
+    assert.deepEqual(persisted.peek(), { v: 1, s: { s1: [] } });
+    syncSig.value = { storeId: 's2' };
+    assert.deepEqual(seen.at(-1), [null, false]);
+    ac.abort();
+
+    // #active search filter & zero-state copy when all sources are off.
+    const snap = brief.parseBriefResponse(sampleBrief({
+      active: [{
+        id: 'task-act-1', title: 'Sync backoff', status: 'in_progress', status_label: 'In progress',
+        tone: 'accent', source: 'chat_tasks', priority: 1, updated_at_ms: NOW - 1000,
+        route: '/?view=chat&thread=msg-9&channel=main', note: 'Running stress suite', channel: 'main',
+      }],
+    }))!;
+    const fvAct = brief.filterBriefView(snap, '#active');
+    assert.equal(fvAct.decide.length, 0);
+    assert.deepEqual(fvAct.active.map((a) => a.id), ['task-act-1']);
+    assert.equal(fvAct.totalMatches, 1);
+    assert.equal(briefSrc.formatBriefZeroDesc(0, 2), 'All sources are off. Open Sources to choose what appears in Brief.');
   });
 });

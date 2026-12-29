@@ -248,6 +248,15 @@ async function startImpUiServer(
     rmSync(tmpDir, { recursive: true, force: true });
     throw new Error(`imp ui timed out starting on ${baseUrl}:\n${log}`);
   }
+  await fetch(`${baseUrl}/stores/default/api/v1/commit`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', Origin: baseUrl },
+    body: JSON.stringify({
+      client_op_id: 'wb-integrated-cdp-seed-prefs',
+      preconditions: [{ NodeVersion: { id: 'state:human:owner:ui.prefs', expected: 0 } }],
+      ops: [{ PutNode: { id: 'state:human:owner:ui.prefs', tags: ['state', 'visibility:self'], owner: 'human:owner', body: { nav_rail: { order: ['chat', 'brief', 'tasks', 'agents', 'quota', 'settings'] } } } }],
+    }),
+  }).catch(() => undefined);
 
   return {
     proc,

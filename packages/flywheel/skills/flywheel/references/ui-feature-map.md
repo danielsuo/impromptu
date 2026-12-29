@@ -64,7 +64,10 @@ kept synchronized with disk via `verifiers/doctor.sh` (`#10f`, `#11i`).
     `ui/components/popover.ts` (`<imp-popover>`), `ui/components/tooltip.ts`
     (`<imp-tooltip>`), `ui/components/dialog.ts` (`<imp-dialog>`),
     `ui/components/sheet.ts` (`<imp-sheet>`), `ui/components/drawer.ts`
-    (`<imp-drawer>`), `ui/components/toast.ts` (`<imp-toast>`).
+    (`<imp-drawer>`), `ui/components/toast.ts` (`<imp-toast>`), plus standalone
+    lazy (`LAZY_UI_JS`, zero paired CSS) intake helpers
+    `ui/components/native_intake.ts`, `ui/components/voice_recorder.ts`, and
+    `ui/components/share_intake.ts`.
 -   **Content, data & safety**: `ui/components/markdown.ts` (`<imp-markdown>`),
     `ui/components/code_block.ts` (`<imp-code-block>`),
     `ui/components/diff_view.ts` (`<imp-diff-view>`), `ui/components/badge.ts`

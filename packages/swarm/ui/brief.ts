@@ -16,7 +16,7 @@ import {
 import type { ImpIcon } from '@imp/components/icon.js';
 import type { MenuItem } from '@imp/components/menu.js';
 import {
-  type PageSearchItem, type PageSearchTag, matchesSearchTags,
+  type PageSearchItem, matchesSearchTags,
   parseOptionalSourceView, registerPageSearch, splitSearchTagTokens,
 } from '@imp/components/omnibox_helpers.js';
 import { type ImpScroll, defineScroll } from '@imp/components/scroll.js';
@@ -28,9 +28,16 @@ import {
   type BriefLocalActionDone, _b, briefActionResolves, buildBriefReplyRequest,
   buildSnoozePresets, parseBriefRoute, withStoreId,
 } from './brief_detail.js';
+import {
+  BRIEF_ACTIVE_LABEL, BRIEF_EMPTY_TITLE, BRIEF_SEARCH_TAGS, BRIEF_WAITING_LABEL,
+  type BriefActiveItem, type BriefActiveRow, activeSearchItems, bindBriefSourcesPref,
+  filterBriefActive, formatBriefSummary, formatBriefZeroDesc, isBriefDelta,
+  mountBriefSourcesBar, parseBriefResponse, pickNextDecideId, resolveBriefMountRefresh,
+  resolveBriefSources, sameSourceList, syncBriefActiveList, withBriefSources,
+} from './brief_sources.js';
 import { observeParams } from './bus.js';
 import {
-  type SwarmOfflineCacheLike, type WaitingStoreDeltaEvent, type WaitingSubscribeStoreDelta,
+  type SwarmOfflineCacheLike, type WaitingSubscribeStoreDelta,
   cacheMatchesStore, createDelayedLoader, fetchSwarmSnap, getSharedOfflineCache, invalidateSwarmGet,
   isSwarmAuthBlocked, peekSwarmSnap, swarmFetch, syncClearFilterAction, watchSwarmCacheScope, wipeSwarmAuth,
 } from './channel_mute.js';
@@ -45,8 +52,10 @@ const [
 ] = _b;
 
 export {
-  briefActionResolves, buildBriefReplyRequest, buildSnoozePresets,
-  isBriefDecideItemId, parseBriefRoute, withStoreId,
+  BRIEF_ACTIVE_LABEL, BRIEF_EMPTY_TITLE, BRIEF_SEARCH_TAGS, BRIEF_WAITING_LABEL,
+  briefActionResolves, buildBriefReplyRequest, buildSnoozePresets, isBriefDecideItemId,
+  isBriefDelta, parseBriefResponse, parseBriefRoute, pickNextDecideId,
+  resolveBriefMountRefresh, withStoreId,
 };
 export const BRIEF_SNAP_NAME = 'swarm_brief' as const;
 export const BRIEF_API_PATH = '/api/brief' as const;
@@ -107,6 +116,8 @@ export interface BriefSnapshot {
   readonly plugins: BriefPlugins; readonly decide_count: number; readonly decide_truncated: boolean;
   readonly snoozed_count: number; readonly dismissed_count?: number; readonly next_expiry_ms: number | null;
   readonly decide: readonly BriefDecideItem[];
+  readonly active?: readonly BriefActiveItem[];
+  readonly sources?: readonly string[];
   readonly answered?: readonly BriefAnsweredItem[];
 }
 export interface BriefSyncLike { readonly storeId?: string; readonly phase?: string; readonly storeEpoch?: number; readonly authRequired?: boolean }
@@ -117,47 +128,22 @@ export interface BriefFilteredView {
   readonly waiting: readonly BriefDecideItem[];
   readonly attention: readonly BriefDecideItem[];
   readonly decide: readonly BriefDecideItem[];
+  readonly active: readonly BriefActiveItem[];
   readonly totalMatches: number;
 }
 export interface BriefReplyRequest { readonly method: string; readonly path: string; readonly body: Record<string, unknown>; readonly resolves: boolean; readonly clearWait?: BriefAction }
 export interface BriefSnoozePreset { readonly id: string; readonly label: string; readonly untilMs: number }
 
-export const BRIEF_SEARCH_TAGS: readonly PageSearchTag[] = Object.freeze(([
-  ['waiting', 'Items waiting on me', 'message-circle'],
-  ['attention', 'Blocked work and intake triage', 'alert-circle'],
-  ['approval', 'Pending approvals'],
-  ['decision', 'Questions and decisions'],
-  ['review', 'Reviews awaiting verdict'],
-  ['blocked', 'Halted work and failing gates'],
-  ['triage', 'Manual intake triage'],
-] as const).map(([tag, description, icon]) => ({ tag, description, icon: icon ?? KIND_META[tag as BriefDecideKind].icon })));
-
-const pl = (n: number, w: string): string => `${n} ${w}${n === 1 ? '' : 's'}`;
-
-export function parseBriefResponse(r: unknown): BriefSnapshot | null {
-  if (
-    !isRec(r) || r['ok'] !== true || r['schema_version'] !== 1
-    || !isNum(r['decide_count']) || !isNum(r['now_ms']) || !isNum(r['head_seq'])
-    || !isRec(r['plugins']) || !isArr(r['decide'])
-  ) return null;
-  return r as unknown as BriefSnapshot;
-}
-
-export function pickNextDecideId(ids: readonly string[], id: string): string {
-  const i = ids.indexOf(id);
-  return i < 0 || ids.length < 2 ? '' : (ids[i + 1] ?? ids[i - 1] ?? '');
-}
-
 const dTags = (d: BriefDecideItem): string[] => [isWaitingKind(d.kind) ? 'waiting' : 'attention', d.kind, `p${d.priority}`, d.source];
 
 export function filterBriefView(snap: BriefSnapshot, rawQ: string): BriefFilteredView {
   const q = rawQ.trim();
-  const pack = (hasFilter: boolean, items: readonly BriefDecideItem[]): BriefFilteredView => {
+  const pack = (hasFilter: boolean, items: readonly BriefDecideItem[], active: readonly BriefActiveItem[]): BriefFilteredView => {
     const { waiting, attention } = partitionBriefDecide(items);
     const decide = [...waiting, ...attention];
-    return { hasFilter, waiting, attention, decide, totalMatches: decide.length };
+    return { hasFilter, waiting, attention, decide, active, totalMatches: decide.length + active.length };
   };
-  if (!q) return pack(false, snap.decide);
+  if (!q) return pack(false, snap.decide, snap.active ?? []);
   const { tags, rest } = splitSearchTagTokens(q), nd = rest.trim().toLowerCase();
   return pack(true, snap.decide.filter((d) => {
     if (tags.length && !matchesSearchTags(dTags(d), tags)) return false;
@@ -165,7 +151,7 @@ export function filterBriefView(snap: BriefSnapshot, rawQ: string): BriefFiltere
     const c = d.card;
     return [d.title, d.summary, d.kind, d.source, ...(d.options ?? []), ...(isRec(c) ? Object.values(c) : [])]
       .some((p) => isStr(p) && p.toLowerCase().includes(nd));
-  }));
+  }), filterBriefActive(snap.active, tags, nd, matchesSearchTags));
 }
 
 const EMPTY_HID: ReadonlyMap<string, string> = new Map();
@@ -176,17 +162,6 @@ function applyOverlay(b: BriefSnapshot | null, hidden: ReadonlyMap<string, strin
   const decide_count = Math.max(0, b.decide_count - (b.decide.length - decide.length));
   return { ...b, decide_count, decide_truncated: decide_count > decide.length, decide };
 }
-
-export const isBriefDelta = (ev: WaitingStoreDeltaEvent): boolean => ev.kind === 'resync' || !!ev.ops?.some((op) => {
-  if (op.kind === 'put_node') {
-    const id = op.node.id;
-    if (id.startsWith('blob:') || id.startsWith('lock-')) return false;
-    if (id.startsWith('agent:')) return op.node.tags.some((t) => t.startsWith('waiting:') || t.startsWith('attention:'));
-    return !id.startsWith('state:') || /flywheel|merge_train|promote_train|task_dispatch/.test(id);
-  }
-  if (op.kind === 'set_tags' || op.kind === 'delete_node') return !op.id.startsWith('blob:') && !op.id.startsWith('lock-');
-  return op.kind === 'emit_event' && /^(?:wait|flywheel|task|review|plugin|decision)\./.test(op.eventKind);
-});
 
 type AdvFn = (fromId: string, nextId: string, meta: { readonly fromReply: boolean }) => void;
 export interface BriefControllerOptions {
@@ -199,9 +174,11 @@ export interface BriefControllerOptions {
 export interface BriefController {
   readonly projected: ReadonlySignal<BriefSnapshot | null>; readonly loading: ReadonlySignal<boolean>; readonly error: ReadonlySignal<string>;
   readonly actionTick: ReadonlySignal<number>;
+  readonly sources: ReadonlySignal<readonly string[] | null>;
   readonly client: Pick<ImpClient, 'fetch'> | null; readonly getStoreId: () => string; readonly getCache: () => SwarmOfflineCacheLike | null;
   readonly now: () => number; readonly isOffline: () => boolean;
   setActive(active: boolean): void;
+  setSources(next: readonly string[] | null, refreshNow?: boolean): void;
   setAdvanceHandler(fn: AdvFn | null, sig: AbortSignal, getIds?: () => readonly string[]): void;
   pickNextId(id: string): string;
   getActionState(item: BriefDecideItem, action: BriefAction, nowMs?: number): BriefActionUiState;
@@ -233,7 +210,7 @@ export function createBriefController(opts: BriefControllerOptions): BriefContro
     isOffline() && (toasts.emit({ title: `${lbl} unavailable offline`, ...(oneWay ? { description: 'E_OFFLINE_ONE_WAY' } : {}), tone: 'warn' }), true);
 
   const base = signal<BriefSnapshot | null>(null), hidden = signal<ReadonlyMap<string, string>>(EMPTY_HID), loading = signal(false), error = signal('');
-  const actionTick = signal(0);
+  const actionTick = signal(0), sources = signal<readonly string[] | null>(null);
   const projected = computed(() => applyOverlay(base.value, hidden.value));
   const busy = new Set<string>(), inFlight = new Map<string, string>();
   const localDone = new Map<string, BriefLocalActionDone>();
@@ -319,7 +296,9 @@ export function createBriefController(opts: BriefControllerOptions): BriefContro
   const hydrateFromCache = (): boolean => {
     if (blocked()) return false;
     const hit = peekSwarmSnap(getCache(), BRIEF_SNAP_NAME, getStoreId(), parseBriefResponse);
-    return !!hit && (accept(hit, false, true), true);
+    const ov = sources.peek();
+    if (!hit || (ov !== null && !sameSourceList(hit.sources, ov))) return false;
+    accept(hit, false, true); return true;
   };
 
   const refresh = async (ro?: { readonly invalidate?: boolean }): Promise<BriefSnapshot | null> => {
@@ -331,7 +310,7 @@ export function createBriefController(opts: BriefControllerOptions): BriefContro
     loading.value = true;
     try {
       const r = await fetchSwarmSnap<BriefSnapshot | null>({
-        client, url: withStoreId(BRIEF_API_PATH, sid), snapName: BRIEF_SNAP_NAME, storeId: sid, cache, signal: ac.signal,
+        client, url: withBriefSources(withStoreId(BRIEF_API_PATH, sid), sources.peek()), snapName: BRIEF_SNAP_NAME, storeId: sid, cache, signal: ac.signal,
         fallbackOnError: !ro?.invalidate && !base.peek(),
         getSeq: (d) => d?.head_seq, map: parseBriefResponse,
       });
@@ -533,11 +512,16 @@ export function createBriefController(opts: BriefControllerOptions): BriefContro
   }
 
   return {
-    projected, loading, error, actionTick, client, getStoreId, getCache, now, isOffline,
+    projected, loading, error, actionTick, sources, client, getStoreId, getCache, now, isOffline,
     setActive(n) {
       if (active === n) return;
       active = n; syncBadge();
       if (n) { const wasExp = expAtMs !== null && expAtMs <= now(); armExp(expAtMs, undefined, wasExp); if (!wasExp) sched(); } else clrT();
+    },
+    setSources(next, refreshNow = true) {
+      if (sameSourceList(sources.peek(), next)) return;
+      sources.value = next;
+      if (refreshNow) void refresh({ invalidate: true });
     },
     setAdvanceHandler(fn, hs, getIds) {
       adv = fn; getVisIds = getIds ?? null;
@@ -734,24 +718,6 @@ interface ActRow {
   secSlot: ResolvedCardAction | undefined;
 }
 
-export function resolveBriefMountRefresh(
-  hydrated: boolean,
-  snap: BriefSnapshot | null,
-  cache: SwarmOfflineCacheLike | null,
-  storeId: string,
-  nowMs: number,
-  offline = false,
-): 'skip' | 'refresh' | 'invalidate' {
-  if (!hydrated || !snap) return 'refresh';
-  if (offline) return 'skip';
-  if (isNum(snap.next_expiry_ms) && snap.next_expiry_ms <= nowMs) return 'invalidate';
-  const cExt = cache as (SwarmOfflineCacheLike & { readonly isUrlFresh?: (u: string) => boolean }) | null;
-  if (cacheMatchesStore(cache, storeId) && typeof cExt?.isUrlFresh === 'function') {
-    try { if (cExt.isUrlFresh(withStoreId(BRIEF_API_PATH, storeId))) return 'skip'; } catch {}
-  }
-  return 'refresh';
-}
-
 export function createSwarmBriefFactory(opts: SwarmBriefMountOptions = {}): WidgetFactory {
   return (root: HTMLElement, ctx: WidgetContext): void => {
     const sig = ctx.signal; if (sig.aborted) return;
@@ -787,23 +753,25 @@ export function createSwarmBriefFactory(opts: SwarmBriefMountOptions = {}): Widg
     onAct(cClr, () => setQ(''), sig); onAct(retry, () => { void ctl.refresh({ invalidate: true }); }, sig);
 
     const wList = mkEl(doc, 'div', 'sb-col sb-g2', 'waiting-list'), wSec = mkSec('waiting-section', wList);
-    const aList = mkEl(doc, 'div', 'sb-col sb-g2', 'attention-list'), aSec = mkSec('attention-section', aList);
+    const actList = mkEl(doc, 'div', 'sb-act-list', 'active-list'), actSec = mkSec('active-section', actList);
     const truncNote = mkEl(doc, 'div', 'sb-meta', 'truncation-note', true);
     const zero = mkEl<ImpStateCard>(doc, 'imp-state-card', '', 'zero-state', true);
-    zero.kind = 'empty'; zero.icon = 'check-circle'; zero.title = 'Nothing needs you';
+    zero.kind = 'empty'; zero.icon = 'check-circle'; zero.title = BRIEF_EMPTY_TITLE;
     const ansStrip = mkEl(doc, 'section', 'imp-decision-card-answered-strip', 'answered-strip', true);
     const ansStub = (a: BriefAnsweredItem): BriefDecideItem =>
       ({ id: a.id, revision: 'ans', title: a.headline, summary: '', detail: {} }) as unknown as BriefDecideItem;
 
     const menu = mkSnoozeMenu(doc, 'brief-snooze-menu', sig);
     const optMenu = mkSnoozeMenu(doc, 'brief-options-menu', sig, 'Decision options');
-    scroll.append(fBar, loader.el, card, wSec, aSec, truncNote, zero, ansStrip);
-    wrap.append(scroll, menu, optMenu);
+    const saveSources = bindBriefSourcesPref(ctx.state, ctl.getStoreId, (next, init) => ctl.setSources(next, !init), sig);
+    const srcBar = mountBriefSourcesBar(doc, { signal: sig, onChange: saveSources, onOpen: closeMenus });
+    scroll.append(srcBar.bar, fBar, loader.el, card, wSec, actSec, truncNote, zero, ansStrip);
+    wrap.append(scroll, menu, optMenu, srcBar.pop);
     root.replaceChildren(wrap);
     const sticky = attachStickySections(scroll, { signal: sig });
 
-    const wMap = new Map<string, ActRow>(), aMap = new Map<string, ActRow>();
-    const findRow = (id: string): HTMLElement | null => (wMap.get(id) ?? aMap.get(id))?.main ?? null;
+    const wMap = new Map<string, ActRow>(), actMap = new Map<string, BriefActiveRow>();
+    const findRow = (id: string): HTMLElement | null => wMap.get(id)?.main ?? null;
 
     const focusRow = (id: string, fromDetail = false): void => {
       const edBlk = (): boolean => {
@@ -864,15 +832,15 @@ export function createSwarmBriefFactory(opts: SwarmBriefMountOptions = {}): Widg
       rowSelector: '.sb-sw',
       surfaceSelector: 'imp-decision-card.sb-row',
       allowSurfaceSelector: 'button.imp-decision-card-main',
-      canStart: () => !menu.open && !optMenu.open,
+      canStart: () => !menu.open && !optMenu.open && !srcBar.pop.open,
       resolveRow: (rowEl) => {
         const id = rowEl.dataset['key'] ?? '';
-        const entry = id ? (wMap.get(id) ?? aMap.get(id)) : undefined;
+        const entry = id ? wMap.get(id) : undefined;
         return entry ? resolveBriefSwipeActions(entry.item) : null;
       },
       onCommit: ({ row, side, tier, action }) => {
         const id = row.dataset['key'] ?? '';
-        const entry = id ? (wMap.get(id) ?? aMap.get(id)) : undefined;
+        const entry = id ? wMap.get(id) : undefined;
         if (!entry) return;
         const liveSlot = resolveBriefSwipeActions(entry.item)[side]?.[tier];
         if (liveSlot && liveSlot.id === action.id && liveSlot.door === action.door) runSlot(entry.item, liveSlot);
@@ -999,7 +967,7 @@ export function createSwarmBriefFactory(opts: SwarmBriefMountOptions = {}): Widg
       if (activeItem.peek() !== fromId) return;
       navBrief(ctx, { view: 'brief', item: nextId, replace: true });
       if (!meta.fromReply) focusRow(nextId);
-      if (!nextId) announce('Nothing needs you', 'polite', doc);
+      if (!nextId) announce(BRIEF_EMPTY_TITLE, 'polite', doc);
     }, sig, () => fvSig.peek()?.decide.map((d) => d.id) ?? []);
 
     let prevItem = activeItem.peek(), lastQ = '';
@@ -1024,12 +992,20 @@ export function createSwarmBriefFactory(opts: SwarmBriefMountOptions = {}): Widg
         fChips.replaceChildren(...chips);
       }
 
+      const srcOv = ctl.sources.value;
+      const selSrc = resolveBriefSources(srcOv ?? snap?.sources ?? null, null, { plugins: snap?.plugins ?? null });
+      srcBar.sync(
+        snap ? formatBriefSummary(snap.decide_count, snap.active?.length ?? 0, snap.snoozed_count) : '',
+        selSrc,
+        snap?.plugins ?? null,
+      );
+
       if (!snap || !fv) {
         closeMenus();
-        wSec.hidden = aSec.hidden = truncNote.hidden = zero.hidden = true;
+        wSec.hidden = actSec.hidden = truncNote.hidden = zero.hidden = true;
         renderAnsweredDecisionStrip(doc, [], { host: ansStrip });
-        wMap.clear(); aMap.clear();
-        for (const el of [wList, aList]) if (el.firstChild) el.replaceChildren();
+        wMap.clear(); actMap.clear();
+        for (const el of [wList, actList]) if (el.firstChild) el.replaceChildren();
         if (err && !isLoad && !off) {
           loader.sync(false, scroll); wrap.dataset['loadState'] = 'error';
           showCard('error', 'Could not load Brief', err, false, true);
@@ -1047,17 +1023,17 @@ export function createSwarmBriefFactory(opts: SwarmBriefMountOptions = {}): Widg
         wrap.dataset['loadState'] = 'empty-filtered';
         showCard('empty', 'No matching items', `Nothing in Brief matches "${q}".`, true, false);
       } else {
-        wrap.dataset['loadState'] = !snap.decide_count && !fv.decide.length && !fv.hasFilter ? 'empty' : 'content';
+        wrap.dataset['loadState'] = !snap.decide_count && !fv.decide.length && !fv.active.length && !fv.hasFilter ? 'empty' : 'content';
         hideCard();
       }
 
-      syncActList(wMap, wList, fv.waiting, sel, nowMs);
-      wSec.hidden = !fv.waiting.length;
-      if (fv.waiting.length) setT(wSec, `Waiting on me (${fv.waiting.length})`);
+      syncActList(wMap, wList, fv.decide, sel, nowMs);
+      wSec.hidden = !fv.decide.length;
+      if (fv.decide.length) setT(wSec, `${BRIEF_WAITING_LABEL} (${fv.decide.length})`);
 
-      syncActList(aMap, aList, fv.attention, sel, nowMs);
-      aSec.hidden = !fv.attention.length;
-      if (fv.attention.length) setT(aSec, `Needs attention (${fv.attention.length})`);
+      syncBriefActiveList(doc, actList, actMap, fv.active, nowMs, relTime, (a) => goRoute(ctx, snap, a.route), sig);
+      actSec.hidden = !fv.active.length;
+      if (fv.active.length) setT(actSec, `${BRIEF_ACTIVE_LABEL} (${fv.active.length})`);
 
       const isTrunc = (snap.decide_truncated || snap.decide_count > snap.decide.length) && snap.decide.length > 0;
       truncNote.hidden = !isTrunc || (fv.hasFilter && !fv.totalMatches);
@@ -1067,9 +1043,9 @@ export function createSwarmBriefFactory(opts: SwarmBriefMountOptions = {}): Widg
           : `Showing ${snap.decide.length} of ${snap.decide_count} items.`);
       }
 
-      zero.hidden = fv.hasFilter || fv.decide.length > 0 || snap.decide_count > 0;
+      zero.hidden = fv.hasFilter || fv.decide.length > 0 || snap.decide_count > 0 || fv.active.length > 0;
       if (!zero.hidden) {
-        const ds = snap.snoozed_count ? `${pl(snap.snoozed_count, 'snoozed item')} will return when due.` : 'All decisions and approvals are clear.';
+        const ds = formatBriefZeroDesc(selSrc.size, snap.snoozed_count);
         if (zero.description !== ds) zero.description = ds;
       }
 
@@ -1095,15 +1071,18 @@ export function createSwarmBriefFactory(opts: SwarmBriefMountOptions = {}): Widg
       getTags: () => BRIEF_SEARCH_TAGS, getFilter: () => querySig.peek(), applyFilter: setQ, clearFilter: () => setQ(''),
       getItems: (): PageSearchItem[] => {
         const s = ctl.projected.peek(); if (!s) return [];
-        return orderBriefDecide(s.decide).map((d) => {
-          const km = KIND_META[d.kind] ?? KIND_META.decision, rc = resolveBriefCard(d);
-          return {
-            id: d.id, label: rc.title, description: rc.why || rc.prompt || d.summary,
-            category: isWaitingKind(d.kind) ? 'Waiting on me' : 'Needs attention',
-            badge: rc.kindLabel, icon: km.icon, tags: dTags(d),
-            onSelect: () => openItem(d.id), resolveTarget: () => findRow(d.id),
-          };
-        });
+        return [
+          ...orderBriefDecide(s.decide).map((d) => {
+            const km = KIND_META[d.kind] ?? KIND_META.decision, rc = resolveBriefCard(d);
+            return {
+              id: d.id, label: rc.title, description: rc.why || rc.prompt || d.summary,
+              category: BRIEF_WAITING_LABEL,
+              badge: rc.kindLabel, icon: km.icon, tags: dTags(d),
+              onSelect: () => openItem(d.id), resolveTarget: () => findRow(d.id),
+            };
+          }),
+          ...activeSearchItems(s.active, (a) => goRoute(ctx, s, a.route), actMap),
+        ];
       },
     }, sig);
 
@@ -1141,7 +1120,7 @@ export function createSwarmBriefFactory(opts: SwarmBriefMountOptions = {}): Widg
 
     ctl.setActive(true);
     const hydrated = ctl.hydrateFromCache();
-    const mode = resolveBriefMountRefresh(hydrated, ctl.projected.peek(), ctl.getCache(), ctl.getStoreId(), ctl.now(), ctl.isOffline());
+    const mode = resolveBriefMountRefresh(hydrated, ctl.projected.peek(), ctl.getCache(), ctl.getStoreId(), ctl.now(), ctl.isOffline(), ctl.sources.peek());
     if (mode !== 'skip' && !ctl.loading.peek()) void ctl.refresh(mode === 'invalidate' ? { invalidate: true } : undefined);
   };
 }

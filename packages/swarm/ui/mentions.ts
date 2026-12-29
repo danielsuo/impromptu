@@ -684,7 +684,7 @@ function buildChannelBadgeActions(
   };
   const badgeAction = mk(toggle.isActive, toggle.onToggle, `${m > 0 ? `${u - m} other unread (${u} total)` : `${u} unread`}, filter unread`, 'Unread', 'unread', 'unread')!;
   const mentionBadgeAction = mk(toggle.isMentionsActive, toggle.onToggleMentions, `${m} unread ${m === 1 ? 'mention' : 'mentions'}, filter mentions`, 'Mentions', 'unread mentions', 'mentions');
-  const waitingBadgeAction = mk(toggle.isWaitingActive, toggle.onToggleWaiting, `${w} waiting on you, filter waiting on you`, 'Waiting on you', 'waiting on you', 'waiting');
+  const waitingBadgeAction = mk(toggle.isWaitingActive, toggle.onToggleWaiting, `${w} ${w === 1 ? 'needs' : 'need'} you, filter needs you`, 'Needs you', 'needs you', 'waiting');
   return {
     badgeIcon: UNREAD_BADGE_ICON,
     badgeAction,

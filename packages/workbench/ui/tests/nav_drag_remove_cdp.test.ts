@@ -280,6 +280,8 @@ describe('drag-off-bar and hold nav icon removal CDP (task-480)', { skip: SKIP }
     await cdp.send('Page.navigate', { url: `${baseUrl}/` });
     await waitFor(READY_EXPR, 'workbench ready');
     await ev('await window.__impWorkbench.state.ready;');
+    assert.deepEqual(await getSlots(), ['chat', 'brief', 'settings'], 'simplified default nav slots');
+    await ev(`for (const id of ['tasks', 'agents', 'quota']) window.__impWorkbench.nav.setPinned(id, true, { silent: true });`);
     const initial = await getSlots();
     assert.ok(initial.includes('tasks') && initial.includes('brief') && initial.includes('chat'), `expected core slots: ${initial}`);
     assert.equal(initial.includes('drafts') || initial.includes('views'), false, `drafts/views omitted by default: ${initial}`);
@@ -342,7 +344,7 @@ describe('drag-off-bar and hold nav icon removal CDP (task-480)', { skip: SKIP }
     await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: chatPt.x, y: chatPt.y - 4, button: 'left', clickCount: 1 });
     assert.equal((await getSlots())[0], 'tasks', 'disarmed drag resumes live reorder');
     await assertCleanDragState('drag-back-reorder');
-    await ev(`window.__impWorkbench.nav.reset({ silent: true });`);
+    await ev(`window.__impWorkbench.nav.reset({ silent: true }); for (const id of ['tasks', 'agents', 'quota']) window.__impWorkbench.nav.setPinned(id, true, { silent: true });`);
     assert.deepEqual(await getSlots(), initial);
 
     // (c) Escape, pointercancel, and window blur cancel cleanly while armed with 0 mutation,
@@ -415,7 +417,7 @@ describe('drag-off-bar and hold nav icon removal CDP (task-480)', { skip: SKIP }
     await ev('await window.__impWorkbench.state.ready;');
     assert.equal((await getSlots()).includes('tasks'), false, 'unpinned view stays removed across reload');
     // Re-run remove on active view + Undo to verify exact-slot restoration + reload persistence.
-    await ev(`window.__impWorkbench.nav.reset({ silent: true }); window.__impWorkbench.navigateView('tasks');`);
+    await ev(`window.__impWorkbench.nav.reset({ silent: true }); for (const id of ['tasks', 'agents', 'quota']) window.__impWorkbench.nav.setPinned(id, true, { silent: true }); window.__impWorkbench.navigateView('tasks');`);
     await waitFor(`window.__impWorkbench.view.peek() === 'tasks'`, 'tasks active');
     await clearToasts();
     const tasksPt2 = await boxOf('#imp-wb-nav button[data-slot-id="tasks"]');
@@ -457,7 +459,7 @@ describe('drag-off-bar and hold nav icon removal CDP (task-480)', { skip: SKIP }
     await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: rtlOffX, y: rtlBrief.y, button: 'left', clickCount: 1 });
     await waitFor(`!document.querySelector('#imp-wb-nav button[data-slot-id="brief"]')`, 'RTL collapsed rail unpinned brief');
     await assertCleanDragState('rtl-collapsed-rm');
-    await ev(`document.documentElement.removeAttribute('dir'); delete document.documentElement.dataset.motion; window.__impWorkbench.nav.reset({ silent: true }); await window.__impWorkbench.dispatcher.dispatch('workbench.nav.toggle_rail', { expanded: true });`);
+    await ev(`document.documentElement.removeAttribute('dir'); delete document.documentElement.dataset.motion; window.__impWorkbench.nav.reset({ silent: true }); for (const id of ['tasks', 'agents', 'quota']) window.__impWorkbench.nav.setPinned(id, true, { silent: true }); await window.__impWorkbench.dispatcher.dispatch('workbench.nav.toggle_rail', { expanded: true });`);
     await cdp.send('Emulation.setEmulatedMedia', { features: [] });
 
     // Mid-drag viewport resize across rail -> mobile tier cancels armed drag cleanly with 0 mutation.
@@ -537,10 +539,10 @@ describe('drag-off-bar and hold nav icon removal CDP (task-480)', { skip: SKIP }
       }
     }
     if (hasViews) {
-      await ev(`const r = window.__impWorkbench.nav.setPinned('v_drag-rm-ops', false, { silent: true }); if (r.settled) await r.settled; window.__impWorkbench.nav.reset({ silent: true });`);
+      await ev(`const r = window.__impWorkbench.nav.setPinned('v_drag-rm-ops', false, { silent: true }); if (r.settled) await r.settled; window.__impWorkbench.nav.reset({ silent: true }); for (const id of ['tasks', 'agents', 'quota']) window.__impWorkbench.nav.setPinned(id, true, { silent: true });`);
       await waitFor(`!document.querySelector('#imp-wb-nav button[data-slot-id="v_drag-rm-ops"]')`, 'v_drag-rm-ops cleaned up');
     } else {
-      await ev(`window.__impWorkbench.nav.reset({ silent: true });`);
+      await ev(`window.__impWorkbench.nav.reset({ silent: true }); for (const id of ['tasks', 'agents', 'quota']) window.__impWorkbench.nav.setPinned(id, true, { silent: true });`);
     }
 
     // (g) Tablet/touch rail (1024x768 + overflowing 1024x280): idle vertical scroll preserved,
@@ -580,7 +582,7 @@ describe('drag-off-bar and hold nav icon removal CDP (task-480)', { skip: SKIP }
       assert.equal(await ev<number>(`return window.__pcRail;`), 0, '1024x768 touch rail 0 pointercancel');
       await assertCleanDragState('touch-rail-1g');
       assert.equal(await navTouchAction(), 'pan-y', 'touch rail restores pan-y after 1-gesture release');
-      await ev(`window.__impWorkbench.nav.reset({ silent: true });`);
+      await ev(`window.__impWorkbench.nav.reset({ silent: true }); for (const id of ['tasks', 'agents', 'quota']) window.__impWorkbench.nav.setPinned(id, true, { silent: true });`);
 
       // Customize -> Edit bar on touch rail: no strip, no trapped state on outside tap, Escape,
       // blur, visibilitychange (before & during drag), tap-without-drag, unarmed snap-back,
@@ -642,7 +644,7 @@ describe('drag-off-bar and hold nav icon removal CDP (task-480)', { skip: SKIP }
       await waitFor(`!document.querySelector('#imp-wb-nav button[data-slot-id="brief"]')`, 'touch rail edit-mode removed brief');
       await assertCleanDragState('touch-rail-edit-bar');
       assert.equal(await navTouchAction(), 'pan-y', 'touch rail restores pan-y after Edit bar drag-off');
-      await ev(`window.__impWorkbench.nav.reset({ silent: true });`);
+      await ev(`window.__impWorkbench.nav.reset({ silent: true }); for (const id of ['tasks', 'agents', 'quota']) window.__impWorkbench.nav.setPinned(id, true, { silent: true });`);
       await setVp(1440, 900, false);
     }
 
@@ -665,7 +667,7 @@ describe('drag-off-bar and hold nav icon removal CDP (task-480)', { skip: SKIP }
     assert.deepEqual(await getSlots(), ['chat'], 'last remaining icon cannot be removed');
     await assertCleanDragState('last-icon-protected');
     assert.equal(await navTouchAction(), 'pan-y', 'Keep 1 snap-back restores rail pan-y');
-    await ev(`window.__impWorkbench.nav.reset({ silent: true });`);
+    await ev(`window.__impWorkbench.nav.reset({ silent: true }); for (const id of ['tasks', 'agents', 'quota']) window.__impWorkbench.nav.setPinned(id, true, { silent: true });`);
   });
 
   it('2. mobile bottom bar (375x812 & 443x862 incl. iOS host): strip-free 1-gesture fast swipe & ~44px pull, release-to-dismiss, More->Customize->Edit bar exits & direct Unpin, Undo & Customize non-removable', async () => {
@@ -674,7 +676,7 @@ describe('drag-off-bar and hold nav icon removal CDP (task-480)', { skip: SKIP }
       await ev(`
         if (${ios}) document.documentElement.dataset.impHost = 'ios';
         else delete document.documentElement.dataset.impHost;
-        window.__impWorkbench.nav.reset({ silent: true });
+        window.__impWorkbench.nav.reset({ silent: true }); for (const id of ['tasks', 'agents', 'quota']) window.__impWorkbench.nav.setPinned(id, true, { silent: true });
         window.__pcMob = 0;
         const nav = document.getElementById('imp-wb-nav');
         if (!nav.__pcHooked) { nav.__pcHooked = true; nav.addEventListener('pointercancel', () => { window.__pcMob++; }, { passive: true }); }

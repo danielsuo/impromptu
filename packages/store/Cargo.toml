@@ -102,6 +102,7 @@ subtle.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true

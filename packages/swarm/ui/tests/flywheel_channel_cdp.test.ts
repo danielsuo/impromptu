@@ -4639,7 +4639,7 @@ describe(
         assert.equal(seeded.pressed, 'false');
         assert.equal(seeded.countText, '3');
         assert.equal(seeded.icon, 'hourglass');
-        assert.equal(seeded.ariaLabel, '3 waiting on you, filter waiting on you');
+        assert.equal(seeded.ariaLabel, '3 need you, filter needs you');
         assert.equal(seeded.borderStyle, 'dashed', 'unselected >0 wait uses non-color dashed border cue');
         assert.equal(seeded.topH, rest.topH, 'topbar height stays invariant between 0 and >0 waits');
         assert.equal(
@@ -4804,7 +4804,7 @@ describe(
         assert.equal(emptyFiltered.tone, 'warn');
         assert.equal(emptyFiltered.variant, 'solid');
         assert.equal(emptyFiltered.countText, '0');
-        assert.equal(emptyFiltered.stateDesc, 'Nothing is waiting on you in this channel.');
+        assert.equal(emptyFiltered.stateDesc, 'Nothing needs you in this channel.');
         assert.equal(emptyFiltered.clearVisible, true);
         await clickCenter(cdp, '#pane-chat .swarm-feed-state [data-action="reset-filter"]');
         await waitFor(cdp, `!document.querySelector('${btnSel}:not([hidden])') && !new URLSearchParams(window.location.search).get('filter') && (document.querySelector('#pane-chat imp-feed')?.items ?? []).length === 2`, 'Clear filter restores stream and hides 0 chip');
@@ -5291,7 +5291,7 @@ describe(
         await waitFor(cdp, `window.__t6346.wb.params.peek().thread === 'msg-w-task' && (document.querySelector('#pane-chat-detail .swarm-thread[data-open="true"] [data-part="thread-waiting"] button.swarm-wait-action')?.getBoundingClientRect().width ?? 0) > 0`, 'Space opens task-wait thread');
         assert.equal(
           await cdp.eval<string | null>(`document.querySelector('#pane-chat-detail [data-part="thread-waiting"] button.swarm-wait-action')?.getAttribute('aria-label') ?? null`),
-          'Waiting on you — open task-w-1',
+          'Needs you — open task-w-1',
         );
         await clickCenter(cdp, '#pane-chat-detail [data-part="thread-waiting"] button.swarm-wait-action');
         await waitFor(cdp, `window.__t6346.wb.params.peek().view === 'tasks' && window.__t6346.wb.params.peek().task === 'task-w-1'`, 'task-only wait navigates to linked task');

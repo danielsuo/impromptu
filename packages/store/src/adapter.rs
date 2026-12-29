@@ -165,11 +165,15 @@ pub fn read_identity_principal(cfg_path: Option<&Path>) -> Result<Option<String>
     Ok(Some(trimmed.to_string()))
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StoreConfig {
     pub backend: Option<String>,
     pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url_file: Option<String>,
     pub principal: Option<String>,
     pub role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -193,6 +197,33 @@ pub struct StoreConfig {
     pub attachments: Vec<StoreAttachment>,
     #[serde(flatten)]
     pub plugins: BTreeMap<String, Value>,
+}
+
+impl std::fmt::Debug for StoreConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let plugin_keys: Vec<&String> = self.plugins.keys().collect();
+        f.debug_struct("StoreConfig")
+            .field("backend", &self.backend)
+            .field("path", &self.path.as_deref().map(redact_store_url_secrets))
+            .field("url", &self.url.as_deref().map(redact_store_url_secrets))
+            .field("url_file", &self.url_file)
+            .field("principal", &self.principal)
+            .field("role", &self.role)
+            .field("profile", &self.profile)
+            .field("client_only", &self.client_only)
+            .field("schema_mode", &self.schema_mode)
+            .field("watch", &self.watch)
+            .field("watch_targets", &self.watch_targets)
+            .field("watch_kinds", &self.watch_kinds)
+            .field("watch_mentions", &self.watch_mentions)
+            .field("watch_tags", &self.watch_tags)
+            .field("since_seq", &self.since_seq)
+            .field("turn", &self.turn)
+            .field("exclude_self", &self.exclude_self)
+            .field("attachments_len", &self.attachments.len())
+            .field("plugin_keys", &plugin_keys)
+            .finish()
+    }
 }
 
 fn validate_attachment_store_uid(att: &mut StoreAttachment) -> Result<(), String> {
@@ -283,6 +314,8 @@ impl StoreConfig {
         CoreStoreSection {
             backend: self.backend.clone(),
             path: self.path.clone(),
+            url: self.url.clone(),
+            url_file: self.url_file.clone(),
             schema_mode: self.schema_mode,
             plugins: self.plugins.clone(),
         }
@@ -1157,6 +1190,191 @@ pub use impromptu_core::state::{
     redact_uri_passwords_in_text, REDACTED_URI_PASSWORD,
 };
 
+/// Shared multi-backend Store URL environment variable (`sqlite://`, `memory://`, `http(s)://`,
+/// `postgres(ql)://`, or `<plugin>://`). Mutually exclusive with [`STORE_ENV_URL_FILE`].
+pub const STORE_ENV_URL: &str = "IMP_STORE_URL";
+/// Path to a regular file holding the primary Store URL (keeps credentials out of `argv` and env).
+pub const STORE_ENV_URL_FILE: &str = "IMP_STORE_URL_FILE";
+/// Path to a regular file holding the Store password when omitted from the URL (e.g. PostgreSQL).
+pub const STORE_ENV_PASSWORD_FILE: &str = "IMP_STORE_PASSWORD_FILE";
+/// Environment variable holding a Bearer token for remote `http(s)://` Store connections.
+pub const STORE_ENV_TOKEN: &str = "IMP_STORE_TOKEN";
+/// Path to a regular file holding a Bearer token for remote `http(s)://` Store connections.
+pub const STORE_ENV_TOKEN_FILE: &str = "IMP_STORE_TOKEN_FILE";
+/// Maximum size of a Store URL or token secret file (64 KiB).
+pub const MAX_STORE_SECRET_FILE_BYTES: u64 = 64 * 1024;
+
+fn is_secret_uri_param_key(key_low: &str) -> bool {
+    matches!(
+        key_low,
+        "password"
+            | "passwd"
+            | "pwd"
+            | "token"
+            | "access_token"
+            | "refresh_token"
+            | "auth_token"
+            | "scope_token"
+            | "bearer"
+            | "api_key"
+            | "apikey"
+            | "secret"
+            | "client_secret"
+            | "key"
+            | "sig"
+            | "signature"
+    )
+}
+
+fn redact_secret_kv_pairs(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for (idx, pair) in segment.split('&').enumerate() {
+        if idx > 0 {
+            out.push('&');
+        }
+        let Some((k, v)) = pair.split_once('=') else {
+            out.push_str(pair);
+            continue;
+        };
+        let key_low = percent_decode_lossy(k).trim().to_ascii_lowercase();
+        out.push_str(k);
+        out.push('=');
+        if is_secret_uri_param_key(&key_low) && !v.is_empty() {
+            out.push_str(REDACTED_URI_PASSWORD);
+        } else {
+            out.push_str(v);
+        }
+    }
+    out
+}
+
+/// Parses a Store URI scheme into its canonical [`StoreBackendKind`], normalizing `https` to
+/// `http` (alongside `core`'s `postgresql` -> `postgres` normalization).
+pub(crate) fn backend_kind_for_scheme(scheme: &str) -> Result<StoreBackendKind, String> {
+    if scheme.eq_ignore_ascii_case("https") {
+        return Ok(StoreBackendKind::Plugin("http".into()));
+    }
+    StoreBackendKind::parse(scheme)
+}
+
+/// Redacts embedded URI userinfo passwords, `direct_url` credentials, and secret query/fragment
+/// parameters (`password`, `token`, `access_token`, `api_key`, `secret`, `bearer`, etc.) to
+/// `<redacted>`, leaving local filesystem paths and credential-free URIs untouched. Idempotent.
+pub fn redact_store_url_secrets(raw: &str) -> String {
+    let base = redact_store_uri(raw);
+    let trimmed_start = base.len() - base.trim_start().len();
+    let trimmed_end = base.trim_end().len();
+    if trimmed_start >= trimmed_end {
+        return base;
+    }
+    let trimmed = &base[trimmed_start..trimmed_end];
+    if parse_store_uri_scheme(trimmed).is_none() {
+        return base;
+    }
+    let (before_frag, frag) = match trimmed.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (trimmed, None),
+    };
+    let (head, query) = match before_frag.split_once('?') {
+        Some((h, q)) => (h, Some(q)),
+        None => (before_frag, None),
+    };
+    if query.is_none() && frag.is_none() {
+        return base;
+    }
+    let mut out = String::with_capacity(base.len());
+    out.push_str(&base[..trimmed_start]);
+    out.push_str(head);
+    if let Some(q) = query {
+        out.push('?');
+        out.push_str(&redact_secret_kv_pairs(q));
+    }
+    if let Some(f) = frag {
+        out.push('#');
+        out.push_str(&redact_secret_kv_pairs(f));
+    }
+    out.push_str(&base[trimmed_end..]);
+    out
+}
+
+/// Reads a bounded Store URL/token secret file into a zeroized-on-drop buffer, trimming
+/// surrounding whitespace and rejecting missing, non-regular, oversized, empty, or
+/// control-character-containing files without ever echoing file contents.
+pub fn read_store_secret_file(label: &str, path: &Path) -> Result<zeroize::Zeroizing<String>, String> {
+    use std::io::Read as _;
+    let raw_p = path.to_string_lossy();
+    let resolved = if raw_p.starts_with("~/") {
+        resolve_path(&raw_p).unwrap_or_else(|| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    // Stat before opening so pointing a secret-file path at a FIFO cannot block `File::open`.
+    let pre_meta = std::fs::metadata(&resolved)
+        .map_err(|e| format!("failed to stat {label} '{}': {e}", resolved.display()))?;
+    if !pre_meta.is_file() {
+        return Err(format!("{label} '{}' must be a regular file", resolved.display()));
+    }
+    let file = std::fs::File::open(&resolved)
+        .map_err(|e| format!("failed to open {label} '{}': {e}", resolved.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed to stat {label} '{}': {e}", resolved.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{label} '{}' must be a regular file", resolved.display()));
+    }
+    if meta.len() > MAX_STORE_SECRET_FILE_BYTES {
+        return Err(format!(
+            "{label} '{}' exceeds {MAX_STORE_SECRET_FILE_BYTES} bytes",
+            resolved.display()
+        ));
+    }
+    let mut buf = zeroize::Zeroizing::new(Vec::new());
+    file.take(MAX_STORE_SECRET_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read {label} '{}': {e}", resolved.display()))?;
+    if buf.len() as u64 > MAX_STORE_SECRET_FILE_BYTES {
+        return Err(format!(
+            "{label} '{}' exceeds {MAX_STORE_SECRET_FILE_BYTES} bytes",
+            resolved.display()
+        ));
+    }
+    let text = std::str::from_utf8(&buf)
+        .map_err(|_| format!("{label} '{}' is not valid UTF-8", resolved.display()))?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{label} '{}' is empty", resolved.display()));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(format!(
+            "{label} '{}' must not contain embedded control characters",
+            resolved.display()
+        ));
+    }
+    Ok(zeroize::Zeroizing::new(trimmed.to_string()))
+}
+
+/// Resolves `IMP_STORE_URL` or `IMP_STORE_URL_FILE` via `lookup`, failing closed when both are set
+/// or when `IMP_STORE_URL_FILE` cannot be read.
+pub fn resolve_store_url_from_env_lookup(
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<Option<zeroize::Zeroizing<String>>, String> {
+    let raw_url = lookup(STORE_ENV_URL).and_then(|v| opt_trimmed(Some(&v)));
+    let raw_file = lookup(STORE_ENV_URL_FILE).and_then(|v| opt_trimmed(Some(&v)));
+    match (raw_url, raw_file) {
+        (Some(_), Some(_)) => Err(format!(
+            "{STORE_ENV_URL} and {STORE_ENV_URL_FILE} are mutually exclusive"
+        )),
+        (Some(u), None) => {
+            if u.chars().any(char::is_control) {
+                return Err(format!("{STORE_ENV_URL} must not contain control characters"));
+            }
+            Ok(Some(zeroize::Zeroizing::new(u)))
+        }
+        (None, Some(f)) => read_store_secret_file(STORE_ENV_URL_FILE, Path::new(&f)).map(Some),
+        (None, None) => Ok(None),
+    }
+}
+
 fn percent_decode_lossy(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -1193,6 +1411,10 @@ pub struct StorePluginSection {
     pub database: Option<String>,
     pub target: Option<String>,
     pub uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url_file: Option<String>,
     pub scope: Option<String>,
     pub poll_ms: Option<u64>,
     #[serde(flatten)]
@@ -1203,9 +1425,11 @@ impl std::fmt::Debug for StorePluginSection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let extra_keys: Vec<&String> = self.extra.keys().collect();
         f.debug_struct("StorePluginSection")
-            .field("database", &self.database.as_deref().map(redact_store_uri))
-            .field("target", &self.target.as_deref().map(redact_store_uri))
-            .field("uri", &self.uri.as_deref().map(redact_store_uri))
+            .field("database", &self.database.as_deref().map(redact_store_url_secrets))
+            .field("target", &self.target.as_deref().map(redact_store_url_secrets))
+            .field("uri", &self.uri.as_deref().map(redact_store_url_secrets))
+            .field("url", &self.url.as_deref().map(redact_store_url_secrets))
+            .field("url_file", &self.url_file)
             .field("scope", &self.scope)
             .field("poll_ms", &self.poll_ms)
             .field("extra_keys", &extra_keys)
@@ -1216,21 +1440,61 @@ impl std::fmt::Debug for StorePluginSection {
 impl StorePluginSection {
     pub fn configured_target(&self) -> Option<String> {
         opt_trimmed(self.uri.as_deref())
+            .or_else(|| opt_trimmed(self.url.as_deref()))
             .or_else(|| opt_trimmed(self.target.as_deref()))
             .or_else(|| opt_trimmed(self.database.as_deref()))
+    }
+
+    pub fn has_configured_target(&self) -> bool {
+        self.configured_target().is_some() || opt_trimmed(self.url_file.as_deref()).is_some()
+    }
+
+    pub fn resolve_configured_target(&self, section_label: &str) -> Result<Option<String>, String> {
+        let inline = self.configured_target();
+        let file = opt_trimmed(self.url_file.as_deref());
+        match (inline, file) {
+            (Some(_), Some(_)) => Err(format!(
+                "ambiguous [{section_label}]: specify either url_file or uri/url/target/database, not both"
+            )),
+            (Some(t), None) => Ok(Some(t)),
+            (None, Some(f)) => read_store_secret_file(
+                &format!("[{section_label}].url_file"),
+                Path::new(&f),
+            )
+            .map(|s| Some(s.as_str().to_string())),
+            (None, None) => Ok(None),
+        }
     }
 }
 
 /// Pure `[store]` section parsed by `packages/store` and shared across `imp`/`ui`/store plugins.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct CoreStoreSection {
     pub backend: Option<String>,
     pub path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema_mode: Option<GraphSchemaMode>,
     #[serde(flatten)]
     pub plugins: BTreeMap<String, Value>,
+}
+
+impl std::fmt::Debug for CoreStoreSection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let plugin_keys: Vec<&String> = self.plugins.keys().collect();
+        f.debug_struct("CoreStoreSection")
+            .field("backend", &self.backend)
+            .field("path", &self.path.as_deref().map(redact_store_url_secrets))
+            .field("url", &self.url.as_deref().map(redact_store_url_secrets))
+            .field("url_file", &self.url_file)
+            .field("schema_mode", &self.schema_mode)
+            .field("plugin_keys", &plugin_keys)
+            .finish()
+    }
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -1247,7 +1511,7 @@ impl std::fmt::Debug for ResolvedStoreTarget {
         let option_keys: Vec<&String> = self.options.keys().collect();
         f.debug_struct("ResolvedStoreTarget")
             .field("kind", &self.kind)
-            .field("target", &self.target.as_deref().map(redact_store_uri))
+            .field("target", &self.target.as_deref().map(redact_store_url_secrets))
             .field("scope", &self.scope)
             .field("poll_ms", &self.poll_ms)
             .field("option_keys", &option_keys)
@@ -1261,7 +1525,8 @@ impl CoreStoreSection {
         if !p.exists() {
             return Ok(Self::default());
         }
-        let sec: Self = try_load_config_section(p, "store")?;
+        let sec: Self =
+            try_load_config_section(p, "store").map_err(|e| redact_uri_passwords_in_text(&e))?;
         if sec.plugins.contains_key("plugins") {
             return Err(format!(
                 "legacy [store.plugins] section is no longer supported in {}; move entries under [plugins] (routed automatically by plugin.toml scope)",
@@ -1298,6 +1563,72 @@ impl CoreStoreSection {
             .and_then(Self::parse_plugin_val)
     }
 
+    fn sqlite_section_path(&self) -> Option<String> {
+        self.plugins
+            .get("sqlite")
+            .and_then(Value::as_object)
+            .and_then(|obj| obj.get("path"))
+            .and_then(Value::as_str)
+            .and_then(|s| opt_trimmed(Some(s)))
+    }
+
+    /// Resolves `[store].url` or `[store].url_file`, failing closed when both are set or when
+    /// `url_file` cannot be read.
+    pub fn resolve_store_url_field(&self) -> Result<Option<String>, String> {
+        let inline = opt_trimmed(self.url.as_deref());
+        let file = opt_trimmed(self.url_file.as_deref());
+        match (inline, file) {
+            (Some(_), Some(_)) => {
+                Err("ambiguous [store]: specify either url or url_file, not both".into())
+            }
+            (Some(u), None) => Ok(Some(u)),
+            (None, Some(f)) => {
+                read_store_secret_file("[store].url_file", Path::new(&f))
+                    .map(|s| Some(s.as_str().to_string()))
+            }
+            (None, None) => Ok(None),
+        }
+    }
+
+    fn resolve_explicit_target_str(
+        &self,
+        ov: String,
+        env_scope: Option<&str>,
+        lookup: &impl Fn(&str) -> Option<String>,
+    ) -> Result<ResolvedStoreTarget, String> {
+        if is_memory_target(&ov) {
+            return Ok(ResolvedStoreTarget {
+                kind: StoreBackendKind::Memory,
+                target: Some("memory".into()),
+                ..Default::default()
+            });
+        }
+        if let Some((scheme, _)) = parse_store_uri_scheme(&ov) {
+            let kind = backend_kind_for_scheme(scheme)?;
+            let canon = kind.as_str();
+            let sec = self.plugin_section(canon);
+            let scope = (!uri_has_query_key(&ov, "scope"))
+                .then(|| Self::resolve_plugin_scope(canon, sec.as_ref(), env_scope, lookup))
+                .flatten();
+            let poll_ms = (!uri_has_query_key(&ov, "poll_ms"))
+                .then(|| sec.as_ref().and_then(|s| s.poll_ms))
+                .flatten();
+            return Ok(ResolvedStoreTarget {
+                kind,
+                target: Some(ov),
+                scope,
+                poll_ms,
+                options: sec.map(|s| s.extra).unwrap_or_default(),
+            });
+        }
+        let p = resolve_path(&ov).unwrap_or_else(|| ov.into());
+        Ok(ResolvedStoreTarget {
+            kind: StoreBackendKind::Sqlite,
+            target: Some(p.to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+    }
+
     pub fn resolve_backend(&self) -> Result<StoreBackendKind, String> {
         if self.plugins.contains_key("plugins") {
             return Err(
@@ -1308,20 +1639,30 @@ impl CoreStoreSection {
         if let Some(raw) = opt_trimmed(self.backend.as_deref()) {
             return StoreBackendKind::parse(&raw);
         }
-        if let Some(p) = opt_trimmed(self.path.as_deref()) {
+        let configured_url = self.resolve_store_url_field()?;
+        if let Some(p) = configured_url.or_else(|| opt_trimmed(self.path.as_deref())) {
             if is_memory_target(&p) {
                 return Ok(StoreBackendKind::Memory);
             }
             if let Some((scheme, _)) = parse_store_uri_scheme(&p) {
-                return StoreBackendKind::parse(scheme);
+                return backend_kind_for_scheme(scheme);
             }
             return Ok(StoreBackendKind::Sqlite);
         }
-        if let Some((name, _)) = self
-            .plugins
-            .iter()
-            .find(|(_, v)| Self::parse_plugin_val(v).and_then(|s| s.configured_target()).is_some())
-        {
+        if self.sqlite_section_path().is_some() {
+            return Ok(StoreBackendKind::Sqlite);
+        }
+        if let Some((name, _)) = self.plugins.iter().find(|(name, v)| {
+            Self::parse_plugin_val(v).is_some_and(|s| {
+                // Unrelated subtables (e.g. `[store.backup]`) may carry a `url` key without
+                // selecting a store backend; only `[store.http]` auto-selects from `url`.
+                opt_trimmed(s.uri.as_deref()).is_some()
+                    || opt_trimmed(s.target.as_deref()).is_some()
+                    || opt_trimmed(s.database.as_deref()).is_some()
+                    || opt_trimmed(s.url_file.as_deref()).is_some()
+                    || (name.eq_ignore_ascii_case("http") && opt_trimmed(s.url.as_deref()).is_some())
+            })
+        }) {
             return StoreBackendKind::parse(name);
         }
         Ok(StoreBackendKind::Sqlite)
@@ -1344,8 +1685,9 @@ impl CoreStoreSection {
         })
     }
 
-    /// Like [`Self::resolve_primary_target_with_env`], reading plugin-scoped environment variables
-    /// (`IMP_<BACKEND>_URL`, `IMP_<BACKEND>_DATABASE`, `IMP_<BACKEND>_TARGET`,
+    /// Like [`Self::resolve_primary_target_with_env`], reading `IMP_STORE_URL` /
+    /// `IMP_STORE_URL_FILE` and plugin-scoped environment variables (`IMP_<BACKEND>_URL`,
+    /// `IMP_<BACKEND>_URL_FILE`, `IMP_<BACKEND>_DATABASE`, `IMP_<BACKEND>_TARGET`,
     /// `IMP_<BACKEND>_SCOPE`) through `lookup` without reading or mutating process environment.
     pub fn resolve_primary_target_with_env_lookup(
         &self,
@@ -1355,40 +1697,18 @@ impl CoreStoreSection {
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<ResolvedStoreTarget, String> {
         if let Some(ov) = opt_trimmed(cli_override) {
-            if is_memory_target(&ov) {
-                return Ok(ResolvedStoreTarget {
-                    kind: StoreBackendKind::Memory,
-                    target: Some("memory".into()),
-                    ..Default::default()
-                });
-            }
-            if let Some((scheme, _)) = parse_store_uri_scheme(&ov) {
-                let kind = StoreBackendKind::parse(scheme)?;
-                let canon = kind.as_str();
-                let sec = self.plugin_section(canon);
-                let scope = (!uri_has_query_key(&ov, "scope"))
-                    .then(|| Self::resolve_plugin_scope(canon, sec.as_ref(), env_scope, &lookup))
-                    .flatten();
-                let poll_ms = (!uri_has_query_key(&ov, "poll_ms"))
-                    .then(|| sec.as_ref().and_then(|s| s.poll_ms))
-                    .flatten();
-                return Ok(ResolvedStoreTarget {
-                    kind,
-                    target: Some(ov),
-                    scope,
-                    poll_ms,
-                    options: sec.map(|s| s.extra).unwrap_or_default(),
-                });
-            }
-            let p = resolve_path(&ov).unwrap_or_else(|| ov.into());
-            return Ok(ResolvedStoreTarget {
-                kind: StoreBackendKind::Sqlite,
-                target: Some(p.to_string_lossy().into_owned()),
-                ..Default::default()
-            });
+            return self.resolve_explicit_target_str(ov, env_scope, &lookup);
+        }
+        if let Some(env_url) = resolve_store_url_from_env_lookup(&lookup)? {
+            return self.resolve_explicit_target_str(
+                env_url.as_str().to_string(),
+                env_scope,
+                &lookup,
+            );
         }
 
         let kind = self.resolve_backend()?;
+        let configured_url = self.resolve_store_url_field()?;
         match kind {
             StoreBackendKind::Memory => Ok(ResolvedStoreTarget {
                 kind,
@@ -1396,14 +1716,28 @@ impl CoreStoreSection {
                 ..Default::default()
             }),
             StoreBackendKind::Sqlite => {
-                let raw_p = opt_trimmed(self.path.as_deref());
+                let raw_p = configured_url
+                    .or_else(|| opt_trimmed(self.path.as_deref()))
+                    .or_else(|| self.sqlite_section_path());
                 if let Some(p) = raw_p.as_deref().filter(|p| is_remote_store_target(p)) {
                     return Err(format!(
                         "[store] backend = 'sqlite' conflicts with remote store URI '{}'",
-                        redact_store_uri(p)
+                        redact_store_url_secrets(p)
                     ));
                 }
-                let resolved = raw_p.and_then(|p| resolve_path(&p)).map(|p| p.to_string_lossy().into_owned());
+                let resolved = match raw_p {
+                    Some(p)
+                        if parse_store_uri_scheme(&p)
+                            .is_some_and(|(s, _)| s.eq_ignore_ascii_case("sqlite")) =>
+                    {
+                        match StoreTarget::parse(&p)? {
+                            StoreTarget::Sqlite(pb) => Some(pb.to_string_lossy().into_owned()),
+                            _ => None,
+                        }
+                    }
+                    Some(p) => resolve_path(&p).map(|pb| pb.to_string_lossy().into_owned()),
+                    None => None,
+                };
                 Ok(ResolvedStoreTarget { kind, target: resolved, ..Default::default() })
             }
             StoreBackendKind::Plugin(ref name) => {
@@ -1412,20 +1746,40 @@ impl CoreStoreSection {
                     .or_else(|| name.strip_suffix("-store"))
                     .unwrap_or(name);
                 let sec = self.plugin_section(name);
-                let raw_path = opt_trimmed(self.path.as_deref());
+                let raw_path = configured_url.or_else(|| opt_trimmed(self.path.as_deref()));
                 if raw_path.as_deref().is_some_and(is_memory_target) {
                     return Err(format!(
                         "[store] backend = '{name}' conflicts with memory target in [store].path"
                     ));
                 }
                 let env_prefix = format!("IMP_{}", scheme.to_ascii_uppercase().replace('-', "_"));
-                let plugin_env_target = [
-                    format!("{env_prefix}_URL"),
-                    format!("{env_prefix}_DATABASE"),
-                    format!("{env_prefix}_TARGET"),
-                ]
-                .into_iter()
-                .find_map(|k| lookup(&k).and_then(|v| opt_trimmed(Some(&v))));
+                let plugin_env_url_key = format!("{env_prefix}_URL");
+                let plugin_env_url_file_key = format!("{env_prefix}_URL_FILE");
+                let plugin_env_url =
+                    lookup(&plugin_env_url_key).and_then(|v| opt_trimmed(Some(&v)));
+                let plugin_env_url_file =
+                    lookup(&plugin_env_url_file_key).and_then(|v| opt_trimmed(Some(&v)));
+                if plugin_env_url.is_some() && plugin_env_url_file.is_some() {
+                    return Err(format!(
+                        "{plugin_env_url_key} and {plugin_env_url_file_key} are mutually exclusive"
+                    ));
+                }
+                let plugin_env_target = if let Some(u) = plugin_env_url {
+                    Some(u)
+                } else if let Some(f) = plugin_env_url_file {
+                    Some(
+                        read_store_secret_file(&plugin_env_url_file_key, Path::new(&f))?
+                            .as_str()
+                            .to_string(),
+                    )
+                } else {
+                    [
+                        format!("{env_prefix}_DATABASE"),
+                        format!("{env_prefix}_TARGET"),
+                    ]
+                    .into_iter()
+                    .find_map(|k| lookup(&k).and_then(|v| opt_trimmed(Some(&v))))
+                };
                 // `IMP_STORE_TARGET` is shared across backends (including SQLite file paths), so
                 // for PostgreSQL only adopt it when it carries a `postgres://`/`postgresql://` URI.
                 let shared_env_target = opt_trimmed(env_target).filter(|t| {
@@ -1435,15 +1789,21 @@ impl CoreStoreSection {
                                 || s.eq_ignore_ascii_case("postgresql")
                         })
                 });
-                let raw_target = shared_env_target
+                let raw_target = match shared_env_target
                     .or(plugin_env_target)
                     .or_else(|| raw_path.filter(|p| parse_store_uri_scheme(p).is_some()))
-                    .or_else(|| sec.as_ref().and_then(StorePluginSection::configured_target))
-                    .ok_or_else(|| {
-                        format!(
-                            "[store] backend = '{name}' requires [store.{scheme}].database/target, {env_prefix}_URL, or [store].path URI"
-                        )
-                    })?;
+                {
+                    Some(t) => Some(t),
+                    None => match sec.as_ref() {
+                        Some(s) => s.resolve_configured_target(&format!("store.{scheme}"))?,
+                        None => None,
+                    },
+                }
+                .ok_or_else(|| {
+                    format!(
+                        "[store] backend = '{name}' requires [store.{scheme}].database/target, {env_prefix}_URL, or [store].path URI"
+                    )
+                })?;
                 let uri = format_store_uri(scheme, &raw_target)?;
                 let scope = (!uri_has_query_key(&uri, "scope"))
                     .then(|| Self::resolve_plugin_scope(scheme, sec.as_ref(), env_scope, &lookup))

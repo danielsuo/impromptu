@@ -573,7 +573,7 @@ pub const NON_POST_NODE_TAGS: &[&str] = &[
     "tool",
     "state",
     "lock",
-    crate::lease::LEASE_NODE_KIND,
+    impromptu_core::state::LEASE_NODE_KIND,
     DIFF_COMMENT_TAG,
     DIFF_REVIEW_TAG,
     crate::activity::TAG_SWARM_WAKE,

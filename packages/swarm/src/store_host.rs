@@ -555,6 +555,7 @@ pub struct WireAttachmentOpenReq<'a> {
     pub alias: &'a str,
     pub target: &'a StoreTarget,
     pub caller: &'a Caller,
+    pub primary: bool,
     pub read_only: bool,
     pub ephemeral_inproc_memory: bool,
     pub local_sqlite_ro_path: Option<&'a Path>,

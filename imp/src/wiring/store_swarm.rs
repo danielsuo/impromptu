@@ -344,7 +344,10 @@ pub(crate) fn build_agent_store_spec(
     let dp = |x: Option<&Path>| x.map(|q| q.display().to_string());
     let mut args = vec!["--principal".into(), principal.into()];
     for (k, v) in [
-        ("--store", dp(store_path)),
+        (
+            "--store",
+            store_path.map(|q| impromptu_store::redact_store_url_secrets(&q.to_string_lossy())),
+        ),
         ("--scope-id", o.scope_id.clone()),
         ("--role", role.map(str::to_string)),
         ("--model", cli.model.clone()),
@@ -772,7 +775,13 @@ pub(crate) fn wire_agent_supervisor(
             .is_some();
     let mut child_base_args = Vec::new();
     for (k, v) in [
-        ("--store", dp(w.resolved_store_path.as_deref().or(o.store.as_deref()))),
+        (
+            "--store",
+            w.resolved_store_path
+                .as_deref()
+                .or(o.store.as_deref())
+                .map(|q| impromptu_store::redact_store_url_secrets(&q.to_string_lossy())),
+        ),
         ("--scope-id", active_scope_id),
         ("--timeout", o.timeout.map(|t| t.to_string())),
         ("--skills", dp(o.skills.as_deref())),

@@ -577,20 +577,58 @@ impl CommandHandler for FlywheelStatusHandler {
                         .map_err(map_control_err)?;
 
                 let bindings = load_all_bindings(s).map_err(err_failed)?;
-                let (mut pending, mut accepted, mut rejected, mut deferred) =
-                    (0usize, 0usize, 0usize, 0usize);
+                let (mut pending, mut accepted, mut rejected, mut deferred, mut resolved) =
+                    (0usize, 0usize, 0usize, 0usize, 0usize);
+                let mut by_source: std::collections::BTreeMap<String, [usize; 5]> =
+                    std::collections::BTreeMap::new();
                 for (_node, b) in &bindings {
-                    match b.triage_state {
-                        TriageState::Pending { .. } => pending += 1,
-                        TriageState::Accepted { .. } => accepted += 1,
-                        TriageState::Rejected { .. } => rejected += 1,
-                        TriageState::Deferred { .. } => deferred += 1,
+                    let bucket = by_source.entry(b.source_name.clone()).or_default();
+                    let status = crate::triage::effective_triage_status(b, now_ms).0;
+                    if status == "resolved" {
+                        resolved += 1;
+                        bucket[4] += 1;
+                    } else {
+                        match b.triage_state {
+                            TriageState::Pending { .. } => {
+                                pending += 1;
+                                bucket[0] += 1;
+                            }
+                            TriageState::Accepted { .. } => {
+                                accepted += 1;
+                                bucket[1] += 1;
+                            }
+                            TriageState::Rejected { .. } => {
+                                rejected += 1;
+                                bucket[2] += 1;
+                            }
+                            TriageState::Deferred { .. } => {
+                                deferred += 1;
+                                bucket[3] += 1;
+                            }
+                        }
                     }
+                }
+                let mut source_counts = Map::new();
+                for (src, [p, a, r, d, res]) in by_source {
+                    source_counts.insert(
+                        src,
+                        json!({
+                            "pending": p,
+                            "accepted": a,
+                            "rejected": r,
+                            "deferred": d,
+                            "resolved": res,
+                            "total": p + a + r + d + res,
+                        }),
+                    );
                 }
 
                 Ok(json!({
                     "ok": true,
                     "enabled": cfg.enabled,
+                    "sources": cfg.resolved_sources(),
+                    "supported_source_kinds": crate::config::SUPPORTED_SOURCE_KINDS,
+                    "source_counts": source_counts,
                     "health": health,
                     "dispatch_pause": dispatch_pause,
                     "merge_train": {
@@ -608,6 +646,7 @@ impl CommandHandler for FlywheelStatusHandler {
                         "accepted": accepted,
                         "rejected": rejected,
                         "deferred": deferred,
+                        "resolved": resolved,
                         "total": bindings.len(),
                     },
                 }))

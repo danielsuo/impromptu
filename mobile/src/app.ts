@@ -14,12 +14,12 @@ import '@imp/components/dialog';
 import type { ImpDialog } from '@imp/components/dialog';
 import '@imp/components/field';
 import type { ImpField } from '@imp/components/field';
-import '@imp/components/icon';
-import type { IconName, ImpIcon } from '@imp/components/icon';
+import { type IconName, type ImpIcon, makeFeedbackBugIcon } from '@imp/components/icon';
 import '@imp/components/input';
 import type { ImpInput, InputValueDetail } from '@imp/components/input';
 import '@imp/components/menu';
 import type { ImpMenu, MenuItem } from '@imp/components/menu';
+import { shouldSuppressAutoFocus } from '@imp/components/omnibox_helpers';
 import '@imp/components/pane';
 import type { ImpPane } from '@imp/components/pane';
 import '@imp/components/row';
@@ -33,6 +33,7 @@ import '@imp/components/switch';
 import type { ImpSwitch, SwitchChangeDetail } from '@imp/components/switch';
 import '@imp/components/textarea';
 import type { ImpTextarea, TextareaValueDetail } from '@imp/components/textarea';
+import { isEditableElement, setFocusRestoreGuard } from '@imp/core/focus';
 import { formatDuration, formatRelativeTime } from '@imp/core/format';
 import { getWebStorage } from '@imp/core/idb';
 import {
@@ -516,6 +517,9 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
   shell.append(topbarSlot, railSlot, mainSlot, bottombarSlot);
   const overlayHost = el(doc, 'div', 'imp-za-overlays');
   root.replaceChildren(shell, overlayHost);
+  // Prevent modal/menu close focus-restore from jumping into an editable input (e.g. Server URL)
+  // and keeping or re-opening the soft keyboard on mobile/coarse viewports (matches Workbench).
+  setFocusRestoreGuard((node) => shouldSuppressAutoFocus(node.ownerDocument?.defaultView) && isEditableElement(node));
 
   let appliedScheme: ThemePref | null = null;
   let prevView: ZoneAView | null = null;
@@ -552,12 +556,55 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
     }
   }
 
-  function closeOverlays(): void {
-    overlayHost.replaceChildren();
+  function resetWindowScroll(): void {
+    if (win && typeof win.scrollTo === 'function' && (win.scrollX !== 0 || win.scrollY !== 0)) {
+      win.scrollTo(0, 0);
+    }
   }
 
-  function openRenameDialog(inst: SavedInstance): void {
+  function closeOverlays(): void {
+    const active = doc.activeElement as HTMLElement | null;
+    if (active && overlayHost.contains(active) && isEditableElement(active)) {
+      active.blur();
+    }
+    for (const btn of root.querySelectorAll<HTMLElement>('[data-part="feedback-trigger"][aria-expanded="true"]')) {
+      btn.setAttribute('aria-expanded', 'false');
+    }
+    overlayHost.replaceChildren();
+    resetWindowScroll();
+  }
+
+  function prepareDialogOpener(trigger?: HTMLElement | null): void {
+    // iOS Safari/WKWebView does not move focus to a tapped <button>, so anchor focus on the
+    // trigger before pushFocusScope captures the opener (preventing fallback to Server URL).
+    if (trigger?.isConnected) {
+      trigger.focus({ preventScroll: true });
+      return;
+    }
+    const active = doc.activeElement as HTMLElement | null;
+    if (active && isEditableElement(active)) active.blur();
+  }
+
+  function feedbackBtn(inst?: SavedInstance): HTMLButtonElement {
+    const btn = el(doc, 'button', 'imp-za-icon-btn imp-za-feedback-btn');
+    btn.type = 'button';
+    btn.dataset['action'] = 'open-feedback';
+    btn.dataset['part'] = 'feedback-trigger';
+    btn.dataset['testid'] = 'report-issue-btn';
+    btn.setAttribute('aria-haspopup', 'dialog');
+    btn.setAttribute('aria-expanded', 'false');
+    btn.setAttribute('aria-label', 'Send feedback');
+    btn.title = 'Send feedback';
+    btn.appendChild(makeFeedbackBugIcon(doc));
+    btn.addEventListener('click', () => {
+      if (!btn.disabled) openReportDialog(inst, btn);
+    });
+    return btn;
+  }
+
+  function openRenameDialog(inst: SavedInstance, trigger?: HTMLElement | null): void {
     closeOverlays();
+    prepareDialogOpener(trigger);
     const dlg = doc.createElement('imp-dialog') as ImpDialog;
     dlg.setAttribute('size', 'sm');
     dlg.setAttribute('title', 'Rename server alias');
@@ -574,9 +621,13 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
     });
     const actions = el(doc, 'div', 'imp-za-dialog-actions');
     actions.dataset['slot'] = 'actions';
+    const teardown = (): void => {
+      dlg.remove();
+      resetWindowScroll();
+    };
     const close = (): void => {
       dlg.open = false;
-      dlg.remove();
+      teardown();
     };
     actions.append(
       button(doc, 'Cancel', close, { variant: 'ghost' }),
@@ -591,37 +642,50 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
       ),
     );
     dlg.append(field(doc, 'Local alias', inp), actions);
-    dlg.addEventListener('imp-close', () => dlg.remove());
+    dlg.addEventListener('imp-close', teardown);
     overlayHost.appendChild(dlg);
     dlg.open = true;
   }
 
-  function openReportDialog(inst?: SavedInstance): void {
+  function openReportDialog(inst?: SavedInstance, trigger?: HTMLElement | null): void {
     closeOverlays();
+    prepareDialogOpener(trigger);
     const dlg = doc.createElement('imp-dialog') as ImpDialog;
+    dlg.dataset['widget'] = 'zone-a.feedback';
     dlg.setAttribute('size', 'sm');
-    dlg.setAttribute('title', 'Report content or issue');
-    dlg.setAttribute(
-      'description',
+    dlg.setAttribute('title', 'Send Feedback');
+    const body = el(doc, 'div', 'imp-za-fb-body');
+    const desc = el(
+      doc,
+      'p',
+      'imp-za-fb-desc',
       inst
-        ? `Report an issue with ${effectiveDisplayName(inst)} (${inst.base_url}) without loading its UI.`
-        : 'Report an app issue or unsafe content. AI outputs come from your chosen server.',
+        ? `Report a bug, issue, or unsafe content with ${effectiveDisplayName(inst)} (${inst.base_url}) without loading its UI.`
+        : 'Report a bug, app issue, or unsafe content. AI outputs come from your chosen server.',
     );
+    desc.id = 'imp-za-fb-desc';
     let summary = '';
     const ta = doc.createElement('imp-textarea') as ImpTextarea;
-    ta.setAttribute('rows', '4');
+    ta.setAttribute('rows', '3');
     ta.setAttribute('maxlength', '2000');
-    ta.setAttribute('placeholder', 'Describe what happened…');
+    ta.setAttribute('placeholder', 'Summary of what happened…');
     ta.dataset['testid'] = 'report-summary-input';
+    const fld = field(doc, 'Summary', ta, { required: true });
     ta.addEventListener('imp-input', (ev) => {
       summary = (ev as CustomEvent<TextareaValueDetail>).detail?.value ?? ta.value;
+      if (summary.trim() && fld.hasAttribute('error')) fld.removeAttribute('error');
     });
-    const fld = field(doc, 'Summary', ta, { required: true });
-    const actions = el(doc, 'div', 'imp-za-dialog-actions');
+    body.append(desc, fld);
+    const actions = el(doc, 'div', 'imp-za-dialog-actions imp-za-fb-footer');
     actions.dataset['slot'] = 'actions';
+    const teardown = (): void => {
+      if (trigger?.dataset['part'] === 'feedback-trigger') trigger.setAttribute('aria-expanded', 'false');
+      dlg.remove();
+      resetWindowScroll();
+    };
     const close = (): void => {
       dlg.open = false;
-      dlg.remove();
+      teardown();
     };
     actions.append(
       button(doc, 'Cancel', close, { variant: 'ghost' }),
@@ -642,14 +706,26 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
         { variant: 'primary', testId: 'report-submit' },
       ),
     );
-    dlg.append(fld, actions);
-    dlg.addEventListener('imp-close', () => dlg.remove());
+    dlg.append(body, actions);
+    dlg.addEventListener('imp-close', teardown);
     overlayHost.appendChild(dlg);
+    const chrome = dlg.querySelector('.imp-dialog-chrome');
+    const titleEl = chrome?.querySelector('.imp-dialog-title');
+    if (chrome && titleEl) {
+      const titleIcon = icon(doc, 'bug', 'md');
+      titleIcon.className = 'imp-za-fb-title-icon';
+      chrome.insertBefore(titleIcon, titleEl);
+    }
+    const closeBtn = chrome?.querySelector('.imp-dialog-close');
+    if (closeBtn) closeBtn.setAttribute('aria-label', 'Close feedback');
+    dlg.dialogElement?.setAttribute('aria-describedby', desc.id);
+    if (trigger?.dataset['part'] === 'feedback-trigger') trigger.setAttribute('aria-expanded', 'true');
     dlg.open = true;
   }
 
-  function promptDisconnect(inst: SavedInstance): void {
+  function promptDisconnect(inst: SavedInstance, trigger?: HTMLElement | null): void {
     closeOverlays();
+    prepareDialogOpener(trigger);
     const queued = inst.queued_outbox_count;
     const queuedLine =
       queued > 0
@@ -699,9 +775,9 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
       menu.hide();
       menu.remove();
       if (id === 'repair') controller.showAddServer({ replacingPairingId: inst.pairing_id });
-      else if (id === 'rename') openRenameDialog(inst);
-      else if (id === 'report') openReportDialog(inst);
-      else if (id === 'disconnect') promptDisconnect(inst);
+      else if (id === 'rename') openRenameDialog(inst, anchor);
+      else if (id === 'report') openReportDialog(inst, anchor);
+      else if (id === 'disconnect') promptDisconnect(inst, anchor);
     });
     menu.addEventListener('imp-close', () => menu.remove());
     overlayHost.appendChild(menu);
@@ -1008,6 +1084,7 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
 
     const topbar = renderTopbar(crumbs, [
       iconBtn(doc, 'settings', 'App settings', () => controller.showSettings(), { testId: 'open-settings' }),
+      feedbackBtn(),
     ]);
 
     const nodes: HTMLElement[] = [];
@@ -1258,7 +1335,7 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
       ),
     );
 
-    // Docked above-the-fold Try Demo + Report bar.
+    // Docked above-the-fold Try Demo bar (feedback trigger lives in the top-right topbar, matching Workbench).
     const dock = el(doc, 'div', 'imp-za-dock');
     dock.dataset['hideOnKb'] = '';
     const dockStart = el(doc, 'div', 'imp-za-dock-start');
@@ -1270,12 +1347,7 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
       }),
       el(doc, 'span', 'imp-za-dock-hint', 'Offline · sample store'),
     );
-    dock.append(
-      dockStart,
-      iconBtn(doc, 'message-square-warning', 'Report content or issue', () => openReportDialog(), {
-        testId: 'report-issue-btn',
-      }),
-    );
+    dock.append(dockStart);
 
     return {
       topbar,
@@ -1288,10 +1360,13 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
     const c = state.pendingConfirmation;
     if (!c) return renderOnboarding(state);
 
-    const topbar = renderTopbar([
-      { label: 'Connect', onPress: () => controller.cancelOriginConfirmation(), testId: 'header-back' },
-      { label: 'Confirm origin' },
-    ]);
+    const topbar = renderTopbar(
+      [
+        { label: 'Connect', onPress: () => controller.cancelOriginConfirmation(), testId: 'header-back' },
+        { label: 'Confirm origin' },
+      ],
+      [feedbackBtn()],
+    );
 
     const nodes: HTMLElement[] = [];
     const cat = category(doc, 'Trust Verification', c.isCleartextLan ? 'warn' : 'info');
@@ -1546,6 +1621,7 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
           testId: 'refresh-servers',
         }),
         iconBtn(doc, 'settings', 'App settings', () => controller.showSettings(), { testId: 'open-settings' }),
+        feedbackBtn(),
       ],
     );
 
@@ -1593,10 +1669,13 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
   function renderStatus(state: ZoneAState, cardState: StatusCardState): ViewFrame {
     const inst = state.registry.instances.find((i) => i.pairing_id === cardState.pairingId);
     const label = inst ? effectiveDisplayName(inst) : 'Server status';
-    const topbar = renderTopbar([
-      { label: 'Servers', onPress: () => controller.showSwitcher(), testId: 'header-back' },
-      { label },
-    ]);
+    const topbar = renderTopbar(
+      [
+        { label: 'Servers', onPress: () => controller.showSwitcher(), testId: 'header-back' },
+        { label },
+      ],
+      [feedbackBtn(inst)],
+    );
 
     const sc = doc.createElement('imp-state-card') as ImpStateCard;
     const kind: StateCardKind = cardState.kind === 'offline' ? 'offline' : 'error';
@@ -1678,22 +1757,20 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
       }),
     );
     if (cardState.canDisconnect && inst) {
-      actions.appendChild(
-        button(doc, 'Disconnect & Revoke', () => promptDisconnect(inst), {
-          variant: 'danger',
-          leadingIcon: 'trash',
-          testId: 'status-disconnect-btn',
-        }),
-      );
+      const disconnectBtn: ImpButton = button(doc, 'Disconnect & Revoke', () => promptDisconnect(inst, disconnectBtn), {
+        variant: 'danger',
+        leadingIcon: 'trash',
+        testId: 'status-disconnect-btn',
+      });
+      actions.appendChild(disconnectBtn);
     }
-    actions.appendChild(
-      button(doc, 'Report issue', () => openReportDialog(inst), {
-        variant: 'ghost',
-        leadingIcon: 'message-square-warning',
-        ariaLabel: 'Report content or issue',
-        testId: 'status-report-btn',
-      }),
-    );
+    const statusReportBtn: ImpButton = button(doc, 'Report issue', () => openReportDialog(inst, statusReportBtn), {
+      variant: 'ghost',
+      leadingIcon: 'bug',
+      ariaLabel: 'Report content or issue',
+      testId: 'status-report-btn',
+    });
+    actions.appendChild(statusReportBtn);
     sc.appendChild(actions);
 
     const nodes: HTMLElement[] = [sc];
@@ -1731,10 +1808,13 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
     const prefs = state.registry.prefs;
     const resolved = getResolvedTheme();
     const backLabel = state.registry.instances.length > 0 ? 'Servers' : 'Connect';
-    const topbar = renderTopbar([
-      { label: backLabel, onPress: () => controller.showSwitcher(), testId: 'header-back' },
-      { label: 'Settings' },
-    ]);
+    const topbar = renderTopbar(
+      [
+        { label: backLabel, onPress: () => controller.showSwitcher(), testId: 'header-back' },
+        { label: 'Settings' },
+      ],
+      [feedbackBtn()],
+    );
 
     const appCat = category(doc, 'Appearance & Device');
     appCat.appendChild(
@@ -1924,14 +2004,13 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
       ...kvRow(doc, 'Zone A bridge', `v${ZONE_A_BRIDGE_VERSION} (${state.bridgeKind})`, true),
     );
     const reportRow = el(doc, 'div', 'imp-za-btn-row');
-    reportRow.appendChild(
-      button(doc, 'Report content or issue', () => openReportDialog(), {
-        variant: 'outline',
-        size: 'sm',
-        leadingIcon: 'message-square-warning',
-        testId: 'report-issue-btn',
-      }),
-    );
+    const settingsReportBtn: ImpButton = button(doc, 'Report content or issue', () => openReportDialog(undefined, settingsReportBtn), {
+      variant: 'outline',
+      size: 'sm',
+      leadingIcon: 'bug',
+      testId: 'settings-report-btn',
+    });
+    reportRow.appendChild(settingsReportBtn);
     aboutCat.append(dl, reportRow);
 
     const noticeEl = renderNotice(state);
@@ -2088,6 +2167,7 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
     unsubTheme();
     ac.abort();
     closeOverlays();
+    setFocusRestoreGuard(null);
     root.replaceChildren();
   };
 }

@@ -1565,4 +1565,174 @@ describe('workbench Direct-Store adapter (Option B)', () => {
     nodesResponse = [];
     assert.deepEqual(await fetchAttachmentSourcesDirect(client, binding), []);
   });
+
+  it('reads and CAS-patches user-scoped ui.nav_rail in state:human:<id>:ui.prefs fail-closed (task-7492)', async () => {
+    const { fetchSettingsValuesDirect, fetchSettingsSnapshotDirect, patchSettingsDirect } = await import('../direct_store.ts');
+    let selfNodes: unknown[] = [];
+    const nodesById = new Map<string, Record<string, unknown>>();
+    let authBody: Record<string, unknown> = { authenticated: true, principal: 'human:owner' };
+    let authStatus = 200;
+    let authCalls = 0;
+    let forceConflict = false;
+    const commits: Array<Record<string, unknown>> = [];
+
+    const client = createImpClient({
+      fetch: async (input, init) => {
+        const u = String(input);
+        if (u.endsWith('/api/auth/status')) {
+          authCalls += 1;
+          return jsonRes(authBody, authStatus);
+        }
+        if (u.endsWith('/api/v1/read')) {
+          const payload = JSON.parse(String(init?.body ?? '{}')) as { read?: Record<string, unknown> };
+          const rd = payload.read ?? {};
+          if (rd['Snapshot']) {
+            return jsonRes({
+              result: {
+                Snapshot: {
+                  results: [
+                    { Node: null },
+                    { Nodes: selfNodes },
+                    { Nodes: [] },
+                  ],
+                },
+              },
+            });
+          }
+          const nodeReq = rd['Node'] as { id?: string } | undefined;
+          if (nodeReq?.id) {
+            return jsonRes({ result: { Node: nodesById.get(nodeReq.id) ?? null } });
+          }
+        }
+        if (u.endsWith('/api/v1/commit')) {
+          const payload = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          commits.push(payload);
+          if (forceConflict) {
+            return jsonRes({ ok: false, code: 'E_CONFLICT', error: 'version mismatch' }, 409);
+          }
+          const ops = payload['ops'] as Array<{ PutNode: Record<string, unknown> }>;
+          const put = ops[0]!.PutNode;
+          const id = String(put['id']);
+          const prevVer = Number(nodesById.get(id)?.['version'] ?? 0);
+          const saved = { ...put, version: prevVer + 1, updated_at: 1000 };
+          nodesById.set(id, saved);
+          selfNodes = [saved];
+          return jsonRes({ ok: true, head_seq: 1, nodes: [saved] });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+    const binding = bindDirectStoreConfig(
+      client,
+      { stores: [{ id: 'default', url: '/stores/default' }], activeStoreId: 'default' },
+      { basePath: '' },
+    );
+
+    // 1. Fresh user: 0 overrides, default meta, 0 /api/auth/status calls.
+    const fresh = await fetchSettingsValuesDirect(client, binding);
+    assert.equal(fresh.file.overrideCount, 0);
+    assert.equal(fresh.values['ui'], undefined);
+    assert.deepEqual(fresh.meta['ui.nav_rail'], { source: 'default', modified: false });
+    assert.equal(authCalls, 0);
+
+    // 2. Spoofed owner is ignored; valid node strips invalid/reserved/duplicate/overlapping IDs.
+    selfNodes = [
+      { id: 'state:human:owner:ui.prefs', owner: 'human:other', tags: ['state', 'visibility:self'], body: { nav_rail: { order: ['tasks'] } }, version: 1 },
+    ];
+    assert.equal((await fetchSettingsValuesDirect(client, binding)).values['ui'], undefined);
+
+    selfNodes = [
+      {
+        id: 'state:human:owner:ui.prefs',
+        owner: 'human:owner',
+        tags: ['state', 'visibility:self'],
+        body: { theme: 'terminal', nav_rail: { collapsed: true, order: ['chat', 'back', 'BAD', 'chat', 'tasks', 'settings'], unpinned: ['chat', 'brief'] } },
+        version: 2,
+      },
+    ];
+    const snap = await fetchSettingsSnapshotDirect(client, binding);
+    assert.equal((snap['file'] as { overrideCount: number }).overrideCount, 1);
+    assert.deepEqual((snap['values'] as Record<string, unknown>)['ui'], {
+      nav_rail: { order: ['chat', 'tasks', 'settings'], unpinned: ['brief'] },
+    });
+    assert.deepEqual((snap['meta'] as Record<string, unknown>)['ui.nav_rail'], { source: 'user', modified: true });
+    assert.equal(authCalls, 0);
+
+    // 3. Multiple matches disambiguate via /api/auth/status; >= 64 scan falls back to direct Node read.
+    authBody = { authenticated: true, principal: 'human:bob' };
+    selfNodes = [
+      { id: 'state:human:alice:ui.prefs', owner: 'human:alice', tags: ['state', 'visibility:self'], body: { nav_rail: { order: ['chat', 'quota'] } }, version: 1 },
+      { id: 'state:human:bob:ui.prefs', owner: 'human:bob', tags: ['state', 'visibility:self'], body: { nav_rail: { order: ['chat', 'agents'] } }, version: 1 },
+    ];
+    assert.deepEqual((await fetchSettingsValuesDirect(client, binding)).values['ui'], { nav_rail: { order: ['chat', 'agents'] } });
+    assert.equal(authCalls, 1);
+
+    selfNodes = Array.from({ length: 64 }, (_, i) => ({ id: `state:human:bob:other.${i}`, owner: 'human:bob', body: {} }));
+    nodesById.set('state:human:bob:ui.prefs', {
+      id: 'state:human:bob:ui.prefs', owner: 'human:bob', tags: ['state', 'visibility:self'],
+      body: { theme: 'warm-paper', nav_rail: { collapsed: true, order: ['chat', 'views'] } }, version: 3,
+    });
+    assert.deepEqual((await fetchSettingsValuesDirect(client, binding)).values['ui'], { nav_rail: { order: ['chat', 'views'] } });
+
+    // 4. patchSettingsDirect rejects malformed patches fail-closed with 0 commits.
+    for (const bad of [
+      { op: 'merge', path: 'ui.nav_rail', value: { order: ['chat'] } },
+      { op: 'set', path: 'ui.nav_rail', value: 'nope' },
+      { op: 'set', path: 'ui.nav_rail', value: { extra: true } },
+      { op: 'set', path: 'ui.nav_rail', value: { order: ['chat', 'chat'] } },
+      { op: 'set', path: 'ui.nav_rail', value: { order: ['back'] } },
+      { op: 'set', path: 'ui.nav_rail', value: { order: ['BAD/ID'] } },
+      { op: 'set', path: 'ui.nav_rail', value: { order: ['chat', 'brief'], unpinned: ['brief'] } },
+    ]) {
+      const r = await patchSettingsDirect(client, binding, 'v0', [bad]);
+      assert.equal(r.ok, false, JSON.stringify(bad));
+      assert.equal(r.status, 400);
+      assert.equal(r.code, 'E_VALIDATION');
+    }
+    assert.equal(commits.length, 0);
+
+    // 5. validateOnly skips commit; non-human/unauthenticated gets 403; foreign owner gets 403.
+    const valOnly = await patchSettingsDirect(client, binding, 'v0', [{ op: 'set', path: 'ui.nav_rail', value: { order: ['chat', 'tasks'] } }], { validateOnly: true });
+    assert.deepEqual(valOnly, { ok: true, changedPaths: ['ui.nav_rail'], wrote: false });
+    assert.equal(commits.length, 0);
+
+    authBody = { authenticated: true, principal: 'agent:worker1' };
+    assert.equal((await patchSettingsDirect(client, binding, 'v0', [{ op: 'set', path: 'ui.nav_rail', value: { order: ['chat', 'tasks'] } }])).status, 403);
+    authStatus = 403;
+    assert.equal((await patchSettingsDirect(client, binding, 'v0', [{ op: 'set', path: 'ui.nav_rail', value: { order: ['chat', 'tasks'] } }])).status, 403);
+    authStatus = 200;
+    authBody = { authenticated: true, principal: 'human:alice' };
+    nodesById.set('state:human:alice:ui.prefs', { id: 'state:human:alice:ui.prefs', owner: 'human:bob', body: {}, version: 1 });
+    assert.equal((await patchSettingsDirect(client, binding, 'v0', [{ op: 'set', path: 'ui.nav_rail', value: { order: ['chat', 'tasks'] } }])).status, 403);
+
+    // 6. CAS PutNode preserves sibling keys + nav_rail.collapsed; unset strips order/unpinned; 409 propagates.
+    authBody = { authenticated: true, principal: 'human:bob' };
+    const setRes = await patchSettingsDirect(client, binding, 'v0', [
+      { op: 'set', path: 'ui.nav_rail', value: { order: ['chat', 'brief', 'tasks', 'agents', 'quota', 'settings'] } },
+    ]);
+    assert.equal(setRes.ok, true);
+    assert.deepEqual(commits[0]!['preconditions'], [{ NodeVersion: { id: 'state:human:bob:ui.prefs', expected: 3 } }]);
+    const bobSaved = nodesById.get('state:human:bob:ui.prefs')!;
+    assert.deepEqual(bobSaved['tags'], ['state', 'visibility:self']);
+    assert.deepEqual(bobSaved['body'], {
+      theme: 'warm-paper',
+      nav_rail: { collapsed: true, order: ['chat', 'brief', 'tasks', 'agents', 'quota', 'settings'] },
+    });
+
+    const unsetRes = await patchSettingsDirect(client, binding, 'v0', [{ op: 'unset', path: 'ui.nav_rail' }]);
+    assert.equal(unsetRes.ok, true);
+    assert.deepEqual(nodesById.get('state:human:bob:ui.prefs')!['body'], { theme: 'warm-paper', nav_rail: { collapsed: true } });
+
+    forceConflict = true;
+    const conflictRes = await patchSettingsDirect(client, binding, 'v0', [{ op: 'set', path: 'ui.nav_rail', value: { order: ['chat', 'tasks'] } }]);
+    assert.equal(conflictRes.ok, false);
+    assert.equal(conflictRes.status, 409);
+
+    // 7. Unset on absent node is a clean no-op.
+    forceConflict = false;
+    authBody = { authenticated: true, principal: 'human:carol' };
+    const beforeCount = commits.length;
+    assert.equal((await patchSettingsDirect(client, binding, 'v0', [{ op: 'unset', path: 'ui.nav_rail' }])).ok, true);
+    assert.equal(commits.length, beforeCount);
+  });
 });

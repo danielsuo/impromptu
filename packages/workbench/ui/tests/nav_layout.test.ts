@@ -1,7 +1,7 @@
 // Unit tests for shared desktop/mobile nav bar layout model, scoped persistence,
 // mobile overflow math, OS edge guard, Go-palette entry, and Views pin helpers (task-385).
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { dirname, extname, resolve } from 'node:path';
 import { describe, it } from 'node:test';
@@ -1354,5 +1354,141 @@ describe('shared Workbench nav layout model, persistence & overflow (task-385)',
     const forcedMatch = afterDisabled.match(/@media\s*\(forced-colors:\s*active\)\s*\{([\s\S]*?\})\s*\}/);
     assert.ok(forcedMatch, 'expected @media (forced-colors: active) rule after .imp-wb-nav-btn:disabled');
     assert.match(forcedMatch[1]!, /\.imp-wb-nav-btn:disabled\s*\{[^}]*color:\s*GrayText\s*;/s, 'forced-colors maps disabled nav button to GrayText');
+  });
+
+  it('9. keeps first-party default [[ui.pages]] nav strictly chat, brief & settings (task-7492)', () => {
+    const normalize = wbApi['normalizeWorkbenchNavLayout'] as (raw: unknown) => NavLayout | null;
+    const resolveNav = wbApi['resolveWorkbenchNav'] as <T extends NavItem>(items: readonly T[], layout: NavLayout | null) => ResolvedNav<T>;
+    const pkgsDir = resolve(REPO_ROOT, 'packages');
+    const found: Array<{ id: string; nav: string; navOrder: number }> = [];
+    for (const entry of readdirSync(pkgsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      for (const rel of ['plugin.toml', 'ui/plugin.toml']) {
+        const p = resolve(pkgsDir, entry.name, rel);
+        if (!existsSync(p)) continue;
+        const text = readFileSync(p, 'utf8');
+        const parts = text.split(/^\[\[ui\.pages\]\]\s*$/m).slice(1);
+        for (const rawBlock of parts) {
+          const block = rawBlock.split(/^\[/m)[0] ?? '';
+          const id = /^id\s*=\s*"([^"]+)"/m.exec(block)?.[1];
+          if (!id) continue;
+          const nav = /^nav\s*=\s*"([^"]+)"/m.exec(block)?.[1] ?? 'primary';
+          const navOrder = Number(/^nav_order\s*=\s*(\d+)/m.exec(block)?.[1] ?? '50');
+          found.push({ id, nav, navOrder });
+        }
+      }
+    }
+    const items: NavItem[] = found.map((f) => ({ id: f.id, nav: f.nav as NavItem['nav'], navOrder: f.navOrder }));
+    const def = resolveNav(items, null);
+    assert.deepEqual(def.pinned.map((p) => p.id), ['chat', 'brief', 'settings']);
+    for (const optIn of ['tasks', 'agents', 'quota', 'flywheel', 'views', 'drafts', 'runtimes', 'diff', 'computer', 'cos']) {
+      assert.ok(def.unpinned.some((p) => p.id === optIn), `${optIn} must remain registered and unpinned by default`);
+    }
+    // User-cfg override restores the full 6-view layout and ignores unknown/reserved IDs fail-closed.
+    const full = resolveNav(items, normalize({
+      pinned: ['chat', 'brief', 'tasks', 'back', 'nonexistent', 'agents', 'quota', 'settings'],
+      unpinned: [],
+    }));
+    assert.deepEqual(full.pinned.map((p) => p.id), ['chat', 'brief', 'tasks', 'agents', 'quota', 'settings']);
+    assert.equal(full.customized, true);
+    // User-cfg unpinned hides a default view cleanly.
+    const noBrief = resolveNav(items, normalize({ pinned: ['chat', 'tasks', 'settings'], unpinned: ['brief'] }));
+    assert.deepEqual(noBrief.pinned.map((p) => p.id), ['chat', 'tasks', 'settings']);
+  });
+
+  it('10. applyConfigured seeds ui.nav_rail with 0-flash hint, preserves local edits, syncs cross-device & wipes on clear (task-7492)', async () => {
+    const createStore = wbApi['createWorkbenchNavLayoutStore'] as (opts: Record<string, unknown>) => {
+      readonly hintKey: string;
+      readonly layout: { peek(): NavLayout | null };
+      hydrate(): void;
+      set(next: NavLayout | null): boolean;
+      applyConfigured(next: NavLayout | null, force?: boolean): boolean;
+      clear(opts?: { readonly persist?: boolean }): void;
+      dispose(): void;
+    };
+    const transport = memTrMod.createMemoryTransport({ storeId: 'default', storeUid: 'uid-cfg' });
+    const mkHarness = (localBacking = makeMemStorage(), bootBacking = makeMemStorage()) => {
+      const st = stateMod.createState({
+        storeId: 'default',
+        transport,
+        storage: wb.createWorkbenchLocalStateStorage(localBacking),
+        channelFactory: null,
+        url: null,
+      });
+      const store = createStore({ state: st, instanceId: 'inst_c', principalHash: 'p1', storeId: 's1', bootStorage: bootBacking });
+      return { st, store, localBacking, bootBacking };
+    };
+
+    const full6: NavLayout = { pinned: ['alpha', 'beta', 'gamma', 'delta', 'settings'], unpinned: [] };
+    const full7: NavLayout = { pinned: ['alpha', 'beta', 'gamma', 'review', 'delta', 'settings'], unpinned: [] };
+
+    // Fresh user with null config writes zero boot-hint keys.
+    const h1 = mkHarness();
+    await h1.st.ready;
+    h1.store.hydrate();
+    assert.equal(h1.store.applyConfigured(null), false);
+    assert.equal(h1.store.layout.peek(), null);
+    assert.equal(h1.bootBacking.getItem(h1.store.hintKey), null);
+    assert.equal(h1.bootBacking.getItem(`${h1.store.hintKey}:cfg`), null);
+
+    // Cold-boot configured layout seeds layout + synchronous boot hint.
+    assert.equal(h1.store.applyConfigured(full6), true);
+    assert.deepEqual(h1.store.layout.peek(), full6);
+    assert.ok(h1.bootBacking.getItem(h1.store.hintKey));
+    assert.ok(h1.bootBacking.getItem(`${h1.store.hintKey}:cfg`));
+
+    // Reload paints frame-0 from boot hint and follows cross-device update when still matching lastCfg.
+    const h2 = mkHarness(h1.localBacking, h1.bootBacking);
+    assert.deepEqual(h2.store.layout.peek(), full6);
+    await h2.st.ready;
+    h2.store.hydrate();
+    assert.equal(h2.store.applyConfigured(full6), false);
+    assert.equal(h2.store.applyConfigured(full7), true);
+    assert.deepEqual(h2.store.layout.peek(), full7);
+
+    // Local reset does NOT snap back to unchanged server config on reload.
+    h2.store.set(null);
+    const h3 = mkHarness(h1.localBacking, h1.bootBacking);
+    await h3.st.ready;
+    h3.store.hydrate();
+    assert.equal(h3.store.applyConfigured(full7), false);
+    assert.equal(h3.store.layout.peek(), null);
+
+    // Diverged local edit is preserved until force=true (explicit Settings save/reset).
+    const custom: NavLayout = { pinned: ['delta', 'alpha', 'settings'], unpinned: [] };
+    h3.store.set(custom);
+    assert.equal(h3.store.applyConfigured(full6), false);
+    assert.deepEqual(h3.store.layout.peek(), custom);
+    assert.equal(h3.store.applyConfigured(full6, true), true);
+    assert.deepEqual(h3.store.layout.peek(), full6);
+
+    // Cross-device reset-to-default clears layout when matching lastCfg.
+    assert.equal(h3.store.applyConfigured(null), true);
+    assert.equal(h3.store.layout.peek(), null);
+    assert.equal(h3.bootBacking.getItem(`${h3.store.hintKey}:cfg`), null);
+
+    // Pre-hydrate applyConfigured defers until hydrate() so IDB-only custom layout is never clobbered.
+    const h4 = mkHarness();
+    await h4.st.ready;
+    h4.store.hydrate();
+    h4.store.set(custom);
+    h4.bootBacking.removeItem(h4.store.hintKey);
+    const h5 = mkHarness(h4.localBacking, h4.bootBacking);
+    assert.equal(h5.store.applyConfigured(full6), false);
+    await h5.st.ready;
+    h5.store.hydrate();
+    assert.deepEqual(h5.store.layout.peek(), custom);
+
+    // Pre-hydrate applyConfigured seeds empty store once hydrate() runs, and clear() wipes both keys synchronously.
+    const h6 = mkHarness();
+    assert.equal(h6.store.applyConfigured(full6), false);
+    await h6.st.ready;
+    h6.store.hydrate();
+    assert.deepEqual(h6.store.layout.peek(), full6);
+    h6.store.clear({ persist: true });
+    assert.equal(h6.store.layout.peek(), null);
+    assert.equal(h6.bootBacking.getItem(h6.store.hintKey), null);
+    assert.equal(h6.bootBacking.getItem(`${h6.store.hintKey}:cfg`), null);
+    for (const h of [h1, h2, h3, h4, h5, h6]) h.store.dispose();
   });
 });

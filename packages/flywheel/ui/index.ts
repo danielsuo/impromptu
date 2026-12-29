@@ -21,8 +21,8 @@ import { CONFIRM_GUARD_MS, confirmGate } from '@imp/components/confirm_gate';
 import type { ConfirmGateOptions } from '@imp/components/confirm_gate';
 import { createWorkingToasts } from '@imp/components/toast';
 import type { ImpToast } from '@imp/components/toast';
-import { FLYWHEEL_MOBILE_BREAKPOINT_PX, FLYWHEEL_MOBILE_SNOOZE_MS, FLYWHEEL_PIPELINE_MOVED_MSG, FLYWHEEL_TASK_MOVED_MSG, FLYWHEEL_UNPARK_ALL_CONFIRM_THRESHOLD, IMP_FLYWHEEL_VIEW_TAG, ImpFlywheelView, defineFlywheelGlance, defineFlywheelView, isFlywheelExternalExecutor, isFlywheelExternalExecutorInData, isTasksViewAvailable, normalizeFlywheelFacet, parseFlywheelDrawerTarget, projectFlywheelGlanceSummary, resolveFlywheelVerdict, sameFlywheelDrawerTarget, serializeFlywheelDrawerTarget } from './flywheel_render.js';
-import type { FlywheelQueueableTriageAction, FlywheelAttentionItem, FlywheelAttentionKind, FlywheelConnectionState, FlywheelControlRequest, FlywheelDagPreview, FlywheelDashboardData, FlywheelDashboardSummary, FlywheelDrawerTarget, FlywheelHealthData, FlywheelHealthFindingAction, FlywheelQueuedTriageEntry, FlywheelResolvedTriageItem, FlywheelSectionId, FlywheelTaskActionRequest, FlywheelTriageContext, FlywheelTriageCounts, FlywheelTriageDetail, FlywheelTriageFinding, FlywheelTriageMutation, FlywheelViewStatePatch, FlywheelWindowId } from './flywheel_render.js';
+import { FLYWHEEL_MOBILE_BREAKPOINT_PX, FLYWHEEL_MOBILE_SNOOZE_MS, FLYWHEEL_PIPELINE_MOVED_MSG, FLYWHEEL_TASK_MOVED_MSG, FLYWHEEL_UNPARK_ALL_CONFIRM_THRESHOLD, IMP_FLYWHEEL_VIEW_TAG, ImpFlywheelView, defineFlywheelGlance, defineFlywheelView, isFlywheelExternalExecutor, isFlywheelExternalExecutorInData, isTasksViewAvailable, normalizeFlywheelFacet, parseFlywheelDrawerTarget, projectFlywheelGlanceSummary, resolveFlywheelVerdict, sameFlywheelDrawerTarget, sanitizeFeatureMapRoute, serializeFlywheelDrawerTarget } from './flywheel_render.js';
+import type { FlywheelQueueableTriageAction, FlywheelAttentionItem, FlywheelAttentionKind, FlywheelConnectionState, FlywheelControlRequest, FlywheelDagPreview, FlywheelDashboardData, FlywheelDashboardSummary, FlywheelDrawerTarget, FlywheelFeatureMapRef, FlywheelHealthData, FlywheelHealthFindingAction, FlywheelQueuedTriageEntry, FlywheelResolvedTriageItem, FlywheelSectionId, FlywheelTaskActionRequest, FlywheelTriageContext, FlywheelTriageCounts, FlywheelTriageDetail, FlywheelTriageFinding, FlywheelTriageMutation, FlywheelViewStatePatch, FlywheelWindowId } from './flywheel_render.js';
 export * from './flywheel_render.js';
 
 // packages/flywheel/ui/index.ts — Async controller, offline IDB/outbox, fetch/SSE/rAF coordinator,
@@ -1374,28 +1374,66 @@ function parseFlywheelTriageContext(raw: Record<string, unknown> | null, trusted
   };
 }
 
+function parseFeatureMapRef(
+  raw: Record<string, unknown> | null,
+  explicit: boolean,
+  rawItemKind: string | null,
+): FlywheelFeatureMapRef | null {
+  if (!raw) return null;
+  const srcKind = trimStr(raw['source_kind']).toLowerCase();
+  if (!explicit && srcKind !== 'feature_map' && (rawItemKind ?? '').toLowerCase() !== 'feature_map_gap') return null;
+  const featureId = trimStr(raw['feature_id']);
+  if (!featureId) return null;
+  const mPath = trimStr(raw['manifest_path']);
+  const manifestRef = trimStr(raw['manifest_ref']) || (mPath ? `${mPath}#${featureId}` : '') || null;
+  return {
+    featureId,
+    surface: asStr(raw['surface']),
+    gapKind: asStr(raw['gap_kind']),
+    status: asStr(raw['feature_status']) ?? asStr(raw['status']),
+    tier: asStr(raw['tier']),
+    category: asStr(raw['category']),
+    manifestRef,
+    paths: asStrArr(raw['paths']),
+    stalePaths: asStrArr(raw['stale_paths']),
+    missingLayers: asStrArr(raw['missing_layers']),
+    route: sanitizeFeatureMapRoute(raw['route']),
+  };
+}
+
 /** Projects a binding entry from `GET /api/flywheel/triage` into a safe {@link FlywheelTriageDetail}. */
 export function projectFlywheelTriageDetail(bindingId: string, rec: Record<string, unknown>): FlywheelTriageDetail {
   const rs = rec['triage_status'], execId = trimStr(rec['execution_id']);
-  const triageStatus = rs === 'pending' || rs === 'accepted' || rs === 'deferred' || rs === 'rejected' || rs === 'auto_resolved' ? rs : null;
+  const meta = asRec(rec['metadata']);
+  const triageStatus = rs === 'pending' || rs === 'accepted' || rs === 'deferred' || rs === 'rejected' || rs === 'auto_resolved'
+    ? rs
+    : (rs === 'resolved' ? 'auto_resolved' : null);
   const trusted = rec['trusted_author'] === true;
   const rawCtx = asRec(rec['context']);
+  const ikRec = asRec(rec['item_kind']);
+  const rawItemKind = (ikRec ? trimStr(ikRec['custom']) : trimStr(rec['item_kind'])) || null;
+  const sourceId = trimStr(rec['source_id']) || trimStr(rec['source_name']) || null;
+  const explicitFm = asRec(rec['feature_map']);
+  const featureMap = parseFeatureMapRef(explicitFm ?? meta, Boolean(explicitFm), rawItemKind);
   return {
     bindingId, loading: false, error: null, triageStatus,
-    title: asStr(rec['title']), body: asStr(rec['body']) ?? asStr(rec['body_preview']),
-    sourceName: asStr(rec['source_label']) ?? asStr(rec['source_name']),
-    itemKind: asStr(rec['kind_label']) ?? asStr(rec['item_kind']),
-    rawItemKind: trimStr(rec['item_kind']) || null,
+    title: asStr(rec['title']), body: asStr(rec['body']) ?? asStr(rec['body_preview']) ?? asStr(rec['summary']),
+    sourceName: asStr(rec['source_label']) ?? asStr(rec['source_name']) ?? asStr(rec['source_id']),
+    ...(sourceId ? { sourceId } : {}),
+    itemKind: asStr(rec['kind_label']) ?? rawItemKind,
+    rawItemKind,
     trusted,
     author: asStr(rec['author']), url: sanitizeSafeHttpsUrl(rec['url']),
     labels: asStrArr(rec['labels']), fileScopes: asStrArr(rec['file_scopes']),
-    priority: asNum(rec['priority']), revisionFingerprint: trimStr(rec['revision_fingerprint']) || null,
+    priority: asNum(rec['priority']),
+    revisionFingerprint: trimStr(rec['revision_fingerprint']) || trimStr(rec['expected_revision']) || null,
     decisionReason: asStr(rec['reason']), deferredUntilMs: asNum(rec['defer_until_ms']) ?? asNum(rec['deferred_until_ms']),
     executorName: trimStr(rec['executor_name']) || null, externalExecutor: isExternalTriageRecord(rec),
     taskId: asStr(rec['task_id']) ?? (execId.startsWith('task-') ? execId : null),
     suiteId: asStr(rawCtx?.['suite_id']) ?? asStr(rec['suite_id']),
     updatedAtMs: asNum(rec['updated_at_ms']),
     context: parseFlywheelTriageContext(rawCtx, trusted),
+    ...(featureMap ? { featureMap } : {}),
   };
 }
 

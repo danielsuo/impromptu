@@ -154,6 +154,8 @@ jobs:
             mobile/ios/LiveActivity/ImpromptuLiveActivity.entitlements \
             mobile/ios/NotificationService/Info.plist \
             mobile/ios/NotificationService/ImpromptuNotificationService.entitlements \
+            mobile/ios/Share/Info.plist \
+            mobile/ios/Share/ImpromptuShare.entitlements \
             mobile/ios/PrivacyInfo.xcprivacy \
             mobile/ios/Impromptu.entitlements \
             mobile/ios/ExportOptions.plist \
@@ -214,6 +216,9 @@ jobs:
           test -d "${APP_BUNDLE}/PlugIns/ImpromptuNotificationService.appex"
           test -s "${APP_BUNDLE}/PlugIns/ImpromptuNotificationService.appex/Info.plist"
           test -s "${APP_BUNDLE}/PlugIns/ImpromptuNotificationService.appex/PrivacyInfo.xcprivacy"
+          test -d "${APP_BUNDLE}/PlugIns/ImpromptuShare.appex"
+          test -s "${APP_BUNDLE}/PlugIns/ImpromptuShare.appex/Info.plist"
+          test -s "${APP_BUNDLE}/PlugIns/ImpromptuShare.appex/PrivacyInfo.xcprivacy"
 
   testflight:
     name: Archive & Upload to TestFlight

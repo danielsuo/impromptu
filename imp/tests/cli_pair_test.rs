@@ -34,6 +34,7 @@ fn cli_pair_parses_flags_and_subcommands_and_rejects_invalid_args() {
             url: None,
             native_qr: false,
             qr: false,
+            no_qr: false,
             no_wait: false,
             open: false,
             json: false,
@@ -68,6 +69,7 @@ fn cli_pair_parses_flags_and_subcommands_and_rejects_invalid_args() {
             url: Some("https://studio.tail1234.ts.net".into()),
             native_qr: true,
             qr: true,
+            no_qr: false,
             no_wait: true,
             open: true,
             json: true,
@@ -120,7 +122,17 @@ fn cli_pair_parses_flags_and_subcommands_and_rejects_invalid_args() {
         }))
     );
 
-    // Invalid TTLs and invalid revoke flag combos rejected fail-closed.
+    let no_qr_cmd = AgentCli::try_parse_from(["imp", "pair", "--no-qr"]).expect("parse --no-qr");
+    assert_eq!(
+        no_qr_cmd.command,
+        Some(EngineCommand::Pair(PairArgs {
+            no_qr: true,
+            ..PairArgs::default()
+        }))
+    );
+
+    // Invalid TTLs and invalid flag combos rejected fail-closed.
+    assert!(AgentCli::try_parse_from(["imp", "pair", "--qr", "--no-qr"]).is_err());
     assert!(AgentCli::try_parse_from(["imp", "pair", "--ttl", "0"]).is_err());
     assert!(AgentCli::try_parse_from(["imp", "pair", "--ttl", "3601"]).is_err());
     assert!(AgentCli::try_parse_from(["imp", "pair", "revoke"]).is_err());
@@ -812,4 +824,204 @@ async fn imp_pair_colocated_imp_ui_preserves_instance_id_and_rejects_replay_and_
         .await
         .unwrap();
     assert_eq!(store_hello2["instance_id"], offer_iid, "instance_id must survive imp ui restart");
+}
+
+#[test]
+fn imp_pair_auto_detects_tailscale_serve_and_store_http_config() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let xdg_cfg = tmp.path().join("xdg_cfg");
+    let xdg_state = tmp.path().join("xdg_state");
+    let stub_bin = tmp.path().join("bin");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(xdg_cfg.join("impromptu")).unwrap();
+    fs::create_dir_all(&xdg_state).unwrap();
+    fs::create_dir_all(&stub_bin).unwrap();
+
+    let cfg_path = xdg_cfg.join("impromptu/config.toml");
+    let store_path = xdg_state.join("impromptu/store.db");
+    let marker = tmp.path().join("ts_called");
+    let status_file = tmp.path().join("ts_status.json");
+    let serve_file = tmp.path().join("ts_serve.json");
+    let secret_tok = "SUPER_SECRET_AUTH_TOKEN_9f8e7d6c5b4a3210";
+
+    write_exec(
+        &stub_bin.join("tailscale"),
+        &format!(
+            "#!/bin/sh\n\
+             printf '1\\n' >> '{marker}'\n\
+             if [ \"$1\" = \"status\" ]; then\n\
+               /bin/cat '{status}'\n\
+             elif [ \"$1\" = \"serve\" ] && [ \"$2\" = \"status\" ]; then\n\
+               /bin/cat '{serve}'\n\
+             else\n\
+               exit 1\n\
+             fi\n",
+            marker = marker.display(),
+            status = status_file.display(),
+            serve = serve_file.display(),
+        ),
+    );
+
+    let imp = common::find_imp_binary();
+    let run_pair = |args: &[&str]| {
+        Command::new(&imp)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &xdg_cfg)
+            .env("XDG_STATE_HOME", &xdg_state)
+            .env("PATH", &stub_bin)
+            .env("LC_ALL", "C.UTF-8")
+            .env("TERM", "xterm-256color")
+            .env_remove("COLUMNS")
+            .args(args)
+            .output()
+            .expect("run imp pair")
+    };
+
+    let active_status = r#"{"BackendState":"Running","Self":{"DNSName":"box.tail99.ts.net."},"CurrentTailnet":{"Name":"tail99.ts.net","MagicDNSEnabled":true},"CertDomains":["box.tail99.ts.net"]}"#;
+    let serve_7742 = r#"{"TCP":{"443":{"HTTPS":true}},"Web":{"box.tail99.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:7742"}}}}}"#;
+
+    fs::write(
+        &cfg_path,
+        format!(
+            "[store]\npath = \"{}\"\n\n[ui]\nbind = \"127.0.0.1\"\nport = 7742\ndevice_auth = true\nauth_token = \"{secret_tok}\"\n",
+            store_path.display()
+        ),
+    )
+    .unwrap();
+    fs::write(&status_file, active_status).unwrap();
+    fs::write(&serve_file, serve_7742).unwrap();
+
+    // 1. Auto-detects active Tailscale Serve HTTPS URL + tailnet name when public_url is unset.
+    let out_qr = run_pair(&["pair", "--qr"]);
+    assert!(out_qr.status.success(), "stderr: {}", String::from_utf8_lossy(&out_qr.stderr));
+    let txt = String::from_utf8_lossy(&out_qr.stdout);
+    let err_txt = String::from_utf8_lossy(&out_qr.stderr);
+    assert!(txt.contains("tail99.ts.net"), "expected tailnet name: {txt}");
+    assert!(txt.contains("Server URL: https://box.tail99.ts.net"), "{txt}");
+    assert!(txt.contains("Pair page:  https://box.tail99.ts.net/pair"), "{txt}");
+    assert!(!txt.contains("loopback-only"), "{txt}");
+    assert!(txt.contains('█') && (txt.contains('▀') || txt.contains('▄')), "{txt}");
+    assert!(!txt.contains(secret_tok) && !err_txt.contains(secret_tok));
+
+    let out_json = run_pair(&["pair", "--json"]);
+    assert!(out_json.status.success(), "stderr: {}", String::from_utf8_lossy(&out_json.stderr));
+    let val: Value = serde_json::from_slice(&out_json.stdout).unwrap();
+    assert_eq!(val["base_url"], "https://box.tail99.ts.net");
+    assert_eq!(val["loopback_only"], false);
+    assert!(val["web_pair_url"].as_str().unwrap().starts_with("https://box.tail99.ts.net/pair#code="));
+    assert!(val["qr_uri"]
+        .as_str()
+        .unwrap()
+        .starts_with("impromptu://pair?v=1&url=https%3A%2F%2Fbox.tail99.ts.net&code="));
+
+    // --no-qr omits QR blocks and the non-TTY suppression hint while printing URL + short code.
+    let out_no_qr = run_pair(&["pair", "--no-qr"]);
+    assert!(out_no_qr.status.success());
+    let no_qr_txt = String::from_utf8_lossy(&out_no_qr.stdout);
+    assert!(!no_qr_txt.contains('█') && !no_qr_txt.contains('▀') && !no_qr_txt.contains('▄'));
+    assert!(!no_qr_txt.contains("pass --qr to render"), "{no_qr_txt}");
+    assert!(no_qr_txt.contains("Server URL: https://box.tail99.ts.net"));
+    assert!(no_qr_txt.contains("Short code: "));
+
+    // 2. Fail closed on cert_pending, funnel_warning, and foreign-port Serve mappings.
+    fs::write(
+        &status_file,
+        r#"{"BackendState":"Running","Self":{"DNSName":"box.tail99.ts.net."},"CurrentTailnet":{"Name":"tail99.ts.net","MagicDNSEnabled":true},"CertDomains":[]}"#,
+    )
+    .unwrap();
+    let v_cert: Value = serde_json::from_slice(&run_pair(&["pair", "--json"]).stdout).unwrap();
+    assert_eq!(v_cert["loopback_only"], true, "cert_pending must not auto-select: {v_cert}");
+    assert_eq!(v_cert["base_url"], "http://127.0.0.1:7742");
+
+    fs::write(&status_file, active_status).unwrap();
+    fs::write(
+        &serve_file,
+        r#"{"TCP":{"443":{"HTTPS":true}},"Web":{"box.tail99.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:7742"}}}},"AllowFunnel":{"box.tail99.ts.net:443":true}}"#,
+    )
+    .unwrap();
+    let v_funnel: Value = serde_json::from_slice(&run_pair(&["pair", "--json"]).stdout).unwrap();
+    assert_eq!(v_funnel["loopback_only"], true, "funnel_warning must not auto-select: {v_funnel}");
+
+    fs::write(
+        &serve_file,
+        r#"{"TCP":{"443":{"HTTPS":true}},"Web":{"box.tail99.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8080"}}}}}"#,
+    )
+    .unwrap();
+    let v_foreign: Value = serde_json::from_slice(&run_pair(&["pair", "--json"]).stdout).unwrap();
+    assert_eq!(v_foreign["loopback_only"], true, "foreign port must not auto-select: {v_foreign}");
+
+    // 3. Auto-detects [store.http].bind port when [ui].port is not served, and honors [store.http].auth_dir.
+    let store_auth = tmp.path().join("custom_store_auth");
+    fs::write(
+        &cfg_path,
+        format!(
+            "[store]\npath = \"{}\"\n\n[store.http]\nbind = \"127.0.0.1:7799\"\nauth_dir = \"{}\"\n\n[ui]\nbind = \"127.0.0.1\"\nport = 7742\ndevice_auth = true\n",
+            store_path.display(),
+            store_auth.display(),
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &serve_file,
+        r#"{"TCP":{"8443":{"HTTPS":true}},"Web":{"box.tail99.ts.net:8443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:7799"}}}}}"#,
+    )
+    .unwrap();
+    let v_store_port: Value = serde_json::from_slice(&run_pair(&["pair", "--json"]).stdout).unwrap();
+    assert_eq!(v_store_port["base_url"], "https://box.tail99.ts.net:8443");
+    assert_eq!(v_store_port["loopback_only"], false);
+    assert!(store_auth.join("devices.db").is_file(), "expected devices.db in [store.http].auth_dir");
+
+    // 4. Precedence: --url > non-loopback [store.http].public_url > [ui].public_url (no tailscale probe).
+    let _ = fs::remove_file(&marker);
+    fs::write(
+        &cfg_path,
+        format!(
+            "[store]\npath = \"{}\"\n\n[store.http]\npublic_url = \"https://store.example.com\"\n\n[ui]\npublic_url = \"https://ui.example.com\"\nport = 7742\ndevice_auth = true\n",
+            store_path.display(),
+        ),
+    )
+    .unwrap();
+    let v_sh: Value = serde_json::from_slice(&run_pair(&["pair", "--json"]).stdout).unwrap();
+    assert_eq!(v_sh["base_url"], "https://store.example.com");
+    assert!(!marker.exists(), "configured non-loopback public_url must skip tailscale probe");
+
+    let v_override: Value = serde_json::from_slice(
+        &run_pair(&["pair", "--url", "https://override.example.com", "--json"]).stdout,
+    )
+    .unwrap();
+    assert_eq!(v_override["base_url"], "https://override.example.com");
+    assert!(!marker.exists(), "explicit --url must skip tailscale probe");
+
+    // 5. Secret-bearing invalid [store.http].public_url and malformed TOML never leak secrets.
+    fs::write(
+        &cfg_path,
+        format!(
+            "[store]\npath = \"{}\"\n\n[store.http]\npublic_url = \"https://user:SUPER_SECRET_PW@bad.example.com\"\n",
+            store_path.display(),
+        ),
+    )
+    .unwrap();
+    let bad_url = run_pair(&["pair", "--json"]);
+    assert!(!bad_url.status.success());
+    let bad_url_all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&bad_url.stdout),
+        String::from_utf8_lossy(&bad_url.stderr)
+    );
+    assert!(!bad_url_all.contains("SUPER_SECRET_PW"), "leaked URL credential: {bad_url_all}");
+
+    fs::write(
+        &cfg_path,
+        format!("[ui]\nauth_token = \"{secret_tok}\n"),
+    )
+    .unwrap();
+    let bad_toml = run_pair(&["pair", "--json"]);
+    assert!(!bad_toml.status.success());
+    let bad_toml_all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&bad_toml.stdout),
+        String::from_utf8_lossy(&bad_toml.stderr)
+    );
+    assert!(!bad_toml_all.contains(secret_tok), "leaked TOML secret: {bad_toml_all}");
 }

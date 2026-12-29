@@ -3496,6 +3496,109 @@ context_tokens = 131072
     }
 
     #[tokio::test]
+    async fn advisor_emits_metered_usage_event_with_unique_dedup_keys() {
+        use impromptu_core::agent::models_wire::{set_reply_usage, CostSource, Usage};
+        use impromptu_core::agent::Model;
+        use impromptu_models::{ADVISOR_ROUTE, EVENT_MODEL_ADVISOR_COMPLETED};
+        use std::sync::atomic::AtomicUsize;
+
+        struct MeteredAdvisor(AtomicUsize);
+        impl Model for MeteredAdvisor {
+            fn complete<'a>(
+                &'a self,
+                _m: &'a [Message],
+                _t: &'a [Value],
+                _c: ChunkSink<'a>,
+            ) -> impromptu_core::RefFut<'a, Result<ModelReply, String>> {
+                let idx = self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    let mut reply = ModelReply {
+                        text: format!("advice-{idx}"),
+                        ..Default::default()
+                    };
+                    if idx == 0 {
+                        set_reply_usage(
+                            &mut reply,
+                            &Usage {
+                                tokens_in: 320,
+                                tokens_out: 45,
+                                tokens_thought: 15,
+                                tokens_cached: 80,
+                                cost_usd: Some(0.012),
+                                cost_source: Some(CostSource::ProviderReported),
+                                model: Some("adv/pro".into()),
+                                provider: Some("acme".into()),
+                                ..Default::default()
+                            },
+                        );
+                    } else {
+                        reply.meta.insert(
+                            "usage".into(),
+                            json!({
+                                "input_tokens": 200,
+                                "output_tokens": 30,
+                                "reasoning_tokens": 10,
+                                "cached_tokens": 50,
+                                "cost_usd": 0.008
+                            }),
+                        );
+                    }
+                    Ok(reply)
+                })
+            }
+        }
+
+        let adv_fn = Advisor::new(AdvisorConfig::new("adv/pro").with_max_calls_per_turn(3))
+            .with_model(Arc::new(MeteredAdvisor(AtomicUsize::new(0))))
+            .build_func()
+            .unwrap();
+        let out1 = adv_fn
+            .invoke(
+                impromptu_core::Input::new(ADVISOR_TOOL_NAME, Event::new("tool", json!({})), 7),
+                None,
+            )
+            .await
+            .unwrap();
+        let out2 = adv_fn
+            .invoke(
+                impromptu_core::Input::new(ADVISOR_TOOL_NAME, Event::new("tool", json!({})), 7),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out1.as_text(), Some("advice-0"));
+        assert_eq!(out2.as_text(), Some("advice-1"));
+        assert_eq!(out1.emit.len(), 1);
+        assert_eq!(out2.emit.len(), 1);
+
+        let (ev1, ev2) = (&out1.emit[0], &out2.emit[0]);
+        assert_eq!(ev1.kind, EVENT_MODEL_ADVISOR_COMPLETED);
+        assert_eq!(ev2.kind, EVENT_MODEL_ADVISOR_COMPLETED);
+        assert_eq!(ev1.payload["route"], json!(ADVISOR_ROUTE));
+        assert_eq!(ev1.payload["model"], json!("adv/pro"));
+        assert_eq!(ev1.payload["provider"], json!("acme"));
+        assert_eq!(ev1.payload["calls"], json!(1));
+        assert_eq!(ev1.payload["turn_seq"], json!(7));
+        assert_eq!(ev1.payload["tokens_in"], json!(320));
+        assert_eq!(ev1.payload["tokens_out"], json!(45));
+        assert_eq!(ev1.payload["tokens_thought"], json!(15));
+        assert_eq!(ev1.payload["tokens_cached"], json!(80));
+        assert_eq!(ev1.payload["cost_usd"], json!(0.012));
+
+        assert_eq!(ev2.payload["model"], json!("adv/pro"));
+        assert_eq!(ev2.payload["tokens_in"], json!(200));
+        assert_eq!(ev2.payload["tokens_out"], json!(30));
+        assert_eq!(ev2.payload["tokens_thought"], json!(10));
+        assert_eq!(ev2.payload["tokens_cached"], json!(50));
+        assert_eq!(ev2.payload["cost_usd"], json!(0.008));
+
+        let dk1 = ev1.payload["dedup_key"].as_str().expect("dedup_key 1");
+        let dk2 = ev2.payload["dedup_key"].as_str().expect("dedup_key 2");
+        assert!(dk1.starts_with("advisor:") && dk2.starts_with("advisor:"));
+        assert_ne!(dk1, dk2, "same-turn advisor calls must have distinct dedup_keys");
+    }
+
+    #[tokio::test]
     async fn advisor_routes_via_oop_model_router_without_in_process_candidates() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -4387,7 +4490,7 @@ max_calls_per_turn = 4
         let pages = ui["pages"].as_array().expect("[[ui.pages]] array");
         assert_eq!(pages.len(), 1);
         assert_eq!(pages[0]["id"], "quota");
-        assert_eq!(pages[0]["nav"], "primary");
+        assert_eq!(pages[0]["nav"], "none");
         assert_eq!(pages[0]["nav_order"], 50);
         assert_eq!(pages[0]["default_priority"], 50);
         assert_eq!(pages[0]["nav_widget"], "models.quota_pill");

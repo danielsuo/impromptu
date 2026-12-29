@@ -1933,10 +1933,14 @@ fn role_to_auth_scope_ceiling(role: &str, is_human: bool) -> Result<AuthScope, A
 }
 
 /// Evaluates `MultiUser` principal constraints, principal-node revocation, and
-/// `store_members` role clamping for `identity`. Mutates `identity.scope` to
-/// `min(identity.scope, device_ceiling, role_ceiling)` (clamped to `ReadOnly`
-/// for `TokenAccessMode::Ro`) and folds `mu:<role>:<status>:<scope>` into
-/// `identity.viewer_acl_tag` so weak ETags invalidate on membership changes.
+/// `store_members` role clamping for `identity`. Rejects unlisted external SSO
+/// callers with `403` on both empty and populated `MultiUser` rosters. Mutates
+/// `identity.scope` to `min(identity.scope, device_ceiling, role_ceiling)`
+/// (clamped to `ReadOnly` for `TokenAccessMode::Ro`) and folds
+/// `mu:<role>:<status>:<scope>` (or `mu:unseeded:<scope>` when `store_members`
+/// is empty, `mu:team-agent:<scope>` for unprefixed team agents) into
+/// `identity.viewer_acl_tag` so weak ETags invalidate on tenancy and membership
+/// changes.
 ///
 /// Returns `Ok(effective_multi_user)`.
 pub(crate) fn evaluate_store_member_access(
@@ -1967,11 +1971,18 @@ pub(crate) fn evaluate_store_member_access(
     }
 
     if !has_members {
-        identity.scope = if identity.principal.is_human() {
+        if identity.is_external_sso {
+            return Err(ApiError::forbidden_reason(
+                "principal is not an active store member",
+            ));
+        }
+        let clamped = if identity.principal.is_human() {
             base_ceiling
         } else {
             min_auth_scope(base_ceiling, AuthScope::Peer)
         };
+        identity.scope = clamped;
+        append_viewer_acl_tag(identity, format!("mu:unseeded:{clamped:?}"));
         return Ok(true);
     }
 
@@ -2732,5 +2743,305 @@ mod tests {
         assert!(oidc.revoke_session(&sid));
         let chain = ChainAuthBackend::new(Arc::new(DenyAllAuthBackend::new("inst_stub")), oidc);
         assert_eq!(chain.is_active(&oidc_id).await, Ok(false));
+    }
+
+    fn set_multi_user_meta(backend: &MemoryBackend) {
+        let op = CommitOp::PutNode {
+            id: Some(STORE_META_NODE_ID.into()),
+            tags: Vec::new(),
+            owner: "store".into(),
+            body: json!({ "tenancy": "multi_user" }),
+        };
+        backend.commit(&[], &[op]).unwrap();
+    }
+
+    fn delete_member(backend: &MemoryBackend, principal: &str) {
+        let op = CommitOp::TableDelete {
+            table: "store_members".into(),
+            pk: SqlVal::Text(principal.into()),
+            actor: "store".into(),
+            silent: false,
+        };
+        backend.commit(&[], &[op]).unwrap();
+    }
+
+    fn mk_sso_id(
+        p: &str,
+        scope: AuthScope,
+        ds: Option<DeviceScope>,
+        mode: Option<TokenAccessMode>,
+    ) -> AuthenticatedIdentity {
+        let mut id = mk_id(p, scope, ds, mode);
+        id.is_external_sso = true;
+        id
+    }
+
+    #[test]
+    fn empty_roster_multi_user_rejects_external_sso_uniformly_and_tracks_transitions() {
+        use {AuthScope as A, DeviceScope as D};
+        let pop = MemoryBackend::new();
+        seed_owner(&pop, "human:carol");
+        let mut pop_unlisted = mk_sso_id("human:alice", A::Owner, Some(D::Full), None);
+        let pop_err = evaluate_store_member_access(&pop, true, &mut pop_unlisted).unwrap_err();
+        assert_eq!(pop_err.status, StatusCode::FORBIDDEN);
+        assert_eq!(pop_err.code, ErrorCode::PermissionDenied);
+        assert_eq!(pop_err.message, "principal is not an active store member");
+
+        for ensure_empty in [false, true] {
+            for (server_mu, meta_mu) in [(true, false), (false, true)] {
+                let backend = MemoryBackend::new();
+                if ensure_empty {
+                    backend.ensure_table_spec(&store_members_table_spec()).unwrap();
+                }
+                if meta_mu {
+                    set_multi_user_meta(&backend);
+                }
+                let ctx = format!("empty={ensure_empty} server_mu={server_mu} meta_mu={meta_mu}");
+
+                for (p, scope, ds, mode) in [
+                    ("human:alice", A::Owner, Some(D::Full), None),
+                    ("human:alice", A::Owner, Some(D::Owner), None),
+                    ("human:alice", A::Peer, Some(D::Peer), None),
+                    ("human:alice", A::ReadOnly, Some(D::ReadOnly), None),
+                    ("human:alice", A::Owner, Some(D::ReadOnly), None),
+                    ("human:alice", A::Owner, Some(D::Full), Some(TokenAccessMode::Ro)),
+                    ("human:alice", A::ReadOnly, None, Some(TokenAccessMode::Ro)),
+                    ("agent:alice--w1", A::Peer, Some(D::Full), None),
+                ] {
+                    let mut id = mk_sso_id(p, scope, ds, mode);
+                    let err = evaluate_store_member_access(&backend, server_mu, &mut id)
+                        .expect_err(&format!("{ctx} {p} {scope:?} {ds:?} {mode:?}"));
+                    assert_eq!(
+                        (err.status, err.code, err.message.as_str()),
+                        (pop_err.status, pop_err.code, pop_err.message.as_str()),
+                        "{ctx} {p} {scope:?} {ds:?} {mode:?}"
+                    );
+                    assert_eq!(id.viewer_acl_tag, None, "{ctx} {p}");
+                    assert_eq!(
+                        is_store_member_active_for_identity(&backend, server_mu, &id),
+                        Ok(false),
+                        "{ctx} {p} active"
+                    );
+                }
+
+                // Legacy human:owner and revoked principal nodes still fail closed first.
+                let mut owner_sso = mk_sso_id("human:owner", A::Owner, Some(D::Full), None);
+                let owner_err =
+                    evaluate_store_member_access(&backend, server_mu, &mut owner_sso).unwrap_err();
+                assert_eq!(
+                    (owner_err.status, owner_err.code, owner_err.message.as_str()),
+                    (
+                        StatusCode::FORBIDDEN,
+                        ErrorCode::PermissionDenied,
+                        "principal is not permitted in MultiUser mode",
+                    ),
+                    "{ctx} human:owner"
+                );
+                let mut owner_local = mk_id("human:owner", A::Owner, None, None);
+                assert_eq!(
+                    evaluate_store_member_access(&backend, server_mu, &mut owner_local)
+                        .unwrap_err()
+                        .message,
+                    "principal is not permitted in MultiUser mode",
+                    "{ctx} local human:owner"
+                );
+
+                backend
+                    .commit(
+                        &[],
+                        &[CommitOp::PutNode {
+                            id: Some("human:revoked".into()),
+                            tags: vec!["rbac:denied".into()],
+                            owner: "human:revoked".into(),
+                            body: json!({}),
+                        }],
+                    )
+                    .unwrap();
+                let mut rev_sso = mk_sso_id("human:revoked", A::Owner, Some(D::Full), None);
+                let rev_err =
+                    evaluate_store_member_access(&backend, server_mu, &mut rev_sso).unwrap_err();
+                assert_eq!(
+                    (rev_err.status, rev_err.code, rev_err.message.as_str()),
+                    (
+                        StatusCode::FORBIDDEN,
+                        ErrorCode::PermissionDenied,
+                        "store member is revoked or suspended",
+                    ),
+                    "{ctx} revoked"
+                );
+            }
+        }
+
+        // Sole-member deletion on MultiUser invalidates SSO instead of falling back to Owner.
+        for (server_mu, meta_mu) in [(true, false), (false, true)] {
+            let backend = MemoryBackend::new();
+            if meta_mu {
+                set_multi_user_meta(&backend);
+            }
+            seed_owner(&backend, "human:alice");
+            let mut active_id = mk_sso_id("human:alice", A::Owner, Some(D::Full), None);
+            assert!(evaluate_store_member_access(&backend, server_mu, &mut active_id).unwrap());
+            assert_eq!(active_id.scope, A::Owner);
+            assert_eq!(
+                is_store_member_active_for_identity(&backend, server_mu, &active_id),
+                Ok(true)
+            );
+
+            delete_member(&backend, "human:alice");
+            assert_eq!(store_members_is_populated(&backend), Ok(false));
+            assert_eq!(
+                is_store_member_active_for_identity(&backend, server_mu, &active_id),
+                Ok(false),
+                "sole-member delete server_mu={server_mu} meta_mu={meta_mu}"
+            );
+            let mut fresh = mk_sso_id("human:alice", A::Owner, Some(D::Full), None);
+            let err = evaluate_store_member_access(&backend, server_mu, &mut fresh).unwrap_err();
+            assert_eq!(
+                (err.status, err.code, err.message.as_str()),
+                (pop_err.status, pop_err.code, pop_err.message.as_str())
+            );
+        }
+
+        // SingleUser SSO stays allowed with no mu:* tag, then fails closed on store:meta flip.
+        for ensure_empty in [false, true] {
+            let backend = MemoryBackend::new();
+            if ensure_empty {
+                backend.ensure_table_spec(&store_members_table_spec()).unwrap();
+            }
+            let mut su_sso = mk_sso_id("human:alice", A::Owner, Some(D::Full), None);
+            assert!(!evaluate_store_member_access(&backend, false, &mut su_sso).unwrap());
+            assert_eq!(su_sso.scope, A::Owner);
+            assert_eq!(su_sso.viewer_acl_tag, None);
+            assert_eq!(is_store_member_active_for_identity(&backend, false, &su_sso), Ok(true));
+
+            set_multi_user_meta(&backend);
+            assert_eq!(is_store_member_active_for_identity(&backend, false, &su_sso), Ok(false));
+            let err = evaluate_store_member_access(&backend, false, &mut su_sso).unwrap_err();
+            assert_eq!(
+                (err.status, err.code, err.message.as_str()),
+                (pop_err.status, pop_err.code, pop_err.message.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn empty_roster_multi_user_tags_non_sso_viewer_acl_and_separates_digests() {
+        use crate::etag::compute_viewer_tag;
+        use std::collections::BTreeSet;
+        use {AuthScope as A, DeviceScope as D};
+
+        let su = MemoryBackend::new();
+        let pop = MemoryBackend::new();
+        seed_owner(&pop, "human:alice");
+
+        for ensure_empty in [false, true] {
+            for (server_mu, meta_mu) in [(true, false), (false, true)] {
+                let empty = MemoryBackend::new();
+                if ensure_empty {
+                    empty.ensure_table_spec(&store_members_table_spec()).unwrap();
+                }
+                if meta_mu {
+                    set_multi_user_meta(&empty);
+                }
+                let ctx = format!("empty={ensure_empty} server_mu={server_mu} meta_mu={meta_mu}");
+
+                for (p, scope, ds, mode, want_empty_scope, want_empty_tag, want_pop_tag) in [
+                    (
+                        "human:alice",
+                        A::Owner,
+                        Some(D::Full),
+                        None,
+                        A::Owner,
+                        "mu:unseeded:Owner",
+                        "mu:owner:active:Owner",
+                    ),
+                    (
+                        "human:alice",
+                        A::Owner,
+                        Some(D::Full),
+                        Some(TokenAccessMode::Ro),
+                        A::ReadOnly,
+                        "mu:unseeded:ReadOnly",
+                        "mu:owner:active:ReadOnly",
+                    ),
+                    (
+                        "agent:team",
+                        A::Owner,
+                        None,
+                        None,
+                        A::Peer,
+                        "mu:unseeded:Peer",
+                        "mu:team-agent:Peer",
+                    ),
+                    (
+                        "agent:team",
+                        A::Peer,
+                        None,
+                        None,
+                        A::Peer,
+                        "mu:unseeded:Peer",
+                        "mu:team-agent:Peer",
+                    ),
+                    (
+                        "human:eve",
+                        A::Owner,
+                        None,
+                        None,
+                        A::Owner,
+                        "mu:unseeded:Owner",
+                        "mu:guest:unlisted:ReadOnly",
+                    ),
+                    (
+                        "human:eve",
+                        A::ReadOnly,
+                        None,
+                        None,
+                        A::ReadOnly,
+                        "mu:unseeded:ReadOnly",
+                        "mu:guest:unlisted:ReadOnly",
+                    ),
+                ] {
+                    for prev in [None, Some("prev")] {
+                        let expected = |suffix: &str| match prev {
+                            Some(pfx) => format!("{pfx}|{suffix}"),
+                            None => suffix.to_string(),
+                        };
+
+                        let mut su_id = mk_id(p, scope, ds, mode);
+                        su_id.viewer_acl_tag = prev.map(str::to_string);
+                        assert!(!evaluate_store_member_access(&su, false, &mut su_id).unwrap());
+                        assert_eq!(su_id.viewer_acl_tag.as_deref(), prev, "{ctx} su {p}");
+
+                        let mut empty_id = mk_id(p, scope, ds, mode);
+                        empty_id.viewer_acl_tag = prev.map(str::to_string);
+                        assert!(
+                            evaluate_store_member_access(&empty, server_mu, &mut empty_id).unwrap()
+                        );
+                        assert_eq!(empty_id.scope, want_empty_scope, "{ctx} empty {p}");
+                        assert_eq!(
+                            empty_id.viewer_acl_tag.as_deref(),
+                            Some(expected(want_empty_tag).as_str()),
+                            "{ctx} empty tag {p} prev={prev:?}"
+                        );
+
+                        let mut pop_id = mk_id(p, scope, ds, mode);
+                        pop_id.viewer_acl_tag = prev.map(str::to_string);
+                        assert!(evaluate_store_member_access(&pop, server_mu, &mut pop_id).unwrap());
+                        assert_eq!(
+                            pop_id.viewer_acl_tag.as_deref(),
+                            Some(expected(want_pop_tag).as_str()),
+                            "{ctx} pop tag {p} prev={prev:?}"
+                        );
+
+                        let digests = BTreeSet::from([
+                            compute_viewer_tag(&su_id),
+                            compute_viewer_tag(&empty_id),
+                            compute_viewer_tag(&pop_id),
+                        ]);
+                        assert_eq!(digests.len(), 3, "{ctx} distinct digests {p} prev={prev:?}");
+                    }
+                }
+            }
+        }
     }
 }

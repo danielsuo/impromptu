@@ -64,6 +64,10 @@ pub const ASSETS: EmbeddedPluginAssetSlice = &[
         include_bytes!("../../../../packages/workbench/ui/dist/mentions.js"),
     ),
     (
+        "ui/dist/native_intake.js",
+        include_bytes!("../../../../packages/workbench/ui/dist/native_intake.js"),
+    ),
+    (
         "ui/dist/offline_cache.js",
         include_bytes!("../../../../packages/workbench/ui/dist/offline_cache.js"),
     ),

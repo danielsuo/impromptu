@@ -193,7 +193,9 @@ pub struct TokioPostgresDriver {
 impl TokioPostgresDriver {
     /// Builds a validated pooled driver for `cfg` without opening a socket until first use.
     pub fn new(cfg: PostgresConfig) -> Result<Self, String> {
+        cfg.validate_tls_policy()?;
         let listen_cfg = cfg.effective_listen_config()?;
+        listen_cfg.validate_tls_policy()?;
         let pg_cfg = build_pg_client_config(&cfg);
         let listen_pg_cfg = build_pg_client_config(&listen_cfg);
         let tls = build_tls_connector(&cfg)?;

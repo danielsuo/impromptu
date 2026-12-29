@@ -13,6 +13,16 @@ use std::path::{Component, Path, PathBuf};
 
 pub const SOURCE_KIND_STORE_CHANNEL: &str = "store_channel";
 pub const SOURCE_KIND_SELF: &str = "self";
+pub const SOURCE_KIND_FEATURE_MAP: &str = "feature_map";
+pub const SUPPORTED_SOURCE_KINDS: &[&str] = &[
+    SOURCE_KIND_STORE_CHANNEL,
+    SOURCE_KIND_SELF,
+    SOURCE_KIND_FEATURE_MAP,
+    "github_issues",
+    "github_prs",
+    "command",
+    "external",
+];
 pub const DEFAULT_FEEDBACK_SOURCE_ID: &str = "feedback";
 pub const DEFAULT_IMPROMPTU_EXECUTOR_ID: &str = "impromptu";
 pub const ROOT_STACK_LAYER_LABEL: &str = "config";
@@ -656,6 +666,15 @@ pub struct FlywheelSourceConfig {
     pub state: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<Vec<String>>,
+    /// Optional repository root for `kind = "feature_map"` path-existence checks (defaults to `.`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_root: Option<String>,
+    /// Optional Feature Map TOML path for `kind = "feature_map"` (defaults to `specs/feature-map.toml`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_path: Option<String>,
+    /// Optional additional Feature Map overlay TOML paths layered onto `manifest_path`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlay_paths: Vec<String>,
     #[serde(default = "default_source_poll_interval_secs")]
     pub poll_interval_secs: u64,
     #[serde(default = "default_true")]
@@ -698,6 +717,9 @@ impl Default for FlywheelSourceConfig {
             labels: Vec::new(),
             state: None,
             command: None,
+            repo_root: None,
+            manifest_path: None,
+            overlay_paths: Vec::new(),
             poll_interval_secs: DEFAULT_SOURCE_POLL_INTERVAL_SECS,
             public_safe: true,
             await_oss_commit: false,
@@ -767,6 +789,21 @@ impl FlywheelSourceConfig {
             triage: TriageModeKind::TrustedOwners,
             executor: Some(DEFAULT_IMPROMPTU_EXECUTOR_ID.to_string()),
             public_safe: false,
+            ..Self::default()
+        }
+    }
+
+    /// Generic stock `feature_map` source reading `specs/feature-map.toml` with fail-closed
+    /// `manual` triage routing to `impromptu`.
+    pub fn stock_feature_map() -> Self {
+        Self {
+            id: crate::feature_map::DEFAULT_FEATURE_MAP_SOURCE_ID.to_string(),
+            label: Some("Feature Map".to_string()),
+            kind: Some(SOURCE_KIND_FEATURE_MAP.to_string()),
+            manifest_path: Some(crate::feature_map::DEFAULT_FEATURE_MAP_MANIFEST.to_string()),
+            triage: TriageModeKind::Manual,
+            executor: Some(DEFAULT_IMPROMPTU_EXECUTOR_ID.to_string()),
+            public_safe: true,
             ..Self::default()
         }
     }
@@ -873,6 +910,32 @@ impl FlywheelSourceConfig {
                     ));
                 }
             }
+            SOURCE_KIND_FEATURE_MAP => {
+                if self.triage == TriageModeKind::TrustedOwners {
+                    return Err(format!(
+                        "invalid flywheel.sources['{id}']: kind 'feature_map' supports triage 'manual' or 'auto' (not 'trusted_owners')"
+                    ));
+                }
+                if self.repo_root.as_deref().is_some_and(|p| p.trim().is_empty()) {
+                    return Err(format!(
+                        "invalid flywheel.sources['{id}'].repo_root: must not be empty"
+                    ));
+                }
+                if self
+                    .manifest_path
+                    .as_deref()
+                    .is_some_and(|p| p.trim().is_empty())
+                {
+                    return Err(format!(
+                        "invalid flywheel.sources['{id}'].manifest_path: must not be empty"
+                    ));
+                }
+                if self.overlay_paths.iter().any(|p| p.trim().is_empty()) {
+                    return Err(format!(
+                        "invalid flywheel.sources['{id}'].overlay_paths: entries must not be empty"
+                    ));
+                }
+            }
             "github_issues" | "github_prs" => {
                 if self
                     .repo
@@ -894,7 +957,7 @@ impl FlywheelSourceConfig {
             }
             other => {
                 return Err(format!(
-                    "invalid flywheel.sources['{id}'].kind '{other}': expected store_channel, self, github_issues, github_prs, command, or external"
+                    "invalid flywheel.sources['{id}'].kind '{other}': expected store_channel, self, feature_map, github_issues, github_prs, command, or external"
                 ));
             }
         }
@@ -1051,6 +1114,14 @@ impl HealthSuiteConfig {
             {
                 return Err(format!(
                     "invalid flywheel.health.suites['{id}'].gate: {cmd} ingests untrusted external data and must use gate = 'advisory' (got '{}')",
+                    self.gate.as_str()
+                ));
+            }
+            if cmd == crate::feature_map::BUILTIN_FEATURE_MAP_AUDIT_CMD
+                && self.gate != HealthGateMode::Advisory
+            {
+                return Err(format!(
+                    "invalid flywheel.health.suites['{id}'].gate: {cmd} must use gate = 'advisory' (got '{}'); configure a kind = 'feature_map' source in [[flywheel.sources]] for triage bindings",
                     self.gate.as_str()
                 ));
             }

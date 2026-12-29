@@ -2078,7 +2078,17 @@ impl RpcStoreOpener {
                     .or_else(|| pname.strip_suffix("-store"))
                     .unwrap_or(pname);
                 let up = short.to_ascii_uppercase().replace('-', "_");
-                for suffix in ["URL", "DATABASE", "TARGET", "DIRECT_URL", "SCOPE", "SCHEMA"] {
+                for suffix in [
+                    "URL",
+                    "URL_FILE",
+                    "PASSWORD_FILE",
+                    "ALLOW_INSECURE_TLS",
+                    "DATABASE",
+                    "TARGET",
+                    "DIRECT_URL",
+                    "SCOPE",
+                    "SCHEMA",
+                ] {
                     let key = format!("IMP_{up}_{suffix}");
                     if !spec.env.contains_key(&key) && !child_env.iter().any(|(k, _)| k == &key) {
                         if let Some(val) = std::env::var(&key)
@@ -2086,6 +2096,76 @@ impl RpcStoreOpener {
                             .and_then(|v| opt_trimmed(Some(&v)))
                         {
                             child_env.push((key, val));
+                        }
+                    }
+                }
+                let shared_url = crate::adapter::resolve_store_url_from_env_lookup(|k| {
+                    std::env::var(k).ok()
+                })?;
+                let shared_url_matches_kind = shared_url.as_ref().is_some_and(|u| {
+                    crate::adapter::parse_store_uri_scheme(u.as_str())
+                        .and_then(|(scheme, _)| {
+                            crate::adapter::backend_kind_for_scheme(scheme).ok()
+                        })
+                        .is_some_and(|bk| match bk {
+                            StoreBackendKind::Plugin(ref p) => p
+                                .strip_suffix("_store")
+                                .or_else(|| p.strip_suffix("-store"))
+                                .unwrap_or(p)
+                                .eq_ignore_ascii_case(short),
+                            _ => false,
+                        })
+                });
+                let pw_file_key = format!("IMP_{up}_PASSWORD_FILE");
+                if (shared_url.is_none() || shared_url_matches_kind)
+                    && !spec.env.contains_key(&pw_file_key)
+                    && !child_env.iter().any(|(k, _)| k == &pw_file_key)
+                {
+                    if let Some(val) = std::env::var(crate::adapter::STORE_ENV_PASSWORD_FILE)
+                        .ok()
+                        .and_then(|v| opt_trimmed(Some(&v)))
+                    {
+                        child_env.push((pw_file_key, val));
+                    }
+                }
+                if shared_url_matches_kind
+                    && !spec.env.contains_key(STORE_BACKEND_ENV_TARGET)
+                    && !child_env.iter().any(|(k, _)| k == STORE_BACKEND_ENV_TARGET)
+                {
+                    if let Some(resolved) = shared_url {
+                        child_env.push((
+                            STORE_BACKEND_ENV_TARGET.to_string(),
+                            resolved.as_str().to_string(),
+                        ));
+                    }
+                }
+                // Forward only the explicitly named `[store.<backend>].password_env` variable when
+                // it is a valid POSIX identifier so in-process plugins stay least-privilege.
+                if let Some(pw_var) = self
+                    .cfg
+                    .plugin_section(short)
+                    .or_else(|| {
+                        self.cfg_path
+                            .as_deref()
+                            .filter(|p| p.is_file())
+                            .and_then(|p| CoreStoreSection::load_from_path(Some(p)).ok())
+                            .and_then(|c| c.plugin_section(short))
+                    })
+                    .and_then(|sec| sec.extra.get("password_env").and_then(Value::as_str).map(str::trim).map(str::to_string))
+                    .filter(|v| {
+                        let b = v.as_bytes();
+                        !b.is_empty()
+                            && (b[0].is_ascii_alphabetic() || b[0] == b'_')
+                            && b[1..].iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+                    })
+                {
+                    if !spec.env.contains_key(&pw_var)
+                        && !child_env.iter().any(|(k, _)| k == &pw_var)
+                    {
+                        if let Ok(val) = std::env::var(&pw_var) {
+                            if !val.is_empty() {
+                                child_env.push((pw_var, val));
+                            }
                         }
                     }
                 }

@@ -324,7 +324,7 @@ mod tests {
         );
 
         let wb_keys: Vec<&str> = WORKBENCH_PACK.iter().map(|(k, _)| *k).collect();
-        assert_eq!(wb_keys.len(), 33, "expected plugin.toml + 32 workbench UI assets");
+        assert_eq!(wb_keys.len(), 34, "expected plugin.toml + 33 workbench UI assets");
         for required in [
             "plugin.toml",
             "ui/bottombar.css",
@@ -337,6 +337,7 @@ mod tests {
             "ui/dist/frame_host.js",
             "ui/dist/index.js",
             "ui/dist/ios_shell_warm.js",
+            "ui/dist/native_intake.js",
             "ui/dist/shell.js",
             "ui/feedback.css",
             "ui/layouts/default.layout.json",

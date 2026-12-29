@@ -12,9 +12,10 @@
 //!
 //! In addition to Rust, build/config/script files, `verifiers/`, `systemd/`,
 //! `scripts/`, and protected roots (`core/`, `imp/`), fast-track always denies:
-//! - instruction/skill/spec markdown and directories: `AGENTS.md`, `AGENT.md`,
-//!   `SKILL.md` (case-insensitive, root or nested), and any `skills/`,
-//!   `agents/`, or `specs/` directory segment,
+//! - instruction/skill/protocol/spec markdown and directories: `AGENTS.md`,
+//!   `AGENT.md`, `SKILL.md`, `PROTOCOL.md` (case-insensitive, root or nested),
+//!   and any `skill/`, `skills/`, `protocol/`, `agents/`, or `specs/`
+//!   directory segment,
 //! - newly created, renamed/copied, or unknown-status zero-deletion `.md` files
 //!   (existing allowed `.md` edits remain eligible when `is_new == Some(false)`
 //!   or when `is_new == None` with `deleted > 0` and no `old_path`),
@@ -125,10 +126,11 @@ const DENIED_EXTENSIONS_LOWER: &[&str] = &[
 ];
 
 const DENIED_INSTRUCTION_FILENAMES_LOWER: &[&str] =
-    &["agents.md", "agent.md", "claude.md", "gemini.md", "skill.md", "spec.md"];
+    &["agents.md", "agent.md", "claude.md", "gemini.md", "skill.md", "protocol.md", "spec.md"];
 
 const DENIED_ANYWHERE_DIRS_LOWER: &[&str] = &["verifiers", "systemd", "scripts"];
-const DENIED_INSTRUCTION_DIRS_LOWER: &[&str] = &["skills", "agents", "specs"];
+const DENIED_INSTRUCTION_DIRS_LOWER: &[&str] =
+    &["skill", "skills", "protocol", "agents", "specs"];
 const DENIED_PRE_UI_DIRS_LOWER: &[&str] = &["core", "imp"];
 const GENERATED_ASSET_MANIFEST: &str = "asset_manifest.json";
 const ALLOWED_UI_EXTENSIONS: &[&str] = &["css", "ts", "tsx", "html", "svg", "webmanifest"];

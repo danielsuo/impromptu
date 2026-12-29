@@ -616,43 +616,241 @@ fn is_triage_eligible_health_binding(binding: &FlywheelBinding) -> bool {
         .is_none_or(|s| s.trim().eq_ignore_ascii_case("error"))
 }
 
-fn has_open_sibling_health_binding(
-    target: &FlywheelBinding,
-    suite_id: &str,
-    all: &[(impromptu_core::state::Node, FlywheelBinding)],
-) -> bool {
-    let target_ratchet = is_ratchet_health_binding(target);
-    let target_rule = target
+fn health_binding_rule_id(binding: &FlywheelBinding) -> Option<&str> {
+    binding
         .metadata
         .get("rule_id")
-        .or_else(|| target.metadata.get("gate_id"))
+        .or_else(|| binding.metadata.get("gate_id"))
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let target_fps = extract_binding_fingerprints(&target.metadata);
-    all.iter().any(|(_, other)| {
-        if other.binding_id == target.binding_id || other.execution_phase.is_terminal() {
-            return false;
+        .filter(|s| !s.is_empty())
+}
+
+fn health_binding_group_and_occurrence(
+    suite_id: &str,
+    binding: &FlywheelBinding,
+) -> (Option<String>, Option<u64>) {
+    if let Some((group_key, occ)) = parse_health_group_occurrence(suite_id, &binding.source_item_id)
+    {
+        return (Some(group_key), Some(occ));
+    }
+    let meta_occ = binding
+        .metadata
+        .get("occurrence")
+        .and_then(Value::as_u64)
+        .filter(|&n| n >= 1);
+    if is_ratchet_health_binding(binding) {
+        return (Some(RATCHET_GROUP_KEY.to_string()), meta_occ);
+    }
+    if let Some(rule_id) = health_binding_rule_id(binding) {
+        let is_finding = binding.source_item_id.contains(":finding:")
+            || binding.dedup_key.contains(":finding:");
+        if !is_finding {
+            return (Some(format!("rule:{rule_id}")), meta_occ);
         }
-        if other.source_name.strip_prefix("health:").map(str::trim) != Some(suite_id) {
-            return false;
-        }
-        if target_ratchet && is_ratchet_health_binding(other) {
-            return true;
-        }
-        let other_rule = other
-            .metadata
-            .get("rule_id")
-            .or_else(|| other.metadata.get("gate_id"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+    }
+    let dedup = binding.dedup_key.trim();
+    if !dedup.is_empty() {
+        (Some(format!("dedup:{dedup}")), meta_occ)
+    } else {
+        (None, meta_occ)
+    }
+}
+
+fn is_sibling_health_binding(
+    target: &FlywheelBinding,
+    target_group: Option<&str>,
+    target_ratchet: bool,
+    target_rule: Option<&str>,
+    target_fps: &[&str],
+    suite_id: &str,
+    other: &FlywheelBinding,
+) -> bool {
+    if other.binding_id == target.binding_id {
+        return false;
+    }
+    if other.source_name.strip_prefix("health:").map(str::trim) != Some(suite_id) {
+        return false;
+    }
+    if target_ratchet && is_ratchet_health_binding(other) {
+        return true;
+    }
+    let (other_group, _) = health_binding_group_and_occurrence(suite_id, other);
+    if target_group.is_some() && target_group == other_group.as_deref() {
+        return true;
+    }
+    // Manual `:finding:` bindings are scoped to their explicit finding set (or overlapping
+    // fingerprints), not to every unrelated finding that shares a rule/gate ID.
+    let target_is_finding = target.source_item_id.contains(":finding:")
+        || target.dedup_key.contains(":finding:");
+    let other_is_finding =
+        other.source_item_id.contains(":finding:") || other.dedup_key.contains(":finding:");
+    if !target_is_finding && !other_is_finding {
+        let other_rule = health_binding_rule_id(other);
         if target_rule.is_some() && target_rule == other_rule {
             return true;
         }
-        let other_fps = extract_binding_fingerprints(&other.metadata);
-        !target_fps.is_empty() && target_fps.iter().any(|fp| other_fps.contains(fp))
+    }
+    let other_fps = extract_binding_fingerprints(&other.metadata);
+    !target_fps.is_empty() && target_fps.iter().any(|fp| other_fps.contains(fp))
+}
+
+fn sibling_supersedes_for_auto_reopen(
+    target: &FlywheelBinding,
+    target_occ: Option<u64>,
+    other: &FlywheelBinding,
+    other_occ: Option<u64>,
+) -> bool {
+    match (target_occ, other_occ) {
+        (Some(t), Some(o)) if o != t => o > t,
+        (None, Some(_)) => true,
+        (Some(_), None) => false,
+        _ => (other.created_at_ms, other.binding_id.as_str())
+            > (target.created_at_ms, target.binding_id.as_str()),
+    }
+}
+
+fn health_binding_sighted_for_auto_reopen(binding: &FlywheelBinding, snap: &Value) -> bool {
+    if is_ratchet_health_binding(binding) {
+        let linked_bid = snap
+            .get("ratchet_binding_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if linked_bid.is_some_and(|id| id != binding.binding_id) {
+            return false;
+        }
+        let ratchet_ok = snap
+            .get("ratchet_ok")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let has_failures = snap
+            .get("ratchet_failures")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        return !ratchet_ok || has_failures || linked_bid == Some(binding.binding_id.as_str());
+    }
+    let Some(open) = snap.get("open_violations").and_then(Value::as_array) else {
+        return false;
+    };
+    let fps = extract_binding_fingerprints(&binding.metadata);
+    let rule = health_binding_rule_id(binding);
+    let want_sev = binding
+        .metadata
+        .get("severity")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let suite_id = binding
+        .source_name
+        .strip_prefix("health:")
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let is_rule_group = binding
+        .metadata
+        .get("health_group_kind")
+        .and_then(Value::as_str)
+        .is_some_and(|k| k.eq_ignore_ascii_case("rule"))
+        || suite_id
+            .and_then(|sid| parse_health_group_occurrence(sid, &binding.source_item_id))
+            .is_some_and(|(gk, _)| gk.starts_with("rule:"));
+    let enforce_error_sev =
+        is_rule_group && want_sev.is_some_and(|ws| ws.eq_ignore_ascii_case("error"));
+
+    open.iter().any(|v| {
+        let sev_match = want_sev.is_none_or(|ws| {
+            v.get("severity")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none_or(|vs| vs.eq_ignore_ascii_case(ws))
+        });
+        if enforce_error_sev && !sev_match {
+            return false;
+        }
+        let linked_bid = v
+            .get("binding_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if linked_bid == Some(binding.binding_id.as_str()) {
+            return true;
+        }
+        // Snapshot explicitly links this violation to a different sibling (e.g. a newer or
+        // Rejected occurrence); never steal or resurrect an older occurrence from it.
+        if linked_bid.is_some() {
+            return false;
+        }
+        if v.get("fingerprint")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|vfp| fps.contains(&vfp))
+        {
+            return true;
+        }
+        // Only fall back to rule-level matching when the binding itself has no recorded
+        // fingerprints (legacy pre-fingerprint bindings); never resurrect a stale rule card
+        // whose fingerprints are disjoint from the currently open violations.
+        if fps.is_empty() {
+            if let Some(rid) = rule {
+                let vg = v
+                    .get("gate_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let gate_match = vg == rid || (vg.is_empty() && suite_id == Some(rid));
+                if gate_match && sev_match {
+                    return true;
+                }
+            }
+        }
+        false
     })
+}
+
+fn has_blocking_sibling_for_auto_reopen(
+    target: &FlywheelBinding,
+    suite_id: &str,
+    last_run_at_ms: i64,
+    all: &[(impromptu_core::state::Node, FlywheelBinding)],
+) -> bool {
+    let target_ratchet = is_ratchet_health_binding(target);
+    let target_rule = health_binding_rule_id(target);
+    let target_fps = extract_binding_fingerprints(&target.metadata);
+    let (target_group, target_occ) = health_binding_group_and_occurrence(suite_id, target);
+
+    all.iter().any(|(_, other)| {
+        if !is_sibling_health_binding(
+            target,
+            target_group.as_deref(),
+            target_ratchet,
+            target_rule,
+            &target_fps,
+            suite_id,
+            other,
+        ) {
+            return false;
+        }
+        if !other.execution_phase.is_terminal() {
+            return true;
+        }
+        if matches!(
+            other.triage_state,
+            TriageState::Rejected { rejected_at, .. } if rejected_at >= last_run_at_ms
+        ) {
+            return true;
+        }
+        let (_, other_occ) = health_binding_group_and_occurrence(suite_id, other);
+        sibling_supersedes_for_auto_reopen(target, target_occ, other, other_occ)
+    })
+}
+
+fn auto_reopen_fresh_since_resolved(binding: &FlywheelBinding, last_run_at_ms: i64) -> bool {
+    match binding.metadata.get("resolved_at_ms").and_then(Value::as_i64) {
+        Some(resolved_at_ms) if resolved_at_ms > 0 => last_run_at_ms > resolved_at_ms,
+        _ => true,
+    }
 }
 
 fn reconcile_clean_health_bindings_for_map(
@@ -663,7 +861,7 @@ fn reconcile_clean_health_bindings_for_map(
     now_ms: i64,
     outcome: &mut ReconcileOutcome,
 ) -> Result<(), String> {
-    let all_bindings = load_all_bindings(store)?;
+    let mut all_bindings = load_all_bindings(store)?;
     // Index same-tick fresh untriaged `occ-(k+1)` bindings on active `gate = "triage"` suites so a
     // `fail -> clean -> fail` flap collapses the duplicate back into the held-open or actively
     // snoozed `occ-k` card instead of silently closing `occ-k` as `Landed` and wiping any snooze.
@@ -696,8 +894,11 @@ fn reconcile_clean_health_bindings_for_map(
     }
     let mut deleted_dup_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut repoints_by_suite: BTreeMap<String, Vec<SnapshotBindingRepoint>> = BTreeMap::new();
+    let mut reopened_groups: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
 
-    for (bnode, mut binding) in all_bindings.clone() {
+    for idx in 0..all_bindings.len() {
+        let (bnode, mut binding) = all_bindings[idx].clone();
         if deleted_dup_ids.contains(&binding.binding_id) {
             continue;
         }
@@ -792,6 +993,7 @@ fn reconcile_clean_health_bindings_for_map(
                 None,
                 Some((&dup_id, dup_ver)),
             )? {
+                all_bindings[idx].1 = binding.clone();
                 deleted_dup_ids.insert(dup_id.clone());
                 let delta = outcome.per_suite.entry(suite_id.clone()).or_default();
                 delta.held_open += 1;
@@ -813,15 +1015,27 @@ fn reconcile_clean_health_bindings_for_map(
 
         if binding.execution_phase.is_terminal() && !just_closed_in_triage_run {
             // Reopen to `AwaitingTriage` if previously auto-resolved on clean runs and the
-            // underlying fingerprint recurred in a newer executed run.
-            if sighted
+            // underlying fingerprint recurred in a newer executed run, without superseding a
+            // newer, open, snapshot-linked, or recently rejected sibling.
+            let (group_key_opt, _) = health_binding_group_and_occurrence(&suite_id, &binding);
+            let group_already_reopened = group_key_opt
+                .as_ref()
+                .is_some_and(|gk| reopened_groups.contains(&(suite_id.clone(), gk.clone())));
+            if !group_already_reopened
                 && binding.execution_phase == ExecutionPhase::Cancelled
                 && (matches!(
                     binding.triage_state,
                     TriageState::Pending { .. } | TriageState::Deferred { .. }
                 ) || is_undispatched_policy_auto_health_binding(&binding))
                 && binding.metadata.get("auto_resolve_reason").is_some()
-                && !has_open_sibling_health_binding(&binding, &suite_id, &all_bindings)
+                && auto_reopen_fresh_since_resolved(&binding, last_run_at_ms)
+                && health_binding_sighted_for_auto_reopen(&binding, snap)
+                && !has_blocking_sibling_for_auto_reopen(
+                    &binding,
+                    &suite_id,
+                    last_run_at_ms,
+                    &all_bindings,
+                )
             {
                 let system_actor = format!("system:health:{suite_id}");
                 binding.triage_state = TriageState::Pending {
@@ -847,7 +1061,7 @@ fn reconcile_clean_health_bindings_for_map(
                 obj.remove("auto_resolve_reason");
                 obj.remove("resolved_at_ms");
                 obj.remove("resolved_rev");
-                let _ = commit_binding_cas_if_current(
+                if commit_binding_cas_if_current(
                     store,
                     caller,
                     &binding,
@@ -865,7 +1079,12 @@ fn reconcile_clean_health_bindings_for_map(
                         }),
                     )),
                     None,
-                )?;
+                )? {
+                    if let Some(gk) = group_key_opt {
+                        reopened_groups.insert((suite_id.clone(), gk));
+                    }
+                    all_bindings[idx].1 = binding;
+                }
             }
             continue;
         }

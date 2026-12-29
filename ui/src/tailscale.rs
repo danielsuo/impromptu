@@ -4,7 +4,8 @@
 
 use crate::auth::{authority_host, ensure_auth_dir_and_instance_id};
 use crate::config::host_io::{
-    resolve_path, run_command_pgid, scrub_std_child_env, CommandRunOutcome,
+    resolve_config_path, resolve_path, run_command_pgid, scrub_std_child_env,
+    try_load_config_section, CommandRunOutcome,
 };
 use crate::device_auth::{
     DeviceAuthError, DeviceAuthStore, DeviceScope, DeviceSummary, PairStartInput, PairStartOutput,
@@ -1284,17 +1285,54 @@ pub fn open_offline_device_store(
     })
 }
 
-/// Loads `[ui]` from `config_path` and opens its verified [`OfflineDeviceStore`].
+#[derive(Default, Deserialize)]
+struct StoreHttpAuthDirConfig {
+    #[serde(default)]
+    auth_dir: Option<String>,
+}
+
+/// Loads `[ui]` from `config_path` (falling back to `[store.http].auth_dir` when `[ui].auth_dir`
+/// is unset) and opens its verified [`OfflineDeviceStore`].
 pub fn open_offline_device_store_for_config(
     config_path: Option<&Path>,
     store_paths: &[&Path],
 ) -> Result<(OfflineDeviceStore, UiConfig), String> {
     let ui_cfg = UiConfig::load_from_path(config_path)?;
-    let resolved_dir = ui_cfg.auth_dir.as_ref().map(|raw| {
-        raw.to_str()
-            .and_then(resolve_path)
-            .unwrap_or_else(|| raw.clone())
-    });
+    let resolved_dir = match ui_cfg.auth_dir.as_ref() {
+        Some(raw) => Some(
+            raw.to_str()
+                .and_then(resolve_path)
+                .unwrap_or_else(|| raw.clone()),
+        ),
+        None => match resolve_config_path(config_path).filter(|p| p.exists()) {
+            Some(cfg_file) => {
+                let sh: StoreHttpAuthDirConfig =
+                    try_load_config_section(&cfg_file, "store.http")?;
+                match sh.auth_dir.as_deref() {
+                    Some(raw) if raw.chars().any(char::is_control) => {
+                        return Err("store.http.auth_dir must not contain control characters".into());
+                    }
+                    Some(raw) if !raw.trim().is_empty() => {
+                        let trimmed = raw.trim();
+                        let expanded =
+                            resolve_path(trimmed).unwrap_or_else(|| PathBuf::from(trimmed));
+                        let resolved = if expanded.is_absolute() {
+                            expanded
+                        } else if let Some(parent) =
+                            cfg_file.parent().filter(|p| !p.as_os_str().is_empty())
+                        {
+                            parent.join(expanded)
+                        } else {
+                            expanded
+                        };
+                        Some(resolved)
+                    }
+                    _ => None,
+                }
+            }
+            None => None,
+        },
+    };
     let offline = open_offline_device_store(resolved_dir.as_deref(), store_paths)?;
     Ok((offline, ui_cfg))
 }

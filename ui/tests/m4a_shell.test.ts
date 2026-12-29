@@ -478,6 +478,29 @@ describe('M4-A V0 layout & shell components — static invariants & budgets', ()
         // Pinch-zoom ignored
         const zoom = mkEnv(862, { height: 431, offsetTop: 100, scale: 2 });
         assert.equal(readVisualViewportInsets(zoom.doc, zoom.win).bottom, 0);
+        // iOS WKWebView native --imp-inset-kb (full keyboard height) + visualViewport.offsetTop pan:
+        // deduplicate `top` against `extKb` so dialogs/shells are never crushed by double-counting.
+        const wk390 = mkEnv(844, { height: 508, offsetTop: 200, scale: 1 }, '336px', 'TEXTAREA');
+        assert.deepEqual(readVisualViewportInsets(wk390.doc, wk390.win), { top: 200, bottom: 136, height: 508, layoutHeight: 844, keyboardOpen: true });
+        const wk375 = mkEnv(667, { height: 331, offsetTop: 200, scale: 1 }, '336px', 'TEXTAREA');
+        assert.deepEqual(readVisualViewportInsets(wk375.doc, wk375.win), { top: 200, bottom: 136, height: 331, layoutHeight: 667, keyboardOpen: true });
+        const wkNoPan = mkEnv(844, { height: 844, offsetTop: 0, scale: 1 }, '336px', 'TEXTAREA');
+        assert.deepEqual(readVisualViewportInsets(wkNoPan.doc, wkNoPan.win), { top: 0, bottom: 336, height: 508, layoutHeight: 844, keyboardOpen: true });
+        const wkLargerRaw = mkEnv(844, { height: 308, offsetTop: 200, scale: 1 }, '336px', 'TEXTAREA');
+        assert.deepEqual(readVisualViewportInsets(wkLargerRaw.doc, wkLargerRaw.win), { top: 200, bottom: 336, height: 308, layoutHeight: 844, keyboardOpen: true });
+        // setOverlayScrollLock restores document scroll if WKWebView drifted it while a modal was open.
+        const scrolled: Array<[number, number]> = [];
+        const lockWin = { scrollX: 0, scrollY: 12, scrollTo: (x: number, y: number) => { lockWin.scrollX = x; lockWin.scrollY = y; scrolled.push([x, y]); } };
+        const lockDoc = { documentElement: { style: { overflow: '' } }, defaultView: lockWin } as unknown as Document;
+        mod.setOverlayScrollLock(lockDoc, true);
+        mod.setOverlayScrollLock(lockDoc, true);
+        lockWin.scrollY = 180;
+        mod.setOverlayScrollLock(lockDoc, false);
+        assert.equal(lockDoc.documentElement.style.overflow, 'hidden');
+        assert.deepEqual(scrolled, []);
+        mod.setOverlayScrollLock(lockDoc, false);
+        assert.equal(lockDoc.documentElement.style.overflow, '');
+        assert.deepEqual(scrolled, [[0, 12]]);
       }
 
       // 9. attachKeyboardScrollAnchor: focused editable descendant stays below sticky header, pinned callback fires, 0 leaked listeners/ROs.

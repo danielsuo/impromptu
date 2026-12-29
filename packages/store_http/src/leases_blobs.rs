@@ -3,7 +3,8 @@
 //! with `blob:<sha256>` `blob_ref` ACL enforcement.
 
 use crate::auth::AuthContext;
-use crate::config::{ApiError, DISCOVERY_PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER};
+use crate::client::HttpStoreError;
+use crate::config::{ApiError, ErrorCode, DISCOVERY_PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER};
 use crate::etag::{if_none_match_matches, stamp_sync_headers, PRIVATE_CACHE_CONTROL, PRIVATE_VARY};
 use crate::handlers::{
     execute_authorized_commit, extract_json, fetch_sync_meta, json_no_store, CommitRequest,
@@ -30,7 +31,10 @@ use impromptu_core::state::{
     StoreFileAction, StoreFileResult, StoreRead, StoreReadResult, MAX_STORE_FILE_ACTION_BYTES,
     OMITTED_ACTOR,
 };
-use impromptu_store::GraphSchemaRegistry;
+use impromptu_store::{
+    Caller, CommitAuthResolver, CommitMeta, GraphSchemaRegistry, SessionReadPolicy, Store,
+    StoreBackend,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -165,6 +169,26 @@ fn clamp_lease_ttl(raw: Option<i64>) -> i64 {
         .clamp(MIN_LEASE_TTL_MS, MAX_LEASE_TTL_MS)
 }
 
+fn filter_visible_node(
+    policy: &SessionReadPolicy,
+    backend: &dyn StoreBackend,
+    read_res: StoreReadResult,
+) -> Result<Option<Node>, ApiError> {
+    match read_res {
+        StoreReadResult::Node(Some(node)) if !node.deleted => {
+            let visible = policy
+                .is_node_visible_for_backend(backend, &node)
+                .map_err(ApiError::from_rpc_error)?;
+            if !visible {
+                return Err(ApiError::forbidden());
+            }
+            Ok(Some(node))
+        }
+        StoreReadResult::Node(_) => Ok(None),
+        _ => Err(ApiError::internal()),
+    }
+}
+
 async fn read_visible_node(
     state: &AppState,
     auth: &AuthContext,
@@ -182,19 +206,58 @@ async fn read_visible_node(
                 .read(StoreRead::Node { id })
                 .map_err(ApiError::bad_request)?,
         };
-        match read_res {
-            StoreReadResult::Node(Some(node)) if !node.deleted => {
-                let visible = policy
-                    .is_node_visible_for_backend(backend.as_ref(), &node)
-                    .map_err(ApiError::from_rpc_error)?;
-                if !visible {
-                    return Err(ApiError::forbidden());
-                }
-                Ok(Some(node))
+        filter_visible_node(&policy, backend.as_ref(), read_res)
+    })
+    .await
+}
+
+#[derive(Clone, Copy)]
+enum BlobFileAccess {
+    Read,
+    WriteNoClobber,
+}
+
+fn resolve_blob_auth_resolver(state: &AppState, auth: &AuthContext) -> Option<CommitAuthResolver> {
+    auth.session
+        .server()
+        .auth_resolver()
+        .cloned()
+        .or_else(|| {
+            state.store.hooks_context_snapshot().and_then(|ctx| {
+                ctx.extensions
+                    .get::<CommitAuthResolver>()
+                    .map(|r| (*r).clone())
+            })
+        })
+}
+
+async fn read_authorized_blob_node(
+    state: &AppState,
+    auth: &AuthContext,
+    node_id: String,
+    rel_path: String,
+    access: BlobFileAccess,
+) -> Result<Option<Node>, ApiError> {
+    auth.require_unscoped()?;
+    let policy = auth.session.read_policy();
+    let resolver = resolve_blob_auth_resolver(state, auth);
+    let backend = Arc::clone(state.store.backend());
+    run_blocking(move || {
+        match access {
+            BlobFileAccess::Read => {
+                policy.authorize_file_read_for_backend(backend.as_ref(), &rel_path, resolver.as_ref())
             }
-            StoreReadResult::Node(_) => Ok(None),
-            _ => Err(ApiError::internal()),
+            BlobFileAccess::WriteNoClobber => policy.authorize_file_write_noclobber_for_backend(
+                backend.as_ref(),
+                &rel_path,
+                resolver.as_ref(),
+            ),
         }
+        .map_err(ApiError::from_rpc_error)?;
+        let read_res = backend
+            .read(StoreRead::Node { id: node_id })
+            .map_err(|_| ApiError::internal())?;
+        filter_visible_node(&policy, backend.as_ref(), read_res)
     })
     .await
 }
@@ -213,24 +276,16 @@ fn lease_response_from_node(node: &Node) -> Result<LeaseResponse, ApiError> {
     })
 }
 
-/// `POST /api/v1/leases/acquire` — acquires a new lease or steals an expired
-/// lease via CAS with a strictly monotonic `fencing_token`.
-pub(crate) async fn handle_lease_acquire(
-    State(state): State<AppState>,
-    Extension(auth): Extension<AuthContext>,
-    payload: Result<Json<LeaseAcquireRequest>, JsonRejection>,
-) -> Result<Response, ApiError> {
-    auth.require_write(state.config.read_only)?;
-    let req = extract_json(payload)?;
-    let id = build_lease_id(&req.namespace, &req.key)?;
-    let boot_id = validate_boot_id(&req.holder_boot_id).map_err(ApiError::bad_request)?;
-    let ttl_ms = clamp_lease_ttl(req.ttl_ms);
-    let caller = auth.identity.principal.as_str().to_string();
-    let existing = read_visible_node(&state, &auth, id.clone()).await?;
-    let now_ms = state.store.backend().now_ms();
+fn plan_lease_acquire(
+    id: &str,
+    caller: String,
+    boot_id: String,
+    ttl_ms: i64,
+    existing: Option<&Node>,
+    now_ms: i64,
+) -> Result<(u64, Vec<CommitOp>), ApiError> {
     let expires_at_ms = now_ms.saturating_add(ttl_ms);
-
-    let (expected, op) = match existing {
+    match existing {
         None => {
             let record = LeaseRecord {
                 holder_principal: caller,
@@ -241,21 +296,21 @@ pub(crate) async fn handle_lease_acquire(
                 ttl_ms,
                 completed_at_ms: None,
             };
-            (
+            Ok((
                 0,
-                CommitOp::PutNode {
-                    id: Some(id.clone()),
+                vec![CommitOp::PutNode {
+                    id: Some(id.to_string()),
                     tags: vec![LEASE_TAG.to_string()],
                     owner: OMITTED_ACTOR.to_string(),
                     body: serde_json::to_value(record).map_err(|_| ApiError::internal())?,
-                },
-            )
+                }],
+            ))
         }
         Some(node) => {
             if node.has_tag(LEASE_COMPLETED_TAG) {
                 return Err(ApiError::conflict("lease is already completed"));
             }
-            let prev = parse_lease_node(&node)?;
+            let prev = parse_lease_node(node)?;
             let same_holder = prev.holder_principal == caller && prev.holder_boot_id == boot_id;
             if !same_holder && now_ms < prev.expires_at_ms {
                 return Err(ApiError::conflict("lease is currently held"));
@@ -273,16 +328,251 @@ pub(crate) async fn handle_lease_acquire(
                 ttl_ms,
                 completed_at_ms: None,
             };
-            (
+            Ok((
                 node.version,
-                CommitOp::PatchNode {
-                    id: id.clone(),
+                vec![CommitOp::PatchNode {
+                    id: id.to_string(),
                     patch: serde_json::to_value(record).map_err(|_| ApiError::internal())?,
                     actor: OMITTED_ACTOR.to_string(),
-                },
-            )
+                }],
+            ))
         }
-    };
+    }
+}
+
+fn plan_lease_renew(
+    id: &str,
+    caller: &str,
+    boot_id: &str,
+    req: &LeaseRenewRequest,
+    node: &Node,
+    now_ms: i64,
+) -> Result<(u64, Vec<CommitOp>), ApiError> {
+    if node.has_tag(LEASE_COMPLETED_TAG) {
+        return Err(ApiError::conflict("lease is already completed"));
+    }
+    let prev = parse_lease_node(node)?;
+    if prev.holder_principal != caller
+        || prev.holder_boot_id != boot_id
+        || prev.fencing_token != req.fencing_token
+    {
+        return Err(ApiError::conflict("lease holder or fencing_token mismatch"));
+    }
+    if now_ms >= prev.expires_at_ms {
+        return Err(ApiError::conflict("lease has expired"));
+    }
+    let ttl_ms = clamp_lease_ttl(req.ttl_ms.or(Some(prev.ttl_ms)));
+    let patch = json!({
+        "holder_principal": prev.holder_principal,
+        "holder_boot_id": prev.holder_boot_id,
+        "fencing_token": prev.fencing_token,
+        "acquired_at_ms": prev.acquired_at_ms,
+        "expires_at_ms": now_ms.saturating_add(ttl_ms),
+        "ttl_ms": ttl_ms,
+    });
+    Ok((
+        node.version,
+        vec![CommitOp::PatchNode {
+            id: id.to_string(),
+            patch,
+            actor: OMITTED_ACTOR.to_string(),
+        }],
+    ))
+}
+
+fn plan_lease_release(
+    id: &str,
+    caller: &str,
+    boot_id: &str,
+    req: &LeaseReleaseRequest,
+    node: &Node,
+    now_ms: i64,
+) -> Result<(u64, Vec<CommitOp>), ApiError> {
+    if node.has_tag(LEASE_COMPLETED_TAG) {
+        return Err(ApiError::conflict("lease is already completed"));
+    }
+    let prev = parse_lease_node(node)?;
+    if prev.holder_principal != caller
+        || prev.holder_boot_id != boot_id
+        || prev.fencing_token != req.fencing_token
+    {
+        return Err(ApiError::conflict("lease holder or fencing_token mismatch"));
+    }
+    if req.complete && now_ms >= prev.expires_at_ms {
+        return Err(ApiError::conflict("cannot complete an expired lease"));
+    }
+    let mut patch = json!({
+        "holder_boot_id": "",
+        "expires_at_ms": 0,
+        "fencing_token": prev.fencing_token,
+    });
+    if req.complete {
+        patch["completed_at_ms"] = json!(now_ms);
+    }
+    let mut ops = vec![CommitOp::PatchNode {
+        id: id.to_string(),
+        patch,
+        actor: OMITTED_ACTOR.to_string(),
+    }];
+    if req.complete {
+        ops.push(CommitOp::AddTags {
+            id: id.to_string(),
+            tags: vec![LEASE_COMPLETED_TAG.to_string()],
+            actor: OMITTED_ACTOR.to_string(),
+        });
+    }
+    Ok((node.version, ops))
+}
+
+fn api_error_to_http_store_error(err: ApiError) -> HttpStoreError {
+    match err.code {
+        ErrorCode::Unauthorized | ErrorCode::EpochRevoked => HttpStoreError::Unauthorized(err.message),
+        ErrorCode::PermissionDenied => HttpStoreError::Forbidden(err.message),
+        ErrorCode::Vetoed => HttpStoreError::Vetoed {
+            func: err.veto_func.unwrap_or_else(|| "unknown".to_string()),
+            reason: err.message,
+        },
+        ErrorCode::PreconditionFailed => HttpStoreError::PreconditionFailed(err.message),
+        ErrorCode::IdempotencyMismatch => HttpStoreError::IdempotencyConflict(err.message),
+        ErrorCode::OpUnknown => HttpStoreError::OpUnknown(err.message),
+        ErrorCode::Validation => HttpStoreError::Validation(err.message),
+        ErrorCode::NotFound => HttpStoreError::NotFound(err.message),
+        ErrorCode::PayloadTooLarge => HttpStoreError::PayloadTooLarge(err.message),
+        ErrorCode::Unavailable => HttpStoreError::Unavailable(err.message),
+        _ => HttpStoreError::Server {
+            status: err.status.as_u16(),
+            message: err.message,
+        },
+    }
+}
+
+fn read_active_lease_node(store: &Store, id: &str) -> Result<Option<Node>, ApiError> {
+    match store
+        .read(StoreRead::Node { id: id.to_string() })
+        .map_err(|msg| {
+            if msg.contains("postgres connection closed")
+                || msg.contains("E_UNAVAILABLE")
+                || msg.contains("store_http transport error")
+            {
+                ApiError::unavailable("store backend temporarily unavailable")
+            } else {
+                ApiError::internal()
+            }
+        })?
+    {
+        StoreReadResult::Node(Some(node)) if !node.deleted => Ok(Some(node)),
+        StoreReadResult::Node(_) => Ok(None),
+        _ => Err(ApiError::internal()),
+    }
+}
+
+fn commit_lease_on_store(
+    store: &Store,
+    caller_principal: &str,
+    id: &str,
+    expected: u64,
+    ops: &[CommitOp],
+) -> Result<LeaseResponse, ApiError> {
+    let caller = Caller::new(caller_principal);
+    let pre = [Precondition::NodeVersion {
+        id: id.to_string(),
+        expected,
+    }];
+    let res = store
+        .commit_with_meta(&caller, &pre, ops, CommitMeta::default())
+        .map_err(ApiError::from_commit_error)?;
+    let updated = res
+        .nodes
+        .iter()
+        .rev()
+        .find(|n| n.id == id)
+        .ok_or_else(ApiError::internal)?;
+    lease_response_from_node(updated)
+}
+
+/// Acquires (or steals an expired) fenced `lease:<namespace>:<key>` directly on any hooked
+/// [`Store`] (SQLite, PostgreSQL, memory, or OOP), sharing the exact CAS contract as
+/// `POST /api/v1/leases/acquire`.
+pub fn acquire_lease_on_store(
+    store: &Store,
+    caller_principal: &str,
+    req: &LeaseAcquireRequest,
+) -> Result<LeaseResponse, HttpStoreError> {
+    (|| {
+        let id = build_lease_id(&req.namespace, &req.key)?;
+        let boot_id = validate_boot_id(&req.holder_boot_id).map_err(ApiError::bad_request)?;
+        let ttl_ms = clamp_lease_ttl(req.ttl_ms);
+        let existing = read_active_lease_node(store, &id)?;
+        let now_ms = store.backend().now_ms();
+        let (expected, ops) = plan_lease_acquire(
+            &id,
+            caller_principal.to_string(),
+            boot_id,
+            ttl_ms,
+            existing.as_ref(),
+            now_ms,
+        )?;
+        commit_lease_on_store(store, caller_principal, &id, expected, &ops)
+    })()
+    .map_err(api_error_to_http_store_error)
+}
+
+/// Renews an active fenced `lease:<namespace>:<key>` directly on any hooked [`Store`], sharing the
+/// exact CAS contract as `POST /api/v1/leases/renew`.
+pub fn renew_lease_on_store(
+    store: &Store,
+    caller_principal: &str,
+    req: &LeaseRenewRequest,
+) -> Result<LeaseResponse, HttpStoreError> {
+    (|| {
+        let id = build_lease_id(&req.namespace, &req.key)?;
+        let boot_id = validate_boot_id(&req.holder_boot_id).map_err(ApiError::bad_request)?;
+        let node = read_active_lease_node(store, &id)?
+            .ok_or_else(|| ApiError::not_found("lease not found"))?;
+        let now_ms = store.backend().now_ms();
+        let (expected, ops) = plan_lease_renew(&id, caller_principal, &boot_id, req, &node, now_ms)?;
+        commit_lease_on_store(store, caller_principal, &id, expected, &ops)
+    })()
+    .map_err(api_error_to_http_store_error)
+}
+
+/// Releases (or completes) a fenced `lease:<namespace>:<key>` directly on any hooked [`Store`],
+/// sharing the exact CAS contract as `POST /api/v1/leases/release`.
+pub fn release_lease_on_store(
+    store: &Store,
+    caller_principal: &str,
+    req: &LeaseReleaseRequest,
+) -> Result<LeaseResponse, HttpStoreError> {
+    (|| {
+        let id = build_lease_id(&req.namespace, &req.key)?;
+        let boot_id = validate_boot_id(&req.holder_boot_id).map_err(ApiError::bad_request)?;
+        let node = read_active_lease_node(store, &id)?
+            .ok_or_else(|| ApiError::not_found("lease not found"))?;
+        let now_ms = store.backend().now_ms();
+        let (expected, ops) =
+            plan_lease_release(&id, caller_principal, &boot_id, req, &node, now_ms)?;
+        commit_lease_on_store(store, caller_principal, &id, expected, &ops)
+    })()
+    .map_err(api_error_to_http_store_error)
+}
+
+/// `POST /api/v1/leases/acquire` — acquires a new lease or steals an expired
+/// lease via CAS with a strictly monotonic `fencing_token`.
+pub(crate) async fn handle_lease_acquire(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    payload: Result<Json<LeaseAcquireRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    auth.require_write(state.config.read_only)?;
+    let req = extract_json(payload)?;
+    let id = build_lease_id(&req.namespace, &req.key)?;
+    let boot_id = validate_boot_id(&req.holder_boot_id).map_err(ApiError::bad_request)?;
+    let ttl_ms = clamp_lease_ttl(req.ttl_ms);
+    let caller = auth.identity.principal.as_str().to_string();
+    let existing = read_visible_node(&state, &auth, id.clone()).await?;
+    let now_ms = state.store.backend().now_ms();
+    let (expected, ops) =
+        plan_lease_acquire(&id, caller, boot_id, ttl_ms, existing.as_ref(), now_ms)?;
 
     let res = execute_authorized_commit(
         &state,
@@ -292,7 +582,7 @@ pub(crate) async fn handle_lease_acquire(
                 id: id.clone(),
                 expected,
             }],
-            ops: vec![op],
+            ops,
             ..Default::default()
         },
     )
@@ -323,42 +613,17 @@ pub(crate) async fn handle_lease_renew(
     let node = read_visible_node(&state, &auth, id.clone())
         .await?
         .ok_or_else(|| ApiError::not_found("lease not found"))?;
-    if node.has_tag(LEASE_COMPLETED_TAG) {
-        return Err(ApiError::conflict("lease is already completed"));
-    }
-    let prev = parse_lease_node(&node)?;
     let now_ms = state.store.backend().now_ms();
-    if prev.holder_principal != caller
-        || prev.holder_boot_id != boot_id
-        || prev.fencing_token != req.fencing_token
-    {
-        return Err(ApiError::conflict("lease holder or fencing_token mismatch"));
-    }
-    if now_ms >= prev.expires_at_ms {
-        return Err(ApiError::conflict("lease has expired"));
-    }
-    let ttl_ms = clamp_lease_ttl(req.ttl_ms.or(Some(prev.ttl_ms)));
-    let patch = json!({
-        "holder_principal": prev.holder_principal,
-        "holder_boot_id": prev.holder_boot_id,
-        "fencing_token": prev.fencing_token,
-        "acquired_at_ms": prev.acquired_at_ms,
-        "expires_at_ms": now_ms.saturating_add(ttl_ms),
-        "ttl_ms": ttl_ms,
-    });
+    let (expected, ops) = plan_lease_renew(&id, caller, &boot_id, &req, &node, now_ms)?;
     let res = execute_authorized_commit(
         &state,
         &auth,
         CommitRequest {
             preconditions: vec![Precondition::NodeVersion {
                 id: id.clone(),
-                expected: node.version,
+                expected,
             }],
-            ops: vec![CommitOp::PatchNode {
-                id: id.clone(),
-                patch,
-                actor: OMITTED_ACTOR.to_string(),
-            }],
+            ops,
             ..Default::default()
         },
     )
@@ -390,47 +655,15 @@ pub(crate) async fn handle_lease_release(
     let node = read_visible_node(&state, &auth, id.clone())
         .await?
         .ok_or_else(|| ApiError::not_found("lease not found"))?;
-    if node.has_tag(LEASE_COMPLETED_TAG) {
-        return Err(ApiError::conflict("lease is already completed"));
-    }
-    let prev = parse_lease_node(&node)?;
-    if prev.holder_principal != caller
-        || prev.holder_boot_id != boot_id
-        || prev.fencing_token != req.fencing_token
-    {
-        return Err(ApiError::conflict("lease holder or fencing_token mismatch"));
-    }
     let now_ms = state.store.backend().now_ms();
-    if req.complete && now_ms >= prev.expires_at_ms {
-        return Err(ApiError::conflict("cannot complete an expired lease"));
-    }
-    let mut patch = json!({
-        "holder_boot_id": "",
-        "expires_at_ms": 0,
-        "fencing_token": prev.fencing_token,
-    });
-    if req.complete {
-        patch["completed_at_ms"] = json!(now_ms);
-    }
-    let mut ops = vec![CommitOp::PatchNode {
-        id: id.clone(),
-        patch,
-        actor: OMITTED_ACTOR.to_string(),
-    }];
-    if req.complete {
-        ops.push(CommitOp::AddTags {
-            id: id.clone(),
-            tags: vec![LEASE_COMPLETED_TAG.to_string()],
-            actor: OMITTED_ACTOR.to_string(),
-        });
-    }
+    let (expected, ops) = plan_lease_release(&id, caller, &boot_id, &req, &node, now_ms)?;
     let res = execute_authorized_commit(
         &state,
         &auth,
         CommitRequest {
             preconditions: vec![Precondition::NodeVersion {
                 id: id.clone(),
-                expected: node.version,
+                expected,
             }],
             ops,
             ..Default::default()
@@ -523,6 +756,7 @@ async fn store_blob(
     expected_sha: Option<&str>,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, ApiError> {
+    auth.require_unscoped()?;
     auth.require_write(state.config.read_only)?;
     let expected = expected_sha.map(validate_sha256_hex).transpose()?;
     let bytes = body.map_err(|_| ApiError::payload_too_large("blob exceeds maximum size"))?;
@@ -546,9 +780,17 @@ async fn store_blob(
 
     let node_id = format!("{BLOB_NODE_PREFIX}{digest}");
     let rel_path = format!("{BLOB_DIR_PREFIX}/{digest}");
-    // Check existing pointer node visibility first so a restricted blob's
-    // metadata is never returned to an unauthorized caller.
-    if let Some(existing) = read_visible_node(state, auth, node_id.clone()).await? {
+    // Authorize the no-clobber file write and check existing pointer node
+    // visibility before returning 409/metadata or touching backend storage.
+    if let Some(existing) = read_authorized_blob_node(
+        state,
+        auth,
+        node_id.clone(),
+        rel_path.clone(),
+        BlobFileAccess::WriteNoClobber,
+    )
+    .await?
+    {
         if !existing.has_tag(BLOB_REF_TAG) {
             return Err(ApiError::conflict("existing node is not a blob_ref"));
         }
@@ -633,7 +875,15 @@ async fn store_blob(
             ))
         }
         Err(err) if err.status == StatusCode::CONFLICT => {
-            let existing = read_visible_node(state, auth, node_id).await?.ok_or(err)?;
+            let existing = read_authorized_blob_node(
+                state,
+                auth,
+                node_id,
+                rel_path,
+                BlobFileAccess::WriteNoClobber,
+            )
+            .await?
+            .ok_or(err)?;
             if !existing.has_tag(BLOB_REF_TAG) {
                 return Err(ApiError::conflict("existing node is not a blob_ref"));
             }
@@ -986,13 +1236,21 @@ async fn serve_blob(
     headers: &HeaderMap,
     head_only: bool,
 ) -> Result<Response, ApiError> {
+    auth.require_unscoped()?;
     let digest = validate_sha256_hex(raw_sha)?;
     let node_id = format!("{BLOB_NODE_PREFIX}{digest}");
-    // Fail closed: require a visible `blob_ref` node so orphaned files can
-    // never bypass `SessionReadPolicy` / `ReadAuthorizer`.
-    let node = read_visible_node(state, auth, node_id)
-        .await?
-        .ok_or_else(|| ApiError::not_found("blob not found"))?;
+    let rel_path = format!("{BLOB_DIR_PREFIX}/{digest}");
+    // Fail closed: enforce SessionReadPolicy file-read authorization and
+    // require a visible `blob_ref` node before 404/422/304 or file_action.
+    let node = read_authorized_blob_node(
+        state,
+        auth,
+        node_id,
+        rel_path.clone(),
+        BlobFileAccess::Read,
+    )
+    .await?
+    .ok_or_else(|| ApiError::not_found("blob not found"))?;
     if !node.has_tag(BLOB_REF_TAG) {
         return Err(ApiError::not_found("blob not found"));
     }
@@ -1021,7 +1279,6 @@ async fn serve_blob(
         return Ok(resp);
     }
 
-    let rel_path = format!("{BLOB_DIR_PREFIX}/{digest}");
     let backend = Arc::clone(state.store.backend());
     if head_only && target_w.is_none() {
         let exists = run_blocking(move || {
@@ -1118,6 +1375,7 @@ pub(crate) async fn handle_blob_get(
     Query(pairs): Query<Vec<(String, String)>>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    auth.require_unscoped()?;
     let target_w = parse_blob_width_query(&pairs)?;
     serve_blob(&state, &auth, &sha256, target_w, &headers, false).await
 }
@@ -1130,6 +1388,7 @@ pub(crate) async fn handle_blob_head(
     Query(pairs): Query<Vec<(String, String)>>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    auth.require_unscoped()?;
     let target_w = parse_blob_width_query(&pairs)?;
     serve_blob(&state, &auth, &sha256, target_w, &headers, true).await
 }

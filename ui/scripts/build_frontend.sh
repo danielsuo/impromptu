@@ -1641,6 +1641,18 @@ embedded_assets_bytes = ("\n".join(embed_lines) + "\n").encode("utf-8")
 def csp_sha256(src: str) -> str:
     return "'sha256-" + base64.b64encode(hashlib.sha256(src.encode("utf-8")).digest()).decode("ascii") + "'"
 
+def extract_rust_str_const(rs_path: pathlib.Path, name: str) -> str:
+    src = rs_path.read_text(encoding="utf-8")
+    m = re.search(rf'\bconst\s+{re.escape(name)}\s*:\s*&str\s*=\s*"((?:[^"\\]|\\[\s\S])*)"\s*;', src)
+    if not m:
+        raise SystemExit(f"  ✗ Missing {name} in {rs_path}")
+    body = re.sub(r"\\\r?\n[ \t]*", "", m.group(1))
+    return body.replace('\\"', '"').replace("\\\\", "\\")
+
+asset_pack_rs = ui_dir / "src" / "asset_pack.rs"
+shell_skeleton_css = extract_rust_str_const(asset_pack_rs, "SHELL_SKELETON_CSS")
+shell_skeleton_html = extract_rust_str_const(asset_pack_rs, "SHELL_SKELETON_HTML")
+
 static_importmap = json.dumps(
     {
         "imports": {
@@ -1653,7 +1665,7 @@ static_importmap = json.dumps(
 )
 static_csp = (
     f"default-src 'self'; script-src 'self' {csp_sha256(theme_bootstrap)} {csp_sha256(static_importmap)}; "
-    "style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self'; "
+    f"style-src 'self' {csp_sha256(shell_skeleton_css)}; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self'; "
     "worker-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'"
 )
 shell_html_bytes = (
@@ -1673,11 +1685,12 @@ shell_html_bytes = (
     "  <title>Impromptu</title>\n"
     f"  <script>{theme_bootstrap}</script>\n"
     f'  <script type="importmap">{static_importmap}</script>\n'
+    f"  <style>{shell_skeleton_css}</style>\n"
     f'  <link rel="stylesheet" href="./assets/{manifest_hash}/ui/bundle.css" data-imp-ui-bundle="1">\n'
     '  <link rel="manifest" href="./manifest.webmanifest" crossorigin="use-credentials">\n'
     "</head>\n"
     "<body>\n"
-    '  <div id="imp-root" data-imp-shell="mvp"></div>\n'
+    f'  <div id="imp-root" data-imp-shell="mvp">{shell_skeleton_html}</div>\n'
     f'  <script type="module" src="./assets/{manifest_hash}/ui/shell_boot.js"></script>\n'
     "</body>\n"
     "</html>\n"

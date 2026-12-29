@@ -319,19 +319,19 @@ describe('task-194 Chat typed waiting_on filter, rollup, indicator & SSE reactiv
     // Calm empty-state copy & shortcut descriptor.
     assert.equal(
       agentSync.describeEmptyChatFilter('', { unread: false, mentions: false, working: false, waiting: true }),
-      'Nothing is waiting on you in this channel.',
+      'Nothing needs you in this channel.',
     );
     assert.equal(
       agentSync.describeEmptyChatFilter('waiting:me', { unread: false, mentions: false, working: false, waiting: false }),
-      'Nothing is waiting on you in this channel.',
+      'Nothing needs you in this channel.',
     );
     assert.equal(
       agentSync.describeEmptyChatFilter('deploy', { unread: false, mentions: false, working: false, waiting: true }),
-      'No messages waiting on you matched "deploy".',
+      'No messages needing you matched "deploy".',
     );
     assert.equal(
       agentSync.describeEmptyChatFilter('', { unread: true, mentions: false, working: true, waiting: true }),
-      'No unread, working, or waiting-on-you messages in this channel.',
+      'No unread, working, or needs-you messages in this channel.',
     );
     assert.deepEqual(
       agentSync.buildChatFilterShortcuts(
@@ -339,7 +339,7 @@ describe('task-194 Chat typed waiting_on filter, rollup, indicator & SSE reactiv
         { unread: 1, mentions: 0, working: 0, waiting: 2 },
       ),
       [
-        { id: 'waiting', label: 'Waiting on me', icon: 'hourglass', active: true, count: 2 },
+        { id: 'waiting', label: 'Needs you', icon: 'hourglass', active: true, count: 2 },
         { id: 'mentions', label: 'Mentions', icon: 'at-sign', active: false },
         { id: 'unread', label: 'Unread', icon: 'mail', active: false, count: 1 },
         { id: 'working', label: 'Working', icon: 'bot', active: false },
@@ -691,8 +691,8 @@ describe('task-194 Chat typed waiting_on filter, rollup, indicator & SSE reactiv
     assert.equal(pillMe!.querySelector('.swarm-prov-dot'), null, 'waiting pill drops rotated-diamond dot');
     assert.equal(pillMe!.querySelector('.swarm-wait-icon')!.getAttribute('name'), 'hourglass');
     assert.equal(pillAgent!.querySelector('.swarm-wait-icon')!.getAttribute('name'), 'hourglass');
-    assert.equal(pillMe!.querySelector('.swarm-wait-label')!.allText(), 'Waiting on you');
-    assert.equal(pillMe!.querySelector('.swarm-wait-clear')!.getAttribute('aria-label'), 'Clear waiting on you');
+    assert.equal(pillMe!.querySelector('.swarm-wait-label')!.allText(), 'Needs you');
+    assert.equal(pillMe!.querySelector('.swarm-wait-clear')!.getAttribute('aria-label'), 'Clear needs you');
     const agentLink = pillAgent!.querySelector('.swarm-agent-ref')!;
     assert.equal(agentLink.getAttribute('href'), '/?view=agents&agent=lead-f-2db5ef');
     assert.equal(agentLink.textContent, '@lead-f-2db5ef');
@@ -919,7 +919,7 @@ describe('task-194 Chat typed waiting_on filter, rollup, indicator & SSE reactiv
     assert.equal(waiting.hasViewerWait(before.byThread.get('msg-root')), true);
     assert.equal(waiting.hasViewerWait(before.byMessage.get('msg-ask')), true);
     assert.equal(waiting.matchesWaitingToken(before.byThread.get('msg-root'), 'waiting:me', 'alice'), true);
-    assert.equal(waiting.formatWaitingLabel(before.byThread.get('msg-root')![0]!), 'Waiting on you');
+    assert.equal(waiting.formatWaitingLabel(before.byThread.get('msg-root')![0]!), 'Needs you');
     assert.deepEqual(
       before.byThread.get('msg-root')![0]!.sources.map((s) => s.nodeId),
       ['goal-3', 'msg-ask'],
@@ -1441,9 +1441,9 @@ describe('task-194 Chat typed waiting_on filter, rollup, indicator & SSE reactiv
     assert.equal(chipEl.selected, false);
     assert.equal(chipEl.dataset['hasWaiting'], 'true');
     assert.equal(chipEl.dataset['count'], '4');
-    assert.equal(chipEl.getAttribute('aria-label'), 'Waiting on me (4)');
+    assert.equal(chipEl.getAttribute('aria-label'), 'Needs you (4)');
     assert.equal(iconRef!.name, 'hourglass');
-    assert.equal(labelRef!.textContent, 'Waiting on me');
+    assert.equal(labelRef!.textContent, 'Needs you');
     assert.equal((countRef as unknown as { variant?: string }).variant, 'solid', 'standalone count badge avoids dot diamond');
     assert.equal(countRef!.hidden, false);
     assert.equal(countRef!.textContent, '4');
@@ -1487,12 +1487,12 @@ describe('task-194 Chat typed waiting_on filter, rollup, indicator & SSE reactiv
     assert.equal(chipEl.tone, 'neutral');
     assert.equal(chipEl.dataset['hasWaiting'], undefined);
     assert.equal(chipEl.dataset['count'], '0');
-    assert.equal(chipEl.getAttribute('aria-label'), 'Waiting on me');
+    assert.equal(chipEl.getAttribute('aria-label'), 'Needs you');
     assert.equal(countRef!.hidden, true);
     assert.equal(countRef!.textContent, '');
     assert.equal(iconRef!.name, 'check');
     assert.deepEqual(model.value.filtered, []);
-    assert.equal(agentSync.describeEmptyChatFilter('', model.value.shortcuts), 'Nothing is waiting on you in this channel.');
+    assert.equal(agentSync.describeEmptyChatFilter('', model.value.shortcuts), 'Nothing needs you in this channel.');
 
     // Toggle off at 0ms restores full channel stream; undo/clearAll stay 1:1 synced.
     chipEl.selected = false;
@@ -1592,7 +1592,7 @@ describe('task-194 Chat typed waiting_on filter, rollup, indicator & SSE reactiv
     assert.equal(actBtn.contains(clrBtn), false, 'no nested clear button');
     assert.equal(clrBtn.contains(actBtn), false, 'no nested action button');
     assert.equal(actBtn.querySelector('.swarm-wait-icon')!.getAttribute('name'), 'hourglass');
-    assert.equal(actBtn.querySelector('.swarm-wait-label')!.allText(), 'Waiting on you');
+    assert.equal(actBtn.querySelector('.swarm-wait-label')!.allText(), 'Needs you');
     assert.equal(pillBob!.querySelector('.swarm-wait-action'), null, 'other human pill stays non-button');
     assert.equal(pillAgent!.querySelector('.swarm-wait-action'), null, 'agent pill stays non-button');
     assert.equal(pillBob!.dataset['clickable'], undefined);

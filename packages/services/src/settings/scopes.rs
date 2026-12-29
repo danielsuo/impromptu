@@ -104,7 +104,7 @@ const USER_PREF_NESTED_PREFIXES: &[&str] = &["shortcuts.", "nav_rail.", "notific
 const USER_EXTRA_SCOPE_KEYS: &[&str] = &["ui_read_markers", "diff_progress", "selection"];
 const SHORTCUT_PREF_KEYS: &[&str] = &["preset", "chord_timeout_ms", "bindings", "plugins"];
 const STRUCTURED_SHORTCUT_KEYS: &[&str] = &["chord", "when", "args", "platform"];
-const NAV_RAIL_PREF_KEYS: &[&str] = &["collapsed", "order"];
+const NAV_RAIL_PREF_KEYS: &[&str] = &["collapsed", "order", "unpinned"];
 const NOTIFICATION_PREF_KEYS: &[&str] = &["enabled", "mentions_only", "digest", "muted_channels"];
 
 const STORE_DOC_KEYS: &[&str] = &[
@@ -397,28 +397,45 @@ pub struct UserNavRailPrefs {
     pub collapsed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub order: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unpinned: Option<Vec<String>>,
+}
+
+fn normalize_nav_rail_list(field: &str, items: &[String]) -> Result<Vec<String>, String> {
+    if items.len() > MAX_NAV_RAIL_ITEMS {
+        return Err(format!("{field} exceeds {MAX_NAV_RAIL_ITEMS} entries"));
+    }
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let id = validate_page_id(field, item)?;
+        if !seen.insert(id.clone()) {
+            return Err(format!("{field} contains duplicate page '{id}'"));
+        }
+        out.push(id);
+    }
+    Ok(out)
 }
 
 impl UserNavRailPrefs {
     fn is_empty(&self) -> bool {
-        self.collapsed.is_none() && self.order.is_none()
+        self.collapsed.is_none() && self.order.is_none() && self.unpinned.is_none()
     }
 
     fn normalize_and_validate(&mut self) -> Result<(), String> {
         if let Some(ref items) = self.order {
-            if items.len() > MAX_NAV_RAIL_ITEMS {
-                return Err(format!("nav_rail.order exceeds {MAX_NAV_RAIL_ITEMS} entries"));
+            self.order = Some(normalize_nav_rail_list("nav_rail.order", items)?);
+        }
+        if let Some(ref items) = self.unpinned {
+            self.unpinned = Some(normalize_nav_rail_list("nav_rail.unpinned", items)?);
+        }
+        if let (Some(order), Some(unpinned)) = (&self.order, &self.unpinned) {
+            let pinned: BTreeSet<&str> = order.iter().map(String::as_str).collect();
+            if let Some(dup) = unpinned.iter().find(|id| pinned.contains(id.as_str())) {
+                return Err(format!(
+                    "nav_rail.unpinned page '{dup}' cannot also appear in nav_rail.order"
+                ));
             }
-            let mut seen = BTreeSet::new();
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                let id = validate_page_id("nav_rail.order", item)?;
-                if !seen.insert(id.clone()) {
-                    return Err(format!("nav_rail.order contains duplicate page '{id}'"));
-                }
-                out.push(id);
-            }
-            self.order = Some(out);
         }
         Ok(())
     }
@@ -2480,5 +2497,50 @@ mod m23_scope_tests {
         for bad_store in [json!({ "ui.port": 9000 }), json!({ "ui": { "bind": "0.0.0.0" } }), json!({ "auth_token": "x" }), json!({ "secrets": {} })] {
             assert!(matches!(merge_scoped_settings_layers(&inst_obj, &bad_store, &json!({})), Err(ScopedSettingsError::Forbidden(_))));
         }
+    }
+
+    #[test]
+    fn nav_rail_prefs_validate_order_and_unpinned() {
+        let (_tmp, cfg_path, store, _cfg_seed) = seed_store();
+        let alice = Caller::human("alice").unwrap();
+
+        let p1 = patch_user_prefs(
+            Some(&cfg_path),
+            &store,
+            false,
+            &alice,
+            &json!({ "nav_rail": { "order": ["chat", "tasks", "settings"], "unpinned": ["brief"] } }),
+            Some(0),
+        )
+        .unwrap();
+        let nav = p1.prefs.nav_rail.as_ref().expect("nav_rail persisted");
+        assert_eq!(nav.order.as_deref(), Some(&["chat".into(), "tasks".into(), "settings".into()][..]));
+        assert_eq!(nav.unpinned.as_deref(), Some(&["brief".into()][..]));
+
+        for bad in [
+            json!({ "nav_rail": { "unpinned": ["brief", "brief"] } }),
+            json!({ "nav_rail": { "unpinned": ["BAD/ID"] } }),
+            json!({ "nav_rail": { "order": ["chat", "brief"], "unpinned": ["brief"] } }),
+            json!({ "nav_rail": { "extra": true } }),
+        ] {
+            assert!(
+                matches!(
+                    patch_user_prefs(Some(&cfg_path), &store, false, &alice, &bad, Some(p1.version)),
+                    Err(ScopedSettingsError::Invalid(_))
+                ),
+                "expected invalid for {bad}"
+            );
+        }
+
+        let p2 = patch_user_prefs(
+            Some(&cfg_path),
+            &store,
+            false,
+            &alice,
+            &json!({ "nav_rail": { "order": null, "unpinned": null } }),
+            Some(p1.version),
+        )
+        .unwrap();
+        assert!(p2.prefs.nav_rail.is_none());
     }
 }

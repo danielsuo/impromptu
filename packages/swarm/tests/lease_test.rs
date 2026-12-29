@@ -14,18 +14,19 @@ use impromptu_core::matches_event;
 use impromptu_store::backend::{
     CommitCallerAuth, CommitPrivilege, CommitProvenance, StoreBackend, StoreRead, StoreReadResult,
 };
-use impromptu_store::orm::{ColSpec, ColType, TableSchema, TableSpec};
+use impromptu_store::orm::{ColSpec, ColType, TableSchema, TableSpec, TypedNode};
 use impromptu_store::{
-    store_read_state_fn, Caller, CommitError, CommitMeta, CommitOp, CommitResult,
-    CommitValidateContext, GraphSchemaRegistry, Handle, MemoryBackend, Precondition,
-    ProtectedWrites, RpcStoreBackend, SqlVal, Store, StoreHooks, StoreOpenParams,
-    StoreSubscription, EVENT_STORE_COMMIT_BEFORE, OMITTED_ACTOR, STORE_PRINCIPAL,
+    lease_commit_normalizer, lease_commit_validator, parse_lease_node_id,
+    register_lease_commit_pipeline, store_read_state_fn, Caller, CommitError, CommitMeta, CommitOp,
+    CommitResult, CommitValidateContext, GraphSchemaRegistry, Handle, LeaseGraphNode,
+    MemoryBackend, Precondition, ProtectedWrites, RpcStoreBackend, SqlVal, Store, StoreHooks,
+    StoreOpenParams, StoreSubscription, DEFAULT_LEASE_TTL_MS, EVENT_STORE_COMMIT_BEFORE,
+    LEASE_COMPLETED_TAG, LEASE_NODE_KIND, LEASE_NORMALIZER_NAME, LEASE_VALIDATOR_NAME,
+    MAX_LEASE_TTL_MS, MIN_LEASE_TTL_MS, OMITTED_ACTOR, STORE_PRINCIPAL,
 };
 use impromptu_swarm::{
-    is_non_post_tag, lease_commit_normalizer, lease_commit_validator, parse_lease_node_id,
-    register_swarm_commit_pipeline, register_swarm_graph_schemas, swarm_protected_writes_rules, LeaseGraphNode, DEFAULT_LEASE_TTL_MS, LEASE_COMPLETED_TAG,
-    LEASE_NODE_KIND, LEASE_NORMALIZER_NAME, LEASE_VALIDATOR_NAME, MAX_LEASE_TTL_MS,
-    MIN_LEASE_TTL_MS,
+    is_non_post_tag, register_swarm_commit_pipeline, register_swarm_graph_schemas,
+    swarm_protected_writes_rules,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -252,8 +253,14 @@ fn open_cases(tag: &str) -> Vec<LeaseCase> {
             .expect("strict schemas");
         register_swarm_commit_pipeline(&support::HookedTestStore(&store)).expect("register swarm pipeline");
         register_swarm_commit_pipeline(&support::HookedTestStore(&store)).expect("idempotent register");
+        register_lease_commit_pipeline(&store).expect("register lease pipeline");
+        register_lease_commit_pipeline(&store).expect("idempotent lease register");
+        assert_eq!(LEASE_NORMALIZER_NAME, "store.lease");
+        assert_eq!(LEASE_VALIDATOR_NAME, "store.lease");
         assert!(store.has_commit_normalizer(LEASE_NORMALIZER_NAME));
         assert!(store.has_commit_validator(LEASE_VALIDATOR_NAME));
+        assert!(!store.has_commit_normalizer("swarm.lease"), "{name}: swarm.lease normalizer absent");
+        assert!(!store.has_commit_validator("swarm.lease"), "{name}: swarm.lease validator absent");
         assert_eq!(count_before_hooks(&store), before, "{name}: zero extra .before hooks");
         LeaseCase {
             name,
@@ -310,9 +317,17 @@ fn lease_schema_id_grammar_and_validator_only_spoofed_timestamps() {
     assert!(parse_lease_node_id("lease:wake:").is_err());
     assert!(parse_lease_node_id("lease:wake").is_err());
 
+    let expected_schema = <LeaseGraphNode as TypedNode>::schema();
     let mut reg = GraphSchemaRegistry::new().with_enforce_registered_schemas(true);
     register_swarm_graph_schemas(&mut reg).unwrap();
     register_swarm_graph_schemas(&mut reg).unwrap();
+    assert_eq!(reg.node_schema(LEASE_NODE_KIND), Some(&expected_schema));
+
+    let mut pre_reg = GraphSchemaRegistry::new().with_enforce_registered_schemas(true);
+    pre_reg.register_node(expected_schema.clone()).unwrap();
+    register_swarm_graph_schemas(&mut pre_reg).unwrap();
+    register_swarm_graph_schemas(&mut pre_reg).unwrap();
+    assert_eq!(pre_reg.node_schema(LEASE_NODE_KIND), Some(&expected_schema));
     let tags = vec![LEASE_NODE_KIND.to_string()];
     reg.validate_node(
         Some("lease:store:after_loop"),
@@ -446,6 +461,157 @@ fn lease_schema_id_grammar_and_validator_only_spoofed_timestamps() {
     )
     .expect("baseline without lease adapters allows early steal");
     assert_eq!(lease_commit_normalizer().name(), LEASE_NORMALIZER_NAME);
+    assert_eq!(lease_commit_validator().name(), LEASE_VALIDATOR_NAME);
+}
+
+#[test]
+fn lease_validator_clamps_multi_user_completed_lease_delete() {
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let validator = lease_commit_validator();
+    let req = Some(CommitProvenance::Request);
+    let dir = Some(CommitProvenance::Directive);
+    let make_state = |populate_members: bool| {
+        let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
+        if populate_members {
+            backend
+                .ensure_table_spec(&TableSpec {
+                    name: "store_members".into(),
+                    primary_key: "principal".into(),
+                    columns: vec![
+                        ColSpec::new("principal", ColType::Text),
+                        ColSpec::new("role", ColType::Text),
+                        ColSpec::new("status", ColType::Text),
+                    ],
+                    indexes: Vec::new(),
+                    versioned: true,
+                })
+                .unwrap();
+            backend
+                .commit(
+                    &[],
+                    &[CommitOp::TablePut {
+                        actor: STORE_PRINCIPAL.into(),
+                        table: "store_members".into(),
+                        pk: SqlVal::Text("human:alice".into()),
+                        values: BTreeMap::from([
+                            ("principal".into(), SqlVal::Text("human:alice".into())),
+                            ("role".into(), SqlVal::Text("owner".into())),
+                            ("status".into(), SqlVal::Text("active".into())),
+                        ]),
+                        silent: false,
+                    }],
+                )
+                .unwrap();
+        }
+        backend
+            .commit(
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some("lease:job:done".into()),
+                    tags: vec![LEASE_NODE_KIND.into(), LEASE_COMPLETED_TAG.into()],
+                    owner: "agent:a".into(),
+                    body: json!({
+                        "holder_principal": "agent:a",
+                        "holder_boot_id": "",
+                        "fencing_token": 1,
+                        "acquired_at_ms": T0,
+                        "expires_at_ms": 0,
+                        "ttl_ms": DEFAULT_LEASE_TTL_MS,
+                        "completed_at_ms": T0 + 1_000,
+                    }),
+                }],
+            )
+            .unwrap();
+        Some(store_read_state_fn(backend, STORE_PRINCIPAL))
+    };
+    let check = |sf: &Option<impromptu_core::StateFn>,
+                 principal: &str,
+                 multi_user: bool,
+                 privilege: CommitPrivilege,
+                 auth_prov: Option<CommitProvenance>,
+                 meta_prov: Option<CommitProvenance>| {
+        let vctx = CommitValidateContext {
+            caller: Caller::raw(principal),
+            server_now_ms: T0 + 2_000,
+            auth: CommitCallerAuth {
+                multi_user,
+                privilege,
+                provenance: auth_prov,
+                ..Default::default()
+            },
+            meta: CommitMeta {
+                provenance: meta_prov,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let op = CommitOp::DeleteNode {
+            id: "lease:job:done".into(),
+            actor: principal.into(),
+        };
+        rt.block_on(validator.validate(&vctx, &[], &[op], sf))
+    };
+
+    let empty_sf = make_state(false);
+    let populated_sf = make_state(true);
+
+    for (label, sf, ctx_mu, populated) in [
+        ("ctx_mu_only", &empty_sf, true, false),
+        ("populated_roster_ctx_false", &populated_sf, false, true),
+        ("populated_roster_ctx_true", &populated_sf, true, true),
+    ] {
+        for (who, priv_tier, ap, mp) in [
+            ("human:alice", CommitPrivilege::Owner, req, None),
+            ("human:alice", CommitPrivilege::Owner, None, req),
+            ("human:alice", CommitPrivilege::Owner, dir, req),
+            ("human:alice", CommitPrivilege::Owner, req, dir),
+            ("human:owner", CommitPrivilege::Owner, req, None),
+            ("human:owner", CommitPrivilege::Admin, dir, None),
+            ("human:owner", CommitPrivilege::Admin, req, None),
+            ("human:OWNER", CommitPrivilege::Owner, dir, None),
+            ("human:OWNER", CommitPrivilege::Admin, dir, None),
+        ] {
+            let res = check(sf, who, ctx_mu, priv_tier, ap, mp);
+            assert!(
+                matches!(res, Err(CommitError::PermissionDenied(_))),
+                "{label} {who} {priv_tier:?} ({ap:?}, {mp:?}) must be denied, got {res:?}"
+            );
+        }
+        let default_owner_dir = check(sf, "human:owner", ctx_mu, CommitPrivilege::Owner, dir, None);
+        if populated {
+            assert!(
+                matches!(default_owner_dir, Err(CommitError::PermissionDenied(_))),
+                "{label} human:owner Owner+Directive must be denied, got {default_owner_dir:?}"
+            );
+            let default_owner_none =
+                check(sf, "human:owner", ctx_mu, CommitPrivilege::Owner, None, None);
+            assert!(
+                matches!(default_owner_none, Err(CommitError::PermissionDenied(_))),
+                "{label} human:owner Owner+None must be denied, got {default_owner_none:?}"
+            );
+        } else {
+            assert!(
+                default_owner_dir.is_ok(),
+                "{label} empty-roster legacy human:owner Owner+Directive: {default_owner_dir:?}"
+            );
+        }
+        for (who, priv_tier, ap) in [
+            ("human:alice", CommitPrivilege::Admin, req),
+            ("human:alice", CommitPrivilege::Owner, dir),
+        ] {
+            let res = check(sf, who, ctx_mu, priv_tier, ap, None);
+            assert!(res.is_ok(), "{label} {who} {priv_tier:?} {ap:?}: {res:?}");
+        }
+    }
+
+    for (priv_tier, ap) in [
+        (CommitPrivilege::Owner, dir),
+        (CommitPrivilege::Owner, req),
+        (CommitPrivilege::Admin, dir),
+    ] {
+        let res = check(&empty_sf, "human:owner", false, priv_tier, ap, None);
+        assert!(res.is_ok(), "single_user human:owner {priv_tier:?} {ap:?}: {res:?}");
+    }
 }
 
 #[test]

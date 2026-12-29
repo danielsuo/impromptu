@@ -263,6 +263,16 @@ pub struct QualityTelemetry {
     pub failure_category: Option<String>,
 }
 
+/// Trust provenance for token/cost/turn totals recorded in [`TelemetrySummary`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeteringSource {
+    /// Authoritative runner-owned ledger stored outside candidate-writable scratch.
+    RuntimeLedger,
+    /// Parsed from candidate-writable stdout, `$EVAL_TELEMETRY_FILE`, or scratch state.
+    SelfReported,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TelemetrySummary {
@@ -277,6 +287,8 @@ pub struct TelemetrySummary {
     pub phases: Option<PhaseLatencyBreakdown>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality: Option<QualityTelemetry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metering_source: Option<MeteringSource>,
 }
 
 fn d_true() -> bool {

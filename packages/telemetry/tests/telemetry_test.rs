@@ -837,6 +837,125 @@ fn telemetry_resolves_model_from_reply_and_tape_env_fallbacks() {
 }
 
 #[test]
+fn telemetry_meters_advisor_and_judge_events_with_dedup() {
+    use impromptu_telemetry::contract::{
+        EVENT_MODEL_ADVISOR_COMPLETED, EVENT_MODEL_JUDGE_COMPLETED,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let tel_path = dir.path().join("telemetry.jsonl");
+    let mut tel = Telemetry::open(&tel_path).unwrap().with_trace_id(Some("tr-1".into()));
+    let usage = tel.usage_handle();
+
+    tel.record_event("turn.start", 1, &json!({}));
+    tel.record_event(
+        "step.done",
+        1,
+        &json!({
+            "step": 1,
+            "model": "exec-model",
+            "tokens_in": 100,
+            "tokens_out": 20,
+            "cost_usd": 0.01,
+            "ms": 50
+        }),
+    );
+    let advisor_ev = json!({
+        "route": "advisor",
+        "calls": 1,
+        "model": "advisor-pro",
+        "provider": "acme",
+        "endpoint": "models.advisor",
+        "tokens_in": 300,
+        "tokens_out": 40,
+        "tokens_thought": 10,
+        "tokens_cached": 50,
+        "cost_usd": 0.02,
+        "ms": 120,
+        "turn_seq": 1,
+        "dedup_key": "advisor:1:1000:0:1:1"
+    });
+    tel.record_event(EVENT_MODEL_ADVISOR_COMPLETED, 1, &advisor_ev);
+    // Replaying the same `dedup_key` must not double-count tokens, cost, or call count.
+    tel.record_event(EVENT_MODEL_ADVISOR_COMPLETED, 1, &advisor_ev);
+
+    // Nested `AutoModeTelemetryEvent` shape emitted by `auto_mode_telemetry_sink`.
+    let judge_ev = json!({
+        "ts_ms": 1_700_000_000_000i64,
+        "principal": "agent:worker1",
+        "tool_name": "run_shell",
+        "decision": "allow",
+        "error": null,
+        "dedup_key": "judge:1",
+        "usage": {
+            "model_id": "judge-fast",
+            "provider": "acme",
+            "tokens_in": 200,
+            "tokens_cached": 25,
+            "tokens_cache_write": 15,
+            "tokens_out": 12,
+            "tokens_thought": 5,
+            "latency_ms": 30,
+            "http_status": 200,
+            "is_429": false
+        }
+    });
+    tel.record_event(EVENT_MODEL_JUDGE_COMPLETED, 1, &judge_ev);
+    tel.record_event(EVENT_MODEL_JUDGE_COMPLETED, 1, &judge_ev);
+    // Post-reply judge error that still consumed tokens must remain metered.
+    tel.record_event(
+        EVENT_MODEL_JUDGE_COMPLETED,
+        1,
+        &json!({
+            "model": "judge-fast",
+            "tokens_in": 50,
+            "tokens_out": 8,
+            "cost_usd": 0.005,
+            "error": "invalid judge json",
+            "ms": 20
+        }),
+    );
+    tel.flush();
+
+    let snap = usage.lock().unwrap().clone();
+    assert_eq!(snap.advisor_calls, 1);
+    assert_eq!(snap.judge_calls, 2);
+    assert_eq!(snap.total.tokens_in, 650);
+    assert_eq!(snap.total.tokens_out, 80);
+    assert_eq!(snap.total.tokens_thought, 15);
+    assert_eq!(snap.total.tokens_cached, 75);
+    assert_eq!(snap.total.tokens_cache_write_other, 15);
+    assert_eq!(snap.total.model.as_deref(), Some("exec-model"));
+    assert!((snap.total.cost_usd.unwrap() - 0.035).abs() < 1e-9);
+    assert_eq!(snap.turn.tokens_in, 650);
+
+    let raw = std::fs::read_to_string(&tel_path).unwrap();
+    let rows: Vec<Value> = raw.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(rows.len(), 4, "duplicate dedup_keys must not emit duplicate rows: {raw}");
+    assert_eq!(rows[1]["kind"], json!(EVENT_MODEL_ADVISOR_COMPLETED));
+    assert_eq!(rows[1]["route"], json!("advisor"));
+    assert_eq!(rows[1]["model"], json!("advisor-pro"));
+    assert_eq!(rows[1]["calls"], json!(1));
+    assert_eq!(rows[1]["tokens_in"], json!(300));
+    assert_eq!(rows[1]["tokens_out"], json!(40));
+    assert_eq!(rows[1]["model_ms"], json!(120));
+
+    assert_eq!(rows[2]["kind"], json!(EVENT_MODEL_JUDGE_COMPLETED));
+    assert_eq!(rows[2]["route"], json!("judge"));
+    assert_eq!(rows[2]["agent"], json!("worker1"));
+    assert_eq!(rows[2]["model"], json!("judge-fast"));
+    assert_eq!(rows[2]["calls"], json!(1));
+    assert_eq!(rows[2]["tokens_in"], json!(200));
+    assert_eq!(rows[2]["tokens_out"], json!(12));
+    assert_eq!(rows[2]["tokens_cache_write_other"], json!(15));
+    assert_eq!(rows[2]["model_ms"], json!(30));
+
+    let summary = impromptu_telemetry::stats(&tel_path).unwrap();
+    assert!(summary.contains("tokens_in=650 tokens_out=80"), "summary={summary}");
+    assert!(summary.contains("cost_usd=0.035000"), "summary={summary}");
+    assert!(summary.contains("model: calls=4 errors=1/4"), "summary={summary}");
+}
+
+#[test]
 fn build_live_usage_event_handles_success_and_429_with_model_meta() {
     use impromptu_telemetry::{build_live_usage_event, LiveEventContext, SourceKind};
     let model_row = json!({

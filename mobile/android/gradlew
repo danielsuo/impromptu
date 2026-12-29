@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+# Zero-binary Gradle launcher pinned by gradle/wrapper/gradle-wrapper.properties.
+#
+# Reuses a cached distribution under GRADLE_USER_HOME (or a matching `gradle`
+# already on PATH), and otherwise downloads the exact pinned distribution from
+# services.gradle.org, verifies its SHA-256 digest, and extracts it atomically
+# without vendoring a third-party wrapper script or JAR in the repository.
+set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROPS_FILE="${SCRIPT_DIR}/gradle/wrapper/gradle-wrapper.properties"
+GRADLE_HOME_DIR="${GRADLE_USER_HOME:-${HOME}/.gradle}"
+PYTHON_BIN="${PYTHON3_BIN:-python3}"
+
+if [[ ! -f "${PROPS_FILE}" ]]; then
+  echo "error: missing ${PROPS_FILE}" >&2
+  exit 1
+fi
+
+GRADLE_BIN="$("${PYTHON_BIN}" - "${PROPS_FILE}" "${GRADLE_HOME_DIR}" <<'PY'
+import hashlib
+import os
+import pathlib
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import urllib.request
+import zipfile
+
+props_path = pathlib.Path(sys.argv[1])
+gradle_user_home = pathlib.Path(sys.argv[2])
+
+props = {}
+for raw_line in props_path.read_text(encoding="utf-8").splitlines():
+  line = raw_line.strip()
+  if not line or line.startswith(("#", "!")) or "=" not in line:
+    continue
+  key, val = line.split("=", 1)
+  props[key.strip()] = val.strip().replace(r"\:", ":")
+
+url = props.get("distributionUrl", "")
+expected_sha = props.get("distributionSha256Sum", "").lower()
+
+url_match = re.fullmatch(
+    r"https://services\.gradle\.org/distributions/gradle-([0-9]+\.[0-9]+(?:\.[0-9]+)?)-bin\.zip",
+    url,
+)
+if not url_match:
+  raise SystemExit(f"error: unsupported or missing distributionUrl in {props_path}: {url!r}")
+if not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+  raise SystemExit(
+      f"error: missing or invalid distributionSha256Sum in {props_path}: {expected_sha!r}"
+  )
+
+version = url_match.group(1)
+dist_parent = gradle_user_home / "wrapper" / "dists" / f"gradle-{version}-bin"
+dist_dir = dist_parent / expected_sha
+cached_bin = dist_dir / f"gradle-{version}" / "bin" / "gradle"
+
+if cached_bin.is_file() and os.access(cached_bin, os.X_OK):
+  print(cached_bin)
+  raise SystemExit(0)
+
+# Reuse a preinstalled Gradle on PATH only when its reported version matches exactly.
+path_gradle = shutil.which("gradle")
+if path_gradle:
+  try:
+    proc = subprocess.run(
+        [path_gradle, "--version"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if proc.returncode == 0 and re.search(
+        rf"^Gradle {re.escape(version)}$", proc.stdout, re.MULTILINE
+    ):
+      print(path_gradle)
+      raise SystemExit(0)
+  except (OSError, subprocess.SubprocessError):
+    pass
+
+dist_parent.mkdir(parents=True, exist_ok=True)
+stage_dir = pathlib.Path(tempfile.mkdtemp(prefix=".tmp-", dir=str(dist_parent)))
+try:
+  archive_path = stage_dir / f"gradle-{version}-bin.zip"
+  print(f"Downloading {url}", file=sys.stderr)
+  digest = hashlib.sha256()
+  req = urllib.request.Request(url, headers={"User-Agent": "impromptu-gradlew/1"})
+  with urllib.request.urlopen(req, timeout=120) as resp, archive_path.open("wb") as out:
+    while True:
+      chunk = resp.read(1024 * 1024)
+      if not chunk:
+        break
+      digest.update(chunk)
+      out.write(chunk)
+
+  actual_sha = digest.hexdigest()
+  if actual_sha != expected_sha:
+    raise SystemExit(
+        f"error: SHA-256 mismatch for {url}: expected {expected_sha}, got {actual_sha}"
+    )
+
+  extract_dir = (stage_dir / "dist").resolve()
+  extract_dir.mkdir()
+  with zipfile.ZipFile(archive_path, "r") as zf:
+    for info in zf.infolist():
+      mode = info.external_attr >> 16
+      if stat.S_ISLNK(mode):
+        raise SystemExit(f"error: refusing symlink entry in Gradle archive: {info.filename}")
+      target = (extract_dir / info.filename).resolve()
+      if target != extract_dir and extract_dir not in target.parents:
+        raise SystemExit(f"error: refusing path traversal in Gradle archive: {info.filename}")
+      if info.is_dir():
+        target.mkdir(parents=True, exist_ok=True)
+      else:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with zf.open(info, "r") as src, target.open("wb") as dst:
+          shutil.copyfileobj(src, dst, length=1024 * 1024)
+        if mode & 0o111:
+          target.chmod(target.stat().st_mode | 0o111)
+
+  staged_bin = extract_dir / f"gradle-{version}" / "bin" / "gradle"
+  if not staged_bin.is_file():
+    raise SystemExit(f"error: extracted Gradle archive is missing {staged_bin}")
+  staged_bin.chmod(staged_bin.stat().st_mode | 0o755)
+
+  try:
+    extract_dir.rename(dist_dir)
+  except OSError:
+    if not (cached_bin.is_file() and os.access(cached_bin, os.X_OK)):
+      raise
+finally:
+  shutil.rmtree(stage_dir, ignore_errors=True)
+
+print(cached_bin)
+PY
+)"
+
+exec "${GRADLE_BIN}" "$@"

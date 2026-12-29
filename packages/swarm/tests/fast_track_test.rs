@@ -721,6 +721,20 @@ fn evaluate_fast_track_rejects_instruction_md_new_md_ui_core_and_invariants() {
         ("skills/verify/skill.md", "denied instruction/skill file"),
         ("packages/flywheel/skills/flywheel/SKILL.md", "denied instruction/skill file"),
         ("ui/skills/construct-view/SKILL.md", "denied instruction/skill file"),
+        ("PROTOCOL.md", "denied instruction/skill file"),
+        ("protocol.md", "denied instruction/skill file"),
+        ("packages/swarm/PROTOCOL.md", "denied instruction/skill file"),
+        ("packages/cos/protocol/PROTOCOL.md", "denied instruction/skill file"),
+        ("packages/cos/protocol/notes.md", "denied instruction/skill/spec directory 'protocol/'"),
+        (
+            "packages/foo/skill/references/bar.md",
+            "denied instruction/skill/spec directory 'skill/'",
+        ),
+        (
+            "packages/foo/skill/sub/references/bar.md",
+            "denied instruction/skill/spec directory 'skill/'",
+        ),
+        ("ui/skill/references/guide.md", "denied instruction/skill/spec directory 'skill/'"),
         ("skills/README.md", "denied instruction/skill/spec directory 'skills/'"),
         (
             "skills/references/principles/boundary-discipline.md",

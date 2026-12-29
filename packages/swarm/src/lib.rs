@@ -43,8 +43,6 @@ pub mod edges;
 #[cfg(feature = "store")]
 pub mod fast_track;
 #[cfg(feature = "store")]
-pub mod lease;
-#[cfg(feature = "store")]
 pub mod task_shepherd;
 #[cfg(feature = "store")]
 pub mod migrate;
@@ -359,14 +357,6 @@ pub use edges::{EDGE_KIND_STEP_OF, TAG_GOAL};
 pub use path_locks::{
     patterns_overlap, LockIndex, LockLease, LockMode, PathLocks, EVENT_CRON_TICK,
     EVENT_TRACE_LOCK_EXPIRED, EVENT_TRACE_LOCK_RELEASED, PATH_LOCKS_NAME, STATE_LOCKS_INDEX,
-};
-#[cfg(feature = "store")]
-pub use lease::{
-    clamp_lease_ttl_ms, is_lease_node_id, lease_commit_normalizer, lease_commit_validator,
-    lease_node_kind, parse_lease_node_id, LeaseGraphNode, LeaseNormalizer, LeaseValidator,
-    DEFAULT_LEASE_TTL_MS, LEASE_COMPLETED_TAG, LEASE_ID_PREFIX, LEASE_NODE_KIND,
-    LEASE_NORMALIZER_NAME, LEASE_RESERVED_NAMESPACE, LEASE_VALIDATOR_NAME, MAX_LEASE_TTL_MS,
-    MIN_LEASE_TTL_MS,
 };
 #[cfg(feature = "store")]
 pub use reactions::{

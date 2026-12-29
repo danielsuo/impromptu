@@ -11,21 +11,27 @@ use crate::virtual_model::{
     STATE_TAPE_META,
 };
 use impromptu_core::agent::model::{ModelSlot, TurnTranscriptSnapshot};
+use impromptu_core::agent::models_wire::{reply_usage, Usage};
 use impromptu_core::agent::{Message, Model, ModelReply, StreamChunk};
 use impromptu_core::annotate_contract;
 use impromptu_core::plugin::ToolDecl;
 use impromptu_core::rpc::schema::schema_for;
 use impromptu_core::tool::{glob_match, ContextToolExt, DoorClass, FuncToolExt};
-use impromptu_core::{Context, Func, Input, Output, StateFn};
+use impromptu_core::{Context, Event, Func, Input, Output, StateFn};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 pub const ADVISOR_TOOL_NAME: &str = "advisor";
+/// Telemetry event emitted after every completed tool-less `advisor` consultation.
+pub const EVENT_MODEL_ADVISOR_COMPLETED: &str = "model.advisor.completed";
+/// Route tag recorded on [`EVENT_MODEL_ADVISOR_COMPLETED`] payloads.
+pub const ADVISOR_ROUTE: &str = "advisor";
 pub const ADVISOR_TOOL_DESCRIPTION: &str = "Consult a stronger advisor model with no tools over the current conversation context for concise strategic guidance, architecture/plan verification, or tricky decisions.";
 
 pub const DEFAULT_ADVISOR_SYSTEM_PROMPT: &str = "\
@@ -325,6 +331,12 @@ fn usage_u64(u: &Value, keys: &[&str]) -> Option<u64> {
 
 fn extract_reply_token_usage(reply: &ModelReply, fallback_in: u64, final_text: &str) -> (u64, u64) {
     let est_out = || estimate_text_tokens(final_text).max(1);
+    let canonical = reply_usage(reply);
+    if canonical.has_tokens() {
+        let in_t = if canonical.tokens_in > 0 { canonical.tokens_in } else { fallback_in };
+        let out_t = canonical.tokens_out.saturating_add(canonical.tokens_thought);
+        return (in_t, if out_t > 0 { out_t } else { est_out() });
+    }
     let Some(u) = reply.meta.get("usage").filter(|v| v.is_object()) else {
         return (fallback_in, est_out());
     };
@@ -340,6 +352,50 @@ fn extract_reply_token_usage(reply: &ModelReply, fallback_in: u64, final_text: &
             None => (fallback_in, est_out()),
         },
     }
+}
+
+fn extract_advisor_usage(
+    reply: &ModelReply,
+    target_model: &str,
+    billed_in: u64,
+    billed_out: u64,
+) -> Usage {
+    let mut u = reply_usage(reply);
+    let nested = reply.meta.get("usage").filter(|v| v.is_object());
+    if !u.has_tokens() {
+        let th_t = nested
+            .and_then(|m| usage_u64(m, &["reasoning_tokens", "thoughts_token_count"]))
+            .unwrap_or(0);
+        let cached_t = nested
+            .and_then(|m| {
+                usage_u64(m, &["cached_tokens", "cache_read_input_tokens", "tokens_cached"])
+            })
+            .unwrap_or(0);
+        u.tokens_in = billed_in;
+        u.tokens_thought = th_t.min(billed_out);
+        u.tokens_out = billed_out.saturating_sub(u.tokens_thought);
+        u.tokens_cached = cached_t.min(u.tokens_in);
+    } else {
+        if u.tokens_in == 0 {
+            u.tokens_in = billed_in;
+        }
+        if u.tokens_out == 0 && u.tokens_thought == 0 {
+            u.tokens_out = billed_out;
+        }
+    }
+    if u.cost_usd.is_none() {
+        u.cost_usd = nested
+            .and_then(|m| m.get("cost_usd"))
+            .and_then(Value::as_f64)
+            .filter(|c| c.is_finite() && *c >= 0.0);
+    }
+    u.model = u
+        .model
+        .filter(|m| !m.trim().is_empty())
+        .or_else(|| Some(target_model.trim().to_string()));
+    u.endpoint =
+        u.endpoint.filter(|e| !e.trim().is_empty()).or_else(|| Some("models.advisor".to_string()));
+    u
 }
 
 fn enforce_output_token_cap(text: &str, max_output_tokens: u64, reported_out: Option<u64>) -> String {
@@ -602,6 +658,38 @@ pub struct AdvisorInvocation<'a> {
     pub cancel: CancellationToken,
 }
 
+/// Typed telemetry payload emitted on [`EVENT_MODEL_ADVISOR_COMPLETED`] so side-channel `advisor`
+/// LLM calls are metered alongside primary `step.done` usage.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AdvisorUsageEvent {
+    pub route: String,
+    #[serde(flatten)]
+    pub usage: Usage,
+    pub ms: u64,
+    pub calls: u64,
+    pub turn_seq: u64,
+    pub dedup_key: String,
+}
+
+impl AdvisorUsageEvent {
+    /// Converts this record into a [`EVENT_MODEL_ADVISOR_COMPLETED`] kernel [`Event`].
+    pub fn to_event(&self) -> Event {
+        Event::new(EVENT_MODEL_ADVISOR_COMPLETED, self.to_payload())
+    }
+
+    /// Serializes this record as a JSON event payload.
+    pub fn to_payload(&self) -> Value {
+        serde_json::to_value(self).unwrap_or_else(|_| json!({}))
+    }
+}
+
+/// Completed `advisor` consultation guidance paired with its metered [`AdvisorUsageEvent`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct AdvisorConsultation {
+    pub guidance: String,
+    pub usage: AdvisorUsageEvent,
+}
+
 /// Core reusable execution path for a single tool-less `advisor` consultation against an
 /// arbitrary async direct completion function (shared by in-process [`Advisor`] and OOP
 /// `impromptu-models`).
@@ -611,6 +699,21 @@ pub async fn run_advisor_consultation<F, Fut>(
     call: AdvisorInvocation<'_>,
     call_model: F,
 ) -> Result<String, String>
+where
+    F: FnOnce(Vec<Message>, CancellationToken) -> Fut,
+    Fut: std::future::Future<Output = Result<ModelReply, String>>,
+{
+    run_advisor_consultation_metered(cfg, ledger, call, call_model).await.map(|c| c.guidance)
+}
+
+/// Executes a single tool-less `advisor` consultation and returns both the capped guidance text
+/// and the metered [`AdvisorUsageEvent`] for telemetry emission.
+pub async fn run_advisor_consultation_metered<F, Fut>(
+    cfg: &AdvisorConfig,
+    ledger: &AdvisorLedger,
+    call: AdvisorInvocation<'_>,
+    call_model: F,
+) -> Result<AdvisorConsultation, String>
 where
     F: FnOnce(Vec<Message>, CancellationToken) -> Fut,
     Fut: std::future::Future<Output = Result<ModelReply, String>>,
@@ -662,6 +765,7 @@ where
 
     let call_cancel = call.cancel.child_token();
     let timeout = Duration::from_millis(cfg.timeout_ms);
+    let started = Instant::now();
     let reply = match tokio::time::timeout(timeout, call_model(projected, call_cancel.clone())).await
     {
         Ok(Ok(r)) => r,
@@ -686,9 +790,15 @@ where
             "advisor model returned empty guidance".into()
         });
     }
-    let reported_out = reply.meta.get("usage").and_then(|u| {
-        usage_u64(u, &["output_tokens", "completion_tokens", "candidates_token_count"])
-    });
+    let reported_out = reply
+        .meta
+        .get("tokens_out")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            reply.meta.get("usage").and_then(|u| {
+                usage_u64(u, &["output_tokens", "completion_tokens", "candidates_token_count"])
+            })
+        });
     let capped = enforce_output_token_cap(raw_text, cfg.max_output_tokens, reported_out);
     let (in_tok, actual_out_tok) = extract_reply_token_usage(&reply, est_in, &capped);
     let billed_out_tok = if reported_out.is_none() && capped.len() < raw_text.len() {
@@ -697,7 +807,26 @@ where
         actual_out_tok
     };
     guard.settle(in_tok, billed_out_tok);
-    Ok(capped)
+    static ADVISOR_EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = ADVISOR_EVENT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let usage = AdvisorUsageEvent {
+        route: ADVISOR_ROUTE.to_string(),
+        usage: extract_advisor_usage(&reply, &cfg.model, in_tok, billed_out_tok),
+        ms: elapsed_ms,
+        calls: 1,
+        turn_seq: call.turn,
+        dedup_key: format!(
+            "advisor:{}:{ts_ms}:{}:{}:{seq}",
+            std::process::id(),
+            call.router_instance_id,
+            call.turn
+        ),
+    };
+    Ok(AdvisorConsultation { guidance: capped, usage })
 }
 
 #[derive(Clone, Copy)]
@@ -867,7 +996,7 @@ impl Advisor {
                     {
                         return Err(format!("advisor model '{target}' is not registered"));
                     }
-                    let guidance = run_advisor_consultation(
+                    let res = run_advisor_consultation_metered(
                         &cfg,
                         &ledger,
                         AdvisorInvocation {
@@ -900,14 +1029,14 @@ impl Advisor {
                         },
                     )
                     .await?;
-                    Ok(Output::text(guidance))
+                    Ok(Output::text(res.guidance).with_emit(res.usage.to_event()))
                 }
             },
         );
         Ok(annotate_contract(
             func.with_door(DoorClass::Read),
             ADVISOR_TOOL_DESCRIPTION,
-            &[],
+            &[EVENT_MODEL_ADVISOR_COMPLETED],
             &[STATE_TAPE_META, STATE_MODELS_BRANCH],
             &[],
             &[],

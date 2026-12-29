@@ -1386,7 +1386,7 @@ impl SessionReadPolicy {
                     CommitProvenance::Directive if a.privilege == CommitPrivilege::Owner => {
                         PrincipalAccess::Owner
                     }
-                    _ if a.privilege >= CommitPrivilege::Admin => PrincipalAccess::Admin,
+                    _ if a.privilege == CommitPrivilege::Admin => PrincipalAccess::Admin,
                     _ => PrincipalAccess::Member,
                 }
             } else {

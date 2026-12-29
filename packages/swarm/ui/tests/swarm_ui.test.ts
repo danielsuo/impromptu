@@ -7284,7 +7284,7 @@ describe('Cross-session live sync, optimistic reconciliation & resume (task-9)',
     assert.deepEqual(
       buildChatFilterShortcuts({ unread: true, mentions: false, working: false, waiting: false }, { unread: 2, mentions: 1, working: 0, waiting: 0 }),
       [
-        { id: 'waiting', label: 'Waiting on me', icon: 'hourglass', active: false },
+        { id: 'waiting', label: 'Needs you', icon: 'hourglass', active: false },
         { id: 'mentions', label: 'Mentions', icon: 'at-sign', active: false, count: 1 },
         { id: 'unread', label: 'Unread', icon: 'mail', active: true, count: 2 },
         { id: 'working', label: 'Working', icon: 'bot', active: false },
@@ -14143,7 +14143,7 @@ describe('Distinct unread/new vs direct @mention rendering & rollups (task-197)'
     assert.equal(lastViewAct()['waitingBadgeCount'], 3);
     const soloW = lastViewAct()['waitingBadgeAction'] as { pressed: boolean; ariaLabel: string; onActivate: () => void };
     assert.equal(soloW.pressed, false);
-    assert.equal(soloW.ariaLabel, '3 waiting on you, filter waiting on you');
+    assert.equal(soloW.ariaLabel, '3 need you, filter needs you');
     soloW.onActivate();
     ctrl.syncCrumb('main', soloVis);
     assert.equal((lastViewAct()['waitingBadgeAction'] as { pressed: boolean }).pressed, true);
@@ -14175,7 +14175,7 @@ describe('Distinct unread/new vs direct @mention rendering & rollups (task-197)'
     assert.equal(lastDetailSeg()!['waitingBadge'], 5);
     const restoredW = (lastDetailSeg()!['action'] as Record<string, { pressed: boolean; ariaLabel: string }>)['waitingBadgeAction']!;
     assert.equal(restoredW.pressed, true);
-    assert.equal(restoredW.ariaLabel, '5 waiting on you, filter waiting on you');
+    assert.equal(restoredW.ariaLabel, '5 need you, filter needs you');
     ac.abort();
     assert.equal(ment.getBusChannelWaiting(bus, 'imp::flywheel'), 0);
     const beforeAbort = calls;

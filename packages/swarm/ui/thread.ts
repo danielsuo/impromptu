@@ -354,8 +354,8 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       getWaitActionLabel: (rw, mid) => {
         const t = prov.resolveWaitTarget(rw, mid);
         return t?.kind === 'task' && prov.canOpenTask()
-          ? `Waiting on you — open ${t.taskId}`
-          : 'Waiting on you — jump to message and reply';
+          ? `Needs you — open ${t.taskId}`
+          : 'Needs you — jump to message and reply';
       },
       onActivateWait: (rw, mid) => {
         const t = prov.resolveWaitTarget(rw, mid);

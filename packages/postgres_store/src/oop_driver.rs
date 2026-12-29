@@ -10,7 +10,7 @@
 //! strictly in the initial `open` frame over the private stdin pipe, and all
 //! errors are scrubbed with [`redact_uri_passwords_in_text`].
 
-use crate::config::{ChannelBindingMode, PoolerMode, PostgresConfig, SslMode};
+use crate::config::{ChannelBindingMode, PoolerMode, PostgresConfig, SecretPassword, SslMode};
 use crate::driver::{
     PgDriver, PgError, PgIsolation, PgListener, PgNotification, PgRow, PgTx, PgValue,
     StatementCacheStats,
@@ -162,6 +162,20 @@ fn approx_json_bytes(v: &Value) -> usize {
     }
 }
 
+struct WireSecret(zeroize::Zeroizing<String>);
+
+impl Serialize for WireSecret {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.0.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for WireSecret {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(|s| Self(zeroize::Zeroizing::new(s)))
+    }
+}
+
 /// Private wire mirror of [`PostgresConfig`] sent solely over the child driver's
 /// stdin pipe so [`PostgresConfig`] itself never exposes a public `Serialize`
 /// impl that could accidentally emit `password` into logs or UI JSON.
@@ -170,12 +184,14 @@ struct WireConfig {
     host: String,
     port: u16,
     user: Option<String>,
-    password: Option<String>,
+    password: Option<WireSecret>,
     dbname: Option<String>,
     options: Option<String>,
     application_name: String,
     ssl_mode: SslMode,
     ssl_root_cert: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    allow_insecure_tls: bool,
     channel_binding: ChannelBindingMode,
     pooler_mode: PoolerMode,
     statement_cache_capacity: usize,
@@ -199,12 +215,15 @@ impl From<&PostgresConfig> for WireConfig {
             host: c.host.clone(),
             port: c.port,
             user: c.user.clone(),
-            password: c.password.clone(),
+            password: c
+                .password()
+                .map(|p| WireSecret(zeroize::Zeroizing::new(p.to_string()))),
             dbname: c.dbname.clone(),
             options: c.options.clone(),
             application_name: c.application_name.clone(),
             ssl_mode: c.ssl_mode,
             ssl_root_cert: c.ssl_root_cert.clone(),
+            allow_insecure_tls: c.allow_insecure_tls,
             channel_binding: c.channel_binding,
             pooler_mode: c.pooler_mode,
             statement_cache_capacity: c.statement_cache_capacity,
@@ -230,12 +249,13 @@ impl From<WireConfig> for PostgresConfig {
             host: w.host,
             port: w.port,
             user: w.user,
-            password: w.password,
+            password: w.password.map(|p| SecretPassword::new(p.0.as_str())),
             dbname: w.dbname,
             options: w.options,
             application_name: w.application_name,
             ssl_mode: w.ssl_mode,
             ssl_root_cert: w.ssl_root_cert,
+            allow_insecure_tls: w.allow_insecure_tls,
             channel_binding: w.channel_binding,
             pooler_mode: w.pooler_mode,
             statement_cache_capacity: w.statement_cache_capacity,
@@ -722,6 +742,7 @@ impl OopPgDriver {
         prefix_args: Vec<String>,
         cfg: PostgresConfig,
     ) -> Result<Self, String> {
+        cfg.validate_tls_policy()?;
         if !program.is_file() {
             return Err(format!(
                 "out-of-process postgres driver binary not found: '{}'",

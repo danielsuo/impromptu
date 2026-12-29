@@ -1069,6 +1069,283 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
     }
   });
 
+  it('enforces canonical top-right feedback trigger parity & clean every-screen modal entry/exit round-trips @ 375x667, 390x844, 430x932 & 1440x900', async (t) => {
+    if (!CHROME || !cdp) {
+      t.skip('Chrome/Chromium unavailable');
+      return;
+    }
+    const pressEsc = async (): Promise<void> => {
+      await cdp!.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+      await cdp!.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+    };
+    const assertTriggerParity = async (label: string, safeTop: number): Promise<void> => {
+      const info = await cdp!.eval<{
+        dockReport: number;
+        inTopbar: boolean;
+        isLast: boolean;
+        hasBugSvg: boolean;
+        ariaLabel: string | null;
+        haspopup: string | null;
+        expanded: string | null;
+        w: number;
+        h: number;
+        top: number;
+        right: number;
+        vw: number;
+        overflow: number;
+      }>(`(() => {
+        const dockReport = document.querySelectorAll('.imp-za-dock [data-testid="report-issue-btn"], .imp-za-dock [data-part="feedback-trigger"], .imp-za-dock [data-icon="message-square-warning"]').length;
+        const actions = document.querySelector('.imp-za-topbar-actions');
+        const btn = actions?.querySelector('[data-part="feedback-trigger"][data-testid="report-issue-btn"]');
+        const r = btn?.getBoundingClientRect();
+        return {
+          dockReport,
+          inTopbar: Boolean(btn),
+          isLast: Boolean(btn && actions?.lastElementChild === btn),
+          hasBugSvg: Boolean(btn?.querySelector('svg.imp-wb-fb-bug-svg')),
+          ariaLabel: btn?.getAttribute('aria-label') ?? null,
+          haspopup: btn?.getAttribute('aria-haspopup') ?? null,
+          expanded: btn?.getAttribute('aria-expanded') ?? null,
+          w: r ? Math.round(r.width) : 0,
+          h: r ? Math.round(r.height) : 0,
+          top: r ? Math.round(r.top) : -1,
+          right: r ? Math.round(r.right) : -1,
+          vw: window.innerWidth,
+          overflow: Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth),
+        };
+      })()`);
+      assert.equal(info.dockReport, 0, `${label}: stray lower-right feedback button must not exist in .imp-za-dock`);
+      assert.equal(info.inTopbar, true, `${label}: canonical feedback button must live in .imp-za-topbar-actions`);
+      assert.equal(info.isLast, true, `${label}: feedback button must occupy rightmost topbar slot`);
+      assert.equal(info.hasBugSvg, true, `${label}: feedback button must render shared svg.imp-wb-fb-bug-svg`);
+      assert.equal(info.ariaLabel, 'Send feedback', `${label}: aria-label parity`);
+      assert.equal(info.haspopup, 'dialog', `${label}: aria-haspopup`);
+      assert.equal(info.expanded, 'false', `${label}: aria-expanded closed`);
+      assert.ok(info.w >= 44 && info.h >= 44, `${label}: >= 44x44 target, got ${info.w}x${info.h}`);
+      assert.ok(info.top >= safeTop - 1 && info.right <= info.vw + 1, `${label}: trigger in viewport ${JSON.stringify(info)}`);
+      assert.equal(info.overflow, 0, `${label}: 0px horizontal overflow`);
+    };
+    const assertCleanClosed = async (label: string, expectedTestId?: string): Promise<void> => {
+      await waitFor(`!document.querySelector('imp-dialog[open], imp-menu[open], imp-sheet[open], imp-drawer[open]')`, `${label} closed`);
+      const st = await cdp!.eval<{ htmlOv: string; visInert: number; aeTag: string; aeId: string | null; overflow: number; expanded: number }>(`(() => {
+        const ae = document.activeElement;
+        return {
+          htmlOv: document.documentElement.style.overflow,
+          visInert: document.querySelectorAll('[inert]:not([hidden])').length,
+          aeTag: ae?.tagName ?? '',
+          aeId: ae?.getAttribute('data-testid') ?? null,
+          overflow: Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth),
+          expanded: document.querySelectorAll('[data-part="feedback-trigger"][aria-expanded="true"]').length,
+        };
+      })()`);
+      assert.equal(st.htmlOv, '', `${label}: no stuck scroll lock`);
+      assert.equal(st.visInert, 0, `${label}: no stuck visible [inert]`);
+      assert.equal(st.expanded, 0, `${label}: feedback aria-expanded cleared`);
+      assert.equal(st.overflow, 0, `${label}: 0px horizontal overflow after dismiss`);
+      assert.notEqual(st.aeTag, 'INPUT', `${label}: dismiss must not auto-focus an INPUT (re-opening keyboard)`);
+      assert.notEqual(st.aeTag, 'TEXTAREA', `${label}: dismiss must not leave/move focus on a TEXTAREA`);
+      if (expectedTestId) assert.equal(st.aeId, expectedTestId, `${label}: focus returns to opener`);
+    };
+    const assertDialogUnclipped = async (label: string, minTop: number, maxBot: number): Promise<void> => {
+      const g = await cdp!.eval<{
+        top: number; bot: number; left: number; right: number; vw: number;
+        sh: number; ch: number; padL: number; padR: number;
+        clippedBtns: string[];
+      }>(`(() => {
+        const d = document.querySelector('imp-dialog[open] .imp-dialog-surface[open]');
+        const dr = d.getBoundingClientRect();
+        const cr = d.querySelector('.imp-dialog-chrome').getBoundingClientRect();
+        const clippedBtns = [];
+        for (const b of d.querySelectorAll('.imp-dialog-close, [data-slot="actions"] imp-button, [data-slot="footer"] imp-button')) {
+          const br = b.getBoundingClientRect();
+          if (br.top < dr.top - 1 || br.bottom > dr.bottom + 1 || br.left < dr.left - 1 || br.right > dr.right + 1) {
+            clippedBtns.push((b.getAttribute('aria-label') || b.textContent || '').trim() + ':' + Math.round(br.top) + '..' + Math.round(br.bottom) + ' vs ' + Math.round(dr.top) + '..' + Math.round(dr.bottom));
+          }
+        }
+        return {
+          top: Math.round(dr.top), bot: Math.round(dr.bottom), left: Math.round(dr.left), right: Math.round(dr.right),
+          vw: window.innerWidth, sh: d.scrollHeight, ch: d.clientHeight,
+          padL: Math.round(cr.left - dr.left), padR: Math.round(dr.right - cr.right),
+          clippedBtns,
+        };
+      })()`);
+      assert.ok(g.top >= minTop - 1, `${label}: dialog top ${g.top} must clear ${minTop}`);
+      assert.ok(g.bot <= maxBot + 1, `${label}: dialog bottom ${g.bot} must stay <= ${maxBot}`);
+      assert.ok(g.left >= 0 && g.right <= g.vw, `${label}: dialog inline bounds ${g.left}..${g.right} in ${g.vw}`);
+      assert.ok(Math.abs(g.padL - g.padR) <= 2, `${label}: symmetric inline padding (${g.padL} vs ${g.padR})`);
+      assert.deepEqual(g.clippedBtns, [], `${label}: close & footer actions must stay pinned inside dialog`);
+    };
+
+    const matrix: readonly ViewportSpec[] = [
+      { width: 375, height: 667, mobile: true, insetTop: 59, insetBottom: 34, shoot: false },
+      { width: 390, height: 844, mobile: true, insetTop: 59, insetBottom: 34, shoot: false },
+      { width: 430, height: 932, mobile: true, insetTop: 59, insetBottom: 34, shoot: false },
+      { width: 1440, height: 900, mobile: false, insetTop: 0, insetBottom: 0, shoot: false },
+    ];
+    for (const vp of matrix) {
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: vp.width, height: vp.height, deviceScaleFactor: 2, mobile: vp.mobile });
+      await cdp.send('Page.navigate', { url: `${baseUrl}/` });
+      await cdp.eval(`localStorage.clear(); sessionStorage.clear();`);
+      await cdp.send('Page.reload', { ignoreCache: true });
+      await waitFor(`document.getElementById('imp-root')?.dataset.zoneAReady === '1'`, `zoneAReady@${vp.width}`);
+      await applyInsets(vp.insetTop, vp.insetBottom);
+      await assertTriggerParity(`onboarding@${vp.width}`, vp.insetTop);
+
+      const preGeo = await cdp.eval<{ tbT: number; dockB: number; dockH: number }>(`(() => {
+        const tb = document.querySelector('.imp-za-topbar').getBoundingClientRect();
+        const dk = document.querySelector('.imp-za-dock').getBoundingClientRect();
+        return { tbT: Math.round(tb.top), dockB: Math.round(dk.bottom), dockH: Math.round(dk.height) };
+      })()`);
+
+      // Install controllable visualViewport mock to simulate iOS WKWebView keyboard shrink + offsetTop pan.
+      await cdp.eval(`(() => {
+        const realVv = window.visualViewport;
+        const et = new EventTarget();
+        const state = { h: window.innerHeight, top: 0 };
+        Object.defineProperties(et, {
+          width: { get: () => window.innerWidth },
+          height: { get: () => state.h },
+          offsetTop: { get: () => state.top },
+          offsetLeft: { get: () => 0 },
+          pageTop: { get: () => state.top },
+          pageLeft: { get: () => 0 },
+          scale: { get: () => 1 },
+        });
+        Object.defineProperty(window, 'visualViewport', { configurable: true, get: () => et });
+        window.__setKbPan = (kb, top) => {
+          state.h = window.innerHeight - kb;
+          state.top = top;
+          document.documentElement.style.setProperty('--imp-inset-kb', kb + 'px');
+          et.dispatchEvent(new Event('resize'));
+          et.dispatchEvent(new Event('scroll'));
+          window.dispatchEvent(new Event('resize'));
+        };
+        window.__restoreVv = () => {
+          window.__setKbPan(0, 0);
+          if (realVv) Object.defineProperty(window, 'visualViewport', { configurable: true, get: () => realVv });
+        };
+      })()`);
+
+      // All 4 feedback modal exit paths (close-button, cancel, backdrop, Escape) from unfocused opener (iOS tap).
+      for (const exit of ['close-x', 'cancel', 'backdrop', 'escape'] as const) {
+        await cdp.eval(`document.activeElement?.blur(); document.querySelector('[data-testid="report-issue-btn"]').click();`);
+        await waitFor(`Boolean(document.querySelector('imp-dialog[data-widget="zone-a.feedback"][open] .imp-dialog-surface[open]'))`, `fb-open-${exit}@${vp.width}`);
+        assert.equal(await cdp.eval<string | null>(`document.querySelector('[data-testid="report-issue-btn"]').getAttribute('aria-expanded')`), 'true');
+        await assertDialogUnclipped(`fb-open-${exit}@${vp.width}`, vp.insetTop, vp.height - vp.insetBottom);
+        if (exit === 'close-x' && vp.mobile) {
+          const kb = 336;
+          const pan = 200;
+          await cdp.eval(`window.__setKbPan(${kb}, ${pan}); new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+          await assertDialogUnclipped(`fb-kb-pan@${vp.width}`, pan + vp.insetTop, pan + (vp.height - kb));
+          const shellPad = await cdp.eval<{ pt: number; pb: number }>(`(() => {
+            const cs = getComputedStyle(document.querySelector('imp-shell'));
+            return { pt: Math.round(parseFloat(cs.paddingBlockStart)), pb: Math.round(parseFloat(cs.paddingBlockEnd)) };
+          })()`);
+          assert.equal(shellPad.pt + shellPad.pb, kb, `shell must not double-count extKb + offsetTop @ ${vp.width}: ${JSON.stringify(shellPad)}`);
+          await cdp.eval(`document.querySelector('imp-dialog[open] .imp-dialog-close').click()`);
+          await assertCleanClosed(`fb-close-x-kb@${vp.width}`, 'report-issue-btn');
+          await cdp.eval(`window.__setKbPan(0, 0); new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+        } else if (exit === 'close-x') {
+          await cdp.eval(`document.querySelector('imp-dialog[open] .imp-dialog-close').click()`);
+        } else if (exit === 'cancel') {
+          await cdp.eval(`document.querySelector('imp-dialog[open] imp-button[variant="ghost"]').click()`);
+        } else if (exit === 'backdrop') {
+          const pt = await cdp.eval<{ x: number; y: number }>(`(() => {
+            const r = document.querySelector('imp-dialog[open] .imp-dialog-surface').getBoundingClientRect();
+            return { x: Math.round(window.innerWidth / 2), y: Math.max(4, Math.round(r.top / 2)) };
+          })()`);
+          await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
+          await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
+        } else {
+          await pressEsc();
+        }
+        await assertCleanClosed(`fb-${exit}@${vp.width}`, 'report-issue-btn');
+        const postGeo = await cdp.eval<{ tbT: number; dockB: number; dockH: number }>(`(() => {
+          const tb = document.querySelector('.imp-za-topbar').getBoundingClientRect();
+          const dk = document.querySelector('.imp-za-dock').getBoundingClientRect();
+          return { tbT: Math.round(tb.top), dockB: Math.round(dk.bottom), dockH: Math.round(dk.height) };
+        })()`);
+        assert.deepEqual(postGeo, preGeo, `fb-${exit}@${vp.width}: topbar/dock geometry restored verbatim`);
+      }
+
+      // Empty-submit validation -> type clears error -> submit closes cleanly.
+      await cdp.eval(`document.querySelector('[data-testid="report-issue-btn"]').click()`);
+      await waitFor(`Boolean(document.querySelector('[data-testid="report-submit"]'))`, `fb-submit-open@${vp.width}`);
+      await cdp.eval(`document.querySelector('[data-testid="report-submit"]').click()`);
+      assert.equal(await cdp.eval<boolean>(`Boolean(document.querySelector('imp-dialog[open] imp-field[error]'))`), true);
+      await cdp.eval(`(() => {
+        const ta = document.querySelector('[data-testid="report-summary-input"] textarea');
+        ta.value = 'Regression check';
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`);
+      assert.equal(await cdp.eval<boolean>(`Boolean(document.querySelector('imp-dialog[open] imp-field[error]'))`), false);
+      await cdp.eval(`document.querySelector('[data-testid="report-submit"]').click()`);
+      await assertCleanClosed(`fb-submit@${vp.width}`);
+
+      // Confirm origin, Settings (Dark + Light + About button), Switcher (rename/disconnect), all 4 Status cards & Re-pair.
+      await typeIntoImpInput('server-url-input', baseUrl);
+      await typeIntoImpInput('pair-code-input', 'K7M4-P9Q2');
+      await cdp.eval(`document.querySelector('[data-testid="prepare-pair-btn"]').click()`);
+      await waitForView('confirm_origin');
+      await assertTriggerParity(`confirm_origin@${vp.width}`, vp.insetTop);
+      await cdp.eval(`document.querySelector('[data-testid="cancel-pair-btn"]').click()`);
+      await waitForView('onboarding');
+
+      await cdp.eval(`document.querySelector('[data-testid="open-settings"]').click()`);
+      await waitForView('settings');
+      await assertTriggerParity(`settings-dark@${vp.width}`, vp.insetTop);
+      await pickSelectOption('settings-theme-select', 'light');
+      await assertTriggerParity(`settings-light@${vp.width}`, vp.insetTop);
+      await cdp.eval(`document.querySelector('[data-testid="settings-report-btn"]').click()`);
+      await waitFor(`Boolean(document.querySelector('imp-dialog[data-widget="zone-a.feedback"][open]'))`, `settings-fb@${vp.width}`);
+      await assertDialogUnclipped(`settings-fb@${vp.width}`, vp.insetTop, vp.height - vp.insetBottom);
+      await pressEsc();
+      await assertCleanClosed(`settings-fb@${vp.width}`, 'settings-report-btn');
+
+      const reg = buildSampleRegistry(Date.now());
+      const pid = '11111111-1111-4111-8111-111111111111';
+      await cdp.eval(`window.dispatchEvent(new CustomEvent('imp:zone-a', { detail: { type: 'registry_updated', registry: ${JSON.stringify(reg)}, credentialPairingIds: ['${pid}'] } }))`);
+      await cdp.eval(`document.querySelector('[data-testid="header-back"]').click()`);
+      await waitForView('switcher');
+      await assertTriggerParity(`switcher@${vp.width}`, vp.insetTop);
+
+      // Rename dialog & Disconnect confirm-gate symmetric padding + clean exit.
+      await cdp.eval(`document.querySelector('[data-testid="server-menu-${pid}"]').click()`);
+      await waitFor(`Boolean(document.querySelector('imp-menu[data-testid="server-menu-list-${pid}"][open]'))`, `menu@${vp.width}`);
+      await cdp.eval(`[...document.querySelectorAll('imp-menu[open] [role="menuitem"]')].find((e) => /Rename/i.test(e.textContent || '')).click()`);
+      await waitFor(`Boolean(document.querySelector('[data-testid="rename-alias-input"]'))`, `rename@${vp.width}`);
+      await assertDialogUnclipped(`rename@${vp.width}`, vp.insetTop, vp.height - vp.insetBottom);
+      await pressEsc();
+      await assertCleanClosed(`rename@${vp.width}`);
+
+      await cdp.eval(`document.querySelector('[data-testid="server-menu-${pid}"]').click()`);
+      await waitFor(`Boolean(document.querySelector('imp-menu[data-testid="server-menu-list-${pid}"][open]'))`, `menu2@${vp.width}`);
+      await cdp.eval(`[...document.querySelectorAll('imp-menu[open] [role="menuitem"]')].find((e) => /Disconnect/i.test(e.textContent || '')).click()`);
+      await waitFor(`Boolean(document.querySelector('imp-dialog[open] .imp-dialog-surface[open]'))`, `disconnect@${vp.width}`);
+      await assertDialogUnclipped(`disconnect@${vp.width}`, vp.insetTop, vp.height - vp.insetBottom);
+      await pressEsc();
+      await assertCleanClosed(`disconnect@${vp.width}`);
+
+      for (const reason of ['offline', 'identity_mismatch', 'protocol_skew', 'auth_required'] as const) {
+        await cdp.eval(`window.dispatchEvent(new CustomEvent('imp:zone-a', { detail: { type: 'instance_fallback', pairingId: '${pid}', reason: '${reason}', registry: ${JSON.stringify(reg)} } }))`);
+        await waitForView('status');
+        await assertTriggerParity(`status-${reason}@${vp.width}`, vp.insetTop);
+      }
+      await cdp.eval(`document.querySelector('[data-testid="status-report-btn"]').click()`);
+      await waitFor(`Boolean(document.querySelector('imp-dialog[data-widget="zone-a.feedback"][open]'))`, `status-fb@${vp.width}`);
+      await assertDialogUnclipped(`status-fb@${vp.width}`, vp.insetTop, vp.height - vp.insetBottom);
+      await pressEsc();
+      await assertCleanClosed(`status-fb@${vp.width}`, 'status-report-btn');
+
+      await cdp.eval(`document.querySelector('[data-testid="status-repair-btn"]').click()`);
+      await waitForView('onboarding');
+      await assertTriggerParity(`repair@${vp.width}`, vp.insetTop);
+
+      await cdp.eval(`window.__restoreVv?.()`);
+      assert.deepEqual(await cdp.eval<string[]>(`window.__zaErrs || []`), [], `runtime/CSP errors @ ${vp.width}`);
+    }
+  });
+
   it('boots the exact full Impromptu Web UI against seeded demo.sqlite @ 375x812 Dark + Light with 0 console/CSP errors, 0px overflow, live mutations, and clean reset', async (t) => {
     if (!CHROME || !cdp) {
       t.skip('Chrome/Chromium unavailable');
@@ -1587,6 +1864,213 @@ describe('Zone A staged viewport, safe-area, theme & flow checks', () => {
     } finally {
       if (demoProc && demoProc.exitCode === null) {
         const exited = new Promise<void>((ok) => demoProc!.once('exit', () => ok()));
+        demoProc.kill('SIGTERM');
+        await exited;
+      }
+      rmSync(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+
+  it('audits every live iOS Workbench route, feedback modal KB-pan + 4 exits, 16px input floor & sheet/drawer round-trips @ 390x844 & 1440x900', async (t) => {
+    if (!CHROME || !cdp) {
+      t.skip('Chrome/Chromium unavailable');
+      return;
+    }
+    const bundledStore = join(BUNDLE_DIR, 'demo.sqlite');
+    const uiBundleDir = join(BUNDLE_DIR, 'ui-bundle');
+    if (!DEMO_BIN || !existsSync(DEMO_BIN) || !existsSync(bundledStore) || !existsSync(join(uiBundleDir, 'ui-bundle-manifest.json'))) {
+      t.skip('Set IMP_MOBILE_DEMO_BIN and stage mobile/bundle/ via sync_bundle.sh to run live Workbench round-trip check');
+      return;
+    }
+    const workDir = mkdtempSync(join(resolveTmpParent(), 'imp-wb-rt-'));
+    const sessionOut = join(workDir, 'session.json');
+    const demoProc = spawn(
+      DEMO_BIN,
+      ['serve', '--bundled-db', bundledStore, '--app-support-dir', workDir, '--ui-assets-root', uiBundleDir, '--app-version', '0.0.1', '--port', '0', '--session-out', sessionOut],
+      { stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    try {
+      let started: { base_url: string; cookie_name: string; auth_token: string } | null = null;
+      for (let i = 0; i < 300; i++) {
+        if (existsSync(sessionOut)) {
+          const raw = readFileSync(sessionOut, 'utf8').trim();
+          if (raw.endsWith('}')) { started = JSON.parse(raw); break; }
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.ok(started, 'imp-mobile-demo started');
+      await cdp.send('Network.enable');
+      await cdp.send('Network.setCookie', { name: started.cookie_name, value: started.auth_token, url: started.base_url, httpOnly: true, sameSite: 'Strict' });
+      const bridgeSwift = readFileSync(resolve(HERE, '../ios/Sources/ImpromptuIOSCore/BridgeEnvelope.swift'), 'utf8');
+      const m1 = '        return """\n';
+      const m2 = '\n        """\n    }\n\n    private static func jsonLiteral';
+      const iosBootstrap = bridgeSwift
+        .slice(bridgeSwift.indexOf(m1) + m1.length, bridgeSwift.indexOf(m2))
+        .split('\n').map((l) => (l.startsWith('        ') ? l.slice(8) : l)).join('\n')
+        .replaceAll('\\(originJSON)', JSON.stringify(new URL(started.base_url).origin))
+        .replaceAll('\\(basePathJSON)', '""')
+        .replaceAll('\\(channelJSON)', '"__imp_cdp_ev"')
+        .replaceAll('\\(tokenJSON)', '"imp_cdp_tok"')
+        .replaceAll('\\(guardFlag)', 'false')
+        .replaceAll('\\(bootGenJSON)', 'null')
+        .replaceAll('\\(capsJSON)', JSON.stringify(['share.out_v1', 'haptics.v1', 'insets.v1', 'status_bar.v1', 'switcher.v1']))
+        .replaceAll('\\(isDemoContext ? "true" : "false")', 'true')
+        .replaceAll('\\(insetsJSON)', JSON.stringify({ top: 59, right: 0, bottom: 34, left: 0, keyboard: 0 }))
+        .replace(/\\\\/g, '\\');
+      const injected = await cdp.send<{ identifier: string }>('Page.addScriptToEvaluateOnNewDocument', {
+        source: `window.webkit={messageHandlers:{impHost:{postMessage:()=>Promise.resolve({ok:true})}}};${iosBootstrap}`,
+      });
+      const wbEsc = async (): Promise<void> => {
+        await cdp!.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+        await cdp!.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+      };
+      try {
+        await cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+        const wbRoutes: ReadonlyArray<{ path: string; label: string; expectedView?: string; fbExit?: 'x' | 'cancel' | 'backdrop' | 'esc' }> = [
+          { path: '/?channel=sudoku', label: 'chat', fbExit: 'x' },
+          { path: '/?view=brief', label: 'brief', fbExit: 'cancel' },
+          { path: '/?view=tasks', label: 'tasks', fbExit: 'backdrop' },
+          { path: '/?view=flywheel', label: 'flywheel' },
+          { path: '/?view=views', label: 'views' },
+          { path: '/?view=agents', label: 'agents' },
+          { path: '/?view=runtimes', label: 'runtimes' },
+          { path: '/?view=drafts', label: 'drafts' },
+          { path: '/?view=quota', label: 'quota' },
+          { path: '/?view=diff', label: 'diff' },
+          { path: '/?view=computer', label: 'computer', expectedView: 'chat' },
+          { path: '/?view=settings', label: 'settings', fbExit: 'esc' },
+        ];
+        for (const rt of wbRoutes) {
+          await cdp.send('Page.navigate', { url: `${started.base_url}${rt.path}` });
+          await waitFor(`Boolean(document.querySelector('#imp-wb-feedback-btn svg.imp-wb-fb-bug-svg'))`, `wb-${rt.label}-ready`);
+          await new Promise((r) => setTimeout(r, 250));
+          const check = await cdp.eval<{ overflow: number; tabOv: number; smallInputs: string[]; fbTop: number; tbH: number; bbH: number; view: string | null; errs: string[] }>(`(() => {
+            const tabs = document.querySelector('.imp-wb-topbar-tabs');
+            const tabOv = tabs && tabs.getBoundingClientRect().width > 0 ? Math.max(0, tabs.scrollWidth - tabs.clientWidth) : 0;
+            const smallInputs = [];
+            for (const el of document.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="range"]), textarea, select, [contenteditable="true"]')) {
+              const r = el.getBoundingClientRect();
+              if (!r.width || !r.height) continue;
+              const fs = parseFloat(getComputedStyle(el).fontSize);
+              if (fs < 15.9) smallInputs.push((el.getAttribute('aria-label') || el.tagName) + '=' + fs);
+            }
+            return {
+              overflow: Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth),
+              tabOv,
+              smallInputs,
+              fbTop: Math.round(document.getElementById('imp-wb-feedback-btn').getBoundingClientRect().top),
+              tbH: Math.round(document.getElementById('pane-topbar').getBoundingClientRect().height),
+              bbH: Math.round(document.getElementById('pane-bottombar').getBoundingClientRect().height),
+              view: window.__impWorkbench?.view?.peek?.() ?? null,
+              errs: (window.__zaErrs || []).slice(),
+            };
+          })()`);
+          assert.equal(check.view, rt.expectedView ?? rt.label, `wb-${rt.label}: active view`);
+          assert.deepEqual(check.errs, [], `wb-${rt.label}: zero runtime/CSP errors`);
+          assert.equal(check.overflow, 0, `wb-${rt.label}: 0px horizontal overflow @ 390x844`);
+          assert.ok(check.tabOv <= 1, `wb-${rt.label}: topbar tabs unclipped @ 390x844 (ov=${check.tabOv})`);
+          assert.ok(check.fbTop >= 59, `wb-${rt.label}: feedback button clears 59px safe area (top=${check.fbTop})`);
+          assert.ok(check.tbH + check.bbH <= 225, `wb-${rt.label}: iOS chrome budget <= 225pt, got ${check.tbH}+${check.bbH}`);
+          assert.deepEqual(check.smallInputs, [], `wb-${rt.label}: all iOS inputs >= 16px (no auto-zoom)`);
+
+          if (rt.fbExit) {
+            await cdp.eval(`document.activeElement?.blur(); document.getElementById('imp-wb-feedback-btn').click();`);
+            await waitFor(`Boolean(document.querySelector('#workbench-feedback-dialog[open] .imp-dialog-surface[open]'))`, `wb-fb-${rt.label}`);
+            if (rt.label === 'chat') {
+              const kbDlg = await cdp.eval<{ top: number; bot: number; closeIn: boolean; smallInputs: string[]; clearedNoResize: boolean }>(`(async () => {
+                const realVv = window.visualViewport;
+                const et = new EventTarget();
+                Object.defineProperties(et, {
+                  width: { get: () => 390 }, height: { get: () => 508 }, offsetTop: { get: () => 200 },
+                  offsetLeft: { get: () => 0 }, pageTop: { get: () => 200 }, pageLeft: { get: () => 0 }, scale: { get: () => 1 },
+                });
+                Object.defineProperty(window, 'visualViewport', { configurable: true, get: () => et });
+                document.documentElement.style.setProperty('--imp-inset-kb', '336px');
+                window.dispatchEvent(new Event('resize'));
+                await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+                const d = document.querySelector('#workbench-feedback-dialog .imp-dialog-surface');
+                const dr = d.getBoundingClientRect();
+                const xr = d.querySelector('.imp-dialog-close').getBoundingClientRect();
+                const smallInputs = [...d.querySelectorAll('input:not([type="checkbox"]):not([type="file"]):not([type="hidden"]), textarea')]
+                  .filter((e) => e.getBoundingClientRect().width > 0 && parseFloat(getComputedStyle(e).fontSize) < 15.9)
+                  .map((e) => e.tagName + '=' + getComputedStyle(e).fontSize);
+                if (realVv) Object.defineProperty(window, 'visualViewport', { configurable: true, get: () => realVv });
+                // Simulate async BridgeEnvelope insets(keyboard: 0) arriving without a window.resize event.
+                document.documentElement.style.setProperty('--imp-inset-kb', '0px');
+                await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+                const clearedNoResize = d.style.getPropertyValue('--_dlg-vv-bottom') === '';
+                window.dispatchEvent(new Event('resize'));
+                await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+                return { top: Math.round(dr.top), bot: Math.round(dr.bottom), closeIn: xr.top >= dr.top - 1 && xr.bottom <= dr.bottom + 1, smallInputs, clearedNoResize };
+              })()`);
+              assert.ok(kbDlg.top >= 259 - 1 && kbDlg.bot <= 708 + 1, `wb-fb KB pan clears Dynamic Island: ${JSON.stringify(kbDlg)}`);
+              assert.equal(kbDlg.closeIn, true, 'wb-fb close button stays inside dialog under KB pan');
+              assert.equal(kbDlg.clearedNoResize, true, 'wb-fb clears --_dlg-vv-bottom on :root --imp-inset-kb=0 without resize');
+              assert.deepEqual(kbDlg.smallInputs, [], 'wb-fb inputs >= 16px on iOS');
+            }
+            if (rt.fbExit === 'x') {
+              await cdp.eval(`document.querySelector('#workbench-feedback-dialog .imp-dialog-close').click()`);
+            } else if (rt.fbExit === 'cancel') {
+              await cdp.eval(`document.querySelector('#workbench-feedback-dialog .imp-wb-fb-footer [aria-label*="Cancel"]').click()`);
+            } else if (rt.fbExit === 'backdrop') {
+              const pt = await cdp.eval<{ x: number; y: number }>(`(() => {
+                const r = document.querySelector('#workbench-feedback-dialog .imp-dialog-surface').getBoundingClientRect();
+                return { x: 195, y: Math.max(4, Math.round(r.top / 2)) };
+              })()`);
+              await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
+              await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
+            } else {
+              await wbEsc();
+            }
+            await waitFor(`!document.querySelector('#workbench-feedback-dialog .imp-dialog-surface[open]') && document.documentElement.style.overflow === ''`, `wb-fb-${rt.label}-closed`);
+          }
+          if (rt.label === 'chat') {
+            await cdp.eval(`document.getElementById('imp-wb-nav-customize')?.click()`);
+            await waitFor(`Boolean(document.querySelector('imp-sheet[open]'))`, 'customize nav sheet');
+            await wbEsc();
+            await waitFor(`!document.querySelector('imp-sheet[open]') && document.documentElement.style.overflow === ''`, 'customize nav closed');
+          }
+          if (rt.label === 'settings') {
+            await cdp.eval(`for (const b of document.querySelectorAll('[data-action="toggle-disclosure"]')) if (b.getAttribute('aria-expanded') !== 'true') b.click()`);
+            await waitFor(`Boolean(document.querySelector('[data-action="open-onboarding"]'))`, 'open-onboarding btn');
+            await cdp.eval(`document.querySelector('[data-action="open-onboarding"]').click()`);
+            await waitFor(`Boolean(document.querySelector('[data-part="first-run-onboarding-sheet"][open] .imp-wb-ob-step-btn'))`, 'onboarding sheet');
+            await cdp.eval(`[...document.querySelectorAll('.imp-wb-ob-step-btn')][1].click(); new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+            const obFoot = await cdp.eval<{ footBot: number; shBot: number }>(`(() => {
+              const sh = document.querySelector('[data-part="first-run-onboarding-sheet"]').getBoundingClientRect();
+              const ft = document.querySelector('[data-part="onboarding-footer"]').getBoundingClientRect();
+              return { footBot: Math.round(ft.bottom), shBot: Math.round(sh.bottom) };
+            })()`);
+            assert.ok(obFoot.footBot <= obFoot.shBot + 1, `onboarding step 2 footer pinned inside sheet: ${JSON.stringify(obFoot)}`);
+            await wbEsc();
+            await waitFor(`!document.querySelector('[data-part="first-run-onboarding-sheet"][open]') && document.documentElement.style.overflow === ''`, 'onboarding closed');
+            await cdp.eval(`document.querySelector('[data-action="open-cloud-launcher"]').click()`);
+            await waitFor(`Boolean(document.querySelector('imp-drawer[open] .imp-wb-cloud-step-btn'))`, 'cloud launcher drawer');
+            await wbEsc();
+            await waitFor(`!document.querySelector('imp-drawer[open]')`, 'cloud launcher closed');
+          }
+        }
+      } finally {
+        await cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: injected.identifier });
+      }
+      // Desktop 1440x900 symmetric dialog padding on Settings View TOML dialog.
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+      await cdp.send('Page.navigate', { url: `${started.base_url}/?view=settings` });
+      await waitFor(`Boolean(document.querySelector('.imp-wb-topbar [aria-label="View TOML"]'))`, 'view-toml btn');
+      await cdp.eval(`document.querySelector('.imp-wb-topbar [aria-label="View TOML"]').click()`);
+      await waitFor(`Boolean(document.querySelector('#workbench-settings-toml-dialog[open] .imp-dialog-surface[open]'))`, 'toml dialog');
+      const pad = await cdp.eval<{ l: number; r: number }>(`(() => {
+        const d = document.querySelector('#workbench-settings-toml-dialog .imp-dialog-surface').getBoundingClientRect();
+        const c = document.querySelector('#workbench-settings-toml-dialog .imp-dialog-chrome').getBoundingClientRect();
+        return { l: Math.round(c.left - d.left), r: Math.round(d.right - c.right) };
+      })()`);
+      assert.ok(Math.abs(pad.l - pad.r) <= 2, `desktop TOML dialog symmetric padding: ${JSON.stringify(pad)}`);
+      await wbEsc();
+      await waitFor(`!document.querySelector('#workbench-settings-toml-dialog .imp-dialog-surface[open]') && document.documentElement.style.overflow === ''`, 'toml closed');
+      await cdp.send('Network.deleteCookies', { name: started.cookie_name, url: started.base_url });
+    } finally {
+      if (demoProc.exitCode === null) {
+        const exited = new Promise<void>((ok) => demoProc.once('exit', () => ok()));
         demoProc.kill('SIGTERM');
         await exited;
       }

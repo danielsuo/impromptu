@@ -31,10 +31,10 @@ use crate::TELEMETRY_DB_FILENAME;
 use impromptu_core::plugin::{PluginBuilder, PluginPeerSlot};
 use impromptu_core::rpc::{RpcError, RpcErrorCode};
 use impromptu_core::state::{
-    human_caller, is_memory_target, is_noop_target, is_remote_store_target,
-    redact_uri_passwords_in_text, socket_backend_matches, store_targets_match_with,
-    BridgeOpenSiblingResult, BridgeStoreBackend, Caller, Filter, OrderBy, PluginStoreHost,
-    StoreBackend, StoreBackendExt, StoreBackendKind, StoreTarget, TableQuery,
+    human_caller, is_memory_target, is_noop_target, is_remote_store_target, is_store_principal,
+    parse_store_uri_scheme, redact_uri_passwords_in_text, socket_backend_matches,
+    store_targets_match_with, BridgeOpenSiblingResult, BridgeStoreBackend, Caller, Filter, OrderBy,
+    PluginStoreHost, StoreBackend, StoreBackendExt, StoreBackendKind, StoreTarget, TableQuery,
     BRIDGE_METHOD_STORE_OPEN_SIBLING,
 };
 use serde_json::{json, Value};
@@ -54,6 +54,42 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 pub(crate) fn is_memory_like(raw: &str) -> bool {
     is_memory_target(raw) || (raw.starts_with("file:") && raw.contains("mode=memory"))
+}
+
+fn remote_socket_matches_target(raw_target: &str, raw_backend: Option<&str>) -> bool {
+    let Some((scheme, _)) = parse_store_uri_scheme(raw_target) else {
+        return false;
+    };
+    let s = scheme.to_ascii_lowercase();
+    if s == "noop" {
+        return false;
+    }
+    let kind = match StoreBackendKind::parse(&s) {
+        Ok(StoreBackendKind::Memory) => return false,
+        Ok(k) => k,
+        Err(_) => StoreBackendKind::Plugin(s),
+    };
+    socket_backend_matches(&kind, raw_backend)
+}
+
+fn resolve_local_caller(
+    ctx_principal: Option<&str>,
+    actor_override: Option<&str>,
+) -> Result<Caller, RpcError> {
+    let parse_candidate = |raw: &str| -> Option<Caller> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || is_store_principal(trimmed) {
+            return None;
+        }
+        Caller::from_external(trimmed).ok()
+    };
+    if let Some(caller) = ctx_principal.and_then(parse_candidate) {
+        return Ok(caller);
+    }
+    if let Some(caller) = actor_override.and_then(parse_candidate) {
+        return Ok(caller);
+    }
+    Caller::agent(PLUGIN_NAME).map_err(internal_err)
 }
 
 fn internal_err(msg: impl Into<String>) -> RpcError {
@@ -325,7 +361,7 @@ impl ObservatoryRpcState {
             ctx.store_socket.as_deref().filter(|_| {
                 let backend = ctx.store_socket_backend.as_deref();
                 if remote {
-                    backend.is_some_and(|b| !b.eq_ignore_ascii_case("sqlite"))
+                    remote_socket_matches_target(&key, backend)
                 } else {
                     socket_backend_matches(&StoreBackendKind::Sqlite, backend)
                 }
@@ -470,14 +506,20 @@ impl ObservatoryRpcState {
 
     /// Runs `f` against the plugin's default telemetry Store (must be invoked from
     /// `tokio::task::spawn_blocking`):
-    /// - In-proc (`PluginStoreHost` injected) with a local filesystem `host.store_target`: uses the
-    ///   cached host-opened backend (with shared-socket pooling) and `actor_override` /
-    ///   `host.principal`.
-    /// - Attached host reverse-RPC [`BridgeStoreBackend`] (all standalone OOP modes, plus remote or
-    ///   `store_target: None` in-proc sessions): commits as `Caller::agent(PLUGIN_NAME)` and falls
-    ///   back to `state_dir/telemetry.db` ONLY when an in-proc `PluginStoreHost` is injected and
-    ///   the host has no Store bridge attached (never bypassing `Forbidden` denials and never
-    ///   opening host filesystem paths in standalone OOP).
+    /// - In-proc (`PluginStoreHost` injected) with any non-memory, non-noop `host.store_target`
+    ///   (local SQLite path or remote URI such as `postgres://...`): mirrors `resolve_store` by
+    ///   opening a cached host handle via `open_cached_via_host` (reusing the shared Unix socket
+    ///   whenever `IMP_STORE_SOCKET` + `IMP_STORE_SOCKET_BACKEND` match the target backend kind)
+    ///   and committing as the canonicalized session caller (`host.principal` when bound, else
+    ///   `actor_override`, else `agent:telemetry`; never reserved `"store"`). This keeps
+    ///   principal-bound remote sessions (e.g. `pg.sock` bound to `agent:worker-*`) from routing
+    ///   through `BridgeStoreBackend` as `agent:telemetry` and failing with `-32602`.
+    /// - Attached host reverse-RPC [`BridgeStoreBackend`] (all standalone OOP sessions with
+    ///   `store_host: None`, plus in-proc `store_target: None` or in-memory sessions): commits as
+    ///   `Caller::agent(PLUGIN_NAME)` and falls back to `state_dir/telemetry.db` ONLY when an
+    ///   in-proc `PluginStoreHost` is injected, `allow_state_dir_fallback` is true, `store_target`
+    ///   is `None`, and the host has no Store bridge attached (never bypassing `Forbidden` denials
+    ///   and never opening host filesystem paths in standalone OOP).
     pub(crate) fn run_with_default_store<T>(
         &self,
         actor_override: Option<&str>,
@@ -492,18 +534,18 @@ impl ObservatoryRpcState {
         if raw_target.is_some_and(is_noop_target) {
             return Err(internal_err("telemetry store unavailable (noop store_target)"));
         }
-        let local_target =
-            raw_target.filter(|s| !is_remote_store_target(s) && !is_memory_like(s));
-        let actor = actor_override
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| ctx.principal.as_deref().map(str::trim).filter(|s| !s.is_empty()))
-            .unwrap_or(PLUGIN_NAME);
-        let local_caller = Caller::new(actor);
+        let host_target = raw_target.filter(|s| !is_memory_like(s));
+        let local_caller = resolve_local_caller(ctx.principal.as_deref(), actor_override)?;
 
-        if let (Some(ref host), Some(raw_local)) = (&ctx.store_host, local_target) {
-            let (key, backend) =
-                self.open_cached_via_host(host.as_ref(), &ctx, raw_local.to_string(), false, true)?;
+        if let (Some(ref host), Some(raw_host)) = (&ctx.store_host, host_target) {
+            let remote = is_remote_store_target(raw_host);
+            let (key, backend) = self.open_cached_via_host(
+                host.as_ref(),
+                &ctx,
+                raw_host.to_string(),
+                remote,
+                true,
+            )?;
             return match f(backend.as_ref(), &local_caller) {
                 Ok(v) => Ok(v),
                 Err(err) => {
@@ -522,10 +564,9 @@ impl ObservatoryRpcState {
                     let rpc_err = map_bridge_err(err);
                     let can_fallback_host = is_bridge_unavailable(&rpc_err)
                         && ctx.store_host.is_some()
-                        && (raw_target.is_some_and(is_remote_store_target)
-                            || (allow_state_dir_fallback
-                                && raw_target.is_none()
-                                && ctx.state_dir.is_some()));
+                        && allow_state_dir_fallback
+                        && raw_target.is_none()
+                        && ctx.state_dir.is_some();
                     if !can_fallback_host {
                         return Err(rpc_err);
                     }
@@ -534,17 +575,6 @@ impl ObservatoryRpcState {
         }
 
         if let Some(ref host) = ctx.store_host {
-            if let Some(raw_remote) = raw_target.filter(|s| is_remote_store_target(s)) {
-                let (key, backend) =
-                    self.open_cached_via_host(host.as_ref(), &ctx, raw_remote.to_string(), true, true)?;
-                return match f(backend.as_ref(), &local_caller) {
-                    Ok(v) => Ok(v),
-                    Err(err) => {
-                        self.drop_store(&key);
-                        Err(internal_err(err))
-                    }
-                };
-            }
             if allow_state_dir_fallback && raw_target.is_none() {
                 if let Some(dir) = ctx.state_dir.as_deref() {
                     let key = dir.join(TELEMETRY_DB_FILENAME).to_string_lossy().into_owned();
@@ -1285,5 +1315,327 @@ mod shutdown_reconnect_tests {
         tokio::task::spawn_blocking(move || drop(store_srv2))
             .await
             .expect("join drop store server 2");
+    }
+}
+
+#[cfg(test)]
+mod default_store_routing_tests {
+    use super::*;
+    use impromptu_core::state::{
+        CommitError, CommitMeta, CommitOp, CommitResult, Handle, Precondition,
+        PrimaryStoreConfigMeta, ResolvedTurnChoice, StoreAccessKind, StoreRead, StoreReadResult,
+        StoreSubscription, TableSchema, TableSpec, TurnRouteRequest, REDACTED_URI_PASSWORD,
+    };
+    use impromptu_store::MemoryBackend;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    type OpenLog = Arc<Mutex<Vec<(String, Option<PathBuf>)>>>;
+
+    struct RecordingBackend {
+        inner: Arc<MemoryBackend>,
+        commits: Arc<Mutex<Vec<String>>>,
+        fail_msg: Arc<Mutex<Option<String>>>,
+    }
+
+    impl StoreBackend for RecordingBackend {
+        fn ensure_table(&self, schema: &TableSchema) -> Result<(), String> {
+            self.inner.ensure_table(schema)
+        }
+        fn ensure_table_spec(&self, spec: &TableSpec) -> Result<(), String> {
+            self.inner.ensure_table_spec(spec)
+        }
+        fn commit(
+            &self,
+            preconditions: &[Precondition],
+            ops: &[CommitOp],
+        ) -> Result<CommitResult, CommitError> {
+            self.inner.commit(preconditions, ops)
+        }
+        fn commit_with_meta(
+            &self,
+            caller: &str,
+            preconditions: &[Precondition],
+            ops: &[CommitOp],
+            meta: &CommitMeta,
+        ) -> Result<CommitResult, CommitError> {
+            if let Some(msg) = self.fail_msg.lock().unwrap().take() {
+                return Err(CommitError::Backend(msg));
+            }
+            self.commits.lock().unwrap().push(caller.to_string());
+            self.inner.commit_with_meta(caller, preconditions, ops, meta)
+        }
+        fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
+            self.inner.read(req)
+        }
+        fn try_read_table_spec(
+            &self,
+            spec: &TableSpec,
+            req: StoreRead,
+        ) -> Result<Option<StoreReadResult>, String> {
+            self.inner.try_read_table_spec(spec, req)
+        }
+        fn subscribe(&self, handles: &[Handle]) -> StoreSubscription {
+            self.inner.subscribe(handles)
+        }
+        fn subscribe_all(&self) -> StoreSubscription {
+            self.inner.subscribe_all()
+        }
+        fn path(&self) -> Option<&Path> {
+            None
+        }
+        fn is_distributed(&self) -> bool {
+            true
+        }
+        fn open_sibling(&self, _filename: &str) -> Result<Option<Arc<dyn StoreBackend>>, String> {
+            Ok(None)
+        }
+    }
+
+    struct StubHost {
+        backend: Arc<dyn StoreBackend>,
+        opens: OpenLog,
+        fail_open: Arc<Mutex<Option<String>>>,
+    }
+
+    impl PluginStoreHost for StubHost {
+        fn in_memory_backend(&self) -> Arc<dyn StoreBackend> {
+            Arc::new(MemoryBackend::new())
+        }
+        fn open_from_config(
+            &self,
+            target: &StoreTarget,
+            cfg_path: Option<&Path>,
+        ) -> Result<Arc<dyn StoreBackend>, String> {
+            self.open_from_config_with_socket(target, cfg_path, None)
+        }
+        fn open_from_config_with_socket(
+            &self,
+            target: &StoreTarget,
+            _cfg_path: Option<&Path>,
+            store_socket: Option<&Path>,
+        ) -> Result<Arc<dyn StoreBackend>, String> {
+            let label = match target {
+                StoreTarget::Uri(u) => u.clone(),
+                StoreTarget::Sqlite(p) => p.to_string_lossy().into_owned(),
+                StoreTarget::Memory => "memory".into(),
+            };
+            self.opens.lock().unwrap().push((label, store_socket.map(Path::to_path_buf)));
+            if let Some(msg) = self.fail_open.lock().unwrap().take() {
+                return Err(msg);
+            }
+            Ok(Arc::clone(&self.backend))
+        }
+        fn load_primary_store_config(
+            &self,
+            _cfg_path: Option<&Path>,
+            _override_target: Option<&StoreTarget>,
+        ) -> Result<PrimaryStoreConfigMeta, String> {
+            Ok(PrimaryStoreConfigMeta::default())
+        }
+        fn has_scoped_router(&self, _ctx: &impromptu_core::Context) -> bool {
+            false
+        }
+        fn resolve_turn_store(
+            &self,
+            _requested: Option<&str>,
+            _input: Option<&impromptu_core::Input>,
+            _access: StoreAccessKind,
+            _opts: &TurnRouteRequest<'_>,
+        ) -> Result<ResolvedTurnChoice, String> {
+            Err("unsupported in StubHost".into())
+        }
+    }
+
+    #[test]
+    fn resolve_local_caller_canonicalizes_and_prevents_drift_and_reserved_store() {
+        // Bound `ctx.principal` takes precedence over `actor_override` (no drift / spoofing).
+        assert_eq!(
+            resolve_local_caller(Some("agent:worker-x"), Some("other-agent")).unwrap().principal,
+            "agent:worker-x"
+        );
+        assert_eq!(
+            resolve_local_caller(Some("agent:alice--worker-1"), Some("telemetry"))
+                .unwrap()
+                .principal,
+            "agent:alice--worker-1"
+        );
+        assert_eq!(
+            resolve_local_caller(Some("human:alice"), Some("worker-x")).unwrap().principal,
+            "human:alice"
+        );
+        assert_eq!(
+            resolve_local_caller(Some("worker-bare"), None).unwrap().principal,
+            "agent:worker-bare"
+        );
+
+        // Reserved `"store"` or blank/invalid `ctx.principal` falls through safely and never
+        // emits `"store"`.
+        assert_eq!(
+            resolve_local_caller(Some("store"), Some("worker-y")).unwrap().principal,
+            "agent:worker-y"
+        );
+        assert_eq!(
+            resolve_local_caller(Some("store"), Some("store")).unwrap().principal,
+            "agent:telemetry"
+        );
+        assert_eq!(
+            resolve_local_caller(None, Some("human:bob")).unwrap().principal,
+            "human:bob"
+        );
+        assert_eq!(
+            resolve_local_caller(None, Some("agent:worker-z")).unwrap().principal,
+            "agent:worker-z"
+        );
+        assert_eq!(
+            resolve_local_caller(None, Some("worker-z")).unwrap().principal,
+            "agent:worker-z"
+        );
+        assert_eq!(
+            resolve_local_caller(None, Some("  ")).unwrap().principal,
+            "agent:telemetry"
+        );
+        assert_eq!(
+            resolve_local_caller(None, Some("store")).unwrap().principal,
+            "agent:telemetry"
+        );
+        assert_eq!(resolve_local_caller(None, None).unwrap().principal, "agent:telemetry");
+    }
+
+    #[test]
+    fn remote_socket_matches_target_enforces_backend_kind_parity() {
+        assert!(remote_socket_matches_target("postgres://db.example/app", Some("postgres")));
+        assert!(remote_socket_matches_target("postgresql://db.example/app", Some("postgres")));
+        assert!(remote_socket_matches_target("postgres://db.example/app", Some("postgresql")));
+        assert!(remote_socket_matches_target(
+            "postgres://db.example/app",
+            Some("postgres_store")
+        ));
+        assert!(!remote_socket_matches_target("postgres://db.example/app", Some("sqlite")));
+        assert!(!remote_socket_matches_target("postgres://db.example/app", None));
+        assert!(!remote_socket_matches_target("postgres://db.example/app", Some("kv-store")));
+        assert!(!remote_socket_matches_target("noop://ignored", Some("postgres")));
+    }
+
+    #[test]
+    fn run_with_default_store_handles_memory_noop_none_and_socket_mismatch() {
+        let host_commits = Arc::new(Mutex::new(Vec::new()));
+        let host_be: Arc<dyn StoreBackend> = Arc::new(RecordingBackend {
+            inner: Arc::new(MemoryBackend::new()),
+            commits: Arc::clone(&host_commits),
+            fail_msg: Arc::new(Mutex::new(None)),
+        });
+        let bridge_commits = Arc::new(Mutex::new(Vec::new()));
+        let bridge_be: Arc<dyn StoreBackend> = Arc::new(RecordingBackend {
+            inner: Arc::new(MemoryBackend::new()),
+            commits: Arc::clone(&bridge_commits),
+            fail_msg: Arc::new(Mutex::new(None)),
+        });
+        let opens = Arc::new(Mutex::new(Vec::new()));
+        let fail_open = Arc::new(Mutex::new(None));
+        let host = Arc::new(StubHost {
+            backend: Arc::clone(&host_be),
+            opens: Arc::clone(&opens),
+            fail_open: Arc::clone(&fail_open),
+        });
+
+        let state = ObservatoryRpcState::default();
+
+        // 1. `noop` target fails closed before touching host or bridge.
+        state.set_host_ctx(ObservatoryHostCtx {
+            principal: Some("agent:worker-1".into()),
+            store_target: Some("noop".into()),
+            store_host: Some(Arc::clone(&host) as Arc<dyn PluginStoreHost>),
+            bridge: Some(Arc::clone(&bridge_be)),
+            tables_granted: true,
+            ..Default::default()
+        });
+        let noop_err = state
+            .run_with_default_store(None, true, |_, _| Ok(()))
+            .expect_err("noop must fail");
+        assert!(noop_err.message.contains("noop"), "{noop_err}");
+        assert!(opens.lock().unwrap().is_empty());
+
+        // 2. `:memory:` target stays on bridge as `agent:telemetry` (never opens via host).
+        let seen_callers = Arc::new(Mutex::new(Vec::new()));
+        let bridge_hits = Arc::new(AtomicUsize::new(0));
+        state.set_host_ctx(ObservatoryHostCtx {
+            principal: Some("agent:worker-1".into()),
+            store_target: Some(":memory:".into()),
+            store_host: Some(Arc::clone(&host) as Arc<dyn PluginStoreHost>),
+            bridge: Some(Arc::clone(&bridge_be)),
+            tables_granted: true,
+            ..Default::default()
+        });
+        state
+            .run_with_default_store(Some("worker-1"), false, |_, caller| {
+                bridge_hits.fetch_add(1, Ordering::AcqRel);
+                seen_callers.lock().unwrap().push(caller.principal.clone());
+                Ok(())
+            })
+            .expect(":memory: should route via bridge");
+        assert!(opens.lock().unwrap().is_empty(), ":memory: must not open via store_host");
+        assert_eq!(bridge_hits.load(Ordering::Acquire), 1);
+        assert_eq!(*seen_callers.lock().unwrap(), vec!["agent:telemetry"]);
+
+        // 3. `store_target: None` with bridge routes via bridge as `agent:telemetry`.
+        state.set_host_ctx(ObservatoryHostCtx {
+            principal: Some("agent:worker-1".into()),
+            store_target: None,
+            store_host: Some(Arc::clone(&host) as Arc<dyn PluginStoreHost>),
+            bridge: Some(Arc::clone(&bridge_be)),
+            tables_granted: true,
+            ..Default::default()
+        });
+        state
+            .run_with_default_store(Some("worker-1"), true, |_, caller| {
+                seen_callers.lock().unwrap().push(caller.principal.clone());
+                Ok(())
+            })
+            .expect("store_target: None should route via bridge");
+        assert!(opens.lock().unwrap().is_empty());
+        assert_eq!(*seen_callers.lock().unwrap(), vec!["agent:telemetry", "agent:telemetry"]);
+
+        // 4. `store_target: None` with no bridge and `allow_state_dir_fallback = true` falls back
+        //    to `state_dir/telemetry.db` via `store_host` using canonicalized bound principal.
+        let dir = tempfile::tempdir().unwrap();
+        state.set_host_ctx(ObservatoryHostCtx {
+            principal: Some("agent:worker-1".into()),
+            state_dir: Some(dir.path().to_path_buf()),
+            store_target: None,
+            store_host: Some(Arc::clone(&host) as Arc<dyn PluginStoreHost>),
+            bridge: None,
+            tables_granted: true,
+            ..Default::default()
+        });
+        let fb_caller = state
+            .run_with_default_store(Some("other"), true, |_, caller| Ok(caller.principal.clone()))
+            .expect("state_dir fallback should succeed");
+        assert_eq!(fb_caller, "agent:worker-1");
+        assert_eq!(
+            *opens.lock().unwrap(),
+            vec![(dir.path().join(TELEMETRY_DB_FILENAME).to_string_lossy().into_owned(), None)]
+        );
+        opens.lock().unwrap().clear();
+
+        // 5. Remote target with mismatched `store_socket_backend = "sqlite"` opens via
+        //    `store_host` WITHOUT passing the SQLite socket and redacts URI password on open error.
+        let cred_uri = "postgres://alice:unitS3cret@db.example:5432/imp";
+        *fail_open.lock().unwrap() = Some(format!("connect {cred_uri} failed"));
+        state.set_host_ctx(ObservatoryHostCtx {
+            principal: Some("agent:worker-1".into()),
+            store_target: Some(cred_uri.into()),
+            store_socket: Some(PathBuf::from("/tmp/sqlite.sock")),
+            store_socket_backend: Some("sqlite".into()),
+            store_host: Some(Arc::clone(&host) as Arc<dyn PluginStoreHost>),
+            bridge: Some(Arc::clone(&bridge_be)),
+            tables_granted: true,
+            ..Default::default()
+        });
+        let err = state
+            .run_with_default_store(None, false, |_, _| Ok(()))
+            .expect_err("open error must propagate");
+        assert!(!err.message.contains("unitS3cret") && err.message.contains(REDACTED_URI_PASSWORD));
+        assert_eq!(*opens.lock().unwrap(), vec![(cred_uri.to_string(), None)]);
     }
 }

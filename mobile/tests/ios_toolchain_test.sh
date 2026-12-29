@@ -281,6 +281,38 @@ PLIST
 </plist>
 PLIST
     fi
+    if [[ "${STUB_OMIT_SHARE_APPEX:-0}" != "1" ]]; then
+      share_dir="${app_dir}/PlugIns/ImpromptuShare.appex"
+      mkdir -p "${share_dir}"
+      printf '<plist version="1.0"><dict/></plist>' > "${share_dir}/PrivacyInfo.xcprivacy"
+      share_bid="${STUB_SHARE_BUNDLE_ID:-${bundle_id}.share}"
+      share_short="${STUB_SHARE_SHORT_VER:-${short_ver}}"
+      share_build="${STUB_SHARE_BUILD_VER:-${build_ver}}"
+      share_group="${STUB_SHARE_APP_GROUP:-${eff_app_group}}"
+      cat > "${share_dir}/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>${share_bid}</string>
+  <key>CFBundleShortVersionString</key>
+  <string>${share_short}</string>
+  <key>CFBundleVersion</key>
+  <string>${share_build}</string>
+  <key>IMPAppGroupIdentifier</key>
+  <string>${share_group}</string>
+  <key>NSExtension</key>
+  <dict>
+    <key>NSExtensionPointIdentifier</key>
+    <string>com.apple.share-services</string>
+    <key>NSExtensionPrincipalClass</key>
+    <string>ImpromptuShare.ShareViewController</string>
+  </dict>
+</dict>
+</plist>
+PLIST
+    fi
   fi
   if [[ -n "${STUB_ARCHIVE_HOOK:-}" ]]; then
     bash "${STUB_ARCHIVE_HOOK}"
@@ -1219,7 +1251,7 @@ for must_have in (
     assert must_have in pbx, f"project.pbxproj missing: {must_have}"
 
 # Ensure every Swift source under Sources/ImpromptuIOSCore and App is listed in project.pbxproj.
-for sub in ("Sources/ImpromptuIOSCore", "App", "NotificationService"):
+for sub in ("Sources/ImpromptuIOSCore", "App", "NotificationService", "Share"):
     for sf in sorted((ios / sub).glob("*.swift")):
         assert f"path = {sf.name};" in pbx, f"project.pbxproj missing fileRef for {sub}/{sf.name}"
 
@@ -1341,7 +1373,7 @@ retired_prefixes = (
     "/api/presence",
     "/api/attachments",
 )
-for sub in ("App", "Sources", "NotificationService", "LiveActivity"):
+for sub in ("App", "Sources", "NotificationService", "LiveActivity", "Share"):
     for sf in sorted((ios / sub).rglob("*.swift")):
         for lineno, line in enumerate(sf.read_text(encoding="utf-8").splitlines(), 1):
             stripped = line.lstrip()
@@ -1539,7 +1571,114 @@ if command -v openssl >/dev/null 2>&1; then
     --dry-run 2>&1)"
   assert_contains "bootstrap_testflight.sh plans NotificationService child Bundle ID" \
     "is.suo.impromptu.NotificationService" "${out}"
+  assert_contains "bootstrap_testflight.sh plans Share child Bundle ID" \
+    "is.suo.impromptu.share" "${out}"
 fi
+
+# 15d-2. Share Extension (ImpromptuShare), Quick Actions, ImpNativeIntake wiring, and archive gates.
+share_check_file="${WORK_DIR}/share_extension_check.txt"
+python3 - "${REPO_ROOT}" > "${share_check_file}" <<'PY'
+import pathlib, plistlib, re, sys
+
+root = pathlib.Path(sys.argv[1])
+ios = root / "mobile" / "ios"
+
+app_plist = plistlib.loads((ios / "Info.plist").read_bytes())
+shortcuts = app_plist.get("UIApplicationShortcutItems")
+assert shortcuts == [
+    {
+        "UIApplicationShortcutItemIconSymbolName": "mic.fill",
+        "UIApplicationShortcutItemTitle": "Start Recording",
+        "UIApplicationShortcutItemType": "$(IMP_BUNDLE_IDENTIFIER).shortcut.record",
+    },
+    {
+        "UIApplicationShortcutItemIconSymbolName": "square.and.pencil",
+        "UIApplicationShortcutItemTitle": "Quick Capture",
+        "UIApplicationShortcutItemType": "$(IMP_BUNDLE_IDENTIFIER).shortcut.capture",
+    },
+    {
+        "UIApplicationShortcutItemIconSymbolName": "magnifyingglass",
+        "UIApplicationShortcutItemTitle": "Search",
+        "UIApplicationShortcutItemType": "$(IMP_BUNDLE_IDENTIFIER).shortcut.search",
+    },
+], f"unexpected UIApplicationShortcutItems: {shortcuts!r}"
+mic_desc = str(app_plist.get("NSMicrophoneUsageDescription", "")).strip()
+assert "recording" in mic_desc.lower() and len(mic_desc) >= 20, f"bad NSMicrophoneUsageDescription: {mic_desc!r}"
+
+share_ent = plistlib.loads((ios / "Share" / "ImpromptuShare.entitlements").read_bytes())
+assert share_ent == {"com.apple.security.application-groups": ["$(IMP_APP_GROUP_IDENTIFIER)"]}, (
+    f"unexpected Share entitlements: {share_ent!r}"
+)
+
+share_plist = plistlib.loads((ios / "Share" / "Info.plist").read_bytes())
+assert share_plist.get("CFBundleIdentifier") == "$(PRODUCT_BUNDLE_IDENTIFIER)"
+assert share_plist.get("CFBundleShortVersionString") == "$(MARKETING_VERSION)"
+assert share_plist.get("CFBundleVersion") == "$(CURRENT_PROJECT_VERSION)"
+assert share_plist.get("IMPAppGroupIdentifier") == "$(IMP_APP_GROUP_IDENTIFIER)"
+ns_ext = share_plist.get("NSExtension") or {}
+assert ns_ext.get("NSExtensionPointIdentifier") == "com.apple.share-services"
+assert ns_ext.get("NSExtensionPrincipalClass") == "$(PRODUCT_MODULE_NAME).ShareViewController"
+rule = (ns_ext.get("NSExtensionAttributes") or {}).get("NSExtensionActivationRule")
+assert isinstance(rule, str) and "TRUEPREDICATE" not in rule, f"bad activation rule: {rule!r}"
+for uti in ("public.url", "public.text", "public.image", "public.audio", "com.adobe.pdf", "public.file-url", "public.data"):
+    assert f'"{uti}"' in rule, f"activation rule missing {uti}"
+assert "attachments.@count > 10" in rule and "extensionItems.@count <= 10" in rule, "activation rule missing <= 10 cap"
+
+pbx = (ios / "Impromptu.xcodeproj" / "project.pbxproj").read_text(encoding="utf-8")
+for must_have in (
+    "name = ImpromptuShare;",
+    "ImpromptuShare.appex in Embed Foundation Extensions",
+    'PRODUCT_BUNDLE_IDENTIFIER = "$(IMP_BUNDLE_IDENTIFIER).share";',
+    "INFOPLIST_FILE = Share/Info.plist;",
+    "CODE_SIGN_ENTITLEMENTS = Share/ImpromptuShare.entitlements;",
+    "ShareViewController.swift",
+    "NativeIntake.swift",
+    "NativeIntakeController.swift",
+):
+    assert must_have in pbx, f"project.pbxproj missing: {must_have}"
+share_cfgs = re.findall(r"PRODUCT_MODULE_NAME = ImpromptuShare;[^}]*", pbx)
+assert len(share_cfgs) == 2, f"expected 2 ImpromptuShare build configs, got {len(share_cfgs)}"
+assert pbx.count("-limpromptu_mobile") == 2, "ImpromptuShare must not link -limpromptu_mobile"
+
+share_src = (ios / "Share" / "ShareViewController.swift").read_text(encoding="utf-8")
+assert "loadFileRepresentation" in share_src, "ShareViewController must stream via loadFileRepresentation"
+assert "loadDataRepresentation" not in share_src, "ShareViewController must not call loadDataRepresentation"
+assert "UIApplication.shared" not in share_src, "ShareViewController must not reference UIApplication.shared"
+assert "sel_registerName" not in share_src, "ShareViewController must not use private/selector openURL:"
+assert "application.open(url, options: [:])" in share_src, "ShareViewController must use open(_:options:completionHandler:)"
+
+wf = (root / ".github" / "workflows" / "ios.yml").read_text(encoding="utf-8")
+for needle in (
+    "mobile/ios/Share/Info.plist",
+    "mobile/ios/Share/ImpromptuShare.entitlements",
+    "PlugIns/ImpromptuShare.appex/Info.plist",
+    "PlugIns/ImpromptuShare.appex/PrivacyInfo.xcprivacy",
+):
+    assert needle in wf, f"ios.yml missing {needle}"
+
+print("ok")
+PY
+assert_eq "Share Extension, Quick Actions, entitlements, pbxproj, and ios.yml pass structural audit" \
+  "ok" "$(cat "${share_check_file}")"
+
+rc=0
+out="$(STUB_XCODE_VER=$'Xcode 27.2\nBuild version 27B52' STUB_SDK_VER="27.2" \
+  STUB_OMIT_SHARE_APPEX=1 \
+  run_archive "${STUB_PATH}" "${WORK_DIR}/out_share_missing" --export-only)" || rc=$?
+assert_eq "archive rejects missing ImpromptuShare.appex" "1" "${rc}"
+assert_contains "archive reports missing Share appex" "ImpromptuShare.appex" "${out}"
+
+rc=0
+out="$(STUB_XCODE_VER=$'Xcode 27.2\nBuild version 27B52' STUB_SDK_VER="27.2" \
+  STUB_SHARE_BUNDLE_ID="is.suo.wrong.share" \
+  run_archive "${STUB_PATH}" "${WORK_DIR}/out_share_bad_bid" --export-only)" || rc=$?
+assert_eq "archive rejects mismatched Share CFBundleIdentifier" "1" "${rc}"
+
+rc=0
+out="$(STUB_XCODE_VER=$'Xcode 27.2\nBuild version 27B52' STUB_SDK_VER="27.2" \
+  STUB_SHARE_APP_GROUP="group.is.suo.wrong" \
+  run_archive "${STUB_PATH}" "${WORK_DIR}/out_share_bad_group" --export-only)" || rc=$?
+assert_eq "archive rejects mismatched Share IMPAppGroupIdentifier" "1" "${rc}"
 
 # 15e. Ephemeral CI Apple Development certificate snapshot & EXIT-trap revocation.
 echo "=== [ios_toolchain_test] ephemeral CI Development cert cleanup ==="
@@ -2171,6 +2310,7 @@ if [[ -n "${REAL_OPENSSL}" ]]; then
   p2_url="https://api.appstoreconnect.apple.com/v1/certificates?cursor=p2&filter%5BcertificateType%5D=DEVELOPMENT,IOS_DEVELOPMENT&limit=200"
   la_url="https://api.appstoreconnect.apple.com/v1/bundleIds?filter%5Bidentifier%5D=is.suo.impromptu.LiveActivity&limit=200"
   nse_url="https://api.appstoreconnect.apple.com/v1/bundleIds?filter%5Bidentifier%5D=is.suo.impromptu.NotificationService&limit=200"
+  share_url="https://api.appstoreconnect.apple.com/v1/bundleIds?filter%5Bidentifier%5D=is.suo.impromptu.share&limit=200"
   cat > "${cr}/state.json" <<JSON
 {
   "routes": {
@@ -2179,6 +2319,10 @@ if [[ -n "${REAL_OPENSSL}" ]]; then
       "body": {"data": [{"id": "BID_LA", "attributes": {"identifier": "is.suo.impromptu.LiveActivity", "platform": "IOS"}}]}
     },
     "GET ${nse_url}": {"status": 200, "body": {"data": []}},
+    "GET ${share_url}": {
+      "status": 200,
+      "body": {"data": [{"id": "BID_SHARE", "attributes": {"identifier": "is.suo.impromptu.share", "platform": "IOS"}}]}
+    },
     "POST https://api.appstoreconnect.apple.com/v1/bundleIds": {"status": 201, "body": {"data": {"id": "BID_NSE"}}},
     "GET ${ASC_CERTS_URL}": {
       "status": 200,
@@ -2277,6 +2421,10 @@ PY
     "Verified Live Activity Bundle ID: is.suo.impromptu.LiveActivity (id=BID_LA)" "${out}"
   assert_contains "shared ASC helper still registers missing Bundle ID" \
     "Registered Notification Service Bundle ID: is.suo.impromptu.NotificationService (id=BID_NSE)" "${out}"
+  assert_contains "shared ASC helper prints direct App Groups portal edit URL on new registration" \
+    "https://developer.apple.com/account/resources/identifiers/bundleId/edit/BID_NSE" "${out}"
+  assert_contains "shared ASC helper verifies Share Extension Bundle ID" \
+    "Verified Share Bundle ID: is.suo.impromptu.share (id=BID_SHARE)" "${out}"
   assert_not_contains "cert cleanup never logs Bearer header" "Bearer " "${out}"
   assert_not_contains "cert cleanup never logs JWT token" "eyJ" "${out}"
 fi

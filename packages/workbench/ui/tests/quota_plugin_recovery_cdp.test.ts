@@ -360,7 +360,7 @@ describe('task-505 live server: cold boot, Chat->Quota nav, and Quota detail acr
         // 1. Cold direct boot /?view=quota (and alias /?view=guardrails on first viewport)
         await cdp.send('Page.navigate', { url: `${baseUrl}/?view=quota&tab=slots` });
         await waitFor(`Boolean(document.querySelector('#pane-quota imp-models-quota-view [data-part="slot-card"]'))`, `cold boot ${w}x${h} ${dir}`);
-        await ev(`document.documentElement.dir = ${JSON.stringify(dir)};`);
+        await ev(`window.__impWorkbench?.nav?.setPinned('quota', true, { silent: true }); document.documentElement.dir = ${JSON.stringify(dir)};`);
         const cold = await ev<{
           text: string;
           hasView: boolean;

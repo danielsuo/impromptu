@@ -212,6 +212,7 @@ export interface BriefAuxInput {
     readonly title: string;
     readonly summary: string;
   }[];
+  readonly active?: readonly { readonly id: string }[];
 }
 
 const BRIEF_AUX_KIND: Readonly<Record<string, readonly [string, SwarmAuxTone]>> = {
@@ -222,7 +223,7 @@ const BRIEF_AUX_KIND: Readonly<Record<string, readonly [string, SwarmAuxTone]>> 
   triage: ['Triage', 'neutral'],
 };
 
-/** Projects a Brief snapshot into a `<= 5`-row auxiliary view ordered Waiting on me, then Needs attention. */
+/** Projects a Brief snapshot into a `<= 5`-row auxiliary view ordered Needs you (decisions first), with active count. */
 export function buildBriefAuxSnapshot(
   b: BriefAuxInput | null,
   opts?: { readonly offline?: boolean; readonly error?: boolean },
@@ -240,15 +241,16 @@ export function buildBriefAuxSnapshot(
     const [badge, tone] = BRIEF_AUX_KIND[d.kind] ?? ['Item', 'neutral'];
     return { key: d.id, label: d.title, ...(d.summary ? { subtitle: d.summary } : {}), badge, tone, params: { item: d.id } };
   });
-  const kpi = [w.length ? `${w.length} waiting` : '', a.length ? `${a.length} attention` : ''].filter(Boolean).join(' \u00b7 ');
+  const ac = b.active?.length ?? 0;
+  const kpi = [n ? `${n} ${n === 1 ? 'needs' : 'need'} you` : '', ac ? `${ac} active` : ''].filter(Boolean).join(' \u00b7 ');
   return {
     ...base,
     state: rows.length ? 'ready' : 'empty',
     ...(n > 0 ? { badge: String(n), badgeTone: 'warn' as const } : off ? { badge: 'Offline', badgeTone: 'neutral' as const } : {}),
-    kpi: kpi || (n > 0 ? `${n} open` : 'Nothing needs you'),
+    kpi: kpi || BRIEF_EMPTY_TITLE,
     rows,
     totalRows: n,
-    emptyText: 'Nothing needs you.',
+    emptyText: `${BRIEF_EMPTY_TITLE}.`,
   };
 }
 
@@ -1075,14 +1077,18 @@ const TERMINAL_INBOX_TAGS = new Set(['status:responded', 'status:resolved', 'sta
 const APPROVAL_INBOX_KINDS = new Set(['tool_access_request', 'approval_request', 'agent_permission', 'elevation_request', 'confirm_request']);
 const OPEN_DECISION_STATUS = new Set(['', 'open', 'clarifying']);
 import {
+  BRIEF_EMPTY_TITLE,
+  type BriefActiveItem,
   allowBriefBinding,
   allowBriefInbox,
   allowBriefTask,
   appendBriefContributors,
   isNoticeDismissed,
   isUserChatTask,
+  projectBriefActiveTask,
   readBriefPlugins,
   resolveBriefSources,
+  sortBriefActive,
 } from './brief_sources.js';
 export {
   type BriefSourceContributor,
@@ -1307,7 +1313,8 @@ export function buildBriefPayload(
   extractWaits: (n: StoreRawNode) => readonly Record<string, unknown>[],
   ctx: { readonly storeId: string; readonly principal: string; readonly headSeq: number; readonly truncated?: boolean; readonly sources?: readonly string[] },
 ): BriefSnapshot {
-  const sources = resolveBriefSources(ctx.sources);
+  const plugins = readBriefPlugins();
+  const sources = resolveBriefSources(ctx.sources, null, { plugins });
   const chatTaskIds = new Set<string>();
   for (const tn of tasks) if (isUserChatTask(tn)) chatTaskIds.add(tn.id);
   const dismissed = dsIsRec(overlayNode?.body['dismissed']) ? overlayNode.body['dismissed'] : {};
@@ -1333,6 +1340,7 @@ export function buildBriefPayload(
   const viewerHandles = buildViewerHandles(ctx.principal);
   const coveredDecisionTargets = new Set<string>();
   const decide: BriefDecideItem[] = [];
+  const active: BriefActiveItem[] = [];
   for (const n of inbox) {
     if (!isOpenInboxNode(n)) continue;
     const b = n.body, meta = dsIsRec(b['metadata']) ? b['metadata'] : null;
@@ -1461,7 +1469,14 @@ export function buildBriefPayload(
     } else if (!parked && !extHold && (isOwnerBlocked || isExternalBlocked || isPlainBlocked)) {
       kind = 'blocked';
     }
-    if (!kind) continue;
+    if (!kind) {
+      if (!isContainer && !parked && !extHold && !coveredDecisionTargets.has(tn.id)
+        && !isNoticeDismissed(b, tn.version) && isTaskDeferred(b, now) === null
+        && dsNumOf(b['snoozed_until_ms'], 0) <= now && !snoozedSet.has(tn.id)) {
+        active.push(projectBriefActiveTask(tn, status, briefChOf(tn)));
+      }
+      continue;
+    }
     if (coveredDecisionTargets.has(tn.id) && (kind === 'decision' || isOwnerBlocked)) continue;
 
     const itemId = `${kind}:task:${tn.id}`, rev = String(tn.version);
@@ -1516,7 +1531,7 @@ export function buildBriefPayload(
     if (!isPendingTriageBinding(bn) || coveredDecisionTargets.has(bn.id)) continue;
     const b = bn.body;
     const src = dsStrOf(b['source'], dsStrOf(b['source_plugin'], 'triage')).trim() || 'triage';
-    if (!allowBriefBinding(sources, src)) continue;
+    if (!allowBriefBinding(sources, src, bn.id.startsWith('flywheel_binding:') || bn.tags.includes('flywheel_binding'))) continue;
     const itemId = `triage:binding:${bn.id}`, rev = dsStrOf(b['revision'], String(bn.version));
     if (isHidden(itemId, bn.id, rev)) continue;
     const bSnz = Math.max(dsNumOf(b['snoozed_until_ms'], 0), dsNumOf(b['deferred_until_ms'], 0));
@@ -1550,12 +1565,14 @@ export function buildBriefPayload(
     now_ms: now,
     head_seq: ctx.headSeq,
     ...(overlayNode ? { state_version: overlayNode.version } : {}),
-    plugins: readBriefPlugins(),
+    plugins,
     decide_count: decide.length,
     decide_truncated: Boolean(ctx.truncated),
     snoozed_count: snoozedSet.size + extraSnoozedCount,
     dismissed_count: dismissedCount,
     next_expiry_ms: minExpiryMs,
     decide,
+    ...(active.length ? { active: sortBriefActive(active) } : {}),
+    sources: [...sources].sort(),
   };
 }

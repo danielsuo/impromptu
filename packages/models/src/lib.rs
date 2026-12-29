@@ -28,11 +28,12 @@ pub use plugin_model::{
 pub use advisor::{
     advisor_parameters_schema, advisor_tool_decl, build_advisor_messages,
     build_advisor_messages_with_tools, estimate_messages_tokens, estimate_text_tokens,
-    extract_executor_tool_names, run_advisor_consultation, Advisor, AdvisorArgs,
-    AdvisorBudgetSnapshot, AdvisorConfig, AdvisorInvocation, AdvisorLedger,
-    ADVISOR_TOOL_DESCRIPTION, ADVISOR_TOOL_NAME, DEFAULT_ADVISOR_MAX_CALLS_PER_TURN,
-    DEFAULT_ADVISOR_MAX_CONTEXT_TOKENS, DEFAULT_ADVISOR_MAX_OUTPUT_TOKENS,
-    DEFAULT_ADVISOR_MAX_TOTAL_TOKENS, DEFAULT_ADVISOR_SYSTEM_PROMPT, DEFAULT_ADVISOR_TIMEOUT_MS,
+    extract_executor_tool_names, run_advisor_consultation, run_advisor_consultation_metered,
+    Advisor, AdvisorArgs, AdvisorBudgetSnapshot, AdvisorConfig, AdvisorConsultation,
+    AdvisorInvocation, AdvisorLedger, AdvisorUsageEvent, ADVISOR_ROUTE, ADVISOR_TOOL_DESCRIPTION,
+    ADVISOR_TOOL_NAME, DEFAULT_ADVISOR_MAX_CALLS_PER_TURN, DEFAULT_ADVISOR_MAX_CONTEXT_TOKENS,
+    DEFAULT_ADVISOR_MAX_OUTPUT_TOKENS, DEFAULT_ADVISOR_MAX_TOTAL_TOKENS,
+    DEFAULT_ADVISOR_SYSTEM_PROMPT, DEFAULT_ADVISOR_TIMEOUT_MS, EVENT_MODEL_ADVISOR_COMPLETED,
 };
 pub use auto_mode_judge::ToollessJudgeHandles;
 pub use policy::{

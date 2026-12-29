@@ -4577,7 +4577,10 @@ impl crate::StoreOpener for DefaultStoreOpener {
         match target {
             crate::StoreTarget::Sqlite(p) => open_sqlite_store(p),
             crate::StoreTarget::Memory => Ok(crate::in_memory_store()),
-            crate::StoreTarget::Uri(u) => Err(format!("unsupported store URI target '{u}'")),
+            crate::StoreTarget::Uri(u) => Err(format!(
+                "unsupported store URI target '{}'",
+                crate::adapter::redact_store_url_secrets(u)
+            )),
         }
     }
 }

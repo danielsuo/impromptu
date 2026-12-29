@@ -346,13 +346,15 @@ async fn all_embedded_plugin_ui_assets_cover_dist_and_relative_imports_and_serve
         "expected fail-closed detection for missing channels.js, got {simulated_gaps:?}"
     );
 
-    // Serve strictly from `embedded_plugin_packs` on `StaticUiHost` with zero on-disk fallback.
-    let ui = StaticUi::start_with(
+    // Serve strictly from `embedded_plugin_packs` on `StaticUiHost` with zero on-disk fallback
+    // (explicitly enabling default-off `flywheel` to verify its embedded dist assets serve 200).
+    let ui = StaticUi::start_with_enabled(
         |_| {},
         packs
             .iter()
             .map(|(plugin, assets)| EmbeddedPluginAssetPack { plugin, assets })
             .collect(),
+        vec!["flywheel".to_string()],
         Vec::new(),
     )
     .await;
@@ -631,12 +633,18 @@ async fn centralized_ui_assets_plugin_packs_parity_disk_first_and_external_only_
     let mvp_on = ui_on.get_json("/api/mvp/plugins", 200).await;
     let enabled_on = mvp_on["enabled"].as_array().expect("enabled");
     let disabled_on = mvp_on["disabled"].as_array().expect("disabled");
-    assert!(
-        disabled_on.iter().any(|v| v == "computer"),
-        "default_enabled = false computer pack must stay disabled: {mvp_on}"
-    );
+    for opt_in in ["computer", "flywheel"] {
+        assert!(
+            disabled_on.iter().any(|v| v == opt_in),
+            "default_enabled = false {opt_in} pack must stay disabled: {mvp_on}"
+        );
+        assert!(
+            !enabled_on.iter().any(|p| p["name"] == opt_in),
+            "default_enabled = false {opt_in} pack must be omitted from enabled[]: {mvp_on}"
+        );
+    }
     let mut entry_urls = std::collections::BTreeMap::new();
-    for name in ["agents", "diff", "flywheel", "models", "speech2text", "tasks", "views", "workbench"] {
+    for name in ["agents", "diff", "models", "speech2text", "tasks", "views", "workbench"] {
         let entry = enabled_on
             .iter()
             .find(|p| p["name"] == name)
@@ -648,11 +656,34 @@ async fn centralized_ui_assets_plugin_packs_parity_disk_first_and_external_only_
     }
     ui_on.end().await;
 
+    // Explicit opt-in enables default-off flywheel; disabled_plugins still wins over enabled_plugins.
+    let ui_fw = StaticUi::start_with_enabled(
+        |_| {},
+        all_packs.clone(),
+        vec!["flywheel".to_string()],
+        Vec::new(),
+    )
+    .await;
+    let mvp_fw = ui_fw.get_json("/api/mvp/plugins", 200).await;
+    let fw_entry = mvp_fw["enabled"]
+        .as_array()
+        .expect("enabled")
+        .iter()
+        .find(|p| p["name"] == "flywheel")
+        .unwrap_or_else(|| panic!("explicitly enabled flywheel missing: {mvp_fw}"));
+    let fw_url = fw_entry["entryUrl"].as_str().expect("entryUrl").to_string();
+    assert_eq!(ui_fw.http("GET", &fw_url, &[], None).await.status, 200);
+    assert!(mvp_fw["disabled"].as_array().expect("disabled").iter().any(|v| v == "computer"));
+    ui_fw.end().await;
+
     let to_disable = ["diff", "models", "workbench"];
-    let ui_off = StaticUi::start_with(
+    let mut disabled_list: Vec<String> = to_disable.iter().map(|s| (*s).to_string()).collect();
+    disabled_list.push("flywheel".to_string());
+    let ui_off = StaticUi::start_with_enabled(
         |_| {},
         all_packs,
-        to_disable.iter().map(|s| (*s).to_string()).collect(),
+        vec!["flywheel".to_string()],
+        disabled_list,
     )
     .await;
     let mvp_off = ui_off.get_json("/api/mvp/plugins", 200).await;
@@ -664,6 +695,7 @@ async fn centralized_ui_assets_plugin_packs_parity_disk_first_and_external_only_
         let r = ui_off.http("GET", &entry_urls[name], &[], None).await;
         assert_eq!(r.status, 403, "disabled {name} asset must return 403");
     }
+    assert_eq!(ui_off.http("GET", &fw_url, &[], None).await.status, 403, "disabled_plugins must override enabled_plugins");
     assert_eq!(ui_off.http("GET", &entry_urls["speech2text"], &[], None).await.status, 200);
     assert_eq!(ui_off.http("GET", "/healthz", &[], None).await.status, 200);
     ui_off.end().await;
@@ -689,11 +721,25 @@ async fn static_ui_host_mvp_plugins_emits_pages_shortcuts_layouts_and_attachment
         Box::leak(vec![("plugin.toml", fs_toml_bytes)].into_boxed_slice());
     packs.push(EmbeddedPluginAssetPack { plugin: "fs", assets: fs_assets });
 
-    let ui = StaticUi::start_with(
+    // 1. Default-off flywheel stays omitted unless explicitly enabled; enable it below to verify its page metadata.
+    let ui_def = StaticUi::start_with(|cfg| cfg.base_path = "/imp".into(), packs.clone(), Vec::new()).await;
+    let mvp_def = ui_def.get_json("/imp/api/mvp/plugins", 200).await;
+    let def_names: Vec<&str> = mvp_def["enabled"].as_array().expect("enabled array").iter().filter_map(|p| p["name"].as_str()).collect();
+    assert_eq!(
+        def_names,
+        vec!["agents", "diff", "models", "speech2text", "swarm", "tasks", "views", "workbench"],
+        "expected exact 8 default-enabled first-party UI packs (computer & flywheel default-off, fs manifest-only): {mvp_def}"
+    );
+    let def_dis = mvp_def["disabled"].as_array().expect("disabled array");
+    assert!(def_dis.iter().any(|v| v == "computer") && def_dis.iter().any(|v| v == "flywheel"));
+    ui_def.end().await;
+
+    let ui = StaticUi::start_with_enabled(
         |cfg| {
             cfg.base_path = "/imp".into();
         },
         packs.clone(),
+        vec!["flywheel".to_string()],
         Vec::new(),
     )
     .await;
@@ -821,8 +867,17 @@ async fn static_ui_host_mvp_plugins_emits_pages_shortcuts_layouts_and_attachment
     assert_eq!(chat["search"]["detailActionId"], "search-thread");
     assert_eq!(chat["offline"]["rowBudgetPct"], 25);
 
+    let brief = find_page("brief");
+    assert_eq!(brief["nav"], "primary");
+    assert_eq!(brief["navOrder"], 21);
+
+    let agents = find_page("agents");
+    assert_eq!(agents["nav"], "none");
+    assert_eq!(agents["navOrder"], 40);
+    assert_eq!(agents["navWidget"], "swarm.agents_pet");
+
     let quota = find_page("quota");
-    assert_eq!(quota["nav"], "primary");
+    assert_eq!(quota["nav"], "none");
     assert_eq!(quota["navOrder"], 50);
     assert_eq!(quota["navWidget"], "models.quota_pill");
     assert_eq!(quota["widget"], "models.quota");
@@ -851,7 +906,7 @@ async fn static_ui_host_mvp_plugins_emits_pages_shortcuts_layouts_and_attachment
     assert!(fw_aux["specUrl"].as_str().unwrap().ends_with("/ui/glance.view.json"));
 
     let tasks_pg = find_page("tasks");
-    assert_eq!(tasks_pg["nav"], "primary");
+    assert_eq!(tasks_pg["nav"], "none");
     assert_eq!(tasks_pg["navOrder"], 30);
     assert_eq!(tasks_pg["widget"], "tasks.board");
     assert_eq!(tasks_pg["detailWidget"], "tasks.detail");

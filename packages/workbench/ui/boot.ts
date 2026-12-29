@@ -9,8 +9,11 @@ declare global {
 
 const root = typeof document !== 'undefined' ? document.getElementById('imp-root') : null;
 if (root) {
+  const w = typeof window !== 'undefined' ? window : null;
+  const q = w?.location?.search ?? '';
   const wb = mountWorkbench(root);
-  if (typeof window !== 'undefined') {
-    window.__impWorkbench = wb;
+  if (w) {
+    w.__impWorkbench = wb;
+    void import('./native_intake').then((m) => m.attachWorkbenchNativeIntake(wb, q)).catch(() => {});
   }
 }

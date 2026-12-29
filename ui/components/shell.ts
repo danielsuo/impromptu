@@ -79,7 +79,7 @@ export class ImpShell extends HTMLElement {
     if (Math.abs(vw - this._baseW) > 2 || vh > this._baseH || (!ed && !this._layKb)) { this._baseW = vw; this._baseH = vh; this._layKb = false; }
     this._layKb = Boolean(atBot && mob && this._baseH - vh >= 120 && (ed || this._layKb));
     const st = this.style, setV = (k: string, v: string): void => { if (st.getPropertyValue(k) !== v) st.setProperty(k, v); };
-    const rawKb = Math.max(extKb, vvKb), keyboardPx = sr.height > 0 ? Math.min(Math.max(0, Math.round(sr.height) - vvTop), rawKb) : rawKb, kbOn = keyboardPx + vvTop >= thr || this._layKb;
+    const rawKb = Math.max(0, extKb - vvTop, vvKb); const keyboardPx = sr.height > 0 ? Math.min(Math.max(0, Math.round(sr.height) - vvTop), rawKb) : rawKb; const kbOn = keyboardPx + vvTop >= thr || this._layKb;
     const safeArea: ReservedInsets = { top: saT + vvTop, bottom: kbOn ? 0 : Math.max(0, saB - keyboardPx), start: rtl ? saR : saL, end: rtl ? saL : saR };
     const writeKb = (): void => { setV('--_shell-vv-top', `${vvTop}px`); setV('--imp-inset-kb', `${keyboardPx}px`); this.toggleAttribute('data-kb-open', kbOn); };
     const kbDirty = vvTop !== px(st.getPropertyValue('--_shell-vv-top')) || keyboardPx !== px(st.getPropertyValue('--imp-inset-kb')) || kbOn !== this.hasAttribute('data-kb-open');

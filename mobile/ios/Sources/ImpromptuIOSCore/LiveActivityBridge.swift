@@ -1621,9 +1621,13 @@ public enum LiveActivityBridgeContract {
 ///   `needs_you|chat|tasks|flywheel|diff` views, no `..`/leading-`.`, no port/fragment/extra query
 ///   keys, no secret-like tokens); rejected `impromptu://open` URLs fail closed and never fall
 ///   through to `ImpromptuURI.open`.
+/// - `impromptu://action/{record,capture,search}` and `impromptu://share?id=<uuid>` resolve via
+///   `NativeShortcutAction.parseActionURL` and `ShareIntakeURL.parse` (strict, fail-closed).
 /// - `impromptu://pair` and `impromptu://auth/callback` continue to resolve via `ImpromptuURI.parse`.
 public enum IncomingImpromptuURL: Equatable, Sendable {
     case openLiveActivity(LiveActivityDeepLink)
+    case shortcut(NativeShortcutAction)
+    case share(id: String)
     case pair(rawURI: String)
     case authCallback
 
@@ -1633,6 +1637,12 @@ public enum IncomingImpromptuURL: Equatable, Sendable {
     ) -> IncomingImpromptuURL? {
         if let link = resolvedLiveActivity ?? LiveActivityCoordinator.validateDeepLink(url) {
             return .openLiveActivity(link)
+        }
+        if let shortcut = NativeShortcutAction.parseActionURL(url) {
+            return .shortcut(shortcut)
+        }
+        if let shareId = ShareIntakeURL.parse(url) {
+            return .share(id: shareId)
         }
         guard let parsed = try? ImpromptuURI.parse(url.absoluteString) else {
             return nil

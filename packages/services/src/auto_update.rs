@@ -17,8 +17,8 @@ pub use adapters::*;
 pub use catalog::*;
 pub use ops::*;
 
-use crate::local_io::config::{resolve_config_path, try_load_config_section};
-use impromptu_core::pkg::runtime::parse_toml_str;
+use crate::local_io::config::{default_config_path, load_config_json, try_load_config_section};
+use impromptu_core::pkg::runtime::{lookup_config_value, parse_toml_str};
 use impromptu_core::lock_or_recover;
 use impromptu_core::plugin::{is_strict_https_url, validate_plugin_name};
 use impromptu_core::redact::{redact_secrets, REDACTED};
@@ -381,6 +381,18 @@ pub const DEFAULT_UPGRADE_CHANNEL: &str = "stable";
 /// Default OSS GitHub release base URL for the cloud `[upgrade]` profile.
 pub const DEFAULT_RELEASE_BASE_URL: &str = "https://github.com/danielsuo/impromptu/releases";
 
+/// Default OSS GitHub clone URL tracked by `--head` installs.
+pub const DEFAULT_GIT_URL: &str = "https://github.com/danielsuo/impromptu.git";
+
+/// Default OSS git branch tracked by `--head` installs.
+pub const DEFAULT_GIT_BRANCH: &str = "main";
+
+/// Sibling metadata file next to `config.toml` written atomically by `install.sh`
+/// to persist the active OSS install/update channel without mutating `config.toml`.
+pub const INSTALL_METADATA_FILENAME: &str = "install.toml";
+
+const MAX_INSTALL_METADATA_BYTES: u64 = 16 * 1024;
+
 /// Default pinned RFC 8410 Ed25519 SPKI public key path written by `cloud-init`.
 pub const DEFAULT_SIGNING_PUBKEY_PATH: &str = "/etc/impromptu/release-signing-key.pub";
 
@@ -565,18 +577,297 @@ fn validate_detector_config(det: &DetectorConfig) -> Result<(), String> {
             false,
         )
         .map(|_| ()),
+        DetectorConfig::Git { remote, branch, .. } => {
+            if remote.trim().is_empty() {
+                return Err("invalid [upgrade.detector].remote: must not be empty".into());
+            }
+            catalog::validate_source_checkout_config(Some(remote), branch.as_deref())
+        }
         DetectorConfig::Timer { inner: None, .. }
-        | DetectorConfig::Git { .. }
         | DetectorConfig::DirWatch { .. }
         | DetectorConfig::Command { .. } => Ok(()),
     }
 }
 
-pub fn load_upgrade_config(cfg_p: Option<&Path>) -> Result<UpgradeConfig, String> {
-    let Some(p) = resolve_config_path(cfg_p) else {
-        return Ok(UpgradeConfig::default());
+/// Active OSS install/update channel persisted in [`INSTALL_METADATA_FILENAME`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallChannel {
+    Release,
+    Head,
+}
+
+impl InstallChannel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Release => "release",
+            Self::Head => "head",
+        }
+    }
+}
+
+/// Canonical install receipt written by `install.sh` next to `config.toml`.
+///
+/// Contains only validated channel/source identifiers (never arbitrary command
+/// strings). Explicit `[upgrade]` settings in `config.toml` always take precedence.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallMetadata {
+    pub channel: InstallChannel,
+    #[serde(default = "default_github_release_repo")]
+    pub repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_dir: Option<PathBuf>,
+}
+
+fn validate_install_abs_path(path: &Path, field: &str) -> Result<(), String> {
+    let raw = path
+        .to_str()
+        .ok_or_else(|| format!("invalid install.toml {field}: must be valid UTF-8"))?;
+    if raw.trim().is_empty() || raw.chars().any(char::is_control) {
+        return Err(format!(
+            "invalid install.toml {field}: must be non-empty without control characters"
+        ));
+    }
+    if !path.is_absolute() {
+        return Err(format!("invalid install.toml {field}: must be an absolute path"));
+    }
+    Ok(())
+}
+
+fn validate_install_git_url(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_VERSION_RELEASE_URL_LEN
+        || trimmed != raw
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return Err(format!(
+            "invalid install.toml git_url: must be 1..={MAX_VERSION_RELEASE_URL_LEN} bytes without whitespace, control characters, or backslashes"
+        ));
+    }
+    if redact_secrets(trimmed) != trimmed {
+        return Err("invalid install.toml git_url: must not contain secret material".into());
+    }
+    let url = reqwest::Url::parse(trimmed)
+        .map_err(|_| "invalid install.toml git_url: malformed URL".to_string())?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("invalid install.toml git_url: must not contain embedded credentials".into());
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("invalid install.toml git_url: must not contain a query or fragment".into());
+    }
+    match url.scheme() {
+        "https" => {
+            if url.host_str().is_none_or(str::is_empty) {
+                return Err("invalid install.toml git_url: missing host".into());
+            }
+            Ok(())
+        }
+        "file" => {
+            if !matches!(url.host_str(), None | Some("") | Some("localhost")) {
+                return Err("invalid install.toml git_url: file:// URL must be local".into());
+            }
+            Ok(())
+        }
+        _ => Err("invalid install.toml git_url: expected https:// or file://".into()),
+    }
+}
+
+impl InstallMetadata {
+    /// Validates all persisted fields fail-closed.
+    pub fn validate(&self) -> Result<(), String> {
+        let api_base = self.api_base.as_deref().unwrap_or(DEFAULT_GITHUB_API_BASE);
+        adapters::validate_github_release_endpoint(&self.repo, api_base)
+            .map_err(|e| format!("invalid install.toml repo/api_base: {e}"))?;
+        if let Some(ref url) = self.release_base_url {
+            catalog::validate_release_base_url(url, false)
+                .map_err(|e| format!("invalid install.toml release_base_url: {e}"))?;
+        }
+        if let Some(ref ver) = self.version {
+            validate_version_token(ver)
+                .map_err(|e| format!("invalid install.toml version: {e}"))?;
+        }
+        if let Some(ref dir) = self.source_dir {
+            validate_install_abs_path(dir, "source_dir")?;
+        }
+        if let Some(ref dir) = self.install_dir {
+            validate_install_abs_path(dir, "install_dir")?;
+        }
+        if let Some(ref remote) = self.remote {
+            if remote.trim().is_empty() {
+                return Err("invalid install.toml remote: must not be empty".into());
+            }
+        }
+        if let Some(ref branch) = self.branch {
+            if branch.trim().is_empty() {
+                return Err("invalid install.toml branch: must not be empty".into());
+            }
+        }
+        catalog::validate_source_checkout_config(self.remote.as_deref(), self.branch.as_deref())
+            .map_err(|e| format!("invalid install.toml git ref: {e}"))?;
+        if let Some(ref git_url) = self.git_url {
+            validate_install_git_url(git_url)?;
+        }
+        Ok(())
+    }
+}
+
+/// Loads and validates an optional [`InstallMetadata`] receipt from `path`,
+/// returning `Ok(None)` only when absent and failing closed on symlinks,
+/// non-regular files, oversized payloads, or invalid TOML/fields.
+pub fn load_install_metadata(path: &Path) -> Result<Option<InstallMetadata>, String> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("failed inspecting {}: {e}", path.display())),
     };
-    let cfg: UpgradeConfig = try_load_config_section(&p, "upgrade")?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "install metadata {} must be a regular non-symlink file",
+            path.display()
+        ));
+    }
+    if meta.len() > MAX_INSTALL_METADATA_BYTES {
+        return Err(format!(
+            "install metadata {} exceeds {MAX_INSTALL_METADATA_BYTES} bytes",
+            path.display()
+        ));
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let mut raw = String::new();
+    file.take(MAX_INSTALL_METADATA_BYTES + 1)
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    if raw.len() as u64 > MAX_INSTALL_METADATA_BYTES {
+        return Err(format!(
+            "install metadata {} exceeds {MAX_INSTALL_METADATA_BYTES} bytes",
+            path.display()
+        ));
+    }
+    let parsed: InstallMetadata =
+        toml::from_str(&raw).map_err(|e| format!("invalid TOML in {}: {e}", path.display()))?;
+    parsed
+        .validate()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(Some(parsed))
+}
+
+fn apply_install_metadata(
+    cfg: &mut UpgradeConfig,
+    meta: &InstallMetadata,
+    explicit_channel: bool,
+) {
+    let has_explicit_detector = cfg.detector.is_some() || cfg.check_cmd.is_some();
+    match meta.channel {
+        InstallChannel::Release => {
+            if !explicit_channel {
+                cfg.channel = InstallChannel::Release.as_str().into();
+            }
+            if cfg.release_base_url.is_none() {
+                cfg.release_base_url = meta.release_base_url.clone();
+            }
+            if !has_explicit_detector {
+                cfg.detector = Some(DetectorConfig::GithubRelease {
+                    repo: meta.repo.clone(),
+                    api_base: meta.api_base.clone().unwrap_or_else(default_github_api_base),
+                    poll_secs: cfg.poll_secs,
+                });
+            }
+        }
+        InstallChannel::Head => {
+            if cfg.is_release_artifact_mode() {
+                return;
+            }
+            if !explicit_channel {
+                cfg.channel = InstallChannel::Head.as_str().into();
+            }
+            if has_explicit_detector {
+                return;
+            }
+            let Some(ref source_dir) = meta.source_dir else {
+                return;
+            };
+            let remote = meta
+                .remote
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_string)
+                .unwrap_or_else(default_git_remote);
+            let branch = meta
+                .branch
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_string)
+                .unwrap_or_else(|| DEFAULT_GIT_BRANCH.into());
+            cfg.detector = Some(DetectorConfig::Git {
+                repo: source_dir.clone(),
+                remote,
+                branch: Some(branch),
+                poll_secs: cfg.poll_secs,
+            });
+            if cfg.updater.is_none() && cfg.apply_cmd.is_none() && cfg.allow_source_build {
+                let mut argv = Vec::new();
+                if let Some(ref git_url) = meta.git_url {
+                    if git_url != DEFAULT_GIT_URL {
+                        argv.push("env".into());
+                        argv.push(format!("IMP_GIT_URL={git_url}"));
+                    }
+                }
+                argv.push("sh".into());
+                argv.push(source_dir.join("install.sh").display().to_string());
+                argv.push("--head".into());
+                argv.push("--src-dir".into());
+                argv.push(source_dir.display().to_string());
+                if let Some(ref install_dir) = meta.install_dir {
+                    argv.push("--install-dir".into());
+                    argv.push(install_dir.display().to_string());
+                }
+                argv.extend([
+                    "--no-modify-path".into(),
+                    "--no-setup".into(),
+                    "--yes".into(),
+                ]);
+                cfg.updater = Some(UpdaterConfig::SourceBuild {
+                    argv,
+                    workdir: Some(source_dir.clone()),
+                    lock_file: None,
+                    stamp_file: None,
+                    reload_target: meta.install_dir.as_ref().map(|d| d.join("imp")),
+                });
+            }
+        }
+    }
+}
+
+pub fn load_upgrade_config(cfg_p: Option<&Path>) -> Result<UpgradeConfig, String> {
+    let p = cfg_p.map(Path::to_path_buf).unwrap_or_else(default_config_path);
+    let mut cfg: UpgradeConfig = try_load_config_section(&p, "upgrade")?;
+    if p.file_name().is_some() {
+        let meta_path = p.with_file_name(INSTALL_METADATA_FILENAME);
+        if let Some(meta) = load_install_metadata(&meta_path)? {
+            let root = load_config_json(&p)?;
+            let explicit_channel = lookup_config_value(&root, "upgrade")
+                .and_then(Value::as_object)
+                .is_some_and(|m| m.contains_key("channel"));
+            apply_install_metadata(&mut cfg, &meta, explicit_channel);
+        }
+    }
     cfg.validate()?;
     Ok(cfg)
 }
@@ -831,13 +1122,14 @@ fn build_detector_from_cfg(det: &DetectorConfig) -> Box<dyn UpdateDetector> {
     }
 }
 
-struct DisabledSourceBuildUpdater {
+struct DisabledUpdater {
+    kind: &'static str,
     reason: String,
 }
 
-impl Updater for DisabledSourceBuildUpdater {
+impl Updater for DisabledUpdater {
     fn kind(&self) -> &'static str {
-        "source_build_disabled"
+        self.kind
     }
 
     fn apply<'a>(
@@ -868,7 +1160,10 @@ pub fn build_updater(cfg: &UpgradeConfig) -> Option<Box<dyn Updater>> {
                     reload_target: reload_target.clone(),
                     timeout: Duration::from_secs(600),
                 }),
-                Err(reason) => Box::new(DisabledSourceBuildUpdater { reason }),
+                Err(reason) => Box::new(DisabledUpdater {
+                    kind: "source_build_disabled",
+                    reason,
+                }),
             },
             UpdaterConfig::PrecompiledBinary {
                 source_dir,
@@ -942,7 +1237,16 @@ pub fn build_oss_pipeline(cfg: &UpgradeConfig) -> Option<AutoUpdateRunner> {
         return None;
     }
     let detector = build_detector(cfg)?;
-    let updater = build_updater(cfg).unwrap_or_else(|| Box::new(NoopUpdater));
+    let updater = build_updater(cfg).unwrap_or_else(|| {
+        if matches!(cfg.detector, Some(DetectorConfig::GithubRelease { .. })) {
+            Box::new(DisabledUpdater {
+                kind: "manual_release",
+                reason: "automatic in-place apply is not configured for the GitHub release channel; re-run install.sh --release (or configure [upgrade.updater])".into(),
+            })
+        } else {
+            Box::new(NoopUpdater)
+        }
+    });
     let autoreloader = build_autoreloader(cfg);
     Some(AutoUpdateRunner {
         detector,

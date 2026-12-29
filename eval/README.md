@@ -99,11 +99,21 @@ Fix the off-by-one bug in `parse_header` so all existing and edge-case tests pas
 
 ### Environment Variables Passed to Commands
 
--   `setup`, `candidate`, `grade`, `teardown`: `EVAL_RUN_ID`, `EVAL_WORKDIR`,
+-   `setup`, `grade`, `teardown`: `EVAL_RUN_ID`, `EVAL_WORKDIR`,
     `EVAL_TASK_DIR`, `EVAL_TASK_ID`, `EVAL_TASK_KIND`, `EVAL_CANDIDATE_ID`,
     `EVAL_TRIAL`, `EVAL_ARTIFACT_DIR`, `EVAL_TIMEOUT_SECS`
--   `candidate` additionally receives: `EVAL_PROMPT`, `EVAL_PROMPT_FILE`,
-    `EVAL_TELEMETRY_FILE`, plus `[candidates.env]` entries.
+-   `candidate` runs with a cleared host environment (`env_clear: true`) plus a
+    safe host allowlist (`PATH`, `HOME`, `LANG`, `TERM`, `TMPDIR`, etc.),
+    `EVAL_RUN_ID`, `EVAL_WORKDIR`, `EVAL_TASK_ID`, `EVAL_TASK_KIND`,
+    `EVAL_CANDIDATE_ID`, `EVAL_TRIAL`, `EVAL_TIMEOUT_SECS`, `EVAL_SCRATCH_DIR`
+    (disjoint per-trial tempdir), `EVAL_PROMPT` (omitted above 128 KiB),
+    `EVAL_PROMPT_FILE` (inside `EVAL_SCRATCH_DIR`), `EVAL_TELEMETRY_FILE`
+    (`$EVAL_SCRATCH_DIR/self_telemetry.jsonl`), isolated `XDG_STATE_HOME`, and
+    non-runner-only `[candidates.env]` entries. Runner-only keys
+    (`EVAL_TASK_DIR`, `EVAL_ARTIFACT_DIR`, `EVAL_GRID_*`, `EVAL_*_ROOT` except
+    `EVAL_OVERLAY_ROOT`, `EVAL_RUBRIC_FILE`, `EVAL_SCORE_FILE`) are never
+    exposed to candidates, and runner-owned `$EVAL_ARTIFACT_DIR/telemetry.jsonl`
+    remains authoritative over candidate-reported `eval.telemetry`.
 -   `grade` additionally receives: `EVAL_CANDIDATE_STDOUT` (`candidate.stdout`),
     `EVAL_TRAJECTORY_FILE` (`trajectory.jsonl`, set when preserved), and
     `EVAL_RUBRIC_FILE` (`rubric.json`, set when `rubric` is non-empty).

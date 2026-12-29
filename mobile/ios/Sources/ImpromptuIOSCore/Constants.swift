@@ -8,7 +8,7 @@ import CoreFoundation
 public enum ImpromptuConstants {
     public static let defaultBundleIdentifier = "is.suo.impromptu"
     public static let defaultAppGroupIdentifier = "group.is.suo.impromptu"
-    public static let defaultAppVersion = "0.0.2511"
+    public static let defaultAppVersion = "0.0.2537"
     public static let platformName = "ios"
     public static let serviceName = "impromptu"
     public static let urlScheme = "impromptu"
@@ -36,6 +36,14 @@ public enum ImpromptuConstants {
     /// Background task identifier suffixes appended to the host bundle identifier.
     public static let bgAppRefreshTaskSuffix = ".refresh"
     public static let bgBundleProcessingTaskSuffix = ".bundle-stage"
+
+    /// Share Extension, Home Screen Quick Actions, and `ImpNativeIntake` bridge identifiers.
+    public static let shareExtensionBundleSuffix = ".share"
+    public static let shareInboxDirectoryName = "ImpromptuShares"
+    public static let nativeIntakeHandlerName = "ImpNativeIntake"
+    public static let nativeActionEventName = "imp:native-action"
+    public static let nativeActionPendingGlobal = "__impPendingNativeActions"
+    public static let nativeActionDispatchGlobal = "__impDispatchNativeAction"
 
     /// Push relay, NSE, App Group delta cache, scheduler, and background outbox budgets.
     public static let pushRelayTTLMs: Int64 = 30 * 24 * 60 * 60 * 1_000

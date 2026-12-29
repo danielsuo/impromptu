@@ -45,6 +45,83 @@ pub fn init_services_for_cli(cli: &AgentCli, cfg: Option<&Path>) -> Result<Agent
     init_services_for_cli_with_builtins_and_daemon(cli, cfg, &[], false)
 }
 
+fn reject_argv_store_secret(flag: &str, raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if impromptu_store::is_remote_store_target(trimmed)
+        && impromptu_store::redact_store_url_secrets(trimmed) != trimmed
+    {
+        return Err(format!(
+            "E_SECRET_IN_ARGV: {flag} must not embed a password or token in process argv; set {}, {}, or {} (or [store.postgres]) instead",
+            impromptu_store::STORE_ENV_URL,
+            impromptu_store::STORE_ENV_URL_FILE,
+            impromptu_store::STORE_ENV_PASSWORD_FILE,
+        ));
+    }
+    Ok(())
+}
+
+/// Validates `--store` / `--stores` argv against embedded credentials (allowing already-redacted
+/// `<redacted>` placeholders rehydrated by a shared store daemon) and resolves the effective
+/// primary store override from `--store`, `IMP_STORE_URL` / `IMP_STORE_URL_FILE`, or extended
+/// `[store]` / `[store.sqlite]` / `[store.<backend>]` `url`/`url_file` config fields.
+pub(crate) fn resolve_cli_store_override(
+    cli: &AgentCli,
+    cfg: Option<&Path>,
+) -> Result<Option<std::path::PathBuf>, String> {
+    for entry in &cli.opts.stores {
+        reject_argv_store_secret("--stores", entry)?;
+        if let Some((_, target)) = entry.split_once('=') {
+            reject_argv_store_secret("--stores", target)?;
+        }
+    }
+    if let Some(ref sp) = cli.opts.store {
+        reject_argv_store_secret("--store", &sp.to_string_lossy())?;
+        return Ok(Some(sp.clone()));
+    }
+    if let Some(env_url) =
+        impromptu_store::resolve_store_url_from_env_lookup(|k| std::env::var(k).ok())?
+    {
+        return Ok(Some(std::path::PathBuf::from(env_url.as_str())));
+    }
+    if let Some(p) = cfg.filter(|p| p.is_file()) {
+        let sec = impromptu_store::CoreStoreSection::load_from_path(Some(p))?;
+        let has_extended_cfg = sec.url.is_some()
+            || sec.url_file.is_some()
+            || sec.plugins.get("sqlite").and_then(|v| v.get("path")).is_some()
+            || sec
+                .plugins
+                .get("http")
+                .and_then(|v| v.get("url"))
+                .and_then(|x| x.as_str())
+                .is_some_and(|s| !s.trim().is_empty())
+            || sec.plugins.values().any(|v| {
+                v.get("url_file").and_then(|x| x.as_str()).is_some_and(|s| !s.trim().is_empty())
+            })
+            || sec
+                .backend
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some_and(|b| {
+                    let parsed = impromptu_store::StoreBackendKind::parse(b).ok();
+                    let canon = parsed.as_ref().map_or(b, |k| k.as_str());
+                    let short = canon
+                        .strip_suffix("_store")
+                        .or_else(|| canon.strip_suffix("-store"))
+                        .unwrap_or(canon);
+                    let key = format!("IMP_{}_URL_FILE", short.to_ascii_uppercase().replace('-', "_"));
+                    std::env::var(&key).is_ok_and(|s| !s.trim().is_empty())
+                });
+        if has_extended_cfg {
+            let resolved = sec.resolve_primary_target(None)?;
+            if let Some(t) = resolved.target {
+                return Ok(Some(std::path::PathBuf::from(t)));
+            }
+        }
+    }
+    Ok(None)
+}
+
 pub(crate) fn init_services_for_cli_with_builtins_and_daemon(
     cli: &AgentCli,
     cfg: Option<&Path>,
@@ -52,6 +129,7 @@ pub(crate) fn init_services_for_cli_with_builtins_and_daemon(
     allow_ui_bin_fallback: bool,
 ) -> Result<AgentServices, String> {
     let o = &cli.opts;
+    let store_override = resolve_cli_store_override(cli, cfg)?;
     let ui_enabled = o.ui || o.ui_port.is_some() || is_ui_enabled(cfg)?;
     let is_child = parent_from_env().is_some() || depth_from_env() > 0;
     let host_shared_store = o.store_listen
@@ -64,7 +142,7 @@ pub(crate) fn init_services_for_cli_with_builtins_and_daemon(
         && std::env::var_os(impromptu_store::STORE_SOCKET_ENV).is_none();
     AgentServices::init(AgentServicesInitOpts {
         cfg_path: cfg.map(Path::to_path_buf),
-        store_override: o.store.clone(),
+        store_override,
         store_overrides: o.stores.clone(),
         bashrc_path: o.bashrc.clone(),
         open_store: false,

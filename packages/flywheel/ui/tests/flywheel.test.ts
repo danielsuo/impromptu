@@ -4880,5 +4880,168 @@ describe('packages/flywheel/ui — M2.2 4-band control plane, M2.1 inline action
     assert.equal(snzRes?.status, 200);
     assert.deepEqual(commits[1]!['ops'], [{ PatchNode: { id: 'task-snz', patch: { snoozed_until_ms: future } } }]);
   });
+
+  it('projects feature_map source, filters Direct-Store triage/dashboard, and sanitizes provenance routes', async () => {
+    const fwOff = await import('../flywheel_offline.ts');
+    const nodes = new Map<string, Record<string, unknown>>([
+      ['flywheel_binding:fm-1', {
+        id: 'flywheel_binding:fm-1',
+        owner: 'agent:flywheel',
+        tags: ['flywheel_binding', 'source:repo_feature_map', 'triage:pending', 'phase:awaiting_triage'],
+        body: {
+          binding_id: 'flywheel_binding:fm-1',
+          source_name: 'repo_feature_map',
+          source_item_id: 'ui.route.pair:missing_test_layer',
+          dedup_key: 'feature_map:ui.route.pair:missing_test_layer',
+          item_kind: { custom: 'feature_map_gap' },
+          author: 'system:feature_map',
+          trusted_author: true,
+          title: 'Feature map missing test layer (l2_ui): ui.route.pair',
+          body: 'Missing real browser test for /pair.',
+          priority: 1,
+          executor_name: 'impromptu',
+          revision_fingerprint: 'sha256:fm1',
+          file_scopes: ['ui/src/static_host.rs', 'specs/feature-map.toml'],
+          labels: ['feature_map', 'surface:web', 'gap:missing_test_layer'],
+          metadata: {
+            source_kind: 'feature_map',
+            feature_id: 'ui.route.pair',
+            surface: 'web',
+            category: 'ui_route',
+            tier: 'core_keep',
+            feature_status: 'implemented',
+            gap_kind: 'missing_test_layer',
+            manifest_path: 'specs/feature-map.toml',
+            manifest_ref: 'specs/feature-map.toml#ui.route.pair',
+            paths: ['ui/src/static_host.rs'],
+            missing_layers: ['l2_ui'],
+            route: '/pair',
+          },
+        },
+        version: 1,
+        updated_at: 1000,
+      }],
+      ['flywheel_binding:fm-res', {
+        id: 'flywheel_binding:fm-res',
+        owner: 'agent:flywheel',
+        tags: ['flywheel_binding', 'source:repo_feature_map', 'triage:resolved', 'phase:landed'],
+        body: {
+          binding_id: 'flywheel_binding:fm-res',
+          source_name: 'repo_feature_map',
+          item_kind: { custom: 'feature_map_gap' },
+          execution_phase: 'landed',
+          title: 'Resolved gap',
+          revision_fingerprint: 'sha256:fm2',
+          metadata: { source_kind: 'feature_map', feature_id: 'pkg.ok', gap_kind: 'status_partial', feature_map_resolved: true },
+        },
+        version: 2,
+        updated_at: 2000,
+      }],
+      ['flywheel_binding:fb-1', {
+        id: 'flywheel_binding:fb-1',
+        owner: 'agent:flywheel',
+        tags: ['flywheel_binding', 'source:feedback', 'triage:pending'],
+        body: {
+          binding_id: 'flywheel_binding:fb-1',
+          source_name: 'feedback',
+          item_kind: 'feedback',
+          title: 'User feedback',
+          revision_fingerprint: 'sha256:fb1',
+        },
+        version: 1,
+        updated_at: 1500,
+      }],
+    ]);
+    const client = {
+      baseUrl: '/stores/s1',
+      directStore: { mode: 'direct' as const, storeBaseUrl: '/stores/s1', storeId: 's1', principal: 'human:alice' },
+      async fetch(u: string, init?: RequestInit) {
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+        if (u.endsWith('/api/v1/query')) {
+          const tag = ((body['query'] as Record<string, unknown>)['tag'] as string) ?? '';
+          const items = tag === 'flywheel_binding'
+            ? [...nodes.values()].map((node) => ({ node, out_edges: [] }))
+            : [];
+          return new Response(JSON.stringify({ result: { items, exhausted: true } }), { status: 200 });
+        }
+        if (u.endsWith('/api/v1/read')) {
+          const id = ((body['read'] as Record<string, unknown>)['Node'] as { id: string }).id;
+          return new Response(JSON.stringify({ result: { Node: nodes.get(id) ?? null } }), { status: 200 });
+        }
+        if (u.endsWith('/api/v1/commit')) {
+          return new Response(JSON.stringify({ ok: true, head_seq: 10 }), { status: 200 });
+        }
+        return new Response('{}', { status: 404 });
+      },
+    };
+
+    const dashRes = await fwOff.flywheelDirectFetch(client, '/api/flywheel/dashboard?source=feature_map');
+    assert.equal(dashRes?.status, 200);
+    const dash = await dashRes!.json() as {
+      attention_items: Array<{ binding_id: string; source_id: string; source_label: string }>;
+      sources: Array<{ id: string; kind?: string; label: string; pending_count: number; landed_count: number }>;
+    };
+    assert.deepEqual(dash.attention_items.map((i) => i.binding_id), ['flywheel_binding:fm-1']);
+    assert.equal(dash.attention_items[0]!.source_label, 'Feature Map');
+    const fmSrc = dash.sources.find((s) => s.id === 'repo_feature_map');
+    assert.deepEqual(fmSrc && { kind: fmSrc.kind, label: fmSrc.label, pending: fmSrc.pending_count, landed: fmSrc.landed_count }, {
+      kind: 'feature_map', label: 'Feature Map', pending: 1, landed: 1,
+    });
+
+    const stack = (fwRenderMod as Record<string, (d: unknown) => { sources: Array<{ id: string; filterId: string; kind: string; triage: string; label: string }> }>)['projectFlywheelStackModel']!(dash);
+    const stackFm = stack.sources.find((s) => s.id === 'repo_feature_map');
+    assert.equal(stackFm?.filterId, 'feature_map');
+    assert.equal(stackFm?.kind, 'feature_map');
+    assert.equal(stackFm?.triage, 'manual');
+    assert.equal(stackFm?.label, 'Feature Map');
+
+    const trRes = await fwOff.flywheelDirectFetch(client, '/api/flywheel/triage?status=pending&source=feature_map');
+    assert.equal(trRes?.status, 200);
+    const trJson = await trRes!.json() as { items: Array<Record<string, unknown>> };
+    assert.equal(trJson.items.length, 1);
+    const detail = fwMod.projectFlywheelTriageDetail('flywheel_binding:fm-1', trJson.items[0]!) as unknown as Record<string, unknown>;
+    assert.equal(detail['rawItemKind'], 'feature_map_gap');
+    assert.equal(detail['sourceId'], 'repo_feature_map');
+    assert.equal(detail['revisionFingerprint'], 'sha256:fm1');
+    assert.deepEqual(detail['featureMap'], {
+      featureId: 'ui.route.pair',
+      surface: 'web',
+      gapKind: 'missing_test_layer',
+      status: 'implemented',
+      tier: 'core_keep',
+      category: 'ui_route',
+      manifestRef: 'specs/feature-map.toml#ui.route.pair',
+      paths: ['ui/src/static_host.rs'],
+      stalePaths: [],
+      missingLayers: ['l2_ui'],
+      route: '/pair',
+    });
+
+    // Triaging with revision_fingerprint matches curRev without spurious 409.
+    const defRes = await fwOff.flywheelDirectFetch(client, '/api/flywheel/triage/flywheel_binding%3Afm-1/defer', {
+      method: 'POST', body: JSON.stringify({ expected_revision: 'sha256:fm1', client_op_id: 'op-fm-1' }),
+    });
+    assert.equal(defRes?.status, 200);
+
+    // Auto-resolved binding maps to triage_status = auto_resolved.
+    const resList = await fwOff.flywheelDirectFetch(client, '/api/flywheel/triage?status=resolved&source=feature_map');
+    const resJson = await resList!.json() as { items: Array<Record<string, unknown>> };
+    assert.equal(resJson.items.length, 1);
+    assert.equal(resJson.items[0]!['triage_status'], 'auto_resolved');
+
+    // Unsafe routes are rejected; non-feature_map records carry no featureMap provenance.
+    for (const bad of ['//evil.example', 'javascript:alert(1)', '/a/../b', '/bad\\path', 'https://example.com']) {
+      const d = fwMod.projectFlywheelTriageDetail('b-bad', {
+        item_kind: 'feature_map_gap',
+        metadata: { source_kind: 'feature_map', feature_id: 'x.y', route: bad },
+      }) as unknown as { featureMap?: { route: string | null } };
+      assert.equal(d.featureMap?.route, null, bad);
+    }
+    const plain = fwMod.projectFlywheelTriageDetail('b-plain', {
+      item_kind: 'issue',
+      metadata: { feature_id: 'ignored' },
+    }) as unknown as { featureMap?: unknown };
+    assert.equal(plain.featureMap, undefined);
+  });
 });
 

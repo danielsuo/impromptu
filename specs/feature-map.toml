@@ -1,0 +1,1789 @@
+# Canonical machine-readable Impromptu Feature Map (OSS-pure).
+#
+# Consumed by Flywheel's first-class `feature_map` intake source
+# (`packages/flywheel/src/feature_map.rs`), `imp flywheel feature-map`, and the
+# advisory `builtin:feature_map_audit` health suite. Downstream stacks may layer
+# additional entries via `--overlay <path>` or `overlay_paths` on the source.
+#
+# Schema (schema_version = 1):
+#   id          - stable lowercase identifier ([a-z0-9][a-z0-9._-]*)
+#   title       - concise human-readable feature title
+#   surface     - web | mobile | cli | sdk | plugin
+#   category    - package | ui_page | ui_surface | ui_route | mobile_view |
+#                 mobile_native | cli | workflow | service | tool | overlay
+#   tier        - core_keep | opt_in_keep | candidate_cruft | deprecated
+#   status      - implemented | partial | degraded | planned | deprecated
+#   priority    - 0..=4 (P0 highest)
+#   paths       - non-empty list of repo-relative code/manifest paths
+#   owner_ref   - optional owning package/directory label
+#   route       - optional in-app relative route starting with '/' (not '//')
+#   notes       - optional concise context (required when web/mobile l2_ui = "na")
+#   test_layers - l1_unit (unit/integration), l2_ui (UI/CDP/WebKit),
+#                 l3_e2e (real-LLM/E2E/canary); each is a non-empty list of
+#                 repo-relative test pointers, "missing", or "na".
+
+schema_version = 1
+
+# --- OSS packages (38) ---
+
+[[feature]]
+id = "pkg.acp"
+title = "ACP agent runtime adapter"
+surface = "plugin"
+category = "package"
+tier = "opt_in_keep"
+status = "implemented"
+priority = 2
+paths = ["packages/acp", "packages/acp/plugin.toml"]
+owner_ref = "packages/acp"
+[feature.test_layers]
+l1_unit = ["packages/acp/tests/acp_test.rs"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "pkg.agents"
+title = "Agent runtimes, sessions, and checkpoints"
+surface = "plugin"
+category = "package"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["packages/agents", "packages/agents/plugin.toml"]
+owner_ref = "packages/agents"
+[feature.test_layers]
+l1_unit = ["packages/agents/tests/agents_test.rs", "packages/agents/tests/checkpoints_quota_test.rs", "packages/agents/tests/standing_test.rs"]
+l2_ui = ["packages/agents/ui/tests/agents_cdp.test.ts"]
+l3_e2e = ["imp/tests/agent_command_e2e_test.rs"]
+
+[[feature]]
+id = "pkg.claude"
+title = "Claude agent runtime adapter"
+surface = "plugin"
+category = "package"
+tier = "opt_in_keep"
+status = "implemented"
+priority = 2
+paths = ["packages/claude", "packages/claude/plugin.toml"]
+owner_ref = "packages/claude"
+[feature.test_layers]
+l1_unit = ["packages/claude/tests/claude_test.rs"]
+l2_ui = "na"
+l3_e2e = [".github/workflows/provider-auth-canary.yml"]
+
+[[feature]]
+id = "pkg.codemode"
+title = "Code-mode tool search and execution"
+surface = "plugin"
+category = "package"
+tier = "opt_in_keep"
+status = "implemented"
+priority = 2
+paths = ["packages/codemode", "packages/codemode/plugin.toml"]
+owner_ref = "packages/codemode"
+[feature.test_layers]
+l1_unit = ["packages/codemode/tests/codemode_test.rs", "packages/codemode/tests/rpc_contract_test.rs"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "pkg.codex"
+title = "Codex agent runtime adapter"
+surface = "plugin"
+category = "package"
+tier = "opt_in_keep"
+status = "implemented"
+priority = 2
+paths = ["packages/codex", "packages/codex/plugin.toml"]
+owner_ref = "packages/codex"
+[feature.test_layers]
+l1_unit = ["packages/codex/tests/codex_test.rs"]
+l2_ui = "na"
+l3_e2e = [".github/workflows/provider-auth-canary.yml"]
+
+[[feature]]
+id = "pkg.compaction"
+title = "Context compaction protocol"
+surface = "plugin"
+category = "package"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["packages/compaction", "packages/compaction/plugin.toml"]
+owner_ref = "packages/compaction"
+[feature.test_layers]
+l1_unit = ["packages/compaction/tests/background_compaction_test.rs", "packages/compaction/tests/compaction_parity_test.rs", "packages/compaction/tests/compaction_plugin_test.rs"]
+l2_ui = "na"
+l3_e2e = ["eval/tests/eval_test.rs"]
+
+[[feature]]
+id = "pkg.computer"
+title = "Computer-use browser and desktop package"
+surface = "plugin"
+category = "package"
+tier = "candidate_cruft"
+status = "implemented"
+priority = 3
+paths = ["packages/computer", "packages/computer/plugin.toml"]
+owner_ref = "packages/computer"
+notes = "Opt-in external-only package still compiled into default imp feature set; candidate to un-default."
+[feature.test_layers]
+l1_unit = ["packages/computer/tests/computer_test.rs", "packages/computer/tests/browser_cdp_test.rs", "packages/computer/tests/desktop_test.rs"]
+l2_ui = ["packages/computer/ui/tests/watch_cdp.test.ts"]
+l3_e2e = "na"
+
+[[feature]]
+id = "pkg.cos"
+title = "Chief-of-Staff opt-in loops and cockpit"
+surface = "plugin"
+category = "package"
+tier = "opt_in_keep"
+status = "implemented"
+priority = 2
+paths = ["packages/cos", "packages/cos/package.toml"]
+owner_ref = "packages/cos"
+notes = "Strictly opt-in (default_enabled = false)."
+[feature.test_layers]
+l1_unit = ["packages/cos/tests/cockpit_and_reactions_test.rs", "packages/cos/tests/loop_engine_test.rs"]
+l2_ui = ["packages/cos/ui/tests/cos_cdp.test.ts"]
+l3_e2e = ["imp/tests/cos_loop_e2e_test.rs"]
+
+[[feature]]
+id = "pkg.cron"
+title = "Scheduled cron triggers and tools"
+surface = "plugin"
+category = "package"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["packages/cron", "packages/cron/plugin.toml"]
+owner_ref = "packages/cron"
+[feature.test_layers]
+l1_unit = ["packages/cron/tests/cron_test.rs", "packages/cron/tests/trigger_test.rs", "packages/cron/tests/rpc_contract_test.rs"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "pkg.diff"
+title = "Diff mode state, tools, and review UI"
+surface = "plugin"
+category = "package"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["packages/diff", "packages/diff/plugin.toml"]
+owner_ref = "packages/diff"
+[feature.test_layers]
+l1_unit = ["packages/diff/tests/diff_test.rs", "packages/diff/tests/command_handlers_test.rs", "packages/diff/tests/policy_test.rs"]
+l2_ui = ["packages/diff/ui/tests/diff_cdp.test.ts"]
+l3_e2e = "na"
+
+[[feature]]
+id = "pkg.feedback"
+title = "Standalone feedback tools and protocol"
+surface = "plugin"
+category = "package"
+tier = "candidate_cruft"
+status = "implemented"
+priority = 3
+paths = ["packages/feedback", "packages/feedback/plugin.toml"]
+owner_ref = "packages/feedback"
+notes = "Overlaps workbench feedback capture and flywheel intake; candidate for consolidation review."
+[feature.test_layers]
+l1_unit = ["packages/feedback/tests/feedback_test.rs", "packages/feedback/tests/rpc_contract_test.rs"]
+l2_ui = "na"
+l3_e2e = ["imp/tests/feedback_e2e_test.rs"]
+
+[[feature]]
+id = "pkg.flywheel"
+title = "Flywheel intake, triage, health, and trains"
+surface = "plugin"
+category = "package"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["packages/flywheel", "packages/flywheel/plugin.toml"]
+owner_ref = "packages/flywheel"
+[feature.test_layers]
+l1_unit = ["packages/flywheel/tests/flywheel_test.rs", "packages/flywheel/tests/health_test.rs", "packages/flywheel/tests/command_handlers_test.rs", "packages/flywheel/tests/ecosystem_audit_test.rs", "packages/flywheel/tests/feature_map_test.rs"]
+l2_ui = ["packages/flywheel/ui/tests/flywheel_cdp.test.ts"]
+l3_e2e = "na"
+
+[[feature]]
+id = "pkg.fs"
+title = "Filesystem and attachment tools"
+surface = "plugin"
+category = "package"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["packages/fs", "packages/fs/plugin.toml"]
+owner_ref = "packages/fs"
+[feature.test_layers]
+l1_unit = ["packages/fs/tests/fs_test.rs", "packages/fs/tests/fs_plugin_test.rs", "packages/fs/tests/attachments_test.rs", "packages/fs/tests/guard_tests.rs"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "pkg.gemini"
+title = "Gemini model provider adapter"
+surface = "plugin"
+category = "package"
+tier = "opt_in_keep"
+status = "implemented"
+priority = 2
+paths = ["packages/gemini", "packages/gemini/plugin.toml"]
+owner_ref = "packages/gemini"
+[feature.test_layers]
+l1_unit = ["packages/gemini/tests/gemini_test.rs", "packages/gemini/tests/rpc_contract_test.rs"]
+l2_ui = "na"
+l3_e2e = [".github/workflows/provider-auth-canary.yml"]
+
+[[feature]]
+id = "pkg.git"
+title = "Git out-of-process diff provider"
+surface = "plugin"
+category = "package"
+tier = "opt_in_keep"
+status = "implemented"
+priority = 2
+paths = ["packages/git", "packages/git/plugin.toml"]
+owner_ref = "packages/git"
+[feature.test_layers]
+l1_unit = ["packages/git/tests/git_test.rs", "packages/git/tests/rpc_contract_test.rs"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "pkg.github"
+title = "GitHub issues, PRs, and scope-policy source"
+surface = "plugin"
+category = "package"
+tier = "opt_in_keep"
+status = "implemented"
+priority = 2
+paths = ["packages/github", "packages/github/plugin.toml"]
+owner_ref = "packages/github"
+[feature.test_layers]
+l1_unit = ["packages/github/tests/github_test.rs", "packages/github/tests/rpc_contract_test.rs", "packages/github/tests/scope_policy_test.rs"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "pkg.imp"
+title = "Self-control tools and skill package"
+surface = "plugin"
+category = "package"
+tier = "opt_in_keep"
+status = "implemented"
+priority = 2
+paths = ["packages/imp", "packages/imp/package.toml"]
+owner_ref = "packages/imp"
+[feature.test_layers]
+l1_unit = ["packages/imp/verifiers/verify.sh", "imp/tests/self_update_e2e_test.rs"]
+l2_ui = "na"
+l3_e2e = ["imp/tests/self_update_e2e_test.rs"]
+
+[[feature]]
+id = "pkg.insights"
+title = "Friction and skill-telemetry insights bridge"
+surface = "plugin"
+category = "package"
+tier = "opt_in_keep"
+status = "implemented"
+priority = 2
+paths = ["packages/insights", "packages/insights/package.toml"]
+owner_ref = "packages/insights"
+[feature.test_layers]
+l1_unit = ["packages/insights/tests/insights_test.rs", "packages/insights/tests/friction_test.rs", "packages/insights/tests/skill_telemetry_test.rs"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "pkg.knowledge"
+title = "Durable knowledge and memory hydration"
+surface = "plugin"
+category = "package"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["packages/knowledge", "packages/knowledge/plugin.toml"]
+owner_ref = "packages/knowledge"
+[feature.test_layers]
+l1_unit = ["packages/knowledge/tests/knowledge_test.rs", "packages/knowledge/tests/memory_hydration_test.rs", "packages/knowledge/tests/dreaming_test.rs"]
+l2_ui = "na"
+l3_e2e = ["imp/tests/knowledge_e2e_test.rs"]
+
+[[feature]]
+id = "pkg.mcp"
+title = "Model Context Protocol client bridge"
+surface = "plugin"
+category = "package"
+tier = "opt_in_keep"
+status = "implemented"
+priority = 2
+paths = ["packages/mcp", "packages/mcp/plugin.toml"]
+owner_ref = "packages/mcp"
+[feature.test_layers]
+l1_unit = ["packages/mcp/tests/mcp_test.rs", "packages/mcp/tests/reconnect_test.rs", "packages/mcp/tests/rpc_contract_test.rs"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "pkg.media"
+title = "Standalone media-feed bridge package"
+surface = "plugin"
+category = "package"
+tier = "candidate_cruft"
+status = "implemented"
+priority = 3
+paths = ["packages/media", "packages/media/package.toml"]
+owner_ref = "packages/media"
+notes = "Unbundled opt-in binary; peer-release sweeps are also handled by flywheel ecosystem_audit."
+[feature.test_layers]
+l1_unit = ["packages/media/tests/media_test.rs"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "pkg.models"
+title = "Model catalog, quota tracking, and guardrails"
+surface = "plugin"
+category = "package"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["packages/models", "packages/models/plugin.toml"]
+owner_ref = "packages/models"
+[feature.test_layers]
+l1_unit = ["packages/models/tests/models_test.rs", "packages/models/tests/quota_test.rs", "packages/models/tests/quota_scope_test.rs"]
+l2_ui = ["packages/models/ui/tests/models_ui_cdp.test.ts"]
+l3_e2e = "na"
+
+[[feature]]
+id = "pkg.net"
+title = "Network transport, watchdog, and Tailscale whois"
+surface = "plugin"
+category = "package"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["packages/net", "packages/net/plugin.toml"]
+owner_ref = "packages/net"
+[feature.test_layers]
+l1_unit = ["packages/net/tests/net_test.rs", "packages/net/tests/tailscale_whois_test.rs", "packages/net/tests/watchdog_test.rs"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "pkg.postgres_store"
+title = "PostgreSQL Store backend and backup"
+surface = "plugin"
+category = "package"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["packages/postgres_store", "packages/postgres_store/plugin.toml"]
+owner_ref = "packages/postgres_store"
+[feature.test_layers]
+l1_unit = ["packages/postgres_store/tests/backend_parity_test.rs", "packages/postgres_store/tests/backup_test.rs", "packages/postgres_store/tests/conformance_test.rs"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "pkg.services"
+title = "RBAC, inbox, policy, elevations, and contracts"
+surface = "plugin"
+category = "package"
+tier = "core_keep"
+status = "implemented"
+priority = 0
+paths = ["packages/services", "packages/services/plugin.toml"]
+owner_ref = "packages/services"
+[feature.test_layers]
+l1_unit = ["packages/services/tests/arch_ratchet_test.rs", "packages/services/tests/inbox_policy_test.rs", "packages/services/tests/settings_patch_test.rs"]
+l2_ui = "na"
+l3_e2e = ["imp/tests/services_test.rs"]
+
+[[feature]]
+id = "pkg.shell"
+title = "Shell execution, guards, and loop breaker"
+surface = "plugin"
+category = "package"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["packages/shell", "packages/shell/plugin.toml"]
+owner_ref = "packages/shell"
+[feature.test_layers]
+l1_unit = ["packages/shell/tests/guard_tests.rs", "packages/shell/tests/net_grants_test.rs", "packages/shell/tests/process_extra_test.rs"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "pkg.skills"
+title = "Skill discovery, scoping, and guards"
+surface = "plugin"
+category = "package"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["packages/skills", "packages/skills/plugin.toml"]
+owner_ref = "packages/skills"
+[feature.test_layers]
+l1_unit = ["packages/skills/tests/role_scoping_test.rs", "packages/skills/tests/skills_isolation_test.rs", "packages/skills/tests/command_handlers_test.rs"]
+l2_ui = "na"
+l3_e2e = ["imp/tests/store_skills_test.rs"]
+
+[[feature]]
+id = "pkg.speech2text"
+title = "Voice dictation UI block and plugin"
+surface = "plugin"
+category = "package"
+tier = "opt_in_keep"
+status = "implemented"
+priority = 2
+paths = ["packages/speech2text", "packages/speech2text/plugin.toml"]
+owner_ref = "packages/speech2text"
+[feature.test_layers]
+l1_unit = ["packages/speech2text/tests/speech2text_test.rs", "packages/speech2text/ui/tests/dictation.test.ts"]
+l2_ui = ["packages/speech2text/ui/tests/speech2text_cdp.test.ts"]
+l3_e2e = "na"
+
+[[feature]]
+id = "pkg.store"
+title = "Canonical SQLite Store engine and tools"
+surface = "plugin"
+category = "package"
+tier = "core_keep"
+status = "implemented"
+priority = 0
+paths = ["packages/store", "packages/store/plugin.toml"]
+owner_ref = "packages/store"
+[feature.test_layers]
+l1_unit = ["packages/store/tests/conformance_test.rs", "packages/store/tests/backend_parity_test.rs", "packages/store/tests/scoped_state_test.rs"]
+l2_ui = "na"
+l3_e2e = ["imp/tests/store_seed_e2e_test.rs", "imp/tests/triad_e2e_test.rs"]
+
+[[feature]]
+id = "pkg.store_http"
+title = "Direct-Store HTTP/SSE, auth, and push server"
+surface = "plugin"
+category = "package"
+tier = "core_keep"
+status = "implemented"
+priority = 0
+paths = ["packages/store_http", "packages/store_http/plugin.toml"]
+owner_ref = "packages/store_http"
+[feature.test_layers]
+l1_unit = ["packages/store_http/tests/auth_test.rs", "packages/store_http/tests/device_auth_test.rs", "packages/store_http/tests/scoped_state_http_test.rs"]
+l2_ui = "na"
+l3_e2e = ["imp/tests/triad_e2e_test.rs"]
+
+[[feature]]
+id = "pkg.swarm"
+title = "Channels, threads, waiting, roster, and chat UI"
+surface = "plugin"
+category = "package"
+tier = "core_keep"
+status = "implemented"
+priority = 0
+paths = ["packages/swarm", "packages/swarm/plugin.toml"]
+owner_ref = "packages/swarm"
+[feature.test_layers]
+l1_unit = ["packages/swarm/tests/lifecycle_test.rs", "packages/swarm/tests/waiting_test.rs", "packages/swarm/tests/channel_policy_test.rs"]
+l2_ui = ["packages/swarm/ui/tests/swarm_ui_cdp.test.ts"]
+l3_e2e = ["imp/tests/triad_e2e_test.rs"]
+
+[[feature]]
+id = "pkg.tape"
+title = "Trajectory recording, trace, and replay"
+surface = "plugin"
+category = "package"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["packages/tape", "packages/tape/plugin.toml"]
+owner_ref = "packages/tape"
+[feature.test_layers]
+l1_unit = ["packages/tape/tests/context_deltas_test.rs", "packages/tape/tests/oop_tape_test.rs"]
+l2_ui = "na"
+l3_e2e = ["imp/tests/headless_replay_test.rs"]
+
+[[feature]]
+id = "pkg.tasks"
+title = "Task lifecycle, graph edges, and pipeline UI"
+surface = "plugin"
+category = "package"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["packages/tasks", "packages/tasks/plugin.toml"]
+owner_ref = "packages/tasks"
+[feature.test_layers]
+l1_unit = ["packages/tasks/tests/tasks_test.rs", "packages/tasks/tests/command_handlers_test.rs", "packages/tasks/tests/oop_parity_test.rs"]
+l2_ui = ["packages/tasks/ui/tests/tasks_pipeline_cdp.test.ts"]
+l3_e2e = "na"
+
+[[feature]]
+id = "pkg.telemetry"
+title = "Event ingestion, attribution, and rollups"
+surface = "plugin"
+category = "package"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["packages/telemetry", "packages/telemetry/plugin.toml"]
+owner_ref = "packages/telemetry"
+[feature.test_layers]
+l1_unit = ["packages/telemetry/tests/events_ingest_test.rs", "packages/telemetry/tests/rollups_test.rs", "packages/telemetry/tests/multi_user_attribution_test.rs"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "pkg.turn"
+title = "Durable turn loop and retry protocol"
+surface = "plugin"
+category = "package"
+tier = "core_keep"
+status = "implemented"
+priority = 0
+paths = ["packages/turn", "packages/turn/plugin.toml"]
+owner_ref = "packages/turn"
+[feature.test_layers]
+l1_unit = ["packages/turn/tests/durable_turn_journal_test.rs", "packages/turn/tests/emit_turn_test.rs", "packages/turn/tests/mid_turn_preview_test.rs"]
+l2_ui = "na"
+l3_e2e = ["imp/tests/headless_test.rs", "imp/tests/triad_e2e_test.rs"]
+
+[[feature]]
+id = "pkg.views"
+title = "Declarative views catalog, host, and overlays"
+surface = "plugin"
+category = "package"
+tier = "candidate_cruft"
+status = "implemented"
+priority = 2
+paths = ["packages/views", "packages/views/plugin.toml"]
+owner_ref = "packages/views"
+notes = "Keep runtime; 32-tool CRUD surface is a candidate for consolidation or gating."
+[feature.test_layers]
+l1_unit = ["packages/views/tests/views_test.rs", "packages/views/tests/policy_test.rs", "packages/views/tests/views_cleanup_test.rs"]
+l2_ui = ["packages/views/ui/tests/views_cdp.test.ts"]
+l3_e2e = "na"
+
+[[feature]]
+id = "pkg.workbench"
+title = "Workbench UI shell, settings, and overlays"
+surface = "plugin"
+category = "package"
+tier = "core_keep"
+status = "implemented"
+priority = 0
+paths = ["packages/workbench", "packages/workbench/plugin.toml"]
+owner_ref = "packages/workbench"
+[feature.test_layers]
+l1_unit = ["packages/workbench/tests/workbench_test.rs", "packages/workbench/ui/tests/workbench.test.ts"]
+l2_ui = ["packages/workbench/ui/tests/workbench_cdp.test.ts"]
+l3_e2e = ["imp/tests/triad_e2e_test.rs"]
+
+[[feature]]
+id = "pkg.workspace"
+title = "Git worktree and temp-dir workspace tools"
+surface = "plugin"
+category = "package"
+tier = "opt_in_keep"
+status = "implemented"
+priority = 2
+paths = ["packages/workspace", "packages/workspace/plugin.toml"]
+owner_ref = "packages/workspace"
+notes = "Single test file; lacks a dedicated rpc_contract_test.rs."
+[feature.test_layers]
+l1_unit = ["packages/workspace/tests/workspace_test.rs"]
+l2_ui = "na"
+l3_e2e = "na"
+
+# --- Declared UI pages (13) ---
+
+[[feature]]
+id = "ui.page.chat"
+title = "Chat feed and thread split view"
+surface = "web"
+category = "ui_page"
+tier = "core_keep"
+status = "implemented"
+priority = 0
+paths = ["packages/swarm/ui", "packages/swarm/plugin.toml"]
+owner_ref = "packages/swarm"
+route = "/?view=chat"
+notes = "Chrome CDP exists; automated real WebKit visual sweep not yet scheduled."
+[feature.test_layers]
+l1_unit = ["packages/swarm/tests/lifecycle_test.rs", "packages/swarm/tests/reactions_test.rs"]
+l2_ui = ["packages/swarm/ui/tests/swarm_ui_cdp.test.ts", "packages/swarm/ui/tests/feed_reply_thread_cdp.test.ts"]
+l3_e2e = ["imp/tests/triad_e2e_test.rs"]
+
+[[feature]]
+id = "ui.page.brief"
+title = "Brief split view (opt-in extra sources)"
+surface = "web"
+category = "ui_page"
+tier = "opt_in_keep"
+status = "implemented"
+priority = 1
+paths = ["packages/swarm/ui/brief.ts", "packages/swarm/plugin.toml"]
+owner_ref = "packages/swarm"
+route = "/?view=brief"
+notes = "Defaults strictly to user-from-chat tasks; extra sources opt in via plugins/config."
+[feature.test_layers]
+l1_unit = ["packages/swarm/tests/waiting_test.rs", "packages/swarm/ui/tests/brief.test.ts", "packages/swarm/ui/tests/waiting.test.ts"]
+l2_ui = ["packages/swarm/ui/tests/brief_cdp.test.ts"]
+l3_e2e = "na"
+
+[[feature]]
+id = "ui.page.tasks"
+title = "Tasks pipeline and stage table view"
+surface = "web"
+category = "ui_page"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["packages/tasks/ui", "packages/tasks/plugin.toml"]
+owner_ref = "packages/tasks"
+route = "/?view=tasks"
+notes = "Pure pipeline + stage table; lacks craft_tier_a and light-theme check on tasks_create_cdp."
+[feature.test_layers]
+l1_unit = ["packages/tasks/tests/tasks_test.rs", "packages/tasks/ui/tests/tasks_direct_store.test.ts"]
+l2_ui = ["packages/tasks/ui/tests/tasks_pipeline_cdp.test.ts", "packages/tasks/ui/tests/tasks_views_cdp.test.ts", "packages/tasks/ui/tests/tasks_create_cdp.test.ts"]
+l3_e2e = "na"
+
+[[feature]]
+id = "ui.page.agents"
+title = "Agents roster, role pools, and detail view"
+surface = "web"
+category = "ui_page"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["packages/swarm/ui", "packages/swarm/plugin.toml"]
+owner_ref = "packages/swarm"
+route = "/?view=agents"
+[feature.test_layers]
+l1_unit = ["packages/swarm/tests/agent_types_test.rs", "packages/swarm/tests/role_pool_test.rs", "packages/swarm/tests/supervisor_test.rs"]
+l2_ui = ["packages/workbench/ui/tests/agent_detail_split_cdp.test.ts", "packages/swarm/ui/tests/swarm_ui_cdp.test.ts"]
+l3_e2e = "na"
+
+[[feature]]
+id = "ui.page.quota"
+title = "Models quota and guardrails view"
+surface = "web"
+category = "ui_page"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["packages/models/ui", "packages/models/plugin.toml"]
+owner_ref = "packages/models"
+route = "/?view=quota"
+[feature.test_layers]
+l1_unit = ["packages/models/tests/models_test.rs", "packages/models/tests/quota_test.rs"]
+l2_ui = ["packages/models/ui/tests/models_ui_cdp.test.ts"]
+l3_e2e = "na"
+
+[[feature]]
+id = "ui.page.settings"
+title = "Settings, shortcuts, Spaces, and Versions"
+surface = "web"
+category = "ui_page"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["packages/workbench/ui/spaces_settings.ts", "packages/workbench/ui/versions.ts", "packages/workbench/plugin.toml"]
+owner_ref = "packages/workbench"
+route = "/?view=settings"
+[feature.test_layers]
+l1_unit = ["packages/services/tests/settings_patch_test.rs", "packages/services/tests/shortcuts_test.rs", "imp/tests/settings_schema_parity_test.rs"]
+l2_ui = ["packages/workbench/ui/tests/settings_visual_cdp.test.ts", "packages/workbench/ui/tests/spaces_settings_cdp.test.ts", "packages/workbench/ui/tests/versions_cdp.test.ts"]
+l3_e2e = "na"
+
+[[feature]]
+id = "ui.page.flywheel"
+title = "Standalone Flywheel dashboard and health view"
+surface = "web"
+category = "ui_page"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["packages/flywheel/ui", "packages/flywheel/ui/views/flywheel.view.json"]
+owner_ref = "packages/flywheel"
+route = "/?view=flywheel"
+notes = "Standalone view (nav = none); never embedded inside Tasks."
+[feature.test_layers]
+l1_unit = ["packages/flywheel/ui/tests/flywheel.test.ts", "packages/flywheel/ui/tests/flywheel_health.test.ts"]
+l2_ui = ["packages/flywheel/ui/tests/flywheel_cdp.test.ts"]
+l3_e2e = "na"
+
+[[feature]]
+id = "ui.page.diff"
+title = "Diff mode Files and Tour review view"
+surface = "web"
+category = "ui_page"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["packages/diff/ui", "packages/diff/plugin.toml"]
+owner_ref = "packages/diff"
+route = "/?view=diff"
+notes = "diff_cdp.test.ts lacks screenshot capture and craft_tier_a checks."
+[feature.test_layers]
+l1_unit = ["packages/diff/tests/diff_test.rs", "packages/diff/ui/tests/diff.test.ts"]
+l2_ui = ["packages/diff/ui/tests/diff_cdp.test.ts"]
+l3_e2e = "na"
+
+[[feature]]
+id = "ui.page.drafts"
+title = "Local-first saved omnibox drafts view"
+surface = "web"
+category = "ui_page"
+tier = "core_keep"
+status = "implemented"
+priority = 2
+paths = ["packages/workbench/ui/drafts.ts", "packages/workbench/plugin.toml"]
+owner_ref = "packages/workbench"
+route = "/?view=drafts"
+notes = "Omitted from layout_density_cdp.test.ts; lacks screenshot and light/dark checks."
+[feature.test_layers]
+l1_unit = ["packages/workbench/ui/tests/drafts.test.ts"]
+l2_ui = ["packages/workbench/ui/tests/drafts_cdp.test.ts"]
+l3_e2e = "na"
+
+[[feature]]
+id = "ui.page.runtimes"
+title = "Agent runtimes and credentials panel"
+surface = "web"
+category = "ui_page"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["packages/agents/ui/agents_panel.ts", "packages/agents/plugin.toml"]
+owner_ref = "packages/agents"
+route = "/?view=runtimes"
+notes = "Omitted from layout_density_cdp.test.ts; auth UI overlaps provider_onboarding.ts."
+[feature.test_layers]
+l1_unit = ["packages/agents/ui/tests/agents_ui.test.ts", "packages/agents/tests/agents_test.rs"]
+l2_ui = ["packages/agents/ui/tests/agents_cdp.test.ts"]
+l3_e2e = "na"
+
+[[feature]]
+id = "ui.page.cos"
+title = "Chief-of-Staff cockpit view"
+surface = "web"
+category = "ui_page"
+tier = "opt_in_keep"
+status = "implemented"
+priority = 2
+paths = ["packages/cos/ui/cos_cockpit.ts", "packages/cos/ui/cos.view.json"]
+owner_ref = "packages/cos"
+route = "/?view=cos"
+notes = "Opt-in; omitted from layout_density_cdp.test.ts."
+[feature.test_layers]
+l1_unit = ["packages/cos/ui/tests/cos_ui.test.ts", "packages/cos/tests/cockpit_and_reactions_test.rs"]
+l2_ui = ["packages/cos/ui/tests/cos_cdp.test.ts"]
+l3_e2e = ["imp/tests/cos_loop_e2e_test.rs"]
+
+[[feature]]
+id = "ui.page.views"
+title = "Declarative views catalog and host"
+surface = "web"
+category = "ui_page"
+tier = "opt_in_keep"
+status = "implemented"
+priority = 2
+paths = ["packages/views/ui", "packages/views/plugin.toml"]
+owner_ref = "packages/views"
+route = "/?view=views"
+[feature.test_layers]
+l1_unit = ["packages/views/ui/tests/views.test.ts", "packages/views/tests/views_test.rs"]
+l2_ui = ["packages/views/ui/tests/views_cdp.test.ts"]
+l3_e2e = "na"
+
+[[feature]]
+id = "ui.page.computer"
+title = "Computer-use live watch and takeover view"
+surface = "web"
+category = "ui_page"
+tier = "opt_in_keep"
+status = "implemented"
+priority = 3
+paths = ["packages/computer/ui/watch_app.ts", "packages/computer/plugin.toml"]
+owner_ref = "packages/computer"
+route = "/?view=computer"
+notes = "Omitted from layout_density_cdp.test.ts; watch_cdp.test.ts lacks screenshot and light/dark checks."
+[feature.test_layers]
+l1_unit = ["packages/computer/tests/computer_test.rs"]
+l2_ui = ["packages/computer/ui/tests/watch_cdp.test.ts"]
+l3_e2e = "na"
+
+# --- UI shell, overlays, routes, SDK, and tracked UI debt (13) ---
+
+[[feature]]
+id = "ui.surface.shell"
+title = "Workbench shell chrome, rail, and omnibox"
+surface = "web"
+category = "ui_surface"
+tier = "core_keep"
+status = "implemented"
+priority = 0
+paths = ["packages/workbench/ui/shell.ts", "packages/workbench/ui/topbar.ts", "packages/workbench/ui/bottombar.ts", "packages/workbench/ui/omnibox.ts"]
+owner_ref = "packages/workbench"
+[feature.test_layers]
+l1_unit = ["packages/workbench/ui/tests/workbench.test.ts", "packages/workbench/ui/tests/nav_layout.test.ts"]
+l2_ui = ["packages/workbench/ui/tests/workbench_cdp.test.ts", "packages/workbench/ui/tests/nav_rail_cdp.test.ts", "packages/workbench/ui/tests/omnibox_keyboard_cdp.test.ts"]
+l3_e2e = "na"
+
+[[feature]]
+id = "ui.surface.feedback_modal"
+title = "Feedback capture modal and annotator"
+surface = "web"
+category = "ui_surface"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["packages/workbench/ui/feedback.ts"]
+owner_ref = "packages/workbench"
+[feature.test_layers]
+l1_unit = ["packages/workbench/ui/tests/feedback_capture.test.ts"]
+l2_ui = ["packages/workbench/ui/tests/feedback_annotator_cdp.test.ts", "packages/workbench/ui/tests/feedback_overlay_cdp.test.ts"]
+l3_e2e = ["imp/tests/feedback_e2e_test.rs"]
+
+[[feature]]
+id = "ui.surface.topbar_pills"
+title = "Topbar status pills (pet, quota, mic)"
+surface = "web"
+category = "ui_surface"
+tier = "core_keep"
+status = "implemented"
+priority = 2
+paths = ["packages/swarm/ui/agents_pet.ts", "packages/models/ui/quota_pill.ts", "packages/speech2text/ui/dictation.ts"]
+owner_ref = "packages/workbench"
+[feature.test_layers]
+l1_unit = ["packages/speech2text/ui/tests/dictation.test.ts", "packages/speech2text/ui/tests/surface.test.ts"]
+l2_ui = ["packages/speech2text/ui/tests/speech2text_cdp.test.ts", "packages/models/ui/tests/models_ui_cdp.test.ts"]
+l3_e2e = "na"
+
+[[feature]]
+id = "ui.surface.provider_onboarding"
+title = "Provider onboarding three-step sheet"
+surface = "web"
+category = "ui_surface"
+tier = "candidate_cruft"
+status = "implemented"
+priority = 2
+paths = ["packages/workbench/ui/provider_onboarding.ts"]
+owner_ref = "packages/workbench"
+notes = "Dual-track auth UI overlaps packages/agents/ui/agents_panel.ts."
+[feature.test_layers]
+l1_unit = ["packages/services/tests/plugin_setup_test.rs", "packages/workbench/ui/tests/provider_onboarding.test.ts"]
+l2_ui = ["packages/workbench/ui/tests/provider_onboarding_cdp.test.ts"]
+l3_e2e = "na"
+
+[[feature]]
+id = "ui.surface.cloud_launcher"
+title = "Cloud Setup drawer and Welcome/Demo entry"
+surface = "web"
+category = "ui_surface"
+tier = "opt_in_keep"
+status = "implemented"
+priority = 2
+paths = ["packages/workbench/ui/cloud_launcher.ts"]
+owner_ref = "packages/workbench"
+[feature.test_layers]
+l1_unit = ["deploy/cloud/cloud_templates_test.py"]
+l2_ui = ["packages/workbench/ui/tests/cloud_launcher_cdp.test.ts"]
+l3_e2e = [".github/workflows/cloud-canary.yml"]
+
+[[feature]]
+id = "ui.surface.hosts"
+title = "Approvals, aux-views, construct, and frame hosts"
+surface = "web"
+category = "ui_surface"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["packages/workbench/ui/approvals.ts", "packages/workbench/ui/aux_views.ts", "packages/workbench/ui/construct_host.ts", "packages/workbench/ui/frame_host.ts"]
+owner_ref = "packages/workbench"
+notes = "construct_host, aux_views, and frame_host CDP suites lack screenshot and light/dark checks."
+[feature.test_layers]
+l1_unit = ["ui/tests/view_spec_and_frame_test.rs", "packages/workbench/ui/tests/approvals.test.ts", "packages/workbench/ui/tests/aux_views.test.ts"]
+l2_ui = ["packages/workbench/ui/tests/approvals_cdp.test.ts", "packages/workbench/ui/tests/aux_views_cdp.test.ts", "packages/workbench/ui/tests/construct_host_cdp.test.ts", "packages/workbench/ui/tests/frame_host_cdp.test.ts"]
+l3_e2e = "na"
+
+[[feature]]
+id = "ui.debt.ts_reexport_shims"
+title = "Legacy 1-2 line TS re-export shims"
+surface = "web"
+category = "ui_surface"
+tier = "deprecated"
+status = "deprecated"
+priority = 3
+paths = ["packages/diff/ui/diff_media_render.ts", "packages/flywheel/ui/flywheel_glance_render.ts", "packages/flywheel/ui/flywheel_health_render.ts", "packages/models/ui/quota_constraints.ts", "packages/models/ui/quota_endpoints.ts", "packages/models/ui/quota_query.ts", "packages/models/ui/quota_schema.ts", "packages/models/ui/quota_slots.ts", "packages/tasks/ui/tasks_board.ts", "packages/tasks/ui/tasks_detail.ts", "packages/tasks/ui/tasks_offline.ts"]
+owner_ref = "ui"
+notes = "Pure re-export wrappers left after module consolidation; awaiting removal sign-off."
+[feature.test_layers]
+l1_unit = "na"
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "ui.debt.plugin_build_sh"
+title = "Uncalled standalone plugin build.sh scripts"
+surface = "sdk"
+category = "tool"
+tier = "deprecated"
+status = "deprecated"
+priority = 3
+paths = ["packages/models/ui/build.sh", "packages/swarm/ui/build.sh"]
+owner_ref = "ui"
+notes = "Superseded by ui/scripts/build_frontend.sh; awaiting removal sign-off."
+[feature.test_layers]
+l1_unit = "na"
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "ui.debt.retired_v1_api"
+title = "Retired-v1 /api/* TS dual-mode fallbacks"
+surface = "web"
+category = "ui_surface"
+tier = "candidate_cruft"
+status = "partial"
+priority = 2
+paths = ["verifiers/doctor.sh", "ui/core"]
+owner_ref = "ui"
+notes = "Frozen under _MAX_RETIRED_V1_API_LITERALS monotonic cap awaiting Direct-Store cleanup; not a standalone visual surface."
+[feature.test_layers]
+l1_unit = ["ui/tests/invariants.test.ts", "verifiers/doctor_gates_test.py"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "ui.route.pair"
+title = "Standalone /pair browser and PWA pairing page"
+surface = "web"
+category = "ui_route"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["ui/src/static_host.rs"]
+owner_ref = "ui"
+route = "/pair"
+notes = "remote_access_cdp.test.ts exercises a synthetic mock rather than real STATIC_PAIR_HTML."
+[feature.test_layers]
+l1_unit = ["ui/tests/static_host_test.rs", "ui/tests/device_auth_test.rs", "imp/tests/cli_pair_test.rs"]
+l2_ui = "missing"
+l3_e2e = "na"
+
+[[feature]]
+id = "ui.route.guardrails_redirect"
+title = "Legacy /guardrails 303 redirect and plugin manifest route"
+surface = "web"
+category = "ui_route"
+tier = "candidate_cruft"
+status = "implemented"
+priority = 3
+paths = ["ui/src/static_host.rs"]
+owner_ref = "ui"
+route = "/guardrails"
+notes = "HTTP 303 redirect to /?view=guardrails plus active /api/mvp/plugins JSON manifest; no standalone UI."
+[feature.test_layers]
+l1_unit = ["ui/tests/static_host_test.rs"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "ui.sdk.core"
+title = "UI SDK, custom elements, themes, and static host"
+surface = "sdk"
+category = "package"
+tier = "core_keep"
+status = "implemented"
+priority = 0
+paths = ["ui/theme", "ui/core", "ui/components", "ui/shell", "ui/src"]
+owner_ref = "ui"
+[feature.test_layers]
+l1_unit = ["ui/tests/static_host_test.rs", "ui/tests/shell_http2_cache_test.rs", "ui/tests/invariants.test.ts", "ui/tests/scroll_contract.test.ts", "ui/theme/tests/theme.test.ts", "ui/shell/store_http_client.test.ts"]
+l2_ui = ["ui/tests/m4a_shell_cdp.test.ts", "ui/tests/invariants_cdp.test.ts", "ui/theme/tests/theme_chrome.test.ts"]
+l3_e2e = ["imp/tests/triad_e2e_test.rs"]
+
+[[feature]]
+id = "ui.sdk.gallery"
+title = "Dev-only component gallery fixtures"
+surface = "sdk"
+category = "tool"
+tier = "core_keep"
+status = "implemented"
+priority = 2
+paths = ["ui/gallery"]
+owner_ref = "ui"
+[feature.test_layers]
+l1_unit = ["ui/tests/m3a_forms.test.ts"]
+l2_ui = ["ui/tests/m3a_forms_cdp.test.ts", "ui/tests/m3b_overlays_cdp.test.ts"]
+l3_e2e = "na"
+
+# --- Mobile Zone A, Zone B, and native surfaces (10) ---
+
+[[feature]]
+id = "mobile.zone_a.loading_locked"
+title = "Mobile Zone A loading and biometric lock views"
+surface = "mobile"
+category = "mobile_view"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["mobile/src/app.ts", "mobile/src/controller.ts"]
+owner_ref = "mobile"
+notes = "Chrome CDP exists; lacks automated real WebKit run and --full-ui wiring."
+[feature.test_layers]
+l1_unit = ["mobile/tests/zone_a.test.ts"]
+l2_ui = ["mobile/tests/zone_a_viewport_cdp.test.ts"]
+l3_e2e = "na"
+
+[[feature]]
+id = "mobile.zone_a.onboarding"
+title = "Mobile Zone A Welcome and Connect onboarding"
+surface = "mobile"
+category = "mobile_view"
+tier = "core_keep"
+status = "implemented"
+priority = 0
+paths = ["mobile/src/app.ts", "mobile/src/discovery.ts", "mobile/src/pairing.ts"]
+owner_ref = "mobile"
+notes = "zone_a_viewport_cdp.test.ts is not yet wired into ios.yml or --full-ui; real WebKit check pending."
+[feature.test_layers]
+l1_unit = ["mobile/tests/zone_a.test.ts", "mobile/tests/multi_user_m61.test.ts", "mobile/tests/theme_parity_test.sh"]
+l2_ui = ["mobile/tests/zone_a_viewport_cdp.test.ts"]
+l3_e2e = "na"
+
+[[feature]]
+id = "mobile.zone_a.confirm_origin"
+title = "Mobile Zone A TOFU origin confirmation"
+surface = "mobile"
+category = "mobile_view"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["mobile/src/app.ts", "mobile/src/controller.ts"]
+owner_ref = "mobile"
+[feature.test_layers]
+l1_unit = ["mobile/tests/zone_a.test.ts"]
+l2_ui = ["mobile/tests/zone_a_viewport_cdp.test.ts"]
+l3_e2e = "na"
+
+[[feature]]
+id = "mobile.zone_a.switcher"
+title = "Mobile Zone A multi-instance server switcher"
+surface = "mobile"
+category = "mobile_view"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["mobile/src/app.ts", "mobile/src/registry.ts"]
+owner_ref = "mobile"
+[feature.test_layers]
+l1_unit = ["mobile/tests/zone_a.test.ts", "mobile/tests/multi_user_m61.test.ts"]
+l2_ui = ["mobile/tests/zone_a_viewport_cdp.test.ts"]
+l3_e2e = "na"
+
+[[feature]]
+id = "mobile.zone_a.status"
+title = "Mobile Zone A offline and error status card"
+surface = "mobile"
+category = "mobile_view"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["mobile/src/app.ts", "mobile/src/controller.ts"]
+owner_ref = "mobile"
+[feature.test_layers]
+l1_unit = ["mobile/tests/zone_a.test.ts"]
+l2_ui = ["mobile/tests/zone_a_viewport_cdp.test.ts"]
+l3_e2e = "na"
+
+[[feature]]
+id = "mobile.zone_a.settings"
+title = "Mobile Zone A settings, OTA controls, and dialogs"
+surface = "mobile"
+category = "mobile_view"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["mobile/src/app.ts", "mobile/src/ui_bundle.ts"]
+owner_ref = "mobile"
+notes = "Includes Rename server alias and Report content or issue dialogs."
+[feature.test_layers]
+l1_unit = ["mobile/tests/zone_a.test.ts", "mobile/tests/ota_bundle_publish_test.sh"]
+l2_ui = ["mobile/tests/zone_a_viewport_cdp.test.ts"]
+l3_e2e = "na"
+
+[[feature]]
+id = "mobile.zone_b.ios_host"
+title = "iOS WKWebView host and native controllers"
+surface = "mobile"
+category = "mobile_native"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["mobile/ios/App", "mobile/ios/Sources/ImpromptuIOSCore", "packages/workbench/ui/ios_shell_warm.ts"]
+owner_ref = "mobile"
+notes = "Zero native iOS XCUITest Simulator UI smoke tests for QR, SSO, and WKWebView host."
+[feature.test_layers]
+l1_unit = ["mobile/ios/Tests/ImpromptuIOSCoreTests/ImpromptuIOSCoreTests.swift", "mobile/ios/Tests/ImpromptuIOSCoreTests/BackgroundEngineTests.swift", "mobile/ios/Tests/ImpromptuIOSCoreTests/DirectStoreTransportTests.swift"]
+l2_ui = "missing"
+l3_e2e = "na"
+
+[[feature]]
+id = "mobile.ios.extensions"
+title = "iOS LiveActivity and NotificationService extensions"
+surface = "mobile"
+category = "mobile_native"
+tier = "core_keep"
+status = "implemented"
+priority = 2
+paths = ["mobile/ios/LiveActivity/ImpromptuLiveActivityViews.swift", "mobile/ios/NotificationService/NotificationService.swift"]
+owner_ref = "mobile"
+notes = "No Simulator UI smoke test for LiveActivity views or push extension."
+[feature.test_layers]
+l1_unit = ["mobile/ios/Tests/ImpromptuIOSCoreTests/LiveActivityTests.swift"]
+l2_ui = "missing"
+l3_e2e = "na"
+
+[[feature]]
+id = "mobile.demo.embedded"
+title = "Embedded Rust demo server and FFI"
+surface = "mobile"
+category = "mobile_native"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["mobile/rust", "mobile/ios/App/EmbeddedDemoServer.swift"]
+owner_ref = "mobile"
+[feature.test_layers]
+l1_unit = ["mobile/rust/tests/mobile_demo_test.rs", "mobile/rust/tests/mobile_fallback_test.rs"]
+l2_ui = ["mobile/tests/zone_a_viewport_cdp.test.ts"]
+l3_e2e = "na"
+
+[[feature]]
+id = "mobile.android.stub"
+title = "Android native app build stub"
+surface = "mobile"
+category = "mobile_native"
+tier = "candidate_cruft"
+status = "planned"
+priority = 3
+paths = ["mobile/scripts/build_android.sh"]
+owner_ref = "mobile"
+notes = "No mobile/android/ project exists yet; build script skips Gradle when gradlew is absent."
+[feature.test_layers]
+l1_unit = "missing"
+l2_ui = "missing"
+l3_e2e = "na"
+
+# --- imp CLI top-level commands (22) ---
+
+[[feature]]
+id = "cli.run"
+title = "imp run command"
+surface = "cli"
+category = "cli"
+tier = "core_keep"
+status = "implemented"
+priority = 0
+paths = ["imp/src/cli/mod.rs"]
+owner_ref = "imp"
+notes = "Retains temporary spawn alias pending cleanup."
+[feature.test_layers]
+l1_unit = ["imp/tests/cli_test.rs", "imp/tests/headless_test.rs"]
+l2_ui = "na"
+l3_e2e = ["imp/tests/headless_test.rs"]
+
+[[feature]]
+id = "cli.emit"
+title = "imp emit command"
+surface = "cli"
+category = "cli"
+tier = "opt_in_keep"
+status = "implemented"
+priority = 2
+paths = ["imp/src/cli/mod.rs"]
+owner_ref = "imp"
+[feature.test_layers]
+l1_unit = ["imp/tests/cli_test.rs", "imp/tests/cli_serve_test.rs"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "cli.serve"
+title = "imp serve command"
+surface = "cli"
+category = "cli"
+tier = "opt_in_keep"
+status = "implemented"
+priority = 2
+paths = ["imp/src/cli/mod.rs"]
+owner_ref = "imp"
+[feature.test_layers]
+l1_unit = ["imp/tests/cli_serve_test.rs"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "cli.repl"
+title = "imp repl interactive TTY command"
+surface = "cli"
+category = "cli"
+tier = "candidate_cruft"
+status = "implemented"
+priority = 3
+paths = ["imp/src/cli/mod.rs", "imp/src/repl"]
+owner_ref = "imp"
+notes = "Bespoke TTY/vi editor with low usage; candidate to simplify."
+[feature.test_layers]
+l1_unit = ["imp/src/repl/tests.rs", "imp/tests/cli_test.rs"]
+l2_ui = "na"
+l3_e2e = ["imp/tests/headless_replay_test.rs"]
+
+[[feature]]
+id = "cli.up"
+title = "imp up local supervisor command"
+surface = "cli"
+category = "cli"
+tier = "core_keep"
+status = "implemented"
+priority = 0
+paths = ["imp/src/cli/mod.rs"]
+owner_ref = "imp"
+[feature.test_layers]
+l1_unit = ["imp/tests/supervise_test.rs", "imp/tests/supervise_update_test.rs"]
+l2_ui = "na"
+l3_e2e = ["imp/tests/self_update_e2e_test.rs"]
+
+[[feature]]
+id = "cli.state"
+title = "imp state Store lifecycle command"
+surface = "cli"
+category = "cli"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["imp/src/cli/state.rs"]
+owner_ref = "imp"
+notes = "imp state backup lacks a direct CLI invocation inside imp/tests/."
+[feature.test_layers]
+l1_unit = ["imp/tests/store_http_cli_test.rs", "packages/postgres_store/tests/state_mirror_migrate_test.rs", "packages/postgres_store/tests/backup_test.rs"]
+l2_ui = "na"
+l3_e2e = ["imp/tests/store_seed_e2e_test.rs"]
+
+[[feature]]
+id = "cli.store"
+title = "imp store compatibility alias"
+surface = "cli"
+category = "cli"
+tier = "candidate_cruft"
+status = "implemented"
+priority = 3
+paths = ["imp/src/cli/mod.rs", "imp/src/cli/state.rs"]
+owner_ref = "imp"
+notes = "Compatibility alias for imp state; migrate callers before removal."
+[feature.test_layers]
+l1_unit = ["imp/tests/store_http_cli_test.rs"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "cli.scope"
+title = "imp scope scoped-state command"
+surface = "cli"
+category = "cli"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["imp/src/cli/scope.rs"]
+owner_ref = "imp"
+[feature.test_layers]
+l1_unit = ["imp/tests/scoped_state_runner_test.rs", "packages/store/tests/scoped_state_test.rs", "packages/store_http/tests/scoped_state_http_test.rs"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "cli.agent"
+title = "imp agent runner command"
+surface = "cli"
+category = "cli"
+tier = "core_keep"
+status = "implemented"
+priority = 0
+paths = ["imp/src/cli/mod.rs"]
+owner_ref = "imp"
+[feature.test_layers]
+l1_unit = ["imp/tests/agent_http_test.rs"]
+l2_ui = "na"
+l3_e2e = ["imp/tests/agent_command_e2e_test.rs", "imp/tests/triad_e2e_test.rs"]
+
+[[feature]]
+id = "cli.ui"
+title = "imp ui server and asset subcommands"
+surface = "cli"
+category = "cli"
+tier = "core_keep"
+status = "implemented"
+priority = 0
+paths = ["imp/src/cli/ui.rs"]
+owner_ref = "imp"
+[feature.test_layers]
+l1_unit = ["imp/tests/cli_ui_test.rs", "ui/tests/static_host_test.rs"]
+l2_ui = "na"
+l3_e2e = ["imp/tests/triad_e2e_test.rs"]
+
+[[feature]]
+id = "cli.pkg"
+title = "imp pkg package lifecycle command"
+surface = "cli"
+category = "cli"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["imp/src/cli/pkg.rs"]
+owner_ref = "imp"
+[feature.test_layers]
+l1_unit = ["imp/tests/pkg_test.rs", "imp/tests/cli_plugin_test.rs"]
+l2_ui = "na"
+l3_e2e = ["imp/tests/race_pkg_e2e_test.rs"]
+
+[[feature]]
+id = "cli.install"
+title = "imp install package command"
+surface = "cli"
+category = "cli"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["imp/src/cli/plugin.rs"]
+owner_ref = "imp"
+[feature.test_layers]
+l1_unit = ["imp/tests/pkg_test.rs", "imp/tests/cli_plugin_test.rs"]
+l2_ui = "na"
+l3_e2e = ["imp/tests/race_pkg_e2e_test.rs"]
+
+[[feature]]
+id = "cli.uninstall"
+title = "imp uninstall package command"
+surface = "cli"
+category = "cli"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["imp/src/cli/plugin.rs"]
+owner_ref = "imp"
+[feature.test_layers]
+l1_unit = ["imp/tests/pkg_test.rs", "imp/tests/cli_plugin_test.rs"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "cli.init"
+title = "imp init workspace bootstrap command"
+surface = "cli"
+category = "cli"
+tier = "candidate_cruft"
+status = "implemented"
+priority = 3
+paths = ["imp/src/cli/mod.rs"]
+owner_ref = "imp"
+notes = "Overlaps imp setup init; candidate to consolidate."
+[feature.test_layers]
+l1_unit = ["imp/tests/minimal_boot_test.rs", "imp/tests/cli_setup_test.rs"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "cli.status"
+title = "imp status runtime summary command"
+surface = "cli"
+category = "cli"
+tier = "opt_in_keep"
+status = "implemented"
+priority = 2
+paths = ["imp/src/cli/mod.rs"]
+owner_ref = "imp"
+[feature.test_layers]
+l1_unit = ["imp/tests/cli_test.rs", "imp/tests/minimal_boot_test.rs"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "cli.inspect"
+title = "imp inspect introspection and arch command"
+surface = "cli"
+category = "cli"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["imp/src/cli/inspect.rs"]
+owner_ref = "imp"
+[feature.test_layers]
+l1_unit = ["imp/tests/inspect_cli_test.rs", "packages/services/tests/inspect_test.rs", "packages/services/tests/arch_ratchet_test.rs"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "cli.setup"
+title = "imp setup wizard and plugin setup command"
+surface = "cli"
+category = "cli"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["imp/src/cli/setup.rs"]
+owner_ref = "imp"
+[feature.test_layers]
+l1_unit = ["imp/tests/cli_setup_test.rs", "imp/tests/plugin_setup_cli_test.rs"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "cli.pair"
+title = "imp pair device pairing command"
+surface = "cli"
+category = "cli"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["imp/src/cli/pair.rs"]
+owner_ref = "imp"
+[feature.test_layers]
+l1_unit = ["imp/tests/cli_pair_test.rs"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "cli.secret"
+title = "imp secret vault command"
+surface = "cli"
+category = "cli"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["imp/src/cli/secret.rs"]
+owner_ref = "imp"
+[feature.test_layers]
+l1_unit = ["imp/tests/plugin_setup_cli_test.rs"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "cli.doctor"
+title = "imp doctor diagnostics command"
+surface = "cli"
+category = "cli"
+tier = "core_keep"
+status = "implemented"
+priority = 2
+paths = ["imp/src/cli/mod.rs"]
+owner_ref = "imp"
+[feature.test_layers]
+l1_unit = ["imp/tests/plugin_setup_cli_test.rs"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "cli.upgrade"
+title = "imp upgrade self-update command"
+surface = "cli"
+category = "cli"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["imp/src/cli/upgrade.rs"]
+owner_ref = "imp"
+[feature.test_layers]
+l1_unit = ["imp/tests/cloud_upgrade_test.rs", "imp/tests/supervise_update_test.rs"]
+l2_ui = ["packages/workbench/ui/tests/self_update_u5_cdp.test.ts"]
+l3_e2e = ["imp/tests/self_update_e2e_test.rs"]
+
+[[feature]]
+id = "cli.flywheel"
+title = "imp flywheel forwarded subcommands"
+surface = "cli"
+category = "cli"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["imp/src/cli/mod.rs", "packages/flywheel/src/cli.rs"]
+owner_ref = "packages/flywheel"
+notes = "Missing direct imp flywheel end-to-end forwarding tests in imp/tests/."
+[feature.test_layers]
+l1_unit = ["packages/flywheel/tests/health_test.rs", "packages/flywheel/tests/ui_fast_test.rs", "packages/flywheel/tests/ui_lane_test.rs", "packages/flywheel/tests/ecosystem_audit_test.rs"]
+l2_ui = "na"
+l3_e2e = "missing"
+
+# --- Top-level OSS surfaces and GitHub Actions workflows (17) ---
+
+[[feature]]
+id = "oss.core"
+title = "LLM-free impromptu_core kernel crate"
+surface = "sdk"
+category = "package"
+tier = "core_keep"
+status = "implemented"
+priority = 0
+paths = ["core", "core/Cargo.toml"]
+owner_ref = "core"
+[feature.test_layers]
+l1_unit = ["core/tests/impromptu_test.rs", "core/tests/rpc_test.rs", "core/tests/packages_test.rs", "core/tests/substrate_test.rs"]
+l2_ui = "na"
+l3_e2e = ["imp/tests/triad_e2e_test.rs"]
+
+[[feature]]
+id = "oss.imp"
+title = "imp CLI, runtime, and supervisor assembly"
+surface = "cli"
+category = "package"
+tier = "core_keep"
+status = "implemented"
+priority = 0
+paths = ["imp", "imp/Cargo.toml"]
+owner_ref = "imp"
+[feature.test_layers]
+l1_unit = ["imp/tests/architecture_test.rs", "imp/tests/inproc_builtins_test.rs", "imp/tests/minimal_boot_test.rs"]
+l2_ui = "na"
+l3_e2e = ["imp/tests/triad_e2e_test.rs"]
+
+[[feature]]
+id = "oss.eval"
+title = "OSS eval runner and calibration suites"
+surface = "sdk"
+category = "package"
+tier = "opt_in_keep"
+status = "implemented"
+priority = 2
+paths = ["eval", "eval/Cargo.toml"]
+owner_ref = "eval"
+[feature.test_layers]
+l1_unit = ["eval/tests/eval_test.rs", "eval/tests/agency_calibration_test.rs"]
+l2_ui = "na"
+l3_e2e = ["eval/tests/eval_test.rs"]
+
+[[feature]]
+id = "oss.push_relay"
+title = "Standalone APNs and FCM push relay"
+surface = "sdk"
+category = "service"
+tier = "opt_in_keep"
+status = "implemented"
+priority = 2
+paths = ["push-relay", "push-relay/Cargo.toml"]
+owner_ref = "push-relay"
+notes = "FCM path awaits an Android client."
+[feature.test_layers]
+l1_unit = ["push-relay/tests/relay_test.rs", "push-relay/tests/concurrency_test.rs"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "oss.deploy_cloud"
+title = "Cloud-init deployment templates and renderer"
+surface = "cli"
+category = "tool"
+tier = "opt_in_keep"
+status = "implemented"
+priority = 2
+paths = ["deploy/cloud"]
+owner_ref = "deploy/cloud"
+[feature.test_layers]
+l1_unit = ["deploy/cloud/cloud_templates_test.py", "imp/tests/cloud_contract_drift_test.rs"]
+l2_ui = "na"
+l3_e2e = [".github/workflows/cloud-canary.yml"]
+
+[[feature]]
+id = "oss.install_sh"
+title = "Canonical POSIX installer script"
+surface = "cli"
+category = "tool"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["install.sh"]
+owner_ref = "verifiers"
+[feature.test_layers]
+l1_unit = ["verifiers/test_install.sh"]
+l2_ui = "na"
+l3_e2e = [".github/workflows/release.yml"]
+
+[[feature]]
+id = "oss.scripts_install_shim"
+title = "Legacy scripts/install.sh forwarding shim"
+surface = "cli"
+category = "tool"
+tier = "deprecated"
+status = "deprecated"
+priority = 3
+paths = ["scripts/install.sh"]
+owner_ref = "scripts"
+notes = "Thin forwarding shim to root install.sh; awaiting removal sign-off."
+[feature.test_layers]
+l1_unit = ["scripts/install_test.sh"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "oss.stray_summary"
+title = "Empty root summary artifact"
+surface = "sdk"
+category = "tool"
+tier = "deprecated"
+status = "deprecated"
+priority = 4
+paths = ["summary"]
+owner_ref = "verifiers"
+notes = "Empty stray file; awaiting removal sign-off."
+[feature.test_layers]
+l1_unit = "na"
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "oss.verifiers"
+title = "Deterministic repo verifier and doctor suite"
+surface = "sdk"
+category = "tool"
+tier = "candidate_cruft"
+status = "partial"
+priority = 1
+paths = ["verifiers", "verifiers/doctor.sh", "verifiers/test.sh"]
+owner_ref = "verifiers"
+notes = "test.sh --full-ui misses 6 TypeScript test files and has no scheduled caller; doctor.sh is a candidate to modularize."
+[feature.test_layers]
+l1_unit = ["verifiers/doctor_gates_test.py", "verifiers/test_sh_test.py", "verifiers/test_perf_ratchet.sh", "verifiers/test_pre_push_audit.sh"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "oss.agents_skills_specs"
+title = "Core agent roles, OSS skills, and specs"
+surface = "sdk"
+category = "tool"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = ["agents", "skills", "specs"]
+owner_ref = "specs"
+[feature.test_layers]
+l1_unit = ["verifiers/doctor_gates_test.py", "verifiers/test_views_skill.py"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "workflow.ci"
+title = "GitHub Actions CI and nightly CDP smoke"
+surface = "sdk"
+category = "workflow"
+tier = "candidate_cruft"
+status = "degraded"
+priority = 1
+paths = [".github/workflows/ci.yml"]
+owner_ref = "verifiers"
+notes = "Nightly cdp-smoke runs zero TypeScript CDP suites and only one Rust Chrome test without IMP_REQUIRE_CDP=1."
+[feature.test_layers]
+l1_unit = ["verifiers/test_cdp_verifier_gate.sh"]
+l2_ui = "missing"
+l3_e2e = "na"
+
+[[feature]]
+id = "workflow.ios"
+title = "GitHub Actions iOS build and TestFlight workflow"
+surface = "mobile"
+category = "workflow"
+tier = "core_keep"
+status = "partial"
+priority = 2
+paths = [".github/workflows/ios.yml"]
+owner_ref = "mobile"
+notes = "CI workflow runs 2 of 3 mobile/tests/*.test.ts files; misses zone_a_viewport_cdp.test.ts."
+[feature.test_layers]
+l1_unit = ["mobile/tests/ios_toolchain_test.sh", "mobile/tests/mobile_release_test.sh"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "workflow.ui_bundle"
+title = "GitHub Actions signed mobile OTA UI bundle"
+surface = "mobile"
+category = "workflow"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = [".github/workflows/ui-bundle.yml"]
+owner_ref = "mobile"
+notes = "CI packaging and signing workflow; UI views are tracked under mobile.zone_a.*."
+[feature.test_layers]
+l1_unit = ["mobile/tests/ota_bundle_publish_test.sh"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "workflow.release"
+title = "GitHub Actions multi-target release workflow"
+surface = "cli"
+category = "workflow"
+tier = "core_keep"
+status = "implemented"
+priority = 1
+paths = [".github/workflows/release.yml"]
+owner_ref = "verifiers"
+[feature.test_layers]
+l1_unit = ["verifiers/test_install.sh"]
+l2_ui = "na"
+l3_e2e = "na"
+
+[[feature]]
+id = "workflow.cloud_canary"
+title = "GitHub Actions weekly live cloud canary"
+surface = "cli"
+category = "workflow"
+tier = "opt_in_keep"
+status = "implemented"
+priority = 2
+paths = [".github/workflows/cloud-canary.yml"]
+owner_ref = "deploy/cloud"
+[feature.test_layers]
+l1_unit = ["deploy/cloud/cloud_templates_test.py"]
+l2_ui = "na"
+l3_e2e = [".github/workflows/cloud-canary.yml"]
+
+[[feature]]
+id = "workflow.provider_auth_canary"
+title = "GitHub Actions weekly provider auth canary"
+surface = "plugin"
+category = "workflow"
+tier = "opt_in_keep"
+status = "implemented"
+priority = 2
+paths = [".github/workflows/provider-auth-canary.yml"]
+owner_ref = "packages/agents"
+[feature.test_layers]
+l1_unit = ["verifiers/test_oss_gates.sh"]
+l2_ui = "na"
+l3_e2e = [".github/workflows/provider-auth-canary.yml"]
+
+[[feature]]
+id = "workflow.android"
+title = "GitHub Actions Android stub workflow"
+surface = "mobile"
+category = "workflow"
+tier = "candidate_cruft"
+status = "planned"
+priority = 3
+paths = [".github/workflows/android.yml"]
+owner_ref = "mobile"
+notes = "Skips Gradle because no mobile/android/ project exists yet."
+[feature.test_layers]
+l1_unit = "missing"
+l2_ui = "na"
+l3_e2e = "na"

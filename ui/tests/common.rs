@@ -127,6 +127,15 @@ impl StaticUi {
         packs: Vec<EmbeddedPluginAssetPack>,
         disabled: Vec<String>,
     ) -> Self {
+        Self::start_with_enabled(configure, packs, Vec::new(), disabled).await
+    }
+
+    pub async fn start_with_enabled(
+        configure: impl FnOnce(&mut StaticUiConfig),
+        packs: Vec<EmbeddedPluginAssetPack>,
+        enabled: Vec<String>,
+        disabled: Vec<String>,
+    ) -> Self {
         impromptu_ui::register_ui_assets!(impromptu_ui_assets);
         let manifest = embedded_asset_manifest();
         let hash = manifest.asset_manifest_hash.clone();
@@ -143,6 +152,7 @@ impl StaticUi {
             .embedded_asset("shell.html", shell)
             .embedded_asset("sw.js", Bytes::from_static(impromptu_ui_assets::SW_JS))
             .embedded_plugin_packs(packs)
+            .enabled_plugins(enabled)
             .disabled_plugins(disabled);
         for idx in 0..impromptu_ui_assets::asset_count() {
             if let Some((path, bytes)) = impromptu_ui_assets::asset_at(idx) {

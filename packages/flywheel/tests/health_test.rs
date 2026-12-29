@@ -7962,3 +7962,662 @@ fn s2a_r1_episode_stability_reopen_and_triage_edge_cases() {
         vec![impromptu_store::Handle::Node(ext_b.binding_id.clone()).as_str()]
     );
 }
+
+#[test]
+fn auto_reopen_blocks_superseded_occurrences_stale_rejects_and_unrelated_fingerprints() {
+    use impromptu_flywheel::triage::{
+        commit_binding_cas, load_binding_node, reconcile_clean_health_bindings, ExecutionPhase,
+        FlywheelBinding, SourceItem, SourceItemKind, TriageAuditEntry, TriageState,
+    };
+
+    let store = impromptu_store::in_memory_store();
+    let human = Caller::human("owner").unwrap();
+    let t0 = 1_800_100_000_000i64;
+
+    let make_rule_binding = |suite: &str,
+                             source_item_id: &str,
+                             rule_id: &str,
+                             fp: &str,
+                             occ: Option<u64>,
+                             created_at_ms: i64,
+                             resolved_at_ms: Option<i64>,
+                             triage_state: TriageState,
+                             phase: ExecutionPhase| {
+        let mut meta = json!({
+            "health_suite_id": suite,
+            "gate_id": rule_id,
+            "rule_id": rule_id,
+            "fingerprint": fp,
+            "fingerprints": [fp],
+            "severity": "error",
+        });
+        if let Some(o) = occ {
+            meta["occurrence"] = json!(o);
+        }
+        if let Some(res_ts) = resolved_at_ms {
+            meta["health_resolved"] = json!(true);
+            meta["resolved_at_ms"] = json!(res_ts);
+            meta["auto_resolve_reason"] = json!("auto_resolved_clean_runs(count=2, rev=500)");
+        }
+        let item = SourceItem {
+            source_name: format!("health:{suite}"),
+            source_item_id: source_item_id.into(),
+            dedup_key: format!("health:{suite}:rule:{rule_id}"),
+            item_kind: SourceItemKind::Custom("health_finding".into()),
+            author: format!("health:{suite}"),
+            trusted_author: true,
+            title: format!("[health:{suite}/{rule_id}] {fp}"),
+            body: format!("details for {fp}"),
+            url: None,
+            labels: vec!["health".into(), format!("gate:{rule_id}")],
+            file_scopes: vec!["packages/flywheel/src/health.rs".into()],
+            revision_fingerprint: format!("rev:{source_item_id}"),
+            head_sha: None,
+            snapshot_id: None,
+            priority: 2,
+            created_at_ms,
+            updated_at_ms: created_at_ms,
+            metadata: meta,
+        };
+        let mut b =
+            FlywheelBinding::from_source_item(&item, triage_state, Some("impromptu"), created_at_ms);
+        b.execution_phase = phase;
+        b.execution_id = None;
+        if let Some(res_ts) = resolved_at_ms {
+            b.triage_audit.push(TriageAuditEntry {
+                action: "auto_resolve".into(),
+                actor: format!("system:health:{suite}"),
+                at_ms: res_ts,
+                revision: b.revision_fingerprint.clone(),
+                executor: None,
+                note: Some("auto_resolved_clean_runs(count=2, rev=500)".into()),
+                until_ms: None,
+            });
+        }
+        commit_binding_cas(&store, &human, &b, None, None).unwrap();
+        b
+    };
+
+    let make_ratchet_binding = |suite: &str,
+                                source_item_id: &str,
+                                occ: Option<u64>,
+                                created_at_ms: i64,
+                                resolved_at_ms: Option<i64>,
+                                triage_state: TriageState,
+                                phase: ExecutionPhase| {
+        let mut meta = json!({
+            "health_suite_id": suite,
+            "gate_id": "RATCHET",
+            "rule_id": "RATCHET",
+            "severity": "error",
+        });
+        if let Some(o) = occ {
+            meta["occurrence"] = json!(o);
+        }
+        if let Some(res_ts) = resolved_at_ms {
+            meta["health_resolved"] = json!(true);
+            meta["resolved_at_ms"] = json!(res_ts);
+            meta["auto_resolve_reason"] = json!("auto_resolved_clean_runs(count=2, rev=500)");
+        }
+        let item = SourceItem {
+            source_name: format!("health:{suite}"),
+            source_item_id: source_item_id.into(),
+            dedup_key: format!("health:{suite}:ratchet"),
+            item_kind: SourceItemKind::Custom("health_finding".into()),
+            author: format!("health:{suite}"),
+            trusted_author: true,
+            title: format!("[health:{suite}/RATCHET] regression"),
+            body: "ratchet details".into(),
+            url: None,
+            labels: vec!["health".into(), "gate:RATCHET".into()],
+            file_scopes: vec!["verifiers/arch_ratchet.toml".into()],
+            revision_fingerprint: format!("rev:{source_item_id}"),
+            head_sha: None,
+            snapshot_id: None,
+            priority: 2,
+            created_at_ms,
+            updated_at_ms: created_at_ms,
+            metadata: meta,
+        };
+        let mut b =
+            FlywheelBinding::from_source_item(&item, triage_state, Some("impromptu"), created_at_ms);
+        b.execution_phase = phase;
+        b.execution_id = None;
+        if let Some(res_ts) = resolved_at_ms {
+            b.triage_audit.push(TriageAuditEntry {
+                action: "auto_resolve".into(),
+                actor: format!("system:health:{suite}"),
+                at_ms: res_ts,
+                revision: b.revision_fingerprint.clone(),
+                executor: None,
+                note: Some("auto_resolved_clean_runs(count=2, rev=500)".into()),
+                until_ms: None,
+            });
+        }
+        commit_binding_cas(&store, &human, &b, None, None).unwrap();
+        b
+    };
+
+    let put_snap = |suite: &str, body: Value| {
+        let snap_id = format!("flywheel_health_snapshot:{suite}");
+        let ver = store.node_get(&snap_id).unwrap().map(|n| n.version);
+        store
+            .node_put(
+                &human,
+                NodePutReq {
+                    id: Some(snap_id),
+                    tags: vec!["flywheel_health_snapshot".into()],
+                    body,
+                    expected_version: ver,
+                },
+            )
+            .unwrap();
+    };
+
+    let pending = || TriageState::Pending {
+        re_triage_reason: None,
+        prior_revision: None,
+    };
+
+    // 1. Edge Case 1: `occ-1..3` auto-resolved + `occ-4` explicitly Rejected on a stale snapshot
+    //    (both `rule:SEM-RATCHET` and `ratchet`). Must leave `occ-1..3` Cancelled with zero
+    //    `auto_reopen` audit entries, even if the snapshot later re-runs while `occ-4` remains
+    //    the highest occurrence or snapshot-linked binding.
+    let sem_occ1 = make_rule_binding(
+        "arch-semantic",
+        "arch-semantic:rule:SEM-RATCHET:occ-1",
+        "SEM-RATCHET",
+        "fp-l2-edges",
+        Some(1),
+        t0,
+        Some(t0 + 10_000),
+        pending(),
+        ExecutionPhase::Cancelled,
+    );
+    let sem_occ2 = make_rule_binding(
+        "arch-semantic",
+        "arch-semantic:rule:SEM-RATCHET:occ-2",
+        "SEM-RATCHET",
+        "fp-missing-manifests",
+        Some(2),
+        t0 + 20_000,
+        Some(t0 + 30_000),
+        pending(),
+        ExecutionPhase::Cancelled,
+    );
+    let sem_occ3 = make_rule_binding(
+        "arch-semantic",
+        "arch-semantic:rule:SEM-RATCHET:occ-3",
+        "SEM-RATCHET",
+        "fp-ui-plugin-dep",
+        Some(3),
+        t0 + 40_000,
+        Some(t0 + 50_000),
+        pending(),
+        ExecutionPhase::Cancelled,
+    );
+    let sem_occ4_rejected = make_rule_binding(
+        "arch-semantic",
+        "arch-semantic:rule:SEM-RATCHET:occ-4",
+        "SEM-RATCHET",
+        "fp-ui-plugin-dep",
+        Some(4),
+        t0 + 60_000,
+        None,
+        TriageState::Rejected {
+            rejected_by: "human:owner".into(),
+            rejected_at: t0 + 90_000,
+            rejected_revision: "rev:arch-semantic:rule:SEM-RATCHET:occ-4".into(),
+            reason: Some("intentional dismissal".into()),
+        },
+        ExecutionPhase::Cancelled,
+    );
+
+    let rat_occ1 = make_ratchet_binding(
+        "arch-semantic",
+        "arch-semantic:ratchet:occ-1",
+        Some(1),
+        t0,
+        Some(t0 + 10_000),
+        pending(),
+        ExecutionPhase::Cancelled,
+    );
+    let rat_occ2 = make_ratchet_binding(
+        "arch-semantic",
+        "arch-semantic:ratchet:occ-2",
+        Some(2),
+        t0 + 20_000,
+        Some(t0 + 30_000),
+        pending(),
+        ExecutionPhase::Cancelled,
+    );
+    let rat_occ3 = make_ratchet_binding(
+        "arch-semantic",
+        "arch-semantic:ratchet:occ-3",
+        Some(3),
+        t0 + 40_000,
+        Some(t0 + 50_000),
+        pending(),
+        ExecutionPhase::Cancelled,
+    );
+    let rat_occ4_rejected = make_ratchet_binding(
+        "arch-semantic",
+        "arch-semantic:ratchet:occ-4",
+        Some(4),
+        t0 + 60_000,
+        None,
+        TriageState::Rejected {
+            rejected_by: "human:owner".into(),
+            rejected_at: t0 + 90_000,
+            rejected_revision: "rev:arch-semantic:ratchet:occ-4".into(),
+            reason: Some("intentional dismissal".into()),
+        },
+        ExecutionPhase::Cancelled,
+    );
+
+    // Stale snapshot (`last_run_at_ms = t0 + 70_000 < rejected_at = t0 + 90_000`) pointing at occ-4.
+    put_snap(
+        "arch-semantic",
+        json!({
+            "suite_id": "arch-semantic",
+            "last_status": "fail",
+            "last_run_at_ms": t0 + 70_000,
+            "ratchet_ok": false,
+            "ratchet_failures": ["ui_plugin_dep_count: 1 > 0"],
+            "ratchet_binding_id": rat_occ4_rejected.binding_id,
+            "open_violations": [{
+                "fingerprint": "fp-ui-plugin-dep",
+                "gate_id": "SEM-RATCHET",
+                "severity": "error",
+                "summary": "ui_plugin_dep_count exceeded",
+                "occurrence": 4,
+                "binding_id": sem_occ4_rejected.binding_id,
+            }],
+        }),
+    );
+
+    reconcile_clean_health_bindings(&store, &human, Some("arch-semantic"), t0 + 100_000).unwrap();
+
+    for (label, bid) in [
+        ("sem_occ1", &sem_occ1.binding_id),
+        ("sem_occ2", &sem_occ2.binding_id),
+        ("sem_occ3", &sem_occ3.binding_id),
+        ("sem_occ4_rejected", &sem_occ4_rejected.binding_id),
+        ("rat_occ1", &rat_occ1.binding_id),
+        ("rat_occ2", &rat_occ2.binding_id),
+        ("rat_occ3", &rat_occ3.binding_id),
+        ("rat_occ4_rejected", &rat_occ4_rejected.binding_id),
+    ] {
+        let (node, b) = load_binding_node(&store, bid).unwrap().unwrap();
+        assert_eq!(
+            b.execution_phase,
+            ExecutionPhase::Cancelled,
+            "{label} must remain Cancelled on stale snapshot after occ-4 rejection"
+        );
+        assert!(
+            !b.triage_audit.iter().any(|a| a.action == "auto_reopen"),
+            "{label} must not record auto_reopen audit entry"
+        );
+        assert!(
+            !node.has_tag("triage:pending"),
+            "{label} must not regain triage:pending tag while Cancelled"
+        );
+    }
+
+    // Even on a later run (`last_run_at_ms > rejected_at`) where `occ-4` remains the highest
+    // occurrence and snapshot still points at `occ-4`, `occ-1..3` must remain Cancelled.
+    put_snap(
+        "arch-semantic",
+        json!({
+            "suite_id": "arch-semantic",
+            "last_status": "fail",
+            "last_run_at_ms": t0 + 120_000,
+            "ratchet_ok": false,
+            "ratchet_failures": ["ui_plugin_dep_count: 1 > 0"],
+            "ratchet_binding_id": rat_occ4_rejected.binding_id,
+            "open_violations": [{
+                "fingerprint": "fp-ui-plugin-dep",
+                "gate_id": "SEM-RATCHET",
+                "severity": "error",
+                "summary": "ui_plugin_dep_count exceeded",
+                "occurrence": 4,
+                "binding_id": sem_occ4_rejected.binding_id,
+            }],
+        }),
+    );
+    reconcile_clean_health_bindings(&store, &human, Some("arch-semantic"), t0 + 130_000).unwrap();
+    for bid in [
+        &sem_occ1.binding_id,
+        &sem_occ2.binding_id,
+        &sem_occ3.binding_id,
+        &rat_occ1.binding_id,
+        &rat_occ2.binding_id,
+        &rat_occ3.binding_id,
+    ] {
+        let (_, b) = load_binding_node(&store, bid).unwrap().unwrap();
+        assert_eq!(b.execution_phase, ExecutionPhase::Cancelled);
+        assert!(!b.triage_audit.iter().any(|a| a.action == "auto_reopen"));
+    }
+
+    // 2. Edge Case 2: Same-rule different-fingerprint must NOT resurrect old `occ-2` with stale
+    //    title/fingerprint when only a disjoint fingerprint is open under the same `rule:` group.
+    let diff_occ2 = make_rule_binding(
+        "arch-diff-fp",
+        "arch-diff-fp:rule:SEM-RATCHET:occ-2",
+        "SEM-RATCHET",
+        "fp-missing-manifests",
+        Some(2),
+        t0 + 10_000,
+        Some(t0 + 20_000),
+        pending(),
+        ExecutionPhase::Cancelled,
+    );
+    put_snap(
+        "arch-diff-fp",
+        json!({
+            "suite_id": "arch-diff-fp",
+            "last_status": "fail",
+            "last_run_at_ms": t0 + 50_000,
+            "ratchet_ok": true,
+            "open_violations": [{
+                "fingerprint": "fp-ui-plugin-dep",
+                "gate_id": "SEM-RATCHET",
+                "severity": "error",
+                "summary": "ui_plugin_dep_count exceeded",
+                "occurrence": 3,
+            }],
+        }),
+    );
+    reconcile_clean_health_bindings(&store, &human, Some("arch-diff-fp"), t0 + 60_000).unwrap();
+    let (_, diff_occ2_after) = load_binding_node(&store, &diff_occ2.binding_id).unwrap().unwrap();
+    assert_eq!(
+        diff_occ2_after.execution_phase,
+        ExecutionPhase::Cancelled,
+        "disjoint fingerprint under same rule must not resurrect stale occ-2"
+    );
+    assert!(!diff_occ2_after.triage_audit.iter().any(|a| a.action == "auto_reopen"));
+
+    // 3. Edge Case 3: Legitimate recurrence of latest auto-resolved occurrence (`occ-2`), NOT `occ-1`,
+    //    and strictly after `resolved_at_ms` (stale snapshot with `last_run_at_ms <= resolved_at_ms`
+    //    must not reopen either). Covers both `rule:*` and `ratchet` in a single tick.
+    let rec_rule_occ1 = make_rule_binding(
+        "arch-recur",
+        "arch-recur:rule:SEM-RATCHET:occ-1",
+        "SEM-RATCHET",
+        "fp-same",
+        Some(1),
+        t0 + 10_000,
+        Some(t0 + 20_000),
+        pending(),
+        ExecutionPhase::Cancelled,
+    );
+    let rec_rule_occ2 = make_rule_binding(
+        "arch-recur",
+        "arch-recur:rule:SEM-RATCHET:occ-2",
+        "SEM-RATCHET",
+        "fp-same",
+        Some(2),
+        t0 + 30_000,
+        Some(t0 + 40_000),
+        pending(),
+        ExecutionPhase::Cancelled,
+    );
+    let rec_rat_occ1 = make_ratchet_binding(
+        "arch-recur",
+        "arch-recur:ratchet:occ-1",
+        Some(1),
+        t0 + 10_000,
+        Some(t0 + 20_000),
+        pending(),
+        ExecutionPhase::Cancelled,
+    );
+    let rec_rat_occ2 = make_ratchet_binding(
+        "arch-recur",
+        "arch-recur:ratchet:occ-2",
+        Some(2),
+        t0 + 30_000,
+        Some(t0 + 40_000),
+        pending(),
+        ExecutionPhase::Cancelled,
+    );
+
+    // First, stale snapshot at `t0 + 40_000 == resolved_at_ms` of occ-2 must reopen nothing.
+    put_snap(
+        "arch-recur",
+        json!({
+            "suite_id": "arch-recur",
+            "last_status": "fail",
+            "last_run_at_ms": t0 + 40_000,
+            "ratchet_ok": false,
+            "ratchet_failures": ["metric_a: 2 > 1"],
+            "open_violations": [{
+                "fingerprint": "fp-same",
+                "gate_id": "SEM-RATCHET",
+                "severity": "error",
+                "summary": "same finding",
+            }],
+        }),
+    );
+    reconcile_clean_health_bindings(&store, &human, Some("arch-recur"), t0 + 45_000).unwrap();
+    for bid in [
+        &rec_rule_occ1.binding_id,
+        &rec_rule_occ2.binding_id,
+        &rec_rat_occ1.binding_id,
+        &rec_rat_occ2.binding_id,
+    ] {
+        let (_, b) = load_binding_node(&store, bid).unwrap().unwrap();
+        assert_eq!(
+            b.execution_phase,
+            ExecutionPhase::Cancelled,
+            "stale snapshot (last_run_at_ms <= resolved_at_ms) must not reopen"
+        );
+    }
+
+    // Now a genuinely newer run (`t0 + 80_000 > resolved_at_ms`) recurs both: ONLY `occ-2` reopens
+    // in one tick; `occ-1` stays Cancelled.
+    put_snap(
+        "arch-recur",
+        json!({
+            "suite_id": "arch-recur",
+            "last_status": "fail",
+            "last_run_at_ms": t0 + 80_000,
+            "ratchet_ok": false,
+            "ratchet_failures": ["metric_a: 2 > 1"],
+            "open_violations": [{
+                "fingerprint": "fp-same",
+                "gate_id": "SEM-RATCHET",
+                "severity": "error",
+                "summary": "same finding",
+            }],
+        }),
+    );
+    reconcile_clean_health_bindings(&store, &human, Some("arch-recur"), t0 + 85_000).unwrap();
+
+    let (_, rule_occ1_after) = load_binding_node(&store, &rec_rule_occ1.binding_id).unwrap().unwrap();
+    let (rule_occ2_node, rule_occ2_after) =
+        load_binding_node(&store, &rec_rule_occ2.binding_id).unwrap().unwrap();
+    assert_eq!(rule_occ1_after.execution_phase, ExecutionPhase::Cancelled);
+    assert!(!rule_occ1_after.triage_audit.iter().any(|a| a.action == "auto_reopen"));
+    assert_eq!(rule_occ2_after.execution_phase, ExecutionPhase::AwaitingTriage);
+    assert!(rule_occ2_node.has_tag("triage:pending"));
+    assert_eq!(
+        rule_occ2_after.triage_audit.last().map(|a| a.action.as_str()),
+        Some("auto_reopen")
+    );
+
+    let (_, rat_occ1_after) = load_binding_node(&store, &rec_rat_occ1.binding_id).unwrap().unwrap();
+    let (rat_occ2_node, rat_occ2_after) =
+        load_binding_node(&store, &rec_rat_occ2.binding_id).unwrap().unwrap();
+    assert_eq!(rat_occ1_after.execution_phase, ExecutionPhase::Cancelled);
+    assert!(!rat_occ1_after.triage_audit.iter().any(|a| a.action == "auto_reopen"));
+    assert_eq!(rat_occ2_after.execution_phase, ExecutionPhase::AwaitingTriage);
+    assert!(rat_occ2_node.has_tag("triage:pending"));
+    assert_eq!(
+        rat_occ2_after.triage_audit.last().map(|a| a.action.as_str()),
+        Some("auto_reopen")
+    );
+
+    // 4. Edge Case 4: Legacy bindings without `:occ-N` suffix fall back cleanly to
+    //    `metadata.occurrence` / `created_at_ms` + snapshot `binding_id` / `ratchet_binding_id`.
+    let leg_old = make_rule_binding(
+        "arch-legacy",
+        "legacy-rule-old",
+        "LEG-RULE",
+        "fp-leg",
+        None,
+        t0 + 10_000,
+        Some(t0 + 20_000),
+        pending(),
+        ExecutionPhase::Cancelled,
+    );
+    let leg_new_rejected = make_rule_binding(
+        "arch-legacy",
+        "legacy-rule-new",
+        "LEG-RULE",
+        "fp-leg",
+        None,
+        t0 + 30_000,
+        None,
+        TriageState::Rejected {
+            rejected_by: "human:owner".into(),
+            rejected_at: t0 + 50_000,
+            rejected_revision: "rev:legacy-rule-new".into(),
+            reason: Some("dismissed".into()),
+        },
+        ExecutionPhase::Cancelled,
+    );
+    let leg_rat_old = make_ratchet_binding(
+        "arch-legacy",
+        "legacy-ratchet-old",
+        Some(1),
+        t0 + 10_000,
+        Some(t0 + 20_000),
+        pending(),
+        ExecutionPhase::Cancelled,
+    );
+    let leg_rat_new = make_ratchet_binding(
+        "arch-legacy",
+        "legacy-ratchet-new",
+        Some(2),
+        t0 + 30_000,
+        Some(t0 + 40_000),
+        pending(),
+        ExecutionPhase::Cancelled,
+    );
+    put_snap(
+        "arch-legacy",
+        json!({
+            "suite_id": "arch-legacy",
+            "last_status": "fail",
+            "last_run_at_ms": t0 + 60_000,
+            "ratchet_ok": false,
+            "ratchet_failures": ["legacy_metric: 5 > 1"],
+            "open_violations": [{
+                "fingerprint": "fp-leg",
+                "gate_id": "LEG-RULE",
+                "severity": "error",
+                "summary": "legacy rule finding",
+                "binding_id": leg_new_rejected.binding_id,
+            }],
+        }),
+    );
+    reconcile_clean_health_bindings(&store, &human, Some("arch-legacy"), t0 + 65_000).unwrap();
+    let (_, leg_old_after) = load_binding_node(&store, &leg_old.binding_id).unwrap().unwrap();
+    assert_eq!(
+        leg_old_after.execution_phase,
+        ExecutionPhase::Cancelled,
+        "legacy older binding must not reopen past newer rejected/snapshot-linked sibling"
+    );
+    let (_, leg_rat_old_after) =
+        load_binding_node(&store, &leg_rat_old.binding_id).unwrap().unwrap();
+    let (_, leg_rat_new_after) =
+        load_binding_node(&store, &leg_rat_new.binding_id).unwrap().unwrap();
+    assert_eq!(leg_rat_old_after.execution_phase, ExecutionPhase::Cancelled);
+    assert_eq!(
+        leg_rat_new_after.execution_phase,
+        ExecutionPhase::AwaitingTriage,
+        "legacy higher metadata.occurrence ratchet binding should be the single winner"
+    );
+
+    // 5. Edge Case 5: Explicitly Rejected older sibling (`rejected_at >= last_run_at_ms`) must
+    //    block reopening a newer auto-resolved sibling on a stale snapshot (AC 2c), while once a
+    //    genuinely newer run arrives (`last_run_at_ms > rejected_at`), the newer auto-resolved
+    //    occurrence can reopen cleanly.
+    let stale_rej_occ1 = make_rule_binding(
+        "arch-stale-rej",
+        "arch-stale-rej:rule:R-STALE:occ-1",
+        "R-STALE",
+        "fp-stale",
+        Some(1),
+        t0 + 10_000,
+        None,
+        TriageState::Rejected {
+            rejected_by: "human:owner".into(),
+            rejected_at: t0 + 90_000,
+            rejected_revision: "rev:arch-stale-rej:rule:R-STALE:occ-1".into(),
+            reason: Some("dismissed".into()),
+        },
+        ExecutionPhase::Cancelled,
+    );
+    let stale_rej_occ2 = make_rule_binding(
+        "arch-stale-rej",
+        "arch-stale-rej:rule:R-STALE:occ-2",
+        "R-STALE",
+        "fp-stale",
+        Some(2),
+        t0 + 20_000,
+        Some(t0 + 30_000),
+        pending(),
+        ExecutionPhase::Cancelled,
+    );
+    put_snap(
+        "arch-stale-rej",
+        json!({
+            "suite_id": "arch-stale-rej",
+            "last_status": "fail",
+            "last_run_at_ms": t0 + 80_000,
+            "ratchet_ok": true,
+            "open_violations": [{
+                "fingerprint": "fp-stale",
+                "gate_id": "R-STALE",
+                "severity": "error",
+                "summary": "stale finding",
+            }],
+        }),
+    );
+    reconcile_clean_health_bindings(&store, &human, Some("arch-stale-rej"), t0 + 95_000).unwrap();
+    let (_, stale_occ1_after) =
+        load_binding_node(&store, &stale_rej_occ1.binding_id).unwrap().unwrap();
+    let (_, stale_occ2_after) =
+        load_binding_node(&store, &stale_rej_occ2.binding_id).unwrap().unwrap();
+    assert_eq!(stale_occ1_after.execution_phase, ExecutionPhase::Cancelled);
+    assert_eq!(
+        stale_occ2_after.execution_phase,
+        ExecutionPhase::Cancelled,
+        "stale snapshot (last_run_at_ms <= rejected_at) must not reopen past a human rejection"
+    );
+
+    put_snap(
+        "arch-stale-rej",
+        json!({
+            "suite_id": "arch-stale-rej",
+            "last_status": "fail",
+            "last_run_at_ms": t0 + 100_000,
+            "ratchet_ok": true,
+            "open_violations": [{
+                "fingerprint": "fp-stale",
+                "gate_id": "R-STALE",
+                "severity": "error",
+                "summary": "stale finding",
+            }],
+        }),
+    );
+    reconcile_clean_health_bindings(&store, &human, Some("arch-stale-rej"), t0 + 105_000).unwrap();
+    let (_, stale_occ2_reopened) =
+        load_binding_node(&store, &stale_rej_occ2.binding_id).unwrap().unwrap();
+    assert_eq!(
+        stale_occ2_reopened.execution_phase,
+        ExecutionPhase::AwaitingTriage,
+        "latest auto-resolved occurrence reopens once a newer run arrives after older rejection"
+    );
+}

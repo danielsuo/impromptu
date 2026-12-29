@@ -6667,6 +6667,14 @@
         },
         {
           "kind": "js",
+          "name": "makeFeedbackBugIcon",
+          "declaration": {
+            "name": "makeFeedbackBugIcon",
+            "module": "ui/components/icon.js"
+          }
+        },
+        {
+          "kind": "js",
           "name": "renderIconSvg",
           "declaration": {
             "name": "renderIconSvg",

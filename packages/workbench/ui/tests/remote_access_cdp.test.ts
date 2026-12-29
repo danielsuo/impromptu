@@ -19,6 +19,7 @@ const WB_DIST_DIR = join(WB_UI_DIR, 'dist');
 const REQUIRE_CDP = process.env['IMP_REQUIRE_CDP'] === '1';
 const S2B_SHOTS_DIR = process.env['IMP_S2B_SHOTS_DIR']?.trim() || '';
 const S2C_SHOTS_DIR = process.env['IMP_S2C_SHOTS_DIR']?.trim() || '';
+const PAIR_QR_SHOTS_DIR = process.env['IMP_PAIR_QR_SHOTS_DIR']?.trim() || '';
 const CHROME = findChromeBin();
 const SKIP_CDP = !CHROME && !REQUIRE_CDP ? 'Chrome binary unavailable (set IMP_REQUIRE_CDP=1 to fail closed)' : false;
 const NONCE = 'imp-cdp-nonce-remote-access';
@@ -207,6 +208,9 @@ describe('Settings Remote Access & unified Connect Phone QR pairing (CDP)', { sk
   let activeOfferShort = 'K7M4-P9Q2';
   let activeOfferScope: 'owner' | 'read_only' = 'owner';
   let activeOfferLabel = 'Phone';
+  let activeOfferBaseUrl: string | null = null;
+  let helloOverride: Record<string, unknown> | null = null;
+  let listDevicesHits = 0;
 
   interface DevRec {
     device_id: string;
@@ -231,6 +235,9 @@ describe('Settings Remote Access & unified Connect Phone QR pairing (CDP)', { sk
     raState = 'active';
     raHttpStatus = 200;
     revokeFailNext = false;
+    activeOfferBaseUrl = null;
+    helloOverride = null;
+    listDevicesHits = 0;
     devices = [
       {
         device_id: 'dev_desktop',
@@ -301,7 +308,7 @@ describe('Settings Remote Access & unified Connect Phone QR pairing (CDP)', { sk
           return;
         }
         if (u === '/api/hello') {
-          json(res, 200, { ok: true, instance_id: 'inst_cdp', auth_modes: ['device_pair'], capabilities: ['auth.device_tokens'] });
+          json(res, 200, helloOverride ?? { ok: true, instance_id: 'inst_cdp', auth_modes: ['device_pair'], capabilities: ['auth.device_tokens'] });
           return;
         }
         if (u === '/api/auth/remote-access') {
@@ -331,6 +338,7 @@ describe('Settings Remote Access & unified Connect Phone QR pairing (CDP)', { sk
           return;
         }
         if (u === '/api/auth/devices' && m === 'GET') {
+          listDevicesHits++;
           json(res, 200, { ok: true, devices });
           return;
         }
@@ -338,13 +346,14 @@ describe('Settings Remote Access & unified Connect Phone QR pairing (CDP)', { sk
           const parsed = JSON.parse(await readBody(req)) as { scope?: 'owner' | 'read_only'; label?: string };
           activeOfferScope = parsed.scope === 'read_only' ? 'read_only' : 'owner';
           activeOfferLabel = parsed.label?.trim() || 'Phone';
+          const offerBase = activeOfferBaseUrl ?? origin;
           const now = Date.now();
           json(res, 200, {
             pairing_id: 'pair_cdp_1',
             code: activeOfferShort,
             qr_code: activeOfferSecret,
-            qr_uri: `impromptu://pair?v=1&url=${encodeURIComponent(origin)}&code=${activeOfferSecret}&iid=inst_cdp`,
-            web_pair_url: `${origin}/pair#code=${activeOfferSecret}`,
+            qr_uri: `impromptu://pair?v=1&url=${encodeURIComponent(offerBase)}&code=${activeOfferSecret}&iid=inst_cdp`,
+            web_pair_url: `${offerBase}/pair#code=${activeOfferSecret}`,
             instance_id: 'inst_cdp',
             principal: 'human:owner',
             scopes: [activeOfferScope],
@@ -1181,6 +1190,164 @@ describe('Settings Remote Access & unified Connect Phone QR pairing (CDP)', { sk
         }
       }
     }
+
+    await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+    assert.deepEqual(pageErrors, []);
+    assert.deepEqual(consoleErrors, []);
+  });
+
+  it('4. task-7500: verifies QR dark-on-light quiet-zone contrast in Light & Dark, Store server URL, Copy link, and external-auth URL-only fallback', async () => {
+    resetFixture();
+    if (PAIR_QR_SHOTS_DIR) mkdirSync(PAIR_QR_SHOTS_DIR, { recursive: true });
+    const measureQr = async () =>
+      cdp.evalJs<{
+        bgLum: number;
+        rectLum: number;
+        fgLum: number;
+        contrast: number;
+        quietOk: boolean;
+        dim: number;
+        serverUrl: string;
+        serverHidden: boolean;
+        hint: string;
+        overflow: number;
+        csp: number;
+      }>(`(() => {
+        const toLum = (cssColor) => {
+          const c = document.createElement('canvas');
+          c.width = 1; c.height = 1;
+          const ctx = c.getContext('2d');
+          ctx.fillStyle = cssColor;
+          ctx.fillRect(0, 0, 1, 1);
+          const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
+          const lin = (v) => { const s = v / 255; return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); };
+          return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+        };
+        const wrap = document.querySelector('[data-part="pair-qr"]');
+        const svg = wrap.querySelector('svg');
+        const rect = svg.querySelector('rect');
+        const path = svg.querySelector('path');
+        const bgLum = toLum(getComputedStyle(wrap).backgroundColor);
+        const rectLum = toLum(getComputedStyle(rect).fill);
+        const fgLum = toLum(getComputedStyle(path).fill);
+        const hi = Math.max(rectLum, fgLum);
+        const lo = Math.min(rectLum, fgLum);
+        const vb = (svg.getAttribute('viewBox') || '').split(/\\s+/).map(Number);
+        const dim = vb[2] || 0;
+        const d = path.getAttribute('d') || '';
+        let quietOk = dim >= 29 && vb[3] === dim && d.length > 0;
+        for (const m of d.matchAll(/M(\\d+) (\\d+)h(\\d+)v1h-(\\d+)z/g)) {
+          const x = Number(m[1]), y = Number(m[2]), w = Number(m[3]);
+          if (x < 4 || y < 4 || x + w > dim - 4 || y >= dim - 4) quietOk = false;
+        }
+        const dlg = document.querySelector('#workbench-settings-pair-dialog');
+        const srvRow = document.querySelector('[data-part="pair-server-row"]');
+        return {
+          bgLum,
+          rectLum,
+          fgLum,
+          contrast: (hi + 0.05) / (lo + 0.05),
+          quietOk,
+          dim,
+          serverUrl: document.querySelector('[data-part="pair-server-url"]')?.textContent ?? '',
+          serverHidden: Boolean(srvRow?.hidden),
+          hint: document.querySelector('[data-part="pair-offer-hint"]')?.textContent ?? '',
+          overflow: Math.max(0, dlg.scrollWidth - dlg.clientWidth, document.documentElement.scrollWidth - window.innerWidth),
+          csp: window.__cspViolations.length,
+        };
+      })()`);
+
+    const saveShot = async (name: string): Promise<void> => {
+      if (!PAIR_QR_SHOTS_DIR) return;
+      await cdp.evalJs(`for (const t of document.querySelectorAll('imp-toast')) t.remove();`);
+      await sleep(300);
+      const shot = await cdp.send('Page.captureScreenshot', { format: 'png' });
+      if (typeof shot['data'] === 'string') {
+        writeFileSync(join(PAIR_QR_SHOTS_DIR, name), Buffer.from(shot['data'], 'base64'));
+      }
+    };
+
+    // (a) Active Tailscale HTTPS pairing QR at 1440x900 & 390x844 in Dark (terminal-one-dark) and Light.
+    activeOfferBaseUrl = 'https://studio.tail1234.ts.net';
+    for (const vp of [
+      { name: 'd1440', width: 1440, height: 900, mobile: false },
+      { name: 'm390', width: 390, height: 844, mobile: true },
+    ] as const) {
+      await cdp.send('Page.navigate', { url: 'about:blank' });
+      await loadAndMount(vp, 'ltr', '#connect-mobile');
+      await waitFor('document.querySelectorAll("[data-device-id]").length === 2', `${vp.name} devices loaded`);
+      await trustedClick('[data-action="pair-device"]');
+      await waitFor('Boolean(document.querySelector("#workbench-settings-pair-dialog[open]"))', `${vp.name} dialog open`);
+      await trustedClick('[data-action="pair-generate"]');
+      await waitFor('document.querySelector(\'[data-part="pair-body"]\')?.dataset.pairState === "active"', `${vp.name} offer active`);
+
+      for (const scheme of ['dark', 'light'] as const) {
+        await cdp.evalJs(`document.documentElement.dataset.scheme = ${JSON.stringify(scheme)};`);
+        await sleep(80);
+        const m = await measureQr();
+        assert.ok(m.bgLum > 0.85 && m.rectLum > 0.85, `${vp.name}/${scheme}: QR quiet zone must stay bright (bg=${m.bgLum}, rect=${m.rectLum})`);
+        assert.ok(m.fgLum < 0.08, `${vp.name}/${scheme}: QR modules must stay dark (fg=${m.fgLum})`);
+        assert.ok(m.contrast >= 12, `${vp.name}/${scheme}: QR contrast >= 12:1 (got ${m.contrast.toFixed(2)})`);
+        assert.equal(m.quietOk, true, `${vp.name}/${scheme}: 4-module quiet zone intact`);
+        assert.equal(m.serverHidden, false);
+        assert.equal(m.serverUrl, 'https://studio.tail1234.ts.net');
+        assert.equal(m.serverUrl.includes(activeOfferSecret), false);
+        assert.equal(m.hint.includes('Loopback URL'), false);
+        assert.equal(m.overflow, 0, `${vp.name}/${scheme}: 0px horizontal overflow`);
+        assert.equal(m.csp, 0, `${vp.name}/${scheme}: 0 CSP violations`);
+        await saveShot(`pair_qr_${vp.name}_${scheme}.png`);
+      }
+
+      if (vp.name === 'd1440') {
+        await trustedClick('[data-action="copy-pair-uri"]');
+        await waitFor('window.__copiedTexts.length > 0', 'copy-pair-uri copied');
+        const copied = await cdp.evalJs<string>('window.__copiedTexts[window.__copiedTexts.length - 1]');
+        assert.equal(copied, `https://studio.tail1234.ts.net/pair#code=${activeOfferSecret}`);
+      }
+    }
+
+    // (b) External-auth URL-only fallback (no auth.device_tokens, auth_modes: ['tailscale']) -> 0 listDevices calls.
+    resetFixture();
+    helloOverride = { ok: true, instance_id: 'inst_cdp', auth_modes: ['tailscale'], capabilities: ['store.http_v1'] };
+    await cdp.send('Page.navigate', { url: 'about:blank' });
+    await loadAndMount({ width: 1440, height: 900, mobile: false }, 'ltr', '#qr');
+    await cdp.evalJs(`(() => {
+      const cur = window.__ra.snap.peek();
+      window.__ra.snap.value = {
+        ...cur,
+        sections: [{
+          ...cur.sections[0],
+          fields: [
+            { ...cur.sections[0].fields[0], effectiveValue: false, source: 'default', modified: false },
+            {
+              path: 'store.http.public_url', key: 'public_url', title: 'Store Public URL', description: 'Public URL',
+              owner: { kind: 'core', id: 'store' }, control: 'text', schema: { type: 'string' },
+              defaultValue: '', effectiveValue: 'https://studio.tail1234.ts.net', source: 'user', locked: false, modified: true,
+              reload: 'restart', pendingRestart: false, door: 'two-way',
+            },
+          ],
+        }],
+      };
+    })()`);
+    await waitFor('document.querySelector(\'[data-action="show-server-qr"]\') && !document.querySelector(\'[data-action="show-server-qr"]\').hidden', 'show-server-qr visible');
+    assert.equal(listDevicesHits, 0, 'external-auth fallback must not call /api/auth/devices');
+    await trustedClick('[data-action="show-server-qr"]');
+    await waitFor('document.querySelector(\'[data-part="pair-body"]\')?.dataset.pairState === "url-only"', 'url-only dialog open');
+    for (const scheme of ['dark', 'light'] as const) {
+      await cdp.evalJs(`document.documentElement.dataset.scheme = ${JSON.stringify(scheme)};`);
+      await sleep(80);
+      const m = await measureQr();
+      assert.ok(m.bgLum > 0.85 && m.rectLum > 0.85 && m.fgLum < 0.08 && m.contrast >= 12, `url-only/${scheme}: contrast=${m.contrast}`);
+      assert.equal(m.quietOk, true);
+      assert.equal(m.serverHidden, true);
+      assert.equal(m.overflow, 0);
+      assert.equal(m.csp, 0);
+      await saveShot(`pair_url_only_d1440_${scheme}.png`);
+    }
+    await trustedClick('[data-action="copy-pair-uri"]');
+    await waitFor('window.__copiedTexts.length > 0', 'url-only copy URL');
+    const copiedUrl = await cdp.evalJs<string>('window.__copiedTexts[window.__copiedTexts.length - 1]');
+    assert.equal(copiedUrl, 'https://studio.tail1234.ts.net');
 
     await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false });
     assert.deepEqual(pageErrors, []);

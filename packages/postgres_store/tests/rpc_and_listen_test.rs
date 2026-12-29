@@ -1846,17 +1846,17 @@ async fn listen_mux_with_scope_opener_oop_and_isolation() {
         }),
     );
     let variants = [
-        "postgres://u1:p1@h1:5432/db1?sslmode=prefer&channel_binding=prefer&notify_channel=ch1&poll_ms=0",
-        "postgres://u1:p1@h2:5432/db1?sslmode=prefer&channel_binding=prefer&notify_channel=ch1&poll_ms=0",
-        "postgres://u1:p1@h1:5433/db1?sslmode=prefer&channel_binding=prefer&notify_channel=ch1&poll_ms=0",
-        "postgres://u1:p1@h1:5432/db2?sslmode=prefer&channel_binding=prefer&notify_channel=ch1&poll_ms=0",
-        "postgres://u2:p1@h1:5432/db1?sslmode=prefer&channel_binding=prefer&notify_channel=ch1&poll_ms=0",
-        "postgres://u1:p2@h1:5432/db1?sslmode=prefer&channel_binding=prefer&notify_channel=ch1&poll_ms=0",
-        "postgres://u1:p1@h1:5432/db1?sslmode=prefer&channel_binding=prefer&notify_channel=ch1&options=endpoint%3Dep-2&poll_ms=0",
+        "postgres://u1:p1@h1:5432/db1?sslmode=require&channel_binding=prefer&notify_channel=ch1&poll_ms=0",
+        "postgres://u1:p1@h2:5432/db1?sslmode=require&channel_binding=prefer&notify_channel=ch1&poll_ms=0",
+        "postgres://u1:p1@h1:5433/db1?sslmode=require&channel_binding=prefer&notify_channel=ch1&poll_ms=0",
+        "postgres://u1:p1@h1:5432/db2?sslmode=require&channel_binding=prefer&notify_channel=ch1&poll_ms=0",
+        "postgres://u2:p1@h1:5432/db1?sslmode=require&channel_binding=prefer&notify_channel=ch1&poll_ms=0",
+        "postgres://u1:p2@h1:5432/db1?sslmode=require&channel_binding=prefer&notify_channel=ch1&poll_ms=0",
+        "postgres://u1:p1@h1:5432/db1?sslmode=require&channel_binding=prefer&notify_channel=ch1&options=endpoint%3Dep-2&poll_ms=0",
         "postgres://u1:p1@h1:5432/db1?sslmode=verify-full&channel_binding=prefer&notify_channel=ch1&poll_ms=0",
-        "postgres://u1:p1@h1:5432/db1?sslmode=prefer&sslrootcert=%2Fetc%2Fssl%2Fca2.pem&channel_binding=prefer&notify_channel=ch1&poll_ms=0",
-        "postgres://u1:p1@h1:5432/db1?sslmode=prefer&channel_binding=require&notify_channel=ch1&poll_ms=0",
-        "postgres://u1:p1@h1:5432/db1?sslmode=prefer&channel_binding=prefer&notify_channel=ch2&poll_ms=0",
+        "postgres://u1:p1@h1:5432/db1?sslmode=require&sslrootcert=%2Fetc%2Fssl%2Fca2.pem&channel_binding=prefer&notify_channel=ch1&poll_ms=0",
+        "postgres://u1:p1@h1:5432/db1?sslmode=require&channel_binding=require&notify_channel=ch1&poll_ms=0",
+        "postgres://u1:p1@h1:5432/db1?sslmode=require&channel_binding=prefer&notify_channel=ch2&poll_ms=0",
     ];
     let mut held = Vec::new();
     for uri in variants {

@@ -1782,7 +1782,7 @@ async fn plugin_host_enforces_turn_store_and_agent_services_init_skips_ro_writes
     drop(mixed_svc);
 
     // 2. PluginHost::call_rpc enforces TurnStoreScope, preserves args verbatim, scopes
-    //    trusted["stores"] to allowed_read U allowed_write, and rejects raw paths/URIs from agents.
+    //    trusted["stores"] to allowed_read U allowed_write, and rejects raw paths/URIs/memory.
     const NAME: &str = "inproc_turn_store_host_probe";
     const MANIFEST: &str = r#"
 name = "inproc_turn_store_host_probe"
@@ -1840,12 +1840,17 @@ door = "two_way"
     write_file(&pdir.join("plugin.toml"), MANIFEST);
     let spec = load_spec_from_path(&pdir, None).unwrap();
     upsert_plugin_spec(&reg_store, &Caller::new("human:owner"), &spec, "builtin").unwrap();
-    let host_target = dir.path().join("host-primary.db").to_string_lossy().into_owned();
+    let host_target_path = dir.path().join("host-primary.db");
+    write_file(&host_target_path, "");
+    let host_target = host_target_path.to_string_lossy().into_owned();
+    let host_symlink_path = dir.path().join("host-primary-link.db");
+    std::os::unix::fs::symlink(&host_target_path, &host_symlink_path).unwrap();
+    let host_symlink = host_symlink_path.to_string_lossy().into_owned();
     let mut extra_env = BTreeMap::new();
     extra_env.insert("IMP_STORE_PATH".into(), host_target.clone());
     let (host, _) = build_store_host(
         &reg_store,
-        PluginHostConfig { extra_env, ..Default::default() },
+        PluginHostConfig { extra_env: extra_env.clone(), ..Default::default() },
     );
     host.reconcile_once().await.unwrap();
 
@@ -1921,48 +1926,150 @@ door = "two_way"
             .unwrap_err();
         assert!(err.contains("permission denied") && !err.contains("s3cr3t_pw"), "{err}");
     }
-    // Agent raw path without turn_store is rejected; human UI relay & matching host target pass.
-    let agent_raw = host
-        .call_rpc(
-            NAME,
-            METHOD_TOOLS_CALL,
+    // Unscoped tools/call (no turn_store, no trusted["stores"], no set_store_bindings) rejects
+    // raw paths, matching host targets, symlinks, memory targets, and URIs for both human and
+    // agent callers (including config.principal fallback) without forwarding to the child plugin.
+    let (human_host, _) = build_store_host(
+        &reg_store,
+        PluginHostConfig {
+            principal: Some("human:alice".into()),
+            extra_env,
+            ..Default::default()
+        },
+    );
+    human_host.reconcile_once().await.unwrap();
+    let seen_before_unscoped = seen.lock().unwrap().len();
+    let human_bad = [
+        "/tmp/ui-selected.db",
+        host_target.as_str(),
+        host_symlink.as_str(),
+        "memory",
+        ":memory:",
+        "store:memory",
+        "postgres://user:s3cr3t@host/db",
+    ];
+    for bad in human_bad {
+        let explicit_err = host
+            .call_rpc(
+                NAME,
+                METHOD_TOOLS_CALL,
+                json!({
+                    "name": "probe_read",
+                    "args": { "store": bad },
+                    "turn": 0,
+                    "trusted": { "caller": "human:alice", "principal": "human:alice" }
+                }),
+                Some(Duration::from_secs(2)),
+            )
+            .await
+            .expect_err(&format!("explicit human:alice must reject {bad}"));
+        assert!(
+            explicit_err.contains("permission denied") && !explicit_err.contains("s3cr3t"),
+            "explicit human {bad}: {explicit_err}"
+        );
+        let fallback_err = human_host
+            .call_rpc(
+                NAME,
+                METHOD_TOOLS_CALL,
+                json!({
+                    "name": "probe_read",
+                    "args": { "store": bad },
+                    "turn": 0
+                }),
+                Some(Duration::from_secs(2)),
+            )
+            .await
+            .expect_err(&format!("config.principal human:alice must reject {bad}"));
+        assert!(
+            fallback_err.contains("permission denied") && !fallback_err.contains("s3cr3t"),
+            "fallback human {bad}: {fallback_err}"
+        );
+    }
+    for bad in [
+        host_target.as_str(),
+        host_symlink.as_str(),
+        "/tmp/evil.db",
+        "memory",
+        "postgres://user:s3cr3t@host/db",
+    ] {
+        let agent_err = host
+            .call_rpc(
+                NAME,
+                METHOD_TOOLS_CALL,
+                json!({
+                    "name": "probe_read",
+                    "args": { "store": bad },
+                    "turn": 0,
+                    "trusted": { "caller": "agent:worker", "principal": "agent:worker" }
+                }),
+                Some(Duration::from_secs(2)),
+            )
+            .await
+            .expect_err(&format!("agent:worker must reject {bad}"));
+        assert!(
+            agent_err.contains("permission denied") && !agent_err.contains("s3cr3t"),
+            "agent {bad}: {agent_err}"
+        );
+    }
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        seen_before_unscoped,
+        "rejected unscoped raw-target calls must forward 0 RPCs to the child plugin"
+    );
+
+    // Unscoped omitted args.store and valid canonical alias still pass through without injecting
+    // trusted["stores"].
+    for (label, target_host, payload) in [
+        (
+            "human omitted store",
+            &host,
             json!({
                 "name": "probe_read",
-                "args": { "store": "/tmp/evil.db" },
+                "args": {},
+                "turn": 0,
+                "trusted": { "caller": "human:alice", "principal": "human:alice" }
+            }),
+        ),
+        (
+            "human default alias",
+            &host,
+            json!({
+                "name": "probe_read",
+                "args": { "store": "default" },
+                "turn": 0,
+                "trusted": { "caller": "human:alice", "principal": "human:alice" }
+            }),
+        ),
+        (
+            "fallback human default alias",
+            &human_host,
+            json!({
+                "name": "probe_read",
+                "args": { "store": "default" },
+                "turn": 0
+            }),
+        ),
+        (
+            "agent default alias",
+            &host,
+            json!({
+                "name": "probe_read",
+                "args": { "store": "default" },
                 "turn": 0,
                 "trusted": { "caller": "agent:worker", "principal": "agent:worker" }
             }),
-            Some(Duration::from_secs(2)),
-        )
-        .await
-        .unwrap_err();
-    assert!(agent_raw.contains("permission denied"), "{agent_raw}");
-    host.call_rpc(
-        NAME,
-        METHOD_TOOLS_CALL,
-        json!({
-            "name": "probe_read",
-            "args": { "store": "/tmp/ui-selected.db" },
-            "turn": 0,
-            "trusted": { "caller": "human:alice", "principal": "human:alice" }
-        }),
-        Some(Duration::from_secs(2)),
-    )
-    .await
-    .expect("human UI relay preserved when turn_store/stores absent");
-    host.call_rpc(
-        NAME,
-        METHOD_TOOLS_CALL,
-        json!({
-            "name": "probe_read",
-            "args": { "store": host_target },
-            "turn": 0,
-            "trusted": { "caller": "agent:worker", "principal": "agent:worker" }
-        }),
-        Some(Duration::from_secs(2)),
-    )
-    .await
-    .expect("matching host store_target preserved for views_graduate");
+        ),
+    ] {
+        target_host
+            .call_rpc(NAME, METHOD_TOOLS_CALL, payload.clone(), Some(Duration::from_secs(2)))
+            .await
+            .unwrap_or_else(|e| panic!("{label} should pass through: {e}"));
+        let g = seen.lock().unwrap();
+        let last = g.last().unwrap();
+        assert_eq!(last, &payload, "{label} must stay untouched");
+        assert!(last.pointer("/trusted/stores").is_none(), "{label}: {last}");
+    }
+    human_host.shutdown().await;
 
     // 3. Authoritative host-bound per-alias bindings (set_store_bindings) override caller stores,
     //    redact Debug secrets, scope to allowed_read U allowed_write, and enforce write/ro gates.
@@ -2071,6 +2178,24 @@ door = "two_way"
         .await
         .unwrap_err();
     assert!(ro_w.contains("permission denied") && ro_w.contains("read-only"), "{ro_w}");
+    let unknown_alias = host
+        .call_rpc(
+            NAME,
+            METHOD_TOOLS_CALL,
+            json!({
+                "name": "probe_read",
+                "args": { "store": "ghost" },
+                "turn": 5,
+                "trusted": { "caller": "human:alice", "principal": "human:alice" }
+            }),
+            Some(Duration::from_secs(2)),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        unknown_alias.contains("permission denied") && unknown_alias.contains("unknown store"),
+        "{unknown_alias}"
+    );
 
     // 4. resolve_turn_store opens host-configured trusted["stores"] targets without StoreRouter,
     //    preserves per-alias caller/mode, and rejects auth_token without socket & UID mismatch.
@@ -2250,12 +2375,13 @@ door = "read"
         "allowed_write": ["personal"],
     });
 
-    // Non-envelope RPCs pass through verbatim with zero injected tokens/targets and accept
-    // non-object `trusted` fields such as `true`.
+    // Non-envelope RPCs pass through verbatim with zero injected tokens/targets, ignore
+    // `args.store`, and accept non-object `trusted` fields such as `true`.
     for (label, payload) in [
         ("custom turn_store", json!({ "trusted": { "turn_store": personal_scope } })),
         ("custom stores null", json!({ "trusted": { "stores": null } })),
         ("custom trusted bool", json!({ "trusted": true, "msg": "hi" })),
+        ("custom raw args.store", json!({ "args": { "store": "/tmp/raw-custom.db" } })),
     ] {
         Box::pin(host.call_rpc(NAME, CUSTOM_METHOD, payload.clone(), to))
             .await
@@ -2273,6 +2399,16 @@ door = "read"
         ("blank-name tools/call", METHOD_TOOLS_CALL, json!({ "name": "  ", "trusted": { "turn_store": team_a_scope } })),
         ("bare event/handle", METHOD_EVENT_HANDLE, json!({})),
         ("blank-kind event/handle", METHOD_EVENT_HANDLE, json!({ "kind": "", "trusted": { "stores": null } })),
+        (
+            "event/handle raw args.store",
+            METHOD_EVENT_HANDLE,
+            json!({
+                "kind": "turn.start",
+                "turn": 0,
+                "args": { "store": "/tmp/raw-event.db" },
+                "trusted": { "caller": "human:alice", "principal": "human:alice" }
+            }),
+        ),
         (
             "caller-only tools/call",
             METHOD_TOOLS_CALL,

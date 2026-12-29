@@ -243,8 +243,21 @@ impl std::fmt::Debug for EngineOpts {
             .field("timeout", &self.timeout)
             .field("skills", &self.skills)
             .field("bashrc", &self.bashrc)
-            .field("store", &self.store)
-            .field("stores", &self.stores)
+            .field(
+                "store",
+                &self
+                    .store
+                    .as_deref()
+                    .map(impromptu_core::state::redact_store_path),
+            )
+            .field(
+                "stores",
+                &self
+                    .stores
+                    .iter()
+                    .map(|s| impromptu_core::state::redact_uri_passwords_in_text(s))
+                    .collect::<Vec<_>>(),
+            )
             .field("principal", &self.principal)
             .field("scope_id", &self.scope_id)
             .field(

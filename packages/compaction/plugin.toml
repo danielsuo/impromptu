@@ -17,8 +17,10 @@ additionalProperties = false
 "x-description" = "Context window compaction thresholds, strategy, and checkpoint behavior."
 
 [config_schema.properties]
-model = { type = ["string", "null"], minLength = 1, title = "Compaction model", description = "Optional model identifier used for compaction summarization.", "x-reload" = "hot" }
+model = { type = ["string", "null"], minLength = 1, title = "Compaction model key", description = "Optional model identifier key used for per-model compaction state and learned context caps (built-in strategies are deterministic and do not call an LLM).", "x-reload" = "hot" }
 threshold_tokens = { type = ["integer", "null"], minimum = 1, title = "Threshold tokens", description = "Token count at which automatic context compaction triggers.", "x-reload" = "hot" }
+background_threshold_ratio = { type = "number", minimum = 0.10, maximum = 0.95, default = 0.70, title = "Background threshold ratio", description = "Fraction of the effective context window at which background compaction starts (must be strictly less than blocking_threshold_ratio).", "x-reload" = "hot" }
+blocking_threshold_ratio = { type = "number", minimum = 0.11, maximum = 1.0, default = 0.88, title = "Blocking threshold ratio", description = "Fraction of the effective context window at which synchronous blocking compaction triggers (must be strictly greater than background_threshold_ratio).", "x-reload" = "hot" }
 role_thresholds = { type = "object", additionalProperties = { type = "integer", minimum = 1 }, default = {}, title = "Per-role thresholds", description = "Per-role compaction token threshold overrides keyed by role name.", "x-reload" = "hot" }
 compaction_limit = { type = ["integer", "null"], minimum = 1, title = "Compaction limit", description = "Optional maximum number of compactions permitted per session.", "x-reload" = "hot" }
 strategy = { type = "string", enum = ["cache_preserving", "structured_checkpoint", "observational_memory", "token_budget_eviction"], default = "cache_preserving", title = "Compaction strategy", description = "Algorithm used to compact conversation history when threshold_tokens is exceeded.", "x-reload" = "hot" }

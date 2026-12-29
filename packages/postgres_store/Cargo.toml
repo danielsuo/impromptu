@@ -75,6 +75,7 @@ tokio-postgres = { workspace = true, optional = true }
 tokio-postgres-rustls = { workspace = true, optional = true }
 tokio-util.workspace = true
 toml_edit.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 impromptu_store.workspace = true

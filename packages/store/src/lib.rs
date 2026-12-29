@@ -38,13 +38,16 @@ pub use adapter::{
     caller_for_store_ctx, format_store_uri, is_memory_target, is_remote_store_target,
     parse_store_override, parse_store_uri_scheme, parse_stores_value, read_identity_principal,
     redact_json_uri_passwords_in_place, redact_store_path, redact_store_uri,
-    redact_uri_passwords_in_text,
-    resolve_configured_store_path, resolve_configured_store_target, AttachedBackend,
+    redact_store_url_secrets, redact_uri_passwords_in_text, read_store_secret_file,
+    resolve_configured_store_path, resolve_configured_store_target,
+    resolve_store_url_from_env_lookup, AttachedBackend,
     AttachedBackendWatch, AttachedStore, CoreStoreSection,
     ResolvedStoreTarget, StoreAdapter, StoreAttachment, StoreAttachmentInfo, StoreBackendKind,
     GraphSchemaMode, StoreConfig, StoreHandle, StorePluginSection, resolve_store_schema_mode,
-    DEFAULT_STORE_ALIAS, DRIVERLESS_BACKEND_ERR_MARKER, REDACTED_URI_PASSWORD,
-    STORE_BACKEND_ENV_SCOPE, STORE_BACKEND_ENV_TARGET,
+    DEFAULT_STORE_ALIAS, DRIVERLESS_BACKEND_ERR_MARKER, MAX_STORE_SECRET_FILE_BYTES,
+    REDACTED_URI_PASSWORD, STORE_BACKEND_ENV_SCOPE, STORE_BACKEND_ENV_TARGET,
+    STORE_ENV_PASSWORD_FILE, STORE_ENV_TOKEN, STORE_ENV_TOKEN_FILE, STORE_ENV_URL,
+    STORE_ENV_URL_FILE,
 };
 pub use backend::{
     advance_events_page_cursor, apply_json_merge_patch, build_event, build_event_with_op_id,
@@ -243,7 +246,8 @@ pub use store::{
     commit_fresh_numbered_result, human_caller, next_numbered_id,
     query_recent_nodes, resolve_store_db_path, store_caller, store_emit_func, validate_identifier,
     is_ephemeral_temp_target, EphemeralStore, EphemeralStoreDir, EphemeralStoreMode,
-    HookedStoreBackend, NoopBackend, Store, StoreError, StoreOpener, StoreTarget,
+    HookedStoreBackend, NoopBackend, RedactedStoreUrl, Store, StoreError, StoreOpener,
+    StoreTarget,
     DEFAULT_STORE_DB_NAME,
 };
 pub use tags::{

@@ -1158,11 +1158,11 @@ impl ReviewGate {
         {
             return Ok(Output::default());
         }
-        let explicit_req = explicit_required_approvals(&task.body);
-        if explicit_req == Some(0) {
+        let desired =
+            explicit_required_approvals(&task.body).unwrap_or(self.default_required_approvals);
+        if desired == 0 {
             return Ok(Output::default());
         }
-        let desired = explicit_req.unwrap_or(self.default_required_approvals).max(1);
 
         let candidates = self.resolve_candidates(sf).await?;
         if candidates.is_empty() {
@@ -1349,7 +1349,7 @@ impl ReviewGate {
                 })
                 .flatten();
             let tally = self.compute_tally(&task.id, &meta, &ops, min_approval_ts, sf).await?;
-            let needed = tally.required.max(1);
+            let needed = tally.required;
             if tally.changes_by.is_empty() && tally.approvers.len() >= needed {
                 append_status_flip_ops(&mut ops, &task, STATUS_APPROVED_NAME);
                 let approvers: Vec<String> = tally.approvers.into_iter().collect();

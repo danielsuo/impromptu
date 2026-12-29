@@ -540,15 +540,12 @@ impl LeaseValidator {
 
         let caller = ctx.caller.principal.trim();
         let is_store = is_store_principal(caller);
-        let untrusted = ctx.auth.provenance == Some(CommitProvenance::UntrustedData)
-            || ctx.meta.provenance == Some(CommitProvenance::UntrustedData);
-        if untrusted {
+        let clamped_prov = super::engine::clamp_provenance(ctx.auth.provenance, ctx.meta.provenance);
+        if clamped_prov == Some(CommitProvenance::UntrustedData) {
             return Err(deny(format!(
                 "untrusted provenance cannot modify lease nodes (caller '{caller}')"
             )));
         }
-        let is_admin_human =
-            is_human_principal(caller) && ctx.auth.privilege >= CommitPrivilege::Admin;
 
         for nid in &lease_ids {
             if is_reserved_store_lease_id(nid) && !is_store {
@@ -674,11 +671,57 @@ impl LeaseValidator {
         }
 
         let now_ms = ctx.server_now_ms;
+        let mut is_admin_human_cache = None;
         for (nid, entry) in &projected {
+            let is_admin_human = if entry.ever_deleted && !is_store {
+                match is_admin_human_cache {
+                    Some(v) => v,
+                    None => {
+                        let v = resolve_lease_admin_human(
+                            caller,
+                            ctx.auth.multi_user,
+                            ctx.auth.privilege,
+                            clamped_prov,
+                            state,
+                        )
+                        .await?;
+                        *is_admin_human_cache.insert(v)
+                    }
+                }
+            } else {
+                false
+            };
             validate_lease_transition(nid, entry, caller, is_store, is_admin_human, now_ms)?;
         }
         Ok(())
     }
+}
+
+async fn resolve_lease_admin_human(
+    caller: &str,
+    ctx_multi_user: bool,
+    auth_priv: CommitPrivilege,
+    clamped_prov: Option<CommitProvenance>,
+    state: &Option<StateFn>,
+) -> Result<bool, CommitError> {
+    if !is_human_principal(caller) || auth_priv < CommitPrivilege::Admin {
+        return Ok(false);
+    }
+    let owner_req =
+        auth_priv == CommitPrivilege::Owner && clamped_prov == Some(CommitProvenance::Request);
+    let default_human = super::engine::is_default_human(caller);
+    if !owner_req && !default_human {
+        return Ok(true);
+    }
+    if ctx_multi_user {
+        if owner_req {
+            return Ok(false);
+        }
+        return super::engine::allows_legacy_default_human_owner(caller, auth_priv, state).await;
+    }
+    Ok(!super::is_effective_multi_user_state(state)
+        .await
+        .map_err(CommitError::Backend)?)
 }
 
 fn validate_lease_transition(

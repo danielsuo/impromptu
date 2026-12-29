@@ -109,14 +109,6 @@ fn default_blocking_threshold_ratio() -> f64 {
     DEFAULT_BLOCKING_THRESHOLD_RATIO
 }
 
-fn is_default_background_threshold_ratio(v: &f64) -> bool {
-    (*v - DEFAULT_BACKGROUND_THRESHOLD_RATIO).abs() <= f64::EPSILON
-}
-
-fn is_default_blocking_threshold_ratio(v: &f64) -> bool {
-    (*v - DEFAULT_BLOCKING_THRESHOLD_RATIO).abs() <= f64::EPSILON
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TwoTierThresholds {
     pub background_tokens: u32,
@@ -129,16 +121,10 @@ pub struct CompactionConfig {
     pub model: Option<String>,
     #[schemars(range(min = 1))]
     pub threshold_tokens: Option<usize>,
-    #[serde(
-        default = "default_background_threshold_ratio",
-        skip_serializing_if = "is_default_background_threshold_ratio"
-    )]
+    #[serde(default = "default_background_threshold_ratio")]
     #[schemars(range(min = 0.10, max = 0.95))]
     pub background_threshold_ratio: f64,
-    #[serde(
-        default = "default_blocking_threshold_ratio",
-        skip_serializing_if = "is_default_blocking_threshold_ratio"
-    )]
+    #[serde(default = "default_blocking_threshold_ratio")]
     #[schemars(range(min = 0.11, max = 1.0))]
     pub blocking_threshold_ratio: f64,
     /// Per-role threshold overrides (`role -> tokens`, each `>= 1`), typically set under

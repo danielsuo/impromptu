@@ -129,7 +129,7 @@ const MSG_TAG_EXCLUDE: SearchTagExclude = {
 export const THREAD_SEARCH_TAGS: readonly PageSearchTag[] = Object.freeze([
   { tag: 'unread', description: 'Unread replies in this thread', icon: UNREAD_BADGE_ICON, alwaysShow: true },
   { tag: 'working', description: 'Active agent turn', icon: 'bot', alwaysShow: true },
-  { tag: 'waiting:me', description: 'Waiting on you', icon: 'hourglass', alwaysShow: true },
+  { tag: 'waiting:me', description: 'Needs you', icon: 'hourglass', alwaysShow: true },
   { tag: 'waiting', description: 'Has active wait', icon: 'hourglass' },
   { tag: 'mention', description: 'Mentions you', icon: MENTION_BADGE_ICON, alwaysShow: true },
   { tag: 'attachment', description: 'Has attachment', icon: 'paperclip', alwaysShow: true },
@@ -983,7 +983,7 @@ export function createWaitingFilterChip(
   icon.setAttribute('aria-hidden', 'true');
   const label = doc.createElement('span');
   label.dataset['part'] = 'waiting-label';
-  label.textContent = 'Waiting on me';
+  label.textContent = 'Needs you';
   const countEl = doc.createElement('imp-badge') as ImpBadge;
   countEl.dataset['part'] = 'waiting-count';
   countEl.variant = 'solid';
@@ -1003,7 +1003,7 @@ export function createWaitingFilterChip(
     const iconName = active ? 'check' : 'hourglass';
     const countText = has ? String(n) : '';
     const countAttr = String(n);
-    const ariaLabel = has ? `Waiting on me (${n})` : 'Waiting on me';
+    const ariaLabel = has ? `Needs you (${n})` : 'Needs you';
     syncing = true;
     try {
       if (chip.selected !== active) chip.selected = active;

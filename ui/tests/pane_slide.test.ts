@@ -5,6 +5,7 @@
  * first-party Workbench/Flywheel/Diff callers + skills/specs.
  */
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { dirname, extname, resolve } from 'node:path';
@@ -674,9 +675,27 @@ describe('pane slide-in/out motion & component contract (unit)', () => {
     assert.equal(isRtl(el as unknown as HTMLElement), false);
     assert.equal(doc.computedStyleCalls, 2);
 
-    // 7. Static shell HTML carries default dir="ltr".
+    // 7. Static shell HTML carries default dir="ltr" and canonical zero-CLS boot skeleton + CSP hash.
     const shellHtml = readFileSync(resolve(UI_DIR, 'dist/shell.html'), 'utf8');
     assert.match(shellHtml, /<html\b[^>]*\bdir="ltr"/, 'ui/dist/shell.html must set default dir="ltr"');
+    const assetPackRs = readFileSync(resolve(UI_DIR, 'src/asset_pack.rs'), 'utf8');
+    const extractRustConst = (name: string): string => {
+      const m = new RegExp(`\\bconst\\s+${name}:\\s*&str\\s*=\\s*"((?:[^"\\\\]|\\\\[\\s\\S])*)"\\s*;`).exec(assetPackRs);
+      assert.ok(m, `missing ${name} in ui/src/asset_pack.rs`);
+      return m[1]!.replace(/\\\r?\n[ \t]*/g, '').replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+    };
+    const skelCss = extractRustConst('SHELL_SKELETON_CSS');
+    const skelHtml = extractRustConst('SHELL_SKELETON_HTML');
+    assert.ok(shellHtml.includes(`<style>${skelCss}</style>`), 'ui/dist/shell.html must embed SHELL_SKELETON_CSS');
+    assert.ok(
+      shellHtml.includes(`<div id="imp-root" data-imp-shell="mvp">${skelHtml}</div>`),
+      'ui/dist/shell.html must embed SHELL_SKELETON_HTML inside #imp-root',
+    );
+    const skelHash = `'sha256-${createHash('sha256').update(skelCss).digest('base64')}'`;
+    assert.ok(
+      shellHtml.includes(`style-src 'self' ${skelHash};`),
+      `ui/dist/shell.html CSP must pin exact skeleton style-src hash ${skelHash}`,
+    );
   });
 
   it('wires CSS exit hooks, deletes obsolete peek keyframes, and codifies the contract in skills & specs', () => {

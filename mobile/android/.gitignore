@@ -1,0 +1,18 @@
+# Local SDK paths, signing overrides, and secrets (never commit)
+local.properties
+*.jks
+*.keystore
+*.p12
+
+# Gradle, Kotlin, and Android build outputs
+.gradle/
+.kotlin/
+build/
+app/build/
+*.apk
+*.aab
+*.ap_
+
+# IDE metadata
+.idea/
+*.iml

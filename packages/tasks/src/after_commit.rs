@@ -342,13 +342,9 @@ impl ReviewGateAfterCommitHandler {
     }
 
     fn effective_required(&self, body: &Value, reviewer_count: usize) -> usize {
-        if let Some(req) = explicit_required_approvals(body) {
-            return req;
-        }
-        if reviewer_count > 0 {
-            reviewer_count
-        } else {
-            self.config.default_required_approvals.max(1)
+        match explicit_required_approvals(body) {
+            Some(req) => req,
+            None => reviewer_count.max(self.config.default_required_approvals),
         }
     }
 
@@ -415,13 +411,11 @@ impl ReviewGateAfterCommitHandler {
             if !existing_rev_in.is_empty() || !existing_rev_out.is_empty() {
                 return Ok(None);
             }
-            let explicit_req = explicit_required_approvals(&task.body);
-            if explicit_req == Some(0) {
+            let desired = explicit_required_approvals(&task.body)
+                .unwrap_or(handler.config.default_required_approvals);
+            if desired == 0 {
                 return Ok(None);
             }
-            let desired = explicit_req
-                .unwrap_or(handler.config.default_required_approvals)
-                .max(1);
 
             let candidates = handler.resolve_candidates(store)?;
             if candidates.is_empty() {
@@ -761,7 +755,7 @@ impl ReviewGateAfterCommitHandler {
                         approvers.extend(app_ctrls.into_iter().map(|(a, _)| a));
                     }
                 }
-                let needed = handler.effective_required(&task.body, reviewers.len()).max(1);
+                let needed = handler.effective_required(&task.body, reviewers.len());
                 if changes_by.is_empty() && approvers.len() >= needed {
                     append_status_flip_ops(
                         &mut ops,

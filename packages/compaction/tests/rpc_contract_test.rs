@@ -60,6 +60,32 @@ fn compaction_manifest_matches_contract_constants() {
     assert_eq!(doc["version"].as_str(), Some(contract::PLUGIN_VERSION));
     assert_eq!(doc["rpc_version"].as_integer(), Some(contract::RPC_VERSION as i64));
 
+    let manifest_props = doc["config_schema"]["properties"]
+        .as_table()
+        .expect("plugin.toml [config_schema.properties]");
+    let rust_schema = contract::config_schema();
+    let rust_props = rust_schema["properties"]
+        .as_object()
+        .expect("CompactionConfig schema properties");
+    let manifest_keys: std::collections::BTreeSet<&str> =
+        manifest_props.keys().map(String::as_str).collect();
+    let rust_keys: std::collections::BTreeSet<&str> =
+        rust_props.keys().map(String::as_str).collect();
+    assert_eq!(
+        manifest_keys, rust_keys,
+        "plugin.toml [config_schema.properties] must match CompactionConfig fields"
+    );
+    let bg = &manifest_props["background_threshold_ratio"];
+    assert_eq!(
+        (bg["default"].as_float(), bg["minimum"].as_float(), bg["maximum"].as_float()),
+        (Some(0.70), Some(0.10), Some(0.95))
+    );
+    let blk = &manifest_props["blocking_threshold_ratio"];
+    assert_eq!(
+        (blk["default"].as_float(), blk["minimum"].as_float(), blk["maximum"].as_float()),
+        (Some(0.88), Some(0.11), Some(1.0))
+    );
+
     fn str_list(v: &toml::Value) -> Vec<&str> {
         v.as_array()
             .expect("expected TOML array")

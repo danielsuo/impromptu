@@ -435,6 +435,7 @@ fn build_static_host(
 
     let (plugin_packs, disabled_plugins) =
         impromptu::builtins::resolve_oss_static_plugin_packs(explicit_config)?;
+    let enabled_plugins: Vec<&str> = plugin_packs.iter().map(|(plugin, _)| *plugin).collect();
     let has_shell_boot = (impromptu_ui_assets::lookup_asset)("ui/shell_boot.js").is_some();
     let shell_html = Bytes::from(build_static_shell_html(&hash, has_shell_boot, base_path));
     let mut builder = StaticUiHost::builder(cfg)
@@ -452,6 +453,7 @@ fn build_static_host(
                 .into_iter()
                 .map(|(plugin, assets)| resolve_embedded_plugin_pack(plugin, assets)),
         )
+        .enabled_plugins(enabled_plugins)
         .disabled_plugins(disabled_plugins);
     for idx in 0..impromptu_ui_assets::asset_count() {
         if let Some((path, bytes)) = impromptu_ui_assets::asset_at(idx) {

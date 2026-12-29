@@ -318,6 +318,7 @@ fn store_section_switches_between_sqlite_plugin_and_memory() {
         path: None,
         schema_mode: None,
         plugins,
+        ..Default::default()
     };
     let resolved = plugin_cfg.resolve_primary_target_with_env(None, None, None).unwrap();
     assert_eq!(resolved.kind, StoreBackendKind::Plugin("remote_store".into()));
@@ -2028,4 +2029,183 @@ async fn m2_2a25_watcher_shared_store_actor_node_revocation() {
     assert_eq!(spy.meta_reads.load(Ordering::SeqCst), 0);
     stop.cancel();
     let _ = task.await;
+}
+
+#[test]
+fn store_target_redaction_and_multi_backend_config_resolution() {
+    use impromptu_store::{
+        read_store_secret_file, redact_store_url_secrets, MemoryStoreOpener, RedactedStoreUrl,
+        STORE_ENV_URL, STORE_ENV_URL_FILE,
+    };
+
+    let pw = "supersecret_store_7487";
+    let tok = "tok_secret_7487";
+    let raw = format!(
+        "postgres://user:{pw}@db.example.com:5432/imp?sslmode=verify-full&password={pw}&token={tok}&api_key={tok}#access_token={tok}&note=ok"
+    );
+    let wrapped = RedactedStoreUrl::new(&raw);
+    assert_eq!(wrapped.expose(), raw);
+    for rendered in [wrapped.redacted(), format!("{wrapped}"), format!("{wrapped:?}")] {
+        assert!(!rendered.contains(pw), "leaked pw: {rendered}");
+        assert!(!rendered.contains(tok), "leaked tok: {rendered}");
+        assert!(rendered.contains("sslmode=verify-full"), "{rendered}");
+        assert!(rendered.contains("<redacted>"), "{rendered}");
+    }
+    assert_eq!(
+        redact_store_url_secrets(&wrapped.redacted()),
+        wrapped.redacted(),
+        "redaction must be idempotent"
+    );
+    assert_eq!(redact_store_url_secrets("/tmp/local/store.db"), "/tmp/local/store.db");
+
+    let parsed_pg = StoreTarget::parse(&raw).unwrap();
+    assert!(parsed_pg.is_postgres() && !parsed_pg.is_http());
+    assert_eq!(parsed_pg.scheme(), Some("postgres"));
+    assert_eq!(parsed_pg.backend_kind().unwrap(), StoreBackendKind::Plugin("postgres".into()));
+    assert!(!format!("{parsed_pg:?}").contains(pw) && !format!("{parsed_pg}").contains(tok));
+    let mem_err = MemoryStoreOpener.open(&parsed_pg).expect_err("memory rejects uri");
+    assert!(!mem_err.contains(pw) && !mem_err.contains(tok), "{mem_err}");
+
+    for (input, want_kind, want_http, want_pg) in [
+        ("sqlite:///tmp/a.db", StoreBackendKind::Sqlite, false, false),
+        ("/tmp/a.db", StoreBackendKind::Sqlite, false, false),
+        ("memory://", StoreBackendKind::Memory, false, false),
+        (":memory:", StoreBackendKind::Memory, false, false),
+        ("http://127.0.0.1:7710", StoreBackendKind::Plugin("http".into()), true, false),
+        ("https://store.example.com", StoreBackendKind::Plugin("http".into()), true, false),
+        ("postgresql://u@db.example.com/imp", StoreBackendKind::Plugin("postgres".into()), false, true),
+        ("custom://bucket/ns", StoreBackendKind::Plugin("custom".into()), false, false),
+    ] {
+        let t = StoreTarget::parse(input).unwrap_or_else(|e| panic!("parse {input}: {e}"));
+        assert_eq!(t.backend_kind().unwrap(), want_kind, "{input}");
+        assert_eq!(t.is_http(), want_http, "{input}");
+        assert_eq!(t.is_postgres(), want_pg, "{input}");
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let url_file = tmp.path().join("store.url");
+    let pg_url = format!("postgres://user:{pw}@db.example.com:5432/imp?sslmode=verify-full");
+    std::fs::write(&url_file, format!("{pg_url}\n")).unwrap();
+
+    let empty_file = tmp.path().join("empty.url");
+    std::fs::write(&empty_file, "   \n").unwrap();
+    let ctrl_file = tmp.path().join("ctrl.url");
+    std::fs::write(&ctrl_file, format!("{pg_url}\nextra")).unwrap();
+    let big_file = tmp.path().join("big.url");
+    std::fs::write(&big_file, "a".repeat(70 * 1024)).unwrap();
+    assert!(read_store_secret_file("u", &tmp.path().join("missing")).is_err());
+    assert!(read_store_secret_file("u", tmp.path()).is_err());
+    assert!(read_store_secret_file("u", &empty_file).is_err());
+    assert!(read_store_secret_file("u", &big_file).is_err());
+    let ctrl_err = read_store_secret_file("u", &ctrl_file).unwrap_err();
+    assert!(!ctrl_err.contains(pw), "{ctrl_err}");
+
+    let sqlite_cfg = tmp.path().join("sqlite.toml");
+    let sqlite_db = tmp.path().join("nested.db");
+    std::fs::write(
+        &sqlite_cfg,
+        format!("[store.sqlite]\npath = {:?}\n", sqlite_db.to_string_lossy()),
+    )
+    .unwrap();
+    let sec = CoreStoreSection::load_from_path(Some(&sqlite_cfg)).unwrap();
+    let no_env = |_: &str| None::<String>;
+    let r_sq = sec.resolve_primary_target_with_env_lookup(None, None, None, no_env).unwrap();
+    assert_eq!(r_sq.kind, StoreBackendKind::Sqlite);
+    assert_eq!(r_sq.target.as_deref(), Some(sqlite_db.to_string_lossy().as_ref()));
+
+    // IMP_STORE_URL overrides [store]; CLI override beats IMP_STORE_URL.
+    let r_env = sec
+        .resolve_primary_target_with_env_lookup(None, None, None, |k| {
+            (k == STORE_ENV_URL).then(|| pg_url.clone())
+        })
+        .unwrap();
+    assert_eq!(r_env.kind, StoreBackendKind::Plugin("postgres".into()));
+    assert_eq!(r_env.target.as_deref(), Some(pg_url.as_str()));
+
+    let r_cli = sec
+        .resolve_primary_target_with_env_lookup(Some("https://store.example.com"), None, None, |k| {
+            (k == STORE_ENV_URL).then(|| pg_url.clone())
+        })
+        .unwrap();
+    assert_eq!(r_cli.kind, StoreBackendKind::Plugin("http".into()));
+    assert_eq!(r_cli.target.as_deref(), Some("https://store.example.com"));
+
+    // IMP_STORE_URL_FILE loads cleanly; combining with IMP_STORE_URL fails closed.
+    let r_uf = sec
+        .resolve_primary_target_with_env_lookup(None, None, None, |k| {
+            (k == STORE_ENV_URL_FILE).then(|| url_file.to_string_lossy().into_owned())
+        })
+        .unwrap();
+    assert_eq!(r_uf.target.as_deref(), Some(pg_url.as_str()));
+    assert!(sec
+        .resolve_primary_target_with_env_lookup(None, None, None, |k| match k {
+            STORE_ENV_URL => Some(pg_url.clone()),
+            STORE_ENV_URL_FILE => Some(url_file.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .is_err());
+
+    // [store].url_file, [store.http].url, [store.postgres].url_file, and IMP_POSTGRES_URL_FILE.
+    let store_uf_cfg = tmp.path().join("store_uf.toml");
+    std::fs::write(
+        &store_uf_cfg,
+        format!("[store]\nurl_file = {:?}\n", url_file.to_string_lossy()),
+    )
+    .unwrap();
+    let r_suf = CoreStoreSection::load_from_path(Some(&store_uf_cfg))
+        .unwrap()
+        .resolve_primary_target_with_env_lookup(None, None, None, no_env)
+        .unwrap();
+    assert_eq!(r_suf.kind, StoreBackendKind::Plugin("postgres".into()));
+    assert_eq!(r_suf.target.as_deref(), Some(pg_url.as_str()));
+
+    let http_cfg = tmp.path().join("http.toml");
+    std::fs::write(&http_cfg, "[store.http]\nurl = \"https://remote.example.com\"\n").unwrap();
+    let r_http = CoreStoreSection::load_from_path(Some(&http_cfg))
+        .unwrap()
+        .resolve_primary_target_with_env_lookup(None, None, None, no_env)
+        .unwrap();
+    assert_eq!(r_http.kind, StoreBackendKind::Plugin("http".into()));
+    assert_eq!(r_http.target.as_deref(), Some("https://remote.example.com"));
+
+    let pg_uf_cfg = tmp.path().join("pg_uf.toml");
+    std::fs::write(
+        &pg_uf_cfg,
+        format!(
+            "[store]\nbackend = \"postgres\"\n[store.postgres]\nurl_file = {:?}\n",
+            url_file.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let r_pg_uf = CoreStoreSection::load_from_path(Some(&pg_uf_cfg))
+        .unwrap()
+        .resolve_primary_target_with_env_lookup(None, None, None, no_env)
+        .unwrap();
+    assert_eq!(r_pg_uf.target.as_deref(), Some(pg_url.as_str()));
+
+    let pg_env_cfg = tmp.path().join("pg_env.toml");
+    std::fs::write(&pg_env_cfg, "[store]\nbackend = \"postgres\"\n").unwrap();
+    let r_pg_env = CoreStoreSection::load_from_path(Some(&pg_env_cfg))
+        .unwrap()
+        .resolve_primary_target_with_env_lookup(None, None, None, |k| {
+            (k == "IMP_POSTGRES_URL_FILE").then(|| url_file.to_string_lossy().into_owned())
+        })
+        .unwrap();
+    assert_eq!(r_pg_env.target.as_deref(), Some(pg_url.as_str()));
+
+    // Debug and sqlite-vs-remote conflict errors never leak embedded credentials.
+    let conflict_cfg = tmp.path().join("conflict.toml");
+    std::fs::write(
+        &conflict_cfg,
+        format!("[store]\nbackend = \"sqlite\"\nurl = {pg_url:?}\n"),
+    )
+    .unwrap();
+    let c_sec = CoreStoreSection::load_from_path(Some(&conflict_cfg)).unwrap();
+    let c_sc = StoreConfig::load_from_path(Some(&conflict_cfg)).unwrap();
+    assert!(!format!("{c_sec:?}").contains(pw));
+    assert!(!format!("{c_sc:?}").contains(pw));
+    let c_err = c_sec
+        .resolve_primary_target_with_env_lookup(None, None, None, no_env)
+        .unwrap_err();
+    assert!(!c_err.contains(pw) && c_err.contains("<redacted>"), "{c_err}");
 }

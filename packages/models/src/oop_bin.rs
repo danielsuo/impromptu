@@ -1,8 +1,8 @@
 //! Standalone OOP `plugin.toml` server (`impromptu-models`) powered by [`PluginBuilder`].
 
 use crate::advisor::{
-    advisor_tool_decl, run_advisor_consultation, AdvisorConfig, AdvisorInvocation, AdvisorLedger,
-    ADVISOR_TOOL_NAME,
+    advisor_tool_decl, run_advisor_consultation_metered, AdvisorConfig, AdvisorInvocation,
+    AdvisorLedger, ADVISOR_TOOL_NAME, EVENT_MODEL_ADVISOR_COMPLETED,
 };
 use crate::catalog::{
     apply_discovery_payload, record_completion_err, record_completion_ok,
@@ -24,7 +24,7 @@ use impromptu_core::agent::{
 };
 use impromptu_core::pkg::runtime::resolve_role_and_swarm_models;
 use impromptu_core::plugin::{
-    Capability, EventHandleResult, EventParams, ModelDecl, PluginBuilder, PluginPeerSlot,
+    Capability, EmitMsg, EventHandleResult, EventParams, ModelDecl, PluginBuilder, PluginPeerSlot,
     ToolCallEnvelope, ToolCallResult,
 };
 use impromptu_core::redact::redact_secrets;
@@ -1549,7 +1549,7 @@ fn build_models_plugin_with_hooks(hooks: OopIoHooks) -> PluginBuilder {
                         format!("models: unknown tool '{}'", env.name),
                     ));
                 }
-                let (cfg, ledger, history, tool_names, enabled) = {
+                let (cfg, ledger, history, tool_names, enabled, emit_granted) = {
                     let g = lock_state(&st);
                     (
                         g.advisor.clone(),
@@ -1557,6 +1557,7 @@ fn build_models_plugin_with_hooks(hooks: OopIoHooks) -> PluginBuilder {
                         g.transcript.clone(),
                         g.tool_names.clone(),
                         g.models_enabled,
+                        g.bridge_emit_granted,
                     )
                 };
                 let Some(cfg) = cfg.filter(|c| enabled && c.enabled) else {
@@ -1574,7 +1575,7 @@ fn build_models_plugin_with_hooks(hooks: OopIoHooks) -> PluginBuilder {
                 let cmd = cfg.cmd.clone();
                 let model_id = cfg.model.trim().to_string();
                 let timeout_ms = cfg.timeout_ms;
-                let guidance = run_advisor_consultation(
+                let res = run_advisor_consultation_metered(
                     &cfg,
                     &ledger,
                     AdvisorInvocation {
@@ -1601,7 +1602,16 @@ fn build_models_plugin_with_hooks(hooks: OopIoHooks) -> PluginBuilder {
                 )
                 .await
                 .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
-                Ok(ToolCallResult { text: Some(guidance), ..Default::default() })
+                if emit_granted {
+                    slot_t.try_emit(EmitMsg {
+                        kind: EVENT_MODEL_ADVISOR_COMPLETED.into(),
+                        payload: res.usage.to_payload(),
+                        parts: Vec::new(),
+                        priority: 0,
+                        targets: Vec::new(),
+                    });
+                }
+                Ok(ToolCallResult { text: Some(res.guidance), ..Default::default() })
             }
         })
         .on_hello(move |hello, reply, _slot| {

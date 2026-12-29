@@ -20,14 +20,13 @@ use impromptu_services::rbac::{
 use impromptu_services::{PrincipalRole, Rbac, RbacConfig, TenancyMode, TrustedContext};
 use impromptu_store::policy::EDGE_KIND_OWNED_BY;
 use impromptu_store::{
-    in_memory_store, Caller, CommitOp, Handle, MemoryBackend, NodePutReq, ReadAuthorizer,
-    ReadAuthorizerHandle, Store,
+    in_memory_store, register_lease_commit_pipeline, Caller, CommitOp, Handle, LeaseGraphNode,
+    MemoryBackend, NodePutReq, ReadAuthorizer, ReadAuthorizerHandle, Store, LEASE_NODE_KIND,
 };
 use impromptu_swarm::attention_cap::{
     AttentionCap, EVENT_TRACE_WAKE_COALESCED, EVENT_WAKE_DELIVER,
 };
 use impromptu_swarm::host_placement::{OwnerExecutionReceiptVerifier, RunnerExecutionProfile};
-use impromptu_swarm::lease::{LeaseGraphNode, LEASE_NODE_KIND};
 use impromptu_swarm::review_gate::{ReviewGate, EDGE_APPROVES, EDGE_WORKING_ON};
 use impromptu_swarm::role_fork::{next_fork_principal, MAX_FORK_PRINCIPAL_LEN};
 use impromptu_swarm::task_dispatch::{
@@ -500,6 +499,7 @@ async fn th_swarm_security_invariants_promotion_review_gate_fencing_and_attentio
     let l_store = Store::from_backend(be);
     register_swarm_schemas_on_store(&l_store).unwrap();
     register_swarm_commit_pipeline(&support::HookedTestStore(&l_store)).unwrap();
+    register_lease_commit_pipeline(&l_store).unwrap();
     let r1 = Caller::new("agent:runner-1");
     let r2 = Caller::new("agent:runner-2");
     l_store

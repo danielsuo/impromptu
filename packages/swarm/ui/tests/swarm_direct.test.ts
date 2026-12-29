@@ -1383,7 +1383,7 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
     const prevBoot = g['__impBootPlugins'];
     Date.now = () => 1_000_000;
     try {
-      delete g['__impBootPlugins'];
+      g['__impBootPlugins'] = { enabled: ['swarm', 'tasks', 'flywheel', 'models', 'diff', 'views'] };
       const res1 = await directMod.swarmDirectFetch(dsClient, '/api/brief');
       assert.equal(res1?.status, 200);
       const et1 = res1!.headers.get('etag');
@@ -2244,7 +2244,17 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
       mkBind('flywheel_binding:b-real', ['phase:awaiting_triage'], { triage_state: { state: 'pending' } }),
     ];
     const snz = auxMod.collectActiveSnoozes(null, NOW, inbox);
-    const snap = auxMod.buildBriefPayload(tasks, bindings, inbox, null, NOW, snz.ids, snz.nextExpiryMs, extractWaits, ctx);
+    const g = globalThis as Record<string, unknown>;
+    const hadBoot = Object.hasOwn(g, '__impBootPlugins');
+    const prevBoot = g['__impBootPlugins'];
+    g['__impBootPlugins'] = { enabled: ['swarm', 'tasks', 'flywheel', 'models', 'diff', 'views'] };
+    let snap: import('../brief.ts').BriefSnapshot;
+    try {
+      snap = auxMod.buildBriefPayload(tasks, bindings, inbox, null, NOW, snz.ids, snz.nextExpiryMs, extractWaits, ctx);
+    } finally {
+      if (hadBoot) g['__impBootPlugins'] = prevBoot;
+      else delete g['__impBootPlugins'];
+    }
     assert.deepEqual(snap.decide.map((d) => d.id).sort(), [
       'decision:inbox:inb-edge-task',
       'decision:inbox:inb-health-open',
@@ -2420,7 +2430,18 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
       enabled: false,
       contribute: () => [{ id: 'ext-1', kind: 'triage', source: 'ext_loop', title: 'Ext item', summary: '', created_at_ms: NOW, updated_at_ms: NOW, route: { view: 'tasks' }, links: {}, actions: [] } as never],
     });
+    const g = globalThis as Record<string, unknown>;
+    const hadBoot = Object.hasOwn(g, '__impBootPlugins');
+    const prevBoot = g['__impBootPlugins'];
     try {
+      // Flywheel stays blocked when its package is not enabled (default), even if requested via config or ?sources=.
+      delete g['__impBootPlugins'];
+      const blockedFw = await directMod.swarmDirectFetch(mkClient('human:alice', ['flywheel']), '/api/brief');
+      assert.equal((await blockedFw!.text()).includes('flywheel_binding:b1'), false, 'disabled flywheel must stay out of Brief');
+      // Once the flywheel package is enabled, explicit opt-in surfaces it (while default stays chat_tasks only).
+      g['__impBootPlugins'] = { enabled: ['swarm', 'tasks', 'flywheel', 'models', 'diff', 'views'] };
+      const stillDef = await directMod.swarmDirectFetch(mkClient('human:alice'), '/api/brief');
+      assert.equal((await stillDef!.text()).includes('flywheel_binding:b1'), false, 'enabled flywheel must stay out of default Brief');
       const cfgRes = await directMod.swarmDirectFetch(mkClient('human:alice', ['flywheel']), '/api/brief');
       assert.ok((await cfgRes!.text()).includes('flywheel_binding:b1'), 'config briefSources flywheel must appear');
       const optRes = await directMod.swarmDirectFetch(mkClient('human:alice'), '/api/brief?sources=flywheel,ext_loop');
@@ -2428,6 +2449,8 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
       assert.ok(optText.includes('flywheel_binding:b1'), 'opted-in flywheel must appear');
       assert.ok(optText.includes('ext-1'), 'opted-in plugin contributor must appear');
     } finally {
+      if (hadBoot) g['__impBootPlugins'] = prevBoot;
+      else delete g['__impBootPlugins'];
       unreg();
     }
 
@@ -2490,5 +2513,141 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
     nodes.set('inb-term', { id: 'inb-term', owner: 'agent:lead', tags: ['inbox', 'decision:v1', 'status:resolved'], body: { status: 'pending', decision_status: 'open', metadata: { message_id: 'node:msg-term' } }, version: 2, updated_at: NOW });
     nodes.set('msg-term', { id: 'msg-term', owner: 'agent:lead', tags: ['message', 'waiting:human:alice'], body: { decision_id: 'node:inb-term' }, version: 1, updated_at: NOW });
     assert.equal((await directMod.swarmDirectFetch(mkClient(), '/api/nodes/msg-term/waiting', { method: 'POST', body: JSON.stringify({ remove: ['human:alice'] }) }))?.status, 200);
+  });
+
+  it('task-7493: blocks exogenous sources by default, projects Active rows, supports ?sources=none, and clears Needs you bidirectionally between Brief and Chat', async () => {
+    const NOW = Date.now();
+    const nodes = new Map<string, Record<string, unknown>>([
+      // Active chat tasks (sorted: in_progress -> in_review -> todo); parked/deferred/container excluded.
+      ['task-todo', { id: 'task-todo', owner: 'agent:w3', tags: ['task', 'status:todo', 'channel:ops'], body: { title: 'Archive snapshots', status: 'todo', priority: 3, created_by: 'human:alice', thread_id: 'msg-todo', channel: 'ops', updated_at_ms: NOW - 9000 }, version: 1, updated_at: NOW - 9000 }],
+      ['task-run', { id: 'task-run', owner: 'agent:w1', tags: ['task', 'status:in_progress', 'channel:main'], body: { title: 'Retry backoff', active_form: 'Running stress suite', status: 'in_progress', priority: 1, created_by: 'human:alice', thread_id: 'msg-run', channel: 'main', updated_at_ms: NOW - 2000 }, version: 2, updated_at: NOW - 2000 }],
+      ['task-rev', { id: 'task-rev', owner: 'agent:w2', tags: ['task', 'status:in_review', 'channel:design'], body: { title: 'Shortcut hints', status: 'in_review', priority: 2, created_by: 'human:alice', channel: 'design', updated_at_ms: NOW - 4000 }, version: 1, updated_at: NOW - 4000 }],
+      ['task-parked', { id: 'task-parked', owner: 'agent:w4', tags: ['task', 'status:todo', 'parked', 'channel:main'], body: { title: 'Parked item', status: 'todo', created_by: 'human:alice', thread_id: 'msg-p', channel: 'main' }, version: 1, updated_at: NOW - 1000 }],
+      ['task-def', { id: 'task-def', owner: 'agent:w4', tags: ['task', 'status:in_progress', 'channel:main'], body: { title: 'Deferred item', status: 'in_progress', snoozed_until_ms: NOW + 60_000, created_by: 'human:alice', thread_id: 'msg-d', channel: 'main' }, version: 1, updated_at: NOW - 1000 }],
+      // Exogenous tasks (blocked by default without hardcoding connector names).
+      ['task-slack', { id: 'task-slack', owner: 'human:alice', tags: ['task', 'status:blocked', 'source:slack', 'channel:ops'], body: { title: 'Slack ping', status: 'blocked', source: 'slack', created_by: 'human:alice', thread_id: 'sl-1', channel: 'ops' }, version: 1, updated_at: NOW - 500 }],
+      ['task-bridge', { id: 'task-bridge', owner: 'human:alice', tags: ['task', 'status:in_progress', 'origin:ext_bridge', 'channel:ops'], body: { title: 'Bridge task', status: 'in_progress', created_by: 'human:alice', thread_id: 'br-1', channel: 'ops' }, version: 1, updated_at: NOW - 500 }],
+      // Chat task waiting on human directly (for Chat -> Brief clear).
+      ['task-wait', { id: 'task-wait', owner: 'agent:lead', tags: ['task', 'status:in_progress', 'waiting:human:alice', 'channel:main'], body: { title: 'Confirm format', status: 'in_progress', created_by: 'human:alice', thread_id: 'msg-wait', channel: 'main' }, version: 1, updated_at: NOW - 3000 }],
+      // Chat task + canonical decision:v1 linked to Chat message with waiting:human:alice (for Brief -> Chat clear).
+      ['task-dec-1', { id: 'task-dec-1', owner: 'human:alice', tags: ['task', 'status:in_progress', 'channel:main'], body: { title: 'Rollout window', status: 'in_progress', created_by: 'human:alice', origin_message_id: 'msg-dec-1', thread_id: 'msg-dec-1', channel: 'main' }, version: 1, updated_at: NOW - 1500 }],
+      ['inb-dec-1', { id: 'inb-dec-1', owner: 'agent:lead', tags: ['inbox', 'status:pending', 'decision:v1', 'waiting:human:alice'], body: { title: 'Pick window', status: 'pending', inbox_kind: 'decision_request', decision_status: 'open', task_id: 'task-dec-1', thread_id: 'msg-dec-1', metadata: { message_id: 'msg-dec-1' }, decision_packet: { headline: 'Pick window', options: [{ id: 'am', label: 'Morning', door: 'two_way' }] } }, version: 2, updated_at: NOW - 1500 }],
+      ['msg-dec-1', { id: 'msg-dec-1', owner: 'agent:lead', tags: ['message', 'waiting:human:alice', 'attention:human:alice', 'channel:main'], body: { text: 'Pick window?', decision_id: 'inb-dec-1', channel: 'main' }, version: 3, updated_at: NOW - 1500 }],
+      // Second decision:v1 linked to Chat message (for Chat -> Brief cancel_linked_decision clear).
+      ['task-dec-2', { id: 'task-dec-2', owner: 'human:alice', tags: ['task', 'status:in_progress', 'channel:main'], body: { title: 'Pick schema', status: 'in_progress', created_by: 'human:alice', origin_message_id: 'msg-dec-2', thread_id: 'msg-dec-2', channel: 'main' }, version: 1, updated_at: NOW - 1200 }],
+      ['inb-dec-2', { id: 'inb-dec-2', owner: 'agent:lead', tags: ['inbox', 'status:pending', 'decision:v1', 'waiting:human:alice'], body: { title: 'Pick schema', status: 'pending', inbox_kind: 'decision_request', decision_status: 'open', task_id: 'task-dec-2', thread_id: 'msg-dec-2', metadata: { message_id: 'msg-dec-2' }, decision_packet: { headline: 'Pick schema', options: [{ id: 'v2', label: 'V2', door: 'two_way' }] } }, version: 1, updated_at: NOW - 1200 }],
+      ['msg-dec-2', { id: 'msg-dec-2', owner: 'agent:lead', tags: ['message', 'waiting:human:alice', 'channel:main'], body: { text: 'Pick schema?', decision_id: 'inb-dec-2', channel: 'main' }, version: 1, updated_at: NOW - 1200 }],
+    ]);
+    let seq = 1;
+    const commits: Array<Record<string, unknown>> = [];
+    const applyOps = (ops: Array<Record<string, unknown>>) => {
+      for (const op of ops) {
+        const put = op['PutNode'] as { id: string; tags?: string[]; body?: Record<string, unknown>; owner?: string } | undefined;
+        if (put) {
+          const cur = nodes.get(put.id);
+          nodes.set(put.id, { ...cur, id: put.id, owner: put.owner ?? cur?.['owner'], tags: put.tags ?? cur?.['tags'] ?? [], body: put.body ?? cur?.['body'] ?? {}, version: Number(cur?.['version'] ?? 0) + 1, updated_at: NOW });
+        }
+        const patch = op['PatchNode'] as { id: string; patch: Record<string, unknown> } | undefined;
+        if (patch && nodes.has(patch.id)) {
+          const cur = nodes.get(patch.id)!;
+          nodes.set(patch.id, { ...cur, body: { ...(cur['body'] as Record<string, unknown>), ...patch.patch }, version: Number(cur['version']) + 1 });
+        }
+        const rm = op['RemoveTags'] as { id: string; tags: string[] } | undefined;
+        if (rm && nodes.has(rm.id)) {
+          const cur = nodes.get(rm.id)!;
+          nodes.set(rm.id, { ...cur, tags: (cur['tags'] as string[]).filter((t) => !rm.tags.includes(t)), version: Number(cur['version']) + 1 });
+        }
+        const add = op['AddTags'] as { id: string; tags: string[] } | undefined;
+        if (add && nodes.has(add.id)) {
+          const cur = nodes.get(add.id)!;
+          nodes.set(add.id, { ...cur, tags: [...new Set([...(cur['tags'] as string[]), ...add.tags])], version: Number(cur['version']) + 1 });
+        }
+      }
+    };
+    const client = {
+      baseUrl: '/stores/s1',
+      directStore: { mode: 'direct' as const, storeBaseUrl: '/stores/s1', storeId: 's1', principal: 'human:alice' },
+      async fetch(u: string, init?: RequestInit) {
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+        if (u.endsWith('/api/v1/query')) {
+          const q = (body['query'] ?? {}) as Record<string, unknown>;
+          const tag = String(q['tag'] ?? '');
+          const reqTags = Array.isArray(q['require_tags']) ? q['require_tags'] as string[] : [];
+          const items = [...nodes.values()]
+            .filter((n) => { const ts = n['tags'] as string[]; return ts.includes(tag) && reqTags.every((rt) => ts.includes(rt)); })
+            .map((node) => ({ node, out_edges: [] }));
+          return new Response(JSON.stringify({ result: { items, exhausted: true } }), { status: 200, headers: { 'x-imp-store-seq': String(seq) } });
+        }
+        if (u.endsWith('/api/v1/read')) {
+          const rd = (body['read'] ?? {}) as Record<string, unknown>;
+          if (rd['Node']) return new Response(JSON.stringify({ result: { Node: nodes.get((rd['Node'] as { id: string }).id) ?? null } }), { status: 200 });
+          if (rd['Edges']) return new Response(JSON.stringify({ result: { Edges: [] } }), { status: 200 });
+          if (rd['Snapshot']) {
+            const reads = (rd['Snapshot'] as { reads: Array<Record<string, unknown>> }).reads;
+            const results = reads.map((r) => r['Node'] ? { Node: nodes.get((r['Node'] as { id: string }).id) ?? null } : { Edges: [] });
+            return new Response(JSON.stringify({ result: { Snapshot: { results } } }), { status: 200 });
+          }
+        }
+        if (u.endsWith('/api/v1/commit')) {
+          commits.push(body);
+          applyOps((body['ops'] ?? []) as Array<Record<string, unknown>>);
+          return new Response(JSON.stringify({ ok: true, head_seq: ++seq }), { status: 200 });
+        }
+        return new Response('{}', { status: 404 });
+      },
+    };
+    const getBrief = async (qs = '') => (await (await directMod.swarmDirectFetch(client, `/api/brief${qs}`))!.json()) as import('../brief.ts').BriefSnapshot;
+    const getWaitingIds = async () => ((await (await directMod.swarmDirectFetch(client, '/api/waiting'))!.json()) as { items: Array<{ id: string }> }).items.map((x) => x.id).sort();
+
+    // 1. Default Brief: strictly chat_tasks; exogenous slack & ext_bridge excluded; Active sorted & excludes parked/deferred/covered.
+    const b0 = await getBrief();
+    assert.deepEqual(b0.sources, ['chat_tasks']);
+    assert.equal(b0.plugins.flywheel, false);
+    assert.deepEqual(b0.decide.map((d) => d.id).sort(), ['decision:inbox:inb-dec-1', 'decision:inbox:inb-dec-2', 'decision:task:task-wait']);
+    assert.equal(b0.decide_count, 3);
+    assert.deepEqual(b0.active?.map((a) => a.id), ['task-run', 'task-rev', 'task-todo']);
+    assert.equal(b0.active?.[0]?.route, '/?view=chat&thread=msg-run&channel=main');
+    assert.equal(b0.active?.[0]?.note, 'Running stress suite');
+    assert.equal(b0.active?.[1]?.route, '/?view=tasks&task=task-rev');
+
+    // 2. Opting into slack surfaces task-slack; ?sources=none and ?sources= clear everything.
+    const bSlack = await getBrief('?sources=chat_tasks,slack');
+    assert.ok(bSlack.decide.some((d) => d.id === 'blocked:task:task-slack'));
+    assert.equal(bSlack.active?.some((a) => a.id === 'task-bridge'), false);
+    for (const emptyQs of ['?sources=none', '?sources=']) {
+      const bNone = await getBrief(emptyQs);
+      assert.deepEqual(bNone.sources, []);
+      assert.equal(bNone.decide_count, 0);
+      assert.equal(bNone.active, undefined);
+    }
+
+    // 3. Brief -> Chat: answering inb-dec-1 atomically clears waiting:human:alice on linked Chat message msg-dec-1.
+    assert.deepEqual(await getWaitingIds(), ['msg-dec-1', 'msg-dec-2', 'task-wait']);
+    const ansRes = await directMod.swarmDirectFetch(client, '/api/inbox/inb-dec-1/respond', {
+      method: 'POST', body: JSON.stringify({ action: 'decide', option_id: 'am', expected_version: 2 }),
+    });
+    assert.equal(ansRes?.status, 200);
+    const ansOps = commits.at(-1)!['ops'] as Array<Record<string, unknown>>;
+    assert.ok(ansOps.some((o) => (o['EmitEvent'] as { kind?: string; target?: string } | undefined)?.kind === 'wait.resolved' && (o['EmitEvent'] as { target?: string }).target === 'msg-dec-1'));
+    assert.deepEqual(await getWaitingIds(), ['msg-dec-2', 'task-wait']);
+    const b1 = await getBrief();
+    assert.equal(b1.decide.some((d) => d.id === 'decision:inbox:inb-dec-1'), false);
+    assert.ok(b1.active?.some((a) => a.id === 'task-dec-1'), 'answered in-progress task moves cleanly into Active');
+
+    // 4. Chat -> Brief: clearing wait on msg-dec-2 (with cancel_linked_decision) & task-wait clears Brief Waiting on you.
+    const clrMsg = await directMod.swarmDirectFetch(client, '/api/nodes/msg-dec-2/waiting', {
+      method: 'POST', body: JSON.stringify({ remove: ['human:alice'], cancel_linked_decision: true, reason: 'handled in chat' }),
+    });
+    assert.equal(clrMsg?.status, 200);
+    const clrTask = await directMod.swarmDirectFetch(client, '/api/nodes/task-wait/waiting', {
+      method: 'POST', body: JSON.stringify({ remove: ['human:alice'], reason: 'replied in chat' }),
+    });
+    assert.equal(clrTask?.status, 200);
+    assert.deepEqual(await getWaitingIds(), []);
+    const b2 = await getBrief();
+    assert.equal(b2.decide_count, 0);
+    assert.ok(b2.active?.some((a) => a.id === 'task-wait'));
+    assert.ok(b2.active?.some((a) => a.id === 'task-dec-2'));
+    assert.equal(JSON.stringify(commits).includes('swarm.brief.default'), false, 'zero writes to retired overlay silo');
   });
 });

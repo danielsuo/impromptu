@@ -46,12 +46,41 @@ struct AppConfiguration: Sendable {
 
 @main
 final class AppDelegate: UIResponder, UIApplicationDelegate {
+    private var pendingLaunchShortcutType: String?
+
+    func takePendingLaunchShortcutType() -> String? {
+        let value = pendingLaunchShortcutType
+        pendingLaunchShortcutType = nil
+        return value
+    }
+
     func application(
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         BackgroundEngineController.shared.registerBackgroundTasks()
+        if let shortcutItem = launchOptions?[.shortcutItem] as? UIApplicationShortcutItem,
+           NativeShortcutAction.fromShortcutItemType(
+               shortcutItem.type,
+               bundleIdentifier: AppConfiguration.current().bundleIdentifier
+           ) != nil {
+            pendingLaunchShortcutType = shortcutItem.type
+            // Return false so UIKit does not also invoke performActionFor(shortcutItem:).
+            return false
+        }
         return true
+    }
+
+    func application(
+        _ application: UIApplication,
+        performActionFor shortcutItem: UIApplicationShortcutItem,
+        completionHandler: @escaping (Bool) -> Void
+    ) {
+        guard let delegate = Self.preferredSceneDelegate(in: application) else {
+            completionHandler(false)
+            return
+        }
+        completionHandler(delegate.routeShortcutItem(shortcutItem))
     }
 
     func application(
@@ -106,15 +135,19 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         open url: URL,
         options: [UIApplication.OpenURLOptionsKey: Any] = [:]
     ) -> Bool {
-        guard SceneDelegate.isImpromptuScheme(url) else { return false }
+        guard SceneDelegate.isImpromptuScheme(url),
+              let delegate = Self.preferredSceneDelegate(in: app) else {
+            return false
+        }
+        return delegate.routeIncomingURL(url)
+    }
+
+    private static func preferredSceneDelegate(in app: UIApplication) -> SceneDelegate? {
         let scenes = app.connectedScenes.compactMap { $0 as? UIWindowScene }
         let targetScene = scenes.first(where: { $0.activationState == .foregroundActive })
             ?? scenes.first(where: { $0.activationState == .foregroundInactive })
             ?? scenes.first
-        guard let delegate = targetScene?.delegate as? SceneDelegate else {
-            return false
-        }
-        return delegate.routeIncomingURL(url)
+        return targetScene?.delegate as? SceneDelegate
     }
 }
 
@@ -134,13 +167,20 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         return rootViewController.handleIncomingURL(url)
     }
 
+    @discardableResult
+    func routeShortcutItem(_ shortcutItem: UIApplicationShortcutItem) -> Bool {
+        guard let rootViewController else { return false }
+        return rootViewController.handleShortcutItem(shortcutItem)
+    }
+
     func scene(
         _ scene: UIScene,
         willConnectTo session: UISceneSession,
         options connectionOptions: UIScene.ConnectionOptions
     ) {
         guard let windowScene = scene as? UIWindowScene else { return }
-        let root = RootViewController(configuration: AppConfiguration.current())
+        let configuration = AppConfiguration.current()
+        let root = RootViewController(configuration: configuration)
         let window = UIWindow(windowScene: windowScene)
         window.backgroundColor = UIColor(named: "LaunchBackground") ?? .systemBackground
         window.rootViewController = root
@@ -149,9 +189,26 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         self.window = window
         self.rootViewController = root
 
+        let launchShortcutType = (UIApplication.shared.delegate as? AppDelegate)?.takePendingLaunchShortcutType()
+        if let coldShortcut = NativeShortcutAction.resolveColdLaunch(
+            connectionShortcutType: connectionOptions.shortcutItem?.type,
+            launchShortcutType: launchShortcutType,
+            bundleIdentifier: configuration.bundleIdentifier
+        ) {
+            root.handleShortcutAction(coldShortcut)
+        }
+
         for context in connectionOptions.urlContexts {
             routeIncomingURL(context.url)
         }
+    }
+
+    func windowScene(
+        _ windowScene: UIWindowScene,
+        performActionFor shortcutItem: UIApplicationShortcutItem,
+        completionHandler: @escaping (Bool) -> Void
+    ) {
+        completionHandler(routeShortcutItem(shortcutItem))
     }
 
     func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {

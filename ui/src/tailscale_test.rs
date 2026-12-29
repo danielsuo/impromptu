@@ -369,3 +369,242 @@ fn qr_rendered_halfblock_and_ascii_decode_roundtrip_with_quiet_zone() {
         assert_eq!(decode_qr_byte_mode_and_verify_rs(&decoded_ascii), payload.as_bytes());
     }
 }
+
+fn poly_mod_gf2(mut val: u32, gen: u32, gen_deg: u32) -> u32 {
+    for bit in (gen_deg..32).rev() {
+        if (val >> bit) & 1 == 1 {
+            val ^= gen << (bit - gen_deg);
+        }
+    }
+    val
+}
+
+/// Independently verifies ISO/IEC 18004 finder/separator/timing/dark-module patterns,
+/// both BCH(15,5) format-info copies, both BCH(18,6) version-info copies (v7+), and
+/// GF(256) Reed-Solomon syndromes `C(alpha^i) == 0` via exp/log tables (without reusing
+/// `qr_rs_divisor` or `qr_rs_remainder`).
+fn verify_qr_iso18004_structure_and_syndromes(qr: &QrMatrix) {
+    let v = usize::from(qr.version);
+    let n = qr.size;
+    assert_eq!(n, 4 * v + 17);
+    let get = |x: usize, y: usize| u32::from(qr.modules[y * n + x]);
+
+    // Three 7x7 finder patterns + 1-module light separators.
+    for (cx, cy) in [(3isize, 3isize), (n as isize - 4, 3), (3, n as isize - 4)] {
+        for dy in -4..=4 {
+            for dx in -4..=4 {
+                let (x, y) = (cx + dx, cy + dy);
+                if x < 0 || y < 0 || x >= n as isize || y >= n as isize {
+                    continue;
+                }
+                let d = dx.abs().max(dy.abs());
+                let want = u32::from(d != 2 && d != 4);
+                assert_eq!(get(x as usize, y as usize), want, "finder mismatch at ({x},{y})");
+            }
+        }
+    }
+    // Timing patterns and fixed dark module (8, 4v + 9).
+    for i in 8..(n - 8) {
+        let want = u32::from(i.is_multiple_of(2));
+        assert_eq!(get(i, 6), want, "h-timing mismatch at {i}");
+        assert_eq!(get(6, i), want, "v-timing mismatch at {i}");
+    }
+    assert_eq!(get(8, 4 * v + 9), 1, "missing dark module");
+
+    // Both 15-bit format-info copies match and satisfy BCH(15, 5) mod 0x537.
+    let mut fmt1 = 0u32;
+    for i in 0..=5 {
+        fmt1 |= get(8, i) << i;
+    }
+    fmt1 |= get(8, 7) << 6;
+    fmt1 |= get(8, 8) << 7;
+    fmt1 |= get(7, 8) << 8;
+    for i in 9..15 {
+        fmt1 |= get(14 - i, 8) << i;
+    }
+    let mut fmt2 = 0u32;
+    for i in 0..8 {
+        fmt2 |= get(n - 1 - i, 8) << i;
+    }
+    for i in 8..15 {
+        fmt2 |= get(8, n - 15 + i) << i;
+    }
+    assert_eq!(fmt1, fmt2, "format info copies diverged");
+    let unmasked = fmt1 ^ 0x5412;
+    assert_eq!(poly_mod_gf2(unmasked, 0x537, 10), 0, "format BCH(15,5) invalid");
+    assert_eq!(unmasked >> 13, 0b00, "expected ECC-M");
+    let mask = ((unmasked >> 10) & 7) as u8;
+    assert_eq!(mask, qr.mask);
+
+    // Both 18-bit version-info copies (v >= 7) satisfy BCH(18, 6) mod 0x1f25.
+    if v >= 7 {
+        let (mut vi1, mut vi2) = (0u32, 0u32);
+        for i in 0..18 {
+            let (a, b) = (n - 11 + (i % 3), i / 3);
+            vi1 |= get(a, b) << i;
+            vi2 |= get(b, a) << i;
+        }
+        assert_eq!(vi1, vi2, "version info copies diverged");
+        assert_eq!(poly_mod_gf2(vi1, 0x1f25, 12), 0, "version BCH(18,6) invalid");
+        assert_eq!((vi1 >> 12) as usize, v);
+    }
+
+    // Independent GF(256) exp/log tables (primitive polynomial 0x11d).
+    let mut exp = [0u8; 512];
+    let mut log = [0usize; 256];
+    let mut x = 1u16;
+    for i in 0..255 {
+        exp[i] = x as u8;
+        exp[i + 255] = x as u8;
+        log[x as usize] = i;
+        x <<= 1;
+        if x & 0x100 != 0 {
+            x ^= 0x11d;
+        }
+    }
+    let mul = |a: u8, b: u8| -> u8 {
+        if a == 0 || b == 0 {
+            0
+        } else {
+            exp[log[a as usize] + log[b as usize]]
+        }
+    };
+
+    let (_, is_func) = qr_draw_function_patterns(v, n);
+    let total_cw = QR_TOTAL_CODEWORDS[v - 1];
+    let mut codewords = vec![0u8; total_cw];
+    let mut bit_idx = 0usize;
+    let mut right = (n - 1) as isize;
+    while right >= 1 {
+        if right == 6 {
+            right = 5;
+        }
+        let r = right as usize;
+        let upward = (r + 1) & 2 == 0;
+        for vert in 0..n {
+            let y = if upward { n - 1 - vert } else { vert };
+            for j in 0..2 {
+                let col = r - j;
+                if is_func[y * n + col] {
+                    continue;
+                }
+                let bit = qr.modules[y * n + col] ^ u8::from(qr_mask_bit(mask, col, y));
+                if bit_idx < total_cw * 8 {
+                    codewords[bit_idx >> 3] |= bit << (7 - (bit_idx & 7));
+                } else {
+                    assert_eq!(bit, 0, "remainder bit must be 0");
+                }
+                bit_idx += 1;
+            }
+        }
+        right -= 2;
+    }
+
+    let ec_len = QR_M_EC_PER_BLOCK[v - 1];
+    let num_blocks = QR_M_NUM_BLOCKS[v - 1];
+    let data_cw = total_cw - ec_len * num_blocks;
+    let short_len = data_cw / num_blocks;
+    let num_short = num_blocks - (data_cw % num_blocks);
+    let mut blocks: Vec<Vec<u8>> = (0..num_blocks)
+        .map(|b| Vec::with_capacity(short_len + usize::from(b >= num_short) + ec_len))
+        .collect();
+    let mut pos = 0;
+    for i in 0..=short_len {
+        for (b, blk) in blocks.iter_mut().enumerate() {
+            if i < short_len + usize::from(b >= num_short) {
+                blk.push(codewords[pos]);
+                pos += 1;
+            }
+        }
+    }
+    for _ in 0..ec_len {
+        for blk in &mut blocks {
+            blk.push(codewords[pos]);
+            pos += 1;
+        }
+    }
+    for (b, blk) in blocks.iter().enumerate() {
+        for (i, &alpha_i) in exp.iter().enumerate().take(ec_len) {
+            let mut syn = 0u8;
+            for &c in blk {
+                syn = mul(syn, alpha_i) ^ c;
+            }
+            assert_eq!(syn, 0, "v{v} block {b} RS syndrome S_{i} != 0");
+        }
+    }
+}
+
+#[test]
+fn qr_short_medium_and_long_urls_pass_iso18004_syndromes_and_terminal_roundtrip() {
+    let short = "https://a.ts.net";
+    let medium = "impromptu://pair?v=1&url=https%3A%2F%2Fbox.example.ts.net%2Fimp&code=K7M4P9Q2abcdefghijklmn&iid=inst_9f4c2a1e8b7d4051a3c6e2f01948b7d2";
+    let long_native = "impromptu://pair?v=1&url=https%3A%2F%2Fworkstation-alpha-01.tailnet-example-9876.ts.net%3A8443%2Fworkspace%2Fstores%2Fdefault&code=K7M4P9Q2abcdefghijklmnopqrstuvwxyz0123456789ABCDEF_-&iid=inst_9f4c2a1e8b7d4051a3c6e2f01948b7d2";
+    let long_web = "https://workstation-alpha-01.tailnet-example-9876.ts.net:8443/workspace/pair#v=1&store=%2Fstores%2Fdefault&code=K7M4P9Q2abcdefghijklmnopqrstuvwxyz0123456789ABCDEF_-&iid=inst_9f4c2a1e8b7d4051a3c6e2f01948b7d2";
+    assert!(long_native.len() > 200 && long_web.len() > 200);
+
+    for payload in [short, medium, long_native, long_web] {
+        let qr = encode_qr(payload).expect("encode_qr");
+        verify_qr_iso18004_structure_and_syndromes(&qr);
+
+        let half = render_qr_terminal(&qr);
+        let decoded_half = parse_rendered_halfblock_qr(&half, qr.mask);
+        verify_qr_iso18004_structure_and_syndromes(&decoded_half);
+        assert_eq!(decode_qr_byte_mode_and_verify_rs(&decoded_half), payload.as_bytes());
+
+        let ascii = render_qr_ascii(&qr);
+        let decoded_ascii = parse_rendered_ascii_qr(&ascii, qr.mask);
+        assert_eq!(decode_qr_byte_mode_and_verify_rs(&decoded_ascii), payload.as_bytes());
+    }
+    assert!(encode_qr(long_native).unwrap().version >= 10);
+}
+
+#[test]
+fn open_offline_device_store_falls_back_to_store_http_auth_dir() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let cfg_dir = tmp.path().join("cfg");
+    let store_dir = tmp.path().join("state");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::create_dir_all(&store_dir).unwrap();
+    let cfg_path = cfg_dir.join("config.toml");
+    let store_db = store_dir.join("store.db");
+
+    // Relative [store.http].auth_dir resolves against config.toml parent when [ui].auth_dir is unset.
+    std::fs::write(
+        &cfg_path,
+        "[store.http]\nauth_dir = \"../store_auth\"\npublic_url = \"https://box.tail.ts.net\"\n",
+    )
+    .unwrap();
+    let (offline, _) =
+        open_offline_device_store_for_config(Some(&cfg_path), &[store_db.as_path()])
+            .expect("open store.http.auth_dir");
+    assert_eq!(
+        offline.auth_dir.canonicalize().unwrap(),
+        tmp.path().join("store_auth").canonicalize().unwrap()
+    );
+
+    // Explicit [ui].auth_dir still takes precedence over [store.http].auth_dir.
+    let ui_auth = tmp.path().join("ui_auth");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "[ui]\nauth_dir = \"{}\"\n\n[store.http]\nauth_dir = \"../store_auth\"\n",
+            ui_auth.display()
+        ),
+    )
+    .unwrap();
+    let (offline_ui, _) =
+        open_offline_device_store_for_config(Some(&cfg_path), &[store_db.as_path()])
+            .expect("open ui.auth_dir");
+    assert_eq!(
+        offline_ui.auth_dir.canonicalize().unwrap(),
+        ui_auth.canonicalize().unwrap()
+    );
+
+    // Invalid type and control characters in [store.http].auth_dir fail closed.
+    std::fs::write(&cfg_path, "[store.http]\nauth_dir = 123\n").unwrap();
+    assert!(open_offline_device_store_for_config(Some(&cfg_path), &[store_db.as_path()]).is_err());
+    std::fs::write(&cfg_path, "[store.http]\nauth_dir = \"bad\\npath\"\n").unwrap();
+    let err = open_offline_device_store_for_config(Some(&cfg_path), &[store_db.as_path()])
+        .expect_err("control char must fail");
+    assert!(err.contains("store.http.auth_dir"), "got: {err}");
+}

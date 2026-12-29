@@ -223,7 +223,10 @@ impl fmt::Debug for ScopeSecretLookup<'_> {
             .secret_env
             .map(|v| validate_scope_env_var_name("--secret-env", v).unwrap_or(REDACTED));
         f.debug_struct("ScopeSecretLookup")
-            .field("store_path", &self.store_path)
+            .field(
+                "store_path",
+                &self.store_path.map(impromptu_core::state::redact_store_path),
+            )
             .field("store_socket", &self.store_socket)
             .field("secret_env", &env_dbg)
             .field("secret_file", &self.secret_file)

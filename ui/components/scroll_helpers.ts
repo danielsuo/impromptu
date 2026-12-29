@@ -229,7 +229,9 @@ export function readVisualViewportInsets(
   const editable = isKeyboardFocusTarget(doc.activeElement);
   const activeVv = shrink > 0 && (shrink >= KB_INSET_THRESHOLD_PX || extKb > 0 || shellKb || wasOpen || (editable && isMobileKeyboardViewport(win)));
   const top = activeVv ? rawTop : 0;
-  const bottom = Math.min(Math.max(0, lh - top), Math.max(extKb, activeVv ? rawBot : 0));
+  // When iOS WKWebView pans visualViewport down by `top`, `extKb` (full screen keyboard height)
+  // already includes that pan; subtract `top` so `top + bottom` never double-counts the keyboard.
+  const bottom = Math.min(Math.max(0, lh - top), Math.max(0, extKb - top, activeVv ? rawBot : 0));
   return {
     top,
     bottom,
@@ -1744,15 +1746,18 @@ export interface PaneSlideOptions {
   readonly onSettled?: () => void;
 }
 export const OVERLAY_ESC_SEQ = Symbol.for('imp.overlay.escSeq');
-type LockMap = WeakMap<Document, { n: number; ov: string }>;
+type LockMap = WeakMap<Document, { n: number; ov: string; sx: number; sy: number }>;
 const OVERLAY_LOCK = Symbol.for('imp.overlay.scrollLock');
 const NO_SWIPE = 'input[type="range"],[role="slider"],imp-slider,imp-canvas-annotator,iframe,imp-frame,[data-no-edge-swipe]';
 
 export function setOverlayScrollLock(d: Document, on: boolean): void {
   const m = (((globalThis as Record<symbol, LockMap | undefined>)[OVERLAY_LOCK]) ??= new WeakMap());
-  const c = m.get(d), h = d.documentElement;
-  if (on) { if (c) c.n++; else m.set(d, { n: 1, ov: h.style.overflow }); h.style.overflow = 'hidden'; }
-  else if (c && --c.n <= 0) { h.style.overflow = c.ov; m.delete(d); }
+  const c = m.get(d); const h = d.documentElement; const w = d.defaultView;
+  if (on) { if (c) c.n++; else m.set(d, { n: 1, ov: h.style.overflow, sx: w?.scrollX ?? 0, sy: w?.scrollY ?? 0 }); h.style.overflow = 'hidden'; }
+  else if (c && --c.n <= 0) {
+    h.style.overflow = c.ov; m.delete(d);
+    if (w && typeof w.scrollTo === 'function' && ((w.scrollX ?? 0) !== c.sx || (w.scrollY ?? 0) !== c.sy)) w.scrollTo(c.sx, c.sy);
+  }
 }
 export function isRtl(el: HTMLElement): boolean {
   const doc = el.ownerDocument;

@@ -939,7 +939,7 @@ function mountDetail(root: HTMLElement, ctx: WidgetContext, ctl: BriefController
         hd.appendChild(hm);
         if (isWait) {
           const wb = mkBadge(doc, 'warn');
-          wb.textContent = 'Waiting on you';
+          wb.textContent = 'Needs you';
           hd.appendChild(wb);
         }
         e.appendChild(hd);

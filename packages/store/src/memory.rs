@@ -2042,7 +2042,10 @@ impl crate::StoreOpener for MemoryStoreOpener {
                 "sqlite feature is disabled; cannot open SQLite store '{}'",
                 p.display()
             )),
-            crate::StoreTarget::Uri(u) => Err(format!("unsupported store URI target '{u}'")),
+            crate::StoreTarget::Uri(u) => Err(format!(
+                "unsupported store URI target '{}'",
+                crate::adapter::redact_store_url_secrets(u)
+            )),
         }
     }
 }

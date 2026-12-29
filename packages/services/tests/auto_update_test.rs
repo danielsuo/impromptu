@@ -1,11 +1,14 @@
 use impromptu_services::auto_update::{
     acquire_head_sync_lock, acquire_head_sync_lock_async, acquire_head_sync_lock_status_async,
-    atomic_swap_binaries, build_detector, build_oss_pipeline, extract_busy_agents_from_state,
-    load_upgrade_config, rollback_binaries, run_command_streaming_with_stdin, AutoUpdateRunner,
-    AutoreloadConfig, Autoreloader, CommandDetector, DetectorConfig, DirWatchDetector,
-    GitHubReleaseDetector, GitRepoDetector, LockAcquireError, PrecompiledBinaryUpdater,
-    UpdateCandidate, UpdateDetector, UpdateFuture, UpdateOutcome, Updater, UpdaterConfig,
-    UpgradeConfig, DEFAULT_GITHUB_API_BASE, DEFAULT_GITHUB_RELEASE_REPO, MAX_CMD_CAPTURE_BYTES,
+    atomic_swap_binaries, build_catalog_snapshot_from_probe, build_detector, build_oss_pipeline,
+    build_updater, extract_busy_agents_from_state, load_install_metadata, load_upgrade_config,
+    rollback_binaries, run_command_streaming_with_stdin, AutoUpdateRunner, AutoreloadConfig,
+    Autoreloader, BuildInfo, CatalogProbeInput, CommandDetector, DetectorConfig, DirWatchDetector,
+    GitHubReleaseDetector, GitRepoDetector, InstallChannel, LockAcquireError,
+    PrecompiledBinaryUpdater, UpdateCandidate, UpdateDetector, UpdateFuture, UpdateOutcome,
+    UpdateSourceMode, Updater, UpdaterConfig, UpgradeConfig, DEFAULT_GITHUB_API_BASE,
+    DEFAULT_GITHUB_RELEASE_REPO, DEFAULT_RELEASE_BASE_URL, INSTALL_METADATA_FILENAME,
+    MAX_CMD_CAPTURE_BYTES,
 };
 use serde_json::json;
 use std::fs;
@@ -656,4 +659,356 @@ fn github_release_detector_endpoint_and_config_validation() {
     )
     .unwrap();
     assert!(load_upgrade_config(Some(&bad_cfg)).is_err());
+}
+
+#[tokio::test]
+async fn install_metadata_wires_release_and_head_channels_and_switching() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    let meta_path = tmp.path().join(INSTALL_METADATA_FILENAME);
+    fs::write(&cfg_path, "[ui]\nport = 7700\n").unwrap();
+
+    // Absent install.toml leaves detector unconfigured.
+    assert!(load_install_metadata(&meta_path).unwrap().is_none());
+    let base = load_upgrade_config(Some(&cfg_path)).unwrap();
+    assert!(base.detector.is_none());
+    assert!(base.updater.is_none());
+
+    // channel = "release" tracks GitHub Releases and never configures a git/source updater.
+    fs::write(
+        &meta_path,
+        format!(
+            "channel = \"release\"\nrepo = \"{DEFAULT_GITHUB_RELEASE_REPO}\"\ninstall_dir = \"/opt/imp/bin\"\nversion = \"v0.4.1\"\nrelease_base_url = \"{DEFAULT_RELEASE_BASE_URL}\"\n"
+        ),
+    )
+    .unwrap();
+    let rel_meta = load_install_metadata(&meta_path).unwrap().unwrap();
+    assert_eq!(rel_meta.channel, InstallChannel::Release);
+    let rel_cfg = load_upgrade_config(Some(&cfg_path)).unwrap();
+    assert_eq!(rel_cfg.channel, "release");
+    assert_eq!(
+        rel_cfg.release_base_url.as_deref(),
+        Some(DEFAULT_RELEASE_BASE_URL)
+    );
+    assert_eq!(
+        rel_cfg.detector,
+        Some(DetectorConfig::GithubRelease {
+            repo: DEFAULT_GITHUB_RELEASE_REPO.into(),
+            api_base: DEFAULT_GITHUB_API_BASE.into(),
+            poll_secs: 600,
+        })
+    );
+    assert!(rel_cfg.updater.is_none());
+    assert!(build_updater(&rel_cfg).is_none());
+    let rel_det = build_detector(&rel_cfg).unwrap();
+    assert_eq!(rel_det.channel(), "github");
+    let rel_snap = build_catalog_snapshot_from_probe(
+        &rel_cfg,
+        CatalogProbeInput {
+            detector_channel: Some(rel_det.channel()),
+            probed: true,
+            candidate: None,
+            build_info: BuildInfo::default(),
+            packages: Vec::new(),
+            checked_at_ms: 1_000,
+            read_only: false,
+        },
+    );
+    assert_eq!(rel_snap.mode, UpdateSourceMode::ReleaseArtifact);
+    assert!(rel_snap.server.configured);
+    assert!(!rel_snap.server.can_apply);
+
+    // Release pipeline must not falsely claim Applied via NoopUpdater or run git pull.
+    let rel_pipe = build_oss_pipeline(&rel_cfg).unwrap();
+    assert_eq!(rel_pipe.updater.kind(), "manual_release");
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let dummy_cand = UpdateCandidate {
+        source: "github".into(),
+        current_rev: Some("0.4.1".into()),
+        target_rev: "0.4.2".into(),
+        summary: None,
+        metadata: json!(null),
+    };
+    let err = rel_pipe.updater.apply(&dummy_cand, tx).await.unwrap_err();
+    assert!(err.contains("install.sh --release"), "unexpected err: {err}");
+
+    // Switch to channel = "head" with managed source_dir (default git_url).
+    let src_dir = tmp.path().join("src");
+    let bin_dir = tmp.path().join("bin");
+    fs::write(
+        &meta_path,
+        format!(
+            "channel = \"head\"\nrepo = \"{DEFAULT_GITHUB_RELEASE_REPO}\"\ninstall_dir = \"{}\"\nsource_dir = \"{}\"\nremote = \"origin\"\nbranch = \"main\"\n",
+            bin_dir.display(),
+            src_dir.display()
+        ),
+    )
+    .unwrap();
+    let head_cfg = load_upgrade_config(Some(&cfg_path)).unwrap();
+    assert_eq!(head_cfg.channel, "head");
+    assert_eq!(
+        head_cfg.detector,
+        Some(DetectorConfig::Git {
+            repo: src_dir.clone(),
+            remote: "origin".into(),
+            branch: Some("main".into()),
+            poll_secs: 600,
+        })
+    );
+    assert_eq!(build_detector(&head_cfg).unwrap().channel(), "git");
+    match head_cfg.updater.as_ref() {
+        Some(UpdaterConfig::SourceBuild {
+            argv,
+            workdir,
+            reload_target,
+            ..
+        }) => {
+            assert_eq!(
+                argv,
+                &vec![
+                    "sh".to_string(),
+                    src_dir.join("install.sh").display().to_string(),
+                    "--head".to_string(),
+                    "--src-dir".to_string(),
+                    src_dir.display().to_string(),
+                    "--install-dir".to_string(),
+                    bin_dir.display().to_string(),
+                    "--no-modify-path".to_string(),
+                    "--no-setup".to_string(),
+                    "--yes".to_string(),
+                ]
+            );
+            assert_eq!(workdir.as_deref(), Some(src_dir.as_path()));
+            assert_eq!(reload_target.as_deref(), Some(bin_dir.join("imp").as_path()));
+        }
+        other => panic!("expected SourceBuild updater, got {other:?}"),
+    }
+
+    // Custom git_url is forwarded via env IMP_GIT_URL without embedding secrets.
+    fs::write(
+        &meta_path,
+        format!(
+            "channel = \"head\"\nsource_dir = \"{}\"\ngit_url = \"file:///tmp/upstream.git\"\n",
+            src_dir.display()
+        ),
+    )
+    .unwrap();
+    let custom_cfg = load_upgrade_config(Some(&cfg_path)).unwrap();
+    match custom_cfg.updater.as_ref() {
+        Some(UpdaterConfig::SourceBuild { argv, .. }) => {
+            assert_eq!(argv[0], "env");
+            assert_eq!(argv[1], "IMP_GIT_URL=file:///tmp/upstream.git");
+            assert_eq!(argv[2], "sh");
+        }
+        other => panic!("expected SourceBuild updater, got {other:?}"),
+    }
+
+    // Tarball-only head install (no source_dir) clears stale release detector cleanly.
+    fs::write(&meta_path, "channel = \"head\"\n").unwrap();
+    let tar_cfg = load_upgrade_config(Some(&cfg_path)).unwrap();
+    assert_eq!(tar_cfg.channel, "head");
+    assert!(tar_cfg.detector.is_none());
+    assert!(tar_cfg.updater.is_none());
+
+    // Switch back to release even when config.toml is absent.
+    fs::remove_file(&cfg_path).unwrap();
+    fs::write(&meta_path, "channel = \"release\"\n").unwrap();
+    let back_cfg = load_upgrade_config(Some(&cfg_path)).unwrap();
+    assert_eq!(back_cfg.channel, "release");
+    assert!(matches!(
+        back_cfg.detector,
+        Some(DetectorConfig::GithubRelease { .. })
+    ));
+    assert!(back_cfg.updater.is_none());
+}
+
+#[test]
+fn install_metadata_respects_explicit_config_and_fails_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    let meta_path = tmp.path().join(INSTALL_METADATA_FILENAME);
+
+    fs::write(
+        &meta_path,
+        "channel = \"head\"\nsource_dir = \"/opt/imp/src\"\nremote = \"origin\"\nbranch = \"main\"\n",
+    )
+    .unwrap();
+
+    // Explicit detector + channel win and never inherit head's SourceBuild updater.
+    fs::write(
+        &cfg_path,
+        "[upgrade]\nchannel = \"canary\"\n[upgrade.detector]\nkind = \"github_release\"\n",
+    )
+    .unwrap();
+    let explicit = load_upgrade_config(Some(&cfg_path)).unwrap();
+    assert_eq!(explicit.channel, "canary");
+    assert!(matches!(
+        explicit.detector,
+        Some(DetectorConfig::GithubRelease { .. })
+    ));
+    assert!(explicit.updater.is_none());
+
+    // Explicit check_cmd also suppresses install.toml detector/updater.
+    fs::write(
+        &cfg_path,
+        "[upgrade]\ncheck_cmd = [\"echo\", \"{}\"]\n",
+    )
+    .unwrap();
+    let legacy = load_upgrade_config(Some(&cfg_path)).unwrap();
+    assert!(legacy.detector.is_none());
+    assert!(legacy.updater.is_none());
+
+    // Explicit mode = "release_artifact" ignores head install.toml completely.
+    fs::write(
+        &cfg_path,
+        "[upgrade]\nmode = \"release_artifact\"\nallow_source_build = false\n",
+    )
+    .unwrap();
+    let cloud = load_upgrade_config(Some(&cfg_path)).unwrap();
+    assert_eq!(cloud.channel, "stable");
+    assert!(cloud.detector.is_none());
+    assert!(cloud.updater.is_none());
+
+    // Explicit allow_source_build = false keeps head detector but omits SourceBuild updater.
+    fs::write(&cfg_path, "[upgrade]\nallow_source_build = false\n").unwrap();
+    let no_build = load_upgrade_config(Some(&cfg_path)).unwrap();
+    assert!(matches!(no_build.detector, Some(DetectorConfig::Git { .. })));
+    assert!(no_build.updater.is_none());
+
+    // Fail-closed validation on malformed/unsafe install.toml files.
+    fs::write(&cfg_path, "").unwrap();
+    for bad in [
+        "not = [valid toml",
+        "channel = \"nightly\"\n",
+        "channel = \"release\"\napply_cmd = [\"rm\", \"-rf\", \"/\"]\n",
+        "channel = \"head\"\nsource_dir = \"relative/src\"\n",
+        "channel = \"head\"\ninstall_dir = \"relative/bin\"\n",
+        "channel = \"head\"\nsource_dir = \"/opt/src\"\nremote = \"--upload-pack=evil\"\n",
+        "channel = \"head\"\nsource_dir = \"/opt/src\"\nremote = \"\"\n",
+        "channel = \"head\"\nsource_dir = \"/opt/src\"\nbranch = \"--evil\"\n",
+        "channel = \"head\"\nsource_dir = \"/opt/src\"\nbranch = \"   \"\n",
+        "channel = \"head\"\nsource_dir = \"/opt/src\"\ngit_url = \"https://user:pass@github.com/a/b.git\"\n",
+        "channel = \"head\"\nsource_dir = \"/opt/src\"\ngit_url = \"http://github.com/a/b.git\"\n",
+        "channel = \"head\"\nsource_dir = \"/opt/src\"\ngit_url = \"ext::sh -c id\"\n",
+        "channel = \"head\"\nsource_dir = \"/opt/src\"\ngit_url = \"file://evil.example/repo.git\"\n",
+        "channel = \"release\"\nrelease_base_url = \"http://example.com/releases\"\n",
+    ] {
+        fs::write(&meta_path, bad).unwrap();
+        assert!(
+            load_upgrade_config(Some(&cfg_path)).is_err(),
+            "expected install.toml rejection for: {bad:?}"
+        );
+    }
+
+    // Oversized install.toml fails closed.
+    let oversized = format!("channel = \"release\"\n# {}\n", "a".repeat(20_000));
+    fs::write(&meta_path, oversized).unwrap();
+    assert!(load_upgrade_config(Some(&cfg_path)).is_err());
+
+    // Symlinked install.toml fails closed on Unix.
+    #[cfg(unix)]
+    {
+        fs::remove_file(&meta_path).unwrap();
+        let target = tmp.path().join("real_install.toml");
+        fs::write(&target, "channel = \"release\"\n").unwrap();
+        std::os::unix::fs::symlink(&target, &meta_path).unwrap();
+        assert!(load_upgrade_config(Some(&cfg_path)).is_err());
+    }
+
+    // DetectorConfig::Git option injection in config.toml fails closed.
+    fs::remove_file(&meta_path).unwrap();
+    fs::write(
+        &cfg_path,
+        "[upgrade.detector]\nkind = \"git\"\nrepo = \"/tmp/r\"\nremote = \"--upload-pack=evil\"\n",
+    )
+    .unwrap();
+    assert!(load_upgrade_config(Some(&cfg_path)).is_err());
+}
+
+#[tokio::test]
+async fn install_metadata_head_detector_probes_origin_main_multi_commit_delta() {
+    if Command::new("git").arg("--version").output().is_err() {
+        eprintln!("skipping real git test: git binary unavailable in sandbox");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let bare = tmp.path().join("upstream.git");
+    let seed = tmp.path().join("seed");
+    let managed = tmp.path().join("managed_src");
+    let cfg_dir = tmp.path().join("cfg");
+    fs::create_dir_all(&bare).unwrap();
+    fs::create_dir_all(&seed).unwrap();
+    fs::create_dir_all(&cfg_dir).unwrap();
+
+    git(&bare, &["init", "--bare", "-b", "main"]);
+    git(&seed, &["init", "-b", "main"]);
+    fs::write(seed.join("README.md"), "c1\n").unwrap();
+    git(&seed, &["add", "."]);
+    git(&seed, &["commit", "-m", "docs: initial"]);
+    git(&seed, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(&seed, &["push", "origin", "main"]);
+    git(
+        tmp.path(),
+        &["clone", "--branch", "main", "--", bare.to_str().unwrap(), managed.to_str().unwrap()],
+    );
+    let initial_sha = git(&managed, &["rev-parse", "HEAD"]);
+
+    let cfg_path = cfg_dir.join("config.toml");
+    fs::write(&cfg_path, "[ui]\nport = 7700\n").unwrap();
+    fs::write(
+        cfg_dir.join(INSTALL_METADATA_FILENAME),
+        format!(
+            "channel = \"head\"\nsource_dir = \"{}\"\nremote = \"origin\"\nbranch = \"main\"\ngit_url = \"file://{}\"\n",
+            managed.display(),
+            bare.display()
+        ),
+    )
+    .unwrap();
+
+    let cfg = load_upgrade_config(Some(&cfg_path)).unwrap();
+    let det = build_detector(&cfg).unwrap();
+    assert!(det.probe().await.unwrap().is_none());
+
+    fs::write(seed.join("README.md"), "c2\n").unwrap();
+    git(&seed, &["add", "."]);
+    git(&seed, &["commit", "-m", "feat: second commit"]);
+    fs::write(seed.join("README.md"), "c3\n").unwrap();
+    git(&seed, &["add", "."]);
+    git(&seed, &["commit", "-m", "fix: third commit"]);
+    let target_sha = git(&seed, &["rev-parse", "HEAD"]);
+    git(&seed, &["push", "origin", "main"]);
+
+    let cand = det.probe().await.unwrap().expect("expected head update");
+    assert_eq!(cand.source, "git");
+    assert_eq!(cand.current_rev.as_deref(), Some(initial_sha.as_str()));
+    assert_eq!(cand.target_rev, target_sha);
+    assert_eq!(
+        cand.metadata.get("total_pending_count").and_then(|v| v.as_u64()),
+        Some(2)
+    );
+    assert_eq!(
+        cand.metadata
+            .get("pending_changes")
+            .and_then(|v| v.as_array())
+            .map(Vec::len),
+        Some(2)
+    );
+    // Probe fetches objects for delta calculation without advancing local HEAD.
+    assert_eq!(git(&managed, &["rev-parse", "HEAD"]), initial_sha);
+
+    let snap = build_catalog_snapshot_from_probe(
+        &cfg,
+        CatalogProbeInput {
+            detector_channel: Some(det.channel()),
+            probed: true,
+            candidate: Some(&cand),
+            build_info: BuildInfo::default(),
+            packages: Vec::new(),
+            checked_at_ms: 2_000,
+            read_only: false,
+        },
+    );
+    assert_eq!(snap.mode, UpdateSourceMode::SourceCheckout);
+    assert!(snap.server.can_apply);
+    assert_eq!(snap.server.total_pending_count, Some(2));
 }

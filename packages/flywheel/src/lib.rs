@@ -17,6 +17,7 @@ pub mod diff_stat;
 pub mod ecosystem_audit;
 pub mod efficiency;
 pub mod executor;
+pub mod feature_map;
 mod fs_io;
 pub mod health;
 pub mod health_findings;
@@ -76,7 +77,8 @@ pub use config::{
     DEFAULT_HEALTH_HISTORY_LIMIT, DEFAULT_HEALTH_RATCHET_WARN_PCT, DEFAULT_IMPROMPTU_EXECUTOR_ID,
     DEFAULT_REQUIRED_APPROVALS, DEFAULT_SHIFT_LEFT_COOLDOWN_MS, DEFAULT_SHIFT_LEFT_MIN_OCCURRENCES,
     DEFAULT_SHIFT_LEFT_WINDOW_MS, DEFAULT_STALE_TTL_SECS, DEFAULT_TMP_GRACE_SECS,
-    DEFAULT_TMP_PREFIXES, ROOT_STACK_LAYER_LABEL, SOURCE_KIND_SELF, SOURCE_KIND_STORE_CHANNEL,
+    DEFAULT_TMP_PREFIXES, ROOT_STACK_LAYER_LABEL, SOURCE_KIND_FEATURE_MAP, SOURCE_KIND_SELF,
+    SOURCE_KIND_STORE_CHANNEL, SUPPORTED_SOURCE_KINDS,
 };
 pub(crate) use executor::scrub_flywheel_child_env;
 pub use executor::{build_executor, CommandExecutor, FlywheelExecutor, ImpromptuExecutor};
@@ -202,6 +204,19 @@ pub use ecosystem_audit::{
     FLYWHEEL_ECOSYSTEM_FINDING_PREFIX, FLYWHEEL_ECOSYSTEM_FINDING_TAG,
     FLYWHEEL_ECOSYSTEM_WATERMARK_PREFIX, FLYWHEEL_ECOSYSTEM_WATERMARK_TAG,
     RULE_ECOSYSTEM_NEW_PROJECT, RULE_ECOSYSTEM_NEW_RELEASE, RULE_ECOSYSTEM_SOURCE_ERROR,
+};
+pub use feature_map::{
+    audit_loaded_feature_map, feature_map_dedup_key, feature_map_item_id,
+    is_builtin_feature_map_audit_cmd, is_feature_map_binding, load_and_audit_feature_map,
+    load_feature_map, parse_feature_map_str, reconcile_feature_map_bindings, run_feature_map_sweep,
+    validate_feature_map, FeatureCategory, FeatureEntry, FeatureGapKind, FeatureMapAuditOptions,
+    FeatureMapAuditReport, FeatureMapCounts, FeatureMapFinding, FeatureMapManifest,
+    FeatureMapReconcileOutcome, FeatureMapSource, FeatureMapSweepOptions, FeatureMapSweepReport,
+    FeatureStatus, FeatureSurface, FeatureTestLayers, FeatureTier, LoadedFeatureEntry,
+    TestLayerSpec, BUILTIN_FEATURE_MAP_AUDIT_CMD, DEFAULT_FEATURE_MAP_MANIFEST,
+    DEFAULT_FEATURE_MAP_SOURCE_ID, FEATURE_MAP_AUDIT_KIND, FEATURE_MAP_AUDIT_SUITE_ID,
+    FEATURE_MAP_AUTHOR, FEATURE_MAP_ITEM_KIND, FEATURE_MAP_SCHEMA_VERSION, MAX_FEATURE_MAP_BYTES,
+    META_FEATURE_MAP_RESOLVED,
 };
 pub use efficiency::{
     evaluate_runtime_efficiency, is_builtin_runtime_efficiency_cmd, render_efficiency_text,

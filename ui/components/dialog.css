@@ -6,18 +6,19 @@
 
     .imp-dialog-surface {
       --_dlg-safe-b: var(--imp-inset-bottom);
+      --_dlg-pad-b: var(--imp-space-5);
       position: fixed;
       inset-inline: 0;
-      inset-block-start: max(var(--_dlg-vv-top, 0px), var(--imp-inset-top));
+      inset-block-start: calc(var(--_dlg-vv-top, 0px) + var(--imp-inset-top));
       inset-block-end: max(var(--_dlg-vv-bottom, var(--imp-inset-kb)), var(--_dlg-safe-b));
       margin: auto;
       display: flex;
       flex-direction: column;
       gap: var(--imp-space-3);
       inline-size: min(30rem, calc(100vi - 2 * (var(--imp-space-4) + max(var(--imp-inset-left), var(--imp-inset-right)))));
-      max-block-size: calc(var(--_dlg-vv-h, calc(100vh - var(--imp-inset-kb))) - 2 * var(--imp-space-4) - max(0px, var(--imp-inset-top) - var(--_dlg-vv-top, 0px)) - max(0px, var(--_dlg-safe-b) - var(--_dlg-vv-bottom, var(--imp-inset-kb))));
-      max-block-size: calc(var(--_dlg-vv-h, calc(100dvb - var(--imp-inset-kb))) - 2 * var(--imp-space-4) - max(0px, var(--imp-inset-top) - var(--_dlg-vv-top, 0px)) - max(0px, var(--_dlg-safe-b) - var(--_dlg-vv-bottom, var(--imp-inset-kb))));
-      padding-block: var(--imp-space-5);
+      max-block-size: calc(var(--_dlg-vv-h, calc(100vh - var(--imp-inset-kb))) - 2 * var(--imp-space-4) - var(--imp-inset-top) - max(0px, var(--_dlg-safe-b) - var(--_dlg-vv-bottom, var(--imp-inset-kb))));
+      max-block-size: calc(var(--_dlg-vv-h, calc(100dvb - var(--imp-inset-kb))) - 2 * var(--imp-space-4) - var(--imp-inset-top) - max(0px, var(--_dlg-safe-b) - var(--_dlg-vv-bottom, var(--imp-inset-kb))));
+      padding-block: var(--_dlg-pad-b);
       padding-inline: var(--imp-space-5);
       background-color: var(--imp-surface-overlay);
       color: var(--imp-fg);
@@ -28,7 +29,7 @@
       overscroll-behavior: contain;
       -webkit-overflow-scrolling: touch;
       touch-action: pan-y;
-      scrollbar-gutter: stable;
+      scrollbar-gutter: auto;
       transform-origin: center;
       transition-property: opacity, transform;
       transition-duration: var(--imp-duration-spatial);
@@ -84,11 +85,17 @@
 
     .imp-dialog-chrome {
       order: -3;
+      position: sticky;
+      inset-block-start: 0;
+      z-index: var(--imp-z-raised);
+      flex-shrink: 0;
       display: flex;
       align-items: flex-start;
       justify-content: space-between;
       gap: var(--imp-space-3);
       min-block-size: var(--imp-control-sm);
+      background-color: inherit;
+      box-shadow: 0 calc(-1 * var(--_dlg-pad-b)) 0 0 var(--imp-surface-overlay);
     }
 
     .imp-dialog-title {
@@ -118,12 +125,18 @@
     .imp-dialog-surface > [data-slot='actions'],
     .imp-dialog-surface > [data-slot='footer'] {
       order: 2;
+      position: sticky;
+      inset-block-end: 0;
+      z-index: var(--imp-z-raised);
+      flex-shrink: 0;
       display: flex;
       flex-wrap: wrap;
       align-items: center;
       justify-content: flex-end;
       gap: var(--imp-space-2);
       padding-block-start: var(--imp-space-2);
+      background-color: inherit;
+      box-shadow: 0 var(--_dlg-pad-b) 0 0 var(--imp-surface-overlay);
     }
 
     .imp-dialog-close {

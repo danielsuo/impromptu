@@ -6700,4 +6700,111 @@ describe('packages/flywheel/ui — M2.2–M2.3 4-band Desktop Control Plane & Do
       resetNet();
     }
   });
+
+  it('renders feature_map source row, filter, badge, and provenance drawer metadata', async () => {
+    resetNet();
+    sim = createSim('needs_you');
+    cdp!.consoleErrors.length = 0;
+    dashTransform = (p) => {
+      p['configured_sources'] = [
+        { id: 'feedback', label: 'Feedback', kind: 'store_channel', triage: 'trusted_owners', executor: 'impromptu', enabled: true, stack_layer: 'base', shadowed_layers: [] },
+        { id: 'repo_feature_map', label: 'Feature Map', kind: 'feature_map', triage: 'manual', executor: 'impromptu', enabled: true, stack_layer: 'base', shadowed_layers: [] },
+      ];
+      p['sources'] = [
+        { id: 'feedback', label: 'Feedback', kind: 'store_channel', triage: 'trusted_owners', executor: 'impromptu', enabled: true, pending_count: 0, active_count: 0, landed_count: 1 },
+        { id: 'repo_feature_map', label: 'Feature Map', kind: 'feature_map', triage: 'manual', executor: 'impromptu', enabled: true, pending_count: 1, active_count: 0, landed_count: 2 },
+      ];
+    };
+    triageItemsOverride = [
+      {
+        binding_id: 'bind-fm-1',
+        title: 'Feature map missing test layer (l2_ui): ui.route.pair (Standalone /pair)',
+        body: 'Feature ui.route.pair is missing verified test coverage for l2_ui.',
+        source_name: 'repo_feature_map',
+        source_label: 'Feature Map',
+        item_kind: { custom: 'feature_map_gap' },
+        trusted_author: true,
+        author: 'system:feature_map',
+        priority: 1,
+        triage_status: 'pending',
+        revision_fingerprint: 'sha256:fmrev1',
+        file_scopes: ['ui/src/static_host.rs', 'specs/feature-map.toml'],
+        metadata: {
+          source_kind: 'feature_map',
+          feature_id: 'ui.route.pair',
+          surface: 'web',
+          gap_kind: 'missing_test_layer',
+          feature_status: 'implemented',
+          manifest_ref: 'specs/feature-map.toml#ui.route.pair',
+          paths: ['ui/src/static_host.rs'],
+          missing_layers: ['l2_ui'],
+          route: '/pair',
+        },
+      },
+    ];
+    try {
+      await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+      await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+      await cdp!.send('Page.navigate', { url: `${baseUrl}/?view=flywheel&section=sources` });
+      await waitFor(cdp!, `Boolean(document.querySelector('imp-flywheel-view [data-stack-group="sources"] .fw-stack-row[data-source-kind="feature_map"]'))`);
+
+      const row = await evalJs<{ id: string; kind: string; meta: string; counts: string; policy: string }>(cdp!, `
+        const r = document.querySelector('imp-flywheel-view [data-stack-group="sources"] .fw-stack-row[data-source-kind="feature_map"]');
+        return {
+          id: r.dataset.sourceId ?? '',
+          kind: r.dataset.sourceKind ?? '',
+          meta: r.querySelector('.fw-stack-meta')?.textContent?.trim() ?? '',
+          counts: r.querySelector('.fw-stack-counts')?.textContent?.trim() ?? '',
+          policy: r.querySelector('[data-part="policy"]')?.textContent?.trim() ?? '',
+        };
+      `);
+      assert.equal(row.id, 'repo_feature_map');
+      assert.equal(row.kind, 'feature_map');
+      assert.equal(row.policy, 'manual');
+      assert.ok(row.meta.includes('feature map'), row.meta);
+      assert.ok(row.counts.includes('1 pending'), row.counts);
+
+      await evalJs(cdp!, `document.querySelector('imp-flywheel-view').openDrawer({ kind: 'triage', id: 'bind-fm-1' });`);
+      await waitFor(cdp!, `Boolean(document.querySelector('imp-flywheel-view [data-part="fw-feature-map-provenance"]'))`);
+
+      const drawer = await evalJs<{
+        badge: string;
+        badgeTitle: string;
+        dupChip: boolean;
+        prov: string;
+        paths: string[];
+        routeHref: string | null;
+        hasFilterBtn: boolean;
+      }>(cdp!, `
+        const host = document.querySelector('imp-flywheel-view imp-drawer[open], imp-flywheel-view imp-sheet[open]');
+        const b = host.querySelector('imp-badge[data-part="feature-map-badge"]');
+        const chips = [...host.querySelectorAll('.fw-drawer-strip .fw-chip')].map((c) => (c.textContent ?? '').trim().toLowerCase());
+        return {
+          badge: b?.textContent?.trim() ?? '',
+          badgeTitle: b?.getAttribute('title') ?? '',
+          dupChip: chips.includes('feature map'),
+          prov: host.querySelector('[data-part="fw-feature-map-provenance"]')?.textContent ?? '',
+          paths: [...host.querySelectorAll('[data-part="fw-feature-map-paths"] .fw-code-ref')].map((c) => c.textContent ?? ''),
+          routeHref: host.querySelector('[data-triage-action="open-feature-route"]')?.getAttribute('href') ?? null,
+          hasFilterBtn: Boolean(host.querySelector('[data-triage-action="filter-feature-map"]')),
+        };
+      `);
+      assert.equal(drawer.badge, 'Feature Map');
+      assert.equal(drawer.badgeTitle, 'specs/feature-map.toml#ui.route.pair');
+      assert.equal(drawer.dupChip, false);
+      assert.ok(drawer.prov.includes('ui.route.pair') && drawer.prov.includes('web') && drawer.prov.includes('missing_test_layer') && drawer.prov.includes('l2_ui'), drawer.prov);
+      assert.ok(drawer.prov.includes('specs/feature-map.toml#ui.route.pair'), drawer.prov);
+      assert.deepEqual(drawer.paths, ['ui/src/static_host.rs']);
+      assert.equal(drawer.routeHref, '/pair');
+      assert.equal(drawer.hasFilterBtn, true);
+
+      await evalJs(cdp!, `document.querySelector('imp-flywheel-view [data-triage-action="filter-feature-map"]').click();`);
+      await waitFor(cdp!, `document.querySelector('imp-flywheel-view [data-stack-group="sources"] .fw-stack-row[data-source-kind="feature_map"]')?.getAttribute('aria-pressed') === 'true'`);
+      assert.deepEqual(cdp!.consoleErrors, []);
+    } finally {
+      dashTransform = null;
+      triageItemsOverride = null;
+      resetNet();
+    }
+  });
 });

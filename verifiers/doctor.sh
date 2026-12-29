@@ -5036,6 +5036,72 @@ else:
         if not (root / cited).exists():
             add_finding("feature-map-sync", "packages/flywheel/skills/flywheel/references/ui-feature-map.md", f"stale cited path `{cited}` does not exist on disk")
 
+# 10f-toml: canonical machine-readable specs/feature-map.toml schema, forward coverage & path freshness
+_fmap_toml = root / "specs" / "feature-map.toml"
+if _fmap_toml.is_file() and tomllib is not None:
+    _fmap_rel = "specs/feature-map.toml"
+    try:
+        _fmap_data = tomllib.loads(_fmap_toml.read_text(encoding="utf-8"))
+    except Exception as _fmap_exc:
+        add_finding("feature-map-sync", _fmap_rel, f"invalid TOML: {_fmap_exc}")
+    else:
+        if _fmap_data.get("schema_version") != 1:
+            add_finding("feature-map-sync", _fmap_rel, "expected schema_version = 1")
+        _fm_seen: set[str] = set()
+        _fm_paths: set[str] = set()
+        _fm_surfaces = {"web", "mobile", "cli", "sdk", "plugin"}
+        _fm_statuses = {"implemented", "partial", "degraded", "planned", "deprecated"}
+        _fm_tiers = {"core_keep", "opt_in_keep", "candidate_cruft", "deprecated"}
+        for _fe in _fmap_data.get("feature", []) or []:
+            if not isinstance(_fe, dict):
+                add_finding("feature-map-sync", _fmap_rel, "[[feature]] entry must be a table")
+                continue
+            _fid = _fe.get("id")
+            if not isinstance(_fid, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", _fid):
+                add_finding("feature-map-sync", _fmap_rel, f"invalid feature id {_fid!r}")
+                continue
+            if _fid in _fm_seen:
+                add_finding("feature-map-sync", _fmap_rel, f"duplicate feature id `{_fid}`")
+            _fm_seen.add(_fid)
+            if _fe.get("surface") not in _fm_surfaces:
+                add_finding("feature-map-sync", _fmap_rel, f"`{_fid}` invalid surface {_fe.get('surface')!r}")
+            if _fe.get("status") not in _fm_statuses:
+                add_finding("feature-map-sync", _fmap_rel, f"`{_fid}` invalid status {_fe.get('status')!r}")
+            if _fe.get("tier") not in _fm_tiers:
+                add_finding("feature-map-sync", _fmap_rel, f"`{_fid}` invalid tier {_fe.get('tier')!r}")
+            _fps = _fe.get("paths")
+            if not isinstance(_fps, list) or not _fps:
+                add_finding("feature-map-sync", _fmap_rel, f"`{_fid}` paths must be a non-empty list")
+            else:
+                for _p in _fps:
+                    if not isinstance(_p, str) or not _p or _p.startswith("/") or _p.endswith("/") or "\\" in _p or ".." in _p.split("/") or not (root / _p).exists():
+                        add_finding("feature-map-sync", _fmap_rel, f"`{_fid}` stale or invalid path {_p!r}")
+                    else:
+                        _fm_paths.add(_p)
+            _tl = _fe.get("test_layers")
+            if not isinstance(_tl, dict):
+                add_finding("feature-map-sync", _fmap_rel, f"`{_fid}` missing [feature.test_layers]")
+            else:
+                for _lk in ("l1_unit", "l2_ui", "l3_e2e"):
+                    _lv = _tl.get(_lk)
+                    if _lv in ("missing", "na"):
+                        continue
+                    if not isinstance(_lv, list) or not _lv:
+                        add_finding("feature-map-sync", _fmap_rel, f"`{_fid}.{_lk}` must be 'missing', 'na', or non-empty path list")
+                    else:
+                        for _p in _lv:
+                            if not isinstance(_p, str) or not _p or _p.startswith("/") or _p.endswith("/") or "\\" in _p or ".." in _p.split("/") or not (root / _p).exists():
+                                add_finding("feature-map-sync", _fmap_rel, f"`{_fid}.{_lk}` stale or invalid test path {_p!r}")
+        if plugins_dir.is_dir():
+            for _pkg in sorted(plugins_dir.iterdir()):
+                if _pkg.is_dir() and f"packages/{_pkg.name}" not in _fm_paths:
+                    add_finding("feature-map-sync", _fmap_rel, f"unmapped package `packages/{_pkg.name}`")
+        _wf_dir = root / ".github" / "workflows"
+        if _wf_dir.is_dir():
+            for _wf in sorted(_wf_dir.glob("*.yml")):
+                if f".github/workflows/{_wf.name}" not in _fm_paths:
+                    add_finding("feature-map-sync", _fmap_rel, f"unmapped workflow `.github/workflows/{_wf.name}`")
+
 # 10g: bundle-and-supply-chain (zero external CDN script/style imports; sealed <imp-frame> CSP; retired /widget_frame guard; bundle size budget; zero npm deps)
 for _npm_root_name in sorted(FORBIDDEN_NPM_FILES):
     if (root / _npm_root_name).exists():

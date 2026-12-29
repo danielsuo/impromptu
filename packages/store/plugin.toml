@@ -27,7 +27,9 @@ additionalProperties = true
 
 [config_schema.properties]
 backend = { type = ["string", "null"], minLength = 1, title = "Store backend", description = "Primary Store backend engine (sqlite, memory, noop, or a registered backend plugin name; defaults to sqlite when unset).", "x-reload" = "restart" }
-path = { type = ["string", "null"], minLength = 1, title = "Store path", description = "Primary SQLite Store database path.", "x-reload" = "restart", "x-env" = ["IMP_STORE_PATH"] }
+path = { type = ["string", "null"], minLength = 1, title = "Store path", description = "Primary SQLite Store database path (or store URI).", "x-reload" = "restart", "x-env" = ["IMP_STORE_PATH"] }
+url = { type = ["string", "null"], minLength = 1, title = "Store URL", description = "Primary Store target URI (sqlite://, memory://, http(s)://, postgres(ql)://, or <plugin>://; prefer IMP_STORE_URL or url_file when embedding credentials).", "x-reload" = "restart", "x-secret" = true, "x-env" = ["IMP_STORE_URL"] }
+url_file = { type = ["string", "null"], minLength = 1, title = "Store URL file", description = "Path to a regular file containing the primary Store target URI (mutually exclusive with [store].url).", "x-reload" = "restart", "x-env" = ["IMP_STORE_URL_FILE"] }
 principal = { type = ["string", "null"], minLength = 1, title = "Default principal", description = "Default Store caller principal when no per-call principal is provided.", "x-reload" = "hot" }
 role = { type = ["string", "null"], minLength = 1, title = "Default role", description = "Default Store caller role label.", "x-reload" = "hot" }
 profile = { type = ["string", "null"], enum = ["personal", "shared"], title = "Store profile", description = "Optional trust profile for the primary Store attachment (personal or shared; auto-resolved from transport and tenancy when unset; non-primary attachments cannot be personal).", "x-reload" = "restart" }

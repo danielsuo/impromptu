@@ -44,6 +44,10 @@ name = "ecosystem_audit_test"
 path = "tests/ecosystem_audit_test.rs"
 
 [[test]]
+name = "feature_map_test"
+path = "tests/feature_map_test.rs"
+
+[[test]]
 name = "shift_left_test"
 path = "tests/shift_left_test.rs"
 

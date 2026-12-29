@@ -326,7 +326,7 @@ export function matchesWaitingToken(waits: readonly RolledWait[] | undefined, to
 export const hasViewerWait = (waits: readonly RolledWait[] | undefined): boolean => Boolean(waits?.some((r) => r.isMe));
 
 export function formatWaitingLabel(rw: Pick<RolledWait, 'target' | 'isMe'>): string {
-  if (rw.isMe) return 'Waiting on you';
+  if (rw.isMe) return 'Needs you';
   const { kind, id } = rw.target;
   return `Waiting on ${isPerson(kind) ? '@' : kind === 'role' ? 'role:' : ''}${id}`;
 }
@@ -1232,7 +1232,7 @@ function patchPill(
   }
   const { kind, id } = rw.target, text = formatWaitingLabel(rw);
   const tone = rw.isMe || kind === 'human' ? 'warn' : kind === 'external' ? 'neutral' : 'info';
-  const clr = `Clear w${text.slice(1)}`;
+  const clr = `Clear ${text[0]!.toLowerCase()}${text.slice(1)}`;
   const linkH = !rw.isMe && kind === 'human' && Boolean(linkOpts?.onOpenHuman || linkOpts?.onOpenProfile);
   const sig = `${rw.isMe ? 'me' : kind}:${id}:${linkH ? 1 : 0}`;
   c = setData(pill, 'waitKey', rw.key) || c;

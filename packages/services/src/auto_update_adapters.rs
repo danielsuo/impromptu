@@ -149,6 +149,11 @@ impl UpdateDetector for GitRepoDetector {
 
     fn probe(&self) -> UpdateFuture<'_, Result<Option<UpdateCandidate>, String>> {
         Box::pin(async move {
+            let remote = self.remote.trim();
+            if remote.is_empty() {
+                return Err("git remote must not be empty".into());
+            }
+            super::catalog::validate_source_checkout_config(Some(remote), self.branch.as_deref())?;
             let local_sha = self.git(&["rev-parse", "HEAD"]).await?;
             let remote_ref = match self.branch.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 Some(b) => format!("refs/heads/{b}"),
@@ -157,18 +162,19 @@ impl UpdateDetector for GitRepoDetector {
                     if cur_branch == "HEAD" {
                         "HEAD".to_string()
                     } else {
+                        super::catalog::validate_source_checkout_config(None, Some(&cur_branch))?;
                         format!("refs/heads/{cur_branch}")
                     }
                 }
             };
-            let ls = self.git(&["ls-remote", &self.remote, &remote_ref]).await?;
+            let ls = self.git(&["ls-remote", "--", remote, &remote_ref]).await?;
             let Some(remote_sha) = ls.lines().next().and_then(|l| l.split_whitespace().next()) else {
                 return Ok(None);
             };
             if remote_sha == local_sha {
                 return Ok(None);
             }
-            let _ = self.git(&["fetch", "--quiet", &self.remote, &remote_ref]).await;
+            let _ = self.git(&["fetch", "--quiet", "--", remote, &remote_ref]).await;
             let summary = self
                 .git(&["log", "-1", "--oneline", remote_sha])
                 .await

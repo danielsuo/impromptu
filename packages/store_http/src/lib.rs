@@ -103,9 +103,9 @@ pub use query_sync::{
     MAX_INCOMING_TREES_ROOTS, MAX_QUERY_SYNC_MAX_BYTES,
 };
 pub use leases_blobs::{
-    register_store_http_graph_schemas, BlobMetadata, LeaseAcquireRequest, LeaseRecord,
-    LeaseReleaseRequest, LeaseRenewRequest, LeaseResponse, DEFAULT_LEASE_TTL_MS, MAX_LEASE_TTL_MS,
-    MIN_LEASE_TTL_MS,
+    acquire_lease_on_store, register_store_http_graph_schemas, release_lease_on_store,
+    renew_lease_on_store, BlobMetadata, LeaseAcquireRequest, LeaseRecord, LeaseReleaseRequest,
+    LeaseRenewRequest, LeaseResponse, DEFAULT_LEASE_TTL_MS, MAX_LEASE_TTL_MS, MIN_LEASE_TTL_MS,
 };
 pub use push::{
     validate_relay_url, validate_vapid_subject, validate_webpush_endpoint, PushConfig,

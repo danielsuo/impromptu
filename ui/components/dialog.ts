@@ -3,7 +3,7 @@ import { type DrivableHandle, attachDrivable } from '../core/drivable';
 import { getResponderChain, isElementInert, isElementVisible, pushFocusScope } from '../core/focus';
 import { presence } from '../core/motion';
 import { attachPress } from '../core/press';
-import { TAB_SEL as TAB, attachKeyboardScrollAnchor, createBoolSignal as mkSig, isEsc, readVisualViewportInsets, setOverlayScrollLock as setLock, upgradeProps as upgrade } from './scroll_helpers';
+import { TAB_SEL as TAB, attachKeyboardScrollAnchor, createBoolSignal as mkSig, isEsc, isKeyboardFocusTarget, readVisualViewportInsets, setOverlayScrollLock as setLock, upgradeProps as upgrade } from './scroll_helpers';
 
 export type DialogSize = 'sm' | 'md' | 'lg';
 export type DialogCloseReason = 'escape' | 'backdrop' | 'close-button' | 'programmatic';
@@ -144,6 +144,11 @@ export class ImpDialog extends HTMLElement {
       pushFocusScope(dlg, { layer: 'modal', trap: true, modal: true, get restoreFocus() { return host._restoreFocus; }, ...(this.dismissible ? { onDismiss: () => { if (this.open && this.dismissible) this.close('escape'); } } : {}), signal: nextSc.signal });
       win?.addEventListener('resize', upd, { passive: true, signal: nextSc.signal });
       for (const ev of ['resize', 'scroll'] as const) win?.visualViewport?.addEventListener(ev, upd, { passive: true, signal: nextSc.signal });
+      if (typeof MutationObserver === 'function' && this.ownerDocument.documentElement) {
+        const rmo = new MutationObserver(upd);
+        rmo.observe(this.ownerDocument.documentElement, { attributes: true, attributeFilter: ['style'] });
+        nextSc.signal.addEventListener('abort', () => rmo.disconnect(), { once: true });
+      }
     }
     dlg.hidden = false; if (!dlg.open) { try { dlg.showModal(); } catch { dlg.setAttribute('open', ''); } }
     this._sig.set(true);
@@ -153,11 +158,16 @@ export class ImpDialog extends HTMLElement {
       tgt.focus({ preventScroll: true });
     }
   }
-  private _deactivate(): void { this._sig.set(false); }
+  private _blurEditable(): void {
+    const ae = this.ownerDocument.activeElement as HTMLElement | null;
+    if (this._dlg && ae && this._dlg.contains(ae) && isKeyboardFocusTarget(ae) && typeof ae.blur === 'function') ae.blur();
+  }
+  private _deactivate(): void { this._blurEditable(); this._sig.set(false); }
   private _finish(): void {
     const sc = this._scopeAc; this._scopeAc = null;
     const after = this._afterExit; this._afterExit = null;
-    if (this._dlg) { for (const k of VV_KEYS) this._dlg.style.removeProperty(k); this._dlg.removeAttribute('data-kb-open'); if (this._dlg.open) { try { this._dlg.close(); } catch { this._dlg.removeAttribute('open'); } } }
+    this._blurEditable();
+    if (this._dlg) { for (const k of VV_KEYS) this._dlg.style.removeProperty(k); this._dlg.removeAttribute('data-kb-open'); this._dlg.scrollTop = 0; if (this._dlg.open) { try { this._dlg.close(); } catch { this._dlg.removeAttribute('open'); } } }
     sc?.abort(); if (this._locked) { this._locked = false; setLock(this.ownerDocument, false); }
     this._restoreFocus = true;
     after?.();

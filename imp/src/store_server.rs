@@ -1079,7 +1079,7 @@ fn build_postgres_options(
     opts: &StoreServerCliOpts<'_>,
     oop_driver_fallback: bool,
 ) -> Result<PostgresStoreOptions, String> {
-    let mut pg_opts = PostgresStoreOptions::from_process_env()
+    let mut pg_opts = crate::builtins::postgres_options_from_process_env()
         .with_config_path(opts.config_path.map(Path::to_path_buf))
         .with_oop_driver_fallback(oop_driver_fallback);
     if let Some(u) = non_empty_trimmed(opts.database_url) {
@@ -1098,6 +1098,7 @@ fn build_postgres_options(
         PostgresConfig::parse(&store_uri).map_err(|e| redact_uri_passwords_in_text(&e))?;
         pg_opts.default_target = Some(store_uri);
     } else if read_non_empty_env(ENV_POSTGRES_URL).is_none()
+        && read_non_empty_env(impromptu_postgres_store::ENV_POSTGRES_URL_FILE).is_none()
         && read_non_empty_env(ENV_POSTGRES_DATABASE).is_none()
         && read_non_empty_env(ENV_POSTGRES_TARGET).is_none()
     {
@@ -1105,14 +1106,18 @@ fn build_postgres_options(
             pg_opts.default_target = Some(imp_db_url.as_str().to_string());
         }
     }
-    if pg_opts.default_target.is_none() {
+    if pg_opts.default_target.is_none()
+        && pg_opts.default_target_file.is_none()
+        && pg_opts.shared_target_file.is_none()
+    {
         if let Some(p) = opts.config_path.filter(|p| p.is_file()) {
             let sec = CoreStoreSection::load_from_path(Some(p))?;
-            if let Some(raw) =
-                non_empty_trimmed(sec.path.as_deref()).filter(|s| is_postgres_url(s))
-            {
-                PostgresConfig::parse(raw).map_err(|e| redact_uri_passwords_in_text(&e))?;
-                pg_opts.default_target = Some(raw.to_string());
+            let cfg_target = sec
+                .resolve_store_url_field()?
+                .or_else(|| non_empty_trimmed(sec.path.as_deref()).map(str::to_string));
+            if let Some(raw) = cfg_target.filter(|s| is_postgres_url(s)) {
+                PostgresConfig::parse(&raw).map_err(|e| redact_uri_passwords_in_text(&e))?;
+                pg_opts.default_target = Some(raw);
             }
         }
     }
@@ -1227,6 +1232,278 @@ fn open_from_server_opener(
             "backend '{backend_label}' for --http requires a target via --store, --database-url, --database-url-file, environment, or config"
         )),
     }
+}
+
+/// Opens an already-validated [`PostgresConfig`] synchronously without re-serializing credentials
+/// into a URI string, wrapping it with default `StoreHooks` and neutral L1 `store_http` schemas.
+#[cfg(all(feature = "pkg-agents", feature = "pkg-turn"))]
+pub(crate) fn open_postgres_config_blocking(
+    cfg: PostgresConfig,
+    cfg_path: Option<&Path>,
+    read_only: bool,
+    oop_driver_fallback: bool,
+) -> Result<Store, String> {
+    let pg_opts = PostgresStoreOptions::default()
+        .with_config_path(cfg_path.map(Path::to_path_buf))
+        .with_allow_insecure_tls(cfg.allow_insecure_tls)
+        .with_oop_driver_fallback(oop_driver_fallback);
+    let opener = PostgresStoreOpener::new(pg_opts);
+    let opened_be = opener
+        .open_config(cfg, read_only)
+        .map_err(|e| redact_uri_passwords_in_text(&e.message))?;
+    let protected = opened_be.protected_writes;
+    let opened = OpenedStore {
+        backend: opened_be.backend,
+        backend_name: opened_be.backend_name,
+        path: opened_be.path,
+        shared_hooks: None,
+    };
+    let mut store = wrap_opened_http_store(opened, &StoreServerAuth::default(), read_only)?;
+    if !protected {
+        store = store.without_protected_writes();
+    }
+    Ok(store)
+}
+
+/// Opens a registered downstream `Opener` or out-of-process `store` plugin backend synchronously
+/// for a typed `StoreBackendKind::Plugin` target.
+#[cfg(all(feature = "pkg-agents", feature = "pkg-turn"))]
+pub(crate) fn open_plugin_store_blocking(
+    registry: &StoreBackendRegistry,
+    kind: &StoreBackendKind,
+    target: &str,
+    scope: Option<&str>,
+    cfg_path: Option<&Path>,
+    read_only: bool,
+) -> Result<Store, String> {
+    let server_auth = StoreServerAuth::default();
+    if let Some(entry) = registry.get(kind) {
+        if let StoreBackendDriver::Opener { factory, .. } = &entry.driver {
+            let ctx = StoreBackendOpenCtx {
+                config_path: cfg_path.map(Path::to_path_buf),
+                target: Some(target.to_string()),
+                scope: scope.map(str::to_string),
+                read_only,
+            };
+            let opener = factory(&ctx).map_err(|e| redact_uri_passwords_in_text(&e))?;
+            let opened = open_from_server_opener(
+                opener.as_ref(),
+                entry.kind.as_str(),
+                Some(target),
+                scope,
+                cfg_path,
+                read_only,
+            )?;
+            return wrap_opened_http_store(opened, &server_auth, read_only);
+        }
+    }
+    if let Some((program, args)) = resolve_oop_store_backend(kind, cfg_path)? {
+        let opener = OopStoreOpener {
+            backend_name: kind.as_str().to_string(),
+            program,
+            args,
+            default_open: None,
+        };
+        let opened = open_from_server_opener(
+            &opener,
+            kind.as_str(),
+            Some(target),
+            scope,
+            cfg_path,
+            read_only,
+        )?;
+        return wrap_opened_http_store(opened, &server_auth, read_only);
+    }
+    Err(registry.unsupported_backend_err(kind.as_str()))
+}
+
+fn configured_http_url_matches(candidate: Option<&str>, normalized_url: &str) -> bool {
+    match candidate {
+        None => true,
+        Some(cu) => impromptu_store_http::validate_http_base_url(cu)
+            .is_ok_and(|norm| norm == normalized_url),
+    }
+}
+
+fn configured_primary_http_url_from_section(
+    sec: &CoreStoreSection,
+) -> Result<Option<String>, String> {
+    if let Some(u) = sec.resolve_store_url_field()?.filter(|s| is_http_store_target(s)) {
+        return Ok(Some(u));
+    }
+    if let Some(p) = non_empty_trimmed(sec.path.as_deref()).filter(|s| is_http_store_target(s)) {
+        return Ok(Some(p.to_string()));
+    }
+    Ok(sec.plugin_section("http").and_then(|s| s.configured_target()))
+}
+
+fn configured_primary_http_url(cfg_path: Option<&Path>) -> Result<Option<String>, String> {
+    if let Some(env_url) =
+        impromptu_store::resolve_store_url_from_env_lookup(|k| std::env::var(k).ok())?
+    {
+        if is_http_store_target(env_url.as_str()) {
+            return Ok(Some(env_url.as_str().to_string()));
+        }
+    }
+    if let Some(p) = cfg_path.filter(|p| p.is_file()) {
+        let sec = CoreStoreSection::load_from_path(Some(p))?;
+        return configured_primary_http_url_from_section(&sec);
+    }
+    Ok(None)
+}
+
+/// Resolves an HTTP Bearer token for a **primary** HTTP Store from `IMP_STORE_TOKEN` /
+/// `IMP_STORE_TOKEN_FILE` (mutually exclusive) or `[store.http].{token_env, token_file}` in
+/// `cfg_path`. Never attaches ambient credentials to a foreign origin when a primary HTTP URL is
+/// configured (`IMP_STORE_URL` / `IMP_STORE_URL_FILE`, `[store].{url,url_file,path}`, or
+/// `[store.http].url`).
+pub(crate) fn resolve_http_bearer_from_env_or_config(
+    normalized_url: &str,
+    cfg_path: Option<&Path>,
+) -> Result<Option<(BearerToken, bool)>, String> {
+    let env_tok = read_non_empty_env(impromptu_store::STORE_ENV_TOKEN);
+    let env_tok_file = read_non_empty_env(impromptu_store::STORE_ENV_TOKEN_FILE);
+    let raw_secret = match (env_tok, env_tok_file) {
+        (Some(_), Some(_)) => {
+            return Err(format!(
+                "{} and {} are mutually exclusive",
+                impromptu_store::STORE_ENV_TOKEN,
+                impromptu_store::STORE_ENV_TOKEN_FILE
+            ));
+        }
+        (Some(t), None) => {
+            let expected = configured_primary_http_url(cfg_path)?;
+            configured_http_url_matches(expected.as_deref(), normalized_url)
+                .then(|| (impromptu_store::STORE_ENV_TOKEN.to_string(), t))
+        }
+        (None, Some(f)) => {
+            let expected = configured_primary_http_url(cfg_path)?;
+            if configured_http_url_matches(expected.as_deref(), normalized_url) {
+                Some((
+                    impromptu_store::STORE_ENV_TOKEN_FILE.to_string(),
+                    impromptu_store::read_store_secret_file(
+                        impromptu_store::STORE_ENV_TOKEN_FILE,
+                        Path::new(f.as_str()),
+                    )?,
+                ))
+            } else {
+                None
+            }
+        }
+        (None, None) => {
+            if let Some(p) = cfg_path.filter(|p| p.is_file()) {
+                let sec = CoreStoreSection::load_from_path(Some(p))?;
+                if let Some(http_sec) = sec.plugin_section("http") {
+                    let expected = match http_sec.configured_target() {
+                        Some(cu) => Some(cu),
+                        None => configured_primary_http_url_from_section(&sec)?,
+                    };
+                    let cfg_url_matches =
+                        configured_http_url_matches(expected.as_deref(), normalized_url);
+                    if cfg_url_matches {
+                        let tok_env = http_sec
+                            .extra
+                            .get("token_env")
+                            .and_then(serde_json::Value::as_str)
+                            .and_then(|s| non_empty_trimmed(Some(s)));
+                        let tok_file = http_sec
+                            .extra
+                            .get("token_file")
+                            .and_then(serde_json::Value::as_str)
+                            .and_then(|s| non_empty_trimmed(Some(s)));
+                        match (tok_env, tok_file) {
+                            (Some(_), Some(_)) => {
+                                return Err(
+                                    "[store.http].token_env and [store.http].token_file are mutually exclusive"
+                                        .into(),
+                                );
+                            }
+                            (Some(raw_var), None) => {
+                                let var = validate_env_var_name("[store.http].token_env", raw_var)?;
+                                let val = read_non_empty_env(var).ok_or_else(|| {
+                                    format!(
+                                        "token environment variable '{var}' referenced by [store.http].token_env is missing or empty"
+                                    )
+                                })?;
+                                Some((var.to_string(), val))
+                            }
+                            (None, Some(f)) => Some((
+                                "[store.http].token_file".to_string(),
+                                impromptu_store::read_store_secret_file(
+                                    "[store.http].token_file",
+                                    Path::new(f),
+                                )?,
+                            )),
+                            (None, None) => None,
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+    };
+    let Some((source, secret)) = raw_secret else {
+        return Ok(None);
+    };
+    let is_scope_token = secret.as_str().starts_with(impromptu_store::SCOPE_TOKEN_PREFIX);
+    let bearer = BearerToken::new(secret.as_str())
+        .map_err(|e| format!("invalid Bearer token in {source}: {e}"))?;
+    Ok(Some((bearer, is_scope_token)))
+}
+
+/// Opens a remote `http(s)://` Store via [`impromptu_store_http::HttpStoreBackend`] using
+/// `IMP_STORE_TOKEN` / `IMP_STORE_TOKEN_FILE` or `[store.http].{token_env, token_file}`, rejecting
+/// embedded URL credentials and plaintext `http://` to non-loopback hosts unless opted in.
+pub(crate) fn open_http_store_from_env_or_config(
+    raw_url: &str,
+    cfg_path: Option<&Path>,
+    allow_insecure_http: bool,
+) -> Result<Store, String> {
+    validate_argv_url_no_password(
+        "store URL",
+        raw_url,
+        "IMP_STORE_TOKEN, IMP_STORE_TOKEN_FILE, or [store.http].token_env",
+    )?;
+    let normalized = impromptu_store_http::validate_http_base_url(raw_url)
+        .map_err(|e| format!("invalid HTTP store URL: {}", redact_uri_passwords_in_text(&e)))?;
+    if let Some(rest) = normalized.strip_prefix("http://") {
+        let authority = rest.split('/').next().unwrap_or("");
+        let host = if let Some(end) = authority.strip_prefix('[').and_then(|s| s.find(']')) {
+            &authority[..=end + 1]
+        } else {
+            authority.split(':').next().unwrap_or(authority)
+        };
+        if !impromptu_core::pkg::runtime::is_loopback_host(host) && !allow_insecure_http {
+            return Err(format!(
+                "remote HTTP store uses plaintext http:// to non-loopback host '{host}'; use https://"
+            ));
+        }
+    }
+    let (bearer, _) = resolve_http_bearer_from_env_or_config(&normalized, cfg_path)?.ok_or_else(
+        || {
+            format!(
+                "remote HTTP store '{}' requires a Bearer token via {}, {}, or [store.http].token_env/token_file",
+                impromptu_store::redact_store_url_secrets(&normalized),
+                impromptu_store::STORE_ENV_TOKEN,
+                impromptu_store::STORE_ENV_TOKEN_FILE,
+            )
+        },
+    )?;
+    let client_cfg = impromptu_store_http::HttpStoreClientConfig::new(normalized, bearer);
+    let backend = Arc::new(
+        impromptu_store_http::HttpStoreBackend::connect(client_cfg)
+            .map_err(|e| format!("failed to connect HTTP store: {e}"))?,
+    );
+    let auth_status = backend
+        .auth_status()
+        .map_err(|e| format!("HTTP store auth status failed: {e}"))?;
+    let caller = impromptu_store::Caller::new(auth_status.principal.as_str());
+    Ok(Store::from_backend(backend).with_caller(caller))
 }
 
 pub(crate) async fn open_store_for_opts(
@@ -2882,7 +3159,7 @@ fn socket_backend_matches(kind: &StoreBackendKind, raw_backend: Option<&str>) ->
     short_socket_backend_name(kind) == short_socket_backend_name(&parsed)
 }
 
-fn is_http_store_target(raw: &str) -> bool {
+pub(crate) fn is_http_store_target(raw: &str) -> bool {
     parse_store_uri_scheme(raw)
         .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
 }

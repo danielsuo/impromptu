@@ -7615,3 +7615,180 @@ fn session_read_policy_matches_raw_role_guest_ci_without_promoting_roles() {
         );
     }
 }
+
+#[test]
+fn session_read_policy_downgrades_multi_user_owner_request_to_member() {
+    use impromptu_core::rpc::RpcErrorCode;
+    use impromptu_store::{
+        CommitAuthResolver, CommitCallerAuth, CommitPrivilege, CommitProvenance, MemoryBackend,
+        ReadAuthContext, ReadAuthorizer, ReadAuthorizerHandle, SessionReadPolicy, StoreBackend,
+        StoreReadFn,
+    };
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct PermissiveOwnerAuthz {
+        owner_calls: AtomicUsize,
+    }
+    impl ReadAuthorizer for PermissiveOwnerAuthz {
+        fn name(&self) -> &str {
+            "permissive-owner-rbac"
+        }
+        fn enforces_rbac(&self, _read: Option<&StoreReadFn<'_>>) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn allows_owner_only(
+            &self,
+            _ctx: &ReadAuthContext,
+            _read: Option<&StoreReadFn<'_>>,
+        ) -> Result<bool, String> {
+            self.owner_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(true)
+        }
+    }
+
+    let allowed_sibs = BTreeSet::from(["telemetry.db".to_string()]);
+    let be = MemoryBackend::new();
+    let cases = [
+        ("owner_directive", CommitPrivilege::Owner, Some(CommitProvenance::Directive), true, true),
+        ("owner_request", CommitPrivilege::Owner, Some(CommitProvenance::Request), false, true),
+        (
+            "owner_untrusted",
+            CommitPrivilege::Owner,
+            Some(CommitProvenance::UntrustedData),
+            false,
+            false,
+        ),
+        ("owner_none", CommitPrivilege::Owner, None, false, false),
+        ("admin_directive", CommitPrivilege::Admin, Some(CommitProvenance::Directive), true, true),
+        ("admin_request", CommitPrivilege::Admin, Some(CommitProvenance::Request), true, true),
+        (
+            "admin_untrusted",
+            CommitPrivilege::Admin,
+            Some(CommitProvenance::UntrustedData),
+            false,
+            false,
+        ),
+        ("admin_none", CommitPrivilege::Admin, None, false, false),
+        ("none_request", CommitPrivilege::None, Some(CommitProvenance::Request), false, true),
+    ];
+
+    for static_mu in [false, true] {
+        for with_authz in [false, true] {
+            let authz = Arc::new(PermissiveOwnerAuthz { owner_calls: AtomicUsize::new(0) });
+            let policy = SessionReadPolicy::Principal {
+                bound: "human:alice".to_string(),
+                is_human: true,
+                restricted_tables: BTreeSet::new(),
+                multi_user: static_mu,
+                authorizer: with_authz
+                    .then(|| ReadAuthorizerHandle::new(Arc::clone(&authz) as Arc<dyn ReadAuthorizer>)),
+            };
+            for (label, privilege, provenance, want_admin, want_member) in cases {
+                let resolver = CommitAuthResolver::new(move |_, p| {
+                    Ok(Some(CommitCallerAuth {
+                        multi_user: true,
+                        privilege,
+                        provenance,
+                        initiating_principal: Some(p.to_string()),
+                    }))
+                });
+                let sib = policy.authorize_open_sibling_for_backend(
+                    &be,
+                    &allowed_sibs,
+                    "telemetry.db",
+                    Some(&resolver),
+                );
+                if want_admin {
+                    assert!(sib.is_ok(), "mu={static_mu} authz={with_authz} {label} sib: {sib:?}");
+                } else {
+                    assert_eq!(
+                        sib.expect_err(&format!("mu={static_mu} authz={with_authz} {label} sib"))
+                            .code,
+                        RpcErrorCode::Forbidden.code()
+                    );
+                }
+
+                // Member-accessible file read/write distinguishes Member from Restricted.
+                let rd = policy.authorize_file_read_for_backend(
+                    &be,
+                    "artifacts/report.txt",
+                    Some(&resolver),
+                );
+                let wr = policy.authorize_file_write_noclobber_for_backend(
+                    &be,
+                    "artifacts/report.txt",
+                    Some(&resolver),
+                );
+                if want_member {
+                    assert!(rd.is_ok(), "mu={static_mu} authz={with_authz} {label} rd: {rd:?}");
+                    assert!(wr.is_ok(), "mu={static_mu} authz={with_authz} {label} wr: {wr:?}");
+                } else {
+                    assert_eq!(
+                        rd.expect_err(&format!("mu={static_mu} authz={with_authz} {label} rd"))
+                            .code,
+                        RpcErrorCode::Forbidden.code()
+                    );
+                    assert_eq!(
+                        wr.expect_err(&format!("mu={static_mu} authz={with_authz} {label} wr"))
+                            .code,
+                        RpcErrorCode::Forbidden.code()
+                    );
+                }
+            }
+            // When resolver supplies multi_user auth (auth.is_some()), allows_owner_only must
+            // never be consulted to re-promote a downgraded Owner + Request back to Owner.
+            assert_eq!(
+                authz.owner_calls.load(Ordering::SeqCst),
+                0,
+                "mu={static_mu} authz={with_authz}: allows_owner_only must not re-promote"
+            );
+        }
+    }
+
+    // Without an active-RBAC authorizer, an owner_only blob pointer also denies Owner + Request
+    // while keeping store:meta-backed Owner + Directive distinguishable via telemetry.db above.
+    let inner = Arc::new(MemoryBackend::new());
+    let store = Store::from_backend_unhooked(Arc::clone(&inner) as Arc<dyn StoreBackend>);
+    store.set_multi_user(true).unwrap();
+    store
+        .commit_as(
+            &impromptu_store::Caller::store(),
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("blob:oo-1".into()),
+                tags: vec!["blob_ref".into(), "visibility:owner_only".into()],
+                owner: "human:alice".into(),
+                body: json!({}),
+            }],
+        )
+        .unwrap();
+    let policy = SessionReadPolicy::Principal {
+        bound: "human:alice".to_string(),
+        is_human: true,
+        restricted_tables: BTreeSet::new(),
+        multi_user: true,
+        authorizer: None,
+    };
+    let owner_req = CommitAuthResolver::new(|_, p| {
+        Ok(Some(CommitCallerAuth {
+            multi_user: true,
+            privilege: CommitPrivilege::Owner,
+            provenance: Some(CommitProvenance::Request),
+            initiating_principal: Some(p.to_string()),
+        }))
+    });
+    assert_eq!(
+        policy
+            .authorize_file_read_for_backend(inner.as_ref(), "blobs/oo-1", Some(&owner_req))
+            .unwrap_err()
+            .code,
+        RpcErrorCode::Forbidden.code()
+    );
+    assert!(
+        policy
+            .authorize_file_read_for_backend(inner.as_ref(), "blobs/plain-1", Some(&owner_req))
+            .is_ok()
+    );
+}

@@ -1616,7 +1616,7 @@ export function createChannelsApiClient(opts?: {
 export const CHAT_SEARCH_TAGS: readonly PageSearchTag[] = Object.freeze([
   { tag: 'unread', description: 'Unread messages or replies', icon: UNREAD_BADGE_ICON, alwaysShow: true },
   { tag: 'working', description: 'Active agent turn or linked work', icon: 'bot', alwaysShow: true },
-  { tag: 'waiting:me', description: 'Waiting on you', icon: 'hourglass', alwaysShow: true },
+  { tag: 'waiting:me', description: 'Needs you', icon: 'hourglass', alwaysShow: true },
   { tag: 'waiting', description: 'Has active wait', icon: 'hourglass' },
   { tag: 'mention', description: 'Mentions you', icon: MENTION_BADGE_ICON, alwaysShow: true },
   { tag: 'attachment', description: 'Has attachment', icon: 'paperclip', alwaysShow: true },
@@ -1628,7 +1628,7 @@ export function buildChatFilterShortcuts(
   counts?: { readonly unread?: number; readonly mentions?: number; readonly working?: number; readonly waiting?: number },
 ): readonly FilterBoxShortcut[] {
   return ([
-    ['waiting', 'Waiting on me', WAITING_BADGE_ICON],
+    ['waiting', 'Needs you', WAITING_BADGE_ICON],
     ['mentions', 'Mentions', MENTION_BADGE_ICON],
     ['unread', 'Unread', UNREAD_BADGE_ICON],
     ['working', 'Working', 'bot'],

@@ -417,10 +417,8 @@ pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
                 let cfg = launch.config_path();
                 #[cfg(feature = "pkg-store")]
                 {
-                    let opts = impromptu_postgres_store::PostgresStoreOptions::from_env_map(
-                        &launch.spec.env,
-                    )
-                    .with_config_path(cfg);
+                    let opts = postgres_options_from_env_map(&launch.spec.env)
+                        .with_config_path(cfg);
                     let opener: Arc<dyn impromptu_store::StoreServerOpener> =
                         Arc::new(impromptu_store::BackendStoreServerOpener::new(
                             impromptu_postgres_store::PostgresStoreOpener::new(opts),
@@ -913,34 +911,117 @@ pub(crate) async fn run_sqlite_rpc_server(
     }
 }
 
-/// Opens a passive (`pure_store = true`) SQLite-backed [`impromptu_store::Store`]
-/// for `imp store --http`, applying only neutral L1 `store_http` schemas onto
-/// the authoritative local store as `Caller::store()` without loading domain
-/// plugins or OOP store-plugin background loops.
+#[cfg(all(feature = "pkg-postgres-store", feature = "pkg-store"))]
+fn apply_shared_store_env_to_postgres(
+    mut opts: impromptu_postgres_store::PostgresStoreOptions,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> impromptu_postgres_store::PostgresStoreOptions {
+    use impromptu_postgres_store::{
+        is_postgres_url, ENV_POSTGRES_DATABASE, ENV_POSTGRES_TARGET, ENV_POSTGRES_URL,
+        ENV_POSTGRES_URL_FILE,
+    };
+    use impromptu_store::{
+        resolve_store_url_from_env_lookup, STORE_ENV_PASSWORD_FILE, STORE_ENV_URL,
+        STORE_ENV_URL_FILE,
+    };
+    let non_empty = |k: &str| lookup(k).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let has_url = non_empty(STORE_ENV_URL).is_some();
+    let has_url_file = non_empty(STORE_ENV_URL_FILE).is_some();
+    let has_explicit_pg = non_empty(ENV_POSTGRES_URL).is_some()
+        || non_empty(ENV_POSTGRES_URL_FILE).is_some()
+        || non_empty(ENV_POSTGRES_DATABASE).is_some()
+        || non_empty(ENV_POSTGRES_TARGET).is_some();
+    if has_url && has_url_file {
+        if opts.env_error.is_none() {
+            opts.env_error = Some(format!(
+                "{STORE_ENV_URL} and {STORE_ENV_URL_FILE} are mutually exclusive"
+            ));
+        }
+    } else if !has_explicit_pg && (has_url || has_url_file) {
+        match resolve_store_url_from_env_lookup(&lookup) {
+            Ok(Some(url)) if is_postgres_url(url.as_str()) => {
+                opts.default_target = Some(url.as_str().to_string());
+            }
+            Ok(_) => {}
+            Err(e) => {
+                if opts.env_error.is_none() {
+                    opts.env_error = Some(e);
+                }
+            }
+        }
+    }
+    if opts.password_file.is_none() {
+        opts.password_file = non_empty(STORE_ENV_PASSWORD_FILE).map(std::path::PathBuf::from);
+    }
+    opts
+}
+
+/// Builds [`impromptu_postgres_store::PostgresStoreOptions`] from the process environment,
+/// overlaying the canonical `impromptu_store` `IMP_STORE_URL` / `IMP_STORE_URL_FILE` /
+/// `IMP_STORE_PASSWORD_FILE` settings via typed fields.
+#[cfg(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm"
+))]
+pub(crate) fn postgres_options_from_process_env() -> impromptu_postgres_store::PostgresStoreOptions
+{
+    apply_shared_store_env_to_postgres(
+        impromptu_postgres_store::PostgresStoreOptions::from_process_env(),
+        |k| std::env::var(k).ok(),
+    )
+}
+
+/// Builds [`impromptu_postgres_store::PostgresStoreOptions`] from an isolated plugin env map,
+/// overlaying `IMP_STORE_URL` / `IMP_STORE_URL_FILE` / `IMP_STORE_PASSWORD_FILE` via typed fields.
+#[cfg(all(feature = "pkg-postgres-store", feature = "pkg-store"))]
+pub(crate) fn postgres_options_from_env_map(
+    env: &std::collections::BTreeMap<String, String>,
+) -> impromptu_postgres_store::PostgresStoreOptions {
+    apply_shared_store_env_to_postgres(
+        impromptu_postgres_store::PostgresStoreOptions::from_env_map(env),
+        |k| env.get(k).cloned(),
+    )
+}
+
+/// Blocking counterpart to [`open_sqlite_http_store`] for callers already inside `spawn_blocking`.
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", not(split_store_sqlite)))]
-pub(crate) async fn open_sqlite_http_store(
+pub(crate) fn open_sqlite_http_store_blocking(
     target: String,
     read_only: bool,
     server_auth: impromptu_store::StoreServerAuth,
 ) -> Result<impromptu_store::Store, String> {
     use impromptu_store::StoreServerOpener;
+    let opened = store_sqlite_rpc::SqliteStoreOpener
+        .open(&impromptu_store::StoreOpenParams { target, read_only, ..Default::default() })
+        .map_err(|e| impromptu_store::redact_uri_passwords_in_text(&e.message))?;
+    crate::store_server::wrap_opened_http_store(opened, &server_auth, read_only)
+}
+
+/// Opens a passive (`pure_store = true`) SQLite-backed [`impromptu_store::Store`]
+/// for `imp store --http`, applying only neutral L1 `store_http` schemas onto
+/// the authoritative local store as `Caller::store()` without loading domain
+/// plugins or OOP store-plugin background loops.
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
+pub(crate) async fn open_sqlite_http_store(
+    target: String,
+    read_only: bool,
+    server_auth: impromptu_store::StoreServerAuth,
+) -> Result<impromptu_store::Store, String> {
     tokio::task::spawn_blocking(move || {
-        let opened = store_sqlite_rpc::SqliteStoreOpener
-            .open(&impromptu_store::StoreOpenParams { target, read_only, ..Default::default() })
-            .map_err(|e| impromptu_store::redact_uri_passwords_in_text(&e.message))?;
-        crate::store_server::wrap_opened_http_store(opened, &server_auth, read_only)
+        open_sqlite_http_store_blocking(target, read_only, server_auth)
     })
     .await
     .map_err(|e| format!("sqlite store open task failed: {e}"))?
 }
 
-/// Opens a passive (`pure_store = true`) SQLite-backed [`impromptu_store::Store`]
-/// across the `split_store_sqlite` crate boundary over an in-process duplex
-/// `RpcStoreBackend`, registering only neutral L1 `store_http` schemas onto the
-/// authoritative inner `impromptu_store_sqlite::Store` (with `config_path = None`
-/// and empty `plugin_roots` so zero domain plugins or OOP store loops start).
+/// Blocking `split_store_sqlite` counterpart to [`open_sqlite_http_store`], opening across the
+/// crate boundary over an in-process duplex `RpcStoreBackend` with only neutral L1 `store_http`
+/// schemas registered onto the authoritative inner `impromptu_store_sqlite::Store`.
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", split_store_sqlite))]
-pub(crate) async fn open_sqlite_http_store(
+pub(crate) fn open_sqlite_http_store_blocking(
     target: String,
     read_only: bool,
     server_auth: impromptu_store::StoreServerAuth,
@@ -952,34 +1033,30 @@ pub(crate) async fn open_sqlite_http_store(
     let scope = server_auth.scope().map(str::to_string);
     let multi_user = server_auth.is_multi_user();
     let admin_token = hex::encode(secret);
-    tokio::task::spawn_blocking(move || {
-        let apply_mu = multi_user && !read_only;
-        let init: store_sqlite_rpc::StoreInitFn = Arc::new(move |store, _open_cfg| {
-            configure_pure_split_sqlite_http_store(store, apply_mu)
-        });
-        let backend = impromptu_store::RpcStoreBackend::connect_in_process_registry_with_token(
-            move |shutdown| {
-                let auth = store_sqlite_rpc::StoreServerAuth::with_secret(secret, scope)
-                    .with_multi_user(multi_user)
-                    .with_config_path(None)
-                    .with_plugin_roots(Vec::new())
-                    .with_store_initializer(init);
-                store_sqlite_rpc::build_store_registry_with_auth(
-                    "store",
-                    Some(env!("CARGO_PKG_VERSION")),
-                    Arc::new(store_sqlite_rpc::SqliteStoreOpener),
-                    auth,
-                    shutdown,
-                )
-            },
-            Some(admin_token),
-            impromptu_store::StoreOpenParams { target, read_only, ..Default::default() },
-        )
-        .map_err(|e| impromptu_store::redact_uri_passwords_in_text(&e))?;
-        Ok(impromptu_store::Store::from_backend_unhooked(Arc::new(backend)))
-    })
-    .await
-    .map_err(|e| format!("sqlite store open task failed: {e}"))?
+    let apply_mu = multi_user && !read_only;
+    let init: store_sqlite_rpc::StoreInitFn = Arc::new(move |store, _open_cfg| {
+        configure_pure_split_sqlite_http_store(store, apply_mu)
+    });
+    let backend = impromptu_store::RpcStoreBackend::connect_in_process_registry_with_token(
+        move |shutdown| {
+            let auth = store_sqlite_rpc::StoreServerAuth::with_secret(secret, scope)
+                .with_multi_user(multi_user)
+                .with_config_path(None)
+                .with_plugin_roots(Vec::new())
+                .with_store_initializer(init);
+            store_sqlite_rpc::build_store_registry_with_auth(
+                "store",
+                Some(env!("CARGO_PKG_VERSION")),
+                Arc::new(store_sqlite_rpc::SqliteStoreOpener),
+                auth,
+                shutdown,
+            )
+        },
+        Some(admin_token),
+        impromptu_store::StoreOpenParams { target, read_only, ..Default::default() },
+    )
+    .map_err(|e| impromptu_store::redact_uri_passwords_in_text(&e))?;
+    Ok(impromptu_store::Store::from_backend_unhooked(Arc::new(backend)))
 }
 
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", split_store_sqlite))]

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2002  # Intentional `cat | sh` pipes keep stdin non-seekable like `curl | sh`.
 # Hermetic end-to-end tests for root install.sh and .github/workflows/release.yml.
 set -euo pipefail
 export PYTHONDONTWRITEBYTECODE=1
@@ -107,6 +108,47 @@ if [ "\${1:-}" = "setup" ] && [ "\${2:-}" = "init" ]; then
     printf '[ui]\nport = 7700\n' > "\${cfg_base}/impromptu/config.toml"
   fi
   exit 0
+fi
+if [ "\${1:-}" = "setup" ] && [ "\${2:-}" = "tailscale" ] && [ -n "\${IMP_TEST_TS_MODE:-}" ]; then
+  [ -n "\${IMP_TEST_SETUP_LOG:-}" ] && printf '%s\n' "\$*" >> "\${IMP_TEST_SETUP_LOG}"
+  if ! command -v tailscale >/dev/null 2>&1; then
+    printf 'error: tailscale CLI not found in PATH\n' >&2
+    exit 1
+  fi
+  ts_hp=443
+  prev=""
+  for arg in "\$@"; do
+    if [ "\${prev}" = "--https-port" ]; then
+      ts_hp="\${arg}"
+    fi
+    prev="\${arg}"
+  done
+  case "\${IMP_TEST_TS_MODE}" in
+    ok)
+      if [ -n "\${IMP_TEST_TS_SERVING:-}" ] && [ -f "\${IMP_TEST_TS_SERVING}" ]; then
+        :
+      else
+        tailscale serve --bg "--https=\${ts_hp}" http://127.0.0.1:7700
+        [ -n "\${IMP_TEST_TS_SERVING:-}" ] && printf '%s\n' "\${ts_hp}" > "\${IMP_TEST_TS_SERVING}"
+      fi
+      ts_url="https://dashbox.tail77.ts.net"
+      [ "\${ts_hp}" != "443" ] && ts_url="\${ts_url}:\${ts_hp}"
+      printf '[imp-setup] Tailscale HTTPS enabled: %s -> http://127.0.0.1:7700\n' "\${ts_url}"
+      exit 0
+      ;;
+    conflict)
+      printf "error: Tailscale Serve https:%s/ is already mapped to 'http://127.0.0.1:8080'.\n" "\${ts_hp}" >&2
+      exit 1
+      ;;
+    no_https)
+      printf 'error: MagicDNS is disabled on this tailnet. Enable MagicDNS and HTTPS Certificates at https://login.tailscale.com/admin/dns.\n' >&2
+      exit 1
+      ;;
+    no_operator)
+      printf 'error: tailscale serve failed (Access denied: serve config denied; operator required).\n' >&2
+      exit 1
+      ;;
+  esac
 fi
 if [ "\${1:-}" = "setup" ] && [ "\$#" -eq 1 ]; then
   if [ -z '${guided_flag}' ]; then
@@ -465,7 +507,8 @@ out="$(env -i HOME="${TMP_ROOT}/dh2" PATH="${DEP_BIN}" TMPDIR="${T1}" SSL_CERT_F
 assert_contains "optional skip msg" "Skipping optional tools (git procps util-linux)" "${out}"
 assert_eq "installed despite skipped optionals" "imp 0.4.1 (x86_64-unknown-linux-gnu)" "$("${TMP_ROOT}/do2/imp" --version)"
 
-# 9e. Linux non-root with passwordless sudo installs missing required + optional deps via apt-get (single update).
+# 9e. Linux non-root with passwordless sudo: gated on --yes when non-interactive (prints exact 1-liner),
+#     then installs missing required + optional deps via apt-get (single update) with --yes.
 DEP_SUDO="${TMP_ROOT}/dep_sudo"
 cp -a "${DEP_BIN}" "${DEP_SUDO}"
 rm -f "${DEP_SUDO}/bash"
@@ -490,9 +533,18 @@ fi
 exit 0
 EOF
 chmod 0755 "${DEP_SUDO}/sudo" "${DEP_SUDO}/apt-get"
+rc=0
+out="$(env -i HOME="${TMP_ROOT}/dh3" PATH="${DEP_SUDO}" TMPDIR="${T1}" SSL_CERT_FILE="${FAKE_CERT}" \
+  IMP_RELEASE_BASE_URL="file://${REL}" IMP_INSTALL_DIR="${TMP_ROOT}/do3" IMP_NO_MODIFY_PATH=1 \
+  "${POSIX_SH}" "${INSTALL_SH}" 2>&1)" || rc=$?
+[[ "${rc}" -ne 0 ]] || fail "non-interactive pkg install without --yes must fail"
+assert_contains "non-interactive --yes gate" "without --yes" "${out}"
+assert_contains "non-interactive exact 1-liner" "apt-get update && apt-get install -y --no-install-recommends bash" "${out}"
+[[ ! -e "${SUDO_LOG}" ]] || fail "apt-get must not run non-interactively without --yes"
+
 if ! out="$(env -i HOME="${TMP_ROOT}/dh3" PATH="${DEP_SUDO}" TMPDIR="${T1}" SSL_CERT_FILE="${FAKE_CERT}" \
   IMP_RELEASE_BASE_URL="file://${REL}" IMP_INSTALL_DIR="${TMP_ROOT}/do3" IMP_NO_MODIFY_PATH=1 \
-  "${POSIX_SH}" "${INSTALL_SH}" 2>&1)"; then
+  "${POSIX_SH}" "${INSTALL_SH}" --yes 2>&1)"; then
   fail "passwordless sudo apt-get install failed: ${out}"
 fi
 assert_eq "apt-get update called once" "1" "$(grep -c '^update ' "${SUDO_LOG}")"
@@ -741,6 +793,11 @@ SETUP_LINUX_SHIM="${TMP_ROOT}/setup_shim_linux"
 SETUP_MAC_SHIM="${TMP_ROOT}/setup_shim_mac"
 make_uname_shim "${SETUP_LINUX_SHIM}" "Linux" "x86_64" 0
 make_uname_shim "${SETUP_MAC_SHIM}" "Darwin" "arm64" 0
+# Keep section 13 hermetic on hosts with a real running Tailscale or Tailscale.app.
+for shim_dir in "${SETUP_LINUX_SHIM}" "${SETUP_MAC_SHIM}"; do
+  printf '#!/bin/sh\nprintf '\''{"BackendState":"Stopped"}\\n'\''\n' > "${shim_dir}/tailscale"
+  chmod 0755 "${shim_dir}/tailscale"
+done
 
 # Non-TTY piped install skips auto-setup cleanly and prints configure hint.
 NT_HOME="${TMP_ROOT}/setup_nontty"
@@ -1002,5 +1059,350 @@ for case_name, kwargs, want_rc in (
     assert 'export PATH="$HOME/.local/bin:$PATH"' in (home / ".bashrc").read_text(encoding="utf-8")
 PY
 pass "automatic first-time interactive imp setup </dev/tty guards, XDG/macOS, and Ctrl-C safety"
+
+# 14. Sentinel-fenced PATH idempotency, --release install.toml receipt, and flag validation.
+FENCE_HOME="${TMP_ROOT}/fence_home"
+mkdir -p "${FENCE_HOME}"
+printf '# user header\nalias ll="ls -la"\n' > "${FENCE_HOME}/.zshrc"
+env -i HOME="${FENCE_HOME}" PATH="${PATH}" TMPDIR="${T1}" SHELL="/bin/zsh" \
+  IMP_RELEASE_BASE_URL="file://${REL}" IMP_SKIP_DEPS=1 \
+  "${POSIX_SH}" "${INSTALL_SH}" --release --yes >/dev/null 2>&1
+FENCE_META="${FENCE_HOME}/.config/impromptu/install.toml"
+FENCE_CFG="${FENCE_HOME}/.config/impromptu/config.toml"
+[[ -f "${FENCE_META}" ]] || fail "expected install.toml after --release"
+assert_eq "install.toml mode 600" "600" "$(stat -c '%a' "${FENCE_META}" 2>/dev/null || stat -f '%Lp' "${FENCE_META}")"
+assert_contains "install.toml release channel" 'channel = "release"' "$(cat "${FENCE_META}")"
+assert_contains "install.toml release version" 'version = "v0.4.1"' "$(cat "${FENCE_META}")"
+assert_not_contains "install.toml omits file:// base url" "file://" "$(cat "${FENCE_META}")"
+assert_eq "zshrc begin sentinel once" "1" "$(grep -Fcx '# >>> impromptu >>>' "${FENCE_HOME}/.zshrc")"
+assert_eq "zshrc end sentinel once" "1" "$(grep -Fcx '# <<< impromptu <<<' "${FENCE_HOME}/.zshrc")"
+# shellcheck disable=SC2016
+assert_eq "zshrc PATH line once" "1" "$(grep -Fcx 'export PATH="$HOME/.local/bin:$PATH"' "${FENCE_HOME}/.zshrc")"
+
+printf '# custom user config\n[ui]\nport = 8321\n' > "${FENCE_CFG}"
+cp "${FENCE_CFG}" "${TMP_ROOT}/fence_cfg.ref"
+cp "${FENCE_META}" "${TMP_ROOT}/fence_meta.ref"
+cp "${FENCE_HOME}/.zshrc" "${TMP_ROOT}/fence_zshrc.ref"
+out="$(env -i HOME="${FENCE_HOME}" PATH="${PATH}" TMPDIR="${T1}" SHELL="/bin/zsh" \
+  IMP_RELEASE_BASE_URL="file://${REL}" IMP_SKIP_DEPS=1 \
+  "${POSIX_SH}" "${INSTALL_SH}" --channel release --yes 2>&1)"
+assert_contains "fenced re-run PATH already present" "PATH entry already present" "${out}"
+cmp -s "${TMP_ROOT}/fence_cfg.ref" "${FENCE_CFG}" || fail "config.toml changed on --release re-run"
+cmp -s "${TMP_ROOT}/fence_meta.ref" "${FENCE_META}" || fail "install.toml changed on --release re-run"
+cmp -s "${TMP_ROOT}/fence_zshrc.ref" "${FENCE_HOME}/.zshrc" || fail ".zshrc changed on --release re-run"
+
+# Changing --install-dir updates the fenced block in place without duplicating sentinels or losing user lines.
+printf '# user footer\n' >> "${FENCE_HOME}/.zshrc"
+env -i HOME="${FENCE_HOME}" PATH="${PATH}" TMPDIR="${T1}" SHELL="/bin/zsh" \
+  IMP_RELEASE_BASE_URL="file://${REL}" IMP_SKIP_DEPS=1 \
+  "${POSIX_SH}" "${INSTALL_SH}" --release --install-dir "${FENCE_HOME}/alt bin" --yes >/dev/null 2>&1
+assert_eq "zshrc begin sentinel still once" "1" "$(grep -Fcx '# >>> impromptu >>>' "${FENCE_HOME}/.zshrc")"
+assert_eq "zshrc end sentinel still once" "1" "$(grep -Fcx '# <<< impromptu <<<' "${FENCE_HOME}/.zshrc")"
+assert_eq "zshrc updated PATH line once" "1" "$(grep -Fcx "export PATH='${FENCE_HOME}/alt bin':\"\$PATH\"" "${FENCE_HOME}/.zshrc")"
+# shellcheck disable=SC2016
+assert_eq "zshrc old PATH line removed" "0" "$(grep -Fcx 'export PATH="$HOME/.local/bin:$PATH"' "${FENCE_HOME}/.zshrc" || true)"
+assert_contains "zshrc keeps header" 'alias ll="ls -la"' "$(cat "${FENCE_HOME}/.zshrc")"
+assert_contains "zshrc keeps footer" '# user footer' "$(cat "${FENCE_HOME}/.zshrc")"
+
+# Legacy unfenced exact PATH line is preserved without duplication; malformed sentinel is left untouched.
+LEG_HOME="${TMP_ROOT}/legacy_path_home"
+mkdir -p "${LEG_HOME}"
+# shellcheck disable=SC2016
+printf '# Added by Impromptu installer\nexport PATH="$HOME/.local/bin:$PATH"\n' > "${LEG_HOME}/.bashrc"
+cp "${LEG_HOME}/.bashrc" "${TMP_ROOT}/legacy_bashrc.ref"
+env -i HOME="${LEG_HOME}" PATH="${PATH}" TMPDIR="${T1}" SHELL="/bin/bash" \
+  IMP_RELEASE_BASE_URL="file://${REL}" IMP_SKIP_DEPS=1 \
+  "${POSIX_SH}" "${INSTALL_SH}" --release --yes >/dev/null 2>&1
+cmp -s "${TMP_ROOT}/legacy_bashrc.ref" "${LEG_HOME}/.bashrc" || fail "legacy PATH line was duplicated"
+
+MAL_HOME="${TMP_ROOT}/malformed_path_home"
+mkdir -p "${MAL_HOME}"
+printf '# >>> impromptu >>>\nexport KEEP_ME=1\n' > "${MAL_HOME}/.bashrc"
+cp "${MAL_HOME}/.bashrc" "${TMP_ROOT}/mal_bashrc.ref"
+out="$(env -i HOME="${MAL_HOME}" PATH="${PATH}" TMPDIR="${T1}" SHELL="/bin/bash" \
+  IMP_RELEASE_BASE_URL="file://${REL}" IMP_SKIP_DEPS=1 \
+  "${POSIX_SH}" "${INSTALL_SH}" --release --yes 2>&1)"
+assert_contains "malformed sentinel warns" "unmatched" "${out}"
+cmp -s "${TMP_ROOT}/mal_bashrc.ref" "${MAL_HOME}/.bashrc" || fail "malformed sentinel rc was modified"
+
+# Symlinked install.toml is refused without overwriting target.
+SYM_HOME="${TMP_ROOT}/sym_meta_home"
+mkdir -p "${SYM_HOME}/.config/impromptu"
+printf 'keep-target\n' > "${TMP_ROOT}/sym_target.toml"
+ln -s "${TMP_ROOT}/sym_target.toml" "${SYM_HOME}/.config/impromptu/install.toml"
+rc=0
+env -i HOME="${SYM_HOME}" PATH="${PATH}" TMPDIR="${T1}" \
+  IMP_RELEASE_BASE_URL="file://${REL}" IMP_SKIP_DEPS=1 IMP_NO_MODIFY_PATH=1 \
+  "${POSIX_SH}" "${INSTALL_SH}" --release --yes >/dev/null 2>&1 || rc=$?
+[[ "${rc}" -ne 0 ]] || fail "symlinked install.toml must be rejected"
+assert_eq "symlink target untouched" "keep-target" "$(cat "${TMP_ROOT}/sym_target.toml")"
+
+# --tailscale / --tailscale-port / --ui-port / --channel dry-run and raw authkey rejection.
+out="$(env -i HOME="${TMP_ROOT}/ts_alias_h" PATH="${PATH}" TMPDIR="${T1}" \
+  "${POSIX_SH}" "${INSTALL_SH}" --dry-run --channel=head --src-dir "${TMP_ROOT}/my-src" \
+  --tailscale --tailscale-port 8443 --ui-port 7788 --yes 2>&1)"
+assert_contains "dry-run --channel=head meta" 'channel = "head"' "${out}"
+assert_contains "dry-run --src-dir" "${TMP_ROOT}/my-src" "${out}"
+assert_contains "dry-run --tailscale-port/--ui-port" "tailscale serve --bg --https=8443 http://127.0.0.1:7788" "${out}"
+[[ ! -e "${TMP_ROOT}/ts_alias_h" ]] || fail "--dry-run must not touch HOME"
+rc=0
+out="$(env -i HOME="${TMP_ROOT}/ts_raw_h" PATH="${PATH}" TMPDIR="${T1}" \
+  "${POSIX_SH}" "${INSTALL_SH}" --tailscale --tailscale-authkey=tskey-secret-123 --dry-run 2>&1)" || rc=$?
+[[ "${rc}" -ne 0 ]] || fail "raw --tailscale-authkey must be rejected"
+assert_contains "raw authkey hints file" "--tailscale-authkey-file" "${out}"
+assert_not_contains "raw authkey not echoed" "tskey-secret-123" "${out}"
+pass "sentinel-fenced PATH idempotency, install.toml release receipt, and new flag validation"
+
+# 15. Default Tailscale auto-discovery, --no-tailscale opt-out, non-fatal :443/DNS handling,
+#     bounded <=2s probe (incl. portable no-timeout watchdog), and macOS Tailscale.app fallback.
+assert_contains "help lists --no-tailscale" "--no-tailscale" "${help_out}"
+assert_contains "help lists IMP_NO_TAILSCALE" "IMP_NO_TAILSCALE" "${help_out}"
+for bad_pair in "--tailscale --no-tailscale" "--with-tailscale --no-tailscale" "--no-tailscale --tailscale"; do
+  rc=0
+  # shellcheck disable=SC2086
+  out="$(env -i HOME="${TMP_ROOT}/tsa_bad" PATH="${PATH}" TMPDIR="${T1}" \
+    "${POSIX_SH}" "${INSTALL_SH}" --dry-run ${bad_pair} 2>&1)" || rc=$?
+  [[ "${rc}" -ne 0 ]] || fail "expected conflict for ${bad_pair}"
+  assert_contains "conflict msg (${bad_pair})" "mutually exclusive" "${out}"
+done
+rc=0
+out="$(env -i HOME="${TMP_ROOT}/tsa_bad" PATH="${PATH}" TMPDIR="${T1}" \
+  IMP_TAILSCALE=1 "${POSIX_SH}" "${INSTALL_SH}" --dry-run --no-tailscale 2>&1)" || rc=$?
+[[ "${rc}" -ne 0 ]] || fail "expected conflict for IMP_TAILSCALE=1 + --no-tailscale"
+assert_contains "env conflict msg" "mutually exclusive" "${out}"
+rc=0
+out="$(env -i HOME="${TMP_ROOT}/tsa_bad" PATH="${PATH}" TMPDIR="${T1}" \
+  IMP_NO_TAILSCALE=maybe "${POSIX_SH}" "${INSTALL_SH}" --dry-run 2>&1)" || rc=$?
+[[ "${rc}" -ne 0 ]] || fail "IMP_NO_TAILSCALE=maybe must fail"
+assert_contains "invalid IMP_NO_TAILSCALE msg" "invalid boolean value 'maybe'" "${out}"
+
+TSA_MIN_NOTO="${TMP_ROOT}/tsa_min_noto"
+TSA_MIN="${TMP_ROOT}/tsa_min"
+mkdir -p "${TSA_MIN_NOTO}" "${TSA_MIN}"
+for t in sh awk basename cat chmod cp dirname env grep gzip head id ln mkdir mktemp mv rm sed sha256sum shasum sleep tail tar tr uname wc; do
+  tp="$(command -v "${t}" || true)"
+  if [[ -n "${tp}" ]]; then
+    ln -sf "${tp}" "${TSA_MIN_NOTO}/${t}"
+    ln -sf "${tp}" "${TSA_MIN}/${t}"
+  fi
+done
+tp_timeout="$(command -v timeout || true)"
+[[ -n "${tp_timeout}" ]] && ln -sf "${tp_timeout}" "${TSA_MIN}/timeout"
+
+TSA_LINUX_SHIM="${TMP_ROOT}/tsa_linux_shim"
+TSA_MAC_SHIM="${TMP_ROOT}/tsa_mac_shim"
+make_uname_shim "${TSA_LINUX_SHIM}" "Linux" "x86_64" 0
+make_uname_shim "${TSA_MAC_SHIM}" "Darwin" "arm64" 0
+
+TSA_BIN="${TMP_ROOT}/tsa_bin"
+TSA_ALL_LOG="${TMP_ROOT}/tsa_all.log"
+TSA_MUT_LOG="${TMP_ROOT}/tsa_mut.log"
+TSA_SETUP_LOG="${TMP_ROOT}/tsa_setup.log"
+TSA_STATE="${TMP_ROOT}/tsa_state.json"
+TSA_PROBE_MODE="${TMP_ROOT}/tsa_probe_mode"
+TSA_SERVING="${TMP_ROOT}/tsa_serving"
+TSA_HOME="${TMP_ROOT}/tsa_home"
+TSA_TMP="${TMP_ROOT}/tsa_tmp"
+TSA_NO_APP="${TMP_ROOT}/tsa_no_app"
+mkdir -p "${TSA_BIN}" "${TSA_HOME}" "${TSA_TMP}"
+printf 'ok\n' > "${TSA_PROBE_MODE}"
+cat > "${TSA_BIN}/tailscale" <<EOF
+#!/bin/sh
+set -eu
+printf '%s\n' "\$*" >> '${TSA_ALL_LOG}'
+if [ "\${1:-}" = "status" ] && [ "\${2:-}" = "--json" ]; then
+  case "\$(cat '${TSA_PROBE_MODE}')" in
+    fail) exit 1 ;;
+    hang) exec sleep 30 ;;
+  esac
+  cat '${TSA_STATE}'
+  exit 0
+fi
+printf '%s\n' "\$*" >> '${TSA_MUT_LOG}'
+exit 0
+EOF
+chmod 0755 "${TSA_BIN}/tailscale"
+
+# 15a. --dry-run describes auto-discovery / opt-out without invoking tailscale.
+: > "${TSA_ALL_LOG}"
+out="$(env -i HOME="${TMP_ROOT}/tsa_dry" PATH="${TSA_LINUX_SHIM}:${TSA_BIN}:${TSA_MIN}" TMPDIR="${TSA_TMP}" \
+  "${POSIX_SH}" "${INSTALL_SH}" --dry-run 2>&1)"
+assert_contains "dash dry-run auto-discover" "auto-discover running node" "${out}"
+out="$(env -i HOME="${TMP_ROOT}/tsa_dry" PATH="${TSA_LINUX_SHIM}:${TSA_BIN}:${TSA_MIN}" TMPDIR="${TSA_TMP}" \
+  "${POSIX_SH}" "${INSTALL_SH}" --dry-run --no-tailscale 2>&1)"
+assert_contains "dash dry-run --no-tailscale" "skip auto-discovery (--no-tailscale)" "${out}"
+out="$(env -i HOME="${TMP_ROOT}/tsa_dry" PATH="${TSA_LINUX_SHIM}:${TSA_BIN}:${TSA_MIN}" TMPDIR="${TSA_TMP}" \
+  "${POSIX_SH}" "${INSTALL_SH}" --dry-run --no-setup 2>&1)"
+assert_contains "dash dry-run --no-setup" "skip auto-discovery (--no-setup)" "${out}"
+assert_eq "dash dry-run zero tailscale calls" "" "$(cat "${TSA_ALL_LOG}")"
+
+# 15b. Plain install.sh + Running Tailscale auto-discovers and configures idempotently (piped, dash).
+printf '{"BackendState":"Running","Self":{"DNSName":"dashbox.tail77.ts.net."}}\n' > "${TSA_STATE}"
+rm -f "${TSA_SERVING}"
+: > "${TSA_ALL_LOG}"; : > "${TSA_MUT_LOG}"; : > "${TSA_SETUP_LOG}"
+out="$(cat "${INSTALL_SH}" | env -i HOME="${TSA_HOME}" PATH="${TSA_LINUX_SHIM}:${TSA_BIN}:${TSA_MIN}" \
+  TMPDIR="${TSA_TMP}" IMP_RELEASE_BASE_URL="file://${SETUP_REL}" IMP_SKIP_DEPS=1 IMP_NO_MODIFY_PATH=1 \
+  IMP_TEST_TS_MODE=ok IMP_TEST_TS_SERVING="${TSA_SERVING}" IMP_TEST_SETUP_LOG="${TSA_SETUP_LOG}" \
+  TAILSCALE_AUTHKEY="tskey-dash-ignore" "${POSIX_SH}" 2>&1)"
+assert_eq "dash auto fresh invokes serve once" "serve --bg --https=443 http://127.0.0.1:7700" "$(cat "${TSA_MUT_LOG}")"
+assert_contains "dash auto fresh logs setup tailscale" "setup tailscale" "$(cat "${TSA_SETUP_LOG}")"
+assert_contains "dash auto fresh prints https url" "https://dashbox.tail77.ts.net" "${out}"
+assert_contains "dash auto fresh prints QR hint" "run 'imp pair' to show a pairing QR code" "${out}"
+assert_not_contains "dash auto fresh never calls funnel" "funnel" "$(cat "${TSA_ALL_LOG}")"
+assert_not_contains "dash auto fresh never leaks key" "tskey-dash-ignore" "${out}"
+
+: > "${TSA_MUT_LOG}"; : > "${TSA_SETUP_LOG}"
+out="$(env -i HOME="${TSA_HOME}" PATH="${TSA_LINUX_SHIM}:${TSA_BIN}:${TSA_MIN_NOTO}" \
+  TMPDIR="${TSA_TMP}" IMP_RELEASE_BASE_URL="file://${SETUP_REL}" IMP_SKIP_DEPS=1 IMP_NO_MODIFY_PATH=1 \
+  IMP_TEST_TS_MODE=ok IMP_TEST_TS_SERVING="${TSA_SERVING}" IMP_TEST_SETUP_LOG="${TSA_SETUP_LOG}" \
+  "${POSIX_SH}" "${INSTALL_SH}" 2>&1)"
+assert_eq "dash auto re-run idempotent (zero serve)" "" "$(cat "${TSA_MUT_LOG}")"
+assert_contains "dash auto re-run prints url" "https://dashbox.tail77.ts.net" "${out}"
+assert_contains "dash auto re-run prints QR hint" "run 'imp pair' to show a pairing QR code" "${out}"
+assert_not_contains "dash auto re-run no Terminated" "Terminated" "${out}"
+
+# 15c. Running + busy :443, busy :8443, MagicDNS/HTTPS disabled, and Linux operator error are non-fatal.
+: > "${TSA_MUT_LOG}"
+out="$(env -i HOME="${TSA_HOME}" PATH="${TSA_LINUX_SHIM}:${TSA_BIN}:${TSA_MIN}" \
+  TMPDIR="${TSA_TMP}" IMP_RELEASE_BASE_URL="file://${SETUP_REL}" IMP_SKIP_DEPS=1 IMP_NO_MODIFY_PATH=1 \
+  IMP_TEST_TS_MODE=conflict "${POSIX_SH}" "${INSTALL_SH}" 2>&1)"
+assert_eq "dash auto busy :443 zero serve" "" "$(cat "${TSA_MUT_LOG}")"
+assert_contains "dash auto busy :443 warns --tailscale-port 8443" "--tailscale-port 8443" "${out}"
+assert_contains "dash auto busy :443 warns imp setup tailscale" "imp setup tailscale --https-port 8443" "${out}"
+assert_not_contains "dash auto busy :443 suppresses raw error" "error: Tailscale Serve" "${out}"
+"${TSA_HOME}/.local/bin/imp" --version >/dev/null
+
+out="$(env -i HOME="${TSA_HOME}" PATH="${TSA_LINUX_SHIM}:${TSA_BIN}:${TSA_MIN}" \
+  TMPDIR="${TSA_TMP}" IMP_RELEASE_BASE_URL="file://${SETUP_REL}" IMP_SKIP_DEPS=1 IMP_NO_MODIFY_PATH=1 \
+  IMP_TEST_TS_MODE=conflict "${POSIX_SH}" "${INSTALL_SH}" --tailscale-port 8443 2>&1)"
+assert_contains "dash auto busy :8443 suggests 10000" "--tailscale-port 10000" "${out}"
+
+out="$(env -i HOME="${TSA_HOME}" PATH="${TSA_LINUX_SHIM}:${TSA_BIN}:${TSA_MIN}" \
+  TMPDIR="${TSA_TMP}" IMP_RELEASE_BASE_URL="file://${SETUP_REL}" IMP_SKIP_DEPS=1 IMP_NO_MODIFY_PATH=1 \
+  IMP_TEST_TS_MODE=no_https "${POSIX_SH}" "${INSTALL_SH}" 2>&1)"
+assert_contains "dash auto no_https warns admin link" "https://login.tailscale.com/admin/dns" "${out}"
+
+out="$(env -i HOME="${TSA_HOME}" PATH="${TSA_LINUX_SHIM}:${TSA_BIN}:${TSA_MIN}" \
+  TMPDIR="${TSA_TMP}" IMP_RELEASE_BASE_URL="file://${SETUP_REL}" IMP_SKIP_DEPS=1 IMP_NO_MODIFY_PATH=1 \
+  IMP_TEST_TS_MODE=no_operator "${POSIX_SH}" "${INSTALL_SH}" 2>&1)"
+assert_contains "dash auto no_operator warns --operator" "sudo tailscale set --operator=" "${out}"
+
+# 15d. --no-tailscale, IMP_NO_TAILSCALE=1, --no-setup, and legacy imp skip Running Tailscale completely.
+for skip_case in flag env no_setup legacy; do
+  : > "${TSA_ALL_LOG}"; : > "${TSA_SETUP_LOG}"
+  case "${skip_case}" in
+    flag)
+      out="$(env -i HOME="${TSA_HOME}" PATH="${TSA_LINUX_SHIM}:${TSA_BIN}:${TSA_MIN}" \
+        TMPDIR="${TSA_TMP}" IMP_RELEASE_BASE_URL="file://${SETUP_REL}" IMP_SKIP_DEPS=1 IMP_NO_MODIFY_PATH=1 \
+        IMP_TEST_TS_MODE=ok IMP_TEST_SETUP_LOG="${TSA_SETUP_LOG}" \
+        "${POSIX_SH}" "${INSTALL_SH}" --no-tailscale 2>&1)"
+      ;;
+    env)
+      out="$(env -i HOME="${TSA_HOME}" PATH="${TSA_LINUX_SHIM}:${TSA_BIN}:${TSA_MIN}" \
+        TMPDIR="${TSA_TMP}" IMP_RELEASE_BASE_URL="file://${SETUP_REL}" IMP_SKIP_DEPS=1 IMP_NO_MODIFY_PATH=1 \
+        IMP_NO_TAILSCALE=1 IMP_TEST_TS_MODE=ok IMP_TEST_SETUP_LOG="${TSA_SETUP_LOG}" \
+        "${POSIX_SH}" "${INSTALL_SH}" 2>&1)"
+      ;;
+    no_setup)
+      out="$(env -i HOME="${TSA_HOME}" PATH="${TSA_LINUX_SHIM}:${TSA_BIN}:${TSA_MIN}" \
+        TMPDIR="${TSA_TMP}" IMP_RELEASE_BASE_URL="file://${SETUP_REL}" IMP_SKIP_DEPS=1 IMP_NO_MODIFY_PATH=1 \
+        IMP_TEST_TS_MODE=ok IMP_TEST_SETUP_LOG="${TSA_SETUP_LOG}" \
+        "${POSIX_SH}" "${INSTALL_SH}" --no-setup 2>&1)"
+      ;;
+    legacy)
+      out="$(env -i HOME="${TSA_HOME}" PATH="${TSA_LINUX_SHIM}:${TSA_BIN}:${TSA_MIN}" \
+        TMPDIR="${TSA_TMP}" IMP_RELEASE_BASE_URL="file://${REL}" IMP_SKIP_DEPS=1 IMP_NO_MODIFY_PATH=1 \
+        "${POSIX_SH}" "${INSTALL_SH}" 2>&1)"
+      ;;
+  esac
+  assert_eq "dash skip (${skip_case}) zero tailscale calls" "" "$(cat "${TSA_ALL_LOG}")"
+  assert_not_contains "dash skip (${skip_case}) no setup tailscale" "setup tailscale" "$(cat "${TSA_SETUP_LOG}")"
+  assert_not_contains "dash skip (${skip_case}) silent" "Tailscale" "${out}"
+done
+
+# 15e. NeedsLogin, Stopped, NoState, unreachable, and missing skip silently without prompting.
+for ts_state in NeedsLogin Stopped NoState; do
+  : > "${TSA_ALL_LOG}"; : > "${TSA_MUT_LOG}"; : > "${TSA_SETUP_LOG}"
+  printf '{"BackendState":"%s"}\n' "${ts_state}" > "${TSA_STATE}"
+  out="$(env -i HOME="${TSA_HOME}" PATH="${TSA_LINUX_SHIM}:${TSA_BIN}:${TSA_MIN}" \
+    TMPDIR="${TSA_TMP}" IMP_RELEASE_BASE_URL="file://${SETUP_REL}" IMP_SKIP_DEPS=1 IMP_NO_MODIFY_PATH=1 \
+    IMP_TEST_TS_MODE=ok IMP_TEST_SETUP_LOG="${TSA_SETUP_LOG}" TAILSCALE_AUTHKEY="tskey-dash-ignore" \
+    "${POSIX_SH}" "${INSTALL_SH}" 2>&1)"
+  assert_eq "dash ${ts_state} only probes status --json" "status --json" "$(cat "${TSA_ALL_LOG}")"
+  assert_eq "dash ${ts_state} zero mutating calls" "" "$(cat "${TSA_MUT_LOG}")"
+  assert_not_contains "dash ${ts_state} no setup tailscale" "setup tailscale" "$(cat "${TSA_SETUP_LOG}")"
+  assert_not_contains "dash ${ts_state} silent" "Tailscale" "${out}"
+  assert_not_contains "dash ${ts_state} no warning" "[imp-install] warning:" "${out}"
+  assert_not_contains "dash ${ts_state} no prompt" "[y/N]" "${out}"
+done
+
+: > "${TSA_ALL_LOG}"; : > "${TSA_MUT_LOG}"
+printf 'fail\n' > "${TSA_PROBE_MODE}"
+out="$(env -i HOME="${TSA_HOME}" PATH="${TSA_LINUX_SHIM}:${TSA_BIN}:${TSA_MIN}" \
+  TMPDIR="${TSA_TMP}" IMP_RELEASE_BASE_URL="file://${SETUP_REL}" IMP_SKIP_DEPS=1 IMP_NO_MODIFY_PATH=1 \
+  IMP_TEST_TS_MODE=ok "${POSIX_SH}" "${INSTALL_SH}" 2>&1)"
+assert_eq "dash unreachable only probes" "status --json" "$(cat "${TSA_ALL_LOG}")"
+assert_not_contains "dash unreachable silent" "Tailscale" "${out}"
+assert_not_contains "dash unreachable no warning" "[imp-install] warning:" "${out}"
+
+out="$(env -i HOME="${TSA_HOME}" PATH="${TSA_LINUX_SHIM}:${TSA_MIN}" \
+  TMPDIR="${TSA_TMP}" IMP_RELEASE_BASE_URL="file://${SETUP_REL}" IMP_SKIP_DEPS=1 IMP_NO_MODIFY_PATH=1 \
+  IMP_TAILSCALE_APP_CLI="${TSA_NO_APP}" IMP_TEST_TS_MODE=ok "${POSIX_SH}" "${INSTALL_SH}" 2>&1)"
+assert_not_contains "dash missing silent" "Tailscale" "${out}"
+assert_not_contains "dash missing no warning" "[imp-install] warning:" "${out}"
+assert_not_contains "dash missing no prompt" "[y/N]" "${out}"
+
+# 15f. Hung probe is bounded (<= 2s) and silent under both timeout and portable sleep watchdog.
+printf 'hang\n' > "${TSA_PROBE_MODE}"
+for min_dir in "${TSA_MIN}" "${TSA_MIN_NOTO}"; do
+  : > "${TSA_MUT_LOG}"
+  tsa_t0="${SECONDS}"
+  out="$(env -i HOME="${TSA_HOME}" PATH="${TSA_LINUX_SHIM}:${TSA_BIN}:${min_dir}" \
+    TMPDIR="${TSA_TMP}" IMP_RELEASE_BASE_URL="file://${SETUP_REL}" IMP_SKIP_DEPS=1 IMP_NO_MODIFY_PATH=1 \
+    IMP_TEST_TS_MODE=ok "${POSIX_SH}" "${INSTALL_SH}" 2>&1)"
+  tsa_elapsed=$((SECONDS - tsa_t0))
+  [[ "${tsa_elapsed}" -lt 8 ]] || fail "dash hung probe (${min_dir}) took ${tsa_elapsed}s"
+  assert_eq "dash hung zero mutating calls" "" "$(cat "${TSA_MUT_LOG}")"
+  assert_not_contains "dash hung silent" "Tailscale" "${out}"
+  assert_not_contains "dash hung no warning" "[imp-install] warning:" "${out}"
+  assert_not_contains "dash hung no Terminated" "Terminated" "${out}"
+done
+printf 'ok\n' > "${TSA_PROBE_MODE}"
+
+# 15g. macOS Tailscale.app/Contents/MacOS/Tailscale CLI fallback (no tailscale in PATH).
+TSA_MAC_HOME="${TMP_ROOT}/tsa_mac_home"
+TSA_MAC_APP="${TMP_ROOT}/fake_apps/Tailscale.app/Contents/MacOS/Tailscale"
+mkdir -p "${TSA_MAC_HOME}" "$(dirname "${TSA_MAC_APP}")"
+cp "${TSA_BIN}/tailscale" "${TSA_MAC_APP}"
+chmod 0755 "${TSA_MAC_APP}"
+printf '{"BackendState":"Running","Self":{"DNSName":"dashbox.tail77.ts.net."}}\n' > "${TSA_STATE}"
+rm -f "${TSA_SERVING}"
+: > "${TSA_MUT_LOG}"
+out="$(env -i HOME="${TSA_MAC_HOME}" PATH="${TSA_MAC_SHIM}:${TSA_MIN}" \
+  TMPDIR="${TSA_TMP}" IMP_RELEASE_BASE_URL="file://${SETUP_REL}" IMP_SKIP_DEPS=1 IMP_NO_MODIFY_PATH=1 \
+  IMP_TAILSCALE_APP_CLI="${TSA_MAC_APP}" IMP_TEST_TS_MODE=ok IMP_TEST_TS_SERVING="${TSA_SERVING}" \
+  "${POSIX_SH}" "${INSTALL_SH}" 2>&1)"
+assert_eq "dash macOS app fallback invokes serve" "serve --bg --https=443 http://127.0.0.1:7700" "$(cat "${TSA_MUT_LOG}")"
+assert_contains "dash macOS app fallback prints url" "https://dashbox.tail77.ts.net" "${out}"
+assert_contains "dash macOS app fallback prints QR hint" "run 'imp pair' to show a pairing QR code" "${out}"
+assert_eq "dash macOS app fallback cleans tmp" "" "$(ls -A "${TSA_TMP}")"
+
+# 15h. Explicit --tailscale remains strictly fail-closed on busy :443 and missing CLI.
+rc=0
+out="$(env -i HOME="${TSA_HOME}" PATH="${TSA_LINUX_SHIM}:${TSA_BIN}:${TSA_MIN}" \
+  TMPDIR="${TSA_TMP}" IMP_RELEASE_BASE_URL="file://${SETUP_REL}" IMP_SKIP_DEPS=1 IMP_NO_MODIFY_PATH=1 \
+  IMP_TEST_TS_MODE=conflict "${POSIX_SH}" "${INSTALL_SH}" --tailscale --yes 2>&1)" || rc=$?
+[[ "${rc}" -ne 0 ]] || fail "explicit --tailscale must fail closed on busy :443"
+assert_contains "explicit --tailscale busy :443 shows target" "http://127.0.0.1:8080" "${out}"
+assert_contains "explicit --tailscale busy :443 hints port" "--tailscale-port 8443" "${out}"
+
+rc=0
+out="$(env -i HOME="${TSA_HOME}" PATH="${TSA_LINUX_SHIM}:${TSA_MIN}" \
+  TMPDIR="${TSA_TMP}" IMP_RELEASE_BASE_URL="file://${SETUP_REL}" IMP_SKIP_DEPS=1 IMP_NO_MODIFY_PATH=1 \
+  IMP_TEST_TS_MODE=ok "${POSIX_SH}" "${INSTALL_SH}" --tailscale --yes 2>&1)" || rc=$?
+[[ "${rc}" -ne 0 ]] || fail "explicit --tailscale must fail closed when missing"
+assert_contains "explicit --tailscale missing url" "https://tailscale.com/download/" "${out}"
+assert_contains "explicit --tailscale missing up" "tailscale up" "${out}"
+pass "Tailscale auto-discovery, --no-tailscale, non-fatal :443/DNS, <=2s watchdog, macOS app CLI, and strict --tailscale"
 
 echo "=== [test_install] ALL ${PASS_COUNT} TESTS PASSED ==="

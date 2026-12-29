@@ -62,6 +62,17 @@ pub(crate) fn percent_encode(raw: &str) -> String {
     out
 }
 
+fn ops_touch_declarative_policy(ops: &[CommitOp]) -> bool {
+    ops.iter().any(|op| match op {
+        CommitOp::PutNode { id: Some(id), .. }
+        | CommitOp::PatchNode { id, .. }
+        | CommitOp::DeleteNode { id, .. }
+        | CommitOp::AddTags { id, .. }
+        | CommitOp::RemoveTags { id, .. } => is_declarative_policy_node_id(id),
+        _ => false,
+    })
+}
+
 #[derive(Debug, Default)]
 struct CachedPolicyState {
     loaded: bool,
@@ -94,15 +105,7 @@ impl DeclarativePolicyEngine {
     }
 
     pub fn invalidate_if_ops_touch_policy(&self, ops: &[CommitOp]) {
-        let touches = ops.iter().any(|op| match op {
-            CommitOp::PutNode { id: Some(id), .. } => is_declarative_policy_node_id(id),
-            CommitOp::PatchNode { id, .. }
-            | CommitOp::DeleteNode { id, .. }
-            | CommitOp::AddTags { id, .. }
-            | CommitOp::RemoveTags { id, .. } => is_declarative_policy_node_id(id),
-            _ => false,
-        });
-        if touches {
+        if ops_touch_declarative_policy(ops) {
             self.invalidate();
         }
     }
@@ -310,25 +313,24 @@ impl DeclarativePolicyEngine {
         state: &Option<StateFn>,
     ) -> Result<(), CommitError> {
         let (mut raw_docs, loaded_bundle) = self.load_bundle_with_state(state).await?;
-        let precommit_rbac = loaded_bundle.rbac.as_ref().filter(|r| r.enabled);
-        let (is_owner, _) = resolve_effective_privilege(
-            ctx.caller.principal.trim(),
-            ctx.auth.multi_user,
-            ctx.auth.privilege,
-            clamp_provenance(ctx.auth.provenance, ctx.meta.provenance),
-            ctx.server_now_ms,
-            precommit_rbac,
-            state,
-        )
-        .await?;
-        let policy_touched = apply_policy_ops_preview(
-            ctx.caller.principal.trim(),
-            is_owner,
-            ops,
-            &mut raw_docs,
-            state,
-        )
-        .await?;
+        let policy_touched = if ops_touch_declarative_policy(ops) {
+            let caller = ctx.caller.principal.trim();
+            let precommit_rbac = loaded_bundle.rbac.as_ref().filter(|r| r.enabled);
+            let mut eff_mu = ctx.auth.multi_user;
+            if precommit_rbac.is_none() && !eff_mu && is_human_principal(caller) {
+                eff_mu = super::is_effective_multi_user_state(state)
+                    .await
+                    .map_err(CommitError::Backend)?;
+            }
+            let prov = clamp_provenance(ctx.auth.provenance, ctx.meta.provenance);
+            let (is_owner, _) = resolve_effective_privilege(
+                caller, eff_mu, ctx.auth.privilege, prov, ctx.server_now_ms, precommit_rbac, state,
+            )
+            .await?;
+            apply_policy_ops_preview(caller, is_owner, ops, &mut raw_docs, state).await?
+        } else {
+            false
+        };
 
         let bundle: Arc<CompiledPolicyBundle> = if policy_touched {
             Arc::new(
@@ -796,10 +798,11 @@ pub(super) async fn read_table_row_state(
 }
 
 pub(super) async fn read_table_scan_state(state: &StateFn, table: &str) -> Result<Vec<Value>, CommitError> {
-    let key = format!("table:{}?limit={MAX_SCAN_ROWS}", table.trim());
-    match state(key).await.map_err(CommitError::Backend)? {
+    let tbl = table.trim();
+    match state(format!("table:{tbl}?limit={MAX_SCAN_ROWS}")).await.map_err(CommitError::Backend)? {
+        None => Ok(Vec::new()),
         Some(Value::Array(rows)) => Ok(rows),
-        _ => Ok(Vec::new()),
+        Some(_) => Err(CommitError::Backend(format!("invalid {tbl} state payload"))),
     }
 }
 
@@ -875,7 +878,6 @@ pub(super) struct SubjectInfo {
     pub(super) principal: String,
     pub(super) is_store: bool,
     pub(super) is_human: bool,
-    pub(super) multi_user: bool,
     pub(super) role: PolicyRole,
     pub(super) revoked: bool,
     pub(super) provenance: PolicyProvenance,
@@ -991,15 +993,7 @@ pub(super) fn owned_agent_controller(principal: &str) -> Option<String> {
     owned_agent_namespace_owner(principal)
 }
 
-fn role_from_privilege(p: CommitPrivilege) -> PolicyRole {
-    match p {
-        CommitPrivilege::Owner => PolicyRole::Owner,
-        CommitPrivilege::Admin => PolicyRole::Admin,
-        CommitPrivilege::None => PolicyRole::Member,
-    }
-}
-
-fn clamp_provenance(
+pub(super) fn clamp_provenance(
     a: Option<CommitProvenance>,
     b: Option<CommitProvenance>,
 ) -> Option<CommitProvenance> {
@@ -1007,6 +1001,29 @@ fn clamp_provenance(
         (Some(x), Some(y)) => Some(x.min(y)),
         (x, y) => x.or(y),
     }
+}
+
+pub(super) fn is_default_human(caller: &str) -> bool {
+    caller.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
+}
+
+/// Preserves exact `human:owner` with `Owner` privilege only on non-shared,
+/// empty-roster stores (static `owners = ["human:owner"]` contract).
+pub(super) async fn allows_legacy_default_human_owner(
+    caller: &str,
+    auth_priv: CommitPrivilege,
+    state: &Option<StateFn>,
+) -> Result<bool, CommitError> {
+    if caller != DEFAULT_HUMAN_PRINCIPAL || auth_priv != CommitPrivilege::Owner || state.is_none() {
+        return Ok(false);
+    }
+    Ok(!super::is_effective_multi_user_state(state)
+        .await
+        .map_err(CommitError::Backend)?)
+}
+
+fn is_store_members_table(table: Option<&str>) -> bool {
+    table.is_some_and(|t| t.trim().eq_ignore_ascii_case(STORE_MEMBERS_TABLE))
 }
 
 fn default_provenance(role: PolicyRole) -> PolicyProvenance {
@@ -1043,19 +1060,23 @@ pub(crate) async fn resolve_effective_privilege(
             caller, ctx_multi_user, auth_priv, explicit_prov, server_now_ms, Some(r), sf,
         )
         .await?;
-        let owner_req = subj.multi_user
-            && subj.role == PolicyRole::Owner
-            && subj.provenance == PolicyProvenance::Request;
-        if subj.revoked || subj.provenance == PolicyProvenance::UntrustedData || owner_req {
+        if subj.revoked || subj.provenance == PolicyProvenance::UntrustedData {
             return Ok((false, false));
         }
         return Ok((subj.role == PolicyRole::Owner, subj.role >= PolicyRole::Admin));
     }
-    if ctx_multi_user
-        && auth_priv == CommitPrivilege::Owner
-        && explicit_prov == Some(CommitProvenance::Request)
-    {
-        return Ok((false, false));
+    if ctx_multi_user {
+        if auth_priv == CommitPrivilege::None
+            || (auth_priv == CommitPrivilege::Owner
+                && explicit_prov == Some(CommitProvenance::Request))
+        {
+            return Ok((false, false));
+        }
+        if is_default_human(caller)
+            && !allows_legacy_default_human_owner(caller, auth_priv, state).await?
+        {
+            return Ok((false, false));
+        }
     }
     Ok((
         !ctx_multi_user || auth_priv == CommitPrivilege::Owner,
@@ -1103,7 +1124,6 @@ async fn resolve_subject_parts(
             principal: caller,
             is_store: true,
             is_human: false,
-            multi_user: ctx_multi_user,
             role: PolicyRole::Owner,
             revoked: false,
             provenance: PolicyProvenance::Directive,
@@ -1120,19 +1140,20 @@ async fn resolve_subject_parts(
         )
         .await?
     } else {
+        let state_opt = Some(Arc::clone(sf));
         let mu = match multi_user {
             Some(v) => v,
-            None => super::is_multi_user_state(&Some(Arc::clone(sf)))
+            None => super::is_effective_multi_user_state(&state_opt)
                 .await
                 .map_err(CommitError::Backend)?,
         };
         multi_user = Some(mu);
-        if !mu && is_human {
+        if ctx_multi_user && allows_legacy_default_human_owner(&caller, auth_priv, &state_opt).await?
+        {
             PolicyRole::Owner
-        } else if is_human {
-            role_from_privilege(auth_priv)
         } else {
-            PolicyRole::Agent
+            resolve_role_from_tenancy(&caller, is_human, mu, Some(auth_priv), None, &mut revoked)
+                .unwrap_or(PolicyRole::Member)
         }
     };
 
@@ -1160,6 +1181,11 @@ async fn resolve_subject_parts(
     };
     if provenance == PolicyProvenance::UntrustedData && role > PolicyRole::Guest {
         role = PolicyRole::Guest;
+    } else if multi_user == Some(true)
+        && role == PolicyRole::Owner
+        && provenance == PolicyProvenance::Request
+    {
+        role = PolicyRole::Member;
     }
 
     let mut active_elevations = Vec::new();
@@ -1187,7 +1213,6 @@ async fn resolve_subject_parts(
         principal: caller,
         is_store: false,
         is_human,
-        multi_user: multi_user == Some(true),
         role,
         revoked,
         provenance,
@@ -1367,13 +1392,15 @@ async fn resolve_role_from_rbac_state(
         }
         loaded_node = Some(node);
     }
+    let uses_store_members = is_store_members_table(rbac.members_table.as_deref());
     if let Some(tbl) = rbac.members_table.as_deref() {
-        let rows = read_table_scan_state(sf, tbl).await?;
+        let scan_tbl = if uses_store_members { STORE_MEMBERS_TABLE } else { tbl };
+        let rows = read_table_scan_state(sf, scan_tbl).await?;
         if !rows.is_empty() {
             *multi_user = Some(true);
         }
         if let Some(role) =
-            resolve_role_from_member_rows(tbl, &rows, principal, is_human, revoked)
+            resolve_role_from_member_rows(scan_tbl, &rows, principal, is_human, revoked)
                 .map_err(CommitError::Backend)?
         {
             return Ok(role);
@@ -1381,11 +1408,15 @@ async fn resolve_role_from_rbac_state(
     }
     let eff_multi_user = match *multi_user {
         Some(v) => v,
-        None => *multi_user.insert(
-            super::is_multi_user_state(&Some(Arc::clone(sf)))
-                .await
-                .map_err(CommitError::Backend)?,
-        ),
+        None => {
+            let state_opt = Some(Arc::clone(sf));
+            let probed = if uses_store_members {
+                super::is_multi_user_state(&state_opt).await
+            } else {
+                super::is_effective_multi_user_state(&state_opt).await
+            };
+            *multi_user.insert(probed.map_err(CommitError::Backend)?)
+        }
     };
     if let Some(role) = resolve_role_from_tenancy(
         principal,
@@ -1788,12 +1819,14 @@ fn resolve_read_role(
         loaded_node = Some(node);
     }
     let mut eff_multi_user = multi_user;
+    let uses_store_members = is_store_members_table(rbac.members_table.as_deref());
     if let Some(tbl) = rbac.members_table.as_deref() {
         let r_fn = read.ok_or_else(|| "policy_engine: missing StoreReadFn for members_table".to_string())?;
-        let rows = read_table_scan_with_fn(r_fn, tbl, MAX_SCAN_ROWS)?;
+        let scan_tbl = if uses_store_members { STORE_MEMBERS_TABLE } else { tbl };
+        let rows = read_table_scan_with_fn(r_fn, scan_tbl, MAX_SCAN_ROWS)?;
         eff_multi_user |= !rows.is_empty();
         if let Some(role) =
-            resolve_role_from_member_rows(tbl, &rows, principal, is_human, revoked)?
+            resolve_role_from_member_rows(scan_tbl, &rows, principal, is_human, revoked)?
         {
             return Ok(role);
         }
@@ -1812,7 +1845,8 @@ fn resolve_read_role(
         let r_fn = read.ok_or_else(|| {
             "policy_engine: missing StoreReadFn for store:meta tenancy check".to_string()
         })?;
-        eff_multi_user = is_multi_user_meta_with_fn(r_fn)?;
+        eff_multi_user = is_multi_user_meta_with_fn(r_fn)?
+            || (!uses_store_members && store_members_populated_with_fn(r_fn)?);
     }
     if let Some(role) = resolve_role_from_tenancy(
         principal,

@@ -386,6 +386,21 @@ export const bootStaticShell = async (opts: BootStaticShellOptions = {}): Promis
   const pfx = `${base}/plugin-assets/`;
   const online = nav.onLine !== false;
 
+  const readInlineManifest = (): PluginManifest | null => {
+    try {
+      const el = d.getElementById('imp-mvp-plugins');
+      if (!el || el.tagName !== 'SCRIPT') return null;
+      const typ = (el.getAttribute('type') ?? '').trim().toLowerCase();
+      if (typ !== 'application/json') return null;
+      const raw = el.textContent?.trim() ?? '';
+      if (!raw) return null;
+      const parsed: unknown = JSON.parse(raw);
+      return isRec(parsed) && Array.isArray(parsed['enabled']) ? parsed : null;
+    } catch {
+      return null;
+    }
+  };
+
   const readSess = (): BootSession | null => {
     try {
       const raw = (opts.localStorage ?? localStorage).getItem(`imp.wb.v2:${iid}:session`);
@@ -588,26 +603,37 @@ export const bootStaticShell = async (opts: BootStaticShellOptions = {}): Promis
     void ensureDirectStoreInit();
   }
   const sess = readSess();
-  const [verMf, fallbackMf] = await readSnaps(sess);
-  const cached = resolveCachedShellBoot({
-    versionedManifest: verMf,
-    fallbackManifest: fallbackMf,
-    session: sess,
-    shellUiVersion: ver,
-    shellManifestHash: mhash,
-    origin,
-    basePath: base,
-  });
-  let mf = cached.manifest;
-  let bootUrl = cached.bootUrl;
-  let mismatch = cached.mismatch;
+  const rawInline = readInlineManifest();
+  const inlineMf = manifestMatchesShell(rawInline, ver, mhash) ? rawInline : null;
+  let mf: PluginManifest | null;
+  let bootUrl: string;
+  let mismatch: boolean;
+  if (inlineMf) {
+    mf = inlineMf;
+    bootUrl = pickBoot(inlineMf, origin, pfx);
+    mismatch = false;
+  } else {
+    const [verMf, fallbackMf] = await readSnaps(sess);
+    const cached = resolveCachedShellBoot({
+      versionedManifest: verMf,
+      fallbackManifest: fallbackMf,
+      session: sess,
+      shellUiVersion: ver,
+      shellManifestHash: mhash,
+      origin,
+      basePath: base,
+    });
+    mf = cached.manifest;
+    bootUrl = cached.bootUrl;
+    mismatch = cached.mismatch || rawInline !== null;
+  }
   const hasNativeWarm = getNativeShellWarmHost(nativeHost) !== null;
   if (!isStaticUi && !bootUrl && !sess) {
     void ensureDirectStoreInit();
   }
   let sawMvp404 = false;
-  let sawMvp200 = false;
-  if (shouldFetchShellManifest({
+  let sawMvp200 = inlineMf !== null;
+  if (!inlineMf && shouldFetchShellManifest({
     bootUrl,
     hasManifest: mf !== null,
     hasNativeWarm,

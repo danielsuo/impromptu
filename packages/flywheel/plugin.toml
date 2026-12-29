@@ -2,6 +2,7 @@ name = "flywheel"
 version = "0.1.0"
 rpc_version = 1
 description = "Fast-landing change flywheel, fail-closed landing gate, automatic worker/agent-state-dir/workspace/tmp self-cleanup, and unified Impromptu flywheel skill."
+default_enabled = false
 cmd = ["impromptu-flywheel"]
 handshake = true
 handshake_timeout_ms = 15000
@@ -100,7 +101,7 @@ require_submitted_on_done = { type = "boolean", default = true, title = "Require
 require_dev_gate = { type = ["boolean", "null"], title = "Require dev gate", description = "Require a dev_verified receipt before closing code tasks as status:done (defaults to true when promotion.dev_url is configured, false otherwise).", "x-reload" = "hot" }
 default_required_approvals = { type = "integer", minimum = 0, maximum = 10, default = 1, title = "Default required approvals", description = "Default single-pass approval quorum for flywheel code tasks.", "x-reload" = "hot" }
 executors = { type = "array", items = { type = "object" }, default = [], title = "Executors", description = "Configured flywheel execution backends (impromptu, command, external), merged across [[stack]] layers by id.", "x-reload" = "hot", "x-advanced" = true }
-sources = { type = "array", items = { type = "object" }, default = [], title = "Sources", description = "Configured flywheel intake sources (store_channel, self, github_issues, github_prs, command, external), merged across [[stack]] layers by id. Flywheel accepts work only from enabled sources (opt-in kind = 'self' defaults to manual triage).", "x-reload" = "hot", "x-advanced" = true }
+sources = { type = "array", items = { type = "object" }, default = [], title = "Sources", description = "Configured flywheel intake sources (store_channel, self, feature_map, github_issues, github_prs, command, external), merged across [[stack]] layers by id. Flywheel accepts work only from enabled sources (opt-in kind = 'self' and 'feature_map' default to manual triage).", "x-reload" = "hot", "x-advanced" = true }
 scope_channels = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Scoped flywheel channels", description = "Optional explicit list of task channels owned by flywheel automation (empty defaults to imp::flywheel, main, and untagged tasks while excluding all other channels such as cos).", "x-reload" = "hot" }
 scope_repos = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Scoped flywheel repositories", description = "Optional repository names or path prefixes owned by flywheel; tasks targeting other repos stay untouched.", "x-reload" = "hot" }
 scope_tags = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Scoped flywheel tags", description = "Optional explicit task tags enrolling tasks into flywheel scope when posted on main.", "x-reload" = "hot" }
@@ -380,7 +381,7 @@ sources = { type = "array", items = { type = "object" }, default = [], title = "
 name = "flywheel"
 scope = "agent"
 kind = "capability"
-default_enabled = true
+default_enabled = false
 description = "On-demand idempotent flywheel_cleanup, health runner/status tools, and bundled flywheel skill."
 tools = ["flywheel_cleanup", "flywheel_health_run", "flywheel_health_status"]
 emits = ["trace.flywheel_health"]

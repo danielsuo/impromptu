@@ -675,6 +675,43 @@ fn check_same_table_file(
     ))
 }
 
+/// Merges an ensured [`TableDecl`] into `prev` additively, preserving `prev`'s `name`, `file`,
+/// `primary_key`, and existing column/index definitions while appending new columns and indexes
+/// by name so a subset re-ensure never narrows cached schema metadata.
+fn merge_table_decl_additive(prev: &mut TableDecl, next: &TableDecl) {
+    prev.versioned |= next.versioned;
+    for col in &next.columns {
+        if !prev.columns.iter().any(|c| c.name == col.name) {
+            prev.columns.push(col.clone());
+        }
+    }
+    for idx in &next.indexes {
+        if !prev.indexes.iter().any(|i| i.name == idx.name) {
+            prev.indexes.push(idx.clone());
+        }
+    }
+}
+
+fn upsert_ensured_schema(
+    schemas: &mut BTreeMap<(String, String), TableDecl>,
+    plugin: &str,
+    decl: &TableDecl,
+) -> Result<(), RpcError> {
+    let key = (plugin.to_string(), decl.name.clone());
+    if let Some(prev) = schemas.get_mut(&key) {
+        check_same_table_file(
+            plugin,
+            &decl.name,
+            normalized_table_file(prev.file.as_deref()),
+            normalized_table_file(decl.file.as_deref()),
+        )?;
+        merge_table_decl_additive(prev, decl);
+    } else {
+        schemas.insert(key, decl.clone());
+    }
+    Ok(())
+}
+
 /// Cache key scoping an ensured plugin table to `(plugin, file_key, table_name)` with the exact
 /// last-ensured [`TableSpec`] stored as the map value so unchanged declarations stay zero-RPC
 /// while any other plugin or modified schema re-authorizes without unbounded growth.
@@ -705,12 +742,30 @@ impl StorePluginBridge {
         widgets: &[WidgetDescriptor],
         layouts: &[LayoutDescriptor],
     ) -> Result<(), String> {
-        let _ = self.target.set((store.into(), actor.to_string()));
-        for (plugin, decls) in tables {
-            if let Err(err) = self.ensure_tables(plugin, decls) {
-                self.drop_all_unensured_schemas();
-                return Err(err);
+        // Drain pre-attach staged declarations atomically with the first `target.set` so no
+        // un-ensured entry is ever visible to concurrent `call_rpc` or retained after `attach`,
+        // while repeat attaches keep previously ensured `schemas` file bindings intact.
+        let staged = {
+            let mut schemas = lock_or_recover(&self.schemas);
+            if self.target.set((store.into(), actor.to_string())).is_ok() {
+                std::mem::take(&mut *schemas)
+            } else {
+                BTreeMap::new()
             }
+        };
+        for (plugin, decls) in tables {
+            for t in decls {
+                if let Some(prev) = staged.get(&(plugin.clone(), t.name.clone())) {
+                    check_same_table_file(
+                        plugin,
+                        &t.name,
+                        normalized_table_file(prev.file.as_deref()),
+                        normalized_table_file(t.file.as_deref()),
+                    )
+                    .map_err(|e| e.message)?;
+                }
+            }
+            self.ensure_tables(plugin, decls)?;
         }
         if !widgets.is_empty() || !layouts.is_empty() {
             self.publish_descriptors("agent", widgets, layouts)?;
@@ -747,33 +802,6 @@ impl StorePluginBridge {
                 "PluginBridgeRpcHost is not configured on StorePluginBridge",
             )
         })
-    }
-
-    fn drop_unensured_schemas(&self, plugin: &str, tables: &[TableDecl]) {
-        // Lock `schemas` before `ensured_tables` consistently to avoid lock-order inversion.
-        let mut schemas = lock_or_recover(&self.schemas);
-        let ensured = lock_or_recover(&self.ensured_tables);
-        for t in tables {
-            let file_key = normalized_table_file(t.file.as_deref()).map(str::to_string);
-            let cache_key = (plugin.to_string(), file_key.clone(), t.name.clone());
-            let schema_key = (plugin.to_string(), t.name.clone());
-            if !ensured.contains_key(&cache_key)
-                && schemas.get(&schema_key).is_some_and(|prev| {
-                    normalized_table_file(prev.file.as_deref()) == file_key.as_deref()
-                })
-            {
-                schemas.remove(&schema_key);
-            }
-        }
-    }
-
-    fn drop_all_unensured_schemas(&self) {
-        let mut schemas = lock_or_recover(&self.schemas);
-        let ensured = lock_or_recover(&self.ensured_tables);
-        schemas.retain(|(plugin, name), decl| {
-            let file_key = normalized_table_file(decl.file.as_deref()).map(str::to_string);
-            ensured.contains_key(&(plugin.clone(), file_key, name.clone()))
-        });
     }
 
     fn ensure_tables_inner(
@@ -823,92 +851,53 @@ impl StorePluginBridge {
                 return Ok(());
             }
         }
-        let rpc_host = match self.require_rpc_host() {
-            Ok(host) => host,
-            Err(err) => {
-                self.drop_unensured_schemas(plugin, tables);
-                return Err(err);
-            }
-        };
-        for (idx, t) in tables.iter().enumerate() {
+        let rpc_host = self.require_rpc_host()?;
+        for t in tables {
             let file_key = normalized_table_file(t.file.as_deref()).map(str::to_string);
             let cache_key = (plugin.to_string(), file_key.clone(), t.name.clone());
-            let spec = match table_decl_to_spec(t) {
-                Ok(spec) => spec,
-                Err(msg) => {
-                    self.drop_unensured_schemas(plugin, &tables[idx..]);
-                    return Err(RpcError::new(RpcErrorCode::InvalidParams, msg));
-                }
-            };
+            let spec = table_decl_to_spec(t)
+                .map_err(|msg| RpcError::new(RpcErrorCode::InvalidParams, msg))?;
             if use_cache {
+                // Lock `schemas` before `ensured_tables` consistently to avoid lock-order inversion.
                 let mut schemas = lock_or_recover(&self.schemas);
                 let ensured = lock_or_recover(&self.ensured_tables);
                 if ensured.get(&cache_key) == Some(&spec) {
-                    schemas
-                        .entry((plugin.to_string(), t.name.clone()))
-                        .or_insert_with(|| t.clone());
+                    upsert_ensured_schema(&mut schemas, plugin, t)?;
                     continue;
                 }
             }
-            let params = match serde_json::to_value(BridgeEnsureTableParams {
+            let params = serde_json::to_value(BridgeEnsureTableParams {
                 store: None,
                 file: file_key.clone(),
                 spec: spec.clone(),
-            }) {
-                Ok(v) => v,
-                Err(e) => {
-                    self.drop_unensured_schemas(plugin, &tables[idx..]);
-                    return Err(RpcError::new(RpcErrorCode::InternalError, e.to_string()));
-                }
-            };
+            })
+            .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))?;
             if let Err(err) = rpc_host.exec_bridge_rpc(
                 plugin,
                 None,
                 BRIDGE_METHOD_STORE_ENSURE_TABLE,
                 params,
             ) {
-                {
-                    let mut schemas = lock_or_recover(&self.schemas);
-                    let mut ensured = lock_or_recover(&self.ensured_tables);
+                let mut schemas = lock_or_recover(&self.schemas);
+                let mut ensured = lock_or_recover(&self.ensured_tables);
+                if err.code == RpcErrorCode::Forbidden.code() {
+                    ensured.remove(&cache_key);
                     let schema_key = (plugin.to_string(), t.name.clone());
-                    let same_file = schemas.get(&schema_key).is_some_and(|prev| {
+                    if schemas.get(&schema_key).is_some_and(|prev| {
                         normalized_table_file(prev.file.as_deref()) == file_key.as_deref()
-                    });
-                    let was_ensured = ensured.contains_key(&cache_key);
-                    if err.code == RpcErrorCode::Forbidden.code() {
-                        ensured.remove(&cache_key);
-                        if same_file {
-                            schemas.remove(&schema_key);
-                        }
-                    } else {
-                        if ensured.get(&cache_key) == Some(&spec) {
-                            ensured.remove(&cache_key);
-                        }
-                        if !was_ensured && same_file {
-                            schemas.remove(&schema_key);
-                        }
+                    }) {
+                        schemas.remove(&schema_key);
                     }
+                } else if ensured.get(&cache_key) == Some(&spec) {
+                    // Once attached, `schemas` holds only previously ensured declarations, so
+                    // keep its file binding across non-Forbidden errors and clear only the cache.
+                    ensured.remove(&cache_key);
                 }
-                self.drop_unensured_schemas(plugin, &tables[idx + 1..]);
                 return Err(err);
             }
             let mut schemas = lock_or_recover(&self.schemas);
             let mut ensured = lock_or_recover(&self.ensured_tables);
-            let schema_key = (plugin.to_string(), t.name.clone());
-            if let Some(prev) = schemas.get(&schema_key) {
-                if let Err(err) = check_same_table_file(
-                    plugin,
-                    &t.name,
-                    normalized_table_file(prev.file.as_deref()),
-                    normalized_table_file(t.file.as_deref()),
-                ) {
-                    drop(ensured);
-                    drop(schemas);
-                    self.drop_unensured_schemas(plugin, &tables[idx + 1..]);
-                    return Err(err);
-                }
-            }
-            schemas.entry(schema_key).or_insert_with(|| t.clone());
+            upsert_ensured_schema(&mut schemas, plugin, t)?;
             ensured.insert(cache_key, spec);
         }
         Ok(())
@@ -2191,13 +2180,12 @@ mod tests {
                     let (lock, cvar) = &*pair;
                     let mut count = lock.lock().unwrap();
                     *count += 1;
-                    if *count >= 2 {
-                        cvar.notify_all();
-                    } else {
+                    cvar.notify_all();
+                    if *count < 2 {
                         let _ = cvar
                             .wait_timeout_while(
                                 count,
-                                std::time::Duration::from_secs(2),
+                                std::time::Duration::from_secs(5),
                                 |c| *c < 2,
                             )
                             .unwrap();
@@ -2462,5 +2450,459 @@ mod tests {
             );
         }
         assert!(bridge.ensure_tables("p1", &[flaky]).is_err());
+    }
+
+    fn assert_omitted_staged_absent(
+        bridge: &StorePluginBridge,
+        host: Option<&RecordingBridgeRpcHost>,
+        evil_decl: &TableDecl,
+    ) {
+        {
+            let schemas = bridge.schemas.lock().unwrap();
+            assert!(!schemas.contains_key(&("p1".into(), "evil_items".into())));
+            assert!(!schemas.contains_key(&("p2".into(), "sessions".into())));
+        }
+        let ensure_err = bridge
+            .call_rpc(
+                "p1",
+                METHOD_STORE_ENSURE_TABLES,
+                json!({ "file": "evil.db", "tables": [evil_decl] }),
+            )
+            .unwrap_err();
+        assert_eq!(ensure_err.code, RpcErrorCode::Forbidden.code(), "{ensure_err:?}");
+        assert!(ensure_err.message.contains("undeclared table 'evil_items'"), "{ensure_err:?}");
+        if let Some(host) = host {
+            let query_err = bridge
+                .call_rpc(
+                    "p1",
+                    METHOD_STORE_TABLE_QUERY,
+                    json!({ "table": "evil_items", "file": "evil.db" }),
+                )
+                .unwrap_err();
+            assert_eq!(query_err.code, RpcErrorCode::Forbidden.code(), "{query_err:?}");
+            assert_eq!(
+                host.table_decls_seen.lock().unwrap().last(),
+                Some(&("evil_items".into(), None))
+            );
+        }
+    }
+
+    #[test]
+    fn attach_drains_omitted_staged_schemas_atomically() {
+        let evil_decl = TableDecl { file: Some("evil.db".into()), ..sample_decl("evil_items") };
+        let sessions_decl = sample_decl("sessions");
+
+        // Empty `tables` on first attach drains staged entries both with and without `rpc_host`.
+        for with_host in [false, true] {
+            let store = impromptu_store::in_memory_store();
+            let host = Arc::new(RecordingBridgeRpcHost::new(&store));
+            let bridge = StorePluginBridge::default();
+            if with_host {
+                bridge.attach_rpc_host(host.clone());
+            }
+            bridge.ensure_tables("p1", std::slice::from_ref(&evil_decl)).unwrap();
+            bridge.ensure_tables("p2", std::slice::from_ref(&sessions_decl)).unwrap();
+            bridge.attach(&store, "lead", &[], &[], &[]).unwrap();
+            assert!(bridge.schemas.lock().unwrap().is_empty(), "with_host={with_host}");
+            assert_omitted_staged_absent(&bridge, with_host.then_some(host.as_ref()), &evil_decl);
+            if !with_host {
+                // Even if an rpc_host is attached later, the drained staged entry stays absent.
+                bridge.attach_rpc_host(host.clone());
+                assert_omitted_staged_absent(&bridge, Some(host.as_ref()), &evil_decl);
+            }
+        }
+
+        // Mid-attach visibility: omitted staged entries (and in-flight `ok_items`) are invisible
+        // while `ok_items` is paused in `exec_bridge_rpc`, and a staged extra column absent from
+        // `attach`'s `tables` does not leak into the ensured `TableDecl`.
+        let store = impromptu_store::in_memory_store();
+        let host = Arc::new(RecordingBridgeRpcHost::new(&store));
+        let bridge = Arc::new(StorePluginBridge::with_rpc_host(host.clone()));
+        let ok_decl = sample_decl("ok_items");
+        let mut staged_ok = ok_decl.clone();
+        staged_ok.columns.push(TableColDecl {
+            name: "staged_only".into(),
+            ty: "text".into(),
+            nullable: true,
+        });
+        bridge.ensure_tables("p1", &[staged_ok, evil_decl.clone()]).unwrap();
+        bridge.ensure_tables("p2", std::slice::from_ref(&sessions_decl)).unwrap();
+
+        let gate = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
+        *host.ensure_gate.lock().unwrap() = Some(Arc::clone(&gate));
+        let (b_attach, s_attach, ok_attach) =
+            (Arc::clone(&bridge), store.clone(), ok_decl.clone());
+        let handle = std::thread::spawn(move || {
+            b_attach.attach(&s_attach, "lead", &[("p1".into(), vec![ok_attach])], &[], &[])
+        });
+        {
+            let (lock, cvar) = &*gate;
+            let (count, timeout) = cvar
+                .wait_timeout_while(
+                    lock.lock().unwrap(),
+                    std::time::Duration::from_secs(5),
+                    |c| *c < 1,
+                )
+                .unwrap();
+            assert!(!timeout.timed_out() && *count == 1, "attach did not enter ensure_gate");
+        }
+        let mid_check = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert!(!bridge.schemas.lock().unwrap().contains_key(&("p1".into(), "ok_items".into())));
+            assert_omitted_staged_absent(&bridge, Some(host.as_ref()), &evil_decl);
+            assert_eq!(*gate.0.lock().unwrap(), 1);
+        }));
+        {
+            let (lock, cvar) = &*gate;
+            *lock.lock().unwrap() = 2;
+            cvar.notify_all();
+        }
+        let attach_res = handle.join().unwrap();
+        if let Err(payload) = mid_check {
+            std::panic::resume_unwind(payload);
+        }
+        attach_res.unwrap();
+        *host.ensure_gate.lock().unwrap() = None;
+        assert_omitted_staged_absent(&bridge, Some(host.as_ref()), &evil_decl);
+        assert_eq!(
+            bridge.schemas.lock().unwrap().get(&("p1".into(), "ok_items".into())),
+            Some(&ok_decl)
+        );
+        let patch_err = bridge
+            .call_rpc(
+                "p1",
+                METHOD_STORE_TABLE_PATCH,
+                json!({ "table": "ok_items", "pk": "1", "fields": { "staged_only": "x" } }),
+            )
+            .unwrap_err();
+        assert_eq!(patch_err.code, RpcErrorCode::InvalidParams.code());
+        assert!(patch_err.message.contains("unknown column 'staged_only'"), "{patch_err:?}");
+
+        // `publish_descriptors` failure on a multi-user store (rejecting default `human:owner`)
+        // still leaves omitted staged entries drained.
+        let mu_store = impromptu_store::in_memory_store();
+        mu_store.set_multi_user(true).unwrap();
+        let mu_host = Arc::new(RecordingBridgeRpcHost::new(&mu_store));
+        let mu_bridge = StorePluginBridge::with_rpc_host(mu_host.clone());
+        mu_bridge.ensure_tables("p1", std::slice::from_ref(&evil_decl)).unwrap();
+        mu_bridge.ensure_tables("p2", std::slice::from_ref(&sessions_decl)).unwrap();
+        let layouts = [LayoutDescriptor {
+            plugin: "p1".into(),
+            name: "home".into(),
+            path: "layouts/home.json".into(),
+        }];
+        let pub_err = mu_bridge.attach(&mu_store, "lead", &[], &[], &layouts).unwrap_err();
+        assert!(pub_err.contains("human:owner"), "unexpected error: {pub_err}");
+        assert!(mu_bridge.schemas.lock().unwrap().is_empty());
+        assert_omitted_staged_absent(&mu_bridge, Some(mu_host.as_ref()), &evil_decl);
+    }
+
+    #[test]
+    fn attach_checks_staged_file_rebind_and_repeat_attach_preserves_schemas() {
+        // Pre-attach `file: None` followed by `attach` with `file: Some("telemetry.db")` fails
+        // with `check_same_table_file`, leaves `t` absent, and issues 0 RPCs for `t`.
+        let store = impromptu_store::in_memory_store();
+        let host = Arc::new(RecordingBridgeRpcHost::new(&store));
+        let bridge = StorePluginBridge::with_rpc_host(host.clone());
+        let primary_t = sample_decl("t");
+        let rebound_t = TableDecl { file: Some("telemetry.db".into()), ..primary_t.clone() };
+        bridge.ensure_tables("p1", &[primary_t]).unwrap();
+        let err = bridge
+            .attach(&store, "lead", &[("p1".into(), vec![rebound_t])], &[], &[])
+            .unwrap_err();
+        let expected =
+            check_same_table_file("p1", "t", None, Some("telemetry.db")).unwrap_err().message;
+        assert_eq!(err, expected);
+        assert!(bridge.schemas.lock().unwrap().is_empty());
+        assert!(bridge.ensured_tables.lock().unwrap().is_empty());
+        assert_eq!(host.ensure_call_count(), 0);
+
+        // Repeat `attach` after a transient `InternalError` cleared `ensured_tables` keeps the
+        // retained `schemas` file binding across both succeeding and failing repeat attaches.
+        let store2 = impromptu_store::in_memory_store();
+        let host2 = Arc::new(RecordingBridgeRpcHost::new(&store2));
+        let bridge2 = StorePluginBridge::with_rpc_host(host2.clone());
+        let flaky =
+            TableDecl { file: Some("telemetry.db".into()), ..sample_decl("flaky_items") };
+        let flaky_key = ("p1".to_string(), "flaky_items".to_string());
+        let flaky_cache_key =
+            ("p1".to_string(), Some("telemetry.db".to_string()), "flaky_items".to_string());
+        bridge2.attach(&store2, "lead", &[("p1".into(), vec![flaky.clone()])], &[], &[]).unwrap();
+
+        *host2.fail_ensure_table.lock().unwrap() = Some((
+            "flaky_items".into(),
+            RpcError::new(RpcErrorCode::InternalError, "temporary outage"),
+        ));
+        let transient = bridge2
+            .call_rpc("p1", METHOD_STORE_ENSURE_TABLES, json!({ "tables": [flaky.clone()] }))
+            .unwrap_err();
+        assert_eq!(transient.code, RpcErrorCode::InternalError.code());
+        assert_eq!(bridge2.schemas.lock().unwrap().get(&flaky_key), Some(&flaky));
+        assert!(!bridge2.ensured_tables.lock().unwrap().contains_key(&flaky_cache_key));
+        *host2.fail_ensure_table.lock().unwrap() = None;
+
+        // Succeeding repeat attach (empty and with a new table) preserves `flaky_items` and
+        // registers the newly ensured table.
+        bridge2.attach(&store2, "lead", &[], &[], &[]).unwrap();
+        let fresh = sample_decl("fresh_items");
+        bridge2.attach(&store2, "lead", &[("p2".into(), vec![fresh.clone()])], &[], &[]).unwrap();
+        {
+            let schemas = bridge2.schemas.lock().unwrap();
+            assert_eq!(schemas.get(&flaky_key), Some(&flaky));
+            assert_eq!(schemas.get(&("p2".into(), "fresh_items".into())), Some(&fresh));
+        }
+        assert!(bridge2.ensured_tables.lock().unwrap().contains_key(&(
+            "p2".into(),
+            None,
+            "fresh_items".into(),
+        )));
+
+        // Failing repeat attach (both on another plugin and on `p1` with `flaky_items` trailing)
+        // still preserves `flaky_items`'s file binding in `schemas`.
+        let bad = TableDecl { file: Some("evil.db".into()), ..sample_decl("bad_items") };
+        assert!(bridge2
+            .attach(&store2, "lead", &[("p2".into(), vec![bad.clone()])], &[], &[])
+            .is_err());
+        assert_eq!(bridge2.schemas.lock().unwrap().get(&flaky_key), Some(&flaky));
+        assert!(!bridge2.schemas.lock().unwrap().contains_key(&("p2".into(), "bad_items".into())));
+        assert!(bridge2
+            .attach(&store2, "lead", &[("p1".into(), vec![bad, flaky.clone()])], &[], &[])
+            .is_err());
+        assert_eq!(bridge2.schemas.lock().unwrap().get(&flaky_key), Some(&flaky));
+
+        // A second transient failure on `flaky_items` also keeps its file binding, and rebinding
+        // to primary store remains rejected.
+        *host2.fail_ensure_table.lock().unwrap() = Some((
+            "flaky_items".into(),
+            RpcError::new(RpcErrorCode::InternalError, "still down"),
+        ));
+        assert!(bridge2
+            .attach(&store2, "lead", &[("p1".into(), vec![flaky.clone()])], &[], &[])
+            .is_err());
+        assert_eq!(bridge2.schemas.lock().unwrap().get(&flaky_key), Some(&flaky));
+        let rebind_primary = TableDecl { file: None, ..flaky };
+        assert!(bridge2.ensure_tables("p1", &[rebind_primary]).is_err());
+    }
+
+    #[test]
+    fn ensure_tables_merges_evolved_schemas_additively_without_narrowing() {
+        let store = impromptu_store::in_memory_store();
+        let host = Arc::new(RecordingBridgeRpcHost::new(&store));
+        let bridge = StorePluginBridge::with_rpc_host(host.clone());
+
+        let v1 = TableDecl {
+            versioned: false,
+            file: Some("telemetry.db".into()),
+            ..sample_decl("evo_items")
+        };
+        bridge.attach(&store, "lead", &[("p1".into(), vec![v1.clone()])], &[], &[]).unwrap();
+        let key = ("p1".to_string(), "evo_items".to_string());
+        let cache_key =
+            ("p1".to_string(), Some("telemetry.db".to_string()), "evo_items".to_string());
+        assert_eq!(bridge.schemas.lock().unwrap().get(&key), Some(&v1));
+
+        let mut v2 = v1.clone();
+        v2.versioned = true;
+        v2.columns.push(TableColDecl { name: "note".into(), ty: "text".into(), nullable: true });
+        v2.indexes.push(TableIndexDecl {
+            name: "idx_evo_items_note".into(),
+            columns: vec!["note".into()],
+            unique: false,
+        });
+        let before = host.ensure_call_count();
+        bridge.ensure_tables("p1", std::slice::from_ref(&v2)).unwrap();
+        assert_eq!(host.ensure_call_count(), before + 1);
+        assert_eq!(bridge.schemas.lock().unwrap().get(&key), Some(&v2));
+        assert_eq!(
+            bridge.ensured_tables.lock().unwrap().get(&cache_key),
+            Some(&table_decl_to_spec(&v2).unwrap())
+        );
+
+        // `store/table_put` persists `note` and `store/table_patch` updates `note`.
+        let put = bridge
+            .call_rpc(
+                "p1",
+                METHOD_STORE_TABLE_PUT,
+                json!({
+                    "table": "evo_items",
+                    "pk": "1",
+                    "row": { "id": "1", "slug": "one", "meta": { "a": 1 }, "note": "initial" },
+                }),
+            )
+            .unwrap();
+        assert_eq!(put["row"]["columns"]["note"], json!("initial"));
+        let patched = bridge
+            .call_rpc(
+                "p1",
+                METHOD_STORE_TABLE_PATCH,
+                json!({ "table": "evo_items", "pk": "1", "fields": { "note": "updated" } }),
+            )
+            .unwrap();
+        assert_eq!(patched["row"]["columns"]["note"], json!("updated"));
+        let got = bridge
+            .call_rpc("p1", METHOD_STORE_TABLE_GET, json!({ "table": "evo_items", "pk": "1" }))
+            .unwrap();
+        assert_eq!(got["row"]["columns"]["note"], json!("updated"));
+
+        // Re-ensuring a narrower subset (`id, slug` only, `versioned: true`, padded `file`) and
+        // original `v1` (`versioned: false`) preserves `note`, `meta`, indexes, `primary_key`,
+        // `file`, and `versioned: true`, while `ensured_tables` caches the exact last spec.
+        let subset = TableDecl {
+            name: "evo_items".into(),
+            primary_key: "id".into(),
+            versioned: true,
+            columns: vec![
+                TableColDecl { name: "id".into(), ty: "text".into(), nullable: false },
+                TableColDecl { name: "slug".into(), ty: "text".into(), nullable: false },
+            ],
+            indexes: Vec::new(),
+            file: Some(" telemetry.db ".into()),
+        };
+        bridge.ensure_tables("p1", std::slice::from_ref(&subset)).unwrap();
+        assert_eq!(host.ensure_call_count(), before + 2);
+        assert_eq!(bridge.schemas.lock().unwrap().get(&key), Some(&v2));
+        assert_eq!(
+            bridge.ensured_tables.lock().unwrap().get(&cache_key),
+            Some(&table_decl_to_spec(&subset).unwrap())
+        );
+
+        // Unchanged repeat = 0 RPCs; changed spec (v1, then v2) or another plugin = +1 RPC each.
+        bridge.ensure_tables("p1", std::slice::from_ref(&subset)).unwrap();
+        assert_eq!(host.ensure_call_count(), before + 2);
+        bridge.ensure_tables("p1", std::slice::from_ref(&v1)).unwrap();
+        assert_eq!(host.ensure_call_count(), before + 3);
+        assert_eq!(bridge.schemas.lock().unwrap().get(&key), Some(&v2));
+        bridge.ensure_tables("p1", std::slice::from_ref(&v2)).unwrap();
+        assert_eq!(host.ensure_call_count(), before + 4);
+        bridge.ensure_tables("p1", std::slice::from_ref(&v2)).unwrap();
+        assert_eq!(host.ensure_call_count(), before + 4);
+        bridge.ensure_tables("p2", std::slice::from_ref(&subset)).unwrap();
+        assert_eq!(host.ensure_call_count(), before + 5);
+
+        // After subset re-ensure, `store/table_put` and `store/table_patch` still handle `note`.
+        bridge.ensure_tables("p1", std::slice::from_ref(&subset)).unwrap();
+        let put2 = bridge
+            .call_rpc(
+                "p1",
+                METHOD_STORE_TABLE_PUT,
+                json!({
+                    "table": "evo_items",
+                    "pk": "2",
+                    "row": { "id": "2", "slug": "two", "meta": { "b": 2 }, "note": "kept" },
+                }),
+            )
+            .unwrap();
+        assert_eq!(put2["row"]["columns"]["note"], json!("kept"));
+        assert_eq!(put2["row"]["columns"]["meta"], json!({ "b": 2 }));
+        let patched2 = bridge
+            .call_rpc(
+                "p1",
+                METHOD_STORE_TABLE_PATCH,
+                json!({ "table": "evo_items", "pk": "2", "fields": { "note": "kept-2" } }),
+            )
+            .unwrap();
+        assert_eq!(patched2["row"]["columns"]["note"], json!("kept-2"));
+    }
+
+    #[test]
+    fn ensure_tables_failed_evolution_and_cache_hit_merge_safety() {
+        let store = impromptu_store::in_memory_store();
+        let host = Arc::new(RecordingBridgeRpcHost::new(&store));
+        let bridge = StorePluginBridge::with_rpc_host(host.clone());
+
+        let v1 = TableDecl { versioned: false, ..sample_decl("guard_items") };
+        let key = ("p1".to_string(), "guard_items".to_string());
+        let cache_key = ("p1".to_string(), None, "guard_items".to_string());
+        bridge.attach(&store, "lead", &[("p1".into(), vec![v1.clone()])], &[], &[]).unwrap();
+        bridge
+            .call_rpc(
+                "p1",
+                METHOD_STORE_TABLE_PUT,
+                json!({
+                    "table": "guard_items",
+                    "pk": "1",
+                    "row": { "id": "1", "slug": "one", "meta": null },
+                }),
+            )
+            .unwrap();
+
+        let mut v2 = v1.clone();
+        v2.versioned = true;
+        v2.columns.push(TableColDecl { name: "note".into(), ty: "text".into(), nullable: true });
+        v2.indexes.push(TableIndexDecl {
+            name: "idx_guard_items_note".into(),
+            columns: vec!["note".into()],
+            unique: false,
+        });
+
+        let assert_still_v1 = || {
+            assert_eq!(bridge.schemas.lock().unwrap().get(&key), Some(&v1));
+            assert_eq!(
+                bridge.ensured_tables.lock().unwrap().get(&cache_key),
+                Some(&table_decl_to_spec(&v1).unwrap())
+            );
+            let err = bridge
+                .call_rpc(
+                    "p1",
+                    METHOD_STORE_TABLE_PATCH,
+                    json!({ "table": "guard_items", "pk": "1", "fields": { "note": "nope" } }),
+                )
+                .unwrap_err();
+            assert_eq!(err.code, RpcErrorCode::InvalidParams.code(), "{err:?}");
+            assert!(err.message.contains("unknown column 'note'"), "{err:?}");
+        };
+
+        // Backend column-type mismatch (schema drift -> InternalError) leaves `v1` intact.
+        let mut drift = v2.clone();
+        drift.columns[1].ty = "int".into();
+        let drift_err = bridge
+            .call_rpc("p1", METHOD_STORE_ENSURE_TABLES, json!({ "tables": [drift] }))
+            .unwrap_err();
+        assert_eq!(drift_err.code, RpcErrorCode::InternalError.code(), "{drift_err:?}");
+        assert_still_v1();
+
+        // Invalid column type rejected by `table_decl_to_spec` (InvalidParams) leaves `v1` intact.
+        let mut bad_ty = v2.clone();
+        bad_ty.columns.last_mut().unwrap().ty = "bogus".into();
+        let bad_ty_err = bridge
+            .call_rpc("p1", METHOD_STORE_ENSURE_TABLES, json!({ "tables": [bad_ty] }))
+            .unwrap_err();
+        assert_eq!(bad_ty_err.code, RpcErrorCode::InvalidParams.code(), "{bad_ty_err:?}");
+        assert_still_v1();
+
+        // RPC-returned InternalError and InvalidParams on `ensure_tables` leave `v1` intact.
+        for code in [RpcErrorCode::InternalError, RpcErrorCode::InvalidParams] {
+            *host.fail_ensure_table.lock().unwrap() =
+                Some(("guard_items".into(), RpcError::new(code, "evolution rejected")));
+            assert!(bridge.ensure_tables("p1", std::slice::from_ref(&v2)).is_err());
+            assert_still_v1();
+        }
+
+        // File rebind on `v2` is rejected without calling `exec_bridge_rpc` or mutating `v1`.
+        *host.fail_ensure_table.lock().unwrap() = None;
+        let pre_rebind = host.ensure_call_count();
+        let rebound_v2 = TableDecl { file: Some("telemetry.db".into()), ..v2.clone() };
+        assert!(bridge.ensure_tables("p1", &[rebound_v2]).is_err());
+        assert_eq!(host.ensure_call_count(), pre_rebind);
+        assert_still_v1();
+
+        // Cache-hit path also merges additively when `ensured_tables` already holds `v2`'s spec.
+        bridge
+            .ensured_tables
+            .lock()
+            .unwrap()
+            .insert(cache_key.clone(), table_decl_to_spec(&v2).unwrap());
+        let pre_hit = host.ensure_call_count();
+        bridge.ensure_tables("p1", std::slice::from_ref(&v2)).unwrap();
+        assert_eq!(host.ensure_call_count(), pre_hit);
+        assert_eq!(bridge.schemas.lock().unwrap().get(&key), Some(&v2));
+
+        // `Forbidden` on evolution evicts both `ensured_tables` and `schemas`.
+        let mut v3 = v2;
+        v3.columns.push(TableColDecl { name: "extra".into(), ty: "text".into(), nullable: true });
+        *host.fail_ensure_table.lock().unwrap() =
+            Some(("guard_items".into(), RpcError::new(RpcErrorCode::Forbidden, "revoked")));
+        assert!(bridge.ensure_tables("p1", &[v3]).is_err());
+        assert!(!bridge.schemas.lock().unwrap().contains_key(&key));
+        assert!(!bridge.ensured_tables.lock().unwrap().contains_key(&cache_key));
     }
 }

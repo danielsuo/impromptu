@@ -553,12 +553,14 @@ fn core_and_all_20_builtin_plugin_schema_defaults_match_rust_defaults() {
 
     // ── 4b. `plugins.flywheel` ──
     let fw_def = FlywheelConfig::default();
+    check_default(&mut errs, &catalog, "plugins.flywheel.enabled", json!(false));
     check_struct_defaults(
         &mut errs,
         &catalog,
         "plugins.flywheel",
         &fw_def,
         &[
+            "enabled",
             "workspace",
             "verify",
             "landing",

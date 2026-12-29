@@ -461,6 +461,9 @@ pub(crate) fn format_source_display_label(source_name: &str) -> String {
     if source_name.eq_ignore_ascii_case("shift_left") {
         return "Shift-left".to_string();
     }
+    if source_name.eq_ignore_ascii_case(crate::config::SOURCE_KIND_FEATURE_MAP) {
+        return "Feature Map".to_string();
+    }
     title_case_token(source_name)
 }
 
@@ -887,6 +890,11 @@ fn build_context(inp: ContextInput<'_>) -> TriageContext {
         SourceItemKind::Issue => "Issue".to_string(),
         SourceItemKind::PullRequest => "Pull request".to_string(),
         SourceItemKind::ChangeList => "Inbound change".to_string(),
+        SourceItemKind::Custom(raw)
+            if raw.eq_ignore_ascii_case(crate::feature_map::FEATURE_MAP_ITEM_KIND) =>
+        {
+            "Feature map gap".to_string()
+        }
         SourceItemKind::Custom(raw) if raw.eq_ignore_ascii_case("media") => "Media".to_string(),
         SourceItemKind::Custom(raw) => title_case_token(raw),
     };
@@ -896,11 +904,15 @@ fn build_context(inp: ContextInput<'_>) -> TriageContext {
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| format_source_display_label(inp.source_name));
+    let is_feature_map = kind_str.eq_ignore_ascii_case(crate::feature_map::FEATURE_MAP_ITEM_KIND);
     let why = if inp.trusted {
         match inp.item_kind {
             SourceItemKind::Feedback => "Submitted feedback awaiting approval before a worker task is queued.",
             SourceItemKind::PullRequest | SourceItemKind::ChangeList => {
                 "Inbound change awaiting approval before an agent picks up this revision."
+            }
+            _ if is_feature_map => {
+                "Tracked Feature Map gap or drifted path; auto-resolves once the entry is implemented and verified."
             }
             _ => "Intake item awaiting approval before a worker task is queued.",
         }
@@ -936,13 +948,24 @@ fn build_context(inp: ContextInput<'_>) -> TriageContext {
         .then(|| clip_chars(body_trimmed, MAX_CONTEXT_DETAIL_CHARS));
     let scope_label = format_scope_label(&file_scopes, None, None);
 
+    let recommendation = if is_feature_map {
+        non_empty_str(inp.metadata, "manifest_ref").map(|mref| {
+            format!(
+                "Close the gap or update the verified entry and test pointers at `{mref}`, then re-run the feature_map sweep."
+            )
+        })
+    } else {
+        None
+    };
+
     TriageContext {
         kind_label: Some(kind_label),
         source_label: Some(source_label),
-        automated: false,
+        automated: is_feature_map,
         headline: Some(clip_chars(inp.title, MAX_CONTEXT_SUMMARY_CHARS)),
         summary,
         why_it_matters: Some(why.to_string()),
+        recommendation,
         scope_label,
         detail,
         file_scopes,

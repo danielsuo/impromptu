@@ -28,12 +28,18 @@ const LAZY_ANNOTATOR_CSS: &str = "ui/components/canvas_annotator.css";
 const LAZY_ANNOTATOR_JS: &str = "ui/components/canvas_annotator.js";
 const LAZY_DIFF_VIEW_CSS: &str = "ui/components/diff_view.css";
 const LAZY_DIFF_VIEW_JS: &str = "ui/components/diff_view.js";
+const LAZY_NATIVE_INTAKE_JS: &str = "ui/components/native_intake.js";
+const LAZY_SHARE_INTAKE_JS: &str = "ui/components/share_intake.js";
+const LAZY_VOICE_RECORDER_JS: &str = "ui/components/voice_recorder.js";
 const LAZY_WEBMCP_SERVER_JS: &str = "ui/shell/webmcp_server.js";
 const LAZY_SW_JS: &str = "ui/core/sw.js";
 pub const LAZY_UI_CSS: &[&str] = &[LAZY_ANNOTATOR_CSS, LAZY_DIFF_VIEW_CSS];
 pub const LAZY_UI_JS: &[&str] = &[
     LAZY_ANNOTATOR_JS,
     LAZY_DIFF_VIEW_JS,
+    LAZY_NATIVE_INTAKE_JS,
+    LAZY_SHARE_INTAKE_JS,
+    LAZY_VOICE_RECORDER_JS,
     LAZY_WEBMCP_SERVER_JS,
     LAZY_SW_JS,
 ];

@@ -1,13 +1,12 @@
 //! Composable `CommitNormalizer` and `CommitValidator` adapters for `packages/swarm`
 //! (reactions, monotonic read markers, waiting/attention provenance and multi-user inbox
-//! retargeting, message-view tags, plus bundle registration with `lease` and `brief_policy`),
+//! retargeting, message-view tags, plus bundle registration with `brief_policy`),
 //! along with bounded `StateFn` table point-lookup and `store_members` provenance helpers.
 //!
 //! Adds zero extra `store.commit.before` hooks and performs zero DDL.
 
 use crate::brief_policy::brief_overlay_commit_validator;
 use crate::conversation;
-use crate::lease::{lease_commit_normalizer, lease_commit_validator};
 use crate::reactions::{self, ReactionAuth};
 use crate::read_markers;
 use crate::waiting::{
@@ -1436,21 +1435,19 @@ pub fn message_view_commit_validator() -> Arc<dyn CommitValidator> {
         .clone()
 }
 
-/// Returns all composable `packages/swarm` [`CommitNormalizer`] adapters (lease, reactions,
+/// Returns all composable `packages/swarm` [`CommitNormalizer`] adapters (reactions and
 /// monotonic read markers).
 pub fn swarm_commit_normalizers() -> Vec<Arc<dyn CommitNormalizer>> {
     vec![
-        lease_commit_normalizer(),
         reaction_commit_normalizer(),
         read_marker_commit_normalizer(),
     ]
 }
 
-/// Returns all composable `packages/swarm` [`CommitValidator`] adapters (lease, reactions,
+/// Returns all composable `packages/swarm` [`CommitValidator`] adapters (reactions,
 /// monotonic read markers, waiting/attention, message-view, and `swarm.brief.*` overlay bounds).
 pub fn swarm_commit_validators() -> Vec<Arc<dyn CommitValidator>> {
     vec![
-        lease_commit_validator(),
         reaction_commit_validator(),
         read_marker_commit_validator(),
         waiting_commit_validator(),

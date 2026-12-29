@@ -1433,14 +1433,28 @@ export async function swarmDirectFetch(
       const items: Record<string, unknown>[] = [];
       for (const n of [...tRes.nodes, ...mRes.nodes]) {
         const waits = extractWaitingOnFromNode(n);
-        if (waits.length > 0) items.push({ ...mapRawNodeToWire(n), waiting_on: waits });
+        if (!waits.length) continue;
+        const isTask = n.tags.includes('task');
+        const tid = dsStrOf(n.body['thread_id']).trim();
+        const links = isTask
+          ? [...new Set([tid, dsStrOf(n.body['origin_message_id']).trim(), dsStrOf(n.body['message_id']).trim()].filter(Boolean))]
+          : [];
+        items.push({
+          ...mapRawNodeToWire(n),
+          node_id: n.id,
+          kind: isTask ? 'task' : 'message',
+          channel: nodeChannelOf(n),
+          ...(tid ? { thread_id: tid } : {}),
+          ...(links.length ? { linked_message_ids: links } : {}),
+          waiting_on: waits,
+        });
       }
       return jsonResp(200, { ok: true, store_id: ds.storeId, items });
     }
     if (path === '/api/brief') {
       const rawSrc = parsedUrl.searchParams.get('sources');
       const { resolveBriefSources, wantsBriefBindings } = await import('./brief_sources.js');
-      const sources = resolveBriefSources(rawSrc ? rawSrc.split(',') : null, ds.briefSources);
+      const sources = resolveBriefSources(rawSrc !== null ? (rawSrc.trim() ? rawSrc.split(',') : []) : null, ds.briefSources);
       const srcList = [...sources].sort();
       const wantBindings = wantsBriefBindings(sources);
       const [tRes, bRes, iRes, ovRes] = await Promise.all([
@@ -1733,32 +1747,7 @@ export async function swarmDirectFetch(
   if (method === 'POST') {
     const pathSegs = path.replace(/\/+$/, '').split('/').filter(Boolean);
     if (pathSegs.length === 4 && pathSegs[0] === 'api' && pathSegs[1] === 'inbox' && pathSegs[3] === 'respond') {
-      const dcMod = await import('@imp/components/decision_card.js');
-      const inboxId = dcMod.parseCanonicalDecisionRespondPath(path);
-      if (!inboxId) return jsonResp(400, { ok: false, code: 'E_VALIDATION', error: 'Invalid decision inbox path' });
-      const rd = await v1ReadNode(client, ds, inboxId, sig, fx, null);
-      if (!rd.resp.ok) return jsonResp(rd.resp.status, rd.data);
-      let built = dcMod.buildCanonicalDecisionRespondCommit(rd.node, body, principal, meta.tsMs);
-      if (!built.ok && built.code === 'E_POLICY_NODE_REQUIRED') {
-        const prd = await v1ReadNode(client, ds, dcMod.PROTECTED_ROOT_APPROVALS_NODE_ID, sig, fx, null);
-        if (!prd.resp.ok) return jsonResp(prd.resp.status, prd.data);
-        built = dcMod.buildCanonicalDecisionRespondCommit(rd.node, body, principal, meta.tsMs, { policyNode: prd.node });
-      }
-      if (!built.ok) return jsonResp(built.status, { ok: false, code: built.code, error: built.error });
-      if (!built.changed) return jsonResp(200, built.responseBody);
-      const { resp, data } = await v1Post(client, ds, 'commit', {
-        preconditions: built.preconditions,
-        ops: built.ops,
-        client_op_id: clientOpId,
-      }, sig, fx);
-      if (!resp.ok) return jsonResp(resp.status, data);
-      const headSeq = dsNumOf(data['head_seq'], 0);
-      return jsonResp(200, {
-        ...built.responseBody,
-        seq: headSeq,
-        head_seq: headSeq,
-        deduped: data['deduped'] === true,
-      });
+      return (await import('./brief_sources.js')).commitInboxDecisionRespond(mkVerbIo(), path, body);
     }
   }
 

@@ -1284,7 +1284,7 @@
       font-size: var(--imp-fs-2xs);
     }
 
-    .imp-wb-topbar:is([data-has-filters='true'], :has(.imp-wb-breadcrumb-badge-btn:not([hidden]) ~ .imp-wb-breadcrumb-badge-btn:not([hidden]) ~ .imp-wb-breadcrumb-badge-btn:not([hidden]))) {
+    .imp-wb-topbar:is([data-has-filters='true'], [data-has-tabs='true'], :has(.imp-wb-breadcrumb-badge-btn:not([hidden]) ~ .imp-wb-breadcrumb-badge-btn:not([hidden]) ~ .imp-wb-breadcrumb-badge-btn:not([hidden]))) {
       gap: 0;
 
       .imp-wb-back-btn {

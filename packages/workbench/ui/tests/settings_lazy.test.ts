@@ -2096,4 +2096,138 @@ describe('Workbench Settings lazy mounting & containment (task-329)', () => {
     assert.match(cssSrc, /grid-template-columns:\s*subgrid;/);
     assert.match(cssSrc, /\.imp-wb-setting-map-val:last-child\s*\{[^}]*grid-column:\s*2\s*\/\s*-1;/s);
   });
+
+  it('13. task-7492: mounts lazy cat:navigation section, toggles ui.nav_rail, saves diverged bar & resets to default', async () => {
+    const pagesMod = await import('../pages.ts');
+    const mkPg = (id: string, title: string, nav: 'primary' | 'actions' | 'none', navOrder: number) =>
+      pagesMod.normalizeWorkbenchPageInput({
+        id, plugin: id === 'settings' ? 'workbench' : 'ext', title, icon: 'circle',
+        nav, navOrder, defaultPriority: id === 'settings' ? 1000 : navOrder, mode: 'module', layout: 'pane', widget: `ext.${id}`,
+      })!;
+    const pages = signal([
+      mkPg('alpha', 'Alpha', 'primary', 20),
+      mkPg('beta', 'Beta', 'primary', 21),
+      mkPg('gamma', 'Gamma', 'none', 30),
+      pagesMod.SETTINGS_PAGE_DESCRIPTOR,
+    ]);
+    const layout = signal<ReturnType<typeof pagesMod.normalizeWorkbenchNavLayout>>(null);
+    let customizeCalls = 0;
+    let resetCalls = 0;
+    const patches: Array<readonly { op: string; path: string; value?: unknown }[]> = [];
+    const mkSnap = (navRail: Record<string, unknown> | null): SettingsSnapshot => ({
+      file: { path: 'policy:store.settings', exists: false, writable: true, baseHash: 'v0', overrideCount: navRail ? 1 : 0 },
+      pendingRestartKeys: [],
+      allowRestart: true,
+      sections: [],
+      unmodeledSections: [],
+      values: navRail ? { ui: { nav_rail: navRail } } : {},
+      meta: { 'ui.nav_rail': navRail ? { source: 'user', modified: true } : { source: 'default', modified: false } },
+    });
+    const snap = signal<SettingsSnapshot | null>(mkSnap(null));
+    const query = signal('');
+    const modifiedOnly = signal(false);
+    const section = signal('');
+    const doc = new FakeDoc({ width: 1200, withIo: true, withRaf: true });
+    const root = doc.createElement('div');
+    doc.body.append(root);
+    const ac = new AbortController();
+
+    settings.mountWorkbenchSettings(root as unknown as HTMLElement, {
+      api: {
+        getSettings: async () => snap.peek()!,
+        getRawSettings: async () => ({ file: snap.peek()!.file, toml: '' }),
+        patchSettings: async (_base, ops) => {
+          patches.push(ops);
+          const op = ops[0]!;
+          const nextVal = op.op === 'set' ? (op.value as Record<string, unknown>) : null;
+          return { ok: true, changedPaths: ['ui.nav_rail'], wrote: true, snapshot: mkSnap(nextVal) };
+        },
+        requestRestart: async () => false,
+      },
+      versions: false,
+      pluginSetup: false,
+      navigation: {
+        pages,
+        nav: {
+          layout,
+          reset: () => { resetCalls += 1; layout.value = null; return true; },
+          openCustomize: async () => { customizeCalls += 1; return true; },
+        },
+      },
+      snapshot: snap,
+      query,
+      modifiedOnly,
+      section,
+      setQuery: (v) => { query.value = v; },
+      setModifiedOnly: (v) => { modifiedOnly.value = v; },
+      setSection: (v) => { section.value = v; },
+      onSnapshotCommitted: (next, changed) => {
+        if (changed.includes('ui.nav_rail')) {
+          const ui = next.values?.['ui'] as Record<string, unknown> | undefined;
+          const nr = ui?.['nav_rail'] as Record<string, unknown> | undefined;
+          layout.value = nr ? pagesMod.normalizeWorkbenchNavLayout({ pinned: nr['order'], unpinned: nr['unpinned'] }) : null;
+        }
+      },
+      signal: ac.signal,
+    });
+    await flush();
+
+    // Collapsed by default with 0 mounted rows.
+    const btn = discBtn(root, 'cat:navigation')!;
+    assert.equal(btn.getAttribute('aria-expanded'), 'false');
+    assert.equal(findAll(root, (el) => el.dataset['part'] === 'navigation-view-row').length, 0);
+
+    // Filter matching.
+    assert.equal(settings.matchesNavigationFilter('', true, '', false), false);
+    assert.equal(settings.matchesNavigationFilter('', true, '', true), true);
+    assert.equal(settings.matchesNavigationFilter('', false, 'navigation', false), true);
+    assert.equal(settings.matchesNavigationFilter('', false, 'models', false), false);
+    assert.equal(settings.matchesNavigationFilter('pinned', false, '', false), true);
+
+    // Expand and verify rows + Default badges + switches.
+    btn.click();
+    await flush();
+    const rows = findAll(root, (el) => el.dataset['part'] === 'navigation-view-row');
+    assert.deepEqual(rows.map((r) => r.dataset['pageId']), ['alpha', 'beta', 'settings', 'gamma']);
+    const gammaSw = findAll(root, (el) => el.dataset['part'] === 'navigation-view-toggle' && el.dataset['pageId'] === 'gamma')[0]!;
+    assert.equal(gammaSw.checked, false);
+
+    // Toggle gamma ON -> commits ui.nav_rail patch.
+    gammaSw.checked = true;
+    gammaSw.dispatchEvent(new Event('imp-change'));
+    await flush();
+    assert.deepEqual(patches[0], [{ op: 'set', path: 'ui.nav_rail', value: { order: ['alpha', 'beta', 'gamma', 'settings'] } }]);
+    assert.deepEqual(layout.peek()?.pinned, ['alpha', 'beta', 'gamma', 'settings']);
+
+    // Diverged local layout reveals Save current bar; clicking persists it.
+    const saveBtn = findAll(root, (el) => el.dataset['action'] === 'save-nav-config')[0]!;
+    assert.equal(saveBtn.hidden, true);
+    layout.value = pagesMod.normalizeWorkbenchNavLayout({ pinned: ['gamma', 'alpha', 'beta', 'settings'], unpinned: [] });
+    await flush();
+    assert.equal(saveBtn.hidden, false);
+    saveBtn.dispatchEvent(new Event('imp-action'));
+    await flush();
+    assert.deepEqual(patches[1], [{ op: 'set', path: 'ui.nav_rail', value: { order: ['gamma', 'alpha', 'beta', 'settings'] } }]);
+    assert.equal(saveBtn.hidden, true);
+
+    // Customize order delegates to nav.openCustomize.
+    findAll(root, (el) => el.dataset['action'] === 'open-nav-customize')[0]!.dispatchEvent(new Event('imp-action'));
+    assert.equal(customizeCalls, 1);
+
+    // Reset to default unsets saved ui.nav_rail; local-only reset calls nav.reset().
+    const resetBtn = findAll(root, (el) => el.dataset['action'] === 'reset-nav-config')[0]!;
+    resetBtn.dispatchEvent(new Event('imp-action'));
+    await flush();
+    assert.deepEqual(patches[2], [{ op: 'unset', path: 'ui.nav_rail' }]);
+    assert.equal(layout.peek(), null);
+
+    layout.value = pagesMod.normalizeWorkbenchNavLayout({ pinned: ['alpha'], unpinned: ['beta', 'settings'] });
+    await flush();
+    const alphaSw = findAll(root, (el) => el.dataset['part'] === 'navigation-view-toggle' && el.dataset['pageId'] === 'alpha')[0]!;
+    assert.equal(alphaSw.disabled, true, 'last pinned view cannot be toggled off');
+    resetBtn.dispatchEvent(new Event('imp-action'));
+    await flush();
+    assert.equal(resetCalls, 1);
+    ac.abort();
+  });
 });

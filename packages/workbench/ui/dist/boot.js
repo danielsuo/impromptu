@@ -2,4 +2,4 @@
 // @generated
 import {mountWorkbench as n} from './shell.js';
 const t=typeof document!=='undefined'?document.getElementById('imp-root'):null;
-if(t){const e=n(t);if(typeof window!=='undefined')window.__impWorkbench=e}
+if(t){const w=typeof window!=='undefined'?window:null;const q=w?.location?.search??'';const e=n(t);if(w)w.__impWorkbench=e,void import('./native_intake.js').then(m=>m.attachWorkbenchNativeIntake(e,q)).catch(()=>{})}

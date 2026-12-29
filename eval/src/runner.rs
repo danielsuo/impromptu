@@ -3,8 +3,8 @@
 
 use crate::{
     load_tasks_filtered, prepare_grid_run, quote_arg, read_records, write_grid_cell, Candidate,
-    EvalRecord, GridCell, GridRunConfig, PhaseLatencyBreakdown, QualityTelemetry, RunConfig, Task,
-    TaskQuery, TelemetrySummary, DEFAULT_TIMEOUT_SECS,
+    EvalRecord, GridCell, GridRunConfig, MeteringSource, PhaseLatencyBreakdown, QualityTelemetry,
+    RunConfig, Task, TaskQuery, TelemetrySummary, DEFAULT_TIMEOUT_SECS,
 };
 use chrono::Utc;
 use process_wrap::std::{ChildWrapper, CommandWrap};
@@ -14,7 +14,7 @@ use process_wrap::std::ProcessGroup;
 use process_wrap::std::{CreationFlags, JobObject};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -33,6 +33,103 @@ use tokio::task::{JoinHandle, JoinSet};
 const TIMEOUT_GRACE_SECS: u64 = 5;
 const TEARDOWN_TIMEOUT_SECS: u64 = 120;
 const AFTER_TRIAL_TIMEOUT_SECS: u64 = 240;
+const MAX_INLINE_PROMPT_ENV_BYTES: usize = 128 * 1024;
+const MAX_SCRATCH_COPY_DEPTH: usize = 8;
+
+/// Safe host environment variables inherited by candidate processes under `env_clear: true`.
+const CANDIDATE_HOST_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "TMPDIR",
+    "TZ",
+    "SHELL",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "RUSTUP_HOME",
+    "CARGO_HOME",
+];
+
+/// `EVAL_*` variables permitted to flow from runner/trial `env` into a candidate process.
+/// Any other `EVAL_*` key (including `EVAL_TASK_DIR`, `EVAL_ARTIFACT_DIR`, `EVAL_GRID_*`,
+/// storage roots, and grader-only paths) is stripped from the candidate environment.
+const CANDIDATE_EVAL_ENV_ALLOWLIST: &[&str] = &[
+    "EVAL_RUN_ID",
+    "EVAL_WORKDIR",
+    "EVAL_TASK_ID",
+    "EVAL_TASK_KIND",
+    "EVAL_CANDIDATE_ID",
+    "EVAL_TRIAL",
+    "EVAL_TIMEOUT_SECS",
+    "EVAL_SEED",
+    "EVAL_MODEL",
+    "EVAL_AGENT_CONFIG",
+    "EVAL_CONFIG_DIR",
+    "EVAL_IMPROMPTU_CONFIG",
+    "EVAL_STORE_SWARM_CONFIG",
+    "EVAL_RUNNER_DEFAULTS",
+    "EVAL_PROMPT",
+    "EVAL_PROMPT_FILE",
+    "EVAL_SCRATCH_DIR",
+    "EVAL_TELEMETRY_FILE",
+    "EVAL_ABLATION_ARM",
+    "EVAL_OVERLAY_ROOT",
+    "EVAL_SKILLS_MANIFEST",
+    "EVAL_AGENTS_MANIFEST",
+    "EVAL_SKILL_ROOTS",
+    "EVAL_AGENT_ROOTS",
+    "EVAL_OVERLAY_SHA256",
+];
+
+/// Top-level filenames inside the runner artifact directory that candidate scratch outputs may
+/// never overwrite when copied back after candidate exit.
+const RUNNER_RESERVED_ARTIFACTS: &[&str] = &[
+    "prompt.txt",
+    "task.json",
+    "candidate.json",
+    "rubric.json",
+    "score.json",
+    "telemetry.json",
+    "telemetry.jsonl",
+    "metrics.json",
+    "setup.stdout",
+    "setup.stderr",
+    "candidate.stdout",
+    "candidate.stderr",
+    "grade.stdout",
+    "grade.stderr",
+    "teardown.stdout",
+    "teardown.stderr",
+    "after_trial.log",
+    "xdg_state",
+];
+
+/// Returns `true` when `key` is a runner-only or oracle-bearing `EVAL_*` environment variable that
+/// must never be exposed to a candidate process (even via `Candidate.env`).
+pub fn is_runner_only_eval_env_key(key: &str) -> bool {
+    matches!(
+        key,
+        "EVAL_TASK_DIR"
+            | "EVAL_ARTIFACT_DIR"
+            | "EVAL_RUBRIC_FILE"
+            | "EVAL_SCORE_FILE"
+            | "EVAL_CANDIDATE_STDOUT"
+            | "EVAL_TRAJECTORY_FILE"
+            | "EVAL_PASSED"
+    ) || key.starts_with("EVAL_GRID_")
+        || (key.starts_with("EVAL_") && key.ends_with("_ROOT") && key != "EVAL_OVERLAY_ROOT")
+}
 
 #[derive(Debug, Clone)]
 pub struct ProcessOutput {
@@ -219,13 +316,12 @@ pub async fn run_command_async(
 async fn run_shell(
     script: &str,
     wrapper: Option<&str>,
-    cwd: &Path,
-    envs: &BTreeMap<String, String>,
+    env_opts: CommandEnv<'_>,
     timeout: u64,
     dir: &Path,
     stg: Option<&str>,
 ) -> Result<ProcessOutput, String> {
-    let mut owned = envs.clone();
+    let mut owned = env_opts.env.cloned().unwrap_or_default();
     let wrapped;
     let args: Vec<&str> = match wrapper {
         Some(w) if w.contains("{cmd}") => {
@@ -238,7 +334,7 @@ async fn run_shell(
         }
         None => vec!["-c", script],
     };
-    let env = CommandEnv { cwd: Some(cwd), env: Some(&owned), env_clear: false };
+    let env = CommandEnv { cwd: env_opts.cwd, env: Some(&owned), env_clear: env_opts.env_clear };
     let out =
         run_command_async(Path::new("sh"), &args, env, timeout, TIMEOUT_GRACE_SECS, None).await?;
     if let Some(s) = stg {
@@ -264,6 +360,75 @@ fn stage_err(label: &str, verb: &str, o: &ProcessOutput) -> Option<String> {
         .or_else(|| (o.exit_code != Some(0)).then(|| format!("{label} {verb} {:?}", o.exit_code)))
 }
 
+fn max_opt_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (x, y) => x.or(y),
+    }
+}
+
+fn max_opt_f64(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (x, y) => x.or(y),
+    }
+}
+
+fn has_metered_totals(t: &TelemetrySummary) -> bool {
+    t.tokens_in.is_some()
+        || t.tokens_cached.is_some()
+        || t.tokens_out.is_some()
+        || t.cost_usd.is_some()
+}
+
+fn has_any_metered_field(t: &TelemetrySummary) -> bool {
+    has_metered_totals(t) || t.turns.is_some()
+}
+
+/// Applies a monotonic non-lowering floor from `floor` onto `dst` (used when merging
+/// candidate-writable streams so a lower/zero `eval.telemetry` line cannot erase observed usage).
+fn apply_telemetry_floor(dst: &mut TelemetrySummary, floor: &TelemetrySummary) {
+    dst.tokens_in = max_opt_u64(dst.tokens_in, floor.tokens_in);
+    dst.tokens_cached = max_opt_u64(dst.tokens_cached, floor.tokens_cached);
+    if let (Some(ti), Some(tc)) = (dst.tokens_in, dst.tokens_cached) {
+        dst.tokens_cached = Some(tc.min(ti));
+    }
+    dst.tokens_out = max_opt_u64(dst.tokens_out, floor.tokens_out);
+    dst.cost_usd = max_opt_f64(dst.cost_usd, floor.cost_usd);
+    dst.turns = max_opt_u64(dst.turns, floor.turns);
+    if has_any_metered_field(dst) && dst.metering_source.is_none() {
+        dst.metering_source = Some(MeteringSource::SelfReported);
+    }
+}
+
+/// Overlays an authoritative runner-owned ledger onto candidate-reported telemetry.
+/// Candidate-written `eval.telemetry` can never lower, zero, or inflate runner-measured totals.
+fn merge_with_runner_ledger(mut cand: TelemetrySummary, runner: TelemetrySummary) -> TelemetrySummary {
+    if !has_any_metered_field(&runner) {
+        return cand;
+    }
+    let runner_has_totals = has_metered_totals(&runner);
+    if runner_has_totals {
+        cand.tokens_in = runner.tokens_in;
+        cand.tokens_cached = runner.tokens_cached;
+        cand.tokens_out = runner.tokens_out;
+        cand.cost_usd = runner.cost_usd;
+    }
+    cand.turns = runner.turns.or(cand.turns);
+    cand.phases = runner.phases.or(cand.phases);
+    cand.quality = runner.quality.or(cand.quality);
+    let p = runner
+        .trajectory_path
+        .or(runner.tape_path)
+        .or(cand.trajectory_path)
+        .or(cand.tape_path);
+    (cand.trajectory_path, cand.tape_path) = (p.clone(), p);
+    if runner_has_totals || !has_metered_totals(&cand) {
+        cand.metering_source = Some(MeteringSource::RuntimeLedger);
+    }
+    cand
+}
+
 pub(crate) fn scan_telemetry(
     stdout: &[u8],
     sidecar: Option<&Path>,
@@ -282,11 +447,27 @@ pub(crate) fn scan_telemetry(
         },
         None => String::new(),
     };
-    let (mut seen, mut sums, mut skip, mut err) =
-        (HashSet::new(), [TelemetrySummary::default(), TelemetrySummary::default()], None, sidecar_err);
-    for line in String::from_utf8_lossy(stdout).lines().chain(side.lines()).map(str::trim) {
-        if !line.starts_with('{') || !seen.insert(line.to_string()) {
+    let stdout_str = String::from_utf8_lossy(stdout);
+    // Deduplicate lines mirrored across stdout and sidecar without dropping two legitimately
+    // identical plain usage rows emitted inside the same stream.
+    let mut stdout_counts: HashMap<&str, usize> = HashMap::new();
+    let (mut sums, mut skip, mut err) =
+        ([TelemetrySummary::default(), TelemetrySummary::default()], None, sidecar_err);
+    let lines = stdout_str
+        .lines()
+        .map(|l| (l.trim(), false))
+        .chain(side.lines().map(|l| (l.trim(), true)));
+    for (line, from_sidecar) in lines {
+        if !line.starts_with('{') {
             continue;
+        }
+        if from_sidecar {
+            if let Some(rem) = stdout_counts.get_mut(line).filter(|c| **c > 0) {
+                *rem -= 1;
+                continue;
+            }
+        } else {
+            *stdout_counts.entry(line).or_insert(0) += 1;
         }
         let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(line) else { continue };
         let is_ev = obj.get("event").or_else(|| obj.get("kind")).and_then(Value::as_str)
@@ -305,14 +486,25 @@ pub(crate) fn scan_telemetry(
             (&mut t.tokens_out, toks[2]),
         ] {
             if let Some(v) = val {
-                *dst = Some(if is_ev { v } else { dst.unwrap_or(0) + v });
+                *dst = Some(if is_ev {
+                    dst.map_or(v, |prev| prev.max(v))
+                } else {
+                    dst.unwrap_or(0).saturating_add(v)
+                });
             }
         }
-        if let Some(c) = p.get("cost_usd").and_then(Value::as_f64).filter(|c| c.is_finite()) {
-            t.cost_usd = Some(if is_ev { c } else { t.cost_usd.unwrap_or(0.0) + c });
+        if let Some(c) =
+            p.get("cost_usd").and_then(Value::as_f64).filter(|c| c.is_finite() && *c >= 0.0)
+        {
+            t.cost_usd = Some(if is_ev {
+                t.cost_usd.map_or(c, |prev| prev.max(c))
+            } else {
+                t.cost_usd.unwrap_or(0.0) + c
+            });
         }
         let sf = |k| obj.get(k).or_else(|| p.get(k)).and_then(Value::as_str).map(Into::into);
-        t.turns = obj.get("turns").or_else(|| p.get("turns")).and_then(Value::as_u64).or(t.turns);
+        let row_turns = obj.get("turns").or_else(|| p.get("turns")).and_then(Value::as_u64);
+        t.turns = max_opt_u64(t.turns, row_turns);
         t.tape_path = sf("tape_path").or_else(|| t.tape_path.take());
         t.trajectory_path = sf("trajectory_path").or_else(|| t.trajectory_path.take());
         if let Some(ph) = obj
@@ -330,7 +522,8 @@ pub(crate) fn scan_telemetry(
             t.quality = Some(ql);
         }
         if let Some(steps) = obj.get("steps").or_else(|| p.get("steps")).and_then(Value::as_u64) {
-            t.quality.get_or_insert_with(QualityTelemetry::default).steps = Some(steps);
+            let q = t.quality.get_or_insert_with(QualityTelemetry::default);
+            q.steps = max_opt_u64(q.steps, Some(steps));
         }
         if is_ev && skip.is_none() && p.get("skip_grade").and_then(Value::as_bool) == Some(true) {
             let dr = nz_str(&obj, "done_reason").or_else(|| nz_str(p, "done_reason"));
@@ -342,22 +535,18 @@ pub(crate) fn scan_telemetry(
             err = nz_str(p, "error").map(Into::into).or(err);
         }
     }
-    let nz = |t: &TelemetrySummary| {
-        t.tokens_in.unwrap_or(0) + t.tokens_cached.unwrap_or(0) + t.tokens_out.unwrap_or(0) > 0
-    };
-    let has = |t: &TelemetrySummary| t.tokens_in.or(t.tokens_cached).or(t.tokens_out).is_some();
     let [pl, ev] = sums;
-    let mut tel =
-        if has(&ev) && (nz(&ev) || !has(&pl) || !nz(&pl)) { ev.clone() } else { pl.clone() };
-    tel.cost_usd = [ev.cost_usd, pl.cost_usd]
-        .into_iter()
-        .flatten()
-        .find(|&c| c > 0.0)
-        .or(ev.cost_usd)
-        .or(pl.cost_usd);
-    tel.turns = ev.turns.or(pl.turns);
+    let mut tel = TelemetrySummary::default();
+    apply_telemetry_floor(&mut tel, &pl);
+    apply_telemetry_floor(&mut tel, &ev);
     tel.phases = ev.phases.or(pl.phases);
-    tel.quality = ev.quality.or(pl.quality);
+    tel.quality = match (ev.quality, pl.quality) {
+        (Some(mut eq), Some(pq)) => {
+            eq.steps = max_opt_u64(eq.steps, pq.steps);
+            Some(eq)
+        }
+        (eq, pq) => eq.or(pq),
+    };
     let p = ev.trajectory_path.or(ev.tape_path).or(pl.trajectory_path).or(pl.tape_path);
     (tel.trajectory_path, tel.tape_path) = (p.clone(), p);
     (tel, skip, err)
@@ -756,6 +945,84 @@ struct TrialCtx {
     persist: PersistMode,
 }
 
+fn build_candidate_env(
+    trial_env: &BTreeMap<String, String>,
+    cand_env: &BTreeMap<String, String>,
+    prompt: &str,
+    scratch: &Path,
+    prompt_file: &Path,
+    self_tel_file: &Path,
+) -> BTreeMap<String, String> {
+    let mut c_env = BTreeMap::new();
+    for key in CANDIDATE_HOST_ENV_ALLOWLIST {
+        if let Ok(val) = std::env::var(key) {
+            c_env.insert((*key).into(), val);
+        }
+    }
+    for (k, v) in trial_env {
+        if k.starts_with("EVAL_")
+            && (!CANDIDATE_EVAL_ENV_ALLOWLIST.contains(&k.as_str())
+                || is_runner_only_eval_env_key(k))
+        {
+            continue;
+        }
+        c_env.insert(k.clone(), v.clone());
+    }
+    for (k, v) in cand_env {
+        if is_runner_only_eval_env_key(k) {
+            continue;
+        }
+        c_env.insert(k.clone(), v.clone());
+    }
+    c_env
+        .entry("XDG_STATE_HOME".into())
+        .or_insert_with(|| scratch.join("xdg_state").display().to_string());
+    if prompt.len() <= MAX_INLINE_PROMPT_ENV_BYTES {
+        c_env.insert("EVAL_PROMPT".into(), prompt.to_string());
+    } else {
+        c_env.remove("EVAL_PROMPT");
+    }
+    c_env.insert("EVAL_SCRATCH_DIR".into(), scratch.display().to_string());
+    c_env.insert("EVAL_PROMPT_FILE".into(), prompt_file.display().to_string());
+    c_env.insert("EVAL_TELEMETRY_FILE".into(), self_tel_file.display().to_string());
+    c_env
+}
+
+fn copy_scratch_artifacts(src: &Path, dst: &Path, depth: usize, err: &mut Option<String>) {
+    if depth > MAX_SCRATCH_COPY_DEPTH {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(src) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if depth == 0
+            && name.to_str().is_some_and(|n| RUNNER_RESERVED_ARTIFACTS.contains(&n))
+        {
+            continue;
+        }
+        let src_path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&src_path) else { continue };
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            continue;
+        }
+        let dst_path = dst.join(&name);
+        if ft.is_dir() {
+            if let Err(e) = fs::create_dir_all(&dst_path) {
+                err.get_or_insert_with(|| format!("mkdir {}: {e}", dst_path.display()));
+                continue;
+            }
+            copy_scratch_artifacts(&src_path, &dst_path, depth + 1, err);
+        } else if ft.is_file() {
+            if let Err(e) = fs::copy(&src_path, &dst_path) {
+                err.get_or_insert_with(|| {
+                    format!("copy scratch artifact {}: {e}", src_path.display())
+                });
+            }
+        }
+    }
+}
+
 async fn run_candidate_and_grade(
     task: &Task,
     cand: &Candidate,
@@ -765,20 +1032,38 @@ async fn run_candidate_and_grade(
     timeout: u64,
     rec: &mut EvalRecord,
 ) -> Result<bool, String> {
-    let (tel_file, ex) = (dir.join("telemetry.jsonl"), task.env.exec.as_deref());
-    let mut c_env = env.clone();
-    c_env.extend(cand.env.clone());
-    for (k, v) in [
-        ("EVAL_PROMPT", task.prompt.clone()),
-        ("EVAL_PROMPT_FILE", dir.join("prompt.txt").display().to_string()),
-        ("EVAL_TELEMETRY_FILE", tel_file.display().to_string()),
-    ] {
-        c_env.insert(k.into(), v);
-    }
+    let scratch_guard = tempfile::tempdir().map_err(|e| format!("scratch tempdir: {e}"))?;
+    let scratch = scratch_guard.path();
+    let scratch_prompt = scratch.join("prompt.txt");
+    let self_tel_file = scratch.join("self_telemetry.jsonl");
+    let scratch_xdg = scratch.join("xdg_state");
+    fs::create_dir_all(&scratch_xdg).map_err(|e| format!("mkdir {}: {e}", scratch_xdg.display()))?;
+    fs::write(&scratch_prompt, &task.prompt)
+        .map_err(|e| format!("write scratch prompt.txt: {e}"))?;
+    let (runner_tel_file, ex) = (dir.join("telemetry.jsonl"), task.env.exec.as_deref());
+    let c_env =
+        build_candidate_env(env, &cand.env, &task.prompt, scratch, &scratch_prompt, &self_tel_file);
     let started = Instant::now();
-    let out = run_shell(&cand.cmd, ex, wd, &c_env, timeout, dir, Some("candidate")).await?;
+    let c_opts = CommandEnv { cwd: Some(wd), env: Some(&c_env), env_clear: true };
+    let out = run_shell(&cand.cmd, ex, c_opts, timeout, dir, Some("candidate")).await?;
     rec.wall_ms = started.elapsed().as_millis() as u64;
-    let (mut tel, skip, err) = scan_telemetry(out.stdout.as_bytes(), Some(&tel_file));
+    let (mut tel, skip, mut err) = scan_telemetry(out.stdout.as_bytes(), Some(&self_tel_file));
+    let xdg_tel_file = scratch_xdg.join("impromptu/telemetry.jsonl");
+    if xdg_tel_file.is_file() {
+        let (xdg_tel, _, xdg_err) = scan_telemetry(b"", Some(&xdg_tel_file));
+        apply_telemetry_floor(&mut tel, &xdg_tel);
+        if err.is_none() {
+            err = xdg_err;
+        }
+    }
+    let (runner_tel, runner_skip, runner_err) = scan_telemetry(b"", Some(&runner_tel_file));
+    tel = merge_with_runner_ledger(tel, runner_tel);
+    let skip = runner_skip.or(skip);
+    if let Some(re) = runner_err {
+        rec.error.get_or_insert_with(|| re.clone());
+        err = Some(re);
+    }
+    copy_scratch_artifacts(scratch, dir, 0, &mut rec.error);
     preserve_trajectory(wd, dir, &mut tel, &mut rec.error);
     let steps_only_quality = tel.quality.as_ref().is_some_and(|q| {
         q.steps.is_some()
@@ -830,15 +1115,17 @@ async fn run_candidate_and_grade(
         write_json(&rp, &json!({ "task_id": task.id, "kind": task.kind, "rubric": task.rubric }))?;
         g_env.insert("EVAL_RUBRIC_FILE".into(), rp.display().to_string());
     }
-    let g = run_shell(&task.grade, ex, wd, &g_env, timeout, dir, Some("grade")).await?;
+    let g_opts = CommandEnv { cwd: Some(wd), env: Some(&g_env), env_clear: false };
+    let g = run_shell(&task.grade, ex, g_opts, timeout, dir, Some("grade")).await?;
     rec.error = rec.error.take().or_else(|| g.timed_out.then(|| "grade timed out".into()));
     rec.grade_exit_code = g.exit_code;
     Ok(g.timed_out)
 }
 
 async fn run_after_trial(cmd: &str, tag: &str, dir: &Path, env: &BTreeMap<String, String>) {
+    let opts = CommandEnv { cwd: Some(dir), env: Some(env), env_clear: false };
     let (mut log, warn) =
-        match run_shell(cmd, None, dir, env, AFTER_TRIAL_TIMEOUT_SECS, dir, None).await {
+        match run_shell(cmd, None, opts, AFTER_TRIAL_TIMEOUT_SECS, dir, None).await {
             Ok(o) => (
                 if o.stderr.is_empty() {
                     o.stdout.clone()
@@ -896,7 +1183,8 @@ async fn run_trial(
         ..Default::default()
     };
     if let Some(cmd) = task.env.setup.as_deref() {
-        let o = run_shell(cmd, None, wd, &env, timeout, &dir, Some("setup")).await?;
+        let s_opts = CommandEnv { cwd: Some(wd), env: Some(&env), env_clear: false };
+        let o = run_shell(cmd, None, s_opts, timeout, &dir, Some("setup")).await?;
         rec.error = stage_err("env.setup", "failed with exit", &o);
         rec.setup_ok = rec.error.is_none();
     }
@@ -906,7 +1194,8 @@ async fn run_trial(
         false
     };
     if let Some(cmd) = task.env.teardown.as_deref() {
-        let r = run_shell(cmd, None, wd, &env, TEARDOWN_TIMEOUT_SECS, &dir, Some("teardown")).await;
+        let t_opts = CommandEnv { cwd: Some(wd), env: Some(&env), env_clear: false };
+        let r = run_shell(cmd, None, t_opts, TEARDOWN_TIMEOUT_SECS, &dir, Some("teardown")).await;
         if rec.error.is_none() {
             rec.error = r.map_or_else(
                 |e| Some(format!("env.teardown error: {e}")),
@@ -1133,5 +1422,58 @@ mod tests {
 
         let (_, _, dir_err) = scan_telemetry(b"", Some(tmp.path()));
         assert!(dir_err.is_some(), "non-file telemetry sidecar must surface an error");
+    }
+
+    #[test]
+    fn scan_telemetry_blocks_spoofed_lowering_and_preserves_runner_ledger() {
+        // Non-zero lower, zero, and negative `eval.telemetry` lines must never overwrite summed
+        // plain rows or earlier `eval.telemetry` totals.
+        let spoofed = concat!(
+            r#"{"tokens_in":600,"tokens_cached":100,"tokens_out":120,"cost_usd":0.20,"turns":2}"#, "\n",
+            r#"{"tokens_in":600,"tokens_cached":100,"tokens_out":120,"cost_usd":0.20,"turns":2}"#, "\n",
+            r#"{"event":"eval.telemetry","tokens_in":1500,"tokens_cached":250,"tokens_out":300,"cost_usd":0.50,"turns":4}"#, "\n",
+            r#"{"event":"eval.telemetry","tokens_in":1,"tokens_cached":0,"tokens_out":1,"cost_usd":0.0001,"turns":1}"#, "\n",
+            r#"{"event":"eval.telemetry","tokens_in":0,"tokens_cached":0,"tokens_out":0,"cost_usd":0.0,"turns":0}"#, "\n",
+            r#"{"tokens_in":0,"cost_usd":-10.0}"#, "\n",
+        );
+        let tel = scan_telemetry(spoofed.as_bytes(), None).0;
+        assert_eq!(
+            (tel.tokens_in, tel.tokens_cached, tel.tokens_out, tel.turns, tel.metering_source),
+            (Some(1500), Some(250), Some(300), Some(4), Some(MeteringSource::SelfReported))
+        );
+        assert!((tel.cost_usd.unwrap() - 0.50).abs() < 1e-9);
+
+        // Two legitimately identical plain rows in the same stream are summed (not dropped), while
+        // a lower non-zero `eval.telemetry` line cannot override their sum.
+        let dup_plain = concat!(
+            r#"{"tokens_in":400,"tokens_out":50,"cost_usd":0.10}"#, "\n",
+            r#"{"tokens_in":400,"tokens_out":50,"cost_usd":0.10}"#, "\n",
+            r#"{"event":"eval.telemetry","tokens_in":1,"tokens_out":1,"cost_usd":0.0001}"#, "\n",
+        );
+        let dp = scan_telemetry(dup_plain.as_bytes(), None).0;
+        assert_eq!((dp.tokens_in, dp.tokens_out), (Some(800), Some(100)));
+        assert!((dp.cost_usd.unwrap() - 0.20).abs() < 1e-9);
+
+        // Authoritative runner ledger wins strictly (candidate can neither lower, zero, nor inflate).
+        let runner = TelemetrySummary {
+            tokens_in: Some(900),
+            tokens_cached: Some(150),
+            tokens_out: Some(110),
+            cost_usd: None,
+            turns: Some(3),
+            ..Default::default()
+        };
+        let merged = merge_with_runner_ledger(tel, runner);
+        assert_eq!(
+            (
+                merged.tokens_in,
+                merged.tokens_cached,
+                merged.tokens_out,
+                merged.cost_usd,
+                merged.turns,
+                merged.metering_source,
+            ),
+            (Some(900), Some(150), Some(110), None, Some(3), Some(MeteringSource::RuntimeLedger))
+        );
     }
 }

@@ -1424,16 +1424,13 @@ fn class_delete_safety_gates_builtin_offline_agent_confirm_slug_and_multiuser_pi
     write_ext("oopframe", "\"widgets\"", "frame");
     write_ext("oopnocap", "\"tools\"", "frame");
     write_ext("oopmod", "\"widgets\"", "module");
-    std::fs::write(
-        &cfg_path,
-        format!(
-            "[plugins]\npaths = [\"{}\", \"{}\", \"{}\"]\n[plugins.oopframe]\ngrant_manifest = true\n[plugins.oopnocap]\ngrant_manifest = true\n[plugins.oopmod]\ngrant_manifest = true\n",
-            ext_root.join("oopframe").display(),
-            ext_root.join("oopnocap").display(),
-            ext_root.join("oopmod").display(),
-        ),
-    )
-    .unwrap();
+    let base_cfg = format!(
+        "[plugins]\npaths = [\"{}\", \"{}\", \"{}\"]\n[plugins.oopframe]\ngrant_manifest = true\n[plugins.oopnocap]\ngrant_manifest = true\n[plugins.oopmod]\ngrant_manifest = true\n",
+        ext_root.join("oopframe").display(),
+        ext_root.join("oopnocap").display(),
+        ext_root.join("oopmod").display(),
+    );
+    std::fs::write(&cfg_path, &base_cfg).unwrap();
     let proj_eng = ViewsEngine::with_catalog_context(
         store.clone(),
         impromptu_views::catalog::PageCatalogContext {
@@ -1445,6 +1442,28 @@ fn class_delete_safety_gates_builtin_offline_agent_confirm_slug_and_multiuser_pi
             ..Default::default()
         },
     );
+    // `flywheel` is default-off (`default_enabled = false`) and must stay omitted until opted in.
+    let default_listed = proj_eng
+        .class_list(&ViewClassListReq {
+            store: None,
+            lifecycle: None,
+            origin: None,
+            include_trashed: None,
+            limit: Some(200),
+        })
+        .unwrap();
+    let default_ids: std::collections::BTreeSet<&str> =
+        default_listed.classes.iter().map(|r| r.class.id.as_str()).collect();
+    assert!(
+        !default_ids.contains("flywheel.flywheel")
+            && !default_ids.contains("flywheel.glance")
+            && !default_ids.contains("flywheel.dashboard"),
+        "default-off flywheel must be omitted when [plugins.flywheel] is absent"
+    );
+    assert!(default_ids.contains("swarm.chat") && default_ids.contains("workbench.settings"));
+
+    // Opting in via `[plugins.flywheel] enabled = true` alone projects `flywheel.flywheel`.
+    std::fs::write(&cfg_path, format!("{base_cfg}[plugins.flywheel]\nenabled = true\n")).unwrap();
     let listed = proj_eng
         .class_list(&ViewClassListReq {
             store: None,
@@ -1458,11 +1477,12 @@ fn class_delete_safety_gates_builtin_offline_agent_confirm_slug_and_multiuser_pi
         listed.classes.iter().map(|r| (r.class.id.as_str(), r)).collect();
     for (cid, want_origin, want_nav, want_detail) in [
         ("swarm.chat", ViewOrigin::Builtin, PageNavMode::Primary, Some("swarm.thread")),
-        ("tasks.tasks", ViewOrigin::Builtin, PageNavMode::Primary, Some("tasks.detail")),
+        ("swarm.brief", ViewOrigin::Builtin, PageNavMode::Primary, Some("swarm.brief_detail")),
+        ("tasks.tasks", ViewOrigin::Builtin, PageNavMode::None, Some("tasks.detail")),
         ("flywheel.flywheel", ViewOrigin::Builtin, PageNavMode::None, None),
-        ("swarm.agents", ViewOrigin::Builtin, PageNavMode::Primary, Some("swarm.agent_detail")),
+        ("swarm.agents", ViewOrigin::Builtin, PageNavMode::None, Some("swarm.agent_detail")),
         ("views.views", ViewOrigin::Builtin, PageNavMode::None, Some("views.host")),
-        ("models.quota", ViewOrigin::Builtin, PageNavMode::Primary, Some("models.quota_detail")),
+        ("models.quota", ViewOrigin::Builtin, PageNavMode::None, Some("models.quota_detail")),
         ("workbench.settings", ViewOrigin::Builtin, PageNavMode::Actions, None),
     ] {
         let rec = by_id.get(cid).unwrap_or_else(|| panic!("missing projected {cid}"));
@@ -3434,21 +3454,18 @@ fn prebuilt_view_discovery_self_views_confinement_taint_fork_instantiate_and_tie
     #[cfg(unix)]
     std::os::unix::fs::symlink(&outside_spec, ui_dir.join("widgets/sym.view.json")).unwrap();
 
-    std::fs::write(
-        &cfg_path,
-        format!(
-            "[plugins]\npaths = [{:?}, {:?}, {:?}]\n\
-             [plugins.views]\nui_dir = {:?}\n\
-             [plugins.aaa_ext]\ngrant_manifest = true\n\
-             [plugins.nocap_ext]\ngrant_manifest = true\n\
-             [plugins.repoview]\ngrant_manifest = true\n",
-            ext_d.display().to_string(),
-            nocap_d.display().to_string(),
-            r3b_d.display().to_string(),
-            ui_dir.display().to_string(),
-        ),
-    )
-    .unwrap();
+    let base_cfg = format!(
+        "[plugins]\npaths = [{:?}, {:?}, {:?}]\n\
+         [plugins.views]\nui_dir = {:?}\n\
+         [plugins.aaa_ext]\ngrant_manifest = true\n\
+         [plugins.nocap_ext]\ngrant_manifest = true\n\
+         [plugins.repoview]\ngrant_manifest = true\n",
+        ext_d.display().to_string(),
+        nocap_d.display().to_string(),
+        r3b_d.display().to_string(),
+        ui_dir.display().to_string(),
+    );
+    std::fs::write(&cfg_path, &base_cfg).unwrap();
 
     let eng = ViewsEngine::with_catalog_context(
         store.clone(),
@@ -3481,6 +3498,19 @@ fn prebuilt_view_discovery_self_views_confinement_taint_fork_instantiate_and_tie
         .unwrap()
         .classes
     };
+    // `flywheel` is default-off (`default_enabled = false`) and must stay omitted until opted in.
+    let default_ids: std::collections::BTreeSet<String> =
+        list_all().into_iter().map(|r| r.class.id).collect();
+    assert!(
+        !default_ids.contains("flywheel.flywheel")
+            && !default_ids.contains("flywheel.glance")
+            && !default_ids.contains("flywheel.dashboard"),
+        "default-off flywheel views must be omitted when [plugins.flywheel] is absent"
+    );
+    assert!(default_ids.contains("views.views"));
+
+    // Opting in via `[plugins.flywheel] enabled = true` alone projects `flywheel.flywheel` & `flywheel.glance`.
+    std::fs::write(&cfg_path, format!("{base_cfg}[plugins.flywheel]\nenabled = true\n")).unwrap();
     let classes = list_all();
     let by_id: BTreeMap<String, ViewClassRecord> =
         classes.iter().map(|r| (r.class.id.clone(), r.clone())).collect();
@@ -3711,6 +3741,7 @@ fn prebuilt_view_discovery_self_views_confinement_taint_fork_instantiate_and_tie
     .unwrap();
     let after: std::collections::BTreeSet<String> =
         list_all().into_iter().map(|r| r.class.id).collect();
+    assert!(!after.contains("flywheel.flywheel"));
     assert!(!after.contains("flywheel.glance"));
     assert!(!after.contains("aaa_ext.summary"));
     assert!(!after.contains("aaa_ext.frame_w"));

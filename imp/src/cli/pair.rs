@@ -1,7 +1,8 @@
 //! `imp pair` CLI (`create`, `list`, `revoke`) delegating offline device auth and ISO/IEC 18004
 //! QR rendering to [`crate::UiBackend`] so `impromptu` lib stays decoupled from `impromptu_ui`.
 
-use crate::cli::setup::ServicePlatform;
+use crate::cli::setup::{ServicePlatform, DEFAULT_LOCAL_PORT};
+use crate::cli::setup_tailscale::normalize_ui_base_path;
 use crate::cli::OutputFormat;
 use crate::runtime::{default_config_path, default_state_dir, resolve_config_path, resolve_path};
 use crate::widgets::{
@@ -11,8 +12,10 @@ use clap::{Args, Subcommand, ValueEnum};
 use impromptu_core::pkg::runtime::strip_brackets;
 use impromptu_store::{human_caller, is_memory_target, is_remote_store_target};
 use impromptu_store_http::{
-    clamp_cloud_bootstrap_ttl_secs, validate_http_base_url, CloudBootstrapInput,
-    CloudBootstrapOutput, DeviceAuthError, DeviceAuthStore, CLOUD_BOOTSTRAP_PAIR_TTL_SECS,
+    clamp_cloud_bootstrap_ttl_secs, probe_remote_access, validate_http_base_url,
+    CloudBootstrapInput, CloudBootstrapOutput, DeviceAuthError, DeviceAuthStore,
+    RemoteAccessProbeOptions, RemoteAccessState, CLOUD_BOOTSTRAP_PAIR_TTL_SECS,
+    MAX_REMOTE_ACCESS_PROBE_TIMEOUT,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -130,8 +133,11 @@ pub struct PairArgs {
     #[arg(long = "native-qr")]
     pub native_qr: bool,
     /// Force rendering the QR code even when stdout is not a TTY or the URL is loopback-only.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "no_qr")]
     pub qr: bool,
+    /// Suppress rendering the terminal QR code (prints the server URL, pair page, and short code only).
+    #[arg(long = "no-qr", conflicts_with = "qr")]
+    pub no_qr: bool,
     /// Return immediately after printing the pairing QR/code instead of waiting for redemption on a TTY.
     #[arg(long = "no-wait")]
     pub no_wait: bool,
@@ -153,6 +159,7 @@ impl Default for PairArgs {
             url: None,
             native_qr: false,
             qr: false,
+            no_qr: false,
             no_wait: false,
             open: false,
             json: false,
@@ -870,13 +877,17 @@ fn create_and_render_pairing_with_caps(
         tailnet_name,
         as_json,
     } = opts;
+    let cfg_path = resolve_config_path(cfg);
     let validated_override = match base_url_override
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
         Some(raw) => Some(validate_pairing_base_url(raw)?.0),
-        None => None,
+        None => match read_pair_endpoint_hints(cfg_path.as_deref())?.public_url {
+            Some(raw) => Some(validate_pairing_base_url(&raw)?.0),
+            None => None,
+        },
     };
     let store_paths = collect_store_paths(cfg, store);
     let effective_principal = principal
@@ -885,7 +896,7 @@ fn create_and_render_pairing_with_caps(
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| human_caller().principal);
     let out = ui.pair_create(PairCreateRequest {
-        config_path: resolve_config_path(cfg),
+        config_path: cfg_path,
         store_paths,
         principal: effective_principal,
         scope: args.scope.into(),
@@ -897,7 +908,7 @@ fn create_and_render_pairing_with_caps(
     let is_loopback =
         classify_pair_url(&out.base_url).is_some_and(|(_, k)| k == PairHostKind::Loopback);
     let (qr_payload, qr_kind) = select_qr_payload(&out, args.native_qr);
-    let qr_display = if as_json {
+    let qr_display = if as_json || args.no_qr {
         QrDisplay::Unavailable
     } else {
         select_and_render_qr(ui, qr_payload, is_loopback, args.qr, caps, || {
@@ -1065,6 +1076,163 @@ pub(crate) fn format_pair_wait_outcome(pairing_id: &str, outcome: &PairWaitOutco
     }
 }
 
+struct PairConfigEndpointHints {
+    public_url: Option<String>,
+    ui_port: u16,
+    ui_base_path: String,
+    store_http_target: Option<(u16, String)>,
+}
+
+fn parse_bind_port(raw: &str) -> Option<u16> {
+    raw.parse::<std::net::SocketAddr>()
+        .ok()
+        .map(|a| a.port())
+        .or_else(|| {
+            let (host, port) = raw.rsplit_once(':')?;
+            if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
+                return None;
+            }
+            port.parse::<u16>().ok()
+        })
+        .filter(|&p| p > 0)
+}
+
+fn read_pair_endpoint_hints(cfg_path: Option<&Path>) -> Result<PairConfigEndpointHints, String> {
+    let mut hints = PairConfigEndpointHints {
+        public_url: None,
+        ui_port: DEFAULT_LOCAL_PORT,
+        ui_base_path: String::new(),
+        store_http_target: None,
+    };
+    let Some(path) = cfg_path.filter(|p| p.is_file()) else {
+        return Ok(hints);
+    };
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed reading config {}: {e}", path.display()))?;
+    // Omit the raw TOML error snippet so parse failures never echo secrets on adjacent lines.
+    let doc = toml::from_str::<toml::Value>(&raw)
+        .map_err(|e| format!("invalid TOML in {}: {}", path.display(), e.message()))?;
+    let ui_tbl = doc.get("ui").and_then(toml::Value::as_table);
+    let sh_tbl = doc
+        .get("store")
+        .and_then(|s| s.get("http"))
+        .and_then(toml::Value::as_table);
+    let opt_str = |tbl: Option<&toml::map::Map<String, toml::Value>>, key, section| {
+        tbl.map(|t| read_opt_string_field(t, key, section, path, false).map_err(|e| e.message))
+            .transpose()
+            .map(Option::flatten)
+    };
+    let sh_url = opt_str(sh_tbl, "public_url", "store.http")?;
+    let ui_url = opt_str(ui_tbl, "public_url", "ui")?;
+    let mut loopback_url = None;
+    for candidate in [sh_url, ui_url].into_iter().flatten() {
+        let (norm, kind) = validate_pairing_base_url(&candidate)?;
+        if kind != PairHostKind::Loopback {
+            hints.public_url = Some(norm);
+            break;
+        }
+        if loopback_url.is_none() {
+            loopback_url = Some(norm);
+        }
+    }
+    if hints.public_url.is_none() {
+        hints.public_url = loopback_url;
+    }
+    if let Some(val) = ui_tbl.and_then(|t| t.get("port")) {
+        let port = val
+            .as_integer()
+            .and_then(|n| u16::try_from(n).ok())
+            .ok_or_else(|| format!("invalid [ui].port in {}: expected 0..=65535", path.display()))?;
+        if port > 0 {
+            hints.ui_port = port;
+        }
+    }
+    if let Some(bp) = opt_str(ui_tbl, "base_path", "ui")? {
+        hints.ui_base_path = normalize_ui_base_path(&bp)?;
+    }
+    if let Some(bind) = opt_str(sh_tbl, "bind", "store.http")? {
+        if let Some(port) = parse_bind_port(&bind) {
+            let bp = match opt_str(sh_tbl, "base_path", "store.http")? {
+                Some(raw_bp) => normalize_ui_base_path(&raw_bp)?,
+                None => String::new(),
+            };
+            hints.store_http_target = Some((port, bp));
+        }
+    }
+    Ok(hints)
+}
+
+/// Resolves the pairing base URL when `--url` is omitted:
+/// non-loopback `[store.http].public_url` > non-loopback `[ui].public_url` > active read-only
+/// `tailscale serve` HTTPS URL (`RemoteAccessState::Active` only, `<= 2 s` total budget) >
+/// configured loopback `public_url` (or `None` so [`UiBackend`] uses local loopback).
+async fn resolve_auto_pair_endpoint(
+    cfg_path: Option<&Path>,
+) -> Result<(Option<String>, Option<String>), String> {
+    let hints = read_pair_endpoint_hints(cfg_path)?;
+    let mut loopback_configured = None;
+    if let Some(ref configured) = hints.public_url {
+        let (norm, kind) = validate_pairing_base_url(configured)?;
+        if kind != PairHostKind::Loopback {
+            return Ok((Some(norm), None));
+        }
+        loopback_configured = Some(norm);
+    }
+
+    let mut targets = vec![(hints.ui_port, hints.ui_base_path)];
+    if let Some(store_target) = hints.store_http_target {
+        if store_target != targets[0] {
+            targets.push(store_target);
+        }
+    }
+    let deadline = tokio::time::Instant::now() + MAX_REMOTE_ACCESS_PROBE_TIMEOUT;
+    for (listen_port, base_path) in targets {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let status = probe_remote_access(
+            &RemoteAccessProbeOptions {
+                tailscale_bin: None,
+                listen_port,
+                base_path,
+                public_url: None,
+                device_auth: false,
+                auth_configured: false,
+                trusted_proxies_configured: false,
+                allow_funnel: false,
+                funnel_allow_paths: Vec::new(),
+                timeout: remaining,
+            },
+            None,
+        )
+        .await;
+        match status.state {
+            RemoteAccessState::Active => {
+                if let Some(url) = status.https_url.as_deref() {
+                    if let Ok((norm, PairHostKind::Tailscale | PairHostKind::Public)) =
+                        validate_pairing_base_url(url)
+                    {
+                        let tailnet = status
+                            .tailnet_name
+                            .as_deref()
+                            .map(sanitize_terminal_text)
+                            .filter(|s| !s.trim().is_empty());
+                        return Ok((Some(norm), tailnet));
+                    }
+                }
+            }
+            RemoteAccessState::NotInstalled
+            | RemoteAccessState::DaemonStopped
+            | RemoteAccessState::NeedsLogin
+            | RemoteAccessState::NeedsMachineAuth
+            | RemoteAccessState::FunnelWarning => break,
+            RemoteAccessState::Off | RemoteAccessState::CertPending => {}
+        }
+    }
+    Ok((loopback_configured, None))
+}
+
 /// Mints and prints a pairing offer, then on an interactive TTY (unless `--no-wait`, `--json`,
 /// loopback-withheld, or `device_auth` disabled) waits live for the phone to redeem it.
 pub(crate) async fn create_render_and_maybe_wait_pairing(
@@ -1078,14 +1246,15 @@ pub(crate) async fn create_render_and_maybe_wait_pairing(
     let no_wait = opts.args.no_wait;
     let force_qr = opts.args.qr;
     let opened = opts.args.open;
-    if let Some(raw) = opts
+    let (resolved_override, auto_tailnet) = match opts
         .base_url_override
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let _ = validate_pairing_base_url(raw)?;
-    }
+        Some(raw) => (Some(validate_pairing_base_url(raw)?.0), None),
+        None => resolve_auto_pair_endpoint(cfg_path.as_deref()).await?,
+    };
     let prior_ids: BTreeSet<String> = if caps.is_tty && !as_json && !no_wait {
         ui.pair_list(cfg_path.as_deref(), &store_paths)
             .map(|list| list.into_iter().map(|d| d.device_id).collect())
@@ -1093,7 +1262,12 @@ pub(crate) async fn create_render_and_maybe_wait_pairing(
     } else {
         BTreeSet::new()
     };
-    let (out, is_loopback) = create_and_render_pairing_with_caps(ui, opts, caps)?;
+    let render_opts = PairRenderOpts {
+        base_url_override: resolved_override,
+        tailnet_name: opts.tailnet_name.or(auto_tailnet.as_deref()),
+        ..opts
+    };
+    let (out, is_loopback) = create_and_render_pairing_with_caps(ui, render_opts, caps)?;
     let should_wait = caps.is_tty
         && !as_json
         && !no_wait
@@ -2247,5 +2421,100 @@ utun4: flags=8051<UP,POINTOPOINT>\n\
         .await
         .unwrap();
         assert_eq!(cancelled, PairWaitOutcome::Cancelled);
+    }
+
+    #[test]
+    fn no_qr_suppresses_rendering_on_color_tty_and_endpoint_hints_prefer_non_loopback() {
+        struct NoQrUi;
+        #[async_trait::async_trait]
+        impl UiBackend for NoQrUi {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn pair_create(&self, req: PairCreateRequest) -> Result<PairCreateOutput, String> {
+                let base = req.base_url_override.unwrap_or_else(|| "http://127.0.0.1:7700".into());
+                Ok(PairCreateOutput {
+                    pairing_id: "pair_noqr".into(),
+                    code: "K7M4-P9Q2".into(),
+                    qr_code: "K7M4P9Q2abcdefghijklmn".into(),
+                    qr_uri: Some(format!(
+                        "impromptu://pair?v=1&url={base}&code=K7M4P9Q2abcdefghijklmn"
+                    )),
+                    web_pair_url: Some(format!("{base}/pair#code=K7M4P9Q2abcdefghijklmn")),
+                    base_url: base,
+                    local_base_url: "http://127.0.0.1:7700".into(),
+                    instance_id: "inst_test".into(),
+                    principal: req.principal,
+                    scopes: vec![req.scope],
+                    label: req.label,
+                    expires_in: req.ttl_secs,
+                    expires_at_ms: 1_700_000_300_000,
+                    auth_dir: PathBuf::from("/tmp/auth"),
+                    device_auth_enabled: true,
+                    public_url: None,
+                })
+            }
+            fn render_qr_terminal(&self, _payload: &str) -> Result<String, String> {
+                Err("render_qr_terminal must not be called with --no-qr".into())
+            }
+            fn render_qr_ascii(&self, _payload: &str) -> Result<String, String> {
+                Err("render_qr_ascii must not be called with --no-qr".into())
+            }
+            async fn run_subcommand(
+                &self,
+                _: Option<&Path>,
+                _: Option<&Path>,
+                _: bool,
+                _: crate::UiCliArgs,
+            ) -> Result<(), String> {
+                Err("unused".into())
+            }
+            async fn wire(
+                &self,
+                _: crate::UiWireOpts<'_>,
+                _: Option<&Path>,
+                _: bool,
+                _: &mut impromptu_core::Context,
+            ) -> Result<(bool, Option<Box<dyn crate::UiHandle>>), String> {
+                Err("unused".into())
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let cfg = tmp.path().join("config.toml");
+        std::fs::write(
+            &cfg,
+            "[store.http]\npublic_url = \"http://127.0.0.1:7799\"\nbind = \"[::1]:7799\"\nbase_path = \"/stores/default\"\n\n[ui]\npublic_url = \"https://ui.tail.ts.net\"\nport = 7742\n",
+        )
+        .unwrap();
+        let hints = read_pair_endpoint_hints(Some(&cfg)).expect("hints");
+        assert_eq!(hints.public_url.as_deref(), Some("https://ui.tail.ts.net"));
+        assert_eq!(hints.ui_port, 7742);
+        assert_eq!(hints.store_http_target, Some((7799, "/stores/default".into())));
+
+        let color_tty = TerminalCaps {
+            is_tty: true,
+            utf8: true,
+            dumb: false,
+            no_color: false,
+            columns: Some(120),
+        };
+        let args = PairArgs { no_qr: true, ..PairArgs::default() };
+        let (out, is_loopback) = create_and_render_pairing_with_caps(
+            &NoQrUi,
+            PairRenderOpts {
+                cfg: Some(&cfg),
+                store: None,
+                principal: Some("human:owner"),
+                args: &args,
+                base_url_override: None,
+                tailnet_name: None,
+                as_json: false,
+            },
+            color_tty,
+        )
+        .expect("--no-qr must skip QR rendering on TTY");
+        assert!(!is_loopback);
+        assert_eq!(out.base_url, "https://ui.tail.ts.net");
     }
 }

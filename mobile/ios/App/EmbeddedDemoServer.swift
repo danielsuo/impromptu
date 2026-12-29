@@ -156,6 +156,7 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
     private let appVersion: String
     private let uiBundleManager: UIBundleManager
     private let liveActivityManager: LiveActivityManager
+    private let nativeIntakeController: NativeIntakeController?
     private weak var hostContainer: UIView?
     private var session: EmbeddedDemoSession?
     private var webView: WKWebView?
@@ -169,6 +170,7 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
     private var demoLiveActivityStartTask: Task<Void, Never>?
     private var currentNavigation: WKNavigation?
     private var currentLoadCommitted = false
+    private var isNativeIntakeReady = false
     private var didAttemptRollbackForLoad = false
     private var latestInsets: SafeInsets = .zero
     private var latestConstraints: HostConstraints = .none
@@ -184,13 +186,36 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
         appVersion: String,
         uiBundleManager: UIBundleManager,
         hostContainer: UIView,
-        liveActivityManager: LiveActivityManager? = nil
+        liveActivityManager: LiveActivityManager? = nil,
+        nativeIntakeController: NativeIntakeController? = nil
     ) {
         self.appVersion = appVersion
         self.uiBundleManager = uiBundleManager
         self.hostContainer = hostContainer
         self.liveActivityManager = liveActivityManager ?? .shared
+        self.nativeIntakeController = nativeIntakeController
         super.init()
+    }
+
+    func nativeIntakeTarget() -> NativeIntakeTarget? {
+        guard isActive,
+              isNativeIntakeReady,
+              currentLoadCommitted,
+              let webView,
+              let currentURL = webView.url,
+              isSameDemoOrigin(currentURL),
+              let serverURL = demoServerURL,
+              serverURL.allowsImpHost(for: currentURL) else {
+            return nil
+        }
+        return NativeIntakeTarget(
+            token: NativeIntakeSurfaceToken(surface: .demo, generation: loadGeneration),
+            webView: webView,
+            isURLAllowed: { [weak self] url in
+                guard let self, let url else { return false }
+                return self.isSameDemoOrigin(url) && serverURL.allowsImpHost(for: url)
+            }
+        )
     }
 
     var activeUIVersion: String? {
@@ -356,8 +381,10 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
         demoLiveActivityStartTask = nil
         currentNavigation = nil
         currentLoadCommitted = false
+        isNativeIntakeReady = false
         loadGeneration &+= 1
         isActive = false
+        nativeIntakeController?.revokeSurface(.demo)
         loadedUIVersion = nil
         statusBarAppearance = nil
         impHostGate = nil
@@ -374,6 +401,7 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
             wv.uiDelegate = nil
             let ucc = wv.configuration.userContentController
             ucc.removeScriptMessageHandler(forName: ImpromptuConstants.impHostHandlerName, contentWorld: .page)
+            ucc.removeScriptMessageHandler(forName: ImpromptuConstants.nativeIntakeHandlerName, contentWorld: .page)
             ucc.removeAllUserScripts()
             wv.removeFromSuperview()
             webView = nil
@@ -387,12 +415,19 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
     }
 
     func updateInsets(_ insets: SafeInsets) {
+        if insets.keyboard == 0 {
+            resetKeyboardScrollOffsetIfUnzoomed()
+        }
         guard insets != latestInsets else { return }
         latestInsets = insets
         if let session, let wv = webView {
             configureImpHostBridge(for: session, in: wv, rotateEventChannel: false)
         }
         applyInsetsIfLoaded()
+    }
+
+    func resetKeyboardScrollOffsetIfUnzoomed() {
+        webView?.resetKeyboardScrollOffsetIfUnzoomed()
     }
 
     func updateConstraints(_ constraints: HostConstraints) {
@@ -423,6 +458,27 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
         didReceive message: WKScriptMessage,
         replyHandler: @escaping (Any?, String?) -> Void
     ) {
+        if message.name == ImpromptuConstants.nativeIntakeHandlerName {
+            guard isActive,
+                  let intake = nativeIntakeController,
+                  let serverURL = demoServerURL else {
+                replyHandler(nil, BridgeError.encodeReplyError(code: "unauthorized_frame", message: "Bridge unavailable."))
+                return
+            }
+            let frame = message.frameInfo.makeFrameContext(webViewURL: webView?.url)
+            intake.handleMessage(
+                body: message.body,
+                frame: frame,
+                token: NativeIntakeSurfaceToken(surface: .demo, generation: loadGeneration),
+                pairedServer: serverURL,
+                onReady: { [weak self] in
+                    guard let self, self.isActive, self.currentLoadCommitted else { return }
+                    self.isNativeIntakeReady = true
+                },
+                replyHandler: replyHandler
+            )
+            return
+        }
         guard message.name == ImpromptuConstants.impHostHandlerName,
               isActive,
               var gate = impHostGate else {
@@ -548,6 +604,8 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
             pendingDeepLink = nil
             _ = dispatchDemoEvent(kind: "deepLink", payload: queued.toJSONValue())
         }
+        isNativeIntakeReady = true
+        nativeIntakeController?.scheduleFlush()
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
@@ -562,6 +620,7 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         currentLoadCommitted = false
+        isNativeIntakeReady = false
         handleBootFailure(reason: "WebContent process terminated during UI boot")
     }
 
@@ -586,6 +645,23 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
             delegate?.embeddedDemoDidRequestExternalURL(url)
         }
         return nil
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+        initiatedByFrame frame: WKFrameInfo,
+        type: WKMediaCaptureType,
+        decisionHandler: @escaping (WKPermissionDecision) -> Void
+    ) {
+        let ctx = frame.makeFrameContext(webViewURL: webView.url)
+        if type == .microphone,
+           let serverURL = demoServerURL,
+           (try? FrameGuard.verifyZoneB(ctx, pairedServer: serverURL)) != nil {
+            decisionHandler(.prompt)
+        } else {
+            decisionHandler(.deny)
+        }
     }
 
     // MARK: - Private helpers
@@ -657,10 +733,16 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
         config.websiteDataStore = .nonPersistent()
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
         let ucc = WKUserContentController()
+        let weakHandler = WeakScriptMessageHandlerWithReply(delegate: self)
         ucc.addScriptMessageHandler(
-            WeakScriptMessageHandlerWithReply(delegate: self),
+            weakHandler,
             contentWorld: .page,
             name: ImpromptuConstants.impHostHandlerName
+        )
+        ucc.addScriptMessageHandler(
+            weakHandler,
+            contentWorld: .page,
+            name: ImpromptuConstants.nativeIntakeHandlerName
         )
         config.userContentController = ucc
 
@@ -717,6 +799,7 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
         let gen = loadGeneration
         bootWatchdogTask?.cancel()
         currentLoadCommitted = false
+        isNativeIntakeReady = false
         loadedUIVersion = expectedVersion
         let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
         currentNavigation = webView.load(request)
@@ -878,6 +961,11 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
         ucc.removeAllUserScripts()
         ucc.addUserScript(WKUserScript(
             source: source,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        ))
+        ucc.addUserScript(WKUserScript(
+            source: NativeIntakeScripts.makeBootstrapScript(for: serverURL),
             injectionTime: .atDocumentStart,
             forMainFrameOnly: true
         ))

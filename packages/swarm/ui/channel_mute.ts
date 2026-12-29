@@ -1580,18 +1580,18 @@ export function describeEmptyChatFilter(q: string, shortcuts: ChatFilterShortcut
   if (shortcuts.unread) parts.push('unread');
   if (shortcuts.mentions) parts.push('unread-mention');
   if (shortcuts.working) parts.push('working');
-  if (shortcuts.waiting) parts.push('waiting-on-you');
+  if (shortcuts.waiting) parts.push('needs-you');
   const scope = parts.length <= 2
     ? parts.join(' or ')
     : `${parts.slice(0, -1).join(', ')}, or ${parts[parts.length - 1]}`;
   if (trimmed) {
-    if (parts.length === 0 && trimmed.toLowerCase() === 'waiting:me') return 'Nothing is waiting on you in this channel.';
+    if (parts.length === 0 && trimmed.toLowerCase() === 'waiting:me') return 'Nothing needs you in this channel.';
     if (shortcuts.mentions && parts.length === 1) return `No unread mentions matched "${q}".`;
-    if (shortcuts.waiting && parts.length === 1) return `No messages waiting on you matched "${q}".`;
+    if (shortcuts.waiting && parts.length === 1) return `No messages needing you matched "${q}".`;
     return scope ? `No ${scope} messages matched "${q}".` : `No messages matched "${q}".`;
   }
   if (shortcuts.mentions && parts.length === 1) return 'No unread mentions in this channel.';
-  if (shortcuts.waiting && parts.length === 1) return 'Nothing is waiting on you in this channel.';
+  if (shortcuts.waiting && parts.length === 1) return 'Nothing needs you in this channel.';
   if (shortcuts.working && parts.length === 1) return 'No messages are currently being worked on.';
   return scope ? `No ${scope} messages in this channel.` : 'No messages matched the current filter.';
 }

@@ -219,6 +219,15 @@ describe('desktop expanded collapsible navigation rail CDP (task-335)', { skip: 
       if (!ready) await sleep(100);
     }
     assert.equal(ready, true, `server did not become ready: ${log}`);
+    await fetch(`${baseUrl}/stores/default/api/v1/commit`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', Origin: baseUrl },
+      body: JSON.stringify({
+        client_op_id: 'nav-rail-cdp-seed-prefs',
+        preconditions: [{ NodeVersion: { id: 'state:human:owner:ui.prefs', expected: 0 } }],
+        ops: [{ PutNode: { id: 'state:human:owner:ui.prefs', tags: ['state', 'visibility:self'], owner: 'human:owner', body: { nav_rail: { order: ['chat', 'brief', 'tasks', 'agents', 'quota', 'settings'] } } } }],
+      }),
+    }).catch(() => undefined);
 
     const rootMsg = await postJson('/api/reply', { body: 'Navigation rail check root message', channel: 'main' });
     msgId = String((rootMsg['message'] as { id?: string } | undefined)?.id ?? rootMsg['id'] ?? '');

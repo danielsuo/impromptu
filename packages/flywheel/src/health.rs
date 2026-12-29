@@ -510,6 +510,8 @@ pub(crate) fn builtin_health_cmd_name(check_cmd: &[String]) -> Option<&'static s
         Some(crate::efficiency::BUILTIN_RUNTIME_EFFICIENCY_CMD)
     } else if crate::ecosystem_audit::is_builtin_ecosystem_audit_cmd(check_cmd) {
         Some(crate::ecosystem_audit::BUILTIN_ECOSYSTEM_AUDIT_CMD)
+    } else if crate::feature_map::is_builtin_feature_map_audit_cmd(check_cmd) {
+        Some(crate::feature_map::BUILTIN_FEATURE_MAP_AUDIT_CMD)
     } else {
         None
     }
@@ -541,6 +543,10 @@ pub(crate) fn validate_builtin_health_args(
         }
         crate::ecosystem_audit::BUILTIN_ECOSYSTEM_AUDIT_CMD => {
             crate::ecosystem_audit::EcosystemAuditOptions::parse_builtin_args(suite_id, args)
+                .map(|_| ())
+        }
+        crate::feature_map::BUILTIN_FEATURE_MAP_AUDIT_CMD => {
+            crate::feature_map::FeatureMapAuditOptions::parse_builtin_args(suite_id, args)
                 .map(|_| ())
         }
         _ => Err(format!("unknown builtin health command '{cmd}'")),
@@ -769,6 +775,76 @@ async fn execute_builtin_ecosystem_audit_suite(
         },
         Ok(Err(error)) => SuiteExecOutcome::Err {
             error,
+            duration_ms: duration_ms(),
+        },
+        Err(_) => SuiteExecOutcome::Err {
+            error: format!(
+                "health suite '{}' timed out after {}s",
+                suite.id,
+                suite_timeout.as_secs()
+            ),
+            duration_ms: duration_ms(),
+        },
+    }
+}
+
+/// Executes the in-process advisory-only `builtin:feature_map_audit` suite. Triage bindings are
+/// owned exclusively by the `kind = "feature_map"` [`crate::source::FlywheelSource`] adapter.
+async fn execute_builtin_feature_map_audit_suite(
+    suite: &HealthSuiteConfig,
+    default_cwd: Option<&Path>,
+) -> SuiteExecOutcome {
+    let started = std::time::Instant::now();
+    let duration_ms = || started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+    let suite_timeout = Duration::from_secs(
+        suite
+            .timeout_secs
+            .unwrap_or(DEFAULT_HEALTH_CHECK_TIMEOUT_SECS)
+            .max(1),
+    );
+    let expected_report_id = suite
+        .report_suite_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&suite.id)
+        .to_string();
+    let opts = match crate::feature_map::FeatureMapAuditOptions::parse_builtin_args(
+        &expected_report_id,
+        &suite.check_cmd[1..],
+    ) {
+        Ok(o) => o,
+        Err(error) => {
+            return SuiteExecOutcome::Err {
+                error,
+                duration_ms: duration_ms(),
+            };
+        }
+    };
+    let repo_root = opts
+        .repo_root
+        .or_else(|| default_cwd.map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let manifest_path = opts.manifest_path;
+    let overlay_paths = opts.overlay_paths;
+    let fut = tokio::task::spawn_blocking(move || {
+        crate::feature_map::load_and_audit_feature_map(&repo_root, &manifest_path, &overlay_paths)
+            .map(|audit| audit.to_health_report(&expected_report_id))
+    });
+    match tokio::time::timeout(suite_timeout, fut).await {
+        Ok(Ok(Ok(report))) => SuiteExecOutcome::Ok {
+            report,
+            ratchet_failures: Vec::new(),
+            metric_ratchet_failures: Vec::new(),
+            explicit_baseline_capped: BTreeSet::new(),
+            duration_ms: duration_ms(),
+        },
+        Ok(Ok(Err(error))) => SuiteExecOutcome::Err {
+            error,
+            duration_ms: duration_ms(),
+        },
+        Ok(Err(err)) => SuiteExecOutcome::Err {
+            error: format!("feature-map audit worker failed: {err}"),
             duration_ms: duration_ms(),
         },
         Err(_) => SuiteExecOutcome::Err {
@@ -2244,6 +2320,12 @@ async fn run_health_suites_inner(
                     req.force,
                     now_ms,
                     ecosystem_fetcher,
+                ))
+                .await
+            } else if crate::feature_map::is_builtin_feature_map_audit_cmd(&suite.check_cmd) {
+                Box::pin(execute_builtin_feature_map_audit_suite(
+                    suite,
+                    default_cwd.as_deref(),
                 ))
                 .await
             } else {

@@ -7,15 +7,19 @@
 #   curl -fsSL https://github.com/danielsuo/impromptu/releases/latest/download/install.sh | sh
 #
 # Environment overrides:
+#   IMP_CHANNEL           Install/update channel: "release" (default) or "head"
 #   IMP_VERSION           Release tag (e.g. v0.4.0) or "latest" (default: latest)
 #   IMP_INSTALL_DIR       Destination directory for `imp` (default: $HOME/.local/bin)
+#   IMP_SRC_DIR           Managed git checkout for --head (default: $HOME/.local/share/impromptu/src)
 #   IMP_RELEASE_BASE_URL  Release base URL (default: https://github.com/danielsuo/impromptu/releases)
 #                         Expects <base>/download/<tag>/<file> and <base>/latest/download/<file>
 #   IMP_SKIP_DEPS         Set to 1/true to skip prerequisite installation
 #   IMP_NO_MODIFY_PATH    Set to 1/true to skip updating shell profile PATH
-#   IMP_NO_SETUP          Set to 1/true to skip automatic first-time `imp setup`
-#   GITHUB_TOKEN/GH_TOKEN Optional token for private-repo GitHub API release downloads
-#                         (used only when IMP_RELEASE_BASE_URL is unset; never placed in argv)
+#   IMP_NO_SETUP          Set to 1/true to skip automatic first-time `imp setup` and Tailscale auto-discovery
+#   IMP_NO_TAILSCALE      Set to 1/true to skip automatic Tailscale discovery (same as --no-tailscale)
+#   TAILSCALE_AUTHKEY     Optional Tailscale auth key for logged-out --tailscale (never in argv)
+#   GITHUB_TOKEN/GH_TOKEN Optional token for private-repo GitHub downloads/clones
+#                         (used only for the default repo; never placed in argv)
 
 # Wrap the entire script so a truncated piped download never executes.
 {
@@ -26,14 +30,31 @@ IMP_DEFAULT_BASE_URL="https://github.com/${IMP_REPO}/releases"
 IMP_DEFAULT_GIT_URL="https://github.com/${IMP_REPO}.git"
 IMP_DEFAULT_BRANCH="main"
 IMP_GITHUB_API_BASE="https://api.github.com/repos/${IMP_REPO}"
+IMP_TAILSCALE_INSTALL_URL="https://tailscale.com/install.sh"
+IMP_TAILSCALE_DNS_ADMIN_URL="https://login.tailscale.com/admin/dns"
+IMP_TAILSCALE_DEFAULT_APP_CLI="/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+IMP_TAILSCALE_PROBE_TIMEOUT_SECS=2
+IMP_RUSTUP_INIT_URL="https://sh.rustup.rs"
+IMP_PATH_BEGIN="# >>> impromptu >>>"
+IMP_PATH_END="# <<< impromptu <<<"
 IMP_DEFAULT_PORT=7700
 IMP_DEFAULT_HTTPS_PORT=443
 IMP_MIN_GLIBC_MAJOR=2
 IMP_MIN_GLIBC_MINOR=39
+IMP_MIN_RUST_MAJOR=1
+IMP_MIN_RUST_MINOR=93
 
 IMP_INVOKED_AS="${0:-}"
+IMP_DISTRO=""
+IMP_DISTRO_LIKE=""
 IMP_TMP_DIR=""
 IMP_STAGED_BIN=""
+IMP_STAGED_META=""
+IMP_STAGED_PROFILE=""
+IMP_STAGED_SRC=""
+IMP_INSTALLED_CHANNEL=""
+IMP_INSTALLED_SOURCE_DIR=""
+IMP_INSTALLED_GIT_URL=""
 IMP_APT_UPDATED=0
 IMP_ASSUME_YES=0
 
@@ -54,6 +75,15 @@ cleanup() {
   if [ -n "${IMP_STAGED_BIN}" ] && [ -e "${IMP_STAGED_BIN}" ]; then
     rm -f "${IMP_STAGED_BIN}" 2>/dev/null || true
   fi
+  if [ -n "${IMP_STAGED_META}" ] && [ -e "${IMP_STAGED_META}" ]; then
+    rm -f "${IMP_STAGED_META}" 2>/dev/null || true
+  fi
+  if [ -n "${IMP_STAGED_PROFILE}" ] && [ -e "${IMP_STAGED_PROFILE}" ]; then
+    rm -f "${IMP_STAGED_PROFILE}" 2>/dev/null || true
+  fi
+  if [ -n "${IMP_STAGED_SRC}" ] && [ -d "${IMP_STAGED_SRC}" ]; then
+    rm -rf "${IMP_STAGED_SRC}" 2>/dev/null || true
+  fi
   if [ -n "${IMP_TMP_DIR}" ] && [ -d "${IMP_TMP_DIR}" ]; then
     rm -rf "${IMP_TMP_DIR}" 2>/dev/null || true
   fi
@@ -62,56 +92,80 @@ cleanup() {
 usage() {
   cat <<EOF
 Install the standalone Impromptu (imp) server binary and initialize local config/state
-on macOS (arm64/x86_64) or Linux (x86_64/arm64), with strictly opt-in host add-ons.
+on macOS (arm64/x86_64) or Linux (x86_64/arm64), auto-configuring private HTTPS when
+Tailscale is already running (opt out with --no-tailscale).
 
 Usage:
   install.sh [OPTIONS]
 
 Core install options:
+  --release             Install a SHA-256-verified GitHub Release binary (default) and pin
+                        install.toml to channel = "release" to track new GitHub Releases
+  --head                Clone or fast-forward a managed git checkout of ${IMP_DEFAULT_BRANCH} HEAD, build
+                        with Cargo, and pin install.toml to channel = "head" (tracks origin/${IMP_DEFAULT_BRANCH})
+  --channel <CHANNEL>   Select install/update channel: "release" (default) or "head"
+  --src-dir <DIR>       Managed git checkout path for --head
+                        (default: \${XDG_DATA_HOME:-\$HOME/.local/share}/impromptu/src)
   --version <TAG>       Install a specific semver tag (e.g. v0.4.0) or "latest"
   --prefix <DIR>        Install prefix (installs binary to <DIR>/bin/imp; default: \$HOME/.local)
   --install-dir <DIR>   Exact binary directory (default: \$HOME/.local/bin; mutually exclusive with --prefix)
-  --head                Fetch and build the latest ${IMP_DEFAULT_BRANCH} HEAD from GitHub with Cargo
-                        (works before any release is cut, both piped and locally)
   --from-source         Build imp from source with Cargo (uses local checkout if run inside one,
-                        otherwise fetches ${IMP_DEFAULT_BRANCH} HEAD or --version <TAG> from GitHub)
-  --port <PORT>         Local loopback port for UI/service/Tailscale (1-65535; default: ${IMP_DEFAULT_PORT})
+                        otherwise clones ${IMP_DEFAULT_BRANCH} HEAD or fetches --version <TAG> from GitHub)
+  --port, --ui-port <PORT>
+                        Local loopback port for UI/service/Tailscale (1-65535; default: ${IMP_DEFAULT_PORT})
   --dry-run             Print planned actions without writing files or running host commands
   -y, --yes             Run non-interactively (assume yes; never block on interactive prompts)
   --skip-deps           Skip checking/installing host packages via package manager
   --no-modify-path      Do not update shell profile files to add install dir to PATH
-  --no-setup            Skip automatic interactive 'imp setup' on first-time install
+  --no-setup            Skip automatic interactive 'imp setup' and Tailscale auto-discovery
   -h, --help            Show this help message
 
-Optional local-hosting add-ons (never enabled unless passed):
+Local-hosting add-ons (--with-service and --pair are strictly opt-in):
   --with-service        Install & start a user service (systemd --user on Linux, launchd on macOS)
                         serving imp ui + SQLite imp store on 127.0.0.1:<port>
-  --with-tailscale      Configure private HTTPS access via 'tailscale serve --bg --https=<https-port> http://127.0.0.1:<port>'
-                        (requires an installed, logged-in tailscale CLI; never downloads third-party binaries)
-  --https-port <PORT>   Tailscale Serve HTTPS port forwarded to 'imp setup tailscale' (1-65535; default: ${IMP_DEFAULT_HTTPS_PORT})
+  --tailscale, --with-tailscale
+                        Strictly configure private tailnet HTTPS via 'tailscale serve --bg --https=<https-port> http://127.0.0.1:<port>'
+                        (reuses an already-running node with zero re-auth, runs 'tailscale up' when logged out,
+                        and prompts before installing Tailscale only on an interactive TTY; never enables Funnel).
+                        Without this flag, an already-running Tailscale node is auto-discovered non-fatally.
+  --no-tailscale        Skip automatic Tailscale discovery and keep Impromptu localhost-only
+                        (mutually exclusive with --tailscale / --with-tailscale)
+  --tailscale-port, --https-port <PORT>
+                        Tailscale Serve HTTPS port forwarded to 'imp setup tailscale' (1-65535; default: ${IMP_DEFAULT_HTTPS_PORT})
+  --tailscale-authkey-file <PATH>
+                        Read a Tailscale auth key from a file when logged out (passed via --auth-key=file:<PATH>;
+                        requires --tailscale; raw keys on argv are rejected)
   --pair                After install (and service startup if --with-service), run 'imp pair' on an interactive TTY
                         to render a mobile/PWA pairing QR and 8-char code (skipped on --yes or non-TTY)
 
 Environment variables:
+  IMP_CHANNEL           Same as --channel ("release" or "head"; default: release)
   IMP_VERSION           Same as --version (default: latest)
   IMP_PREFIX            Same as --prefix (installs to <DIR>/bin)
   IMP_INSTALL_DIR       Same as --install-dir (default: \$HOME/.local/bin)
-  IMP_HEAD              Set to 1 or true to fetch and build remote ${IMP_DEFAULT_BRANCH} HEAD (same as --head)
+  IMP_HEAD              Set to 1 or true to clone/update and build remote ${IMP_DEFAULT_BRANCH} HEAD (same as --head)
+  IMP_SRC_DIR           Same as --src-dir (default: \${XDG_DATA_HOME:-\$HOME/.local/share}/impromptu/src)
   IMP_FROM_SOURCE       Set to 1 or true to build from source with Cargo (same as --from-source)
   IMP_SOURCE_DIR        Local Impromptu source checkout for --from-source (auto-detected when run locally)
   IMP_GIT_URL           Git clone URL when building remote source (default: ${IMP_DEFAULT_GIT_URL})
   IMP_SOURCE_ARCHIVE_URL  Optional .tar.gz source archive URL (https:// or file://) for --head/--from-source
-  IMP_PORT              Same as --port (default: ${IMP_DEFAULT_PORT})
-  IMP_HTTPS_PORT        Same as --https-port (default: ${IMP_DEFAULT_HTTPS_PORT})
+  IMP_PORT, IMP_UI_PORT Same as --port / --ui-port (default: ${IMP_DEFAULT_PORT})
+  IMP_TAILSCALE         Set to 1 or true to enable --tailscale (also IMP_WITH_TAILSCALE)
+  IMP_NO_TAILSCALE      Set to 1 or true to skip automatic Tailscale discovery (same as --no-tailscale)
+  IMP_TAILSCALE_PORT, IMP_HTTPS_PORT
+                        Same as --tailscale-port / --https-port (default: ${IMP_DEFAULT_HTTPS_PORT})
+  IMP_TAILSCALE_AUTHKEY_FILE
+                        Same as --tailscale-authkey-file
+  TAILSCALE_AUTHKEY     Optional Tailscale auth key when logged out (written to a 0600 temp file, never in argv)
   IMP_PAIR              Set to 1 or true to enable --pair after install on an interactive TTY
   IMP_RELEASE_BASE_URL  Override release base URL (default: ${IMP_DEFAULT_BASE_URL})
                         Supports https://, http://, and file:// using the layout:
                         <base>/download/<tag>/<asset> and <base>/latest/download/<asset>
   IMP_SKIP_DEPS         Set to 1 or true to skip package-manager prerequisite installs
   IMP_NO_MODIFY_PATH    Set to 1 or true to leave shell profiles untouched
-  IMP_NO_SETUP          Set to 1 or true to skip automatic first-time 'imp setup'
-  GITHUB_TOKEN          Optional GitHub token for private-repo downloads (or GH_TOKEN);
-                        ignored when IMP_RELEASE_BASE_URL is set.
+  IMP_NO_SETUP          Set to 1 or true to skip automatic first-time 'imp setup' and Tailscale auto-discovery
+  GITHUB_TOKEN          Optional GitHub token for private-repo downloads/clones (or GH_TOKEN);
+                        ignored when IMP_RELEASE_BASE_URL or IMP_GIT_URL is set.
 EOF
 }
 
@@ -148,6 +202,16 @@ normalize_version() {
   printf '%s\n' "${nv_raw}"
 }
 
+detect_linux_distro() {
+  IMP_DISTRO=""
+  IMP_DISTRO_LIKE=""
+  dld_file="${IMP_OS_RELEASE_PATH:-/etc/os-release}"
+  [ -r "${dld_file}" ] || return 0
+  # Parse ID / ID_LIKE as data (never source /etc/os-release).
+  IMP_DISTRO="$(sed -n 's/^ID=//p' "${dld_file}" | head -n 1 | tr -d "\"'\r" | LC_ALL=C tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9._-')"
+  IMP_DISTRO_LIKE="$(sed -n 's/^ID_LIKE=//p' "${dld_file}" | head -n 1 | tr -d "\"'\r" | LC_ALL=C tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9._ -')"
+}
+
 detect_platform() {
   dp_uname_s="$(uname -s 2>/dev/null || true)"
   dp_uname_m="$(uname -m 2>/dev/null || true)"
@@ -173,8 +237,15 @@ detect_platform() {
   fi
 
   case "${IMP_OS}" in
-    linux) IMP_TARGET="${IMP_ARCH}-unknown-linux-gnu" ;;
-    darwin) IMP_TARGET="${IMP_ARCH}-apple-darwin" ;;
+    linux)
+      IMP_TARGET="${IMP_ARCH}-unknown-linux-gnu"
+      detect_linux_distro
+      ;;
+    darwin)
+      IMP_TARGET="${IMP_ARCH}-apple-darwin"
+      IMP_DISTRO="macos"
+      IMP_DISTRO_LIKE=""
+      ;;
   esac
 }
 
@@ -300,6 +371,30 @@ has_usable_git() {
   return 0
 }
 
+resolve_cc_bin() {
+  rcb_raw="${CC:-cc}"
+  rcb_bin="${rcb_raw#"${rcb_raw%%[![:space:]]*}"}"
+  rcb_bin="${rcb_bin%%[[:space:]]*}"
+  printf '%s\n' "${rcb_bin}"
+}
+
+has_usable_cc() {
+  huc_bin="$(resolve_cc_bin)"
+  if [ -z "${huc_bin}" ] || ! has_cmd "${huc_bin}"; then
+    return 1
+  fi
+  if [ "${IMP_OS}" = "darwin" ] && has_cmd xcode-select; then
+    case "$(command -v "${huc_bin}")" in
+      /usr/bin/cc|/usr/bin/clang)
+        # Avoid invoking the macOS CLT shim when Command Line Tools are absent.
+        xcode-select -p >/dev/null 2>&1
+        return $?
+        ;;
+    esac
+  fi
+  return 0
+}
+
 detect_pkg_manager() {
   if [ "${IMP_OS}" = "darwin" ]; then
     if has_cmd brew; then
@@ -309,6 +404,22 @@ detect_pkg_manager() {
     printf '\n'
     return 0
   fi
+  # Prefer the native package manager for the /etc/os-release distro family when present.
+  for dpm_id in ${IMP_DISTRO} ${IMP_DISTRO_LIKE}; do
+    dpm_cands=""
+    case "${dpm_id}" in
+      debian|ubuntu|linuxmint|pop|raspbian|kali|elementary|zorin|devuan) dpm_cands="apt-get" ;;
+      fedora|rhel|centos|rocky|almalinux|ol|amzn|nobara) dpm_cands="dnf yum" ;;
+      arch|manjaro|endeavouros|artix|cachyos|garuda) dpm_cands="pacman" ;;
+      alpine|postmarketos) dpm_cands="apk" ;;
+    esac
+    for dpm_mgr in ${dpm_cands}; do
+      if has_cmd "${dpm_mgr}"; then
+        printf '%s\n' "${dpm_mgr}"
+        return 0
+      fi
+    done
+  done
   for dpm_mgr in apt-get dnf yum pacman apk; do
     if has_cmd "${dpm_mgr}"; then
       printf '%s\n' "${dpm_mgr}"
@@ -322,8 +433,25 @@ map_dep_to_pkg() {
   mdp_mgr="$1"
   mdp_dep="$2"
   case "${mdp_dep}" in
-    curl|tar|gzip|bash|git)
+    curl|tar|gzip|bash|git|cmake)
       printf '%s\n' "${mdp_dep}"
+      ;;
+    cc)
+      case "${mdp_mgr}" in
+        apt-get) printf 'build-essential\n' ;;
+        dnf|yum) printf 'gcc gcc-c++ make\n' ;;
+        pacman) printf 'base-devel\n' ;;
+        apk) printf 'build-base\n' ;;
+        *) printf '\n' ;;
+      esac
+      ;;
+    pkg-config)
+      case "${mdp_mgr}" in
+        apt-get|brew) printf 'pkg-config\n' ;;
+        dnf|yum) printf 'pkgconf-pkg-config\n' ;;
+        pacman|apk) printf 'pkgconf\n' ;;
+        *) printf '\n' ;;
+      esac
       ;;
     ca-certificates)
       if [ "${mdp_mgr}" = "brew" ]; then
@@ -461,6 +589,7 @@ format_install_hint() {
 run_with_priv() {
   rwp_mode="$1"
   shift
+  # shellcheck disable=SC2024
   case "${rwp_mode}" in
     direct) "$@" ;;
     sudo-n) sudo -n "$@" ;;
@@ -547,9 +676,110 @@ map_deps_to_pkgs() {
   mdps_out=""
   for mdps_dep in ${mdps_deps}; do
     mdps_pkg="$(map_dep_to_pkg "${mdps_mgr}" "${mdps_dep}")"
-    mdps_out="$(append_unique "${mdps_out}" "${mdps_pkg}")"
+    for mdps_one in ${mdps_pkg}; do
+      mdps_out="$(append_unique "${mdps_out}" "${mdps_one}")"
+    done
   done
   printf '%s\n' "${mdps_out}"
+}
+
+can_auto_install_deps() {
+  [ "${IMP_ASSUME_YES}" = "1" ] || { [ -z "${CI:-}" ] && has_interactive_tty; }
+}
+
+format_sudo_hint() {
+  fsh_mgr="$1"
+  fsh_hint="$2"
+  if [ "${fsh_mgr}" = "apt-get" ]; then
+    printf "sudo sh -c '%s'\n" "${fsh_hint}"
+  else
+    printf 'sudo %s\n' "${fsh_hint}"
+  fi
+}
+
+install_required_deps() {
+  ird_mgr="$1"
+  ird_deps="$2"
+  [ -n "${ird_deps}" ] || return 0
+
+  if [ -z "${ird_mgr}" ]; then
+    if [ "${IMP_OS}" = "darwin" ]; then
+      die "missing required prerequisites (${ird_deps}) and Homebrew (brew) was not found. Install them manually (or install Homebrew from https://brew.sh) and re-run."
+    fi
+    die "missing required prerequisites (${ird_deps}) and no supported package manager (apt-get, dnf, yum, pacman, apk) was found. Install them manually and re-run."
+  fi
+  ird_pkgs="$(map_deps_to_pkgs "${ird_mgr}" "${ird_deps}")"
+  if [ -z "${ird_pkgs}" ]; then
+    die "missing required prerequisites (${ird_deps}) with no package mapping for ${ird_mgr}. Install them manually or build from source: cargo build --release -p impromptu --bin imp"
+  fi
+  ird_hint="$(format_install_hint "${ird_mgr}" "${ird_pkgs}")"
+  ird_allow_prompt=1
+  if [ "${IMP_ASSUME_YES}" = "1" ]; then
+    ird_allow_prompt=0
+  fi
+  ird_priv="$(resolve_priv_mode "${ird_mgr}" "${ird_allow_prompt}")"
+  case "${ird_priv}" in
+    direct|sudo-n|sudo-tty)
+      if ! can_auto_install_deps; then
+        ird_cmd="${ird_hint}"
+        if [ "${ird_priv}" != "direct" ]; then
+          ird_cmd="$(format_sudo_hint "${ird_mgr}" "${ird_hint}")"
+        fi
+        die "missing required prerequisites (${ird_pkgs}); running non-interactively without --yes. Run: ${ird_cmd} (or re-run with --yes)."
+      fi
+      log "Installing missing required prerequisites via ${ird_mgr}: ${ird_pkgs}"
+      if ! install_pkg_list "${ird_mgr}" "${ird_priv}" "${ird_pkgs}"; then
+        die "failed to install required prerequisites (${ird_pkgs}). Run manually and retry: ${ird_hint}"
+      fi
+      ;;
+    brew-root)
+      die "missing required prerequisites (${ird_pkgs}); refusing to run Homebrew as root. Re-run as a non-root user or run: ${ird_hint}"
+      ;;
+    no-sudo)
+      die "missing required prerequisites (${ird_pkgs}), running as non-root without sudo. Run as root: ${ird_hint}"
+      ;;
+    sudo-unavail)
+      die "missing required prerequisites (${ird_pkgs}), and non-interactive sudo is unavailable. Run with privileges: $(format_sudo_hint "${ird_mgr}" "${ird_hint}")"
+      ;;
+  esac
+}
+
+install_optional_deps() {
+  iod_mgr="$1"
+  iod_deps="$2"
+  [ -n "${iod_deps}" ] || return 0
+
+  if [ -z "${iod_mgr}" ]; then
+    if [ "${IMP_OS}" = "darwin" ]; then
+      warn "Skipping optional tools (${iod_deps}); install Xcode Command Line Tools (xcode-select --install) or Homebrew if you use git-backed plugins or workspaces."
+    else
+      warn "Skipping optional tools (${iod_deps}); no supported package manager detected (used for git plugins/workspaces, process inspection, and Linux unshare/prlimit sandboxing)."
+    fi
+    return 0
+  fi
+  iod_pkgs="$(map_deps_to_pkgs "${iod_mgr}" "${iod_deps}")"
+  [ -n "${iod_pkgs}" ] || return 0
+  iod_hint="$(format_install_hint "${iod_mgr}" "${iod_pkgs}")"
+  # Never prompt for a sudo password solely for optional tools.
+  iod_priv="$(resolve_priv_mode "${iod_mgr}" "0")"
+  case "${iod_priv}" in
+    direct|sudo-n)
+      if ! can_auto_install_deps; then
+        warn "Skipping optional tools (${iod_pkgs}) in non-interactive mode without --yes. Install with: ${iod_hint}"
+        return 0
+      fi
+      log "Installing optional tools via ${iod_mgr}: ${iod_pkgs}"
+      if ! install_pkg_list "${iod_mgr}" "${iod_priv}" "${iod_pkgs}"; then
+        warn "Could not install optional tools (${iod_pkgs}); continuing. Install later with: ${iod_hint}"
+      fi
+      ;;
+    brew-root)
+      warn "Skipping optional tools (${iod_pkgs}); Homebrew cannot run as root. Install as a non-root user: ${iod_hint}"
+      ;;
+    *)
+      warn "Skipping optional tools (${iod_pkgs}) without root/passwordless sudo. Install later if needed: ${iod_hint}"
+      ;;
+  esac
 }
 
 ensure_prerequisites() {
@@ -584,78 +814,234 @@ ensure_prerequisites() {
   fi
 
   ep_mgr="$(detect_pkg_manager)"
-
   if [ -n "${ep_req}" ]; then
-    if [ -z "${ep_mgr}" ]; then
-      if [ "${IMP_OS}" = "darwin" ]; then
-        die "missing required prerequisites (${ep_req}) and Homebrew (brew) was not found. Install them manually (or install Homebrew from https://brew.sh) and re-run."
-      fi
-      die "missing required prerequisites (${ep_req}) and no supported package manager (apt-get, dnf, yum, pacman, apk) was found. Install them manually and re-run."
-    fi
-    ep_req_pkgs="$(map_deps_to_pkgs "${ep_mgr}" "${ep_req}")"
-    if [ -z "${ep_req_pkgs}" ]; then
-      die "missing required prerequisites (${ep_req}) with no package mapping for ${ep_mgr}. Install them manually or build from source: cargo build --release -p impromptu --bin imp"
-    fi
-    ep_hint="$(format_install_hint "${ep_mgr}" "${ep_req_pkgs}")"
-    ep_allow_prompt=1
-    if [ "${IMP_ASSUME_YES}" = "1" ]; then
-      ep_allow_prompt=0
-    fi
-    ep_priv="$(resolve_priv_mode "${ep_mgr}" "${ep_allow_prompt}")"
-    case "${ep_priv}" in
-      direct|sudo-n|sudo-tty)
-        log "Installing missing required prerequisites via ${ep_mgr}: ${ep_req_pkgs}"
-        if ! install_pkg_list "${ep_mgr}" "${ep_priv}" "${ep_req_pkgs}"; then
-          die "failed to install required prerequisites (${ep_req_pkgs}). Run manually and retry: ${ep_hint}"
-        fi
-        ;;
-      brew-root)
-        die "missing required prerequisites (${ep_req_pkgs}); refusing to run Homebrew as root. Re-run as a non-root user or run: ${ep_hint}"
-        ;;
-      no-sudo)
-        die "missing required prerequisites (${ep_req_pkgs}), running as non-root without sudo. Run as root: ${ep_hint}"
-        ;;
-      sudo-unavail)
-        die "missing required prerequisites (${ep_req_pkgs}), and non-interactive sudo is unavailable. Run with privileges: sudo sh -c '${ep_hint}'"
-        ;;
-    esac
+    install_required_deps "${ep_mgr}" "${ep_req}"
     ep_still="$(collect_missing_required "${ep_need_http}" "${ep_need_curl}")"
     if [ -n "${ep_still}" ]; then
       die "required prerequisites are still missing after installation: ${ep_still}"
     fi
   fi
+  install_optional_deps "${ep_mgr}" "${ep_opt}"
+}
 
-  if [ -n "${ep_opt}" ]; then
-    if [ -z "${ep_mgr}" ]; then
-      if [ "${IMP_OS}" = "darwin" ]; then
-        warn "Skipping optional tools (${ep_opt}); install Xcode Command Line Tools (xcode-select --install) or Homebrew if you use git-backed plugins or workspaces."
-      else
-        warn "Skipping optional tools (${ep_opt}); no supported package manager detected (used for git plugins/workspaces, process inspection, and Linux unshare/prlimit sandboxing)."
-      fi
-      return 0
+# Source-build native deps (from Cargo.toml/Cargo.lock & release.yml):
+# - libsqlite3-sys is bundled (rusqlite `bundled`) and TLS uses rustls/aws-lc-rs,
+#   so NO system OpenSSL or SQLite dev packages are required.
+# - cc (+ libc headers/make) is required for libsqlite3-sys and aws-lc-sys;
+#   cmake and pkg-config are installed alongside for aws-lc-sys fallback parity.
+collect_missing_build_required() {
+  cmbr_need_git="$1"
+  cmbr_need_archive="$2"
+  cmbr_need_http="$3"
+  cmbr_need_curl="$4"
+  cmbr_list=""
+
+  if [ "${cmbr_need_curl}" = "1" ]; then
+    if ! has_cmd curl; then
+      cmbr_list="$(append_unique "${cmbr_list}" "curl")"
     fi
-    ep_opt_pkgs="$(map_deps_to_pkgs "${ep_mgr}" "${ep_opt}")"
-    if [ -z "${ep_opt_pkgs}" ]; then
-      return 0
+  elif [ "${cmbr_need_http}" = "1" ]; then
+    if ! has_cmd curl && ! has_cmd wget; then
+      cmbr_list="$(append_unique "${cmbr_list}" "curl")"
     fi
-    ep_opt_hint="$(format_install_hint "${ep_mgr}" "${ep_opt_pkgs}")"
-    # Never prompt for a sudo password solely for optional tools.
-    ep_opt_priv="$(resolve_priv_mode "${ep_mgr}" "0")"
-    case "${ep_opt_priv}" in
-      direct|sudo-n)
-        log "Installing optional runtime tools via ${ep_mgr}: ${ep_opt_pkgs}"
-        if ! install_pkg_list "${ep_mgr}" "${ep_opt_priv}" "${ep_opt_pkgs}"; then
-          warn "Could not install optional tools (${ep_opt_pkgs}); continuing. Install later with: ${ep_opt_hint}"
-        fi
-        ;;
-      brew-root)
-        warn "Skipping optional tools (${ep_opt_pkgs}); Homebrew cannot run as root. Install as a non-root user: ${ep_opt_hint}"
-        ;;
-      *)
-        warn "Skipping optional tools (${ep_opt_pkgs}) without root/passwordless sudo. Install later if needed: ${ep_opt_hint}"
-        ;;
-    esac
   fi
+  if [ "${cmbr_need_git}" = "1" ] && ! has_usable_git; then
+    cmbr_list="$(append_unique "${cmbr_list}" "git")"
+  fi
+  if [ "${cmbr_need_archive}" = "1" ]; then
+    has_cmd tar || cmbr_list="$(append_unique "${cmbr_list}" "tar")"
+    has_cmd gzip || cmbr_list="$(append_unique "${cmbr_list}" "gzip")"
+  fi
+  if [ "${IMP_OS}" = "linux" ] && ! has_usable_cc; then
+    cmbr_list="$(append_unique "${cmbr_list}" "cc")"
+  fi
+  if ! has_ca_certs; then
+    cmbr_list="$(append_unique "${cmbr_list}" "ca-certificates")"
+  fi
+  if ! has_cmd bash; then
+    cmbr_list="$(append_unique "${cmbr_list}" "bash")"
+  fi
+  if [ "${IMP_OS}" = "linux" ] && ! has_libgcc; then
+    cmbr_list="$(append_unique "${cmbr_list}" "libgcc")"
+  fi
+  printf '%s\n' "${cmbr_list}"
+}
+
+collect_missing_build_optional() {
+  cmbo_list=""
+  if ! has_cmd cmake; then
+    cmbo_list="$(append_unique "${cmbo_list}" "cmake")"
+  fi
+  if ! has_cmd pkg-config; then
+    cmbo_list="$(append_unique "${cmbo_list}" "pkg-config")"
+  fi
+  for cmbo_dep in $(collect_missing_optional); do
+    cmbo_list="$(append_unique "${cmbo_list}" "${cmbo_dep}")"
+  done
+  printf '%s\n' "${cmbo_list}"
+}
+
+activate_cargo_env() {
+  ace_home="${CARGO_HOME:-}"
+  if [ -z "${ace_home}" ] && [ -n "${HOME:-}" ]; then
+    ace_home="${HOME}/.cargo"
+  fi
+  if ! has_cmd cargo && [ -n "${ace_home}" ]; then
+    if [ -f "${ace_home}/env" ]; then
+      # shellcheck source=/dev/null
+      . "${ace_home}/env"
+    fi
+    if ! has_cmd cargo && [ -x "${ace_home}/bin/cargo" ]; then
+      PATH="${ace_home}/bin:${PATH}"
+      export PATH
+    fi
+  fi
+}
+
+rustc_meets_msrv() {
+  if ! has_cmd rustc; then
+    return 0
+  fi
+  rmm_ver="$(rustc --version 2>/dev/null | sed -n 's/^rustc \([0-9][0-9]*\)\.\([0-9][0-9]*\)\..*/\1.\2/p' | head -n 1)"
+  [ -n "${rmm_ver}" ] || return 0
+  rmm_maj="${rmm_ver%%.*}"
+  rmm_min="${rmm_ver#*.}"
+  if [ "${rmm_maj}" -lt "${IMP_MIN_RUST_MAJOR}" ] || {
+    [ "${rmm_maj}" -eq "${IMP_MIN_RUST_MAJOR}" ] && [ "${rmm_min}" -lt "${IMP_MIN_RUST_MINOR}" ]
+  }; then
+    printf '%s\n' "${rmm_ver}"
+    return 1
+  fi
+  return 0
+}
+
+ensure_rust_toolchain() {
+  ert_skip="$1"
+  ert_cmd="curl --proto '=https' --tlsv1.2 -sSf ${IMP_RUSTUP_INIT_URL} | sh -s -- -y --no-modify-path"
+  activate_cargo_env
+
+  if ! has_cmd cargo; then
+    if [ "${ert_skip}" = "0" ] && can_auto_install_deps && has_cmd curl; then
+      log "Installing Rust toolchain (stable, >= ${IMP_MIN_RUST_MAJOR}.${IMP_MIN_RUST_MINOR}.0) via rustup (${IMP_RUSTUP_INIT_URL})..."
+      ert_script="${IMP_TMP_DIR}/rustup-init.sh"
+      curl --proto '=https' --tlsv1.2 -sSf -o "${ert_script}" "${IMP_RUSTUP_INIT_URL}" \
+        || die "failed to download rustup installer. Install Rust from https://rustup.rs ('${ert_cmd}') and re-run."
+      sh "${ert_script}" -y --no-modify-path --default-toolchain stable \
+        || die "rustup installation failed. Install Rust from https://rustup.rs ('${ert_cmd}') and re-run."
+      rm -f "${ert_script}"
+      activate_cargo_env
+      has_cmd cargo \
+        || die "cargo was still not found after running rustup. Source '\$HOME/.cargo/env' (see https://rustup.rs) and re-run."
+    elif [ "${ert_skip}" = "0" ] && ! can_auto_install_deps; then
+      die "cargo was not found in PATH; running non-interactively without --yes. Install Rust from https://rustup.rs with: ${ert_cmd} (or re-run with --yes)."
+    else
+      die "cargo was not found in PATH. Install a Rust toolchain (cargo + rustc) from https://rustup.rs with: ${ert_cmd} and re-run with --head or --from-source."
+    fi
+  fi
+
+  ert_old_ver=""
+  if ! ert_old_ver="$(rustc_meets_msrv)"; then
+    if [ "${ert_skip}" = "0" ] && has_cmd rustup && can_auto_install_deps; then
+      log "rustc ${ert_old_ver} is older than ${IMP_MIN_RUST_MAJOR}.${IMP_MIN_RUST_MINOR}.0; installing rustup 'stable' toolchain..."
+      rustup toolchain install stable --no-self-update \
+        || die "failed to install Rust stable via rustup. Run 'rustup update stable' and re-run."
+      RUSTUP_TOOLCHAIN="stable"
+      export RUSTUP_TOOLCHAIN
+      if ! ert_old_ver="$(rustc_meets_msrv)"; then
+        die "rustc ${ert_old_ver} is still older than required minimum ${IMP_MIN_RUST_MAJOR}.${IMP_MIN_RUST_MINOR}.0. Run 'rustup update stable' and re-run."
+      fi
+    else
+      die "rustc ${ert_old_ver} is older than required minimum ${IMP_MIN_RUST_MAJOR}.${IMP_MIN_RUST_MINOR}.0. Run 'rustup update stable' (see https://rustup.rs) and re-run (or pass --yes to install stable via rustup)."
+    fi
+  fi
+}
+
+ensure_c_compiler() {
+  ecc_skip="$1"
+  if has_usable_cc; then
+    return 0
+  fi
+  ecc_bin="$(resolve_cc_bin)"
+  if [ "${IMP_OS}" = "darwin" ]; then
+    if [ "${ecc_skip}" = "0" ] && [ "${IMP_ASSUME_YES}" = "0" ] && [ -z "${CI:-}" ] \
+      && has_interactive_tty && has_cmd xcode-select; then
+      log "Xcode Command Line Tools are missing; launching 'xcode-select --install'..."
+      xcode-select --install >/dev/null 2>&1 || true
+      if has_usable_cc; then
+        return 0
+      fi
+      die "Xcode Command Line Tools installation started. Complete the prompt (or run 'xcode-select --install') and re-run this installer."
+    fi
+    die "C compiler '${ecc_bin:-cc}' (Xcode Command Line Tools) was not found in PATH (required to compile bundled native dependencies). Run 'xcode-select --install' and re-run."
+  fi
+  die "C compiler '${ecc_bin:-cc}' was not found in PATH (required to compile bundled native dependencies). Install a C toolchain (e.g. build-essential on Debian/Ubuntu, gcc on Fedora/Arch, or build-base on Alpine) and re-run."
+}
+
+ensure_build_prerequisites() {
+  ebp_local_src="$1"
+  ebp_auth_token="$2"
+  ebp_skip="$3"
+
+  if [ "${ebp_skip}" = "1" ]; then
+    log "Skipping package-manager prerequisite checks (IMP_SKIP_DEPS=1)."
+    ensure_rust_toolchain 1
+    ensure_c_compiler 1
+    return 0
+  fi
+
+  activate_cargo_env
+  if [ "${IMP_OS}" = "darwin" ]; then
+    ensure_c_compiler 0
+  fi
+
+  ebp_need_git=0
+  ebp_need_archive=0
+  ebp_need_http=0
+  ebp_need_curl=0
+  if [ -z "${ebp_local_src}" ]; then
+    if [ -n "${IMP_SOURCE_ARCHIVE_URL:-}" ]; then
+      ebp_need_archive=1
+      case "${IMP_SOURCE_ARCHIVE_URL}" in
+        https://*) ebp_need_http=1 ;;
+      esac
+    elif [ -n "${ebp_auth_token}" ] && [ -z "${IMP_GIT_URL:-}" ] && ! has_usable_git; then
+      # Keep authenticated tarball fallback working when git cannot be installed.
+      ebp_need_archive=1
+      ebp_need_curl=1
+    else
+      ebp_need_git=1
+    fi
+  fi
+  if ! has_cmd cargo; then
+    ebp_need_curl=1
+  fi
+
+  ebp_req="$(collect_missing_build_required "${ebp_need_git}" "${ebp_need_archive}" "${ebp_need_http}" "${ebp_need_curl}")"
+  ebp_mgr="$(detect_pkg_manager)"
+  if [ -n "${ebp_req}" ]; then
+    ebp_batch="${ebp_req}"
+    if ! has_cmd cmake; then
+      ebp_batch="$(append_unique "${ebp_batch}" "cmake")"
+    fi
+    if ! has_cmd pkg-config; then
+      ebp_batch="$(append_unique "${ebp_batch}" "pkg-config")"
+    fi
+    install_required_deps "${ebp_mgr}" "${ebp_batch}"
+    ebp_still="$(collect_missing_build_required "${ebp_need_git}" "${ebp_need_archive}" "${ebp_need_http}" "${ebp_need_curl}")"
+    if [ -n "${ebp_still}" ]; then
+      die "required build prerequisites are still missing after installation: ${ebp_still}"
+    fi
+  fi
+
+  ebp_opt="$(collect_missing_build_optional)"
+  if [ -n "${ebp_opt}" ]; then
+    install_optional_deps "${ebp_mgr}" "${ebp_opt}"
+  elif [ -z "${ebp_req}" ]; then
+    log "All host build & runtime prerequisites are present (SQLite and rustls are bundled in imp)."
+  fi
+
+  ensure_rust_toolchain 0
+  ensure_c_compiler 0
 }
 
 # Downloads a URL to a destination path.
@@ -730,14 +1116,18 @@ fetch_url() {
   die "neither curl nor wget is available"
 }
 
-write_curl_auth_config() {
-  wcac_token="$1"
-  wcac_path="$2"
-  case "${wcac_token}" in
+validate_github_token() {
+  case "$1" in
     ""|*[!A-Za-z0-9._~+/=-]*)
       die "GITHUB_TOKEN/GH_TOKEN contains unexpected characters"
       ;;
   esac
+}
+
+write_curl_auth_config() {
+  wcac_token="$1"
+  wcac_path="$2"
+  validate_github_token "${wcac_token}"
   (
     umask 077
     printf 'header = "Authorization: Bearer %s"\n' "${wcac_token}" > "${wcac_path}"
@@ -754,19 +1144,25 @@ die_no_release() {
   die "release '${dnr_ver}' was not found (releases are published on vX.Y.Z tags or via ${dnr_repo_url}/actions -> Release -> Run workflow). Verify the tag exists and is published (not a draft), pass --from-source to build with Cargo, or set GITHUB_TOKEN/GH_TOKEN if the repository is private."
 }
 
-json_extract_tag_name() {
-  jet_file="$1"
-  tr -d '\r\n' < "${jet_file}" | awk '
+json_extract_string_field() {
+  jes_file="$1"
+  jes_key="$2"
+  tr -d '\r\n' < "${jes_file}" | awk -v key="${jes_key}" '
     {
-      if (match($0, /"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"/)) {
+      pat = "\"" key "\"[[:space:]]*:[[:space:]]*\"[^\"]+\""
+      if (match($0, pat)) {
         s = substr($0, RSTART, RLENGTH)
-        sub(/^"tag_name"[[:space:]]*:[[:space:]]*"/, "", s)
+        sub("^" "\"" key "\"[[:space:]]*:[[:space:]]*\"", "", s)
         sub(/"$/, "", s)
         print s
         exit 0
       }
     }
   '
+}
+
+json_extract_tag_name() {
+  json_extract_string_field "$1" "tag_name"
 }
 
 json_extract_asset_url() {
@@ -1100,12 +1496,12 @@ detect_local_source_dir() {
     */*)
       dls_dir="$(dirname "${IMP_INVOKED_AS}")"
       if [ -d "${dls_dir}" ]; then
-        dls_abs="$(cd "${dls_dir}" 2>/dev/null && pwd || true)"
+        dls_abs="$(if cd "${dls_dir}" 2>/dev/null; then pwd; fi)"
         if is_impromptu_source_dir "${dls_abs}"; then
           printf '%s\n' "${dls_abs}"
           return 0
         fi
-        dls_parent="$(cd "${dls_dir}/.." 2>/dev/null && pwd || true)"
+        dls_parent="$(if cd "${dls_dir}/.." 2>/dev/null; then pwd; fi)"
         if is_impromptu_source_dir "${dls_parent}"; then
           printf '%s\n' "${dls_parent}"
           return 0
@@ -1244,38 +1640,232 @@ fetch_remote_source() {
   extract_source_tarball "${frs_tar}" "${frs_dest}"
 }
 
+validate_git_url() {
+  vgu_url="$1"
+  case "${vgu_url}" in
+    https://*)
+      vgu_rest="${vgu_url#https://}"
+      vgu_auth="${vgu_rest%%/*}"
+      case "${vgu_auth}" in
+        ""|*@*)
+          die "IMP_GIT_URL must include a host and must not embed credentials (use GITHUB_TOKEN/GH_TOKEN instead)"
+          ;;
+      esac
+      ;;
+    file:///*|file://localhost/*)
+      ;;
+    *)
+      die "unsupported IMP_GIT_URL '${vgu_url}' (expected https:// or local file://)"
+      ;;
+  esac
+}
+
+is_safe_metadata_git_url() {
+  case "$1" in
+    ""|*[[:space:]]*|*'?'*|*'#'*|*\\*) return 1 ;;
+    https://*)
+      ism_rest="${1#https://}"
+      ism_auth="${ism_rest%%/*}"
+      case "${ism_auth}" in
+        ""|*@*) return 1 ;;
+      esac
+      return 0
+      ;;
+    file:///*|file://localhost/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+normalize_git_url() {
+  ngu_val="$(strip_trailing_slashes "$1")"
+  case "${ngu_val}" in
+    *.git) ngu_val="${ngu_val%.git}" ;;
+  esac
+  printf '%s\n' "${ngu_val}"
+}
+
+is_dir_empty() {
+  ide_dir="$1"
+  for ide_entry in "${ide_dir}"/* "${ide_dir}"/.[!.]* "${ide_dir}"/..?*; do
+    if [ -e "${ide_entry}" ] || [ -L "${ide_entry}" ]; then
+      return 1
+    fi
+  done
+  return 0
+}
+
+run_git_with_auth() {
+  rgwa_token="$1"
+  shift
+  if [ -z "${rgwa_token}" ]; then
+    GIT_TERMINAL_PROMPT=0 git "$@"
+    return $?
+  fi
+  validate_github_token "${rgwa_token}"
+  rgwa_tok_file="${IMP_TMP_DIR}/gh_git.tok"
+  rgwa_askpass="${IMP_TMP_DIR}/gh_askpass.sh"
+  (
+    umask 077
+    printf '%s\n' "${rgwa_token}" > "${rgwa_tok_file}"
+    cat > "${rgwa_askpass}" <<'EOF'
+#!/bin/sh
+case "${1:-}" in
+  *Username*|*username*) printf 'x-access-token\n' ;;
+  *) cat "${IMP_GH_TOK_FILE}" ;;
+esac
+EOF
+  )
+  chmod 600 "${rgwa_tok_file}"
+  chmod 700 "${rgwa_askpass}"
+  rgwa_rc=0
+  GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="${rgwa_askpass}" IMP_GH_TOK_FILE="${rgwa_tok_file}" \
+    git -c credential.helper= "$@" || rgwa_rc=$?
+  rm -f "${rgwa_tok_file}" "${rgwa_askpass}"
+  return "${rgwa_rc}"
+}
+
+sync_head_checkout() {
+  shc_dir="$(strip_trailing_slashes "$1")"
+  shc_url="$2"
+  shc_branch="$3"
+  shc_token="$4"
+
+  validate_git_url "${shc_url}"
+  if [ -L "${shc_dir}" ]; then
+    die "managed source path ${shc_dir} is a symlink; pass a regular directory via --src-dir."
+  fi
+
+  if [ -e "${shc_dir}" ]; then
+    if [ ! -d "${shc_dir}" ]; then
+      die "managed source path ${shc_dir} exists and is not a directory."
+    fi
+    if [ -e "${shc_dir}/.git" ]; then
+      if ! git -C "${shc_dir}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        die "managed source path ${shc_dir} is not a valid git working tree."
+      fi
+      shc_origin="$(git -C "${shc_dir}" remote get-url origin 2>/dev/null || true)"
+      if [ -z "${shc_origin}" ] || [ "$(normalize_git_url "${shc_origin}")" != "$(normalize_git_url "${shc_url}")" ]; then
+        die "managed checkout ${shc_dir} has origin '${shc_origin:-<none>}', expected '${shc_url}'. Pass --src-dir <DIR> (or IMP_GIT_URL) to avoid updating an unrelated repository."
+      fi
+      shc_status="$(git -C "${shc_dir}" status --porcelain 2>&1)" \
+        || die "failed to inspect git status in ${shc_dir}"
+      if [ -n "${shc_status}" ]; then
+        die "managed checkout ${shc_dir} has uncommitted or untracked changes; refusing to overwrite local edits. Commit, stash, or clean your changes in ${shc_dir} (or pass a different --src-dir) and re-run."
+      fi
+      log "Updating managed Impromptu checkout in ${shc_dir} (origin/${shc_branch})..."
+      run_git_with_auth "${shc_token}" -C "${shc_dir}" fetch origin "${shc_branch}" \
+        || die "git fetch failed in ${shc_dir} (origin/${shc_branch}). Set GITHUB_TOKEN/GH_TOKEN if the repository is private."
+      if git -C "${shc_dir}" show-ref --verify --quiet "refs/heads/${shc_branch}"; then
+        git -C "${shc_dir}" checkout -q "${shc_branch}" \
+          || die "git checkout ${shc_branch} failed in ${shc_dir}; resolve any local git state and re-run."
+      else
+        git -C "${shc_dir}" checkout -q -b "${shc_branch}" --track "origin/${shc_branch}" \
+          || die "git checkout -b ${shc_branch} origin/${shc_branch} failed in ${shc_dir}; resolve any local git state and re-run."
+      fi
+      run_git_with_auth "${shc_token}" -C "${shc_dir}" pull --ff-only origin "${shc_branch}" \
+        || die "git pull --ff-only failed in ${shc_dir}: local '${shc_branch}' could not fast-forward to origin/${shc_branch}. Refusing to reset local commits; reconcile ${shc_dir} manually (or pass a different --src-dir) and re-run."
+      is_impromptu_source_dir "${shc_dir}" \
+        || die "checkout ${shc_dir} does not contain Cargo.toml and imp/Cargo.toml"
+      return 0
+    fi
+    if ! is_dir_empty "${shc_dir}"; then
+      die "managed source directory ${shc_dir} already exists and is not a git checkout; refusing to overwrite it. Choose another path with --src-dir <DIR>."
+    fi
+  fi
+
+  shc_parent="$(dirname "${shc_dir}")"
+  mkdir -p "${shc_parent}" || die "could not create parent directory ${shc_parent}"
+  IMP_STAGED_SRC="$(mktemp -d "${shc_parent}/.impromptu-src.tmp.XXXXXX")" \
+    || die "could not create staging directory in ${shc_parent}"
+  log "Cloning ${shc_url} (${shc_branch}) into ${shc_dir}..."
+  run_git_with_auth "${shc_token}" clone --branch "${shc_branch}" -- "${shc_url}" "${IMP_STAGED_SRC}" \
+    || die "git clone failed for ${shc_url} (ref ${shc_branch}). Set GITHUB_TOKEN/GH_TOKEN if the repository is private."
+  is_impromptu_source_dir "${IMP_STAGED_SRC}" \
+    || die "cloned repository does not contain Cargo.toml and imp/Cargo.toml"
+  if [ -d "${shc_dir}" ]; then
+    is_dir_empty "${shc_dir}" \
+      || die "managed source directory ${shc_dir} became non-empty during clone; aborting."
+    rm -r "${shc_dir}"
+  fi
+  mv "${IMP_STAGED_SRC}" "${shc_dir}" \
+    || die "could not move cloned checkout into ${shc_dir}"
+  IMP_STAGED_SRC=""
+}
+
 build_from_source_and_install() {
   bfs_src="$1"
   bfs_version="$2"
   bfs_install_dir="$3"
   bfs_auth_token="$4"
+  bfs_managed_src="${5:-}"
   bfs_is_remote=0
+  IMP_INSTALLED_SOURCE_DIR=""
+  IMP_INSTALLED_GIT_URL=""
 
-  if ! has_cmd cargo && [ -n "${HOME:-}" ] && [ -x "${HOME}/.cargo/bin/cargo" ]; then
-    PATH="${HOME}/.cargo/bin:${PATH}"
-    export PATH
-  fi
-  if ! has_cmd cargo; then
-    die "cargo was not found in PATH. Install a Rust toolchain from https://rustup.rs and re-run with --head or --from-source."
-  fi
-  bfs_cc_raw="${CC:-cc}"
-  bfs_cc_bin="${bfs_cc_raw#"${bfs_cc_raw%%[![:space:]]*}"}"
-  bfs_cc_bin="${bfs_cc_bin%%[[:space:]]*}"
-  if [ -z "${bfs_cc_bin}" ] || ! has_cmd "${bfs_cc_bin}"; then
-    if [ "${IMP_OS}" = "darwin" ]; then
-      die "C compiler '${bfs_cc_bin:-cc}' was not found in PATH (required to compile bundled native dependencies). Run 'xcode-select --install' and re-run."
-    fi
-    die "C compiler '${bfs_cc_bin:-cc}' was not found in PATH (required to compile bundled native dependencies). Install a C toolchain (e.g. build-essential on Debian/Ubuntu, gcc on Fedora/Arch, or build-base on Alpine) and re-run."
-  fi
+  activate_cargo_env
+  ensure_rust_toolchain 1
+  ensure_c_compiler 1
 
   if [ -z "${bfs_src}" ]; then
     bfs_is_remote=1
-    bfs_src="${IMP_TMP_DIR}/src"
-    fetch_remote_source "${bfs_src}" "${bfs_version}" "${bfs_auth_token}"
+    if [ "${bfs_version}" = "latest" ]; then
+      IMP_INSTALLED_CHANNEL="head"
+      if [ -n "${IMP_SOURCE_ARCHIVE_URL:-}" ]; then
+        bfs_src="${IMP_TMP_DIR}/src"
+        fetch_remote_source "${bfs_src}" "${bfs_version}" "${bfs_auth_token}"
+        warn "Installed from source archive without a managed git checkout; automatic origin/${IMP_DEFAULT_BRANCH} update tracking is disabled."
+      elif has_usable_git; then
+        [ -n "${bfs_managed_src}" ] \
+          || die "HOME is unset; pass --src-dir or IMP_SRC_DIR to place the managed --head git checkout."
+        bfs_git_url="${IMP_GIT_URL:-${IMP_DEFAULT_GIT_URL}}"
+        sync_head_checkout "${bfs_managed_src}" "${bfs_git_url}" "${IMP_DEFAULT_BRANCH}" "${bfs_auth_token}"
+        bfs_src="$(cd "${bfs_managed_src}" && pwd)"
+        IMP_INSTALLED_SOURCE_DIR="${bfs_src}"
+        IMP_INSTALLED_GIT_URL="${bfs_git_url}"
+      elif [ -n "${bfs_auth_token}" ] && [ -z "${IMP_GIT_URL:-}" ]; then
+        bfs_src="${IMP_TMP_DIR}/src"
+        fetch_remote_source "${bfs_src}" "${bfs_version}" "${bfs_auth_token}"
+        warn "git was not found; built from GitHub API tarball without a managed checkout. Install git and re-run --head to track origin/${IMP_DEFAULT_BRANCH}."
+      else
+        die "git is required to clone and track ${IMP_GIT_URL:-${IMP_DEFAULT_GIT_URL}} (${IMP_DEFAULT_BRANCH} HEAD). Install git (e.g. 'xcode-select --install' on macOS or your distro's git package) and re-run, or set IMP_SOURCE_ARCHIVE_URL for a one-off archive build."
+      fi
+    else
+      IMP_INSTALLED_CHANNEL="release"
+      bfs_src="${IMP_TMP_DIR}/src"
+      fetch_remote_source "${bfs_src}" "${bfs_version}" "${bfs_auth_token}"
+    fi
+  elif [ "${bfs_version}" != "latest" ]; then
+    IMP_INSTALLED_CHANNEL="release"
+  else
+    IMP_INSTALLED_CHANNEL="head"
+    if [ -e "${bfs_src}/.git" ] && has_usable_git; then
+      bfs_local_origin="$(git -C "${bfs_src}" remote get-url origin 2>/dev/null || true)"
+      if [ -n "${bfs_local_origin}" ]; then
+        IMP_INSTALLED_SOURCE_DIR="${bfs_src}"
+        if is_safe_metadata_git_url "${bfs_local_origin}"; then
+          IMP_INSTALLED_GIT_URL="${bfs_local_origin}"
+        fi
+      fi
+    fi
+  fi
+
+  # The OSS git export omits Cargo.lock (gitignored), so a persistent --head
+  # checkout generates an untracked lockfile on its first build. Only pass
+  # --locked when Cargo.lock is tracked by git (or outside a git checkout) so
+  # later fast-forwards that update Cargo.toml do not fail on a stale lockfile.
+  bfs_use_locked=0
+  if [ -f "${bfs_src}/Cargo.lock" ]; then
+    if [ -e "${bfs_src}/.git" ] && has_usable_git; then
+      if git -C "${bfs_src}" ls-files --error-unmatch Cargo.lock >/dev/null 2>&1; then
+        bfs_use_locked=1
+      fi
+    else
+      bfs_use_locked=1
+    fi
   fi
 
   log "Building imp from source (${bfs_src})..."
-  if [ -f "${bfs_src}/Cargo.lock" ]; then
+  if [ "${bfs_use_locked}" = "1" ]; then
     cargo build --release --locked --manifest-path "${bfs_src}/Cargo.toml" \
       -p impromptu --features ui --bin imp \
       || die "cargo build failed in ${bfs_src}"
@@ -1306,8 +1896,10 @@ resolve_user_paths() {
   IMP_CFG_BASE=""
   IMP_CFG_DIR=""
   IMP_CFG_PATH=""
+  IMP_INSTALL_META_PATH=""
   IMP_STATE_DIR=""
   IMP_STORE_PATH=""
+  IMP_DEFAULT_SRC_DIR=""
 
   # Match impromptu_core::config::default_config_path(): XDG_CONFIG_HOME when set,
   # otherwise ~/Library/Application Support on macOS and ~/.config on Linux.
@@ -1324,6 +1916,7 @@ resolve_user_paths() {
   if [ -n "${IMP_CFG_BASE}" ]; then
     IMP_CFG_DIR="${IMP_CFG_BASE}/impromptu"
     IMP_CFG_PATH="${IMP_CFG_DIR}/config.toml"
+    IMP_INSTALL_META_PATH="${IMP_CFG_DIR}/install.toml"
   fi
 
   if [ -n "${XDG_STATE_HOME:-}" ]; then
@@ -1333,6 +1926,12 @@ resolve_user_paths() {
   fi
   if [ -n "${IMP_STATE_DIR}" ]; then
     IMP_STORE_PATH="${IMP_STATE_DIR}/store.db"
+  fi
+
+  if [ -n "${XDG_DATA_HOME:-}" ]; then
+    IMP_DEFAULT_SRC_DIR="$(strip_trailing_slashes "${XDG_DATA_HOME}")/impromptu/src"
+  elif [ -n "${HOME:-}" ]; then
+    IMP_DEFAULT_SRC_DIR="$(strip_trailing_slashes "${HOME}")/.local/share/impromptu/src"
   fi
 }
 
@@ -1461,6 +2060,89 @@ EOF
   fi
 }
 
+toml_require_single_line() {
+  trs_val="$1"
+  trs_label="$2"
+  if printf '%s' "${trs_val}" | LC_ALL=C grep -q '[[:cntrl:]]'; then
+    die "${trs_label} must not contain control characters"
+  fi
+  case "${trs_val}" in
+    *'
+'*)
+      die "${trs_label} must be a single line"
+      ;;
+  esac
+}
+
+write_install_metadata() {
+  wim_channel="$1"
+  wim_install_dir="$2"
+  wim_version="$3"
+  wim_base_url="$4"
+  wim_source_dir="$5"
+  wim_git_url="$6"
+
+  resolve_user_paths
+  if [ -z "${IMP_CFG_DIR}" ] || [ -z "${IMP_INSTALL_META_PATH}" ]; then
+    return 0
+  fi
+  if [ ! -d "${IMP_CFG_DIR}" ]; then
+    (umask 077 && mkdir -p "${IMP_CFG_DIR}") \
+      || die "could not create config directory ${IMP_CFG_DIR}"
+  fi
+  if [ -L "${IMP_INSTALL_META_PATH}" ]; then
+    die "refusing to overwrite symlinked install metadata at ${IMP_INSTALL_META_PATH}"
+  fi
+
+  toml_require_single_line "${wim_install_dir}" "install_dir"
+  [ -n "${wim_source_dir}" ] && toml_require_single_line "${wim_source_dir}" "source_dir"
+  [ -n "${wim_git_url}" ] && toml_require_single_line "${wim_git_url}" "git_url"
+  [ -n "${wim_base_url}" ] && toml_require_single_line "${wim_base_url}" "release_base_url"
+
+  # Timestamp-free, atomic 0600 write so re-runs stay byte-for-byte idempotent
+  # and user config.toml is never modified when switching --release <-> --head.
+  IMP_STAGED_META="$(mktemp "${IMP_CFG_DIR}/.install.toml.tmp.XXXXXX")" \
+    || die "could not create temporary file in ${IMP_CFG_DIR}"
+  chmod 0600 "${IMP_STAGED_META}"
+  {
+    printf '# Managed by Impromptu install.sh (active install/update channel).\n'
+    printf '# Explicit [upgrade] settings in config.toml take precedence.\n'
+    printf 'channel = "%s"\n' "${wim_channel}"
+    printf 'repo = "%s"\n' "${IMP_REPO}"
+    printf 'install_dir = "%s"\n' "$(toml_escape_basic "${wim_install_dir}")"
+    if [ "${wim_channel}" = "release" ]; then
+      case "${wim_version}" in
+        v*) printf 'version = "%s"\n' "$(toml_escape_basic "${wim_version}")" ;;
+      esac
+      case "${wim_base_url}" in
+        https://*)
+          if is_safe_metadata_git_url "${wim_base_url}"; then
+            printf 'release_base_url = "%s"\n' "$(toml_escape_basic "${wim_base_url}")"
+          fi
+          ;;
+      esac
+    elif [ -n "${wim_source_dir}" ]; then
+      printf 'source_dir = "%s"\n' "$(toml_escape_basic "${wim_source_dir}")"
+      printf 'remote = "origin"\n'
+      printf 'branch = "%s"\n' "${IMP_DEFAULT_BRANCH}"
+      if [ -n "${wim_git_url}" ] && [ "${wim_git_url}" != "${IMP_DEFAULT_GIT_URL}" ] \
+        && is_safe_metadata_git_url "${wim_git_url}"; then
+        printf 'git_url = "%s"\n' "$(toml_escape_basic "${wim_git_url}")"
+      fi
+    fi
+  } > "${IMP_STAGED_META}"
+  mv -f "${IMP_STAGED_META}" "${IMP_INSTALL_META_PATH}"
+  IMP_STAGED_META=""
+
+  if [ "${wim_channel}" = "release" ]; then
+    log "Update channel: release (tracks GitHub Releases for ${IMP_REPO}; ${IMP_INSTALL_META_PATH})"
+  elif [ -n "${wim_source_dir}" ]; then
+    log "Update channel: head (tracks origin/${IMP_DEFAULT_BRANCH} in ${wim_source_dir}; ${IMP_INSTALL_META_PATH})"
+  else
+    log "Update channel: head (no managed git checkout; ${IMP_INSTALL_META_PATH})"
+  fi
+}
+
 print_dry_run_plan() {
   pdr_install_dir="$1"
   pdr_from_source="$2"
@@ -1475,10 +2157,14 @@ print_dry_run_plan() {
   pdr_https_port="${1:-${IMP_DEFAULT_HTTPS_PORT}}"
   pdr_pair="${2:-0}"
   pdr_no_setup="${3:-0}"
+  pdr_src_dir="${4:-}"
+  pdr_no_tailscale="${5:-0}"
 
   resolve_user_paths
+  pdr_channel="release"
   log "[dry-run] Target platform: ${IMP_TARGET}"
   if [ "${pdr_from_source}" = "1" ]; then
+    [ "${pdr_version}" = "latest" ] && pdr_channel="head"
     if [ -n "${pdr_local_src}" ]; then
       log "[dry-run] Install source: cargo build --release --manifest-path ${pdr_local_src}/Cargo.toml -p impromptu --features ui --bin imp"
     else
@@ -1486,14 +2172,19 @@ print_dry_run_plan() {
       [ "${pdr_ref}" = "latest" ] && pdr_ref="${IMP_DEFAULT_BRANCH}"
       if [ -n "${IMP_SOURCE_ARCHIVE_URL:-}" ]; then
         log "[dry-run] Install source: fetch ${IMP_SOURCE_ARCHIVE_URL} + cargo build --release -p impromptu --features ui --bin imp"
+      elif [ "${pdr_version}" = "latest" ]; then
+        log "[dry-run] Install source: git clone/pull --ff-only ${IMP_GIT_URL:-${IMP_DEFAULT_GIT_URL}} (${pdr_ref} HEAD) -> ${pdr_src_dir:-${IMP_DEFAULT_SRC_DIR}} + cargo build --release -p impromptu --features ui --bin imp"
       else
-        log "[dry-run] Install source: fetch ${IMP_GIT_URL:-${IMP_DEFAULT_GIT_URL}} (${pdr_ref} HEAD) + cargo build --release -p impromptu --features ui --bin imp"
+        log "[dry-run] Install source: fetch ${IMP_GIT_URL:-${IMP_DEFAULT_GIT_URL}} (${pdr_ref}) + cargo build --release -p impromptu --features ui --bin imp"
       fi
     fi
   else
     log "[dry-run] Install source: prebuilt release (${pdr_version}) from ${pdr_base_url}"
   fi
   log "[dry-run] Binary destination: ${pdr_install_dir}/imp (verify with '${pdr_install_dir}/imp --version')"
+  if [ -n "${IMP_INSTALL_META_PATH}" ]; then
+    log "[dry-run] Update channel: write channel = \"${pdr_channel}\" to ${IMP_INSTALL_META_PATH}"
+  fi
 
   if [ -n "${IMP_CFG_PATH}" ]; then
     if [ -e "${IMP_CFG_PATH}" ] || [ -L "${IMP_CFG_PATH}" ]; then
@@ -1530,6 +2221,12 @@ print_dry_run_plan() {
       pdr_ts_url="${pdr_ts_url}:${pdr_https_port}"
     fi
     log "[dry-run] Optional add-on (tailscale): configure 'tailscale serve --bg --https=${pdr_https_port} http://127.0.0.1:${pdr_port}' -> ${pdr_ts_url}"
+  elif [ "${pdr_no_tailscale}" = "1" ]; then
+    log "[dry-run] Tailscale: skip auto-discovery (--no-tailscale)"
+  elif [ "${pdr_no_setup}" = "1" ]; then
+    log "[dry-run] Tailscale: skip auto-discovery (--no-setup)"
+  else
+    log "[dry-run] Tailscale: auto-discover running node (read-only 'tailscale status --json', <=${IMP_TAILSCALE_PROBE_TIMEOUT_SECS}s); if Running, run '${pdr_install_dir}/imp setup tailscale' (non-fatal; pass --no-tailscale to skip)"
   fi
   if [ "${pdr_pair}" = "1" ]; then
     log "[dry-run] Optional add-on (pair): run '${pdr_install_dir}/imp pair' after setup on an interactive TTY (skipped on --yes or non-TTY)"
@@ -1643,39 +2340,398 @@ configure_path() {
     return 0
   fi
 
-  if [ -f "${cp_profile}" ] && grep -Fqx -- "${cp_line}" "${cp_profile}"; then
-    log "PATH entry already present in ${cp_profile}."
-  else
-    cp_parent="$(dirname "${cp_profile}")"
-    if mkdir -p "${cp_parent}" 2>/dev/null && {
-      { [ -e "${cp_profile}" ] && [ -w "${cp_profile}" ]; } ||
-      { [ ! -e "${cp_profile}" ] && [ -w "${cp_parent}" ]; }
-    }; then
-      {
-        if [ -s "${cp_profile}" ]; then
-          printf '\n'
-        fi
-        printf '# Added by Impromptu installer\n%s\n' "${cp_line}"
-      } >> "${cp_profile}"
-      log "Added ${cp_dir} to PATH in ${cp_profile}."
-    else
-      warn "Could not update ${cp_profile}; add ${cp_dir} to PATH manually:"
+  cp_block_state="none"
+  if [ -f "${cp_profile}" ]; then
+    cp_block_state="$(IMP_PATH_BEGIN="${IMP_PATH_BEGIN}" IMP_PATH_END="${IMP_PATH_END}" IMP_PATH_LINE="${cp_line}" awk '
+      BEGIN {
+        b = ENVIRON["IMP_PATH_BEGIN"]
+        e = ENVIRON["IMP_PATH_END"]
+        want = ENVIRON["IMP_PATH_LINE"]
+        in_b = 0; bc = 0; ec = 0; body_n = 0; body = ""; bad = 0
+      }
+      $0 == b { if (in_b || bc > 0) bad = 1; in_b = 1; bc++; next }
+      $0 == e { if (!in_b) bad = 1; in_b = 0; ec++; next }
+      in_b { body_n++; body = $0 }
+      END {
+        if (bc == 0 && ec == 0) print "none"
+        else if (bad || in_b || bc != 1 || ec != 1) print "malformed"
+        else if (body_n == 1 && body == want) print "match"
+        else print "update"
+      }
+    ' "${cp_profile}")"
+  fi
+
+  cp_parent="$(dirname "${cp_profile}")"
+  case "${cp_block_state}" in
+    match)
+      log "PATH entry already present in ${cp_profile}."
+      ;;
+    malformed)
+      warn "Found unmatched '${IMP_PATH_BEGIN}' / '${IMP_PATH_END}' markers in ${cp_profile}; leaving it untouched. Add manually:"
       printf '  %s\n' "${cp_line}"
       return 0
-    fi
-  fi
+      ;;
+    update)
+      if [ -w "${cp_profile}" ] && [ -w "${cp_parent}" ] \
+        && IMP_STAGED_PROFILE="$(mktemp "${cp_parent}/.imp-profile.tmp.XXXXXX" 2>/dev/null)"; then
+        cp -p "${cp_profile}" "${IMP_STAGED_PROFILE}" 2>/dev/null || true
+        IMP_PATH_BEGIN="${IMP_PATH_BEGIN}" IMP_PATH_END="${IMP_PATH_END}" IMP_PATH_LINE="${cp_line}" awk '
+          BEGIN {
+            b = ENVIRON["IMP_PATH_BEGIN"]
+            e = ENVIRON["IMP_PATH_END"]
+            want = ENVIRON["IMP_PATH_LINE"]
+            in_b = 0
+          }
+          $0 == b { print b; print want; in_b = 1; next }
+          $0 == e { print e; in_b = 0; next }
+          !in_b { print }
+        ' "${cp_profile}" > "${IMP_STAGED_PROFILE}"
+        if [ -L "${cp_profile}" ]; then
+          cat "${IMP_STAGED_PROFILE}" > "${cp_profile}"
+          rm -f "${IMP_STAGED_PROFILE}"
+        else
+          mv -f "${IMP_STAGED_PROFILE}" "${cp_profile}"
+        fi
+        IMP_STAGED_PROFILE=""
+        log "Updated ${cp_dir} in PATH block in ${cp_profile}."
+      else
+        warn "Could not update ${cp_profile}; add ${cp_dir} to PATH manually:"
+        printf '  %s\n' "${cp_line}"
+        return 0
+      fi
+      ;;
+    none)
+      if [ -f "${cp_profile}" ] && grep -Fqx -- "${cp_line}" "${cp_profile}"; then
+        log "PATH entry already present in ${cp_profile}."
+      elif mkdir -p "${cp_parent}" 2>/dev/null && {
+        { [ -e "${cp_profile}" ] && [ -w "${cp_profile}" ]; } ||
+        { [ ! -e "${cp_profile}" ] && [ -w "${cp_parent}" ]; }
+      }; then
+        cp_need_nl=0
+        if [ -s "${cp_profile}" ]; then
+          cp_need_nl=1
+        fi
+        {
+          if [ "${cp_need_nl}" = "1" ]; then
+            printf '\n'
+          fi
+          printf '%s\n%s\n%s\n' "${IMP_PATH_BEGIN}" "${cp_line}" "${IMP_PATH_END}"
+        } >> "${cp_profile}"
+        log "Added ${cp_dir} to PATH in ${cp_profile}."
+      else
+        warn "Could not update ${cp_profile}; add ${cp_dir} to PATH manually:"
+        printf '  %s\n' "${cp_line}"
+        return 0
+      fi
+      ;;
+  esac
 
   log "To use imp in your current shell, run:"
   printf '  %s\n' "${cp_line}"
+}
+
+validate_authkey_file() {
+  vaf_path="$1"
+  if [ ! -f "${vaf_path}" ] || [ ! -r "${vaf_path}" ] || [ ! -s "${vaf_path}" ]; then
+    die "Tailscale auth-key file '${vaf_path}' must be an existing, readable, non-empty file."
+  fi
+}
+
+run_tailscale_up_with_key_file() {
+  rtuk_interactive="$1"
+  rtuk_key_path="$2"
+  rtuk_err="${IMP_TMP_DIR}/ts_up.err"
+  rtuk_rc=0
+
+  # Suppress raw output on failure so an auth key can never leak into logs.
+  tailscale up --auth-key="file:${rtuk_key_path}" >/dev/null 2>"${rtuk_err}" || rtuk_rc=$?
+  if [ "${rtuk_rc}" -ne 0 ] && [ "${IMP_OS}" = "linux" ] \
+    && grep -Eqi 'access denied|permission denied|operator' "${rtuk_err}"; then
+    rtuk_priv="$(resolve_priv_mode "tailscale" "${rtuk_interactive}")"
+    case "${rtuk_priv}" in
+      sudo-n|sudo-tty)
+        rtuk_rc=0
+        run_with_priv "${rtuk_priv}" tailscale up --auth-key="file:${rtuk_key_path}" \
+          >/dev/null 2>"${rtuk_err}" || rtuk_rc=$?
+        ;;
+    esac
+  fi
+  rm -f "${rtuk_err}"
+  return "${rtuk_rc}"
+}
+
+resolve_tailscale_bin() {
+  if has_cmd tailscale; then
+    command -v tailscale
+    return 0
+  fi
+  if [ "${IMP_OS}" = "darwin" ]; then
+    rtb_app="${IMP_TAILSCALE_APP_CLI:-${IMP_TAILSCALE_DEFAULT_APP_CLI}}"
+    if [ -f "${rtb_app}" ] && [ -x "${rtb_app}" ]; then
+      case "${rtb_app}" in
+        /*) printf '%s\n' "${rtb_app}" ;;
+        *)
+          rtb_dir="$(cd "$(dirname "${rtb_app}")" && pwd)"
+          printf '%s/%s\n' "${rtb_dir}" "$(basename "${rtb_app}")"
+          ;;
+      esac
+      return 0
+    fi
+  fi
+  return 1
+}
+
+probe_tailscale_status_json() {
+  pts_bin="$1"
+  pts_out="$2"
+  if has_cmd timeout; then
+    (timeout "${IMP_TAILSCALE_PROBE_TIMEOUT_SECS}" "${pts_bin}" status --json </dev/null >"${pts_out}" 2>/dev/null) 2>/dev/null
+  elif has_cmd gtimeout; then
+    (gtimeout "${IMP_TAILSCALE_PROBE_TIMEOUT_SECS}" "${pts_bin}" status --json </dev/null >"${pts_out}" 2>/dev/null) 2>/dev/null
+  elif has_cmd sleep; then
+    (
+      "${pts_bin}" status --json </dev/null >"${pts_out}" 2>/dev/null &
+      pts_pid=$!
+      (
+        pts_sp=""
+        trap 'if [ -n "${pts_sp}" ]; then kill "${pts_sp}" 2>/dev/null || true; fi; exit 0' TERM
+        sleep "${IMP_TAILSCALE_PROBE_TIMEOUT_SECS}" &
+        pts_sp=$!
+        wait "${pts_sp}" 2>/dev/null || true
+        kill -TERM "${pts_pid}" 2>/dev/null || true
+      ) </dev/null >/dev/null 2>&1 &
+      pts_wd=$!
+      pts_rc=0
+      wait "${pts_pid}" 2>/dev/null || pts_rc=$?
+      kill -TERM "${pts_wd}" 2>/dev/null || true
+      wait "${pts_wd}" 2>/dev/null || true
+      exit "${pts_rc}"
+    ) </dev/null >/dev/null 2>&1
+  else
+    "${pts_bin}" status --json </dev/null >"${pts_out}" 2>/dev/null
+  fi
+}
+
+configure_tailscale() {
+  ct_imp_bin="$1"
+  ct_port="$2"
+  ct_port_set="$3"
+  ct_https_port="$4"
+  ct_https_port_set="$5"
+  ct_authkey_file="$6"
+  ct_auto="${7:-0}"
+
+  if ! supports_imp_setup "${ct_imp_bin}"; then
+    if [ "${ct_auto}" = "1" ]; then
+      return 0
+    fi
+    die "installed imp (${IMP_INSTALLED_VERSION}) does not include 'imp setup tailscale'; install a newer release or re-run with --head or --from-source."
+  fi
+
+  ct_ts_shim_dir=""
+  if [ "${ct_auto}" = "1" ]; then
+    # Auto-discovery: bounded read-only probe only. Never install, prompt, or
+    # run `tailscale up`, and skip silently unless BackendState is Running.
+    ct_ts_bin="$(resolve_tailscale_bin || true)"
+    [ -n "${ct_ts_bin}" ] || return 0
+    ct_status_json="${IMP_TMP_DIR}/ts_status.json"
+    ct_state=""
+    if probe_tailscale_status_json "${ct_ts_bin}" "${ct_status_json}"; then
+      ct_state="$(json_extract_string_field "${ct_status_json}" "BackendState")"
+    fi
+    rm -f "${ct_status_json}"
+    [ "${ct_state}" = "Running" ] || return 0
+    # `imp setup tailscale` locates lowercase `tailscale` via PATH; expose the
+    # macOS Tailscale.app CLI through a transient symlink for this call only.
+    if ! has_cmd tailscale; then
+      ct_ts_shim_dir="${IMP_TMP_DIR}/ts-bin"
+      if ! mkdir -p "${ct_ts_shim_dir}" || ! ln -sf "${ct_ts_bin}" "${ct_ts_shim_dir}/tailscale"; then
+        rm -rf "${ct_ts_shim_dir}"
+        warn "Tailscale is running at ${ct_ts_bin}, but could not prepare a temporary CLI shim; skipped automatic Tailscale setup. Enable CLI integration in Tailscale.app, then run 'imp setup tailscale'."
+        return 0
+      fi
+    fi
+  else
+    ct_interactive=0
+    if [ "${IMP_ASSUME_YES}" = "0" ] && [ -z "${CI:-}" ] && has_interactive_tty; then
+      ct_interactive=1
+    fi
+
+    # State C: Tailscale CLI is not installed. Prompt only on an interactive TTY;
+    # never silently download/install third-party binaries in non-interactive mode.
+    if ! has_cmd tailscale; then
+      if [ "${IMP_OS}" = "darwin" ]; then
+        ct_dl_url="https://tailscale.com/download/mac"
+        ct_install_cmd="brew install --cask tailscale"
+        ct_up_cmd="tailscale up"
+        if [ "${ct_interactive}" = "1" ] && [ ! -d "/Applications/Tailscale.app" ] && has_cmd brew; then
+          printf '[imp-install] Tailscale is not installed. Install via Homebrew (%s)? [y/N] ' "${ct_install_cmd}"
+          IFS= read -r ct_ans </dev/tty || ct_ans=""
+          case "${ct_ans}" in
+            y|Y|yes|YES)
+              brew install --cask tailscale </dev/tty \
+                || die "Homebrew Tailscale install failed. Install from ${ct_dl_url}, run '${ct_up_cmd}', and re-run with --tailscale."
+              ;;
+          esac
+        fi
+      else
+        ct_dl_url="https://tailscale.com/download/linux"
+        ct_install_cmd="curl -fsSL ${IMP_TAILSCALE_INSTALL_URL} | sh"
+        ct_up_cmd="sudo tailscale up"
+        if [ "${ct_interactive}" = "1" ] && { has_cmd curl || has_cmd wget; }; then
+          printf '[imp-install] Tailscale is not installed. Install via official Tailscale installer (%s)? [y/N] ' "${IMP_TAILSCALE_INSTALL_URL}"
+          IFS= read -r ct_ans </dev/tty || ct_ans=""
+          case "${ct_ans}" in
+            y|Y|yes|YES)
+              ct_ts_script="${IMP_TMP_DIR}/tailscale-install.sh"
+              fetch_url "${IMP_TAILSCALE_INSTALL_URL}" "${ct_ts_script}" \
+                || die "failed to download ${IMP_TAILSCALE_INSTALL_URL}. Install from ${ct_dl_url}, run '${ct_up_cmd}', and re-run with --tailscale."
+              sh "${ct_ts_script}" </dev/tty \
+                || die "Tailscale installer failed. Install from ${ct_dl_url}, run '${ct_up_cmd}', and re-run with --tailscale."
+              rm -f "${ct_ts_script}"
+              ;;
+          esac
+        fi
+      fi
+
+      if ! has_cmd tailscale; then
+        if [ "${IMP_OS}" = "darwin" ] && [ -d "/Applications/Tailscale.app" ]; then
+          die "tailscale CLI was not found in PATH, but /Applications/Tailscale.app is installed. Enable CLI integration in Tailscale.app settings, run '${ct_up_cmd}', then re-run 'imp setup tailscale' (or re-run this installer with --tailscale)."
+        fi
+        die "tailscale CLI was not found in PATH. Install Tailscale with '${ct_install_cmd}' (or ${ct_dl_url}), authenticate with '${ct_up_cmd}', then re-run this installer with --tailscale (or 'imp setup tailscale') to resume idempotently."
+      fi
+    fi
+
+    # State B: Installed, not logged in / stopped. State A (Running) skips straight
+    # to `imp setup tailscale` with zero re-auth and zero daemon restart.
+    ct_status_json="${IMP_TMP_DIR}/ts_status.json"
+    ct_state=""
+    if tailscale status --json >"${ct_status_json}" 2>/dev/null; then
+      ct_state="$(json_extract_string_field "${ct_status_json}" "BackendState")"
+    fi
+    rm -f "${ct_status_json}"
+
+    case "${ct_state}" in
+      NeedsLogin|NoState|Stopped)
+        ct_key_path=""
+        ct_key_tmp=""
+        if [ -n "${ct_authkey_file}" ]; then
+          validate_authkey_file "${ct_authkey_file}"
+          ct_key_dir="$(cd "$(dirname "${ct_authkey_file}")" && pwd)"
+          ct_key_path="${ct_key_dir}/$(basename "${ct_authkey_file}")"
+        elif [ -n "${TAILSCALE_AUTHKEY:-}" ]; then
+          ct_key_tmp="${IMP_TMP_DIR}/ts-authkey"
+          (umask 077 && printf '%s\n' "${TAILSCALE_AUTHKEY}" > "${ct_key_tmp}")
+          chmod 600 "${ct_key_tmp}"
+          ct_key_path="${ct_key_tmp}"
+        fi
+
+        if [ -n "${ct_key_path}" ]; then
+          log "Authenticating Tailscale from auth-key file (state: ${ct_state})..."
+          ct_up_rc=0
+          run_tailscale_up_with_key_file "${ct_interactive}" "${ct_key_path}" || ct_up_rc=$?
+          if [ -n "${ct_key_tmp}" ]; then
+            rm -f "${ct_key_tmp}"
+          fi
+          if [ "${ct_up_rc}" -ne 0 ]; then
+            die "tailscale up failed (exit ${ct_up_rc}). Verify your auth key or operator permissions, run 'tailscale up' manually, then re-run 'imp setup tailscale'."
+          fi
+        elif [ "${ct_interactive}" = "1" ]; then
+          log "Tailscale is not connected (state: ${ct_state}); running 'tailscale up'..."
+          ct_up_rc=0
+          tailscale up </dev/tty || ct_up_rc=$?
+          if [ "${ct_up_rc}" -ne 0 ]; then
+            if [ "${IMP_OS}" = "linux" ]; then
+              die "tailscale up failed (exit ${ct_up_rc}). Run 'sudo tailscale up' (or grant operator access with 'sudo tailscale set --operator=\"\$USER\"'), then re-run 'imp setup tailscale'."
+            fi
+            die "tailscale up failed (exit ${ct_up_rc}). Run 'tailscale up', then re-run 'imp setup tailscale'."
+          fi
+        fi
+        ;;
+    esac
+  fi
+
+  # Delegate Serve inspection, [ui] 0600 auth hardening, Funnel fail-closed,
+  # MagicDNS/HTTPS hints, and idempotent `tailscale serve --bg` to `imp setup tailscale`.
+  ct_err="${IMP_TMP_DIR}/ts_setup.err"
+  ct_rc=0
+  set -- setup tailscale
+  if [ "${ct_port_set}" = "1" ]; then
+    set -- "$@" --port "${ct_port}"
+  fi
+  if [ "${ct_https_port_set}" = "1" ] || [ "${ct_https_port}" != "${IMP_DEFAULT_HTTPS_PORT}" ]; then
+    set -- "$@" --https-port "${ct_https_port}"
+  fi
+  if [ "${ct_auto}" = "1" ]; then
+    ct_out="${IMP_TMP_DIR}/ts_setup.out"
+    if [ -n "${ct_ts_shim_dir}" ]; then
+      PATH="${ct_ts_shim_dir}:${PATH}" "${ct_imp_bin}" "$@" </dev/null >"${ct_out}" 2>"${ct_err}" || ct_rc=$?
+      rm -rf "${ct_ts_shim_dir}"
+    else
+      "${ct_imp_bin}" "$@" </dev/null >"${ct_out}" 2>"${ct_err}" || ct_rc=$?
+    fi
+    if [ "${ct_rc}" -eq 0 ]; then
+      if [ -s "${ct_out}" ]; then
+        cat "${ct_out}"
+      fi
+      if [ -s "${ct_err}" ]; then
+        cat "${ct_err}" >&2
+      fi
+      ct_url="$(sed -n 's|.*Tailscale HTTPS enabled: \(https://[^[:space:]]*\).*|\1|p' "${ct_out}" | head -n 1)"
+      if [ -n "${ct_url}" ]; then
+        log "Tailscale auto-configured (private HTTPS): ${ct_url} — run 'imp pair' to show a pairing QR code."
+      else
+        log "Tailscale auto-configured (private HTTPS) — run 'imp pair' to show a pairing QR code."
+      fi
+    else
+      ct_alt_port=8443
+      [ "${ct_https_port}" = "8443" ] && ct_alt_port=10000
+      if grep -Fq 'is already mapped to' "${ct_err}"; then
+        warn "Tailscale is running, but HTTPS port ${ct_https_port} is already in use; skipped automatic Tailscale setup (existing service untouched). Re-run with --tailscale-port ${ct_alt_port} (or 'imp setup tailscale --https-port ${ct_alt_port}')."
+      elif grep -Fqi 'funnel is active' "${ct_err}"; then
+        warn "Tailscale Funnel is active on HTTPS port ${ct_https_port}; skipped automatic Tailscale setup to avoid public exposure. Disable it with 'tailscale funnel --https=${ct_https_port} off' or re-run with --tailscale-port ${ct_alt_port}."
+      elif [ "${IMP_OS}" = "linux" ] && grep -Eqi 'access denied|permission denied|operator' "${ct_err}"; then
+        warn "Tailscale is running, but operator permission is required; skipped automatic Tailscale setup. Run 'sudo tailscale set --operator=\"\$USER\"', then 'imp setup tailscale'."
+      elif grep -Eqi 'magicdns|https certificates|serve is not enabled|login\.tailscale\.com/admin/dns' "${ct_err}"; then
+        warn "Tailscale is running, but MagicDNS or HTTPS Certificates are not enabled yet; skipped automatic Tailscale setup. Enable them at ${IMP_TAILSCALE_DNS_ADMIN_URL}, then run 'imp setup tailscale'."
+      elif grep -Eqi 'not logged in|currently stopped' "${ct_err}"; then
+        :
+      else
+        ct_reason="$(tr -d '\r' < "${ct_err}" | grep -v '^[[:space:]]*$' | head -n 1 || true)"
+        warn "Skipped automatic Tailscale setup (${ct_reason:-exit ${ct_rc}}); local imp install is ready. Run 'imp setup tailscale' for details."
+      fi
+    fi
+    rm -f "${ct_out}" "${ct_err}"
+    return 0
+  fi
+
+  "${ct_imp_bin}" "$@" 2>"${ct_err}" || ct_rc=$?
+  if [ -s "${ct_err}" ]; then
+    cat "${ct_err}" >&2
+  fi
+  if [ "${ct_rc}" -ne 0 ]; then
+    if grep -Fq 'is already mapped to' "${ct_err}"; then
+      ct_alt_port=8443
+      [ "${ct_https_port}" = "8443" ] && ct_alt_port=10000
+      warn "Re-run with --tailscale-port ${ct_alt_port} (or 'imp setup tailscale --https-port ${ct_alt_port}') to keep the existing service untouched."
+    elif grep -Eq 'not logged in|currently stopped' "${ct_err}"; then
+      warn "For non-interactive login, re-run with --tailscale-authkey-file <PATH> or TAILSCALE_AUTHKEY (never pass raw keys as CLI flags)."
+    fi
+  fi
+  rm -f "${ct_err}"
+  return "${ct_rc}"
 }
 
 main() {
   m_version="${IMP_VERSION:-latest}"
   m_prefix="${IMP_PREFIX:-}"
   m_install_dir="${IMP_INSTALL_DIR:-}"
+  m_src_dir="${IMP_SRC_DIR:-}"
   m_base_url="${IMP_RELEASE_BASE_URL:-}"
-  m_port="${IMP_PORT:-${IMP_DEFAULT_PORT}}"
-  m_https_port="${IMP_HTTPS_PORT:-${IMP_DEFAULT_HTTPS_PORT}}"
+  m_port="${IMP_UI_PORT:-${IMP_PORT:-${IMP_DEFAULT_PORT}}}"
+  m_https_port="${IMP_TAILSCALE_PORT:-${IMP_HTTPS_PORT:-${IMP_DEFAULT_HTTPS_PORT}}}"
+  m_ts_authkey_file="${IMP_TAILSCALE_AUTHKEY_FILE:-}"
+  m_ts_authkey_flag=0
   m_port_set=0
   m_https_port_set=0
   m_version_set=0
@@ -1683,8 +2739,12 @@ main() {
   m_install_dir_set=0
   m_head=0
   m_from_source=0
+  m_release_flag=0
+  m_head_flag=0
+  m_from_source_flag=0
   m_with_service=0
   m_with_tailscale=0
+  m_no_tailscale=0
   m_pair=0
   m_dry_run=0
   m_skip_deps=0
@@ -1692,10 +2752,24 @@ main() {
   m_no_setup=0
 
   [ -n "${IMP_VERSION:-}" ] && m_version_set=1
-  [ -n "${IMP_PORT:-}" ] && m_port_set=1
-  [ -n "${IMP_HTTPS_PORT:-}" ] && m_https_port_set=1
+  if [ -n "${IMP_UI_PORT:-}" ] || [ -n "${IMP_PORT:-}" ]; then
+    m_port_set=1
+  fi
+  if [ -n "${IMP_TAILSCALE_PORT:-}" ] || [ -n "${IMP_HTTPS_PORT:-}" ]; then
+    m_https_port_set=1
+  fi
   [ -n "${m_prefix}" ] && m_prefix_set=1
   [ -n "${m_install_dir}" ] && m_install_dir_set=1
+  case "${IMP_CHANNEL:-}" in
+    ""|release) ;;
+    head)
+      m_head=1
+      m_from_source=1
+      ;;
+    *)
+      die "invalid IMP_CHANNEL '${IMP_CHANNEL}' (expected 'release' or 'head')"
+      ;;
+  esac
   if is_truthy "${IMP_HEAD:-}"; then
     m_head=1
     m_from_source=1
@@ -1706,8 +2780,11 @@ main() {
   if is_truthy "${IMP_WITH_SERVICE:-}"; then
     m_with_service=1
   fi
-  if is_truthy "${IMP_WITH_TAILSCALE:-}"; then
+  if is_truthy "${IMP_TAILSCALE:-}" || is_truthy "${IMP_WITH_TAILSCALE:-}"; then
     m_with_tailscale=1
+  fi
+  if is_truthy "${IMP_NO_TAILSCALE:-}"; then
+    m_no_tailscale=1
   fi
   if is_truthy "${IMP_PAIR:-}"; then
     m_pair=1
@@ -1767,12 +2844,49 @@ main() {
         m_install_dir_set=1
         shift
         ;;
+      --release)
+        m_release_flag=1
+        m_head=0
+        m_from_source=0
+        shift
+        ;;
       --head)
+        m_head_flag=1
         m_head=1
         m_from_source=1
         shift
         ;;
+      --channel)
+        [ $# -ge 2 ] || die "--channel requires a value ('release' or 'head')"
+        case "$2" in
+          release) m_release_flag=1; m_head=0; m_from_source=0 ;;
+          head) m_head_flag=1; m_head=1; m_from_source=1 ;;
+          *) die "invalid --channel '$2' (expected 'release' or 'head')" ;;
+        esac
+        shift 2
+        ;;
+      --channel=*)
+        m_ch_val="${1#*=}"
+        case "${m_ch_val}" in
+          release) m_release_flag=1; m_head=0; m_from_source=0 ;;
+          head) m_head_flag=1; m_head=1; m_from_source=1 ;;
+          *) die "invalid --channel '${m_ch_val}' (expected 'release' or 'head')" ;;
+        esac
+        shift
+        ;;
+      --src-dir)
+        [ $# -ge 2 ] || die "--src-dir requires a value"
+        [ -n "$2" ] || die "--src-dir requires a non-empty path"
+        m_src_dir="$2"
+        shift 2
+        ;;
+      --src-dir=*)
+        m_src_dir="${1#*=}"
+        [ -n "${m_src_dir}" ] || die "--src-dir requires a non-empty path"
+        shift
+        ;;
       --from-source)
+        m_from_source_flag=1
         m_from_source=1
         shift
         ;;
@@ -1780,32 +2894,52 @@ main() {
         m_with_service=1
         shift
         ;;
-      --with-tailscale)
+      --tailscale|--with-tailscale)
         m_with_tailscale=1
         shift
         ;;
-      --https-port)
-        [ $# -ge 2 ] || die "--https-port requires a value"
+      --no-tailscale)
+        m_no_tailscale=1
+        shift
+        ;;
+      --tailscale-port|--https-port)
+        [ $# -ge 2 ] || die "$1 requires a value"
         m_https_port="$2"
         m_https_port_set=1
         shift 2
         ;;
-      --https-port=*)
+      --tailscale-port=*|--https-port=*)
         m_https_port="${1#*=}"
         m_https_port_set=1
         shift
+        ;;
+      --tailscale-authkey-file)
+        [ $# -ge 2 ] || die "--tailscale-authkey-file requires a value"
+        [ -n "$2" ] || die "--tailscale-authkey-file requires a non-empty path"
+        m_ts_authkey_file="$2"
+        m_ts_authkey_flag=1
+        shift 2
+        ;;
+      --tailscale-authkey-file=*)
+        m_ts_authkey_file="${1#*=}"
+        [ -n "${m_ts_authkey_file}" ] || die "--tailscale-authkey-file requires a non-empty path"
+        m_ts_authkey_flag=1
+        shift
+        ;;
+      --tailscale-authkey|--tailscale-authkey=*|--tailscale-auth-key|--tailscale-auth-key=*)
+        die "refusing raw Tailscale auth key on the command line; use --tailscale-authkey-file <PATH> or TAILSCALE_AUTHKEY instead."
         ;;
       --pair)
         m_pair=1
         shift
         ;;
-      --port)
-        [ $# -ge 2 ] || die "--port requires a value"
+      --port|--ui-port)
+        [ $# -ge 2 ] || die "$1 requires a value"
         m_port="$2"
         m_port_set=1
         shift 2
         ;;
-      --port=*)
+      --port=*|--ui-port=*)
         m_port="${1#*=}"
         m_port_set=1
         shift
@@ -1843,8 +2977,17 @@ main() {
   if [ "${m_prefix_set}" = "1" ] && [ "${m_install_dir_set}" = "1" ]; then
     die "--prefix and --install-dir are mutually exclusive (choose one)"
   fi
+  if [ "${m_release_flag}" = "1" ] && { [ "${m_head_flag}" = "1" ] || [ "${m_from_source_flag}" = "1" ]; }; then
+    die "--release and --head/--from-source are mutually exclusive (choose one channel)"
+  fi
   if [ "${m_head}" = "1" ] && [ "${m_version_set}" = "1" ] && [ "${m_version}" != "latest" ]; then
     die "--head and --version are mutually exclusive (use --from-source --version <TAG> to build a tag)"
+  fi
+  if [ "${m_with_tailscale}" = "1" ] && [ "${m_no_tailscale}" = "1" ]; then
+    die "--tailscale and --no-tailscale are mutually exclusive (choose one)"
+  fi
+  if [ "${m_ts_authkey_flag}" = "1" ] && [ "${m_with_tailscale}" = "0" ]; then
+    die "--tailscale-authkey-file requires --tailscale"
   fi
 
   m_version="$(normalize_version "${m_version}")"
@@ -1904,20 +3047,30 @@ main() {
   fi
 
   detect_platform
+  resolve_user_paths
+  if [ -z "${m_src_dir}" ]; then
+    m_src_dir="${IMP_DEFAULT_SRC_DIR}"
+  else
+    m_src_dir="$(strip_trailing_slashes "${m_src_dir}")"
+  fi
 
   if [ "${m_dry_run}" = "1" ]; then
     print_dry_run_plan \
       "${m_install_dir}" "${m_from_source}" "${m_local_src}" \
       "${m_version}" "${m_base_url}" "${m_port}" \
       "${m_with_service}" "${m_with_tailscale}" "${m_no_modify_path}" \
-      "${m_https_port}" "${m_pair}" "${m_no_setup}"
+      "${m_https_port}" "${m_pair}" "${m_no_setup}" "${m_src_dir}" "${m_no_tailscale}"
     return 0
   fi
 
-  log "Target platform: ${IMP_TARGET}"
+  if [ "${m_with_tailscale}" = "1" ] && [ -n "${m_ts_authkey_file}" ]; then
+    validate_authkey_file "${m_ts_authkey_file}"
+  fi
 
-  if [ "${m_from_source}" = "0" ]; then
-    ensure_prerequisites "${m_need_http}" "${m_need_curl}" "${m_skip_deps}"
+  if [ -n "${IMP_DISTRO}" ]; then
+    log "Target platform: ${IMP_TARGET} (${IMP_DISTRO})"
+  else
+    log "Target platform: ${IMP_TARGET}"
   fi
 
   m_tmp_base="${TMPDIR:-/tmp}"
@@ -1929,7 +3082,13 @@ main() {
   trap 'cleanup; exit 143' TERM
 
   if [ "${m_from_source}" = "1" ]; then
-    build_from_source_and_install "${m_local_src}" "${m_version}" "${m_install_dir}" "${m_src_auth_token}"
+    ensure_build_prerequisites "${m_local_src}" "${m_src_auth_token}" "${m_skip_deps}"
+  else
+    ensure_prerequisites "${m_need_http}" "${m_need_curl}" "${m_skip_deps}"
+  fi
+
+  if [ "${m_from_source}" = "1" ]; then
+    build_from_source_and_install "${m_local_src}" "${m_version}" "${m_install_dir}" "${m_src_auth_token}" "${m_src_dir}"
   else
     m_sums_path="${IMP_TMP_DIR}/SHA256SUMS"
     if [ "${m_use_gh_api}" = "1" ]; then
@@ -1939,6 +3098,9 @@ main() {
     fi
     verify_checksum "${m_sums_path}" "${IMP_ARCHIVE_NAME}" "${IMP_ARCHIVE_PATH}"
     extract_and_install "${IMP_ARCHIVE_PATH}" "${IMP_PKG_NAME}" "${m_install_dir}"
+    IMP_INSTALLED_CHANNEL="release"
+    IMP_INSTALLED_SOURCE_DIR=""
+    IMP_INSTALLED_GIT_URL=""
   fi
 
   m_install_dir="$(cd "${m_install_dir}" && pwd)"
@@ -1952,23 +3114,25 @@ main() {
     m_had_config=1
   fi
   init_user_config_state "${m_imp_bin}" "${m_port}" "${m_port_set}"
+  m_meta_version="${IMP_RESOLVED_VERSION}"
+  if [ "${m_from_source}" = "1" ] && [ "${m_version}" != "latest" ]; then
+    m_meta_version="${m_version}"
+  fi
+  write_install_metadata \
+    "${IMP_INSTALLED_CHANNEL}" "${m_install_dir}" "${m_meta_version}" \
+    "${m_base_url}" "${IMP_INSTALLED_SOURCE_DIR}" "${IMP_INSTALLED_GIT_URL}"
   configure_path "${m_install_dir}" "${m_no_modify_path}"
 
   # Run `setup tailscale` before `setup service` so `[ui]` auth_token, device_auth,
   # public_url, and trusted_proxies are persisted (0600) before the daemon starts.
   if [ "${m_with_tailscale}" = "1" ]; then
-    if ! supports_imp_setup "${m_imp_bin}"; then
-      die "installed imp (${IMP_INSTALLED_VERSION}) does not include 'imp setup tailscale'; install a newer release or re-run with --head or --from-source."
-    fi
-    if [ "${m_port_set}" = "1" ] && { [ "${m_https_port_set}" = "1" ] || [ "${m_https_port}" != "${IMP_DEFAULT_HTTPS_PORT}" ]; }; then
-      "${m_imp_bin}" setup tailscale --port "${m_port}" --https-port "${m_https_port}"
-    elif [ "${m_port_set}" = "1" ]; then
-      "${m_imp_bin}" setup tailscale --port "${m_port}"
-    elif [ "${m_https_port_set}" = "1" ] || [ "${m_https_port}" != "${IMP_DEFAULT_HTTPS_PORT}" ]; then
-      "${m_imp_bin}" setup tailscale --https-port "${m_https_port}"
-    else
-      "${m_imp_bin}" setup tailscale
-    fi
+    configure_tailscale \
+      "${m_imp_bin}" "${m_port}" "${m_port_set}" \
+      "${m_https_port}" "${m_https_port_set}" "${m_ts_authkey_file}" "0"
+  elif [ "${m_no_tailscale}" = "0" ] && [ "${m_no_setup}" = "0" ]; then
+    configure_tailscale \
+      "${m_imp_bin}" "${m_port}" "${m_port_set}" \
+      "${m_https_port}" "${m_https_port_set}" "" "1"
   fi
 
   if [ "${m_with_service}" = "1" ]; then

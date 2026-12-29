@@ -8,7 +8,7 @@ import WebKit
 /// Root container hosting the trusted bundled Zone A shell (`capacitor://localhost`),
 /// the isolated Zone B `InstanceViewManager`, and the always-reachable native escape hatch.
 @MainActor
-final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply, InstanceViewManagerDelegate, EmbeddedDemoControllerDelegate, BackgroundEngineHostDelegate {
+final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply, InstanceViewManagerDelegate, EmbeddedDemoControllerDelegate, BackgroundEngineHostDelegate, NativeIntakeHost {
     private let configuration: AppConfiguration
     private let backgroundEngine: BackgroundEngineController
     private let coordinator: PairingCoordinator
@@ -17,6 +17,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private let uiBundleUpdateCoordinator: UIBundleUpdateCoordinator
     private let liveActivityManager: LiveActivityManager
     private let directStoreCoordinator: DirectStoreAppCoordinator
+    private let nativeIntakeController: NativeIntakeController
     private let networkMonitor = NetworkEnvironmentMonitor()
     private let zoneBContainer = UIView()
     private let uiBundleBannerView = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
@@ -32,6 +33,8 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private var zoneASchemeHandler: ZoneASchemeHandler!
     private var zoneAWebView: WKWebView!
     private var zoneAReady = false
+    private var zoneANativeIntakeReady = false
+    private var isOpeningDemo = false
     private var zoneAResolveGeneration: UInt64 = 0
     private var zoneALoadGeneration: UInt64 = 0
     private var zoneACurrentNavigation: WKNavigation?
@@ -93,12 +96,19 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             channelConfig: engine.uiBundleChannelConfig
         )
         self.directStoreCoordinator = DirectStoreAppCoordinator(appSupportURL: appSupportURL)
+        let intake = NativeIntakeController(
+            bundleIdentifier: configuration.bundleIdentifier,
+            appGroupIdentifier: configuration.appGroupIdentifier
+        )
+        self.nativeIntakeController = intake
         super.init(nibName: nil, bundle: nil)
+        intake.host = self
         let manager = InstanceViewManager(
             coordinator: coordinator,
             hostContainer: zoneBContainer,
             liveActivityManager: liveManager,
-            backgroundEngine: engine
+            backgroundEngine: engine,
+            nativeIntakeController: intake
         )
         manager.delegate = self
         self.instanceManager = manager
@@ -107,7 +117,8 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             appVersion: configuration.appVersion,
             uiBundleManager: uiBundleManager,
             hostContainer: zoneBContainer,
-            liveActivityManager: liveManager
+            liveActivityManager: liveManager,
+            nativeIntakeController: intake
         )
         demo.delegate = self
         self.demoController = demo
@@ -174,6 +185,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             liveActivityManager: liveActivityManager,
             delegate: self
         )
+        nativeIntakeController.sweepAndIngestPendingShares()
         Task { @MainActor [weak self] in
             guard let self else { return }
             await self.reloadZoneAForActiveBundle(force: true)
@@ -246,11 +258,22 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
 
         let ucc = WKUserContentController()
+        let weakHandler = WeakScriptMessageHandlerWithReply(delegate: self)
         ucc.addScriptMessageHandler(
-            WeakScriptMessageHandlerWithReply(delegate: self),
+            weakHandler,
             contentWorld: .page,
             name: ImpromptuConstants.zoneAHandlerName
         )
+        ucc.addScriptMessageHandler(
+            weakHandler,
+            contentWorld: .page,
+            name: ImpromptuConstants.nativeIntakeHandlerName
+        )
+        ucc.addUserScript(WKUserScript(
+            source: NativeIntakeScripts.makeZoneABootstrapScript(),
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        ))
         config.userContentController = ucc
 
         let wv = WKWebView(frame: .zero, configuration: config)
@@ -432,7 +455,9 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         zoneABootWatchdogTask?.cancel()
         zoneABootWatchdogTask = nil
         zoneAReady = false
+        zoneANativeIntakeReady = false
         zoneACurrentLoadCommitted = false
+        nativeIntakeController.markZoneAReset()
         zoneADidLoadRegistryForCurrentLoad = false
         zoneAEnteredAutoOpenForCurrentLoad = false
         zoneAReloadPendingOnShow = false
@@ -531,6 +556,8 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         zoneACurrentNavigation = nil
         zoneACurrentLoadCommitted = false
         zoneAReady = false
+        zoneANativeIntakeReady = false
+        nativeIntakeController.markZoneAReset()
         Task { @MainActor [weak self] in
             guard let self,
                   self.zoneALoadGeneration == recoveryGen,
@@ -596,6 +623,12 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         )
         NotificationCenter.default.addObserver(
             self,
+            selector: #selector(handleKeyboardWillHide(_:)),
+            name: UIResponder.keyboardDidHideNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
             selector: #selector(handleMemoryWarningNotification(_:)),
             name: UIApplication.didReceiveMemoryWarningNotification,
             object: nil
@@ -615,10 +648,21 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     @objc private func handleKeyboardWillHide(_ notification: Notification) {
-        if keyboardHeight != 0 {
-            keyboardHeight = 0
+        let changed = keyboardHeight != 0
+        keyboardHeight = 0
+        if changed {
             syncInsets()
+        } else {
+            // WKWebView can finish its modal-input keyboard pan after keyboardWillChangeFrame
+            // already reported overlap == 0; snap unzoomed scroll views back to (0, 0).
+            resetActiveWebViewKeyboardScrollOffsets()
         }
+    }
+
+    private func resetActiveWebViewKeyboardScrollOffsets() {
+        zoneAWebView?.resetKeyboardScrollOffsetIfUnzoomed()
+        instanceManager.resetKeyboardScrollOffsetIfUnzoomed()
+        demoController.resetKeyboardScrollOffsetIfUnzoomed()
     }
 
     private func currentSafeInsets() -> SafeInsets {
@@ -672,14 +716,21 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
 
     private func updateZoneAInsets(_ insets: SafeInsets) {
         guard let zoneAWebView, zoneAWebView.url != nil else { return }
+        if insets.keyboard == 0 {
+            zoneAWebView.resetKeyboardScrollOffsetIfUnzoomed()
+        }
         let script = """
         const root = document.documentElement;
         if (root) {
+          root.setAttribute('data-imp-host', 'ios');
           root.style.setProperty('--imp-inset-top', top + 'px');
           root.style.setProperty('--imp-inset-right', right + 'px');
           root.style.setProperty('--imp-inset-bottom', bottom + 'px');
           root.style.setProperty('--imp-inset-left', left + 'px');
           root.style.setProperty('--imp-inset-kb', keyboard + 'px');
+          if (keyboard === 0 && (!window.visualViewport || window.visualViewport.scale <= 1.01) && (window.scrollX !== 0 || window.scrollY !== 0)) {
+            window.scrollTo(0, 0);
+          }
           window.dispatchEvent(new Event('resize'));
         }
         """
@@ -707,6 +758,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             dismissTransientUIBundleFeedback()
         }
         syncUIBundleBanner()
+        nativeIntakeController.scheduleFlush()
     }
 
     private func showZoneA() {
@@ -734,6 +786,8 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         updateZoneAInsets(currentSafeInsets())
         if zoneAReloadPendingOnShow {
             scheduleZoneAReloadForActiveBundle(force: false)
+        } else {
+            nativeIntakeController.scheduleFlush()
         }
     }
 
@@ -756,6 +810,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private func clearActiveOpen(token: UInt64) {
         if activeOpen?.token == token {
             activeOpen = nil
+            nativeIntakeController.scheduleFlush()
         }
     }
 
@@ -825,6 +880,8 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         // Re-sync even after resign-active without backgrounding (e.g. Control Center toggle).
         syncHostConstraints(networkMonitor.currentConstraints())
         scheduleAutomaticUIBundleCheck(trigger: .foreground)
+        nativeIntakeController.sweepAndIngestPendingShares()
+        nativeIntakeController.scheduleFlush()
         guard let started = backgroundedAtMs else { return }
         backgroundedAtMs = nil
         let hiddenMs = max(0, EpochClock.nowMs() - started)
@@ -877,6 +934,15 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     @discardableResult
+    func handleShortcutItem(_ shortcutItem: UIApplicationShortcutItem) -> Bool {
+        nativeIntakeController.handleShortcutItemType(shortcutItem.type)
+    }
+
+    func handleShortcutAction(_ action: NativeShortcutAction) {
+        nativeIntakeController.enqueueShortcut(action)
+    }
+
+    @discardableResult
     func handleIncomingURL(_ url: URL) -> Bool {
         guard let classified = IncomingImpromptuURL.classify(
             url,
@@ -896,6 +962,12 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             Task { @MainActor in
                 await self.routeLiveActivityDeepLink(liveLink)
             }
+
+        case let .shortcut(action):
+            nativeIntakeController.enqueueShortcut(action)
+
+        case let .share(id):
+            nativeIntakeController.handleShareURL(id: id)
 
         case let .pair(rawURI):
             // Always route pairing URIs to Zone A for mandatory exact-origin confirmation (specs/mobile-native.md).
@@ -1366,6 +1438,21 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         didReceive message: WKScriptMessage,
         replyHandler: @escaping (Any?, String?) -> Void
     ) {
+        if message.name == ImpromptuConstants.nativeIntakeHandlerName {
+            let frame = message.frameInfo.makeFrameContext(webViewURL: zoneAWebView.url)
+            nativeIntakeController.handleMessage(
+                body: message.body,
+                frame: frame,
+                token: NativeIntakeSurfaceToken(surface: .zoneA, generation: zoneALoadGeneration),
+                pairedServer: nil,
+                onReady: { [weak self] in
+                    guard let self, self.zoneACurrentLoadCommitted else { return }
+                    self.zoneANativeIntakeReady = true
+                },
+                replyHandler: replyHandler
+            )
+            return
+        }
         guard message.name == ImpromptuConstants.zoneAHandlerName else {
             replyHandler(nil, BridgeError.encodeReplyError(code: "unauthorized_frame", message: "Unknown handler."))
             return
@@ -1567,6 +1654,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         let openToken = currentOpenToken
         let canonical = pairingId.lowercased()
         activeOpen = ActiveOpen(token: openToken, pairingId: canonical, generation: nil, probeTask: nil)
+        defer { clearActiveOpen(token: openToken) }
         let env = networkMonitor.snapshot()
         let priorInstanceId = (try? await coordinator.currentRegistry())?
             .instance(forPairingId: canonical)?
@@ -2019,6 +2107,11 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     private func openDemoWorkspace(initialDeepLink: LiveActivityDeepLink?) async -> JSONValue {
+        isOpeningDemo = true
+        defer {
+            isOpeningDemo = false
+            nativeIntakeController.scheduleFlush()
+        }
         cancelActiveOpen(advanceToken: true)
         instanceManager.deactivateActiveSlot(endLiveActivity: true)
         activeZoneBStatusBar = nil
@@ -2105,6 +2198,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         }
         zoneACurrentLoadCommitted = true
         zoneAReady = true
+        zoneANativeIntakeReady = true
         updateZoneAInsets(currentSafeInsets())
         let constraints = networkMonitor.currentConstraints()
         updateZoneAConstraints(constraints)
@@ -2119,6 +2213,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         for url in queuedURLs {
             handleIncomingURL(url)
         }
+        nativeIntakeController.scheduleFlush()
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
@@ -2157,7 +2252,9 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         zoneAReady = false
+        zoneANativeIntakeReady = false
         zoneACurrentLoadCommitted = false
+        nativeIntakeController.markZoneAReset()
         if zoneALoadedSource == .hotReload,
            zoneABootWatchdogTask != nil,
            let expectedVersion = zoneALoadedVersion {
@@ -2185,6 +2282,61 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             }
         }
         return nil
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+        initiatedByFrame frame: WKFrameInfo,
+        type: WKMediaCaptureType,
+        decisionHandler: @escaping (WKPermissionDecision) -> Void
+    ) {
+        let ctx = frame.makeFrameContext(webViewURL: webView.url)
+        if type == .microphone, (try? FrameGuard.verifyZoneA(ctx)) != nil {
+            decisionHandler(.prompt)
+        } else {
+            decisionHandler(.deny)
+        }
+    }
+
+    // MARK: - NativeIntakeHost
+
+    func nativeIntakeActiveTarget() -> NativeIntakeTarget? {
+        guard isViewLoaded else { return nil }
+        if !zoneBContainer.isHidden {
+            if demoController.isActive {
+                return demoController.nativeIntakeTarget()
+            }
+            return instanceManager.activeNativeIntakeTarget()
+        }
+        // Hold pending actions while a Zone B or Demo transition is in flight so
+        // they land directly in the opening Workbench (or flush to Zone A on fallback).
+        guard activeOpen == nil, !isOpeningDemo else { return nil }
+        guard zoneAReady || zoneANativeIntakeReady,
+              zoneACurrentLoadCommitted,
+              let url = zoneAWebView.url,
+              FrameGuard.allowsZoneAMainFrameNavigation(to: url) else {
+            return nil
+        }
+        return NativeIntakeTarget(
+            token: NativeIntakeSurfaceToken(surface: .zoneA, generation: zoneALoadGeneration),
+            webView: zoneAWebView,
+            isURLAllowed: { url in
+                guard let url else { return false }
+                return FrameGuard.allowsZoneAMainFrameNavigation(to: url)
+            }
+        )
+    }
+
+    func nativeIntakeZoneAWebView(forGeneration generation: UInt64) -> WKWebView? {
+        guard isViewLoaded,
+              zoneALoadGeneration == generation,
+              zoneACurrentLoadCommitted,
+              let url = zoneAWebView.url,
+              FrameGuard.allowsZoneAMainFrameNavigation(to: url) else {
+            return nil
+        }
+        return zoneAWebView
     }
 
     // MARK: - EmbeddedDemoControllerDelegate
@@ -2306,6 +2458,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             && (manager.activePairingId == nil || manager.activePairingId == key)
             && (activeOpen == nil || activeOpen?.pairingId == key)
         if revoked {
+            nativeIntakeController.revokeSurface(.normalizedZoneB(key))
             Task { @MainActor in
                 await clearStalePairedHostUIBundleManifest(remaining: registry)
                 await clearStaleDirectStoreSessions(remaining: registry)
@@ -2324,6 +2477,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     func instanceViewManager(_ manager: InstanceViewManager, didSignOut pairingId: String, result: DisconnectResult) {
+        nativeIntakeController.revokeSurface(.normalizedZoneB(pairingId))
         showZoneA()
         Task { @MainActor in
             await clearStalePairedHostUIBundleManifest(remaining: result.registry)
@@ -2453,6 +2607,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     private func presentReportIssue(pairingId: String?, baseURL: String?, summary: String) async -> Bool {
+        view.endEditing(true)
         let reportText = [
             "Impromptu iOS Report (v\(configuration.appVersion))",
             baseURL.flatMap { $0.isEmpty ? nil : "Server: \($0)" },
@@ -2522,6 +2677,16 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             popover.sourceView = sourceView
             popover.sourceRect = CGRect(x: sourceView.bounds.midX, y: sourceView.bounds.midY, width: 1, height: 1)
             popover.permittedArrowDirections = []
+        }
+    }
+}
+
+extension WKWebView {
+    /// Clears residual WKWebView keyboard-pan offset after dismissing an input inside a fixed/modal
+    /// surface while leaving intentional user pinch-zoom untouched.
+    func resetKeyboardScrollOffsetIfUnzoomed() {
+        if scrollView.zoomScale <= 1.01, scrollView.contentOffset != .zero {
+            scrollView.setContentOffset(.zero, animated: false)
         }
     }
 }

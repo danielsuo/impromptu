@@ -198,6 +198,7 @@ else
 fi
 LIVE_ACTIVITY_BUNDLE_ID="${EFFECTIVE_BUNDLE_ID}.LiveActivity"
 NSE_BUNDLE_ID="${EFFECTIVE_BUNDLE_ID}.NotificationService"
+SHARE_BUNDLE_ID="${EFFECTIVE_BUNDLE_ID}.share"
 
 EFFECTIVE_APP_GROUP_ID="${IMP_APP_GROUP_IDENTIFIER:-}"
 if [[ -n "${EFFECTIVE_APP_GROUP_ID}" ]]; then
@@ -562,6 +563,13 @@ def cmd_ensure_bundle_id(ext_bundle_id, ext_name, ext_label, cap_hint):
             if create_status in (200, 201):
                 created_id = str((create_doc.get("data") or {}).get("id") or "")
                 print(f"[testflight] Registered {ext_label} Bundle ID: {ext_bundle_id} (id={created_id})")
+                if created_id and "App Groups" in cap_hint:
+                    quoted_created = urllib.parse.quote(created_id, safe="")
+                    print(
+                        f"[testflight] note: if provisioning asks to bind App Groups for {ext_bundle_id}, "
+                        f"open https://developer.apple.com/account/resources/identifiers/bundleId/edit/{quoted_created} "
+                        f"({cap_hint}: Configure -> Continue -> Save -> Confirm)."
+                    )
                 return
             if create_status == 409:
                 _, raced_id, _ = lookup_id(jwt_token)
@@ -1015,6 +1023,7 @@ revoke_ephemeral_dev_certs() {
 
 ensure_extension_bundle_id "${LIVE_ACTIVITY_BUNDLE_ID}" "Impromptu Live Activity" "Live Activity" "zero extra capabilities needed"
 ensure_extension_bundle_id "${NSE_BUNDLE_ID}" "Impromptu Notification Service" "Notification Service" "enable App Groups with ${EFFECTIVE_APP_GROUP_ID}"
+ensure_extension_bundle_id "${SHARE_BUNDLE_ID}" "Impromptu Share" "Share" "enable App Groups with ${EFFECTIVE_APP_GROUP_ID}"
 snapshot_ephemeral_dev_certs
 
 mkdir -p "${OUTPUT_DIR}"
@@ -1037,12 +1046,17 @@ xcodebuild archive \
 ARCHIVED_APP="${ARCHIVE_PATH}/Products/Applications/Impromptu.app"
 ARCHIVED_LIVE_ACTIVITY="${ARCHIVED_APP}/PlugIns/ImpromptuLiveActivityExtension.appex"
 ARCHIVED_NSE="${ARCHIVED_APP}/PlugIns/ImpromptuNotificationService.appex"
+ARCHIVED_SHARE="${ARCHIVED_APP}/PlugIns/ImpromptuShare.appex"
 if [[ -L "${ARCHIVED_LIVE_ACTIVITY}" || ! -d "${ARCHIVED_LIVE_ACTIVITY}" ]]; then
   echo "error: archived app missing embedded Live Activity extension 'PlugIns/ImpromptuLiveActivityExtension.appex'." >&2
   exit 1
 fi
 if [[ -L "${ARCHIVED_NSE}" || ! -d "${ARCHIVED_NSE}" ]]; then
   echo "error: archived app missing embedded Notification Service extension 'PlugIns/ImpromptuNotificationService.appex'." >&2
+  exit 1
+fi
+if [[ -L "${ARCHIVED_SHARE}" || ! -d "${ARCHIVED_SHARE}" ]]; then
+  echo "error: archived app missing embedded Share extension 'PlugIns/ImpromptuShare.appex'." >&2
   exit 1
 fi
 for required_rel in \
@@ -1053,7 +1067,9 @@ for required_rel in \
   "PlugIns/ImpromptuLiveActivityExtension.appex/Info.plist" \
   "PlugIns/ImpromptuLiveActivityExtension.appex/PrivacyInfo.xcprivacy" \
   "PlugIns/ImpromptuNotificationService.appex/Info.plist" \
-  "PlugIns/ImpromptuNotificationService.appex/PrivacyInfo.xcprivacy"; do
+  "PlugIns/ImpromptuNotificationService.appex/PrivacyInfo.xcprivacy" \
+  "PlugIns/ImpromptuShare.appex/Info.plist" \
+  "PlugIns/ImpromptuShare.appex/PrivacyInfo.xcprivacy"; do
   if [[ ! -s "${ARCHIVED_APP}/${required_rel}" || -L "${ARCHIVED_APP}/${required_rel}" ]]; then
     echo "error: archived app missing required bundled resource '${required_rel}'." >&2
     exit 1
@@ -1063,11 +1079,13 @@ python3 - \
   "${ARCHIVED_APP}/Info.plist" \
   "${ARCHIVED_LIVE_ACTIVITY}/Info.plist" \
   "${ARCHIVED_NSE}/Info.plist" \
+  "${ARCHIVED_SHARE}/Info.plist" \
   "${OTA_MANIFEST_URL}" \
   "${OTA_PUBLIC_KEY_HEX}" \
   "${EFFECTIVE_BUNDLE_ID}" \
   "${LIVE_ACTIVITY_BUNDLE_ID}" \
   "${NSE_BUNDLE_ID}" \
+  "${SHARE_BUNDLE_ID}" \
   "${EFFECTIVE_APP_GROUP_ID}" \
   "${PUSH_RELAY_URL}" > "${WORK_DIR}/archived_push_relay_url.txt" <<'PY'
 import pathlib, plistlib, sys, urllib.parse
@@ -1075,14 +1093,16 @@ import pathlib, plistlib, sys, urllib.parse
     plist_path,
     ext_plist_path,
     nse_plist_path,
+    share_plist_path,
     expected_url,
     expected_pub,
     expected_bundle_id,
     expected_ext_id,
     expected_nse_id,
+    expected_share_id,
     expected_app_group,
     expected_relay_url,
-) = sys.argv[1:11]
+) = sys.argv[1:13]
 info = plistlib.loads(pathlib.Path(plist_path).read_bytes())
 actual_url = str(info.get("IMPUIBundleManifestURL", "")).strip()
 parsed = urllib.parse.urlsplit(actual_url)
@@ -1155,6 +1175,14 @@ nse_group = str(nse_info.get("IMPAppGroupIdentifier", "")).strip()
 if nse_group != expected_app_group or "$(" in nse_group:
     raise SystemExit(
         f"error: Notification Service extension IMPAppGroupIdentifier mismatch: expected {expected_app_group!r}, got {nse_group!r}"
+    )
+share_info = verify_extension(
+    "Share", share_plist_path, expected_share_id, "com.apple.share-services"
+)
+share_group = str(share_info.get("IMPAppGroupIdentifier", "")).strip()
+if share_group != expected_app_group or "$(" in share_group:
+    raise SystemExit(
+        f"error: Share extension IMPAppGroupIdentifier mismatch: expected {expected_app_group!r}, got {share_group!r}"
     )
 print(actual_relay)
 PY

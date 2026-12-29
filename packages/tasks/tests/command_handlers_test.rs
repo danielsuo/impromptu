@@ -3263,4 +3263,191 @@ async fn v1_tasks_terminal_decision_cancel_policy_grant_and_snooze_transition() 
     assert_eq!(reconcile_protected_root_grant_decisions(&pg_store, now_ms).unwrap(), 0);
 }
 
+#[tokio::test]
+async fn review_quorum_zero_and_default_parity_across_after_commit_and_review() {
+    use impromptu_core::state::AfterCommitHandler;
+    use impromptu_tasks::{
+        review_task_in_store, ReviewGateAfterCommitHandler, ReviewVerdict, TaskReviewReq,
+    };
+
+    let store = open_tasks_store();
+    let human = Caller::new("human:alice");
+    let lead = Caller::new("agent:lead");
+    let rev1 = Caller::new("agent:rev1");
+    store
+        .commit_as(
+            &human,
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("agent:rev1".into()),
+                tags: vec!["actor".into(), "role:reviewer".into()],
+                owner: "human:alice".into(),
+                body: json!({ "name": "rev1", "principal": "agent:rev1", "role": "reviewer" }),
+            }],
+        )
+        .unwrap();
+    store
+        .commit_as(
+            &lead,
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("t-ac-q0".into()),
+                    tags: vec!["task".into(), "status:in_review".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({ "title": "q0 default", "status": "in_review" }),
+                },
+                CommitOp::PutNode {
+                    id: Some("t-ac-q1".into()),
+                    tags: vec!["task".into(), "status:in_review".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({ "title": "q1 default", "status": "in_review" }),
+                },
+                CommitOp::PutNode {
+                    id: Some("t-ac-q2".into()),
+                    tags: vec!["task".into(), "status:in_review".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({ "title": "q2 default", "status": "in_review" }),
+                },
+                CommitOp::PutNode {
+                    id: Some("t-rev-q0".into()),
+                    tags: vec!["task".into(), "status:in_review".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({
+                        "title": "explicit q0",
+                        "status": "in_review",
+                        "required_approvals": 0
+                    }),
+                },
+                CommitOp::PutEdge {
+                    actor: "agent:lead".into(),
+                    src: "t-ac-q2".into(),
+                    dst: Handle::Agent("rev1".into()),
+                    kind: Some("review_by".into()),
+                },
+            ],
+        )
+        .unwrap();
+    store
+        .commit_as(
+            &rev1,
+            &[],
+            &[CommitOp::PutEdge {
+                actor: "agent:rev1".into(),
+                src: "agent:rev1".into(),
+                dst: Handle::Node("t-ac-q2".into()),
+                kind: Some("approves".into()),
+            }],
+        )
+        .unwrap();
+
+    let ac_ctx = AfterCommitContext {
+        store_id: "default".into(),
+        backend: Arc::new(StoreCommandLeaseBackend::new(store.clone(), "agent:host")),
+        agent_principal: "agent:host".into(),
+        boot_id: "boot-q0".into(),
+        now_ms: 1_700_000_002_000,
+    };
+
+    // 1. `default_required_approvals = 0` skips auto-assignment and promotes on cleared
+    //    `requests_changes` with `required_approvals: 0` (no `.max(1)`).
+    let rg0 = ReviewGateAfterCommitHandler::new(ReviewGateAfterConfig {
+        enabled: true,
+        default_required_approvals: 0,
+        block_self_approve: true,
+        mode: ReviewGateMode::Pool,
+        reviewers: vec!["agent:rev1".into()],
+    });
+    let ev_in_rev = store
+        .emit_event(
+            &lead,
+            StoreEventKind::NodeTagsAdded.as_str(),
+            "t-ac-q0",
+            Some(json!({ "delta": ["status:in_review"] })),
+        )
+        .unwrap();
+    rg0.on_event(&ac_ctx, &ev_in_rev).await.unwrap();
+    assert!(store.edge_list_kind(Some("t-ac-q0"), None, Some("review_by")).unwrap().is_empty());
+
+    let ev_clear_q0 = store
+        .emit_event(
+            &rev1,
+            StoreEventKind::EdgeDeleted.as_str(),
+            "t-ac-q0",
+            Some(json!({ "kind": "requests_changes", "src": "agent:rev1", "dst": "node:t-ac-q0" })),
+        )
+        .unwrap();
+    rg0.on_event(&ac_ctx, &ev_clear_q0).await.unwrap();
+    assert!(store.node_get("t-ac-q0").unwrap().unwrap().has_tag("status:approved"));
+
+    // 2. Default `ReviewGateAfterConfig` (`default_required_approvals = 1`) stays `in_review`.
+    let rg_def = ReviewGateAfterCommitHandler::new(ReviewGateAfterConfig::default());
+    let ev_clear_q1 = store
+        .emit_event(
+            &rev1,
+            StoreEventKind::EdgeDeleted.as_str(),
+            "t-ac-q1",
+            Some(json!({ "kind": "requests_changes", "src": "agent:rev1", "dst": "node:t-ac-q1" })),
+        )
+        .unwrap();
+    rg_def.on_event(&ac_ctx, &ev_clear_q1).await.unwrap();
+    assert!(store.node_get("t-ac-q1").unwrap().unwrap().has_tag("status:in_review"));
+
+    // 3. `default_required_approvals = 2` is not downgraded by a single `review_by` edge.
+    let rg2 = ReviewGateAfterCommitHandler::new(ReviewGateAfterConfig {
+        default_required_approvals: 2,
+        ..ReviewGateAfterConfig::default()
+    });
+    let ev_app_q2 = store
+        .emit_event(
+            &rev1,
+            StoreEventKind::EdgePut.as_str(),
+            "t-ac-q2",
+            Some(json!({ "kind": "approves", "src": "agent:rev1", "dst": "node:t-ac-q2" })),
+        )
+        .unwrap();
+    rg2.on_event(&ac_ctx, &ev_app_q2).await.unwrap();
+    assert!(store.node_get("t-ac-q2").unwrap().unwrap().has_tag("status:in_review"));
+
+    // 4. `review_task_in_store` preserves explicit `required_approvals: 0` on `task.approved`
+    //    (and defaults omitted `required_approvals` to 1).
+    let resp0 = review_task_in_store(
+        &store,
+        &rev1,
+        TaskReviewReq {
+            store: None,
+            task_id: "t-rev-q0".into(),
+            verdict: ReviewVerdict::Approve,
+            comment: None,
+            defect_class: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(resp0.required_approvals, 0);
+    assert!(resp0.quorum_met);
+    let resp1 = review_task_in_store(
+        &store,
+        &rev1,
+        TaskReviewReq {
+            store: None,
+            task_id: "t-ac-q1".into(),
+            verdict: ReviewVerdict::Approve,
+            comment: None,
+            defect_class: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(resp1.required_approvals, 1);
+    assert!(resp1.quorum_met);
+
+    let events = store.events_since(0, Some(200)).unwrap();
+    for tid in ["t-ac-q0", "t-rev-q0"] {
+        let ev = events
+            .iter()
+            .find(|e| e.kind == "task.approved" && e.target == tid)
+            .unwrap_or_else(|| panic!("missing task.approved for {tid}"));
+        assert_eq!(ev.payload["required_approvals"], json!(0), "tid={tid}");
+    }
+}
+
 

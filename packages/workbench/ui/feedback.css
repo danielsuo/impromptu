@@ -1,12 +1,13 @@
 @layer widgets {
   /* Dialog shell: structured header / scrollable body / grounded footer, pre-refactor geometry. */
   imp-dialog[data-widget='workbench.feedback'] .imp-dialog-surface {
+    --_dlg-pad-b: var(--imp-space-0);
     --_fb-dlg-max-h: min(
       56rem,
       calc(
         var(--_dlg-vv-h, calc(100dvb - var(--imp-inset-kb))) -
         2 * var(--imp-space-4) -
-        max(0px, var(--imp-inset-top) - var(--_dlg-vv-top, 0px)) -
+        var(--imp-inset-top) -
         max(0px, var(--_dlg-safe-b, var(--imp-inset-bottom)) - var(--_dlg-vv-bottom, var(--imp-inset-kb)))
       )
     );
@@ -808,7 +809,7 @@
       --_fb-dlg-max-h: calc(
         var(--_dlg-vv-h, calc(100dvb - var(--imp-inset-kb))) -
         2 * var(--imp-space-3) -
-        max(0px, var(--imp-inset-top) - var(--_dlg-vv-top, 0px)) -
+        var(--imp-inset-top) -
         max(0px, var(--_dlg-safe-b, var(--imp-inset-bottom)) - var(--_dlg-vv-bottom, var(--imp-inset-kb)))
       );
       inline-size: calc(100vi - 2 * var(--imp-space-3));
@@ -954,7 +955,7 @@
       --_fb-dlg-max-h: calc(
         var(--_dlg-vv-h, calc(100dvb - var(--imp-inset-kb))) -
         2 * var(--imp-space-2) -
-        max(0px, var(--imp-inset-top) - var(--_dlg-vv-top, 0px)) -
+        var(--imp-inset-top) -
         max(0px, var(--_dlg-safe-b, var(--imp-inset-bottom)) - var(--_dlg-vv-bottom, var(--imp-inset-kb)))
       );
     }

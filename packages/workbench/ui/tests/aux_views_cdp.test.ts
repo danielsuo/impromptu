@@ -225,8 +225,7 @@ const READY_EXPR = `Boolean(
   window.__impWorkbench
   && document.getElementById('shell')
   && !document.getElementById('shell').dataset.pluginsPending
-  && document.querySelector('#imp-wb-nav button[data-slot-id="agents"][data-nav-widget="swarm.agents_pet"]:not([data-nav-fallback])')
-  && document.querySelector('#imp-wb-nav button[data-slot-id="quota"][data-nav-widget="models.quota_pill"]:not([data-nav-fallback])')
+  && document.querySelector('#imp-wb-nav button[data-slot-id="chat"]')
   && window.__impWorkbench.pages.peek().some((p) => p.id === 'views')
 )`;
 
@@ -424,12 +423,12 @@ describe('multi-context [[ui.pages.aux_views]] real-server CDP suite (task-377)'
     assert.deepEqual(eagerAux, [], `cold boot must not fetch aux host/specs: ${eagerAux.join(', ')}`);
     assert.equal(await ev<boolean>(`return Boolean(document.querySelector('#imp-wb-nav button[data-slot-id="auxboard"]'));`), false, 'ungranted Ring 2 omitted');
     assert.equal(await ev<boolean>(`return Boolean(document.querySelector('#imp-wb-nav button[data-slot-id="repoboard"]'));`), false, 'Ring 3b omitted');
-    assert.equal(await ev<boolean>(`return Boolean(document.querySelector('#imp-wb-nav button[data-slot-id="views"]'));`), false, 'views omitted from default nav');
-    assert.equal(await ev<boolean>(`return Boolean(document.querySelector('#imp-wb-nav button[data-slot-id="flywheel"]'));`), false, 'flywheel omitted from default nav');
-    assert.equal(await ev<boolean>(`return Boolean(document.querySelector('#imp-wb-nav button[data-slot-id="drafts"]'));`), false, 'drafts omitted from default nav');
-    // Explicitly pin views & flywheel to cover their nav-hover aux popovers across the full viewport/RTL matrix.
-    await ev(`window.__impWorkbench.nav.setPinned('views', true, { silent: true }); window.__impWorkbench.nav.setPinned('flywheel', true, { silent: true });`);
-    await waitFor(`Boolean(document.querySelector('#imp-wb-nav button[data-slot-id="views"]')) && Boolean(document.querySelector('#imp-wb-nav button[data-slot-id="flywheel"]'))`, 'views & flywheel pinned for hover aux matrix');
+    for (const omitted of ['tasks', 'agents', 'quota', 'views', 'flywheel', 'drafts']) {
+      assert.equal(await ev<boolean>(`return Boolean(document.querySelector('#imp-wb-nav button[data-slot-id="${omitted}"]'));`), false, `${omitted} omitted from default nav`);
+    }
+    // Explicitly pin opt-in views to cover their nav-hover aux popovers across the full viewport/RTL matrix.
+    await ev(`for (const id of ['tasks', 'agents', 'quota', 'views', 'flywheel']) window.__impWorkbench.nav.setPinned(id, true, { silent: true });`);
+    await waitFor(`Boolean(document.querySelector('#imp-wb-nav button[data-slot-id="views"]')) && Boolean(document.querySelector('#imp-wb-nav button[data-slot-id="flywheel"]')) && Boolean(document.querySelector('#imp-wb-nav button[data-slot-id="agents"][data-nav-widget="swarm.agents_pet"]:not([data-nav-fallback])')) && Boolean(document.querySelector('#imp-wb-nav button[data-slot-id="quota"][data-nav-widget="models.quota_pill"]:not([data-nav-fallback])'))`, 'opt-in views pinned for hover aux matrix');
 
     const matrix: readonly (readonly [number, number, boolean, 'ltr' | 'rtl'])[] = [
       [1680, 1822, true, 'ltr'],

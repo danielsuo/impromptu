@@ -653,8 +653,11 @@ describe('Views M2a real-server CDP suite (packages/views/ui)', { skip: SKIP }, 
     const defaultNavSlots = await ev<string[]>(`
       return [...document.querySelectorAll('[data-widget="workbench.nav"] button[data-slot-id]')].map((b) => b.dataset.slotId || '');
     `);
-    assert.deepEqual(defaultNavSlots, ['chat', 'brief', 'tasks', 'agents', 'quota', 'settings']);
-    await ev(`window.__impWorkbench.nav.setPinned('views', true, { index: 4, silent: true });`);
+    assert.deepEqual(defaultNavSlots, ['chat', 'brief', 'settings']);
+    await ev(`
+      for (const id of ['tasks', 'agents', 'quota']) window.__impWorkbench.nav.setPinned(id, true, { silent: true });
+      window.__impWorkbench.nav.setPinned('views', true, { index: 4, silent: true });
+    `);
     await waitFor(`Boolean(document.querySelector('[data-widget="workbench.nav"] button[data-slot-id="views"]'))`, 'views pinned nav tab');
     const navSlot = await ev<{
       slots: string[];
@@ -1281,6 +1284,7 @@ describe('Views M2a real-server CDP suite (packages/views/ui)', { skip: SKIP }, 
     const mobileSlots = allSlots.slice(0, 7);
     await ev(`
       window.__impWorkbench.nav.reset({ silent: true });
+      for (const id of ['tasks', 'agents', 'quota']) window.__impWorkbench.nav.setPinned(id, true, { silent: true });
       window.__impWorkbench.nav.setPinned('views', true, { index: 4, silent: true });
     `);
     for (const [w, h] of [[375, 812], [443, 862]] as const) {

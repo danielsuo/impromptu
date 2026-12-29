@@ -476,7 +476,7 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
       ...agentLinks,
       beforeNav: () => { feed.saveScroll(); },
       onActivateWait: (_rw, mid) => { if (mid) openThread(mid, 'reply'); },
-      getWaitActionLabel: () => 'Waiting on you — open thread to reply',
+      getWaitActionLabel: () => 'Needs you — open thread to reply',
     };
     const provSig = signal<FeedProv | null>(getProvenanceParsers()?.bindFeedProvenance(provOpts) ?? null);
     let provStartArgs: Parameters<FeedProv['start']> | null = null;

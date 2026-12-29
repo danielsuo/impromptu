@@ -840,9 +840,19 @@ fn parse_ring1_pack_meta<V>(
 pub(super) fn ingest_embedded_plugin_packs(
     embedded: &mut HashMap<String, (Bytes, HeaderValue)>,
     packs: &[EmbeddedPluginAssetPack],
+    enabled_names: &[String],
     disabled_names: &[String],
 ) -> Result<EmbeddedPackState, StaticUiHostError> {
     let mut state = EmbeddedPackState::default();
+    let mut explicit_enabled = BTreeSet::new();
+    for name in enabled_names {
+        if !is_valid_plugin_ident(name) || is_proto_segment(name) {
+            return Err(StaticUiHostError::InvalidConfig(format!(
+                "invalid enabled plugin name '{name}'"
+            )));
+        }
+        explicit_enabled.insert(name.clone());
+    }
     for name in disabled_names {
         if !is_valid_plugin_ident(name) || is_proto_segment(name) {
             return Err(StaticUiHostError::InvalidConfig(format!(
@@ -907,7 +917,7 @@ pub(super) fn ingest_embedded_plugin_packs(
             let spec =
                 plugin_spec_from_manifest_toml(name, toml_txt, PathBuf::new(), &default_policy)
                     .map_err(|e| StaticUiHostError::InvalidAsset(redact_secrets(&e)))?;
-            is_spec_enabled_in_config(&spec, None, None, None)
+            explicit_enabled.contains(name) || is_spec_enabled_in_config(&spec, None, None, None)
         } else {
             true
         };
@@ -2028,6 +2038,33 @@ pub(super) async fn shell_allows_microphone(state: &HostState) -> bool {
             })
         }
         Err(_) => false,
+    }
+}
+
+pub(super) async fn resolve_inline_mvp_plugins(
+    state: &HostState,
+    ov: Option<&OverlaySnapshot>,
+) -> Option<(Bytes, HeaderValue)> {
+    match read_disk_mvp_plugins(state).await {
+        Ok(Some(raw)) => {
+            validate_mvp_plugins_manifest(
+                &raw,
+                &state.embedded_plugins.ring1,
+                &state.base_path,
+                false,
+            )
+            .ok()?;
+            let b = Bytes::from(raw);
+            let etag = weak_etag(&b)?;
+            Some((b, etag))
+        }
+        Ok(None) => Some(
+            ov.map_or_else(
+                || state.mvp_plugins_json.clone(),
+                |o| o.mvp_plugins_json.clone(),
+            ),
+        ),
+        Err(_) => None,
     }
 }
 

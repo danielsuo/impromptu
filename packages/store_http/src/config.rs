@@ -743,6 +743,9 @@ pub struct StoreHttpConfig {
     pub trusted_proxies: Vec<IpCidr>,
     pub allow_remote: bool,
     pub public_url: String,
+    pub url: String,
+    pub token_env: String,
+    pub token_file: String,
     pub enable_tailscale_probe: bool,
     pub allow_funnel: bool,
     pub funnel_allow_paths: Vec<String>,
@@ -768,6 +771,9 @@ impl Default for StoreHttpConfig {
             trusted_proxies: Vec::new(),
             allow_remote: false,
             public_url: String::new(),
+            url: String::new(),
+            token_env: String::new(),
+            token_file: String::new(),
             enable_tailscale_probe: false,
             allow_funnel: false,
             funnel_allow_paths: Vec::new(),
@@ -825,6 +831,33 @@ impl StoreHttpConfig {
         } else {
             validate_http_base_url(&self.public_url)?
         };
+        let url = if self.url.trim().is_empty() {
+            if self.url.chars().any(char::is_control) {
+                return Err("store.http.url must not contain control characters".into());
+            }
+            String::new()
+        } else {
+            validate_http_base_url(&self.url)?
+        };
+        let token_env = self.token_env.trim().to_string();
+        if !token_env.is_empty() {
+            let b = token_env.as_bytes();
+            if !(b[0].is_ascii_alphabetic() || b[0] == b'_')
+                || !b[1..].iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+            {
+                return Err(
+                    "store.http.token_env must be an environment variable name matching [A-Za-z_][A-Za-z0-9_]* (never a raw secret)"
+                        .into(),
+                );
+            }
+        }
+        if self.token_file.chars().any(char::is_control) {
+            return Err("store.http.token_file must not contain control characters".into());
+        }
+        let token_file = self.token_file.trim().to_string();
+        if !token_env.is_empty() && !token_file.is_empty() {
+            return Err("store.http.token_env and store.http.token_file are mutually exclusive".into());
+        }
         let funnel_allow_paths =
             crate::tailscale::normalize_funnel_allow_paths(&self.funnel_allow_paths, &base_path)?;
         if !(1..=MAX_STORE_FILE_ACTION_BYTES).contains(&self.max_blob_bytes) {
@@ -868,6 +901,9 @@ impl StoreHttpConfig {
             trusted_proxies,
             allow_remote: self.allow_remote,
             public_url,
+            url,
+            token_env,
+            token_file,
             enable_tailscale_probe: self.enable_tailscale_probe,
             allow_funnel: self.allow_funnel,
             funnel_allow_paths,

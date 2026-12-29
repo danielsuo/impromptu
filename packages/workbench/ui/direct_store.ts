@@ -2,6 +2,7 @@
 import { type CommandApprovalInput, awaitCommandResult, dispatchCommand } from '@imp/core/commands';
 import { type ImpClient, getDefaultImpClient } from '@imp/core/host/client';
 import type { SyncTransport } from '@imp/core/state';
+import { normalizeWorkbenchNavLayout } from './pages';
 import {
   type CachedPageRecord,
   type CachedPageTier,
@@ -2149,6 +2150,80 @@ export async function fetchUiConstructionsDirect(
   return Array.isArray(result['Nodes']) ? result['Nodes'] : [];
 }
 
+const USER_PREFS_PRINCIPAL_RE = /^human:[a-z0-9][a-z0-9._-]{0,63}$/;
+const USER_PREFS_NODE_ID_RE = /^state:(human:[a-z0-9][a-z0-9._-]{0,63}):ui\.prefs$/;
+const USER_PREFS_TAGS = ['state', 'visibility:self'] as const;
+const USER_PREFS_SCAN_LIMIT = 64;
+const NAV_RAIL_SETTING_PATH = 'ui.nav_rail';
+
+function isOwnedUserPrefsNode(raw: unknown): raw is Record<string, unknown> {
+  if (!isObj(raw) || raw['deleted'] === true || !isObj(raw['body'])) return false;
+  const id = typeof raw['id'] === 'string' ? raw['id'] : '';
+  const m = USER_PREFS_NODE_ID_RE.exec(id);
+  return Boolean(m && asTrim(raw['owner']) === m[1]);
+}
+
+function normalizeUserNavRailPref(raw: unknown): Record<string, readonly string[]> | null {
+  if (!isObj(raw)) return null;
+  const clean = normalizeWorkbenchNavLayout({ pinned: raw['order'], unpinned: raw['unpinned'] });
+  if (!clean) return null;
+  const out: Record<string, readonly string[]> = {};
+  if (clean.pinned.length > 0) out['order'] = [...clean.pinned];
+  if (clean.unpinned.length > 0) out['unpinned'] = [...clean.unpinned];
+  return out;
+}
+
+function validateUserNavRailPatch(
+  entry: { readonly op: string; readonly value?: unknown },
+): { readonly ok: true; readonly value: Record<string, readonly string[]> | null } | { readonly ok: false; readonly error: string } {
+  if (entry.op === 'unset') return { ok: true, value: null };
+  if (entry.op !== 'set') return { ok: false, error: `unsupported op '${entry.op}' for ui.nav_rail` };
+  if (entry.value === null || entry.value === undefined) return { ok: true, value: null };
+  if (!isObj(entry.value)) {
+    return { ok: false, error: 'ui.nav_rail must be an object or null' };
+  }
+  for (const k of Object.keys(entry.value)) {
+    if (k !== 'order' && k !== 'unpinned') {
+      return { ok: false, error: `ui.nav_rail contains unsupported key '${k}'` };
+    }
+  }
+  const rawOrder = entry.value['order'] === undefined || entry.value['order'] === null ? [] : entry.value['order'];
+  const rawUnpinned = entry.value['unpinned'] === undefined || entry.value['unpinned'] === null ? [] : entry.value['unpinned'];
+  if (!Array.isArray(rawOrder) || !Array.isArray(rawUnpinned)) {
+    return { ok: false, error: 'ui.nav_rail.order and ui.nav_rail.unpinned must be arrays of page IDs' };
+  }
+  const clean = normalizeWorkbenchNavLayout({ pinned: rawOrder, unpinned: rawUnpinned });
+  const cleanOrderLen = clean?.pinned.length ?? 0;
+  const cleanUnpinnedLen = clean?.unpinned.length ?? 0;
+  if (cleanOrderLen !== rawOrder.length || cleanUnpinnedLen !== rawUnpinned.length) {
+    return { ok: false, error: 'ui.nav_rail contains invalid, reserved, duplicate, overlapping, or excess page IDs' };
+  }
+  return { ok: true, value: normalizeUserNavRailPref(entry.value) };
+}
+
+async function resolveDirectHumanPrincipal(
+  client: ImpClient,
+  binding: DirectStoreBinding,
+  storeId?: string,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  try {
+    const resp = await storeFetch(client, binding, storeId, '/api/auth/status', {
+      method: 'GET',
+      cache: 'no-store',
+      headers: { accept: 'application/json' },
+      ...(signal ? { signal } : {}),
+    });
+    if (!resp.ok) return null;
+    const body: unknown = await resp.json().catch(() => null);
+    if (!isObj(body) || body['authenticated'] !== true) return null;
+    const principal = asTrim(body['principal']);
+    return USER_PREFS_PRINCIPAL_RE.test(principal) ? principal : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchSettingsValuesDirect(
   client: ImpClient,
   binding: DirectStoreBinding,
@@ -2159,7 +2234,9 @@ export async function fetchSettingsValuesDirect(
   readonly schemaHash: string;
   readonly file: { readonly path: string; readonly exists: boolean; readonly writable: boolean; readonly baseHash: string; readonly overrideCount: number };
   readonly values: Record<string, unknown>;
+  readonly meta: Record<string, { readonly source: 'user' | 'default'; readonly modified: boolean }>;
 }> {
+  const readOpts = { ...(storeId ? { storeId } : {}), ...(signal ? { signal } : {}) };
   const { result } = await directStoreRead<Record<string, unknown>>(
     client,
     binding,
@@ -2167,12 +2244,12 @@ export async function fetchSettingsValuesDirect(
       Snapshot: {
         reads: [
           { Node: { id: 'policy:store.settings' } },
-          { Nodes: { tags: ['user_prefs'], limit: 20 } },
+          { Nodes: { tags: [...USER_PREFS_TAGS], limit: USER_PREFS_SCAN_LIMIT } },
           { Nodes: { tags: ['actor', 'agent'], limit: 20 } },
         ],
       },
     },
-    { ...(storeId ? { storeId } : {}), ...(signal ? { signal } : {}) },
+    readOpts,
   );
   const snap = isObj(result['Snapshot']) ? result['Snapshot'] : {};
   const results = Array.isArray(snap['results']) ? snap['results'] : [];
@@ -2184,11 +2261,39 @@ export async function fetchSettingsValuesDirect(
   for (const [k, v] of Object.entries(body)) {
     if (k !== 'schema_hash') values[k] = v;
   }
+  const selfNodes = isObj(results[1]) && Array.isArray(results[1]['Nodes']) ? results[1]['Nodes'] : [];
+  const prefMatches = selfNodes.filter(isOwnedUserPrefsNode);
+  let prefsNode: Record<string, unknown> | null = null;
+  if (prefMatches.length === 1) {
+    prefsNode = prefMatches[0]!;
+  } else if (prefMatches.length > 1 || selfNodes.length >= USER_PREFS_SCAN_LIMIT) {
+    const principal = await resolveDirectHumanPrincipal(client, binding, storeId, signal);
+    if (principal) {
+      const targetId = `state:${principal}:ui.prefs`;
+      prefsNode = prefMatches.find((n) => n['id'] === targetId) ?? null;
+      if (!prefsNode && selfNodes.length >= USER_PREFS_SCAN_LIMIT) {
+        const direct = await directStoreRead<Record<string, unknown>>(client, binding, { Node: { id: targetId } }, readOpts);
+        if (isOwnedUserPrefsNode(direct.result['Node'])) prefsNode = direct.result['Node'];
+      }
+    }
+  }
+  const navRail = prefsNode && isObj(prefsNode['body'])
+    ? normalizeUserNavRailPref(prefsNode['body']['nav_rail'])
+    : null;
+  const overrideCount = Object.keys(values).length + (navRail ? 1 : 0);
+  if (navRail) {
+    values['ui'] = { ...(isObj(values['ui']) ? values['ui'] : {}), nav_rail: navRail };
+  }
   return {
     view: 'values',
     schemaHash: asTrim(body['schema_hash']) || 'direct-store-v1',
-    file: { path: 'policy:store.settings', exists: Boolean(policyNode), writable: true, baseHash, overrideCount: Object.keys(values).length },
+    file: { path: 'policy:store.settings', exists: Boolean(policyNode), writable: true, baseHash, overrideCount },
     values,
+    meta: {
+      [NAV_RAIL_SETTING_PATH]: navRail
+        ? { source: 'user', modified: true }
+        : { source: 'default', modified: false },
+    },
   };
 }
 
@@ -2206,6 +2311,7 @@ export async function fetchSettingsSnapshotDirect(
     sections: [],
     unmodeledSections: [],
     values: vals.values,
+    meta: vals.meta,
   };
 }
 
@@ -2227,12 +2333,67 @@ export async function patchSettingsDirect(
   const storePatch: Record<string, unknown> = {};
   const hostOps: { readonly op: string; readonly path: string; readonly value?: unknown }[] = [];
   const changedPaths: string[] = [];
+  let hasNavRailPatch = false;
+  let nextNavRail: Record<string, readonly string[]> | null = null;
   for (const entry of ops) {
     changedPaths.push(entry.path);
-    if (entry.path.startsWith('models.') || entry.path.startsWith('store.') || entry.path.startsWith('channels.')) {
+    if (entry.path === NAV_RAIL_SETTING_PATH) {
+      const checked = validateUserNavRailPatch(entry);
+      if (!checked.ok) return { ok: false, status: 400, code: 'E_VALIDATION', error: checked.error };
+      hasNavRailPatch = true;
+      nextNavRail = checked.value;
+    } else if (entry.path.startsWith('models.') || entry.path.startsWith('store.') || entry.path.startsWith('channels.')) {
       storePatch[entry.path] = entry.op === 'unset' ? null : (entry.value ?? null);
     } else {
       hostOps.push(entry);
+    }
+  }
+  if (hasNavRailPatch && !opts?.validateOnly) {
+    const principal = await resolveDirectHumanPrincipal(client, binding, opts?.storeId, opts?.signal);
+    if (!principal) {
+      return { ok: false, status: 403, code: 'E_FORBIDDEN', error: 'Authenticated human principal required to update navigation preferences' };
+    }
+    const nodeId = `state:${principal}:ui.prefs`;
+    const readOpts = { ...(opts?.storeId ? { storeId: opts.storeId } : {}), ...(opts?.signal ? { signal: opts.signal } : {}) };
+    const { result } = await directStoreRead<Record<string, unknown>>(client, binding, { Node: { id: nodeId } }, readOpts);
+    const existing = isObj(result['Node']) && result['Node']['deleted'] !== true ? result['Node'] : null;
+    if (existing && asTrim(existing['owner']) !== principal) {
+      return { ok: false, status: 403, code: 'E_FORBIDDEN', error: 'User preferences node is not owned by caller' };
+    }
+    const curVer = existing && isSafeInt(existing['version']) ? existing['version'] : 0;
+    if (existing || nextNavRail !== null) {
+      const curBody = existing && isObj(existing['body']) ? existing['body'] : {};
+      const nextBody: Record<string, unknown> = { ...curBody };
+      const curNav = isObj(curBody['nav_rail']) ? curBody['nav_rail'] : null;
+      const mergedNav: Record<string, unknown> = {};
+      if (curNav && typeof curNav['collapsed'] === 'boolean') mergedNav['collapsed'] = curNav['collapsed'];
+      if (nextNavRail?.['order']) mergedNav['order'] = nextNavRail['order'];
+      if (nextNavRail?.['unpinned']) mergedNav['unpinned'] = nextNavRail['unpinned'];
+      if (Object.keys(mergedNav).length > 0) nextBody['nav_rail'] = mergedNav;
+      else delete nextBody['nav_rail'];
+      const res = await directStoreCommit(client, binding, {
+        preconditions: [{ NodeVersion: { id: nodeId, expected: curVer } }],
+        ops: [
+          {
+            PutNode: {
+              id: nodeId,
+              tags: [...USER_PREFS_TAGS],
+              owner: principal,
+              body: nextBody,
+            },
+          },
+        ],
+        ...(opts?.clientOpId && Object.keys(storePatch).length === 0 ? { clientOpId: opts.clientOpId } : {}),
+        ...readOpts,
+      });
+      if (!res.ok) {
+        return {
+          ok: false,
+          status: res.status,
+          ...(res.code ? { code: res.code } : {}),
+          error: res.message ?? 'Navigation preferences update failed',
+        };
+      }
     }
   }
   if (Object.keys(storePatch).length > 0 && !opts?.validateOnly) {

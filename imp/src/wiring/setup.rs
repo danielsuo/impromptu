@@ -143,7 +143,11 @@ pub(crate) fn init_agent_context(
             cli_ov.push("store.role", json!(r), "--role");
         }
         if let Some(ref sp) = o.store {
-            cli_ov.push("store.path", json!(sp.display().to_string()), "--store");
+            cli_ov.push(
+                "store.path",
+                json!(impromptu_store::redact_store_url_secrets(&sp.to_string_lossy())),
+                "--store",
+            );
         }
         if let Some(port) = o.ui_port {
             cli_ov.push("ui.port", json!(port), "--ui-port");
@@ -158,7 +162,9 @@ pub(crate) fn init_agent_context(
             ctx.extensions.insert(cli_ov);
         }
     }
+    let resolved_store_override = super::resolve_cli_store_override(cli, cfg)?;
     let mut sw_opts = store_wiring_opts(cli, cfg, fallback_principal, is_ka, headless_ui_daemon);
+    sw_opts.store_override = resolved_store_override.as_deref();
     // `init_services_for_cli_with_builtins_and_daemon` already ran shared-store daemon startup
     // inside `AgentServices::init`; prevent `wire_store_agent_lifecycle` from retrying if
     // best-effort `auto_shared_store` returned `None`.

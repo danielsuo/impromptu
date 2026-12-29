@@ -76,6 +76,8 @@ pub const EVENT_TURN_DONE: &str = "turn.done";
 pub const EVENT_TURN_DENIED: &str = "turn.denied";
 pub const EVENT_MODEL_THOUGHT: &str = "model.thought";
 pub const EVENT_MODEL_CHUNK: &str = "model.chunk";
+pub const EVENT_MODEL_JUDGE_COMPLETED: &str = "model.judge.completed";
+pub const EVENT_MODEL_ADVISOR_COMPLETED: &str = "model.advisor.completed";
 
 pub const TABLE_MODELS: &str = "models";
 pub const TABLE_USAGE_EVENTS: &str = "usage_events";

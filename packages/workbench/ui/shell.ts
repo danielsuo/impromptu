@@ -3480,6 +3480,8 @@ export interface WorkbenchNavLayoutStore {
   readonly layout: ReadonlySignal<WorkbenchNavLayout | null>;
   hydrate(): void;
   set(next: WorkbenchNavLayout | null): boolean;
+  /** Applies a server-backed `ui.nav_rail` user config without clobbering diverged local edits unless `force` is true. */
+  applyConfigured(next: WorkbenchNavLayout | null, force?: boolean): boolean;
   applyExternalHint(raw: string | null): void;
   clear(opts?: { readonly persist?: boolean }): void;
   dispose(): void;
@@ -3503,20 +3505,50 @@ export function createWorkbenchNavLayoutStore(
     (v) => (v ? { pinned: [...v.pinned], unpinned: [...v.unpinned] } : null),
     true,
   );
+  const cfgKey = `${s.hintKey}:cfg`;
+  let lastCfg = s.parseHint(readStorageKey(opts.bootStorage, cfgKey));
+  let hydrated = false;
+  let pendingCfg: WorkbenchNavLayout | null | undefined;
+  const applyConfigured = (next: WorkbenchNavLayout | null, force = false): boolean => {
+    const clean = normalizeWorkbenchNavLayout(next);
+    if (!hydrated && !force) { pendingCfg = clean; return false; }
+    pendingCfg = undefined;
+    if (!force && sameWorkbenchNavLayout(clean, lastCfg)) return false;
+    const prevCfg = lastCfg;
+    lastCfg = clean;
+    if (!clean) removeStorageKey(opts.bootStorage, cfgKey);
+    else writeStorageKey(opts.bootStorage, cfgKey, JSON.stringify(clean));
+    const cur = s.sig.peek();
+    if ((force || cur === null || sameWorkbenchNavLayout(cur, prevCfg)) && !sameWorkbenchNavLayout(cur, clean)) {
+      s.commit(clean);
+      return true;
+    }
+    return false;
+  };
   return {
     hintKey: s.hintKey,
     layout: s.sig,
-    hydrate: s.hydrate,
+    hydrate(): void {
+      s.hydrate();
+      hydrated = true;
+      if (pendingCfg !== undefined) applyConfigured(pendingCfg);
+    },
     set(next: WorkbenchNavLayout | null): boolean {
       const clean = normalizeWorkbenchNavLayout(next);
       if (sameWorkbenchNavLayout(s.sig.peek(), clean)) return false;
       s.commit(clean);
       return true;
     },
+    applyConfigured,
     applyExternalHint(raw: string | null): void {
       s.setIfChanged(s.parseHint(raw), true);
     },
-    clear: s.clear,
+    clear(clearOpts): void {
+      lastCfg = null;
+      pendingCfg = undefined;
+      removeStorageKey(opts.bootStorage, cfgKey);
+      s.clear(clearOpts);
+    },
     dispose: s.dispose,
   };
 }
@@ -17840,6 +17872,15 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         else syncMountedWidgetParams(params.peek());
       }
     }
+    const nrKey = 'ui.nav_rail';
+    const nrField = findSettingField(snap, nrKey);
+    const nrUi = isRecord(snap.values) && isRecord(snap.values['ui']) ? snap.values['ui'] : null;
+    const nrForce = Boolean(changedPaths?.includes(nrKey));
+    if (nrField || nrForce || (isRecord(snap.meta) && Object.hasOwn(snap.meta, nrKey)) || (nrUi && Object.hasOwn(nrUi, 'nav_rail'))) {
+      const rawNr = nrField ? nrField.effectiveValue : nrUi?.['nav_rail'];
+      const nextNr = isRecord(rawNr) ? normalizeWorkbenchNavLayout({ pinned: rawNr['order'], unpinned: rawNr['unpinned'] }) : null;
+      runP0(() => navLayouts.applyConfigured(nextNr, nrForce));
+    }
     const defView = findSettingField(snap, 'plugins.workbench.default_view');
     const linkedField = findSettingField(snap, 'ui.linked_workbenches') ?? findSettingField(snap, 'linked_workbenches');
     if (linkedField && Array.isArray(linkedField.effectiveValue)) {
@@ -20563,6 +20604,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
             syncPhase,
             drivables,
             defaultViewOptions,
+            navigation: { pages: navPages, nav: navController },
             emptyWorkbench,
             pluginShortcuts,
             platform,

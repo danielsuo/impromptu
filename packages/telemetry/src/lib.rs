@@ -24,7 +24,8 @@ use contract::{
     IngestUsageParams, IngestUsageResult, QuotaProfilesParams, QuotaProfilesResult,
     QuotaSnapshotsParams, QuotaSnapshotsResult, TelemetryIoStdoutPayload, TelemetryJsonlEvent,
     TelemetryPluginConfig, CONFIG_SECTION, EVENT_APP_SHUTDOWN, EVENT_APP_START, EVENT_IO_STDOUT,
-    EVENT_MODEL_CHUNK, EVENT_MODEL_ERROR, EVENT_MODEL_THOUGHT, EVENT_STEP_DONE, EVENT_TOOL_DONE,
+    EVENT_MODEL_ADVISOR_COMPLETED, EVENT_MODEL_CHUNK, EVENT_MODEL_ERROR,
+    EVENT_MODEL_JUDGE_COMPLETED, EVENT_MODEL_THOUGHT, EVENT_STEP_DONE, EVENT_TOOL_DONE,
     EVENT_TURN_DENIED, EVENT_TURN_DONE, EVENT_TURN_START, METHOD_TELEMETRY_INGEST_QUOTA,
     METHOD_TELEMETRY_INGEST_USAGE, METHOD_TELEMETRY_QUOTA_PROFILES,
     METHOD_TELEMETRY_QUOTA_SNAPSHOTS, PLUGIN_NAME, PLUGIN_VERSION, TABLE_MODELS,
@@ -77,7 +78,7 @@ use impromptu_core::state::{
     RowData, SqlVal, StoreBackend, StoreBackendExt, STORE_SOCKET_BACKEND_ENV, STORE_SOCKET_ENV,
 };
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -241,6 +242,8 @@ impl Console {
     }
 }
 
+const MAX_SIDE_CHANNEL_DEDUP_KEYS: usize = 1024;
+
 pub struct Telemetry {
     file: File,
     usage: Arc<Mutex<UsageAccumulator>>,
@@ -248,6 +251,8 @@ pub struct Telemetry {
     default_agent: Option<String>,
     default_prefix: Option<String>,
     trace_id: Option<String>,
+    seen_dedup: HashSet<String>,
+    seen_dedup_order: VecDeque<String>,
 }
 
 fn clean_agent_name(raw: &str) -> Option<String> {
@@ -272,7 +277,22 @@ impl Telemetry {
             default_agent: None,
             default_prefix: None,
             trace_id: None,
+            seen_dedup: HashSet::new(),
+            seen_dedup_order: VecDeque::new(),
         })
+    }
+
+    fn remember_dedup_key(&mut self, key: &str) -> bool {
+        if !self.seen_dedup.insert(key.to_string()) {
+            return false;
+        }
+        self.seen_dedup_order.push_back(key.to_string());
+        if self.seen_dedup_order.len() > MAX_SIDE_CHANNEL_DEDUP_KEYS {
+            if let Some(old) = self.seen_dedup_order.pop_front() {
+                self.seen_dedup.remove(&old);
+            }
+        }
+        true
     }
 
     pub fn with_trace_id(mut self, trace_id: Option<String>) -> Self {
@@ -291,7 +311,8 @@ impl Telemetry {
                 | EVENT_STEP_DONE
                 | EVENT_TOOL_DONE
                 | EVENT_TURN_DONE
-                | "model.judge.completed"
+                | EVENT_MODEL_JUDGE_COMPLETED
+                | EVENT_MODEL_ADVISOR_COMPLETED
                 | "trace.quota_cooldown"
         ) {
             return;
@@ -299,6 +320,19 @@ impl Telemetry {
         if kind == "trace.quota_cooldown" && p["errors_429_tracked"].as_bool() == Some(false) {
             return;
         }
+        let is_side_channel =
+            matches!(kind, EVENT_MODEL_JUDGE_COMPLETED | EVENT_MODEL_ADVISOR_COMPLETED);
+        let side_dedup_key = if is_side_channel {
+            opt_trimmed(p["dedup_key"].as_str())
+        } else {
+            None
+        };
+        if let Some(ref dk) = side_dedup_key {
+            if !self.remember_dedup_key(dk) {
+                return;
+            }
+        }
+        let side_usage = is_side_channel.then(|| usage::side_channel_usage_from_payload(p));
         let mut usage = self.usage.lock().unwrap_or_else(|e| e.into_inner());
         if kind == EVENT_TURN_START {
             usage.start_turn();
@@ -306,6 +340,13 @@ impl Telemetry {
         }
         if kind == EVENT_STEP_DONE && !p["error"].is_string() {
             usage.add_step_payload(p);
+        } else if let Some(ref su) = side_usage {
+            let has_err = p.get("error").is_some_and(|v| !v.is_null());
+            if kind == EVENT_MODEL_ADVISOR_COMPLETED {
+                usage.add_advisor_call(su, has_err);
+            } else {
+                usage.add_judge_call(su, has_err);
+            }
         } else if kind == EVENT_TURN_DONE {
             let _ = usage.finish_turn();
         }
@@ -419,6 +460,61 @@ impl Telemetry {
                     "next_model": p["next_model"],
                 }),
             ),
+            EVENT_MODEL_JUDGE_COMPLETED | EVENT_MODEL_ADVISOR_COMPLETED => {
+                let su = side_usage.unwrap_or_default();
+                let default_route =
+                    if kind == EVENT_MODEL_ADVISOR_COMPLETED { "advisor" } else { "judge" };
+                let default_endpoint = if kind == EVENT_MODEL_ADVISOR_COMPLETED {
+                    "models.advisor"
+                } else {
+                    "auto_mode.judge"
+                };
+                let route = opt_trimmed(p["route"].as_str())
+                    .unwrap_or_else(|| default_route.to_string());
+                let model_ms = p["ms"]
+                    .as_u64()
+                    .or_else(|| p["latency_ms"].as_u64())
+                    .or_else(|| p.pointer("/usage/latency_ms").and_then(Value::as_u64));
+                let side_agent = p["principal"].as_str().and_then(clean_agent_name).or(agent_val);
+                let side_model = su.model.or(model_val);
+                let side_provider = su.provider.or(provider_val);
+                let side_endpoint = su
+                    .endpoint
+                    .or(endpoint_val)
+                    .or_else(|| Some(default_endpoint.to_string()));
+                let nz = |n: u64| (n > 0).then_some(n);
+                let http_status = p["http_status"]
+                    .as_u64()
+                    .or_else(|| p.pointer("/usage/http_status").and_then(Value::as_u64));
+                let is_429 = p["is_429"]
+                    .as_bool()
+                    .or_else(|| p.pointer("/usage/is_429").and_then(Value::as_bool));
+                (
+                    kind,
+                    json!({
+                        "route": route,
+                        "calls": 1u64,
+                        "tokens_in": su.tokens_in,
+                        "tokens_out": su.tokens_out,
+                        "tokens_thought": su.tokens_thought,
+                        "tokens_cached": su.tokens_cached,
+                        "tokens_cache_write_5m": nz(su.tokens_cache_write_5m),
+                        "tokens_cache_write_1h": nz(su.tokens_cache_write_1h),
+                        "tokens_cache_write_other": nz(su.tokens_cache_write_other),
+                        "model_ms": model_ms,
+                        "cost_usd": su.cost_usd,
+                        "cost_source": su.cost_source,
+                        "agent": side_agent,
+                        "model": side_model,
+                        "provider": side_provider,
+                        "endpoint": side_endpoint,
+                        "http_status": http_status,
+                        "is_429": is_429,
+                        "error": p["error"],
+                        "dedup_key": side_dedup_key,
+                    }),
+                )
+            }
             k => (k, json!({})),
         };
         if let Some(m) = row.as_object_mut() {
@@ -921,7 +1017,13 @@ fn plugin_builder_with_runtime(
                         }
                     }
                 }
-                if ev.kind == EVENT_STEP_DONE || ev.kind == EVENT_MODEL_ERROR {
+                // Persist `model.advisor.completed` into `usage_events` (keyed by its unique
+                // `dedup_key`); `model.judge.completed` is intentionally omitted here because
+                // `auto_mode_telemetry_sink` already writes it directly into `telemetry.db`.
+                if matches!(
+                    ev.kind.as_str(),
+                    EVENT_STEP_DONE | EVENT_MODEL_ERROR | EVENT_MODEL_ADVISOR_COMPLETED
+                ) {
                     let hm = lock_or_recover(&hm).clone();
                     let principal = trusted
                         .get("principal")
@@ -944,7 +1046,11 @@ fn plugin_builder_with_runtime(
                             role: hm.role,
                             trace_id: hm.trace_id,
                             model_hint: hm.model,
-                            turn: ev.turn,
+                            turn: if ev.turn > 0 {
+                                ev.turn
+                            } else {
+                                ev.payload["turn_seq"].as_u64().unwrap_or(0)
+                            },
                             is_error_event: ev.kind == EVENT_MODEL_ERROR,
                             attribution,
                             payload: ev.payload.clone(),
@@ -1509,6 +1615,9 @@ pub fn stats(path: &Path) -> Result<String, String> {
         cost += v["cost_usd"].as_f64().filter(|c| c.is_finite() && *c >= 0.0).unwrap_or(0.0);
         let (idx, err, lk) = match kind {
             EVENT_STEP_DONE | EVENT_MODEL_ERROR => (0, kind == EVENT_MODEL_ERROR, "ttft_ms"),
+            EVENT_MODEL_JUDGE_COMPLETED | EVENT_MODEL_ADVISOR_COMPLETED => {
+                (0, v["error"].is_string(), "ttft_ms")
+            }
             EVENT_TOOL_DONE => (1, v["ok"].as_bool() == Some(false), "tool_ms"),
             EVENT_TURN_DONE => (2, v["status"].as_str().is_some_and(|s| s != "completed"), ""),
             _ => continue,
