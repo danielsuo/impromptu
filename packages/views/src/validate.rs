@@ -9,8 +9,11 @@ mod spec;
 pub use containers::parse_json_strict_no_dups;
 pub use doc::{validate_query_read_scopes, validate_ui_document};
 pub use spec::{
-    extract_view_spec_meta, validate_spec_for_paradigm, validate_spec_for_paradigm_with_validator,
-    validate_view_spec, SpecValidationInput, SpecValidationMeta,
+    extract_view_spec_meta, find_forbidden_overlay_key, is_forbidden_canonical_target_ref,
+    is_forbidden_overlay_tag, validate_overlay_display_bounds, validate_spec_for_paradigm,
+    validate_spec_for_paradigm_with_validator, validate_view_spec, SpecValidationInput,
+    SpecValidationMeta, DECLARED_PROTOCOL_VERBS, FORBIDDEN_OVERLAY_KEYS, FORBIDDEN_OVERLAY_TAGS,
+    FORBIDDEN_OVERLAY_TAG_NAMESPACES, FORBIDDEN_OVERLAY_TAG_PREFIXES,
 };
 
 use crate::model::{

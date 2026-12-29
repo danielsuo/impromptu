@@ -2680,29 +2680,138 @@ async fn views_host_rpc_enforces_ro_uid_and_suppresses_non_primary_and_shared_ui
         assert_eq!(std::fs::read(&keep_path).unwrap(), keep_bytes);
     }
 
-    // host_ui_direct_caller (turn=0, human caller) on non-primary direct path suppresses mirror.
-    let direct_env = ToolCallEnvelope {
+    // turn=0 tools/call without turn_store/stores rejects raw paths, symlinks, memory, and URIs
+    // for human callers and exact primary paths for non-human callers, with zero writes/mirrors.
+    let team_store = Store::from_backend_unhooked(Arc::clone(&team_be));
+    let p_seq_before = p_store.head_seq().unwrap();
+    let team_seq_before = team_store.head_seq().unwrap();
+    let opens_before = router.opens.lock().unwrap().len();
+    let widgets_snapshot = || -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(ui_dir.join("widgets"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let widgets_before = widgets_snapshot();
+    let human_trusted = BTreeMap::from([
+        ("caller".into(), json!("human:alice")),
+        ("principal".into(), json!("human:alice")),
+    ]);
+    let raw_cases = [
+        ("human:alice", team_db.to_string_lossy().into_owned(), "raw_team"),
+        ("human:alice", ro_db.to_string_lossy().into_owned(), "raw_ro"),
+        ("human:alice", ro_link.to_string_lossy().into_owned(), "raw_ro_link"),
+        ("human:alice", p_link.to_string_lossy().into_owned(), "raw_p_link"),
+        ("human:alice", "memory".to_string(), "raw_memory"),
+        ("human:alice", "postgres://user:s3cr3t@host/db".to_string(), "raw_pg"),
+        ("agent:w1", p_db.to_string_lossy().into_owned(), "raw_agent_pri"),
+    ];
+    for (caller, raw_target, slug) in raw_cases {
+        let raw_env = ToolCallEnvelope {
+            name: TOOL_VIEW_CLASS_SAVE.into(),
+            args: json!({
+                "store": raw_target,
+                "slug": slug,
+                "title": "Denied",
+                "spec": sample_rpc_spec(),
+            }),
+            turn: 0,
+            trusted: BTreeMap::from([
+                ("caller".into(), json!(caller)),
+                ("principal".into(), json!(caller)),
+            ]),
+        };
+        let err = peer
+            .call(
+                METHOD_TOOLS_CALL,
+                serde_json::to_value(raw_env).unwrap(),
+                Some(Duration::from_secs(5)),
+                None,
+            )
+            .await
+            .expect_err("turn=0 raw-target tools/call must fail closed");
+        assert!(err.message.contains("permission denied"), "{slug}: {}", err.message);
+        assert!(!err.message.contains("mode=ro"), "{slug} bypassed alias check: {}", err.message);
+        assert!(!err.message.contains("s3cr3t"), "{slug} leaked password: {}", err.message);
+        assert!(!ui_dir.join(format!("widgets/{slug}.view.json")).exists(), "{slug}");
+    }
+    assert_eq!(p_store.head_seq().unwrap(), p_seq_before);
+    assert_eq!(team_store.head_seq().unwrap(), team_seq_before);
+    assert_eq!(ro_store.head_seq().unwrap(), ro_seq);
+    assert_eq!(
+        router.opens.lock().unwrap().len(),
+        opens_before,
+        "rejected turn=0 raw-target tools/call must not open any store"
+    );
+    assert_eq!(widgets_snapshot(), widgets_before);
+    assert_eq!(std::fs::read(&keep_path).unwrap(), keep_bytes);
+
+    // turn=0 tools/call with omitted store still succeeds, and canonical non-primary alias via
+    // trusted["stores"] (primary: false) still suppresses the disk mirror.
+    let omitted_env = ToolCallEnvelope {
+        name: TOOL_VIEW_CLASS_LIST.into(),
+        args: json!({ "origin": "user" }),
+        turn: 0,
+        trusted: human_trusted,
+    };
+    let omitted_raw = peer
+        .call(
+            METHOD_TOOLS_CALL,
+            serde_json::to_value(omitted_env).unwrap(),
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .expect("turn=0 omitted-store list succeeds");
+    let omitted_res: ToolCallResult = serde_json::from_value(omitted_raw).unwrap();
+    let _: ViewClassListResp = serde_json::from_str(omitted_res.text.as_deref().unwrap()).unwrap();
+
+    let alias_env = ToolCallEnvelope {
         name: TOOL_VIEW_CLASS_SAVE.into(),
         args: json!({
-            "store": team_db.to_string_lossy(),
-            "slug": "ui_direct_np",
-            "title": "UID",
+            "store": "team-a",
+            "slug": "alias_np",
+            "title": "AliasNP",
             "spec": sample_rpc_spec(),
         }),
         turn: 0,
         trusted: BTreeMap::from([
             ("caller".into(), json!("human:alice")),
             ("principal".into(), json!("human:alice")),
+            (
+                "stores".into(),
+                json!({
+                    "personal": {
+                        "path": p_db.to_string_lossy(),
+                        "primary": true,
+                        "mode": "rw",
+                    },
+                    "team-a": {
+                        "path": team_db.to_string_lossy(),
+                        "socket": sock.to_string_lossy(),
+                        "primary": false,
+                        "mode": "rw",
+                        "principal": "human:alice",
+                    },
+                }),
+            ),
         ]),
     };
     let raw = peer
-        .call(METHOD_TOOLS_CALL, serde_json::to_value(direct_env).unwrap(), Some(Duration::from_secs(5)), None)
+        .call(
+            METHOD_TOOLS_CALL,
+            serde_json::to_value(alias_env).unwrap(),
+            Some(Duration::from_secs(5)),
+            None,
+        )
         .await
-        .expect("host_ui_direct_caller save");
+        .expect("turn=0 canonical non-primary alias save");
     let res: ToolCallResult = serde_json::from_value(raw).unwrap();
     let val: Value = serde_json::from_str(res.text.as_deref().unwrap()).unwrap();
     assert!(val["record"]["class"]["disk_mirror_path"].is_null());
-    assert!(!ui_dir.join("widgets/ui_direct_np.view.json").exists());
+    assert!(!ui_dir.join("widgets/alias_np.view.json").exists());
 
     // Primary direct path (via symlink) still mirrors.
     let p_saved: ViewClassSaveResp = call_typed(

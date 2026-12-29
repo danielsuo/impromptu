@@ -1442,7 +1442,7 @@ final class BackgroundEngineController: NSObject, UNUserNotificationCenterDelega
         )) ?? []
     }
 
-    func clearStagedDeltas(pairingId: String, storeId: String? = nil) {
+    func clearStagedDeltas(pairingId: String, storeId: String? = nil) async {
         guard let storeId else {
             try? cache.clearStagedDeltas(forPairingId: pairingId, resetCursor: false)
             return
@@ -1454,6 +1454,9 @@ final class BackgroundEngineController: NSObject, UNUserNotificationCenterDelega
         try? cache.clearStagedDeltas(forPairingId: canonical, storeId: storeId, resetCursor: true)
         pendingDeepLinks.removeAll { $0.pairingId == canonical && $0.route.store == storeId }
         removeDeliveredNotifications(forPairingId: canonical, storeId: storeId)
+        if storeId != "default" && storeId != "personal" {
+            await outbox.wipe(pairingId: canonical, storeId: storeId)
+        }
     }
 
     func handoffOutbox(pairingId: String, instanceId: String, items: [BackgroundOutboxHandoff]) async -> Bool {

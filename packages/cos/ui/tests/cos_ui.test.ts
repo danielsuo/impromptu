@@ -710,4 +710,85 @@ describe('projectCockpit & cos/control contracts', () => {
     );
     assert.equal(approvedView.pendingUpgradeDiffs.length, 0);
   });
+
+  it('task-7478: stays default_enabled=false, declares presents + cos.control bindings, pins CAS & refreshes on 409, and hides resolved_at_ms', async () => {
+    const pkgToml = readFileSync(resolve(COS_UI, '..', 'package.toml'), 'utf8');
+    assert.match(pkgToml, /^default_enabled\s*=\s*false\b/m);
+    const view = JSON.parse(readFileSync(resolve(COS_UI, 'cos.view.json'), 'utf8')) as {
+      presents: { source: string; view_id: string; overlay_source: string };
+      actions: Record<string, { binding: { verb: string; target_ref: string; expected_rev: string } }>;
+    };
+    assert.deepEqual(view.presents, { source: 'attention', view_id: 'cos-cockpit-tier1', overlay_source: 'attention_overlays' });
+    assert.equal(view.actions['approve_draft']?.binding.verb, 'cos.control');
+    assert.equal(view.actions['update_commitment']?.binding.verb, 'cos.commitment.update');
+
+    // sendCosControl with expected_version pins NodeVersion CAS and refreshes on 409.
+    const seen: Array<{ url: string; body: Record<string, unknown> }> = [];
+    await assert.rejects(
+      () => api.sendCosControl(
+        {
+          now: () => NOW,
+          fetch: async (url, init) => {
+            seen.push({ url, body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown> });
+            if (url.endsWith('/api/v1/commit')) {
+              return new Response(JSON.stringify({ error: 'stale version' }), { status: 409 });
+            }
+            return new Response(JSON.stringify({ result: { Node: { id: 'cos:run:proj-alpha:1', version: 4, tags: ['cos.loop_run'], body: {} } } }), { status: 200 });
+          },
+        },
+        model.buildCosControlReq({
+          action: 'pause_run',
+          caller_principal: 'human:carol',
+          run_id: 'cos:run:proj-alpha:1',
+          scope_id: 'proj-alpha',
+          expected_version: 3,
+          client_op_id: 'op-cos-cas',
+        }),
+        new AbortController().signal,
+      ),
+      (err: unknown) => err instanceof api.CosApiError && err.status === 409,
+    );
+    assert.equal(seen[0]?.url, '/api/v1/commit');
+    assert.deepEqual(seen[0]?.body['preconditions'], [
+      { NodeVersion: { id: 'cos:run:proj-alpha:1', expected: 3 } },
+      { NodeVersion: { id: 'cmd:op-cos-cas', expected: 0 } },
+    ]);
+    assert.equal(seen[1]?.url, '/api/v1/read');
+
+    // sendCosCommitmentUpdate dispatches cos.commitment.update with NodeVersion CAS.
+    let cBody: Record<string, unknown> = {};
+    const cRes = await api.sendCosCommitmentUpdate(
+      {
+        now: () => NOW,
+        fetch: async (_u, init) => {
+          cBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          return new Response(JSON.stringify({ ok: true, head_seq: 130 }), { status: 200 });
+        },
+      },
+      {
+        commitment_id: 'cos:commitment:proj-alpha:c1',
+        caller_principal: 'human:carol',
+        provenance: 'directive',
+        expected_version: 2,
+        resolved_at_ms: NOW,
+        scope_id: 'proj-alpha',
+        client_op_id: 'op-cos-cm',
+      },
+      new AbortController().signal,
+    );
+    assert.equal(cRes.headSeq, 130);
+    assert.deepEqual(cBody['preconditions'], [
+      { NodeVersion: { id: 'cos:commitment:proj-alpha:c1', expected: 2 } },
+      { NodeVersion: { id: 'cmd:op-cos-cm', expected: 0 } },
+    ]);
+
+    // projectCockpit hides inbox items with resolved_at_ms.
+    const snap = sampleSnapshot();
+    const resolvedSnap = {
+      ...snap,
+      inbox: snap.inbox.map((n) => ({ ...n, body: { ...n.body, resolved_at_ms: NOW - 1 } })),
+    };
+    const pv = model.projectCockpit(resolvedSnap, { nowMs: NOW, viewerPrincipal: 'human:carol' });
+    assert.equal(pv.waitingOnMe.length, 0);
+  });
 });

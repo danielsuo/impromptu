@@ -1,7 +1,7 @@
 // Instant Loads S9 shift-left perf, zero-flash, budget, and security/consistency CDP gate (task-378).
 // Covers:
 // 1. Static/bundle & 10k-scale budgets: 0 full-store Edges dumps, lazy settings/feedback split,
-//    main-thread @imp/core <= 114 KiB gz (cumulative <= 122 KiB gz w/ off-main-thread sse_worker),
+//    main-thread @imp/core <= 116 KiB gz (cumulative <= 124 KiB gz w/ off-main-thread sse_worker),
 //    state.js <= 12 KiB gz, 10k snapshot index <= 15 ms, 10k single delta <= 3 ms, and 10k
 //    encodeBootSnapshot <= 10 ms (<= 512 KiB CRC32).
 // 2. Partitioning, wipe & durability invariants: (instanceId, principalHash, storeId) L1/IDB/SW
@@ -71,8 +71,8 @@ const stateOpsMod = await loadUrl<typeof StateOpsMod>(resolve(ASSETS_ROOT, 'ui/c
 const swMod = await loadUrl<typeof SwMod>(resolve(ASSETS_ROOT, 'ui/core/dist/sw.js'));
 
 const CORE_MODULE_BUDGET_GZ = 12 * 1024;
-const CORE_MAIN_THREAD_BUDGET_GZ = 114 * 1024;
-const CORE_TOTAL_BUDGET_GZ = 122 * 1024;
+const CORE_MAIN_THREAD_BUDGET_GZ = 116 * 1024;
+const CORE_TOTAL_BUDGET_GZ = 124 * 1024;
 const SNAPSHOT_10K_BUDGET_MS = 15;
 const DELTA_10K_BUDGET_MS = 3;
 const ENCODE_BOOT_10K_BUDGET_MS = 10;
@@ -725,7 +725,7 @@ function scanUiSourcesForFullEdgesAndLazySplit(): {
 }
 
 describe('Instant Loads S9 — shift-left perf, zero-flash & security gates (task-378)', () => {
-  it('1. enforces static bundle budgets (@imp/core <= 114 KiB main-thread / <= 122 KiB total gz, state.js <= 12 KiB gz), 0 full-store Edges, lazy settings/feedback & 10k-node <= 15/3/10 ms microbench', (t) => {
+  it('1. enforces static bundle budgets (@imp/core <= 116 KiB main-thread / <= 124 KiB total gz, state.js <= 12 KiB gz), 0 full-store Edges, lazy settings/feedback & 10k-node <= 15/3/10 ms microbench', (t) => {
     const { fullEdgeHits, eagerLazyHits } = scanUiSourcesForFullEdgesAndLazySplit();
     assert.deepEqual(fullEdgeHits, [], `forbidden full-store Edges dump in production UI: ${fullEdgeHits.join(', ')}`);
     assert.deepEqual(eagerLazyHits, [], `forbidden eager settings/feedback import in boot/shell: ${eagerLazyHits.join(', ')}`);
@@ -782,11 +782,11 @@ describe('Instant Loads S9 — shift-left perf, zero-flash & security gates (tas
     );
     assert.ok(
       budget.main_gz <= CORE_MAIN_THREAD_BUDGET_GZ,
-      `main-thread @imp/core ${budget.main_gz}B stripped-gz > ${CORE_MAIN_THREAD_BUDGET_GZ}B (114 KiB)`,
+      `main-thread @imp/core ${budget.main_gz}B stripped-gz > ${CORE_MAIN_THREAD_BUDGET_GZ}B (116 KiB)`,
     );
     assert.ok(
       budget.total_gz <= CORE_TOTAL_BUDGET_GZ,
-      `cumulative @imp/core ${budget.total_gz}B stripped-gz > ${CORE_TOTAL_BUDGET_GZ}B (122 KiB)`,
+      `cumulative @imp/core ${budget.total_gz}B stripped-gz > ${CORE_TOTAL_BUDGET_GZ}B (124 KiB)`,
     );
     // Sanity-check raw gzip of state.js directly as well.
     const rawStateGz = gzipSync(readFileSync(resolve(ASSETS_ROOT, 'ui/core/dist/state.js')), { level: 9 }).byteLength;

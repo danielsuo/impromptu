@@ -283,6 +283,7 @@ public enum ZoneARequest: Equatable, Sendable {
     case instanceOpen(pairingId: String, mode: InstanceOpenMode, route: InstanceRoute?)
     case instanceDisconnect(pairingId: String)
     case instanceSetPushMode(pairingId: String, mode: PushMode?)
+    case instanceWipeSpacePartition(pairingId: String, storeId: String)
     case authOpenSSO(baseURL: NormalizedServerURL, pairingId: String?, oidc: Bool)
     case systemOpenExternal(url: URL)
     case systemReportIssue(pairingId: String?, baseURL: String?, summary: String)
@@ -494,6 +495,19 @@ public enum ZoneARequest: Equatable, Sendable {
                 throw BridgeError.invalidArguments("instance.setPushMode mode must be 'e2ee', 'wake', or 'off'")
             }
             return .instanceSetPushMode(pairingId: parsed.canonical, mode: mode)
+
+        case "instance.wipeSpacePartition":
+            guard let rawId = args["pairingId"]?.stringValue,
+                  let parsed = Identifiers.parsePairingId(rawId) else {
+                throw BridgeError.invalidArguments("instance.wipeSpacePartition requires a UUIDv4 pairingId")
+            }
+            guard let storeId = args["storeId"]?.stringValue,
+                  Identifiers.isValidSpaceId(storeId),
+                  storeId != "default",
+                  storeId != "personal" else {
+                throw BridgeError.invalidArguments("instance.wipeSpacePartition storeId must be a valid shared space ID")
+            }
+            return .instanceWipeSpacePartition(pairingId: parsed.canonical, storeId: storeId)
 
         case "uiBundle.reset":
             return .uiBundleReset

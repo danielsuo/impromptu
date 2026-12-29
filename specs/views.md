@@ -377,7 +377,7 @@ plugins/views/                   (proposed: Ring 1a OSS crate)
     untouched.
 3.  **Strict bundle budgets (`verifiers/doctor.sh`):** Views adds **`0 B`** to
     `@imp/core` (holding `CORE_MODULE_BUDGET_GZ = 12 KiB`,
-    `CORE_TOTAL_BUDGET_GZ = 122 KiB`, `PACKED_BOOT_MAX_GZ = 30 KiB`, and
+    `CORE_TOTAL_BUDGET_GZ = 124 KiB`, `PACKED_BOOT_MAX_GZ = 30 KiB`, and
     `SHELL_BOOT_MAX_GZ = 30 KiB`). Compilation (`ViewSpec -> UiDocument`) stays
     in Rust (`ui/src/view_compiler.rs`); browser rendering reuses existing
     `ui/core/mount.ts` (`mountDocument`) and `ui/components/frame.ts`

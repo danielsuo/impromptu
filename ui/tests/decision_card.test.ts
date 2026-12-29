@@ -6,15 +6,32 @@
 
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { registerHooks } from 'node:module';
+import { dirname, extname, join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { gzipSync } from 'node:zlib';
-import {
-  type AnsweredDecisionData,
-  type CanonicalDecisionData,
-  type DecisionActionSpec,
-  type DecisionMenuLike,
+import type {
+  AnsweredDecisionData,
+  CanonicalDecisionData,
+  DecisionActionSpec,
+  DecisionMenuLike,
+} from '../components/decision_card.ts';
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier.startsWith('.') && context.parentURL?.startsWith('file:')) {
+      const stem = specifier.endsWith('.js') ? specifier.slice(0, -3) : !extname(specifier) ? specifier : '';
+      if (stem) {
+        const cand = resolve(dirname(fileURLToPath(context.parentURL)), `${stem}.ts`);
+        if (existsSync(cand)) return nextResolve(pathToFileURL(cand).href, context);
+      }
+    }
+    return nextResolve(specifier, context);
+  },
+});
+
+const {
   IMP_DECISION_CARD_TAG,
   ImpDecisionCard,
   buildAnsweredPingAction,
@@ -33,7 +50,7 @@ import {
   setDecisionLine,
   syncCanonicalDecisionHost,
   toggleDecisionSnoozeMenu,
-} from '../components/decision_card.ts';
+} = await import('../components/decision_card.ts');
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const UI_DIR = resolve(TEST_DIR, '..');
@@ -993,5 +1010,155 @@ describe('@imp/components/decision_card S3 canonical DecisionCard, Answered stri
     const rCu = buildCanonicalDecisionRespondCommit(baseNode({ body: { metadata: { trigger: 'host_session_open' } } }), { action: 'decide', option_id: 'opt-a' }, 'human:alice', 1000);
     assert.equal(rCu.ok, false);
     if (!rCu.ok) assert.equal(rCu.status, 400);
+  });
+
+  it('refuses cos.draft bypass, supports cancel without chosen_option_id, co-commits policy_grant step 1, and registers decision.* verbs', async () => {
+    const mkDec = (extraBody: Record<string, unknown> = {}) => ({
+      id: 'inb-v2',
+      owner: 'agent:lead',
+      tags: ['inbox', 'status:pending', 'decision:v1', 'waiting:human:alice', 'attention:decision'],
+      version: 2,
+      body: {
+        status: 'pending',
+        decision_status: 'open',
+        inbox_kind: 'decision_request',
+        decision_packet: {
+          headline: 'Approve core edit?',
+          context: 'Needed for fix',
+          options: [
+            { id: 'approve', label: 'Approve', door: 'one_way' },
+            { id: 'reject', label: 'Reject', door: 'two_way' },
+          ],
+        },
+        ...extraBody,
+      },
+    });
+
+    // cos.draft-linked inbox refuses direct bypass (must go through cos.control).
+    const rDraft = buildCanonicalDecisionRespondCommit(mkDec({ draft_id: 'cos:draft:a:1' }), { action: 'decide', option_id: 'approve' }, 'human:alice', 5000);
+    assert.equal(rDraft.ok, false);
+    const rDraftRef = buildCanonicalDecisionRespondCommit(mkDec({ target_ref: 'node:cos:draft:a:1' }), { action: 'decide', option_id: 'approve' }, 'human:alice', 5000);
+    assert.equal(rDraftRef.ok, false);
+
+    // cancel emits decision.closed without inventing chosen_option_id.
+    const rCancel = buildCanonicalDecisionRespondCommit(mkDec(), { action: 'cancel', reason: 'superseded', expected_version: 2 }, 'human:alice', 5000);
+    assert.equal(rCancel.ok, true);
+    if (rCancel.ok) {
+      const put = rCancel.ops.find((o) => 'PutNode' in o) as { PutNode: { body: Record<string, unknown> } };
+      assert.equal(put.PutNode.body['decision_status'], 'cancelled');
+      assert.equal(put.PutNode.body['chosen_option_id'], undefined);
+      assert.ok(rCancel.ops.some((o) => (o as { EmitEvent?: { kind?: string } }).EmitEvent?.kind === 'decision.closed'));
+    }
+
+    // policy_grant step 1 co-commit: requires policyNode, direct human:*, one_way option, never touches task_id/origin_message_id.
+    const grant = { task_id: 'task-9', origin_message_id: 'msg-orig', roots: ['core'], reason: 'owner approved' };
+    const pgNode = mkDec({ metadata: { policy_grant: grant, message_id: 'msg-orig' } });
+    const rNeed = buildCanonicalDecisionRespondCommit(pgNode, { action: 'decide', option_id: 'approve' }, 'human:alice', 5000);
+    assert.equal(rNeed.ok, false);
+    if (!rNeed.ok) assert.equal(rNeed.code, 'E_POLICY_NODE_REQUIRED');
+
+    const rAgent = buildCanonicalDecisionRespondCommit(pgNode, { action: 'decide', option_id: 'approve' }, 'agent:lead', 5000, { policyNode: null });
+    assert.equal(rAgent.ok, false);
+
+    const rReject = buildCanonicalDecisionRespondCommit(pgNode, { action: 'decide', option_id: 'reject' }, 'human:alice', 5000);
+    assert.equal(rReject.ok, true);
+    if (rReject.ok) {
+      assert.equal(rReject.ops.some((o) => (o as { PutNode?: { id?: string } }).PutNode?.id === 'policy:flywheel.protected_root_approvals'), false);
+    }
+
+    const rMismatch = buildCanonicalDecisionRespondCommit(
+      pgNode, { action: 'decide', option_id: 'approve' }, 'human:alice', 5000,
+      { policyNode: null, policyGrant: { ...grant, roots: ['imp'] } },
+    );
+    assert.equal(rMismatch.ok, false);
+
+    const rGrant = buildCanonicalDecisionRespondCommit(
+      pgNode, { action: 'decide', option_id: 'approve' }, 'human:alice', 5000,
+      {
+        policyNode: null,
+        linkedMessage: { id: 'msg-orig', owner: 'human:alice', tags: ['message', 'waiting:human:alice'], version: 1, body: { decision_id: 'inb-v2' } },
+      },
+    );
+    assert.equal(rGrant.ok, true);
+    if (rGrant.ok) {
+      const polPut = rGrant.ops[0] as { PutNode: { id: string; tags: string[]; body: { schema_version: number; grants: Array<Record<string, unknown>> } } };
+      assert.equal(polPut.PutNode.id, 'policy:flywheel.protected_root_approvals');
+      assert.deepEqual(polPut.PutNode.tags, ['kind:policy']);
+      assert.equal(polPut.PutNode.body.schema_version, 1);
+      assert.equal(polPut.PutNode.body.grants[0]!['granted_by'], 'human:alice');
+      // Must NOT mutate task_id or origin_message_id in step 1.
+      for (const op of rGrant.ops) {
+        const rec = op as Record<string, { id?: string }>;
+        for (const k of ['PutNode', 'PatchNode', 'RemoveTags', 'AddTags']) {
+          assert.notEqual(rec[k]?.id, 'task-9');
+          assert.notEqual(rec[k]?.id, 'msg-orig');
+        }
+      }
+    }
+
+    // Registered decision.cancel builder works through dispatchProtocolVerb.
+    const { dispatchProtocolVerb } = await import('../core/commands.ts');
+    let seenOps = 0;
+    const vr = await dispatchProtocolVerb(
+      { async commit(req) { seenOps = req.ops.length; return { ok: true, headSeq: 9 }; } },
+      { storeId: 's1', verb: 'decision.cancel', target_ref: 'inb-v2', expected_rev: 2, door: 'two_way', actor: 'human:alice', node: mkDec(), params: { reason: 'done' } },
+      new AbortController().signal,
+    );
+    assert.equal(vr.ok, true);
+    assert.ok(seenOps >= 2);
+
+    // P1-2: decision.resolve rejects door != 'one_way' for a one_way option (no unconfirmed bypass).
+    let bypassCommits = 0;
+    const rBypass = await dispatchProtocolVerb(
+      { async commit() { bypassCommits += 1; return { ok: true, headSeq: 10 }; } },
+      { storeId: 's1', verb: 'decision.resolve', target_ref: 'inb-v2', expected_rev: 2, door: 'two_way', actor: 'human:alice', node: mkDec(), params: { option_id: 'approve' } },
+      new AbortController().signal,
+    );
+    assert.equal(rBypass.ok, false);
+    if (!rBypass.ok) { assert.equal(rBypass.status, 400); assert.equal(rBypass.code, 'E_DOOR_MISMATCH'); }
+    assert.equal(bypassCommits, 0);
+
+    // P1-2: policy_grant via dispatchProtocolVerb requires explicit human:* actor & retries once via readNode.
+    const pgReads: string[] = [];
+    const pgCommits: Array<{ ops: readonly unknown[]; preconditions: readonly unknown[] }> = [];
+    const pgTx = {
+      async read(_s: string, q: { readonly kind: 'node'; readonly id: string }) {
+        pgReads.push(q.id);
+        return { kind: 'node' as const, node: null, asOfSeq: 10 };
+      },
+      async commit(req: { ops: readonly unknown[]; preconditions: readonly unknown[] }) {
+        pgCommits.push(req);
+        return { ok: true as const, headSeq: 11 };
+      },
+    };
+    const rNoActor = await dispatchProtocolVerb(
+      pgTx,
+      { storeId: 's1', verb: 'decision.resolve', target_ref: 'inb-v2', expected_rev: 2, door: 'one_way', confirmed: true, node: pgNode, params: { option_id: 'approve' } },
+      new AbortController().signal,
+    );
+    assert.equal(rNoActor.ok, false);
+    if (!rNoActor.ok) { assert.equal(rNoActor.status, 403); assert.equal(rNoActor.code, 'E_FORBIDDEN'); }
+    assert.equal(pgReads.length, 0);
+    assert.equal(pgCommits.length, 0);
+
+    const rAgentVerb = await dispatchProtocolVerb(
+      pgTx,
+      { storeId: 's1', verb: 'decision.resolve', target_ref: 'inb-v2', expected_rev: 2, door: 'one_way', confirmed: true, actor: 'agent:lead', approvedBy: 'human:alice', node: pgNode, params: { option_id: 'approve' } },
+      new AbortController().signal,
+    );
+    assert.equal(rAgentVerb.ok, false);
+    assert.equal(pgCommits.length, 0);
+
+    const rPgOk = await dispatchProtocolVerb(
+      pgTx,
+      { storeId: 's1', verb: 'decision.resolve', target_ref: 'inb-v2', expected_rev: 2, door: 'one_way', confirmed: true, actor: 'human:alice', node: pgNode, nowMs: 5000, params: { option_id: 'approve' } },
+      new AbortController().signal,
+    );
+    assert.equal(rPgOk.ok, true);
+    assert.deepEqual(pgReads, ['policy:flywheel.protected_root_approvals']);
+    assert.equal(pgCommits.length, 1);
+    const pgPol = pgCommits[0]!.ops[0] as { PutNode: { id: string; body: { grants: Array<Record<string, unknown>> } } };
+    assert.equal(pgPol.PutNode.id, 'policy:flywheel.protected_root_approvals');
+    assert.equal(pgPol.PutNode.body.grants[0]!['granted_by'], 'human:alice');
   });
 });

@@ -1108,6 +1108,7 @@ pub fn compile_view_spec_with_options(
     let mut c = Compiler::new(spec, mode, tainted, opts)?;
     c.lower_params()?;
     c.lower_sources()?;
+    c.lower_presents()?;
     c.lower_actions()?;
     let root = c.lower_root()?;
     let manifest = c.finish_manifest();
@@ -1419,6 +1420,31 @@ impl<'a> Compiler<'a> {
         unreachable!()
     }
 
+    fn lower_presents(&mut self) -> Result<(), ViewCompileError> {
+        let Some(ref p) = self.spec.presents else { return Ok(()); };
+        let src_key = match self.source_binding(p.source.trim())? {
+            SourceBinding::Query(q) | SourceBinding::Form(q) => q,
+        };
+        let mut obj = Map::from_iter([
+            ("source".into(), Value::String(src_key)),
+            ("view_id".into(), Value::String(p.view_id.trim().to_string())),
+        ]);
+        if let Some(ref os) = p.overlay_source {
+            let ov_key = match self.source_binding(os.trim())? {
+                SourceBinding::Query(q) | SourceBinding::Form(q) => q,
+            };
+            obj.insert("overlay_source".into(), Value::String(ov_key));
+        }
+        if let Some(ref items) = p.items {
+            let iv = serde_json::to_value(items).map_err(|e| {
+                ViewCompileError::new(ViewCompileErrorCode::InvalidDoc, format!("encode presents.items: {e}"))
+            })?;
+            obj.insert("items".into(), iv);
+        }
+        self.form.insert("_presents".into(), UiFormField { default: Value::Object(obj) });
+        Ok(())
+    }
+
     fn lower_actions(&mut self) -> Result<(), ViewCompileError> {
         let acts: Vec<(String, ViewActionSpec)> = self.spec.actions.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         for (id, act) in acts {
@@ -1449,9 +1475,51 @@ impl<'a> Compiler<'a> {
             return Err(ViewCompileError::new(ViewCompileErrorCode::ProtoKey, format!("invalid action id '{id}'")));
         }
         if self.tainted && act.door != DoorClass::Read { return Ok(None); }
+        if let Some(c) = confirm_override {
+            if [
+                Some(c.title.as_str()),
+                Some(c.summary.as_str()),
+                Some(c.blast_radius.as_str()),
+                Some(c.confirm_label.as_str()),
+                c.cancel_label.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|s| s.contains("$overlay"))
+            {
+                return Err(ViewCompileError::new(
+                    ViewCompileErrorCode::InvalidBinding,
+                    format!("action '{id}' confirm must use literal canonical fields, never $overlay"),
+                ));
+            }
+        }
         let target = act.target.trim();
         let lowered_args = self.lower_arg_map(&act.args, ArgContext::Command)?;
-        let (op, capabilities) = if let Some((commit_op, scopes)) =
+        let (op, capabilities) = if let Some(ref binding) = act.binding {
+            if self.tainted { return Ok(None); }
+            let verb = binding.verb.trim().to_string();
+            let cap = format!("plugin.action:{verb}");
+            if !is_valid_ui_capability(&cap) || cap.ends_with(":*") {
+                return Err(ViewCompileError::new(
+                    ViewCompileErrorCode::CapabilityDenied,
+                    format!("action '{id}' binding verb '{verb}' cannot form valid '{cap}'"),
+                ));
+            }
+            let target_ref = self.lower_arg_value(&Value::String(binding.target_ref.trim().to_string()), ArgContext::Command, 0)?;
+            let expected_rev = self.lower_arg_value(&binding.expected_rev, ArgContext::Command, 0)?;
+            let params = self.lower_arg_map(&binding.params, ArgContext::Command)?;
+            self.caps.insert(cap.clone());
+            let call_args = Map::from_iter([
+                ("target_ref".into(), target_ref),
+                ("expected_rev".into(), expected_rev),
+                ("params".into(), Value::Object(params.into_iter().collect())),
+            ]);
+            let call = Map::from_iter([
+                ("method".into(), Value::String(verb)),
+                ("args".into(), Value::Object(call_args)),
+            ]);
+            (Map::from_iter([("call".into(), Value::Object(call))]), vec![cap])
+        } else if let Some((commit_op, scopes)) =
             build_store_commit_op(target, &act.capability, &lowered_args)?
         {
             let caps = if act.door == DoorClass::Read { vec!["ui.read".into()] } else {
@@ -1542,6 +1610,17 @@ impl<'a> Compiler<'a> {
                 ArgContext::Command => format!("args.{r}"),
                 ArgContext::Node => format!("form.selected.{r}"),
             }
+        } else if let Some(r) = s.strip_prefix("$overlay.") {
+            match ctx {
+                ArgContext::Item => format!("item._overlay.{r}"),
+                ArgContext::Node => format!("form.selected._overlay.{r}"),
+                ArgContext::Command => {
+                    return Err(ViewCompileError::new(
+                        ViewCompileErrorCode::InvalidBinding,
+                        format!("command args must bind to canonical fields, never '{raw}'"),
+                    ));
+                }
+            }
         } else if let Some(r) = s.strip_prefix("$params.") {
             format!("param.{r}")
         } else if s == "$selected" {
@@ -1625,17 +1704,63 @@ impl<'a> Compiler<'a> {
                 let (nid, src) = (self.alloc_id(id.as_deref(), fb), self.source_binding(source)?);
                 let key_expr = self.path_to_ref(row_key, ArgContext::Item, None, None)?;
                 let mut row = UiNode::new(sanitize_node_id(&format!("{nid}-row"), "list-row"), "imp-row");
-                row.prop("title", self.path_to_ref(primary, ArgContext::Item, None, None)?);
-                if let Some(sec) = secondary {
-                    row.prop("subtitle", self.path_to_ref(sec, ArgContext::Item, None, None)?);
+                let primary_expr = self.path_to_ref(primary, ArgContext::Item, None, None)?;
+                let sec_expr = secondary
+                    .as_deref()
+                    .map(|sec| self.path_to_ref(sec, ArgContext::Item, None, None))
+                    .transpose()?;
+                let presents_match = self
+                    .spec
+                    .presents
+                    .as_ref()
+                    .filter(|p| p.source.trim() == source.trim());
+                if let Some(pm) = presents_match {
+                    let primary_is_ov = primary.trim().starts_with("$overlay.");
+                    let title_expr = if primary_is_ov {
+                        primary_expr.clone()
+                    } else {
+                        json!({ "$fn": "coalesce", "args": [{ "$ref": "item._overlay.display.title_override" }, primary_expr.clone()] })
+                    };
+                    row.prop("title", title_expr);
+                    match (secondary.as_deref(), sec_expr.as_ref()) {
+                        (Some(sec), Some(se)) if sec.trim().starts_with("$overlay.") => {
+                            row.prop("subtitle", se.clone());
+                        }
+                        (Some(_), Some(se)) => {
+                            row.prop("subtitle", json!({ "$fn": "coalesce", "args": [{ "$ref": "item._overlay.display.summary" }, se.clone()] }));
+                            row.prop("data-canonical-summary", se.clone());
+                        }
+                        _ => {
+                            row.prop("subtitle", json!({ "$ref": "item._overlay.display.summary" }));
+                        }
+                    }
+                    if !primary_is_ov {
+                        row.prop("data-canonical-title", primary_expr);
+                    }
+                    row.prop("data-overlay-view-id", json!(pm.view_id.trim()));
+                    row.prop("data-overlay-ref", json!({ "$ref": "item.id" }));
+                    row.prop("data-overlay-source-rev", json!({ "$ref": "item._overlay.source_rev" }));
+                    row.prop("data-canonical-rev", json!({ "$ref": "item.version" }));
+                    row.prop("data-overlay-stale", json!({ "$fn": "if", "args": [{ "$ref": "item._overlay.stale" }, "true", null] }));
+                } else {
+                    row.prop("title", primary_expr);
+                    if let Some(se) = sec_expr {
+                        row.prop("subtitle", se);
+                    }
                 }
                 if let Some(bg) = badge {
                     row.prop("badge", self.path_to_ref(bg, ArgContext::Item, None, None)?);
                 }
-                let cmd = row_actions.iter().find_map(|a| self.action_commands.get(a.as_str())).cloned();
-                if select_as.is_some() || cmd.is_some() { row.prop("interactive", json!(true)); }
-                if let Some(command) = cmd {
-                    row.on.insert("imp-action".into(), ActionBinding { command, args: BTreeMap::from([("id".into(), key_expr)]) });
+                let cmd_pair = row_actions
+                    .iter()
+                    .find_map(|a| self.action_commands.get(a.as_str()).map(|c| (a.as_str(), c.clone())));
+                if select_as.is_some() || cmd_pair.is_some() { row.prop("interactive", json!(true)); }
+                if let Some((aid, command)) = cmd_pair {
+                    let mut args = BTreeMap::from([("id".into(), key_expr)]);
+                    if self.spec.actions.get(aid).is_some_and(|a| a.binding.is_some()) {
+                        args.insert("version".into(), json!({ "$ref": "item.version" }));
+                    }
+                    row.on.insert("imp-action".into(), ActionBinding { command, args });
                 }
                 let mut list = UiNode::new(nid, "imp-list");
                 list.prop("empty-label", json!(empty_label));
@@ -1828,9 +1953,17 @@ impl<'a> Compiler<'a> {
             if let Some(ref me) = meta_expr { card.prop("subtitle", me.clone()); }
             if move_cmd.is_some() || select_as.is_some() { card.prop("interactive", json!(true)); }
             if let Some(ref cmd) = move_cmd {
+                let mut args = BTreeMap::from([("id".into(), key_expr.clone()), ("lane".into(), json!(lane.id))]);
+                if move_action
+                    .as_deref()
+                    .and_then(|a| self.spec.actions.get(a))
+                    .is_some_and(|a| a.binding.is_some())
+                {
+                    args.insert("version".into(), json!({ "$ref": "item.version" }));
+                }
                 card.on.insert("imp-action".into(), ActionBinding {
                     command: cmd.clone(),
-                    args: BTreeMap::from([("id".into(), key_expr.clone()), ("lane".into(), json!(lane.id))]),
+                    args,
                 });
             }
             let mut list = UiNode::new(list_id, "imp-list");
@@ -2130,16 +2263,24 @@ fn scalar_opt_str(val: &Value) -> Option<String> {
 }
 
 fn validated_rel_path(path: &str) -> Result<String, ViewCompileError> {
-    let rel = strip_row_prefix(path).ok_or_else(|| {
-        ViewCompileError::new(ViewCompileErrorCode::InvalidBinding, format!("expected '$row.<field>', got '{path}'"))
-    })?;
+    let trimmed = path.trim();
+    let rel = if let Some(r) = strip_row_prefix(trimmed) {
+        r.to_string()
+    } else if let Some(r) = trimmed.strip_prefix("$overlay.") {
+        format!("_overlay.{r}")
+    } else {
+        return Err(ViewCompileError::new(
+            ViewCompileErrorCode::InvalidBinding,
+            format!("expected '$row.<field>' or '$overlay.<field>', got '{path}'"),
+        ));
+    };
     if rel.split('.').any(is_proto_segment) {
         return Err(ViewCompileError::new(ViewCompileErrorCode::ProtoKey, format!("proto path '{path}'")));
     }
-    if !ok_dotted_path(rel, MAX_BINDING_SEGMENTS - 1, false) {
+    if !ok_dotted_path(&rel, MAX_BINDING_SEGMENTS - 1, false) {
         return Err(ViewCompileError::new(ViewCompileErrorCode::InvalidBinding, format!("path '{path}' too deep")));
     }
-    Ok(rel.to_string())
+    Ok(rel)
 }
 
 fn build_ref_expr(ref_path: &str, format: Option<ValueFormat>, fallback: Option<Value>) -> Result<Value, ViewCompileError> {

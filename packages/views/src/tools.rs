@@ -19,7 +19,7 @@ use impromptu_core::rpc::{
     MethodSpec, RpcError, RpcErrorCode, RPC_CANCEL_METHOD, RPC_METHODS_METHOD,
 };
 use impromptu_core::state::{
-    is_direct_store_target_syntax, is_human_principal, is_memory_target, is_noop_target,
+    is_direct_store_target_syntax, is_memory_target, is_noop_target,
     is_remote_backend_origin, is_remote_origin_target, is_remote_store_target, is_store_principal,
     is_valid_store_uid, opt_trimmed, parse_store_uri_scheme, parse_trusted_stores_map,
     redact_store_uri, redact_uri_passwords_in_text, resolve_alias_caller, socket_backend_matches,
@@ -838,20 +838,6 @@ impl ViewsStoreSlot {
             }
             return self.engine_for_host_rpc_with_host(requested_store, access, None);
         };
-        if let Some(raw) = requested_store.map(str::trim).filter(|s| !s.is_empty()) {
-            if ctx.is_none_or(|c| !host.has_scoped_router(c))
-                && trusted.map(turn_store_scope_from_trusted).transpose()?.flatten().is_none()
-                && parse_trusted_stores_map(trusted, false)?.is_none()
-            {
-                if let Some(caller) =
-                    host_ui_direct_caller(raw, inp, trusted, spec.target.as_ref())?
-                {
-                    let (eng, cfg, ui_dir, _) =
-                        self.engine_for_host_rpc_with_host(Some(raw), access, Some(host))?;
-                    return Ok((eng, cfg, ui_dir, caller));
-                }
-            }
-        }
         let primary_socket = self.socket_override();
         let opts = TurnRouteRequest {
             label: PLUGIN_NAME,
@@ -1693,33 +1679,6 @@ fn resolve_host_store_target(
     Err(format!(
         "unknown store alias '{scrubbed}': configure [stores.{scrubbed}] in config.toml"
     ))
-}
-
-fn host_ui_direct_caller(
-    raw: &str,
-    inp: Option<&Input>,
-    trusted: Option<&BTreeMap<String, Value>>,
-    primary_target: Option<&StoreTarget>,
-) -> Result<Option<Caller>, String> {
-    if inp.is_none_or(|i| i.seq != 0) || !is_direct_store_target_syntax(raw) {
-        return Ok(None);
-    }
-    let Some(raw_caller) = trusted
-        .and_then(|t| t.get("caller"))
-        .and_then(Value::as_str)
-        .and_then(non_store_principal)
-    else {
-        return Ok(None);
-    };
-    let matches_primary = primary_target.is_some_and(|pt| {
-        parse_store_target(raw)
-            .ok()
-            .is_some_and(|parsed| store_targets_match(&parsed, pt))
-    });
-    if is_human_principal(&raw_caller) || matches_primary {
-        return Caller::from_external(&raw_caller).map(Some);
-    }
-    Ok(None)
 }
 
 fn views_err_to_rpc(err: ViewsError) -> RpcError {

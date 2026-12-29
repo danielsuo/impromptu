@@ -968,19 +968,24 @@ impl ViewsEngine {
                         &journal.class_id,
                         EDGE_KIND_OWNED_BY_CLASS,
                     ));
-                    if onode.has_tag(NODE_KIND_VIEW_ANNOTATION) {
-                        for edge in self
-                            .store
-                            .edge_list_kind(Some(&onode.id), None, Some(EDGE_KIND_ANNOTATES))
-                            .map_err(ViewsError::Internal)?
-                        {
-                            if let Ok(Handle::Node(dst)) = Handle::parse(&edge.dst) {
-                                ops.push(del_edge_op(
-                                    &caller.principal,
-                                    &onode.id,
-                                    &dst,
-                                    EDGE_KIND_ANNOTATES,
-                                ));
+                    for (kind, edge_kind) in [
+                        (NODE_KIND_VIEW_ANNOTATION, EDGE_KIND_ANNOTATES),
+                        (NODE_KIND_VIEW_OVERLAY, EDGE_KIND_PRESENTS),
+                    ] {
+                        if onode.has_tag(kind) {
+                            for edge in self
+                                .store
+                                .edge_list_kind(Some(&onode.id), None, Some(edge_kind))
+                                .map_err(ViewsError::Internal)?
+                            {
+                                if let Ok(Handle::Node(dst)) = Handle::parse(&edge.dst) {
+                                    ops.push(del_edge_op(
+                                        &caller.principal,
+                                        &onode.id,
+                                        &dst,
+                                        edge_kind,
+                                    ));
+                                }
                             }
                         }
                     }
@@ -1569,19 +1574,24 @@ impl ViewsEngine {
                             &cls.id,
                             EDGE_KIND_OWNED_BY_CLASS,
                         ));
-                        if onode.has_tag(NODE_KIND_VIEW_ANNOTATION) {
-                            for edge in self
-                                .store
-                                .edge_list_kind(Some(&onode.id), None, Some(EDGE_KIND_ANNOTATES))
-                                .map_err(ViewsError::Internal)?
-                            {
-                                if let Ok(Handle::Node(dst)) = Handle::parse(&edge.dst) {
-                                    ops.push(del_edge_op(
-                                        &caller.principal,
-                                        &onode.id,
-                                        &dst,
-                                        EDGE_KIND_ANNOTATES,
-                                    ));
+                        for (kind, edge_kind) in [
+                            (NODE_KIND_VIEW_ANNOTATION, EDGE_KIND_ANNOTATES),
+                            (NODE_KIND_VIEW_OVERLAY, EDGE_KIND_PRESENTS),
+                        ] {
+                            if onode.has_tag(kind) {
+                                for edge in self
+                                    .store
+                                    .edge_list_kind(Some(&onode.id), None, Some(edge_kind))
+                                    .map_err(ViewsError::Internal)?
+                                {
+                                    if let Ok(Handle::Node(dst)) = Handle::parse(&edge.dst) {
+                                        ops.push(del_edge_op(
+                                            &caller.principal,
+                                            &onode.id,
+                                            &dst,
+                                            edge_kind,
+                                        ));
+                                    }
                                 }
                             }
                         }

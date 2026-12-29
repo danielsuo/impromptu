@@ -2572,3 +2572,86 @@ fn t_pkg_10_scoped_frame_commit_rejects_escapes_and_forged_approvals_before_stor
     assert!(store.node_get("ac_move:m-spoof").unwrap().is_none());
     assert!(store.node_get("race:summary:ft").unwrap().is_none());
 }
+
+#[test]
+fn view_spec_presents_and_binding_verify_and_compile_fail_closed() {
+    use impromptu_ui::view_compiler::{compile_view_spec_json, MountMode};
+    let valid = json!({
+        "v": 1,
+        "id": "ov_board",
+        "title": "Overlay Board",
+        "layout": "stack",
+        "capabilities": [
+            "ui.read",
+            "state.read:task",
+            "state.read:view_overlay",
+            "state.read:view:class:ov_board",
+            "state.read:status:active",
+            "plugin.action:task.snooze"
+        ],
+        "sources": {
+            "tasks": { "capability": "state.read:task", "read": { "Nodes": { "tags": ["task"], "limit": 50 } } },
+            "overlays": {
+                "capability": "state.read:view_overlay",
+                "read": { "Nodes": { "tags": ["view_overlay", "view:class:ov_board", "status:active"], "limit": 50 } }
+            }
+        },
+        "presents": {
+            "source": "tasks",
+            "view_id": "ov_board",
+            "overlay_source": "overlays",
+            "items": [{ "ref": "task-1", "source_rev": 2, "display": { "title_override": "Massaged" } }]
+        },
+        "actions": {
+            "snooze": {
+                "label": "Snooze",
+                "door": "two_way",
+                "capability": "plugin.action:task.snooze",
+                "binding": {
+                    "target_ref": "$row.id",
+                    "verb": "task.snooze",
+                    "params": { "snoozed_until_ms": null },
+                    "expected_rev": "$row.version"
+                }
+            }
+        },
+        "atoms": [{
+            "kind": "list",
+            "id": "rows",
+            "source": "tasks",
+            "row_key": "$row.id",
+            "primary": "$overlay.display.title_override",
+            "empty_label": "Empty"
+        }]
+    });
+    let raw = valid.to_string();
+    verify_view_spec_json(&raw, false).expect("verify valid presents + binding");
+    assert!(verify_view_spec_json(&raw, true).is_err(), "tainted must reject mutating binding");
+
+    let doc = compile_view_spec_json(&raw, MountMode::Widget, false).expect("compile presents ViewSpec");
+    let dv = serde_json::to_value(&doc).unwrap();
+    assert_eq!(dv.pointer("/form/_presents/default/source"), Some(&json!("tasks")));
+    assert_eq!(dv.pointer("/form/_presents/default/view_id"), Some(&json!("ov_board")));
+    let cmds = dv["commands"].as_array().expect("compiled commands");
+    assert_eq!(cmds.len(), 1);
+    assert_eq!(cmds[0].pointer("/op/call/method"), Some(&json!("task.snooze")));
+    assert_eq!(cmds[0]["capabilities"], json!(["plugin.action:task.snooze"]));
+    let rendered = dv.to_string();
+    assert!(rendered.contains("data-overlay-stale"), "compiled list must emit stale-overlay attr: {rendered}");
+
+    let mut bad_key = valid.clone();
+    bad_key["presents"]["items"][0]["display"]["status"] = json!("done");
+    assert!(verify_view_spec_json(&bad_key.to_string(), false).is_err());
+
+    let mut bad_both = valid.clone();
+    bad_both["actions"]["snooze"]["target"] = json!("rpc:tasks:snooze");
+    assert!(verify_view_spec_json(&bad_both.to_string(), false).is_err());
+
+    let mut bad_rev = valid.clone();
+    bad_rev["actions"]["snooze"]["binding"]["expected_rev"] = json!("$overlay.source_rev");
+    assert!(verify_view_spec_json(&bad_rev.to_string(), false).is_err());
+
+    let mut bad_one_way = valid.clone();
+    bad_one_way["actions"]["snooze"]["door"] = json!("one_way");
+    assert!(verify_view_spec_json(&bad_one_way.to_string(), false).is_err());
+}

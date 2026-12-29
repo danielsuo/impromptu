@@ -33,10 +33,9 @@ use impromptu_core::rpc::{
     RPC_METHODS_METHOD,
 };
 use impromptu_core::state::{
-    is_direct_store_target_syntax, is_human_principal, is_memory_target, is_noop_target,
-    is_remote_store_target, is_valid_store_uid, opt_trimmed, parse_store_uri_scheme,
-    parse_trusted_stores_map, redact_store_uri, redact_uri_passwords_in_text,
-    store_targets_match_with, turn_store_scope_from_trusted, validate_store_identifier,
+    is_direct_store_target_syntax, is_memory_target, is_noop_target, is_remote_store_target,
+    is_valid_store_uid, opt_trimmed, parse_store_uri_scheme, redact_store_uri,
+    redact_uri_passwords_in_text, store_targets_match_with, validate_store_identifier,
     verify_pinned_store_uid_backend, BridgeStoreBackend, Caller, PluginStoreHost,
     ResolvedTurnChoice, StoreAccessKind, StoreAccessMode, StoreBackend, StoreBackendExt,
     StoreTarget, TurnRouteRequest, DEFAULT_STORE_ALIAS, PERMISSION_DENIED_PREFIX, STORE_SOCKET_ENV,
@@ -642,20 +641,6 @@ impl DiffStoreSlot {
             };
             return Ok((eng, caller, write_deny));
         };
-        if let Some(raw) = requested_store.map(str::trim).filter(|s| !s.is_empty()) {
-            if ctx.is_none_or(|c| !host.has_scoped_router(c))
-                && trusted.map(turn_store_scope_from_trusted).transpose()?.flatten().is_none()
-                && parse_trusted_stores_map(trusted, false)?.is_none()
-            {
-                if let Some(caller) =
-                    host_ui_direct_caller(raw, inp, trusted, spec.target.as_ref())?
-                {
-                    let (eng, _, write_deny) =
-                        self.engine_for_host_rpc_guarded_with_host(Some(host), Some(raw), access)?;
-                    return Ok((eng, caller, write_deny));
-                }
-            }
-        }
         let primary_socket = self.socket_override();
         let opts = TurnRouteRequest {
             label: PLUGIN_NAME,
@@ -1232,31 +1217,6 @@ fn resolve_host_store_target(
     }
     let scrubbed = redact_uri_passwords_in_text(raw);
     Err(format!("unknown store alias '{scrubbed}': configure [stores.{scrubbed}] in config.toml"))
-}
-
-fn host_ui_direct_caller(
-    raw: &str,
-    inp: Option<&Input>,
-    trusted: Option<&BTreeMap<String, Value>>,
-    primary_target: Option<&StoreTarget>,
-) -> Result<Option<Caller>, String> {
-    if inp.is_none_or(|i| i.seq != 0) || !is_direct_store_target_syntax(raw) {
-        return Ok(None);
-    }
-    let Some(raw_caller) = trusted
-        .and_then(|t| t.get("caller"))
-        .and_then(Value::as_str)
-        .and_then(non_store_principal)
-    else {
-        return Ok(None);
-    };
-    let matches_primary = primary_target.is_some_and(|pt| {
-        StoreTarget::parse(raw).ok().is_some_and(|parsed| store_targets_match(&parsed, pt))
-    });
-    if is_human_principal(&raw_caller) || matches_primary {
-        return Caller::from_external(&raw_caller).map(Some);
-    }
-    Ok(None)
 }
 
 fn diff_err_to_rpc(err: DiffError) -> RpcError {

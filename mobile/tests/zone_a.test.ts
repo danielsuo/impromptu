@@ -71,6 +71,7 @@ const {
   formatShortCode,
   formatShortCodeInput,
   isPairingUriCandidate,
+  isValidWorkbenchSpaceId,
   normalizeShortCode,
   parsePairingUri,
 } = await import('../src/pairing.ts');
@@ -3380,5 +3381,148 @@ describe('Direct-Store v2 discovery, pair/exchange fallback & cached handshake',
     if (nestedLoop.status === 'unreachable') {
       assert.match(nestedLoop.error, /nested UI host/);
     }
+  });
+});
+
+describe('instance.wipeSpacePartition and isValidWorkbenchSpaceId', () => {
+  it('validates Workbench space IDs strictly and excludes reserved "all"', () => {
+    assert.equal(typeof isValidWorkbenchSpaceId, 'function');
+    for (const valid of ['a', '0', 'default', 'personal', 'team-core', 's_1.2-3', `a${'b'.repeat(63)}`]) {
+      assert.equal(isValidWorkbenchSpaceId(valid), true, `expected valid space ID: ${valid}`);
+    }
+    for (const invalid of [
+      '',
+      '   ',
+      ' team-core',
+      'team-core ',
+      'team-core\n',
+      'all',
+      'Team',
+      'TEAM-CORE',
+      '../x',
+      '.hidden',
+      '-lead',
+      '_lead',
+      'team/core',
+      'team\\core',
+      'team:core',
+      'café',
+      `a${'b'.repeat(64)}`,
+    ]) {
+      assert.equal(isValidWorkbenchSpaceId(invalid), false, `expected invalid space ID: ${JSON.stringify(invalid)}`);
+    }
+  });
+
+  it('routes instance.wipeSpacePartition with strict UUIDv4 and shared storeId validation and fallback support', async () => {
+    const sent: ZoneARequestEnvelope[] = [];
+    let nextReply: unknown = { wiped: true };
+    const wk = createWebKitZoneABridge(
+      {
+        postMessage: async (msg) => {
+          sent.push(msg as ZoneARequestEnvelope);
+          return nextReply;
+        },
+      },
+      { eventTarget: new EventTarget() },
+    );
+
+    const invalidPairings: unknown[] = [
+      '',
+      'not-a-uuid',
+      ` ${PAIR_A} `,
+      '11111111-1111-1111-8111-111111111111',
+      '11111111-1111-4111-c111-111111111111',
+      null,
+      42,
+    ];
+    for (const badPairing of invalidPairings) {
+      await assert.rejects(
+        () => wk.call('instance.wipeSpacePartition', { pairingId: badPairing as string, storeId: 'team-core' }),
+        (err: unknown) => err instanceof ZoneABridgeError && err.code === 'invalid_envelope',
+        `expected rejection for pairingId=${JSON.stringify(badPairing)}`,
+      );
+    }
+
+    const invalidStores: unknown[] = [
+      '',
+      '   ',
+      ' team-core',
+      'team-core ',
+      'Team-Core',
+      'TEAM',
+      'all',
+      'default',
+      'personal',
+      'Default',
+      'Personal',
+      '../x',
+      'team/x',
+      'team\\x',
+      'team:x',
+      '-team',
+      '.team',
+      '_team',
+      'café',
+      `a${'b'.repeat(64)}`,
+      null,
+      undefined,
+      123,
+      true,
+      [],
+      {},
+    ];
+    for (const badStore of invalidStores) {
+      await assert.rejects(
+        () => wk.call('instance.wipeSpacePartition', { pairingId: PAIR_A, storeId: badStore as string }),
+        (err: unknown) => err instanceof ZoneABridgeError && err.code === 'invalid_envelope',
+        `expected rejection for storeId=${JSON.stringify(badStore)}`,
+      );
+    }
+    await assert.rejects(
+      () => wk.call('instance.wipeSpacePartition', { pairingId: PAIR_A } as unknown as { pairingId: string; storeId: string }),
+      (err: unknown) => err instanceof ZoneABridgeError && err.code === 'invalid_envelope',
+    );
+    assert.equal(sent.length, 0, 'invalid wipeSpacePartition calls must never reach native postMessage');
+
+    assert.deepEqual(await wk.wipeInstanceSpace(PAIR_A, 'team-core'), { wiped: true });
+    nextReply = { wiped: false };
+    assert.deepEqual(await wk.wipeInstanceSpace(PAIR_A.toUpperCase(), 's_1.2-3'), { wiped: false });
+    assert.equal(sent.length, 2);
+    assert.equal(sent[0]!.op, 'instance.wipeSpacePartition');
+    assert.deepEqual(sent[0]!.args, { pairingId: PAIR_A, storeId: 'team-core' });
+    assert.equal(sent[1]!.op, 'instance.wipeSpacePartition');
+    assert.deepEqual(sent[1]!.args, { pairingId: PAIR_A.toUpperCase(), storeId: 's_1.2-3' });
+
+    for (const badReply of [{}, { wiped: 'true' }, { wiped: 1 }, { wiped: null }, { ok: true }]) {
+      nextReply = badReply;
+      await assert.rejects(
+        () => wk.wipeInstanceSpace(PAIR_A, 'team-core'),
+        (err: unknown) => err instanceof ZoneABridgeError && err.code === 'invalid_response',
+      );
+    }
+    nextReply = { wiped: true, access_token: 'leaked-secret' };
+    await assert.rejects(
+      () => wk.wipeInstanceSpace(PAIR_A, 'team-core'),
+      (err: unknown) => err instanceof ZoneABridgeError && err.code === 'token_leak_rejected',
+    );
+
+    const instA = makeSavedInstance({ pairing_id: PAIR_A, instance_id: INST_A });
+    const initial = upsertInstance(createEmptyRegistry(), instA, { makeActive: true });
+    const fb = createFallbackZoneABridge({
+      storage: null,
+      initialRegistry: initial,
+      initialCredentialPairingIds: [PAIR_A],
+      eventTarget: new EventTarget(),
+    });
+    assert.deepEqual(await fb.wipeInstanceSpace(PAIR_A, 'team-core'), { wiped: true });
+    for (const blocked of ['all', 'default', 'personal', '../x', 'Team', ' team-core ', '']) {
+      await assert.rejects(
+        () => fb.wipeInstanceSpace(PAIR_A, blocked),
+        (err: unknown) => err instanceof ZoneABridgeError && err.code === 'invalid_envelope',
+      );
+    }
+    const loaded = await fb.loadRegistry();
+    assert.deepEqual(loaded.registry.instances.map((i) => i.pairing_id), [PAIR_A]);
+    assert.deepEqual(loaded.credentialPairingIds, [PAIR_A]);
   });
 });

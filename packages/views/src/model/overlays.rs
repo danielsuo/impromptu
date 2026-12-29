@@ -9,6 +9,7 @@ use super::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
 // ---------------------------------------------------------------------------
 // Principal-scoped cross-view selection (`follows_selection`, `specs/views.md` 4.3.2)
@@ -201,6 +202,173 @@ pub struct ViewAnnotationDeleteReq {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ViewAnnotationDeleteResp {
     pub annotation_id: String,
+    pub deleted: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Case 1 read-only `view_overlay` (`presents`, `specs/canonical-view-state.md` §2)
+// ---------------------------------------------------------------------------
+
+/// Maximum serialized `view_overlay` body size (16 KiB) so SSE payloads stay inline.
+pub const MAX_VIEW_OVERLAY_BYTES: usize = 16 * 1024;
+/// Maximum character length of `view_overlay.display.title_override`.
+pub const MAX_OVERLAY_TITLE_CHARS: usize = 160;
+/// Maximum character length of `view_overlay.display.summary`.
+pub const MAX_OVERLAY_SUMMARY_CHARS: usize = 1_000;
+/// Maximum number of `view_overlay.display.bullets` entries.
+pub const MAX_OVERLAY_BULLETS: usize = 8;
+/// Maximum character length of each `view_overlay.display.bullets` entry.
+pub const MAX_OVERLAY_BULLET_CHARS: usize = 240;
+/// Maximum character length of `view_overlay.display.group_key`.
+pub const MAX_OVERLAY_GROUP_KEY_CHARS: usize = 64;
+/// Maximum character length of each `view_overlay.display.visual` string field.
+pub const MAX_OVERLAY_VISUAL_CHARS: usize = 64;
+
+/// Computes the deterministic `view_overlay` node ID:
+/// `view_overlay:<view_id>:<sha256_16(ref)>` or
+/// `view_overlay:<view_id>:<instance_id>:<sha256_16(ref)>`.
+pub fn view_overlay_node_id(view_id: &str, instance_id: Option<&str>, target_ref: &str) -> String {
+    let digest = Sha256::digest(target_ref.as_bytes());
+    let short_hex = hex::encode(&digest[..8]);
+    match instance_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(iid) => format!(
+            "{}{}:{}:{}",
+            super::NODE_ID_PREFIX_VIEW_OVERLAY,
+            view_id.trim(),
+            iid,
+            short_hex
+        ),
+        None => format!(
+            "{}{}:{}",
+            super::NODE_ID_PREFIX_VIEW_OVERLAY,
+            view_id.trim(),
+            short_hex
+        ),
+    }
+}
+
+/// Visual-only presentation hints inside [`ViewOverlayDisplay`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ViewOverlayVisual {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub density: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<String>,
+}
+
+/// Display-only, revision-pinned presentation copy inside [`ViewOverlayBody`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ViewOverlayDisplay {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bullets: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort_rank: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual: Option<ViewOverlayVisual>,
+}
+
+/// Canonical body for a read-only `view_overlay` node linked via `presents`
+/// (`specs/canonical-view-state.md` §2.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ViewOverlayBody {
+    pub id: String,
+    #[serde(rename = "ref")]
+    pub target_ref: String,
+    pub source_rev: u64,
+    pub view_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    pub display: ViewOverlayDisplay,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_by: Option<String>,
+    pub lifecycle: ViewRecordLifecycle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trash_expires_ms: Option<i64>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ViewOverlayItem {
+    pub node_version: u64,
+    pub owner: String,
+    pub overlay: ViewOverlayBody,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ViewOverlayListReq {
+    #[serde(default)]
+    pub store: Option<String>,
+    pub view_id: String,
+    #[serde(default)]
+    pub instance_id: Option<String>,
+    #[serde(default, rename = "ref")]
+    pub target_ref: Option<String>,
+    #[serde(default)]
+    pub include_orphaned: Option<bool>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ViewOverlayListResp {
+    pub overlays: Vec<ViewOverlayItem>,
+    pub total_view_overlays: usize,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ViewOverlaySaveReq {
+    #[serde(default)]
+    pub store: Option<String>,
+    pub view_id: String,
+    #[serde(default)]
+    pub instance_id: Option<String>,
+    #[serde(rename = "ref")]
+    pub target_ref: String,
+    pub source_rev: u64,
+    pub display: ViewOverlayDisplay,
+    #[serde(default)]
+    pub generated_by: Option<String>,
+    #[serde(default)]
+    pub expected_version: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ViewOverlaySaveResp {
+    pub item: ViewOverlayItem,
+    pub created: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ViewOverlayDeleteReq {
+    #[serde(default)]
+    pub store: Option<String>,
+    pub view_id: String,
+    pub overlay_id: String,
+    #[serde(default)]
+    pub expected_version: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ViewOverlayDeleteResp {
+    pub overlay_id: String,
     pub deleted: bool,
 }
 

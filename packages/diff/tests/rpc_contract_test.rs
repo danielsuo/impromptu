@@ -1939,7 +1939,7 @@ async fn diff_shared_turn_clamps_jj_and_repo_root_while_preserving_personal_pg()
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn diff_host_rpc_enforces_ro_guards_and_pinned_store_uid() {
-    use impromptu_diff::{DiffCaptureReq, DiffEngine};
+    use impromptu_diff::{DiffCaptureReq, DiffEngine, TOOL_DIFF_CAPTURE, TOOL_DIFF_LIST};
     use impromptu_core::state::{Caller, NodePutReq};
     use impromptu_store::Store;
     use m1_3f_diff_support::{
@@ -2073,7 +2073,8 @@ async fn diff_host_rpc_enforces_ro_guards_and_pinned_store_uid() {
     peer.close();
     let _ = child.wait().await;
 
-    // 2. Secondary mode = "ro" alias, direct path, symlink, and host_ui_direct_caller relay.
+    // 2. Secondary mode = "ro" alias, direct path, symlink on host RPCs; turn=0 tools/call rejects
+    //    raw targets while preserving canonical-alias and omitted-store parity.
     std::fs::write(
         &cfg_path,
         format!(
@@ -2087,7 +2088,7 @@ async fn diff_host_rpc_enforces_ro_guards_and_pinned_store_uid() {
     )
     .unwrap();
     let (mut child, peer) =
-        spawn_diff(&sock, None, &p_db.to_string_lossy(), Some(&cfg_path), diff_cfg).await;
+        spawn_diff(&sock, None, &p_db.to_string_lossy(), Some(&cfg_path), diff_cfg.clone()).await;
     for target in [
         "archive".to_string(),
         ro_db.to_string_lossy().into_owned(),
@@ -2095,19 +2096,151 @@ async fn diff_host_rpc_enforces_ro_guards_and_pinned_store_uid() {
     ] {
         check_ro(&peer, Some(target)).await;
     }
-    let relay_err = call_tool(
+    let p_seq = p_store.head_seq().unwrap();
+    let opens_before = router.opens.lock().unwrap().len();
+    let human_trusted = BTreeMap::from([
+        ("caller".into(), json!("human:alice")),
+        ("principal".into(), json!("human:alice")),
+    ]);
+    for (idx, raw_target) in [
+        ro_db.to_string_lossy().into_owned(),
+        ro_link.to_string_lossy().into_owned(),
+        "memory".to_string(),
+        "postgres://user:s3cr3t@host/db".to_string(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let read_err = call_tool(
+            &peer,
+            TOOL_DIFF_SNAPSHOT,
+            json!({ "store": &raw_target, "change_ref": "patch:cached" }),
+            0,
+            human_trusted.clone(),
+        )
+        .await
+        .expect_err("turn=0 human raw-target snapshot must fail closed");
+        assert!(read_err.contains("permission denied"), "read {idx}: {read_err}");
+        assert!(!read_err.contains("mode=ro"), "read {idx} bypassed alias check: {read_err}");
+        assert!(!read_err.contains("s3cr3t"), "read {idx} leaked password: {read_err}");
+
+        let write_err = call_tool(
+            &peer,
+            TOOL_DIFF_CAPTURE,
+            json!({
+                "store": &raw_target,
+                "change_ref": format!("patch:raw-human-{idx}"),
+                "patch": PATCH_TEXT,
+            }),
+            0,
+            human_trusted.clone(),
+        )
+        .await
+        .expect_err("turn=0 human raw-target capture must fail closed");
+        assert!(write_err.contains("permission denied"), "write {idx}: {write_err}");
+        assert!(!write_err.contains("mode=ro"), "write {idx} bypassed alias check: {write_err}");
+        assert!(!write_err.contains("s3cr3t"), "write {idx} leaked password: {write_err}");
+    }
+    let agent_primary_err = call_tool(
         &peer,
-        TOOL_DIFF_SNAPSHOT,
-        json!({ "store": ro_db.to_string_lossy(), "change_ref": "patch:uncached" }),
+        TOOL_DIFF_CAPTURE,
+        json!({
+            "store": p_db.to_string_lossy(),
+            "change_ref": "patch:raw-agent-primary",
+            "patch": PATCH_TEXT,
+        }),
         0,
         BTreeMap::from([
-            ("caller".into(), json!("human:alice")),
-            ("principal".into(), json!("human:alice")),
+            ("caller".into(), json!("agent:w1")),
+            ("principal".into(), json!("agent:w1")),
         ]),
     )
     .await
-    .expect_err("host_ui_direct_caller uncached snapshot on ro denied");
-    assert!(relay_err.contains("mode=ro"), "{relay_err}");
+    .expect_err("turn=0 non-human exact primary path must fail closed");
+    assert!(agent_primary_err.contains("permission denied"), "{agent_primary_err}");
+    assert_eq!(p_store.head_seq().unwrap(), p_seq);
+    assert_eq!(ro_store.head_seq().unwrap(), ro_seq);
+    assert_eq!(
+        router.opens.lock().unwrap().len(),
+        opens_before,
+        "rejected turn=0 raw-target tools/call must not open any store"
+    );
+
+    let _ = call_tool(&peer, TOOL_DIFF_LIST, json!({}), 0, human_trusted.clone())
+        .await
+        .expect("turn=0 human tools/call with omitted store succeeds");
+    let alias_write_err = call_tool(
+        &peer,
+        TOOL_DIFF_CAPTURE,
+        json!({ "store": "archive", "change_ref": "patch:alias-ro-nope", "patch": PATCH_TEXT }),
+        0,
+        human_trusted.clone(),
+    )
+    .await
+    .expect_err("turn=0 configured canonical alias write on ro denied");
+    assert!(alias_write_err.contains("mode=ro"), "{alias_write_err}");
+    // Non-primary read-only SQLite aliases without an explicit socket open the on-disk file
+    // directly (here ro_db is an empty placeholder backed by the in-memory UDS router), so pass
+    // the router socket via trusted["stores"] to exercise the uncached snapshot guard on archive.
+    let mut alias_trusted = human_trusted.clone();
+    alias_trusted.insert(
+        "stores".into(),
+        json!({
+            "personal": {
+                "path": p_db.to_string_lossy(),
+                "primary": true,
+                "mode": "rw",
+                "store_uid": p_uid,
+            },
+            "archive": {
+                "path": ro_db.to_string_lossy(),
+                "socket": sock.to_string_lossy(),
+                "primary": false,
+                "mode": "ro",
+                "store_uid": ro_uid,
+                "principal": "human:alice",
+            },
+        }),
+    );
+    let alias_ro_err = call_tool(
+        &peer,
+        TOOL_DIFF_SNAPSHOT,
+        json!({ "store": "archive", "change_ref": "patch:uncached" }),
+        0,
+        alias_trusted,
+    )
+    .await
+    .expect_err("turn=0 canonical alias uncached snapshot on ro denied");
+    assert!(alias_ro_err.contains("mode=ro"), "{alias_ro_err}");
+
+    // 3. HostDirect ([plugins.diff].store_id = ro_db) still routes through host-direct guards.
+    let mut hd_cfg = diff_cfg;
+    hd_cfg["store_id"] = json!(ro_db.to_string_lossy());
+    let (mut hd_child, hd_peer) =
+        spawn_diff(&sock, None, &p_db.to_string_lossy(), Some(&cfg_path), hd_cfg).await;
+    let hd_snap = call_tool(
+        &hd_peer,
+        TOOL_DIFF_SNAPSHOT,
+        json!({ "change_ref": "patch:cached" }),
+        0,
+        human_trusted.clone(),
+    )
+    .await
+    .expect("HostDirect cached snapshot succeeds");
+    assert_eq!(hd_snap["title"], "Cached");
+    let hd_ro_err = call_tool(
+        &hd_peer,
+        TOOL_DIFF_SNAPSHOT,
+        json!({ "change_ref": "patch:uncached" }),
+        0,
+        human_trusted,
+    )
+    .await
+    .expect_err("HostDirect uncached snapshot on ro denied");
+    assert!(hd_ro_err.contains("mode=ro"), "{hd_ro_err}");
+    let _ = hd_peer.notify(METHOD_PLUGIN_SHUTDOWN, json!({})).await;
+    hd_peer.close();
+    let _ = hd_child.wait().await;
 
     std::fs::write(
         &cfg_path,

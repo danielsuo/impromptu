@@ -4321,7 +4321,7 @@ describe('packages/flywheel/ui — M2.2 4-band control plane, M2.1 inline action
     assert.equal(fwCommits.length, 2);
     assert.equal(JSON.stringify((fwCommits[0]!.body as { ops: unknown }).ops), JSON.stringify((fwCommits[1]!.body as { ops: unknown }).ops));
     const approvalPut = ((fwCommits[0]!.body as { ops: Array<Record<string, unknown>> }).ops[0]!['PutNode']) as { body: Record<string, unknown> };
-    assert.equal(approvalPut.body['op'], 'flywheel.control.kick_train');
+    assert.equal(approvalPut.body['op'], 'flywheel.control');
     assert.equal(approvalPut.body['params_sha256'], createHash('sha256').update(canon(kPayload)).digest('hex'));
 
     // 4. GET /api/v1/ops/{id} unwraps { record }, handles 409 E_OP_UNKNOWN, and propagates 5xx status
@@ -4823,6 +4823,62 @@ describe('packages/flywheel/ui — M2.2 4-band control plane, M2.1 inline action
     r1.emitParams({ view: 'chat' });
     assert.ok(r1.closed > closedBefore, 'leaving standalone Flywheel must deactivate via ctx.params');
     r1.abort();
+  });
+
+  it('task-7478: flywheel.view.json attention excludes terminal phases and direct-store honors snoozed_until_ms + flywheel.triage/task.snooze', async () => {
+    const viewPath = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'views', 'flywheel.view.json');
+    const view = JSON.parse(readFileSync(viewPath, 'utf8')) as {
+      sources: { attention: { read: { Nodes: { exclude_tags?: string[] } } } };
+    };
+    assert.deepEqual(view.sources.attention.read.Nodes.exclude_tags, ['phase:landed', 'phase:cancelled']);
+
+    const fwOff = await import('../flywheel_offline.ts');
+    const commits: Array<Record<string, unknown>> = [];
+    const future = Date.now() + 60_000;
+    const nodes = new Map<string, Record<string, unknown>>([
+      ['flywheel_binding:b-live', { id: 'flywheel_binding:b-live', owner: 'agent:fw', tags: ['flywheel_binding', 'triage:pending'], body: { title: 'Live', status: 'pending' }, version: 3, updated_at: 100 }],
+      ['flywheel_binding:b-zombie', { id: 'flywheel_binding:b-zombie', owner: 'agent:fw', tags: ['flywheel_binding', 'triage:pending', 'phase:landed'], body: { title: 'Zombie', status: 'pending' }, version: 2, updated_at: 100 }],
+      ['flywheel_binding:b-snz', { id: 'flywheel_binding:b-snz', owner: 'agent:fw', tags: ['flywheel_binding', 'triage:pending'], body: { title: 'Snoozed', status: 'pending', snoozed_until_ms: future }, version: 1, updated_at: 100 }],
+      ['task-snz', { id: 'task-snz', owner: 'human:alice', tags: ['task', 'status:blocked'], body: { title: 'T', status: 'blocked' }, version: 4, updated_at: 100 }],
+    ]);
+    const client = {
+      baseUrl: '/stores/s1',
+      directStore: { mode: 'direct' as const, storeBaseUrl: '/stores/s1', storeId: 's1', principal: 'human:alice' },
+      async fetch(u: string, init?: RequestInit) {
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+        if (u.endsWith('/api/v1/query')) {
+          const items = [...nodes.values()].filter((n) => (n['tags'] as string[]).includes('flywheel_binding')).map((node) => ({ node, out_edges: [] }));
+          return new Response(JSON.stringify({ result: { items, exhausted: true } }), { status: 200 });
+        }
+        if (u.endsWith('/api/v1/read')) {
+          const id = ((body['read'] as Record<string, unknown>)['Node'] as { id: string }).id;
+          return new Response(JSON.stringify({ result: { Node: nodes.get(id) ?? null } }), { status: 200 });
+        }
+        if (u.endsWith('/api/v1/commit')) {
+          commits.push(body);
+          return new Response(JSON.stringify({ ok: true, head_seq: 90 + commits.length }), { status: 200 });
+        }
+        return new Response('{}', { status: 404 });
+      },
+    };
+    const tr = await fwOff.flywheelDirectFetch(client, '/api/flywheel/triage?status=pending');
+    assert.equal(tr?.status, 200);
+    const trJson = await tr!.json() as { items: Array<{ binding_id: string }> };
+    assert.deepEqual(trJson.items.map((i) => i.binding_id), ['flywheel_binding:b-live']);
+
+    const defRes = await fwOff.flywheelDirectFetch(client, '/api/flywheel/triage/flywheel_binding%3Ab-live/defer', {
+      method: 'POST', body: JSON.stringify({ until_ms: future, client_op_id: 'op-fw-def' }),
+    });
+    assert.equal(defRes?.status, 200);
+    const defPut = ((commits[0]!['ops'] as Array<Record<string, unknown>>)[0]!['PutNode']) as { body: Record<string, unknown> };
+    assert.equal(defPut.body['snoozed_until_ms'], future);
+    assert.deepEqual(commits[0]!['preconditions'], [{ NodeVersion: { id: 'flywheel_binding:b-live', expected: 3 } }]);
+
+    const snzRes = await fwOff.flywheelDirectFetch(client, '/api/tasks/task-snz/snooze', {
+      method: 'POST', body: JSON.stringify({ snoozed_until_ms: future, client_op_id: 'op-fw-tsnz' }),
+    });
+    assert.equal(snzRes?.status, 200);
+    assert.deepEqual(commits[1]!['ops'], [{ PatchNode: { id: 'task-snz', patch: { snoozed_until_ms: future } } }]);
   });
 });
 

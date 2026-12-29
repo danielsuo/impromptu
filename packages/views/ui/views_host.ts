@@ -415,6 +415,37 @@ export function createViewSurface(opts: {
       return;
     }
     bindDocSelection(box, res.applyPatch, () => curDoc.form, ac.signal);
+    if (prepared.form && '_presents' in prepared.form) {
+      const syncStale = (): void => {
+        const tuples: [string, string, number, number][] = [];
+        for (const r of box.querySelectorAll<HTMLElement>('[data-overlay-stale="true"]')) {
+          const d = r.dataset;
+          tuples.push([d['overlayViewId'] ?? '', d['overlayRef'] ?? '', Number(d['overlaySourceRev'] ?? 0), Number(d['canonicalRev'] ?? 0)]);
+          if (r.querySelector('[data-part="overlay-stale"]')) continue;
+          const b = el(doc, 'button', 'vw-overlay-stale');
+          b.type = 'button'; b.dataset['part'] = 'overlay-stale'; b.setAttribute('aria-pressed', 'false');
+          b.textContent = 'Stale summary · Show original';
+          const ot = r.getAttribute('title'), os = r.getAttribute('subtitle'), ct = d['canonicalTitle'], cs = d['canonicalSummary'];
+          b.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            const raw = b.getAttribute('aria-pressed') !== 'true';
+            b.setAttribute('aria-pressed', String(raw));
+            b.textContent = raw ? 'Showing original · Show summary' : 'Stale summary · Show original';
+            if (ct !== undefined) r.setAttribute('title', raw ? ct : (ot ?? ct));
+            if (cs !== undefined) r.setAttribute('subtitle', raw ? cs : (os ?? cs));
+          }, { signal: ac.signal });
+          r.appendChild(b);
+        }
+        if (tuples.length) box.dataset['staleOverlays'] = JSON.stringify(tuples);
+        else delete box.dataset['staleOverlays'];
+      };
+      syncStale();
+      if (typeof MutationObserver === 'function') {
+        const mo = new MutationObserver(syncStale);
+        mo.observe(box, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-overlay-stale'] });
+        ac.signal.addEventListener('abort', () => mo.disconnect(), { once: true });
+      }
+    }
     if (rpcMeta && cls && kind === 'imp.view@1' && (hasSnapshotViewSources(cls.spec) || hasSnapshotFormSources(prepared))) {
       const liveParams: Record<string, JsonValue> = { ...rpcMeta.baseParams };
       let useParams = rpcMeta.useParams;

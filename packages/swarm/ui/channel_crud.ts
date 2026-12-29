@@ -1438,21 +1438,34 @@ export async function swarmDirectFetch(
       return jsonResp(200, { ok: true, store_id: ds.storeId, items });
     }
     if (path === '/api/brief') {
+      const rawSrc = parsedUrl.searchParams.get('sources');
+      const { resolveBriefSources, wantsBriefBindings } = await import('./brief_sources.js');
+      const sources = resolveBriefSources(rawSrc ? rawSrc.split(',') : null, ds.briefSources);
+      const srcList = [...sources].sort();
+      const wantBindings = wantsBriefBindings(sources);
       const [tRes, bRes, iRes, ovRes] = await Promise.all([
         v1QueryNodes(client, ds, ['task'], sig, 200, fx, { maxPages: 2, exclusion: { exclude_tags: [...TERMINAL_TASK_TAGS] } }),
-        v1QueryNodes(client, ds, ['triage:pending'], sig, 200, fx, { maxPages: 2, exclusion: { exclude_tags: [...TERMINAL_BINDING_PHASE_TAGS] } }),
+        wantBindings
+          ? v1QueryNodes(client, ds, ['triage:pending'], sig, 200, fx, { maxPages: 2, exclusion: { exclude_tags: [...TERMINAL_BINDING_PHASE_TAGS] } })
+          : Promise.resolve(null),
         v1QueryNodes(client, ds, ['inbox', 'status:pending'], sig, 200, fx, { maxPages: 2 }),
         v1ReadNode(client, ds, `state:${principal}:swarm.brief.default`, sig, fx),
       ]);
-      for (const r of [tRes, bRes, iRes, ovRes]) if (!r.resp.ok) return jsonResp(r.resp.status, r.data);
+      for (const r of [tRes, ...(bRes ? [bRes] : []), iRes, ovRes]) if (!r.resp.ok) return jsonResp(r.resp.status, r.data);
+      const bNodes = bRes ? bRes.nodes : [];
       const now = Date.now();
-      const snz = collectActiveSnoozes(ovRes.node, now, iRes.nodes);
-      const meta = await deriveSwarmCompositeMeta('brief', { principal, snoozed: snz.ids }, ds.storeId, [tRes.resps, bRes.resps, iRes.resps, [ovRes.resp]]);
+      const snz = collectActiveSnoozes(ovRes.node, now, iRes.nodes, tRes.nodes, bNodes);
+      const meta = await deriveSwarmCompositeMeta(
+        'brief',
+        { principal, snoozed: snz.ids, sources: srcList },
+        ds.storeId,
+        [tRes.resps, ...(bRes ? [bRes.resps] : []), iRes.resps, [ovRes.resp]],
+      );
       const headSeq = Number(meta.headers['x-imp-store-seq'] ?? '0') || 0;
-      const truncated = !tRes.exhausted || !bRes.exhausted || !iRes.exhausted;
+      const truncated = !tRes.exhausted || (bRes !== null && !bRes.exhausted) || !iRes.exhausted;
       return respondWithCompositeEtag(inm, meta, () => buildBriefPayload(
-        tRes.nodes, bRes.nodes, iRes.nodes, ovRes.node, now, snz.ids, snz.nextExpiryMs,
-        extractWaitingOnFromNode, { storeId: ds.storeId, principal, headSeq, truncated },
+        tRes.nodes, bNodes, iRes.nodes, ovRes.node, now, snz.ids, snz.nextExpiryMs,
+        extractWaitingOnFromNode, { storeId: ds.storeId, principal, headSeq, truncated, sources: srcList },
       ));
     }
     if (path === '/api/agents') {
@@ -1632,6 +1645,16 @@ export async function swarmDirectFetch(
     return jsonResp(200, { ok: true, seq: headSeq, head_seq: headSeq });
   }
 
+  const mkVerbIo = () => ({
+    storeId: ds.storeId,
+    principal,
+    clientOpId,
+    tsMs: meta.tsMs,
+    signal: sig ?? new AbortController().signal,
+    readNode: (id: string, rs: AbortSignal) => v1ReadNode(client, ds, id, rs, fx, null),
+    commit: (b: Record<string, unknown>, cs: AbortSignal) => v1Post(client, ds, 'commit', b, cs, fx),
+  });
+
   if (path.startsWith(SWARM_NODES_PREFIX) && path.endsWith('/waiting') && method === 'POST') {
     const nid = decodeURIComponent(path.slice(SWARM_NODES_PREFIX.length, -'/waiting'.length));
     const rd = await v1ReadNode(client, ds, nid, sig, fx);
@@ -1687,37 +1710,15 @@ export async function swarmDirectFetch(
         },
       });
     }
-    const { resp, data } = await v1Post(client, ds, 'commit', {
-      preconditions: [{ NodeVersion: { id: rd.node.id, expected: rd.node.version } }],
-      ops,
-      client_op_id: clientOpId,
-    }, sig, fx);
-    if (!resp.ok) return jsonResp(resp.status, data);
     const nextVersion = rd.node.version + (tagsToRemove.length > 0 ? 1 : 0) + (hasBodyWaits ? 1 : 0);
-    return jsonResp(200, { ok: true, version: nextVersion, changed: true, waiting_on: nextWaits });
+    return (await import('./brief_sources.js')).commitWaitClear(mkVerbIo(), rd.node, body, ops, removedWaitTags.length > 0, nextVersion, nextWaits);
   }
 
   if (path === SWARM_BRIEF_ACTIONS_PATH && method === 'POST') {
     const action = dsStrOf(body['action']).trim();
     const itemId = dsStrOf(body['item_id']).trim();
     if (action === 'dismiss' || action === 'undismiss' || action === 'snooze' || action === 'unsnooze') {
-      const ovId = `state:${principal}:swarm.brief.default`;
-      const rd = await v1ReadNode(client, ds, ovId, sig);
-      if (!rd.resp.ok) return jsonResp(rd.resp.status, rd.data);
-      const prevBody = rd.node?.body ?? { schema_version: 1, snoozed: {}, dismissed: {} };
-      const snoozed = { ...(dsIsRec(prevBody['snoozed']) ? prevBody['snoozed'] : {}) };
-      const dismissed = { ...(dsIsRec(prevBody['dismissed']) ? prevBody['dismissed'] : {}) };
-      if (action === 'dismiss') dismissed[itemId] = { revision: dsStrOf(body['revision'], '1'), at_ms: meta.tsMs };
-      if (action === 'undismiss') delete dismissed[itemId];
-      if (action === 'snooze') snoozed[itemId] = { until_ms: dsNumOf(body['until_ms'], meta.tsMs + 86_400_000) };
-      if (action === 'unsnooze') delete snoozed[itemId];
-      const nextBody = { schema_version: 1, snoozed, dismissed };
-      const { resp, data } = await v1Post(client, ds, 'commit', {
-        preconditions: rd.node ? [{ NodeVersion: { id: ovId, expected: rd.node.version } }] : [{ NodeVersion: { id: ovId, expected: 0 } }],
-        ops: [{ PutNode: { id: ovId, tags: ['state'], body: nextBody } }],
-        client_op_id: clientOpId,
-      }, sig);
-      return resp.ok ? jsonResp(200, { ok: true, head_seq: dsNumOf(data['head_seq'], 0) }) : jsonResp(resp.status, data);
+      return (await import('./brief_sources.js')).commitBriefCanonicalAction(mkVerbIo(), action, itemId, body);
     }
     const door = action === 'approve' || action === 'reject' ? 'one_way' : 'two_way';
     const { resp, data } = await dispatchSwarmDirectCommand(client, ds, `brief.${action || 'action'}`, door, body, clientOpId, [], [], sig);
@@ -1726,16 +1727,7 @@ export async function swarmDirectFetch(
 
   if (path.startsWith('/api/tasks/') && method === 'PATCH') {
     const tid = decodeURIComponent(path.slice('/api/tasks/'.length).split('/')[0] ?? '');
-    const rd = await v1ReadNode(client, ds, tid, sig);
-    if (!rd.resp.ok) return jsonResp(rd.resp.status, rd.data);
-    if (!rd.node) return jsonResp(404, { error: `Task '${tid}' not found` });
-    const nextBody = { ...rd.node.body, ...body, updated_at_ms: meta.tsMs };
-    const { resp, data } = await v1Post(client, ds, 'commit', {
-      preconditions: [{ NodeVersion: { id: rd.node.id, expected: rd.node.version } }],
-      ops: [{ PutNode: { id: rd.node.id, tags: rd.node.tags, body: nextBody } }],
-      client_op_id: clientOpId,
-    }, sig);
-    return resp.ok ? jsonResp(200, { ok: true, head_seq: dsNumOf(data['head_seq'], 0) }) : jsonResp(resp.status, data);
+    return (await import('./brief_sources.js')).commitTaskPatchTransition(mkVerbIo(), tid, body);
   }
 
   if (method === 'POST') {
@@ -1746,7 +1738,12 @@ export async function swarmDirectFetch(
       if (!inboxId) return jsonResp(400, { ok: false, code: 'E_VALIDATION', error: 'Invalid decision inbox path' });
       const rd = await v1ReadNode(client, ds, inboxId, sig, fx, null);
       if (!rd.resp.ok) return jsonResp(rd.resp.status, rd.data);
-      const built = dcMod.buildCanonicalDecisionRespondCommit(rd.node, body, principal, meta.tsMs);
+      let built = dcMod.buildCanonicalDecisionRespondCommit(rd.node, body, principal, meta.tsMs);
+      if (!built.ok && built.code === 'E_POLICY_NODE_REQUIRED') {
+        const prd = await v1ReadNode(client, ds, dcMod.PROTECTED_ROOT_APPROVALS_NODE_ID, sig, fx, null);
+        if (!prd.resp.ok) return jsonResp(prd.resp.status, prd.data);
+        built = dcMod.buildCanonicalDecisionRespondCommit(rd.node, body, principal, meta.tsMs, { policyNode: prd.node });
+      }
       if (!built.ok) return jsonResp(built.status, { ok: false, code: built.code, error: built.error });
       if (!built.changed) return jsonResp(200, built.responseBody);
       const { resp, data } = await v1Post(client, ds, 'commit', {

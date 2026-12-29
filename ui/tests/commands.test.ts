@@ -23,9 +23,14 @@ registerHooks({
 });
 
 const {
+  MAX_SNOOZE_HORIZON_MS,
+  PROTOCOL_VERBS,
   awaitCommandResult,
   commitProtocolMove,
   dispatchCommand,
+  dispatchProtocolVerb,
+  isCanonicalTargetRef,
+  isProtocolVerb,
   sha256HexCanonicalJson,
 } = await import('../core/commands.ts');
 import type { CommandAwaitTransport, CommandCommitTransport } from '../core/commands.ts';
@@ -413,5 +418,94 @@ describe('@imp/core/commands (T-PKG-13 & FB-6)', () => {
       ch.port2.close();
       ac.abort();
     }
+  });
+
+  it('7. dispatchProtocolVerb enforces canonical targets, CAS pinning, 409 refresh (no retry), taint/door gates, snooze bounds & command verbs', async () => {
+    const ac = new AbortController();
+    const NOW = 1_700_000_000_000;
+    assert.equal(PROTOCOL_VERBS.length, 12);
+    assert.equal(isProtocolVerb('flywheel.triage'), true);
+    assert.equal(isProtocolVerb('brief.snooze'), false);
+    assert.equal(isCanonicalTargetRef('task-1'), true);
+    assert.equal(isCanonicalTargetRef('view_overlay:v1:abc'), false);
+    assert.equal(isCanonicalTargetRef('node:view_overlay:v1:abc'), false);
+    assert.equal(isCanonicalTargetRef('state:human:alice:swarm.brief.default'), false);
+
+    const commits: TransportCommitRequest[] = [];
+    const reads: string[] = [];
+    let nextCommit: TransportCommitResult | 'throw409' = { ok: true, headSeq: 10 };
+    const refreshed: NodeRecord = { id: 'task-1', owner: 'human:alice', tags: ['task'], body: { title: 'Fresh' }, version: 5, updated_at: NOW };
+    const tx = {
+      async commit(req: TransportCommitRequest): Promise<TransportCommitResult> {
+        commits.push(req);
+        if (nextCommit === 'throw409') throw Object.assign(new Error('stale'), { status: 409, code: 'E_PRECONDITION_FAILED' });
+        return nextCommit;
+      },
+      async read(_s: string, q: { readonly kind: 'node'; readonly id: string }) {
+        reads.push(q.id);
+        return { kind: 'node' as const, node: refreshed, asOfSeq: 10 };
+      },
+    };
+
+    // Local fail-closed rejections (0 commits).
+    for (const bad of ['view_overlay:v1:abc', 'node:view_overlay:v1:abc', 'state:human:alice:swarm.brief.default', '']) {
+      const r = await dispatchProtocolVerb(tx, { storeId: 's1', verb: 'task.snooze', target_ref: bad, expected_rev: 1, door: 'two_way', params: { snoozed_until_ms: null } }, ac.signal);
+      assert.equal(r.ok, false);
+      if (!r.ok) assert.equal(r.code, 'E_INVALID_TARGET');
+    }
+    for (const badRev of [0, -1, 1.5, Number.NaN]) {
+      const r = await dispatchProtocolVerb(tx, { storeId: 's1', verb: 'task.snooze', target_ref: 'task-1', expected_rev: badRev, door: 'two_way', params: { snoozed_until_ms: null } }, ac.signal);
+      assert.equal(r.ok, false);
+      if (!r.ok) assert.equal(r.code, 'E_INVALID_REV');
+    }
+    const rTaint = await dispatchProtocolVerb(tx, { storeId: 's1', verb: 'task.snooze', target_ref: 'task-1', expected_rev: 3, door: 'two_way', tainted: true, params: { snoozed_until_ms: null } }, ac.signal);
+    assert.equal(rTaint.ok, false);
+    if (!rTaint.ok) { assert.equal(rTaint.status, 403); assert.equal(rTaint.code, 'E_TAINT_BLOCKED'); }
+
+    const rDoor = await dispatchProtocolVerb(tx, { storeId: 's1', verb: 'cos.control', target_ref: 'cos:draft:a:1', expected_rev: 2, door: 'two_way', params: { action: 'approve_draft' } }, ac.signal);
+    assert.equal(rDoor.ok, false);
+    if (!rDoor.ok) assert.equal(rDoor.code, 'E_DOOR_MISMATCH');
+
+    const rUnconf = await dispatchProtocolVerb(tx, { storeId: 's1', verb: 'cos.control', target_ref: 'cos:draft:a:1', expected_rev: 2, door: 'one_way', params: { action: 'approve_draft' } }, ac.signal);
+    assert.equal(rUnconf.ok, false);
+    if (!rUnconf.ok) { assert.equal(rUnconf.status, 403); assert.equal(rUnconf.code, 'E_CONFIRM_REQUIRED'); }
+
+    // Snooze horizon & paired dismissed_at_ms/dismissed_rev checks.
+    const rFar = await dispatchProtocolVerb(tx, { storeId: 's1', verb: 'decision.snooze', target_ref: 'inb-1', expected_rev: 2, door: 'two_way', nowMs: NOW, params: { snoozed_until_ms: NOW + MAX_SNOOZE_HORIZON_MS + 1 } }, ac.signal);
+    assert.equal(rFar.ok, false);
+    const rUnpaired = await dispatchProtocolVerb(tx, { storeId: 's1', verb: 'task.snooze', target_ref: 'task-1', expected_rev: 2, door: 'two_way', nowMs: NOW, params: { dismissed_at_ms: NOW } }, ac.signal);
+    assert.equal(rUnpaired.ok, false);
+    const rDecDis = await dispatchProtocolVerb(tx, { storeId: 's1', verb: 'decision.snooze', target_ref: 'inb-1', expected_rev: 2, door: 'two_way', nowMs: NOW, params: { dismissed_at_ms: NOW, dismissed_rev: 3 } }, ac.signal);
+    assert.equal(rDecDis.ok, false);
+    assert.equal(commits.length, 0);
+
+    // Valid task.snooze + dismiss pins NodeVersion to expected_rev.
+    const rOk = await dispatchProtocolVerb(tx, { storeId: 's1', verb: 'task.snooze', target_ref: 'node:task-1', expected_rev: 3, door: 'two_way', nowMs: NOW, clientOpId: 'op-snz-1', params: { dismissed_at_ms: NOW, dismissed_rev: 4 } }, ac.signal);
+    assert.equal(rOk.ok, true);
+    assert.deepEqual(commits[0]!.preconditions, [{ NodeVersion: { id: 'task-1', expected: 3 } }]);
+    assert.deepEqual(commits[0]!.ops, [{ PatchNode: { id: 'task-1', patch: { dismissed_at_ms: NOW, dismissed_rev: 4 } } }]);
+
+    // Command verb pins both target NodeVersion and cmd:<id> expected: 0.
+    const rCmd = await dispatchProtocolVerb(tx, { storeId: 's1', verb: 'flywheel.triage', target_ref: 'flywheel_binding:b1', expected_rev: 7, door: 'two_way', clientOpId: 'op-fw-t1', assignee: 'agent:flywheel', params: { binding_id: 'flywheel_binding:b1', action: 'reject' } }, ac.signal);
+    assert.equal(rCmd.ok, true);
+    assert.deepEqual(commits[1]!.preconditions, [
+      { NodeVersion: { id: 'flywheel_binding:b1', expected: 7 } },
+      { NodeVersion: { id: 'cmd:op-fw-t1', expected: 0 } },
+    ]);
+
+    // 409 (returned and thrown) refreshes canonical node once without retrying.
+    nextCommit = { ok: false, kind: 'precondition', code: 'E_PRECONDITION_FAILED', message: 'conflict', sent: true };
+    const r409a = await dispatchProtocolVerb(tx, { storeId: 's1', verb: 'task.snooze', target_ref: 'task-1', expected_rev: 3, door: 'two_way', params: { snoozed_until_ms: null } }, ac.signal);
+    assert.equal(r409a.ok, false);
+    if (!r409a.ok) { assert.equal(r409a.status, 409); assert.equal(r409a.refreshedNode?.version, 5); }
+    assert.equal(commits.length, 3);
+    assert.equal(reads.length, 1);
+
+    nextCommit = 'throw409';
+    const r409b = await dispatchProtocolVerb(tx, { storeId: 's1', verb: 'task.snooze', target_ref: 'task-1', expected_rev: 3, door: 'two_way', params: { snoozed_until_ms: null } }, ac.signal);
+    assert.equal(r409b.ok, false);
+    if (!r409b.ok) { assert.equal(r409b.status, 409); assert.equal(r409b.refreshedNode?.version, 5); }
+    assert.equal(commits.length, 4);
+    assert.equal(reads.length, 2);
   });
 });

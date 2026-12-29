@@ -4761,4 +4761,85 @@ describe('packages/views/ui — manifest, budgets, purity, domain model, and off
       restoreGlobals();
     }
   });
+
+  it('task-7478: joinPresents left join flags stale tuple, drops skewed/deleted/trashed/overlay-chain rows, and runViewsDirectAction routes protocol verbs fail-closed', async () => {
+    const { joinPresents } = await import('@imp/core/mount.js');
+    const { runViewsDirectAction } = await import('../views_inspector.ts');
+    const ac = new AbortController();
+    try {
+      const ovRows = [
+        { id: 'view_overlay:ov:1', version: 1, body: { ref: 'task-1', source_rev: 3, display: { title_override: 'HARMLESS SPOOFED TITLE', summary: 'Spoofed summary', status: 'done' } } },
+        { id: 'view_overlay:ov:2', version: 1, body: { ref: 'task-skew', source_rev: 5, display: { title_override: 'Future skew' } } },
+        { id: 'view_overlay:ov:3', version: 1, body: { ref: 'task-trash', source_rev: 1, lifecycle: 'trashed', display: { title_override: 'Trashed' } } },
+        { id: 'view_overlay:ov:4', version: 1, body: { ref: 'view_overlay:ov:bad', source_rev: 1, display: { title_override: 'Chain' } } },
+      ];
+      const items = [{ ref: 'task-orphan', source_rev: 1, display: { title_override: 'Orphan' } }];
+      const j1 = joinPresents([
+        { id: 'task-1', version: 3, body: { title: 'LITERAL CANONICAL DELETE' } },
+        { id: 'task-skew', version: 2, body: { title: 'Skewed canonical' } },
+        { id: 'task-trash', version: 1, body: { title: 'No overlay' } },
+        { id: 'task-del', version: 1, deleted: true, body: { title: 'Deleted' } },
+        { id: 'view_overlay:ov:bad', version: 1, body: { title: 'No chain' } },
+      ], ovRows, items, 'ov') as Array<Record<string, unknown>>;
+
+      assert.equal(j1.some((r) => r['id'] === 'task-orphan'), false);
+      assert.equal(j1.some((r) => r['id'] === 'task-del'), false);
+      const r1 = j1.find((r) => r['id'] === 'task-1')!['_overlay'] as Record<string, unknown>;
+      assert.equal(r1['stale'], false);
+      assert.equal(r1['source_rev'], 3);
+      assert.deepEqual({ ...(r1['display'] as Record<string, unknown>) }, { title_override: 'HARMLESS SPOOFED TITLE', summary: 'Spoofed summary' });
+      const rSkew = j1.find((r) => r['id'] === 'task-skew')!['_overlay'] as Record<string, unknown>;
+      assert.deepEqual(rSkew, { display: {}, source_rev: 5, stale: true, view_id: 'ov', ref: 'task-skew', canonical_version: 2 });
+      assert.equal(j1.find((r) => r['id'] === 'task-trash')!['_overlay'], undefined);
+      assert.equal(j1.find((r) => r['id'] === 'view_overlay:ov:bad')!['_overlay'], undefined);
+
+      // Canonical version bump 3 -> 4 flags stale with exact tuple (view_id, ref, 3, 4); removal drops row.
+      const j2 = joinPresents([{ id: 'task-1', version: 4, body: { title: 'LITERAL CANONICAL DELETE' } }], ovRows, items, 'ov') as Array<Record<string, unknown>>;
+      const r2 = j2[0]!['_overlay'] as Record<string, unknown>;
+      assert.equal(r2['stale'], true);
+      assert.equal(r2['view_id'], 'ov');
+      assert.equal(r2['ref'], 'task-1');
+      assert.equal(r2['source_rev'], 3);
+      assert.equal(r2['canonical_version'], 4);
+      assert.deepEqual(joinPresents([], ovRows, items, 'ov'), []);
+
+      // runViewsDirectAction routes protocol verbs through dispatchProtocolVerb and rejects view_overlay:* & tainted.
+      const commits: Array<{ pre: readonly unknown[]; ops: readonly unknown[] }> = [];
+      const io = {
+        storeId: 's1',
+        viewer: 'human:alice',
+        offline: false,
+        approvedAtMs: 1_700_000_000_000,
+        mkErr: (code: string, msg: string, status?: number) => Object.assign(new Error(msg), { code, status }),
+        read: async () => ({ Node: null }),
+        commit: async (_opId: string, pre: readonly unknown[], ops: readonly unknown[]) => { commits.push({ pre, ops }); return { ok: true, head_seq: 42 }; },
+      };
+      await assert.rejects(
+        () => runViewsDirectAction(
+          { clientOpId: 'op-1', commandId: 'snooze', method: 'task.snooze', args: { target_ref: 'view_overlay:ov:1', expected_rev: 1, params: { snoozed_until_ms: null } }, door: 'two-way', signal: ac.signal },
+          undefined,
+          io as never,
+        ),
+        (e: unknown) => (e as { code?: string }).code === 'E_INVALID_TARGET',
+      );
+      await assert.rejects(
+        () => runViewsDirectAction(
+          { clientOpId: 'op-2', commandId: 'snooze', method: 'task.snooze', args: { target_ref: 'task-1', expected_rev: 4, params: { snoozed_until_ms: null } }, door: 'two-way', signal: ac.signal },
+          { tainted: true },
+          io as never,
+        ),
+        (e: unknown) => (e as { code?: string }).code === 'E_TAINT_BLOCKED',
+      );
+      assert.equal(commits.length, 0);
+      await runViewsDirectAction(
+        { clientOpId: 'op-3', commandId: 'snooze', method: 'task.snooze', args: { target_ref: 'task-1', expected_rev: 4, params: { snoozed_until_ms: null } }, door: 'two-way', signal: ac.signal },
+        undefined,
+        io as never,
+      );
+      assert.equal(commits.length, 1);
+      assert.deepEqual(commits[0]!.pre, [{ NodeVersion: { id: 'task-1', expected: 4 } }]);
+    } finally {
+      ac.abort();
+    }
+  });
 });

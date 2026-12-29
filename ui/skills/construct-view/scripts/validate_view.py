@@ -603,7 +603,9 @@ def _is_safe_binding_path(raw: str) -> bool:
   s = raw.strip()
   if s == "$selected":
     return True
-  if not s.startswith(("$row.", "$params.", "$selected.", "$arg.", "$prev.")):
+  if not s.startswith(
+      ("$row.", "$overlay.", "$params.", "$selected.", "$arg.", "$prev.")
+  ):
     return False
   body = s[1:]
   if not body or body.endswith(".") or ".." in body:
@@ -1255,6 +1257,467 @@ def _validate_confirm_spec(
   )
   for ck in ("title", "summary", "blast_radius", "confirm_label"):
     _require_str(cfm, ck, path, col)
+  for ck in (
+      "title",
+      "summary",
+      "blast_radius",
+      "confirm_label",
+      "cancel_label",
+  ):
+    if isinstance(cfm.get(ck), str) and "$overlay" in cfm[ck]:
+      col.err(
+          f"{path}.{ck}",
+          "forbidden_overlay_confirm",
+          "one_way confirm text must use literal canonical fields, never"
+          " $overlay",
+      )
+
+
+FORBIDDEN_OVERLAY_KEYS = frozenset({
+    "status",
+    "decision",
+    "decision_status",
+    "decision_packet",
+    "triage_state",
+    "execution_phase",
+    "phase",
+    "waiting",
+    "waiting_on",
+    "attention",
+    "verdict",
+    "approval_decision",
+    "blocked_kind",
+    "snoozed",
+    "snoozed_until",
+    "snoozed_until_ms",
+    "deferred_until_ms",
+    "dismissed",
+    "dismissed_at",
+    "dismissed_at_ms",
+    "dismissed_rev",
+    "resolved_at_ms",
+})
+FORBIDDEN_OVERLAY_TAGS = frozenset({
+    "inbox",
+    "decision:v1",
+    "task",
+    "flywheel_binding",
+    "message",
+    "post",
+})
+FORBIDDEN_OVERLAY_TAG_PREFIXES = (
+    "waiting:",
+    "attention:",
+    "triage:",
+    "phase:",
+    "inbox_kind:",
+    "cos.",
+)
+DECLARED_PROTOCOL_VERBS = frozenset({
+    "decision.resolve",
+    "decision.clarify",
+    "decision.snooze",
+    "decision.cancel",
+    "wait.clear",
+    "task.transition",
+    "task.review",
+    "task.snooze",
+    "flywheel.triage",
+    "flywheel.control",
+    "cos.control",
+    "cos.commitment.update",
+})
+_OVERLAY_DISPLAY_KEYS = frozenset(
+    {"title_override", "summary", "bullets", "group_key", "sort_rank", "visual"}
+)
+_OVERLAY_VISUAL_KEYS = frozenset({"icon", "tone", "density", "slot"})
+
+
+def _find_forbidden_overlay_key(
+    val: Any, path: str
+) -> tuple[str, str] | None:
+  """Returns the first forbidden lifecycle key path and name inside val."""
+  if isinstance(val, dict):
+    for k, v in val.items():
+      kp = f"{path}.{k}"
+      if k in FORBIDDEN_OVERLAY_KEYS:
+        return (kp, k)
+      found = _find_forbidden_overlay_key(v, kp)
+      if found is not None:
+        return found
+  elif isinstance(val, list):
+    for i, v in enumerate(val):
+      found = _find_forbidden_overlay_key(v, f"{path}[{i}]")
+      if found is not None:
+        return found
+  return None
+
+
+def _is_forbidden_overlay_tag(tag: str) -> bool:
+  t = tag.strip().lower()
+  if t in FORBIDDEN_OVERLAY_TAGS or t.startswith(
+      FORBIDDEN_OVERLAY_TAG_PREFIXES
+  ):
+    return True
+  return t.startswith("status:") and t not in (
+      "status:active",
+      "status:trashed",
+  )
+
+
+def _is_forbidden_canonical_target_ref(raw: str) -> bool:
+  s = raw.strip()
+  bare = s[5:].strip() if s.startswith("node:") else s
+  if bare.startswith("view_overlay:"):
+    return True
+  return bare.startswith("state:") and ":swarm.brief." in bare
+
+
+def _has_control_char(s: str) -> bool:
+  return any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in s)
+
+
+def _validate_overlay_display(val: Any, path: str, col: _Collector) -> None:
+  """Validates an overlay display object against the allowlisted fields."""
+  if not isinstance(val, dict):
+    col.err(path, "invalid_type", "'display' must be an object")
+    return
+  _check_exact_keys(val, _OVERLAY_DISPLAY_KEYS, path, col)
+  for field, max_chars in (
+      ("title_override", 160),
+      ("summary", 1000),
+      ("group_key", 64),
+  ):
+    fv = val.get(field)
+    if fv is None:
+      continue
+    if not isinstance(fv, str):
+      col.err(f"{path}.{field}", "invalid_type", f"'{field}' must be a string")
+    elif len(fv) > max_chars:
+      col.err(
+          f"{path}.{field}",
+          "limit_out_of_range",
+          f"'{field}' length {len(fv)} exceeds {max_chars} chars",
+      )
+  bullets = val.get("bullets")
+  if bullets is not None:
+    if not isinstance(bullets, list):
+      col.err(
+          f"{path}.bullets",
+          "invalid_type",
+          "'bullets' must be an array of strings",
+      )
+    else:
+      if len(bullets) > 8:
+        col.err(
+            f"{path}.bullets",
+            "limit_out_of_range",
+            f"'bullets' has {len(bullets)} items; max is 8",
+        )
+      for i, item in enumerate(bullets):
+        if not isinstance(item, str):
+          col.err(
+              f"{path}.bullets[{i}]", "invalid_type", "bullet must be a string"
+          )
+        elif len(item) > 240:
+          col.err(
+              f"{path}.bullets[{i}]",
+              "limit_out_of_range",
+              f"bullet length {len(item)} exceeds 240 chars",
+          )
+  sr = val.get("sort_rank")
+  if sr is not None and (not isinstance(sr, int) or _is_bool(sr)):
+    col.err(
+        f"{path}.sort_rank",
+        "invalid_type",
+        "'sort_rank' must be a finite integer",
+    )
+  vis = val.get("visual")
+  if vis is not None:
+    vp = f"{path}.visual"
+    if not isinstance(vis, dict):
+      col.err(vp, "invalid_type", "'visual' must be an object")
+    else:
+      _check_exact_keys(vis, _OVERLAY_VISUAL_KEYS, vp, col)
+      for k in _OVERLAY_VISUAL_KEYS:
+        vv = vis.get(k)
+        if vv is None:
+          continue
+        if not isinstance(vv, str):
+          col.err(f"{vp}.{k}", "invalid_type", f"visual.{k} must be a string")
+        elif len(vv) > 64:
+          col.err(
+              f"{vp}.{k}",
+              "limit_out_of_range",
+              f"visual.{k} length {len(vv)} exceeds 64 chars",
+          )
+
+
+def _validate_presents_object(
+    val: Any, path: str, sources: dict[str, Any], col: _Collector
+) -> None:
+  """Validates a ViewSpec presents overlay binding and its inline items."""
+  found = _find_forbidden_overlay_key(val, path)
+  if found is not None:
+    kp, key = found
+    col.err(
+        kp,
+        "forbidden_overlay_state",
+        f"presents overlay must not carry competing lifecycle key '{key}'",
+    )
+  if not isinstance(val, dict):
+    col.err(path, "invalid_type", "'presents' must be an object")
+    return
+  _check_exact_keys(
+      val,
+      frozenset({"source", "view_id", "overlay_source", "items"}),
+      path,
+      col,
+      required=frozenset({"source", "view_id"}),
+  )
+  src = _require_str(val, "source", path, col).strip()
+  if src and src not in sources:
+    col.err(
+        f"{path}.source", "unknown_source", f"unknown presents source '{src}'"
+    )
+  view_id = _require_str(val, "view_id", path, col).strip()
+  if view_id and not _is_ident(view_id):
+    col.err(
+        f"{path}.view_id",
+        "invalid_identifier",
+        "presents.view_id must match [A-Za-z0-9_-]{1,64}",
+    )
+  ov_src = val.get("overlay_source")
+  items = val.get("items")
+  if ov_src is None and items is None:
+    col.err(
+        path,
+        "missing_field",
+        "presents must declare 'overlay_source' and/or 'items'",
+    )
+  if ov_src is not None:
+    op = f"{path}.overlay_source"
+    if not isinstance(ov_src, str) or not ov_src.strip():
+      col.err(op, "empty_field", "'overlay_source' must be a non-empty string")
+    else:
+      os_name = ov_src.strip()
+      if os_name not in sources:
+        col.err(op, "unknown_source", f"unknown overlay_source '{os_name}'")
+      elif os_name == src:
+        col.err(
+            op,
+            "invalid_overlay_source",
+            "presents.overlay_source must differ from presents.source",
+        )
+      else:
+        sdef = sources.get(os_name)
+        read = sdef.get("read") if isinstance(sdef, dict) else None
+        nodes = read.get("Nodes") if isinstance(read, dict) else None
+        tags = nodes.get("tags") if isinstance(nodes, dict) else None
+        if not isinstance(tags, list):
+          col.err(
+              op,
+              "invalid_overlay_source",
+              f"overlay_source '{os_name}' must be a bounded read.Nodes source",
+          )
+        else:
+          tstrs = [t.strip() for t in tags if isinstance(t, str)]
+          for t in tstrs:
+            if _is_forbidden_overlay_tag(t):
+              col.err(
+                  op,
+                  "forbidden_overlay_tag",
+                  f"overlay_source '{os_name}' carries forbidden overlay tag"
+                  f" '{t}'",
+              )
+          want_class = f"view:class:{view_id}" if view_id else None
+          if (
+              "view_overlay" not in tstrs
+              or "status:active" not in tstrs
+              or (want_class is not None and want_class not in tstrs)
+          ):
+            col.err(
+                op,
+                "invalid_overlay_source",
+                f"overlay_source '{os_name}' must query tags ['view_overlay',"
+                " 'view:class:<view_id>', 'status:active']",
+            )
+  if items is not None:
+    ip = f"{path}.items"
+    if not isinstance(items, list):
+      col.err(ip, "invalid_type", "'presents.items' must be an array")
+    else:
+      seen_refs: set[str] = set()
+      for i, item in enumerate(items):
+        ep = f"{ip}[{i}]"
+        if not isinstance(item, dict):
+          col.err(ep, "invalid_type", "presents item must be an object")
+          continue
+        itags = item.get("tags")
+        if isinstance(itags, list):
+          for t in itags:
+            if isinstance(t, str) and _is_forbidden_overlay_tag(t):
+              col.err(
+                  f"{ep}.tags",
+                  "forbidden_overlay_tag",
+                  f"presents item carries forbidden overlay tag '{t}'",
+              )
+        _check_exact_keys(
+            item,
+            frozenset({"ref", "source_rev", "display"}),
+            ep,
+            col,
+            required=frozenset({"ref", "source_rev", "display"}),
+        )
+        rt = _require_str(item, "ref", ep, col).strip()
+        if rt:
+          if (
+              len(rt.encode("utf-8")) > 256
+              or rt in PROTO_SEGMENTS
+              or _has_control_char(rt)
+              or _is_forbidden_canonical_target_ref(rt)
+          ):
+            col.err(
+                f"{ep}.ref",
+                "invalid_overlay_ref",
+                f"presents item ref '{rt}' must target a canonical node (never"
+                " view_overlay:* or state:*:swarm.brief.*)",
+            )
+          elif rt in seen_refs:
+            col.err(
+                f"{ep}.ref",
+                "duplicate_overlay_ref",
+                f"duplicate presents item ref '{rt}'",
+            )
+          else:
+            seen_refs.add(rt)
+        if "source_rev" in item:
+          sr = item["source_rev"]
+          if not isinstance(sr, int) or _is_bool(sr) or sr < 1:
+            col.err(
+                f"{ep}.source_rev",
+                "invalid_source_rev",
+                "presents item source_rev must be an integer >= 1",
+            )
+        if "display" in item:
+          _validate_overlay_display(item["display"], f"{ep}.display", col)
+
+
+def _validate_action_binding(
+    val: Any,
+    path: str,
+    door: Any,
+    acap: Any,
+    tainted: bool,
+    params: Any,
+    col: _Collector,
+) -> None:
+  """Validates an entity-bound ViewActionSpec protocol-verb binding."""
+  if not isinstance(val, dict):
+    col.err(path, "invalid_type", "action 'binding' must be an object")
+    return
+  _check_exact_keys(
+      val,
+      frozenset({"target_ref", "verb", "params", "expected_rev"}),
+      path,
+      col,
+      required=frozenset({"target_ref", "verb", "expected_rev"}),
+  )
+  if tainted:
+    col.err(
+        path,
+        "E_TAINT_BLOCKED",
+        "mutating protocol verb bindings are forbidden on tainted / Ring 3b"
+        " views",
+    )
+  if door == "read":
+    col.err(
+        path,
+        "door_mismatch",
+        "protocol verb bindings are mutating and require door 'two_way' or"
+        " 'one_way'",
+    )
+  verb = _require_str(val, "verb", path, col).strip()
+  if verb:
+    if verb not in DECLARED_PROTOCOL_VERBS:
+      col.err(
+          f"{path}.verb",
+          "unknown_protocol_verb",
+          f"unknown protocol verb '{verb}'",
+      )
+    elif isinstance(acap, str) and acap.strip():
+      want = f"plugin.action:{verb}"
+      if acap.strip() != want:
+        col.err(
+            f"{path}.verb",
+            "capability_mismatch",
+            f"binding verb '{verb}' requires capability '{want}', got '{acap}'",
+        )
+  tr = _require_str(val, "target_ref", path, col).strip()
+  if tr:
+    tp = f"{path}.target_ref"
+    if tr.startswith("$"):
+      if tr.startswith("$overlay"):
+        col.err(
+            tp,
+            "invalid_target_ref",
+            "binding.target_ref must resolve to a canonical node, never"
+            " $overlay",
+        )
+      else:
+        _check_binding_path(tr, tp, col, params=params)
+    elif (
+        len(tr.encode("utf-8")) > 256
+        or tr in PROTO_SEGMENTS
+        or _has_control_char(tr)
+        or _is_forbidden_canonical_target_ref(tr)
+    ):
+      col.err(
+          tp,
+          "invalid_target_ref",
+          f"binding.target_ref '{tr}' must target a canonical node (never"
+          " view_overlay:* or state:*:swarm.brief.*)",
+      )
+  if "expected_rev" in val:
+    er = val["expected_rev"]
+    ep = f"{path}.expected_rev"
+    if isinstance(er, str):
+      st = er.strip()
+      if st.startswith("$overlay") or not st.startswith(
+          ("$row.", "$selected.", "$params.", "$arg.")
+      ):
+        col.err(
+            ep,
+            "invalid_expected_rev",
+            "binding.expected_rev must be a positive integer or canonical"
+            " $row/$selected/$params/$arg path (never $overlay.source_rev)",
+        )
+      else:
+        _check_binding_path(st, ep, col, params=params)
+    elif not isinstance(er, int) or _is_bool(er) or er < 1:
+      col.err(
+          ep,
+          "invalid_expected_rev",
+          "binding.expected_rev must be an integer >= 1 or canonical binding"
+          " path",
+      )
+  pv = val.get("params")
+  if pv is not None:
+    if not isinstance(pv, dict):
+      col.err(
+          f"{path}.params", "invalid_type", "binding.params must be an object"
+      )
+    elif (
+        verb == "cos.control"
+        and isinstance(pv.get("action"), str)
+        and pv["action"].strip() in ("approve_draft", "cancel_run")
+        and door != "one_way"
+    ):
+      col.err(
+          path,
+          "door_mismatch",
+          "cos.control approve_draft/cancel_run requires door 'one_way'",
+      )
 
 
 def _validate_view_spec(
@@ -1304,6 +1767,7 @@ def _validate_view_spec(
           "tainted",
           "surfaceTainted",
           "surface_tainted",
+          "presents",
           "atoms",
       }),
       path,
@@ -1508,6 +1972,15 @@ def _validate_view_spec(
           _check_binding_path(
               clause.get("path"), f"{wp}.path", col, params=params
           )
+          if isinstance(clause.get("path"), str) and clause[
+              "path"
+          ].strip().startswith("$overlay"):
+            col.err(
+                f"{wp}.path",
+                "invalid_binding_path",
+                "source where filters must target canonical fields, never"
+                " $overlay",
+            )
           if clause.get("op") not in FILTER_OPS:
             col.err(
                 f"{wp}.op",
@@ -1532,12 +2005,28 @@ def _validate_view_spec(
           _check_binding_path(
               srt.get("path"), f"{sp}.sort.path", col, params=params
           )
+          srt_path = srt.get("path")
+          if isinstance(srt_path, str) and srt_path.strip().startswith(
+              "$overlay"
+          ):
+            col.err(
+                f"{sp}.sort.path",
+                "invalid_binding_path",
+                "source sort must target canonical fields, never $overlay",
+            )
           if srt.get("dir") not in SORT_DIRS:
             col.err(
                 f"{sp}.sort.dir",
                 "invalid_sort_dir",
                 "sort.dir must be 'asc' or 'desc'",
             )
+
+  # Optional Case 1 `presents` binding (specs/canonical-view-state.md §2.3).
+  has_presents = spec.get("presents") is not None
+  if has_presents:
+    _validate_presents_object(
+        spec["presents"], f"{path}.presents", sources, col
+    )
 
   # Actions
   actions = spec.get("actions", {})
@@ -1561,12 +2050,13 @@ def _validate_view_spec(
               "capability",
               "target",
               "args",
+              "binding",
               "undo",
               "confirm",
           }),
           ap,
           col,
-          required=frozenset({"label", "door", "capability", "target"}),
+          required=frozenset({"label", "door", "capability"}),
       )
       _require_str(adef, "label", ap, col)
       door = adef.get("door")
@@ -1609,21 +2099,47 @@ def _validate_view_spec(
             f"action '{aname}' capability '{acap}' is blocked on tainted / Ring"
             " 3b views",
         )
-      target = _require_str(adef, "target", ap, col)
-      if target.startswith("rpc:"):
-        parts = target[4:].split(":")
-        if (
-            len(parts) != 3
-            or not _is_plugin_ident(parts[0])
-            or not _is_plugin_ident(parts[1])
-            or not parts[2].strip()
-        ):
+      if adef.get("binding") is not None:
+        if "target" in adef or "args" in adef:
+          col.err(
+              f"{ap}.binding",
+              "conflicting_action_target",
+              "action 'binding' is mutually exclusive with legacy 'target' and"
+              " 'args'",
+          )
+        _validate_action_binding(
+            adef["binding"], f"{ap}.binding", door, acap, tainted, params, col
+        )
+      else:
+        if has_presents and door in ("two_way", "one_way"):
+          col.err(
+              f"{ap}.binding",
+              "missing_binding",
+              f"mutating action '{aname}' in a presents-backed ViewSpec must"
+              " declare 'binding'",
+          )
+        if "target" not in adef:
           col.err(
               f"{ap}.target",
-              "invalid_rpc_target",
-              f"rpc target '{target}' must match"
-              " 'rpc:<plugin>:<kind>:<action>'",
+              "missing_field",
+              "missing required field 'target' (or 'binding')",
           )
+        else:
+          target = _require_str(adef, "target", ap, col)
+          if target.startswith("rpc:"):
+            parts = target[4:].split(":")
+            if (
+                len(parts) != 3
+                or not _is_plugin_ident(parts[0])
+                or not _is_plugin_ident(parts[1])
+                or not parts[2].strip()
+            ):
+              col.err(
+                  f"{ap}.target",
+                  "invalid_rpc_target",
+                  f"rpc target '{target}' must match"
+                  " 'rpc:<plugin>:<kind>:<action>'",
+              )
       if door == "one_way":
         one_way_actions.add(aname)
         cfm = adef.get("confirm")
@@ -1654,6 +2170,20 @@ def _validate_view_spec(
           )
           for ck in ("title", "summary", "blast_radius", "confirm_label"):
             _require_str(cfm, ck, f"{ap}.confirm", col)
+          for ck in (
+              "title",
+              "summary",
+              "blast_radius",
+              "confirm_label",
+              "cancel_label",
+          ):
+            if isinstance(cfm.get(ck), str) and "$overlay" in cfm[ck]:
+              col.err(
+                  f"{ap}.confirm.{ck}",
+                  "forbidden_overlay_confirm",
+                  "one_way confirm text must use literal canonical fields,"
+                  " never $overlay",
+              )
 
   # Atoms + dashboard UX checks
   atoms = spec.get("atoms")
@@ -2459,6 +2989,21 @@ def _validate_view_spec(
             "confirm_label",
         ):
           _require_str(atom, ck, ap, col)
+        for ck in (
+            "trigger_label",
+            "title",
+            "summary",
+            "blast_radius",
+            "confirm_label",
+            "cancel_label",
+        ):
+          if isinstance(atom.get(ck), str) and "$overlay" in atom[ck]:
+            col.err(
+                f"{ap}.{ck}",
+                "forbidden_overlay_confirm",
+                "confirm_gate text must use literal canonical fields, never"
+                " $overlay",
+            )
         caid = atom.get("action_id")
         if caid not in actions:
           col.err(

@@ -3,27 +3,34 @@
 //! [`ViewsPolicy`] anti-self-escalation & commit validation (`specs/views.md` §§3.1, 5.3, 7.1).
 
 use crate::model::{
-    parse_widget_state_node_id, DeletionJournalPhase, ViewAnnotationBody, ViewClassBody,
-    ViewClassLifecycle, ViewDeletionJournalBody, ViewInstanceBody, ViewRecordBody,
-    ViewRevisionBody, ViewRollupBody, ViewSavedFilterBody, WidgetStateBody, EDGE_KIND_ANNOTATES,
-    EDGE_KIND_DERIVED_FROM, EDGE_KIND_FOLLOWS_SELECTION, EDGE_KIND_INSTANCE_OF,
-    EDGE_KIND_OWNED_BY_CLASS, EDGE_KIND_OWNS_TRIGGER, EDGE_KIND_PLACED_IN, EDGE_KIND_REVISION_OF,
-    MAX_WIDGET_STATE_BYTES, NODE_ID_PREFIX_WIDGET_STATE, NODE_KIND_CRON_TRIGGER,
+    parse_widget_state_node_id, view_overlay_node_id, DeletionJournalPhase, ViewAnnotationBody,
+    ViewClassBody, ViewClassLifecycle, ViewDeletionJournalBody, ViewInstanceBody, ViewOverlayBody,
+    ViewRecordBody, ViewRecordLifecycle, ViewRevisionBody, ViewRollupBody, ViewSavedFilterBody,
+    WidgetStateBody, EDGE_KIND_ANNOTATES, EDGE_KIND_DERIVED_FROM, EDGE_KIND_FOLLOWS_SELECTION,
+    EDGE_KIND_INSTANCE_OF, EDGE_KIND_OWNED_BY_CLASS, EDGE_KIND_OWNS_TRIGGER, EDGE_KIND_PLACED_IN,
+    EDGE_KIND_PRESENTS, EDGE_KIND_REVISION_OF, MAX_VIEW_OVERLAY_BYTES, MAX_WIDGET_STATE_BYTES,
+    NODE_ID_PREFIX_VIEW_OVERLAY, NODE_ID_PREFIX_WIDGET_STATE, NODE_KIND_CRON_TRIGGER,
     NODE_KIND_VIEW_ANNOTATION, NODE_KIND_VIEW_CLASS, NODE_KIND_VIEW_DELETION_JOURNAL,
-    NODE_KIND_VIEW_INSTANCE, NODE_KIND_VIEW_RECORD, NODE_KIND_VIEW_REVISION,
-    NODE_KIND_VIEW_ROLLUP, NODE_KIND_VIEW_SAVED_FILTER, NODE_KIND_WIDGET_STATE, TAG_PREFIX_VIEW,
-    TAG_PREFIX_VIEW_CLASS, TAG_PREFIX_VIEW_COLLECTION, TAG_PREFIX_VIEW_INSTANCE,
-    TAG_PREFIX_VIEW_ORPHANED, TAG_PREFIX_VIEW_SLUG, TAG_PREFIX_VIEW_SURFACE,
-    TAG_PREFIX_VIEW_TARGET, TAG_PREFIX_VIEW_WORKBENCH, WIDGET_STATE_SCHEMA_VERSION,
+    NODE_KIND_VIEW_INSTANCE, NODE_KIND_VIEW_OVERLAY, NODE_KIND_VIEW_RECORD,
+    NODE_KIND_VIEW_REVISION, NODE_KIND_VIEW_ROLLUP, NODE_KIND_VIEW_SAVED_FILTER,
+    NODE_KIND_WIDGET_STATE, TAG_PREFIX_VIEW, TAG_PREFIX_VIEW_CLASS, TAG_PREFIX_VIEW_COLLECTION,
+    TAG_PREFIX_VIEW_INSTANCE, TAG_PREFIX_VIEW_ORPHANED, TAG_PREFIX_VIEW_SLUG,
+    TAG_PREFIX_VIEW_SURFACE, TAG_PREFIX_VIEW_TARGET, TAG_PREFIX_VIEW_WORKBENCH,
+    WIDGET_STATE_SCHEMA_VERSION,
 };
-use crate::validate::{is_mutating_capability, PROTECTED_DOMAIN_KINDS};
+use crate::validate::{
+    canonical_json_bytes, find_forbidden_overlay_key, is_forbidden_canonical_target_ref,
+    is_forbidden_overlay_tag, is_mutating_capability, is_proto_segment, is_valid_ident,
+    validate_overlay_display_bounds, PROTECTED_DOMAIN_KINDS,
+};
 use impromptu_core::state::{
     apply_json_merge_patch, has_create_if_absent_node_pre, is_human_principal, is_store_principal,
     normalize_tag, register_known_node_kinds, register_typed_node_into,
     validate_non_empty_edge_kind, Caller, CommitError, CommitOp, CommitProvenance, CommitResult,
     CommitValidateContext, CommitValidator, EdgeKind, EdgeSchema, FieldType, GraphSchemaProvider,
-    GraphSchemaRegistry, GraphSchemaSink, Node, NodeKind, NodeSchema, PipelineFut, Precondition,
-    ProtectedWritesRules, StoreBackend, StoreBackendExt, TypedNode, PERMISSION_DENIED_PREFIX,
+    GraphSchemaRegistry, GraphSchemaSink, Handle, Node, NodeKind, NodeSchema, PipelineFut,
+    Precondition, ProtectedWritesRules, StoreBackend, StoreBackendExt, TypedNode,
+    PERMISSION_DENIED_PREFIX,
 };
 use impromptu_core::{state_get_typed, StateFn};
 use serde_json::{json, Value};
@@ -40,6 +47,7 @@ pub const VIEWS_NODE_KINDS: &[&str] = &[
     NODE_KIND_VIEW_INSTANCE,
     NODE_KIND_VIEW_RECORD,
     NODE_KIND_VIEW_ANNOTATION,
+    NODE_KIND_VIEW_OVERLAY,
     NODE_KIND_VIEW_SAVED_FILTER,
     NODE_KIND_VIEW_ROLLUP,
     NODE_KIND_VIEW_DELETION_JOURNAL,
@@ -50,6 +58,7 @@ pub const VIEWS_NODE_KINDS: &[&str] = &[
 pub const VIEWS_OWNED_DATA_NODE_KINDS: &[&str] = &[
     NODE_KIND_VIEW_RECORD,
     NODE_KIND_VIEW_ANNOTATION,
+    NODE_KIND_VIEW_OVERLAY,
     NODE_KIND_VIEW_SAVED_FILTER,
     NODE_KIND_VIEW_ROLLUP,
 ];
@@ -63,6 +72,7 @@ pub const VIEWS_EDGE_KINDS: &[&str] = &[
     EDGE_KIND_FOLLOWS_SELECTION,
     EDGE_KIND_OWNS_TRIGGER,
     EDGE_KIND_ANNOTATES,
+    EDGE_KIND_PRESENTS,
     EDGE_KIND_DERIVED_FROM,
 ];
 
@@ -318,6 +328,44 @@ pub fn view_annotation_node_schema() -> NodeSchema {
         .with_json_schema(json!({
             "type": "object",
             "properties": {
+                "lifecycle": { "type": "string", "enum": ["active", "trashed"] },
+            },
+            "additionalProperties": true,
+        }))
+}
+
+/// Declarative O(1) [`NodeSchema`] for read-only Case 1 `view_overlay` nodes
+/// (`specs/canonical-view-state.md` §2.1).
+pub fn view_overlay_node_schema() -> NodeSchema {
+    NodeSchema::new(node_kind(NODE_KIND_VIEW_OVERLAY))
+        .with_required_fields([
+            "id",
+            "ref",
+            "source_rev",
+            "view_id",
+            "display",
+            "lifecycle",
+            "created_at_ms",
+            "updated_at_ms",
+        ])
+        .with_field_type("id", FieldType::NonEmptyString)
+        .with_field_type("ref", FieldType::NonEmptyString)
+        .with_field_type("source_rev", FieldType::Integer)
+        .with_field_type("view_id", FieldType::NonEmptyString)
+        .with_field_type("instance_id", FieldType::NonEmptyString)
+        .with_field_type("display", FieldType::Object)
+        .with_field_type("generated_by", FieldType::NonEmptyString)
+        .with_field_type("lifecycle", FieldType::NonEmptyString)
+        .with_field_type("trash_expires_ms", FieldType::Integer)
+        .with_field_type("created_at_ms", FieldType::Integer)
+        .with_field_type("updated_at_ms", FieldType::Integer)
+        .with_deny_unknown_fields(true)
+        .with_allowed_status_tags(VIEW_OWNED_STATUS_TAGS.iter().copied())
+        .with_require_status_tag(true)
+        .with_json_schema(json!({
+            "type": "object",
+            "properties": {
+                "source_rev": { "type": "integer", "minimum": 1 },
                 "lifecycle": { "type": "string", "enum": ["active", "trashed"] },
             },
             "additionalProperties": true,
@@ -682,6 +730,28 @@ impl TypedNode for ViewAnnotationBody {
     }
 }
 
+impl TypedNode for ViewOverlayBody {
+    const KIND: &'static str = NODE_KIND_VIEW_OVERLAY;
+
+    fn schema() -> NodeSchema {
+        view_overlay_node_schema()
+    }
+
+    fn extra_tags(&self) -> Vec<String> {
+        let mut tags = vec![
+            self.lifecycle.status_tag(),
+            format!("{TAG_PREFIX_VIEW_CLASS}{}", self.view_id),
+        ];
+        if let Some(ref iid) = self.instance_id {
+            tags.push(format!("{TAG_PREFIX_VIEW_INSTANCE}{iid}"));
+        }
+        if let Ok(t) = normalize_tag(&format!("{TAG_PREFIX_VIEW_TARGET}{}", self.target_ref)) {
+            tags.push(t);
+        }
+        tags
+    }
+}
+
 impl TypedNode for ViewSavedFilterBody {
     const KIND: &'static str = NODE_KIND_VIEW_SAVED_FILTER;
 
@@ -757,6 +827,7 @@ pub fn views_edge_schemas() -> Vec<EdgeSchema> {
             [
                 node_kind(NODE_KIND_VIEW_RECORD),
                 node_kind(NODE_KIND_VIEW_ANNOTATION),
+                node_kind(NODE_KIND_VIEW_OVERLAY),
                 node_kind(NODE_KIND_VIEW_SAVED_FILTER),
                 node_kind(NODE_KIND_VIEW_ROLLUP),
             ],
@@ -785,6 +856,11 @@ pub fn views_edge_schemas() -> Vec<EdgeSchema> {
             [node_kind(NODE_KIND_VIEW_ANNOTATION)],
             std::iter::empty(),
         ),
+        EdgeSchema::new(
+            edge_kind(EDGE_KIND_PRESENTS),
+            [node_kind(NODE_KIND_VIEW_OVERLAY)],
+            std::iter::empty(),
+        ),
         // Co-register identical canonical `derived_from` schema (conflict-free with
         // `packages/tasks`, `packages/swarm`, and `packages/diff`).
         EdgeSchema::any(edge_kind(EDGE_KIND_DERIVED_FROM)),
@@ -810,6 +886,7 @@ fn register_views_graph_schemas_into(sink: &mut dyn GraphSchemaSink) -> Result<(
     register_typed_node_into::<ViewInstanceBody>(sink)?;
     register_typed_node_into::<ViewRecordBody>(sink)?;
     register_typed_node_into::<ViewAnnotationBody>(sink)?;
+    register_typed_node_into::<ViewOverlayBody>(sink)?;
     register_typed_node_into::<ViewSavedFilterBody>(sink)?;
     register_typed_node_into::<ViewRollupBody>(sink)?;
     register_typed_node_into::<ViewDeletionJournalBody>(sink)?;
@@ -890,7 +967,12 @@ pub fn is_view_owned_data_node(node: &Node, class_id: &str) -> bool {
     if has_protected_kind {
         return false;
     }
-    node.body.get("class_id").and_then(Value::as_str) == Some(class_id)
+    let owner_field = if node.tags.iter().any(|t| t == NODE_KIND_VIEW_OVERLAY) {
+        "view_id"
+    } else {
+        "class_id"
+    };
+    node.body.get(owner_field).and_then(Value::as_str) == Some(class_id)
 }
 
 #[derive(Clone)]
@@ -941,15 +1023,29 @@ impl ViewsPolicy {
     where
         F: FnMut(&str) -> Result<Option<Node>, String>,
     {
+        self.validate_ops_with_preconditions(caller, None, ops, load_node)
+    }
+
+    pub fn validate_ops_with_preconditions<F>(
+        &self,
+        caller: &str,
+        preconditions: Option<&[Precondition]>,
+        ops: &[CommitOp],
+        load_node: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(&str) -> Result<Option<Node>, String>,
+    {
         let caller = caller.trim();
         let privileged = is_human_principal(caller) || is_store_principal(caller);
-        self.validate_ops_inner(privileged, true, ops, load_node)
+        self.validate_ops_inner(privileged, true, preconditions, ops, load_node)
     }
 
     fn validate_ops_inner<F>(
         &self,
         privileged: bool,
         strict_mode: bool,
+        preconditions: Option<&[Precondition]>,
         ops: &[CommitOp],
         mut load_node: F,
     ) -> Result<(), String>
@@ -961,6 +1057,7 @@ impl ViewsPolicy {
         }
         let reg = cached_views_schema_registry();
         let mut projected: BTreeMap<String, ProjectedNode> = BTreeMap::new();
+        let mut presents_edges: Vec<(String, String)> = Vec::new();
         let mut anon_seq = 0usize;
 
         for op in ops {
@@ -1013,6 +1110,20 @@ impl ViewsPolicy {
                             "views_policy: widget_state '{id}' patch contains forbidden prototype key"
                         ));
                     }
+                    let is_ov = key.starts_with(NODE_ID_PREFIX_VIEW_OVERLAY)
+                        || entry.tags.iter().any(|t| t == NODE_KIND_VIEW_OVERLAY);
+                    if is_ov {
+                        if has_proto_key_in_value(patch) {
+                            return Err(format!(
+                                "views_policy: view_overlay '{id}' patch contains forbidden prototype key"
+                            ));
+                        }
+                        if let Some((kp, bad_key)) = find_forbidden_overlay_key(patch, "$") {
+                            return Err(format!(
+                                "views_policy: view_overlay '{id}' patch contains forbidden competing-state key '{bad_key}' at {kp}"
+                            ));
+                        }
+                    }
                     let mut next = if entry.deleted {
                         entry.tags.clear();
                         json!({})
@@ -1063,13 +1174,27 @@ impl ViewsPolicy {
                     entry.tags.clear();
                     entry.body = json!({});
                 }
-                CommitOp::PutEdge { kind, .. } => {
+                CommitOp::PutEdge { src, dst, kind, .. } => {
                     if strict_mode {
                         validate_views_edge_kind(kind.as_deref())?;
                     } else if let Some(raw) = kind.as_deref() {
                         if VIEWS_EDGE_KINDS.contains(&raw.trim()) {
                             validate_views_edge_kind(Some(raw))?;
                         }
+                    }
+                    if kind.as_deref().map(str::trim) == Some(EDGE_KIND_PRESENTS) {
+                        let Handle::Node(dst_id) = dst else {
+                            return Err(format!(
+                                "views_policy: presents edge from '{src}' must target a canonical node handle"
+                            ));
+                        };
+                        let clean_dst = dst_id.trim();
+                        if clean_dst.is_empty() || is_forbidden_canonical_target_ref(clean_dst) {
+                            return Err(format!(
+                                "views_policy: presents edge from '{src}' cannot target '{clean_dst}' (no overlay chains or brief silos)"
+                            ));
+                        }
+                        presents_edges.push((src.trim().to_string(), clean_dst.to_string()));
                     }
                 }
                 _ => {}
@@ -1080,13 +1205,29 @@ impl ViewsPolicy {
             if node.deleted {
                 continue;
             }
-            let is_views_node = node.tags.iter().any(|t| VIEWS_NODE_KINDS.contains(&t.as_str()))
+            let is_overlay_id = id.starts_with(NODE_ID_PREFIX_VIEW_OVERLAY);
+            let is_overlay_node = is_overlay_id
+                || node.tags.iter().any(|t| t == NODE_KIND_VIEW_OVERLAY)
+                || node
+                    .prior
+                    .as_ref()
+                    .is_some_and(|p| p.tags.iter().any(|t| t == NODE_KIND_VIEW_OVERLAY));
+            let is_views_node = is_overlay_id
+                || node.tags.iter().any(|t| VIEWS_NODE_KINDS.contains(&t.as_str()))
                 || node
                     .prior
                     .as_ref()
                     .is_some_and(|p| p.tags.iter().any(|t| VIEWS_NODE_KINDS.contains(&t.as_str())));
             if !is_views_node {
                 continue;
+            }
+            if is_overlay_node {
+                if !node.tags.iter().any(|t| t == NODE_KIND_VIEW_OVERLAY) {
+                    return Err(format!(
+                        "views_policy: node '{id}' with view_overlay identity must carry tag '{NODE_KIND_VIEW_OVERLAY}'"
+                    ));
+                }
+                check_view_overlay_forbidden(id, &node.tags, &node.body)?;
             }
             for bad in FORBIDDEN_CHAT_TAGS {
                 if node.tags.iter().any(|t| t == bad) {
@@ -1113,6 +1254,15 @@ impl ViewsPolicy {
                 let ann: ViewAnnotationBody = serde_json::from_value(node.body.clone())
                     .map_err(|e| format!("views_policy: view_annotation '{id}': {e}"))?;
                 require_status_match(id, &node.tags, &ann.lifecycle.status_tag())?;
+            } else if node.tags.iter().any(|t| t == NODE_KIND_VIEW_OVERLAY) {
+                check_view_overlay_node(
+                    id,
+                    node,
+                    preconditions,
+                    &presents_edges,
+                    &projected,
+                    &mut load_node,
+                )?;
             } else if node.tags.iter().any(|t| t == NODE_KIND_VIEW_SAVED_FILTER) {
                 let sf: ViewSavedFilterBody = serde_json::from_value(node.body.clone())
                     .map_err(|e| format!("views_policy: view_saved_filter '{id}': {e}"))?;
@@ -1138,6 +1288,64 @@ impl ViewsPolicy {
                 }
             } else if node.tags.iter().any(|t| t == NODE_KIND_WIDGET_STATE) {
                 validate_widget_state_node(id, &node.body, MAX_WIDGET_STATE_BYTES)?;
+            }
+        }
+        if !presents_edges.is_empty() {
+            let rbac_node = load_node(POLICY_RBAC_NODE_ID)?.filter(|n| !n.deleted);
+            for (src, dst) in &presents_edges {
+                let loaded_src;
+                let src_state = match projected.get(src) {
+                    Some(p) if !p.deleted => Some((p.tags.as_slice(), &p.body)),
+                    Some(_) => None,
+                    None => {
+                        loaded_src = load_node(src)?.filter(|n| !n.deleted);
+                        loaded_src.as_ref().map(|n| (n.tags.as_slice(), &n.body))
+                    }
+                };
+                let Some((src_tags, src_body)) = src_state else {
+                    return Err(format!(
+                        "views_policy: presents edge source '{src}' must be a live view_overlay node"
+                    ));
+                };
+                if !src_tags.iter().any(|t| t == NODE_KIND_VIEW_OVERLAY) {
+                    return Err(format!(
+                        "views_policy: presents edge source '{src}' must be a view_overlay node"
+                    ));
+                }
+                if src_body.get("ref").and_then(Value::as_str).map(str::trim) != Some(dst.as_str()) {
+                    return Err(format!(
+                        "views_policy: presents edge from '{src}' to '{dst}' must match overlay body.ref"
+                    ));
+                }
+                let target_is_overlay = projected
+                    .get(dst)
+                    .is_some_and(|p| p.tags.iter().any(|t| t == NODE_KIND_VIEW_OVERLAY));
+                let target = load_node(dst)?.filter(|n| !n.deleted);
+                if target_is_overlay
+                    || target
+                        .as_ref()
+                        .is_some_and(|t| t.tags.iter().any(|tag| tag == NODE_KIND_VIEW_OVERLAY))
+                {
+                    return Err(format!(
+                        "views_policy: presents edge from '{src}' cannot chain to view_overlay '{dst}'"
+                    ));
+                }
+                let target_tags = projected
+                    .get(dst)
+                    .map(|p| p.tags.as_slice())
+                    .or_else(|| target.as_ref().map(|t| t.tags.as_slice()))
+                    .unwrap_or(&[]);
+                let target_body = projected
+                    .get(dst)
+                    .map(|p| &p.body)
+                    .or_else(|| target.as_ref().map(|t| &t.body));
+                if is_restricted_overlay_target(dst, target_tags, target_body, rbac_node.as_ref())
+                    && !has_strict_overlay_read_acl(src, rbac_node.as_ref())
+                {
+                    return Err(format!(
+                        "views_policy: permission denied: cannot persist shared view_overlay '{src}' targeting restricted sender_and_assignee_only node '{dst}'"
+                    ));
+                }
             }
         }
         Ok(())
@@ -1167,18 +1375,52 @@ impl ViewsPolicy {
         }
         let mut needed_ids = BTreeSet::new();
         let mut has_relevant_op = false;
+        let mut touches_overlay = false;
         for op in ops {
             match op {
-                CommitOp::PutNode { id, .. } => {
+                CommitOp::PutNode { id, tags, body, .. } => {
                     has_relevant_op = true;
-                    if let Some(nid) = id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let clean_id = id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                    if let Some(nid) = clean_id {
                         if !has_create_if_absent_node_pre(preconditions, nid) {
                             needed_ids.insert(nid.to_string());
                         }
                     }
+                    let is_ov = clean_id.is_some_and(|n| n.starts_with(NODE_ID_PREFIX_VIEW_OVERLAY))
+                        || tags
+                            .iter()
+                            .any(|t| t.trim().eq_ignore_ascii_case(NODE_KIND_VIEW_OVERLAY));
+                    if is_ov {
+                        touches_overlay = true;
+                        if let Some(r) = body
+                            .get("ref")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            needed_ids.insert(r.to_string());
+                        }
+                    }
                 }
-                CommitOp::PatchNode { id, .. }
-                | CommitOp::AddTags { id, .. }
+                CommitOp::PatchNode { id, patch, .. } => {
+                    has_relevant_op = true;
+                    let nid = id.trim();
+                    if !nid.is_empty() && !has_create_if_absent_node_pre(preconditions, nid) {
+                        needed_ids.insert(nid.to_string());
+                    }
+                    if nid.starts_with(NODE_ID_PREFIX_VIEW_OVERLAY) {
+                        touches_overlay = true;
+                        if let Some(r) = patch
+                            .get("ref")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            needed_ids.insert(r.to_string());
+                        }
+                    }
+                }
+                CommitOp::AddTags { id, .. }
                 | CommitOp::RemoveTags { id, .. }
                 | CommitOp::DeleteNode { id, .. } => {
                     has_relevant_op = true;
@@ -1187,13 +1429,31 @@ impl ViewsPolicy {
                         needed_ids.insert(nid.to_string());
                     }
                 }
-                CommitOp::PutEdge { kind, .. }
+                CommitOp::PutEdge { src, dst, kind, .. }
                     if kind.as_deref().is_some_and(|k| VIEWS_EDGE_KINDS.contains(&k.trim())) =>
                 {
                     has_relevant_op = true;
+                    if kind.as_deref().map(str::trim) == Some(EDGE_KIND_PRESENTS) {
+                        touches_overlay = true;
+                        let clean_src = src.trim();
+                        if !clean_src.is_empty()
+                            && !has_create_if_absent_node_pre(preconditions, clean_src)
+                        {
+                            needed_ids.insert(clean_src.to_string());
+                        }
+                        if let Handle::Node(dst_id) = dst {
+                            let clean = dst_id.trim();
+                            if !clean.is_empty() {
+                                needed_ids.insert(clean.to_string());
+                            }
+                        }
+                    }
                 }
                 _ => {}
             }
+        }
+        if touches_overlay {
+            needed_ids.insert(POLICY_RBAC_NODE_ID.to_string());
         }
         if !has_relevant_op {
             return Ok(());
@@ -1211,12 +1471,36 @@ impl ViewsPolicy {
                     .map_err(CommitError::Backend)?;
                 loaded.insert(nid, node.filter(|n| !n.deleted));
             }
+            // Fetch prior `ref` targets (and `policy:rbac`) for patched/updated `view_overlay` nodes.
+            let mut extra_ids = BTreeSet::new();
+            for node in loaded.values().flatten() {
+                if node.tags.iter().any(|t| t == NODE_KIND_VIEW_OVERLAY) {
+                    if !loaded.contains_key(POLICY_RBAC_NODE_ID) {
+                        extra_ids.insert(POLICY_RBAC_NODE_ID.to_string());
+                    }
+                    if let Some(r) = node
+                        .body
+                        .get("ref")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !loaded.contains_key(*s))
+                    {
+                        extra_ids.insert(r.to_string());
+                    }
+                }
+            }
+            for nid in extra_ids {
+                let node: Option<Node> = state_get_typed(state, &format!("node:{nid}"))
+                    .await
+                    .map_err(CommitError::Backend)?;
+                loaded.insert(nid, node.filter(|n| !n.deleted));
+            }
         }
         let caller = ctx.caller.principal.trim();
         let untrusted = ctx.auth.provenance == Some(CommitProvenance::UntrustedData)
             || ctx.meta.provenance == Some(CommitProvenance::UntrustedData);
         let privileged = is_store_principal(caller) || (is_human_principal(caller) && !untrusted);
-        self.validate_ops_inner(privileged, false, ops, |id| {
+        self.validate_ops_inner(privileged, false, Some(preconditions), ops, |id| {
             Ok(loaded.get(id).cloned().flatten())
         })
         .map_err(classify_views_policy_error)
@@ -1438,6 +1722,290 @@ where
         .ok_or_else(|| format!("views_policy: missing projected node '{key}'"))
 }
 
+const POLICY_RBAC_NODE_ID: &str = "policy:rbac";
+const TAG_PREFIX_SCOPE_ID: &str = "scope_id:";
+const RESTRICTED_OVERLAY_TARGET_KINDS: &[&str] = &["cos.draft", "acl:sender_and_assignee_only"];
+const RESTRICTED_OVERLAY_TARGET_PREFIXES: &[&str] = &["cos:draft:"];
+
+fn rbac_rule_is_sender_and_assignee_only(
+    rbac: Option<&Node>,
+    node_id: &str,
+    tags: &[String],
+) -> bool {
+    let Some(body) = rbac.map(|n| &n.body) else {
+        return false;
+    };
+    if let Some(kinds) = body.get("node_kind_rules").and_then(Value::as_object) {
+        for tag in tags {
+            if kinds
+                .get(tag)
+                .and_then(|r| r.get("sender_and_assignee_only"))
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                return true;
+            }
+        }
+    }
+    if let Some(prefixes) = body.get("node_id_prefix_rules").and_then(Value::as_object) {
+        for (pfx, rule) in prefixes {
+            if !pfx.is_empty()
+                && node_id.starts_with(pfx.as_str())
+                && rule.get("sender_and_assignee_only").and_then(Value::as_bool) == Some(true)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_restricted_draft_linked_body(body: &Value) -> bool {
+    let is_draft_ref = |raw: Option<&Value>| {
+        raw.and_then(Value::as_str)
+            .map(str::trim)
+            .map(|s| s.strip_prefix("node:").unwrap_or(s))
+            .is_some_and(|s| {
+                RESTRICTED_OVERLAY_TARGET_PREFIXES
+                    .iter()
+                    .any(|p| s.starts_with(p))
+            })
+    };
+    let meta = body.get("metadata");
+    is_draft_ref(body.get("target_ref"))
+        || is_draft_ref(body.get("draft_id"))
+        || is_draft_ref(meta.and_then(|m| m.get("draft_id")))
+        || meta
+            .and_then(|m| m.get("subject_kind"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| {
+                let trimmed = s.trim();
+                RESTRICTED_OVERLAY_TARGET_KINDS
+                    .iter()
+                    .any(|k| trimmed.eq_ignore_ascii_case(k))
+            })
+}
+
+fn is_restricted_overlay_target(
+    target_id: &str,
+    target_tags: &[String],
+    target_body: Option<&Value>,
+    rbac: Option<&Node>,
+) -> bool {
+    RESTRICTED_OVERLAY_TARGET_PREFIXES
+        .iter()
+        .any(|p| target_id.starts_with(p))
+        || target_tags
+            .iter()
+            .any(|t| RESTRICTED_OVERLAY_TARGET_KINDS.contains(&t.as_str()))
+        || target_body.is_some_and(is_restricted_draft_linked_body)
+        || rbac_rule_is_sender_and_assignee_only(rbac, target_id, target_tags)
+}
+
+fn has_strict_overlay_read_acl(overlay_id: &str, rbac: Option<&Node>) -> bool {
+    let overlay_tags = [NODE_KIND_VIEW_OVERLAY.to_string()];
+    rbac_rule_is_sender_and_assignee_only(rbac, overlay_id, &overlay_tags)
+}
+
+fn check_view_overlay_forbidden(id: &str, tags: &[String], body: &Value) -> Result<(), String> {
+    for tag in tags {
+        if is_forbidden_overlay_tag(tag) {
+            return Err(format!(
+                "views_policy: view_overlay '{id}' must not carry forbidden tag '{tag}'"
+            ));
+        }
+    }
+    if has_proto_key_in_value(body) {
+        return Err(format!(
+            "views_policy: view_overlay '{id}' contains forbidden prototype key"
+        ));
+    }
+    if let Some((kp, key)) = find_forbidden_overlay_key(body, "$") {
+        return Err(format!(
+            "views_policy: view_overlay '{id}' contains forbidden competing-state key '{key}' at {kp}"
+        ));
+    }
+    let byte_len = canonical_json_bytes(body).len();
+    if byte_len > MAX_VIEW_OVERLAY_BYTES {
+        return Err(format!(
+            "views_policy: view_overlay '{id}' body {byte_len} B exceeds {MAX_VIEW_OVERLAY_BYTES} B cap"
+        ));
+    }
+    Ok(())
+}
+
+fn check_view_overlay_node<F>(
+    id: &str,
+    node: &ProjectedNode,
+    preconditions: Option<&[Precondition]>,
+    presents_edges: &[(String, String)],
+    projected: &BTreeMap<String, ProjectedNode>,
+    load_node: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(&str) -> Result<Option<Node>, String>,
+{
+    if let Some(disp) = node.body.get("display") {
+        if let Some((dp, _code, msg)) = validate_overlay_display_bounds(disp, "$.display").first() {
+            return Err(format!("views_policy: view_overlay '{id}' {dp}: {msg}"));
+        }
+    }
+    let ov: ViewOverlayBody = serde_json::from_value(node.body.clone())
+        .map_err(|e| format!("views_policy: view_overlay '{id}': {e}"))?;
+    require_status_match(id, &node.tags, &ov.lifecycle.status_tag())?;
+    if !is_valid_ident(&ov.view_id) {
+        return Err(format!(
+            "views_policy: view_overlay '{id}' view_id '{}' must match [A-Za-z0-9_-]{{1,64}}",
+            ov.view_id
+        ));
+    }
+    if let Some(ref iid) = ov.instance_id {
+        if !is_valid_ident(iid) {
+            return Err(format!(
+                "views_policy: view_overlay '{id}' instance_id '{iid}' must match [A-Za-z0-9_-]{{1,64}}"
+            ));
+        }
+    }
+    let target_ref = ov.target_ref.trim();
+    if target_ref.is_empty()
+        || target_ref != ov.target_ref
+        || target_ref.len() > 256
+        || is_proto_segment(target_ref)
+        || target_ref.chars().any(char::is_control)
+        || is_forbidden_canonical_target_ref(target_ref)
+    {
+        return Err(format!(
+            "views_policy: view_overlay '{id}' ref '{}' must target a canonical node (never view_overlay:* or state:*:swarm.brief.*)",
+            ov.target_ref
+        ));
+    }
+    if ov.source_rev < 1 {
+        return Err(format!(
+            "views_policy: view_overlay '{id}' source_rev must be >= 1"
+        ));
+    }
+    if let Some(ref actor) = ov.generated_by {
+        match Handle::parse(actor) {
+            Ok(Handle::Human(_) | Handle::Agent(_) | Handle::Role(_)) => {}
+            _ => {
+                return Err(format!(
+                    "views_policy: view_overlay '{id}' generated_by '{actor}' must be a canonical actor handle"
+                ));
+            }
+        }
+    }
+    let expected_id = view_overlay_node_id(&ov.view_id, ov.instance_id.as_deref(), target_ref);
+    if ov.id != expected_id || id != expected_id {
+        return Err(format!(
+            "views_policy: view_overlay id '{id}' (body.id '{}') must equal '{expected_id}'",
+            ov.id
+        ));
+    }
+    let class_tag = normalize_tag(&format!("{TAG_PREFIX_VIEW_CLASS}{}", ov.view_id))?;
+    if !node.tags.iter().any(|t| t == &class_tag) {
+        return Err(format!(
+            "views_policy: view_overlay '{id}' must carry tag '{class_tag}'"
+        ));
+    }
+    if let Ok(target_tag) = normalize_tag(&format!("{TAG_PREFIX_VIEW_TARGET}{target_ref}")) {
+        if !node.tags.iter().any(|t| t == &target_tag) {
+            return Err(format!(
+                "views_policy: view_overlay '{id}' must carry tag '{target_tag}'"
+            ));
+        }
+    }
+
+    // Allow DataDeletionPolicy trashing and non-scope tag-only orphan updates on existing
+    // overlays even after the canonical target has moved on or been deleted; creates and active
+    // body updates require live CAS, restricted-target, and scope-parity checks.
+    if let Some(ref prior) = node.prior {
+        let same_scopes = prior
+            .tags
+            .iter()
+            .filter(|t| t.starts_with(TAG_PREFIX_SCOPE_ID))
+            .collect::<BTreeSet<_>>()
+            == node
+                .tags
+                .iter()
+                .filter(|t| t.starts_with(TAG_PREFIX_SCOPE_ID))
+                .collect::<BTreeSet<_>>();
+        if same_scopes && (ov.lifecycle == ViewRecordLifecycle::Trashed || prior.body == node.body) {
+            return Ok(());
+        }
+    }
+
+    if node.prior.is_none()
+        && !presents_edges
+            .iter()
+            .any(|(src, dst)| src == id && dst == target_ref)
+    {
+        return Err(format!(
+            "views_policy: view_overlay '{id}' must co-commit a '{EDGE_KIND_PRESENTS}' edge to '{target_ref}'"
+        ));
+    }
+    if let Some(pres) = preconditions {
+        let has_cas = pres.iter().any(|p| {
+            matches!(
+                p,
+                Precondition::NodeVersion { id: pid, expected }
+                    if pid.trim() == target_ref && *expected == ov.source_rev
+            )
+        });
+        if !has_cas {
+            return Err(format!(
+                "views_policy: view_overlay '{id}' must include Precondition::NodeVersion {{ id: '{target_ref}', expected: {} }}",
+                ov.source_rev
+            ));
+        }
+    }
+    let Some(target) = load_node(target_ref)?.filter(|n| !n.deleted) else {
+        return Err(format!(
+            "views_policy: view_overlay '{id}' target '{target_ref}' is missing or deleted"
+        ));
+    };
+    if target.tags.iter().any(|t| t == NODE_KIND_VIEW_OVERLAY)
+        || projected
+            .get(target_ref)
+            .is_some_and(|p| p.tags.iter().any(|t| t == NODE_KIND_VIEW_OVERLAY))
+    {
+        return Err(format!(
+            "views_policy: view_overlay '{id}' cannot chain to another view_overlay '{target_ref}'"
+        ));
+    }
+    let rbac_node = load_node(POLICY_RBAC_NODE_ID)?.filter(|n| !n.deleted);
+    if is_restricted_overlay_target(target_ref, &target.tags, Some(&target.body), rbac_node.as_ref())
+        && !has_strict_overlay_read_acl(id, rbac_node.as_ref())
+    {
+        return Err(format!(
+            "views_policy: permission denied: cannot persist shared view_overlay '{id}' targeting restricted sender_and_assignee_only node '{target_ref}'"
+        ));
+    }
+    if target.version != ov.source_rev {
+        return Err(format!(
+            "views_policy: view_overlay '{id}' source_rev {} does not match canonical '{target_ref}' version {}",
+            ov.source_rev, target.version
+        ));
+    }
+    let target_scopes: BTreeSet<&str> = target
+        .tags
+        .iter()
+        .map(String::as_str)
+        .filter(|t| t.starts_with(TAG_PREFIX_SCOPE_ID))
+        .collect();
+    let overlay_scopes: BTreeSet<&str> = node
+        .tags
+        .iter()
+        .map(String::as_str)
+        .filter(|t| t.starts_with(TAG_PREFIX_SCOPE_ID))
+        .collect();
+    if target_scopes != overlay_scopes {
+        return Err(format!(
+            "views_policy: view_overlay '{id}' scope_id tags {overlay_scopes:?} must match target '{target_ref}' {target_scopes:?}"
+        ));
+    }
+    Ok(())
+}
+
 /// Validates `ops` against [`ViewsPolicy`] and commits atomically with `preconditions`.
 pub fn commit_views_checked(
     store: &dyn StoreBackend,
@@ -1447,8 +2015,10 @@ pub fn commit_views_checked(
 ) -> Result<CommitResult, CommitError> {
     register_known_node_kinds(VIEWS_NODE_KINDS.iter().copied());
     ViewsPolicy::default()
-        .validate_ops_on_store(store, &caller.principal, &ops)
-        .map_err(CommitError::Validation)?;
+        .validate_ops_with_preconditions(&caller.principal, Some(preconditions), &ops, |id| {
+            store.node_get(id)
+        })
+        .map_err(classify_views_policy_error)?;
     store.commit_as(caller, preconditions, &ops)
 }
 

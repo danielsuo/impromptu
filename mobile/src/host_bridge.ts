@@ -22,6 +22,7 @@ import {
   classifyPairHttpError,
   describePairError,
   isPairErrorCode,
+  isValidWorkbenchSpaceId,
   parseInstanceRoute,
 } from './pairing.js';
 import {
@@ -183,6 +184,10 @@ export interface ZoneAOpMap {
     readonly args: { readonly pairingId: string; readonly mode: PushMode | 'off' };
     readonly result: InstanceSetPushModeResult;
   };
+  readonly 'instance.wipeSpacePartition': {
+    readonly args: { readonly pairingId: string; readonly storeId: string };
+    readonly result: { readonly wiped: boolean };
+  };
   readonly 'auth.openSso': {
     readonly args: AuthOpenSsoArgs;
     readonly result: AuthOpenSsoResult;
@@ -314,6 +319,7 @@ export interface ZoneAHostBridge {
   openInstance(args: InstanceOpenArgs): Promise<InstanceOpenResult>;
   disconnectInstance(pairingId: string): Promise<InstanceDisconnectResult>;
   setInstancePushMode(pairingId: string, mode: PushMode | 'off'): Promise<InstanceSetPushModeResult>;
+  wipeInstanceSpace(pairingId: string, storeId: string): Promise<{ readonly wiped: boolean }>;
   openSso(args: AuthOpenSsoArgs): Promise<AuthOpenSsoResult>;
   openExternal(url: string): Promise<{ readonly opened: boolean }>;
   reportIssue(args: ReportIssueArgs): Promise<{ readonly submitted: boolean }>;
@@ -372,6 +378,7 @@ const VALID_OPS: ReadonlySet<string> = new Set<ZoneAOp>([
   'instance.open',
   'instance.disconnect',
   'instance.setPushMode',
+  'instance.wipeSpacePartition',
   'auth.openSso',
   'system.openExternal',
   'system.reportIssue',
@@ -591,7 +598,12 @@ function validateRequestArgs<K extends ZoneAOp>(op: K, args: ZoneAOpMap[K]['args
     if (typeof rec['deviceLabel'] !== 'string' || !rec['deviceLabel'].trim()) {
       throw new ZoneABridgeError('invalid_envelope', 'pair.exchange requires a non-empty deviceLabel.');
     }
-  } else if (op === 'instance.open' || op === 'instance.disconnect' || op === 'instance.setPushMode') {
+  } else if (
+    op === 'instance.open' ||
+    op === 'instance.disconnect' ||
+    op === 'instance.setPushMode' ||
+    op === 'instance.wipeSpacePartition'
+  ) {
     if (typeof rec['pairingId'] !== 'string' || !isUuidV4(rec['pairingId'])) {
       throw new ZoneABridgeError('invalid_envelope', `${op} pairingId must be a UUIDv4.`);
     }
@@ -602,6 +614,20 @@ function validateRequestArgs<K extends ZoneAOp>(op: K, args: ZoneAOpMap[K]['args
       rec['mode'] !== 'off'
     ) {
       throw new ZoneABridgeError('invalid_envelope', 'instance.setPushMode mode must be e2ee, wake, or off.');
+    }
+    if (op === 'instance.wipeSpacePartition') {
+      const storeId = rec['storeId'];
+      if (
+        typeof storeId !== 'string' ||
+        !isValidWorkbenchSpaceId(storeId) ||
+        storeId === 'default' ||
+        storeId === 'personal'
+      ) {
+        throw new ZoneABridgeError(
+          'invalid_envelope',
+          'instance.wipeSpacePartition storeId must be a valid shared space ID.',
+        );
+      }
     }
     if (op === 'instance.open' && rec['route'] !== undefined && !parseInstanceRoute(rec['route'])) {
       throw new ZoneABridgeError('invalid_envelope', 'instance.open route is invalid.');
@@ -786,6 +812,11 @@ function validateResponse<K extends ZoneAOp>(
         registry: parseRegistryOrThrow(rec['registry'], op),
       } as ZoneAOpMap[K]['result'];
     }
+    case 'instance.wipeSpacePartition':
+      if (typeof rec['wiped'] !== 'boolean') {
+        throw new ZoneABridgeError('invalid_response', 'instance.wipeSpacePartition expected boolean wiped.');
+      }
+      return { wiped: rec['wiped'] } as ZoneAOpMap[K]['result'];
     case 'auth.openSso': {
       if (typeof rec['completed'] !== 'boolean') {
         throw new ZoneABridgeError('invalid_response', 'auth.openSso expected boolean completed.');
@@ -1031,6 +1062,7 @@ function buildFrozenBridge(
     openInstance: (args) => call('instance.open', args),
     disconnectInstance: (pairingId) => call('instance.disconnect', { pairingId }),
     setInstancePushMode: (pairingId, mode) => call('instance.setPushMode', { pairingId, mode }),
+    wipeInstanceSpace: (pairingId, storeId) => call('instance.wipeSpacePartition', { pairingId, storeId }),
     openSso: (args) => call('auth.openSso', args),
     openExternal: (url) => call('system.openExternal', { url }),
     reportIssue: (args) => call('system.reportIssue', args),
@@ -1386,6 +1418,8 @@ export function createFallbackZoneABridge(opts: FallbackZoneABridgeOptions = {})
         writeRegistry(next);
         return { ok: true, status: mode === 'off' ? 'prompt' : 'granted', registry: next };
       }
+      case 'instance.wipeSpacePartition':
+        return { wiped: true };
       case 'auth.openSso': {
         const args = envelope.args as AuthOpenSsoArgs;
         if (!opts.onOpenSso) return { completed: false };

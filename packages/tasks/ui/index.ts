@@ -2,7 +2,7 @@ import '@imp/components/drawer';
 import '@imp/components/dialog';
 import { defineBadge } from '@imp/components/badge';
 import type { BadgeTone, ImpBadge } from '@imp/components/badge';
-import { dispatchCommand } from '@imp/core/commands';
+import { dispatchCommand, dispatchProtocolVerb } from '@imp/core/commands';
 import { getDefaultImpClient } from '@imp/core/host/client';
 import type { ImpClient } from '@imp/core/host/client';
 import { mintClientOpId } from '@imp/core/dispatch';
@@ -8403,12 +8403,18 @@ function storeNodeToProposalJson(node: StoreRawNode): Record<string, unknown> {
 
 function storeNodeToInboxJson(node: StoreRawNode): Record<string, unknown> {
   const b = node.body;
+  const inboxFor = node.outEdges
+    .filter((e) => e.kind === 'inbox_for')
+    .map((e) => stripNodePrefix(e.dst))
+    .filter(Boolean);
   return {
     ...b,
     id: node.id,
     kind: asStr(b['kind']).trim() || 'inbox',
     status: asStr(b['status']).trim() || 'pending',
     title: asStr(b['title']).trim() || node.id,
+    tags: node.tags,
+    ...(inboxFor.length > 0 ? { inbox_for: inboxFor } : {}),
     updated_at: node.updated_at,
     version: node.version,
   };
@@ -8588,68 +8594,183 @@ function collectFocusSubtree(focusId: string, idx: TaskGraphIndex): Set<string> 
   return out;
 }
 
-function computeTaskSummaryCounts(
+function isTaskNoticeDismissed(rec: Record<string, unknown>): boolean {
+  const at = rec['dismissed_at_ms'], rev = rec['dismissed_rev'];
+  if (typeof at !== 'number' || !Number.isSafeInteger(at) || at <= 0) return false;
+  if (typeof rev !== 'number' || !Number.isSafeInteger(rev) || rev < 1) return false;
+  const ver = typeof rec['version'] === 'number' && Number.isSafeInteger(rec['version']) ? rec['version'] : 1;
+  if (ver > rev) return false;
+  const se = rec['stage_entered_ms'];
+  return typeof se !== 'number' || !Number.isFinite(se) || se <= at;
+}
+
+function matchesSummaryViewer(raw: string, handles: ReadonlySet<string>): boolean {
+  const lc = raw.trim().replace(/^@+/, '').toLowerCase();
+  if (!lc) return false;
+  if (lc === 'role:human' || lc === 'role:owner') return true;
+  const bare = lc.startsWith('human:') ? lc.slice(6).trim() : (lc.includes(':') ? '' : lc);
+  return bare.length > 0 && !bare.includes(':') && handles.has(bare);
+}
+
+export function computeTaskSummaryCounts(
   tasks: readonly Record<string, unknown>[],
   proposals: readonly Record<string, unknown>[],
   inbox: readonly Record<string, unknown>[],
+  opts?: { readonly nowMs?: number; readonly viewerPrincipal?: string | null; readonly haltedLanes?: readonly string[] },
 ): Record<string, unknown> {
-  const now = Date.now();
-  let blocked = 0;
+  const now = typeof opts?.nowMs === 'number' && Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
+  const viewerHandles = new Set<string>(['owner', 'human']);
+  const vp = (opts?.viewerPrincipal ?? '').trim().replace(/^@+/, '').toLowerCase();
+  if (vp) {
+    const bare = vp.startsWith('human:') ? vp.slice(6).trim() : (vp.includes(':') ? '' : vp);
+    if (bare && !bare.includes(':')) viewerHandles.add(bare);
+  }
+
+  let nextExpiryMs: number | null = null;
+  const foldExpiry = (u: number): void => {
+    if (Number.isFinite(u) && u > now && (nextExpiryMs === null || u < nextExpiryMs)) nextExpiryMs = u;
+  };
+
+  // Collect open inbox decision coverage and halted lanes BEFORE snooze/dismiss filtering (specs/canonical-view-state.md).
+  const coveredTargets = new Set<string>();
+  const haltedLanes = new Set<string>((opts?.haltedLanes ?? []).map((l) => l.trim().toLowerCase()).filter(Boolean));
+  let pendingApprovals = 0;
+  let inboxDecisions = 0;
+  for (const it of inbox) {
+    if (asStr(it['status']).trim().toLowerCase() !== 'pending' || it['resolved'] === true) continue;
+    const itTags = asStrList(it['tags']).map((x) => x.toLowerCase());
+    if (itTags.some((x) => x === 'status:responded' || x === 'status:resolved' || x === 'status:cancelled' || x === 'status:archived')) continue;
+    const ds = asStr(it['decision_status']).trim().toLowerCase();
+    if (ds !== '' && ds !== 'open' && ds !== 'clarifying') continue;
+    const kindLc = asStr(it['kind']).trim().toLowerCase();
+    const ikLc = asStr(it['inbox_kind']).trim().toLowerCase();
+    const isApproval = kindLc === TASKS_TOOL_ACCESS_KIND || ikLc === TASKS_TOOL_ACCESS_KIND;
+    const isDec = !isApproval && (
+      itTags.includes('decision:v1') || isObj(it['decision_packet'])
+      || kindLc === 'decision' || ikLc === 'decision' || ikLc === 'decision_request'
+      || ds === 'open' || ds === 'clarifying'
+    );
+    const meta = isObj(it['metadata']) ? it['metadata'] : null;
+    const targetRef = stripNodePrefix(asStr(it['target_ref']));
+    if (isDec) {
+      for (const ref of [
+        stripNodePrefix(asStr(it['task_id'])),
+        targetRef,
+        stripNodePrefix(asStr(meta?.['binding_id'] ?? it['binding_id'])),
+        ...asStrList(it['inbox_for']).map(stripNodePrefix),
+      ]) {
+        if (ref) coveredTargets.add(ref);
+      }
+      if (targetRef === 'lane:promote' || targetRef === 'lane:submit') haltedLanes.add(targetRef);
+    }
+    const pkt = isObj(it['decision_packet']) ? it['decision_packet'] : null;
+    const snz = Math.max(asFiniteNumber(it['snoozed_until_ms'], 0), asFiniteNumber(pkt?.['snoozed_until_ms'], 0));
+    if (snz > now) { foldExpiry(snz); continue; }
+    if (isApproval) pendingApprovals += 1;
+    else if (isDec) inboxDecisions += 1;
+  }
+
+  let stageBlocked = 0;
   let inProgress = 0;
   let todoReady = 0;
   let inReview = 0;
   let approved = 0;
-  let needsDecision = 0;
+  let submitted = 0;
+  let stageNeedsDecision = 0;
+  let done = 0;
+  let cancelled = 0;
+  let openBlocked = 0;
+  let nyDecision = inboxDecisions;
+  let nyReview = 0;
   let triage = 0;
-  let attention = 0;
+  let stalled = 0;
   let active = 0;
   let open = 0;
   let done30m = 0;
   let done24h = 0;
-  let pendingApprovals = 0;
+  const laneBlocks: Record<string, number> = {};
 
   for (const t of tasks) {
+    const id = asStr(t['id']).trim();
     const st = asStr(t['status']).toLowerCase();
     const tags = asStrList(t['tags']).map((x) => x.toLowerCase());
     if (st === 'done') {
+      done += 1;
       const cat = typeof t['completed_at_ms'] === 'number' ? t['completed_at_ms'] : asFiniteNumber(t['updated_at'], 0);
       if (cat > 0 && now - cat <= DONE_WINDOW_30M_MS) done30m += 1;
       if (cat > 0 && now - cat <= DONE_WINDOW_24H_MS) done24h += 1;
       continue;
     }
-    if (st === 'archived' || st === 'cancelled') continue;
+    if (st === 'cancelled') { cancelled += 1; continue; }
+    if (st === 'archived' || tags.includes('superseded')) continue;
     open += 1;
-    if (st === 'blocked') blocked += 1;
+    if (st === 'blocked') stageBlocked += 1;
     else if (st === 'in_progress') { inProgress += 1; active += 1; }
     else if (st === 'in_review') { inReview += 1; active += 1; }
     else if (st === 'approved') { approved += 1; active += 1; }
+    else if (st === 'submitted') { submitted += 1; active += 1; }
     else if (st === 'todo') { todoReady += 1; }
-    else if (st === 'needs_decision') { needsDecision += 1; attention += 1; }
+    else if (st === 'needs_decision') { stageNeedsDecision += 1; }
 
-    const defUntil = typeof t['deferred_until_ms'] === 'number' ? t['deferred_until_ms'] : 0;
-    const isDeferred = defUntil > now;
-    if (!isDeferred) {
-      if (t['decision'] && st !== 'needs_decision') { needsDecision += 1; attention += 1; }
-      else if (st === 'blocked') { attention += 1; }
-      else if (tags.includes('triage')) { triage += 1; attention += 1; }
+    const blockedKind = asStr(t['blocked_kind']).trim().toLowerCase();
+    const isContainer = Boolean(t['is_container']) || tags.includes('task:container') || (t['rollup'] !== undefined && t['rollup'] !== null);
+    const isParked = t['parked'] === true || blockedKind === 'parked' || tags.includes('parked') || Boolean(asStr(t['parked_reason']).trim());
+    const isStopped = st === 'stopped' || blockedKind === 'stopped' || t['stopped'] === true || tags.includes('stopped');
+    const defUntil = asFiniteNumber(t['deferred_until_ms'], 0);
+    const snzUntil = asFiniteNumber(t['snoozed_until_ms'], 0);
+    if (defUntil > now) foldExpiry(defUntil);
+    if (snzUntil > now) foldExpiry(snzUntil);
+    if (isContainer || isParked || isStopped || defUntil > now || snzUntil > now || isTaskNoticeDismissed(t)) continue;
+
+    const bindingId = stripNodePrefix(asStr(t['binding_id']));
+    const isCovered = (id !== '' && coveredTargets.has(id)) || (bindingId !== '' && coveredTargets.has(bindingId));
+    const decObj = isObj(t['decision']) ? t['decision'] : null;
+    const decSt = decObj ? asStr(decObj['status'] ?? decObj['decision_status']).trim().toLowerCase() : '';
+    const hasOpenDec = Boolean(decObj) && (decSt === '' || decSt === 'open' || decSt === 'clarifying');
+
+    if (st === 'blocked' && !(isCovered && (blockedKind === 'owner' || blockedKind === ''))) {
+      openBlocked += 1;
+    }
+    if (st === 'needs_decision' || hasOpenDec) {
+      if (!isCovered) nyDecision += 1;
+    } else if (st === 'in_review') {
+      const waits = Array.isArray(t['waiting_on']) ? t['waiting_on'] : [];
+      const hasViewerWait = waits.some((w) => {
+        const wt = typeof w === 'string' ? w : (isObj(w) ? asStr(w['wait_target'] ?? w['target'] ?? w['id']) : '');
+        return matchesSummaryViewer(wt, viewerHandles);
+      }) || tags.some((x) => x.startsWith('waiting:') && matchesSummaryViewer(x.slice(8), viewerHandles));
+      const revList = [
+        ...asStrList(t['reviewers']),
+        ...(isObj(t['review']) ? asStrList(t['review']['reviewers']) : []),
+      ];
+      if (hasViewerWait || revList.some((r) => matchesSummaryViewer(r, viewerHandles))) nyReview += 1;
+    } else if (st === 'blocked') {
+      if (!(isCovered && (blockedKind === 'owner' || blockedKind === ''))) {
+        stalled += 1;
+      }
+    } else if ((st === 'approved' || st === 'submitted') && (haltedLanes.has(st === 'submitted' ? 'lane:promote' : 'lane:submit') || haltedLanes.has('lane:promote'))) {
+      const lane = st === 'approved' && haltedLanes.has('lane:submit') ? 'lane:submit' : 'lane:promote';
+      laneBlocks[lane] = (laneBlocks[lane] ?? 0) + 1;
+    } else if (tags.includes('triage')) {
+      if (!isCovered) triage += 1;
+    } else if (tags.includes('attention:stalled') || t['stalled'] === true) {
+      stalled += 1;
     }
   }
 
   const pendingProposals = proposals.filter((p) => asStr(p['status']).toLowerCase() === 'pending').length;
-  for (const it of inbox) {
-    if (asStr(it['status']).toLowerCase() !== 'pending') continue;
-    if (asStr(it['kind']).toLowerCase() === TASKS_TOOL_ACCESS_KIND) pendingApprovals += 1;
-  }
+  const attention = nyDecision + nyReview + triage + stalled;
   const totalNeedsYou = attention + pendingProposals + pendingApprovals;
-  const tone = blocked > 0 ? 'danger' : totalNeedsYou > 0 ? 'warn' : 'neutral';
+  const haltedLaneBlocksCount = Object.values(laneBlocks).reduce((a, b) => a + b, 0);
+  const tone = openBlocked > 0 ? 'danger' : totalNeedsYou > 0 ? 'warn' : 'neutral';
   return {
     count: totalNeedsYou,
     hidden: totalNeedsYou === 0,
     preset: 'needs_you',
     tone,
-    blocked_count: blocked,
+    blocked_count: openBlocked,
     in_progress_count: inProgress,
-    needs_decision_count: needsDecision,
+    needs_decision_count: nyDecision,
     attention_count: attention,
     proposal_count: pendingProposals,
     pending_tool_access_count: pendingApprovals,
@@ -8660,22 +8781,25 @@ function computeTaskSummaryCounts(
     done_30m_count: done30m,
     done_24h_count: done24h,
     total: open,
+    next_expiry_ms: nextExpiryMs,
+    ...(haltedLaneBlocksCount > 0 ? { halted_lane_blocks: laneBlocks, halted_lane_blocks_count: haltedLaneBlocksCount } : {}),
     needs_you_counts: {
-      decisions: needsDecision,
-      reviews: inReview,
+      total: attention,
+      decision: nyDecision,
+      review: nyReview,
       triage,
-      blocked,
-      proposals: pendingProposals,
-      approvals: pendingApprovals,
-      total: totalNeedsYou,
+      stalled,
     },
     stage_counts: {
-      ready: todoReady,
-      running: inProgress,
-      review: inReview,
+      blocked: stageBlocked,
+      in_progress: inProgress,
+      in_review: inReview,
       approved,
-      blocked,
-      done_30m: done30m,
+      submitted,
+      todo: todoReady,
+      needs_decision: stageNeedsDecision,
+      done,
+      cancelled,
     },
   };
 }
@@ -9285,7 +9409,7 @@ async function buildTasksSummaryFromStore(
   const [taskRes, propRes, inboxRes] = await Promise.all([
     fetchStoreTaggedNodes(client, cfg, 'task', { limit: 500, includeOutEdges: false, ...so }),
     fetchStoreTaggedNodes(client, cfg, 'task_proposal', { limit: 100, includeOutEdges: false, ...so }),
-    fetchStoreTaggedNodes(client, cfg, 'inbox', { limit: 100, includeOutEdges: false, ...so }),
+    fetchStoreTaggedNodes(client, cfg, 'inbox', { limit: 100, includeOutEdges: true, ...so }),
   ]);
   const serverSeq = maxSeqOrNull(taskRes.seq, propRes.seq, inboxRes.seq);
   const maxUpdated = Math.max(taskRes.maxUpdated, propRes.maxUpdated, inboxRes.maxUpdated);
@@ -9297,7 +9421,7 @@ async function buildTasksSummaryFromStore(
   const proposals = propRes.nodes.map(storeNodeToProposalJson);
   const inbox = inboxRes.nodes.map(storeNodeToInboxJson);
   const raw = {
-    ...computeTaskSummaryCounts(tasks, proposals, inbox),
+    ...computeTaskSummaryCounts(tasks, proposals, inbox, { viewerPrincipal: cfg.principal }),
     ...(serverSeq !== null ? { seq: serverSeq } : {}),
   } as unknown as JsonObject;
   return { status: 200, notModified: false, raw, etag, serverSeq };
@@ -9898,7 +10022,7 @@ async function executeTasksDirectStoreMutation(
           if (bare) rmTags.push(`waiting:${bare}`);
         }
       }
-      for (const k of ['title', 'summary', 'description', 'owner', 'channel', 'blocked_kind', 'blocked_reason', 'external_hold', 'parked_reason', 'resolution', 'superseded_by', 'deferred_until_ms', 'acceptance', 'steps', 'active_form'] as const) {
+      for (const k of ['title', 'summary', 'description', 'owner', 'channel', 'blocked_kind', 'blocked_reason', 'external_hold', 'parked_reason', 'resolution', 'superseded_by', 'deferred_until_ms', 'snoozed_until_ms', 'dismissed_at_ms', 'dismissed_rev', 'acceptance', 'steps', 'active_form'] as const) {
         if (Object.hasOwn(payload, k)) patch[k] = payload[k];
       }
       if (payload['clear_external_hold'] === true) patch['external_hold'] = null;
@@ -9942,6 +10066,25 @@ async function executeTasksDirectStoreMutation(
       if (Object.keys(patch).length > 0) ops.push({ PatchNode: { id: taskId, patch } });
       if (rmTags.length > 0) ops.push({ RemoveTags: { id: taskId, tags: [...new Set(rmTags)] } });
       if (addTags.length > 0) ops.push({ AddTags: { id: taskId, tags: [...new Set(addTags)] } });
+      if (expectedVersion !== undefined && expectedVersion > 0 && ops.length > 0) {
+        const pKeys = Object.keys(patch);
+        const isSnoozeOnly = !nextStatus && !verdict && rmTags.length === 0 && addTags.length === 0 && !replyText
+          && pKeys.length > 0 && pKeys.every((k) => k === 'snoozed_until_ms' || k === 'deferred_until_ms' || k === 'dismissed_at_ms' || k === 'dismissed_rev');
+        const vr = await dispatchProtocolVerb(cmdTransport, {
+          storeId: cfg.storeId || 'default',
+          verb: isSnoozeOnly ? 'task.snooze' : 'task.transition',
+          target_ref: taskId,
+          expected_rev: expectedVersion,
+          door: 'two_way',
+          actor: actorHandle,
+          clientOpId,
+          nowMs: opTs,
+          ...(isSnoozeOnly ? { params: patch as JsonObject } : { ops: ops as unknown as readonly CommitOp[] }),
+          preconditions: preconditions as unknown as readonly Precondition[],
+        }, signal ?? new AbortController().signal);
+        if (!vr.ok) throw new TaskApiError(vr.message, { status: vr.status, code: vr.code });
+        return { ok: true, ...out, ...cmdCommitData, seq: vr.commit.ok ? vr.commit.headSeq : 0 };
+      }
     }
   } else if (pathname.startsWith('/api/inbox/')) {
     const decisionRespondId = parseCanonicalDecisionRespondPath(pathname);
@@ -9957,7 +10100,7 @@ async function executeTasksDirectStoreMutation(
       const rawNode = isObj(nr['Node']) ? parseStoreRawNode(nr['Node']) : null;
       if (rawNode) assertNotTruncatedBody(rawNode.body, decisionRespondId);
       const actionKey = asStr(payload['action']).trim().toLowerCase();
-      const isDecisionPayload = actionKey === 'decide' || actionKey === 'ask_question';
+      const isDecisionPayload = actionKey === 'decide' || actionKey === 'ask_question' || actionKey === 'cancel';
       if (rawNode && (isCanonicalDecisionStoreNode(rawNode) || (isDecisionPayload && isObj(rawNode.body['decision_packet'])))) {
         const built = buildCanonicalDecisionRespondCommit(rawNode, payload, actorHandle, opTs);
         if (!built.ok) {
@@ -9966,8 +10109,21 @@ async function executeTasksDirectStoreMutation(
         if (!built.changed) {
           return { ...built.responseBody, seq: 0 };
         }
-        const { data, headSeq } = await postCommit(clientOpId, built.preconditions, built.ops, signal);
-        return { ...built.responseBody, ...data, seq: headSeq };
+        const verb = actionKey === 'ask_question' ? 'decision.clarify' : actionKey === 'cancel' ? 'decision.cancel' : 'decision.resolve';
+        const vr = await dispatchProtocolVerb(cmdTransport, {
+          storeId: cfg.storeId || 'default',
+          verb,
+          target_ref: rawNode.id,
+          expected_rev: rawNode.version,
+          door: 'two_way',
+          actor: actorHandle,
+          clientOpId,
+          nowMs: opTs,
+          ops: built.ops as unknown as readonly CommitOp[],
+          preconditions: built.preconditions as unknown as readonly Precondition[],
+        }, signal ?? new AbortController().signal);
+        if (!vr.ok) throw new TaskApiError(vr.message, { status: vr.status, code: vr.code });
+        return { ...built.responseBody, ...cmdCommitData, seq: vr.commit.ok ? vr.commit.headSeq : 0 };
       }
       if (!rawNode && isDecisionPayload) {
         throw new TaskApiError(`Decision inbox item '${decisionRespondId}' not found`, { status: 404, code: 'E_NOT_FOUND' });

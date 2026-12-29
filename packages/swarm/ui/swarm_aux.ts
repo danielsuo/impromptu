@@ -9,7 +9,7 @@ import { type ReadonlySignal, effect, signal, untrack } from '@imp/core/reactive
 import type { NodeRecord, SyncTransport, TransportCommitResult } from '@imp/core/state.js';
 export { sha256HexCanonicalJson };
 import type { CanonicalDecisionData, CanonicalDecisionOption } from '@imp/components/decision_card.js';
-import type { BriefAction, BriefDecideItem, BriefDecideKind, BriefLinks, BriefPlugins, BriefReplyTarget, BriefSnapshot } from './brief.js';
+import type { BriefAction, BriefDecideItem, BriefDecideKind, BriefLinks, BriefReplyTarget, BriefSnapshot } from './brief.js';
 import { STATE_BADGE_TONE, getAgentsPetMoodSignal } from './agents_pet.js';
 import { type AnyUiState, acquireSwarmBus } from './bus.js';
 import {
@@ -339,12 +339,15 @@ export interface SwarmDirectStoreConfig {
   readonly storeId?: string;
   readonly principal?: string;
   readonly autoDetect?: boolean;
+  /** Opt-in Brief source IDs merged with `DEFAULT_BRIEF_SOURCES` (`['chat_tasks']`). */
+  readonly briefSources?: readonly string[];
 }
 
 export interface SwarmResolvedDirectStore {
   readonly storeId: string;
   readonly storeBaseUrl: string;
   readonly principal: string | null;
+  readonly briefSources?: readonly string[];
 }
 
 export interface StoreRawEdge {
@@ -488,9 +491,11 @@ export async function resolveSwarmDirectStore(
   const explicitBase = dsStrOf(cfg.storeBaseUrl).trim().replace(/\/+$/, '');
   const principal = dsStrOf(cfg.principal).trim() || null;
   const reqId = dsStrOf(cfg.storeId).trim();
+  const briefSources = Array.isArray(cfg.briefSources) ? cfg.briefSources : undefined;
   const cacheRes = (r: SwarmResolvedDirectStore): SwarmResolvedDirectStore => {
-    resolvedClients.set(client, r);
-    return r;
+    const out = briefSources ? { ...r, briefSources } : r;
+    resolvedClients.set(client, out);
+    return out;
   };
   if (cfg.mode === 'direct' && (explicitBase || cfg.autoDetect !== true)) {
     return cacheRes({ storeId: reqId || 'default', storeBaseUrl: explicitBase, principal });
@@ -1069,33 +1074,26 @@ const NON_PENDING_TRIAGE_TAGS = new Set(['triage:resolved', 'triage:accepted', '
 const TERMINAL_INBOX_TAGS = new Set(['status:responded', 'status:resolved', 'status:cancelled', 'status:archived']);
 const APPROVAL_INBOX_KINDS = new Set(['tool_access_request', 'approval_request', 'agent_permission', 'elevation_request', 'confirm_request']);
 const OPEN_DECISION_STATUS = new Set(['', 'open', 'clarifying']);
-const BRIEF_PLUGIN_KEYS = ['swarm', 'tasks', 'flywheel', 'models', 'diff', 'views'] as const;
-
-function readBriefPlugins(): BriefPlugins {
-  let raw: unknown = (globalThis as Record<string, unknown>)['__impBootPlugins'];
-  if (raw === undefined && typeof document !== 'undefined') {
-    try {
-      const el = document.getElementById?.('imp-mvp-plugins');
-      const txt = el?.tagName === 'SCRIPT' ? el.textContent?.trim() : '';
-      if (txt) raw = JSON.parse(txt);
-    } catch { /* ignore */ }
-  }
-  if (dsIsRec(raw)) {
-    const en = Array.isArray(raw['enabled'])
-      ? new Set(raw['enabled'].map((e) => (typeof e === 'string' ? e : dsIsRec(e) ? dsStrOf(e['name'], dsStrOf(e['id'])) : '').trim()).filter(Boolean))
-      : null;
-    const dis = new Set(dsStrArr(raw['disabled']).map((s) => s.trim()).filter(Boolean));
-    if (en || dis.size) {
-      const has = (k: string): boolean => !dis.has(k) && (en ? en.has(k) : true);
-      return { swarm: has('swarm'), tasks: has('tasks'), flywheel: has('flywheel'), models: has('models'), diff: has('diff'), views: has('views') };
-    }
-    if (BRIEF_PLUGIN_KEYS.some((k) => typeof raw[k] === 'boolean')) {
-      const b = (k: string): boolean => raw[k] === true;
-      return { swarm: b('swarm'), tasks: b('tasks'), flywheel: b('flywheel'), models: b('models'), diff: b('diff'), views: b('views') };
-    }
-  }
-  return { swarm: true, tasks: true, flywheel: true, models: true, diff: true, views: true };
-}
+import {
+  allowBriefBinding,
+  allowBriefInbox,
+  allowBriefTask,
+  appendBriefContributors,
+  isNoticeDismissed,
+  isUserChatTask,
+  readBriefPlugins,
+  resolveBriefSources,
+} from './brief_sources.js';
+export {
+  type BriefSourceContributor,
+  DEFAULT_BRIEF_SOURCES,
+  buildModelCatalog,
+  canonicalIdFromBriefItemId,
+  isNoticeDismissed,
+  isUserChatTask,
+  registerBriefSource,
+  resolveBriefSources,
+} from './brief_sources.js';
 
 function inboxSnoozeUntil(n: StoreRawNode): number {
   const b = n.body;
@@ -1126,6 +1124,8 @@ export function collectActiveSnoozes(
   overlayNode: StoreRawNode | null,
   now: number,
   inboxNodes: readonly StoreRawNode[] = [],
+  taskNodes: readonly StoreRawNode[] = [],
+  bindingNodes: readonly StoreRawNode[] = [],
 ): { readonly ids: string[]; readonly nextExpiryMs: number | null } {
   const snoozed = dsIsRec(overlayNode?.body['snoozed']) ? overlayNode.body['snoozed'] : {};
   const set = new Set<string>();
@@ -1140,6 +1140,15 @@ export function collectActiveSnoozes(
   }
   for (const n of inboxNodes) {
     if (isOpenInboxNode(n)) add(n.id, inboxSnoozeUntil(n));
+  }
+  for (const n of taskNodes) {
+    const st = dsStrOf(n.body['status'], n.tags.find((t) => t.startsWith('status:'))?.slice(7) ?? 'todo').trim().toLowerCase();
+    if (!TERMINAL_TASK_STATUS.has(st) && !TERMINAL_TASK_TAGS.some((t) => n.tags.includes(t))) {
+      add(n.id, dsNumOf(n.body['snoozed_until_ms'], 0));
+    }
+  }
+  for (const n of bindingNodes) {
+    if (isPendingTriageBinding(n)) add(n.id, Math.max(dsNumOf(n.body['snoozed_until_ms'], 0), dsNumOf(n.body['deferred_until_ms'], 0)));
   }
   return { ids: [...set].sort(), nextExpiryMs };
 }
@@ -1296,8 +1305,11 @@ export function buildBriefPayload(
   snoozedIds: readonly string[],
   nextExpiryMs: number | null,
   extractWaits: (n: StoreRawNode) => readonly Record<string, unknown>[],
-  ctx: { readonly storeId: string; readonly principal: string; readonly headSeq: number; readonly truncated?: boolean },
+  ctx: { readonly storeId: string; readonly principal: string; readonly headSeq: number; readonly truncated?: boolean; readonly sources?: readonly string[] },
 ): BriefSnapshot {
+  const sources = resolveBriefSources(ctx.sources);
+  const chatTaskIds = new Set<string>();
+  for (const tn of tasks) if (isUserChatTask(tn)) chatTaskIds.add(tn.id);
   const dismissed = dsIsRec(overlayNode?.body['dismissed']) ? overlayNode.body['dismissed'] : {};
   const snoozedSet = new Set(snoozedIds);
   let dismissedCount = 0;
@@ -1338,7 +1350,11 @@ export function buildBriefPayload(
       || inboxForIds.find((id) => id.startsWith('task-'))
       || '';
     const bindingId = dsStrOf(meta?.['binding_id'], dsStrOf(b['binding_id'])).trim().replace(/^node:/, '')
-      || (targetRef.startsWith('flywheel_binding:') ? targetRef : '');
+      || (targetRef.startsWith('flywheel_binding:') ? targetRef : '')
+      || inboxForIds.find((id) => id.startsWith('flywheel_binding:'))
+      || '';
+    const src = dsStrOf(meta?.['source'], dsStrOf(b['source'], 'inbox')).trim() || 'inbox';
+    if (!allowBriefInbox(sources, chatTaskIds, n, kind, src, taskId, bindingId, targetRef)) continue;
     // Record coverage before snooze/dismiss filtering so hiding a canonical open decision
     // does not immediately resurrect its duplicate task or triage-binding card.
     if (kind === 'decision') {
@@ -1349,7 +1365,6 @@ export function buildBriefPayload(
     if (isHidden(itemId, n.id, rev)) continue;
     const dec = parseCanonicalDecision(n);
     const ch = briefChOf(n);
-    const src = dsStrOf(meta?.['source'], dsStrOf(b['source'], 'inbox')).trim() || 'inbox';
     const route = safeRoute(
       dsStrOf(b['route']).trim(),
       tid ? `/?view=chat&thread=${encodeURIComponent(tid)}`
@@ -1398,6 +1413,7 @@ export function buildBriefPayload(
     });
   }
   for (const tn of tasks) {
+    if (!allowBriefTask(sources, chatTaskIds, tn)) continue;
     const b = tn.body;
     const status = dsStrOf(b['status'], tn.tags.find((t) => t.startsWith('status:'))?.slice(7) ?? 'todo').trim().toLowerCase();
     if (
@@ -1449,12 +1465,15 @@ export function buildBriefPayload(
     if (coveredDecisionTargets.has(tn.id) && (kind === 'decision' || isOwnerBlocked)) continue;
 
     const itemId = `${kind}:task:${tn.id}`, rev = String(tn.version);
+    if (isNoticeDismissed(b, tn.version)) { dismissedCount += 1; continue; }
     if (isDismissed(itemId, tn.id, rev)) continue;
 
     const deferredUntil = isTaskDeferred(b, now);
+    const taskSnz = dsNumOf(b['snoozed_until_ms'], 0);
     const alreadySnoozed = isSnoozedInSet(itemId, tn.id);
-    if (deferredUntil !== null) {
-      foldExpiry(deferredUntil);
+    if (deferredUntil !== null || taskSnz > now) {
+      if (deferredUntil !== null) foldExpiry(deferredUntil);
+      if (taskSnz > now) foldExpiry(taskSnz);
       if (!alreadySnoozed) extraSnoozedCount += 1;
       continue;
     }
@@ -1496,9 +1515,12 @@ export function buildBriefPayload(
   for (const bn of bindings) {
     if (!isPendingTriageBinding(bn) || coveredDecisionTargets.has(bn.id)) continue;
     const b = bn.body;
+    const src = dsStrOf(b['source'], dsStrOf(b['source_plugin'], 'triage')).trim() || 'triage';
+    if (!allowBriefBinding(sources, src)) continue;
     const itemId = `triage:binding:${bn.id}`, rev = dsStrOf(b['revision'], String(bn.version));
     if (isHidden(itemId, bn.id, rev)) continue;
-    const src = dsStrOf(b['source'], dsStrOf(b['source_plugin'], 'triage')).trim() || 'triage';
+    const bSnz = Math.max(dsNumOf(b['snoozed_until_ms'], 0), dsNumOf(b['deferred_until_ms'], 0));
+    if (bSnz > now) { foldExpiry(bSnz); extraSnoozedCount += 1; continue; }
     const tid = dsStrOf(b['thread_id']).trim(), ch = briefChOf(bn);
     const route = safeRoute(dsStrOf(b['route']).trim(), src === 'flywheel' ? '/?view=flywheel' : (tid ? `/?view=chat&thread=${encodeURIComponent(tid)}` : '/?view=flywheel'));
     const since = Math.max(0, dsNumOf(b['updated_at_ms'], dsNumOf(b['created_at'], bn.updated_at)));
@@ -1519,6 +1541,7 @@ export function buildBriefPayload(
       detail: { ...(dsIsRec(b['context']) ? { context: b['context'] } : {}), ...(dsStrOf(b['external_url']) ? { external_url: b['external_url'] } : {}) },
     });
   }
+  appendBriefContributors(decide, sources, isSnoozedInSet, { tasks, bindings, inbox, now, principal: ctx.principal, storeId: ctx.storeId });
   return {
     ok: true,
     schema_version: 1,
@@ -1535,48 +1558,4 @@ export function buildBriefPayload(
     next_expiry_ms: minExpiryMs,
     decide,
   };
-}
-
-export function buildModelCatalog(
-  rows: readonly Record<string, unknown>[],
-  runtimes: readonly StoreRawNode[],
-): Record<string, unknown>[] {
-  const byId = new Map<string, Record<string, unknown>>();
-  for (const r of rows) {
-    const id = dsStrOf(r['id']).trim();
-    if (!id) continue;
-    const meta = dsIsRec(r['meta']) ? r['meta'] : null;
-    const label = dsStrOf(r['display_name']).trim() || dsStrOf(r['label']).trim() || id;
-    const provider = dsStrOf(r['provider']).trim();
-    const tier = dsStrOf(r['tier']).trim();
-    const status = dsStrOf(r['status']).trim();
-    const src = dsStrOf(r['source_plugin']).trim() || dsStrOf(meta?.['source_plugin']).trim() || 'models';
-    const av = r['available'];
-    const available = av !== false && av !== 0;
-    byId.set(id, {
-      id,
-      label,
-      source_plugin: src,
-      ...(provider ? { provider } : {}),
-      ...(tier ? { tier } : {}),
-      ...(status ? { status } : {}),
-      available,
-      sources: [src],
-    });
-  }
-  for (const n of runtimes) {
-    const src = dsStrOf(n.body['plugin_id'], 'agents').trim() || 'agents';
-    for (const raw of dsStrArr(n.body['models'])) {
-      const id = raw.trim();
-      if (!id) continue;
-      const prev = byId.get(id);
-      if (prev) {
-        const srcs = Array.isArray(prev['sources']) ? prev['sources'] as string[] : [dsStrOf(prev['source_plugin'], src)];
-        if (!srcs.includes(src)) prev['sources'] = [...srcs, src];
-      } else {
-        byId.set(id, { id, label: id, source_plugin: src, available: true, sources: [src] });
-      }
-    }
-  }
-  return [...byId.values()];
 }

@@ -597,6 +597,11 @@ const FORBIDDEN_OUTER_PUSH_KEYS: ReadonlySet<string> = new Set([
   'kind',
 ]);
 
+/** Validate a Workbench space (`store`) ID against `/^[a-z0-9][a-z0-9._-]{0,63}$/`, excluding reserved `"all"`. */
+export function isValidWorkbenchSpaceId(value: string): boolean {
+  return value !== 'all' && WORKBENCH_SPACE_ID_RE.test(value);
+}
+
 export interface InstanceRoute {
   readonly store?: string;
   readonly view: string;
@@ -615,7 +620,7 @@ export function parseInstanceRoute(raw: unknown): InstanceRoute | null {
   if (
     store !== undefined &&
     store !== null &&
-    (typeof store !== 'string' || store === 'all' || !WORKBENCH_SPACE_ID_RE.test(store))
+    (typeof store !== 'string' || !isValidWorkbenchSpaceId(store))
   ) {
     return null;
   }

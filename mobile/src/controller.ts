@@ -48,6 +48,7 @@ import {
   formatShortCodeInput,
   isPairErrorCode,
   isPairingUriCandidate,
+  isValidWorkbenchSpaceId,
   normalizeDeviceLabel,
   normalizeShortCode,
   parseDecryptedPushPlaintext,
@@ -256,7 +257,9 @@ export interface ZoneAControllerOptions {
   readonly signal?: AbortSignal;
   readonly storage?: StorageLike | null;
   readonly fetch?: typeof fetch;
-  readonly onWipeSpacePartition?: (args: SpaceRevokedWipeArgs) => Promise<void> | void;
+  readonly onWipeSpacePartition?: (
+    args: SpaceRevokedWipeArgs,
+  ) => Promise<{ readonly wiped: boolean } | void> | { readonly wiped: boolean } | void;
   readonly onRegisterOidcCredential?: (pairingId: string, exchange: OidcExchangeSuccess) => Promise<void> | void;
 }
 
@@ -297,7 +300,9 @@ export class ZoneAController {
   readonly #autoOpenOnBoot: boolean;
   readonly #storage: StorageLike | null;
   readonly #fetch: typeof fetch | undefined;
-  readonly #onWipeSpacePartition: ((args: SpaceRevokedWipeArgs) => Promise<void> | void) | undefined;
+  readonly #onWipeSpacePartition: (
+    args: SpaceRevokedWipeArgs,
+  ) => Promise<{ readonly wiped: boolean } | void> | { readonly wiped: boolean } | void;
   readonly #onRegisterOidcCredential: ((pairingId: string, exchange: OidcExchangeSuccess) => Promise<void> | void) | undefined;
   readonly #listeners = new Set<(state: ZoneAState) => void>();
   readonly #credentialIds = new Set<string>();
@@ -354,7 +359,9 @@ export class ZoneAController {
     this.#autoOpenOnBoot = opts.autoOpenOnBoot ?? true;
     this.#storage = opts.storage ?? null;
     this.#fetch = opts.fetch;
-    this.#onWipeSpacePartition = opts.onWipeSpacePartition;
+    this.#onWipeSpacePartition =
+      opts.onWipeSpacePartition ??
+      ((args) => this.#bridge.wipeInstanceSpace(args.pairingId, args.storeId));
     this.#onRegisterOidcCredential = opts.onRegisterOidcCredential;
     this.#unsubscribeBridge = this.#bridge.onEvent(
       (ev) => {
@@ -2417,7 +2424,7 @@ export class ZoneAController {
   ): Promise<{ readonly wiped: boolean; readonly purgedKeys: number }> {
     const key = pairingIdRaw.toLowerCase();
     const storeId = storeIdRaw.trim().toLowerCase();
-    if (!storeId || storeId === 'default' || storeId === 'personal') {
+    if (!isValidWorkbenchSpaceId(storeId) || storeId === 'default' || storeId === 'personal') {
       return { wiped: false, purgedKeys: 0 };
     }
     const inst = this.#registry.instances.find((i) => i.pairing_id === key);
@@ -2439,24 +2446,33 @@ export class ZoneAController {
       storeId,
       pairingId: key,
     });
-    await this.#onWipeSpacePartition?.({
-      pairingId: key,
-      instanceId: inst.instance_id,
-      principalHash,
-      storeId,
-    });
+    let wiped = true;
+    try {
+      const wipeRes = await this.#onWipeSpacePartition({
+        pairingId: key,
+        instanceId: inst.instance_id,
+        principalHash,
+        storeId,
+      });
+      if (wipeRes !== undefined && wipeRes.wiped !== true) {
+        wiped = false;
+      }
+    } catch {
+      wiped = false;
+    }
     const next = purgeRevokedSpaceFromInstance(this.#registry, key, storeId);
     if (next !== this.#registry) {
       await this.#persistRegistry(next);
     }
     this.#notice = {
       tone: 'warning',
-      message:
-        opts.reason?.trim() ||
-        `Access to shared space "${storeId}" was revoked; cached state for that space was cleared.`,
+      message: wiped
+        ? opts.reason?.trim() ||
+          `Access to shared space "${storeId}" was revoked; cached state for that space was cleared.`
+        : `Access to shared space "${storeId}" was revoked; local state was cleared, but native and background cleanup could not be confirmed.`,
     };
     this.#emit();
-    return { wiped: true, purgedKeys };
+    return { wiped, purgedKeys };
   }
 
   /**
@@ -2529,8 +2545,16 @@ export class ZoneAController {
     if (postWake.headSeq !== undefined) {
       this.#wakeDeltaSinceByPairing.set(key, postWake.headSeq);
     }
+    let unconfirmedWipeNotice: ZoneANotice | null = null;
     for (const revokedStore of postWake.revokedStores) {
-      await this.handleSpaceRevoked(key, revokedStore);
+      const wipeRes = await this.handleSpaceRevoked(key, revokedStore);
+      if (!wipeRes.wiped && this.isSpaceRevoked(key, revokedStore) && this.#notice) {
+        unconfirmedWipeNotice = this.#notice;
+      }
+    }
+    if (unconfirmedWipeNotice && this.#notice !== unconfirmedWipeNotice) {
+      this.#notice = unconfirmedWipeNotice;
+      this.#emit();
     }
     if (postWake.authExpired) {
       this.#statuses.set(key, 'Re-pair required');

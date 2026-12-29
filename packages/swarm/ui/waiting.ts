@@ -88,6 +88,7 @@ export interface WaitingApiClient {
     readonly nodeId: string;
     readonly remove: readonly string[];
     readonly reason?: string;
+    readonly cancelLinkedDecision?: boolean;
     readonly storeId?: string;
     readonly signal?: AbortSignal;
   }): Promise<WaitMutationResult>;
@@ -405,9 +406,9 @@ export function createHttpWaitingApi(opts: {
       if (!r.data) throw new Error('Invalid /api/waiting payload');
       return r.data;
     },
-    async clearNode({ nodeId, remove, reason, storeId, signal: sig }) {
+    async clearNode({ nodeId, remove, reason, cancelLinkedDecision, storeId, signal: sig }) {
       const cl = getCl(), url = withSid(`/api/nodes/${encodeURIComponent(nodeId)}/waiting`, storeId);
-      const body = JSON.stringify({ remove, reason: reason || 'cleared' });
+      const body = JSON.stringify({ remove, reason: reason || 'cleared', ...(cancelLinkedDecision ? { cancel_linked_decision: true } : {}) });
       for (let i = 0; i < 2; i++) {
         const res = await swarmFetch(cl, url, {
           method: 'POST', cache: 'no-store', body,
@@ -416,7 +417,14 @@ export function createHttpWaitingApi(opts: {
         });
         if (res.status === 401) wipeSwarmAuth(cacheOf(), storeId);
         if (res.status === 404) return { nodeId, version: 0, changed: false, waitingOn: EMPTY_ARR, notFound: true };
-        if (res.status === 409 && i === 0) continue;
+        if (res.status === 409) {
+          const eb: unknown = await res.json().catch(() => null);
+          const did = isRec(eb) && typeof eb['decision_id'] === 'string' ? eb['decision_id'].trim() : '';
+          if (did) {
+            throw Object.assign(new Error(`POST ${url} failed (409)`), { status: 409, decisionId: did, code: isRec(eb) ? eb['code'] : undefined });
+          }
+          if (i === 0) continue;
+        }
         if (!res.ok) {
           if (res.status === 409) invalidateSwarmGet(cl, '/api/waiting');
           throw Object.assign(new Error(`POST ${url} failed (${res.status})`), { status: res.status });
@@ -707,7 +715,7 @@ export function createWaitingStore(init: WaitingStoreConfig = {}): WaitingStore 
     return detach;
   };
 
-  const clearOne = (nodeId: string, targets: readonly string[], reason: string | undefined, sid: string): Promise<boolean> => {
+  const clearOne = (nodeId: string, targets: readonly string[], reason: string | undefined, sid: string, onDec?: (did: string, nid: string) => void): Promise<boolean> => {
     const remove = uniqSort(targets);
     if (!nodeId || !remove.length) return Promise.resolve(true);
     const key = `${sid}\0${nodeId}\0${remove.join(',')}`, hit = clearing.get(key);
@@ -737,7 +745,9 @@ export function createWaitingStore(init: WaitingStoreConfig = {}): WaitingStore 
         if (epoch === ep) {
           const cur = state.peek();
           state.value = frz({ ...cur, pendingClears: dropKeys(cur.pendingClears, keys) });
-          if ((e as { status?: unknown } | null)?.status === 409) void runRefresh(sid || 'default', true, true);
+          const er = e as { status?: unknown; decisionId?: unknown } | null;
+          if (typeof er?.decisionId === 'string' && er.decisionId) onDec?.(er.decisionId, nodeId);
+          else if (er?.status === 409) void runRefresh(sid || 'default', true, true);
         }
         return false;
       }
@@ -762,14 +772,19 @@ export function createWaitingStore(init: WaitingStoreConfig = {}): WaitingStore 
       if (s) wt = s.open('Clearing wait\u2026');
       else void loadToasts().then(() => { if (!done && epoch === ep) wt = scopeOf(d)?.open('Clearing wait\u2026') ?? null; });
     }
-    const ok = (await Promise.all(Array.from(grp, ([n, ts]) => clearOne(n, ts, opts?.reason, sid)))).every(Boolean);
+    let linkedDec = '';
+    const ok = (await Promise.all(Array.from(grp, ([n, ts]) => clearOne(n, ts, opts?.reason, sid, (did, nid) => {
+      linkedDec = did;
+      const CE = opts?.doc?.defaultView?.CustomEvent ?? (typeof CustomEvent === 'function' ? CustomEvent : null);
+      if (opts?.doc && CE) opts.doc.dispatchEvent(new CE('imp:open-decision', { bubbles: true, detail: { decisionId: did, nodeId: nid } }));
+    })))).every(Boolean);
     done = true;
     if (d) {
       const fin = (): void => {
         if (epoch !== ep) { toastScopes.get(d)?.dismiss(wt); return; }
         scopeOf(d)?.settle(wt, ok
           ? { message: 'Wait cleared', tone: 'neutral', durationMs: 2_000 }
-          : { message: 'Could not clear wait', tone: 'warn', durationMs: 2_500 });
+          : { message: linkedDec ? 'Resolve or cancel linked decision first' : 'Could not clear wait', tone: 'warn', durationMs: 2_500 });
       };
       if (mkToasts) fin(); else if (epoch === ep) void loadToasts().then(fin);
     }

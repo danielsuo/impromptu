@@ -1,7 +1,7 @@
 // Bounded direct-Store client (`/api/v1/{query,read,commit}`) and `cos/control` caller.
 // Zero interval polling; every Store read clamps `limit <= 200`.
 
-import { type CommandCommitTransport, type CommandDoor, dispatchCommand } from '@imp/core/commands';
+import { type CommandDoor, type ProtocolVerbTransport, dispatchCommand, dispatchProtocolVerb } from '@imp/core/commands';
 import { type ImpClient, getDefaultImpClient } from '@imp/core/host/client';
 import type { JsonObject } from '@imp/core/idb';
 import {
@@ -356,7 +356,7 @@ export async function sendCosControl(
     : `agent:${rawAssignee}`;
   let outData: Record<string, unknown> = {};
   let headSeq = 0;
-  const transport: CommandCommitTransport = {
+  const transport: ProtocolVerbTransport = {
     async commit(creq, sig) {
       const { resp, data } = await postJson(
         fx,
@@ -372,34 +372,63 @@ export async function sendCosControl(
       headSeq = readSeq(resp, data) ?? 0;
       return { ok: true, headSeq };
     },
-  };
-  const dispatched = await dispatchCommand(
-    transport,
-    {
-      storeId: opts.storeId?.trim() || 'default',
-      op: COS_CONTROL_COMMAND,
-      door,
-      params: { ...req } as unknown as JsonObject,
-      ...(req.client_op_id ? { clientOpId: req.client_op_id } : {}),
-      assignee,
-      ...(req.scope_id && isValidScopeEnvelopeId(req.scope_id)
-        ? { extraTags: [`scope_id:${req.scope_id}`] }
-        : {}),
-      ...(door === 'one_way'
-        ? {
-            approval: {
-              approvedBy: req.caller_principal,
-              ...(opts.now ? { approvedAtMs: opts.now() } : {}),
-            },
-          }
-        : {}),
+    async read(_s, q, sig) {
+      if (q.kind !== 'node') return { kind: 'node', node: null, asOfSeq: 0 } as never;
+      const { data } = await postJson(fx, `${base}/api/v1/read`, { op: 'read', read: { Node: { id: q.id } } }, sig);
+      const res = isRecord(data['result']) ? data['result'] : {};
+      return { kind: 'node', node: isRecord(res['Node']) ? parseRawNode(res['Node']) : null, asOfSeq: 0 } as never;
     },
-    signal,
-  );
+  };
+  const extraTags = req.scope_id && isValidScopeEnvelopeId(req.scope_id) ? [`scope_id:${req.scope_id}`] : undefined;
+  const approval = door === 'one_way'
+    ? { approvedBy: req.caller_principal, ...(opts.now ? { approvedAtMs: opts.now() } : {}) }
+    : undefined;
+  const targetRef = req.draft_id?.trim() || req.run_id?.trim() || (req.scope_id ? cosScopePolicyNodeId(req.scope_id) : '');
+  const expRev = req.expected_version;
+  let commandId: `cmd:${string}` | undefined;
+  let clientOpId: string;
+  if (targetRef && typeof expRev === 'number' && Number.isSafeInteger(expRev) && expRev > 0) {
+    const vr = await dispatchProtocolVerb(
+      transport,
+      {
+        storeId: opts.storeId?.trim() || 'default',
+        verb: 'cos.control',
+        target_ref: targetRef,
+        expected_rev: expRev,
+        door,
+        params: { ...req } as unknown as JsonObject,
+        ...(req.client_op_id ? { clientOpId: req.client_op_id } : {}),
+        assignee,
+        ...(extraTags ? { extraTags } : {}),
+        ...(approval ? { confirmed: true, approval } : {}),
+      },
+      signal,
+    );
+    if (!vr.ok) throw new CosApiError(vr.message, vr.status, false);
+    commandId = vr.commandId;
+    clientOpId = vr.clientOpId;
+  } else {
+    const dispatched = await dispatchCommand(
+      transport,
+      {
+        storeId: opts.storeId?.trim() || 'default',
+        op: COS_CONTROL_COMMAND,
+        door,
+        params: { ...req } as unknown as JsonObject,
+        ...(req.client_op_id ? { clientOpId: req.client_op_id } : {}),
+        assignee,
+        ...(extraTags ? { extraTags } : {}),
+        ...(approval ? { approval } : {}),
+      },
+      signal,
+    );
+    commandId = dispatched.commandId;
+    clientOpId = dispatched.clientOpId;
+  }
   if (isRecord(outData['receipt'])) return parseCosControlResp(outData);
   const undo = defaultUndoHint(req);
   const touched = [
-    dispatched.commandId,
+    ...(commandId ? [commandId] : []),
     ...(req.draft_id ? [req.draft_id] : []),
     ...(req.run_id ? [req.run_id] : []),
   ];
@@ -408,7 +437,7 @@ export async function sendCosControl(
     action: req.action,
     changed: true,
     receipt: {
-      op_id: dispatched.clientOpId,
+      op_id: clientOpId,
       store_seq: headSeq,
       door,
       actor: req.caller_principal,
@@ -416,4 +445,70 @@ export async function sendCosControl(
       ...(undo ? { undo } : {}),
     },
   });
+}
+
+export interface CosCommitmentUpdateReq {
+  readonly commitment_id: string;
+  readonly caller_principal: string;
+  readonly provenance: 'directive';
+  readonly expected_version: number;
+  readonly snoozed_until_ms?: number | null;
+  readonly resolved_at_ms?: number | null;
+  readonly scope_id?: string;
+  readonly client_op_id?: string;
+}
+
+/** Dispatches a CAS-pinned `cos.commitment.update` protocol verb over Direct-Store `/api/v1/commit`. */
+export async function sendCosCommitmentUpdate(
+  opts: CosApiOptions,
+  req: CosCommitmentUpdateReq,
+  signal: AbortSignal,
+): Promise<{ readonly ok: true; readonly clientOpId: string; readonly commandId?: `cmd:${string}`; readonly headSeq: number }> {
+  const fx = resolveFetch(opts);
+  const base = normPrefix(opts.storeBaseUrl);
+  let headSeq = 0;
+  const transport: ProtocolVerbTransport = {
+    async commit(creq, sig) {
+      const { resp, data } = await postJson(
+        fx,
+        `${base}/api/v1/commit`,
+        { preconditions: creq.preconditions, ops: creq.ops, client_op_id: creq.clientOpId },
+        sig,
+      );
+      headSeq = readSeq(resp, data) ?? 0;
+      return { ok: true, headSeq };
+    },
+    async read(_s, q, sig) {
+      if (q.kind !== 'node') return { kind: 'node', node: null, asOfSeq: 0 } as never;
+      const { data } = await postJson(fx, `${base}/api/v1/read`, { op: 'read', read: { Node: { id: q.id } } }, sig);
+      const res = isRecord(data['result']) ? data['result'] : {};
+      return { kind: 'node', node: isRecord(res['Node']) ? parseRawNode(res['Node']) : null, asOfSeq: 0 } as never;
+    },
+  };
+  const params: Record<string, unknown> = {
+    commitment_id: req.commitment_id,
+    caller_principal: req.caller_principal,
+    provenance: req.provenance,
+    expected_version: req.expected_version,
+    ...(req.snoozed_until_ms !== undefined ? { snoozed_until_ms: req.snoozed_until_ms } : {}),
+    ...(req.resolved_at_ms !== undefined ? { resolved_at_ms: req.resolved_at_ms } : {}),
+  };
+  const vr = await dispatchProtocolVerb(
+    transport,
+    {
+      storeId: opts.storeId?.trim() || 'default',
+      verb: 'cos.commitment.update',
+      target_ref: req.commitment_id,
+      expected_rev: req.expected_version,
+      door: 'two_way',
+      assignee: 'agent:cos',
+      params: params as JsonObject,
+      ...(req.client_op_id ? { clientOpId: req.client_op_id } : {}),
+      ...(req.scope_id && isValidScopeEnvelopeId(req.scope_id) ? { extraTags: [`scope_id:${req.scope_id}`] } : {}),
+      ...(opts.now ? { nowMs: opts.now() } : {}),
+    },
+    signal,
+  );
+  if (!vr.ok) throw new CosApiError(vr.message, vr.status, false);
+  return { ok: true, clientOpId: vr.clientOpId, ...(vr.commandId ? { commandId: vr.commandId } : {}), headSeq };
 }

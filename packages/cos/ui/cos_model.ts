@@ -752,6 +752,7 @@ export function projectCockpit(snap: CosRawSnapshot, opts: CosProjectOptions): C
     const draftId = optStr(node.body['draft_id']);
     if (draftId) draftCanEdit.set(draftId, optStr(node.body['on_edit']) !== null);
     if (!matches(scopeId) || isSnoozed(node, nowMs, overlay)) continue;
+    if (optNum(node.body['resolved_at_ms']) !== null) continue;
     if (draftId && overlay?.hiddenDrafts.has(draftId)) continue;
     const st = statusOf(node, 'pending');
     if (CLOSED_INBOX.has(st)) continue;

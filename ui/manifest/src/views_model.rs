@@ -29,6 +29,15 @@ pub const MAX_PAGE_ID_LEN: usize = 32;
 pub const MAX_DOC_ID_LEN: usize = 96;
 pub const MAX_NODE_ID_LEN: usize = 64;
 
+// Case 1 `view_overlay` / `presents` bounds (`specs/canonical-view-state.md`).
+pub const MAX_VIEW_OVERLAY_BYTES: usize = 16 * 1024;
+pub const MAX_OVERLAY_TITLE_CHARS: usize = 160;
+pub const MAX_OVERLAY_SUMMARY_CHARS: usize = 1_000;
+pub const MAX_OVERLAY_BULLETS: usize = 8;
+pub const MAX_OVERLAY_BULLET_CHARS: usize = 240;
+pub const MAX_OVERLAY_GROUP_KEY_CHARS: usize = 64;
+pub const MAX_OVERLAY_VISUAL_CHARS: usize = 64;
+
 pub const MIN_SPLIT_RATIO: f64 = 0.20;
 pub const MAX_SPLIT_RATIO: f64 = 0.80;
 

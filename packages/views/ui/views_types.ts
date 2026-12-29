@@ -1,7 +1,6 @@
 // Views UI wire contracts and Direct-Store (/api/v1/*) Option B adapter.
 
 import type { FrameHostBridge, FrameProtocol } from '@imp/components/frame';
-import { dispatchCommand } from '@imp/core/commands';
 import { type Capability, clampTaintedManifest, isReadOnlyCapability } from '@imp/core/doors';
 import type { ImpClient } from '@imp/core/host/client';
 import type { CommitOp, Handle, NodeRecord, Precondition } from '@imp/core/idb';
@@ -1227,12 +1226,15 @@ interface DirectTransportShape extends SyncTransport {
 }
 
 const enc = encodeURIComponent;
-const isRec = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
-const isArr = Array.isArray;
-const strOf = (v: unknown): string => (typeof v === 'string' ? v : '');
-const numOf = (v: unknown, fb = 0): number => (typeof v === 'number' && Number.isFinite(v) ? v : fb);
-const strArr = (v: unknown): string[] => (isArr(v) ? v.filter((x): x is string => typeof x === 'string') : []);
-const defErr: ViewsDirectErrorFactory = (code, msg, status) => Object.assign(new Error(msg), { code, status });
+const O = Object, isArr = Array.isArray;
+const isS = (v: unknown): v is string => typeof v === 'string';
+const isN = (v: unknown): v is number => typeof v === 'number';
+const isB = (v: unknown): v is boolean => typeof v === 'boolean';
+const isRec = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === 'object' && !isArr(v);
+const strOf = (v: unknown): string => (isS(v) ? v : '');
+const numOf = (v: unknown, fb = 0): number => (isN(v) && Number.isFinite(v) ? v : fb);
+const strArr = (v: unknown): string[] => (isArr(v) ? v.filter((x): x is string => isS(x)) : []);
+const defErr: ViewsDirectErrorFactory = (code, msg, status) => O.assign(new Error(msg), { code, status });
 
 export const CACHEABLE_SOURCES = new Set<string>(['nodes', 'table', 'edges', 'markdown']);
 export const nonCacheableRenders = new WeakSet<object>();
@@ -1244,7 +1246,7 @@ export function isClassRenderCacheable(c: ViewClassBody | undefined): boolean {
   if (!c) return true;
   if (c.tainted === true || c.ring === 'ring3b' || c.paradigm === 'imp.frame@1' || c.capabilities?.tainted === true || hasSpecRpc(c.spec)) return false;
   const sr = c.data_ownership?.shared_reads;
-  return sr === undefined || (isArr(sr) && sr.every((s) => isRec(s) && typeof s['kind'] === 'string' && CACHEABLE_SOURCES.has(s['kind'])));
+  return sr === undefined || (isArr(sr) && sr.every((s) => isRec(s) && isS(s['kind']) && CACHEABLE_SOURCES.has(s['kind'])));
 }
 
 const DS_ID = /^[a-z0-9][a-z0-9_-]{0,31}$/, DS_REL = /^(?:\/[A-Za-z0-9._-]+)*\/stores\/[a-z0-9][a-z0-9_-]{0,31}$/, DS_BASE = /\/stores\/[^/?#]+$/;
@@ -1307,7 +1309,7 @@ export const v1Path = (client: ViewsHttpClient, sid: string, seg: string, host?:
 const normV1Err = (err: unknown, mkErr: ViewsDirectErrorFactory): Error => {
   if (err instanceof Error && err.name === 'AbortError') return err;
   const r = isRec(err) ? err : {};
-  const status = typeof r['status'] === 'number' ? r['status'] : 0;
+  const status = isN(r['status']) ? r['status'] : 0;
   const rawCode = strOf(r['code']);
   const code = status === 401
     ? 'auth_required'
@@ -1323,7 +1325,7 @@ const normV1Err = (err: unknown, mkErr: ViewsDirectErrorFactory): Error => {
 const canonJson = (v: unknown): string => {
   if (v === null || typeof v !== 'object') return JSON.stringify(v) ?? 'null';
   if (Array.isArray(v)) return `[${v.map(canonJson).join(',')}]`;
-  const ks = Object.keys(v as Record<string, unknown>).sort();
+  const ks = O.keys(v as Record<string, unknown>).sort();
   return `{${ks.map((k) => `${JSON.stringify(k)}:${canonJson((v as Record<string, unknown>)[k])}`).join(',')}}`;
 };
 
@@ -1394,11 +1396,11 @@ const clampDocReadOnly = (doc: UiDocument): UiDocument => {
   const strip = (node: UiNode): UiNode => {
     const { on: rawOn, children, each, ...rest } = node;
     const on = rawOn
-      ? Object.fromEntries(Object.entries(rawOn).filter(([, b]) => 'command' in b && keep.has(b.command)))
+      ? Object.fromEntries(O.entries(rawOn).filter(([, b]) => 'command' in b && keep.has(b.command)))
       : undefined;
     return {
       ...rest,
-      ...(on && Object.keys(on).length ? { on } : {}),
+      ...(on && O.keys(on).length ? { on } : {}),
       ...(children ? { children: children.map(strip) } : {}),
       ...(each ? { each: { ...each, template: strip(each.template) } } : {}),
     };
@@ -1406,7 +1408,7 @@ const clampDocReadOnly = (doc: UiDocument): UiDocument => {
   return {
     ...doc,
     commands: cmds,
-    root: typeof doc.root === 'string' ? doc.root : strip(doc.root),
+    root: isS(doc.root) ? doc.root : strip(doc.root),
     ...(doc.nodes ? { nodes: doc.nodes.map(strip) } : {}),
     ...(doc.capabilities ? { capabilities: clampTaintedManifest({ ...doc.capabilities, tainted: true }) } : {}),
   };
@@ -1423,19 +1425,19 @@ function compileViewSpecClient(
 ): UiDocument {
   const rawParams = isRec(spec['params']) ? spec['params'] : {};
   const params: Record<string, { readonly default: string; readonly url?: boolean }> = {};
-  for (const [k, v] of Object.entries(rawParams)) {
+  for (const [k, v] of O.entries(rawParams)) {
     if (!isRec(v)) continue;
     const dv = v['default'];
-    const defStr = typeof dv === 'string' ? dv : (typeof dv === 'number' || typeof dv === 'boolean' ? String(dv) : '');
-    params[k] = { default: defStr, ...(typeof v['url'] === 'boolean' && { url: v['url'] }) };
+    const defStr = isS(dv) ? dv : (isN(dv) || isB(dv) ? String(dv) : '');
+    params[k] = { default: defStr, ...(isB(v['url']) && { url: v['url'] }) };
   }
   const rawSources = isRec(spec['sources']) ? spec['sources'] : {};
   const queries: Record<string, QuerySpec> = {};
   const form: Record<string, { readonly default: JsonValue }> = {};
-  for (const [k, v] of Object.entries(preFetchedForm)) form[k] = { default: v };
+  for (const [k, v] of O.entries(preFetchedForm)) form[k] = { default: v };
   const reads: string[] = [];
   const caps = new Set<Capability>(['ui.read']);
-  for (const [name, src] of Object.entries(rawSources)) {
+  for (const [name, src] of O.entries(rawSources)) {
     if (!isRec(src) || !isRec(src['read'])) continue;
     const rd = src['read'];
     if (isRec(rd['Nodes'])) {
@@ -1444,33 +1446,39 @@ function compileViewSpecClient(
       for (const t of [...tags, ...anyTags]) { reads.push(t); caps.add(`state.read:${t}`); }
       queries[name] = {
         kind: 'nodes',
-        ...(typeof nd['owner'] === 'string' && { owner: nd['owner'] }),
+        ...(isS(nd['owner']) && { owner: nd['owner'] }),
         ...(tags.length && { tags }),
         ...(anyTags.length && { anyTags }),
         ...(excludeTags.length && { excludeTags }),
-        ...(typeof nd['limit'] === 'number' && { limit: nd['limit'] }),
+        ...(isN(nd['limit']) && { limit: nd['limit'] }),
       };
-    } else if (isRec(rd['TableQuery']) && typeof rd['TableQuery']['table'] === 'string') {
+    } else if (isRec(rd['TableQuery']) && isS(rd['TableQuery']['table'])) {
       const tq = rd['TableQuery'], tbl = tq['table'] as string;
       reads.push(tbl); caps.add(`state.read:${tbl}`);
       const qObj = isRec(tq['query']) ? tq['query'] : {};
-      queries[name] = { kind: 'table', table: tbl, ...(typeof qObj['limit'] === 'number' && { limit: qObj['limit'] }) };
+      queries[name] = { kind: 'table', table: tbl, ...(isN(qObj['limit']) && { limit: qObj['limit'] }) };
     }
   }
+  if (isRec(spec['presents'])) form['_presents'] = { default: spec['presents'] as JsonObject };
   const cmds: DeclarativeCommand[] = [];
   const rawActs = isRec(spec['actions']) ? spec['actions'] : {};
   if (!tainted && !frozen) {
-    for (const [aid, act] of Object.entries(rawActs)) {
-      if (!isRec(act) || typeof act['target'] !== 'string') continue;
-      const door = act['door'] === 'read' || act['door'] === 'one-way' ? act['door'] : 'two-way';
-      const cap = (strOf(act['capability']) || 'ui.read') as Capability;
+    for (const [aid, act] of O.entries(rawActs)) {
+      if (!isRec(act)) continue;
+      const bd = isRec(act['binding']) ? act['binding'] : null;
+      const method = bd ? strOf(bd['verb']) : strOf(act['target']);
+      if (!method) continue;
+      const door = act['door'] === 'read' ? 'read' : (act['door'] === 'one-way' || act['door'] === 'one_way' ? 'one-way' : 'two-way');
+      const cap = (strOf(act['capability']) || (bd ? `plugin.action:${method}` : 'ui.read')) as Capability;
+      if (bd) caps.add(cap);
+      const args = (bd ? { target_ref: bd['target_ref'], expected_rev: bd['expected_rev'], params: isRec(bd['params']) ? bd['params'] : {} } : (isRec(act['args']) ? act['args'] : {})) as Record<string, JsonValue>;
       cmds.push({
         id: aid,
         title: strOf(act['label']) || aid,
         description: strOf(act['label']) || aid,
         door,
         capabilities: [cap],
-        op: { call: { method: act['target'], args: (isRec(act['args']) ? act['args'] : {}) as Record<string, JsonValue> } },
+        op: { call: { method, args } },
       });
     }
   }
@@ -1514,11 +1522,11 @@ function compileViewSpecClient(
   const doc: UiDocument = {
     schemaVersion: 1,
     id: strOf(spec['id']) || clsId || 'view',
-    ...(typeof spec['title'] === 'string' ? { title: spec['title'] } : cls ? { title: cls.title } : {}),
+    ...(isS(spec['title']) ? { title: spec['title'] } : cls ? { title: cls.title } : {}),
     capabilities: { capabilities: [...caps], ...(reads.length && { reads }) },
-    ...(Object.keys(queries).length && { queries }),
-    ...(Object.keys(form).length && { form }),
-    ...(Object.keys(params).length && { params }),
+    ...(O.keys(queries).length && { queries }),
+    ...(O.keys(form).length && { form }),
+    ...(O.keys(params).length && { params }),
     ...(cmds.length && { commands: cmds }),
     root,
   };
@@ -1564,7 +1572,7 @@ async function v1ReadRaw(
   }
   if (tr && isRec(read)) {
     try {
-      if (isRec(read['Node']) && typeof read['Node']['id'] === 'string') {
+      if (isRec(read['Node']) && isS(read['Node']['id'])) {
         const res = await tr.read(sid, { kind: 'node', id: read['Node']['id'] }, sig);
         return { Node: res.kind === 'node' ? res.node : null };
       }
@@ -1575,19 +1583,19 @@ async function v1ReadRaw(
           ...(isArr(nd['tags']) && { tags: strArr(nd['tags']) }),
           ...(isArr(nd['any_tags']) && { anyTags: strArr(nd['any_tags']) }),
           ...(isArr(nd['exclude_tags']) && { excludeTags: strArr(nd['exclude_tags']) }),
-          ...(typeof nd['limit'] === 'number' && { limit: nd['limit'] }),
+          ...(isN(nd['limit']) && { limit: nd['limit'] }),
         }, sig);
         return { Nodes: res.kind === 'nodes' ? res.items : [] };
       }
       if (isRec(read['Edges'])) {
         const ed = read['Edges'];
-        const src = typeof ed['src'] === 'string' ? ed['src'] : '';
-        const dst = typeof ed['dst'] === 'string' ? ed['dst'] : '';
+        const src = isS(ed['src']) ? ed['src'] : '';
+        const dst = isS(ed['dst']) ? ed['dst'] : '';
         const res = await tr.read(sid, {
           kind: 'edges',
           nodeId: src || dst,
           dir: src ? 'out' : 'in',
-          ...(typeof ed['kind'] === 'string' && { edgeKind: ed['kind'] }),
+          ...(isS(ed['kind']) && { edgeKind: ed['kind'] }),
         }, sig);
         return { Edges: res.kind === 'edges' ? res.edges : [] };
       }
@@ -1713,14 +1721,14 @@ function buildMergedInstance(
     id: tid,
     class_id: strOf(body['class_id']),
     upgrade_policy: body['upgrade_policy'] === 'pin_version' ? 'pin_version' : 'follow_latest',
-    ...(typeof body['pinned_class_version'] === 'number' && { pinned_class_version: body['pinned_class_version'] }),
+    ...(isN(body['pinned_class_version']) && { pinned_class_version: body['pinned_class_version'] }),
     surface: (strOf(body['surface']) as ViewSurface) || 'grid',
     placement: {
       workbench_id: strOf(body['workbench_id']) || 'default',
-      ...(typeof body['workbench_scope'] === 'string' && { workbench_scope: body['workbench_scope'] as WorkbenchScope }),
-      ...(typeof body['container_id'] === 'string' && { container_id: body['container_id'] }),
-      ...(typeof body['page_slug'] === 'string' && { page_slug: body['page_slug'] }),
-      ...(typeof body['page_nav'] === 'string' && { page_nav: body['page_nav'] as PageNavMode }),
+      ...(isS(body['workbench_scope']) && { workbench_scope: body['workbench_scope'] as WorkbenchScope }),
+      ...(isS(body['container_id']) && { container_id: body['container_id'] }),
+      ...(isS(body['page_slug']) && { page_slug: body['page_slug'] }),
+      ...(isS(body['page_nav']) && { page_nav: body['page_nav'] as PageNavMode }),
       order: numOf(body['order']),
       ...(isRec(body['grid']) && { grid: body['grid'] as unknown as GridPlacement }),
       size_slot: (strOf(body['size_slot']) as SizeSlot) || 'md',
@@ -1730,36 +1738,36 @@ function buildMergedInstance(
     param_values: (isRec(body['param_values']) ? body['param_values'] : {}) as JsonObject,
     filter_state: (isRec(body['filter_state']) ? body['filter_state'] : {}) as JsonObject,
     ...(isArr(body['link_bindings']) && { link_bindings: body['link_bindings'] as unknown as readonly ParamLinkBinding[] }),
-    ...(typeof body['title_override'] === 'string' && { title_override: body['title_override'] }),
+    ...(isS(body['title_override']) && { title_override: body['title_override'] }),
     lifecycle: 'active',
   };
   if (op === 'inst.create') {
-    return { next: base, ...(typeof body['follows_selection_of'] === 'string' && { follows: body['follows_selection_of'] }) };
+    return { next: base, ...(isS(body['follows_selection_of']) && { follows: body['follows_selection_of'] }) };
   }
   if (op === 'inst.move') {
     const { container_id: curCid, grid: curGrid, tier_deltas: curTd, split_ratio: curSplit, ...restPl } = base.placement;
     const td = curTd || isRec(body['tier_deltas'])
       ? { ...curTd, ...(isRec(body['tier_deltas']) ? (body['tier_deltas'] as Record<string, ViewLayoutDelta>) : {}) }
       : undefined;
-    if (td && typeof body['clear_tier'] === 'string') delete td[body['clear_tier'] as ViewportTier];
-    const nextCid = body['clear_container_id'] === true ? undefined : typeof body['container_id'] === 'string' ? body['container_id'] : curCid;
+    if (td && isS(body['clear_tier'])) delete td[body['clear_tier'] as ViewportTier];
+    const nextCid = body['clear_container_id'] === true ? undefined : isS(body['container_id']) ? body['container_id'] : curCid;
     const nextGrid = body['clear_grid'] === true ? undefined : isRec(body['grid']) ? (body['grid'] as unknown as GridPlacement) : curGrid;
-    const nextSplit = typeof body['split_ratio'] === 'number' ? body['split_ratio'] : curSplit;
+    const nextSplit = isN(body['split_ratio']) ? body['split_ratio'] : curSplit;
     const pl: ViewPlacement = {
       ...restPl,
-      ...(typeof body['workbench_id'] === 'string' && { workbench_id: body['workbench_id'] }),
-      ...(typeof body['workbench_scope'] === 'string' && { workbench_scope: body['workbench_scope'] as WorkbenchScope }),
+      ...(isS(body['workbench_id']) && { workbench_id: body['workbench_id'] }),
+      ...(isS(body['workbench_scope']) && { workbench_scope: body['workbench_scope'] as WorkbenchScope }),
       ...(nextCid !== undefined && { container_id: nextCid }),
-      ...(typeof body['page_slug'] === 'string' && { page_slug: body['page_slug'] }),
-      ...(typeof body['page_nav'] === 'string' && { page_nav: body['page_nav'] as PageNavMode }),
-      order: typeof body['order'] === 'number' ? body['order'] : base.placement.order,
+      ...(isS(body['page_slug']) && { page_slug: body['page_slug'] }),
+      ...(isS(body['page_nav']) && { page_nav: body['page_nav'] as PageNavMode }),
+      order: isN(body['order']) ? body['order'] : base.placement.order,
       ...(nextGrid !== undefined && { grid: nextGrid }),
       ...(nextSplit !== undefined && { split_ratio: nextSplit }),
-      size_slot: typeof body['size_slot'] === 'string' ? (body['size_slot'] as SizeSlot) : base.placement.size_slot,
-      pinned: typeof body['pinned'] === 'boolean' ? body['pinned'] : base.placement.pinned,
-      ...(td && Object.keys(td).length ? { tier_deltas: td as ViewPerTierLayoutDeltas } : {}),
+      size_slot: isS(body['size_slot']) ? (body['size_slot'] as SizeSlot) : base.placement.size_slot,
+      pinned: isB(body['pinned']) ? body['pinned'] : base.placement.pinned,
+      ...(td && O.keys(td).length ? { tier_deltas: td as ViewPerTierLayoutDeltas } : {}),
     };
-    return { next: { ...base, ...(typeof body['surface'] === 'string' && { surface: body['surface'] as ViewSurface }), placement: pl } };
+    return { next: { ...base, ...(isS(body['surface']) && { surface: body['surface'] as ViewSurface }), placement: pl } };
   }
   if (op === 'inst.select') {
     const sel = { ...base.selection };
@@ -1772,20 +1780,20 @@ function buildMergedInstance(
     return { next: { ...base, lifecycle: lc } };
   }
   const { title_override: curTitle, ...restBase } = base;
-  const nextTitle = body['clear_title_override'] === true ? undefined : typeof body['title_override'] === 'string' ? body['title_override'] : curTitle;
+  const nextTitle = body['clear_title_override'] === true ? undefined : isS(body['title_override']) ? body['title_override'] : curTitle;
   const next: ViewInstanceBody = {
     ...restBase,
-    ...(typeof body['rebind_class_id'] === 'string' && { class_id: body['rebind_class_id'] }),
+    ...(isS(body['rebind_class_id']) && { class_id: body['rebind_class_id'] }),
     ...(nextTitle !== undefined && { title_override: nextTitle }),
-    ...(typeof body['upgrade_policy'] === 'string' && { upgrade_policy: body['upgrade_policy'] as UpgradePolicy }),
-    ...(typeof body['pinned_class_version'] === 'number' && { pinned_class_version: body['pinned_class_version'] }),
+    ...(isS(body['upgrade_policy']) && { upgrade_policy: body['upgrade_policy'] as UpgradePolicy }),
+    ...(isN(body['pinned_class_version']) && { pinned_class_version: body['pinned_class_version'] }),
     ...(isRec(body['param_values']) && { param_values: body['param_values'] as JsonObject }),
     ...(isRec(body['filter_state']) && { filter_state: body['filter_state'] as JsonObject }),
     ...(isArr(body['link_bindings']) && { link_bindings: body['link_bindings'] as unknown as readonly ParamLinkBinding[] }),
   };
   return {
     next,
-    ...(body['clear_follows_selection'] !== true && typeof body['follows_selection_of'] === 'string' && { follows: body['follows_selection_of'] }),
+    ...(body['clear_follows_selection'] !== true && isS(body['follows_selection_of']) && { follows: body['follows_selection_of'] }),
   };
 }
 
@@ -1807,7 +1815,7 @@ export async function execDirectViewsOp(
       const id = op === 'inst.create' ? (tid.startsWith('vi_pending_') ? `vi_${opId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48)}` : tid) : tid;
       const curRaw = op === 'inst.create' ? null : (await v1ReadRaw(client, sid, { Node: { id } }, sig, host, mkErr))['Node'];
       const curNode = mkNode(curRaw);
-      const exp = typeof body['expected_version'] === 'number' ? body['expected_version'] : (curNode?.version ?? (op === 'inst.create' ? 0 : 1));
+      const exp = isN(body['expected_version']) ? body['expected_version'] : (curNode?.version ?? (op === 'inst.create' ? 0 : 1));
       const curBody = curNode ? (curNode.body as unknown as ViewInstanceBody) : null;
       const { next, follows } = buildMergedInstance(op, curBody, body, viewer, id);
       resFollows = follows;
@@ -1816,7 +1824,7 @@ export async function execDirectViewsOp(
         const er = await v1ReadRaw(client, sid, { Edges: { src: id, kind: 'follows_selection' } }, sig, host, mkErr).catch((): Record<string, unknown> => ({}));
         const curEdges = isArr(er['Edges']) ? er['Edges'] : [];
         delFollows = curEdges.flatMap((e) =>
-          isRec(e) && typeof e['dst'] === 'string'
+          isRec(e) && isS(e['dst'])
             ? [{ DeleteEdge: { src: id, dst: e['dst'] as Handle, kind: 'follows_selection' } }]
             : [],
         );
@@ -1843,19 +1851,19 @@ export async function execDirectViewsOp(
       const kind = g === 'ann' ? 'view_annotation' : g === 'sf' ? 'view_saved_filter' : 'view_record';
       const cid = strOf(body['class_id']);
       if (act === 'delete') {
-        const exp = typeof body['expected_version'] === 'number' ? body['expected_version'] : undefined;
+        const exp = isN(body['expected_version']) ? body['expected_version'] : undefined;
         if (exp !== undefined) preconditions = [{ NodeVersion: { id: tid, expected: exp } }];
         ops = [{ DeleteNode: { id: tid } }];
         payload = { deleted: true, id: tid };
       } else {
-        const exp = typeof body['expected_version'] === 'number' ? body['expected_version'] : undefined;
+        const exp = isN(body['expected_version']) ? body['expected_version'] : undefined;
         const wk = g === 'ann' ? 'annotation' : g === 'sf' ? 'saved_filter' : 'record';
         const itemBody: JsonObject = { ...body, id: tid, class_id: cid, lifecycle: 'active', created_at_ms: now, updated_at_ms: now };
         if (exp !== undefined) preconditions = [{ NodeVersion: { id: tid, expected: exp } }];
         ops = [
-          { PutNode: { id: tid, tags: [kind, `view:class:${cid}`, ...(g === 'rec' && typeof body['collection'] === 'string' ? [`view:collection:${body['collection']}`] : []), 'status:active'], body: itemBody } },
+          { PutNode: { id: tid, tags: [kind, `view:class:${cid}`, ...(g === 'rec' && isS(body['collection']) ? [`view:collection:${body['collection']}`] : []), 'status:active'], body: itemBody } },
           putViewEdge(tid, cid, 'owned_by_class'),
-          ...(g === 'ann' && typeof body['target_id'] === 'string' ? [putViewEdge(tid, body['target_id'], 'annotates')] : []),
+          ...(g === 'ann' && isS(body['target_id']) ? [putViewEdge(tid, body['target_id'], 'annotates')] : []),
         ];
         payload = { item: { node_version: (exp ?? 0) + 1, owner: viewer, [wk]: itemBody } };
       }
@@ -1873,18 +1881,18 @@ export async function execDirectViewsOp(
     }
     const headSeq = numOf(res['head_seq'], numOf(res['seq']));
     return {
-      result: { ok: true, headSeq, clientOpId: opId, ...(typeof res['deduped'] === 'boolean' && { deduped: res['deduped'], deduplicated: res['deduped'] }) },
-      payload: { ...payload, seq: headSeq, ...(typeof res['deduped'] === 'boolean' && { deduped: res['deduped'] }) },
+      result: { ok: true, headSeq, clientOpId: opId, ...(isB(res['deduped']) && { deduped: res['deduped'], deduplicated: res['deduped'] }) },
+      payload: { ...payload, seq: headSeq, ...(isB(res['deduped']) && { deduped: res['deduped'] }) },
     };
   } catch (err) {
     const r = isRec(err) ? err : {};
-    const status = typeof r['status'] === 'number' ? r['status'] : 0;
+    const status = isN(r['status']) ? r['status'] : 0;
     const msg = err instanceof Error ? err.message : String(err);
     const code = strOf(r['code']);
     if (status === 409) {
       if (code === 'E_OP_UNKNOWN') return { result: { ok: false, kind: 'unknown', code, message: msg, sent: true }, payload: {} };
       if (code === 'E_IDEMPOTENCY_MISMATCH') return { result: { ok: false, kind: 'idempotency', code, message: msg, sent: true }, payload: {} };
-      const sv = typeof r['server_version'] === 'number' ? r['server_version'] : Number(/\bgot (\d+)/.exec(msg)?.[1] ?? 0);
+      const sv = isN(r['server_version']) ? r['server_version'] : Number(/\bgot (\d+)/.exec(msg)?.[1] ?? 0);
       return { result: { ok: false, kind: 'precondition', code: 'E_CAS_CONFLICT', message: msg, sent: true, serverVersion: Number.isFinite(sv) ? sv : 0 }, payload: {} };
     }
     const kind = status === 401 ? 'auth_required' : status === 403 ? 'permission' : status === 400 || status === 404 || status === 422 ? 'validation' : 'network';
@@ -1961,7 +1969,7 @@ export function createDirectViewsBackend(opts: {
     const { items, exhausted } = await sigQuery({ tag: 'view_instance', include_out_edges: true, limit: lim }, sig);
     const out: ViewInstanceRecord[] = [];
     for (const it of items) {
-      const followEdge = it.out_edges.find((e) => e['kind'] === 'follows_selection' && typeof e['dst'] === 'string');
+      const followEdge = it.out_edges.find((e) => e['kind'] === 'follows_selection' && isS(e['dst']));
       const follow = followEdge ? strOf(followEdge['dst']).replace(/^node:/, '') : undefined;
       const rec = toInstRec(it.node, follow);
       if (!o.includeClosed && (rec.instance.lifecycle === 'closed' || rec.instance.lifecycle === 'soft_closed')) continue;
@@ -2041,7 +2049,7 @@ export function createDirectViewsBackend(opts: {
           body: { body: r.body, channel: ch || 'main', client_op_id: opId, ...(sv && { source_view: sv }), created_at: stampFor(opId) },
         },
       }], sig);
-      return { ok: true, ...(typeof res['deduped'] === 'boolean' && { deduped: res['deduped'] }), message: { id: msgId, version: 1 } };
+      return { ok: true, ...(isB(res['deduped']) && { deduped: res['deduped'] }), message: { id: msgId, version: 1 } };
     },
     async approveStagedClass(req: ViewClassApproveStagedReq, sig: AbortSignal, opId = opts.mintOpId()): Promise<ViewClassApproveStagedResp> {
       return g1('view_class_approve_staged', isOffline() || req.offline === true, async () => {
@@ -2263,7 +2271,7 @@ export function createDirectViewsBackend(opts: {
         const inst = n.body as unknown as ViewInstanceBody;
         if (inst.detached_snapshot) {
           frozen = true; tainted = true; spec = inst.detached_snapshot.frozen_document; ver = inst.detached_snapshot.source_class_version;
-          paradigm = spec['schemaVersion'] === 1 && (isRec(spec['root']) || (typeof spec['root'] === 'string' && isArr(spec['nodes']))) ? 'imp.doc@1' : typeof spec['content'] === 'string' ? 'imp.markdown@1' : 'imp.view@1';
+          paradigm = spec['schemaVersion'] === 1 && (isRec(spec['root']) || (isS(spec['root']) && isArr(spec['nodes']))) ? 'imp.doc@1' : isS(spec['content']) ? 'imp.markdown@1' : 'imp.view@1';
         } else {
           const tv = req.version ?? inst.pinned_class_version;
           const det = await getClass(inst.class_id, { ...(tv !== undefined && { version: tv }), includeRevisions: true }, sig);
@@ -2277,12 +2285,12 @@ export function createDirectViewsBackend(opts: {
       if (paradigm === 'imp.frame@1') {
         if (tainted) throw mkErr('E_TAINT_BLOCKED', 'E_TAINT_BLOCKED: tainted frame forbidden.', 403);
         const proto: FrameProtocol = spec['protocol'] === 'mcp-apps' ? 'mcp-apps' : 'imp';
-        const srcUrl = typeof spec['src_url'] === 'string' ? spec['src_url'] : (typeof spec['entry'] === 'string' && !spec['module_ts'] ? spec['entry'] : undefined);
+        const srcUrl = isS(spec['src_url']) ? spec['src_url'] : (isS(spec['entry']) && !spec['module_ts'] ? spec['entry'] : undefined);
         return ret({
           paradigm, spec_sha256: sha, version: ver, tainted: false, frozen, protocol: proto,
-          ...(typeof spec['title'] === 'string' && { title: spec['title'] }),
-          ...(typeof spec['module_ts'] === 'string' && { src_module: spec['module_ts'] }),
-          ...(typeof spec['src_html'] === 'string' && { src_html: spec['src_html'] }),
+          ...(isS(spec['title']) && { title: spec['title'] }),
+          ...(isS(spec['module_ts']) && { src_module: spec['module_ts'] }),
+          ...(isS(spec['src_html']) && { src_html: spec['src_html'] }),
           ...(srcUrl !== undefined && { src_url: srcUrl }),
         });
       }
@@ -2290,8 +2298,8 @@ export function createDirectViewsBackend(opts: {
         return ret({
           paradigm, spec_sha256: sha, version: ver, tainted, frozen,
           markdown: strOf(spec['content']),
-          ...(typeof spec['title'] === 'string' && { title: spec['title'] }),
-          ...(typeof spec['empty_label'] === 'string' && { empty_label: spec['empty_label'] }),
+          ...(isS(spec['title']) && { title: spec['title'] }),
+          ...(isS(spec['empty_label']) && { empty_label: spec['empty_label'] }),
         });
       }
       if (paradigm === 'imp.doc@1') {
@@ -2301,7 +2309,7 @@ export function createDirectViewsBackend(opts: {
       }
       const preForm: Record<string, JsonValue> = {};
       if (isRec(spec['sources'])) {
-        for (const [sName, sVal] of Object.entries(spec['sources'])) {
+        for (const [sName, sVal] of O.entries(spec['sources'])) {
           if (isRec(sVal) && isRec(sVal['read']) && (isRec(sVal['read']['Node']) || isRec(sVal['read']['Edges']) || isRec(sVal['read']['TagCounts']))) {
             const rr = await sigRead(sVal['read'], sig).catch((): Record<string, unknown> => ({}));
             const val = rr['Edges'] ?? rr['TagCounts'] ?? (rr['Node'] ? [rr['Node']] : []);
@@ -2313,43 +2321,15 @@ export function createDirectViewsBackend(opts: {
       return ret({ paradigm: 'imp.view@1', spec_sha256: sha, version: ver, tainted, frozen, ui_document });
     },
     async callWidgetAction(req: { readonly clientOpId: string; readonly commandId: string; readonly method: string; readonly args: JsonObject; readonly door: string; readonly signal?: AbortSignal }, ao?: { readonly classId?: string; readonly tainted?: boolean; readonly confirmed?: boolean }): Promise<unknown> {
-      if (ao?.tainted && req.door !== 'read') throw mkErr('E_TAINT_BLOCKED', `Tainted view cannot run '${req.commandId}'.`, 403);
-      if (req.door === 'one-way' && isOffline()) throw mkErr('E_OFFLINE_ONE_WAY', `E_OFFLINE_ONE_WAY: '${req.commandId}' is blocked while offline.`);
-      const [plugin, kind, ...rest] = req.method.split('.'), action = rest.join('.');
-      if (!plugin || !kind || !action || !/^[a-z][a-z0-9_-]{0,62}$/.test(plugin) || !/^[a-z][a-z0-9_-]{0,62}$/.test(kind)) {
-        throw mkErr('E_INVALID_ACTION', `Invalid action '${req.method}'`, 400);
-      }
-      const sig = req.signal ?? new AbortController().signal;
-      const door = req.door === 'one-way' || req.door === 'one_way' ? 'one_way' : req.door === 'read' ? 'read' : 'two_way';
-      const viewer = host?.getViewerUserName?.() || 'human:owner';
-      const normViewer = viewer.includes(':') ? viewer : `human:${viewer}`;
-      let res: Record<string, unknown> = {};
-      const transport: SyncTransport = {
-        connect() {},
-        read() { return Promise.reject(new Error('Unsupported read')); },
-        async commit(cr, commitSig): Promise<TransportCommitResult> {
-          res = await sigCommit(cr.clientOpId, cr.preconditions, cr.ops, commitSig);
-          const headSeq = typeof res['head_seq'] === 'number' ? res['head_seq'] : 0;
-          return { ok: true, headSeq, ...(res['deduped'] === true ? { deduplicated: true } : {}) };
-        },
-      };
-      const params: JsonObject = {
-        ...req.args,
-        ...(ao?.classId !== undefined ? { class_id: ao.classId } : {}),
-        ...(ao?.confirmed ? { confirmed: true } : {}),
-      };
-      await dispatchCommand(transport, {
+      return (await import('./views_inspector.js')).runViewsDirectAction(req, ao, {
         storeId: sid() || 'default',
-        op: req.method,
-        door,
-        params,
-        clientOpId: req.clientOpId,
-        extraTags: [`door:${req.door}`, `plugin:${plugin}`],
-        ...(door === 'one_way' && ao?.confirmed
-          ? { approval: { approvedBy: normViewer, approvalRef: 'inline-confirmed', approvedAtMs: stampFor(req.clientOpId) } }
-          : {}),
-      }, sig);
-      return res;
+        viewer: host?.getViewerUserName?.() || 'human:owner',
+        offline: isOffline(),
+        approvedAtMs: stampFor(req.clientOpId),
+        mkErr,
+        read: sigRead,
+        commit: sigCommit,
+      });
     },
   };
 }

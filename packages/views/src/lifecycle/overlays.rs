@@ -1196,4 +1196,287 @@ impl ViewsEngine {
             deleted: true,
         })
     }
+
+    // -----------------------------------------------------------------------
+    // Case 1 `view_overlay` (`presents` -> canonical node, `specs/canonical-view-state.md` §2)
+    // -----------------------------------------------------------------------
+
+    pub fn overlay_list(
+        &self,
+        req: &ViewOverlayListReq,
+    ) -> Result<ViewOverlayListResp, ViewsError> {
+        let limit = req.limit.unwrap_or(DEFAULT_LIST_LIMIT).clamp(1, MAX_QUERY_LIMIT);
+        let resolved_vid = self
+            .resolve_class_node(&req.view_id)?
+            .map(|n| n.id)
+            .unwrap_or_else(|| req.view_id.trim().to_string());
+        let class_tag = format!("{TAG_PREFIX_VIEW_CLASS}{resolved_vid}");
+        let rows = self.load_all_nodes_with_tags(&[&class_tag, NODE_KIND_VIEW_OVERLAY], &[])?;
+        let include_orphaned = req.include_orphaned.unwrap_or(true);
+        let orphan_tag = format!("{TAG_PREFIX_VIEW_ORPHANED}{resolved_vid}");
+        let inst_filter = req.instance_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let ref_filter = req.target_ref.as_deref().map(str::trim).filter(|s| !s.is_empty());
+
+        let mut total = 0usize;
+        let mut out = Vec::new();
+        for node in &rows {
+            let overlay = ViewOverlayBody::from_node(node).map_err(ViewsError::Internal)?;
+            if overlay.lifecycle != ViewRecordLifecycle::Active {
+                continue;
+            }
+            if !include_orphaned && node.has_tag(&orphan_tag) {
+                continue;
+            }
+            total += 1;
+            if let Some(iid) = inst_filter {
+                if overlay.instance_id.as_deref() != Some(iid) {
+                    continue;
+                }
+            }
+            if let Some(tref) = ref_filter {
+                if overlay.target_ref != tref {
+                    continue;
+                }
+            }
+            out.push(ViewOverlayItem {
+                node_version: node.version,
+                owner: node.owner.clone(),
+                overlay,
+            });
+        }
+        out.sort_by(|a, b| {
+            b.overlay
+                .updated_at_ms
+                .cmp(&a.overlay.updated_at_ms)
+                .then_with(|| a.overlay.id.cmp(&b.overlay.id))
+        });
+        let truncated = out.len() > limit;
+        if truncated {
+            out.truncate(limit);
+        }
+        Ok(ViewOverlayListResp {
+            overlays: out,
+            total_view_overlays: total,
+            truncated,
+        })
+    }
+
+    pub fn overlay_save(
+        &self,
+        caller: &Caller,
+        req: &ViewOverlaySaveReq,
+    ) -> Result<ViewOverlaySaveResp, ViewsError> {
+        let (_, cls) = self.load_writable_class(&req.view_id, "save view_overlay")?;
+        let scoped_iid = self.verify_scoped_instance(caller, &cls.id, req.instance_id.as_deref())?;
+        let target_ref = req.target_ref.trim();
+        if target_ref.is_empty()
+            || target_ref.len() > 256
+            || is_proto_segment(target_ref)
+            || target_ref.chars().any(char::is_control)
+            || crate::validate::is_forbidden_canonical_target_ref(target_ref)
+        {
+            return Err(ViewsError::Invalid(format!(
+                "invalid_overlay_ref: ref '{}' must target a canonical node",
+                req.target_ref
+            )));
+        }
+        if req.source_rev < 1 {
+            return Err(ViewsError::Invalid(
+                "invalid_source_rev: source_rev must be >= 1".into(),
+            ));
+        }
+        let target = self
+            .store
+            .node_get(target_ref)
+            .map_err(ViewsError::Internal)?
+            .filter(|n| !n.deleted)
+            .ok_or_else(|| {
+                ViewsError::NotFound(format!("overlay target node '{target_ref}' not found"))
+            })?;
+        if target.version != req.source_rev {
+            return Err(ViewsError::Conflict(format!(
+                "view_overlay source_rev {} does not match canonical '{target_ref}' version {}",
+                req.source_rev, target.version
+            )));
+        }
+
+        let _write_guard = lock_or_recover(&self.record_write_lock);
+        let now_ms = now_unix_ms();
+        let ov_id = view_overlay_node_id(&cls.id, scoped_iid.as_deref(), target_ref);
+        let existing_node = self
+            .store
+            .node_get(&ov_id)
+            .map_err(ViewsError::Internal)?
+            .filter(|n| !n.deleted);
+        let prev_body = match existing_node.as_ref() {
+            Some(cn) => {
+                if !cn.has_tag(NODE_KIND_VIEW_OVERLAY) {
+                    return Err(ViewsError::Forbidden(format!(
+                        "{ERR_SHARED_DATA_PROTECTED}: node '{ov_id}' is not a view_overlay"
+                    )));
+                }
+                ensure_owned_node_caller_access(caller, cn, NODE_KIND_VIEW_OVERLAY)?;
+                Some(ViewOverlayBody::from_node(cn).map_err(ViewsError::Internal)?)
+            }
+            None => None,
+        };
+        let created = existing_node.is_none();
+        if created {
+            self.enforce_class_owned_node_cap(&cls.id)?;
+        }
+        let scope_tags: Vec<String> = target
+            .tags
+            .iter()
+            .filter(|t| t.starts_with("scope_id:"))
+            .cloned()
+            .collect();
+        let generated_by = req
+            .generated_by
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                let p = caller.principal.trim();
+                matches!(
+                    Handle::parse(p),
+                    Ok(Handle::Human(_) | Handle::Agent(_) | Handle::Role(_))
+                )
+                .then(|| p.to_string())
+            });
+        let body = ViewOverlayBody {
+            id: ov_id.clone(),
+            target_ref: target_ref.to_string(),
+            source_rev: req.source_rev,
+            view_id: cls.id.clone(),
+            instance_id: scoped_iid,
+            display: req.display.clone(),
+            generated_by,
+            lifecycle: ViewRecordLifecycle::Active,
+            trash_expires_ms: None,
+            created_at_ms: prev_body.as_ref().map_or(now_ms, |p| p.created_at_ms),
+            updated_at_ms: now_ms,
+        };
+        let pre = [
+            Precondition::NodeVersion {
+                id: ov_id.clone(),
+                expected: req
+                    .expected_version
+                    .or_else(|| existing_node.as_ref().map(|n| n.version))
+                    .unwrap_or(0),
+            },
+            Precondition::NodeVersion {
+                id: target_ref.to_string(),
+                expected: req.source_rev,
+            },
+        ];
+        let mut ops = vec![typed_put_op(OMITTED_ACTOR, ov_id.clone(), &body, &scope_tags)?];
+        if created {
+            ops.push(put_edge_op(
+                &caller.principal,
+                &ov_id,
+                &cls.id,
+                EDGE_KIND_OWNED_BY_CLASS,
+            ));
+            ops.push(put_edge_op(
+                &caller.principal,
+                &ov_id,
+                target_ref,
+                EDGE_KIND_PRESENTS,
+            ));
+        }
+        ops.push(emit_event_op(
+            &caller.principal,
+            EVENT_VIEW_OVERLAY_SAVED,
+            &ov_id,
+            json!({
+                "overlay_id": ov_id,
+                "view_id": cls.id,
+                "instance_id": body.instance_id,
+                "ref": body.target_ref,
+                "source_rev": body.source_rev,
+                "created": created,
+            }),
+        ));
+        commit_views_checked(self.store.as_ref(), caller, &pre, ops).map_err(map_commit_err)?;
+
+        let saved = self
+            .store
+            .node_get(&ov_id)
+            .map_err(ViewsError::Internal)?
+            .ok_or_else(|| ViewsError::Internal(format!("saved view_overlay '{ov_id}' missing")))?;
+        Ok(ViewOverlaySaveResp {
+            item: ViewOverlayItem {
+                node_version: saved.version,
+                owner: saved.owner.clone(),
+                overlay: ViewOverlayBody::from_node(&saved).map_err(ViewsError::Internal)?,
+            },
+            created,
+        })
+    }
+
+    pub fn overlay_delete(
+        &self,
+        caller: &Caller,
+        req: &ViewOverlayDeleteReq,
+    ) -> Result<ViewOverlayDeleteResp, ViewsError> {
+        let (_, cls) = self.load_writable_class(&req.view_id, "delete view_overlay")?;
+        let node = self
+            .store
+            .node_get(&req.overlay_id)
+            .map_err(ViewsError::Internal)?
+            .ok_or_else(|| {
+                ViewsError::NotFound(format!("view_overlay '{}' not found", req.overlay_id))
+            })?;
+        if !is_view_owned_data_node(&node, &cls.id) || !node.has_tag(NODE_KIND_VIEW_OVERLAY) {
+            return Err(ViewsError::Forbidden(format!(
+                "{ERR_SHARED_DATA_PROTECTED}: node '{}' is not a view_overlay owned by '{}'",
+                req.overlay_id, cls.id
+            )));
+        }
+        ensure_owned_node_caller_access(caller, &node, NODE_KIND_VIEW_OVERLAY)?;
+        self.verify_existing_instance_access(
+            caller,
+            node.body.get("instance_id").and_then(Value::as_str),
+        )?;
+        let pre = [Precondition::NodeVersion {
+            id: node.id.clone(),
+            expected: req.expected_version.unwrap_or(node.version),
+        }];
+        let mut ops = vec![del_edge_op(
+            &caller.principal,
+            &node.id,
+            &cls.id,
+            EDGE_KIND_OWNED_BY_CLASS,
+        )];
+        for edge in self
+            .store
+            .edge_list_kind(Some(&node.id), None, Some(EDGE_KIND_PRESENTS))
+            .map_err(ViewsError::Internal)?
+        {
+            if let Ok(Handle::Node(dst)) = Handle::parse(&edge.dst) {
+                ops.push(del_edge_op(
+                    &caller.principal,
+                    &node.id,
+                    &dst,
+                    EDGE_KIND_PRESENTS,
+                ));
+            }
+        }
+        ops.push(CommitOp::DeleteNode {
+            id: node.id.clone(),
+            actor: caller.principal.clone(),
+        });
+        ops.push(emit_event_op(
+            &caller.principal,
+            EVENT_VIEW_OVERLAY_DELETED,
+            &node.id,
+            json!({ "overlay_id": node.id, "view_id": cls.id }),
+        ));
+        commit_views_checked(self.store.as_ref(), caller, &pre, ops).map_err(map_commit_err)?;
+        Ok(ViewOverlayDeleteResp {
+            overlay_id: node.id,
+            deleted: true,
+        })
+    }
 }

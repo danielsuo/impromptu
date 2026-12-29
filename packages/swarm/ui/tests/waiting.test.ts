@@ -834,6 +834,33 @@ describe('task-194 Chat typed waiting_on filter, rollup, indicator & SSE reactiv
       (e: unknown) => (e as { status?: number }).status === 409,
     );
 
+    // task-7478: 409 with linked decision_id does NOT retry and surfaces decisionId + imp:open-decision.
+    let linkedCalls = 0;
+    const linkedApi = waiting.createHttpWaitingApi({
+      fetchFn: (async () => {
+        linkedCalls += 1;
+        return new Response(JSON.stringify({ error: 'linked open decision', decision_id: 'inb-99' }), { status: 409 });
+      }) as typeof fetch,
+    });
+    await assert.rejects(
+      () => linkedApi.clearNode({ nodeId: 'm-linked', remove: ['human:alice'] }),
+      (e: unknown) => (e as { status?: number; decisionId?: string }).status === 409
+        && (e as { decisionId?: string }).decisionId === 'inb-99',
+    );
+    assert.equal(linkedCalls, 1, 'linked-decision 409 must not blindly retry');
+    const openedDecisions: Array<Record<string, unknown>> = [];
+    const fakeDoc = new EventTarget();
+    fakeDoc.addEventListener('imp:open-decision', (ev: Event) => {
+      openedDecisions.push((ev as CustomEvent<Record<string, unknown>>).detail);
+    });
+    const linkedStore = waiting.createWaitingStore({ api: linkedApi });
+    const linkedCleared = await linkedStore.clearSources(
+      [{ nodeId: 'm-linked', waitTarget: 'human:alice' }],
+      { doc: fakeDoc as unknown as Document },
+    );
+    assert.equal(linkedCleared, false);
+    assert.deepEqual(openedDecisions, [{ decisionId: 'inb-99', nodeId: 'm-linked' }]);
+
     // Persistent 409 rolls back pendingClears and schedules a fresh listActive re-sync.
     let resyncs = 0;
     let release409!: () => void;

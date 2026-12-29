@@ -15,6 +15,7 @@ owns_edges = [
     "follows_selection",
     "owns_trigger",
     "annotates",
+    "presents",
 ]
 reads_edges = ["derived_from"]
 isolated_edge_kinds = ["derived_from"]
@@ -33,6 +34,8 @@ lifecycle_emits = [
     "view.record.deleted",
     "view.annotation.saved",
     "view.annotation.deleted",
+    "view.overlay.saved",
+    "view.overlay.deleted",
     "view.saved_filter.saved",
     "view.saved_filter.deleted",
     "view.rollup.saved",
@@ -63,6 +66,8 @@ emit_allow = [
     "view.record.deleted",
     "view.annotation.saved",
     "view.annotation.deleted",
+    "view.overlay.saved",
+    "view.overlay.deleted",
     "view.saved_filter.saved",
     "view.saved_filter.deleted",
     "view.rollup.saved",
@@ -131,6 +136,8 @@ lifecycle_emits = [
     "view.record.deleted",
     "view.annotation.saved",
     "view.annotation.deleted",
+    "view.overlay.saved",
+    "view.overlay.deleted",
     "view.saved_filter.saved",
     "view.saved_filter.deleted",
     "view.rollup.saved",
@@ -955,7 +962,7 @@ detail_label = "View"
 detail_placeholder = "Search this view…"
 
 [ui.pages.offline]
-node_tag_tiers = [["view_class", "view_instance"], ["view_revision", "view_record", "view_annotation", "view_saved_filter", "view_rollup"]]
+node_tag_tiers = [["view_class", "view_instance"], ["view_revision", "view_record", "view_annotation", "view_overlay", "view_saved_filter", "view_rollup"]]
 row_table_tiers = []
 row_budget_pct = 20
 edge_budget_pct = 15

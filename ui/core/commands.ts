@@ -114,6 +114,9 @@ const A = Array.isArray, O = Object, M = Math, isO = isPlainObject, U = undefine
   sl = (s: string) => s.replace(/:/g, '-'),
   pT = (v: unknown): CommandExecutionStatus | null => { const s = asS(v); return TM.has(s) ? s as CommandExecutionStatus : null; },
   putN = (id: string, tags: readonly string[], body: JsonObject): CommitOp => ({ PutNode: { id, tags, body } }),
+  nv = (id: string, expected: number): Precondition => ({ NodeVersion: { id, expected } }),
+  isPI = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v > 0,
+  sxOf = async (c: string): Promise<string> => { const c0 = sl(c); return c0.length <= 96 ? c0 : sha256HexCanonicalJson(c).catch(() => c0.slice(0, 96)); },
   cj = (v: unknown): string => v === null || typeof v !== 'object' ? JSON.stringify(v) ?? 'null'
     : A(v) ? `[${v.map((x) => cj(x === U ? null : x)).join(',')}]`
     : `{${O.keys(v).filter((k) => !isProtoKey(k) && (v as Record<string, unknown>)[k] !== U).sort().map((k) => `${JSON.stringify(k)}:${cj((v as Record<string, unknown>)[k])}`).join(',')}}`;
@@ -145,9 +148,9 @@ export async function dispatchCommand<P extends JsonObject = JsonObject>(t: Comm
     mk = `${c}\0${ttl}\0${q.expiresAtMs ?? ''}`;
   let mv = MT.get(mk);
   if (!mv) {
-    const n = Date.now(), c0 = sl(c);
+    const n = Date.now();
     if (MT.size > 256) MT.clear();
-    MT.set(mk, mv = [n, tI(q.expiresAtMs) ?? n + ttl, c0.length <= 96 ? c0 : await sha256HexCanonicalJson(c).catch(() => c0.slice(0, 96))]);
+    MT.set(mk, mv = [n, tI(q.expiresAtMs) ?? n + ttl, await sxOf(c)]);
   }
   const [ts, exp, sx] = mv, id: `cmd:${string}` = `cmd:${sx}`, asg = q.assignee !== U ? asS(q.assignee) : '', ops: CommitOp[] = [...(q.extraOps ?? [])], ap0 = q.approval;
   if (asg && !/^(?:agent|role|human):.+/.test(asg)) throw new Error(asg);
@@ -162,7 +165,7 @@ export async function dispatchCommand<P extends JsonObject = JsonObject>(t: Comm
   }
   ops.push(putN(id, [...new Set(['agent_command', 'status:queued', ...(q.extraTags ?? []).map(asS).filter(Boolean)])], { op, door: q.door, params: q.params, client_op_id: c, expires_at_ms: exp, ...(toC !== U && { timeout_ms: toC }), ...(ap && { approval: ap as unknown as JsonObject }) }));
   if (asg) ops.push({ PutEdge: { src: id, dst: asg as Handle, kind: 'assigned_to' } });
-  return { commandId: id, clientOpId: c, commit: await t.commit({ storeId: s, clientOpId: c, preconditions: q.preconditions ?? [{ NodeVersion: { id, expected: 0 } }], ops }, g), ...(ar && { approvalRef: ar }) };
+  return { commandId: id, clientOpId: c, commit: await t.commit({ storeId: s, clientOpId: c, preconditions: q.preconditions ?? [nv(id, 0)], ops }, g), ...(ar && { approvalRef: ar }) };
 }
 
 export async function awaitCommandResult(t: CommandAwaitTransport, sId: string, id: `cmd:${string}`, g: AbortSignal, o?: AwaitCommandOptions): Promise<CommandResultOutcome> {
@@ -208,14 +211,147 @@ export async function awaitCommandResult(t: CommandAwaitTransport, sId: string, 
   });
 }
 
+export const MAX_SNOOZE_HORIZON_MS = 365 * 864e5;
+export type ProtocolVerb =
+  | 'decision.resolve' | 'decision.clarify' | 'decision.snooze' | 'decision.cancel'
+  | 'wait.clear' | 'task.transition' | 'task.review' | 'task.snooze'
+  | 'flywheel.triage' | 'flywheel.control' | 'cos.control' | 'cos.commitment.update';
+export const PROTOCOL_VERBS = O.freeze(
+  'decision.resolve decision.clarify decision.snooze decision.cancel wait.clear task.transition task.review task.snooze flywheel.triage flywheel.control cos.control cos.commitment.update'.split(' ') as ProtocolVerb[],
+);
+export const isProtocolVerb = (v: unknown): v is ProtocolVerb => PROTOCOL_VERBS.includes(v as ProtocolVerb);
+const bare = (v: unknown) => asS(v).replace(/^node:/, '').trim();
+export const isCanonicalTargetRef = (v: unknown): boolean => {
+  const b = bare(v);
+  return !!b && !/^view_overlay:|^state:.*:swarm\.brief\./.test(b);
+};
+
+export interface ProtocolVerbTransport extends CommandCommitTransport {
+  read?: CommandAwaitTransport['read'];
+}
+export type ProtocolVerbBuilt =
+  | { readonly ok: true; readonly changed?: boolean; readonly ops: readonly CommitOp[]; readonly preconditions?: readonly Precondition[] }
+  | { readonly ok: false; readonly status: number; readonly code: string; readonly error: string };
+export type ProtocolVerbBuilder = (req: DispatchProtocolVerbRequest, signal: AbortSignal) => ProtocolVerbBuilt | Promise<ProtocolVerbBuilt>;
+export interface DispatchProtocolVerbRequest<P extends JsonObject = JsonObject> {
+  readonly storeId: string;
+  readonly target_ref: string;
+  readonly verb: ProtocolVerb | string;
+  readonly params?: P | undefined;
+  readonly expected_rev: number;
+  readonly door: CommandDoor;
+  readonly tainted?: boolean | undefined;
+  readonly confirmed?: boolean | undefined;
+  readonly approval?: CommandApprovalInput | undefined;
+  readonly approvedBy?: string | undefined;
+  readonly actor?: string | undefined;
+  readonly clientOpId?: string | undefined;
+  readonly assignee?: string | undefined;
+  readonly extraTags?: readonly string[] | undefined;
+  readonly extraOps?: readonly CommitOp[] | undefined;
+  readonly preconditions?: readonly Precondition[] | undefined;
+  readonly ops?: readonly CommitOp[] | undefined;
+  readonly node?: unknown;
+  readonly nowMs?: number | undefined;
+  readonly timeoutMs?: number | undefined;
+  readonly buildCommit?: ProtocolVerbBuilder | undefined;
+  readonly readNode?: ((id: string) => Promise<NodeRecord | null | undefined>) | undefined;
+  readonly refresh?: ((targetRef: string, signal: AbortSignal) => Promise<NodeRecord | null | undefined>) | undefined;
+}
+export type ProtocolVerbResult =
+  | { readonly ok: true; readonly clientOpId: string; readonly commit: TransportCommitResult; readonly commandId?: `cmd:${string}`; readonly approvalRef?: string }
+  | { readonly ok: false; readonly status: number; readonly code: string; readonly message: string; readonly clientOpId: string; readonly commit: TransportCommitResult; readonly refreshedNode?: NodeRecord | null };
+
+const VB = new Map<string, ProtocolVerbBuilder>(),
+  CV = new Set<string>(PROTOCOL_VERBS.slice(8)),
+  CR = /precondition|cas_conflict|409/i,
+  EA = 'E_INVALID_ARGS';
+
+export function registerProtocolVerbBuilder(verb: ProtocolVerb, fn: ProtocolVerbBuilder): () => void {
+  VB.set(verb, fn);
+  return () => { if (VB.get(verb) === fn) VB.delete(verb); };
+}
+
+export async function dispatchProtocolVerb<P extends JsonObject = JsonObject>(t: ProtocolVerbTransport, q: DispatchProtocolVerbRequest<P>, g: AbortSignal): Promise<ProtocolVerbResult> {
+  if (g.aborted) throw abErr();
+  const s = asS(q.storeId), v = asS(q.verb), tr = bare(q.target_ref), ev = q.expected_rev,
+    pm = q.params ?? ({} as P), c = q.clientOpId !== U ? asS(q.clientOpId) : rid(), d = q.door, ow = d === 'one_way',
+    no = (status: number, code: string, message = code, commit?: TransportCommitResult, refreshedNode?: NodeRecord | null): ProtocolVerbResult => ({
+      ok: !1, status, code, message, clientOpId: c,
+      commit: commit ?? { ok: !1, kind: status === 409 ? 'precondition' : status === 403 ? 'permission' : 'validation', code, message, sent: !1 },
+      ...(refreshedNode !== U && { refreshedNode }),
+    }),
+    ref = async (id = tr): Promise<NodeRecord | null | undefined> => {
+      try {
+        if (q.refresh) return (await q.refresh(id, g)) ?? null;
+        if (t.read) { const r = await t.read(s, { kind: 'node', id }, g); return r.kind === 'node' ? (r as { node?: NodeRecord | null }).node ?? null : null; }
+      } catch (e) { if (g.aborted) throw e; }
+      return U;
+    },
+    cf = async (m = tr, cm?: TransportCommitResult) => no(409, 'E_CAS_CONFLICT', m, cm, await ref());
+  if (q.tainted) return no(403, 'E_TAINT_BLOCKED');
+  if (!s || !isO(pm) || !isValidClientOpId(c) || !isProtocolVerb(v)) return no(400, EA);
+  if (!isCanonicalTargetRef(tr)) return no(400, 'E_INVALID_TARGET', tr);
+  if (!isPI(ev)) return no(400, 'E_INVALID_REV');
+  if ((d !== 'two_way' && !ow) || (v === 'cos.control' && /^(?:approve_draft|cancel_run)$/.test(asS(pm['action'])) && !ow)) return no(400, 'E_DOOR_MISMATCH');
+  if (ow && q.confirmed !== !0 && !q.approval) return no(403, 'E_CONFIRM_REQUIRED');
+  let cm: TransportCommitResult, cid: `cmd:${string}` | undefined, ar: string | undefined;
+  try {
+    const bd = q.buildCommit ?? VB.get(v), ts = v === 'task.snooze';
+    let ops = q.ops, pre = q.preconditions ?? [];
+    if (!ops && bd) {
+      const b = await bd({ ...q, target_ref: tr, params: pm, clientOpId: c, node: q.node ?? (t.read ? await ref() : U), readNode: ref }, g);
+      if (!b.ok) return no(b.status, b.code, b.error, U, b.status === 409 ? await ref() : U);
+      if (b.changed === !1) return { ok: !0, clientOpId: c, commit: { ok: !0, headSeq: 0 } };
+      ops = b.ops; pre = [...pre, ...(b.preconditions ?? [])];
+    }
+    if (!ops && (ts || v === 'decision.snooze')) {
+      const mx = (tI(q.nowMs) ?? Date.now()) + MAX_SNOOZE_HORIZON_MS, pt: Record<string, JsonValue> = {},
+        da = pm['dismissed_at_ms'], dr = pm['dismissed_rev'];
+      for (const k of ts ? ['snoozed_until_ms', 'deferred_until_ms'] : ['snoozed_until_ms']) {
+        const x = pm[k];
+        if (x === U) continue;
+        if (x !== null && (!isPI(x) || x > mx)) return no(400, EA);
+        pt[k] = x;
+      }
+      if (da !== U || dr !== U) {
+        if (!ts || !((da === null && dr === null) || (isPI(da) && isPI(dr) && dr <= ev + 1))) return no(400, EA);
+        pt['dismissed_at_ms'] = da; pt['dismissed_rev'] = dr;
+      }
+      if (!O.keys(pt).length) return no(400, EA);
+      ops = [{ PatchNode: { id: tr, patch: pt } }];
+    }
+    if (!ops && !CV.has(v)) return no(400, 'E_NO_HANDLER', v);
+    const pp: Precondition[] = [nv(tr, ev)];
+    for (const p of ops ? pre : [...pre, nv(`cmd:${await sxOf(c)}`, 0)]) {
+      const x = isO(p) ? (p as { NodeVersion?: { id: string; expected: number } }).NodeVersion : U;
+      if (isO(x) && x.id === tr) { if (x.expected !== ev) return cf(); continue; }
+      pp.push(p);
+    }
+    if (ops) cm = await t.commit({ storeId: s, clientOpId: c, preconditions: pp, ops }, g);
+    else {
+      const dc = await dispatchCommand(t, { ...q, storeId: s, op: v, params: pm, clientOpId: c, preconditions: pp }, g);
+      cm = dc.commit; cid = dc.commandId; ar = dc.approvalRef;
+    }
+  } catch (e) {
+    if (g.aborted) throw e;
+    const st = e as { status?: number; code?: string; message?: string } | null;
+    if (st?.status === 409 || CR.test(String(st?.code ?? ''))) return cf(st?.message || tr);
+    throw e;
+  }
+  if (!cm.ok) return cm.kind === 'precondition' || CR.test(cm.code ?? '') ? cf(cm.message, cm)
+    : no(cm.kind === 'permission' ? 403 : cm.kind === 'validation' ? 400 : 500, cm.code || cm.kind, cm.message, cm);
+  return { ok: !0, clientOpId: c, commit: cm, ...(cid && { commandId: cid }), ...(ar && { approvalRef: ar }) };
+}
+
 export async function commitProtocolMove<M0 extends string = string, P extends JsonObject = JsonObject>(t: CommandCommitTransport, { storeId: s0, scopeId: r0, protocolRef: p0, moveKind: m0, role: r1, payload, expectedScopeStateVersion: ev, clientOpId }: CommitProtocolMoveRequest<M0, P>, g: AbortSignal): Promise<TransportCommitResult> {
   if (g.aborted) return { ok: !1, kind: 'network', message: 'Aborted', sent: !1 };
   const a = [s0, r0, p0, m0, r1].map(asS) as [string, string, string, string, string], [s, raw, pf, mk, rl] = a, c = clientOpId !== U ? asS(clientOpId) : rid();
   if (a.some((x) => !x) || !isO(payload) || !Number.isSafeInteger(ev) || ev < 0 || !isValidClientOpId(c))
-    return { ok: !1, kind: 'validation', code: 'E_INVALID_ARGS', message: 'bad', sent: !1 };
+    return { ok: !1, kind: 'validation', code: EA, message: 'bad', sent: !1 };
   const u = raw.replace(/^(?:ac_scope|ac_sstate):/, ''), m = `ac_move:${sl(c).slice(0, 96)}`, sc = raw.startsWith('ac_scope:') ? raw : `ac_scope:${u}`;
   return t.commit({
-    storeId: s, clientOpId: c, preconditions: [{ NodeVersion: { id: raw.startsWith('ac_sstate:') ? raw : `ac_sstate:${u}`, expected: ev } }, { NodeVersion: { id: m, expected: 0 } }],
+    storeId: s, clientOpId: c, preconditions: [nv(raw.startsWith('ac_sstate:') ? raw : `ac_sstate:${u}`, ev), nv(m, 0)],
     ops: [putN(m, ['ac.move', sc.slice(0, 73), `move:${mk.toLowerCase().slice(0, 64)}`, `role:${rl.toLowerCase().slice(0, 64)}`], { scope_id: raw, protocol_ref: pf, move_kind: mk, role: rl, payload, client_op_id: c }), { PutEdge: { src: m, dst: `node:${sc}`, kind: 'child_of' } }],
   }, g);
 }

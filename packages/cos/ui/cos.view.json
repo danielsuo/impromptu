@@ -6,7 +6,15 @@
   "params": {
     "scope": { "type": "string", "default": "", "url": true }
   },
-  "capabilities": ["ui.read", "state.read:cos"],
+  "capabilities": [
+    "ui.read",
+    "state.read:cos",
+    "state.read:view_overlay",
+    "state.read:view:class:cos-cockpit-tier1",
+    "state.read:status:active",
+    "plugin.action:cos.control",
+    "plugin.action:cos.commitment.update"
+  ],
   "sources": {
     "attention": {
       "capability": "state.read:cos",
@@ -17,6 +25,15 @@
         }
       },
       "sort": { "path": "updated_at", "dir": "desc" }
+    },
+    "attention_overlays": {
+      "capability": "state.read:cos",
+      "read": {
+        "Nodes": {
+          "tags": ["view_overlay", "view:class:cos-cockpit-tier1", "status:active"],
+          "limit": 200
+        }
+      }
     },
     "drafts": {
       "capability": "state.read:cos",
@@ -70,6 +87,81 @@
       "sort": { "path": "body.title", "dir": "asc" }
     }
   },
+  "presents": {
+    "source": "attention",
+    "view_id": "cos-cockpit-tier1",
+    "overlay_source": "attention_overlays"
+  },
+  "actions": {
+    "pause_run": {
+      "label": "Pause run",
+      "door": "two_way",
+      "capability": "plugin.action:cos.control",
+      "binding": {
+        "target_ref": "$row.id",
+        "verb": "cos.control",
+        "params": { "action": "pause_run", "run_id": "$row.id" },
+        "expected_rev": "$row.version"
+      }
+    },
+    "resume_run": {
+      "label": "Resume run",
+      "door": "two_way",
+      "capability": "plugin.action:cos.control",
+      "binding": {
+        "target_ref": "$row.id",
+        "verb": "cos.control",
+        "params": { "action": "resume_run", "run_id": "$row.id" },
+        "expected_rev": "$row.version"
+      }
+    },
+    "cancel_run": {
+      "label": "Cancel run",
+      "door": "one_way",
+      "capability": "plugin.action:cos.control",
+      "confirm": { "title": "Cancel loop run", "summary": "Cancel this canonical loop run and its pending draft.", "blast_radius": "Closes the active loop run, pending draft, and linked inbox wait.", "confirm_label": "Cancel run" },
+      "binding": {
+        "target_ref": "$row.id",
+        "verb": "cos.control",
+        "params": { "action": "cancel_run", "run_id": "$row.id" },
+        "expected_rev": "$row.version"
+      }
+    },
+    "approve_draft": {
+      "label": "Approve draft",
+      "door": "one_way",
+      "capability": "plugin.action:cos.control",
+      "confirm": { "title": "Approve staged draft", "summary": "Approve and actuate the canonical staged draft.", "blast_radius": "Executes the staged one-way draft action and resolves its linked inbox item.", "confirm_label": "Approve draft" },
+      "binding": {
+        "target_ref": "$row.id",
+        "verb": "cos.control",
+        "params": { "action": "approve_draft", "draft_id": "$row.id" },
+        "expected_rev": "$row.version"
+      }
+    },
+    "reject_draft": {
+      "label": "Reject draft",
+      "door": "two_way",
+      "capability": "plugin.action:cos.control",
+      "binding": {
+        "target_ref": "$row.id",
+        "verb": "cos.control",
+        "params": { "action": "reject_draft", "draft_id": "$row.id" },
+        "expected_rev": "$row.version"
+      }
+    },
+    "update_commitment": {
+      "label": "Update commitment",
+      "door": "two_way",
+      "capability": "plugin.action:cos.commitment.update",
+      "binding": {
+        "target_ref": "$row.id",
+        "verb": "cos.commitment.update",
+        "params": { "commitment_id": "$row.id" },
+        "expected_rev": "$row.version"
+      }
+    }
+  },
   "atoms": [
     {
       "kind": "section",
@@ -104,6 +196,11 @@
           "secondary": "body.target_tool",
           "badge": "body.hwm_trust_class",
           "empty_label": "No staged drafts awaiting approval."
+        },
+        {
+          "kind": "confirm_gate",
+          "id": "approve_draft_gate",
+          "action_id": "approve_draft"
         }
       ]
     },
@@ -150,6 +247,11 @@
           "secondary": "body.provider_pkg",
           "badge": "body.listener_kind",
           "empty_label": "No listening triggers registered."
+        },
+        {
+          "kind": "confirm_gate",
+          "id": "cancel_run_gate",
+          "action_id": "cancel_run"
         }
       ]
     },

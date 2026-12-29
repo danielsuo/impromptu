@@ -1,4 +1,4 @@
-import { type CommandCommitTransport, dispatchCommand, sha256HexCanonicalJson } from '@imp/core/commands.js';
+import { type CommandCommitTransport, type ProtocolVerbTransport, dispatchCommand, dispatchProtocolVerb, sha256HexCanonicalJson } from '@imp/core/commands.js';
 import type { ImpClient } from '@imp/core/host/client';
 import type { CommitOp, JsonObject, OutboxEntry, Precondition } from '@imp/core/idb';
 import type { TransportCommitResult } from '@imp/core/state';
@@ -350,12 +350,19 @@ export async function probeFlywheelDirectOp(
 }
 
 function bindingStatusFromNode(n: StoreRawNode): 'pending' | 'accepted' | 'deferred' | 'rejected' | 'resolved' {
+  const ep = strOf(n.body['execution_phase']).trim().toLowerCase();
+  if (n.tags.includes('phase:landed') || n.tags.includes('phase:cancelled') || ep === 'landed' || ep === 'cancelled' || ep === 'canceled') {
+    return 'resolved';
+  }
   for (const t of n.tags) {
     if (t.startsWith('triage:')) {
       const s = t.slice(7).toLowerCase();
       if (s === 'pending' || s === 'accepted' || s === 'deferred' || s === 'rejected' || s === 'resolved') return s;
     }
   }
+  const rawTs = n.body['triage_state'];
+  const ts = (isRec(rawTs) ? strOf(rawTs['state']) : strOf(rawTs)).trim().toLowerCase();
+  if (ts === 'pending' || ts === 'accepted' || ts === 'deferred' || ts === 'rejected' || ts === 'resolved') return ts;
   const bs = strOf(n.body['status']).toLowerCase();
   if (bs === 'pending' || bs === 'accepted' || bs === 'deferred' || bs === 'rejected' || bs === 'resolved') return bs;
   return 'pending';
@@ -402,6 +409,7 @@ function mapBindingToTriageRow(n: StoreRawNode): ProjectedBindingRow {
     ...(typeof b['task_id'] === 'string' ? { task_id: b['task_id'] } : {}),
     ...(typeof b['task_status'] === 'string' ? { task_status: b['task_status'] } : {}),
     ...(typeof b['decision_reason'] === 'string' ? { reason: b['decision_reason'] } : {}),
+    ...(typeof b['snoozed_until_ms'] === 'number' ? { deferred_until_ms: b['snoozed_until_ms'], snoozed_until_ms: b['snoozed_until_ms'] } : {}),
     ...(typeof b['deferred_until_ms'] === 'number' ? { deferred_until_ms: b['deferred_until_ms'] } : {}),
     ...(typeof b['until_ms'] === 'number' ? { deferred_until_ms: b['until_ms'] } : {}),
     ...(isRec(b['context']) ? { context: b['context'] } : {}),
@@ -750,6 +758,32 @@ async function resolveFwPrincipal(
   return { errResp: jsonResp(403, errBody), errData: errBody };
 }
 
+function mkFwVerbTransport(
+  client: Pick<ImpClient, 'fetch'> & { readonly baseUrl?: string },
+  ds: FlywheelResolvedDirectStore,
+) {
+  let out: { readonly resp: Response; readonly data: Record<string, unknown> } | null = null;
+  const transport: ProtocolVerbTransport = {
+    async commit(req, sig) {
+      out = await v1Call(client, ds, 'commit', { preconditions: req.preconditions, ops: req.ops, client_op_id: req.clientOpId }, sig);
+      if (out.resp.ok) return { ok: true, headSeq: numOf(out.data['head_seq'], 0), ...(out.data['deduped'] === true ? { deduplicated: true } : {}) };
+      const st = out.resp.status;
+      return {
+        ok: false,
+        kind: st === 409 ? 'precondition' : st === 403 ? 'permission' : st === 400 ? 'validation' : 'backend',
+        code: strOf(out.data['code'], `HTTP_${st}`),
+        message: strOf(out.data['error'], `HTTP ${st}`),
+        sent: true,
+      };
+    },
+    async read(_s, q, sig) {
+      const r = q.kind === 'node' ? await v1ReadNode(client, ds, q.id, sig) : null;
+      return { kind: 'node', node: r?.node ?? null, asOfSeq: 0 } as never;
+    },
+  };
+  return { transport, getOut: () => out };
+}
+
 async function dispatchFwCommand(
   client: Pick<ImpClient, 'fetch'> & { readonly baseUrl?: string },
   ds: FlywheelResolvedDirectStore,
@@ -870,8 +904,10 @@ export async function flywheelDirectGet(
     if (ifNoneMatchMatches(sentEtag, meta.etag)) {
       return { status: 304, ok: false, etag: meta.etag, sentEtag, body: null, fallback: null, headers: meta.headers };
     }
+    const now = Date.now();
     const matched = wantStatus === 'all' ? bRes.nodes : bRes.nodes.filter((n) => {
       const st = bindingStatusFromNode(n);
+      if (wantStatus === 'pending' && numOf(n.body['snoozed_until_ms'], 0) > now) return false;
       return wantStatus === 'resolved' ? (st === 'accepted' || st === 'rejected' || st === 'resolved') : st === wantStatus;
     });
     const items = matched.map(mapBindingToTriageRow);
@@ -919,31 +955,49 @@ async function commitTriageNode(
   const tagStatus = action === 'defer' ? 'triage:deferred' : action === 'reject' ? 'triage:rejected' : action === 'reopen' ? 'triage:pending' : 'triage:accepted';
   const nextTags = rd.node.tags.filter((t) => !t.startsWith('triage:'));
   nextTags.push(tagStatus);
+  const deferUntil = typeof payload['snoozed_until_ms'] === 'number'
+    ? payload['snoozed_until_ms']
+    : (typeof payload['until_ms'] === 'number' ? payload['until_ms'] : undefined);
   const nextBody: Record<string, unknown> = {
     ...rd.node.body,
     status: tagStatus.slice(7),
     verdict: tagStatus.slice(7),
     updated_at_ms: meta.tsMs,
     ...(typeof payload['reason'] === 'string' ? { decision_reason: payload['reason'] } : {}),
-    ...(typeof payload['until_ms'] === 'number' ? { deferred_until_ms: payload['until_ms'] } : {}),
+    ...(deferUntil !== undefined ? { deferred_until_ms: deferUntil, snoozed_until_ms: deferUntil } : {}),
+    ...(action === 'reopen' ? { snoozed_until_ms: null, deferred_until_ms: null } : {}),
   };
   const putOp = { PutNode: { id: rd.node.id, tags: nextTags, body: nextBody } };
-  const pre = [{ NodeVersion: { id: rd.node.id, expected: rd.node.version } }];
   const isExternal = Boolean(rd.node.body['external']) || (strOf(rd.node.body['executor']) && strOf(rd.node.body['executor']) !== 'impromptu');
-  if (action === 'accept' || (action === 'reject' && isExternal)) {
-    return dispatchFwCommand(
-      client,
-      ds,
-      `flywheel.triage.${action}`,
-      isExternal ? 'one_way' : 'two_way',
-      { binding_id: bindingId, ...payload },
-      clientOpId,
-      [putOp],
-      pre,
-      sig,
-    );
+  const needsCmd = action === 'accept' || (action === 'reject' && isExternal);
+  const door: 'two_way' | 'one_way' = needsCmd && isExternal ? 'one_way' : 'two_way';
+  let normPrincipal = '';
+  if (door === 'one_way') {
+    const pr = await resolveFwPrincipal(client, ds, sig);
+    if (!pr.principal) return { resp: pr.errResp!, data: pr.errData! };
+    normPrincipal = pr.principal;
   }
-  return v1Call(client, ds, 'commit', { preconditions: pre, ops: [putOp], client_op_id: clientOpId }, sig);
+  const { transport, getOut } = mkFwVerbTransport(client, ds);
+  const vr = await dispatchProtocolVerb(transport, {
+    storeId: ds.storeId || 'default',
+    verb: 'flywheel.triage',
+    target_ref: rd.node.id,
+    expected_rev: rd.node.version,
+    door,
+    assignee: 'agent:flywheel',
+    clientOpId,
+    nowMs: meta.tsMs,
+    params: { binding_id: bindingId, action, expected_version: rd.node.version, ...payload } as JsonObject,
+    ...(needsCmd ? { extraOps: [putOp] as unknown as readonly CommitOp[] } : { ops: [putOp] as unknown as readonly CommitOp[] }),
+    ...(door === 'one_way' ? { confirmed: true, approval: { approvedBy: normPrincipal } } : {}),
+  }, sig ?? new AbortController().signal);
+  const out = getOut();
+  if (out) return out;
+  if (!vr.ok) {
+    const errBody = { ok: false, code: vr.code, error: vr.message };
+    return { resp: jsonResp(vr.status, errBody), data: errBody };
+  }
+  return { resp: jsonResp(200, { ok: true, head_seq: 0 }), data: { ok: true, head_seq: 0 } };
 }
 
 export async function flywheelDirectMutate(
@@ -973,7 +1027,34 @@ export async function flywheelDirectMutate(
         },
       });
     }
-    const { resp, data } = await dispatchFwCommand(client, ds, `flywheel.control.${action}`, door, payload, clientOpId, extraOps, [], sig);
+    const targetRef = strOf(payload['target_ref']).trim();
+    const expRevRaw = payload['expected_rev'] ?? payload['expected_version'];
+    if (targetRef && typeof expRevRaw === 'number' && Number.isSafeInteger(expRevRaw) && expRevRaw > 0) {
+      let normPrincipal = '';
+      if (door === 'one_way') {
+        const pr = await resolveFwPrincipal(client, ds, sig);
+        if (!pr.principal) return jsonResp(pr.errResp!.status, pr.errData!);
+        normPrincipal = pr.principal;
+      }
+      const { transport, getOut } = mkFwVerbTransport(client, ds);
+      const vr = await dispatchProtocolVerb(transport, {
+        storeId: ds.storeId || 'default',
+        verb: 'flywheel.control',
+        target_ref: targetRef,
+        expected_rev: expRevRaw,
+        door,
+        assignee: 'agent:flywheel',
+        clientOpId,
+        params: payload as JsonObject,
+        extraOps: extraOps as unknown as readonly CommitOp[],
+        ...(door === 'one_way' ? { confirmed: true, approval: { approvedBy: normPrincipal } } : {}),
+      }, sig);
+      const out = getOut();
+      if (!vr.ok) return out && !out.resp.ok ? jsonResp(out.resp.status, out.data) : jsonResp(vr.status, { ok: false, code: vr.code, error: vr.message });
+      const hs = out ? numOf(out.data['head_seq'], 0) : (vr.commit.ok ? vr.commit.headSeq : 0);
+      return jsonResp(200, { ok: true, head_seq: hs, receipt: { store_seq: hs }, deduped: out?.data['deduped'] === true });
+    }
+    const { resp, data } = await dispatchFwCommand(client, ds, 'flywheel.control', door, payload, clientOpId, extraOps, [], sig);
     const headSeq = numOf(data['head_seq'], 0);
     return resp.ok ? jsonResp(200, { ok: true, head_seq: headSeq, receipt: { store_seq: headSeq }, deduped: data['deduped'] === true }) : jsonResp(resp.status, data);
   }
@@ -1014,8 +1095,24 @@ export async function flywheelDirectMutate(
     const meta = await opMetaFor(clientOpId);
     let nextTags = [...rd.node.tags];
     const nextBody: Record<string, unknown> = { ...rd.node.body, updated_at_ms: meta.tsMs };
-    if (subAction === 'snooze' || typeof payload['snoozed_until_ms'] === 'number') {
-      nextBody['snoozed_until_ms'] = numOf(payload['snoozed_until_ms'] ?? payload['until_ms'], meta.tsMs + 86_400_000);
+    if (subAction === 'snooze' || typeof payload['snoozed_until_ms'] === 'number' || payload['snoozed_until_ms'] === null) {
+      const snzVal = payload['snoozed_until_ms'] === null ? null : numOf(payload['snoozed_until_ms'] ?? payload['until_ms'], meta.tsMs + 86_400_000);
+      const { transport, getOut } = mkFwVerbTransport(client, ds);
+      const vr = await dispatchProtocolVerb(transport, {
+        storeId: ds.storeId || 'default',
+        verb: 'task.snooze',
+        target_ref: rd.node.id,
+        expected_rev: rd.node.version,
+        door: 'two_way',
+        clientOpId,
+        nowMs: meta.tsMs,
+        params: { snoozed_until_ms: snzVal },
+      }, sig);
+      const out = getOut();
+      if (!vr.ok) return out && !out.resp.ok ? jsonResp(out.resp.status, out.data) : jsonResp(vr.status, { ok: false, code: vr.code, error: vr.message });
+      nextBody['snoozed_until_ms'] = snzVal;
+      const headSeq = out ? numOf(out.data['head_seq'], 0) : (vr.commit.ok ? vr.commit.headSeq : 0);
+      return jsonResp(200, { ok: true, head_seq: headSeq, task: mapTaskNodeToRawRecord({ ...rd.node, tags: nextTags, body: nextBody, version: rd.node.version + 1 }) });
     } else if (subAction === 'unblock') {
       nextTags = nextTags.filter((t) => !t.startsWith('waiting:'));
       nextBody['waiting_on'] = [];

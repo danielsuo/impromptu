@@ -1478,6 +1478,10 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             let result = await backgroundEngine.setPushMode(pairingId: pairingId, mode: mode)
             return result.toJSONValue()
 
+        case let .instanceWipeSpacePartition(pairingId, storeId):
+            await backgroundEngine.clearStagedDeltas(pairingId: pairingId, storeId: storeId)
+            return .object(["wiped": .bool(true)])
+
         case let .authOpenSSO(baseURL, pairingId, oidc):
             let completed = await ssoController.openSSO(
                 serverURL: baseURL,

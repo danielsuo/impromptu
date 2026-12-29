@@ -247,6 +247,7 @@ public actor BackgroundOutboxEngine {
         var pending: [StoredEntry] = []
         var undeliveredReceipts: [BackgroundOutboxReceipt] = []
         var settledOpIds: [String] = []
+        var settledOpStores: [String: String]?
     }
 
     private enum ProbeDecision {
@@ -561,6 +562,9 @@ public actor BackgroundOutboxEngine {
                 }
                 let entryKey = "\(entry.clientOpId):\(entry.payloadKind.rawValue)"
                 guard processedKeys.insert(entryKey).inserted else { continue }
+                guard isPending(canonical: canonical, clientOpId: entry.clientOpId, storeId: entry.storeId) else {
+                    continue
+                }
                 let currentPH = PrincipalHash.compute(creds.principal)
                 guard Self.matchesIdentity(entry, instanceId: expectedInstanceId, principalHash: currentPH) else {
                     dropEntry(canonical: canonical, clientOpId: entry.clientOpId)
@@ -595,6 +599,9 @@ public actor BackgroundOutboxEngine {
                 )
                 creds = updatedCreds
                 guard generations[canonical, default: 0] == gen else { break }
+                guard isPending(canonical: canonical, clientOpId: entry.clientOpId, storeId: entry.storeId) else {
+                    continue
+                }
                 switch decision {
                 case let .settled(receipt):
                     if persistSettlement(canonical: canonical, receipt: receipt) { settled.append(receipt) }
@@ -627,6 +634,9 @@ public actor BackgroundOutboxEngine {
                 )
                 creds = updatedCreds
                 guard generations[canonical, default: 0] == gen else { break }
+                guard isPending(canonical: canonical, clientOpId: entry.clientOpId, storeId: entry.storeId) else {
+                    continue
+                }
                 switch decision {
                 case let .settled(receipt):
                     if persistSettlement(canonical: canonical, receipt: receipt) { settled.append(receipt) }
@@ -643,6 +653,10 @@ public actor BackgroundOutboxEngine {
                 }
             }
 
+            guard isPending(canonical: canonical, clientOpId: entry.clientOpId, storeId: entry.storeId) else {
+                continue
+            }
+
             guard let fileURL = payloadFileURL(canonical: canonical, entry: entry),
                   let uploadURL = buildUploadURL(serverURL: serverURL, entry: entry, apiPrefix: resolvedPrefix) else {
                 let receipt = makeReceipt(entry: entry, status: .failed, deduped: false, seq: nil, blobId: nil, httpStatus: nil)
@@ -651,8 +665,14 @@ public actor BackgroundOutboxEngine {
             }
 
             for attempt in 0..<2 {
-                guard generations[canonical, default: 0] == gen,
-                      markInFlight(canonical: canonical, clientOpId: entry.clientOpId) else {
+                guard generations[canonical, default: 0] == gen else {
+                    stopFlush = true
+                    break
+                }
+                guard isPending(canonical: canonical, clientOpId: entry.clientOpId, storeId: entry.storeId) else {
+                    break
+                }
+                guard markInFlight(canonical: canonical, clientOpId: entry.clientOpId) else {
                     stopFlush = true
                     break
                 }
@@ -712,6 +732,9 @@ public actor BackgroundOutboxEngine {
                             break
                         }
                         guard generations[canonical, default: 0] == gen else { return settled }
+                        guard isPending(canonical: canonical, clientOpId: entry.clientOpId, storeId: entry.storeId) else {
+                            break
+                        }
                         if entry.payloadKind == .commit {
                             let (probe, nextCreds) = await probeOp(
                                 entry: entry,
@@ -839,6 +862,115 @@ public actor BackgroundOutboxEngine {
         }
     }
 
+    /// Removes pending items, undelivered receipts, safe unshared payload files, and tracked
+    /// settled operation IDs belonging to a single revoked shared space (`storeId`).
+    /// Never wipes `default`, `personal`, `all`, sibling spaces, or sibling pairings.
+    public func wipe(pairingId: String, storeId: String) async {
+        guard Identifiers.isValidSpaceId(storeId),
+              storeId != "default",
+              storeId != "personal",
+              let parsed = Identifiers.parsePairingId(pairingId),
+              let sessionId = try? Self.sessionIdentifier(bundleIdentifier: bundleIdentifier, pairingId: parsed.canonical) else {
+            return
+        }
+        let canonical = parsed.canonical
+        guard let dir = try? cache.outboxDirectory(for: canonical) else { return }
+        let stateURL = dir.appendingPathComponent("state.json")
+        guard FileManager.default.fileExists(atPath: stateURL.path) else { return }
+
+        let reattach = hasPersistedInFlightSession(pairingId: canonical)
+        var removedInFlight = false
+        var cancelGen: UInt64 = 0
+        try? cache.withPairingLock(canonical) {
+            let lockedDir = try cache.outboxDirectory(for: canonical)
+            let url = lockedDir.appendingPathComponent("state.json")
+            guard var state = try? cache.loadCodable(StoredState.self, at: url, maxBytes: 512 * 1024) else {
+                return
+            }
+
+            var removedPending: [StoredEntry] = []
+            var retainedPending: [StoredEntry] = []
+            retainedPending.reserveCapacity(state.pending.count)
+            for entry in state.pending {
+                if entry.storeId.lowercased() == storeId {
+                    removedPending.append(entry)
+                } else {
+                    retainedPending.append(entry)
+                }
+            }
+
+            var removedReceipts: [BackgroundOutboxReceipt] = []
+            var retainedReceipts: [BackgroundOutboxReceipt] = []
+            retainedReceipts.reserveCapacity(state.undeliveredReceipts.count)
+            for receipt in state.undeliveredReceipts {
+                if receipt.storeId.lowercased() == storeId {
+                    removedReceipts.append(receipt)
+                } else {
+                    retainedReceipts.append(receipt)
+                }
+            }
+
+            var removedOpIds = Set<String>()
+            for entry in removedPending { removedOpIds.insert(entry.clientOpId) }
+            for receipt in removedReceipts { removedOpIds.insert(receipt.clientOpId) }
+            var storesMap = state.settledOpStores
+            var storesChanged = false
+            if var map = storesMap {
+                for (opId, mappedStore) in map where mappedStore.lowercased() == storeId {
+                    removedOpIds.insert(opId)
+                }
+                for opId in removedOpIds where map.removeValue(forKey: opId) != nil {
+                    storesChanged = true
+                }
+                storesMap = map.isEmpty ? nil : map
+            }
+
+            let priorSettledCount = state.settledOpIds.count
+            let retainedSettledIds = removedOpIds.isEmpty
+                ? state.settledOpIds
+                : state.settledOpIds.filter { !removedOpIds.contains($0) }
+            let settledChanged = retainedSettledIds.count != priorSettledCount
+
+            guard !removedPending.isEmpty || !removedReceipts.isEmpty || settledChanged || storesChanged else {
+                return
+            }
+
+            if removedPending.contains(where: { $0.status == .inflight }) {
+                removedInFlight = true
+                generations[canonical, default: 0] &+= 1
+                cancelGen = generations[canonical, default: 0]
+                for idx in retainedPending.indices where retainedPending[idx].status == .inflight {
+                    retainedPending[idx].status = .queued
+                    retainedPending[idx].needsProbe = true
+                }
+            }
+
+            let retainedPayloadFiles = Set(retainedPending.compactMap(\.payloadFile))
+            let payloadsDir = lockedDir.appendingPathComponent("payloads", isDirectory: true)
+            let filesToRemove = removedPending.compactMap(\.payloadFile).filter {
+                Self.isSafePayloadFileName($0) && !retainedPayloadFiles.contains($0)
+            }
+            for file in filesToRemove {
+                try? FileManager.default.removeItem(at: payloadsDir.appendingPathComponent(file))
+            }
+
+            state.pending = retainedPending
+            state.undeliveredReceipts = retainedReceipts
+            state.settledOpIds = retainedSettledIds
+            if storesChanged {
+                state.settledOpStores = storesMap
+            }
+            try cache.saveCodable(state, at: url)
+        }
+
+        guard removedInFlight else { return }
+        await uploadDispatcher.cancelAll(pairingId: canonical, sessionIdentifier: sessionId, reattachIfNeeded: reattach)
+        if generations[canonical, default: 0] == cancelGen,
+           !loadPending(canonical: canonical).contains(where: { $0.status == .inflight }) {
+            try? cache.setBackgroundSessionActive(false, forPairingId: canonical)
+        }
+    }
+
     // MARK: - Private helpers
 
     private struct WrittenPayload {
@@ -935,6 +1067,9 @@ public actor BackgroundOutboxEngine {
                     return (.abortFlush, creds)
                 }
                 creds = refreshed
+                guard isPending(canonical: canonical, clientOpId: entry.clientOpId, storeId: entry.storeId) else {
+                    return (.notFound, creds)
+                }
                 continue
             }
             if resp.statusCode == 404 {
@@ -1025,15 +1160,29 @@ public actor BackgroundOutboxEngine {
         return comps.url
     }
 
+    private static func isSafePayloadFileName(_ name: String) -> Bool {
+        !name.isEmpty
+            && name != "."
+            && name != ".."
+            && !name.contains("/")
+            && !name.contains("\\")
+    }
+
     private func payloadFileURL(canonical: String, entry: StoredEntry) -> URL? {
         guard let name = entry.payloadFile,
-              !name.contains("/"),
-              !name.contains("\\"),
+              Self.isSafePayloadFileName(name),
               let dir = try? cache.outboxDirectory(for: canonical) else {
             return nil
         }
         let url = dir.appendingPathComponent("payloads", isDirectory: true).appendingPathComponent(name)
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    private func isPending(canonical: String, clientOpId: String, storeId: String) -> Bool {
+        let targetStore = storeId.lowercased()
+        return loadPending(canonical: canonical).contains {
+            $0.clientOpId == clientOpId && $0.storeId.lowercased() == targetStore
+        }
     }
 
     private func loadPending(canonical: String) -> [StoredEntry] {
@@ -1131,6 +1280,9 @@ public actor BackgroundOutboxEngine {
             if let expectedPayloadKind, state.pending[idx].payloadKind != expectedPayloadKind {
                 return (false, true)
             }
+            if state.pending[idx].storeId.lowercased() != receipt.storeId.lowercased() {
+                return (false, true)
+            }
             let removed = state.pending.remove(at: idx)
             if let file = removed.payloadFile {
                 let fileURL = dir.appendingPathComponent("payloads", isDirectory: true).appendingPathComponent(file)
@@ -1142,9 +1294,15 @@ public actor BackgroundOutboxEngine {
             }
             if recordDedupId && !state.settledOpIds.contains(receipt.clientOpId) {
                 state.settledOpIds.append(receipt.clientOpId)
+                var stores = state.settledOpStores ?? [:]
+                stores[receipt.clientOpId] = receipt.storeId.lowercased()
                 while state.settledOpIds.count > ImpromptuConstants.maxOutboxReceipts {
-                    state.settledOpIds.removeFirst()
+                    let evicted = state.settledOpIds.removeFirst()
+                    if !state.settledOpIds.contains(evicted) {
+                        stores.removeValue(forKey: evicted)
+                    }
                 }
+                state.settledOpStores = stores.isEmpty ? nil : stores
             }
             try cache.saveCodable(state, at: url)
             return (true, state.pending.contains(where: { $0.status == .inflight }))

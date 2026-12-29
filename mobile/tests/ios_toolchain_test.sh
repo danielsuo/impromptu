@@ -1384,27 +1384,73 @@ for needle in (
 
 bg_ctrl = (ios / "App/BackgroundEngineController.swift").read_text(encoding="utf-8")
 for needle in (
-    "func clearStagedDeltas(pairingId: String, storeId: String? = nil)",
+    "func clearStagedDeltas(pairingId: String, storeId: String? = nil) async",
     "try? cache.clearStagedDeltas(forPairingId: pairingId, resetCursor: false)",
     "Identifiers.isValidSpaceId(storeId)",
     "Identifiers.parsePairingId(pairingId)?.canonical",
     "try? cache.clearStagedDeltas(forPairingId: canonical, storeId: storeId, resetCursor: true)",
     "pendingDeepLinks.removeAll { $0.pairingId == canonical && $0.route.store == storeId }",
     "removeDeliveredNotifications(forPairingId: canonical, storeId: storeId)",
+    'if storeId != "default" && storeId != "personal"',
+    "await outbox.wipe(pairingId: canonical, storeId: storeId)",
     "private func removeDeliveredNotifications(forPairingId pairingId: String, storeId: String? = nil)",
     "storeId == nil || link.route.store == storeId",
 ):
     assert needle in bg_ctrl, f"BackgroundEngineController.swift missing {needle}"
 
+clear_match = re.search(
+    r"func clearStagedDeltas\(pairingId: String, storeId: String\? = nil\) async \{([\s\S]*?)\n    \}",
+    bg_ctrl,
+)
+assert clear_match, "could not locate BackgroundEngineController.clearStagedDeltas body"
+clear_body = clear_match.group(1)
+clear_positions = [
+    clear_body.index("try? cache.clearStagedDeltas(forPairingId: pairingId, resetCursor: false)"),
+    clear_body.index("try? cache.clearStagedDeltas(forPairingId: canonical, storeId: storeId, resetCursor: true)"),
+    clear_body.index("pendingDeepLinks.removeAll { $0.pairingId == canonical && $0.route.store == storeId }"),
+    clear_body.index("removeDeliveredNotifications(forPairingId: canonical, storeId: storeId)"),
+    clear_body.index('if storeId != "default" && storeId != "personal"'),
+    clear_body.index("await outbox.wipe(pairingId: canonical, storeId: storeId)"),
+]
+assert clear_positions == sorted(clear_positions), (
+    "clearStagedDeltas must run sync cache/deep-link/notification purge before guarded await outbox.wipe"
+)
+assert clear_body.count("outbox.wipe") == 1, "clearStagedDeltas must only wipe outbox for a validated shared storeId"
+assert "await " not in clear_body[:clear_positions[5]], (
+    "clearStagedDeltas must not suspend before completing sync cache/deep-link/notification purge"
+)
+
+outbox_src = (ios / "Sources/ImpromptuIOSCore/BackgroundOutbox.swift").read_text(encoding="utf-8")
+for needle in (
+    "var settledOpStores: [String: String]?",
+    "public func wipe(pairingId: String, storeId: String) async",
+    "Identifiers.isValidSpaceId(storeId)",
+    'storeId != "default"',
+    'storeId != "personal"',
+    "hasPersistedInFlightSession(pairingId: canonical)",
+    "setBackgroundSessionActive(false, forPairingId: canonical)",
+):
+    assert needle in outbox_src, f"BackgroundOutbox.swift missing {needle}"
+
 ivm_src = (ios / "App/InstanceViewManager.swift").read_text(encoding="utf-8")
 for needle in (
     "case let .backgroundClearStagedDeltas(storeId):",
-    "backgroundEngine?.clearStagedDeltas(pairingId: slot.pairingId, storeId: storeId)",
+    "await backgroundEngine?.clearStagedDeltas(pairingId: slot.pairingId, storeId: storeId)",
 ):
     assert needle in ivm_src, f"InstanceViewManager.swift missing {needle}"
 
+rvc_src = (ios / "App/RootViewController.swift").read_text(encoding="utf-8")
+for needle in (
+    "case let .instanceWipeSpacePartition(pairingId, storeId):",
+    "await backgroundEngine.clearStagedDeltas(pairingId: pairingId, storeId: storeId)",
+    'return .object(["wiped": .bool(true)])',
+):
+    assert needle in rvc_src, f"RootViewController.swift missing {needle}"
+
 bridge = (ios / "Sources/ImpromptuIOSCore/BridgeEnvelope.swift").read_text(encoding="utf-8")
 for needle in (
+    "case instanceWipeSpacePartition(pairingId: String, storeId: String)",
+    'case "instance.wipeSpacePartition":',
     "case backgroundClearStagedDeltas(storeId: String? = nil)",
     "Identifiers.isValidSpaceId(storeId)",
     "clearStagedDeltas: (storeId) =>",

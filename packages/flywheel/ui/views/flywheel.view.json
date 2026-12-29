@@ -46,6 +46,7 @@
       "read": {
         "Nodes": {
           "tags": ["flywheel_binding", "triage:pending"],
+          "exclude_tags": ["phase:landed", "phase:cancelled"],
           "limit": 100
         }
       },

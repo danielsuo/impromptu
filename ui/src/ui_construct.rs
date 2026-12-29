@@ -6,7 +6,10 @@
 //! reload) and emits a `kind = "ui.construct"` Store event that `ui/src/sse.rs` pushes with
 //! zero debounce over `/api/events` as `event: ui_construct`.
 
-use crate::surface_verify::{door_class_to_ts, verify_view_spec_json, VerifiedViewSpec};
+use crate::surface_verify::{
+    door_class_to_ts, validate_action_binding_spec, verify_view_spec_json, VerifiedViewSpec,
+    ViewActionBinding,
+};
 use crate::view_compiler::{
     compile_view_spec_with_options, sanitize_doc_id, sanitize_node_id, transition_document_patches,
     validate_ui_document, MountMode, UiDocument, UiNode, UiPatch, UiRoot, ViewCompileOptions,
@@ -119,6 +122,9 @@ pub struct UiConstructControl {
     pub label: String,
     #[serde(default)]
     pub door: DoorClass,
+    /// Optional entity-bound protocol action verb binding (`specs/canonical-view-state.md` §2.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<ViewActionBinding>,
 }
 
 /// Strongly typed arguments for the `ui_construct` tool and `POST /api/ui/construct`.
@@ -757,6 +763,22 @@ pub fn apply_ui_construct_with_ui_dir(
         if controls.len() > MAX_CONTROLS {
             return Err(format!("controls may contain at most {MAX_CONTROLS} items"));
         }
+        for (i, ctrl) in controls.iter().enumerate() {
+            if let Some(ref binding) = ctrl.binding {
+                let mut diags = Vec::new();
+                validate_action_binding_spec(
+                    binding,
+                    ctrl.door,
+                    None,
+                    false,
+                    &format!("$.controls[{i}].binding"),
+                    &mut diags,
+                );
+                if let Some(first) = diags.first() {
+                    return Err(format!("{} [{}]: {}", first.path, first.code, first.message));
+                }
+            }
+        }
     }
 
     // Validate Tier-2 declarative ViewSpec strictly via surface_verify before transitioning to live.
@@ -1196,16 +1218,19 @@ mod tests {
                         id: "c-inspect".into(),
                         label: "Inspect".into(),
                         door: DoorClass::Read,
+                        binding: None,
                     },
                     UiConstructControl {
                         id: "c-refresh".into(),
                         label: "Refresh".into(),
                         door: DoorClass::TwoWay,
+                        binding: None,
                     },
                     UiConstructControl {
                         id: "c-clear".into(),
                         label: "Clear All".into(),
                         door: DoorClass::OneWay,
+                        binding: None,
                     },
                 ]),
                 view_spec: None,

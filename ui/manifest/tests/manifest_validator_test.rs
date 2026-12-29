@@ -684,3 +684,96 @@ entry = "ui/dist/omnibox.js"
         );
     }
 }
+
+#[test]
+fn headless_validator_enforces_presents_and_protocol_verb_binding() {
+    let validator = HeadlessUiManifestValidator;
+    let valid = json!({
+        "v": 1,
+        "id": "ov_board",
+        "title": "Overlay Board",
+        "layout": "stack",
+        "capabilities": [
+            "ui.read",
+            "state.read:task",
+            "state.read:view_overlay",
+            "state.read:view:class:ov_board",
+            "state.read:status:active",
+            "plugin.action:flywheel.triage"
+        ],
+        "sources": {
+            "tasks": { "capability": "state.read:task", "read": { "Nodes": { "tags": ["task"], "limit": 50 } } },
+            "overlays": {
+                "capability": "state.read:view_overlay",
+                "read": { "Nodes": { "tags": ["view_overlay", "view:class:ov_board", "status:active"], "limit": 50 } }
+            }
+        },
+        "presents": {
+            "source": "tasks",
+            "view_id": "ov_board",
+            "overlay_source": "overlays",
+            "items": [{ "ref": "task-1", "source_rev": 3, "display": { "title_override": "Summary" } }]
+        },
+        "actions": {
+            "dismiss": {
+                "label": "Dismiss",
+                "door": "two_way",
+                "capability": "plugin.action:flywheel.triage",
+                "binding": {
+                    "target_ref": "$row.id",
+                    "verb": "flywheel.triage",
+                    "params": { "action": "reject" },
+                    "expected_rev": "$row.version"
+                }
+            }
+        },
+        "atoms": [{
+            "kind": "list",
+            "id": "rows",
+            "source": "tasks",
+            "row_key": "$row.id",
+            "primary": "$overlay.display.title_override",
+            "empty_label": "Empty"
+        }]
+    });
+    validator.validate_view_spec(&valid).expect("valid presents + binding must pass");
+    assert!(
+        validator.validate_view_spec_with_taint(&valid, true).is_err(),
+        "tainted view must reject mutating binding"
+    );
+
+    for key in [
+        "status", "decision", "decision_status", "decision_packet", "triage_state",
+        "execution_phase", "phase", "waiting", "waiting_on", "attention", "verdict",
+        "approval_decision", "blocked_kind", "snoozed", "snoozed_until", "snoozed_until_ms",
+        "deferred_until_ms", "dismissed", "dismissed_at", "dismissed_at_ms", "dismissed_rev",
+        "resolved_at_ms",
+    ] {
+        let mut bad = valid.clone();
+        bad["presents"]["items"][0]["display"][key] = json!("done");
+        assert!(validator.validate_view_spec(&bad).is_err(), "must reject nested {key}");
+    }
+    for bad_tag in ["triage:pending", "phase:landed", "status:done", "cos.draft", "inbox", "attention:decision"] {
+        let mut bad = valid.clone();
+        bad["sources"]["overlays"]["read"]["Nodes"]["tags"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(bad_tag));
+        assert!(validator.validate_view_spec(&bad).is_err(), "must reject overlay tag {bad_tag}");
+    }
+    let mut bad_wait = valid.clone();
+    bad_wait["sources"]["overlays"]["read"]["Nodes"]["tags"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(format!("{}:human:alice", "waiting")));
+    assert!(validator.validate_view_spec(&bad_wait).is_err(), "must reject waiting tag namespace");
+
+    for bad_ref in ["view_overlay:ov_board:1234", "state:human:alice:swarm.brief.default"] {
+        let mut bad = valid.clone();
+        bad["actions"]["dismiss"]["binding"]["target_ref"] = json!(bad_ref);
+        assert!(validator.validate_view_spec(&bad).is_err(), "must reject target_ref {bad_ref}");
+    }
+    let mut both = valid.clone();
+    both["actions"]["dismiss"]["target"] = json!("rpc:flywheel:triage");
+    assert!(validator.validate_view_spec(&both).is_err(), "binding and target are mutually exclusive");
+}

@@ -35,22 +35,14 @@ export interface UiState { readonly sync?: ReadonlySignal<SyncStatus | PluginSyn
 export interface PluginUiState extends Omit<UiState, 'sync'> { readonly sync?: ReadonlySignal<PluginSyncStatus>; }
 
 export type BindingFn = 'eq' | 'ne' | 'gt' | 'gte' | 'lt' | 'lte' | 'in' | 'and' | 'or' | 'not' | 'if' | 'coalesce' | 'count' | 'get';
-export type BindingExpr =
-  | { readonly $ref: `${BindingScope}.${string}`; readonly fallback?: JsonValue; readonly format?: FormatKind; readonly unit?: string; readonly tz?: string }
-  | { readonly $fn: BindingFn; readonly args: readonly (JsonValue | BindingExpr)[] };
+export type BindingExpr = { readonly $ref: `${BindingScope}.${string}`; readonly fallback?: JsonValue; readonly format?: FormatKind; readonly unit?: string; readonly tz?: string } | { readonly $fn: BindingFn; readonly args: readonly (JsonValue | BindingExpr)[] };
 export interface TwoWayBinding { readonly scope: 'form' | 'param' | 'local'; readonly key: string; readonly default?: JsonValue; readonly debounceMs?: number; }
 export type ActionBinding = { readonly command: string; readonly args?: Readonly<Record<string, JsonValue | BindingExpr>>; readonly open?: never } | { readonly open: Readonly<Record<string, JsonValue | BindingExpr>>; readonly command?: never; readonly args?: never };
 export interface UiNode { readonly id: string; readonly tag: `imp-${string}`; readonly slot?: string; readonly props?: Readonly<Record<string, JsonValue | BindingExpr>>; readonly bind?: TwoWayBinding; readonly on?: Readonly<Record<`imp-${string}`, ActionBinding>>; readonly when?: BindingExpr; readonly skeleton?: boolean; readonly each?: { readonly source: BindingExpr; readonly key?: string; readonly template: UiNode }; readonly children?: readonly UiNode[]; readonly childIds?: readonly string[]; }
 export type DeclarativeCommandOp = CommitOp | { readonly call: { readonly method: string; readonly args?: Readonly<Record<string, JsonValue | BindingExpr>> } };
 export interface DeclarativeCommand { readonly id: string; readonly title: string; readonly description: string; readonly door: 'read' | 'two-way' | 'one-way'; readonly capabilities: readonly Capability[]; readonly argsSchema?: JsonSchema; readonly op: DeclarativeCommandOp; readonly confirm?: Pick<ConfirmIntent, 'title' | 'summary'> & Partial<Pick<ConfirmIntent, 'target' | 'actionLabel' | 'tone'>>; }
 export interface UiDocument { readonly schemaVersion: 1; readonly id: string; readonly title?: string; readonly capabilities?: CapabilityManifest; readonly queries?: Readonly<Record<string, QuerySpec>>; readonly form?: Readonly<Record<string, { readonly default: JsonValue; readonly schema?: JsonSchema }>>; readonly params?: Readonly<Record<string, { readonly default: string; readonly url?: boolean }>>; readonly commands?: readonly DeclarativeCommand[]; readonly root: UiNode | string; readonly nodes?: readonly UiNode[]; }
-export type UiPatch =
-  | { readonly op: 'doc.init'; readonly id: string; readonly title?: string; readonly rootId: string; readonly capabilities?: CapabilityManifest }
-  | { readonly op: 'query.set'; readonly name: string; readonly spec: QuerySpec } | { readonly op: 'form.set'; readonly key: string; readonly value: JsonValue }
-  | { readonly op: 'command.upsert'; readonly command: DeclarativeCommand } | { readonly op: 'node.upsert'; readonly node: UiNode }
-  | { readonly op: 'node.props'; readonly id: string; readonly props: Readonly<Record<string, JsonValue | BindingExpr | null>> }
-  | { readonly op: 'node.children'; readonly id: string; readonly childIds: readonly string[] } | { readonly op: 'node.remove'; readonly id: string }
-  | { readonly op: 'doc.commit' } | { readonly op: 'doc.error'; readonly code: string; readonly message: string; readonly nodeId?: string };
+export type UiPatch = { readonly op: 'doc.init'; readonly id: string; readonly title?: string; readonly rootId: string; readonly capabilities?: CapabilityManifest } | { readonly op: 'query.set'; readonly name: string; readonly spec: QuerySpec } | { readonly op: 'form.set'; readonly key: string; readonly value: JsonValue } | { readonly op: 'command.upsert'; readonly command: DeclarativeCommand } | { readonly op: 'node.upsert'; readonly node: UiNode } | { readonly op: 'node.props'; readonly id: string; readonly props: Readonly<Record<string, JsonValue | BindingExpr | null>> } | { readonly op: 'node.children'; readonly id: string; readonly childIds: readonly string[] } | { readonly op: 'node.remove'; readonly id: string } | { readonly op: 'doc.commit' } | { readonly op: 'doc.error'; readonly code: string; readonly message: string; readonly nodeId?: string };
 export interface VerifyDiagnostic { readonly code: MountErrorCode; readonly message: string; readonly nodeId?: string; }
 export interface CallActionRequest { readonly clientOpId: string; readonly commandId: string; readonly method: string; readonly args: JsonObject; readonly door: DoorClass; readonly signal?: AbortSignal; }
 export interface MountDocumentContext { readonly state: UiState; readonly manifest: CapabilityManifest; readonly scopeId: string; readonly mode: MountMode; readonly signal: AbortSignal; readonly dispatcher?: Dispatcher; readonly webmcp?: WebMcpRegistry; readonly allowedTags?: ReadonlySet<string>; readonly callAction?: (req: CallActionRequest) => unknown | Promise<unknown>; readonly open?: (intent: JsonObject) => unknown | Promise<unknown>; }
@@ -238,6 +230,14 @@ export function evalBinding(e: BindingExpr, sc: Readonly<Record<string, unknown>
 const ev = (v: unknown, s: Record<string, unknown>): unknown =>
   isEx(v) ? evalBinding(v, s) : isA(v) ? v.map((x) => ev(x, s)) : isO(v) ? O.fromEntries(O.entries(v).map(([k, x]) => [k, ev(x, s)])) : v;
 
+export interface PresentsOverlayMeta { readonly display: JsonObject; readonly source_rev: number; readonly stale: boolean; readonly view_id?: string; readonly ref?: string; readonly canonical_version?: number; }
+const ODK = 'title_override summary bullets group_key sort_rank visual'.split(' ');
+export function joinPresents(rows: readonly unknown[], ovRows: readonly unknown[] = [], items: readonly unknown[] = [], viewId = ''): unknown[] {
+  const mp = new Map<string, [number, JsonObject, number]>();
+  [items, ovRows].forEach((xs, st) => { for (const o of xs) { if (!isO(o) || o['deleted'] === !0) continue; const b = isO(o['body']) ? o['body'] : o, r = b['ref'], sr = b['source_rev'], d0 = b['display']; if (!isS(r) || !r || r.startsWith('view_overlay:') || b['lifecycle'] === 'trashed' || !Number.isSafeInteger(sr) || (sr as number) < 1 || !isO(d0)) continue; const pv = mp.get(r); if (pv && (pv[0] > (sr as number) || (pv[0] === sr && pv[2] >= st))) continue; const d = dict<JsonValue>(); for (const k of ODK) if (own(d0, k) && d0[k] !== U) d[k] = d0[k] as JsonValue; mp.set(r, [sr as number, d, st]); } });
+  return rows.flatMap((r) => { if (!isO(r) || r['deleted'] === !0 || !isS(r['id']) || !r['id']) return []; const ov = mp.get(r['id']); if (!ov) return [r]; const cv = typeof r['version'] === 'number' ? r['version'] : 0, stale = cv !== ov[0], m: PresentsOverlayMeta = { display: cv < ov[0] ? {} : ov[1], source_rev: ov[0], stale, ...(stale && { view_id: viewId, ref: r['id'], canonical_version: cv }) }; return [{ ...r, _overlay: m, $overlay: m }]; });
+}
+
 export function mountDocument(box: HTMLElement, doc: UiDocument, ctx: MountDocumentContext): MountDocumentResult {
   const dg = (code: MountErrorCode, nodeId?: string): VerifyDiagnostic => ({ code, message: code, ...(nodeId ? { nodeId } : {}) });
   const [maxB, maxN, maxD, maxQ, deny] = MODES[ctx.mode];
@@ -250,7 +250,7 @@ export function mountDocument(box: HTMLElement, doc: UiDocument, ctx: MountDocum
   const [disp, ac, nodes, form, param, qm, qu, cmdAc] = [ctx.dispatcher ?? defaultDispatcher, new AbortController(), dict<UiNode>(), dict(), dict<string>(), dict<ReadonlySignal<QueryResult> | undefined>(), dict<() => void>(), dict<{ ac: AbortController; sp: CommandSpec }>()];
   const gState = guardState(ctx.state, () => eff, `doc:${ctx.scopeId}`, (c) => { throw new MountError(c, did); });
   ac.signal.addEventListener('abort', () => { O.values(qu).forEach((u) => u()); O.values(cmdAc).forEach((x) => x.ac.abort()); }, { once: true });
-  const sc = (x?: Record<string, unknown>): Record<string, unknown> => ({ query: O.fromEntries(O.entries(qm).map(([k, s]) => [k, s?.value.items ?? []])), form, param, sync: gState.sync?.value ?? null, ...x });
+  const sc = (x?: Record<string, unknown>): Record<string, unknown> => { const q: Record<string, unknown> = O.fromEntries(O.entries(qm).map(([k, s]) => [k, s?.value.items ?? []])), ps = form['_presents']; let f: Record<string, unknown> = form; if (isO(ps) && isS(ps['source'])) { const sk = ps['source'], ok = ps['overlay_source'], inQ = own(q, sk), rw = inQ ? q[sk] : form[sk]; if (isA(rw)) { const ov = isS(ok) ? (own(q, ok) ? q[ok] : form[ok]) : U, jn = joinPresents(rw, isA(ov) ? ov : [], isA(ps['items']) ? ps['items'] : [], isS(ps['view_id']) ? ps['view_id'] : ''); if (inQ) q[sk] = jn; else f = { ...form, [sk]: jn }; } } return { query: q, form: f, param, sync: gState.sync?.value ?? null, ...x }; };
   const reg = (sp: CommandSpec, s: AbortSignal): void => ctx.webmcp ? ctx.webmcp.registerCommand(sp, { scope: box, signal: s }) : disp.registerCommand(box, sp, s);
   let ready = false;
   const putQ = (k: string, q: QuerySpec): MountErrorCode | null => {
@@ -288,7 +288,7 @@ export function mountDocument(box: HTMLElement, doc: UiDocument, ctx: MountDocum
     const rG = !aC && door !== 'read' ? [...new Set([...cc, ...oS(op0).filter((s) => s !== '*' && isValidCapability(`state.write:${s}`)).map((s): Capability => `state.write:${s}`)])] : cc;
     const sp: CommandSpec = {
       id, title, description, door, capabilities: rG, ...(argsSchema ? { argsSchema } : {}),
-      ...(door === 'one-way' ? { confirm: (_a, r) => { const ce = aC ? cR(op0, r.manifest) : null; if (ce) throw new MountError(ce); cO(); return cfm ?? { title, summary: description }; } } : {}),
+      ...(door === 'one-way' ? { confirm: (a, r) => { const ce = aC ? cR(op0, r.manifest) : null; if (ce) throw new MountError(ce); cO(); const bs = cfm ?? { title, summary: description }, ps = form['_presents']; if (isO(ps) && isS(ps['source'])) { const sk = ps['source'], rw = qm[sk]?.value.items ?? form[sk], ca = aC ? ev(cA, sc({ args: a })) : a, tid = isO(ca) ? (ca['target_ref'] ?? ca['id']) : U, row = isA(rw) && isS(tid) ? rw.find((x) => isO(x) && x['id'] === tid) : U; if (isO(row)) { const b = isO(row['body']) ? row['body'] : row, ct = b['title'] ?? b['headline'] ?? b['prompt'] ?? b['preview_summary'] ?? row['id'], cs = b['summary'] ?? b['preview_summary'] ?? b['context'] ?? b['reason'] ?? b['description'] ?? bs.summary; return { ...bs, title: isS(ct) ? ct : bs.title, summary: isS(cs) ? cs : bs.summary, target: String(row['id']) }; } } return bs; } } : {}),
       run: (args, r) => {
         if (aC) {
           const ce = cR(op0, r.manifest); if (ce) throw new MountError(ce); cO();

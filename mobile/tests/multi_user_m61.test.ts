@@ -76,6 +76,7 @@ const {
 const {
   ZONE_A_REGISTRY_STORAGE_KEY,
   createFallbackZoneABridge,
+  createWebKitZoneABridge,
   fetchPostWakeStoresAll,
   parseInstanceRoute,
   purgeScopedSpaceKeys,
@@ -1077,6 +1078,221 @@ describe('M6.1 (e) Zone A <-> Zone B Linked Workbenches alignment & single-space
     assert.equal(proxiedOidc.callbackEndpoint, `${HOST_URL}/stores/default/api/auth/oidc/callback`);
     assert.equal(proxiedOidc.exchangeEndpoint, `${HOST_URL}/stores/default/api/auth/oidc/exchange`);
 
+    ctrl.dispose();
+  });
+
+  it('defaults handleSpaceRevoked to bridge.wipeInstanceSpace, rejects invalid storeIds, and stays resilient to OTA skew and { wiped: false }', async () => {
+    const alicePh = computePrincipalHash('human:alice');
+    const bobPh = computePrincipalHash('human:bob');
+    const mkInst = (pairingId: string, principal: string): SavedInstance => ({
+      pairing_id: pairingId,
+      instance_id: INST_TEAM,
+      base_url: HOST_URL,
+      display_name: 'Team Server',
+      alias: null,
+      last_connected_at: NOW,
+      last_active_at: NOW,
+      handshake: toCachedHandshake(makeOidcHandshake({ instance_id: INST_TEAM })),
+      push: createEmptyPushMeta(),
+      offline_shell: null,
+      queued_outbox_count: 0,
+      unread_count: 0,
+      principal,
+      principal_hash: computePrincipalHash(principal),
+    });
+
+    let persisted = createEmptyRegistry();
+    persisted = upsertInstance(persisted, mkInst(PAIR_ALICE, 'human:alice'), { makeActive: true });
+    persisted = upsertInstance(persisted, mkInst(PAIR_BOB, 'human:bob'));
+    persisted = alignInstanceWithZoneB(persisted, PAIR_ALICE, {
+      spaces: [
+        { id: 'personal', displayName: 'Personal', isShared: false, isPrimary: true },
+        { id: 'team-ok', displayName: 'OK', isShared: true, storeUid: 'uid-ok', pushEnabled: true },
+        { id: 'team-skew', displayName: 'Skew', isShared: true, storeUid: 'uid-skew', pushEnabled: true },
+        { id: 'team-false', displayName: 'False', isShared: true, storeUid: 'uid-false', pushEnabled: true },
+        { id: 'team-wake-fail', displayName: 'Wake Fail', isShared: true, storeUid: 'uid-wf', pushEnabled: true },
+        { id: 'team-wake-ok', displayName: 'Wake OK', isShared: true, storeUid: 'uid-wo', pushEnabled: true },
+        { id: 'team-keep', displayName: 'Keep', isShared: true, storeUid: 'uid-keep', pushEnabled: true },
+      ],
+    });
+
+    const storage = new MemoryStorage();
+    for (const sid of ['personal', 'default', 'all', '../x', 'team-ok', 'team-skew', 'team-false', 'team-wake-fail', 'team-wake-ok', 'team-keep']) {
+      storage.setItem(`imp.wb.v2:${INST_TEAM}:space:${alicePh}:${sid}:records`, `alice-${sid}`);
+    }
+    storage.setItem(`imp.zone_a.v1:push_route:${PAIR_ALICE}:team-skew`, 'rt-skew');
+    storage.setItem(`imp.wb.v2:${INST_TEAM}:space:${bobPh}:team-skew:records`, 'bob-team-skew');
+
+    const wipeCalls: Array<{ pairingId: string; storeId: string }> = [];
+    const secretCanary = 'CANARY_SECRET_TOKEN_9911';
+    const wkBridge = createWebKitZoneABridge(
+      {
+        postMessage: async (msg) => {
+          const rec = msg as { op: string; args: Record<string, unknown> };
+          if (rec.op === 'registry.load') {
+            return { registry: persisted, credentialPairingIds: [PAIR_ALICE, PAIR_BOB] };
+          }
+          if (rec.op === 'registry.save') {
+            persisted = parseInstanceRegistry(rec.args['registry']);
+            return { ok: true };
+          }
+          if (rec.op === 'server.probe') {
+            return { status: 'ok', baseUrl: rec.args['baseUrl'], handshake: makeOidcHandshake({ instance_id: INST_TEAM }) };
+          }
+          if (rec.op === 'instance.wipeSpacePartition') {
+            const pairingId = String(rec.args['pairingId']);
+            const storeId = String(rec.args['storeId']);
+            wipeCalls.push({ pairingId, storeId });
+            if (storeId === 'team-skew') {
+              throw new Error(
+                JSON.stringify({
+                  code: 'invalid_envelope',
+                  message: `Unsupported bridge operation 'instance.wipeSpacePartition' (${secretCanary}).`,
+                }),
+              );
+            }
+            if (storeId === 'team-false') {
+              return { wiped: false };
+            }
+            if (storeId === 'team-wake-fail') {
+              throw new Error(`Unsupported bridge operation 'instance.wipeSpacePartition'.`);
+            }
+            return { wiped: true };
+          }
+          throw new Error(`Unexpected op: ${rec.op}`);
+        },
+      },
+      { eventTarget: new EventTarget() },
+    );
+
+    const ctrl = new ZoneAController({
+      bridge: wkBridge,
+      storage,
+      now: () => NOW,
+      autoOpenOnBoot: false,
+      fetch: async (input) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.endsWith('/api/inbox?stores=all')) {
+          return new Response(
+            JSON.stringify({
+              revoked_stores: ['team-wake-fail', 'all', '../x', 'team-wake-ok'],
+              items: [{ id: 'i1', store_id: 'team-wake-fail', view: 'chat', text: 'Dropped' }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            posts: [{ id: 'p1', store_id: 'team-keep', view: 'chat', text: 'Kept' }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      },
+    });
+    await ctrl.boot();
+
+    const observedNotices: Array<{ tone: string; message: string }> = [];
+    ctrl.subscribe((st) => {
+      if (st.notice) observedNotices.push({ tone: st.notice.tone, message: st.notice.message });
+    });
+
+    // Rejects invalid, reserved, and protected storeIds (plus non-UUIDv4 pairingId) without calling bridge or purging keys.
+    for (const bad of ['', '   ', 'all', 'ALL', 'default', 'personal', '../x', 'team/x', 'team:x', '-bad', '.bad', 'café', `a${'b'.repeat(64)}`]) {
+      assert.deepEqual(await ctrl.handleSpaceRevoked(PAIR_ALICE, bad), { wiped: false, purgedKeys: 0 });
+      assert.equal(ctrl.isSpaceRevoked(PAIR_ALICE, bad), false);
+    }
+    assert.deepEqual(await ctrl.handleSpaceRevoked('not-a-uuid', 'team-ok'), { wiped: false, purgedKeys: 0 });
+    assert.equal(wipeCalls.length, 0);
+    assert.equal(storage.getItem(`imp.wb.v2:${INST_TEAM}:space:${alicePh}:all:records`), 'alice-all');
+    assert.equal(storage.getItem(`imp.wb.v2:${INST_TEAM}:space:${alicePh}:../x:records`), 'alice-../x');
+    assert.equal(storage.getItem(`imp.wb.v2:${INST_TEAM}:space:${alicePh}:personal:records`), 'alice-personal');
+    assert.equal(storage.getItem(`imp.wb.v2:${INST_TEAM}:space:${alicePh}:default:records`), 'alice-default');
+
+    // Happy path invokes bridge.wipeInstanceSpace automatically (no explicit onWipeSpacePartition).
+    assert.deepEqual(await ctrl.handleSpaceRevoked(PAIR_ALICE.toUpperCase(), 'team-ok'), { wiped: true, purgedKeys: 1 });
+    assert.deepEqual(wipeCalls, [{ pairingId: PAIR_ALICE, storeId: 'team-ok' }]);
+    assert.equal(ctrl.isSpaceRevoked(PAIR_ALICE, 'team-ok'), true);
+    assert.equal(storage.getItem(`imp.wb.v2:${INST_TEAM}:space:${alicePh}:team-ok:records`), null);
+    assert.equal(ctrl.state.notice?.tone, 'warning');
+    assert.doesNotMatch(ctrl.state.notice?.message ?? '', /could not be confirmed/i);
+
+    // OTA skew (bridge rejection): marks revoked, purges local keys, persists registry, emits secret-free warning, returns wiped: false.
+    assert.deepEqual(
+      await ctrl.handleSpaceRevoked(PAIR_ALICE, 'team-skew', { reason: `custom ${secretCanary}` }),
+      { wiped: false, purgedKeys: 2 },
+    );
+    assert.equal(ctrl.isSpaceRevoked(PAIR_ALICE, 'team-skew'), true);
+    assert.equal(storage.getItem(`imp.wb.v2:${INST_TEAM}:space:${alicePh}:team-skew:records`), null);
+    assert.equal(storage.getItem(`imp.zone_a.v1:push_route:${PAIR_ALICE}:team-skew`), null);
+    assert.equal(storage.getItem(`imp.wb.v2:${INST_TEAM}:space:${bobPh}:team-skew:records`), 'bob-team-skew');
+    assert.equal(
+      persisted.instances.find((i) => i.pairing_id === PAIR_ALICE)?.spaces?.some((s) => s.id === 'team-skew'),
+      false,
+    );
+    assert.equal(ctrl.state.notice?.tone, 'warning');
+    assert.match(ctrl.state.notice?.message ?? '', /native.*background.*could not be confirmed/i);
+    assert.equal(ctrl.state.notice?.message.includes(secretCanary), false);
+    assert.equal(ctrl.state.notice?.message.includes('Unsupported bridge operation'), false);
+
+    // Bridge returns { wiped: false }: same resilient local purge + persisted registry + honest warning.
+    assert.deepEqual(await ctrl.handleSpaceRevoked(PAIR_ALICE, 'team-false'), { wiped: false, purgedKeys: 1 });
+    assert.equal(ctrl.isSpaceRevoked(PAIR_ALICE, 'team-false'), true);
+    assert.equal(storage.getItem(`imp.wb.v2:${INST_TEAM}:space:${alicePh}:team-false:records`), null);
+    assert.equal(
+      persisted.instances.find((i) => i.pairing_id === PAIR_ALICE)?.spaces?.some((s) => s.id === 'team-false'),
+      false,
+    );
+    assert.equal(ctrl.state.notice?.tone, 'warning');
+    assert.match(ctrl.state.notice?.message ?? '', /native.*background.*could not be confirmed/i);
+
+    // postWake.revokedStores loop continues past a failing bridge wipe and invalid entries.
+    observedNotices.length = 0;
+    const wakeRes = await ctrl.handlePushNotificationEnvelope({
+      pairingId: PAIR_ALICE,
+      envelope: { v: 1, mode: 'wake', rid: 'rt-2', mid: 'm-2' },
+      accessToken: 'tok_alice',
+    });
+    assert.equal(wakeRes.ok, true);
+    if (wakeRes.ok && wakeRes.mode === 'wake') {
+      assert.deepEqual(wakeRes.items.map((it) => it.storeId), ['team-keep']);
+    }
+    assert.deepEqual(
+      wipeCalls.map((c) => c.storeId),
+      ['team-ok', 'team-skew', 'team-false', 'team-wake-fail', 'team-wake-ok'],
+    );
+    assert.equal(ctrl.isSpaceRevoked(PAIR_ALICE, 'team-wake-fail'), true);
+    assert.equal(ctrl.isSpaceRevoked(PAIR_ALICE, 'team-wake-ok'), true);
+    assert.equal(ctrl.isSpaceRevoked(PAIR_ALICE, 'all'), false);
+    assert.equal(ctrl.isSpaceRevoked(PAIR_ALICE, '../x'), false);
+    assert.equal(storage.getItem(`imp.wb.v2:${INST_TEAM}:space:${alicePh}:team-wake-fail:records`), null);
+    assert.equal(storage.getItem(`imp.wb.v2:${INST_TEAM}:space:${alicePh}:team-wake-ok:records`), null);
+    assert.equal(storage.getItem(`imp.wb.v2:${INST_TEAM}:space:${alicePh}:team-keep:records`), 'alice-team-keep');
+    assert.deepEqual(
+      persisted.instances.find((i) => i.pairing_id === PAIR_ALICE)?.spaces?.map((s) => s.id),
+      ['personal', 'team-keep'],
+    );
+    assert.ok(observedNotices.some((n) => n.tone === 'warning' && /native.*background.*could not be confirmed/i.test(n.message)));
+    assert.equal(ctrl.state.notice?.tone, 'warning');
+    assert.match(ctrl.state.notice?.message ?? '', /native.*background.*could not be confirmed/i);
+
+    // Explicit opts.onWipeSpacePartition still overrides the default bridge call.
+    const overrideCalls: string[] = [];
+    const beforeCount = wipeCalls.length;
+    const overrideCtrl = new ZoneAController({
+      bridge: wkBridge,
+      storage,
+      now: () => NOW,
+      autoOpenOnBoot: false,
+      onWipeSpacePartition: (w) => {
+        overrideCalls.push(`${w.pairingId}:${w.storeId}`);
+      },
+    });
+    await overrideCtrl.boot();
+    assert.deepEqual(await overrideCtrl.handleSpaceRevoked(PAIR_ALICE, 'team-keep'), { wiped: true, purgedKeys: 1 });
+    assert.deepEqual(overrideCalls, [`${PAIR_ALICE}:team-keep`]);
+    assert.equal(wipeCalls.length, beforeCount);
+
+    overrideCtrl.dispose();
     ctrl.dispose();
   });
 });

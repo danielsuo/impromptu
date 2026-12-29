@@ -3,6 +3,616 @@
 
 use super::*;
 
+/// Competing lifecycle body keys forbidden at any nesting depth inside a `view_overlay`
+/// or inline `ViewSpec.presents` entry (`specs/canonical-view-state.md` §2.2).
+pub const FORBIDDEN_OVERLAY_KEYS: &[&str] = &[
+    "status",
+    "decision",
+    "decision_status",
+    "decision_packet",
+    "triage_state",
+    "execution_phase",
+    "phase",
+    "waiting",
+    "waiting_on",
+    "attention",
+    "verdict",
+    "approval_decision",
+    "blocked_kind",
+    "snoozed",
+    "snoozed_until",
+    "snoozed_until_ms",
+    "deferred_until_ms",
+    "dismissed",
+    "dismissed_at",
+    "dismissed_at_ms",
+    "dismissed_rev",
+    "resolved_at_ms",
+];
+
+/// Exact Store tags forbidden on `view_overlay` nodes and `overlay_source` queries (§2.2).
+pub const FORBIDDEN_OVERLAY_TAGS: &[&str] = &[
+    "inbox",
+    "decision:v1",
+    "task",
+    "flywheel_binding",
+    "message",
+    "post",
+];
+
+/// Colon-delimited Store tag namespaces forbidden on `view_overlay` nodes and `overlay_source`
+/// queries (`specs/canonical-view-state.md`). Stored without trailing `:` so this `core`-only
+/// validator does not embed sibling-owned raw tag-prefix literals.
+pub const FORBIDDEN_OVERLAY_TAG_NAMESPACES: &[&str] = &[
+    "waiting",
+    "attention",
+    "triage",
+    "phase",
+    "inbox_kind",
+];
+
+/// Dot-delimited Store tag prefixes forbidden on `view_overlay` nodes and `overlay_source` queries.
+pub const FORBIDDEN_OVERLAY_TAG_PREFIXES: &[&str] = &["cos."];
+
+/// Declared entity-bound protocol action verbs (`specs/canonical-view-state.md` §2.5).
+pub const DECLARED_PROTOCOL_VERBS: &[&str] = &[
+    "decision.resolve",
+    "decision.clarify",
+    "decision.snooze",
+    "decision.cancel",
+    "wait.clear",
+    "task.transition",
+    "task.review",
+    "task.snooze",
+    "flywheel.triage",
+    "flywheel.control",
+    "cos.control",
+    "cos.commitment.update",
+];
+
+const OVERLAY_TITLE_MAX_CHARS: usize = 160;
+const OVERLAY_SUMMARY_MAX_CHARS: usize = 1_000;
+const OVERLAY_BULLETS_MAX: usize = 8;
+const OVERLAY_BULLET_MAX_CHARS: usize = 240;
+const OVERLAY_GROUP_KEY_MAX_CHARS: usize = 64;
+const OVERLAY_VISUAL_MAX_CHARS: usize = 64;
+
+/// Returns the first `(path, key)` matching [`FORBIDDEN_OVERLAY_KEYS`] at any nesting depth.
+pub fn find_forbidden_overlay_key(val: &Value, path: &str) -> Option<(String, String)> {
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                let kp = format!("{path}.{k}");
+                if FORBIDDEN_OVERLAY_KEYS.contains(&k.as_str()) {
+                    return Some((kp, k.clone()));
+                }
+                if let Some(found) = find_forbidden_overlay_key(v, &kp) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => {
+            for (i, v) in arr.iter().enumerate() {
+                if let Some(found) = find_forbidden_overlay_key(v, &format!("{path}[{i}]")) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Returns `true` when `tag` is forbidden on a `view_overlay` node (`specs/canonical-view-state.md` §2.2).
+pub fn is_forbidden_overlay_tag(tag: &str) -> bool {
+    let t = tag.trim().to_ascii_lowercase();
+    if FORBIDDEN_OVERLAY_TAGS.contains(&t.as_str()) {
+        return true;
+    }
+    if let Some((ns, _)) = t.split_once(':') {
+        if FORBIDDEN_OVERLAY_TAG_NAMESPACES.contains(&ns) {
+            return true;
+        }
+    }
+    if FORBIDDEN_OVERLAY_TAG_PREFIXES.iter().any(|p| t.starts_with(p)) {
+        return true;
+    }
+    t.starts_with("status:") && t != "status:active" && t != "status:trashed"
+}
+
+/// Returns `true` when `raw` targets a `view_overlay:*` node or retired `state:*:swarm.brief.*` silo.
+pub fn is_forbidden_canonical_target_ref(raw: &str) -> bool {
+    let s = raw.trim();
+    let bare = s.strip_prefix("node:").unwrap_or(s).trim();
+    if bare.starts_with("view_overlay:") {
+        return true;
+    }
+    bare.starts_with("state:") && bare.contains(":swarm.brief.")
+}
+
+/// Validates a `view_overlay` / `presents.items[].display` JSON object against §2.1 bounds.
+pub fn validate_overlay_display_bounds(val: &Value, path: &str) -> Vec<(String, String, String)> {
+    let mut errs = Vec::new();
+    let Some(obj) = val.as_object() else {
+        errs.push((path.to_string(), "invalid_type".into(), "'display' must be an object".into()));
+        return errs;
+    };
+    const ALLOWED: &[&str] = &[
+        "title_override",
+        "summary",
+        "bullets",
+        "group_key",
+        "sort_rank",
+        "visual",
+    ];
+    for k in obj.keys() {
+        if !ALLOWED.contains(&k.as_str()) {
+            errs.push((
+                format!("{path}.{k}"),
+                "unknown_field".into(),
+                format!("unknown display field '{k}'"),
+            ));
+        }
+    }
+    for (field, max_chars) in [
+        ("title_override", OVERLAY_TITLE_MAX_CHARS),
+        ("summary", OVERLAY_SUMMARY_MAX_CHARS),
+        ("group_key", OVERLAY_GROUP_KEY_MAX_CHARS),
+    ] {
+        if let Some(v) = obj.get(field).filter(|v| !v.is_null()) {
+            match v.as_str() {
+                Some(s) if s.chars().count() <= max_chars => {}
+                Some(s) => errs.push((
+                    format!("{path}.{field}"),
+                    "limit_out_of_range".into(),
+                    format!("'{field}' length {} exceeds {max_chars} chars", s.chars().count()),
+                )),
+                None => errs.push((
+                    format!("{path}.{field}"),
+                    "invalid_type".into(),
+                    format!("'{field}' must be a string"),
+                )),
+            }
+        }
+    }
+    if let Some(v) = obj.get("bullets").filter(|v| !v.is_null()) {
+        match v.as_array() {
+            Some(arr) => {
+                if arr.len() > OVERLAY_BULLETS_MAX {
+                    errs.push((
+                        format!("{path}.bullets"),
+                        "limit_out_of_range".into(),
+                        format!("'bullets' has {} items; max is {OVERLAY_BULLETS_MAX}", arr.len()),
+                    ));
+                }
+                for (i, item) in arr.iter().enumerate() {
+                    match item.as_str() {
+                        Some(s) if s.chars().count() <= OVERLAY_BULLET_MAX_CHARS => {}
+                        Some(s) => errs.push((
+                            format!("{path}.bullets[{i}]"),
+                            "limit_out_of_range".into(),
+                            format!(
+                                "bullet length {} exceeds {OVERLAY_BULLET_MAX_CHARS} chars",
+                                s.chars().count()
+                            ),
+                        )),
+                        None => errs.push((
+                            format!("{path}.bullets[{i}]"),
+                            "invalid_type".into(),
+                            "bullet must be a string".into(),
+                        )),
+                    }
+                }
+            }
+            None => errs.push((
+                format!("{path}.bullets"),
+                "invalid_type".into(),
+                "'bullets' must be an array of strings".into(),
+            )),
+        }
+    }
+    if let Some(v) = obj.get("sort_rank").filter(|v| !v.is_null()) {
+        if v.as_i64().is_none() {
+            errs.push((
+                format!("{path}.sort_rank"),
+                "invalid_type".into(),
+                "'sort_rank' must be a finite integer".into(),
+            ));
+        }
+    }
+    if let Some(v) = obj.get("visual").filter(|v| !v.is_null()) {
+        let vp = format!("{path}.visual");
+        match v.as_object() {
+            Some(vobj) => {
+                for (k, vv) in vobj {
+                    if !matches!(k.as_str(), "icon" | "tone" | "density" | "slot") {
+                        errs.push((
+                            format!("{vp}.{k}"),
+                            "unknown_field".into(),
+                            format!("unknown display.visual field '{k}'"),
+                        ));
+                        continue;
+                    }
+                    if vv.is_null() {
+                        continue;
+                    }
+                    match vv.as_str() {
+                        Some(s) if s.chars().count() <= OVERLAY_VISUAL_MAX_CHARS => {}
+                        Some(s) => errs.push((
+                            format!("{vp}.{k}"),
+                            "limit_out_of_range".into(),
+                            format!(
+                                "visual.{k} length {} exceeds {OVERLAY_VISUAL_MAX_CHARS} chars",
+                                s.chars().count()
+                            ),
+                        )),
+                        None => errs.push((
+                            format!("{vp}.{k}"),
+                            "invalid_type".into(),
+                            format!("visual.{k} must be a string"),
+                        )),
+                    }
+                }
+            }
+            None => errs.push((vp, "invalid_type".into(), "'visual' must be an object".into())),
+        }
+    }
+    errs
+}
+
+fn reject_overlay_path(raw: Option<&Value>, path: &str, reason: &str, col: &mut Collector) {
+    if raw
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().starts_with("$overlay"))
+    {
+        col.err(path, "invalid_binding_path", reason, None);
+    }
+}
+
+fn validate_presents_object(
+    val: &Value,
+    path: &str,
+    source_names: &BTreeSet<String>,
+    sources_map: Option<&serde_json::Map<String, Value>>,
+    col: &mut Collector,
+) {
+    if let Some((kp, key)) = find_forbidden_overlay_key(val, path) {
+        col.err(
+            kp,
+            "forbidden_overlay_state",
+            format!("presents overlay must not carry competing lifecycle key '{key}'"),
+            None,
+        );
+    }
+    let Some(pobj) = val.as_object() else {
+        col.err(path, "invalid_type", "'presents' must be an object", None);
+        return;
+    };
+    check_exact_keys(
+        pobj,
+        &["source", "view_id", "overlay_source", "items"],
+        &["source", "view_id"],
+        path,
+        col,
+    );
+    let src = require_non_empty_str(pobj, "source", path, "empty_field", col);
+    if let Some(s) = src {
+        if !source_names.contains(s) {
+            col.err(
+                format!("{path}.source"),
+                "unknown_source",
+                format!("unknown presents source '{s}'"),
+                None,
+            );
+        }
+    }
+    let view_id = require_non_empty_str(pobj, "view_id", path, "empty_field", col);
+    if let Some(vid) = view_id {
+        if !is_valid_ident(vid) {
+            col.err(
+                format!("{path}.view_id"),
+                "invalid_identifier",
+                "presents.view_id must match [A-Za-z0-9_-]{1,64}",
+                None,
+            );
+        }
+    }
+    let ov_src_val = pobj.get("overlay_source").filter(|v| !v.is_null());
+    let items_val = pobj.get("items").filter(|v| !v.is_null());
+    if ov_src_val.is_none() && items_val.is_none() {
+        col.err(
+            path,
+            "missing_field",
+            "presents must declare 'overlay_source' and/or 'items'",
+            None,
+        );
+    }
+    if let Some(ov_val) = ov_src_val {
+        let op = format!("{path}.overlay_source");
+        match ov_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            None => col.err(&op, "empty_field", "'overlay_source' must be a non-empty string", None),
+            Some(os) => {
+                if !source_names.contains(os) {
+                    col.err(&op, "unknown_source", format!("unknown overlay_source '{os}'"), None);
+                } else if src == Some(os) {
+                    col.err(
+                        &op,
+                        "invalid_overlay_source",
+                        "presents.overlay_source must differ from presents.source",
+                        None,
+                    );
+                } else if let Some(sdef) = sources_map.and_then(|m| m.get(os)) {
+                    let tags = sdef.pointer("/read/Nodes/tags").and_then(Value::as_array);
+                    match tags {
+                        None => col.err(
+                            &op,
+                            "invalid_overlay_source",
+                            format!("overlay_source '{os}' must be a bounded read.Nodes source"),
+                            None,
+                        ),
+                        Some(tarr) => {
+                            let tstrs: Vec<&str> =
+                                tarr.iter().filter_map(Value::as_str).map(str::trim).collect();
+                            for t in &tstrs {
+                                if is_forbidden_overlay_tag(t) {
+                                    col.err(
+                                        &op,
+                                        "forbidden_overlay_tag",
+                                        format!(
+                                            "overlay_source '{os}' carries forbidden overlay tag '{t}'"
+                                        ),
+                                        None,
+                                    );
+                                }
+                            }
+                            let want_class = view_id.map(|v| format!("view:class:{v}"));
+                            if !tstrs.contains(&"view_overlay")
+                                || !tstrs.contains(&"status:active")
+                                || want_class
+                                    .as_deref()
+                                    .is_some_and(|wc| !tstrs.contains(&wc))
+                            {
+                                col.err(
+                                    &op,
+                                    "invalid_overlay_source",
+                                    format!(
+                                        "overlay_source '{os}' must query tags ['view_overlay', 'view:class:<view_id>', 'status:active']"
+                                    ),
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(iv) = items_val {
+        let ip = format!("{path}.items");
+        match iv.as_array() {
+            None => col.err(&ip, "invalid_type", "'presents.items' must be an array", None),
+            Some(arr) => {
+                let mut seen_refs = BTreeSet::new();
+                for (i, item) in arr.iter().enumerate() {
+                    let ep = format!("{ip}[{i}]");
+                    let Some(iobj) = item.as_object() else {
+                        col.err(&ep, "invalid_type", "presents item must be an object", None);
+                        continue;
+                    };
+                    if let Some(tarr) = iobj.get("tags").and_then(Value::as_array) {
+                        for t in tarr.iter().filter_map(Value::as_str) {
+                            if is_forbidden_overlay_tag(t) {
+                                col.err(
+                                    format!("{ep}.tags"),
+                                    "forbidden_overlay_tag",
+                                    format!("presents item carries forbidden overlay tag '{t}'"),
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                    check_exact_keys(
+                        iobj,
+                        &["ref", "source_rev", "display"],
+                        &["ref", "source_rev", "display"],
+                        &ep,
+                        col,
+                    );
+                    if let Some(r) = require_non_empty_str(iobj, "ref", &ep, "empty_field", col) {
+                        let rt = r.trim();
+                        if rt.len() > 256
+                            || is_proto_segment(rt)
+                            || rt.chars().any(char::is_control)
+                            || is_forbidden_canonical_target_ref(rt)
+                        {
+                            col.err(
+                                format!("{ep}.ref"),
+                                "invalid_overlay_ref",
+                                format!(
+                                    "presents item ref '{rt}' must target a canonical node (never view_overlay:* or state:*:swarm.brief.*)"
+                                ),
+                                None,
+                            );
+                        } else if !seen_refs.insert(rt.to_string()) {
+                            col.err(
+                                format!("{ep}.ref"),
+                                "duplicate_overlay_ref",
+                                format!("duplicate presents item ref '{rt}'"),
+                                None,
+                            );
+                        }
+                    }
+                    if let Some(sr) = iobj.get("source_rev") {
+                        if sr.as_u64().is_none_or(|n| n < 1) {
+                            col.err(
+                                format!("{ep}.source_rev"),
+                                "invalid_source_rev",
+                                "presents item source_rev must be an integer >= 1",
+                                None,
+                            );
+                        }
+                    }
+                    if let Some(disp) = iobj.get("display") {
+                        for (dp, code, msg) in
+                            validate_overlay_display_bounds(disp, &format!("{ep}.display"))
+                        {
+                            col.err(dp, &code, msg, None);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct ActionBindingCtx<'a> {
+    door: &'a str,
+    capability: Option<&'a str>,
+    tainted: bool,
+    params: &'a BTreeSet<String>,
+}
+
+fn validate_action_binding(
+    val: &Value,
+    path: &str,
+    ctx: &ActionBindingCtx<'_>,
+    col: &mut Collector,
+) {
+    let Some(bobj) = val.as_object() else {
+        col.err(path, "invalid_type", "action 'binding' must be an object", None);
+        return;
+    };
+    check_exact_keys(
+        bobj,
+        &["target_ref", "verb", "params", "expected_rev"],
+        &["target_ref", "verb", "expected_rev"],
+        path,
+        col,
+    );
+    if ctx.tainted {
+        col.err(
+            path,
+            ERR_TAINT_BLOCKED,
+            "mutating protocol verb bindings are forbidden on tainted / Ring 3b views",
+            None,
+        );
+    }
+    if ctx.door == "read" {
+        col.err(
+            path,
+            "door_mismatch",
+            "protocol verb bindings are mutating and require door 'two_way' or 'one_way'",
+            None,
+        );
+    }
+    let verb = require_non_empty_str(bobj, "verb", path, "empty_field", col);
+    if let Some(v) = verb {
+        let vt = v.trim();
+        if !DECLARED_PROTOCOL_VERBS.contains(&vt) {
+            col.err(
+                format!("{path}.verb"),
+                "unknown_protocol_verb",
+                format!("unknown protocol verb '{vt}'"),
+                None,
+            );
+        } else if let Some(cap) = ctx.capability {
+            let want = format!("plugin.action:{vt}");
+            if cap.trim() != want {
+                col.err(
+                    format!("{path}.verb"),
+                    "capability_mismatch",
+                    format!("binding verb '{vt}' requires capability '{want}', got '{cap}'"),
+                    None,
+                );
+            }
+        }
+    }
+    if let Some(tr) = require_non_empty_str(bobj, "target_ref", path, "empty_field", col) {
+        let tt = tr.trim();
+        let tp = format!("{path}.target_ref");
+        if tt.starts_with('$') {
+            if tt.starts_with("$overlay") {
+                col.err(
+                    &tp,
+                    "invalid_target_ref",
+                    "binding.target_ref must resolve to a canonical node, never $overlay",
+                    None,
+                );
+            } else {
+                check_binding_path(bobj.get("target_ref"), &tp, ctx.params, col);
+            }
+        } else if tt.len() > 256
+            || is_proto_segment(tt)
+            || tt.chars().any(char::is_control)
+            || is_forbidden_canonical_target_ref(tt)
+        {
+            col.err(
+                &tp,
+                "invalid_target_ref",
+                format!(
+                    "binding.target_ref '{tt}' must target a canonical node (never view_overlay:* or state:*:swarm.brief.*)"
+                ),
+                None,
+            );
+        }
+    }
+    if let Some(er) = bobj.get("expected_rev") {
+        let ep = format!("{path}.expected_rev");
+        if let Some(s) = er.as_str() {
+            let st = s.trim();
+            if st.starts_with("$overlay")
+                || !(st.starts_with("$row.")
+                    || st.starts_with("$selected.")
+                    || st.starts_with("$params.")
+                    || st.starts_with("$arg."))
+            {
+                col.err(
+                    &ep,
+                    "invalid_expected_rev",
+                    "binding.expected_rev must be a positive integer or canonical $row/$selected/$params/$arg path (never $overlay.source_rev)",
+                    None,
+                );
+            } else {
+                check_binding_path(Some(er), &ep, ctx.params, col);
+            }
+        } else if er.as_u64().is_none_or(|n| n < 1) {
+            col.err(
+                &ep,
+                "invalid_expected_rev",
+                "binding.expected_rev must be an integer >= 1 or canonical binding path",
+                None,
+            );
+        }
+    }
+    if let Some(pv) = bobj.get("params").filter(|v| !v.is_null()) {
+        match pv.as_object() {
+            None => col.err(
+                format!("{path}.params"),
+                "invalid_type",
+                "binding.params must be an object",
+                None,
+            ),
+            Some(pmap) => {
+                if verb.map(str::trim) == Some("cos.control")
+                    && pmap
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .is_some_and(|a| matches!(a.trim(), "approve_draft" | "cancel_run"))
+                    && ctx.door != "one_way"
+                {
+                    col.err(
+                        path,
+                        "door_mismatch",
+                        "cos.control approve_draft/cancel_run requires door 'one_way'",
+                        None,
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct SpecValidationMeta {
     pub tainted: bool,
@@ -48,6 +658,7 @@ pub fn validate_view_spec(
             "tainted",
             "surfaceTainted",
             "surface_tainted",
+            "presents",
             "atoms",
         ],
         &["v", "title", "atoms"],
@@ -271,6 +882,7 @@ pub fn validate_view_spec(
                                     };
                                     check_exact_keys(cm, &["path", "op", "value"], &["path", "op", "value"], &wp, col);
                                     check_binding_path(cm.get("path"), &format!("{wp}.path"), &param_names, col);
+                                    reject_overlay_path(cm.get("path"), &format!("{wp}.path"), "source where filters must target canonical fields, never $overlay", col);
                                     if !cm
                                         .get("op")
                                         .and_then(Value::as_str)
@@ -288,6 +900,7 @@ pub fn validate_view_spec(
                             Some(sm) => {
                                 check_exact_keys(sm, &["path", "dir"], &["path", "dir"], &format!("{sp}.sort"), col);
                                 check_binding_path(sm.get("path"), &format!("{sp}.sort.path"), &param_names, col);
+                                reject_overlay_path(sm.get("path"), &format!("{sp}.sort.path"), "source sort must target canonical fields, never $overlay", col);
                                 if !sm.get("dir").and_then(Value::as_str).is_some_and(|d| matches!(d, "asc" | "desc")) {
                                     col.err(format!("{sp}.sort.dir"), "invalid_sort_dir", "sort.dir must be 'asc' or 'desc'", None);
                                 }
@@ -299,6 +912,18 @@ pub fn validate_view_spec(
             }
             None => col.err(format!("{path}.sources"), "invalid_type", "'sources' must be an object", None),
         }
+    }
+
+    // Optional Case 1 `presents` read-only overlay binding (`specs/canonical-view-state.md`)
+    let has_presents = obj.get("presents").is_some_and(|v| !v.is_null());
+    if let Some(pval) = obj.get("presents").filter(|v| !v.is_null()) {
+        validate_presents_object(
+            pval,
+            &format!("{path}.presents"),
+            &source_names,
+            obj.get("sources").and_then(Value::as_object),
+            col,
+        );
     }
 
     // Actions (door gating, taint rejection, mandatory `ConfirmSpec` on `one_way`)
@@ -318,8 +943,8 @@ pub fn validate_view_spec(
                     };
                     check_exact_keys(
                         adef,
-                        &["label", "door", "capability", "target", "args", "undo", "confirm"],
-                        &["label", "door", "capability", "target"],
+                        &["label", "door", "capability", "target", "args", "binding", "undo", "confirm"],
+                        &["label", "door", "capability"],
                         &ap,
                         col,
                     );
@@ -346,7 +971,8 @@ pub fn validate_view_spec(
                             );
                         }
                     }
-                    if let Some(acap) = require_non_empty_str(adef, "capability", &ap, "empty_field", col) {
+                    let action_cap = require_non_empty_str(adef, "capability", &ap, "empty_field", col);
+                    if let Some(acap) = action_cap {
                         if is_denied_surface_capability(acap) {
                             col.err(
                                 format!("{ap}.capability"),
@@ -372,20 +998,57 @@ pub fn validate_view_spec(
                             );
                         }
                     }
-                    if let Some(target) = require_non_empty_str(adef, "target", &ap, "empty_field", col) {
-                        if let Some(rest) = target.strip_prefix("rpc:") {
-                            let parts: Vec<&str> = rest.split(':').collect();
-                            if parts.len() != 3
-                                || !is_valid_plugin_ident(parts[0])
-                                || !is_valid_plugin_ident(parts[1])
-                                || parts[2].trim().is_empty()
-                            {
-                                col.err(
-                                    format!("{ap}.target"),
-                                    "invalid_rpc_target",
-                                    format!("rpc target '{target}' must match 'rpc:<plugin>:<kind>:<action>'"),
-                                    None,
-                                );
+                    if let Some(bval) = adef.get("binding").filter(|v| !v.is_null()) {
+                        if adef.contains_key("target") || adef.contains_key("args") {
+                            col.err(
+                                format!("{ap}.binding"),
+                                "conflicting_action_target",
+                                "action 'binding' is mutually exclusive with legacy 'target' and 'args'",
+                                None,
+                            );
+                        }
+                        validate_action_binding(
+                            bval,
+                            &format!("{ap}.binding"),
+                            &ActionBindingCtx {
+                                door,
+                                capability: action_cap,
+                                tainted,
+                                params: &param_names,
+                            },
+                            col,
+                        );
+                    } else {
+                        if has_presents && matches!(door, "two_way" | "one_way") {
+                            col.err(
+                                format!("{ap}.binding"),
+                                "missing_binding",
+                                format!("mutating action '{aname}' in a presents-backed ViewSpec must declare 'binding'"),
+                                None,
+                            );
+                        }
+                        if !adef.contains_key("target") {
+                            col.err(
+                                format!("{ap}.target"),
+                                "missing_field",
+                                "missing required field 'target' (or 'binding')",
+                                None,
+                            );
+                        } else if let Some(target) = require_non_empty_str(adef, "target", &ap, "empty_field", col) {
+                            if let Some(rest) = target.strip_prefix("rpc:") {
+                                let parts: Vec<&str> = rest.split(':').collect();
+                                if parts.len() != 3
+                                    || !is_valid_plugin_ident(parts[0])
+                                    || !is_valid_plugin_ident(parts[1])
+                                    || parts[2].trim().is_empty()
+                                {
+                                    col.err(
+                                        format!("{ap}.target"),
+                                        "invalid_rpc_target",
+                                        format!("rpc target '{target}' must match 'rpc:<plugin>:<kind>:<action>'"),
+                                        None,
+                                    );
+                                }
                             }
                         }
                     }
@@ -514,6 +1177,16 @@ pub(super) fn validate_confirm_object(val: Option<&Value>, path: &str, col: &mut
     );
     for ck in ["title", "summary", "blast_radius", "confirm_label"] {
         require_non_empty_str(cfm, ck, path, "empty_field", col);
+    }
+    for ck in ["title", "summary", "blast_radius", "confirm_label", "cancel_label"] {
+        if cfm.get(ck).and_then(Value::as_str).is_some_and(|v| v.contains("$overlay")) {
+            col.err(
+                format!("{path}.{ck}"),
+                "forbidden_overlay_confirm",
+                "one_way confirm text must use literal canonical fields, never $overlay",
+                None,
+            );
+        }
     }
 }
 
@@ -1169,6 +1842,16 @@ pub(super) fn validate_view_atom(
             );
             for ck in ["trigger_label", "title", "summary", "blast_radius", "confirm_label"] {
                 require_non_empty_str(atom, ck, ap, "empty_field", col);
+            }
+            for ck in ["trigger_label", "title", "summary", "blast_radius", "confirm_label", "cancel_label"] {
+                if atom.get(ck).and_then(Value::as_str).is_some_and(|v| v.contains("$overlay")) {
+                    col.err(
+                        format!("{ap}.{ck}"),
+                        "forbidden_overlay_confirm",
+                        "confirm_gate text must use literal canonical fields, never $overlay",
+                        None,
+                    );
+                }
             }
             let caid = atom.get("action_id").and_then(Value::as_str).unwrap_or("");
             match ctx.action_doors.get(caid).map(String::as_str) {

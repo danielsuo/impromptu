@@ -26,7 +26,8 @@ pub use model::*;
 pub use schema::{
     commit_views_checked, is_view_owned_data_node, register_views_graph_schemas,
     validate_views_edge_kind, view_annotation_node_schema, view_class_node_schema,
-    view_deletion_journal_node_schema, view_instance_node_schema, view_record_node_schema,
+    view_deletion_journal_node_schema, view_instance_node_schema, view_overlay_node_schema,
+    view_record_node_schema,
     view_revision_node_schema, view_rollup_node_schema, view_saved_filter_node_schema,
     views_commit_validator, views_edge_schemas, views_protected_writes_rules, ViewsPolicy,
     ViewsSchemaProvider, VIEWS_EDGE_KINDS, VIEWS_NODE_KINDS, VIEWS_OWNED_DATA_NODE_KINDS,

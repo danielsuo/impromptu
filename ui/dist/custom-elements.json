@@ -2754,6 +2754,14 @@
         },
         {
           "kind": "js",
+          "name": "PROTECTED_ROOT_APPROVALS_NODE_ID",
+          "declaration": {
+            "name": "PROTECTED_ROOT_APPROVALS_NODE_ID",
+            "module": "ui/components/decision_card.js"
+          }
+        },
+        {
+          "kind": "js",
           "name": "armDecisionMenuButton",
           "declaration": {
             "name": "armDecisionMenuButton",
@@ -2789,6 +2797,14 @@
           "name": "buildDecisionSnoozePresets",
           "declaration": {
             "name": "buildDecisionSnoozePresets",
+            "module": "ui/components/decision_card.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "canonicalSnoozeUntilMs",
+          "declaration": {
+            "name": "canonicalSnoozeUntilMs",
             "module": "ui/components/decision_card.js"
           }
         },
@@ -2834,6 +2850,22 @@
         },
         {
           "kind": "js",
+          "name": "isCanonicalNoticeDismissed",
+          "declaration": {
+            "name": "isCanonicalNoticeDismissed",
+            "module": "ui/components/decision_card.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "isCosDraftLinkedDecision",
+          "declaration": {
+            "name": "isCosDraftLinkedDecision",
+            "module": "ui/components/decision_card.js"
+          }
+        },
+        {
+          "kind": "js",
           "name": "isDuplicateDecisionText",
           "declaration": {
             "name": "isDuplicateDecisionText",
@@ -2861,6 +2893,14 @@
           "name": "readDecisionExpectedVersion",
           "declaration": {
             "name": "readDecisionExpectedVersion",
+            "module": "ui/components/decision_card.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "registerDecisionProtocolVerbs",
+          "declaration": {
+            "name": "registerDecisionProtocolVerbs",
             "module": "ui/components/decision_card.js"
           }
         },

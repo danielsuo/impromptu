@@ -8,6 +8,10 @@ use impromptu_core::pkg::{is_proto_segment, is_valid_capability_scope};
 use impromptu_core::state::{
     validate_store_identifier as validate_identifier, StoreRead, MAX_SNAPSHOT_READS,
 };
+use impromptu_ui_manifest::views_validate::{
+    find_forbidden_overlay_key, is_forbidden_canonical_target_ref, is_forbidden_overlay_tag,
+    validate_overlay_display_bounds, DECLARED_PROTOCOL_VERBS,
+};
 use schemars::JsonSchema;
 
 /// Canonical `ui/SPEC.md` v2.0 `CapabilityManifest` shared by `[[ui.blocks]]`,
@@ -301,15 +305,83 @@ pub struct ConfirmSpec {
     pub tone: Option<String>,
 }
 
+/// Entity-bound protocol action verb binding (`specs/canonical-view-state.md` §2.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewActionBinding {
+    pub target_ref: String,
+    pub verb: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, Value>,
+    pub expected_rev: Value,
+}
+
+/// Visual-only presentation hints for an inline `presents` overlay item (§2.1).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewOverlayVisualSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub density: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<String>,
+}
+
+/// Display-only presentation copy for an inline `presents` overlay item (§2.1).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewOverlayDisplaySpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bullets: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort_rank: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual: Option<ViewOverlayVisualSpec>,
+}
+
+/// Inline revision-pinned presentation overlay entry inside [`ViewPresentsSpec`] (§2.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewPresentsItem {
+    #[serde(rename = "ref")]
+    pub target_ref: String,
+    pub source_rev: u64,
+    pub display: ViewOverlayDisplaySpec,
+}
+
+/// Optional Case 1 `presents` binding linking a canonical `ViewSpec` source to overlays (§2.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewPresentsSpec {
+    pub source: String,
+    pub view_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items: Option<Vec<ViewPresentsItem>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ViewActionSpec {
     pub label: String,
     pub door: DoorClass,
     pub capability: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub target: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub args: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<ViewActionBinding>,
     #[serde(default)]
     pub undo: Option<BTreeMap<String, Value>>,
     #[serde(default)]
@@ -728,6 +800,8 @@ pub struct ViewSpec {
     pub tainted: bool,
     #[serde(default, rename = "surfaceTainted", alias = "surface_tainted")]
     pub surface_tainted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presents: Option<ViewPresentsSpec>,
     pub atoms: Vec<ViewAtom>,
 }
 
@@ -971,6 +1045,7 @@ fn validate_capabilities(
 fn is_safe_binding_path(raw: &str) -> bool {
     let s = raw.trim();
     let valid_prefix = s.starts_with("$row.")
+        || s.starts_with("$overlay.")
         || s.starts_with("$params.")
         || s.starts_with("$selected.")
         || s.starts_with("$arg.")
@@ -1348,10 +1423,30 @@ fn validate_view_sources_and_actions(
         grammar::validate_source_capability(name, src, &declared_caps, multi_source, &p, diags);
         for (i, clause) in src.r#where.iter().enumerate() {
             check_path_field(&clause.path, &format!("{p}.where[{i}].path"), diags);
+            if clause.path.trim().starts_with("$overlay") {
+                diags.push(VerifyDiagnostic::new(
+                    format!("{p}.where[{i}].path"),
+                    "invalid_binding_path",
+                    "source where filters must target canonical fields, never $overlay",
+                    None,
+                ));
+            }
         }
         if let Some(sort) = &src.sort {
             check_path_field(&sort.path, &format!("{p}.sort.path"), diags);
+            if sort.path.trim().starts_with("$overlay") {
+                diags.push(VerifyDiagnostic::new(
+                    format!("{p}.sort.path"),
+                    "invalid_binding_path",
+                    "source sort must target canonical fields, never $overlay",
+                    None,
+                ));
+            }
         }
+    }
+
+    if let Some(ref presents) = spec.presents {
+        validate_presents_spec(spec, presents, diags);
     }
 
     for (name, act) in &spec.actions {
@@ -1360,8 +1455,35 @@ fn validate_view_sources_and_actions(
             diags.push(VerifyDiagnostic::new(&p, "invalid_identifier", e, None));
         }
         require_non_empty(&act.label, &format!("{p}.label"), "empty_field", "action label is required", diags);
-        require_non_empty(&act.target, &format!("{p}.target"), "empty_field", "action target is required", diags);
-        validate_rpc_action_target(&act.target, &format!("{p}.target"), diags);
+        if let Some(ref binding) = act.binding {
+            if !act.target.is_empty() || !act.args.is_empty() {
+                diags.push(VerifyDiagnostic::new(
+                    format!("{p}.binding"),
+                    "conflicting_action_target",
+                    "action 'binding' is mutually exclusive with legacy 'target' and 'args'",
+                    None,
+                ));
+            }
+            validate_action_binding_spec(
+                binding,
+                act.door,
+                Some(&act.capability),
+                tainted,
+                &format!("{p}.binding"),
+                diags,
+            );
+        } else {
+            if spec.presents.is_some() && act.door != DoorClass::Read {
+                diags.push(VerifyDiagnostic::new(
+                    format!("{p}.binding"),
+                    "missing_binding",
+                    format!("mutating action '{name}' in a presents-backed ViewSpec must declare 'binding'"),
+                    None,
+                ));
+            }
+            require_non_empty(&act.target, &format!("{p}.target"), "empty_field", "action target is required", diags);
+            validate_rpc_action_target(&act.target, &format!("{p}.target"), diags);
+        }
         if is_denied_surface_capability(&act.capability) {
             diags.push(VerifyDiagnostic::new(
                 format!("{p}.capability"),
@@ -1383,9 +1505,244 @@ fn validate_view_sources_and_actions(
                     require_non_empty(&c.summary, &format!("{p}.confirm.summary"), "empty_field", "confirm.summary required", diags);
                     require_non_empty(&c.blast_radius, &format!("{p}.confirm.blast_radius"), "empty_field", "confirm.blast_radius required", diags);
                     require_non_empty(&c.confirm_label, &format!("{p}.confirm.confirm_label"), "empty_field", "confirm.confirm_label required", diags);
+                    for (k, v) in [
+                        ("title", Some(c.title.as_str())),
+                        ("summary", Some(c.summary.as_str())),
+                        ("blast_radius", Some(c.blast_radius.as_str())),
+                        ("confirm_label", Some(c.confirm_label.as_str())),
+                        ("cancel_label", c.cancel_label.as_deref()),
+                    ] {
+                        if v.is_some_and(|s| s.contains("$overlay")) {
+                            diags.push(VerifyDiagnostic::new(
+                                format!("{p}.confirm.{k}"),
+                                "forbidden_overlay_confirm",
+                                "one_way confirm text must use literal canonical fields, never $overlay",
+                                None,
+                            ));
+                        }
+                    }
                 }
             }
         }
+    }
+}
+
+fn validate_presents_spec(
+    spec: &ViewSpec,
+    presents: &ViewPresentsSpec,
+    diags: &mut Vec<VerifyDiagnostic>,
+) {
+    let p = "$.presents";
+    require_source(spec, presents.source.trim(), &format!("{p}.source"), diags);
+    if let Err(e) = validate_identifier("presents.view_id", &presents.view_id) {
+        diags.push(VerifyDiagnostic::new(format!("{p}.view_id"), "invalid_identifier", e, None));
+    }
+    if presents.overlay_source.is_none() && presents.items.is_none() {
+        diags.push(VerifyDiagnostic::new(
+            p,
+            "missing_field",
+            "presents must declare 'overlay_source' and/or 'items'",
+            None,
+        ));
+    }
+    if let Some(ref raw_os) = presents.overlay_source {
+        let os = raw_os.trim();
+        let op = format!("{p}.overlay_source");
+        if os.is_empty() {
+            diags.push(VerifyDiagnostic::new(&op, "empty_field", "overlay_source is required", None));
+        } else if !spec.sources.contains_key(os) {
+            diags.push(VerifyDiagnostic::new(&op, "unknown_source", format!("unknown overlay_source '{os}'"), None));
+        } else if os == presents.source.trim() {
+            diags.push(VerifyDiagnostic::new(&op, "invalid_overlay_source", "presents.overlay_source must differ from presents.source", None));
+        } else if let Some(src) = spec.sources.get(os) {
+            match src.read.as_ref() {
+                Some(StoreRead::Nodes { tags, .. }) => {
+                    let tstrs: Vec<&str> = tags.iter().map(|t| t.trim()).collect();
+                    for t in &tstrs {
+                        if is_forbidden_overlay_tag(t) {
+                            diags.push(VerifyDiagnostic::new(
+                                &op,
+                                "forbidden_overlay_tag",
+                                format!("overlay_source '{os}' carries forbidden overlay tag '{t}'"),
+                                None,
+                            ));
+                        }
+                    }
+                    let want_class = format!("view:class:{}", presents.view_id.trim());
+                    if !tstrs.contains(&"view_overlay")
+                        || !tstrs.contains(&"status:active")
+                        || !tstrs.contains(&want_class.as_str())
+                    {
+                        diags.push(VerifyDiagnostic::new(
+                            &op,
+                            "invalid_overlay_source",
+                            format!("overlay_source '{os}' must query tags ['view_overlay', 'view:class:<view_id>', 'status:active']"),
+                            None,
+                        ));
+                    }
+                }
+                _ => diags.push(VerifyDiagnostic::new(
+                    &op,
+                    "invalid_overlay_source",
+                    format!("overlay_source '{os}' must be a bounded read.Nodes source"),
+                    None,
+                )),
+            }
+        }
+    }
+    if let Some(ref items) = presents.items {
+        let mut seen = std::collections::BTreeSet::new();
+        for (i, item) in items.iter().enumerate() {
+            let ep = format!("{p}.items[{i}]");
+            let rt = item.target_ref.trim();
+            if rt.is_empty()
+                || rt.len() > 256
+                || is_proto_segment(rt)
+                || rt.chars().any(char::is_control)
+                || is_forbidden_canonical_target_ref(rt)
+            {
+                diags.push(VerifyDiagnostic::new(
+                    format!("{ep}.ref"),
+                    "invalid_overlay_ref",
+                    format!("presents item ref '{rt}' must target a canonical node (never view_overlay:* or state:*:swarm.brief.*)"),
+                    None,
+                ));
+            } else if !seen.insert(rt.to_string()) {
+                diags.push(VerifyDiagnostic::new(
+                    format!("{ep}.ref"),
+                    "duplicate_overlay_ref",
+                    format!("duplicate presents item ref '{rt}'"),
+                    None,
+                ));
+            }
+            if item.source_rev < 1 {
+                diags.push(VerifyDiagnostic::new(
+                    format!("{ep}.source_rev"),
+                    "invalid_source_rev",
+                    "presents item source_rev must be an integer >= 1",
+                    None,
+                ));
+            }
+            if let Ok(dv) = serde_json::to_value(&item.display) {
+                for (dp, code, msg) in validate_overlay_display_bounds(&dv, &format!("{ep}.display")) {
+                    diags.push(VerifyDiagnostic::new(dp, &code, msg, None));
+                }
+            }
+        }
+    }
+}
+
+/// Validates an entity-bound [`ViewActionBinding`] (`specs/canonical-view-state.md` §2.5).
+pub fn validate_action_binding_spec(
+    binding: &ViewActionBinding,
+    door: DoorClass,
+    capability: Option<&str>,
+    tainted: bool,
+    path: &str,
+    diags: &mut Vec<VerifyDiagnostic>,
+) {
+    if tainted {
+        diags.push(VerifyDiagnostic::new(
+            path,
+            "E_TAINT_BLOCKED",
+            "mutating protocol verb bindings are forbidden on tainted views",
+            None,
+        ));
+    }
+    if door == DoorClass::Read {
+        diags.push(VerifyDiagnostic::new(
+            path,
+            "door_mismatch",
+            "protocol verb bindings are mutating and require door 'two_way' or 'one_way'",
+            None,
+        ));
+    }
+    let verb = binding.verb.trim();
+    if !DECLARED_PROTOCOL_VERBS.contains(&verb) {
+        diags.push(VerifyDiagnostic::new(
+            format!("{path}.verb"),
+            "unknown_protocol_verb",
+            format!("unknown protocol verb '{verb}'"),
+            None,
+        ));
+    } else if let Some(cap) = capability {
+        let want = format!("plugin.action:{verb}");
+        if cap.trim() != want {
+            diags.push(VerifyDiagnostic::new(
+                format!("{path}.verb"),
+                "capability_mismatch",
+                format!("binding verb '{verb}' requires capability '{want}', got '{cap}'"),
+                None,
+            ));
+        }
+    }
+    let tr = binding.target_ref.trim();
+    let tp = format!("{path}.target_ref");
+    if tr.is_empty() {
+        diags.push(VerifyDiagnostic::new(&tp, "empty_field", "binding.target_ref is required", None));
+    } else if tr.starts_with('$') {
+        if tr.starts_with("$overlay") {
+            diags.push(VerifyDiagnostic::new(
+                &tp,
+                "invalid_target_ref",
+                "binding.target_ref must resolve to a canonical node, never $overlay",
+                None,
+            ));
+        } else {
+            check_path_field(tr, &tp, diags);
+        }
+    } else if tr.len() > 256
+        || is_proto_segment(tr)
+        || tr.chars().any(char::is_control)
+        || is_forbidden_canonical_target_ref(tr)
+    {
+        diags.push(VerifyDiagnostic::new(
+            &tp,
+            "invalid_target_ref",
+            format!("binding.target_ref '{tr}' must target a canonical node (never view_overlay:* or state:*:swarm.brief.*)"),
+            None,
+        ));
+    }
+    let ep = format!("{path}.expected_rev");
+    if let Some(s) = binding.expected_rev.as_str() {
+        let st = s.trim();
+        if st.starts_with("$overlay")
+            || !(st.starts_with("$row.")
+                || st.starts_with("$selected.")
+                || st.starts_with("$params.")
+                || st.starts_with("$arg."))
+        {
+            diags.push(VerifyDiagnostic::new(
+                &ep,
+                "invalid_expected_rev",
+                "binding.expected_rev must be a positive integer or canonical $row/$selected/$params/$arg path (never $overlay.source_rev)",
+                None,
+            ));
+        } else {
+            check_path_field(st, &ep, diags);
+        }
+    } else if binding.expected_rev.as_u64().is_none_or(|n| n < 1) {
+        diags.push(VerifyDiagnostic::new(
+            &ep,
+            "invalid_expected_rev",
+            "binding.expected_rev must be an integer >= 1 or canonical binding path",
+            None,
+        ));
+    }
+    if verb == "cos.control"
+        && binding
+            .params
+            .get("action")
+            .and_then(Value::as_str)
+            .is_some_and(|a| matches!(a.trim(), "approve_draft" | "cancel_run"))
+        && door != DoorClass::OneWay
+    {
+        diags.push(VerifyDiagnostic::new(
+            path,
+            "door_mismatch",
+            "cos.control approve_draft/cancel_run requires door 'one_way'",
+            None,
+        ));
     }
 }
 
@@ -1732,6 +2089,7 @@ fn validate_control_atom(
             summary,
             blast_radius,
             confirm_label,
+            cancel_label,
             ..
         } => {
             require_non_empty(trigger_label, &format!("{p}.trigger_label"), "empty_field", "trigger_label is required", diags);
@@ -1739,6 +2097,23 @@ fn validate_control_atom(
             require_non_empty(summary, &format!("{p}.summary"), "empty_field", "confirm_gate summary is required", diags);
             require_non_empty(blast_radius, &format!("{p}.blast_radius"), "empty_field", "confirm_gate blast_radius is required", diags);
             require_non_empty(confirm_label, &format!("{p}.confirm_label"), "empty_field", "confirm_gate confirm_label is required", diags);
+            for (k, v) in [
+                ("trigger_label", Some(trigger_label.as_str())),
+                ("title", Some(title.as_str())),
+                ("summary", Some(summary.as_str())),
+                ("blast_radius", Some(blast_radius.as_str())),
+                ("confirm_label", Some(confirm_label.as_str())),
+                ("cancel_label", cancel_label.as_deref()),
+            ] {
+                if v.is_some_and(|s| s.contains("$overlay")) {
+                    diags.push(VerifyDiagnostic::new(
+                        format!("{p}.{k}"),
+                        "forbidden_overlay_confirm",
+                        "confirm_gate text must use literal canonical fields, never $overlay",
+                        None,
+                    ));
+                }
+            }
             match spec.actions.get(action_id) {
                 None => diags.push(VerifyDiagnostic::new(
                     format!("{p}.action_id"),
@@ -1778,6 +2153,48 @@ pub fn verify_view_spec_json(
         .is_some_and(serde_json::Map::is_empty);
     let mut diags = Vec::new();
     scan_json_value(&raw_val, "$", 0, &mut diags);
+    if let Some(pval) = raw_val.get("presents").filter(|v| !v.is_null()) {
+        if let Some((kp, key)) = find_forbidden_overlay_key(pval, "$.presents") {
+            diags.push(VerifyDiagnostic::new(
+                kp,
+                "forbidden_overlay_state",
+                format!("presents overlay must not carry competing lifecycle key '{key}'"),
+                None,
+            ));
+        }
+        if let Some(items) = pval.get("items").and_then(Value::as_array) {
+            for (i, item) in items.iter().enumerate() {
+                if let Some(tags) = item.get("tags").and_then(Value::as_array) {
+                    for t in tags.iter().filter_map(Value::as_str) {
+                        if is_forbidden_overlay_tag(t) {
+                            diags.push(VerifyDiagnostic::new(
+                                format!("$.presents.items[{i}].tags"),
+                                "forbidden_overlay_tag",
+                                format!("presents item carries forbidden overlay tag '{t}'"),
+                                None,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(amap) = raw_val.get("actions").and_then(Value::as_object) {
+        for (aname, aval) in amap {
+            if let Some(aobj) = aval.as_object() {
+                if aobj.get("binding").is_some_and(|v| !v.is_null())
+                    && (aobj.contains_key("target") || aobj.contains_key("args"))
+                {
+                    diags.push(VerifyDiagnostic::new(
+                        format!("$.actions.{aname}.binding"),
+                        "conflicting_action_target",
+                        "action 'binding' is mutually exclusive with legacy 'target' and 'args'",
+                        None,
+                    ));
+                }
+            }
+        }
+    }
 
     let spec: ViewSpec = match serde_json::from_value(raw_val) {
         Ok(s) => s,

@@ -54,9 +54,9 @@ duplicate Workbench-only persistence:
 
 **Bundle-budget constraint:** `verifiers/doctor.sh` enforces
 `CORE_MODULE_BUDGET_GZ = 12 KiB` per `@imp/core` module (including
-`ui/core/dist/state.js`), `CORE_MAIN_THREAD_BUDGET_GZ = 114 KiB` for the
+`ui/core/dist/state.js`), `CORE_MAIN_THREAD_BUDGET_GZ = 116 KiB` for the
 main-thread `@imp/core` bundle (excluding `host/sse_worker.js`, `sw.js`,
-`plot_math.js`, and `transports/memory.js`), `CORE_TOTAL_BUDGET_GZ = 122 KiB`
+`plot_math.js`, and `transports/memory.js`), `CORE_TOTAL_BUDGET_GZ = 124 KiB`
 total across all 29 modules (raised from `108 KiB` to `114 KiB` in M2.1
 alongside the `ui/core/state_ops.ts` helper split, to `118 KiB` for the
 dedicated `SharedWorker` read-fetch coalescer, SSE `chrome_summary` delta

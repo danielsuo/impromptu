@@ -2682,4 +2682,52 @@ describe('packages/tasks/ui Direct-Store max_body_bytes projection & body_trunca
       .map((r) => ((r.body['read'] as Record<string, unknown>)['Snapshot'] as { reads: unknown[] }).reads.length);
     assert.deepEqual(capHydrateReads, [64, 64, 64]);
   });
+
+  it('task-7478: computeTaskSummaryCounts round-trips losslessly with parseNeedsYouCounts/parseStageCounts, excludes hidden/container rows, dedups inbox_for, and collapses halted lanes', () => {
+    const NOW = 1_700_000_000_000;
+    const tasks: Array<Record<string, unknown>> = [
+      // Excluded from open attention & tone=danger:
+      { id: 't-container', status: 'blocked', is_container: true, version: 1 },
+      { id: 't-parked', status: 'blocked', parked: true, version: 1 },
+      { id: 't-deferred', status: 'needs_decision', deferred_until_ms: NOW + 50_000, version: 1 },
+      { id: 't-snoozed', status: 'blocked', snoozed_until_ms: NOW + 20_000, version: 1 },
+      { id: 't-dismissed', status: 'blocked', dismissed_at_ms: NOW - 100, dismissed_rev: 3, version: 3 },
+      // Resurfaced dismissal (version 4 > dismissed_rev 3):
+      { id: 't-resurfaced', status: 'todo', tags: ['triage'], dismissed_at_ms: NOW - 100, dismissed_rev: 3, version: 4 },
+      // Covered by open (and snoozed!) inbox decisions -> suppressed from double-counting:
+      { id: 't-cov-open', status: 'needs_decision', version: 1 },
+      { id: 't-cov-snz', status: 'todo', tags: ['triage'], binding_id: 'flywheel_binding:b-snz', version: 1 },
+      // in_review: 1 viewer-actionable, 1 autonomous agent-only:
+      { id: 't-rev-me', status: 'in_review', reviewers: ['human:alice'], version: 1 },
+      { id: 't-rev-bot', status: 'in_review', reviewers: ['agent:reviewer'], version: 1 },
+      // Other stages:
+      { id: 't-ip', status: 'in_progress', version: 1 },
+      { id: 't-done', status: 'done', completed_at_ms: NOW - 1_000, version: 1 },
+      { id: 't-cancel', status: 'cancelled', version: 1 },
+      // 25 submitted tasks queued behind halted lane:promote (must NOT inflate stalled):
+      ...Array.from({ length: 25 }, (_, i) => ({
+        id: `t-sub-${i}`, status: 'submitted', tags: ['attention:stalled'], version: 1,
+      })),
+    ];
+    const inbox: Array<Record<string, unknown>> = [
+      { id: 'inb-open', status: 'pending', tags: ['inbox', 'decision:v1'], decision_status: 'open', inbox_for: ['t-cov-open'] },
+      { id: 'inb-snz', status: 'pending', tags: ['inbox', 'decision:v1'], decision_status: 'open', snoozed_until_ms: NOW + 10_000, metadata: { binding_id: 'flywheel_binding:b-snz' } },
+      { id: 'inb-lane', status: 'pending', tags: ['inbox', 'decision:v1'], decision_status: 'open', target_ref: 'lane:promote' },
+    ];
+    const sum = tasksMod.computeTaskSummaryCounts(tasks, [], inbox, { nowMs: NOW, viewerPrincipal: 'human:alice' });
+    const ny = tasksMod.parseNeedsYouCounts(sum['needs_you_counts']);
+    const sc = tasksMod.parseStageCounts(sum['stage_counts']);
+    assert.deepEqual(ny, sum['needs_you_counts']);
+    assert.deepEqual(sc, sum['stage_counts']);
+    assert.deepEqual(ny, { total: 4, decision: 2, review: 1, triage: 1, stalled: 0 });
+    assert.equal(ny!.total, ny!.decision + ny!.review + ny!.triage + ny!.stalled);
+    assert.deepEqual(sc, {
+      blocked: 4, in_progress: 1, in_review: 2, approved: 0, submitted: 25,
+      todo: 2, needs_decision: 2, done: 1, cancelled: 1,
+    });
+    assert.equal(sum['tone'], 'warn', 'excluded blocked rows must not trigger danger tone');
+    assert.equal(sum['next_expiry_ms'], NOW + 10_000);
+    assert.deepEqual(sum['halted_lane_blocks'], { 'lane:promote': 25 });
+    assert.equal(sum['halted_lane_blocks_count'], 25);
+  });
 });

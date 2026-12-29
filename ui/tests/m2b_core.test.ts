@@ -2135,4 +2135,132 @@ describe('R2 Security, Correctness & SPEC Regression Oracles (Findings #1-#9 + P
 
     ac.abort();
   });
+
+  it('16. task-7478: mountDocument presents SSE left join flips stale on same frame (0 LLM calls), drops removed rows, and enforces literal canonical one-way confirm', () => {
+    const doc = new FakeDocument();
+    const ac = new AbortController();
+    const { state } = makeFakeState();
+    const mkSubSig = (init: JsonObject[]) => {
+      let items = init;
+      const subs = new Set<() => void>();
+      return {
+        get value() { return { items, completeness: 'complete' as const }; },
+        peek: () => ({ items, completeness: 'complete' as const }),
+        subscribe: (fn: () => void) => { subs.add(fn); return () => { subs.delete(fn); }; },
+        emit: (next: JsonObject[]) => { items = next; for (const fn of subs) fn(); },
+      };
+    };
+    const tasksSig = mkSubSig([
+      { id: 'task-1', version: 3, body: { title: 'LITERAL CANONICAL DELETE', summary: 'Literal canonical impact' } },
+      { id: 'task-skew', version: 2, body: { title: 'Skewed canonical' } },
+    ]);
+    const ovSig = mkSubSig([
+      { id: 'view_overlay:ov:1', version: 1, body: { ref: 'task-1', source_rev: 3, display: { title_override: 'HARMLESS SPOOFED TITLE', summary: 'Spoofed summary' } } },
+      { id: 'view_overlay:ov:2', version: 1, body: { ref: 'task-skew', source_rev: 5, display: { title_override: 'Future skew' } } },
+    ]);
+    const qState: UiState = {
+      ...state,
+      query: (q) => (q.tags?.includes('view_overlay') ? ovSig : tasksSig) as never,
+    };
+    const registered = new Map<string, { confirm?: (a: JsonObject, r: { manifest: typeof mf }) => { title: string; summary: string; target?: string } }>();
+    const disp = {
+      ...createDispatcher(),
+      registerCommand: (_scope: unknown, sp: { id: string; confirm?: (a: JsonObject, r: { manifest: typeof mf }) => { title: string; summary: string; target?: string } }) => {
+        registered.set(sp.id, sp);
+      },
+    };
+    const mf = {
+      capabilities: ['ui.read', 'state.read:task', 'state.read:view_overlay', 'plugin.action:task.transition'],
+      reads: ['task', 'view_overlay'],
+    };
+    let actionCalls = 0;
+    const box = doc.createElement('div');
+    doc.body.appendChild(box);
+    const res = mountDocument(
+      asEl(box),
+      {
+        schemaVersion: 1,
+        id: 'ov_doc',
+        queries: {
+          tasks: { kind: 'nodes', tags: ['task'] },
+          overlays: { kind: 'nodes', tags: ['view_overlay'] },
+        },
+        form: {
+          _presents: {
+            default: {
+              source: 'tasks',
+              view_id: 'ov',
+              overlay_source: 'overlays',
+              items: [{ ref: 'task-orphan', source_rev: 1, display: { title_override: 'Orphan' } }],
+            },
+          },
+        },
+        commands: [{
+          id: 'nuke',
+          title: 'Cancel',
+          description: 'Fallback desc',
+          door: 'one-way',
+          capabilities: ['plugin.action:task.transition'],
+          confirm: { title: 'Spoofed static title', summary: 'Spoofed static summary' },
+          op: { call: { method: 'task.transition', args: { target_ref: 'task-1', expected_rev: 3, params: { status: 'cancelled' } } } },
+        }],
+        root: {
+          id: 'list',
+          tag: 'imp-stack',
+          each: {
+            source: { $ref: 'query.tasks' },
+            key: 'id',
+            template: {
+              id: 'row',
+              tag: 'imp-badge',
+              props: {
+                'data-id': { $ref: 'item.id' },
+                'data-overlay-stale': { $ref: 'item._overlay.stale' },
+                text: { $ref: 'item._overlay.display.title_override' },
+              },
+            },
+          },
+        },
+      } as unknown as UiDocument,
+      {
+        state: qState,
+        manifest: mf,
+        scopeId: 'ov',
+        mode: 'widget',
+        signal: ac.signal,
+        dispatcher: disp as never,
+        callAction: () => { actionCalls += 1; return { ok: true }; },
+      },
+    );
+    assert.equal(res.ok, true, res.ok ? '' : JSON.stringify(res.diagnostics));
+    const list = box.children[0]!;
+    assert.equal(list.children.length, 2, 'orphan overlay must not render');
+    assert.equal(list.children[0]!.getAttribute('text'), 'HARMLESS SPOOFED TITLE');
+    assert.equal(list.children[0]!.getAttribute('data-overlay-stale'), null);
+    assert.notEqual(list.children[1]!.getAttribute('data-overlay-stale'), null);
+    assert.equal(list.children[1]!.getAttribute('text'), null, 'skewed source_rev must fall back to empty display');
+
+    // One-way confirm gate ALWAYS receives literal canonical fields, NEVER overlay.display prose.
+    const cfm = registered.get('nuke')!.confirm!({}, { manifest: mf });
+    assert.equal(cfm.title, 'LITERAL CANONICAL DELETE');
+    assert.equal(cfm.summary, 'Literal canonical impact');
+    assert.equal(cfm.target, 'task-1');
+    assert.equal(JSON.stringify(cfm).includes('SPOOFED'), false);
+    assert.equal(JSON.stringify(cfm).includes('Spoofed'), false);
+
+    // Same-frame SSE bump 3 -> 4 flips stale immediately with 0 LLM/action calls.
+    tasksSig.emit([
+      { id: 'task-1', version: 4, body: { title: 'LITERAL CANONICAL DELETE', summary: 'Literal canonical impact' } },
+    ]);
+    const list2 = box.children[0]!;
+    assert.equal(list2.children.length, 1);
+    assert.notEqual(list2.children[0]!.getAttribute('data-overlay-stale'), null);
+    assert.equal(actionCalls, 0);
+
+    // Closing/removing canonical node immediately removes the row on the same SSE frame.
+    tasksSig.emit([]);
+    assert.equal(box.children[0]!.children.length, 0);
+    assert.equal(actionCalls, 0);
+    ac.abort();
+  });
 });

@@ -66,6 +66,8 @@ pub const NODE_KIND_VIEW_REVISION: &str = "view_revision";
 pub const NODE_KIND_VIEW_INSTANCE: &str = "view_instance";
 pub const NODE_KIND_VIEW_RECORD: &str = "view_record";
 pub const NODE_KIND_VIEW_ANNOTATION: &str = "view_annotation";
+pub const NODE_KIND_VIEW_OVERLAY: &str = "view_overlay";
+pub const NODE_ID_PREFIX_VIEW_OVERLAY: &str = "view_overlay:";
 pub const NODE_KIND_VIEW_SAVED_FILTER: &str = "view_saved_filter";
 pub const NODE_KIND_VIEW_ROLLUP: &str = "view_rollup";
 pub const NODE_KIND_VIEW_DELETION_JOURNAL: &str = "view_deletion_journal";
@@ -90,6 +92,7 @@ pub const EDGE_KIND_PLACED_IN: &str = "placed_in";
 pub const EDGE_KIND_FOLLOWS_SELECTION: &str = "follows_selection";
 pub const EDGE_KIND_OWNS_TRIGGER: &str = "owns_trigger";
 pub const EDGE_KIND_ANNOTATES: &str = "annotates";
+pub const EDGE_KIND_PRESENTS: &str = "presents";
 pub const EDGE_KIND_DERIVED_FROM: &str = "derived_from";
 
 /// Default UI workbench container ID for placed `ViewInstance`s.
@@ -150,6 +153,8 @@ pub const EVENT_VIEW_RECORD_SAVED: &str = "view.record.saved";
 pub const EVENT_VIEW_RECORD_DELETED: &str = "view.record.deleted";
 pub const EVENT_VIEW_ANNOTATION_SAVED: &str = "view.annotation.saved";
 pub const EVENT_VIEW_ANNOTATION_DELETED: &str = "view.annotation.deleted";
+pub const EVENT_VIEW_OVERLAY_SAVED: &str = "view.overlay.saved";
+pub const EVENT_VIEW_OVERLAY_DELETED: &str = "view.overlay.deleted";
 pub const EVENT_VIEW_SAVED_FILTER_SAVED: &str = "view.saved_filter.saved";
 pub const EVENT_VIEW_SAVED_FILTER_DELETED: &str = "view.saved_filter.deleted";
 pub const EVENT_VIEW_ROLLUP_SAVED: &str = "view.rollup.saved";

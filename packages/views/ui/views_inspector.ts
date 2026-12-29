@@ -3,10 +3,12 @@
 import { defineCheckbox } from '@imp/components/checkbox';
 import { type ImpConfirmGate, defineConfirmGate } from '@imp/components/confirm_gate';
 import type { SelectOption } from '@imp/components/select';
+import { dispatchCommand, dispatchProtocolVerb, isProtocolVerb } from '@imp/core/commands';
 import { formatCount } from '@imp/core/format';
+import type { CommitOp, JsonObject, NodeRecord, Precondition } from '@imp/core/idb';
 import { isPlainObject, isProtoKey } from '@imp/core/mount';
 import { effect, untrack } from '@imp/core/reactive';
-import type { OutboxEntry } from '@imp/core/state';
+import type { OutboxEntry, SyncTransport, TransportCommitResult } from '@imp/core/state';
 import { type ViewsHub, offlineOneWayError } from './views_api.js';
 import { appendInspectDetails, openClassEditorDialog, openDeleteClassDialog, openForkClassDialog } from './views_dialogs.js';
 import {
@@ -781,5 +783,82 @@ export function bindTriggerPresence(hub: ViewsHub, instanceId: string, clientId:
       void hub.api.setTriggerPresence({ instance_id: instanceId, client_id: cid, subscribed: false }, new AbortController().signal).catch(() => {});
     }
   };
+}
+
+const ACT_SEG_RE = /^[a-z][a-z0-9_-]{0,62}$/;
+
+/** Dispatches a Direct-Store Views widget action (protocol verb via `dispatchProtocolVerb` or legacy `dispatchCommand`). */
+export async function runViewsDirectAction(
+  req: { readonly clientOpId: string; readonly commandId: string; readonly method: string; readonly args: JsonObject; readonly door: string; readonly signal?: AbortSignal },
+  ao: { readonly classId?: string; readonly tainted?: boolean; readonly confirmed?: boolean } | undefined,
+  io: {
+    readonly storeId: string;
+    readonly viewer: string;
+    readonly offline: boolean;
+    readonly approvedAtMs: number;
+    mkErr(code: string, msg: string, status?: number): Error;
+    read(q: Record<string, unknown>, sig: AbortSignal): Promise<Record<string, unknown>>;
+    commit(opId: string, pre: readonly Precondition[], ops: readonly CommitOp[], sig: AbortSignal): Promise<Record<string, unknown>>;
+  },
+): Promise<unknown> {
+  if (ao?.tainted && req.door !== 'read') throw io.mkErr('E_TAINT_BLOCKED', `Tainted view cannot run '${req.commandId}'.`, 403);
+  if (req.door === 'one-way' && io.offline) throw io.mkErr('E_OFFLINE_ONE_WAY', `E_OFFLINE_ONE_WAY: '${req.commandId}' is blocked while offline.`);
+  const isPv = isProtocolVerb(req.method) && 'target_ref' in req.args && 'expected_rev' in req.args;
+  const [plugin, kind, ...rest] = req.method.split('.'), action = rest.join('.');
+  if (!isPv && (!plugin || !kind || !action || !ACT_SEG_RE.test(plugin) || !ACT_SEG_RE.test(kind))) {
+    throw io.mkErr('E_INVALID_ACTION', `Invalid action '${req.method}'`, 400);
+  }
+  const sig = req.signal ?? new AbortController().signal;
+  const door = req.door === 'one-way' || req.door === 'one_way' ? 'one_way' : req.door === 'read' ? 'read' : 'two_way';
+  const normViewer = io.viewer.includes(':') ? io.viewer : `human:${io.viewer}`;
+  let res: Record<string, unknown> = {};
+  const transport: SyncTransport = {
+    connect() {},
+    async read(_s, q, rs) {
+      const n = q.kind === 'node' ? (await io.read({ Node: { id: q.id } }, rs))['Node'] : null;
+      return { kind: 'node', node: (isPlainObject(n) ? n : null) as NodeRecord | null, asOfSeq: 0 } as never;
+    },
+    async commit(cr, commitSig): Promise<TransportCommitResult> {
+      res = await io.commit(cr.clientOpId, cr.preconditions, cr.ops, commitSig);
+      const headSeq = typeof res['head_seq'] === 'number' ? res['head_seq'] : 0;
+      return { ok: true, headSeq, ...(res['deduped'] === true ? { deduplicated: true } : {}) };
+    },
+  };
+  const approval = door === 'one_way' && ao?.confirmed
+    ? { approvedBy: normViewer, approvalRef: 'inline-confirmed', approvedAtMs: io.approvedAtMs }
+    : undefined;
+  if (isPv) {
+    if (req.method.startsWith('decision.')) await import('@imp/components/decision_card.js');
+    const vr = await dispatchProtocolVerb(transport, {
+      storeId: io.storeId || 'default',
+      verb: req.method,
+      target_ref: typeof req.args['target_ref'] === 'string' ? req.args['target_ref'] : '',
+      expected_rev: Number(req.args['expected_rev']),
+      params: (isPlainObject(req.args['params']) ? req.args['params'] : {}) as JsonObject,
+      door,
+      tainted: ao?.tainted,
+      confirmed: ao?.confirmed,
+      approval,
+      actor: normViewer,
+      clientOpId: req.clientOpId,
+    }, sig);
+    if (!vr.ok) throw io.mkErr(vr.code, vr.message, vr.status);
+    return res;
+  }
+  const params: JsonObject = {
+    ...req.args,
+    ...(ao?.classId !== undefined ? { class_id: ao.classId } : {}),
+    ...(ao?.confirmed ? { confirmed: true } : {}),
+  };
+  await dispatchCommand(transport, {
+    storeId: io.storeId || 'default',
+    op: req.method,
+    door,
+    params,
+    clientOpId: req.clientOpId,
+    extraTags: [`door:${req.door}`, `plugin:${plugin}`],
+    ...(approval && { approval }),
+  }, sig);
+  return res;
 }
 

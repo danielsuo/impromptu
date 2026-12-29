@@ -4918,4 +4918,500 @@ final class BackgroundEngineTests: XCTestCase {
         }
         XCTAssertEqual(removedIds, ["a-target"])
     }
+
+    func testZoneAWipeSpacePartitionDecodeValidation() throws {
+        func decodeWipe(_ argsJSON: String) throws -> ZoneARequest {
+            let env = try BridgeEnvelope.parse(
+                data: Data("{\"v\":1,\"id\":\"1\",\"op\":\"instance.wipeSpacePartition\",\"args\":\(argsJSON)}".utf8)
+            )
+            return try ZoneARequest.decode(env)
+        }
+
+        XCTAssertEqual(
+            try decodeWipe("{\"pairingId\":\"\(pairingA)\",\"storeId\":\"team-core\"}"),
+            .instanceWipeSpacePartition(pairingId: pairingA, storeId: "team-core")
+        )
+        XCTAssertEqual(
+            try decodeWipe("{\"pairingId\":\"\(pairingA.uppercased())\",\"storeId\":\"s_1.2-3\"}"),
+            .instanceWipeSpacePartition(pairingId: pairingA, storeId: "s_1.2-3")
+        )
+
+        let tooLong = "a" + String(repeating: "b", count: 64)
+        let badArgsList = [
+            "{}",
+            "{\"storeId\":\"team-core\"}",
+            "{\"pairingId\":\"\",\"storeId\":\"team-core\"}",
+            "{\"pairingId\":\"not-a-uuid\",\"storeId\":\"team-core\"}",
+            "{\"pairingId\":\" \(pairingA) \",\"storeId\":\"team-core\"}",
+            "{\"pairingId\":\"11111111-1111-1111-8111-111111111111\",\"storeId\":\"team-core\"}",
+            "{\"pairingId\":\"11111111-1111-4111-c111-111111111111\",\"storeId\":\"team-core\"}",
+            "{\"pairingId\":123,\"storeId\":\"team-core\"}",
+            "{\"pairingId\":null,\"storeId\":\"team-core\"}",
+            "{\"pairingId\":\"\(pairingA)\"}",
+            "{\"pairingId\":\"\(pairingA)\",\"storeId\":null}",
+            "{\"pairingId\":\"\(pairingA)\",\"storeId\":\"\"}",
+            "{\"pairingId\":\"\(pairingA)\",\"storeId\":\"   \"}",
+            "{\"pairingId\":\"\(pairingA)\",\"storeId\":\" team-core\"}",
+            "{\"pairingId\":\"\(pairingA)\",\"storeId\":\"team-core \"}",
+            "{\"pairingId\":\"\(pairingA)\",\"storeId\":\"Team-Core\"}",
+            "{\"pairingId\":\"\(pairingA)\",\"storeId\":\"TEAM\"}",
+            "{\"pairingId\":\"\(pairingA)\",\"storeId\":\"all\"}",
+            "{\"pairingId\":\"\(pairingA)\",\"storeId\":\"default\"}",
+            "{\"pairingId\":\"\(pairingA)\",\"storeId\":\"personal\"}",
+            "{\"pairingId\":\"\(pairingA)\",\"storeId\":\"Default\"}",
+            "{\"pairingId\":\"\(pairingA)\",\"storeId\":\"Personal\"}",
+            "{\"pairingId\":\"\(pairingA)\",\"storeId\":\"../x\"}",
+            "{\"pairingId\":\"\(pairingA)\",\"storeId\":\"team/x\"}",
+            "{\"pairingId\":\"\(pairingA)\",\"storeId\":\"team\\\\x\"}",
+            "{\"pairingId\":\"\(pairingA)\",\"storeId\":\"team:x\"}",
+            "{\"pairingId\":\"\(pairingA)\",\"storeId\":\"-team\"}",
+            "{\"pairingId\":\"\(pairingA)\",\"storeId\":\".team\"}",
+            "{\"pairingId\":\"\(pairingA)\",\"storeId\":\"_team\"}",
+            "{\"pairingId\":\"\(pairingA)\",\"storeId\":\"café\"}",
+            "{\"pairingId\":\"\(pairingA)\",\"storeId\":\"\(tooLong)\"}",
+            "{\"pairingId\":\"\(pairingA)\",\"storeId\":123}",
+            "{\"pairingId\":\"\(pairingA)\",\"storeId\":true}",
+            "{\"pairingId\":\"\(pairingA)\",\"storeId\":[]}",
+            "{\"pairingId\":\"\(pairingA)\",\"storeId\":{}}",
+        ]
+        for badArgs in badArgsList {
+            XCTAssertThrowsError(try decodeWipe(badArgs), "expected invalidArguments for \(badArgs)") { err in
+                guard case BridgeError.invalidArguments = err else {
+                    return XCTFail("expected invalidArguments for \(badArgs), got \(err)")
+                }
+            }
+        }
+    }
+
+    func testBackgroundOutboxPerSpaceWipeValidationIsolationPayloadSafetyAndLegacyState() async throws {
+        let clock = BGTestClock()
+        let root = try makeTempDir()
+        let cache = AppGroupDeltaCache(rootURL: root)
+        let credStore = InMemoryCredentialStore()
+        let serverA = try NormalizedServerURL.parse("https://a.example.com")
+        let serverB = try NormalizedServerURL.parse("https://b.example.com")
+        try credStore.save(makeCredentials(pairingId: pairingA, instanceId: "inst_a", serverURL: serverA, deviceId: "dev_a", accessToken: "acc_a", refreshToken: "ref_a", nowMs: clock.now()))
+        try credStore.save(makeCredentials(pairingId: pairingB, instanceId: "inst_b", serverURL: serverB, deviceId: "dev_b", accessToken: "acc_b", refreshToken: "ref_b", nowMs: clock.now()))
+        let phAlice = PrincipalHash.compute("human:alice")
+
+        let transport = BGTestHTTPTransport { _ in
+            HTTPResponse(statusCode: 200, body: Data("{\"status\":\"committed\",\"seq\":10}".utf8))
+        }
+        let dispatcher = BGTestUploadDispatcher { _, _ in
+            .completed(HTTPResponse(statusCode: 200, body: Data("{\"head_seq\":11}".utf8)))
+        }
+        let tokens = CredentialStoreBearerProvider(
+            credentialStore: credStore,
+            apiClient: ImpromptuAPIClient(transport: transport),
+            nowMs: { clock.now() }
+        )
+        let outbox = BackgroundOutboxEngine(
+            cache: cache,
+            transport: transport,
+            uploadDispatcher: dispatcher,
+            tokenProvider: tokens,
+            nowMs: { clock.now() }
+        )
+
+        // 1. Absent state.json and invalid inputs are zero-write (no dirs/locks/files) and zero-cancelAll.
+        let initialRootEntries = try FileManager.default.contentsOfDirectory(atPath: root.path)
+        XCTAssertTrue(initialRootEntries.isEmpty)
+        await outbox.wipe(pairingId: pairingA, storeId: "team-core")
+        await outbox.wipe(pairingId: "not-a-uuid", storeId: "team-core")
+        await outbox.wipe(pairingId: pairingA, storeId: "default")
+        await outbox.wipe(pairingId: pairingA, storeId: "personal")
+        await outbox.wipe(pairingId: pairingA, storeId: "all")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), [])
+        XCTAssertTrue(dispatcher.cancelledSessions().isEmpty)
+
+        // 2. Settle & drain mixed-case team-core + sibling ops to populate settledOpStores,
+        //    then settle (without draining) another batch, then enqueue pending items across spaces and pairingB.
+        _ = try await outbox.handoff(pairingId: pairingA, items: [
+            try BackgroundOutboxHandoff(clientOpId: "op-drained-core", storeId: "Team-Core", door: .twoWay, kind: "commit", createdAtMs: clock.now(), payload: .commit(preconditions: [], ops: [])),
+            try BackgroundOutboxHandoff(clientOpId: "op-drained-sib", storeId: "team-ml", door: .twoWay, kind: "commit", createdAtMs: clock.now() + 1, payload: .commit(preconditions: [], ops: [])),
+            try BackgroundOutboxHandoff(clientOpId: "op-drained-default", storeId: "default", door: .twoWay, kind: "commit", createdAtMs: clock.now() + 2, payload: .commit(preconditions: [], ops: [])),
+            try BackgroundOutboxHandoff(clientOpId: "op-drained-personal", storeId: "personal", door: .twoWay, kind: "commit", createdAtMs: clock.now() + 3, payload: .commit(preconditions: [], ops: [])),
+        ], instanceId: "inst_a", principalHash: phAlice)
+        let drainedFlush = await outbox.flush(pairingId: pairingA, serverURL: serverA, expectedInstanceId: "inst_a")
+        XCTAssertEqual(drainedFlush.count, 4)
+        let drained = try await outbox.drainReceipts(pairingId: pairingA)
+        XCTAssertEqual(drained.count, 4)
+
+        _ = try await outbox.handoff(pairingId: pairingA, items: [
+            try BackgroundOutboxHandoff(clientOpId: "op-rcpt-core", storeId: "TEAM-CORE", door: .twoWay, kind: "commit", createdAtMs: clock.now() + 4, payload: .commit(preconditions: [], ops: [])),
+            try BackgroundOutboxHandoff(clientOpId: "op-rcpt-sib", storeId: "team-ml", door: .twoWay, kind: "commit", createdAtMs: clock.now() + 5, payload: .commit(preconditions: [], ops: [])),
+        ], instanceId: "inst_a", principalHash: phAlice)
+        _ = await outbox.flush(pairingId: pairingA, serverURL: serverA, expectedInstanceId: "inst_a")
+
+        _ = try await outbox.handoff(pairingId: pairingA, items: [
+            try BackgroundOutboxHandoff(clientOpId: "op-pend-core-lower", storeId: "team-core", door: .twoWay, kind: "commit", createdAtMs: clock.now() + 6, payload: .commit(preconditions: [], ops: [])),
+            try BackgroundOutboxHandoff(clientOpId: "op-pend-core-mixed", storeId: "Team-Core", door: .twoWay, kind: "blob", createdAtMs: clock.now() + 7, payload: .blob(data: Data("core-blob".utf8), mimeType: "text/plain", filename: "a.txt", blobId: nil)),
+            try BackgroundOutboxHandoff(clientOpId: "op-pend-default", storeId: "default", door: .twoWay, kind: "commit", createdAtMs: clock.now() + 8, payload: .commit(preconditions: [], ops: [])),
+            try BackgroundOutboxHandoff(clientOpId: "op-pend-personal", storeId: "personal", door: .twoWay, kind: "commit", createdAtMs: clock.now() + 9, payload: .commit(preconditions: [], ops: [])),
+            try BackgroundOutboxHandoff(clientOpId: "op-pend-sib", storeId: "team-ml", door: .twoWay, kind: "commit", createdAtMs: clock.now() + 10, payload: .commit(preconditions: [], ops: [])),
+        ], instanceId: "inst_a", principalHash: phAlice)
+        _ = try await outbox.handoff(pairingId: pairingB, items: [
+            try BackgroundOutboxHandoff(clientOpId: "op-b-core", storeId: "team-core", door: .twoWay, kind: "commit", createdAtMs: clock.now() + 11, payload: .commit(preconditions: [], ops: [])),
+        ], instanceId: "inst_b", principalHash: phAlice)
+
+        let dirA = try cache.outboxDirectory(for: pairingA)
+        let stateURLA = dirA.appendingPathComponent("state.json")
+        let payloadsDirA = dirA.appendingPathComponent("payloads", isDirectory: true)
+        let stateURLB = try cache.outboxDirectory(for: pairingB).appendingPathComponent("state.json")
+        let stateBBefore = try Data(contentsOf: stateURLB)
+
+        // Inject unsafe payloadFile names, a shared payloadFile, a pending-linked settledOpId,
+        // and an untagged legacy settledOpId into state.json.
+        let escapeSentinel = dirA.appendingPathComponent("keep-outside.txt")
+        try Data("outside".utf8).write(to: escapeSentinel)
+        let nestedDir = payloadsDirA.appendingPathComponent("nested", isDirectory: true)
+        try FileManager.default.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+        let nestedSentinel = nestedDir.appendingPathComponent("keep.json")
+        try Data("nested".utf8).write(to: nestedSentinel)
+        let backslashSentinel = payloadsDirA.appendingPathComponent("a\\b.json")
+        try Data("backslash".utf8).write(to: backslashSentinel)
+
+        var rawState = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: stateURLA)) as? [String: Any])
+        var rawPending = try XCTUnwrap(rawState["pending"] as? [[String: Any]])
+        let sibPayload = try XCTUnwrap(rawPending.first(where: { $0["clientOpId"] as? String == "op-pend-sib" })?["payloadFile"] as? String)
+        let defaultPayload = try XCTUnwrap(rawPending.first(where: { $0["clientOpId"] as? String == "op-pend-default" })?["payloadFile"] as? String)
+        let personalPayload = try XCTUnwrap(rawPending.first(where: { $0["clientOpId"] as? String == "op-pend-personal" })?["payloadFile"] as? String)
+        let coreLowerPayload = try XCTUnwrap(rawPending.first(where: { $0["clientOpId"] as? String == "op-pend-core-lower" })?["payloadFile"] as? String)
+        let coreMixedPayload = try XCTUnwrap(rawPending.first(where: { $0["clientOpId"] as? String == "op-pend-core-mixed" })?["payloadFile"] as? String)
+        let template = try XCTUnwrap(rawPending.first(where: { $0["clientOpId"] as? String == "op-pend-core-lower" }))
+        for (idx, file) in ["", ".", "..", "../keep-outside.txt", "nested/keep.json", "a\\b.json", sibPayload].enumerated() {
+            var copy = template
+            copy["clientOpId"] = "op-unsafe-\(idx)"
+            copy["payloadFile"] = file
+            rawPending.append(copy)
+        }
+        rawState["pending"] = rawPending
+        var rawSettled = try XCTUnwrap(rawState["settledOpIds"] as? [String])
+        rawSettled.append(contentsOf: ["op-pend-core-lower", "op-legacy-untagged"])
+        rawState["settledOpIds"] = rawSettled
+        var rawStores = try XCTUnwrap(rawState["settledOpStores"] as? [String: String])
+        rawStores["op-rcpt-core"] = nil
+        rawStores["op-drained-core"] = "Team-Core"
+        rawState["settledOpStores"] = rawStores
+        try JSONSerialization.data(withJSONObject: rawState, options: [.sortedKeys]).write(to: stateURLA)
+
+        // Invalid/protected inputs and non-matching space must not rewrite state.json or call cancelAll.
+        let pastDate = Date(timeIntervalSince1970: 1_700_000_000)
+        try FileManager.default.setAttributes([.modificationDate: pastDate], ofItemAtPath: stateURLA.path)
+        let bytesBefore = try Data(contentsOf: stateURLA)
+        let tooLong = "a" + String(repeating: "b", count: 64)
+        for badStore in ["", "   ", " team-core", "team-core ", "Team-Core", "all", "default", "personal", "../x", "team/x", "-bad", "café", tooLong, "team-absent"] {
+            await outbox.wipe(pairingId: pairingA, storeId: badStore)
+        }
+        for badPairing in ["", "not-a-uuid", "11111111-1111-1111-8111-111111111111", " \(pairingA) "] {
+            await outbox.wipe(pairingId: badPairing, storeId: "team-core")
+        }
+        XCTAssertEqual(try Data(contentsOf: stateURLA), bytesBefore)
+        XCTAssertEqual(
+            try FileManager.default.attributesOfItem(atPath: stateURLA.path)[.modificationDate] as? Date,
+            pastDate
+        )
+        XCTAssertTrue(dispatcher.cancelledSessions().isEmpty)
+
+        // 3. Wipe team-core (uppercase pairingId accepted & canonicalized).
+        await outbox.wipe(pairingId: pairingA.uppercased(), storeId: "team-core")
+        XCTAssertTrue(dispatcher.cancelledSessions().isEmpty, "queued-only wipe must not call cancelAll")
+
+        let after = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: stateURLA)) as? [String: Any])
+        let afterPendingIds = try XCTUnwrap(after["pending"] as? [[String: Any]]).compactMap { $0["clientOpId"] as? String }
+        XCTAssertEqual(afterPendingIds, ["op-pend-default", "op-pend-personal", "op-pend-sib"])
+        let afterReceipts = try await outbox.peekReceipts(pairingId: pairingA)
+        XCTAssertEqual(afterReceipts.map(\.clientOpId), ["op-rcpt-sib"])
+        let afterSettled = try XCTUnwrap(after["settledOpIds"] as? [String])
+        XCTAssertEqual(
+            afterSettled,
+            ["op-drained-sib", "op-drained-default", "op-drained-personal", "op-rcpt-sib", "op-legacy-untagged"]
+        )
+        let afterStores = try XCTUnwrap(after["settledOpStores"] as? [String: String])
+        XCTAssertEqual(
+            afterStores,
+            [
+                "op-drained-sib": "team-ml",
+                "op-drained-default": "default",
+                "op-drained-personal": "personal",
+                "op-rcpt-sib": "team-ml",
+            ]
+        )
+
+        // Safe unshared payloads deleted; shared, retained, and unsafe/traversal targets preserved.
+        XCTAssertFalse(FileManager.default.fileExists(atPath: payloadsDirA.appendingPathComponent(coreLowerPayload).path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: payloadsDirA.appendingPathComponent(coreMixedPayload).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: payloadsDirA.appendingPathComponent(sibPayload).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: payloadsDirA.appendingPathComponent(defaultPayload).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: payloadsDirA.appendingPathComponent(personalPayload).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: escapeSentinel.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: nestedSentinel.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: backslashSentinel.path))
+        XCTAssertEqual(try Data(contentsOf: stateURLB), stateBBefore)
+
+        // Idempotent second wipe is zero-write.
+        try FileManager.default.setAttributes([.modificationDate: pastDate], ofItemAtPath: stateURLA.path)
+        await outbox.wipe(pairingId: pairingA, storeId: "team-core")
+        XCTAssertEqual(
+            try FileManager.default.attributesOfItem(atPath: stateURLA.path)[.modificationDate] as? Date,
+            pastDate
+        )
+
+        // 4. Legacy state.json lacking settledOpStores decodes cleanly and preserves untagged settledOpIds.
+        var legacy = after
+        legacy.removeValue(forKey: "settledOpStores")
+        try JSONSerialization.data(withJSONObject: legacy, options: [.sortedKeys]).write(to: stateURLA)
+        await outbox.wipe(pairingId: pairingA, storeId: "team-ml")
+        let afterLegacy = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: stateURLA)) as? [String: Any])
+        XCTAssertEqual(
+            try XCTUnwrap(afterLegacy["pending"] as? [[String: Any]]).compactMap { $0["clientOpId"] as? String },
+            ["op-pend-default", "op-pend-personal"]
+        )
+        XCTAssertEqual(try XCTUnwrap(afterLegacy["undeliveredReceipts"] as? [[String: Any]]).count, 0)
+        XCTAssertEqual(
+            try XCTUnwrap(afterLegacy["settledOpIds"] as? [String]),
+            ["op-drained-sib", "op-drained-default", "op-drained-personal", "op-legacy-untagged"]
+        )
+        XCTAssertNil(afterLegacy["settledOpStores"])
+
+        // 5. Trimming settledOpIds past maxOutboxReceipts evicts matching settledOpStores keys.
+        let cap = ImpromptuConstants.maxOutboxReceipts
+        let seededIds = (0..<cap).map { "op-seed-\($0)" }
+        let seededStores = Dictionary(uniqueKeysWithValues: seededIds.map { ($0, "team-cap") })
+        let seededState: [String: Any] = [
+            "pending": [],
+            "undeliveredReceipts": [],
+            "settledOpIds": seededIds,
+            "settledOpStores": seededStores,
+        ]
+        try JSONSerialization.data(withJSONObject: seededState, options: [.sortedKeys]).write(to: stateURLA)
+        _ = try await outbox.handoff(pairingId: pairingA, items: [
+            try BackgroundOutboxHandoff(clientOpId: "op-new-0", storeId: "Team-New", door: .twoWay, kind: "hint", createdAtMs: clock.now() + 20, payload: .hint),
+            try BackgroundOutboxHandoff(clientOpId: "op-new-1", storeId: "team-new", door: .twoWay, kind: "hint", createdAtMs: clock.now() + 21, payload: .hint),
+        ], instanceId: "inst_a", principalHash: phAlice)
+        let trimFlush = await outbox.flush(pairingId: pairingA, serverURL: serverA, expectedInstanceId: "inst_a")
+        XCTAssertEqual(trimFlush.count, 2)
+        let trimmed = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: stateURLA)) as? [String: Any])
+        let trimmedIds = try XCTUnwrap(trimmed["settledOpIds"] as? [String])
+        let trimmedStores = try XCTUnwrap(trimmed["settledOpStores"] as? [String: String])
+        XCTAssertEqual(trimmedIds.count, cap)
+        XCTAssertEqual(trimmedStores.count, cap)
+        XCTAssertNil(trimmedStores["op-seed-0"])
+        XCTAssertNil(trimmedStores["op-seed-1"])
+        XCTAssertEqual(trimmedStores["op-seed-2"], "team-cap")
+        XCTAssertEqual(trimmedStores["op-new-0"], "team-new")
+        XCTAssertEqual(trimmedStores["op-new-1"], "team-new")
+    }
+
+    func testBackgroundOutboxPerSpaceWipeInFlightConcurrencyAndGenerationSafety() async throws {
+        final class SpaceWipeDispatcher: BackgroundUploadDispatching, @unchecked Sendable {
+            private let lock = NSLock()
+            private var uploads: [String] = []
+            private var cancels: [(pairingId: String, sessionId: String, reattach: Bool)] = []
+            private var onUpload: (@Sendable (BackgroundUploadRequest) async -> BackgroundUploadResult)?
+            private var onCancel: (@Sendable (Bool) async -> Void)?
+
+            func setOnUpload(_ hook: (@Sendable (BackgroundUploadRequest) async -> BackgroundUploadResult)?) {
+                lock.withLock { onUpload = hook }
+            }
+
+            func setOnCancel(_ hook: (@Sendable (Bool) async -> Void)?) {
+                lock.withLock { onCancel = hook }
+            }
+
+            func uploadedIds() -> [String] { lock.withLock { uploads } }
+            func recordedCancels() -> [(pairingId: String, sessionId: String, reattach: Bool)] { lock.withLock { cancels } }
+            func reset() {
+                lock.withLock {
+                    uploads.removeAll()
+                    cancels.removeAll()
+                }
+            }
+
+            func enqueueUpload(_ request: BackgroundUploadRequest) async throws -> BackgroundUploadResult {
+                let hook = lock.withLock {
+                    uploads.append(request.clientOpId)
+                    return onUpload
+                }
+                if let hook { return await hook(request) }
+                return .completed(HTTPResponse(statusCode: 200, body: Data("{\"head_seq\":50}".utf8)))
+            }
+
+            func cancelAll(pairingId: String, sessionIdentifier: String, reattachIfNeeded: Bool) async {
+                let hook = lock.withLock {
+                    cancels.append((pairingId, sessionIdentifier, reattachIfNeeded))
+                    return onCancel
+                }
+                if let hook { await hook(reattachIfNeeded) }
+            }
+        }
+
+        let clock = BGTestClock()
+        let root = try makeTempDir()
+        let cache = AppGroupDeltaCache(rootURL: root)
+        let credStore = InMemoryCredentialStore()
+        let serverA = try NormalizedServerURL.parse("https://a.example.com")
+        try credStore.save(makeCredentials(pairingId: pairingA, instanceId: "inst_a", serverURL: serverA, deviceId: "dev_a", accessToken: "acc_a", refreshToken: "ref_a", nowMs: clock.now()))
+        let phAlice = PrincipalHash.compute("human:alice")
+        let targetPairing = pairingA
+
+        let transport = BGTestHTTPTransport { _ in HTTPResponse(statusCode: 404) }
+        let dispatcher = SpaceWipeDispatcher()
+        let tokens = CredentialStoreBearerProvider(
+            credentialStore: credStore,
+            apiClient: ImpromptuAPIClient(transport: transport),
+            nowMs: { clock.now() }
+        )
+        let outbox = BackgroundOutboxEngine(
+            cache: cache,
+            transport: transport,
+            uploadDispatcher: dispatcher,
+            tokenProvider: tokens,
+            nowMs: { clock.now() }
+        )
+        let dirA = try cache.outboxDirectory(for: pairingA)
+        let stateURLA = dirA.appendingPathComponent("state.json")
+        let payloadsDirA = dirA.appendingPathComponent("payloads", isDirectory: true)
+
+        // 1. Wiping ONLY queued team-core entries mid-flush while sibling upload is inflight:
+        //    no generation bump, no cancelAll, sibling inflight + trailing sibling settle,
+        //    and wiped queued entries are skipped before probeOp and enqueueUpload.
+        _ = try await outbox.handoff(pairingId: pairingA, items: [
+            try BackgroundOutboxHandoff(clientOpId: "op-sib-1", storeId: "team-ml", door: .twoWay, kind: "commit", createdAtMs: clock.now(), payload: .commit(preconditions: [], ops: [])),
+            try BackgroundOutboxHandoff(clientOpId: "op-core-hint", storeId: "team-core", door: .twoWay, kind: "hint", createdAtMs: clock.now() + 1, payload: .hint),
+            try BackgroundOutboxHandoff(clientOpId: "op-core-probe", storeId: "Team-Core", door: .twoWay, kind: "commit", createdAtMs: clock.now() + 2, needsProbe: true, payload: .commit(preconditions: [], ops: [])),
+            try BackgroundOutboxHandoff(clientOpId: "op-core-upload", storeId: "team-core", door: .twoWay, kind: "commit", createdAtMs: clock.now() + 3, payload: .commit(preconditions: [], ops: [])),
+            try BackgroundOutboxHandoff(clientOpId: "op-sib-2", storeId: "default", door: .twoWay, kind: "commit", createdAtMs: clock.now() + 4, payload: .commit(preconditions: [], ops: [])),
+        ], instanceId: "inst_a", principalHash: phAlice)
+
+        dispatcher.setOnUpload { req in
+            if req.clientOpId == "op-sib-1" {
+                await outbox.wipe(pairingId: targetPairing, storeId: "team-core")
+            }
+            return .completed(HTTPResponse(statusCode: 200, body: Data("{\"head_seq\":60}".utf8)))
+        }
+        let settled1 = await outbox.flush(pairingId: pairingA, serverURL: serverA, expectedInstanceId: "inst_a")
+        XCTAssertEqual(settled1.map(\.clientOpId), ["op-sib-1", "op-sib-2"])
+        XCTAssertEqual(dispatcher.uploadedIds(), ["op-sib-1", "op-sib-2"])
+        XCTAssertTrue(dispatcher.recordedCancels().isEmpty)
+        XCTAssertTrue(transport.requests().filter { $0.url.path.contains("/api/ops/") }.isEmpty)
+        _ = try await outbox.drainReceipts(pairingId: pairingA)
+
+        // Also verify a deferred sibling .inflight stays .inflight with active session when wiping a queued space.
+        dispatcher.reset()
+        _ = try await outbox.handoff(pairingId: pairingA, items: [
+            try BackgroundOutboxHandoff(clientOpId: "op-sib-def", storeId: "team-ml", door: .twoWay, kind: "blob", createdAtMs: clock.now() + 10, payload: .blob(data: Data("sib-blob".utf8), mimeType: "text/plain", filename: nil, blobId: nil)),
+        ], instanceId: "inst_a", principalHash: phAlice)
+        dispatcher.setOnUpload { _ in .deferredToSystem }
+        _ = await outbox.flush(pairingId: pairingA, serverURL: serverA, expectedInstanceId: "inst_a")
+        XCTAssertTrue(cache.hasActiveBackgroundSession(forPairingId: pairingA))
+        _ = try await outbox.handoff(pairingId: pairingA, items: [
+            try BackgroundOutboxHandoff(clientOpId: "op-core-q", storeId: "team-core", door: .twoWay, kind: "commit", createdAtMs: clock.now() + 11, payload: .commit(preconditions: [], ops: [])),
+        ], instanceId: "inst_a", principalHash: phAlice)
+        await outbox.wipe(pairingId: pairingA, storeId: "team-core")
+        XCTAssertTrue(dispatcher.recordedCancels().isEmpty)
+        XCTAssertTrue(cache.hasActiveBackgroundSession(forPairingId: pairingA))
+        let midState = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: stateURLA)) as? [String: Any])
+        let midPending = try XCTUnwrap(midState["pending"] as? [[String: Any]])
+        XCTAssertEqual(midPending.count, 1)
+        XCTAssertEqual(midPending[0]["status"] as? String, "inflight")
+        let sibDefPayload = try XCTUnwrap(midPending[0]["payloadFile"] as? String)
+
+        // 2. Wiping an .inflight team-core entry mid-flush: captures reattach=true, bumps generation
+        //    (aborting flush before trailing sibling), resets retained sibling .inflight to .queued + needsProbe=true
+        //    (keeping its payloadFile), calls cancelAll, clears active session, and ignores late completion.
+        dispatcher.reset()
+        _ = try await outbox.handoff(pairingId: pairingA, items: [
+            try BackgroundOutboxHandoff(clientOpId: "op-core-inf", storeId: "team-core", door: .twoWay, kind: "commit", createdAtMs: clock.now() + 12, payload: .commit(preconditions: [], ops: [])),
+            try BackgroundOutboxHandoff(clientOpId: "op-sib-after", storeId: "default", door: .twoWay, kind: "commit", createdAtMs: clock.now() + 13, payload: .commit(preconditions: [], ops: [])),
+        ], instanceId: "inst_a", principalHash: phAlice)
+        let preInfState = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: stateURLA)) as? [String: Any])
+        let coreInfPayload = try XCTUnwrap(
+            (preInfState["pending"] as? [[String: Any]])?
+                .first(where: { $0["clientOpId"] as? String == "op-core-inf" })?["payloadFile"] as? String
+        )
+        dispatcher.setOnUpload { req in
+            if req.clientOpId == "op-sib-def" {
+                return .deferredToSystem
+            }
+            if req.clientOpId == "op-core-inf" {
+                // Force sibling needsProbe=false on disk so the wipe reset is directly observable.
+                if var st = try? JSONSerialization.jsonObject(with: Data(contentsOf: stateURLA)) as? [String: Any],
+                   var pend = st["pending"] as? [[String: Any]],
+                   let idx = pend.firstIndex(where: { $0["clientOpId"] as? String == "op-sib-def" }) {
+                    pend[idx]["needsProbe"] = false
+                    st["pending"] = pend
+                    try? JSONSerialization.data(withJSONObject: st).write(to: stateURLA)
+                }
+                // Clear marker to confirm reattach also captures persisted .inflight state before mutation.
+                try? cache.setBackgroundSessionActive(false, forPairingId: targetPairing)
+                await outbox.wipe(pairingId: targetPairing, storeId: "team-core")
+                return .completed(HTTPResponse(statusCode: 200, body: Data("{\"head_seq\":70}".utf8)))
+            }
+            return .completed(HTTPResponse(statusCode: 200, body: Data("{\"head_seq\":71}".utf8)))
+        }
+        let settled2 = await outbox.flush(pairingId: pairingA, serverURL: serverA, expectedInstanceId: "inst_a")
+        XCTAssertTrue(settled2.isEmpty, "generation bump must abort in-flight flush without settling wiped or trailing op")
+        XCTAssertEqual(dispatcher.uploadedIds(), ["op-sib-def", "op-core-inf"])
+        XCTAssertEqual(dispatcher.recordedCancels().count, 1)
+        XCTAssertEqual(dispatcher.recordedCancels().first?.pairingId, pairingA)
+        XCTAssertEqual(dispatcher.recordedCancels().first?.reattach, true)
+        XCTAssertFalse(cache.hasActiveBackgroundSession(forPairingId: pairingA))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: payloadsDirA.appendingPathComponent(coreInfPayload).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: payloadsDirA.appendingPathComponent(sibDefPayload).path))
+
+        let postInf = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: stateURLA)) as? [String: Any])
+        let postPending = try XCTUnwrap(postInf["pending"] as? [[String: Any]])
+        XCTAssertEqual(postPending.compactMap { $0["clientOpId"] as? String }, ["op-sib-def", "op-sib-after"])
+        XCTAssertEqual(postPending[0]["status"] as? String, "queued")
+        XCTAssertEqual(postPending[0]["needsProbe"] as? Bool, true)
+
+        // Late background upload completion for the wiped op returns nil and records no receipt.
+        let late = await outbox.recordBackgroundUploadCompletion(
+            pairingId: pairingA,
+            clientOpId: "op-core-inf",
+            response: HTTPResponse(statusCode: 200, body: Data("{\"head_seq\":72}".utf8)),
+            errorDescription: nil
+        )
+        XCTAssertNil(late)
+        let receiptsAfterLate = try await outbox.peekReceipts(pairingId: pairingA)
+        XCTAssertTrue(receiptsAfterLate.isEmpty)
+
+        // 3. Guard setBackgroundSessionActive(false) when (a) a new .inflight starts during cancelAll,
+        //    (b) generation advances during cancelAll, and (c) clear it when neither occurs.
+        await outbox.wipe(pairingId: pairingA)
+        dispatcher.reset()
+        _ = try await outbox.handoff(pairingId: pairingA, items: [
+            try BackgroundOutboxHandoff(clientOpId: "op-g1", storeId: "team-core", door: .twoWay, kind: "commit", createdAtMs: clock.now() + 20, payload: .commit(preconditions: [], ops: [])),
+        ], instanceId: "inst_a", principalHash: phAlice)
+        dispatcher.setOnUpload { _ in .deferredToSystem }
+        _ = await outbox.flush(pairingId: pairingA, serverURL: serverA, expectedInstanceId: "inst_a")
+        XCTAssertTrue(cache.hasActiveBackgroundSession(forPairingId: pairingA))
+        let freshItem = try BackgroundOutboxHandoff(clientOpId: "op-g1-new", storeId: "team-ml", door: .twoWay, kind: "commit", createdAtMs: clock.now() + 21, payload: .commit(preconditions: [], ops: []))
+        dispatcher.setOnCancel { _ in
+            _ = try? await outbox.handoff(pairingId: targetPairing, items: [freshItem], instanceId: "inst_a", principalHash: phAlice)
+            _ = await outbox.flush(pairingId: targetPairing, serverURL: serverA, expectedInstanceId: "inst_a")
+        }
+        await outbox.wipe(pairingId: pairingA, storeId: "team-core")
+        dispatcher.setOnCancel(nil)
+        XCTAssertTrue(cache.hasActiveBackgroundSession(forPairingId: pairingA), "must not clear active flag while a new inflight entry exists")
+
+        // (b) Generation advances during cancelAll (with no remaining inflight entry).
+        dispatcher.setOnCancel { _ in
+            dispatcher.setOnCancel(nil)
+            await outbox.cancelInFlight(pairingId: targetPairing)
+            try? cache.setBackgroundSessionActive(true, forPairingId: targetPairing)
+        }
+        await outbox.wipe(pairingId: pairingA, storeId: "team-ml")
+        XCTAssertTrue(cache.hasActiveBackgroundSession(forPairingId: pairingA), "stale generation must not clear active flag")
+
+        // (c) Normal inflight wipe clears active flag.
+        _ = try await outbox.handoff(pairingId: pairingA, items: [
+            try BackgroundOutboxHandoff(clientOpId: "op-g2", storeId: "team-core", door: .twoWay, kind: "commit", createdAtMs: clock.now() + 22, payload: .commit(preconditions: [], ops: [])),
+        ], instanceId: "inst_a", principalHash: phAlice)
+        _ = await outbox.flush(pairingId: pairingA, serverURL: serverA, expectedInstanceId: "inst_a")
+        XCTAssertTrue(cache.hasActiveBackgroundSession(forPairingId: pairingA))
+        await outbox.wipe(pairingId: pairingA, storeId: "team-core")
+        XCTAssertFalse(cache.hasActiveBackgroundSession(forPairingId: pairingA))
+    }
 }

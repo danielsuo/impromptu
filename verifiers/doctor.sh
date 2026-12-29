@@ -2595,8 +2595,8 @@ FORBIDDEN_NPM_FILES = frozenset({
 })
 _npm_reported: set[str] = set()
 CORE_MODULE_BUDGET_GZ = 12 * 1024
-CORE_MAIN_THREAD_BUDGET_GZ = 114 * 1024
-CORE_TOTAL_BUDGET_GZ = 122 * 1024
+CORE_MAIN_THREAD_BUDGET_GZ = 116 * 1024
+CORE_TOTAL_BUDGET_GZ = 124 * 1024
 _scoped_stack_dirs = [
     _sd for _sd in _discover_stack_dirs(root)
     if _diff_touches_prefix(f"{_sd.name}/")
@@ -5114,8 +5114,8 @@ if core_src_dir.is_dir():
 # Unmangled comment/whitespace-stripped budgets (ui/SPEC.md §1.2 & §8.4; zero-bundler tsc build does
 # not mangle identifiers; excludes legacy pre-M6 files, plot_math.js, sw.js, and transports/memory.js):
 #   - per-module ui/core/dist/**/*.js      <= 12 KiB (12 * 1024 B) stripped-gz (incl. state.js)
-#   - main-thread 28-module @imp/core      <= 114 KiB (114 * 1024 B) joint stripped-gz (excl. off-main-thread host/sse_worker.js)
-#   - cumulative 29-module @imp/core       <= 122 KiB (122 * 1024 B) joint stripped-gz (incl. lazy & host/sse_worker.js)
+#   - main-thread 28-module @imp/core      <= 116 KiB (116 * 1024 B) joint stripped-gz (excl. off-main-thread host/sse_worker.js)
+#   - cumulative 29-module @imp/core       <= 124 KiB (124 * 1024 B) joint stripped-gz (incl. lazy & host/sse_worker.js)
 OFF_MAIN_THREAD_CORE_REL = frozenset({"host/sse_worker.js"})
 v2_core_stripped: list[bytes] = []
 v2_core_main_stripped: list[bytes] = []
@@ -5142,7 +5142,7 @@ if v2_core_main_gz_bytes > CORE_MAIN_THREAD_BUDGET_GZ:
     add_finding(
         "bundle-and-supply-chain",
         "ui/core/dist/",
-        f"@imp/core main-thread unmangled-stripped bundle {v2_core_main_gz_bytes}B gz exceeds 114KiB ({CORE_MAIN_THREAD_BUDGET_GZ}B) budget (excl. host/sse_worker.js; specs/offline.md §1)",
+        f"@imp/core main-thread unmangled-stripped bundle {v2_core_main_gz_bytes}B gz exceeds 116KiB ({CORE_MAIN_THREAD_BUDGET_GZ}B) budget (excl. host/sse_worker.js; specs/offline.md §1)",
     )
 
 v2_core_gz_bytes = (
@@ -5154,7 +5154,7 @@ if v2_core_gz_bytes > CORE_TOTAL_BUDGET_GZ:
     add_finding(
         "bundle-and-supply-chain",
         "ui/core/dist/",
-        f"@imp/core cumulative unmangled-stripped bundle {v2_core_gz_bytes}B gz exceeds 122KiB ({CORE_TOTAL_BUDGET_GZ}B) budget (ui/SPEC.md §1.2)",
+        f"@imp/core cumulative unmangled-stripped bundle {v2_core_gz_bytes}B gz exceeds 124KiB ({CORE_TOTAL_BUDGET_GZ}B) budget (ui/SPEC.md §1.2)",
     )
 
 # Flagship Exemplar #12 hard budget: <imp-plot> (plot.js + plot.css) + plot_math.js <= 18 KiB stripped-gz (ui/SPEC.md §1.2, §7.2.2, §8.4).

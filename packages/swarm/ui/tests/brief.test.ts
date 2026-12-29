@@ -2528,7 +2528,7 @@ describe('packages/swarm/ui Brief (task-417)', () => {
     const seenQueries: Array<Record<string, unknown>> = [];
     const dsClient = {
       baseUrl: '/stores/s1',
-      directStore: { mode: 'direct' as const, storeBaseUrl: '/stores/s1', storeId: 's1', principal: 'human:owner' },
+      directStore: { mode: 'direct' as const, storeBaseUrl: '/stores/s1', storeId: 's1', principal: 'human:owner', briefSources: ['chat_tasks', 'all_tasks', 'flywheel', 'inbox'] },
       async fetch(p: string, init?: RequestInit): Promise<Response> {
         const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
         if (p.endsWith('/api/v1/read')) return jsonRes(200, { result: { Node: null } });

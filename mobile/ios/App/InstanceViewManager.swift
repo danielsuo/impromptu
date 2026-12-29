@@ -1771,7 +1771,7 @@ final class InstanceViewManager {
             return .object(["deltas": .array(deltas.map { $0.toJSONValue() })])
 
         case let .backgroundClearStagedDeltas(storeId):
-            backgroundEngine?.clearStagedDeltas(pairingId: slot.pairingId, storeId: storeId)
+            await backgroundEngine?.clearStagedDeltas(pairingId: slot.pairingId, storeId: storeId)
             return .object(["ok": .bool(true)])
 
         case let .backgroundHandoffOutbox(items):
