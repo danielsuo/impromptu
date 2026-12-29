@@ -554,3 +554,777 @@ fn pairing_status_tracks_lifecycle_across_disk_reload_and_preserves_extra_db_key
         PairingState::Burned
     );
 }
+
+fn read_db_json(db_path: &Path) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(db_path).unwrap()).unwrap()
+}
+
+fn write_db_bytes_atomic(auth_dir: &Path, db_path: &Path, bytes: &[u8]) {
+    let mut tmp = tempfile::NamedTempFile::new_in(auth_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+    }
+    tmp.write_all(bytes).unwrap();
+    tmp.persist(db_path).unwrap();
+}
+
+fn write_db_json(auth_dir: &Path, db_path: &Path, val: &serde_json::Value) {
+    let encoded = serde_json::to_vec_pretty(val).unwrap();
+    write_db_bytes_atomic(auth_dir, db_path, &encoded);
+}
+
+fn find_device_json<'a>(db: &'a serde_json::Value, device_id: &str) -> &'a serde_json::Value {
+    db["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["device_id"] == device_id)
+        .unwrap_or_else(|| panic!("missing device {device_id}"))
+}
+
+fn session_hashes_for(db: &serde_json::Value, device_id: &str) -> Vec<String> {
+    let mut hashes: Vec<String> = db["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["device_id"] == device_id)
+        .map(|s| s["token_hash"].as_str().unwrap().to_string())
+        .collect();
+    hashes.sort();
+    hashes
+}
+
+fn sample_extra_fields(tag: &str) -> serde_json::Map<String, serde_json::Value> {
+    let val = serde_json::json!({
+        format!("future_{tag}_str"): format!("value-{tag}"),
+        format!("future_{tag}_int"): 42,
+        format!("future_{tag}_neg"): -7,
+        format!("future_{tag}_float"): 1.5,
+        format!("future_{tag}_bool"): true,
+        format!("future_{tag}_false"): false,
+        format!("future_{tag}_null"): null,
+        format!("future_{tag}_arr"): ["alpha", 2, false, {"k": tag}],
+        format!("future_{tag}_obj"): {
+            "nested": {"version": 3, "items": [1, "two"]},
+            "enabled": true,
+        },
+    });
+    match val {
+        serde_json::Value::Object(map) => map,
+        _ => unreachable!(),
+    }
+}
+
+fn insert_extra_fields(
+    target: &mut serde_json::Value,
+    extras: &serde_json::Map<String, serde_json::Value>,
+) {
+    let obj = target.as_object_mut().unwrap();
+    for (k, v) in extras {
+        obj.insert(k.clone(), v.clone());
+    }
+}
+
+fn assert_extra_fields(
+    target: &serde_json::Value,
+    extras: &serde_json::Map<String, serde_json::Value>,
+) {
+    let obj = target.as_object().unwrap();
+    assert!(!obj.contains_key("extra"));
+    for (k, v) in extras {
+        assert_eq!(obj.get(k), Some(v), "mismatch for extra key {k}");
+    }
+}
+
+fn sorted_keys(val: &serde_json::Value) -> Vec<&str> {
+    let mut keys: Vec<&str> = val.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    keys
+}
+
+#[test]
+fn offline_writes_preserve_sso_device_records_and_sessions() {
+    let (tmp, store) = mk_store();
+    let auth_dir = tmp.path().join("auth");
+    let db_path = auth_dir.join(DEVICES_DB_FILENAME);
+    let iid = "inst_0123456789abcdef0123456789abcdef";
+    let t0 = epoch_now_ms();
+    let refresh_exp = t0 + (WEB_DEVICE_TTL_SECS as i64) * 1000;
+    let session_exp = t0 + (SESSION_TTL_SECS as i64) * 1000;
+
+    // Pair a sibling non-SSO device first so it can be refreshed and revoked.
+    let sib_offer = store
+        .start_pairing_at(pair_input(DeviceScope::Owner, 300), t0)
+        .unwrap();
+    let sibling = store
+        .exchange_pairing_at(
+            PairExchangeInput {
+                code: sib_offer.qr_code,
+                device_label: Some("Sibling Phone".into()),
+                platform: Some("ios".into()),
+                app_version: Some("1.0.0".into()),
+            },
+            ip(1),
+            iid,
+            t0 + 10,
+        )
+        .unwrap();
+
+    // Seed a Tailscale Mode A Owner SSO record (empty refresh_token_hash, two active sessions)
+    // and a ReadOnly SSO record alongside the sibling non-SSO device.
+    let owner_sso_id = "dev_11111111111111111111111111111111";
+    let ro_sso_id = "dev_22222222222222222222222222222222";
+    let owner_web_tok = mint_b64url::<OPAQUE_TOKEN_BYTES>().unwrap();
+    let owner_sess_tok = mint_b64url::<OPAQUE_TOKEN_BYTES>().unwrap();
+    let ro_sess_tok = mint_b64url::<OPAQUE_TOKEN_BYTES>().unwrap();
+    let owner_web_hash = hash_domain(DOMAIN_WEB_DEVICE, owner_web_tok.as_bytes());
+    let owner_sess_hash = hash_domain(DOMAIN_SESSION, owner_sess_tok.as_bytes());
+    let ro_sess_hash = hash_domain(DOMAIN_SESSION, ro_sess_tok.as_bytes());
+    let ro_refresh_hash = hash_domain(DOMAIN_REFRESH, b"ro-sso-refresh-seed");
+    let mut expected_owner_sessions = vec![owner_web_hash.clone(), owner_sess_hash.clone()];
+    expected_owner_sessions.sort();
+    let expected_ro_sessions = vec![ro_sess_hash.clone()];
+
+    let mut raw = read_db_json(&db_path);
+    raw["devices"].as_array_mut().unwrap().push(serde_json::json!({
+        "device_id": owner_sso_id,
+        "label": "Tailscale Owner",
+        "platform": "web",
+        "app_version": null,
+        "tailscale_login": "alice@example.com",
+        "principal": "human:owner",
+        "scopes": ["owner"],
+        "is_external_sso": true,
+        "created_at_ms": t0,
+        "last_seen_ms": t0,
+        "refresh_token_hash": "",
+        "refresh_expires_at_ms": refresh_exp,
+        "retired_refresh_tokens": [],
+        "revocation_gen": 1,
+        "revoked_at_ms": null,
+        "revoke_reason": null,
+    }));
+    raw["devices"].as_array_mut().unwrap().push(serde_json::json!({
+        "device_id": ro_sso_id,
+        "label": "OIDC Reader",
+        "platform": "web",
+        "app_version": "2.0.0",
+        "tailscale_login": "viewer@example.com",
+        "principal": "human:viewer",
+        "scopes": ["read_only"],
+        "is_external_sso": true,
+        "created_at_ms": t0,
+        "last_seen_ms": t0,
+        "refresh_token_hash": ro_refresh_hash,
+        "refresh_expires_at_ms": refresh_exp,
+        "retired_refresh_tokens": [],
+        "revocation_gen": 1,
+        "revoked_at_ms": null,
+        "revoke_reason": null,
+    }));
+    raw["sessions"].as_array_mut().unwrap().extend([
+        serde_json::json!({
+            "token_hash": owner_web_hash,
+            "device_id": owner_sso_id,
+            "created_at_ms": t0,
+            "expires_at_ms": refresh_exp,
+        }),
+        serde_json::json!({
+            "token_hash": owner_sess_hash,
+            "device_id": owner_sso_id,
+            "created_at_ms": t0,
+            "expires_at_ms": session_exp,
+        }),
+        serde_json::json!({
+            "token_hash": ro_sess_hash,
+            "device_id": ro_sso_id,
+            "created_at_ms": t0,
+            "expires_at_ms": session_exp,
+        }),
+    ]);
+    write_db_json(&auth_dir, &db_path, &raw);
+
+    let assert_sso_state = |owner_revoked: bool, ro_revoked: bool| {
+        let disk = read_db_json(&db_path);
+        let owner = find_device_json(&disk, owner_sso_id);
+        assert_eq!(owner.get("is_external_sso"), Some(&serde_json::Value::Bool(true)));
+        assert_eq!(owner["tailscale_login"], "alice@example.com");
+        assert_eq!(owner["refresh_token_hash"], "");
+        assert_eq!(owner["scopes"], serde_json::json!(["owner"]));
+        assert_eq!(owner["revoked_at_ms"].is_number(), owner_revoked);
+
+        let ro = find_device_json(&disk, ro_sso_id);
+        assert_eq!(ro.get("is_external_sso"), Some(&serde_json::Value::Bool(true)));
+        assert_eq!(ro["tailscale_login"], "viewer@example.com");
+        assert_eq!(ro["scopes"], serde_json::json!(["read_only"]));
+        assert_eq!(ro["revoked_at_ms"].is_number(), ro_revoked);
+        if ro_revoked {
+            assert_eq!(ro["refresh_token_hash"], "");
+            assert!(session_hashes_for(&disk, ro_sso_id).is_empty());
+        } else {
+            assert_eq!(ro["refresh_token_hash"], ro_refresh_hash);
+            assert_eq!(session_hashes_for(&disk, ro_sso_id), expected_ro_sessions);
+        }
+
+        if owner_revoked {
+            assert!(session_hashes_for(&disk, owner_sso_id).is_empty());
+        } else {
+            assert_eq!(session_hashes_for(&disk, owner_sso_id), expected_owner_sessions);
+        }
+
+        let sib = find_device_json(&disk, &sibling.device_id);
+        assert!(!sib.as_object().unwrap().contains_key("is_external_sso"));
+    };
+
+    // 1. start_pairing_at
+    let new_offer = store
+        .start_pairing_at(pair_input(DeviceScope::ReadOnly, 300), t0 + 20)
+        .unwrap();
+    assert_sso_state(false, false);
+
+    // 2. exchange_pairing_at
+    let extra_paired = store
+        .exchange_pairing_at(
+            PairExchangeInput {
+                code: new_offer.qr_code,
+                device_label: Some("Tablet".into()),
+                ..Default::default()
+            },
+            ip(2),
+            iid,
+            t0 + 30,
+        )
+        .unwrap();
+    assert_sso_state(false, false);
+
+    // 3. refresh_token_at on the sibling non-SSO device
+    let _rotated = store
+        .refresh_token_at(&sibling.refresh_token, ip(1), iid, t0 + 40)
+        .unwrap();
+    assert_sso_state(false, false);
+
+    // 4. revoke_device_at on the sibling non-SSO device
+    assert!(!store
+        .revoke_device_at(&sibling.device_id, t0 + 50)
+        .unwrap()
+        .already_revoked);
+    assert_sso_state(false, false);
+
+    // Reload via a fresh handle and confirm active SSO sessions still authenticate.
+    let reopened = DeviceAuthStore::open(&auth_dir).unwrap();
+    assert!(reopened.authenticate_web_device_token(&owner_web_tok).is_some());
+    assert!(reopened.authenticate_session_token(&owner_sess_tok).is_some());
+    assert!(reopened.authenticate_session_token(&ro_sess_tok).is_some());
+
+    // 5. revoke_device_at on one SSO record (ReadOnly); Owner SSO sessions stay active.
+    assert!(!reopened
+        .revoke_device_at(ro_sso_id, t0 + 60)
+        .unwrap()
+        .already_revoked);
+    assert_sso_state(false, true);
+    assert!(reopened.authenticate_web_device_token(&owner_web_tok).is_some());
+    assert!(reopened.authenticate_session_token(&owner_sess_tok).is_some());
+    assert!(reopened.authenticate_session_token(&ro_sess_tok).is_none());
+
+    // 6. revoke_all_devices (revokes owner_sso_id and extra_paired).
+    let revoked_count = reopened.revoke_all_devices().unwrap();
+    assert_eq!(revoked_count, 2);
+    assert_sso_state(true, true);
+    assert!(find_device_json(&read_db_json(&db_path), &extra_paired.device_id)["revoked_at_ms"]
+        .is_number());
+
+    // Reload again and rewrite once more so revoked SSO tombstones round-trip through open().
+    let reopened_after = DeviceAuthStore::open(&auth_dir).unwrap();
+    let summaries = reopened_after.list_devices(None).unwrap();
+    let owner_summary = summaries.iter().find(|d| d.device_id == owner_sso_id).unwrap();
+    assert_eq!(owner_summary.tailscale_login.as_deref(), Some("alice@example.com"));
+    assert!(owner_summary.revoked_at_ms.is_some());
+    let ro_summary = summaries.iter().find(|d| d.device_id == ro_sso_id).unwrap();
+    assert_eq!(ro_summary.tailscale_login.as_deref(), Some("viewer@example.com"));
+    assert!(ro_summary.revoked_at_ms.is_some());
+    reopened_after
+        .start_pairing_at(pair_input(DeviceScope::Owner, 300), epoch_now_ms())
+        .unwrap();
+    assert_sso_state(true, true);
+}
+
+#[test]
+fn nested_extra_fields_round_trip_and_device_summary_excludes_them() {
+    let (tmp, store) = mk_store();
+    let auth_dir = tmp.path().join("auth");
+    let db_path = auth_dir.join(DEVICES_DB_FILENAME);
+    let iid = "inst_0123456789abcdef0123456789abcdef";
+    let t0 = 1_700_000_000_000i64;
+
+    let offer = store
+        .start_pairing_at(pair_input(DeviceScope::Owner, 300), t0)
+        .unwrap();
+    let p0 = store
+        .exchange_pairing_at(
+            PairExchangeInput {
+                code: offer.qr_code,
+                device_label: Some("Laptop".into()),
+                platform: Some("linux".into()),
+                app_version: Some("1.2.3".into()),
+            },
+            ip(1),
+            iid,
+            t0 + 10,
+        )
+        .unwrap();
+    // Rotate once to populate retired_refresh_tokens and create a session + active pairing.
+    let _p1 = store
+        .refresh_token_at(&p0.refresh_token, ip(1), iid, t0 + 20)
+        .unwrap();
+    let _sess = store.create_session_at(&p0.device_id, t0 + 30).unwrap();
+    let active_offer = store
+        .start_pairing_at(pair_input(DeviceScope::ReadOnly, 300), t0 + 40)
+        .unwrap();
+
+    let db_extras = sample_extra_fields("db");
+    let dev_extras = sample_extra_fields("device");
+    let pairing_extras = sample_extra_fields("pairing");
+    let retired_extras = sample_extra_fields("retired");
+    let access_extras = sample_extra_fields("access");
+    let session_extras = sample_extra_fields("session");
+
+    let mut raw = read_db_json(&db_path);
+    insert_extra_fields(&mut raw, &db_extras);
+    let dev = &mut raw["devices"].as_array_mut().unwrap()[0];
+    dev["is_external_sso"] = serde_json::Value::Bool(true);
+    insert_extra_fields(dev, &dev_extras);
+    let retired_hash = dev["retired_refresh_tokens"][0]["hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    insert_extra_fields(
+        &mut dev["retired_refresh_tokens"].as_array_mut().unwrap()[0],
+        &retired_extras,
+    );
+    let pairing = raw["pairings"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|p| p["pairing_id"] == active_offer.pairing_id)
+        .unwrap();
+    insert_extra_fields(pairing, &pairing_extras);
+    let access_hash = raw["access_tokens"][0]["token_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    insert_extra_fields(
+        &mut raw["access_tokens"].as_array_mut().unwrap()[0],
+        &access_extras,
+    );
+    let session_hash = raw["sessions"][0]["token_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    insert_extra_fields(
+        &mut raw["sessions"].as_array_mut().unwrap()[0],
+        &session_extras,
+    );
+    write_db_json(&auth_dir, &db_path, &raw);
+
+    // Rewrite via the already-open handle, then reload and rewrite via a fresh handle.
+    let probe_offer = store
+        .start_pairing_at(pair_input(DeviceScope::Owner, 300), t0 + 50)
+        .unwrap();
+    let reopened = DeviceAuthStore::open(&auth_dir).unwrap();
+    let _probe_dev = reopened
+        .exchange_pairing_at(
+            PairExchangeInput {
+                code: probe_offer.qr_code,
+                ..Default::default()
+            },
+            ip(2),
+            iid,
+            t0 + 60,
+        )
+        .unwrap();
+
+    let after = read_db_json(&db_path);
+    assert_extra_fields(&after, &db_extras);
+
+    let after_dev = find_device_json(&after, &p0.device_id);
+    assert_eq!(
+        after_dev.get("is_external_sso"),
+        Some(&serde_json::Value::Bool(true))
+    );
+    assert_extra_fields(after_dev, &dev_extras);
+
+    let after_retired = after_dev["retired_refresh_tokens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["hash"] == retired_hash)
+        .unwrap();
+    assert_extra_fields(after_retired, &retired_extras);
+
+    let after_pairing = after["pairings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["pairing_id"] == active_offer.pairing_id)
+        .unwrap();
+    assert_extra_fields(after_pairing, &pairing_extras);
+
+    let after_access = after["access_tokens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["token_hash"] == access_hash)
+        .unwrap();
+    assert_extra_fields(after_access, &access_extras);
+
+    let after_session = after["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["token_hash"] == session_hash)
+        .unwrap();
+    assert_extra_fields(after_session, &session_extras);
+
+    // DeviceSummary JSON excludes both `extra` (and flattened keys) and `is_external_sso`.
+    let summaries = reopened.list_devices(Some(&p0.device_id)).unwrap();
+    let summary = summaries
+        .iter()
+        .find(|d| d.device_id == p0.device_id)
+        .unwrap();
+    let summary_json = serde_json::to_value(summary).unwrap();
+    let summary_obj = summary_json.as_object().unwrap();
+    assert!(!summary_obj.contains_key("extra"));
+    assert!(!summary_obj.contains_key("is_external_sso"));
+    for key in dev_extras.keys() {
+        assert!(
+            !summary_obj.contains_key(key),
+            "DeviceSummary leaked extra key {key}"
+        );
+    }
+    assert_eq!(
+        sorted_keys(&summary_json),
+        vec![
+            "app_version",
+            "created_at_ms",
+            "current",
+            "device_id",
+            "label",
+            "last_seen_ms",
+            "platform",
+            "principal",
+            "refresh_expires_at_ms",
+            "revoke_reason",
+            "revoked_at_ms",
+            "scopes",
+        ]
+    );
+}
+
+#[test]
+fn legacy_and_non_sso_records_omit_is_external_sso_and_extra_keys() {
+    let (tmp, store) = mk_store();
+    let auth_dir = tmp.path().join("auth");
+    let db_path = auth_dir.join(DEVICES_DB_FILENAME);
+    let iid = "inst_0123456789abcdef0123456789abcdef";
+    let t0 = epoch_now_ms();
+    let refresh_exp = t0 + (REFRESH_TOKEN_TTL_SECS as i64) * 1000;
+
+    let legacy_id = "dev_33333333333333333333333333333333";
+    let explicit_false_id = "dev_44444444444444444444444444444444";
+    let mut raw = read_db_json(&db_path);
+    raw["devices"].as_array_mut().unwrap().extend([
+        serde_json::json!({
+            "device_id": legacy_id,
+            "label": "Legacy Device",
+            "platform": "web",
+            "app_version": null,
+            "principal": "human:owner",
+            "scopes": ["owner"],
+            "created_at_ms": t0,
+            "last_seen_ms": t0,
+            "refresh_token_hash": "",
+            "refresh_expires_at_ms": refresh_exp,
+            "retired_refresh_tokens": [],
+            "revocation_gen": 1,
+            "revoked_at_ms": null,
+            "revoke_reason": null,
+        }),
+        serde_json::json!({
+            "device_id": explicit_false_id,
+            "label": "Explicit False",
+            "platform": "ios",
+            "app_version": "1.0.0",
+            "tailscale_login": "bob@example.com",
+            "principal": "human:owner",
+            "scopes": ["read_only"],
+            "is_external_sso": false,
+            "created_at_ms": t0,
+            "last_seen_ms": t0,
+            "refresh_token_hash": hash_domain(DOMAIN_REFRESH, b"explicit-false-seed"),
+            "refresh_expires_at_ms": refresh_exp,
+            "retired_refresh_tokens": [],
+            "revocation_gen": 1,
+            "revoked_at_ms": null,
+            "revoke_reason": null,
+        }),
+    ]);
+    write_db_json(&auth_dir, &db_path, &raw);
+
+    let reopened = DeviceAuthStore::open(&auth_dir).unwrap();
+    let offer_plain = reopened
+        .start_pairing_at(pair_input(DeviceScope::Owner, 300), t0 + 10)
+        .unwrap();
+    let plain = reopened
+        .exchange_pairing_at(
+            PairExchangeInput {
+                code: offer_plain.qr_code,
+                device_label: Some("Plain".into()),
+                ..Default::default()
+            },
+            ip(1),
+            iid,
+            t0 + 20,
+        )
+        .unwrap();
+    let _plain_rot = reopened
+        .refresh_token_at(&plain.refresh_token, ip(1), iid, t0 + 30)
+        .unwrap();
+    let _plain_sess = reopened.create_session_at(&plain.device_id, t0 + 40).unwrap();
+
+    let offer_ts = reopened
+        .start_pairing_at(pair_input(DeviceScope::Owner, 300), t0 + 50)
+        .unwrap();
+    let with_login = reopened
+        .exchange_pairing_with_login(
+            PairExchangeInput {
+                code: offer_ts.qr_code,
+                device_label: Some("Tailscale Paired".into()),
+                ..Default::default()
+            },
+            ip(2),
+            iid,
+            Some("carol@example.com".into()),
+            t0 + 60,
+        )
+        .unwrap();
+
+    let offer_web = reopened
+        .start_pairing_at(pair_input(DeviceScope::Owner, 300), t0)
+        .unwrap();
+    let web_with_login = reopened
+        .exchange_web_pairing(
+            PairExchangeInput {
+                code: offer_web.qr_code,
+                device_label: Some("Tailscale Web".into()),
+                platform: Some("web".into()),
+                ..Default::default()
+            },
+            ip(3),
+            Some("dave@example.com".into()),
+        )
+        .unwrap();
+
+    let expected_device_keys = vec![
+        "app_version",
+        "created_at_ms",
+        "device_id",
+        "label",
+        "last_seen_ms",
+        "platform",
+        "principal",
+        "refresh_expires_at_ms",
+        "refresh_token_hash",
+        "retired_refresh_tokens",
+        "revocation_gen",
+        "revoke_reason",
+        "revoked_at_ms",
+        "scopes",
+    ];
+    let mut expected_device_keys_with_login = expected_device_keys.clone();
+    expected_device_keys_with_login.push("tailscale_login");
+
+    let after = read_db_json(&db_path);
+    for id in [legacy_id, plain.device_id.as_str()] {
+        let dev = find_device_json(&after, id);
+        assert_eq!(sorted_keys(dev), expected_device_keys, "device {id}");
+    }
+    for (id, login) in [
+        (explicit_false_id, "bob@example.com"),
+        (with_login.device_id.as_str(), "carol@example.com"),
+        (web_with_login.device_id.as_str(), "dave@example.com"),
+    ] {
+        let dev = find_device_json(&after, id);
+        assert_eq!(dev["tailscale_login"], login);
+        assert_eq!(
+            sorted_keys(dev),
+            expected_device_keys_with_login,
+            "device {id}"
+        );
+    }
+
+    // Newly constructed pairings, retired refresh entries, access tokens, and sessions also
+    // emit no `extra` key.
+    let expected_pairing_keys = vec![
+        "burned_at_ms",
+        "consumed_at_ms",
+        "created_at_ms",
+        "expires_at_ms",
+        "failed_attempts",
+        "label",
+        "pairing_id",
+        "principal",
+        "qr_secret_hash",
+        "scopes",
+        "short_code_hash",
+    ];
+    for pairing in after["pairings"].as_array().unwrap() {
+        assert_eq!(sorted_keys(pairing), expected_pairing_keys);
+    }
+    let plain_dev = find_device_json(&after, &plain.device_id);
+    let retired = plain_dev["retired_refresh_tokens"].as_array().unwrap();
+    assert_eq!(retired.len(), 1);
+    assert_eq!(
+        sorted_keys(&retired[0]),
+        vec!["expires_at_ms", "hash", "rotated_at_ms"]
+    );
+    let expected_token_keys = vec!["created_at_ms", "device_id", "expires_at_ms", "token_hash"];
+    for tok in after["access_tokens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(after["sessions"].as_array().unwrap())
+    {
+        assert_eq!(sorted_keys(tok), expected_token_keys);
+    }
+    assert_eq!(after["access_tokens"].as_array().unwrap().len(), 2);
+    assert_eq!(after["sessions"].as_array().unwrap().len(), 2);
+    drop(store);
+}
+
+#[test]
+fn corrupt_is_external_sso_unknown_scope_and_oversized_db_fail_closed_without_overwrite() {
+    let (tmp, store) = mk_store();
+    let auth_dir = tmp.path().join("auth");
+    let db_path = auth_dir.join(DEVICES_DB_FILENAME);
+    let iid = "inst_0123456789abcdef0123456789abcdef";
+    let t0 = 1_700_000_000_000i64;
+
+    let offer = store
+        .start_pairing_at(pair_input(DeviceScope::Owner, 300), t0)
+        .unwrap();
+    let paired = store
+        .exchange_pairing_at(
+            PairExchangeInput {
+                code: offer.qr_code,
+                ..Default::default()
+            },
+            ip(1),
+            iid,
+            t0 + 10,
+        )
+        .unwrap();
+    let base = read_db_json(&db_path);
+
+    let mut corrupt_cases: Vec<(&str, serde_json::Value)> = Vec::new();
+    for (label, bad_val) in [
+        ("string", serde_json::json!("yes")),
+        ("integer", serde_json::json!(1)),
+        ("null", serde_json::Value::Null),
+    ] {
+        let mut doc = base.clone();
+        doc["devices"][0]["is_external_sso"] = bad_val;
+        corrupt_cases.push((label, doc));
+    }
+    let mut full_scope_doc = base.clone();
+    full_scope_doc["devices"][0]["scopes"] = serde_json::json!(["full"]);
+    corrupt_cases.push(("scope_full", full_scope_doc));
+
+    for (label, doc) in corrupt_cases {
+        let expected_bytes = serde_json::to_vec_pretty(&doc).unwrap();
+        write_db_bytes_atomic(&auth_dir, &db_path, &expected_bytes);
+
+        let open_err = match DeviceAuthStore::open(&auth_dir) {
+            Err(err) => err,
+            Ok(_) => panic!("open must fail closed for {label}"),
+        };
+        assert!(
+            open_err.contains("corrupt devices.db"),
+            "unexpected open error for {label}: {open_err}"
+        );
+        assert_eq!(std::fs::read(&db_path).unwrap(), expected_bytes);
+
+        let list_err = match store.list_devices(None) {
+            Err(err) => err,
+            Ok(_) => panic!("list_devices must fail closed for {label}"),
+        };
+        assert!(
+            matches!(&list_err, DeviceAuthError::Storage(m) if m.contains("corrupt devices.db")),
+            "unexpected list_devices error for {label}: {list_err:?}"
+        );
+        assert_eq!(std::fs::read(&db_path).unwrap(), expected_bytes);
+
+        let start_err = match store.start_pairing_at(pair_input(DeviceScope::Owner, 300), t0 + 20) {
+            Err(err) => err,
+            Ok(_) => panic!("start_pairing_at must fail closed for {label}"),
+        };
+        assert!(
+            matches!(&start_err, DeviceAuthError::Storage(m) if m.contains("corrupt devices.db")),
+            "unexpected start_pairing_at error for {label}: {start_err:?}"
+        );
+        assert_eq!(std::fs::read(&db_path).unwrap(), expected_bytes);
+
+        let revoke_err = match store.revoke_device_at(&paired.device_id, t0 + 30) {
+            Err(err) => err,
+            Ok(_) => panic!("revoke_device_at must fail closed for {label}"),
+        };
+        assert!(
+            matches!(&revoke_err, DeviceAuthError::Storage(m) if m.contains("corrupt devices.db")),
+            "unexpected revoke_device_at error for {label}: {revoke_err:?}"
+        );
+        assert_eq!(std::fs::read(&db_path).unwrap(), expected_bytes);
+    }
+
+    // MAX_DB_BYTES stays enforced on open, live reload, and write when nested extra fields grow
+    // the file up to or past the cap.
+    let mut near_cap_doc = base.clone();
+    near_cap_doc["devices"][0]["future_blob"] = serde_json::Value::String(String::new());
+    let overhead = serde_json::to_vec(&near_cap_doc).unwrap().len();
+    let pad_len = (MAX_DB_BYTES as usize) - overhead - 16;
+    near_cap_doc["devices"][0]["future_blob"] = serde_json::Value::String("a".repeat(pad_len));
+    let near_cap_bytes = serde_json::to_vec(&near_cap_doc).unwrap();
+    assert!((near_cap_bytes.len() as u64) <= MAX_DB_BYTES);
+    write_db_bytes_atomic(&auth_dir, &db_path, &near_cap_bytes);
+    let write_cap_err = store
+        .start_pairing_at(pair_input(DeviceScope::Owner, 300), t0 + 40)
+        .expect_err("start_pairing_at must reject payload exceeding MAX_DB_BYTES");
+    assert!(
+        matches!(&write_cap_err, DeviceAuthError::Storage(m) if m.contains("exceeds maximum size")),
+        "unexpected write-cap error: {write_cap_err:?}"
+    );
+    assert_eq!(std::fs::read(&db_path).unwrap(), near_cap_bytes);
+
+    let mut oversized_doc = base;
+    oversized_doc["devices"][0]["future_blob"] =
+        serde_json::Value::String("b".repeat(pad_len + 64));
+    let oversized_bytes = serde_json::to_vec(&oversized_doc).unwrap();
+    assert!((oversized_bytes.len() as u64) > MAX_DB_BYTES);
+    write_db_bytes_atomic(&auth_dir, &db_path, &oversized_bytes);
+    let open_cap_err =
+        DeviceAuthStore::open(&auth_dir).expect_err("open must reject oversized devices.db");
+    assert!(
+        open_cap_err.contains("exceeds maximum size"),
+        "unexpected oversized open error: {open_cap_err}"
+    );
+    let revoke_cap_err = store
+        .revoke_device_at(&paired.device_id, t0 + 50)
+        .expect_err("revoke_device_at must reject oversized devices.db");
+    assert!(
+        matches!(&revoke_cap_err, DeviceAuthError::Storage(m) if m.contains("exceeds maximum size")),
+        "unexpected oversized revoke error: {revoke_cap_err:?}"
+    );
+    assert_eq!(std::fs::read(&db_path).unwrap(), oversized_bytes);
+}

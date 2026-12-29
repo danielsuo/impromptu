@@ -379,6 +379,9 @@ struct PairingRecord {
     failed_attempts: u32,
     consumed_at_ms: Option<i64>,
     burned_at_ms: Option<i64>,
+    /// Preserves sibling `store_http` and future fields losslessly across offline writes.
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl PairingRecord {
@@ -401,6 +404,9 @@ struct RetiredRefresh {
     hash: String,
     rotated_at_ms: i64,
     expires_at_ms: i64,
+    /// Preserves sibling `store_http` and future fields losslessly across offline writes.
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -413,6 +419,8 @@ pub(crate) struct DeviceRecord {
     tailscale_login: Option<String>,
     principal: String,
     scopes: Vec<DeviceScope>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    is_external_sso: bool,
     created_at_ms: i64,
     last_seen_ms: i64,
     refresh_token_hash: String,
@@ -423,6 +431,9 @@ pub(crate) struct DeviceRecord {
     revocation_gen: u64,
     pub(crate) revoked_at_ms: Option<i64>,
     revoke_reason: Option<String>,
+    /// Preserves sibling `store_http` and future fields losslessly across offline writes.
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl DeviceRecord {
@@ -437,6 +448,9 @@ struct TokenRecord {
     device_id: String,
     created_at_ms: i64,
     expires_at_ms: i64,
+    /// Preserves sibling `store_http` and future fields losslessly across offline writes.
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_json::Value>,
 }
 
 /// In-memory-only idempotent grace entry for the immediately preceding refresh token.
@@ -1314,6 +1328,7 @@ impl DeviceAuthStore {
             failed_attempts: 0,
             consumed_at_ms: None,
             burned_at_ms: None,
+            extra: BTreeMap::new(),
         });
         self.persist_locked(&mut inner, now_ms)?;
 
@@ -1525,6 +1540,7 @@ impl DeviceAuthStore {
             tailscale_login,
             principal: principal.clone(),
             scopes: scopes.clone(),
+            is_external_sso: false,
             created_at_ms: now_ms,
             last_seen_ms: now_ms,
             refresh_token_hash: refresh_hash,
@@ -1533,6 +1549,7 @@ impl DeviceAuthStore {
             revocation_gen: 1,
             revoked_at_ms: None,
             revoke_reason: None,
+            extra: BTreeMap::new(),
         });
         let domain = if web_cookie { DOMAIN_WEB_DEVICE } else { DOMAIN_ACCESS };
         let tok_rec = TokenRecord {
@@ -1540,6 +1557,7 @@ impl DeviceAuthStore {
             device_id: device_id.clone(),
             created_at_ms: now_ms,
             expires_at_ms,
+            extra: BTreeMap::new(),
         };
         if web_cookie {
             inner.db.sessions.push(tok_rec);
@@ -1650,6 +1668,7 @@ impl DeviceAuthStore {
                     hash: old_hash.clone(),
                     rotated_at_ms: now_ms,
                     expires_at_ms: old_exp,
+                    extra: BTreeMap::new(),
                 });
                 dev.refresh_token_hash = new_refresh_hash.clone();
                 dev.refresh_expires_at_ms = refresh_expires_at_ms;
@@ -1661,6 +1680,7 @@ impl DeviceAuthStore {
                 device_id: device_id.clone(),
                 created_at_ms: now_ms,
                 expires_at_ms: access_expires_at_ms,
+                extra: BTreeMap::new(),
             });
             self.persist_locked(&mut inner, now_ms)?;
 
@@ -1811,6 +1831,7 @@ impl DeviceAuthStore {
             device_id: device_id.to_string(),
             created_at_ms: now_ms,
             expires_at_ms,
+            extra: BTreeMap::new(),
         });
         self.persist_locked(&mut inner, now_ms)?;
         Ok(SessionOutput {
