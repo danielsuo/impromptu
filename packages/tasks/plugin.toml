@@ -37,11 +37,14 @@ owns_edges = [
 ]
 reads_edges = [
     "about",
+    "awaits",
     "blocks",
     "child_of",
     "claims",
+    "inbox_for",
     "relates_to",
     "replies_to",
+    "resolves",
     "superseded_by",
     "working_on",
 ]

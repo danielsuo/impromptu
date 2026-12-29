@@ -6,7 +6,7 @@ cmd = ["impromptu-flywheel"]
 handshake = true
 handshake_timeout_ms = 15000
 consumes = ["store.commit.before", "store.commit.after"]
-reads_edges = ["depends_on", "blocks", "child_of", "replies_to", "requests_changes", "superseded_by", "working_on"]
+reads_edges = ["depends_on", "blocks", "child_of", "inbox_for", "replies_to", "requests_changes", "resolves", "superseded_by", "working_on"]
 emits = [
     "trace.flywheel_landing_blocked",
     "trace.flywheel_cleanup",

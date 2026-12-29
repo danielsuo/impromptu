@@ -1018,6 +1018,9 @@ pub fn deferred_until_ms_of(node: &Node) -> Option<i64> {
 /// Returns `true` when `node` is actively snoozed past `now_ms` without a strictly newer
 /// escalation arriving after `deferred_at_ms`.
 pub fn is_snoozed(node: &Node, latest_escalation_ms: Option<i64>, now_ms: i64) -> bool {
+    if pos_i64(&node.body, "snoozed_until_ms").is_some_and(|until| until > now_ms) {
+        return true;
+    }
     let Some(until_ms) = deferred_until_ms_of(node) else {
         return false;
     };

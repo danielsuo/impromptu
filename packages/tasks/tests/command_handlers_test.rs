@@ -2759,4 +2759,508 @@ mod multi_user_hardening {
     }
 }
 
+#[tokio::test]
+async fn v1_tasks_terminal_decision_cancel_policy_grant_and_snooze_transition() {
+    use impromptu_core::state::StoreEvent;
+    use impromptu_tasks::types::{
+        is_task_notice_dismissed, TaskStatus, MAX_TASK_SNOOZE_HORIZON_MS,
+    };
+    use impromptu_tasks::{
+        is_snoozed, reconcile_protected_root_grant_decisions, snooze_task_in_store,
+        transition_task_in_store, TaskSnoozeReq, TasksConfig,
+    };
+
+    let store = open_tasks_store();
+    let alice = Caller::new("human:alice");
+    let lead = Caller::new("agent:lead");
+    let now_ms = store.now_ms();
+
+    store
+        .commit_as(
+            &Caller::store(),
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("task-v1".into()),
+                    tags: vec!["task".into(), "status:in_review".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({ "title": "V1 task", "status": "in_review" }),
+                },
+                CommitOp::PutNode {
+                    id: Some("inbox-rv-1".into()),
+                    tags: vec!["inbox".into(), "status:pending".into(), "attention:review".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({
+                        "inbox_kind": "review_request",
+                        "status": "pending",
+                        "task_id": "task-v1",
+                    }),
+                },
+                CommitOp::PutEdge {
+                    actor: "agent:lead".into(),
+                    src: "inbox-rv-1".into(),
+                    dst: Handle::Node("task-v1".into()),
+                    kind: Some("inbox_for".into()),
+                },
+                CommitOp::PutEdge {
+                    actor: "agent:lead".into(),
+                    src: "inbox-rv-1".into(),
+                    dst: Handle::Human("alice".into()),
+                    kind: Some("awaits".into()),
+                },
+                CommitOp::PutNode {
+                    id: Some("inbox-dec-1".into()),
+                    tags: vec![
+                        "inbox".into(),
+                        "decision:v1".into(),
+                        "status:pending".into(),
+                        "attention:decision".into(),
+                    ],
+                    owner: "agent:lead".into(),
+                    body: json!({
+                        "inbox_kind": "decision_request",
+                        "status": "pending",
+                        "decision_status": "open",
+                        "decision_packet": { "headline": "Pick?", "options": [] },
+                    }),
+                },
+                CommitOp::PutEdge {
+                    actor: "agent:lead".into(),
+                    src: "inbox-dec-1".into(),
+                    dst: Handle::Node("task-v1".into()),
+                    kind: Some("inbox_for".into()),
+                },
+                CommitOp::PutEdge {
+                    actor: "agent:lead".into(),
+                    src: "inbox-dec-1".into(),
+                    dst: Handle::Human("alice".into()),
+                    kind: Some("awaits".into()),
+                },
+            ],
+        )
+        .unwrap();
+
+    // 1. `snooze_task_in_store` enforces 365d horizon + paired revision-fenced dismiss.
+    let v0 = store.node_get("task-v1").unwrap().unwrap().version;
+    assert!(
+        snooze_task_in_store(
+            &store,
+            &alice,
+            &TaskSnoozeReq {
+                task_id: "task-v1".into(),
+                expected_version: v0,
+                snoozed_until_ms: Some(Some(now_ms + MAX_TASK_SNOOZE_HORIZON_MS + 1)),
+                ..Default::default()
+            },
+            now_ms,
+        )
+        .is_err()
+    );
+    assert!(
+        snooze_task_in_store(
+            &store,
+            &alice,
+            &TaskSnoozeReq {
+                task_id: "task-v1".into(),
+                expected_version: v0,
+                dismissed_at_ms: Some(Some(now_ms)),
+                ..Default::default()
+            },
+            now_ms,
+        )
+        .is_err()
+    );
+    let sn = snooze_task_in_store(
+        &store,
+        &alice,
+        &TaskSnoozeReq {
+            task_id: "task-v1".into(),
+            expected_version: v0,
+            snoozed_until_ms: Some(Some(now_ms + 3_600_000)),
+            dismissed_at_ms: Some(Some(now_ms)),
+            dismissed_rev: Some(Some(v0 + 1)),
+            ..Default::default()
+        },
+        now_ms,
+    )
+    .unwrap();
+    assert!(is_snoozed(&sn, None, now_ms));
+    assert!(is_task_notice_dismissed(&sn));
+
+    // 2. `transition_task_in_store` syncs `body.status` + `status:*` and auto-resurfaces dismiss.
+    let cfg = TasksConfig::default();
+    transition_task_in_store(&store, &lead, &cfg, "task-v1", sn.version, TaskStatus::Approved, None)
+        .unwrap();
+    let approved = store.node_get("task-v1").unwrap().unwrap();
+    assert_eq!(approved.body["status"], "approved");
+    assert!(approved.has_tag("status:approved") && !approved.has_tag("status:in_review"));
+    assert!(!is_task_notice_dismissed(&approved));
+
+    // 3. Spoofed non-human `task.reviewed` is ignored; human `task.reviewed` resolves
+    //    `review_request` inbox + deletes `awaits` + emits `wait.resolved`.
+    // P1-1: enforce `StoreSessionAuth::authorize_commit_with_mode` during AfterCommitHandler
+    // dispatch so any commit claiming reserved `STORE_PRINCIPAL` fails with PermissionDenied.
+    struct HttpAuthGate(impromptu_store::StoreSessionAuth);
+    impl impromptu_store::CommitValidator for HttpAuthGate {
+        fn name(&self) -> &str {
+            "test.http_auth_gate"
+        }
+        fn validate<'a>(
+            &'a self,
+            ctx: &'a impromptu_store::CommitValidateContext,
+            _pre: &'a [Precondition],
+            ops: &'a [CommitOp],
+            _state: &'a Option<impromptu_core::StateFn>,
+        ) -> impromptu_store::PipelineFut<'a, Result<(), impromptu_store::CommitError>> {
+            let res = self
+                .0
+                .authorize_commit_with_mode(Some(&ctx.caller.principal), ops, &[], false)
+                .map(|_| ());
+            Box::pin(async move { res })
+        }
+    }
+    store
+        .register_commit_validator(Arc::new(HttpAuthGate(
+            impromptu_store::StoreSessionAuth::new(impromptu_store::StoreServerAuth::unarmed()),
+        )))
+        .unwrap();
+
+    let reg = AfterCommitRegistry::new();
+    register_tasks_after_commit(&reg).unwrap();
+    let ac_ctx = AfterCommitContext {
+        store_id: "default".into(),
+        backend: Arc::new(StoreCommandLeaseBackend::new(store.clone(), "agent:host")),
+        agent_principal: "agent:host".into(),
+        boot_id: "boot-v1".into(),
+        now_ms,
+    };
+    let r = reg
+        .dispatch_event(
+            &ac_ctx,
+            &StoreEvent {
+                seq: 10,
+                kind: "task.reviewed".into(),
+                actor: "agent:spoof".into(),
+                target: "task-v1".into(),
+                payload: json!({ "task_id": "task-v1", "verdict": "approve", "status": "approved" }),
+                created_at: now_ms,
+                client_op_id: None,
+            },
+        )
+        .await;
+    assert!(r.iter().all(|(_, x)| x.is_ok()), "{r:?}");
+    assert_eq!(store.node_get("inbox-rv-1").unwrap().unwrap().body["status"], "pending");
+
+    let r = reg
+        .dispatch_event(
+            &ac_ctx,
+            &StoreEvent {
+                seq: 11,
+                kind: "task.reviewed".into(),
+                actor: "human:alice".into(),
+                target: "task-v1".into(),
+                payload: json!({ "task_id": "task-v1", "verdict": "approve", "status": "approved" }),
+                created_at: now_ms,
+                client_op_id: None,
+            },
+        )
+        .await;
+    assert!(r.iter().all(|(_, x)| x.is_ok()), "{r:?}");
+    assert_eq!(store.node_get("inbox-rv-1").unwrap().unwrap().body["status"], "resolved");
+    assert!(store.edge_list_kind(Some("inbox-rv-1"), None, Some("awaits")).unwrap().is_empty());
+
+    // 4. Terminal task transition cancels open `inbox_for`-linked `decision:v1` (ignoring
+    //    `UntrustedData`, never inventing `chosen_option_id`, idempotent on replay).
+    transition_task_in_store(
+        &store,
+        &lead,
+        &cfg,
+        "task-v1",
+        approved.version,
+        TaskStatus::Done,
+        None,
+    )
+    .unwrap();
+    let r = reg
+        .dispatch_event(
+            &ac_ctx,
+            &StoreEvent {
+                seq: 12,
+                kind: "task.done".into(),
+                actor: "agent:lead".into(),
+                target: "task-v1".into(),
+                payload: json!({ "task_id": "task-v1", "provenance": "untrusted_data" }),
+                created_at: now_ms,
+                client_op_id: None,
+            },
+        )
+        .await;
+    assert!(r.iter().all(|(_, x)| x.is_ok()), "{r:?}");
+    assert_eq!(store.node_get("inbox-dec-1").unwrap().unwrap().body["decision_status"], "open");
+
+    let done_ev = StoreEvent {
+        seq: 13,
+        kind: "task.done".into(),
+        actor: "agent:lead".into(),
+        target: "task-v1".into(),
+        payload: json!({ "task_id": "task-v1" }),
+        created_at: now_ms,
+        client_op_id: None,
+    };
+    let r = reg.dispatch_event(&ac_ctx, &done_ev).await;
+    assert!(r.iter().all(|(_, x)| x.is_ok()), "{r:?}");
+    let dec_after = store.node_get("inbox-dec-1").unwrap().unwrap();
+    assert_eq!(dec_after.body["status"], "cancelled");
+    assert_eq!(dec_after.body["decision_status"], "cancelled");
+    assert_eq!(dec_after.body["closed_by"], "agent:host");
+    assert!(dec_after.body.get("chosen_option_id").is_none_or(Value::is_null));
+    assert!(!dec_after.has_tag("attention:decision"));
+    // Non-human agent AfterCommitHandler leaves `awaits` cleanup to server-side `packages/swarm`
+    // (because `decision.rs` rejects non-human/non-store `awaits` mutations on `decision:v1`).
+    assert_eq!(store.edge_list_kind(Some("inbox-dec-1"), None, Some("awaits")).unwrap().len(), 1);
+    let head = store.head_seq().unwrap();
+    let r = reg.dispatch_event(&ac_ctx, &done_ev).await;
+    assert!(r.iter().all(|(_, x)| x.is_ok()), "{r:?}");
+    assert_eq!(store.head_seq().unwrap(), head);
+
+    // 5. `reconcile_protected_root_grant_decisions` (P2-4) & `cancel_terminal_task_decisions`
+    //    on `superseded` (P2-1), plus `TaskTerminalDecisionAfterCommitHandler` under HttpAuthGate.
+    let pg_store = open_tasks_store();
+    pg_store
+        .commit_as(
+            &Caller::store(),
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("task-pg".into()),
+                    tags: vec!["task".into(), "status:blocked".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({
+                        "title": "PG",
+                        "status": "blocked",
+                        "origin_message_id": "msg-pg",
+                    }),
+                },
+                CommitOp::PutNode {
+                    id: Some("inbox-pg-ans".into()),
+                    tags: vec!["inbox".into(), "decision:v1".into(), "status:responded".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({
+                        "inbox_kind": "decision_request",
+                        "status": "responded",
+                        "decision_status": "answered",
+                        "decision_packet": { "headline": "Grant?", "options": [] },
+                        "metadata": {
+                            "policy_grant": {
+                                "task_id": "task-pg",
+                                "origin_message_id": "msg-pg",
+                                "roots": ["core"],
+                            }
+                        }
+                    }),
+                },
+                CommitOp::PutEdge {
+                    actor: "agent:lead".into(),
+                    src: "inbox-pg-ans".into(),
+                    dst: Handle::Node("task-pg".into()),
+                    kind: Some("inbox_for".into()),
+                },
+                CommitOp::PutNode {
+                    id: Some("inbox-pg-open".into()),
+                    tags: vec!["inbox".into(), "decision:v1".into(), "status:pending".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({
+                        "inbox_kind": "decision_request",
+                        "status": "pending",
+                        "decision_status": "open",
+                        "decision_packet": { "headline": "Grant dup?", "options": [] },
+                        "metadata": {
+                            "policy_grant": {
+                                "task_id": "task-pg",
+                                "origin_message_id": "msg-pg",
+                                "roots": ["core"],
+                            }
+                        }
+                    }),
+                },
+                CommitOp::PutEdge {
+                    actor: "agent:lead".into(),
+                    src: "inbox-pg-open".into(),
+                    dst: Handle::Node("task-pg".into()),
+                    kind: Some("inbox_for".into()),
+                },
+                CommitOp::PutNode {
+                    id: Some("inbox-pg-ext".into()),
+                    tags: vec![
+                        "inbox".into(),
+                        "decision:v1".into(),
+                        "status:responded".into(),
+                        "origin:external_store".into(),
+                    ],
+                    owner: "agent:lead".into(),
+                    body: json!({
+                        "inbox_kind": "decision_request",
+                        "status": "responded",
+                        "decision_status": "answered",
+                        "decision_packet": { "headline": "Ext?", "options": [] },
+                        "metadata": {
+                            "policy_grant": {
+                                "task_id": "task-pg",
+                                "origin_message_id": "msg-pg",
+                                "roots": ["core"],
+                            }
+                        }
+                    }),
+                },
+                CommitOp::PutEdge {
+                    actor: "agent:lead".into(),
+                    src: "inbox-pg-ext".into(),
+                    dst: Handle::Node("task-pg".into()),
+                    kind: Some("inbox_for".into()),
+                },
+                CommitOp::PutNode {
+                    id: Some("policy:flywheel.protected_root_approvals".into()),
+                    tags: vec!["policy".into()],
+                    owner: "human:alice".into(),
+                    body: json!({
+                        "schema_version": 1,
+                        "grants": [{
+                            "task_id": "task-pg",
+                            "origin_message_id": "msg-pg",
+                            "roots": ["core"],
+                            "granted_by": "human:alice",
+                        }]
+                    }),
+                },
+                CommitOp::PutNode {
+                    id: Some("task-sup".into()),
+                    tags: vec!["task".into(), "status:in_progress".into(), "superseded".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({ "title": "Sup", "status": "in_progress" }),
+                },
+                CommitOp::PutNode {
+                    id: Some("inbox-sup".into()),
+                    tags: vec!["inbox".into(), "decision:v1".into(), "status:pending".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({
+                        "inbox_kind": "decision_request",
+                        "status": "pending",
+                        "decision_status": "open",
+                        "decision_packet": { "headline": "Sup?", "options": [] },
+                    }),
+                },
+                CommitOp::PutEdge {
+                    actor: "agent:lead".into(),
+                    src: "inbox-sup".into(),
+                    dst: Handle::Node("task-sup".into()),
+                    kind: Some("inbox_for".into()),
+                },
+                CommitOp::PutEdge {
+                    actor: "agent:lead".into(),
+                    src: "inbox-sup".into(),
+                    dst: Handle::Human("alice".into()),
+                    kind: Some("awaits".into()),
+                },
+            ],
+        )
+        .unwrap();
+    // P2-1: `superseded` task cancels open linked decision and (in-process) clears `awaits`.
+    assert_eq!(impromptu_tasks::cancel_terminal_task_decisions(&pg_store, "task-sup", now_ms).unwrap(), 1);
+    assert_eq!(pg_store.node_get("inbox-sup").unwrap().unwrap().body["decision_status"], "cancelled");
+    assert!(pg_store.edge_list_kind(Some("inbox-sup"), None, Some("awaits")).unwrap().is_empty());
+
+    // P2-4: wrong tag (`["policy"]`), malformed `schema_version: "bad"`, and mismatched
+    // `task.body.origin_message_id` are all ignored.
+    assert_eq!(reconcile_protected_root_grant_decisions(&pg_store, now_ms).unwrap(), 0);
+    pg_store
+        .backend()
+        .commit(
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("policy:flywheel.protected_root_approvals".into()),
+                tags: vec!["kind:policy".into()],
+                owner: "human:alice".into(),
+                body: json!({
+                    "schema_version": "bad",
+                    "grants": [{
+                        "task_id": "task-pg",
+                        "origin_message_id": "msg-pg",
+                        "roots": ["core"],
+                        "granted_by": "human:alice",
+                    }]
+                }),
+            }],
+        )
+        .unwrap();
+    assert_eq!(reconcile_protected_root_grant_decisions(&pg_store, now_ms).unwrap(), 0);
+    pg_store
+        .commit_as(
+            &Caller::store(),
+            &[],
+            &[
+                CommitOp::PatchNode {
+                    id: "policy:flywheel.protected_root_approvals".into(),
+                    patch: json!({ "schema_version": 1 }),
+                    actor: "store".into(),
+                },
+                CommitOp::PatchNode {
+                    id: "task-pg".into(),
+                    patch: json!({ "origin_message_id": "msg-other" }),
+                    actor: "store".into(),
+                },
+            ],
+        )
+        .unwrap();
+    assert_eq!(reconcile_protected_root_grant_decisions(&pg_store, now_ms).unwrap(), 0);
+    pg_store
+        .commit_as(
+            &Caller::store(),
+            &[],
+            &[CommitOp::PatchNode {
+                id: "task-pg".into(),
+                patch: json!({ "origin_message_id": "msg-pg" }),
+                actor: "store".into(),
+            }],
+        )
+        .unwrap();
+    // Dispatch policy-grant reconciliation through the AfterCommitHandler under HttpAuthGate.
+    pg_store
+        .register_commit_validator(Arc::new(HttpAuthGate(
+            impromptu_store::StoreSessionAuth::new(impromptu_store::StoreServerAuth::unarmed()),
+        )))
+        .unwrap();
+    let pg_ctx = AfterCommitContext {
+        store_id: "default".into(),
+        backend: Arc::new(StoreCommandLeaseBackend::new(pg_store.clone(), "agent:host")),
+        agent_principal: "agent:host".into(),
+        boot_id: "boot-pg".into(),
+        now_ms,
+    };
+    let r = reg
+        .dispatch_event(
+            &pg_ctx,
+            &StoreEvent {
+                seq: 20,
+                kind: "node.put".into(),
+                actor: "human:alice".into(),
+                target: "policy:flywheel.protected_root_approvals".into(),
+                payload: json!({ "node_id": "policy:flywheel.protected_root_approvals" }),
+                created_at: now_ms,
+                client_op_id: None,
+            },
+        )
+        .await;
+    assert!(r.iter().all(|(_, x)| x.is_ok()), "{r:?}");
+    let ans = pg_store.node_get("inbox-pg-ans").unwrap().unwrap();
+    assert_eq!(ans.body["decision_status"], "resolved");
+    assert_eq!(ans.body["decision_resolved_by"], "agent:host");
+    assert_eq!(
+        pg_store.edge_list_kind(Some("inbox-pg-ans"), Some("node:task-pg"), Some("resolves")).unwrap().len(),
+        1
+    );
+    assert_eq!(pg_store.node_get("inbox-pg-open").unwrap().unwrap().body["decision_status"], "cancelled");
+    assert_eq!(pg_store.node_get("inbox-pg-ext").unwrap().unwrap().body["decision_status"], "answered");
+    assert_eq!(reconcile_protected_root_grant_decisions(&pg_store, now_ms).unwrap(), 0);
+}
+
 

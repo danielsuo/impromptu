@@ -70,7 +70,7 @@ pub use restart_verify::{
     parse_serving_rev_probe, receipt_pre_restart_boot_id, receipt_restart_pending,
     restart_verify_timeout_ms, rollback_alert_node_id, rollback_culprit_cl,
 };
-pub(crate) use restart_verify::emit_deduped_lead_alert;
+pub(crate) use restart_verify::{emit_deduped_lead_alert, plan_deduped_lead_alert};
 use restart_verify::{
     MAX_SERVING_REV_PROBE_CMD_TIMEOUT_SECS, MIN_SERVING_REV_PROBE_CMD_TIMEOUT_SECS,
     ServingRevProbeCache,

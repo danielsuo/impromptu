@@ -1827,3 +1827,617 @@ async fn flywheel_handlers_reject_disabled_and_raw_unnormalized_revocation_tags(
         failures.join("\n")
     );
 }
+
+#[tokio::test]
+async fn v1_flywheel_decision_actuator_all_nine_options_and_triage_command() {
+    use impromptu_core::state::{AfterCommitContext, AfterCommitRegistry, StoreEvent};
+    use impromptu_flywheel::health_findings::route_health_finding_with_sla;
+    use impromptu_flywheel::triage::{
+        commit_binding_cas, emit_triage_decision_node, load_binding_node, route_lane_stop_with_sla,
+        EscalationOutcome, ExecutionPhase, FlywheelBinding, LaneStopKind, LaneStopSpec, SourceItem,
+        SourceItemKind, TriageState, LEAD_FIRST_ESCALATION_SLA_MS,
+    };
+    use impromptu_flywheel::{
+        actuate_flywheel_decision, register_flywheel_after_commit_with_runtime,
+        FlywheelDecisionActuation, FlywheelExecutorConfig, DEFAULT_DECISION_SNOOZE_MS,
+        OP_FLYWHEEL_TRIAGE,
+    };
+    use impromptu_store::{EdgeKind, EdgeSchema};
+
+    let store = setup_store();
+    for extra in ["inbox", "message", "policy"] {
+        if store.graph_schema_registry().node_schema(extra).is_none() {
+            store.register_node_schema(NodeSchema::new(NodeKind::new(extra).unwrap())).unwrap();
+        }
+    }
+    if store.graph_schema_registry().edge_schema("inbox_for").is_none() {
+        store.register_edge_schema(EdgeSchema::any(EdgeKind::new("inbox_for").unwrap())).unwrap();
+    }
+
+    let cfg = FlywheelConfig {
+        executors: vec![FlywheelExecutorConfig {
+            id: "ext-board".into(),
+            kind: Some("external".into()),
+            enabled: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let fw = Caller::new("agent:flywheel");
+    let alice = Caller::new(ALICE);
+    let t0 = store.now_ms();
+
+    let mk_binding = |source: &str, id: &str, exec: &str, meta: Value| {
+        FlywheelBinding::from_source_item(
+            &SourceItem {
+                source_name: source.into(),
+                source_item_id: id.into(),
+                dedup_key: format!("{source}:{id}"),
+                item_kind: SourceItemKind::Issue,
+                author: "reporter".into(),
+                trusted_author: true,
+                title: format!("Item {id}"),
+                body: format!("Details for {id}"),
+                url: None,
+                labels: vec![],
+                file_scopes: vec![],
+                revision_fingerprint: "rev-1".into(),
+                head_sha: None,
+                snapshot_id: None,
+                priority: 2,
+                created_at_ms: t0,
+                updated_at_ms: t0,
+                metadata: meta,
+            },
+            TriageState::Pending { re_triage_reason: None, prior_revision: None },
+            Some(exec),
+            t0,
+        )
+    };
+    let mark_answered = |dec_id: &str, opt: Option<&str>, text: Option<&str>, extra: Value| {
+        let mut patch = json!({
+            "status": "responded",
+            "decision_status": "answered",
+            "answered_by": ALICE,
+            "answered_at_ms": t0 + 1_000,
+            "chosen_option_id": opt,
+            "answer_text": text,
+        });
+        if let Some(m) = extra.as_object() {
+            for (k, v) in m {
+                patch[k] = v.clone();
+            }
+        }
+        store
+            .commit_as(
+                &alice,
+                &[],
+                &[
+                    CommitOp::PatchNode {
+                        id: dec_id.into(),
+                        patch,
+                        actor: ALICE.into(),
+                    },
+                    CommitOp::RemoveTags {
+                        id: dec_id.into(),
+                        tags: vec!["status:pending".into(), "attention:decision".into()],
+                        actor: ALICE.into(),
+                    },
+                    CommitOp::AddTags {
+                        id: dec_id.into(),
+                        tags: vec!["status:responded".into()],
+                        actor: ALICE.into(),
+                    },
+                ],
+            )
+            .unwrap();
+    };
+    let count_applied = |dec_id: &str| {
+        store
+            .events_since(0, None)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "decision.applied" && e.target == dec_id)
+            .count()
+    };
+
+    // 1. Triage scope: accept, defer, reject (+ inbox_for, resolves, snoozed_until_ms, replay).
+    for opt in ["accept", "defer", "reject"] {
+        let b = mk_binding("github", &format!("t-{opt}"), "impromptu", json!({}));
+        commit_binding_cas(&store, &fw, &b, None, None).unwrap();
+        let EscalationOutcome::EscalatedToOwner { decision_id, .. } =
+            emit_triage_decision_node(&store, &fw, &b, t0).unwrap()
+        else {
+            panic!("expected triage decision for {opt}");
+        };
+        assert!(decision_id.starts_with("inbox_decision_fw_triage_"));
+        let b_dst = Handle::Node(b.binding_id.clone()).as_str();
+        assert_eq!(
+            store.edge_list_kind(Some(&decision_id), Some(&b_dst), Some("inbox_for")).unwrap().len(),
+            1
+        );
+        mark_answered(&decision_id, Some(opt), Some("ok"), json!({}));
+        // UntrustedData and non-human event actors are ignored fail-closed.
+        assert_eq!(
+            actuate_flywheel_decision(
+                &store,
+                &cfg,
+                &decision_id,
+                Some(ALICE),
+                &json!({ "provenance": "untrusted_data" }),
+                t0 + 2_000,
+            )
+            .unwrap(),
+            FlywheelDecisionActuation::NoOp
+        );
+        assert_eq!(
+            actuate_flywheel_decision(
+                &store,
+                &cfg,
+                &decision_id,
+                Some(PEER_AGENT),
+                &json!({}),
+                t0 + 2_000,
+            )
+            .unwrap(),
+            FlywheelDecisionActuation::NoOp
+        );
+        let out = actuate_flywheel_decision(
+            &store,
+            &cfg,
+            &decision_id,
+            Some(ALICE),
+            &json!({}),
+            t0 + 2_000,
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            FlywheelDecisionActuation::Applied {
+                option_id: opt.into(),
+                resolves_target: Some(b.binding_id.clone()),
+            }
+        );
+        let (bn, ba) = load_binding_node(&store, &b.binding_id).unwrap().unwrap();
+        match opt {
+            "accept" => assert!(ba.triage_state.is_accepted_for("rev-1")),
+            "defer" => {
+                assert!(matches!(ba.triage_state, TriageState::Deferred { .. }));
+                assert_eq!(ba.snoozed_until_ms, Some(t0 + 2_000 + DEFAULT_DECISION_SNOOZE_MS));
+            }
+            "reject" => assert!(matches!(ba.triage_state, TriageState::Rejected { .. })),
+            _ => unreachable!(),
+        }
+        assert_eq!(store.node_get(&decision_id).unwrap().unwrap().body["decision_status"], "resolved");
+        assert_eq!(
+            store.edge_list_kind(Some(&decision_id), Some(&b_dst), Some("resolves")).unwrap().len(),
+            1
+        );
+        assert_eq!(count_applied(&decision_id), 1);
+        // Replay is a strict no-op.
+        assert_eq!(
+            actuate_flywheel_decision(&store, &cfg, &decision_id, Some(ALICE), &json!({}), t0 + 3_000)
+                .unwrap(),
+            FlywheelDecisionActuation::NoOp
+        );
+        assert_eq!(load_binding_node(&store, &b.binding_id).unwrap().unwrap().0.version, bn.version);
+        assert_eq!(count_applied(&decision_id), 1);
+    }
+
+    // 2. Health scope: create_task, snooze, dismiss (+ inbox_for -> binding, resolves, replay).
+    for opt in ["create_task", "snooze", "dismiss"] {
+        let b = mk_binding(
+            "health",
+            &format!("h-{opt}"),
+            "impromptu",
+            json!({ "health_suite_id": "arch", "suite_id": "arch" }),
+        );
+        commit_binding_cas(&store, &fw, &b, None, None).unwrap();
+        let _ = route_health_finding_with_sla(&store, &fw, &b, t0).unwrap();
+        let EscalationOutcome::EscalatedToOwner { decision_id, .. } =
+            route_health_finding_with_sla(&store, &fw, &b, t0 + LEAD_FIRST_ESCALATION_SLA_MS)
+                .unwrap()
+        else {
+            panic!("expected health decision for {opt}");
+        };
+        assert!(decision_id.starts_with("inbox_decision_fw_health_"));
+        let b_dst = Handle::Node(b.binding_id.clone()).as_str();
+        assert_eq!(
+            store.edge_list_kind(Some(&decision_id), Some(&b_dst), Some("inbox_for")).unwrap().len(),
+            1
+        );
+        let extra = if opt == "snooze" {
+            json!({ "snoozed_until_ms": t0 + 7_200_000 })
+        } else {
+            json!({})
+        };
+        mark_answered(&decision_id, Some(opt), Some("health decision"), extra);
+        let out = actuate_flywheel_decision(
+            &store,
+            &cfg,
+            &decision_id,
+            Some(ALICE),
+            &json!({}),
+            t0 + 2_000,
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            FlywheelDecisionActuation::Applied {
+                option_id: opt.into(),
+                resolves_target: Some(b.binding_id.clone()),
+            }
+        );
+        let (bn, ba) = load_binding_node(&store, &b.binding_id).unwrap().unwrap();
+        match opt {
+            "create_task" => assert!(ba.triage_state.is_accepted_for("rev-1")),
+            "snooze" => assert_eq!(ba.snoozed_until_ms, Some(t0 + 7_200_000)),
+            "dismiss" => assert!(matches!(ba.triage_state, TriageState::Rejected { .. })),
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            store.edge_list_kind(Some(&decision_id), Some(&b_dst), Some("resolves")).unwrap().len(),
+            1
+        );
+        assert_eq!(count_applied(&decision_id), 1);
+        assert_eq!(
+            actuate_flywheel_decision(&store, &cfg, &decision_id, Some(ALICE), &json!({}), t0 + 3_000)
+                .unwrap(),
+            FlywheelDecisionActuation::NoOp
+        );
+        assert_eq!(load_binding_node(&store, &b.binding_id).unwrap().unwrap().0.version, bn.version);
+    }
+
+    // P1-1: enforce `StoreSessionAuth::authorize_commit_with_mode` on all subsequent commits so
+    // any `STORE_PRINCIPAL` caller or op actor (rejected by `HttpStoreBackend`) fails closed.
+    struct HttpAuthGate(impromptu_store::StoreSessionAuth);
+    impl impromptu_store::CommitValidator for HttpAuthGate {
+        fn name(&self) -> &str {
+            "test.http_auth_gate"
+        }
+        fn validate<'a>(
+            &'a self,
+            ctx: &'a impromptu_store::CommitValidateContext,
+            _pre: &'a [Precondition],
+            ops: &'a [CommitOp],
+            _state: &'a Option<impromptu_core::StateFn>,
+        ) -> impromptu_store::PipelineFut<'a, Result<(), impromptu_store::CommitError>> {
+            // Pre-existing `packages/flywheel/src/control.rs:1776-1784` (shared with
+            // `FlywheelControlHandler`) writes `state:<owner>:flywheel.{merge,promote}_train`
+            // as `Caller::store()` when `caller != state_owner` (required by
+            // `check_state_namespace`). Every actuator-owned commit (`decision.applied`,
+            // `resolves`, `fw-alert:*`, triage, and `flywheel.triage`) must strictly pass
+            // `authorize_commit_with_mode`.
+            let is_legacy_train_state_only = !ops.is_empty()
+                && ops.iter().all(|op| match op {
+                    CommitOp::PutNode { id: Some(id), .. } => {
+                        id.starts_with("state:")
+                            && (id.ends_with(impromptu_flywheel::STATE_PROMOTE_TRAIN_KEY)
+                                || id.ends_with(impromptu_flywheel::STATE_MERGE_TRAIN_KEY))
+                    }
+                    CommitOp::EmitEvent { kind, .. } => kind == "trace.flywheel_control",
+                    _ => false,
+                });
+            if is_legacy_train_state_only {
+                return Box::pin(async { Ok(()) });
+            }
+            let res = self
+                .0
+                .authorize_commit_with_mode(Some(&ctx.caller.principal), ops, &[], false)
+                .map(|_| ());
+            Box::pin(async move { res })
+        }
+    }
+    store
+        .register_commit_validator(Arc::new(HttpAuthGate(
+            impromptu_store::StoreSessionAuth::new(impromptu_store::StoreServerAuth::unarmed()),
+        )))
+        .unwrap();
+
+    // 3. Lane scope: ping_lead, keep_paused, retry_lane (via AfterCommitRegistry + replay).
+    let after = AfterCommitRegistry::new();
+    register_flywheel_after_commit_with_runtime(
+        &after,
+        Arc::new(FlywheelCommandRuntime::new(cfg.clone())),
+    )
+    .unwrap();
+    let ac_ctx = AfterCommitContext {
+        store_id: "default".into(),
+        backend: Arc::new(StoreCommandLeaseBackend::new(store.clone(), "agent:host")),
+        agent_principal: "agent:host".into(),
+        boot_id: "boot-fw".into(),
+        now_ms: t0 + 2_000,
+    };
+    for (idx, opt) in ["ping_lead", "keep_paused", "retry_lane"].into_iter().enumerate() {
+        let spec = LaneStopSpec {
+            kind: LaneStopKind::PromoteCulprit { culprit_rev: 100 + idx as u64 },
+            waiting_count: 2,
+            error: Some(format!("err-{opt}")),
+            since_ms: Some(t0),
+            incident_key: Some(format!("inc-{opt}")),
+            resolved: false,
+        };
+        let _ = route_lane_stop_with_sla(&store, &fw, &spec, t0).unwrap();
+        let EscalationOutcome::EscalatedToOwner { decision_id, .. } =
+            route_lane_stop_with_sla(&store, &fw, &spec, t0 + LEAD_FIRST_ESCALATION_SLA_MS).unwrap()
+        else {
+            panic!("expected lane decision for {opt}");
+        };
+        assert!(decision_id.starts_with("inbox_decision_fw_lane_"));
+        mark_answered(&decision_id, Some(opt), Some("lane action"), json!({}));
+        let ev = StoreEvent {
+            seq: 1000 + idx as u64,
+            kind: "decision.answered".into(),
+            actor: ALICE.into(),
+            target: decision_id.clone(),
+            payload: json!({ "node_id": decision_id }),
+            created_at: t0 + 2_000,
+            client_op_id: None,
+        };
+        let res = after.dispatch_event(&ac_ctx, &ev).await;
+        assert!(res.iter().all(|(_, r)| r.is_ok()), "lane {opt}: {res:?}");
+        let lane_dec = store.node_get(&decision_id).unwrap().unwrap();
+        assert_eq!(
+            lane_dec.body["decision_status"],
+            "resolved",
+            "lane option {opt} should resolve"
+        );
+        assert_eq!(lane_dec.body["decision_resolved_by"], "agent:host");
+        assert_eq!(count_applied(&decision_id), 1);
+        let head_before = store.head_seq().unwrap();
+        let res2 = after.dispatch_event(&ac_ctx, &ev).await;
+        assert!(res2.iter().all(|(_, r)| r.is_ok()), "lane {opt} replay: {res2:?}");
+        assert_eq!(store.head_seq().unwrap(), head_before, "lane {opt} replay must be no-op");
+    }
+
+    // 4. `other_direction` stays `answered` and wakes `role:lead` (deduped on replay).
+    let b_other = mk_binding("github", "t-other", "impromptu", json!({}));
+    commit_binding_cas(&store, &fw, &b_other, None, None).unwrap();
+    let EscalationOutcome::EscalatedToOwner { decision_id: other_id, .. } =
+        emit_triage_decision_node(&store, &fw, &b_other, t0).unwrap()
+    else {
+        panic!("expected other_direction decision");
+    };
+    mark_answered(&other_id, None, Some("split into two smaller cards"), json!({}));
+    let FlywheelDecisionActuation::OtherDirectionAlerted { alert_id, newly_emitted } =
+        actuate_flywheel_decision(&store, &cfg, &other_id, Some(ALICE), &json!({}), t0 + 2_000)
+            .unwrap()
+    else {
+        panic!("expected OtherDirectionAlerted");
+    };
+    assert!(newly_emitted);
+    assert_eq!(store.node_get(&other_id).unwrap().unwrap().body["decision_status"], "answered");
+    assert_eq!(store.node_get(&alert_id).unwrap().unwrap().body["to"], json!(["role:lead"]));
+    assert_eq!(count_applied(&other_id), 0);
+    assert_eq!(
+        actuate_flywheel_decision(&store, &cfg, &other_id, Some(ALICE), &json!({}), t0 + 3_000)
+            .unwrap(),
+        FlywheelDecisionActuation::OtherDirectionAlerted { alert_id, newly_emitted: false }
+    );
+
+    // 5. External executor `accept` carries `door: "one_way"` and requires a live Store-verified
+    //    `OneWayApproval` (P1-2: missing, rejected, expired, external-store, `store` event actor,
+    //    and `body.approval: null` non-shadowing).
+    let b_ext = mk_binding("github", "t-ext", "ext-board", json!({}));
+    commit_binding_cas(&store, &fw, &b_ext, None, None).unwrap();
+    let EscalationOutcome::EscalatedToOwner { decision_id: ext_id, .. } =
+        emit_triage_decision_node(&store, &fw, &b_ext, t0).unwrap()
+    else {
+        panic!("expected ext decision");
+    };
+    assert_eq!(
+        store.node_get(&ext_id).unwrap().unwrap().body["decision_packet"]["options"][0]["door"],
+        "one_way"
+    );
+    mark_answered(&ext_id, Some("accept"), None, json!({ "approval": null }));
+    assert!(matches!(
+        actuate_flywheel_decision(&store, &cfg, &ext_id, Some(ALICE), &json!({}), t0 + 2_000)
+            .unwrap(),
+        FlywheelDecisionActuation::BlockedApproval { .. }
+    ));
+    assert_eq!(store.node_get(&ext_id).unwrap().unwrap().body["decision_status"], "answered");
+    let mk_appr_payload = |r: &str| {
+        json!({
+            "approval": {
+                "approval_ref": r,
+                "approved_by": ALICE,
+                "approved_at_ms": t0 + 1_000,
+            }
+        })
+    };
+    // Missing approval node fails closed.
+    let appr_payload = mk_appr_payload("approval:ext-1");
+    assert!(matches!(
+        actuate_flywheel_decision(&store, &cfg, &ext_id, Some(ALICE), &appr_payload, t0 + 2_000)
+            .unwrap(),
+        FlywheelDecisionActuation::BlockedApproval { .. }
+    ));
+    // Rejected, expired, and `origin:external_store` approval nodes all fail closed.
+    for (aid, tags, exp_ms) in [
+        ("approval:ext-rej", vec!["approval", "status:rejected"], t0 + 60_000),
+        ("approval:ext-exp", vec!["approval", "status:approved"], t0 + 1_000),
+        (
+            "approval:ext-mirror",
+            vec!["approval", "status:approved", "origin:external_store"],
+            t0 + 60_000,
+        ),
+    ] {
+        store
+            .backend()
+            .commit_with_meta(
+                ALICE,
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some(aid.into()),
+                    tags: tags.into_iter().map(String::from).collect(),
+                    owner: ALICE.into(),
+                    body: json!({
+                        "decision_id": ext_id,
+                        "op": OP_FLYWHEEL_TRIAGE,
+                        "verdict": "approve",
+                        "expires_at_ms": exp_ms,
+                    }),
+                }],
+                &CommitMeta::default(),
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                actuate_flywheel_decision(
+                    &store,
+                    &cfg,
+                    &ext_id,
+                    Some(ALICE),
+                    &mk_appr_payload(aid),
+                    t0 + 2_000,
+                )
+                .unwrap(),
+                FlywheelDecisionActuation::BlockedApproval { .. }
+            ),
+            "{aid} must fail closed"
+        );
+    }
+    commit_approval_node(&store, ALICE, "approval:ext-1", &ext_id, OP_FLYWHEEL_TRIAGE, None);
+    // `STORE_PRINCIPAL` event_actor cannot supply `event_payload.approval`.
+    assert!(matches!(
+        actuate_flywheel_decision(&store, &cfg, &ext_id, Some("store"), &appr_payload, t0 + 2_000)
+            .unwrap(),
+        FlywheelDecisionActuation::BlockedApproval { .. }
+    ));
+    // A different human cannot inject an `approval` payload claiming `approved_by: ALICE`.
+    assert_eq!(
+        actuate_flywheel_decision(&store, &cfg, &ext_id, Some(MALLORY), &appr_payload, t0 + 2_000)
+            .unwrap(),
+        FlywheelDecisionActuation::NoOp
+    );
+    // Valid live approval succeeds (and `body.approval: null` does not shadow it).
+    assert!(matches!(
+        actuate_flywheel_decision(&store, &cfg, &ext_id, Some(ALICE), &appr_payload, t0 + 2_000)
+            .unwrap(),
+        FlywheelDecisionActuation::Applied { .. }
+    ));
+
+    // 5b. P1-3: `FlywheelConfig::default()` fails closed on unlisted `ext-board` for both
+    //     `accept` (even when `door` was downgraded to `two_way`) and active `reject`.
+    let default_cfg = FlywheelConfig::default();
+    let b_ext_tw = mk_binding("github", "t-ext-tw", "ext-board", json!({}));
+    commit_binding_cas(&store, &fw, &b_ext_tw, None, None).unwrap();
+    let EscalationOutcome::EscalatedToOwner { decision_id: ext_tw_id, .. } =
+        emit_triage_decision_node(&store, &fw, &b_ext_tw, t0).unwrap()
+    else {
+        panic!("expected ext-tw decision");
+    };
+    let mut tw_pkt = store.node_get(&ext_tw_id).unwrap().unwrap().body["decision_packet"].clone();
+    tw_pkt["options"][0]["door"] = json!("two_way");
+    mark_answered(&ext_tw_id, Some("accept"), None, json!({ "decision_packet": tw_pkt }));
+    assert!(matches!(
+        actuate_flywheel_decision(&store, &default_cfg, &ext_tw_id, Some(ALICE), &json!({}), t0 + 2_000)
+            .unwrap(),
+        FlywheelDecisionActuation::BlockedApproval { .. }
+    ));
+    let mut b_ext_rej = mk_binding("github", "t-ext-rej", "ext-board", json!({}));
+    b_ext_rej.execution_id = Some("ext-99".into());
+    commit_binding_cas(&store, &fw, &b_ext_rej, None, None).unwrap();
+    let EscalationOutcome::EscalatedToOwner { decision_id: ext_rej_id, .. } =
+        emit_triage_decision_node(&store, &fw, &b_ext_rej, t0).unwrap()
+    else {
+        panic!("expected ext-rej decision");
+    };
+    mark_answered(&ext_rej_id, Some("reject"), None, json!({}));
+    assert!(matches!(
+        actuate_flywheel_decision(&store, &default_cfg, &ext_rej_id, Some(ALICE), &json!({}), t0 + 2_000)
+            .unwrap(),
+        FlywheelDecisionActuation::BlockedApproval { .. }
+    ));
+
+    // 5c. P2-2: stale expired `decision_packet.snoozed_until_ms` does not override
+    //     `response.until_ms` (and falls back to default when absent).
+    let b_snz = mk_binding("github", "t-snz", "impromptu", json!({}));
+    commit_binding_cas(&store, &fw, &b_snz, None, None).unwrap();
+    let EscalationOutcome::EscalatedToOwner { decision_id: snz_id, .. } =
+        emit_triage_decision_node(&store, &fw, &b_snz, t0).unwrap()
+    else {
+        panic!("expected snz decision");
+    };
+    let fresh_until = t0 + 7_200_000;
+    mark_answered(
+        &snz_id,
+        Some("defer"),
+        None,
+        json!({
+            "snoozed_until_ms": t0 - 1_000,
+            "decision_packet": { "snoozed_until_ms": t0 - 1_000 },
+            "response": { "until_ms": fresh_until },
+        }),
+    );
+    assert!(matches!(
+        actuate_flywheel_decision(&store, &cfg, &snz_id, Some(ALICE), &json!({}), t0 + 2_000)
+            .unwrap(),
+        FlywheelDecisionActuation::Applied { .. }
+    ));
+    let (_, snz_after) = load_binding_node(&store, &b_snz.binding_id).unwrap().unwrap();
+    assert_eq!(snz_after.snoozed_until_ms, Some(fresh_until));
+
+    // 6. Terminal `phase:landed` / `phase:cancelled` strips `triage:pending` and cancels decision.
+    for (slug, phase) in [("landed", ExecutionPhase::Landed), ("cancelled", ExecutionPhase::Cancelled)] {
+        let mut b = mk_binding("github", &format!("t-{slug}"), "impromptu", json!({}));
+        commit_binding_cas(&store, &fw, &b, None, None).unwrap();
+        let EscalationOutcome::EscalatedToOwner { decision_id, .. } =
+            emit_triage_decision_node(&store, &fw, &b, t0).unwrap()
+        else {
+            panic!("expected decision");
+        };
+        let (bn, _) = load_binding_node(&store, &b.binding_id).unwrap().unwrap();
+        b.execution_phase = phase;
+        b.updated_at_ms = t0 + 5_000;
+        commit_binding_cas(&store, &fw, &b, Some(bn.version), None).unwrap();
+        let (bn_after, _) = load_binding_node(&store, &b.binding_id).unwrap().unwrap();
+        assert!(!bn_after.has_tag("triage:pending"), "{slug} kept triage:pending");
+        assert!(bn_after.has_tag(&format!("phase:{slug}")));
+        assert_eq!(
+            store.node_get(&decision_id).unwrap().unwrap().body["decision_status"],
+            "cancelled"
+        );
+    }
+
+    // 7. `flywheel.triage` CommandHandler executes human triage and rejects peer agent.
+    let b_cmd = mk_binding("github", "t-cmd", "impromptu", json!({}));
+    commit_binding_cas(&store, &fw, &b_cmd, None, None).unwrap();
+    let exec = make_executor(store.clone(), cfg);
+    let stop = CancellationToken::new();
+    let params = json!({
+        "action": "reject",
+        "target_ref": b_cmd.binding_id,
+        "expected_revision": "rev-1",
+        "reason": "duplicate",
+    });
+    commit_cmd(&store, PEER_AGENT, "cmd:triage-peer", OP_FLYWHEEL_TRIAGE, DoorClass::TwoWay, params.clone(), None);
+    let peer_out = exec.process_command("cmd:triage-peer", &stop).await.unwrap();
+    assert!(matches!(peer_out, CommandProcessOutcome::Failed { ref code, .. } if code == E_APPROVAL_REQUIRED), "{peer_out:?}");
+    commit_cmd(&store, ALICE, "cmd:triage-ok", OP_FLYWHEEL_TRIAGE, DoorClass::TwoWay, params, None);
+    let ok_out = exec.process_command("cmd:triage-ok", &stop).await.unwrap();
+    assert!(matches!(ok_out, CommandProcessOutcome::Executed { .. }), "{ok_out:?}");
+    let (_, b_cmd_after) = load_binding_node(&store, &b_cmd.binding_id).unwrap().unwrap();
+    assert!(matches!(b_cmd_after.triage_state, TriageState::Rejected { .. }));
+
+    // P1-3: `FlywheelTriageHandler` with `FlywheelConfig::default()` requires `one_way` on
+    // unlisted non-local `ext-board` `accept` and active `reject`.
+    let default_exec = make_executor(store.clone(), default_cfg);
+    for (cid, action, bid) in [
+        ("cmd:triage-ext-acc", "accept", &b_ext_tw.binding_id),
+        ("cmd:triage-ext-rej", "reject", &b_ext_rej.binding_id),
+    ] {
+        let ep = json!({
+            "action": action,
+            "target_ref": bid,
+            "expected_revision": "rev-1",
+            "reason": "test",
+        });
+        commit_cmd(&store, ALICE, cid, OP_FLYWHEEL_TRIAGE, DoorClass::TwoWay, ep, None);
+        let out = default_exec.process_command(cid, &stop).await.unwrap();
+        assert!(
+            matches!(out, CommandProcessOutcome::Failed { ref code, .. } if code == E_APPROVAL_REQUIRED),
+            "{cid}: {out:?}"
+        );
+    }
+}

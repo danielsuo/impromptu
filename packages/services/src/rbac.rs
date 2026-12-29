@@ -42,7 +42,11 @@ pub use members::{
     validate_member_principal, StoreMember, StoreMemberRole, StoreMemberStatus,
     STORE_MEMBERS_TABLE,
 };
-pub use protected_roots::PROTECTED_ROOT_APPROVALS_NODE_ID;
+pub(crate) use protected_roots::plan_protected_root_grant_upsert;
+pub use protected_roots::{
+    has_matching_protected_root_grant, is_matching_protected_root_wait_target, PolicyGrantSpec,
+    ProtectedRoot, PROTECTED_ROOT_APPROVALS_NODE_ID,
+};
 pub use read_auth::{RbacReadAuthorizer, RBAC_READ_AUTHORIZER_NAME};
 
 pub const CHANNEL_ACLS_TABLE: &str = "channel_acls";

@@ -2414,16 +2414,17 @@ pub fn build_default_builtin_command_registry(
 
     #[cfg(feature = "pkg-flywheel")]
     {
-        let flywheel_cfg = match cfg_path.as_deref().filter(|p| p.is_file()) {
-            Some(p) => impromptu_flywheel::FlywheelConfig::from_config_path_with_stack(p, None)?,
-            None => impromptu_flywheel::FlywheelConfig::default(),
-        };
-        let flywheel_rt = Arc::new(impromptu_flywheel::FlywheelCommandRuntime::new(flywheel_cfg));
+        let flywheel_rt = load_builtin_flywheel_runtime(cfg_path.as_deref())?;
         impromptu_flywheel::register_flywheel_command_handlers(&mut reg, flywheel_rt)?;
     }
 
     #[cfg(feature = "pkg-tasks")]
     impromptu_tasks::register_tasks_command_handlers(&mut reg)?;
+    #[cfg(feature = "pkg-cos")]
+    impromptu_cos::register_cos_command_handlers_with_wait_tag_filter(
+        &mut reg,
+        impromptu_swarm::is_waiting_tag,
+    )?;
     #[cfg(feature = "pkg-knowledge")]
     impromptu_knowledge::register_knowledge_command_handlers(&mut reg)?;
 
@@ -2446,16 +2447,44 @@ pub fn build_default_builtin_command_registry(
     Ok(reg)
 }
 
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn", feature = "pkg-flywheel"))]
+fn load_builtin_flywheel_runtime(
+    cfg_path: Option<&std::path::Path>,
+) -> Result<Arc<impromptu_flywheel::FlywheelCommandRuntime>, String> {
+    let flywheel_cfg = match cfg_path.filter(|p| p.is_file()) {
+        Some(p) => impromptu_flywheel::FlywheelConfig::from_config_path_with_stack(p, None)?,
+        None => impromptu_flywheel::FlywheelConfig::default(),
+    };
+    Ok(Arc::new(impromptu_flywheel::FlywheelCommandRuntime::new(flywheel_cfg)))
+}
+
 /// Builds the full builtin [`impromptu_agents::AfterCommitRegistry`] wiring
 /// [`impromptu_store::TtlSweepAfterCommitHandler`], `W3c` `PathLocksAfterCommitHandler`, and
-/// `W3e` `tasks` after-commit handlers.
+/// `W3e` `tasks` / `flywheel` after-commit handlers, loading `FlywheelConfig` from the resolved
+/// default config path (matching [`build_default_builtin_command_registry`]).
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
 pub fn build_default_builtin_after_commit_registry(
+) -> Result<impromptu_agents::AfterCommitRegistry, String> {
+    build_default_builtin_after_commit_registry_with_config(resolve_config_path(None).as_deref())
+}
+
+/// Builds the full builtin [`impromptu_agents::AfterCommitRegistry`] loading `FlywheelConfig`
+/// from `cfg_path` when present.
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
+pub fn build_default_builtin_after_commit_registry_with_config(
+    cfg_path: Option<&std::path::Path>,
 ) -> Result<impromptu_agents::AfterCommitRegistry, String> {
     let after = impromptu_agents::AfterCommitRegistry::new()
         .with_handler(Arc::new(impromptu_store::TtlSweepAfterCommitHandler))?;
     #[cfg(feature = "pkg-tasks")]
     impromptu_tasks::register_tasks_after_commit(&after)?;
+    #[cfg(feature = "pkg-flywheel")]
+    {
+        let flywheel_rt = load_builtin_flywheel_runtime(cfg_path)?;
+        impromptu_flywheel::register_flywheel_after_commit_with_runtime(&after, flywheel_rt)?;
+    }
+    #[cfg(not(feature = "pkg-flywheel"))]
+    let _ = cfg_path;
     impromptu_swarm::path_locks::register_path_locks_after_commit(&after)?;
     Ok(after)
 }
@@ -2816,5 +2845,28 @@ pub(crate) async fn sweep_cos_on_configured_store_if_present(
     {
         let _ = cfg_path;
         Ok(())
+    }
+}
+
+#[cfg(all(
+    test,
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+    feature = "pkg-flywheel"
+))]
+mod canonical_view_state_tests {
+    #[test]
+    fn inbox_subject_node_kinds_stay_in_lockstep_across_packages() {
+        let services = impromptu_services::INBOX_SUBJECT_NODE_KINDS;
+        let swarm = impromptu_swarm::INBOX_SUBJECT_NODE_KINDS;
+        let flywheel = impromptu_flywheel::INBOX_SUBJECT_NODE_KINDS;
+        assert_eq!(services, swarm, "services vs swarm INBOX_SUBJECT_NODE_KINDS drifted");
+        assert_eq!(services, flywheel, "services vs flywheel INBOX_SUBJECT_NODE_KINDS drifted");
+        for required in ["flywheel_binding", "cos.draft", "cos.loop_run", "cos.commitment"] {
+            assert!(
+                services.contains(&required),
+                "INBOX_SUBJECT_NODE_KINDS missing '{required}'"
+            );
+        }
     }
 }

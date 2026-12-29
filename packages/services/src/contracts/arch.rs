@@ -301,12 +301,16 @@ const CANONICAL_SHARED_EDGES: &[&str] = &[
     "blocks",
     "claims",
     "leads",
+    "inbox_for",
+    "awaits",
+    "resolves",
 ];
 const BANNED_EDGE_ALIASES: &[(&str, &str)] = &[
     ("reply_to", "replies_to"),
     ("promotes", "promoted_to"),
     ("dismisses", "dismissed_by"),
     ("step_of", "subtask_of"),
+    ("supersedes", "superseded_by"),
 ];
 const CANONICAL_SHARED_TAGS: &[&str] = &["status:", "priority:", "channel:"];
 

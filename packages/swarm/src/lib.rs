@@ -529,17 +529,20 @@ pub use tools::{
 };
 #[cfg(feature = "store")]
 pub use waiting::{
-    apply_diff_wait_event, classify_human_attention, classify_human_attention_for,
-    collect_wait_targets,
+    apply_diff_wait_event, apply_policy_grant_follow_up, classify_human_attention,
+    classify_human_attention_for, collect_wait_targets,
     collect_waiting_tags, infer_default_human_attention,
-    is_attention_tag, is_human_wait_tag, is_human_wait_tag_for, is_terminal_wait_status,
+    is_attention_tag, is_human_wait_tag, is_human_wait_tag_for,
+    is_matching_protected_root_wait_tag, is_notice_dismissed, is_terminal_wait_status,
     is_waiting_tag, list_active_waits, load_waiting_tag_sources, node_is_stalled,
     node_should_clear_waits, node_supports_awaits_edge, node_wait_requester, parse_waiting_tags,
     plan_waiting_tag_ops_async,
     project_wait_targets, project_waiting_on, project_waiting_on_with_entries,
     reconcile_waiting_after_commit, reconcile_waiting_after_commit_with_meta,
     register_waiting_graph_schemas, set_waiting_on,
-    set_waiting_on_typed, target_from_waiting_tag, task_has_human_reviewer, validate_wait_reason,
+    set_waiting_on_typed, target_from_waiting_tag, task_has_human_reviewer,
+    validate_linked_decision_wait_clear_async, validate_notice_snooze_dismiss,
+    validate_wait_reason,
     validate_waiting_before_commit, validate_waiting_before_commit_async, validate_waiting_tag,
     validate_waiting_tags, wait_tag_to_actor_handle, wait_target_for_actor,
     waiting_human_tags_for_handles, ActiveWaitNode, ActiveWaitNodeKind, ActiveWaitsSnapshot,
@@ -548,7 +551,7 @@ pub use waiting::{
     ATTENTION_TAG_PREFIX, EDGE_KIND_AWAITS, EVENT_DIFF_COMMENT_ADDRESSED,
     EVENT_DIFF_COMMENT_DISPATCHED, EVENT_DIFF_COMMENT_PUBLISHED, EVENT_DIFF_COMMENT_REOPENED,
     EVENT_DIFF_COMMENT_REPLIED, EVENT_DIFF_COMMENT_RESOLVED, EVENT_DIFF_REVIEW_SYNCED,
-    EVENT_WAIT_OPENED, EVENT_WAIT_RESOLVED,
+    EVENT_WAIT_OPENED, EVENT_WAIT_RESOLVED, LINKED_DECISION_CONFLICT_PREFIX,
     MAX_WAIT_REASON_LEN, MAX_WAIT_TARGETS_PER_NODE,
     TERMINAL_WAIT_STATUSES, WAITING_TAG_PREFIX, WAIT_REASON_CHANGES_REQUESTED,
     WAIT_REASON_CLEARED, WAIT_REASON_CLOSED, WAIT_REASON_DECIDED, WAIT_REASON_REPLACED,
@@ -561,7 +564,8 @@ pub use waiting_sync::{
     parse_patch_wait_req, patch_legacy_goal, project_legacy_goal_as_task_node,
     projected_legacy_goal_origin, resolve_human_reply_waits_in_store,
     transition_legacy_goal_status, validate_reply_decision, LegacyGoalPatch, LegacyGoalStatus,
-    ReplyDecision, WaitingMessageAsks, MAX_HUMAN_WAIT_REPLY_CHARS, MAX_REPLY_DECISION_OPTIONS,
+    ReplyDecision, WaitingMessageAsks, INBOX_SUBJECT_NODE_KINDS, MAX_HUMAN_WAIT_REPLY_CHARS,
+    MAX_REPLY_DECISION_OPTIONS,
     MAX_REPLY_DECISION_OPTION_CHARS, MAX_REPLY_DECISION_TEXT_CHARS, WAIT_REASON_GOAL_WAITING,
     WAIT_REASON_THREAD_ASK,
 };
@@ -724,6 +728,11 @@ impl impromptu_core::Plugin for Swarm {
                             .map_err(|e| e.to_string())?;
                             waiting::validate_waiting_before_commit_async(&caller, &ops, &state)
                                 .await?;
+                            waiting::validate_linked_decision_wait_clear_async(
+                                &caller, &ops, &state,
+                            )
+                            .await
+                            .map_err(|e| e.to_string())?;
                             conversation::validate_message_view_before_commit_async(&ops, &state)
                                 .await?;
                             chat_digest::validate_message_audience_before_commit_async(

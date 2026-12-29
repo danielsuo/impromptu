@@ -7883,3 +7883,651 @@ fn decision_v1_resolution_clears_bidirectionally_linked_message_human_waits() {
     let msg2_ev = resolved2.iter().find(|e| e.target == "msg-dec-2").expect("msg-dec-2 resolved");
     assert_ne!(msg2_ev.payload.get("wake_via_lifecycle"), Some(&json!(true)));
 }
+
+#[test]
+fn v1_linked_decision_wait_clear_guard_resolves_reviewers_and_policy_grant_step2() {
+    use impromptu_store::CommitOp;
+    use impromptu_swarm::{
+        apply_policy_grant_follow_up, is_notice_dismissed, set_waiting_on_typed,
+        validate_notice_snooze_dismiss, AttentionReason, WaitingError, EDGE_KIND_AWAITS,
+        MAX_BRIEF_SNOOZE_HORIZON_MS,
+    };
+
+    let st = setup_full_swarm_store(Vec::new());
+    register_human(&st, "alice");
+    register_agent(&st, "lead", &["lead"]);
+    register_agent(&st, "worker1", &["worker"]);
+    register_agent(&st, "rev-a", &["reviewer"]);
+
+    // 1. Oracle 1: bare `wait.clear` on a message linked to an open `decision:v1` fails closed
+    //    with `decision_id`; non-human `cancel_linked_decision` is rejected; human
+    //    `cancel_linked_decision: true` cancels without inventing `chosen_option_id`.
+    st.commit_as(
+        &agent("lead"),
+        &[],
+        &[
+            CommitOp::PutNode {
+                id: Some("msg-v1-1".into()),
+                tags: vec!["message".into()],
+                owner: "agent:lead".into(),
+                body: json!({ "body": "Choose A or B?", "decision_id": "inbox_v1_1" }),
+            },
+            CommitOp::PutNode {
+                id: Some("inbox_v1_1".into()),
+                tags: vec![
+                    "inbox".into(),
+                    "decision:v1".into(),
+                    "status:pending".into(),
+                    "attention:decision".into(),
+                ],
+                owner: "agent:lead".into(),
+                body: json!({
+                    "inbox_kind": "decision_request",
+                    "status": "pending",
+                    "decision_status": "open",
+                    "requested_by": "agent:lead",
+                    "decision_packet": { "headline": "Choose A or B?", "options": [] },
+                    "metadata": { "message_id": "msg-v1-1" },
+                }),
+            },
+        ],
+    )
+    .unwrap();
+    set_waiting_on(
+        &st,
+        &agent("lead"),
+        SetWaitingOnReq {
+            node_id: "msg-v1-1".into(),
+            add: vec!["human:alice".into()],
+            attention_reason: Some(AttentionReason::Decision),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    set_waiting_on(
+        &st,
+        &human("alice"),
+        SetWaitingOnReq {
+            node_id: "inbox_v1_1".into(),
+            add: vec!["human:alice".into()],
+            attention_reason: Some(AttentionReason::Decision),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let bare_err = set_waiting_on_typed(
+        &st,
+        &human("alice"),
+        SetWaitingOnReq {
+            node_id: "msg-v1-1".into(),
+            remove: vec!["human:alice".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(bare_err, WaitingError::Conflict(_)), "{bare_err:?}");
+    assert_eq!(bare_err.linked_decision_id(), Some("inbox_v1_1"));
+
+    // Direct commit-level bare RemoveTags of waiting:human:alice also fails closed.
+    let raw_err = st
+        .commit_as(
+            &human("alice"),
+            &[],
+            &[
+                CommitOp::RemoveTags {
+                    id: "msg-v1-1".into(),
+                    tags: vec!["waiting:human:alice".into(), "attention:decision".into()],
+                    actor: "human:alice".into(),
+                },
+                CommitOp::DeleteEdge {
+                    actor: "human:alice".into(),
+                    src: "msg-v1-1".into(),
+                    dst: impromptu_store::Handle::Human("alice".into()),
+                    kind: Some(EDGE_KIND_AWAITS.into()),
+                },
+            ],
+        )
+        .unwrap_err();
+    assert!(raw_err.to_string().contains("inbox_v1_1"), "{raw_err}");
+
+    // P1-4: `PutNode` omitting `decision_id` (and dropping human wait) and `PatchNode` unlinking
+    // `decision_id: null` both fail closed while the linked decision remains open.
+    let put_strip_err = st
+        .commit_as(
+            &human("alice"),
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("msg-v1-1".into()),
+                    tags: vec!["message".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({ "body": "stripped" }),
+                },
+                CommitOp::DeleteEdge {
+                    actor: "human:alice".into(),
+                    src: "msg-v1-1".into(),
+                    dst: impromptu_store::Handle::Human("alice".into()),
+                    kind: Some(EDGE_KIND_AWAITS.into()),
+                },
+            ],
+        )
+        .unwrap_err();
+    assert!(put_strip_err.to_string().contains("inbox_v1_1"), "{put_strip_err}");
+    let patch_unlink_err = st
+        .commit_as(
+            &human("alice"),
+            &[],
+            &[CommitOp::PatchNode {
+                id: "msg-v1-1".into(),
+                patch: json!({ "decision_id": null }),
+                actor: "human:alice".into(),
+            }],
+        )
+        .unwrap_err();
+    assert!(patch_unlink_err.to_string().contains("inbox_v1_1"), "{patch_unlink_err}");
+
+    // Non-human cannot pass `cancel_linked_decision: true`.
+    assert!(
+        set_waiting_on_typed(
+            &st,
+            &agent("lead"),
+            SetWaitingOnReq {
+                node_id: "msg-v1-1".into(),
+                remove: vec!["human:alice".into()],
+                cancel_linked_decision: true,
+                ..Default::default()
+            },
+        )
+        .is_err()
+    );
+    assert_eq!(st.node_get("inbox_v1_1").unwrap().unwrap().body["decision_status"], "open");
+
+    // Explicit human `cancel_linked_decision: true` cancels without `chosen_option_id`.
+    set_waiting_on_typed(
+        &st,
+        &human("alice"),
+        SetWaitingOnReq {
+            node_id: "msg-v1-1".into(),
+            remove: vec!["human:alice".into()],
+            cancel_linked_decision: true,
+            reason: Some("no longer needed".into()),
+            ..Default::default()
+        },
+    )
+    .expect("human cancel_linked_decision");
+    let dec1 = st.node_get("inbox_v1_1").unwrap().unwrap();
+    assert_eq!(dec1.body["status"], "cancelled");
+    assert_eq!(dec1.body["decision_status"], "cancelled");
+    assert!(dec1.body.get("chosen_option_id").is_none_or(serde_json::Value::is_null));
+    assert!(!dec1.has_tag("waiting:human:alice"));
+    assert!(!dec1.has_tag("attention:decision"));
+    assert!(st.edge_list_kind(Some("inbox_v1_1"), None, Some(EDGE_KIND_AWAITS)).unwrap().is_empty());
+    let msg1 = st.node_get("msg-v1-1").unwrap().unwrap();
+    assert!(!msg1.has_tag("waiting:human:alice"));
+    assert!(!msg1.has_tag("attention:decision"));
+    assert!(st.edge_list_kind(Some("msg-v1-1"), None, Some(EDGE_KIND_AWAITS)).unwrap().is_empty());
+
+    // 2. Answering a decision clears both nodes and writes `inbox --resolves--> node:<msg>`.
+    st.commit_as(
+        &agent("lead"),
+        &[],
+        &[
+            CommitOp::PutNode {
+                id: Some("msg-v1-2".into()),
+                tags: vec!["message".into()],
+                owner: "agent:lead".into(),
+                body: json!({ "body": "Ship it?", "decision_id": "inbox_v1_2" }),
+            },
+            CommitOp::PutNode {
+                id: Some("inbox_v1_2".into()),
+                tags: vec!["inbox".into(), "decision:v1".into(), "status:pending".into()],
+                owner: "agent:lead".into(),
+                body: json!({
+                    "inbox_kind": "decision_request",
+                    "status": "pending",
+                    "decision_status": "open",
+                    "metadata": { "message_id": "msg-v1-2" },
+                }),
+            },
+        ],
+    )
+    .unwrap();
+    for (nid, who) in [("msg-v1-2", agent("lead")), ("inbox_v1_2", human("alice"))] {
+        set_waiting_on(
+            &st,
+            &who,
+            SetWaitingOnReq {
+                node_id: nid.into(),
+                add: vec!["human:alice".into()],
+                attention_reason: Some(AttentionReason::Decision),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    st.commit_as(
+        &human("alice"),
+        &[],
+        &[
+            CommitOp::PatchNode {
+                id: "inbox_v1_2".into(),
+                patch: json!({
+                    "status": "responded",
+                    "decision_status": "answered",
+                    "chosen_option_id": "yes",
+                    "answered_by": "human:alice",
+                }),
+                actor: "human:alice".into(),
+            },
+            CommitOp::RemoveTags {
+                id: "inbox_v1_2".into(),
+                tags: vec!["status:pending".into()],
+                actor: "human:alice".into(),
+            },
+            CommitOp::AddTags {
+                id: "inbox_v1_2".into(),
+                tags: vec!["status:responded".into()],
+                actor: "human:alice".into(),
+            },
+            CommitOp::EmitEvent {
+                kind: "decision.answered".into(),
+                actor: "human:alice".into(),
+                target: "inbox_v1_2".into(),
+                payload: json!({ "node_id": "inbox_v1_2", "actor": "human:alice" }),
+            },
+        ],
+    )
+    .unwrap();
+    for nid in ["msg-v1-2", "inbox_v1_2"] {
+        let n = st.node_get(nid).unwrap().unwrap();
+        assert!(!n.has_tag("waiting:human:alice"), "{nid} still waiting");
+        assert!(!n.has_tag("attention:decision"), "{nid} still attention:decision");
+        assert!(st.edge_list_kind(Some(nid), None, Some(EDGE_KIND_AWAITS)).unwrap().is_empty());
+    }
+    assert_eq!(
+        st.edge_list_kind(Some("inbox_v1_2"), Some("node:msg-v1-2"), Some("resolves"))
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 3. Oracle 3 + post-156601 P3: terminal task closure clears `waiting:role:reviewer` and
+    //    named non-human `task.body.reviewers` waits on dedicated `task.thread_id` messages.
+    st.commit_as(
+        &agent("lead"),
+        &[],
+        &[
+            CommitOp::PutNode {
+                id: Some("thread-v1-t".into()),
+                tags: vec!["message".into()],
+                owner: "agent:lead".into(),
+                body: json!({ "body": "[task] task-v1-t created", "task_id": "task-v1-t" }),
+            },
+            CommitOp::PutNode {
+                id: Some("reply-v1-t".into()),
+                tags: vec!["message".into()],
+                owner: "agent:lead".into(),
+                body: json!({
+                    "body": "Ready for review",
+                    "thread_id": "thread-v1-t",
+                    "task_id": "task-v1-t",
+                }),
+            },
+            CommitOp::PutNode {
+                id: Some("task-v1-t".into()),
+                tags: vec!["task".into(), "status:in_review".into()],
+                owner: "agent:lead".into(),
+                body: json!({
+                    "title": "Review me",
+                    "status": "in_review",
+                    "thread_id": "thread-v1-t",
+                    "reviewers": ["rev-a", "human:alice"],
+                    "required_approvals": 0,
+                }),
+            },
+        ],
+    )
+    .unwrap();
+    set_waiting_on(
+        &st,
+        &agent("lead"),
+        SetWaitingOnReq {
+            node_id: "reply-v1-t".into(),
+            add: vec!["role:reviewer".into(), "agent:rev-a".into(), "human:alice".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // P1-1: non-owned open `inbox_for`-linked `decision:v1` is cancelled server-side on terminal
+    // task close (clearing `waiting:*`, `attention:*`, and `awaits` without `chosen_option_id`).
+    st.commit_as(
+        &agent("worker1"),
+        &[],
+        &[
+            CommitOp::PutNode {
+                id: Some("inbox_v1_t_other".into()),
+                tags: vec!["inbox".into(), "decision:v1".into(), "status:pending".into()],
+                owner: "agent:worker1".into(),
+                body: json!({
+                    "inbox_kind": "decision_request",
+                    "status": "pending",
+                    "decision_status": "open",
+                    "title": "Still needed?",
+                }),
+            },
+            CommitOp::PutEdge {
+                actor: "agent:worker1".into(),
+                src: "inbox_v1_t_other".into(),
+                dst: impromptu_store::Handle::Node("task-v1-t".into()),
+                kind: Some("inbox_for".into()),
+            },
+        ],
+    )
+    .unwrap();
+    set_waiting_on(
+        &st,
+        &human("alice"),
+        SetWaitingOnReq {
+            node_id: "inbox_v1_t_other".into(),
+            add: vec!["human:alice".into()],
+            attention_reason: Some(AttentionReason::Decision),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    st.commit_as(
+        &agent("lead"),
+        &[],
+        &[CommitOp::PutNode {
+            id: Some("task-v1-t".into()),
+            tags: vec!["task".into(), "status:done".into()],
+            owner: "agent:lead".into(),
+            body: json!({
+                "title": "Review me",
+                "status": "done",
+                "thread_id": "thread-v1-t",
+                "reviewers": ["rev-a", "human:alice"],
+                "required_approvals": 0,
+            }),
+        }],
+    )
+    .unwrap();
+    let reply_after = st.node_get("reply-v1-t").unwrap().unwrap();
+    assert!(!reply_after.has_tag("waiting:role:reviewer"));
+    assert!(!reply_after.has_tag("waiting:agent:rev-a"));
+    assert!(reply_after.has_tag("waiting:human:alice"));
+    let reply_awaits: Vec<String> = st
+        .edge_list_kind(Some("reply-v1-t"), None, Some(EDGE_KIND_AWAITS))
+        .unwrap()
+        .into_iter()
+        .map(|e| e.dst)
+        .collect();
+    assert_eq!(reply_awaits, vec!["human:alice"]);
+    let other_dec = st.node_get("inbox_v1_t_other").unwrap().unwrap();
+    assert_eq!(other_dec.body["status"], "cancelled");
+    assert_eq!(other_dec.body["decision_status"], "cancelled");
+    assert!(other_dec.body.get("chosen_option_id").is_none_or(serde_json::Value::is_null));
+    assert!(!other_dec.has_tag("waiting:human:alice"));
+    assert!(!other_dec.has_tag("attention:decision"));
+    assert!(
+        st.edge_list_kind(Some("inbox_v1_t_other"), None, Some(EDGE_KIND_AWAITS))
+            .unwrap()
+            .is_empty()
+    );
+
+    // 4. Canonical message `snoozed_until_ms` + revision-fenced `dismissed_at_ms`/`dismissed_rev`.
+    let now_ms = st.now_ms();
+    assert!(
+        validate_notice_snooze_dismiss(
+            &json!({ "snoozed_until_ms": now_ms + MAX_BRIEF_SNOOZE_HORIZON_MS + 1 }),
+            now_ms,
+            Some(1),
+        )
+        .is_err()
+    );
+    assert!(
+        validate_notice_snooze_dismiss(&json!({ "dismissed_at_ms": now_ms }), now_ms, Some(1))
+            .is_err()
+    );
+    assert!(
+        validate_notice_snooze_dismiss(
+            &json!({ "dismissed_at_ms": now_ms, "dismissed_rev": 5 }),
+            now_ms,
+            Some(1),
+        )
+        .is_err()
+    );
+    let m_cur = st.node_get("msg-v1-1").unwrap().unwrap();
+    let next_rev = m_cur.version + 1;
+    st.commit_as(
+        &human("alice"),
+        &[],
+        &[CommitOp::PatchNode {
+            id: "msg-v1-1".into(),
+            patch: json!({
+                "snoozed_until_ms": now_ms + 3_600_000,
+                "dismissed_at_ms": now_ms,
+                "dismissed_rev": next_rev,
+            }),
+            actor: "human:alice".into(),
+        }],
+    )
+    .unwrap();
+    assert!(is_notice_dismissed(&st.node_get("msg-v1-1").unwrap().unwrap()));
+    st.commit_as(
+        &human("alice"),
+        &[],
+        &[CommitOp::PatchNode {
+            id: "msg-v1-1".into(),
+            patch: json!({ "body": "Updated notice" }),
+            actor: "human:alice".into(),
+        }],
+    )
+    .unwrap();
+    assert!(!is_notice_dismissed(&st.node_get("msg-v1-1").unwrap().unwrap()));
+
+    // 5. Oracle 4 step 2: `apply_policy_grant_follow_up` clears ONLY the matching external grant
+    //    wait, preserving unrelated `waiting:external:*` and actor waits, writes `resolves`, and
+    //    advances `answered -> resolved` idempotently.
+    let plain = in_memory_store();
+    plain
+        .commit_as(
+            &Caller::store(),
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("task-pg-2".into()),
+                    tags: vec![
+                        "task".into(),
+                        "status:blocked".into(),
+                        "waiting:external:core-root-grant".into(),
+                        "waiting:external:ci-green".into(),
+                        "waiting:agent:worker1".into(),
+                    ],
+                    owner: "agent:worker1".into(),
+                    body: json!({ "title": "Core task", "status": "blocked" }),
+                },
+                CommitOp::PutNode {
+                    id: Some("msg-pg-2".into()),
+                    tags: vec![
+                        "message".into(),
+                        "waiting:human:alice".into(),
+                        "attention:decision".into(),
+                    ],
+                    owner: "human:alice".into(),
+                    body: json!({ "body": "Approve core", "decision_id": "inbox_pg_2" }),
+                },
+                CommitOp::PutNode {
+                    id: Some("inbox_pg_2".into()),
+                    tags: vec!["inbox".into(), "decision:v1".into(), "status:responded".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({
+                        "inbox_kind": "decision_request",
+                        "status": "responded",
+                        "decision_status": "answered",
+                        "answered_by": "human:alice",
+                        "metadata": {
+                            "policy_grant": {
+                                "task_id": "task-pg-2",
+                                "origin_message_id": "msg-pg-2",
+                                "roots": ["core"],
+                                "wait_target": "external:core-root-grant",
+                            }
+                        }
+                    }),
+                },
+                CommitOp::PutNode {
+                    id: Some("policy:flywheel.protected_root_approvals".into()),
+                    tags: vec!["kind:policy".into()],
+                    owner: "human:alice".into(),
+                    body: json!({
+                        "schema_version": 1,
+                        "grants": [{
+                            "task_id": "task-pg-2",
+                            "origin_message_id": "msg-pg-2",
+                            "roots": ["core"],
+                            "granted_by": "human:alice",
+                        }]
+                    }),
+                },
+            ],
+        )
+        .unwrap();
+    assert!(apply_policy_grant_follow_up(&plain, &human("alice"), "inbox_pg_2").unwrap());
+    let t_after = plain.node_get("task-pg-2").unwrap().unwrap();
+    assert!(!t_after.has_tag("waiting:external:core-root-grant"));
+    assert!(t_after.has_tag("waiting:external:ci-green"));
+    assert!(t_after.has_tag("waiting:agent:worker1"));
+    assert_eq!(
+        plain.node_get("inbox_pg_2").unwrap().unwrap().body["decision_status"],
+        "resolved"
+    );
+    assert_eq!(
+        plain
+            .edge_list_kind(Some("inbox_pg_2"), Some("node:task-pg-2"), Some("resolves"))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(!apply_policy_grant_follow_up(&plain, &human("alice"), "inbox_pg_2").unwrap());
+
+    // P1-5 & P2-4: `explicit_wait_target` cannot widen to unrelated `external:ci`, malformed
+    // `schema_version: "bad"` is rejected, and unanswered/cancelled/external-store decisions with
+    // `wait_target: "external:ci"` never strip `waiting:external:ci` on grant commit.
+    assert!(!impromptu_swarm::is_matching_protected_root_wait_tag(
+        "waiting:external:ci",
+        &["core"],
+        Some("external:ci"),
+    ));
+    plain
+        .commit_as(
+            &Caller::store(),
+            &[],
+            &[CommitOp::PatchNode {
+                id: "policy:flywheel.protected_root_approvals".into(),
+                patch: json!({ "schema_version": "bad" }),
+                actor: "store".into(),
+            }],
+        )
+        .unwrap();
+    assert!(apply_policy_grant_follow_up(&plain, &human("alice"), "inbox_pg_2").is_err());
+
+    st.commit_as(
+        &Caller::store(),
+        &[],
+        &[
+            CommitOp::PutNode {
+                id: Some("task-pg-3".into()),
+                tags: vec![
+                    "task".into(),
+                    "status:blocked".into(),
+                    "waiting:external:core-root-grant".into(),
+                    "waiting:external:ci".into(),
+                ],
+                owner: "agent:lead".into(),
+                body: json!({
+                    "title": "Core task 3",
+                    "status": "blocked",
+                    "origin_message_id": "msg-pg-3",
+                }),
+            },
+            CommitOp::PutNode {
+                id: Some("inbox_pg_3_spoof".into()),
+                tags: vec!["inbox".into(), "decision:v1".into(), "status:pending".into()],
+                owner: "agent:worker1".into(),
+                body: json!({
+                    "inbox_kind": "decision_request",
+                    "status": "pending",
+                    "decision_status": "open",
+                    "metadata": {
+                        "policy_grant": {
+                            "task_id": "task-pg-3",
+                            "origin_message_id": "msg-pg-3",
+                            "roots": ["core"],
+                            "wait_target": "external:ci",
+                        }
+                    }
+                }),
+            },
+            CommitOp::PutEdge {
+                actor: "store".into(),
+                src: "inbox_pg_3_spoof".into(),
+                dst: impromptu_store::Handle::Node("task-pg-3".into()),
+                kind: Some("inbox_for".into()),
+            },
+            CommitOp::PutNode {
+                id: Some("inbox_pg_3_ext".into()),
+                tags: vec![
+                    "inbox".into(),
+                    "decision:v1".into(),
+                    "status:responded".into(),
+                    "origin:external_store".into(),
+                ],
+                owner: "agent:worker1".into(),
+                body: json!({
+                    "inbox_kind": "decision_request",
+                    "status": "responded",
+                    "decision_status": "answered",
+                    "metadata": {
+                        "policy_grant": {
+                            "task_id": "task-pg-3",
+                            "origin_message_id": "msg-pg-3",
+                            "roots": ["core"],
+                            "wait_target": "external:ci",
+                        }
+                    }
+                }),
+            },
+            CommitOp::PutEdge {
+                actor: "store".into(),
+                src: "inbox_pg_3_ext".into(),
+                dst: impromptu_store::Handle::Node("task-pg-3".into()),
+                kind: Some("inbox_for".into()),
+            },
+            CommitOp::PutNode {
+                id: Some("policy:flywheel.protected_root_approvals".into()),
+                tags: vec!["kind:policy".into()],
+                owner: "human:alice".into(),
+                body: json!({
+                    "schema_version": 1,
+                    "grants": [{
+                        "task_id": "task-pg-3",
+                        "origin_message_id": "msg-pg-3",
+                        "roots": ["core"],
+                        "granted_by": "human:alice",
+                    }]
+                }),
+            },
+        ],
+    )
+    .unwrap();
+    let t3 = st.node_get("task-pg-3").unwrap().unwrap();
+    assert!(!t3.has_tag("waiting:external:core-root-grant"));
+    assert!(t3.has_tag("waiting:external:ci"), "unrelated waiting:external:ci must remain");
+    assert_eq!(
+        st.node_get("inbox_pg_3_ext").unwrap().unwrap().body["decision_status"],
+        "answered",
+        "origin:external_store decision must not be mutated"
+    );
+}

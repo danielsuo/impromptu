@@ -47,10 +47,12 @@ pub use create::{
     plan_create_in_store, upsert_task_seq_if_higher_op_in_store, TaskCreatePlan,
 };
 pub use freshness::TaskFreshness;
+pub(crate) use lifecycle::{canonical_decision_status_of_node, is_open_canonical_decision_node};
 pub use lifecycle::{
     bind_discussion_thread_in_store, bind_reply_discussion_thread_in_store, decide_task_in_store,
-    link_task_in_store, prepare_task_nudge_in_store, record_task_nudge_in_store, RecordTaskNudge,
-    TaskNudgeError, TaskNudgePreflight, TaskNudgeReady,
+    link_task_in_store, prepare_task_nudge_in_store, record_task_nudge_in_store,
+    snooze_task_in_store, transition_task_in_store, RecordTaskNudge, TaskNudgeError,
+    TaskNudgePreflight, TaskNudgeReady, TaskSnoozeReq,
 };
 
 const MAX_CAS_RETRIES: usize = 8;

@@ -89,6 +89,85 @@ pub const MAX_VERIFIED_RECEIPT_CHANGED_FILES: usize = 512;
 pub const MAX_VERIFIED_RECEIPT_PATH_CHARS: usize = 512;
 pub const MAX_EXTERNAL_HOLD_TARGET_CHARS: usize = 256;
 pub const MAX_EXTERNAL_HOLD_REASON_CHARS: usize = MAX_TASK_SUMMARY_CHARS;
+/// Maximum canonical `snoozed_until_ms` horizon ahead of `now_ms` (365 days, matching
+/// `packages/swarm::MAX_BRIEF_SNOOZE_HORIZON_MS`).
+pub const MAX_TASK_SNOOZE_HORIZON_MS: i64 = 365 * 24 * 3_600_000;
+
+/// Validates canonical `snoozed_until_ms` (positive epoch ms, `<= now_ms + 365d`) and
+/// revision-fenced `dismissed_at_ms` / `dismissed_rev` (set or cleared together;
+/// `dismissed_rev >= 1` and `<= prev_version + 1` when `prev_version` is known).
+pub fn validate_task_snooze_dismiss(
+    snoozed_until_ms: Option<i64>,
+    dismissed_at_ms: Option<i64>,
+    dismissed_rev: Option<u64>,
+    prev_version: Option<u64>,
+    now_ms: i64,
+) -> Result<(), String> {
+    if let Some(ts) = snoozed_until_ms {
+        if ts <= 0 {
+            return Err(format!("snoozed_until_ms must be positive, got {ts}"));
+        }
+        if now_ms > 0 {
+            let max_ts = now_ms.saturating_add(MAX_TASK_SNOOZE_HORIZON_MS);
+            if ts > max_ts {
+                return Err(format!(
+                    "snoozed_until_ms {ts} exceeds maximum 365-day horizon ({max_ts})"
+                ));
+            }
+        }
+    }
+    if let Some(ts) = dismissed_at_ms {
+        if ts <= 0 {
+            return Err(format!("dismissed_at_ms must be positive, got {ts}"));
+        }
+    }
+    if let Some(rev) = dismissed_rev {
+        if rev == 0 {
+            return Err("dismissed_rev must be >= 1".into());
+        }
+        if let Some(prev_v) = prev_version {
+            let max_rev = prev_v.saturating_add(1);
+            if rev > max_rev {
+                return Err(format!(
+                    "dismissed_rev {rev} cannot exceed next node version {max_rev}"
+                ));
+            }
+        }
+    }
+    if dismissed_at_ms.is_some() != dismissed_rev.is_some() {
+        return Err("dismissed_at_ms and dismissed_rev must be set or cleared together".into());
+    }
+    Ok(())
+}
+
+/// Returns `true` when a task's reversible `dismissed_at_ms` / `dismissed_rev` fence still
+/// suppresses its attention notice (auto-resurfacing once `node.version > dismissed_rev` or
+/// `stage_entered_ms > dismissed_at_ms`).
+pub fn is_task_notice_dismissed(node: &Node) -> bool {
+    let Some(at_ms) = node
+        .body
+        .get("dismissed_at_ms")
+        .and_then(Value::as_i64)
+        .filter(|&t| t > 0)
+    else {
+        return false;
+    };
+    let Some(rev) = node
+        .body
+        .get("dismissed_rev")
+        .and_then(Value::as_u64)
+        .filter(|&r| r >= 1)
+    else {
+        return false;
+    };
+    if node.version > rev {
+        return false;
+    }
+    node.body
+        .get("stage_entered_ms")
+        .and_then(Value::as_i64)
+        .is_none_or(|s| s <= at_ms)
+}
 
 pub const EVENT_TASK_CREATED: &str = "task.created";
 pub const EVENT_TASK_UPDATED: &str = "task.updated";

@@ -18,22 +18,48 @@ use crate::tables::{
     CosTimerSpec, TimerStatus,
 };
 use crate::{
-    CosError, CosErrorCode, CMD_COS_DRAFT_EXECUTE, COS_CONTROL_ENDPOINT, COS_NAMESPACE,
-    DEFAULT_MAX_CONSECUTIVE_ERRORS, DEFAULT_MAX_REACTION_ROWS, EVENT_DRAFT_RESOLVED,
-    EVENT_LOOP_CONTROL, MAX_DESCRIPTION_BYTES, MAX_TEXT_BYTES, PAUSE_REASON_MANUAL,
-    TABLE_COS_BUDGET_LEDGER, TABLE_COS_TIMERS,
+    CosError, CosErrorCode, CMD_COS_COMMITMENT_UPDATE, CMD_COS_CONTROL, CMD_COS_DRAFT_EXECUTE,
+    COS_CONTROL_ENDPOINT, COS_NAMESPACE, DEFAULT_MAX_CONSECUTIVE_ERRORS,
+    DEFAULT_MAX_REACTION_ROWS, EDGE_KIND_AWAITS, EDGE_KIND_INBOX_FOR, EDGE_KIND_RESOLVES,
+    EVENT_DRAFT_RESOLVED, EVENT_LOOP_CONTROL, MAX_COCKPIT_QUERY_LIMIT, MAX_COS_SNOOZE_HORIZON_MS,
+    MAX_DESCRIPTION_BYTES, MAX_TEXT_BYTES, NODE_KIND_COMMITMENT, NODE_KIND_INBOX,
+    PAUSE_REASON_MANUAL, TABLE_COS_BUDGET_LEDGER, TABLE_COS_TIMERS,
 };
 use impromptu_core::state::{
-    is_human_principal, sha256_hex_json, validate_client_op_id, AgentCommandSpec, CommitMeta,
-    CommitOp, CommitProvenance, Handle, Node, OneWayApproval, Precondition, StoreBackend,
+    is_effective_multi_user_backend, is_human_principal, resolve_command_backend,
+    resolve_store_members_caller_auth, sha256_hex_json, validate_client_op_id,
+    verify_one_way_approval_backend, AgentCommandError, AgentCommandNode, AgentCommandResult,
+    AgentCommandSpec, CommandContext, CommandHandler, CommandHandlerRegistry, CommitMeta, CommitOp,
+    CommitPrivilege, CommitProvenance, Handle, Node, OneWayApproval, Precondition, StoreBackend,
+    StoreBackendExt, DEFAULT_HUMAN_PRINCIPAL, E_APPROVAL_REQUIRED, E_HANDLER_FAILED,
+    E_INVALID_COMMAND,
 };
 use impromptu_core::tool::DoorClass;
+use impromptu_core::RefFut;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
 const ATTENTION_TAG_PREFIX: &str = "attention:";
 const POLICY_NODE_TAG: &str = "policy";
+const TAG_DECISION_V1: &str = "decision:v1";
+const TAG_ORIGIN_EXTERNAL_STORE: &str = "origin:external_store";
+const EVENT_DECISION_RESOLVED: &str = "decision.resolved";
+const EVENT_DECISION_CLOSED: &str = "decision.closed";
+const EVENT_WAIT_RESOLVED: &str = "wait.resolved";
+const EVENT_COMMITMENT_UPDATED: &str = "cos.commitment.updated";
+const REVOKED_NODE_TAGS: [&str; 4] =
+    ["disabled", "status:suspended", "role:revoked", "rbac:denied"];
+
+/// Optional host-supplied predicate identifying wait tags owned by `packages/swarm`
+/// (e.g. `impromptu_swarm::is_waiting_tag`) so `cos` clears them
+/// atomically in the same commit without taking a sibling crate dependency or duplicating the
+/// tag-literal contract. When omitted, `cos` still deletes `awaits` edges, strips `attention:*`,
+/// and emits `decision.resolved` / `decision.closed` + `wait.resolved` for `packages/swarm`'s
+/// post-commit reconciler.
+pub type WaitTagPredicate = fn(&str) -> bool;
 
 fn default_untrusted_provenance() -> CommitProvenance {
     CommitProvenance::UntrustedData
@@ -395,33 +421,40 @@ pub(crate) fn append_arm_timer_op(
     Ok(())
 }
 
-fn require_human_directive(req: &CosControlReq) -> Result<String, CosError> {
-    if req.provenance != CommitProvenance::Directive {
+fn require_human_directive_parts(
+    caller_principal: &str,
+    provenance: CommitProvenance,
+) -> Result<String, CosError> {
+    if provenance != CommitProvenance::Directive {
         return Err(CosError::at(
             CosErrorCode::PolicyViolation,
             "provenance",
             format!(
                 "cos/control requires verified human 'directive' provenance (got '{}')",
-                req.provenance.as_str()
+                provenance.as_str()
             ),
         ));
     }
-    let caller = req.caller_principal.trim();
-    if caller != req.caller_principal || !is_human_principal(caller) {
+    let caller = caller_principal.trim();
+    if caller != caller_principal || !is_human_principal(caller) {
         return Err(CosError::at(
             CosErrorCode::PolicyViolation,
             "caller_principal",
             format!(
                 "cos/control caller '{}' must be a canonical human:* principal",
-                req.caller_principal
+                caller_principal
             ),
         ));
     }
     Ok(caller.to_string())
 }
 
-fn directive_meta(req: &CosControlReq) -> Result<CommitMeta, CosError> {
-    let client_op_id = match req.client_op_id.as_deref() {
+fn require_human_directive(req: &CosControlReq) -> Result<String, CosError> {
+    require_human_directive_parts(&req.caller_principal, req.provenance)
+}
+
+fn directive_meta_for(client_op_id: Option<&str>) -> Result<CommitMeta, CosError> {
+    let client_op_id = match client_op_id {
         Some(raw) => {
             let clean = validate_client_op_id(raw)
                 .map_err(|msg| CosError::at(CosErrorCode::InvalidField, "client_op_id", msg))?;
@@ -434,6 +467,10 @@ fn directive_meta(req: &CosControlReq) -> Result<CommitMeta, CosError> {
         client_op_id,
         ..CommitMeta::default()
     })
+}
+
+fn directive_meta(req: &CosControlReq) -> Result<CommitMeta, CosError> {
+    directive_meta_for(req.client_op_id.as_deref())
 }
 
 fn require_field<'a>(val: Option<&'a str>, field: &str) -> Result<&'a str, CosError> {
@@ -593,6 +630,7 @@ fn handle_run_action(
     req: &CosControlReq,
     caller: &str,
     now_ms: i64,
+    is_wait_tag: Option<WaitTagPredicate>,
 ) -> Result<CosControlResp, CosError> {
     let run_id = require_field(req.run_id.as_deref(), "run_id")?;
     ensure_runtime_tables(store)?;
@@ -606,6 +644,7 @@ fn handle_run_action(
         table_version_pre(TABLE_COS_BUDGET_LEDGER, run_id, loaded.ledger.version),
     ];
     let mut ops = Vec::new();
+    let mut touched_ids = vec![run_id.to_string()];
     let (next_status, undo) = match req.action {
         CosControlAction::PauseRun => {
             if loaded.status.is_terminal() {
@@ -719,13 +758,79 @@ fn handle_run_action(
                 .as_deref()
                 .map(|r| truncate_text(r.trim(), MAX_DESCRIPTION_BYTES))
                 .filter(|r| !r.is_empty());
+            let prev_draft_id = loaded.run.pending_draft_id.take();
+            let prev_human = loaded.runtime.pending_human.take();
             loaded.run.next_due_at_ms = None;
             loaded.run.pause_reason = None;
-            loaded.run.pending_draft_id = None;
             loaded.run.updated_at_ms = now_ms;
             loaded.runtime.pending_wait = None;
-            loaded.runtime.pending_human = None;
             loaded.runtime.pre_pause_status = None;
+            let cancel_reason = loaded
+                .run
+                .summary
+                .as_deref()
+                .unwrap_or("loop run cancelled")
+                .to_string();
+            if let Some(ref draft_id) = prev_draft_id {
+                if let Some(draft_node) = read_live_node(store, draft_id)? {
+                    let draft: CosDraft = serde_json::from_value(draft_node.body.clone())
+                        .map_err(|err| {
+                            CosError::at(
+                                CosErrorCode::ParseError,
+                                draft_id,
+                                format!("invalid cos.draft body: {err}"),
+                            )
+                        })?;
+                    if draft.approval_decision.is_none() {
+                        pre.push(Precondition::NodeVersion {
+                            id: draft_node.id.clone(),
+                            expected: draft_node.version,
+                        });
+                        // Preserve `draft.schema.json` enum without fabricating human rejection.
+                        ops.push(CommitOp::PatchNode {
+                            id: draft_node.id.clone(),
+                            patch: json!({
+                                "approval_decision": DraftDecision::Expired.as_str(),
+                                "approved_by": Value::Null,
+                                "approved_digest": Value::Null,
+                            }),
+                            actor: caller.to_string(),
+                        });
+                        append_status_tag_ops(&draft_node, "cancelled", caller, &mut ops);
+                        remove_attention_tags(&draft_node, caller, &mut ops);
+                        ops.push(CommitOp::EmitEvent {
+                            kind: EVENT_DRAFT_RESOLVED.to_string(),
+                            actor: caller.to_string(),
+                            target: format!("node:{}", draft_node.id),
+                            payload: json!({
+                                "draft_id": draft_node.id,
+                                "inbox_id": prev_human.as_ref().map(|h| h.inbox_id.as_str()),
+                                "run_id": run_id,
+                                "scope_id": loaded.run.scope_id,
+                                "decision": DraftDecision::Expired.as_str(),
+                                "reason": "run_cancelled",
+                                "close_reason": cancel_reason,
+                            }),
+                        });
+                        touched_ids.push(draft_node.id);
+                    }
+                }
+            }
+            if let Some(ref pending) = prev_human {
+                if let Some(inbox_node) = read_live_node(store, &pending.inbox_id)? {
+                    if append_cancel_pending_inbox_ops(
+                        store,
+                        &inbox_node,
+                        caller,
+                        &cancel_reason,
+                        now_ms,
+                        is_wait_tag,
+                        (&mut pre, &mut ops),
+                    )? {
+                        touched_ids.push(inbox_node.id);
+                    }
+                }
+            }
             let _ = append_timer_status_ops(
                 store,
                 run_id,
@@ -846,7 +951,7 @@ fn handle_run_action(
         ok: true,
         action: req.action.as_str().to_string(),
         changed: true,
-        receipt: make_receipt(req, caller, res.head_seq, vec![run_id.to_string()], undo),
+        receipt: make_receipt(req, caller, res.head_seq, touched_ids, undo),
         detail,
     })
 }
@@ -867,11 +972,150 @@ fn remove_attention_tags(node: &Node, actor: &str, ops: &mut Vec<CommitOp>) {
     }
 }
 
+fn has_tag_ci(node: &Node, want: &str) -> bool {
+    node.tags
+        .iter()
+        .any(|t| t.trim().eq_ignore_ascii_case(want))
+}
+
+fn is_pending_inbox_node(node: &Node) -> bool {
+    if node.deleted || !has_tag_ci(node, NODE_KIND_INBOX) {
+        return false;
+    }
+    if node.tags.iter().any(|t| {
+        let low = t.trim().to_ascii_lowercase();
+        low.starts_with("status:") && low != "status:pending"
+    }) {
+        return false;
+    }
+    node.body
+        .get("status")
+        .and_then(Value::as_str)
+        .is_none_or(|s| s.trim().eq_ignore_ascii_case("pending"))
+}
+
+fn append_clear_waits_ops(
+    store: &dyn StoreBackend,
+    node: &Node,
+    actor: &str,
+    reason: &str,
+    is_wait_tag: Option<WaitTagPredicate>,
+    always_emit: bool,
+    ops: &mut Vec<CommitOp>,
+) -> Result<(), CosError> {
+    let mut remove_tags = Vec::new();
+    let mut cleared_wait_tags = BTreeSet::new();
+    for raw in &node.tags {
+        let low = raw.trim().to_ascii_lowercase();
+        if low.starts_with(ATTENTION_TAG_PREFIX) {
+            remove_tags.push(low);
+        } else if is_wait_tag.is_some_and(|pred| pred(&low)) {
+            cleared_wait_tags.insert(low.clone());
+            remove_tags.push(low);
+        }
+    }
+    if !remove_tags.is_empty() {
+        ops.push(CommitOp::RemoveTags {
+            id: node.id.clone(),
+            tags: remove_tags,
+            actor: actor.to_string(),
+        });
+    }
+    let awaits = store
+        .edge_list_kind(Some(&node.id), None, Some(EDGE_KIND_AWAITS))
+        .map_err(|msg| CosError::at(CosErrorCode::StoreError, &node.id, msg))?;
+    let mut cleared_targets = BTreeSet::new();
+    for edge in &awaits {
+        if let Ok(dst) = Handle::parse(&edge.dst) {
+            cleared_targets.insert(edge.dst.trim().to_ascii_lowercase());
+            ops.push(CommitOp::DeleteEdge {
+                src: node.id.clone(),
+                dst,
+                kind: Some(EDGE_KIND_AWAITS.to_string()),
+                actor: actor.to_string(),
+            });
+        }
+    }
+    if always_emit || !cleared_targets.is_empty() || !cleared_wait_tags.is_empty() {
+        ops.push(CommitOp::EmitEvent {
+            kind: EVENT_WAIT_RESOLVED.to_string(),
+            actor: actor.to_string(),
+            target: node.id.clone(),
+            payload: json!({
+                "node_id": node.id,
+                "resolved_by": actor,
+                "reason": reason,
+                "cleared_targets": cleared_targets,
+                "cleared_tags": cleared_wait_tags,
+            }),
+        });
+    }
+    Ok(())
+}
+
+fn append_cancel_pending_inbox_ops(
+    store: &dyn StoreBackend,
+    inbox_node: &Node,
+    caller: &str,
+    reason: &str,
+    now_ms: i64,
+    is_wait_tag: Option<WaitTagPredicate>,
+    (pre, ops): (&mut Vec<Precondition>, &mut Vec<CommitOp>),
+) -> Result<bool, CosError> {
+    if !is_pending_inbox_node(inbox_node) {
+        return Ok(false);
+    }
+    pre.push(Precondition::NodeVersion {
+        id: inbox_node.id.clone(),
+        expected: inbox_node.version,
+    });
+    let mut patch = json!({
+        "status": "cancelled",
+        "close_reason": reason,
+        "closed_at_ms": now_ms,
+        "closed_by": caller,
+    });
+    let prev_dec_status = inbox_node
+        .body
+        .get("decision_status")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    if has_tag_ci(inbox_node, TAG_DECISION_V1) || prev_dec_status.is_some() {
+        patch["decision_status"] = json!("cancelled");
+    }
+    ops.push(CommitOp::PatchNode {
+        id: inbox_node.id.clone(),
+        patch,
+        actor: caller.to_string(),
+    });
+    append_status_tag_ops(inbox_node, "cancelled", caller, ops);
+    append_clear_waits_ops(store, inbox_node, caller, "closed", is_wait_tag, true, ops)?;
+    ops.push(CommitOp::EmitEvent {
+        kind: EVENT_DECISION_CLOSED.to_string(),
+        actor: caller.to_string(),
+        target: inbox_node.id.clone(),
+        payload: json!({
+            "node_id": inbox_node.id,
+            "request_id": inbox_node.id,
+            "status": "cancelled",
+            "prev_decision_status": prev_dec_status.as_deref().unwrap_or("open"),
+            "decision_status": "cancelled",
+            "close_reason": reason,
+            "actor": caller,
+            "closed_by": caller,
+            "at_ms": now_ms,
+            "handles": [format!("node:{}", inbox_node.id)],
+        }),
+    });
+    Ok(true)
+}
+
 fn handle_draft_action(
     store: &dyn StoreBackend,
     req: &CosControlReq,
     caller: &str,
     now_ms: i64,
+    is_wait_tag: Option<WaitTagPredicate>,
 ) -> Result<CosControlResp, CosError> {
     let draft_id = require_field(req.draft_id.as_deref(), "draft_id")?;
     ensure_runtime_tables(store)?;
@@ -1126,8 +1370,51 @@ fn handle_draft_action(
         }),
         actor: caller.to_string(),
     });
-    remove_attention_tags(&inbox_node, caller, &mut ops);
     append_status_tag_ops(&inbox_node, inbox_status, caller, &mut ops);
+    append_clear_waits_ops(
+        store,
+        &inbox_node,
+        caller,
+        "decided",
+        is_wait_tag,
+        true,
+        &mut ops,
+    )?;
+    let resolves_dst = Handle::Node(draft_id.to_string());
+    let has_resolves = !store
+        .edge_list_kind(
+            Some(&inbox_node.id),
+            Some(&resolves_dst.as_str()),
+            Some(EDGE_KIND_RESOLVES),
+        )
+        .map_err(|msg| CosError::at(CosErrorCode::StoreError, &inbox_node.id, msg))?
+        .is_empty();
+    if !has_resolves {
+        ops.push(CommitOp::PutEdge {
+            actor: caller.to_string(),
+            src: inbox_node.id.clone(),
+            dst: resolves_dst,
+            kind: Some(EDGE_KIND_RESOLVES.to_string()),
+        });
+    }
+    ops.push(CommitOp::EmitEvent {
+        kind: EVENT_DECISION_RESOLVED.to_string(),
+        actor: caller.to_string(),
+        target: inbox_node.id.clone(),
+        payload: json!({
+            "node_id": inbox_node.id,
+            "request_id": inbox_node.id,
+            "status": inbox_status,
+            "verdict": verdict,
+            "decision": decision_kind.as_str(),
+            "draft_id": draft_id,
+            "run_id": run_id,
+            "resolved_by": caller,
+            "actor": caller,
+            "at_ms": now_ms,
+            "handles": [format!("node:{}", inbox_node.id)],
+        }),
+    });
 
     if decision_kind == DraftDecision::Approved {
         let assignee_raw = req.assignee_agent.as_deref().unwrap_or(COS_NAMESPACE);
@@ -1246,6 +1533,17 @@ pub fn handle_cos_control(
     req: &CosControlReq,
     now_ms: i64,
 ) -> Result<CosControlResp, CosError> {
+    handle_cos_control_with_wait_tag_filter(store, req, now_ms, None)
+}
+
+/// Same as [`handle_cos_control`], additionally stripping tags matched by `is_wait_tag`
+/// atomically in the same commit as draft resolution or `CancelRun` inbox cancellation.
+pub fn handle_cos_control_with_wait_tag_filter(
+    store: &dyn StoreBackend,
+    req: &CosControlReq,
+    now_ms: i64,
+    is_wait_tag: Option<WaitTagPredicate>,
+) -> Result<CosControlResp, CosError> {
     let caller = require_human_directive(req)?;
     match req.action {
         CosControlAction::PauseScope => handle_scope_toggle(store, req, &caller, true),
@@ -1254,9 +1552,600 @@ pub fn handle_cos_control(
         | CosControlAction::ResumeRun
         | CosControlAction::CancelRun
         | CosControlAction::ResetBreaker
-        | CosControlAction::KickRun => handle_run_action(store, req, &caller, now_ms),
+        | CosControlAction::KickRun => handle_run_action(store, req, &caller, now_ms, is_wait_tag),
         CosControlAction::ApproveDraft
         | CosControlAction::RejectDraft
-        | CosControlAction::EditDraft => handle_draft_action(store, req, &caller, now_ms),
+        | CosControlAction::EditDraft => {
+            handle_draft_action(store, req, &caller, now_ms, is_wait_tag)
+        }
     }
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+/// Typed request for `cos.commitment.update` ([`handle_cos_commitment_update`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CosCommitmentUpdateReq {
+    pub commitment_id: String,
+    pub caller_principal: String,
+    #[serde(default = "default_untrusted_provenance")]
+    pub provenance: CommitProvenance,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_version: Option<u64>,
+    /// `Some(Some(ts))` sets `snoozed_until_ms` (positive, `<= now_ms + 365d`);
+    /// `Some(None)` clears it (`null`); `None` leaves it unchanged.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub snoozed_until_ms: Option<Option<i64>>,
+    /// `Some(Some(ts))` resolves the commitment and cancels open `inbox_for`-linked inbox nodes;
+    /// `Some(None)` reopens it (`null`); `None` leaves it unchanged.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub resolved_at_ms: Option<Option<i64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_op_id: Option<String>,
+}
+
+/// Updates canonical `cos.commitment` `snoozed_until_ms` / `resolved_at_ms` and `status:*` tag;
+/// when resolved, atomically cancels any open `inbox` node linked via `inbox_for` and clears waits.
+pub fn handle_cos_commitment_update(
+    store: &dyn StoreBackend,
+    req: &CosCommitmentUpdateReq,
+    now_ms: i64,
+) -> Result<CosControlResp, CosError> {
+    handle_cos_commitment_update_with_wait_tag_filter(store, req, now_ms, None)
+}
+
+/// Same as [`handle_cos_commitment_update`], stripping tags matched by `is_wait_tag` in the same
+/// commit when clearing waits on a resolved commitment and its linked inbox nodes.
+pub fn handle_cos_commitment_update_with_wait_tag_filter(
+    store: &dyn StoreBackend,
+    req: &CosCommitmentUpdateReq,
+    now_ms: i64,
+    is_wait_tag: Option<WaitTagPredicate>,
+) -> Result<CosControlResp, CosError> {
+    let caller = require_human_directive_parts(&req.caller_principal, req.provenance)?;
+    let cid = require_field(Some(req.commitment_id.as_str()), "commitment_id")?;
+    let node = read_live_node(store, cid)?.ok_or_else(|| {
+        CosError::at(
+            CosErrorCode::NotFound,
+            cid,
+            format!("cos.commitment '{cid}' not found"),
+        )
+    })?;
+    if !has_tag_ci(&node, NODE_KIND_COMMITMENT) {
+        return Err(CosError::at(
+            CosErrorCode::InvalidField,
+            cid,
+            format!("node '{cid}' is not a {NODE_KIND_COMMITMENT}"),
+        ));
+    }
+    check_expected_version(&node, req.expected_version)?;
+    let eff_now = if now_ms > 0 { now_ms } else { store.now_ms() };
+    if let Some(Some(ts)) = req.snoozed_until_ms {
+        if ts <= 0 {
+            return Err(CosError::at(
+                CosErrorCode::OutOfBounds,
+                "snoozed_until_ms",
+                format!("snoozed_until_ms must be positive, got {ts}"),
+            ));
+        }
+        if eff_now > 0 {
+            let max_ts = eff_now.saturating_add(MAX_COS_SNOOZE_HORIZON_MS);
+            if ts > max_ts {
+                return Err(CosError::at(
+                    CosErrorCode::OutOfBounds,
+                    "snoozed_until_ms",
+                    format!("snoozed_until_ms {ts} exceeds maximum 365-day horizon ({max_ts})"),
+                ));
+            }
+        }
+    }
+    if let Some(Some(ts)) = req.resolved_at_ms {
+        if ts <= 0 {
+            return Err(CosError::at(
+                CosErrorCode::OutOfBounds,
+                "resolved_at_ms",
+                format!("resolved_at_ms must be positive, got {ts}"),
+            ));
+        }
+    }
+    let next_resolved = match req.resolved_at_ms {
+        Some(v) => v,
+        None => node.body.get("resolved_at_ms").and_then(Value::as_i64),
+    };
+    let next_snoozed = if next_resolved.is_some() && req.snoozed_until_ms.is_none() {
+        None
+    } else {
+        match req.snoozed_until_ms {
+            Some(v) => v,
+            None => node.body.get("snoozed_until_ms").and_then(Value::as_i64),
+        }
+    };
+    let next_status = if next_resolved.is_some() {
+        "resolved"
+    } else if next_snoozed.is_some_and(|ts| ts > eff_now) {
+        "snoozed"
+    } else {
+        "open"
+    };
+    let mut patch = Map::new();
+    if req.resolved_at_ms.is_some() {
+        patch.insert(
+            "resolved_at_ms".into(),
+            next_resolved.map_or(Value::Null, Value::from),
+        );
+    }
+    if req.snoozed_until_ms.is_some()
+        || (next_resolved.is_some()
+            && node
+                .body
+                .get("snoozed_until_ms")
+                .is_some_and(|v| !v.is_null()))
+    {
+        patch.insert(
+            "snoozed_until_ms".into(),
+            next_snoozed.map_or(Value::Null, Value::from),
+        );
+    }
+    patch.insert("updated_at_ms".into(), Value::from(eff_now.max(0)));
+
+    let mut pre = vec![Precondition::NodeVersion {
+        id: node.id.clone(),
+        expected: node.version,
+    }];
+    let mut ops = vec![CommitOp::PatchNode {
+        id: node.id.clone(),
+        patch: Value::Object(patch),
+        actor: caller.clone(),
+    }];
+    append_status_tag_ops(&node, next_status, &caller, &mut ops);
+    let mut touched_ids = vec![node.id.clone()];
+
+    if next_resolved.is_some() {
+        append_clear_waits_ops(store, &node, &caller, "resolved", is_wait_tag, false, &mut ops)?;
+        let close_reason = req
+            .reason
+            .as_deref()
+            .map(|r| truncate_text(r.trim(), MAX_DESCRIPTION_BYTES))
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| "commitment resolved".to_string());
+        let dst = Handle::Node(node.id.clone()).as_str();
+        let edges = store
+            .edge_list_kind(None, Some(&dst), Some(EDGE_KIND_INBOX_FOR))
+            .map_err(|msg| CosError::at(CosErrorCode::StoreError, &node.id, msg))?;
+        let mut seen = BTreeSet::new();
+        for edge in edges.into_iter().take(MAX_COCKPIT_QUERY_LIMIT) {
+            if !seen.insert(edge.src.clone()) {
+                continue;
+            }
+            if let Some(inbox_node) = read_live_node(store, &edge.src)? {
+                if append_cancel_pending_inbox_ops(
+                    store,
+                    &inbox_node,
+                    &caller,
+                    &close_reason,
+                    eff_now,
+                    is_wait_tag,
+                    (&mut pre, &mut ops),
+                )? {
+                    touched_ids.push(inbox_node.id);
+                }
+            }
+        }
+    }
+
+    let detail = json!({
+        "commitment_id": node.id,
+        "status": next_status,
+        "resolved_at_ms": next_resolved,
+        "snoozed_until_ms": next_snoozed,
+    });
+    ops.push(CommitOp::EmitEvent {
+        kind: EVENT_COMMITMENT_UPDATED.to_string(),
+        actor: caller.clone(),
+        target: format!("node:{}", node.id),
+        payload: detail.clone(),
+    });
+    let meta = directive_meta_for(req.client_op_id.as_deref())?;
+    let res = store
+        .commit_with_meta(&caller, &pre, &ops, &meta)
+        .map_err(|err| map_commit_err(cid, err))?;
+    let op_id = req
+        .client_op_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("cos-commit-{}", res.head_seq));
+    Ok(CosControlResp {
+        ok: true,
+        action: CMD_COS_COMMITMENT_UPDATE.to_string(),
+        changed: true,
+        receipt: ProofReceipt {
+            op_id,
+            store_seq: res.head_seq,
+            door: DoorClass::TwoWay,
+            actor: caller,
+            touched_ids,
+            undo: None,
+        },
+        detail,
+    })
+}
+
+fn cmd_err_approval(msg: impl Into<String>) -> AgentCommandError {
+    AgentCommandError::new(E_APPROVAL_REQUIRED, msg.into())
+}
+
+fn cmd_err_invalid(msg: impl Into<String>) -> AgentCommandError {
+    AgentCommandError::new(E_INVALID_COMMAND, msg.into())
+}
+
+fn cmd_err_failed(msg: impl Into<String>) -> AgentCommandError {
+    AgentCommandError::new(E_HANDLER_FAILED, msg.into())
+}
+
+fn map_cos_cmd_err(err: CosError) -> AgentCommandError {
+    match err.code {
+        CosErrorCode::ApprovalRequired
+        | CosErrorCode::PolicyViolation
+        | CosErrorCode::TaintBlocked
+        | CosErrorCode::IfcViolation => cmd_err_approval(err.to_string()),
+        CosErrorCode::InvalidField | CosErrorCode::OutOfBounds | CosErrorCode::ParseError => {
+            cmd_err_invalid(err.to_string())
+        }
+        CosErrorCode::CasConflict => AgentCommandError::new(E_HANDLER_FAILED, err.to_string())
+            .with_details(json!({ "status": 409, "code": "conflict" })),
+        CosErrorCode::NotFound => AgentCommandError::new(E_HANDLER_FAILED, err.to_string())
+            .with_details(json!({ "status": 404, "code": "not_found" })),
+        _ => cmd_err_failed(err.to_string()),
+    }
+}
+
+fn actor_node_revoked(node: &Node) -> bool {
+    node.deleted || REVOKED_NODE_TAGS.iter().any(|t| has_tag_ci(node, t))
+}
+
+fn verify_active_human_directive(
+    store: &dyn StoreBackend,
+    principal: &str,
+) -> Result<String, AgentCommandError> {
+    let clean = principal.trim();
+    if !is_human_principal(clean) {
+        return Err(cmd_err_approval(format!(
+            "cos command requires a canonical human:* principal (got '{clean}')"
+        )));
+    }
+    let exact = store
+        .node_get(clean)
+        .map_err(|e| cmd_err_approval(format!("actor lookup failed: {e}")))?;
+    let lower_id = clean.to_ascii_lowercase();
+    let lower = if lower_id != clean {
+        store
+            .node_get(&lower_id)
+            .map_err(|e| cmd_err_approval(format!("actor lookup failed: {e}")))?
+    } else {
+        None
+    };
+    if exact.as_ref().is_some_and(actor_node_revoked)
+        || lower.as_ref().is_some_and(actor_node_revoked)
+    {
+        return Err(cmd_err_approval(format!("human actor '{clean}' is revoked")));
+    }
+    if let Some(auth) = resolve_store_members_caller_auth(store, clean)
+        .map_err(|e| cmd_err_approval(format!("store_members lookup failed: {e}")))?
+    {
+        if clean.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL)
+            || auth.privilege != CommitPrivilege::Owner
+            || auth.provenance != Some(CommitProvenance::Directive)
+        {
+            return Err(cmd_err_approval(format!(
+                "human actor '{clean}' lacks active Owner directive authority"
+            )));
+        }
+        return Ok(clean.to_string());
+    }
+    let multi_user = is_effective_multi_user_backend(store)
+        .map_err(|e| cmd_err_approval(format!("tenancy lookup failed: {e}")))?;
+    if multi_user {
+        let is_owner = exact.as_ref().is_some_and(|n| has_tag_ci(n, "role:owner"));
+        if clean.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) || !is_owner {
+            return Err(cmd_err_approval(format!(
+                "human actor '{clean}' is not an active Owner in multi-user store"
+            )));
+        }
+    }
+    Ok(clean.to_string())
+}
+
+fn verify_cos_command_caller(
+    ctx: &CommandContext,
+    store: &dyn StoreBackend,
+    params: &Value,
+    require_one_way: bool,
+) -> Result<String, AgentCommandError> {
+    let raw = store
+        .node_get(&ctx.command_id)
+        .map_err(|e| cmd_err_approval(format!("command lookup failed: {e}")))?
+        .filter(|n| !n.deleted)
+        .ok_or_else(|| cmd_err_approval(format!("command '{}' not found", ctx.command_id)))?;
+    if has_tag_ci(&raw, TAG_ORIGIN_EXTERNAL_STORE) {
+        return Err(cmd_err_approval(format!(
+            "command '{}' has untrusted external-store origin",
+            ctx.command_id
+        )));
+    }
+    let cmd = AgentCommandNode::from_node_and_edges(&raw, &[]).map_err(cmd_err_invalid)?;
+    if cmd.op != ctx.op || cmd.door != ctx.door {
+        return Err(cmd_err_approval(format!(
+            "command '{}' op/door mismatch with execution context",
+            ctx.command_id
+        )));
+    }
+    if require_one_way || ctx.door == DoorClass::OneWay {
+        if ctx.door != DoorClass::OneWay || cmd.door != DoorClass::OneWay {
+            return Err(cmd_err_approval(format!(
+                "command '{}' op '{}' requires door='one_way'",
+                cmd.id, ctx.op
+            )));
+        }
+        verify_one_way_approval_backend(store, &cmd, ctx.now_ms)?;
+        let appr = cmd
+            .approval
+            .as_ref()
+            .ok_or_else(|| cmd_err_approval("missing verified human approval"))?;
+        let approved_by = verify_active_human_directive(store, &appr.approved_by)?;
+        let raw_ref = appr.approval_ref.trim();
+        let lookup_id = raw_ref.strip_prefix("node:").unwrap_or(raw_ref);
+        let ref_is_store_node = raw_ref.starts_with("inbox:")
+            || raw_ref.starts_with("approval:")
+            || raw_ref.starts_with("node:");
+        if let Some(anode) = store
+            .node_get(lookup_id)
+            .map_err(|e| cmd_err_approval(format!("approval node lookup failed: {e}")))?
+        {
+            let op_pinned = anode
+                .body
+                .get("op")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if op_pinned != Some(ctx.op.as_str()) {
+                return Err(cmd_err_approval(format!(
+                    "approval node '{lookup_id}' must pin op '{}'",
+                    ctx.op
+                )));
+            }
+            let expected_sha = sha256_hex_json(params);
+            let psha = anode
+                .body
+                .get("params_sha256")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    cmd_err_approval(format!(
+                        "approval node '{lookup_id}' missing mandatory params_sha256 pin"
+                    ))
+                })?;
+            if !psha.eq_ignore_ascii_case(&expected_sha) {
+                return Err(cmd_err_approval(format!(
+                    "approval node '{lookup_id}' params_sha256 mismatch"
+                )));
+            }
+        } else if ref_is_store_node || !is_human_principal(&cmd.owner) {
+            return Err(cmd_err_approval(format!(
+                "missing required Store approval node '{lookup_id}'"
+            )));
+        }
+        Ok(approved_by)
+    } else {
+        verify_active_human_directive(store, &cmd.owner)
+    }
+}
+
+fn sanitize_cos_params(
+    ctx: &CommandContext,
+    params: &Value,
+) -> Result<Map<String, Value>, AgentCommandError> {
+    let mut obj = params
+        .as_object()
+        .cloned()
+        .ok_or_else(|| cmd_err_invalid("cos command params must be a JSON object"))?;
+    if let Some(prov) = obj.remove("provenance") {
+        if !prov.is_null() {
+            let parsed = prov
+                .as_str()
+                .and_then(CommitProvenance::parse)
+                .unwrap_or(CommitProvenance::UntrustedData);
+            if parsed != CommitProvenance::Directive {
+                return Err(cmd_err_approval(format!(
+                    "cos command rejects non-directive provenance '{}'",
+                    parsed.as_str()
+                )));
+            }
+        }
+    }
+    for key in ["caller_principal", "store_path", "http_envelope", "store_id", "store"] {
+        obj.remove(key);
+    }
+    if !obj.contains_key("client_op_id") {
+        if let Some(ref cid) = ctx.client_op_id {
+            obj.insert("client_op_id".into(), Value::String(cid.clone()));
+        }
+    }
+    Ok(obj)
+}
+
+/// `cos.control` [`CommandHandler`] (`DoorClass::TwoWay`, elevating to `DoorClass::OneWay` with
+/// verified `OneWayApproval` for `approve_draft` and `cancel_run`).
+#[derive(Clone, Copy, Default)]
+pub struct CosControlCommandHandler {
+    is_wait_tag: Option<WaitTagPredicate>,
+}
+
+impl CommandHandler for CosControlCommandHandler {
+    fn op(&self) -> &str {
+        CMD_COS_CONTROL
+    }
+
+    fn min_door(&self) -> DoorClass {
+        DoorClass::TwoWay
+    }
+
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a CommandContext,
+        params: Value,
+    ) -> RefFut<'a, AgentCommandResult> {
+        Box::pin(async move {
+            let store = resolve_command_backend(&ctx.store);
+            let mut obj = sanitize_cos_params(ctx, &params)?;
+            let action_val = obj
+                .get("action")
+                .cloned()
+                .ok_or_else(|| cmd_err_invalid("cos.control requires 'action'"))?;
+            let action: CosControlAction = serde_json::from_value(action_val)
+                .map_err(|e| cmd_err_invalid(format!("invalid cos.control action: {e}")))?;
+            if let Some(target_ref) = obj.remove("target_ref") {
+                match action {
+                    CosControlAction::ApproveDraft
+                    | CosControlAction::RejectDraft
+                    | CosControlAction::EditDraft => {
+                        obj.entry("draft_id").or_insert(target_ref);
+                    }
+                    CosControlAction::PauseRun
+                    | CosControlAction::ResumeRun
+                    | CosControlAction::CancelRun
+                    | CosControlAction::ResetBreaker
+                    | CosControlAction::KickRun => {
+                        obj.entry("run_id").or_insert(target_ref);
+                    }
+                    CosControlAction::PauseScope | CosControlAction::ResumeScope => {
+                        obj.entry("scope_id").or_insert(target_ref);
+                    }
+                }
+            }
+            let caller = verify_cos_command_caller(
+                ctx,
+                store.as_ref(),
+                &params,
+                action.door() == DoorClass::OneWay,
+            )?;
+            obj.insert("caller_principal".into(), Value::String(caller));
+            obj.insert(
+                "provenance".into(),
+                Value::String(CommitProvenance::Directive.as_str().to_string()),
+            );
+            let req: CosControlReq = serde_json::from_value(Value::Object(obj))
+                .map_err(|e| cmd_err_invalid(format!("invalid cos.control params: {e}")))?;
+            let now_ms = if ctx.now_ms > 0 {
+                ctx.now_ms
+            } else {
+                store.now_ms()
+            };
+            let resp = handle_cos_control_with_wait_tag_filter(
+                store.as_ref(),
+                &req,
+                now_ms,
+                self.is_wait_tag,
+            )
+            .map_err(map_cos_cmd_err)?;
+            serde_json::to_value(resp)
+                .map_err(|e| cmd_err_failed(format!("encode cos.control resp: {e}")))
+        })
+    }
+}
+
+/// `cos.commitment.update` [`CommandHandler`] (`DoorClass::TwoWay`).
+#[derive(Clone, Copy, Default)]
+pub struct CosCommitmentUpdateCommandHandler {
+    is_wait_tag: Option<WaitTagPredicate>,
+}
+
+impl CommandHandler for CosCommitmentUpdateCommandHandler {
+    fn op(&self) -> &str {
+        CMD_COS_COMMITMENT_UPDATE
+    }
+
+    fn min_door(&self) -> DoorClass {
+        DoorClass::TwoWay
+    }
+
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a CommandContext,
+        params: Value,
+    ) -> RefFut<'a, AgentCommandResult> {
+        Box::pin(async move {
+            let store = resolve_command_backend(&ctx.store);
+            let mut obj = sanitize_cos_params(ctx, &params)?;
+            if let Some(target_ref) = obj.remove("target_ref") {
+                obj.entry("commitment_id").or_insert(target_ref);
+            }
+            let caller = verify_cos_command_caller(ctx, store.as_ref(), &params, false)?;
+            obj.insert("caller_principal".into(), Value::String(caller));
+            obj.insert(
+                "provenance".into(),
+                Value::String(CommitProvenance::Directive.as_str().to_string()),
+            );
+            let req: CosCommitmentUpdateReq = serde_json::from_value(Value::Object(obj))
+                .map_err(|e| cmd_err_invalid(format!("invalid cos.commitment.update params: {e}")))?;
+            let now_ms = if ctx.now_ms > 0 {
+                ctx.now_ms
+            } else {
+                store.now_ms()
+            };
+            let resp = handle_cos_commitment_update_with_wait_tag_filter(
+                store.as_ref(),
+                &req,
+                now_ms,
+                self.is_wait_tag,
+            )
+            .map_err(map_cos_cmd_err)?;
+            serde_json::to_value(resp)
+                .map_err(|e| cmd_err_failed(format!("encode cos.commitment.update resp: {e}")))
+        })
+    }
+}
+
+/// Registers `cos.control` and `cos.commitment.update` [`CommandHandler`]s on `registry`.
+pub fn register_cos_command_handlers(
+    registry: &mut dyn CommandHandlerRegistry,
+) -> Result<(), String> {
+    registry.register(Arc::new(CosControlCommandHandler::default()))?;
+    registry.register(Arc::new(CosCommitmentUpdateCommandHandler::default()))?;
+    Ok(())
+}
+
+/// Registers `cos.control` and `cos.commitment.update` [`CommandHandler`]s on `registry` with a
+/// host-supplied [`WaitTagPredicate`] (e.g. from `packages/swarm`) for same-commit wait-tag
+/// stripping.
+pub fn register_cos_command_handlers_with_wait_tag_filter(
+    registry: &mut dyn CommandHandlerRegistry,
+    is_wait_tag: WaitTagPredicate,
+) -> Result<(), String> {
+    registry.register(Arc::new(CosControlCommandHandler {
+        is_wait_tag: Some(is_wait_tag),
+    }))?;
+    registry.register(Arc::new(CosCommitmentUpdateCommandHandler {
+        is_wait_tag: Some(is_wait_tag),
+    }))?;
+    Ok(())
 }

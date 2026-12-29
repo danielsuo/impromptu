@@ -20,11 +20,13 @@ pub mod tools;
 pub mod types;
 
 pub use after_commit::{
+    cancel_terminal_task_decisions, reconcile_protected_root_grant_decisions,
     register_tasks_after_commit, register_tasks_after_commit_with_config,
     HumanReplyWaitAfterCommitHandler, HumanReplyWaitDelegate, ReviewGateAfterCommitHandler,
     ReviewGateAfterConfig, ReviewGateMode, TaskLinkedReviewInboxAfterCommitHandler,
-    HANDLER_TASKS_HUMAN_REPLY_WAITS, HANDLER_TASKS_REVIEW_GATE,
-    HANDLER_TASKS_REVIEW_INBOX_RESOLVER,
+    TaskTerminalDecisionAfterCommitHandler, HANDLER_TASKS_HUMAN_REPLY_WAITS,
+    HANDLER_TASKS_REVIEW_GATE, HANDLER_TASKS_REVIEW_INBOX_RESOLVER,
+    HANDLER_TASKS_TERMINAL_DECISIONS,
 };
 pub use command_handlers::{
     register_tasks_command_handlers, TasksNudgeHandler, TasksOrganizeHandler,
@@ -90,9 +92,10 @@ pub use engine::{
     bind_reply_discussion_thread_in_store, bootstrap_legacy_seq_max_in_store, create_task_in_store,
     decide_task_in_store, get_live_task_node_in_store, hydrate_superseded_by_in_store,
     link_task_in_store, node_to_task, now_unix_ms, plan_create_in_store, plan_update_in_store,
-    prepare_task_nudge_in_store, record_task_nudge_in_store, update_task_in_store,
-    upsert_task_seq_if_higher_op_in_store, RecordTaskNudge, TaskEngine, TaskFreshness,
-    TaskNudgeError, TaskNudgePreflight, TaskNudgeReady, TaskUpdatePlan,
+    prepare_task_nudge_in_store, record_task_nudge_in_store, snooze_task_in_store,
+    transition_task_in_store, update_task_in_store, upsert_task_seq_if_higher_op_in_store,
+    RecordTaskNudge, TaskEngine, TaskFreshness, TaskNudgeError, TaskNudgePreflight,
+    TaskNudgeReady, TaskSnoozeReq, TaskUpdatePlan,
 };
 pub use migrate::TaskMigrator;
 pub use organize::{

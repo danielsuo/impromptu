@@ -12,9 +12,10 @@ use crate::conversation::{
 };
 use crate::dedup::EVENT_TAGS_MERGED;
 use crate::edges::workflow::de_null_vec;
+use crate::brief_policy::MAX_BRIEF_SNOOZE_HORIZON_MS;
 use crate::edges::{
-    EDGE_KIND_APPROVES, EDGE_KIND_ASSIGNED_TO,
-    EDGE_KIND_DERIVED_FROM, EDGE_KIND_REQUESTS_CHANGES, TAG_TASK,
+    EDGE_KIND_APPROVES, EDGE_KIND_ASSIGNED_TO, EDGE_KIND_DERIVED_FROM, EDGE_KIND_INBOX_FOR,
+    EDGE_KIND_REQUESTS_CHANGES, EDGE_KIND_RESOLVES, TAG_TASK,
 };
 use crate::review_gate::{STATUS_APPROVED_NAME, STATUS_IN_REVIEW_NAME};
 use crate::store_util::{
@@ -27,10 +28,11 @@ use crate::tool_access_wait::{
 use impromptu_core::{Event, StateFn};
 use impromptu_core::state::node_tag_entries_backend;
 use impromptu_core::state::{
-    is_human_principal, is_store_principal, normalize_tag, validate_id, ActorHandleKind, Caller,
-    CommitError, CommitOp, EdgeKind, EdgeSchema, Handle, Node, NodeTagEntry, Precondition,
-    StoreEvent, StoreRead, StoreReadResult, TypedEdge, DEFAULT_HUMAN_PRINCIPAL, MAX_SNAPSHOT_READS,
-    MAX_TAG_LEN, STORE_PRINCIPAL,
+    apply_json_merge_patch, is_human_principal, is_store_principal, normalize_tag, normalize_tags,
+    validate_id, ActorHandleKind, Caller, CommitError, CommitOp, CommitPrivilege, CommitProvenance,
+    EdgeKind, EdgeSchema, Handle, Node, NodeTagEntry, Precondition, StoreEvent, StoreRead,
+    StoreReadResult, TypedEdge, DEFAULT_HUMAN_PRINCIPAL, MAX_SNAPSHOT_READS, MAX_TAG_LEN,
+    STORE_PRINCIPAL,
 };
 use impromptu_core::state::{
     list_tag_summaries_backend, GraphSchemaProvider, GraphSchemaSink, StoreAfterCommit,
@@ -1358,12 +1360,17 @@ pub fn node_should_clear_waits(tags: &[String], body: &Value) -> bool {
         return false;
     }
     let is_inbox = is_inbox_or_digest(tags);
+    let is_task = tags.iter().any(|t| t == TAG_TASK);
     let is_goal = tags.iter().any(|t| t == "goal");
     let is_diff_comment = tags.iter().any(|t| t == DIFF_COMMENT_TAG);
     let is_diff_review = tags.iter().any(|t| t == DIFF_REVIEW_TAG);
+    if is_task && tags.iter().any(|t| t == "superseded") {
+        return true;
+    }
     let matches_terminal = |raw: &str| {
         let s = raw.trim().to_ascii_lowercase();
         TERMINAL_WAIT_STATUSES.contains(&s.as_str())
+            || (is_task && s == "superseded")
             || (is_goal && matches!(s.as_str(), "shipped" | "canceled"))
             || (is_inbox && TERMINAL_INBOX_STATUSES.contains(&s.as_str()))
             || (is_diff_comment && s == "resolved")
@@ -2169,6 +2176,12 @@ pub struct SetWaitingOnReq {
     /// Remove all `waiting:*` tags on the node.
     #[serde(default)]
     pub clear: bool,
+    /// When clearing a human wait on a `message` linked to an open/clarifying `decision:v1`,
+    /// explicitly cancel that linked decision atomically (human callers only; never sets
+    /// `chosen_option_id`). When `false`, clearing fails closed with a `409` conflict naming
+    /// `decision_id`.
+    #[serde(default)]
+    pub cancel_linked_decision: bool,
     /// Optional concise single-line reason recorded on emitted `wait.*` events.
     #[serde(default)]
     pub reason: Option<String>,
@@ -2225,6 +2238,18 @@ impl WaitingError {
             | Self::Conflict(m)
             | Self::Internal(m) => m,
         }
+    }
+
+    /// Extracts the open linked `decision_id` from a `wait.clear` `409` conflict error, if any.
+    pub fn linked_decision_id(&self) -> Option<&str> {
+        let Self::Conflict(msg) = self else {
+            return None;
+        };
+        if !msg.contains(LINKED_DECISION_CONFLICT_PREFIX) {
+            return None;
+        }
+        let rest = msg.split("(decision_id=").nth(1)?;
+        rest.split(')').next().filter(|s| !s.is_empty())
     }
 }
 
@@ -2535,7 +2560,15 @@ pub fn set_waiting_on_typed(
 
     let claim_op = build_explicit_wait_claim_op(store, &actor, &node, &req)
         .map_err(WaitingError::Internal)?;
-    if delta.is_empty() && attn_ops.is_empty() {
+    let (linked_dec_pre, linked_dec_ops) = plan_linked_decision_wait_clear(
+        store,
+        &actor,
+        &node,
+        &delta,
+        &req,
+        reason.as_deref(),
+    )?;
+    if delta.is_empty() && attn_ops.is_empty() && linked_dec_ops.is_empty() {
         if let Some(op) = claim_op {
             let expected = req.expected_version.unwrap_or(node.version);
             store
@@ -2598,14 +2631,15 @@ pub fn set_waiting_on_typed(
     if let Some(op) = claim_op {
         ops.push(op);
     }
+    ops.extend(linked_dec_ops);
 
     let expected = req.expected_version.unwrap_or(node.version);
+    let mut preconditions = vec![Precondition::NodeVersion { id: node_id.clone(), expected }];
+    if let Some(pre) = linked_dec_pre {
+        preconditions.push(pre);
+    }
     let outcome = store
-        .commit_as(
-            &Caller::new(&actor),
-            &[Precondition::NodeVersion { id: node_id.clone(), expected }],
-            &ops,
-        )
+        .commit_as(&Caller::new(&actor), &preconditions, &ops)
         .map_err(map_waiting_commit_err)?;
     let fresh_node = (!deferred_attention.is_empty())
         .then(|| store.node_get(&node_id).ok().flatten())
@@ -2648,6 +2682,11 @@ fn map_waiting_commit_err(e: CommitError) -> WaitingError {
             WaitingError::Conflict(m)
         }
         CommitError::PermissionDenied(m) => WaitingError::Forbidden(m),
+        CommitError::Vetoed { ref reason, .. }
+            if reason.contains(LINKED_DECISION_CONFLICT_PREFIX) =>
+        {
+            WaitingError::Conflict(reason.clone())
+        }
         CommitError::Vetoed { .. } => WaitingError::Forbidden(e.to_string()),
         CommitError::Validation(m) => WaitingError::Invalid(m),
         CommitError::DepthExceeded { .. } | CommitError::Backend(_) => {
@@ -2823,9 +2862,492 @@ fn resolve_event_reason(ev: &StoreEvent) -> &'static str {
     }
 }
 
+/// Stable marker embedded in `409` (`PreconditionFailed` / [`WaitingError::Conflict`]) errors when
+/// a bare `wait.clear` targets a `message` linked to an open or clarifying `decision:v1`.
+pub const LINKED_DECISION_CONFLICT_PREFIX: &str = "linked_decision_open:";
+
 const TAG_WAITING_ROLE_REVIEWER: &str = "waiting:role:reviewer";
 const TAG_DECISION_V1: &str = "decision:v1";
+const EVENT_DECISION_ANSWERED: &str = "decision.answered";
+const EVENT_DECISION_APPLIED: &str = "decision.applied";
+const EVENT_DECISION_CLOSED: &str = "decision.closed";
+const PROTECTED_ROOT_APPROVALS_NODE_ID: &str = "policy:flywheel.protected_root_approvals";
+const POLICY_KIND_TAG: &str = "kind:policy";
 const MAX_THREAD_REVIEW_WAIT_NODES: usize = 200;
+
+fn linked_decision_conflict_msg(msg_id: &str, decision_id: &str) -> String {
+    format!(
+        "PreconditionFailed: {LINKED_DECISION_CONFLICT_PREFIX} cannot clear wait on message '{msg_id}' while linked decision is open (decision_id={decision_id}); resolve it or pass cancel_linked_decision=true"
+    )
+}
+
+fn decision_status_str(body: &Value) -> Option<String> {
+    non_empty_str(body, "decision_status").map(str::to_ascii_lowercase)
+}
+
+fn is_open_canonical_decision(node: &Node) -> bool {
+    if node.deleted || !is_inbox_or_digest(&node.tags) || !node.has_tag(TAG_DECISION_V1) {
+        return false;
+    }
+    let status_pending = match non_empty_str(&node.body, "status") {
+        Some(s) => s.eq_ignore_ascii_case("pending"),
+        None => node.has_tag("status:pending"),
+    };
+    status_pending
+        && decision_status_str(&node.body)
+            .is_some_and(|st| matches!(st.as_str(), "open" | "clarifying"))
+}
+
+fn is_open_canonical_decision_linked_to(decision: &Node, msg_id: &str) -> bool {
+    if !is_open_canonical_decision(decision) {
+        return false;
+    }
+    decision
+        .body
+        .pointer("/metadata/message_id")
+        .and_then(Value::as_str)
+        .and_then(strip_node_handle)
+        .as_deref()
+        == Some(msg_id)
+}
+
+fn commit_closes_decision(ops: &[CommitOp], decision: &Node) -> bool {
+    let mut body = decision.body.clone();
+    let mut touched = false;
+    for op in ops {
+        match op {
+            CommitOp::PutNode { id: Some(id), body: next, .. } if id.trim() == decision.id => {
+                body = next.clone();
+                touched = true;
+            }
+            CommitOp::PatchNode { id, patch, .. } if id.trim() == decision.id => {
+                if apply_json_merge_patch(&mut body, patch).is_ok() {
+                    touched = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    touched
+        && decision_status_str(&body).is_some_and(|st| {
+            matches!(st.as_str(), "answered" | "resolved" | "cancelled" | "superseded")
+        })
+}
+
+/// Fail-closed `409` (`CommitError::PreconditionFailed`) guard rejecting non-`store` commits that
+/// clear a human wait tag on a `message` bidirectionally linked to an open/clarifying
+/// `decision:v1` without transitioning that decision out of `open`/`clarifying` in the same
+/// commit.
+pub async fn validate_linked_decision_wait_clear_async(
+    caller: &str,
+    ops: &[CommitOp],
+    state: &Option<StateFn>,
+) -> Result<(), CommitError> {
+    if is_store_principal(caller) {
+        return Ok(());
+    }
+    let Some(sf) = state.as_ref() else {
+        return Ok(());
+    };
+    let mut cands: BTreeSet<String> = BTreeSet::new();
+    for op in ops {
+        match op {
+            CommitOp::RemoveTags { id, tags, .. } => {
+                if tags.iter().any(|t| {
+                    WaitTarget::from_tag(t).is_ok_and(|wt| is_human_wait_tag(&wt.to_tag()))
+                }) {
+                    let nid = id.trim();
+                    if !nid.is_empty() {
+                        cands.insert(nid.to_string());
+                    }
+                }
+            }
+            CommitOp::PutNode { id: Some(id), .. } => {
+                let nid = id.trim();
+                if !nid.is_empty() {
+                    cands.insert(nid.to_string());
+                }
+            }
+            CommitOp::PatchNode { id, patch, .. } if patch.get("decision_id").is_some() => {
+                let nid = id.trim();
+                if !nid.is_empty() {
+                    cands.insert(nid.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    if cands.is_empty() {
+        return Ok(());
+    }
+    for nid in &cands {
+        let Some(prev) = read_node(sf, nid)
+            .await
+            .map_err(CommitError::Validation)?
+            .filter(|n| !n.deleted && n.has_tag(MESSAGE_TAG))
+        else {
+            continue;
+        };
+        let Some(dec_id) = non_empty_str(&prev.body, "decision_id").and_then(strip_node_handle)
+        else {
+            continue;
+        };
+        let prev_human: BTreeSet<String> = collect_waiting_tags(&prev.tags)
+            .into_iter()
+            .filter(|t| is_human_wait_tag(t))
+            .collect();
+        if prev_human.is_empty() {
+            continue;
+        }
+        let mut next_human = prev_human.clone();
+        let mut next_dec_id = Some(dec_id.clone());
+        for op in ops {
+            match op {
+                CommitOp::PutNode { id: Some(id), tags, body, .. } if id.trim() == nid => {
+                    if !tags.is_empty() {
+                        next_human = tags
+                            .iter()
+                            .filter_map(|t| WaitTarget::from_tag(t).ok().map(|wt| wt.to_tag()))
+                            .filter(|t| is_human_wait_tag(t))
+                            .collect();
+                    }
+                    next_dec_id = non_empty_str(body, "decision_id").and_then(strip_node_handle);
+                }
+                CommitOp::PatchNode { id, patch, .. }
+                    if id.trim() == nid && patch.get("decision_id").is_some() =>
+                {
+                    next_dec_id = non_empty_str(patch, "decision_id").and_then(strip_node_handle);
+                }
+                CommitOp::AddTags { id, tags, .. } if id.trim() == nid => {
+                    for t in tags {
+                        if let Ok(wt) = WaitTarget::from_tag(t) {
+                            let tag = wt.to_tag();
+                            if is_human_wait_tag(&tag) {
+                                next_human.insert(tag);
+                            }
+                        }
+                    }
+                }
+                CommitOp::RemoveTags { id, tags, .. } if id.trim() == nid => {
+                    for t in tags {
+                        if let Ok(wt) = WaitTarget::from_tag(t) {
+                            next_human.remove(&wt.to_tag());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let clears_human_wait = prev_human.difference(&next_human).next().is_some();
+        let unlinks_decision = next_dec_id.as_deref() != Some(dec_id.as_str());
+        if !clears_human_wait && !unlinks_decision {
+            continue;
+        }
+        let Some(dec) = read_node(sf, &dec_id)
+            .await
+            .map_err(CommitError::Validation)?
+        else {
+            continue;
+        };
+        if is_open_canonical_decision_linked_to(&dec, &prev.id)
+            && !commit_closes_decision(ops, &dec)
+        {
+            return Err(CommitError::PreconditionFailed(linked_decision_conflict_msg(
+                &prev.id, &dec.id,
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validates canonical `snoozed_until_ms` (positive, `<= now_ms + MAX_BRIEF_SNOOZE_HORIZON_MS`)
+/// and revision-fenced `dismissed_at_ms` / `dismissed_rev` (paired positive integers,
+/// `dismissed_rev <= prev_version + 1` when `prev_version` is known) on a notice node body.
+pub fn validate_notice_snooze_dismiss(
+    body: &Value,
+    now_ms: i64,
+    prev_version: Option<u64>,
+) -> Result<(), String> {
+    match body.get("snoozed_until_ms") {
+        None | Some(Value::Null) => {}
+        Some(Value::Number(n)) => {
+            let ts = n
+                .as_i64()
+                .ok_or_else(|| "snoozed_until_ms must be an i64 epoch-ms integer".to_string())?;
+            if ts <= 0 {
+                return Err(format!("snoozed_until_ms must be positive, got {ts}"));
+            }
+            if now_ms > 0 {
+                let max_ts = now_ms.saturating_add(MAX_BRIEF_SNOOZE_HORIZON_MS);
+                if ts > max_ts {
+                    return Err(format!(
+                        "snoozed_until_ms {ts} exceeds maximum 365-day horizon ({max_ts})"
+                    ));
+                }
+            }
+        }
+        Some(_) => return Err("snoozed_until_ms must be an integer or null".into()),
+    }
+    let dismissed_at = match body.get("dismissed_at_ms") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => {
+            let ts = n
+                .as_i64()
+                .ok_or_else(|| "dismissed_at_ms must be an i64 epoch-ms integer".to_string())?;
+            if ts <= 0 {
+                return Err(format!("dismissed_at_ms must be positive, got {ts}"));
+            }
+            Some(ts)
+        }
+        Some(_) => return Err("dismissed_at_ms must be an integer or null".into()),
+    };
+    let dismissed_rev = match body.get("dismissed_rev") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => {
+            let rev = n
+                .as_u64()
+                .ok_or_else(|| "dismissed_rev must be a positive u64 integer".to_string())?;
+            if rev == 0 {
+                return Err("dismissed_rev must be >= 1".into());
+            }
+            if let Some(prev_v) = prev_version {
+                let max_rev = prev_v.saturating_add(1);
+                if rev > max_rev {
+                    return Err(format!(
+                        "dismissed_rev {rev} cannot exceed next node version {max_rev}"
+                    ));
+                }
+            }
+            Some(rev)
+        }
+        Some(_) => return Err("dismissed_rev must be an integer or null".into()),
+    };
+    if dismissed_at.is_some() != dismissed_rev.is_some() {
+        return Err(
+            "dismissed_at_ms and dismissed_rev must be set or cleared together".into(),
+        );
+    }
+    Ok(())
+}
+
+/// Returns `true` when a node's reversible `dismissed_at_ms` / `dismissed_rev` fence still
+/// suppresses its attention notice (auto-resurfacing once `node.version > dismissed_rev` or
+/// `stage_entered_ms > dismissed_at_ms`).
+pub fn is_notice_dismissed(node: &Node) -> bool {
+    let Some(at_ms) = node.body.get("dismissed_at_ms").and_then(Value::as_i64).filter(|&t| t > 0)
+    else {
+        return false;
+    };
+    let Some(rev) = node.body.get("dismissed_rev").and_then(Value::as_u64).filter(|&r| r >= 1)
+    else {
+        return false;
+    };
+    if node.version > rev {
+        return false;
+    }
+    let stage_entered = node.body.get("stage_entered_ms").and_then(Value::as_i64);
+    stage_entered.is_none_or(|s| s <= at_ms)
+}
+
+fn body_touches_notice_fields(val: &Value) -> bool {
+    val.as_object().is_some_and(|o| {
+        o.contains_key("snoozed_until_ms")
+            || o.contains_key("dismissed_at_ms")
+            || o.contains_key("dismissed_rev")
+    })
+}
+
+pub(crate) async fn validate_message_notice_fields_async(
+    ops: &[CommitOp],
+    now_ms: i64,
+    state: &Option<StateFn>,
+) -> Result<(), String> {
+    for op in ops {
+        match op {
+            CommitOp::PutNode { id, tags, body, .. } if body_touches_notice_fields(body) => {
+                let is_msg = tags.iter().any(|t| t.trim().eq_ignore_ascii_case(MESSAGE_TAG));
+                if !is_msg {
+                    continue;
+                }
+                let prev_v = match (id.as_deref().map(str::trim), state.as_ref()) {
+                    (Some(nid), Some(sf)) if !nid.is_empty() => {
+                        Some(read_node(sf, nid).await?.map_or(0, |n| n.version))
+                    }
+                    (None, _) => Some(0),
+                    _ => None,
+                };
+                validate_notice_snooze_dismiss(body, now_ms, prev_v)?;
+            }
+            CommitOp::PatchNode { id, patch, .. } if body_touches_notice_fields(patch) => {
+                let Some(sf) = state.as_ref() else {
+                    continue;
+                };
+                let nid = id.trim();
+                let Some(prev) = read_node(sf, nid)
+                    .await?
+                    .filter(|n| !n.deleted && n.has_tag(MESSAGE_TAG))
+                else {
+                    continue;
+                };
+                let mut merged = prev.body.clone();
+                apply_json_merge_patch(&mut merged, patch)?;
+                validate_notice_snooze_dismiss(&merged, now_ms, Some(prev.version))?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn plan_linked_decision_wait_clear(
+    store: &dyn StoreBackend,
+    actor: &str,
+    node: &Node,
+    delta: &WaitTagDelta,
+    req: &SetWaitingOnReq,
+    reason: Option<&str>,
+) -> Result<(Option<Precondition>, Vec<CommitOp>), WaitingError> {
+    if is_store_principal(actor) || !node.has_tag(MESSAGE_TAG) {
+        return Ok((None, Vec::new()));
+    }
+    let removes_human = delta.removed.iter().any(|t| is_human_wait_tag(t));
+    if !removes_human && !req.clear {
+        return Ok((None, Vec::new()));
+    }
+    let Some(dec_id) = non_empty_str(&node.body, "decision_id").and_then(strip_node_handle) else {
+        return Ok((None, Vec::new()));
+    };
+    let Some(dec) = store
+        .node_get(&dec_id)
+        .map_err(|e| WaitingError::Internal(e.to_string()))?
+        .filter(|d| is_open_canonical_decision_linked_to(d, &node.id))
+    else {
+        return Ok((None, Vec::new()));
+    };
+    if !req.cancel_linked_decision {
+        return Err(WaitingError::Conflict(linked_decision_conflict_msg(
+            &node.id, &dec.id,
+        )));
+    }
+    if !is_human_principal(actor) {
+        return Err(WaitingError::Forbidden(format!(
+            "only an authorized human caller may cancel linked decision '{}' via cancel_linked_decision",
+            dec.id
+        )));
+    }
+    let (multi_user, privilege, provenance) =
+        crate::commit_policy::resolve_human_auth_in_store(store, actor)
+            .map_err(WaitingError::Forbidden)?;
+    if provenance == Some(CommitProvenance::UntrustedData)
+        || (multi_user && actor.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL))
+    {
+        return Err(WaitingError::Forbidden(format!(
+            "caller '{actor}' is not authorized to cancel linked decision '{}'",
+            dec.id
+        )));
+    }
+    let now_ms = store.now_ms();
+    let prev_st = decision_status_str(&dec.body).unwrap_or_else(|| "open".to_string());
+    let close_reason = reason.unwrap_or("cancelled via wait.clear");
+    let mut next_body = dec.body.clone();
+    let obj = next_body.as_object_mut().ok_or_else(|| {
+        WaitingError::Internal(format!("decision '{}' body must be a JSON object", dec.id))
+    })?;
+    obj.insert("status".into(), json!("cancelled"));
+    obj.insert("decision_status".into(), json!("cancelled"));
+    obj.insert("close_reason".into(), json!(close_reason));
+    obj.insert("closed_at_ms".into(), json!(now_ms));
+    obj.insert("closed_by".into(), json!(actor));
+    // Never fabricate an answer or `chosen_option_id` when cancelling via `wait.clear`.
+    let dec_cur_waits = collect_waiting_tags(&dec.tags);
+    let dec_delta =
+        WaitTagDelta::from_sets(&dec_cur_waits, &BTreeSet::new()).map_err(WaitingError::Invalid)?;
+    let can_delete_awaits = !multi_user || privilege == CommitPrivilege::Owner;
+    let mut raw_tags: Vec<String> = dec
+        .tags
+        .iter()
+        .filter(|t| {
+            !(t.starts_with("status:")
+                || is_attention_tag(t)
+                || (can_delete_awaits && is_waiting_tag(t)))
+        })
+        .cloned()
+        .collect();
+    raw_tags.push("status:cancelled".to_string());
+    let next_tags = normalize_tags(&raw_tags).map_err(WaitingError::Invalid)?;
+    let mut handles = vec![format!("node:{}", dec.id)];
+    if let Some(req_by) = non_empty_str(&dec.body, "requested_by") {
+        if !handles.iter().any(|h| h == req_by) {
+            handles.push(req_by.to_string());
+        }
+    }
+    let mut ops = vec![
+        CommitOp::PutNode {
+            id: Some(dec.id.clone()),
+            tags: next_tags,
+            owner: dec.owner.clone(),
+            body: next_body,
+        },
+        CommitOp::EmitEvent {
+            kind: EVENT_DECISION_CLOSED.to_string(),
+            actor: actor.to_string(),
+            target: dec.id.clone(),
+            payload: json!({
+                "node_id": dec.id,
+                "request_id": dec.id,
+                "status": "cancelled",
+                "prev_decision_status": prev_st,
+                "decision_status": "cancelled",
+                "close_reason": close_reason,
+                "actor": actor,
+                "at_ms": now_ms,
+                "handles": handles,
+            }),
+        },
+    ];
+    if can_delete_awaits {
+        let (dec_sources, _) = if dec_delta.removed.is_empty() {
+            (BTreeMap::new(), BTreeMap::new())
+        } else {
+            load_wait_and_attention_tag_sources(store, &dec.id)
+        };
+        let already_removing: BTreeSet<String> = dec_delta
+            .removed
+            .iter()
+            .filter_map(|t| wait_tag_to_actor_handle(t).map(|h| h.as_str()))
+            .collect();
+        let existing_edges = store
+            .edge_list_kind(Some(&dec.id), None, Some(EDGE_KIND_AWAITS))
+            .map_err(WaitingError::Internal)?;
+        for edge in existing_edges {
+            if !already_removing.contains(&edge.dst) {
+                if let Ok(dst) = Handle::parse(&edge.dst) {
+                    ops.push(CommitOp::DeleteEdge {
+                        actor: actor.to_string(),
+                        src: dec.id.clone(),
+                        dst,
+                        kind: Some(EDGE_KIND_AWAITS.to_string()),
+                    });
+                }
+            }
+        }
+        let fallback = node_wait_requester(&dec);
+        ops.extend(dec_delta.event_ops(&WaitEventCtx {
+            node_id: &dec.id,
+            actor,
+            resolved_by: Some(actor),
+            open_reason: None,
+            resolve_reason: Some(close_reason),
+            tag_sources: Some(&dec_sources),
+            fallback_requester: fallback.as_deref(),
+            wake_via_lifecycle: !delta.removed.is_empty(),
+        }));
+    }
+    Ok((
+        Some(Precondition::NodeVersion { id: dec.id, expected: dec.version }),
+        ops,
+    ))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WaitClearScope<'a> {
@@ -3090,9 +3612,634 @@ async fn append_linked_decision_message_clear(
         return Ok(());
     }
     let suppress_dup_wake = plan.has_wait_resolved_event();
-    let ops =
+    let mut ops =
         plan_clear_waits_ops(&msg, sf, resolved_by, reason, scope, suppress_dup_wake).await?;
+    if decision_status_str(&decision.body)
+        .is_some_and(|st| matches!(st.as_str(), "answered" | "resolved"))
+    {
+        let dst = Handle::Node(msg.id.clone());
+        let existing = read_edges(
+            sf,
+            &format!(
+                "edges?src={}&dst={}&kind={EDGE_KIND_RESOLVES}",
+                decision.id,
+                dst.as_str()
+            ),
+        )
+        .await?;
+        if existing.is_empty() {
+            ops.push(CommitOp::PutEdge {
+                actor: STORE_PRINCIPAL.to_string(),
+                src: decision.id.clone(),
+                dst,
+                kind: Some(EDGE_KIND_RESOLVES.to_string()),
+            });
+        }
+    }
     plan.push_node_ops(&msg, ops);
+    Ok(())
+}
+
+async fn collect_task_non_human_reviewer_wait_tags(task: &Node, sf: &StateFn) -> Vec<String> {
+    let mut tags = BTreeSet::new();
+    tags.insert(TAG_WAITING_ROLE_REVIEWER.to_string());
+    if let Some(arr) = task.body.get("reviewers").and_then(Value::as_array) {
+        for raw in arr.iter().filter_map(Value::as_str) {
+            let trimmed = raw.trim().trim_start_matches('@').trim();
+            if trimmed.is_empty()
+                || is_human_principal(trimmed)
+                || trimmed.eq_ignore_ascii_case("human")
+                || trimmed.eq_ignore_ascii_case("role:human")
+            {
+                continue;
+            }
+            if let Some(tag) = resolve_actor_wait_tag_async(sf, trimmed).await {
+                if !is_human_wait_tag(&tag) {
+                    tags.insert(tag);
+                }
+            }
+        }
+    }
+    tags.into_iter().collect()
+}
+
+fn is_external_store_origin_tags(tags: &[String]) -> bool {
+    tags.iter().any(|t| t.trim().eq_ignore_ascii_case("origin:external_store"))
+}
+
+fn is_protected_root_grant_label(label: &str, valid_roots: &[&str]) -> bool {
+    if valid_roots.is_empty() {
+        return false;
+    }
+    if matches!(label, "protected-root-grant" | "protected-root-approval") {
+        return true;
+    }
+    valid_roots.iter().any(|r| {
+        label == format!("{r}-root-grant")
+            || label == format!("protected-root-grant:{r}")
+            || label == format!("protected-root-approval:{r}")
+    })
+}
+
+/// Returns `true` when `tag` is a canonical `waiting:external:*` tag matching the protected-root
+/// grant grammar for `roots` (optionally narrowed by `explicit_wait_target`), never matching
+/// unrelated `waiting:external:*` or actor/role wait tags.
+pub fn is_matching_protected_root_wait_tag(
+    tag: &str,
+    roots: &[&str],
+    explicit_wait_target: Option<&str>,
+) -> bool {
+    let Ok(wt) = WaitTarget::from_tag(tag) else {
+        return false;
+    };
+    if wt.kind() != WaitTargetKind::External {
+        return false;
+    }
+    let label = wt.id();
+    let valid_roots: Vec<&str> = roots
+        .iter()
+        .copied()
+        .filter_map(|r| match r.trim().to_ascii_lowercase().as_str() {
+            "core" => Some("core"),
+            "imp" => Some("imp"),
+            _ => None,
+        })
+        .collect();
+    if !is_protected_root_grant_label(label, &valid_roots) {
+        return false;
+    }
+    if let Some(raw) = explicit_wait_target.map(str::trim).filter(|s| !s.is_empty()) {
+        let low = raw.to_ascii_lowercase();
+        let bare = low.strip_prefix(WAITING_TAG_PREFIX).unwrap_or(&low);
+        return bare
+            .strip_prefix("external:")
+            .is_some_and(|want| !want.is_empty() && want == label);
+    }
+    true
+}
+
+#[derive(Debug, Clone)]
+struct ParsedPolicyGrant {
+    task_id: String,
+    origin_message_id: String,
+    roots: Vec<String>,
+    option_id: Option<String>,
+    wait_target: Option<String>,
+}
+
+fn parse_policy_grant_value(val: &Value) -> Option<ParsedPolicyGrant> {
+    let obj = val.as_object()?;
+    let task_id = obj.get("task_id")?.as_str()?.trim();
+    let origin_message_id = obj.get("origin_message_id")?.as_str()?.trim();
+    if task_id.is_empty() || origin_message_id.is_empty() {
+        return None;
+    }
+    let mut roots = Vec::new();
+    for item in obj.get("roots")?.as_array()? {
+        let r = item.as_str()?.trim().to_ascii_lowercase();
+        if !matches!(r.as_str(), "core" | "imp") {
+            return None;
+        }
+        if !roots.contains(&r) {
+            roots.push(r);
+        }
+    }
+    if roots.is_empty() {
+        return None;
+    }
+    let option_id = obj
+        .get("option_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let wait_target = obj
+        .get("wait_target")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some(ParsedPolicyGrant {
+        task_id: task_id.to_string(),
+        origin_message_id: origin_message_id.to_string(),
+        roots,
+        option_id,
+        wait_target,
+    })
+}
+
+fn parse_live_policy_grants(node: &Node) -> Option<BTreeMap<String, ParsedPolicyGrant>> {
+    if node.deleted {
+        return None;
+    }
+    let tags = normalize_tags(&node.tags).ok()?;
+    if tags.len() != 1 || tags[0] != POLICY_KIND_TAG {
+        return None;
+    }
+    let ver = match node.body.get("schema_version") {
+        None => 1,
+        Some(v) => v.as_u64()?,
+    };
+    if ver != 1 {
+        return None;
+    }
+    let mut out = BTreeMap::new();
+    for raw in node.body.get("grants")?.as_array()? {
+        let g = parse_policy_grant_value(raw)?;
+        out.insert(g.task_id.clone(), g);
+    }
+    Some(out)
+}
+
+fn grant_covers(live: &ParsedPolicyGrant, want: &ParsedPolicyGrant) -> bool {
+    live.task_id == want.task_id
+        && live.origin_message_id == want.origin_message_id
+        && want.roots.iter().all(|r| live.roots.contains(r))
+}
+
+fn build_decision_applied_ops(
+    dec: &Node,
+    actor: &str,
+    now_ms: i64,
+    note: &str,
+) -> Vec<CommitOp> {
+    let status = non_empty_str(&dec.body, "status").unwrap_or("responded");
+    let mut handles = vec![format!("node:{}", dec.id)];
+    if let Some(req_by) = non_empty_str(&dec.body, "requested_by") {
+        if !handles.iter().any(|h| h == req_by) {
+            handles.push(req_by.to_string());
+        }
+    }
+    vec![
+        CommitOp::PatchNode {
+            id: dec.id.clone(),
+            patch: json!({
+                "decision_status": "resolved",
+                "decision_resolved_at_ms": now_ms,
+                "decision_resolved_by": actor,
+                "resolution_note": note,
+            }),
+            actor: actor.to_string(),
+        },
+        CommitOp::EmitEvent {
+            kind: EVENT_DECISION_APPLIED.to_string(),
+            actor: actor.to_string(),
+            target: dec.id.clone(),
+            payload: json!({
+                "node_id": dec.id,
+                "request_id": dec.id,
+                "status": status,
+                "prev_decision_status": "answered",
+                "decision_status": "resolved",
+                "actor": actor,
+                "at_ms": now_ms,
+                "handles": handles,
+            }),
+        },
+    ]
+}
+
+fn plan_clear_exact_waits_sync(
+    store: &dyn StoreBackend,
+    node: &Node,
+    actor: &str,
+    resolved_by: &str,
+    reason: &str,
+    remove_pred: impl Fn(&str) -> bool,
+) -> Result<Vec<CommitOp>, String> {
+    let cur = collect_waiting_tags(&node.tags);
+    let desired: BTreeSet<String> = cur.iter().filter(|t| !remove_pred(t)).cloned().collect();
+    let delta = WaitTagDelta::from_sets(&cur, &desired)?;
+    if delta.is_empty() {
+        return Ok(Vec::new());
+    }
+    let remaining_has_human = delta.remaining.iter().any(|t| is_human_wait_tag(t));
+    let attn_ops =
+        plan_attention_tag_ops(node, actor, None, remaining_has_human, delta.remaining.is_empty());
+    let (tag_sources, _) = load_wait_and_attention_tag_sources(store, &node.id);
+    let fallback = node_wait_requester(node);
+    let mut ops = delta.tag_ops(&node.id, actor);
+    ops.extend(attn_ops);
+    ops.extend(delta.event_ops(&WaitEventCtx {
+        node_id: &node.id,
+        actor,
+        resolved_by: Some(resolved_by),
+        open_reason: None,
+        resolve_reason: Some(reason),
+        tag_sources: Some(&tag_sources),
+        fallback_requester: fallback.as_deref(),
+        wake_via_lifecycle: false,
+    }));
+    Ok(ops)
+}
+
+/// Executes step 2 of the RBAC-preserving two-step `policy_grant` transition idempotently:
+/// verifies the matching grant is live in `policy:flywheel.protected_root_approvals` (otherwise
+/// returning an error and leaving `decision_id` `answered`), clears **only** the matching
+/// `waiting:external:*` grant wait on `task_id` (preserving unrelated `waiting:external:*` and
+/// `waiting:*` tags), clears matching human decision waits on `origin_message_id` when linked to
+/// `decision_id`, writes `inbox --resolves--> node:<task_id>`, and advances `answered -> resolved`
+/// (`decision.applied`). Returns `Ok(true)` when a commit ran, `Ok(false)` on idempotent no-op.
+pub fn apply_policy_grant_follow_up(
+    store: &dyn StoreBackend,
+    caller: &Caller,
+    decision_id: &str,
+) -> Result<bool, String> {
+    let actor = impromptu_core::state::canonical_caller_principal(&caller.principal)?;
+    let dec = store
+        .node_get(decision_id)?
+        .filter(|n| !n.deleted && is_inbox_or_digest(&n.tags) && n.has_tag(TAG_DECISION_V1))
+        .ok_or_else(|| format!("canonical decision '{decision_id}' not found"))?;
+    if is_external_store_origin_tags(&dec.tags) {
+        return Err(format!(
+            "decision '{decision_id}' carries 'origin:external_store' and cannot apply policy_grant follow-up"
+        ));
+    }
+    let spec = dec
+        .body
+        .pointer("/metadata/policy_grant")
+        .and_then(parse_policy_grant_value)
+        .ok_or_else(|| {
+            format!("decision '{decision_id}' lacks a valid typed metadata.policy_grant")
+        })?;
+    let policy_node = store
+        .node_get(PROTECTED_ROOT_APPROVALS_NODE_ID)?
+        .filter(|n| !n.deleted)
+        .ok_or_else(|| {
+            format!(
+                "decision '{decision_id}' remains unanswered/unapplied: '{PROTECTED_ROOT_APPROVALS_NODE_ID}' is absent"
+            )
+        })?;
+    let grants = parse_live_policy_grants(&policy_node).ok_or_else(|| {
+        format!("'{PROTECTED_ROOT_APPROVALS_NODE_ID}' is invalid or malformed")
+    })?;
+    if !grants.get(&spec.task_id).is_some_and(|live| grant_covers(live, &spec)) {
+        return Err(format!(
+            "decision '{decision_id}' remains unapplied: matching grant for '{}' is absent from '{PROTECTED_ROOT_APPROVALS_NODE_ID}'",
+            spec.task_id
+        ));
+    }
+    let dec_status = decision_status_str(&dec.body).unwrap_or_default();
+    if !matches!(dec_status.as_str(), "answered" | "resolved") {
+        return Err(format!(
+            "decision '{decision_id}' must be 'answered' or 'resolved' for policy_grant follow-up (got '{dec_status}')"
+        ));
+    }
+    if let Some(ref want_opt) = spec.option_id {
+        if non_empty_str(&dec.body, "chosen_option_id") != Some(want_opt.as_str()) {
+            return Err(format!(
+                "decision '{decision_id}' chosen_option_id does not match policy_grant option_id '{want_opt}'"
+            ));
+        }
+    }
+    let now_ms = store.now_ms();
+    let root_refs: Vec<&str> = spec.roots.iter().map(String::as_str).collect();
+    let mut plan = WaitAfterPlan::default();
+    if let Some(task) = store
+        .node_get(&spec.task_id)?
+        .filter(|n| !n.deleted && n.has_tag(TAG_TASK))
+    {
+        let task_ops = plan_clear_exact_waits_sync(
+            store,
+            &task,
+            &actor,
+            &actor,
+            WAIT_REASON_DECIDED,
+            |tag| {
+                is_matching_protected_root_wait_tag(tag, &root_refs, spec.wait_target.as_deref())
+            },
+        )?;
+        plan.push_node_ops(&task, task_ops);
+    }
+    if let Some(msg) = store
+        .node_get(&spec.origin_message_id)?
+        .filter(|n| !n.deleted && n.has_tag(MESSAGE_TAG))
+    {
+        let linked = non_empty_str(&msg.body, "decision_id").and_then(strip_node_handle);
+        if linked.as_deref() == Some(dec.id.as_str()) {
+            let msg_ops = plan_clear_exact_waits_sync(
+                store,
+                &msg,
+                &actor,
+                &actor,
+                WAIT_REASON_DECIDED,
+                is_human_wait_tag,
+            )?;
+            plan.push_node_ops(&msg, msg_ops);
+        }
+    }
+    let mut dec_ops = Vec::new();
+    if dec_status == "answered" {
+        let note = format!("protected-root grant recorded for {}", spec.task_id);
+        dec_ops.extend(build_decision_applied_ops(&dec, &actor, now_ms, &note));
+    }
+    let dst = Handle::Node(spec.task_id.clone());
+    if store
+        .edge_list_kind(Some(&dec.id), Some(&dst.as_str()), Some(EDGE_KIND_RESOLVES))?
+        .is_empty()
+    {
+        dec_ops.push(CommitOp::PutEdge {
+            actor: actor.clone(),
+            src: dec.id.clone(),
+            dst,
+            kind: Some(EDGE_KIND_RESOLVES.to_string()),
+        });
+    }
+    plan.push_node_ops(&dec, dec_ops);
+    if plan.ops.is_empty() {
+        return Ok(false);
+    }
+    store
+        .commit_as(caller, &plan.preconditions, &plan.ops)
+        .map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+async fn reconcile_policy_grant_after_commit(
+    policy_node: &Node,
+    sf: &StateFn,
+    resolved_by: &str,
+    now_ms: i64,
+) -> Result<Option<Event>, String> {
+    let Some(grants) = parse_live_policy_grants(policy_node) else {
+        return Ok(None);
+    };
+    let mut plan = WaitAfterPlan::default();
+    for grant in grants.values() {
+        let dst = Handle::Node(grant.task_id.clone());
+        let inbox_edges = read_edges(
+            sf,
+            &format!("edges?dst={}&kind={EDGE_KIND_INBOX_FOR}", dst.as_str()),
+        )
+        .await?;
+        let mut explicit_targets: Vec<String> = Vec::new();
+        for edge in inbox_edges.into_iter().take(MAX_THREAD_REVIEW_WAIT_NODES) {
+            let Some(dec) = read_node(sf, &edge.src).await?.filter(|n| {
+                !n.deleted
+                    && is_inbox_or_digest(&n.tags)
+                    && n.has_tag(TAG_DECISION_V1)
+                    && !is_external_store_origin_tags(&n.tags)
+            }) else {
+                continue;
+            };
+            let Some(spec) = dec
+                .body
+                .pointer("/metadata/policy_grant")
+                .and_then(parse_policy_grant_value)
+            else {
+                continue;
+            };
+            if !grant_covers(grant, &spec) {
+                continue;
+            }
+            let st = decision_status_str(&dec.body).unwrap_or_default();
+            let option_matches = spec
+                .option_id
+                .as_deref()
+                .is_none_or(|oid| non_empty_str(&dec.body, "chosen_option_id") == Some(oid));
+            if matches!(st.as_str(), "answered" | "resolved") && option_matches {
+                if let Some(ref wt) = spec.wait_target {
+                    explicit_targets.push(wt.clone());
+                }
+            }
+            if st == "answered" && option_matches {
+                let note = format!("protected-root grant recorded for {}", grant.task_id);
+                let mut dec_ops = build_decision_applied_ops(&dec, STORE_PRINCIPAL, now_ms, &note);
+                let existing = read_edges(
+                    sf,
+                    &format!(
+                        "edges?src={}&dst={}&kind={EDGE_KIND_RESOLVES}",
+                        dec.id,
+                        dst.as_str()
+                    ),
+                )
+                .await?;
+                if existing.is_empty() {
+                    dec_ops.push(CommitOp::PutEdge {
+                        actor: STORE_PRINCIPAL.to_string(),
+                        src: dec.id.clone(),
+                        dst: dst.clone(),
+                        kind: Some(EDGE_KIND_RESOLVES.to_string()),
+                    });
+                }
+                plan.push_node_ops(&dec, dec_ops);
+            } else if matches!(st.as_str(), "open" | "clarifying") {
+                append_cancel_open_decision_ops(
+                    &dec,
+                    &st,
+                    "protected-root grant already satisfied",
+                    resolved_by,
+                    now_ms,
+                    sf,
+                    &mut plan,
+                )
+                .await?;
+            }
+            if let Some(msg) = read_node(sf, &spec.origin_message_id)
+                .await?
+                .filter(|m| !m.deleted && m.has_tag(MESSAGE_TAG))
+            {
+                let linked = non_empty_str(&msg.body, "decision_id").and_then(strip_node_handle);
+                if linked.as_deref() == Some(dec.id.as_str()) {
+                    let msg_ops = plan_clear_waits_ops(
+                        &msg,
+                        sf,
+                        resolved_by,
+                        WAIT_REASON_DECIDED,
+                        WaitClearScope::AllHumans,
+                        true,
+                    )
+                    .await?;
+                    plan.push_node_ops(&msg, msg_ops);
+                }
+            }
+        }
+        if let Some(task) = read_node(sf, &grant.task_id).await?.filter(|n| {
+            !n.deleted && n.has_tag(TAG_TASK) && !is_external_store_origin_tags(&n.tags)
+        }) {
+            let task_origin = non_empty_str(&task.body, "origin_message_id");
+            if task_origin == Some(grant.origin_message_id.as_str()) {
+                let root_refs: Vec<&str> = grant.roots.iter().map(String::as_str).collect();
+                let to_clear: Vec<String> = collect_waiting_tags(&task.tags)
+                    .into_iter()
+                    .filter(|tag| {
+                        is_matching_protected_root_wait_tag(tag, &root_refs, None)
+                            || explicit_targets.iter().any(|wt| {
+                                is_matching_protected_root_wait_tag(tag, &root_refs, Some(wt))
+                            })
+                    })
+                    .collect();
+                if !to_clear.is_empty() {
+                    let refs: Vec<&str> = to_clear.iter().map(String::as_str).collect();
+                    let task_ops = plan_clear_waits_ops(
+                        &task,
+                        sf,
+                        resolved_by,
+                        WAIT_REASON_DECIDED,
+                        WaitClearScope::Exact(&refs),
+                        false,
+                    )
+                    .await?;
+                    plan.push_node_ops(&task, task_ops);
+                }
+            }
+        }
+    }
+    Ok(plan.into_event())
+}
+
+async fn append_cancel_open_decision_ops(
+    dec: &Node,
+    prev_status: &str,
+    close_reason: &str,
+    resolved_by: &str,
+    now_ms: i64,
+    sf: &StateFn,
+    plan: &mut WaitAfterPlan,
+) -> Result<(), String> {
+    let mut dec_ops = vec![CommitOp::PatchNode {
+        id: dec.id.clone(),
+        patch: json!({
+            "status": "cancelled",
+            "decision_status": "cancelled",
+            "close_reason": close_reason,
+            "closed_at_ms": now_ms,
+            "closed_by": STORE_PRINCIPAL,
+        }),
+        actor: STORE_PRINCIPAL.to_string(),
+    }];
+    let stale_status: Vec<String> = dec
+        .tags
+        .iter()
+        .filter(|t| t.starts_with("status:") && t.as_str() != "status:cancelled")
+        .cloned()
+        .collect();
+    if !stale_status.is_empty() {
+        dec_ops.push(CommitOp::RemoveTags {
+            id: dec.id.clone(),
+            tags: stale_status,
+            actor: STORE_PRINCIPAL.to_string(),
+        });
+    }
+    dec_ops.push(CommitOp::AddTags {
+        id: dec.id.clone(),
+        tags: vec!["status:cancelled".to_string()],
+        actor: STORE_PRINCIPAL.to_string(),
+    });
+    dec_ops.push(CommitOp::EmitEvent {
+        kind: EVENT_DECISION_CLOSED.to_string(),
+        actor: STORE_PRINCIPAL.to_string(),
+        target: dec.id.clone(),
+        payload: json!({
+            "node_id": dec.id,
+            "request_id": dec.id,
+            "status": "cancelled",
+            "prev_decision_status": prev_status,
+            "decision_status": "cancelled",
+            "close_reason": close_reason,
+            "actor": STORE_PRINCIPAL,
+            "closed_by": STORE_PRINCIPAL,
+            "at_ms": now_ms,
+            "handles": [format!("node:{}", dec.id)],
+        }),
+    });
+    dec_ops.extend(
+        plan_clear_waits_ops(
+            dec,
+            sf,
+            resolved_by,
+            WAIT_REASON_CLOSED,
+            WaitClearScope::All,
+            true,
+        )
+        .await?,
+    );
+    plan.push_node_ops(dec, dec_ops);
+    Ok(())
+}
+
+async fn append_terminal_task_decision_cancels(
+    task: &Node,
+    sf: &StateFn,
+    resolved_by: &str,
+    reason: &str,
+    plan: &mut WaitAfterPlan,
+) -> Result<(), String> {
+    if is_external_store_origin_tags(&task.tags) {
+        return Ok(());
+    }
+    let dst = Handle::Node(task.id.clone()).as_str();
+    let inbox_edges =
+        read_edges(sf, &format!("edges?dst={dst}&kind={EDGE_KIND_INBOX_FOR}")).await?;
+    let close_reason = format!("task entered terminal status ({reason})");
+    let now_ms = task.updated_at.max(0);
+    let mut seen = BTreeSet::new();
+    for edge in inbox_edges.into_iter().take(MAX_THREAD_REVIEW_WAIT_NODES) {
+        if !seen.insert(edge.src.clone()) {
+            continue;
+        }
+        let Some(dec) = read_node(sf, &edge.src).await?.filter(|n| {
+            !n.deleted
+                && is_inbox_or_digest(&n.tags)
+                && n.has_tag(TAG_DECISION_V1)
+                && !is_external_store_origin_tags(&n.tags)
+        }) else {
+            continue;
+        };
+        let st = decision_status_str(&dec.body).unwrap_or_default();
+        if matches!(st.as_str(), "open" | "clarifying") {
+            append_cancel_open_decision_ops(
+                &dec,
+                &st,
+                &close_reason,
+                resolved_by,
+                now_ms,
+                sf,
+                plan,
+            )
+            .await?;
+        }
+    }
     Ok(())
 }
 
@@ -3109,15 +4256,21 @@ async fn build_clear_waits_commit(
         plan_clear_waits_ops(&node, sf, resolved_by, reason, scope, wake_via_lifecycle).await?;
     plan.push_node_ops(&node, primary_ops);
     if node.has_tag(TAG_TASK) && matches!(scope, WaitClearScope::All) {
+        let reviewer_tags = collect_task_non_human_reviewer_wait_tags(&node, sf).await;
+        let tag_refs: Vec<&str> = reviewer_tags.iter().map(String::as_str).collect();
         append_task_thread_review_wait_clears(
             &node,
             sf,
-            &[TAG_WAITING_ROLE_REVIEWER],
+            &tag_refs,
             resolved_by,
             reason,
             &mut plan,
         )
         .await?;
+        if node_should_clear_waits(&node.tags, &node.body) {
+            append_terminal_task_decision_cancels(&node, sf, resolved_by, reason, &mut plan)
+                .await?;
+        }
     } else if is_inbox_or_digest(&node.tags) && node.has_tag(TAG_DECISION_V1) {
         let msg_scope = match scope {
             WaitClearScope::All | WaitClearScope::AllHumans => Some(WaitClearScope::AllHumans),
@@ -3956,7 +5109,46 @@ pub async fn reconcile_waiting_after_commit_with_meta(
             let Some(node) = read_node(sf, &ev.target).await?.filter(|n| !n.deleted) else {
                 return Ok(None);
             };
+            if ev.kind == "node.put" && node.id == PROTECTED_ROOT_APPROVALS_NODE_ID {
+                return reconcile_policy_grant_after_commit(
+                    &node,
+                    sf,
+                    ev.actor.as_str(),
+                    ev.created_at.max(0),
+                )
+                .await;
+            }
             if !node_should_clear_waits(&node.tags, &node.body) {
+                if node.has_tag(TAG_TASK)
+                    && statuses_of(&node.tags, &node.body).contains(STATUS_APPROVED_NAME)
+                {
+                    let reviewer_tags =
+                        collect_task_non_human_reviewer_wait_tags(&node, sf).await;
+                    let tag_refs: Vec<&str> = reviewer_tags.iter().map(String::as_str).collect();
+                    let mut plan = WaitAfterPlan::default();
+                    let task_ops = plan_clear_waits_ops(
+                        &node,
+                        sf,
+                        ev.actor.as_str(),
+                        WAIT_REASON_REVIEWED,
+                        WaitClearScope::Exact(&tag_refs),
+                        true,
+                    )
+                    .await?;
+                    plan.push_node_ops(&node, task_ops);
+                    append_task_thread_review_wait_clears(
+                        &node,
+                        sf,
+                        &tag_refs,
+                        ev.actor.as_str(),
+                        WAIT_REASON_REVIEWED,
+                        &mut plan,
+                    )
+                    .await?;
+                    if let Some(out) = plan.into_event() {
+                        return Ok(Some(out));
+                    }
+                }
                 if ev.kind == "node.put" {
                     return crate::waiting_sync::reconcile_human_reply_after_commit(
                         &ev, meta, &node, sf,
@@ -4062,7 +5254,7 @@ pub async fn reconcile_waiting_after_commit_with_meta(
             let attn = open_event_attention_reason(&ev);
             build_open_human_waits_commit(node, sf, &ev, &handles, attn).await
         }
-        "decision.resolved" | "task.decided" => {
+        EVENT_DECISION_ANSWERED | "decision.resolved" | "task.decided" => {
             let Some(node_id) = request_event_node_id(&ev) else {
                 return Ok(None);
             };
@@ -4080,7 +5272,7 @@ pub async fn reconcile_waiting_after_commit_with_meta(
                 return Ok(None);
             }
             let resolved_by = if is_store_principal(actor) {
-                ["resolved_by", "decided_by", "responded_by"]
+                ["resolved_by", "decided_by", "responded_by", "actor"]
                     .into_iter()
                     .find_map(|k| non_empty_str(&ev.payload, k))
                     .unwrap_or(actor)
@@ -4105,6 +5297,32 @@ pub async fn reconcile_waiting_after_commit_with_meta(
             )
             .await
         }
+        EVENT_DECISION_CLOSED => {
+            let Some(node_id) = request_event_node_id(&ev) else {
+                return Ok(None);
+            };
+            let Some(node) = read_node(sf, &node_id).await?.filter(|n| !n.deleted) else {
+                return Ok(None);
+            };
+            if !is_inbox_or_digest(&node.tags) || !node_should_clear_waits(&node.tags, &node.body) {
+                return Ok(None);
+            }
+            let resolved_by = ["closed_by", "actor", "resolved_by"]
+                .into_iter()
+                .find_map(|k| non_empty_str(&ev.payload, k))
+                .or_else(|| non_empty_str(&node.body, "closed_by"))
+                .unwrap_or(ev.actor.as_str())
+                .to_string();
+            build_clear_waits_commit(
+                node,
+                sf,
+                &resolved_by,
+                WAIT_REASON_CLOSED,
+                WaitClearScope::All,
+                false,
+            )
+            .await
+        }
         EVENT_TASK_REVIEWED => reconcile_task_reviewed_after_commit(&ev, sf).await,
         "input.responded"
         | EVENT_TOOL_ACCESS_RESOLVED
@@ -4113,6 +5331,7 @@ pub async fn reconcile_waiting_after_commit_with_meta(
         | "elevation.expired"
         | "elevation.consumed"
         | "review.responded"
+        | "inbox.review_responded"
         | "digest.acknowledged" => {
             let Some(node_id) = request_event_node_id(&ev) else {
                 return Ok(None);

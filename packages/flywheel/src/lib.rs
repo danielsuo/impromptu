@@ -59,9 +59,12 @@ pub use cleanup::{
     CLEANUP_GROUP_NAME, EVENT_TRACE_CLEANUP,
 };
 pub use command_handlers::{
-    register_flywheel_command_handlers, FlywheelCommandRuntime, FlywheelControlHandler,
-    FlywheelHealthRunHandler, FlywheelStatusHandler, OP_FLYWHEEL_CONTROL,
-    OP_FLYWHEEL_HEALTH_RUN, OP_FLYWHEEL_STATUS,
+    actuate_flywheel_decision, register_flywheel_after_commit,
+    register_flywheel_after_commit_with_runtime, register_flywheel_command_handlers,
+    FlywheelCommandRuntime, FlywheelControlHandler, FlywheelDecisionActuation,
+    FlywheelDecisionAfterCommitHandler, FlywheelHealthRunHandler, FlywheelStatusHandler,
+    FlywheelTriageHandler, HANDLER_FLYWHEEL_DECISION_ACTUATOR, OP_FLYWHEEL_CONTROL,
+    OP_FLYWHEEL_HEALTH_RUN, OP_FLYWHEEL_STATUS, OP_FLYWHEEL_TRIAGE,
 };
 pub use config::{
     extract_flywheel_layers_from_root, normalize_instance_owner_principal, paths_alias_or_nest,
@@ -143,6 +146,26 @@ pub fn register_flywheel_graph_schemas(
             [NodeKind::new(media_rpc::KIND_MEDIA_CLUSTER)?],
         ),
         EdgeSchema::any(EdgeKind::new("addresses")?),
+        // Co-register identical canonical lifecycle edge schemas (conflict-free with
+        // `packages/{services,tasks,swarm,diff}`).
+        EdgeSchema::any(EdgeKind::new(triage::EDGE_KIND_SUPERSEDED_BY)?),
+        EdgeSchema::new(
+            EdgeKind::new(triage::EDGE_KIND_RESOLVES)?,
+            [
+                NodeKind::new("inbox")?,
+                NodeKind::new("task")?,
+                NodeKind::new("message")?,
+                NodeKind::new("cos.draft")?,
+            ],
+            [
+                NodeKind::new("inbox")?,
+                NodeKind::new("message")?,
+                NodeKind::new("task")?,
+                NodeKind::new(triage::FLYWHEEL_BINDING_TAG)?,
+                NodeKind::new("cos.draft")?,
+                NodeKind::new("cos.commitment")?,
+            ],
+        ),
     ];
     for schema in edges {
         if reg.edge_schema(schema.kind.as_str()).is_none_or(|cur| cur != &schema) {
@@ -300,8 +323,9 @@ pub use triage::{
     FlywheelTriage, HealthBindingAutoResolution, LandedArtifact, SourceItem, SourceItemKind,
     TriageAction, TriageAuditEntry, TriageCounts, TriageMutationOpts, TriageExtOutcome, TriageReq,
     TriageResp, TriageRpcError, TriageRpcInput, TriageRpcOutput, TriageState,
-    EVENT_TRACE_FLYWHEEL_TRIAGE, FLYWHEEL_BINDING_PREFIX, FLYWHEEL_BINDING_TAG,
-    HEALTH_CLEAN_RUNS_TO_AUTO_RESOLVE, METHOD_FLYWHEEL_TRIAGE,
+    DEFAULT_DECISION_SNOOZE_MS, EVENT_TRACE_FLYWHEEL_TRIAGE, FLYWHEEL_BINDING_PREFIX,
+    FLYWHEEL_BINDING_TAG, HEALTH_CLEAN_RUNS_TO_AUTO_RESOLVE, INBOX_SUBJECT_NODE_KINDS,
+    MAX_FLYWHEEL_SNOOZE_HORIZON_MS, METHOD_FLYWHEEL_TRIAGE,
 };
 pub use triage_hot::build_triage_list_payload;
 pub use ui_overlay::{

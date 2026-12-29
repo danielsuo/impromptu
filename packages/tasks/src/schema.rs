@@ -136,6 +136,15 @@ pub struct TaskGraphNode {
     pub rollup: Option<TaskRollup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grouping: Option<TaskGrouping>,
+    /// Canonical shared snooze deadline (positive epoch ms, bounded to 365 days).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snoozed_until_ms: Option<i64>,
+    /// Canonical revision-fenced attention dismissal timestamp (positive epoch ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismissed_at_ms: Option<i64>,
+    /// Canonical node version fence paired with `dismissed_at_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismissed_rev: Option<u64>,
 }
 
 impl Default for TaskGraphNode {
@@ -173,6 +182,9 @@ impl Default for TaskGraphNode {
             decision_history: Vec::new(),
             rollup: None,
             grouping: None,
+            snoozed_until_ms: None,
+            dismissed_at_ms: None,
+            dismissed_rev: None,
         }
     }
 }
@@ -266,6 +278,9 @@ impl TypedNode for TaskGraphNode {
             .with_field_type("rollup", FieldType::Object)
             .with_field_type("grouping", FieldType::Object)
             .with_field_type("parent_lock", FieldType::Object)
+            .with_field_type("snoozed_until_ms", FieldType::Integer)
+            .with_field_type("dismissed_at_ms", FieldType::Integer)
+            .with_field_type("dismissed_rev", FieldType::Integer)
             .with_json_schema(json!({
                 "type": "object",
                 "properties": {
@@ -303,7 +318,10 @@ impl TypedNode for TaskGraphNode {
                     "acceptance": {
                         "type": ["array", "null"],
                         "items": { "type": "string" }
-                    }
+                    },
+                    "snoozed_until_ms": { "type": ["integer", "null"], "minimum": 1 },
+                    "dismissed_at_ms": { "type": ["integer", "null"], "minimum": 1 },
+                    "dismissed_rev": { "type": ["integer", "null"], "minimum": 1 }
                 }
             }))
     }

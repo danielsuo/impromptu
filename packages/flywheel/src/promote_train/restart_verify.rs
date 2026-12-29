@@ -465,24 +465,25 @@ pub fn drift_alert_node_id(serving_rev: u64, prev_binary_rev: u64) -> String {
     format!("fw-alert-drift-s{serving_rev}-p{prev_binary_rev}")
 }
 
-/// Atomically emits a deduplicated `role:lead` alert message in `imp::flywheel` using a
-/// deterministic node ID guarded by `Precondition::NodeVersion { expected: 0 }`.
-///
-/// Returns `Ok(true)` when newly emitted, `Ok(false)` when already emitted earlier.
-pub(crate) fn emit_deduped_lead_alert(
+pub(crate) type PlannedAlertCommit = (Vec<Precondition>, Vec<CommitOp>);
+
+/// Plans a deduplicated `role:lead` alert message commit in `imp::flywheel` using a deterministic
+/// node ID guarded by `Precondition::NodeVersion { expected: 0 }`, returning `Ok(None)` when the
+/// alert already exists.
+pub(crate) fn plan_deduped_lead_alert(
     store: &dyn StoreBackend,
-    caller: &Caller,
+    actor: &str,
     alert_node_id: &str,
     alert_kind: &str,
     text: &str,
     metadata: Value,
     now_ms: i64,
-) -> Result<bool, String> {
+) -> Result<Option<PlannedAlertCommit>, String> {
     if store
         .node_get(alert_node_id)?
         .is_some_and(|node| !node.deleted)
     {
-        return Ok(false);
+        return Ok(None);
     }
     let tags = normalize_tags(["message", FLYWHEEL_CHANNEL_TAG, "flywheel:alert"])?;
     let body = json!({
@@ -505,27 +506,49 @@ pub(crate) fn emit_deduped_lead_alert(
         "body": text,
         "metadata": metadata,
     });
-    match store.commit_as(
-        caller,
-        &[Precondition::NodeVersion {
-            id: alert_node_id.to_string(),
-            expected: 0,
-        }],
-        &[
-            CommitOp::PutNode {
-                id: Some(alert_node_id.to_string()),
-                tags,
-                owner: caller.principal.clone(),
-                body,
-            },
-            CommitOp::EmitEvent {
-                kind: EVENT_KIND_MESSAGE.to_string(),
-                actor: caller.principal.clone(),
-                target: ALERT_TARGET_ROLE_LEAD.to_string(),
-                payload,
-            },
-        ],
-    ) {
+    let pre = vec![Precondition::NodeVersion {
+        id: alert_node_id.to_string(),
+        expected: 0,
+    }];
+    let ops = vec![
+        CommitOp::PutNode {
+            id: Some(alert_node_id.to_string()),
+            tags,
+            owner: actor.to_string(),
+            body,
+        },
+        CommitOp::EmitEvent {
+            kind: EVENT_KIND_MESSAGE.to_string(),
+            actor: actor.to_string(),
+            target: ALERT_TARGET_ROLE_LEAD.to_string(),
+            payload,
+        },
+    ];
+    Ok(Some((pre, ops)))
+}
+
+pub(crate) fn emit_deduped_lead_alert(
+    store: &dyn StoreBackend,
+    caller: &Caller,
+    alert_node_id: &str,
+    alert_kind: &str,
+    text: &str,
+    metadata: Value,
+    now_ms: i64,
+) -> Result<bool, String> {
+    let Some((pre, ops)) = plan_deduped_lead_alert(
+        store,
+        &caller.principal,
+        alert_node_id,
+        alert_kind,
+        text,
+        metadata,
+        now_ms,
+    )?
+    else {
+        return Ok(false);
+    };
+    match store.commit_as(caller, &pre, &ops) {
         Ok(_) => Ok(true),
         Err(CommitError::PreconditionFailed(_)) => Ok(false),
         Err(err) => Err(err.to_string()),

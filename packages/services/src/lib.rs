@@ -80,13 +80,16 @@ pub use rbac::{
 
 pub use decision::{
     answer_decision_question, apply_decision_mutation, ask_decision_question,
-    canonical_decision_tags, create_decision_node, decide_decision_node, decision_snoozed_until_ms,
-    decision_status_of_node, is_canonical_decision_node, resolve_decision_node, Decision,
-    DecisionChoice, DecisionClarification, DecisionCreateReq, DecisionDoor, DecisionEvidence,
-    DecisionEvidenceKind, DecisionMutation, DecisionMutationOpts, DecisionOption, DecisionPacket,
-    DecisionStatus, DECISION_ANSWERED_EVENT, DECISION_APPLIED_EVENT, DECISION_CLARIFICATIONS_FIELD,
-    DECISION_CLARIFYING_EVENT, DECISION_CLOSED_EVENT, DECISION_NODE_TAG, DECISION_PACKET_FIELD,
-    DECISION_REOPENED_EVENT, DECISION_STATUS_FIELD,
+    build_policy_grant_decision_commit, canonical_decision_tags, create_decision_node,
+    decide_decision_node, decide_decision_with_policy_grant, decision_policy_grant,
+    decision_snoozed_until_ms, decision_status_of_node, is_canonical_decision_node,
+    resolve_decision_node, resolve_policy_grant_decision, snooze_decision_node,
+    validate_decision_snooze_until, Decision, DecisionChoice, DecisionClarification,
+    DecisionCreateReq, DecisionDoor, DecisionEvidence, DecisionEvidenceKind, DecisionMutation,
+    DecisionMutationOpts, DecisionOption, DecisionPacket, DecisionStatus, DECISION_ANSWERED_EVENT,
+    DECISION_APPLIED_EVENT, DECISION_CLARIFICATIONS_FIELD, DECISION_CLARIFYING_EVENT,
+    DECISION_CLOSED_EVENT, DECISION_NODE_TAG, DECISION_PACKET_FIELD, DECISION_REOPENED_EVENT,
+    DECISION_STATUS_FIELD, MAX_DECISION_SNOOZE_HORIZON_MS,
 };
 pub use inbox::{
     acknowledge_digest_inbox_node, canonical_inbox_tags, create_decision_inbox_node,
@@ -97,17 +100,21 @@ pub use inbox::{
     resolve_task_linked_review_inbox_nodes, validate_decision_answer,
     AttentionReason, DecisionInboxReq,
     DecisionPromptKind, InboxGraphSchemas, InboxItemKind, InboxItemStatus, InboxNode,
-    InboxResponseValidator, InboxReviewResolver, InboxSubjectEdge, ATTENTION_TAG_PREFIX,
-    DECISION_REQUESTED_EVENT, DECISION_RESOLVED_EVENT,
-    DIGEST_ACKNOWLEDGED_EVENT, DIGEST_CREATED_EVENT, EDGE_KIND_INBOX_FOR,
-    INBOX_KIND_DECISION_REQUEST, INBOX_KIND_DIGEST, INBOX_KIND_ELEVATION_REQUEST,
-    INBOX_KIND_INPUT_REQUEST, INBOX_KIND_REVIEW_REQUEST, INBOX_KIND_SETUP_REQUIRED,
-    INBOX_KIND_TOOL_ACCESS_REQUEST,
+    InboxResponseValidator, InboxReviewResolver, InboxSubjectEdge, ResolvesEdge,
+    ATTENTION_TAG_PREFIX, DECISION_REQUESTED_EVENT, DECISION_RESOLVED_EVENT,
+    DIGEST_ACKNOWLEDGED_EVENT, DIGEST_CREATED_EVENT, EDGE_KIND_INBOX_FOR, EDGE_KIND_RESOLVES,
+    EDGE_KIND_SUPERSEDED_BY, INBOX_KIND_DECISION_REQUEST, INBOX_KIND_DIGEST,
+    INBOX_KIND_ELEVATION_REQUEST, INBOX_KIND_INPUT_REQUEST, INBOX_KIND_REVIEW_REQUEST,
+    INBOX_KIND_SETUP_REQUIRED, INBOX_KIND_TOOL_ACCESS_REQUEST,
     INBOX_NODE_KIND, INBOX_RESPONSE_VALIDATOR_NAME, INBOX_REVIEW_RESOLVER_NAME,
-    INBOX_SUBJECT_NODE_KINDS, MAX_INBOX_MEDIA_ATTACHMENTS, REVIEW_REQUESTED_EVENT,
-    REVIEW_RESPONDED_EVENT,
+    INBOX_SUBJECT_NODE_KINDS, MAX_INBOX_MEDIA_ATTACHMENTS, RESOLVES_SOURCE_NODE_KINDS,
+    RESOLVES_TARGET_NODE_KINDS, REVIEW_REQUESTED_EVENT, REVIEW_RESPONDED_EVENT,
     SETUP_REQUIRED_EVENT, SETUP_RESOLVED_EVENT,
     TOOL_ACCESS_REQUESTED_EVENT, TOOL_ACCESS_RESOLVED_EVENT,
+};
+pub use rbac::{
+    has_matching_protected_root_grant, is_matching_protected_root_wait_target, PolicyGrantSpec,
+    ProtectedRoot, PROTECTED_ROOT_APPROVALS_NODE_ID,
 };
 pub use input_bridge::{
     parse_inbox_input_response, store_get_input_handler, DEFAULT_INPUT_TIMEOUT_MS,

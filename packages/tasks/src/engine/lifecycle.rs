@@ -38,7 +38,7 @@ const EVENT_DECISION_APPLIED: &str = "decision.applied";
 const COMPUTER_APPROVAL_TRIGGERS: &[&str] =
     &["host_session_open", "safety_decision_require_confirmation"];
 
-fn canonical_decision_status_of_node(node: &Node) -> Option<DecisionStatus> {
+pub(crate) fn canonical_decision_status_of_node(node: &Node) -> Option<DecisionStatus> {
     if node.deleted
         || !has_tag(&node.tags, TAG_INBOX)
         || !has_tag(&node.tags, TAG_DECISION_V1)
@@ -66,7 +66,7 @@ fn canonical_decision_status_of_node(node: &Node) -> Option<DecisionStatus> {
     b.get("decision_status").and_then(Value::as_str).and_then(DecisionStatus::parse)
 }
 
-fn is_open_canonical_decision_node(node: &Node) -> bool {
+pub(crate) fn is_open_canonical_decision_node(node: &Node) -> bool {
     let pending = node
         .body
         .get("status")
@@ -1258,4 +1258,167 @@ pub fn decide_task_in_store(
         }
     }
     Err("task_decide exceeded inbox ID allocation retry budget".into())
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    <Option<T> as serde::Deserialize>::deserialize(deserializer).map(Some)
+}
+
+/// Request payload for the canonical `task.snooze` CAS helper ([`snooze_task_in_store`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TaskSnoozeReq {
+    pub task_id: String,
+    pub expected_version: u64,
+    /// `Some(Some(ts))` sets `snoozed_until_ms`; `Some(None)` clears it (`null`); `None` leaves it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub snoozed_until_ms: Option<Option<i64>>,
+    /// `Some(Some(ts))` sets `deferred_until_ms` (+ `deferred_at_ms`); `Some(None)` clears both.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub deferred_until_ms: Option<Option<i64>>,
+    /// `Some(Some(ts))` sets `dismissed_at_ms`; `Some(None)` clears it; must pair with
+    /// `dismissed_rev`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub dismissed_at_ms: Option<Option<i64>>,
+    /// `Some(Some(rev))` sets `dismissed_rev` (`1..=expected_version + 1`); `Some(None)` clears
+    /// it; must pair with `dismissed_at_ms`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub dismissed_rev: Option<Option<u64>>,
+}
+
+/// Canonical `task.transition` helper: CAS-pinned status transition delegating to
+/// [`super::update_task_in_store`] so `body.status` and `status:*` tags always stay synchronized.
+pub fn transition_task_in_store(
+    store: &dyn StoreBackend,
+    caller: &Caller,
+    cfg: &crate::config::TasksConfig,
+    task_id: &str,
+    expected_version: u64,
+    next_status: TaskStatus,
+    comment: Option<String>,
+) -> Result<crate::types::TaskUpdateResp, String> {
+    if expected_version == 0 {
+        return Err("task.transition requires positive expected_version".into());
+    }
+    super::update_task_in_store(
+        store,
+        caller,
+        cfg,
+        crate::types::TaskUpdateReq {
+            task_id: task_id.to_string(),
+            expected_version: Some(expected_version),
+            status: Some(next_status),
+            comment,
+            ..Default::default()
+        },
+    )
+}
+
+/// Canonical `task.snooze` helper: CAS-pinned `PatchNode` updating `snoozed_until_ms` (bounded
+/// to 365 days), optional `deferred_until_ms`, and revision-fenced `dismissed_at_ms` /
+/// `dismissed_rev`.
+pub fn snooze_task_in_store(
+    store: &dyn StoreBackend,
+    caller: &Caller,
+    req: &TaskSnoozeReq,
+    now_ms: i64,
+) -> Result<Node, String> {
+    if caller.principal == "store" {
+        return Err("PermissionDenied: reserved principal 'store' cannot invoke task.snooze".into());
+    }
+    if req.expected_version == 0 {
+        return Err("task.snooze requires positive expected_version".into());
+    }
+    let cur = get_live_task_node_in_store(store, &req.task_id)?;
+    if cur.version != req.expected_version {
+        return Err(format!(
+            "PreconditionFailed: task '{}' version mismatch (expected {}, actual {})",
+            cur.id, req.expected_version, cur.version
+        ));
+    }
+    let eff_now = if now_ms > 0 { now_ms } else { store.now_ms() };
+    let next_snooze = req.snoozed_until_ms.flatten();
+    let next_dismissed_at = match req.dismissed_at_ms {
+        Some(v) => v,
+        None => cur.body.get("dismissed_at_ms").and_then(Value::as_i64),
+    };
+    let next_dismissed_rev = match req.dismissed_rev {
+        Some(v) => v,
+        None => cur.body.get("dismissed_rev").and_then(Value::as_u64),
+    };
+    let touches_dismiss = req.dismissed_at_ms.is_some() || req.dismissed_rev.is_some();
+    crate::types::validate_task_snooze_dismiss(
+        next_snooze,
+        if touches_dismiss { next_dismissed_at } else { None },
+        if touches_dismiss { next_dismissed_rev } else { None },
+        Some(cur.version),
+        eff_now,
+    )?;
+    if let Some(Some(def_ts)) = req.deferred_until_ms {
+        crate::types::validate_task_snooze_dismiss(Some(def_ts), None, None, None, eff_now)
+            .map_err(|e| e.replace("snoozed_until_ms", "deferred_until_ms"))?;
+    }
+    let mut patch = serde_json::Map::new();
+    if let Some(v) = req.snoozed_until_ms {
+        patch.insert("snoozed_until_ms".into(), v.map_or(Value::Null, Value::from));
+    }
+    if let Some(v) = req.deferred_until_ms {
+        match v {
+            Some(ts) => {
+                patch.insert("deferred_until_ms".into(), Value::from(ts));
+                patch.insert("deferred_at_ms".into(), Value::from(eff_now));
+            }
+            None => {
+                patch.insert("deferred_until_ms".into(), Value::Null);
+                patch.insert("deferred_at_ms".into(), Value::Null);
+            }
+        }
+    }
+    if let Some(v) = req.dismissed_at_ms {
+        patch.insert("dismissed_at_ms".into(), v.map_or(Value::Null, Value::from));
+    }
+    if let Some(v) = req.dismissed_rev {
+        patch.insert("dismissed_rev".into(), v.map_or(Value::Null, Value::from));
+    }
+    if patch.is_empty() {
+        return Ok(cur);
+    }
+    let res = store
+        .commit_as(
+            caller,
+            &[Precondition::NodeVersion {
+                id: cur.id.clone(),
+                expected: req.expected_version,
+            }],
+            &[CommitOp::PatchNode {
+                id: cur.id.clone(),
+                patch: Value::Object(patch),
+                actor: caller.principal.clone(),
+            }],
+        )
+        .map_err(format_commit_err)?;
+    res.nodes
+        .into_iter()
+        .find(|n| n.id == cur.id)
+        .ok_or_else(|| "missing task node after task.snooze".to_string())
 }

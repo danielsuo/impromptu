@@ -9,24 +9,36 @@
 use crate::control::{
     apply_train_follow_up, handle_control_rpc, load_effective_merge_state_with_mode,
     load_effective_promote_state_with_mode, load_ledger_park_snapshots, ControlAction,
-    ControlError, ControlReq, POLICY_TASK_DISPATCH_PAUSE_ID, UNPARK_ALL_ONE_WAY_THRESHOLD,
+    ControlError, ControlFollowUp, ControlReq, TrainLane, POLICY_TASK_DISPATCH_PAUSE_ID,
+    UNPARK_ALL_ONE_WAY_THRESHOLD,
 };
 use crate::health::{query_health_status, run_health_suites, HealthRunReq};
-use crate::promote_train::{PromoteTrain, STATE_MERGE_TRAIN_KEY, STATE_PROMOTE_TRAIN_KEY};
+use crate::promote_train::{
+    plan_deduped_lead_alert, PromoteTrain, STATE_MERGE_TRAIN_KEY, STATE_PROMOTE_TRAIN_KEY,
+};
 use crate::pure_store::node_is_revoked;
-use crate::triage::{load_all_bindings, reconcile_health_run_report, TriageState};
+use crate::triage::{
+    binding_node_id, build_triage_receipt, cancel_open_flywheel_decisions_for_target,
+    executor_is_external, handle_triage_rpc_ext, is_local_store_executor, load_all_bindings,
+    load_binding_node, reconcile_health_run_report, TriageAction, TriageMutationOpts, TriageReq,
+    TriageRpcError, TriageRpcInput, TriageRpcOutput, TriageState, DEFAULT_DECISION_SNOOZE_MS,
+    EDGE_KIND_RESOLVES, EVENT_DECISION_ANSWERED, EVENT_DECISION_APPLIED, EVENT_DECISION_RESOLVED,
+    MAX_FLYWHEEL_SNOOZE_HORIZON_MS, TAG_DECISION_V1, TAG_INBOX,
+};
 use crate::FlywheelConfig;
 use impromptu_core::state::{
-    AgentCommandError, AgentCommandNode, AgentCommandResult, CommandContext, CommandHandler,
-    CommandHandlerRegistry, E_APPROVAL_REQUIRED, E_HANDLER_FAILED, E_INVALID_COMMAND,
+    AfterCommitContext, AfterCommitHandler, AfterCommitRegistry, AgentCommandError,
+    AgentCommandNode, AgentCommandResult, CommandContext, CommandHandler, CommandHandlerRegistry,
+    E_APPROVAL_REQUIRED, E_HANDLER_FAILED, E_INVALID_COMMAND,
 };
 use impromptu_core::RefFut;
 use impromptu_core::state::{resolve_store_members_caller_auth, store_members_is_populated};
 use impromptu_core::state::{is_effective_multi_user_backend, is_multi_user_backend};
 use impromptu_core::state::{
-    format_state_node_id, is_human_principal, sha256_hex_json, resolve_command_backend,
-    verify_one_way_approval_backend, Caller, CommitPrivilege,
-    CommitProvenance, EventFilter, EventQuery, StoreBackend, StoreBackendExt, StoreEvent, StoreEventKind,
+    format_state_node_id, is_human_principal, is_store_principal, resolve_command_backend,
+    sha256_hex_json, verify_one_way_approval_backend, Caller, CommitError, CommitMeta, CommitOp,
+    CommitPrivilege, CommitProvenance, EventFilter, EventQuery, Handle, Node, OneWayApproval,
+    Precondition, StoreBackend, StoreBackendExt, StoreEvent, StoreEventKind,
     DEFAULT_HUMAN_PRINCIPAL,
 };
 use impromptu_core::tool::DoorClass;
@@ -37,6 +49,8 @@ use std::sync::{Arc, RwLock};
 pub const OP_FLYWHEEL_STATUS: &str = "flywheel.status";
 pub const OP_FLYWHEEL_CONTROL: &str = "flywheel.control";
 pub const OP_FLYWHEEL_HEALTH_RUN: &str = "flywheel.health.run";
+pub const OP_FLYWHEEL_TRIAGE: &str = "flywheel.triage";
+pub const HANDLER_FLYWHEEL_DECISION_ACTUATOR: &str = "flywheel.decision_actuator";
 
 const DEFAULT_DISPATCH_PAUSE_KEY: &str = "swarm.task_dispatch.pause";
 
@@ -657,10 +671,54 @@ impl CommandHandler for FlywheelControlHandler {
             let cfg_for_ctrl = cfg.clone();
             let caller_for_ctrl = caller.clone();
 
+            let ctrl_action = req.action;
+            let ctrl_lane = req.lane;
+            let ctrl_now_ms = ctx_store.now_ms().max(ctx.now_ms);
             let (resp, follow_up) = tokio::task::spawn_blocking(move || {
                 let ledger = load_ledger_park_snapshots(store.as_ref());
-                handle_control_rpc(store.as_ref(), &caller_for_ctrl, false, &cfg_for_ctrl, &req, &ledger)
-                    .map_err(map_control_err)
+                let out = handle_control_rpc(
+                    store.as_ref(),
+                    &caller_for_ctrl,
+                    false,
+                    &cfg_for_ctrl,
+                    &req,
+                    &ledger,
+                )
+                .map_err(map_control_err)?;
+                match ctrl_action {
+                    ControlAction::ResumeTrain => {
+                        let lane = ctrl_lane.unwrap_or(TrainLane::Both);
+                        if lane.includes_submit() {
+                            let _ = cancel_open_flywheel_decisions_for_target(
+                                store.as_ref(),
+                                &caller_for_ctrl,
+                                "lane:submit",
+                                "lane stop cleared",
+                                ctrl_now_ms,
+                            );
+                        }
+                        if lane.includes_promote() {
+                            let _ = cancel_open_flywheel_decisions_for_target(
+                                store.as_ref(),
+                                &caller_for_ctrl,
+                                "lane:promote",
+                                "lane stop cleared",
+                                ctrl_now_ms,
+                            );
+                        }
+                    }
+                    ControlAction::ResetBreaker => {
+                        let _ = cancel_open_flywheel_decisions_for_target(
+                            store.as_ref(),
+                            &caller_for_ctrl,
+                            "lane:dispatch:breaker",
+                            "lane stop cleared",
+                            ctrl_now_ms,
+                        );
+                    }
+                    _ => {}
+                }
+                Ok(out)
             })
             .await
             .map_err(|e| err_failed(format!("flywheel.control worker failed: {e}")))??;
@@ -768,8 +826,1268 @@ impl CommandHandler for FlywheelHealthRunHandler {
     }
 }
 
+fn map_triage_err(err: TriageRpcError) -> AgentCommandError {
+    match err {
+        TriageRpcError::PermissionDenied(m) => err_approval(m),
+        TriageRpcError::InvalidParams(m) => err_invalid(m),
+        TriageRpcError::Conflict(m) => AgentCommandError::new(E_HANDLER_FAILED, m.clone())
+            .with_details(json!({ "status": 409, "code": "conflict", "error": m })),
+        TriageRpcError::NotFound(m) => AgentCommandError::new(E_HANDLER_FAILED, m.clone())
+            .with_details(json!({ "status": 404, "code": "not_found", "error": m })),
+        TriageRpcError::Internal(m) => err_failed(m),
+    }
+}
+
+/// `flywheel.triage` (`DoorClass::TwoWay`, elevating to `DoorClass::OneWay` with `op` +
+/// `params_sha256` human approval pinning for external-executor `accept` or active
+/// external-executor `reject`).
+pub struct FlywheelTriageHandler {
+    runtime: Arc<FlywheelCommandRuntime>,
+}
+
+impl CommandHandler for FlywheelTriageHandler {
+    fn op(&self) -> &str {
+        OP_FLYWHEEL_TRIAGE
+    }
+
+    fn min_door(&self) -> DoorClass {
+        DoorClass::TwoWay
+    }
+
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a CommandContext,
+        params: Value,
+    ) -> RefFut<'a, AgentCommandResult> {
+        Box::pin(async move {
+            let ctx_store = resolve_command_backend(&ctx.store);
+            let cmd = load_and_verify_command(ctx)?;
+            let mut sanitized = sanitize_transport_params(&params)?;
+            if !sanitized.contains_key("client_op_id") {
+                if let Some(ref cid) = ctx.client_op_id {
+                    sanitized.insert("client_op_id".into(), Value::String(cid.clone()));
+                }
+            }
+            if !sanitized.contains_key("binding_id") {
+                if let Some(target_ref) = sanitized.remove("target_ref") {
+                    sanitized.insert("binding_id".into(), target_ref);
+                }
+            }
+            if !sanitized.contains_key("until_ms") {
+                if let Some(snooze) = sanitized.remove("snoozed_until_ms") {
+                    sanitized.insert("until_ms".into(), snooze);
+                }
+            }
+            let input: TriageRpcInput = serde_json::from_value(Value::Object(sanitized))
+                .map_err(|e| err_invalid(format!("invalid flywheel.triage params: {e}")))?;
+            if input.base.action == TriageAction::List {
+                return Err(err_invalid(
+                    "flywheel.triage supports accept, defer, reject, or reopen (use flywheel.status for reads)",
+                ));
+            }
+            let cfg = self.runtime.config_snapshot();
+            let resolved_bid = input
+                .base
+                .binding_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    let src = input.base.source_name.as_deref()?.trim();
+                    let item = input.base.source_item_id.as_deref()?.trim();
+                    (!src.is_empty() && !item.is_empty()).then(|| binding_node_id(src, item))
+                });
+            let existing_binding = match resolved_bid.as_deref() {
+                Some(bid) => load_binding_node(ctx_store.as_ref(), bid)
+                    .map_err(err_failed)?
+                    .map(|(_, b)| b),
+                None => None,
+            };
+            let requires_one_way = match input.base.action {
+                TriageAction::Accept => {
+                    let eff_exec = input.base.executor.as_deref().or_else(|| {
+                        existing_binding
+                            .as_ref()
+                            .and_then(|b| b.executor_name.as_deref())
+                    });
+                    executor_requires_one_way(&cfg, eff_exec)
+                }
+                TriageAction::Reject => existing_binding.as_ref().is_some_and(|b| {
+                    b.execution_id.is_some()
+                        && executor_requires_one_way(&cfg, b.executor_name.as_deref())
+                }),
+                _ => false,
+            };
+            let caller = verify_human_or_one_way_caller(ctx, &cmd, &params, requires_one_way)?;
+            let action = input.base.action;
+            let op_id = input.client_op_id.clone();
+            let opts = TriageMutationOpts {
+                priority: input.priority,
+                expected_version: input.expected_version,
+                note: input.note,
+                client_op_id: input.client_op_id,
+            };
+            let req = input.base;
+            let store = ctx_store.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                handle_triage_rpc_ext(store.as_ref(), &caller, false, &cfg, &req, &opts)
+                    .map_err(map_triage_err)
+            })
+            .await
+            .map_err(|e| err_failed(format!("flywheel.triage worker failed: {e}")))??;
+            let receipt = build_triage_receipt(&outcome, action, op_id.as_deref());
+            let out = TriageRpcOutput {
+                base: outcome.resp,
+                receipt: Some(receipt),
+                ui_payload: None,
+            };
+            serde_json::to_value(out).map_err(|e| err_failed(format!("encode triage resp: {e}")))
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlywheelDecisionScope {
+    Triage,
+    Health,
+    Lane,
+}
+
+impl FlywheelDecisionScope {
+    fn from_decision_id(id: &str) -> Option<Self> {
+        if id.starts_with("inbox_decision_fw_triage_") {
+            Some(Self::Triage)
+        } else if id.starts_with("inbox_decision_fw_health_") {
+            Some(Self::Health)
+        } else if id.starts_with("inbox_decision_fw_lane_") {
+            Some(Self::Lane)
+        } else {
+            None
+        }
+    }
+}
+
+/// Result of running [`actuate_flywheel_decision`] on an `inbox_decision_fw_*` decision node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FlywheelDecisionActuation {
+    /// Already resolved/closed, not a flywheel decision, or skipped fail-closed on provenance.
+    NoOp,
+    /// Freeform `other_direction`: decision stayed `answered` and `role:lead` was alerted.
+    OtherDirectionAlerted { alert_id: String, newly_emitted: bool },
+    /// External executor / `one_way` option lacked a matching `OneWayApproval`; stayed `answered`.
+    BlockedApproval { reason: String },
+    /// Option actuated and decision advanced `answered -> resolved` (`decision.applied`).
+    Applied { option_id: String, resolves_target: Option<String> },
+}
+
+fn payload_is_untrusted(payload: &Value) -> bool {
+    match payload.get("provenance") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) => {
+            CommitProvenance::parse(s).unwrap_or(CommitProvenance::UntrustedData)
+                == CommitProvenance::UntrustedData
+        }
+        Some(_) => true,
+    }
+}
+
+fn opt_trimmed(val: Option<&Value>) -> Option<&str> {
+    val.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn decision_actuator_op_id(decision_id: &str, version: u64, suffix: &str) -> String {
+    let digest = sha256_hex_json(&json!([
+        HANDLER_FLYWHEEL_DECISION_ACTUATOR,
+        decision_id,
+        version,
+        suffix,
+    ]));
+    format!("fwdec:{suffix}:{}:{version}", &digest[..24])
+}
+
+fn option_door_is_one_way(body: &Value, option_id: &str) -> bool {
+    body.pointer("/decision_packet/options")
+        .or_else(|| body.get("options"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|opt| {
+            opt_trimmed(opt.get("id")) == Some(option_id)
+                && opt_trimmed(opt.get("door"))
+                    .is_some_and(|d| d.eq_ignore_ascii_case("one_way"))
+        })
+}
+
+/// Fails closed for any configured `external` executor AND any unconfigured non-local executor
+/// (e.g. when `FlywheelConfig` is default/absent).
+fn executor_requires_one_way(config: &FlywheelConfig, exec_id: Option<&str>) -> bool {
+    executor_is_external(config, exec_id) || !is_local_store_executor(Some(config), exec_id)
+}
+
+fn is_external_store_origin_tags(tags: &[String]) -> bool {
+    tags.iter()
+        .any(|t| t.trim().eq_ignore_ascii_case("origin:external_store"))
+}
+
+struct DecisionApprovalCheck<'a> {
+    store: &'a dyn StoreBackend,
+    dec: &'a Node,
+    event_actor: Option<&'a str>,
+    event_payload: &'a Value,
+    answered_by: &'a str,
+    expected_op: &'a str,
+    expected_params: &'a Value,
+    now_ms: i64,
+}
+
+fn verify_decision_one_way_approval(chk: DecisionApprovalCheck<'_>) -> Result<(), String> {
+    let DecisionApprovalCheck {
+        store,
+        dec,
+        event_actor,
+        event_payload,
+        answered_by,
+        expected_op,
+        expected_params,
+        now_ms,
+    } = chk;
+    let event_matches_answerer = event_actor
+        .map(str::trim)
+        .is_some_and(|a| is_human_principal(a) && a.eq_ignore_ascii_case(answered_by));
+    let raw = dec
+        .body
+        .get("approval")
+        .filter(|v| !v.is_null())
+        .or_else(|| dec.body.pointer("/response/approval").filter(|v| !v.is_null()))
+        .or_else(|| {
+            event_matches_answerer
+                .then(|| event_payload.get("approval").filter(|v| !v.is_null()))
+                .flatten()
+        })
+        .ok_or_else(|| {
+            format!(
+                "decision '{}' requires OneWayApproval before dispatching a one_way action",
+                dec.id
+            )
+        })?;
+    let approval: OneWayApproval = serde_json::from_value(raw.clone())
+        .map_err(|e| format!("invalid OneWayApproval on decision '{}': {e}", dec.id))?;
+    let raw_ref = approval.approval_ref.trim();
+    if raw_ref.is_empty() || raw_ref.chars().any(char::is_control) {
+        return Err(format!(
+            "OneWayApproval on decision '{}' has invalid approval_ref",
+            dec.id
+        ));
+    }
+    let approved_by = approval.approved_by.trim();
+    if !is_human_principal(approved_by) || !approved_by.eq_ignore_ascii_case(answered_by) {
+        return Err(format!(
+            "OneWayApproval approved_by '{approved_by}' does not match answered_by '{answered_by}'"
+        ));
+    }
+    verify_active_human_owner(store, approved_by).map_err(|e| e.message)?;
+
+    let ref_is_store_node = raw_ref.starts_with("inbox:")
+        || raw_ref.starts_with("approval:")
+        || raw_ref.starts_with("node:");
+    let lookup_id = raw_ref.strip_prefix("node:").unwrap_or(raw_ref);
+    if lookup_id == dec.id {
+        return Err(format!(
+            "OneWayApproval on decision '{}' cannot self-reference '{lookup_id}'",
+            dec.id
+        ));
+    }
+    let Some(anode) = store
+        .node_get(lookup_id)
+        .map_err(|e| format!("approval node lookup failed: {e}"))?
+    else {
+        if ref_is_store_node
+            || !is_human_principal(&dec.owner)
+            || !dec.owner.trim().eq_ignore_ascii_case(approved_by)
+        {
+            return Err(format!(
+                "missing required Store approval node '{lookup_id}' for decision '{}'",
+                dec.id
+            ));
+        }
+        return Ok(());
+    };
+    if anode.deleted {
+        return Err(format!("approval node '{lookup_id}' is deleted"));
+    }
+    if is_external_store_origin_tags(&anode.tags) {
+        return Err(format!(
+            "approval node '{lookup_id}' carries 'origin:external_store' and cannot authorize a one_way action"
+        ));
+    }
+    for bad_tag in [
+        "status:rejected",
+        "status:denied",
+        "status:cancelled",
+        "status:expired",
+        "status:pending",
+    ] {
+        if anode.has_tag(bad_tag) {
+            return Err(format!("approval node '{lookup_id}' is '{bad_tag}'"));
+        }
+    }
+    let verdict = anode
+        .body
+        .get("verdict")
+        .or_else(|| anode.body.get("decision"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    if let Some(ref v) = verdict {
+        if matches!(
+            v.as_str(),
+            "deny" | "denied" | "reject" | "rejected" | "cancel" | "cancelled"
+        ) {
+            return Err(format!(
+                "approval node '{lookup_id}' has negative verdict '{v}'"
+            ));
+        }
+    }
+    let is_approval_node = anode.has_tag("approval") && anode.has_tag("status:approved");
+    let has_positive_verdict = verdict
+        .as_deref()
+        .is_some_and(|v| matches!(v, "approve" | "approved" | "allow" | "allowed"));
+    let is_resolved_inbox =
+        anode.has_tag("inbox") && anode.has_tag("status:resolved") && has_positive_verdict;
+    if !is_approval_node && !is_resolved_inbox {
+        return Err(format!(
+            "approval node '{lookup_id}' lacks positive approval tags/verdict"
+        ));
+    }
+    if is_approval_node {
+        if !anode.owner.trim().eq_ignore_ascii_case(approved_by) {
+            return Err(format!(
+                "approval node '{lookup_id}' owner '{}' does not match approved_by '{approved_by}'",
+                anode.owner.trim()
+            ));
+        }
+    } else if !is_human_principal(&anode.owner) && !anode.has_tag("inbox") {
+        return Err(format!(
+            "approval node '{lookup_id}' must be human-owned or an inbox node"
+        ));
+    }
+    let target = opt_trimmed(anode.body.get("decision_id"))
+        .or_else(|| opt_trimmed(anode.body.get("command_id")))
+        .or_else(|| opt_trimmed(anode.body.get("cmd_id")))
+        .ok_or_else(|| {
+            format!("approval node '{lookup_id}' is missing mandatory decision_id/command_id")
+        })?;
+    if target != dec.id {
+        return Err(format!(
+            "approval node '{lookup_id}' targets '{target}', not '{}'",
+            dec.id
+        ));
+    }
+    if opt_trimmed(anode.body.get("op")) != Some(expected_op) {
+        return Err(format!(
+            "approval node '{lookup_id}' must pin op '{expected_op}'"
+        ));
+    }
+    if let Some(exp_val) = anode.body.get("expires_at_ms").filter(|v| !v.is_null()) {
+        let exp_ms = exp_val
+            .as_i64()
+            .ok_or_else(|| format!("approval node '{lookup_id}' has non-integer expires_at_ms"))?;
+        if exp_ms <= now_ms {
+            return Err(format!(
+                "approval node '{lookup_id}' expired ({exp_ms} <= {now_ms})"
+            ));
+        }
+    }
+    if let Some(psha_val) = anode.body.get("params_sha256").filter(|v| !v.is_null()) {
+        let psha = psha_val
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("approval node '{lookup_id}' has invalid params_sha256"))?;
+        let expected_sha = sha256_hex_json(expected_params);
+        if !psha.eq_ignore_ascii_case(&expected_sha) {
+            return Err(format!("approval node '{lookup_id}' params_sha256 mismatch"));
+        }
+    }
+    let events = query_target_events_bounded(store, lookup_id).map_err(|e| e.message)?;
+    let mutating: Vec<&StoreEvent> = events
+        .iter()
+        .filter(|ev| is_mutating_node_event(ev))
+        .collect();
+    let Some(last_human_seq) = mutating
+        .iter()
+        .filter(|ev| ev.actor.eq_ignore_ascii_case(approved_by))
+        .map(|ev| ev.seq)
+        .max()
+    else {
+        return Err(format!(
+            "approval node '{lookup_id}' has no server-stamped event authored by '{approved_by}'"
+        ));
+    };
+    if is_approval_node && mutating.iter().any(|ev| !ev.actor.eq_ignore_ascii_case(approved_by)) {
+        return Err(format!(
+            "approval node '{lookup_id}' has unexpected/tampered mutation event"
+        ));
+    }
+    if mutating
+        .iter()
+        .any(|ev| ev.seq > last_human_seq && !ev.actor.eq_ignore_ascii_case(approved_by))
+    {
+        return Err(format!(
+            "approval node '{lookup_id}' was mutated after '{approved_by}' approval"
+        ));
+    }
+    Ok(())
+}
+
+fn parse_snooze_ms(v: &Value) -> Result<i64, String> {
+    v.as_i64()
+        .ok_or_else(|| "decision snoozed_until_ms must be an i64 epoch-ms integer".to_string())
+}
+
+fn resolve_decision_snooze_until(
+    dec: &Node,
+    event_payload: &Value,
+    now_ms: i64,
+) -> Result<i64, String> {
+    let fresh = [
+        dec.body.pointer("/response/snoozed_until_ms"),
+        dec.body.pointer("/response/until_ms"),
+        event_payload.get("snoozed_until_ms"),
+        event_payload.get("until_ms"),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|v| !v.is_null());
+    let ts = if let Some(v) = fresh {
+        parse_snooze_ms(v)?
+    } else {
+        let mut fallback = None;
+        for v in [
+            dec.body.pointer("/decision_packet/snoozed_until_ms"),
+            dec.body.get("snoozed_until_ms"),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|v| !v.is_null())
+        {
+            let cand = parse_snooze_ms(v)?;
+            if cand > now_ms {
+                fallback = Some(cand);
+                break;
+            }
+        }
+        fallback.unwrap_or_else(|| now_ms.saturating_add(DEFAULT_DECISION_SNOOZE_MS))
+    };
+    if ts <= 0 {
+        return Err(format!("decision snoozed_until_ms must be positive, got {ts}"));
+    }
+    if now_ms > 0 {
+        let max_ts = now_ms.saturating_add(MAX_FLYWHEEL_SNOOZE_HORIZON_MS);
+        if ts > max_ts {
+            return Err(format!(
+                "decision snoozed_until_ms {ts} exceeds maximum 365-day horizon ({max_ts})"
+            ));
+        }
+    }
+    Ok(ts)
+}
+
+fn lane_control_req(
+    action: ControlAction,
+    lane: Option<TrainLane>,
+    reason: Option<String>,
+    client_op_id: String,
+    confirmed: bool,
+) -> ControlReq {
+    ControlReq {
+        action,
+        task_id: None,
+        task_ids: Vec::new(),
+        expected_version: None,
+        lane,
+        override_culprit_rev: None,
+        unpark_canary_tasks: false,
+        dry_run: None,
+        suite_id: None,
+        restore: false,
+        prev_status: None,
+        reason,
+        confirmed,
+        confirm_token: None,
+        client_op_id: Some(client_op_id),
+        caller_principal: None,
+        store_path: None,
+        http_envelope: false,
+    }
+}
+
+struct PlannedActuatorCommit {
+    pre: Vec<Precondition>,
+    ops: Vec<CommitOp>,
+    op_id: String,
+    is_primary: bool,
+}
+
+struct ActuationPlan {
+    outcome: FlywheelDecisionActuation,
+    actor: String,
+    commits: Vec<PlannedActuatorCommit>,
+    follow_up: Option<ControlFollowUp>,
+}
+
+impl ActuationPlan {
+    fn immediate(outcome: FlywheelDecisionActuation) -> Self {
+        Self {
+            outcome,
+            actor: String::new(),
+            commits: Vec::new(),
+            follow_up: None,
+        }
+    }
+}
+
+fn plan_decision_applied(
+    store: &dyn StoreBackend,
+    dec: &Node,
+    actor: &str,
+    option_id: &str,
+    resolves_target: Option<&str>,
+    note: &str,
+    now_ms: i64,
+) -> Result<PlannedActuatorCommit, String> {
+    let status = opt_trimmed(dec.body.get("status")).unwrap_or("responded");
+    let mut handles = vec![format!("node:{}", dec.id)];
+    if let Some(req_by) = opt_trimmed(dec.body.get("requested_by")) {
+        if !handles.iter().any(|h| h == req_by) {
+            handles.push(req_by.to_string());
+        }
+    }
+    let mut ops = vec![
+        CommitOp::PatchNode {
+            id: dec.id.clone(),
+            patch: json!({
+                "decision_status": "resolved",
+                "decision_resolved_at_ms": now_ms,
+                "decision_resolved_by": actor,
+                "resolution_note": note,
+            }),
+            actor: actor.to_string(),
+        },
+        CommitOp::EmitEvent {
+            kind: EVENT_DECISION_APPLIED.to_string(),
+            actor: actor.to_string(),
+            target: dec.id.clone(),
+            payload: json!({
+                "node_id": dec.id,
+                "request_id": dec.id,
+                "status": status,
+                "prev_decision_status": "answered",
+                "decision_status": "resolved",
+                "chosen_option_id": option_id,
+                "actor": actor,
+                "at_ms": now_ms,
+                "handles": handles,
+            }),
+        },
+    ];
+    if let Some(target_id) = resolves_target {
+        let dst = Handle::Node(target_id.to_string());
+        if store
+            .edge_list_kind(Some(&dec.id), Some(&dst.as_str()), Some(EDGE_KIND_RESOLVES))?
+            .is_empty()
+        {
+            ops.push(CommitOp::PutEdge {
+                actor: actor.to_string(),
+                src: dec.id.clone(),
+                dst,
+                kind: Some(EDGE_KIND_RESOLVES.to_string()),
+            });
+        }
+    }
+    Ok(PlannedActuatorCommit {
+        pre: vec![Precondition::NodeVersion {
+            id: dec.id.clone(),
+            expected: dec.version,
+        }],
+        ops,
+        op_id: decision_actuator_op_id(&dec.id, dec.version, "apply"),
+        is_primary: true,
+    })
+}
+
+fn actuate_flywheel_decision_inner(
+    store: &dyn StoreBackend,
+    config: &FlywheelConfig,
+    decision_id: &str,
+    event_actor: Option<&str>,
+    event_payload: &Value,
+    actuator_principal: Option<&str>,
+    now_ms: i64,
+) -> Result<ActuationPlan, String> {
+    let Some(scope) = FlywheelDecisionScope::from_decision_id(decision_id) else {
+        return Ok(ActuationPlan::immediate(FlywheelDecisionActuation::NoOp));
+    };
+    if payload_is_untrusted(event_payload) {
+        return Ok(ActuationPlan::immediate(FlywheelDecisionActuation::NoOp));
+    }
+    if let Some(actor) = event_actor.map(str::trim) {
+        if !is_human_principal(actor) && !is_store_principal(actor) {
+            return Ok(ActuationPlan::immediate(FlywheelDecisionActuation::NoOp));
+        }
+    }
+    let Some(dec) = store.node_get(decision_id)?.filter(|n| !n.deleted) else {
+        return Ok(ActuationPlan::immediate(FlywheelDecisionActuation::NoOp));
+    };
+    if !dec.tags.iter().any(|t| t == TAG_INBOX)
+        || !dec.tags.iter().any(|t| t == TAG_DECISION_V1)
+        || is_external_store_origin_tags(&dec.tags)
+        || opt_trimmed(dec.body.pointer("/metadata/source")) != Some("flywheel")
+    {
+        return Ok(ActuationPlan::immediate(FlywheelDecisionActuation::NoOp));
+    }
+    let dec_status = opt_trimmed(dec.body.get("decision_status"))
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if dec_status != "answered" {
+        return Ok(ActuationPlan::immediate(FlywheelDecisionActuation::NoOp));
+    }
+    let Some(answered_by) = opt_trimmed(dec.body.get("answered_by")) else {
+        return Ok(ActuationPlan::immediate(FlywheelDecisionActuation::NoOp));
+    };
+    if let Some(actor) = event_actor.map(str::trim) {
+        if is_human_principal(actor) && !actor.eq_ignore_ascii_case(answered_by) {
+            return Ok(ActuationPlan::immediate(FlywheelDecisionActuation::NoOp));
+        }
+    }
+    if verify_active_human_owner(store, answered_by).is_err() {
+        return Ok(ActuationPlan::immediate(FlywheelDecisionActuation::NoOp));
+    }
+    let human_caller = Caller::from_external(answered_by)?;
+    let commit_actor = match actuator_principal.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => {
+            if is_store_principal(p) {
+                return Err(format!(
+                    "{HANDLER_FLYWHEEL_DECISION_ACTUATOR} refuses reserved principal '{p}'"
+                ));
+            }
+            Caller::from_external(p)?.principal
+        }
+        None => human_caller.principal.clone(),
+    };
+    let answer_text = opt_trimmed(dec.body.get("answer_text")).map(str::to_string);
+    let target_ref = opt_trimmed(dec.body.get("target_ref")).unwrap_or("").to_string();
+    let thread_id = opt_trimmed(dec.body.get("thread_id"))
+        .or_else(|| opt_trimmed(dec.body.pointer("/metadata/alert_id")))
+        .map(str::to_string);
+    let chosen = opt_trimmed(dec.body.get("chosen_option_id"));
+
+    // Freeform `other_direction`: keep `decision_status = "answered"` and wake `role:lead`.
+    let Some(option_id) = chosen.filter(|id| *id != "other_direction") else {
+        let digest = sha256_hex_json(&json!([
+            HANDLER_FLYWHEEL_DECISION_ACTUATOR,
+            "other_direction",
+            dec.id,
+            dec.version,
+        ]));
+        let alert_id = format!("fw-alert:other-dir:{}", &digest[..16]);
+        let note = answer_text
+            .as_deref()
+            .unwrap_or("(no freeform text supplied)");
+        let text = format!(
+            "[flywheel] owner gave other_direction on decision {} ({target_ref}): {note} — decision remains answered pending lead action.",
+            dec.id
+        );
+        let planned = plan_deduped_lead_alert(
+            store,
+            &commit_actor,
+            &alert_id,
+            "decision_other_direction",
+            &text,
+            json!({
+                "decision_id": dec.id,
+                "target_ref": target_ref,
+                "thread_id": thread_id,
+                "answered_by": answered_by,
+                "answer_text": answer_text,
+            }),
+            now_ms,
+        )?;
+        let newly_emitted = planned.is_some();
+        let commits = planned
+            .into_iter()
+            .map(|(pre, ops)| PlannedActuatorCommit {
+                pre,
+                ops,
+                op_id: decision_actuator_op_id(&dec.id, dec.version, "otherdir"),
+                is_primary: true,
+            })
+            .collect();
+        return Ok(ActuationPlan {
+            outcome: FlywheelDecisionActuation::OtherDirectionAlerted {
+                alert_id,
+                newly_emitted,
+            },
+            actor: commit_actor,
+            commits,
+            follow_up: None,
+        });
+    };
+
+    match scope {
+        FlywheelDecisionScope::Triage | FlywheelDecisionScope::Health => {
+            let action = match (scope, option_id) {
+                (FlywheelDecisionScope::Triage, "accept")
+                | (FlywheelDecisionScope::Health, "create_task") => TriageAction::Accept,
+                (FlywheelDecisionScope::Triage, "defer")
+                | (FlywheelDecisionScope::Health, "snooze") => TriageAction::Defer,
+                (FlywheelDecisionScope::Triage, "reject")
+                | (FlywheelDecisionScope::Health, "dismiss") => TriageAction::Reject,
+                _ => {
+                    return Err(format!(
+                        "unsupported option '{option_id}' on flywheel decision '{}'",
+                        dec.id
+                    ));
+                }
+            };
+            let binding_id = opt_trimmed(dec.body.pointer("/metadata/binding_id"))
+                .or((!target_ref.is_empty()).then_some(target_ref.as_str()))
+                .ok_or_else(|| format!("flywheel decision '{}' missing binding_id", dec.id))?
+                .to_string();
+            let expected_rev = opt_trimmed(dec.body.pointer("/metadata/revision_fingerprint"))
+                .ok_or_else(|| {
+                    format!(
+                        "flywheel decision '{}' missing metadata.revision_fingerprint",
+                        dec.id
+                    )
+                })?
+                .to_string();
+            let dst = Handle::Node(binding_id.clone());
+            let already_resolved_edge = !store
+                .edge_list_kind(Some(&dec.id), Some(&dst.as_str()), Some(EDGE_KIND_RESOLVES))?
+                .is_empty();
+            if !already_resolved_edge {
+                let (bnode, binding) = load_binding_node(store, &binding_id)?
+                    .ok_or_else(|| format!("flywheel binding '{binding_id}' not found"))?;
+                if binding.revision_fingerprint != expected_rev {
+                    return Err(format!(
+                        "stale revision_fingerprint for '{binding_id}': decision expected '{expected_rev}', current '{}'",
+                        binding.revision_fingerprint
+                    ));
+                }
+                let needs_one_way = match action {
+                    TriageAction::Accept => {
+                        executor_requires_one_way(config, binding.executor_name.as_deref())
+                            || option_door_is_one_way(&dec.body, option_id)
+                    }
+                    TriageAction::Reject => {
+                        binding.execution_id.is_some()
+                            && executor_requires_one_way(config, binding.executor_name.as_deref())
+                    }
+                    _ => false,
+                };
+                if needs_one_way {
+                    let expected_params = json!({
+                        "decision_id": dec.id,
+                        "option_id": option_id,
+                        "target_ref": binding_id,
+                        "expected_revision": expected_rev,
+                    });
+                    if let Err(reason) = verify_decision_one_way_approval(DecisionApprovalCheck {
+                        store,
+                        dec: &dec,
+                        event_actor,
+                        event_payload,
+                        answered_by,
+                        expected_op: OP_FLYWHEEL_TRIAGE,
+                        expected_params: &expected_params,
+                        now_ms,
+                    }) {
+                        return Ok(ActuationPlan::immediate(
+                            FlywheelDecisionActuation::BlockedApproval { reason },
+                        ));
+                    }
+                }
+                let answered_at = dec
+                    .body
+                    .get("answered_at_ms")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let until_ms = if action == TriageAction::Defer {
+                    Some(resolve_decision_snooze_until(&dec, event_payload, now_ms)?)
+                } else {
+                    None
+                };
+                let already_mutated = match (action, &binding.triage_state) {
+                    (TriageAction::Accept, st) => st.is_accepted_for(&expected_rev),
+                    (
+                        TriageAction::Defer,
+                        TriageState::Deferred {
+                            deferred_by,
+                            deferred_at,
+                            deferred_revision,
+                            ..
+                        },
+                    ) => {
+                        deferred_by.eq_ignore_ascii_case(answered_by)
+                            && *deferred_at >= answered_at
+                            && deferred_revision.as_deref() == Some(expected_rev.as_str())
+                    }
+                    (
+                        TriageAction::Reject,
+                        TriageState::Rejected {
+                            rejected_by,
+                            rejected_at,
+                            rejected_revision,
+                            ..
+                        },
+                    ) => {
+                        rejected_by.eq_ignore_ascii_case(answered_by)
+                            && *rejected_at >= answered_at
+                            && rejected_revision == &expected_rev
+                    }
+                    _ => false,
+                };
+                if !already_mutated {
+                    let reason = answer_text
+                        .clone()
+                        .or_else(|| Some(format!("applied decision {} ({option_id})", dec.id)));
+                    let req = TriageReq {
+                        action,
+                        binding_id: Some(binding_id.clone()),
+                        source_name: None,
+                        source_item_id: None,
+                        expected_revision: Some(expected_rev),
+                        executor: None,
+                        reason,
+                        until_ms,
+                        status_filter: None,
+                        caller_principal: None,
+                    };
+                    let opts = TriageMutationOpts {
+                        priority: None,
+                        expected_version: Some(bnode.version),
+                        note: Some(format!("decision:{}", dec.id)),
+                        client_op_id: Some(decision_actuator_op_id(
+                            &dec.id,
+                            dec.version,
+                            "triage",
+                        )),
+                    };
+                    handle_triage_rpc_ext(store, &human_caller, false, config, &req, &opts)
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            let note = format!("applied flywheel option '{option_id}' to {binding_id}");
+            let apply_commit = plan_decision_applied(
+                store,
+                &dec,
+                &commit_actor,
+                option_id,
+                Some(&binding_id),
+                &note,
+                now_ms,
+            )?;
+            Ok(ActuationPlan {
+                outcome: FlywheelDecisionActuation::Applied {
+                    option_id: option_id.to_string(),
+                    resolves_target: Some(binding_id),
+                },
+                actor: commit_actor,
+                commits: vec![apply_commit],
+                follow_up: None,
+            })
+        }
+        FlywheelDecisionScope::Lane => {
+            let dedup_key = opt_trimmed(dec.body.pointer("/metadata/dedup_key")).map(str::to_string);
+            let reason = answer_text
+                .clone()
+                .unwrap_or_else(|| format!("applied lane decision {} ({option_id})", dec.id));
+            let mut follow_up: Option<ControlFollowUp> = None;
+            let mut commits: Vec<PlannedActuatorCommit> = Vec::new();
+            match option_id {
+                "ping_lead" => {
+                    let digest = sha256_hex_json(&json!([
+                        HANDLER_FLYWHEEL_DECISION_ACTUATOR,
+                        "ping_lead",
+                        dec.id,
+                        dec.version,
+                    ]));
+                    let alert_id = format!("fw-alert:lane-ping:{}", &digest[..16]);
+                    let text = format!(
+                        "[flywheel] owner requested lead diagnosis on halted {target_ref} (decision {}): {reason}",
+                        dec.id
+                    );
+                    if let Some((pre, ops)) = plan_deduped_lead_alert(
+                        store,
+                        &commit_actor,
+                        &alert_id,
+                        "lane_stop_ping_lead",
+                        &text,
+                        json!({
+                            "decision_id": dec.id,
+                            "target_ref": target_ref,
+                            "dedup_key": dedup_key,
+                            "thread_id": thread_id,
+                            "answered_by": answered_by,
+                        }),
+                        now_ms,
+                    )? {
+                        commits.push(PlannedActuatorCommit {
+                            pre,
+                            ops,
+                            op_id: decision_actuator_op_id(&dec.id, dec.version, "ping"),
+                            is_primary: false,
+                        });
+                    }
+                }
+                "retry_lane" => {
+                    let ledger = load_ledger_park_snapshots(store);
+                    match target_ref.as_str() {
+                        "lane:promote" | "lane:submit" => {
+                            let lane = if target_ref == "lane:promote" {
+                                TrainLane::Promote
+                            } else {
+                                TrainLane::Submit
+                            };
+                            let kick_req = lane_control_req(
+                                ControlAction::KickTrain,
+                                Some(lane),
+                                Some(reason.clone()),
+                                decision_actuator_op_id(&dec.id, dec.version, "kick"),
+                                false,
+                            );
+                            match handle_control_rpc(
+                                store,
+                                &human_caller,
+                                false,
+                                config,
+                                &kick_req,
+                                &ledger,
+                            ) {
+                                Ok((_, fu)) => follow_up = Some(fu),
+                                Err(ControlError::Conflict {
+                                    code: "lane_paused",
+                                    ..
+                                }) =>
+                                {
+                                    let resume_req = lane_control_req(
+                                        ControlAction::ResumeTrain,
+                                        Some(lane),
+                                        Some(reason),
+                                        decision_actuator_op_id(&dec.id, dec.version, "resume"),
+                                        false,
+                                    );
+                                    handle_control_rpc(
+                                        store,
+                                        &human_caller,
+                                        false,
+                                        config,
+                                        &resume_req,
+                                        &ledger,
+                                    )
+                                    .map_err(|e| e.to_string())?;
+                                    let (_, fu) = handle_control_rpc(
+                                        store,
+                                        &human_caller,
+                                        false,
+                                        config,
+                                        &kick_req,
+                                        &ledger,
+                                    )
+                                    .map_err(|e| e.to_string())?;
+                                    follow_up = Some(fu);
+                                }
+                                Err(e) => return Err(e.to_string()),
+                            }
+                        }
+                        "lane:dispatch:breaker" => {
+                            let expected_params = json!({
+                                "decision_id": dec.id,
+                                "option_id": option_id,
+                                "target_ref": target_ref,
+                            });
+                            if let Err(why) =
+                                verify_decision_one_way_approval(DecisionApprovalCheck {
+                                    store,
+                                    dec: &dec,
+                                    event_actor,
+                                    event_payload,
+                                    answered_by,
+                                    expected_op: OP_FLYWHEEL_CONTROL,
+                                    expected_params: &expected_params,
+                                    now_ms,
+                                })
+                            {
+                                return Ok(ActuationPlan::immediate(
+                                    FlywheelDecisionActuation::BlockedApproval { reason: why },
+                                ));
+                            }
+                            let reset_req = lane_control_req(
+                                ControlAction::ResetBreaker,
+                                None,
+                                Some(reason),
+                                decision_actuator_op_id(&dec.id, dec.version, "reset"),
+                                true,
+                            );
+                            let (_, fu) = handle_control_rpc(
+                                store,
+                                &human_caller,
+                                false,
+                                config,
+                                &reset_req,
+                                &ledger,
+                            )
+                            .map_err(|e| e.to_string())?;
+                            follow_up = Some(fu);
+                        }
+                        other => {
+                            return Err(format!(
+                                "unsupported lane target_ref '{other}' on decision '{}'",
+                                dec.id
+                            ));
+                        }
+                    }
+                }
+                "keep_paused" => {
+                    let ledger = load_ledger_park_snapshots(store);
+                    let (action, lane) = match target_ref.as_str() {
+                        "lane:promote" => (ControlAction::PauseTrain, Some(TrainLane::Promote)),
+                        "lane:submit" => (ControlAction::PauseTrain, Some(TrainLane::Submit)),
+                        "lane:dispatch:breaker" => (ControlAction::PauseDispatch, None),
+                        other => {
+                            return Err(format!(
+                                "unsupported lane target_ref '{other}' on decision '{}'",
+                                dec.id
+                            ));
+                        }
+                    };
+                    let pause_req = lane_control_req(
+                        action,
+                        lane,
+                        Some(reason),
+                        decision_actuator_op_id(&dec.id, dec.version, "pause"),
+                        false,
+                    );
+                    let (_, fu) = handle_control_rpc(
+                        store,
+                        &human_caller,
+                        false,
+                        config,
+                        &pause_req,
+                        &ledger,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    follow_up = Some(fu);
+                }
+                _ => {
+                    return Err(format!(
+                        "unsupported lane option '{option_id}' on flywheel decision '{}'",
+                        dec.id
+                    ));
+                }
+            }
+            let note = format!("applied flywheel lane option '{option_id}' on {target_ref}");
+            commits.push(plan_decision_applied(
+                store,
+                &dec,
+                &commit_actor,
+                option_id,
+                None,
+                &note,
+                now_ms,
+            )?);
+            Ok(ActuationPlan {
+                outcome: FlywheelDecisionActuation::Applied {
+                    option_id: option_id.to_string(),
+                    resolves_target: None,
+                },
+                actor: commit_actor,
+                commits,
+                follow_up,
+            })
+        }
+    }
+}
+
+/// Idempotently actuates a human-answered `inbox_decision_fw_{triage,health,lane}_*` canonical
+/// decision across all 9 option IDs (plus freeform `other_direction` staying `answered` and waking
+/// `role:lead`), emitting `decision.applied` (and `resolves` for `triage`/`health` bindings) as
+/// the verified `answered_by` human principal (never the reserved `store` principal).
+pub fn actuate_flywheel_decision(
+    store: &dyn StoreBackend,
+    config: &FlywheelConfig,
+    decision_id: &str,
+    event_actor: Option<&str>,
+    event_payload: &Value,
+    now_ms: i64,
+) -> Result<FlywheelDecisionActuation, String> {
+    let plan = actuate_flywheel_decision_inner(
+        store,
+        config,
+        decision_id,
+        event_actor,
+        event_payload,
+        None,
+        now_ms,
+    )?;
+    let mut primary_applied = true;
+    for c in plan.commits {
+        match store.commit_with_meta(
+            &plan.actor,
+            &c.pre,
+            &c.ops,
+            &CommitMeta::with_client_op_id(c.op_id),
+        ) {
+            Ok(_) => {}
+            Err(CommitError::PreconditionFailed(_)) => {
+                if c.is_primary {
+                    primary_applied = false;
+                }
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    if !primary_applied {
+        return Ok(match plan.outcome {
+            FlywheelDecisionActuation::OtherDirectionAlerted { alert_id, .. } => {
+                FlywheelDecisionActuation::OtherDirectionAlerted {
+                    alert_id,
+                    newly_emitted: false,
+                }
+            }
+            _ => FlywheelDecisionActuation::NoOp,
+        });
+    }
+    Ok(plan.outcome)
+}
+
+fn event_decision_id(event: &StoreEvent) -> Option<&str> {
+    let raw = opt_trimmed(event.payload.get("node_id"))
+        .or_else(|| opt_trimmed(event.payload.get("request_id")))
+        .unwrap_or_else(|| event.target.trim());
+    let bare = raw.strip_prefix("node:").unwrap_or(raw).trim();
+    (!bare.is_empty()).then_some(bare)
+}
+
+/// Store-driven [`AfterCommitHandler`] closing bidirectional Flywheel <-> Decision actuation on
+/// `decision.answered` / `decision.resolved` for `inbox_decision_fw_{triage,health,lane}_*`.
+///
+/// Commits `decision.applied` transitions and deduplicated `role:lead` alerts via
+/// `ctx.backend.commit_with_retry` as `ctx.agent_principal` (never `STORE_PRINCIPAL`). Underlying
+/// triage/control RPCs commit as the verified `answered_by` human caller (matching
+/// `FlywheelControlHandler` / `FlywheelTriageHandler`, requiring an `Admin`/`Unarmed` HTTP session
+/// rather than a `SessionIdentity::Principal`-bound session).
+#[derive(Clone)]
+pub struct FlywheelDecisionAfterCommitHandler {
+    runtime: Arc<FlywheelCommandRuntime>,
+}
+
+impl Default for FlywheelDecisionAfterCommitHandler {
+    fn default() -> Self {
+        Self::new(Arc::new(FlywheelCommandRuntime::new(FlywheelConfig::default())))
+    }
+}
+
+impl FlywheelDecisionAfterCommitHandler {
+    pub fn new(runtime: Arc<FlywheelCommandRuntime>) -> Self {
+        Self { runtime }
+    }
+}
+
+impl AfterCommitHandler for FlywheelDecisionAfterCommitHandler {
+    fn name(&self) -> &str {
+        HANDLER_FLYWHEEL_DECISION_ACTUATOR
+    }
+
+    fn handles_event(&self, event: &StoreEvent) -> bool {
+        (event.kind == EVENT_DECISION_ANSWERED || event.kind == EVENT_DECISION_RESOLVED)
+            && event_decision_id(event)
+                .and_then(FlywheelDecisionScope::from_decision_id)
+                .is_some()
+    }
+
+    fn on_event<'a>(
+        &'a self,
+        ctx: &'a AfterCommitContext,
+        event: &'a StoreEvent,
+    ) -> RefFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            if ctx.backend.is_read_only() {
+                return Ok(());
+            }
+            let Some(decision_id) = event_decision_id(event).map(str::to_string) else {
+                return Ok(());
+            };
+            let store = resolve_command_backend(ctx.store_backend());
+            let cfg = self.runtime.config_snapshot();
+            let ev_actor = event.actor.clone();
+            let ev_payload = event.payload.clone();
+            let now_ms = if ctx.now_ms > 0 {
+                ctx.now_ms
+            } else {
+                store.now_ms()
+            };
+            let agent_principal = ctx.agent_principal.trim().to_string();
+            if agent_principal.is_empty() || is_store_principal(&agent_principal) {
+                return Err(format!(
+                    "{HANDLER_FLYWHEEL_DECISION_ACTUATOR} requires a non-store agent_principal"
+                ));
+            }
+            let plan = tokio::task::spawn_blocking(move || {
+                actuate_flywheel_decision_inner(
+                    store.as_ref(),
+                    &cfg,
+                    &decision_id,
+                    Some(&ev_actor),
+                    &ev_payload,
+                    Some(&agent_principal),
+                    now_ms,
+                )
+            })
+            .await
+            .map_err(|e| format!("{HANDLER_FLYWHEEL_DECISION_ACTUATOR} worker failed: {e}"))??;
+            for c in plan.commits {
+                match ctx
+                    .backend
+                    .commit_with_retry(
+                        &c.pre,
+                        &c.ops,
+                        &CommitMeta::with_client_op_id(c.op_id),
+                    )
+                    .await
+                {
+                    Ok(_) | Err(CommitError::PreconditionFailed(_)) => {}
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+            if let (Some(train), Some(fu)) = (&self.runtime.promote_train, plan.follow_up) {
+                if fu.wake_submit || fu.wake_promote || fu.clear_submit_cooldowns {
+                    apply_train_follow_up(train, &fu);
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Registers [`FlywheelDecisionAfterCommitHandler`] on `registry` with default config.
+pub fn register_flywheel_after_commit(registry: &AfterCommitRegistry) -> Result<(), String> {
+    registry.register(Arc::new(FlywheelDecisionAfterCommitHandler::default()))
+}
+
+/// Registers [`FlywheelDecisionAfterCommitHandler`] on `registry` sharing `runtime`.
+pub fn register_flywheel_after_commit_with_runtime(
+    registry: &AfterCommitRegistry,
+    runtime: Arc<FlywheelCommandRuntime>,
+) -> Result<(), String> {
+    registry.register(Arc::new(FlywheelDecisionAfterCommitHandler::new(runtime)))
+}
+
 /// Registers all `flywheel.*` `CommandHandler`s (`flywheel.status`, `flywheel.control`,
-/// `flywheel.health.run`) on `registry`.
+/// `flywheel.health.run`, `flywheel.triage`) on `registry`.
 pub fn register_flywheel_command_handlers(
     registry: &mut dyn CommandHandlerRegistry,
     runtime: Arc<FlywheelCommandRuntime>,
@@ -780,7 +2098,10 @@ pub fn register_flywheel_command_handlers(
     registry.register(Arc::new(FlywheelControlHandler {
         runtime: Arc::clone(&runtime),
     }))?;
-    registry.register(Arc::new(FlywheelHealthRunHandler { runtime }))?;
+    registry.register(Arc::new(FlywheelHealthRunHandler {
+        runtime: Arc::clone(&runtime),
+    }))?;
+    registry.register(Arc::new(FlywheelTriageHandler { runtime }))?;
     Ok(())
 }
 

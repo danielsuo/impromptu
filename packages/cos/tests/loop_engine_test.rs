@@ -130,9 +130,25 @@ fn make_harness(multi_user: bool) -> Harness {
         serde_json::from_value(json!({
             "kind": EDGE_KIND_INBOX_FOR,
             "from_kinds": [NODE_KIND_INBOX],
-            "to_kinds": [NODE_KIND_DRAFT, "cos.loop_run"]
+            "to_kinds": [NODE_KIND_DRAFT, "cos.loop_run", "cos.commitment"]
         }))
         .expect("inbox_for schema"),
+    );
+    bundle.graph_schema.edges.push(
+        serde_json::from_value(json!({
+            "kind": impromptu_cos::EDGE_KIND_RESOLVES,
+            "from_kinds": [NODE_KIND_INBOX, NODE_KIND_DRAFT],
+            "to_kinds": [NODE_KIND_INBOX, NODE_KIND_DRAFT, "cos.commitment"]
+        }))
+        .expect("resolves schema"),
+    );
+    bundle.graph_schema.edges.push(
+        serde_json::from_value(json!({
+            "kind": impromptu_cos::EDGE_KIND_AWAITS,
+            "from_kinds": [NODE_KIND_INBOX, "cos.commitment"],
+            "to_kinds": []
+        }))
+        .expect("awaits schema"),
     );
     bundle.graph_schema.edges.push(
         serde_json::from_value(json!({
@@ -1777,4 +1793,385 @@ allow_done = true\n",
     assert_eq!(r2.outcome, Some(LoopOutcome::Completed));
     assert_eq!(seen_probes.lock().unwrap().as_slice(), ["check", "verify_sent"]);
     assert_eq!(actuate_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn v1_cos_draft_waits_resolves_cancel_run_commitment_and_command_handlers() {
+    use impromptu_core::state::{
+        AgentCommandSpec, CommandContext, CommandHandlerRegistry, DefaultCommandHandlerRegistry,
+        Handle, StoreBackend, E_APPROVAL_REQUIRED,
+    };
+    use impromptu_core::tool::DoorClass;
+    use impromptu_cos::{
+        derive_draft_inbox_id, handle_cos_commitment_update_with_wait_tag_filter,
+        handle_cos_control_with_wait_tag_filter, register_cos_command_handlers_with_wait_tag_filter,
+        CosCommitmentUpdateReq, CMD_COS_COMMITMENT_UPDATE, CMD_COS_CONTROL, EDGE_KIND_AWAITS,
+        EDGE_KIND_RESOLVES, MAX_COS_SNOOZE_HORIZON_MS, NODE_KIND_COMMITMENT,
+    };
+
+    fn is_wait_tag(tag: &str) -> bool {
+        tag.starts_with("waiting:")
+    }
+
+    let h = make_harness(false);
+    let sha = install_manifest(&h.store, "tracker", &followup_manifest(6, 48, 40_000, 4), BASE_MS);
+    let binding = enable_binding(&h.store, "proj-a", "tracker", "issue_followup", &sha);
+    let eng = make_engine(&h.store, "boot-v1");
+
+    let stage_draft = |suffix: &'static str| -> (String, String, String, String) {
+        let (run_id, _) = eng
+            .start_run(&StartRunRequest {
+                scope_id: "proj-a".into(),
+                binding_id: binding.clone(),
+                loop_def_id: "cos:loop_def:tracker:issue_followup".into(),
+                subject_key: Some(suffix.into()),
+                initial_trust_class: TrustClass::InternalTool,
+                causation: None,
+            })
+            .unwrap();
+        let exec = FnExecutor {
+            probe: Box::new(|_| {
+                Ok(StepOutput::new(LoopTransition::Goto {
+                    step: "draft_reply".into(),
+                    delay_ms: 0,
+                    reason: "go".into(),
+                }))
+            }),
+            agent: Box::new(move |_| {
+                Ok(StepOutput::new(LoopTransition::PauseForHuman {
+                    preview: HumanPreviewSpec {
+                        target_tool: "tracker_issue_comment".into(),
+                        payload: Map::new(),
+                        preview_summary: "Draft".into(),
+                        approver_principal: OWNER.into(),
+                        stage_policy: None,
+                        trust_class: None,
+                        draft_suffix: Some(suffix.into()),
+                    },
+                    on_approve: "send_approved".into(),
+                    on_reject: "check".into(),
+                    on_edit: Some("check".into()),
+                    expires_ms: None,
+                }))
+            }),
+            actuate: Box::new(|_| panic!("unexpected actuate")),
+        };
+        eng.tick(&exec).unwrap();
+        let draft_id = format!("cos:draft:proj-a:{suffix}");
+        let inbox_id = derive_draft_inbox_id(&draft_id);
+        let draft: CosDraft =
+            serde_json::from_value(h.store.node_get(&draft_id).unwrap().unwrap().body).unwrap();
+        StoreBackend::commit_with_meta(
+                h.store.as_ref(),
+                OWNER,
+                &[],
+                &[
+                    CommitOp::AddTags {
+                        id: inbox_id.clone(),
+                        tags: vec![format!("waiting:{OWNER}")],
+                        actor: OWNER.into(),
+                    },
+                    CommitOp::PutEdge {
+                        actor: OWNER.into(),
+                        src: inbox_id.clone(),
+                        dst: Handle::parse(OWNER).unwrap(),
+                        kind: Some(EDGE_KIND_AWAITS.into()),
+                    },
+                ],
+                &CommitMeta {
+                    provenance: Some(CommitProvenance::Directive),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        (run_id, draft_id, inbox_id, draft.payload_sha256)
+    };
+
+    // 1. approve_draft / reject_draft / edit_draft clear waiting:*, attention:*, awaits, emit
+    //    decision.resolved + wait.resolved, and write inbox --resolves--> node:<draft_id>.
+    for (suffix, action) in [
+        ("v1-rej", CosControlAction::RejectDraft),
+        ("v1-edit", CosControlAction::EditDraft),
+        ("v1-appr", CosControlAction::ApproveDraft),
+    ] {
+        let (_run_id, draft_id, inbox_id, payload_sha) = stage_draft(suffix);
+        let before = h.store.head_seq().unwrap();
+        let mut req = CosControlReq::human(action, OWNER);
+        req.draft_id = Some(draft_id.clone());
+        if action == CosControlAction::ApproveDraft {
+            req.expected_payload_sha256 = Some(payload_sha);
+        }
+        handle_cos_control_with_wait_tag_filter(h.store.as_ref(), &req, BASE_MS, Some(is_wait_tag))
+            .unwrap();
+        let inbox = h.store.node_get(&inbox_id).unwrap().unwrap();
+        assert!(!inbox.tags.iter().any(|t| is_wait_tag(t)), "{suffix}: {inbox:?}");
+        assert!(!inbox.tags.iter().any(|t| t.starts_with("attention:")), "{suffix}: {inbox:?}");
+        assert!(
+            h.store
+                .edge_list_kind(Some(&inbox_id), None, Some(EDGE_KIND_AWAITS))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            h.store
+                .edge_list_kind(
+                    Some(&inbox_id),
+                    Some(&Handle::Node(draft_id.clone()).as_str()),
+                    Some(EDGE_KIND_RESOLVES),
+                )
+                .unwrap()
+                .len(),
+            1
+        );
+        let evs = h.store.events_since(before, None).unwrap();
+        assert!(evs.iter().any(|e| e.kind == "decision.resolved" && e.target == inbox_id));
+        assert!(evs.iter().any(|e| e.kind == "wait.resolved" && e.target == inbox_id));
+    }
+
+    // 2. cancel_run closes active pending_draft_id (Expired + status:cancelled) and
+    //    pending_human.inbox_id (status:cancelled, waits cleared, decision.closed + wait.resolved).
+    //    Use a fresh harness so the approved run above does not tick.
+    let h2 = make_harness(false);
+    let sha2 = install_manifest(&h2.store, "tracker", &followup_manifest(6, 48, 40_000, 4), BASE_MS);
+    let binding2 = enable_binding(&h2.store, "proj-a", "tracker", "issue_followup", &sha2);
+    let eng2 = make_engine(&h2.store, "boot-v1-cancel");
+    let (cancel_run_id, _) = eng2
+        .start_run(&StartRunRequest {
+            scope_id: "proj-a".into(),
+            binding_id: binding2,
+            loop_def_id: "cos:loop_def:tracker:issue_followup".into(),
+            subject_key: Some("v1-can".into()),
+            initial_trust_class: TrustClass::InternalTool,
+            causation: None,
+        })
+        .unwrap();
+    eng2.tick(&FnExecutor {
+        probe: Box::new(|_| {
+            Ok(StepOutput::new(LoopTransition::Goto {
+                step: "draft_reply".into(),
+                delay_ms: 0,
+                reason: "go".into(),
+            }))
+        }),
+        agent: Box::new(|_| {
+            Ok(StepOutput::new(LoopTransition::PauseForHuman {
+                preview: HumanPreviewSpec {
+                    target_tool: "tracker_issue_comment".into(),
+                    payload: Map::new(),
+                    preview_summary: "Cancel me".into(),
+                    approver_principal: OWNER.into(),
+                    stage_policy: None,
+                    trust_class: None,
+                    draft_suffix: Some("v1-can".into()),
+                },
+                on_approve: "send_approved".into(),
+                on_reject: "check".into(),
+                on_edit: Some("check".into()),
+                expires_ms: None,
+            }))
+        }),
+        actuate: Box::new(|_| panic!("unexpected actuate")),
+    })
+    .unwrap();
+    let can_draft_id = "cos:draft:proj-a:v1-can";
+    let can_inbox_id = derive_draft_inbox_id(can_draft_id);
+    StoreBackend::commit_with_meta(
+            h2.store.as_ref(),
+            OWNER,
+            &[],
+            &[
+                CommitOp::AddTags {
+                    id: can_inbox_id.clone(),
+                    tags: vec![format!("waiting:{OWNER}")],
+                    actor: OWNER.into(),
+                },
+                CommitOp::PutEdge {
+                    actor: OWNER.into(),
+                    src: can_inbox_id.clone(),
+                    dst: Handle::parse(OWNER).unwrap(),
+                    kind: Some(EDGE_KIND_AWAITS.into()),
+                },
+            ],
+            &CommitMeta {
+                provenance: Some(CommitProvenance::Directive),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let before_can = h2.store.head_seq().unwrap();
+    let mut can_req = CosControlReq::human(CosControlAction::CancelRun, OWNER);
+    can_req.run_id = Some(cancel_run_id.clone());
+    can_req.reason = Some("obsolete".into());
+    let can_resp =
+        handle_cos_control_with_wait_tag_filter(h2.store.as_ref(), &can_req, BASE_MS, Some(is_wait_tag))
+            .unwrap();
+    assert!(can_resp.receipt.touched_ids.contains(&can_draft_id.to_string()));
+    assert!(can_resp.receipt.touched_ids.contains(&can_inbox_id));
+    let can_draft_node = h2.store.node_get(can_draft_id).unwrap().unwrap();
+    let can_draft: CosDraft = serde_json::from_value(can_draft_node.body.clone()).unwrap();
+    assert_eq!(can_draft.approval_decision, Some(DraftDecision::Expired));
+    assert!(can_draft_node.has_tag("status:cancelled"));
+    let can_inbox = h2.store.node_get(&can_inbox_id).unwrap().unwrap();
+    assert_eq!(can_inbox.body["status"], "cancelled");
+    assert!(can_inbox.has_tag("status:cancelled"));
+    assert!(!can_inbox.tags.iter().any(|t| is_wait_tag(t) || t.starts_with("attention:")));
+    assert!(
+        h2.store
+            .edge_list_kind(Some(&can_inbox_id), None, Some(EDGE_KIND_AWAITS))
+            .unwrap()
+            .is_empty()
+    );
+    let can_evs = h2.store.events_since(before_can, None).unwrap();
+    assert!(can_evs.iter().any(|e| e.kind == "decision.closed" && e.target == can_inbox_id));
+    assert!(can_evs.iter().any(|e| e.kind == "wait.resolved" && e.target == can_inbox_id));
+
+    // 3. `cos.commitment.update` bounds + cancelling open `inbox_for`-linked inbox nodes via
+    //    registered `CommandHandler`, and `cos.control` rejecting non-human / two_way cancel_run.
+    let cid = "cos:commit:proj-a:c1";
+    let cinbox = "inbox:cos-commit-c1";
+    StoreBackend::commit_with_meta(
+            h2.store.as_ref(),
+            OWNER,
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some(cid.into()),
+                    tags: vec![NODE_KIND_COMMITMENT.into(), "status:open".into()],
+                    owner: OWNER.into(),
+                    body: json!({
+                        "created_at_ms": BASE_MS,
+                        "hwm_trust_class": "verified_human",
+                        "owner_principal": OWNER,
+                        "scope_id": "proj-a",
+                        "title": "Follow up",
+                        "updated_at_ms": BASE_MS,
+                    }),
+                },
+                CommitOp::PutNode {
+                    id: Some(cinbox.into()),
+                    tags: vec![
+                        NODE_KIND_INBOX.into(),
+                        "decision:v1".into(),
+                        "status:pending".into(),
+                        "attention:decision".into(),
+                        format!("waiting:{OWNER}"),
+                    ],
+                    owner: OWNER.into(),
+                    body: json!({ "status": "pending", "decision_status": "open" }),
+                },
+                CommitOp::PutEdge {
+                    actor: OWNER.into(),
+                    src: cinbox.into(),
+                    dst: Handle::Node(cid.into()),
+                    kind: Some(EDGE_KIND_INBOX_FOR.into()),
+                },
+            ],
+            &CommitMeta {
+                provenance: Some(CommitProvenance::Directive),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        handle_cos_commitment_update_with_wait_tag_filter(
+            h2.store.as_ref(),
+            &CosCommitmentUpdateReq {
+                commitment_id: cid.into(),
+                caller_principal: OWNER.into(),
+                provenance: CommitProvenance::Directive,
+                expected_version: None,
+                snoozed_until_ms: Some(Some(BASE_MS + MAX_COS_SNOOZE_HORIZON_MS + 1)),
+                resolved_at_ms: None,
+                reason: None,
+                client_op_id: None,
+            },
+            BASE_MS,
+            Some(is_wait_tag),
+        )
+        .unwrap_err()
+        .code,
+        CosErrorCode::OutOfBounds
+    );
+
+    let mut reg = DefaultCommandHandlerRegistry::new();
+    register_cos_command_handlers_with_wait_tag_filter(&mut reg, is_wait_tag).unwrap();
+    let ctrl_h = reg.resolve(CMD_COS_CONTROL).unwrap();
+    let comm_h = reg.resolve(CMD_COS_COMMITMENT_UPDATE).unwrap();
+
+    let put_cmd = |id: &str, owner: &str, op: &str, door: DoorClass, params: Value| {
+        let mut spec = AgentCommandSpec::new(id, Handle::Agent("cos".into()), op, door);
+        spec.params = params;
+        StoreBackend::commit_with_meta(
+                h2.store.as_ref(),
+                owner,
+                &[],
+                &spec.to_commit_ops(owner).unwrap(),
+                &CommitMeta {
+                    provenance: Some(if owner == OWNER {
+                        CommitProvenance::Directive
+                    } else {
+                        CommitProvenance::Request
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    };
+    let mk_ctx = |id: &str, op: &str, door: DoorClass| CommandContext {
+        store: h2.store.as_hooked_backend(),
+        store_id: "default".into(),
+        agent_id: None,
+        agent_name: "cos".into(),
+        agent_principal: "agent:cos".into(),
+        role: None,
+        boot_id: "boot-v1".into(),
+        command_id: id.into(),
+        op: op.into(),
+        door,
+        fencing_token: 1,
+        client_op_id: None,
+        cancellation: Default::default(),
+        now_ms: BASE_MS + 1_000,
+    };
+
+    let bad_params = json!({ "action": "cancel_run", "run_id": cancel_run_id });
+    put_cmd("cmd:cos-bad-door", OWNER, CMD_COS_CONTROL, DoorClass::TwoWay, bad_params.clone());
+    assert_eq!(
+        ctrl_h
+            .execute(&mk_ctx("cmd:cos-bad-door", CMD_COS_CONTROL, DoorClass::TwoWay), bad_params)
+            .await
+            .unwrap_err()
+            .code,
+        E_APPROVAL_REQUIRED
+    );
+
+    let resolve_params = json!({ "target_ref": cid, "resolved_at_ms": BASE_MS + 1_000 });
+    put_cmd("cmd:cos-peer", COS_ACTOR, CMD_COS_COMMITMENT_UPDATE, DoorClass::TwoWay, resolve_params.clone());
+    assert_eq!(
+        comm_h
+            .execute(
+                &mk_ctx("cmd:cos-peer", CMD_COS_COMMITMENT_UPDATE, DoorClass::TwoWay),
+                resolve_params.clone(),
+            )
+            .await
+            .unwrap_err()
+            .code,
+        E_APPROVAL_REQUIRED
+    );
+
+    put_cmd("cmd:cos-ok", OWNER, CMD_COS_COMMITMENT_UPDATE, DoorClass::TwoWay, resolve_params.clone());
+    comm_h
+        .execute(
+            &mk_ctx("cmd:cos-ok", CMD_COS_COMMITMENT_UPDATE, DoorClass::TwoWay),
+            resolve_params,
+        )
+        .await
+        .unwrap();
+    let c_after = h2.store.node_get(cid).unwrap().unwrap();
+    assert_eq!(c_after.body["resolved_at_ms"], BASE_MS + 1_000);
+    assert!(c_after.has_tag("status:resolved"));
+    let ci_after = h2.store.node_get(cinbox).unwrap().unwrap();
+    assert_eq!(ci_after.body["status"], "cancelled");
+    assert_eq!(ci_after.body["decision_status"], "cancelled");
+    assert!(!ci_after.tags.iter().any(|t| is_wait_tag(t) || t.starts_with("attention:")));
 }

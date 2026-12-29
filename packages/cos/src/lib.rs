@@ -47,7 +47,11 @@ pub use contributor::{
     METHOD_COS_CONTRIBUTOR_LIST_DEFS, METHOD_COS_CONTRIBUTOR_PROBE,
 };
 pub use control::{
-    handle_cos_control, CosControlAction, CosControlReq, CosControlResp, ProofReceipt, UndoHint,
+    handle_cos_commitment_update, handle_cos_commitment_update_with_wait_tag_filter,
+    handle_cos_control, handle_cos_control_with_wait_tag_filter, register_cos_command_handlers,
+    register_cos_command_handlers_with_wait_tag_filter, CosCommitmentUpdateCommandHandler,
+    CosCommitmentUpdateReq, CosControlAction, CosControlCommandHandler, CosControlReq,
+    CosControlResp, ProofReceipt, UndoHint, WaitTagPredicate,
 };
 pub use event::{
     derive_client_op_id, derive_coalesce_pk, derive_dedupe_hash, derive_dedupe_pk,
@@ -299,10 +303,16 @@ pub const LEASE_PREFIX_COS_RUN: &str = "lease:cos:run:";
 pub const COS_CONTROL_ENDPOINT: &str = "cos/control";
 pub const COS_LOOP_CONTROL_TOOL: &str = "cos_loop_control";
 pub const CMD_COS_CONTROL: &str = "cos.control";
+pub const CMD_COS_COMMITMENT_UPDATE: &str = "cos.commitment.update";
 pub const CMD_COS_DRAFT_EXECUTE: &str = "cos.draft_execute";
-/// Standard `inbox` node kind and `inbox_for` edge kind (no sibling crate dep).
+/// Standard `inbox` node kind and shared lifecycle edge kinds (no sibling crate dep).
 pub const NODE_KIND_INBOX: &str = "inbox";
 pub const EDGE_KIND_INBOX_FOR: &str = "inbox_for";
+pub const EDGE_KIND_AWAITS: &str = "awaits";
+pub const EDGE_KIND_RESOLVES: &str = "resolves";
+/// Maximum canonical `snoozed_until_ms` horizon ahead of `now_ms` (365 days, matching
+/// `packages/swarm::MAX_BRIEF_SNOOZE_HORIZON_MS`).
+pub const MAX_COS_SNOOZE_HORIZON_MS: i64 = 365 * 24 * 3_600_000;
 /// Standard `artifact` node kind and tags used for owner-gated `kb:proposed`
 /// preference proposals staged from `cos_reactions` (no sibling crate dep).
 pub const NODE_KIND_ARTIFACT: &str = "artifact";

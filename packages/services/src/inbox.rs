@@ -35,6 +35,8 @@ use tokio_util::sync::CancellationToken;
 
 pub const INBOX_NODE_KIND: &str = "inbox";
 pub const EDGE_KIND_INBOX_FOR: &str = "inbox_for";
+pub const EDGE_KIND_RESOLVES: &str = "resolves";
+pub const EDGE_KIND_SUPERSEDED_BY: &str = "superseded_by";
 pub const ATTENTION_TAG_PREFIX: &str = "attention:";
 
 pub const INBOX_KIND_INPUT_REQUEST: &str = "input_request";
@@ -57,6 +59,9 @@ pub const SETUP_REQUIRED_EVENT: &str = "plugin.setup_required";
 pub const SETUP_RESOLVED_EVENT: &str = "plugin.setup_resolved";
 
 /// Registered target node kinds that an [`InboxSubjectEdge`] (`inbox_for`) may reference.
+///
+/// Kept in lockstep with `packages/swarm::INBOX_SUBJECT_NODE_KINDS` and
+/// `packages/flywheel::INBOX_SUBJECT_NODE_KINDS` (no sibling crate dependency).
 pub const INBOX_SUBJECT_NODE_KINDS: &[&str] = &[
     "task",
     "goal",
@@ -67,8 +72,25 @@ pub const INBOX_SUBJECT_NODE_KINDS: &[&str] = &[
     "branch",
     "request",
     "plugin",
+    "flywheel_binding",
     "cos.draft",
     "cos.loop_run",
+    "cos.commitment",
+];
+
+/// Registered source node kinds that may emit a [`ResolvesEdge`] (`resolves`).
+pub const RESOLVES_SOURCE_NODE_KINDS: &[&str] = &["inbox", "task", "message", "cos.draft"];
+
+/// Registered target node kinds that a [`ResolvesEdge`] (`resolves`) may reference.
+/// Includes `cos.draft` so `inbox --resolves--> node:cos:draft:<id>` validates under
+/// `GraphSchemaRegistry` alongside `cos.commitment` and `flywheel_binding`.
+pub const RESOLVES_TARGET_NODE_KINDS: &[&str] = &[
+    "inbox",
+    "message",
+    "task",
+    "flywheel_binding",
+    "cos.draft",
+    "cos.commitment",
 ];
 
 const DEFAULT_INBOX_CATCHUP_INTERVAL: Duration = Duration::from_millis(500);
@@ -713,8 +735,36 @@ impl TypedEdge for InboxSubjectEdge {
     }
 }
 
-/// [`GraphSchemaProvider`] registering [`InboxNode`] and [`InboxSubjectEdge`] in O(1) inside
-/// `ProtectedWrites` with zero additional `store.commit.before` hooks.
+/// Canonical typed directed edge (`kind = "resolves"`) recording durable provenance when a
+/// lifecycle transition closes or satisfies a linked Store entity.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ResolvesEdge;
+
+impl TypedEdge for ResolvesEdge {
+    const KIND: &'static str = EDGE_KIND_RESOLVES;
+
+    fn schema() -> EdgeSchema {
+        EdgeSchema::new(
+            EdgeKind::new(EDGE_KIND_RESOLVES).expect("valid resolves EdgeKind"),
+            RESOLVES_SOURCE_NODE_KINDS
+                .iter()
+                .map(|k| NodeKind::new(*k).expect("valid resolves source NodeKind")),
+            RESOLVES_TARGET_NODE_KINDS
+                .iter()
+                .map(|k| NodeKind::new(*k).expect("valid resolves target NodeKind")),
+        )
+    }
+}
+
+fn superseded_by_edge_schema() -> EdgeSchema {
+    // Matches `packages/{tasks,swarm,diff}` (`EdgeSchema::any`) for conflict-free co-registration,
+    // allowing `inbox` and `flywheel_binding` endpoints alongside `task` and `diff` nodes.
+    EdgeSchema::any(EdgeKind::new(EDGE_KIND_SUPERSEDED_BY).expect("valid superseded_by EdgeKind"))
+}
+
+/// [`GraphSchemaProvider`] registering [`InboxNode`], [`InboxSubjectEdge`], [`ResolvesEdge`], and
+/// `superseded_by` in O(1) inside `ProtectedWrites` with zero additional `store.commit.before`
+/// hooks.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct InboxGraphSchemas;
 
@@ -722,6 +772,8 @@ impl GraphSchemaProvider for InboxGraphSchemas {
     fn register_graph_schemas(&self, sink: &mut dyn GraphSchemaSink) -> Result<(), String> {
         register_typed_node_into::<InboxNode>(sink)?;
         register_typed_edge_into::<InboxSubjectEdge>(sink)?;
+        register_typed_edge_into::<ResolvesEdge>(sink)?;
+        sink.register_edge(superseded_by_edge_schema())?;
         Ok(())
     }
 }
@@ -749,10 +801,13 @@ pub fn register_services_graph_schemas(registry: &mut GraphSchemaRegistry) -> Re
     Ok(())
 }
 
-/// Registers [`InboxNode`] (`inbox`) and [`InboxSubjectEdge`] (`inbox_for`) into `registry`.
+/// Registers [`InboxNode`] (`inbox`), [`InboxSubjectEdge`] (`inbox_for`), [`ResolvesEdge`]
+/// (`resolves`), and `superseded_by` into `registry`.
 pub fn register_inbox_graph_schemas(registry: &mut GraphSchemaRegistry) -> Result<(), String> {
     registry.register_typed_node::<InboxNode>()?;
     registry.register_typed_edge::<InboxSubjectEdge>()?;
+    registry.register_typed_edge::<ResolvesEdge>()?;
+    registry.register_edge(superseded_by_edge_schema())?;
     Ok(())
 }
 

@@ -5378,3 +5378,478 @@ fn single_user_tenancy_denies_on_multi_user_and_preserves_strict_first_retry() {
             .unwrap_or_else(|e| panic!("{label} legacy answer retry failed: {e}"));
     }
 }
+
+#[test]
+fn v1_decision_supersede_snooze_bounds_and_policy_grant_two_step() {
+    use impromptu_services::decision::{
+        apply_decision_mutation, create_decision_node, decide_decision_with_policy_grant,
+        resolve_policy_grant_decision, snooze_decision_node, DecisionChoice, DecisionCreateReq,
+        DecisionDoor, DecisionMutation, DecisionMutationOpts, DecisionOption, DecisionPacket,
+        MAX_DECISION_SNOOZE_HORIZON_MS,
+    };
+    use impromptu_services::inbox::DecisionPromptKind;
+    use impromptu_services::{
+        has_matching_protected_root_grant, is_matching_protected_root_wait_target,
+        PolicyGrantSpec, ProtectedRoot, EDGE_KIND_RESOLVES, EDGE_KIND_SUPERSEDED_BY,
+        INBOX_SUBJECT_NODE_KINDS, PROTECTED_ROOT_APPROVALS_NODE_ID,
+    };
+    use impromptu_store::{NodeKind, NodeSchema, ProtectedWrites};
+
+    assert!(INBOX_SUBJECT_NODE_KINDS.contains(&"flywheel_binding"));
+    assert!(INBOX_SUBJECT_NODE_KINDS.contains(&"cos.commitment"));
+    assert!(is_matching_protected_root_wait_target(
+        "external:core-root-grant",
+        &[ProtectedRoot::Core],
+        None,
+    ));
+    assert!(!is_matching_protected_root_wait_target(
+        "external:ci-green",
+        &[ProtectedRoot::Core],
+        None,
+    ));
+    // P1-5: explicit_wait_target can only narrow within the protected-root grant label grammar.
+    assert!(!is_matching_protected_root_wait_target(
+        "external:ci",
+        &[ProtectedRoot::Core],
+        Some("external:ci"),
+    ));
+    assert!(!is_matching_protected_root_wait_target(
+        "external:imp-root-grant",
+        &[ProtectedRoot::Core],
+        Some("external:imp-root-grant"),
+    ));
+    assert!(
+        PolicyGrantSpec {
+            task_id: "task-pg-1".into(),
+            origin_message_id: "msg-owner-1".into(),
+            roots: vec![ProtectedRoot::Core],
+            reason: None,
+            option_id: None,
+            wait_target: Some("external:ci".into()),
+        }
+        .validate()
+        .is_err()
+    );
+
+    let store = in_memory_store();
+    store.install_hook_plugin(&ProtectedWrites::default()).unwrap();
+    store.register_graph_schemas(impromptu_services::register_services_graph_schemas).unwrap();
+    for kind in [
+        "task",
+        "message",
+        "policy",
+        "actor",
+        "flywheel_binding",
+        "cos.draft",
+        "cos.commitment",
+    ] {
+        if store.graph_schema_registry().node_schema(kind).is_none() {
+            store.register_node_schema(NodeSchema::new(NodeKind::new(kind).unwrap())).unwrap();
+        }
+    }
+    store.set_enforce_registered_schemas(true).unwrap();
+
+    let tenancy = TenancyMode::multi_user(
+        ["human:alice"],
+        BTreeMap::from([("human:bob".into(), PrincipalRole::Admin)]),
+    );
+    store
+        .register_commit_validator(Arc::new(InboxResponseValidator::new(Some(tenancy.clone()))))
+        .unwrap();
+    store
+        .commit_as(
+            &Caller::store(),
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("human:alice".into()),
+                tags: vec!["actor".into(), "role:owner".into()],
+                owner: "human:alice".into(),
+                body: json!({}),
+            }],
+        )
+        .unwrap();
+    ensure_store_members_table(&store).unwrap();
+    let alice_tctx =
+        TrustedContext::for_turn("human:alice", "human:alice", None, false, tenancy.clone());
+    for (p, role) in [
+        ("human:alice", StoreMemberRole::Owner),
+        ("human:bob", StoreMemberRole::Admin),
+    ] {
+        upsert_store_member(
+            &store,
+            &alice_tctx,
+            StoreMember::new(p, role, StoreMemberStatus::Active, 1_000),
+            None,
+            1_000,
+        )
+        .unwrap();
+    }
+
+    let alice = Caller::new("human:alice");
+    let bob = Caller::new("human:bob");
+    let lead = Caller::new("agent:lead");
+    let scope = InboxResponderScope {
+        tenancy: Some(&tenancy),
+        ..Default::default()
+    };
+
+    // 1. Snooze 365-day bounds + clear to null, and Supersede writes `superseded_by` edge.
+    let d1 = seed_canonical_decision(&store, &["role:owner"]);
+    let d2 = seed_canonical_decision(&store, &["role:owner"]);
+    let now_ms = store.now_ms();
+    assert!(
+        snooze_decision_node(
+            &store,
+            &alice,
+            &d1,
+            Some(0),
+            DecisionMutationOpts { expected_version: None, scope },
+        )
+        .is_err()
+    );
+    assert!(
+        snooze_decision_node(
+            &store,
+            &alice,
+            &d1,
+            Some(now_ms + MAX_DECISION_SNOOZE_HORIZON_MS + 60_000),
+            DecisionMutationOpts { expected_version: None, scope },
+        )
+        .is_err()
+    );
+    let snoozed = snooze_decision_node(
+        &store,
+        &alice,
+        &d1,
+        Some(now_ms + 3_600_000),
+        DecisionMutationOpts { expected_version: None, scope },
+    )
+    .expect("valid snooze");
+    assert_eq!(
+        impromptu_services::decision_snoozed_until_ms(&snoozed.body),
+        Some(now_ms + 3_600_000)
+    );
+    let cleared = snooze_decision_node(
+        &store,
+        &alice,
+        &d1,
+        None,
+        DecisionMutationOpts { expected_version: Some(snoozed.version), scope },
+    )
+    .expect("clear snooze");
+    assert_eq!(impromptu_services::decision_snoozed_until_ms(&cleared.body), None);
+
+    let sup = apply_decision_mutation(
+        &store,
+        &alice,
+        &d1,
+        DecisionMutation::Supersede {
+            reason: Some("replaced by newer revision".into()),
+            replacement_id: Some(d2.clone()),
+        },
+        DecisionMutationOpts { expected_version: Some(cleared.version), scope },
+    )
+    .expect("supersede");
+    assert_eq!(sup.body["decision_status"], "superseded");
+    assert_eq!(sup.body["status"], "cancelled");
+    assert_eq!(
+        store
+            .edge_list_kind(
+                Some(&d1),
+                Some(&Handle::Node(d2.clone()).as_str()),
+                Some(EDGE_KIND_SUPERSEDED_BY),
+            )
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 2. Two-step RBAC-preserving `policy_grant` (Oracle 4).
+    store
+        .commit_as(
+            &Caller::store(),
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("human:alice".into()),
+                    tags: vec!["actor".into(), "role:owner".into()],
+                    owner: "human:alice".into(),
+                    body: json!({}),
+                },
+                CommitOp::PutNode {
+                    id: Some("task-pg-1".into()),
+                    tags: vec!["task".into(), "status:blocked".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({
+                        "title": "Core tweak",
+                        "status": "blocked",
+                        "origin_message_id": "msg-owner-1",
+                    }),
+                },
+                CommitOp::PutNode {
+                    id: Some("task-pg-agent".into()),
+                    tags: vec!["task".into(), "status:blocked".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({
+                        "title": "Agent-origin core tweak",
+                        "status": "blocked",
+                        "origin_message_id": "msg-agent-1",
+                    }),
+                },
+                CommitOp::PutNode {
+                    id: Some("task-pg-ext".into()),
+                    tags: vec!["task".into(), "status:blocked".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({
+                        "title": "External-origin core tweak",
+                        "status": "blocked",
+                        "origin_message_id": "msg-ext-1",
+                    }),
+                },
+                CommitOp::PutNode {
+                    id: Some("msg-owner-1".into()),
+                    tags: vec!["message".into()],
+                    owner: "human:alice".into(),
+                    body: json!({ "body": "Approved core change for task-pg-1" }),
+                },
+                CommitOp::PutNode {
+                    id: Some("msg-agent-1".into()),
+                    tags: vec!["message".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({ "body": "Please approve core" }),
+                },
+                CommitOp::PutNode {
+                    id: Some("msg-ext-1".into()),
+                    tags: vec!["message".into(), "origin:external_store".into()],
+                    owner: "human:alice".into(),
+                    body: json!({ "body": "Mirrored external message" }),
+                },
+            ],
+        )
+        .unwrap();
+
+    let mk_grant_dec = |task_id: &str, origin_msg: &str| -> (String, PolicyGrantSpec) {
+        let spec = PolicyGrantSpec {
+            task_id: task_id.into(),
+            origin_message_id: origin_msg.into(),
+            roots: vec![ProtectedRoot::Core],
+            reason: Some("needed for V1".into()),
+            option_id: Some("approve_core".into()),
+            wait_target: Some("external:core-root-grant".into()),
+        };
+        let (id, _) = create_decision_node(
+            &store,
+            DecisionCreateReq {
+                decision_kind: DecisionPromptKind::Choice,
+                packet: DecisionPacket {
+                    headline: "Approve core root edit?".into(),
+                    context: "Requires owner protected-root approval.".into(),
+                    if_ignored: None,
+                    evidence: Vec::new(),
+                    technical_details: None,
+                    options: vec![
+                        DecisionOption {
+                            id: "approve_core".into(),
+                            label: "Grant core approval".into(),
+                            summary: None,
+                            tradeoff: None,
+                            what_happens_next: None,
+                            door: DecisionDoor::OneWay,
+                        },
+                        DecisionOption {
+                            id: "deny".into(),
+                            label: "Deny".into(),
+                            summary: None,
+                            tradeoff: None,
+                            what_happens_next: None,
+                            door: DecisionDoor::TwoWay,
+                        },
+                    ],
+                    recommended_option_id: None,
+                    recommendation_rationale: None,
+                    snoozed_until_ms: None,
+                },
+                requested_by: "agent:lead".into(),
+                target_handles: vec!["role:owner".into()],
+                subject: Some(Handle::Node(task_id.into())),
+                thread_id: None,
+                metadata: Some(json!({ "policy_grant": spec })),
+            },
+        )
+        .unwrap();
+        (id, spec)
+    };
+
+    // Agent-owned and external-origin messages fail closed, leaving inbox open.
+    for (bad_task, bad_msg) in [
+        ("task-pg-agent", "msg-agent-1"),
+        ("task-pg-ext", "msg-ext-1"),
+    ] {
+        let (bad_id, _) = mk_grant_dec(bad_task, bad_msg);
+        let err = decide_decision_with_policy_grant(
+            &store,
+            &alice,
+            &bad_id,
+            DecisionChoice::Option { option_id: "approve_core".into(), note: None },
+            None,
+            DecisionMutationOpts { expected_version: None, scope },
+        )
+        .unwrap_err();
+        assert!(!err.is_empty());
+        assert_eq!(store.node_get(&bad_id).unwrap().unwrap().body["decision_status"], "open");
+        assert!(store.node_get(PROTECTED_ROOT_APPROVALS_NODE_ID).unwrap().is_none());
+    }
+
+    let (pg_id, pg_spec) = mk_grant_dec("task-pg-1", "msg-owner-1");
+    let task_v0 = store.node_get("task-pg-1").unwrap().unwrap().version;
+    let msg_v0 = store.node_get("msg-owner-1").unwrap().unwrap().version;
+    let owner_v0 = store.node_get("human:alice").unwrap().unwrap().version;
+
+    // Non-owner Admin (`human:bob`) and agent (`agent:lead`) abort cleanly, leaving inbox open.
+    for non_owner in [&bob, &lead] {
+        assert!(
+            decide_decision_with_policy_grant(
+                &store,
+                non_owner,
+                &pg_id,
+                DecisionChoice::Option { option_id: "approve_core".into(), note: None },
+                None,
+                DecisionMutationOpts { expected_version: None, scope },
+            )
+            .is_err()
+        );
+        assert_eq!(store.node_get(&pg_id).unwrap().unwrap().body["decision_status"], "open");
+        assert!(store.node_get(PROTECTED_ROOT_APPROVALS_NODE_ID).unwrap().is_none());
+    }
+
+    // Step 2 refuses before the grant exists.
+    assert!(
+        resolve_policy_grant_decision(
+            &store,
+            &alice,
+            &pg_id,
+            None,
+            DecisionMutationOpts { expected_version: None, scope },
+        )
+        .is_err()
+    );
+
+    // Step 1: direct human Owner commits ApprovalGrant + answered without touching task/msg/owner.
+    let answered = decide_decision_with_policy_grant(
+        &store,
+        &alice,
+        &pg_id,
+        DecisionChoice::Option { option_id: "approve_core".into(), note: None },
+        None,
+        DecisionMutationOpts { expected_version: None, scope },
+    )
+    .expect("owner policy_grant step 1");
+    assert_eq!(answered.body["decision_status"], "answered");
+    assert!(has_matching_protected_root_grant(&store, &pg_spec).unwrap());
+    assert_eq!(store.node_get("task-pg-1").unwrap().unwrap().version, task_v0);
+    assert_eq!(store.node_get("msg-owner-1").unwrap().unwrap().version, msg_v0);
+    assert_eq!(store.node_get("human:alice").unwrap().unwrap().version, owner_v0);
+
+    // Step 2: advances answered -> resolved + writes `resolves` edge, idempotent on replay.
+    let resolved = resolve_policy_grant_decision(
+        &store,
+        &alice,
+        &pg_id,
+        None,
+        DecisionMutationOpts { expected_version: Some(answered.version), scope },
+    )
+    .expect("policy_grant step 2");
+    assert_eq!(resolved.body["decision_status"], "resolved");
+    assert_eq!(
+        store
+            .edge_list_kind(
+                Some(&pg_id),
+                Some(&Handle::Node("task-pg-1".into()).as_str()),
+                Some(EDGE_KIND_RESOLVES),
+            )
+            .unwrap()
+            .len(),
+        1
+    );
+    let replay = resolve_policy_grant_decision(
+        &store,
+        &alice,
+        &pg_id,
+        None,
+        DecisionMutationOpts { expected_version: None, scope },
+    )
+    .expect("idempotent replay");
+    assert_eq!(replay.version, resolved.version);
+
+    // P1-2: agent cannot pre-fill `body.approval` on create or PatchNode of an open decision.
+    let (open_id, _) = mk_grant_dec("task-pg-1", "msg-owner-1");
+    let open_node = store.node_get(&open_id).unwrap().unwrap();
+    let mut prefilled_body = open_node.body.clone();
+    prefilled_body["approval"] = json!({
+        "approval_ref": "approval:fake",
+        "approved_by": "human:alice",
+    });
+    assert!(
+        store
+            .commit_as(
+                &lead,
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some("inbox_prefill_appr".into()),
+                    tags: open_node.tags.clone(),
+                    owner: "agent:lead".into(),
+                    body: prefilled_body,
+                }],
+            )
+            .is_err(),
+        "agent must not pre-fill body.approval on open canonical decision"
+    );
+    assert!(
+        store
+            .commit_as(
+                &lead,
+                &[],
+                &[CommitOp::PatchNode {
+                    id: open_id.clone(),
+                    patch: json!({
+                        "approval": {
+                            "approval_ref": "approval:fake",
+                            "approved_by": "human:alice",
+                        }
+                    }),
+                    actor: "agent:lead".into(),
+                }],
+            )
+            .is_err(),
+        "agent must not PatchNode body.approval onto open canonical decision"
+    );
+
+    // P2-3: `PatchNode { metadata: null }` on a non-`inbox*`-prefixed decision ID cannot strip
+    // immutable `metadata.policy_grant`.
+    store
+        .commit_as(
+            &lead,
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("custom-dec-pg".into()),
+                tags: open_node.tags.clone(),
+                owner: "agent:lead".into(),
+                body: open_node.body.clone(),
+            }],
+        )
+        .unwrap();
+    assert!(
+        store
+            .commit_as(
+                &lead,
+                &[],
+                &[CommitOp::PatchNode {
+                    id: "custom-dec-pg".into(),
+                    patch: json!({ "metadata": null }),
+                    actor: "agent:lead".into(),
+                }],
+            )
+            .is_err(),
+        "PatchNode metadata:null must not strip metadata.policy_grant"
+    );
+}

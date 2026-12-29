@@ -1630,3 +1630,90 @@ fn g1_promotes_reqwest_free_models_to_l1_and_rejects_reqwest_telemetry_or_contra
         shttp_bad.violations
     );
 }
+
+#[test]
+fn g4_supersedes_alias_is_banned_and_lifecycle_edges_are_canonical() {
+    let dir = build_clean_fixture();
+    write(
+        &dir.path().join("packages/alpha/src/lib.rs"),
+        "pub fn alpha_ping() -> &'static str { \"supersedes\" }\n",
+    );
+    let rep = check(dir.path());
+    assert_eq!(rep.status, HealthStatus::Fail);
+    assert!(
+        metric(&rep, "edge_alias_and_unowned_seams") >= 1,
+        "violations: {:?}",
+        rep.violations
+    );
+    assert!(
+        rep.violations
+            .iter()
+            .any(|v| v.gate_id == "G4" && v.summary.contains("superseded_by")),
+        "expected edge-alias violation pointing at superseded_by, got {:?}",
+        rep.violations
+    );
+
+    // Owned canonical shared lifecycle edges (`inbox_for`, `awaits`, `resolves`) pass the
+    // edge-ownership gate cleanly when declared in `owns_edges` / `reads_edges`.
+    let clean = build_clean_fixture();
+    let alpha_toml = fs::read_to_string(clean.path().join("packages/alpha/plugin.toml")).unwrap();
+    write(
+        &clean.path().join("packages/alpha/plugin.toml"),
+        &alpha_toml.replace(
+            "owns_edges = [\"alpha_rel\"]",
+            "owns_edges = [\"alpha_rel\", \"inbox_for\", \"awaits\", \"resolves\"]",
+        ),
+    );
+    let beta_toml = fs::read_to_string(clean.path().join("packages/beta/plugin.toml")).unwrap();
+    write(
+        &clean.path().join("packages/beta/plugin.toml"),
+        &format!("reads_edges = [\"inbox_for\", \"awaits\", \"resolves\"]\n{beta_toml}"),
+    );
+    write(
+        &clean.path().join("packages/beta/src/lib.rs"),
+        "pub fn beta_edges() -> [&'static str; 3] { [\"inbox_for\", \"awaits\", \"resolves\"] }\n",
+    );
+    let clean_rep = check(clean.path());
+    assert_eq!(
+        metric(&clean_rep, "edge_alias_and_unowned_seams"),
+        0,
+        "violations: {:?}",
+        clean_rep.violations
+    );
+
+    // Verify `INBOX_SUBJECT_NODE_KINDS` includes `flywheel_binding` and `cos.commitment`, and
+    // matches `packages/swarm` + `packages/flywheel` source arrays when present (Cargo checkout;
+    // `imp/src/builtins.rs` also asserts compile-linked slice equality hermetically).
+    let expected: Vec<&str> = impromptu_services::INBOX_SUBJECT_NODE_KINDS.to_vec();
+    for required in ["flywheel_binding", "cos.draft", "cos.loop_run", "cos.commitment"] {
+        assert!(expected.contains(&required), "missing {required}");
+    }
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for rel in [
+        "packages/swarm/src/waiting_sync.rs",
+        "packages/flywheel/src/triage.rs",
+    ] {
+        let path = repo_root.join(rel);
+        if !path.is_file() {
+            continue;
+        }
+        let src = fs::read_to_string(&path).unwrap();
+        let start = src
+            .find("const INBOX_SUBJECT_NODE_KINDS: &[&str] = &[")
+            .unwrap_or_else(|| panic!("{rel} missing INBOX_SUBJECT_NODE_KINDS"));
+        let rest = &src[start..];
+        let body_start = rest.find("&[").unwrap() + 2;
+        let arr_rest = &rest[body_start..];
+        let arr_open = arr_rest.find("&[").unwrap() + 2;
+        let arr_body = &arr_rest[arr_open..];
+        let arr_end = arr_body.find("];").unwrap();
+        let parsed: Vec<&str> = arr_body[..arr_end]
+            .lines()
+            .filter_map(|line| {
+                let t = line.trim().trim_end_matches(',');
+                t.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+            })
+            .collect();
+        assert_eq!(parsed, expected, "{rel} INBOX_SUBJECT_NODE_KINDS drifted");
+    }
+}

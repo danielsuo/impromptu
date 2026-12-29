@@ -8,7 +8,8 @@ handshake_timeout_ms = 15000
 description = "Store-scope multi-tenant RBAC policy and agent-scope audited Access-on-Demand elevation capability tools."
 consumes = ["store.commit.before"]
 requires = ["store"]
-reads_edges = ["replies_to"]
+owns_edges = ["inbox_for", "resolves"]
+reads_edges = ["awaits", "replies_to", "superseded_by"]
 
 [[callbacks]]
 pattern = "store.commit.before"

@@ -130,7 +130,15 @@ fn make_store() -> (Arc<AtomicI64>, Arc<Store>) {
         serde_json::from_value(json!({
             "kind": EDGE_KIND_INBOX_FOR,
             "from_kinds": [NODE_KIND_INBOX],
-            "to_kinds": [NODE_KIND_DRAFT, "cos.loop_run"]
+            "to_kinds": [NODE_KIND_DRAFT, "cos.loop_run", "cos.commitment"]
+        }))
+        .unwrap(),
+    );
+    bundle.graph_schema.edges.push(
+        serde_json::from_value(json!({
+            "kind": impromptu_cos::EDGE_KIND_RESOLVES,
+            "from_kinds": [NODE_KIND_INBOX, NODE_KIND_DRAFT],
+            "to_kinds": [NODE_KIND_INBOX, NODE_KIND_DRAFT, "cos.commitment"]
         }))
         .unwrap(),
     );

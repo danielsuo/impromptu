@@ -275,6 +275,8 @@ pub const EDGE_KIND_RELATES_TO: &str = "relates_to";
 pub const EDGE_KIND_REPLIES_TO: &str = "replies_to";
 pub const EDGE_KIND_SUPERSEDED_BY: &str = "superseded_by";
 pub const EDGE_KIND_DERIVED_FROM: &str = "derived_from";
+pub const EDGE_KIND_INBOX_FOR: &str = "inbox_for";
+pub const EDGE_KIND_RESOLVES: &str = "resolves";
 /// Immutable single-source
 pub use impromptu_core::state::EDGE_KIND_OWNED_BY;
 

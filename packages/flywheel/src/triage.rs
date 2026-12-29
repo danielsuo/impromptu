@@ -345,6 +345,10 @@ pub struct FlywheelBinding {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_id: Option<String>,
     pub triage_state: TriageState,
+    /// Canonical shared snooze deadline (positive epoch ms), kept synchronized with
+    /// [`TriageState::Deferred::until_ms`] on non-terminal bindings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snoozed_until_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub triage_audit: Vec<TriageAuditEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -402,6 +406,7 @@ impl FlywheelBinding {
             head_sha: item.head_sha.clone(),
             snapshot_id: item.snapshot_id.clone(),
             triage_state,
+            snoozed_until_ms: None,
             triage_audit: Vec::new(),
             executor_name: default_executor.map(str::to_string),
             execution_id: None,
@@ -500,6 +505,16 @@ impl FlywheelBinding {
                     changed = true;
                 }
             }
+        }
+        let want_snooze = match &self.triage_state {
+            TriageState::Deferred { until_ms, .. } if !self.execution_phase.is_terminal() => {
+                until_ms.filter(|&ts| ts > 0)
+            }
+            _ => None,
+        };
+        if self.snoozed_until_ms != want_snooze {
+            self.snoozed_until_ms = want_snooze;
+            changed = true;
         }
         changed
     }
@@ -1058,15 +1073,45 @@ pub fn commit_binding_cas(
     trace_event: Option<(&str, Value)>,
 ) -> Result<(), String> {
     if is_health_triage_binding(binding) {
+        let now_ms = if binding.updated_at_ms > 0 {
+            binding.updated_at_ms
+        } else {
+            epoch_now_ms()
+        };
+        let (extra, foreign) = if binding.execution_phase.is_terminal() {
+            let plan = plan_cancel_open_flywheel_decisions_for_target_except(
+                store,
+                caller,
+                &binding.binding_id,
+                None,
+                "health finding resolved or no longer pending",
+                now_ms,
+            )?;
+            ((plan.preconditions, plan.ops), plan.foreign_owned)
+        } else {
+            ((Vec::new(), Vec::new()), Vec::new())
+        };
         commit_binding_cas_res(
             store,
             caller,
             binding,
             expected_version,
             trace_event,
-            (Vec::new(), Vec::new()),
+            extra,
         )
         .map_err(|e| e.to_string())?;
+        if !foreign.is_empty() {
+            let store_caller = Caller::store();
+            for stale in &foreign {
+                let _ = cancel_pending_decision_node(
+                    store,
+                    &store_caller,
+                    stale,
+                    "health finding resolved or no longer pending",
+                    now_ms,
+                )?;
+            }
+        }
         return Ok(());
     }
     let now_ms = if binding.updated_at_ms > 0 {
@@ -1090,7 +1135,10 @@ pub fn commit_binding_cas(
         let key = binding_decision_key(binding);
         let decision_id = flywheel_decision_node_id("triage", &key);
         if store.node_get(&decision_id)?.is_none() {
-            let spec = build_triage_decision_spec(store, binding)?;
+            let mut spec = build_triage_decision_spec(store, binding)?;
+            if let Ok(valid_bid) = validate_id("binding_id", &binding.binding_id) {
+                spec.subject_node_id = Some(valid_bid.to_string());
+            }
             let (dec_pre, dec_ops) = build_canonical_flywheel_decision_ops(caller, spec, now_ms)?;
             extra_pre.push(dec_pre);
             extra_ops.extend(dec_ops);
@@ -1148,7 +1196,14 @@ pub fn commit_binding_cas(
     if !foreign_owned.is_empty() {
         let store_caller = Caller::store();
         for stale in &foreign_owned {
-            let _ = cancel_pending_decision_node(store, &store_caller, stale, cancel_reason, now_ms)?;
+            let _ = cancel_or_supersede_pending_decision_node(
+                store,
+                &store_caller,
+                stale,
+                pending_decision_id.as_deref(),
+                cancel_reason,
+                now_ms,
+            )?;
         }
     }
     Ok(())
@@ -1278,7 +1333,7 @@ pub fn handle_triage_rpc(
     .map(|o| o.resp)
 }
 
-fn executor_is_external(config: &FlywheelConfig, exec_id: Option<&str>) -> bool {
+pub(crate) fn executor_is_external(config: &FlywheelConfig, exec_id: Option<&str>) -> bool {
     let Some(id) = exec_id.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
     };
@@ -1731,6 +1786,21 @@ pub fn handle_triage_rpc_ext(
                     )));
                 }
             }
+            if let Some(ts) = req.until_ms {
+                if ts <= 0 {
+                    return Err(TriageRpcError::InvalidParams(format!(
+                        "defer until_ms must be positive, got {ts}"
+                    )));
+                }
+                if now_ms > 0 {
+                    let max_ts = now_ms.saturating_add(MAX_FLYWHEEL_SNOOZE_HORIZON_MS);
+                    if ts > max_ts {
+                        return Err(TriageRpcError::InvalidParams(format!(
+                            "defer until_ms {ts} exceeds maximum 365-day horizon ({max_ts})"
+                        )));
+                    }
+                }
+            }
             binding.triage_state = TriageState::Deferred {
                 deferred_by: actor.clone(),
                 deferred_at: now_ms,
@@ -1949,6 +2019,7 @@ pub fn handle_triage_rpc_ext(
                 note: audit_note,
                 until_ms: None,
             });
+            binding.normalize_intake_state(None);
             binding.updated_at_ms = now_ms;
 
             let body = serde_json::to_value(&binding).map_err(|e| {
@@ -3439,17 +3510,33 @@ pub const LEAD_FIRST_ESCALATION_SLA_MS: i64 = 15 * 60 * 1_000;
 /// `MERGE_TRAIN_ERROR_THRESHOLD`).
 pub const LANE_STOP_ERROR_THRESHOLD: u32 = 3;
 
-const TAG_INBOX: &str = "inbox";
-const TAG_DECISION_V1: &str = "decision:v1";
+/// Maximum canonical `snoozed_until_ms` horizon ahead of `now_ms` (365 days, matching
+/// `packages/swarm::MAX_BRIEF_SNOOZE_HORIZON_MS`).
+pub const MAX_FLYWHEEL_SNOOZE_HORIZON_MS: i64 = 365 * 24 * 3_600_000;
+/// Default snooze duration (24 hours) when a human selects `defer` / `snooze` on a flywheel
+/// decision without supplying an explicit `snoozed_until_ms`.
+pub const DEFAULT_DECISION_SNOOZE_MS: i64 = 24 * 3_600_000;
+
+pub(crate) const TAG_INBOX: &str = "inbox";
+pub(crate) const TAG_DECISION_V1: &str = "decision:v1";
 const TAG_STATUS_PENDING: &str = "status:pending";
 const TAG_STATUS_CANCELLED: &str = "status:cancelled";
 const TAG_ATTENTION_DECISION: &str = "attention:decision";
 const EDGE_KIND_INBOX_FOR: &str = "inbox_for";
+pub(crate) const EDGE_KIND_RESOLVES: &str = "resolves";
+pub(crate) const EDGE_KIND_SUPERSEDED_BY: &str = "superseded_by";
 const INBOX_KIND_DECISION_REQUEST: &str = "decision_request";
 const EVENT_DECISION_REQUESTED: &str = "decision.requested";
+pub(crate) const EVENT_DECISION_ANSWERED: &str = "decision.answered";
+pub(crate) const EVENT_DECISION_RESOLVED: &str = "decision.resolved";
+pub(crate) const EVENT_DECISION_APPLIED: &str = "decision.applied";
 const EVENT_DECISION_CLOSED: &str = "decision.closed";
 const MAX_PENDING_DECISION_SCAN: usize = 500;
-const INBOX_SUBJECT_NODE_KINDS: &[&str] = &[
+/// Registered target node kinds that an `inbox_for` edge may reference.
+///
+/// Kept in lockstep with `packages/services::INBOX_SUBJECT_NODE_KINDS` and
+/// `packages/swarm::INBOX_SUBJECT_NODE_KINDS` (no sibling crate dependency).
+pub const INBOX_SUBJECT_NODE_KINDS: &[&str] = &[
     "task",
     "goal",
     "message",
@@ -3459,6 +3546,10 @@ const INBOX_SUBJECT_NODE_KINDS: &[&str] = &[
     "branch",
     "request",
     "plugin",
+    "flywheel_binding",
+    "cos.draft",
+    "cos.loop_run",
+    "cos.commitment",
 ];
 
 /// Outcome of routing a flywheel triage item, health finding, or automated lane stop.
@@ -3848,6 +3939,7 @@ pub(crate) struct DecisionCancelPlan {
 fn build_cancel_pending_decision_ops(
     caller: &Caller,
     node: &Node,
+    replacement_id: Option<&str>,
     reason: &str,
     now_ms: i64,
 ) -> Result<CancelCandidate, String> {
@@ -3881,9 +3973,23 @@ fn build_cancel_pending_decision_ops(
     let Some(obj) = next_body.as_object_mut() else {
         return Ok(CancelCandidate::Skip);
     };
+    let clean_replacement = replacement_id
+        .map(str::trim)
+        .map(|r| r.strip_prefix("node:").unwrap_or(r).trim())
+        .and_then(|r| validate_id("replacement_id", r).ok())
+        .filter(|r| *r != node.id.as_str())
+        .map(str::to_string);
+    let next_decision_status = if clean_replacement.is_some() {
+        "superseded"
+    } else {
+        "cancelled"
+    };
     obj.insert("status".into(), json!("cancelled"));
-    obj.insert("decision_status".into(), json!("cancelled"));
+    obj.insert("decision_status".into(), json!(next_decision_status));
     obj.insert("close_reason".into(), json!(reason));
+    if let Some(ref rep) = clean_replacement {
+        obj.insert("replacement_id".into(), json!(rep));
+    }
     obj.insert("closed_at_ms".into(), json!(now_ms));
     obj.insert("closed_by".into(), json!(canon_actor));
     let mut raw_tags: Vec<String> = node
@@ -3894,36 +4000,69 @@ fn build_cancel_pending_decision_ops(
         .collect();
     raw_tags.push(TAG_STATUS_CANCELLED.into());
     let next_tags = normalize_tags(&raw_tags)?;
+    let mut ev_payload = json!({
+        "node_id": node.id,
+        "request_id": node.id,
+        "status": "cancelled",
+        "prev_decision_status": prev_st,
+        "decision_status": next_decision_status,
+        "close_reason": reason,
+        "actor": canon_actor,
+        "at_ms": now_ms,
+        "handles": [format!("node:{}", node.id)],
+    });
+    if let Some(ref rep) = clean_replacement {
+        ev_payload["replacement_id"] = json!(rep);
+    }
+    let mut ops = vec![
+        CommitOp::PutNode {
+            id: Some(node.id.clone()),
+            tags: next_tags,
+            owner: crate::channel::preserved_update_owner(&node.owner, &caller.principal),
+            body: next_body,
+        },
+        CommitOp::EmitEvent {
+            kind: EVENT_DECISION_CLOSED.into(),
+            actor: caller.principal.clone(),
+            target: node.id.clone(),
+            payload: ev_payload,
+        },
+    ];
+    if let Some(rep) = clean_replacement {
+        ops.push(CommitOp::PutEdge {
+            actor: caller.principal.clone(),
+            src: node.id.clone(),
+            dst: Handle::Node(rep),
+            kind: Some(EDGE_KIND_SUPERSEDED_BY.into()),
+        });
+    }
     Ok(CancelCandidate::Ready(
         Precondition::NodeVersion {
             id: node.id.clone(),
             expected: node.version,
         },
-        vec![
-            CommitOp::PutNode {
-                id: Some(node.id.clone()),
-                tags: next_tags,
-                owner: crate::channel::preserved_update_owner(&node.owner, &caller.principal),
-                body: next_body,
-            },
-            CommitOp::EmitEvent {
-                kind: EVENT_DECISION_CLOSED.into(),
-                actor: caller.principal.clone(),
-                target: node.id.clone(),
-                payload: json!({
-                    "node_id": node.id,
-                    "request_id": node.id,
-                    "status": "cancelled",
-                    "prev_decision_status": prev_st,
-                    "decision_status": "cancelled",
-                    "close_reason": reason,
-                    "actor": canon_actor,
-                    "at_ms": now_ms,
-                    "handles": [format!("node:{}", node.id)],
-                }),
-            },
-        ],
+        ops,
     ))
+}
+
+fn cancel_or_supersede_pending_decision_node(
+    store: &dyn StoreBackend,
+    caller: &Caller,
+    node: &Node,
+    replacement_id: Option<&str>,
+    reason: &str,
+    now_ms: i64,
+) -> Result<bool, String> {
+    let CancelCandidate::Ready(pre, ops) =
+        build_cancel_pending_decision_ops(caller, node, replacement_id, reason, now_ms)?
+    else {
+        return Ok(false);
+    };
+    match store.commit_as(caller, &[pre], &ops) {
+        Ok(_) => Ok(true),
+        Err(CommitError::PreconditionFailed(_)) => Ok(false),
+        Err(err) => Err(err.to_string()),
+    }
 }
 
 fn cancel_pending_decision_node(
@@ -3933,16 +4072,7 @@ fn cancel_pending_decision_node(
     reason: &str,
     now_ms: i64,
 ) -> Result<bool, String> {
-    let CancelCandidate::Ready(pre, ops) =
-        build_cancel_pending_decision_ops(caller, node, reason, now_ms)?
-    else {
-        return Ok(false);
-    };
-    match store.commit_as(caller, &[pre], &ops) {
-        Ok(_) => Ok(true),
-        Err(CommitError::PreconditionFailed(_)) => Ok(false),
-        Err(err) => Err(err.to_string()),
-    }
+    cancel_or_supersede_pending_decision_node(store, caller, node, None, reason, now_ms)
 }
 
 fn list_pending_flywheel_decisions_for_target(
@@ -3985,7 +4115,7 @@ pub(crate) fn plan_cancel_open_flywheel_decisions_for_target_except(
         if keep_id == Some(node.id.as_str()) {
             continue;
         }
-        match build_cancel_pending_decision_ops(caller, &node, reason, now_ms)? {
+        match build_cancel_pending_decision_ops(caller, &node, keep_id, reason, now_ms)? {
             CancelCandidate::Skip => {}
             CancelCandidate::ForeignOwned => plan.foreign_owned.push(node),
             CancelCandidate::Ready(pre, ops) => {
@@ -4012,7 +4142,9 @@ pub(crate) fn cancel_open_flywheel_decisions_for_target_except(
         if keep_id == Some(node.id.as_str()) {
             continue;
         }
-        if cancel_pending_decision_node(store, caller, &node, reason, now_ms)? && first.is_none() {
+        if cancel_or_supersede_pending_decision_node(store, caller, &node, keep_id, reason, now_ms)?
+            && first.is_none()
+        {
             first = Some(node.id);
         }
     }
@@ -4121,7 +4253,9 @@ pub(crate) fn route_with_lead_first_sla(
         });
     }
 
-    spec.decision.subject_node_id = Some(alert_id.clone());
+    if spec.decision.subject_node_id.is_none() {
+        spec.decision.subject_node_id = Some(alert_id.clone());
+    }
     spec.decision.thread_id = Some(alert_id.clone());
     if let Some(obj) = spec.decision.metadata.as_object_mut() {
         obj.insert("alert_id".into(), json!(alert_id));
@@ -4184,6 +4318,24 @@ pub fn emit_triage_decision_node(
     })
 }
 
+pub(crate) fn resolve_inbox_subject_node_id(
+    store: &dyn StoreBackend,
+    candidate_id: &str,
+) -> Result<Option<String>, String> {
+    match validate_id("subject_node_id", candidate_id) {
+        Ok(valid_id) => Ok(store
+            .node_get(valid_id)?
+            .filter(|n| {
+                !n.deleted
+                    && INBOX_SUBJECT_NODE_KINDS
+                        .iter()
+                        .any(|k| n.tags.iter().any(|t| t == k))
+            })
+            .map(|n| n.id)),
+        Err(_) => Ok(None),
+    }
+}
+
 fn build_triage_decision_spec(
     store: &dyn StoreBackend,
     binding: &FlywheelBinding,
@@ -4219,23 +4371,18 @@ fn build_triage_decision_spec(
         });
     }
     let technical_details = (!binding.body.trim().is_empty()).then(|| binding.body.clone());
-    let subject_node_id = match validate_id("source_item_id", &binding.source_item_id) {
-        Ok(valid_id) => store
-            .node_get(valid_id)?
-            .filter(|n| {
-                !n.deleted
-                    && INBOX_SUBJECT_NODE_KINDS
-                        .iter()
-                        .any(|k| n.tags.iter().any(|t| t == k))
-            })
-            .map(|n| n.id),
-        Err(_) => None,
-    };
+    let subject_node_id = resolve_inbox_subject_node_id(store, &binding.binding_id)?
+        .or(resolve_inbox_subject_node_id(store, &binding.source_item_id)?);
     let exec_label = binding
         .executor_name
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("the default executor");
+    let accept_door = if is_local_store_executor(None, binding.executor_name.as_deref()) {
+        "two_way"
+    } else {
+        "one_way"
+    };
     let options = vec![
         FlywheelDecisionOption {
             id: "accept",
@@ -4245,7 +4392,7 @@ fn build_triage_decision_spec(
             what_happens_next: format!(
                 "Marks binding accepted at its current revision and queues dispatch on {exec_label}."
             ),
-            door: "two_way",
+            door: accept_door,
         },
         FlywheelDecisionOption {
             id: "defer",

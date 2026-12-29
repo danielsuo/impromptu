@@ -985,6 +985,10 @@ impl WaitingValidator {
         }
         validate_waiting_before_commit_async(caller, ops, state)
             .await
+            .map_err(CommitError::Validation)?;
+        crate::waiting::validate_linked_decision_wait_clear_async(caller, ops, state).await?;
+        crate::waiting::validate_message_notice_fields_async(ops, ctx.server_now_ms, state)
+            .await
             .map_err(CommitError::Validation)
     }
 }

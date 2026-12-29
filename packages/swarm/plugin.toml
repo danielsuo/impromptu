@@ -39,7 +39,7 @@ requires = ["store"]
 owns_tags = ["waiting:", "attention:"]
 reads_tags = ["view:"]
 isolated_edge_kinds = ["forked_from", "claims", "derived_from", "awaits"]
-reads_edges = ["depends_on", "blocks", "leads", "promoted_to", "relates_to", "replies_to", "superseded_by"]
+reads_edges = ["depends_on", "blocks", "inbox_for", "leads", "promoted_to", "relates_to", "replies_to", "resolves", "superseded_by"]
 
 [config_schema]
 type = "object"
@@ -979,6 +979,10 @@ type = ["array", "null"]
 items = { type = "string" }
 
 [tools.parameters.properties.clear]
+type = "boolean"
+default = false
+
+[tools.parameters.properties.cancel_linked_decision]
 type = "boolean"
 default = false
 

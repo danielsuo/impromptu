@@ -96,6 +96,15 @@ pub struct MessageGraphNode {
     pub to: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audience: Option<MessageAudience>,
+    /// Canonical shared snooze deadline (positive epoch ms, bounded to 365 days) for wait notices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snoozed_until_ms: Option<i64>,
+    /// Canonical timestamp (positive epoch ms) of a reversible, revision-fenced notice dismissal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismissed_at_ms: Option<i64>,
+    /// Canonical `Node.version` fence paired with `dismissed_at_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismissed_rev: Option<u64>,
     #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, Value>,
 }
@@ -115,6 +124,9 @@ impl TypedNode for MessageGraphNode {
             .with_field_type("created_at", FieldType::Integer)
             .with_field_type("to", FieldType::Array)
             .with_field_type("audience", FieldType::String)
+            .with_field_type("snoozed_until_ms", FieldType::Integer)
+            .with_field_type("dismissed_at_ms", FieldType::Integer)
+            .with_field_type("dismissed_rev", FieldType::Integer)
     }
 }
 

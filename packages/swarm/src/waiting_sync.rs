@@ -449,7 +449,11 @@ pub fn validate_reply_decision(
     })
 }
 
-const INBOX_SUBJECT_NODE_KINDS: &[&str] = &[
+/// Registered target node kinds that an `inbox_for` edge may reference.
+///
+/// Kept in lockstep with `packages/services::INBOX_SUBJECT_NODE_KINDS` and
+/// `packages/flywheel::INBOX_SUBJECT_NODE_KINDS` (no sibling crate dependency).
+pub const INBOX_SUBJECT_NODE_KINDS: &[&str] = &[
     "task",
     "goal",
     "message",
@@ -459,6 +463,10 @@ const INBOX_SUBJECT_NODE_KINDS: &[&str] = &[
     "branch",
     "request",
     "plugin",
+    "flywheel_binding",
+    "cos.draft",
+    "cos.loop_run",
+    "cos.commitment",
 ];
 
 fn is_valid_inbox_subject(node: &Node) -> bool {

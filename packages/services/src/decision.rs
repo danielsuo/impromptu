@@ -20,16 +20,20 @@ use crate::inbox::{
     canonical_inbox_tags, check_inbox_target_responder, create_typed_inbox_node_and_emit,
     CollectedHumanTargets, DecisionPromptKind, InboxCreateSpec, InboxItemKind, InboxItemStatus,
     InboxNode, InboxResponderScope, DECISION_REQUESTED_EVENT, DECISION_RESOLVED_EVENT,
-    EDGE_KIND_AWAITS_READ, INBOX_KIND_DECISION_REQUEST, INBOX_NODE_KIND,
+    EDGE_KIND_AWAITS_READ, EDGE_KIND_RESOLVES, EDGE_KIND_SUPERSEDED_BY,
+    INBOX_KIND_DECISION_REQUEST, INBOX_NODE_KIND,
 };
 use crate::rbac::commit_checks::{encode_query_component, resolve_inbox_human_authority};
 use crate::rbac::inbox_guard::read_state_node;
-use crate::rbac::TenancyMode;
+use crate::rbac::{
+    has_matching_protected_root_grant, plan_protected_root_grant_upsert, PolicyGrantSpec,
+    TenancyMode, PROTECTED_ROOT_APPROVALS_NODE_ID,
+};
 use impromptu_core::state::{
     apply_json_merge_patch, canonical_caller_principal, cas_conflict, is_human_principal,
-    is_store_principal, normalize_tag, normalize_tags, validate_non_empty, ApprovalPolicy, Caller,
-    CommitError, CommitOp, CommitProvenance, CommitValidateContext, Edge, Handle, Node,
-    PolicyRole, Precondition, StoreBackend, StoreBackendExt, DEFAULT_HUMAN_PRINCIPAL,
+    is_store_principal, normalize_tag, normalize_tags, validate_id, validate_non_empty,
+    ApprovalPolicy, Caller, CommitError, CommitOp, CommitProvenance, CommitValidateContext, Edge,
+    Handle, Node, PolicyRole, Precondition, StoreBackend, StoreBackendExt, DEFAULT_HUMAN_PRINCIPAL,
     PERMISSION_DENIED_PREFIX,
 };
 use impromptu_core::StateFn;
@@ -64,14 +68,65 @@ pub const DECISION_APPLIED_EVENT: &str = "decision.applied";
 /// Event emitted when a decision closes without action (`-> superseded | cancelled`).
 pub const DECISION_CLOSED_EVENT: &str = "decision.closed";
 
+/// Maximum canonical `snoozed_until_ms` horizon ahead of `now_ms` (365 days, matching
+/// `packages/swarm::MAX_BRIEF_SNOOZE_HORIZON_MS`).
+pub const MAX_DECISION_SNOOZE_HORIZON_MS: i64 = 365 * 24 * 3_600_000;
+
+/// Validates a canonical `snoozed_until_ms` value (`None` clears; `Some(ts)` must be positive and
+/// within [`MAX_DECISION_SNOOZE_HORIZON_MS`] of `now_ms` when `now_ms > 0`).
+pub fn validate_decision_snooze_until(
+    snoozed_until_ms: Option<i64>,
+    now_ms: i64,
+) -> Result<(), String> {
+    let Some(ts) = snoozed_until_ms else {
+        return Ok(());
+    };
+    if ts <= 0 {
+        return Err(format!("decision snoozed_until_ms must be positive, got {ts}"));
+    }
+    if now_ms > 0 {
+        let max_ts = now_ms.saturating_add(MAX_DECISION_SNOOZE_HORIZON_MS);
+        if ts > max_ts {
+            return Err(format!(
+                "decision snoozed_until_ms {ts} exceeds maximum 365-day horizon ({max_ts})"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_top_level_snooze(body: &Value) -> Result<Option<i64>, String> {
+    match body.get("snoozed_until_ms") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| "decision snoozed_until_ms must be an i64 epoch-ms integer".into()),
+        Some(_) => Err("decision snoozed_until_ms must be an integer or null".into()),
+    }
+}
+
+/// Parses and validates an optional typed [`PolicyGrantSpec`] from `body.metadata.policy_grant`.
+pub fn decision_policy_grant(body: &Value) -> Result<Option<PolicyGrantSpec>, String> {
+    let Some(raw) = body.pointer("/metadata/policy_grant").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let spec: PolicyGrantSpec = serde_json::from_value(raw.clone())
+        .map_err(|e| format!("invalid decision metadata.policy_grant: {e}"))?;
+    spec.validate()?;
+    Ok(Some(spec))
+}
+
 const DECISION_TOUCH_FIELDS: &[&str] = &[
     DECISION_PACKET_FIELD,
     DECISION_STATUS_FIELD,
     DECISION_CLARIFICATIONS_FIELD,
+    "snoozed_until_ms",
     "chosen_option_id",
     "answer_text",
     "answered_at_ms",
     "answered_by",
+    "approval",
     "decision_resolved_at_ms",
     "decision_resolved_by",
     "resolution_note",
@@ -86,6 +141,7 @@ const ANSWER_IMMUTABLE_FIELDS: &[&str] = &[
     "answer_text",
     "answered_at_ms",
     "answered_by",
+    "approval",
     "response",
     "answer",
     "verdict",
@@ -1207,16 +1263,22 @@ fn sync_decision_fields_into_payload(
     Ok(())
 }
 
-/// Atomically applies a typed, CAS-guarded [`DecisionMutation`] to a canonical [`Decision`]
-/// [`InboxNode`], enforcing caller authorization, target scoping, and the 6-state transition
-/// table.
-pub fn apply_decision_mutation(
+struct PlannedDecisionMutation {
+    node: Node,
+    decision: Decision,
+    actor: String,
+    now_ms: i64,
+    preconditions: Vec<Precondition>,
+    ops: Vec<CommitOp>,
+}
+
+fn plan_decision_mutation(
     store: &dyn StoreBackend,
     caller: &Caller,
     node_id: &str,
     mutation: DecisionMutation,
     opts: DecisionMutationOpts<'_>,
-) -> Result<Node, String> {
+) -> Result<PlannedDecisionMutation, String> {
     let node = store
         .node_get(node_id)?
         .filter(|n| !n.deleted)
@@ -1272,7 +1334,14 @@ pub fn apply_decision_mutation(
     let prev_inbox_status = inbox.status;
     let changed = dec.apply_transition(mutation, &actor, now_ms)?;
     if !changed {
-        return Ok(node);
+        return Ok(PlannedDecisionMutation {
+            node,
+            decision: dec,
+            actor,
+            now_ms,
+            preconditions: Vec::new(),
+            ops: Vec::new(),
+        });
     }
 
     let next_inbox_status = dec.status.target_inbox_status(prev_inbox_status);
@@ -1374,7 +1443,7 @@ pub fn apply_decision_mutation(
         }
     }
 
-    let pre = [Precondition::NodeVersion { id: node.id.clone(), expected: node.version }];
+    let pre = vec![Precondition::NodeVersion { id: node.id.clone(), expected: node.version }];
     let mut ops = vec![
         CommitOp::PutNode {
             id: Some(node.id.clone()),
@@ -1389,10 +1458,53 @@ pub fn apply_decision_mutation(
             payload: ev_payload,
         },
     ];
+    if dec.status == DecisionStatus::Superseded {
+        if let Some(ref rep) = dec.replacement_id {
+            let bare = rep.trim().strip_prefix("node:").unwrap_or(rep.trim()).trim();
+            if let Ok(clean) = validate_id("replacement_id", bare) {
+                if clean != node.id {
+                    ops.push(CommitOp::PutEdge {
+                        actor: caller.principal.clone(),
+                        src: node.id.clone(),
+                        dst: Handle::Node(clean.to_string()),
+                        kind: Some(EDGE_KIND_SUPERSEDED_BY.into()),
+                    });
+                }
+            }
+        }
+    }
     ops.extend(extra_events);
 
-    store.commit_as(caller, &pre, &ops).map_err(|e| e.to_string())?;
-    store.node_get(&node.id)?.ok_or_else(|| format!("node '{}' missing after commit", node.id))
+    Ok(PlannedDecisionMutation {
+        node,
+        decision: dec,
+        actor,
+        now_ms,
+        preconditions: pre,
+        ops,
+    })
+}
+
+/// Atomically applies a typed, CAS-guarded [`DecisionMutation`] to a canonical [`Decision`]
+/// [`InboxNode`], enforcing caller authorization, target scoping, and the 6-state transition
+/// table.
+pub fn apply_decision_mutation(
+    store: &dyn StoreBackend,
+    caller: &Caller,
+    node_id: &str,
+    mutation: DecisionMutation,
+    opts: DecisionMutationOpts<'_>,
+) -> Result<Node, String> {
+    let plan = plan_decision_mutation(store, caller, node_id, mutation, opts)?;
+    if plan.ops.is_empty() {
+        return Ok(plan.node);
+    }
+    store
+        .commit_as(caller, &plan.preconditions, &plan.ops)
+        .map_err(|e| e.to_string())?;
+    store
+        .node_get(&plan.node.id)?
+        .ok_or_else(|| format!("node '{}' missing after commit", plan.node.id))
 }
 
 fn build_answered_envelope(dec: &Decision) -> (String, Value) {
@@ -1481,6 +1593,263 @@ pub fn resolve_decision_node(
         DecisionMutation::Resolve { note: note.map(str::to_string) },
         opts,
     )
+}
+
+/// Canonical `decision.snooze` verb: CAS-guarded `PatchNode` setting or clearing
+/// `decision_packet.snoozed_until_ms` (and clearing any stale top-level `snoozed_until_ms`),
+/// bounded to [`MAX_DECISION_SNOOZE_HORIZON_MS`] (365 days).
+pub fn snooze_decision_node(
+    store: &dyn StoreBackend,
+    caller: &Caller,
+    node_id: &str,
+    snoozed_until_ms: Option<i64>,
+    opts: DecisionMutationOpts<'_>,
+) -> Result<Node, String> {
+    if !caller.is_human() {
+        return Err(format!(
+            "{PERMISSION_DENIED_PREFIX}only human callers may snooze canonical decisions"
+        ));
+    }
+    let node = store
+        .node_get(node_id)?
+        .filter(|n| !n.deleted)
+        .ok_or_else(|| format!("decision inbox item '{node_id}' not found"))?;
+    if let Some(expected) = opts.expected_version {
+        if node.version != expected {
+            return Err(cas_conflict("node", node_id, expected, node.version));
+        }
+    }
+    let dec = Decision::from_node(&node)?;
+    let overridden_target = check_inbox_target_responder(store, &node, caller, opts.scope)?;
+    validate_decision_snooze_until(snoozed_until_ms, store.now_ms())?;
+    let prev_top = parse_top_level_snooze(&node.body)?;
+    if dec.packet.snoozed_until_ms == snoozed_until_ms && prev_top.is_none() {
+        return Ok(node);
+    }
+    let mut patch = json!({
+        DECISION_PACKET_FIELD: { "snoozed_until_ms": snoozed_until_ms },
+    });
+    if prev_top.is_some() {
+        patch["snoozed_until_ms"] = Value::Null;
+    }
+    if let Some(ot) = overridden_target {
+        patch["overridden_target"] = json!(ot);
+    }
+    let pre = [Precondition::NodeVersion { id: node.id.clone(), expected: node.version }];
+    let ops = [CommitOp::PatchNode {
+        id: node.id.clone(),
+        patch,
+        actor: caller.principal.clone(),
+    }];
+    store.commit_as(caller, &pre, &ops).map_err(|e| e.to_string())?;
+    store.node_get(&node.id)?.ok_or_else(|| format!("node '{}' missing after commit", node.id))
+}
+
+fn select_policy_grant_spec(
+    node: &Node,
+    dec: &Decision,
+    option_id: &str,
+    explicit: Option<&PolicyGrantSpec>,
+) -> Result<PolicyGrantSpec, String> {
+    let opt = dec
+        .packet
+        .option_by_id(option_id)
+        .ok_or_else(|| format!("decision '{}' has no option '{option_id}'", node.id))?;
+    if opt.door != DecisionDoor::OneWay {
+        return Err(format!(
+            "policy_grant decision option '{option_id}' on '{}' must carry door = 'one_way'",
+            node.id
+        ));
+    }
+    let embedded = decision_policy_grant(&node.body)?;
+    let spec = match (embedded, explicit) {
+        (Some(emb), Some(exp)) => {
+            exp.validate()?;
+            if &emb != exp {
+                return Err(format!(
+                    "explicit policy_grant does not match decision '{}' metadata.policy_grant",
+                    node.id
+                ));
+            }
+            emb
+        }
+        (Some(emb), None) => emb,
+        (None, Some(exp)) => {
+            exp.validate()?;
+            exp.clone()
+        }
+        (None, None) => {
+            return Err(format!(
+                "decision '{}' carries no typed metadata.policy_grant",
+                node.id
+            ));
+        }
+    };
+    if let Some(ref pinned) = spec.option_id {
+        if pinned.trim() != option_id.trim() {
+            return Err(format!(
+                "policy_grant on '{}' is pinned to option '{}', not '{option_id}'",
+                node.id,
+                pinned.trim()
+            ));
+        }
+    }
+    Ok(spec)
+}
+
+/// Builds step 1 of the RBAC-preserving two-step `policy_grant` transition: a single atomic
+/// commit that upserts the `ApprovalGrant` (`granted_by == caller`) into
+/// [`PROTECTED_ROOT_APPROVALS_NODE_ID`] **and** transitions `node_id` to `answered`, leaving
+/// `task_id`, `origin_message_id`, and `msg_owner` completely untouched.
+pub fn build_policy_grant_decision_commit(
+    store: &dyn StoreBackend,
+    caller: &Caller,
+    node_id: &str,
+    choice: DecisionChoice,
+    explicit_grant: Option<&PolicyGrantSpec>,
+    opts: DecisionMutationOpts<'_>,
+) -> Result<(Vec<Precondition>, Vec<CommitOp>, PolicyGrantSpec), String> {
+    let option_id = match &choice {
+        DecisionChoice::Option { option_id, .. } => option_id.trim().to_string(),
+        DecisionChoice::OtherDirection { .. } => {
+            return Err("policy_grant requires selecting a declared one_way option".into());
+        }
+    };
+    let mut plan = plan_decision_mutation(
+        store,
+        caller,
+        node_id,
+        DecisionMutation::Decide { choice },
+        opts,
+    )?;
+    if plan.ops.is_empty() {
+        return Err(format!("decision '{node_id}' is not open for a policy_grant transition"));
+    }
+    let spec = select_policy_grant_spec(&plan.node, &plan.decision, &option_id, explicit_grant)?;
+    let (policy_pre, policy_op) = plan_protected_root_grant_upsert(
+        store,
+        &plan.actor,
+        opts.scope.tenancy,
+        &plan.node.id,
+        &spec,
+        plan.now_ms,
+    )?;
+    plan.preconditions.push(policy_pre);
+    if let Some(op) = policy_op {
+        plan.ops.insert(0, op);
+    }
+    Ok((plan.preconditions, plan.ops, spec))
+}
+
+/// Executes step 1 of the RBAC-preserving two-step `policy_grant` transition atomically. If RBAC
+/// or grant validation fails, the whole commit aborts and `node_id` remains `open`.
+pub fn decide_decision_with_policy_grant(
+    store: &dyn StoreBackend,
+    caller: &Caller,
+    node_id: &str,
+    choice: DecisionChoice,
+    explicit_grant: Option<&PolicyGrantSpec>,
+    opts: DecisionMutationOpts<'_>,
+) -> Result<Node, String> {
+    let (pre, ops, _) =
+        build_policy_grant_decision_commit(store, caller, node_id, choice, explicit_grant, opts)?;
+    store.commit_as(caller, &pre, &ops).map_err(|e| e.to_string())?;
+    store.node_get(node_id)?.ok_or_else(|| format!("node '{node_id}' missing after commit"))
+}
+
+/// Step-2 decision resolution helper for a `policy_grant` decision: verifies the matching grant is
+/// live in [`PROTECTED_ROOT_APPROVALS_NODE_ID`] (otherwise leaving `node_id` `answered`), then
+/// idempotently advances `answered -> resolved` (`decision.applied`) and writes
+/// `inbox --resolves--> node:<task_id>`.
+///
+/// Wait-tag clearing on `task_id` and `origin_message_id` is owned by `packages/swarm`
+/// (`apply_policy_grant_follow_up` / `reconcile_waiting_after_commit`).
+pub fn resolve_policy_grant_decision(
+    store: &dyn StoreBackend,
+    caller: &Caller,
+    node_id: &str,
+    explicit_grant: Option<&PolicyGrantSpec>,
+    opts: DecisionMutationOpts<'_>,
+) -> Result<Node, String> {
+    let node = store
+        .node_get(node_id)?
+        .filter(|n| !n.deleted)
+        .ok_or_else(|| format!("decision inbox item '{node_id}' not found"))?;
+    let dec = Decision::from_node(&node)?;
+    let spec = match (decision_policy_grant(&node.body)?, explicit_grant) {
+        (Some(emb), Some(exp)) => {
+            exp.validate()?;
+            if &emb != exp {
+                return Err(format!(
+                    "explicit policy_grant does not match decision '{node_id}' metadata.policy_grant"
+                ));
+            }
+            emb
+        }
+        (Some(emb), None) => emb,
+        (None, Some(exp)) => {
+            exp.validate()?;
+            exp.clone()
+        }
+        (None, None) => {
+            return Err(format!(
+                "decision '{node_id}' lacks a typed policy_grant and remains '{}'",
+                dec.status.as_str()
+            ));
+        }
+    };
+    if !has_matching_protected_root_grant(store, &spec)? {
+        return Err(format!(
+            "decision '{node_id}' remains '{}': matching grant for '{}' is absent from '{PROTECTED_ROOT_APPROVALS_NODE_ID}'",
+            dec.status.as_str(),
+            spec.task_id
+        ));
+    }
+    let dst = Handle::Node(spec.task_id.clone());
+    let has_resolves = !store
+        .edge_list_kind(Some(&node.id), Some(&dst.as_str()), Some(EDGE_KIND_RESOLVES))?
+        .is_empty();
+    if dec.status == DecisionStatus::Resolved {
+        if has_resolves {
+            return Ok(node);
+        }
+        store
+            .commit_as(
+                caller,
+                &[Precondition::NodeVersion { id: node.id.clone(), expected: node.version }],
+                &[CommitOp::PutEdge {
+                    actor: caller.principal.clone(),
+                    src: node.id.clone(),
+                    dst,
+                    kind: Some(EDGE_KIND_RESOLVES.into()),
+                }],
+            )
+            .map_err(|e| e.to_string())?;
+        return store
+            .node_get(&node.id)?
+            .ok_or_else(|| format!("node '{}' missing after commit", node.id));
+    }
+    let mut plan = plan_decision_mutation(
+        store,
+        caller,
+        node_id,
+        DecisionMutation::Resolve {
+            note: Some(format!("protected-root grant recorded for {}", spec.task_id)),
+        },
+        opts,
+    )?;
+    if !has_resolves {
+        plan.ops.push(CommitOp::PutEdge {
+            actor: caller.principal.clone(),
+            src: node.id.clone(),
+            dst,
+            kind: Some(EDGE_KIND_RESOLVES.into()),
+        });
+    }
+    store
+        .commit_as(caller, &plan.preconditions, &plan.ops)
+        .map_err(|e| e.to_string())?;
+    store.node_get(&node.id)?.ok_or_else(|| format!("node '{}' missing after commit", node.id))
 }
 
 // ---------------------------------------------------------------------------
@@ -1855,6 +2224,7 @@ pub(crate) async fn validate_decision_commit_ops(
                 let nid = id.trim();
                 let rel = touches_decision_body(patch)
                     || patch.get("status").is_some()
+                    || patch.get("metadata").is_some()
                     || patch.as_object().is_some_and(|o| {
                         DECISION_TARGET_FIELDS
                             .iter()
@@ -2063,6 +2433,12 @@ fn validate_new_decision_state(
     body: &Value,
 ) -> Result<(), CommitError> {
     packet.validate_prose_hygiene().map_err(CommitError::Validation)?;
+    validate_decision_snooze_until(packet.snoozed_until_ms, ctx.server_now_ms)
+        .map_err(CommitError::Validation)?;
+    let top_snooze = parse_top_level_snooze(body).map_err(CommitError::Validation)?;
+    validate_decision_snooze_until(top_snooze, ctx.server_now_ms)
+        .map_err(CommitError::Validation)?;
+    let _ = decision_policy_grant(body).map_err(CommitError::Validation)?;
     let _ = parse_clarifications(body.get(DECISION_CLARIFICATIONS_FIELD))
         .map_err(CommitError::Validation)?;
     if status == DecisionStatus::Open {
@@ -2122,7 +2498,28 @@ async fn validate_decision_update(chk: DecisionUpdateCheck<'_>) -> Result<(), Co
             )));
         }
     }
-    let snooze_changed = chk.prev_packet.snoozed_until_ms != chk.next_packet.snoozed_until_ms;
+    if chk.prev.body.pointer("/metadata/policy_grant").filter(|v| !v.is_null())
+        != chk.next_body.pointer("/metadata/policy_grant").filter(|v| !v.is_null())
+    {
+        return Err(CommitError::Validation(format!(
+            "cannot alter immutable metadata.policy_grant on canonical decision '{nid}'"
+        )));
+    }
+    let prev_top_snooze = non_null(&chk.prev.body, "snoozed_until_ms");
+    let next_top_snooze_raw = non_null(chk.next_body, "snoozed_until_ms");
+    let packet_snooze_changed =
+        chk.prev_packet.snoozed_until_ms != chk.next_packet.snoozed_until_ms;
+    let top_snooze_changed = prev_top_snooze != next_top_snooze_raw;
+    let snooze_changed = packet_snooze_changed || top_snooze_changed;
+    if packet_snooze_changed {
+        validate_decision_snooze_until(chk.next_packet.snoozed_until_ms, chk.ctx.server_now_ms)
+            .map_err(CommitError::Validation)?;
+    }
+    if top_snooze_changed {
+        let next_top = parse_top_level_snooze(chk.next_body).map_err(CommitError::Validation)?;
+        validate_decision_snooze_until(next_top, chk.ctx.server_now_ms)
+            .map_err(CommitError::Validation)?;
+    }
     let prev_qa = parse_clarifications(chk.prev.body.get(DECISION_CLARIFICATIONS_FIELD))
         .map_err(CommitError::Validation)?;
     let next_qa = parse_clarifications(chk.next_body.get(DECISION_CLARIFICATIONS_FIELD))

@@ -3112,7 +3112,14 @@ fn s2a_production_store_wires_inbox_response_validator_and_accepts_all_producers
     commit_binding_cas(&store, &Caller::store(), &t2b, Some(t2n.version), None).unwrap();
     assert_eq!(
         Decision::from_node(&store.node_get(&tri2_d2).unwrap().unwrap()).unwrap().status,
-        DecisionStatus::Cancelled
+        DecisionStatus::Superseded
+    );
+    assert_eq!(
+        store
+            .edge_list_kind(Some(&tri2_d2), None, Some("superseded_by"))
+            .unwrap()
+            .len(),
+        1
     );
 
     // 6. P1.2: single-user tenancy from cfg_path allows configured owner `human:alice` and

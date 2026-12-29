@@ -934,6 +934,12 @@ pub fn route_health_finding_with_sla(
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("the default executor");
+    let create_door = if crate::triage::is_local_store_executor(None, binding.executor_name.as_deref()) {
+        "two_way"
+    } else {
+        "one_way"
+    };
+    let subject_node_id = crate::triage::resolve_inbox_subject_node_id(store, &binding.binding_id)?;
     let options = vec![
         FlywheelDecisionOption {
             id: "create_task",
@@ -946,7 +952,7 @@ pub fn route_health_finding_with_sla(
             what_happens_next: format!(
                 "Marks the health binding accepted and dispatches a task on {exec_label}."
             ),
-            door: "two_way",
+            door: create_door,
         },
         FlywheelDecisionOption {
             id: "snooze",
@@ -1002,7 +1008,7 @@ pub fn route_health_finding_with_sla(
                     .and_then(Value::as_str)
                     .map(str::to_string),
                 target_ref: binding.binding_id.clone(),
-                subject_node_id: None,
+                subject_node_id,
                 thread_id: None,
                 target_handles: vec!["role:owner".into()],
                 metadata: json!({

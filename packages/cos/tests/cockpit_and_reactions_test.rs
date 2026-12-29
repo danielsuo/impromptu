@@ -128,9 +128,25 @@ fn make_policy_store() -> (Arc<Store>, Arc<AtomicI64>) {
         serde_json::from_value(json!({
             "kind": EDGE_KIND_INBOX_FOR,
             "from_kinds": [NODE_KIND_INBOX],
-            "to_kinds": [NODE_KIND_DRAFT, NODE_KIND_LOOP_RUN]
+            "to_kinds": [NODE_KIND_DRAFT, NODE_KIND_LOOP_RUN, NODE_KIND_COMMITMENT]
         }))
         .expect("inbox_for"),
+    );
+    bundle.graph_schema.edges.push(
+        serde_json::from_value(json!({
+            "kind": impromptu_cos::EDGE_KIND_RESOLVES,
+            "from_kinds": [NODE_KIND_INBOX, NODE_KIND_DRAFT],
+            "to_kinds": [NODE_KIND_INBOX, NODE_KIND_DRAFT, NODE_KIND_COMMITMENT]
+        }))
+        .expect("resolves"),
+    );
+    bundle.graph_schema.edges.push(
+        serde_json::from_value(json!({
+            "kind": impromptu_cos::EDGE_KIND_AWAITS,
+            "from_kinds": [NODE_KIND_INBOX, NODE_KIND_COMMITMENT],
+            "to_kinds": []
+        }))
+        .expect("awaits"),
     );
     bundle.graph_schema.edges.push(
         serde_json::from_value(json!({

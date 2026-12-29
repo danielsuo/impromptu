@@ -32,13 +32,18 @@ use std::sync::Arc;
 pub const HANDLER_TASKS_REVIEW_GATE: &str = "tasks.review_gate";
 pub const HANDLER_TASKS_HUMAN_REPLY_WAITS: &str = "tasks.human_reply_waits";
 pub const HANDLER_TASKS_REVIEW_INBOX_RESOLVER: &str = "tasks.review_inbox_resolver";
+pub const HANDLER_TASKS_TERMINAL_DECISIONS: &str = "tasks.terminal_decisions";
 
 const EVENT_REVIEW_CHANGES_REQUESTED: &str = "review.changes_requested";
 const EVENT_WAIT_RESOLVED: &str = "wait.resolved";
 const EVENT_REVIEW_RESPONDED: &str = "inbox.review_responded";
+const EVENT_DECISION_CLOSED: &str = "decision.closed";
+const EVENT_DECISION_APPLIED: &str = "decision.applied";
 const EDGE_KIND_INBOX_FOR: &str = "inbox_for";
 const EDGE_KIND_REPLIES_TO: &str = "replies_to";
 const EDGE_KIND_AWAITS: &str = "awaits";
+const EDGE_KIND_RESOLVES: &str = "resolves";
+const PROTECTED_ROOT_APPROVALS_NODE_ID: &str = "policy:flywheel.protected_root_approvals";
 const TAG_INBOX: &str = "inbox";
 const TAG_ACTOR: &str = "actor";
 const TAG_RETIRED: &str = "retired";
@@ -1571,7 +1576,15 @@ impl AfterCommitHandler for TaskLinkedReviewInboxAfterCommitHandler {
                         cands.insert(n.id.clone(), n);
                     }
                 }
-                Ok(Some(cands))
+                let mut with_awaits = Vec::new();
+                for n in cands.into_values() {
+                    if !is_pending_review_request_inbox(&n) {
+                        continue;
+                    }
+                    let awaits = store.edge_list_kind(Some(&n.id), None, Some(EDGE_KIND_AWAITS))?;
+                    with_awaits.push((n, awaits));
+                }
+                Ok(Some(with_awaits))
             })
             .await?
             else {
@@ -1590,10 +1603,7 @@ impl AfterCommitHandler for TaskLinkedReviewInboxAfterCommitHandler {
                 ctx.now_ms
             };
 
-            for node in cands.into_values() {
-                if !is_pending_review_request_inbox(&node) {
-                    continue;
-                }
+            for (node, awaits_edges) in cands {
                 let mut next_tags: Vec<String> = node
                     .tags
                     .iter()
@@ -1618,6 +1628,50 @@ impl AfterCommitHandler for TaskLinkedReviewInboxAfterCommitHandler {
                     );
                 }
 
+                let mut ops = vec![
+                    CommitOp::PutNode {
+                        id: Some(node.id.clone()),
+                        tags: next_tags,
+                        owner: OMITTED_ACTOR.to_string(),
+                        body: next_body,
+                    },
+                    CommitOp::EmitEvent {
+                        kind: EVENT_REVIEW_RESPONDED.into(),
+                        actor: ctx.agent_principal.clone(),
+                        target: node.id.clone(),
+                        payload: json!({
+                            "node_id": node.id,
+                            "verdict": verdict,
+                            "comment": comment,
+                            "resolved_by": event.actor,
+                        }),
+                    },
+                ];
+                let mut cleared_targets = BTreeSet::new();
+                for edge in &awaits_edges {
+                    if let Ok(dst_handle) = Handle::parse(&edge.dst) {
+                        cleared_targets.insert(edge.dst.trim().to_ascii_lowercase());
+                        ops.push(CommitOp::DeleteEdge {
+                            src: node.id.clone(),
+                            dst: dst_handle,
+                            kind: Some(EDGE_KIND_AWAITS.to_string()),
+                            actor: ctx.agent_principal.clone(),
+                        });
+                    }
+                }
+                if !cleared_targets.is_empty() {
+                    ops.push(CommitOp::EmitEvent {
+                        kind: EVENT_WAIT_RESOLVED.into(),
+                        actor: ctx.agent_principal.clone(),
+                        target: node.id.clone(),
+                        payload: json!({
+                            "node_id": node.id,
+                            "resolved_by": event.actor,
+                            "reason": "review_responded",
+                            "cleared_targets": cleared_targets,
+                        }),
+                    });
+                }
                 let op_id = bounded_op_id("rvinbox", &node.id, event.seq);
                 let _ = ctx
                     .backend
@@ -1626,28 +1680,514 @@ impl AfterCommitHandler for TaskLinkedReviewInboxAfterCommitHandler {
                             id: node.id.clone(),
                             expected: node.version,
                         }],
-                        &[
-                            CommitOp::PutNode {
-                                id: Some(node.id.clone()),
-                                tags: next_tags,
-                                owner: OMITTED_ACTOR.to_string(),
-                                body: next_body,
-                            },
-                            CommitOp::EmitEvent {
-                                kind: EVENT_REVIEW_RESPONDED.into(),
-                                actor: ctx.agent_principal.clone(),
-                                target: node.id.clone(),
-                                payload: json!({
-                                    "node_id": node.id,
-                                    "verdict": verdict,
-                                    "comment": comment,
-                                    "resolved_by": event.actor,
-                                }),
-                            },
-                        ],
+                        &ops,
                         &CommitMeta::with_client_op_id(op_id),
                     )
                     .await;
+            }
+            Ok(())
+        })
+    }
+}
+
+fn append_clear_awaits_ops(
+    store: &dyn StoreBackend,
+    node_id: &str,
+    actor: &str,
+    resolved_by: &str,
+    reason: &str,
+    ops: &mut Vec<CommitOp>,
+) -> Result<(), String> {
+    let awaits = store.edge_list_kind(Some(node_id), None, Some(EDGE_KIND_AWAITS))?;
+    let mut cleared = BTreeSet::new();
+    for edge in &awaits {
+        if let Ok(dst_handle) = Handle::parse(&edge.dst) {
+            cleared.insert(edge.dst.trim().to_ascii_lowercase());
+            ops.push(CommitOp::DeleteEdge {
+                src: node_id.to_string(),
+                dst: dst_handle,
+                kind: Some(EDGE_KIND_AWAITS.to_string()),
+                actor: actor.to_string(),
+            });
+        }
+    }
+    if !cleared.is_empty() {
+        ops.push(CommitOp::EmitEvent {
+            kind: EVENT_WAIT_RESOLVED.into(),
+            actor: actor.to_string(),
+            target: node_id.to_string(),
+            payload: json!({
+                "node_id": node_id,
+                "resolved_by": resolved_by,
+                "reason": reason,
+                "cleared_targets": cleared,
+            }),
+        });
+    }
+    Ok(())
+}
+
+const POLICY_KIND_TAG: &str = "kind:policy";
+
+struct PlannedDecisionCommit {
+    pre: Vec<Precondition>,
+    ops: Vec<CommitOp>,
+    op_id: String,
+    /// True when cancelling an open/clarifying decision not owned by the acting non-human agent;
+    /// if the server rejects it with `PermissionDenied`, the server-side `packages/swarm`
+    /// `store.after_commit` hook owns the `STORE_PRINCIPAL` cancellation.
+    defer_non_owner_deny: bool,
+}
+
+fn actor_owns_decision(actor: &str, owner: &str) -> bool {
+    let o = owner.trim();
+    !o.is_empty()
+        && (o == actor
+            || impromptu_core::state::canonical_caller_principal(o).is_ok_and(|c| c == actor))
+}
+
+fn plan_cancel_open_decision(
+    store: &dyn StoreBackend,
+    dec: &Node,
+    actor: &str,
+    reason: &str,
+    op_prefix: &str,
+    now_ms: i64,
+) -> Result<Option<PlannedDecisionCommit>, String> {
+    if is_external_store_origin(&dec.tags) {
+        return Ok(None);
+    }
+    let Some(prev_status) = crate::engine::canonical_decision_status_of_node(dec) else {
+        return Ok(None);
+    };
+    if !crate::engine::is_open_canonical_decision_node(dec) {
+        return Ok(None);
+    }
+    let mut next_body = dec.body.clone();
+    let Some(obj) = next_body.as_object_mut() else {
+        return Ok(None);
+    };
+    obj.insert("status".into(), json!("cancelled"));
+    obj.insert("decision_status".into(), json!("cancelled"));
+    obj.insert("close_reason".into(), json!(reason));
+    obj.insert("closed_at_ms".into(), json!(now_ms));
+    obj.insert("closed_by".into(), json!(actor));
+    let mut raw_tags: Vec<String> = dec
+        .tags
+        .iter()
+        .filter(|t| !t.starts_with("status:") && !t.starts_with(TAG_ATTENTION_PREFIX))
+        .cloned()
+        .collect();
+    raw_tags.push("status:cancelled".into());
+    let next_tags = normalize_tags(&raw_tags)?;
+    let mut ops = vec![
+        CommitOp::PutNode {
+            id: Some(dec.id.clone()),
+            tags: next_tags,
+            owner: OMITTED_ACTOR.to_string(),
+            body: next_body,
+        },
+        CommitOp::EmitEvent {
+            kind: EVENT_DECISION_CLOSED.into(),
+            actor: actor.to_string(),
+            target: dec.id.clone(),
+            payload: json!({
+                "node_id": dec.id,
+                "request_id": dec.id,
+                "status": "cancelled",
+                "prev_decision_status": prev_status.as_str(),
+                "decision_status": "cancelled",
+                "close_reason": reason,
+                "actor": actor,
+                "closed_by": actor,
+                "at_ms": now_ms,
+                "handles": [format!("node:{}", dec.id)],
+            }),
+        },
+    ];
+    let can_mutate_awaits = is_reserved_store_principal(actor) || is_human_principal(actor);
+    if can_mutate_awaits {
+        append_clear_awaits_ops(store, &dec.id, actor, actor, "closed", &mut ops)?;
+    }
+    let op_id = bounded_op_id(op_prefix, &dec.id, dec.version);
+    Ok(Some(PlannedDecisionCommit {
+        pre: vec![Precondition::NodeVersion {
+            id: dec.id.clone(),
+            expected: dec.version,
+        }],
+        ops,
+        op_id,
+        defer_non_owner_deny: !can_mutate_awaits && !actor_owns_decision(actor, &dec.owner),
+    }))
+}
+
+fn commit_planned_sync(
+    store: &dyn StoreBackend,
+    actor: &str,
+    plans: Vec<PlannedDecisionCommit>,
+) -> Result<usize, String> {
+    let mut applied = 0usize;
+    for plan in plans {
+        match store.commit_with_meta(
+            actor,
+            &plan.pre,
+            &plan.ops,
+            &CommitMeta::with_client_op_id(plan.op_id),
+        ) {
+            Ok(_) => applied += 1,
+            Err(CommitError::PreconditionFailed(_)) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(applied)
+}
+
+fn plan_terminal_task_decision_cancels(
+    store: &dyn StoreBackend,
+    task_id: &str,
+    actor: &str,
+    now_ms: i64,
+) -> Result<Vec<PlannedDecisionCommit>, String> {
+    let tid = task_id.trim().strip_prefix("node:").unwrap_or(task_id.trim());
+    if tid.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(task) = store.node_get(tid)?.filter(|n| !n.deleted) else {
+        return Ok(Vec::new());
+    };
+    if !has_tag(&task.tags, TAG_TASK) || is_external_store_origin(&task.tags) {
+        return Ok(Vec::new());
+    }
+    let status = status_of_node(&task);
+    let is_superseded = has_tag(&task.tags, TAG_SUPERSEDED);
+    if !status.is_terminal() && !is_superseded {
+        return Ok(Vec::new());
+    }
+    let dst = Handle::Node(task.id.clone()).as_str();
+    let label = if !status.is_terminal() && is_superseded {
+        TAG_SUPERSEDED
+    } else {
+        status.as_str()
+    };
+    let reason = format!("task entered terminal status ({label})");
+    let mut seen = BTreeSet::new();
+    let mut plans = Vec::new();
+    for edge in store
+        .edge_list_kind(None, Some(&dst), Some(EDGE_KIND_INBOX_FOR))?
+        .into_iter()
+        .take(MAX_SCAN_LIMIT)
+    {
+        if !seen.insert(edge.src.clone()) {
+            continue;
+        }
+        let Some(dec) = store.node_get(&edge.src)?.filter(|n| !n.deleted) else {
+            continue;
+        };
+        if let Some(plan) = plan_cancel_open_decision(store, &dec, actor, &reason, "ttermdec", now_ms)?
+        {
+            plans.push(plan);
+        }
+    }
+    Ok(plans)
+}
+
+/// In-process server-side helper that idempotently cancels all `open` / `clarifying` canonical
+/// `decision:v1` inbox nodes linked to terminal (or `superseded`) task `task_id` via `inbox_for`
+/// (never inventing `chosen_option_id`), deleting their `awaits` edges and emitting
+/// `decision.closed`. Do not call directly against `HttpStoreBackend`;
+/// [`TaskTerminalDecisionAfterCommitHandler`] commits via `ctx.backend.commit_with_retry` as
+/// `ctx.agent_principal` (with non-owned decisions cancelled server-side by `packages/swarm`).
+pub fn cancel_terminal_task_decisions(
+    store: &dyn StoreBackend,
+    task_id: &str,
+    now_ms: i64,
+) -> Result<usize, String> {
+    let plans = plan_terminal_task_decision_cancels(store, task_id, STORE_PRINCIPAL, now_ms)?;
+    commit_planned_sync(store, STORE_PRINCIPAL, plans)
+}
+
+fn parse_grant_roots(val: &Value) -> Option<(String, String, BTreeSet<String>)> {
+    let task_id = val.get("task_id")?.as_str()?.trim();
+    let origin_msg = val.get("origin_message_id")?.as_str()?.trim();
+    if task_id.is_empty() || origin_msg.is_empty() {
+        return None;
+    }
+    let arr = val.get("roots")?.as_array()?;
+    let mut roots = BTreeSet::new();
+    for item in arr {
+        let r = item.as_str()?.trim().to_ascii_lowercase();
+        if !matches!(r.as_str(), "core" | "imp") {
+            return None;
+        }
+        roots.insert(r);
+    }
+    if roots.is_empty() {
+        return None;
+    }
+    Some((task_id.to_string(), origin_msg.to_string(), roots))
+}
+
+fn plan_protected_root_grant_decision_reconciles(
+    store: &dyn StoreBackend,
+    actor: &str,
+    now_ms: i64,
+) -> Result<Vec<PlannedDecisionCommit>, String> {
+    let Some(policy) = store
+        .node_get(PROTECTED_ROOT_APPROVALS_NODE_ID)?
+        .filter(|n| !n.deleted)
+    else {
+        return Ok(Vec::new());
+    };
+    let Ok(policy_tags) = normalize_tags(&policy.tags) else {
+        return Ok(Vec::new());
+    };
+    if policy_tags.len() != 1 || policy_tags[0] != POLICY_KIND_TAG {
+        return Ok(Vec::new());
+    }
+    let schema_ver = match policy.body.get("schema_version") {
+        None => 1,
+        Some(v) => match v.as_u64() {
+            Some(n) => n,
+            None => return Ok(Vec::new()),
+        },
+    };
+    if schema_ver != 1 {
+        return Ok(Vec::new());
+    }
+    let Some(grants_arr) = policy.body.get("grants").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut grants = BTreeMap::new();
+    for raw in grants_arr {
+        let Some((tid, origin, roots)) = parse_grant_roots(raw) else {
+            return Ok(Vec::new());
+        };
+        grants.insert(tid, (origin, roots));
+    }
+    let mut plans = Vec::new();
+    for (task_id, (grant_origin, grant_roots)) in grants {
+        let Some(task) = store.node_get(&task_id)?.filter(|n| {
+            !n.deleted && has_tag(&n.tags, TAG_TASK) && !is_external_store_origin(&n.tags)
+        }) else {
+            continue;
+        };
+        let task_origin = task
+            .body
+            .get("origin_message_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if task_origin != Some(grant_origin.as_str()) {
+            continue;
+        }
+        let dst = Handle::Node(task_id.clone());
+        let mut seen = BTreeSet::new();
+        for edge in store
+            .edge_list_kind(None, Some(&dst.as_str()), Some(EDGE_KIND_INBOX_FOR))?
+            .into_iter()
+            .take(MAX_SCAN_LIMIT)
+        {
+            if !seen.insert(edge.src.clone()) {
+                continue;
+            }
+            let Some(dec) = store
+                .node_get(&edge.src)?
+                .filter(|n| !n.deleted && !is_external_store_origin(&n.tags))
+            else {
+                continue;
+            };
+            let Some(dec_status) = crate::engine::canonical_decision_status_of_node(&dec) else {
+                continue;
+            };
+            let Some(spec_val) = dec.body.pointer("/metadata/policy_grant") else {
+                continue;
+            };
+            let Some((spec_tid, spec_origin, spec_roots)) = parse_grant_roots(spec_val) else {
+                continue;
+            };
+            if spec_tid != task_id
+                || spec_origin != grant_origin
+                || !spec_roots.is_subset(&grant_roots)
+            {
+                continue;
+            }
+            let option_matches = spec_val
+                .get("option_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none_or(|oid| {
+                    dec.body
+                        .get("chosen_option_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        == Some(oid)
+                });
+            if dec_status == crate::types::DecisionStatus::Answered && option_matches {
+                let status = dec
+                    .body
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("responded");
+                let mut ops = vec![
+                    CommitOp::PatchNode {
+                        id: dec.id.clone(),
+                        patch: json!({
+                            "decision_status": "resolved",
+                            "decision_resolved_at_ms": now_ms,
+                            "decision_resolved_by": actor,
+                            "resolution_note": format!("protected-root grant recorded for {task_id}"),
+                        }),
+                        actor: actor.to_string(),
+                    },
+                    CommitOp::EmitEvent {
+                        kind: EVENT_DECISION_APPLIED.into(),
+                        actor: actor.to_string(),
+                        target: dec.id.clone(),
+                        payload: json!({
+                            "node_id": dec.id,
+                            "request_id": dec.id,
+                            "status": status,
+                            "prev_decision_status": "answered",
+                            "decision_status": "resolved",
+                            "actor": actor,
+                            "at_ms": now_ms,
+                            "handles": [format!("node:{}", dec.id)],
+                        }),
+                    },
+                ];
+                if store
+                    .edge_list_kind(Some(&dec.id), Some(&dst.as_str()), Some(EDGE_KIND_RESOLVES))?
+                    .is_empty()
+                {
+                    ops.push(CommitOp::PutEdge {
+                        actor: actor.to_string(),
+                        src: dec.id.clone(),
+                        dst: dst.clone(),
+                        kind: Some(EDGE_KIND_RESOLVES.into()),
+                    });
+                }
+                let op_id = bounded_op_id("tgrantdec", &dec.id, dec.version);
+                plans.push(PlannedDecisionCommit {
+                    pre: vec![Precondition::NodeVersion {
+                        id: dec.id.clone(),
+                        expected: dec.version,
+                    }],
+                    ops,
+                    op_id,
+                    defer_non_owner_deny: false,
+                });
+            } else if dec_status.is_open_or_clarifying() {
+                if let Some(plan) = plan_cancel_open_decision(
+                    store,
+                    &dec,
+                    actor,
+                    "protected-root grant already recorded",
+                    "tgrantcan",
+                    now_ms,
+                )? {
+                    plans.push(plan);
+                }
+            }
+        }
+    }
+    Ok(plans)
+}
+
+/// In-process server-side helper that idempotently reconciles `inbox_for`-linked `decision:v1`
+/// nodes carrying `metadata.policy_grant` against live grants in
+/// `policy:flywheel.protected_root_approvals`: advances `answered -> resolved`
+/// (`decision.applied` + `inbox --resolves--> node:<task_id>`) and cancels still-`open` grant
+/// requests as already satisfied. Do not call directly against `HttpStoreBackend`;
+/// [`TaskTerminalDecisionAfterCommitHandler`] commits via `ctx.backend.commit_with_retry` as
+/// `ctx.agent_principal`. Matching `waiting:external:*` tag removal and non-owned open-decision
+/// cancellation are owned server-side by `packages/swarm`.
+pub fn reconcile_protected_root_grant_decisions(
+    store: &dyn StoreBackend,
+    now_ms: i64,
+) -> Result<usize, String> {
+    let plans = plan_protected_root_grant_decision_reconciles(store, STORE_PRINCIPAL, now_ms)?;
+    commit_planned_sync(store, STORE_PRINCIPAL, plans)
+}
+
+/// Store-driven SSE [`AfterCommitHandler`] cancelling open `inbox_for`-linked `decision:v1` nodes
+/// when a `task` enters a terminal status, and reconciling `policy:flywheel.protected_root_approvals`
+/// grant writes against linked `decision:v1` nodes.
+pub struct TaskTerminalDecisionAfterCommitHandler;
+
+impl AfterCommitHandler for TaskTerminalDecisionAfterCommitHandler {
+    fn name(&self) -> &str {
+        HANDLER_TASKS_TERMINAL_DECISIONS
+    }
+
+    fn handles_event(&self, event: &StoreEvent) -> bool {
+        matches!(
+            StoreEventKind::parse(&event.kind),
+            Some(StoreEventKind::NodePut | StoreEventKind::NodeTagsAdded)
+        ) || event.kind == crate::types::EVENT_TASK_DONE
+            || event.kind == crate::types::EVENT_TASK_UPDATED
+    }
+
+    fn on_event<'a>(
+        &'a self,
+        ctx: &'a AfterCommitContext,
+        event: &'a StoreEvent,
+    ) -> RefFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            if ctx.backend.is_read_only() || payload_provenance_is_untrusted(&event.payload) {
+                return Ok(());
+            }
+            let raw_id = event
+                .payload
+                .get("task_id")
+                .or_else(|| event.payload.get("node_id"))
+                .and_then(Value::as_str)
+                .unwrap_or(&event.target);
+            let target_id = raw_id
+                .trim()
+                .strip_prefix("node:")
+                .unwrap_or(raw_id.trim())
+                .to_string();
+            if target_id.is_empty() {
+                return Ok(());
+            }
+            let store_arc = resolve_command_backend(ctx.store_backend());
+            let now_ms = if event.created_at > 0 {
+                event.created_at
+            } else {
+                ctx.now_ms
+            };
+            let actor = ctx.agent_principal.trim().to_string();
+            if actor.is_empty() || is_reserved_store_principal(&actor) {
+                return Err(format!(
+                    "{HANDLER_TASKS_TERMINAL_DECISIONS} requires a non-store agent_principal"
+                ));
+            }
+            let plans = run_ac_blocking(move || {
+                let store = store_arc.as_ref();
+                if target_id == PROTECTED_ROOT_APPROVALS_NODE_ID {
+                    plan_protected_root_grant_decision_reconciles(store, &actor, now_ms)
+                } else {
+                    plan_terminal_task_decision_cancels(store, &target_id, &actor, now_ms)
+                }
+            })
+            .await?;
+            for plan in plans {
+                match ctx
+                    .backend
+                    .commit_with_retry(
+                        &plan.pre,
+                        &plan.ops,
+                        &CommitMeta::with_client_op_id(plan.op_id),
+                    )
+                    .await
+                {
+                    Ok(_) | Err(CommitError::PreconditionFailed(_)) => {}
+                    Err(CommitError::PermissionDenied(_)) if plan.defer_non_owner_deny => {}
+                    Err(e) => return Err(e.to_string()),
+                }
             }
             Ok(())
         })
@@ -1669,5 +2209,6 @@ pub fn register_tasks_after_commit_with_config(
     registry.register(Arc::new(ReviewGateAfterCommitHandler::new(review_gate)))?;
     registry.register(Arc::new(HumanReplyWaitAfterCommitHandler::default()))?;
     registry.register(Arc::new(TaskLinkedReviewInboxAfterCommitHandler))?;
+    registry.register(Arc::new(TaskTerminalDecisionAfterCommitHandler))?;
     Ok(())
 }

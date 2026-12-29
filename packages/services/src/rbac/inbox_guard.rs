@@ -83,6 +83,7 @@ const INBOX_TOUCH_EXTRA_FIELDS: &[&str] = &[
     "answer",
     "verdict",
     "decision",
+    "approval",
     "inbox_kind",
     "kind",
     "overridden_target",
@@ -97,6 +98,7 @@ const DECISION_MUTABLE_ENVELOPE_FIELDS: &[&str] = &[
     "required_approvals",
     "verdict",
     "decision",
+    "approval",
     "answer",
     "response",
     "resolved_by",
@@ -1259,7 +1261,7 @@ pub(crate) async fn validate_inbox_commit_ops(
             .any(|k| non_null_field(&prev.body, k) != non_null_field(next_body, k));
         let resp_changed = flat_resp_changed
             || tally_changed
-            || ["response", "answer", "verdict", "decision"]
+            || ["response", "answer", "verdict", "decision", "approval"]
                 .iter()
                 .any(|k| non_null_field(&prev.body, k) != non_null_field(next_body, k));
         let status_changed = next_inbox.status != prev_inbox.status;
@@ -1276,7 +1278,7 @@ pub(crate) async fn validate_inbox_commit_ops(
                     next_inbox.status,
                     InboxItemStatus::Cancelled | InboxItemStatus::Expired
                 )
-                && ["response", "answer", "verdict"]
+                && ["response", "answer", "verdict", "approval"]
                     .iter()
                     .all(|k| non_null_field(&prev.body, k) == non_null_field(next_body, k))
                 && (prev_inbox.inbox_kind != InboxItemKind::ToolAccessRequest

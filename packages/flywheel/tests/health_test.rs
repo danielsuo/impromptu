@@ -7172,17 +7172,41 @@ fn s2a_flywheel_canonical_decisions_and_lead_first_sla() {
     assert_eq!(d1.body["decision_packet"]["recommended_option_id"], "accept");
     assert_eq!(d1.body["target_ref"], b.binding_id);
 
-    // Revision bump emits a new canonical decision and cancels the old one.
+    // Revision bump emits a new canonical decision and supersedes the old one with `superseded_by`.
+    assert_eq!(
+        store
+            .edge_list_kind(
+                Some(&d1_id),
+                Some(&Handle::Node(b.binding_id.clone()).as_str()),
+                Some("inbox_for"),
+            )
+            .unwrap()
+            .len(),
+        1
+    );
     let (bn, _) = load_binding_node(&store, &b.binding_id).unwrap().unwrap();
     b.revision_fingerprint = "rev-2".into();
     b.updated_at_ms = t0 + 1_000;
     commit_binding_cas(&store, &fw, &b, Some(bn.version), None).unwrap();
-    assert_eq!(store.node_get(&d1_id).unwrap().unwrap().body["decision_status"], "cancelled");
+    let d1_after = store.node_get(&d1_id).unwrap().unwrap();
+    assert_eq!(d1_after.body["decision_status"], "superseded");
+    assert_eq!(d1_after.body["status"], "cancelled");
     let d2_id = match emit_triage_decision_node(&store, &fw, &b, t0 + 1_000).unwrap() {
         EscalationOutcome::EscalatedToOwner { decision_id, .. } => decision_id,
         other => panic!("expected EscalatedToOwner, got {other:?}"),
     };
     assert_ne!(d1_id, d2_id);
+    assert_eq!(
+        store
+            .edge_list_kind(
+                Some(&d1_id),
+                Some(&Handle::Node(d2_id.clone()).as_str()),
+                Some("superseded_by"),
+            )
+            .unwrap()
+            .len(),
+        1
+    );
 
     // Accepting the binding cancels the open decision.
     let accept_req: TriageReq = serde_json::from_value(json!({
@@ -7832,17 +7856,30 @@ fn s2a_r1_episode_stability_reopen_and_triage_edge_cases() {
     b_re.revision_fingerprint = "r2".into();
     b_re.updated_at_ms = t0 + 2_000;
     commit_binding_cas(&store, &fw, &b_re, Some(bn.version), None).unwrap();
+    let d2_after = store.node_get(&d2).unwrap().unwrap();
     assert_eq!(
-        store.node_get(&d2).unwrap().unwrap().body["decision_status"],
-        "cancelled",
-        "agent:flywheel revision bump must cancel human-owned reopened Decision"
+        d2_after.body["decision_status"],
+        "superseded",
+        "agent:flywheel revision bump must supersede human-owned reopened Decision"
     );
+    assert_eq!(d2_after.body["status"], "cancelled");
     let EscalationOutcome::EscalatedToOwner { decision_id: d3, newly_emitted: false, .. } =
         emit_triage_decision_node(&store, &fw, &b_re, t0 + 2_000).unwrap()
     else {
         panic!("expected d3");
     };
     assert_ne!(d2, d3);
+    assert_eq!(
+        store
+            .edge_list_kind(
+                Some(&d2),
+                Some(&impromptu_store::Handle::Node(d3.clone()).as_str()),
+                Some("superseded_by"),
+            )
+            .unwrap()
+            .len(),
+        1
+    );
 
     // P2.6: expired Deferred binding emits a canonical Decision on commit_binding_cas.
     let mut def_b = mk(
@@ -7914,5 +7951,14 @@ fn s2a_r1_episode_stability_reopen_and_triage_edge_cases() {
     else {
         panic!("expected canonical decision for external URI binding");
     };
-    assert!(sq.edge_list_kind(Some(&ext_d), None, Some("inbox_for")).unwrap().is_empty());
+    let ext_edges: Vec<String> = sq
+        .edge_list_kind(Some(&ext_d), None, Some("inbox_for"))
+        .unwrap()
+        .into_iter()
+        .map(|e| e.dst)
+        .collect();
+    assert_eq!(
+        ext_edges,
+        vec![impromptu_store::Handle::Node(ext_b.binding_id.clone()).as_str()]
+    );
 }

@@ -18,21 +18,23 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use impromptu_core::state::{
     apply_json_merge_patch, effective_controller_state, is_agent_principal, is_human_principal,
-    normalize_tags, validate_id, CommitOp, SqlVal, DEFAULT_HUMAN_PRINCIPAL, OMITTED_ACTOR,
+    is_multi_user_backend, normalize_tags, validate_id, CommitOp, Node, Precondition, SqlVal,
+    StoreBackend, StoreBackendExt, DEFAULT_HUMAN_PRINCIPAL, OMITTED_ACTOR,
 };
 use impromptu_core::StateFn;
-use serde::Deserialize;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::elevations::{
-    is_non_human_principal, is_reserved_principal_token, tenancy_has_human_owner,
-    tenancy_has_human_owner_or_admin,
+    is_non_human_principal, is_reserved_principal_token, tenancy_has_human_admin,
+    tenancy_has_human_owner, tenancy_has_human_owner_or_admin,
 };
 
 use super::commit_checks::fetch_table_row_by_pk;
 use super::members::{
-    is_queryable_unprefixed_agent, validate_member_principal, StoreMember, StoreMemberRole,
-    StoreMemberStatus, STORE_MEMBERS_TABLE,
+    is_queryable_unprefixed_agent, resolve_store_tenancy, validate_member_principal, StoreMember,
+    StoreMemberRole, StoreMemberStatus, STORE_MEMBERS_TABLE,
 };
 use super::{
     json_node_has_any_tag, json_node_tags, rbac_deny, TenancyMode, REVOKED_PRINCIPAL_TAGS,
@@ -54,27 +56,151 @@ fn default_schema_version() -> u32 {
     SCHEMA_VERSION
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+/// Protected repository root governed by [`PROTECTED_ROOT_APPROVALS_NODE_ID`].
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
-enum ProtectedRoot {
+pub enum ProtectedRoot {
     Core,
     Imp,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+impl ProtectedRoot {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Core => "core",
+            Self::Imp => "imp",
+        }
+    }
+}
+
+/// Typed protected-root grant request attached to a `one_way` decision option
+/// (`body.metadata.policy_grant`) for the two-step RBAC-preserving approval flow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyGrantSpec {
+    pub task_id: String,
+    pub origin_message_id: String,
+    pub roots: Vec<ProtectedRoot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Optional `options[].id` pinning which `one_way` option authorizes this grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub option_id: Option<String>,
+    /// Optional bare external wait target (e.g. `"external:core-root-grant"`) cleared in step 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_target: Option<String>,
+}
+
+impl PolicyGrantSpec {
+    /// Validates IDs, non-empty unique `roots`, bounded `reason`, and optional `wait_target`.
+    pub fn validate(&self) -> Result<(), String> {
+        validate_exact_id("task_id", &self.task_id)?;
+        validate_exact_id("origin_message_id", &self.origin_message_id)?;
+        if self.roots.is_empty() {
+            return Err(format!(
+                "policy_grant for '{}' must specify at least one protected root",
+                self.task_id
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        for root in &self.roots {
+            if !seen.insert(*root) {
+                return Err(format!(
+                    "policy_grant for '{}' contains duplicate root '{}'",
+                    self.task_id,
+                    root.as_str()
+                ));
+            }
+        }
+        if self.reason.as_ref().is_some_and(|r| r.len() > MAX_REASON_BYTES) {
+            return Err(format!(
+                "policy_grant for '{}' reason exceeds {MAX_REASON_BYTES} bytes",
+                self.task_id
+            ));
+        }
+        if let Some(ref oid) = self.option_id {
+            if oid.trim().is_empty() {
+                return Err("policy_grant option_id must not be empty".into());
+            }
+        }
+        if let Some(ref wt) = self.wait_target {
+            let trimmed = wt.trim().to_ascii_lowercase();
+            let Some(label) = trimmed.strip_prefix("external:") else {
+                return Err(format!(
+                    "policy_grant wait_target '{wt}' must start with 'external:'"
+                ));
+            };
+            if label.is_empty() || label.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err(format!(
+                    "policy_grant wait_target '{wt}' must carry a non-empty single-token label"
+                ));
+            }
+            if !is_protected_root_grant_label(label, &self.roots) {
+                return Err(format!(
+                    "policy_grant wait_target '{wt}' must match the protected-root grant label grammar for the granted roots"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn has_core(&self) -> bool {
+        self.roots.contains(&ProtectedRoot::Core)
+    }
+}
+
+fn is_protected_root_grant_label(label: &str, roots: &[ProtectedRoot]) -> bool {
+    if roots.is_empty() {
+        return false;
+    }
+    if matches!(label, "protected-root-grant" | "protected-root-approval") {
+        return true;
+    }
+    roots.iter().any(|root| {
+        let r = root.as_str();
+        label == format!("{r}-root-grant")
+            || label == format!("protected-root-grant:{r}")
+            || label == format!("protected-root-approval:{r}")
+    })
+}
+
+/// Returns `true` when a bare wait target (`external:<label>`) matches the protected-root grant
+/// grammar for `roots` (optionally narrowed by `explicit_wait_target`), never matching unrelated
+/// external waits.
+pub fn is_matching_protected_root_wait_target(
+    target: &str,
+    roots: &[ProtectedRoot],
+    explicit_wait_target: Option<&str>,
+) -> bool {
+    let low = target.trim().to_ascii_lowercase();
+    let Some(label) = low.strip_prefix("external:") else {
+        return false;
+    };
+    if label.is_empty() || !is_protected_root_grant_label(label, roots) {
+        return false;
+    }
+    if let Some(exp) = explicit_wait_target.map(str::trim).filter(|s| !s.is_empty()) {
+        return low == exp.to_ascii_lowercase();
+    }
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ApprovalGrant {
     task_id: String,
     origin_message_id: String,
     roots: Vec<ProtectedRoot>,
     granted_by: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     granted_at_ms: Option<i64>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ApprovalsDoc {
     #[serde(default = "default_schema_version")]
@@ -749,6 +875,282 @@ pub(super) async fn validate_batch(
         }
     }
     Ok(())
+}
+
+fn node_has_tag_ci(node: &Node, want: &str) -> bool {
+    node.tags.iter().any(|t| t.trim().eq_ignore_ascii_case(want))
+}
+
+fn node_is_revoked(node: &Node) -> bool {
+    REVOKED_PRINCIPAL_TAGS.iter().any(|t| node_has_tag_ci(node, t))
+}
+
+fn resolve_human_grant_role_sync(
+    store: &dyn StoreBackend,
+    principal: &str,
+    tenancy: Option<&TenancyMode>,
+    members: &[StoreMember],
+    multi_user: bool,
+) -> Result<(bool, bool), String> {
+    if !is_canonical_human(principal) {
+        return Err(rbac_deny(&format!(
+            "principal '{principal}' must be a canonical human:* principal"
+        )));
+    }
+    if multi_user && principal.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
+        return Err(rbac_deny(&format!(
+            "principal '{principal}' is forbidden on multi-user store for '{PROTECTED_ROOT_APPROVALS_NODE_ID}'"
+        )));
+    }
+    let actor_node = match store.node_get(principal)? {
+        None => None,
+        Some(n) if n.deleted => {
+            return Err(rbac_deny(&format!("actor node '{principal}' is deleted")));
+        }
+        Some(n) if node_is_revoked(&n) => {
+            return Err(rbac_deny(&format!("principal '{principal}' is suspended or revoked")));
+        }
+        Some(n) => Some(n),
+    };
+    if !members.is_empty() {
+        let pk = validate_member_principal(principal).map_err(|e| rbac_deny(&e))?;
+        let Some(member) = members.iter().find(|m| m.principal.trim() == pk) else {
+            return Ok((false, false));
+        };
+        let role = member.parsed_role().map_err(|e| rbac_deny(&e))?;
+        let status = member.parsed_status().map_err(|e| rbac_deny(&e))?;
+        if status != StoreMemberStatus::Active {
+            return Ok((false, false));
+        }
+        return Ok((role == StoreMemberRole::Owner, role == StoreMemberRole::Admin));
+    }
+    if let Some(t) = tenancy {
+        return Ok((tenancy_has_human_owner(t, principal), tenancy_has_human_admin(t, principal)));
+    }
+    let node_owner = actor_node.as_ref().is_some_and(|n| node_has_tag_ci(n, "role:owner"));
+    if multi_user {
+        // Admin authority never comes from a self-mutable `role:admin` tag.
+        return Ok((node_owner, false));
+    }
+    Ok((node_owner || principal.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL), false))
+}
+
+/// Returns `true` when the live [`PROTECTED_ROOT_APPROVALS_NODE_ID`] policy node holds a valid
+/// grant for `spec.task_id` matching `spec.origin_message_id` and covering every root in
+/// `spec.roots`.
+pub fn has_matching_protected_root_grant(
+    store: &dyn StoreBackend,
+    spec: &PolicyGrantSpec,
+) -> Result<bool, String> {
+    spec.validate()?;
+    let Some(node) = store
+        .node_get(PROTECTED_ROOT_APPROVALS_NODE_ID)?
+        .filter(|n| !n.deleted)
+    else {
+        return Ok(false);
+    };
+    let tags = normalize_tags(&node.tags)?;
+    if require_exact_policy_tags(&tags).is_err() {
+        return Ok(false);
+    }
+    let grants = parse_approvals(&node.body)?;
+    let Some(grant) = grants.get(&spec.task_id) else {
+        return Ok(false);
+    };
+    Ok(grant.origin_message_id == spec.origin_message_id
+        && spec.roots.iter().all(|r| grant.roots.contains(r)))
+}
+
+/// Plans the CAS-guarded [`PROTECTED_ROOT_APPROVALS_NODE_ID`] `PutNode` op for step 1 of a
+/// two-step `policy_grant` decision commit, enforcing owner-only `core` authority, pre-existing
+/// human-owned non-external `origin_message_id` matching `task.body.origin_message_id`, and the
+/// no-same-commit mutation invariant against `inbox_id`.
+///
+/// Returns `(precondition, None)` when an existing live grant already covers `spec` verbatim.
+pub(crate) fn plan_protected_root_grant_upsert(
+    store: &dyn StoreBackend,
+    caller: &str,
+    tenancy: Option<&TenancyMode>,
+    inbox_id: &str,
+    spec: &PolicyGrantSpec,
+    now_ms: i64,
+) -> Result<(Precondition, Option<CommitOp>), String> {
+    spec.validate().map_err(|e| rbac_deny(&e))?;
+    let members = super::load_store_members_checked(store).map_err(|e| rbac_deny(&e))?;
+    let resolved_tenancy = resolve_store_tenancy(store, tenancy).map_err(|e| rbac_deny(&e))?;
+    let multi_user = !members.is_empty()
+        || is_multi_user_backend(store).map_err(|e| rbac_deny(&e.to_string()))?
+        || matches!(resolved_tenancy, Some(TenancyMode::MultiUser { .. }));
+    let (is_owner, is_admin) = resolve_human_grant_role_sync(
+        store,
+        caller,
+        resolved_tenancy.as_ref(),
+        &members,
+        multi_user,
+    )?;
+    let has_core = spec.has_core();
+    if has_core && !is_owner {
+        return Err(rbac_deny(&format!(
+            "caller '{caller}' cannot grant 'core' for '{}' (direct human Owner only)",
+            spec.task_id
+        )));
+    }
+    if !is_owner && !is_admin {
+        return Err(rbac_deny(&format!(
+            "caller '{caller}' cannot modify '{PROTECTED_ROOT_APPROVALS_NODE_ID}' (requires direct human Owner or tenancy Admin)"
+        )));
+    }
+
+    let tid = spec.task_id.as_str();
+    let origin_id = spec.origin_message_id.as_str();
+    if inbox_id == tid
+        || inbox_id == origin_id
+        || inbox_id == PROTECTED_ROOT_APPROVALS_NODE_ID
+    {
+        return Err(rbac_deny(&format!(
+            "cannot mutate task '{tid}' or origin message '{origin_id}' in the same commit as '{PROTECTED_ROOT_APPROVALS_NODE_ID}'"
+        )));
+    }
+    let task_node = store
+        .node_get(tid)?
+        .filter(|n| !n.deleted)
+        .ok_or_else(|| rbac_deny(&format!("grant target task '{tid}' does not exist")))?;
+    if !node_has_tag_ci(&task_node, "task") {
+        return Err(rbac_deny(&format!("grant target '{tid}' is not a task node")));
+    }
+    if node_has_tag_ci(&task_node, TAG_ORIGIN_EXTERNAL_STORE) {
+        return Err(rbac_deny(&format!(
+            "grant target task '{tid}' carries '{TAG_ORIGIN_EXTERNAL_STORE}' and cannot receive a protected-root grant"
+        )));
+    }
+    let task_origin = task_node
+        .body
+        .get("origin_message_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if task_origin != Some(origin_id) {
+        return Err(rbac_deny(&format!(
+            "grant origin_message_id '{origin_id}' does not match task '{tid}' origin_message_id"
+        )));
+    }
+
+    let msg_node = store
+        .node_get(origin_id)?
+        .filter(|n| !n.deleted)
+        .ok_or_else(|| {
+            rbac_deny(&format!(
+                "grant origin_message_id '{origin_id}' for '{tid}' does not exist"
+            ))
+        })?;
+    if !node_has_tag_ci(&msg_node, "message") {
+        return Err(rbac_deny(&format!(
+            "grant origin_message_id '{origin_id}' for '{tid}' is not a message node"
+        )));
+    }
+    if node_has_tag_ci(&msg_node, TAG_ORIGIN_EXTERNAL_STORE) {
+        return Err(rbac_deny(&format!(
+            "grant origin_message_id '{origin_id}' for '{tid}' carries '{TAG_ORIGIN_EXTERNAL_STORE}' and cannot authorize a protected-root grant"
+        )));
+    }
+    let msg_owner = msg_node.owner.trim();
+    if inbox_id == msg_owner {
+        return Err(rbac_deny(&format!(
+            "cannot mutate origin message owner node '{msg_owner}' in the same commit as '{PROTECTED_ROOT_APPROVALS_NODE_ID}'"
+        )));
+    }
+    let (owner_is_owner, owner_is_admin) = resolve_human_grant_role_sync(
+        store,
+        msg_owner,
+        resolved_tenancy.as_ref(),
+        &members,
+        multi_user,
+    )
+    .map_err(|e| {
+        rbac_deny(&format!(
+            "grant origin_message_id '{origin_id}' for '{tid}' owner '{msg_owner}' rejected: {e}"
+        ))
+    })?;
+    if multi_user && !(owner_is_owner || (!has_core && owner_is_admin)) {
+        let required = if has_core { "Owner" } else { "Owner or Admin" };
+        return Err(rbac_deny(&format!(
+            "grant origin_message_id '{origin_id}' for '{tid}' owner '{msg_owner}' must be an active {required} on multi-user store"
+        )));
+    }
+
+    let raw_existing = store.node_get(PROTECTED_ROOT_APPROVALS_NODE_ID)?;
+    let (expected_version, policy_owner, mut grants) = match raw_existing {
+        None => (0, caller.to_string(), BTreeMap::new()),
+        Some(node) if node.deleted => (node.version, caller.to_string(), BTreeMap::new()),
+        Some(node) => {
+            let parsed = parse_approvals(&node.body).map_err(|e| {
+                rbac_deny(&format!(
+                    "existing '{PROTECTED_ROOT_APPROVALS_NODE_ID}' is malformed: {e}"
+                ))
+            })?;
+            let tags = normalize_tags(&node.tags).map_err(|e| rbac_deny(&e))?;
+            require_exact_policy_tags(&tags)?;
+            let owner = if node.owner.trim().is_empty() {
+                caller.to_string()
+            } else {
+                node.owner.trim().to_string()
+            };
+            (node.version, owner, parsed)
+        }
+    };
+    let pre = Precondition::NodeVersion {
+        id: PROTECTED_ROOT_APPROVALS_NODE_ID.to_string(),
+        expected: expected_version,
+    };
+    let mut merged_roots: BTreeSet<ProtectedRoot> = spec.roots.iter().copied().collect();
+    if let Some(prev) = grants.get(tid) {
+        if prev.origin_message_id == origin_id
+            && spec.roots.iter().all(|r| prev.roots.contains(r))
+        {
+            return Ok((pre, None));
+        }
+        if prev.roots.contains(&ProtectedRoot::Core) && !is_owner {
+            return Err(rbac_deny(&format!(
+                "caller '{caller}' cannot modify or remove 'core' grant for '{tid}' (direct human Owner only)"
+            )));
+        }
+        if prev.origin_message_id == origin_id {
+            merged_roots.extend(prev.roots.iter().copied());
+        }
+    }
+    grants.insert(
+        tid.to_string(),
+        ApprovalGrant {
+            task_id: tid.to_string(),
+            origin_message_id: origin_id.to_string(),
+            roots: merged_roots.into_iter().collect(),
+            granted_by: caller.to_string(),
+            reason: spec
+                .reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            granted_at_ms: Some(now_ms.max(0)),
+        },
+    );
+    if grants.len() > MAX_GRANTS {
+        return Err(rbac_deny(&format!(
+            "'{PROTECTED_ROOT_APPROVALS_NODE_ID}' exceeds maximum of {MAX_GRANTS} grants"
+        )));
+    }
+    let doc = ApprovalsDoc {
+        schema_version: SCHEMA_VERSION,
+        grants: grants.into_values().collect(),
+    };
+    let body = serde_json::to_value(&doc).map_err(|e| e.to_string())?;
+    let op = CommitOp::PutNode {
+        id: Some(PROTECTED_ROOT_APPROVALS_NODE_ID.to_string()),
+        tags: vec![POLICY_KIND_TAG.to_string()],
+        owner: policy_owner,
+        body,
+    };
+    Ok((pre, Some(op)))
 }
 
 #[cfg(test)]
