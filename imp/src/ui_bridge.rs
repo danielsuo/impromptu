@@ -479,6 +479,14 @@ async fn run_static_ui_plan(
         serde_json::to_value(host.stores()).unwrap_or(serde_json::Value::Array(Vec::new()));
     let store_count = host.stores().len();
     let app = host.router();
+    #[cfg(all(
+        feature = "pkg-store",
+        feature = "pkg-store-http",
+        feature = "pkg-postgres-store",
+        feature = "pkg-services",
+        feature = "pkg-swarm",
+    ))]
+    let app = colocated::apply_supervised_proxy_policy(app, &plan, &addrs, explicit_config)?;
 
     let listener = TcpListener::bind(addrs.as_slice())
         .await
@@ -913,6 +921,28 @@ mod colocated {
             }
         }
         resp
+    }
+
+    pub(super) fn apply_supervised_proxy_policy(
+        app: axum::Router,
+        plan: &impromptu::StaticUiServePlan,
+        addrs: &[SocketAddr],
+        explicit_config: Option<&Path>,
+    ) -> Result<axum::Router, String> {
+        let has_env_ui_token = impromptu_ui::resolve_ui_auth_token(None, Some(Path::new("/dev/null")))
+            .ok()
+            .flatten()
+            .is_some();
+        let Some(policy) = impromptu::store_server::resolve_supervised_static_ui_policy(
+            plan,
+            addrs,
+            explicit_config,
+            has_env_ui_token,
+        )?
+        else {
+            return Ok(app);
+        };
+        Ok(app.layer(middleware::from_fn_with_state(policy, colocated_proxy_middleware)))
     }
 
     async fn start_colocated_ui(

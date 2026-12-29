@@ -17,7 +17,7 @@ use reqwest::{redirect::Policy, Client, StatusCode};
 use serde_json::Value;
 use std::fs;
 use std::io::{BufRead, BufReader};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
@@ -130,16 +130,71 @@ async fn zero_config_bootstrap_creates_private_dirs_secrets_and_is_idempotent() 
     let auth_toml = fs::read_to_string(&layout.store_auth_config_path).unwrap();
     assert!(!auth_toml.contains(first.owner_token.as_str()), "store_auth.toml must store digests only");
     assert!(!auth_toml.contains(first.agent_token.as_str()), "store_auth.toml must store digests only");
+    assert!(auth_toml.contains("instance_id = \"inst_"), "store_auth.toml must persist instance_id: {auth_toml}");
     assert!(auth_toml.contains("human:owner"));
     assert!(auth_toml.contains("agent:lead"));
+    let auth_meta_before = fs::metadata(&layout.store_auth_config_path).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
 
-    // 2. Second run: 100% idempotent, preserves exact secrets & existing files.
+    // 2. Second run: 100% idempotent, preserves exact secrets & store_auth.toml bytes/inode/mtime.
     let second = bootstrap_zero_config(&layout).await.expect("second bootstrap");
     assert!(!second.report.local_auth_secret_created);
     assert!(!second.report.agent_auth_secret_created);
     assert_eq!(second.owner_token.as_str(), first.owner_token.as_str());
     assert_eq!(second.agent_token.as_str(), first.agent_token.as_str());
     assert_eq!(second.report.store_seeded_created, 0);
+    assert_eq!(fs::read_to_string(&layout.store_auth_config_path).unwrap(), auth_toml);
+    let auth_meta_after = fs::metadata(&layout.store_auth_config_path).unwrap();
+    assert_eq!(auth_meta_after.ino(), auth_meta_before.ino(), "store_auth.toml must not be rewritten when unchanged");
+    assert_eq!(auth_meta_after.modified().unwrap(), auth_meta_before.modified().unwrap());
+}
+
+#[tokio::test]
+async fn store_auth_toml_preserves_extra_entries_upgrades_legacy_and_fails_closed() {
+    let tmp = TempDir::new().expect("tempdir");
+    let layout = test_layout(tmp.path());
+    let _first = bootstrap_zero_config(&layout).await.expect("first bootstrap");
+
+    // Simulate a pre-fix store_auth.toml (no instance_id) plus an extra operator token.
+    let orig = fs::read_to_string(&layout.store_auth_config_path).unwrap();
+    let mut legacy: String = orig
+        .lines()
+        .filter(|l| !l.starts_with("instance_id"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let extra_digest = "b".repeat(64);
+    legacy.push_str(&format!(
+        "\n[[tokens]]\nprincipal = \"human:alice\"\nscope = \"peer\"\ndigest_sha256 = \"{extra_digest}\"\n"
+    ));
+    fs::write(&layout.store_auth_config_path, &legacy).unwrap();
+
+    let _upgraded = bootstrap_zero_config(&layout).await.expect("upgrade legacy store_auth.toml");
+    let after_upgrade = fs::read_to_string(&layout.store_auth_config_path).unwrap();
+    assert!(after_upgrade.contains("instance_id = \"inst_"), "missing instance_id: {after_upgrade}");
+    assert!(after_upgrade.contains("human:alice"), "extra token clobbered: {after_upgrade}");
+    assert!(after_upgrade.contains(&extra_digest), "extra digest clobbered: {after_upgrade}");
+    let meta1 = fs::metadata(&layout.store_auth_config_path).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+
+    // Re-running leaves the upgraded file completely untouched (same bytes, inode, mtime).
+    let _again = bootstrap_zero_config(&layout).await.expect("re-run after upgrade");
+    assert_eq!(fs::read_to_string(&layout.store_auth_config_path).unwrap(), after_upgrade);
+    let meta2 = fs::metadata(&layout.store_auth_config_path).unwrap();
+    assert_eq!(meta2.ino(), meta1.ino());
+    assert_eq!(meta2.modified().unwrap(), meta1.modified().unwrap());
+
+    // Corrupt TOML fails closed instead of silently overwriting.
+    fs::write(&layout.store_auth_config_path, "not = [valid toml").unwrap();
+    let err = bootstrap_zero_config(&layout).await.expect_err("corrupt store_auth.toml must fail");
+    assert!(err.contains("invalid store auth config"), "unexpected err: {err}");
+
+    // Symlink store_auth.toml fails closed.
+    fs::remove_file(&layout.store_auth_config_path).unwrap();
+    let target = tmp.path().join("outside_auth.toml");
+    fs::write(&target, &after_upgrade).unwrap();
+    std::os::unix::fs::symlink(&target, &layout.store_auth_config_path).unwrap();
+    let sym_err = bootstrap_zero_config(&layout).await.expect_err("symlink store_auth.toml must fail");
+    assert!(sym_err.contains("non-symlink"), "unexpected err: {sym_err}");
 }
 
 #[test]
@@ -564,4 +619,429 @@ fn supervise_runner_rejects_non_loopback_bind() {
     .err()
     .expect("non-loopback bind must be rejected");
     assert!(err.contains("non-loopback"), "unexpected err: {err}");
+}
+
+fn spawn_imp_up_ready(
+    imp_bin: &Path,
+    home: &Path,
+    cfg_home: &Path,
+    state_home: &Path,
+    data_dir: &Path,
+    port: u16,
+    stderr_log: &Path,
+) -> (std::process::Child, Value) {
+    let stderr_file = fs::File::create(stderr_log).unwrap();
+    let mut cmd = Command::new(imp_bin);
+    cmd.env("HOME", home)
+        .env("XDG_CONFIG_HOME", cfg_home)
+        .env("XDG_STATE_HOME", state_home)
+        .args([
+            "--output-format",
+            "jsonl",
+            "up",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--port",
+            &port.to_string(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(stderr_file));
+    for key in [
+        "IMP_CONFIG_PATH",
+        "IMP_STORE_PATH",
+        "IMP_STORE_TARGET",
+        "IMP_STORE_SOCKET",
+        "IMP_UI_TOKEN",
+        "IMP_UI_AUTH_TOKEN",
+        "IMP_MULTI_USER",
+        "IMP_SUPERVISOR_OWNER_TOKEN",
+        "IMP_SUPERVISOR_LOOPBACK_PROXY",
+        "IMP_SUPERVISOR_DEVICE_AUTH_DIR",
+    ] {
+        cmd.env_remove(key);
+    }
+    let mut child = cmd.spawn().expect("spawn imp up");
+    let stdout = child.stdout.take().expect("stdout");
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                    let _ = tx.send(v);
+                }
+            }
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let ready = loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !rem.is_zero(),
+            "timed out waiting for imp up triad_ready; stderr={}",
+            fs::read_to_string(stderr_log).unwrap_or_default()
+        );
+        match rx.recv_timeout(rem) {
+            Ok(v) if v["event"] == "triad_ready" => break v,
+            Ok(_) => continue,
+            Err(e) => {
+                let status = child.try_wait();
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "imp up closed before triad_ready ({e}, status={status:?}); stderr={}",
+                    fs::read_to_string(stderr_log).unwrap_or_default()
+                );
+            }
+        }
+    };
+    (child, ready)
+}
+
+async fn shutdown_imp_up(mut child: std::process::Child, sock_path: &Path) {
+    let sd = send_supervise_request(sock_path, &SuperviseRequest::Shutdown).await.unwrap();
+    assert!(sd.ok);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("imp up did not exit cleanly after shutdown");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(status.success(), "expected clean exit 0, got {status}");
+}
+
+async fn assert_loopback_primary_authed(client: &Client, ui_url: &str, port: u16) {
+    for host in [format!("127.0.0.1:{port}"), format!("localhost:{port}")] {
+        let origin = format!("http://{host}");
+        let status_res = client
+            .get(format!("{ui_url}/stores/primary/api/auth/status"))
+            .header("host", &host)
+            .header("sec-fetch-site", "same-origin")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(status_res.status(), StatusCode::OK, "auth/status for {host}");
+        let status_json: Value = status_res.json().await.unwrap();
+        assert_eq!(status_json["authenticated"], true);
+        assert_eq!(status_json["principal"], "human:owner");
+
+        let read_res = client
+            .post(format!("{ui_url}/stores/primary/api/v1/read"))
+            .header("host", &host)
+            .header("origin", &origin)
+            .header("sec-fetch-site", "same-origin")
+            .json(&serde_json::json!({ "op": "read", "read": "SyncMeta" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(read_res.status(), StatusCode::OK, "v1/read for {host}");
+
+        let query_res = client
+            .post(format!("{ui_url}/stores/primary/api/v1/query"))
+            .header("host", &host)
+            .header("origin", &origin)
+            .header("sec-fetch-site", "same-origin")
+            .json(&serde_json::json!({ "op": "tagged_page", "query": { "tag": "message", "limit": 10 } }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(query_res.status(), StatusCode::OK, "v1/query for {host}");
+
+        let sse_res = client
+            .get(format!("{ui_url}/stores/primary/api/v1/events?schema_version=1"))
+            .header("host", &host)
+            .header("sec-fetch-site", "same-origin")
+            .header("accept", "text/event-stream")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sse_res.status(), StatusCode::OK, "v1/events for {host}");
+        drop(sse_res);
+    }
+}
+
+#[tokio::test]
+async fn imp_up_restart_preserves_store_auth_and_loopback_proxy_auth() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let cfg_home = tmp.path().join("xdg_config");
+    let state_home = tmp.path().join("xdg_state");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&cfg_home).unwrap();
+    fs::create_dir_all(&state_home).unwrap();
+    let imp_bin = common::find_imp_binary();
+    let client = http_client();
+
+    let (child1, ready1) = spawn_imp_up_ready(
+        &imp_bin,
+        &home,
+        &cfg_home,
+        &state_home,
+        &data_dir,
+        0,
+        &tmp.path().join("up1.stderr.log"),
+    );
+    let ui_url1 = ready1["ui_url"].as_str().unwrap().to_string();
+    let store_url1 = ready1["store_url"].as_str().unwrap().to_string();
+    let sock1 = PathBuf::from(ready1["supervise_sock"].as_str().unwrap());
+    let port: u16 = ui_url1.rsplit(':').next().unwrap().parse().unwrap();
+
+    // Direct store remains fail-closed without bearer.
+    assert_eq!(
+        client.get(format!("{store_url1}/api/auth/status")).send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Owner secret is never passed in `imp ui` argv.
+    let owner_secret = fs::read_to_string(data_dir.join("run/local_auth_secret")).unwrap();
+    let owner_secret = owner_secret.trim();
+    let ps = send_supervise_request(&sock1, &SuperviseRequest::Ps).await.unwrap();
+    let ui_pid = ps.processes.unwrap().into_iter().find(|p| p.name == "ui").unwrap().pid.unwrap();
+    if let Ok(cmdline) = fs::read(format!("/proc/{ui_pid}/cmdline")) {
+        assert!(
+            !String::from_utf8_lossy(&cmdline).contains(owner_secret),
+            "owner token must never appear in imp ui argv"
+        );
+    }
+
+    // Both 127.0.0.1 and localhost succeed across auth/status, read, query, and SSE events.
+    assert_loopback_primary_authed(&client, &ui_url1, port).await;
+
+    // Cross-origin POST and Funnel ingress are rejected 403; stale auth cookie
+    // never gets auto_bearer (401); same-origin POST /api/auth/logout clears it with Max-Age=0.
+    assert_eq!(
+        client
+            .post(format!("{ui_url1}/stores/primary/api/v1/read"))
+            .header("host", format!("localhost:{port}"))
+            .header("origin", "https://evil.example")
+            .json(&serde_json::json!({ "op": "read", "read": "SyncMeta" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .get(format!("{ui_url1}/stores/primary/api/auth/status"))
+            .header("host", format!("localhost:{port}"))
+            .header("tailscale-funnel-request", "1")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .get(format!("{ui_url1}/stores/primary/api/auth/status"))
+            .header("host", format!("localhost:{port}"))
+            .header("cookie", "imp_ui_device=stale-cookie-value")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let logout_res = client
+        .post(format!("{ui_url1}/stores/primary/api/auth/logout"))
+        .header("host", format!("localhost:{port}"))
+        .header("origin", format!("http://localhost:{port}"))
+        .header("cookie", "imp_ui_device=stale-cookie-value")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout_res.status(), StatusCode::OK);
+    assert!(
+        logout_res
+            .headers()
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|s| s.contains("imp_ui_device=") && s.contains("Max-Age=0")),
+        "logout must expire stale imp_ui_device cookie"
+    );
+
+    let hello1: Value =
+        client.get(format!("{ui_url1}/stores/primary/api/hello")).send().await.unwrap().json().await.unwrap();
+    let iid1 = hello1["instance_id"].as_str().expect("instance_id").to_string();
+    let auth_path = data_dir.join("run/store_auth.toml");
+    let auth_bytes1 = fs::read_to_string(&auth_path).unwrap();
+    let auth_meta1 = fs::metadata(&auth_path).unwrap();
+
+    shutdown_imp_up(child1, &sock1).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Restart on the same data_dir & port: store_auth.toml & instance_id stay identical, 0 401s.
+    let (child2, ready2) = spawn_imp_up_ready(
+        &imp_bin,
+        &home,
+        &cfg_home,
+        &state_home,
+        &data_dir,
+        port,
+        &tmp.path().join("up2.stderr.log"),
+    );
+    let ui_url2 = ready2["ui_url"].as_str().unwrap().to_string();
+    let sock2 = PathBuf::from(ready2["supervise_sock"].as_str().unwrap());
+    assert_eq!(fs::read_to_string(&auth_path).unwrap(), auth_bytes1);
+    let auth_meta2 = fs::metadata(&auth_path).unwrap();
+    assert_eq!(auth_meta2.ino(), auth_meta1.ino(), "restart must not rewrite store_auth.toml");
+    assert_eq!(auth_meta2.modified().unwrap(), auth_meta1.modified().unwrap());
+
+    let hello2: Value =
+        client.get(format!("{ui_url2}/stores/primary/api/hello")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(hello2["instance_id"].as_str(), Some(iid1.as_str()), "instance_id must survive restart");
+    assert_loopback_primary_authed(&client, &ui_url2, port).await;
+
+    shutdown_imp_up(child2, &sock2).await;
+}
+
+#[tokio::test]
+async fn imp_up_device_auth_fails_closed_and_persists_paired_cookie_across_restart() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let cfg_home = tmp.path().join("xdg_config");
+    let state_home = tmp.path().join("xdg_state");
+    let data_dir = tmp.path().join("data");
+    let auth_dir = tmp.path().join("auth");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(cfg_home.join("impromptu")).unwrap();
+    fs::create_dir_all(&state_home).unwrap();
+    fs::write(
+        cfg_home.join("impromptu/config.toml"),
+        format!("[ui]\ndevice_auth = true\nauth_dir = {:?}\n", auth_dir.display().to_string()),
+    )
+    .unwrap();
+    let imp_bin = common::find_imp_binary();
+    let client = http_client();
+
+    let (child1, ready1) = spawn_imp_up_ready(
+        &imp_bin,
+        &home,
+        &cfg_home,
+        &state_home,
+        &data_dir,
+        0,
+        &tmp.path().join("dev1.stderr.log"),
+    );
+    let ui_url1 = ready1["ui_url"].as_str().unwrap().to_string();
+    let sock1 = PathBuf::from(ready1["supervise_sock"].as_str().unwrap());
+    let port: u16 = ui_url1.rsplit(':').next().unwrap().parse().unwrap();
+
+    // device_auth = true MUST NOT auto-inject owner_token.
+    assert_eq!(
+        client
+            .get(format!("{ui_url1}/stores/primary/api/auth/status"))
+            .header("host", format!("localhost:{port}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Mint a pairing code and exchange it via same-origin /stores/primary/api/auth/pair/web.
+    let owner_secret = fs::read_to_string(data_dir.join("run/local_auth_secret")).unwrap();
+    let start_res = client
+        .post(format!("{ui_url1}/stores/primary/api/auth/pair/start"))
+        .header("host", format!("localhost:{port}"))
+        .bearer_auth(owner_secret.trim())
+        .json(&serde_json::json!({ "label": "Chrome localhost" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start_res.status(), StatusCode::OK, "pair/start should succeed with DeviceAuthStore wired");
+    let start_json: Value = start_res.json().await.unwrap();
+    let code = start_json["code"].as_str().expect("pairing code").to_string();
+    let pair_iid = start_json["instance_id"].as_str().expect("pair instance_id").to_string();
+
+    let hello1: Value =
+        client.get(format!("{ui_url1}/stores/primary/api/hello")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(hello1["instance_id"].as_str(), Some(pair_iid.as_str()));
+
+    let web_res = client
+        .post(format!("{ui_url1}/stores/primary/api/auth/pair/web"))
+        .header("host", format!("localhost:{port}"))
+        .header("origin", format!("http://localhost:{port}"))
+        .json(&serde_json::json!({
+            "code": code,
+            "device_label": "Chrome localhost",
+            "platform": "web"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(web_res.status(), StatusCode::OK, "pair/web should succeed");
+    let cookie_pair = web_res
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|s| s.starts_with("imp_ui_device="))
+        .expect("imp_ui_device Set-Cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    assert_eq!(
+        client
+            .get(format!("{ui_url1}/stores/primary/api/auth/status"))
+            .header("host", format!("localhost:{port}"))
+            .header("cookie", &cookie_pair)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    shutdown_imp_up(child1, &sock1).await;
+
+    // Restart: paired browser cookie continues to authenticate with 0 401s.
+    let (child2, ready2) = spawn_imp_up_ready(
+        &imp_bin,
+        &home,
+        &cfg_home,
+        &state_home,
+        &data_dir,
+        port,
+        &tmp.path().join("dev2.stderr.log"),
+    );
+    let ui_url2 = ready2["ui_url"].as_str().unwrap().to_string();
+    let sock2 = PathBuf::from(ready2["supervise_sock"].as_str().unwrap());
+    assert_eq!(
+        client
+            .get(format!("{ui_url2}/stores/primary/api/auth/status"))
+            .header("host", format!("localhost:{port}"))
+            .header("cookie", &cookie_pair)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .post(format!("{ui_url2}/stores/primary/api/v1/read"))
+            .header("host", format!("localhost:{port}"))
+            .header("origin", format!("http://localhost:{port}"))
+            .header("cookie", &cookie_pair)
+            .json(&serde_json::json!({ "op": "read", "read": "SyncMeta" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    shutdown_imp_up(child2, &sock2).await;
 }

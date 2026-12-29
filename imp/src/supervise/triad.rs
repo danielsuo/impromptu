@@ -4,10 +4,12 @@
 
 use super::{
     ensure_private_dir_strict, ManagedProcSnapshot, SuperviseLayout, AGENT_READY_TIMEOUT,
-    CHILD_GRACE_STOP_TIMEOUT, ENV_SUPERVISOR_AGENT_TOKEN, ENV_UPGRADE_SUPERVISOR_SOCK,
+    CHILD_GRACE_STOP_TIMEOUT, ENV_SUPERVISOR_AGENT_TOKEN, ENV_SUPERVISOR_DEVICE_AUTH_DIR,
+    ENV_SUPERVISOR_LOOPBACK_PROXY, ENV_SUPERVISOR_OWNER_TOKEN, ENV_UPGRADE_SUPERVISOR_SOCK,
     MAX_RESTARTS_IN_WINDOW, RESTART_WINDOW, STATE_READYZ_TIMEOUT, UI_READYZ_TIMEOUT,
 };
 use crate::runtime::{write_file_atomic_mode, ChildProcessGroup};
+use impromptu_core::pkg::runtime::is_loopback_host;
 use impromptu_core::tool::ChildStdio;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -208,6 +210,10 @@ pub(super) fn spawn_state_process(
     layout: &SuperviseLayout,
     restarts: u64,
 ) -> Result<(ManagedChild, String), String> {
+    let auth_mode = crate::store_server::resolve_supervised_auth_mode(
+        layout.config_path.as_deref(),
+        &layout.config_dir,
+    )?;
     let mut cmd = Command::new(imp_bin);
     if let Some(ref cfg) = layout.config_path {
         cmd.arg("--config").arg(cfg);
@@ -224,7 +230,14 @@ pub(super) fn spawn_state_process(
         &layout.store_auth_config_path.to_string_lossy(),
         "--output-format",
         "jsonl",
-    ]);
+    ])
+    .env_remove(ENV_SUPERVISOR_OWNER_TOKEN)
+    .env_remove(ENV_SUPERVISOR_LOOPBACK_PROXY);
+    if let Some(ref dir) = auth_mode.device_auth_dir {
+        cmd.env(ENV_SUPERVISOR_DEVICE_AUTH_DIR, dir);
+    } else {
+        cmd.env_remove(ENV_SUPERVISOR_DEVICE_AUTH_DIR);
+    }
 
     let log_path = layout.logs_dir.join("state.log");
     let (child, banner) = spawn_and_await_json_banner(
@@ -247,11 +260,19 @@ pub(super) fn spawn_ui_process(
     imp_bin: &Path,
     layout: &SuperviseLayout,
     store_url: &str,
+    owner_token: Option<&str>,
     restarts: u64,
 ) -> Result<(ManagedChild, String), String> {
+    let auth_mode = crate::store_server::resolve_supervised_auth_mode(
+        layout.config_path.as_deref(),
+        &layout.config_dir,
+    )?;
     let listen = format!("{}:{}", layout.ui_bind, layout.ui_port);
     let store_kv = format!("primary={store_url}");
     let mut cmd = Command::new(imp_bin);
+    if let Some(ref cfg) = layout.config_path {
+        cmd.arg("--config").arg(cfg);
+    }
     cmd.args([
         "--output-format",
         "jsonl",
@@ -263,7 +284,16 @@ pub(super) fn spawn_ui_process(
         "--default-store",
         "primary",
         "--same-origin-proxy",
-    ]);
+    ])
+    .env(ENV_SUPERVISOR_LOOPBACK_PROXY, "1")
+    .env_remove(ENV_SUPERVISOR_DEVICE_AUTH_DIR);
+    if let Some(tok) =
+        owner_token.filter(|_| auth_mode.allow_auto_bearer && is_loopback_host(&layout.ui_bind))
+    {
+        cmd.env(ENV_SUPERVISOR_OWNER_TOKEN, tok);
+    } else {
+        cmd.env_remove(ENV_SUPERVISOR_OWNER_TOKEN);
+    }
 
     let log_path = layout.logs_dir.join("ui.log");
     let (child, banner) = spawn_and_await_json_banner(
@@ -318,7 +348,10 @@ pub(super) fn spawn_agent_process(
         "--keep-alive",
     ])
     .env(ENV_SUPERVISOR_AGENT_TOKEN, agent_token)
-    .env(ENV_UPGRADE_SUPERVISOR_SOCK, &layout.supervise_sock);
+    .env(ENV_UPGRADE_SUPERVISOR_SOCK, &layout.supervise_sock)
+    .env_remove(ENV_SUPERVISOR_OWNER_TOKEN)
+    .env_remove(ENV_SUPERVISOR_LOOPBACK_PROXY)
+    .env_remove(ENV_SUPERVISOR_DEVICE_AUTH_DIR);
 
     let log_path = layout.logs_dir.join("agent.log");
     let (mut child, _banner) = spawn_and_await_json_banner(

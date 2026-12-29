@@ -596,4 +596,62 @@ describe('ui/core/sw.ts DENY_RE /stores/ & /config.json bypass (INV-TOPO-15)', (
       'SW must bypass basePath-prefixed /config.json',
     );
   });
+
+  it('sw.ts handleFetch converts offline/restart fetch rejections into 503 no-store without rejecting or purging auth', async () => {
+    const { createSwController } = await import('../core/sw.ts');
+    const puts: string[] = [];
+    const msgs: Array<{ type: string }> = [];
+    const mockCache = {
+      match: async () => undefined,
+      put: async (k: RequestInfo | URL) => { puts.push(String(k)); },
+      delete: async () => false,
+      keys: async () => [],
+    };
+    const mockCaches = {
+      keys: async () => [],
+      has: async () => false,
+      delete: async () => false,
+      open: async () => mockCache,
+      match: async () => undefined,
+    };
+    let syncThrow = false;
+    const sw = createSwController({
+      caches: mockCaches as unknown as CacheStorage,
+      origin: 'https://imp.example.test',
+      basePath: '',
+      broadcast: (m) => msgs.push(m),
+      notifyClient: (_id, m) => msgs.push(m),
+      fetch: (() => {
+        if (syncThrow) throw new TypeError('Failed to fetch');
+        return Promise.reject(new TypeError('Failed to fetch'));
+      }) as typeof fetch,
+    });
+
+    const assetRes = await sw.handleFetch(new Request('https://imp.example.test/assets/0123456789abcdef/app.js'), 'c1');
+    assert.equal(assetRes?.status, 503);
+    assert.equal(assetRes?.headers.get('cache-control'), 'no-store');
+
+    syncThrow = true;
+    const syncRes = await sw.handleFetch(new Request('https://imp.example.test/assets/0123456789abcdef/chunk.css'), 'c1');
+    assert.equal(syncRes?.status, 503);
+    assert.equal(syncRes?.headers.get('cache-control'), 'no-store');
+    syncThrow = false;
+
+    const navReq = new Request('https://imp.example.test/chat');
+    Object.defineProperty(navReq, 'mode', { value: 'navigate' });
+    const navRes = await sw.handleFetch(navReq, '', 'c2', Promise.reject(new TypeError('preload failed')));
+    assert.equal(navRes?.status, 503);
+    assert.equal(navRes?.headers.get('cache-control'), 'no-store');
+
+    assert.deepEqual(puts, [], '503 offline responses must never be cached');
+    assert.deepEqual(msgs, [], '503 offline responses must not emit VERSION_MISS or AUTH_PURGED');
+    assert.equal(sw.handleFetch(new Request('https://imp.example.test/stores/primary/api/v1/read')), null);
+    assert.equal(sw.handleFetch(new Request('https://imp.example.test/api/auth/status')), null);
+
+    // Offline logout still purges auth and resolves to 503 instead of rejecting respondWith.
+    const logoutRes = await sw.handleFetch(new Request('https://imp.example.test/api/auth/logout', { method: 'POST' }));
+    assert.equal(logoutRes?.status, 503);
+    assert.equal(logoutRes?.headers.get('cache-control'), 'no-store');
+    assert.ok(msgs.some((m) => m.type === 'AUTH_PURGED'));
+  });
 });

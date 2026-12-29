@@ -13,7 +13,7 @@ use crate::store_cli::{run_store_seed_command, StoreSubcommand};
 use async_trait::async_trait;
 use clap::{Args, Parser};
 use crate::runtime::{spawn_signal_shutdown, try_load_config_section};
-use crate::ui_static::{is_valid_static_store_id, StaticUiStoreConfig};
+use crate::ui_static::{is_valid_static_store_id, StaticUiServePlan, StaticUiStoreConfig};
 use impromptu_core::child::is_die_with_parent_enabled;
 use impromptu_core::config::is_loopback_host;
 use impromptu_core::lock_or_recover;
@@ -882,7 +882,7 @@ fn parse_auth_config_file(path: &Path) -> Result<StoreHttpAuthFile, String> {
     }
 }
 
-fn validate_instance_id(raw: Option<&str>) -> Result<String, String> {
+pub(crate) fn validate_instance_id(raw: Option<&str>) -> Result<String, String> {
     let Some(id) = non_empty_trimmed(raw) else {
         return generate_instance_id();
     };
@@ -1740,14 +1740,32 @@ pub async fn start_store_http_server_with(
         Arc::new(impromptu_store::DeclarativePolicyEngine::new()).read_authorizer()
     });
 
-    let server = StoreHttpServer::from_store(store)
+    let device_store =
+        if let Some(raw_dir) = read_non_empty_env(crate::supervise::ENV_SUPERVISOR_DEVICE_AUTH_DIR)
+        {
+            let mut store_paths: Vec<&Path> = Vec::new();
+            if let Some(sp) = opts.store_path {
+                let s = sp.to_string_lossy();
+                if !s.trim().is_empty() && !is_memory_target(&s) && !is_remote_store_target(&s) {
+                    store_paths.push(sp);
+                }
+            }
+            Some(DeviceAuthStore::open_outside_stores(Path::new(raw_dir.as_str()), &store_paths)?)
+        } else {
+            None
+        };
+
+    let mut builder = StoreHttpServer::from_store(store)
         .config(http_cfg)
         .server_auth(server_auth)
         .read_authorizer(read_auth)
         .auth_backend(auth_backend)
         .role(ServerRole::store())
-        .server_version(crate::build_version())
-        .build()?;
+        .server_version(crate::build_version());
+    if let Some(dev) = device_store {
+        builder = builder.device_auth(dev);
+    }
+    let server = builder.build()?;
 
     let listener = TcpListener::bind(bind_addrs.as_slice())
         .await
@@ -2410,7 +2428,238 @@ fn verify_same_origin(
     Ok(false)
 }
 
+#[derive(Default, Deserialize)]
+struct SupervisedUiAuthSection {
+    #[serde(default)]
+    device_auth: Option<bool>,
+    #[serde(default)]
+    allow_remote: Option<bool>,
+    #[serde(default)]
+    auth_token: Option<String>,
+    #[serde(default)]
+    auth_dir: Option<String>,
+    #[serde(default)]
+    trusted_proxies: Vec<String>,
+}
+
+/// Resolved auth posture for an `imp up`-supervised loopback triad.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupervisedAuthMode {
+    /// Whether `imp ui` may inject the supervisor's persistent loopback owner
+    /// bearer on verified same-origin loopback requests (mirrors colocated `imp ui`).
+    pub allow_auto_bearer: bool,
+    /// Persistent `DeviceAuthStore` directory when `[ui].device_auth = true`.
+    pub device_auth_dir: Option<PathBuf>,
+    /// Configured `[ui].trusted_proxies` (applied only when `allow_auto_bearer` is `false`).
+    pub trusted_proxies: Vec<String>,
+    /// Lowercased `[store.http.auth.proxy].header` when proxy identity auth is enabled.
+    pub proxy_auth_header: Option<String>,
+}
+
+/// Resolves whether an `imp up` loopback triad may use same-origin loopback
+/// `auto_bearer` injection, failing closed whenever explicit auth, remote
+/// access, external Store auth, or multi-user tenancy is configured.
+pub fn resolve_supervised_auth_mode(
+    config_path: Option<&Path>,
+    default_config_dir: &Path,
+) -> Result<SupervisedAuthMode, String> {
+    // The `imp` binary's UI bridge also checks `impromptu_ui::resolve_ui_auth_token`
+    // (covering the UI-owned env alias) and passes `has_env_ui_token` into
+    // `resolve_supervised_static_ui_policy`.
+    let env_has_ui_token = read_non_empty_env("IMP_UI_AUTH_TOKEN").is_some();
+    let env_multi_user = read_non_empty_env("IMP_MULTI_USER")
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    resolve_supervised_auth_mode_with_env(
+        config_path,
+        default_config_dir,
+        env_has_ui_token,
+        env_multi_user,
+    )
+}
+
+pub(crate) fn resolve_supervised_auth_mode_with_env(
+    config_path: Option<&Path>,
+    default_config_dir: &Path,
+    env_has_ui_token: bool,
+    env_multi_user: bool,
+) -> Result<SupervisedAuthMode, String> {
+    let (ui_sec, http_cfg) = match config_path {
+        Some(p) => (
+            try_load_config_section::<SupervisedUiAuthSection>(p, "ui")?,
+            try_load_config_section::<StoreHttpConfig>(p, "store.http")?,
+        ),
+        None => (SupervisedUiAuthSection::default(), StoreHttpConfig::default()),
+    };
+    let device_auth = ui_sec.device_auth.unwrap_or(false);
+    let allow_remote = ui_sec.allow_remote.unwrap_or(false);
+    let has_auth_token = env_has_ui_token || non_empty_trimmed(ui_sec.auth_token.as_deref()).is_some();
+    let any_external_auth = http_cfg.auth.oidc.enabled
+        || http_cfg.auth.proxy.enabled
+        || http_cfg.auth.tailscale.identity_auth;
+    let proxy_auth_header = http_cfg
+        .auth
+        .proxy
+        .enabled
+        .then(|| http_cfg.auth.proxy.header.trim().to_ascii_lowercase());
+    let rbac_multi_user = matches!(
+        impromptu_services::Rbac::from_config_path(config_path)?.config.tenancy,
+        Some(impromptu_services::TenancyMode::MultiUser { .. })
+    );
+    let server_mu = env_multi_user || rbac_multi_user;
+    let device_auth_dir = if device_auth {
+        let dir = non_empty_trimmed(ui_sec.auth_dir.as_deref())
+            .and_then(impromptu_core::config::resolve_path)
+            .unwrap_or_else(|| default_config_dir.join("auth"));
+        Some(dir)
+    } else {
+        None
+    };
+    let allow_auto_bearer =
+        !device_auth && !allow_remote && !has_auth_token && !any_external_auth && !server_mu;
+    Ok(SupervisedAuthMode {
+        allow_auto_bearer,
+        device_auth_dir,
+        trusted_proxies: ui_sec.trusted_proxies,
+        proxy_auth_header,
+    })
+}
+
+/// Builds a [`ColocatedProxyPolicy`] for a static `imp ui` process spawned by
+/// `imp up` (gated by `IMP_SUPERVISOR_LOOPBACK_PROXY` / `IMP_SUPERVISOR_OWNER_TOKEN`).
+/// Returns `Ok(None)` for standalone static `imp ui` invocations.
+pub fn resolve_supervised_static_ui_policy(
+    plan: &StaticUiServePlan,
+    addrs: &[SocketAddr],
+    config_path: Option<&Path>,
+    has_env_ui_token: bool,
+) -> Result<Option<ColocatedProxyPolicy>, String> {
+    let proxy_flag = read_non_empty_env(crate::supervise::ENV_SUPERVISOR_LOOPBACK_PROXY)
+        .is_some_and(|v| v.as_str() == "1");
+    let owner_token = read_non_empty_env(crate::supervise::ENV_SUPERVISOR_OWNER_TOKEN);
+    resolve_supervised_static_ui_policy_with_inputs(
+        plan,
+        addrs,
+        config_path,
+        proxy_flag,
+        owner_token,
+        has_env_ui_token,
+    )
+}
+
+pub(crate) fn resolve_supervised_static_ui_policy_with_inputs(
+    plan: &StaticUiServePlan,
+    addrs: &[SocketAddr],
+    config_path: Option<&Path>,
+    proxy_flag: bool,
+    owner_token: Option<Zeroizing<String>>,
+    has_env_ui_token: bool,
+) -> Result<Option<ColocatedProxyPolicy>, String> {
+    if !proxy_flag && owner_token.is_none() {
+        return Ok(None);
+    }
+    let all_loopback = !plan.allow_remote
+        && !addrs.is_empty()
+        && addrs.iter().all(|a| a.ip().to_canonical().is_loopback());
+    if !all_loopback {
+        if owner_token.is_some() {
+            return Err(format!(
+                "refusing {} on non-loopback or --allow-remote static imp ui",
+                crate::supervise::ENV_SUPERVISOR_OWNER_TOKEN
+            ));
+        }
+        return Ok(None);
+    }
+    let target_id = plan.default_store.as_deref().unwrap_or("primary");
+    let Some(target) = plan.stores.iter().find(|s| s.id == target_id && s.same_origin_proxy) else {
+        if owner_token.is_some() {
+            return Err(format!(
+                "{} requires a same-origin-proxied store '{target_id}'",
+                crate::supervise::ENV_SUPERVISOR_OWNER_TOKEN
+            ));
+        }
+        return Ok(None);
+    };
+    let cfg_path = effective_http_config_path(config_path)?
+        .or_else(|| impromptu_core::config::resolve_config_path(None));
+    let default_cfg_dir = cfg_path
+        .as_deref()
+        .and_then(Path::parent)
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            crate::runtime::default_config_path()
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+        })
+        .unwrap_or_else(|| PathBuf::from(".config/impromptu"));
+    let mode = resolve_supervised_auth_mode(cfg_path.as_deref(), &default_cfg_dir)?;
+    let auto_bearer =
+        if mode.allow_auto_bearer && !has_env_ui_token { owner_token } else { None };
+    let policy = ColocatedProxyPolicy::for_supervised_loopback_store(
+        &target.id,
+        &target.url,
+        auto_bearer,
+        &mode.trusted_proxies,
+        mode.proxy_auth_header,
+    )?;
+    Ok(Some(policy))
+}
+
 impl ColocatedProxyPolicy {
+    /// Constructs a loopback-only proxy policy for a single `imp up`-supervised
+    /// `/stores/<store_id>/*` upstream. When `auto_bearer` is `Some`,
+    /// `trusted_proxies` is forced empty so only direct loopback `Host` and
+    /// verified same-origin requests ever receive the bearer token.
+    pub fn for_supervised_loopback_store(
+        store_id: &str,
+        upstream_url: &str,
+        auto_bearer: Option<Zeroizing<String>>,
+        trusted_proxies: &[String],
+        proxy_auth_header: Option<String>,
+    ) -> Result<Self, String> {
+        if !is_valid_static_store_id(store_id) {
+            return Err(format!("invalid supervised proxy store id '{store_id}'"));
+        }
+        let trimmed_url = upstream_url.trim().trim_end_matches('/');
+        let (upstream_origin, upstream_host) = normalize_http_origin(trimmed_url)
+            .ok_or_else(|| format!("invalid supervised proxy upstream URL '{upstream_url}'"))?;
+        if !upstream_origin.starts_with("http://") || !is_loopback_host(&upstream_host) {
+            return Err(format!(
+                "supervised proxy upstream '{upstream_url}' must be a loopback http:// origin"
+            ));
+        }
+        let parsed_proxies = if let Some(ref tok) = auto_bearer {
+            BearerToken::new(tok.as_str())
+                .map_err(|e| format!("invalid supervised owner bearer token: {e}"))?;
+            Vec::new()
+        } else {
+            let mut out = Vec::with_capacity(trusted_proxies.len());
+            for raw in trusted_proxies {
+                let cidr = IpCidr::from_str(raw)
+                    .map_err(|e| format!("invalid trusted proxy CIDR '{raw}': {e}"))?;
+                out.push(cidr);
+            }
+            out
+        };
+        let mut stores = BTreeMap::new();
+        stores.insert(
+            store_id.to_string(),
+            ColocatedProxyStore {
+                upstream_origin,
+                auto_bearer,
+                pinned_store_uid: None,
+                proxy_auth_header,
+            },
+        );
+        Ok(Self(Arc::new(ColocatedProxyPolicyInner {
+            base_path: String::new(),
+            allow_remote: false,
+            trusted_proxies: parsed_proxies,
+            stores,
+        })))
+    }
+
     fn match_store(&self, path: &str) -> Option<&ColocatedProxyStore> {
         let after_base = if self.0.base_path.is_empty() {
             path
@@ -4866,5 +5115,270 @@ mod colocated_tests {
         drop(store);
         srv_task.abort();
         let _ = srv_task.await;
+    }
+
+    #[test]
+    fn supervised_auth_mode_and_policy_fail_closed() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let cfg_dir = tmp.path().join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+
+        // Zero-config single-user loopback permits auto_bearer.
+        let base = resolve_supervised_auth_mode_with_env(None, &cfg_dir, false, false).unwrap();
+        assert!(base.allow_auto_bearer);
+        assert!(base.device_auth_dir.is_none());
+
+        // Env-level UI token or multi-user disables auto_bearer.
+        assert!(!resolve_supervised_auth_mode_with_env(None, &cfg_dir, true, false).unwrap().allow_auto_bearer);
+        assert!(!resolve_supervised_auth_mode_with_env(None, &cfg_dir, false, true).unwrap().allow_auto_bearer);
+
+        // Every explicit auth / remote / external-auth / multi-user config disables auto_bearer.
+        let custom_auth = tmp.path().join("custom_auth");
+        let cases = [
+            ("device_auth_default", "[ui]\ndevice_auth = true\n".to_string()),
+            (
+                "device_auth_custom",
+                format!("[ui]\ndevice_auth = true\nauth_dir = {:?}\n", custom_auth.display().to_string()),
+            ),
+            ("allow_remote", "[ui]\nallow_remote = true\n".to_string()),
+            ("auth_token", "[ui]\nauth_token = \"secret-token-value-123456\"\n".to_string()),
+            ("oidc", "[store.http.auth.oidc]\nenabled = true\n".to_string()),
+            ("proxy", "[store.http.auth.proxy]\nenabled = true\nheader = \"X-Remote-User\"\n".to_string()),
+            ("tailscale", "[store.http.auth.tailscale]\nidentity_auth = true\n".to_string()),
+        ];
+        for (label, body) in cases {
+            let p = cfg_dir.join(format!("{label}.toml"));
+            std::fs::write(&p, body).unwrap();
+            let mode = resolve_supervised_auth_mode_with_env(Some(&p), &cfg_dir, false, false)
+                .unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert!(!mode.allow_auto_bearer, "{label} must disable auto_bearer");
+            if label == "device_auth_default" {
+                assert_eq!(mode.device_auth_dir, Some(cfg_dir.join("auth")));
+            } else if label == "device_auth_custom" {
+                assert_eq!(mode.device_auth_dir, Some(custom_auth.clone()));
+            } else if label == "proxy" {
+                assert_eq!(mode.proxy_auth_header.as_deref(), Some("x-remote-user"));
+            }
+        }
+
+        // Plain loopback starter config permits auto_bearer.
+        let starter = cfg_dir.join("starter.toml");
+        std::fs::write(&starter, "[ui]\nbind = \"127.0.0.1\"\nport = 7700\n").unwrap();
+        assert!(resolve_supervised_auth_mode_with_env(Some(&starter), &cfg_dir, false, false).unwrap().allow_auto_bearer);
+
+        let tok = Zeroizing::new("a".repeat(64));
+        let lo_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7700);
+        let any_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 7700);
+        let make_plan = |allow_remote: bool, same_origin_proxy: bool, url: &str| StaticUiServePlan {
+            listen: "127.0.0.1:7700".into(),
+            allow_remote,
+            ui_dir: None,
+            default_store: Some("primary".into()),
+            stores: vec![StaticUiStoreConfig {
+                id: "primary".into(),
+                url: url.into(),
+                label: None,
+                same_origin_proxy,
+            }],
+            cors_origins: Vec::new(),
+            allow_any_https_store: false,
+            max_proxy_body_bytes: None,
+            proxy_connect_timeout: None,
+            trusted_proxies: Vec::new(),
+            output_format: OutputFormat::Jsonl,
+        };
+
+        // Standalone static imp ui (no supervisor env) stays completely untouched.
+        assert!(
+            resolve_supervised_static_ui_policy_with_inputs(
+                &make_plan(false, true, "http://127.0.0.1:41234"),
+                &[lo_addr],
+                Some(&starter),
+                false,
+                None,
+                false,
+            )
+            .unwrap()
+            .is_none()
+        );
+        // UI-bridge-reported env auth token suppresses auto_bearer even on loopback.
+        let env_tok_pol = resolve_supervised_static_ui_policy_with_inputs(
+            &make_plan(false, true, "http://127.0.0.1:41234"),
+            &[lo_addr],
+            Some(&starter),
+            true,
+            Some(tok.clone()),
+            true,
+        )
+        .unwrap()
+        .expect("policy retained without auto_bearer");
+        assert!(env_tok_pol.0.stores["primary"].auto_bearer.is_none());
+        // Non-loopback bind, --allow-remote, non-proxied store, or non-loopback upstream fail closed.
+        assert!(resolve_supervised_static_ui_policy_with_inputs(
+            &make_plan(false, true, "http://127.0.0.1:41234"),
+            &[any_addr],
+            Some(&starter),
+            true,
+            Some(tok.clone()),
+            false,
+        )
+        .is_err());
+        assert!(resolve_supervised_static_ui_policy_with_inputs(
+            &make_plan(true, true, "http://127.0.0.1:41234"),
+            &[lo_addr],
+            Some(&starter),
+            true,
+            Some(tok.clone()),
+            false,
+        )
+        .is_err());
+        assert!(resolve_supervised_static_ui_policy_with_inputs(
+            &make_plan(false, false, "http://127.0.0.1:41234"),
+            &[lo_addr],
+            Some(&starter),
+            true,
+            Some(tok.clone()),
+            false,
+        )
+        .is_err());
+        assert!(ColocatedProxyPolicy::for_supervised_loopback_store(
+            "primary",
+            "http://example.com:41234",
+            Some(tok.clone()),
+            &[],
+            None,
+        )
+        .is_err());
+        assert!(ColocatedProxyPolicy::for_supervised_loopback_store(
+            "primary",
+            "https://127.0.0.1:41234",
+            Some(tok.clone()),
+            &[],
+            None,
+        )
+        .is_err());
+
+        // With auto_bearer, trusted_proxies is forced empty; localhost & 127.0.0.1 work,
+        // cross-origin / DNS-rebinding / cross-site fail 403, Funnel & explicit creds bypass injection.
+        let pol = ColocatedProxyPolicy::for_supervised_loopback_store(
+            "primary",
+            "http://127.0.0.1:41234",
+            Some(tok.clone()),
+            &["127.0.0.1/32".to_string()],
+            None,
+        )
+        .unwrap();
+        let lo = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        for host in ["localhost:7700", "127.0.0.1:7700"] {
+            let origin = format!("http://{host}");
+            let get_act = pol
+                .evaluate(&ColocatedProxyReq {
+                    method: "GET",
+                    path: "/stores/primary/api/v1/events",
+                    peer_ip: lo,
+                    hosts: &[Some(host)],
+                    sec_fetch_sites: &[Some("same-origin")],
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(get_act.inject_bearer(), Some(tok.as_str()), "{host}");
+            let post_act = pol
+                .evaluate(&ColocatedProxyReq {
+                    method: "POST",
+                    path: "/stores/primary/api/v1/read",
+                    peer_ip: lo,
+                    hosts: &[Some(host)],
+                    origins: &[Some(&origin)],
+                    sec_fetch_sites: &[Some("same-origin")],
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(post_act.inject_bearer(), Some(tok.as_str()), "{host}");
+            assert_eq!(post_act.rewrite_origin.as_deref(), Some("http://127.0.0.1:41234"), "{host}");
+        }
+        // Reverse-proxy non-loopback Host is rejected even though 127.0.0.1/32 was passed.
+        assert!(matches!(
+            pol.evaluate(&ColocatedProxyReq {
+                method: "GET",
+                path: "/stores/primary/api/auth/status",
+                peer_ip: lo,
+                hosts: &[Some("evil.example")],
+                x_forwarded_hosts: &[Some("evil.example")],
+                ..Default::default()
+            }),
+            Err(ColocatedProxyReject::Forbidden(_))
+        ));
+        assert!(matches!(
+            pol.evaluate(&ColocatedProxyReq {
+                method: "POST",
+                path: "/stores/primary/api/v1/read",
+                peer_ip: lo,
+                hosts: &[Some("localhost:7700")],
+                origins: &[Some("https://evil.example")],
+                ..Default::default()
+            }),
+            Err(ColocatedProxyReject::Forbidden(_))
+        ));
+        assert!(matches!(
+            pol.evaluate(&ColocatedProxyReq {
+                method: "GET",
+                path: "/stores/primary/api/auth/status",
+                peer_ip: lo,
+                hosts: &[Some("localhost:7700")],
+                sec_fetch_sites: &[Some("cross-site")],
+                ..Default::default()
+            }),
+            Err(ColocatedProxyReject::Forbidden(_))
+        ));
+        for req in [
+            ColocatedProxyReq {
+                method: "GET",
+                path: "/stores/primary/api/auth/status",
+                peer_ip: lo,
+                hosts: &[Some("localhost:7700")],
+                has_tailscale_funnel: true,
+                ..Default::default()
+            },
+            ColocatedProxyReq {
+                method: "GET",
+                path: "/stores/primary/api/auth/status",
+                peer_ip: lo,
+                hosts: &[Some("localhost:7700")],
+                has_authorization: true,
+                ..Default::default()
+            },
+            ColocatedProxyReq {
+                method: "GET",
+                path: "/stores/primary/api/auth/status",
+                peer_ip: lo,
+                hosts: &[Some("localhost:7700")],
+                cookies: &[Some("imp_ui_device=stale")],
+                ..Default::default()
+            },
+        ] {
+            assert!(pol.evaluate(&req).unwrap().inject_bearer().is_none());
+        }
+
+        // Without auto_bearer (device_auth mode), Origin is still rewritten for /api/auth/pair/web.
+        let pair_pol = ColocatedProxyPolicy::for_supervised_loopback_store(
+            "primary",
+            "http://127.0.0.1:41234",
+            None,
+            &["127.0.0.1/32".to_string()],
+            None,
+        )
+        .unwrap();
+        let pair_act = pair_pol
+            .evaluate(&ColocatedProxyReq {
+                method: "POST",
+                path: "/stores/primary/api/auth/pair/web",
+                peer_ip: lo,
+                hosts: &[Some("localhost:7700")],
+                origins: &[Some("http://localhost:7700")],
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(pair_act.inject_bearer().is_none());
+        assert_eq!(pair_act.rewrite_origin.as_deref(), Some("http://127.0.0.1:41234"));
     }
 }

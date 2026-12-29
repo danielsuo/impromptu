@@ -2917,8 +2917,7 @@ export function createAuthRequiredHandler(opts: AuthRequiredHandlerOptions): () 
     void (async () => {
       try {
         let r: Response;
-        const gCfg = (globalThis as Record<string, unknown>)['__impDirectStoreConfig'];
-        if (gCfg || (typeof document !== 'undefined' && document.querySelector?.('meta[name="imp-static-shell"][content="1"]'))) {
+        if (hasStaticOrGlobalDirectStore(typeof document !== 'undefined' ? document : null)) {
           const ds = await loadDirectStoreModule().catch(() => null);
           const b = ds?.getDirectStoreBinding(cl) ?? null;
           r = b
@@ -8182,14 +8181,17 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   const wantDirectStore = options.directStore !== false && (explicitDirectStore || isStaticShell);
   let syncSwPushContextRef: ((seq?: number) => void) | null = null;
   let dsBinding: DirectStoreBinding | null = null, dsActive = explicitDirectStore;
+  let triggerAuthRequired: (() => void) | null = null, pendingAuthReq = false;
   const directStoreReady: Promise<DirectStoreBinding | null> | null = wantDirectStore
     ? loadDirectStoreModule()
         .then((m) =>
-          m.resolveDirectStoreBinding(
+          m.resolveWorkbenchDirectStore(
             rawClient,
-            options.directStore && typeof options.directStore === 'object'
-              ? options.directStore
-              : { probe: isStaticShell || options.directStore === true, basePath: rawClient.baseUrl || metaBasePath },
+            directAwareClient,
+            options.directStore,
+            isStaticShell,
+            rawClient.baseUrl || metaBasePath,
+            () => { if (triggerAuthRequired) triggerAuthRequired(); else pendingAuthReq = true; },
             ac.signal,
           ),
         )
@@ -8236,7 +8238,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           if (path.startsWith(blobPrefix)) {
             return m.storeFetch(rawClient, b, undefined, `${'/api' + '/v1/blobs/'}${path.slice(blobPrefix.length)}`, init);
           }
-          if (path === '/api/hello' || path.startsWith('/api/push/') || path === '/api/auth/logout') {
+          if (path === '/api/hello' || path.startsWith('/api/push/') || path.startsWith('/api/auth/')) {
             return m.storeFetch(rawClient, b, undefined, path, init);
           }
           return rawClient.fetch(path, init);
@@ -9970,7 +9972,6 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   let edgeRequiredSeq = 0;
   let edgeHydratedFromCache = false;
   let edgeAuthPaused = false;
-  let triggerAuthRequired: (() => void) | null = null;
   let bootHelloState: 'pending' | 'awaiting_catchup' | 'done' = 'pending';
   let bootHelloSeq = -1;
   let bootHelloUid = '';
@@ -10547,9 +10548,17 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     const workerUrl = resolveSseWorkerUrl();
     const onAuthRequired = createAuthRequiredHandler({
       signal: ac.signal,
-      client,
+      client: directAwareClient,
       ...(nativeRefreshSession ? { refreshSession: nativeRefreshSession } : {}),
-      reload: win && !options.url && !hasNativeAuth ? () => win.location.reload() : null,
+      reload: hasNativeAuth ? null : () => {
+        if (isStaticShell || dsActive) {
+          void loadDirectStoreModule().then((m) => { if (!ac.signal.aborted) void m.handleDirectStoreAuthExpired({
+            root, client: rawClient, binding: dsBinding, basePath, win,
+            teardown: () => { signedOut = true; destroySelf?.(); },
+            navigate: win && !options.url ? (u) => win.location.replace(u) : null,
+          }); });
+        } else if (win && !options.url) win.location.reload();
+      },
       resumeAuth: () => {
         edgeAuthPaused = false;
         storeTransport?.resumeAuth();
@@ -10557,7 +10566,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         pfAuth();
         if (edgePendingScopes.size > 0) scheduleEdgeScopeFlush();
       },
-      onReconnecting: () => { sseLive = false; syncPhase.value = 'reconnecting'; },
+      onReconnecting: () => { sseLive = false; if (!edgeAuthPaused) syncPhase.value = 'reconnecting'; },
       onAuthExpired: async () => {
         sseLive = false;
         edgeAuthPaused = true;
@@ -10630,6 +10639,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       },
     };
     triggerAuthRequired = onAuthRequired;
+    if (pendingAuthReq) { pendingAuthReq = false; onAuthRequired(); }
     let sawSseDrop = false;
     let applyChromeSummaryRef: ((sum: {
       readonly seq: number;
@@ -11314,7 +11324,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
               bootHelloSchemaSync = false;
               helloTriggeredSync = null;
             }
-            if (ev.state === 'offline') {
+            if (ev.state === 'offline' || ev.state === 'auth_required') {
               sseLive = false;
               syncPhase.value = 'offline';
             } else if (ev.state === 'live') {

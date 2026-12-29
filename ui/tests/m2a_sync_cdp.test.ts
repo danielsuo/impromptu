@@ -73,6 +73,7 @@ interface TestServer {
   readonly readGates: Map<string, () => void>;
   readInFlight: number;
   readPeakInFlight: number;
+  dropAssets: boolean;
   sendSse(event: string, data: unknown, id?: number): void;
   dropSse(): void;
   resetState(): void;
@@ -120,6 +121,7 @@ async function startTestServer(): Promise<TestServer> {
     readGates: new Map<string, () => void>(),
     readInFlight: 0,
     readPeakInFlight: 0,
+    dropAssets: false,
   };
 
   const writeSse = (res: ServerResponse, event: string, data: unknown, id?: number): void => {
@@ -216,7 +218,18 @@ async function startTestServer(): Promise<TestServer> {
         return;
       }
     }
+    if (p === '/pair') {
+      if (state.navDelayMs > 0) await sleep(state.navDelayMs);
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+      res.end('<!doctype html><title>Pair</title><body>pair-page</body>');
+      return;
+    }
+    if (p.startsWith('/stores/')) {
+      json(res, 200, { ok: true, bypassed: p });
+      return;
+    }
     if (p.startsWith('/assets/')) {
+      if (state.dropAssets) { req.socket.destroy(); return; }
       state.assetHits.set(p, (state.assetHits.get(p) ?? 0) + 1);
       const sha = p.split('/')[2] ?? '';
       if (p.endsWith('/missing.js') || state.evictedVersions.has(sha)) { res.writeHead(404); res.end('missing'); return; }
@@ -415,6 +428,7 @@ async function startTestServer(): Promise<TestServer> {
       state.navHits.length = 0;
       state.evictedVersions.clear();
       state.navDelayMs = 0;
+      state.dropAssets = false;
       state.nodes.clear();
       state.rows.clear();
       state.ops.clear();
@@ -444,6 +458,8 @@ class CdpClient {
   private nextId = 1;
   private readonly pending = new Map<number, { ok: (v: Record<string, unknown>) => void; no: (e: Error) => void }>();
   readonly pageErrors = new Map<string, string[]>();
+  readonly logEntries: string[] = [];
+  readonly swErrors: string[] = [];
 
   private constructor(ws: WebSocket) {
     this.ws = ws;
@@ -456,6 +472,11 @@ class CdpClient {
         const list = this.pageErrors.get(msg.sessionId) ?? [];
         list.push(JSON.stringify(msg.params?.['exceptionDetails'] ?? msg.params));
         this.pageErrors.set(msg.sessionId, list);
+      } else if (msg.method === 'Log.entryAdded') {
+        const entry = msg.params?.['entry'] as { text?: string; level?: string } | undefined;
+        if (entry?.text) this.logEntries.push(`${entry.level ?? 'info'}: ${entry.text}`);
+      } else if (msg.method === 'ServiceWorker.workerErrorReported') {
+        this.swErrors.push(JSON.stringify(msg.params?.['errorMessage'] ?? msg.params));
       }
     });
   }
@@ -484,6 +505,7 @@ class CdpClient {
     this.pageErrors.set(sessionId, []);
     await this.send('Page.enable', {}, sessionId);
     await this.send('Runtime.enable', {}, sessionId);
+    await this.send('Log.enable', {}, sessionId);
     await this.send('Page.navigate', { url }, sessionId);
     for (let i = 0; i < 100; i++) {
       const ok = await this.eval<boolean>(sessionId, `location.href !== 'about:blank' && document.readyState === 'complete'`).catch(() => false);
@@ -1280,6 +1302,102 @@ describe('M2a live headless Chrome CDP suite', () => {
       srv.navDelayMs = 0;
       await cdp!.closeTab(tab1.targetId);
       if (tab2) await cdp!.closeTab(tab2.targetId);
+    }
+  });
+
+  it('sw.ts (task-7523): 16x dropped asset fetches return 503 with 0 unhandled rejections & 0 preloadResponse warnings', async () => {
+    srv.resetState();
+    const V1 = 'dddd4444dddd4444';
+    srv.uiVersion = V1;
+    cdp!.logEntries.length = 0;
+    cdp!.swErrors.length = 0;
+    const tab1 = await cdp!.openTab(`${srv.baseUrl}/sw-app`);
+    await cdp!.send('ServiceWorker.enable', {}, tab1.sessionId).catch(() => {});
+    let tab2: { targetId: string; sessionId: string } | null = null;
+    let tab3: { targetId: string; sessionId: string } | null = null;
+    const swSessions: string[] = [];
+    try {
+      const primed = await cdp!.eval<boolean>(tab1.sessionId, `(async () => {
+        const SW = await import('/core/sw.js');
+        window.__sw7523 = await SW.registerServiceWorker({ scriptUrl: '/sw.js', scope: '/', hotReload: true, allowHotReload: true });
+        if (!navigator.serviceWorker.controller) {
+          await new Promise((r) => navigator.serviceWorker.addEventListener('controllerchange', r, { once: true }));
+        }
+        return await window.__sw7523.precache('${V1}', ['/assets/${V1}/ui/boot.js'], '/shell.html', true);
+      })()`);
+      assert.equal(primed, true);
+
+      // Attach to the active service_worker target to catch any SW-side Runtime.exceptionThrown.
+      const targets = (await cdp!.send('Target.getTargets')) as { targetInfos?: Array<{ targetId: string; type: string; url: string }> };
+      for (const info of targets.targetInfos ?? []) {
+        if (info.type === 'service_worker' && info.url.startsWith(srv.baseUrl)) {
+          const { sessionId } = (await cdp!.send('Target.attachToTarget', { targetId: info.targetId, flatten: true })) as { sessionId: string };
+          cdp!.pageErrors.set(sessionId, []);
+          await cdp!.send('Runtime.enable', {}, sessionId);
+          await cdp!.send('Log.enable', {}, sessionId).catch(() => {});
+          swSessions.push(sessionId);
+        }
+      }
+      cdp!.logEntries.length = 0;
+      cdp!.swErrors.length = 0;
+
+      // 1. Warm-hit navigation with slow server preload + bypassed /pair navigation: 0 preloadResponse warnings.
+      srv.navDelayMs = 150;
+      tab2 = await cdp!.openTab(`${srv.baseUrl}/sw-app/warm-preload`);
+      assert.equal(await cdp!.eval<string>(tab2.sessionId, `document.body.textContent || ''`), `shell:${V1}`);
+      tab3 = await cdp!.openTab(`${srv.baseUrl}/pair`);
+      assert.equal(await cdp!.eval<string>(tab3.sessionId, `document.body.textContent || ''`), 'pair-page');
+      await sleep(250);
+      srv.navDelayMs = 0;
+
+      // 2. Simulate server restart dropping 16 concurrent uncached asset sockets.
+      srv.dropAssets = true;
+      const results = await cdp!.eval<{ statuses: number[]; ccs: string[]; storeStatus: number; cachedStores: string[] }>(tab1.sessionId, `(async () => {
+        const reqs = Array.from({ length: 16 }, (_, i) =>
+          fetch('/assets/${V1}/ui/drop-' + i + '.js').then((r) => ({ s: r.status, cc: r.headers.get('cache-control') || '' }))
+        );
+        const out = await Promise.all(reqs);
+        const sr = await fetch('/stores/primary/api/v1/read', { method: 'POST' });
+        const cachedStores = [];
+        for (const k of await caches.keys()) {
+          const c = await caches.open(k);
+          for (const rq of await c.keys()) {
+            if (rq.url.includes('/stores/') || rq.url.includes('/api/') || rq.url.includes('/drop-')) cachedStores.push(rq.url);
+          }
+        }
+        return { statuses: out.map((x) => x.s), ccs: out.map((x) => x.cc), storeStatus: sr.status, cachedStores };
+      })()`);
+      srv.dropAssets = false;
+      await sleep(100);
+
+      assert.deepEqual(results.statuses, Array(16).fill(503), 'all 16 dropped fetches must resolve to 503');
+      assert.deepEqual(results.ccs, Array(16).fill('no-store'));
+      assert.equal(results.storeStatus, 200, '/stores/* must bypass SW cleanly');
+      assert.deepEqual(results.cachedStores, [], 'neither /stores/*, /api/*, nor 503 responses may be cached');
+
+      const badLogs = cdp!.logEntries.filter((l) =>
+        /preloadResponse|FetchEvent.*promise was rejected|Uncaught \(in promise\)|Failed to fetch/i.test(l),
+      );
+      assert.deepEqual(badLogs, [], `unexpected SW console/log warnings: ${JSON.stringify(badLogs)}`);
+      assert.deepEqual(cdp!.swErrors, [], `unexpected ServiceWorker.workerErrorReported: ${JSON.stringify(cdp!.swErrors)}`);
+      assert.deepEqual(cdp!.pageErrors.get(tab1.sessionId), []);
+      assert.deepEqual(cdp!.pageErrors.get(tab2.sessionId), []);
+      assert.deepEqual(cdp!.pageErrors.get(tab3.sessionId), []);
+      for (const sid of swSessions) {
+        assert.deepEqual(cdp!.pageErrors.get(sid), [], `unexpected SW exception on ${sid}`);
+      }
+
+      await cdp!.eval<void>(tab1.sessionId, `(async () => {
+        await window.__sw7523.purgeAuth(true);
+        window.__sw7523.dispose();
+        for (const r of await navigator.serviceWorker.getRegistrations()) await r.unregister();
+      })()`);
+    } finally {
+      srv.navDelayMs = 0;
+      srv.dropAssets = false;
+      await cdp!.closeTab(tab1.targetId);
+      if (tab2) await cdp!.closeTab(tab2.targetId);
+      if (tab3) await cdp!.closeTab(tab3.targetId);
     }
   });
 

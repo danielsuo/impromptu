@@ -1068,7 +1068,13 @@ async fn start_and_soak_triad(
     state_proc.ready = true;
     triad.state = Some(state_proc);
 
-    let (mut ui_proc, ui_url) = match spawn_ui_process(imp_bin, layout, &store_url, 0) {
+    let (mut ui_proc, ui_url) = match spawn_ui_process(
+        imp_bin,
+        layout,
+        &store_url,
+        Some(boot.owner_token.as_str()),
+        0,
+    ) {
         Ok(v) => v,
         Err(e) => {
             triad.stop_all_reverse();

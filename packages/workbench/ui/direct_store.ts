@@ -16,6 +16,7 @@ import {
   type Precondition,
   type SqlScalar,
   type TableRowRecord,
+  getWebStorage,
   parseDomainRevEtag,
   utf8ByteLength,
 } from '@imp/core/idb';
@@ -340,6 +341,41 @@ export async function resolveDirectStoreBinding(
     });
   PROBE_INFLIGHT.set(client, job);
   return raceSignal(job, signal);
+}
+
+/**
+ * Resolves the workbench Direct-Store binding, attaches `onAuthRequired`
+ * (preserving any caller-supplied handler), and mirrors the binding onto the
+ * `readCache`-wrapped client so `/api/auth/status` probes always target the
+ * active `/stores/<id>` base even when `__impDirectStoreConfig` is absent.
+ */
+export async function resolveWorkbenchDirectStore(
+  rawClient: ImpClient,
+  wrappedClient: ImpClient,
+  option: DirectStoreInput | boolean | null | undefined,
+  isStaticShell: boolean,
+  basePath: string,
+  onAuthRequired: (storeId: string) => void,
+  signal?: AbortSignal,
+): Promise<DirectStoreBinding | null> {
+  const input: DirectStoreInput = option && typeof option === 'object'
+    ? option
+    : { probe: isStaticShell || option === true, basePath, onAuthRequired };
+  const resolved = await resolveDirectStoreBinding(rawClient, input, signal);
+  if (!resolved) return null;
+  const prev = resolved.onAuthRequired;
+  const binding: DirectStoreBinding = prev === onAuthRequired
+    ? resolved
+    : {
+        ...resolved,
+        onAuthRequired: (sid: string): void => {
+          prev?.(sid);
+          onAuthRequired(sid);
+        },
+      };
+  CLIENT_MAP.set(rawClient, binding);
+  if (wrappedClient !== rawClient) CLIENT_MAP.set(wrappedClient, binding);
+  return binding;
 }
 
 export function resolveStoreEntry(
@@ -1223,6 +1259,28 @@ export function createDirectStoreSyncTransport(opts: {
     streamAcs.clear();
   };
 
+  let authProbeInflight = false;
+  let authProbeGen = 0;
+  const makeAuthErr = (): Error =>
+    Object.assign(new Error('Authentication required'), {
+      name: 'AuthRequiredError',
+      status: 401,
+      code: 'E_UNAUTHORIZED',
+    });
+  const latchAuthPaused = (notify: boolean): void => {
+    if (closed) return;
+    const first = !authPaused;
+    authPaused = true;
+    authProbeGen++;
+    stopStreams();
+    if (first) {
+      opts.onConnectionState?.('auth_required');
+      lastHandler?.({ kind: 'status', state: 'auth_required' });
+    }
+    if (notify) opts.onAuthRequired?.();
+  };
+  const tripAuth = (): void => latchAuthPaused(true);
+
   const connectSingleStore = (
     c: SyncCursor | undefined,
     sid: string,
@@ -1240,12 +1298,35 @@ export function createDirectStoreSyncTransport(opts: {
     const url = `${storeBase}${STORE_V1}/events${sp.size > 0 ? `?${sp}` : ''}`;
     const es = client.openSse(url, { signal: ac.signal });
     es.onopen = () => {
+      if (closed || authPaused || ac.signal.aborted) return;
+      clearAuthRebootstrapFlag();
       opts.onConnectionState?.('live');
       onEvent({ kind: 'status', state: 'live' });
     };
     es.onerror = () => {
+      if (closed || paused || authPaused || ac.signal.aborted) return;
       opts.onConnectionState?.('reconnecting');
       onEvent({ kind: 'status', state: 'reconnecting' });
+      if (authProbeInflight) return;
+      authProbeInflight = true;
+      const gen = authProbeGen;
+      void (async () => {
+        try {
+          const r = await storeFetch(client, binding, sid, '/api/auth/status', {
+            method: 'GET',
+            cache: 'no-store',
+            headers: { accept: 'application/json' },
+            signal: ac.signal,
+          });
+          if (closed || ac.signal.aborted || gen !== authProbeGen) return;
+          const unauth = await isUnauthenticatedStatusResponse(r);
+          if (unauth && !closed && !ac.signal.aborted && gen === authProbeGen) tripAuth();
+        } catch {
+          // Transient network failure or abort during server restart: stay reconnecting.
+        } finally {
+          authProbeInflight = false;
+        }
+      })();
     };
     es.addEventListener('hello', (ev: Event) => {
       try {
@@ -1401,82 +1482,84 @@ export function createDirectStoreSyncTransport(opts: {
     connectMany,
     subscribeTraces: () => () => {},
     pause() { paused = true; stopStreams(); },
-    pauseAuth() { authPaused = true; stopStreams(); },
+    pauseAuth() { latchAuthPaused(false); },
     reopen() {
       paused = false;
       if (!authPaused && !closed && lastHandler) connectMany(lastCursors, lastHandler, opts.signal ?? new AbortController().signal);
     },
     resumeAuth() {
       authPaused = false;
+      authProbeGen++;
       if (!paused && !closed && lastHandler) connectMany(lastCursors, lastHandler, opts.signal ?? new AbortController().signal);
     },
-    close() { closed = true; stopStreams(); tableBuckets.clear(); },
+    close() { closed = true; authProbeGen++; stopStreams(); tableBuckets.clear(); },
     async read<Q extends TransportReadQuery>(storeId: string, query: Q, signal: AbortSignal): Promise<ReadResultFor<Q>> {
-      if (query.kind === 'table' || query.kind === 'table_get') {
-        const probed = await probeTablePresence(storeId, query.table, signal);
-        if (!probed.present) {
-          const empty = query.kind === 'table' ? { TableRows: [] } : { TableRow: null };
-          return decodeTransportRead(query, empty, probed.asOfSeq, probed.headers) as ReadResultFor<Q>;
-        }
-      } else if (query.kind === 'snapshot') {
-        const subTables = new Set<string>();
-        const collectTables = (sub: TransportReadQuery): void => {
-          if (sub.kind === 'table' || sub.kind === 'table_get') subTables.add(sub.table);
-          else if (sub.kind === 'snapshot') sub.reads.forEach(collectTables);
-        };
-        query.reads.forEach(collectTables);
-        if (subTables.size > 0) {
-          const tblList = [...subTables];
-          const probeResults = await Promise.all(tblList.map((tbl) => probeTablePresence(storeId, tbl, signal)));
-          const absent = new Set<string>();
-          let probeSeq = 0;
-          let probeHdrs = new Headers();
-          tblList.forEach((tbl, i) => {
-            const p = probeResults[i]!;
-            if (!p.present) absent.add(tbl);
-            if (p.asOfSeq > probeSeq) probeSeq = p.asOfSeq;
-            if (p.headers.get('x-imp-store-uid')) probeHdrs = p.headers;
-          });
-          if (absent.size > 0) {
-            const pruneRead = (sub: TransportReadQuery): TransportReadQuery | null => {
-              if ((sub.kind === 'table' || sub.kind === 'table_get') && absent.has(sub.table)) return null;
-              if (sub.kind !== 'snapshot') return sub;
-              const kept = sub.reads.map(pruneRead).filter((r): r is TransportReadQuery => r !== null);
-              return kept.length ? { kind: 'snapshot', reads: kept } : null;
-            };
-            const synthRead = (sub: TransportReadQuery, raw: unknown, seq: number): unknown => {
-              if (sub.kind === 'table') return absent.has(sub.table) ? { TableRows: [] } : raw;
-              if (sub.kind === 'table_get') return absent.has(sub.table) ? { TableRow: null } : raw;
-              if (sub.kind !== 'snapshot') return raw;
-              const rawSnap = isObj(raw) && isObj(raw['Snapshot']) ? raw['Snapshot'] : {};
-              const liveResults = Array.isArray(rawSnap['results']) ? rawSnap['results'] : [];
-              const snapSeq = isSafeInt(rawSnap['seq']) ? rawSnap['seq'] : seq;
-              let j = 0;
-              const results = sub.reads.map((child) =>
-                pruneRead(child) === null ? synthRead(child, undefined, snapSeq) : synthRead(child, liveResults[j++], snapSeq),
+      if (authPaused) throw makeAuthErr();
+      try {
+        if (query.kind === 'table' || query.kind === 'table_get') {
+          const probed = await probeTablePresence(storeId, query.table, signal);
+          if (!probed.present) {
+            const empty = query.kind === 'table' ? { TableRows: [] } : { TableRow: null };
+            return decodeTransportRead(query, empty, probed.asOfSeq, probed.headers) as ReadResultFor<Q>;
+          }
+        } else if (query.kind === 'snapshot') {
+          const subTables = new Set<string>();
+          const collectTables = (sub: TransportReadQuery): void => {
+            if (sub.kind === 'table' || sub.kind === 'table_get') subTables.add(sub.table);
+            else if (sub.kind === 'snapshot') sub.reads.forEach(collectTables);
+          };
+          query.reads.forEach(collectTables);
+          if (subTables.size > 0) {
+            const tblList = [...subTables];
+            const probeResults = await Promise.all(tblList.map((tbl) => probeTablePresence(storeId, tbl, signal)));
+            const absent = new Set<string>();
+            let probeSeq = 0;
+            let probeHdrs = new Headers();
+            tblList.forEach((tbl, i) => {
+              const p = probeResults[i]!;
+              if (!p.present) absent.add(tbl);
+              if (p.asOfSeq > probeSeq) probeSeq = p.asOfSeq;
+              if (p.headers.get('x-imp-store-uid')) probeHdrs = p.headers;
+            });
+            if (absent.size > 0) {
+              const pruneRead = (sub: TransportReadQuery): TransportReadQuery | null => {
+                if ((sub.kind === 'table' || sub.kind === 'table_get') && absent.has(sub.table)) return null;
+                if (sub.kind !== 'snapshot') return sub;
+                const kept = sub.reads.map(pruneRead).filter((r): r is TransportReadQuery => r !== null);
+                return kept.length ? { kind: 'snapshot', reads: kept } : null;
+              };
+              const synthRead = (sub: TransportReadQuery, raw: unknown, seq: number): unknown => {
+                if (sub.kind === 'table') return absent.has(sub.table) ? { TableRows: [] } : raw;
+                if (sub.kind === 'table_get') return absent.has(sub.table) ? { TableRow: null } : raw;
+                if (sub.kind !== 'snapshot') return raw;
+                const rawSnap = isObj(raw) && isObj(raw['Snapshot']) ? raw['Snapshot'] : {};
+                const liveResults = Array.isArray(rawSnap['results']) ? rawSnap['results'] : [];
+                const snapSeq = isSafeInt(rawSnap['seq']) ? rawSnap['seq'] : seq;
+                let j = 0;
+                const results = sub.reads.map((child) =>
+                  pruneRead(child) === null ? synthRead(child, undefined, snapSeq) : synthRead(child, liveResults[j++], snapSeq),
+                );
+                return { Snapshot: { ...rawSnap, seq: snapSeq, results } };
+              };
+              const pruned = pruneRead(query);
+              if (!pruned) {
+                return decodeTransportRead(query, synthRead(query, undefined, probeSeq), probeSeq, probeHdrs) as ReadResultFor<Q>;
+              }
+              const { result, asOfSeq, headers } = await directStoreRead<Record<string, unknown>>(
+                client,
+                binding,
+                encodeTransportRead(pruned),
+                {
+                  storeId,
+                  signal,
+                  ...(queryNeedsNodeBodyBudget(pruned) ? { max_body_bytes: TRANSPORT_NODE_MAX_BODY_BYTES } : {}),
+                },
               );
-              return { Snapshot: { ...rawSnap, seq: snapSeq, results } };
-            };
-            const pruned = pruneRead(query);
-            if (!pruned) {
-              return decodeTransportRead(query, synthRead(query, undefined, probeSeq), probeSeq, probeHdrs) as ReadResultFor<Q>;
+              return decodeTransportRead(query, synthRead(query, result, asOfSeq), asOfSeq, headers) as ReadResultFor<Q>;
             }
-            const { result, asOfSeq, headers } = await directStoreRead<Record<string, unknown>>(
-              client,
-              binding,
-              encodeTransportRead(pruned),
-              {
-                storeId,
-                signal,
-                ...(queryNeedsNodeBodyBudget(pruned) ? { max_body_bytes: TRANSPORT_NODE_MAX_BODY_BYTES } : {}),
-              },
-            );
-            return decodeTransportRead(query, synthRead(query, result, asOfSeq), asOfSeq, headers) as ReadResultFor<Q>;
           }
         }
-      }
-      const encoded = encodeTransportRead(query);
-      try {
+        const encoded = encodeTransportRead(query);
         const { result, asOfSeq, headers } = await directStoreRead(client, binding, encoded, {
           storeId,
           signal,
@@ -1484,7 +1567,9 @@ export function createDirectStoreSyncTransport(opts: {
         });
         return decodeTransportRead(query, result, asOfSeq, headers) as ReadResultFor<Q>;
       } catch (err) {
-        if (
+        if (isObj(err) && err['status'] === 401) {
+          tripAuth();
+        } else if (
           (query.kind === 'table' || query.kind === 'table_get')
           && isObj(err)
           && err['status'] === 400
@@ -1496,6 +1581,9 @@ export function createDirectStoreSyncTransport(opts: {
       }
     },
     async commit(req: TransportCommitRequest, signal: AbortSignal): Promise<TransportCommitResult> {
+      if (authPaused) {
+        return { ok: false, kind: 'auth_required', message: 'Authentication required', sent: false };
+      }
       const res = await directStoreCommit(client, binding, {
         storeId: req.storeId,
         clientOpId: req.clientOpId,
@@ -1521,7 +1609,7 @@ export function createDirectStoreSyncTransport(opts: {
           ...(res.deduped ? { deduplicated: true } : {}),
         };
       }
-      if (res.kind === 'auth_required') opts.onAuthRequired?.();
+      if (res.kind === 'auth_required') tripAuth();
       return {
         ok: false,
         kind: res.kind ?? 'backend',
@@ -1536,6 +1624,7 @@ export function createDirectStoreSyncTransport(opts: {
       };
     },
     async probeOp(storeId: string, clientOpId: string, signal: AbortSignal): Promise<OpProbeResult> {
+      if (authPaused) throw makeAuthErr();
       if (!isValidClientOpId(clientOpId)) throw new Error('Invalid client_op_id');
       const resp = await storeFetch(client, binding, storeId, `${STORE_V1}/ops/${encodeURIComponent(clientOpId)}`, {
         method: 'GET',
@@ -1543,6 +1632,7 @@ export function createDirectStoreSyncTransport(opts: {
         headers: { accept: 'application/json' },
         signal,
       });
+      if (resp.status === 401) { tripAuth(); throw makeAuthErr(); }
       if (resp.status === 404) return { status: 'not_found', committed: false };
       const body: unknown = await resp.json().catch(() => null);
       const rec = isObj(body) && isObj(body['record']) ? body['record'] : {};
@@ -4914,4 +5004,267 @@ export function _rcV1<B extends V1ReadCacheBucketInfo>(hostArgs: V1ReadCacheHost
   };
 }
 
+const AUTH_REBOOTSTRAP_KEY = 'imp.ds.auth_rebootstrap.v1';
+const AUTH_PROBE_TIMEOUT_MS = 3_000;
+
+const readAuthRebootstrapFlag = (win?: Window | null): boolean => {
+  try {
+    return getWebStorage('session', win ?? (typeof window !== 'undefined' ? window : null))?.getItem(AUTH_REBOOTSTRAP_KEY) === '1';
+  } catch {
+    return false;
+  }
+};
+
+const setAuthRebootstrapFlag = (win?: Window | null): boolean => {
+  try {
+    const ss = getWebStorage('session', win ?? (typeof window !== 'undefined' ? window : null));
+    if (!ss) return false;
+    ss.setItem(AUTH_REBOOTSTRAP_KEY, '1');
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+function clearAuthRebootstrapFlag(win?: Window | null): void {
+  try {
+    getWebStorage('session', win ?? (typeof window !== 'undefined' ? window : null))?.removeItem(AUTH_REBOOTSTRAP_KEY);
+  } catch { /* storage unavailable */ }
+}
+
+async function isUnauthenticatedStatusResponse(r: Response): Promise<boolean> {
+  if (r.status === 401) return true;
+  if (r.ok) {
+    const d: unknown = await r.json().catch(() => null);
+    return isObj(d) && d['auth_required'] === true && d['authenticated'] === false;
+  }
+  return false;
+}
+
+const AUTH_GATE_CSS = `@layer widgets{
+.imp-wb-auth-gate{display:grid;place-items:center;min-block-size:100dvh;inline-size:100%;padding:var(--imp-space-5);background:var(--imp-surface-1);color:var(--imp-fg);font-family:var(--imp-font-sans);box-sizing:border-box}
+.imp-wb-auth-card{display:flex;flex-direction:column;gap:var(--imp-space-3);inline-size:min(28rem,100%);padding:var(--imp-space-5);border:var(--imp-border-width) solid var(--imp-border-subtle);border-radius:var(--imp-radius-lg);background:var(--imp-surface-2);box-sizing:border-box;min-inline-size:0}
+.imp-wb-auth-title{margin:0;font-size:var(--imp-fs-lg);font-weight:var(--imp-fw-semibold);line-height:1.3;color:var(--imp-fg)}
+.imp-wb-auth-body,.imp-wb-auth-hint{margin:0;font-size:var(--imp-fs-sm);line-height:1.5;color:var(--imp-fg-muted);overflow-wrap:anywhere}
+.imp-wb-auth-hint{font-size:var(--imp-fs-xs)}
+.imp-wb-auth-code{padding:0 var(--imp-space-1);border:var(--imp-border-width) solid var(--imp-border-subtle);border-radius:var(--imp-radius-xs);background:var(--imp-surface-3);color:var(--imp-fg);font-family:var(--imp-font-mono);font-size:var(--imp-fs-xs)}
+.imp-wb-auth-actions{display:flex;flex-wrap:wrap;align-items:center;gap:var(--imp-space-2);padding-block-start:var(--imp-space-1);min-inline-size:0}
+.imp-wb-auth-btn{appearance:none;display:inline-flex;align-items:center;justify-content:center;flex:1 1 10rem;min-inline-size:0;min-block-size:var(--imp-control-md);padding:var(--imp-space-2) var(--imp-space-3);border:var(--imp-border-width) solid var(--imp-border-strong);border-radius:var(--imp-radius-md);background:var(--imp-surface-3);color:var(--imp-fg);font-family:inherit;font-size:var(--imp-fs-sm);font-weight:var(--imp-fw-medium);text-decoration:none;text-align:center;cursor:pointer;touch-action:manipulation;box-sizing:border-box}
+.imp-wb-auth-btn-primary{border-color:var(--imp-accent);background:var(--imp-accent-soft);color:var(--imp-on-accent-soft);font-weight:var(--imp-fw-semibold)}
+.imp-wb-auth-btn:hover:not(:disabled){border-color:var(--imp-accent)}
+.imp-wb-auth-btn:focus-visible{outline:2px solid var(--imp-focus-ring);outline-offset:2px}
+.imp-wb-auth-btn:disabled{opacity:0.65;cursor:default}
+.imp-wb-auth-status{margin:0;padding:var(--imp-space-2) var(--imp-space-3);border-radius:var(--imp-radius-sm);background:var(--imp-danger-soft);color:var(--imp-on-danger-soft);font-size:var(--imp-fs-xs);line-height:1.45;overflow-wrap:anywhere}
+.imp-wb-auth-status[data-tone='ok']{background:var(--imp-ok-soft);color:var(--imp-on-ok-soft)}
+.imp-wb-auth-status[hidden]{display:none}
+@media (any-pointer:coarse){.imp-wb-auth-btn{min-block-size:var(--imp-touch-min)}}
+}`;
+
+const authGateStyled = new WeakSet<Document>();
+function ensureAuthGateCss(doc: Document): void {
+  if (authGateStyled.has(doc)) return;
+  const Ctor = doc.defaultView?.CSSStyleSheet ?? (typeof CSSStyleSheet === 'function' ? CSSStyleSheet : null);
+  if (!Ctor || !Array.isArray(doc.adoptedStyleSheets)) return;
+  try {
+    const sheet = new Ctor();
+    sheet.replaceSync(AUTH_GATE_CSS);
+    doc.adoptedStyleSheets = [...doc.adoptedStyleSheets, sheet];
+    authGateStyled.add(doc);
+  } catch { /* ignore in non-CSSOM harnesses */ }
+}
+
+async function fetchAuthEndpoint(
+  client: Pick<ImpClient, 'fetch'>,
+  binding: DirectStoreBinding | null,
+  subPath: '/api/auth/status' | '/api/auth/logout',
+  method: 'GET' | 'POST',
+): Promise<Response> {
+  const init: RequestInit = {
+    method,
+    cache: 'no-store',
+    credentials: 'same-origin',
+    headers: { accept: 'application/json' },
+    signal: AbortSignal.timeout(AUTH_PROBE_TIMEOUT_MS),
+  };
+  if (binding) {
+    const quiet: DirectStoreBinding = { ...binding, onAuthRequired: undefined };
+    return storeFetch(client, quiet, undefined, subPath, init);
+  }
+  return client.fetch(subPath, init);
+}
+
+async function probeAuthenticated(
+  client: Pick<ImpClient, 'fetch'>,
+  binding: DirectStoreBinding | null,
+): Promise<'ok' | 'unauth' | 'error'> {
+  try {
+    const r = await fetchAuthEndpoint(client, binding, '/api/auth/status', 'GET');
+    if (r.ok) {
+      const d: unknown = await r.json().catch(() => null);
+      if (isObj(d) && d['authenticated'] === true) return 'ok';
+      if (isObj(d) && d['auth_required'] === true && d['authenticated'] === false) return 'unauth';
+    }
+    return r.status === 401 ? 'unauth' : 'error';
+  } catch {
+    return 'error';
+  }
+}
+
+async function tryClearStaleCookieAndProbe(
+  client: Pick<ImpClient, 'fetch'>,
+  binding: DirectStoreBinding | null,
+): Promise<'ok' | 'unauth' | 'error'> {
+  try {
+    const logout = await fetchAuthEndpoint(client, binding, '/api/auth/logout', 'POST');
+    if (!logout.ok) return 'unauth';
+  } catch {
+    return 'error';
+  }
+  return probeAuthenticated(client, binding);
+}
+
+export interface DirectStoreAuthExpiredOptions {
+  readonly root: HTMLElement;
+  readonly client: Pick<ImpClient, 'fetch'>;
+  readonly binding?: DirectStoreBinding | null;
+  readonly basePath?: string;
+  readonly teardown?: () => void;
+  readonly navigate?: ((url: string) => void) | null;
+  readonly win?: Window | null;
+}
+
+/**
+ * Replaces the workbench shell with an actionable Sign-in / Pair prompt when a
+ * Direct-Store / `StaticUiHost` session fails with `401 Unauthorized`, avoiding
+ * both an infinite `Reconnecting…` skeleton loop and an infinite `/` reload loop.
+ */
+export function renderDirectStoreAuthRequired(opts: DirectStoreAuthExpiredOptions): HTMLElement {
+  const { root, client } = opts;
+  const doc = root.ownerDocument;
+  const binding = opts.binding ?? null;
+  const bp = (opts.basePath ?? '').replace(/\/+$/, '');
+  const homeUrl = `${bp}/`;
+  const pairUrl = `${bp}/pair`;
+  ensureAuthGateCss(doc);
+
+  const main = doc.createElement('main');
+  main.className = 'imp-wb-auth-gate';
+  main.dataset['impAuthRequired'] = '1';
+  main.dataset['impSignedOut'] = '1';
+
+  const card = doc.createElement('section');
+  card.className = 'imp-wb-auth-card';
+  card.setAttribute('aria-labelledby', 'imp-wb-auth-title');
+
+  const title = doc.createElement('h1');
+  title.id = 'imp-wb-auth-title';
+  title.className = 'imp-wb-auth-title';
+  title.textContent = 'Sign in required';
+
+  const body = doc.createElement('p');
+  body.className = 'imp-wb-auth-body';
+  const storeId = binding?.activeStoreId?.trim() || '';
+  if (storeId) {
+    const storeCode = doc.createElement('code');
+    storeCode.className = 'imp-wb-auth-code';
+    storeCode.textContent = storeId;
+    body.append(
+      'Your session for store ',
+      storeCode,
+      ' is missing or expired. Reconnect retries are paused until you pair this browser or sign in again.',
+    );
+  } else {
+    body.textContent =
+      'Your store session is missing or expired. Reconnect retries are paused until you pair this browser or sign in again.';
+  }
+
+  const actions = doc.createElement('div');
+  actions.className = 'imp-wb-auth-actions';
+
+  const pairLink = doc.createElement('a');
+  pairLink.className = 'imp-wb-auth-btn imp-wb-auth-btn-primary';
+  pairLink.dataset['part'] = 'pair-link';
+  pairLink.href = pairUrl;
+  pairLink.textContent = 'Pair this browser';
+
+  const retryBtn = doc.createElement('button');
+  retryBtn.type = 'button';
+  retryBtn.className = 'imp-wb-auth-btn';
+  retryBtn.dataset['part'] = 'retry-btn';
+  retryBtn.textContent = 'Retry connection';
+
+  const hint = doc.createElement('p');
+  hint.className = 'imp-wb-auth-hint';
+  const cmdCode = doc.createElement('code');
+  cmdCode.className = 'imp-wb-auth-code';
+  cmdCode.textContent = 'imp pair create';
+  hint.append('Need a pairing code? Run ', cmdCode, ' in your terminal.');
+
+  const status = doc.createElement('p');
+  status.className = 'imp-wb-auth-status';
+  status.dataset['part'] = 'auth-status';
+  status.setAttribute('role', 'status');
+  status.setAttribute('aria-live', 'polite');
+  status.hidden = true;
+
+  retryBtn.addEventListener('click', () => {
+    if (retryBtn.disabled) return;
+    retryBtn.disabled = true;
+    retryBtn.textContent = 'Checking\u2026';
+    status.hidden = true;
+    status.textContent = '';
+    void (async () => {
+      let res = await probeAuthenticated(client, binding);
+      if (res === 'unauth') {
+        res = await tryClearStaleCookieAndProbe(client, binding);
+      }
+      if (!root.contains(main)) return;
+      if (res === 'ok') {
+        clearAuthRebootstrapFlag(opts.win);
+        if (opts.navigate) {
+          try { opts.navigate(homeUrl); return; } catch { /* fall through */ }
+        }
+      }
+      retryBtn.disabled = false;
+      retryBtn.textContent = 'Retry connection';
+      status.hidden = false;
+      status.dataset['tone'] = res === 'ok' ? 'ok' : 'danger';
+      status.textContent = res === 'ok'
+        ? 'Session restored. Reload the page to continue.'
+        : res === 'unauth'
+          ? 'Still unauthorized (401). Pair this browser or restart your local server.'
+          : 'Server unreachable. Check that imp is running and try again.';
+    })();
+  });
+
+  actions.append(pairLink, retryBtn);
+  card.append(title, body, actions, hint, status);
+  main.appendChild(card);
+  root.replaceChildren(main);
+  try { pairLink.focus({ preventScroll: true }); } catch { /* ignore */ }
+  return main;
+}
+
+/**
+ * Handles a confirmed `401` on Direct-Store / `StaticUiHost`: tears down the
+ * active shell immediately (stopping SSE/fetch retries and skeleton shimmer),
+ * renders the Sign-in / Pair prompt, and performs at most one session-guarded
+ * stale-cookie logout + `/api/auth/status` re-bootstrap so a stale `HttpOnly`
+ * cookie blocking loopback auto-auth recovers cleanly without ever looping.
+ */
+export async function handleDirectStoreAuthExpired(
+  opts: DirectStoreAuthExpiredOptions,
+): Promise<'recovered' | 'prompted'> {
+  opts.teardown?.();
+  const gate = renderDirectStoreAuthRequired(opts);
+  const binding = opts.binding ?? null;
+  if (opts.navigate && binding && !readAuthRebootstrapFlag(opts.win) && setAuthRebootstrapFlag(opts.win)) {
+    const res = await tryClearStaleCookieAndProbe(opts.client, binding);
+    if (res === 'ok' && opts.root.contains(gate)) {
+      const homeUrl = `${(opts.basePath ?? '').replace(/\/+$/, '')}/`;
+      try { opts.navigate(homeUrl); return 'recovered'; } catch { /* stay on prompt */ }
+    }
+  }
+  return 'prompted';
+}
 

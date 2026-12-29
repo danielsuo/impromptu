@@ -1320,7 +1320,7 @@ impl PreviewManager {
         let bin = self.imp_bin.clone();
         let layout_clone = prepared.layout.clone();
         let (mut child, raw_url) = tokio::task::spawn_blocking(move || {
-            spawn_ui_process(&bin, &layout_clone, &store_url, 0)
+            spawn_ui_process(&bin, &layout_clone, &store_url, None, 0)
         })
         .await
         .map_err(|e| {

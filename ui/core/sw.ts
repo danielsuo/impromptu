@@ -144,6 +144,7 @@ export function createSwController(o: SwControllerOptions): SwController {
   const { origin, caches: cs, broadcast: bcast, notifyClient: tell, listClientIds: listC, listClients, openWindow, registration: swReg } = o, pfx = instanceCachePrefix(o.instanceId), iid = pfx.slice(10, -1), vp = pfx + 'ver:';
   const maxB = Math.max(1, Math.min(SW_MAX_CACHE_BYTES, Math.floor(o.maxCacheBytes ?? SW_MAX_CACHE_BYTES)));
   const base = normBase(o.basePath), fx = o.fetch ?? g.fetch.bind(g), idbF = o.indexedDB !== undefined ? o.indexedDB : (g.indexedDB ?? null), locksM = o.locks !== undefined ? o.locks : (g.navigator?.locks ?? null), M = '/__imp_sw_meta__', MF = '/manifest.webmanifest', meta = origin + M;
+  const fxSafe = async (rq: Request): Promise<Response> => { try { return await fx(rq); } catch { return new Response('Service Unavailable (offline)', { status: 503, statusText: 'Service Unavailable', headers: { 'cache-control': 'no-store', 'content-type': 'text/plain; charset=utf-8' } }); } };
   const setBadge = o.setAppBadge !== undefined ? o.setAppBadge : ((g.navigator as { setAppBadge?(n?: number): Promise<void> } | undefined)?.setAppBadge?.bind(g.navigator) ?? null);
   const clrBadge = o.clearAppBadge !== undefined ? o.clearAppBadge : ((g.navigator as { clearAppBadge?(): Promise<void> } | undefined)?.clearAppBadge?.bind(g.navigator) ?? null);
   const netConn = (): { readonly saveData?: boolean; readonly effectiveType?: string } | null => o.connection !== undefined ? o.connection : ((g.navigator as { connection?: { saveData?: boolean; effectiveType?: string } } | undefined)?.connection ?? null);
@@ -530,8 +531,8 @@ export function createSwController(o: SwControllerOptions): SwController {
     },
     async activate(v) { const my = ep; await init(); const ok = my === ep && await ser(async () => !!(v ??= stg ?? undefined) && my === ep && rdy.has(v) && prom(v, my)); ok && await sweep(my); return { type: 'ACTIVATE_ACK', ok: ok && my === ep, activeVersion: act }; },
     handleFetch(req, cid = '', rcid = '', pre) {
-      const rp = relOf(req.url), np = isPre(pre), nav = req.mode === 'navigate'; if (rp && (nav || rp[1].startsWith('/api/'))) bump();
-      if (rp && LOGOUT_RE.test(rp[1])) return eat(np && pre), purgeAllSw(true).then(() => fx(req));
+      const rp = relOf(req.url), np = isPre(pre), nav = req.mode === 'navigate'; if (rp && (nav || rp[1].startsWith('/api/') || rp[1].startsWith('/stores/'))) bump();
+      if (rp && LOGOUT_RE.test(rp[1])) return eat(np && pre), purgeAllSw(true).then(() => fxSafe(req));
       const p = !exp && req.method === 'GET' && rp && rp[1] !== M && !DENY_RE.test(rp[1]) ? rp : 0;
       if (!p || p[2].searchParams.has('token') || req.headers.has('authorization') || req.headers.has('range')) return np && pre.then(noop, noop), null;
       const [href, rel] = p;
@@ -539,7 +540,7 @@ export function createSwController(o: SwControllerOptions): SwController {
       const pr = nav ? np && pre.then((r) => r instanceof Response ? (badAuth(r) && (preAuth = true), r) : undefined, noop) : (eat(np && pre), null); if (pr !== null) navN++;
       const run = async (): Promise<Response> => {
         const my = ep, ok = () => !exp && my === ep, fence = () => purgeAllSw(false).catch(noop);
-        await init(); if (!ok()) return eat(pr), fx(req);
+        await init(); if (!ok()) return eat(pr), fxSafe(req);
         if (pr !== null) {
           let v: string | null = null, swp = false; const noSh = imm;
           stg && rdy.has(stg) ? await ser(async () => { ok() && (stg && rdy.has(stg) && (swp = await prom(stg, my)), !noSh && ok() && act && rdy.has(act) && hold(v = act, 1)); }) : !noSh && act && rdy.has(act) && hold(v = act, 1);
@@ -553,14 +554,14 @@ export function createSwController(o: SwControllerOptions): SwController {
           const r = pr && ok() && await pr;
           if (r && ok() && !r.bodyUsed) return badAuth(r) && await fence(), r;
           r ? drop(r) : eat(pr);
-          const nr = await fx(req); return badAuth(nr) && ok() && await fence(), nr;
+          const nr = await fxSafe(req); return badAuth(nr) && ok() && await fence(), nr;
         }
         const im0 = IMM_RE.exec(rel), isImm = !!(im0 && !im0[3]);
         cid && !pins.has(cid) && act && !rtv && rdy.has(act) && pin(cid, act);
         const pv = cid ? pins.get(cid) : act, lu = (!hr || isImm) && (pv ?? (rtv ? act : null));
         const h = lu && (hold(lu, 1), await openR(lu, my).then((c) => c?.match(href)).finally(() => hold(lu, -1, my)));
         if (h && ok()) return h.clone();
-        const r = await fx(req);
+        const r = await fxSafe(req);
         if (ok() && isImm) {
           if (r.status === 404 && cid && pv && miss.get(cid) !== pv && /\.(?:m?js|css)$/i.test(rel)) {
             const m: SwAckMsg = { type: 'VERSION_MISS', uiVersion: pv, url: href, activeVersion: act, stagedVersion: stg }; miss.set(cid, pv); tell ? tell(cid, m) : bcast?.(m);
@@ -855,7 +856,7 @@ if (!s.window && !s.document && typeof s.skipWaiting === 'function' && s.clients
   const ctrl = createSwController({ origin: s.location.origin, caches: s.caches, instanceId: uninj('__IMP_INSTANCE_ID__'), basePath: uninj('__IMP_BASE_PATH__'), hotReload: uninj('__IMP_HOT_RELOAD__') === '1', precacheSettleMs: 400, registration: s.registration ?? null, listClientIds: async () => (await all()).map((c) => c.id), listClients: all, openWindow: s.clients.openWindow ? (u) => s.clients.openWindow!(u) : undefined, broadcast: (m) => all().then((a) => a.forEach((c) => post(c, m)), noop), notifyClient: (id, m) => (s.clients.get?.(id) ?? all().then((a) => a.find((c) => c.id === id))).then((c) => post(c, m), noop) });
   s.addEventListener('install', (e) => wait(e, s.skipWaiting()));
   s.addEventListener('activate', (e) => wait(e, Promise.all([s.registration?.navigationPreload?.enable?.().catch(noop), s.clients.claim().then(() => ctrl.sweep())])));
-  s.addEventListener('fetch', (e) => { const rq = e['request'] as Request, r = ctrl.handleFetch(rq, isS(e['clientId']) ? e['clientId'] : '', isS(e['resultingClientId']) ? e['resultingClientId'] : '', rq.mode === 'navigate' && isPre(e['preloadResponse']) ? e['preloadResponse'] : null); r && (e['respondWith'] as (x: unknown) => void)(r); });
+  s.addEventListener('fetch', (e) => { const rq = e['request'] as Request, pre = rq.mode === 'navigate' && isPre(e['preloadResponse']) ? e['preloadResponse'] : null, r = ctrl.handleFetch(rq, isS(e['clientId']) ? e['clientId'] : '', isS(e['resultingClientId']) ? e['resultingClientId'] : '', pre); if (r) { (e['respondWith'] as (x: unknown) => void)(r); pre && wait(e, pre.then(noop, noop)); } else if (pre) wait(e, pre.then(drop, noop)); });
   s.addEventListener('push', (e) => wait(e, ctrl.handlePush(e['data'])));
   s.addEventListener('notificationclick', (e) => wait(e, isO(e['notification']) ? ctrl.handleNotificationClick(e['notification'] as unknown as SwNotificationLike) : undefined));
   s.addEventListener('pushsubscriptionchange', (e) => wait(e, ctrl.handlePushSubscriptionChange({ oldSubscription: isO(e['oldSubscription']) ? e['oldSubscription'] as unknown as SwPushSubscriptionLike : null, newSubscription: isO(e['newSubscription']) ? e['newSubscription'] as unknown as SwPushSubscriptionLike : null })));

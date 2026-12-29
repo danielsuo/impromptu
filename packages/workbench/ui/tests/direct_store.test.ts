@@ -48,9 +48,13 @@ const {
   directStoreCommit,
   directStoreRead,
   dispatchAgentCommand,
+  getDirectStoreBinding,
+  handleDirectStoreAuthExpired,
   loadStoreConfigJson,
   parseStoreConfigJson,
+  resolveWorkbenchDirectStore,
   runComputerDirect,
+  storeFetch,
 } = await import('../direct_store.ts');
 const { createHttpWorkbenchBackend } = await import('../shell.ts');
 const { createHttpProviderSetupApi } = await import('../provider_onboarding.ts');
@@ -1199,10 +1203,11 @@ describe('workbench Direct-Store adapter (Option B)', () => {
     assert.equal(rFallback.items.length, 1);
     assert.equal(rFallback.items[0]?.fields['id'], 'main-legacy_tbl-1');
 
-    // 7. 401/403/500 reject and are never cached as absent.
+    // 7. 401/403/500 reject and are never cached as absent (401 latches authPaused until resumeAuth).
     const trErr = createDirectStoreSyncTransport({ client, binding, now: () => nowMs });
     mode = 'err_401';
     await assert.rejects(() => trErr.read('main', { kind: 'table', table: 'secret_tbl' }, ac.signal), (e: unknown) => (e as { status?: number }).status === 401);
+    trErr.resumeAuth();
     mode = 'err_403';
     await assert.rejects(() => trErr.read('main', { kind: 'table', table: 'secret_tbl' }, ac.signal), (e: unknown) => (e as { status?: number }).status === 403);
     mode = 'err_500';
@@ -1800,5 +1805,241 @@ describe('workbench Direct-Store adapter (Option B)', () => {
     assert.equal(pending.items.length, 1);
     assert.equal(pending.items[0]?.id, 'inb-apr-1');
     assert.equal(approvalsResolveCount, 1, 'non-empty pending approvals must load approvals.ts');
+  });
+
+  it('resolveWorkbenchDirectStore mirrors binding onto wrappedClient and chains onAuthRequired', async () => {
+    const calls: string[] = [];
+    const raw = createImpClient({
+      fetch: async (input) => {
+        const u = String(input);
+        if (u.endsWith('/config.json')) {
+          return jsonRes({ stores: [{ id: 'primary', url: '/stores/primary' }], default_store: 'primary' });
+        }
+        return jsonRes({ error: 'unauthorized' }, 401);
+      },
+    });
+    const wrapped = { ...raw };
+    const b = await resolveWorkbenchDirectStore(
+      raw,
+      wrapped,
+      {
+        config: { stores: [{ id: 'primary', url: '/stores/primary' }], activeStoreId: 'primary' },
+        onAuthRequired: (sid) => calls.push(`caller:${sid}`),
+      },
+      true,
+      '',
+      (sid) => calls.push(`shell:${sid}`),
+    );
+    assert.ok(b);
+    assert.equal(getDirectStoreBinding(wrapped), b, 'wrapped client must share binding without global config');
+    const r = await storeFetch(wrapped, b, undefined, '/api/v1/read', { method: 'POST' });
+    assert.equal(r.status, 401);
+    assert.deepEqual(calls, ['caller:primary', 'shell:primary']);
+  });
+
+  it('createDirectStoreSyncTransport stops SSE & fetch retries on 401 (read, table_revs, probeOp, commit, SSE) while keeping transient errors reconnecting', async () => {
+    const flush = (): Promise<void> => new Promise((r) => setTimeout(r, 15));
+    // (a) 401 on read() pauses auth, closes SSE, emits auth_required once, and blocks follow-up traffic until resumeAuth().
+    {
+      let status = 401;
+      const hits: string[] = [];
+      const streams: Array<{ closed: boolean; onopen: (() => void) | null; onerror: (() => void) | null }> = [];
+      const client = createImpClient({
+        fetch: async (input) => {
+          const u = String(input);
+          hits.push(u);
+          if (status === 401) return jsonRes({ error: 'unauthorized' }, 401);
+          return jsonRes({ result: { SyncMeta: { store_uid: 'u1', schema_version: 1, head_seq: 2, events_floor_seq: 0 } } });
+        },
+        createEventSource: () => {
+          const es = { closed: false, onopen: null, onerror: null, addEventListener() {}, close() { this.closed = true; } };
+          streams.push(es);
+          return es;
+        },
+      });
+      const binding = bindDirectStoreConfig(client, { stores: [{ id: 'primary', url: '/stores/primary' }], activeStoreId: 'primary' });
+      const connStates: string[] = [];
+      const evStates: string[] = [];
+      let authCalls = 0;
+      const ac = new AbortController();
+      const tr = createDirectStoreSyncTransport({
+        client,
+        binding,
+        signal: ac.signal,
+        onAuthRequired: () => { authCalls++; },
+        onConnectionState: (s) => connStates.push(s),
+      });
+      tr.connect({ storeId: 'primary', sinceSeq: 0, schemaVersion: 1 }, (ev) => {
+        if (ev.kind === 'status') evStates.push(ev.state);
+      }, ac.signal);
+      assert.equal(streams.length, 1);
+
+      await assert.rejects(() => tr.read('primary', { kind: 'sync_meta' }, ac.signal), (e: { status?: number }) => e.status === 401);
+      assert.equal(streams[0]!.closed, true, '401 read must close active SSE stream');
+      assert.deepEqual(connStates, ['auth_required']);
+      assert.deepEqual(evStates, ['auth_required']);
+      assert.equal(authCalls, 1);
+
+      // Subsequent read/probeOp/commit/connect must not touch the network while authPaused.
+      const hitsBefore = hits.length;
+      await assert.rejects(() => tr.read('primary', { kind: 'sync_meta' }, ac.signal), (e: { name?: string }) => e.name === 'AuthRequiredError');
+      await assert.rejects(() => tr.probeOp!('primary', 'op-1234', ac.signal), (e: { name?: string }) => e.name === 'AuthRequiredError');
+      const cm = await tr.commit({ storeId: 'primary', clientOpId: 'op-1234', preconditions: [], ops: [] }, ac.signal);
+      assert.equal(cm.ok, false);
+      if (!cm.ok) { assert.equal(cm.kind, 'auth_required'); assert.equal(cm.sent, false); }
+      tr.reopen();
+      assert.equal(hits.length, hitsBefore, 'authPaused must emit zero extra network requests');
+      assert.equal(streams.length, 1, 'reopen() must not restart SSE while authPaused');
+
+      // resumeAuth() reopens SSE and allows reads again.
+      status = 200;
+      tr.resumeAuth();
+      assert.equal(streams.length, 2);
+      const ok = await tr.read('primary', { kind: 'sync_meta' }, ac.signal);
+      assert.equal(ok.kind, 'sync_meta');
+      tr.close();
+      ac.abort();
+    }
+
+    // (b) SSE onerror: transient network error / 403 / 200-authed stay reconnecting; 401 probes single-flight and trips auth_required.
+    {
+      let mode: 'net' | '403' | 'ok' | '401' = 'net';
+      let probes = 0;
+      let hold401: (() => void) | null = null;
+      const streams: Array<{ closed: boolean; onopen: (() => void) | null; onerror: (() => void) | null }> = [];
+      const client = createImpClient({
+        fetch: async () => {
+          probes++;
+          if (mode === 'net') throw new TypeError('Failed to fetch');
+          if (mode === '403') return jsonRes({ error: 'forbidden' }, 403);
+          if (mode === 'ok') return jsonRes({ authenticated: true });
+          await new Promise<void>((r) => { hold401 = r; });
+          return jsonRes({ error: 'unauthorized' }, 401);
+        },
+        createEventSource: () => {
+          const es = { closed: false, onopen: null, onerror: null, addEventListener() {}, close() { this.closed = true; } };
+          streams.push(es);
+          return es;
+        },
+      });
+      const binding = bindDirectStoreConfig(client, { stores: [{ id: 'primary', url: '/stores/primary' }], activeStoreId: 'primary' });
+      const states: string[] = [];
+      let authCalls = 0;
+      const ac = new AbortController();
+      const tr = createDirectStoreSyncTransport({
+        client,
+        binding,
+        signal: ac.signal,
+        onAuthRequired: () => { authCalls++; },
+        onConnectionState: (s) => states.push(s),
+      });
+      tr.connect({ storeId: 'primary', sinceSeq: 0 }, () => {}, ac.signal);
+
+      for (const m of ['net', '403', 'ok'] as const) {
+        mode = m;
+        streams[0]!.onerror?.();
+        await flush();
+        assert.equal(authCalls, 0, `${m} must not trip auth_required`);
+        assert.equal(streams[0]!.closed, false, `${m} must keep SSE open`);
+      }
+
+      mode = '401';
+      const before = probes;
+      streams[0]!.onerror?.();
+      streams[0]!.onerror?.();
+      assert.equal(probes - before, 1, 'concurrent SSE errors must coalesce into 1 auth probe');
+      hold401!();
+      await flush();
+      assert.equal(authCalls, 1);
+      assert.equal(streams[0]!.closed, true);
+      assert.equal(states.at(-1), 'auth_required');
+      tr.close();
+      ac.abort();
+    }
+  });
+
+  it('handleDirectStoreAuthExpired performs one-shot stale-cookie recovery and never loops on persistent 401', async () => {
+    const makeFakeDoc = () => {
+      const makeEl = (tag: string): Record<string, unknown> => {
+        const children: unknown[] = [];
+        const listeners = new Map<string, Array<() => void>>();
+        const el: Record<string, unknown> = {
+          tagName: tag.toUpperCase(),
+          className: '',
+          id: '',
+          href: '',
+          type: '',
+          textContent: '',
+          hidden: false,
+          disabled: false,
+          dataset: {} as Record<string, string>,
+          children,
+          ownerDocument: doc,
+          setAttribute() {},
+          append(...xs: unknown[]) { children.push(...xs); },
+          appendChild(x: unknown) { children.push(x); return x; },
+          replaceChildren(...xs: unknown[]) { children.length = 0; children.push(...xs); },
+          contains(x: unknown) { return children.includes(x); },
+          addEventListener(t: string, fn: () => void) {
+            const arr = listeners.get(t) ?? [];
+            arr.push(fn);
+            listeners.set(t, arr);
+          },
+          click() { for (const fn of listeners.get('click') ?? []) fn(); },
+          focus() {},
+        };
+        return el;
+      };
+      const doc: Record<string, unknown> = { createElement: makeEl, defaultView: null };
+      return { root: makeEl('div') as unknown as HTMLElement };
+    };
+    const makeWin = () => {
+      const map = new Map<string, string>();
+      return {
+        sessionStorage: {
+          getItem: (k: string) => map.get(k) ?? null,
+          setItem: (k: string, v: string) => { map.set(k, v); },
+          removeItem: (k: string) => { map.delete(k); },
+        },
+      } as unknown as Window;
+    };
+
+    const win = makeWin();
+    const { root } = makeFakeDoc();
+    const hits: string[] = [];
+    const navs: string[] = [];
+    let teardowns = 0;
+    let staleCookie = true;
+    const client = createImpClient({
+      fetch: async (input, init) => {
+        const u = String(input);
+        hits.push(`${init?.method ?? 'GET'} ${u}`);
+        if (u.endsWith('/api/auth/logout')) { staleCookie = false; return jsonRes({ ok: true }); }
+        return staleCookie ? jsonRes({ error: 'unauthorized' }, 401) : jsonRes({ authenticated: true });
+      },
+    });
+    const binding = bindDirectStoreConfig(client, { stores: [{ id: 'primary', url: '/stores/primary' }], activeStoreId: 'primary' });
+
+    const first = await handleDirectStoreAuthExpired({
+      root, client, binding, basePath: '', win,
+      teardown: () => { teardowns++; },
+      navigate: (u) => navs.push(u),
+    });
+    assert.equal(first, 'recovered');
+    assert.equal(teardowns, 1);
+    assert.deepEqual(navs, ['/']);
+    assert.deepEqual(hits, ['POST /stores/primary/api/auth/logout', 'GET /stores/primary/api/auth/status']);
+
+    // Second expiry in the same session (before a live SSE clears the flag) must NOT auto-logout or navigate again.
+    hits.length = 0;
+    const second = await handleDirectStoreAuthExpired({
+      root, client, binding, basePath: '/imp', win,
+      navigate: (u) => navs.push(u),
+    });
+    assert.equal(second, 'prompted');
+    assert.deepEqual(hits, [], 'session guard must prevent repeated auto-rebootstrap');
+    assert.deepEqual(navs, ['/'], 'must never loop navigate()');
+    const gate = (root as unknown as { children: Array<{ dataset: Record<string, string> }> }).children[0]!;
+    assert.equal(gate.dataset['impAuthRequired'], '1');
   });
 });
