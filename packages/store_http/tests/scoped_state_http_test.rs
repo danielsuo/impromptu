@@ -3,25 +3,27 @@
 //! instant SSE teardown on epoch bump/expiry, anti-forgery/anti-escalation,
 //! token redaction, and owner-protected `policy:scope:<scope_id>:<pkg>` nodes).
 
+use impromptu_core::state::{sha256_hex_json, StoreSyncMeta};
 use impromptu_store::{
-    compute_commit_request_hash, epoch_now_ms, mint_scope_token, stamp_ops_for_caller, ClockFn,
-    ColSpec, ColType, CommitOp, EventQuery, Handle, IncomingTreeQuery, MemoryBackend, Node,
-    Precondition, ReadAuthContext, ReadAuthorizer, ScopeTokenClaims, SqlVal, Store, StoreBackend,
-    StoreRead, StoreReadFn, StoreReadResult, StoreServerAuth, TableQuery, TableSpec,
+    compute_commit_request_hash, epoch_now_ms, mint_scope_token, stamp_ops_for_caller, Caller,
+    ClockFn, ColSpec, ColType, CommitOp, EventQuery, Handle, IncomingTreeQuery, MemoryBackend,
+    Node, Precondition, ReadAuthContext, ReadAuthorizer, ScopeTokenClaims, SqlVal, Store,
+    StoreBackend, StoreRead, StoreReadFn, StoreReadResult, StoreServerAuth, TableQuery, TableSpec,
     TaggedPageQuery, OMITTED_ACTOR,
 };
 use impromptu_store_http::{
-    parse_weak_etag, AuthScope, BearerToken, CommitRequest, DigestTokenAuthBackend,
-    EventsPageQuery, HelloResponse, HttpStoreBackend, HttpStoreClientConfig, HttpStoreError,
-    HttpWatchOptions, IncomingTreesQuery, LeaseAcquireRequest, Principal, QueryRequest,
-    ReadProjectionOpts, ReadRequest, ReconnectBackoff, ScopeDescriptorResponse, ScopeTokenResponse,
-    SseMessage, StoreHttpHandle, StoreHttpServer, TokenGrant, SCOPED_STATE_CAPABILITY,
-    SCOPE_TOKEN_HEADER,
+    format_weak_etag, parse_weak_etag, AuthScope, BearerToken, CommitRequest,
+    DigestTokenAuthBackend, EventsPageQuery, HelloResponse, HttpStoreBackend,
+    HttpStoreClientConfig, HttpStoreError, HttpWatchOptions, IncomingTreesQuery,
+    LeaseAcquireRequest, Principal, QueryRequest, ReadProjectionOpts, ReadRequest,
+    ReconnectBackoff, ScopeDescriptorResponse, ScopeTokenResponse, SseMessage, StoreHttpHandle,
+    StoreHttpServer, TokenGrant, SCOPED_STATE_CAPABILITY, SCOPE_TOKEN_HEADER,
 };
 use reqwest::{header, Client, Response, StatusCode};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
@@ -2678,5 +2680,829 @@ async fn scoped_reads_scan_past_hidden_events_and_avoid_inbox_or_table_etag_orac
     let etag2 = fetch_try_etag().await;
     assert_ne!(etag1, etag2, "expected HeadFallback ETag to track head_seq");
 
+    fx.handle.shutdown().await.expect("shutdown");
+}
+
+fn seed_store_member(store: &Store, principal: &str, role: &str) {
+    let spec = TableSpec {
+        name: "store_members".into(),
+        primary_key: "principal".into(),
+        columns: vec![
+            ColSpec::new("principal", ColType::Text),
+            ColSpec::nullable("external_iss", ColType::Text),
+            ColSpec::nullable("external_sub", ColType::Text),
+            ColSpec::new("role", ColType::Text),
+            ColSpec::new("status", ColType::Text),
+            ColSpec::nullable("invited_by", ColType::Text),
+            ColSpec::new("joined_at_ms", ColType::Int),
+            ColSpec::new("updated_at_ms", ColType::Int),
+        ],
+        indexes: vec![],
+        versioned: true,
+    };
+    store.ensure_table_spec(&spec).expect("store_members spec");
+    let mut values = BTreeMap::new();
+    values.insert("principal".into(), SqlVal::Text(principal.into()));
+    values.insert("external_iss".into(), SqlVal::Null);
+    values.insert("external_sub".into(), SqlVal::Null);
+    values.insert("role".into(), SqlVal::Text(role.into()));
+    values.insert("status".into(), SqlVal::Text("active".into()));
+    values.insert("invited_by".into(), SqlVal::Null);
+    values.insert("joined_at_ms".into(), SqlVal::Int(BASE_NOW_MS));
+    values.insert("updated_at_ms".into(), SqlVal::Int(BASE_NOW_MS));
+    store
+        .commit_as(
+            &Caller::store(),
+            &[],
+            &[CommitOp::TablePut {
+                table: "store_members".into(),
+                pk: SqlVal::Text(principal.into()),
+                values,
+                actor: principal.into(),
+                silent: false,
+            }],
+        )
+        .expect("seed store member");
+}
+
+const SM_ALLOW: u8 = 0;
+const SM_DENY: u8 = 1;
+const SM_ERR: u8 = 2;
+
+struct ScopedParityAuthorizer {
+    sm_mode: AtomicU8,
+    enforces_rbac: AtomicBool,
+    allow_owner_only: AtomicBool,
+    saw_synthetic_probe: AtomicBool,
+    gate_targets: bool,
+}
+
+impl ScopedParityAuthorizer {
+    fn new(gate_targets: bool) -> Self {
+        Self {
+            sm_mode: AtomicU8::new(SM_ALLOW),
+            enforces_rbac: AtomicBool::new(false),
+            allow_owner_only: AtomicBool::new(false),
+            saw_synthetic_probe: AtomicBool::new(false),
+            gate_targets,
+        }
+    }
+}
+
+impl ReadAuthorizer for ScopedParityAuthorizer {
+    fn name(&self) -> &str {
+        "scoped-parity"
+    }
+
+    fn enforces_rbac(&self, _read: Option<&StoreReadFn<'_>>) -> Result<bool, String> {
+        Ok(self.enforces_rbac.load(Ordering::SeqCst))
+    }
+
+    fn allows_owner_only(
+        &self,
+        _ctx: &ReadAuthContext,
+        _read: Option<&StoreReadFn<'_>>,
+    ) -> Result<bool, String> {
+        Ok(self.allow_owner_only.load(Ordering::SeqCst))
+    }
+
+    fn can_read_table(
+        &self,
+        _ctx: &ReadAuthContext,
+        table: &str,
+        _read: Option<&StoreReadFn<'_>>,
+    ) -> Result<bool, String> {
+        if table == "store_members" {
+            return match self.sm_mode.load(Ordering::SeqCst) {
+                SM_ALLOW => Ok(true),
+                SM_DENY => Ok(false),
+                _ => Err("store_members authz boom".into()),
+            };
+        }
+        Ok(true)
+    }
+
+    fn can_read_target(
+        &self,
+        _ctx: &ReadAuthContext,
+        req: &StoreRead,
+        _read: &StoreReadFn<'_>,
+    ) -> Result<bool, String> {
+        if matches!(
+            req,
+            StoreRead::NodeTagEntries {
+                before_ts: Some(i64::MIN),
+                ..
+            }
+        ) {
+            self.saw_synthetic_probe.store(true, Ordering::SeqCst);
+        }
+        if !self.gate_targets {
+            return Ok(true);
+        }
+        match req {
+            StoreRead::Edges { src, .. } if src.as_deref() == Some("n:deny-edge") => Ok(false),
+            StoreRead::Edges { src, .. } if src.as_deref() == Some("n:err-edge") => {
+                Err("edge boom".into())
+            }
+            StoreRead::Nodes { tags, .. } if tags.iter().any(|t| t == "deny-tag") => Ok(false),
+            StoreRead::Nodes { tags, .. } if tags.iter().any(|t| t == "err-tag") => {
+                Err("nodes boom".into())
+            }
+            StoreRead::TableGet {
+                pk: SqlVal::Text(pk),
+                ..
+            } if pk == "deny" => Ok(false),
+            StoreRead::TableGet {
+                pk: SqlVal::Text(pk),
+                ..
+            } if pk == "err" => Err("table get boom".into()),
+            StoreRead::TableQuery { query, .. } if query.limit == Some(7) => Ok(false),
+            StoreRead::TableQuery { query, .. } if query.limit == Some(8) => {
+                Err("table query boom".into())
+            }
+            _ => Ok(true),
+        }
+    }
+}
+
+async fn start_multi_user_fixture(
+    authorizer: Arc<dyn ReadAuthorizer>,
+    rev_epoch: &str,
+) -> Fixture {
+    let now = Arc::new(AtomicI64::new(BASE_NOW_MS));
+    let now_ref = Arc::clone(&now);
+    let clock: ClockFn = Arc::new(move || now_ref.load(Ordering::SeqCst));
+    let backend = Arc::new(MemoryBackend::new().with_clock(Arc::clone(&clock)));
+    let store = Store::from_backend(backend);
+    let store_uid = store.sync_meta().expect("sync_meta").store_uid;
+    let server = StoreHttpServer::from_store(store.clone())
+        .server_auth(StoreServerAuth::default().with_multi_user(true))
+        .read_authorizer(authorizer)
+        .auth_backend(make_auth(Some(Arc::clone(&clock))))
+        .auth_clock(clock)
+        .scope_token_secret(SECRET_A)
+        .rev_epoch(rev_epoch)
+        .build()
+        .expect("build server");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let handle = server.spawn(listener).expect("spawn");
+    Fixture {
+        handle,
+        store,
+        store_uid,
+        now,
+        client: http_client(),
+    }
+}
+
+struct HeadEtagCtx<'a> {
+    rev_epoch: &'a str,
+    meta: &'a StoreSyncMeta,
+    viewer: &'a str,
+    acl_epoch: u64,
+}
+
+impl HeadEtagCtx<'_> {
+    fn forge(&self, op: &str, req_val: &Value, revs: &str, domain_rev: u64) -> String {
+        let req_hash = sha256_hex_json(req_val);
+        let parts = [
+            ("op", op),
+            ("src", "head"),
+            ("req", req_hash.as_str()),
+            ("revs", revs),
+        ];
+        let mut h = Sha256::new();
+        h.update(b"imp-store-http-qhash-v1\0");
+        for s in [self.rev_epoch, self.meta.store_uid.as_str()] {
+            h.update((s.len() as u64).to_le_bytes());
+            h.update(s.as_bytes());
+        }
+        h.update(self.meta.schema_version.to_le_bytes());
+        h.update(self.meta.events_floor_seq.to_le_bytes());
+        h.update((parts.len() as u64).to_le_bytes());
+        for (k, v) in parts {
+            h.update((k.len() as u64).to_le_bytes());
+            h.update(k.as_bytes());
+            h.update((v.len() as u64).to_le_bytes());
+            h.update(v.as_bytes());
+        }
+        let qhash = hex::encode(&h.finalize()[..8]);
+        format_weak_etag(
+            "read",
+            &self.meta.store_uid,
+            self.viewer,
+            domain_rev,
+            self.acl_epoch,
+            &qhash,
+        )
+    }
+}
+
+async fn scoped_post_read(
+    fx: &Fixture,
+    bearer: &str,
+    req: &ReadRequest,
+    inm: Option<&str>,
+) -> (StatusCode, Option<String>, Vec<u8>) {
+    let mut builder = fx
+        .client
+        .post(fx.url("/api/v1/read"))
+        .bearer_auth(bearer)
+        .json(req);
+    if let Some(tag) = inm {
+        builder = builder.header(header::IF_NONE_MATCH, tag);
+    }
+    let resp = builder.send().await.expect("post read");
+    let status = resp.status();
+    let etag = resp
+        .headers()
+        .get(header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let body = resp.bytes().await.expect("body").to_vec();
+    (status, etag, body)
+}
+
+async fn probe_inbox_statuses(fx: &Fixture, bearer: &str, target: &str) -> Vec<(&'static str, StatusCode)> {
+    let opts = ReadProjectionOpts::default();
+    let reads = [
+        (
+            "Node",
+            StoreRead::Node {
+                id: target.to_string(),
+            },
+        ),
+        (
+            "NodeTagEntries",
+            StoreRead::NodeTagEntries {
+                id: Some(target.to_string()),
+                tag: None,
+                before_ts: None,
+                before_id: None,
+                limit: Some(10),
+            },
+        ),
+        (
+            "Edges",
+            StoreRead::Edges {
+                src: Some(target.to_string()),
+                dst: None,
+                kind: None,
+            },
+        ),
+    ];
+    let mut out = Vec::with_capacity(4);
+    for (label, read) in reads {
+        let (st, _, _) = scoped_post_read(
+            fx,
+            bearer,
+            &ReadRequest::Read {
+                read,
+                opts: opts.clone(),
+            },
+            None,
+        )
+        .await;
+        out.push((label, st));
+    }
+    let tree_st = fx
+        .client
+        .post(fx.url("/api/v1/query"))
+        .bearer_auth(bearer)
+        .json(&QueryRequest::IncomingTree {
+            query: IncomingTreeQuery {
+                root_id: target.to_string(),
+                edge_kinds: vec!["relates_to".into()],
+                ..Default::default()
+            },
+            opts,
+        })
+        .send()
+        .await
+        .expect("incoming tree")
+        .status();
+    out.push(("IncomingTree", tree_st));
+    out
+}
+
+#[tokio::test]
+async fn scoped_inbox_target_preserves_authorizer_parity_and_no_synthetic_probe() {
+    // (a) Populated MultiUser roster: human Owner and Admin narrowed/errored by
+    // can_read_table("store_members") must match unscoped 403/500 across Node,
+    // NodeTagEntries, Edges, and IncomingTree (with absent inbox:ns1:lead so
+    // only target auth, not node-body filtering, can reject it).
+    let authz = Arc::new(ScopedParityAuthorizer::new(false));
+    let fx = start_multi_user_fixture(
+        Arc::clone(&authz) as Arc<dyn ReadAuthorizer>,
+        "epoch-mu-roster",
+    )
+    .await;
+    seed_store_member(&fx.store, "human:alice", "owner");
+    seed_store_member(&fx.store, "human:bob", "admin");
+    let proj_a = fx.create_scope(ALICE_TOKEN, "proj-a").await;
+    fx.create_scope(ALICE_TOKEN, "proj-b").await;
+    let alice_tok = fx
+        .mint_token(
+            ALICE_TOKEN,
+            "human:alice",
+            &["proj-a"],
+            &["proj-a"],
+            BASE_NOW_MS + TTL_MS,
+        )
+        .await;
+    let bob_tok = mint_scope_token(
+        &SECRET_A,
+        &ScopeTokenClaims {
+            store_uid: fx.store_uid.clone(),
+            token_id: "tid-bob-admin".into(),
+            actor: "human:bob".into(),
+            read_scopes: BTreeSet::from(["proj-a".into()]),
+            write_scopes: BTreeSet::new(),
+            epochs: BTreeMap::from([("proj-a".into(), proj_a.scope.epoch)]),
+            expires_at_ms: BASE_NOW_MS + TTL_MS,
+        },
+    )
+    .expect("mint bob admin scope token");
+    let w1_tok = fx
+        .mint_token(
+            ALICE_TOKEN,
+            "agent:w1",
+            &["proj-a"],
+            &["proj-a"],
+            BASE_NOW_MS + TTL_MS,
+        )
+        .await;
+
+    for (mode, want) in [
+        (SM_ALLOW, StatusCode::OK),
+        (SM_DENY, StatusCode::FORBIDDEN),
+        (SM_ERR, StatusCode::INTERNAL_SERVER_ERROR),
+    ] {
+        authz.sm_mode.store(mode, Ordering::SeqCst);
+        for (who, unscoped, scoped) in [
+            ("owner", ALICE_TOKEN, alice_tok.token.as_str()),
+            ("admin", BOB_TOKEN, bob_tok.as_str()),
+        ] {
+            let un = probe_inbox_statuses(&fx, unscoped, "inbox:ns1:lead").await;
+            let sc = probe_inbox_statuses(&fx, scoped, "inbox:ns1:lead").await;
+            for (kind, st) in &un {
+                assert_eq!(*st, want, "unscoped {who} mode={mode} {kind}");
+            }
+            assert_eq!(sc, un, "scoped parity {who} mode={mode}");
+        }
+    }
+
+    // (c) Out-of-scope restricted inbox:foo and own inbox:ns1:w1 stay 200
+    // Node(None) (no existence oracle), while foreign/malformed return 403,
+    // and can_read_target never observes a synthetic i64::MIN probe.
+    authz.sm_mode.store(SM_ALLOW, Ordering::SeqCst);
+    for id in ["inbox:foo", "inbox:ns1:w1"] {
+        fx.store
+            .commit_as(
+                &Caller::store(),
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some(id.into()),
+                    tags: vec!["scope_id:proj-b".into(), "visibility:owner_only".into()],
+                    owner: "human:alice".into(),
+                    body: json!({ "secret": true }),
+                }],
+            )
+            .expect("seed out-of-scope inbox node");
+        let (st, _, body) = fx.read_node_bearer(&w1_tok.token, id).await;
+        assert_eq!(st, StatusCode::OK, "id={id} body={body}");
+        assert_eq!(decode_read_result(&body), StoreReadResult::Node(None));
+    }
+    for denied in ["inbox:ns1:lead", "inbox:"] {
+        let (st, _, _) = fx.read_node_bearer(&w1_tok.token, denied).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "denied={denied}");
+    }
+    assert!(
+        !authz.saw_synthetic_probe.load(Ordering::SeqCst),
+        "can_read_target must never see synthetic before_ts=i64::MIN probe"
+    );
+    fx.handle.shutdown().await.expect("shutdown");
+
+    // (b) Empty-roster MultiUser with active RBAC: enforces_rbac +
+    // can_read_table("store_members") + allows_owner_only promotes human:alice
+    // to Owner on both unscoped and ScopeToken-bound inbox:ns1:lead reads.
+    let empty_authz = Arc::new(ScopedParityAuthorizer::new(false));
+    empty_authz.enforces_rbac.store(true, Ordering::SeqCst);
+    empty_authz.allow_owner_only.store(true, Ordering::SeqCst);
+    let empty_fx = start_multi_user_fixture(
+        Arc::clone(&empty_authz) as Arc<dyn ReadAuthorizer>,
+        "epoch-mu-empty",
+    )
+    .await;
+    empty_fx.create_scope(ALICE_TOKEN, "proj-a").await;
+    let empty_alice_tok = empty_fx
+        .mint_token(
+            ALICE_TOKEN,
+            "human:alice",
+            &["proj-a"],
+            &["proj-a"],
+            BASE_NOW_MS + TTL_MS,
+        )
+        .await;
+    empty_fx
+        .store
+        .commit_as(
+            &Caller::store(),
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("inbox:ns1:lead".into()),
+                tags: vec!["scope_id:proj-a".into()],
+                owner: "human:alice".into(),
+                body: json!({ "ok": true }),
+            }],
+        )
+        .expect("seed inbox node");
+    let un = probe_inbox_statuses(&empty_fx, ALICE_TOKEN, "inbox:ns1:lead").await;
+    let sc = probe_inbox_statuses(&empty_fx, &empty_alice_tok.token, "inbox:ns1:lead").await;
+    for (kind, st) in &un {
+        assert_eq!(*st, StatusCode::OK, "empty-roster unscoped {kind}");
+    }
+    assert_eq!(sc, un, "empty-roster promoted Owner scoped parity");
+    assert!(
+        !empty_authz.saw_synthetic_probe.load(Ordering::SeqCst),
+        "can_read_target must never see synthetic before_ts=i64::MIN probe"
+    );
+    empty_fx.handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn scoped_forged_etag_304_and_try_read_table_enforce_target_auth() {
+    let authz = Arc::new(ScopedParityAuthorizer::new(true));
+    let fx = Fixture::start_with_opts("", Some(Arc::clone(&authz) as Arc<dyn ReadAuthorizer>)).await;
+    fx.create_scope(ALICE_TOKEN, "proj-a").await;
+    let tok_a = fx
+        .mint_token(
+            ALICE_TOKEN,
+            "agent:w1",
+            &["proj-a"],
+            &["proj-a"],
+            BASE_NOW_MS + TTL_MS,
+        )
+        .await;
+
+    let spec = items_table_spec();
+    fx.store.ensure_table_spec(&spec).expect("ensure table");
+    let mut ops = vec![CommitOp::PutNode {
+        id: Some("n:pub".into()),
+        tags: vec!["scope_id:proj-a".into(), "doc".into()],
+        owner: "human:alice".into(),
+        body: json!({ "ok": true }),
+    }];
+    for pk in ["allow", "deny", "err"] {
+        let mut values = BTreeMap::new();
+        values.insert("id".into(), SqlVal::Text(pk.into()));
+        values.insert("scope_id".into(), SqlVal::Text("proj-a".into()));
+        values.insert("label".into(), SqlVal::Text(pk.into()));
+        ops.push(CommitOp::TablePut {
+            table: "scoped_items".into(),
+            pk: SqlVal::Text(pk.into()),
+            values,
+            actor: "human:alice".into(),
+            silent: false,
+        });
+    }
+    fx.store
+        .commit_as(&Caller::store(), &[], &ops)
+        .expect("seed scoped data");
+
+    // Observe the caller's own viewer tag, acl_epoch, and rev_epoch from one
+    // allowed scoped read (all publicly returned to the ScopeToken holder).
+    let opts = ReadProjectionOpts::default();
+    let probe = fx
+        .client
+        .post(fx.url("/api/v1/read"))
+        .bearer_auth(&tok_a.token)
+        .json(&ReadRequest::Read {
+            read: StoreRead::Node {
+                id: "n:pub".into(),
+            },
+            opts: opts.clone(),
+        })
+        .send()
+        .await
+        .expect("probe");
+    assert_eq!(probe.status(), StatusCode::OK);
+    let rev_epoch = probe
+        .headers()
+        .get("x-imp-rev-epoch")
+        .and_then(|v| v.to_str().ok())
+        .expect("rev_epoch")
+        .to_string();
+    let parsed = parse_weak_etag(
+        probe
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("etag"),
+    )
+    .expect("parse etag");
+    let meta = fx.store.sync_meta().expect("meta");
+    let table_rev = fx
+        .store
+        .table_revs(&["scoped_items".into()])
+        .expect("table_revs")
+        .expect("some")["scoped_items"];
+    let revs_tag = format!("scoped_items={table_rev};");
+    let etag_ctx = HeadEtagCtx {
+        rev_epoch: &rev_epoch,
+        meta: &meta,
+        viewer: &parsed.viewer,
+        acl_epoch: parsed.viewer_rev,
+    };
+
+    // Anti-vacuous oracle: forged scoped ETags hit 304 on allowed
+    // NodeTagEntries, Edges, and TryReadTable reads.
+    for (label, read) in [
+        (
+            "NodeTagEntries",
+            StoreRead::NodeTagEntries {
+                id: Some("n:pub".into()),
+                tag: None,
+                before_ts: None,
+                before_id: None,
+                limit: Some(10),
+            },
+        ),
+        (
+            "Edges",
+            StoreRead::Edges {
+                src: Some("n:pub".into()),
+                dst: None,
+                kind: None,
+            },
+        ),
+    ] {
+        let req_val = serde_json::to_value((&read, &opts)).unwrap();
+        let forged = etag_ctx.forge("read", &req_val, "", meta.head_seq);
+        let (st, _, _) = scoped_post_read(
+            &fx,
+            &tok_a.token,
+            &ReadRequest::Read {
+                read,
+                opts: opts.clone(),
+            },
+            Some(&forged),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_MODIFIED, "anti-vacuous scoped {label}");
+    }
+
+    let allow_try_read = StoreRead::TableGet {
+        table: "scoped_items".into(),
+        pk: SqlVal::Text("allow".into()),
+    };
+    let allow_try_req = ReadRequest::TryReadTable {
+        spec: spec.clone(),
+        read: allow_try_read.clone(),
+    };
+    let forged_try = etag_ctx.forge(
+        "try_read_table",
+        &serde_json::to_value((&spec, &allow_try_read)).unwrap(),
+        &revs_tag,
+        meta.head_seq,
+    );
+    let (st, _, _) = scoped_post_read(&fx, &tok_a.token, &allow_try_req, Some(&forged_try)).await;
+    assert_eq!(st, StatusCode::NOT_MODIFIED, "anti-vacuous scoped TryReadTable");
+    let (st, got_etag, _) = scoped_post_read(&fx, &tok_a.token, &allow_try_req, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(got_etag.as_deref(), Some(forged_try.as_str()));
+    let (st, _, _) =
+        scoped_post_read(&fx, &tok_a.token, &allow_try_req, got_etag.as_deref()).await;
+    assert_eq!(st, StatusCode::NOT_MODIFIED);
+
+    // Scoped forged-ETag 304 must reject foreign/malformed inbox targets and
+    // can_read_target denials/errors identically to wrong-rev and no-INM.
+    let denied_reads: Vec<(&str, StoreRead, &str, StatusCode)> = vec![
+        (
+            "nte foreign inbox",
+            StoreRead::NodeTagEntries {
+                id: Some("inbox:ns1:lead".into()),
+                tag: None,
+                before_ts: None,
+                before_id: None,
+                limit: Some(10),
+            },
+            "",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "nte malformed inbox",
+            StoreRead::NodeTagEntries {
+                id: Some("inbox:".into()),
+                tag: None,
+                before_ts: None,
+                before_id: None,
+                limit: Some(10),
+            },
+            "",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "edges src foreign inbox",
+            StoreRead::Edges {
+                src: Some("inbox:ns1:lead".into()),
+                dst: None,
+                kind: None,
+            },
+            "",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "edges dst node:inbox foreign",
+            StoreRead::Edges {
+                src: None,
+                dst: Some("node:inbox:ns1:lead".into()),
+                kind: None,
+            },
+            "",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "edges dst malformed node:inbox",
+            StoreRead::Edges {
+                src: None,
+                dst: Some("node:inbox:".into()),
+                kind: None,
+            },
+            "",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "edges deny",
+            StoreRead::Edges {
+                src: Some("n:deny-edge".into()),
+                dst: None,
+                kind: None,
+            },
+            "",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "edges err",
+            StoreRead::Edges {
+                src: Some("n:err-edge".into()),
+                dst: None,
+                kind: None,
+            },
+            "",
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+        (
+            "nodes deny",
+            StoreRead::Nodes {
+                owner: None,
+                tags: vec!["deny-tag".into()],
+                any_tags: vec![],
+                exclude_tags: vec![],
+                limit: Some(10),
+                order_by: None,
+            },
+            "",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "nodes err",
+            StoreRead::Nodes {
+                owner: None,
+                tags: vec!["err-tag".into()],
+                any_tags: vec![],
+                exclude_tags: vec![],
+                limit: Some(10),
+                order_by: None,
+            },
+            "",
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+        (
+            "table_get deny",
+            StoreRead::TableGet {
+                table: "scoped_items".into(),
+                pk: SqlVal::Text("deny".into()),
+            },
+            revs_tag.as_str(),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "table_get err",
+            StoreRead::TableGet {
+                table: "scoped_items".into(),
+                pk: SqlVal::Text("err".into()),
+            },
+            revs_tag.as_str(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+    ];
+    for (label, read, revs, want) in denied_reads {
+        let req_val = serde_json::to_value((&read, &opts)).unwrap();
+        let req = ReadRequest::Read {
+            read,
+            opts: opts.clone(),
+        };
+        let exact = etag_ctx.forge("read", &req_val, revs, meta.head_seq);
+        let wrong = etag_ctx.forge("read", &req_val, revs, meta.head_seq + 9_999);
+        let sweep = (0..=meta.head_seq)
+            .map(|r| etag_ctx.forge("read", &req_val, revs, r))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let no_inm = scoped_post_read(&fx, &tok_a.token, &req, None).await;
+        let with_exact = scoped_post_read(&fx, &tok_a.token, &req, Some(&exact)).await;
+        let with_wrong = scoped_post_read(&fx, &tok_a.token, &req, Some(&wrong)).await;
+        let with_sweep = scoped_post_read(&fx, &tok_a.token, &req, Some(&sweep)).await;
+        assert_eq!(no_inm.0, want, "scoped {label}: no INM");
+        assert!(no_inm.1.is_none(), "scoped {label}: unexpected ETag");
+        assert_eq!(with_exact, no_inm, "scoped {label}: exact forged ETag");
+        assert_eq!(with_wrong, no_inm, "scoped {label}: wrong rev ETag");
+        assert_eq!(with_sweep, no_inm, "scoped {label}: sweep forged ETag");
+    }
+
+    // Scoped TryReadTable enforces can_read_target (with and without matching
+    // If-None-Match) and rejects invalid TableSpec after target auth.
+    let invalid_spec = TableSpec::new("scoped_items", "id", vec![]);
+    let try_cases: Vec<(&str, TableSpec, StoreRead, StatusCode)> = vec![
+        (
+            "try get deny",
+            spec.clone(),
+            StoreRead::TableGet {
+                table: "scoped_items".into(),
+                pk: SqlVal::Text("deny".into()),
+            },
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "try get err",
+            spec.clone(),
+            StoreRead::TableGet {
+                table: "scoped_items".into(),
+                pk: SqlVal::Text("err".into()),
+            },
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+        (
+            "try query deny",
+            spec.clone(),
+            StoreRead::TableQuery {
+                table: "scoped_items".into(),
+                query: TableQuery {
+                    limit: Some(7),
+                    ..Default::default()
+                },
+            },
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "try query err",
+            spec.clone(),
+            StoreRead::TableQuery {
+                table: "scoped_items".into(),
+                query: TableQuery {
+                    limit: Some(8),
+                    ..Default::default()
+                },
+            },
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+        (
+            "try invalid spec query",
+            invalid_spec.clone(),
+            StoreRead::TableQuery {
+                table: "scoped_items".into(),
+                query: TableQuery {
+                    limit: Some(5),
+                    ..Default::default()
+                },
+            },
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "try denied target before invalid spec",
+            invalid_spec,
+            StoreRead::TableGet {
+                table: "scoped_items".into(),
+                pk: SqlVal::Text("deny".into()),
+            },
+            StatusCode::FORBIDDEN,
+        ),
+    ];
+    for (label, case_spec, read, want) in try_cases {
+        let req_val = serde_json::to_value((&case_spec, &read)).unwrap();
+        let req = ReadRequest::TryReadTable {
+            spec: case_spec,
+            read,
+        };
+        let exact = etag_ctx.forge("try_read_table", &req_val, &revs_tag, meta.head_seq);
+        let no_inm = scoped_post_read(&fx, &tok_a.token, &req, None).await;
+        let with_exact = scoped_post_read(&fx, &tok_a.token, &req, Some(&exact)).await;
+        assert_eq!(no_inm.0, want, "scoped {label}: no INM");
+        assert!(no_inm.1.is_none(), "scoped {label}: unexpected ETag");
+        assert_eq!(with_exact, no_inm, "scoped {label}: exact forged ETag");
+    }
+
+    assert!(!authz.saw_synthetic_probe.load(Ordering::SeqCst));
     fx.handle.shutdown().await.expect("shutdown");
 }

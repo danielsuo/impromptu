@@ -612,20 +612,19 @@ pub(crate) async fn handle_read(
             let policy = auth.session.read_policy();
             let store = state.store.clone();
             let scoped_store = auth.scoped_store.clone();
-            let read_auth_ctx = auth.read_auth_ctx();
             let sse_hub = Arc::clone(&state.sse_hub);
             let viewer = compute_viewer_tag(&auth.identity);
             let rev_epoch = state.rev_epoch.clone();
             let inm_headers = headers.clone();
             let outcome = run_blocking(move || {
                 let backend = store.backend().as_ref();
+                let matches_spec = matches!(
+                    &read,
+                    StoreRead::TableGet { table, .. } | StoreRead::TableQuery { table, .. }
+                        if table == &spec.name
+                );
                 if let Some(ref scoped) = scoped_store {
                     check_scoped_store_live(scoped)?;
-                    let matches_spec = matches!(
-                        &read,
-                        StoreRead::TableGet { table, .. } | StoreRead::TableQuery { table, .. }
-                            if table == &spec.name
-                    );
                     if !matches_spec {
                         return Err(ApiError::bad_request(
                             "try_read_table requires a table_get or table_query matching spec.name",
@@ -642,8 +641,6 @@ pub(crate) async fn handle_read(
                         scoped,
                         raw_backend: backend,
                         policy: &policy,
-                        authz: authz.as_ref(),
-                        auth_ctx: &read_auth_ctx,
                     }
                     .execute_try_read_table(&spec, req_read),
                     None => policy
@@ -686,6 +683,15 @@ pub(crate) async fn handle_read(
                         if let Some(ref scoped) = scoped_store {
                             check_scoped_store_live(scoped)?;
                         }
+                        policy
+                            .authorize_read_target_for_backend(backend, &read)
+                            .map_err(ApiError::from_rpc_error)?;
+                        if !matches_spec {
+                            return Err(ApiError::bad_request(
+                                "try_read_table requires a table_get or table_query matching spec.name",
+                            ));
+                        }
+                        spec.validate().map_err(ApiError::bad_request)?;
                         return Ok((meta, Some(etag), None));
                     }
                     let res = run_try_read(read)?;
@@ -734,7 +740,6 @@ pub(crate) async fn handle_read(
             let policy = auth.session.read_policy();
             let store = state.store.clone();
             let scoped_store = auth.scoped_store.clone();
-            let read_auth_ctx = auth.read_auth_ctx();
             let sse_hub = Arc::clone(&state.sse_hub);
             let viewer = compute_viewer_tag(&auth.identity);
             let rev_epoch = state.rev_epoch.clone();
@@ -790,13 +795,20 @@ pub(crate) async fn handle_read(
                     scoped,
                     raw_backend: backend,
                     policy: &policy,
-                    authz: authz.as_ref(),
-                    auth_ctx: &read_auth_ctx,
                 });
                 if let Some(ref tag) = etag {
                     if if_none_match_matches(&inm_headers, tag) {
-                        // Guard single-node reads against forged ETags on
-                        // restricted nodes before returning 304.
+                        // Guard against forged ETags on restricted targets and
+                        // nodes before returning 304; bare Node reads invoke
+                        // target auth once inside verify_nodes_visible.
+                        if !matches!(read, StoreRead::Node { .. }) {
+                            if let Some(ref scoped) = scoped_store {
+                                check_scoped_store_live(scoped)?;
+                            }
+                            policy
+                                .authorize_read_target_for_backend(backend, &read)
+                                .map_err(ApiError::from_rpc_error)?;
+                        }
                         match scoped_ctx.as_ref() {
                             Some(ctx) => ctx.verify_nodes_visible(&nodes)?,
                             None => verify_nodes_visible(&policy, backend, &nodes)?,
@@ -935,7 +947,6 @@ pub(crate) async fn handle_query(
     let policy = auth.session.read_policy();
     let store = state.store.clone();
     let scoped_store = auth.scoped_store.clone();
-    let read_auth_ctx = auth.read_auth_ctx();
     let sse_hub = Arc::clone(&state.sse_hub);
     let viewer = compute_viewer_tag(&auth.identity);
     let rev_epoch = state.rev_epoch.clone();
@@ -987,8 +998,6 @@ pub(crate) async fn handle_query(
             scoped,
             raw_backend: backend,
             policy: &policy,
-            authz: authz.as_ref(),
-            auth_ctx: &read_auth_ctx,
         });
         if if_none_match_matches(&inm_headers, &pre_etag) {
             if let QueryRequest::IncomingTree { ref query, .. } = req {

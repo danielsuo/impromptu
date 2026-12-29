@@ -3,23 +3,25 @@
 //! `client_op_id` commit idempotency.
 
 use flate2::read::GzDecoder;
+use impromptu_core::state::{sha256_hex_json, StoreSyncMeta};
 use impromptu_store::{
     ColSpec, ColType, CommitOp, Handle, IncomingSummarySpec, IncomingTreeQuery, MemoryBackend,
     Node, NoopBackend, Precondition, ReadAuthContext, ReadAuthorizer, SqlVal, StoreBackend,
-    StoreEvent, StoreRead, StoreReadFn, TableQuery, TableSpec, TagExclusion, TaggedPageQuery,
-    OMITTED_ACTOR,
+    StoreBackendExt, StoreEvent, StoreRead, StoreReadFn, StoreServerAuth, TableQuery, TableSpec,
+    TagExclusion, TaggedPageQuery, OMITTED_ACTOR,
 };
 use impromptu_store_http::{
-    parse_weak_etag, AuthScope, CommitRequest, DeviceAuthStore, DigestTokenAuthBackend, Principal,
-    QueryRequest, ReadProjectionOpts, ReadRequest, StoreHttpHandle, StoreHttpServer,
-    TableRevsRequest, TokenGrant,
+    format_weak_etag, parse_weak_etag, AuthScope, CommitRequest, DeviceAuthStore,
+    DigestTokenAuthBackend, Principal, QueryRequest, ReadProjectionOpts, ReadRequest,
+    StoreHttpHandle, StoreHttpServer, TableRevsRequest, TokenGrant,
 };
 use reqwest::{header, Client, StatusCode};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 
@@ -1853,6 +1855,946 @@ async fn gzip_negotiation_on_read_and_query_respects_q0_threshold_and_304() {
     assert_eq!(r304.status(), StatusCode::NOT_MODIFIED);
     assert!(r304.headers().get(header::CONTENT_ENCODING).is_none());
     assert!(r304.bytes().await.unwrap().is_empty());
+
+    handle.shutdown().await.unwrap();
+}
+
+struct ForgeEtagCtx {
+    rev_epoch: String,
+    meta: StoreSyncMeta,
+    viewer: String,
+    acl_epoch: u64,
+}
+
+impl ForgeEtagCtx {
+    fn viewer_tag(principal: &str, scope: &str, acl_tag: &str, authz_name: &str) -> String {
+        let mut h = Sha256::new();
+        h.update(b"imp-store-http-viewer-v1\0");
+        for s in [principal, scope, acl_tag, authz_name] {
+            h.update((s.len() as u64).to_le_bytes());
+            h.update(s.as_bytes());
+        }
+        hex::encode(&h.finalize()[..8])
+    }
+
+    fn qhash(&self, uses_events_floor: bool, parts: &[(&str, &str)]) -> String {
+        let mut h = Sha256::new();
+        if uses_events_floor {
+            h.update(b"imp-store-http-qhash-v1\0");
+        } else {
+            h.update(b"imp-store-http-qhash-scoped-v1\0");
+        }
+        for s in [self.rev_epoch.as_str(), self.meta.store_uid.as_str()] {
+            h.update((s.len() as u64).to_le_bytes());
+            h.update(s.as_bytes());
+        }
+        h.update(self.meta.schema_version.to_le_bytes());
+        if uses_events_floor {
+            h.update(self.meta.events_floor_seq.to_le_bytes());
+        }
+        h.update((parts.len() as u64).to_le_bytes());
+        for (k, v) in parts {
+            h.update((k.len() as u64).to_le_bytes());
+            h.update(k.as_bytes());
+            h.update((v.len() as u64).to_le_bytes());
+            h.update(v.as_bytes());
+        }
+        hex::encode(&h.finalize()[..8])
+    }
+
+    fn read_etag(
+        &self,
+        op: &str,
+        src: &str,
+        req_val: &Value,
+        revs: &str,
+        domain_rev: u64,
+    ) -> String {
+        let req_hash = sha256_hex_json(req_val);
+        let qhash = self.qhash(
+            src == "head",
+            &[
+                ("op", op),
+                ("src", src),
+                ("req", &req_hash),
+                ("revs", revs),
+            ],
+        );
+        format_weak_etag(
+            "read",
+            &self.meta.store_uid,
+            &self.viewer,
+            domain_rev,
+            self.acl_epoch,
+            &qhash,
+        )
+    }
+
+    fn sweep_etag(&self, op: &str, src: &str, req_val: &Value, revs: &str, max_rev: u64) -> String {
+        (0..=max_rev)
+            .map(|r| self.read_etag(op, src, req_val, revs, r))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+struct TargetGateAuthorizer {
+    target_calls: Mutex<Vec<String>>,
+}
+
+impl TargetGateAuthorizer {
+    fn new() -> Self {
+        Self {
+            target_calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take_calls(&self) -> Vec<String> {
+        std::mem::take(&mut *self.target_calls.lock().unwrap())
+    }
+}
+
+impl ReadAuthorizer for TargetGateAuthorizer {
+    fn name(&self) -> &str {
+        "target-gate"
+    }
+
+    fn can_read_table(
+        &self,
+        ctx: &ReadAuthContext,
+        table: &str,
+        _read: Option<&StoreReadFn<'_>>,
+    ) -> Result<bool, String> {
+        Ok(ctx.is_human || table != "authz_denied_tbl")
+    }
+
+    fn can_read_target(
+        &self,
+        ctx: &ReadAuthContext,
+        req: &StoreRead,
+        _read: &StoreReadFn<'_>,
+    ) -> Result<bool, String> {
+        let label = match req {
+            StoreRead::Node { id } => format!("node:{id}"),
+            StoreRead::Snapshot { reads } => format!("snapshot:{}", reads.len()),
+            StoreRead::Edges { .. } => "edges".into(),
+            StoreRead::Nodes { .. } => "nodes".into(),
+            StoreRead::NodeTagEntries { .. } => "node_tag_entries".into(),
+            StoreRead::TableGet { .. } => "table_get".into(),
+            StoreRead::TableQuery { .. } => "table_query".into(),
+            _ => "other".into(),
+        };
+        if !ctx.is_human {
+            self.target_calls.lock().unwrap().push(label);
+        } else {
+            return Ok(true);
+        }
+        match req {
+            StoreRead::Node { id } if id == "n:node-err" => Err("node target boom".into()),
+            StoreRead::Edges { src, .. } if src.as_deref() == Some("n:deny-edge") => Ok(false),
+            StoreRead::Edges { src, .. } if src.as_deref() == Some("n:err-edge") => {
+                Err("edge target boom".into())
+            }
+            StoreRead::Nodes { tags, .. } if tags.iter().any(|t| t == "deny-tag") => Ok(false),
+            StoreRead::Nodes { tags, .. } if tags.iter().any(|t| t == "err-tag") => {
+                Err("nodes target boom".into())
+            }
+            StoreRead::TableGet {
+                pk: SqlVal::Text(pk),
+                ..
+            } if pk == "deny" => Ok(false),
+            StoreRead::TableGet {
+                pk: SqlVal::Text(pk),
+                ..
+            } if pk == "err" => Err("table get boom".into()),
+            StoreRead::TableQuery { query, .. } if query.limit == Some(7) => Ok(false),
+            StoreRead::TableQuery { query, .. } if query.limit == Some(8) => {
+                Err("table query boom".into())
+            }
+            StoreRead::Snapshot { reads }
+                if reads.iter().any(|r| {
+                    matches!(r, StoreRead::Edges { src: Some(s), .. } if s == "n:snap-deny")
+                }) =>
+            {
+                Ok(false)
+            }
+            StoreRead::Snapshot { reads }
+                if reads.iter().any(|r| {
+                    matches!(r, StoreRead::Edges { src: Some(s), .. } if s == "n:snap-err")
+                }) =>
+            {
+                Err("snapshot target boom".into())
+            }
+            _ => Ok(true),
+        }
+    }
+}
+
+async fn post_read_with_inm(
+    http: &Client,
+    url: &str,
+    bearer: &str,
+    req: &ReadRequest,
+    inm: Option<&str>,
+) -> (StatusCode, Option<String>, Vec<u8>) {
+    let mut builder = http.post(url).bearer_auth(bearer).json(req);
+    if let Some(tag) = inm {
+        builder = builder.header(header::IF_NONE_MATCH, tag);
+    }
+    let resp = builder.send().await.unwrap();
+    let status = resp.status();
+    let etag = resp
+        .headers()
+        .get(header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let body = resp.bytes().await.unwrap().to_vec();
+    (status, etag, body)
+}
+
+#[tokio::test]
+async fn forged_etag_304_enforces_target_auth_try_read_validation_and_snapshot_order() {
+    let backend: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
+    let items_spec = make_kv_table("items");
+    let other_spec = make_kv_table("other");
+    let secret_spec = make_kv_table("secret_tbl");
+    let authz_denied_spec = make_kv_table("authz_denied_tbl");
+    for spec in [&items_spec, &other_spec, &secret_spec, &authz_denied_spec] {
+        backend.ensure_table_spec(spec).unwrap();
+    }
+
+    let auth = Arc::new(DigestTokenAuthBackend::new("inst_forged_etag"));
+    auth.insert(
+        "owner",
+        TokenGrant::bearer(Principal::parse("human:owner").unwrap(), AuthScope::Owner),
+    )
+    .unwrap();
+    auth.insert(
+        "agent",
+        TokenGrant::bearer(Principal::parse("agent:w1").unwrap(), AuthScope::Peer),
+    )
+    .unwrap();
+
+    let gate = Arc::new(TargetGateAuthorizer::new());
+    let server = StoreHttpServer::builder(Arc::clone(&backend))
+        .server_auth(StoreServerAuth::default().with_restricted_tables(["secret_tbl"]))
+        .read_authorizer(Arc::clone(&gate) as Arc<dyn ReadAuthorizer>)
+        .auth_backend(auth)
+        .rev_epoch("epoch-forge-1")
+        .build()
+        .unwrap();
+    let handle = spawn(server).await;
+    let base = handle.base_url();
+    let read_url = format!("{base}/api/v1/read");
+    let http = client();
+
+    // Seed public, owner-only, and foreign-inbox nodes plus table rows so
+    // domain_rev and table_revs are non-zero and distinct.
+    let seed = http
+        .post(format!("{base}/api/v1/commit"))
+        .bearer_auth("owner")
+        .json(&CommitRequest {
+            ops: vec![
+                CommitOp::PutNode {
+                    id: Some("n:pub".into()),
+                    tags: vec!["doc".into()],
+                    owner: OMITTED_ACTOR.into(),
+                    body: json!({ "ok": true }),
+                },
+                CommitOp::PutNode {
+                    id: Some("n:priv".into()),
+                    tags: vec!["doc".into(), "visibility:owner_only".into()],
+                    owner: OMITTED_ACTOR.into(),
+                    body: json!({ "secret": true }),
+                },
+                CommitOp::PutNode {
+                    id: Some("n:node-err".into()),
+                    tags: vec!["doc".into()],
+                    owner: OMITTED_ACTOR.into(),
+                    body: json!({ "ok": true }),
+                },
+                CommitOp::PutNode {
+                    id: Some("inbox:ns1:lead".into()),
+                    tags: vec!["msg".into()],
+                    owner: OMITTED_ACTOR.into(),
+                    body: json!({ "secret": "lead" }),
+                },
+                CommitOp::TablePut {
+                    table: "items".into(),
+                    pk: SqlVal::Text("allow".into()),
+                    values: kv_vals("allow", 1),
+                    actor: OMITTED_ACTOR.into(),
+                    silent: false,
+                },
+                CommitOp::TablePut {
+                    table: "items".into(),
+                    pk: SqlVal::Text("deny".into()),
+                    values: kv_vals("deny", 2),
+                    actor: OMITTED_ACTOR.into(),
+                    silent: false,
+                },
+                CommitOp::TablePut {
+                    table: "items".into(),
+                    pk: SqlVal::Text("err".into()),
+                    values: kv_vals("err", 3),
+                    actor: OMITTED_ACTOR.into(),
+                    silent: false,
+                },
+                CommitOp::TablePut {
+                    table: "other".into(),
+                    pk: SqlVal::Text("allow".into()),
+                    values: kv_vals("allow", 9),
+                    actor: OMITTED_ACTOR.into(),
+                    silent: false,
+                },
+            ],
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(seed.status(), StatusCode::OK);
+
+    let meta = backend.sync_meta().unwrap();
+    let table_revs = backend
+        .table_revs(&[
+            "items".into(),
+            "other".into(),
+            "secret_tbl".into(),
+            "authz_denied_tbl".into(),
+        ])
+        .unwrap()
+        .unwrap();
+    let items_rev = table_revs["items"];
+    let other_rev = table_revs["other"];
+    let items_revs_tag = format!("items={items_rev};");
+    let items_other_revs_tag = format!("items={items_rev};other={other_rev};");
+    let opts = ReadProjectionOpts::default();
+
+    // Prime an allowed owner read to catch up rev_index and observe acl_epoch.
+    let (st, prime_etag, _) = post_read_with_inm(
+        &http,
+        &read_url,
+        "owner",
+        &ReadRequest::Read {
+            read: StoreRead::Node {
+                id: "n:pub".into(),
+            },
+            opts: opts.clone(),
+        },
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let prime_parsed = parse_weak_etag(&prime_etag.unwrap()).unwrap();
+    let forge = ForgeEtagCtx {
+        rev_epoch: "epoch-forge-1".into(),
+        meta: meta.clone(),
+        viewer: ForgeEtagCtx::viewer_tag("agent:w1", "peer", "", ""),
+        acl_epoch: prime_parsed.viewer_rev,
+    };
+
+    // Helper: inspect the exact server domain_rev via an allowed owner 200 read.
+    let owner_domain_rev = |req: ReadRequest| {
+        let http = http.clone();
+        let read_url = read_url.clone();
+        async move {
+            let (st, etag, body) = post_read_with_inm(&http, &read_url, "owner", &req, None).await;
+            assert_eq!(
+                st,
+                StatusCode::OK,
+                "owner probe failed: {}",
+                String::from_utf8_lossy(&body)
+            );
+            parse_weak_etag(&etag.expect("owner etag"))
+                .expect("parse owner etag")
+                .domain_rev
+        }
+    };
+
+    // Anti-vacuous oracle: forged ETags (never fetched by agent) hit 304 on
+    // allowed NodeTagEntries, Edges, and TryReadTable reads.
+    let allowed_nte = StoreRead::NodeTagEntries {
+        id: Some("n:pub".into()),
+        tag: None,
+        before_ts: None,
+        before_id: None,
+        limit: Some(10),
+    };
+    let allowed_nte_req = ReadRequest::Read {
+        read: allowed_nte.clone(),
+        opts: opts.clone(),
+    };
+    let allowed_nte_rev = owner_domain_rev(allowed_nte_req.clone()).await;
+    let forged_nte = forge.read_etag(
+        "read",
+        "scoped",
+        &serde_json::to_value((&allowed_nte, &opts)).unwrap(),
+        "",
+        allowed_nte_rev,
+    );
+    let (st, _, _) =
+        post_read_with_inm(&http, &read_url, "agent", &allowed_nte_req, Some(&forged_nte)).await;
+    assert_eq!(st, StatusCode::NOT_MODIFIED, "anti-vacuous NodeTagEntries");
+
+    let allowed_edges = StoreRead::Edges {
+        src: Some("n:pub".into()),
+        dst: None,
+        kind: None,
+    };
+    let allowed_edges_req = ReadRequest::Read {
+        read: allowed_edges.clone(),
+        opts: opts.clone(),
+    };
+    let allowed_edges_rev = owner_domain_rev(allowed_edges_req.clone()).await;
+    let forged_edges = forge.read_etag(
+        "read",
+        "scoped",
+        &serde_json::to_value((&allowed_edges, &opts)).unwrap(),
+        "",
+        allowed_edges_rev,
+    );
+    let (st, _, _) = post_read_with_inm(
+        &http,
+        &read_url,
+        "agent",
+        &allowed_edges_req,
+        Some(&forged_edges),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_MODIFIED, "anti-vacuous Edges");
+
+    let allowed_try_read = StoreRead::TableGet {
+        table: "items".into(),
+        pk: SqlVal::Text("allow".into()),
+    };
+    let allowed_try_req = ReadRequest::TryReadTable {
+        spec: items_spec.clone(),
+        read: allowed_try_read.clone(),
+    };
+    let forged_try = forge.read_etag(
+        "try_read_table",
+        "table",
+        &serde_json::to_value((&items_spec, &allowed_try_read)).unwrap(),
+        &items_revs_tag,
+        items_rev,
+    );
+    let (st, _, _) =
+        post_read_with_inm(&http, &read_url, "agent", &allowed_try_req, Some(&forged_try)).await;
+    assert_eq!(st, StatusCode::NOT_MODIFIED, "anti-vacuous TryReadTable");
+    // Also verify allowed TryReadTable returns 200 (matching forged ETag) then 304.
+    let (st, got_etag, _) =
+        post_read_with_inm(&http, &read_url, "agent", &allowed_try_req, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(got_etag.as_deref(), Some(forged_try.as_str()));
+    let (st, _, _) =
+        post_read_with_inm(&http, &read_url, "agent", &allowed_try_req, got_etag.as_deref()).await;
+    assert_eq!(st, StatusCode::NOT_MODIFIED);
+
+    // EC1: Forged exact ETag, comma-separated sweep, wrong domain_rev, and no
+    // If-None-Match must all yield identical 403/500 responses with no ETag.
+    let denied_reads = vec![
+        (
+            "nte foreign inbox",
+            StoreRead::NodeTagEntries {
+                id: Some("inbox:ns1:lead".into()),
+                tag: None,
+                before_ts: None,
+                before_id: None,
+                limit: Some(10),
+            },
+            "scoped",
+            "",
+            None,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "nte malformed inbox",
+            StoreRead::NodeTagEntries {
+                id: Some("inbox:".into()),
+                tag: None,
+                before_ts: None,
+                before_id: None,
+                limit: Some(10),
+            },
+            "scoped",
+            "",
+            Some(0),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "edges src foreign inbox",
+            StoreRead::Edges {
+                src: Some("inbox:ns1:lead".into()),
+                dst: None,
+                kind: None,
+            },
+            "scoped",
+            "",
+            None,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "edges dst node:inbox foreign",
+            StoreRead::Edges {
+                src: None,
+                dst: Some("node:inbox:ns1:lead".into()),
+                kind: None,
+            },
+            "scoped",
+            "",
+            None,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "edges src malformed inbox",
+            StoreRead::Edges {
+                src: Some("inbox:".into()),
+                dst: None,
+                kind: None,
+            },
+            "scoped",
+            "",
+            Some(0),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "edges dst malformed node:inbox",
+            StoreRead::Edges {
+                src: None,
+                dst: Some("node:inbox:".into()),
+                kind: None,
+            },
+            "scoped",
+            "",
+            Some(0),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "edges denied by can_read_target",
+            StoreRead::Edges {
+                src: Some("n:deny-edge".into()),
+                dst: None,
+                kind: None,
+            },
+            "scoped",
+            "",
+            None,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "edges errored by can_read_target",
+            StoreRead::Edges {
+                src: Some("n:err-edge".into()),
+                dst: None,
+                kind: None,
+            },
+            "scoped",
+            "",
+            None,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+        (
+            "nodes denied by can_read_target",
+            StoreRead::Nodes {
+                owner: None,
+                tags: vec!["deny-tag".into()],
+                any_tags: vec![],
+                exclude_tags: vec![],
+                limit: Some(10),
+                order_by: None,
+            },
+            "scoped",
+            "",
+            None,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "nodes errored by can_read_target",
+            StoreRead::Nodes {
+                owner: None,
+                tags: vec!["err-tag".into()],
+                any_tags: vec![],
+                exclude_tags: vec![],
+                limit: Some(10),
+                order_by: None,
+            },
+            "scoped",
+            "",
+            None,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+        (
+            "table_get denied by can_read_target",
+            StoreRead::TableGet {
+                table: "items".into(),
+                pk: SqlVal::Text("deny".into()),
+            },
+            "table",
+            items_revs_tag.as_str(),
+            Some(items_rev),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "table_get errored by can_read_target",
+            StoreRead::TableGet {
+                table: "items".into(),
+                pk: SqlVal::Text("err".into()),
+            },
+            "table",
+            items_revs_tag.as_str(),
+            Some(items_rev),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+    ];
+
+    let max_sweep = meta.head_seq.max(items_rev).max(other_rev);
+    for (label, read, src, revs, fixed_rev, want) in denied_reads {
+        let req = ReadRequest::Read {
+            read: read.clone(),
+            opts: opts.clone(),
+        };
+        let exact_rev = match fixed_rev {
+            Some(r) => r,
+            None => owner_domain_rev(req.clone()).await,
+        };
+        let req_val = serde_json::to_value((&read, &opts)).unwrap();
+        let exact = forge.read_etag("read", src, &req_val, revs, exact_rev);
+        let wrong = forge.read_etag("read", src, &req_val, revs, exact_rev + 9_999);
+        let sweep = forge.sweep_etag("read", src, &req_val, revs, max_sweep);
+
+        let no_inm = post_read_with_inm(&http, &read_url, "agent", &req, None).await;
+        let with_exact = post_read_with_inm(&http, &read_url, "agent", &req, Some(&exact)).await;
+        let with_wrong = post_read_with_inm(&http, &read_url, "agent", &req, Some(&wrong)).await;
+        let with_sweep = post_read_with_inm(&http, &read_url, "agent", &req, Some(&sweep)).await;
+        assert_eq!(no_inm.0, want, "{label}: no If-None-Match");
+        assert!(no_inm.1.is_none(), "{label}: unexpected ETag");
+        assert_eq!(with_exact, no_inm, "{label}: exact forged ETag");
+        assert_eq!(with_wrong, no_inm, "{label}: wrong domain_rev ETag");
+        assert_eq!(with_sweep, no_inm, "{label}: sweep forged ETag");
+    }
+
+    // EC3: Unscoped TryReadTable enforces can_read_target and validates
+    // matches_spec + spec.validate() after 403 table/target checks on 304.
+    let invalid_items_spec = TableSpec::new("items", "id", vec![]);
+    let invalid_secret_spec = TableSpec::new("secret_tbl", "id", vec![]);
+    let secret_rev = table_revs["secret_tbl"];
+    let authz_denied_rev = table_revs["authz_denied_tbl"];
+    let secret_revs_tag = format!("secret_tbl={secret_rev};");
+    let authz_denied_revs_tag = format!("authz_denied_tbl={authz_denied_rev};");
+    let items_secret_revs_tag = format!("items={items_rev};secret_tbl={secret_rev};");
+    let try_cases: Vec<(&str, TableSpec, StoreRead, &str, u64, StatusCode)> = vec![
+        (
+            "try_read_table get deny",
+            items_spec.clone(),
+            StoreRead::TableGet {
+                table: "items".into(),
+                pk: SqlVal::Text("deny".into()),
+            },
+            items_revs_tag.as_str(),
+            items_rev,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "try_read_table get err",
+            items_spec.clone(),
+            StoreRead::TableGet {
+                table: "items".into(),
+                pk: SqlVal::Text("err".into()),
+            },
+            items_revs_tag.as_str(),
+            items_rev,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+        (
+            "try_read_table query deny",
+            items_spec.clone(),
+            StoreRead::TableQuery {
+                table: "items".into(),
+                query: TableQuery {
+                    limit: Some(7),
+                    ..Default::default()
+                },
+            },
+            items_revs_tag.as_str(),
+            items_rev,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "try_read_table query err",
+            items_spec.clone(),
+            StoreRead::TableQuery {
+                table: "items".into(),
+                query: TableQuery {
+                    limit: Some(8),
+                    ..Default::default()
+                },
+            },
+            items_revs_tag.as_str(),
+            items_rev,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+        (
+            "try_read_table mismatched other table",
+            items_spec.clone(),
+            StoreRead::TableGet {
+                table: "other".into(),
+                pk: SqlVal::Text("allow".into()),
+            },
+            items_other_revs_tag.as_str(),
+            items_rev.max(other_rev),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "try_read_table mismatched HeadSeq",
+            items_spec.clone(),
+            StoreRead::HeadSeq,
+            items_revs_tag.as_str(),
+            items_rev,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "try_read_table invalid TableSpec",
+            invalid_items_spec.clone(),
+            StoreRead::TableGet {
+                table: "items".into(),
+                pk: SqlVal::Text("allow".into()),
+            },
+            items_revs_tag.as_str(),
+            items_rev,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "try_read_table restricted spec before invalid spec",
+            invalid_secret_spec,
+            StoreRead::TableGet {
+                table: "secret_tbl".into(),
+                pk: SqlVal::Text("allow".into()),
+            },
+            secret_revs_tag.as_str(),
+            secret_rev,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "try_read_table authz-denied table before invalid spec",
+            TableSpec::new("authz_denied_tbl", "id", vec![]),
+            StoreRead::TableGet {
+                table: "authz_denied_tbl".into(),
+                pk: SqlVal::Text("allow".into()),
+            },
+            authz_denied_revs_tag.as_str(),
+            authz_denied_rev,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "try_read_table restricted mismatched table before 400",
+            items_spec.clone(),
+            StoreRead::TableGet {
+                table: "secret_tbl".into(),
+                pk: SqlVal::Text("allow".into()),
+            },
+            items_secret_revs_tag.as_str(),
+            items_rev.max(secret_rev),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "try_read_table denied target before invalid spec",
+            invalid_items_spec,
+            StoreRead::TableGet {
+                table: "items".into(),
+                pk: SqlVal::Text("deny".into()),
+            },
+            items_revs_tag.as_str(),
+            items_rev,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "try_read_table denied mismatched target before 400",
+            items_spec.clone(),
+            StoreRead::TableGet {
+                table: "other".into(),
+                pk: SqlVal::Text("deny".into()),
+            },
+            items_other_revs_tag.as_str(),
+            items_rev.max(other_rev),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "try_read_table inbox target before mismatch 400",
+            items_spec.clone(),
+            StoreRead::Edges {
+                src: Some("inbox:ns1:lead".into()),
+                dst: None,
+                kind: None,
+            },
+            items_revs_tag.as_str(),
+            items_rev,
+            StatusCode::FORBIDDEN,
+        ),
+    ];
+    for (label, spec, read, revs, rev, want) in try_cases {
+        let req_val = serde_json::to_value((&spec, &read)).unwrap();
+        let req = ReadRequest::TryReadTable { spec, read };
+        let exact = forge.read_etag("try_read_table", "table", &req_val, revs, rev);
+        let wrong = forge.read_etag("try_read_table", "table", &req_val, revs, rev + 9_999);
+        let no_inm = post_read_with_inm(&http, &read_url, "agent", &req, None).await;
+        let with_exact = post_read_with_inm(&http, &read_url, "agent", &req, Some(&exact)).await;
+        let with_wrong = post_read_with_inm(&http, &read_url, "agent", &req, Some(&wrong)).await;
+        assert_eq!(no_inm.0, want, "{label}: no If-None-Match");
+        assert!(no_inm.1.is_none(), "{label}: unexpected ETag");
+        assert_eq!(with_exact.0, want, "{label}: exact forged ETag");
+        assert!(with_exact.1.is_none(), "{label}: exact unexpected ETag");
+        assert_eq!(with_wrong, no_inm, "{label}: wrong domain_rev");
+        if want != StatusCode::BAD_REQUEST {
+            assert_eq!(with_exact, no_inm, "{label}: exact body matches no-INM");
+        }
+    }
+
+    // EC4: Bare StoreRead::Node 304 calls can_read_target exactly once.
+    let node_req = ReadRequest::Read {
+        read: StoreRead::Node {
+            id: "n:pub".into(),
+        },
+        opts: opts.clone(),
+    };
+    let (st, node_etag, _) = post_read_with_inm(&http, &read_url, "agent", &node_req, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let _ = gate.take_calls();
+    let (st, _, _) =
+        post_read_with_inm(&http, &read_url, "agent", &node_req, node_etag.as_deref()).await;
+    assert_eq!(st, StatusCode::NOT_MODIFIED);
+    assert_eq!(gate.take_calls(), vec!["node:n:pub"]);
+
+    // EC4: Snapshot 304 runs authorize_read_target_for_backend before
+    // verify_nodes_visible, matching execute_read 403/500 ordering.
+    let snap_cases: Vec<(&str, StoreRead, StatusCode, Vec<&str>)> = vec![
+        (
+            "snapshot visible node + foreign inbox edge",
+            StoreRead::Snapshot {
+                reads: vec![
+                    StoreRead::Node {
+                        id: "n:pub".into(),
+                    },
+                    StoreRead::Edges {
+                        src: Some("inbox:ns1:lead".into()),
+                        dst: None,
+                        kind: None,
+                    },
+                ],
+            },
+            StatusCode::FORBIDDEN,
+            vec![],
+        ),
+        (
+            "snapshot denied only at snapshot level",
+            StoreRead::Snapshot {
+                reads: vec![
+                    StoreRead::Node {
+                        id: "n:pub".into(),
+                    },
+                    StoreRead::Edges {
+                        src: Some("n:snap-deny".into()),
+                        dst: None,
+                        kind: None,
+                    },
+                ],
+            },
+            StatusCode::FORBIDDEN,
+            vec!["snapshot:2"],
+        ),
+        (
+            "snapshot errored only at snapshot level before hidden node 403",
+            StoreRead::Snapshot {
+                reads: vec![
+                    StoreRead::Node {
+                        id: "n:priv".into(),
+                    },
+                    StoreRead::Edges {
+                        src: Some("n:snap-err".into()),
+                        dst: None,
+                        kind: None,
+                    },
+                ],
+            },
+            StatusCode::INTERNAL_SERVER_ERROR,
+            vec!["snapshot:2"],
+        ),
+        (
+            "snapshot denied at snapshot level before node-level error 500",
+            StoreRead::Snapshot {
+                reads: vec![
+                    StoreRead::Node {
+                        id: "n:node-err".into(),
+                    },
+                    StoreRead::Edges {
+                        src: Some("n:snap-deny".into()),
+                        dst: None,
+                        kind: None,
+                    },
+                ],
+            },
+            StatusCode::FORBIDDEN,
+            vec!["snapshot:2"],
+        ),
+    ];
+    for (label, read, want, want_calls) in snap_cases {
+        let req = ReadRequest::Read {
+            read: read.clone(),
+            opts: opts.clone(),
+        };
+        let rev = owner_domain_rev(req.clone()).await;
+        let req_val = serde_json::to_value((&read, &opts)).unwrap();
+        let exact = forge.read_etag("read", "scoped", &req_val, "", rev);
+        let no_inm = post_read_with_inm(&http, &read_url, "agent", &req, None).await;
+        let _ = gate.take_calls();
+        let with_exact = post_read_with_inm(&http, &read_url, "agent", &req, Some(&exact)).await;
+        let calls = gate.take_calls();
+        assert_eq!(no_inm.0, want, "{label}: no If-None-Match");
+        assert_eq!(with_exact, no_inm, "{label}: exact forged ETag");
+        assert!(with_exact.1.is_none(), "{label}: unexpected ETag");
+        assert_eq!(calls, want_calls, "{label}: can_read_target call order");
+    }
+
+    // Valid allowed Snapshot and SingleUser owner inbox read still 200 -> 304.
+    let ok_snap = ReadRequest::Read {
+        read: StoreRead::Snapshot {
+            reads: vec![
+                StoreRead::Node {
+                    id: "n:pub".into(),
+                },
+                StoreRead::Edges {
+                    src: Some("n:pub".into()),
+                    dst: None,
+                    kind: None,
+                },
+            ],
+        },
+        opts: opts.clone(),
+    };
+    let (st, snap_etag, _) = post_read_with_inm(&http, &read_url, "agent", &ok_snap, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let _ = gate.take_calls();
+    let (st, _, _) =
+        post_read_with_inm(&http, &read_url, "agent", &ok_snap, snap_etag.as_deref()).await;
+    assert_eq!(st, StatusCode::NOT_MODIFIED);
+    assert_eq!(gate.take_calls(), vec!["snapshot:2", "node:n:pub"]);
+
+    let owner_inbox = ReadRequest::Read {
+        read: StoreRead::NodeTagEntries {
+            id: Some("inbox:ns1:lead".into()),
+            tag: None,
+            before_ts: None,
+            before_id: None,
+            limit: Some(10),
+        },
+        opts,
+    };
+    let (st, owner_etag, _) =
+        post_read_with_inm(&http, &read_url, "owner", &owner_inbox, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) =
+        post_read_with_inm(&http, &read_url, "owner", &owner_inbox, owner_etag.as_deref()).await;
+    assert_eq!(st, StatusCode::NOT_MODIFIED);
 
     handle.shutdown().await.unwrap();
 }

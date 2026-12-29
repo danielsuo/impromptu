@@ -7792,3 +7792,431 @@ fn session_read_policy_downgrades_multi_user_owner_request_to_member() {
             .is_ok()
     );
 }
+
+#[test]
+fn session_read_policy_try_read_table_enforces_can_read_target() {
+    use impromptu_core::rpc::RpcErrorCode;
+    use impromptu_store::{
+        ColSpec, ColType, MemoryBackend, ReadAuthContext, ReadAuthorizer, ReadAuthorizerHandle,
+        SessionReadPolicy, SqlVal, StoreBackend, StoreRead, StoreReadFn, StoreReadResult,
+        TableQuery, TableSpec,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+
+    struct TableTargetAuthz;
+    impl ReadAuthorizer for TableTargetAuthz {
+        fn name(&self) -> &str {
+            "table-target-authz"
+        }
+        fn can_read_table(
+            &self,
+            _ctx: &ReadAuthContext,
+            _table: &str,
+            _read: Option<&StoreReadFn<'_>>,
+        ) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn can_read_target(
+            &self,
+            _ctx: &ReadAuthContext,
+            req: &StoreRead,
+            _read: &StoreReadFn<'_>,
+        ) -> Result<bool, String> {
+            match req {
+                StoreRead::TableGet {
+                    pk: SqlVal::Text(pk),
+                    ..
+                } if pk == "deny" => Ok(false),
+                StoreRead::TableGet {
+                    pk: SqlVal::Text(pk),
+                    ..
+                } if pk == "err" => Err("target get boom".into()),
+                StoreRead::TableQuery { query, .. } if query.limit == Some(7) => Ok(false),
+                StoreRead::TableQuery { query, .. } if query.limit == Some(8) => {
+                    Err("target query boom".into())
+                }
+                _ => Ok(true),
+            }
+        }
+    }
+
+    let spec = TableSpec::new(
+        "items",
+        "id",
+        vec![
+            ColSpec::new("id", ColType::Text),
+            ColSpec::new("val", ColType::Int),
+        ],
+    )
+    .with_versioned(true);
+    let backend = MemoryBackend::new();
+    backend.ensure_table_spec(&spec).unwrap();
+    for (pk, val) in [("allow", 1), ("deny", 2), ("err", 3)] {
+        let mut values = BTreeMap::new();
+        values.insert("id".into(), SqlVal::Text(pk.into()));
+        values.insert("val".into(), SqlVal::Int(val));
+        backend
+            .commit(
+                &[],
+                &[CommitOp::TablePut {
+                    table: "items".into(),
+                    pk: SqlVal::Text(pk.into()),
+                    values,
+                    actor: "human:alice".into(),
+                    silent: false,
+                }],
+            )
+            .unwrap();
+    }
+
+    let authz: Arc<dyn ReadAuthorizer> = Arc::new(TableTargetAuthz);
+    let policy = SessionReadPolicy::Principal {
+        bound: "agent:w1".into(),
+        is_human: false,
+        restricted_tables: BTreeSet::from(["secret_tbl".to_string()]),
+        multi_user: false,
+        authorizer: Some(ReadAuthorizerHandle::new(authz)),
+    };
+
+    let allowed = policy
+        .execute_try_read_table(
+            &backend,
+            &spec,
+            StoreRead::TableGet {
+                table: "items".into(),
+                pk: SqlVal::Text("allow".into()),
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        allowed,
+        Some(StoreReadResult::TableRow(Some(_)))
+    ));
+
+    let denied_get = policy
+        .execute_try_read_table(
+            &backend,
+            &spec,
+            StoreRead::TableGet {
+                table: "items".into(),
+                pk: SqlVal::Text("deny".into()),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(denied_get.code, RpcErrorCode::Forbidden.code());
+
+    let errored_get = policy
+        .execute_try_read_table(
+            &backend,
+            &spec,
+            StoreRead::TableGet {
+                table: "items".into(),
+                pk: SqlVal::Text("err".into()),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(errored_get.code, RpcErrorCode::InternalError.code());
+
+    let allowed_query = policy
+        .execute_try_read_table(
+            &backend,
+            &spec,
+            StoreRead::TableQuery {
+                table: "items".into(),
+                query: TableQuery {
+                    limit: Some(5),
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+    assert!(matches!(allowed_query, Some(StoreReadResult::TableRows(_))));
+
+    let denied_query = policy
+        .execute_try_read_table(
+            &backend,
+            &spec,
+            StoreRead::TableQuery {
+                table: "items".into(),
+                query: TableQuery {
+                    limit: Some(7),
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap_err();
+    assert_eq!(denied_query.code, RpcErrorCode::Forbidden.code());
+
+    let errored_query = policy
+        .execute_try_read_table(
+            &backend,
+            &spec,
+            StoreRead::TableQuery {
+                table: "items".into(),
+                query: TableQuery {
+                    limit: Some(8),
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap_err();
+    assert_eq!(errored_query.code, RpcErrorCode::InternalError.code());
+
+    // Target check runs before backend spec/mismatch validation, and table
+    // restriction runs before target check (even when target would error).
+    let invalid_spec = TableSpec::new("items", "id", vec![]);
+    let denied_before_invalid = policy
+        .execute_try_read_table(
+            &backend,
+            &invalid_spec,
+            StoreRead::TableGet {
+                table: "items".into(),
+                pk: SqlVal::Text("deny".into()),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(denied_before_invalid.code, RpcErrorCode::Forbidden.code());
+
+    let inbox_before_mismatch = policy
+        .execute_try_read_table(
+            &backend,
+            &spec,
+            StoreRead::Edges {
+                src: Some("inbox:ns1:lead".into()),
+                dst: None,
+                kind: None,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(inbox_before_mismatch.code, RpcErrorCode::Forbidden.code());
+
+    let secret_spec = TableSpec::new("secret_tbl", "id", vec![ColSpec::new("id", ColType::Text)]);
+    let restricted_before_target_err = policy
+        .execute_try_read_table(
+            &backend,
+            &secret_spec,
+            StoreRead::TableGet {
+                table: "secret_tbl".into(),
+                pk: SqlVal::Text("err".into()),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(
+        restricted_before_target_err.code,
+        RpcErrorCode::Forbidden.code()
+    );
+}
+
+#[test]
+fn session_read_policy_authorize_read_target_for_backend_contracts() {
+    use impromptu_core::rpc::RpcErrorCode;
+    use impromptu_store::{
+        CommitError, CommitResult, Handle, MemoryBackend, Precondition, ReadAuthContext,
+        ReadAuthorizer, ReadAuthorizerHandle, SessionReadPolicy, SqlVal, StoreBackend, StoreRead,
+        StoreReadFn, StoreReadResult, StoreSubscription, TableQuery, TableSchema, TableSpec,
+    };
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct CountingBackend {
+        inner: MemoryBackend,
+        reads: AtomicUsize,
+    }
+    impl StoreBackend for CountingBackend {
+        fn ensure_table(&self, schema: &TableSchema) -> Result<(), String> {
+            self.inner.ensure_table(schema)
+        }
+        fn commit(
+            &self,
+            pre: &[Precondition],
+            ops: &[CommitOp],
+        ) -> Result<CommitResult, CommitError> {
+            self.inner.commit(pre, ops)
+        }
+        fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.inner.read(req)
+        }
+        fn try_read_table_spec(
+            &self,
+            spec: &TableSpec,
+            req: StoreRead,
+        ) -> Result<Option<StoreReadResult>, String> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.inner.try_read_table_spec(spec, req)
+        }
+        fn subscribe(&self, handles: &[Handle]) -> StoreSubscription {
+            self.inner.subscribe(handles)
+        }
+        fn subscribe_all(&self) -> StoreSubscription {
+            self.inner.subscribe_all()
+        }
+    }
+
+    struct ProbingAuthz {
+        calls: AtomicUsize,
+    }
+    impl ReadAuthorizer for ProbingAuthz {
+        fn name(&self) -> &str {
+            "probing-authz"
+        }
+        fn can_read_target(
+            &self,
+            _ctx: &ReadAuthContext,
+            req: &StoreRead,
+            read: &StoreReadFn<'_>,
+        ) -> Result<bool, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let _ = read(StoreRead::HeadSeq)?;
+            match req {
+                StoreRead::Edges { src, .. } if src.as_deref() == Some("n:deny") => Ok(false),
+                StoreRead::Edges { src, .. } if src.as_deref() == Some("n:err") => {
+                    Err("probe boom".into())
+                }
+                _ => Ok(true),
+            }
+        }
+    }
+
+    let backend = CountingBackend {
+        inner: MemoryBackend::new(),
+        reads: AtomicUsize::new(0),
+    };
+
+    // AllowAll permits every read target (including malformed inbox and tables)
+    // without touching the backend.
+    for req in [
+        StoreRead::HeadSeq,
+        StoreRead::Node {
+            id: "inbox:".into(),
+        },
+        StoreRead::NodeTagEntries {
+            id: Some("inbox:ns1:lead".into()),
+            tag: None,
+            before_ts: None,
+            before_id: None,
+            limit: Some(1),
+        },
+        StoreRead::TableGet {
+            table: "secret_tbl".into(),
+            pk: SqlVal::Text("k".into()),
+        },
+    ] {
+        SessionReadPolicy::AllowAll
+            .authorize_read_target_for_backend(&backend, &req)
+            .unwrap();
+    }
+    assert_eq!(backend.reads.load(Ordering::SeqCst), 0);
+
+    // DenyAll allows only HeadSeq and rejects every other read with 0 reads.
+    SessionReadPolicy::DenyAll
+        .authorize_read_target_for_backend(&backend, &StoreRead::HeadSeq)
+        .unwrap();
+    for req in [
+        StoreRead::SyncMeta,
+        StoreRead::Node {
+            id: "n:pub".into(),
+        },
+        StoreRead::Edges {
+            src: Some("n:pub".into()),
+            dst: None,
+            kind: None,
+        },
+        StoreRead::TableGet {
+            table: "items".into(),
+            pk: SqlVal::Text("k".into()),
+        },
+        StoreRead::Snapshot {
+            reads: vec![StoreRead::HeadSeq],
+        },
+    ] {
+        let err = SessionReadPolicy::DenyAll
+            .authorize_read_target_for_backend(&backend, &req)
+            .unwrap_err();
+        assert_eq!(err.code, RpcErrorCode::Forbidden.code(), "{req:?}");
+    }
+    assert_eq!(backend.reads.load(Ordering::SeqCst), 0);
+
+    // Principal rejects statically restricted tables (direct or in Snapshot,
+    // including alongside an inbox target) with 0 backend reads and 0
+    // authorizer calls.
+    let authz = Arc::new(ProbingAuthz {
+        calls: AtomicUsize::new(0),
+    });
+    let policy = SessionReadPolicy::Principal {
+        bound: "human:alice".into(),
+        is_human: true,
+        restricted_tables: BTreeSet::from(["secret_tbl".to_string()]),
+        multi_user: false,
+        authorizer: Some(ReadAuthorizerHandle::new(
+            Arc::clone(&authz) as Arc<dyn ReadAuthorizer>
+        )),
+    };
+    for req in [
+        StoreRead::TableGet {
+            table: "secret_tbl".into(),
+            pk: SqlVal::Text("k".into()),
+        },
+        StoreRead::TableQuery {
+            table: " SECRET_TBL ".into(),
+            query: TableQuery::default(),
+        },
+        StoreRead::Snapshot {
+            reads: vec![
+                StoreRead::Node {
+                    id: "inbox:ns1:lead".into(),
+                },
+                StoreRead::TableGet {
+                    table: "secret_tbl".into(),
+                    pk: SqlVal::Text("k".into()),
+                },
+            ],
+        },
+    ] {
+        let err = policy
+            .authorize_read_target_for_backend(&backend, &req)
+            .unwrap_err();
+        assert_eq!(err.code, RpcErrorCode::Forbidden.code(), "{req:?}");
+    }
+    assert_eq!(backend.reads.load(Ordering::SeqCst), 0);
+    assert_eq!(authz.calls.load(Ordering::SeqCst), 0);
+
+    // Allowed SingleUser human read (including inbox target) passes, while
+    // attached authorizer denials/errors propagate as Forbidden/InternalError.
+    policy
+        .authorize_read_target_for_backend(
+            &backend,
+            &StoreRead::Node {
+                id: "inbox:ns1:lead".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(authz.calls.load(Ordering::SeqCst), 1);
+    assert!(backend.reads.load(Ordering::SeqCst) >= 1);
+
+    let deny_err = policy
+        .authorize_read_target_for_backend(
+            &backend,
+            &StoreRead::Edges {
+                src: Some("n:deny".into()),
+                dst: None,
+                kind: None,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(deny_err.code, RpcErrorCode::Forbidden.code());
+
+    let boom_err = policy
+        .authorize_read_target_for_backend(
+            &backend,
+            &StoreRead::Edges {
+                src: Some("n:err".into()),
+                dst: None,
+                kind: None,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(boom_err.code, RpcErrorCode::InternalError.code());
+}

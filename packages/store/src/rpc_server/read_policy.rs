@@ -2029,6 +2029,19 @@ impl SessionReadPolicy {
         self.authorize_read_req_inner(req, &|t| self.is_table_readable_with_read(t, None))
     }
 
+    /// Enforces static read-request authorization (failing closed on `DenyAll`
+    /// except `HeadSeq` and rejecting statically restricted tables without
+    /// backend reads), inbox-target access, and any attached
+    /// [`crate::ReadAuthorizer::can_read_target`] check against `backend`.
+    pub fn authorize_read_target_for_backend(
+        &self,
+        backend: &dyn StoreBackend,
+        req: &StoreRead,
+    ) -> Result<(), RpcError> {
+        self.authorize_read_req_static(req)?;
+        self.check_target(backend, req)
+    }
+
     fn is_event_statically_hidden(&self, ev: &StoreEvent) -> bool {
         let Self::Principal { bound, is_human, .. } = self else {
             return matches!(self, Self::DenyAll);
@@ -3099,6 +3112,7 @@ impl SessionReadPolicy {
             )));
         }
         self.authorize_read_req_inner(&req, &|t| self.is_table_readable_for_backend(backend, t))?;
+        self.check_target(backend, &req)?;
         backend
             .try_read_table_spec(spec, req)
             .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))

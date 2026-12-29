@@ -23,9 +23,8 @@ use impromptu_store::backend::store_members_is_populated;
 use impromptu_store::policy::owned_agent_namespace_owner;
 use impromptu_store::{
     is_strict_child_scope, parse_scope_policy_node_id, validate_scope_id, verify_scope_token_live,
-    ReadAuthContext, ReadAuthorizer, ScopeDescriptor, ScopeError, ScopePolicyNodeRef, ScopeToken,
-    SessionReadPolicy, Store, MAX_EVENT_PAGE_SCAN_EVENTS, PERMISSION_DENIED_PREFIX,
-    SCOPE_TOKEN_PREFIX,
+    ScopeDescriptor, ScopeError, ScopePolicyNodeRef, ScopeToken, SessionReadPolicy, Store,
+    MAX_EVENT_PAGE_SCAN_EVENTS, PERMISSION_DENIED_PREFIX, SCOPE_TOKEN_PREFIX,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -309,91 +308,22 @@ fn retain_event_payload_body(req: StoreRead) -> StoreRead {
     }
 }
 
-fn collect_inbox_targets<'a>(req: &'a StoreRead, out: &mut Vec<&'a str>) {
-    let push_if_inbox = |raw: &'a str, dst: &mut Vec<&'a str>| {
-        // Match `SessionReadPolicy`'s inbox classifier: bare `inbox:` is
-        // malformed and `inbox:<ns>:<agent>` is an inbox target, while
-        // single-segment `inbox:foo` is an ordinary node ID.
-        if bare_node_id(raw)
-            .strip_prefix("inbox:")
-            .is_some_and(|rest| rest.is_empty() || rest.contains(':'))
-        {
-            dst.push(raw);
-        }
-    };
-    match req {
-        StoreRead::Node { id } | StoreRead::NodeTagEntries { id: Some(id), .. } => {
-            push_if_inbox(id, out);
-        }
-        StoreRead::Edges { src, dst, .. } => {
-            if let Some(s) = src.as_deref() {
-                push_if_inbox(s, out);
-            }
-            if let Some(d) = dst.as_deref() {
-                push_if_inbox(d, out);
-            }
-        }
-        StoreRead::Snapshot { reads } => {
-            for sub in reads {
-                collect_inbox_targets(sub, out);
-            }
-        }
-        _ => {}
-    }
-}
-
 /// Executes reads and queries through a scope-bound [`Store`] while evaluating
-/// existing server/identity [`SessionReadPolicy`] and [`ReadAuthorizer`] rules
-/// against the raw backend so default-scope RBAC metadata (`policy:rbac`,
-/// `store_members`) stays visible to policy checks without leaking to callers.
+/// existing server/identity [`SessionReadPolicy`] (and its attached
+/// `ReadAuthorizer`) rules against the raw backend so default-scope RBAC
+/// metadata (`policy:rbac`, `store_members`) stays visible to policy checks
+/// without leaking to callers.
 pub(crate) struct ScopedReadCtx<'a> {
     pub(crate) scoped: &'a Store,
     pub(crate) raw_backend: &'a dyn StoreBackend,
     pub(crate) policy: &'a SessionReadPolicy,
-    pub(crate) authz: Option<&'a Arc<dyn ReadAuthorizer>>,
-    pub(crate) auth_ctx: &'a ReadAuthContext,
 }
 
 impl ScopedReadCtx<'_> {
     fn check_base_target(&self, req: &StoreRead) -> Result<(), ApiError> {
-        if !matches!(self.policy, SessionReadPolicy::AllowAll) {
-            let mut inbox_ids = Vec::new();
-            collect_inbox_targets(req, &mut inbox_ids);
-            if !inbox_ids.is_empty() {
-                // Probe via an authorizer-free, empty-window `NodeTagEntries`
-                // read so `SessionReadPolicy` enforces its exact inbox-target
-                // check (including `store_members` / revocation) without
-                // turning an out-of-scope restricted node body into a 403
-                // existence oracle or running `authz` on a synthetic request.
-                let mut inbox_policy = self.policy.clone();
-                if let SessionReadPolicy::Principal { authorizer, .. } = &mut inbox_policy {
-                    *authorizer = None;
-                }
-                for id in inbox_ids {
-                    inbox_policy
-                        .execute_read(
-                            self.raw_backend,
-                            StoreRead::NodeTagEntries {
-                                id: Some(id.to_string()),
-                                tag: None,
-                                before_ts: Some(i64::MIN),
-                                before_id: None,
-                                limit: Some(1),
-                            },
-                        )
-                        .map_err(ApiError::from_rpc_error)?;
-                }
-            }
-        }
-        if let Some(authz) = self.authz {
-            let allowed = authz
-                .can_read_target(self.auth_ctx, req, &|r| self.raw_backend.read(r))
-                .map_err(|_| ApiError::internal())?;
-            if !allowed {
-                return Err(ApiError::forbidden());
-            }
-        }
-        Ok(())
+        self.policy
+            .authorize_read_target_for_backend(self.raw_backend, req)
+            .map_err(ApiError::from_rpc_error)
     }
 
     fn check_tables_readable(&self, tables: &[String]) -> Result<(), ApiError> {
@@ -582,6 +512,8 @@ impl ScopedReadCtx<'_> {
             .authorize_read_req_static(&req)
             .map_err(ApiError::from_rpc_error)?;
         self.check_tables_readable(std::slice::from_ref(&spec.name))?;
+        self.check_base_target(&req)?;
+        spec.validate().map_err(ApiError::bad_request)?;
         let res = self
             .scoped
             .try_read_table_spec(spec, req)

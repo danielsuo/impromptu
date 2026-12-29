@@ -36,7 +36,7 @@ use impromptu_store::policy::{
     is_multi_user_meta_body, owned_agent_namespace_owner, STORE_META_NODE_ID,
 };
 use impromptu_store::{
-    generate_store_secret, verify_store_auth_token, ClockFn, ReadAuthContext, ReadAuthorizer, Store,
+    generate_store_secret, verify_store_auth_token, ClockFn, ReadAuthorizer, Store,
     StoreSessionAuth, SCOPE_TOKEN_PREFIX,
 };
 use serde::{Deserialize, Serialize};
@@ -809,14 +809,6 @@ impl AuthContext {
 
     pub(crate) fn store<'a>(&'a self, state: &'a AppState) -> &'a Store {
         self.scoped_store.as_ref().unwrap_or(&state.store)
-    }
-
-    pub(crate) fn read_auth_ctx(&self) -> ReadAuthContext {
-        ReadAuthContext {
-            principal: self.identity.principal.as_str().to_string(),
-            is_human: self.identity.principal.is_human(),
-            multi_user: self.session.server().is_multi_user(),
-        }
     }
 }
 

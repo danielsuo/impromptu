@@ -1035,7 +1035,6 @@ pub(crate) async fn handle_incoming_trees(
     let policy = auth.session.read_policy();
     let store = state.store.clone();
     let scoped_store = auth.scoped_store.clone();
-    let read_auth_ctx = auth.read_auth_ctx();
     let sse_hub = Arc::clone(&state.sse_hub);
     let viewer = compute_viewer_tag(&auth.identity);
     let rev_epoch = state.rev_epoch.clone();
@@ -1088,8 +1087,6 @@ pub(crate) async fn handle_incoming_trees(
             scoped,
             raw_backend: backend,
             policy: &policy,
-            authz: authz.as_ref(),
-            auth_ctx: &read_auth_ctx,
         });
         let head_fallback = RevScope {
             domain_rev: meta.head_seq,
