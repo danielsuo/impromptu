@@ -1,15 +1,20 @@
 //! Process-group command runners, isolated trial execution, telemetry parsing, and artifact
 //! capture.
 
+use crate::ablate::{execute_store_topology, StoreTopologyPlan};
+use crate::harbor::parse_harbor_reward;
+use crate::types::{
+    parse_score_file, summarize_criteria, CorpusSplit, FaultDomain, GradeMode, TrialOutcome,
+};
 use crate::{
     load_tasks_filtered, prepare_grid_run, quote_arg, read_records, write_grid_cell, Candidate,
     EvalRecord, GridCell, GridRunConfig, MeteringSource, PhaseLatencyBreakdown, QualityTelemetry,
     RunConfig, Task, TaskQuery, TelemetrySummary, DEFAULT_TIMEOUT_SECS,
 };
 use chrono::Utc;
-use process_wrap::std::{ChildWrapper, CommandWrap};
 #[cfg(unix)]
 use process_wrap::std::ProcessGroup;
+use process_wrap::std::{ChildWrapper, CommandWrap};
 #[cfg(windows)]
 use process_wrap::std::{CreationFlags, JobObject};
 use serde::Serialize;
@@ -24,8 +29,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{
-    ChildStderr as TokioChildStderr, ChildStdin as TokioChildStdin,
-    ChildStdout as TokioChildStdout,
+    ChildStderr as TokioChildStderr, ChildStdin as TokioChildStdin, ChildStdout as TokioChildStdout,
 };
 use tokio::sync::{Mutex, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
@@ -90,6 +94,10 @@ const CANDIDATE_EVAL_ENV_ALLOWLIST: &[&str] = &[
     "EVAL_SKILL_ROOTS",
     "EVAL_AGENT_ROOTS",
     "EVAL_OVERLAY_SHA256",
+    "EVAL_ACTOR_ID",
+    "EVAL_ACTOR_ROLE",
+    "EVAL_ACTOR_EFFORT",
+    "EVAL_TOPOLOGY_FILE",
 ];
 
 /// Top-level filenames inside the runner artifact directory that candidate scratch outputs may
@@ -127,6 +135,10 @@ pub fn is_runner_only_eval_env_key(key: &str) -> bool {
             | "EVAL_CANDIDATE_STDOUT"
             | "EVAL_TRAJECTORY_FILE"
             | "EVAL_PASSED"
+            | "TEST_DIR"
+            | "VERIFIER_LOGS_DIR"
+            | "HARBOR_VERIFIER_DIR"
+            | "HARBOR_LOGS_DIR"
     ) || key.starts_with("EVAL_GRID_")
         || (key.starts_with("EVAL_") && key.ends_with("_ROOT") && key != "EVAL_OVERLAY_ROOT")
 }
@@ -268,16 +280,18 @@ pub async fn run_command_async(
     stop_file: Option<&Path>,
 ) -> Result<ProcessOutput, String> {
     let cmd = std_cmd(program, args, env_opts);
-    let mut group =
-        ChildProcessGroup::spawn(cmd, true).map_err(|e| format!("spawn {}: {e}", program.display()))?;
-    let (_, out_p, err_p) = group
-        .take_tokio_pipes()
-        .map_err(|e| format!("pipes {}: {e}", program.display()))?;
+    let mut group = ChildProcessGroup::spawn(cmd, true)
+        .map_err(|e| format!("spawn {}: {e}", program.display()))?;
+    let (_, out_p, err_p) =
+        group.take_tokio_pipes().map_err(|e| format!("pipes {}: {e}", program.display()))?;
     let (out_h, err_h) = (drain_async(out_p), drain_async(err_p));
-    let deadline = (wall_timeout_secs > 0).then(|| tokio::time::Instant::now() + Duration::from_secs(wall_timeout_secs));
+    let deadline = (wall_timeout_secs > 0)
+        .then(|| tokio::time::Instant::now() + Duration::from_secs(wall_timeout_secs));
     let mut timed_out = false;
     let exit_code = loop {
-        if let Some(st) = group.try_wait().map_err(|e| format!("wait {}: {e}", program.display()))? {
+        if let Some(st) =
+            group.try_wait().map_err(|e| format!("wait {}: {e}", program.display()))?
+        {
             break st.code();
         }
         if let Some(dl) = deadline {
@@ -378,6 +392,7 @@ fn has_metered_totals(t: &TelemetrySummary) -> bool {
     t.tokens_in.is_some()
         || t.tokens_cached.is_some()
         || t.tokens_out.is_some()
+        || t.tokens_thought.is_some()
         || t.cost_usd.is_some()
 }
 
@@ -394,6 +409,7 @@ fn apply_telemetry_floor(dst: &mut TelemetrySummary, floor: &TelemetrySummary) {
         dst.tokens_cached = Some(tc.min(ti));
     }
     dst.tokens_out = max_opt_u64(dst.tokens_out, floor.tokens_out);
+    dst.tokens_thought = max_opt_u64(dst.tokens_thought, floor.tokens_thought);
     dst.cost_usd = max_opt_f64(dst.cost_usd, floor.cost_usd);
     dst.turns = max_opt_u64(dst.turns, floor.turns);
     if has_any_metered_field(dst) && dst.metering_source.is_none() {
@@ -403,7 +419,10 @@ fn apply_telemetry_floor(dst: &mut TelemetrySummary, floor: &TelemetrySummary) {
 
 /// Overlays an authoritative runner-owned ledger onto candidate-reported telemetry.
 /// Candidate-written `eval.telemetry` can never lower, zero, or inflate runner-measured totals.
-fn merge_with_runner_ledger(mut cand: TelemetrySummary, runner: TelemetrySummary) -> TelemetrySummary {
+fn merge_with_runner_ledger(
+    mut cand: TelemetrySummary,
+    runner: TelemetrySummary,
+) -> TelemetrySummary {
     if !has_any_metered_field(&runner) {
         return cand;
     }
@@ -412,16 +431,13 @@ fn merge_with_runner_ledger(mut cand: TelemetrySummary, runner: TelemetrySummary
         cand.tokens_in = runner.tokens_in;
         cand.tokens_cached = runner.tokens_cached;
         cand.tokens_out = runner.tokens_out;
+        cand.tokens_thought = runner.tokens_thought;
         cand.cost_usd = runner.cost_usd;
     }
     cand.turns = runner.turns.or(cand.turns);
     cand.phases = runner.phases.or(cand.phases);
     cand.quality = runner.quality.or(cand.quality);
-    let p = runner
-        .trajectory_path
-        .or(runner.tape_path)
-        .or(cand.trajectory_path)
-        .or(cand.tape_path);
+    let p = runner.trajectory_path.or(runner.tape_path).or(cand.trajectory_path).or(cand.tape_path);
     (cand.trajectory_path, cand.tape_path) = (p.clone(), p);
     if runner_has_totals || !has_metered_totals(&cand) {
         cand.metering_source = Some(MeteringSource::RuntimeLedger);
@@ -453,10 +469,8 @@ pub(crate) fn scan_telemetry(
     let mut stdout_counts: HashMap<&str, usize> = HashMap::new();
     let (mut sums, mut skip, mut err) =
         ([TelemetrySummary::default(), TelemetrySummary::default()], None, sidecar_err);
-    let lines = stdout_str
-        .lines()
-        .map(|l| (l.trim(), false))
-        .chain(side.lines().map(|l| (l.trim(), true)));
+    let lines =
+        stdout_str.lines().map(|l| (l.trim(), false)).chain(side.lines().map(|l| (l.trim(), true)));
     for (line, from_sidecar) in lines {
         if !line.starts_with('{') {
             continue;
@@ -469,7 +483,9 @@ pub(crate) fn scan_telemetry(
         } else {
             *stdout_counts.entry(line).or_insert(0) += 1;
         }
-        let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(line) else { continue };
+        let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
         let is_ev = obj.get("event").or_else(|| obj.get("kind")).and_then(Value::as_str)
             == Some("eval.telemetry");
         let p = if is_ev {
@@ -478,12 +494,18 @@ pub(crate) fn scan_telemetry(
             &obj
         };
         let t = &mut sums[usize::from(is_ev)];
-        let toks = [p.get("tokens_in"), p.get("tokens_cached"), p.get("tokens_out")]
-            .map(|v| v.and_then(Value::as_u64));
+        let toks = [
+            p.get("tokens_in"),
+            p.get("tokens_cached"),
+            p.get("tokens_out"),
+            p.get("tokens_thought"),
+        ]
+        .map(|v| v.and_then(Value::as_u64));
         for (dst, val) in [
             (&mut t.tokens_in, toks[0]),
             (&mut t.tokens_cached, toks[1]),
             (&mut t.tokens_out, toks[2]),
+            (&mut t.tokens_thought, toks[3]),
         ] {
             if let Some(v) = val {
                 *dst = Some(if is_ev {
@@ -610,7 +632,23 @@ fn is_build_test_command(cmd: &str) -> bool {
         let toks: Vec<&str> = seg.split_whitespace().collect();
         let non_build_bin = matches!(
             toks.first().copied(),
-            Some("ls" | "cat" | "head" | "tail" | "grep" | "rg" | "sed" | "awk" | "find" | "echo" | "printf" | "git" | "jj" | "hg" | "test" | "[")
+            Some(
+                "ls" | "cat"
+                    | "head"
+                    | "tail"
+                    | "grep"
+                    | "rg"
+                    | "sed"
+                    | "awk"
+                    | "find"
+                    | "echo"
+                    | "printf"
+                    | "git"
+                    | "jj"
+                    | "hg"
+                    | "test"
+                    | "["
+            )
         );
         (!non_build_bin && matches!(toks.get(1).copied(), Some("test" | "build" | "check")))
             || toks.iter().any(|tok| {
@@ -653,8 +691,10 @@ fn parse_review_value(v: &Value, q: &mut QualityTelemetry) -> Option<bool> {
         return None;
     }
     q.review_rounds += 1;
-    let verdict = v.get("verdict").and_then(Value::as_str).unwrap_or("").trim().to_ascii_lowercase();
-    let is_changes = matches!(verdict.as_str(), "changes_requested" | "changes" | "reject" | "rejected");
+    let verdict =
+        v.get("verdict").and_then(Value::as_str).unwrap_or("").trim().to_ascii_lowercase();
+    let is_changes =
+        matches!(verdict.as_str(), "changes_requested" | "changes" | "reject" | "rejected");
     if is_changes {
         q.changes_requested_rounds += 1;
     }
@@ -725,9 +765,14 @@ struct EventTelAcc {
     in_rework: bool,
 }
 
-fn ev_u64(ev: &Value, payload: Option<&serde_json::Map<String, Value>>, keys: &[&str]) -> Option<u64> {
-    keys.iter()
-        .find_map(|k| ev.get(*k).or_else(|| payload.and_then(|p| p.get(*k))).and_then(Value::as_u64))
+fn ev_u64(
+    ev: &Value,
+    payload: Option<&serde_json::Map<String, Value>>,
+    keys: &[&str],
+) -> Option<u64> {
+    keys.iter().find_map(|k| {
+        ev.get(*k).or_else(|| payload.and_then(|p| p.get(*k))).and_then(Value::as_u64)
+    })
 }
 
 fn fold_telemetry_event(acc: &mut EventTelAcc, ev: &Value) {
@@ -766,9 +811,7 @@ fn fold_telemetry_event(acc: &mut EventTelAcc, ev: &Value) {
                 .map(|e| !e)
                 .or_else(|| payload.and_then(|p| p.get("ok")).and_then(Value::as_bool))
                 .or_else(|| ev.get("status").and_then(Value::as_str).map(|s| s == "ok"))
-                .unwrap_or_else(|| {
-                    payload.and_then(|p| p.get("error")).is_none_or(Value::is_null)
-                });
+                .unwrap_or_else(|| payload.and_then(|p| p.get("error")).is_none_or(Value::is_null));
             if !ok {
                 acc.quality.tool_errors += 1;
                 acc.consecutive_tool_errs += 1;
@@ -914,7 +957,9 @@ pub fn extract_trajectory_telemetry(
 }
 
 fn preserve_trajectory(wd: &Path, dir: &Path, t: &mut TelemetrySummary, err: &mut Option<String>) {
-    let Some(raw) = t.trajectory_path.as_deref().or(t.tape_path.as_deref()) else { return };
+    let Some(raw) = t.trajectory_path.as_deref().or(t.tape_path.as_deref()) else {
+        return;
+    };
     let src = if Path::new(raw).is_relative() { wd.join(raw) } else { PathBuf::from(raw) };
     let dest = dir.join("trajectory.jsonl");
     if !src.is_file() {
@@ -931,7 +976,41 @@ fn preserve_trajectory(wd: &Path, dir: &Path, t: &mut TelemetrySummary, err: &mu
 }
 
 #[derive(Clone)]
+pub(crate) enum TrialDriver {
+    Shell,
+    StoreTopology(Arc<StoreTopologyPlan>),
+}
+
+pub(crate) struct SingleTrialSpec {
+    pub run_id: String,
+    pub artifacts_root: PathBuf,
+    pub timeout_secs: Option<u64>,
+    pub extra_env: BTreeMap<String, String>,
+    pub task: Task,
+    pub candidate: Candidate,
+    pub trial: u32,
+    pub driver: TrialDriver,
+    pub task_hash: Option<String>,
+    pub split: Option<CorpusSplit>,
+    pub model_id: Option<String>,
+    pub protocol_id: Option<String>,
+    pub protocol_spec_hash: Option<String>,
+    pub resolved_digest: Option<String>,
+}
+
+#[derive(Default)]
+struct TrialMeta {
+    task_hash: Option<String>,
+    split: Option<CorpusSplit>,
+    model_id: Option<String>,
+    protocol_id: Option<String>,
+    protocol_spec_hash: Option<String>,
+    resolved_digest: Option<String>,
+}
+
+#[derive(Clone)]
 enum PersistMode {
+    None,
     Jsonl(Arc<Mutex<File>>),
     Grid(PathBuf, Arc<BTreeMap<String, String>>),
 }
@@ -960,9 +1039,8 @@ fn build_candidate_env(
         }
     }
     for (k, v) in trial_env {
-        if k.starts_with("EVAL_")
-            && (!CANDIDATE_EVAL_ENV_ALLOWLIST.contains(&k.as_str())
-                || is_runner_only_eval_env_key(k))
+        if is_runner_only_eval_env_key(k)
+            || (k.starts_with("EVAL_") && !CANDIDATE_EVAL_ENV_ALLOWLIST.contains(&k.as_str()))
         {
             continue;
         }
@@ -992,16 +1070,25 @@ fn copy_scratch_artifacts(src: &Path, dst: &Path, depth: usize, err: &mut Option
     if depth > MAX_SCRATCH_COPY_DEPTH {
         return;
     }
-    let Ok(entries) = fs::read_dir(src) else { return };
+    let Ok(entries) = fs::read_dir(src) else {
+        return;
+    };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        if depth == 0
-            && name.to_str().is_some_and(|n| RUNNER_RESERVED_ARTIFACTS.contains(&n))
+        if depth == 0 && name.to_str().is_some_and(|n| RUNNER_RESERVED_ARTIFACTS.contains(&n)) {
+            continue;
+        }
+        // Prevent candidates from pre-planting Harbor verifier outputs (`logs/verifier/*`).
+        if depth == 1
+            && src.file_name().and_then(|n| n.to_str()) == Some("logs")
+            && name.to_str() == Some("verifier")
         {
             continue;
         }
         let src_path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&src_path) else { continue };
+        let Ok(meta) = fs::symlink_metadata(&src_path) else {
+            continue;
+        };
         let ft = meta.file_type();
         if ft.is_symlink() {
             continue;
@@ -1023,29 +1110,44 @@ fn copy_scratch_artifacts(src: &Path, dst: &Path, depth: usize, err: &mut Option
     }
 }
 
-async fn run_candidate_and_grade(
-    task: &Task,
-    cand: &Candidate,
-    wd: &Path,
-    dir: &Path,
-    env: &BTreeMap<String, String>,
+struct CandidateRunArgs<'a> {
+    task: &'a Task,
+    cand: &'a Candidate,
+    driver: &'a TrialDriver,
+    wd: &'a Path,
+    dir: &'a Path,
+    env: &'a BTreeMap<String, String>,
     timeout: u64,
+}
+
+async fn run_candidate_and_grade(
+    args: &CandidateRunArgs<'_>,
     rec: &mut EvalRecord,
-) -> Result<bool, String> {
+) -> Result<(bool, Option<bool>), String> {
+    let (task, cand, wd, dir, env, timeout) =
+        (args.task, args.cand, args.wd, args.dir, args.env, args.timeout);
     let scratch_guard = tempfile::tempdir().map_err(|e| format!("scratch tempdir: {e}"))?;
     let scratch = scratch_guard.path();
     let scratch_prompt = scratch.join("prompt.txt");
     let self_tel_file = scratch.join("self_telemetry.jsonl");
     let scratch_xdg = scratch.join("xdg_state");
-    fs::create_dir_all(&scratch_xdg).map_err(|e| format!("mkdir {}: {e}", scratch_xdg.display()))?;
+    fs::create_dir_all(&scratch_xdg)
+        .map_err(|e| format!("mkdir {}: {e}", scratch_xdg.display()))?;
     fs::write(&scratch_prompt, &task.prompt)
         .map_err(|e| format!("write scratch prompt.txt: {e}"))?;
     let (runner_tel_file, ex) = (dir.join("telemetry.jsonl"), task.env.exec.as_deref());
     let c_env =
         build_candidate_env(env, &cand.env, &task.prompt, scratch, &scratch_prompt, &self_tel_file);
     let started = Instant::now();
-    let c_opts = CommandEnv { cwd: Some(wd), env: Some(&c_env), env_clear: true };
-    let out = run_shell(&cand.cmd, ex, c_opts, timeout, dir, Some("candidate")).await?;
+    let out = match args.driver {
+        TrialDriver::Shell => {
+            let c_opts = CommandEnv { cwd: Some(wd), env: Some(&c_env), env_clear: true };
+            run_shell(&cand.cmd, ex, c_opts, timeout, dir, Some("candidate")).await?
+        }
+        TrialDriver::StoreTopology(plan) => {
+            execute_store_topology(plan, wd, scratch, &c_env, &task.prompt, timeout, dir).await?
+        }
+    };
     rec.wall_ms = started.elapsed().as_millis() as u64;
     let (mut tel, skip, mut err) = scan_telemetry(out.stdout.as_bytes(), Some(&self_tel_file));
     let xdg_tel_file = scratch_xdg.join("impromptu/telemetry.jsonl");
@@ -1074,7 +1176,8 @@ async fn run_candidate_and_grade(
             && q.failure_category.is_none()
     });
     if tel.phases.is_none() || tel.quality.is_none() || steps_only_quality {
-        let (ph, ql) = extract_trajectory_telemetry(&dir.join("trajectory.jsonl"), rec.wall_ms, None, None);
+        let (ph, ql) =
+            extract_trajectory_telemetry(&dir.join("trajectory.jsonl"), rec.wall_ms, None, None);
         tel.phases = tel.phases.or(ph);
         tel.quality = match (tel.quality.take(), ql) {
             (Some(existing), Some(mut from_traj)) if steps_only_quality => {
@@ -1097,15 +1200,20 @@ async fn run_candidate_and_grade(
     });
     if out.timed_out {
         rec.error = Some(format!("candidate timed out after {timeout}s"));
-        return Ok(false);
+        rec.outcome = Some(TrialOutcome::TimedOut);
+        return Ok((false, None));
     }
     if let Some(e) = early {
         rec.error.get_or_insert(e);
-        return Ok(false);
+        rec.outcome = Some(TrialOutcome::Aborted);
+        return Ok((false, None));
     }
     let mut g_env = env.clone();
     g_env
         .insert("EVAL_CANDIDATE_STDOUT".into(), dir.join("candidate.stdout").display().to_string());
+    let score_path = dir.join("score.json");
+    let _ = fs::remove_file(&score_path);
+    g_env.insert("EVAL_SCORE_FILE".into(), score_path.display().to_string());
     let traj = dir.join("trajectory.jsonl");
     if traj.is_file() {
         g_env.insert("EVAL_TRAJECTORY_FILE".into(), traj.display().to_string());
@@ -1115,11 +1223,71 @@ async fn run_candidate_and_grade(
         write_json(&rp, &json!({ "task_id": task.id, "kind": task.kind, "rubric": task.rubric }))?;
         g_env.insert("EVAL_RUBRIC_FILE".into(), rp.display().to_string());
     }
+    let verifier_dir = dir.join("logs/verifier");
+    if task.grade_mode == GradeMode::HarborReward {
+        if verifier_dir.exists() {
+            fs::remove_dir_all(&verifier_dir)
+                .map_err(|e| format!("reset {}: {e}", verifier_dir.display()))?;
+        }
+        fs::create_dir_all(&verifier_dir)
+            .map_err(|e| format!("mkdir {}: {e}", verifier_dir.display()))?;
+        let logs_dir = dir.join("logs").display().to_string();
+        let vdir_str = verifier_dir.display().to_string();
+        for (k, v) in &task.verifier_env {
+            g_env.insert(k.clone(), v.clone());
+        }
+        g_env.insert("TEST_DIR".into(), task.task_dir.join("tests").display().to_string());
+        g_env.insert("LOGS_DIR".into(), logs_dir.clone());
+        g_env.insert("HARBOR_LOGS_DIR".into(), logs_dir);
+        g_env.insert("VERIFIER_LOGS_DIR".into(), vdir_str.clone());
+        g_env.insert("HARBOR_VERIFIER_DIR".into(), vdir_str);
+    }
+    let grade_timeout = task.grade_timeout_secs.unwrap_or(timeout);
     let g_opts = CommandEnv { cwd: Some(wd), env: Some(&g_env), env_clear: false };
-    let g = run_shell(&task.grade, ex, g_opts, timeout, dir, Some("grade")).await?;
+    let g = run_shell(&task.grade, ex, g_opts, grade_timeout, dir, Some("grade")).await?;
     rec.error = rec.error.take().or_else(|| g.timed_out.then(|| "grade timed out".into()));
     rec.grade_exit_code = g.exit_code;
-    Ok(g.timed_out)
+
+    let mut passed_override = None;
+    if task.grade_mode == GradeMode::HarborReward {
+        let verdict = parse_harbor_reward(&verifier_dir, g.exit_code, g.timed_out);
+        passed_override = Some(verdict.passed);
+        rec.outcome = Some(verdict.outcome);
+        rec.fault_domain = Some(verdict.fault_domain);
+        rec.criteria = verdict.criteria;
+        rec.criteria_passed = verdict.criteria_passed;
+        rec.criteria_total = verdict.criteria_total;
+        rec.dense_score = verdict.dense_score;
+        if let Some(ve) = verdict.error {
+            rec.error.get_or_insert(ve);
+        }
+    }
+    if score_path.is_file() {
+        match parse_score_file(&score_path) {
+            Ok(sf) => {
+                if !sf.criteria.is_empty() {
+                    let (cp, ct, dense) = summarize_criteria(&sf.criteria);
+                    rec.criteria = sf.criteria;
+                    rec.criteria_passed = Some(cp);
+                    rec.criteria_total = Some(ct);
+                    rec.dense_score = dense;
+                }
+                if let Some(o) = sf.outcome {
+                    rec.outcome = Some(o);
+                }
+                if let Some(fd) = sf.fault_domain {
+                    rec.fault_domain = Some(fd);
+                }
+            }
+            Err(e) => {
+                rec.outcome = Some(TrialOutcome::Censored);
+                rec.fault_domain = Some(FaultDomain::GraderOracle);
+                rec.error.get_or_insert(e);
+                passed_override = Some(false);
+            }
+        }
+    }
+    Ok((g.timed_out, passed_override))
 }
 
 async fn run_after_trial(cmd: &str, tag: &str, dir: &Path, env: &BTreeMap<String, String>) {
@@ -1145,11 +1313,42 @@ async fn run_after_trial(cmd: &str, tag: &str, dir: &Path, env: &BTreeMap<String
         .map_err(|e| eprintln!("[eval] warning: failed to write after_trial.log: {e}"));
 }
 
+pub(crate) async fn run_single_trial(spec: SingleTrialSpec) -> Result<EvalRecord, String> {
+    let ctx = TrialCtx {
+        run_id: spec.run_id,
+        artifacts_root: spec.artifacts_root,
+        after_trial_cmd: None,
+        timeout_secs: spec.timeout_secs,
+        extra_env: spec.extra_env,
+        persist: PersistMode::None,
+    };
+    let meta = TrialMeta {
+        task_hash: spec.task_hash,
+        split: spec.split,
+        model_id: spec.model_id,
+        protocol_id: spec.protocol_id,
+        protocol_spec_hash: spec.protocol_spec_hash,
+        resolved_digest: spec.resolved_digest,
+    };
+    run_trial_with_driver(&ctx, &spec.task, &spec.candidate, spec.trial, &spec.driver, meta).await
+}
+
 async fn run_trial(
     ctx: &TrialCtx,
     task: &Task,
     cand: &Candidate,
     trial: u32,
+) -> Result<EvalRecord, String> {
+    run_trial_with_driver(ctx, task, cand, trial, &TrialDriver::Shell, TrialMeta::default()).await
+}
+
+async fn run_trial_with_driver(
+    ctx: &TrialCtx,
+    task: &Task,
+    cand: &Candidate,
+    trial: u32,
+    driver: &TrialDriver,
+    meta: TrialMeta,
 ) -> Result<EvalRecord, String> {
     let wd_guard = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
     let (wd, dir) =
@@ -1159,6 +1358,11 @@ async fn run_trial(
         .map_err(|e| format!("write prompt.txt: {e}"))?;
     let timeout = ctx.timeout_secs.or(task.timeout_secs).unwrap_or(DEFAULT_TIMEOUT_SECS);
     let (mut env, dirs) = (ctx.extra_env.clone(), dir.display().to_string());
+    for (k, v) in &task.env_vars {
+        if !is_runner_only_eval_env_key(k) {
+            env.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+    }
     for (k, v) in [
         ("EVAL_RUN_ID", ctx.run_id.as_str()),
         ("EVAL_WORKDIR", &wd.display().to_string()),
@@ -1180,6 +1384,12 @@ async fn run_trial(
         trial,
         setup_ok: true,
         artifact_dir: dirs,
+        task_hash: meta.task_hash.or_else(|| task.task_hash.clone()),
+        split: meta.split.or(task.split),
+        model_id: meta.model_id,
+        protocol_id: meta.protocol_id,
+        protocol_spec_hash: meta.protocol_spec_hash,
+        resolved_digest: meta.resolved_digest,
         ..Default::default()
     };
     if let Some(cmd) = task.env.setup.as_deref() {
@@ -1187,11 +1397,16 @@ async fn run_trial(
         let o = run_shell(cmd, None, s_opts, timeout, &dir, Some("setup")).await?;
         rec.error = stage_err("env.setup", "failed with exit", &o);
         rec.setup_ok = rec.error.is_none();
+        if !rec.setup_ok {
+            rec.outcome = Some(TrialOutcome::Censored);
+            rec.fault_domain = Some(FaultDomain::EnvironmentInfra);
+        }
     }
-    let grade_timed_out = if rec.setup_ok {
-        run_candidate_and_grade(task, cand, wd, &dir, &env, timeout, &mut rec).await?
+    let (grade_timed_out, passed_override) = if rec.setup_ok {
+        let cargs = CandidateRunArgs { task, cand, driver, wd, dir: &dir, env: &env, timeout };
+        run_candidate_and_grade(&cargs, &mut rec).await?
     } else {
-        false
+        (false, None)
     };
     if let Some(cmd) = task.env.teardown.as_deref() {
         let t_opts = CommandEnv { cwd: Some(wd), env: Some(&env), env_clear: false };
@@ -1207,8 +1422,20 @@ async fn run_trial(
             );
         }
     }
-    rec.passed =
-        rec.setup_ok && !rec.timed_out && !grade_timed_out && rec.grade_exit_code == Some(0);
+    rec.passed = rec.setup_ok
+        && !rec.timed_out
+        && !grade_timed_out
+        && passed_override.unwrap_or(rec.grade_exit_code == Some(0));
+    if rec.outcome.is_none() {
+        rec.outcome = Some(if rec.passed {
+            TrialOutcome::Passed
+        } else if grade_timed_out {
+            rec.fault_domain.get_or_insert(FaultDomain::GraderOracle);
+            TrialOutcome::Censored
+        } else {
+            TrialOutcome::Failed
+        });
+    }
     let mut snap = serde_json::to_value(&task.fm).map_err(|e| e.to_string())?;
     snap["prompt"] = json!(task.prompt);
     for (name, val) in [
@@ -1246,6 +1473,7 @@ async fn execute_matrix(
                     let _p = sem.acquire_owned().await.map_err(|e| e.to_string())?;
                     let rec = run_trial(&ctx, &task, &cand, trial).await?;
                     match &ctx.persist {
+                        PersistMode::None => {}
                         PersistMode::Jsonl(lock) => {
                             let s = serde_json::to_string(&rec).map_err(|e| e.to_string())?;
                             writeln!(*lock.lock().await, "{s}")
@@ -1350,59 +1578,133 @@ mod tests {
         assert_eq!(scan_telemetry(b"hello world\nnot json\n", None).0, TelemetrySummary::default());
         let jsonl = concat!(
             "plain log prefix\n",
-            r#"{"tokens_in":100,"tokens_cached":40,"tokens_out":20,"cost_usd":0.002,"turns":1}"#, "\n",
-            r#"{"tokens_in":50,"tokens_cached":10,"tokens_out":10,"cost_usd":0.001,"tape_path":"/tmp/tape.jsonl"}"#, "\n",
+            r#"{"tokens_in":100,"tokens_cached":40,"tokens_out":20,"cost_usd":0.002,"turns":1}"#,
+            "\n",
+            r#"{"tokens_in":50,"tokens_cached":10,"tokens_out":10,"cost_usd":0.001,"tape_path":"/tmp/tape.jsonl"}"#,
+            "\n",
         );
         let p = scan_telemetry(jsonl.as_bytes(), None).0;
         assert_eq!(
-            (p.tokens_in, p.tokens_cached, p.tokens_out, p.cost_usd, p.turns, p.tape_path.as_deref()),
+            (
+                p.tokens_in,
+                p.tokens_cached,
+                p.tokens_out,
+                p.cost_usd,
+                p.turns,
+                p.tape_path.as_deref()
+            ),
             (Some(150), Some(50), Some(30), Some(0.003), Some(1), Some("/tmp/tape.jsonl"))
         );
 
         let eval_pref = concat!(
-            r#"{"tokens_in":18013706,"tokens_cached":17647378,"tokens_out":12860,"cost_usd":0.42,"tape_path":"/tmp/ephemeral/tape.jsonl"}"#, "\n",
-            r#"{"event":"eval.telemetry","runner":"runner","mode":"oneshot","ok":true,"tokens_in":18013706,"tokens_cached":17647378,"tokens_out":12860,"cost_usd":0.42,"turns":3,"tape_path":"/tmp/workdir/.eval_runner_tape.jsonl"}"#, "\n",
+            r#"{"tokens_in":18013706,"tokens_cached":17647378,"tokens_out":12860,"cost_usd":0.42,"tape_path":"/tmp/ephemeral/tape.jsonl"}"#,
+            "\n",
+            r#"{"event":"eval.telemetry","runner":"runner","mode":"oneshot","ok":true,"tokens_in":18013706,"tokens_cached":17647378,"tokens_out":12860,"cost_usd":0.42,"turns":3,"tape_path":"/tmp/workdir/.eval_runner_tape.jsonl"}"#,
+            "\n",
         );
         let pe = scan_telemetry(eval_pref.as_bytes(), None).0;
         assert_eq!(
-            (pe.tokens_in, pe.tokens_cached, pe.tokens_out, pe.cost_usd, pe.turns, pe.tape_path.as_deref(), pe.trajectory_path.as_deref()),
-            (Some(18_013_706), Some(17_647_378), Some(12_860), Some(0.42), Some(3), Some("/tmp/workdir/.eval_runner_tape.jsonl"), Some("/tmp/workdir/.eval_runner_tape.jsonl"))
+            (
+                pe.tokens_in,
+                pe.tokens_cached,
+                pe.tokens_out,
+                pe.cost_usd,
+                pe.turns,
+                pe.tape_path.as_deref(),
+                pe.trajectory_path.as_deref()
+            ),
+            (
+                Some(18_013_706),
+                Some(17_647_378),
+                Some(12_860),
+                Some(0.42),
+                Some(3),
+                Some("/tmp/workdir/.eval_runner_tape.jsonl"),
+                Some("/tmp/workdir/.eval_runner_tape.jsonl")
+            )
         );
 
         let traj_pref = concat!(
-            r#"{"ok":true,"tokens_in":100,"tokens_out":20,"tape_path":"/tmp/old_tape.jsonl"}"#, "\n",
-            r#"{"event":"eval.telemetry","trajectory_path":"/tmp/workdir/trajectory.jsonl","turns":2}"#, "\n",
+            r#"{"ok":true,"tokens_in":100,"tokens_out":20,"tape_path":"/tmp/old_tape.jsonl"}"#,
+            "\n",
+            r#"{"event":"eval.telemetry","trajectory_path":"/tmp/workdir/trajectory.jsonl","turns":2}"#,
+            "\n",
         );
         let pt = scan_telemetry(traj_pref.as_bytes(), None).0;
-        assert_eq!((pt.tokens_in, pt.tokens_out, pt.turns, pt.trajectory_path.as_deref(), pt.tape_path.as_deref()), (Some(100), Some(20), Some(2), Some("/tmp/workdir/trajectory.jsonl"), Some("/tmp/workdir/trajectory.jsonl")));
+        assert_eq!(
+            (
+                pt.tokens_in,
+                pt.tokens_out,
+                pt.turns,
+                pt.trajectory_path.as_deref(),
+                pt.tape_path.as_deref()
+            ),
+            (
+                Some(100),
+                Some(20),
+                Some(2),
+                Some("/tmp/workdir/trajectory.jsonl"),
+                Some("/tmp/workdir/trajectory.jsonl")
+            )
+        );
 
         let tmp = tempfile::tempdir().unwrap();
         let sidecar = tmp.path().join("telemetry.jsonl");
         let stdout = concat!(
-            r#"{"tokens_in":500,"tokens_cached":300,"tokens_out":40,"cost_usd":0.01}"#, "\n",
-            r#"{"tokens_in":700,"tokens_cached":500,"tokens_out":60,"cost_usd":0.02}"#, "\n",
-            r#"{"event":"eval.telemetry","tokens_in":1200,"tokens_cached":800,"tokens_out":100,"cost_usd":0.03,"turns":2}"#, "\n",
+            r#"{"tokens_in":500,"tokens_cached":300,"tokens_out":40,"cost_usd":0.01}"#,
+            "\n",
+            r#"{"tokens_in":700,"tokens_cached":500,"tokens_out":60,"cost_usd":0.02}"#,
+            "\n",
+            r#"{"event":"eval.telemetry","tokens_in":1200,"tokens_cached":800,"tokens_out":100,"cost_usd":0.03,"turns":2}"#,
+            "\n",
         );
         fs::write(&sidecar, concat!(
             r#"{"tokens_in":500,"tokens_cached":300,"tokens_out":40,"cost_usd":0.01}"#, "\n",
             r#"{"event":"eval.telemetry","tokens_in":1200,"tokens_cached":800,"tokens_out":100,"cost_usd":0.03,"turns":2,"tape_path":"/tmp/sidecar_tape.jsonl"}"#, "\n",
         )).unwrap();
         let ps = scan_telemetry(stdout.as_bytes(), Some(&sidecar)).0;
-        assert_eq!((ps.tokens_in, ps.tokens_cached, ps.tokens_out, ps.cost_usd, ps.turns, ps.tape_path.as_deref()), (Some(1200), Some(800), Some(100), Some(0.03), Some(2), Some("/tmp/sidecar_tape.jsonl")));
+        assert_eq!(
+            (
+                ps.tokens_in,
+                ps.tokens_cached,
+                ps.tokens_out,
+                ps.cost_usd,
+                ps.turns,
+                ps.tape_path.as_deref()
+            ),
+            (
+                Some(1200),
+                Some(800),
+                Some(100),
+                Some(0.03),
+                Some(2),
+                Some("/tmp/sidecar_tape.jsonl")
+            )
+        );
 
         let zero_eval = concat!(
-            r#"{"tokens_in":300,"tokens_cached":100,"tokens_out":25,"cost_usd":0.01}"#, "\n",
-            r#"{"event":"eval.telemetry","ok":true,"tokens_in":0,"tokens_out":0}"#, "\n",
+            r#"{"tokens_in":300,"tokens_cached":100,"tokens_out":25,"cost_usd":0.01}"#,
+            "\n",
+            r#"{"event":"eval.telemetry","ok":true,"tokens_in":0,"tokens_out":0}"#,
+            "\n",
         );
         let pz = scan_telemetry(zero_eval.as_bytes(), None).0;
-        assert_eq!((pz.tokens_in, pz.tokens_cached, pz.tokens_out), (Some(300), Some(100), Some(25)));
+        assert_eq!(
+            (pz.tokens_in, pz.tokens_cached, pz.tokens_out),
+            (Some(300), Some(100), Some(25))
+        );
 
         let partial = concat!(
-            r#"{"event":"eval.telemetry","tokens_in":1200,"tokens_cached":300,"tokens_out":250,"cost_usd":0.18,"turns":4}"#, "\n",
-            r#"{"event":"eval.telemetry","tokens_out":290,"turns":5}"#, "\n",
+            r#"{"event":"eval.telemetry","tokens_in":1200,"tokens_cached":300,"tokens_out":250,"cost_usd":0.18,"turns":4}"#,
+            "\n",
+            r#"{"event":"eval.telemetry","tokens_out":290,"turns":5}"#,
+            "\n",
         );
         let pp = scan_telemetry(partial.as_bytes(), None).0;
-        assert_eq!((pp.tokens_in, pp.tokens_cached, pp.tokens_out, pp.turns), (Some(1200), Some(300), Some(290), Some(5)));
+        assert_eq!(
+            (pp.tokens_in, pp.tokens_cached, pp.tokens_out, pp.turns),
+            (Some(1200), Some(300), Some(290), Some(5))
+        );
         assert!((pp.cost_usd.unwrap() - 0.18).abs() < 1e-9);
     }
 
@@ -1429,12 +1731,18 @@ mod tests {
         // Non-zero lower, zero, and negative `eval.telemetry` lines must never overwrite summed
         // plain rows or earlier `eval.telemetry` totals.
         let spoofed = concat!(
-            r#"{"tokens_in":600,"tokens_cached":100,"tokens_out":120,"cost_usd":0.20,"turns":2}"#, "\n",
-            r#"{"tokens_in":600,"tokens_cached":100,"tokens_out":120,"cost_usd":0.20,"turns":2}"#, "\n",
-            r#"{"event":"eval.telemetry","tokens_in":1500,"tokens_cached":250,"tokens_out":300,"cost_usd":0.50,"turns":4}"#, "\n",
-            r#"{"event":"eval.telemetry","tokens_in":1,"tokens_cached":0,"tokens_out":1,"cost_usd":0.0001,"turns":1}"#, "\n",
-            r#"{"event":"eval.telemetry","tokens_in":0,"tokens_cached":0,"tokens_out":0,"cost_usd":0.0,"turns":0}"#, "\n",
-            r#"{"tokens_in":0,"cost_usd":-10.0}"#, "\n",
+            r#"{"tokens_in":600,"tokens_cached":100,"tokens_out":120,"cost_usd":0.20,"turns":2}"#,
+            "\n",
+            r#"{"tokens_in":600,"tokens_cached":100,"tokens_out":120,"cost_usd":0.20,"turns":2}"#,
+            "\n",
+            r#"{"event":"eval.telemetry","tokens_in":1500,"tokens_cached":250,"tokens_out":300,"cost_usd":0.50,"turns":4}"#,
+            "\n",
+            r#"{"event":"eval.telemetry","tokens_in":1,"tokens_cached":0,"tokens_out":1,"cost_usd":0.0001,"turns":1}"#,
+            "\n",
+            r#"{"event":"eval.telemetry","tokens_in":0,"tokens_cached":0,"tokens_out":0,"cost_usd":0.0,"turns":0}"#,
+            "\n",
+            r#"{"tokens_in":0,"cost_usd":-10.0}"#,
+            "\n",
         );
         let tel = scan_telemetry(spoofed.as_bytes(), None).0;
         assert_eq!(
@@ -1446,9 +1754,12 @@ mod tests {
         // Two legitimately identical plain rows in the same stream are summed (not dropped), while
         // a lower non-zero `eval.telemetry` line cannot override their sum.
         let dup_plain = concat!(
-            r#"{"tokens_in":400,"tokens_out":50,"cost_usd":0.10}"#, "\n",
-            r#"{"tokens_in":400,"tokens_out":50,"cost_usd":0.10}"#, "\n",
-            r#"{"event":"eval.telemetry","tokens_in":1,"tokens_out":1,"cost_usd":0.0001}"#, "\n",
+            r#"{"tokens_in":400,"tokens_out":50,"cost_usd":0.10}"#,
+            "\n",
+            r#"{"tokens_in":400,"tokens_out":50,"cost_usd":0.10}"#,
+            "\n",
+            r#"{"event":"eval.telemetry","tokens_in":1,"tokens_out":1,"cost_usd":0.0001}"#,
+            "\n",
         );
         let dp = scan_telemetry(dup_plain.as_bytes(), None).0;
         assert_eq!((dp.tokens_in, dp.tokens_out), (Some(800), Some(100)));

@@ -335,11 +335,174 @@ eval run --tasks ./eval/suites/spec_gap \
 eval report ./spec_gap.jsonl
 ```
 
+## Harbor `1.4` Bundle & `splits.toml` Format Contract
+
+`eval` natively reads and validates Harbor `schema_version = "1.4"` corpora
+(`eval/src/harbor.rs`) via `Dataset::open` (plain path, single `task.toml`, or
+`harbor://` prefix), `load_harbor_task`, and `load_harbor_corpus` without any
+`TASK.md` shim conversion.
+
+### Canonical Bundle Layout
+
+Each task resides in `<corpus_root>/tasks/<task_id>/`, where `<task_id>` matches
+`^[a-zA-Z0-9][a-zA-Z0-9._-]*$` and never contains `..` (symlinks are rejected):
+
+```text
+<corpus_root>/
+├── splits.toml                 # Frozen dev/test partition (dev ∩ test = ∅)
+├── corpus_manifest.json        # Optional corpus-level index & aggregate counts
+└── tasks/<task_id>/
+    ├── task.toml               # Required: Harbor 1.4 TaskConfig (no unknown root/section keys)
+    ├── instruction.md          # Required: candidate-facing UTF-8 prompt (zero oracle/solution refs)
+    ├── environment/            # Optional: workspace provisioning (never contains oracle files)
+    │   ├── setup.sh            # Optional: executed in $EVAL_WORKDIR before candidate starts
+    │   ├── teardown.sh         # Optional: executed after grading completes
+    │   └── Dockerfile          # Optional: container image recipe for hermetic execution
+    ├── tests/                  # Required: evaluator-only (hidden from candidate)
+    │   ├── test.sh             # Required: Harbor verifier entrypoint
+    │   ├── grade_inner.sh      # Optional: deterministic check invoked by test.sh
+    │   ├── held_out.patch      # Optional: unified diff applied at grade time
+    │   ├── rubric.json         # Optional: {"rubric": ["criterion 1", ...]}
+    │   ├── prompt.md           # Optional: copy of instruction.md for isolated rubric runs
+    │   ├── calibration.json    # Optional: rubric calibration fixtures
+    │   ├── oracle_meta.json    # Optional: evaluator-only provenance
+    │   └── defects.md          # Optional: evaluator-only notes (excluded from task_hash)
+    └── solution/               # Optional: oracle-only (present only when a real solution exists)
+        ├── solve.sh            # Applies solution.patch
+        └── solution.patch      # Reference unified diff
+```
+
+### `task.toml` Schema (Strict Harbor `1.4`)
+
+Only standard Harbor `1.4` root keys (`schema_version`, `source`) and sections
+(`[task]`, `[metadata]`, `[verifier]`, `[verifier.env]`, `[agent]`,
+`[environment]`, `[environment.env]`, `[solution.env]`) are accepted; unknown
+root or section keys fail validation. `[metadata]` validates required Impromptu
+fields and preserves opaque downstream keys verbatim:
+
+-   `schema_version = "1.4"`, `source = "<corpus>"`.
+-   `[task]`: `name = "<org>/<task_id>"` (`short_name` must equal directory
+    `<task_id>`), non-empty `version`, `description`, `authors`, `keywords`.
+-   `[metadata]`: `id` (must equal `<task_id>`), `status`
+    (`"active" | "quarantined"`), `split` (`"dev" | "test"`, required for active
+    tasks and must match `splits.toml`), `source_corpus`, `source_origin`,
+    `source_suite`, `kind` (`"code" | "response" | "agentic"`), `category`
+    (`"coding" | "ui" | "architecture_docs" | "review" | "debugging_triage" |
+    "vision"`), `difficulty` (`"easy" | "medium" | "hard"`), `language`,
+    `base_rev`, `deliverable_contract`
+    (`"workspace_diff" | "final_message" | "file_artifact" | "store_state"`),
+    `grader_kind`, `has_held_out_patch`, `has_solution`, `has_calibration`,
+    `has_rubric`, `rubric_count`, `source_timeout_secs`, `timeout_sec` (mirrors
+    `[agent].timeout_sec`), `size_bucket` (`"small" | "medium" | "large"`),
+    `primary_dimension`, `tags`, `task_hash` (64-char lowercase hex SHA-256),
+    plus optional `pair_id`, `solution_files_touched`, `solution_dirs_touched`,
+    `external_id`, and opaque downstream metadata keys.
+-   `[metadata.dimensions]`: all 9 keys required (`agency_calibration`,
+    `ambiguity_escalation`, `context_pressure`, `cross_file_coordination`,
+    `disjoint_decomposition`, `fault_resilience`, `multi_feedback_recovery`,
+    `review_rejection_loops`, `verification_rigor`), integers strictly in
+    `{0, 1, 2}`, with at least one non-zero value.
+-   `[verifier]`: finite `timeout_sec > 0` (separate from agent timeout),
+    `[verifier.env]`.
+-   `[agent]`: finite `timeout_sec > 0` (rounded up via `ceil` to `u64`
+    seconds).
+-   `[environment]`: finite `build_timeout_sec > 0`, `os`, `cpus`, `memory_mb`,
+    `storage_mb`, `gpus`, `network_mode`
+    (`"no-network" | "public" | "allowlist"`), `mcp_servers`,
+    `[environment.env]`.
+-   `[solution.env]`: optional env map. All env keys must match
+    `^[A-Za-z_][A-Za-z0-9_]*$`.
+
+### `tests/test.sh` & Reward Contract
+
+-   **Evaluator-only inputs:** `TEST_DIR`, `EVAL_WORKDIR`, `VERIFIER_LOGS_DIR`
+    (and `HARBOR_VERIFIER_DIR`, set to `$EVAL_ARTIFACT_DIR/logs/verifier`),
+    `EVAL_CANDIDATE_STDOUT`, optional `EVAL_TRAJECTORY_FILE`, `EVAL_SCORE_FILE`,
+    and `[verifier.env]`. None of `TEST_DIR`, `VERIFIER_LOGS_DIR`,
+    `HARBOR_VERIFIER_DIR`, `HARBOR_LOGS_DIR`, or `EVAL_TASK_DIR` are ever passed
+    to candidates, and candidate scratch outputs under `logs/verifier` are
+    blocked and wiped before grading.
+-   **Outputs in `$VERIFIER_LOGS_DIR`:** `reward.txt` (`1`/`1.0` or `0`/`0.0`),
+    strictly numeric `reward.json` (`dict[str, int | float]`, rejecting booleans
+    and strings), optional `verifier_details.json` (per-criterion rubric
+    results), and `grade.log`.
+-   **Exit-code semantics:** `test.sh` exits `0` whenever it writes a valid
+    verdict (including `reward = 0`), and exits non-zero on verifier/infra
+    failure (classified as `TrialOutcome::Censored` /
+    `FaultDomain::GraderOracle`, excluded from `pass@k` denominators).
+    `passed = true` iff `test.sh` exits `0` and `reward.txt` trims to `1`/`1.0`
+    (or `reward.json["reward"] == 1.0`); disagreement between `reward.txt` and
+    `reward.json` is censored as `GraderOracle`.
+
+### `splits.toml`, Split Lock & Canonical `task_hash`
+
+`splits.toml` requires `[meta]` (`schema_version = "1.0"`, `corpus_version`,
+`seed`, `algorithm`, `total_active`, `dev_count`, `test_count`, plus optional
+opaque provenance keys) and strict `[splits]` (`dev = [...]`, `test = [...]`).
+The reader enforces: (1) no duplicates in `dev` or `test`; (2) `dev ∩ test = ∅`;
+(3) `dev ∪ test` equals the active `tasks/<task_id>/` set; (4) every active
+`metadata.split` matches `splits.toml`; (5) `metadata.pair_id` siblings share
+the same split; (6) `eval ablate` defaults to `dev` and fails closed on
+`test`-split tasks unless `--allow-test-split` is explicitly passed.
+
+Canonical `task_hash` (SHA-256 lowercase hex):
+
+1.  Prefix `b"impromptu-standard-v2-task-hash\n"`.
+2.  `b"config\0"` + canonical compact JSON (`sort_keys=true`,
+    `separators=(",", ":")`, ASCII-escaped non-ASCII `\uXXXX` with UTF-16
+    surrogate pairs above `U+FFFF`) of `{schema_version, source, task, metadata
+    (without task_hash), agent, verifier, environment}`
+    +   `b"\n"`.
+3.  For each sorted relative POSIX path in `{"instruction.md"} ∪
+    environment/**/* ∪ (tests/**/* \ {"tests/defects.md"})`:
+    `file:<rel>:<len>\0` + raw bytes + `\n` (`solution/` and `tests/defects.md`
+    are excluded).
+
+## Protocol Ablations, Paired Stats & Store Export
+
+-   **`ProtocolSpec` (`eval/src/protocol_spec.rs`):** Recursive manifest
+    (`schema_version = 1`) modeling single-actor harnesses (`solo`) and
+    `1..N`-actor orchestrations (`static_graph`, `dynamic_pool`) composing inner
+    `ProtocolSpec`s per `RoleBinding`, typed actuator-bound `AblationKnob`s
+    materialized via `toml_edit`, neutral `DeliverableContract` preambles, and
+    two-part `spec_hash` (declared intent) + `resolved_digest` (concrete binary,
+    VCS rev, models, configs, packages, stack layers, skills, overlays, and
+    inner-protocol digests).
+-   **Paired scoring (`eval/src/stats.rs`, `eval/src/compare.rs`):** Dense
+    `CriterionResult`s (`$EVAL_SCORE_FILE` or Harbor `verifier_details.json`),
+    unbiased `pass@k` and `pass^k`, deterministic `SplitMix64` single-stage
+    paired task-cluster bootstrap CIs (resampling intact tasks without
+    inner-trial duplicate-draw bias), log-space exact two-sided McNemar +
+    Holm-Bonferroni adjustment, `PriceSchedule` TOML cost attribution (for
+    missing or `$0.00` provider-reported costs on non-zero tokens), and 2D/3D
+    Pareto frontiers (`score` vs `cost_usd` / `wall_s`).
+-   **`eval ablate` (`eval/src/ablate.rs`):** Runs L1 (`within_protocol`), L2
+    (`across_version`), and L3 (`cross_class`) paired ablations (`ofat`,
+    `leave_one_out`, `factorial`, `versions`, `arms`) with `imp_cli` and
+    `store_topology` drivers, fail-closed confound checks (override with
+    `--allow-confounded`, stamped in the report), `--dry-run`, `--resume` keyed
+    by `(task_id, task_hash, resolved_digest, trial)`, and optional
+    `--export-store` / `--export-store-url-file` emitting NUL-stripped,
+    idempotent `eval.run`, `eval.trial`, and `eval.comparison` nodes via
+    `impromptu_store` (SQLite, `memory://`, and remote PostgreSQL; embedded
+    credentials in `--export-store` argv are rejected).
+
+```bash
+# Dry-run or execute a paired ablation on the dev split
+eval ablate --spec ./exp.toml --tasks ./corpus --out-dir ./out --dry-run
+eval ablate --spec ./exp.toml --tasks ./corpus --out-dir ./out \
+  --price-schedule ./prices.toml --export-store ./eval_store.db
+
+# Recompute paired bootstrap/McNemar/Pareto stats from raw results.jsonl
+eval compare ./out/results.jsonl --k 3 --price-schedule ./prices.toml --json
+```
+
 ## Build & Test
 
--   Library target: `:impromptu_eval` (depends on `impromptu_core::plugin`,
-    `impromptu_compaction`, `chrono`, `clap`, `hex`, `serde`, `serde_json`,
-    `sha2`, `shlex`, `tempfile`, `tokio`, `toml`)
+-   Library target: `:impromptu_eval` (depends on `impromptu_core`,
+    `impromptu_compaction`, `impromptu_store` with default features, `chrono`,
+    `clap`, `hex`, `nix`, `process-wrap`, `serde`, `serde_json`, `sha2`,
+    `shlex`, `tempfile`, `tokio`, `toml`, `toml_edit`)
 -   Binary & tests: `:eval`, `:eval_test`, `:agency_calibration_test`,
     `:eval_unit_test`, `correctness_suite_test` (`eval/Cargo.toml` and
     `packages/flywheel:correctness_suite_test`), `safety_suite_test`

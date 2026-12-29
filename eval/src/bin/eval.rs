@@ -3,16 +3,19 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use impromptu_eval::{
     build_capability_routing_report, build_report, build_throughput_quality_report,
-    check_instruction_budgets, compare_grid, enrich_eval_records, filter_grid_records,
-    format_budget_check_report, format_capability_matrix_csv, format_capability_matrix_markdown,
-    format_compaction_scorecard, format_compare_report, format_grid_report, format_report,
+    check_instruction_budgets, compare_grid, compare_grid_paired, compare_records,
+    enrich_eval_records, filter_grid_records, format_ablation_report, format_budget_check_report,
+    format_capability_matrix_csv, format_capability_matrix_markdown, format_compaction_scorecard,
+    format_compare_report, format_grid_report, format_paired_compare_report, format_report,
     format_skill_ablation_report, format_telemetry_report_csv, format_telemetry_report_markdown,
     load_candidates, load_eval_grid, load_tasks, parse_utc_timestamp, read_records,
-    resolve_grid_candidates, run_compaction_eval, run_eval, run_eval_grid, run_skill_ablation,
-    score_skill_ablation, slice_grid, write_atomic_file, write_compaction_eval_artifacts,
-    AblationGatePolicy, CompactionEvalConfig, GridFilterArgs, GridRunConfig, GridSliceQuery,
-    InstructionBudgets, RunConfig, SkillAblationConfig, Task, TaskCategory, TaskFilterArgs,
-    ABLATION_BASELINE_ID, ABLATION_CANDIDATE_ID,
+    resolve_grid_candidates, run_ablation, run_compaction_eval, run_eval, run_eval_grid,
+    run_skill_ablation, score_skill_ablation, slice_grid, write_atomic_file,
+    write_compaction_eval_artifacts, AblateCliArgs, AblateRunConfig, AblationGatePolicy,
+    CompactionEvalConfig, CompareGatePolicy, CompareOptions, GridFilterArgs, GridRunConfig,
+    GridSliceQuery, InstructionBudgets, PriceSchedule, RunConfig, SkillAblationConfig, Task,
+    TaskCategory, TaskFilterArgs, ABLATION_BASELINE_ID, ABLATION_CANDIDATE_ID, DEFAULT_ALPHA,
+    DEFAULT_BOOTSTRAP_RESAMPLES, DEFAULT_STATS_SEED,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -36,8 +39,10 @@ enum Command {
     },
     /// Inspect and slice a sparse Task x Candidate eval grid.
     Grid(GridCmdArgs),
-    /// Compare candidates on their exact paired task intersection in an eval grid.
-    Compare(GridCmdArgs),
+    /// Compare candidates on their exact paired task intersection (grid dir or results.jsonl).
+    Compare(Box<CompareCmdArgs>),
+    /// Run or dry-run a paired L1/L2/L3 protocol ablation from an ExperimentSpec TOML.
+    Ablate(Box<AblateCliArgs>),
     /// Analyze model capabilities x task categories and synthesize routing guidance.
     Capabilities(AnalyticsCmdArgs),
     /// Aggregate phase latency, token efficiency, defect/failure taxonomy, and bottlenecks.
@@ -167,6 +172,36 @@ struct GridCmdArgs {
     tf: TaskFilterArgs,
 }
 
+#[derive(Args)]
+struct CompareCmdArgs {
+    #[command(flatten)]
+    base: GridCmdArgs,
+    /// Emit recompute-from-raw paired bootstrap/McNemar/Pareto stats (automatic for results.jsonl).
+    #[arg(long)]
+    paired: bool,
+    /// Explicit baseline candidate ID for paired comparison.
+    #[arg(long)]
+    baseline: Option<String>,
+    /// `k` for unbiased `pass@k` and `pass^k` (default 1).
+    #[arg(long)]
+    k: Option<usize>,
+    /// Significance level for paired bootstrap CIs (default 0.05).
+    #[arg(long)]
+    alpha: Option<f64>,
+    /// Number of single-stage paired task-cluster bootstrap resamples (default 10000).
+    #[arg(long)]
+    bootstrap_resamples: Option<usize>,
+    /// Deterministic PRNG seed for bootstrap resampling.
+    #[arg(long)]
+    seed: Option<u64>,
+    /// Optional `PriceSchedule` TOML for attributing missing or $0.00 provider costs.
+    #[arg(long)]
+    price_schedule: Option<PathBuf>,
+    /// Skip re-reading raw `score.json` / `logs/verifier/` files from `artifact_dir`.
+    #[arg(long)]
+    no_recompute: bool,
+}
+
 #[derive(Copy, Clone, PartialEq, Eq, ValueEnum)]
 enum OutputFormat {
     Md,
@@ -195,13 +230,20 @@ struct AnalyticsCmdArgs {
     out: Option<PathBuf>,
 }
 
-fn load_enriched_from_input(a: AnalyticsCmdArgs) -> Result<(Vec<impromptu_eval::EnrichedEvalRecord>, OutputFormat, Option<PathBuf>), String> {
+fn load_enriched_from_input(
+    a: AnalyticsCmdArgs,
+) -> Result<(Vec<impromptu_eval::EnrichedEvalRecord>, OutputFormat, Option<PathBuf>), String> {
     let fmt = if a.json { OutputFormat::Json } else { a.format };
     let category_filter = a.category.as_deref().map(TaskCategory::parse).transpose()?;
-    let tasks_dir = a.tf.tasks.clone().or_else(|| a.input.is_dir().then(|| a.input.join("tasks")).filter(|d| d.is_dir()));
+    let tasks_dir =
+        a.tf.tasks
+            .clone()
+            .or_else(|| a.input.is_dir().then(|| a.input.join("tasks")).filter(|d| d.is_dir()));
     let task_map: Option<BTreeMap<String, Task>> = tasks_dir
         .as_deref()
-        .map(|d| load_tasks(d, None).map(|ts| ts.into_iter().map(|t| (t.fm.id.clone(), t)).collect()))
+        .map(|d| {
+            load_tasks(d, None).map(|ts| ts.into_iter().map(|t| (t.fm.id.clone(), t)).collect())
+        })
         .transpose()?;
     let mut enriched = if a.input.is_dir() {
         let g = load_eval_grid(&a.input, tasks_dir.as_deref())?;
@@ -441,15 +483,75 @@ async fn main() -> Result<(), String> {
             }
             Ok(())
         }
-        cmd => {
-            let cmp = matches!(cmd, Command::Compare(_));
-            let (Command::Grid(a) | Command::Compare(a)) = cmd else { unreachable!() };
+        Command::Ablate(args) => {
+            let cfg = AblateRunConfig::from_cli(&args)?;
+            let rep = run_ablation(&cfg).await?;
+            emit!(args.json, rep, format_ablation_report)
+        }
+        Command::Grid(a) => {
             let g = load_eval_grid(&a.grid, a.tf.tasks.as_deref())?;
             let q = a.gf.into_query(a.tf.task_ids, a.tf.tags, a.tf.filter, a.tf.kind);
-            if cmp {
-                emit!(a.json, compare_grid(&g, &q)?, format_compare_report)
+            emit!(a.json, slice_grid(&g, &q)?, format_grid_report)
+        }
+        Command::Compare(c) => {
+            let use_paired = c.base.grid.is_file()
+                || c.paired
+                || c.baseline.is_some()
+                || c.k.is_some()
+                || c.alpha.is_some()
+                || c.bootstrap_resamples.is_some()
+                || c.seed.is_some()
+                || c.price_schedule.is_some();
+            if use_paired {
+                let price_schedule =
+                    c.price_schedule.as_deref().map(PriceSchedule::load).transpose()?;
+                let opts = CompareOptions {
+                    baseline_id: c.baseline,
+                    candidates: c.base.gf.candidates.clone(),
+                    k: c.k.unwrap_or(1),
+                    seed: c.seed.unwrap_or(DEFAULT_STATS_SEED),
+                    gate: CompareGatePolicy {
+                        alpha: c.alpha.unwrap_or(DEFAULT_ALPHA),
+                        bootstrap_resamples: c
+                            .bootstrap_resamples
+                            .unwrap_or(DEFAULT_BOOTSTRAP_RESAMPLES),
+                        ..CompareGatePolicy::default()
+                    },
+                    price_schedule,
+                    model_by_candidate: BTreeMap::new(),
+                    recompute_from_artifacts: !c.no_recompute,
+                };
+                if c.base.grid.is_file() {
+                    let mut recs = read_records(&c.base.grid)?;
+                    if !c.base.tf.task_ids.is_empty() {
+                        recs.retain(|r| c.base.tf.task_ids.contains(&r.task_id));
+                    }
+                    if let Some(ref f) = c.base.tf.filter {
+                        recs.retain(|r| r.task_id.contains(f));
+                    }
+                    if let Some(ref k) = c.base.tf.kind {
+                        recs.retain(|r| &r.kind == k);
+                    }
+                    emit!(c.base.json, compare_records(&recs, &opts)?, format_paired_compare_report)
+                } else {
+                    let g = load_eval_grid(&c.base.grid, c.base.tf.tasks.as_deref())?;
+                    let q = c.base.gf.into_query(
+                        c.base.tf.task_ids,
+                        c.base.tf.tags,
+                        c.base.tf.filter,
+                        c.base.tf.kind,
+                    );
+                    emit!(
+                        c.base.json,
+                        compare_grid_paired(&g, &q, opts)?,
+                        format_paired_compare_report
+                    )
+                }
             } else {
-                emit!(a.json, slice_grid(&g, &q)?, format_grid_report)
+                let a = c.base;
+                let g = load_eval_grid(&a.grid, a.tf.tasks.as_deref())?;
+                let q = a.gf.into_query(a.tf.task_ids, a.tf.tags, a.tf.filter, a.tf.kind);
+                emit!(a.json, compare_grid(&g, &q)?, format_compare_report)
             }
         }
     }

@@ -60,7 +60,11 @@ pub fn parse_task_markdown(path: &Path, raw: &str) -> Result<Task, String> {
     if fm.kind.as_str().trim().is_empty() || fm.grade.trim().is_empty() {
         return Err(format!("task '{}' in {} has empty kind or grade", fm.id, path.display()));
     }
-    Ok(Task { fm, prompt: body.trim().into(), task_dir: path.parent().unwrap_or(Path::new(".")).into() })
+    Ok(Task {
+        fm,
+        prompt: body.trim().into(),
+        task_dir: path.parent().unwrap_or(Path::new(".")).into(),
+    })
 }
 
 #[derive(Debug, Clone, Default)]
@@ -79,21 +83,42 @@ pub struct Dataset {
 
 impl Dataset {
     pub fn open(path: &Path) -> Result<Self, String> {
-        let p = path.to_str().and_then(|s| s.strip_prefix("taskmd://")).map_or(path, Path::new);
+        let p = path
+            .to_str()
+            .and_then(|s| s.strip_prefix("taskmd://").or_else(|| s.strip_prefix("harbor://")))
+            .map_or(path, Path::new);
         if p.is_file() && p.file_name().and_then(|s| s.to_str()) == Some("TASK.md") {
             return Ok(Self {
                 root: p.parent().unwrap_or(Path::new(".")).into(),
                 tasks: vec![parse_task_markdown(p, &read_str(p)?)?],
             });
         }
+        if p.is_file() && p.file_name().and_then(|s| s.to_str()) == Some("task.toml") {
+            let dir = p.parent().unwrap_or(Path::new("."));
+            return Ok(Self {
+                root: dir.into(),
+                tasks: vec![crate::harbor::load_harbor_task(dir)?.to_task()],
+            });
+        }
         if !p.is_dir() {
             return Err(format!("dataset path does not exist: {}", p.display()));
+        }
+        if crate::harbor::is_harbor_corpus_root(p) {
+            let corpus = crate::harbor::load_harbor_corpus(p)?;
+            return Ok(Self { root: p.into(), tasks: corpus.all_tasks() });
         }
         let (mut tasks, mut seen, mut stack) = (Vec::new(), HashSet::new(), vec![p.to_path_buf()]);
         while let Some(dir) = stack.pop() {
             let md = dir.join("TASK.md");
+            let harbor_toml = dir.join("task.toml");
             if md.is_file() {
                 let t = parse_task_markdown(&md, &read_str(&md)?)?;
+                if !seen.insert(t.id.clone()) {
+                    return Err(format!("duplicate task id '{}'", t.id));
+                }
+                tasks.push(t);
+            } else if harbor_toml.is_file() {
+                let t = crate::harbor::load_harbor_task(&dir)?.to_task();
                 if !seen.insert(t.id.clone()) {
                     return Err(format!("duplicate task id '{}'", t.id));
                 }
@@ -121,7 +146,9 @@ impl Dataset {
 
 pub fn load_tasks_filtered(tasks_dir: &Path, query: &TaskQuery<'_>) -> Result<Vec<Task>, String> {
     let tasks = Dataset::open(tasks_dir)?.filter(query);
-    (!tasks.is_empty()).then_some(tasks).ok_or_else(|| format!("no matching tasks found under {}", tasks_dir.display()))
+    (!tasks.is_empty())
+        .then_some(tasks)
+        .ok_or_else(|| format!("no matching tasks found under {}", tasks_dir.display()))
 }
 
 pub fn load_tasks(tasks_dir: &Path, filter: Option<&str>) -> Result<Vec<Task>, String> {
@@ -164,7 +191,10 @@ pub fn read_records(path: &Path) -> Result<Vec<EvalRecord>, String> {
         .lines()
         .enumerate()
         .filter(|(_, s)| !s.trim().is_empty())
-        .map(|(i, s)| serde_json::from_str(s).map_err(|e| format!("invalid JSON at {}:{}: {e}", path.display(), i + 1)))
+        .map(|(i, s)| {
+            serde_json::from_str(s)
+                .map_err(|e| format!("invalid JSON at {}:{}: {e}", path.display(), i + 1))
+        })
         .collect()
 }
 
@@ -197,8 +227,10 @@ pub fn candidate_spec_to_candidate(spec: &CandidateSpec) -> Result<Candidate, St
     let cmd = match (fld(&spec.cmd), fld(&spec.command).or_else(|| fld(&spec.runner))) {
         (Some(c), _) => c.into(),
         (None, Some(b)) if spec.args.is_empty() => b.into(),
-        (None, Some(b)) => shlex::try_join(std::iter::once(b).chain(spec.args.iter().map(String::as_str)))
-            .map_err(|e| format!("candidate '{}': {e}", spec.id))?,
+        (None, Some(b)) => {
+            shlex::try_join(std::iter::once(b).chain(spec.args.iter().map(String::as_str)))
+                .map_err(|e| format!("candidate '{}': {e}", spec.id))?
+        }
         _ => return Err(format!("candidate '{}' has no cmd, command, or runner", spec.id)),
     };
     Ok(Candidate { id: spec.id.clone(), cmd, env: spec.env.clone() })
@@ -223,7 +255,9 @@ pub fn load_candidate_specs(source: &Path) -> Result<Vec<CandidateSpec>, String>
             .map(|p| parse_single_cand(&p))
             .collect::<Result<Vec<_>, _>>()?
     } else if let Some(arr) = read_toml::<toml::Value>(source)?.get("candidates") {
-        arr.clone().try_into::<Vec<CandidateSpec>>().map_err(|e| pe("invalid TOML in", source, e))?
+        arr.clone()
+            .try_into::<Vec<CandidateSpec>>()
+            .map_err(|e| pe("invalid TOML in", source, e))?
     } else {
         vec![parse_single_cand(source)?]
     };
@@ -317,19 +351,36 @@ pub fn load_eval_grid(grid_dir: &Path, tasks_dir: Option<&Path>) -> Result<EvalG
                 cells.extend(read_cell_dir(grid_dir, &cid, &tid)?);
             }
         }
-        cells.sort_by(|a, b| (&a.candidate_id, &a.task_id, a.trial).cmp(&(&b.candidate_id, &b.task_id, b.trial)));
+        cells.sort_by(|a, b| {
+            (&a.candidate_id, &a.task_id, a.trial).cmp(&(&b.candidate_id, &b.task_id, b.trial))
+        });
     }
     let retired = load_retired_tasks(grid_dir)?;
-    let eff = tasks_dir.map(Path::to_path_buf).or_else(|| Some(grid_dir.join("tasks")).filter(|d| d.is_dir()));
-    let st = |ret| if ret { GridTaskStatus::Retired } else { GridTaskStatus::Active };
+    let eff = tasks_dir
+        .map(Path::to_path_buf)
+        .or_else(|| Some(grid_dir.join("tasks")).filter(|d| d.is_dir()));
+    let st = |ret| {
+        if ret {
+            GridTaskStatus::Retired
+        } else {
+            GridTaskStatus::Active
+        }
+    };
     let mut tasks = BTreeMap::new();
     if let Some(dir) = &eff {
         for t in Dataset::open(dir)?.tasks {
             let status = st(retired.contains(&t.fm.id));
-            tasks.insert(t.fm.id.clone(), GridTaskEntry { task_id: t.fm.id, kind: t.fm.kind, status, tags: t.fm.tags });
+            tasks.insert(
+                t.fm.id.clone(),
+                GridTaskEntry { task_id: t.fm.id, kind: t.fm.kind, status, tags: t.fm.tags },
+            );
         }
     }
-    for (id, kind) in cells.iter().map(|c| (&c.task_id, &c.kind)).chain(retired.iter().map(|id| (id, &TaskKind::Code))) {
+    for (id, kind) in cells
+        .iter()
+        .map(|c| (&c.task_id, &c.kind))
+        .chain(retired.iter().map(|id| (id, &TaskKind::Code)))
+    {
         tasks.entry(id.clone()).or_insert_with(|| GridTaskEntry {
             task_id: id.clone(),
             kind: kind.clone(),
@@ -340,16 +391,22 @@ pub fn load_eval_grid(grid_dir: &Path, tasks_dir: Option<&Path>) -> Result<EvalG
     Ok(EvalGrid { grid_dir: grid_dir.to_path_buf(), candidates, tasks, cells })
 }
 
-pub(crate) type GridRunPrep = (Vec<Candidate>, BTreeMap<String, String>, HashSet<(String, String, u32)>);
+pub(crate) type GridRunPrep =
+    (Vec<Candidate>, BTreeMap<String, String>, HashSet<(String, String, u32)>);
 
 pub(crate) fn prepare_grid_run(cfg: &GridRunConfig, tasks: &[Task]) -> Result<GridRunPrep, String> {
-    let (trials, prev_specs) = (cfg.trials.max(1), load_specs_map(&cfg.grid_dir.join("candidates"))?);
+    let (trials, prev_specs) =
+        (cfg.trials.max(1), load_specs_map(&cfg.grid_dir.join("candidates"))?);
     let (mut candidates, mut hashes) = (Vec::with_capacity(cfg.candidates.len()), BTreeMap::new());
     for spec in &cfg.candidates {
         let cur = spec.fingerprint();
         if !cfg.force {
-            let prev = prev_specs.get(&spec.id).map(|p| p.spec_hash.clone().unwrap_or_else(|| p.fingerprint()));
-            if let Some(s) = spec.spec_hash.as_deref().into_iter().chain(prev.as_deref()).find(|&s| s != cur) {
+            let prev = prev_specs
+                .get(&spec.id)
+                .map(|p| p.spec_hash.clone().unwrap_or_else(|| p.fingerprint()));
+            if let Some(s) =
+                spec.spec_hash.as_deref().into_iter().chain(prev.as_deref()).find(|&s| s != cur)
+            {
                 return Err(format!("candidate '{}' spec_hash mismatch ({s} vs {cur}); use a new candidate_id or --force", spec.id));
             }
         }
@@ -363,18 +420,28 @@ pub(crate) fn prepare_grid_run(cfg: &GridRunConfig, tasks: &[Task]) -> Result<Gr
     for task in tasks.iter().filter(|_| !cfg.force) {
         for cand in &candidates {
             let (exp, cid, tid) = (&hashes[&cand.id], &cand.id, &task.id);
-            let mut seen: BTreeMap<_, _> =
-                read_cell_dir(&cfg.grid_dir, cid, tid)?.into_iter().map(|c| (c.trial, c.spec_hash)).collect();
+            let mut seen: BTreeMap<_, _> = read_cell_dir(&cfg.grid_dir, cid, tid)?
+                .into_iter()
+                .map(|c| (c.trial, c.spec_hash))
+                .collect();
             for ((ti, ci, t), h) in &cfg.external_completed {
                 if ti == tid && ci == cid {
                     seen.entry(*t).or_insert_with(|| h.clone());
                 }
             }
-            if let Some((t, h)) = seen.iter().find_map(|(t, h)| h.as_deref().filter(|&h| h != exp).map(|h| (t, h))) {
-                return Err(format!("cell {cid}/{tid}/trial_{t}.json spec_hash={h} != {exp}; pass --force"));
+            if let Some((t, h)) =
+                seen.iter().find_map(|(t, h)| h.as_deref().filter(|&h| h != exp).map(|h| (t, h)))
+            {
+                return Err(format!(
+                    "cell {cid}/{tid}/trial_{t}.json spec_hash={h} != {exp}; pass --force"
+                ));
             }
             let full = seen.len() >= trials as usize;
-            skip_set.extend((1..=trials).filter(|t| full || seen.contains_key(t)).map(|t| (task.id.clone(), cand.id.clone(), t)));
+            skip_set.extend(
+                (1..=trials)
+                    .filter(|t| full || seen.contains_key(t))
+                    .map(|t| (task.id.clone(), cand.id.clone(), t)),
+            );
         }
     }
     Ok((candidates, hashes, skip_set))
@@ -393,7 +460,13 @@ pub fn resolve_grid_candidates(
     }
     let out = cli_specs
         .iter()
-        .map(|s| if s.contains('=') { parse_cand_flag(s) } else { pool.get(s).cloned().ok_or_else(|| format!("candidate '{s}' not found")) })
+        .map(|s| {
+            if s.contains('=') {
+                parse_cand_flag(s)
+            } else {
+                pool.get(s).cloned().ok_or_else(|| format!("candidate '{s}' not found"))
+            }
+        })
         .collect::<Result<Vec<_>, _>>()?;
     check_unique_cands(&out).map(|()| out)
 }

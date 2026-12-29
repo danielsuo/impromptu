@@ -3,14 +3,22 @@
 
 #![forbid(unsafe_code)]
 
+pub mod ablate;
 pub mod analytics;
 pub mod analytics_fmt;
 pub mod compaction_suite;
+pub mod compare;
+pub mod harbor;
+pub mod protocol_spec;
 pub mod report;
 pub mod runner;
 pub mod skill_suite;
+pub mod stats;
 mod store;
+pub mod store_export;
+pub mod types;
 
+pub use ablate::*;
 pub use analytics::*;
 pub use analytics_fmt::*;
 pub use compaction_suite::{
@@ -18,11 +26,19 @@ pub use compaction_suite::{
     write_compaction_eval_artifacts, CompactionCaseOutcome, CompactionEvalConfig,
     CompactionScorecard, CompactionStrategyScore,
 };
+pub use compare::*;
+pub use harbor::*;
+pub use protocol_spec::*;
 pub use report::*;
 pub use runner::*;
 pub use skill_suite::*;
+pub use stats::*;
 pub use store::quote_arg as shell_quote;
 pub use store::*;
+pub use store_export::*;
+pub use types::*;
+
+use impromptu_core::agent::wire::UsageCostSource;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -131,6 +147,22 @@ pub struct TaskFrontmatter {
     pub grade: String,
     pub rubric: Vec<String>,
     pub source: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grade_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "GradeMode::is_default")]
+    pub grade_mode: GradeMode,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub verifier_env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env_vars: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split: Option<CorpusSplit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deliverable_contract: Option<DeliverableContract>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimensions: Option<BTreeMap<TaskDimension, u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -279,6 +311,8 @@ pub struct TelemetrySummary {
     pub tokens_in: Option<u64>,
     pub tokens_cached: Option<u64>,
     pub tokens_out: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_thought: Option<u64>,
     pub cost_usd: Option<f64>,
     pub turns: Option<u64>,
     pub tape_path: Option<String>,
@@ -316,6 +350,32 @@ pub struct EvalRecord {
     pub wall_ms: u64,
     pub artifact_dir: String,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split: Option<CorpusSplit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_spec_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<TrialOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fault_domain: Option<FaultDomain>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub criteria: Vec<CriterionResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub criteria_passed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub criteria_total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dense_score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_source: Option<UsageCostSource>,
     #[serde(flatten)]
     pub telemetry: TelemetrySummary,
 }

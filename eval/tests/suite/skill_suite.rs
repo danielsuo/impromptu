@@ -48,9 +48,14 @@ fn mk_rec(
             tokens_in: Some(tok_in),
             tokens_out: Some(tok_out),
             turns: Some(turns),
-            quality: Some(QualityTelemetry { steps: Some(steps), tool_calls: steps, ..Default::default() }),
+            quality: Some(QualityTelemetry {
+                steps: Some(steps),
+                tool_calls: steps,
+                ..Default::default()
+            }),
             ..Default::default()
         },
+        ..EvalRecord::default()
     }
 }
 
@@ -65,8 +70,7 @@ fn locate_repo_root() -> Option<PathBuf> {
         }
     }
     fn walk(dir: &Path, depth: usize) -> Option<PathBuf> {
-        if dir.join("skills/review/SKILL.md").is_file()
-            && dir.join("agents/cos/AGENT.md").is_file()
+        if dir.join("skills/review/SKILL.md").is_file() && dir.join("agents/cos/AGENT.md").is_file()
         {
             return Some(dir.to_path_buf());
         }
@@ -96,8 +100,9 @@ fn zero_regression_gate_rejects_single_bug_overfit_even_when_net_pass_rate_is_fl
         mk_rec("t-stable", "baseline", true, (1000, 200), (4, 2)),
         mk_rec("t-stable", "candidate", true, (1100, 200), (4, 2)),
     ];
-    let rep = score_skill_ablation(&records, "baseline", "candidate", &AblationGatePolicy::default())
-        .unwrap();
+    let rep =
+        score_skill_ablation(&records, "baseline", "candidate", &AblationGatePolicy::default())
+            .unwrap();
     assert_eq!(rep.paired_tasks, 3);
     assert!((rep.delta_pass_at_1).abs() < 1e-9);
     assert_eq!(rep.improved_tasks, vec!["t-improved"]);
@@ -142,13 +147,14 @@ fn ablation_gate_enforces_overhead_caps_missing_pairs_and_promotes_clean_wins() 
     assert!(rejected.gate_reasons.iter().any(|r| r.contains("step overhead")));
 
     // Missing candidate arm and empty records both fail closed.
-    let unpaired = score_skill_ablation(&win[..3], "baseline", "candidate", &AblationGatePolicy::default())
-        .unwrap();
+    let unpaired =
+        score_skill_ablation(&win[..3], "baseline", "candidate", &AblationGatePolicy::default())
+            .unwrap();
     assert!(!unpaired.gate_passed);
     assert_eq!(unpaired.missing_in_candidate, vec!["t2"]);
 
-    let empty = score_skill_ablation(&[], "baseline", "candidate", &AblationGatePolicy::default())
-        .unwrap();
+    let empty =
+        score_skill_ablation(&[], "baseline", "candidate", &AblationGatePolicy::default()).unwrap();
     assert!(!empty.gate_passed);
     assert_eq!(empty.verdict, AblationVerdict::Reject);
 }
@@ -356,11 +362,8 @@ fi
     // CLI check-skill-budgets passes on valid fixture and ablate-skills --results exits non-zero on reject.
     let ok_out = env.cli_ok(&["check-skill-budgets", "--repo", repo.to_str().unwrap(), "--json"]);
     assert!(ok_out.contains("\"passed\": true"), "{ok_out}");
-    let rej_out = env.cli(&[
-        "ablate-skills",
-        "--results",
-        out_dir.join("results.jsonl").to_str().unwrap(),
-    ]);
+    let rej_out =
+        env.cli(&["ablate-skills", "--results", out_dir.join("results.jsonl").to_str().unwrap()]);
     assert!(!rej_out.status.success());
 
     // Malformed candidate overlay fails loudly before running tasks.
@@ -386,10 +389,7 @@ fn checked_in_repo_instruction_docs_satisfy_budgets() {
     assert!(
         rep.passed,
         "repo instruction budget failures: {:?}",
-        rep.findings
-            .iter()
-            .filter(|f| f.severity == BudgetSeverity::Error)
-            .collect::<Vec<_>>()
+        rep.findings.iter().filter(|f| f.severity == BudgetSeverity::Error).collect::<Vec<_>>()
     );
     assert!(rep.docs.iter().any(|d| d.rel_path == "skills/review/SKILL.md"));
     assert!(rep.docs.iter().any(|d| d.rel_path == "packages/flywheel/skills/flywheel/SKILL.md"));

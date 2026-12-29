@@ -140,5 +140,6 @@ pub fn sample_record(
             trajectory_path: None,
             ..Default::default()
         },
+        ..EvalRecord::default()
     }
 }

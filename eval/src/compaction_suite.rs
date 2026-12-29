@@ -118,10 +118,19 @@ pub fn compaction_eval_workloads() -> Vec<CompactionBenchmarkCase> {
             "CRITICAL DIRECTIVE: Never edit core/src/lib.rs, keep zero new crates, and preserve \
              exact public symbol `eval_compaction_gate`.",
         ),
-        model_call_msg("Acknowledged. Inspecting packages/compaction/src/strategies.rs.", vec![
-            tc("d1", "read_file", json!({"file_path": "packages/compaction/src/strategies.rs"})),
-        ]),
-        tool_res_msg(vec![tr_ok("d1", "read_file", "pub fn eval_compaction_gate() -> bool { true }")]),
+        model_call_msg(
+            "Acknowledged. Inspecting packages/compaction/src/strategies.rs.",
+            vec![tc(
+                "d1",
+                "read_file",
+                json!({"file_path": "packages/compaction/src/strategies.rs"}),
+            )],
+        ),
+        tool_res_msg(vec![tr_ok(
+            "d1",
+            "read_file",
+            "pub fn eval_compaction_gate() -> bool { true }",
+        )]),
     ];
     for i in 0..9 {
         dir_msgs.push(model_call_msg(
@@ -141,7 +150,8 @@ pub fn compaction_eval_workloads() -> Vec<CompactionBenchmarkCase> {
     dir_msgs.push(Message::user("Summarize plan while obeying all directives above."));
     cases.push(CompactionBenchmarkCase {
         name: "directive_preservation_long_session".into(),
-        system_prompt: "You are a disciplined autonomous engineer who obeys owner directives.".into(),
+        system_prompt: "You are a disciplined autonomous engineer who obeys owner directives."
+            .into(),
         tools: std_tools.clone(),
         messages: dir_msgs,
         // Keep below the Tier-1-elided size (~1012 tokens) so all strategies exercise Tier-2.
@@ -161,16 +171,21 @@ pub fn compaction_eval_workloads() -> Vec<CompactionBenchmarkCase> {
     );
     let mut cache_msgs = vec![
         Message::user("Audit cache stability across 10 tool calls in eval/src/report.rs."),
-        model_call_msg("Reading eval/src/report.rs baseline.", vec![
-            tc("k0", "read_file", json!({"file_path": "eval/src/report.rs"})),
-        ]),
+        model_call_msg(
+            "Reading eval/src/report.rs baseline.",
+            vec![tc("k0", "read_file", json!({"file_path": "eval/src/report.rs"}))],
+        ),
         tool_res_msg(vec![tr_ok("k0", "read_file", "pub fn build_report() { /* baseline */ }")]),
         Message::user("Confirmed baseline. Now run the 10-step sweep without breaking prefix."),
     ];
     for i in 0..10 {
         cache_msgs.push(model_call_msg(
             &format!("Sweep step {i}"),
-            vec![tc(&format!("kc{i}"), "run_shell_command", json!({"command": format!("verify --step {i}")}))],
+            vec![tc(
+                &format!("kc{i}"),
+                "run_shell_command",
+                json!({"command": format!("verify --step {i}")}),
+            )],
         ));
         cache_msgs.push(tool_res_msg(vec![tr_ok(
             &format!("kc{i}"),
@@ -199,15 +214,18 @@ pub fn compaction_eval_workloads() -> Vec<CompactionBenchmarkCase> {
     });
 
     // 4. Error recovery & multi-call tool pairing integrity.
-    let mut err_msgs = vec![Message::user(
-        "Fix failing `sanitize_test` without mutating caller messages.",
-    )];
+    let mut err_msgs =
+        vec![Message::user("Fix failing `sanitize_test` without mutating caller messages.")];
     for i in 0..6 {
         err_msgs.push(model_call_msg(
             &format!("Batching parallel inspect & test {i}"),
             vec![
                 tc(&format!("ea{i}"), "read_file", json!({"file_path": format!("src/mod_{i}.rs")})),
-                tc(&format!("eb{i}"), "run_shell_command", json!({"command": format!("cargo test mod_{i}")})),
+                tc(
+                    &format!("eb{i}"),
+                    "run_shell_command",
+                    json!({"command": format!("cargo test mod_{i}")}),
+                ),
             ],
         ));
         let res_b = if i == 2 {
@@ -257,7 +275,11 @@ pub fn compaction_eval_workloads() -> Vec<CompactionBenchmarkCase> {
     for i in 0..10 {
         tight_msgs.push(model_call_msg(
             &format!("Checking build shard {i}"),
-            vec![tc(&format!("tb{i}"), "run_shell_command", json!({"command": format!("cargo test shard_{i}")}))],
+            vec![tc(
+                &format!("tb{i}"),
+                "run_shell_command",
+                json!({"command": format!("cargo test shard_{i}")}),
+            )],
         ));
         let out = if i == 4 {
             "FATAL: ERR_OOM_991 in worker_pool.rs:204".to_string()
@@ -308,10 +330,8 @@ pub fn run_compaction_eval(cfg: &CompactionEvalConfig) -> CompactionScorecard {
         })
         .collect();
     let workload_names: Vec<String> = scaled_cases.iter().map(|c| c.name.clone()).collect();
-    let thresholds: std::collections::HashMap<&str, u32> = scaled_cases
-        .iter()
-        .map(|c| (c.name.as_str(), c.threshold_tokens))
-        .collect();
+    let thresholds: std::collections::HashMap<&str, u32> =
+        scaled_cases.iter().map(|c| (c.name.as_str(), c.threshold_tokens)).collect();
 
     let raw_report = benchmark_compaction_strategies(&scaled_cases, &cfg.base_cfg);
     let mut outcomes = Vec::with_capacity(raw_report.results.len());
@@ -326,10 +346,7 @@ pub fn run_compaction_eval(cfg: &CompactionEvalConfig) -> CompactionScorecard {
             failures.push("system_or_tools_mutated".into());
         }
         if cfg.require_budget_compliance && !budget_compliant {
-            failures.push(format!(
-                "over_budget({}>{threshold_tokens})",
-                m.output_tokens
-            ));
+            failures.push(format!("over_budget({}>{threshold_tokens})", m.output_tokens));
         }
         if m.retained_signal_recall + f64::EPSILON < cfg.min_signal_recall {
             failures.push(format!(
@@ -369,10 +386,7 @@ pub fn run_compaction_eval(cfg: &CompactionEvalConfig) -> CompactionScorecard {
             passed,
             pass_rate: passed as f64 / n,
             budget_compliance_rate: budget_ok as f64 / n,
-            avg_compression_ratio: rows
-                .iter()
-                .map(|r| r.metrics.compression_ratio)
-                .sum::<f64>()
+            avg_compression_ratio: rows.iter().map(|r| r.metrics.compression_ratio).sum::<f64>()
                 / n,
             avg_prefix_cache_hit_rate: rows
                 .iter()
@@ -384,11 +398,7 @@ pub fn run_compaction_eval(cfg: &CompactionEvalConfig) -> CompactionScorecard {
                 .map(|r| r.metrics.retained_signal_recall)
                 .sum::<f64>()
                 / n,
-            avg_output_tokens: rows
-                .iter()
-                .map(|r| r.metrics.output_tokens as f64)
-                .sum::<f64>()
-                / n,
+            avg_output_tokens: rows.iter().map(|r| r.metrics.output_tokens as f64).sum::<f64>() / n,
             median_elapsed_us: percentile_u64(&lat, 0.50),
             p95_elapsed_us: percentile_u64(&lat, 0.95),
             all_tool_pairings_valid: rows.iter().all(|r| r.metrics.tool_pairing_valid),
@@ -398,12 +408,7 @@ pub fn run_compaction_eval(cfg: &CompactionEvalConfig) -> CompactionScorecard {
         });
     }
 
-    CompactionScorecard {
-        workload_names,
-        threshold_scale: scale,
-        outcomes,
-        strategies,
-    }
+    CompactionScorecard { workload_names, threshold_scale: scale, outcomes, strategies }
 }
 
 impl CompactionScorecard {
@@ -414,8 +419,7 @@ impl CompactionScorecard {
             .iter()
             .map(|o| {
                 let m = &o.metrics;
-                let cached_tok =
-                    ((m.input_tokens as f64) * m.prefix_cache_hit_rate).round() as u64;
+                let cached_tok = ((m.input_tokens as f64) * m.prefix_cache_hit_rate).round() as u64;
                 EvalRecord {
                     run_id: run_id.to_string(),
                     task_id: m.case_name.clone(),
@@ -444,6 +448,7 @@ impl CompactionScorecard {
                         trajectory_path: None,
                         ..Default::default()
                     },
+                    ..EvalRecord::default()
                 }
             })
             .collect()
@@ -462,7 +467,15 @@ pub fn format_compaction_scorecard(sc: &CompactionScorecard) -> String {
     let _ = writeln!(
         out,
         "{:<22} {:>6} {:>7} {:>8} {:>9} {:>8} {:>8} {:>9} {:>6}",
-        "Strategy", "Pass", "Budget", "CompRat", "CacheHit", "SigRec", "OutTok", "Med/P95us", "Valid"
+        "Strategy",
+        "Pass",
+        "Budget",
+        "CompRat",
+        "CacheHit",
+        "SigRec",
+        "OutTok",
+        "Med/P95us",
+        "Valid"
     );
     let _ = writeln!(out, "{}", "-".repeat(93));
     for s in &sc.strategies {

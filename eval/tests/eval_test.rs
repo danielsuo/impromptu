@@ -4,12 +4,16 @@
 mod common;
 
 mod suite {
+    mod ablate;
     mod analytics;
     mod compaction;
     mod grid;
+    mod harbor;
     mod loader;
+    mod protocol_spec;
     mod report;
     mod runner;
     mod skill_suite;
+    mod stats;
     mod timeout_telemetry;
 }
