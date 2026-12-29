@@ -115,6 +115,7 @@ Backlog items inside roadmap specs use the following priority markers:
 | [`agent-types.md`](agent-types.md) | Open-ended agent types, deployment bindings, and Chief of Staff RFC. | 2026-12-22 |
 | [`architecture-roadmap.md`](architecture-roadmap.md) | Approved runtime architecture queue and human-gated harness backlog. | 2026-12-22 |
 | [`brief.md`](brief.md) | Zero-token Brief projection, overlay actions, and narrative contract. | 2026-12-28 |
+| [`canonical-view-state.md`](canonical-view-state.md) | Read-only presents overlays, canonical protocol verbs, and bidirectional lifecycle-edge propagation across views. | 2026-12-29 |
 | [`computer-use.md`](computer-use.md) | Unified OOP computer-use plugin, backends, policy, and takeover UI. | 2026-12-25 |
 | [`cos.md`](cos.md) | Landed Chief of Staff bundle, policy baseline, and remaining WIP. | 2026-12-28 |
 | [`flywheel-media.md`](flywheel-media.md) | Ingest external news, podcasts, talks, and launches into grounded, manually triaged GitHub issues. | 2026-12-22 |

@@ -326,6 +326,24 @@ describe('Phase 2 M4-B — pure ranking, trigger, frecency, draft, IME & timesta
     const ts = normalizeMessageTime(Date.UTC(2026, 5, 1, 16, 24, 0));
     assert.equal(ts.iso, '2026-06-01T16:24:00.000Z');
     assert.ok(ts.label.length > 0);
+    // Deterministic calendar-day boundary checks via opts ({ now, locale, tz }).
+    const msgTodayNow = Date.UTC(2026, 11, 29, 0, 0, 1);
+    const msgSameDay = normalizeMessageTime(Date.UTC(2026, 11, 29, 23, 59, 59), { now: msgTodayNow, locale: 'en-US', tz: 'utc' });
+    assert.equal(msgSameDay.iso, '2026-12-29T23:59:59.000Z');
+    assert.match(msgSameDay.label, /^11:59:59\s*PM$/);
+    const msgPrevDay = normalizeMessageTime(Date.UTC(2026, 11, 28, 23, 59, 59), { now: msgTodayNow, locale: 'en-US', tz: 'utc' });
+    assert.equal(msgPrevDay.iso, '2026-12-28T23:59:59.000Z');
+    assert.match(msgPrevDay.label, /^Mon,\s*Dec\s+28$/);
+    assert.ok(!msgPrevDay.label.includes('2026'));
+    const msgPriorYear = normalizeMessageTime(Date.UTC(2025, 11, 31, 14, 43, 0), { now: Date.UTC(2026, 0, 1, 0, 0, 1), locale: 'en-US', tz: 'utc' });
+    assert.equal(msgPriorYear.iso, '2025-12-31T14:43:00.000Z');
+    assert.match(msgPriorYear.label, /^Wed,\s*Dec\s+31,\s*2025$/);
+    const msgFutureSkew = normalizeMessageTime(Date.UTC(2026, 11, 30, 0, 5, 0), { now: msgTodayNow, locale: 'en-US', tz: 'utc' });
+    assert.match(msgFutureSkew.label, /^12:05:00\s*AM$/);
+    // Invalid `now` falls back cleanly to Date.now() without throwing.
+    const msgBadNow = normalizeMessageTime(Date.UTC(2026, 5, 1, 16, 24, 0), { now: Number.NaN, locale: 'en-US', tz: 'utc' });
+    assert.equal(msgBadNow.iso, '2026-06-01T16:24:00.000Z');
+    assert.ok(msgBadNow.label.length > 0);
     assert.deepEqual(normalizeMessageTime(''), { iso: '', label: '' });
     assert.deepEqual(normalizeMessageTime('just now'), { iso: '', label: 'just now' });
     // Out-of-range finite numeric timestamps (|raw| > 8.64e15) never throw RangeError.

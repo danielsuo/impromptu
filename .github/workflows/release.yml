@@ -193,7 +193,8 @@ jobs:
     name: Build & Smoke-Test imp (${{ matrix.target }})
     needs: [verify]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    # Tag-push caches are scoped per tag ref, so macos-15-intel builds cold (~55-65m).
+    timeout-minutes: 90
     permissions:
       contents: read
     strategy:

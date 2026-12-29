@@ -427,6 +427,70 @@ class TestShUiAssetsRootTest(unittest.TestCase):
     self.assertEqual(audit_rows[0][1], str(self.ws))
     self.assertIn("--skip-tests", audit_rows[0][2])
 
+  def test_stage2_unifies_workspace_features_and_reuses_built_imp(self) -> None:
+    built_imp = self.tmp_root / "target/debug/imp"
+    _write(
+        built_imp,
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'printf \'imp\\t%s\\t%s\\n\' "${IMP_UI_ASSETS_ROOT-<unset>}" "$*"'
+        ' >> "${TEST_SH_LOG}"\n'
+        'case "$*" in\n'
+        '  *"--help"*)\n'
+        "    printf '  %s\\n' run emit serve repl ui pkg\n"
+        "    ;;\n"
+        '  "pkg schema")\n'
+        '    printf \'{"ok":true}\\n\'\n'
+        "    ;;\n"
+        '  "pkg compat --all --json")\n'
+        '    printf \'{"ok":true,"schema_compatible":true}\\n\'\n'
+        "    ;;\n"
+        "esac\n",
+        0o755,
+    )
+    res, rows = self._run_test_sh(
+        ["--changed-file", "README.md"], self.incompat_stale
+    )
+    self._assert_ok(res)
+    self._assert_cargo_unset(rows)
+    cargo_cmds = [r[2] for r in rows if r[0] == "cargo"]
+    features = "impromptu_store/sqlite,impromptu_swarm/store"
+    self.assertIn(f"build --workspace --bins --features {features}", cargo_cmds)
+    self.assertIn(
+        f"test --workspace --exclude impromptu_ui --features {features}",
+        cargo_cmds,
+    )
+    self.assertFalse(
+        any(
+            "-p impromptu_store" in cmd or "-p impromptu_swarm" in cmd
+            for cmd in cargo_cmds
+        ),
+        f"unexpected redundant per-crate store/swarm cargo call: {cargo_cmds}",
+    )
+    self.assertTrue(
+        any(
+            cmd.startswith("test -p impromptu_ui --features bin-assets ")
+            for cmd in cargo_cmds
+        ),
+        f"expected impromptu_ui --features bin-assets test pass: {cargo_cmds}",
+    )
+    self.assertFalse(
+        any(cmd.startswith("run ") for cmd in cargo_cmds),
+        f"expected prebuilt imp reuse instead of cargo run: {cargo_cmds}",
+    )
+    imp_rows = [r for r in rows if r[0] == "imp"]
+    self.assertEqual(
+        [r[2] for r in imp_rows],
+        [
+            "--help",
+            "-v --help",
+            "--verbose=false --help",
+            "pkg schema",
+            "pkg compat --all --json",
+        ],
+    )
+    self.assertEqual([r[1] for r in imp_rows], [_UNSET] * len(imp_rows))
+
   def test_docs_only_fast_strips_ambient_assets_root(self) -> None:
     res, rows = self._run_test_sh(
         ["--fast", "--changed-file", "README.md"], self.incompat_stale

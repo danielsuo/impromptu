@@ -1219,7 +1219,8 @@ final class BackgroundEngineController: NSObject, UNUserNotificationCenterDelega
             if allowed, !Task.isCancelled {
                 let result = await self.uiBundleManager.checkAndApply(
                     manifestURL: self.uiBundleChannelConfig.defaultManifestURL,
-                    armBootWatchdog: false
+                    armBootWatchdog: false,
+                    activateImmediately: false
                 )
                 try? self.cache.mutateScheduler { $0.recordBundleCheck(nowMs: EpochClock.nowMs()) }
                 self.delegate?.backgroundEngine(self, didUpdateUIBundle: result.status)

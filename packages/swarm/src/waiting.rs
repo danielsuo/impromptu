@@ -17,7 +17,9 @@ use crate::edges::{
     EDGE_KIND_DERIVED_FROM, EDGE_KIND_REQUESTS_CHANGES, TAG_TASK,
 };
 use crate::review_gate::{STATUS_APPROVED_NAME, STATUS_IN_REVIEW_NAME};
-use crate::store_util::{parse_after_event, read_edges, read_node, read_state_typed, statuses_of};
+use crate::store_util::{
+    parse_after_event, read_edges, read_node, read_nodes, read_state_typed, statuses_of,
+};
 use crate::tool_access_wait::{
     build_explicit_wait_claim_op, is_tool_access_request_node, tool_access_event_inbox_id,
     EVENT_TOOL_ACCESS_REQUESTED, EVENT_TOOL_ACCESS_RESOLVED,
@@ -2821,27 +2823,75 @@ fn resolve_event_reason(ev: &StoreEvent) -> &'static str {
     }
 }
 
+const TAG_WAITING_ROLE_REVIEWER: &str = "waiting:role:reviewer";
+const TAG_DECISION_V1: &str = "decision:v1";
+const MAX_THREAD_REVIEW_WAIT_NODES: usize = 200;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WaitClearScope<'a> {
     All,
     AllHumans,
     DecisionBy(&'a str),
+    Exact(&'a [&'a str]),
 }
 
-async fn build_clear_waits_commit(
-    node: Node,
+#[derive(Default)]
+struct WaitAfterPlan {
+    preconditions: Vec<Precondition>,
+    ops: Vec<CommitOp>,
+    seen_ids: BTreeSet<String>,
+}
+
+impl WaitAfterPlan {
+    fn push_node_ops(&mut self, node: &Node, ops: Vec<CommitOp>) {
+        if ops.is_empty() || !self.seen_ids.insert(node.id.clone()) {
+            return;
+        }
+        self.preconditions
+            .push(Precondition::NodeVersion { id: node.id.clone(), expected: node.version });
+        self.ops.extend(ops);
+    }
+
+    fn has_wait_resolved_event(&self) -> bool {
+        self.ops
+            .iter()
+            .any(|op| matches!(op, CommitOp::EmitEvent { kind, .. } if kind == EVENT_WAIT_RESOLVED))
+    }
+
+    fn into_event(self) -> Option<Event> {
+        if self.ops.is_empty() {
+            return None;
+        }
+        Some(
+            StoreAfterCommit {
+                preconditions: self.preconditions,
+                ops: self.ops,
+                on_ok_emit: Vec::new(),
+            }
+            .into_event(),
+        )
+    }
+}
+
+async fn plan_clear_waits_ops(
+    node: &Node,
     sf: &StateFn,
     resolved_by: &str,
     reason: &str,
     scope: WaitClearScope<'_>,
     wake_via_lifecycle: bool,
-) -> Result<Option<Event>, String> {
+) -> Result<Vec<CommitOp>, String> {
     let cur = collect_waiting_tags(&node.tags);
     let desired: BTreeSet<String> = match scope {
         WaitClearScope::All => BTreeSet::new(),
         WaitClearScope::AllHumans => cur
             .iter()
             .filter(|t| !is_human_wait_tag(t))
+            .cloned()
+            .collect(),
+        WaitClearScope::Exact(targets) => cur
+            .iter()
+            .filter(|t| !targets.contains(&t.as_str()))
             .cloned()
             .collect(),
         WaitClearScope::DecisionBy(actor) => {
@@ -2880,7 +2930,7 @@ async fn build_clear_waits_commit(
     let delta = WaitTagDelta::from_sets(&cur, &desired)?;
     let remaining_has_human = delta.remaining.iter().any(|t| is_human_wait_tag(t));
     let attn_ops = plan_attention_tag_ops(
-        &node,
+        node,
         STORE_PRINCIPAL,
         None,
         remaining_has_human,
@@ -2909,7 +2959,7 @@ async fn build_clear_waits_commit(
         }
     }
     if delta.is_empty() && attn_ops.is_empty() && stray_edge_deletes.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let mut tag_sources = BTreeMap::new();
     if !delta.is_empty() {
@@ -2923,7 +2973,7 @@ async fn build_clear_waits_commit(
             }
         }
     }
-    let fallback_requester = node_wait_requester(&node);
+    let fallback_requester = node_wait_requester(node);
     let mut ops = delta.tag_ops(&node.id, STORE_PRINCIPAL);
     ops.extend(attn_ops);
     ops.extend(stray_edge_deletes);
@@ -2937,14 +2987,149 @@ async fn build_clear_waits_commit(
         fallback_requester: fallback_requester.as_deref(),
         wake_via_lifecycle,
     }));
-    Ok(Some(
-        StoreAfterCommit {
-            preconditions: vec![Precondition::NodeVersion { id: node.id, expected: node.version }],
-            ops,
-            on_ok_emit: Vec::new(),
+    Ok(ops)
+}
+
+fn task_activity_thread_id(task: &Node) -> Option<String> {
+    let tid = non_empty_str(&task.body, "activity_thread_id")
+        .or_else(|| non_empty_str(&task.body, "thread_id"))
+        .and_then(strip_node_handle)?;
+    // Skip shared origin threads (e.g. a human chat thread spawning sibling tasks) so we only
+    // clear reviewer waits belonging to this task's own dedicated activity/task thread.
+    let origin = non_empty_str(&task.body, "origin_thread_id").and_then(strip_node_handle);
+    if origin.as_deref() == Some(tid.as_str()) {
+        return None;
+    }
+    Some(tid)
+}
+
+async fn append_task_thread_review_wait_clears(
+    task: &Node,
+    sf: &StateFn,
+    tags_to_clear: &[&str],
+    resolved_by: &str,
+    reason: &str,
+    plan: &mut WaitAfterPlan,
+) -> Result<(), String> {
+    if tags_to_clear.is_empty() {
+        return Ok(());
+    }
+    let Some(thread_id) = task_activity_thread_id(task) else {
+        return Ok(());
+    };
+    let mut candidates: BTreeMap<String, Node> = BTreeMap::new();
+    for tag in tags_to_clear {
+        let query = format!("nodes?tags={MESSAGE_TAG},{tag}&limit={MAX_THREAD_REVIEW_WAIT_NODES}");
+        for msg in read_nodes(sf, &query).await? {
+            if msg.deleted || msg.id == task.id || plan.seen_ids.contains(&msg.id) {
+                continue;
+            }
+            if !msg.has_tag(MESSAGE_TAG) {
+                continue;
+            }
+            let in_thread = msg.id == thread_id
+                || non_empty_str(&msg.body, "thread_id")
+                    .and_then(strip_node_handle)
+                    .as_deref()
+                    == Some(thread_id.as_str())
+                || parent_thread_ref(&msg).as_deref() == Some(thread_id.as_str());
+            if !in_thread {
+                continue;
+            }
+            if let Some(msg_task) =
+                non_empty_str(&msg.body, "task_id").and_then(strip_node_handle)
+            {
+                if msg_task != task.id {
+                    continue;
+                }
+            }
+            candidates.entry(msg.id.clone()).or_insert(msg);
         }
-        .into_event(),
-    ))
+    }
+    for msg in candidates.values() {
+        let ops = plan_clear_waits_ops(
+            msg,
+            sf,
+            resolved_by,
+            reason,
+            WaitClearScope::Exact(tags_to_clear),
+            true,
+        )
+        .await?;
+        plan.push_node_ops(msg, ops);
+    }
+    Ok(())
+}
+
+async fn append_linked_decision_message_clear(
+    decision: &Node,
+    sf: &StateFn,
+    resolved_by: &str,
+    reason: &str,
+    scope: WaitClearScope<'_>,
+    plan: &mut WaitAfterPlan,
+) -> Result<(), String> {
+    let Some(msg_id) = decision
+        .body
+        .pointer("/metadata/message_id")
+        .and_then(Value::as_str)
+        .and_then(strip_node_handle)
+    else {
+        return Ok(());
+    };
+    if msg_id == decision.id || plan.seen_ids.contains(&msg_id) {
+        return Ok(());
+    }
+    let Some(msg) = read_node(sf, &msg_id).await?.filter(|m| !m.deleted && m.has_tag(MESSAGE_TAG))
+    else {
+        return Ok(());
+    };
+    // Require a bidirectional link so an unrelated inbox node cannot clear waits on another post.
+    let linked_dec = non_empty_str(&msg.body, "decision_id").and_then(strip_node_handle);
+    if linked_dec.as_deref() != Some(decision.id.as_str()) {
+        return Ok(());
+    }
+    let suppress_dup_wake = plan.has_wait_resolved_event();
+    let ops =
+        plan_clear_waits_ops(&msg, sf, resolved_by, reason, scope, suppress_dup_wake).await?;
+    plan.push_node_ops(&msg, ops);
+    Ok(())
+}
+
+async fn build_clear_waits_commit(
+    node: Node,
+    sf: &StateFn,
+    resolved_by: &str,
+    reason: &str,
+    scope: WaitClearScope<'_>,
+    wake_via_lifecycle: bool,
+) -> Result<Option<Event>, String> {
+    let mut plan = WaitAfterPlan::default();
+    let primary_ops =
+        plan_clear_waits_ops(&node, sf, resolved_by, reason, scope, wake_via_lifecycle).await?;
+    plan.push_node_ops(&node, primary_ops);
+    if node.has_tag(TAG_TASK) && matches!(scope, WaitClearScope::All) {
+        append_task_thread_review_wait_clears(
+            &node,
+            sf,
+            &[TAG_WAITING_ROLE_REVIEWER],
+            resolved_by,
+            reason,
+            &mut plan,
+        )
+        .await?;
+    } else if is_inbox_or_digest(&node.tags) && node.has_tag(TAG_DECISION_V1) {
+        let msg_scope = match scope {
+            WaitClearScope::All | WaitClearScope::AllHumans => Some(WaitClearScope::AllHumans),
+            WaitClearScope::DecisionBy(actor) => Some(WaitClearScope::DecisionBy(actor)),
+            WaitClearScope::Exact(_) => None,
+        };
+        if let Some(ms) = msg_scope {
+            append_linked_decision_message_clear(&node, sf, resolved_by, reason, ms, &mut plan)
+                .await?;
+        }
+    }
+    Ok(plan.into_event())
 }
 
 async fn resolve_fallback_human_target_async(
@@ -3491,7 +3676,7 @@ async fn reconcile_task_reviewed_after_commit(
     let quorum_met = statuses.contains(STATUS_APPROVED_NAME)
         || (payload_quorum && (is_privileged || !statuses.contains(STATUS_IN_REVIEW_NAME)));
     if is_changes || quorum_met {
-        desired.remove("waiting:role:reviewer");
+        desired.remove(TAG_WAITING_ROLE_REVIEWER);
         if is_human_principal(reviewer) {
             desired.remove("waiting:role:human");
         }
@@ -3511,103 +3696,114 @@ async fn reconcile_task_reviewed_after_commit(
         }
     }
 
+    let mut plan = WaitAfterPlan::default();
     let delta = WaitTagDelta::from_sets(&cur, &desired)?;
-    if delta.is_empty() {
-        return Ok(None);
-    }
-
-    let mut tag_sources = BTreeMap::new();
-    if !delta.removed.is_empty() {
-        if let Ok(Some(entries)) =
-            read_state_typed::<Vec<NodeTagEntry>>(sf, &format!("tag_entries:{}", node.id)).await
-        {
-            for entry in entries {
-                if is_waiting_tag(&entry.tag) && !entry.source.trim().is_empty() {
-                    tag_sources.insert(entry.tag, entry.source);
+    if !delta.is_empty() {
+        let mut tag_sources = BTreeMap::new();
+        if !delta.removed.is_empty() {
+            if let Ok(Some(entries)) =
+                read_state_typed::<Vec<NodeTagEntry>>(sf, &format!("tag_entries:{}", node.id)).await
+            {
+                for entry in entries {
+                    if is_waiting_tag(&entry.tag) && !entry.source.trim().is_empty() {
+                        tag_sources.insert(entry.tag, entry.source);
+                    }
                 }
             }
         }
-    }
-    let resolve_fallback = cur_owner
-        .filter(|s| !is_store_principal(s))
-        .or_else(|| node_wait_requester(&node));
-    let open_requester = (!reviewer.is_empty() && !is_store_principal(reviewer))
-        .then_some(reviewer)
-        .or(resolve_fallback.as_deref());
-    let mut ops = Vec::new();
-    if !delta.removed.is_empty() {
-        let removed_only = WaitTagDelta {
-            added: Vec::new(),
-            removed: delta.removed.clone(),
-            remaining: delta.remaining.clone(),
-        };
-        ops.extend(removed_only.tag_ops(&node.id, STORE_PRINCIPAL));
-    }
-    if !delta.added.is_empty() {
-        let add_actor = if !reviewer.is_empty() && !is_store_principal(reviewer) {
-            reviewer
-        } else {
-            STORE_PRINCIPAL
-        };
-        ops.push(CommitOp::AddTags {
-            id: node.id.clone(),
-            tags: delta.added.clone(),
-            actor: add_actor.to_string(),
-        });
-        if delta.added.iter().any(|t| is_human_wait_tag(t)) {
-            ops.extend(plan_attention_tag_ops(&node, add_actor, None, true, false));
+        let resolve_fallback = cur_owner
+            .filter(|s| !is_store_principal(s))
+            .or_else(|| node_wait_requester(&node));
+        let open_requester = (!reviewer.is_empty() && !is_store_principal(reviewer))
+            .then_some(reviewer)
+            .or(resolve_fallback.as_deref());
+        let mut ops = Vec::new();
+        if !delta.removed.is_empty() {
+            let removed_only = WaitTagDelta {
+                added: Vec::new(),
+                removed: delta.removed.clone(),
+                remaining: delta.remaining.clone(),
+            };
+            ops.extend(removed_only.tag_ops(&node.id, STORE_PRINCIPAL));
         }
-    }
-    if !delta.removed.is_empty() {
-        let removed_only = WaitTagDelta {
-            added: Vec::new(),
-            removed: delta.removed,
-            remaining: delta.remaining.clone(),
-        };
-        ops.extend(removed_only.event_ops(&WaitEventCtx {
-            node_id: &node.id,
-            actor: STORE_PRINCIPAL,
-            resolved_by: (!reviewer.is_empty()).then_some(reviewer),
-            open_reason: None,
-            resolve_reason: Some(WAIT_REASON_REVIEWED),
-            tag_sources: Some(&tag_sources),
-            fallback_requester: resolve_fallback.as_deref(),
-            wake_via_lifecycle: true,
-        }));
-    }
-    if !delta.added.is_empty() {
-        let event_attention = delta
-            .added
-            .iter()
-            .any(|t| is_human_wait_tag(t))
-            .then(|| infer_default_human_attention(&node));
-        let added_only = WaitTagDelta {
-            added: delta.added,
-            removed: Vec::new(),
-            remaining: delta.remaining,
-        };
-        ops.extend(added_only.event_ops_with_attention(
-            &WaitEventCtx {
+        if !delta.added.is_empty() {
+            let add_actor = if !reviewer.is_empty() && !is_store_principal(reviewer) {
+                reviewer
+            } else {
+                STORE_PRINCIPAL
+            };
+            ops.push(CommitOp::AddTags {
+                id: node.id.clone(),
+                tags: delta.added.clone(),
+                actor: add_actor.to_string(),
+            });
+            if delta.added.iter().any(|t| is_human_wait_tag(t)) {
+                ops.extend(plan_attention_tag_ops(&node, add_actor, None, true, false));
+            }
+        }
+        if !delta.removed.is_empty() {
+            let removed_only = WaitTagDelta {
+                added: Vec::new(),
+                removed: delta.removed,
+                remaining: delta.remaining.clone(),
+            };
+            ops.extend(removed_only.event_ops(&WaitEventCtx {
                 node_id: &node.id,
                 actor: STORE_PRINCIPAL,
-                resolved_by: None,
-                open_reason: Some(WAIT_REASON_CHANGES_REQUESTED),
-                resolve_reason: None,
-                tag_sources: None,
-                fallback_requester: open_requester,
+                resolved_by: (!reviewer.is_empty()).then_some(reviewer),
+                open_reason: None,
+                resolve_reason: Some(WAIT_REASON_REVIEWED),
+                tag_sources: Some(&tag_sources),
+                fallback_requester: resolve_fallback.as_deref(),
                 wake_via_lifecycle: true,
-            },
-            event_attention,
-        ));
-    }
-    Ok(Some(
-        StoreAfterCommit {
-            preconditions: vec![Precondition::NodeVersion { id: node.id, expected: node.version }],
-            ops,
-            on_ok_emit: Vec::new(),
+            }));
         }
-        .into_event(),
-    ))
+        if !delta.added.is_empty() {
+            let event_attention = delta
+                .added
+                .iter()
+                .any(|t| is_human_wait_tag(t))
+                .then(|| infer_default_human_attention(&node));
+            let added_only = WaitTagDelta {
+                added: delta.added,
+                removed: Vec::new(),
+                remaining: delta.remaining,
+            };
+            ops.extend(added_only.event_ops_with_attention(
+                &WaitEventCtx {
+                    node_id: &node.id,
+                    actor: STORE_PRINCIPAL,
+                    resolved_by: None,
+                    open_reason: Some(WAIT_REASON_CHANGES_REQUESTED),
+                    resolve_reason: None,
+                    tag_sources: None,
+                    fallback_requester: open_requester,
+                    wake_via_lifecycle: true,
+                },
+                event_attention,
+            ));
+        }
+        plan.push_node_ops(&node, ops);
+    }
+    let mut thread_tags = Vec::new();
+    if is_changes || quorum_met {
+        thread_tags.push(TAG_WAITING_ROLE_REVIEWER);
+    }
+    if let Some(ref tag) = rev_tag {
+        if !is_human_wait_tag(tag) && !thread_tags.contains(&tag.as_str()) {
+            thread_tags.push(tag.as_str());
+        }
+    }
+    append_task_thread_review_wait_clears(
+        &node,
+        sf,
+        &thread_tags,
+        reviewer,
+        WAIT_REASON_REVIEWED,
+        &mut plan,
+    )
+    .await?;
+    Ok(plan.into_event())
 }
 
 async fn reconcile_diff_wait_after_commit(

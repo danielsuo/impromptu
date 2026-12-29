@@ -387,8 +387,10 @@ fi
 
 # Shared App Store Connect API helper (ES256 JWT signed via openssl, zero pip deps).
 # Used to pre-register embedded extension child Bundle IDs and, on ephemeral GitHub
-# Actions runners (GITHUB_ACTIONS=true), to snapshot and revoke strictly the
-# newly-minted local 'Apple Development: Created via API' certificate(s) on EXIT.
+# Actions runners (GITHUB_ACTIONS=true), to snapshot existing Development certificates,
+# sweep stale 'Created via API' DEVELOPMENT/IOS_DEVELOPMENT certificates before
+# archiving, and revoke strictly the newly-minted local 'Apple Development: Created
+# via API' certificate(s) on EXIT.
 # Zero secrets or tokens touch argv or logs.
 asc_api_ready() {
   [[ -n "${KEY_ID:-}" && -n "${ISSUER_ID:-}" && -s "${KEY_FILE:-}" ]] || return 1
@@ -412,7 +414,7 @@ mode, key_file, key_id, issuer_id = sys.argv[1:5]
 mode_args = sys.argv[5:]
 API_HOST = "api.appstoreconnect.apple.com"
 API_BASE = f"https://{API_HOST}/v1"
-DEV_CERTS_PATH = "/certificates?filter%5BcertificateType%5D=DEVELOPMENT&limit=200"
+DEV_CERTS_PATH = "/certificates?filter%5BcertificateType%5D=DEVELOPMENT,IOS_DEVELOPMENT&limit=200"
 ALLOWED_DEV_CERT_TYPES = frozenset({"DEVELOPMENT", "IOS_DEVELOPMENT"})
 MAX_CERT_PAGES = 20
 CERT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
@@ -420,6 +422,10 @@ HEX_RE = re.compile(r"^[0-9a-f]+$")
 PEM_CERT_RE = re.compile(r"-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----")
 SUBJECT_CN_SLASH_RE = re.compile(r"/CN\s*=\s*([^/]+)")
 SUBJECT_CN_COMMA_RE = re.compile(r"(?:^|,\s*)CN\s*=\s*([^,]+)")
+API_DEV_CERT_NAME_RE = re.compile(
+    r"^(?:(?:Apple Development|iOS Development|iPhone Developer)(?::\s*|\s+))?"
+    r"Created via API(?:\s+\([A-Za-z0-9]{1,20}\))?$"
+)
 
 
 class AscCertError(RuntimeError):
@@ -729,6 +735,125 @@ def select_ephemeral_certs_to_revoke(pre_ids, local_serials, certs, pre_local_se
     return selected
 
 
+def sanitize_log_field(raw, default="unknown"):
+    if not isinstance(raw, str):
+        return default
+    cleaned = "".join(ch if ch.isprintable() else " " for ch in raw).strip()
+    return cleaned[:128] if cleaned else default
+
+
+def is_api_created_dev_cert_attrs(attrs):
+    if not isinstance(attrs, dict):
+        return False
+    cert_type = attrs.get("certificateType")
+    if not isinstance(cert_type, str) or cert_type not in ALLOWED_DEV_CERT_TYPES:
+        return False
+    labels = []
+    for field in ("name", "displayName"):
+        val = attrs.get(field)
+        if val is None:
+            continue
+        if not isinstance(val, str):
+            return False
+        stripped = val.strip()
+        if stripped:
+            labels.append(stripped)
+    # Require at least one populated label and every populated label to match so a
+    # certificate carrying a human name or Distribution prefix in either field is kept.
+    return bool(labels) and all(API_DEV_CERT_NAME_RE.fullmatch(label) for label in labels)
+
+
+def select_stale_api_dev_certs(certs, pre_local_serials=()):
+    pre_serial_set = {s for s in (normalize_serial(x) for x in pre_local_serials) if s}
+    selected = []
+    seen_ids = set()
+    for item in certs:
+        if not isinstance(item, dict):
+            continue
+        item_type = item.get("type")
+        if item_type is not None and item_type != "certificates":
+            continue
+        cert_id = item.get("id")
+        if not isinstance(cert_id, str) or not CERT_ID_RE.fullmatch(cert_id):
+            continue
+        if cert_id in seen_ids:
+            continue
+        attrs = item.get("attributes")
+        if not is_api_created_dev_cert_attrs(attrs):
+            continue
+        serial = normalize_serial(attrs.get("serialNumber"))
+        if serial and serial in pre_serial_set:
+            continue
+        seen_ids.add(cert_id)
+        raw_display = attrs.get("displayName")
+        if not isinstance(raw_display, str) or not raw_display.strip():
+            raw_display = attrs.get("name")
+        selected.append(
+            (
+                cert_id,
+                attrs["certificateType"],
+                sanitize_log_field(raw_display),
+                sanitize_log_field(attrs.get("expirationDate")),
+            )
+        )
+    return selected
+
+
+def sweep_stale_api_dev_certs(jwt_token, certs, pre_local_serials=()):
+    targets = select_stale_api_dev_certs(certs, pre_local_serials)
+    if not targets:
+        print(
+            "[testflight] No stale Created via API Development certificates to sweep "
+            f"(inspected={len(certs)})."
+        )
+        return
+    revoked = 0
+    already_absent = 0
+    failed = 0
+    skipped = 0
+    for idx, (cert_id, cert_type, display_name, expiration_date) in enumerate(targets):
+        meta = f"id={cert_id}, displayName={display_name}, expirationDate={expiration_date}"
+        quoted_id = urllib.parse.quote(cert_id, safe="")
+        try:
+            del_status, del_doc = asc_call(jwt_token, "DELETE", f"/certificates/{quoted_id}")
+        except Exception as exc:
+            failed += 1
+            print(
+                f"[testflight] warning: could not revoke stale {cert_type} certificate "
+                f"({meta}, {exc.__class__.__name__}).",
+                file=sys.stderr,
+            )
+            continue
+        if del_status in (200, 204):
+            revoked += 1
+            print(f"[testflight] Revoked stale {cert_type} certificate ({meta}).")
+        elif del_status == 404:
+            already_absent += 1
+            print(f"[testflight] Stale {cert_type} certificate already absent ({meta}).")
+        elif del_status == 429:
+            failed += 1
+            skipped = len(targets) - idx - 1
+            print(
+                f"[testflight] warning: rate-limited revoking stale {cert_type} certificate "
+                f"({meta}, HTTP 429: {err_summary(del_doc)}); "
+                f"stopping sweep with {skipped} remaining.",
+                file=sys.stderr,
+            )
+            break
+        else:
+            failed += 1
+            print(
+                f"[testflight] warning: could not revoke stale {cert_type} certificate "
+                f"({meta}, HTTP {del_status}: {err_summary(del_doc)}).",
+                file=sys.stderr,
+            )
+    print(
+        "[testflight] Stale Development certificate sweep complete "
+        f"(inspected={len(certs)}, eligible={len(targets)}, revoked={revoked}, "
+        f"already_absent={already_absent}, failed={failed}, skipped={skipped})."
+    )
+
+
 def cmd_snapshot_dev_certs(snapshot_file):
     try:
         pre_local_serials = read_local_api_dev_serials()
@@ -756,13 +881,25 @@ def cmd_snapshot_dev_certs(snapshot_file):
     except AscCertError as exc:
         print(
             f"[testflight] warning: could not snapshot DEVELOPMENT certificates ({exc}); "
-            "skipping ephemeral certificate cleanup.",
+            "skipping ephemeral certificate sweep and cleanup.",
             file=sys.stderr,
         )
+        return
     except Exception as exc:
         print(
             f"[testflight] warning: could not snapshot DEVELOPMENT certificates "
-            f"({exc.__class__.__name__}); skipping ephemeral certificate cleanup.",
+            f"({exc.__class__.__name__}); skipping ephemeral certificate sweep and cleanup.",
+            file=sys.stderr,
+        )
+        return
+    # Persist the snapshot before sweeping so any transient sweep failure still leaves
+    # the EXIT trap armed to revoke certificates minted during this archive run.
+    try:
+        sweep_stale_api_dev_certs(jwt_token, certs, pre_local_serials)
+    except Exception as exc:
+        print(
+            "[testflight] warning: stale Development certificate sweep failed "
+            f"({exc.__class__.__name__}); proceeding with archive.",
             file=sys.stderr,
         )
 
@@ -863,8 +1000,9 @@ snapshot_ephemeral_dev_certs() {
   should_manage_ephemeral_dev_certs || return 0
   local snap_path="${WORK_DIR}/pre_dev_certs.json"
   if ! run_asc_helper snapshot-dev-certs "${snap_path}"; then
-    echo "[testflight] warning: DEVELOPMENT certificate snapshot failed; skipping ephemeral certificate cleanup." >&2
-  elif [[ -s "${snap_path}" ]]; then
+    echo "[testflight] warning: DEVELOPMENT certificate snapshot/sweep failed; proceeding with archive." >&2
+  fi
+  if [[ -s "${snap_path}" ]]; then
     DEV_CERT_SNAPSHOT_FILE="${snap_path}"
   fi
 }

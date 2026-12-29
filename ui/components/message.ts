@@ -13,7 +13,16 @@ export type MessageStatus = 'sending' | 'sent' | 'streaming' | 'failed' | 'edite
 export type MessageTimestamp = string | number | Date;
 const STATUSES = new Set<string>(['sending', 'sent', 'streaming', 'failed', 'edited']);
 
-export function normalizeMessageTime(raw: MessageTimestamp | null | undefined): { readonly iso: string; readonly label: string } {
+export interface MessageTimeOptions {
+  readonly now?: number;
+  readonly locale?: string;
+  readonly tz?: 'local' | 'utc' | string;
+}
+
+export function normalizeMessageTime(
+  raw: MessageTimestamp | null | undefined,
+  opts?: MessageTimeOptions,
+): { readonly iso: string; readonly label: string } {
   if (raw === null || raw === undefined || raw === '') return { iso: '', label: '' };
   let d: Date | null = null;
   if (raw instanceof Date) d = Number.isFinite(raw.getTime()) ? raw : null;
@@ -25,7 +34,9 @@ export function normalizeMessageTime(raw: MessageTimestamp | null | undefined): 
     if (!Number.isFinite(p.getTime())) return { iso: '', label: t };
     d = p;
   }
-  return d && Number.isFinite(d.getTime()) ? { iso: d.toISOString(), label: formatDate(d, { style: 'time' }) } : { iso: '', label: '' };
+  return d && Number.isFinite(d.getTime())
+    ? { iso: d.toISOString(), label: formatDate(d, { ...opts, style: 'message' }) }
+    : { iso: '', label: '' };
 }
 
 function makeBadge(doc: Document, part: string, tone: 'neutral' | 'warn' | 'danger', text: string, icon?: IconName): ImpBadge {

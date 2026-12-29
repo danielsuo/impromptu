@@ -21,6 +21,14 @@ Impromptu's top-level model is strictly three concepts (**Actors · Scoped State
     `policy:scope:<scope_id>:<pkg>` and enforces it fail-closed at its own
     actuator boundary, intersected with the host ceiling.
 
+Arbitrary built-in, user-created, and LLM-created views share one canonical
+underlying state per piece of work and decision (see
+`specs/canonical-view-state.md`, zero `core/` LOC): views attach read-only
+`presents` overlays (`ref` + `source_rev`, zero competing lifecycle fields) and
+bind controls to canonical protocol verbs, while protocols link distinct facet
+nodes with typed lifecycle edges (`inbox_for`, `awaits`, `resolves`,
+`superseded_by`) and propagate transitions across them.
+
 ## 1. Acyclic Crate DAG & Kernel Boundaries (`imp = core + plugins`)
 
 Impromptu is organized as a Kahn-verified acyclic bottom-up DAG from pure

@@ -1397,6 +1397,11 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
       assert.equal(taskQ.body['max_body_bytes'], 1_048_576);
       assert.equal('max_body_bytes' in (taskQ.body['query'] as Record<string, unknown>), false);
 
+      const triageQ = calls.find((c) => (c.body['query'] as Record<string, unknown> | undefined)?.['tag'] === 'triage:pending')!;
+      assert.deepEqual((triageQ.body['query'] as Record<string, unknown>)['exclusion'], {
+        exclude_tags: ['phase:landed', 'phase:cancelled'],
+      });
+
       const inboxQ = calls.find((c) => (c.body['query'] as Record<string, unknown> | undefined)?.['tag'] === 'inbox');
       assert.ok(inboxQ, '/api/brief must query pending inbox nodes');
       assert.deepEqual((inboxQ.body['query'] as Record<string, unknown>)['require_tags'], ['status:pending']);
@@ -2155,5 +2160,187 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
     assert.equal(liveSnap.decide.length, 4);
     assert.equal(liveSnap.snoozed_count, 11);
     assert.equal(liveSnap.next_expiry_ms, NOW + 60_000);
+  });
+
+  it('excludes terminal triage bindings, dedupes inbox_for/binding decisions (even when snoozed), and emits canonical RemoveTags/DeleteEdge/wait.resolved on POST /api/nodes/{id}/waiting', async () => {
+    const auxMod = await import('../swarm_aux.ts');
+    const NOW = 1_700_000_000_000;
+    const extractWaits = (n: import('../swarm_aux.ts').StoreRawNode): Record<string, unknown>[] =>
+      n.tags.filter((t) => t.startsWith('waiting:')).map((t) => {
+        const raw = t.slice('waiting:'.length);
+        const c = raw.indexOf(':');
+        return { kind: c > 0 ? raw.slice(0, c) : 'human', id: c > 0 ? raw.slice(c + 1) : raw, wait_target: raw };
+      });
+    const ctx = { storeId: 's1', principal: 'human:alice', headSeq: 200 };
+
+    const inbox: import('../swarm_aux.ts').StoreRawNode[] = [
+      {
+        id: 'inb-edge-task',
+        owner: 'agent:lead',
+        tags: ['inbox', 'status:pending', 'decision:v1', 'waiting:human:alice'],
+        body: { inbox_kind: 'decision_request', status: 'pending', decision_status: 'open', title: 'Cut over?', thread_id: 'th-1', target_ref: 'th-1' },
+        version: 2,
+        updated_at: NOW - 5_000,
+        outEdges: [
+          { src: 'inb-edge-task', dst: 'node:th-1', kind: 'inbox_for' },
+          { src: 'inb-edge-task', dst: 'node:task-979', kind: 'inbox_for' },
+        ],
+        inEdges: [],
+      },
+      {
+        id: 'inb-health-open',
+        owner: 'agent:lead',
+        tags: ['inbox', 'status:pending', 'decision:v1', 'waiting:role:owner'],
+        body: {
+          inbox_kind: 'decision_request', status: 'pending', decision_status: 'open',
+          title: 'Health finding 1', target_ref: 'flywheel_binding:b-cov-1',
+          metadata: { source: 'flywheel', binding_id: 'flywheel_binding:b-cov-1' },
+        },
+        version: 1,
+        updated_at: NOW - 4_000,
+        outEdges: [],
+        inEdges: [],
+      },
+      {
+        id: 'inb-health-snoozed',
+        owner: 'agent:lead',
+        tags: ['inbox', 'status:pending', 'decision:v1', 'waiting:role:owner'],
+        body: {
+          inbox_kind: 'decision_request', status: 'pending', decision_status: 'open',
+          title: 'Health finding 2', target_ref: 'flywheel_binding:b-cov-snz',
+          snoozed_until_ms: NOW + 120_000,
+        },
+        version: 1,
+        updated_at: NOW - 3_000,
+        outEdges: [{ src: 'inb-health-snoozed', dst: 'node:task-snz-cov', kind: 'inbox_for' }],
+        inEdges: [],
+      },
+      {
+        id: 'inb-responded',
+        owner: 'agent:lead',
+        tags: ['inbox', 'status:responded', 'decision:v1'],
+        body: { inbox_kind: 'decision_request', status: 'pending', decision_status: 'open', title: 'Stale tag', target_ref: 'flywheel_binding:b-real' },
+        version: 4,
+        updated_at: NOW - 2_000,
+        outEdges: [],
+        inEdges: [],
+      },
+    ];
+    const tasks: import('../swarm_aux.ts').StoreRawNode[] = [
+      { id: 'task-979', owner: 'agent:lead', tags: ['task', 'status:blocked'], body: { title: 'Bootstrap', status: 'blocked', blocked_kind: 'owner' }, version: 1, updated_at: NOW - 1_000, outEdges: [], inEdges: [] },
+      { id: 'task-snz-cov', owner: 'agent:lead', tags: ['task', 'status:blocked'], body: { title: 'Covered by snoozed', status: 'blocked', blocked_kind: 'owner' }, version: 1, updated_at: NOW - 1_000, outEdges: [], inEdges: [] },
+    ];
+    const mkBind = (id: string, tags: readonly string[], body: Record<string, unknown>): import('../swarm_aux.ts').StoreRawNode => ({
+      id, owner: 'agent:fw', tags: ['flywheel_binding', 'triage:pending', ...tags], body: { title: id, ...body }, version: 1, updated_at: NOW - 1_000, outEdges: [], inEdges: [],
+    });
+    const bindings: import('../swarm_aux.ts').StoreRawNode[] = [
+      mkBind('flywheel_binding:b-landed-tag', ['phase:landed'], { triage_state: { state: 'pending' } }),
+      mkBind('flywheel_binding:b-cancelled-tag', ['phase:cancelled'], {}),
+      mkBind('flywheel_binding:b-landed-body', [], { execution_phase: 'landed', triage_state: { state: 'pending' } }),
+      mkBind('flywheel_binding:b-rejected-state', ['phase:awaiting_triage'], { triage_state: { state: 'rejected' } }),
+      mkBind('flywheel_binding:b-resolved-tag', ['triage:resolved'], {}),
+      mkBind('flywheel_binding:b-cov-1', ['phase:awaiting_triage'], { triage_state: { state: 'pending' } }),
+      mkBind('flywheel_binding:b-cov-snz', ['phase:awaiting_triage'], { triage_state: { state: 'pending' } }),
+      mkBind('flywheel_binding:b-real', ['phase:awaiting_triage'], { triage_state: { state: 'pending' } }),
+    ];
+    const snz = auxMod.collectActiveSnoozes(null, NOW, inbox);
+    const snap = auxMod.buildBriefPayload(tasks, bindings, inbox, null, NOW, snz.ids, snz.nextExpiryMs, extractWaits, ctx);
+    assert.deepEqual(snap.decide.map((d) => d.id).sort(), [
+      'decision:inbox:inb-edge-task',
+      'decision:inbox:inb-health-open',
+      'triage:binding:flywheel_binding:b-real',
+    ]);
+    assert.equal(snap.decide.find((d) => d.id === 'decision:inbox:inb-edge-task')?.links.task_id, 'task-979');
+    assert.equal(snap.decide.find((d) => d.id === 'decision:inbox:inb-health-open')?.links.binding_id, 'flywheel_binding:b-cov-1');
+
+    // Direct-store POST /api/nodes/{id}/waiting parity.
+    const nodes = new Map<string, { id: string; owner: string; tags: string[]; body: Record<string, unknown>; version: number; updated_at: number }>([
+      ['m-ask', { id: 'm-ask', owner: 'agent:lead', tags: ['message', 'waiting:human:alice', 'attention:decision'], body: { body: 'Confirm?' }, version: 1, updated_at: 100 }],
+      ['t-stalled', { id: 't-stalled', owner: 'agent:lead', tags: ['task', 'waiting:human:alice', 'waiting:agent:w1', 'attention:stalled'], body: { title: 'T' }, version: 2, updated_at: 100 }],
+      ['t-two-h', { id: 't-two-h', owner: 'agent:lead', tags: ['task', 'waiting:human:alice', 'waiting:human:bob', 'attention:decision'], body: { title: 'T2' }, version: 4, updated_at: 100 }],
+      ['t-ext', { id: 't-ext', owner: 'store', tags: ['task', 'waiting:external:dep-1'], body: { title: 'Ext', waiting_on: [{ kind: 'external', id: 'dep-1', wait_target: 'external:dep-1' }] }, version: 5, updated_at: 100 }],
+    ]);
+    const commits: Array<Record<string, unknown>> = [];
+    const dsClient = {
+      baseUrl: '',
+      instanceId: 'test',
+      directStore: { mode: 'direct' as const, storeId: 's1', storeBaseUrl: '/stores/s1', principal: 'human:alice' },
+      resolveUrl: (p: string) => p,
+      isPluginAssetUrl: () => false,
+      openSse: () => ({ close: () => {}, addEventListener: () => {} }) as unknown as import('@imp/core/host/client').EventSourceLike,
+      fetchBlobObjectUrl: async () => '',
+      async json<T>(p: string, init?: RequestInit): Promise<T> {
+        const r = await this.fetch(p, init);
+        return r.json() as Promise<T>;
+      },
+      async fetch(p: string, init?: RequestInit): Promise<Response> {
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+        if (p === '/stores/s1/api/v1/read') {
+          const id = ((body['read'] as Record<string, unknown>)['Node'] as { id: string }).id;
+          return new Response(JSON.stringify({ result: { Node: nodes.get(id) ?? null } }), { status: 200 });
+        }
+        if (p === '/stores/s1/api/v1/commit') {
+          commits.push(body);
+          return new Response(JSON.stringify({ ok: true, head_seq: 90 + commits.length }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ error: 'unexpected' }), { status: 404 });
+      },
+    };
+    const postWait = async (id: string, payload: Record<string, unknown>) => {
+      const res = await directMod.swarmDirectFetch(dsClient, `/api/nodes/${id}/waiting`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      assert.equal(res?.status, 200);
+      return res!.json() as Promise<Record<string, unknown>>;
+    };
+
+    const rAsk = await postWait('m-ask', { remove: ['human:alice'], reason: 'cleared' });
+    assert.deepEqual(rAsk, { ok: true, version: 2, changed: true, waiting_on: [] });
+    assert.deepEqual(commits[0]!['ops'], [
+      { RemoveTags: { id: 'm-ask', tags: ['waiting:human:alice', 'attention:decision'], actor: 'human:alice' } },
+      { DeleteEdge: { actor: 'human:alice', src: 'm-ask', dst: 'human:alice', kind: 'awaits' } },
+      {
+        EmitEvent: {
+          kind: 'wait.resolved',
+          actor: 'human:alice',
+          target: 'm-ask',
+          payload: {
+            node_id: 'm-ask', tag: 'waiting:human:alice', wait_target: 'human:alice',
+            target_kind: 'human', resolved_by: 'human:alice', reason: 'cleared', requester: 'agent:lead',
+          },
+        },
+      },
+    ]);
+
+    // Preserves attention:stalled when autonomous wait remains.
+    await postWait('t-stalled', { remove: ['human:alice'] });
+    assert.deepEqual((commits[1]!['ops'] as Array<Record<string, unknown>>)[0], {
+      RemoveTags: { id: 't-stalled', tags: ['waiting:human:alice'], actor: 'human:alice' },
+    });
+
+    // Preserves attention:decision when another human wait remains.
+    await postWait('t-two-h', { remove: ['human:alice'] });
+    assert.deepEqual((commits[2]!['ops'] as Array<Record<string, unknown>>)[0], {
+      RemoveTags: { id: 't-two-h', tags: ['waiting:human:alice'], actor: 'human:alice' },
+    });
+
+    // External wait skips DeleteEdge, omits 'store' requester, and patches legacy body.waiting_on.
+    const rExt = await postWait('t-ext', { remove: ['waiting:external:dep-1'] });
+    assert.equal(rExt['version'], 7);
+    const extOps = commits[3]!['ops'] as Array<Record<string, unknown>>;
+    assert.equal(extOps.some((o) => 'DeleteEdge' in o), false);
+    assert.equal(extOps.some((o) => 'PatchNode' in o), true);
+    const extEv = extOps.find((o) => 'EmitEvent' in o)!['EmitEvent'] as { payload: Record<string, unknown> };
+    assert.equal('requester' in extEv.payload, false);
+
+    // Idempotent no-op when target is absent (0 commits).
+    const rNoop = await postWait('m-ask', { remove: ['human:bob'] });
+    assert.deepEqual(rNoop, {
+      ok: true, version: 1, changed: false,
+      waiting_on: [{ kind: 'human', id: 'alice', wait_target: 'human:alice' }],
+    });
+    assert.equal(commits.length, 4);
   });
 });

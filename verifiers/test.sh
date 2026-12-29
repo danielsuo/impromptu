@@ -966,11 +966,11 @@ run_stage_cargo_test() {
 }
 
 cd "${ROOT}"
-cargo build "${OFFLINE_FLAG[@]}" --workspace --bins
-cargo build "${OFFLINE_FLAG[@]}" -p impromptu_store --features sqlite --bin impromptu-store
-cargo build "${OFFLINE_FLAG[@]}" -p impromptu_swarm --features store --bin impromptu-swarm
-run_stage_cargo_test --workspace --exclude impromptu_ui
-run_stage_cargo_test -p impromptu_swarm --features store
+# Unify sqlite and store features in one workspace build and test pass instead
+# of recompiling store/swarm under separate per-crate feature sets.
+STAGE2_WORKSPACE_FEATURES="impromptu_store/sqlite,impromptu_swarm/store"
+cargo build "${OFFLINE_FLAG[@]}" --workspace --bins --features "${STAGE2_WORKSPACE_FEATURES}"
+run_stage_cargo_test --workspace --exclude impromptu_ui --features "${STAGE2_WORKSPACE_FEATURES}"
 if ! run_imp_zero_pkg_guard; then
   TEST_RC=1
   [[ "${CI:-}" == "true" ]] || exit 1
@@ -1016,7 +1016,18 @@ if (( TEST_RC != 0 )); then
 fi
 echo "  ✓ workspace & single-pass UI tests passed"
 
-IMP_HELP="$(cargo run -q "${OFFLINE_FLAG[@]}" -p impromptu --bin imp -- --help)"
+# Reuse the imp binary built above so CLI checks do not recompile -p impromptu
+# under a separate feature-unification set.
+IMP_BUILT_BIN="${CARGO_TARGET_DIR:-${ROOT}/target}/debug/imp"
+run_imp_cli() {
+  if [[ -z "${CARGO_BUILD_TARGET:-}" && -x "${IMP_BUILT_BIN}" ]]; then
+    "${IMP_BUILT_BIN}" "$@"
+  else
+    cargo run -q "${OFFLINE_FLAG[@]}" -p impromptu --bin imp -- "$@"
+  fi
+}
+
+IMP_HELP="$(run_imp_cli --help)"
 for subcmd in run emit serve repl ui pkg; do
   if ! echo "${IMP_HELP}" | grep -qE "^[[:space:]]+${subcmd}([[:space:]]|$)"; then
     echo "  ✗ imp --help missing expected subcommand '${subcmd}'" >&2
@@ -1027,14 +1038,14 @@ if echo "${IMP_HELP}" | grep -qE "^[[:space:]]+plugin([[:space:]]|$)"; then
   echo "  ✗ imp --help still exposes removed subcommand 'plugin'" >&2
   exit 1
 fi
-cargo run -q "${OFFLINE_FLAG[@]}" -p impromptu --bin imp -- -v --help >/dev/null
-cargo run -q "${OFFLINE_FLAG[@]}" -p impromptu --bin imp -- --verbose=false --help >/dev/null
-SCHEMA_OUT="$(cargo run -q "${OFFLINE_FLAG[@]}" -p impromptu --bin imp -- pkg schema)"
+run_imp_cli -v --help >/dev/null
+run_imp_cli --verbose=false --help >/dev/null
+SCHEMA_OUT="$(run_imp_cli pkg schema)"
 if ! echo "${SCHEMA_OUT}" | python3 -c "import json, sys; d = json.load(sys.stdin); assert isinstance(d, dict) and d"; then
   echo "  ✗ imp pkg schema did not emit valid JSON schema object" >&2
   exit 1
 fi
-COMPAT_OUT="$(cargo run -q "${OFFLINE_FLAG[@]}" -p impromptu --bin imp -- pkg compat --all --json)"
+COMPAT_OUT="$(run_imp_cli pkg compat --all --json)"
 if ! echo "${COMPAT_OUT}" | python3 -c "import json, sys; d = json.load(sys.stdin); assert d.get('ok') is True and d.get('schema_compatible') is True"; then
   echo "  ✗ imp pkg compat --all --json failed" >&2
   exit 1

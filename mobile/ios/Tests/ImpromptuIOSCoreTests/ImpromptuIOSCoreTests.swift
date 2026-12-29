@@ -14,6 +14,140 @@ private struct MockUIBundleFetcher: UIBundleFetching {
     }
 }
 
+private actor ConditionalMockUIBundleFetcher: UIBundleFetching {
+    struct ManifestRequest: Equatable, Sendable {
+        let url: String
+        let ifNoneMatch: String?
+    }
+
+    enum ManifestStub: Sendable {
+        case response(data: Data, etag: String?)
+        case notModified
+        case failure(String)
+    }
+
+    private var manifests: [String: ManifestStub] = [:]
+    private var assets: [String: Data] = [:]
+    private var recordedManifestRequests: [ManifestRequest] = []
+    private var recordedAssetRequests: [String] = []
+    private var holdNextManifest = false
+    private var heldContinuations: [CheckedContinuation<Void, Never>] = []
+    private var heldWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func setManifest(url: String, stub: ManifestStub) {
+        manifests[url] = stub
+    }
+
+    func setAssets(baseURL: String, files: [String: Data]) {
+        for (rel, data) in files {
+            assets["\(baseURL)/\(rel)"] = data
+        }
+    }
+
+    func manifestRequests() -> [ManifestRequest] {
+        recordedManifestRequests
+    }
+
+    func assetRequests() -> [String] {
+        recordedAssetRequests
+    }
+
+    func armManifestGate() {
+        holdNextManifest = true
+    }
+
+    func waitUntilManifestHeld() async {
+        if !heldContinuations.isEmpty { return }
+        await withCheckedContinuation { continuation in
+            heldWaiters.append(continuation)
+        }
+    }
+
+    func releaseHeldManifests() {
+        holdNextManifest = false
+        let continuations = heldContinuations
+        heldContinuations.removeAll()
+        for continuation in continuations {
+            continuation.resume()
+        }
+    }
+
+    func fetchManifest(
+        from url: URL,
+        ifNoneMatch etag: String?
+    ) async throws -> UIBundleManifestFetchResponse {
+        recordedManifestRequests.append(ManifestRequest(url: url.absoluteString, ifNoneMatch: etag))
+        if holdNextManifest {
+            holdNextManifest = false
+            await withCheckedContinuation { continuation in
+                heldContinuations.append(continuation)
+                let waiters = heldWaiters
+                heldWaiters.removeAll()
+                for waiter in waiters {
+                    waiter.resume()
+                }
+            }
+        }
+        guard let stub = manifests[url.absoluteString] else {
+            throw UIBundleError.fetchFailed("404 \(url.absoluteString)")
+        }
+        switch stub {
+        case let .response(data, stubETag):
+            if let etag, let stubETag, StoreWire.weakETagsMatch(etag, stubETag) {
+                return .notModified
+            }
+            return .modified(data: data, etag: stubETag)
+        case .notModified:
+            return .notModified
+        case let .failure(message):
+            throw UIBundleError.fetchFailed(message)
+        }
+    }
+
+    func fetchData(from url: URL) async throws -> Data {
+        recordedAssetRequests.append(url.absoluteString)
+        guard let data = assets[url.absoluteString] else {
+            throw UIBundleError.fetchFailed("404 \(url.absoluteString)")
+        }
+        return data
+    }
+}
+
+private final class UIBundleTestClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var currentMs: Int64
+
+    init(_ initialMs: Int64) {
+        self.currentMs = initialMs
+    }
+
+    func now() -> Int64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return currentMs
+    }
+
+    func set(_ value: Int64) {
+        lock.lock()
+        currentMs = value
+        lock.unlock()
+    }
+}
+
+@MainActor
+private final class UIBundleTestWebViewState {
+    var isActive: Bool
+    var loadedVersion: String?
+    var reloads: [String] = []
+    var secondStarted = false
+    var thirdStarted = false
+
+    init(isActive: Bool, loadedVersion: String?) {
+        self.isActive = isActive
+        self.loadedVersion = loadedVersion
+    }
+}
+
 private final class MockHTTPTransport: HTTPTransport, @unchecked Sendable {
     typealias Handler = @Sendable (HTTPRequest) async throws -> HTTPResponse
 
@@ -1720,6 +1854,781 @@ final class ImpromptuIOSCoreTests: XCTestCase {
             try XCTUnwrap(URL(string: "http://127.0.0.1:9999/ui/dist/theme.css")),
             as: loop
         ))
+    }
+
+    private static func makeTestUIBundlePack(
+        version: String,
+        css: String,
+        minApp: String = "0.0.1",
+        signingKey: Curve25519.Signing.PrivateKey?
+    ) throws -> (Data, [String: Data]) {
+        let cssData = Data(css.utf8)
+        let cssSHA = UIBundleManifest.sha256Hex(cssData)
+        var hasher = SHA256()
+        hasher.update(data: Data("ui/theme.css".utf8))
+        hasher.update(data: Data([0]))
+        hasher.update(data: Data(cssSHA.utf8))
+        hasher.update(data: Data([0]))
+        let amHash = hasher.finalize().prefix(8).map { String(format: "%02x", $0) }.joined()
+        let amJSON = """
+        {"schema_version":1,"asset_manifest_hash":"\(amHash)","ui_version":"\(amHash)","assets":{"ui/theme.css":{"bytes":\(cssData.count),"sha256":"\(cssSHA)"}}}
+        """
+        let amData = Data(amJSON.utf8)
+        let files: [String: UIBundleFileEntry] = [
+            "ui/dist/asset_manifest.json": UIBundleFileEntry(
+                bytes: UInt64(amData.count),
+                sha256: UIBundleManifest.sha256Hex(amData)
+            ),
+            "ui/dist/theme.css": UIBundleFileEntry(bytes: UInt64(cssData.count), sha256: cssSHA),
+        ]
+        let unsigned = UIBundleManifest(
+            schemaVersion: 1,
+            uiVersion: version,
+            minAppVersion: minApp,
+            assetManifestHash: amHash,
+            files: files,
+            plugins: [:],
+            keyId: signingKey != nil ? "test-key" : nil,
+            signature: nil
+        )
+        let sigHex: String?
+        if let signingKey {
+            let sig = try signingKey.signature(for: unsigned.canonicalSigningPayload())
+            sigHex = sig.map { String(format: "%02x", $0) }.joined()
+        } else {
+            sigHex = nil
+        }
+        let finalManifest = UIBundleManifest(
+            schemaVersion: 1,
+            uiVersion: version,
+            minAppVersion: minApp,
+            assetManifestHash: amHash,
+            files: files,
+            plugins: [:],
+            keyId: unsigned.keyId,
+            signature: sigHex
+        )
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys]
+        let manifestBytes = try enc.encode(finalManifest)
+        return (manifestBytes, ["ui/dist/asset_manifest.json": amData, "ui/dist/theme.css": cssData])
+    }
+
+    func testUIBundleFetcherConditionalETagRequestAndResponseHandling() throws {
+        XCTAssertEqual(URLSessionUIBundleFetcher.sanitizeETag("  \"abc-123\"  "), "\"abc-123\"")
+        XCTAssertEqual(URLSessionUIBundleFetcher.sanitizeETag("W/\"abc-123\""), "W/\"abc-123\"")
+        XCTAssertNil(URLSessionUIBundleFetcher.sanitizeETag(nil))
+        XCTAssertNil(URLSessionUIBundleFetcher.sanitizeETag(""))
+        XCTAssertNil(URLSessionUIBundleFetcher.sanitizeETag("unquoted-etag"))
+        XCTAssertNil(URLSessionUIBundleFetcher.sanitizeETag("\"a\"b\""))
+        XCTAssertNil(URLSessionUIBundleFetcher.sanitizeETag("\"abc\r\nX-Injected: 1\""))
+        XCTAssertNil(URLSessionUIBundleFetcher.sanitizeETag("\"abc\"\r\n"))
+        let oversized = "\"" + String(repeating: "a", count: ImpromptuConstants.maxUIBundleETagBytes) + "\""
+        XCTAssertNil(URLSessionUIBundleFetcher.sanitizeETag(oversized))
+
+        let url = try XCTUnwrap(URL(string: "https://imp.example.com/ui-bundle/ui-bundle-manifest.json"))
+        let (condReq, sentETag) = try URLSessionUIBundleFetcher.makeGETRequest(
+            url: url,
+            ifNoneMatch: " W/\"6771-1\" "
+        )
+        XCTAssertEqual(condReq.httpMethod, "GET")
+        XCTAssertEqual(condReq.cachePolicy, .reloadIgnoringLocalCacheData)
+        XCTAssertEqual(sentETag, "W/\"6771-1\"")
+        XCTAssertEqual(condReq.value(forHTTPHeaderField: "If-None-Match"), "W/\"6771-1\"")
+
+        let (plainReq, droppedETag) = try URLSessionUIBundleFetcher.makeGETRequest(
+            url: url,
+            ifNoneMatch: "bad\r\netag"
+        )
+        XCTAssertNil(droppedETag)
+        XCTAssertNil(plainReq.value(forHTTPHeaderField: "If-None-Match"))
+
+        let payload = Data("{}".utf8)
+        let okResp = try XCTUnwrap(HTTPURLResponse(
+            url: url,
+            statusCode: 200,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["ETag": "\"6771-1\""]
+        ))
+        XCTAssertEqual(
+            try URLSessionUIBundleFetcher.interpretManifestResponse(
+                data: payload,
+                response: okResp,
+                requestURL: url,
+                sentETag: nil
+            ),
+            .modified(data: payload, etag: "\"6771-1\"")
+        )
+
+        // 304 Not Modified succeeds with matching weak/strong ETag or omitted ETag on the same origin.
+        for headers: [String: String] in [["ETag": "\"6771-1\""], ["ETag": "W/\"6771-1\""], [:]] {
+            let resp304 = try XCTUnwrap(HTTPURLResponse(
+                url: url,
+                statusCode: 304,
+                httpVersion: "HTTP/1.1",
+                headerFields: headers
+            ))
+            XCTAssertEqual(
+                try URLSessionUIBundleFetcher.interpretManifestResponse(
+                    data: Data(),
+                    response: resp304,
+                    requestURL: url,
+                    sentETag: "W/\"6771-1\""
+                ),
+                .notModified
+            )
+        }
+
+        // Unsolicited 304, mismatched 304 ETag, cross-origin 304, and 301/302 redirects all fail closed.
+        let bare304 = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 304, httpVersion: "HTTP/1.1", headerFields: nil))
+        XCTAssertThrowsError(try URLSessionUIBundleFetcher.interpretManifestResponse(
+            data: Data(),
+            response: bare304,
+            requestURL: url,
+            sentETag: nil
+        )) { err in
+            guard case UIBundleError.fetchFailed = err else {
+                return XCTFail("Expected fetchFailed for unsolicited 304, got \(err)")
+            }
+        }
+
+        let mismatch304 = try XCTUnwrap(HTTPURLResponse(
+            url: url,
+            statusCode: 304,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["ETag": "\"different\""]
+        ))
+        XCTAssertThrowsError(try URLSessionUIBundleFetcher.interpretManifestResponse(
+            data: Data(),
+            response: mismatch304,
+            requestURL: url,
+            sentETag: "\"6771-1\""
+        )) { err in
+            guard case UIBundleError.fetchFailed = err else {
+                return XCTFail("Expected fetchFailed for mismatched 304 ETag, got \(err)")
+            }
+        }
+
+        let evilURL = try XCTUnwrap(URL(string: "https://evil.example.com/ui-bundle/ui-bundle-manifest.json"))
+        let crossOrigin304 = try XCTUnwrap(HTTPURLResponse(
+            url: evilURL,
+            statusCode: 304,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["ETag": "\"6771-1\""]
+        ))
+        XCTAssertThrowsError(try URLSessionUIBundleFetcher.interpretManifestResponse(
+            data: Data(),
+            response: crossOrigin304,
+            requestURL: url,
+            sentETag: "\"6771-1\""
+        )) { err in
+            guard case UIBundleError.insecureManifestURL = err else {
+                return XCTFail("Expected insecureManifestURL for cross-origin 304, got \(err)")
+            }
+        }
+
+        for code in [301, 302, 307] {
+            let redirect = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: code, httpVersion: "HTTP/1.1", headerFields: nil))
+            XCTAssertThrowsError(try URLSessionUIBundleFetcher.interpretManifestResponse(
+                data: Data(),
+                response: redirect,
+                requestURL: url,
+                sentETag: "\"6771-1\""
+            )) { err in
+                guard case UIBundleError.insecureManifestURL = err else {
+                    return XCTFail("Expected insecureManifestURL for HTTP \(code), got \(err)")
+                }
+            }
+        }
+    }
+
+    func testUIBundleConditionalETagPersistence304AndFailClosedPreservation() async throws {
+        let signingKey = Curve25519.Signing.PrivateKey()
+        let wrongKey = Curve25519.Signing.PrivateKey()
+        let pubHex = signingKey.publicKey.rawRepresentation.map { String(format: "%02x", $0) }.joined()
+
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("imp-ios-etag-\(UUID().uuidString)")
+        let bundled = tmp.appendingPathComponent("bundled", isDirectory: true)
+        let support = tmp.appendingPathComponent("support", isDirectory: true)
+        try FileManager.default.createDirectory(at: bundled.appendingPathComponent("ui/dist"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let (bMan, bFiles) = try Self.makeTestUIBundlePack(version: "v1-bundled", css: ":root{--v:1;}", signingKey: nil)
+        try bMan.write(to: bundled.appendingPathComponent("ui-bundle-manifest.json"))
+        for (rel, data) in bFiles { try data.write(to: bundled.appendingPathComponent(rel)) }
+
+        let baseURL = "https://imp.example.com/ui-bundle"
+        let feedURL = "\(baseURL)/ui-bundle-manifest.json"
+        let otherBaseURL = "https://other.example.com/ui-bundle"
+        let otherFeedURL = "\(otherBaseURL)/ui-bundle-manifest.json"
+        let fetcher = ConditionalMockUIBundleFetcher()
+
+        // Unsolicited 304 without a saved ETag fails closed.
+        await fetcher.setManifest(url: feedURL, stub: .notModified)
+        let mgr = UIBundleManager(
+            appSupportURL: support,
+            bundledURL: bundled,
+            appVersion: "0.0.2",
+            requiredPublicKeyHex: pubHex,
+            defaultManifestURL: feedURL,
+            fetcher: fetcher
+        )
+        let unsolicited = await mgr.checkAndApply(armBootWatchdog: false)
+        XCTAssertEqual(unsolicited.outcome, .rejected)
+        let etagAfterUnsolicited = await mgr.cachedManifestETag(for: feedURL)
+        XCTAssertNil(etagAfterUnsolicited)
+
+        // Initial HTTP 200 downloads & stages v2 and persists its ETag across restart.
+        let (v2Man, v2Files) = try Self.makeTestUIBundlePack(version: "v2-live", css: ":root{--v:2;}", signingKey: signingKey)
+        await fetcher.setManifest(url: feedURL, stub: .response(data: v2Man, etag: "\"etag-v2\""))
+        await fetcher.setAssets(baseURL: baseURL, files: v2Files)
+        let rV2 = await mgr.checkAndApply(armBootWatchdog: false)
+        XCTAssertEqual(rV2.outcome, .updated)
+        XCTAssertEqual(rV2.status.activeVersion, "v2-live")
+        XCTAssertNil(rV2.status.pendingUpdateVersion)
+        XCTAssertNil(rV2.status.toJSONValue().objectValue?["pendingUpdateVersion"])
+        let savedV2ETag = await mgr.cachedManifestETag(for: feedURL)
+        XCTAssertEqual(savedV2ETag, "\"etag-v2\"")
+        let assetsAfterV2 = await fetcher.assetRequests()
+        XCTAssertEqual(assetsAfterV2.count, 2)
+        let linkTargetBefore = try FileManager.default.destinationOfSymbolicLink(atPath: mgr.currentLinkURL.path)
+        let cssBefore = try Data(contentsOf: mgr.currentLinkURL.appendingPathComponent("ui/dist/theme.css"))
+
+        // Fresh UIBundleManager reloads persisted ETag, sends If-None-Match, and takes 304 fast path
+        // with zero asset redownloads and an untouched active bundle.
+        let reloadedMgr = UIBundleManager(
+            appSupportURL: support,
+            bundledURL: bundled,
+            appVersion: "0.0.2",
+            requiredPublicKeyHex: pubHex,
+            defaultManifestURL: feedURL,
+            fetcher: fetcher
+        )
+        let r304 = await reloadedMgr.checkAndApply(armBootWatchdog: false)
+        XCTAssertEqual(r304.outcome, .upToDate)
+        XCTAssertEqual(r304.status.activeVersion, "v2-live")
+        let reqsAfter304 = await fetcher.manifestRequests()
+        XCTAssertEqual(
+            reqsAfter304.last,
+            ConditionalMockUIBundleFetcher.ManifestRequest(url: feedURL, ifNoneMatch: "\"etag-v2\"")
+        )
+        let assetsAfter304 = await fetcher.assetRequests()
+        XCTAssertEqual(assetsAfter304.count, assetsAfterV2.count)
+        let linkTargetAfter = try FileManager.default.destinationOfSymbolicLink(atPath: reloadedMgr.currentLinkURL.path)
+        let cssAfter = try Data(contentsOf: reloadedMgr.currentLinkURL.appendingPathComponent("ui/dist/theme.css"))
+        XCTAssertEqual(linkTargetAfter, linkTargetBefore)
+        XCTAssertEqual(cssAfter, cssBefore)
+
+        // Corrupt JSON, wrong Ed25519 signature, incompatible min_app_version, network error,
+        // and SHA-256-tampered asset must ALL fail closed without overwriting ETag or active bundle.
+        let (badSigMan, _) = try Self.makeTestUIBundlePack(version: "v3-badsig", css: ":root{--v:3;}", signingKey: wrongKey)
+        let (futureMan, _) = try Self.makeTestUIBundlePack(version: "v4-future", css: ":root{--v:4;}", minApp: "9.9.9", signingKey: signingKey)
+        let (tamperedMan, tamperedFiles) = try Self.makeTestUIBundlePack(version: "v5-tampered", css: ":root{--v:5;}", signingKey: signingKey)
+        var brokenFiles = tamperedFiles
+        brokenFiles["ui/dist/theme.css"] = Data(":root{--v:evil;}".utf8)
+        await fetcher.setAssets(baseURL: baseURL, files: brokenFiles)
+
+        let badStubs: [ConditionalMockUIBundleFetcher.ManifestStub] = [
+            .response(data: Data("{not-json".utf8), etag: "\"etag-corrupt\""),
+            .response(data: badSigMan, etag: "\"etag-badsig\""),
+            .response(data: futureMan, etag: "\"etag-future\""),
+            .failure("simulated timeout"),
+            .response(data: tamperedMan, etag: "\"etag-tampered\""),
+        ]
+        for stub in badStubs {
+            await fetcher.setManifest(url: feedURL, stub: stub)
+            let rejected = await reloadedMgr.checkAndApply(armBootWatchdog: false)
+            XCTAssertEqual(rejected.outcome, .rejected)
+            XCTAssertEqual(rejected.status.activeVersion, "v2-live")
+            let preservedETag = await reloadedMgr.cachedManifestETag(for: feedURL)
+            XCTAssertEqual(preservedETag, "\"etag-v2\"")
+            let currentCSS = try Data(contentsOf: reloadedMgr.currentLinkURL.appendingPathComponent("ui/dist/theme.css"))
+            XCTAssertEqual(currentCSS, cssBefore)
+        }
+
+        // Subsequent 304 for the still-valid v2 sends the preserved ETag and clears lastError.
+        await fetcher.setManifest(url: feedURL, stub: .response(data: v2Man, etag: "\"etag-v2\""))
+        let recovered304 = await reloadedMgr.checkAndApply(armBootWatchdog: false)
+        XCTAssertEqual(recovered304.outcome, .upToDate)
+        XCTAssertNil(recovered304.status.lastError)
+        let reqsAfterRecovery = await fetcher.manifestRequests()
+        XCTAssertEqual(reqsAfterRecovery.last?.ifNoneMatch, "\"etag-v2\"")
+
+        // A different manifest URL must NOT receive feedURL's saved ETag.
+        await fetcher.setManifest(url: otherFeedURL, stub: .failure("unreachable"))
+        let otherRes = await reloadedMgr.checkAndApply(manifestURL: otherFeedURL, armBootWatchdog: false)
+        XCTAssertEqual(otherRes.outcome, .rejected)
+        let reqsAfterOther = await fetcher.manifestRequests()
+        XCTAssertEqual(
+            reqsAfterOther.last,
+            ConditionalMockUIBundleFetcher.ManifestRequest(url: otherFeedURL, ifNoneMatch: nil)
+        )
+        let stillFeedETag = await reloadedMgr.cachedManifestETag(for: feedURL)
+        XCTAssertEqual(stillFeedETag, "\"etag-v2\"")
+
+        // Concurrent checkAndApply calls for the same URL coalesce into a single manifest fetch.
+        let countBeforeDedupe = reqsAfterOther.count
+        await fetcher.armManifestGate()
+        let m1 = Task { await reloadedMgr.checkAndApply(manifestURL: feedURL, armBootWatchdog: false) }
+        await fetcher.waitUntilManifestHeld()
+        let m2Started = UIBundleTestClock(0)
+        let m2 = Task {
+            m2Started.set(1)
+            return await reloadedMgr.checkAndApply(manifestURL: feedURL, armBootWatchdog: false)
+        }
+        while m2Started.now() == 0 {
+            await Task.yield()
+        }
+        try await Task.sleep(nanoseconds: 25_000_000)
+        _ = await reloadedMgr.status()
+        await fetcher.releaseHeldManifests()
+        let m1Res = await m1.value
+        let m2Res = await m2.value
+        XCTAssertEqual(m1Res.outcome, .upToDate)
+        XCTAssertEqual(m2Res.outcome, .upToDate)
+        let reqsAfterDedupe = await fetcher.manifestRequests()
+        XCTAssertEqual(reqsAfterDedupe.count, countBeforeDedupe + 1)
+
+        // Pinning, resetting, and rolling back each clear the saved ETag so unpin/retry re-fetches.
+        await fetcher.setAssets(baseURL: baseURL, files: v2Files)
+        _ = try await reloadedMgr.setPinnedToBundled(true)
+        let etagAfterPin = await reloadedMgr.cachedManifestETag(for: feedURL)
+        XCTAssertNil(etagAfterPin)
+        _ = try await reloadedMgr.setPinnedToBundled(false)
+        let refetchedAfterUnpin = await reloadedMgr.checkAndApply(armBootWatchdog: false)
+        XCTAssertEqual(refetchedAfterUnpin.outcome, .updated)
+        XCTAssertEqual(refetchedAfterUnpin.status.activeVersion, "v2-live")
+
+        _ = try await reloadedMgr.resetToBundled()
+        let etagAfterReset = await reloadedMgr.cachedManifestETag(for: feedURL)
+        XCTAssertNil(etagAfterReset)
+        let refetchedAfterReset = await reloadedMgr.checkAndApply(armBootWatchdog: false)
+        XCTAssertEqual(refetchedAfterReset.outcome, .updated)
+
+        _ = try await reloadedMgr.rollback(reason: "test rollback")
+        let etagAfterRollback = await reloadedMgr.cachedManifestETag(for: feedURL)
+        XCTAssertNil(etagAfterRollback)
+        let quarantinedRetry = await reloadedMgr.checkAndApply(armBootWatchdog: false)
+        XCTAssertEqual(quarantinedRetry.outcome, .rejected)
+
+        // A valid HTTP 200 without an ETag clears any prior saved ETag.
+        let (v6Man, v6Files) = try Self.makeTestUIBundlePack(version: "v6-live", css: ":root{--v:6;}", signingKey: signingKey)
+        await fetcher.setManifest(url: feedURL, stub: .response(data: v6Man, etag: "\"etag-v6\""))
+        await fetcher.setAssets(baseURL: baseURL, files: v6Files)
+        let rV6 = await reloadedMgr.checkAndApply(armBootWatchdog: false)
+        XCTAssertEqual(rV6.outcome, .updated)
+        let etagV6 = await reloadedMgr.cachedManifestETag(for: feedURL)
+        XCTAssertEqual(etagV6, "\"etag-v6\"")
+        let (v7Man, v7Files) = try Self.makeTestUIBundlePack(version: "v7-live", css: ":root{--v:7;}", signingKey: signingKey)
+        await fetcher.setManifest(url: feedURL, stub: .response(data: v7Man, etag: nil))
+        await fetcher.setAssets(baseURL: baseURL, files: v7Files)
+        let rV7 = await reloadedMgr.checkAndApply(armBootWatchdog: false)
+        XCTAssertEqual(rV7.outcome, .updated)
+        let etagV7 = await reloadedMgr.cachedManifestETag(for: feedURL)
+        XCTAssertNil(etagV7)
+
+        // Stage-only (activateImmediately: false) leaves active bundle untouched and re-verifies
+        // fail-closed on activateStagedUpdate (clearing stagedVersion + ETag if tampered on disk).
+        let (v8Man, v8Files) = try Self.makeTestUIBundlePack(version: "v8-staged", css: ":root{--v:8;}", signingKey: signingKey)
+        await fetcher.setManifest(url: feedURL, stub: .response(data: v8Man, etag: "\"etag-v8\""))
+        await fetcher.setAssets(baseURL: baseURL, files: v8Files)
+        let rV8 = await reloadedMgr.checkAndApply(armBootWatchdog: false, activateImmediately: false)
+        XCTAssertEqual(rV8.outcome, .updated)
+        XCTAssertEqual(rV8.status.activeVersion, "v7-live")
+        XCTAssertEqual(rV8.status.pendingUpdateVersion, "v8-staged")
+        XCTAssertEqual(rV8.status.toJSONValue().objectValue?["pendingUpdateVersion"], .string("v8-staged"))
+        let stagedCSS = reloadedMgr.bundlesRootURL.appendingPathComponent("releases/v8-staged/ui/dist/theme.css")
+        try Data(":root{--v:corrupt;}".utf8).write(to: stagedCSS)
+        do {
+            _ = try await reloadedMgr.activateStagedUpdate(armBootWatchdog: false)
+            XCTFail("Expected tampered staged bundle activation to throw")
+        } catch {
+            guard case UIBundleError.integrityFailure = error else {
+                return XCTFail("Expected integrityFailure, got \(error)")
+            }
+        }
+        let statusAfterTamper = await reloadedMgr.status()
+        XCTAssertEqual(statusAfterTamper.activeVersion, "v7-live")
+        XCTAssertNil(statusAfterTamper.pendingUpdateVersion)
+        let etagAfterTamper = await reloadedMgr.cachedManifestETag(for: feedURL)
+        XCTAssertNil(etagAfterTamper)
+
+        // Bumping appVersion invalidates the persisted ETag even when bundledVersion is unchanged.
+        let rV8Restaged = await reloadedMgr.checkAndApply(armBootWatchdog: false, activateImmediately: false)
+        XCTAssertEqual(rV8Restaged.outcome, .updated)
+        let etagBeforeBump = await reloadedMgr.cachedManifestETag(for: feedURL)
+        XCTAssertEqual(etagBeforeBump, "\"etag-v8\"")
+        let bumpedAppMgr = UIBundleManager(
+            appSupportURL: support,
+            bundledURL: bundled,
+            appVersion: "0.0.3",
+            requiredPublicKeyHex: pubHex,
+            defaultManifestURL: feedURL,
+            fetcher: fetcher
+        )
+        let etagAfterBump = await bumpedAppMgr.cachedManifestETag(for: feedURL)
+        XCTAssertNil(etagAfterBump)
+    }
+
+    @MainActor
+    func testUIBundleUpdateCoordinatorTriggersCooldownDedupeAndDeferredReload() async throws {
+        XCTAssertEqual(ImpromptuConstants.uiBundleAutoCheckMinIntervalSeconds, 60.0)
+
+        let signingKey = Curve25519.Signing.PrivateKey()
+        let pubHex = signingKey.publicKey.rawRepresentation.map { String(format: "%02x", $0) }.joined()
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("imp-ios-coord-\(UUID().uuidString)")
+        let bundled = tmp.appendingPathComponent("bundled", isDirectory: true)
+        let support = tmp.appendingPathComponent("support", isDirectory: true)
+        try FileManager.default.createDirectory(at: bundled.appendingPathComponent("ui/dist"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let (bMan, bFiles) = try Self.makeTestUIBundlePack(version: "v1-bundled", css: ":root{--v:1;}", signingKey: nil)
+        try bMan.write(to: bundled.appendingPathComponent("ui-bundle-manifest.json"))
+        for (rel, data) in bFiles { try data.write(to: bundled.appendingPathComponent(rel)) }
+
+        let (bSignedMan, _) = try Self.makeTestUIBundlePack(version: "v1-bundled", css: ":root{--v:1;}", signingKey: signingKey)
+        let (v2Man, v2Files) = try Self.makeTestUIBundlePack(version: "v2-live", css: ":root{--v:2;}", signingKey: signingKey)
+        let (v3Man, v3Files) = try Self.makeTestUIBundlePack(version: "v3-live", css: ":root{--v:3;}", signingKey: signingKey)
+
+        let baseURL = "https://imp.example.com/ui-bundle"
+        let feedURL = "\(baseURL)/ui-bundle-manifest.json"
+        let fetcher = ConditionalMockUIBundleFetcher()
+        await fetcher.setManifest(url: feedURL, stub: .response(data: bSignedMan, etag: "\"etag-v1\""))
+
+        let mgr = UIBundleManager(
+            appSupportURL: support,
+            bundledURL: bundled,
+            appVersion: "0.0.1",
+            requiredPublicKeyHex: pubHex,
+            defaultManifestURL: feedURL,
+            fetcher: fetcher
+        )
+        let clock = UIBundleTestClock(1_000_000)
+        let viewState = UIBundleTestWebViewState(isActive: true, loadedVersion: "v1-bundled")
+        let coord = UIBundleUpdateCoordinator(
+            manager: mgr,
+            channelConfig: UIBundleChannelConfig(
+                defaultManifestURL: feedURL,
+                requiredPublicKeyHex: pubHex,
+                autoCheckEnabled: true
+            ),
+            nowMs: { clock.now() }
+        )
+
+        // (a) Offline cold launch does not burn the one-shot trigger; once online, cold launch fires.
+        let offlineLaunch = await coord.triggerCheck(
+            .coldLaunch,
+            isOnline: false,
+            isWebViewActive: { viewState.isActive },
+            loadedVersion: { viewState.loadedVersion }
+        )
+        XCTAssertEqual(offlineLaunch, .skipped(.offline))
+        XCTAssertFalse(coord.didTriggerColdLaunch)
+        XCTAssertNil(coord.lastCheckedAtMs)
+
+        let coldLaunch = await coord.triggerCheck(
+            .coldLaunch,
+            isOnline: true,
+            isWebViewActive: { viewState.isActive },
+            loadedVersion: { viewState.loadedVersion }
+        )
+        guard case let .completed(coldRes, coldDedup, coldPending) = coldLaunch else {
+            return XCTFail("Expected cold launch to complete, got \(coldLaunch)")
+        }
+        XCTAssertEqual(coldRes.outcome, .upToDate)
+        XCTAssertFalse(coldDedup)
+        XCTAssertNil(coldPending)
+        XCTAssertTrue(coord.didTriggerColdLaunch)
+        XCTAssertEqual(coord.lastCheckedAtMs, 1_000_000)
+        let reqsAfterCold = await fetcher.manifestRequests()
+        XCTAssertEqual(reqsAfterCold.count, 1)
+
+        let repeatCold = await coord.triggerCheck(
+            .coldLaunch,
+            isOnline: true,
+            isWebViewActive: { viewState.isActive },
+            loadedVersion: { viewState.loadedVersion }
+        )
+        XCTAssertEqual(repeatCold, .skipped(.coldLaunchAlreadyTriggered))
+
+        // (b) Foreground toggles strictly under 60s are skipped; >= 60s triggers a check.
+        for offset: Int64 in [1_000, 30_000, 59_999] {
+            clock.set(1_000_000 + offset)
+            let skipped = await coord.triggerCheck(
+                .foreground,
+                isOnline: true,
+                isWebViewActive: { viewState.isActive },
+                loadedVersion: { viewState.loadedVersion }
+            )
+            XCTAssertEqual(skipped, .skipped(.cooldownActive), "Expected cooldown skip at +\(offset)ms")
+        }
+        let reqsDuringCooldown = await fetcher.manifestRequests()
+        XCTAssertEqual(reqsDuringCooldown.count, 1)
+
+        // (e) At exactly +60s, foreground downloads & stages signed v2 for explicit user opt-in
+        // WITHOUT silently activating it or auto-reloading the active WebView.
+        await fetcher.setManifest(url: feedURL, stub: .response(data: v2Man, etag: "\"etag-v2\""))
+        await fetcher.setAssets(baseURL: baseURL, files: v2Files)
+        clock.set(1_060_000)
+        let fgUpdate = await coord.triggerCheck(
+            .foreground,
+            isOnline: true,
+            isWebViewActive: { viewState.isActive },
+            loadedVersion: { viewState.loadedVersion }
+        )
+        guard case let .completed(fgRes, fgDedup, fgPending) = fgUpdate else {
+            return XCTFail("Expected foreground check at +60s to complete, got \(fgUpdate)")
+        }
+        XCTAssertEqual(fgRes.outcome, .updated)
+        XCTAssertEqual(fgRes.status.activeSource, .bundled)
+        XCTAssertEqual(fgRes.status.activeVersion, "v1-bundled")
+        XCTAssertEqual(fgRes.status.pendingUpdateVersion, "v2-live")
+        XCTAssertEqual(
+            try Data(contentsOf: mgr.currentLinkURL.appendingPathComponent("ui/dist/theme.css")),
+            Data(":root{--v:1;}".utf8)
+        )
+        XCTAssertFalse(fgDedup)
+        XCTAssertEqual(fgPending, "v2-live")
+        XCTAssertEqual(coord.pendingReloadVersion, "v2-live")
+        XCTAssertEqual(coord.visibleReloadBannerVersion, "v2-live")
+        XCTAssertEqual(coord.inlineStatus, .updateReady(version: "v2-live"))
+        XCTAssertEqual(coord.inlineStatus.displayText, "UI update ready — Reload")
+        XCTAssertEqual(coord.lastCheckedAtMs, 1_060_000)
+        XCTAssertEqual(viewState.reloads, [])
+        let assetsAfterV2 = await fetcher.assetRequests()
+        XCTAssertEqual(assetsAfterV2.count, 2)
+
+        // Dismissing hides the pill; a cold launch BEFORE user opt-in keeps v1-bundled active and
+        // preserves v2-live staged on disk (never silently activated, never quarantined).
+        coord.dismissReloadBanner()
+        XCTAssertNil(coord.visibleReloadBannerVersion)
+        XCTAssertEqual(coord.pendingReloadVersion, "v2-live")
+        let nextLaunchMgr = UIBundleManager(
+            appSupportURL: support,
+            bundledURL: bundled,
+            appVersion: "0.0.1",
+            requiredPublicKeyHex: pubHex,
+            defaultManifestURL: feedURL,
+            fetcher: fetcher
+        )
+        let nextLaunchStatus = try await nextLaunchMgr.prepare()
+        XCTAssertEqual(nextLaunchStatus.activeSource, .bundled)
+        XCTAssertEqual(nextLaunchStatus.activeVersion, "v1-bundled")
+        XCTAssertEqual(nextLaunchStatus.pendingUpdateVersion, "v2-live")
+
+        // (c) & (d) Manual check at +5s bypasses the 60s cooldown, hits HTTP 304 with zero asset
+        // redownload, deduplicates concurrent manual/foreground checks, and re-surfaces the pill.
+        clock.set(1_065_000)
+        let reqsBeforeManual = await fetcher.manifestRequests()
+        await fetcher.armManifestGate()
+        let t1 = Task { @MainActor in
+            await coord.triggerCheck(
+                .manual,
+                isWebViewActive: { viewState.isActive },
+                loadedVersion: { viewState.loadedVersion }
+            )
+        }
+        await fetcher.waitUntilManifestHeld()
+        XCTAssertTrue(coord.isCheckInFlight)
+        XCTAssertEqual(coord.inlineStatus, .checking)
+        XCTAssertEqual(coord.inlineStatus.displayText, "Checking…")
+
+        let t2 = Task { @MainActor in
+            viewState.secondStarted = true
+            return await coord.triggerCheck(
+                .manual,
+                isWebViewActive: { viewState.isActive },
+                loadedVersion: { viewState.loadedVersion }
+            )
+        }
+        let t3 = Task { @MainActor in
+            viewState.thirdStarted = true
+            return await coord.triggerCheck(
+                .foreground,
+                isWebViewActive: { viewState.isActive },
+                loadedVersion: { viewState.loadedVersion }
+            )
+        }
+        while !viewState.secondStarted || !viewState.thirdStarted {
+            await Task.yield()
+        }
+        await fetcher.releaseHeldManifests()
+        let d1 = await t1.value
+        let d2 = await t2.value
+        let d3 = await t3.value
+
+        guard case let .completed(r1, dedup1, pend1) = d1,
+              case let .completed(r2, dedup2, pend2) = d2,
+              case let .completed(r3, dedup3, pend3) = d3 else {
+            return XCTFail("Expected all concurrent checks to complete: \(d1), \(d2), \(d3)")
+        }
+        XCTAssertEqual(r1.outcome, .upToDate)
+        XCTAssertEqual(r2.outcome, .upToDate)
+        XCTAssertEqual(r3.outcome, .upToDate)
+        XCTAssertFalse(dedup1)
+        XCTAssertTrue(dedup2)
+        XCTAssertTrue(dedup3)
+        XCTAssertEqual(pend1, "v2-live")
+        XCTAssertEqual(pend2, "v2-live")
+        XCTAssertEqual(pend3, "v2-live")
+        XCTAssertEqual(coord.visibleReloadBannerVersion, "v2-live")
+        XCTAssertEqual(coord.lastCheckedAtMs, 1_065_000)
+        let reqsAfterManual = await fetcher.manifestRequests()
+        XCTAssertEqual(reqsAfterManual.count, reqsBeforeManual.count + 1)
+        XCTAssertEqual(reqsAfterManual.last?.ifNoneMatch, "\"etag-v2\"")
+        let assetsAfterManual = await fetcher.assetRequests()
+        XCTAssertEqual(assetsAfterManual.count, assetsAfterV2.count)
+        XCTAssertEqual(viewState.reloads, [])
+
+        // A newer v3 re-shows a previously dismissed pill; backward clock skew does not wedge cooldown.
+        coord.dismissReloadBanner()
+        XCTAssertNil(coord.visibleReloadBannerVersion)
+        await fetcher.setManifest(url: feedURL, stub: .response(data: v3Man, etag: "\"etag-v3\""))
+        await fetcher.setAssets(baseURL: baseURL, files: v3Files)
+        clock.set(900_000)
+        let fgV3 = await coord.triggerCheck(
+            .foreground,
+            isOnline: true,
+            isWebViewActive: { viewState.isActive },
+            loadedVersion: { viewState.loadedVersion }
+        )
+        guard case let .completed(v3Res, _, v3Pending) = fgV3 else {
+            return XCTFail("Expected foreground check after backward clock skew, got \(fgV3)")
+        }
+        XCTAssertEqual(v3Res.outcome, .updated)
+        XCTAssertEqual(v3Res.status.activeVersion, "v1-bundled")
+        XCTAssertEqual(v3Pending, "v3-live")
+        XCTAssertEqual(coord.visibleReloadBannerVersion, "v3-live")
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: mgr.bundlesRootURL.appendingPathComponent("releases/v2-live").path
+        ))
+        XCTAssertEqual(viewState.reloads, [])
+
+        // Explicit user opt-in activates & persists v3-live once, clears pending state, and every
+        // subsequent cold launch boots the stored v3-live automatically.
+        let applied = await coord.applyPendingUpdate { activated in
+            viewState.reloads.append(activated.activeVersion)
+            viewState.loadedVersion = activated.activeVersion
+            try? await mgr.beginBootAttempt(uiVersion: activated.activeVersion)
+            _ = try? await mgr.confirmBootReady(uiVersion: activated.activeVersion)
+        }
+        XCTAssertEqual(applied?.activeSource, .hotReload)
+        XCTAssertEqual(applied?.activeVersion, "v3-live")
+        XCTAssertNil(applied?.pendingUpdateVersion)
+        XCTAssertEqual(
+            try Data(contentsOf: mgr.currentLinkURL.appendingPathComponent("ui/dist/theme.css")),
+            Data(":root{--v:3;}".utf8)
+        )
+        XCTAssertEqual(viewState.reloads, ["v3-live"])
+        XCTAssertNil(coord.pendingReloadVersion)
+        XCTAssertNil(coord.visibleReloadBannerVersion)
+        XCTAssertEqual(coord.inlineStatus, .upToDate(version: "v3-live"))
+        let secondApply = await coord.applyPendingUpdate { activated in
+            viewState.reloads.append(activated.activeVersion)
+        }
+        XCTAssertNil(secondApply)
+        XCTAssertEqual(viewState.reloads, ["v3-live"])
+
+        let persistedLaunchMgr = UIBundleManager(
+            appSupportURL: support,
+            bundledURL: bundled,
+            appVersion: "0.0.1",
+            requiredPublicKeyHex: pubHex,
+            defaultManifestURL: feedURL,
+            fetcher: fetcher
+        )
+        let persistedStatus = try await persistedLaunchMgr.prepare()
+        XCTAssertEqual(persistedStatus.activeSource, .hotReload)
+        XCTAssertEqual(persistedStatus.activeVersion, "v3-live")
+        XCTAssertNil(persistedStatus.pendingUpdateVersion)
+        let persistedETag = await persistedLaunchMgr.cachedManifestETag(for: feedURL)
+        XCTAssertEqual(persistedETag, "\"etag-v3\"")
+
+        // Out-of-band staged status (e.g. launch hydration or BGProcessingTask) surfaces pending
+        // opt-in even while the Demo WebView is closed (Zone A), and clears once applied/loaded.
+        coord.recordExternalStatus(
+            UIBundleStatus(
+                activeSource: .hotReload,
+                activeVersion: "v3-live",
+                bundledVersion: "v1-bundled",
+                pinnedToBundled: false,
+                pendingUpdateVersion: "v4-bg"
+            ),
+            isWebViewActive: false,
+            loadedVersion: nil
+        )
+        XCTAssertEqual(coord.visibleReloadBannerVersion, "v4-bg")
+        coord.recordExternalStatus(
+            UIBundleStatus(
+                activeSource: .hotReload,
+                activeVersion: "v4-bg",
+                bundledVersion: "v1-bundled",
+                pinnedToBundled: false
+            ),
+            isWebViewActive: true,
+            loadedVersion: "v4-bg"
+        )
+        XCTAssertNil(coord.pendingReloadVersion)
+
+        // When autoCheckEnabled is false, unattended triggers skip while manual still runs.
+        let disabledCoord = UIBundleUpdateCoordinator(
+            manager: mgr,
+            channelConfig: UIBundleChannelConfig(
+                defaultManifestURL: nil,
+                requiredPublicKeyHex: pubHex,
+                autoCheckEnabled: false
+            ),
+            nowMs: { clock.now() }
+        )
+        let skipCold = await disabledCoord.triggerCheck(.coldLaunch, isWebViewActive: { false })
+        let skipFg = await disabledCoord.triggerCheck(.foreground, isWebViewActive: { false })
+        XCTAssertEqual(skipCold, .skipped(.autoCheckDisabled))
+        XCTAssertEqual(skipFg, .skipped(.autoCheckDisabled))
+        let manualDisabled = await disabledCoord.triggerCheck(.manual, isWebViewActive: { false })
+        guard case let .completed(manualRes, _, manualPending) = manualDisabled else {
+            return XCTFail("Expected manual check to bypass autoCheckDisabled, got \(manualDisabled)")
+        }
+        XCTAssertEqual(manualRes.outcome, .upToDate)
+        XCTAssertNil(manualPending)
+        XCTAssertEqual(disabledCoord.inlineStatus, .upToDate(version: "v3-live"))
+        XCTAssertEqual(disabledCoord.inlineStatus.displayText, "Up to date (v3-live)")
+
+        // Opting in from Zone A (WebView closed) persists v4 across restart without quarantine,
+        // and falls back to boot-confirmed v3 only if the boot watchdog fails after loading.
+        let (v4Man, v4Files) = try Self.makeTestUIBundlePack(version: "v4-zonea", css: ":root{--v:4;}", signingKey: signingKey)
+        await fetcher.setManifest(url: feedURL, stub: .response(data: v4Man, etag: "\"etag-v4\""))
+        await fetcher.setAssets(baseURL: baseURL, files: v4Files)
+        let stagedV4 = await disabledCoord.triggerCheck(.manual, isWebViewActive: { false })
+        guard case let .completed(v4Res, _, v4Pending) = stagedV4 else {
+            return XCTFail("Expected v4 manual stage to complete, got \(stagedV4)")
+        }
+        XCTAssertEqual(v4Res.status.activeVersion, "v3-live")
+        XCTAssertEqual(v4Pending, "v4-zonea")
+        let appliedV4 = await disabledCoord.applyPendingUpdate { _ in }
+        XCTAssertEqual(appliedV4?.activeVersion, "v4-zonea")
+        XCTAssertNil(appliedV4?.pendingUpdateVersion)
+
+        let afterZoneAOptIn = UIBundleManager(
+            appSupportURL: support,
+            bundledURL: bundled,
+            appVersion: "0.0.1",
+            requiredPublicKeyHex: pubHex,
+            defaultManifestURL: feedURL,
+            fetcher: fetcher
+        )
+        let v4BootStatus = try await afterZoneAOptIn.prepare()
+        XCTAssertEqual(v4BootStatus.activeVersion, "v4-zonea")
+        try await afterZoneAOptIn.beginBootAttempt(uiVersion: "v4-zonea")
+        let afterCrash = UIBundleManager(
+            appSupportURL: support,
+            bundledURL: bundled,
+            appVersion: "0.0.1",
+            requiredPublicKeyHex: pubHex,
+            defaultManifestURL: feedURL,
+            fetcher: fetcher
+        )
+        let rolledBackStatus = try await afterCrash.prepare()
+        XCTAssertEqual(rolledBackStatus.activeVersion, "v3-live")
     }
 
     func testCrossLanguageRustSignedEd25519ManifestVector() throws {

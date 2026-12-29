@@ -7462,3 +7462,424 @@ async fn store_reply_caps_agent_human_wait_body_at_1500_chars_with_scannable_gui
         "expected canonical decision BadRequest, got: {dec_no_human_err}"
     );
 }
+
+#[test]
+fn task_review_and_terminal_close_clear_thread_message_reviewer_waits() {
+    use impromptu_store::CommitOp;
+    use impromptu_swarm::EDGE_KIND_AWAITS;
+
+    let st = in_memory_store();
+    configure_swarm_store(&st);
+    st.install_hook_plugin(&Swarm::default()).unwrap();
+    register_agent(&st, "worker1", &["worker"]);
+    register_agent(&st, "rev1", &["reviewer"]);
+    register_agent(&st, "rev2", &["reviewer"]);
+    register_human(&st, "alice");
+
+    // 1. Task with required_approvals=2 and NO waiting:* tags on the task node itself.
+    let thread_id = "fw-thread-rev-cleanup".to_string();
+    st.commit_as(
+        &agent("worker1"),
+        &[],
+        &[CommitOp::PutNode {
+            id: Some(thread_id.clone()),
+            tags: vec!["message".into()],
+            owner: "agent:worker1".into(),
+            body: json!({ "body": "Task thread root" }),
+        }],
+    )
+    .unwrap();
+    let created = create_task_in_store(
+        &st,
+        &agent("worker1"),
+        TaskCreateReq {
+            title: "Thread reviewer wait cleanup".into(),
+            owner: Some("agent:worker1".into()),
+            status: Some(TaskStatus::InReview),
+            required_approvals: Some(2),
+            thread_id: Some(thread_id.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let tid = created.task.id.clone();
+    assert!(st
+        .node_get(&tid)
+        .unwrap()
+        .unwrap()
+        .tags
+        .iter()
+        .all(|t| !t.starts_with(WAITING_TAG_PREFIX)));
+
+    let m1 = reply_in_store(
+        &st,
+        &agent("worker1"),
+        ReplyReq {
+            thread_id: Some(thread_id.clone()),
+            body: "Ready for review and owner note".into(),
+            waiting_on: vec!["role:reviewer".into(), "agent:rev1".into(), "human:alice".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .message
+    .id;
+    let m2 = reply_in_store(
+        &st,
+        &agent("worker1"),
+        ReplyReq {
+            thread_id: Some(thread_id.clone()),
+            body: "Follow-up ping for pool review".into(),
+            waiting_on: vec!["role:reviewer".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .message
+    .id;
+    st.commit_as(
+        &agent("worker1"),
+        &[],
+        &[CommitOp::PutNode {
+            id: Some("msg-other-task".into()),
+            tags: vec!["message".into(), "waiting:role:reviewer".into()],
+            owner: "agent:worker1".into(),
+            body: json!({ "body": "Other task", "thread_id": thread_id, "task_id": "task-other" }),
+        }],
+    )
+    .unwrap();
+
+    // Partial 1/2 approve clears only agent:rev1, preserving waiting:role:reviewer & human:alice.
+    let r1 = task_review(
+        &st,
+        &agent("rev1"),
+        TaskReviewReq {
+            task_id: tid.clone(),
+            verdict: ReviewVerdict::Approve,
+            comment: Some("1/2".into()),
+            defect_class: None,
+            store: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(r1.task.status, TaskStatus::InReview);
+    let m1_mid = st.node_get(&m1).unwrap().unwrap();
+    assert!(!m1_mid.has_tag("waiting:agent:rev1"));
+    assert!(m1_mid.has_tag("waiting:role:reviewer"));
+    assert!(m1_mid.has_tag("waiting:human:alice"));
+    assert!(m1_mid.has_tag("attention:triage"));
+    assert!(st.node_get(&m2).unwrap().unwrap().has_tag("waiting:role:reviewer"));
+
+    // 2/2 approve hits quorum -> clears waiting:role:reviewer on m1 & m2 (with wake_via_lifecycle),
+    // drops awaits->role:reviewer, preserves human:alice + attention:triage and msg-other-task.
+    let before_r2 = st.head_seq().unwrap();
+    let r2 = task_review(
+        &st,
+        &agent("rev2"),
+        TaskReviewReq {
+            task_id: tid.clone(),
+            verdict: ReviewVerdict::Approve,
+            comment: Some("2/2".into()),
+            defect_class: None,
+            store: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(r2.task.status, TaskStatus::Approved);
+    let m1_after = st.node_get(&m1).unwrap().unwrap();
+    assert!(!m1_after.has_tag("waiting:role:reviewer"));
+    assert!(m1_after.has_tag("waiting:human:alice"));
+    assert!(m1_after.has_tag("attention:triage"));
+    let m2_after = st.node_get(&m2).unwrap().unwrap();
+    assert!(!m2_after.has_tag("waiting:role:reviewer"));
+    assert!(st.edge_list_kind(Some(&m2), None, Some(EDGE_KIND_AWAITS)).unwrap().is_empty());
+    assert!(st.node_get("msg-other-task").unwrap().unwrap().has_tag("waiting:role:reviewer"));
+    let evs_r2 = st.events_since(before_r2, None).unwrap();
+    let resolved_r2 = events_of(&evs_r2, EVENT_WAIT_RESOLVED);
+    let m2_ev = resolved_r2
+        .iter()
+        .find(|e| e.target == m2)
+        .expect("wait.resolved emitted for m2");
+    assert_eq!(m2_ev.payload["reason"], WAIT_REASON_REVIEWED);
+    assert_eq!(m2_ev.payload["wake_via_lifecycle"], true);
+
+    // 2. Terminal transition (done) clears leftover waiting:role:reviewer on dedicated thread.
+    let td_thread = "fw-thread-direct-close".to_string();
+    st.commit_as(
+        &agent("worker1"),
+        &[],
+        &[CommitOp::PutNode {
+            id: Some(td_thread.clone()),
+            tags: vec!["message".into()],
+            owner: "agent:worker1".into(),
+            body: json!({ "body": "Direct close thread root" }),
+        }],
+    )
+    .unwrap();
+    let t_done = create_task_in_store(
+        &st,
+        &agent("worker1"),
+        TaskCreateReq {
+            title: "Direct close".into(),
+            owner: Some("agent:worker1".into()),
+            status: Some(TaskStatus::InProgress),
+            required_approvals: Some(0),
+            thread_id: Some(td_thread.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let m_done = reply_in_store(
+        &st,
+        &agent("worker1"),
+        ReplyReq {
+            thread_id: Some(td_thread),
+            body: "Stale review ping".into(),
+            waiting_on: vec!["role:reviewer".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .message
+    .id;
+    update_task_in_store(
+        &st,
+        &human("alice"),
+        &TasksConfig::default(),
+        TaskUpdateReq {
+            task_id: t_done.task.id,
+            status: Some(TaskStatus::Done),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!st.node_get(&m_done).unwrap().unwrap().has_tag("waiting:role:reviewer"));
+
+    // 3. Shared origin thread (thread_id == origin_thread_id) is left untouched on close.
+    st.commit_as(
+        &human("alice"),
+        &[],
+        &[
+            CommitOp::PutNode {
+                id: Some("shared-root".into()),
+                tags: vec!["message".into()],
+                owner: "human:alice".into(),
+                body: json!({ "body": "Shared thread" }),
+            },
+            CommitOp::PutNode {
+                id: Some("shared-rev-msg".into()),
+                tags: vec!["message".into(), "waiting:role:reviewer".into()],
+                owner: "human:alice".into(),
+                body: json!({ "body": "Sibling review ping", "thread_id": "shared-root" }),
+            },
+            CommitOp::PutNode {
+                id: Some("task-shared".into()),
+                tags: vec!["task".into(), "status:done".into()],
+                owner: "human:alice".into(),
+                body: json!({
+                    "title": "Shared-thread task",
+                    "status": "done",
+                    "required_approvals": 0,
+                    "thread_id": "shared-root",
+                    "origin_thread_id": "shared-root",
+                }),
+            },
+        ],
+    )
+    .unwrap();
+    assert!(st.node_get("shared-rev-msg").unwrap().unwrap().has_tag("waiting:role:reviewer"));
+}
+
+#[test]
+fn decision_v1_resolution_clears_bidirectionally_linked_message_human_waits() {
+    use impromptu_store::CommitOp;
+    use impromptu_swarm::EDGE_KIND_AWAITS;
+
+    let st = in_memory_store();
+    configure_swarm_store(&st);
+    st.install_hook_plugin(&Swarm::default()).unwrap();
+    register_agent(&st, "lead", &["lead"]);
+    register_agent(&st, "worker1", &["worker"]);
+    register_human(&st, "alice");
+
+    st.commit_as(
+        &agent("lead"),
+        &[],
+        &[
+            CommitOp::PutNode {
+                id: Some("msg-dec-1".into()),
+                tags: vec!["message".into()],
+                owner: "agent:lead".into(),
+                body: json!({ "body": "Pick A or B?", "decision_id": "inbox_dec_1" }),
+            },
+            CommitOp::PutNode {
+                id: Some("inbox_dec_1".into()),
+                tags: vec!["inbox".into(), "decision:v1".into(), "status:pending".into()],
+                owner: "agent:lead".into(),
+                body: json!({
+                    "inbox_kind": "decision_request",
+                    "status": "pending",
+                    "decision_status": "open",
+                    "title": "Pick A or B?",
+                    "metadata": { "source": "swarm.reply", "message_id": "msg-dec-1" },
+                }),
+            },
+        ],
+    )
+    .unwrap();
+    set_waiting_on(
+        &st,
+        &agent("lead"),
+        SetWaitingOnReq {
+            node_id: "msg-dec-1".into(),
+            add: vec!["human:alice".into(), "agent:worker1".into()],
+            attention_reason: Some(impromptu_swarm::AttentionReason::Decision),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    set_waiting_on(
+        &st,
+        &human("alice"),
+        SetWaitingOnReq {
+            node_id: "inbox_dec_1".into(),
+            add: vec!["human:alice".into()],
+            attention_reason: Some(impromptu_swarm::AttentionReason::Decision),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Unrelated decision pointing metadata.message_id at msg-dec-1 must fail closed.
+    st.commit_as(
+        &human("alice"),
+        &[],
+        &[CommitOp::PutNode {
+            id: Some("inbox_dec_spoof".into()),
+            tags: vec!["inbox".into(), "decision:v1".into(), "status:responded".into()],
+            owner: "human:alice".into(),
+            body: json!({
+                "inbox_kind": "decision_request",
+                "status": "responded",
+                "decision_status": "answered",
+                "resolved_by": "human:alice",
+                "metadata": { "message_id": "msg-dec-1" },
+            }),
+        }],
+    )
+    .unwrap();
+    let msg_still = st.node_get("msg-dec-1").unwrap().unwrap();
+    assert!(msg_still.has_tag("waiting:human:alice"));
+    assert!(msg_still.has_tag("attention:decision"));
+
+    // Resolving the linked decision clears both inbox_dec_1 and msg-dec-1 human waits/attention/
+    // awaits edges, keeps autonomous waiting:agent:worker1, and suppresses the duplicate wake.
+    let before = st.head_seq().unwrap();
+    st.commit_as(
+        &human("alice"),
+        &[],
+        &[
+            CommitOp::PutNode {
+                id: Some("inbox_dec_1".into()),
+                tags: vec![
+                    "inbox".into(),
+                    "decision:v1".into(),
+                    "status:responded".into(),
+                    "waiting:human:alice".into(),
+                ],
+                owner: "agent:lead".into(),
+                body: json!({
+                    "inbox_kind": "decision_request",
+                    "status": "responded",
+                    "decision_status": "answered",
+                    "resolved_by": "human:alice",
+                    "metadata": { "source": "swarm.reply", "message_id": "msg-dec-1" },
+                }),
+            },
+            CommitOp::EmitEvent {
+                kind: "decision.resolved".into(),
+                actor: "human:alice".into(),
+                target: "inbox_dec_1".into(),
+                payload: json!({
+                    "node_id": "inbox_dec_1",
+                    "status": "responded",
+                    "decision_status": "answered",
+                    "resolved_by": "human:alice",
+                }),
+            },
+        ],
+    )
+    .unwrap();
+    let dec_after = st.node_get("inbox_dec_1").unwrap().unwrap();
+    assert!(!dec_after.has_tag("waiting:human:alice"));
+    assert!(!dec_after.has_tag("attention:decision"));
+    let msg_after = st.node_get("msg-dec-1").unwrap().unwrap();
+    assert!(!msg_after.has_tag("waiting:human:alice"));
+    assert!(!msg_after.has_tag("attention:decision"));
+    assert!(msg_after.has_tag("waiting:agent:worker1"));
+    let msg_awaits: Vec<String> = st
+        .edge_list_kind(Some("msg-dec-1"), None, Some(EDGE_KIND_AWAITS))
+        .unwrap()
+        .into_iter()
+        .map(|e| e.dst)
+        .collect();
+    assert_eq!(msg_awaits, vec!["agent:worker1"]);
+    let evs = st.events_since(before, None).unwrap();
+    let resolved = events_of(&evs, EVENT_WAIT_RESOLVED);
+    let dec_evs: Vec<_> = resolved.iter().filter(|e| e.target == "inbox_dec_1").collect();
+    let msg_evs: Vec<_> = resolved.iter().filter(|e| e.target == "msg-dec-1").collect();
+    assert_eq!(dec_evs.len(), 1);
+    assert_eq!(msg_evs.len(), 1);
+    assert_ne!(dec_evs[0].payload.get("wake_via_lifecycle"), Some(&json!(true)));
+    assert_eq!(msg_evs[0].payload["wake_via_lifecycle"], true);
+
+    // When the decision node already had no waiting:* tag, msg-dec-2 still clears and carries the
+    // primary wake (wake_via_lifecycle omitted).
+    st.commit_as(
+        &agent("lead"),
+        &[],
+        &[CommitOp::PutNode {
+            id: Some("msg-dec-2".into()),
+            tags: vec!["message".into()],
+            owner: "agent:lead".into(),
+            body: json!({ "body": "Pick C or D?", "decision_id": "inbox_dec_2" }),
+        }],
+    )
+    .unwrap();
+    set_waiting_on(
+        &st,
+        &agent("lead"),
+        SetWaitingOnReq {
+            node_id: "msg-dec-2".into(),
+            add: vec!["human:alice".into()],
+            attention_reason: Some(impromptu_swarm::AttentionReason::Decision),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let before2 = st.head_seq().unwrap();
+    st.commit_as(
+        &human("alice"),
+        &[],
+        &[CommitOp::PutNode {
+            id: Some("inbox_dec_2".into()),
+            tags: vec!["inbox".into(), "decision:v1".into(), "status:responded".into()],
+            owner: "human:alice".into(),
+            body: json!({
+                "inbox_kind": "decision_request",
+                "status": "responded",
+                "decision_status": "answered",
+                "resolved_by": "human:alice",
+                "metadata": { "message_id": "msg-dec-2" },
+            }),
+        }],
+    )
+    .unwrap();
+    let msg2_after = st.node_get("msg-dec-2").unwrap().unwrap();
+    assert!(!msg2_after.has_tag("waiting:human:alice"));
+    assert!(!msg2_after.has_tag("attention:decision"));
+    let evs2 = st.events_since(before2, None).unwrap();
+    let resolved2 = events_of(&evs2, EVENT_WAIT_RESOLVED);
+    let msg2_ev = resolved2.iter().find(|e| e.target == "msg-dec-2").expect("msg-dec-2 resolved");
+    assert_ne!(msg2_ev.payload.get("wake_via_lifecycle"), Some(&json!(true)));
+}

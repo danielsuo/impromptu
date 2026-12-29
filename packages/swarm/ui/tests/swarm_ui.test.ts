@@ -13232,13 +13232,22 @@ describe('Distinct unread/new vs direct @mention rendering & rollups (task-197)'
     assert.equal(agentChip.dataset['mentionSelf'], undefined);
     assert.equal(roleChip.dataset['mentionSelf'], undefined);
 
-    // CSS uses distinct semantic tokens for inline @mentions vs accent new pills, with no one-sided bar on self-mention rows.
+    // CSS uses distinct semantic tokens for inline @mentions vs accent new pills, scopes whole-row
+    // highlighting strictly to unread mentions (no permanent read-row box or one-sided bar).
     const feedCss = readFileSync(join(SWARM_UI_ROOT, 'feed.css'), 'utf8');
     const rxCss = readFileSync(join(SWARM_UI_ROOT, 'reactions.css'), 'utf8');
     assert.match(feedCss, /\.swarm-mention-chip,\s*\.swarm-link-chip\s*\{[^}]*--imp-syntax-soft[^}]*--imp-on-syntax-soft/);
     assert.match(rxCss, /\.swarm-mention-chip\[data-mention-self\]\s*\{[^}]*--imp-warn-soft[^}]*--imp-on-warn-soft/);
     assert.match(rxCss, /:scope\[data-has-mention\]\s+\.swarm-entry-actions,\s*\.swarm-mention-chip\[data-mention-self\]\s*\{[^}]*--imp-warn/);
-    assert.match(rxCss, /:scope\[data-mentions-self\]\s*\{[^}]*--imp-warn/);
+    assert.match(
+      rxCss,
+      /:scope\[data-unread-mention\]\s*\{(?=[^}]*background:\s*color-mix\(in oklab,\s*var\(--imp-warn\)\s+7%,\s*transparent\))(?=[^}]*box-shadow:\s*inset\s+0\s+0\s+0\s+var\(--imp-border-width\)\s+var\(--imp-warn\))[^}]*\}/,
+    );
+    assert.doesNotMatch(rxCss, /:scope\[data-mentions-self\]/);
+    assert.match(
+      rxCss,
+      /@media\s*\(forced-colors:\s*active\)\s*\{[\s\S]*?:scope\[data-unread-mention\],\s*:scope\[data-wait-highlight\]\s*\{(?=[^}]*outline:\s*2px solid Highlight)(?=[^}]*outline-offset:\s*-2px)[^}]*\}/,
+    );
     assert.doesNotMatch(rxCss, /:scope\[data-(?:mentions-self|unread-mention)\]\s*\{[^}]*border-inline-start/);
   });
 
@@ -13331,7 +13340,7 @@ describe('Distinct unread/new vs direct @mention rendering & rollups (task-197)'
     assert.equal(art.dataset['mentionsSelf'], 'true');
     assert.equal(art.dataset['unreadMention'], 'true');
     assert.equal(art.getAttribute('aria-label'), 'Unread mention from lead');
-    // Clearing unread root mention keeps calm data-mentions-self and drops unread aria-label.
+    // Clearing unread root mention keeps semantic data-mentions-self (unhighlighted) and drops unread aria-label.
     unreadRoot = false;
     ment.syncMountedUnreadMentions(feedEl as never, new Set(['m1']), new Set());
     assert.equal(art.dataset['mentionsSelf'], 'true');

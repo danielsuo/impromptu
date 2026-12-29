@@ -3121,8 +3121,122 @@ describe(
       await waitFor(cdp, 'Boolean(document.querySelector("imp-menu[data-part=\\"channel-row-menu\\"][open] [data-item-id=\\"toggle-mute\\"]"))', 't197 flywheel unmute menu open');
       await clickCenter(cdp, 'imp-menu[data-part="channel-row-menu"] [data-item-id="toggle-mute"]');
       await waitFor(cdp, `(() => { const b = document.querySelector('#imp-wb-nav-chat [data-part="count"]'); return b?.textContent === '3' && b?.dataset.kind === 'attention' && document.querySelector('.swarm-channel-row[data-channel="imp::flywheel"] .swarm-channel-mention')?.variant === 'solid'; })()`, 'unmuting imp::flywheel restores 3 and solid mention badge');
-      await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('swarm.chat.mark_read')`);
-      await waitFor(cdp, `document.querySelector('#imp-wb-nav-chat [data-part="count"]')?.hidden === true && !document.querySelector('[data-message-id="msg-t197-m1"]')?.dataset.unreadMention && document.querySelector('[data-message-id="msg-t197-m1"]')?.dataset.mentionsSelf === 'true'`, 'mark-read clears mention badges while keeping self-mention tint');
+      const readM1RowStyle = () => cdp!.eval<{
+        bg: string; boxShadow: string; beforeContent: string;
+        outlineStyle: string; outlineW: string; outlineOffset: string;
+        chipBg: string; chipBorder: string; otherChipBg: string;
+        chipBorderMatchesHighlight: boolean;
+        replyActionsBorder: string;
+        waitBg: string;
+      }>(`(() => {
+        const m1 = document.querySelector('[data-message-id="msg-t197-m1"]');
+        const chip = m1.querySelector('.swarm-mention-chip[data-mention-self="true"]');
+        const other = m1.querySelector('.swarm-mention-chip[data-mention="w1"]');
+        const act99 = document.querySelector('[data-message-id="msg-t29-cap-99"] .swarm-entry-actions');
+        const s = getComputedStyle(m1);
+        const cs = getComputedStyle(chip);
+        const os = getComputedStyle(other);
+        const probe = document.createElement('span');
+        probe.style.color = 'Highlight';
+        document.body.appendChild(probe);
+        const hlColor = getComputedStyle(probe).color;
+        probe.remove();
+        const bg = s.backgroundColor;
+        const boxShadow = s.boxShadow;
+        const beforeContent = getComputedStyle(m1, '::before').content;
+        const outlineStyle = s.outlineStyle;
+        const outlineW = outlineStyle === 'none' ? '0px' : s.outlineWidth;
+        const outlineOffset = s.outlineOffset;
+        const hadWait = m1.hasAttribute('data-wait-highlight');
+        m1.setAttribute('data-wait-highlight', 'true');
+        const waitBg = getComputedStyle(m1).backgroundColor;
+        if (!hadWait) m1.removeAttribute('data-wait-highlight');
+        return {
+          bg,
+          boxShadow,
+          beforeContent,
+          outlineStyle,
+          outlineW,
+          outlineOffset,
+          chipBg: cs.backgroundColor,
+          chipBorder: cs.borderTopColor,
+          otherChipBg: os.backgroundColor,
+          chipBorderMatchesHighlight: cs.borderTopColor === hlColor,
+          replyActionsBorder: act99 ? getComputedStyle(act99).borderTopColor : '',
+          waitBg,
+        };
+      })()`);
+      // Move pointer off feed rows and close the channel drawer before reading computed row styles / screenshots.
+      await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+      await waitFor(cdp, `!document.querySelector('.swarm-channel-drawer[open]')`, 't197 drawer closed');
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 1, y: 1 });
+      await waitFrames(cdp, 3);
+      const unreadStyle = await readM1RowStyle();
+      assert.notEqual(unreadStyle.bg, 'rgba(0, 0, 0, 0)', 'unread self-mention keeps row tint');
+      assert.ok(unreadStyle.boxShadow.includes('inset'), `unread self-mention keeps inset ring: ${unreadStyle.boxShadow}`);
+      assert.ok(unreadStyle.beforeContent.includes('@'), `unread self-mention keeps @ gutter glyph: ${unreadStyle.beforeContent}`);
+      assert.notEqual(unreadStyle.waitBg, unreadStyle.bg, 'data-wait-highlight overrides unread mention background');
+      assert.equal(unreadStyle.waitBg, unreadStyle.chipBg, 'data-wait-highlight uses --imp-warn-soft');
+      assert.equal(unreadStyle.replyActionsBorder, unreadStyle.chipBorder, 'unread-mention reply pill keeps --imp-warn border');
+      const setRootTheme = (theme: string, scheme: 'dark' | 'light') => cdp!.eval(
+        `(() => { const h = document.documentElement; h.dataset.theme = ${JSON.stringify(theme)}; h.dataset.scheme = ${JSON.stringify(scheme)}; h.style.colorScheme = ${JSON.stringify(scheme)}; })()`,
+      );
+      const coarseMedia = [
+        { name: 'pointer', value: 'coarse' },
+        { name: 'any-pointer', value: 'coarse' },
+        { name: 'hover', value: 'none' },
+      ];
+      try {
+        await cdp.send('Emulation.setEmulatedMedia', { features: [...coarseMedia, { name: 'forced-colors', value: 'active' }] });
+        await waitFrames(cdp, 2);
+        const unreadFc = await readM1RowStyle();
+        assert.equal(unreadFc.outlineStyle, 'solid', 'unread self-mention keeps solid forced-colors outline');
+        assert.equal(unreadFc.outlineW, '2px', 'unread self-mention keeps 2px forced-colors outline');
+        assert.equal(unreadFc.outlineOffset, '-2px', 'unread self-mention keeps inset -2px forced-colors outline-offset');
+        assert.equal(unreadFc.chipBorderMatchesHighlight, true, 'self-mention chip keeps Highlight border in forced-colors');
+        await maybeShot(cdp, 'task197_mentions_unread_fc_443x862');
+      } finally {
+        await cdp.send('Emulation.setEmulatedMedia', { features: coarseMedia });
+        await waitFrames(cdp, 2);
+        // Re-apply dark override after theme.ts handles the forced-colors media change.
+        await setRootTheme('terminal-one-dark', 'dark');
+        await waitFrames(cdp, 2);
+      }
+      await cdp.eval(`window.__t197M1El = document.querySelector('[data-message-id="msg-t197-m1"]'); window.__t6346.wb.dispatcher.dispatch('swarm.chat.mark_read')`);
+      await waitFor(cdp, `document.querySelector('#imp-wb-nav-chat [data-part="count"]')?.hidden === true && !document.querySelector('[data-message-id="msg-t197-m1"]')?.dataset.unreadMention && document.querySelector('[data-message-id="msg-t197-m1"]')?.dataset.mentionsSelf === 'true'`, 'mark-read clears mention badges while keeping semantic data-mentions-self');
+      assert.equal(await cdp.eval<boolean>(`document.querySelector('[data-message-id="msg-t197-m1"]') === window.__t197M1El`), true, 'mark-read preserves mounted mention row DOM');
+      const readStyle = await readM1RowStyle();
+      assert.equal(readStyle.bg, 'rgba(0, 0, 0, 0)', 'read self-mention drops row background tint');
+      assert.equal(readStyle.boxShadow, 'none', 'read self-mention drops row inset border');
+      assert.equal(readStyle.beforeContent, 'none', 'read self-mention drops @ gutter glyph');
+      assert.equal(readStyle.chipBg, unreadStyle.chipBg, 'read self-mention keeps styled inline chip background');
+      assert.equal(readStyle.chipBorder, unreadStyle.chipBorder, 'read self-mention keeps styled inline chip border');
+      assert.notEqual(readStyle.chipBg, readStyle.otherChipBg, 'read inline self-mention chip stays distinct from other mentions');
+      await maybeShot(cdp, 'task197_mentions_read_dark_443x862');
+      try {
+        await cdp.send('Emulation.setEmulatedMedia', { features: [...coarseMedia, { name: 'forced-colors', value: 'active' }] });
+        await waitFrames(cdp, 2);
+        const readFc = await readM1RowStyle();
+        assert.equal(readFc.outlineStyle, 'none', 'read self-mention drops forced-colors row outline style');
+        assert.equal(readFc.outlineW, '0px', 'read self-mention drops forced-colors row outline');
+        assert.equal(readFc.outlineOffset, '0px', 'read self-mention drops forced-colors row outline-offset');
+        assert.equal(readFc.chipBorderMatchesHighlight, true, 'read self-mention chip keeps Highlight border in forced-colors');
+        await maybeShot(cdp, 'task197_mentions_read_fc_443x862');
+      } finally {
+        await cdp.send('Emulation.setEmulatedMedia', { features: coarseMedia });
+        await waitFrames(cdp, 2);
+      }
+      await setViewport(cdp, 1440, 900, false);
+      await setRootTheme('warm-paper', 'light');
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 1, y: 1 });
+      await waitFrames(cdp, 3);
+      const readLight = await readM1RowStyle();
+      assert.equal(readLight.bg, 'rgba(0, 0, 0, 0)', 'read self-mention stays untinted in warm-paper light at 1440x900');
+      assert.equal(readLight.boxShadow, 'none', 'read self-mention stays unbordered in warm-paper light at 1440x900');
+      assert.equal(readLight.chipBg, readLight.waitBg, 'read inline self-mention chip keeps --imp-warn-soft in warm-paper light');
+      assert.notEqual(readLight.chipBg, readLight.otherChipBg, 'read inline self-mention chip stays distinct in warm-paper light');
+      await maybeShot(cdp, 'task197_mentions_read_light_1440x900');
 
       assert.deepEqual(await cdp.eval<string[]>('window.__t6346.widgetErrors'), []);
       assert.deepEqual(errors, [], `unexpected browser errors: ${errors.join('; ')}`);

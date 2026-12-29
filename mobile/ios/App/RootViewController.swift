@@ -14,10 +14,15 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private let coordinator: PairingCoordinator
     private let uiBundleChannelConfig: UIBundleChannelConfig
     private let uiBundleManager: UIBundleManager
+    private let uiBundleUpdateCoordinator: UIBundleUpdateCoordinator
     private let liveActivityManager: LiveActivityManager
     private let directStoreCoordinator: DirectStoreAppCoordinator
     private let networkMonitor = NetworkEnvironmentMonitor()
     private let zoneBContainer = UIView()
+    private let uiBundleBannerView = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
+    private let uiBundleBannerLabel = UILabel()
+    private let uiBundleReloadButton = UIButton(type: .system)
+    private let uiBundleDismissButton = UIButton(type: .system)
     private lazy var ssoController = SSOAuthController(presenter: self)
     private var instanceManager: InstanceViewManager!
     private var demoController: EmbeddedDemoController!
@@ -39,8 +44,9 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private var lastMemoryWarningUptime: TimeInterval?
     private var currentOpenToken: UInt64 = 0
     private var activeOpen: ActiveOpen?
-    private var lastAutoUIBundleCheckUptime: TimeInterval?
-    private var uiBundleChecksInFlight = 0
+    private var awaitingInitialPathForColdLaunch = false
+    private var showingManualUIBundleFeedback = false
+    private var uiBundleBannerHideTask: Task<Void, Never>?
 
     init(
         configuration: AppConfiguration,
@@ -67,6 +73,10 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             ?? FileManager.default.temporaryDirectory.appendingPathComponent("impromptu-support", isDirectory: true)
         self.uiBundleChannelConfig = engine.uiBundleChannelConfig
         self.uiBundleManager = engine.uiBundleManager
+        self.uiBundleUpdateCoordinator = UIBundleUpdateCoordinator(
+            manager: engine.uiBundleManager,
+            channelConfig: engine.uiBundleChannelConfig
+        )
         self.directStoreCoordinator = DirectStoreAppCoordinator(appSupportURL: appSupportURL)
         super.init(nibName: nil, bundle: nil)
         let manager = InstanceViewManager(
@@ -121,6 +131,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         view.backgroundColor = Self.launchSurfaceColor
         setupZoneA()
         setupZoneBAndEscapeHatch()
+        setupUIBundleBanner()
         observeKeyboard()
 
         networkMonitor.onConnectivityChanged = { [weak self] online in
@@ -134,7 +145,12 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             self?.handleDirectStoreSessionEvent(event)
         }
         networkMonitor.onConstraintsChanged = { [weak self] constraints in
-            self?.syncHostConstraints(constraints)
+            guard let self else { return }
+            self.syncHostConstraints(constraints)
+            if self.awaitingInitialPathForColdLaunch, self.networkMonitor.hasReceivedInitialPath {
+                self.awaitingInitialPathForColdLaunch = false
+                self.scheduleAutomaticUIBundleCheck(trigger: .coldLaunch)
+            }
         }
         networkMonitor.start()
         syncHostConstraints(networkMonitor.currentConstraints())
@@ -147,6 +163,13 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             guard let self else { return }
             await self.liveActivityManager.reconcileOnLaunch()
             _ = await self.directStoreCoordinator.restoreSavedProfilesIfPresent()
+            let initialBundleStatus = await self.uiBundleManager.status()
+            self.uiBundleUpdateCoordinator.recordExternalStatus(
+                initialBundleStatus,
+                isWebViewActive: self.demoController.isActive,
+                loadedVersion: self.demoController.loadedUIVersion
+            )
+            self.syncUIBundleBanner()
         }
         loadZoneA()
     }
@@ -173,7 +196,10 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         view.window?.overrideUserInterfaceStyle = overrideUserInterfaceStyle
         syncHostSurfaceAppearance()
         syncInsets()
-        scheduleAutomaticUIBundleCheckIfDue()
+        if !networkMonitor.hasReceivedInitialPath {
+            awaitingInitialPathForColdLaunch = true
+        }
+        scheduleAutomaticUIBundleCheck(trigger: .coldLaunch)
     }
 
     override func didReceiveMemoryWarning() {
@@ -256,6 +282,88 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             zoneBContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             zoneBContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             zoneBContainer.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+        ])
+    }
+
+    private func setupUIBundleBanner() {
+        // Quiet, non-blocking, dismissible pill shown only when a verified OTA UI bundle is
+        // ready to reload (or briefly during a manual check from the Demo sheet). Anchored below
+        // the Workbench topbar so it stays clear of both topbar buttons and the bottom composer.
+        uiBundleBannerView.translatesAutoresizingMaskIntoConstraints = false
+        uiBundleBannerView.isHidden = true
+        uiBundleBannerView.alpha = 0
+        uiBundleBannerView.clipsToBounds = true
+        uiBundleBannerView.layer.cornerRadius = 18
+        uiBundleBannerView.layer.cornerCurve = .continuous
+        uiBundleBannerView.accessibilityIdentifier = "imp-ui-bundle-banner"
+        syncUIBundleBannerAppearance()
+
+        uiBundleBannerLabel.font = UIFontMetrics(forTextStyle: .footnote)
+            .scaledFont(for: .systemFont(ofSize: 13, weight: .medium))
+        uiBundleBannerLabel.adjustsFontForContentSizeCategory = true
+        uiBundleBannerLabel.textColor = .label
+        uiBundleBannerLabel.numberOfLines = 1
+        uiBundleBannerLabel.lineBreakMode = .byTruncatingTail
+        uiBundleBannerLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        var reloadConfig = UIButton.Configuration.borderedProminent()
+        reloadConfig.title = "Reload"
+        reloadConfig.buttonSize = .mini
+        reloadConfig.cornerStyle = .capsule
+        reloadConfig.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 10, bottom: 4, trailing: 10)
+        uiBundleReloadButton.configuration = reloadConfig
+        uiBundleReloadButton.accessibilityLabel = "Reload UI update"
+        uiBundleReloadButton.accessibilityIdentifier = "imp-ui-bundle-reload"
+        uiBundleReloadButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        uiBundleReloadButton.setContentHuggingPriority(.required, for: .horizontal)
+        uiBundleReloadButton.addTarget(self, action: #selector(handleUIBundleReloadTapped), for: .touchUpInside)
+
+        var dismissConfig = UIButton.Configuration.plain()
+        dismissConfig.image = UIImage(
+            systemName: "xmark",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+        )
+        dismissConfig.baseForegroundColor = .secondaryLabel
+        dismissConfig.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 6, bottom: 6, trailing: 6)
+        uiBundleDismissButton.configuration = dismissConfig
+        uiBundleDismissButton.accessibilityLabel = "Dismiss UI update notice"
+        uiBundleDismissButton.accessibilityIdentifier = "imp-ui-bundle-dismiss"
+        uiBundleDismissButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        uiBundleDismissButton.setContentHuggingPriority(.required, for: .horizontal)
+        uiBundleDismissButton.addTarget(self, action: #selector(handleUIBundleDismissTapped), for: .touchUpInside)
+
+        let stack = UIStackView(arrangedSubviews: [
+            uiBundleBannerLabel,
+            uiBundleReloadButton,
+            uiBundleDismissButton,
+        ])
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.axis = .horizontal
+        stack.alignment = .center
+        stack.spacing = 8
+        stack.isLayoutMarginsRelativeArrangement = true
+        stack.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 8)
+
+        uiBundleBannerView.contentView.addSubview(stack)
+        view.addSubview(uiBundleBannerView)
+
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: uiBundleBannerView.contentView.topAnchor),
+            stack.leadingAnchor.constraint(equalTo: uiBundleBannerView.contentView.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: uiBundleBannerView.contentView.trailingAnchor),
+            stack.bottomAnchor.constraint(equalTo: uiBundleBannerView.contentView.bottomAnchor),
+
+            uiBundleBannerView.centerXAnchor.constraint(equalTo: view.safeAreaLayoutGuide.centerXAnchor),
+            uiBundleBannerView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 56),
+            uiBundleBannerView.leadingAnchor.constraint(
+                greaterThanOrEqualTo: view.safeAreaLayoutGuide.leadingAnchor,
+                constant: 16
+            ),
+            uiBundleBannerView.trailingAnchor.constraint(
+                lessThanOrEqualTo: view.safeAreaLayoutGuide.trailingAnchor,
+                constant: -16
+            ),
+            uiBundleBannerView.heightAnchor.constraint(greaterThanOrEqualToConstant: 36),
         ])
     }
 
@@ -386,6 +494,10 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         zoneAWebView.isAccessibilityElement = false
         zoneAWebView.accessibilityElementsHidden = true
         syncHostSurfaceAppearance()
+        if !demoController.isActive {
+            dismissTransientUIBundleFeedback()
+        }
+        syncUIBundleBanner()
     }
 
     private func showZoneA() {
@@ -406,7 +518,9 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private func hideZoneBContainer() {
         zoneBContainer.isHidden = true
         activeZoneBStatusBar = nil
+        dismissTransientUIBundleFeedback()
         syncHostSurfaceAppearance()
+        syncUIBundleBanner()
         zoneAWebView.accessibilityElementsHidden = false
         updateZoneAInsets(currentSafeInsets())
     }
@@ -461,6 +575,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         view.backgroundColor = surface
         zoneBContainer.backgroundColor = surface
         view.window?.backgroundColor = surface
+        syncUIBundleBannerAppearance()
         setNeedsStatusBarAppearanceUpdate()
     }
 
@@ -497,6 +612,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         guard isViewLoaded else { return }
         // Re-sync even after resign-active without backgrounding (e.g. Control Center toggle).
         syncHostConstraints(networkMonitor.currentConstraints())
+        scheduleAutomaticUIBundleCheck(trigger: .foreground)
         guard let started = backgroundedAtMs else { return }
         backgroundedAtMs = nil
         let hiddenMs = max(0, EpochClock.nowMs() - started)
@@ -520,7 +636,6 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             )
             _ = await (directResume, bgResume)
         }
-        scheduleAutomaticUIBundleCheckIfDue()
     }
 
     private func handleDirectStoreSessionEvent(_ event: DirectStoreSessionEvent) {
@@ -705,11 +820,14 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             let liveStatus = await self.liveActivityManager.currentStatus()
             guard self.demoController.isActive,
                   self.presentedViewController == nil else { return }
-            let sourceLabel = bundleStatus.activeSource == .hotReload ? "Live UI" : "Bundled UI"
+            let pendingVersion = self.uiBundleUpdateCoordinator.pendingReloadVersion
+            let displayedVersion = self.demoController.loadedUIVersion ?? bundleStatus.activeVersion
+            let sourceLabel = displayedVersion == bundleStatus.bundledVersion ? "Bundled UI" : "Live UI"
+            let pendingSuffix = pendingVersion.map { " · Update ready (\($0))" } ?? ""
             let islandSuffix = (liveStatus.active && liveStatus.isDemo) ? " · Dynamic Island active" : ""
             let sheet = UIAlertController(
                 title: "Demo Workspace",
-                message: "Offline sample SQLite Store · \(sourceLabel) \(bundleStatus.activeVersion)\(islandSuffix)",
+                message: "Offline sample SQLite Store · \(sourceLabel) \(displayedVersion)\(pendingSuffix)\(islandSuffix)",
                 preferredStyle: .actionSheet
             )
             if self.liveActivityManager.isSupported {
@@ -717,17 +835,23 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
                     self?.presentDemoLiveActivityPreviewSheet()
                 })
             }
+            if let pendingVersion {
+                sheet.addAction(UIAlertAction(title: "Update & Reload UI (\(pendingVersion))", style: .default) { [weak self] _ in
+                    self?.handleUIBundleReloadTapped()
+                })
+            }
             sheet.addAction(UIAlertAction(title: "Reset Demo Store", style: .default) { [weak self] _ in
                 guard let self else { return }
                 Task { @MainActor in
                     _ = await self.demoController.reset()
+                    self.syncUIBundleBanner()
                 }
             })
             if !bundleStatus.pinnedToBundled {
                 sheet.addAction(UIAlertAction(title: "Check for UI Update", style: .default) { [weak self] _ in
                     guard let self else { return }
                     Task { @MainActor in
-                        _ = await self.performUIBundleCheck(manifestURL: nil)
+                        _ = await self.performManualUIBundleCheck(manifestURL: nil, showBannerFeedback: true)
                     }
                 })
             }
@@ -738,6 +862,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
                     if let updated = try? await self.uiBundleManager.setPinnedToBundled(!bundleStatus.pinnedToBundled) {
                         self.emitZoneAEvent(.uiBundleUpdated(status: updated))
                         if updated.pinnedToBundled {
+                            self.clearUIBundleBannerAndPendingReload()
                             await self.demoController.hotReloadActiveBundle(expectedVersion: updated.activeVersion)
                         }
                     }
@@ -767,34 +892,250 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         present(preview, animated: true)
     }
 
-    private func scheduleAutomaticUIBundleCheckIfDue() {
-        guard uiBundleChannelConfig.autoCheckEnabled, uiBundleChecksInFlight == 0 else { return }
-        let now = ProcessInfo.processInfo.systemUptime
-        if let last = lastAutoUIBundleCheckUptime,
-           now - last < ImpromptuConstants.uiBundleAutoCheckMinIntervalSeconds {
-            return
-        }
-        guard networkMonitor.snapshot().isSatisfied else { return }
-        lastAutoUIBundleCheckUptime = now
-        let targetManifest = uiBundleChannelConfig.defaultManifestURL
+    private func scheduleAutomaticUIBundleCheck(trigger: UIBundleUpdateTrigger) {
+        guard uiBundleChannelConfig.autoCheckEnabled else { return }
+        let isOnline = networkMonitor.snapshot().isSatisfied
         Task { @MainActor [weak self] in
             guard let self else { return }
-            _ = await self.performUIBundleCheck(manifestURL: targetManifest)
+            let decision = await self.uiBundleUpdateCoordinator.triggerCheck(
+                trigger,
+                isOnline: isOnline,
+                isWebViewActive: { [weak self] in self?.demoController.isActive ?? false },
+                loadedVersion: { [weak self] in self?.demoController.loadedUIVersion }
+            )
+            if case let .completed(result, deduplicated, _) = decision {
+                if !deduplicated {
+                    self.emitZoneAEvent(.uiBundleUpdated(status: result.status))
+                }
+                // Never force-reload a live WKWebView mid-session; surface the quiet reload pill.
+                self.syncUIBundleBanner()
+            }
         }
     }
 
-    private func performUIBundleCheck(manifestURL: String?) async -> UIBundleCheckResult {
-        uiBundleChecksInFlight += 1
-        defer { uiBundleChecksInFlight = max(0, uiBundleChecksInFlight - 1) }
-        let result = await uiBundleManager.checkAndApply(
-            manifestURL: manifestURL,
-            armBootWatchdog: false
-        )
-        emitZoneAEvent(.uiBundleUpdated(status: result.status))
-        if result.outcome == .updated, demoController.isActive {
-            await demoController.hotReloadActiveBundle(expectedVersion: result.status.activeVersion)
+    private func performManualUIBundleCheck(
+        manifestURL: String?,
+        showBannerFeedback: Bool
+    ) async -> UIBundleCheckResult {
+        if showBannerFeedback {
+            uiBundleBannerHideTask?.cancel()
+            uiBundleBannerHideTask = nil
+            showingManualUIBundleFeedback = true
+            if canShowUIBundleBanner {
+                presentUIBundleBanner(
+                    text: "Checking…",
+                    actionTitle: nil,
+                    actionAccessibilityLabel: nil
+                )
+            }
         }
-        return result
+        let decision = await uiBundleUpdateCoordinator.triggerCheck(
+            .manual,
+            manifestURL: manifestURL,
+            isOnline: networkMonitor.snapshot().isSatisfied,
+            isWebViewActive: { [weak self] in self?.demoController.isActive ?? false },
+            loadedVersion: { [weak self] in self?.demoController.loadedUIVersion }
+        )
+        switch decision {
+        case let .completed(result, deduplicated, _):
+            if !deduplicated {
+                emitZoneAEvent(.uiBundleUpdated(status: result.status))
+            }
+            if showBannerFeedback {
+                scheduleTransientUIBundleBannerDismissIfNeeded()
+            }
+            // Never force-reload a live WKWebView mid-session; surface the quiet reload pill.
+            syncUIBundleBanner()
+            return result
+        case .skipped:
+            if showBannerFeedback {
+                showingManualUIBundleFeedback = false
+            }
+            syncUIBundleBanner()
+            return UIBundleCheckResult(outcome: .upToDate, status: await uiBundleManager.status())
+        }
+    }
+
+    @objc private func handleUIBundleReloadTapped() {
+        uiBundleBannerHideTask?.cancel()
+        uiBundleBannerHideTask = nil
+        showingManualUIBundleFeedback = false
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let applied = await self.uiBundleUpdateCoordinator.applyPendingUpdate { activated in
+                self.emitZoneAEvent(.uiBundleUpdated(status: activated))
+                if self.demoController.isActive {
+                    self.syncUIBundleBanner()
+                    await self.demoController.hotReloadActiveBundle(expectedVersion: activated.activeVersion)
+                } else {
+                    self.showingManualUIBundleFeedback = true
+                    self.scheduleTransientUIBundleBannerDismissIfNeeded()
+                    self.syncUIBundleBanner()
+                }
+            }
+            if applied == nil, case .error = self.uiBundleUpdateCoordinator.inlineStatus {
+                self.emitZoneAEvent(.uiBundleUpdated(status: await self.uiBundleManager.status()))
+                self.showingManualUIBundleFeedback = true
+                self.scheduleTransientUIBundleBannerDismissIfNeeded()
+            }
+            self.syncUIBundleBanner()
+        }
+    }
+
+    @objc private func handleUIBundleDismissTapped() {
+        if showingManualUIBundleFeedback {
+            dismissTransientUIBundleFeedback()
+        } else {
+            uiBundleBannerHideTask?.cancel()
+            uiBundleBannerHideTask = nil
+            uiBundleUpdateCoordinator.dismissReloadBanner()
+        }
+        syncUIBundleBanner()
+    }
+
+    private func dismissTransientUIBundleFeedback() {
+        uiBundleBannerHideTask?.cancel()
+        uiBundleBannerHideTask = nil
+        showingManualUIBundleFeedback = false
+        uiBundleUpdateCoordinator.dismissTransientStatus()
+    }
+
+    private func clearUIBundleBannerAndPendingReload() {
+        dismissTransientUIBundleFeedback()
+        uiBundleUpdateCoordinator.clearPendingReload()
+        if isViewLoaded {
+            setUIBundleBannerVisible(false, animated: false)
+        }
+    }
+
+    private var canShowUIBundleBanner: Bool {
+        zoneBContainer.isHidden || demoController.isActive
+    }
+
+    private func scheduleTransientUIBundleBannerDismissIfNeeded() {
+        uiBundleBannerHideTask?.cancel()
+        uiBundleBannerHideTask = nil
+        let delayNs: UInt64
+        switch uiBundleUpdateCoordinator.inlineStatus {
+        case .upToDate, .pinned:
+            delayNs = 3_500_000_000
+        case .error:
+            delayNs = 6_000_000_000
+        case .idle, .checking, .updateReady:
+            return
+        }
+        uiBundleBannerHideTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: delayNs)
+            guard let self, !Task.isCancelled else { return }
+            self.showingManualUIBundleFeedback = false
+            self.uiBundleUpdateCoordinator.dismissTransientStatus()
+            self.syncUIBundleBanner()
+        }
+    }
+
+    private func syncUIBundleBannerAppearance() {
+        let style: UIUserInterfaceStyle
+        if !zoneBContainer.isHidden, let appearance = activeZoneBStatusBar {
+            switch appearance.style {
+            case .lightContent: style = .dark
+            case .darkContent: style = .light
+            case .auto: style = .unspecified
+            }
+        } else {
+            style = .unspecified
+        }
+        uiBundleBannerView.overrideUserInterfaceStyle = style
+        let traits = uiBundleBannerView.traitCollection
+        uiBundleBannerView.layer.borderWidth = 1.0 / max(1.0, traits.displayScale)
+        uiBundleBannerView.layer.borderColor = UIColor.separator.resolvedColor(with: traits).cgColor
+    }
+
+    private func syncUIBundleBanner() {
+        guard isViewLoaded else { return }
+        guard canShowUIBundleBanner else {
+            setUIBundleBannerVisible(false, animated: false)
+            return
+        }
+        if showingManualUIBundleFeedback {
+            switch uiBundleUpdateCoordinator.inlineStatus {
+            case .checking, .upToDate, .pinned, .error:
+                if let text = uiBundleUpdateCoordinator.inlineStatus.displayText {
+                    presentUIBundleBanner(text: text, actionTitle: nil, actionAccessibilityLabel: nil)
+                    return
+                }
+            case .updateReady, .idle:
+                showingManualUIBundleFeedback = false
+            }
+        }
+        if let pending = uiBundleUpdateCoordinator.visibleReloadBannerVersion {
+            let isLiveDemo = demoController.isActive && !zoneBContainer.isHidden
+            presentUIBundleBanner(
+                text: "UI update ready",
+                actionTitle: isLiveDemo ? "Reload" : "Update",
+                actionAccessibilityLabel: isLiveDemo
+                    ? "Update and reload UI to \(pending)"
+                    : "Update UI to \(pending)"
+            )
+        } else {
+            setUIBundleBannerVisible(false, animated: true)
+        }
+    }
+
+    private func presentUIBundleBanner(
+        text: String,
+        actionTitle: String?,
+        actionAccessibilityLabel: String?
+    ) {
+        syncUIBundleBannerAppearance()
+        uiBundleBannerLabel.text = text
+        if let actionTitle {
+            uiBundleReloadButton.isHidden = false
+            var config = uiBundleReloadButton.configuration
+            config?.title = actionTitle
+            uiBundleReloadButton.configuration = config
+        } else {
+            uiBundleReloadButton.isHidden = true
+        }
+        if let actionAccessibilityLabel {
+            uiBundleReloadButton.accessibilityLabel = actionAccessibilityLabel
+        }
+        setUIBundleBannerVisible(true, animated: true)
+    }
+
+    private func setUIBundleBannerVisible(_ visible: Bool, animated: Bool) {
+        uiBundleBannerView.layer.removeAllAnimations()
+        if visible {
+            view.bringSubviewToFront(uiBundleBannerView)
+            if uiBundleBannerView.isHidden {
+                uiBundleBannerView.isHidden = false
+                if animated && !UIAccessibility.isReduceMotionEnabled {
+                    uiBundleBannerView.alpha = 0
+                    UIView.animate(withDuration: 0.18) {
+                        self.uiBundleBannerView.alpha = 1
+                    }
+                } else {
+                    uiBundleBannerView.alpha = 1
+                }
+            } else {
+                uiBundleBannerView.alpha = 1
+            }
+        } else if !uiBundleBannerView.isHidden {
+            if animated && !UIAccessibility.isReduceMotionEnabled {
+                UIView.animate(
+                    withDuration: 0.15,
+                    animations: {
+                        self.uiBundleBannerView.alpha = 0
+                    },
+                    completion: { [weak self] finished in
+                        guard let self, finished, self.uiBundleBannerView.alpha == 0 else { return }
+                        self.uiBundleBannerView.isHidden = true
+                    }
+                )
+            } else {
+                uiBundleBannerView.alpha = 0
+                uiBundleBannerView.isHidden = true
+            }
+        }
     }
 
     // MARK: - Zone A Bridge (impZoneA)
@@ -944,6 +1285,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
                 // Keep Zone A visible when reset is triggered from Settings.
                 await demoController.close()
             }
+            syncUIBundleBanner()
             return reply
 
         case .demoExit:
@@ -955,19 +1297,23 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             return (await uiBundleManager.status()).toJSONValue()
 
         case let .uiBundleCheck(manifestURL):
-            return (await performUIBundleCheck(manifestURL: manifestURL)).toJSONValue()
+            return (await performManualUIBundleCheck(manifestURL: manifestURL, showBannerFeedback: false)).toJSONValue()
 
         case let .uiBundleSetPinned(pinned):
             let updated = try await uiBundleManager.setPinnedToBundled(pinned)
             emitZoneAEvent(.uiBundleUpdated(status: updated))
-            if pinned && demoController.isActive {
-                await demoController.hotReloadActiveBundle(expectedVersion: updated.activeVersion)
+            if pinned {
+                clearUIBundleBannerAndPendingReload()
+                if demoController.isActive {
+                    await demoController.hotReloadActiveBundle(expectedVersion: updated.activeVersion)
+                }
             }
             return updated.toJSONValue()
 
         case .uiBundleReset:
             let updated = try await uiBundleManager.resetToBundled()
             emitZoneAEvent(.uiBundleUpdated(status: updated))
+            clearUIBundleBannerAndPendingReload()
             if demoController.isActive {
                 await demoController.hotReloadActiveBundle(expectedVersion: updated.activeVersion)
             }
@@ -1445,6 +1791,15 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         if reply.objectValue?["state"]?.stringValue == "opened" {
             activeZoneBStatusBar = demoController.statusBarAppearance
             showZoneB()
+            let status = await uiBundleManager.status()
+            if demoController.isActive {
+                uiBundleUpdateCoordinator.recordExternalStatus(
+                    status,
+                    isWebViewActive: true,
+                    loadedVersion: demoController.loadedUIVersion
+                )
+                syncUIBundleBanner()
+            }
         }
         return reply
     }
@@ -1575,6 +1930,12 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
 
     func embeddedDemoDidUpdateUIBundle(_ status: UIBundleStatus) {
         emitZoneAEvent(.uiBundleUpdated(status: status))
+        uiBundleUpdateCoordinator.recordExternalStatus(
+            status,
+            isWebViewActive: demoController.isActive,
+            loadedVersion: demoController.loadedUIVersion
+        )
+        syncUIBundleBanner()
     }
 
     // MARK: - InstanceViewManagerDelegate
@@ -1740,6 +2101,12 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
 
     func backgroundEngine(_ engine: BackgroundEngineController, didUpdateUIBundle status: UIBundleStatus) {
         emitZoneAEvent(.uiBundleUpdated(status: status))
+        uiBundleUpdateCoordinator.recordExternalStatus(
+            status,
+            isWebViewActive: demoController.isActive,
+            loadedVersion: demoController.loadedUIVersion
+        )
+        syncUIBundleBanner()
     }
 
     func backgroundEngineCurrentEnvironment(_ engine: BackgroundEngineController) -> NetworkEnvironment {

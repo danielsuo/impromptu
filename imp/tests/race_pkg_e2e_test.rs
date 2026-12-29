@@ -370,9 +370,10 @@ fn assert_only_host_owned_state(paths: &PkgPaths) {
 fn run_imp(cfg_path: &Path, args: &[&str]) -> Output {
     let imp_bin = agent_test_common::find_imp_binary();
     let cfg_root = cfg_path.parent().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
     Command::new(imp_bin)
         .env("XDG_CONFIG_HOME", cfg_root)
-        .env("XDG_STATE_HOME", agent_test_common::iso_state())
+        .env("XDG_STATE_HOME", state_dir.path())
         .env_remove("SOURCE_DATE_EPOCH")
         .arg("--config")
         .arg(cfg_path)

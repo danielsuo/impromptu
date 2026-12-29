@@ -875,7 +875,10 @@ function tryPatchMessageRow(
     if (im) {
       im.timestamp = b.createdAt;
       if (im.hasAttribute('data-full-time')) {
-        im.setAttribute('data-full-time', formatDate(b.createdAt, { style: 'long' }));
+        const full = formatDate(b.createdAt, { style: 'long' });
+        im.setAttribute('data-full-time', full);
+        const te = im.querySelector<HTMLElement>(':scope > .imp-message-header > .imp-message-time');
+        if (te) te.title = full;
       }
     } else if (gutter) {
       const iso = new Date(b.createdAt).toISOString();
@@ -990,11 +993,15 @@ export function renderStreamRow(
     } else {
       el.dataset['messageId'] = msg.id;
     }
-    el.append(txt, Object.assign(doc.createElement('time'), {
+    const auditTime = Object.assign(doc.createElement('time'), {
       className: 'swarm-audit-time',
       dateTime: new Date(msg.createdAt).toISOString(),
-      textContent: formatDate(msg.createdAt, { style: 'time' }),
-    }));
+      textContent: formatDate(msg.createdAt, { style: 'message', now: nowMs }),
+    });
+    auditTime.addEventListener('pointerenter', () => {
+      if (!auditTime.title) auditTime.title = formatDate(msg.createdAt, { style: 'long' });
+    }, { once: true });
+    el.append(txt, auditTime);
     return el;
   }
 
@@ -1097,7 +1104,10 @@ export function renderStreamRow(
     const stampFullTs = (): void => {
       if (!im.hasAttribute('data-full-time')) {
         const cur = mountedMessageMeta.get(article)?.msg ?? msg;
-        im.setAttribute('data-full-time', formatDate(cur.createdAt, { style: 'long' }));
+        const full = formatDate(cur.createdAt, { style: 'long' });
+        im.setAttribute('data-full-time', full);
+        const te = im.querySelector<HTMLElement>(':scope > .imp-message-header > .imp-message-time');
+        if (te) te.title = full;
       }
     };
     im.addEventListener('pointerenter', stampFullTs, { once: true });

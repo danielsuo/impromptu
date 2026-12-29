@@ -298,7 +298,7 @@ public struct UIBundleManifest: Codable, Equatable, Sendable {
         }
     }
 
-    fileprivate static func sha256Hex(_ data: Data) -> String {
+    static func sha256Hex(_ data: Data) -> String {
         let digest = SHA256.hash(data: data)
         return digest.map { String(format: "%02x", $0) }.joined()
     }
@@ -388,6 +388,9 @@ public struct UIBundleStatus: Equatable, Sendable {
     public let pinnedToBundled: Bool
     public let lastError: String?
     public let manifestURL: String?
+    /// Verified OTA bundle version staged on disk awaiting explicit user opt-in via
+    /// `activateStagedUpdate(...)` (never silently activated; persisted once applied).
+    public let pendingUpdateVersion: String?
 
     public init(
         activeSource: UIBundleSource,
@@ -395,7 +398,8 @@ public struct UIBundleStatus: Equatable, Sendable {
         bundledVersion: String,
         pinnedToBundled: Bool,
         lastError: String? = nil,
-        manifestURL: String? = nil
+        manifestURL: String? = nil,
+        pendingUpdateVersion: String? = nil
     ) {
         self.activeSource = activeSource
         self.activeVersion = activeVersion
@@ -403,6 +407,7 @@ public struct UIBundleStatus: Equatable, Sendable {
         self.pinnedToBundled = pinnedToBundled
         self.lastError = lastError
         self.manifestURL = manifestURL
+        self.pendingUpdateVersion = pendingUpdateVersion
     }
 
     public func toJSONValue() -> JSONValue {
@@ -417,6 +422,9 @@ public struct UIBundleStatus: Equatable, Sendable {
         }
         if let manifestURL, !manifestURL.isEmpty {
             obj["manifestUrl"] = .string(manifestURL)
+        }
+        if let pendingUpdateVersion, !pendingUpdateVersion.isEmpty {
+            obj["pendingUpdateVersion"] = .string(pendingUpdateVersion)
         }
         return .object(obj)
     }
@@ -446,12 +454,26 @@ public struct UIBundleCheckResult: Equatable, Sendable {
     }
 }
 
+/// Result of a conditional `ui-bundle-manifest.json` fetch (`ETag` / `If-None-Match`).
+public enum UIBundleManifestFetchResponse: Equatable, Sendable {
+    case modified(data: Data, etag: String?)
+    case notModified
+}
+
 /// Pluggable transport for downloading `ui-bundle-manifest.json` and bundle assets.
 public protocol UIBundleFetching: Sendable {
     func fetchData(from url: URL) async throws -> Data
+    func fetchManifest(from url: URL, ifNoneMatch etag: String?) async throws -> UIBundleManifestFetchResponse
 }
 
-/// Default `URLSession` fetcher that bypasses local HTTP cache and rejects non-200 responses.
+public extension UIBundleFetching {
+    func fetchManifest(from url: URL, ifNoneMatch etag: String?) async throws -> UIBundleManifestFetchResponse {
+        .modified(data: try await fetchData(from: url), etag: nil)
+    }
+}
+
+/// Default `URLSession` fetcher that bypasses local HTTP cache and accepts only HTTP 200
+/// (plus verified conditional HTTP 304 Not Modified on manifest checks).
 /// Per-task redirect guard blocking scheme downgrades (`https` -> `http`, including LAN/loopback
 /// under `NSAllowsLocalNetworking = true`) and cross-origin (`host`/`port`) redirects.
 private final class SameOriginBundleRedirectGuard: NSObject, URLSessionTaskDelegate, Sendable {
@@ -513,7 +535,27 @@ public struct URLSessionUIBundleFetcher: UIBundleFetching {
         return scheme == "https" ? 443 : 80
     }
 
-    public func fetchData(from url: URL) async throws -> Data {
+    /// Validates and trims an HTTP `ETag` (strong `"..."` or weak `W/"..."`) for safe persistence
+    /// and `If-None-Match` reuse, rejecting control bytes (CRLF injection), unquoted values,
+    /// embedded quotes, and oversized headers.
+    public static func sanitizeETag(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty,
+              trimmed.utf8.count <= ImpromptuConstants.maxUIBundleETagBytes,
+              trimmed.utf8.allSatisfy({ $0 >= 0x20 && $0 != 0x7F }),
+              StoreWire.stripETagQuotes(trimmed) != nil else {
+            return nil
+        }
+        return trimmed
+    }
+
+    /// Builds a cache-bypassing `GET` request, attaching `If-None-Match` only when `etag` passes
+    /// `sanitizeETag(_:)`.
+    public static func makeGETRequest(
+        url: URL,
+        ifNoneMatch etag: String? = nil
+    ) throws -> (request: URLRequest, sentETag: String?) {
         guard UIBundleManifest.isAllowedManifestURL(url.absoluteString) else {
             throw UIBundleError.insecureManifestURL("disallowed bundle fetch URL for \(url.lastPathComponent)")
         }
@@ -523,22 +565,79 @@ public struct URLSessionUIBundleFetcher: UIBundleFetching {
             timeoutInterval: ImpromptuConstants.uiBundleFetchTimeoutSeconds
         )
         request.httpMethod = "GET"
-        let (data, response) = try await session.data(for: request, delegate: Self.redirectGuard)
+        let sentETag = sanitizeETag(etag)
+        if let sentETag {
+            request.setValue(sentETag, forHTTPHeaderField: "If-None-Match")
+        }
+        return (request, sentETag)
+    }
+
+    /// Validates an HTTP manifest/asset response fail-closed, accepting `304 Not Modified` strictly
+    /// when `sentETag` was sent, the response stays on the same allowed origin, and any echoed
+    /// `ETag` weakly matches `sentETag`.
+    public static func interpretManifestResponse(
+        data: Data,
+        response: URLResponse,
+        requestURL: URL,
+        sentETag: String?
+    ) throws -> UIBundleManifestFetchResponse {
         guard let http = response as? HTTPURLResponse else {
-            throw UIBundleError.fetchFailed("non-HTTP response for \(url.lastPathComponent)")
+            throw UIBundleError.fetchFailed("non-HTTP response for \(requestURL.lastPathComponent)")
+        }
+        if http.statusCode == 304 {
+            guard let sentETag else {
+                throw UIBundleError.fetchFailed(
+                    "unexpected HTTP 304 without If-None-Match for \(requestURL.lastPathComponent)"
+                )
+            }
+            guard let finalURL = http.url, isSameAllowedOrigin(finalURL, as: requestURL) else {
+                throw UIBundleError.insecureManifestURL("response origin mismatch for \(requestURL.lastPathComponent)")
+            }
+            if let rawETag = http.value(forHTTPHeaderField: "ETag") {
+                let trimmed = rawETag.trimmingCharacters(in: .whitespaces)
+                if !trimmed.isEmpty, !StoreWire.weakETagsMatch(trimmed, sentETag) {
+                    throw UIBundleError.fetchFailed(
+                        "HTTP 304 ETag mismatch for \(requestURL.lastPathComponent)"
+                    )
+                }
+            }
+            return .notModified
         }
         if (300...399).contains(http.statusCode) {
             throw UIBundleError.insecureManifestURL(
-                "blocked cross-origin or cleartext redirect (HTTP \(http.statusCode)) for \(url.lastPathComponent)"
+                "blocked cross-origin or cleartext redirect (HTTP \(http.statusCode)) for \(requestURL.lastPathComponent)"
             )
         }
         guard http.statusCode == 200 else {
-            throw UIBundleError.fetchFailed("HTTP \(http.statusCode) for \(url.lastPathComponent)")
+            throw UIBundleError.fetchFailed("HTTP \(http.statusCode) for \(requestURL.lastPathComponent)")
         }
-        guard let finalURL = http.url, Self.isSameAllowedOrigin(finalURL, as: url) else {
-            throw UIBundleError.insecureManifestURL("response origin mismatch for \(url.lastPathComponent)")
+        guard let finalURL = http.url, isSameAllowedOrigin(finalURL, as: requestURL) else {
+            throw UIBundleError.insecureManifestURL("response origin mismatch for \(requestURL.lastPathComponent)")
         }
-        return data
+        return .modified(data: data, etag: sanitizeETag(http.value(forHTTPHeaderField: "ETag")))
+    }
+
+    public func fetchManifest(
+        from url: URL,
+        ifNoneMatch etag: String?
+    ) async throws -> UIBundleManifestFetchResponse {
+        let (request, sentETag) = try Self.makeGETRequest(url: url, ifNoneMatch: etag)
+        let (data, response) = try await session.data(for: request, delegate: Self.redirectGuard)
+        return try Self.interpretManifestResponse(
+            data: data,
+            response: response,
+            requestURL: url,
+            sentETag: sentETag
+        )
+    }
+
+    public func fetchData(from url: URL) async throws -> Data {
+        switch try await fetchManifest(from: url, ifNoneMatch: nil) {
+        case let .modified(data, _):
+            return data
+        case .notModified:
+            throw UIBundleError.fetchFailed("unexpected HTTP 304 for \(url.lastPathComponent)")
+        }
     }
 }
 
@@ -575,11 +674,19 @@ private struct UIBundlePersistedState: Codable, Equatable, Sendable {
     /// while a bundle pre-staged while Demo Mode is closed (`false`) is not falsely
     /// quarantined if iOS terminates the app before Demo Mode is ever opened.
     var pendingBootStarted: Bool?
+    /// Verified release version staged on disk (or `bundledVersion` for a remote rollback)
+    /// awaiting explicit user opt-in before swapping `ui-bundles/current`.
+    var stagedVersion: String?
     var pinnedToBundled: Bool
     var quarantinedVersions: [String]
     var lastError: String?
     var manifestURL: String?
     var lastDefaultManifestURL: String?
+    /// Last verified `HTTP 200` manifest `ETag`, scoped to `manifestETagURL` and
+    /// `manifestETagAppVersion` so conditional `If-None-Match` never crosses feeds or app upgrades.
+    var manifestETag: String?
+    var manifestETagURL: String?
+    var manifestETagAppVersion: String?
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion = "schema_version"
@@ -589,11 +696,15 @@ private struct UIBundlePersistedState: Codable, Equatable, Sendable {
         case previousVersion = "previous_version"
         case pendingBootVersion = "pending_boot_version"
         case pendingBootStarted = "pending_boot_started"
+        case stagedVersion = "staged_version"
         case pinnedToBundled = "pinned_to_bundled"
         case quarantinedVersions = "quarantined_versions"
         case lastError = "last_error"
         case manifestURL = "manifest_url"
         case lastDefaultManifestURL = "last_default_manifest_url"
+        case manifestETag = "manifest_etag"
+        case manifestETagURL = "manifest_etag_url"
+        case manifestETagAppVersion = "manifest_etag_app_version"
     }
 }
 
@@ -614,9 +725,18 @@ public actor UIBundleManager {
     private let requiredPublicKeyHex: String?
     private let defaultManifestURL: String?
     private let fetcher: UIBundleFetching
+    private struct InFlightCheck {
+        let id: UUID
+        let targetURL: String
+        let armBootWatchdog: Bool
+        let activateImmediately: Bool
+        let task: Task<UIBundleCheckResult, Never>
+    }
+
     private var bundledVersion: String
     private var state: UIBundlePersistedState
     private var initialized = false
+    private var inFlightCheck: InFlightCheck?
 
     public init(
         appSupportURL: URL,
@@ -646,11 +766,15 @@ public actor UIBundleManager {
             previousVersion: nil,
             pendingBootVersion: nil,
             pendingBootStarted: nil,
+            stagedVersion: nil,
             pinnedToBundled: false,
             quarantinedVersions: [],
             lastError: nil,
             manifestURL: validDefault,
-            lastDefaultManifestURL: validDefault
+            lastDefaultManifestURL: validDefault,
+            manifestETag: nil,
+            manifestETagURL: nil,
+            manifestETagAppVersion: nil
         )
     }
 
@@ -863,6 +987,16 @@ public actor UIBundleManager {
         return bundledURL?.path
     }
 
+    /// Returns the persisted verified manifest `ETag` (optionally scoped to `manifestURL`).
+    public func cachedManifestETag(for manifestURL: String? = nil) -> String? {
+        _ = status()
+        guard state.manifestETagAppVersion == appVersion else { return nil }
+        if let manifestURL, state.manifestETagURL != manifestURL {
+            return nil
+        }
+        return state.manifestETag
+    }
+
     /// Updates the default OTA manifest endpoint (e.g. `<connectedHost>/ui-bundle-manifest.json`).
     public func setDefaultManifestURL(_ rawURL: String?) throws {
         _ = try prepare()
@@ -874,41 +1008,131 @@ public actor UIBundleManager {
         } else {
             state.manifestURL = nil
         }
+        if state.manifestETagURL != state.manifestURL {
+            clearManifestETag()
+        }
         try persistState()
     }
 
-    /// Fetches `ui-bundle-manifest.json` from `manifestURL` (or configured host URL),
-    /// verifies every file's SHA-256 + optional Ed25519 signature in a staging dir,
+    /// Fetches `ui-bundle-manifest.json` from `manifestURL` (or configured host URL) using
+    /// conditional `If-None-Match` when a verified `ETag` is persisted for the same URL and app
+    /// version, verifies every file's SHA-256 + optional Ed25519 signature in a staging dir,
     /// and atomically activates `<Application Support>/ui-bundles/releases/<ui_version>/`.
-    /// Pass `armBootWatchdog: false` when pre-staging while the embedded UI `WKWebView`
-    /// is closed so an unrelated app termination before `beginBootAttempt(uiVersion:)`
-    /// does not falsely quarantine an unbooted release.
+    /// Concurrent calls for the same manifest URL coalesce onto the single in-flight check;
+    /// calls for a different URL wait for the active check to finish so state never interleaves.
+    /// Pass `activateImmediately: false` to stage the verified release on disk under
+    /// `releases/<ui_version>/` without swapping `ui-bundles/current` or changing `activeVersion`
+    /// until the user explicitly opts in via `activateStagedUpdate(armBootWatchdog:)`.
+    /// Pass `armBootWatchdog: false` when activating while the embedded UI `WKWebView` is closed
+    /// (or immediately before `beginBootAttempt(uiVersion:)`) so an unrelated app termination
+    /// before loading does not falsely quarantine an unbooted release.
     public func checkAndApply(
         manifestURL rawOverride: String? = nil,
-        armBootWatchdog: Bool = true
+        armBootWatchdog: Bool = true,
+        activateImmediately: Bool = true
     ) async -> UIBundleCheckResult {
         do {
             _ = try prepare()
         } catch {
             return UIBundleCheckResult(outcome: .rejected, status: currentStatus(), reason: "\(error)")
         }
+        while true {
+            if state.pinnedToBundled {
+                return UIBundleCheckResult(outcome: .pinned, status: currentStatus())
+            }
+            let targetRaw = (rawOverride?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+                ?? state.manifestURL
+            guard let targetRaw else {
+                return UIBundleCheckResult(
+                    outcome: .upToDate,
+                    status: currentStatus(),
+                    reason: "Using app-bundled Impromptu UI (pair a server for live UI updates)."
+                )
+            }
+            guard UIBundleManifest.isAllowedManifestURL(targetRaw), let manifestURL = URL(string: targetRaw) else {
+                return reject("Rejected insecure UI bundle manifest URL.")
+            }
+            if let existing = inFlightCheck {
+                if existing.targetURL == targetRaw,
+                   existing.activateImmediately == activateImmediately,
+                   !activateImmediately || existing.armBootWatchdog == armBootWatchdog {
+                    return await existing.task.value
+                }
+                _ = await existing.task.value
+                continue
+            }
+            let checkID = UUID()
+            let task = Task {
+                await self.performCheckAndApply(
+                    checkID: checkID,
+                    targetRaw: targetRaw,
+                    manifestURL: manifestURL,
+                    armBootWatchdog: armBootWatchdog,
+                    activateImmediately: activateImmediately
+                )
+            }
+            inFlightCheck = InFlightCheck(
+                id: checkID,
+                targetURL: targetRaw,
+                armBootWatchdog: armBootWatchdog,
+                activateImmediately: activateImmediately,
+                task: task
+            )
+            return await task.value
+        }
+    }
+
+    private func performCheckAndApply(
+        checkID: UUID,
+        targetRaw: String,
+        manifestURL: URL,
+        armBootWatchdog: Bool,
+        activateImmediately: Bool
+    ) async -> UIBundleCheckResult {
+        defer {
+            if inFlightCheck?.id == checkID {
+                inFlightCheck = nil
+            }
+        }
         if state.pinnedToBundled {
             return UIBundleCheckResult(outcome: .pinned, status: currentStatus())
         }
-        let targetRaw = (rawOverride?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
-            ?? state.manifestURL
-        guard let targetRaw else {
-            return UIBundleCheckResult(
-                outcome: .upToDate,
-                status: currentStatus(),
-                reason: "Using app-bundled Impromptu UI (pair a server for live UI updates)."
-            )
-        }
-        guard UIBundleManifest.isAllowedManifestURL(targetRaw), let manifestURL = URL(string: targetRaw) else {
-            return reject("Rejected insecure UI bundle manifest URL.")
-        }
+        let canUseETag = state.manifestETagURL == targetRaw
+            && state.manifestETagAppVersion == appVersion
+            && (state.pendingBootVersion == nil || state.pendingBootStarted == false)
+            && (!activateImmediately || state.stagedVersion == nil)
+        let sentETag = canUseETag ? URLSessionUIBundleFetcher.sanitizeETag(state.manifestETag) : nil
         do {
-            let manifestData = try await fetcher.fetchData(from: manifestURL)
+            let fetched = try await fetcher.fetchManifest(from: manifestURL, ifNoneMatch: sentETag)
+            if state.pinnedToBundled {
+                return UIBundleCheckResult(outcome: .pinned, status: currentStatus())
+            }
+            let manifestData: Data
+            let responseETag: String?
+            switch fetched {
+            case .notModified:
+                guard let sentETag else {
+                    return reject("Unexpected HTTP 304 Not Modified without If-None-Match.")
+                }
+                guard state.manifestETagURL == targetRaw,
+                      state.manifestETagAppVersion == appVersion,
+                      state.manifestETag == sentETag else {
+                    return UIBundleCheckResult(
+                        outcome: .upToDate,
+                        status: currentStatus(),
+                        reason: "UI bundle state changed during check; retry to refresh."
+                    )
+                }
+                if state.lastError != nil || state.manifestURL != targetRaw {
+                    state.manifestURL = targetRaw
+                    state.lastError = nil
+                    try persistState()
+                }
+                return UIBundleCheckResult(outcome: .upToDate, status: currentStatus())
+            case let .modified(data, rawETag):
+                manifestData = data
+                responseETag = URLSessionUIBundleFetcher.sanitizeETag(rawETag)
+            }
             guard UInt64(manifestData.count) <= ImpromptuConstants.maxUIBundleFileBytes else {
                 return reject("UI bundle manifest exceeds maximum size.")
             }
@@ -927,12 +1151,41 @@ public actor UIBundleManager {
             }
             if manifest.uiVersion == state.activeVersion &&
                 (state.pendingBootVersion == nil || state.pendingBootStarted == false) {
+                let hadStaged = state.stagedVersion != nil
+                state.stagedVersion = nil
                 state.manifestURL = targetRaw
                 state.lastError = nil
+                recordManifestETag(responseETag, for: targetRaw)
+                try persistState()
+                if hadStaged {
+                    pruneUnusedReleases()
+                }
+                return UIBundleCheckResult(outcome: .upToDate, status: currentStatus())
+            }
+            if !activateImmediately, manifest.uiVersion == state.activeVersion {
+                // Never overwrite the actively-booting release directory while its handshake runs.
+                return UIBundleCheckResult(outcome: .upToDate, status: currentStatus())
+            }
+            if !activateImmediately,
+               let staged = state.stagedVersion,
+               manifest.uiVersion == staged,
+               isStagedVersionValid(staged) {
+                state.manifestURL = targetRaw
+                state.lastError = nil
+                recordManifestETag(responseETag, for: targetRaw)
                 try persistState()
                 return UIBundleCheckResult(outcome: .upToDate, status: currentStatus())
             }
             if manifest.uiVersion == bundledVersion {
+                if !activateImmediately {
+                    state.stagedVersion = bundledVersion
+                    state.lastError = nil
+                    state.manifestURL = targetRaw
+                    recordManifestETag(responseETag, for: targetRaw)
+                    try persistState()
+                    pruneUnusedReleases()
+                    return UIBundleCheckResult(outcome: .updated, status: currentStatus())
+                }
                 // Switch active pointer back to the immutable bundled UI while preserving
                 // `state.quarantinedVersions` (unlike user-initiated `resetToBundled()`).
                 try pointCurrentToBundled()
@@ -941,8 +1194,10 @@ public actor UIBundleManager {
                 state.previousVersion = nil
                 state.pendingBootVersion = nil
                 state.pendingBootStarted = nil
+                state.stagedVersion = nil
                 state.lastError = nil
                 state.manifestURL = targetRaw
+                recordManifestETag(responseETag, for: targetRaw)
                 try persistState()
                 pruneUnusedReleases()
                 return UIBundleCheckResult(outcome: .updated, status: currentStatus())
@@ -968,14 +1223,35 @@ public actor UIBundleManager {
                 fetchedFiles[rel] = data
             }
 
-            try stageAndActivate(
-                manifest: manifest,
-                manifestBytes: manifestData,
-                files: fetchedFiles,
-                armBootWatchdog: armBootWatchdog
-            )
-            state.manifestURL = targetRaw
-            try persistState()
+            if state.pinnedToBundled {
+                return UIBundleCheckResult(outcome: .pinned, status: currentStatus())
+            }
+            if activateImmediately {
+                try stageAndActivate(
+                    manifest: manifest,
+                    manifestBytes: manifestData,
+                    files: fetchedFiles,
+                    armBootWatchdog: armBootWatchdog
+                )
+                state.manifestURL = targetRaw
+                recordManifestETag(responseETag, for: targetRaw)
+                try persistState()
+            } else {
+                if manifest.uiVersion == state.activeVersion {
+                    return UIBundleCheckResult(outcome: .upToDate, status: currentStatus())
+                }
+                _ = try stageVerifiedRelease(
+                    manifest: manifest,
+                    manifestBytes: manifestData,
+                    files: fetchedFiles
+                )
+                state.stagedVersion = manifest.uiVersion
+                state.lastError = nil
+                state.manifestURL = targetRaw
+                recordManifestETag(responseETag, for: targetRaw)
+                try persistState()
+                pruneUnusedReleases()
+            }
             return UIBundleCheckResult(outcome: .updated, status: currentStatus())
         } catch {
             return reject("\(error)")
@@ -991,6 +1267,81 @@ public actor UIBundleManager {
         armBootWatchdog: Bool = true
     ) throws {
         _ = try prepare()
+        let destRelease = try stageVerifiedRelease(
+            manifest: manifest,
+            manifestBytes: manifestBytes,
+            files: files
+        )
+        try activateReleaseDirectory(destRelease, version: manifest.uiVersion, armBootWatchdog: armBootWatchdog)
+        clearManifestETag()
+        try persistState()
+        pruneUnusedReleases()
+    }
+
+    /// Re-verifies and atomically activates the user-opted-in `stagedVersion`, persisting it as
+    /// the active bundle in `state.json` so every subsequent launch boots it automatically
+    /// (falling back only if the 5 s boot watchdog fails). Returns `nil` when nothing is staged.
+    public func activateStagedUpdate(armBootWatchdog: Bool = false) throws -> UIBundleStatus? {
+        _ = try prepare()
+        if state.pinnedToBundled {
+            throw UIBundleError.invalidManifest("UI bundle is pinned to bundled version")
+        }
+        guard let staged = state.stagedVersion else {
+            return nil
+        }
+        if staged == bundledVersion {
+            try pointCurrentToBundled()
+            state.activeSource = .bundled
+            state.activeVersion = bundledVersion
+            state.previousVersion = nil
+            state.pendingBootVersion = nil
+            state.pendingBootStarted = nil
+            state.stagedVersion = nil
+            state.lastError = nil
+            try persistState()
+            pruneUnusedReleases()
+            return currentStatus()
+        }
+        if state.quarantinedVersions.contains(staged) {
+            let err = UIBundleError.quarantinedVersion(staged)
+            state.stagedVersion = nil
+            state.lastError = "\(err)"
+            clearManifestETag()
+            try? persistState()
+            pruneUnusedReleases()
+            throw err
+        }
+        let stagedDir = releaseURL(for: staged)
+        do {
+            let verified = try Self.verifyBundleDirectory(
+                stagedDir,
+                currentAppVersion: appVersion,
+                requiredPublicKeyHex: requiredPublicKeyHex
+            )
+            guard verified.uiVersion == staged else {
+                throw UIBundleError.integrityFailure(
+                    "staged bundle version mismatch: expected '\(staged)', got '\(verified.uiVersion)'"
+                )
+            }
+        } catch {
+            state.stagedVersion = nil
+            state.lastError = "\(error)"
+            clearManifestETag()
+            try? persistState()
+            pruneUnusedReleases()
+            throw error
+        }
+        try activateReleaseDirectory(stagedDir, version: staged, armBootWatchdog: armBootWatchdog)
+        try persistState()
+        pruneUnusedReleases()
+        return currentStatus()
+    }
+
+    private func stageVerifiedRelease(
+        manifest: UIBundleManifest,
+        manifestBytes: Data?,
+        files: [String: Data]
+    ) throws -> URL {
         if state.pinnedToBundled {
             throw UIBundleError.invalidManifest("UI bundle is pinned to bundled version")
         }
@@ -1040,11 +1391,19 @@ public actor UIBundleManager {
             try fm.removeItem(at: destRelease)
         }
         try fm.moveItem(at: stagingURL, to: destRelease)
+        return destRelease
+    }
+
+    private func activateReleaseDirectory(
+        _ destRelease: URL,
+        version: String,
+        armBootWatchdog: Bool
+    ) throws {
         // Only promote a boot-confirmed hot-reload release to `previousVersion` so repeated
         // unconfirmed updates (e.g. while Demo is closed) never clobber or prune the LKG release.
         let prevHot: String?
         if state.activeSource == .hotReload,
-           state.activeVersion != manifest.uiVersion,
+           state.activeVersion != version,
            state.pendingBootVersion == nil {
             prevHot = state.activeVersion
         } else {
@@ -1055,12 +1414,11 @@ public actor UIBundleManager {
 
         state.previousVersion = prevHot
         state.activeSource = .hotReload
-        state.activeVersion = manifest.uiVersion
-        state.pendingBootVersion = manifest.uiVersion
+        state.activeVersion = version
+        state.pendingBootVersion = version
         state.pendingBootStarted = armBootWatchdog
+        state.stagedVersion = nil
         state.lastError = nil
-        try persistState()
-        pruneUnusedReleases()
     }
 
     /// Arms the crash-recovery watchdog when `WKWebView` begins loading a pre-staged
@@ -1106,7 +1464,11 @@ public actor UIBundleManager {
         }
         state.pendingBootVersion = nil
         state.pendingBootStarted = nil
+        if let bad, state.stagedVersion == bad {
+            state.stagedVersion = nil
+        }
         state.lastError = reason
+        clearManifestETag()
 
         if !state.pinnedToBundled,
            let prev = state.previousVersion,
@@ -1122,6 +1484,9 @@ public actor UIBundleManager {
                 state.activeSource = .hotReload
                 state.activeVersion = prev
                 state.previousVersion = nil
+                if state.stagedVersion == prev {
+                    state.stagedVersion = nil
+                }
                 try persistState()
                 pruneUnusedReleases()
                 return currentStatus()
@@ -1132,6 +1497,9 @@ public actor UIBundleManager {
         state.activeSource = .bundled
         state.activeVersion = bundledVersion
         state.previousVersion = nil
+        if state.stagedVersion == bundledVersion {
+            state.stagedVersion = nil
+        }
         try persistState()
         pruneUnusedReleases()
         return currentStatus()
@@ -1147,8 +1515,13 @@ public actor UIBundleManager {
             state.activeVersion = bundledVersion
             state.pendingBootVersion = nil
             state.pendingBootStarted = nil
+            state.stagedVersion = nil
+            clearManifestETag()
         }
         try persistState()
+        if pinned {
+            pruneUnusedReleases()
+        }
         return currentStatus()
     }
 
@@ -1161,8 +1534,10 @@ public actor UIBundleManager {
         state.previousVersion = nil
         state.pendingBootVersion = nil
         state.pendingBootStarted = nil
+        state.stagedVersion = nil
         state.quarantinedVersions = []
         state.lastError = nil
+        clearManifestETag()
         try persistState()
         pruneUnusedReleases()
         return currentStatus()
@@ -1208,7 +1583,20 @@ public actor UIBundleManager {
                 state.previousVersion = nil
                 state.pendingBootVersion = nil
                 state.pendingBootStarted = nil
+                state.stagedVersion = nil
                 state.lastError = nil
+                clearManifestETag()
+            } else if let sanitized = URLSessionUIBundleFetcher.sanitizeETag(state.manifestETag),
+                      state.manifestETagURL == state.manifestURL,
+                      state.manifestETagAppVersion == appVersion {
+                state.manifestETag = sanitized
+            } else {
+                clearManifestETag()
+            }
+            if let staged = state.stagedVersion, !isStagedVersionValid(staged) {
+                state.stagedVersion = nil
+                clearManifestETag()
+                pruneUnusedReleases()
             }
         } else {
             state.bundledVersion = bundledVersion
@@ -1224,6 +1612,10 @@ public actor UIBundleManager {
             try pointCurrentToBundled()
             state.activeSource = .bundled
             state.activeVersion = bundledVersion
+            if state.stagedVersion == bundledVersion {
+                state.stagedVersion = nil
+                clearManifestETag()
+            }
             try persistState()
             return
         }
@@ -1247,6 +1639,44 @@ public actor UIBundleManager {
         return UIBundleCheckResult(outcome: .rejected, status: currentStatus(), reason: message)
     }
 
+    private func recordManifestETag(_ etag: String?, for manifestURL: String) {
+        if let sanitized = URLSessionUIBundleFetcher.sanitizeETag(etag) {
+            state.manifestETag = sanitized
+            state.manifestETagURL = manifestURL
+            state.manifestETagAppVersion = appVersion
+        } else {
+            clearManifestETag()
+        }
+    }
+
+    private func clearManifestETag() {
+        state.manifestETag = nil
+        state.manifestETagURL = nil
+        state.manifestETagAppVersion = nil
+    }
+
+    private func isStagedVersionValid(_ staged: String) -> Bool {
+        guard !state.pinnedToBundled,
+              staged != state.activeVersion,
+              !state.quarantinedVersions.contains(staged) else {
+            return false
+        }
+        if staged == bundledVersion {
+            return true
+        }
+        guard UIBundleManifest.isValidUIVersion(staged) else {
+            return false
+        }
+        guard let verified = try? Self.verifyBundleDirectory(
+            releaseURL(for: staged),
+            currentAppVersion: appVersion,
+            requiredPublicKeyHex: requiredPublicKeyHex
+        ) else {
+            return false
+        }
+        return verified.uiVersion == staged
+    }
+
     private func currentStatus() -> UIBundleStatus {
         UIBundleStatus(
             activeSource: state.activeSource,
@@ -1254,7 +1684,8 @@ public actor UIBundleManager {
             bundledVersion: bundledVersion,
             pinnedToBundled: state.pinnedToBundled,
             lastError: state.lastError,
-            manifestURL: state.manifestURL
+            manifestURL: state.manifestURL,
+            pendingUpdateVersion: state.stagedVersion
         )
     }
 
@@ -1309,6 +1740,7 @@ public actor UIBundleManager {
         if state.activeSource == .hotReload { keep.insert(state.activeVersion) }
         if let prev = state.previousVersion { keep.insert(prev) }
         if let pending = state.pendingBootVersion { keep.insert(pending) }
+        if let staged = state.stagedVersion, staged != bundledVersion { keep.insert(staged) }
         for name in entries where !keep.contains(name) {
             try? fm.removeItem(at: releasesDir.appendingPathComponent(name))
         }
@@ -1354,6 +1786,402 @@ public actor UIBundleManager {
         }
         let digest = hasher.finalize()
         return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+/// The three supported OTA UI bundle check triggers (zero background polling timers).
+public enum UIBundleUpdateTrigger: String, Equatable, Sendable {
+    case coldLaunch = "cold_launch"
+    case foreground
+    case manual
+}
+
+/// Reason an unattended OTA UI bundle check was skipped without touching the network.
+public enum UIBundleCheckSkipReason: String, Equatable, Sendable {
+    case autoCheckDisabled = "auto_check_disabled"
+    case coldLaunchAlreadyTriggered = "cold_launch_already_triggered"
+    case cooldownActive = "cooldown_active"
+    case offline
+}
+
+/// Result returned by `UIBundleUpdateCoordinator.triggerCheck(...)`.
+public enum UIBundleUpdateDecision: Equatable, Sendable {
+    case skipped(UIBundleCheckSkipReason)
+    case completed(result: UIBundleCheckResult, deduplicated: Bool, pendingReloadVersion: String?)
+}
+
+/// User-facing status for manual "Check for UI Update" feedback and deferred-reload prompts.
+public enum UIBundleInlineStatus: Equatable, Sendable {
+    case idle
+    case checking
+    case upToDate(version: String)
+    case updateReady(version: String)
+    case pinned(version: String)
+    case error(message: String)
+
+    public var displayText: String? {
+        switch self {
+        case .idle:
+            return nil
+        case .checking:
+            return "Checking…"
+        case let .upToDate(version):
+            return "Up to date (\(version))"
+        case .updateReady:
+            return "UI update ready — Reload"
+        case let .pinned(version):
+            return "Pinned to bundled UI (\(version))"
+        case let .error(message):
+            return message
+        }
+    }
+}
+
+/// Coordinates the 3 OTA UI bundle check triggers (cold launch, foreground with a 60 s wall-clock
+/// cooldown, and manual cooldown-bypassing check), deduplicates concurrent in-flight checks, and
+/// stages verified updates for explicit user opt-in (never silently activating or force-reloading
+/// a live `WKWebView` mid-session; once applied via `applyPendingUpdate`, persisted on disk for
+/// all subsequent launches with boot-watchdog rollback only on boot failure).
+///
+/// Uses wall-clock milliseconds (`EpochClock.nowMs`) rather than `ProcessInfo.systemUptime`
+/// because `systemUptime` pauses during iOS deep sleep.
+@MainActor
+public final class UIBundleUpdateCoordinator {
+    private struct InFlight {
+        let id: UUID
+        let manifestURL: String?
+        let generation: UInt64
+        let task: Task<UIBundleCheckResult, Never>
+    }
+
+    private let manager: UIBundleManager
+    private let channelConfig: UIBundleChannelConfig
+    public let cooldownSeconds: TimeInterval
+    private let nowMs: @Sendable () -> Int64
+    private var inFlight: InFlight?
+    private var isApplyingUpdate = false
+    private var stateGeneration: UInt64 = 0
+
+    public private(set) var lastCheckedAtMs: Int64?
+    public private(set) var didTriggerColdLaunch = false
+    public private(set) var pendingReloadVersion: String?
+    public private(set) var isReloadBannerDismissed = false
+    public private(set) var inlineStatus: UIBundleInlineStatus = .idle
+
+    public var isCheckInFlight: Bool {
+        inFlight != nil
+    }
+
+    /// Version to display in the quiet non-blocking reload pill, or `nil` when none is pending
+    /// or the user dismissed the current version's pill.
+    public var visibleReloadBannerVersion: String? {
+        isReloadBannerDismissed ? nil : pendingReloadVersion
+    }
+
+    public init(
+        manager: UIBundleManager,
+        channelConfig: UIBundleChannelConfig,
+        cooldownSeconds: TimeInterval = ImpromptuConstants.uiBundleAutoCheckMinIntervalSeconds,
+        nowMs: @escaping @Sendable () -> Int64 = { EpochClock.nowMs() }
+    ) {
+        self.manager = manager
+        self.channelConfig = channelConfig
+        let maxCooldownSeconds = Double(Int64.max / 2_000)
+        if cooldownSeconds.isNaN || cooldownSeconds <= 0 {
+            self.cooldownSeconds = 0
+        } else {
+            self.cooldownSeconds = min(cooldownSeconds, maxCooldownSeconds)
+        }
+        self.nowMs = nowMs
+    }
+
+    /// Evaluates `trigger`, stages any verified update with `activateImmediately: false` (never
+    /// silently activating or reloading the WebView), and records `pendingReloadVersion` until the
+    /// user explicitly opts in via `applyPendingUpdate(onActivated:)`.
+    public func triggerCheck(
+        _ trigger: UIBundleUpdateTrigger,
+        manifestURL: String? = nil,
+        isOnline: Bool = true,
+        isWebViewActive: @escaping @MainActor () -> Bool,
+        loadedVersion: @escaping @MainActor () -> String? = { nil }
+    ) async -> UIBundleUpdateDecision {
+        let effectiveOverride = (manifestURL?.trimmingCharacters(in: .whitespacesAndNewlines))
+            .flatMap { $0.isEmpty ? nil : $0 }
+        let targetManifest: String?
+
+        switch trigger {
+        case .coldLaunch, .foreground:
+            guard channelConfig.autoCheckEnabled else {
+                return .skipped(.autoCheckDisabled)
+            }
+            if let existing = inFlight {
+                if trigger == .coldLaunch {
+                    didTriggerColdLaunch = true
+                }
+                let result = await existing.task.value
+                await finishInFlight(
+                    id: existing.id,
+                    result: result,
+                    isWebViewActive: isWebViewActive,
+                    loadedVersion: loadedVersion,
+                    forceShowBanner: false
+                )
+                return .completed(
+                    result: result,
+                    deduplicated: true,
+                    pendingReloadVersion: pendingReloadVersion
+                )
+            }
+            let now = nowMs()
+            if trigger == .coldLaunch {
+                guard !didTriggerColdLaunch else {
+                    return .skipped(.coldLaunchAlreadyTriggered)
+                }
+                guard isOnline else {
+                    return .skipped(.offline)
+                }
+            } else {
+                let cooldownMs = Int64((cooldownSeconds * 1_000.0).rounded(.towardZero))
+                if let last = lastCheckedAtMs, now >= last, now - last < cooldownMs {
+                    return .skipped(.cooldownActive)
+                }
+                guard isOnline else {
+                    return .skipped(.offline)
+                }
+            }
+            didTriggerColdLaunch = true
+            lastCheckedAtMs = now
+            targetManifest = effectiveOverride ?? channelConfig.defaultManifestURL
+
+        case .manual:
+            while let existing = inFlight {
+                if effectiveOverride == nil || effectiveOverride == existing.manifestURL {
+                    inlineStatus = .checking
+                    let result = await existing.task.value
+                    await finishInFlight(
+                        id: existing.id,
+                        result: result,
+                        isWebViewActive: isWebViewActive,
+                        loadedVersion: loadedVersion,
+                        forceShowBanner: true
+                    )
+                    if result.outcome != .rejected, let pending = pendingReloadVersion {
+                        isReloadBannerDismissed = false
+                        inlineStatus = .updateReady(version: pending)
+                    }
+                    return .completed(
+                        result: result,
+                        deduplicated: true,
+                        pendingReloadVersion: pendingReloadVersion
+                    )
+                }
+                let prior = await existing.task.value
+                await finishInFlight(
+                    id: existing.id,
+                    result: prior,
+                    isWebViewActive: isWebViewActive,
+                    loadedVersion: loadedVersion,
+                    forceShowBanner: false
+                )
+            }
+            didTriggerColdLaunch = true
+            lastCheckedAtMs = nowMs()
+            inlineStatus = .checking
+            targetManifest = effectiveOverride
+        }
+
+        let checkID = UUID()
+        let manager = self.manager
+        let task = Task {
+            await manager.checkAndApply(
+                manifestURL: targetManifest,
+                armBootWatchdog: false,
+                activateImmediately: false
+            )
+        }
+        inFlight = InFlight(
+            id: checkID,
+            manifestURL: targetManifest,
+            generation: stateGeneration,
+            task: task
+        )
+        let result = await task.value
+        await finishInFlight(
+            id: checkID,
+            result: result,
+            isWebViewActive: isWebViewActive,
+            loadedVersion: loadedVersion,
+            forceShowBanner: trigger == .manual
+        )
+        if trigger == .manual, result.outcome != .rejected, let pending = pendingReloadVersion {
+            isReloadBannerDismissed = false
+            inlineStatus = .updateReady(version: pending)
+        }
+        return .completed(
+            result: result,
+            deduplicated: false,
+            pendingReloadVersion: pendingReloadVersion
+        )
+    }
+
+    /// Reconciles `pendingReloadVersion` after an out-of-band bundle status change (e.g.
+    /// launch hydration, `BGProcessingTask` pre-stage, boot-ready confirmation, or rollback).
+    public func recordExternalStatus(
+        _ status: UIBundleStatus,
+        isWebViewActive: Bool,
+        loadedVersion: String?
+    ) {
+        guard !status.pinnedToBundled else {
+            clearPendingReload()
+            return
+        }
+        if let pending = status.pendingUpdateVersion {
+            setPendingReload(version: pending, forceShow: false)
+        } else if isWebViewActive, let loadedVersion, status.activeVersion != loadedVersion {
+            setPendingReload(version: status.activeVersion, forceShow: false)
+        } else {
+            clearPendingReload()
+        }
+    }
+
+    /// Hides the update/reload pill for the currently staged version while keeping it staged on
+    /// disk (unactivated) until the user opts in via menu, manual check, or a later launch.
+    public func dismissReloadBanner() {
+        guard pendingReloadVersion != nil else { return }
+        isReloadBannerDismissed = true
+    }
+
+    /// Clears transient manual-check feedback (`upToDate`, `pinned`, `error`), restoring
+    /// `updateReady` if a verified update is still waiting for user opt-in.
+    public func dismissTransientStatus() {
+        switch inlineStatus {
+        case .upToDate, .pinned, .error:
+            inlineStatus = pendingReloadVersion.map { .updateReady(version: $0) } ?? .idle
+        case .idle, .checking, .updateReady:
+            break
+        }
+    }
+
+    /// Clears any pending update/reload version (e.g. after applying, resetting, or pinning).
+    public func clearPendingReload() {
+        stateGeneration &+= 1
+        pendingReloadVersion = nil
+        isReloadBannerDismissed = false
+        if case .updateReady = inlineStatus {
+            inlineStatus = .idle
+        }
+    }
+
+    /// Activates and persists the staged update on disk only when the user explicitly opts in,
+    /// then invokes `onActivated` (e.g. to reload the live `WKWebView` and arm its boot watchdog).
+    @discardableResult
+    public func applyPendingUpdate(
+        onActivated: @MainActor (UIBundleStatus) async -> Void
+    ) async -> UIBundleStatus? {
+        guard !isApplyingUpdate, let expected = pendingReloadVersion else { return nil }
+        isApplyingUpdate = true
+        stateGeneration &+= 1
+        defer { isApplyingUpdate = false }
+        do {
+            let activated: UIBundleStatus
+            if let promoted = try await manager.activateStagedUpdate(armBootWatchdog: false) {
+                activated = promoted
+            } else {
+                let current = await manager.status()
+                guard current.activeVersion == expected else {
+                    clearPendingReload()
+                    return nil
+                }
+                activated = current
+            }
+            clearPendingReload()
+            inlineStatus = .upToDate(version: activated.activeVersion)
+            await onActivated(activated)
+            return activated
+        } catch {
+            let current = await manager.status()
+            if let staged = current.pendingUpdateVersion {
+                pendingReloadVersion = staged
+            } else {
+                clearPendingReload()
+            }
+            inlineStatus = .error(message: "\(error)")
+            return nil
+        }
+    }
+
+    private func finishInFlight(
+        id: UUID,
+        result: UIBundleCheckResult,
+        isWebViewActive: @MainActor () -> Bool,
+        loadedVersion: @MainActor () -> String?,
+        forceShowBanner: Bool
+    ) async {
+        guard let active = inFlight, active.id == id else { return }
+        inFlight = nil
+        var effectiveResult = result
+        if active.generation != stateGeneration {
+            let genBeforeRefresh = stateGeneration
+            let fresh = await manager.status()
+            guard stateGeneration == genBeforeRefresh, !isApplyingUpdate else {
+                if case .checking = inlineStatus {
+                    inlineStatus = .idle
+                }
+                return
+            }
+            effectiveResult = UIBundleCheckResult(
+                outcome: fresh.pinnedToBundled ? .pinned : result.outcome,
+                status: fresh,
+                reason: result.reason
+            )
+        }
+        recordCheckResult(
+            effectiveResult,
+            isWebViewActive: isWebViewActive(),
+            loadedVersion: loadedVersion(),
+            forceShowBanner: forceShowBanner
+        )
+    }
+
+    private func recordCheckResult(
+        _ result: UIBundleCheckResult,
+        isWebViewActive: Bool,
+        loadedVersion: String?,
+        forceShowBanner: Bool
+    ) {
+        switch result.outcome {
+        case .updated, .upToDate:
+            if let staged = result.status.pendingUpdateVersion {
+                setPendingReload(version: staged, forceShow: forceShowBanner)
+            } else if isWebViewActive,
+                      let loadedVersion,
+                      loadedVersion != result.status.activeVersion {
+                setPendingReload(version: result.status.activeVersion, forceShow: forceShowBanner)
+            } else {
+                clearPendingReload()
+                inlineStatus = .upToDate(version: result.status.activeVersion)
+            }
+        case .pinned:
+            clearPendingReload()
+            inlineStatus = .pinned(version: result.status.bundledVersion)
+        case .rolledBack:
+            if let staged = result.status.pendingUpdateVersion {
+                pendingReloadVersion = staged
+            } else {
+                clearPendingReload()
+            }
+            inlineStatus = .error(message: result.reason ?? "Reverted to \(result.status.activeVersion).")
+        case .rejected:
+            inlineStatus = .error(message: result.reason ?? "UI update check failed.")
+        }
+    }
+
+    private func setPendingReload(version: String, forceShow: Bool) {
+        if pendingReloadVersion != version || forceShow {
+            isReloadBannerDismissed = false
+        }
+        pendingReloadVersion = version
+        inlineStatus = .updateReady(version: version)
     }
 }
 

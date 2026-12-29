@@ -177,6 +177,7 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
     private var lifecycleBusy = false
 
     private(set) var isActive = false
+    private(set) var loadedUIVersion: String?
     private(set) var statusBarAppearance: StatusBarAppearance?
 
     init(
@@ -357,6 +358,7 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
         currentLoadCommitted = false
         loadGeneration &+= 1
         isActive = false
+        loadedUIVersion = nil
         statusBarAppearance = nil
         impHostGate = nil
         demoServerURL = nil
@@ -715,6 +717,7 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
         let gen = loadGeneration
         bootWatchdogTask?.cancel()
         currentLoadCommitted = false
+        loadedUIVersion = expectedVersion
         let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
         currentNavigation = webView.load(request)
 
@@ -777,7 +780,6 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
                 return
             }
             if let rolledBack = try? await self.uiBundleManager.rollback(reason: reason) {
-                self.delegate?.embeddedDemoDidUpdateUIBundle(rolledBack)
                 if self.sessionEpoch == epoch,
                    self.isActive,
                    let activeSession = self.session,
@@ -786,6 +788,7 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
                 } else {
                     self.clearSnapshotOverlay(animated: false)
                 }
+                self.delegate?.embeddedDemoDidUpdateUIBundle(rolledBack)
             } else {
                 self.clearSnapshotOverlay(animated: false)
             }

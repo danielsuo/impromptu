@@ -13,6 +13,7 @@
 #                         Expects <base>/download/<tag>/<file> and <base>/latest/download/<file>
 #   IMP_SKIP_DEPS         Set to 1/true to skip prerequisite installation
 #   IMP_NO_MODIFY_PATH    Set to 1/true to skip updating shell profile PATH
+#   IMP_NO_SETUP          Set to 1/true to skip automatic first-time `imp setup`
 #   GITHUB_TOKEN/GH_TOKEN Optional token for private-repo GitHub API release downloads
 #                         (used only when IMP_RELEASE_BASE_URL is unset; never placed in argv)
 
@@ -79,6 +80,7 @@ Core install options:
   -y, --yes             Run non-interactively (assume yes; never block on interactive prompts)
   --skip-deps           Skip checking/installing host packages via package manager
   --no-modify-path      Do not update shell profile files to add install dir to PATH
+  --no-setup            Skip automatic interactive 'imp setup' on first-time install
   -h, --help            Show this help message
 
 Optional local-hosting add-ons (never enabled unless passed):
@@ -107,6 +109,7 @@ Environment variables:
                         <base>/download/<tag>/<asset> and <base>/latest/download/<asset>
   IMP_SKIP_DEPS         Set to 1 or true to skip package-manager prerequisite installs
   IMP_NO_MODIFY_PATH    Set to 1 or true to leave shell profiles untouched
+  IMP_NO_SETUP          Set to 1 or true to skip automatic first-time 'imp setup'
   GITHUB_TOKEN          Optional GitHub token for private-repo downloads (or GH_TOKEN);
                         ignored when IMP_RELEASE_BASE_URL is set.
 EOF
@@ -1338,9 +1341,36 @@ supports_imp_setup() {
   "${sis_bin}" setup --help 2>/dev/null | grep -q 'tailscale'
 }
 
+supports_imp_guided_setup() {
+  sigs_bin="$1"
+  "${sigs_bin}" setup --help 2>/dev/null | grep -Fq -- '--non-interactive'
+}
+
 supports_imp_pair() {
   sip_bin="$1"
   "${sip_bin}" pair --help >/dev/null 2>&1
+}
+
+has_existing_config() {
+  [ -n "${IMP_CFG_PATH}" ] && { [ -e "${IMP_CFG_PATH}" ] || [ -L "${IMP_CFG_PATH}" ]; }
+}
+
+has_interactive_tty() {
+  # Probe opening /dev/tty as well as -r: /dev/tty is typically mode 0666 even
+  # when a process has no controlling terminal (open fails with ENXIO).
+  [ -t 1 ] && [ -r /dev/tty ] && (: </dev/tty) 2>/dev/null
+}
+
+should_auto_run_setup() {
+  sars_had_config="$1"
+  sars_no_setup="$2"
+  sars_has_addons="$3"
+  [ "${sars_had_config}" = "0" ] \
+    && [ "${sars_no_setup}" = "0" ] \
+    && [ "${sars_has_addons}" = "0" ] \
+    && [ "${IMP_ASSUME_YES}" = "0" ] \
+    && [ -z "${CI:-}" ] \
+    && has_interactive_tty
 }
 
 toml_escape_basic() {
@@ -1444,6 +1474,7 @@ print_dry_run_plan() {
   shift 9
   pdr_https_port="${1:-${IMP_DEFAULT_HTTPS_PORT}}"
   pdr_pair="${2:-0}"
+  pdr_no_setup="${3:-0}"
 
   resolve_user_paths
   log "[dry-run] Target platform: ${IMP_TARGET}"
@@ -1502,6 +1533,21 @@ print_dry_run_plan() {
   fi
   if [ "${pdr_pair}" = "1" ]; then
     log "[dry-run] Optional add-on (pair): run '${pdr_install_dir}/imp pair' after setup on an interactive TTY (skipped on --yes or non-TTY)"
+  fi
+  pdr_had_config=0
+  if has_existing_config; then
+    pdr_had_config=1
+  fi
+  pdr_has_addons=0
+  if [ "${pdr_with_service}" = "1" ] || [ "${pdr_with_tailscale}" = "1" ] || [ "${pdr_pair}" = "1" ]; then
+    pdr_has_addons=1
+  fi
+  if should_auto_run_setup "${pdr_had_config}" "${pdr_no_setup}" "${pdr_has_addons}"; then
+    log "[dry-run] Setup: run '${pdr_install_dir}/imp setup </dev/tty' (first-time interactive setup)"
+  elif [ "${pdr_had_config}" = "1" ]; then
+    log "[dry-run] Setup: skip automatic 'imp setup' (existing config)"
+  else
+    log "[dry-run] Setup: skip automatic 'imp setup' (non-interactive, CI, opt-out, or explicit add-ons)"
   fi
   log "[dry-run] No files or host services were modified."
 }
@@ -1643,6 +1689,7 @@ main() {
   m_dry_run=0
   m_skip_deps=0
   m_no_modify_path=0
+  m_no_setup=0
 
   [ -n "${IMP_VERSION:-}" ] && m_version_set=1
   [ -n "${IMP_PORT:-}" ] && m_port_set=1
@@ -1676,6 +1723,9 @@ main() {
   fi
   if is_truthy "${IMP_NO_MODIFY_PATH:-}"; then
     m_no_modify_path=1
+  fi
+  if is_truthy "${IMP_NO_SETUP:-}"; then
+    m_no_setup=1
   fi
 
   while [ $# -gt 0 ]; do
@@ -1776,6 +1826,10 @@ main() {
         m_no_modify_path=1
         shift
         ;;
+      --no-setup)
+        m_no_setup=1
+        shift
+        ;;
       -h|--help)
         usage
         exit 0
@@ -1856,7 +1910,7 @@ main() {
       "${m_install_dir}" "${m_from_source}" "${m_local_src}" \
       "${m_version}" "${m_base_url}" "${m_port}" \
       "${m_with_service}" "${m_with_tailscale}" "${m_no_modify_path}" \
-      "${m_https_port}" "${m_pair}"
+      "${m_https_port}" "${m_pair}" "${m_no_setup}"
     return 0
   fi
 
@@ -1891,6 +1945,12 @@ main() {
   m_imp_bin="${m_install_dir}/imp"
 
   log "Installed ${IMP_INSTALLED_VERSION} (${IMP_RESOLVED_VERSION}, ${IMP_TARGET}) to ${m_imp_bin}"
+  # Snapshot config existence before init_user_config_state creates a starter file.
+  resolve_user_paths
+  m_had_config=0
+  if has_existing_config; then
+    m_had_config=1
+  fi
   init_user_config_state "${m_imp_bin}" "${m_port}" "${m_port_set}"
   configure_path "${m_install_dir}" "${m_no_modify_path}"
 
@@ -1932,6 +1992,35 @@ main() {
     fi
   fi
 
+  m_has_addons=0
+  if [ "${m_with_service}" = "1" ] || [ "${m_with_tailscale}" = "1" ] || [ "${m_pair}" = "1" ]; then
+    m_has_addons=1
+  fi
+
+  m_setup_unsupported=0
+  if should_auto_run_setup "${m_had_config}" "${m_no_setup}" "${m_has_addons}"; then
+    if supports_imp_guided_setup "${m_imp_bin}"; then
+      # Remove installer temp files before handing off to interactive setup,
+      # which may keep a foreground server running until Ctrl-C.
+      cleanup
+      IMP_TMP_DIR=""
+      log "Starting first-time setup ('imp setup')..."
+      m_setup_rc=0
+      # Catch (rather than ignore) INT so execve resets SIGINT to SIG_DFL in
+      # `imp setup` while letting the shell observe and propagate its exit code.
+      trap ':' INT
+      "${m_imp_bin}" setup </dev/tty || m_setup_rc=$?
+      trap 'cleanup; exit 130' INT
+      if [ "${m_setup_rc}" -ne 0 ]; then
+        warn "'imp setup' exited with status ${m_setup_rc}; imp remains installed at ${m_imp_bin}. Run 'imp setup' to configure Impromptu."
+        return "${m_setup_rc}"
+      fi
+      return 0
+    fi
+    m_setup_unsupported=1
+    warn "installed imp (${IMP_INSTALLED_VERSION}) does not include guided 'imp setup'; run 'imp setup' after upgrading."
+  fi
+
   if [ "${m_with_service}" = "0" ]; then
     m_banner_port="${m_port}"
     if [ "${m_port_set}" = "0" ]; then
@@ -1960,6 +2049,12 @@ main() {
   elif [ "${m_pair}" = "0" ]; then
     printf '\nPair a phone or desktop browser anytime with:\n'
     printf '  imp pair\n'
+  fi
+
+  if [ "${m_had_config}" = "1" ]; then
+    log "Updated imp — run 'imp setup' to reconfigure."
+  elif [ "${m_setup_unsupported}" = "0" ]; then
+    log "Run 'imp setup' to configure Impromptu."
   fi
 }
 

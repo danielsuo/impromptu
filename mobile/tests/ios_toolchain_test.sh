@@ -1707,7 +1707,7 @@ ASC_FAKE_KEY="${ASC_TEST_DIR}/fake_ec.p8"
 printf -- '-----BEGIN %s-----\nZml4dHVyZQ==\n-----END %s-----\n' 'EC PRIVATE KEY' 'EC PRIVATE KEY' > "${ASC_FAKE_KEY}"
 chmod 0600 "${ASC_FAKE_KEY}"
 
-ASC_CERTS_URL="https://api.appstoreconnect.apple.com/v1/certificates?filter%5BcertificateType%5D=DEVELOPMENT&limit=200"
+ASC_CERTS_URL="https://api.appstoreconnect.apple.com/v1/certificates?filter%5BcertificateType%5D=DEVELOPMENT,IOS_DEVELOPMENT&limit=200"
 ASC_FAKE_PATH="${ASC_STUB_BIN}:${ASC_FAKE_OSSL_BIN}:${STUB_BIN}:${NO_XCODE_BIN}"
 ASC_REAL_PATH="${ASC_STUB_BIN}:${ASC_REAL_OSSL_BIN}:${STUB_BIN}:${NO_XCODE_BIN}"
 
@@ -1894,8 +1894,8 @@ for guard_case in "unset" "ci_only" "gha_false" "dry_run"; do
   assert_eq "cert cleanup guard (${guard_case}) makes 0 security calls" "" "$(cat "${cg}/security.log")"
 done
 
-# 15e-4. Fail-closed snapshot: HTTP 500, cross-origin links.next, and missing cert id.
-for snap_case in "http_500" "bad_next" "missing_id"; do
+# 15e-4. Fail-closed snapshot/sweep: HTTP 500, HTTP 404, cross-origin links.next, and missing cert id.
+for snap_case in "http_500" "http_404" "bad_next" "missing_id"; do
   cs="${ASC_TEST_DIR}/c4_${snap_case}"
   mkdir -p "${cs}"
   : > "${cs}/keychain.pem"
@@ -1905,6 +1905,11 @@ for snap_case in "http_500" "bad_next" "missing_id"; do
     http_500)
       cat > "${cs}/state.json" <<JSON
 {"routes": {"GET ${ASC_CERTS_URL}": {"status": 500, "body": {"errors": [{"title": "Server Error"}]}}}}
+JSON
+      ;;
+    http_404)
+      cat > "${cs}/state.json" <<JSON
+{"routes": {"GET ${ASC_CERTS_URL}": {"status": 404, "body": {"errors": [{"title": "Not Found"}]}}}}
 JSON
       ;;
     bad_next)
@@ -2117,7 +2122,7 @@ if [[ -n "${REAL_OPENSSL}" ]]; then
   append_real_cert "${cr}/post_keychain.pem" "0x00556677" "/CN=Apple Development: Jane Doe (PERS456)/OU=ABCDE12345/O=Created via API/C=US"
   append_real_cert "${cr}/post_keychain.pem" "0x00667788" "/CN=Apple Distribution: Created via API (DIST123)/OU=ABCDE12345/O=Example/C=US"
 
-  p2_url="https://api.appstoreconnect.apple.com/v1/certificates?cursor=p2&filter%5BcertificateType%5D=DEVELOPMENT&limit=200"
+  p2_url="https://api.appstoreconnect.apple.com/v1/certificates?cursor=p2&filter%5BcertificateType%5D=DEVELOPMENT,IOS_DEVELOPMENT&limit=200"
   la_url="https://api.appstoreconnect.apple.com/v1/bundleIds?filter%5Bidentifier%5D=is.suo.impromptu.LiveActivity&limit=200"
   nse_url="https://api.appstoreconnect.apple.com/v1/bundleIds?filter%5Bidentifier%5D=is.suo.impromptu.NotificationService&limit=200"
   cat > "${cr}/state.json" <<JSON
@@ -2229,6 +2234,312 @@ PY
   assert_not_contains "cert cleanup never logs Bearer header" "Bearer " "${out}"
   assert_not_contains "cert cleanup never logs JWT token" "eyJ" "${out}"
 fi
+
+# 15e-8. Pre-archive stale 'Created via API' Development cert sweep: 3-page pagination,
+# strict DEVELOPMENT/IOS_DEVELOPMENT + label filter, human/Distribution/spoofed/mixed/
+# pre-local/traversal/type exclusions, dedup, ordering before archive, sanitized
+# secret-free logging, and preserved EXIT-trap revocation of a newly minted cert.
+c8="${ASC_TEST_DIR}/c8_sweep_filter_paginated"
+mkdir -p "${c8}"
+: > "${c8}/keychain.pem"
+write_fake_pem "${c8}/keychain.pem" "TOK_OSSL11"
+cp "${c8}/keychain.pem" "${c8}/post_keychain.pem"
+write_fake_pem "${c8}/post_keychain.pem" "TOK_LIBRESSL"
+: > "${c8}/reqs.jsonl"
+: > "${c8}/security.log"
+: > "${c8}/order.log"
+c8_p2="https://api.appstoreconnect.apple.com/v1/certificates?cursor=sw2&filter%5BcertificateType%5D=DEVELOPMENT,IOS_DEVELOPMENT&limit=200"
+c8_p3="https://api.appstoreconnect.apple.com/v1/certificates?cursor=sw3&filter%5BcertificateType%5D=DEVELOPMENT,IOS_DEVELOPMENT&limit=200"
+cat > "${c8}/state.json" <<JSON
+{
+  "routes": {
+    "GET ${ASC_CERTS_URL}": {
+      "status": 200,
+      "body": {
+        "data": [
+          {"type": "certificates", "id": "ID_STALE_DEV_1", "attributes": {"certificateType": "DEVELOPMENT", "name": "Apple Development: Created via API", "displayName": "Created via API", "expirationDate": "2027-12-01T00:00:00.000+00:00", "serialNumber": "1001", "certificateContent": "CERT_BLOB_SENTINEL"}},
+          {"type": "certificates", "id": "ID_STALE_DEV_SUFFIX", "attributes": {"certificateType": "DEVELOPMENT", "name": "Apple Development: Created via API (ABCDE12345)", "displayName": "Created via API (ABCDE12345)", "expirationDate": "2027-12-02T00:00:00.000+00:00", "serialNumber": "1002"}},
+          {"type": "certificates", "id": "ID_STALE_NAME_ONLY", "attributes": {"certificateType": "DEVELOPMENT", "name": "Apple Development: Created via API", "displayName": null, "expirationDate": null, "serialNumber": null}},
+          {"type": "certificates", "id": "ID_HUMAN_DANIEL", "attributes": {"certificateType": "DEVELOPMENT", "name": "Apple Development: Daniel Suo", "displayName": "Daniel Suo", "expirationDate": "2027-12-01T00:00:00.000+00:00", "serialNumber": "2001"}},
+          {"type": "certificates", "id": "ID_HUMAN_JANE_IOS", "attributes": {"certificateType": "IOS_DEVELOPMENT", "name": "iPhone Developer: Jane Doe (PERS123)", "displayName": "Jane Doe", "serialNumber": "2002"}},
+          {"type": "certificates", "id": "ID_HUMAN_SPOOF_SUBSTR", "attributes": {"certificateType": "DEVELOPMENT", "name": "Apple Development: Daniel Suo (Created via API)", "displayName": "Daniel Suo (Created via API)"}},
+          {"type": "certificates", "id": "ID_HUMAN_SPOOF_PAREN", "attributes": {"certificateType": "DEVELOPMENT", "name": "Apple Development: Created via API (Daniel Suo)", "displayName": "Created via API"}},
+          {"type": "certificates", "id": "ID_MIXED_NAME_HUMAN", "attributes": {"certificateType": "DEVELOPMENT", "name": "Apple Development: Daniel Suo", "displayName": "Created via API"}},
+          {"type": "certificates", "id": "ID_MIXED_DISP_HUMAN", "attributes": {"certificateType": "DEVELOPMENT", "name": "Apple Development: Created via API", "displayName": "Daniel Suo"}},
+          {"type": "certificates", "id": "ID_DIST_PREFIX_DEV", "attributes": {"certificateType": "DEVELOPMENT", "name": "Apple Distribution: Created via API", "displayName": "Created via API"}},
+          {"type": "certificates", "id": "ID_EMPTY_LABELS", "attributes": {"certificateType": "DEVELOPMENT", "name": "", "displayName": "   "}},
+          {"type": "certificates", "id": "ID_NONSTR_NAME", "attributes": {"certificateType": "DEVELOPMENT", "name": 12345, "displayName": "Created via API"}}
+        ],
+        "links": {"next": "${c8_p2}"}
+      }
+    },
+    "GET ${c8_p2}": {
+      "status": 200,
+      "body": {
+        "data": [
+          {"type": "certificates", "id": "ID_STALE_DEV_1", "attributes": {"certificateType": "DEVELOPMENT", "name": "Apple Development: Created via API", "displayName": "Created via API", "expirationDate": "2027-12-01T00:00:00.000+00:00", "serialNumber": "1001"}},
+          {"type": "certificates", "id": "ID_STALE_IOS_DEV", "attributes": {"certificateType": "IOS_DEVELOPMENT", "name": "iOS Development: Created via API", "displayName": "Created via API", "expirationDate": "2027-12-03T00:00:00.000+00:00"}},
+          {"type": "certificates", "id": "ID_STALE_IPHONE_DEV", "attributes": {"certificateType": "IOS_DEVELOPMENT", "name": "iPhone Developer: Created via API", "displayName": "Created via API", "expirationDate": "2027-12-04T00:00:00.000+00:00"}},
+          {"type": "certificates", "id": "ID_DIST_API", "attributes": {"certificateType": "DISTRIBUTION", "name": "Apple Development: Created via API", "displayName": "Created via API"}},
+          {"type": "certificates", "id": "ID_IOS_DIST_API", "attributes": {"certificateType": "IOS_DISTRIBUTION", "name": "Apple Development: Created via API", "displayName": "Created via API"}},
+          {"type": "certificates", "id": "ID_MAC_APP_DIST_API", "attributes": {"certificateType": "MAC_APP_DISTRIBUTION", "name": "Created via API", "displayName": "Created via API"}},
+          {"type": "certificates", "id": "ID_MAC_INST_DIST_API", "attributes": {"certificateType": "MAC_INSTALLER_DISTRIBUTION", "name": "Created via API", "displayName": "Created via API"}},
+          {"type": "certificates", "id": "ID_MAC_APP_DEV_API", "attributes": {"certificateType": "MAC_APP_DEVELOPMENT", "name": "Created via API", "displayName": "Created via API"}},
+          {"type": "certificates", "id": "ID_DEV_ID_APP_API", "attributes": {"certificateType": "DEVELOPER_ID_APPLICATION", "name": "Created via API", "displayName": "Created via API"}},
+          {"type": "certificates", "id": "ID_DEV_ID_KEXT_API", "attributes": {"certificateType": "DEVELOPER_ID_KEXT", "name": "Created via API", "displayName": "Created via API"}},
+          {"type": "certificates", "id": "ID_PASS_TYPE_API", "attributes": {"certificateType": "PASS_TYPE_ID", "name": "Created via API", "displayName": "Created via API"}},
+          {"type": "certificates", "id": "ID_LOWER_TYPE_API", "attributes": {"certificateType": "development", "name": "Created via API", "displayName": "Created via API"}},
+          {"type": "certificates", "id": "ID_LIST_TYPE_API", "attributes": {"certificateType": ["DEVELOPMENT"], "name": "Created via API", "displayName": "Created via API"}},
+          {"type": "certificates", "id": "ID_NULL_TYPE_API", "attributes": {"certificateType": null, "name": "Created via API", "displayName": "Created via API"}}
+        ],
+        "links": {"next": "${c8_p3}"}
+      }
+    },
+    "GET ${c8_p3}": {
+      "status": 200,
+      "body": {
+        "data": [
+          {"type": "certificates", "id": "ID_STALE_DISP_ONLY", "attributes": {"certificateType": "IOS_DEVELOPMENT", "displayName": "Created via API", "expirationDate": "2027-12-05\nINJECTED"}},
+          {"type": "certificates", "id": "ID_PRE_LOCAL_API", "attributes": {"certificateType": "DEVELOPMENT", "name": "Apple Development: Created via API", "displayName": "Created via API", "serialNumber": "0000DEADBEEF"}},
+          {"type": "profiles", "id": "ID_WRONG_RES_TYPE", "attributes": {"certificateType": "DEVELOPMENT", "name": "Apple Development: Created via API", "displayName": "Created via API"}},
+          {"type": "certificates", "id": "../bundleIds/EVIL_SWEEP", "attributes": {"certificateType": "DEVELOPMENT", "name": "Apple Development: Created via API", "displayName": "Created via API"}}
+        ]
+      }
+    }
+  }
+}
+JSON
+cat > "${c8}/post_state.json" <<JSON
+{
+  "routes": {
+    "GET ${ASC_CERTS_URL}": {
+      "status": 200,
+      "body": {
+        "data": [
+          {"type": "certificates", "id": "ID_STALE_DEV_1", "attributes": {"certificateType": "DEVELOPMENT", "name": "Apple Development: Created via API", "displayName": "Created via API", "serialNumber": "A1B"}},
+          {"type": "certificates", "id": "ID_MINTED_AFTER_SWEEP", "attributes": {"certificateType": "DEVELOPMENT", "name": "Apple Development: Created via API", "displayName": "Created via API", "serialNumber": "A1B"}}
+        ]
+      }
+    }
+  }
+}
+JSON
+cat > "${c8}/hook.sh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+cp "${c8}/post_keychain.pem" "${c8}/keychain.pem"
+cp "${c8}/post_state.json" "${c8}/state.json"
+EOF
+rc=0
+out="$(GITHUB_ACTIONS=true CI=true IMP_SKIP_ASC_BUNDLE_ID_PREFLIGHT=1 \
+  STUB_ARCHIVE_HOOK="${c8}/hook.sh" STUB_LOG="${c8}/order.log" \
+  run_archive_asc "${ASC_FAKE_PATH}" "${ASC_FAKE_KEY}" "${c8}")" || rc=$?
+summarize_asc_reqs "${c8}/reqs.jsonl" deletes "${c8}/deletes.txt"
+summarize_asc_reqs "${c8}/reqs.jsonl" jwt_all_ok "${c8}/jwt.txt"
+"${REAL_PYTHON3}" - "${c8}/order.log" "${ASC_CERTS_URL}" "${c8_p2}" "${c8_p3}" > "${c8}/order_check.txt" <<'PY'
+import pathlib, sys
+lines = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+p1, p2, p3 = sys.argv[2:5]
+base = "ASC DELETE https://api.appstoreconnect.apple.com/v1/certificates/"
+def first_idx(prefix):
+    for i, ln in enumerate(lines):
+        if ln.startswith(prefix):
+            return i
+    raise AssertionError(f"missing {prefix!r} in {lines}")
+stale_ids = [
+    "ID_STALE_DEV_1",
+    "ID_STALE_DEV_SUFFIX",
+    "ID_STALE_NAME_ONLY",
+    "ID_STALE_IOS_DEV",
+    "ID_STALE_IPHONE_DEV",
+    "ID_STALE_DISP_ONLY",
+]
+seq = [first_idx(f"ASC GET {p1}"), first_idx(f"ASC GET {p2}"), first_idx(f"ASC GET {p3}")]
+seq.extend(first_idx(base + cid) for cid in stale_ids)
+seq.extend([
+    first_idx("xcodebuild archive "),
+    first_idx("xcodebuild -exportArchive "),
+    first_idx(base + "ID_MINTED_AFTER_SWEEP"),
+])
+assert seq == sorted(seq) and len(set(seq)) == len(seq), seq
+print("ok")
+PY
+assert_eq "stale sweep (3-page filter) exits 0" "0" "${rc}"
+assert_eq "stale sweep sends valid ES256 JWT claims" "ok" "$(cat "${c8}/jwt.txt")"
+assert_eq "stale sweep revokes strictly eligible API dev certs (deduped) + newly minted on EXIT" \
+  "ID_STALE_DEV_1,ID_STALE_DEV_SUFFIX,ID_STALE_NAME_ONLY,ID_STALE_IOS_DEV,ID_STALE_IPHONE_DEV,ID_STALE_DISP_ONLY,ID_MINTED_AFTER_SWEEP" \
+  "$(cat "${c8}/deletes.txt")"
+assert_eq "stale sweep deletes all 3 pages before xcodebuild archive and EXIT trap runs after export" \
+  "ok" "$(cat "${c8}/order_check.txt")"
+assert_contains "stale sweep logs DEVELOPMENT metadata" \
+  "Revoked stale DEVELOPMENT certificate (id=ID_STALE_DEV_1, displayName=Created via API, expirationDate=2027-12-01T00:00:00.000+00:00)." "${out}"
+assert_contains "stale sweep logs name fallback and unknown expirationDate" \
+  "Revoked stale DEVELOPMENT certificate (id=ID_STALE_NAME_ONLY, displayName=Apple Development: Created via API, expirationDate=unknown)." "${out}"
+assert_contains "stale sweep logs IOS_DEVELOPMENT metadata" \
+  "Revoked stale IOS_DEVELOPMENT certificate (id=ID_STALE_IOS_DEV, displayName=Created via API, expirationDate=2027-12-03T00:00:00.000+00:00)." "${out}"
+assert_contains "stale sweep sanitizes control chars in expirationDate" \
+  "Revoked stale IOS_DEVELOPMENT certificate (id=ID_STALE_DISP_ONLY, displayName=Created via API, expirationDate=2027-12-05 INJECTED)." "${out}"
+assert_contains "stale sweep logs accurate summary counts" \
+  "Stale Development certificate sweep complete (inspected=30, eligible=6, revoked=6, already_absent=0, failed=0, skipped=0)." "${out}"
+assert_contains "stale sweep preserves EXIT-trap revocation of newly minted cert" \
+  "Revoked ephemeral DEVELOPMENT certificate (id=ID_MINTED_AFTER_SWEEP, serial=a1b)." "${out}"
+assert_not_contains "stale sweep never logs Bearer header" "Bearer " "${out}"
+assert_not_contains "stale sweep never logs JWT token" "eyJ" "${out}"
+assert_not_contains "stale sweep never logs private key marker" "PRIVATE KEY" "${out}"
+assert_not_contains "stale sweep never logs private key body" "Zml4dHVyZQ==" "${out}"
+assert_not_contains "stale sweep never logs certificateContent" "CERT_BLOB_SENTINEL" "${out}"
+assert_not_contains "stale sweep never logs API key ID" "KEYID12345" "${out}"
+
+# 15e-9. Pre-archive stale sweep handles empty certificate list idempotently (0 DELETEs).
+c9="${ASC_TEST_DIR}/c9_sweep_empty"
+mkdir -p "${c9}"
+: > "${c9}/keychain.pem"
+: > "${c9}/reqs.jsonl"
+: > "${c9}/security.log"
+cat > "${c9}/state.json" <<JSON
+{"routes": {"GET ${ASC_CERTS_URL}": {"status": 200, "body": {"data": []}}}}
+JSON
+rc=0
+out="$(GITHUB_ACTIONS=true CI=true IMP_SKIP_ASC_BUNDLE_ID_PREFLIGHT=1 \
+  run_archive_asc "${ASC_FAKE_PATH}" "${ASC_FAKE_KEY}" "${c9}")" || rc=$?
+summarize_asc_reqs "${c9}/reqs.jsonl" methods_urls "${c9}/reqs.txt"
+assert_eq "stale sweep empty list exits 0" "0" "${rc}"
+assert_eq "stale sweep empty list performs single GET and 0 DELETEs" \
+  "GET ${ASC_CERTS_URL}" "$(cat "${c9}/reqs.txt")"
+assert_contains "stale sweep empty list logs inspected=0" \
+  "No stale Created via API Development certificates to sweep (inspected=0)." "${out}"
+
+# 15e-10. Pre-archive stale sweep handles DELETE 200/404/500/timeout/204 non-fatally
+# and still runs EXIT-trap revocation for a newly minted cert.
+c10="${ASC_TEST_DIR}/c10_sweep_mixed_errors"
+mkdir -p "${c10}"
+: > "${c10}/keychain.pem"
+: > "${c10}/post_keychain.pem"
+write_fake_pem "${c10}/post_keychain.pem" "TOK_THIRD"
+: > "${c10}/reqs.jsonl"
+: > "${c10}/security.log"
+cat > "${c10}/state.json" <<JSON
+{
+  "routes": {
+    "GET ${ASC_CERTS_URL}": {
+      "status": 200,
+      "body": {
+        "data": [
+          {"type": "certificates", "id": "ID_SW_200", "attributes": {"certificateType": "DEVELOPMENT", "name": "Apple Development: Created via API", "displayName": "Created via API", "expirationDate": "2027-01-01T00:00:00.000+00:00"}},
+          {"type": "certificates", "id": "ID_SW_404", "attributes": {"certificateType": "DEVELOPMENT", "name": "Apple Development: Created via API", "displayName": "Created via API", "expirationDate": "2027-01-02T00:00:00.000+00:00"}},
+          {"type": "certificates", "id": "ID_SW_500", "attributes": {"certificateType": "IOS_DEVELOPMENT", "name": "iOS Development: Created via API", "displayName": "Created via API", "expirationDate": "2027-01-03T00:00:00.000+00:00"}},
+          {"type": "certificates", "id": "ID_SW_TIMEOUT", "attributes": {"certificateType": "DEVELOPMENT", "name": "Apple Development: Created via API", "displayName": "Created via API", "expirationDate": "2027-01-04T00:00:00.000+00:00"}},
+          {"type": "certificates", "id": "ID_SW_204", "attributes": {"certificateType": "DEVELOPMENT", "name": "Apple Development: Created via API", "displayName": "Created via API", "expirationDate": "2027-01-05T00:00:00.000+00:00"}}
+        ]
+      }
+    },
+    "DELETE https://api.appstoreconnect.apple.com/v1/certificates/ID_SW_200": {"status": 200, "body": ""},
+    "DELETE https://api.appstoreconnect.apple.com/v1/certificates/ID_SW_404": {"status": 404, "body": {"errors": [{"title": "Not Found"}]}},
+    "DELETE https://api.appstoreconnect.apple.com/v1/certificates/ID_SW_500": {"status": 500, "body": {"errors": [{"title": "Upstream Error", "detail": "retry later"}]}},
+    "DELETE https://api.appstoreconnect.apple.com/v1/certificates/ID_SW_TIMEOUT": {"error": "timeout"},
+    "DELETE https://api.appstoreconnect.apple.com/v1/certificates/ID_SW_204": {"status": 204, "body": ""}
+  }
+}
+JSON
+cat > "${c10}/post_state.json" <<JSON
+{
+  "routes": {
+    "GET ${ASC_CERTS_URL}": {
+      "status": 200,
+      "body": {
+        "data": [
+          {"type": "certificates", "id": "ID_SW_500", "attributes": {"certificateType": "IOS_DEVELOPMENT", "serialNumber": "9999"}},
+          {"type": "certificates", "id": "ID_SW_NEW", "attributes": {"certificateType": "DEVELOPMENT", "serialNumber": "C0FFEE"}}
+        ]
+      }
+    }
+  }
+}
+JSON
+cat > "${c10}/hook.sh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+cp "${c10}/post_keychain.pem" "${c10}/keychain.pem"
+cp "${c10}/post_state.json" "${c10}/state.json"
+EOF
+rc=0
+out="$(GITHUB_ACTIONS=true CI=true IMP_SKIP_ASC_BUNDLE_ID_PREFLIGHT=1 STUB_ARCHIVE_HOOK="${c10}/hook.sh" \
+  run_archive_asc "${ASC_FAKE_PATH}" "${ASC_FAKE_KEY}" "${c10}")" || rc=$?
+summarize_asc_reqs "${c10}/reqs.jsonl" deletes "${c10}/deletes.txt"
+assert_eq "stale sweep mixed 200/404/500/timeout/204 exits 0" "0" "${rc}"
+assert_eq "stale sweep continues past 404/500/timeout and EXIT trap still revokes new cert" \
+  "ID_SW_200,ID_SW_404,ID_SW_500,ID_SW_TIMEOUT,ID_SW_204,ID_SW_NEW" "$(cat "${c10}/deletes.txt")"
+assert_contains "stale sweep DELETE 404 logs already absent" \
+  "Stale DEVELOPMENT certificate already absent (id=ID_SW_404, displayName=Created via API, expirationDate=2027-01-02T00:00:00.000+00:00)." "${out}"
+assert_contains "stale sweep DELETE 500 logs warning" \
+  "warning: could not revoke stale IOS_DEVELOPMENT certificate (id=ID_SW_500" "${out}"
+assert_contains "stale sweep DELETE timeout logs exception class only" \
+  "warning: could not revoke stale DEVELOPMENT certificate (id=ID_SW_TIMEOUT, displayName=Created via API, expirationDate=2027-01-04T00:00:00.000+00:00, URLError)." "${out}"
+assert_not_contains "stale sweep DELETE timeout omits raw exception text" "simulated timeout" "${out}"
+assert_contains "stale sweep mixed summary counts match" \
+  "Stale Development certificate sweep complete (inspected=5, eligible=5, revoked=2, already_absent=1, failed=2, skipped=0)." "${out}"
+assert_contains "stale sweep mixed errors still run EXIT-trap revocation" \
+  "Revoked ephemeral DEVELOPMENT certificate (id=ID_SW_NEW, serial=c0ffee)." "${out}"
+
+# 15e-11. Pre-archive stale sweep stops cleanly on HTTP 429 and still runs EXIT trap.
+c11="${ASC_TEST_DIR}/c11_sweep_rate_limit"
+mkdir -p "${c11}"
+: > "${c11}/keychain.pem"
+: > "${c11}/post_keychain.pem"
+write_fake_pem "${c11}/post_keychain.pem" "TOK_LIBRESSL"
+: > "${c11}/reqs.jsonl"
+: > "${c11}/security.log"
+cat > "${c11}/state.json" <<JSON
+{
+  "routes": {
+    "GET ${ASC_CERTS_URL}": {
+      "status": 200,
+      "body": {
+        "data": [
+          {"type": "certificates", "id": "ID_RL_OK", "attributes": {"certificateType": "DEVELOPMENT", "displayName": "Created via API", "expirationDate": "2027-02-01T00:00:00.000+00:00"}},
+          {"type": "certificates", "id": "ID_RL_429", "attributes": {"certificateType": "DEVELOPMENT", "displayName": "Created via API", "expirationDate": "2027-02-02T00:00:00.000+00:00"}},
+          {"type": "certificates", "id": "ID_RL_SKIP1", "attributes": {"certificateType": "DEVELOPMENT", "displayName": "Created via API", "expirationDate": "2027-02-03T00:00:00.000+00:00"}},
+          {"type": "certificates", "id": "ID_RL_SKIP2", "attributes": {"certificateType": "IOS_DEVELOPMENT", "displayName": "Created via API", "expirationDate": "2027-02-04T00:00:00.000+00:00"}}
+        ]
+      }
+    },
+    "DELETE https://api.appstoreconnect.apple.com/v1/certificates/ID_RL_429": {"status": 429, "body": {"errors": [{"title": "Rate Limit Exceeded"}]}}
+  }
+}
+JSON
+cat > "${c11}/post_state.json" <<JSON
+{
+  "routes": {
+    "GET ${ASC_CERTS_URL}": {
+      "status": 200,
+      "body": {
+        "data": [
+          {"type": "certificates", "id": "ID_RL_NEW", "attributes": {"certificateType": "DEVELOPMENT", "serialNumber": "A1B"}}
+        ]
+      }
+    }
+  }
+}
+JSON
+cat > "${c11}/hook.sh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+cp "${c11}/post_keychain.pem" "${c11}/keychain.pem"
+cp "${c11}/post_state.json" "${c11}/state.json"
+EOF
+rc=0
+out="$(GITHUB_ACTIONS=true CI=true IMP_SKIP_ASC_BUNDLE_ID_PREFLIGHT=1 STUB_ARCHIVE_HOOK="${c11}/hook.sh" \
+  run_archive_asc "${ASC_FAKE_PATH}" "${ASC_FAKE_KEY}" "${c11}")" || rc=$?
+summarize_asc_reqs "${c11}/reqs.jsonl" deletes "${c11}/deletes.txt"
+assert_eq "stale sweep HTTP 429 exits 0" "0" "${rc}"
+assert_eq "stale sweep stops after HTTP 429 and EXIT trap still revokes new cert" \
+  "ID_RL_OK,ID_RL_429,ID_RL_NEW" "$(cat "${c11}/deletes.txt")"
+assert_contains "stale sweep HTTP 429 logs rate-limit warning and remaining count" \
+  "stopping sweep with 2 remaining." "${out}"
+assert_contains "stale sweep HTTP 429 summary counts match" \
+  "Stale Development certificate sweep complete (inspected=4, eligible=4, revoked=1, already_absent=0, failed=1, skipped=2)." "${out}"
+assert_contains "stale sweep HTTP 429 still runs EXIT-trap revocation" \
+  "Revoked ephemeral DEVELOPMENT certificate (id=ID_RL_NEW, serial=a1b)." "${out}"
 
 # 16. Ensure archive_testflight.sh and select_xcode.sh left no stray temp directories behind.
 stray="$(ls -d "${WORK_DIR}"/impromptu-asc.* "${WORK_DIR}"/impromptu-xcode.* 2>/dev/null || true)"

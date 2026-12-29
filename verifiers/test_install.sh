@@ -78,6 +78,62 @@ make_release() {
     elif [[ "${mode}" == "broken" ]]; then
       printf '#!/bin/sh\necho "GLIBC_9.99 not found" >&2\nexit 127\n' > "${stage}/${pkg}/bin/imp"
       chmod 0755 "${stage}/${pkg}/bin/imp"
+    elif [[ "${mode}" == "setup" || "${mode}" == "setup_legacy" ]]; then
+      local guided_flag=""
+      if [[ "${mode}" == "setup" ]]; then
+        guided_flag="--non-interactive"
+      fi
+      cat > "${stage}/${pkg}/bin/imp" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "--version" ]; then
+  printf 'imp %s (%s)\n' '${tag#v}' '${target}'
+  exit 0
+fi
+if [ "\${1:-}" = "setup" ] && [ "\${2:-}" = "--help" ]; then
+  printf 'Usage: imp setup [OPTIONS]\n  init\n  service\n  tailscale\n  %s\n' '${guided_flag}'
+  exit 0
+fi
+if [ "\${1:-}" = "setup" ] && [ "\${2:-}" = "init" ]; then
+  [ -n "\${IMP_TEST_SETUP_LOG:-}" ] && printf '%s\n' "\$*" >> "\${IMP_TEST_SETUP_LOG}"
+  if [ -n "\${XDG_CONFIG_HOME:-}" ]; then
+    cfg_base="\${XDG_CONFIG_HOME}"
+  elif [ "\$(uname -s)" = "Darwin" ]; then
+    cfg_base="\${HOME}/Library/Application Support"
+  else
+    cfg_base="\${HOME}/.config"
+  fi
+  mkdir -p "\${cfg_base}/impromptu"
+  if [ ! -e "\${cfg_base}/impromptu/config.toml" ] && [ ! -L "\${cfg_base}/impromptu/config.toml" ]; then
+    printf '[ui]\nport = 7700\n' > "\${cfg_base}/impromptu/config.toml"
+  fi
+  exit 0
+fi
+if [ "\${1:-}" = "setup" ] && [ "\$#" -eq 1 ]; then
+  if [ -z '${guided_flag}' ]; then
+    [ -n "\${IMP_TEST_SETUP_LOG:-}" ] && printf 'setup\n' >> "\${IMP_TEST_SETUP_LOG}"
+    printf 'error: subcommand required\n' >&2
+    exit 2
+  fi
+  stdin_tty=0
+  [ -t 0 ] && stdin_tty=1
+  tmp_empty=0
+  [ -z "\$(ls -A "\${TMPDIR}")" ] && tmp_empty=1
+  line=""
+  if [ "\${IMP_TEST_SETUP_READ:-0}" = "1" ]; then
+    printf 'SETUP_PROMPT\n'
+    IFS= read -r line || true
+  fi
+  if [ "\${IMP_TEST_SETUP_WAIT_INT:-0}" = "1" ]; then
+    printf 'SETUP_WAIT_INT\n'
+    exec sleep 30
+  fi
+  [ -n "\${IMP_TEST_SETUP_LOG:-}" ] && printf 'setup stdin_tty=%s tmp_empty=%s input=%s\n' "\${stdin_tty}" "\${tmp_empty}" "\${line}" >> "\${IMP_TEST_SETUP_LOG}"
+  exit "\${IMP_TEST_SETUP_RC:-0}"
+fi
+[ -n "\${IMP_TEST_SETUP_LOG:-}" ] && printf '%s\n' "\$*" >> "\${IMP_TEST_SETUP_LOG}"
+exit 0
+EOF
+      chmod 0755 "${stage}/${pkg}/bin/imp"
     else
       cat > "${stage}/${pkg}/bin/imp" <<EOF
 #!/bin/sh
@@ -590,6 +646,10 @@ assert jobs["verify"]["permissions"] == {"contents": "read"}
 assert jobs["build-server"]["permissions"] == {"contents": "read"}
 assert jobs["publish"]["permissions"] == {"contents": "write"}
 assert jobs["build-server"]["strategy"]["fail-fast"] is True
+assert jobs["build-server"]["timeout-minutes"] >= 90, (
+    "build-server timeout-minutes too low for cold macos-15-intel builds: "
+    f"{jobs['build-server'].get('timeout-minutes')!r}"
+)
 assert set(jobs["publish"]["needs"]) == {"verify", "build-server", "cloud-canary-gate"}
 
 targets = {m["target"] for m in jobs["build-server"]["strategy"]["matrix"]["include"]}
@@ -662,5 +722,285 @@ env -i HOME="${TMP_ROOT}/ts_bad_h" PATH="${PATH}" TMPDIR="${T1}" \
   "${POSIX_SH}" "${INSTALL_SH}" --dry-run --https-port 0 >/dev/null 2>&1 || rc=$?
 [[ "${rc}" -ne 0 ]] || fail "--https-port 0 must fail"
 pass "install.sh --https-port and --pair dry-run & validation"
+
+# 13. Automatic first-time interactive `imp setup </dev/tty` guards & regression tests.
+help_out="$("${POSIX_SH}" "${INSTALL_SH}" --help)"
+assert_contains "help lists --no-setup" "--no-setup" "${help_out}"
+assert_contains "help lists IMP_NO_SETUP" "IMP_NO_SETUP" "${help_out}"
+rc=0
+out="$(env -i HOME="${TMP_ROOT}/bad_nosetup_h" PATH="${PATH}" TMPDIR="${T1}" \
+  IMP_NO_SETUP=maybe "${POSIX_SH}" "${INSTALL_SH}" --dry-run 2>&1)" || rc=$?
+[[ "${rc}" -ne 0 ]] || fail "IMP_NO_SETUP=maybe must fail"
+assert_contains "invalid IMP_NO_SETUP msg" "invalid boolean value 'maybe'" "${out}"
+
+SETUP_REL="${TMP_ROOT}/setup_rel"
+LEGACY_REL="${TMP_ROOT}/setup_legacy_rel"
+make_release "${SETUP_REL}" "v0.7.0" 1 setup
+make_release "${LEGACY_REL}" "v0.6.0" 1 setup_legacy
+SETUP_LINUX_SHIM="${TMP_ROOT}/setup_shim_linux"
+SETUP_MAC_SHIM="${TMP_ROOT}/setup_shim_mac"
+make_uname_shim "${SETUP_LINUX_SHIM}" "Linux" "x86_64" 0
+make_uname_shim "${SETUP_MAC_SHIM}" "Darwin" "arm64" 0
+
+# Non-TTY piped install skips auto-setup cleanly and prints configure hint.
+NT_HOME="${TMP_ROOT}/setup_nontty"
+NT_LOG="${TMP_ROOT}/setup_nontty.log"
+mkdir -p "${NT_HOME}"
+out="$(cat "${INSTALL_SH}" | env -i HOME="${NT_HOME}" PATH="${SETUP_LINUX_SHIM}:${PATH}" \
+  TMPDIR="${T1}" IMP_RELEASE_BASE_URL="file://${SETUP_REL}" IMP_SKIP_DEPS=1 \
+  IMP_NO_MODIFY_PATH=1 IMP_TEST_SETUP_LOG="${NT_LOG}" IMP_TEST_SETUP_READ=1 \
+  "${POSIX_SH}" 2>&1)"
+assert_contains "non-TTY configure hint" "Run 'imp setup' to configure Impromptu." "${out}"
+assert_not_contains "non-TTY skips bare setup" "setup stdin_tty=" "$(cat "${NT_LOG}")"
+
+# Real-PTY piped `install.sh | sh` matrix (stdin is a pipe, stdout/stderr are a PTY).
+python3 - "${POSIX_SH}" "${INSTALL_SH}" "${TMP_ROOT}" "${PATH}" \
+  "${SETUP_LINUX_SHIM}" "${SETUP_MAC_SHIM}" "${SETUP_REL}" "${LEGACY_REL}" <<'PY'
+import fcntl
+import os
+import pathlib
+import pty
+import select
+import subprocess
+import sys
+import termios
+import threading
+import time
+
+(
+    posix_sh,
+    install_sh,
+    tmp_root_s,
+    base_path,
+    linux_shim,
+    mac_shim,
+    setup_rel,
+    legacy_rel,
+) = sys.argv[1:9]
+
+tmp_root = pathlib.Path(tmp_root_s)
+script_bytes = pathlib.Path(install_sh).read_bytes()
+UPGRADE_HINT = "Updated imp — run 'imp setup' to reconfigure."
+CONFIGURE_HINT = "Run 'imp setup' to configure Impromptu."
+
+
+def run_piped_pty(
+    name,
+    *,
+    args=(),
+    extra_env=None,
+    rel=setup_rel,
+    shim=linux_shim,
+    ctty=True,
+    create_home=True,
+    tty_input=None,
+    send_ctrl_c=False,
+    modify_path=False,
+    setup_fn=None,
+):
+    home = tmp_root / f"pty_{name}_home"
+    tdir = tmp_root / f"pty_{name}_tmp"
+    log_path = tmp_root / f"pty_{name}.log"
+    tdir.mkdir(parents=True, exist_ok=True)
+    if create_home:
+        home.mkdir(parents=True, exist_ok=True)
+    if setup_fn is not None:
+        setup_fn(home)
+
+    env = {
+        "HOME": str(home),
+        "PATH": f"{shim}:{base_path}",
+        "TMPDIR": str(tdir),
+        "SHELL": "/bin/bash",
+        "IMP_RELEASE_BASE_URL": f"file://{rel}",
+        "IMP_SKIP_DEPS": "1",
+        "IMP_TEST_SETUP_LOG": str(log_path),
+    }
+    if not modify_path:
+        env["IMP_NO_MODIFY_PATH"] = "1"
+    if extra_env:
+        env.update(extra_env)
+
+    def _preexec():
+        os.setsid()
+        if ctty:
+            fcntl.ioctl(1, termios.TIOCSCTTY, 0)
+
+    master, slave = pty.openpty()
+    cmd = [posix_sh, "-s", "--", *args] if args else [posix_sh]
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=slave,
+        stderr=slave,
+        env=env,
+        close_fds=True,
+        preexec_fn=_preexec,
+    )
+    os.close(slave)
+
+    # Feed install.sh (>64 KiB) from a thread so stdin stays a real pipe without deadlock.
+    def _feed():
+        try:
+            assert proc.stdin is not None
+            proc.stdin.write(script_bytes)
+            proc.stdin.close()
+        except BrokenPipeError:
+            pass
+
+    feeder = threading.Thread(target=_feed, daemon=True)
+    feeder.start()
+
+    buf = bytearray()
+    sent_input = False
+    sent_int = False
+    deadline = time.monotonic() + 20.0
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            proc.kill()
+            os.close(master)
+            raise AssertionError(
+                f"{name}: timed out after 20s; output:\n{buf.decode('utf-8', 'replace')}"
+            )
+        r, _, _ = select.select([master], [], [], min(1.0, remaining))
+        if r:
+            try:
+                chunk = os.read(master, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if tty_input is not None and not sent_input and b"SETUP_PROMPT" in buf:
+                os.write(master, tty_input)
+                sent_input = True
+            if send_ctrl_c and not sent_int and b"SETUP_WAIT_INT" in buf:
+                os.write(master, b"\x03")
+                sent_int = True
+        elif proc.poll() is not None:
+            break
+
+    os.close(master)
+    rc = proc.wait(timeout=10)
+    feeder.join(timeout=5)
+    out = buf.decode("utf-8", "replace")
+    log_lines = log_path.read_text(encoding="utf-8").splitlines() if log_path.exists() else []
+    assert list(tdir.iterdir()) == [], f"{name}: leftover tmp entries: {list(tdir.iterdir())}"
+    return rc, out, log_lines, home
+
+
+def write_cfg(path, text="# existing\n[ui]\nport = 8123\n"):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+# Fresh interactive piped install runs `imp setup </dev/tty` even after `setup init`
+# creates the starter config.toml, reads from /dev/tty, and cleans tmp beforehand.
+rc, out, calls, home = run_piped_pty(
+    "fresh",
+    extra_env={"IMP_TEST_SETUP_READ": "1"},
+    tty_input=b"hello-from-tty\n",
+    modify_path=True,
+)
+assert rc == 0, f"fresh rc={rc}:\n{out}"
+assert calls == ["setup init", "setup stdin_tty=1 tmp_empty=1 input=hello-from-tty"], calls
+assert (home / ".local/bin/imp").is_file()
+assert 'export PATH="$HOME/.local/bin:$PATH"' in (home / ".bashrc").read_text(encoding="utf-8")
+assert UPGRADE_HINT not in out and CONFIGURE_HINT not in out, out
+
+# IMP_NO_SETUP=0 explicitly keeps auto-setup enabled (matches is_truthy convention).
+rc, out, calls, _ = run_piped_pty("no_setup_zero", extra_env={"IMP_NO_SETUP": "0"})
+assert rc == 0, f"no_setup_zero rc={rc}:\n{out}"
+assert calls == ["setup init", "setup stdin_tty=1 tmp_empty=1 input="], calls
+
+# Upgrade with existing Linux ~/.config/impromptu/config.toml skips auto-setup.
+rc, out, calls, home = run_piped_pty(
+    "upgrade_linux",
+    setup_fn=lambda h: write_cfg(h / ".config/impromptu/config.toml"),
+)
+assert rc == 0, f"upgrade_linux rc={rc}:\n{out}"
+assert calls == ["setup init"], calls
+assert UPGRADE_HINT in out, out
+assert "port = 8123" in (home / ".config/impromptu/config.toml").read_text(encoding="utf-8")
+
+# Upgrade with existing macOS ~/Library/Application Support/impromptu/config.toml skips.
+rc, out, calls, _ = run_piped_pty(
+    "upgrade_macos",
+    shim=mac_shim,
+    setup_fn=lambda h: write_cfg(h / "Library/Application Support/impromptu/config.toml"),
+)
+assert rc == 0, f"upgrade_macos rc={rc}:\n{out}"
+assert calls == ["setup init"], calls
+assert UPGRADE_HINT in out, out
+
+# XDG_CONFIG_HOME is respected (both existing XDG config -> skip, and empty XDG -> run).
+xdg_existing = tmp_root / "pty_xdg_existing"
+write_cfg(xdg_existing / "impromptu/config.toml")
+rc, out, calls, _ = run_piped_pty(
+    "upgrade_xdg",
+    extra_env={"XDG_CONFIG_HOME": str(xdg_existing)},
+)
+assert rc == 0, f"upgrade_xdg rc={rc}:\n{out}"
+assert calls == ["setup init"], calls
+assert UPGRADE_HINT in out, out
+
+xdg_empty = tmp_root / "pty_xdg_empty"
+xdg_empty.mkdir(parents=True, exist_ok=True)
+rc, out, calls, _ = run_piped_pty(
+    "fresh_xdg_overrides_home",
+    extra_env={"XDG_CONFIG_HOME": str(xdg_empty)},
+    setup_fn=lambda h: write_cfg(h / ".config/impromptu/config.toml"),
+)
+assert rc == 0, f"fresh_xdg_overrides_home rc={rc}:\n{out}"
+assert calls == ["setup init", "setup stdin_tty=1 tmp_empty=1 input="], calls
+
+# CI, IMP_NO_SETUP=1, --no-setup, --yes, and PTY without controlling TTY all skip cleanly.
+for case_name, kwargs in (
+    ("ci_true", {"extra_env": {"CI": "true"}}),
+    ("env_no_setup", {"extra_env": {"IMP_NO_SETUP": "1"}}),
+    ("flag_no_setup", {"args": ("--no-setup",)}),
+    ("flag_yes", {"args": ("--yes",)}),
+    ("pty_no_ctty", {"ctty": False}),
+):
+    rc, out, calls, _ = run_piped_pty(case_name, **kwargs)
+    assert rc == 0, f"{case_name} rc={rc}:\n{out}"
+    assert calls == ["setup init"], f"{case_name}: {calls}"
+    assert CONFIGURE_HINT in out, f"{case_name}:\n{out}"
+
+# Explicit add-on flag skips bare guided setup so users are not prompted twice.
+rc, out, calls, _ = run_piped_pty("with_service", args=("--with-service",))
+assert rc == 0, f"with_service rc={rc}:\n{out}"
+assert len(calls) == 2 and calls[0] == "setup init" and calls[1].startswith("setup service "), calls
+assert CONFIGURE_HINT in out, out
+
+# --dry-run on an interactive PTY reports planned setup without touching HOME or running imp.
+rc, out, calls, home = run_piped_pty("dry_run", args=("--dry-run",), create_home=False)
+assert rc == 0, f"dry_run rc={rc}:\n{out}"
+assert calls == [], calls
+assert not home.exists(), "dry-run must not create HOME"
+assert "imp setup </dev/tty" in out, out
+
+# Older pinned release without guided bare `imp setup` skips with warning and exits 0.
+rc, out, calls, home = run_piped_pty("legacy_bin", rel=legacy_rel)
+assert rc == 0, f"legacy_bin rc={rc}:\n{out}"
+assert calls == ["setup init"], calls
+assert "does not include guided 'imp setup'" in out, out
+assert (home / ".local/bin/imp").is_file()
+
+# Non-zero setup exit and real Ctrl-C propagate status while preserving binary and PATH.
+for case_name, kwargs, want_rc in (
+    ("setup_rc_130", {"extra_env": {"IMP_TEST_SETUP_RC": "130"}}, 130),
+    ("setup_ctrl_c", {"extra_env": {"IMP_TEST_SETUP_WAIT_INT": "1"}, "send_ctrl_c": True}, 130),
+):
+    rc, out, calls, home = run_piped_pty(case_name, modify_path=True, **kwargs)
+    assert rc == want_rc, f"{case_name}: expected rc={want_rc}, got {rc}:\n{out}"
+    assert "imp remains installed at" in out, f"{case_name}:\n{out}"
+    imp_bin = home / ".local/bin/imp"
+    ver = subprocess.check_output([str(imp_bin), "--version"], text=True).strip()
+    assert ver == "imp 0.7.0 (x86_64-unknown-linux-gnu)", ver
+    assert 'export PATH="$HOME/.local/bin:$PATH"' in (home / ".bashrc").read_text(encoding="utf-8")
+PY
+pass "automatic first-time interactive imp setup </dev/tty guards, XDG/macOS, and Ctrl-C safety"
 
 echo "=== [test_install] ALL ${PASS_COUNT} TESTS PASSED ==="

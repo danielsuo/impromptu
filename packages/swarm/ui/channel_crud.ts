@@ -939,6 +939,7 @@ import {
   SWARM_BRIEF_ACTIONS_PATH,
   SWARM_NODES_PREFIX,
   SWARM_REPLY_PATH,
+  TERMINAL_BINDING_PHASE_TAGS,
   TERMINAL_TASK_TAGS,
   V1_MAX_BODY_BYTES,
   buildBriefPayload,
@@ -1439,7 +1440,7 @@ export async function swarmDirectFetch(
     if (path === '/api/brief') {
       const [tRes, bRes, iRes, ovRes] = await Promise.all([
         v1QueryNodes(client, ds, ['task'], sig, 200, fx, { maxPages: 2, exclusion: { exclude_tags: [...TERMINAL_TASK_TAGS] } }),
-        v1QueryNodes(client, ds, ['triage:pending'], sig, 200, fx, { maxPages: 2 }),
+        v1QueryNodes(client, ds, ['triage:pending'], sig, 200, fx, { maxPages: 2, exclusion: { exclude_tags: [...TERMINAL_BINDING_PHASE_TAGS] } }),
         v1QueryNodes(client, ds, ['inbox', 'status:pending'], sig, 200, fx, { maxPages: 2 }),
         v1ReadNode(client, ds, `state:${principal}:swarm.brief.default`, sig, fx),
       ]);
@@ -1633,21 +1634,67 @@ export async function swarmDirectFetch(
 
   if (path.startsWith(SWARM_NODES_PREFIX) && path.endsWith('/waiting') && method === 'POST') {
     const nid = decodeURIComponent(path.slice(SWARM_NODES_PREFIX.length, -'/waiting'.length));
-    const rd = await v1ReadNode(client, ds, nid, sig);
+    const rd = await v1ReadNode(client, ds, nid, sig, fx);
     if (!rd.resp.ok) return jsonResp(rd.resp.status, rd.data);
     if (!rd.node) return jsonResp(404, { error: `Node '${nid}' not found` });
-    const removeSet = new Set(dsStrArr(body['remove']).map((s) => s.trim()));
-    const nextTags = rd.node.tags.filter((t) => !t.startsWith('waiting:') || !removeSet.has(t.slice('waiting:'.length)));
+    const removeSet = new Set(dsStrArr(body['remove']).map((s) => s.trim().replace(/^waiting:/, '')).filter(Boolean));
+    const removedWaitTags = rd.node.tags.filter((t) => t.startsWith('waiting:') && removeSet.has(t.slice('waiting:'.length)));
+    const remainingWaitTags = rd.node.tags.filter((t) => t.startsWith('waiting:') && !removeSet.has(t.slice('waiting:'.length)));
+    const remainingHasHuman = remainingWaitTags.some(
+      (t) => t.startsWith('waiting:human:') || t === 'waiting:role:human' || t === 'waiting:role:owner' || t === 'waiting:role:admin',
+    );
+    const remainingEmpty = remainingWaitTags.length === 0;
+    const removedAttnTags = removedWaitTags.length > 0 && !remainingHasHuman
+      ? rd.node.tags.filter((t) => t.startsWith('attention:') && (remainingEmpty || t !== 'attention:stalled'))
+      : [];
+    const tagsToRemove = [...removedWaitTags, ...removedAttnTags];
     const prevWaits = extractWaitingOnFromNode(rd.node);
     const nextWaits = prevWaits.filter((w) => !removeSet.has(dsStrOf(w['wait_target'])));
-    const nextBody = { ...rd.node.body, waiting_on: nextWaits, updated_at: meta.tsMs };
+    const hasBodyWaits = Array.isArray(rd.node.body['waiting_on']) && nextWaits.length !== prevWaits.length;
+    if (tagsToRemove.length === 0 && !hasBodyWaits) {
+      return jsonResp(200, { ok: true, version: rd.node.version, changed: false, waiting_on: nextWaits });
+    }
+    const ops: Record<string, unknown>[] = [];
+    if (tagsToRemove.length > 0) {
+      ops.push({ RemoveTags: { id: rd.node.id, tags: tagsToRemove, actor: principal } });
+    }
+    if (hasBodyWaits) {
+      ops.push({ PatchNode: { id: rd.node.id, patch: { waiting_on: nextWaits, updated_at: meta.tsMs }, actor: principal } });
+    }
+    const reason = dsStrOf(body['reason']).trim() || 'cleared';
+    const requester = rd.node.owner && rd.node.owner !== 'store' ? rd.node.owner : '';
+    for (const tag of removedWaitTags) {
+      const target = tag.slice('waiting:'.length);
+      const col = target.indexOf(':');
+      const targetKind = col > 0 ? target.slice(0, col) : 'unknown';
+      if (targetKind === 'human' || targetKind === 'agent' || targetKind === 'role') {
+        ops.push({ DeleteEdge: { actor: principal, src: rd.node.id, dst: target, kind: 'awaits' } });
+      }
+      ops.push({
+        EmitEvent: {
+          kind: 'wait.resolved',
+          actor: principal,
+          target: rd.node.id,
+          payload: {
+            node_id: rd.node.id,
+            tag,
+            wait_target: target,
+            target_kind: targetKind,
+            resolved_by: principal,
+            reason,
+            ...(requester ? { requester } : {}),
+          },
+        },
+      });
+    }
     const { resp, data } = await v1Post(client, ds, 'commit', {
       preconditions: [{ NodeVersion: { id: rd.node.id, expected: rd.node.version } }],
-      ops: [{ PutNode: { id: rd.node.id, tags: nextTags, body: nextBody } }],
+      ops,
       client_op_id: clientOpId,
-    }, sig);
+    }, sig, fx);
     if (!resp.ok) return jsonResp(resp.status, data);
-    return jsonResp(200, { ok: true, version: rd.node.version + 1, changed: nextWaits.length !== prevWaits.length, waiting_on: nextWaits });
+    const nextVersion = rd.node.version + (tagsToRemove.length > 0 ? 1 : 0) + (hasBodyWaits ? 1 : 0);
+    return jsonResp(200, { ok: true, version: nextVersion, changed: true, waiting_on: nextWaits });
   }
 
   if (path === SWARM_BRIEF_ACTIONS_PATH && method === 'POST') {

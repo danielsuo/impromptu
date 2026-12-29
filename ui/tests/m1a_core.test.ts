@@ -195,6 +195,114 @@ describe('ui/core/format.ts', () => {
     assert.equal(formatDate(Number.NaN), MISSING_VALUE);
     assert.equal(formatDate(null), MISSING_VALUE);
 
+    // `style: 'message'`: same calendar day stays time-only; prior calendar day shows brief weekday + date (+ year on prior years).
+    const nowUtc = Date.UTC(2026, 11, 29, 0, 0, 1); // Tue, Dec 29, 2026 00:00:01 UTC
+    const sameDayStart = Date.UTC(2026, 11, 29, 0, 0, 0);
+    const sameDayEnd = Date.UTC(2026, 11, 29, 23, 59, 59);
+    const yestLate = Date.UTC(2026, 11, 28, 23, 59, 59); // 2s before nowUtc, previous calendar day
+    const priorYear = Date.UTC(2025, 11, 31, 23, 59, 59);
+    const jan1Now = Date.UTC(2026, 0, 1, 0, 0, 1);
+    const futureSameDay = Date.UTC(2026, 11, 29, 12, 0, 0);
+    const futureNextDay = Date.UTC(2026, 11, 30, 0, 0, 1);
+
+    assert.equal(
+      formatDate(sameDayStart, { locale: 'en-US', tz: 'utc', style: 'message', now: sameDayEnd }),
+      formatDate(sameDayStart, { locale: 'en-US', tz: 'utc', style: 'time' }),
+    );
+    assert.equal(
+      formatDate(sameDayEnd, { locale: 'en-US', tz: 'utc', style: 'message', now: sameDayStart }),
+      formatDate(sameDayEnd, { locale: 'en-US', tz: 'utc', style: 'time' }),
+    );
+    assert.equal(
+      formatDate(futureSameDay, { locale: 'en-US', tz: 'utc', style: 'message', now: nowUtc }),
+      formatDate(futureSameDay, { locale: 'en-US', tz: 'utc', style: 'time' }),
+    );
+    assert.equal(
+      formatDate(futureNextDay, { locale: 'en-US', tz: 'utc', style: 'message', now: nowUtc }),
+      formatDate(futureNextDay, { locale: 'en-US', tz: 'utc', style: 'time' }),
+    );
+    const yestLabel = formatDate(yestLate, { locale: 'en-US', tz: 'utc', style: 'message', now: nowUtc });
+    assert.match(yestLabel, /^Mon,\s*Dec\s+28$/);
+    assert.ok(!yestLabel.includes('2026'), `same-year prior-day stamp omits year: ${yestLabel}`);
+    assert.ok(!yestLabel.includes(':'), `prior-day brief date stamp omits clock time: ${yestLabel}`);
+
+    const priorYearLabel = formatDate(priorYear, { locale: 'en-US', tz: 'utc', style: 'message', now: jan1Now });
+    assert.match(priorYearLabel, /^Wed,\s*Dec\s+31,\s*2025$/);
+
+    // Timezone calendar-day boundary: 2026-12-29T07:59:59Z is Dec 28 23:59:59 PST vs 08:00:01Z = Dec 29 00:00:01 PST,
+    // while both are Dec 29 in UTC and Asia/Tokyo.
+    const laYest = Date.UTC(2026, 11, 29, 7, 59, 59);
+    const laToday = Date.UTC(2026, 11, 29, 8, 0, 1);
+    assert.match(
+      formatDate(laYest, { locale: 'en-US', tz: 'America/Los_Angeles', style: 'message', now: laToday }),
+      /^Mon,\s*Dec\s+28$/,
+    );
+    assert.equal(
+      formatDate(laYest, { locale: 'en-US', tz: 'utc', style: 'message', now: laToday }),
+      formatDate(laYest, { locale: 'en-US', tz: 'utc', style: 'time' }),
+    );
+    // Asia/Tokyo crosses midnight at 15:00 UTC: 14:59:59Z (Dec 28 23:59 JST) vs 15:00:01Z (Dec 29 00:00 JST).
+    const tokyoYest = Date.UTC(2026, 11, 28, 14, 59, 59);
+    const tokyoToday = Date.UTC(2026, 11, 28, 15, 0, 1);
+    assert.match(
+      formatDate(tokyoYest, { locale: 'en-US', tz: 'Asia/Tokyo', style: 'message', now: tokyoToday }),
+      /^Mon,\s*Dec\s+28$/,
+    );
+
+    // DST transitions in America/Los_Angeles (spring-forward 2026-03-08, fall-back 2026-11-01).
+    const dstSpringBefore = Date.UTC(2026, 2, 8, 7, 59, 59); // 2026-03-07 23:59:59 PST
+    const dstSpringAfter = Date.UTC(2026, 2, 8, 8, 0, 1);   // 2026-03-08 00:00:01 PST
+    const dstSpringLate = Date.UTC(2026, 2, 8, 12, 0, 0);   // 2026-03-08 05:00:00 PDT
+    assert.match(
+      formatDate(dstSpringBefore, { locale: 'en-US', tz: 'America/Los_Angeles', style: 'message', now: dstSpringAfter }),
+      /^Sat,\s*Mar\s+7$/,
+    );
+    assert.equal(
+      formatDate(dstSpringAfter, { locale: 'en-US', tz: 'America/Los_Angeles', style: 'message', now: dstSpringLate }),
+      formatDate(dstSpringAfter, { locale: 'en-US', tz: 'America/Los_Angeles', style: 'time' }),
+    );
+    const dstFallStart = Date.UTC(2026, 10, 1, 7, 0, 1);  // 2026-11-01 00:00:01 PDT
+    const dstFallEnd = Date.UTC(2026, 10, 2, 7, 59, 59);  // 2026-11-01 23:59:59 PST (25h day!)
+    assert.equal(
+      formatDate(dstFallStart, { locale: 'en-US', tz: 'America/Los_Angeles', style: 'message', now: dstFallEnd }),
+      formatDate(dstFallStart, { locale: 'en-US', tz: 'America/Los_Angeles', style: 'time' }),
+    );
+    const dstFallNext = Date.UTC(2026, 10, 2, 8, 0, 1);   // 2026-11-02 00:00:01 PST
+    assert.match(
+      formatDate(dstFallEnd, { locale: 'en-US', tz: 'America/Los_Angeles', style: 'message', now: dstFallNext }),
+      /^Sun,\s*Nov\s+1$/,
+    );
+
+    // Multi-locale output (en-GB, ja-JP, ar-EG), invalid tz fallback, and invalid/out-of-range inputs.
+    const yestSample = Date.UTC(2026, 11, 28, 14, 43, 0);
+    assert.match(
+      formatDate(yestSample, { locale: 'en-GB', tz: 'utc', style: 'message', now: nowUtc }),
+      /Mon.*28.*Dec/,
+    );
+    assert.match(
+      formatDate(yestSample, { locale: 'ja-JP', tz: 'utc', style: 'message', now: nowUtc }),
+      /12月28日.*月/,
+    );
+    const arYest = formatDate(yestSample, { locale: 'ar-EG', tz: 'utc', style: 'message', now: nowUtc });
+    assert.ok(arYest.length > 0 && arYest !== MISSING_VALUE && arYest !== formatDate(yestSample, { locale: 'ar-EG', tz: 'utc', style: 'time' }));
+    assert.notEqual(
+      formatDate(yestSample, { locale: 'en-US', tz: 'Invalid/NoSuchZone', style: 'message', now: nowUtc }),
+      MISSING_VALUE,
+    );
+    assert.notEqual(
+      formatDate(yestSample, { locale: 'en-US', tz: 'utc', style: 'message', now: Number.NaN }),
+      MISSING_VALUE,
+    );
+    assert.notEqual(
+      formatDate(yestSample, { locale: 'en-US', tz: 'utc', style: 'message', now: 1e16 }),
+      MISSING_VALUE,
+    );
+    assert.equal(formatDate(1e16, { style: 'message', now: nowUtc }), MISSING_VALUE);
+    assert.equal(formatDate(-1e16, { style: 'message', now: nowUtc }), MISSING_VALUE);
+    assert.equal(formatDate('not-a-date', { style: 'message', now: nowUtc }), MISSING_VALUE);
+    assert.equal(formatDate(Number.NaN, { style: 'message', now: nowUtc }), MISSING_VALUE);
+    assert.equal(formatDate(null, { style: 'message', now: nowUtc }), MISSING_VALUE);
+
     assert.equal(formatRelativeTime(ref, { locale: 'en-US', now: ref }), 'now');
     assert.equal(formatRelativeTime(ref - 12_000, { locale: 'en-US', now: ref }), '12 sec. ago');
     assert.equal(formatRelativeTime(ref + 20_000, { locale: 'en-US', now: ref }), 'in 20 sec.');

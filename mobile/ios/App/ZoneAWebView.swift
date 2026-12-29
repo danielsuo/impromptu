@@ -192,7 +192,7 @@ final class NetworkEnvironmentMonitor: NSObject {
     private var isExpensive = false
     private var isConstrained = false
     private var isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
-    private var hasReceivedInitialPath = false
+    private(set) var hasReceivedInitialPath = false
     private var observingPowerState = false
     var onConnectivityChanged: ((Bool) -> Void)?
     var onConstraintsChanged: ((HostConstraints) -> Void)?

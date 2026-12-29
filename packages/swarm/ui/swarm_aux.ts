@@ -1059,10 +1059,14 @@ export async function probeSwarmDirectOp(
 }
 
 export const TERMINAL_TASK_TAGS: readonly string[] = Object.freeze(['status:done', 'status:archived', 'status:cancelled']);
+export const TERMINAL_BINDING_PHASE_TAGS: readonly string[] = Object.freeze(['phase:landed', 'phase:cancelled']);
 export const SWARM_REPLY_PATH = '/api/reply';
 export const SWARM_NODES_PREFIX = '/api/nodes/';
 export const SWARM_BRIEF_ACTIONS_PATH = '/api/brief/actions';
 const TERMINAL_TASK_STATUS = new Set(['done', 'archived', 'cancelled']);
+const TERMINAL_BINDING_PHASES = new Set(['landed', 'cancelled', 'canceled']);
+const NON_PENDING_TRIAGE_TAGS = new Set(['triage:resolved', 'triage:accepted', 'triage:rejected', 'triage:deferred']);
+const TERMINAL_INBOX_TAGS = new Set(['status:responded', 'status:resolved', 'status:cancelled', 'status:archived']);
 const APPROVAL_INBOX_KINDS = new Set(['tool_access_request', 'approval_request', 'agent_permission', 'elevation_request', 'confirm_request']);
 const OPEN_DECISION_STATUS = new Set(['', 'open', 'clarifying']);
 const BRIEF_PLUGIN_KEYS = ['swarm', 'tasks', 'flywheel', 'models', 'diff', 'views'] as const;
@@ -1102,8 +1106,20 @@ function inboxSnoozeUntil(n: StoreRawNode): number {
 function isOpenInboxNode(n: StoreRawNode): boolean {
   const b = n.body;
   if (dsStrOf(b['status'], 'pending') !== 'pending' || b['resolved'] === true) return false;
-  if (n.tags.includes('status:resolved') || n.tags.includes('status:cancelled') || n.tags.includes('status:archived')) return false;
+  if (n.tags.some((t) => TERMINAL_INBOX_TAGS.has(t))) return false;
   return OPEN_DECISION_STATUS.has(dsStrOf(b['decision_status']).trim().toLowerCase());
+}
+
+function isPendingTriageBinding(bn: StoreRawNode): boolean {
+  const b = bn.body;
+  if (dsStrOf(b['status'], 'pending').trim().toLowerCase() !== 'pending') return false;
+  if (TERMINAL_BINDING_PHASE_TAGS.some((t) => bn.tags.includes(t))) return false;
+  if (bn.tags.some((t) => NON_PENDING_TRIAGE_TAGS.has(t))) return false;
+  if (TERMINAL_BINDING_PHASES.has(dsStrOf(b['execution_phase']).trim().toLowerCase())) return false;
+  const rawTs = b['triage_state'];
+  const ts = dsIsRec(rawTs) ? dsStrOf(rawTs['state'], 'pending') : dsStrOf(rawTs, 'pending');
+  const normTs = ts.trim().toLowerCase();
+  return normTs === '' || normTs === 'pending';
 }
 
 export function collectActiveSnoozes(
@@ -1303,7 +1319,7 @@ export function buildBriefPayload(
   const isHidden = (itemId: string, rawId: string, rev: string): boolean =>
     isDismissed(itemId, rawId, rev) || isSnoozedInSet(itemId, rawId);
   const viewerHandles = buildViewerHandles(ctx.principal);
-  const coveredDecisionTasks = new Set<string>();
+  const coveredDecisionTargets = new Set<string>();
   const decide: BriefDecideItem[] = [];
   for (const n of inbox) {
     if (!isOpenInboxNode(n)) continue;
@@ -1312,10 +1328,25 @@ export function buildBriefPayload(
     const kind: BriefDecideKind = APPROVAL_INBOX_KINDS.has(ik) ? 'approval' : 'decision';
     const itemId = `${kind}:inbox:${n.id}`, rev = String(n.version);
     const tid = dsStrOf(b['thread_id']).trim();
-    const targetRef = dsStrOf(b['target_ref']).trim();
-    const taskId = dsStrOf(b['task_id']).trim() || (targetRef.startsWith('task-') ? targetRef : '');
+    const targetRef = dsStrOf(b['target_ref']).trim().replace(/^node:/, '');
+    const inboxForIds = n.outEdges
+      .filter((e) => e.kind === 'inbox_for')
+      .map((e) => e.dst.trim().replace(/^node:/, ''))
+      .filter(Boolean);
+    const taskId = dsStrOf(b['task_id']).trim().replace(/^node:/, '')
+      || (targetRef.startsWith('task-') ? targetRef : '')
+      || inboxForIds.find((id) => id.startsWith('task-'))
+      || '';
+    const bindingId = dsStrOf(meta?.['binding_id'], dsStrOf(b['binding_id'])).trim().replace(/^node:/, '')
+      || (targetRef.startsWith('flywheel_binding:') ? targetRef : '');
+    // Record coverage before snooze/dismiss filtering so hiding a canonical open decision
+    // does not immediately resurrect its duplicate task or triage-binding card.
+    if (kind === 'decision') {
+      for (const ref of [taskId, bindingId, targetRef, ...inboxForIds]) {
+        if (ref) coveredDecisionTargets.add(ref);
+      }
+    }
     if (isHidden(itemId, n.id, rev)) continue;
-    if (kind === 'decision' && taskId) coveredDecisionTasks.add(taskId);
     const dec = parseCanonicalDecision(n);
     const ch = briefChOf(n);
     const src = dsStrOf(meta?.['source'], dsStrOf(b['source'], 'inbox')).trim() || 'inbox';
@@ -1333,6 +1364,7 @@ export function buildBriefPayload(
       node_id: n.id,
       ...(tid ? { thread_id: tid } : {}),
       ...(taskId ? { task_id: taskId } : {}),
+      ...(bindingId ? { binding_id: bindingId } : {}),
       ...(ch ? { channel: ch } : {}),
     };
     const inbDetail: Record<string, unknown> = { id: n.id, version: n.version, ...(reqBy ? { requester: reqBy } : {}) };
@@ -1414,7 +1446,7 @@ export function buildBriefPayload(
       kind = 'blocked';
     }
     if (!kind) continue;
-    if (coveredDecisionTasks.has(tn.id) && (kind === 'decision' || isOwnerBlocked)) continue;
+    if (coveredDecisionTargets.has(tn.id) && (kind === 'decision' || isOwnerBlocked)) continue;
 
     const itemId = `${kind}:task:${tn.id}`, rev = String(tn.version);
     if (isDismissed(itemId, tn.id, rev)) continue;
@@ -1462,8 +1494,8 @@ export function buildBriefPayload(
     });
   }
   for (const bn of bindings) {
+    if (!isPendingTriageBinding(bn) || coveredDecisionTargets.has(bn.id)) continue;
     const b = bn.body;
-    if (dsStrOf(b['status'], 'pending') !== 'pending') continue;
     const itemId = `triage:binding:${bn.id}`, rev = dsStrOf(b['revision'], String(bn.version));
     if (isHidden(itemId, bn.id, rev)) continue;
     const src = dsStrOf(b['source'], dsStrOf(b['source_plugin'], 'triage')).trim() || 'triage';

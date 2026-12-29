@@ -48,8 +48,10 @@ export interface DateFormatOptions {
   readonly locale?: string;
   /** `'local'` (default), `'utc'`, or a valid IANA time zone (e.g. `'America/Los_Angeles'`). */
   readonly tz?: 'local' | 'utc' | string;
-  /** Default `'medium'`. `'iso'` emits canonical UTC ISO-8601 (`YYYY-MM-DDTHH:mm:ss.sssZ`). */
-  readonly style?: 'short' | 'medium' | 'long' | 'time' | 'iso';
+  /** Default `'medium'`. `'iso'` emits UTC ISO-8601; `'message'` shows `'time'` today, else brief weekday + date (+ year on prior years). */
+  readonly style?: 'short' | 'medium' | 'long' | 'time' | 'message' | 'iso';
+  /** Reference epoch ms for `'message'` calendar-day comparison; defaults to `Date.now()`. */
+  readonly now?: number;
 }
 
 export interface RelativeTimeOptions {
@@ -86,11 +88,26 @@ const U = undefined, N = null, M = Math, I = Intl, abs = M.abs, fl = M.floor, rd
   nf = (l: string | undefined, lo: number, hi: number, sd: 'auto' | 'always' | 'exceptZero' | 'never' = 'auto', nt: 'standard' | 'compact' = 'standard', st: 'decimal' | 'percent' = 'decimal'): Intl.NumberFormat =>
     cGet(nc, `${l ?? ''}|${st}|${nt}|${lo}|${hi}|${sd}`, () => new I.NumberFormat(l, { style: st, notation: nt, minimumFractionDigits: lo, maximumFractionDigits: mx(lo, hi), signDisplay: sd, ...(nt === 'compact' ? { compactDisplay: 'short' } : {}) })),
   nfo = (o: NumberFormatOptions | undefined, lo: number, hi: number, nt?: 'standard' | 'compact', st?: 'decimal' | 'percent'): Intl.NumberFormat => nf(o?.locale, lo, hi, o?.signDisplay, nt, st),
-  df = (l: string | undefined, st: 'short' | 'medium' | 'long' | 'time', tz: string | undefined): Intl.DateTimeFormat =>
+  df = (l: string | undefined, st: 'short' | 'medium' | 'long' | 'time' | 'msg' | 'msgy', tz: string | undefined): Intl.DateTimeFormat =>
     cGet(dc, `${l ?? ''}|${st}|${tz ?? ''}`, () => {
-      let d = '2-digit' as const, o: Intl.DateTimeFormatOptions = st === 'time' ? { hour: d, minute: d, second: d } : { dateStyle: st, timeStyle: st === 'long' ? st : 'short' };
+      let d = '2-digit' as const, s = 'short' as const, nm = 'numeric' as const,
+        o: Intl.DateTimeFormatOptions = st === 'time' ? { hour: d, minute: d, second: d }
+          : st === 'msg' ? { weekday: s, month: s, day: nm }
+          : st === 'msgy' ? { weekday: s, month: s, day: nm, year: nm }
+          : { dateStyle: st, timeStyle: st === 'long' ? st : s };
       try { return new I.DateTimeFormat(l, tz !== U ? { ...o, timeZone: tz } : o); } catch { return new I.DateTimeFormat(l, o); }
     }),
+  ymd = (d: Date, tz: string | undefined): readonly [number, number, number] => {
+    if (tz === U) return [d.getFullYear(), d.getMonth() + 1, d.getDate()];
+    if (tz === 'UTC') return [d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate()];
+    let f = cGet(dc, `ymd|${tz}`, () => {
+      let o: Intl.DateTimeFormatOptions = { year: 'numeric', month: '2-digit', day: '2-digit' };
+      try { return new I.DateTimeFormat('en-CA', { ...o, timeZone: tz }); } catch { return new I.DateTimeFormat('en-CA', o); }
+    });
+    let y = 0, m = 0, dy = 0;
+    for (let p of f.formatToParts(d)) { if (p.type === 'year') y = +p.value; else if (p.type === 'month') m = +p.value; else if (p.type === 'day') dy = +p.value; }
+    return [y, m, dy];
+  },
   bad = (v: number | null | undefined, fb = MISSING_VALUE): string | null => v == N ? fb : fin(v) ? N : v !== v ? 'NaN' : v > 0 ? '∞' : '-∞',
   nz = (v: number, d: number): number => !v || abs(v) < 0.5 * 10 ** -d ? 0 : v,
   rt = (v: number, d: number): number => { let f = 10 ** d; return rd(v * f) / f; },
@@ -172,9 +189,18 @@ export function formatDuration(ms: number | null | undefined, o?: DurationFormat
 
 /** Locale- and timezone-safe absolute date/time formatter. */
 export function formatDate(v: number | Date | string | null | undefined, o?: DateFormatOptions): string {
-  let ms = ep(v); if (ms === N) return MISSING_VALUE;
-  let d = new Date(ms), st = o?.style ?? 'medium', tz = o?.tz;
-  try { return st === 'iso' ? d.toISOString() : df(o?.locale, st, !tz || tz === 'local' ? U : tz === 'utc' ? 'UTC' : tz).format(d); }
+  let ms = ep(v); if (ms === N || abs(ms) > 8.64e15) return MISSING_VALUE;
+  let d = new Date(ms), st = o?.style ?? 'medium', tz = o?.tz, z = !tz || tz === 'local' ? U : tz === 'utc' ? 'UTC' : tz;
+  try {
+    if (st === 'iso') return d.toISOString();
+    if (st === 'message') {
+      let nm = o?.now, r = new Date(fin(nm) && abs(nm!) <= 8.64e15 ? nm! : Date.now());
+      let [dy, dm, dd] = ymd(d, z), [ry, rm, rd] = ymd(r, z);
+      let prior = dy < ry || (dy === ry && (dm < rm || (dm === rm && dd < rd)));
+      return df(o?.locale, prior ? (dy < ry ? 'msgy' : 'msg') : 'time', z).format(d);
+    }
+    return df(o?.locale, st, z).format(d);
+  }
   catch { return MISSING_VALUE; }
 }
 
