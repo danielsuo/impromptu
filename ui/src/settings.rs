@@ -1,19 +1,16 @@
 //! `[ui]` settings TOML schema, defaults, validation, and runtime resolution.
 
-use crate::config::{ensure_obj, set_if_missing};
 use crate::shortcuts::{
-    merge_shortcut_defaults, shortcuts_schema_fields, validate_shortcut_chord,
+    validate_shortcut_chord,
     validate_shortcut_collisions, validate_shortcuts, validate_shortcuts_value, ShortcutsConfig,
 };
 use crate::surface_verify::verify_view_spec_json;
-use crate::ServerConfig;
 use axum::http::{uri::Authority, Uri};
-use impromptu_core::config::{
-    default_config_path, opt_trimmed, resolve_config_path, try_load_config_section,
-};
+use crate::config::host_io::{default_config_path, resolve_config_path, try_load_config_section};
+use impromptu_core::pkg::runtime::opt_trimmed;
 use impromptu_core::plugin::is_valid_plugin_ident;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::{json, Map, Value};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -424,26 +421,6 @@ pub(crate) fn normalize_cors_origins(origins: &[String]) -> Result<Vec<String>, 
 }
 
 /// Resolves the `auth_dir` that must be checked against store parent trees during config
-/// validation: an explicit `ui.auth_dir` when set, or the fallback/default `auth_dir` whenever
-/// `ui.device_auth = true` (since device auth always requires a persistent `auth_dir`).
-pub(crate) fn effective_config_auth_dir(
-    ui_val: Option<&Value>,
-    fallback_explicit: Option<&Path>,
-) -> Option<PathBuf> {
-    let ui = ui_val?;
-    if let Some(raw) = ui
-        .get("auth_dir")
-        .and_then(Value::as_str)
-        .and_then(impromptu_core::config::resolve_path)
-    {
-        return Some(raw);
-    }
-    if ui.get("device_auth").and_then(Value::as_bool) == Some(true) {
-        return Some(fallback_explicit.map_or_else(default_auth_dir, Path::to_path_buf));
-    }
-    None
-}
-
 /// `[ui]` configuration section parsed from `config.toml` / JSON5.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -553,26 +530,6 @@ pub fn is_ui_enabled(cfg: Option<&Path>) -> Result<bool, String> {
     Ok(UiConfig::load_from_path(cfg)?.enabled)
 }
 
-pub(crate) const UI_RESTART_REQUIRED_KEYS: &[&str] = &[
-    "ui.enabled",
-    "ui.bind",
-    "ui.port",
-    "ui.allow_remote",
-    "ui.allow_unauthenticated",
-    "ui.auth_token",
-    "ui.device_auth",
-    "ui.auth_dir",
-    "ui.instance_name",
-    "ui.base_path",
-    "ui.public_url",
-    "ui.trusted_proxies",
-    "ui.allow_funnel",
-    "ui.funnel_allow_paths",
-    "ui.cors_origins",
-    "ui.hot_reload",
-    "ui.allow_restart",
-    "ui.frontend_dir",
-];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -594,7 +551,7 @@ pub(crate) fn validate_feedback_channel(raw: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err("ui.feedback.channel must not be empty".into());
     }
-    if !impromptu_swarm::is_valid_channel_name(trimmed) {
+    if !is_valid_channel_name(trimmed) {
         return Err(format!(
             "ui.feedback.channel '{trimmed}' must be 1..=64 chars of lowercase letters, digits, '-', '_', or 'imp::<plugin>'"
         ));
@@ -602,13 +559,6 @@ pub(crate) fn validate_feedback_channel(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub(crate) struct UiFeedbackState {
-    pub developer_mode: bool,
-    pub feedback_configured: bool,
-    pub hook_configured: bool,
-}
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -645,6 +595,7 @@ pub(crate) struct UiTomlConfig {
     pub core: UiConfig,
     pub shortcuts: ShortcutsConfig,
     pub feedback: UiFeedbackTomlConfig,
+    pub push: crate::push::PushConfig,
     pub commands: BTreeMap<String, UiCommandTomlConfig>,
     pub views: BTreeMap<String, Value>,
 }
@@ -723,27 +674,10 @@ pub(crate) fn load_ui_settings(cfg_p: Option<&Path>) -> Result<UiTomlConfig, Str
     if let Some(ref raw_ch) = cfg.feedback.channel {
         cfg.feedback.channel = Some(validate_feedback_channel(raw_ch)?);
     }
+    cfg.push.normalize_and_validate()?;
     Ok(cfg)
 }
 
-impl UiTomlConfig {
-    pub(crate) fn feedback_state(&self, feedback_plugin_enabled: bool) -> UiFeedbackState {
-        let hook_configured = opt_trimmed(self.feedback.script.as_deref()).is_some();
-        let channel_configured = opt_trimmed(self.feedback.channel.as_deref()).is_some();
-        UiFeedbackState {
-            developer_mode: self.core.developer_mode.unwrap_or(false),
-            feedback_configured: hook_configured || channel_configured || feedback_plugin_enabled,
-            hook_configured,
-        }
-    }
-}
-
-pub(crate) fn load_ui_feedback_config(
-    cfg_p: Option<&Path>,
-) -> Result<(bool, UiFeedbackTomlConfig), String> {
-    let ui_toml = load_ui_settings(cfg_p)?;
-    Ok((ui_toml.core.developer_mode.unwrap_or(false), ui_toml.feedback))
-}
 
 pub fn ui_config_hot_reload(cfg_p: Option<&Path>) -> Result<Option<bool>, String> {
     let Some(p) = resolve_config_path(cfg_p) else {
@@ -772,60 +706,6 @@ pub fn resolve_ui_auth_token(
     Ok(opt_trimmed(ui_toml.core.auth_token.as_deref()))
 }
 
-pub(crate) fn apply_ui_runtime_defaults(cfg: &ServerConfig, disk: &mut Map<String, Value>) {
-    let ui_obj = ensure_obj(disk, "ui");
-    set_if_missing(ui_obj, "enabled", json!(false));
-    set_if_missing(ui_obj, "bind", json!(cfg.bind));
-    if cfg.port > 0 {
-        set_if_missing(ui_obj, "port", json!(cfg.port));
-    } else {
-        set_if_missing(ui_obj, "port", Value::Null);
-    }
-    set_if_missing(ui_obj, "allow_remote", json!(cfg.allow_remote));
-    set_if_missing(ui_obj, "allow_unauthenticated", json!(cfg.allow_unauthenticated));
-    set_if_missing(ui_obj, "device_auth", json!(cfg.device_auth));
-    if let Some(ref ad) = cfg.auth_dir {
-        set_if_missing(ui_obj, "auth_dir", json!(ad.to_string_lossy().to_string()));
-    } else {
-        set_if_missing(ui_obj, "auth_dir", Value::Null);
-    }
-    set_if_missing(
-        ui_obj,
-        "instance_name",
-        cfg.instance_name.as_ref().map_or(Value::Null, |n| json!(n)),
-    );
-    set_if_missing(ui_obj, "base_path", json!(cfg.base_path));
-    set_if_missing(
-        ui_obj,
-        "public_url",
-        cfg.public_url.as_ref().map_or(Value::Null, |u| json!(u)),
-    );
-    set_if_missing(ui_obj, "trusted_proxies", json!(cfg.trusted_proxies));
-    set_if_missing(ui_obj, "allow_funnel", json!(cfg.allow_funnel));
-    set_if_missing(ui_obj, "funnel_allow_paths", json!(cfg.funnel_allow_paths));
-    set_if_missing(ui_obj, "cors_origins", json!(cfg.cors_origins));
-    set_if_missing(ui_obj, "hot_reload", json!(cfg.hot_reload));
-    set_if_missing(ui_obj, "allow_restart", json!(cfg.allow_restart));
-    set_if_missing(ui_obj, "construction_mode", json!(cfg.construction_mode));
-    set_if_missing(ui_obj, "stale_after_secs", json!(cfg.stale_after_secs));
-    set_if_missing(ui_obj, "poll_ms", json!(cfg.poll_ms));
-    set_if_missing(ui_obj, "developer_mode", json!(false));
-    set_if_missing(ui_obj, "theme", Value::Null);
-    if let Some(ref fe) = cfg.frontend_dir {
-        set_if_missing(ui_obj, "frontend_dir", json!(fe.to_string_lossy().to_string()));
-    } else {
-        set_if_missing(ui_obj, "frontend_dir", Value::Null);
-    }
-    // Note: `ui.auth_token` stays omitted from `config.ui` when not persisted on disk
-    // so runtime/env tokens are never fabricated into config.toml on save; `schema`
-    // still exposes `ui.auth_token` in the Settings view.
-    merge_shortcut_defaults(ui_obj);
-    let fb_obj = ensure_obj(ui_obj, "feedback");
-    set_if_missing(fb_obj, "channel", Value::Null);
-    set_if_missing(fb_obj, "script", Value::Null);
-    set_if_missing(fb_obj, "timeout_secs", json!(30));
-}
-
 fn validate_non_empty_opt_string(v: &Value, label: &str) -> Result<(), String> {
     if v.is_null() {
         return Ok(());
@@ -839,7 +719,7 @@ fn validate_non_empty_opt_string(v: &Value, label: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn validate_ui_settings_value(ui: &Value) -> Result<(), String> {
+pub fn validate_ui_settings_value(ui: &Value) -> Result<(), String> {
     let ui_obj = ui
         .as_object()
         .ok_or_else(|| "[ui] must be an object/table".to_string())?;
@@ -1053,70 +933,10 @@ pub(crate) fn validate_ui_settings_value(ui: &Value) -> Result<(), String> {
             }
         }
     }
+    if let Some(push_val) = ui_obj.get("push") {
+        crate::push::validate_push_settings_value(push_val)?;
+    }
     Ok(())
-}
-
-pub(crate) fn ui_schema_sections() -> Vec<Value> {
-    vec![
-        json!({
-            "section": "ui",
-            "title": "[ui]",
-            "fields": [
-                { "key": "enabled", "type": "boolean", "default": false, "restart_required": true, "description": "Start embedded HTTP+SSE UI alongside agent" },
-                { "key": "bind", "type": "string", "default": "127.0.0.1", "restart_required": true, "description": "HTTP bind host" },
-                { "key": "port", "type": "number", "nullable": true, "default": Value::Null, "restart_required": true, "description": "HTTP listen port (1-65535)" },
-                { "key": "allow_remote", "type": "boolean", "default": false, "restart_required": true, "description": "Allow non-loopback requests" },
-                { "key": "allow_unauthenticated", "type": "boolean", "default": false, "restart_required": true, "description": "Allow non-loopback UI bind without auth_token or device_auth (trusted networks only)" },
-                { "key": "auth_token", "type": "string", "nullable": true, "secret": true, "default": Value::Null, "restart_required": true, "description": "Bearer auth token (redacted on disk)" },
-                { "key": "device_auth", "type": "boolean", "default": false, "restart_required": true, "description": "Enable persistent per-device pairing, rotating Bearer tokens, and session-cookie bridging backed by <auth_dir>/devices.db" },
-                { "key": "auth_dir", "type": "string", "nullable": true, "default": Value::Null, "restart_required": true, "description": "Dedicated 0700 auth state directory outside every mounted store.db parent tree (defaults to ${XDG_CONFIG_HOME:-~/.config}/impromptu/auth)" },
-                { "key": "instance_name", "type": "string", "nullable": true, "default": Value::Null, "restart_required": true, "description": "Optional display name exposed in /.well-known/impromptu and /api/hello (null when unset)" },
-                { "key": "base_path", "type": "string", "default": "", "restart_required": true, "description": "Optional URL subpath prefix (empty for root, e.g. /imp)" },
-                { "key": "public_url", "type": "string", "nullable": true, "default": Value::Null, "restart_required": true, "description": "Optional externally reachable http(s):// base URL" },
-                { "key": "trusted_proxies", "type": "array", "default": [], "restart_required": true, "description": "Immediate peer IPv4/IPv6 CIDR blocks trusted for X-Forwarded-* and proxy user headers" },
-                { "key": "allow_funnel", "type": "boolean", "default": false, "restart_required": true, "description": "Permit Tailscale-Funnel-Request strictly on ui.funnel_allow_paths (default false rejects all Funnel requests with 403)" },
-                { "key": "funnel_allow_paths", "type": "array", "default": [], "restart_required": true, "description": "Normalized '/' path prefixes allowed when ui.allow_funnel is true (never / or /api/auth/*)" },
-                { "key": "cors_origins", "type": "array", "default": [], "restart_required": true, "description": "Additional explicit <scheme>://<host>[:<port>] origins allowed for strict Bearer-only CORS" },
-                { "key": "hot_reload", "type": "boolean", "default": true, "restart_required": true, "description": "Watch frontend assets and server binary for live reload" },
-                { "key": "allow_restart", "type": "boolean", "default": true, "restart_required": true, "description": "Allow in-UI server hot restart via /api/restart" },
-                { "key": "construction_mode", "type": "boolean", "default": true, "description": "Enable staged UI construction choreography (default on)" },
-                { "key": "frontend_dir", "type": "string", "nullable": true, "default": Value::Null, "restart_required": true, "description": "Override compiled UI assets directory" },
-                { "key": "stale_after_secs", "type": "number", "default": 120, "description": "Agent offline threshold in seconds" },
-                { "key": "poll_ms", "type": "number", "default": 250, "description": "Store poll interval in milliseconds" },
-                { "key": "developer_mode", "type": "boolean", "default": false, "description": "Enable developer-mode feedback tools" },
-                { "key": "theme", "type": "string", "nullable": true, "default": Value::Null, "description": "Active plugin theme ID (e.g. plugin:theme_id or default)" },
-                { "key": "logo_fg", "type": "string", "nullable": true, "default": crate::logo::DEFAULT_LOGO_FG, "description": "Logo glyph hex color (#RGB or #RRGGBB)" },
-                { "key": "logo_bg", "type": "string", "nullable": true, "default": crate::logo::DEFAULT_LOGO_BG, "description": "Logo background hex color (#RGB or #RRGGBB)" },
-                { "key": "logo_accent", "type": "string", "nullable": true, "default": crate::logo::DEFAULT_LOGO_ACCENT, "description": "Logo block-cursor hex color (#RGB or #RRGGBB; tracks logo_fg when unset)" },
-                { "key": "user_name", "type": "string", "nullable": true, "default": Value::Null, "description": "Display handle for human-authored messages (defaults to OS username)" },
-            ],
-        }),
-        json!({
-            "section": "ui.shortcuts",
-            "title": "[ui.shortcuts]",
-            "fields": shortcuts_schema_fields(),
-        }),
-        json!({
-            "section": "ui.commands",
-            "title": "[ui.commands]",
-            "fields": [],
-        }),
-        json!({
-            "section": "ui.views",
-            "title": "[ui.views]",
-            "fields": [],
-        }),
-        json!({
-            "section": "ui.feedback",
-            "title": "[ui.feedback]",
-            "fields": [
-                { "key": "channel", "type": "string", "nullable": true, "default": Value::Null, "description": "Optional chat channel where submitted feedback is posted as a root message" },
-                { "key": "script", "type": "string", "nullable": true, "default": Value::Null, "description": "External script invoked by feedback sender" },
-                { "key": "timeout_secs", "type": "number", "nullable": true, "default": 30, "description": "Feedback script timeout in seconds (1-300)" },
-                { "key": "args", "type": "array", "nullable": true, "default": [], "description": "Extra CLI arguments passed to feedback script" },
-            ],
-        }),
-    ]
 }
 
 fn validate_ui_commands_value(val: &Value) -> Result<BTreeMap<String, String>, String> {
@@ -1195,9 +1015,81 @@ fn validate_ui_views_value(val: &Value) -> Result<(), String> {
     validate_ui_views_map(&views)
 }
 
+const MAX_CHANNEL_LEN: usize = 64;
+const PLUGIN_CHANNEL_PREFIX: &str = "imp::";
+
+fn is_valid_channel_ident(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
+fn is_valid_channel_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_CHANNEL_LEN
+        && (is_valid_channel_ident(name)
+            || name.strip_prefix(PLUGIN_CHANNEL_PREFIX).is_some_and(is_valid_channel_ident))
+}
+
+pub const DEV_REBUILD_DEFAULT_TIMEOUT_SECS: u64 = 300;
+
+/// Opt-in `[dev]` rebuild configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DevConfig {
+    pub enabled: bool,
+    pub allow_remote: bool,
+    pub rebuild_cmd: Option<Vec<String>>,
+    pub restart_after_rebuild: bool,
+    pub timeout_secs: u64,
+}
+
+impl Default for DevConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            allow_remote: false,
+            rebuild_cmd: None,
+            restart_after_rebuild: false,
+            timeout_secs: DEV_REBUILD_DEFAULT_TIMEOUT_SECS,
+        }
+    }
+}
+
+impl DevConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.timeout_secs == 0 {
+            return Err("[dev].timeout_secs must be >= 1".into());
+        }
+        if let Some(ref argv) = self.rebuild_cmd {
+            if argv.is_empty() || argv[0].trim().is_empty() {
+                return Err("[dev].rebuild_cmd must have a non-empty program argv[0]".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn is_configured(&self) -> bool {
+        self.rebuild_cmd
+            .as_deref()
+            .is_some_and(|a| !a.is_empty() && !a[0].trim().is_empty())
+    }
+}
+
+pub fn ui_dev_config(cfg_p: Option<&Path>) -> Result<DevConfig, String> {
+    let Some(p) = resolve_config_path(cfg_p) else {
+        return Ok(DevConfig::default());
+    };
+    let cfg: DevConfig = try_load_config_section(&p, "dev")?;
+    cfg.validate()?;
+    Ok(cfg)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn load_ui_settings_and_auth_token_resolution() {
@@ -1277,18 +1169,10 @@ mod tests {
             load_ui_settings(Some(&ok_cfg)).unwrap().feedback.channel.as_deref(),
             Some("imp::flywheel")
         );
-        let mut default_ui = load_ui_settings(None).unwrap();
-        let fb_off = default_ui.feedback_state(false);
-        assert!(!fb_off.developer_mode && !fb_off.feedback_configured && !fb_off.hook_configured);
-        let fb_plugin = default_ui.feedback_state(true);
-        assert!(fb_plugin.feedback_configured && !fb_plugin.hook_configured);
-        default_ui.feedback.channel = Some("imp::flywheel".into());
-        let fb_chan = default_ui.feedback_state(false);
-        assert!(fb_chan.feedback_configured && !fb_chan.hook_configured);
-        default_ui.feedback.channel = None;
-        default_ui.feedback.script = Some("/bin/true".into());
-        let fb_hook = default_ui.feedback_state(false);
-        assert!(fb_hook.feedback_configured && fb_hook.hook_configured);
+        let default_ui = load_ui_settings(None).unwrap();
+        assert_eq!(default_ui.core.developer_mode, None);
+        assert_eq!(default_ui.feedback.channel, None);
+        assert_eq!(default_ui.feedback.script, None);
     }
 
     #[test]
@@ -1638,5 +1522,31 @@ mod tests {
         let loaded = load_ui_config(Some(&cfg_p)).unwrap();
         assert_eq!(loaded.device_auth, Some(true));
         assert_eq!(loaded.cors_origins, vec!["https://a.example".to_string()]);
+    }
+
+    #[test]
+    fn channel_name_validator_matches_swarm_parity() {
+        let long_ok = "a".repeat(64);
+        let long_bad = "a".repeat(65);
+        for name in [
+            "",
+            "main",
+            "a-b_0",
+            "Main",
+            "bad space",
+            "bad/slash",
+            "imp::",
+            "imp::flywheel",
+            "imp::Bad",
+            "imp::a::b",
+            long_ok.as_str(),
+            long_bad.as_str(),
+        ] {
+            assert_eq!(
+                is_valid_channel_name(name),
+                impromptu_swarm::is_valid_channel_name(name),
+                "name={name}"
+            );
+        }
     }
 }

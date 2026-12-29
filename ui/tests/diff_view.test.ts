@@ -208,7 +208,7 @@ describe('<imp-diff-view> structural, CSS, budget & lazy-packaging invariants', 
     }
 
     const cssCount = readdirSync(join(UI_DIR, 'components')).filter((n) => n.endsWith('.css')).length;
-    assert.equal(cssCount, 55);
+    assert.equal(cssCount, 56);
     assert.ok(readFileSync(join(UI_DIR, 'README.md'), 'utf8').includes(`${cssCount} Light-DOM`));
     assert.ok(readFileSync(join(REPO_DIR, 'mobile', 'scripts', 'sync_web.sh'), 'utf8').includes('ui/components/diff_view.css'));
   });

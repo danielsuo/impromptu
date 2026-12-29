@@ -151,7 +151,7 @@ public enum RegistryError: Error, Equatable, Sendable, CustomStringConvertible {
     }
 }
 
-public enum PushMode: String, Equatable, Sendable {
+public enum PushMode: String, Codable, Equatable, Sendable {
     case e2ee
     case wake
 }
@@ -314,29 +314,52 @@ public struct CachedHandshake: Equatable, Sendable {
     public var uiVersion: String
     public var authModes: [String]
     public var capabilities: [String]
+    public var role: String?
+    public var storeApiPrefix: String?
+
+    /// Same-origin `StaticUiHost` proxied store mount (`/stores/<storeId>`), or `""` for direct/legacy hosts.
+    public var storeMountPrefix: String {
+        StoreHttpProtocol.proxiedStoreMountPrefix(fromStoreApiPrefix: storeApiPrefix)
+    }
+
+    /// True when the instance speaks Direct-Store `/api/v1/*` (standalone `store_http` or `StaticUiHost` proxy).
+    public var isDirectStore: Bool {
+        storeApiPrefix != nil || role == "store" || role == "ui"
+    }
 
     public init(
         protocolVersion: Int,
         minProtocolVersion: Int,
         uiVersion: String,
         authModes: [String],
-        capabilities: [String]
+        capabilities: [String],
+        role: String? = nil,
+        storeApiPrefix: String? = nil
     ) {
         self.protocolVersion = protocolVersion
         self.minProtocolVersion = minProtocolVersion
         self.uiVersion = uiVersion
         self.authModes = authModes
         self.capabilities = capabilities
+        self.role = role
+        self.storeApiPrefix = storeApiPrefix
     }
 
     public func toJSONValue() -> JSONValue {
-        .object([
+        var obj: [String: JSONValue] = [
             "protocol_version": .int(Int64(protocolVersion)),
             "min_protocol_version": .int(Int64(minProtocolVersion)),
             "ui_version": .string(uiVersion),
             "auth_modes": .array(authModes.map(JSONValue.string)),
             "capabilities": .array(capabilities.map(JSONValue.string)),
-        ])
+        ]
+        if let role, !role.isEmpty {
+            obj["role"] = .string(role)
+        }
+        if let storeApiPrefix, !storeApiPrefix.isEmpty {
+            obj["store_api_prefix"] = .string(storeApiPrefix)
+        }
+        return .object(obj)
     }
 }
 
@@ -708,6 +731,27 @@ public struct InstanceRegistry: Equatable, Sendable {
         }
         let authModes = try readStringArray(hsObj, key: "auth_modes", path: "\(path).handshake.auth_modes")
         let capabilities = try readStringArray(hsObj, key: "capabilities", path: "\(path).handshake.capabilities")
+        let role: String?
+        if let rawRole = hsObj["role"], !rawRole.isNull {
+            guard let str = rawRole.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !str.isEmpty else {
+                throw RegistryError.invalidField(path: "\(path).handshake.role", reason: "must be a non-empty string")
+            }
+            role = str
+        } else {
+            role = nil
+        }
+        let storeApiPrefix: String?
+        if let rawPrefix = hsObj["store_api_prefix"], !rawPrefix.isNull {
+            guard let str = rawPrefix.stringValue,
+                  str.hasPrefix("/"),
+                  let norm = try? NormalizedServerURL.normalizeBasePath(str),
+                  !norm.isEmpty else {
+                throw RegistryError.invalidField(path: "\(path).handshake.store_api_prefix", reason: "must be a valid path")
+            }
+            storeApiPrefix = norm
+        } else {
+            storeApiPrefix = nil
+        }
 
         guard let pushObj = obj["push"]?.objectValue else {
             throw RegistryError.invalidField(path: "\(path).push", reason: "must be an object")
@@ -752,7 +796,9 @@ public struct InstanceRegistry: Equatable, Sendable {
                 minProtocolVersion: minProtoVer,
                 uiVersion: uiVersion,
                 authModes: authModes,
-                capabilities: capabilities
+                capabilities: capabilities,
+                role: role,
+                storeApiPrefix: storeApiPrefix
             ),
             push: PushRegistrationMeta(
                 enabled: pushEnabled,

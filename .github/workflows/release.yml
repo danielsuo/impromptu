@@ -167,8 +167,9 @@ jobs:
           ./verifiers/pre_push_audit.sh --skip-tests
           sh -n ./install.sh
           ./verifiers/test_install.sh
+          ./verifiers/verify_cloud_templates.sh --self-test
           ./ui/scripts/build_frontend.sh --check
-          git diff --exit-code -- ui/ plugins/
+          git diff --exit-code -- ui/ packages/
 
       - name: Lock dependencies & verify standalone in-process server builtins
         run: |
@@ -316,12 +317,43 @@ jobs:
           ARCHIVE="${OUT_DIR}/${PKG_NAME}.tar.gz"
           (
             cd "${RUNNER_TEMP}/stage"
+            # Pin POSIX ustar on both GNU tar and macOS bsdtar so archives never
+            # emit PAX ('x'/'g') or GNU long-name ('L') headers rejected by the
+            # streaming release extractor in imp/src/supervise/staging.rs.
             if tar --version 2>/dev/null | grep -qi 'GNU tar'; then
-              tar --sort=name --owner=0 --group=0 --numeric-owner -czf "${ARCHIVE}" "${PKG_NAME}"
+              tar --format=ustar --sort=name --owner=0 --group=0 --numeric-owner -czf "${ARCHIVE}" "${PKG_NAME}"
             else
-              find "${PKG_NAME}" ! -type d -print | LC_ALL=C sort | COPYFILE_DISABLE=1 tar -czf "${ARCHIVE}" -T -
+              find "${PKG_NAME}" ! -type d -print | LC_ALL=C sort | COPYFILE_DISABLE=1 tar --format=ustar --uid 0 --gid 0 --uname "" --gname "" -czf "${ARCHIVE}" -T -
             fi
           )
+          python3 - "${ARCHIVE}" <<'PY'
+          import gzip, sys
+          with gzip.open(sys.argv[1], "rb") as fh:
+            count = 0
+            while True:
+              hdr = fh.read(512)
+              if not hdr or hdr == b"\x00" * 512:
+                break
+              if len(hdr) != 512:
+                raise SystemExit("truncated tar header")
+              magic = hdr[257:263]
+              tflag = hdr[156:157]
+              if magic != b"ustar\x00":
+                raise SystemExit(f"expected POSIX ustar magic, got {magic!r}")
+              if tflag not in (b"0", b"\x00", b"5"):
+                raise SystemExit(f"disallowed tar typeflag {tflag!r} (PAX/GNU/symlink/special forbidden)")
+              raw_sz = hdr[124:136].split(b"\x00", 1)[0].strip()
+              size = int(raw_sz, 8) if raw_sz else 0
+              rem = size + ((512 - (size % 512)) % 512)
+              while rem > 0:
+                chunk = fh.read(min(rem, 65536))
+                if not chunk:
+                  raise SystemExit("truncated tar entry payload")
+                rem -= len(chunk)
+              count += 1
+            if count == 0:
+              raise SystemExit("empty release tar archive")
+          PY
 
           (
             cd "${OUT_DIR}"
@@ -379,16 +411,20 @@ jobs:
 
           "${IMP_BIN}" --version
           HELP_OUT="$("${IMP_BIN}" --help)"
-          SUBCMDS=(run emit serve repl store ui plugin)
+          SUBCMDS=(run emit serve repl store ui pkg)
           for subcmd in "${SUBCMDS[@]}"; do
             if ! printf '%s\n' "${HELP_OUT}" | grep -qE "^[[:space:]]+${subcmd}([[:space:]]|$)"; then
               echo "imp --help missing expected subcommand: ${subcmd}" >&2
               exit 1
             fi
           done
-          "${IMP_BIN}" plugin schema | python3 -c 'import json,sys; d=json.load(sys.stdin); assert isinstance(d, dict) and d'
+          if printf '%s\n' "${HELP_OUT}" | grep -qE "^[[:space:]]+plugin([[:space:]]|$)"; then
+            echo "imp --help still exposes removed subcommand: plugin" >&2
+            exit 1
+          fi
+          "${IMP_BIN}" pkg schema | python3 -c 'import json,sys; d=json.load(sys.stdin); assert isinstance(d, dict) and d'
           "${IMP_BIN}" inspect plugins --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert isinstance(d, list) and len(d) > 0'
-          (cd "${GITHUB_WORKSPACE}" && "${IMP_BIN}" plugin compat --all --json) \
+          (cd "${GITHUB_WORKSPACE}" && "${IMP_BIN}" pkg compat --all --json) \
             | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("ok") is True and d.get("schema_compatible") is True'
 
           PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
@@ -433,19 +469,42 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  cloud-canary-gate:
+    name: Pre-Release Live Cloud Canary (OIDC)
+    needs: [verify]
+    if: >-
+      needs.verify.outputs.draft == 'false' &&
+      needs.verify.outputs.prerelease == 'false' &&
+      vars.IMP_CLOUD_CANARY_ENABLED == 'true'
+    permissions:
+      contents: read
+      id-token: write
+      issues: write
+    uses: ./.github/workflows/cloud-canary.yml
+    with:
+      mode: canary
+
   publish:
     name: Assemble SHA256SUMS & Publish GitHub Release
-    needs: [verify, build-server]
+    needs: [verify, build-server, cloud-canary-gate]
+    if: >-
+      always() &&
+      !cancelled() &&
+      needs.verify.result == 'success' &&
+      needs.build-server.result == 'success' &&
+      (needs.cloud-canary-gate.result == 'success' || needs.cloud-canary-gate.result == 'skipped')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: write
     steps:
-      - name: Checkout installer script
+      - name: Checkout installer script & cloud templates
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: install.sh
+          sparse-checkout: |
+            install.sh
+            deploy/cloud
           sparse-checkout-cone-mode: false
 
       - name: Download all server release artifacts
@@ -462,6 +521,8 @@ jobs:
           set -euo pipefail
           DIST_DIR="${RUNNER_TEMP}/dist"
           install -m 0755 ./install.sh "${DIST_DIR}/install.sh"
+          PYTHONDONTWRITEBYTECODE=1 python3 ./deploy/cloud/render.py \
+            --stage-release --tag "${RELEASE_TAG}" --out-dir "${DIST_DIR}"
 
           cd "${DIST_DIR}"
           EXPECTED_TARGETS=(
@@ -488,10 +549,98 @@ jobs:
             exit 1
           fi
 
-          rm -f SHA256SUMS
-          LC_ALL=C sha256sum "${ARCHIVES[@]}" install.sh > SHA256SUMS
-          sha256sum -c SHA256SUMS
+          CLOUD_ASSETS=(
+            azuredeploy.json
+            cloud-init.bundle.json
+            cloudformation.yaml
+            manifest.json
+          )
+          for asset in "${CLOUD_ASSETS[@]}"; do
+            if [[ ! -s "${DIST_DIR}/${asset}" ]]; then
+              echo "Missing required cloud release asset: ${asset}" >&2
+              exit 1
+            fi
+          done
+
+          rm -f SHA256SUMS SHA256SUMS.sig
+          LC_ALL=C sha256sum "${ARCHIVES[@]}" install.sh "${CLOUD_ASSETS[@]}" > SHA256SUMS
+          sha256sum -c --strict SHA256SUMS
           cat SHA256SUMS
+
+      - name: Sign SHA256SUMS with Ed25519 (fail-closed parity)
+        id: sign
+        env:
+          IMP_RELEASE_ED25519_PRIVATE_KEY: ${{ secrets.IMP_RELEASE_ED25519_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          set +x
+          umask 077
+
+          DIST_DIR="${RUNNER_TEMP}/dist"
+          PUB_FILE="${GITHUB_WORKSPACE}/deploy/cloud/release-signing-key.pub"
+          KEY_FILE="${RUNNER_TEMP}/imp-release-ed25519.key"
+          DER_PIN="${RUNNER_TEMP}/imp-release-pub-pin.der"
+          DER_KEY="${RUNNER_TEMP}/imp-release-pub-derived.der"
+          cleanup_keys() {
+            local f
+            local tmp_files=("${KEY_FILE}" "${DER_PIN}" "${DER_KEY}")
+            for f in "${tmp_files[@]}"; do
+              if [[ -f "${f}" ]]; then
+                shred -u "${f}" 2>/dev/null || rm -f "${f}"
+              fi
+            done
+          }
+          trap cleanup_keys EXIT
+
+          KEY_PINNED=0
+          if [[ -f "${PUB_FILE}" && ! -L "${PUB_FILE}" ]] && grep -qxF -- '-----BEGIN PUBLIC KEY-----' "${PUB_FILE}"; then
+            KEY_PINNED=1
+          fi
+
+          if [[ -n "${IMP_RELEASE_ED25519_PRIVATE_KEY}" ]]; then
+            if [[ "${KEY_PINNED}" -ne 1 ]]; then
+              echo "::error::IMP_RELEASE_ED25519_PRIVATE_KEY is set, but deploy/cloud/release-signing-key.pub is not pinned." >&2
+              exit 1
+            fi
+            python3 - "${KEY_FILE}" <<'PY'
+          import os, pathlib, sys
+          raw = os.environ["IMP_RELEASE_ED25519_PRIVATE_KEY"].strip() + "\n"
+          p = pathlib.Path(sys.argv[1])
+          p.write_text(raw, encoding="utf-8")
+          os.chmod(p, 0o600)
+          PY
+            openssl pkey -pubin -in "${PUB_FILE}" -outform DER -out "${DER_PIN}" >/dev/null
+            python3 - "${DER_PIN}" <<'PY'
+          import pathlib, sys
+          der = pathlib.Path(sys.argv[1]).read_bytes()
+          if len(der) != 44 or not der.startswith(bytes.fromhex("302a300506032b6570032100")):
+            print("deploy/cloud/release-signing-key.pub is not a 44-byte RFC 8410 Ed25519 SPKI key", file=sys.stderr)
+            sys.exit(1)
+          PY
+            openssl pkey -in "${KEY_FILE}" -pubout -outform DER -out "${DER_KEY}" >/dev/null
+            if ! cmp -s "${DER_PIN}" "${DER_KEY}"; then
+              echo "::error::IMP_RELEASE_ED25519_PRIVATE_KEY does not match pinned deploy/cloud/release-signing-key.pub." >&2
+              exit 1
+            fi
+            openssl pkeyutl -sign -inkey "${KEY_FILE}" -rawin \
+              -in "${DIST_DIR}/SHA256SUMS" -out "${DIST_DIR}/SHA256SUMS.sig"
+            SIG_LEN="$(wc -c < "${DIST_DIR}/SHA256SUMS.sig" | tr -d '[:space:]')"
+            if [[ "${SIG_LEN}" != "64" ]]; then
+              echo "::error::Expected 64-byte raw Ed25519 SHA256SUMS.sig, got ${SIG_LEN} bytes." >&2
+              exit 1
+            fi
+            openssl pkeyutl -verify -pubin -inkey "${PUB_FILE}" -rawin \
+              -in "${DIST_DIR}/SHA256SUMS" -sigfile "${DIST_DIR}/SHA256SUMS.sig"
+            chmod 0644 "${DIST_DIR}/SHA256SUMS.sig"
+            install -m 0644 "${PUB_FILE}" "${DIST_DIR}/release-signing-key.pub"
+            printf 'signed=true\n' >> "${GITHUB_OUTPUT}"
+          elif [[ "${KEY_PINNED}" -eq 1 ]]; then
+            echo "::error::deploy/cloud/release-signing-key.pub is pinned, but secret IMP_RELEASE_ED25519_PRIVATE_KEY is missing; refusing unsigned release." >&2
+            exit 1
+          else
+            echo "::warning::Skipping SHA256SUMS.sig: IMP_RELEASE_ED25519_PRIVATE_KEY and deploy/cloud/release-signing-key.pub are both unprovisioned (cloud-init remains fail-closed until pinned)."
+            printf 'signed=false\n' >> "${GITHUB_OUTPUT}"
+          fi
 
       - name: Create or update GitHub Release
         env:
@@ -500,6 +649,7 @@ jobs:
           RELEASE_TAG: ${{ needs.verify.outputs.tag }}
           IS_DRAFT: ${{ needs.verify.outputs.draft }}
           IS_PRERELEASE: ${{ needs.verify.outputs.prerelease }}
+          IS_SIGNED: ${{ steps.sign.outputs.signed }}
           TARGET_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
@@ -550,8 +700,19 @@ jobs:
             "imp-${RELEASE_TAG}-x86_64-apple-darwin.tar.gz"
             "imp-${RELEASE_TAG}-x86_64-unknown-linux-gnu.tar.gz"
             install.sh
+            azuredeploy.json
+            cloud-init.bundle.json
+            cloudformation.yaml
+            manifest.json
             SHA256SUMS
           )
+          if [[ "${IS_SIGNED}" == "true" ]]; then
+            if [[ ! -f "${RUNNER_TEMP}/dist/SHA256SUMS.sig" ]]; then
+              echo "Expected SHA256SUMS.sig when IS_SIGNED=true" >&2
+              exit 1
+            fi
+            ASSETS+=(SHA256SUMS.sig release-signing-key.pub)
+          fi
 
           if [[ "${REL_STATE}" == "draft" ]]; then
             gh release upload "${RELEASE_TAG}" "${ASSETS[@]}" --clobber
@@ -582,3 +743,119 @@ jobs:
             fi
             gh release create "${RELEASE_TAG}" "${ASSETS[@]}" "${CREATE_ARGS[@]}"
           fi
+
+  publish-cloud-s3:
+    name: Mirror Cloud Templates to S3 (OIDC)
+    needs: [verify, publish]
+    if: needs.verify.outputs.draft == 'false' && vars.IMP_AWS_TEMPLATE_ROLE_ARN != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout pinned release signing public key
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: deploy/cloud/release-signing-key.pub
+          sparse-checkout-cone-mode: false
+
+      - name: Download, verify & upload version-pinned cloud templates
+        id: mirror
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+          AWS_ROLE_ARN: ${{ vars.IMP_AWS_TEMPLATE_ROLE_ARN }}
+          AWS_REGION: ${{ vars.IMP_AWS_TEMPLATE_REGION || 'us-east-1' }}
+          S3_BUCKET: ${{ vars.IMP_AWS_TEMPLATE_S3_BUCKET || 'impromptu-cloud-templates' }}
+        run: |
+          set -euo pipefail
+          set +x
+          umask 077
+
+          WORK="${RUNNER_TEMP}/cloud-s3"
+          PUB_FILE="${GITHUB_WORKSPACE}/deploy/cloud/release-signing-key.pub"
+          OIDC_CFG="${WORK}/oidc-curl.cfg"
+          OIDC_JSON="${WORK}/oidc.json"
+          OIDC_TOK="${WORK}/oidc.jwt"
+          mkdir -p "${WORK}"
+          trap 'find "${WORK}" -type f -exec shred -u {} + 2>/dev/null || true; rm -rf "${WORK}"' EXIT
+
+          gh release download "${RELEASE_TAG}" --dir "${WORK}" \
+            --pattern azuredeploy.json \
+            --pattern cloudformation.yaml \
+            --pattern manifest.json \
+            --pattern SHA256SUMS
+
+          if [[ -f "${PUB_FILE}" && ! -L "${PUB_FILE}" ]] && grep -qxF -- '-----BEGIN PUBLIC KEY-----' "${PUB_FILE}"; then
+            gh release download "${RELEASE_TAG}" --dir "${WORK}" \
+              --pattern SHA256SUMS.sig
+            SIG_LEN="$(wc -c < "${WORK}/SHA256SUMS.sig" | tr -d '[:space:]')"
+            if [[ "${SIG_LEN}" != "64" ]]; then
+              echo "::error::Expected 64-byte raw Ed25519 SHA256SUMS.sig, got ${SIG_LEN} bytes." >&2
+              exit 1
+            fi
+            openssl pkey -pubin -in "${PUB_FILE}" -outform DER -out "${WORK}/pub.der" >/dev/null
+            python3 - "${WORK}/pub.der" <<'PY'
+          import pathlib, sys
+          der = pathlib.Path(sys.argv[1]).read_bytes()
+          if len(der) != 44 or not der.startswith(bytes.fromhex("302a300506032b6570032100")):
+            print("deploy/cloud/release-signing-key.pub is not a 44-byte RFC 8410 Ed25519 SPKI key", file=sys.stderr)
+            sys.exit(1)
+          PY
+            openssl pkeyutl -verify -pubin -inkey "${PUB_FILE}" -rawin \
+              -in "${WORK}/SHA256SUMS" -sigfile "${WORK}/SHA256SUMS.sig"
+          fi
+
+          python3 - "${WORK}/SHA256SUMS" "${WORK}/check.sha256" <<'PY'
+          import pathlib, re, sys
+          lines = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+          def pick(name: str) -> str:
+            pat = re.compile(r"^([0-9a-f]{64}) [ *]" + re.escape(name) + r"$")
+            hits = [m.group(1) for ln in lines if (m := pat.fullmatch(ln))]
+            if len(hits) != 1:
+              sys.exit(1)
+            return f"{hits[0]}  {name}\n"
+          out = [pick("azuredeploy.json"), pick("cloudformation.yaml"), pick("manifest.json")]
+          pathlib.Path(sys.argv[2]).write_text("".join(out), encoding="ascii")
+          PY
+          (cd "${WORK}" && sha256sum -c --strict check.sha256)
+
+          python3 - "${OIDC_CFG}" <<'PY'
+          import os, pathlib, sys
+          base = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
+          sep = "&" if "?" in base else "?"
+          url = f"{base}{sep}audience=sts.amazonaws.com"
+          tok = os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]
+          if any(c in url + tok for c in '\r\n"\\'):
+            sys.exit(1)
+          pathlib.Path(sys.argv[1]).write_text(
+              f'url = "{url}"\nheader = "Authorization: bearer {tok}"\n',
+              encoding="utf-8",
+          )
+          PY
+          curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsS \
+            -K "${OIDC_CFG}" -o "${OIDC_JSON}"
+          python3 - "${OIDC_JSON}" "${OIDC_TOK}" <<'PY'
+          import json, pathlib, sys
+          val = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))["value"]
+          pathlib.Path(sys.argv[2]).write_text(val, encoding="ascii")
+          PY
+
+          export AWS_WEB_IDENTITY_TOKEN_FILE="${OIDC_TOK}"
+          SESSION_NAME="impromptu-release-${RELEASE_TAG}"
+          export AWS_ROLE_SESSION_NAME="${SESSION_NAME:0:64}"
+          aws s3 cp "${WORK}/cloudformation.yaml" \
+            "s3://${S3_BUCKET}/${RELEASE_TAG}/cloudformation.yaml" \
+            --content-type "application/yaml" \
+            --cache-control "public, max-age=31536000, immutable"
+          aws s3 cp "${WORK}/azuredeploy.json" \
+            "s3://${S3_BUCKET}/${RELEASE_TAG}/azuredeploy.json" \
+            --content-type "application/json" \
+            --cache-control "public, max-age=31536000, immutable"
+          aws s3 cp "${WORK}/manifest.json" \
+            "s3://${S3_BUCKET}/${RELEASE_TAG}/manifest.json" \
+            --content-type "application/json" \
+            --cache-control "public, max-age=31536000, immutable"

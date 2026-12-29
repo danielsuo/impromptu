@@ -92,11 +92,15 @@
         opacity var(--imp-duration-fast) var(--imp-ease-standard),
         transform var(--imp-duration-normal) var(--imp-ease-spring);
     }
-    :scope > [data-part='panel'][data-state='entering'],
-    :scope > [data-part='panel'][data-state='open'] {
+    :scope > [data-part='panel'][data-state='entering'] {
       grid-template-rows: 1fr;
       opacity: 1;
       transform: translate3d(0, 0, 0);
+    }
+    :scope > [data-part='panel'][data-state='open'] {
+      grid-template-rows: 1fr;
+      opacity: 1;
+      transform: none;
     }
     :scope > [data-part='panel'][data-state='exiting'] {
       grid-template-rows: 1fr;
@@ -113,9 +117,42 @@
       min-inline-size: 0;
       padding-inline: var(--imp-space-2);
     }
+    :scope > [data-part='panel'][data-state='open'] > [data-part='body'] {
+      overflow: visible;
+    }
     :scope > [data-part='panel']:is([data-state='entering'], [data-state='open'], [data-state='exiting']) > [data-part='body'] {
       padding-block-start: var(--imp-space-1);
       padding-block-end: var(--imp-space-2);
+    }
+    :scope[sticky][open] > [data-part='header'] {
+      position: sticky;
+      inset-block-start: var(--_sticky-top, 0px);
+      z-index: var(--_sticky-z, var(--imp-z-sticky));
+      background-color: var(--_sticky-bg, var(--imp-surface-2));
+      border-block-end: var(--imp-border-width) solid transparent;
+    }
+    :scope[sticky][open] > [data-part='header'][data-imp-sticky-stuck='true'] {
+      border-block-end-color: var(--imp-border-subtle);
+      box-shadow: 0 -2px 0 var(--_sticky-bg, var(--imp-surface-2));
+    }
+    :scope[sticky][open] > [data-part='header'][data-imp-sticky-folded='true'] {
+      position: static;
+      border-block-end-color: transparent;
+    }
+    :scope[sticky][open] > [data-part='header'][data-imp-sticky-stuck='true'][data-imp-sticky-trail]::before {
+      content: attr(data-imp-sticky-trail) ' \203a';
+      flex: 0 1 auto;
+      max-inline-size: 40%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      padding-inline-start: var(--imp-space-2);
+      font-size: var(--imp-fs-2xs);
+      font-weight: var(--imp-fw-regular);
+      color: var(--imp-fg-muted);
+    }
+    :scope[sticky][open] > [data-part='header'] > [data-part='heading'] > [data-part='trigger']:focus-visible {
+      outline-offset: -2px;
     }
     @media (any-pointer: coarse) {
       :scope > [data-part='header'] > [data-part='heading'] > [data-part='trigger'] {
@@ -138,6 +175,54 @@
       :scope > [data-part='header'] > [data-part='heading'] > [data-part='trigger']:disabled {
         color: GrayText;
         border-color: GrayText;
+      }
+      :scope[sticky][open] > [data-part='header'] {
+        background-color: Canvas;
+      }
+      :scope[sticky][open] > [data-part='header'][data-imp-sticky-stuck='true'] {
+        border-block-end-color: CanvasText;
+        box-shadow: none;
+      }
+    }
+  }
+  .imp-section-sticky-head {
+    position: sticky;
+    inset-block-start: var(--_sticky-top, var(--_sticky-base, 0px));
+    z-index: var(--_sticky-z, var(--imp-z-sticky));
+    background-color: var(--_sticky-bg, var(--imp-surface-2));
+    border-block-end: var(--imp-border-width) solid transparent;
+    &[data-imp-sticky-stuck='true'] {
+      border-block-end-color: var(--imp-border-subtle);
+      box-shadow: 0 -2px 0 var(--_sticky-bg, var(--imp-surface-2));
+    }
+    &[data-imp-sticky-collapsed='true'],
+    &[data-imp-sticky-folded='true'],
+    &[aria-expanded='false'],
+    details:not([open]) > & {
+      position: static;
+      border-block-end-color: transparent;
+    }
+    &[data-imp-sticky-stuck='true'][data-imp-sticky-trail]::before {
+      content: attr(data-imp-sticky-trail) ' \203a ';
+      flex: 0 1 auto;
+      max-inline-size: 40%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      margin-inline-end: var(--imp-space-1);
+      font-size: var(--imp-fs-2xs);
+      font-weight: var(--imp-fw-regular);
+      color: var(--imp-fg-muted);
+      vertical-align: middle;
+    }
+    &:focus-visible {
+      outline-offset: -2px;
+    }
+    @media (forced-colors: active) {
+      background-color: Canvas;
+      &[data-imp-sticky-stuck='true'] {
+        border-block-end-color: CanvasText;
+        box-shadow: none;
       }
     }
   }

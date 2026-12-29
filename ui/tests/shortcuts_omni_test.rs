@@ -1,9 +1,10 @@
-//! TOML `[ui.shortcuts]`, TypeScript shortcut dispatcher, and floating `W['omni']` CDP tests.
+//! TOML `[ui.shortcuts]` defaults and validation tests.
 
-use crate::common::*;
+use crate::common::{json, StaticUi};
+use impromptu_ui::settings::validate_ui_settings_value;
 
 #[tokio::test]
-async fn shortcuts_toml_config_defaults_validation_and_state_endpoint() {
+async fn shortcuts_toml_config_defaults_and_validation() {
     let dir = tempfile::tempdir().unwrap();
     let cfg_p = dir.path().join("config.toml");
     std::fs::write(
@@ -26,39 +27,16 @@ async fn shortcuts_toml_config_defaults_validation_and_state_endpoint() {
         impromptu_ui::ShortcutsConfig { open_settings: "Mod+Shift+p".into(), ..Default::default() };
     assert!(impromptu_ui::validate_shortcuts(&dup).is_err());
 
-    let u = Ui::start_cfg("shortcuts.db", move |c| c.with_config_path(&cfg_p)).await;
-    let st = u.req("GET", "/api/state", None, 200).await;
-    assert_eq!(st["shortcuts"]["toggle_omni"], json!("Ctrl+Shift+p"));
-    assert_eq!(st["shortcuts"]["toggle_feedback"], json!("Mod+Shift+f"));
-    assert_eq!(st["shortcuts"]["open_settings"], json!("Alt+s"));
-    assert_eq!(st["shortcuts"]["focus_tmux_cmd"], json!("Mod+;"));
-    assert_eq!(st["shortcuts"]["dismiss"], json!("Escape"));
+    let bad_err = validate_ui_settings_value(&json!({"shortcuts": {"toggle_omni": "BadMod+k"}}))
+        .unwrap_err();
+    assert!(bad_err.contains("invalid modifier"), "err={bad_err}");
+    let dup_err = validate_ui_settings_value(
+        &json!({"shortcuts": {"toggle_omni": "Mod+Shift+p", "open_settings": "Mod+Shift+p"}}),
+    )
+    .unwrap_err();
+    assert!(dup_err.contains("duplicate"), "err={dup_err}");
 
-    let cfg_get = u.req("GET", "/api/config", None, 200).await;
-    assert_eq!(cfg_get["config"]["ui"]["shortcuts"]["toggle_omni"], json!("Ctrl+Shift+p"));
-    assert_eq!(cfg_get["config"]["ui"]["shortcuts"]["toggle_feedback"], json!("Mod+Shift+f"));
-    assert_eq!(cfg_get["config"]["ui"]["shortcuts"]["next_window"], json!("Mod+]"));
-
-    let bad_sc = u
-        .req(
-            "POST",
-            "/api/config",
-            Some(&json!({"config":{"ui":{"shortcuts":{"toggle_omni":"BadMod+k"}}}}).to_string()),
-            400,
-        )
-        .await;
-    assert!(bad_sc["error"].as_str().unwrap_or("").contains("invalid modifier"));
-
-    let dup_sc = u
-        .req(
-            "POST",
-            "/api/config",
-            Some(&json!({"config":{"ui":{"shortcuts":{"toggle_omni":"Mod+Shift+p","open_settings":"Mod+Shift+p"}}}}).to_string()),
-            400,
-        )
-        .await;
-    assert!(dup_sc["error"].as_str().unwrap_or("").contains("duplicate"));
-
+    let u = StaticUi::start().await;
+    assert_eq!(u.http("GET", "/api/config", &[], None).await.status, 404);
     u.end().await;
 }
-

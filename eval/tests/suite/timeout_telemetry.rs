@@ -183,3 +183,59 @@ async fn timeout_kills_detached_grandchild_when_child_exits_gracefully() {
     }
     assert!(!survived, "detached grandchild pid {pid_str} survived timeout teardown");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dropping_run_command_async_reaps_process_group_descendants() {
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let pid_file = tmp.path().join("drop_grandchild.pid");
+    let script = format!("trap '' TERM; sleep 60 </dev/null >/dev/null 2>&1 & echo $! > '{}' && wait", pid_file.display());
+    let args = ["-c", script.as_str()];
+    let mut fut = Box::pin(impromptu_eval::run_command_async(
+        std::path::Path::new("sh"),
+        &args,
+        impromptu_eval::CommandEnv::default(),
+        60,
+        5,
+        None,
+    ));
+    let wait_pid = async {
+        let dl = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(raw) = fs::read_to_string(&pid_file) {
+                let s = raw.trim().to_string();
+                if !s.is_empty() {
+                    return s;
+                }
+            }
+            assert!(Instant::now() < dl, "timed out waiting for grandchild pid");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let pid_str = tokio::select! {
+        p = wait_pid => p,
+        res = &mut fut => panic!("command exited early: {res:?}"),
+    };
+    drop(fut);
+
+    let is_running = || -> bool {
+        if !Command::new("kill").args(["-0", &pid_str]).status().is_ok_and(|s| s.success()) {
+            return false;
+        }
+        fs::read_to_string(format!("/proc/{pid_str}/stat"))
+            .map(|s| !s.rsplit(") ").next().is_some_and(|rest| rest.starts_with('Z')))
+            .unwrap_or(true)
+    };
+    let dl = Instant::now() + Duration::from_millis(500);
+    while is_running() && Instant::now() < dl {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let survived = is_running();
+    if survived {
+        let _ = Command::new("kill").args(["-9", &pid_str]).status();
+    }
+    assert!(!survived, "dropped run_command_async grandchild pid {pid_str} must be reaped");
+}

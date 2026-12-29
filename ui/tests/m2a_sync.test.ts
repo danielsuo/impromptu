@@ -4,10 +4,11 @@
  */
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import type {
   BootSnapshot,
@@ -307,10 +308,13 @@ describe('M2a static purity & state.ts 1:1 structural contract', () => {
       'transports/frame.ts',
       'transports/memory.ts',
     ];
-    let totalLines = 0;
+    let syncLines = 0;
+    let swLines = 0;
     for (const rel of files) {
       const src = readFileSync(resolve(CORE_DIR, rel), 'utf8');
-      totalLines += src.split('\n').length - (src.endsWith('\n') ? 1 : 0);
+      const lines = src.split('\n').length - (src.endsWith('\n') ? 1 : 0);
+      if (rel === 'sw.ts') swLines = lines;
+      else syncLines += lines;
       assert.equal(/:\s*any\b|\bas\s+any\b|@ts-(?:ignore|expect-error|nocheck)\b/.test(src), false, `${rel} must not use any or @ts-*`);
       if (rel === 'sw.ts') {
         assert.equal(/\/\/[^\n]*\u00a7/.test(src), false, 'sw.ts must not contain section-sign in // line comments');
@@ -321,7 +325,11 @@ describe('M2a static purity & state.ts 1:1 structural contract', () => {
         assert.ok(m[1]!.startsWith('./') || m[1]!.startsWith('../'), `${rel} has non-relative import ${m[1]}`);
       }
     }
-    assert.ok(totalLines <= 1_800, `expected <= 1800 total LOC, got ${totalLines}`);
+    // Keep the 5 core sync/transport modules tightly bounded; sw.ts stays a single
+    // zero-import root-served module covering cache, push, delta pre-warm, and sync.
+    assert.ok(syncLines <= 1_500, `expected <= 1500 non-SW sync LOC, got ${syncLines}`);
+    assert.ok(swLines <= 880, `expected <= 880 sw.ts LOC, got ${swLines}`);
+    assert.equal(/\bimport\s/.test(readFileSync(resolve(CORE_DIR, 'dist/sw.js'), 'utf8')), false, 'dist/sw.js must have zero runtime imports');
     // Gallery isolation: dist/memory.js must be zero-runtime-import (never pull store.js/sse_worker.js).
     const memDist = readFileSync(resolve(CORE_DIR, 'transports/dist/memory.js'), 'utf8');
     assert.equal(/\bimport\s/.test(memDist), false, 'dist/memory.js must have zero runtime imports');
@@ -1790,7 +1798,12 @@ describe('ui/core/sw.ts', () => {
             port.postMessage({ type: 'PRECACHE_ACK', ok: true, uiVersion: m.uiVersion ?? '', active: true });
           } else if (port && m.type === 'ACTIVATE_VERSION') {
             port.postMessage({ type: 'ACTIVATE_ACK', ok: true, activeVersion: m.uiVersion ?? null });
+          } else if (port && m.type === 'SET_MODE') {
+            port.postMessage({ type: 'SET_MODE_ACK', ok: true, evictedShells: 0 });
+          } else if (port && m.type === 'PURGE_AUTH') {
+            port.postMessage({ type: 'PURGE_AUTH_ACK', ok: true, deleted: 0 });
           }
+          port?.close();
         },
         addEventListener() {},
         removeEventListener() {},
@@ -1812,12 +1825,21 @@ describe('ui/core/sw.ts', () => {
         },
       } as unknown as ServiceWorkerContainer;
 
-      // Default hotReload: true and explicit allowHotReload: false stay skipped; Zone A stays skipped even with allowHotReload: true.
+      // Default hotReload: true and explicit allowHotReload: false stay skipped and tear down pre-existing controller state;
+      // Zone A stays skipped with zero controller messages even with allowHotReload: true.
       assert.equal((await registerServiceWorker({ serviceWorker: hotSwc, caches: hrCaches, origin, hotReload: true })).supported, false);
       assert.equal((await registerServiceWorker({ serviceWorker: hotSwc, caches: hrCaches, origin, hotReload: true, allowHotReload: false })).supported, false);
+      assert.deepEqual(sentMsgs, [
+        { type: 'SET_MODE', hotReload: true, immutableOnly: true },
+        { type: 'PURGE_AUTH' },
+        { type: 'SET_MODE', hotReload: true, immutableOnly: true },
+        { type: 'PURGE_AUTH' },
+      ]);
+      sentMsgs.length = 0;
       assert.equal((await registerServiceWorker({ serviceWorker: hotSwc, caches: hrCaches, origin: 'capacitor://localhost', allowHotReload: true })).supported, false);
       assert.equal((await registerServiceWorker({ serviceWorker: hotSwc, caches: hrCaches, origin: 'capacitor://localhost', hotReload: true, allowHotReload: true })).supported, false);
       assert.equal((await registerServiceWorker({ serviceWorker: hotSwc, caches: hrCaches, origin: 'https://appassets.androidplatform.net', hotReload: true, allowHotReload: true })).supported, false);
+      assert.deepEqual(sentMsgs, []);
       assert.equal(regCount, 0);
 
       // Explicit allowHotReload: true registers, pins uiVersion (re-pinning across controllerchange), and delivers onVersionMiss.
@@ -1854,6 +1876,273 @@ describe('ui/core/sw.ts', () => {
       assert.deepEqual(unhandled, [], 'expected zero unhandled rejections across navigationPreload & rollover tests');
     } finally {
       process.off('unhandledRejection', onUnhandled);
+    }
+  });
+});
+
+describe('ui/core/host/sw.ts decoupled host facade', () => {
+  it('emits zero static imports/re-exports in host/dist/sw.js and keeps 1:1 constant & helper parity with core/dist/sw.js', async () => {
+    const hostTs = readFileSync(resolve(CORE_DIR, 'host/sw.ts'), 'utf8');
+    const hostDist = readFileSync(resolve(CORE_DIR, 'host/dist/sw.js'), 'utf8');
+    assert.equal(/:\s*any\b|\bas\s+any\b|@ts-(?:ignore|expect-error|nocheck)\b/.test(hostTs), false, 'host/sw.ts must not use any or @ts-*');
+    assert.equal(/\/\/[^\n]*\u00a7/.test(hostTs), false, 'host/sw.ts must not contain section-sign in // comments');
+    assert.equal(/\b(?:import|export)\s[^(\n]*\bfrom\s*['"]/.test(hostDist), false, 'host/dist/sw.js must have zero static import/export-from statements');
+    assert.equal(/\bimport\s*['"]/.test(hostDist), false, 'host/dist/sw.js must have zero side-effect static imports');
+    assert.equal(/\bimport\s*\(\s*['"]\.\.\/sw\.js['"]\s*\)/.test(hostDist), true, 'host/dist/sw.js must lazily import ../sw.js in registerServiceWorker');
+
+    const [swDist, hostDistMod, hostTsMod] = await Promise.all([
+      import('../core/dist/sw.js'),
+      import('../core/host/dist/sw.js'),
+      import('../core/host/sw.ts'),
+    ]);
+
+    for (const mod of [hostDistMod, hostTsMod]) {
+      assert.equal(mod.SW_CACHE_PREFIX, swDist.SW_CACHE_PREFIX);
+      assert.equal(mod.LEGACY_SW_CACHE_PREFIX, swDist.LEGACY_SW_CACHE_PREFIX);
+      assert.equal(mod.SW_MAX_CACHE_BYTES, swDist.SW_MAX_CACHE_BYTES);
+      assert.equal(mod.SW_OUTBOX_SYNC_TAG, swDist.SW_OUTBOX_SYNC_TAG);
+      assert.equal(mod.SW_DELTA_PERIODIC_TAG, swDist.SW_DELTA_PERIODIC_TAG);
+      assert.equal(mod.SW_STAGED_DELTA_KEY, swDist.SW_STAGED_DELTA_KEY);
+      assert.equal('createSwController' in mod, false, 'host/sw must not re-export createSwController');
+      assert.equal('validateNotificationDeepLink' in mod, false, 'host/sw must not re-export validateNotificationDeepLink');
+
+      for (const id of [undefined, '', '   ', 'inst_a', '  inst-1.2_3  ', 'bad/id', 'a'.repeat(64), 'a'.repeat(65)]) {
+        assert.equal(mod.instanceCachePrefix(id), swDist.instanceCachePrefix(id), `instanceCachePrefix(${String(id)})`);
+        assert.equal(mod.versionCacheName('v1', id), swDist.versionCacheName('v1', id), `versionCacheName(${String(id)})`);
+      }
+      for (const orig of [
+        undefined,
+        '',
+        'https://imp.example.test',
+        'http://localhost:7700',
+        'capacitor://localhost',
+        'https://appassets.androidplatform.net',
+      ]) {
+        assert.equal(mod.isNativeZoneAOrigin(orig), swDist.isNativeZoneAOrigin(orig), `isNativeZoneAOrigin(${String(orig)})`);
+      }
+    }
+  });
+
+  it('runs purgeServiceWorkerCaches completely inline offline when ../sw.js is absent (scope, sibling preservation, IDB cleanup, <= 90 ms hang bound)', async () => {
+    const stageRoot = mkdtempSync(join(tmpdir(), 'imp-host-sw-offline-'));
+    try {
+      const hostDir = join(stageRoot, 'core', 'host');
+      mkdirSync(hostDir, { recursive: true });
+      const stagedHost = join(hostDir, 'sw.js');
+      copyFileSync(resolve(CORE_DIR, 'host/dist/sw.js'), stagedHost);
+      // Deliberately omit core/sw.js to prove zero dynamic import on the purge path.
+      const hostMod = await import(`${pathToFileURL(stagedHost).href}?offline=1`);
+
+      const seedIdb = async (factory: IDBFactory, names: readonly string[]): Promise<void> => {
+        for (const name of names) {
+          await new Promise<void>((ok, no) => {
+            const req = factory.open(name, 1);
+            req.onupgradeneeded = () => {
+              if (!req.result.objectStoreNames.contains('meta')) req.result.createObjectStore('meta', { keyPath: 'key' });
+            };
+            req.onsuccess = () => { req.result.close(); ok(); };
+            req.onerror = () => no(req.error);
+          });
+        }
+      };
+
+      const makeWorker = (msgs: unknown[], hang = false): ServiceWorker => ({
+        state: 'activated',
+        postMessage(msg: unknown, transfer?: Transferable[]) {
+          msgs.push(msg);
+          const port = transfer?.[0] as MessagePort | undefined;
+          if (!hang && port) {
+            port.postMessage({ type: 'PURGE_AUTH_ACK', ok: true, deleted: 1 });
+            port.close();
+          }
+        },
+      }) as unknown as ServiceWorker;
+
+      // 1. Instance + scope + unregister purge preserves sibling instance caches/IDB and non-matching scopes.
+      const caches = makeFakeCaches();
+      await caches.open(hostMod.versionCacheName('v1', 'inst_a'));
+      await caches.open(hostMod.versionCacheName('v1', 'inst_b'));
+      await caches.open(`${hostMod.LEGACY_SW_CACHE_PREFIX}legacy`);
+      await caches.open('unrelated-app-cache');
+
+      const idb1 = makeFakeIdb();
+      await seedIdb(idb1.factory, ['imp-sw-ctx-v2:inst_a', 'imp-sw-ctx-v2:inst_b', 'other-db']);
+
+      const ctrlMsgs: unknown[] = [];
+      const regAMsgs: unknown[] = [];
+      const regBMsgs: unknown[] = [];
+      const ctrl = makeWorker(ctrlMsgs);
+      const regAWorker = makeWorker(regAMsgs);
+      const regBWorker = makeWorker(regBMsgs);
+      const unregistered: string[] = [];
+      const swc = {
+        controller: ctrl,
+        async getRegistrations() {
+          return [
+            { scope: 'https://imp.example.test/a/', active: regAWorker, unregister: async () => { unregistered.push('a1'); return true; } },
+            { scope: 'https://imp.example.test/b/', active: regBWorker, unregister: async () => { unregistered.push('b1'); return true; } },
+            { scope: 'https://imp.example.test/a/', active: ctrl, unregister: async () => { unregistered.push('a2'); return true; } },
+          ];
+        },
+      } as unknown as ServiceWorkerContainer;
+
+      await hostMod.purgeServiceWorkerCaches({
+        instanceId: 'inst_a',
+        scope: 'https://imp.example.test/a/',
+        unregister: true,
+        serviceWorker: swc,
+        caches,
+        indexedDB: idb1.factory,
+      });
+
+      assert.deepEqual(ctrlMsgs, [{ type: 'PURGE_AUTH' }]);
+      assert.deepEqual(regAMsgs, [{ type: 'PURGE_AUTH' }]);
+      assert.deepEqual(regBMsgs, []);
+      assert.deepEqual(unregistered.sort(), ['a1', 'a2']);
+      assert.deepEqual((await caches.keys()).sort(), [hostMod.versionCacheName('v1', 'inst_b'), 'unrelated-app-cache'].sort());
+      assert.deepEqual([...idb1.dbs.keys()].sort(), ['imp-sw-ctx-v2:inst_b', 'other-db']);
+
+      // 2. Unscoped purge (no instanceId) wipes all imp-sw-v2/v1 caches and all imp-sw-ctx-v2:* IDBs.
+      await caches.open(hostMod.versionCacheName('v2', 'inst_c'));
+      await caches.open(`${hostMod.LEGACY_SW_CACHE_PREFIX}old2`);
+      await seedIdb(idb1.factory, ['imp-sw-ctx-v2:inst_c']);
+      await hostMod.purgeServiceWorkerCaches({ serviceWorker: null, caches, indexedDB: idb1.factory });
+      assert.deepEqual(await caches.keys(), ['unrelated-app-cache']);
+      assert.deepEqual([...idb1.dbs.keys()], ['other-db']);
+
+      // 3. Hanging worker settles via the 90 ms Promise.race bound while still wiping caches.
+      const hangCaches = makeFakeCaches();
+      await hangCaches.open(hostMod.versionCacheName('v9', 'inst_h'));
+      const hangMsgs: unknown[] = [];
+      const hangCtrl = makeWorker(hangMsgs, true);
+      const hangSwc = {
+        controller: hangCtrl,
+        async getRegistrations() {
+          return [{ scope: 'https://imp.example.test/', active: makeWorker([], true), unregister: async () => true }];
+        },
+      } as unknown as ServiceWorkerContainer;
+      const t0 = performance.now();
+      await hostMod.purgeServiceWorkerCaches({
+        instanceId: 'inst_h',
+        serviceWorker: hangSwc,
+        caches: hangCaches,
+        indexedDB: null,
+      });
+      const elapsed = performance.now() - t0;
+      assert.ok(elapsed < 300, `hanging worker purge took ${elapsed.toFixed(1)} ms (expected ~90 ms bound)`);
+      assert.deepEqual(await hangCaches.keys(), []);
+      assert.deepEqual(hangMsgs, [{ type: 'PURGE_AUTH' }]);
+    } finally {
+      rmSync(stageRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('delegates registerServiceWorker across staged core/{sw.js,host/sw.js} forwarding options, abort, Zone A, and hotReload', async () => {
+    const stageRoot = mkdtempSync(join(tmpdir(), 'imp-host-sw-staged-'));
+    try {
+      const coreDir = join(stageRoot, 'core');
+      const hostDir = join(coreDir, 'host');
+      mkdirSync(hostDir, { recursive: true });
+      copyFileSync(resolve(CORE_DIR, 'dist/sw.js'), join(coreDir, 'sw.js'));
+      const stagedHost = join(hostDir, 'sw.js');
+      copyFileSync(resolve(CORE_DIR, 'host/dist/sw.js'), stagedHost);
+
+      const hostMod = await import(`${pathToFileURL(stagedHost).href}?staged=1`);
+      const caches = makeFakeCaches();
+      const sentMsgs: unknown[] = [];
+      const listeners = new Map<string, Set<(e: unknown) => void>>();
+      const fakeWorker = {
+        state: 'activated',
+        postMessage(msg: unknown, transfer?: Transferable[]) {
+          sentMsgs.push(msg);
+          const port = transfer?.[0] as MessagePort | undefined;
+          const m = msg as { type?: string };
+          if (port && m.type === 'SET_MODE') port.postMessage({ type: 'SET_MODE_ACK', ok: true, evictedShells: 0 });
+          else if (port && m.type === 'PURGE_AUTH') port.postMessage({ type: 'PURGE_AUTH_ACK', ok: true, deleted: 0 });
+          port?.close();
+        },
+        addEventListener() {},
+        removeEventListener() {},
+      } as unknown as ServiceWorker;
+      const regCalls: Array<{ url: string; opts: unknown }> = [];
+      const swc = {
+        controller: fakeWorker,
+        addEventListener(t: string, fn: (e: unknown) => void) {
+          let s = listeners.get(t);
+          if (!s) { s = new Set(); listeners.set(t, s); }
+          s.add(fn);
+        },
+        removeEventListener(t: string, fn: (e: unknown) => void) {
+          listeners.get(t)?.delete(fn);
+        },
+        async register(url: string, opts: unknown) {
+          regCalls.push({ url, opts });
+          return { active: fakeWorker } as unknown as ServiceWorkerRegistration;
+        },
+      } as unknown as ServiceWorkerContainer;
+
+      // Zone A origin guard.
+      const zoneA = await hostMod.registerServiceWorker({
+        serviceWorker: swc,
+        caches,
+        origin: 'capacitor://localhost',
+      });
+      assert.equal(zoneA.supported, false);
+      assert.equal(zoneA.mode, 'disabled');
+      assert.equal(regCalls.length, 0);
+
+      // Pre-aborted AbortSignal guard.
+      const ac = new AbortController();
+      ac.abort();
+      const aborted = await hostMod.registerServiceWorker({
+        serviceWorker: swc,
+        caches,
+        origin: 'https://imp.example.test',
+        signal: ac.signal,
+      });
+      assert.equal(aborted.supported, false);
+      assert.equal(regCalls.length, 0);
+
+      // Blocked hotReload tears down existing controller without registering.
+      const blockedHr = await hostMod.registerServiceWorker({
+        serviceWorker: swc,
+        caches,
+        origin: 'https://imp.example.test',
+        hotReload: true,
+      });
+      assert.equal(blockedHr.supported, false);
+      assert.equal(blockedHr.mode, 'hot-reload');
+      assert.deepEqual(sentMsgs, [
+        { type: 'SET_MODE', hotReload: true, immutableOnly: true },
+        { type: 'PURGE_AUTH' },
+      ]);
+      assert.equal(regCalls.length, 0);
+      sentMsgs.length = 0;
+
+      // Active registration forwards scriptUrl, scope, uiVersion, callbacks, and cleans up on dispose().
+      const updates: string[] = [];
+      const handle = await hostMod.registerServiceWorker({
+        scriptUrl: '/imp/sw.js',
+        scope: '/imp/',
+        serviceWorker: swc,
+        caches,
+        origin: 'https://imp.example.test',
+        hotReload: true,
+        allowHotReload: true,
+        uiVersion: '1111222233334444',
+        onUpdateReady: (v: string) => updates.push(v),
+      });
+      assert.equal(handle.supported, true);
+      assert.equal(regCalls.length, 1);
+      assert.equal(regCalls[0]!.url, '/imp/sw.js');
+      assert.deepEqual(sentMsgs, [{ type: 'PIN_CLIENT', uiVersion: '1111222233334444' }]);
+      for (const fn of listeners.get('message') ?? []) fn({ data: { type: 'UPDATE_READY', uiVersion: '5555666677778888' } });
+      assert.deepEqual(updates, ['5555666677778888']);
+      handle.dispose();
+      assert.equal(listeners.get('message')?.size ?? 0, 0);
+      assert.equal(listeners.get('controllerchange')?.size ?? 0, 0);
+    } finally {
+      rmSync(stageRoot, { recursive: true, force: true });
     }
   });
 });
@@ -1950,7 +2239,13 @@ describe('M2a cross-module boundary regressions', () => {
     assert.equal(await probeAuthStatus('/api/auth/status', async () => new Response('', { status: 401 })), true);
     assert.equal(await probeAuthStatus('/api/auth/status', async () => new Response('', { status: 403 })), true);
     assert.equal(await probeAuthStatus('/api/auth/status', async () => new Response('oops', { status: 503 })), false);
-    assert.equal(await probeAuthStatus('/api/auth/status', (_u, init) => new Promise((_r, rej) => init?.signal?.addEventListener('abort', () => rej(new DOMException('Aborted', 'AbortError')))), 20), false);
+    assert.equal(await probeAuthStatus('/api/auth/status', (_u, init) => new Promise((_r, rej) => {
+      const pending = setTimeout(() => {}, 250);
+      init?.signal?.addEventListener('abort', () => {
+        clearTimeout(pending);
+        rej(new DOMException('Aborted', 'AbortError'));
+      }, { once: true });
+    }), 20), false);
 
     const esList: FakeEventSource[] = [];
     let deny = false;
@@ -2150,6 +2445,13 @@ describe('M2a cross-module boundary regressions', () => {
     assert.equal(purgedAck.ok, false);
     assert.equal(updates, 0);
     assert.equal(await caches.has(versionCacheName('v2')), false);
+
+    // Epoch bump mid-settle/fetch aborts precache with error='Fail' (never misclassified as 'Budget').
+    const settleSw = createSwController({ origin: 'https://imp.test', caches, fetch: swFetch, precacheSettleMs: 2_000, listClientIds: async () => [] });
+    const abortedPrecacheP = settleSw.precache('v-aborted', ['/assets/a3/app.js'], '/');
+    await tick();
+    await settleSw.clearCaches();
+    assert.deepEqual(await abortedPrecacheP, { type: 'PRECACHE_ACK', ok: false, uiVersion: 'v-aborted', active: false, error: 'Fail' });
 
     // [P2.5]: registerServiceWorker removes message listener on register() failure and on mid-register abort.
     // Also enforces updateViaCache: 'none' and okRes rejects redirected 200 responses (SSO login redirects).
@@ -3263,7 +3565,6 @@ describe('M2a cross-module boundary regressions', () => {
       open_approvals: 1,
       active_tasks: 3,
       tasks: { count: 3, cap: 99, tone: 'accent' },
-      flywheel_needs_you: 4,
       quota_top: { pct: 82, window: '5h', health: 'warn' },
       agents_counts: { working: 2, idle: 3, online: 5 },
       diff_attention: 1,
@@ -3271,7 +3572,6 @@ describe('M2a cross-module boundary regressions', () => {
     const sumMsg = survivor.client.msgs.find((m): m is Extract<SseWorkerMsg, { type: 'chrome_summary' }> => m.type === 'chrome_summary');
     assert.ok(sumMsg);
     assert.deepEqual(sumMsg.summary.extras, {
-      flywheel_needs_you: 4,
       quota_top: { pct: 82, window: '5h', health: 'warn' },
       agents_counts: { working: 2, idle: 3, online: 5 },
       diff_attention: 1,
@@ -4870,7 +5170,7 @@ describe('Offline M2.1: causal outbox, non-stealing leader lock, probeOp & loopb
 
     // 3. Structural repo scan (Edge Case 4): 0 first-party plugin UI source files read raw `sync.lastSeq` / `lastSyncedAt`.
     const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
-    const pluginsDir = join(repoRoot, 'plugins');
+    const pluginsDir = join(repoRoot, 'packages');
     const offenders: string[] = [];
     const walk = (dir: string): void => {
       for (const ent of readdirSync(dir, { withFileTypes: true })) {
@@ -5107,5 +5407,160 @@ describe('task-6791 R2 regressions: bodyOmitted set_tags, causal eviction & spli
         tr2.close();
       }
     }
+  });
+
+  it('forwards trimmed rev_epoch on SSE hello without multi-store bleed, replays cached x.m.revEpoch, and updates/drops on resync & rollback', async () => {
+    const streams: FakeEventSource[] = [];
+    const hub = createSseMuxHub({
+      createEventSource: (u) => { const s = new FakeEventSource(u); streams.push(s); return s; },
+      probeAuth: async () => false,
+      heartbeatMs: 0,
+    });
+    const tMulti = makeMuxPortPair();
+    const tOnlyB = makeMuxPortPair();
+    hub.attachPort(tMulti.worker);
+    hub.attachPort(tOnlyB.worker);
+    tMulti.client.send({
+      type: 'subscribe',
+      tabId: 'tab-multi',
+      cursors: [
+        { storeId: 'a', storeUid: 'uid-a', sinceSeq: 1, schemaVersion: 1 },
+        { storeId: 'b', storeUid: 'uid-b', sinceSeq: 1, schemaVersion: 1 },
+        { storeId: 'c', storeUid: 'uid-c', sinceSeq: 1, schemaVersion: 1 },
+        { storeId: 'd', storeUid: 'uid-d', sinceSeq: 1, schemaVersion: 1 },
+      ],
+    });
+    tOnlyB.client.send({
+      type: 'subscribe',
+      tabId: 'tab-b',
+      cursors: [{ storeId: 'b', storeUid: 'uid-b', sinceSeq: 1, schemaVersion: 1 }],
+    });
+    const s0 = streams[0]!;
+    s0.emit('hello', {
+      store_id: 'a', store_uid: 'uid-a', schema_version: 1, head_seq: 1, events_floor_seq: 0,
+      rev_epoch: '  ep-a  ', boot_id: 'boot-1',
+      stores: [
+        { store_id: 'a', store_uid: 'uid-a', schema_version: 1, head_seq: 1, events_floor_seq: 0, rev_epoch: '  ep-a  ' },
+        { store_id: 'b', store_uid: 'uid-b', schema_version: 1, head_seq: 1, events_floor_seq: 0 },
+        { store_id: 'c', store_uid: 'uid-c', schema_version: 1, head_seq: 1, events_floor_seq: 0, rev_epoch: '   ' },
+        { store_id: 'd', store_uid: 'uid-d', schema_version: 1, head_seq: 1, events_floor_seq: 0, rev_epoch: 'ep-d' },
+      ],
+    });
+
+    // Secondary-only tab 'b' must NOT receive primary's revEpoch and must omit the key entirely.
+    const onlyBHello = tOnlyB.client.msgs.find((m): m is Extract<SseWorkerMsg, { type: 'hello' }> => m.type === 'hello');
+    assert.ok(onlyBHello);
+    assert.equal(onlyBHello.hello.storeId, 'b');
+    assert.equal('revEpoch' in onlyBHello.hello, false, 'secondary store omitting rev_epoch must not inherit primary revEpoch');
+
+    // Late joiner (SharedWorker replay via x.m) gets cached revEpoch for 'a'/'d' and omitted key for 'b'/'c'.
+    const lateA = makeMuxPortPair();
+    hub.attachPort(lateA.worker);
+    lateA.client.send({ type: 'subscribe', tabId: 'late-a', cursors: [{ storeId: 'a', storeUid: 'uid-a', sinceSeq: 1, schemaVersion: 1 }] });
+    const lateAHello = lateA.client.msgs.find((m): m is Extract<SseWorkerMsg, { type: 'hello' }> => m.type === 'hello');
+    assert.equal((lateAHello?.hello as { revEpoch?: string } | undefined)?.revEpoch, 'ep-a');
+    lateA.client.send({ type: 'close', tabId: 'late-a' });
+
+    const lateB = makeMuxPortPair();
+    hub.attachPort(lateB.worker);
+    lateB.client.send({ type: 'subscribe', tabId: 'late-b', cursors: [{ storeId: 'b', storeUid: 'uid-b', sinceSeq: 1, schemaVersion: 1 }] });
+    const lateBHello = lateB.client.msgs.find((m): m is Extract<SseWorkerMsg, { type: 'hello' }> => m.type === 'hello');
+    assert.ok(lateBHello);
+    assert.equal('revEpoch' in lateBHello.hello, false, 'replayed x.m for store b must omit revEpoch');
+    lateB.client.send({ type: 'close', tabId: 'late-b' });
+
+    // Resync cache rules on x.m:
+    // 1) gap_exceeded & cursor_ahead omitting rev_epoch preserve x.m.revEpoch.
+    s0.emit('resync', { store_id: 'a', reason: 'gap_exceeded', store_uid: 'uid-a', schema_version: 1, head_seq: 5, events_floor_seq: 1 });
+    s0.emit('resync', { store_id: 'a', reason: 'cursor_ahead', store_uid: 'uid-a', schema_version: 1, head_seq: 6, events_floor_seq: 1 });
+    const lateAfterGap = makeMuxPortPair();
+    hub.attachPort(lateAfterGap.worker);
+    lateAfterGap.client.send({ type: 'subscribe', tabId: 'late-gap', cursors: [{ storeId: 'a', storeUid: 'uid-a', sinceSeq: 6, schemaVersion: 1 }] });
+    const gapHello = lateAfterGap.client.msgs.find((m): m is Extract<SseWorkerMsg, { type: 'hello' }> => m.type === 'hello');
+    assert.equal((gapHello?.hello as { revEpoch?: string } | undefined)?.revEpoch, 'ep-a');
+    lateAfterGap.client.send({ type: 'close', tabId: 'late-gap' });
+
+    // 2) resync carrying non-empty rev_epoch adopts it.
+    s0.emit('resync', { store_id: 'a', reason: 'gap_exceeded', store_uid: 'uid-a', schema_version: 1, head_seq: 7, events_floor_seq: 1, rev_epoch: ' ep-a2 ' });
+    const lateAfterAdopt = makeMuxPortPair();
+    hub.attachPort(lateAfterAdopt.worker);
+    lateAfterAdopt.client.send({ type: 'subscribe', tabId: 'late-adopt', cursors: [{ storeId: 'a', storeUid: 'uid-a', sinceSeq: 7, schemaVersion: 1 }] });
+    const adoptHello = lateAfterAdopt.client.msgs.find((m): m is Extract<SseWorkerMsg, { type: 'hello' }> => m.type === 'hello');
+    assert.equal((adoptHello?.hello as { revEpoch?: string } | undefined)?.revEpoch, 'ep-a2');
+    lateAfterAdopt.client.send({ type: 'close', tabId: 'late-adopt' });
+
+    // 3) store_changed and schema_changed omitting rev_epoch drop x.m.revEpoch.
+    s0.emit('resync', { store_id: 'a', reason: 'store_changed', store_uid: 'uid-a2', schema_version: 1, head_seq: 8, events_floor_seq: 0 });
+    const lateAfterStore = makeMuxPortPair();
+    hub.attachPort(lateAfterStore.worker);
+    lateAfterStore.client.send({ type: 'subscribe', tabId: 'late-store', cursors: [{ storeId: 'a', storeUid: 'uid-a2', sinceSeq: 8, schemaVersion: 1 }] });
+    const storeHello = lateAfterStore.client.msgs.find((m): m is Extract<SseWorkerMsg, { type: 'hello' }> => m.type === 'hello');
+    assert.ok(storeHello);
+    assert.equal('revEpoch' in storeHello.hello, false, 'store_changed without rev_epoch must drop x.m.revEpoch');
+    lateAfterStore.client.send({ type: 'close', tabId: 'late-store' });
+
+    s0.emit('resync', { store_id: 'd', reason: 'schema_changed', store_uid: 'uid-d', schema_version: 2, head_seq: 9, events_floor_seq: 0 });
+    const lateAfterSchema = makeMuxPortPair();
+    hub.attachPort(lateAfterSchema.worker);
+    lateAfterSchema.client.send({ type: 'subscribe', tabId: 'late-schema', cursors: [{ storeId: 'd', storeUid: 'uid-d', sinceSeq: 9, schemaVersion: 2 }] });
+    const schemaHello = lateAfterSchema.client.msgs.find((m): m is Extract<SseWorkerMsg, { type: 'hello' }> => m.type === 'hello');
+    assert.ok(schemaHello);
+    assert.equal('revEpoch' in schemaHello.hello, false, 'schema_changed without rev_epoch must drop x.m.revEpoch');
+    lateAfterSchema.client.send({ type: 'close', tabId: 'late-schema' });
+
+    // 4) Subsequent hello omitting rev_epoch (LKG rollback) drops cached revEpoch.
+    s0.emit('hello', {
+      store_id: 'a', store_uid: 'uid-a2', schema_version: 1, head_seq: 10, events_floor_seq: 0, rev_epoch: 'ep-pre-rb',
+    });
+    s0.emit('hello', {
+      store_id: 'a', store_uid: 'uid-a2', schema_version: 1, head_seq: 10, events_floor_seq: 0,
+    });
+    const lateAfterRb = makeMuxPortPair();
+    hub.attachPort(lateAfterRb.worker);
+    lateAfterRb.client.send({ type: 'subscribe', tabId: 'late-rb', cursors: [{ storeId: 'a', storeUid: 'uid-a2', sinceSeq: 10, schemaVersion: 1 }] });
+    const rbHello = lateAfterRb.client.msgs.find((m): m is Extract<SseWorkerMsg, { type: 'hello' }> => m.type === 'hello');
+    assert.ok(rbHello);
+    assert.equal('revEpoch' in rbHello.hello, false, 'rollback hello omitting rev_epoch must drop x.m.revEpoch');
+    lateAfterRb.client.send({ type: 'close', tabId: 'late-rb' });
+    hub.dispose();
+
+    // StoreTransport connectMany: primary revEpoch must NOT bleed onto secondary stores lacking rev_epoch.
+    const stStreams: FakeEventSource[] = [];
+    const tr = createStoreTransport({
+      useSharedWorker: false,
+      createEventSource: (u) => { const es = new FakeEventSource(u); stStreams.push(es); return es; },
+      probeAuth: async () => false,
+    });
+    const evs: InboundSyncEvent[] = [];
+    const ac = new AbortController();
+    tr.connectMany(
+      [
+        { storeId: 'a', storeUid: 'uid-a', sinceSeq: 0, schemaVersion: 1 },
+        { storeId: 'b', storeUid: 'uid-b', sinceSeq: 0, schemaVersion: 1 },
+        { storeId: 'c', storeUid: 'uid-c', sinceSeq: 0, schemaVersion: 1 },
+        { storeId: 'd', storeUid: 'uid-d', sinceSeq: 0, schemaVersion: 1 },
+      ],
+      (ev) => evs.push(ev),
+      ac.signal,
+    );
+    stStreams[0]!.emit('hello', {
+      store_id: 'a', store_uid: 'uid-a', schema_version: 1, head_seq: 2, events_floor_seq: 0,
+      rev_epoch: 'ep-a', boot_id: 'boot-2',
+      stores: [
+        { store_id: 'a', store_uid: 'uid-a', schema_version: 1, head_seq: 2, events_floor_seq: 0, rev_epoch: 'ep-a' },
+        { store_id: 'b', store_uid: 'uid-b', schema_version: 1, head_seq: 2, events_floor_seq: 0 },
+        { store_id: 'c', store_uid: 'uid-c', schema_version: 1, head_seq: 2, events_floor_seq: 0, rev_epoch: '  ' },
+        { store_id: 'd', store_uid: 'uid-d', schema_version: 1, head_seq: 2, events_floor_seq: 0, rev_epoch: 'ep-d' },
+      ],
+    });
+    const hellos = evs.filter((e): e is Extract<InboundSyncEvent, { kind: 'hello' }> => e.kind === 'hello');
+    assert.equal(hellos.length, 4);
+    const byId = new Map(hellos.map((h) => [h.storeId, h]));
+    assert.equal((byId.get('a') as { revEpoch?: string }).revEpoch, 'ep-a');
+    assert.equal('revEpoch' in byId.get('b')!, false, 'store.ts must not bleed primary revEpoch onto store b');
+    assert.equal('revEpoch' in byId.get('c')!, false, 'store.ts must omit blank revEpoch on store c');
+    assert.equal((byId.get('d') as { revEpoch?: string }).revEpoch, 'ep-d');
+    ac.abort();
+    tr.close();
   });
 });

@@ -6,7 +6,7 @@ config-loaded `plugin.toml` plugins + `impromptu_ui`.
 
 -   **Core engine (`core/`)**: See `../core/README.md` (`impromptu_core`,
     including `core::config`, `core::emit`, `core::plugin`, `core::process`).
--   **Plugins (`plugins/`)**: See `../plugins/README.md`
+-   **Plugins (`packages/`)**: See `../packages/README.md`
     (`imp/src/default_config.rs` provides the default OSS `plugin.toml` bundle
     when no explicit `--config` is passed).
 -   **CLI Surface (`imp/src/cli/`)**: Pure `clap` CLI definitions (`AgentCli`,
@@ -37,9 +37,9 @@ config-loaded `plugin.toml` plugins + `impromptu_ui`.
     (`"blocked"` -> `"todo"` + single-owner `node.unblocked` wake, defaulting on
     for live-watching `lead` and configurable via `[roles.<role>].node_watch` /
     `[store].node_watch`), `imp/src/supervisor.rs` (`AgentSupervisor`),
-    `plugins/models/` (`EchoModel`, `wire_oss_models`),
+    `packages/models/` (`EchoModel`, `wire_oss_models`),
     `imp/src/event_router.rs` (thin `EmitRouter` transport bridge;
-    `plugins/net` owns `emit_event` when mounted), `imp/src/widgets.rs`
+    `packages/net` owns `emit_event` when mounted), `imp/src/widgets.rs`
     (detached `ensure_ui_daemon` probing `<store>.ui.json` + `/healthz`), and
     `imp/src/wiring.rs` (including periodic 30s `agent:<principal>` heartbeats
     in `imp/src/wiring/store_swarm.rs` for unwatched store-wired single-shot

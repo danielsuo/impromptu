@@ -760,14 +760,10 @@ function isLiveFocusElement(doc: Document, el: Element | null | undefined): el i
   return true;
 }
 
-/** Moves focus to `fallback` (with temporary `tabindex="-1"`) when clearing a filter detached or hid `prev`. */
-export function recoverFilterFocus(
-  doc: Document,
-  prev: Element | null | undefined,
-  fallback: HTMLElement | null | undefined,
-): void {
-  if (!prev || prev === doc.body || prev === doc.documentElement || !fallback) return;
-  if (isLiveFocusElement(doc, doc.activeElement) || !isLiveFocusElement(doc, fallback)) return;
+const pendingFocusRecovery = new WeakMap<Document, { readonly id: number; readonly cancel?: (id: number) => void }>();
+
+function applyFilterFocus(doc: Document, fallback: HTMLElement | null | undefined): void {
+  if (!fallback || !isLiveFocusElement(doc, fallback)) return;
   const added = !fallback.hasAttribute?.('tabindex');
   if (added) {
     fallback.setAttribute?.('tabindex', '-1');
@@ -776,6 +772,45 @@ export function recoverFilterFocus(
     }, { once: true });
   }
   fallback.focus?.({ preventScroll: true });
+}
+
+function recoverFilterFocusWith(
+  doc: Document,
+  prev: Element | null | undefined,
+  resolveFallback: () => HTMLElement | null | undefined,
+): void {
+  if (!prev || prev === doc.body || prev === doc.documentElement) return;
+  const prevPending = pendingFocusRecovery.get(doc);
+  if (prevPending) {
+    pendingFocusRecovery.delete(doc);
+    prevPending.cancel?.(prevPending.id);
+  }
+  if (!isLiveFocusElement(doc, doc.activeElement)) {
+    applyFilterFocus(doc, resolveFallback());
+    return;
+  }
+  if (doc.activeElement !== prev) return;
+  const win = doc.defaultView;
+  const raf = win?.requestAnimationFrame;
+  if (typeof raf !== 'function') return;
+  const cancel = typeof win?.cancelAnimationFrame === 'function' ? win.cancelAnimationFrame.bind(win) : undefined;
+  const id = raf.call(win, () => {
+    if (pendingFocusRecovery.get(doc)?.id === id) pendingFocusRecovery.delete(doc);
+    if (doc.documentElement && doc.documentElement.isConnected === false) return;
+    if (isLiveFocusElement(doc, doc.activeElement)) return;
+    applyFilterFocus(doc, resolveFallback());
+  });
+  pendingFocusRecovery.set(doc, cancel ? { id, cancel } : { id });
+}
+
+/** Moves focus to `fallback` (with temporary `tabindex="-1"`) when clearing a filter detached or hid `prev`. */
+export function recoverFilterFocus(
+  doc: Document,
+  prev: Element | null | undefined,
+  fallback: HTMLElement | null | undefined,
+): void {
+  if (!fallback) return;
+  recoverFilterFocusWith(doc, prev, () => fallback);
 }
 
 /** Returns true when `from` sits inside a container with a registered page-search host handler. */
@@ -898,8 +933,10 @@ export function createScopeFilterOps(
     if (!cleared) return false;
     if (afterCleared) untrack(afterCleared);
     if (clearOpts?.restoreFocus) {
-      const liveRoot = Boolean(root.isConnected && !root.hidden && !root.closest?.('[hidden]'));
-      recoverFilterFocus(doc, prevActive, liveRoot ? root : opts.shell);
+      recoverFilterFocusWith(doc, prevActive, () => {
+        if (opts.signal.aborted) return null;
+        return isLiveFocusElement(doc, root) ? root : opts.shell;
+      });
     }
     return true;
   };

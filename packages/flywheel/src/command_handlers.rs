@@ -1,0 +1,1346 @@
+//! Option B `agent_command` handlers (`flywheel.status`, `flywheel.control`, `flywheel.health.run`).
+//!
+//! Reuses [`crate::control`] and [`crate::health`] with zero duplication, verifies server-stamped
+//! `StoreEvent` `cmd.owner` provenance + active Store Owner / non-revoked human authorization
+//! (rejecting peer `agent:*` mutations with `E_APPROVAL_REQUIRED`), and enforces
+//! `DoorClass::OneWay` + `op` + `params_sha256` human approval pinning on destructive/privileged
+//! actions (`reset_breaker`, `kick_train` with `override_culprit_rev`, bulk `unpark_all`).
+
+use crate::control::{
+    apply_train_follow_up, handle_control_rpc, load_effective_merge_state_with_mode,
+    load_effective_promote_state_with_mode, load_ledger_park_snapshots, ControlAction,
+    ControlError, ControlReq, POLICY_TASK_DISPATCH_PAUSE_ID, UNPARK_ALL_ONE_WAY_THRESHOLD,
+};
+use crate::health::{query_health_status, run_health_suites, HealthRunReq};
+use crate::promote_train::{PromoteTrain, STATE_MERGE_TRAIN_KEY, STATE_PROMOTE_TRAIN_KEY};
+use crate::pure_store::node_is_revoked;
+use crate::triage::{load_all_bindings, reconcile_health_run_report, TriageState};
+use crate::FlywheelConfig;
+use impromptu_core::state::{
+    AgentCommandError, AgentCommandNode, AgentCommandResult, CommandContext, CommandHandler,
+    CommandHandlerRegistry, E_APPROVAL_REQUIRED, E_HANDLER_FAILED, E_INVALID_COMMAND,
+};
+use impromptu_core::RefFut;
+use impromptu_core::state::{resolve_store_members_caller_auth, store_members_is_populated};
+use impromptu_core::state::{is_effective_multi_user_backend, is_multi_user_backend};
+use impromptu_core::state::{
+    format_state_node_id, is_human_principal, sha256_hex_json, resolve_command_backend,
+    verify_one_way_approval_backend, Caller, CommitPrivilege,
+    CommitProvenance, EventFilter, EventQuery, StoreBackend, StoreBackendExt, StoreEvent, StoreEventKind,
+    DEFAULT_HUMAN_PRINCIPAL,
+};
+use impromptu_core::tool::DoorClass;
+use serde_json::{json, Map, Value};
+use std::collections::BTreeSet;
+use std::sync::{Arc, RwLock};
+
+pub const OP_FLYWHEEL_STATUS: &str = "flywheel.status";
+pub const OP_FLYWHEEL_CONTROL: &str = "flywheel.control";
+pub const OP_FLYWHEEL_HEALTH_RUN: &str = "flywheel.health.run";
+
+const DEFAULT_DISPATCH_PAUSE_KEY: &str = "swarm.task_dispatch.pause";
+
+/// Host runtime dependencies supplied to `flywheel.*` [`CommandHandler`]s.
+#[derive(Clone)]
+pub struct FlywheelCommandRuntime {
+    pub config: Arc<RwLock<FlywheelConfig>>,
+    pub promote_train: Option<PromoteTrain>,
+}
+
+impl FlywheelCommandRuntime {
+    pub fn new(config: FlywheelConfig) -> Self {
+        Self {
+            config: Arc::new(RwLock::new(config)),
+            promote_train: None,
+        }
+    }
+
+    pub fn with_shared_config(config: Arc<RwLock<FlywheelConfig>>) -> Self {
+        Self {
+            config,
+            promote_train: None,
+        }
+    }
+
+    pub fn with_promote_train(mut self, train: PromoteTrain) -> Self {
+        self.promote_train = Some(train);
+        self
+    }
+
+    pub fn config_snapshot(&self) -> FlywheelConfig {
+        self.config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+fn err_invalid(msg: impl Into<String>) -> AgentCommandError {
+    AgentCommandError::new(E_INVALID_COMMAND, msg)
+}
+
+fn err_failed(msg: impl Into<String>) -> AgentCommandError {
+    AgentCommandError::new(E_HANDLER_FAILED, msg)
+}
+
+fn err_approval(msg: impl Into<String>) -> AgentCommandError {
+    AgentCommandError::new(E_APPROVAL_REQUIRED, msg)
+}
+
+fn parse_params_object(params: &Value) -> Result<&Map<String, Value>, AgentCommandError> {
+    params
+        .as_object()
+        .ok_or_else(|| err_invalid("command params must be a JSON object"))
+}
+
+fn is_mutating_node_event(ev: &StoreEvent) -> bool {
+    ev.kind == StoreEventKind::NodePut.as_str()
+        || ev.kind == StoreEventKind::NodeDeleted.as_str()
+        || ev.kind == StoreEventKind::NodeTagsAdded.as_str()
+        || ev.kind == StoreEventKind::NodeTagsRemoved.as_str()
+}
+
+fn query_target_events_bounded(
+    store: &dyn StoreBackend,
+    target_id: &str,
+) -> Result<Vec<StoreEvent>, AgentCommandError> {
+    const PAGE_LIMIT: usize = 500;
+    const MAX_PAGES: usize = 20;
+    let mut out = Vec::new();
+    let mut since_seq = 0u64;
+    for _ in 0..MAX_PAGES {
+        let batch = store
+            .events_query(EventQuery {
+                since_seq,
+                any_of: vec![EventFilter {
+                    targets: vec![target_id.to_string()],
+                    ..Default::default()
+                }],
+                limit: Some(PAGE_LIMIT),
+                ..Default::default()
+            })
+            .map_err(|e| err_approval(format!("command provenance lookup failed: {e}")))?;
+        let count = batch.len();
+        if let Some(last) = batch.last() {
+            since_seq = last.seq;
+        }
+        out.extend(batch);
+        if count < PAGE_LIMIT {
+            return Ok(out);
+        }
+    }
+    Err(err_approval(format!(
+        "event history for '{target_id}' exceeded maximum bounded pages"
+    )))
+}
+
+fn verify_active_human_owner(store: &dyn StoreBackend, principal: &str) -> Result<(), AgentCommandError> {
+    let p = principal.trim();
+    if !is_human_principal(p) {
+        return Err(err_approval(format!(
+            "principal '{p}' is not a canonical human:* principal"
+        )));
+    }
+    let actor_node = store
+        .node_get(p)
+        .map_err(|e| err_approval(format!("actor lookup failed: {e}")))?
+        .filter(|n| !n.deleted);
+    if actor_node.as_ref().is_some_and(node_is_revoked) {
+        return Err(err_approval(format!("human principal '{p}' is disabled/revoked")));
+    }
+    let has_members = store_members_is_populated(store)
+        .map_err(|e| err_approval(format!("tenancy lookup failed: {e}")))?;
+    let multi_user = has_members
+        || is_multi_user_backend(store)
+            .map_err(|e| err_approval(format!("tenancy lookup failed: {e}")))?;
+    if multi_user {
+        if p.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
+            return Err(err_approval(
+                "multi-user Store forbids implicit human:owner principal",
+            ));
+        }
+        if let Some(auth) = resolve_store_members_caller_auth(store, p)
+            .map_err(|e| err_approval(format!("owner authorization failed: {e}")))?
+        {
+            let ok = auth.multi_user
+                && auth.privilege == CommitPrivilege::Owner
+                && auth.provenance == Some(CommitProvenance::Directive);
+            if !ok {
+                return Err(err_approval(format!(
+                    "human principal '{p}' is not an active Store Owner"
+                )));
+            }
+            return Ok(());
+        }
+        if has_members || !actor_node.is_some_and(|n| n.has_tag("role:owner")) {
+            return Err(err_approval(format!(
+                "human principal '{p}' is not an active Store Owner"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Loads `ctx.command_id`, verifies server-stamped `StoreEvent` provenance for `cmd.owner`,
+/// and normalizes `cmd.version` to the verified pre-claim version so post-claim `CommandExecutor`
+/// runs validate inline human-owned `OneWay` commands and detect claim-time tampering.
+fn load_and_verify_command(ctx: &CommandContext) -> Result<AgentCommandNode, AgentCommandError> {
+    let ctx_store = resolve_command_backend(&ctx.store);
+    let node = ctx_store
+        .node_get(&ctx.command_id)
+        .map_err(|e| err_approval(format!("command lookup failed: {e}")))?
+        .filter(|n| !n.deleted)
+        .ok_or_else(|| err_approval(format!("command '{}' not found", ctx.command_id)))?;
+    let mut cmd = AgentCommandNode::from_node_and_edges(&node, &[]).map_err(err_approval)?;
+    let owner = cmd.owner.trim().to_string();
+    if owner.is_empty() {
+        return Err(err_approval(format!("command '{}' has empty owner", cmd.id)));
+    }
+    if let Some(actor_node) = ctx_store
+        .node_get(&owner)
+        .map_err(|e| err_approval(format!("owner lookup failed: {e}")))?
+        .filter(|n| !n.deleted)
+    {
+        if node_is_revoked(&actor_node) {
+            return Err(err_approval(format!(
+                "command owner '{owner}' is disabled/revoked"
+            )));
+        }
+    }
+
+    let events = query_target_events_bounded(ctx_store.as_ref(), &cmd.id)?;
+    let mut mutating: Vec<&StoreEvent> = events
+        .iter()
+        .filter(|ev| {
+            is_mutating_node_event(ev)
+                && ev
+                    .payload
+                    .get("version")
+                    .and_then(Value::as_u64)
+                    .is_none_or(|v| v <= cmd.version)
+        })
+        .collect();
+    if mutating.is_empty() {
+        return Err(err_approval(format!(
+            "command '{}' lacks server-stamped commit provenance",
+            cmd.id
+        )));
+    }
+    mutating.sort_by_key(|ev| {
+        (
+            ev.payload.get("version").and_then(Value::as_u64).unwrap_or(0),
+            ev.seq,
+        )
+    });
+
+    let put_events: Vec<&StoreEvent> = mutating
+        .iter()
+        .copied()
+        .filter(|ev| ev.kind == StoreEventKind::NodePut.as_str())
+        .collect();
+    let Some(create_ev) = put_events.first().copied() else {
+        return Err(err_approval(format!(
+            "command '{}' lacks NodePut creation event",
+            cmd.id
+        )));
+    };
+    if create_ev.actor != owner
+        || create_ev.payload.get("version").and_then(Value::as_u64) != Some(1)
+    {
+        return Err(err_approval(format!(
+            "command '{}' creation event actor does not match owner '{owner}'",
+            cmd.id
+        )));
+    }
+
+    let mut pre_claim_version = 1u64;
+    let mut pre_claim_pinned: Option<(Value, Value, Value, Value)> = None;
+    for ev in &put_events {
+        let ver = ev.payload.get("version").and_then(Value::as_u64).unwrap_or(0);
+        let body = ev.payload.get("body").unwrap_or(&Value::Null);
+        let has_claimed_by = body
+            .get("claimed_by")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_claimed_by {
+            pre_claim_version = pre_claim_version.max(ver);
+            pre_claim_pinned = Some((
+                body.get("op").cloned().unwrap_or(Value::Null),
+                body.get("door").cloned().unwrap_or(Value::Null),
+                body.get("params").cloned().unwrap_or(Value::Null),
+                body.get("approval").cloned().unwrap_or(Value::Null),
+            ));
+        }
+    }
+
+    let executor_actor = ctx.agent_principal.trim();
+    for ev in &mutating {
+        let ver = ev.payload.get("version").and_then(Value::as_u64).unwrap_or(0);
+        if ver <= pre_claim_version {
+            if is_human_principal(&owner) {
+                if ev.actor != owner {
+                    return Err(err_approval(format!(
+                        "human command '{}' was mutated by non-owner actor before claim",
+                        cmd.id
+                    )));
+                }
+            } else if ev.actor != owner && !is_human_principal(&ev.actor) {
+                return Err(err_approval(format!(
+                    "command '{}' was mutated by third-party agent before claim",
+                    cmd.id
+                )));
+            }
+        } else {
+            if ev.actor != executor_actor {
+                return Err(err_approval(format!(
+                    "command '{}' was mutated by non-executor actor '{}' during execution",
+                    cmd.id, ev.actor
+                )));
+            }
+            if ev.kind == StoreEventKind::NodePut.as_str() {
+                let body = ev.payload.get("body").unwrap_or(&Value::Null);
+                let pinned = (
+                    body.get("op").cloned().unwrap_or(Value::Null),
+                    body.get("door").cloned().unwrap_or(Value::Null),
+                    body.get("params").cloned().unwrap_or(Value::Null),
+                    body.get("approval").cloned().unwrap_or(Value::Null),
+                );
+                if pre_claim_pinned.as_ref() != Some(&pinned) {
+                    return Err(err_approval(format!(
+                        "command '{}' executor altered pinned command fields during claim/run",
+                        cmd.id
+                    )));
+                }
+            } else if ev.kind == StoreEventKind::NodeTagsAdded.as_str()
+                || ev.kind == StoreEventKind::NodeTagsRemoved.as_str()
+            {
+                let key = if ev.kind == StoreEventKind::NodeTagsAdded.as_str() {
+                    "added"
+                } else {
+                    "removed"
+                };
+                if let Some(arr) = ev.payload.get(key).and_then(Value::as_array) {
+                    if arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|t| !t.starts_with("status:"))
+                    {
+                        return Err(err_approval(format!(
+                            "command '{}' executor altered non-status tags during claim/run",
+                            cmd.id
+                        )));
+                    }
+                }
+            } else {
+                return Err(err_approval(format!(
+                    "command '{}' unexpected event kind '{}' during claim/run",
+                    cmd.id, ev.kind
+                )));
+            }
+        }
+    }
+
+    cmd.version = pre_claim_version;
+    Ok(cmd)
+}
+
+/// Verifies `DoorClass::OneWay` human approval (`verify_one_way_approval_backend`) PLUS mandatory `op`
+/// and `params_sha256` pinning on any referenced Store `approval:*`/`inbox:*` node, as well as
+/// active Store Owner status for `approved_by`.
+fn verify_pinned_one_way_approval(
+    ctx: &CommandContext,
+    cmd: &AgentCommandNode,
+    params: &Value,
+) -> Result<String, AgentCommandError> {
+    let ctx_store = resolve_command_backend(&ctx.store);
+    if ctx.door != DoorClass::OneWay || cmd.door != DoorClass::OneWay {
+        return Err(err_approval(format!(
+            "command '{}' op '{}' requires door='one_way'",
+            cmd.id, ctx.op
+        )));
+    }
+    verify_one_way_approval_backend(ctx_store.as_ref(), cmd, ctx.now_ms)?;
+    let appr = cmd
+        .approval
+        .as_ref()
+        .ok_or_else(|| err_approval("missing verified human approval"))?;
+    verify_active_human_owner(ctx_store.as_ref(), &appr.approved_by)?;
+
+    let raw_ref = appr.approval_ref.trim();
+    let lookup_id = raw_ref.strip_prefix("node:").unwrap_or(raw_ref);
+    let ref_is_store_node = raw_ref.starts_with("inbox:")
+        || raw_ref.starts_with("approval:")
+        || raw_ref.starts_with("node:");
+    if let Some(anode) = ctx_store
+        .node_get(lookup_id)
+        .map_err(|e| err_approval(format!("approval node lookup failed: {e}")))?
+    {
+        let op_pinned = anode
+            .body
+            .get("op")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if op_pinned != Some(ctx.op.as_str()) {
+            return Err(err_approval(format!(
+                "approval node '{lookup_id}' must pin op '{}'",
+                ctx.op
+            )));
+        }
+        let expected_sha = sha256_hex_json(params);
+        let psha = anode
+            .body
+            .get("params_sha256")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                err_approval(format!(
+                    "approval node '{lookup_id}' missing mandatory params_sha256 pin"
+                ))
+            })?;
+        if !psha.eq_ignore_ascii_case(&expected_sha) {
+            return Err(err_approval(format!(
+                "approval node '{lookup_id}' params_sha256 mismatch"
+            )));
+        }
+    } else if ref_is_store_node || !is_human_principal(&cmd.owner) {
+        return Err(err_approval(format!(
+            "missing required Store approval node '{lookup_id}'"
+        )));
+    }
+    Ok(appr.approved_by.trim().to_string())
+}
+
+fn verify_human_or_one_way_caller(
+    ctx: &CommandContext,
+    cmd: &AgentCommandNode,
+    params: &Value,
+    require_one_way: bool,
+) -> Result<Caller, AgentCommandError> {
+    let ctx_store = resolve_command_backend(&ctx.store);
+    let principal = if require_one_way || ctx.door == DoorClass::OneWay {
+        verify_pinned_one_way_approval(ctx, cmd, params)?
+    } else {
+        if !is_human_principal(&cmd.owner) {
+            return Err(err_approval(format!(
+                "command '{}' op '{}' requires a human:* owner or verified one_way approval (got '{}')",
+                cmd.id, ctx.op, cmd.owner
+            )));
+        }
+        verify_active_human_owner(ctx_store.as_ref(), &cmd.owner)?;
+        cmd.owner.trim().to_string()
+    };
+    Caller::from_external(&principal).map_err(err_approval)
+}
+
+fn sanitize_transport_params(params: &Value) -> Result<Map<String, Value>, AgentCommandError> {
+    let mut obj = parse_params_object(params)?.clone();
+    obj.remove("caller_principal");
+    obj.remove("store_path");
+    obj.remove("http_envelope");
+    obj.remove("store_id");
+    obj.remove("store");
+    Ok(obj)
+}
+
+fn map_control_err(err: ControlError) -> AgentCommandError {
+    match &err {
+        ControlError::PermissionDenied(m) => err_approval(m.clone()),
+        ControlError::InvalidParams { .. } => err_invalid(err.to_string()),
+        ControlError::NotFound(_) | ControlError::Conflict { .. } | ControlError::Internal(_) => {
+            AgentCommandError::new(E_HANDLER_FAILED, err.to_string())
+                .with_details(err.to_json_body())
+        }
+    }
+}
+
+#[cfg(test)]
+fn read_dispatch_pause_summary(store: &dyn StoreBackend) -> Result<Value, String> {
+    let multi_user = is_effective_multi_user_backend(store)?;
+    read_dispatch_pause_summary_with_mode(store, multi_user)
+}
+
+fn read_dispatch_pause_summary_with_mode(store: &dyn StoreBackend, multi_user: bool) -> Result<Value, String> {
+    if let Some(node) = store
+        .node_get(POLICY_TASK_DISPATCH_PAUSE_ID)?
+        .filter(|n| !n.deleted)
+    {
+        return Ok(json!({
+            "state_id": node.id,
+            "paused": node.body.get("paused").and_then(Value::as_bool).unwrap_or(false),
+            "reason": node.body.get("reason").cloned().unwrap_or(Value::Null),
+            "updated_by": node.body.get("updated_by").cloned().unwrap_or(Value::Null),
+            "updated_at_ms": node.body.get("updated_at_ms").cloned().unwrap_or(Value::Null),
+            "version": node.version,
+        }));
+    }
+    let owners: &[&str] = if multi_user {
+        &[impromptu_core::state::STORE_PRINCIPAL]
+    } else {
+        &[DEFAULT_HUMAN_PRINCIPAL, impromptu_core::state::STORE_PRINCIPAL]
+    };
+    for &owner in owners {
+        if let Ok(lid) = format_state_node_id(owner, DEFAULT_DISPATCH_PAUSE_KEY) {
+            if let Some(node) = store.node_get(&lid)?.filter(|n| !n.deleted) {
+                return Ok(json!({
+                    "state_id": node.id,
+                    "paused": node.body.get("paused").and_then(Value::as_bool).unwrap_or(false),
+                    "reason": node.body.get("reason").cloned().unwrap_or(Value::Null),
+                    "updated_by": node.body.get("updated_by").cloned().unwrap_or(Value::Null),
+                    "updated_at_ms": node.body.get("updated_at_ms").cloned().unwrap_or(Value::Null),
+                    "version": node.version,
+                }));
+            }
+        }
+    }
+    Ok(json!({
+        "state_id": POLICY_TASK_DISPATCH_PAUSE_ID,
+        "paused": false,
+        "reason": null,
+        "version": 0,
+    }))
+}
+
+/// `flywheel.status` (`DoorClass::Read`).
+///
+/// Queries live health suite status, dispatch pause policy, merge/promote train state, and triage
+/// binding counts directly from Store without touching legacy HTTP endpoints.
+pub struct FlywheelStatusHandler {
+    runtime: Arc<FlywheelCommandRuntime>,
+}
+
+impl CommandHandler for FlywheelStatusHandler {
+    fn op(&self) -> &str {
+        OP_FLYWHEEL_STATUS
+    }
+
+    fn min_door(&self) -> DoorClass {
+        DoorClass::Read
+    }
+
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a CommandContext,
+        params: Value,
+    ) -> RefFut<'a, AgentCommandResult> {
+        Box::pin(async move {
+            let ctx_store = resolve_command_backend(&ctx.store);
+            let _ = parse_params_object(&params)?;
+            let cmd = load_and_verify_command(ctx)?;
+            if is_human_principal(&cmd.owner) {
+                verify_active_human_owner(ctx_store.as_ref(), &cmd.owner)?;
+            } else if cmd.owner.trim() != ctx.agent_principal.trim() {
+                return Err(err_approval(format!(
+                    "peer agent '{}' is not authorized to invoke {}",
+                    cmd.owner, OP_FLYWHEEL_STATUS
+                )));
+            }
+
+            let cfg = self.runtime.config_snapshot();
+            let store = ctx_store.clone();
+            let now_ms = ctx.now_ms;
+            tokio::task::spawn_blocking(move || {
+                let s = store.as_ref();
+                let multi_user = is_effective_multi_user_backend(s).map_err(err_failed)?;
+                let train_owner = if multi_user {
+                    impromptu_core::state::STORE_PRINCIPAL
+                } else {
+                    DEFAULT_HUMAN_PRINCIPAL
+                };
+                let health = query_health_status(s, &cfg, now_ms).map_err(err_failed)?;
+                let dispatch_pause =
+                    read_dispatch_pause_summary_with_mode(s, multi_user).map_err(err_failed)?;
+                let merge_id = format_state_node_id(train_owner, STATE_MERGE_TRAIN_KEY)
+                    .map_err(err_failed)?;
+                let (merge_state, merge_ver) =
+                    load_effective_merge_state_with_mode(s, &merge_id, multi_user)
+                        .map_err(map_control_err)?;
+                let promote_id = format_state_node_id(train_owner, STATE_PROMOTE_TRAIN_KEY)
+                    .map_err(err_failed)?;
+                let (promote_state, promote_ver) =
+                    load_effective_promote_state_with_mode(s, &promote_id, multi_user)
+                        .map_err(map_control_err)?;
+
+                let bindings = load_all_bindings(s).map_err(err_failed)?;
+                let (mut pending, mut accepted, mut rejected, mut deferred) =
+                    (0usize, 0usize, 0usize, 0usize);
+                for (_node, b) in &bindings {
+                    match b.triage_state {
+                        TriageState::Pending { .. } => pending += 1,
+                        TriageState::Accepted { .. } => accepted += 1,
+                        TriageState::Rejected { .. } => rejected += 1,
+                        TriageState::Deferred { .. } => deferred += 1,
+                    }
+                }
+
+                Ok(json!({
+                    "ok": true,
+                    "enabled": cfg.enabled,
+                    "health": health,
+                    "dispatch_pause": dispatch_pause,
+                    "merge_train": {
+                        "state_id": merge_id,
+                        "version": merge_ver,
+                        "state": merge_state,
+                    },
+                    "promote_train": {
+                        "state_id": promote_id,
+                        "version": promote_ver,
+                        "state": promote_state,
+                    },
+                    "triage_counts": {
+                        "pending": pending,
+                        "accepted": accepted,
+                        "rejected": rejected,
+                        "deferred": deferred,
+                        "total": bindings.len(),
+                    },
+                }))
+            })
+            .await
+            .map_err(|e| err_failed(format!("flywheel.status worker failed: {e}")))?
+        })
+    }
+}
+
+/// `flywheel.control` (`DoorClass::TwoWay`, elevating to `DoorClass::OneWay` with `op` +
+/// `params_sha256` human approval pinning on `reset_breaker`, `kick_train` with
+/// `override_culprit_rev`, and bulk `unpark_all` above `UNPARK_ALL_ONE_WAY_THRESHOLD`).
+pub struct FlywheelControlHandler {
+    runtime: Arc<FlywheelCommandRuntime>,
+}
+
+impl CommandHandler for FlywheelControlHandler {
+    fn op(&self) -> &str {
+        OP_FLYWHEEL_CONTROL
+    }
+
+    fn min_door(&self) -> DoorClass {
+        DoorClass::TwoWay
+    }
+
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a CommandContext,
+        params: Value,
+    ) -> RefFut<'a, AgentCommandResult> {
+        Box::pin(async move {
+            let ctx_store = resolve_command_backend(&ctx.store);
+            let cmd = load_and_verify_command(ctx)?;
+            let mut sanitized = sanitize_transport_params(&params)?;
+            if !sanitized.contains_key("client_op_id") {
+                if let Some(ref cid) = ctx.client_op_id {
+                    sanitized.insert("client_op_id".into(), Value::String(cid.clone()));
+                }
+            }
+            let mut req: ControlReq = serde_json::from_value(Value::Object(sanitized))
+                .map_err(|e| err_invalid(format!("invalid flywheel.control params: {e}")))?;
+
+            let unique_task_ids: BTreeSet<&str> = req
+                .task_ids
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let requires_one_way = matches!(req.action, ControlAction::ResetBreaker)
+                || (req.action == ControlAction::KickTrain && req.override_culprit_rev.is_some())
+                || (req.action == ControlAction::UnparkAll
+                    && unique_task_ids.len() > UNPARK_ALL_ONE_WAY_THRESHOLD);
+
+            let caller = verify_human_or_one_way_caller(ctx, &cmd, &params, requires_one_way)?;
+            if requires_one_way {
+                req.confirmed = true;
+            }
+            let cfg = self.runtime.config_snapshot();
+            let store = ctx_store.clone();
+            let cfg_for_ctrl = cfg.clone();
+            let caller_for_ctrl = caller.clone();
+
+            let (resp, follow_up) = tokio::task::spawn_blocking(move || {
+                let ledger = load_ledger_park_snapshots(store.as_ref());
+                handle_control_rpc(store.as_ref(), &caller_for_ctrl, false, &cfg_for_ctrl, &req, &ledger)
+                    .map_err(map_control_err)
+            })
+            .await
+            .map_err(|e| err_failed(format!("flywheel.control worker failed: {e}")))??;
+
+            if let Some(ref train) = self.runtime.promote_train {
+                if follow_up.wake_submit || follow_up.wake_promote || follow_up.clear_submit_cooldowns {
+                    apply_train_follow_up(train, &follow_up);
+                }
+            }
+            if let Some(ref suite_id) = follow_up.recheck_suite_id {
+                let has_suite = cfg.health.enabled
+                    && cfg
+                        .health
+                        .suites
+                        .iter()
+                        .any(|s| s.enabled && s.id == *suite_id);
+                if has_suite {
+                    let hreq = HealthRunReq {
+                        suite_id: Some(suite_id.clone()),
+                        force: true,
+                        ..Default::default()
+                    };
+                    let now_ms = ctx_store.now_ms().max(ctx.now_ms);
+                    if let Ok(mut report) =
+                        run_health_suites(Arc::clone(&ctx_store), &caller, &cfg, &hreq, now_ms).await
+                    {
+                        let _ = reconcile_health_run_report(
+                            ctx_store.as_ref(),
+                            &caller,
+                            &cfg,
+                            Some(suite_id.as_str()),
+                            now_ms,
+                            &mut report,
+                        );
+                    }
+                }
+            }
+
+            serde_json::to_value(resp).map_err(|e| err_failed(format!("encode control resp: {e}")))
+        })
+    }
+}
+
+/// `flywheel.health.run` (`DoorClass::TwoWay`).
+///
+/// Runs matching `[flywheel.health.suites]`, enforces monotonic ratchets, updates durable
+/// `flywheel_health_snapshot` nodes, and reconciles fingerprinted health findings.
+pub struct FlywheelHealthRunHandler {
+    runtime: Arc<FlywheelCommandRuntime>,
+}
+
+impl CommandHandler for FlywheelHealthRunHandler {
+    fn op(&self) -> &str {
+        OP_FLYWHEEL_HEALTH_RUN
+    }
+
+    fn min_door(&self) -> DoorClass {
+        DoorClass::TwoWay
+    }
+
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a CommandContext,
+        params: Value,
+    ) -> RefFut<'a, AgentCommandResult> {
+        Box::pin(async move {
+            let ctx_store = resolve_command_backend(&ctx.store);
+            let cmd = load_and_verify_command(ctx)?;
+            let caller = verify_human_or_one_way_caller(ctx, &cmd, &params, false)?;
+            let mut sanitized = sanitize_transport_params(&params)?;
+            if let Some(Value::String(s)) = sanitized.get_mut("suite_id") {
+                let trimmed = s.trim().to_string();
+                if trimmed.is_empty() {
+                    sanitized.remove("suite_id");
+                } else {
+                    *s = trimmed;
+                }
+            }
+            let mut req: HealthRunReq = serde_json::from_value(Value::Object(sanitized))
+                .map_err(|e| err_invalid(format!("invalid flywheel.health.run params: {e}")))?;
+            req.store_path = None;
+
+            let cfg = self.runtime.config_snapshot();
+            let now_ms = ctx_store.now_ms().max(ctx.now_ms);
+            let mut report = run_health_suites(Arc::clone(&ctx_store), &caller, &cfg, &req, now_ms)
+                .await
+                .map_err(err_failed)?;
+            if let Err(err) = reconcile_health_run_report(
+                ctx_store.as_ref(),
+                &caller,
+                &cfg,
+                req.suite_id.as_deref(),
+                now_ms,
+                &mut report,
+            ) {
+                eprintln!("[flywheel] health binding reconciliation failed: {err}");
+            }
+            let mut out = serde_json::to_value(&report)
+                .map_err(|e| err_failed(format!("encode health run report: {e}")))?;
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("ok".into(), Value::Bool(true));
+            }
+            Ok(out)
+        })
+    }
+}
+
+/// Registers all `flywheel.*` `CommandHandler`s (`flywheel.status`, `flywheel.control`,
+/// `flywheel.health.run`) on `registry`.
+pub fn register_flywheel_command_handlers(
+    registry: &mut dyn CommandHandlerRegistry,
+    runtime: Arc<FlywheelCommandRuntime>,
+) -> Result<(), String> {
+    registry.register(Arc::new(FlywheelStatusHandler {
+        runtime: Arc::clone(&runtime),
+    }))?;
+    registry.register(Arc::new(FlywheelControlHandler {
+        runtime: Arc::clone(&runtime),
+    }))?;
+    registry.register(Arc::new(FlywheelHealthRunHandler { runtime }))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use impromptu_store::Store;
+    use super::*;
+    use crate::control::tests::{
+        ensure_store_members_table, put_store_member, GuardedNodeReadBackend,
+    };
+    use crate::promote_train::{MergeTrainState, PromoteTrainState};
+    use impromptu_core::state::AgentCommandSpec;
+    use impromptu_store::{in_memory_store, CommitMeta, CommitOp, Handle};
+    use std::sync::atomic::Ordering;
+    use tokio_util::sync::CancellationToken;
+
+    fn seed_status_command(backing: &Store, cmd_id: &str, owner: &str, agent_name: &str) {
+        let mut spec = AgentCommandSpec::new(
+            cmd_id,
+            Handle::Agent(agent_name.to_string()),
+            OP_FLYWHEEL_STATUS,
+            DoorClass::Read,
+        );
+        spec.params = json!({});
+        backing
+            .backend()
+            .commit_with_meta(
+                owner,
+                &[],
+                &spec.to_commit_ops(owner).expect("to_commit_ops"),
+                &CommitMeta::default(),
+            )
+            .expect("commit status command");
+    }
+
+    fn status_ctx(store: Store, cmd_id: &str, agent_name: &str) -> CommandContext {
+        CommandContext {
+            store_id: "primary".into(),
+            store: Arc::clone(store.backend()),
+            agent_id: None,
+            agent_name: agent_name.into(),
+            agent_principal: format!("agent:{agent_name}"),
+            role: Some("worker".into()),
+            boot_id: "boot-test".into(),
+            command_id: cmd_id.into(),
+            op: OP_FLYWHEEL_STATUS.into(),
+            door: DoorClass::Read,
+            fencing_token: 1,
+            client_op_id: None,
+            cancellation: CancellationToken::new(),
+            now_ms: 1_700_000_000_000,
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_user_flywheel_status_skips_human_state_reads() {
+        let backing = in_memory_store();
+        backing.set_multi_user(true).expect("set multi_user");
+        backing
+            .commit_as(
+                &Caller::store(),
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some("human:alice".into()),
+                    tags: vec!["actor".into(), "role:owner".into()],
+                    owner: impromptu_store::STORE_PRINCIPAL.into(),
+                    body: json!({ "name": "alice" }),
+                }],
+            )
+            .expect("seed owner actor");
+        seed_status_command(&backing, "cmd:status-mu", "human:alice", "alice--worker-1");
+
+        let (store, human_reads) = GuardedNodeReadBackend::wrap(&backing, true, &[]);
+        let handler = FlywheelStatusHandler {
+            runtime: Arc::new(FlywheelCommandRuntime::new(FlywheelConfig::default())),
+        };
+
+        let summary0 = read_dispatch_pause_summary(store.as_hooked_backend().as_ref()).expect("absent pause summary");
+        assert_eq!(summary0["state_id"], POLICY_TASK_DISPATCH_PAUSE_ID);
+        assert_eq!(summary0["paused"], false);
+        assert_eq!(summary0["version"], 0);
+
+        let out0 = handler
+            .execute(&status_ctx(store.clone(), "cmd:status-mu", "alice--worker-1"), json!({}))
+            .await
+            .expect("flywheel.status absent state");
+        assert_eq!(out0["ok"], true);
+        assert_eq!(
+            out0["merge_train"]["state_id"],
+            format_state_node_id(impromptu_store::STORE_PRINCIPAL, STATE_MERGE_TRAIN_KEY).unwrap()
+        );
+        assert_eq!(
+            out0["promote_train"]["state_id"],
+            format_state_node_id(impromptu_store::STORE_PRINCIPAL, STATE_PROMOTE_TRAIN_KEY)
+                .unwrap()
+        );
+        assert_eq!(human_reads.load(Ordering::SeqCst), 0);
+
+        let store_pause_id =
+            format_state_node_id(impromptu_store::STORE_PRINCIPAL, DEFAULT_DISPATCH_PAUSE_KEY)
+                .unwrap();
+        let store_merge_id =
+            format_state_node_id(impromptu_store::STORE_PRINCIPAL, STATE_MERGE_TRAIN_KEY).unwrap();
+        let store_promote_id =
+            format_state_node_id(impromptu_store::STORE_PRINCIPAL, STATE_PROMOTE_TRAIN_KEY)
+                .unwrap();
+        backing
+            .commit_as(
+                &Caller::store(),
+                &[],
+                &[
+                    CommitOp::PutNode {
+                        id: Some(store_pause_id.clone()),
+                        tags: vec!["state".into()],
+                        owner: impromptu_store::STORE_PRINCIPAL.into(),
+                        body: json!({ "paused": true, "reason": "store-pause" }),
+                    },
+                    CommitOp::PutNode {
+                        id: Some(store_merge_id.clone()),
+                        tags: vec!["state".into(), "flywheel".into()],
+                        owner: impromptu_store::STORE_PRINCIPAL.into(),
+                        body: serde_json::to_value(MergeTrainState {
+                            paused: true,
+                            next_batch_seq: 5,
+                            ..MergeTrainState::default()
+                        })
+                        .unwrap(),
+                    },
+                    CommitOp::PutNode {
+                        id: Some(store_promote_id.clone()),
+                        tags: vec!["state".into(), "flywheel".into()],
+                        owner: impromptu_store::STORE_PRINCIPAL.into(),
+                        body: serde_json::to_value(PromoteTrainState {
+                            paused: true,
+                            last_promoted_rev: 88,
+                            ..PromoteTrainState::default()
+                        })
+                        .unwrap(),
+                    },
+                ],
+            )
+            .expect("seed store state nodes");
+
+        let out1 = handler
+            .execute(&status_ctx(store.clone(), "cmd:status-mu", "alice--worker-1"), json!({}))
+            .await
+            .expect("flywheel.status populated state:store:*");
+        assert_eq!(out1["dispatch_pause"]["state_id"], store_pause_id);
+        assert_eq!(out1["dispatch_pause"]["paused"], true);
+        assert_eq!(out1["dispatch_pause"]["reason"], "store-pause");
+        assert_eq!(out1["merge_train"]["state_id"], store_merge_id);
+        assert_eq!(out1["merge_train"]["state"]["next_batch_seq"], 5);
+        assert_eq!(out1["promote_train"]["state_id"], store_promote_id);
+        assert_eq!(out1["promote_train"]["state"]["last_promoted_rev"], 88);
+        assert_eq!(human_reads.load(Ordering::SeqCst), 0);
+
+        backing
+            .commit_as(
+                &Caller::store(),
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some(POLICY_TASK_DISPATCH_PAUSE_ID.into()),
+                    tags: vec!["kind:policy".into()],
+                    owner: impromptu_store::STORE_PRINCIPAL.into(),
+                    body: json!({ "paused": false, "reason": "policy-wins" }),
+                }],
+            )
+            .expect("seed policy pause");
+        let summary_policy = read_dispatch_pause_summary(store.as_hooked_backend().as_ref()).expect("policy pause summary");
+        assert_eq!(summary_policy["state_id"], POLICY_TASK_DISPATCH_PAUSE_ID);
+        assert_eq!(summary_policy["paused"], false);
+        assert_eq!(summary_policy["reason"], "policy-wins");
+        assert_eq!(human_reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn single_user_flywheel_status_preserves_legacy_human_owner_fallback() {
+        let backing = in_memory_store();
+        seed_status_command(&backing, "cmd:status-su", DEFAULT_HUMAN_PRINCIPAL, "worker-su");
+
+        let owner_pause_id =
+            format_state_node_id(DEFAULT_HUMAN_PRINCIPAL, DEFAULT_DISPATCH_PAUSE_KEY).unwrap();
+        let store_pause_id =
+            format_state_node_id(impromptu_store::STORE_PRINCIPAL, DEFAULT_DISPATCH_PAUSE_KEY)
+                .unwrap();
+        let store_merge_id =
+            format_state_node_id(impromptu_store::STORE_PRINCIPAL, STATE_MERGE_TRAIN_KEY).unwrap();
+        backing
+            .commit_as(
+                &Caller::store(),
+                &[],
+                &[
+                    CommitOp::PutNode {
+                        id: Some(store_pause_id.clone()),
+                        tags: vec!["state".into()],
+                        owner: impromptu_store::STORE_PRINCIPAL.into(),
+                        body: json!({ "paused": true, "reason": "store-fallback" }),
+                    },
+                    CommitOp::PutNode {
+                        id: Some(store_merge_id),
+                        tags: vec!["state".into(), "flywheel".into()],
+                        owner: impromptu_store::STORE_PRINCIPAL.into(),
+                        body: serde_json::to_value(MergeTrainState {
+                            next_batch_seq: 12,
+                            ..MergeTrainState::default()
+                        })
+                        .unwrap(),
+                    },
+                ],
+            )
+            .expect("seed store fallback");
+        backing
+            .commit_as(
+                &Caller::new(DEFAULT_HUMAN_PRINCIPAL),
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some(owner_pause_id.clone()),
+                    tags: vec!["state".into()],
+                    owner: DEFAULT_HUMAN_PRINCIPAL.into(),
+                    body: json!({ "paused": true, "reason": "owner-legacy" }),
+                }],
+            )
+            .expect("seed owner legacy pause");
+
+        let owner_summary = read_dispatch_pause_summary(backing.as_hooked_backend().as_ref()).unwrap();
+        assert_eq!(owner_summary["state_id"], owner_pause_id);
+        assert_eq!(owner_summary["reason"], "owner-legacy");
+
+        let handler = FlywheelStatusHandler {
+            runtime: Arc::new(FlywheelCommandRuntime::new(FlywheelConfig::default())),
+        };
+        let out = handler
+            .execute(&status_ctx(backing.clone(), "cmd:status-su", "worker-su"), json!({}))
+            .await
+            .expect("single-user flywheel.status");
+        assert_eq!(
+            out["merge_train"]["state_id"],
+            format_state_node_id(DEFAULT_HUMAN_PRINCIPAL, STATE_MERGE_TRAIN_KEY).unwrap()
+        );
+        assert_eq!(out["merge_train"]["state"]["next_batch_seq"], 12);
+        assert_eq!(
+            out["promote_train"]["state_id"],
+            format_state_node_id(DEFAULT_HUMAN_PRINCIPAL, STATE_PROMOTE_TRAIN_KEY).unwrap()
+        );
+
+        backing
+            .commit_as(
+                &Caller::new(DEFAULT_HUMAN_PRINCIPAL),
+                &[],
+                &[CommitOp::DeleteNode {
+                    id: owner_pause_id,
+                    actor: DEFAULT_HUMAN_PRINCIPAL.into(),
+                }],
+            )
+            .expect("delete owner pause");
+        let fallback_summary = read_dispatch_pause_summary(backing.as_hooked_backend().as_ref()).unwrap();
+        assert_eq!(fallback_summary["state_id"], store_pause_id);
+        assert_eq!(fallback_summary["reason"], "store-fallback");
+    }
+
+    #[tokio::test]
+    async fn flywheel_status_and_pause_summary_fail_closed_on_read_errors() {
+        let backing = in_memory_store();
+        backing.set_multi_user(true).expect("set multi_user");
+        backing
+            .commit_as(
+                &Caller::store(),
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some("human:alice".into()),
+                    tags: vec!["actor".into(), "role:owner".into()],
+                    owner: impromptu_store::STORE_PRINCIPAL.into(),
+                    body: json!({ "name": "alice" }),
+                }],
+            )
+            .expect("seed owner actor");
+        seed_status_command(&backing, "cmd:status-err", "human:alice", "alice--worker-1");
+        seed_status_command(
+            &backing,
+            "cmd:status-err-self",
+            "agent:alice--worker-1",
+            "alice--worker-1",
+        );
+
+        let handler = FlywheelStatusHandler {
+            runtime: Arc::new(FlywheelCommandRuntime::new(FlywheelConfig::default())),
+        };
+
+        let (meta_denied, _) = GuardedNodeReadBackend::wrap(&backing, false, &["store:meta"]);
+        let err_meta = read_dispatch_pause_summary(meta_denied.as_hooked_backend().as_ref()).unwrap_err();
+        assert!(err_meta.contains("E_PERMISSION_DENIED"), "{err_meta}");
+        let err_status_meta = handler
+            .execute(
+                &status_ctx(meta_denied.clone(), "cmd:status-err", "alice--worker-1"),
+                json!({}),
+            )
+            .await
+            .unwrap_err();
+        assert!(err_status_meta.message.contains("E_PERMISSION_DENIED"), "{err_status_meta:?}");
+        let err_status_self_meta = handler
+            .execute(
+                &status_ctx(meta_denied, "cmd:status-err-self", "alice--worker-1"),
+                json!({}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_status_self_meta.code, E_HANDLER_FAILED);
+        assert!(
+            err_status_self_meta.message.contains("E_PERMISSION_DENIED"),
+            "{err_status_self_meta:?}"
+        );
+
+        let (policy_denied, _) =
+            GuardedNodeReadBackend::wrap(&backing, true, &[POLICY_TASK_DISPATCH_PAUSE_ID]);
+        let err_policy = read_dispatch_pause_summary(policy_denied.as_hooked_backend().as_ref()).unwrap_err();
+        assert!(err_policy.contains("E_PERMISSION_DENIED"), "{err_policy}");
+
+        let store_pause_id =
+            format_state_node_id(impromptu_store::STORE_PRINCIPAL, DEFAULT_DISPATCH_PAUSE_KEY)
+                .unwrap();
+        let (store_pause_denied, _) =
+            GuardedNodeReadBackend::wrap(&backing, true, &[&store_pause_id]);
+        let err_store_pause = read_dispatch_pause_summary(store_pause_denied.as_hooked_backend().as_ref()).unwrap_err();
+        assert!(err_store_pause.contains("E_PERMISSION_DENIED"), "{err_store_pause}");
+
+        let store_merge_id =
+            format_state_node_id(impromptu_store::STORE_PRINCIPAL, STATE_MERGE_TRAIN_KEY).unwrap();
+        let (store_merge_denied, _) =
+            GuardedNodeReadBackend::wrap(&backing, true, &[&store_merge_id]);
+        let err_status_merge = handler
+            .execute(
+                &status_ctx(store_merge_denied, "cmd:status-err", "alice--worker-1"),
+                json!({}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_status_merge.code, E_HANDLER_FAILED);
+        assert!(
+            err_status_merge.message.contains("E_PERMISSION_DENIED"),
+            "{err_status_merge:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn store_members_only_flywheel_status_skips_human_state_and_probes_once() {
+        let backing = in_memory_store();
+        let owner_pause_id =
+            format_state_node_id(DEFAULT_HUMAN_PRINCIPAL, DEFAULT_DISPATCH_PAUSE_KEY).unwrap();
+        let owner_merge_id =
+            format_state_node_id(DEFAULT_HUMAN_PRINCIPAL, STATE_MERGE_TRAIN_KEY).unwrap();
+        let owner_promote_id =
+            format_state_node_id(DEFAULT_HUMAN_PRINCIPAL, STATE_PROMOTE_TRAIN_KEY).unwrap();
+        let store_pause_id =
+            format_state_node_id(impromptu_store::STORE_PRINCIPAL, DEFAULT_DISPATCH_PAUSE_KEY)
+                .unwrap();
+        let store_merge_id =
+            format_state_node_id(impromptu_store::STORE_PRINCIPAL, STATE_MERGE_TRAIN_KEY).unwrap();
+        let store_promote_id =
+            format_state_node_id(impromptu_store::STORE_PRINCIPAL, STATE_PROMOTE_TRAIN_KEY)
+                .unwrap();
+
+        backing
+            .commit_as(
+                &Caller::new(DEFAULT_HUMAN_PRINCIPAL),
+                &[],
+                &[
+                    CommitOp::PutNode {
+                        id: Some(owner_pause_id.clone()),
+                        tags: vec!["state".into()],
+                        owner: DEFAULT_HUMAN_PRINCIPAL.into(),
+                        body: json!({ "paused": true, "reason": "owner-legacy" }),
+                    },
+                    CommitOp::PutNode {
+                        id: Some(owner_merge_id.clone()),
+                        tags: vec!["state".into(), "flywheel".into()],
+                        owner: DEFAULT_HUMAN_PRINCIPAL.into(),
+                        body: serde_json::to_value(MergeTrainState {
+                            paused: true,
+                            next_batch_seq: 99,
+                            control_seq: 50,
+                            ..MergeTrainState::default()
+                        })
+                        .unwrap(),
+                    },
+                    CommitOp::PutNode {
+                        id: Some(owner_promote_id.clone()),
+                        tags: vec!["state".into(), "flywheel".into()],
+                        owner: DEFAULT_HUMAN_PRINCIPAL.into(),
+                        body: serde_json::to_value(PromoteTrainState {
+                            paused: true,
+                            last_promoted_rev: 999,
+                            control_seq: 40,
+                            ..PromoteTrainState::default()
+                        })
+                        .unwrap(),
+                    },
+                ],
+            )
+            .expect("seed owner state nodes");
+        backing
+            .commit_as(
+                &Caller::store(),
+                &[],
+                &[
+                    CommitOp::PutNode {
+                        id: Some(store_pause_id.clone()),
+                        tags: vec!["state".into()],
+                        owner: impromptu_store::STORE_PRINCIPAL.into(),
+                        body: json!({ "paused": true, "reason": "store-pause" }),
+                    },
+                    CommitOp::PutNode {
+                        id: Some(store_merge_id.clone()),
+                        tags: vec!["state".into(), "flywheel".into()],
+                        owner: impromptu_store::STORE_PRINCIPAL.into(),
+                        body: serde_json::to_value(MergeTrainState {
+                            paused: false,
+                            next_batch_seq: 5,
+                            ..MergeTrainState::default()
+                        })
+                        .unwrap(),
+                    },
+                    CommitOp::PutNode {
+                        id: Some(store_promote_id.clone()),
+                        tags: vec!["state".into(), "flywheel".into()],
+                        owner: impromptu_store::STORE_PRINCIPAL.into(),
+                        body: serde_json::to_value(PromoteTrainState {
+                            paused: false,
+                            last_promoted_rev: 88,
+                            ..PromoteTrainState::default()
+                        })
+                        .unwrap(),
+                    },
+                ],
+            )
+            .expect("seed store state nodes");
+
+        seed_status_command(
+            &backing,
+            "cmd:status-sm-self",
+            "agent:alice--worker-1",
+            "alice--worker-1",
+        );
+        seed_status_command(&backing, "cmd:status-sm-alice", "human:alice", "alice--worker-1");
+
+        let handler = FlywheelStatusHandler {
+            runtime: Arc::new(FlywheelCommandRuntime::new(FlywheelConfig::default())),
+        };
+
+        // 1. SingleUser parity with absent and empty `store_members` (0 DDL, 1 probe per status).
+        let (su_store, su_counts, _) =
+            GuardedNodeReadBackend::wrap_tracked(&backing, false, &[], false, false);
+        for create_empty in [false, true] {
+            if create_empty {
+                ensure_store_members_table(&backing);
+            }
+            su_counts.reset();
+            let summary = read_dispatch_pause_summary(su_store.as_hooked_backend().as_ref()).unwrap();
+            assert_eq!(summary["state_id"], owner_pause_id);
+            assert_eq!(summary["reason"], "owner-legacy");
+            assert_eq!(su_counts.members_queries.load(Ordering::SeqCst), 1);
+
+            su_counts.reset();
+            let out = handler
+                .execute(
+                    &status_ctx(su_store.clone(), "cmd:status-sm-self", "alice--worker-1"),
+                    json!({}),
+                )
+                .await
+                .unwrap();
+            assert_eq!(out["dispatch_pause"]["state_id"], owner_pause_id);
+            assert_eq!(out["merge_train"]["state_id"], owner_merge_id);
+            assert_eq!(out["promote_train"]["state_id"], owner_promote_id);
+            assert_eq!(su_counts.members_queries.load(Ordering::SeqCst), 1);
+            assert_eq!(su_counts.ddl_calls.load(Ordering::SeqCst), 0);
+        }
+
+        // 2. `store_members`-only MultiUser (`store:meta` unset): 0 `state:human:*` reads and
+        //    exactly 1 `store_members` query inside `spawn_blocking`.
+        put_store_member(&backing, "human:alice", "owner", "active");
+        assert_eq!(backing.is_multi_user(), Ok(false));
+        let (store, counts, deny_query) =
+            GuardedNodeReadBackend::wrap_tracked(&backing, true, &[], false, false);
+
+        counts.reset();
+        let summary = read_dispatch_pause_summary(store.as_hooked_backend().as_ref()).expect("store_members pause summary");
+        assert_eq!(summary["state_id"], store_pause_id);
+        assert_eq!(summary["reason"], "store-pause");
+        assert_eq!(counts.human_state_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(counts.members_queries.load(Ordering::SeqCst), 1);
+
+        counts.reset();
+        let out_self = handler
+            .execute(
+                &status_ctx(store.clone(), "cmd:status-sm-self", "alice--worker-1"),
+                json!({}),
+            )
+            .await
+            .expect("self status on store_members-only store");
+        assert_eq!(out_self["ok"], true);
+        assert_eq!(out_self["dispatch_pause"]["state_id"], store_pause_id);
+        assert_eq!(out_self["dispatch_pause"]["reason"], "store-pause");
+        assert_eq!(out_self["merge_train"]["state_id"], store_merge_id);
+        let merge_st: MergeTrainState =
+            serde_json::from_value(out_self["merge_train"]["state"].clone()).unwrap();
+        assert_eq!((merge_st.paused, merge_st.next_batch_seq, merge_st.control_seq), (false, 5, 0));
+        assert_eq!(out_self["promote_train"]["state_id"], store_promote_id);
+        let promote_st: PromoteTrainState =
+            serde_json::from_value(out_self["promote_train"]["state"].clone()).unwrap();
+        assert_eq!(
+            (promote_st.paused, promote_st.last_promoted_rev, promote_st.control_seq),
+            (false, 88, 0)
+        );
+        assert_eq!(counts.human_state_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(counts.members_queries.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.ddl_calls.load(Ordering::SeqCst), 0);
+
+        // Human caller performs 1 query in `verify_active_human_owner` + 1 in `spawn_blocking`.
+        counts.reset();
+        let out_alice = handler
+            .execute(
+                &status_ctx(store.clone(), "cmd:status-sm-alice", "alice--worker-1"),
+                json!({}),
+            )
+            .await
+            .expect("owner status on store_members-only store");
+        assert_eq!(out_alice["merge_train"]["state_id"], store_merge_id);
+        assert_eq!(out_alice["promote_train"]["state_id"], store_promote_id);
+        assert_eq!(counts.human_state_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(counts.members_queries.load(Ordering::SeqCst), 2);
+
+        // 3. Read-restricted `store_members` fails closed when `store:meta` is unset, then
+        //    short-circuits to `Ok(true)` once `store:meta` is set.
+        deny_query.store(true, Ordering::SeqCst);
+        counts.reset();
+        let err_pause = read_dispatch_pause_summary(store.as_hooked_backend().as_ref()).unwrap_err();
+        assert!(err_pause.contains("E_PERMISSION_DENIED"), "{err_pause}");
+        let err_self = handler
+            .execute(
+                &status_ctx(store.clone(), "cmd:status-sm-self", "alice--worker-1"),
+                json!({}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_self.code, E_HANDLER_FAILED);
+        assert!(err_self.message.contains("E_PERMISSION_DENIED"), "{err_self:?}");
+        assert_eq!(counts.human_state_reads.load(Ordering::SeqCst), 0);
+
+        backing.set_multi_user(true).unwrap();
+        counts.reset();
+        assert_eq!(read_dispatch_pause_summary(store.as_hooked_backend().as_ref()).unwrap()["state_id"], store_pause_id);
+        let out_sc = handler
+            .execute(
+                &status_ctx(store, "cmd:status-sm-self", "alice--worker-1"),
+                json!({}),
+            )
+            .await
+            .expect("self status short-circuits on store:meta");
+        assert_eq!(out_sc["merge_train"]["state_id"], store_merge_id);
+        assert_eq!(out_sc["promote_train"]["state_id"], store_promote_id);
+        assert_eq!(counts.members_queries.load(Ordering::SeqCst), 0);
+        assert_eq!(counts.human_state_reads.load(Ordering::SeqCst), 0);
+    }
+}

@@ -980,34 +980,48 @@ carrying `await_targets`. `plugins/swarm` maps them through typed `WaitTarget`
 
 -   **Read-through cache:** Partitioned by
     `(instance_id, principalHash, storeId)` and wiped atomically on sign-out.
-    `ChangeSnapshot`, `FileDiff`, and `ChangeTour` live in IndexedDB `pages`
-    keyed by `(change_key, snapshot_hash, ...)`; images in `blobs` LRU;
-    `diff_review`, `diff_comment`, `diff_progress`, and `task` in `records`.
+    `ChangeSnapshot`, `FileDiff`, `ChangeTour`, and `DiffReviewResp` (roster,
+    comments, and `diff_progress`) live in IndexedDB `pages` keyed by
+    `(change_key, snapshot_hash, ...)`; images in `blobs` LRU; `diff_review`,
+    `diff_comment`, `diff_progress`, and `task` in `records`.
 -   **Drafts:** User-authored unpublished comments and replies live in `drafts`
     (never LRU-evicted, keyed `diff:<change_key>`, splitting to
     `diff:<change_key>:<dcmt_id>` past 48 KiB to stay under the 64 KiB cap,
     cross-tab `BroadcastChannel`, pinning attachments via `draft:<key>`).
--   **Queued `two-way` writes (`OutboxEntry` + `OutboxAction`):**
-    -   Local `diff_comment` publish/reply/staged-draft edit: `two-way`,
-        `mergePolicy: 'additive'` (create, `NodeVersion { expected: 0 }`) or
-        `'cas'` (edit), `dependsOn` staged `blob.upload` or unacked parent op.
-    -   `diff.review.submit` (local task dispatch): `two-way`,
-        `needsProbe: true`, `client_op_id` + `Idempotency-Key`. If an `amend`
-        target landed while offline, pauses in `conflict` (`Needs review`)
-        offering `Convert to follow-up` or `Cancel`; if still mutable at a newer
-        snapshot, re-anchors and dispatches with a drift notice.
-    -   Local resolve/reopen: `two-way`, `mergePolicy: 'cas'`.
-    -   `diff_progress`: `two-way`, `quiet: true`,
-        `coalesceKey: "diff.progress:<change_key>"`, `mergePolicy: 'cas'`
-        (re-applying per-hash toggle deltas so unmarking is never lost).
-    -   *Before `OutboxAction` lands:* Pure `POST /api/commit` writes use
-        `OutboxEntry` directly; `diff.review.submit` keeps drafts durable
-        locally until reconnect.
+-   **Outbox-first `two-way` writes & immediate `0 ms` `Pending` (SP-2):** All
+    four reversible Diff mutations route through `@imp/core/state`'s durable
+    partitioned outbox (online, spotty/stalled, and offline) via lazy-loaded
+    `registerActionExecutor` handlers keeping `plugins/diff/ui/dist/index.js <=
+    680 B` gz, using 2-phase `client_op_id` + `Idempotency-Key` reservation and
+    `/api/ops/{client_op_id}` replay across `/api/diff/{progress,reviews}` and
+    `/api/diff/comments/{id}/{reply,resolve}`:
+    -   `diff.comment.reply`: `two-way`, `mergePolicy: 'additive'`,
+        `local_draft`/`local_only` only, `dependsOn` any pending op on the same
+        thread.
+    -   `diff.review.submit` (local task dispatch): `two-way`, `local_only` /
+        `local_draft` only (rejects external publish fail-closed),
+        `client_op_id` + `Idempotency-Key`. If an `amend` target landed while
+        offline or a selected comment's `expected_version` advanced, pauses in
+        `conflict` (`Needs review`) where `Keep mine` converts landed `amend`
+        to `follow_up` and rebases `expected_version`, `Edit & retry` restores
+        drafts to the review drawer without losing text, and `Take server`
+        drops the op cleanly.
+    -   `diff.comment.resolve`: `two-way`, `mergePolicy: 'cas'`,
+        `coalesceKey: "diff.comment.resolve:<change_key>:<comment_id>"`,
+        `dependsOn` prior unacked ops on `<comment_id>`.
+    -   `diff.progress`: `two-way`,
+        `coalesceKey: "diff.progress:<change_key>"`, `mergePolicy: 'cas'`,
+        coalescing repeated file/slice reviewed toggles (cancelling cleanly to
+        zero POSTs if toggled back to base while queued) and rendering frame-0
+        `Pending` -> `Queued` -> `Needs review` badges via shared
+        `resolveCommitBadge` + `#pane-topbar` `Sync & Queue` (`Undo` cancels
+        unsent ops and restores drafts).
 -   **Disabled offline:** Uncached snapshots/context/blame, live
-    `review_provider/sync`, new AI `ChangeTour` synthesis (deterministic
-    fallback still runs on cached snapshots), and all `one_way` external review
-    writes (`publish`, `set_thread_state`, `set_attention`, `set_reviewers` ->
-    `E_OFFLINE_ONE_WAY`; drafts stay saved for confirmed publish once online).
+    `review_provider/sync` (`/api/diff/sync`), new AI `ChangeTour` synthesis
+    (deterministic fallback still runs on cached snapshots), and all `one_way`
+    external review writes (`publish`, `set_thread_state`, `set_attention`,
+    `set_reviewers` -> `E_OFFLINE_ONE_WAY` / `Needs connection`; never
+    auto-published on reconnect).
 
 ### 8.3 Components, Tokens, Keyboard & Accessibility
 

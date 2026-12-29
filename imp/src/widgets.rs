@@ -1,31 +1,49 @@
 //! [`UiBackend`] dispatch helpers, headless `[ui].enabled` probing, and detached `imp ui` spawning.
 
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
 use crate::EngineOpts;
 use impromptu_core::Context;
-use impromptu_core::config::{config_path, is_child_agent_process, resolve_config_path, try_load_config_section};
-use impromptu_core::child::ChildProcessGroup;
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
+use crate::runtime::{is_child_agent_process, resolve_config_path, try_load_config_section, ChildProcessGroup};
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
+use impromptu_core::pkg::runtime::config_path;
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
 use impromptu_turn::ContextTurnExt;
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
 use impromptu_store::{
     canonical_store_path_str, ensure_store_daemon_for_target, is_memory_target,
-    is_remote_store_target, resolve_shared_store_socket_path, resolve_store_db_path,
-    resolve_ui_discovery_path,
+    is_remote_store_target, resolve_shared_store_socket_path,
+    resolve_store_db_path, resolve_ui_discovery_path,
 };
+#[cfg(feature = "pkg-store")]
+use impromptu_store::parse_store_uri_scheme;
+#[cfg(feature = "pkg-swarm")]
 use impromptu_swarm::DEFAULT_STALE_AFTER_SECS;
+#[cfg(not(feature = "pkg-swarm"))]
+const DEFAULT_STALE_AFTER_SECS: u64 = 120;
 use serde::{Deserialize, Serialize};
 use std::fmt;
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
 use std::fs::TryLockError;
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
 use std::future::Future;
 use std::path::{Path, PathBuf};
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
 use std::process::{Command, Stdio};
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
 use std::time::{Duration, Instant};
 
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
 const UI_PEER_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
 const EXISTING_UI_PEER_PROBE_BUDGET: Duration = Duration::from_secs(6);
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
 const EXISTING_UI_PEER_RETRY_DELAY: Duration = Duration::from_millis(100);
 // Unoptimized debug `imp ui` takes ~4.8s to initialize built-in plugins before binding.
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
 const UI_PEER_READY_TIMEOUT: Duration = Duration::from_secs(20);
 
-#[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
+#[derive(clap::Args, Clone, PartialEq, Eq)]
 pub struct UiCliArgs {
     #[arg(long, hide = true)]
     pub watch_exe: Option<PathBuf>,
@@ -64,6 +82,166 @@ pub struct UiCliArgs {
         help = "Disable hot reload for binary updates and frontend .ts/.tsx/assets"
     )]
     pub no_hot_reload: bool,
+    #[arg(
+        long,
+        value_name = "ADDR",
+        help = "Listen socket address for static-only imp ui (e.g. 127.0.0.1:7700)"
+    )]
+    pub listen: Option<String>,
+    #[arg(
+        id = "ui_store",
+        long = "store",
+        value_name = "ID=URL",
+        help = "Repeatable discoverable Store endpoint (<id>=<url>) for static imp ui, or a single legacy Store path/URI"
+    )]
+    pub store: Vec<String>,
+    #[arg(
+        long = "default-store",
+        value_name = "ID",
+        help = "Default Store ID selected on startup (must match a configured store)"
+    )]
+    pub default_store: Option<String>,
+    #[arg(
+        long = "ui-dir",
+        value_name = "PATH",
+        help = "Static UI asset directory overriding embedded PWA assets"
+    )]
+    pub ui_dir: Option<PathBuf>,
+    #[arg(
+        long = "same-origin-proxy",
+        help = "Enable stateless /stores/<id>/* transparent proxy for configured stores"
+    )]
+    pub same_origin_proxy: bool,
+    #[arg(
+        long = "cors-origin",
+        value_name = "ORIGIN",
+        help = "Repeatable allowed Store/client origin for shell connect-src CSP"
+    )]
+    pub cors_origin: Vec<String>,
+    #[arg(
+        long = "ui-config",
+        value_name = "PATH",
+        help = "TOML or JSON static UI config file (deny_unknown_fields)"
+    )]
+    pub ui_config: Option<PathBuf>,
+    #[arg(
+        long = "trusted-proxy",
+        value_name = "CIDR",
+        help = "Repeatable trusted reverse-proxy CIDR for X-Forwarded-* client IP extraction"
+    )]
+    pub trusted_proxy: Vec<String>,
+}
+
+impl fmt::Debug for UiCliArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_stores: Vec<String> = self
+            .store
+            .iter()
+            .map(|raw| {
+                if let Some((id, url)) = raw
+                    .split_once('=')
+                    .filter(|(id, _)| !id.contains("://") && !id.contains('/'))
+                {
+                    format!("{id}={}", crate::ui_static::redact_store_uri(url))
+                } else {
+                    crate::ui_static::redact_store_uri(raw)
+                }
+            })
+            .collect();
+        f.debug_struct("UiCliArgs")
+            .field("watch_exe", &self.watch_exe)
+            .field("reexec_args_json", &self.reexec_args_json)
+            .field("command", &self.command)
+            .field("bind", &self.bind)
+            .field("port", &self.port)
+            .field("allow_remote", &self.allow_remote)
+            .field("no_auth", &self.no_auth)
+            .field("auth_token", &self.auth_token.as_ref().map(|_| "<redacted>"))
+            .field("stale_secs", &self.stale_secs)
+            .field("hot_reload", &self.hot_reload)
+            .field("no_hot_reload", &self.no_hot_reload)
+            .field("listen", &self.listen)
+            .field("store", &redacted_stores)
+            .field("default_store", &self.default_store)
+            .field("ui_dir", &self.ui_dir)
+            .field("same_origin_proxy", &self.same_origin_proxy)
+            .field("cors_origin", &self.cors_origin)
+            .field("ui_config", &self.ui_config)
+            .field("trusted_proxy", &self.trusted_proxy)
+            .finish()
+    }
+}
+
+fn is_legacy_store_value(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    #[cfg(feature = "pkg-store")]
+    if let Some((scheme, _)) = parse_store_uri_scheme(trimmed) {
+        return !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https");
+    }
+    #[cfg(not(feature = "pkg-store"))]
+    if let Some((scheme, _)) = trimmed.split_once("://") {
+        if scheme.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+            && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        {
+            return !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https");
+        }
+    }
+    if trimmed.starts_with('/')
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || trimmed.starts_with("~/")
+        || trimmed.starts_with('\\')
+        || trimmed.starts_with(".\\")
+        || trimmed.starts_with("..\\")
+    {
+        return true;
+    }
+    if let Some(idx) = trimmed.find("://") {
+        let scheme = &trimmed[..idx];
+        if scheme.eq_ignore_ascii_case("file") || scheme.eq_ignore_ascii_case("memory") {
+            return true;
+        }
+    }
+    !trimmed.contains('=')
+}
+
+impl UiCliArgs {
+    /// Returns `true` when any static-only `imp ui` flag other than `--store` is set.
+    pub fn has_non_store_static_flags(&self) -> bool {
+        self.listen.is_some()
+            || self.default_store.is_some()
+            || self.ui_dir.is_some()
+            || self.same_origin_proxy
+            || !self.cors_origin.is_empty()
+            || self.ui_config.is_some()
+            || !self.trusted_proxy.is_empty()
+    }
+
+    /// Returns the legacy Store path/URI when `ui` received a single legacy `--store <PATH>`
+    /// value and no other static-only flags are set.
+    pub fn legacy_store_path(&self) -> Option<&Path> {
+        if self.has_non_store_static_flags() || self.store.len() != 1 {
+            return None;
+        }
+        let raw = self.store[0].as_str();
+        is_legacy_store_value(raw).then(|| Path::new(raw))
+    }
+
+    /// Returns `true` when any static-only `imp ui` flag is set (treating a single legacy
+    /// `--store <PATH>` without other static flags as legacy mode rather than static mode).
+    pub fn has_static_flags(&self) -> bool {
+        self.has_non_store_static_flags()
+            || (!self.store.is_empty() && self.legacy_store_path().is_none())
+    }
+
+    /// Returns `true` when explicit static-only `StaticUiHost` mode is active (`ui` without
+    /// nested subcommand and with explicit static flags, i.e. no colocated `store_http`).
+    pub fn is_static_mode(&self) -> bool {
+        self.command.is_none() && self.has_static_flags()
+    }
 }
 
 impl Default for UiCliArgs {
@@ -80,6 +258,14 @@ impl Default for UiCliArgs {
             stale_secs: DEFAULT_STALE_AFTER_SECS,
             hot_reload: false,
             no_hot_reload: false,
+            listen: None,
+            store: Vec::new(),
+            default_store: None,
+            ui_dir: None,
+            same_origin_proxy: false,
+            cors_origin: Vec::new(),
+            ui_config: None,
+            trusted_proxy: Vec::new(),
         }
     }
 }
@@ -192,6 +378,28 @@ pub struct PairRevokeOutput {
     pub revoked_count: usize,
 }
 
+/// Secret-free lifecycle state of a single-use pairing offer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairState {
+    Pending,
+    Consumed,
+    Expired,
+    Burned,
+    NotFound,
+}
+
+/// Secret-free status snapshot of a single-use pairing offer returned by [`UiBackend::pair_status`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairStatusOutput {
+    pub pairing_id: String,
+    pub state: PairState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consumed_at_ms: Option<i64>,
+}
+
 /// Inversion trait allowing `impromptu` to wire a web UI without knowing HTTP server details.
 #[async_trait::async_trait]
 pub trait UiBackend: Send + Sync {
@@ -232,9 +440,24 @@ pub trait UiBackend: Send + Sync {
         Err("UI backend does not support revoking paired devices; attach a UiBackend via Agent::with_ui(...)".into())
     }
 
+    /// Reads the secret-free lifecycle status of `pairing_id` from `<auth_dir>/devices.db` (`0600`).
+    fn pair_status(
+        &self,
+        _config_path: Option<&Path>,
+        _store_paths: &[PathBuf],
+        _pairing_id: &str,
+    ) -> Result<PairStatusOutput, String> {
+        Err("UI backend does not support pairing status; attach a UiBackend via Agent::with_ui(...)".into())
+    }
+
     /// Encodes `payload` as an ISO/IEC 18004 QR code rendered in compact Unicode half-blocks.
     fn render_qr_terminal(&self, _payload: &str) -> Result<String, String> {
         Err("UI backend does not support terminal QR rendering".into())
+    }
+
+    /// Encodes `payload` as an ISO/IEC 18004 QR code rendered in pure 7-bit ASCII (`##` / `  `).
+    fn render_qr_ascii(&self, _payload: &str) -> Result<String, String> {
+        Err("UI backend does not support ASCII QR rendering".into())
     }
 
     async fn run_subcommand(
@@ -245,6 +468,10 @@ pub trait UiBackend: Send + Sync {
         args: UiCliArgs,
     ) -> Result<(), String>;
 
+    async fn run_static_subcommand(&self, _plan: crate::StaticUiServePlan) -> Result<(), String> {
+        Err("UI backend does not support static-only host; attach an updated UiBackend".into())
+    }
+
     async fn wire(
         &self,
         opts: UiWireOpts<'_>,
@@ -254,12 +481,14 @@ pub trait UiBackend: Send + Sync {
     ) -> Result<(bool, Option<Box<dyn UiHandle>>), String>;
 }
 
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct UiEnabledOnly {
     enabled: bool,
 }
 
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
 #[derive(Debug, Deserialize)]
 struct UiPeerDescriptor {
     pid: u32,
@@ -268,6 +497,7 @@ struct UiPeerDescriptor {
     store_path: String,
 }
 
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
 fn normalize_probe_url(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
     if let Some(rest) = trimmed.strip_prefix("http://0.0.0.0") {
@@ -285,6 +515,7 @@ fn normalize_probe_url(raw: &str) -> String {
     trimmed.to_string()
 }
 
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
 fn pid_is_alive(pid: u32) -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -303,6 +534,7 @@ fn pid_is_alive(pid: u32) -> bool {
     }
 }
 
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
 #[derive(Clone, Copy, Debug)]
 struct PeerProbePolicy {
     budget: Duration,
@@ -310,6 +542,7 @@ struct PeerProbePolicy {
     retry_delay: Duration,
 }
 
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
 fn ui_peer_descriptor_matches(
     desc: &UiPeerDescriptor,
     canonical_store: &str,
@@ -322,6 +555,7 @@ fn ui_peer_descriptor_matches(
     requested_port.filter(|&p| p != 0).is_none_or(|p| desc.port == p)
 }
 
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
 async fn ui_peer_matches_and_healthy(
     desc: &UiPeerDescriptor,
     canonical_store: &str,
@@ -337,6 +571,7 @@ async fn ui_peer_matches_and_healthy(
 
 /// Retries `/healthz` within `policy.budget` while a matching peer PID stays alive so a
 /// transient stall under load does not unlink a live `.ui.json` and spawn a duplicate `imp ui`.
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
 async fn wait_existing_ui_peer_healthy_with<A, P, Fut>(
     desc: &UiPeerDescriptor,
     canonical_store: &str,
@@ -372,6 +607,7 @@ where
     false
 }
 
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
 async fn wait_existing_ui_peer_healthy(
     desc: &UiPeerDescriptor,
     canonical_store: &str,
@@ -394,6 +630,7 @@ async fn wait_existing_ui_peer_healthy(
 }
 
 /// Read only `[ui].enabled` dynamically without pulling UI configuration structs into `core`.
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
 pub(crate) fn is_ui_enabled(cfg: Option<&Path>) -> Result<bool, String> {
     let Some(p) = resolve_config_path(cfg) else {
         return Ok(false);
@@ -404,6 +641,7 @@ pub(crate) fn is_ui_enabled(cfg: Option<&Path>) -> Result<bool, String> {
     Ok(try_load_config_section::<UiEnabledOnly>(&p, "ui")?.enabled)
 }
 
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
 fn push_common_ui_args(cmd: &mut Command, store: Option<&Path>, cfg: Option<&Path>) {
     if let Some(s) = store {
         cmd.arg("--store").arg(s);
@@ -418,23 +656,41 @@ pub(crate) async fn run_subcommand(
     cfg: Option<&Path>,
     has_br: bool,
     args: UiCliArgs,
+    output_format: crate::OutputFormat,
     ui: Option<&dyn UiBackend>,
 ) -> Result<(), String> {
     if let Some(ref cmd) = args.command {
-        return crate::cli::ui::run_ui_command(cmd, cfg, crate::cli::OutputFormat::Text);
+        if args.has_static_flags() {
+            return Err("static imp ui flags cannot be combined with ui subcommands".into());
+        }
+        return crate::cli::ui::run_ui_command(cmd, cfg, output_format);
     }
+    if args.is_static_mode() {
+        let plan = crate::resolve_static_ui_plan(&args, output_format, has_br)?;
+        if let Some(backend) = ui {
+            return backend.run_static_subcommand(plan).await;
+        }
+        return Err("UI backend is not attached; attach a UiBackend via Agent::with_ui(...)".to_string());
+    }
+    let resolved_store = store
+        .map(Path::to_path_buf)
+        .or_else(|| args.legacy_store_path().map(Path::to_path_buf));
     if let Some(backend) = ui {
-        return backend.run_subcommand(store, cfg, has_br, args).await;
+        return backend
+            .run_subcommand(resolved_store.as_deref(), cfg, has_br, args)
+            .await;
     }
     Err("UI backend is not attached; attach a UiBackend via Agent::with_ui(...)".to_string())
 }
 
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
 pub(crate) struct WireUiTarget<'a> {
     pub resolved_store: Option<&'a Path>,
     pub store_socket: Option<&'a Path>,
     pub builtin_plugin_roots: &'a [PathBuf],
 }
 
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
 fn resolve_ui_store_and_socket(
     store_arg: Option<&Path>,
     store_socket: Option<&Path>,
@@ -469,6 +725,7 @@ fn resolve_ui_store_and_socket(
     Ok((resolved_store, canonical_store, socket))
 }
 
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
 async fn acquire_ui_discovery_lock(disc_path: &Path) -> Result<std::fs::File, String> {
     let lock_path = PathBuf::from(format!("{}.lock", disc_path.to_string_lossy()));
     if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -515,18 +772,31 @@ async fn acquire_ui_discovery_lock(disc_path: &Path) -> Result<std::fs::File, St
     }
 }
 
-async fn spawn_and_wait_ui_peer(
-    bin: &Path,
-    resolved_store: &Path,
-    canonical_store: &str,
-    cfg_p: Option<&Path>,
-    store_socket: Option<&Path>,
-    disc_path: &Path,
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
+struct SpawnUiPeerOpts<'a> {
+    bin: &'a Path,
+    resolved_store: &'a Path,
+    canonical_store: &'a str,
+    cfg_p: Option<&'a Path>,
+    store_socket: Option<&'a Path>,
+    disc_path: &'a Path,
     ui_port: Option<u16>,
-) -> Result<(), String> {
+}
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
+async fn spawn_and_wait_ui_peer(opts: SpawnUiPeerOpts<'_>) -> Result<(), String> {
+    let SpawnUiPeerOpts {
+        bin,
+        resolved_store,
+        canonical_store,
+        cfg_p,
+        store_socket,
+        disc_path,
+        ui_port,
+    } = opts;
     let mut cmd = Command::new(bin);
-    cmd.arg("ui");
     push_common_ui_args(&mut cmd, Some(resolved_store), cfg_p);
+    cmd.arg("ui");
     if let Some(p) = ui_port {
         cmd.args(["--port", &p.to_string()]);
     }
@@ -567,10 +837,10 @@ async fn spawn_and_wait_ui_peer(
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    group.signal_term();
+    let _ = group.signal_term();
     tokio::time::sleep(Duration::from_millis(100)).await;
     if matches!(group.try_wait(), Ok(None)) {
-        group.kill_group();
+        let _ = group.kill_group();
     }
     let _ = group.wait();
     group.disarm();
@@ -578,6 +848,7 @@ async fn spawn_and_wait_ui_peer(
     Err(format!("timed out waiting for shared {} readiness", bin.display()))
 }
 
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
 pub(crate) async fn wire_ui(
     preset: Option<&dyn UiBackend>,
     detached: bool,
@@ -628,20 +899,20 @@ pub(crate) async fn wire_ui(
         }
     }
     let _ = std::fs::remove_file(&disc_path);
-    spawn_and_wait_ui_peer(
-        &bin,
-        &resolved_store,
-        &canonical_store,
-        cfg_p.as_deref(),
-        store_socket.as_deref(),
-        &disc_path,
-        opts.ui_port,
-    )
+    spawn_and_wait_ui_peer(SpawnUiPeerOpts {
+        bin: &bin,
+        resolved_store: &resolved_store,
+        canonical_store: &canonical_store,
+        cfg_p: cfg_p.as_deref(),
+        store_socket: store_socket.as_deref(),
+        disc_path: &disc_path,
+        ui_port: opts.ui_port,
+    })
     .await?;
     Ok((false, None))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -830,5 +1101,125 @@ mod tests {
         let recorded = timeouts.lock().unwrap();
         assert!(!recorded.is_empty() && recorded.len() <= 3, "unexpected attempts: {recorded:?}");
         assert!(recorded.iter().all(|to| *to <= policy.probe_timeout && !to.is_zero()));
+    }
+
+    struct CaptureStoreUiBackend {
+        seen_store: Arc<Mutex<Option<PathBuf>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl UiBackend for CaptureStoreUiBackend {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        async fn run_subcommand(
+            &self,
+            store: Option<&Path>,
+            _cfg: Option<&Path>,
+            _has_br: bool,
+            _args: UiCliArgs,
+        ) -> Result<(), String> {
+            *self.seen_store.lock().unwrap() = store.map(Path::to_path_buf);
+            Ok(())
+        }
+
+        async fn wire(
+            &self,
+            _opts: UiWireOpts<'_>,
+            _resolved_store: Option<&Path>,
+            _idle: bool,
+            _ctx: &mut Context,
+        ) -> Result<(bool, Option<Box<dyn UiHandle>>), String> {
+            Ok((false, None))
+        }
+    }
+
+    #[test]
+    fn ui_cli_args_disambiguates_legacy_store_paths_and_static_endpoints() {
+        for raw in [
+            "/tmp/s.db",
+            "relative/store.db",
+            "/tmp/a=b/store.db",
+            "./a=b.db",
+            "../a=b.db",
+            "~/a=b.db",
+            "file:///tmp/a=b.db",
+            "sqlite:///tmp/s.db?mode=rw",
+            "postgres://host/db?sslmode=require",
+            "postgresql://host/db?sslmode=require",
+            "customdb://host/db?opt=1",
+            "memory",
+            "memory://",
+        ] {
+            let args = UiCliArgs { store: vec![raw.into()], ..UiCliArgs::default() };
+            assert_eq!(args.legacy_store_path(), Some(Path::new(raw)), "expected legacy for {raw}");
+            assert!(!args.has_static_flags(), "unexpected static flag for {raw}");
+            assert!(!args.is_static_mode(), "unexpected static mode for {raw}");
+        }
+
+        for raw in [
+            "primary=http://127.0.0.1:7710",
+            "BadId=http://127.0.0.1:7710",
+            "alpha=",
+            "primary=http://alice:pw@127.0.0.1:7710",
+            "http://127.0.0.1:7710",
+            "https://store.example",
+            "HTTPS://store.example",
+            "HTTP://127.0.0.1:7710",
+            "",
+            "   ",
+        ] {
+            let args = UiCliArgs { store: vec![raw.into()], ..UiCliArgs::default() };
+            assert_eq!(args.legacy_store_path(), None, "expected static for {raw:?}");
+            assert!(args.has_static_flags(), "expected static flag for {raw:?}");
+            assert!(args.is_static_mode(), "expected static mode for {raw:?}");
+        }
+
+        let multi = UiCliArgs {
+            store: vec!["/tmp/a.db".into(), "/tmp/b.db".into()],
+            ..UiCliArgs::default()
+        };
+        assert_eq!(multi.legacy_store_path(), None);
+        assert!(multi.is_static_mode());
+
+        let with_listen = UiCliArgs {
+            listen: Some("127.0.0.1:0".into()),
+            store: vec!["/tmp/s.db".into()],
+            ..UiCliArgs::default()
+        };
+        assert_eq!(with_listen.legacy_store_path(), None);
+        assert!(with_listen.is_static_mode());
+    }
+
+    #[tokio::test]
+    async fn run_subcommand_falls_back_to_legacy_store_path_when_store_none() {
+        let seen = Arc::new(Mutex::new(None));
+        let backend = CaptureStoreUiBackend { seen_store: Arc::clone(&seen) };
+        let args = UiCliArgs {
+            store: vec!["/tmp/fallback.db".into()],
+            ..UiCliArgs::default()
+        };
+        run_subcommand(None, None, false, args, crate::OutputFormat::Text, Some(&backend))
+            .await
+            .unwrap();
+        assert_eq!(seen.lock().unwrap().as_deref(), Some(Path::new("/tmp/fallback.db")));
+
+        // Explicit root store takes precedence over trailing legacy store.
+        let args2 = UiCliArgs {
+            store: vec!["/tmp/trailing.db".into()],
+            ..UiCliArgs::default()
+        };
+        run_subcommand(
+            Some(Path::new("/tmp/root.db")),
+            None,
+            false,
+            args2,
+            crate::OutputFormat::Text,
+            Some(&backend),
+        )
+        .await
+        .unwrap();
+        assert_eq!(seen.lock().unwrap().as_deref(), Some(Path::new("/tmp/root.db")));
     }
 }

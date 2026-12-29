@@ -261,10 +261,10 @@ describe('shared <imp-popover> and [data-imp-aux] unit contract', () => {
     assert.deepEqual(slotNames, ['', 'actions', 'body', 'footer', 'header']);
 
     // First-party view hover overlays adopt [data-imp-aux] without wiping quota list DOM.
-    const quotaPill = readFileSync(resolve(REPO_DIR, 'plugins/models/ui/quota_pill.ts'), 'utf8');
-    const agentsPet = readFileSync(resolve(REPO_DIR, 'plugins/swarm/ui/agents_pet.ts'), 'utf8');
-    const bottombar = readFileSync(resolve(REPO_DIR, 'plugins/workbench/ui/bottombar.ts'), 'utf8');
-    const topbar = readFileSync(resolve(REPO_DIR, 'plugins/workbench/ui/topbar.ts'), 'utf8');
+    const quotaPill = readFileSync(resolve(REPO_DIR, 'packages/models/ui/quota_pill.ts'), 'utf8');
+    const agentsPet = readFileSync(resolve(REPO_DIR, 'packages/swarm/ui/agents_pet.ts'), 'utf8');
+    const bottombar = readFileSync(resolve(REPO_DIR, 'packages/workbench/ui/bottombar.ts'), 'utf8');
+    const topbar = readFileSync(resolve(REPO_DIR, 'packages/workbench/ui/topbar.ts'), 'utf8');
     assert.match(quotaPill, /impAux.*=.*'hover'/);
     assert.match(quotaPill, /\bresolveAuxOpenKey\(/);
     assert.doesNotMatch(quotaPill, /list\.items\s*=\s*\[\];\s*\n\s*list\.items\s*=/, 'quota_pill preserves row DOM');

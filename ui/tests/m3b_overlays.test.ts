@@ -296,7 +296,7 @@ describe('M3b SSR-safe module evaluation, pure contracts, and gallery fixtures',
       }
       return out;
     };
-    const pluginsDir = resolve(UI_DIR, '..', 'plugins');
+    const pluginsDir = resolve(UI_DIR, '..', 'packages');
     const files = [
       ...scanTs(COMP_DIR),
       ...readdirSync(pluginsDir, { withFileTypes: true })

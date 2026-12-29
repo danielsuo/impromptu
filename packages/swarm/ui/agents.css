@@ -1,0 +1,329 @@
+@layer widgets {
+  @scope (.swarm-agents) {
+    :scope {
+      display: flex;
+      flex-direction: column;
+      inline-size: 100%;
+      block-size: 100%;
+      min-inline-size: 0;
+      min-block-size: 0;
+      background: var(--imp-surface-2);
+      font-variant-numeric: tabular-nums lining-nums;
+      overflow-x: clip;
+      contain: layout style;
+    }
+
+    .swarm-agents-bar {
+      padding: var(--imp-space-2) 0;
+      border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
+      overflow-y: hidden;
+      scrollbar-gutter: stable;
+    }
+
+    .swarm-agents-tools,
+    .swarm-agent-detail header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: var(--imp-space-2);
+      min-inline-size: 0;
+      max-inline-size: 100%;
+    }
+
+    .swarm-agents-tools {
+      gap: var(--imp-space-1);
+      max-inline-size: 52rem;
+      margin-inline: auto;
+      padding-inline: var(--imp-space-4);
+    }
+
+    .swarm-agents-search,
+    .swarm-agent-detail-titles {
+      flex: 1 1 12rem;
+    }
+
+    .swarm-agents-list,
+    .swarm-agent-detail,
+    imp-dialog imp-select {
+      flex: auto;
+      inline-size: 100%;
+      min-inline-size: 0;
+      min-block-size: 0;
+    }
+
+    .swarm-agents-list {
+      padding: var(--imp-space-1) 0 calc(var(--imp-space-6) + var(--imp-reserve-bottom, 0px));
+    }
+
+    imp-state-card {
+      margin: auto;
+    }
+
+    :scope > imp-state-card {
+      max-inline-size: calc(100% - var(--imp-space-8));
+    }
+
+    .swarm-agent-row {
+      gap: var(--imp-space-3);
+      max-inline-size: 52rem;
+      margin-inline: auto;
+      padding: 0 var(--imp-space-4);
+    }
+
+    .swarm-agent-row,
+    .swarm-agent-panel imp-row,
+    .swarm-agent-detail section > p {
+      border-radius: 0;
+      contain: layout style;
+      @media (any-pointer: coarse) {
+        min-block-size: var(--imp-touch-min);
+      }
+    }
+
+    .swarm-agent-main,
+    .swarm-agent-detail section,
+    .swarm-agent-panel {
+      display: flex;
+      flex-direction: column;
+      min-inline-size: 0;
+      overflow: hidden;
+    }
+
+    .swarm-agent-main {
+      flex: 1 1 0;
+    }
+
+    .swarm-agent-attrs,
+    .swarm-agent-model,
+    .swarm-agent-work,
+    .swarm-agent-detail-cwd {
+      display: flex;
+      align-items: center;
+      gap: var(--imp-space-1);
+      min-inline-size: 0;
+      max-inline-size: 100%;
+      overflow: hidden;
+    }
+
+    .swarm-agent-attrs,
+    .swarm-agent-detail section {
+      gap: var(--imp-space-2);
+    }
+
+    .swarm-agent-id,
+    .swarm-agent-type,
+    .swarm-agent-model > span,
+    .swarm-agent-work > span,
+    .swarm-agent-link,
+    .swarm-agent-detail h2,
+    .swarm-agent-detail-cwd > span {
+      min-inline-size: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .swarm-agents-bar,
+    .swarm-agent-id,
+    .swarm-agent-type,
+    .swarm-agent-model-link,
+    .swarm-agent-detail-actions {
+      flex: none;
+    }
+
+    .swarm-agent-id {
+      max-inline-size: 52%;
+      font-size: var(--imp-fs-sm);
+      font-weight: var(--imp-fw-medium);
+      line-height: var(--imp-lh-heading);
+      &[data-solo] {
+        max-inline-size: 100%;
+      }
+    }
+
+    .swarm-agent-type {
+      display: block;
+      max-inline-size: 32%;
+      &[data-tone='neutral'] {
+        background: var(--imp-syntax-soft);
+        color: var(--imp-on-syntax-soft);
+      }
+    }
+
+    .swarm-agent-model {
+      imp-select {
+        max-inline-size: 18rem;
+      }
+      .imp-select-trigger {
+        gap: var(--imp-space-1);
+        min-block-size: 0;
+        padding: 0 var(--imp-space-1);
+        border-color: transparent;
+        background: none;
+        font-weight: var(--imp-fw-regular);
+        &:is(:hover, [aria-expanded='true']):enabled {
+          border-color: var(--imp-border-subtle);
+          background: var(--imp-surface-2);
+          color: var(--imp-fg);
+        }
+      }
+    }
+
+    .swarm-agent-model-link {
+      inline-size: var(--imp-control-xs);
+      min-inline-size: 0;
+      min-block-size: 0;
+      padding: 0;
+    }
+
+    .swarm-agent-link {
+      display: block;
+      min-block-size: 0;
+      max-inline-size: 100%;
+      padding: 0;
+      border: 0;
+      border-radius: var(--imp-radius-sm);
+      background: none;
+      color: var(--imp-accent-text);
+      font-size: var(--imp-fs-xs);
+      text-align: start;
+      cursor: pointer;
+      &:hover {
+        text-decoration: underline;
+      }
+    }
+
+    .swarm-agent-model > span,
+    .swarm-agent-model .imp-select-trigger,
+    .swarm-agent-work > *,
+    .swarm-agent-detail :is(header p, section > p, section h3, .swarm-agent-num) {
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-xs);
+    }
+
+    .swarm-agent-work > * {
+      line-height: var(--imp-lh-heading);
+    }
+
+    .swarm-agent-work[data-attention] > * {
+      color: var(--imp-fg);
+    }
+
+    .swarm-agent-num {
+      white-space: nowrap;
+    }
+
+    .swarm-agents-list,
+    .swarm-agent-row {
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    @media (forced-colors: none) {
+      .swarm-agent-row {
+        box-shadow: inset 0 -1px var(--imp-border-subtle);
+      }
+      .swarm-agent-row:not([disabled], [selected], [data-selected]):active:not(:has([data-action='agent-menu']:is(:active, [data-pressed], [aria-expanded='true']))) {
+        background-color: var(--imp-state-press);
+      }
+      .swarm-agent-row:not([selected], [data-selected]):is(:has([data-action='agent-menu']:is(:active, [data-pressed], [aria-expanded='true'])), :not(:hover, :active):has([data-action='agent-menu']:focus-within)) {
+        background-color: transparent;
+        border-color: transparent;
+        transform: none;
+      }
+      .swarm-agent-row-actions [data-action='agent-menu'][aria-expanded='true'] {
+        background-color: var(--imp-state-press);
+        color: var(--imp-fg);
+      }
+    }
+
+    @media (forced-colors: none) and (hover: hover) and (pointer: fine) {
+      .swarm-agent-row:not([selected], [data-selected]):has([data-action='agent-menu']:hover) {
+        background-color: transparent;
+        border-color: transparent;
+      }
+    }
+
+    :is(.swarm-agent-row, .swarm-agent-detail header) :focus-visible,
+    .swarm-agent-row-actions [data-action='agent-menu']:focus-visible {
+      outline-offset: -2px;
+    }
+
+    .swarm-agent-detail > imp-stack {
+      inline-size: 100%;
+      max-inline-size: 52rem;
+      margin-inline: auto;
+      padding: var(--imp-space-3) var(--imp-space-4) calc(var(--imp-space-6) + var(--imp-reserve-bottom, 0px));
+    }
+
+    .swarm-agent-detail {
+      h2 {
+        font-size: var(--imp-fs-lg);
+        font-weight: var(--imp-fw-semibold);
+        line-height: var(--imp-lh-heading);
+      }
+      :is(header p, section > p, section h3) {
+        overflow-wrap: anywhere;
+      }
+      section h3 {
+        font-weight: var(--imp-fw-semibold);
+        letter-spacing: var(--imp-track-caps);
+        text-transform: uppercase;
+      }
+      .swarm-agent-link {
+        display: inline;
+        text-decoration: underline;
+      }
+    }
+
+    .swarm-agent-work[data-idle='true'] > *,
+    .swarm-agent-detail-cwd,
+    .swarm-agent-detail :is(section > p, .swarm-agent-num) {
+      color: var(--imp-fg-subtle);
+    }
+
+    .swarm-agent-detail-cwd {
+      font-family: var(--imp-font-mono);
+    }
+
+    .swarm-agent-panel {
+      border: var(--imp-border-width) solid var(--imp-border-subtle);
+      border-radius: var(--imp-radius-md);
+      background: var(--imp-surface-1);
+      imp-row+imp-row {
+        border-block-start: var(--imp-border-width) solid var(--imp-border-subtle);
+      }
+    }
+
+    :scope[data-side] .swarm-agent-panel {
+      background: var(--imp-surface-2);
+    }
+
+    @media (max-width: 47.99rem) {
+      .swarm-agent-row {
+        gap: var(--imp-space-2);
+        padding-inline-end: var(--imp-space-2);
+      }
+      .swarm-agent-attrs {
+        gap: var(--imp-space-1);
+      }
+      .swarm-agent-detail > imp-stack {
+        gap: var(--imp-space-3);
+        padding-block-start: var(--imp-space-2);
+      }
+      .swarm-agent-detail > imp-stack > nav {
+        display: none;
+      }
+      .swarm-agent-row-actions [data-action='agent-menu'],
+      .swarm-agent-detail header imp-button,
+      imp-dialog[data-part='agent-stop-dialog'] imp-button {
+        min-inline-size: var(--imp-touch-min);
+        min-block-size: var(--imp-touch-min);
+      }
+    }
+
+    .swarm-agent-row > [data-part='body'],
+    .swarm-agent-model .imp-select-sizer {
+      display: none;
+    }
+  }
+}

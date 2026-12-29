@@ -484,14 +484,22 @@ export function ensureFocusVisible(el: HTMLElement): void {
     let [lo, hi] = [Math.max(pr.top, safe.top), Math.min(pr.bottom, safe.bottom)];
     const cand = !sy ? [] : p.children.length <= 32 ? [...p.children]
       : [...p.querySelectorAll(':scope>[data-sticky],:scope>thead,:scope>header,:scope>footer,:scope>[style*="sticky"]')];
-    for (const ch of cand) {
-      if (!ch.contains(el) && win?.getComputedStyle?.(ch)?.position === 'sticky') {
-        const cr = ch.getBoundingClientRect();
-        if (cr.top <= lo + 2 && cr.bottom < hi) lo = Math.max(lo, cr.bottom);
-        else if (cr.bottom >= hi - 2 && cr.top > lo) hi = Math.min(hi, cr.top);
+    if (sy) {
+      const anc: Element[] = [];
+      for (let a = el.parentElement; a && a !== p; a = a.parentElement) anc.push(a);
+      for (let i = anc.length - 1; i >= 0; i--) {
+        for (const c of Array.from(anc[i]!.children)) if (c.hasAttribute('data-imp-sticky-head') && !cand.includes(c)) cand.push(c);
       }
     }
     const er = el.getBoundingClientRect();
+    for (const ch of cand) {
+      if (!ch.contains(el) && win?.getComputedStyle?.(ch)?.position === 'sticky') {
+        const cr = ch.getBoundingClientRect();
+        if (cr.top <= lo + 2 && cr.bottom < hi) {
+          lo = cr.bottom > lo ? Math.max(lo, cr.bottom) : (er.top < lo && ch.hasAttribute('data-imp-sticky-head') ? lo + cr.height : lo);
+        } else if (cr.bottom >= hi - 2 && cr.top > lo) hi = Math.min(hi, cr.top);
+      }
+    }
     if (sx) p.scrollLeft += shift(er.left, er.right, Math.max(pr.left, safe.left), Math.min(pr.right, safe.right));
     if (sy) p.scrollTop += shift(er.top, er.bottom, lo, hi);
   }

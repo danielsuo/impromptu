@@ -8,9 +8,9 @@ on:
     branches: [main]
     paths:
       - 'ui/**'
-      - 'plugins/*/ui/**'
-      - 'plugins/*/assets/**'
-      - 'plugins/*/plugin.toml'
+      - 'packages/*/ui/**'
+      - 'packages/*/assets/**'
+      - 'packages/*/plugin.toml'
       - 'mobile/scripts/**'
       - 'mobile/rust/**'
       - '.github/workflows/ui-bundle.yml'
@@ -163,6 +163,7 @@ jobs:
           set -euo pipefail
           cargo build \
             --manifest-path mobile/rust/Cargo.toml \
+            --features demo \
             --bin imp-mobile-demo \
             --target-dir mobile/rust/target
 

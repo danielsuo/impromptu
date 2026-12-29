@@ -15,14 +15,14 @@ Layer 4  [imp (bin + Agent)] ◄── [ui (HTTP+SSE, AgentServices, trace_rpc)]
                   │                            │
          ┌────────┼────────────────────────────┤
          ▼        ▼                            ▼
-Layer 3  [plugins/services] [plugins/skills] [plugins/models] [plugins/swarm]
+Layer 3  [packages/services] [packages/skills] [packages/models] [packages/swarm]
                   │                            │
                   ▼                            ▼
-Layer 2  [plugins/store (default=[])] [plugins/shell] [plugins/fs] [plugins/cron] [plugins/net] [eval]
+Layer 2  [packages/store (default=[])] [packages/shell] [packages/fs] [packages/cron] [packages/net] [eval]
                   │               │
                   └───────┬───────┘
                           ▼
-Layer 1  [plugins/turn (Model, DoorClass, Turn, ExecPlugins)] [tape] [telemetry] [compaction]
+Layer 1  [packages/turn (Model, DoorClass, Turn, ExecPlugins)] [tape] [telemetry] [compaction]
                           │
                           ▼
 Layer 0  [core (Context, Event, Func, Source, emit, Plugin + rpc/config/stack/child/plugin)]
@@ -42,57 +42,74 @@ Layer 0  [core (Context, Event, Func, Source, emit, Plugin + rpc/config/stack/ch
         crate embedding built `ui/dist/` frontend assets via `include_bytes!` /
         `include_str!`.
 - **Layer 1 (`core`)**
-    -   `plugins/turn/` (`impromptu_turn`): Turn/model/tool contracts (`Model`,
+    -   `packages/turn/` (`impromptu_turn`): Turn/model/tool contracts (`Model`,
         `ModelSlot`, `DoorClass`, `TurnState`, `StatePatch`, `ToolAuthorizer`),
         `Turn` `RunDriver`, `TurnRuntimeBridge`, turn-typed `ExecPlugins`, and
         `model/complete` RPC schemas (depends strictly on `impromptu_core` among
         workspace crates).
-    - `plugins/tape/` (`impromptu_tape`): Append-only JSONL trajectory `Tape`,
-    `TraceDb` SQLite retention, deterministic replay (`--rerun-plugin`), and
-    `impromptu-tape` `core::rpc` handlers (`trace/*`).
-    - `plugins/telemetry/` (`impromptu_telemetry`): Typed `Usage`, `CostSource`,
+    -   `packages/tape/` (`impromptu_tape`, `default = []`
+        zero-SQLite/store-free
+        core with opt-in `sqlite` feature): Append-only JSONL trajectory `Tape`,
+        opt-in `TraceDb` SQLite sidecar retention, deterministic replay
+        (`--rerun-plugin`), and `impromptu-tape` `core::rpc` (`tape/*`).
+    - `packages/telemetry/` (`impromptu_telemetry`): Typed `Usage`,
+        `CostSource`,
     `CostSnapshot`, `UsageAccumulator`, and `telemetry.jsonl` sink.
-    - `plugins/compaction/` (`impromptu_compaction`): `CompactionRuntime`.
+    -   `packages/compaction/` (`impromptu_compaction`): `CompactionRuntime`.
+    -   `ui/manifest/` (`impromptu_ui_manifest`): Headless UI manifest,
+        blocks, shortcuts, `arch_pages`, and `ViewSpec` validator (`core` only,
+        implementing `core::pkg::UiManifestValidator`).
 -   **Layer 2 (`core` / `turn` / `+ store`)**
-    -   `plugins/acp/` (`impromptu_acp`): Universal ACP v1 peer agent runtime
+    -   `packages/insights/` (`impromptu_insights`, v2 package `default = []`
+        with opt-in `store` feature): `Lightbulb` idea proposals, friction
+        diagnosis, dream distillation, and skill telemetry/prune-audit
+        (`impromptu-insights`, `insights/*` RPCs querying `tape/*`).
+    -   `packages/media/` (`impromptu_media`, v2 package): Opt-in public-only
+        external media acquisition, Store-backed clustering, two-stage
+        distillation, outbound leak firewall, and human-triaged proposal filing
+        (`impromptu-media`, `media/*` RPCs and `media_*` tools).
+    -   `packages/acp/` (`impromptu_acp`): Universal ACP v1 peer agent runtime
         (`impromptu-acp`, `reqwest`-free, `[contracts] agent_runtime = 1`) over
         stdio JSON-RPC 2.0 with built-in presets (`agy`, `gemini`, `opencode`,
         `muse`), custom profiles, permission/elicitation bridging, and usage.
-    -   `plugins/codemode/` (`impromptu_codemode`): Opt-in `CodeMode` plugin
+    -   `packages/codemode/` (`impromptu_codemode`): Opt-in `CodeMode` plugin
         exposing `tool_search` and bounded `boa_engine` `tool_execute`.
-    -   `plugins/computer/` (`impromptu_computer`): Opt-in external-only
+    -   `packages/computer/` (`impromptu_computer`): Opt-in external-only
         computer-use plugin (`Computer`, `ComputerPolicy`, `impromptu-computer`)
         providing `DisplayBackend` / `AccessibilityBackend`, direct CDP
         `browser` backend, SSRF/grant/taint policy, and rolling frame pruning.
-    - `plugins/cron/` (`impromptu_cron`): Scheduled `Event` source (`[[cron]]`).
-    -   `plugins/fs/` (`impromptu_fs`): Path-jailed `Fs` (`read_file`,
+    - `packages/cron/` (`impromptu_cron`): Scheduled `Event` source
+        (`[[cron]]`).
+    -   `packages/fs/` (`impromptu_fs`): Path-jailed `Fs` (`read_file`,
         `edit_file`, `glob`, `grep`), `SafeFs` policy, and `notify` watcher /
         `fs.changed` hot-reload.
-    -   `plugins/git/` (`impromptu_git`): Store-free local Git `DiffProvider`
+    -   `packages/git/` (`impromptu_git`): Store-free local Git `DiffProvider`
         (`Git`, `impromptu-git`, `diff_provider/*` RPCs, isolated snapshots,
         and `exact`/`rebased_3way`/`patch_delta`/`fallback_raw` interdiffs).
-    -   `plugins/mcp/` (`impromptu_mcp`): Stateless MCP client plugin connecting
+    -   `packages/mcp/` (`impromptu_mcp`): Stateless MCP client plugin
+        connecting
         `stdio` and Streamable-HTTP servers with output-size guards.
-    -   `plugins/shell/` (`impromptu_shell`): `Shell` (`run_shell_command`),
+    -   `packages/shell/` (`impromptu_shell`): `Shell` (`run_shell_command`),
         `SafeShell`, `LoopBreaker`, declarative `[[tools]]` / `[[sources]]`,
         `remote`, `spill`, and `guard`.
-    -   `plugins/net/` (`impromptu_net`): `Net` (`http(s)://` and `unix://`
+    -   `packages/net/` (`impromptu_net`): `Net` (`http(s)://` and `unix://`
         `/events` + `/spawn` transport) and `SafeNet` policy.
-    -   `plugins/speech2text/` (`impromptu_speech2text`): Streaming voice
+    -   `packages/speech2text/` (`impromptu_speech2text`): Streaming voice
         dictation plugin and pluggable `TranscribeBackend` contract.
-    -   `plugins/store/` (`impromptu_store`, `default = []` zero-SQLite leaf
+    -   `packages/store/` (`impromptu_store`, `default = []` zero-SQLite leaf
         with opt-in `sqlite` feature): Tag-native `Node`/`Edge`/`StoreEvent`
         graph, CAS, typed ORM (`store_table!`), `StoreRouter`, `StoreWatcher`,
         and `ProtectedWrites`.
-    -   `plugins/workbench/` (`impromptu_workbench`): Canonical Workbench shell
+    -   `packages/workbench/` (`impromptu_workbench`): Canonical Workbench shell
         plugin (`/`), Omnibox, sparse Settings, and embedded shell UI assets.
-    -   `plugins/workspace/` (`impromptu_workspace`): Isolated workspace
+    -   `packages/workspace/` (`impromptu_workspace`): Isolated workspace
         lifecycle plugin over `WorkspaceBackend` (`GitWorktree`, `TempDir`).
-    -   `plugins/agents/` (`impromptu_agents`): Thin `reqwest`-free L1 substrate
+    -   `packages/agents/` (`impromptu_agents`): Thin `reqwest`-free L1
+        substrate
         peer-agent coordinator and pure-data `impromptu_agents::wire` contract
         (`[contracts] agent_runtime = 1` + JSON Schema export), Plugin-vs-Agent
         composition, Store session/Tape/Inbox broker, and unified `UsageBridge`.
-    -   `plugins/claude/` (`impromptu_claude`): Peer Claude Code agent runtime
+    -   `packages/claude/` (`impromptu_claude`): Peer Claude Code agent runtime
         (`impromptu-claude`, `external-only`, `[contracts] agent_runtime = 1`)
         over PGID-isolated stdio `stream-json`, ephemeral `0600` `--mcp-config`,
         and unified `claude:sub:<account>:<window>` /
@@ -103,52 +120,59 @@ Layer 0  [core (Context, Event, Func, Source, emit, Plugin + rpc/config/stack/ch
         helpers for `imp/` tests (depends on `impromptu_core`,
         `impromptu_turn`).
 - **Layer 3 (`Store`-coupled plugins & shared runtime services)**
-    -   `plugins/diff/` (`impromptu_diff`): Provider-agnostic Diff Mode core
+    -   `packages/diff/` (`impromptu_diff`): Provider-agnostic Diff Mode core
         (`patch:`/`jj:` adapters, 100%-coverage `ChangeTour`, review/reanchor
         Store projection, `DiffGraphSchemas`, and idempotent comment-to-task
         RPCs).
-    -   `plugins/codex/` (`impromptu_codex`): Opt-in `reqwest`-free OpenAI Codex
+    -   `packages/codex/` (`impromptu_codex`): Opt-in `reqwest`-free OpenAI
+        Codex
         peer agent runtime (`[contracts] agent_runtime = 1`, `impromptu-codex`)
         over pooled `codex app-server` JSON-RPC 2.0 stdio (start/resume/fork,
         rollback, mid-turn steer, interrupt, approvals, `rateLimits` quota, and
         declarative `[setup]`).
-    -   `plugins/feedback/` (`impromptu_feedback`): UI feedback persistence,
+    -   `packages/feedback/` (`impromptu_feedback`): UI feedback persistence,
         `UiBlob` validation, and idempotent task promotion/back-sync.
-    -   `plugins/flywheel/` (`impromptu_flywheel`): Declarative `[flywheel]`
+    -   `packages/flywheel/` (`impromptu_flywheel`): Declarative `[flywheel]`
         config, fail-closed `LandingGate` (`store.commit.before`), automatic and
         on-demand `WorkspaceCleaner` (`store.commit.after`, `flywheel_cleanup`
         tool, `flywheel/cleanup` RPC), and unified bundled
-        `plugins/flywheel/skills/flywheel/` development skill.
-    -   `plugins/github/` (`impromptu_github`): Opt-in incremental Store-backed
+        `packages/flywheel/skills/flywheel/` development skill.
+    -   `packages/github/` (`impromptu_github`): Opt-in incremental Store-backed
         GitHub Issues/comment sync, commit landing checks, and leak guards.
-    -   `plugins/postgres_store/` (`impromptu_postgres_store`): Opt-in
+    -   `packages/postgres_store/` (`impromptu_postgres_store`): Opt-in
         pure-Rust PostgreSQL `StoreBackend` plugin (`[contracts] store = 1`)
         with multi-tenant `scope` isolation, atomic CAS, `JSONB`+GIN graph &
         ORM storage, advisory-locked migrations, and `LISTEN`/`NOTIFY` push.
-    -   `plugins/gemini/` (`impromptu_gemini`): Peer Gemini Developer API model
+    -   `packages/gemini/` (`impromptu_gemini`): Peer Gemini Developer API model
         provider plugin (`gemini/*` completions, `gemini_discover`, and typed
         `impromptu_models::wire::CatalogDelta` emission).
-    -   `plugins/knowledge/` (`impromptu_knowledge`): Store-backed versioned
+    -   `packages/knowledge/` (`impromptu_knowledge`): Store-backed versioned
         artifacts, hybrid fuzzy search, and shared-decision memory helpers.
-    -   `plugins/models/` (`impromptu_models`): L1 substrate (`wire` quota,
+    -   `packages/models/` (`impromptu_models`): L1 substrate (`wire` quota,
         usage, and catalog schemas, zero `reqwest`), Store catalog/quota tables
         (`models`, `quota_profiles` / `quota_snapshots`), typed `CatalogDelta`
         applier, and provider-neutral `impromptu-models` OOP server.
-    -   `plugins/services/` (`impromptu_services`): Shared headless startup
+    -   `packages/services/` (`impromptu_services`): Shared headless startup
         bootstrap (`AgentServices`, `StartupDiagnostic`), `PluginHost`,
         `plugin_config`, `ToolPolicy`, `Rbac`, `settings_patch`, and
         Store-backed OOP plugin bridge (`StorePluginBridge`, `PluginRecord`)
         used by both `imp/` and `ui/`.
-    -   `plugins/skills/` (`impromptu_skills`): `SKILL.md` discovery,
+    -   `packages/skills/` (`impromptu_skills`): `SKILL.md` discovery,
         prefix-stable `Skills` sync (`turn.start` coalesced deltas), and
         `SkillGuards`.
-    -   `plugins/swarm/` (`impromptu_swarm`, `default = []` store-free `Spawn` +
+    -   `packages/store_http/` (`impromptu_store_http`): Opt-in external-only,
+        domain-free versioned HTTP/SSE Store server (`StoreHttpServer`,
+        `AuthBackend`, `ProjectionRegistry`, 6-part weak `ETag`s, fenced leases,
+        content-addressed blobs, and bounded ACL-filtered `SseEventRing`) over
+        `impromptu_core` and `impromptu_store` with zero SQLite or domain deps.
+    -   `packages/swarm/` (`impromptu_swarm`, `default = []` store-free `Spawn`
+        +
         opt-in `store` feature): Agent spawning, `ActorBridge`, and Store-scope
         coordination plugins.
-    -   `plugins/tasks/` (`impromptu_tasks`): Standalone Store-backed task
+    -   `packages/tasks/` (`impromptu_tasks`): Standalone Store-backed task
         hierarchy & DAG (`TaskStatus`, `task_dag`, `task_*` tools, grouping, and
         freshness sweeps).
-    -   `plugins/views/` (`impromptu_views`): Standalone first-party Views
+    -   `packages/views/` (`impromptu_views`): Standalone first-party Views
         registry & lifecycle (`Views`, `ViewsSchemaProvider`, CAS-versioned
         `view_class`/`view_revision`/`view_instance`/`view_record` CRUD,
         `PerTierLayoutDeltas` move, atomic `.view.json` mirror sync, and 3-phase
@@ -159,7 +183,7 @@ Layer 0  [core (Context, Event, Func, Source, emit, Plugin + rpc/config/stack/ch
         (`/api/frame`), and 3-folder `@imp/{theme,core,components}` ES2022
         frontend.
     -   `imp/` (`impromptu` lib + thin `imp` binary): Composes `Agent` (`core` +
-        `plugins/*`) with all 1P plugins in `base` (`[[stack]]` labeled
+        `packages/*`) with all 1P plugins in `base` (`[[stack]]` labeled
         directory layers) and thin CLI entrypoint (`imp/src/bin/imp.rs`, `<= 30`
         LOC cap).
 
@@ -209,8 +233,8 @@ Prefer declarative zero-Rust extensions before adding in-process Rust code:
   + `skills/` / `panes/` / `windows/` in a folder and register via
   `[plugins].paths` or `[plugins].roots` in `config.toml`.
 - **In-Process Engine Seam**: Add a `register(self, &mut Context)` method in
-  `plugins/<name>/`, wire into `imp/`, and update `Cargo.toml` +
-  `plugins/README.md`.
+  `packages/<name>/`, wire into `imp/`, and update `Cargo.toml` +
+  `packages/README.md`.
 - **Host / Downstream Adapter**: Implement `ModelBackend`, `StoreBackend`, or a
   plain `register(&mut Context)` helper in an external crate and compose onto
   `Agent::default().hook(...)` outside `core/`.
@@ -220,7 +244,7 @@ Prefer declarative zero-Rust extensions before adding in-process Rust code:
 Rules enforced by automated checks are tagged `[enforced: ...]`; operational
 or structural rules without a dedicated gate today are tagged `[convention]`.
 
-1. **Touch any `.ts` / `.tsx` under `ui/` or `plugins/*/ui/`**
+1. **Touch any `.ts` / `.tsx` under `ui/` or `packages/*/ui/`**
    `[enforced: doctor.sh, pre_push_audit.sh]`
    -> Run `./ui/scripts/build_frontend.sh` to regenerate `dist/*.js` (must keep
    the `Code generated by tsc` header; `--hot-reload` auto-builds in dev).
@@ -234,7 +258,7 @@ or structural rules without a dedicated gate today are tagged `[convention]`.
    (`Shell`, `Fs`, `Turn`, `Cron`, `NetEvents`, `CompactionRuntime`,
    `LoopBreaker`, `Skills`, `Console`, `Telemetry`, `Tracing`, `Tape`)
    `[enforced: doctor.sh]`
-   -> Update `ARCHITECTURE.md` §1 and `plugins/README.md` §4 (1:1 crate
+   -> Update `ARCHITECTURE.md` §1 and `packages/README.md` §4 (1:1 crate
    inventory), keeping `<= 80` cols, strict OSS purity, and zero dead in-repo
    path references.
 4.  **Touch protected roots (`core/**`, `imp/**`, or downstream internal dirs)**
@@ -250,7 +274,7 @@ or structural rules without a dedicated gate today are tagged `[convention]`.
     `README.md` churn).
 6.  **Touch `Store` ORM tables (`store_table!`) or schema** `[convention]` ->
     Update `ensure_*_tables` in the owning plugin,
-    `AgentServices::ensure_store_tables` (`plugins/services/src/lib.rs`), `ui/`
+    `AgentServices::ensure_store_tables` (`packages/services/src/lib.rs`), `ui/`
     initialization, and `core::plugin` table allowlists if exposed to OOP
     widgets.
 7.  **Touch `Event::kind`, `plugin_state` keys, or `trusted` keys**
@@ -259,9 +283,9 @@ or structural rules without a dedicated gate today are tagged `[convention]`.
     `"model_hint"`, `"skills.state"`, `"config_path"`).
 8.  **Touch `[[stack]]` or `[plugins]` config sections** `[convention]` -> Check
     `ui/src/config.rs` (`build_config_schema` / `validate_combined_config`),
-    `core/src/stack.rs`, `plugins/skills/src/lib.rs`, and
+    `core/src/stack.rs`, `packages/skills/src/lib.rs`, and
     `core/src/plugin/discovery.rs`.
-9.  **Touch any OSS path (`core/`, `imp/`, `eval/`, `ui/`, `plugins/`,
+9.  **Touch any OSS path (`core/`, `imp/`, `eval/`, `ui/`, `packages/`,
     `skills/`, `specs/`, `verifiers/`, root docs)**
     `[enforced: verifiers/pre_push_audit.sh]` -> Keep
     zero internal paths, hosts, handles, or secrets anywhere in OSS files and

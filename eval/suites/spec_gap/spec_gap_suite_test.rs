@@ -929,7 +929,7 @@ fn stage_doctor_ws(
     write_file(
         &ws,
         "Cargo.toml",
-        "[workspace]\nresolver = \"2\"\nmembers = [\"core\", \"imp\", \"plugins/*\"]\n\n\
+        "[workspace]\nresolver = \"2\"\nmembers = [\"core\", \"imp\", \"packages/*\"]\n\n\
          [workspace.lints.rust]\nunsafe_op_in_unsafe_fn = \"deny\"\n\n\
          [workspace.lints.clippy]\ntodo = \"deny\"\n\n\
          [workspace.dependencies]\nimpromptu_core = { path = \"core\" }\n\
@@ -951,7 +951,7 @@ fn stage_doctor_ws(
     write_file(
         &ws,
         "core/README.md",
-        "# core\nSee plugins/README.md, imp/README.md, src/lib.rs\n",
+        "# core\nSee packages/README.md, imp/README.md, src/lib.rs\n",
     );
     write_file(
         &ws,
@@ -963,29 +963,29 @@ fn stage_doctor_ws(
     write_file(
         &ws,
         "imp/README.md",
-        "# imp\ncore/README.md plugins/README.md imp/src/lib.rs imp/src/lifecycle.rs imp/src/bin/imp.rs\n",
+        "# imp\ncore/README.md packages/README.md imp/src/lib.rs imp/src/lifecycle.rs imp/src/bin/imp.rs\n",
     );
     write_file(
         &ws,
-        "plugins/store/Cargo.toml",
+        "packages/store/Cargo.toml",
         "[package]\nname = \"impromptu_store\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
          [features]\ndefault = []\n\n[lints]\nworkspace = true\n\n\
          [dependencies]\nserde = { workspace = true }\n",
     );
-    write_file(&ws, "plugins/store/src/lib.rs", "pub fn store_ok() {}\n");
+    write_file(&ws, "packages/store/src/lib.rs", "pub fn store_ok() {}\n");
     write_file(
         &ws,
-        "plugins/store/tests/smoke_test.rs",
+        "packages/store/tests/smoke_test.rs",
         "#[test]\nfn store_smoke_ok() {}\n",
     );
-    write_file(&ws, "plugins/store/README.md", "# store\n");
+    write_file(&ws, "packages/store/README.md", "# store\n");
 
     let mut all_plugins = vec!["store"];
     for &p in extra_plugins {
         all_plugins.push(p);
         write_file(
             &ws,
-            &format!("plugins/{p}/Cargo.toml"),
+            &format!("packages/{p}/Cargo.toml"),
             &format!(
                 "[package]\nname = \"impromptu_{p}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
                  [lints]\nworkspace = true\n"
@@ -993,28 +993,28 @@ fn stage_doctor_ws(
         );
         write_file(
             &ws,
-            &format!("plugins/{p}/src/lib.rs"),
+            &format!("packages/{p}/src/lib.rs"),
             &format!("pub fn {p}_lib() {{}}\n"),
         );
         write_file(
             &ws,
-            &format!("plugins/{p}/tests/{p}_test.rs"),
+            &format!("packages/{p}/tests/{p}_test.rs"),
             &format!("#[test]\nfn {p}_smoke_ok() {{}}\n"),
         );
-        write_file(&ws, &format!("plugins/{p}/README.md"), &format!("# {p}\n"));
+        write_file(&ws, &format!("packages/{p}/README.md"), &format!("# {p}\n"));
     }
     all_plugins.sort_unstable();
     let catalog: String = all_plugins
         .iter()
-        .map(|p| format!("-   **`{p}`** (`plugins/{p}/`): Fixture {p} plugin.\n"))
+        .map(|p| format!("-   **`{p}`** (`packages/{p}/`): Fixture {p} plugin.\n"))
         .collect();
     let arch_rows: String = all_plugins
         .iter()
-        .map(|p| format!("-   `plugins/{p}/` (`impromptu_{p}`): Fixture {p}.\n"))
+        .map(|p| format!("-   `packages/{p}/` (`impromptu_{p}`): Fixture {p}.\n"))
         .collect();
     write_file(
         &ws,
-        "plugins/README.md",
+        "packages/README.md",
         &format!(
             "# plugins\n\nContext Event Func Source emit Plugin core::child\n\
              Shell Fs Turn Cron NetEvents CompactionRuntime LoopBreaker \
@@ -1036,25 +1036,25 @@ fn stage_doctor_ws(
         &ws,
         "AGENTS.md",
         "# AGENTS\nContext Event Func Source emit Plugin Node Edge StoreEvent\n\
-         `core/` `imp/` `plugins/store/` `verifiers/`\n\
+         `core/` `imp/` `packages/store/` `verifiers/`\n\
          IMPROMPTU_OWNER_APPROVED_CORE impromptu_core impromptu_store *Plugin\n\
-         plugins/flywheel/skills/flywheel/SKILL.md verifiers/doctor.sh verifiers/pre_push_audit.sh\n",
+         packages/flywheel/skills/flywheel/SKILL.md verifiers/doctor.sh verifiers/pre_push_audit.sh\n",
     );
     write_file(
         &ws,
-        "plugins/flywheel/skills/flywheel/SKILL.md",
+        "packages/flywheel/skills/flywheel/SKILL.md",
         "---\nname: flywheel\ndescription: Fixture skill.\n---\n\
          Context Event Func Source emit Plugin Node Edge StoreEvent\n\
-         `core/` `imp/` `plugins/store/` `verifiers/`\n",
+         `core/` `imp/` `packages/store/` `verifiers/`\n",
     );
     write_file(
         &ws,
-        "plugins/flywheel/skills/flywheel/references/ui-architecture.md",
+        "packages/flywheel/skills/flywheel/references/ui-architecture.md",
         "# UI Architecture\n",
     );
     write_file(
         &ws,
-        "plugins/flywheel/skills/flywheel/references/ui-feature-map.md",
+        "packages/flywheel/skills/flywheel/references/ui-feature-map.md",
         "# Feature Map\nui/theme/ ui/core/ ui/components/ ui/static/ ui/skills/\n",
     );
     write_file(
@@ -1131,10 +1131,10 @@ fn doctor_spec_protected_root_parity_guard_rejects_unflagged_touchpoints() {
     let doctor_sh = find_doctor_sh();
     let (staged, ws, path_env) = stage_doctor_ws(tmp.path(), &doctor_sh, &base_path, &["demo"]);
 
-    write_file(&ws, "plugins/store/plugin.toml", "name = \"store\"\n");
+    write_file(&ws, "packages/store/plugin.toml", "name = \"store\"\n");
     write_file(
         &ws,
-        "plugins/store/Cargo.toml",
+        "packages/store/Cargo.toml",
         "[package]\nname = \"impromptu_store\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
          [features]\ndefault = []\nhttp = [\"dep:reqwest\"]\n\n[lints]\nworkspace = true\n\n\
          [dependencies]\nserde = { workspace = true }\n\
@@ -1155,7 +1155,7 @@ fn doctor_spec_protected_root_parity_guard_rejects_unflagged_touchpoints() {
         "Benign spec prose probes.",
         "Zero edits to `@imp/core`; reuses existing `UiServeArgs` unchanged.\n\
          Never attempt to remove `DEFAULT_HUMAN_PRINCIPAL`.\n\
-         Illustrative `plugins/example/plugin.toml`.\n\
+         Illustrative `packages/example/plugin.toml`.\n\
          Read access to `state:store:metrics` is gated by `Admin`.\n\
          Never send `data:` URLs over `MessageChannel`; strips `srcdoc` from `<imp-frame>`.\n\
          Zero-content `wake` push carries no `store_id`.",
@@ -1171,7 +1171,7 @@ fn doctor_spec_protected_root_parity_guard_rejects_unflagged_touchpoints() {
     // Seed negative cases: unregistered disk plugin, stale parity entry,
     // transitive default feature transport dep, direct workspace transport dep,
     // valid Cargo workspace-inherited package alias, and direct package alias.
-    write_file(&ws, "plugins/demo/plugin.toml", "name = \"demo\"\n");
+    write_file(&ws, "packages/demo/plugin.toml", "name = \"demo\"\n");
     write_file(
         &ws,
         "imp/tests/settings_schema_parity_test.rs",
@@ -1180,7 +1180,7 @@ fn doctor_spec_protected_root_parity_guard_rejects_unflagged_touchpoints() {
     );
     write_file(
         &ws,
-        "plugins/store/Cargo.toml",
+        "packages/store/Cargo.toml",
         "[package]\nname = \"impromptu_store\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
          [features]\ndefault = [\"net\"]\nnet = [\"http\"]\nhttp = [\"dep:reqwest\"]\n\n\
          [lints]\nworkspace = true\n\n\
@@ -1205,7 +1205,7 @@ fn doctor_spec_protected_root_parity_guard_rejects_unflagged_touchpoints() {
         let ctx = format!("strict={strict}");
         assert_finding_line(
             &findings,
-            "plugins/demo/plugin.toml:",
+            "packages/demo/plugin.toml:",
             "ALL_18_BUILTIN_PLUGIN_DIRS",
             &ctx,
         );
@@ -1217,25 +1217,25 @@ fn doctor_spec_protected_root_parity_guard_rejects_unflagged_touchpoints() {
         );
         assert_finding_line(
             &findings,
-            "plugins/store/Cargo.toml:",
+            "packages/store/Cargo.toml:",
             "`reqwest` (via `dependencies.reqwest`)",
             &ctx,
         );
         assert_finding_line(
             &findings,
-            "plugins/store/Cargo.toml:",
+            "packages/store/Cargo.toml:",
             "`axum` (via `dependencies.axum`)",
             &ctx,
         );
         assert_finding_line(
             &findings,
-            "plugins/store/Cargo.toml:",
+            "packages/store/Cargo.toml:",
             "`rustls` (via `target.cfg(unix).dependencies.tls_alias`)",
             &ctx,
         );
         assert_finding_line(
             &findings,
-            "plugins/store/Cargo.toml:",
+            "packages/store/Cargo.toml:",
             "`tokio-postgres` (via `dependencies.pg_direct`)",
             &ctx,
         );
@@ -1251,7 +1251,7 @@ fn doctor_spec_protected_root_parity_guard_rejects_unflagged_touchpoints() {
     // Malformed non-string `package` field fails closed without TypeError under STRICT_ARCH=0.
     write_file(
         &ws,
-        "plugins/store/Cargo.toml",
+        "packages/store/Cargo.toml",
         "[package]\nname = \"impromptu_store\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
          [features]\ndefault = []\n\n[lints]\nworkspace = true\n\n\
          [dependencies]\nserde = { workspace = true }\n\
@@ -1262,7 +1262,7 @@ fn doctor_spec_protected_root_parity_guard_rejects_unflagged_touchpoints() {
     let findings = category_findings(&out, "spec-protected-root-parity");
     assert_finding_line(
         &findings,
-        "plugins/store/Cargo.toml:",
+        "packages/store/Cargo.toml:",
         "`dependencies.bad_pkg.package` must be a string",
         "bad-package-type",
     );
@@ -1282,11 +1282,11 @@ fn doctor_spec_contract_parity_guard_rejects_drift_and_self_retires() {
         &["extbad", "extident", "extok", "exttoml", "flywheel", "turn"],
     );
 
-    // Live-source anchors (omit plugins/store/src/backend.rs to stay decoupled
+    // Live-source anchors (omit packages/store/src/backend.rs to stay decoupled
     // from store-backend matrix checks).
     write_file(
         &ws,
-        "plugins/turn/src/plugin/runtime/tool_proxy.rs",
+        "packages/turn/src/plugin/runtime/tool_proxy.rs",
         "pub fn dec(v: &V) { let _ = \"context/compact\"; let _ = v.get(\"patch\"); }\n",
     );
     write_file(
@@ -1296,58 +1296,58 @@ fn doctor_spec_contract_parity_guard_rejects_drift_and_self_retires() {
     );
     write_file(
         &ws,
-        "plugins/store/src/rpc_server/auth.rs",
+        "packages/store/src/rpc_server/auth.rs",
         "pub fn ops_claim_reserved_store() -> bool { false }\n",
     );
 
     // Clean external-only plugin with cross-file HostContext capture.
     write_file(
         &ws,
-        "plugins/extok/plugin.toml",
+        "packages/extok/plugin.toml",
         "name = \"extok\"\ndistribution = \"external-only\"\n",
     );
     write_file(
         &ws,
-        "plugins/extok/src/lib.rs",
+        "packages/extok/src/lib.rs",
         "pub fn on_hello(h: &Hello) -> bool { h.host.is_subagent || h.host.spawn_depth > 0 }\n\
          pub fn spec() { let _ = MethodSpec::rpc::<CompactParams, CompactResult>(METHOD_CONTEXT_COMPACT); }\n\
          #[cfg(test)]\nmod tests { fn t() { let _ = Caller::new(\"store\"); } }\n",
     );
     write_file(
         &ws,
-        "plugins/extok/src/policy.rs",
+        "packages/extok/src/policy.rs",
         "pub fn inproc(t: &M) -> bool { t.contains_key(\"spawn_id\") }\n",
     );
     write_file(
         &ws,
-        "plugins/extok/tests/extok_test.rs",
+        "packages/extok/tests/extok_test.rs",
         "#[test]\nfn extok_smoke_ok() { let _ = Caller::new(\"store\"); }\n",
     );
     // External-only plugin reading spawn_id as caller identity (not a subagent guard).
     write_file(
         &ws,
-        "plugins/extident/plugin.toml",
+        "packages/extident/plugin.toml",
         "name = \"extident\"\ndistribution = \"external-only\"\n",
     );
     write_file(
         &ws,
-        "plugins/extident/src/lib.rs",
+        "packages/extident/src/lib.rs",
         "pub fn caller_id(t: &M) -> Option<&str> { t.get(\"spawn_id\").and_then(Value::as_str) }\n",
     );
     write_file(
         &ws,
-        "plugins/extbad/plugin.toml",
+        "packages/extbad/plugin.toml",
         "name = \"extbad\"\ndistribution = \"external-only\"\n",
     );
     write_file(
         &ws,
-        "plugins/exttoml/plugin.toml",
+        "packages/exttoml/plugin.toml",
         "name = \"exttoml\"\ndistribution = \"external-only\"\n",
     );
     // Single pre-existing legacy Caller::new(STORE_PRINCIPAL) in flywheel/src/lib.rs.
     write_file(
         &ws,
-        "plugins/flywheel/src/lib.rs",
+        "packages/flywheel/src/lib.rs",
         "pub fn legacy() { let _ = Caller::new(STORE_PRINCIPAL); }\n",
     );
     write_specs_index(&ws, &[]);
@@ -1358,7 +1358,7 @@ fn doctor_spec_contract_parity_guard_rejects_drift_and_self_retires() {
     // Seed negative Rust and malformed-TOML violations.
     write_file(
         &ws,
-        "plugins/extbad/src/lib.rs",
+        "packages/extbad/src/lib.rs",
         "pub fn g1(t: &M) -> bool { t.contains_key(\"spawn_id\") }\n\
          pub fn g2(t: &M) -> bool { t.get(\"spawn_id\").is_some() }\n\
          pub fn spec() { let _ = MethodSpec::rpc::<CompactParams, StatePatch>(METHOD_CONTEXT_COMPACT); }\n\
@@ -1372,7 +1372,7 @@ fn doctor_spec_contract_parity_guard_rejects_drift_and_self_retires() {
     );
     write_file(
         &ws,
-        "plugins/flywheel/src/lib.rs",
+        "packages/flywheel/src/lib.rs",
         "pub fn legacy() {\n\
            let _ = Caller::new(STORE_PRINCIPAL);\n\
            let _ = Caller::new(STORE_PRINCIPAL);\n\
@@ -1385,12 +1385,12 @@ fn doctor_spec_contract_parity_guard_rejects_drift_and_self_retires() {
     );
     write_file(
         &ws,
-        "plugins/exttoml/plugin.toml",
+        "packages/exttoml/plugin.toml",
         "name = \"exttoml\"\ndistribution = \"external-only\"\n[broken\n",
     );
     write_file(
         &ws,
-        "plugins/exttoml/src/lib.rs",
+        "packages/exttoml/src/lib.rs",
         "pub fn g(t: &M) -> bool { t.contains_key(\"spawn_id\") }\n",
     );
 
@@ -1405,35 +1405,35 @@ fn doctor_spec_contract_parity_guard_rejects_drift_and_self_retires() {
         assert!(!ok, "#16b must fail (strict={strict}):\n{out}");
         let findings = category_findings(&out, "spec-contract-parity");
         let ctx = format!("strict={strict}");
-        assert_finding_line(&findings, "plugins/extbad/src/lib.rs:1:", "spawn_id", &ctx);
-        assert_finding_line(&findings, "plugins/extbad/src/lib.rs:2:", "spawn_id", &ctx);
+        assert_finding_line(&findings, "packages/extbad/src/lib.rs:1:", "spawn_id", &ctx);
+        assert_finding_line(&findings, "packages/extbad/src/lib.rs:2:", "spawn_id", &ctx);
         assert_finding_line(
             &findings,
-            "plugins/extbad/src/lib.rs:3:",
+            "packages/extbad/src/lib.rs:3:",
             "MethodSpec::rpc",
             &ctx,
         );
         assert_finding_line(
             &findings,
-            "plugins/extbad/src/lib.rs:5:",
+            "packages/extbad/src/lib.rs:5:",
             "Caller::new",
             &ctx,
         );
         assert_finding_line(
             &findings,
-            "plugins/extbad/src/lib.rs:8:",
+            "packages/extbad/src/lib.rs:8:",
             "requested_by: String::from(\"store\")",
             &ctx,
         );
         assert_finding_line(
             &findings,
-            "plugins/extbad/src/lib.rs:9:",
+            "packages/extbad/src/lib.rs:9:",
             "\"requested_by\": \"store\"",
             &ctx,
         );
         assert_finding_line(
             &findings,
-            "plugins/flywheel/src/lib.rs:3:",
+            "packages/flywheel/src/lib.rs:3:",
             "exceeds legacy cap 1",
             &ctx,
         );
@@ -1445,7 +1445,7 @@ fn doctor_spec_contract_parity_guard_rejects_drift_and_self_retires() {
         );
         assert_finding_line(
             &findings,
-            "plugins/exttoml/plugin.toml:",
+            "packages/exttoml/plugin.toml:",
             "invalid TOML:",
             &ctx,
         );
@@ -1462,7 +1462,7 @@ fn doctor_spec_contract_parity_guard_rejects_drift_and_self_retires() {
     // the `MethodSpec::rpc` compact-envelope check stops firing automatically.
     write_file(
         &ws,
-        "plugins/turn/src/plugin/runtime/tool_proxy.rs",
+        "packages/turn/src/plugin/runtime/tool_proxy.rs",
         "pub fn dec() {}\n",
     );
     let (ok, out) = run_doctor(&staged, &ws, &py_bin, &path_env, false, false);
@@ -1475,7 +1475,7 @@ fn doctor_spec_contract_parity_guard_rejects_drift_and_self_retires() {
     );
     assert_finding_line(
         &findings,
-        "plugins/extbad/src/lib.rs:1:",
+        "packages/extbad/src/lib.rs:1:",
         "spawn_id",
         "post-retire",
     );

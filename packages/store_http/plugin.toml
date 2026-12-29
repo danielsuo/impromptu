@@ -1,0 +1,129 @@
+name = "store_http"
+version = "0.1.0"
+rpc_version = 1
+default_enabled = false
+description = "Domain-free versioned HTTP/SSE Store server with pluggable AuthBackend, DeviceAuthStore, and ACL-filtered SSE event ring."
+
+[capabilities]
+allow = []
+allow_in_subagent = false
+
+[config_schema]
+type = "object"
+additionalProperties = false
+"x-section" = "store.http"
+"x-category" = "general"
+"x-title" = "Store HTTP/SSE Server"
+"x-description" = "Domain-free HTTP/SSE Store transport listener, CORS/proxy allowlists, payload bounds, opt-in Tailscale probe, and SSE fanout ring settings."
+"x-order" = 22
+
+[config_schema.properties]
+bind = { type = "string", minLength = 1, default = "127.0.0.1:7710", title = "Bind address", description = "Socket address (host:port) for the HTTP/SSE Store server (loopback by default).", "x-reload" = "restart" }
+base_path = { type = "string", maxLength = 128, default = "", title = "Base path prefix", description = "Optional URL path prefix (for example '/sub') under which all HTTP/SSE routes are mounted.", "x-reload" = "restart" }
+cors_origins = { type = "array", items = { type = "string", minLength = 1, maxLength = 256 }, default = [], title = "Allowed CORS origins", description = "Explicit Bearer-only cross-origin allowlist (scheme://host[:port]; wildcards and 'null' are rejected).", "x-reload" = "restart" }
+trusted_proxies = { type = "array", items = { type = "string", minLength = 1, maxLength = 64 }, default = [], title = "Trusted proxy CIDRs", description = "Immediate peer IPv4/IPv6 CIDR blocks trusted to supply X-Forwarded-* and advisory Tailscale identity headers.", "x-reload" = "restart" }
+allow_remote = { type = "boolean", default = false, title = "Allow remote origins", description = "Permit same-origin cookie requests when the effective request Host is a non-loopback address.", "x-reload" = "restart" }
+public_url = { type = "string", maxLength = 512, default = "", title = "Public URL", description = "Optional canonical public http(s):// base URL used for pairing links and Tailscale status reporting.", "x-reload" = "restart" }
+enable_tailscale_probe = { type = "boolean", default = false, title = "Enable Tailscale probe", description = "Opt-in flag enabling the read-only GET /api/auth/remote-access Tailscale CLI probe (disabled by default).", "x-reload" = "restart" }
+allow_funnel = { type = "boolean", default = false, title = "Allow Tailscale Funnel", description = "Permit Tailscale Funnel requests strictly for paths matching funnel_allow_paths (disabled by default; /api/auth/* is always rejected).", "x-reload" = "restart" }
+funnel_allow_paths = { type = "array", items = { type = "string", minLength = 2, maxLength = 256 }, default = [], title = "Tailscale Funnel allowlist paths", description = "Normalized '/' path prefixes permitted when allow_funnel is true (rejects /, dot segments, and /api/auth/*).", "x-reload" = "restart" }
+max_blob_bytes = { type = "integer", minimum = 1, maximum = 16777216, default = 2097152, title = "Max inline blob bytes", description = "Maximum content-addressed blob upload size in bytes (default 2 MiB, hard ceiling 16 MiB).", "x-reload" = "restart" }
+max_request_body_bytes = { type = "integer", minimum = 1024, maximum = 16777216, default = 4194304, title = "Max JSON body bytes", description = "Maximum JSON request body size in bytes for non-blob endpoints (default 4 MiB).", "x-reload" = "restart" }
+sse_ring_capacity = { type = "integer", minimum = 1, maximum = 100000, default = 2000, title = "SSE ring capacity", description = "Maximum number of recent StoreEvents retained in the shared in-memory SSE fanout ring.", "x-reload" = "restart" }
+sse_max_gap = { type = "integer", minimum = 1, maximum = 100000, default = 2000, title = "SSE max replay gap", description = "Maximum event-sequence lag replayed on SSE reconnect before emitting a resync frame.", "x-reload" = "restart" }
+sse_heartbeat_ms = { type = "integer", minimum = 100, maximum = 300000, default = 15000, title = "SSE heartbeat interval (ms)", description = "Fixed interval in milliseconds between SSE heartbeat frames carrying the current head_seq cursor.", "x-reload" = "restart" }
+sse_revocation_poll_ms = { type = "integer", minimum = 50, maximum = 60000, default = 2000, title = "SSE revocation poll (ms)", description = "Interval in milliseconds between AuthBackend liveness checks on open SSE streams.", "x-reload" = "restart" }
+sse_catchup_poll_ms = { type = "integer", minimum = 50, maximum = 300000, default = 5000, title = "SSE catch-up poll (ms)", description = "Safety-net interval in milliseconds for polling the Store backend alongside push subscriptions.", "x-reload" = "restart" }
+read_only = { type = "boolean", default = false, title = "Read-only mode", description = "Reject all mutating commits, ops, leases, DDL, blob writes, and event pruning with 403 Forbidden.", "x-reload" = "restart" }
+
+[config_schema.properties.auth]
+type = "object"
+additionalProperties = false
+default = { oidc = { enabled = false, issuer_url = "", authorization_endpoint = "", client_id = "", client_secret = "", scopes = ["openid", "profile", "email"], allowed_domains = [], allowed_groups = [], claim_handle = "preferred_username", allowed_redirect_uris = [], allow_mobile_redirect = true, allow_insecure_http = false }, proxy = { enabled = false, header = "x-auth-request-email", allowed_domains = [], default_scope = "full" }, tailscale = { identity_auth = false, serve_socket = "", tailscaled_socket = "/var/run/tailscale/tailscaled.sock", owner_login = "", auto_claim_owner = false, allow_users = [], read_only_users = [] } }
+title = "Multi-User Authentication Providers"
+description = "OIDC PKCE, opt-in trusted reverse-proxy header auth, and Unix-socket Tailscale whois identity mapping."
+"x-reload" = "restart"
+
+[config_schema.properties.auth.properties.oidc]
+type = "object"
+additionalProperties = false
+default = { enabled = false, issuer_url = "", authorization_endpoint = "", client_id = "", client_secret = "", scopes = ["openid", "profile", "email"], allowed_domains = [], allowed_groups = [], claim_handle = "preferred_username", allowed_redirect_uris = [], allow_mobile_redirect = true, allow_insecure_http = false }
+title = "OIDC Authentication"
+description = "OIDC Authorization Code + PKCE (S256) configuration."
+
+[config_schema.properties.auth.properties.oidc.properties]
+enabled = { type = "boolean", default = false, title = "Enable OIDC", description = "Enable OIDC Authorization Code + PKCE authentication endpoints." }
+issuer_url = { type = "string", maxLength = 512, default = "", title = "Issuer URL", description = "Base URL of the OIDC issuer serving /.well-known/openid-configuration." }
+authorization_endpoint = { type = "string", maxLength = 512, default = "", title = "Authorization endpoint override", description = "Optional explicit authorization endpoint URL." }
+client_id = { type = "string", maxLength = 256, default = "", title = "Client ID", description = "OIDC client_id registered with the provider." }
+client_secret = { type = "string", maxLength = 512, default = "", title = "Client secret", description = "Optional confidential OIDC client_secret.", "x-secret" = true }
+scopes = { type = "array", items = { type = "string", minLength = 1, maxLength = 128 }, default = ["openid", "profile", "email"], title = "OIDC scopes", description = "OAuth2/OIDC scopes requested during authorization." }
+allowed_domains = { type = "array", items = { type = "string", minLength = 1, maxLength = 256 }, default = [], title = "Allowed email domains", description = "Optional email domain allowlist enforced on verified OIDC id_tokens." }
+allowed_groups = { type = "array", items = { type = "string", minLength = 1, maxLength = 256 }, default = [], title = "Allowed groups", description = "Optional group membership allowlist enforced on OIDC groups claim." }
+claim_handle = { type = "string", minLength = 1, maxLength = 128, default = "preferred_username", title = "Identity claim", description = "OIDC id_token claim mapped to human:<id>." }
+allowed_redirect_uris = { type = "array", items = { type = "string", minLength = 1, maxLength = 512 }, default = [], title = "Allowed redirect URIs", description = "Explicit allowlist of post-login redirect URIs." }
+allow_mobile_redirect = { type = "boolean", default = true, title = "Allow mobile deep-link redirect", description = "Permit impromptu://auth/callback redirect URI for mobile SSO." }
+allow_insecure_http = { type = "boolean", default = false, title = "Allow insecure HTTP", description = "Permit non-loopback http:// OIDC URLs (for testing only)." }
+
+[config_schema.properties.auth.properties.proxy]
+type = "object"
+additionalProperties = false
+default = { enabled = false, header = "x-auth-request-email", allowed_domains = [], default_scope = "full" }
+title = "Trusted Reverse Proxy Auth"
+description = "Opt-in identity header authentication strictly from store.http.trusted_proxies."
+
+[config_schema.properties.auth.properties.proxy.properties]
+enabled = { type = "boolean", default = false, title = "Enable proxy auth", description = "Trust configured identity header strictly from store.http.trusted_proxies peers." }
+header = { type = "string", minLength = 1, maxLength = 128, default = "x-auth-request-email", title = "Identity header", description = "HTTP header name carrying the authenticated user handle/email." }
+allowed_domains = { type = "array", items = { type = "string", minLength = 1, maxLength = 256 }, default = [], title = "Allowed email domains", description = "Optional email domain allowlist enforced on proxy identity headers." }
+default_scope = { type = "string", enum = ["full", "read_only"], default = "full", title = "Default device scope", description = "Ceiling scope granted before store_members role clamping." }
+
+[config_schema.properties.auth.properties.tailscale]
+type = "object"
+additionalProperties = false
+default = { identity_auth = false, serve_socket = "", tailscaled_socket = "/var/run/tailscale/tailscaled.sock", owner_login = "", auto_claim_owner = false, allow_users = [], read_only_users = [] }
+title = "Tailscale Unix-Socket Identity Auth"
+description = "Opt-in SO_PEERCRED + tailscaled whois identity authentication over Unix domain socket."
+
+[config_schema.properties.auth.properties.tailscale.properties]
+identity_auth = { type = "boolean", default = false, title = "Enable Tailscale identity auth", description = "Verify peer UID and tailscaled LocalAPI whois over Unix domain socket." }
+serve_socket = { type = "string", maxLength = 512, default = "", title = "Serve Unix socket path", description = "Filesystem path for the Tailscale Serve Unix domain listener." }
+tailscaled_socket = { type = "string", minLength = 1, maxLength = 512, default = "/var/run/tailscale/tailscaled.sock", title = "tailscaled LocalAPI socket", description = "Path to tailscaled LocalAPI Unix socket for whois verification." }
+expected_daemon_uid = { type = "integer", minimum = 0, title = "Expected daemon UID", description = "Expected Unix UID of the tailscale serve proxy (defaults to 0)." }
+owner_login = { type = "string", maxLength = 254, default = "", title = "Pinned Tailscale owner login", description = "Optional exact Tailscale LoginName (case-insensitive) permitted to claim initial Owner access in cloud Mode A." }
+auto_claim_owner = { type = "boolean", default = false, title = "Auto-claim first Tailscale owner", description = "Enable single-winner atomic CAS first-owner claim on an unowned Store when owner_login is empty (personal tailnet cloud Mode A)." }
+allow_users = { type = "array", items = { type = "string", minLength = 1, maxLength = 254 }, default = [], title = "Allowed Tailscale users", description = "Tailscale LoginName allowlist granted Full scope before store_members clamping." }
+read_only_users = { type = "array", items = { type = "string", minLength = 1, maxLength = 254 }, default = [], title = "Read-only Tailscale users", description = "Tailscale LoginName allowlist clamped to ReadOnly scope." }
+
+[config_schema.properties.traces]
+type = "object"
+additionalProperties = false
+default = { max_entries = 2000, max_bytes = 16777216, ttl_ms = 86400000 }
+title = "Runtime Trace Buffer"
+description = "In-memory ACL-filtered ring buffer settings for POST/GET /api/v1/traces and SSE /api/v1/traces/stream."
+"x-reload" = "restart"
+
+[config_schema.properties.traces.properties]
+max_entries = { type = "integer", minimum = 1, maximum = 50000, default = 2000, title = "Trace ring capacity", description = "Maximum number of buffered runtime trace entries retained in memory." }
+max_bytes = { type = "integer", minimum = 1024, maximum = 67108864, default = 16777216, title = "Trace ring max bytes", description = "Maximum total bytes retained across buffered trace entries." }
+ttl_ms = { type = "integer", minimum = 1000, maximum = 259200000, default = 86400000, title = "Trace TTL (ms)", description = "Retention lifetime in milliseconds before trace entries expire." }
+
+[config_schema.properties.push]
+type = "object"
+additionalProperties = false
+default = { enabled = false, allowed_relays = [] }
+title = "Push & VAPID Settings"
+description = "Web Push VAPID keypair, relay allowlist, subscription registry, and bounded /api/push/delta settings."
+"x-reload" = "restart"
+
+[config_schema.properties.push.properties]
+enabled = { type = "boolean", default = false, title = "Enable push subscriptions", description = "Enable /api/push/subscriptions*, /api/push/delta, and push discovery metadata in /api/hello." }
+allowed_relays = { type = "array", items = { type = "string", minLength = 1, maxLength = 1024 }, default = [], title = "Allowed push relay URLs", description = "Explicit HTTPS push relay base URLs permitted for relay-transport push subscriptions." }
+vapid_subject = { type = "string", maxLength = 256, title = "VAPID subject", description = "RFC 8292 VAPID contact URI (mailto: or public https:// URL) enabling Web Push VAPID discovery." }
+
+[[groups]]
+name = "store_http"
+scope = "store"
+kind = "capability"
+default_enabled = false
+description = "Domain-free in-process HTTP/SSE Store server library with fail-closed auth, device pairing, weak ETags, and filtered SSE fanout."

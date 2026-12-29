@@ -115,6 +115,7 @@ public enum CredentialStoreError: Error, Equatable, Sendable, CustomStringConver
     case invalidPairingId(String)
     case encodingFailed
     case decodingFailed
+    case lockedBeforeFirstUnlock
     case keychainStatus(Int32)
 
     public var description: String {
@@ -122,6 +123,7 @@ public enum CredentialStoreError: Error, Equatable, Sendable, CustomStringConver
         case let .invalidPairingId(id): return "Invalid pairing_id '\(id)' (expected UUIDv4)."
         case .encodingFailed: return "Failed to encode Tier 1 credentials."
         case .decodingFailed: return "Failed to decode Tier 1 credentials."
+        case .lockedBeforeFirstUnlock: return "Keychain is unavailable before first unlock."
         case let .keychainStatus(status): return "Keychain operation failed (OSStatus \(status))."
         }
     }
@@ -199,34 +201,221 @@ public final class InMemoryCredentialStore: CredentialStore, @unchecked Sendable
 }
 
 #if canImport(Security)
-/// iOS/macOS `SecItem` Keychain adapter storing one atomic JSON record per `pairing_id`
-/// in the app's default Keychain access group with
-/// `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` and `kSecAttrSynchronizable = false`
-/// (excluded from iCloud Keychain & backups).
-public final class KeychainCredentialStore: CredentialStore, @unchecked Sendable {
+/// Shared `SecItem` generic-password store enforcing
+/// `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, `kSecAttrSynchronizable = false`,
+/// optional App Group `kSecAttrAccessGroup`, and before-first-unlock status mapping.
+final class KeychainBlobStore: @unchecked Sendable {
     private let lock = NSLock()
     private let service: String
+    private let accessGroup: String?
+    private let migrateLegacyDefaultGroup: Bool
 
-    public init(service: String = ImpromptuConstants.keychainService) {
+    init(service: String, accessGroup: String?, migrateLegacyDefaultGroup: Bool) {
         self.service = service
+        let trimmed = accessGroup?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.accessGroup = (trimmed?.isEmpty == false) ? trimmed : nil
+        self.migrateLegacyDefaultGroup = migrateLegacyDefaultGroup
+    }
+
+    func load(account: String) throws -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let (status, result) = copyMatching(account: account, group: accessGroup)
+        if status == errSecSuccess {
+            guard let data = result as? Data else { throw CredentialStoreError.decodingFailed }
+            return data
+        }
+        if status == errSecItemNotFound {
+            if accessGroup != nil && migrateLegacyDefaultGroup {
+                let (legacyStatus, legacyResult) = copyMatching(account: account, group: nil)
+                if legacyStatus == errSecSuccess {
+                    guard let data = legacyResult as? Data else { throw CredentialStoreError.decodingFailed }
+                    // Best-effort copy into the shared App Group so the NSE can read existing pairings.
+                    _ = upsert(account: account, data: data, group: accessGroup)
+                    return data
+                }
+                if legacyStatus != errSecItemNotFound {
+                    throw Self.mapStatus(legacyStatus)
+                }
+            }
+            return nil
+        }
+        #if targetEnvironment(simulator)
+        if status == errSecMissingEntitlement && accessGroup != nil {
+            let (simStatus, simResult) = copyMatching(account: account, group: nil)
+            if simStatus == errSecItemNotFound { return nil }
+            guard simStatus == errSecSuccess else { throw Self.mapStatus(simStatus) }
+            guard let data = simResult as? Data else { throw CredentialStoreError.decodingFailed }
+            return data
+        }
+        #endif
+        throw Self.mapStatus(status)
+    }
+
+    func save(account: String, data: Data) throws {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let status = upsert(account: account, data: data, group: accessGroup)
+        if status == errSecSuccess {
+            return
+        }
+        #if targetEnvironment(simulator)
+        if status == errSecMissingEntitlement && accessGroup != nil {
+            let simStatus = upsert(account: account, data: data, group: nil)
+            guard simStatus == errSecSuccess else { throw Self.mapStatus(simStatus) }
+            return
+        }
+        #endif
+        throw Self.mapStatus(status)
+    }
+
+    func delete(account: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let status = SecItemDelete(baseQuery(account: account, group: accessGroup) as CFDictionary)
+        var allowed = status == errSecSuccess || status == errSecItemNotFound
+        #if targetEnvironment(simulator)
+        if status == errSecMissingEntitlement && accessGroup != nil {
+            let simStatus = SecItemDelete(baseQuery(account: account, group: nil) as CFDictionary)
+            allowed = simStatus == errSecSuccess || simStatus == errSecItemNotFound
+            if !allowed { throw Self.mapStatus(simStatus) }
+            return
+        }
+        #endif
+        guard allowed else { throw Self.mapStatus(status) }
+        if accessGroup != nil && migrateLegacyDefaultGroup {
+            let legacyStatus = SecItemDelete(baseQuery(account: account, group: nil) as CFDictionary)
+            guard legacyStatus == errSecSuccess || legacyStatus == errSecItemNotFound else {
+                throw Self.mapStatus(legacyStatus)
+            }
+        }
+    }
+
+    func listPairingIds() throws -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+
+        var ids = Set<String>()
+        let (status, result) = copyAllAccounts(group: accessGroup)
+        if status == errSecSuccess {
+            Self.collectPairingIds(from: result, into: &ids)
+        } else if status != errSecItemNotFound {
+            #if targetEnvironment(simulator)
+            if status == errSecMissingEntitlement && accessGroup != nil {
+                let (simStatus, simResult) = copyAllAccounts(group: nil)
+                if simStatus == errSecItemNotFound { return [] }
+                guard simStatus == errSecSuccess else { throw Self.mapStatus(simStatus) }
+                Self.collectPairingIds(from: simResult, into: &ids)
+                return ids.sorted()
+            }
+            #endif
+            throw Self.mapStatus(status)
+        }
+        if accessGroup != nil && migrateLegacyDefaultGroup {
+            let (legacyStatus, legacyResult) = copyAllAccounts(group: nil)
+            if legacyStatus == errSecSuccess {
+                Self.collectPairingIds(from: legacyResult, into: &ids)
+            } else if legacyStatus != errSecItemNotFound {
+                throw Self.mapStatus(legacyStatus)
+            }
+        }
+        return ids.sorted()
+    }
+
+    private static func mapStatus(_ status: OSStatus) -> CredentialStoreError {
+        if status == errSecInteractionNotAllowed {
+            return .lockedBeforeFirstUnlock
+        }
+        return .keychainStatus(status)
+    }
+
+    private static func collectPairingIds(from result: AnyObject?, into ids: inout Set<String>) {
+        guard let rows = result as? [[String: Any]] else { return }
+        for row in rows {
+            if let account = row[kSecAttrAccount as String] as? String,
+               let parsed = Identifiers.parsePairingId(account) {
+                ids.insert(parsed.canonical)
+            }
+        }
+    }
+
+    private func baseQuery(account: String?, group: String?) -> [String: Any] {
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
+        ]
+        if let account {
+            query[kSecAttrAccount as String] = account
+        }
+        if let group {
+            query[kSecAttrAccessGroup as String] = group
+        }
+        return query
+    }
+
+    private func copyMatching(account: String, group: String?) -> (OSStatus, AnyObject?) {
+        var query = baseQuery(account: account, group: group)
+        query[kSecReturnData as String] = kCFBooleanTrue
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        return (status, result)
+    }
+
+    private func copyAllAccounts(group: String?) -> (OSStatus, AnyObject?) {
+        var query = baseQuery(account: nil, group: group)
+        query[kSecReturnAttributes as String] = kCFBooleanTrue
+        query[kSecMatchLimit as String] = kSecMatchLimitAll
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        return (status, result)
+    }
+
+    private func upsert(account: String, data: Data, group: String?) -> OSStatus {
+        let query = baseQuery(account: account, group: group)
+        let attributes: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let updateStatus = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        if updateStatus == errSecItemNotFound {
+            var addQuery = query
+            addQuery[kSecValueData as String] = data
+            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            return SecItemAdd(addQuery as CFDictionary, nil)
+        }
+        return updateStatus
+    }
+}
+
+/// iOS/macOS `SecItem` Keychain adapter storing one atomic JSON record per `pairing_id`
+/// with `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` and `kSecAttrSynchronizable = false`
+/// (excluded from iCloud Keychain & backups), optionally scoped to the shared App Group.
+public final class KeychainCredentialStore: CredentialStore, @unchecked Sendable {
+    private let blobs: KeychainBlobStore
+
+    public init(
+        service: String = ImpromptuConstants.keychainService,
+        accessGroup: String? = nil,
+        migrateLegacyDefaultGroup: Bool = false
+    ) {
+        self.blobs = KeychainBlobStore(
+            service: service,
+            accessGroup: accessGroup,
+            migrateLegacyDefaultGroup: migrateLegacyDefaultGroup
+        )
     }
 
     public func load(pairingId: String) throws -> PairingCredentials? {
         guard let parsed = Identifiers.parsePairingId(pairingId) else {
             throw CredentialStoreError.invalidPairingId(pairingId)
         }
-        lock.lock()
-        defer { lock.unlock() }
-
-        let (status, result) = copyMatching(account: parsed.canonical)
-        if status == errSecItemNotFound {
+        guard let data = try blobs.load(account: parsed.canonical) else {
             return nil
-        }
-        guard status == errSecSuccess else {
-            throw CredentialStoreError.keychainStatus(status)
-        }
-        guard let data = result as? Data else {
-            throw CredentialStoreError.decodingFailed
         }
         do {
             return try JSONDecoder().decode(PairingCredentials.self, from: data)
@@ -246,96 +435,18 @@ public final class KeychainCredentialStore: CredentialStore, @unchecked Sendable
         } catch {
             throw CredentialStoreError.encodingFailed
         }
-        lock.lock()
-        defer { lock.unlock() }
-
-        let status = upsert(account: parsed.canonical, data: data)
-        guard status == errSecSuccess else {
-            throw CredentialStoreError.keychainStatus(status)
-        }
+        try blobs.save(account: parsed.canonical, data: data)
     }
 
     public func delete(pairingId: String) throws {
         guard let parsed = Identifiers.parsePairingId(pairingId) else {
             throw CredentialStoreError.invalidPairingId(pairingId)
         }
-        lock.lock()
-        defer { lock.unlock() }
-
-        let status = SecItemDelete(baseQuery(account: parsed.canonical) as CFDictionary)
-        guard status == errSecSuccess || status == errSecItemNotFound else {
-            throw CredentialStoreError.keychainStatus(status)
-        }
+        try blobs.delete(account: parsed.canonical)
     }
 
     public func listPairingIds() throws -> [String] {
-        lock.lock()
-        defer { lock.unlock() }
-
-        let (status, result) = copyAllAccounts()
-        if status == errSecItemNotFound {
-            return []
-        }
-        guard status == errSecSuccess else {
-            throw CredentialStoreError.keychainStatus(status)
-        }
-        guard let rows = result as? [[String: Any]] else {
-            return []
-        }
-        var ids = Set<String>()
-        for row in rows {
-            if let account = row[kSecAttrAccount as String] as? String,
-               let parsed = Identifiers.parsePairingId(account) {
-                ids.insert(parsed.canonical)
-            }
-        }
-        return ids.sorted()
-    }
-
-    private func baseQuery(account: String?) -> [String: Any] {
-        var query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
-        ]
-        if let account {
-            query[kSecAttrAccount as String] = account
-        }
-        return query
-    }
-
-    private func copyMatching(account: String) -> (OSStatus, AnyObject?) {
-        var query = baseQuery(account: account)
-        query[kSecReturnData as String] = kCFBooleanTrue
-        query[kSecMatchLimit as String] = kSecMatchLimitOne
-        var result: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        return (status, result)
-    }
-
-    private func copyAllAccounts() -> (OSStatus, AnyObject?) {
-        var query = baseQuery(account: nil)
-        query[kSecReturnAttributes as String] = kCFBooleanTrue
-        query[kSecMatchLimit as String] = kSecMatchLimitAll
-        var result: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        return (status, result)
-    }
-
-    private func upsert(account: String, data: Data) -> OSStatus {
-        let query = baseQuery(account: account)
-        let attributes: [String: Any] = [
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-        ]
-        let updateStatus = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
-        if updateStatus == errSecItemNotFound {
-            var addQuery = query
-            addQuery[kSecValueData as String] = data
-            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            return SecItemAdd(addQuery as CFDictionary, nil)
-        }
-        return updateStatus
+        try blobs.listPairingIds()
     }
 }
 #endif

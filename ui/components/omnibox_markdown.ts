@@ -932,16 +932,19 @@ export function attachOmniboxMarkdownEditor(
 
   const currentMd = (): string => serializeOmniboxDom(inp);
 
-  const readSel = (): { start: number; end: number } => {
-    const sel = doc.defaultView?.getSelection();
-    if (sel && sel.rangeCount > 0 && inp.contains(sel.anchorNode) && inp.contains(sel.focusNode)) {
-      const r = sel.getRangeAt(0);
-      const s = domPointToMdOffset(inp, r.startContainer, r.startOffset);
-      const e = domPointToMdOffset(inp, r.endContainer, r.endOffset);
-      lastSel = { start: Math.min(s, e), end: Math.max(s, e) };
-      return lastSel;
-    }
+  const readSel = (forceDom = false): { start: number; end: number } => {
     const len = currentMd().length;
+    if (len === 0) { lastSel = { start: 0, end: 0 }; return lastSel; }
+    if (forceDom || doc.activeElement === inp) {
+      const sel = doc.defaultView?.getSelection();
+      if (sel && sel.rangeCount > 0 && inp.contains(sel.anchorNode) && inp.contains(sel.focusNode)) {
+        const r = sel.getRangeAt(0);
+        const s = domPointToMdOffset(inp, r.startContainer, r.startOffset);
+        const e = domPointToMdOffset(inp, r.endContainer, r.endOffset);
+        lastSel = { start: Math.min(s, e), end: Math.max(s, e) };
+        return lastSel;
+      }
+    }
     return { start: Math.min(lastSel.start, len), end: Math.min(lastSel.end, len) };
   };
 
@@ -950,8 +953,9 @@ export function attachOmniboxMarkdownEditor(
     const s = Math.max(0, Math.min(len, start));
     const e = Math.max(s, Math.min(len, end));
     lastSel = { start: s, end: e };
+    if (doc.activeElement !== inp) return;
     const sel = doc.defaultView?.getSelection();
-    if (!sel || doc.activeElement !== inp) return;
+    if (!sel) return;
     const p1 = mdOffsetToDomPoint(inp, s);
     const p2 = s === e ? p1 : mdOffsetToDomPoint(inp, e);
     const r = doc.createRange();
@@ -1065,6 +1069,7 @@ export function attachOmniboxMarkdownEditor(
       applySel(lastSel.start, lastSel.end);
     }
   });
+  inp.addEventListener('blur', () => { readSel(true); });
 
   const onSelectionChange = (): void => {
     if (doc.activeElement === inp) {

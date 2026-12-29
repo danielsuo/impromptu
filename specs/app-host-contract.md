@@ -139,7 +139,7 @@ When hosting a UI or coordinating multi-agent state (`imp ui` / `imp --ui`):
 
 Hosts extend the UI cleanly without modifying `ui/tmux/` or `ui/src/`:
 
-1.  **Tier 1 — Zero-JS Layouts & Windows (`ui/skills/create-layout/SKILL.md`)**:
+1.  **Tier 1 — Zero-JS Layouts & Windows (`ui/skills/design-ui/SKILL.md`)**:
     Configure `.tmux` / `.json` / `.jsonc` layouts under `[windows].paths` or
     manage declarative Store windows dynamically via `POST /api/windows` +
     `POST /api/windows/activate` (`ui/src/api_windows.rs`), including `store_id`
@@ -149,7 +149,7 @@ Hosts extend the UI cleanly without modifying `ui/tmux/` or `ui/src/`:
     (`feed`, `list`, `table`, `board`, `kv`, `sparkline`, `chart`, `filter_bar`,
     `metric_chip`, `text`, `button`, `confirm_gate`) with zero `eval` and zero
     `innerHTML`. Servers validate payloads via `surface_verify` before SSE
-    broadcast (`ui/skills/ui-construct/SKILL.md`:
+    broadcast (`ui/skills/construct-view/SKILL.md`:
     `shell -> skeleton -> controls -> live`).
 3.  **Tier 3 — Sandboxed Plugin Blocks (`[[ui.blocks]]` & `<imp-frame>`)**:
     -   `imp.frame@1` (and legacy `[[widgets]]` adapted read-only as sandboxed

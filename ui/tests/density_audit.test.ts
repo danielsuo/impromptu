@@ -7,7 +7,7 @@
 
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { Script } from 'node:vm';
+import { Script, runInNewContext } from 'node:vm';
 import { DENSITY_PRESETS } from '../theme/theme.ts';
 import {
   buildDensityProbeExpression,
@@ -259,5 +259,258 @@ describe('density_audit budgets and proportional scaling', () => {
     assert.equal(expr.includes('\x08'), false, 'probe regexes must escape \\b inside template literal');
     assert.match(expr, /\/\\b\(layout\|paint\|strict\|content\)\\b\//);
     assert.match(expr, /\(auto\|scroll\|overlay\)/);
+  });
+
+  it('flags leaked [hidden] elements in evaluateDensitySnapshot and browser probe while keeping properly hidden, until-found & inert clean', () => {
+    const spec: DensityAuditSpec = {
+      name: 'hidden-check',
+      mobile: false,
+      scopeSelector: '#main',
+      clsMode: 'none',
+    };
+    // Backward-compatible: omitted or empty hiddenLeaks stays clean.
+    assert.equal(evaluateDensitySnapshot(baseSnapshot(), spec).ok, true);
+    assert.equal(evaluateDensitySnapshot(baseSnapshot({ hiddenLeaks: [] }), spec).ok, true);
+
+    const leaked = evaluateDensitySnapshot(
+      baseSnapshot({ hiddenLeaks: [{ selector: 'div.leaked-form', display: 'flex' }] }),
+      spec,
+    );
+    assert.equal(leaked.ok, false);
+    assert.deepEqual(
+      leaked.violations.map((v) => v.code),
+      ['hidden_leak'],
+    );
+    assert.match(leaked.violations[0]!.detail ?? '', /div\.leaked-form\(display:flex\)/);
+
+    // Execute the real generated probe against a minimal DOM mock to verify isVisible
+    // no longer masks leaked [hidden] rows and hiddenLeaks reports only true leaks.
+    const expr = buildDensityProbeExpression({
+      name: 'mock-probe',
+      mobile: false,
+      scopeSelector: '#scope',
+      autoDetectPinnedChrome: false,
+      rowGroups: [{ label: 'rows', selector: '.row', allowEmpty: true }],
+      checkHitTargets: false,
+      checkFontFloor: false,
+      checkContrast: false,
+      checkKickers: false,
+    });
+
+    interface MockStyle {
+      display?: string;
+      visibility?: string;
+      contentVisibility?: string;
+      opacity?: string;
+      position?: string;
+      backgroundClip?: string;
+      borderTopWidth?: string;
+      borderBottomWidth?: string;
+      borderLeftWidth?: string;
+      borderRightWidth?: string;
+      borderTopColor?: string;
+      borderBottomColor?: string;
+      borderLeftColor?: string;
+      borderRightColor?: string;
+      clipPath?: string;
+      clip?: string;
+    }
+
+    class MockElement {
+      readonly tagName: string;
+      id: string;
+      className: string;
+      readonly attrs: Map<string, string>;
+      readonly children: MockElement[] = [];
+      parentElement: MockElement | null = null;
+      readonly styleData: Required<MockStyle>;
+      readonly rect: { left: number; top: number; right: number; bottom: number; width: number; height: number };
+      readonly dataset: Record<string, string> = {};
+      scrollWidth = 1000;
+      clientWidth = 1000;
+      scrollTop = 0;
+      textContent = '';
+
+      constructor(
+        tag: string,
+        opts: {
+          id?: string;
+          className?: string;
+          attrs?: Record<string, string>;
+          style?: MockStyle;
+          rect?: { left: number; top: number; width: number; height: number };
+        } = {},
+      ) {
+        this.tagName = tag.toUpperCase();
+        this.id = opts.id ?? '';
+        this.className = opts.className ?? '';
+        this.attrs = new Map(Object.entries(opts.attrs ?? {}));
+        this.styleData = {
+          display: 'block',
+          visibility: 'visible',
+          contentVisibility: 'visible',
+          opacity: '1',
+          position: 'static',
+          backgroundClip: 'border-box',
+          borderTopWidth: '0px',
+          borderBottomWidth: '0px',
+          borderLeftWidth: '0px',
+          borderRightWidth: '0px',
+          borderTopColor: 'rgba(0,0,0,0)',
+          borderBottomColor: 'rgba(0,0,0,0)',
+          borderLeftColor: 'rgba(0,0,0,0)',
+          borderRightColor: 'rgba(0,0,0,0)',
+          clipPath: 'none',
+          clip: 'auto',
+          ...opts.style,
+        };
+        const r = opts.rect ?? { left: 0, top: 0, width: 200, height: 32 };
+        this.rect = { ...r, right: r.left + r.width, bottom: r.top + r.height };
+      }
+
+      append(...kids: MockElement[]): void {
+        for (const k of kids) {
+          k.parentElement = this;
+          this.children.push(k);
+        }
+      }
+
+      getAttribute(name: string): string | null {
+        return this.attrs.get(name) ?? null;
+      }
+
+      hasAttribute(name: string): boolean {
+        return this.attrs.has(name);
+      }
+
+      getBoundingClientRect(): typeof this.rect {
+        return this.rect;
+      }
+
+      matches(sel: string): boolean {
+        return sel
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .some((part) => {
+            if (part === '*') return true;
+            if (part.startsWith('#')) return this.id === part.slice(1);
+            if (part.startsWith('.')) return this.className.split(/\s+/).includes(part.slice(1));
+            if (part === '[inert]') return this.hasAttribute('inert');
+            if (/^\[hidden\]:not\(\[hidden=['"]until-found['"](?:\s+i)?\]\)$/.test(part)) {
+              const hv = this.getAttribute('hidden');
+              return hv !== null && hv.toLowerCase() !== 'until-found';
+            }
+            if (part === 'details:not([open])') return this.tagName === 'DETAILS' && !this.hasAttribute('open');
+            if (part === 'summary') return this.tagName === 'SUMMARY';
+            if (part === '[popover]:not(:popover-open)') return this.hasAttribute('popover') && !this.hasAttribute('data-popover-open');
+            if (part === 'dialog:not([open])') return this.tagName === 'DIALOG' && !this.hasAttribute('open');
+            if (/^[a-z]+$/i.test(part)) return this.tagName === part.toUpperCase();
+            return false;
+          });
+      }
+
+      closest(sel: string): MockElement | null {
+        for (let cur: MockElement | null = this; cur; cur = cur.parentElement) {
+          if (cur.matches(sel)) return cur;
+        }
+        return null;
+      }
+
+      querySelectorAll(sel: string): MockElement[] {
+        const out: MockElement[] = [];
+        const walk = (n: MockElement): void => {
+          for (const c of n.children) {
+            if (c.matches(sel)) out.push(c);
+            walk(c);
+          }
+        };
+        walk(this);
+        return out;
+      }
+    }
+
+    const htmlEl = new MockElement('html', { rect: { left: 0, top: 0, width: 1440, height: 900 } });
+    const scope = new MockElement('main', { id: 'scope', rect: { left: 0, top: 0, width: 1440, height: 900 } });
+    const leakedRow = new MockElement('div', {
+      id: 'leaked-hidden',
+      className: 'row',
+      attrs: { hidden: '' },
+      style: { display: 'flex' },
+      rect: { left: 0, top: 40, width: 300, height: 36 },
+    });
+    const okHiddenRow = new MockElement('div', {
+      id: 'ok-hidden',
+      className: 'row',
+      attrs: { hidden: '' },
+      style: { display: 'none' },
+      rect: { left: 0, top: 0, width: 0, height: 0 },
+    });
+    const untilFoundRow = new MockElement('div', {
+      id: 'until-found',
+      className: 'row',
+      attrs: { hidden: 'until-found' },
+      style: { display: 'block', contentVisibility: 'hidden' },
+      rect: { left: 0, top: 80, width: 300, height: 0 },
+    });
+    const inertRow = new MockElement('div', {
+      id: 'inert-only',
+      className: 'row',
+      attrs: { inert: '' },
+      style: { display: 'flex' },
+      rect: { left: 0, top: 120, width: 300, height: 36 },
+    });
+    const closedParent = new MockElement('div', {
+      id: 'closed-parent',
+      attrs: { hidden: '' },
+      style: { display: 'none' },
+      rect: { left: 0, top: 0, width: 0, height: 0 },
+    });
+    const nestedInsideClosed = new MockElement('div', {
+      id: 'nested-in-closed',
+      attrs: { hidden: '' },
+      style: { display: 'flex' },
+      rect: { left: 0, top: 0, width: 0, height: 0 },
+    });
+    closedParent.append(nestedInsideClosed);
+    scope.append(leakedRow, okHiddenRow, untilFoundRow, inertRow, closedParent);
+    htmlEl.append(scope);
+
+    const mockDoc = {
+      documentElement: htmlEl,
+      querySelector: (sel: string) => (htmlEl.matches(sel) ? htmlEl : htmlEl.querySelectorAll(sel)[0] ?? null),
+      querySelectorAll: (sel: string) => htmlEl.querySelectorAll(sel),
+      createElement: () => ({
+        width: 1,
+        height: 1,
+        getContext: () => null,
+      }),
+    };
+    const mockWin = {
+      innerWidth: 1440,
+      innerHeight: 900,
+      matchMedia: () => ({ matches: false }),
+      __impDensityCls: null,
+    };
+    const probeSnap = JSON.parse(
+      JSON.stringify(
+        runInNewContext(expr, {
+          window: mockWin,
+          document: mockDoc,
+          Element: MockElement,
+          NodeFilter: { SHOW_TEXT: 4 },
+          getComputedStyle: (el: MockElement) => ({
+            ...el.styleData,
+            colorScheme: 'light',
+            getPropertyValue: (k: string) => (k === '--imp-density' || k === '--imp-text-scale' ? '1' : ''),
+          }),
+        }),
+      ),
+    ) as DensitySnapshot;
+
+    // Leaked [hidden] row is NOT masked by isVisible AND is reported in hiddenLeaks.
+    assert.equal(probeSnap.rowGroups[0]?.totalVisible, 1, 'leaked [hidden] row must be counted as visible');
+    assert.equal(probeSnap.rowGroups[0]?.samples[0]?.selector, 'div#leaked-hidden.row');
+    assert.deepEqual(probeSnap.hiddenLeaks, [{ selector: 'div#leaked-hidden.row', display: 'flex' }]);
   });
 });

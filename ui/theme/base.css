@@ -182,11 +182,6 @@
     cursor: progress;
   }
 
-  /* Must live in @layer base after control display rules so [hidden] controls never render. */
-  [hidden]:not([hidden='until-found']) {
-    display: none;
-  }
-
   /* WCAG 2.5.5 44x44px hit-target floor on any coarse-pointer device (touch/hybrid). */
   @media (any-pointer: coarse) {
     :where(
@@ -410,4 +405,10 @@
       }
     }
   }
+}
+
+/* Unlayered so [hidden] beats normal display rules in @layer components and @layer widgets,
+   preserving browser content-visibility for hidden="until-found". */
+[hidden]:not([hidden='until-found']) {
+  display: none;
 }

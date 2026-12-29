@@ -7,10 +7,10 @@ Impromptu is a minimal, composable Rust agent harness: `imp = core + plugins`.
 -   **Kernel (`core/`, `impromptu_core`, `<= 16,000` LOC)**: LLM-free substrate
     with six event primitives — `Context`, `Event`, `Func`, `Source`, `emit`,
     and `Plugin` (`core::Plugin` atomic install & toggle group).
--   **Store (`plugins/store/`, `impromptu_store`)**: Typed, tag-native `Node`,
+-   **Store (`packages/store/`, `impromptu_store`)**: Typed, tag-native `Node`,
     `Edge`, and `StoreEvent` (non-empty registered kinds; zero domain policy);
     `default = []` zero-SQLite leaf.
--   **Assembly (`imp/`)**: Thin CLI/config wiring over `core/` + `plugins/*`;
+-   **Assembly (`imp/`)**: Thin CLI/config wiring over `core/` + `packages/*`;
     zero baked-in models, policies, or SQLite deps.
 -   **Naming & decoupling**: Bare domain nouns for `core::Plugin` structs (never
     `*Plugin`); keep capability plugins decoupled from policy plugins
@@ -20,7 +20,8 @@ Impromptu is a minimal, composable Rust agent harness: `imp = core + plugins`.
 
 - **Protected roots** (`core/`, `imp/`): Never edit without explicit owner
   sign-off (`IMPROMPTU_OWNER_APPROVED_CORE=1`).
--   **OSS purity**: Keep OSS trees (`core/`, `plugins/`, `imp/`, `ui/`, `eval/`,
+-   **OSS purity**: Keep OSS trees (`core/`, `packages/`, `imp/`, `ui/`,
+    `eval/`,
     `skills/`, `specs/`, `verifiers/`, `AGENTS.md`) 100% free of internal
     hostnames, monorepo/workstation paths, personal handles, and secrets; place
     vendor adapters in an isolated downstream directory.
@@ -41,7 +42,7 @@ Impromptu is a minimal, composable Rust agent harness: `imp = core + plugins`.
     cue an immediate working `<imp-toast>` or progress indicator that morphs in
     place on settle (`Undo` where `two-way`, rollback + error/conflict toast on
     failure); gate `one-way` actions behind `<imp-confirm-gate>` first
-    (`ui/skills/ui-interactions/SKILL.md`).
+    (`ui/skills/design-ui/references/interactions-and-motion.md` §2).
 -   **High-density UI by default**: Keep repeating list/suite/table rows to 1
     line (`<= 40px`) on desktop and `<= 2` lines (`<= 56px`) on mobile with
     details on demand (disclosure/drawer/sheet, never 3–4 stacked metadata rows,
@@ -52,10 +53,10 @@ Impromptu is a minimal, composable Rust agent harness: `imp = core + plugins`.
     `::after` hit-slop, or transparent-border `padding-box` (never inflated
     visual padding), preserving `>= 11px` (`--imp-fs-2xs`), WCAG AA, and
     `--imp-density`/`--imp-text-scale` scaling (`specs/visual-style.md`,
-    `ui/skills/ui-craft/SKILL.md`).
+    `ui/skills/design-ui/references/layout-and-craft.md` §2).
 -   **UI Interaction Completeness**: Every new or edited UI feature must work
     across all expected user paths, not just the happy path
-    (`ui/skills/ui-interactions/SKILL.md` §7,
+    (`ui/skills/design-ui/references/interactions-and-motion.md` §3,
     `ui/tests/interaction_roundtrip.ts`): (a) symmetric open/close (2nd
     tap/click on trigger or inner icon closes, 3rd reopens; sibling trigger
     1-tap switch, or 1st-tap dismiss + 2nd-tap open on click-swallowing
@@ -69,29 +70,31 @@ Impromptu is a minimal, composable Rust agent harness: `imp = core + plugins`.
     delete cleanup); (d) URL reload/Back, `Escape` filter/detail unwind,
     omnibox, LTR/RTL, themes, and density.
 -   **UI Generalization Check**: Before scoping or editing any UI change, record
-    a mandatory 2-line check: (1) *Sibling scan* — grep all `plugins/*/ui/` for
+    a mandatory 2-line check: (1) *Sibling scan* — grep all `packages/*/ui/` for
     every other view sharing the element or interaction; (2) *Abstraction call*
     — reuse/extend the owning shared primitive (`specs/visual-style.md` §7),
     extract one into `ui/components/` or `ui/core/` on the rule of two (`>= 2`
-    views; never speculative 1-caller wrappers or cross-plugin `plugins/<a>/ui`
-    -> `plugins/<b>/ui` imports), or stay local with a 1-line domain-unique
+    views; never speculative 1-caller wrappers or cross-plugin `packages/<a>/ui`
+    -> `packages/<b>/ui` imports), or stay local with a 1-line domain-unique
     rationale. Split large migrations into shared-primitive-first plus an
     immediately queued sibling-adoption slice; graduate any `2x`-repeated UI
     feedback into a shared primitive + verifier check.
 -   Full architecture, coordination axioms, UI, and flywheel operational
-    contract lives in `plugins/flywheel/skills/flywheel/SKILL.md` (with
-    `plugins/flywheel/skills/flywheel/references/`).
+    contract lives in `packages/flywheel/skills/flywheel/SKILL.md` (with
+    `packages/flywheel/skills/flywheel/references/`).
 -   Risk-tiered verification gates (never advance on `exit != 0`; reuse pooled
     per-toolchain `CARGO_TARGET_DIR` via `verifiers/_cargo_env.sh` with
     `CARGO_INCREMENTAL=0`, never fresh `/tmp` target dirs):
     -   *Worker inner loop (scoped Rust/UI/doc/skill slices)*:
         `./verifiers/doctor.sh --changed-only`,
-        `./verifiers/pre_push_audit.sh --changed-only`, single
-        primary-toolchain `cargo clippy` on touched crates, and diff-scoped
-        tests (plus `ui/tests/invariants.test.ts` + live dev-stage check on UI
-        diffs; `./verifiers/test.sh --fast` for docs/skills-only changes).
+        `./verifiers/pre_push_audit.sh --changed-only`, primary-toolchain
+        (`RUSTUP_TOOLCHAIN=1.101.0`) `cargo clippy --all-targets -- -D warnings`
+        on touched crates (never `--lib --test` alone; catches `#[cfg(test)]`),
+        and diff-scoped tests (plus `ui/tests/invariants.test.ts` + live
+        dev-stage check on UI diffs; `./verifiers/test.sh --fast` for
+        docs/skills-only changes).
     -   *Merge-train, OSS-push, CI & full pre-push gate*:
         `./verifiers/doctor.sh --strict`, `./verifiers/compile.sh` (plus
-        secondary-toolchain clippy, e.g. `+1.93.0`, once in the OSS gate),
-        affected/full `./verifiers/test.sh`, and
+        secondary-toolchain `+1.93.0` compatibility clippy once in the OSS
+        gate), affected/full `./verifiers/test.sh`, and
         `./verifiers/pre_push_audit.sh --skip-tests`.

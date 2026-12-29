@@ -394,7 +394,7 @@ describe('<imp-filter-box> reusable component', () => {
     const css = readFileSync(join(UI_ROOT, 'components/filter_box.css'), 'utf8');
     assert.doesNotMatch(ts, /\b(?:innerHTML|outerHTML|insertAdjacentHTML|attachShadow|shadowRoot)\b/);
     assert.doesNotMatch(ts, /:\s*any\b|\bas\s+any\b|@ts-ignore|@ts-expect-error/);
-    assert.doesNotMatch(ts, /\b(?:swarm|unread|working|quota|channel|plugins\/)\b/i);
+    assert.doesNotMatch(ts, /\b(?:swarm|unread|working|quota|channel|packages\/|plugins\/)\b/i);
     assert.match(css, /@layer components\b/);
     assert.match(css, /@scope \(imp-filter-box\)/);
     assert.doesNotMatch(css, /#[0-9a-fA-F]{3,8}\b|\b(?:rgb|hsl|oklch)\(|!important/);

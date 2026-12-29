@@ -18,7 +18,7 @@ Deterministically stages mobile/www/ for the trusted Zone A shell (capacitor://l
   - index.html (relative @imp/* importmap + build-time SHA-256 CSP hashes, zero CDN refs)
   - zone-a/* (compiled mobile/dist/ JS and CSS)
   - assets/<asset_manifest_hash>/ui/* (SHA-256-verified from ui/dist/asset_manifest.json)
-  - plugin-assets/<plugin>/<sha16>/* (built-in plugins/*/ui/dist/ bundles)
+  - plugin-assets/<plugin>/<sha16>/* (built-in packages/*/ui/dist/ bundles)
   - shell.html (copied from ui/dist/shell.html when present)
   - sync_manifest.json (sorted deterministic file digest index, zero timestamps)
 EOF
@@ -204,8 +204,8 @@ try:
             sys.exit(1)
         write_staged(stage_dir, f"assets/{manifest_hash}/{logical}", data, file_records)
 
-    # 2. Stage built-in plugins/*/ui/dist/ bundles with deterministic per-plugin sha16.
-    plugins_dir = root / "plugins"
+    # 2. Stage built-in packages/*/ui/dist/ bundles with deterministic per-plugin sha16.
+    plugins_dir = root / "packages"
     plugins_index: dict[str, dict[str, object]] = {}
     if plugins_dir.is_dir():
         for pdir in sorted(plugins_dir.iterdir(), key=lambda p: p.name):

@@ -160,7 +160,6 @@ DEFAULT_POLICY = {
     "deterministic_slack_pct": 0,
     "timing_headroom_pct": 5,
     "auto_tighten_min_improvement_pct": 10,
-    "new_plugin_allowance_gz_bytes": 35 * 1024,
     "max_store_query_limit": 200,
 }
 # Optional [policy] hysteresis keys for baselined gzip-9 byte metrics.
@@ -172,6 +171,13 @@ OPTIONAL_POLICY_CAPS: dict[str, int | float] = {
     "byte_hysteresis_pct": 1.5,
     "byte_hysteresis_min_bytes": 1024,
 }
+# Closed set of retired ratchet keys accepted strictly when parsing legacy base
+# TOMLs (`allow_retired=True`) and skipped during monotonic comparison; rejected
+# in active ratchet TOMLs so dead ceilings never linger silently.
+RETIRED_KEYS: frozenset[tuple[str, str]] = frozenset({
+    ("metrics", "workspace_js_gz_bytes"),
+    ("policy", "new_plugin_allowance_gz_bytes"),
+})
 DEFAULT_TARGETS = {
     "cold_root_js_gz_bytes": 220 * 1024,
     "cold_root_css_gz_bytes": 40 * 1024,
@@ -180,7 +186,6 @@ DEFAULT_TARGETS = {
     "plugin_lazy_chunk_gz_bytes": 80 * 1024,
 }
 REQUIRED_METRICS = (
-    "workspace_js_gz_bytes",
     "cold_root_js_gz_bytes",
     "cold_root_css_gz_bytes",
     "cold_root_modulepreload_count",
@@ -455,7 +460,12 @@ def _index_toml_lines(raw: str) -> dict[tuple[str, str], int]:
     return out
 
 
-def _parse_ratchet(raw: str, label: str) -> tuple[dict[str, Any] | None, list[Finding]]:
+def _parse_ratchet(
+    raw: str,
+    label: str,
+    *,
+    allow_retired: bool = False,
+) -> tuple[dict[str, Any] | None, list[Finding]]:
     try:
         data = tomllib.loads(raw)
     except tomllib.TOMLDecodeError as exc:
@@ -487,7 +497,14 @@ def _parse_ratchet(raw: str, label: str) -> tuple[dict[str, Any] | None, list[Fi
             if k not in tbl:
                 errs.append(Finding(_loc(sec), f"missing required key `{sec}.{k}`"))
         for k, v in tbl.items():
-            if not _is_nonneg_num(v):
+            if not allow_retired and (sec, str(k)) in RETIRED_KEYS:
+                errs.append(
+                    Finding(
+                        _loc(sec, k),
+                        f"`{sec}.{k}` has been retired; remove it from `{label}`",
+                    )
+                )
+            elif not _is_nonneg_num(v):
                 errs.append(Finding(_loc(sec, k), f"`{sec}.{k}` must be a non-negative number, got {v!r}"))
             else:
                 out[str(k)] = v
@@ -847,6 +864,67 @@ def _resolve_ui_logical_js(lp: str) -> Path | None:
     return None
 
 
+def _ui_logical_from_dist_js(p: Path) -> str:
+    """Inverts `_resolve_ui_logical_js` for `ui/.../dist/[sub/]file.{js,mjs}`."""
+    rel = p.relative_to(root).as_posix()
+    parts = rel.split("/")
+    for idx in range(len(parts) - 2, 0, -1):
+        if parts[idx] == "dist":
+            return "/".join(parts[:idx] + parts[idx + 1:])
+    return rel
+
+
+def _ui_wire_bucket_key(
+    logical: str,
+    standalone_id: str,
+    extra_js: set[str],
+    lazy_js: set[str],
+) -> tuple[str, str]:
+    """Maps a logical `ui/...` JS path to its `pack_ui_chunks` coarse wire bucket."""
+    name = logical.rsplit("/", 1)[-1]
+    stem = name[:-4] if name.endswith(".mjs") else name.removesuffix(".js")
+    if (
+        logical in lazy_js
+        or logical in (
+            "ui/boot.js",
+            "ui/shell_boot.js",
+            "ui/core/host/sse_worker.js",
+        )
+        or stem.endswith((".sw", ".worker"))
+    ):
+        return ("ui-standalone", standalone_id)
+    if logical in extra_js:
+        return ("ui-chunk", "components-extra")
+    if logical.startswith("ui/theme/"):
+        return ("ui-chunk", "theme")
+    if logical.startswith("ui/core/"):
+        return ("ui-chunk", "core")
+    if logical.startswith("ui/components/"):
+        return ("ui-chunk", "components-shell")
+    return ("ui-standalone", standalone_id)
+
+
+def _sum_packed_buckets_gz(
+    buckets: dict[tuple[str, str], list[Path]],
+    js_bytes: dict[Path, bytes],
+    js_gz: dict[Path, int],
+) -> int:
+    """Computes total gzip-9 (mtime=0) bytes across packed coarse wire buckets."""
+    total = 0
+    for fps in buckets.values():
+        if len(fps) == 1:
+            p = fps[0]
+            total += js_gz[p] if p in js_gz else _gz9_len(p.read_bytes())
+        else:
+            total += _gz9_len(
+                b"\n".join(
+                    js_bytes[p] if p in js_bytes else p.read_bytes()
+                    for p in sorted(fps)
+                )
+            )
+    return total
+
+
 def _resolve_ui_logical_css(lp: str) -> Path | None:
     if lp in ("ui/theme.css", "ui/boot.css"):
         cand = root / "ui" / "dist" / lp.split("/", 1)[1]
@@ -879,7 +957,7 @@ def _resolve_rel_posix(base_rel: str, spec: str) -> str | None:
 
 
 def _discover_plugins(schema_errs: list[Finding]) -> list[dict[str, Any]]:
-    plugins_dir = root / "plugins"
+    plugins_dir = root / "packages"
     if not plugins_dir.is_dir():
         return []
     out: list[dict[str, Any]] = []
@@ -998,23 +1076,7 @@ def _measure_bundles(plugins: list[dict[str, Any]], schema_errs: list[Finding]) 
             specs_cache[p] = hit
         return hit
 
-    workspace_js_gz = sum(js_gz.values())
-
-    # Per-plugin ui/dist entry static-import closure (within the plugin's own ui/dist)
-    # and max secondary (non-entry-closure) chunk.
-    plugin_entry_gz: dict[str, int] = {}
-    plugin_lazy_max_gz: dict[str, int] = {}
-    plugin_lazy_max_file: dict[str, str] = {}
-    for pl in plugins:
-        if not pl["dist_js"]:
-            continue
-        pdir: Path = pl["dir"]
-        dist_set = set(pl["dist_js"])
-        seeds: list[str] = []
-        if pl["has_boot"]:
-            seeds.append("ui/dist/boot.js")
-        if pl["has_entry"] and pl["entry_rel"] not in seeds:
-            seeds.append(pl["entry_rel"])
+    def _plugin_dist_closure(pdir: Path, dist_set: set[Path], seeds: list[str]) -> set[Path]:
         seen_p: set[Path] = set()
         q: deque[str] = deque()
         for s in seeds:
@@ -1032,9 +1094,35 @@ def _measure_bundles(plugins: list[dict[str, Any]], schema_errs: list[Finding]) 
                 if np in dist_set and np not in seen_p:
                     seen_p.add(np)
                     q.append(nxt)
-        if not seeds:
-            # Plugin ships ui/dist/*.js without a declared entry/boot: count all shipped JS.
-            seen_p = set(dist_set)
+        return seen_p
+
+    # Per-plugin ui/dist entry static-import closure (within the plugin's own ui/dist)
+    # and max secondary (non-entry-closure) chunk.
+    plugin_entry_gz: dict[str, int] = {}
+    plugin_lazy_max_gz: dict[str, int] = {}
+    plugin_lazy_max_file: dict[str, str] = {}
+    plugin_pack_eager: dict[str, set[Path]] = {}
+    for pl in plugins:
+        if not pl["dist_js"]:
+            continue
+        pdir: Path = pl["dir"]
+        dist_set = set(pl["dist_js"])
+        seeds: list[str] = []
+        if pl["has_boot"]:
+            seeds.append("ui/dist/boot.js")
+        if pl["has_entry"] and pl["entry_rel"] not in seeds:
+            seeds.append(pl["entry_rel"])
+        seen_p = _plugin_dist_closure(pdir, dist_set, seeds) if seeds else set(dist_set)
+        # Mirror `pack_plugin_chunks`: pack only the primary-seeded eager closure
+        # (`ui/dist/boot.js` when present, else declared entry) when >= 2 modules.
+        if pl["has_boot"]:
+            primary_eager = _plugin_dist_closure(pdir, dist_set, ["ui/dist/boot.js"])
+        elif pl["has_entry"]:
+            primary_eager = seen_p
+        else:
+            primary_eager = set()
+        if len(primary_eager) >= 2:
+            plugin_pack_eager[pl["name"]] = primary_eager
         plugin_entry_gz[pl["name"]] = sum(js_gz[p] for p in seen_p)
         max_gz = 0
         max_rel = ""
@@ -1058,6 +1146,38 @@ def _measure_bundles(plugins: list[dict[str, Any]], schema_errs: list[Finding]) 
         has_esm_pack,
         has_css_minify,
     ) = _parse_asset_pack_lazy(ui_dir / "src" / "asset_pack.rs")
+
+    if has_esm_pack:
+        # Mirror `pack_ui_chunks` + `pack_plugin_chunks` coarse wire buckets across
+        # every shipped JS file in `all_js` (exact 1:1 coverage, zero dropped or
+        # double-counted files) so modular TS splitting is not penalized by per-file
+        # gzip header/dictionary overhead.
+        ws_buckets: dict[tuple[str, str], list[Path]] = {}
+        for p in ui_dist_js:
+            lp = _ui_logical_from_dist_js(p)
+            bkey = _ui_wire_bucket_key(
+                lp, p.relative_to(root).as_posix(), extra_js, lazy_js
+            )
+            ws_buckets.setdefault(bkey, []).append(p)
+        for pl in plugins:
+            if not pl["dist_js"]:
+                continue
+            eager = plugin_pack_eager.get(pl["name"], set())
+            for p in pl["dist_js"]:
+                bkey = (
+                    (f"pl:{pl['name']}", "entry")
+                    if p in eager
+                    else (f"pl:{pl['name']}", p.relative_to(root).as_posix())
+                )
+                ws_buckets.setdefault(bkey, []).append(p)
+        covered = [p for fps in ws_buckets.values() for p in fps]
+        if len(covered) != len(all_js) or set(covered) != set(all_js):
+            raise RuntimeError(
+                f"workspace_js_gz_bytes bucket coverage mismatch: {len(covered)} vs {len(all_js)}"
+            )
+        workspace_js_gz = _sum_packed_buckets_gz(ws_buckets, js_bytes, js_gz)
+    else:
+        workspace_js_gz = sum(js_gz.values())
     manifest_keys: set[str] | None = None
     manifest_p = ui_dir / "dist" / "asset_manifest.json"
     if manifest_p.is_file():
@@ -1165,32 +1285,13 @@ def _measure_bundles(plugins: list[dict[str, Any]], schema_errs: list[Finding]) 
         buckets: dict[tuple[str, str], list[Path]] = {}
         for kind, cur_rel, fp in closure_nodes:
             if kind == "ui":
-                stem = cur_rel.rsplit("/", 1)[-1].removesuffix(".js")
-                if cur_rel in (
-                    "ui/boot.js",
-                    "ui/shell_boot.js",
-                    "ui/core/host/sse_worker.js",
-                ) or stem.endswith((".sw", ".worker")):
-                    bkey = ("ui-standalone", cur_rel)
-                elif cur_rel in extra_js:
-                    bkey = ("ui-chunk", "components-extra")
-                elif cur_rel.startswith("ui/theme/"):
-                    bkey = ("ui-chunk", "theme")
-                elif cur_rel.startswith("ui/core/"):
-                    bkey = ("ui-chunk", "core")
-                elif cur_rel.startswith("ui/components/"):
-                    bkey = ("ui-chunk", "components-shell")
-                else:
-                    bkey = ("ui-standalone", cur_rel)
+                bkey = _ui_wire_bucket_key(cur_rel, cur_rel, extra_js, lazy_js)
             elif cur_rel.startswith("ui/dist/"):
                 bkey = (kind, "entry")
             else:
                 bkey = (kind, cur_rel)
             buckets.setdefault(bkey, []).append(fp)
-        cold_root_js_gz = sum(
-            _gz9_len(b"\n".join(p.read_bytes() for p in sorted(fps)))
-            for fps in buckets.values()
-        )
+        cold_root_js_gz = _sum_packed_buckets_gz(buckets, js_bytes, js_gz)
         modulepreload_count = len(buckets)
     else:
         cold_root_js_gz = sum(js_gz[p] if p in js_gz else _gz9_len(p.read_bytes()) for p in closure_paths)
@@ -1323,7 +1424,7 @@ _HARD_ZERO_LAZY_SPEC_DETAIL_RE = re.compile(
 )
 _HARD_ZERO_FULL_EDGES_DETAIL = "unbounded `Edges` read with both `src: null` and `dst: null`"
 _INACTIVE_PLUGIN_SPEC_RE = re.compile(
-    r"(?:(?:^|/)plugins/([A-Za-z0-9_-]+)/ui(?:/|$)|^\.\./\.\./([A-Za-z0-9_-]+)/ui(?:/|$)|^@imp/plugin-([A-Za-z0-9_-]+)(?:/|$))"
+    r"(?:(?:^|/)(?:packages|plugins)/([A-Za-z0-9_-]+)/ui(?:/|$)|^\.\./\.\./([A-Za-z0-9_-]+)/ui(?:/|$)|^@imp/plugin-([A-Za-z0-9_-]+)(?:/|$))"
 )
 _TS_IMPORT_STMT_RE = re.compile(
     r"""(?:^|[;\n])\s*(?P<kw>import|export)\s+(?P<body>[^;]*?)\bfrom\s*(['"])(?P<spec>[^'"]+)\3"""
@@ -1421,8 +1522,8 @@ _CANONICAL_ROW_SELECTORS: tuple[tuple[str, str, str, re.Pattern[str]], ...] = tu
         ("ui/components/message.css", "imp-message", ":scope"),
         ("ui/components/list.css", "imp-list", "[data-list-managed]"),
         ("ui/components/table.css", "imp-table", "[data-part='row']"),
-        ("plugins/swarm/ui/feed.css", ".swarm-entry", ":scope"),
-        ("plugins/tasks/ui/tasks.css", "", ".imp-tasks-card"),
+        ("packages/swarm/ui/feed.css", ".swarm-entry", ":scope"),
+        ("packages/tasks/ui/tasks.css", "", ".imp-tasks-card"),
     )
 )
 # Temporarily accepts pre-M1 `run_conditional_json_for_*` and `build_*_etag_response`
@@ -1843,14 +1944,14 @@ def _scan_bans(
                 hit = True
             if not hit and "createElement" in raw and any(q in raw for q in media_quotes) and _CREATE_MEDIA_RE.search(raw):
                 hit = True
-            if not hit and rel.startswith("plugins/") and any(w in raw for w in badge_words) and _BADGE_INIT_QUICK_RE.search(raw):
+            if not hit and rel.startswith("packages/") and any(w in raw for w in badge_words) and _BADGE_INIT_QUICK_RE.search(raw):
                 hit = True
             if not hit:
                 continue
         clean = strip_ts_comments(raw)
         starts = _line_starts(clean)
         raw_lines = raw.splitlines() if "/api/blobs/" in clean else []
-        is_plugin = rel.startswith("plugins/")
+        is_plugin = rel.startswith("packages/")
         own_plugin = rel.split("/")[1] if is_plugin else ""
         masked_cache: str | None = None
         fns_cache: list[tuple[str, int, int]] | None = None
@@ -2556,10 +2657,6 @@ def _compare_ratchet_monotonic(
         ln = lines.get((sec, key)) or lines.get((sec, "")) or 1
         return f"{ratchet_rel}:{ln}"
 
-    base_plugins = set(base["plugin_entry_gz_bytes"].keys())
-    cur_plugins = set(cur["plugin_entry_gz_bytes"].keys())
-    new_plugins = sorted((cur_plugins - base_plugins) & disk_plugins)
-    allowance = base["policy"]["new_plugin_allowance_gz_bytes"]
     base_entry_target = base["targets"]["plugin_entry_gz_bytes"]
     base_chunk_target = base["targets"]["plugin_lazy_chunk_gz_bytes"]
     cur_chunk_target = cur["targets"]["plugin_lazy_chunk_gz_bytes"]
@@ -2568,18 +2665,13 @@ def _compare_ratchet_monotonic(
         bt = base[sec]
         ct = cur[sec]
         for k in sorted(bt.keys()):
+            if (sec, k) in RETIRED_KEYS:
+                continue
             if k not in ct:
                 raises.append(Finding(_loc(sec), f"removed ceiling `{sec}.{k}` (was {bt[k]} in {source_label})"))
                 continue
             bv, cv = bt[k], ct[k]
-            if sec == "metrics" and k == "workspace_js_gz_bytes" and new_plugins:
-                allowed = bv + len(new_plugins) * allowance
-                if cv > allowed:
-                    raises.append(Finding(
-                        _loc(sec, k),
-                        f"raised `{sec}.{k}` from {bv} to {cv} (exceeds {allowed} incl. +{allowance}B/plugin for new plugin(s) {', '.join(new_plugins)} vs {source_label})",
-                    ))
-            elif cv > bv:
+            if cv > bv:
                 raises.append(Finding(
                     _loc(sec, k),
                     f"raised `{sec}.{k}` from {bv} to {cv} (+{cv - bv} vs {source_label})",
@@ -2601,7 +2693,7 @@ def _compare_ratchet_monotonic(
             if p in disk_plugins:
                 raises.append(Finding(
                     _loc("plugin_entry_gz_bytes"),
-                    f"removed `plugin_entry_gz_bytes.{p}` (was {be[p]} in {source_label}) while `plugins/{p}/ui/dist` still ships JS",
+                    f"removed `plugin_entry_gz_bytes.{p}` (was {be[p]} in {source_label}) while `packages/{p}/ui/dist` still ships JS",
                 ))
         elif ce[p] > be[p]:
             raises.append(Finding(
@@ -2664,8 +2756,6 @@ def _format_baseline_toml(bundles: dict[str, Any], bans: dict[str, list[Finding]
         "byte_hysteresis_min_bytes = 0",
         f"timing_headroom_pct = {DEFAULT_POLICY['timing_headroom_pct']}",
         f"auto_tighten_min_improvement_pct = {DEFAULT_POLICY['auto_tighten_min_improvement_pct']}",
-        "# §6.1: max sub-linear workspace JS growth per newly added plugin (0 B on cold /).",
-        f"new_plugin_allowance_gz_bytes = {DEFAULT_POLICY['new_plugin_allowance_gz_bytes']}  # 35 KiB gz",
         f"max_store_query_limit = {DEFAULT_POLICY['max_store_query_limit']}",
         "",
         "[targets]",
@@ -2800,7 +2890,7 @@ def main() -> int:
         if not bp.is_file():
             guard_raises.append(Finding(ratchet_rel, f"explicit base ratchet `{base_arg}` does not exist"))
         else:
-            base_cfg, b_errs = _parse_ratchet(bp.read_text(encoding="utf-8"), base_arg)
+            base_cfg, b_errs = _parse_ratchet(bp.read_text(encoding="utf-8"), base_arg, allow_retired=True)
             if base_cfg is None:
                 guard_raises.extend(Finding(ratchet_rel, f"failed to parse base ratchet {e.loc}: {e.detail}") for e in b_errs)
             else:
@@ -2816,7 +2906,7 @@ def main() -> int:
                 if b_err or b_raw is None:
                     guard_raises.append(Finding(ratchet_rel, b_err or f"empty base from {vb.kind}"))
                 else:
-                    base_cfg, b_errs = _parse_ratchet(b_raw, f"{vb.kind}:{vb.rev}:{ratchet_rel}")
+                    base_cfg, b_errs = _parse_ratchet(b_raw, f"{vb.kind}:{vb.rev}:{ratchet_rel}", allow_retired=True)
                     if base_cfg is None:
                         guard_raises.extend(Finding(ratchet_rel, f"failed to parse base ratchet {e.loc}: {e.detail}") for e in b_errs)
                     else:
@@ -2843,7 +2933,7 @@ def main() -> int:
                     f"{f.detail}; tightening needs no waiver, raising requires owner approval via {waiver_hint}",
                 )
 
-    # 2. Aggregate + cold `/` + per-plugin byte & modulepreload ratchets.
+    # 2. Cold `/` + per-plugin byte & modulepreload ratchets.
     # Baselined gzip-9 byte metrics get optional bounded hysteresis (warn in
     # (cap, hard], fail closed above hard); counts, unlisted new plugins, lazy
     # chunks, and hard-0 ceilings always keep strict 0 slack.
@@ -2902,10 +2992,10 @@ def main() -> int:
                 if hard > cap
                 else f"plugin `{pname}` entry closure is {actual}B gz, exceeds ceiling {cap}B gz (+{actual - cap}B; {ratchet_rel}:{ln})"
             )
-            _fail("perf-byte-ratchet", f"plugins/{pname}/ui/dist:1", detail)
+            _fail("perf-byte-ratchet", f"packages/{pname}/ui/dist:1", detail)
         elif actual > cap:
             warnings.append(
-                f"[perf-byte-hysteresis] plugins/{pname}/ui/dist:1: plugin `{pname}` entry closure is {actual}B gz, exceeds soft baseline {cap}B gz (+{actual - cap}B), within hard ceiling {hard}B gz ({hard - actual}B remaining; {ratchet_rel}:{ln})"
+                f"[perf-byte-hysteresis] packages/{pname}/ui/dist:1: plugin `{pname}` entry closure is {actual}B gz, exceeds soft baseline {cap}B gz (+{actual - cap}B), within hard ceiling {hard}B gz ({hard - actual}B remaining; {ratchet_rel}:{ln})"
             )
         elif is_baselined:
             _note_tighten(f"plugin_entry_gz_bytes.{pname}", actual, cap)
@@ -2913,7 +3003,7 @@ def main() -> int:
     for pname, actual in sorted(bundles["plugin_lazy_chunk_gz_bytes"].items()):
         cap = cur["plugin_lazy_chunk_gz_bytes"].get(pname, chunk_target)
         if actual > cap:
-            cfile = bundles["plugin_lazy_chunk_max_file"].get(pname, f"plugins/{pname}/ui/dist")
+            cfile = bundles["plugin_lazy_chunk_max_file"].get(pname, f"packages/{pname}/ui/dist")
             _fail(
                 "perf-byte-ratchet",
                 f"{cfile}:1",
@@ -2982,7 +3072,7 @@ def main() -> int:
     if verbose:
         m = bundles["metrics"]
         print(
-            f"  · workspace_js={m['workspace_js_gz_bytes']}B gz, "
+            f"  · workspace_js={m['workspace_js_gz_bytes']}B gz (info), "
             f"cold_js={m['cold_root_js_gz_bytes']}B gz, "
             f"cold_css={m['cold_root_css_gz_bytes']}B gz, "
             f"modulepreloads={m['cold_root_modulepreload_count']}"

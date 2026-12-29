@@ -1,0 +1,1275 @@
+#cloud-config
+# Shared 1 GiB RAM hardened Impromptu cloud-init template (specs/cloud.md §2.2).
+# Rendered deterministically by deploy/cloud/render.py for AWS, GCP, and Azure.
+disable_root: true
+ssh_pwauth: false
+package_update: false
+package_upgrade: false
+
+write_files:
+  - path: /etc/impromptu/cloud-provider.env
+    owner: root:root
+    permissions: '0644'
+    content: |
+      IMP_CLOUD_PROVIDER={{IMP_CLOUD_PROVIDER}}
+      IMP_CONNECT_MODE={{IMP_CONNECT_MODE}}
+      IMP_POSTGRES_MODE={{IMP_POSTGRES_MODE}}
+      IMP_PUBLIC_DOMAIN=
+      IMP_EGRESS_CAP_MB={{IMP_EGRESS_CAP_MB}}
+      IMP_EGRESS_CONSERVE={{IMP_EGRESS_CONSERVE}}
+      IMP_FREE_TIER_EXPIRES_MONTHS={{IMP_FREE_TIER_EXPIRES_MONTHS}}
+      IMP_RELEASE_TAG={{IMP_RELEASE_TAG}}
+      IMP_RELEASE_BASE_URL={{IMP_RELEASE_BASE_URL}}
+      IMP_TS_HOSTNAME={{IMP_TS_HOSTNAME}}
+      IMP_TAILSCALE_OWNER_LOGIN=
+      IMP_DB_HOST={{IMP_DB_HOST}}
+      IMP_DB_PORT={{IMP_DB_PORT}}
+      IMP_DB_NAME={{IMP_DB_NAME}}
+      IMP_DB_USER={{IMP_DB_USER}}
+      IMP_DISK_CLASS={{IMP_DISK_CLASS}}
+      IMP_ADMIN_SSH_KEY_PROVIDED={{IMP_ADMIN_SSH_KEY_PROVIDED}}
+
+  - path: /run/impromptu-bootstrap/ts.key
+    owner: root:root
+    permissions: '0600'
+    encoding: b64
+    content: "{{IMP_TS_AUTH_KEY_B64}}"
+
+  - path: /run/impromptu-bootstrap/db.pass
+    owner: root:root
+    permissions: '0600'
+    encoding: b64
+    content: "{{IMP_DB_PASSWORD_B64}}"
+
+  - path: /run/impromptu-bootstrap/db.url
+    owner: root:root
+    permissions: '0600'
+    encoding: b64
+    content: "{{IMP_DATABASE_URL_B64}}"
+
+  - path: /run/impromptu-bootstrap/cfn.url
+    owner: root:root
+    permissions: '0600'
+    encoding: b64
+    content: "{{IMP_CFN_SIGNAL_URL_B64}}"
+
+  - path: /run/impromptu-bootstrap/domain.txt
+    owner: root:root
+    permissions: '0600'
+    encoding: b64
+    content: "{{IMP_PUBLIC_DOMAIN_B64}}"
+
+  - path: /run/impromptu-bootstrap/ts-owner.txt
+    owner: root:root
+    permissions: '0600'
+    encoding: b64
+    content: "{{IMP_TS_OWNER_LOGIN_B64}}"
+
+  - path: /etc/impromptu/release-signing-key.pub
+    owner: root:root
+    permissions: '0644'
+    content: |
+      {{INCLUDE:release-signing-key.pub}}
+
+  - path: /etc/impromptu/postgresql-1gib.conf
+    owner: root:root
+    permissions: '0644'
+    content: |
+      {{INCLUDE:postgresql-1gib.conf}}
+
+  - path: /etc/impromptu/Caddyfile.tmpl
+    owner: root:root
+    permissions: '0644'
+    content: |
+      {{INCLUDE:caddy/Caddyfile.tmpl}}
+
+  - path: /etc/systemd/system/impromptu.service
+    owner: root:root
+    permissions: '0644'
+    content: |
+      {{INCLUDE:systemd/impromptu.service}}
+
+  - path: /etc/systemd/system/impromptu-backup.service
+    owner: root:root
+    permissions: '0644'
+    content: |
+      {{INCLUDE:systemd/impromptu-backup.service}}
+
+  - path: /etc/systemd/system/impromptu-backup.timer
+    owner: root:root
+    permissions: '0644'
+    content: |
+      {{INCLUDE:systemd/impromptu-backup.timer}}
+
+  - path: /etc/systemd/system/impromptu-health.service
+    owner: root:root
+    permissions: '0644'
+    content: |
+      {{INCLUDE:systemd/impromptu-health.service}}
+
+  - path: /etc/systemd/system/impromptu-health.timer
+    owner: root:root
+    permissions: '0644'
+    content: |
+      {{INCLUDE:systemd/impromptu-health.timer}}
+
+  - path: /etc/sysctl.d/99-impromptu-1gib.conf
+    owner: root:root
+    permissions: '0644'
+    content: |
+      vm.swappiness = 20
+      vm.vfs_cache_pressure = 100
+      vm.dirty_background_bytes = 16777216
+      vm.dirty_bytes = 67108864
+
+  - path: /etc/systemd/journald.conf.d/99-impromptu-1gib.conf
+    owner: root:root
+    permissions: '0644'
+    content: |
+      [Journal]
+      SystemMaxUse=128M
+      RuntimeMaxUse=16M
+
+  - path: /etc/default/zramswap
+    owner: root:root
+    permissions: '0644'
+    content: |
+      ALGO=zstd
+      SIZE=256
+      PRIORITY=100
+
+  - path: /etc/systemd/system/postgresql@16-main.service.d/99-impromptu-1gib.conf
+    owner: root:root
+    permissions: '0644'
+    content: |
+      [Service]
+      MemoryHigh=288M
+      MemoryMax=352M
+      OOMScoreAdjust=-500
+
+  - path: /etc/systemd/system/tailscaled.service.d/99-impromptu-1gib.conf
+    owner: root:root
+    permissions: '0644'
+    content: |
+      [Service]
+      MemoryMax=128M
+      OOMScoreAdjust=-100
+
+  - path: /etc/systemd/system/caddy.service.d/99-impromptu-1gib.conf
+    owner: root:root
+    permissions: '0644'
+    content: |
+      [Service]
+      MemoryMax=128M
+      OOMScoreAdjust=-100
+
+  - path: /etc/apt/apt.conf.d/51impromptu-unattended-upgrades
+    owner: root:root
+    permissions: '0644'
+    content: |
+      #clear Unattended-Upgrade::Allowed-Origins;
+      Unattended-Upgrade::Allowed-Origins {
+        "${distro_id}:${distro_codename}-security";
+      };
+      Unattended-Upgrade::Automatic-Reboot "false";
+      Unattended-Upgrade::Remove-Unused-Dependencies "true";
+      APT::Periodic::Update-Package-Lists "1";
+      APT::Periodic::Unattended-Upgrade "1";
+
+  - path: /etc/systemd/system/impromptu-imds-guard.service
+    owner: root:root
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Block non-root IMDS and Azure WireServer egress (preserving DNS/NTP)
+      DefaultDependencies=no
+      After=local-fs.target
+      Before=network-pre.target network-online.target impromptu.service
+      Wants=network-pre.target
+
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      ExecStart=/usr/local/libexec/impromptu-imds-guard.sh
+
+      [Install]
+      WantedBy=multi-user.target
+
+  - path: /usr/local/libexec/impromptu-imds-guard.sh
+    owner: root:root
+    permissions: '0755'
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      set +x
+
+      print_only=0
+      if [[ "${1:-}" == "--print-only" ]]; then
+        print_only=1
+      elif [[ $# -gt 0 ]]; then
+        echo "usage: $0 [--print-only]" >&2
+        exit 2
+      fi
+
+      emit_rules() {
+        local uid user
+        printf 'add table inet impromptu_imds_guard\n'
+        printf 'delete table inet impromptu_imds_guard\n'
+        printf 'table inet impromptu_imds_guard {\n'
+        printf '  chain output {\n'
+        printf '    type filter hook output priority filter - 10; policy accept;\n'
+        if uid="$(id -u systemd-resolve 2>/dev/null)" && [[ "${uid}" =~ ^[0-9]+$ ]]; then
+          printf '    ip daddr { 169.254.169.254/32, 168.63.129.16/32 } udp dport 53 meta skuid %s accept comment "systemd-resolve-dns-udp"\n' "${uid}"
+          printf '    ip daddr { 169.254.169.254/32, 168.63.129.16/32 } tcp dport 53 meta skuid %s accept comment "systemd-resolve-dns-tcp"\n' "${uid}"
+        fi
+        for user in systemd-timesync _chrony; do
+          if uid="$(id -u "${user}" 2>/dev/null)" && [[ "${uid}" =~ ^[0-9]+$ ]]; then
+            printf '    ip daddr 169.254.169.254/32 udp dport 123 meta skuid %s accept comment "%s-ntp-udp"\n' "${uid}" "${user}"
+          fi
+        done
+        printf '    ip daddr { 169.254.169.254/32, 169.254.170.2/32, 168.63.129.16/32 } meta skuid != 0 drop comment "block-nonroot-imds-wireserver"\n'
+        printf '    ip6 daddr fd00:ec2::254/128 meta skuid != 0 drop comment "block-nonroot-imds-v6"\n'
+        printf '  }\n'
+        printf '}\n'
+      }
+
+      if [[ "${print_only}" -eq 1 ]]; then
+        emit_rules
+      else
+        emit_rules | nft -f -
+      fi
+
+  - path: /usr/local/libexec/impromptu-install-release.sh
+    owner: root:root
+    permissions: '0755'
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      set +x
+      umask 077
+
+      BASE_URL="${IMP_RELEASE_BASE_URL:-https://github.com/danielsuo/impromptu/releases}"
+      TAG="${IMP_RELEASE_TAG:-}"
+      PUBKEY="${IMP_SIGNING_PUBKEY:-/etc/impromptu/release-signing-key.pub}"
+      SLOTS_DIR="${IMP_SLOTS_DIR:-/var/lib/impromptu/slots}"
+      OWNER_USER="${IMP_OWNER_USER:-imp}"
+      OWNER_GROUP="${IMP_OWNER_GROUP:-imp}"
+
+      die() { printf '[imp-cloud-install] error: %s\n' "$*" >&2; exit 1; }
+
+      BASE_URL="${BASE_URL%/}"
+      [[ "${BASE_URL}" =~ ^https://[A-Za-z0-9._:-]+(/[A-Za-z0-9._~/-]*)?$ ]] \
+        || die "IMP_RELEASE_BASE_URL must be a strict https:// URL"
+      SEMVER_RE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+      [[ "${TAG}" != *$'\n'* && "${TAG}" =~ ${SEMVER_RE} ]] \
+        || die "IMP_RELEASE_TAG must be a pinned semver tag (vX.Y.Z[-pre])"
+
+      [[ -f "${PUBKEY}" && ! -L "${PUBKEY}" ]] \
+        || die "signing public key missing or symlink: ${PUBKEY}"
+      grep -qxF -- '-----BEGIN PUBLIC KEY-----' "${PUBKEY}" \
+        || die "signing public key is unprovisioned (no pinned Ed25519 SPKI PEM)"
+
+      case "$(uname -m)" in
+        x86_64) TRIPLE="x86_64-unknown-linux-gnu" ;;
+        aarch64) TRIPLE="aarch64-unknown-linux-gnu" ;;
+        *) die "unsupported architecture: $(uname -m)" ;;
+      esac
+
+      WORK="$(mktemp -d)"
+      STAGE=""
+      cleanup() {
+        [[ -n "${STAGE}" && -d "${STAGE}" ]] && rm -rf "${STAGE}"
+        rm -rf "${WORK}"
+      }
+      trap cleanup EXIT
+
+      openssl pkey -pubin -in "${PUBKEY}" -outform DER -out "${WORK}/pub.der" >/dev/null 2>&1 \
+        || die "invalid SPKI public key: ${PUBKEY}"
+      python3 - "${WORK}/pub.der" <<'PY' || die "signing key is not a 44-byte RFC 8410 Ed25519 SPKI key"
+      import pathlib, sys
+      der = pathlib.Path(sys.argv[1]).read_bytes()
+      if len(der) != 44 or not der.startswith(bytes.fromhex("302a300506032b6570032100")):
+        sys.exit(1)
+      PY
+
+      DL_URL="${BASE_URL}/download/${TAG}"
+      PKG_NAME="imp-${TAG}-${TRIPLE}"
+      ARCHIVE="${PKG_NAME}.tar.gz"
+      CURL_OPTS=(--proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 2 --retry-delay 2 --max-time 300)
+
+      curl "${CURL_OPTS[@]}" -o "${WORK}/SHA256SUMS" "${DL_URL}/SHA256SUMS"
+      curl "${CURL_OPTS[@]}" -o "${WORK}/SHA256SUMS.sig" "${DL_URL}/SHA256SUMS.sig"
+
+      SIG_LEN="$(wc -c < "${WORK}/SHA256SUMS.sig" | tr -d '[:space:]')"
+      [[ "${SIG_LEN}" == "64" ]] || die "SHA256SUMS.sig must be 64 raw Ed25519 bytes (got ${SIG_LEN})"
+
+      openssl pkeyutl -verify -pubin -inkey "${PUBKEY}" \
+        -rawin -in "${WORK}/SHA256SUMS" -sigfile "${WORK}/SHA256SUMS.sig" >/dev/null \
+        || die "Ed25519 signature verification failed for SHA256SUMS"
+
+      python3 - "${WORK}/SHA256SUMS" "${ARCHIVE}" "${WORK}/expected.sha256" <<'PY' \
+        || die "missing, malformed, or duplicate SHA256SUMS entry for ${ARCHIVE}"
+      import pathlib, re, sys
+      lines = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+      target = sys.argv[2]
+      pat = re.compile(r"^([0-9a-f]{64}) [ *]" + re.escape(target) + r"$")
+      hits = [m.group(1) for ln in lines if (m := pat.fullmatch(ln))]
+      if len(hits) != 1:
+        sys.exit(1)
+      pathlib.Path(sys.argv[3]).write_text(f"{hits[0]}  {target}\n", encoding="ascii")
+      PY
+
+      curl "${CURL_OPTS[@]}" -o "${WORK}/${ARCHIVE}" "${DL_URL}/${ARCHIVE}"
+      (cd "${WORK}" && sha256sum -c --strict expected.sha256 >/dev/null) \
+        || die "SHA-256 checksum mismatch for ${ARCHIVE}"
+
+      python3 - "${WORK}/${ARCHIVE}" "${PKG_NAME}" <<'PY' \
+        || die "release archive failed entry safety audit"
+      import posixpath, sys, tarfile
+      archive, pkg = sys.argv[1], sys.argv[2]
+      seen = set()
+      has_bin = False
+      with tarfile.open(archive, "r:gz") as tf:
+        members = tf.getmembers()
+        if not members:
+          sys.exit(1)
+        for m in members:
+          name = m.name
+          if not name or name.startswith("/") or "\\" in name:
+            sys.exit(1)
+          if any(ord(c) < 0x20 or ord(c) == 0x7F for c in name):
+            sys.exit(1)
+          parts = [p for p in name.rstrip("/").split("/") if p != ""]
+          if not parts or any(p in (".", "..") for p in parts) or parts[0] != pkg:
+            sys.exit(1)
+          if m.issym() or m.islnk() or not (m.isreg() or m.isdir()):
+            sys.exit(1)
+          if (m.mode & 0o7000) != 0:
+            sys.exit(1)
+          norm = posixpath.normpath(name)
+          if norm in seen:
+            sys.exit(1)
+          seen.add(norm)
+          if norm == f"{pkg}/bin/imp" and m.isreg():
+            has_bin = True
+      if not has_bin:
+        sys.exit(1)
+      PY
+
+      install -d -m 0755 "${SLOTS_DIR}"
+      STAGE="$(mktemp -d "${SLOTS_DIR}/.${TAG}.tmp.XXXXXX")"
+      (
+        umask 022
+        tar -xzf "${WORK}/${ARCHIVE}" --strip-components=1 --no-same-owner --no-same-permissions -C "${STAGE}"
+      )
+      [[ -f "${STAGE}/bin/imp" && ! -L "${STAGE}/bin/imp" ]] || die "unpacked bin/imp missing"
+      chmod 0755 "${STAGE}" "${STAGE}/bin" "${STAGE}/bin/imp"
+
+      if [[ "$(id -u)" -eq 0 ]]; then
+        chown -R "${OWNER_USER}:${OWNER_GROUP}" "${STAGE}"
+        runuser -u "${OWNER_USER}" -- "${STAGE}/bin/imp" --version >/dev/null
+      else
+        "${STAGE}/bin/imp" --version >/dev/null
+      fi
+
+      DEST="${SLOTS_DIR}/${TAG}"
+      if [[ -d "${DEST}" ]]; then
+        if [[ -f "${DEST}/bin/imp" && ! -L "${DEST}/bin/imp" ]] \
+          && cmp -s "${STAGE}/bin/imp" "${DEST}/bin/imp"; then
+          rm -rf "${STAGE}"
+          STAGE=""
+        else
+          die "existing slot ${DEST} differs from verified archive ${ARCHIVE}"
+        fi
+      else
+        mv -T "${STAGE}" "${DEST}"
+        STAGE=""
+      fi
+
+      set_slot_link() {
+        local link="$1" target="$2"
+        local tmp_link="${SLOTS_DIR}/.${link}.tmp.$$"
+        ln -sfn "${target}" "${tmp_link}"
+        if [[ "$(id -u)" -eq 0 ]]; then
+          chown -h "${OWNER_USER}:${OWNER_GROUP}" "${tmp_link}"
+        fi
+        mv -Tf "${tmp_link}" "${SLOTS_DIR}/${link}"
+      }
+
+      PREV_CURRENT=""
+      if [[ -L "${SLOTS_DIR}/current" ]]; then
+        PREV_CURRENT="$(readlink "${SLOTS_DIR}/current")"
+      fi
+      if [[ -n "${PREV_CURRENT}" && "${PREV_CURRENT}" != "${TAG}" \
+        && "${PREV_CURRENT}" != "." && "${PREV_CURRENT}" != ".." \
+        && "${PREV_CURRENT}" != */* && -d "${SLOTS_DIR}/${PREV_CURRENT}" ]]; then
+        # Upgrade: rotate prior live slot into lkg rather than clobbering with unsoaked TAG.
+        set_slot_link lkg "${PREV_CURRENT}"
+      elif [[ ! -L "${SLOTS_DIR}/lkg" || ! -d "${SLOTS_DIR}/lkg" ]]; then
+        # Initial install (or missing/dangling lkg): seed lkg to TAG.
+        set_slot_link lkg "${TAG}"
+      fi
+      set_slot_link current "${TAG}"
+
+  - path: /usr/local/libexec/impromptu-health.py
+    owner: root:root
+    permissions: '0755'
+    content: |
+      #!/usr/bin/env python3
+      """Write RAM, swap, disk, and monthly egress snapshot (specs/cloud.md §2.4)."""
+      import argparse
+      import datetime as dt
+      import json
+      import os
+      import pathlib
+      import tempfile
+      import zoneinfo
+
+      MIB = 1024 * 1024
+
+
+      def atomic_write_json(path: pathlib.Path, data: dict) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+        try:
+          os.fchmod(fd, 0o600)
+          with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+          os.replace(tmp, path)
+        except BaseException:
+          if os.path.exists(tmp):
+            os.unlink(tmp)
+          raise
+
+
+      def read_meminfo(proc_root: pathlib.Path) -> dict[str, int]:
+        out: dict[str, int] = {}
+        p = proc_root / "meminfo"
+        if not p.is_file():
+          return out
+        for line in p.read_text(encoding="utf-8").splitlines():
+          parts = line.split()
+          if len(parts) >= 2 and parts[0].endswith(":") and parts[1].isdigit():
+            out[parts[0][:-1]] = int(parts[1]) * 1024
+        return out
+
+
+      def detect_iface(proc_root: pathlib.Path, sys_net: pathlib.Path) -> str:
+        route = proc_root / "net" / "route"
+        if route.is_file():
+          for line in route.read_text(encoding="utf-8").splitlines()[1:]:
+            cols = line.split()
+            if len(cols) >= 2 and cols[1] == "00000000":
+              if cols[0] != "lo" and not cols[0].startswith("tailscale"):
+                return cols[0]
+        if sys_net.is_dir():
+          for entry in sorted(sys_net.iterdir()):
+            if entry.name != "lo" and not entry.name.startswith("tailscale"):
+              if (entry / "statistics" / "tx_bytes").is_file():
+                return entry.name
+        return ""
+
+
+      def main() -> None:
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--state-dir", default="/var/lib/impromptu")
+        ap.add_argument("--proc-root", default="/proc")
+        ap.add_argument("--sys-net", default="/sys/class/net")
+        ap.add_argument("--reboot-flag", default="/var/run/reboot-required")
+        ap.add_argument("--iface", default="")
+        ap.add_argument("--now-iso", default="")
+        args = ap.parse_args()
+
+        state_dir = pathlib.Path(args.state_dir)
+        run_dir = state_dir / "run"
+        proc_root = pathlib.Path(args.proc_root)
+        sys_net = pathlib.Path(args.sys_net)
+
+        if args.now_iso:
+          now_utc = dt.datetime.fromisoformat(args.now_iso.replace("Z", "+00:00"))
+          now_utc = now_utc.astimezone(dt.timezone.utc)
+        else:
+          now_utc = dt.datetime.now(dt.timezone.utc)
+        billing_tz = zoneinfo.ZoneInfo("America/Los_Angeles")
+        month_key = now_utc.astimezone(billing_tz).strftime("%Y-%m")
+
+        boot_path = proc_root / "sys" / "kernel" / "random" / "boot_id"
+        boot_id = boot_path.read_text(encoding="utf-8").strip() if boot_path.is_file() else "unknown"
+        iface = args.iface or detect_iface(proc_root, sys_net)
+        tx_path = sys_net / iface / "statistics" / "tx_bytes" if iface else None
+        cur_tx = int(tx_path.read_text(encoding="utf-8").strip()) if (tx_path and tx_path.is_file()) else 0
+
+        meter_path = run_dir / "egress_meter.json"
+        prev = None
+        if meter_path.is_file() and not meter_path.is_symlink():
+          try:
+            prev = json.loads(meter_path.read_text(encoding="utf-8"))
+          except (OSError, ValueError):
+            prev = None
+
+        if not isinstance(prev, dict):
+          used = cur_tx
+        elif prev.get("month") != month_key:
+          used = 0
+        elif prev.get("boot_id") != boot_id or prev.get("iface") != iface or cur_tx < int(prev.get("last_tx_bytes", 0)):
+          used = max(0, int(prev.get("egress_used_bytes", 0))) + cur_tx
+        else:
+          used = max(0, int(prev.get("egress_used_bytes", 0))) + (cur_tx - int(prev.get("last_tx_bytes", 0)))
+
+        provider = os.environ.get("IMP_CLOUD_PROVIDER", "unknown")
+        cap_mb = int(os.environ.get("IMP_EGRESS_CAP_MB", "0") or "0")
+        cap_bytes = max(0, cap_mb) * MIB
+        conserve_default = "true" if provider == "gcp" else "false"
+        conserve_enabled = os.environ.get("IMP_EGRESS_CONSERVE", conserve_default).lower() == "true"
+
+        if cap_bytes > 0:
+          warn_bytes = (cap_bytes * 750) // 1024
+          conserve_bytes = (cap_bytes * 900) // 1024
+          if used >= conserve_bytes:
+            egress_state = "conserve"
+          elif used >= warn_bytes:
+            egress_state = "warning"
+          else:
+            egress_state = "normal"
+        else:
+          warn_bytes = 0
+          conserve_bytes = 0
+          egress_state = "normal"
+
+        sampled = now_utc.isoformat().replace("+00:00", "Z")
+        meter = {
+            "schema_version": 1,
+            "billing_timezone": "America/Los_Angeles",
+            "month": month_key,
+            "boot_id": boot_id,
+            "iface": iface,
+            "last_tx_bytes": cur_tx,
+            "egress_used_bytes": used,
+            "egress_cap_bytes": cap_bytes,
+            "egress_state": egress_state,
+            "updated_at_utc": sampled,
+        }
+        atomic_write_json(meter_path, meter)
+
+        mem = read_meminfo(proc_root)
+        swaps_p = proc_root / "swaps"
+        swaps_txt = swaps_p.read_text(encoding="utf-8") if swaps_p.is_file() else ""
+        st = os.statvfs(state_dir)
+        backups_dir = state_dir / "backups"
+        last_backup = None
+        if backups_dir.is_dir():
+          mtimes = [
+              e.stat().st_mtime for e in backups_dir.iterdir()
+              if e.is_file() and not e.name.startswith(".")
+          ]
+          if mtimes:
+            last_backup = dt.datetime.fromtimestamp(max(mtimes), dt.timezone.utc).isoformat().replace("+00:00", "Z")
+
+        health = {
+            "schema_version": 1,
+            "sampled_at_utc": sampled,
+            "cloud_provider": provider,
+            "connect_mode": os.environ.get("IMP_CONNECT_MODE", "unknown"),
+            "postgres_mode": os.environ.get("IMP_POSTGRES_MODE", "local"),
+            "free_tier_expires_months": int(os.environ.get("IMP_FREE_TIER_EXPIRES_MONTHS", "0") or "0"),
+            "deployed_at_utc": os.environ.get("IMP_DEPLOYED_AT_UTC", "") or None,
+            "mem_total_bytes": mem.get("MemTotal", 0),
+            "mem_available_bytes": mem.get("MemAvailable", 0),
+            "swap_total_bytes": mem.get("SwapTotal", 0),
+            "swap_free_bytes": mem.get("SwapFree", 0),
+            "zram_active": "/dev/zram0" in swaps_txt,
+            "swapfile_active": "/var/swap/impromptu.swap" in swaps_txt,
+            "disk_total_bytes": st.f_frsize * st.f_blocks,
+            "disk_free_bytes": st.f_frsize * st.f_bavail,
+            "egress_used_bytes": used,
+            "egress_cap_bytes": cap_bytes,
+            "egress_warning_bytes": warn_bytes,
+            "egress_conserve_bytes": conserve_bytes,
+            "egress_state": egress_state,
+            "egress_conserve_enabled": conserve_enabled,
+            "reboot_required": pathlib.Path(args.reboot_flag).exists(),
+            "last_backup_utc": last_backup,
+        }
+        atomic_write_json(run_dir / "cloud_health.json", health)
+
+
+      if __name__ == "__main__":
+        main()
+
+  - path: /usr/local/libexec/impromptu-bootstrap.sh
+    owner: root:root
+    permissions: '0755'
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      set +x
+      umask 077
+
+      BOOT_DIR="/run/impromptu-bootstrap"
+      STATE_DIR="/var/lib/impromptu"
+      ENV_FILE="/etc/impromptu/cloud-provider.env"
+      PG_ENV="${STATE_DIR}/config/postgres.env"
+      CFG_FILE="${STATE_DIR}/config/config.toml"
+      IMP_BIN="${STATE_DIR}/slots/current/bin/imp"
+      CFN_SIGNALED=0
+
+      log() { printf '[imp-cloud] %s\n' "$*"; }
+      die() { printf '[imp-cloud] error: %s\n' "$*" >&2; exit 1; }
+
+      cfn_signal() {
+        local status="$1" reason="$2" data_file="${3:-}"
+        [[ -s "${BOOT_DIR}/cfn.url" && "${CFN_SIGNALED}" -eq 0 ]] || return 0
+        python3 - "${status}" "${reason}" "${data_file}" "${BOOT_DIR}/cfn.url" \
+          "${BOOT_DIR}/cfn-signal.json" "${BOOT_DIR}/cfn-curl.cfg" <<'PY'
+      import json, pathlib, sys
+      status, reason, data_file, url_p, body_p, cfg_p = sys.argv[1:7]
+      url = pathlib.Path(url_p).read_text(encoding="utf-8").strip()
+      if not url.startswith("https://") or any(c in url for c in '\r\n"\\'):
+        sys.exit(1)
+      data = pathlib.Path(data_file).read_text(encoding="utf-8").strip() if data_file else ""
+      payload = {"Status": status, "Reason": reason, "UniqueId": "workbench_url", "Data": data}
+      pathlib.Path(body_p).write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+      pathlib.Path(cfg_p).write_text(f'url = "{url}"\n', encoding="utf-8")
+      PY
+        curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsS -X PUT \
+          -H 'Content-Type:' --data-binary "@${BOOT_DIR}/cfn-signal.json" \
+          -K "${BOOT_DIR}/cfn-curl.cfg" >/dev/null
+        CFN_SIGNALED=1
+      }
+
+      cleanup() {
+        local rc=$?
+        if [[ "${rc}" -ne 0 ]]; then
+          cfn_signal "FAILURE" "Impromptu bootstrap failed (inspect /var/log/cloud-init-output.log)" "" || true
+        fi
+        if [[ -d "${BOOT_DIR}" ]]; then
+          find "${BOOT_DIR}" -type f -exec shred -u {} + 2>/dev/null || true
+          rm -rf "${BOOT_DIR}"
+        fi
+        chmod 0600 /var/log/cloud-init*.log 2>/dev/null || true
+      }
+      trap cleanup EXIT
+
+      # 1. Verify glibc >= 2.39 (Ubuntu 24.04 LTS).
+      GLIBC_VER="$(getconf GNU_LIBC_VERSION | awk '{print $2}')"
+      GLIBC_MAJ="${GLIBC_VER%%.*}"
+      GLIBC_MIN="${GLIBC_VER#*.}"
+      GLIBC_MIN="${GLIBC_MIN%%.*}"
+      if (( GLIBC_MAJ < 2 || (GLIBC_MAJ == 2 && GLIBC_MIN < 39) )); then
+        die "requires glibc >= 2.39 (found ${GLIBC_VER})"
+      fi
+
+      # 2. Validate and normalize cloud-provider.env without executing untrusted input.
+      python3 - "${ENV_FILE}" "${BOOT_DIR}/domain.txt" "${BOOT_DIR}/ts-owner.txt" <<'PY'
+      import datetime as dt, os, pathlib, re, sys
+      env_p, dom_p, own_p = map(pathlib.Path, sys.argv[1:4])
+      kv = {}
+      for ln in env_p.read_text(encoding="utf-8").splitlines():
+        if not ln.strip() or ln.startswith("#"):
+          continue
+        k, v = ln.split("=", 1)
+        kv[k.strip()] = v.strip()
+      assert kv.get("IMP_CLOUD_PROVIDER") in ("aws", "gcp", "azure")
+      assert kv.get("IMP_CONNECT_MODE") in ("tailscale", "pairing")
+      assert kv.get("IMP_POSTGRES_MODE") in ("local", "rds", "flexible", "external")
+      assert kv.get("IMP_DISK_CLASS") in ("ssd", "hdd")
+      assert kv.get("IMP_EGRESS_CONSERVE", "false") in ("true", "false")
+      assert kv.get("IMP_ADMIN_SSH_KEY_PROVIDED", "false") in ("true", "false")
+      assert re.fullmatch(r"[0-9]{1,7}", kv.get("IMP_EGRESS_CAP_MB", "0"))
+      assert re.fullmatch(r"[0-9]{1,3}", kv.get("IMP_FREE_TIER_EXPIRES_MONTHS", "0"))
+      assert re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?", kv.get("IMP_TS_HOSTNAME", "imp"))
+      assert re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?", kv.get("IMP_RELEASE_TAG", ""))
+      assert re.fullmatch(r"https://[A-Za-z0-9._:-]+(/[A-Za-z0-9._~/-]*)?", kv.get("IMP_RELEASE_BASE_URL", ""))
+      for fk, pat in (
+          ("IMP_DB_HOST", r"^$|^[A-Za-z0-9.-]{1,253}$"),
+          ("IMP_DB_PORT", r"^[0-9]{1,5}$"),
+          ("IMP_DB_NAME", r"^[A-Za-z_][A-Za-z0-9_]{0,62}$"),
+          ("IMP_DB_USER", r"^[A-Za-z_][A-Za-z0-9_]{0,62}$"),
+          ("IMP_CLOUD_BUNDLE_SHA256", r"^$|^[0-9a-f]{64}$"),
+      ):
+        assert re.fullmatch(pat, kv.get(fk, "")), fk
+      dom = dom_p.read_text(encoding="utf-8").strip() if dom_p.is_file() else kv.get("IMP_PUBLIC_DOMAIN", "")
+      if dom:
+        assert re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+", dom) and len(dom) <= 253
+      own = own_p.read_text(encoding="utf-8").strip().lower() if own_p.is_file() else kv.get("IMP_TAILSCALE_OWNER_LOGIN", "")
+      if own:
+        assert len(own) <= 254 and ".." not in own and own.count("@") == 1
+        loc, hst = own.split("@", 1)
+        assert loc and not loc.startswith(".") and not loc.endswith(".")
+        assert re.fullmatch(r"[a-z0-9._%+-]+", loc)
+        assert all(re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?", lbl) for lbl in hst.split("."))
+      kv["IMP_PUBLIC_DOMAIN"] = dom
+      kv["IMP_TAILSCALE_OWNER_LOGIN"] = own
+      if not kv.get("IMP_DEPLOYED_AT_UTC"):
+        kv["IMP_DEPLOYED_AT_UTC"] = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+      tmp = env_p.with_suffix(".env.tmp")
+      tmp.write_text("".join(f"{k}={kv[k]}\n" for k in sorted(kv)), encoding="utf-8")
+      os.chmod(tmp, 0o644)
+      os.replace(tmp, env_p)
+      PY
+      # shellcheck source=/dev/null
+      set -a; . "${ENV_FILE}"; set +a
+
+      # 3. Remove Azure discarded placeholder SSH key and disable sshd when unused.
+      if [[ "${IMP_CLOUD_PROVIDER}" == "azure" && "${IMP_ADMIN_SSH_KEY_PROVIDED}" != "true" ]]; then
+        admin_home="$(getent passwd impadmin | cut -d: -f6 || true)"
+        if [[ -n "${admin_home}" && -f "${admin_home}/.ssh/authorized_keys" ]]; then
+          rm -f "${admin_home}/.ssh/authorized_keys"
+        fi
+        passwd -l impadmin >/dev/null 2>&1 || true
+        systemctl disable --now ssh.socket ssh.service >/dev/null 2>&1 || true
+        systemctl mask ssh.socket ssh.service >/dev/null 2>&1 || true
+      fi
+
+      # 4. Sysctl, journald, reclaim idle RAM, and tiered swap BEFORE apt-get.
+      sysctl --system >/dev/null 2>&1 || true
+      systemctl restart systemd-journald >/dev/null 2>&1 || true
+      for unit in snapd.socket snapd.service snapd.seeded.service multipathd.socket multipathd.service ModemManager.service packagekit.service; do
+        systemctl disable --now "${unit}" >/dev/null 2>&1 || true
+        systemctl mask "${unit}" >/dev/null 2>&1 || true
+      done
+
+      if ! grep -q '^/dev/zram0 ' /proc/swaps 2>/dev/null; then
+        if modprobe zram num_devices=1 2>/dev/null && [[ -b /dev/zram0 ]]; then
+          echo zstd > /sys/block/zram0/comp_algorithm 2>/dev/null || true
+          echo 268435456 > /sys/block/zram0/disksize
+          mkswap /dev/zram0 >/dev/null
+          swapon --priority 100 /dev/zram0
+        fi
+      fi
+
+      SWAP_FILE="/var/swap/impromptu.swap"
+      install -d -o root -g root -m 0700 /var/swap
+      if [[ ! -f "${SWAP_FILE}" ]]; then
+        dd if=/dev/zero of="${SWAP_FILE}.tmp" bs=1M count=2048 status=none
+        chown root:root "${SWAP_FILE}.tmp"
+        chmod 0600 "${SWAP_FILE}.tmp"
+        mkswap "${SWAP_FILE}.tmp" >/dev/null
+        mv -f "${SWAP_FILE}.tmp" "${SWAP_FILE}"
+      else
+        chown root:root "${SWAP_FILE}"
+        chmod 0600 "${SWAP_FILE}"
+      fi
+      if ! grep -q "^${SWAP_FILE} " /proc/swaps 2>/dev/null; then
+        swapon --priority 10 "${SWAP_FILE}"
+      fi
+      if ! grep -q "^${SWAP_FILE}[[:space:]]" /etc/fstab; then
+        printf '%s none swap sw,pri=10 0 0\n' "${SWAP_FILE}" >> /etc/fstab
+      fi
+
+      # 5. Install minimal runtime packages (zero compilers or build toolchains).
+      export DEBIAN_FRONTEND=noninteractive
+      PKGS=(ca-certificates curl gnupg nftables openssl python3 tzdata ufw unattended-upgrades zram-tools postgresql-client-16)
+      if [[ "${IMP_POSTGRES_MODE}" == "local" ]]; then
+        PKGS+=(postgresql-16)
+      fi
+      (
+        umask 022
+        apt-get update -qq
+        apt-get install -y --no-install-recommends \
+          -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
+          "${PKGS[@]}"
+        install -d -m 0755 /usr/share/keyrings
+        if [[ "${IMP_CONNECT_MODE}" == "tailscale" ]]; then
+          curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
+            https://pkgs.tailscale.com/stable/ubuntu/noble.noarmor.gpg \
+            -o /usr/share/keyrings/tailscale-archive-keyring.gpg
+          chmod 0644 /usr/share/keyrings/tailscale-archive-keyring.gpg
+          printf 'deb [signed-by=/usr/share/keyrings/tailscale-archive-keyring.gpg] https://pkgs.tailscale.com/stable/ubuntu noble main\n' \
+            > /etc/apt/sources.list.d/tailscale.list
+          apt-get update -qq
+          apt-get install -y --no-install-recommends tailscale
+        else
+          curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
+            https://dl.cloudsmith.io/public/caddy/stable/gpg.key \
+            | gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+          chmod 0644 /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+          printf 'deb [signed-by=/usr/share/keyrings/caddy-stable-archive-keyring.gpg] https://dl.cloudsmith.io/public/caddy/stable/deb/debian any-version main\n' \
+            > /etc/apt/sources.list.d/caddy-stable.list
+          apt-get update -qq
+          apt-get install -y --no-install-recommends caddy
+        fi
+        apt-get clean
+      )
+      systemctl enable zramswap.service unattended-upgrades.service >/dev/null 2>&1 || true
+
+      # 6. Host firewall (ufw default-deny + IMDS/WireServer nftables guard).
+      ufw --force reset >/dev/null
+      ufw default deny incoming >/dev/null
+      ufw default allow outgoing >/dev/null
+      if [[ "${IMP_CONNECT_MODE}" == "pairing" ]]; then
+        ufw allow 80/tcp >/dev/null
+        ufw allow 443/tcp >/dev/null
+      fi
+      ufw --force enable >/dev/null
+      systemctl daemon-reload
+      systemctl enable --now impromptu-imds-guard.service
+
+      # 7. Idempotent persistent data mount at /var/lib/impromptu.
+      install -d -m 0751 "${STATE_DIR}"
+      if ! mountpoint -q "${STATE_DIR}"; then
+        DATA_DEV="$(blkid -L impromptu-data 2>/dev/null || true)"
+        if [[ -z "${DATA_DEV}" ]]; then
+          ROOT_PK="$(lsblk -no PKNAME "$(findmnt -no SOURCE /)" 2>/dev/null | head -n1 || true)"
+          while read -r name size ro type; do
+            [[ "${type}" == "disk" && "${ro}" == "0" && "${name}" != "${ROOT_PK}" ]] || continue
+            [[ "${name}" == loop* || "${name}" == zram* ]] && continue
+            (( size >= 8589934592 )) || continue
+            cand="/dev/${name}"
+            [[ -z "$(lsblk -no MOUNTPOINT "${cand}" | tr -d '[:space:]')" ]] || continue
+            [[ "$(lsblk -no NAME "${cand}" | wc -l | tr -d '[:space:]')" == "1" ]] || continue
+            if ! blkid "${cand}" >/dev/null 2>&1; then
+              DATA_DEV="${cand}"
+              break
+            fi
+          done < <(lsblk -bdno NAME,SIZE,RO,TYPE)
+        fi
+        if [[ -n "${DATA_DEV}" ]]; then
+          if ! blkid "${DATA_DEV}" >/dev/null 2>&1; then
+            mkfs.ext4 -q -L impromptu-data "${DATA_DEV}"
+          fi
+          if ! grep -q 'LABEL=impromptu-data[[:space:]]' /etc/fstab; then
+            printf 'LABEL=impromptu-data %s ext4 defaults,noatime,nofail 0 2\n' "${STATE_DIR}" >> /etc/fstab
+          fi
+          mount "${STATE_DIR}"
+        fi
+      fi
+
+      # 8. Dedicated non-root imp:imp user and persistent directory layout.
+      if ! id -u imp >/dev/null 2>&1; then
+        useradd --system --user-group --home-dir "${STATE_DIR}" --no-create-home --shell /usr/sbin/nologin imp
+      fi
+      chown imp:imp "${STATE_DIR}"
+      chmod 0751 "${STATE_DIR}"
+      for d in config auth secrets provider-homes backups workspaces workspaces/attachments run run/state; do
+        install -d -o imp -g imp -m 0700 "${STATE_DIR}/${d}"
+      done
+      for p in claude codex agy gemini opencode; do
+        install -d -o imp -g imp -m 0700 "${STATE_DIR}/provider-homes/${p}"
+      done
+      for d in cli-bin slots; do
+        install -d -o imp -g imp -m 0755 "${STATE_DIR}/${d}"
+      done
+
+      # 9. PostgreSQL 16 bootstrap (local tuned, RDS, Azure Flexible, or external).
+      write_pg_env() {
+        local src="$1" tmp="${PG_ENV}.tmp.$$"
+        install -o imp -g imp -m 0600 "${src}" "${tmp}"
+        mv -f "${tmp}" "${PG_ENV}"
+      }
+      gen_pw() { openssl rand -base64 32 | tr '+/' '-_' | tr -d '=\n'; }
+
+      if [[ "${IMP_POSTGRES_MODE}" == "local" ]]; then
+        PG_DATA="${STATE_DIR}/postgresql/16/main"
+        systemctl stop postgresql@16-main.service >/dev/null 2>&1 || true
+        install -d -o postgres -g postgres -m 0700 \
+          "${STATE_DIR}/postgresql" "${STATE_DIR}/postgresql/16" "${PG_DATA}"
+        if [[ ! -f "${PG_DATA}/PG_VERSION" ]]; then
+          runuser -u postgres -- /usr/lib/postgresql/16/bin/initdb \
+            -D "${PG_DATA}" --encoding=UTF8 --locale-provider=libc \
+            --lc-collate=C.UTF-8 --lc-ctype=C.UTF-8 \
+            --auth-local=peer --auth-host=scram-sha-256 >/dev/null
+        fi
+        PG_CONF="/etc/postgresql/16/main/conf.d/99-impromptu-1gib.conf"
+        install -d -o postgres -g postgres -m 0755 /etc/postgresql/16/main/conf.d
+        {
+          cat /etc/impromptu/postgresql-1gib.conf
+          printf "\ndata_directory = '%s'\n" "${PG_DATA}"
+          if [[ "${IMP_DISK_CLASS}" == "ssd" ]]; then
+            printf 'random_page_cost = 1.1\neffective_io_concurrency = 200\n'
+          else
+            printf 'random_page_cost = 2.0\neffective_io_concurrency = 2\n'
+          fi
+        } > "${PG_CONF}.tmp"
+        chown postgres:postgres "${PG_CONF}.tmp"
+        chmod 0644 "${PG_CONF}.tmp"
+        mv -f "${PG_CONF}.tmp" "${PG_CONF}"
+
+        PG_HBA="/etc/postgresql/16/main/pg_hba.conf"
+        printf 'local all postgres peer\nhost impromptu impromptu 127.0.0.1/32 scram-sha-256\n' > "${PG_HBA}.tmp"
+        chown postgres:postgres "${PG_HBA}.tmp"
+        chmod 0640 "${PG_HBA}.tmp"
+        mv -f "${PG_HBA}.tmp" "${PG_HBA}"
+
+        install -d -m 0755 /etc/systemd/system/impromptu.service.d
+        printf '[Unit]\nRequires=postgresql@16-main.service\nAfter=postgresql@16-main.service\n' \
+          > /etc/systemd/system/impromptu.service.d/10-local-postgres.conf
+        chmod 0644 /etc/systemd/system/impromptu.service.d/10-local-postgres.conf
+        systemctl daemon-reload
+        systemctl enable --now postgresql@16-main.service
+
+        if [[ ! -f "${PG_ENV}" ]]; then
+          PW="$(gen_pw)"
+          printf "DO \$\$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'impromptu') THEN CREATE ROLE impromptu LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION PASSWORD '%s'; ELSE ALTER ROLE impromptu WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION PASSWORD '%s'; END IF; END \$\$;\n" \
+            "${PW}" "${PW}" | runuser -u postgres -- psql -v ON_ERROR_STOP=1 -q >/dev/null
+          if ! runuser -u postgres -- psql -tAc "SELECT 1 FROM pg_database WHERE datname = 'impromptu'" | grep -qx 1; then
+            runuser -u postgres -- psql -v ON_ERROR_STOP=1 -q \
+              -c "CREATE DATABASE impromptu OWNER impromptu TEMPLATE template0 ENCODING 'UTF8' LOCALE_PROVIDER libc LC_COLLATE 'C.UTF-8' LC_CTYPE 'C.UTF-8';" >/dev/null
+          fi
+          printf 'IMP_POSTGRES_URL=postgres://impromptu:%s@127.0.0.1:5432/impromptu?sslmode=disable\n' \
+            "${PW}" > "${BOOT_DIR}/pg.env"
+          unset PW
+          write_pg_env "${BOOT_DIR}/pg.env"
+        fi
+      else
+        systemctl disable --now postgresql@16-main.service postgresql.service >/dev/null 2>&1 || true
+        systemctl mask postgresql@16-main.service postgresql.service >/dev/null 2>&1 || true
+        rm -f /etc/systemd/system/impromptu.service.d/10-local-postgres.conf
+        systemctl daemon-reload
+
+        if [[ "${IMP_POSTGRES_MODE}" == "rds" || "${IMP_POSTGRES_MODE}" == "flexible" ]]; then
+          [[ -n "${IMP_DB_HOST}" ]] || die "IMP_DB_HOST required for ${IMP_POSTGRES_MODE}"
+          if [[ "${IMP_POSTGRES_MODE}" == "rds" ]]; then
+            CA_PATH="/etc/impromptu/aws-rds-global-bundle.pem"
+            curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
+              https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem \
+              -o "${CA_PATH}.tmp"
+            chmod 0644 "${CA_PATH}.tmp"
+            mv -f "${CA_PATH}.tmp" "${CA_PATH}"
+          else
+            CA_PATH="/etc/ssl/certs/DigiCert_Global_Root_G2.pem"
+            [[ -r "${CA_PATH}" ]] || die "missing DigiCert Global Root G2 CA bundle: ${CA_PATH}"
+          fi
+          if [[ ! -f "${PG_ENV}" ]]; then
+            [[ -s "${BOOT_DIR}/db.pass" ]] || die "missing bootstrap database password"
+            NEW_PW="$(gen_pw)"
+            python3 - "${IMP_DB_HOST}" "${IMP_DB_PORT}" "${IMP_DB_NAME}" "${IMP_DB_USER}" \
+              "${BOOT_DIR}/db.pass" "${BOOT_DIR}/pgpass" <<'PY'
+      import pathlib, sys
+      host, port, db, user, pw_p, out_p = sys.argv[1:7]
+      pw = pathlib.Path(pw_p).read_text(encoding="utf-8").rstrip("\r\n")
+      esc = lambda s: s.replace("\\", "\\\\").replace(":", "\\:")
+      pathlib.Path(out_p).write_text(f"{esc(host)}:{esc(port)}:{esc(db)}:{esc(user)}:{esc(pw)}\n", encoding="utf-8")
+      PY
+            chmod 0600 "${BOOT_DIR}/pgpass"
+            for _ in $(seq 1 30); do
+              if pg_isready -h "${IMP_DB_HOST}" -p "${IMP_DB_PORT}" -t 2 >/dev/null 2>&1; then
+                break
+              fi
+              sleep 2
+            done
+            # Rotate initial bootstrap password so UserData/customData cannot reuse it.
+            printf 'ALTER ROLE "%s" WITH PASSWORD '\''%s'\'';\n' "${IMP_DB_USER}" "${NEW_PW}" \
+              | PGPASSFILE="${BOOT_DIR}/pgpass" PGSSLMODE=verify-full PGSSLROOTCERT="${CA_PATH}" \
+                psql -h "${IMP_DB_HOST}" -p "${IMP_DB_PORT}" -U "${IMP_DB_USER}" -d "${IMP_DB_NAME}" \
+                -v ON_ERROR_STOP=1 -q >/dev/null
+            printf 'IMP_POSTGRES_URL=postgres://%s:%s@%s:%s/%s?sslmode=verify-full&sslrootcert=%s\n' \
+              "${IMP_DB_USER}" "${NEW_PW}" "${IMP_DB_HOST}" "${IMP_DB_PORT}" "${IMP_DB_NAME}" "${CA_PATH}" \
+              > "${BOOT_DIR}/pg.env"
+            unset NEW_PW
+            write_pg_env "${BOOT_DIR}/pg.env"
+          fi
+        elif [[ ! -f "${PG_ENV}" ]]; then
+          [[ -s "${BOOT_DIR}/db.url" ]] || die "missing external DATABASE_URL"
+          python3 - "${BOOT_DIR}/db.url" "${BOOT_DIR}/pg.env" <<'PY' \
+            || die "external DATABASE_URL must be postgres(ql):// with sslmode=require|verify-ca|verify-full"
+      import pathlib, sys, urllib.parse
+      raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").strip()
+      if not raw or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in raw):
+        sys.exit(1)
+      u = urllib.parse.urlsplit(raw)
+      if u.scheme not in ("postgres", "postgresql") or not u.hostname:
+        sys.exit(1)
+      qs = urllib.parse.parse_qs(u.query, keep_blank_values=True)
+      modes = qs.get("sslmode", [])
+      if len(modes) != 1 or modes[0] not in ("require", "verify-ca", "verify-full"):
+        sys.exit(1)
+      pathlib.Path(sys.argv[2]).write_text(f"IMP_POSTGRES_URL={raw}\n", encoding="utf-8")
+      PY
+          write_pg_env "${BOOT_DIR}/pg.env"
+        fi
+      fi
+      for sf in db.pass db.url pgpass pg.env; do
+        [[ -f "${BOOT_DIR}/${sf}" ]] && shred -u "${BOOT_DIR}/${sf}"
+      done
+
+      # 10. Verify Ed25519 SHA256SUMS.sig + SHA-256 and install pre-built imp binary.
+      /usr/local/libexec/impromptu-install-release.sh
+
+      # 11. Render credential-free 0600 config.toml matching strict parsers.
+      write_config() {
+        local pub_url="${1:-}"
+        python3 - "${CFG_FILE}" "${IMP_CONNECT_MODE}" "${IMP_TAILSCALE_OWNER_LOGIN}" \
+          "${IMP_RELEASE_BASE_URL}" "${pub_url}" <<'PY'
+      import json, os, pathlib, sys
+      cfg_p = pathlib.Path(sys.argv[1])
+      mode, owner, base_url, pub_url = sys.argv[2:6]
+      is_ts = mode == "tailscale"
+      lines = [
+          "[store]",
+          'backend = "postgres"',
+          "",
+          "[store.postgres]",
+          'schema = "public"',
+          'scope = "default"',
+          "max_connections = 8",
+          "statement_cache_capacity = 64",
+          "listen = true",
+          "",
+          "[store.http]",
+          'bind = "127.0.0.1:7710"',
+          'trusted_proxies = ["127.0.0.1/32"]',
+          "allow_remote = false",
+          "allow_funnel = false",
+          f"enable_tailscale_probe = {'true' if is_ts else 'false'}",
+          "sse_ring_capacity = 256",
+      ]
+      if pub_url:
+        lines.append(f"public_url = {json.dumps(pub_url)}")
+      if is_ts:
+        allow = [owner] if owner else []
+        lines += [
+            "",
+            "[store.http.auth.tailscale]",
+            "identity_auth = true",
+            'serve_socket = "/var/lib/impromptu/run/tailscale-ui.sock"',
+            'tailscaled_socket = "/var/run/tailscale/tailscaled.sock"',
+            "expected_daemon_uid = 0",
+            f"owner_login = {json.dumps(owner)}",
+            "auto_claim_owner = true",
+            f"allow_users = {json.dumps(allow)}",
+        ]
+      lines += [
+          "",
+          "[ui]",
+          "enabled = true",
+          'bind = "127.0.0.1"',
+          "port = 7700",
+          "allow_remote = false",
+          "allow_unauthenticated = false",
+          "device_auth = true",
+          'auth_dir = "/var/lib/impromptu/auth"',
+          'trusted_proxies = ["127.0.0.1/32"]',
+          "allow_funnel = false",
+          "hot_reload = false",
+      ]
+      if pub_url:
+        lines.append(f"public_url = {json.dumps(pub_url)}")
+      lines += [
+          "",
+          "[upgrade]",
+          'mode = "release_artifact"',
+          'channel = "stable"',
+          f"release_base_url = {json.dumps(base_url)}",
+          'signing_pubkey_path = "/etc/impromptu/release-signing-key.pub"',
+          "allow_source_build = false",
+          "allow_remote = true",
+          "retain_slots = 3",
+          "max_staging_disk_mb = 512",
+          "pre_migrate_backup = true",
+          "",
+      ]
+      tmp = cfg_p.with_suffix(".toml.tmp")
+      tmp.write_text("\n".join(lines), encoding="utf-8")
+      os.chmod(tmp, 0o600)
+      os.replace(tmp, cfg_p)
+      PY
+        chown imp:imp "${CFG_FILE}"
+        chmod 0600 "${CFG_FILE}"
+      }
+
+      CFG_CREATED=0
+      if [[ ! -f "${CFG_FILE}" ]]; then
+        write_config ""
+        CFG_CREATED=1
+      fi
+
+      wait_readyz() {
+        local url="$1" attempts="$2" delay="$3" resolve_host="${4:-}" i
+        local -a extra=()
+        if [[ -n "${resolve_host}" ]]; then
+          extra=(--resolve "${resolve_host}:443:127.0.0.1")
+        fi
+        for (( i = 1; i <= attempts; i++ )); do
+          if [[ "${url}" == https://* ]]; then
+            if curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsS --max-time 5 "${extra[@]}" "${url}" >/dev/null 2>&1; then
+              return 0
+            fi
+          elif curl -fsS --max-time 5 "${url}" >/dev/null 2>&1; then
+            return 0
+          fi
+          sleep "${delay}"
+        done
+        return 1
+      }
+
+      # 12. Start Impromptu triad and timers.
+      systemctl daemon-reload
+      systemctl enable --now impromptu.service impromptu-backup.timer impromptu-health.timer
+      wait_readyz "http://127.0.0.1:7700/readyz" 60 2 || die "local /readyz did not reach 200"
+
+      fetch_public_ipv4() {
+        local ip="" tok=""
+        case "${IMP_CLOUD_PROVIDER}" in
+          aws)
+            tok="$(curl -fsS -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' http://169.254.169.254/latest/api/token)"
+            printf 'header = "X-aws-ec2-metadata-token: %s"\n' "${tok}" > "${BOOT_DIR}/imds.cfg"
+            unset tok
+            ip="$(curl -fsS -K "${BOOT_DIR}/imds.cfg" http://169.254.169.254/latest/meta-data/public-ipv4)"
+            shred -u "${BOOT_DIR}/imds.cfg"
+            ;;
+          gcp)
+            ip="$(curl -fsS -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/instance/network-interfaces/0/access-configs/0/external-ip)"
+            ;;
+          azure)
+            ip="$(curl -fsS -H 'Metadata: true' 'http://169.254.169.254/metadata/instance/network/interface/0/ipv4/ipAddress/0/publicIpAddress?api-version=2021-02-01&format=text')"
+            ;;
+        esac
+        [[ "${ip}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || die "failed to resolve valid public IPv4"
+        printf '%s\n' "${ip}"
+      }
+
+      gcp_put_guest_attr() {
+        local key="$1" file="$2"
+        curl -fsS -X PUT -H 'Metadata-Flavor: Google' --data-binary "@${file}" \
+          "http://metadata.google.internal/computeMetadata/v1/instance/guest-attributes/impromptu/${key}" >/dev/null
+      }
+
+      # 13. Zero-SSH ingress: Mode A (Tailscale, 0 ports) or Mode B (Caddy Auto-TLS + pairing).
+      if [[ "${IMP_CONNECT_MODE}" == "tailscale" ]]; then
+        systemctl disable --now caddy.service >/dev/null 2>&1 || true
+        systemctl enable --now tailscaled.service
+        if [[ -s "${BOOT_DIR}/ts.key" ]]; then
+          chmod 0600 "${BOOT_DIR}/ts.key"
+          tailscale up \
+            --auth-key="file:${BOOT_DIR}/ts.key" \
+            --hostname="${IMP_TS_HOSTNAME:-imp}" \
+            --ssh=false \
+            --accept-routes=false
+          shred -u "${BOOT_DIR}/ts.key"
+        elif [[ "$(tailscale status --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("BackendState",""))' 2>/dev/null || true)" != "Running" ]]; then
+          die "TailscaleAuthKey is required in tailscale mode"
+        fi
+        tailscale funnel --https=443 off >/dev/null 2>&1 || true
+
+        TS_DNS="$(tailscale status --json | python3 -c 'import json,sys; print((json.load(sys.stdin).get("Self",{}).get("DNSName") or "").rstrip("."))')"
+        [[ -n "${TS_DNS}" ]] || TS_DNS="${IMP_TS_HOSTNAME}.ts.net"
+        TS_URL="https://${TS_DNS}"
+        if [[ "${CFG_CREATED}" -eq 1 ]]; then
+          write_config "${TS_URL}"
+          systemctl restart impromptu.service
+          wait_readyz "http://127.0.0.1:7700/readyz" 60 2 || die "local /readyz failed after public_url update"
+        fi
+
+        SERVE_OK=0
+        for _ in 1 2 3 4 5 6; do
+          if tailscale serve --bg --https=443 "unix:${STATE_DIR}/run/tailscale-ui.sock" >/dev/null 2>&1; then
+            SERVE_OK=1
+            break
+          fi
+          sleep 5
+        done
+        if [[ "${SERVE_OK}" -eq 0 ]]; then
+          printf '{"state":"https_or_magicdns_disabled","action_url":"https://login.tailscale.com/admin/dns"}\n' \
+            > "${STATE_DIR}/run/remote_access_state.json"
+          chown imp:imp "${STATE_DIR}/run/remote_access_state.json"
+          chmod 0600 "${STATE_DIR}/run/remote_access_state.json"
+          systemd-run --unit=impromptu-ts-serve-retry --on-active=30s --on-unit-active=60s \
+            /usr/bin/tailscale serve --bg --https=443 "unix:${STATE_DIR}/run/tailscale-ui.sock" >/dev/null 2>&1 || true
+          log "Enable MagicDNS and HTTPS certificates at https://login.tailscale.com/admin/dns"
+        fi
+        printf '%s\n' "${TS_URL}" > "${BOOT_DIR}/out.url"
+        case "${IMP_CLOUD_PROVIDER}" in
+          aws) cfn_signal "SUCCESS" "Impromptu ready (Tailscale)" "${BOOT_DIR}/out.url" ;;
+          gcp) gcp_put_guest_attr "workbench_url" "${BOOT_DIR}/out.url" ;;
+          azure) log "Tailscale Workbench URL: ${TS_URL}" ;;
+        esac
+      else
+        systemctl disable --now tailscaled.service >/dev/null 2>&1 || true
+        try_caddy_host() {
+          local host="$1" issuer="$2" attempts="$3"
+          python3 - /etc/impromptu/Caddyfile.tmpl /etc/caddy/Caddyfile "${host}" "${issuer}" <<'PY'
+      import os, pathlib, sys
+      tmpl, out, host, issuer = sys.argv[1:5]
+      txt = pathlib.Path(tmpl).read_text(encoding="utf-8")
+      txt = txt.replace("{{IMP_CADDY_HOST}}", host).replace("{{IMP_CADDY_TLS_ISSUER}}", issuer)
+      tmp = pathlib.Path(out + ".tmp")
+      tmp.write_text(txt, encoding="utf-8")
+      os.chmod(tmp, 0o644)
+      os.replace(tmp, out)
+      PY
+          caddy validate --config /etc/caddy/Caddyfile >/dev/null 2>&1 || return 1
+          systemctl enable caddy.service >/dev/null 2>&1
+          systemctl restart caddy.service
+          wait_readyz "https://${host}/readyz" "${attempts}" 3 "${host}"
+        }
+
+        ACTIVE_HOST=""
+        if [[ -n "${IMP_PUBLIC_DOMAIN}" ]]; then
+          if try_caddy_host "${IMP_PUBLIC_DOMAIN}" "" 60; then
+            ACTIVE_HOST="${IMP_PUBLIC_DOMAIN}"
+          fi
+        else
+          PUB_IP="$(fetch_public_ipv4)"
+          if try_caddy_host "${PUB_IP}" $'issuer acme {\n      profile shortlived\n    }' 15; then
+            ACTIVE_HOST="${PUB_IP}"
+          else
+            SSLIP_HOST="${PUB_IP//./-}.sslip.io"
+            if try_caddy_host "${SSLIP_HOST}" "" 60; then
+              ACTIVE_HOST="${SSLIP_HOST}"
+            fi
+          fi
+        fi
+        [[ -n "${ACTIVE_HOST}" ]] || die "ACME TLS issuance failed; refusing plain-HTTP pairing fallback"
+
+        if [[ "${CFG_CREATED}" -eq 1 ]]; then
+          write_config "https://${ACTIVE_HOST}"
+          systemctl restart impromptu.service
+          wait_readyz "https://${ACTIVE_HOST}/readyz" 40 2 "${ACTIVE_HOST}" || die "HTTPS /readyz failed after public_url update"
+        fi
+
+        runuser -u imp -- "${IMP_BIN}" pair create --cloud-bootstrap --ttl 900 \
+          --config "${CFG_FILE}" > "${BOOT_DIR}/pair.out"
+        python3 - "${BOOT_DIR}/pair.out" "${ACTIVE_HOST}" "${BOOT_DIR}/pair.url" <<'PY' \
+          || die "invalid cloud bootstrap pairing token output"
+      import pathlib, re, sys
+      raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").strip()
+      host = sys.argv[2]
+      m = re.search(r"[?#]pair=([A-Za-z0-9_-]{43})(?:$|\s)", raw)
+      if m:
+        tok = m.group(1)
+      elif re.fullmatch(r"[A-Za-z0-9_-]{43}", raw):
+        tok = raw
+      else:
+        sys.exit(1)
+      pathlib.Path(sys.argv[3]).write_text(f"https://{host}/?pair={tok}\n", encoding="ascii")
+      PY
+
+        case "${IMP_CLOUD_PROVIDER}" in
+          aws)
+            cfn_signal "SUCCESS" "Impromptu ready (one-time pairing)" "${BOOT_DIR}/pair.url"
+            ;;
+          gcp)
+            gcp_put_guest_attr "pairing_url" "${BOOT_DIR}/pair.url"
+            GA_URL="http://metadata.google.internal/computeMetadata/v1/instance/guest-attributes/impromptu/pairing_url"
+            ACK_URL="http://metadata.google.internal/computeMetadata/v1/instance/attributes/impromptu-pairing-ack"
+            systemd-run --unit=impromptu-pair-expire --on-active=15m \
+              /usr/bin/curl -fsS -X DELETE -H 'Metadata-Flavor: Google' "${GA_URL}" >/dev/null 2>&1 || true
+            systemd-run --unit=impromptu-pair-ack /bin/bash -c \
+              "for _ in \$(seq 1 450); do if [[ \"\$(curl -fsS -H 'Metadata-Flavor: Google' '${ACK_URL}' 2>/dev/null || true)\" == '1' ]]; then curl -fsS -X DELETE -H 'Metadata-Flavor: Google' '${GA_URL}' >/dev/null 2>&1 || true; exit 0; fi; sleep 2; done" \
+              >/dev/null 2>&1 || true
+            ;;
+          azure)
+            install -d -o root -g root -m 0700 /run/impromptu-pairing
+            install -o root -g root -m 0600 "${BOOT_DIR}/pair.url" /run/impromptu-pairing/pairing_url
+            systemd-run --unit=impromptu-pair-expire --on-active=15m \
+              /bin/sh -c 'shred -u /run/impromptu-pairing/pairing_url 2>/dev/null || true; rmdir /run/impromptu-pairing 2>/dev/null || true' \
+              >/dev/null 2>&1 || true
+            ;;
+        esac
+      fi
+
+      # 14. Scrub cached cloud-init user-data so bootstrap secrets never persist on disk.
+      if [[ -d /var/lib/cloud/instances ]]; then
+        find /var/lib/cloud/instances -maxdepth 2 -type f \
+          \( -name 'user-data.txt*' -o -name 'cloud-config.txt' \) \
+          -exec shred -u {} + 2>/dev/null || true
+      fi
+      systemctl start impromptu-health.service >/dev/null 2>&1 || true
+      log "Bootstrap complete (${IMP_CLOUD_PROVIDER}, ${IMP_CONNECT_MODE}, ${IMP_POSTGRES_MODE})."
+
+runcmd:
+  - ["/usr/local/libexec/impromptu-bootstrap.sh"]

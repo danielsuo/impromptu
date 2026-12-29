@@ -8,8 +8,10 @@ on:
     branches: [main]
     paths:
       - 'mobile/**'
+      - 'core/**'
+      - 'packages/insights/**'
       - 'store/**'
-      - 'plugins/store/**'
+      - 'packages/store/**'
       - 'ui/src/**'
       - 'ui/Cargo.toml'
       - 'ui/embedded_assets/**'
@@ -150,6 +152,8 @@ jobs:
             mobile/ios/Info.plist \
             mobile/ios/LiveActivity/Info.plist \
             mobile/ios/LiveActivity/ImpromptuLiveActivity.entitlements \
+            mobile/ios/NotificationService/Info.plist \
+            mobile/ios/NotificationService/ImpromptuNotificationService.entitlements \
             mobile/ios/PrivacyInfo.xcprivacy \
             mobile/ios/Impromptu.entitlements \
             mobile/ios/ExportOptions.plist \
@@ -168,12 +172,16 @@ jobs:
           export TSC_BIN="${RUNNER_TEMP}/tsc/node_modules/.bin/tsc"
           python3 ./mobile/scripts/sync_theme.py --root . --check --check-bundle
           cargo test --manifest-path mobile/rust/Cargo.toml --target-dir mobile/rust/target
+          cargo test --manifest-path mobile/rust/Cargo.toml --target-dir mobile/rust/target --features demo
           export IMP_MOBILE_DEMO_BIN="${PWD}/mobile/rust/target/debug/imp-mobile-demo"
+          test -x "${IMP_MOBILE_DEMO_BIN}"
           ./mobile/tests/ios_toolchain_test.sh
           ./mobile/tests/mobile_release_test.sh
           ./mobile/tests/ota_bundle_publish_test.sh
           ./mobile/tests/theme_parity_test.sh
+          python3 ./mobile/scripts/sync_theme_test.py
           node --experimental-strip-types --no-warnings ./mobile/tests/zone_a.test.ts
+          node --experimental-strip-types --no-warnings ./mobile/tests/multi_user_m61.test.ts
 
       - name: Run ImpromptuIOSCore Swift package tests
         run: |
@@ -203,6 +211,9 @@ jobs:
           test -d "${APP_BUNDLE}/PlugIns/ImpromptuLiveActivityExtension.appex"
           test -s "${APP_BUNDLE}/PlugIns/ImpromptuLiveActivityExtension.appex/Info.plist"
           test -s "${APP_BUNDLE}/PlugIns/ImpromptuLiveActivityExtension.appex/PrivacyInfo.xcprivacy"
+          test -d "${APP_BUNDLE}/PlugIns/ImpromptuNotificationService.appex"
+          test -s "${APP_BUNDLE}/PlugIns/ImpromptuNotificationService.appex/Info.plist"
+          test -s "${APP_BUNDLE}/PlugIns/ImpromptuNotificationService.appex/PrivacyInfo.xcprivacy"
 
   testflight:
     name: Archive & Upload to TestFlight
@@ -325,7 +336,7 @@ jobs:
           # Verify bundled UI manifest integrity, SHA-256 parity, and min_app_version <= archive MARKETING_VERSION
           # (the in-IPA bundle is Apple code-signed; IMP_UI_BUNDLE_PUBLIC_KEY_HEX pins remote release-feed OTA manifests).
           cargo run --manifest-path mobile/rust/Cargo.toml --target-dir mobile/rust/target \
-            --bin imp-mobile-demo -- verify-bundle \
+            --features demo --bin imp-mobile-demo -- verify-bundle \
             --dir mobile/bundle/ui-bundle \
             --app-version "${VERSION}" >/dev/null
           if [[ -n "${IMP_UI_BUNDLE_PUBLIC_KEY_HEX}" && ! "${IMP_UI_BUNDLE_PUBLIC_KEY_HEX}" =~ ^[0-9a-fA-F]{64}$ ]]; then

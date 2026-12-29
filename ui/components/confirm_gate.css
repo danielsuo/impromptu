@@ -77,6 +77,19 @@
       line-height: var(--imp-lh-prose);
     }
 
+    .imp-dialog-title,
+    .imp-dialog-desc,
+    .imp-cg-inline-title,
+    .imp-cg-inline-desc,
+    .imp-cg-details > dt,
+    .imp-cg-details > dd,
+    .imp-cg-label,
+    .imp-cg-error {
+      min-inline-size: 0;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+
     .imp-cg-meta {
       display: flex;
       flex-wrap: wrap;
@@ -104,7 +117,6 @@
     .imp-cg-details > dd {
       color: var(--imp-fg);
       font-family: var(--imp-font-mono);
-      overflow-wrap: anywhere;
     }
 
     .imp-cg-match {

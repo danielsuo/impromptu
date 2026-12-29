@@ -185,6 +185,24 @@ head -n -1 "${SCRIPTS_INSTALL}" | env -i HOME="${TMP_ROOT}/trunc" PATH="${PATH}"
 [[ ! -e "${TMP_ROOT}/trunc" ]] || fail "truncated scripts/install.sh must not create HOME"
 pass "executable bits, sh/bash syntax, and truncated-pipe guard"
 
+# 1b. Short install URL documented in README.md and installer headers; canonical raw upstream URL preserved.
+root_header="$(head -n 10 "${ROOT_INSTALL}")"
+scripts_header="$(head -n 20 "${SCRIPTS_INSTALL}")"
+assert_contains "install.sh leads with short install URL" "curl -fsSL https://suo.is/imp | sh" "${root_header}"
+assert_contains "install.sh preserves canonical raw URL" "curl -fsSL https://raw.githubusercontent.com/danielsuo/impromptu/main/install.sh | sh" "${root_header}"
+assert_contains "scripts/install.sh documents short install URL" "curl -fsSL https://suo.is/imp | sh -s --" "${scripts_header}"
+assert_contains "scripts/install.sh preserves canonical IMP_ENTRY_DEFAULT_URL" \
+  'IMP_ENTRY_DEFAULT_URL="https://raw.githubusercontent.com/danielsuo/impromptu/main/install.sh"' \
+  "${scripts_header}"
+short_line="$(printf '%s\n' "${root_header}" | grep -n 'https://suo.is/imp' | head -n 1 | cut -d: -f1)"
+raw_line="$(printf '%s\n' "${root_header}" | grep -n 'https://raw.githubusercontent.com/danielsuo/impromptu/main/install.sh' | head -n 1 | cut -d: -f1)"
+[[ -n "${short_line}" && -n "${raw_line}" && "${short_line}" -lt "${raw_line}" ]] \
+  || fail "install.sh usage must list https://suo.is/imp before raw.githubusercontent.com"
+if [[ -f "${ROOT}/README.md" ]]; then
+  assert_contains "README.md leads with short install URL" "curl -fsSL https://suo.is/imp | sh" "$(cat "${ROOT}/README.md")"
+fi
+pass "short install URL (https://suo.is/imp) and canonical upstream URL contract"
+
 # 2. --help documents all required flags; invalid flags/ports and conflicting --prefix/--install-dir fail.
 help_out="$("${SCRIPTS_INSTALL}" --help)"
 for flag in --dry-run --prefix --from-source --with-service --with-tailscale --https-port --pair --port --yes; do
@@ -678,16 +696,21 @@ EOF
   addon_cfg_body="$(cat "${ADDON_CFG}")"
   addon_mode="$(stat -c '%a' "${ADDON_CFG}" 2>/dev/null || stat -f '%Lp' "${ADDON_CFG}")"
   assert_eq "hardened config mode" "600" "${addon_mode}"
+  assert_contains "hardened bind loopback" 'bind = "127.0.0.1"' "${addon_cfg_body}"
   assert_contains "hardened device_auth" "device_auth = true" "${addon_cfg_body}"
   assert_contains "hardened public_url" 'public_url = "https://homebox.tail42.ts.net"' "${addon_cfg_body}"
   assert_contains "hardened trusted_proxies" 'trusted_proxies = ["127.0.0.1/32", "::1/128"]' "${addon_cfg_body}"
   addon_tok="$(sed -n 's/^auth_token = "\([0-9a-f]\{64\}\)"$/\1/p' "${ADDON_CFG}")"
   [[ "${#addon_tok}" -eq 64 ]] || fail "expected 64-hex-char auth_token in ${ADDON_CFG}"
   assert_not_contains "installer output never leaks auth_token" "${addon_tok}" "${out}"
+  expected_exec_start="ExecStart=${ADDON_HOME}/.local/bin/imp up --supervised --config ${ADDON_CFG} --store ${ADDON_HOME}/.local/state/impromptu/store.db --data-dir ${ADDON_HOME}/.local/state/impromptu --port ${ADDON_PORT}"
   if [[ "$(uname -s)" == "Linux" ]]; then
     UNIT="${ADDON_HOME}/.config/systemd/user/impromptu.service"
     [[ -f "${UNIT}" ]] || fail "expected systemd unit at ${UNIT}"
-    assert_contains "unit binds loopback port" "--bind 127.0.0.1 --port ${ADDON_PORT}" "$(cat "${UNIT}")"
+    unit_body="$(cat "${UNIT}")"
+    assert_eq "unit ExecStart runs supervised triad on configured port" "${expected_exec_start}" "$(grep '^ExecStart=' "${UNIT}" || true)"
+    assert_not_contains "unit omits legacy ui subcommand" " ui --config " "${unit_body}"
+    assert_not_contains "unit omits removed --bind flag" "--bind " "${unit_body}"
     assert_contains "systemctl enable --now" "--user enable --now impromptu.service" "$(cat "${SYS_LOG}")"
     first_call="$(head -n 1 "${ORDER_LOG}")"
     assert_contains "tailscale hardening runs before systemctl enable" "tailscale:serve" "${first_call}"
@@ -703,6 +726,9 @@ EOF
   assert_contains "inherits configured port" "serve --bg --https=443 http://127.0.0.1:${ADDON_PORT}" "$(cat "${TS_LOG}")"
   assert_eq "auth_token preserved on re-run" "${addon_tok}" "$(sed -n 's/^auth_token = "\([0-9a-f]\{64\}\)"$/\1/p' "${ADDON_CFG}")"
   assert_not_contains "re-run output never leaks auth_token" "${addon_tok}" "${out2}"
+  if [[ "$(uname -s)" == "Linux" ]]; then
+    assert_eq "unit ExecStart preserved on re-run" "${expected_exec_start}" "$(grep '^ExecStart=' "${UNIT}" || true)"
+  fi
 
   # 7d. --https-port 8443 + --pair --yes forwards --https-port 8443 and never blocks non-TTY/--yes.
   : > "${TS_LOG}"

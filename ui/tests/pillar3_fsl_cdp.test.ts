@@ -154,8 +154,8 @@ function startStaticServer(): Promise<{ origin: string; stop: () => Promise<void
 <link rel="stylesheet" href="/ui/components/feed.css">
 <link rel="stylesheet" href="/ui/components/drawer.css">
 <link rel="stylesheet" href="/ui/components/plot.css">
-<link rel="stylesheet" href="/plugins/swarm/ui/feed.css">
-<link rel="stylesheet" href="/plugins/models/ui/quota.css">
+<link rel="stylesheet" href="/packages/swarm/ui/feed.css">
+<link rel="stylesheet" href="/packages/models/ui/quota.css">
 <style>html, body { margin: 0; height: 100%; }</style>
 </head>
 <body><div id="root" style="height:100%"></div></body>

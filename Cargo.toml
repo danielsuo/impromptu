@@ -7,14 +7,33 @@ members = [
     "eval",
     "ui",
     "ui/embedded_assets",
-    "plugins/*",
+    "ui/manifest",
+    "packages/*",
 ]
+exclude = ["packages/imp"]
 
 [workspace.package]
-version = "0.0.1748"
+version = "0.0.2445"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/danielsuo/impromptu"
+
+[workspace.lints.rust]
+rust_2018_idioms = { level = "warn", priority = -1 }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(split_store_sqlite)'] }
+unsafe_op_in_unsafe_fn = "deny"
+unused_lifetimes = "warn"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+await_holding_lock = "warn"
+dbg_macro = "deny"
+lossy_float_literal = "warn"
+rest_pat_in_fully_bound_structs = "warn"
+todo = "deny"
+undocumented_unsafe_blocks = "deny"
+unimplemented = "deny"
 
 [workspace.dependencies]
 impromptu_core = { path = "core" }
@@ -23,37 +42,42 @@ agent_test_common = { path = "imp/tests/common" }
 impromptu_eval = { path = "eval" }
 impromptu_ui = { path = "ui" }
 impromptu_ui_assets = { path = "ui/embedded_assets" }
-impromptu_acp = { path = "plugins/acp" }
-impromptu_agents = { path = "plugins/agents" }
-impromptu_claude = { path = "plugins/claude" }
-impromptu_codemode = { path = "plugins/codemode" }
-impromptu_codex = { path = "plugins/codex" }
-impromptu_compaction = { path = "plugins/compaction" }
-impromptu_cron = { path = "plugins/cron" }
-impromptu_feedback = { path = "plugins/feedback" }
-impromptu_flywheel = { path = "plugins/flywheel" }
-impromptu_fs = { path = "plugins/fs" }
-impromptu_gemini = { path = "plugins/gemini" }
-impromptu_github = { path = "plugins/github" }
-impromptu_knowledge = { path = "plugins/knowledge" }
-impromptu_mcp = { path = "plugins/mcp" }
-impromptu_models = { path = "plugins/models" }
-impromptu_net = { path = "plugins/net" }
-impromptu_postgres_store = { path = "plugins/postgres_store" }
-impromptu_services = { path = "plugins/services" }
-impromptu_skills = { path = "plugins/skills" }
-impromptu_speech2text = { path = "plugins/speech2text" }
-impromptu_store = { path = "plugins/store" }
-impromptu_swarm = { path = "plugins/swarm" }
-impromptu_tasks = { path = "plugins/tasks" }
-impromptu_tape = { path = "plugins/tape" }
-impromptu_telemetry = { path = "plugins/telemetry" }
-impromptu_turn = { path = "plugins/turn" }
-impromptu_shell = { path = "plugins/shell" }
-impromptu_views = { path = "plugins/views" }
-impromptu_workbench = { path = "plugins/workbench" }
-impromptu_workspace = { path = "plugins/workspace" }
+impromptu_ui_manifest = { path = "ui/manifest" }
+impromptu_acp = { path = "packages/acp" }
+impromptu_agents = { path = "packages/agents" }
+impromptu_claude = { path = "packages/claude" }
+impromptu_codemode = { path = "packages/codemode" }
+impromptu_codex = { path = "packages/codex" }
+impromptu_compaction = { path = "packages/compaction" }
+impromptu_cron = { path = "packages/cron" }
+impromptu_feedback = { path = "packages/feedback" }
+impromptu_flywheel = { path = "packages/flywheel" }
+impromptu_fs = { path = "packages/fs" }
+impromptu_gemini = { path = "packages/gemini" }
+impromptu_github = { path = "packages/github" }
+impromptu_insights = { path = "packages/insights" }
+impromptu_knowledge = { path = "packages/knowledge" }
+impromptu_mcp = { path = "packages/mcp" }
+impromptu_media = { path = "packages/media" }
+impromptu_models = { path = "packages/models" }
+impromptu_net = { path = "packages/net" }
+impromptu_postgres_store = { path = "packages/postgres_store" }
+impromptu_services = { path = "packages/services" }
+impromptu_skills = { path = "packages/skills" }
+impromptu_speech2text = { path = "packages/speech2text" }
+impromptu_store = { path = "packages/store" }
+impromptu_store_http = { path = "packages/store_http" }
+impromptu_swarm = { path = "packages/swarm" }
+impromptu_tasks = { path = "packages/tasks" }
+impromptu_tape = { path = "packages/tape" }
+impromptu_telemetry = { path = "packages/telemetry" }
+impromptu_turn = { path = "packages/turn" }
+impromptu_shell = { path = "packages/shell" }
+impromptu_views = { path = "packages/views" }
+impromptu_workbench = { path = "packages/workbench" }
+impromptu_workspace = { path = "packages/workspace" }
 
+aes-gcm = "0.10"
 arc-swap = "1"
 async-trait = "0.1"
 axum = "0.8"
@@ -78,6 +102,7 @@ infer = "0.19"
 json5 = "0.4"
 nix = { version = "0.31", features = ["signal", "process", "fs", "user", "term", "poll"] }
 notify = "8"
+p256 = { version = "0.13", default-features = false, features = ["ecdh", "ecdsa", "std"] }
 process-wrap = { version = "9.1.1", features = ["std", "process-group", "kill-on-drop"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 reqwest = { version = "0.13", features = ["json"] }

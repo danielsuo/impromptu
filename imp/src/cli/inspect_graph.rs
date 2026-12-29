@@ -1,7 +1,7 @@
 //! `imp inspect graph`: side-effect-free dependency web explorer (`table`, `json`, `dot`, `mermaid`)
 //! and strict 6-check contract gate (`--check`, `--toggle <group>=on|off`) over [`ContractGraph`].
 
-use impromptu_core::config::load_config_json;
+use crate::runtime::load_config_json;
 use impromptu_core::contracts::{EntityScope, PluginGroupKind};
 use impromptu_core::plugin::PluginSpec;
 use impromptu_services::{ContractCheckReport, ContractGraph, PluginGroupContract, ToggleImpact};
@@ -99,7 +99,7 @@ pub(super) fn run_inspect_graph(
     }
     if let Some(cfg_path) = opts.cfg.filter(|p| p.is_file()) {
         if let Ok((store_specs, _)) =
-            impromptu_core::plugin::load_store_plugins_with_disabled(Some(cfg_path))
+            crate::runtime::plugin_fs::load_store_plugins_with_disabled(Some(cfg_path))
         {
             for spec in &store_specs {
                 let plugin_enabled = impromptu_core::plugin::is_spec_enabled_in_config(

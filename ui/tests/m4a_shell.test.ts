@@ -72,6 +72,7 @@ describe('M4-A V0 layout & shell components — static invariants & budgets', ()
       [/(?::\s*any\b|<any>|\bas\s+any\b)/, 'any type'],
       [/@ts-(?:ignore|expect-error|nocheck)/, '@ts-* suppression'],
       [/\b(?:kanban|agent_profile|task_id|board_id|channel_list|channel_post|task_create|tmux|swarm)\b/i, 'domain symbol'],
+      [/\bimp-(?:tasks|wb|flywheel|views|agents|models|swarm)-/, 'plugin-specific class/symbol'],
       [/\bfrom\s+['"](?!\.\.?\/)/, 'non-relative (3P) import'],
       [/\bfrom\s+['"][^'"]*\/(?:menu|drawer|toast|select|popover|tooltip|dialog|sheet|tabs|table|element)['"]/, 'in-flight sibling lane import'],
     ];
@@ -237,12 +238,12 @@ describe('M4-A V0 layout & shell components — static invariants & budgets', ()
       'ui/components/nav_stack.css',
       'ui/components/composer.css',
       'ui/components/toolbar.css',
-      'plugins/workbench/ui/settings.css',
-      'plugins/workbench/ui/bottombar.css',
-      'plugins/workbench/ui/feedback.css',
-      'plugins/workbench/ui/shell.css',
-      'plugins/models/ui/quota.css',
-      'plugins/swarm/ui/feed.css',
+      'packages/workbench/ui/settings.css',
+      'packages/workbench/ui/bottombar.css',
+      'packages/workbench/ui/feedback.css',
+      'packages/workbench/ui/shell.css',
+      'packages/models/ui/quota.css',
+      'packages/swarm/ui/feed.css',
     ];
     for (const rel of scrollCssFiles) {
       const full = join(rootDir, rel);
@@ -883,6 +884,189 @@ describe('M4-A V0 layout & shell components — static invariants & budgets', ()
       assert.equal(sc.scrollTop, 1600);
       assert.equal(shReads, 1, 'scrollToBottom reads scrollHeight once');
       sc.disconnectedCallback();
+    } finally {
+      hook.deregister();
+      for (const [k, v] of saved) { if (v === undefined) delete g[k]; else g[k] = v; }
+    }
+  });
+
+  it('hierarchical sticky sections: measures nested offsets, folds deep mobile stacks, anchors collapse & tears down cleanly', async () => {
+    const { registerHooks } = await import('node:module');
+    const hook = registerHooks({
+      resolve(specifier, context, nextResolve) {
+        if (specifier.startsWith('../core/') && specifier.endsWith('.js') && context.parentURL?.includes('/ui/components/dist/')) {
+          return nextResolve(specifier.replace('../core/', '../../core/dist/'), context);
+        }
+        return nextResolve(specifier, context);
+      },
+    });
+    const g = globalThis as Record<string, unknown>;
+    const saved = new Map<string, unknown>();
+    const setG = (k: string, v: unknown): void => { if (!saved.has(k)) saved.set(k, g[k]); g[k] = v; };
+    let roActive = 0;
+    let roObserved = 0;
+    class FakeRo {
+      private dead = false;
+      private readonly els = new Set<unknown>();
+      constructor(_cb: () => void) { roActive += 1; }
+      observe(el: unknown): void { if (!this.dead && !this.els.has(el)) { this.els.add(el); roObserved += 1; } }
+      unobserve(el: unknown): void { if (this.els.delete(el)) roObserved = Math.max(0, roObserved - 1); }
+      disconnect(): void { if (!this.dead) { this.dead = true; roActive = Math.max(0, roActive - 1); roObserved = Math.max(0, roObserved - this.els.size); this.els.clear(); } }
+    }
+    class FakeEl {
+      tagName: string;
+      hidden = false;
+      open = false;
+      parentElement: FakeEl | null = null;
+      children: FakeEl[] = [];
+      dataset: Record<string, string> = {};
+      attrs = new Map<string, string>();
+      styleMap = new Map<string, string>();
+      listeners = new Map<string, Array<() => void>>();
+      textContent = '';
+      clientHeight = 600;
+      clientWidth = 443;
+      clientTop = 0;
+      scrollTop = 0;
+      rect = { top: 0, bottom: 600, height: 600 };
+      ownerDocument: { defaultView: { getComputedStyle: (el: FakeEl) => { getPropertyValue: (k: string) => string; insetBlockStart: string; top: string; overflowY: string }; innerWidth: number } };
+      constructor(tag: string, win: FakeEl['ownerDocument']['defaultView']) {
+        this.tagName = tag.toUpperCase();
+        this.ownerDocument = { defaultView: win };
+      }
+      style = {
+        getPropertyValue: (k: string) => this.styleMap.get(k) ?? '',
+        setProperty: (k: string, v: string) => { this.styleMap.set(k, v); },
+      };
+      append(...kids: FakeEl[]): void { for (const k of kids) { k.parentElement = this; this.children.push(k); } }
+      getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
+      setAttribute(k: string, v: string): void { this.attrs.set(k, v); }
+      hasAttribute(k: string): boolean { return this.attrs.has(k); }
+      addEventListener(type: string, fn: () => void, opts?: { signal?: AbortSignal }): void {
+        const arr = this.listeners.get(type) ?? [];
+        arr.push(fn);
+        this.listeners.set(type, arr);
+        opts?.signal?.addEventListener('abort', () => {
+          const cur = this.listeners.get(type);
+          if (cur) this.listeners.set(type, cur.filter((x) => x !== fn));
+        }, { once: true });
+      }
+      contains(other: FakeEl | null): boolean { for (let c = other; c; c = c.parentElement) if (c === this) return true; return false; }
+      closest(sel: string): FakeEl | null {
+        for (let c: FakeEl | null = this; c; c = c.parentElement) {
+          if (sel.includes('[data-imp-sticky-section]') && c.hasAttribute('data-imp-sticky-section')) return c;
+        }
+        return null;
+      }
+      querySelector(): FakeEl | null { return null; }
+      querySelectorAll(sel: string): FakeEl[] {
+        const out: FakeEl[] = [];
+        const walk = (n: FakeEl): void => {
+          for (const ch of n.children) {
+            if (sel.includes('[data-imp-sticky-section]') && ch.hasAttribute('data-imp-sticky-section')) out.push(ch);
+            walk(ch);
+          }
+        };
+        walk(this);
+        return out;
+      }
+      getBoundingClientRect(): { top: number; bottom: number; height: number } { return this.rect; }
+    }
+    setG('HTMLElement', class {});
+    setG('ResizeObserver', FakeRo);
+    try {
+      const { attachStickySections, anchorCollapsedStickyHeader } = await import('../components/dist/section.js');
+      const win = {
+        innerWidth: 443,
+        getComputedStyle: (el: FakeEl) => ({
+          getPropertyValue: (k: string) => el.styleMap.get(k) ?? '',
+          insetBlockStart: el.styleMap.get('--_sticky-top') ?? '0px',
+          top: '0px',
+          overflowY: el.tagName === 'MAIN' ? 'auto' : 'visible',
+        }),
+      };
+      const scroller = new FakeEl('main', win);
+      scroller.styleMap.set('--imp-sticky-base', '16px');
+      scroller.rect = { top: 0, bottom: 600, height: 600 };
+
+      const mkSec = (label: string, h: number, top: number, bottom: number, expanded = true): { sec: FakeEl; head: FakeEl } => {
+        const sec = new FakeEl('section', win);
+        sec.setAttribute('data-imp-sticky-section', '1');
+        sec.rect = { top, bottom, height: bottom - top };
+        const head = new FakeEl('button', win);
+        head.setAttribute('data-imp-sticky-head', '1');
+        head.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+        head.textContent = label;
+        head.rect = { top: Math.max(16, top), bottom: Math.max(16, top) + h, height: h };
+        sec.append(head);
+        return { sec, head };
+      };
+
+      const l1 = mkSec('Done', 36, -200, 900, true);
+      const l2 = mkSec('Earlier this week', 30, -140, 800, true);
+      const l3 = mkSec('Subgroup A', 28, -60, 500, true);
+      const closed = mkSec('Collapsed Stage', 36, 920, 956, false);
+      l2.sec.append(l3.sec);
+      l1.sec.append(l2.sec);
+      scroller.append(l1.sec, closed.sec);
+      scroller.scrollTop = 260;
+
+      // Mobile (443px <= 768): maxMobileLevels=2 -> L3 stacks at L2 offset (36px), carries trail, folds L2 when stuck.
+      l1.head.rect = { top: 16, bottom: 52, height: 36 };
+      l2.head.rect = { top: 52, bottom: 82, height: 30 };
+      l3.head.rect = { top: 52, bottom: 80, height: 28 };
+      const ac = new AbortController();
+      const handle = attachStickySections(scroller as unknown as HTMLElement, { signal: ac.signal });
+      handle.measure();
+
+      assert.equal(l1.head.dataset['impStickyLevel'], '1');
+      assert.equal(l1.head.dataset['impStickyStuck'], 'true');
+      assert.equal(l1.head.styleMap.get('--_sticky-z'), 'calc(var(--imp-z-sticky) + 2)');
+      assert.equal(l3.head.dataset['impStickyLevel'], '2');
+      assert.equal(l3.head.dataset['impStickyTrail'], 'Earlier this week');
+      assert.equal(l3.head.styleMap.get('--_sticky-top'), 'calc(var(--_sticky-base, var(--imp-sticky-base, 0px)) + 36px)');
+      assert.equal(l3.head.styleMap.get('--_sticky-z'), 'calc(var(--imp-z-sticky) + 1)');
+      assert.equal(l3.head.dataset['impStickyStuck'], 'true');
+      assert.equal(l2.head.dataset['impStickyFolded'], 'true');
+      assert.equal(l2.head.dataset['impStickyStuck'], 'false');
+      assert.equal(closed.head.dataset['impStickyCollapsed'], 'true');
+      assert.equal(closed.head.dataset['impStickyStuck'], 'false');
+      assert.equal(scroller.styleMap.get('--_sticky-stack-h'), '66px');
+      assert.equal(roActive, 1);
+      assert.ok(roObserved >= 2);
+
+      // Desktop (1440px > 768): maxDesktopLevels=3 -> L1, L2, L3 all stack cleanly without folding.
+      scroller.clientWidth = 1440;
+      l3.head.rect = { top: 82, bottom: 110, height: 28 };
+      handle.measure();
+      assert.equal(l3.head.dataset['impStickyLevel'], '3');
+      assert.equal(l3.head.dataset['impStickyTrail'], undefined);
+      assert.equal(l3.head.styleMap.get('--_sticky-top'), 'calc(var(--_sticky-base, var(--imp-sticky-base, 0px)) + 66px)');
+      assert.equal(l1.head.styleMap.get('--_sticky-z'), 'calc(var(--imp-z-sticky) + 2)');
+      assert.equal(l2.head.styleMap.get('--_sticky-z'), 'calc(var(--imp-z-sticky) + 1)');
+      assert.equal(l3.head.styleMap.get('--_sticky-z'), 'var(--imp-z-sticky)');
+      assert.equal(l2.head.dataset['impStickyFolded'], 'false');
+      assert.equal(l2.head.dataset['impStickyStuck'], 'true');
+      assert.equal(scroller.styleMap.get('--_sticky-stack-h'), '94px');
+
+      // Deep-scroll collapse anchors scrollTop upward so the section header sits at its sticky inset.
+      scroller.scrollTop = 260;
+      l1.sec.rect = { top: -200, bottom: 900, height: 1100 };
+      const anchored = handle.anchorCollapse(l1.head as unknown as HTMLElement);
+      assert.equal(anchored, true);
+      assert.equal(scroller.scrollTop, 44);
+      // No-op when section top is already visible.
+      l1.sec.rect = { top: 40, bottom: 200, height: 160 };
+      assert.equal(anchorCollapsedStickyHeader(l1.head as unknown as HTMLElement, scroller as unknown as HTMLElement, 16), false);
+
+      // setActive(false) and AbortSignal teardown disconnect RO and remove scroll listeners.
+      handle.setActive(false);
+      assert.equal(roActive, 0);
+      handle.setActive(true);
+      assert.equal(roActive, 1);
+      ac.abort();
+      assert.equal(roActive, 0);
+      assert.equal(scroller.listeners.get('scroll')?.length ?? 0, 0);
     } finally {
       hook.deregister();
       for (const [k, v] of saved) { if (v === undefined) delete g[k]; else g[k] = v; }

@@ -11,24 +11,31 @@ import {
   normalizeServerUrl,
   parseDiscoveryHandshake,
   probeServerHttp,
+  proxiedStoreMountFromApiPrefix,
   scrubPairingSecrets,
   scrubPairingUrl,
 } from './discovery.js';
 import {
+  type InstanceRoute,
+  OIDC_MOBILE_REDIRECT_URI,
   type PairErrorCode,
   classifyPairHttpError,
   describePairError,
   isPairErrorCode,
+  parseInstanceRoute,
 } from './pairing.js';
 import {
   FORBIDDEN_PROTO_KEYS,
   FORBIDDEN_TIER1_KEYS,
   type InstanceRegistry,
+  type PushMode,
   clearOfflineShell,
+  computePrincipalHash,
   createEmptyRegistry,
   isUuidV4,
   parseInstanceRegistry,
   removeInstance,
+  setInstancePushMode as applyInstancePushMode,
 } from './registry.js';
 import {
   type UiBundleCheckResult,
@@ -45,11 +52,7 @@ export const ZONE_A_MAX_DEPTH = 16;
 export const ZONE_A_REGISTRY_STORAGE_KEY = 'imp.zone_a.v1:registry';
 const REVOKE_TIMEOUT_MS = 2_000;
 
-export interface InstanceRoute {
-  readonly view: string;
-  readonly channel?: string;
-  readonly thread?: string;
-}
+export { type InstanceRoute, parseInstanceRoute };
 
 export type InstanceOpenMode = 'auto' | 'online' | 'offline';
 
@@ -72,6 +75,8 @@ export interface PairExchangeResult {
   readonly instanceId: string;
   readonly principal: string;
   readonly scopes: string[];
+  readonly identityChanged?: boolean;
+  readonly deviceChanged?: boolean;
 }
 
 export interface InstanceOpenArgs {
@@ -92,10 +97,29 @@ export interface InstanceDisconnectResult {
   readonly registry: InstanceRegistry;
 }
 
+export type ZoneAPushStatus = 'unsupported' | 'prompt' | 'granted' | 'denied';
+
+export interface InstanceSetPushModeResult {
+  readonly ok: boolean;
+  readonly status: ZoneAPushStatus;
+  readonly reason?: string;
+  readonly registry: InstanceRegistry;
+}
+
 export interface AuthOpenSsoArgs {
   readonly baseUrl: string;
   readonly pairingId?: string;
   readonly oidc?: boolean;
+  readonly startUrl?: string;
+  readonly redirectUri?: string;
+  readonly codeChallenge?: string;
+  readonly codeChallengeMethod?: 'S256';
+  readonly state?: string;
+}
+
+export interface AuthOpenSsoResult {
+  readonly completed: boolean;
+  readonly callbackUri?: string;
 }
 
 export interface ReportIssueArgs {
@@ -155,9 +179,13 @@ export interface ZoneAOpMap {
     readonly args: { readonly pairingId: string };
     readonly result: InstanceDisconnectResult;
   };
+  readonly 'instance.setPushMode': {
+    readonly args: { readonly pairingId: string; readonly mode: PushMode | 'off' };
+    readonly result: InstanceSetPushModeResult;
+  };
   readonly 'auth.openSso': {
     readonly args: AuthOpenSsoArgs;
-    readonly result: { readonly completed: boolean };
+    readonly result: AuthOpenSsoResult;
   };
   readonly 'system.openExternal': {
     readonly args: { readonly url: string };
@@ -234,7 +262,12 @@ export type ZoneANativeEvent =
       readonly registry: InstanceRegistry;
     }
   | { readonly type: 'pair_uri'; readonly uri: string }
-  | { readonly type: 'deep_link'; readonly instanceId: string; readonly route: InstanceRoute }
+  | {
+      readonly type: 'deep_link';
+      readonly instanceId: string;
+      readonly pairingId?: string;
+      readonly route: InstanceRoute;
+    }
   | { readonly type: 'demo_exited' }
   | { readonly type: 'ui_bundle_updated'; readonly status: UiBundleStatus }
   | { readonly type: 'host_constraints'; readonly lowData: boolean; readonly lowPower: boolean };
@@ -280,7 +313,8 @@ export interface ZoneAHostBridge {
   exchangePair(args: PairExchangeArgs): Promise<PairExchangeResult>;
   openInstance(args: InstanceOpenArgs): Promise<InstanceOpenResult>;
   disconnectInstance(pairingId: string): Promise<InstanceDisconnectResult>;
-  openSso(args: AuthOpenSsoArgs): Promise<{ readonly completed: boolean }>;
+  setInstancePushMode(pairingId: string, mode: PushMode | 'off'): Promise<InstanceSetPushModeResult>;
+  openSso(args: AuthOpenSsoArgs): Promise<AuthOpenSsoResult>;
   openExternal(url: string): Promise<{ readonly opened: boolean }>;
   reportIssue(args: ReportIssueArgs): Promise<{ readonly submitted: boolean }>;
   unlockBiometric(reason: string): Promise<{ readonly unlocked: boolean }>;
@@ -316,7 +350,7 @@ export interface FallbackZoneABridgeOptions {
     readonly pairingId: string;
     readonly instanceId: string;
   }) => Promise<void> | void;
-  readonly onOpenSso?: (args: AuthOpenSsoArgs) => Promise<boolean>;
+  readonly onOpenSso?: (args: AuthOpenSsoArgs) => Promise<boolean | AuthOpenSsoResult>;
   readonly onOpenExternal?: (url: string) => Promise<boolean>;
   readonly onReportIssue?: (args: ReportIssueArgs) => Promise<boolean>;
   readonly onBiometricUnlock?: (reason: string) => Promise<boolean>;
@@ -337,6 +371,7 @@ const VALID_OPS: ReadonlySet<string> = new Set<ZoneAOp>([
   'pair.exchange',
   'instance.open',
   'instance.disconnect',
+  'instance.setPushMode',
   'auth.openSso',
   'system.openExternal',
   'system.reportIssue',
@@ -403,7 +438,6 @@ function parseUiBundleStatus(raw: unknown, label: string): UiBundleStatus {
   });
 }
 
-const ROUTE_TOKEN_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 const TLS_ERR_RE = /(?:^|[^a-z0-9])(?:tls|ssl|cert|certificate|ats|sec_error|err_cert)(?:$|[^a-z0-9])/i;
 const UTF8 = new TextEncoder();
 
@@ -503,22 +537,6 @@ function parseCredentialIds(value: unknown, label: string): string[] {
   return Array.from(new Set(value.map((v) => v.toLowerCase())));
 }
 
-export function parseInstanceRoute(raw: unknown): InstanceRoute | null {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const rec = raw as Record<string, unknown>;
-  const view = rec['view'];
-  if (typeof view !== 'string' || !ROUTE_TOKEN_RE.test(view)) return null;
-  const channel = rec['channel'];
-  const thread = rec['thread'];
-  if (channel !== undefined && channel !== null && (typeof channel !== 'string' || !ROUTE_TOKEN_RE.test(channel))) return null;
-  if (thread !== undefined && thread !== null && (typeof thread !== 'string' || !ROUTE_TOKEN_RE.test(thread))) return null;
-  return Object.freeze({
-    view,
-    ...(typeof channel === 'string' ? { channel } : {}),
-    ...(typeof thread === 'string' ? { thread } : {}),
-  });
-}
-
 function parseRegistryOrThrow(raw: unknown, label: string): InstanceRegistry {
   try {
     return parseInstanceRegistry(raw);
@@ -543,9 +561,18 @@ function validateRequestArgs<K extends ZoneAOp>(op: K, args: ZoneAOpMap[K]['args
     if (typeof baseUrl !== 'string' || !normalizeServerUrl(baseUrl).ok) {
       throw new ZoneABridgeError('invalid_url', `${op} requires a valid server baseUrl.`);
     }
-    if (op === 'auth.openSso' && rec['pairingId'] !== undefined) {
-      if (typeof rec['pairingId'] !== 'string' || !isUuidV4(rec['pairingId'])) {
+    if (op === 'auth.openSso') {
+      if (rec['pairingId'] !== undefined && (typeof rec['pairingId'] !== 'string' || !isUuidV4(rec['pairingId']))) {
         throw new ZoneABridgeError('invalid_envelope', 'auth.openSso pairingId must be a UUIDv4.');
+      }
+      if (rec['startUrl'] !== undefined && (typeof rec['startUrl'] !== 'string' || !isSafeExternalUrl(rec['startUrl']))) {
+        throw new ZoneABridgeError('invalid_url', 'auth.openSso startUrl must be an http(s) URL.');
+      }
+      if (rec['redirectUri'] !== undefined && rec['redirectUri'] !== OIDC_MOBILE_REDIRECT_URI) {
+        throw new ZoneABridgeError('invalid_url', 'auth.openSso redirectUri must match impromptu://auth/callback.');
+      }
+      if (rec['codeChallengeMethod'] !== undefined && rec['codeChallengeMethod'] !== 'S256') {
+        throw new ZoneABridgeError('invalid_envelope', 'auth.openSso codeChallengeMethod must be S256.');
       }
     }
   } else if (op === 'pair.exchange') {
@@ -564,9 +591,17 @@ function validateRequestArgs<K extends ZoneAOp>(op: K, args: ZoneAOpMap[K]['args
     if (typeof rec['deviceLabel'] !== 'string' || !rec['deviceLabel'].trim()) {
       throw new ZoneABridgeError('invalid_envelope', 'pair.exchange requires a non-empty deviceLabel.');
     }
-  } else if (op === 'instance.open' || op === 'instance.disconnect') {
+  } else if (op === 'instance.open' || op === 'instance.disconnect' || op === 'instance.setPushMode') {
     if (typeof rec['pairingId'] !== 'string' || !isUuidV4(rec['pairingId'])) {
       throw new ZoneABridgeError('invalid_envelope', `${op} pairingId must be a UUIDv4.`);
+    }
+    if (
+      op === 'instance.setPushMode' &&
+      rec['mode'] !== 'e2ee' &&
+      rec['mode'] !== 'wake' &&
+      rec['mode'] !== 'off'
+    ) {
+      throw new ZoneABridgeError('invalid_envelope', 'instance.setPushMode mode must be e2ee, wake, or off.');
     }
     if (op === 'instance.open' && rec['route'] !== undefined && !parseInstanceRoute(rec['route'])) {
       throw new ZoneABridgeError('invalid_envelope', 'instance.open route is invalid.');
@@ -689,12 +724,22 @@ function validateResponse<K extends ZoneAOp>(
       if (instanceId !== req.expectedInstanceId) {
         throw new ZoneABridgeError('identity_mismatch', describePairError('identity_mismatch'));
       }
+      const identityChanged = rec['identityChanged'];
+      const deviceChanged = rec['deviceChanged'];
+      if (
+        (identityChanged !== undefined && typeof identityChanged !== 'boolean') ||
+        (deviceChanged !== undefined && typeof deviceChanged !== 'boolean')
+      ) {
+        throw new ZoneABridgeError('invalid_response', 'pair.exchange returned invalid re-pair flags.');
+      }
       return {
         pairingId: pairingId.toLowerCase(),
         deviceId,
         instanceId,
         principal,
         scopes: [...scopes],
+        ...(identityChanged !== undefined ? { identityChanged } : {}),
+        ...(deviceChanged !== undefined ? { deviceChanged } : {}),
       } as ZoneAOpMap[K]['result'];
     }
     case 'instance.open': {
@@ -722,11 +767,38 @@ function validateResponse<K extends ZoneAOp>(
         serverRevoked: rec['serverRevoked'],
         registry: parseRegistryOrThrow(rec['registry'], op),
       } as ZoneAOpMap[K]['result'];
-    case 'auth.openSso':
+    case 'instance.setPushMode': {
+      const status = rec['status'];
+      if (
+        typeof rec['ok'] !== 'boolean' ||
+        (status !== 'unsupported' && status !== 'prompt' && status !== 'granted' && status !== 'denied')
+      ) {
+        throw new ZoneABridgeError('invalid_response', 'instance.setPushMode returned an invalid payload.');
+      }
+      if (rec['reason'] !== undefined && rec['reason'] !== null && typeof rec['reason'] !== 'string') {
+        throw new ZoneABridgeError('invalid_response', 'instance.setPushMode reason must be a string.');
+      }
+      const reason = typeof rec['reason'] === 'string' && rec['reason'].trim() ? rec['reason'].trim() : undefined;
+      return {
+        ok: rec['ok'],
+        status,
+        ...(reason !== undefined ? { reason } : {}),
+        registry: parseRegistryOrThrow(rec['registry'], op),
+      } as ZoneAOpMap[K]['result'];
+    }
+    case 'auth.openSso': {
       if (typeof rec['completed'] !== 'boolean') {
         throw new ZoneABridgeError('invalid_response', 'auth.openSso expected boolean completed.');
       }
-      return { completed: rec['completed'] } as ZoneAOpMap[K]['result'];
+      const cb = rec['callbackUri'];
+      if (cb !== undefined && cb !== null && typeof cb !== 'string') {
+        throw new ZoneABridgeError('invalid_response', 'auth.openSso callbackUri must be a string.');
+      }
+      return {
+        completed: rec['completed'],
+        ...(typeof cb === 'string' && cb ? { callbackUri: cb } : {}),
+      } as ZoneAOpMap[K]['result'];
+    }
     case 'system.openExternal':
       if (typeof rec['opened'] !== 'boolean') {
         throw new ZoneABridgeError('invalid_response', 'system.openExternal expected boolean opened.');
@@ -859,6 +931,16 @@ export function parseZoneANativeEvent(raw: unknown): ZoneANativeEvent | null {
       const instanceId = rec['instanceId'];
       const route = parseInstanceRoute(rec['route']);
       if (typeof instanceId !== 'string' || !isValidInstanceId(instanceId) || !route) return null;
+      const rawPairingId = rec['pairingId'];
+      if (rawPairingId !== undefined && rawPairingId !== null) {
+        if (typeof rawPairingId !== 'string' || !isUuidV4(rawPairingId)) return null;
+        return Object.freeze({
+          type: 'deep_link',
+          instanceId,
+          pairingId: rawPairingId.toLowerCase(),
+          route,
+        });
+      }
       return Object.freeze({ type: 'deep_link', instanceId, route });
     }
     if (type === 'demo_exited') {
@@ -948,6 +1030,7 @@ function buildFrozenBridge(
     exchangePair: (args) => call('pair.exchange', args),
     openInstance: (args) => call('instance.open', args),
     disconnectInstance: (pairingId) => call('instance.disconnect', { pairingId }),
+    setInstancePushMode: (pairingId, mode) => call('instance.setPushMode', { pairingId, mode }),
     openSso: (args) => call('auth.openSso', args),
     openExternal: (url) => call('system.openExternal', { url }),
     reportIssue: (args) => call('system.reportIssue', args),
@@ -989,9 +1072,49 @@ function purgeScopedInstanceKeys(storage: StorageLike | null, instanceId: string
   for (const k of toRemove) storage.removeItem(k);
 }
 
+/**
+ * Purge ONLY the cached storage & push subscription keys scoped to `(instanceId, principalHash, storeId)`
+ * when a single shared space is revoked (`403 member_revoked`). Never touches `personal`, `default`,
+ * other shared spaces, or sibling `pairing_id`s (`specs/multi-user.md`).
+ */
+export function purgeScopedSpaceKeys(
+  storage: StorageLike | null,
+  args: {
+    readonly instanceId: string;
+    readonly principalHash: string;
+    readonly storeId: string;
+    readonly pairingId?: string;
+  },
+): number {
+  const storeId = args.storeId.trim().toLowerCase();
+  if (!storage || !storeId || storeId === 'default' || storeId === 'personal') return 0;
+  if (typeof storage.length !== 'number' || typeof storage.key !== 'function') return 0;
+  const basePrefixes = [
+    `imp.wb.v2:${args.instanceId}:space:${args.principalHash}:${storeId}`,
+    `imp.wb.v2:${args.instanceId}:push:${args.principalHash}:${storeId}`,
+    `imp-wb-v2:${args.instanceId}:${args.principalHash}:${storeId}`,
+    `imp.zone_a.v1:space_push:${args.instanceId}:${args.principalHash}:${storeId}`,
+  ];
+  if (args.pairingId) {
+    basePrefixes.push(`imp.zone_a.v1:push_route:${args.pairingId.toLowerCase()}:${storeId}`);
+  }
+  const toRemove: string[] = [];
+  for (let i = 0; i < storage.length; i += 1) {
+    const k = storage.key(i);
+    if (!k) continue;
+    if (basePrefixes.some((base) => k === base || k.startsWith(`${base}:`))) {
+      toRemove.push(k);
+    }
+  }
+  for (const k of toRemove) storage.removeItem(k);
+  return toRemove.length;
+}
+
 interface EphemeralCredentialSlot {
   readonly deviceId: string | null;
   readonly accessToken: string | null;
+  readonly principal?: string | null;
+  readonly principalHash?: string | null;
 }
 
 /**
@@ -1004,6 +1127,17 @@ export function createFallbackZoneABridge(opts: FallbackZoneABridgeOptions = {})
   const storage = opts.storage === undefined ? defaultStorage() : opts.storage;
   const target = opts.eventTarget === undefined ? defaultEventTarget() : opts.eventTarget;
   const fetchFn = opts.fetch ?? (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null);
+  const probedStoreMounts = new Map<string, string>();
+  const recordProbedStoreMount = (baseUrl: string, mount: string): void => {
+    probedStoreMounts.delete(baseUrl);
+    if (!mount) return;
+    probedStoreMounts.set(baseUrl, mount);
+    while (probedStoreMounts.size > 16) {
+      const oldest = probedStoreMounts.keys().next().value;
+      if (oldest === undefined) break;
+      probedStoreMounts.delete(oldest);
+    }
+  };
 
   let memoryRegistry: InstanceRegistry = opts.initialRegistry
     ? parseInstanceRegistry(opts.initialRegistry)
@@ -1053,14 +1187,21 @@ export function createFallbackZoneABridge(opts: FallbackZoneABridgeOptions = {})
       }
       case 'server.probe': {
         const args = envelope.args as ZoneAOpMap['server.probe']['args'];
-        if (opts.onProbe) return opts.onProbe(args);
-        if (!fetchFn) {
-          return { status: 'unreachable', baseUrl: args.baseUrl, error: 'Network fetch is unavailable.' };
+        const result = opts.onProbe
+          ? await opts.onProbe(args)
+          : fetchFn
+            ? await probeServerHttp(args.baseUrl, {
+                ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
+                fetch: fetchFn,
+              })
+            : ({ status: 'unreachable', baseUrl: args.baseUrl, error: 'Network fetch is unavailable.' } as const);
+        if (result.status === 'ok') {
+          recordProbedStoreMount(
+            result.baseUrl,
+            proxiedStoreMountFromApiPrefix(result.handshake.store_api_prefix),
+          );
         }
-        return probeServerHttp(args.baseUrl, {
-          ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
-          fetch: fetchFn,
-        });
+        return result;
       }
       case 'pair.scanQr':
         return { uri: opts.onScanQr ? await opts.onScanQr() : null };
@@ -1071,25 +1212,46 @@ export function createFallbackZoneABridge(opts: FallbackZoneABridgeOptions = {})
           if (out.instanceId !== args.expectedInstanceId) {
             throw new ZoneABridgeError('identity_mismatch', describePairError('identity_mismatch'));
           }
-          credentials.set(args.pairingId.toLowerCase(), { deviceId: out.deviceId, accessToken: null });
+          credentials.set(args.pairingId.toLowerCase(), {
+            deviceId: out.deviceId,
+            accessToken: null,
+            principal: out.principal,
+            principalHash: out.principal ? computePrincipalHash(null, true, out.principal) : null,
+          });
           return out;
         }
         if (!fetchFn) {
           throw new ZoneABridgeError('network_error', describePairError('network_error'));
         }
         let res: Response;
+        const reqBody = JSON.stringify({
+          code: args.code,
+          device_label: args.deviceLabel,
+          platform: 'web',
+          app_version: APP_VERSION,
+        });
+        const savedInst = readRegistry().instances.find(
+          (i) => i.pairing_id === args.pairingId.toLowerCase() && i.base_url === args.baseUrl,
+        );
+        const storeMount =
+          proxiedStoreMountFromApiPrefix(savedInst?.handshake.store_api_prefix) ||
+          probedStoreMounts.get(args.baseUrl) ||
+          '';
         try {
-          res = await fetchFn(`${args.baseUrl}/api/auth/pair/exchange`, {
+          res = await fetchFn(`${args.baseUrl}${storeMount}/api/auth/pair/exchange`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
             cache: 'no-store',
-            body: JSON.stringify({
-              code: args.code,
-              device_label: args.deviceLabel,
-              platform: 'web',
-              app_version: APP_VERSION,
-            }),
+            body: reqBody,
           });
+          if (res.status === 404) {
+            res = await fetchFn(`${args.baseUrl}${storeMount}/api/v1/auth/pair/exchange`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+              cache: 'no-store',
+              body: reqBody,
+            });
+          }
         } catch (err) {
           const baseMsg = err instanceof Error ? `${err.name} ${err.message}` : String(err);
           const causeMsg =
@@ -1124,7 +1286,12 @@ export function createFallbackZoneABridge(opts: FallbackZoneABridgeOptions = {})
           throw new ZoneABridgeError('identity_mismatch', describePairError('identity_mismatch'));
         }
         const accessToken = typeof rec['access_token'] === 'string' ? rec['access_token'] : null;
-        credentials.set(args.pairingId.toLowerCase(), { deviceId, accessToken });
+        credentials.set(args.pairingId.toLowerCase(), {
+          deviceId,
+          accessToken,
+          principal,
+          principalHash: computePrincipalHash(null, true, principal),
+        });
         // Never return access_token or refresh_token to Zone A callers.
         return {
           pairingId: args.pairingId.toLowerCase(),
@@ -1176,9 +1343,10 @@ export function createFallbackZoneABridge(opts: FallbackZoneABridgeOptions = {})
             } else if (fetchFn && slot?.deviceId && slot.accessToken) {
               const ac = new AbortController();
               const timer = setTimeout(() => ac.abort(), REVOKE_TIMEOUT_MS);
+              const storeMount = proxiedStoreMountFromApiPrefix(inst.handshake.store_api_prefix);
               try {
                 const res = await fetchFn(
-                  `${inst.base_url}/api/auth/devices/${encodeURIComponent(slot.deviceId)}`,
+                  `${inst.base_url}${storeMount}/api/auth/devices/${encodeURIComponent(slot.deviceId)}`,
                   {
                     method: 'DELETE',
                     headers: { Authorization: `Bearer ${slot.accessToken}` },
@@ -1212,9 +1380,17 @@ export function createFallbackZoneABridge(opts: FallbackZoneABridgeOptions = {})
         writeRegistry(next);
         return { ok: true, serverRevoked, registry: next };
       }
+      case 'instance.setPushMode': {
+        const { pairingId, mode } = envelope.args as ZoneAOpMap['instance.setPushMode']['args'];
+        const next = applyInstancePushMode(readRegistry(), pairingId, mode);
+        writeRegistry(next);
+        return { ok: true, status: mode === 'off' ? 'prompt' : 'granted', registry: next };
+      }
       case 'auth.openSso': {
         const args = envelope.args as AuthOpenSsoArgs;
-        return { completed: opts.onOpenSso ? await opts.onOpenSso(args) : false };
+        if (!opts.onOpenSso) return { completed: false };
+        const res = await opts.onOpenSso(args);
+        return typeof res === 'boolean' ? { completed: res } : res;
       }
       case 'system.openExternal': {
         const { url } = envelope.args as ZoneAOpMap['system.openExternal']['args'];
@@ -1455,5 +1631,229 @@ export function createZoneAHostBridge(opts: {
   return createFallbackZoneABridge({
     ...opts.fallback,
     ...(opts.eventTarget !== undefined ? { eventTarget: opts.eventTarget } : {}),
+  });
+}
+
+export interface PostWakeItemSummary {
+  readonly storeId: string;
+  readonly route: InstanceRoute;
+  readonly title: string;
+  readonly body: string;
+  readonly id?: string;
+}
+
+export interface PostWakeStoresResult {
+  readonly ok: boolean;
+  readonly items: readonly PostWakeItemSummary[];
+  readonly revokedStores: readonly string[];
+  readonly authExpired: boolean;
+  readonly headSeq?: number;
+  readonly resyncRequired?: boolean;
+}
+
+/**
+ * Post-wake hydration for zero-content `mode = "wake"` push envelopes (`specs/multi-user.md`):
+ * on Direct-Store hosts (`storeApiPrefix` set, e.g. `/api/v1` or `/stores/<id>/api/v1`), fetches
+ * bounded `GET <storeMount>/api/push/delta[?since=<sinceSeq>]` (when `sinceSeq` falls behind
+ * `sse_max_gap` or trimmed `events_floor_seq`, `store_http` returns `resync_required: true,
+ * events: []`, surfaced via `resyncRequired` + `headSeq` for the next wake); on legacy monolith
+ * hosts, falls back to Option B `GET /api/{inbox,feed}?stores=all`. Detects confirmed `403`
+ * `member_revoked` per shared `store_id` so the caller can trigger single-space cache/push wipe
+ * without disturbing `Personal` or sibling pairings.
+ */
+export async function fetchPostWakeStoresAll(args: {
+  readonly baseUrl: string;
+  readonly accessToken?: string;
+  readonly storeApiPrefix?: string | null;
+  readonly sinceSeq?: number;
+  readonly fetch?: typeof fetch;
+}): Promise<PostWakeStoresResult> {
+  const norm = normalizeServerUrl(args.baseUrl, { requireExplicitScheme: true });
+  if (!norm.ok) {
+    throw new ZoneABridgeError('invalid_url', norm.error);
+  }
+  const fetchFn = args.fetch ?? (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null);
+  if (!fetchFn) {
+    return { ok: false, items: [], revokedStores: [], authExpired: false };
+  }
+  const headers: Record<string, string> = { Accept: 'application/json' };
+  if (args.accessToken) {
+    headers['Authorization'] = `Bearer ${args.accessToken}`;
+  }
+  const directPrefix = typeof args.storeApiPrefix === 'string' ? args.storeApiPrefix.trim() : '';
+  const storeMount = proxiedStoreMountFromApiPrefix(directPrefix);
+  const mountedStoreId = storeMount ? storeMount.slice('/stores/'.length) : undefined;
+  const isDirectStore = directPrefix.length > 0;
+  const sinceQuery =
+    typeof args.sinceSeq === 'number' && Number.isSafeInteger(args.sinceSeq) && args.sinceSeq > 0
+      ? `?since=${args.sinceSeq}`
+      : '';
+  const endpoints: ReadonlyArray<{ readonly path: string; readonly defaultView: string }> = isDirectStore
+    ? [{ path: `${storeMount}/api/push/delta${sinceQuery}`, defaultView: 'needs_you' }]
+    : [
+        { path: '/api/inbox?stores=all', defaultView: 'needs_you' },
+        { path: '/api/feed?stores=all', defaultView: 'chat' },
+      ];
+
+  const items: PostWakeItemSummary[] = [];
+  const revokedSet = new Set<string>();
+  let authExpired = false;
+  let anyOk = false;
+  let headSeq: number | undefined;
+  let resyncRequired = false;
+
+  const pushItem = (rawItem: unknown, defaultView: string, fallbackStoreId: string): void => {
+    if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) return;
+    const item = rawItem as Record<string, unknown>;
+    const rawStore =
+      typeof item['store_id'] === 'string'
+        ? item['store_id']
+        : typeof item['storeId'] === 'string'
+          ? item['storeId']
+          : fallbackStoreId;
+    const storeId = rawStore.trim().toLowerCase() || fallbackStoreId;
+    if (item['revoked'] === true && storeId !== 'default' && storeId !== 'personal') {
+      revokedSet.add(storeId);
+      return;
+    }
+    const view = typeof item['view'] === 'string' && item['view'].trim() ? item['view'].trim() : defaultView;
+    const channel = typeof item['channel'] === 'string' && item['channel'].trim() ? item['channel'].trim() : undefined;
+    const thread =
+      typeof item['thread_id'] === 'string' && item['thread_id'].trim()
+        ? item['thread_id'].trim()
+        : typeof item['thread'] === 'string' && item['thread'].trim()
+          ? item['thread'].trim()
+          : undefined;
+    const route = parseInstanceRoute({
+      store: storeId,
+      view,
+      ...(channel !== undefined ? { channel } : {}),
+      ...(thread !== undefined ? { thread } : {}),
+    });
+    if (!route) return;
+    items.push(
+      Object.freeze({
+        storeId,
+        route,
+        title: typeof item['title'] === 'string' ? item['title'] : '',
+        body: typeof item['body'] === 'string' ? item['body'] : typeof item['text'] === 'string' ? item['text'] : '',
+        ...(typeof item['id'] === 'string' ? { id: item['id'] } : {}),
+      }),
+    );
+  };
+
+  for (const ep of endpoints) {
+    let res: Response;
+    try {
+      res = await fetchFn(`${norm.value.baseUrl}${ep.path}`, {
+        method: 'GET',
+        headers,
+        cache: 'no-store',
+      });
+    } catch {
+      continue;
+    }
+    if (res.status === 401) {
+      authExpired = true;
+      continue;
+    }
+    const body: unknown = await res.json().catch(() => null);
+    if (res.status === 403) {
+      const rec = body && typeof body === 'object' && !Array.isArray(body) ? (body as Record<string, unknown>) : null;
+      const explicitSid = rec && typeof rec['store_id'] === 'string' ? rec['store_id'].trim().toLowerCase() : '';
+      const confirmedMountRevoke =
+        !explicitSid &&
+        mountedStoreId !== undefined &&
+        rec !== null &&
+        (rec['error'] === 'member_revoked' || rec['code'] === 'member_revoked' || rec['revoked'] === true);
+      const sid = explicitSid || (confirmedMountRevoke ? mountedStoreId : '');
+      if (sid && sid !== 'default' && sid !== 'personal') {
+        revokedSet.add(sid);
+      }
+      continue;
+    }
+    if (!res.ok || !body || typeof body !== 'object' || Array.isArray(body)) {
+      continue;
+    }
+    anyOk = true;
+    const rec = body as Record<string, unknown>;
+    if (Array.isArray(rec['revoked_stores'])) {
+      for (const s of rec['revoked_stores']) {
+        if (typeof s === 'string') {
+          const clean = s.trim().toLowerCase();
+          if (clean && clean !== 'default' && clean !== 'personal') revokedSet.add(clean);
+        }
+      }
+    }
+    const envStoreRaw =
+      mountedStoreId ??
+      (typeof rec['store_id'] === 'string' && rec['store_id'].trim() ? rec['store_id'].trim().toLowerCase() : 'default');
+    const fallbackStoreId = envStoreRaw || 'default';
+    if (isDirectStore) {
+      const rawHead = rec['head_seq'];
+      if (typeof rawHead === 'number' && Number.isSafeInteger(rawHead) && rawHead >= 0) {
+        headSeq = rawHead;
+      }
+      if (rec['resync_required'] === true) {
+        resyncRequired = true;
+      }
+      if (Array.isArray(rec['inbox'])) {
+        for (const rawItem of rec['inbox']) pushItem(rawItem, 'needs_you', fallbackStoreId);
+      }
+      if (Array.isArray(rec['messages'])) {
+        for (const rawItem of rec['messages']) pushItem(rawItem, 'chat', fallbackStoreId);
+      }
+      if (Array.isArray(rec['items'])) {
+        for (const rawItem of rec['items']) pushItem(rawItem, ep.defaultView, fallbackStoreId);
+      }
+      if (items.length === 0 && Array.isArray(rec['events'])) {
+        for (const rawEv of rec['events']) {
+          if (!rawEv || typeof rawEv !== 'object' || Array.isArray(rawEv)) continue;
+          const ev = rawEv as Record<string, unknown>;
+          const payload =
+            ev['payload'] && typeof ev['payload'] === 'object' && !Array.isArray(ev['payload'])
+              ? (ev['payload'] as Record<string, unknown>)
+              : {};
+          const nodeBody =
+            payload['body'] && typeof payload['body'] === 'object' && !Array.isArray(payload['body'])
+              ? (payload['body'] as Record<string, unknown>)
+              : payload;
+          // Explicitly project only presentation/route fields from untrusted StoreEvent bodies;
+          // never copy `revoked` or `store_id`/`storeId` (prevents spoofed shared-space wipe).
+          const projected: Record<string, unknown> = {
+            store_id: fallbackStoreId,
+          };
+          for (const field of ['view', 'channel', 'thread_id', 'thread', 'title', 'body', 'text'] as const) {
+            if (typeof nodeBody[field] === 'string') {
+              projected[field] = nodeBody[field];
+            }
+          }
+          if (typeof nodeBody['id'] === 'string') {
+            projected['id'] = nodeBody['id'];
+          } else if (typeof ev['target'] === 'string' && ev['target']) {
+            projected['id'] = ev['target'];
+          }
+          pushItem(projected, 'chat', fallbackStoreId);
+        }
+      }
+      continue;
+    }
+    const list = Array.isArray(rec['items'])
+      ? rec['items']
+      : Array.isArray(rec['posts'])
+        ? rec['posts']
+        : [];
+    for (const rawItem of list) {
+      pushItem(rawItem, ep.defaultView, fallbackStoreId);
+    }
+  }
+
+  return Object.freeze({
+    ok: anyOk,
+    items: Object.freeze(items),
+    revokedStores: Object.freeze(Array.from(revokedSet)),
+    authExpired,
+    ...(headSeq !== undefined ? { headSeq } : {}),
+    ...(resyncRequired ? { resyncRequired: true } : {}),
   });
 }

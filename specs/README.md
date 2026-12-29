@@ -86,13 +86,18 @@ Backlog items inside roadmap specs use the following priority markers:
 
 | Spec | Summary | Updated |
 |---|---|---|
+| [`agentic-calculus.md`](agentic-calculus.md) | Stratified operational calculus, scoped protocols, Rosetta KB index, and five operating regimes over Option B Store primitives. | 2026-12-27 |
 | [`blocks.md`](blocks.md) | Peer-actor blocks, negotiated UI paradigms, widgets, and UX backlog. | 2026-12-22 |
+| [`cloud.md`](cloud.md) | One-click AWS, GCP, and Azure free-tier deployment with tuned PostgreSQL 16, zero-SSH Tailscale and one-time pairing, in-browser provider auth, zero-downtime state mirror and cutover, Workbench and demo UI launcher, and three-tier anti-staleness verification. | 2026-12-27 |
 | [`keyboard-shortcuts.md`](keyboard-shortcuts.md) | Keyboard-first Workbench, base/plugin shortcuts, and modular overrides. | 2026-12-23 |
 | [`multi-user.md`](multi-user.md) | Personal and shared Stores, multi-swarm routing, RBAC, and unified UI. | 2026-12-25 |
-| [`service-topology.md`](service-topology.md) | Single-binary imp {store, ui, agent} topology, Store API, and cutover. | 2026-12-25 |
+| [`multiplayer-and-durable-turns.md`](multiplayer-and-durable-turns.md) | Option B Pure Store multiplayer side-chat, draft return, durable turns, context deltas, upward-cap RBAC/quorum, and widget presence. | 2026-12-27 |
+| [`packages.md`](packages.md) | Five-directory depth-1 star layout, six-slot package.toml and imp-bundle.toml v2 format, slot isolation, imp pkg/install DX, and W0-W5 unbundling. | 2026-12-27 |
+| [`self-update-and-hot-reload.md`](self-update-and-hot-reload.md) | Unified update detection, opt-in prompts with defer-to-Settings, single-command supervision, zero-config bootstrap, isolated LKG self-rebuild, and durable-turn pause/stop/restart/rehydrate across UI, packages, and server processes. | 2026-12-27 |
 | [`tailscale.md`](tailscale.md) | Private Tailscale HTTPS setup, Rex UX analysis, and phone onboarding. | 2026-12-22 |
 | [`tasks.md`](tasks.md) | Unified recursive tasks plugin, provenance, nav tab, badge, and DAG. | 2026-12-23 |
 | [`views.md`](views.md) | Views plugin architecture, dashboard grammar, data modeling, and class/instance lifecycle. | 2026-12-23 |
+| [`work-calculus.md`](work-calculus.md) | Formal agentic version control, causal work memory, and concurrency protocol over Option B Store primitives. | 2026-12-27 |
 
 <!-- mdformat on -->
 
@@ -119,6 +124,7 @@ Backlog items inside roadmap specs use the following priority markers:
 | [`model-usage-quota.md`](model-usage-quota.md) | Canonical capability-based usage events, compositional quota constraints, and materialized rollups. | 2026-12-22 |
 | [`offline.md`](offline.md) | Read-through UI cache and durable causal offline write queue. | 2026-12-21 |
 | [`plugin-setup.md`](plugin-setup.md) | Declarative plugin.toml [setup], DoorClass::OneWay install recipes, keychain/vault secrets, and readiness UX. | 2026-12-23 |
+| [`service-topology.md`](service-topology.md) | Single-binary imp {store, agent, ui}, pure 6-primitive Store (Option B), data-driven schemas/ACLs, and client-side views. | 2026-12-27 |
 | [`ui-roadmap.md`](ui-roadmap.md) | Phased M0–M9 execution backlog for the domain-free UI engine. | 2026-12-22 |
 
 <!-- mdformat on -->

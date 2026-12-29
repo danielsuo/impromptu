@@ -91,7 +91,7 @@ pub const METHOD_AGENT_PING: &str = "agent/ping";
 
 /// Runtime adapter seam allowing `core::plugin` to stay free of turn/model/tool domain types.
 ///
-/// Implemented by `plugins/turn` (`bridge.rs` in `CL-2`) to translate `serde_json::Value`
+/// Implemented by `packages/turn` (`bridge.rs` in `CL-2`) to translate `serde_json::Value`
 /// callback/state/hook payloads into turn-domain state patches and directives.
 pub trait RuntimeBridge: Send + Sync {
     /// Installs domain-level hooks (such as fork hooks and default authorizers) onto `ctx`.

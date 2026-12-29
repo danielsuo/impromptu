@@ -36,6 +36,36 @@ const ALLOWED_EXTENSIONS: &[&str] = &[
     "txt",
 ];
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+struct AssetManifestEntry {
+    pub sha256: String,
+    pub sha16: String,
+    pub bytes: u64,
+    pub gzip_bytes: u64,
+    pub mime: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+struct AssetManifest {
+    pub schema_version: u32,
+    pub asset_manifest_hash: String,
+    pub ui_version: String,
+    pub assets: BTreeMap<String, AssetManifestEntry>,
+}
+
+fn compute_asset_manifest_hash(assets: &BTreeMap<String, AssetManifestEntry>) -> String {
+    let mut hasher = Sha256::new();
+    for (key, entry) in assets {
+        let record = format!(
+            "{key}\0{}\0{}\0{}\0{}\0{}\n",
+            entry.sha256, entry.sha16, entry.bytes, entry.gzip_bytes, entry.mime
+        );
+        hasher.update(record.as_bytes());
+    }
+    let digest = hasher.finalize();
+    hex::encode(&digest[..8])
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiBundleFileEntry {
     pub bytes: u64,
@@ -487,9 +517,9 @@ pub fn verify_ui_bundle_dir(
 
     let am_raw = fs::read_to_string(canon.join("ui/dist/asset_manifest.json"))
         .map_err(|e| format!("read ui/dist/asset_manifest.json: {e}"))?;
-    let am: impromptu_ui::asset_pack::AssetManifest = serde_json::from_str(&am_raw)
+    let am: AssetManifest = serde_json::from_str(&am_raw)
         .map_err(|e| format!("invalid ui/dist/asset_manifest.json: {e}"))?;
-    let computed_am_hash = impromptu_ui::asset_pack::compute_asset_manifest_hash(&am.assets);
+    let computed_am_hash = compute_asset_manifest_hash(&am.assets);
     if am.schema_version != 1
         || am.asset_manifest_hash != computed_am_hash
         || am.ui_version != am.asset_manifest_hash

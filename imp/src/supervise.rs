@@ -1,0 +1,1237 @@
+//! Single-command triad supervisor (`imp up`), zero-config bootstrap,
+//! same-UID `supervise.sock` IPC, and atomic LKG slot/WAL management (`U1`).
+
+use crate::cli::OutputFormat;
+use crate::default_config::resolve_zero_config_runtime_defaults;
+use crate::store_seed::{compose_policy_docs, SeedApplyOpts, DEFAULT_SEED_PROFILE};
+use clap::Args;
+use crate::runtime::{wait_shutdown_signal, write_file_atomic_mode, ChildProcessGroup};
+use impromptu_core::pkg::runtime::is_loopback_host;
+use impromptu_core::lock_or_recover;
+use impromptu_services::auto_update::wait_for_readyz;
+use impromptu_store::{generate_store_secret, StoreServerAuth};
+use impromptu_store_http::digest_bearer_token;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::fmt;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader as TokioBufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
+
+const ENV_SUPERVISE_DETACHED: &str = "IMP_SUPERVISE_DETACHED";
+const ENV_SUPERVISOR_AGENT_TOKEN: &str = "IMP_SUPERVISOR_AGENT_TOKEN";
+pub const ENV_UPGRADE_SUPERVISOR_SOCK: &str = "IMP_UPGRADE_SUPERVISOR_SOCK";
+
+const MAX_IPC_LINE_BYTES: usize = 16 * 1024;
+const STATE_READYZ_TIMEOUT: Duration = Duration::from_secs(30);
+const UI_READYZ_TIMEOUT: Duration = Duration::from_secs(15);
+const AGENT_READY_TIMEOUT: Duration = Duration::from_secs(20);
+const DETACH_READY_TIMEOUT: Duration = Duration::from_secs(45);
+const CHILD_GRACE_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+const RESTART_WINDOW: Duration = Duration::from_secs(60);
+const MAX_RESTARTS_IN_WINDOW: usize = 5;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// CLI arguments for `imp up` (`EngineCommand::Up`).
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpArgs {
+    /// Run under OS service supervision (non-interactive foreground supervisor).
+    #[arg(long)]
+    pub supervised: bool,
+    /// Detach into the background once the triad reaches `/readyz == 200`.
+    #[arg(long, conflicts_with = "supervised")]
+    pub detach: bool,
+    /// Local loopback TCP port for `imp ui` (defaults to [ui].port or 7700; 0 picks an ephemeral port).
+    #[arg(long, value_name = "PORT")]
+    pub port: Option<u16>,
+    /// Override supervisor state/data directory (defaults to `$XDG_STATE_HOME/impromptu`).
+    #[arg(long = "data-dir", value_name = "PATH")]
+    pub data_dir: Option<PathBuf>,
+}
+
+/// Resolved filesystem layout for `imp up`, zero-config bootstrap, slots, and WAL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuperviseLayout {
+    pub config_dir: PathBuf,
+    pub config_path: Option<PathBuf>,
+    pub state_dir: PathBuf,
+    pub store_path: PathBuf,
+    pub slots_dir: PathBuf,
+    pub run_dir: PathBuf,
+    pub backups_dir: PathBuf,
+    pub logs_dir: PathBuf,
+    pub supervise_sock: PathBuf,
+    pub update_journal_path: PathBuf,
+    pub head_sync_lock_path: PathBuf,
+    pub local_auth_secret_path: PathBuf,
+    pub agent_auth_secret_path: PathBuf,
+    pub store_auth_config_path: PathBuf,
+    pub agent_stores_config_path: PathBuf,
+    pub ui_bind: String,
+    pub ui_port: u16,
+}
+
+impl SuperviseLayout {
+    pub fn resolve(
+        explicit_config: Option<&Path>,
+        explicit_store: Option<&Path>,
+        explicit_data_dir: Option<&Path>,
+        explicit_port: Option<u16>,
+    ) -> Result<Self, String> {
+        let defs = resolve_zero_config_runtime_defaults(
+            explicit_config,
+            explicit_store,
+            explicit_data_dir,
+            explicit_port,
+        )?;
+        Ok(Self::from_dirs(
+            defs.config_dir,
+            defs.config_path,
+            defs.state_dir,
+            defs.store_path,
+            defs.ui_bind,
+            defs.ui_port,
+        ))
+    }
+
+    pub fn from_dirs(
+        config_dir: PathBuf,
+        config_path: Option<PathBuf>,
+        state_dir: PathBuf,
+        store_path: PathBuf,
+        ui_bind: String,
+        ui_port: u16,
+    ) -> Self {
+        let slots_dir = state_dir.join("slots");
+        let run_dir = state_dir.join("run");
+        let backups_dir = state_dir.join("backups");
+        let logs_dir = state_dir.join("logs");
+        let supervise_sock = run_dir.join("supervise.sock");
+        let update_journal_path = run_dir.join("update_journal.json");
+        let head_sync_lock_path = run_dir.join("head_sync.lock");
+        let local_auth_secret_path = run_dir.join("local_auth_secret");
+        let agent_auth_secret_path = run_dir.join("agent_auth_secret");
+        let store_auth_config_path = run_dir.join("store_auth.toml");
+        let agent_stores_config_path = run_dir.join("agent_stores.json");
+        Self {
+            config_dir,
+            config_path,
+            state_dir,
+            store_path,
+            slots_dir,
+            run_dir,
+            backups_dir,
+            logs_dir,
+            supervise_sock,
+            update_journal_path,
+            head_sync_lock_path,
+            local_auth_secret_path,
+            agent_auth_secret_path,
+            store_auth_config_path,
+            agent_stores_config_path,
+            ui_bind,
+            ui_port,
+        }
+    }
+
+    pub fn current_slot_link(&self) -> PathBuf {
+        self.slots_dir.join("current")
+    }
+
+    pub fn lkg_slot_link(&self) -> PathBuf {
+        self.slots_dir.join("lkg")
+    }
+
+    pub fn lkg_prev_slot_link(&self) -> PathBuf {
+        self.slots_dir.join("lkg.prev")
+    }
+}
+
+/// Summary of zero-config filesystem/credential/Store bootstrap (never contains raw secrets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootstrapReport {
+    pub config_dir: PathBuf,
+    pub state_dir: PathBuf,
+    pub store_path: PathBuf,
+    pub slots_dir: PathBuf,
+    pub run_dir: PathBuf,
+    pub backups_dir: PathBuf,
+    pub local_auth_secret_created: bool,
+    pub agent_auth_secret_created: bool,
+    pub store_seeded_created: usize,
+    pub store_seeded_updated: usize,
+    pub store_seeded_unchanged: usize,
+}
+
+#[derive(Clone)]
+pub struct BootstrappedSecrets {
+    pub owner_token: Zeroizing<String>,
+    pub agent_token: Zeroizing<String>,
+    pub report: BootstrapReport,
+}
+
+impl fmt::Debug for BootstrappedSecrets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BootstrappedSecrets")
+            .field("owner_token", &"<redacted>")
+            .field("agent_token", &"<redacted>")
+            .field("report", &self.report)
+            .finish()
+    }
+}
+
+pub fn now_epoch_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// Resolves the current effective UID in 100% safe Rust without `nix::` or `unsafe`.
+pub fn current_process_uid() -> Result<u32, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = fs::metadata("/proc/self") {
+            return Ok(meta.uid());
+        }
+        if tokio::runtime::Handle::try_current().is_ok() {
+            if let Ok((a, _b)) = std::os::unix::net::UnixStream::pair() {
+                let _ = a.set_nonblocking(true);
+                if let Ok(ta) = UnixStream::from_std(a) {
+                    if let Ok(cred) = ta.peer_cred() {
+                        return Ok(cred.uid());
+                    }
+                }
+            }
+        }
+        let id_bin = if Path::new("/usr/bin/id").is_file() { "/usr/bin/id" } else { "id" };
+        let out = Command::new(id_bin)
+            .arg("-u")
+            .output()
+            .map_err(|e| format!("failed to run `{id_bin} -u`: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("`{id_bin} -u` failed with status {}", out.status));
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<u32>()
+            .map_err(|e| format!("failed to parse uid from `{id_bin} -u`: {e}"))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(0)
+    }
+}
+
+/// Ensures `dir` exists as a real non-symlink directory owned by the current UID with `0700` mode.
+pub fn ensure_private_dir_strict(dir: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!("refusing symlink directory '{}'", dir.display()));
+            }
+            if !meta.is_dir() {
+                return Err(format!("expected directory at '{}'", dir.display()));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(dir)
+                .map_err(|ce| format!("failed to create directory '{}': {ce}", dir.display()))?;
+        }
+        Err(e) => {
+            return Err(format!("failed to stat directory '{}': {e}", dir.display()));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = fs::symlink_metadata(dir)
+            .map_err(|e| format!("failed to stat directory '{}': {e}", dir.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!("expected non-symlink directory at '{}'", dir.display()));
+        }
+        let expected_uid = current_process_uid()?;
+        if meta.uid() != expected_uid {
+            return Err(format!(
+                "directory '{}' owned by uid {} != expected uid {expected_uid}",
+                dir.display(),
+                meta.uid()
+            ));
+        }
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("failed to chmod 0700 '{}': {e}", dir.display()))?;
+    }
+    Ok(())
+}
+
+/// Reads an existing `0600` secret file or creates a fresh 32-byte hex secret without clobbering.
+fn read_validated_secret_file(path: &Path) -> Result<(Zeroizing<String>, bool), String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("failed to stat secret '{}': {e}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!("secret path '{}' must be a regular non-symlink file", path.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let expected_uid = current_process_uid()?;
+        if meta.uid() != expected_uid {
+            return Err(format!(
+                "secret file '{}' owned by uid {} != expected uid {expected_uid}",
+                path.display(),
+                meta.uid()
+            ));
+        }
+        if (meta.permissions().mode() & 0o077) != 0 {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("failed to chmod 0600 '{}': {e}", path.display()))?;
+        }
+    }
+    let raw = Zeroizing::new(
+        fs::read_to_string(path)
+            .map_err(|e| format!("failed to read secret '{}': {e}", path.display()))?,
+    );
+    let trimmed = raw.trim();
+    if trimmed.len() < 32 || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!("invalid secret file '{}'", path.display()));
+    }
+    Ok((Zeroizing::new(trimmed.to_string()), false))
+}
+
+fn read_or_create_secret_file(path: &Path) -> Result<(Zeroizing<String>, bool), String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => read_validated_secret_file(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let parent = path
+                .parent()
+                .ok_or_else(|| format!("secret path '{}' has no parent", path.display()))?;
+            ensure_private_dir_strict(parent)?;
+            let raw_bytes = generate_store_secret()?;
+            let secret = Zeroizing::new(hex::encode(raw_bytes));
+            let mut open = fs::OpenOptions::new();
+            open.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                open.mode(0o600);
+            }
+            match open.open(path) {
+                Ok(mut f) => {
+                    f.write_all(secret.as_bytes())
+                        .and_then(|()| f.write_all(b"\n"))
+                        .and_then(|()| f.sync_all())
+                        .map_err(|we| {
+                            let _ = fs::remove_file(path);
+                            format!("failed to write secret '{}': {we}", path.display())
+                        })?;
+                    Ok((secret, true))
+                }
+                Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {
+                    read_validated_secret_file(path)
+                }
+                Err(ce) => Err(format!("failed to create secret '{}': {ce}", path.display())),
+            }
+        }
+        Err(e) => Err(format!("failed to stat secret '{}': {e}", path.display())),
+    }
+}
+
+fn write_store_auth_config(
+    path: &Path,
+    owner_token: &str,
+    agent_token: &str,
+) -> Result<(), String> {
+    let owner_digest = hex::encode(digest_bearer_token(owner_token)?);
+    let agent_digest = hex::encode(digest_bearer_token(agent_token)?);
+    let body = format!(
+        "# Auto-generated by `imp up` zero-config bootstrap (hashed bearer tokens only).\n\
+         \n\
+         [[tokens]]\n\
+         principal = \"human:owner\"\n\
+         scope = \"owner\"\n\
+         digest_sha256 = \"{owner_digest}\"\n\
+         \n\
+         [[tokens]]\n\
+         principal = \"agent:lead\"\n\
+         scope = \"peer\"\n\
+         digest_sha256 = \"{agent_digest}\"\n"
+    );
+    write_file_atomic_mode(path, body.as_bytes(), true)
+}
+
+/// Idempotently creates `0700` zero-config directories (`config`, `state`, `slots`,
+/// `run`, `backups`, `logs`) and `0600` local auth secrets without creating or
+/// overwriting `config.toml` or `store.db`.
+pub fn bootstrap_layout_dirs_and_secrets(
+    layout: &SuperviseLayout,
+) -> Result<BootstrappedSecrets, String> {
+    ensure_private_dir_strict(&layout.config_dir)?;
+    ensure_private_dir_strict(&layout.state_dir)?;
+    ensure_private_dir_strict(&layout.slots_dir)?;
+    ensure_private_dir_strict(&layout.run_dir)?;
+    ensure_private_dir_strict(&layout.backups_dir)?;
+    ensure_private_dir_strict(&layout.logs_dir)?;
+
+    if let Some(store_parent) = layout.store_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        ensure_private_dir_strict(store_parent)?;
+    }
+
+    let (owner_token, local_created) = read_or_create_secret_file(&layout.local_auth_secret_path)?;
+    let (agent_token, agent_created) = read_or_create_secret_file(&layout.agent_auth_secret_path)?;
+    write_store_auth_config(&layout.store_auth_config_path, &owner_token, &agent_token)?;
+
+    Ok(BootstrappedSecrets {
+        owner_token,
+        agent_token,
+        report: BootstrapReport {
+            config_dir: layout.config_dir.clone(),
+            state_dir: layout.state_dir.clone(),
+            store_path: layout.store_path.clone(),
+            slots_dir: layout.slots_dir.clone(),
+            run_dir: layout.run_dir.clone(),
+            backups_dir: layout.backups_dir.clone(),
+            local_auth_secret_created: local_created,
+            agent_auth_secret_created: agent_created,
+            store_seeded_created: 0,
+            store_seeded_updated: 0,
+            store_seeded_unchanged: 0,
+        },
+    })
+}
+
+/// Full zero-config bootstrap: `0700` dirs, `0600` local auth secrets, and
+/// idempotent OSS SQLite Store seeding (zero `config.toml` required).
+pub async fn bootstrap_zero_config(layout: &SuperviseLayout) -> Result<BootstrappedSecrets, String> {
+    let mut boot = bootstrap_layout_dirs_and_secrets(layout)?;
+    let docs = compose_policy_docs(DEFAULT_SEED_PROFILE, &[])?;
+    let server_auth =
+        StoreServerAuth::from_env().with_config_path(layout.config_path.clone());
+    let seed_report = crate::builtins::seed_sqlite_store(
+        layout.store_path.to_string_lossy().into_owned(),
+        server_auth,
+        docs,
+        SeedApplyOpts {
+            profile: DEFAULT_SEED_PROFILE.to_string(),
+            dry_run: false,
+            multi_user: None,
+            owner: None,
+        },
+    )
+    .await?;
+    boot.report.store_seeded_created = seed_report.created;
+    boot.report.store_seeded_updated = seed_report.updated;
+    boot.report.store_seeded_unchanged = seed_report.unchanged;
+    Ok(boot)
+}
+
+mod preview;
+pub use preview::*;
+mod slots;
+pub use slots::*;
+mod staging;
+pub use staging::*;
+mod triad;
+use triad::*;
+mod updater;
+pub use updater::*;
+
+// ---------------------------------------------------------------------------
+// Same-UID `run/supervise.sock` Unix-Socket IPC
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SuperviseRequest {
+    Status,
+    Ps,
+    Shutdown,
+    ReloadReady,
+    ApplyUpdate {
+        #[serde(default)]
+        slot_id: Option<String>,
+        #[serde(default)]
+        staging_dir: Option<PathBuf>,
+        #[serde(default)]
+        bin_path: Option<PathBuf>,
+        #[serde(default)]
+        ui_dir: Option<PathBuf>,
+        #[serde(default)]
+        repo_dir: Option<PathBuf>,
+        #[serde(default)]
+        target_rev: Option<String>,
+        #[serde(default)]
+        expected_version: Option<String>,
+        #[serde(default)]
+        soak_secs: Option<u64>,
+        #[serde(default)]
+        force: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedProcSnapshot {
+    pub name: String,
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    pub running: bool,
+    pub ready: bool,
+    pub restarts: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuperviseResponse {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uptime_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_slot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shutting_down: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub processes: Option<Vec<ManagedProcSnapshot>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_outcome: Option<SelfUpdateOutcome>,
+}
+
+impl SuperviseResponse {
+    pub fn err(msg: impl Into<String>) -> Self {
+        Self { error: Some(msg.into()), ..Self::default() }
+    }
+}
+
+/// Fail-closed peer UID verification for `supervise.sock`.
+pub fn verify_peer_uid(peer_uid: u32, expected_uid: u32) -> Result<(), String> {
+    if peer_uid != expected_uid {
+        return Err(format!(
+            "unauthorized supervise.sock peer uid {peer_uid} != expected uid {expected_uid}"
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct SupervisorStatusState {
+    pub phase: String,
+    pub started_at: Instant,
+    pub ui_url: Option<String>,
+    pub store_url: Option<String>,
+    pub active_slot: Option<String>,
+    pub shutting_down: bool,
+    pub procs: Vec<ManagedProcSnapshot>,
+}
+
+impl SupervisorStatusState {
+    pub fn new(active_slot: Option<String>) -> Self {
+        Self {
+            phase: "starting".to_string(),
+            started_at: Instant::now(),
+            ui_url: None,
+            store_url: None,
+            active_slot,
+            shutting_down: false,
+            procs: Vec::new(),
+        }
+    }
+
+    pub fn is_ready(&self) -> bool {
+        !self.shutting_down
+            && self.phase == "running"
+            && self.procs.len() == 3
+            && self.procs.iter().all(|p| p.running && p.ready)
+    }
+}
+
+/// Binds `supervise.sock` inside a `0700` `run_dir` with `0600` socket permissions.
+pub async fn bind_supervise_socket(sock_path: &Path) -> Result<(UnixListener, u32), String> {
+    let run_dir = sock_path
+        .parent()
+        .ok_or_else(|| format!("supervise.sock '{}' has no parent", sock_path.display()))?;
+    ensure_private_dir_strict(run_dir)?;
+
+    if let Ok(meta) = fs::symlink_metadata(sock_path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt;
+            if !meta.file_type().is_socket() {
+                return Err(format!(
+                    "refusing to unlink non-socket path '{}'",
+                    sock_path.display()
+                ));
+            }
+        }
+        if UnixStream::connect(sock_path).await.is_ok() {
+            return Err(format!(
+                "another supervisor is already listening on {}",
+                sock_path.display()
+            ));
+        }
+        fs::remove_file(sock_path)
+            .map_err(|e| format!("failed removing stale socket '{}': {e}", sock_path.display()))?;
+    }
+
+    let listener = UnixListener::bind(sock_path)
+        .map_err(|e| format!("failed to bind '{}': {e}", sock_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("failed to chmod 0600 '{}': {e}", sock_path.display()))?;
+    }
+    let expected_uid = current_process_uid()?;
+    Ok((listener, expected_uid))
+}
+
+type UpdateDispatchTx = tokio::sync::mpsc::UnboundedSender<(
+    PreparedSelfUpdate,
+    SelfUpdateOpts,
+    tokio::sync::oneshot::Sender<SuperviseResponse>,
+)>;
+
+async fn handle_supervise_conn(
+    mut stream: UnixStream,
+    expected_uid: u32,
+    state: Arc<Mutex<SupervisorStatusState>>,
+    shutdown_notify: Arc<Notify>,
+    update_ctx: Option<(SuperviseLayout, Zeroizing<String>, UpdateDispatchTx)>,
+) {
+    #[cfg(unix)]
+    {
+        let Ok(cred) = stream.peer_cred() else {
+            return;
+        };
+        if verify_peer_uid(cred.uid(), expected_uid).is_err() {
+            return;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = expected_uid;
+
+    let (rd, mut wr) = stream.split();
+    let mut limited = TokioBufReader::new(rd.take(MAX_IPC_LINE_BYTES as u64 + 1));
+    let mut line = String::new();
+    let io_timeout = Duration::from_secs(5);
+    let resp = match tokio::time::timeout(io_timeout, limited.read_line(&mut line)).await {
+        Err(_) => SuperviseResponse::err("supervisor request read timed out"),
+        Ok(Ok(0)) => return,
+        Ok(Ok(n)) if n > MAX_IPC_LINE_BYTES => {
+            SuperviseResponse::err("supervisor request exceeded 16 KiB limit")
+        }
+        Ok(Ok(_)) => match serde_json::from_str::<SuperviseRequest>(line.trim()) {
+            Ok(SuperviseRequest::Status) => {
+                let st = lock_or_recover(&state);
+                SuperviseResponse {
+                    ok: true,
+                    op: Some("status".into()),
+                    phase: Some(st.phase.clone()),
+                    supervisor_pid: Some(std::process::id()),
+                    uptime_ms: Some(st.started_at.elapsed().as_millis() as u64),
+                    ui_url: st.ui_url.clone(),
+                    store_url: st.store_url.clone(),
+                    active_slot: st.active_slot.clone(),
+                    ready: Some(st.is_ready()),
+                    shutting_down: Some(st.shutting_down),
+                    processes: Some(st.procs.clone()),
+                    ..Default::default()
+                }
+            }
+            Ok(SuperviseRequest::Ps) => {
+                let st = lock_or_recover(&state);
+                SuperviseResponse {
+                    ok: true,
+                    op: Some("ps".into()),
+                    supervisor_pid: Some(std::process::id()),
+                    processes: Some(st.procs.clone()),
+                    ..Default::default()
+                }
+            }
+            Ok(SuperviseRequest::ReloadReady) => {
+                let st = lock_or_recover(&state);
+                SuperviseResponse {
+                    ok: true,
+                    op: Some("reload_ready".into()),
+                    phase: Some(st.phase.clone()),
+                    supervisor_pid: Some(std::process::id()),
+                    ui_url: st.ui_url.clone(),
+                    store_url: st.store_url.clone(),
+                    active_slot: st.active_slot.clone(),
+                    ready: Some(st.is_ready()),
+                    shutting_down: Some(st.shutting_down),
+                    ..Default::default()
+                }
+            }
+            Ok(SuperviseRequest::Shutdown) => {
+                {
+                    let mut st = lock_or_recover(&state);
+                    st.shutting_down = true;
+                    st.phase = "stopping".to_string();
+                }
+                shutdown_notify.notify_waiters();
+                SuperviseResponse {
+                    ok: true,
+                    op: Some("shutdown".into()),
+                    phase: Some("stopping".into()),
+                    supervisor_pid: Some(std::process::id()),
+                    ready: Some(false),
+                    shutting_down: Some(true),
+                    ..Default::default()
+                }
+            }
+            Ok(SuperviseRequest::ApplyUpdate {
+                slot_id,
+                staging_dir,
+                bin_path,
+                ui_dir,
+                repo_dir,
+                target_rev,
+                expected_version,
+                soak_secs,
+                force,
+            }) => {
+                if let Some((layout, owner_tok, tx)) = update_ctx {
+                    let resolved = load_layout_upgrade_config(&layout).and_then(|cfg| {
+                        let source = resolve_candidate_source_for_config(
+                            &cfg,
+                            CandidateSourceInput {
+                                staging_dir,
+                                bin_path,
+                                ui_dir,
+                                repo_dir,
+                                target_rev,
+                                skip_frontend: false,
+                            },
+                        )?;
+                        Ok((cfg, source))
+                    });
+                    match resolved {
+                        Err(e) => SuperviseResponse::err(e),
+                        Ok((cfg, source)) => {
+                            let mut opts = SelfUpdateOpts::new(source);
+                            opts.slot_id = slot_id;
+                            opts.expected_version = expected_version;
+                            opts.force_quarantined = force;
+                            opts.allow_source_build =
+                                Some(cfg.allow_source_build && !cfg.is_release_artifact_mode());
+                            opts.retain_slots = Some(cfg.retain_slots);
+                            opts.pre_migrate_backup = Some(cfg.pre_migrate_backup);
+                            opts.store_url = lock_or_recover(&state).store_url.clone();
+                            opts.auth_token = Some(owner_tok);
+                            if let Some(s) = soak_secs {
+                                opts.soak_duration = Duration::from_secs(s);
+                            }
+                            match prepare_self_update(&layout, &opts, None).await {
+                                Err(e) => SuperviseResponse::err(e),
+                                Ok(prepared) => {
+                                    let (rtx, rrx) = tokio::sync::oneshot::channel();
+                                    if let Err(tokio::sync::mpsc::error::SendError((
+                                        dropped_prepared,
+                                        dropped_opts,
+                                        _,
+                                    ))) = tx.send((prepared, opts, rtx))
+                                    {
+                                        cleanup_staging_slot_dir(&dropped_prepared.staged.staging_dir);
+                                        let _ = dropped_prepared
+                                            .lease_guard
+                                            .release(
+                                                &layout,
+                                                dropped_opts.store_url.as_deref(),
+                                                dropped_opts.auth_token.as_ref(),
+                                            )
+                                            .await;
+                                        SuperviseResponse::err("supervisor loop is shutting down")
+                                    } else {
+                                        match tokio::time::timeout(Duration::from_secs(960), rrx).await {
+                                            Ok(Ok(r)) => r,
+                                            Ok(Err(_)) => SuperviseResponse::err("supervisor dropped update reply"),
+                                            Err(_) => SuperviseResponse::err("supervisor update timed out"),
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    SuperviseResponse::err("live updates are disabled on this supervisor socket")
+                }
+            }
+            Err(e) => SuperviseResponse::err(format!("invalid supervisor request: {e}")),
+        },
+        Ok(Err(e)) => SuperviseResponse::err(format!("failed reading supervisor request: {e}")),
+    };
+
+    if let Ok(mut bytes) = serde_json::to_vec(&resp) {
+        bytes.push(b'\n');
+        let _ = tokio::time::timeout(io_timeout, async {
+            let _ = wr.write_all(&bytes).await;
+            let _ = wr.flush().await;
+        })
+        .await;
+    }
+}
+
+pub async fn serve_supervise_socket(
+    listener: UnixListener,
+    expected_uid: u32,
+    state: Arc<Mutex<SupervisorStatusState>>,
+    shutdown_notify: Arc<Notify>,
+    stop: CancellationToken,
+) {
+    serve_supervise_socket_with_updates(listener, expected_uid, state, shutdown_notify, stop, None)
+        .await;
+}
+
+async fn serve_supervise_socket_with_updates(
+    listener: UnixListener,
+    expected_uid: u32,
+    state: Arc<Mutex<SupervisorStatusState>>,
+    shutdown_notify: Arc<Notify>,
+    stop: CancellationToken,
+    update_ctx: Option<(SuperviseLayout, Zeroizing<String>, UpdateDispatchTx)>,
+) {
+    loop {
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => break,
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, _)) => {
+                        let st = Arc::clone(&state);
+                        let notify = Arc::clone(&shutdown_notify);
+                        let uctx = update_ctx.clone();
+                        tokio::spawn(handle_supervise_conn(stream, expected_uid, st, notify, uctx));
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+}
+
+/// Sends a single request over `supervise.sock` and returns the parsed [`SuperviseResponse`].
+pub async fn send_supervise_request(
+    sock_path: &Path,
+    req: &SuperviseRequest,
+) -> Result<SuperviseResponse, String> {
+    let mut stream = UnixStream::connect(sock_path)
+        .await
+        .map_err(|e| format!("failed to connect to '{}': {e}", sock_path.display()))?;
+    let mut payload = serde_json::to_vec(req).map_err(|e| e.to_string())?;
+    payload.push(b'\n');
+    stream
+        .write_all(&payload)
+        .await
+        .map_err(|e| format!("failed writing supervise request: {e}"))?;
+    stream.flush().await.map_err(|e| format!("failed flushing supervise request: {e}"))?;
+
+    let mut reader = TokioBufReader::new(stream.take(MAX_IPC_LINE_BYTES as u64 + 1));
+    let mut line = String::new();
+    let n = reader
+        .read_line(&mut line)
+        .await
+        .map_err(|e| format!("failed reading supervise response: {e}"))?;
+    if n == 0 {
+        return Err("supervisor closed socket without responding".into());
+    }
+    serde_json::from_str::<SuperviseResponse>(line.trim())
+        .map_err(|e| format!("invalid supervisor response JSON: {e}"))
+}
+
+// ---------------------------------------------------------------------------
+// `SuperviseRunner` (`imp up`) Triad Process Orchestration
+// ---------------------------------------------------------------------------
+
+pub struct SuperviseRunner {
+    pub layout: SuperviseLayout,
+    pub supervised: bool,
+    pub detach: bool,
+    pub output_format: OutputFormat,
+}
+
+impl SuperviseRunner {
+    pub fn from_args(
+        args: &UpArgs,
+        explicit_config: Option<&Path>,
+        explicit_store: Option<&Path>,
+        output_format: OutputFormat,
+    ) -> Result<Self, String> {
+        let layout = SuperviseLayout::resolve(
+            explicit_config,
+            explicit_store,
+            args.data_dir.as_deref(),
+            args.port,
+        )?;
+        if !is_loopback_host(&layout.ui_bind) {
+            return Err(format!(
+                "refusing `imp up` quick-start bind on non-loopback '{}' (run `imp setup tailscale` or bind 127.0.0.1)",
+                layout.ui_bind
+            ));
+        }
+        Ok(Self {
+            layout,
+            supervised: args.supervised,
+            detach: args.detach,
+            output_format,
+        })
+    }
+
+    fn run_detached_parent(&self) -> Result<(), String> {
+        ensure_private_dir_strict(&self.layout.logs_dir)?;
+        let exe = resolve_active_imp_binary(&self.layout)?;
+        let sup_log = open_log_file_0600(&self.layout.logs_dir.join("supervisor.log"))?;
+
+        let mut cmd = Command::new(&exe);
+        if let Some(ref cfg) = self.layout.config_path {
+            cmd.arg("--config").arg(cfg);
+        }
+        cmd.arg("--store")
+            .arg(&self.layout.store_path)
+            .arg("--output-format")
+            .arg("jsonl")
+            .arg("up")
+            .arg("--supervised")
+            .arg("--data-dir")
+            .arg(&self.layout.state_dir)
+            .arg("--port")
+            .arg(self.layout.ui_port.to_string())
+            .env(ENV_SUPERVISE_DETACHED, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(sup_log));
+
+        // `kill_on_drop = false` keeps PR_SET_PDEATHSIG unarmed so the detached
+        // supervisor outlives this parent CLI process cleanly.
+        let mut group = ChildProcessGroup::spawn(cmd, false)
+            .map_err(|e| format!("failed to spawn detached supervisor: {e}"))?;
+        let (_, stdout_opt, _) = group.take_std_pipes();
+        let stdout = stdout_opt.ok_or_else(|| "detached supervisor missing stdout".to_string())?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut br = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match br.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if let Ok(val) = serde_json::from_str::<Value>(line.trim()) {
+                            if val["event"].as_str() == Some("triad_ready") {
+                                let _ = tx.send(val);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let ready = match rx.recv_timeout(DETACH_READY_TIMEOUT) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = group.kill_group();
+                let _ = group.wait();
+                return Err(format!(
+                    "detached supervisor failed to become ready ({e}); check {}",
+                    self.layout.logs_dir.join("supervisor.log").display()
+                ));
+            }
+        };
+        group.disarm();
+
+        match self.output_format {
+            OutputFormat::Json | OutputFormat::Jsonl => {
+                println!("{ready}");
+            }
+            OutputFormat::Text => {
+                println!(
+                    "Impromptu detached supervisor started (pid={}, ui={}, store={}, sock={})",
+                    ready["supervisor_pid"],
+                    ready["ui_url"].as_str().unwrap_or(""),
+                    ready["store_url"].as_str().unwrap_or(""),
+                    self.layout.supervise_sock.display()
+                );
+            }
+        }
+        let _ = std::io::stdout().flush();
+        Ok(())
+    }
+
+    pub async fn run(&self) -> Result<(), String> {
+        if self.detach && std::env::var_os(ENV_SUPERVISE_DETACHED).is_none() {
+            return self.run_detached_parent();
+        }
+
+        let _recovery = recover_update_journal_on_boot(&self.layout)?;
+        let boot = bootstrap_zero_config(&self.layout).await?;
+        let _ = ensure_initial_slot_seeded(&self.layout);
+        let active_slot = read_slot_symlink(&self.layout.current_slot_link()).ok().flatten();
+        let imp_bin = resolve_active_imp_binary(&self.layout)?;
+
+        let (listener, expected_uid) = bind_supervise_socket(&self.layout.supervise_sock).await?;
+        let status_state = Arc::new(Mutex::new(SupervisorStatusState::new(active_slot)));
+        let shutdown_notify = Arc::new(Notify::new());
+        let ipc_stop = CancellationToken::new();
+        let (update_tx, update_rx) = tokio::sync::mpsc::unbounded_channel();
+        let ipc_task = tokio::spawn(serve_supervise_socket_with_updates(
+            listener,
+            expected_uid,
+            Arc::clone(&status_state),
+            Arc::clone(&shutdown_notify),
+            ipc_stop.clone(),
+            Some((self.layout.clone(), boot.owner_token.clone(), update_tx)),
+        ));
+
+        let res = self
+            .run_supervision_loop(imp_bin, &boot, &status_state, &shutdown_notify, update_rx)
+            .await;
+
+        ipc_stop.cancel();
+        let _ = ipc_task.await;
+        let _ = fs::remove_file(&self.layout.supervise_sock);
+        res
+    }
+
+    async fn start_triad(
+        &self,
+        imp_bin: &Path,
+        boot: &BootstrappedSecrets,
+        triad: &mut TriadChildren,
+        status_state: &Arc<Mutex<SupervisorStatusState>>,
+    ) -> Result<(String, String), String> {
+        let (mut state_proc, store_url) = spawn_state_process(imp_bin, &self.layout, 0)?;
+        wait_for_readyz(&format!("{store_url}/readyz"), STATE_READYZ_TIMEOUT, None, None).await?;
+        state_proc.ready = true;
+        triad.state = Some(state_proc);
+
+        let (mut ui_proc, ui_url) = match spawn_ui_process(imp_bin, &self.layout, &store_url, 0) {
+            Ok(v) => v,
+            Err(e) => {
+                triad.stop_all_reverse();
+                return Err(e);
+            }
+        };
+        if let Err(e) =
+            wait_for_readyz(&format!("{ui_url}/readyz"), UI_READYZ_TIMEOUT, None, None).await
+        {
+            triad.ui = Some(ui_proc);
+            triad.stop_all_reverse();
+            return Err(e);
+        }
+        ui_proc.ready = true;
+        triad.ui = Some(ui_proc);
+
+        let agent_proc = match spawn_agent_process(
+            imp_bin,
+            &self.layout,
+            &store_url,
+            &boot.agent_token,
+            0,
+        ) {
+            Ok(a) => a,
+            Err(e) => {
+                triad.stop_all_reverse();
+                return Err(e);
+            }
+        };
+        triad.agent = Some(agent_proc);
+
+        {
+            let mut st = lock_or_recover(status_state);
+            st.phase = "running".to_string();
+            st.store_url = Some(store_url.clone());
+            st.ui_url = Some(ui_url.clone());
+            st.procs = triad.snapshots();
+        }
+        Ok((store_url, ui_url))
+    }
+
+    async fn run_supervision_loop(
+        &self,
+        mut imp_bin: PathBuf,
+        boot: &BootstrappedSecrets,
+        status_state: &Arc<Mutex<SupervisorStatusState>>,
+        shutdown_notify: &Arc<Notify>,
+        mut update_rx: tokio::sync::mpsc::UnboundedReceiver<(
+            PreparedSelfUpdate,
+            SelfUpdateOpts,
+            tokio::sync::oneshot::Sender<SuperviseResponse>,
+        )>,
+    ) -> Result<(), String> {
+        let mut triad = TriadChildren::new();
+        let (mut store_url, ui_url) =
+            self.start_triad(&imp_bin, boot, &mut triad, status_state).await?;
+
+        let ready_json = json!({
+            "event": "triad_ready",
+            "supervised": self.supervised,
+            "supervisor_pid": std::process::id(),
+            "ui_url": ui_url,
+            "store_url": store_url,
+            "supervise_sock": self.layout.supervise_sock,
+            "store_path": self.layout.store_path,
+        });
+        match self.output_format {
+            OutputFormat::Json | OutputFormat::Jsonl => println!("{ready_json}"),
+            OutputFormat::Text => println!(
+                "Impromptu triad ready: ui={ui_url} store={store_url} agent=lead (sock={})",
+                self.layout.supervise_sock.display()
+            ),
+        }
+        let _ = std::io::stdout().flush();
+
+        let mut poll = tokio::time::interval(Duration::from_millis(150));
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut state_restarts = VecDeque::new();
+        let mut ui_restarts = VecDeque::new();
+        let mut agent_restarts = VecDeque::new();
+
+        let sig_fut = wait_shutdown_signal();
+        tokio::pin!(sig_fut);
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut sig_fut => {
+                    let mut st = lock_or_recover(status_state);
+                    st.shutting_down = true;
+                    st.phase = "stopping".to_string();
+                    break;
+                }
+                () = shutdown_notify.notified() => break,
+                Some((prepared, opts, reply_tx)) = update_rx.recv() => {
+                    let mut live_store = Some(store_url.clone());
+                    let resp = match apply_prepared_update_to_triad(
+                        &self.layout,
+                        prepared,
+                        TriadUpdateCtx {
+                            triad: &mut triad,
+                            boot,
+                            status_state,
+                            live_store_url: &mut live_store,
+                        },
+                        &opts,
+                        None,
+                    ).await {
+                        Ok(outcome) => {
+                            if let Some(u) = live_store {
+                                store_url = u;
+                            }
+                            if let Ok(next_bin) = resolve_active_imp_binary(&self.layout) {
+                                imp_bin = next_bin;
+                            }
+                            state_restarts.clear();
+                            ui_restarts.clear();
+                            agent_restarts.clear();
+                            let st = lock_or_recover(status_state);
+                            SuperviseResponse {
+                                ok: matches!(outcome, SelfUpdateOutcome::Applied { .. }),
+                                op: Some("apply_update".into()),
+                                phase: Some(st.phase.clone()),
+                                supervisor_pid: Some(std::process::id()),
+                                ui_url: st.ui_url.clone(),
+                                store_url: st.store_url.clone(),
+                                active_slot: st.active_slot.clone(),
+                                ready: Some(st.is_ready()),
+                                update_outcome: Some(outcome),
+                                ..Default::default()
+                            }
+                        }
+                        Err(e) => SuperviseResponse::err(e),
+                    };
+                    let _ = reply_tx.send(resp);
+                }
+                _ = poll.tick() => {
+                    if lock_or_recover(status_state).shutting_down {
+                        break;
+                    }
+                    if let Some((prev, st)) = check_child_exited(&mut triad.state) {
+                        if !record_restart_within_window(&mut state_restarts) {
+                            triad.stop_all_reverse();
+                            return Err(format!("imp state exited repeatedly ({st}); giving up"));
+                        }
+                        eprintln!("[imp up] imp state exited unexpectedly ({st}); restarting triad");
+                        triad.stop_all_reverse();
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        (store_url, _) =
+                            self.start_triad(&imp_bin, boot, &mut triad, status_state).await?;
+                        if let Some(ref mut c) = triad.state {
+                            c.restarts = prev + 1;
+                        }
+                        {
+                            let mut st = lock_or_recover(status_state);
+                            st.procs = triad.snapshots();
+                        }
+                        continue;
+                    }
+                    if let Some((prev, st)) = check_child_exited(&mut triad.ui) {
+                        if !record_restart_within_window(&mut ui_restarts) {
+                            triad.stop_all_reverse();
+                            return Err(format!("imp ui exited repeatedly ({st}); giving up"));
+                        }
+                        eprintln!("[imp up] imp ui exited unexpectedly ({st}); restarting ui");
+                        if let Some(mut old_ui) = triad.ui.take() {
+                            old_ui.stop_reverse_graceful();
+                        }
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        let (mut new_ui, new_ui_url) =
+                            spawn_ui_process(&imp_bin, &self.layout, &store_url, prev + 1)?;
+                        wait_for_readyz(&format!("{new_ui_url}/readyz"), UI_READYZ_TIMEOUT, None, None).await?;
+                        new_ui.ready = true;
+                        triad.ui = Some(new_ui);
+                        lock_or_recover(status_state).ui_url = Some(new_ui_url);
+                    }
+                    if let Some((prev, st)) = check_child_exited(&mut triad.agent) {
+                        if !record_restart_within_window(&mut agent_restarts) {
+                            triad.stop_all_reverse();
+                            return Err(format!("imp agent exited repeatedly ({st}); giving up"));
+                        }
+                        eprintln!("[imp up] imp agent exited unexpectedly ({st}); restarting lead agent");
+                        if let Some(mut old_agent) = triad.agent.take() {
+                            old_agent.stop_reverse_graceful();
+                        }
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        triad.agent = Some(spawn_agent_process(
+                            &imp_bin,
+                            &self.layout,
+                            &store_url,
+                            &boot.agent_token,
+                            prev + 1,
+                        )?);
+                    }
+                    let snaps = triad.snapshots();
+                    lock_or_recover(status_state).procs = snaps;
+                }
+            }
+        }
+
+        triad.stop_all_reverse();
+        let mut st = lock_or_recover(status_state);
+        st.phase = "stopped".to_string();
+        st.procs.clear();
+        Ok(())
+    }
+}

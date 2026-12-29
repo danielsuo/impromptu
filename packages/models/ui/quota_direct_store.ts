@@ -1,0 +1,388 @@
+// Pure 6-primitive Option B Direct-Store adapter for packages/models/ui (lazy-loaded).
+import { type CommandCommitTransport, dispatchCommand } from '@imp/core/commands.js';
+import type { JsonObject } from '@imp/core/state';
+
+export interface ModelsDirectStoreEntry {
+  readonly id: string;
+  readonly url: string;
+}
+
+export interface ModelsDirectStoreConfig {
+  readonly stores: readonly ModelsDirectStoreEntry[];
+  readonly activeStoreId?: string;
+}
+
+export interface ModelsClientLike {
+  readonly baseUrl?: string;
+  json<T>(input: string, init?: RequestInit): Promise<T>;
+}
+
+const STORE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const BAD_URL_RE = /[\x00-\x1f\x7f]|^(?:javascript|data|vbscript):|\/\/[^/@]*@/i;
+const STORE_V1 = '/api' + '/v1';
+const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+const asStr = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
+const isSafeInt = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+
+const CLIENT_CACHE = new WeakMap<object, ModelsDirectStoreConfig | null>();
+const CLIENT_INFLIGHT = new WeakMap<object, Promise<ModelsDirectStoreConfig | null>>();
+
+function raceSignal<T>(p: Promise<T>, signal?: AbortSignal): Promise<T | null> {
+  if (!signal) return p;
+  if (signal.aborted) return Promise.resolve(null);
+  return new Promise<T | null>((resolve, reject) => {
+    const onAbort = () => resolve(null);
+    signal.addEventListener('abort', onAbort, { once: true });
+    p.then(
+      (v) => { signal.removeEventListener('abort', onAbort); resolve(v); },
+      (e) => { signal.removeEventListener('abort', onAbort); reject(e); },
+    );
+  });
+}
+
+export function parseModelsStoreConfig(raw: unknown): ModelsDirectStoreConfig | null {
+  if (!isObj(raw) || !Array.isArray(raw['stores'])) return null;
+  const seen = new Set<string>();
+  const stores: ModelsDirectStoreEntry[] = [];
+  for (const it of raw['stores']) {
+    if (!isObj(it)) return null;
+    const id = STORE_ID_RE.test(asStr(it['id'])) ? asStr(it['id']) : '';
+    const u = id ? asStr(it['url']).replace(/\/+$/, '') : '';
+    if (!u || BAD_URL_RE.test(u) || (!u.startsWith('/stores/') && !/^https?:\/\//i.test(u)) || seen.has(id)) return null;
+    seen.add(id);
+    stores.push({ id, url: u });
+  }
+  if (!stores.length) return null;
+  const act = asStr(raw['activeStoreId']) || asStr(raw['default_store']);
+  return { stores, ...(act && seen.has(act) ? { activeStoreId: act } : {}) };
+}
+
+export async function resolveModelsDirectStore(
+  client: ModelsClientLike,
+  signal?: AbortSignal,
+): Promise<ModelsDirectStoreConfig | null> {
+  const fromGlobal = parseModelsStoreConfig((globalThis as Record<string, unknown>)['__impDirectStoreConfig']);
+  if (fromGlobal) return fromGlobal;
+  if (CLIENT_CACHE.has(client)) return CLIENT_CACHE.get(client) ?? null;
+  if (typeof document === 'undefined' || !document.querySelector?.('meta[name="imp-static-shell"][content="1"]')) {
+    return null;
+  }
+  const inflight = CLIENT_INFLIGHT.get(client);
+  if (inflight) return raceSignal(inflight, signal);
+  const job = (async (): Promise<ModelsDirectStoreConfig | null> => {
+    try {
+      const j = await client.json<unknown>('/config.json', { cache: 'no-store', credentials: 'same-origin' });
+      const parsed = parseModelsStoreConfig(j);
+      CLIENT_CACHE.set(client, parsed);
+      return parsed;
+    } catch (e) {
+      const st = isObj(e) && typeof e['status'] === 'number' ? e['status'] : 0;
+      if (st >= 400 && st < 500) CLIENT_CACHE.set(client, null);
+      return null;
+    } finally {
+      CLIENT_INFLIGHT.delete(client);
+    }
+  })();
+  CLIENT_INFLIGHT.set(client, job);
+  return raceSignal(job, signal);
+}
+
+function resolveStoreBase(cfg: ModelsDirectStoreConfig, client: ModelsClientLike, storeId?: string): string {
+  const want = (storeId ?? '').trim();
+  let entry: ModelsDirectStoreEntry | undefined;
+  if (want && want !== 'default') {
+    entry = cfg.stores.find((s) => s.id === want);
+    if (!entry) {
+      throw Object.assign(new Error(`Unknown store_id: ${want}`), { status: 404, code: 'E_UNKNOWN_STORE' });
+    }
+  } else {
+    entry = cfg.stores.find((s) => s.id === cfg.activeStoreId) ?? cfg.stores[0]!;
+  }
+  let u = entry.url.replace(/\/+$/, '');
+  const bp = (client.baseUrl ?? '').replace(/\/+$/, '');
+  if (u.startsWith('/') && bp && u.startsWith(`${bp}/`)) {
+    u = u.slice(bp.length);
+  }
+  return u;
+}
+
+const decodeSqlVal = (v: unknown): unknown => {
+  if (v === 'Null' || v === null || v === undefined) return null;
+  if (isObj(v)) {
+    if ('Json' in v) return v['Json'];
+    const inner = v['Text'] ?? v['Int'] ?? v['Real'] ?? v['Bool'];
+    return inner === undefined ? null : inner;
+  }
+  return v;
+};
+
+const decodeRow = (raw: unknown): Record<string, unknown> | null => {
+  if (!isObj(raw)) return null;
+  const cols = isObj(raw['columns']) ? raw['columns'] : isObj(raw['fields']) ? raw['fields'] : raw;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(cols)) {
+    if (k === 'version') continue;
+    out[k] = decodeSqlVal(v);
+  }
+  return out;
+};
+
+async function storeRead(
+  client: ModelsClientLike,
+  storeBase: string,
+  read: unknown,
+  signal?: AbortSignal,
+): Promise<{ readonly result: Record<string, unknown>; readonly headSeq: number }> {
+  const raw = await client.json<unknown>(`${storeBase}${STORE_V1}/read`, {
+    method: 'POST',
+    cache: 'no-store',
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify({ op: 'read', read }),
+    ...(signal ? { signal } : {}),
+  });
+  const obj = isObj(raw) ? raw : {};
+  const result = isObj(obj['result']) ? obj['result'] : {};
+  const snap = isObj(result['Snapshot']) ? result['Snapshot'] : null;
+  const headSeq = snap && isSafeInt(snap['seq']) ? snap['seq'] : 0;
+  return { result, headSeq };
+}
+
+const WINDOW_MS: Record<string, number> = {
+  '5m': 300_000,
+  '15m': 900_000,
+  '1h': 3_600_000,
+  '6h': 21_600_000,
+  '24h': 86_400_000,
+  '7d': 604_800_000,
+  '30d': 2_592_000_000,
+};
+
+export async function getModelsViaDirectStore(
+  client: ModelsClientLike,
+  cfg: ModelsDirectStoreConfig,
+  rawUrl: string,
+  signal?: AbortSignal,
+): Promise<Record<string, unknown>> {
+  const u = new URL(rawUrl, 'http://local');
+  const sp = u.searchParams;
+  const storeBase = resolveStoreBase(cfg, client, sp.get('store_id') ?? undefined);
+  const p = u.pathname;
+
+  if (p.endsWith('/api/quota/summary')) {
+    const win = sp.get('window') || '5m';
+    let snapOut: { readonly result: Record<string, unknown>; readonly headSeq: number };
+    try {
+      snapOut = await storeRead(
+        client,
+        storeBase,
+        {
+          Snapshot: {
+            reads: [
+              { TableQuery: { table: 'quota_profiles', query: { filters: [], order_by: [], limit: 200 } } },
+              { Node: { id: 'policy:store.settings' } },
+              { Nodes: { tags: ['quota_profile'], limit: 100 } },
+            ],
+          },
+        },
+        signal,
+      );
+    } catch (e) {
+      const st = isObj(e) && typeof e['status'] === 'number' ? e['status'] : 0;
+      if (st !== 400 && st !== 404) throw e;
+      snapOut = await storeRead(
+        client,
+        storeBase,
+        {
+          Snapshot: {
+            reads: [
+              { Node: { id: 'policy:store.settings' } },
+              { Nodes: { tags: ['quota_profile'], limit: 100 } },
+            ],
+          },
+        },
+        signal,
+      );
+      const fbSnap = isObj(snapOut.result['Snapshot']) ? snapOut.result['Snapshot'] : {};
+      const fbRes = Array.isArray(fbSnap['results']) ? fbSnap['results'] : [];
+      snapOut = {
+        headSeq: snapOut.headSeq,
+        result: { Snapshot: { ...fbSnap, results: [{ TableRows: [] }, ...fbRes] } },
+      };
+    }
+    const { result, headSeq } = snapOut;
+    const snap = isObj(result['Snapshot']) ? result['Snapshot'] : {};
+    const results = Array.isArray(snap['results']) ? snap['results'] : [];
+    const rows = isObj(results[0]) && Array.isArray(results[0]['TableRows']) ? results[0]['TableRows'] : [];
+    const policy = isObj(results[1]) && isObj(results[1]['Node']) ? results[1]['Node'] : null;
+    const nodeProfiles = isObj(results[2]) && Array.isArray(results[2]['Nodes']) ? results[2]['Nodes'] : [];
+    const profiles = rows.length > 0
+      ? rows.map(decodeRow).filter((r): r is Record<string, unknown> => r !== null)
+      : nodeProfiles.filter((n): n is Record<string, unknown> => isObj(n) && n['deleted'] !== true && isObj(n['body'])).map((n) => n['body'] as Record<string, unknown>);
+    const pBody = policy && isObj(policy['body']) ? policy['body'] : {};
+    const defaultModel = asStr(pBody['models.default']) || (isObj(pBody['models']) ? asStr(pBody['models']['default']) : '');
+    return {
+      window: win,
+      quota_profiles: profiles,
+      ...(defaultModel ? { default_model: defaultModel } : {}),
+      as_of_seq: isSafeInt(snap['seq']) ? snap['seq'] : headSeq,
+    };
+  }
+
+  if (p.endsWith('/api/models/catalog')) {
+    let snapOut: { readonly result: Record<string, unknown>; readonly headSeq: number };
+    try {
+      snapOut = await storeRead(
+        client,
+        storeBase,
+        {
+          Snapshot: {
+            reads: [
+              { TableQuery: { table: 'models', query: { filters: [], order_by: [], limit: 200 } } },
+              { Node: { id: 'policy:store.settings' } },
+              { Nodes: { tags: ['model_catalog'], limit: 200 } },
+            ],
+          },
+        },
+        signal,
+      );
+    } catch (e) {
+      const st = isObj(e) && typeof e['status'] === 'number' ? e['status'] : 0;
+      if (st !== 400 && st !== 404) throw e;
+      snapOut = await storeRead(
+        client,
+        storeBase,
+        {
+          Snapshot: {
+            reads: [
+              { Node: { id: 'policy:store.settings' } },
+              { Nodes: { tags: ['model_catalog'], limit: 200 } },
+            ],
+          },
+        },
+        signal,
+      );
+      const fbSnap = isObj(snapOut.result['Snapshot']) ? snapOut.result['Snapshot'] : {};
+      const fbRes = Array.isArray(fbSnap['results']) ? fbSnap['results'] : [];
+      snapOut = {
+        headSeq: snapOut.headSeq,
+        result: { Snapshot: { ...fbSnap, results: [{ TableRows: [] }, ...fbRes] } },
+      };
+    }
+    const { result, headSeq } = snapOut;
+    const snap = isObj(result['Snapshot']) ? result['Snapshot'] : {};
+    const results = Array.isArray(snap['results']) ? snap['results'] : [];
+    const rows = isObj(results[0]) && Array.isArray(results[0]['TableRows']) ? results[0]['TableRows'] : [];
+    const policy = isObj(results[1]) && isObj(results[1]['Node']) ? results[1]['Node'] : null;
+    const nodeModels = isObj(results[2]) && Array.isArray(results[2]['Nodes']) ? results[2]['Nodes'] : [];
+    const models = rows.length > 0
+      ? rows.map(decodeRow).filter((r): r is Record<string, unknown> => r !== null)
+      : nodeModels.filter((n): n is Record<string, unknown> => isObj(n) && n['deleted'] !== true && isObj(n['body'])).map((n) => n['body'] as Record<string, unknown>);
+    const pBody = policy && isObj(policy['body']) ? policy['body'] : {};
+    const defaultModel = asStr(pBody['models.default']) || (isObj(pBody['models']) ? asStr(pBody['models']['default']) : '');
+    return {
+      models,
+      ...(defaultModel ? { default_model: defaultModel } : {}),
+      as_of_seq: isSafeInt(snap['seq']) ? snap['seq'] : headSeq,
+    };
+  }
+
+  // /api/usage/series
+  const win = sp.get('window') || '5m';
+  const bucket = sp.get('bucket') || '';
+  const sinceMs = Date.now() - (WINDOW_MS[win] ?? 300_000);
+  const snapFilters: unknown[] = [{ column: 'ts_ms', op: { Gte: { Int: sinceMs } } }];
+  if (bucket) snapFilters.push({ column: 'bucket_key', op: { Eq: { Text: bucket } } });
+  const rollupTable = win === '7d' || win === '30d' ? 'usage_rollup_1h' : 'usage_rollup_1m';
+  let result: Record<string, unknown> = {};
+  let headSeq = 0;
+  try {
+    const out = await storeRead(
+      client,
+      storeBase,
+      {
+        Snapshot: {
+          reads: [
+            { TableQuery: { table: 'quota_snapshots', query: { filters: snapFilters, order_by: [{ column: 'ts_ms', desc: true }], limit: 200 } } },
+            { TableQuery: { table: 'quota_profiles', query: { filters: bucket ? [{ column: 'bucket_key', op: { Eq: { Text: bucket } } }] : [], order_by: [], limit: 200 } } },
+            { TableQuery: { table: rollupTable, query: { filters: [], order_by: [], limit: 200 } } },
+          ],
+        },
+      },
+      signal,
+    );
+    result = out.result;
+    headSeq = out.headSeq;
+  } catch (e) {
+    const st = isObj(e) && typeof e['status'] === 'number' ? e['status'] : 0;
+    if (st !== 400 && st !== 404) throw e;
+  }
+  const snap = isObj(result['Snapshot']) ? result['Snapshot'] : {};
+  const results = Array.isArray(snap['results']) ? snap['results'] : [];
+  const snapRows = (isObj(results[0]) && Array.isArray(results[0]['TableRows']) ? results[0]['TableRows'] : [])
+    .map(decodeRow).filter((r): r is Record<string, unknown> => r !== null);
+  const profRows = (isObj(results[1]) && Array.isArray(results[1]['TableRows']) ? results[1]['TableRows'] : [])
+    .map(decodeRow).filter((r): r is Record<string, unknown> => r !== null);
+  const rollupRows = (isObj(results[2]) && Array.isArray(results[2]['TableRows']) ? results[2]['TableRows'] : [])
+    .map(decodeRow).filter((r): r is Record<string, unknown> => r !== null);
+
+  const quotaSnapshots = snapRows.map((r) => (isObj(r['payload']) ? { ...r, ...r['payload'] } : r));
+  return {
+    window: win,
+    quota_snapshots: quotaSnapshots,
+    quota_profiles: profRows,
+    samples: quotaSnapshots,
+    bucket_rows: [],
+    rollups: rollupRows,
+    as_of_seq: isSafeInt(snap['seq']) ? snap['seq'] : headSeq,
+  };
+}
+
+export async function refreshModelsViaDirectStore(
+  client: ModelsClientLike,
+  cfg: ModelsDirectStoreConfig,
+  opts?: { readonly storeId?: string; readonly force?: boolean; readonly clientOpId?: string; readonly signal?: AbortSignal },
+): Promise<Record<string, unknown>> {
+  const storeBase = resolveStoreBase(cfg, client, opts?.storeId);
+  const sig = opts?.signal ?? new AbortController().signal;
+  let inlineNodes: unknown[] = [];
+  const transport: CommandCommitTransport = {
+    async commit(req, signal) {
+      const serialized = JSON.stringify({
+        client_op_id: req.clientOpId,
+        preconditions: req.preconditions,
+        ops: req.ops,
+      });
+      const raw = await client.json<unknown>(`${storeBase}${STORE_V1}/commit`, {
+        method: 'POST',
+        cache: 'no-store',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: serialized,
+        signal,
+      });
+      const obj = isObj(raw) ? raw : {};
+      const headSeq = isSafeInt(obj['head_seq']) ? obj['head_seq'] : 0;
+      inlineNodes = Array.isArray(obj['nodes']) ? obj['nodes'] : [];
+      return { ok: true, headSeq, ...(obj['deduped'] === true ? { deduplicated: true } : {}) };
+    },
+  };
+  const out = await dispatchCommand(transport, {
+    storeId: opts?.storeId || 'default',
+    op: 'models.refresh',
+    door: 'two_way',
+    params: { force: Boolean(opts?.force) } as JsonObject,
+    ...(opts?.clientOpId !== undefined ? { clientOpId: opts.clientOpId } : {}),
+    extraTags: ['op:models.refresh'],
+    ttlMs: 30_000,
+  }, sig);
+  const headSeq = out.commit.ok ? out.commit.headSeq : 0;
+  for (const n of inlineNodes) {
+    if (isObj(n) && n['id'] === out.commandId) {
+      const tags = Array.isArray(n['tags']) ? n['tags'] : [];
+      const b = isObj(n['body']) ? n['body'] : {};
+      if (tags.includes('status:succeeded') || asStr(b['status']) === 'succeeded') {
+        return { ok: true, seq: headSeq, event: { seq: headSeq }, ...(isObj(b['result']) ? b['result'] : {}) };
+      }
+    }
+  }
+  return { ok: true, seq: headSeq, event: { seq: headSeq }, queued: true };
+}

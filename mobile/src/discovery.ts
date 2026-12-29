@@ -2,9 +2,9 @@
 // (specs/mobile-native.md).
 
 /** Canonical native shell version stamped by `mobile/scripts/release_meta.py`. */
-export const APP_VERSION = '0.0.1748';
+export const APP_VERSION = '0.0.2445';
 export const APP_MIN_PROTO = 1;
-export const APP_MAX_PROTO = 1;
+export const APP_MAX_PROTO = 2;
 export const IMP_HOST_VERSION = 1;
 export const DEFAULT_PROBE_TIMEOUT_MS = 3_000;
 export const MAX_SERVER_URL_LENGTH = 2_048;
@@ -57,10 +57,12 @@ export interface DiscoveryPush {
 
 export interface DiscoveryHandshake {
   readonly service: 'impromptu';
+  readonly role?: string | null;
   readonly instance_id: string;
   readonly display_name: string | null;
   readonly protocol_version: number;
   readonly min_protocol_version: number;
+  readonly store_api_prefix?: string | null;
   readonly ui_version: string;
   readonly asset_manifest_hash: string;
   readonly schema_version: number;
@@ -148,6 +150,10 @@ const PAIR_URL_TAIL_RE = /\b((?:https?:\/\/[^\s?#"'<>]+\/pair\/*|impromptu:\/\/p
 const FRAGMENT_CODE_RE = /#code=[^\s&#"'<>]*/gi;
 const QUERY_CODE_RE = /([?&])code=[^\s&#"'<>]*/gi;
 const HEXTET_RE = /^[0-9a-f]{1,4}$/;
+const PRINTABLE_ASCII_NO_PCT_RE = /^[\u0021-\u0024\u0026-\u007e]+$/;
+const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const NUMERIC_DNS_LABEL_RE = /^(?:[0-9]+|0x[0-9a-f]*)$/;
+const ASCII_DIGITS_RE = /^[0-9]*$/;
 const TAILSCALE_DNS_SUFFIXES = ['.ts.net', '.beta.tailscale.net'] as const;
 
 /** Strip embedded userinfo, query strings, and fragments from a URL before storing or surfacing it. */
@@ -249,6 +255,49 @@ function classifyIpv6(h: readonly number[]): HostKind {
   if (h0 === 0xfd7a && h1 === 0x115c && h2 === 0xa1e0) return 'tailscale_cgnat';
   if ((h0 & 0xfe00) === 0xfc00 || (h0 & 0xffc0) === 0xfe80) return 'lan';
   return 'public';
+}
+
+function extractAuthorityHost(rawAuthority: string): string | null {
+  if (rawAuthority.startsWith('[')) {
+    const close = rawAuthority.indexOf(']');
+    if (close === -1) return null;
+    const rest = rawAuthority.slice(close + 1);
+    if (rest && (!rest.startsWith(':') || !ASCII_DIGITS_RE.test(rest.slice(1)))) {
+      return null;
+    }
+    return rawAuthority.slice(0, close + 1);
+  }
+  const colon = rawAuthority.indexOf(':');
+  if (colon !== -1) {
+    if (!ASCII_DIGITS_RE.test(rawAuthority.slice(colon + 1))) return null;
+    return rawAuthority.slice(0, colon);
+  }
+  return rawAuthority;
+}
+
+function isValidServerHost(rawHost: string): boolean {
+  // Require printable ASCII without '%' before lowercasing so non-ASCII case folds
+  // (such as U+212A -> 'k') and percent-encoded hosts are rejected fail-closed.
+  if (!PRINTABLE_ASCII_NO_PCT_RE.test(rawHost)) return false;
+  const host = rawHost.toLowerCase();
+  if (host.includes('[') || host.includes(']')) {
+    if (!host.startsWith('[') || !host.endsWith(']') || host.length <= 2) return false;
+    return parseIpv6(host.slice(1, -1)) !== null;
+  }
+  if (host.includes(':')) {
+    return parseIpv6(host) !== null;
+  }
+  if (parseIpv4(host) !== null) return true;
+  const dns = host.endsWith('.') ? host.slice(0, -1) : host;
+  if (dns.length === 0 || dns.length > 253) return false;
+  const labels = dns.split('.');
+  for (const label of labels) {
+    if (!DNS_LABEL_RE.test(label)) return false;
+  }
+  // Reject all-digit and WHATWG hex IPv4 final labels (e.g. 0177.0.0.1, 12345, 0x64400001)
+  // so non-canonical numeric hosts fail closed consistently with ServerURL.swift.
+  const last = labels[labels.length - 1];
+  return last !== undefined && !NUMERIC_DNS_LABEL_RE.test(last);
 }
 
 function hasValidSubdomainSuffix(host: string, suffix: string): boolean {
@@ -375,6 +424,11 @@ export function normalizeServerUrl(raw: string, opts: NormalizeUrlOptions = {}):
     }
   }
 
+  const rawHost = extractAuthorityHost(rawAuthority);
+  if (rawHost === null || !isValidServerHost(rawHost)) {
+    return { ok: false, error: 'Enter a valid http:// or https:// server URL.' };
+  }
+
   let parsed: URL;
   try {
     parsed = new URL(candidate);
@@ -397,6 +451,9 @@ export function normalizeServerUrl(raw: string, opts: NormalizeUrlOptions = {}):
 
   const scheme: 'https' | 'http' = parsed.protocol === 'https:' ? 'https' : 'http';
   const host = parsed.hostname.toLowerCase();
+  if (!isValidServerHost(host)) {
+    return { ok: false, error: 'Enter a valid http:// or https:// server URL.' };
+  }
   const defaultPort = scheme === 'https' ? 443 : 80;
   const explicitPort = parsed.port !== '';
   const port = explicitPort ? Number(parsed.port) : defaultPort;
@@ -542,15 +599,33 @@ export function parseDiscoveryHandshake(
   if (oidcRaw !== null && (!isPlainObject(oidcRaw) || hasForbiddenOwnKey(oidcRaw))) {
     return { ok: false, error: 'Discovery response has invalid oidc metadata.' };
   }
+  const roleRaw = raw['role'];
+  let role: string | undefined;
+  if (roleRaw !== undefined && roleRaw !== null) {
+    if (typeof roleRaw !== 'string' || !roleRaw.trim()) {
+      return { ok: false, error: 'Discovery response has invalid role.' };
+    }
+    role = roleRaw.trim();
+  }
+  const storeApiPrefixRaw = raw['store_api_prefix'];
+  let storeApiPrefix: string | undefined;
+  if (storeApiPrefixRaw !== undefined && storeApiPrefixRaw !== null) {
+    if (typeof storeApiPrefixRaw !== 'string' || !storeApiPrefixRaw.startsWith('/') || !isValidBasePath(storeApiPrefixRaw)) {
+      return { ok: false, error: 'Discovery response has invalid store_api_prefix.' };
+    }
+    storeApiPrefix = storeApiPrefixRaw;
+  }
 
   return {
     ok: true,
     value: Object.freeze({
       service: 'impromptu',
+      ...(role !== undefined ? { role } : {}),
       instance_id: instanceId,
       display_name: displayName === null ? null : displayName.trim() || null,
       protocol_version: protocolVersion,
       min_protocol_version: minProtocolVersion,
+      ...(storeApiPrefix !== undefined ? { store_api_prefix: storeApiPrefix } : {}),
       ui_version: uiVersion.trim(),
       asset_manifest_hash: assetManifestHash.trim(),
       schema_version: schemaVersion,
@@ -641,9 +716,347 @@ async function fetchWithTimeout(
   }
 }
 
+const STORE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const DEFAULT_STORE_API_PREFIX = '/api/v1';
+
+/** Extract the same-origin `StaticUiHost` proxied store mount (`/stores/<id>`) from `store_api_prefix`, or `''`. */
+export function proxiedStoreMountFromApiPrefix(rawPrefix: string | null | undefined): string {
+  if (typeof rawPrefix !== 'string') return '';
+  const trimmed = rawPrefix.trim();
+  if (!trimmed.startsWith('/stores/')) return '';
+  const rest = trimmed.slice('/stores/'.length);
+  const slash = rest.indexOf('/');
+  if (slash <= 0) return '';
+  const storeId = rest.slice(0, slash);
+  if (!STORE_ID_RE.test(storeId)) return '';
+  const tail = rest.slice(slash).replace(/\/+$/, '');
+  if (!isValidBasePath(tail) || (tail !== DEFAULT_STORE_API_PREFIX && !tail.startsWith('/api/'))) {
+    return '';
+  }
+  return `/stores/${storeId}`;
+}
+
+interface StaticUiHostHello {
+  readonly uiVersion: string;
+  readonly assetManifestHash: string;
+  readonly basePath: string;
+  readonly proxiedStoreIds: readonly string[];
+  readonly externalStoreIds: readonly string[];
+  readonly preferredStoreId: string | null;
+}
+
+function extractPreferredStoreId(
+  obj: Record<string, unknown>,
+): { readonly ok: true; readonly value: string | null } | { readonly ok: false; readonly error: string } {
+  let resolved: string | null = null;
+  const rawDefault = obj['default_store'] !== undefined ? obj['default_store'] : obj['defaultStore'];
+  if (rawDefault !== undefined && rawDefault !== null) {
+    if (typeof rawDefault !== 'string' || !STORE_ID_RE.test(rawDefault)) {
+      return { ok: false, error: 'UI host default_store is invalid.' };
+    }
+    resolved = rawDefault;
+  }
+  const rawActive = obj['active_store_id'] !== undefined ? obj['active_store_id'] : obj['activeStoreId'];
+  if (rawActive !== undefined && rawActive !== null) {
+    if (typeof rawActive !== 'string' || !STORE_ID_RE.test(rawActive)) {
+      return { ok: false, error: 'UI host active_store_id is invalid.' };
+    }
+    resolved = rawActive;
+  }
+  return { ok: true, value: resolved };
+}
+
+function parseStaticUiHostHello(
+  raw: unknown,
+  expectedBasePath: string,
+): { readonly ok: true; readonly value: StaticUiHostHello } | { readonly ok: false; readonly error: string } | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (obj['service'] !== 'impromptu') return null;
+  if (typeof obj['role'] !== 'string' || obj['role'].trim() !== 'ui') return null;
+  if (obj['instance_id'] !== undefined && obj['instance_id'] !== null) return null;
+
+  const proto = obj['protocol_version'];
+  const minProto = obj['min_protocol_version'];
+  if (
+    typeof proto !== 'number' ||
+    !Number.isSafeInteger(proto) ||
+    proto < 0 ||
+    typeof minProto !== 'number' ||
+    !Number.isSafeInteger(minProto) ||
+    minProto < 0 ||
+    evaluateProtocolCompatibility({ protocol_version: proto, min_protocol_version: minProto }).status !== 'compatible'
+  ) {
+    return { ok: false, error: 'UI host protocol version is incompatible.' };
+  }
+  const uiVersion = typeof obj['ui_version'] === 'string' ? obj['ui_version'].trim() : '';
+  const manifestHash = typeof obj['asset_manifest_hash'] === 'string' ? obj['asset_manifest_hash'].trim() : '';
+  if (!uiVersion || !manifestHash) {
+    return { ok: false, error: 'UI host ui_version or asset_manifest_hash is missing.' };
+  }
+  const rawBasePath = obj['base_path'];
+  if (typeof rawBasePath !== 'string') {
+    return { ok: false, error: 'UI host base_path is invalid.' };
+  }
+  const cleanBp = rawBasePath === '' || rawBasePath === '/' ? '' : rawBasePath.replace(/\/+$/, '');
+  if ((cleanBp !== '' && !isValidBasePath(cleanBp)) || cleanBp !== expectedBasePath) {
+    return { ok: false, error: 'UI host base_path does not match requested URL.' };
+  }
+  const rawStores = obj['stores'];
+  if (!Array.isArray(rawStores)) {
+    return { ok: false, error: 'UI host stores list is missing.' };
+  }
+  if (rawStores.length === 0) {
+    return { ok: false, error: 'UI host has no configured stores.' };
+  }
+  const seen = new Set<string>();
+  const proxiedStoreIds: string[] = [];
+  const externalStoreIds: string[] = [];
+  for (const entry of rawStores) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      return { ok: false, error: 'UI host advertised an invalid store descriptor.' };
+    }
+    const item = entry as Record<string, unknown>;
+    const storeId = item['id'];
+    const rawUrl = typeof item['url'] === 'string' ? item['url'].trim() : '';
+    if (typeof storeId !== 'string' || !STORE_ID_RE.test(storeId) || seen.has(storeId) || !rawUrl) {
+      return { ok: false, error: 'UI host advertised an invalid store descriptor.' };
+    }
+    seen.add(storeId);
+    const rawProxied = item['proxied'];
+    if (rawProxied !== undefined && rawProxied !== null && typeof rawProxied !== 'boolean') {
+      return { ok: false, error: 'UI host store proxied flag must be a boolean.' };
+    }
+    const proxied = rawProxied === true;
+    if (proxied) {
+      const cleanUrl = rawUrl.length > 1 ? rawUrl.replace(/\/+$/, '') : rawUrl;
+      const unprefixed = `/stores/${storeId}`;
+      const prefixed = cleanBp ? `${cleanBp}${unprefixed}` : unprefixed;
+      if (cleanUrl !== prefixed && cleanUrl !== unprefixed) {
+        return { ok: false, error: `UI host proxied store "${storeId}" URL must match "${prefixed}".` };
+      }
+      proxiedStoreIds.push(storeId);
+    } else {
+      if (rawUrl.startsWith('/') || !normalizeServerUrl(rawUrl, { requireExplicitScheme: true }).ok) {
+        return { ok: false, error: `UI host direct store "${storeId}" URL is invalid.` };
+      }
+      externalStoreIds.push(storeId);
+    }
+  }
+  const pref = extractPreferredStoreId(obj);
+  if (!pref.ok) return pref;
+  return {
+    ok: true,
+    value: {
+      uiVersion,
+      assetManifestHash: manifestHash,
+      basePath: cleanBp,
+      proxiedStoreIds,
+      externalStoreIds,
+      preferredStoreId: pref.value,
+    },
+  };
+}
+
+function rewriteProxiedStoreOidc(
+  oidc: Readonly<Record<string, unknown>> | null,
+  hostBasePath: string,
+  storeId: string,
+): Readonly<Record<string, unknown>> | null {
+  if (!oidc) return null;
+  const mount = `/stores/${storeId}`;
+  const fullMount = hostBasePath ? `${hostBasePath}${mount}` : mount;
+  const next: Record<string, unknown> = { ...oidc };
+  for (const key of ['start_endpoint', 'callback_endpoint', 'exchange_endpoint', 'authorization_endpoint'] as const) {
+    const raw = typeof next[key] === 'string' ? (next[key] as string).trim() : '';
+    if (!raw.startsWith('/') || raw.startsWith('//')) continue;
+    const qIdx = raw.indexOf('?');
+    const pathPart = qIdx >= 0 ? raw.slice(0, qIdx) : raw;
+    if (pathPart === fullMount || pathPart.startsWith(`${fullMount}/`)) continue;
+    if (hostBasePath && (pathPart === mount || pathPart.startsWith(`${mount}/`))) {
+      next[key] = `${hostBasePath}${raw}`;
+    } else if (hostBasePath && pathPart.startsWith(`${hostBasePath}/`)) {
+      next[key] = `${fullMount}${raw.slice(hostBasePath.length)}`;
+    } else {
+      next[key] = `${fullMount}${raw}`;
+    }
+  }
+  return Object.freeze(next);
+}
+
+async function fetchSameOriginConfigPreferredStore(
+  fetchFn: typeof fetch,
+  baseUrl: string,
+  timeoutMs: number,
+): Promise<{ readonly ok: true; readonly value: string | null } | { readonly ok: false; readonly error: string }> {
+  let res: Response;
+  try {
+    res = await fetchWithTimeout(fetchFn, `${baseUrl}/config.json`, timeoutMs);
+  } catch {
+    return { ok: true, value: null };
+  }
+  if (res.status === 404 || res.status === 204) {
+    return { ok: true, value: null };
+  }
+  if (res.type === 'opaqueredirect' || REDIRECT_STATUSES.has(res.status) || res.status !== 200 || isHtmlResponse(res)) {
+    return { ok: false, error: `UI host /config.json returned HTTP ${res.status || 302}.` };
+  }
+  const text = await res.text();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { ok: false, error: 'UI host /config.json returned invalid JSON.' };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, error: 'UI host /config.json must be a JSON object.' };
+  }
+  return extractPreferredStoreId(parsed as Record<string, unknown>);
+}
+
+async function probeResolvedHttp(
+  fetchFn: typeof fetch,
+  baseUrl: string,
+  expectedBasePath: string,
+  endpointPrefix: string,
+  timeoutMs: number,
+  allowUiStoreHop: boolean,
+): Promise<ServerProbeResult> {
+  const paths = ['/.well-known/impromptu', '/api/hello'] as const;
+  for (const suffix of paths) {
+    const res = await fetchWithTimeout(fetchFn, `${baseUrl}${endpointPrefix}${suffix}`, timeoutMs);
+    if (res.type === 'opaqueredirect' || REDIRECT_STATUSES.has(res.status)) {
+      const location = res.headers.get('location')?.trim() || undefined;
+      return {
+        status: 'sso_required',
+        baseUrl,
+        httpStatus: res.status || 302,
+        ...(location !== undefined ? { location } : {}),
+      };
+    }
+    if (res.status === 404) {
+      continue;
+    }
+    if (isHtmlResponse(res)) {
+      return { status: 'sso_required', baseUrl, httpStatus: res.status };
+    }
+    if (res.status !== 200) {
+      return {
+        status: 'unreachable',
+        baseUrl,
+        error: `Discovery endpoint returned HTTP ${res.status}.`,
+      };
+    }
+    const text = await res.text();
+    if (/^\s*<!doctype\s+html|^\s*<html\b/i.test(text)) {
+      return { status: 'sso_required', baseUrl, httpStatus: res.status };
+    }
+    let payload: unknown;
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      return { status: 'unreachable', baseUrl, error: 'Discovery endpoint returned invalid JSON.' };
+    }
+    const uiHello = parseStaticUiHostHello(payload, expectedBasePath);
+    if (uiHello !== null) {
+      if (!allowUiStoreHop) {
+        return {
+          status: 'unreachable',
+          baseUrl,
+          error: 'Proxied store returned a nested UI host discovery response.',
+        };
+      }
+      if (!uiHello.ok) {
+        return { status: 'unreachable', baseUrl, error: uiHello.error };
+      }
+      const info = uiHello.value;
+      if (info.proxiedStoreIds.length === 0) {
+        return {
+          status: 'unreachable',
+          baseUrl,
+          error:
+            info.externalStoreIds.length > 0
+              ? 'UI host exposes only cross-origin direct stores; enter the Store URL directly.'
+              : 'UI host has no configured stores.',
+        };
+      }
+      let preferred = info.preferredStoreId;
+      if (preferred === null && (info.proxiedStoreIds.length > 1 || info.externalStoreIds.length > 0)) {
+        const cfgPref = await fetchSameOriginConfigPreferredStore(fetchFn, baseUrl, timeoutMs);
+        if (!cfgPref.ok) {
+          return { status: 'unreachable', baseUrl, error: cfgPref.error };
+        }
+        preferred = cfgPref.value;
+      }
+      let selectedStoreId: string;
+      if (preferred !== null) {
+        if (!info.proxiedStoreIds.includes(preferred)) {
+          return {
+            status: 'unreachable',
+            baseUrl,
+            error: info.externalStoreIds.includes(preferred)
+              ? `UI host default store "${preferred}" is cross-origin; enter the Store URL directly.`
+              : `UI host default store "${preferred}" is not an active same-origin store.`,
+          };
+        }
+        selectedStoreId = preferred;
+      } else if (info.proxiedStoreIds.includes('default')) {
+        selectedStoreId = 'default';
+      } else {
+        selectedStoreId = info.proxiedStoreIds[0]!;
+      }
+
+      const storeProbe = await probeResolvedHttp(
+        fetchFn,
+        baseUrl,
+        expectedBasePath,
+        `/stores/${selectedStoreId}`,
+        timeoutMs,
+        false,
+      );
+      if (storeProbe.status !== 'ok') {
+        return storeProbe;
+      }
+      const sh = storeProbe.handshake;
+      const innerPrefix = (sh.store_api_prefix ?? DEFAULT_STORE_API_PREFIX).replace(/\/+$/, '');
+      if (!isValidBasePath(innerPrefix) || (innerPrefix !== DEFAULT_STORE_API_PREFIX && !innerPrefix.startsWith('/api/'))) {
+        return { status: 'unreachable', baseUrl, error: 'Proxied store advertised an invalid store_api_prefix.' };
+      }
+      const merged: DiscoveryHandshake = Object.freeze({
+        ...sh,
+        role: sh.role ?? 'store',
+        store_api_prefix: `/stores/${selectedStoreId}${innerPrefix}`,
+        ui_version: sh.ui_version === 'none' ? info.uiVersion : sh.ui_version,
+        asset_manifest_hash: sh.asset_manifest_hash === 'none' ? info.assetManifestHash : sh.asset_manifest_hash,
+        base_path: info.basePath,
+        oidc: rewriteProxiedStoreOidc(sh.oidc, info.basePath, selectedStoreId),
+      });
+      return { status: 'ok', baseUrl, handshake: merged };
+    }
+    const parsed = parseDiscoveryHandshake(payload);
+    if (!parsed.ok) {
+      return { status: 'unreachable', baseUrl, error: parsed.error };
+    }
+    return { status: 'ok', baseUrl, handshake: parsed.value };
+  }
+
+  if (allowUiStoreHop) {
+    const readyz = await fetchWithTimeout(fetchFn, `${baseUrl}/readyz`, timeoutMs);
+    if (readyz.status === 200) {
+      return { status: 'legacy', baseUrl, httpStatus: 404 };
+    }
+  }
+  return {
+    status: 'unreachable',
+    baseUrl,
+    error: 'No Impromptu discovery endpoint found (HTTP 404).',
+  };
+}
+
 /**
  * Probe `<baseUrl>/.well-known/impromptu`, falling back to `<baseUrl>/api/hello`
- * on 404, and checking `<baseUrl>/readyz` to detect pre-M1 legacy servers (§3.1, §3.4).
+ * on 404, following a single same-origin `StaticUiHost` (`role: "ui"`) `/stores/<id>`
+ * mount when advertised, and checking `<baseUrl>/readyz` to detect pre-M1 legacy servers (§3.1, §3.4).
  */
 export async function probeServerHttp(
   rawBaseUrl: string,
@@ -653,65 +1066,15 @@ export async function probeServerHttp(
   if (!norm.ok) {
     return { status: 'unreachable', baseUrl: scrubPairingUrl(rawBaseUrl), error: scrubPairingSecrets(norm.error) };
   }
-  const { baseUrl } = norm.value;
+  const { baseUrl, basePath } = norm.value;
   const timeoutMs =
     opts.timeoutMs !== undefined && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
       ? Math.min(Math.trunc(opts.timeoutMs), 30_000)
       : DEFAULT_PROBE_TIMEOUT_MS;
   const fetchFn = opts.fetch ?? globalThis.fetch.bind(globalThis);
 
-  const paths = ['/.well-known/impromptu', '/api/hello'] as const;
   try {
-    for (const suffix of paths) {
-      const res = await fetchWithTimeout(fetchFn, `${baseUrl}${suffix}`, timeoutMs);
-      if (res.type === 'opaqueredirect' || REDIRECT_STATUSES.has(res.status)) {
-        const location = res.headers.get('location')?.trim() || undefined;
-        return {
-          status: 'sso_required',
-          baseUrl,
-          httpStatus: res.status || 302,
-          ...(location !== undefined ? { location } : {}),
-        };
-      }
-      if (res.status === 404) {
-        continue;
-      }
-      if (isHtmlResponse(res)) {
-        return { status: 'sso_required', baseUrl, httpStatus: res.status };
-      }
-      if (res.status !== 200) {
-        return {
-          status: 'unreachable',
-          baseUrl,
-          error: `Discovery endpoint returned HTTP ${res.status}.`,
-        };
-      }
-      const text = await res.text();
-      if (/^\s*<!doctype\s+html|^\s*<html\b/i.test(text)) {
-        return { status: 'sso_required', baseUrl, httpStatus: res.status };
-      }
-      let payload: unknown;
-      try {
-        payload = JSON.parse(text);
-      } catch {
-        return { status: 'unreachable', baseUrl, error: 'Discovery endpoint returned invalid JSON.' };
-      }
-      const parsed = parseDiscoveryHandshake(payload);
-      if (!parsed.ok) {
-        return { status: 'unreachable', baseUrl, error: parsed.error };
-      }
-      return { status: 'ok', baseUrl, handshake: parsed.value };
-    }
-
-    const readyz = await fetchWithTimeout(fetchFn, `${baseUrl}/readyz`, timeoutMs);
-    if (readyz.status === 200) {
-      return { status: 'legacy', baseUrl, httpStatus: 404 };
-    }
-    return {
-      status: 'unreachable',
-      baseUrl,
-      error: 'No Impromptu discovery endpoint found (HTTP 404).',
-    };
+    return await probeResolvedHttp(fetchFn, baseUrl, basePath, '', timeoutMs, true);
   } catch (err) {
     if (err instanceof Error && err.name === 'AbortError') {
       return { status: 'unreachable', baseUrl, error: `Connection timed out after ${timeoutMs} ms.` };

@@ -7,7 +7,7 @@ use impromptu_compaction::strategies::{
     CompactionStrategy, StrategyBenchmarkMetrics,
 };
 use impromptu_compaction::CompactionConfig;
-use impromptu_turn::{Message, ToolCall, ToolResult};
+use impromptu_core::agent::{Message, ToolCall, ToolResult};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fmt::Write as _;
@@ -118,8 +118,8 @@ pub fn compaction_eval_workloads() -> Vec<CompactionBenchmarkCase> {
             "CRITICAL DIRECTIVE: Never edit core/src/lib.rs, keep zero new crates, and preserve \
              exact public symbol `eval_compaction_gate`.",
         ),
-        model_call_msg("Acknowledged. Inspecting plugins/compaction/src/strategies.rs.", vec![
-            tc("d1", "read_file", json!({"file_path": "plugins/compaction/src/strategies.rs"})),
+        model_call_msg("Acknowledged. Inspecting packages/compaction/src/strategies.rs.", vec![
+            tc("d1", "read_file", json!({"file_path": "packages/compaction/src/strategies.rs"})),
         ]),
         tool_res_msg(vec![tr_ok("d1", "read_file", "pub fn eval_compaction_gate() -> bool { true }")]),
     ];

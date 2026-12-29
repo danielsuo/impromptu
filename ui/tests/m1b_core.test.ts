@@ -134,7 +134,7 @@ function fakeElement(attrs: Record<string, string> = {}, parent: Element | null 
 
 describe('M1b static boundary & legacy sdk/doors compat', () => {
   it('enforces zero 3P/domain/components/<imp-*> leaks, zero any/eval, and acyclic DAG', () => {
-    const order = new Map<string, number>(['floating', ...M1B_MODULES].map((m, i) => [m, i]));
+    const order = new Map<string, number>(['reactive', 'floating', ...M1B_MODULES].map((m, i) => [m, i]));
     for (const mod of M1B_MODULES) {
       const src = readFileSync(resolve(UI_DIR, 'core', `${mod}.ts`), 'utf8');
       const idx = order.get(mod)!;

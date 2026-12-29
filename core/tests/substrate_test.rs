@@ -1,6 +1,5 @@
 use impromptu_core::child::{
-    is_die_with_parent_enabled, is_sensitive_env_var, parent_pid, run_command_pgid,
-    should_scrub_env_var, ChildProcessGroup, CommandRunOutcome,
+    is_die_with_parent_enabled, parent_pid, run_command_pgid, ChildProcessGroup, CommandRunOutcome,
 };
 use impromptu_core::contracts::{
     annotate_contract, detect_undeclared_emits_in_callback, ContextContractExt, EntityScope,
@@ -10,7 +9,10 @@ use impromptu_core::plugin::{
     format_build_info_json, validate_rpc_version, DefaultRuntimeBridge, RuntimeBridge,
     CORE_PLUGIN_RPC_VERSION,
 };
-use impromptu_core::redact::{is_sensitive_key_name, redact_json, redact_secrets, REDACTED};
+use impromptu_core::redact::{
+    is_sensitive_env_var, is_sensitive_key_name, redact_json, redact_secrets, should_scrub_env_var,
+    REDACTED,
+};
 use impromptu_core::rpc::{
     check_schema_compatible, contract_method_spec, validate_json_schema, MethodSpec, SchemaDir,
     RPC_CANCEL_METHOD, RPC_METHODS_METHOD,

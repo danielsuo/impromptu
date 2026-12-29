@@ -9,15 +9,17 @@ updated: 2026-12-24
 
 Authoritative visual design philosophy, token and component specification,
 behavioral interaction floor, and evaluation rubric for Impromptu web surfaces
-(`ui/`, `plugins/*/assets/`, `ViewSpec` presets, and sandboxed `<imp-frame>`
+(`ui/`, `plugins/*/ui/`, `ViewSpec` presets, and sandboxed `<imp-frame>`
 embeds). Both human authors and automated visual/UI auditors must evaluate
 against this single reference so aesthetic direction, component usage, and
 defect severity converge to a deterministic fixed point.
 
-For compositional plumbing (`@imp/*` SDK, `.tmux` layouts, `ui/core/`), pair
-with `plugins/flywheel/skills/flywheel/references/ui-architecture.md` and
-`ui/skills/web-ui-design/SKILL.md`. For Rust and TypeScript code standards, see
-[`code-style.md`](code-style.md).
+For compositional plumbing (`@imp/*` layers, `.layout.json` layouts,
+`ui/core/`), pair with
+`plugins/flywheel/skills/flywheel/references/ui-architecture.md` and
+`ui/skills/design-ui/SKILL.md` (plus `ui/skills/construct-view/SKILL.md` for
+declarative Views and `ui_construct`). For Rust and TypeScript code standards,
+see [`code-style.md`](code-style.md).
 
 --------------------------------------------------------------------------------
 
@@ -35,21 +37,23 @@ honor five foundational axioms:
         primary CTA, active selection, or focal status). Keep chrome quiet so
         content, diffs, traces, and charts lead.
 2.  **Structure via Elevation & Hairlines, Never Heavy Borders**:
-    -   Separate planes with subtle OKLCH lightness steps (`>= 0.032` L delta
-        per tier) and translucent `--imp-hairline` / `--imp-hairline-strong`
-        seams rather than high-contrast boxes or heavy drop shadows.
+    -   Separate planes with subtle OKLCH lightness steps and quiet
+        `--imp-border-subtle` / `--imp-border` seams (plus `--imp-border-strong`
+        for `>= 3:1` control boundaries) rather than high-contrast boxes or
+        heavy drop shadows.
     -   Use real CSS borders for tables, structural splitters, and focus rings;
-        use layered translucent `--shadow-border` / `--shadow-float` rings for
-        elevated cards, popovers, and modals.
+        use layered `--imp-shadow-1` / `--imp-shadow-2` / `--imp-shadow-3`
+        elevation for elevated cards, popovers, and modals.
 3.  **Composition Over Invention**:
     -   Never author bespoke CSS cards, message rows, filter toolbars, tables,
-        popups, or charts when `@imp/components` (`ui/components/`) or Tier-2
-        `ViewSpec` (`ui/core/view_spec.ts`) already provides the primitive.
+        popups, or charts when `@imp/components` (`ui/components/`) or
+        declarative `ViewSpec` (`ui/src/surface_verify.rs`, `ui/core/mount.ts`)
+        already provides the primitive.
     -   All visual styling flows from the single token cascade in
-        `ui/assets/tokens.css`
-        (`@layer kernel, tokens, base, components, widgets, overrides`). Zero
-        raw `#hex` colors outside token definitions, zero `!important` overrides
-        in widgets, and zero parallel styling systems.
+        `ui/theme/layers.css` and `ui/theme/tokens.css`
+        (`@layer reset, tokens, base, components, widgets;`). Zero raw
+        `#hex`/`rgb()`/`oklch()` colors outside `ui/theme/`, zero `!important`
+        overrides in widgets, and zero parallel styling systems.
 4.  **Data & State Honesty Over Cosmetic Continuity**:
     -   Never mask uninstrumented, shared-pool, or empty telemetry as `0`, never
         extrapolate finer time windows by dividing coarser ones, and never leave
@@ -60,100 +64,105 @@ honor five foundational axioms:
 5.  **Motion That Earns Its Frame Budget**:
     -   Animation must clarify spatial origin, state transitions, or user
         feedback. Keyboard-triggered daily actions (`Mod+K`, autocomplete) must
-        remain `0ms`. Interactive transitions stay `<= 220ms`, compositor-only
+        remain `0ms`. Interactive transitions stay `<= 230ms`
+        (`--imp-duration-spatial`; `250ms` hard lint ceiling), compositor-only
         (`transform`, `opacity`, documented `clip-path`), and honor
         `prefers-reduced-motion: reduce`.
 
 --------------------------------------------------------------------------------
 
-## 2. Color, Surface Tiers & Contrast System (`ui/assets/tokens.css`)
+## 2. Color, Surface Tiers & Contrast System (`ui/theme/tokens.css`)
 
-All colors are defined in perceptually uniform OKLCH using `light-dark(...)` and
-`color-mix(in oklab, ...)` so light and dark themes remain harmonious without
-duplicating widget rules.
+All colors are defined in perceptually uniform 100% sRGB OKLCH using
+`light-dark(...)` and `color-mix(in oklab, ...)` across 44 public semantic
+tokens (158 total `--imp-*` tokens in `ui/theme/`; full catalog in
+`ui/skills/design-ui/references/components/tokens-and-themes.md`) and 4
+built-in themes (`terminal-one-dark` default dark, `default`, `terminal`,
+`warm-paper`).
 
-### 2.1 Five-Tier Surface Ladder & Semantic Aliases
-
-<!-- disableFinding(LINE_OVER_80) -->
+### 2.1 Surface Ladder & Backdrop
 
 <!-- mdformat off(reason: standard GFM table rendering) -->
 
-| Token (Canonical + Alias) | Role | Light / Dark L-Step Discipline | Usage Rule |
+| Token (Canonical v2) | Role | `default` Light / Dark OKLCH `L` | Usage Rule |
 |---|---|---|---|
-| `--imp-surface-canvas` (`--bg`, `--surface-1`) | App backdrop, gutters, chrome void | `0.935` light / `0.145` dark | Workspace stage background; never used for elevated cards. |
-| `--imp-surface-low` (`--imp-surface-container-low`) | App header, pane headers, list rows, cards | `0.966` light / `0.188` dark | Subtle structural chrome & quiet resting rows/cards. |
-| `--imp-surface-base` (`--surface`, `--surface-2`) | Active pane surface, base cards, option popups | `#ffffff` light / `0.228` dark | Primary reading plane for feeds, forms, tables, and details. |
-| `--imp-surface-high` (`--soft`, `--surface-3`) | Header controls, `<select>`, inputs, tonal buttons | `0.932` light / `0.275` dark | Interactive controls and grouped sub-panels inside base panes. |
-| `--imp-surface-highest` (`--imp-surface-container-highest`) | Active window tabs, emphasized raised controls | `0.892` light / `0.325` dark | Highest non-floating surface step (`ΔL >= 0.032` per tier). |
+| `--imp-bg` | App backdrop, gutters, canvas stage | `0.975` light / `0.140` dark | Workspace stage background; never used for elevated cards. |
+| `--imp-surface-1` | App chrome, headers, quiet resting plane | `0.988` light / `0.175` dark | Subtle structural chrome & quiet resting rows/surfaces. |
+| `--imp-surface-2` | Active pane surface, primary cards | `1.000` light / `0.210` dark | Primary reading plane for feeds, forms, tables, and details. |
+| `--imp-surface-3` | Recessed wells/controls (light), raised step (dark) | `0.955` light / `0.248` dark | Interactive controls and grouped sub-panels inside base panes. |
+| `--imp-surface-4` | Emphasized in-flow controls, active steps | `0.922` light / `0.288` dark | Highest non-floating surface step. |
+| `--imp-surface-overlay` | Floating popovers, menus, dialogs | `1.000` light / `0.246` dark | Explicit Top-Layer overlay plane; pair with `--imp-scrim` for modal backdrops. |
 
 <!-- mdformat on -->
 
-<!-- enableFinding(LINE_OVER_80) -->
-
 ### 2.2 Foreground, Accent & Semantic Status Tokens
 
--   **Foregrounds**: `--fg` (primary text/values), `--muted` (secondary labels,
-    timestamps, metadata), `--accent` + `--accent-fg` (primary CTA & active
-    indicators).
--   **Semantic Statuses**: `--ok` / `--working` (green: healthy, active,
-    running), `--warn` / `--waiting` (amber: stale, blocked, in review,
-    reconnecting), `--bad` / `--err` (red: offline, error, destructive),
-    `--info` (blue-cyan: neutral informational banner).
--   **Tonal Containers**: Every semantic color has a paired container & ink
-    token (`--imp-{accent,ok,warn,bad,info}-container` and
-    `--imp-on-{accent,ok,warn,bad,info}-container`) plus `--imp-scrim` for modal
-    backdrops (`blur(4px)`). Always pair status color with an icon, status dot
-    (`<imp-dot>`), or explicit text label — never color alone.
--   **Charts**: Use `--imp-chart-1` through `--imp-chart-8`
-    (`--imp-chart-1: var(--accent)`, `--imp-chart-2: var(--working)`,
-    `--imp-chart-3: var(--waiting)`), `--chart-threshold`,
-    `--chart-overload-band`, `--chart-breach-warn`, and `--chart-breach-bad`.
+-   **Foregrounds & borders**: `--imp-fg` (primary text/values),
+    `--imp-fg-muted` (secondary labels, metadata), `--imp-fg-subtle` (tertiary
+    timestamps/axes; `|dL| >= 0.060` from muted), `--imp-fg-disabled`,
+    `--imp-border-subtle`, `--imp-border` (quiet `1px` divider), and
+    `--imp-border-strong` (WCAG 1.4.11 `>= 3:1` control boundary).
+-   **Accent**: `--imp-accent` (primary CTA fill & active indicators),
+    `--imp-accent-fg` (ink on solid `--imp-accent`), `--imp-accent-text`
+    (contrast-tuned accent for links/body text), and `--imp-accent-hover`.
+-   **Semantic Statuses**: `--imp-ok` (healthy, active, passed), `--imp-warn`
+    (stale, human-actionable warning, reconnecting), `--imp-danger` (offline,
+    error, destructive), `--imp-info` (neutral informational banner).
+-   **Tonal Containers**: Pair every soft fill (`--imp-accent-soft`,
+    `--imp-ok-soft`, `--imp-warn-soft`, `--imp-danger-soft`, `--imp-info-soft`)
+    with its matching ink (`--imp-on-accent-soft`, `--imp-on-ok-soft`,
+    `--imp-on-warn-soft`, `--imp-on-danger-soft`, `--imp-on-info-soft`), and
+    solid status fills with `--imp-ok-fg` / `--imp-warn-fg` / `--imp-danger-fg`
+    / `--imp-info-fg`, plus `--imp-scrim` for modal backdrops. Always pair
+    status color with an `<imp-icon>`, shaped dot (`<imp-badge dot>`), or
+    explicit text label — never color alone.
+-   **Charts**: Use CVD-safe, status-separated `--imp-chart-1` through
+    `--imp-chart-8` (`--imp-chart-8` neutral graphite for `Other`),
+    `--imp-chart-seq-low` / `--imp-chart-seq-mid` / `--imp-chart-seq-high`,
+    `--imp-chart-div-neg` / `--imp-chart-div-zero` / `--imp-chart-div-pos`,
+    `--imp-chart-grid`, `--imp-chart-axis`, `--imp-chart-selection`,
+    `--imp-chart-breach-warn`, and `--imp-chart-breach-danger`.
 
 ### 2.3 Theme Parity & Contrast Floors
 
-1.  **Theme switching**: Set `color-scheme: light dark` on `:root` and explicit
-    `color-scheme: light` / `dark` on `html[data-theme="light"|"dark"]`, `body`,
-    `dialog`, `.imp-modal`, `select`, and `select::picker(select)` so native
-    scrollbars and `<select>` dropdown popups never render dark-on-dark or
-    light-on-light.
-2.  **WCAG AA target & hard audit floor**:
-    -   Design target: `>= 4.5:1` contrast for all body copy, badges, inputs,
-        and placeholders (`color-mix(in oklch, var(--fg) 66%, var(--surface))`
-        with `opacity: 1`); `>= 3.0:1` for large headings, icons, pane collapse
-        controls (resting opacity `>= 0.88`), and `:focus-visible` rings.
-    -   Automated DOM audit hard gate (`min_contrast_ratio`): **fail (`P1`)**
-        any visible label, heading, or button whose computed
-        foreground/background contrast falls below **`2.8:1`**.
-3.  **Focus visibility**: Global `:focus-visible` renders `outline: 2px solid
-    var(--accent); outline-offset: 2px; box-shadow: 0 0 0 3px
-    var(--imp-ring-active)` across links, buttons, inputs, selects, tabs,
-    menuitems, options, and `.imp-row-trigger`. Never write `outline: none`
-    without an unmistakable token-backed replacement (only inner borderless
-    inputs inside a `:focus-within`-ringed container like `.imp-filter-search`
-    may suppress the inner outline).
+1.  **Theme & scheme switching**: `:root` sets `color-scheme: light dark`,
+    `html[data-scheme='light']` / `html[data-scheme='dark']` control the color
+    scheme, and `html[data-theme='...']` selects the theme ID
+    (`terminal-one-dark`, `default`, `terminal`, `warm-paper`) — never confuse
+    `data-theme` with `data-scheme`. High contrast (`data-contrast='more'` /
+    `prefers-contrast: more`) and `@media (forced-colors: active)` compose
+    orthogonally over any theme; use `<imp-select>` instead of raw `<select>`.
+2.  **WCAG AA contrast floor**:
+    -   `>= 4.5:1` contrast for all body copy, badges, inputs, and placeholders
+        (`>= 7:1` on tonal containers in `data-contrast='more'`); `>= 3.0:1` for
+        large headings, icons, control boundaries (`--imp-border-strong`), and
+        `:focus-visible` rings.
+    -   Enforced automatically by `ui/tests/density_audit.ts` (`contrast`
+        violation code, **`P1`**) and `ui/tests/craft_tier_a.ts`.
+3.  **Focus visibility**: Global `:focus-visible` in `ui/theme/base.css` renders
+    `outline: 2px solid var(--imp-focus-ring); outline-offset: 2px;` across
+    interactive controls. Never write `outline: none` without an unmistakable
+    token-backed replacement (only inner borderless inputs inside a
+    `:focus-within`-ringed container may suppress the inner outline).
 
 --------------------------------------------------------------------------------
 
 ## 3. Three-Role Interactive Grammar & Control Hierarchy
 
-`ui/assets/tokens.css` enforces an unlayered 3-role interactive grammar so users
-immediately distinguish primary actions, navigation, and filters across every
-widget:
-
-<!-- disableFinding(LINE_OVER_80) -->
+`ui/theme/tokens.css` and `@imp/components` enforce a consistent interactive
+grammar so users immediately distinguish primary actions, navigation, filters,
+and read-only badges across every view:
 
 <!-- mdformat off(reason: standard GFM table rendering) -->
 
 | Role | Visual Treatment | Canonical Selectors / Components | Anti-Pattern to Reject |
 |---|---|---|---|
-| **1. Primary CTA** | Solid `--accent` fill, `--accent-fg` text, `font-weight: 600`; disabled at `opacity: 0.45` | `.w-btn-primary`, `.imp-btn.is-primary`, `.imp-btn-filled`, `.imp-composer-btn:not(.is-empty)`, `.imp-fab` | Multiple competing solid `--accent` buttons in one toolbar, or custom blue hex buttons. |
-| **2. Navigation Tab** | Elevated surface (`--imp-surface-base` light / `--imp-surface-highest` dark) + `2px` `--accent` bottom underline (animated via `glide` in `ui/core/motion.ts`) | `.w-win-tab.active`, `.imp-tabs:not(.is-pills) .imp-tab.is-active`, `.pane-pill.active` | Using pill fill + bottom border simultaneously, or wrapping tab bars onto two rows. |
-| **3. Filter / Segmented Chip** | `--imp-accent-container` fill, `1px` translucent `--accent` border (`44%`), `--imp-on-accent-container` text, `font-weight: 600` | `.imp-btn-tonal[aria-pressed="true"]`, `.imp-tabs.is-pills .imp-tab.is-active`, `.w-pill-btn.active` | Styling filter chips as solid primary CTAs or unstyled grey text. |
-| **4. Compact Read-Only Badge** | High-density tag/status pill (`20-24px` painted height, `<= 24px` ceiling, `padding: 0-2px 4-8px`) with semantic dot/tint | `imp-badge`, `.imp-badge`, `.imp-state-pill`, `[data-node-row-tags] .imp-badge` | Stretching read-only badges to `44px` mobile touch height (`--imp-touch-min`) or `size="lg"` inside repeating rows and exploding row density. |
+| **1. Primary CTA** | Solid `--imp-accent` fill, `--imp-accent-fg` text, `--imp-fw-medium` / `--imp-fw-semibold` | `<imp-button variant="primary">` | Multiple competing solid `--imp-accent` buttons in one region/toolbar, or custom hex buttons. |
+| **2. Navigation Tab** | Surface plane (`--imp-surface-2` / `--imp-surface-4`) + `--imp-accent` active indicator (animated via `glide` in `ui/core/motion.ts`) | `<imp-tabs>` | Using pill fill + bottom border simultaneously, hand-rolling `role="tablist"`, or wrapping tab bars onto two rows. |
+| **3. Filter / Segmented Chip** | `--imp-accent-soft` fill, `--imp-on-accent-soft` text, `aria-pressed` state | `<imp-chip>`, `<imp-filter-box>` shortcut chips | Styling filter chips as solid primary CTAs or unstyled grey text. |
+| **4. Compact Read-Only Badge** | High-density tag/status pill (`20-24px` painted height, `<= 24px` ceiling) with semantic `dot`/tint | `<imp-badge>` | Stretching read-only badges to `44px` mobile touch height (`--imp-touch-min`) inside repeating rows and exploding row density. |
 
 <!-- mdformat on -->
-
-<!-- enableFinding(LINE_OVER_80) -->
 
 --------------------------------------------------------------------------------
 
@@ -176,11 +185,11 @@ widget:
     -   `--imp-fs-base`: `0.875rem` (`14px`) — default body & message prose
         (`line-height: 1.45`).
     -   `--imp-fs-md` (`1rem` / `16px`), `--imp-fs-lg` (`1.125rem` / `18px`),
-        `--imp-fs-xl` (`clamp(1.125rem, 1rem + 0.5vw, 1.375rem)`).
+        `--imp-fs-xl` (`clamp(1.125rem, 1rem + 0.45vw, 1.375rem)`).
 -   **Four-tier semantic hierarchy**: At uniform sizes (`13-14px`), separate
-    roles by weight and tone (`value: 600 / --fg`, `label: 500 / --fg`,
-    `body: 400 / --fg`, `meta: 400 / --muted`). Never flatten a card or row into
-    uniform weight/color text.
+    roles by weight and tone (`value: 600 / --imp-fg`, `label: 500 / --imp-fg`,
+    `body: 400 / --imp-fg`, `meta: 400 / --imp-fg-muted`). Never flatten a card
+    or row into uniform weight/color text.
 -   **Measure, wrapping & numerals**:
     -   `--imp-measure: 68ch` on `.imp-prose` (`45-75ch` comfortable reading
         width).
@@ -204,7 +213,8 @@ widget:
 -   **Numeric high-density & vertical budgets** (at `--imp-density: 1`,
     `--imp-text-scale: 1`; enforced by `ui/tests/density_audit.ts`,
     `plugins/workbench/ui/tests/layout_density_cdp.test.ts`,
-    `ui/skills/views/scripts/validate_view.py`, and `verifiers/doctor.sh`
+    `ui/skills/construct-view/scripts/validate_view.py`, and
+    `verifiers/doctor.sh`
     `#10d-density`):
     -   *Repeating list, suite & table rows*: Single-line **`<= 40px`** on
         desktop (`1440×900`) and max 2-line **`<= 56px`** on mobile
@@ -214,8 +224,9 @@ widget:
         data-disclosure>`, `<imp-drawer>`, or `<imp-sheet>`). Match loading
         skeleton/reserve heights to tightened row heights so `CLS <= 0.01`, and
         skip intentionally expanded disclosures when measuring row ceilings.
-        (Authored prose feeds and multi-control settings forms track dedicated
-        per-view monotonic baselines.)
+        (Authored prose feeds, structured human decision cards, and
+        multi-control settings forms track dedicated per-view monotonic
+        baselines.)
     -   *Pinned chrome-to-content ratio*: Single-row pinned top, section, and
         drawer/sheet chrome (no stacked `filter_bar` strips or wrapped header
         rows) leaving **`>= 65%`** of mobile (`375×812` / `443×862`) and
@@ -235,21 +246,23 @@ widget:
         Compact density (`0.82`–`0.85`) never loosens ceilings; the `11px`
         (`--imp-fs-2xs`) readable text floor scales only when
         `textScale < 1` (`11 * textScale`).
--   **Concentric border radii**: `--imp-radius-xs` (`4px`), `--imp-radius-sm`
-    (`6px`), `--imp-radius-md` (`8px`), `--imp-radius-lg` (`10px`),
-    `--imp-radius-xl` (`14px`), `--imp-radius-pill` (`999px`). When nesting
-    rounded surfaces with `padding <= 24px`, satisfy
-    `outerRadius = innerRadius + padding`.
+-   **Concentric border radii**: `--imp-radius-xs` (`max(0, sm - 2px)`),
+    `--imp-radius-sm` (`6px` default; `2px` terminal), `--imp-radius-md`
+    (`8px`), `--imp-radius-lg` (`12px`), `--imp-radius-xl`
+    (`min(lg * 1.3334, lg + 4px)`), `--imp-radius-full` (`9999px`), and
+    `--imp-radius-concentric` (via `--imp-radius-outer` / `--imp-radius-pad` on
+    `[data-concentric]`). When nesting rounded surfaces with `padding <= 24px`,
+    satisfy `outerRadius = innerRadius + padding`.
 -   **Bans**: Zero decorative kickers/eyebrows above headings, zero nested
     cards, zero gradient display text, zero one-sided accent bars on rounded
-    boxes, and zero emoji icons where `<imp-icon>` (`1.75px`-stroke 24x24
-    `currentColor` SVG) belongs.
--   **Z-Index stack**: `--imp-z-base: 1`, `--imp-z-sticky: 20`,
-    `--imp-z-dock: 40`, `--imp-z-popover: 50`, `--imp-z-modal: 60`,
-    `--imp-z-toast: 80`, `--imp-z-tooltip: 90`, `--imp-z-feedback: 300`,
-    `--imp-z-feedback-toast: 310`. Feedback capture overlays
-    (`<imp-popup popover>`) and feedback toasts always sit above regular modals
-    and drawers.
+    boxes, and zero emoji icons where `<imp-icon>` (`1.5px`-stroke
+    `14/16/18px` `currentColor` SVG) belongs.
+-   **Z-Index stack**: `--imp-z-base: 0`, `--imp-z-raised: 1`,
+    `--imp-z-sticky: 2`, `--imp-z-chrome: 10`, `--imp-z-float: 20`,
+    `--imp-z-sheet: 30`, `--imp-z-toast: 40`. Anchored `<imp-popover>`,
+    `<imp-menu>`, `<imp-tooltip>`, `<imp-dialog>`, and `<imp-toast>` overlays
+    live in the browser Top Layer and need no `z-index`; feedback capture must
+    never dismiss open modals or drawers.
 
 --------------------------------------------------------------------------------
 
@@ -260,11 +273,14 @@ widget:
         `.imp-cmp-ac-popup` autocomplete with `data-motion-gate="instant"`):
         **`0ms`** — never animate.
     -   `10s/day` (row hover, list selection, frequent tab switching): none or
-        `<= 150ms` opacity/color only (`--imp-dur-fast: 140ms`).
-    -   `Occasional` (popovers, modals, drawers, toasts, FLIP splitters):
-        `130-220ms` (`--imp-dur-exit: 130ms` < `--imp-dur-enter: 190ms` <=
-        `--imp-dur-spring: 220ms`), using `@starting-style` + `setPopoverOrigin`
-        and `--imp-spring-linear` / `--imp-spring-settled` / `--imp-ease-out`.
+        `<= 150ms` opacity/color only (`--imp-duration-fast: 110ms`,
+        `--imp-duration-normal: 150ms`).
+    -   `Occasional` (popovers, modals, drawers, toasts, spatial glides):
+        `100-230ms` (`--imp-duration-exit: 100ms`,
+        `--imp-duration-normal: 150ms`, `--imp-duration-spatial: 230ms`;
+        `250ms` hard lint ceiling; `--imp-duration-fade: 80ms` under reduced
+        motion), using `--imp-ease-standard`, `--imp-ease-exit`, and
+        `--imp-ease-spring` (`--imp-ease-bounce` for scroll rubber-band only).
 2.  **Compositor-Only & Tactile Restraint**:
     -   Animate only `transform`, `opacity`, and documented `clip-path`. Never
         write `transition: all` or animate
@@ -333,7 +349,7 @@ widget:
         faking completion for server-computed outcomes. On failure, drop the
         overlay to restore the latest server state and never discard unsaved
         drafts or screenshots (full mechanics:
-        `ui/skills/ui-interactions/SKILL.md` §2).
+        `ui/skills/design-ui/references/interactions-and-motion.md` §2).
 
 --------------------------------------------------------------------------------
 
@@ -342,7 +358,7 @@ widget:
 Evaluate every surface across **four viewport classes** in both **light** and
 **dark** themes:
 
--   **Desktop wide**: `1440×900` (multi-pane `.tmux` splits).
+-   **Desktop wide**: `1440×900` (multi-pane `.layout.json` splits).
 -   **Desktop compact**: `1280×800` (narrower splits; watch toolbar/tab
     crowding).
 -   **Tablet**: `768×1024` (touch floor + compact header).
@@ -356,8 +372,8 @@ Evaluate every surface across **four viewport classes** in both **light** and
     Always set `min-width: 0` on flex/grid children so long identifiers truncate
     cleanly rather than pushing siblings off-screen.
 2.  **Zero Wrapped Compact Toolbars / Tab Bars**:
-    -   Header window tabs (`.w-win-tabs`), `.pane-switcher-tabs`, `<imp-tabs>`,
-        and `<imp-filter-bar>` pill rows must never wrap awkwardly onto multiple
+    -   Header toolbars (`<imp-toolbar>`), `<imp-tabs>`, and `<imp-filter-box>`
+        pill rows must never wrap awkwardly onto multiple
         lines (e.g., an orphaned `Delete` button or `44px`-tall wrapped pill/tab
         labels).
     -   When tabs or pills exceed pane width, use horizontal scroll with
@@ -388,7 +404,11 @@ Evaluate every surface across **four viewport classes** in both **light** and
         never render). Keep sibling hit boxes non-overlapping, `:focus-visible`
         unclipped (`outline-offset: -2px` inside clipped rows), font size
         `>= 11px` (`--imp-fs-2xs`), and WCAG AA contrast (`>= 4.5:1` normal,
-        `>= 3.0:1` large).
+        `>= 3.0:1` large). Exception: stacked or multi-pill `24px` Chat message
+        provenance/waiting chips keep their tight `var(--imp-space-1)` (`2px`
+        compact) gap and `>= 44px` hit width while clamping shared vertical
+        hit-slop edges at or inside the gap midpoint (`>= 24px` height, zero
+        overlap; standalone chips stay `>= 44×44px`).
     -   Suppress desktop shortcut badges (`.w-shortcut-kbd`) on mobile/coarse
         pointers.
     -   Suppress desktop hover-only affordances (e.g., `"Pull to refresh"` idle
@@ -455,18 +475,17 @@ speculative 1-caller wrappers or cross-plugin `plugins/<a>/ui` ->
 slice plus an immediately queued sibling-adoption slice, and graduate any
 `2x`-repeated UI feedback into a shared primitive + verifier check.
 
-<!-- disableFinding(LINE_OVER_80) -->
-
 <!-- mdformat off(reason: standard GFM table rendering) -->
 
 | UI Pattern | Owning `@imp/components` / `@imp/core` Module & Symbols | Declarative `ViewSpec` / `UiDocument` Counterpart | Shared Contract |
 |---|---|---|---|
-| **Rows & inline disclosures** | `@imp/components/list` (`ui/components/list.ts`: `<imp-list>`, `defineList`); `@imp/components/row` (`ui/components/row.ts`, `ui/components/row.css`: `<imp-row>`, `data-disclosure`, `defineRow`); `@imp/components/row_helpers` (`ui/components/row_helpers.ts`: `attachRowDisclosure`, `createDisclosureBody`, `createDisclosureState`, `reconcileDisclosureChildren`, `hasActiveTextSelection`); `@imp/components/section` (`ui/components/section.ts`: `<imp-section>`, `defineSection`); `@imp/core/reactive` (`ui/core/reactive.ts`: `reconcileKeyed`) | `kind: "list"` (`ViewAtom::List` -> `<imp-list>` + `<imp-row>`); `kind: "kv"` (`ViewAtom::Kv` -> `<imp-section>` + `<imp-grid>`/`<imp-stack>` + `<imp-row>`). Inline `data-disclosure` is 1P-only; use `<imp-section>` in `UiDocument`. | `<= 40px` desktop (1 line) / `<= 56px` mobile (`<= 2` lines). Keep `<imp-row data-disclosure>` non-interactive with sibling toggle, `isSafeUrl`-gated open link, and `role="region"` panel (zero nested interactives); preserve expanded keys across SSE ticks; collapse quiet sections by default. |
+| **Rows & inline disclosures** | `@imp/components/list` (`ui/components/list.ts`: `<imp-list>`, `defineList`); `@imp/components/row` (`ui/components/row.ts`, `ui/components/row.css`: `<imp-row>`, `data-disclosure`, `defineRow`); `@imp/components/row_helpers` (`ui/components/row_helpers.ts`: `attachRowDisclosure`, `createDisclosureBody`, `createDisclosureState`, `reconcileDisclosureChildren`, `hasActiveTextSelection`); `@imp/components/section` (`ui/components/section.ts`, `ui/components/section.css`: `<imp-section>`, `<imp-section sticky>`, `defineSection`, `attachStickySections`, `anchorCollapsedStickyHeader`, `.imp-section-sticky-head`, `[data-imp-sticky-section]`/`[data-imp-sticky-head]`); `@imp/core/reactive` (`ui/core/reactive.ts`: `reconcileKeyed`) | `kind: "list"` (`ViewAtom::List` -> `<imp-list>` + `<imp-row>`); `kind: "kv"` (`ViewAtom::Kv` -> `<imp-section>` + `<imp-grid>`/`<imp-stack>` + `<imp-row>`). Inline `data-disclosure` is 1P-only; use `<imp-section>` in `UiDocument`. | `<= 40px` desktop (1 line) / `<= 56px` mobile (`<= 2` lines). Keep `<imp-row data-disclosure>` non-interactive with sibling toggle, `isSafeUrl`-gated open link, and `role="region"` panel (zero nested interactives); preserve expanded keys across SSE ticks; collapse quiet sections by default. For scrollable sectioned views, opt into `@imp/components/section` hierarchical sticky headers (`<imp-section sticky>` or `[data-imp-sticky-section]` + `.imp-section-sticky-head[data-imp-sticky-head]` with `attachStickySections`): native `position: sticky`, opaque surface tokens, stuck-only bottom hairline, `--imp-sticky-base`/`--imp-reserve-top` offsets, `ResizeObserver`-measured nested offsets capped at `<= 2` mobile / `<= 3` desktop levels (folding deeper ancestors into `data-imp-sticky-trail`), ordered z-index strictly above `--imp-z-raised` and below `--imp-z-chrome` (`calc(var(--imp-z-sticky) + 2)` down to `var(--imp-z-sticky)`, below pinned base headers, chrome, and all overlays), collapsed sections non-sticky, scroll-anchored collapse via `anchorCollapsedStickyHeader`, and nested focus/keyboard scroll clearance (`ensureFocusVisible`, `attachKeyboardScrollAnchor`, `scroll-padding-block-start`). |
+| **Decision & triage cards** | `@imp/components/decision_card` (`ui/components/decision_card.ts`, `ui/components/decision_card.css`: `<imp-decision-card>`, `defineDecisionCard`, `setDecisionLine`, `renderDecisionPacket`, `normalizeDecisionText`, `isDuplicateDecisionText`, `.imp-decision-card-*`; lazy `@imp/components-extra`, `+0 B` cold `/`) | No dedicated `ViewAtom` (compose `kind: "list"` / `kind: "kv"` + `kind: "button"` in `imp.view@1`); `UiDocument` may mount `<imp-decision-card>`. | Hairline card (never nested inside another bordered card) with clickable `.imp-decision-card-main` surface (outside buttons), provenance header, deduplicated labeled `From:`/`Why:`/`Decide:`/`Fix:`/`Options:`/`Recommended:`/`Trade-off:` lines (never hidden via mobile `@media` `display: none`; `lineSig` no-op DOM stability; plain-text `textContent` default + optional rich-text hook), and `<= 3` labeled action buttons in `.imp-decision-card-actions` (zero unlabeled `iconOnly` actions, `>= 44×44px` coarse hit boxes, LTR/RTL logical CSS, `forced-colors`; guarded by `doctor.sh` `ui-decision-card-contract`). |
 | **Headers & toolbars** | `@imp/components/toolbar` (`ui/components/toolbar.ts`: `<imp-toolbar>`, `defineToolbar`); `@imp/components/tabs` (`ui/components/tabs.ts`: `<imp-tabs>`, `defineTabs`); `@imp/components/statusbar` (`ui/components/statusbar.ts`: `<imp-statusbar>`, `defineStatusbar`); `@imp/components/menu` (`ui/components/menu.ts`: `<imp-menu>`, `ImpMenu`); `@imp/components/shell` (`ui/components/shell.ts`: `<imp-shell>`, `defineShell`); `@imp/core/motion` (`ui/core/motion.ts`: `glide`) | `kind: "text"` with `variant: "heading"` (`TextVariant::Heading` -> `<imp-markdown>`); non-empty `kind: "filter_bar"` wraps controls in `<imp-toolbar>`. `UiDocument`: `<imp-toolbar>`, `<imp-tabs>`, `<imp-statusbar>`, `<imp-menu>` (`<imp-shell>` only in `MountMode::Layout`). | Single-row pinned chrome (`>= 65%` mobile / `>= 75%` desktop content height), RTL-aware roving focus, auto overflow popover or `<imp-menu>` (never wrap). Inside Workbench, hoist CRUD create (`role: 'create'`, icon-only `plus`) and refresh via `imp-workbench-view-actions` with no duplicate in-page header CTAs (`specs/workbench.md`). |
 | **Split detail panes** | `@imp/components/split` (`ui/components/split.ts`: `<imp-split>`, `defineSplit`); `@imp/components/pane` (`ui/components/pane.ts`: `<imp-pane>`, `definePane`, `slidePane`); `@imp/components/nav_stack` (`ui/components/nav_stack.ts`: `<imp-nav-stack>`, `defineNavStack`); `@imp/components/scroll_helpers` (`ui/components/scroll_helpers.ts`: `syncPaneContainment`, `isInInactivePane`); `@imp/core/layout` (`ui/core/layout.ts`: `resolveLayout`, `resizeSplit`, `setSplitCollapsed`, `setPanePin`, `movePaneElement`) | `layout: "split"` (`ViewLayout::Split`) with `region` `"nav"`, `"main"`, or `"detail"` (`ViewRegion`) -> `<imp-split>` + `<imp-stack>` in `MountMode::Widget` / `MountMode::Layout` (`<imp-stack>` in `MountMode::Inline`); pair `select_as` with `kind: "kv"` (`bind: "$selected"`). `<imp-pane>` only in `MountMode::Layout`. | Reuse `[[ui.pages]]` `layout = "split"` (§6.6): `0 px` hidden + `inert` when closed, docked resizable split at `>= 1120 px`, trailing overlay drawer at `768..1119 px`, full-width stacked detail with swipe-back at `< 768 px`; preserve primary scroll/selection and zero DOM reparenting. |
 | **Drawers, sheets & modal dialogs** | `@imp/components/drawer` (`ui/components/drawer.ts`: `<imp-drawer>`, `ImpDrawer`); `@imp/components/sheet` (`ui/components/sheet.ts`: `<imp-sheet>`, `ImpSheet`); `@imp/components/dialog` (`ui/components/dialog.ts`: `<imp-dialog>`, `ImpDialog`); `@imp/components/scroll_helpers` (`ui/components/scroll_helpers.ts`: `setOverlayScrollLock`, `readVisualViewportInsets`); `@imp/core/gesture` (`ui/core/gesture.ts`: `attachDrag`, `projectSnap`, `rubberBand`) | No dedicated `ViewAtom` (host-placed via responsive split collapse or View surface); `UiDocument` may mount `<imp-drawer>`, `<imp-sheet>`, and `<imp-dialog>`. | Zero raw `<dialog>`, ad-hoc `role="dialog"` / `role="alertdialog"`, or bespoke `position: fixed` modal wrappers. Use overlay or `pin="docked"` `<imp-drawer>`, detent-draggable `<imp-sheet>` with `visualViewport` + safe-area clamping, scroll lock, and `Escape` / backdrop / swipe dismiss with focus restore. |
 | **Hover / aux overlays (`[data-imp-aux]`)** | `@imp/components/popover` (`ui/components/popover.ts`, `ui/components/popover.css`: `<imp-popover>`, `ImpPopover`, `[data-imp-aux]`, `resolveAuxPlacement`, `resolveAuxOpenKey`, `clampPopoverSafeRect`, `isCoarseOnlyTouch`; paired rules in `ui/components/list.css`, `ui/components/row.css`, `ui/components/meter.css`); `@imp/components/tooltip` (`ui/components/tooltip.ts`: `<imp-tooltip>`, `ImpTooltip`, `TOOLTIP_COLD_DELAY_MS`); `@imp/core/floating` (`ui/core/floating.ts`: `attachFloating`, `computeFloatingPosition`, `resolveSafeWorkRect`) | No dedicated `ViewAtom` (compact `imp.view@1` specs place on `inline` / `glance` surfaces); `UiDocument` may mount `<imp-popover>` and `<imp-tooltip>`. | Zero ad-hoc `role="tooltip"` or unclamped hover cards. Use `[data-imp-aux]` (`hover`, `glance`, `inline`) with `data-aux` slots (`header`, `summary`, `body`, `empty`, `footer`, `main`, `metric`), clamped to `safeWorkRect` and `visualViewport` minus `[data-slot="rail"]` (`0px` bleed), hover suppressed on coarse-only touch, keyboard open (`resolveAuxOpenKey`) + `Escape` close (`specs/workbench.md`). |
-| **Bounded scroll containers** | `@imp/components/scroll` (`ui/components/scroll.ts`, `ui/components/scroll.css`: `<imp-scroll>`, `defineScroll`); `@imp/components/scroll_helpers` (`ui/components/scroll_helpers.ts`: `createStableScrollBody`, `attachKeyboardScrollAnchor`, `createVisibleResizeObserver`, `attachVisibleListVirtualizer`, `isInHorizontalScroller`); `@imp/core/virtual` (`ui/core/virtual.ts`: `createVirtualizer`); `@imp/core/gesture` (`ui/core/gesture.ts`: `attachOverscroll`, `createWheelInertiaFilter`) | Inherited by `kind: "feed"` (`<imp-feed>` over `<imp-scroll>`, `pin="bottom"`), `kind: "list"` (`<imp-list>`), and `kind: "table"` (`<imp-table>`); `UiDocument` may mount `<imp-scroll>`. | One bounded scroller per pane/overlay (`min-block-size: 0`, `overflow-y: auto` with `overflow-x: hidden`, never `overflow-x: clip` or `min-block-size: 100%` paired with `max-block-size`, `overscroll-behavior: contain`). Reuse `<imp-scroll>` for `pin="bottom"`, root `onRefresh`, and `onLoadMore`, and `createStableScrollBody` for scroll-preserving swaps (`ui/tests/scroll_contract.test.ts`). |
+| **Bounded scroll containers** | `@imp/components/scroll` (`ui/components/scroll.ts`, `ui/components/scroll.css`: `<imp-scroll>`, `defineScroll`, opt-in `rowSwipe`); `@imp/components/scroll_helpers` (`ui/components/scroll_helpers.ts`: `createStableScrollBody`, `attachKeyboardScrollAnchor`, `createVisibleResizeObserver`, `attachVisibleListVirtualizer`, `isInHorizontalScroller`); `@imp/components/swipe_helpers` (`ui/components/swipe_helpers.ts`: `attachRowSwipe`, `resolveSwipeTier`, `computeSwipeLongThreshold`, `ensureRowSwipeStyles`; lazy `@imp/components-extra`, `0` paired `.css`, `+0 B` cold CSS); `@imp/core/virtual` (`ui/core/virtual.ts`: `createVirtualizer`); `@imp/core/gesture` (`ui/core/gesture.ts`: `attachOverscroll`, `createWheelInertiaFilter`) | Inherited by `kind: "feed"` (`<imp-feed>` over `<imp-scroll>`, `pin="bottom"`), `kind: "list"` (`<imp-list>`), and `kind: "table"` (`<imp-table>`); `UiDocument` may mount `<imp-scroll>`. | One bounded scroller per pane/overlay (`min-block-size: 0`, `overflow-y: auto` with `overflow-x: hidden`, never `overflow-x: clip` or `min-block-size: 100%` paired with `max-block-size`, `overscroll-behavior: contain`). Reuse `<imp-scroll>` for `pin="bottom"`, root `onRefresh`, `onLoadMore`, and opt-in `rowSwipe` (or synchronous `attachRowSwipe` for 4-slot logical `start`/`end` × `short`/`long` touch/pen inbox row swipes with hysteresis, RTL-correct `translate3d`, `rubberBand`, `one_way` gate-safe reset, reduced-motion banner, and click suppression), and `createStableScrollBody` for scroll-preserving swaps (`ui/tests/scroll_contract.test.ts`). |
 | **Filter / search inputs & selects** | `@imp/components/filter_box` (`ui/components/filter_box.ts`: `<imp-filter-box>`, `defineFilterBox`, `createFilterBoxDisclosure`, `resolveFilterBoxEscape`, `isFilterBoxActive`); `@imp/components/input` (`ui/components/input.ts`: `<imp-input>`, `defineInput`); `@imp/components/select` (`ui/components/select.ts`: `<imp-select>`, `defineSelect`); `@imp/components/chip` (`ui/components/chip.ts`: `<imp-chip>`, `defineChip`); `@imp/components/omnibox_search` (`ui/components/omnibox_search.ts`: `registerPageSearch`, `requestPageSearch`, `parsePageSearchQuery`) | `kind: "filter_bar"` (`ViewAtom::FilterBar`: `search_param` -> `<imp-filter-box>`, `filters` / `sort_param` -> `<imp-select>`, wrapped in `<imp-toolbar>` when non-empty, bound to `params`). `UiDocument`: `<imp-filter-box>`, `<imp-input>`, `<imp-select>`, `<imp-chip>`. | Zero raw `<select>` in plugin UIs. Single-row filter strip (hide redundant mobile quick-filters on `<= 6` unfiltered items), two-stage `Escape` (clear then close), IME-safe input, `preserveDom` chip sync, and `registerPageSearch` for page-scoped omnibox search. |
 | **Badges, counts & KPIs** | `@imp/components/badge` (`ui/components/badge.ts`: `<imp-badge>`, `defineBadge`); `@imp/components/chip` (`ui/components/chip.ts`: `<imp-chip>`, `defineChip`); `@imp/components/kpi` (`ui/components/kpi.ts`: `<imp-kpi>`, `defineKpi`, `formatKpiValue`, `resolveKpiDelta`, `describeKpiCompleteness`); `@imp/components/meter` (`ui/components/meter.ts`: `<imp-meter>`, `defineMeter`); `@imp/components/dial_helpers` (`ui/components/dial_helpers.ts`, `ui/components/icon.css`: `[data-imp-dial]`, `createDialStage`, `syncDialStage`, `formatDialPctNumber`); `@imp/core/format` (`ui/core/format.ts`: `formatCount`, `formatNumber`, `formatPercent`, `formatValue`, `MISSING_VALUE`) | `kind: "metric_chip"` (`ViewAtom::MetricChip` -> `<imp-kpi>`, requiring `label`, `unit`, `explain`, `empty_label`); `badge` on `kind: "list"` and `chips` on `kind: "feed"`. `UiDocument`: `<imp-badge>`, `<imp-chip>`, `<imp-kpi>`, `<imp-meter>`. | Read-only `<imp-badge>` stays `20-24px` (`<= 24px`, never `size="lg"` or `--imp-touch-min` inside repeating rows); use `<imp-chip>` for interactive tags. Enforce `tabular-nums`, explicit units, non-color dot/label/glyph cues, and `MISSING_VALUE` (never fake `0`) for absent data; render compact nav/chrome utilization percentages as `[data-imp-dial]` gauges, never corner count badges. |
 | **5-state feedback (empty, loading, error, offline, populated)** | `@imp/components/state_card` (`ui/components/state_card.ts`: `<imp-state-card>`, `defineStateCard`); `@imp/components/skeleton` (`ui/components/skeleton.ts`: `<imp-skeleton>`, `defineSkeleton`); `@imp/components/spinner` (`ui/components/spinner.ts`: `<imp-spinner>`, `defineSpinner`); `@imp/components/progress` (`ui/components/progress.ts`: `<imp-progress>`, `defineProgress`); `@imp/components/callout` (`ui/components/callout.ts`: `<imp-callout>`, `defineCallout`); `@imp/components/error_boundary` (`ui/components/error_boundary.ts`: `<imp-error-boundary>`, `defineErrorBoundary`, `formatBoundaryError`); `@imp/core/state` (`ui/core/state.ts`: `QueryCompleteness`, `SyncStatus`, `SyncPhase`); `@imp/core/motion` (`ui/core/motion.ts`: `LOADING_DELAY_MS`) | `empty_label` (and `empty_lane_label` on `kind: "board"`); `kind: "text"` with `variant: "banner"` (`TextVariant::Banner` -> `<imp-callout>`). `UiDocument`: `UiNode.skeleton`, `sync` binding scope, `<imp-state-card>`, `<imp-skeleton>`, `<imp-spinner>`, `<imp-progress>`, `<imp-callout>`, `<imp-error-boundary>`. | Cover all 5 states: `loading` (row-height-matched `<imp-skeleton>` / `120ms`-delayed `<imp-spinner>`, `CLS <= 0.01`), `empty` (`kind="empty"` + reason/next action), `error` (`kind="error"` `role="alert"` / `<imp-error-boundary>` / `<imp-callout>`), `offline` (`kind="offline"` when cold, or `QueryCompleteness` / `completeness` cue over cached data), and `populated` (live keyed content, zero stuck skeletons or fake zeros). |
@@ -478,17 +497,14 @@ slice plus an immediately queued sibling-adoption slice, and graduate any
 | **Data tables & status boards** | `@imp/components/table` (`ui/components/table.ts`: `<imp-table>`, `defineTable`, `describeCompleteness`, `sortTableIndices`); `@imp/components/grid` (`ui/components/grid.ts`: `<imp-grid>`, `defineGrid`); `@imp/components/stack` (`ui/components/stack.ts`: `<imp-stack>`, `defineStack`) | `kind: "table"` (`ViewAtom::Table` -> `<imp-table>`); `kind: "board"` (`ViewAtom::Board` -> `<imp-grid>` or `<imp-stack>` of `<imp-section>` + `<imp-list>` + `<imp-row>`, `move_action` must be `two_way`). `<imp-grid>` is denied in `MountMode::Inline`. | `tabular-nums`, end-aligned numeric columns, explicit units and scope/window, reconciled rollups (`Σ(variants) == rollup`), `QueryCompleteness` honesty, and `empty_lane_label` on empty board lanes. |
 | **Charts & sparklines** | `@imp/components/plot` (`ui/components/plot.ts`: `<imp-plot>`, `definePlot`, `createPlotRingBuffer`); `@imp/components/sparkline` (`ui/components/sparkline.ts`: `<imp-sparkline>`, `defineSparkline`); `@imp/core/plot_math` (`ui/core/plot_math.ts`: `decimateM4`, `computeContinuousDomain`, `computeSeriesStats`) | `kind: "chart"` (`ViewAtom::Chart` -> `<imp-plot>`); `kind: "sparkline"` (`ViewAtom::Sparkline` -> `<imp-sparkline>`), both requiring `label`, `unit`, `explain`, `empty_label`. | Null/`gapMs` breaks (no fake bridging lines), explicit units, `sync-key` cross-filtering, `--imp-chart-*` tokens (zero hardcoded colors), and zero-height/empty-state honesty. |
 | **Forms, buttons & icons** | `@imp/components/button` (`ui/components/button.ts`: `<imp-button>`, `defineButton`); `@imp/components/field` (`ui/components/field.ts`: `<imp-field>`, `defineField`); `@imp/components/form` (`ui/components/form.ts`: `<imp-form>`, `defineForm`); `@imp/components/textarea` (`ui/components/textarea.ts`: `<imp-textarea>`, `defineTextarea`); `@imp/components/checkbox` (`ui/components/checkbox.ts`: `<imp-checkbox>`, `defineCheckbox`); `@imp/components/switch` (`ui/components/switch.ts`: `<imp-switch>`, `defineSwitch`); `@imp/components/icon` (`ui/components/icon.ts`: `<imp-icon>`, `defineIcon`, `renderIconSvg`) | `kind: "button"` (`ViewAtom::Button` -> `<imp-button>`); `UiDocument` supports `<imp-form>`, `<imp-field>`, `<imp-textarea>`, `<imp-checkbox>`, `<imp-switch>`, and `<imp-icon>` with `TwoWayBinding` (`form` / `param` / `local`). | Associated label + `aria-describedby` hint/error, dirty guard and inline validation, `>= 44×44px` coarse hit targets, and `<imp-icon>` instead of emoji UI icons (never `<div onClick>`). |
-| **Markdown, code, diffs & sandboxed embeds** | `@imp/components/markdown` (`ui/components/markdown.ts`: `<imp-markdown>`, `defineMarkdown`, `sanitizeMarkdownUrl`); `@imp/components/code_block` (`ui/components/code_block.ts`: `<imp-code-block>`, `defineCodeBlock`); `@imp/components/diff_view` (`ui/components/diff_view.ts`: `<imp-diff-view>`, `defineDiffView`, lazy); `@imp/components/frame` (`ui/components/frame.ts`: `<imp-frame>`, `ImpFrame`); `@imp/core/format` (`ui/core/format.ts`: `isSafeUrl`, `copyText`) | `kind: "text"` (`ViewAtom::Text`: `heading`, `body`, `muted` -> `<imp-markdown>`; `banner` -> `<imp-callout>`). `UiDocument`: `<imp-markdown>`, `<imp-code-block>`, `<imp-diff-view>` (`<imp-frame>` is denied in every `MountMode`; use `imp.frame@1` via `ui/src/frame.rs`). | Sanitized DOM rendering (`isSafeUrl`, zero raw `innerHTML` wipes or leaked syntax), virtualized large code/diff views, and strict-CSP `imp.frame@1` isolation for untrusted/OOP embeds. |
+| **Markdown, code, diffs & sandboxed embeds** | `@imp/components/markdown` (`ui/components/markdown.ts`: `<imp-markdown>`, `defineMarkdown`, `sanitizeMarkdownUrl`); `@imp/components/code_block` (`ui/components/code_block.ts`: `<imp-code-block>`, `defineCodeBlock`); `@imp/components/diff_view` (`ui/components/diff_view.ts`: `<imp-diff-view>`, `defineDiffView`, lazy); `@imp/components/frame` (`ui/components/frame.ts`: `<imp-frame>`, `ImpFrame`); `@imp/core/format` (`ui/core/format.ts`: `isSafeUrl`) | `kind: "text"` (`ViewAtom::Text`: `heading`, `body`, `muted` -> `<imp-markdown>`; `banner` -> `<imp-callout>`). `UiDocument`: `<imp-markdown>`, `<imp-code-block>`, `<imp-diff-view>` (`<imp-frame>` is denied in every `MountMode`; use `imp.frame@1` via `ui/src/frame.rs`). | Sanitized DOM rendering (`isSafeUrl`, zero raw `innerHTML` wipes or leaked syntax), virtualized large code/diff views, and strict-CSP `imp.frame@1` isolation for untrusted/OOP embeds. |
+| **Screenshot & image markup** | `@imp/components/canvas_annotator` (`ui/components/canvas_annotator.ts`, `ui/components/canvas_annotator.css`: `<imp-canvas-annotator>`, `ImpCanvasAnnotator`, `ANNOTATOR_TOOLS`) | No dedicated `ViewAtom` (1P/host-owned; listed in CEM and `validate_view.py`). | DPR 2D `<canvas>` markup (`box`, `arrow`, `pen`, `text`, `redact`, `crop`) with undo/redo, irreversible redaction, and non-destructive crop; keep the tool palette on one line on mobile and preserve the full uncropped image with pan/zoom. |
 
 <!-- mdformat on -->
-
-<!-- enableFinding(LINE_OVER_80) -->
 
 --------------------------------------------------------------------------------
 
 ## 8. Markdown, Artifacts, Empty, Loading & Error State Standards
-
-<!-- disableFinding(SNIPPET_EM_DASH) -->
 
 1.  **Zero Raw Syntax or Internal Token Leaks (`zero_messy_leaks`)**:
     -   Rendered chat posts, artifact previews, detail drawers, and cards must
@@ -505,25 +521,23 @@ slice plus an immediately queued sibling-adoption slice, and graduate any
 2.  **Populated vs. Honest Empty States (`zero_unpopulated_markers`)**:
     -   Operational surfaces with backing data (active/seeded workspaces) must
         populate real Store/API snapshots cleanly — never display
-        `"0 reqs · 0 tok"`, `"— / — reqs"` across all rows, all-offline/stale
+        `"0 reqs · 0 tok"`, "— / — reqs" across all rows, all-offline/stale
         rosters, or empty trajectory/chart sections when live or seeded samples
         exist.
     -   When a surface genuinely has zero items (e.g., a fresh empty channel or
-        zero search matches), render `<imp-state-card state="empty">` with a
+        zero search matches), render `<imp-state-card kind="empty">` with a
         clear domain message and recovery CTA (`Clear search`, `Reset filters`,
         `Create item`), **never** a blank white/dark void, `TODO`/`TBD`/
         `FIXME`/`lorem ipsum`/`coming soon` placeholder text, or empty KPI
         values.
 3.  **Zero Stuck Loading & Zero Unhandled Error Chrome**:
     -   `<imp-skeleton>` and `[aria-busy="true"]` spinners must resolve into
-        live content or an explicit `<imp-state-card state="error">` within the
+        live content or an explicit `<imp-state-card kind="error">` within the
         settle window (`zero_stuck_loading`).
     -   Zero visible `[role="alert"]` error banners, JS `TypeError`s, HTTP
         `>= 400` responses, or disconnected `window.__IMP_SSE_MUX` streams
         during normal navigation (`zero_ui_error_banners`, `zero_sse_issues`,
         `zero_console_http_errors`).
-
-<!-- enableFinding(SNIPPET_EM_DASH) -->
 
 --------------------------------------------------------------------------------
 
@@ -537,20 +551,16 @@ change disturbs the UI.
 
 ### 9.1 Canonical Defect Categories & Severity Mapping
 
-<!-- disableFinding(LINE_OVER_80) -->
-
 <!-- mdformat off(reason: standard GFM table rendering) -->
 
 | Category | Deterministic Gate(s) | Agentic / Visual Audit Criteria | Severity Bar |
 |---|---|---|---|
-| **`layout`** | `zero-horizontal-overflow`, `cls-layout-stability` (`<= 0.01` density / `<= 0.02` legacy), `layout-density-budget` (`<= 40px` desktop / `<= 56px` mobile rows, `>= 65%` mobile / `>= 75%` desktop content height, `<= 24px` badges), `no-overlapping-controls`, `floating-pill-overlap`, `zero-wrapped-toolbars`, `zero-clipped-placeholders`, `zero-vertical-clips`, `tufte-no-clipped-labels`, `mobile-touch-target-size` (`>= 44px` coarse hit box), `min-contrast-ratio` (WCAG AA `4.5:1`/`3.0:1`, hard `>= 2.8:1`), `zero-broken-assets`, `tufte-legible-font-floor` (`>= 11px` `--imp-fs-2xs`) | Clipped/truncated labels or placeholders lacking tooltips, overlapping pills/badges/controls, awkward toolbar/tab wrapping onto extra rows, multi-line metadata sprawl, nested cards, kickers/eyebrows, oversized chrome pushing primary content below the fold, horizontal overflow, broken SVGs/charts/images, unreadable light/dark contrast, misaligned grid/flex columns. | **`P0`**: Broken SVG/chart/img or unreachable obscured primary CTA.<br>**`P1`**: Overlap, wrapped toolbar/tab row, row-height/content-ratio density breach, nested card or kicker, clipped placeholder, vertical clip, contrast `< 2.8:1` (or below AA in density audit), coarse hit target `< 44px`, CLS `> 0.01` (density) / `> 0.02`.<br>**`P2`**: Minor label clip without tooltip (`> 4px`) or excess micro-text. |
-| **`messy_ui`** | `zero-messy-leaks`, `no-raw-js-leaks`, `motion-and-click-restraint` (`scale >= 0.985` on rows `>= 100px`, `>= 0.96` everywhere), `motion-frame-pacing` (`<= 50ms`) | Unrendered Markdown (`**`, `###`, `\| col \|`), raw HTML tags/entities, `undefined`/`NaN`/`[object Object]`, bare internal IDs (`art-`, raw UUIDs) in chrome/pills, desktop `"Pull to refresh"` idle leaks, jarring scale jumps, jank (`> 50ms` rAF delta), crowded/garbled spacing. | **`P0`**: Raw `undefined`/`NaN`/`[object Object]` or panic text.<br>**`P1`**: Raw Markdown/entity leak, bare internal ID in user chrome, desktop PTR leak.<br>**`P2`**: Motion restraint (`< 0.985`), frame hitch (`> 50ms`), or minor alignment polish. |
-| **`unpopulated`** | `zero-unpopulated-markers`, `zero-stuck-loading`, `tab-switch-and-populate`, `api-truth-consistency` | `TODO`/`TBD`/`FIXME`/`coming soon`, blank KPIs, empty open Aux drawer, stuck skeletons/spinners after settle, empty panels/charts or `"0 reqs · 0 tok"` when backing data exists, all-stale/offline seeded rosters, contradictory API vs. UI numbers. | **`P0`**: Stuck spinner/skeleton after settle or contradictory `api_truth_consistency` data.<br>**`P1`**: Placeholder markers, blank KPI/Aux/tab body despite backing data, or all-offline seeded roster.<br>**`P2`**: Secondary detail sub-panel unpopulated or missing telemetry sample in non-primary card. |
-| **`errors`** | `zero-console-http-errors`, `zero-network-failures`, `zero-ui-error-banners`, `zero-sse-issues` | JS console/runtime errors, HTTP `>= 400` asset/API responses, visible error banners or error toasts, disconnected SSE/SharedWorker stream. | **`P0`**: Any runtime exception, HTTP `>= 400`, visible error banner, or disconnected SSE stream. |
+| **`layout`** | `ui/tests/density_audit.ts`: `overflow`, `cls` (`<= 0.01`), `content_ratio` (`>= 65%` mobile / `>= 75%` desktop), `row_height` (`<= 40px` desktop / `<= 56px` mobile), `above_fold`, `badge_height` (`<= 24px`), `hit_target` (`>= 44px` coarse), `hit_overlap`, `font_floor` (`>= 11px` `--imp-fs-2xs`), `contrast` (WCAG AA `4.5:1`/`3.0:1`), `kicker`, `hidden_leak`; `verifiers/doctor.sh`: `ui-density-budget`, `ui-scroll-contract`, `v2-component-css`, `token-and-primitive-purity`; `ui/tests/scroll_contract.test.ts` & `ui/tests/craft_tier_a.ts` *(visual/screenshot audit covers general text overlap, wrapped toolbars, clipped placeholders, and floating-bar clearance until hoisted into shared CDP)* | Clipped/truncated labels or placeholders lacking tooltips, overlapping pills/badges/controls, awkward toolbar/tab wrapping onto extra rows, multi-line metadata sprawl, nested cards, kickers/eyebrows, oversized chrome pushing primary content below the fold, horizontal overflow, broken SVGs/charts/images, unreadable light/dark contrast, misaligned grid/flex columns. | **`P0`**: Broken SVG/chart/img or unreachable obscured primary CTA.<br>**`P1`**: Overlap, wrapped toolbar/tab row, row-height/content-ratio density breach, nested card or kicker, clipped placeholder, vertical clip, contrast below WCAG AA (`4.5:1`/`3.0:1`), coarse hit target `< 44px`, CLS `> 0.01`.<br>**`P2`**: Minor label clip without tooltip (`> 4px`) or excess micro-text. |
+| **`messy_ui`** | `verifiers/doctor.sh`: `ui-primitive-drift` (`<= 250ms` transition ceiling, no raw `<select>`/`<dialog>`), `ui-interaction-contract`, `ui-decision-card-contract`, `ui-skills-inventory-sync`, `cem-llms-and-fixture-parity`; `ui/tests/invariants.test.ts` & `ui/tests/pane_slide.test.ts` *(visual/screenshot audit covers raw-syntax/ID leaks and frame pacing)* | Unrendered Markdown (`**`, `###`, `\| col \|`), raw HTML tags/entities, `undefined`/`NaN`/`[object Object]`, bare internal IDs (`art-`, raw UUIDs) in chrome/pills, desktop `"Pull to refresh"` idle leaks, jarring scale jumps, jank (`> 50ms` rAF delta), crowded/garbled spacing. | **`P0`**: Raw `undefined`/`NaN`/`[object Object]` or panic text.<br>**`P1`**: Raw Markdown/entity leak, bare internal ID in user chrome, desktop PTR leak.<br>**`P2`**: Motion restraint (`< 0.985`), frame hitch (`> 50ms`), or minor alignment polish. |
+| **`unpopulated`** | `ui/tests/density_audit.ts`: `row_empty`; `ui/skills/construct-view/scripts/validate_view.py` (mandatory `label`/`unit`/`explain`/`empty_label`); `ui/tests/interaction_roundtrip.ts` & per-view CDP suites *(visual/screenshot audit covers placeholder markers, stuck loading, and API-vs-UI count parity)* | `TODO`/`TBD`/`FIXME`/`coming soon`, blank KPIs, empty open Aux drawer, stuck skeletons/spinners after settle, empty panels/charts or `"0 reqs · 0 tok"` when backing data exists, all-stale/offline seeded rosters, contradictory API vs. UI numbers. | **`P0`**: Stuck spinner/skeleton after settle or contradictory API vs. UI data.<br>**`P1`**: Placeholder markers, blank KPI/Aux/tab body despite backing data, or all-offline seeded roster.<br>**`P2`**: Secondary detail sub-panel unpopulated or missing telemetry sample in non-primary card. |
+| **`errors`** | `ui/tests/interaction_roundtrip.ts`, `plugins/workbench/ui/tests/layout_density_cdp.test.ts`, `plugins/workbench/ui/tests/ui_consistency_all_views_cdp.test.ts`, and `verifiers/doctor.sh` `ui-cdp-coverage-and-guard` (console/pageerror/HTTP `>= 400` assertions in CDP) | JS console/runtime errors, HTTP `>= 400` asset/API responses, visible error banners or error toasts, disconnected SSE/SharedWorker stream. | **`P0`**: Any runtime exception, HTTP `>= 400`, visible error banner, or disconnected SSE stream. |
 
 <!-- mdformat on -->
-
-<!-- enableFinding(LINE_OVER_80) -->
 
 ### 9.2 Fixed-Point Stability & Consistency Rules
 
@@ -563,14 +573,14 @@ across consecutive runs:
         viewport, and theme (`light` / `dark`), and tie it to one of the 4
         canonical categories above. Never report vague subjective impressions
         (e.g., `"could look nicer"`,
-        `"feels slightly dense"`). <!-- disableFinding(SNIPPET_EM_DASH) -->
+        `"feels slightly dense"`).
 
 2.  **Explicit Non-Defect Exclusions (Do Not Flag)**:
 
-    -   Intentional `<imp-state-card state="empty">` with an explicit domain
+    -   Intentional `<imp-state-card kind="empty">` with an explicit domain
         reason and CTA when backing data is genuinely empty (do not confuse an
         honest empty state with an unpopulated bug).
-    -   Intentional `— (shared pool)` / `— (no telemetry)` / `— (untracked)`
+    -   Intentional "— (shared pool)" / "— (no telemetry)" / "— (untracked)"
         honest cells.
     -   Single-line ellipsized identifiers (`text-overflow: ellipsis`) that
         carry a full-text `title` attribute (`<= 4px` overflow or
@@ -578,8 +588,6 @@ across consecutive runs:
     -   Subtle resting chrome opacity (`>= 0.88`) or `<= 2px` active-tab bottom
         indicators.
     -   Healthy empty `No errors` / `0 findings` badges.
-
-<!-- enableFinding(SNIPPET_EM_DASH) -->
 
 3.  **Canonical Deduplication & Convergence**:
     -   Group findings by `(category, surface, viewport)` (and canonical
@@ -594,5 +602,5 @@ across consecutive runs:
         `./verifiers/doctor.sh --strict`, and real fail-closed headless Chrome
         CDP tests (`IMP_REQUIRE_CDP=1`: `./verifiers/test.sh --ui` for
         widget-scoped changes, `./verifiers/test.sh --full-ui` for shared
-        `ui/core/`, `ui/sdk/`, `ui/components/`, `ui/assets/`, `ui/layouts/`, or
+        `ui/theme/`, `ui/core/`, `ui/components/`, or
         `>= 4` UI files) across light/dark and desktop/mobile viewports.

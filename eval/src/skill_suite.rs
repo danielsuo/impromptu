@@ -12,18 +12,11 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-/// Warning line threshold for `SKILL.md` files (parsed as single source of truth by `doctor.sh`).
-pub const DEFAULT_SKILL_WARN_LINES: usize = 250;
-/// Hard maximum line budget for `SKILL.md` files.
-pub const DEFAULT_SKILL_MAX_LINES: usize = 300;
-/// Warning UTF-8 byte threshold for `SKILL.md` files (16 KiB).
+/// Warning UTF-8 byte threshold for `SKILL.md` files (16 KiB; parsed as single source of truth by
+/// `doctor.sh`).
 pub const DEFAULT_SKILL_WARN_BYTES: usize = 16_384;
 /// Hard maximum UTF-8 byte budget for `SKILL.md` files (20 KiB).
 pub const DEFAULT_SKILL_MAX_BYTES: usize = 20_480;
-/// Warning line threshold for `AGENT.md` files.
-pub const DEFAULT_AGENT_WARN_LINES: usize = 120;
-/// Hard maximum line budget for `AGENT.md` files.
-pub const DEFAULT_AGENT_MAX_LINES: usize = 150;
 /// Warning UTF-8 byte threshold for `AGENT.md` files (8 KiB).
 pub const DEFAULT_AGENT_WARN_BYTES: usize = 8_192;
 /// Hard maximum UTF-8 byte budget for `AGENT.md` files (12 KiB).
@@ -44,7 +37,7 @@ const RESERVED_TOP_LEVEL_DIRS: &[&str] = &[
     "eval",
     "imp",
     "node_modules",
-    "plugins",
+    "packages",
     "skills",
     "specs",
     "target",
@@ -90,7 +83,7 @@ impl InstructionDocKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct InstructionRoot {
-    /// Repo-relative POSIX path (e.g. `skills`, `ui/skills`, `plugins/flywheel/skills`, `agents`).
+    /// Repo-relative POSIX path (e.g. `skills`, `ui/skills`, `packages/flywheel/skills`, `agents`).
     pub rel_path: String,
     pub path: PathBuf,
     pub kind: InstructionDocKind,
@@ -108,12 +101,8 @@ pub struct InstructionFrontmatter {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InstructionBudgets {
-    pub skill_warn_lines: usize,
-    pub skill_max_lines: usize,
     pub skill_warn_bytes: usize,
     pub skill_max_bytes: usize,
-    pub agent_warn_lines: usize,
-    pub agent_max_lines: usize,
     pub agent_warn_bytes: usize,
     pub agent_max_bytes: usize,
     pub description_warn_bytes: usize,
@@ -123,12 +112,8 @@ pub struct InstructionBudgets {
 impl Default for InstructionBudgets {
     fn default() -> Self {
         Self {
-            skill_warn_lines: DEFAULT_SKILL_WARN_LINES,
-            skill_max_lines: DEFAULT_SKILL_MAX_LINES,
             skill_warn_bytes: DEFAULT_SKILL_WARN_BYTES,
             skill_max_bytes: DEFAULT_SKILL_MAX_BYTES,
-            agent_warn_lines: DEFAULT_AGENT_WARN_LINES,
-            agent_max_lines: DEFAULT_AGENT_MAX_LINES,
             agent_warn_bytes: DEFAULT_AGENT_WARN_BYTES,
             agent_max_bytes: DEFAULT_AGENT_MAX_BYTES,
             description_warn_bytes: DEFAULT_DESCRIPTION_WARN_BYTES,
@@ -138,20 +123,10 @@ impl Default for InstructionBudgets {
 }
 
 impl InstructionBudgets {
-    pub fn limits_for(&self, kind: InstructionDocKind) -> (usize, usize, usize, usize) {
+    pub fn limits_for(&self, kind: InstructionDocKind) -> (usize, usize) {
         match kind {
-            InstructionDocKind::Skill => (
-                self.skill_warn_lines,
-                self.skill_max_lines,
-                self.skill_warn_bytes,
-                self.skill_max_bytes,
-            ),
-            InstructionDocKind::Agent => (
-                self.agent_warn_lines,
-                self.agent_max_lines,
-                self.agent_warn_bytes,
-                self.agent_max_bytes,
-            ),
+            InstructionDocKind::Skill => (self.skill_warn_bytes, self.skill_max_bytes),
+            InstructionDocKind::Agent => (self.agent_warn_bytes, self.agent_max_bytes),
         }
     }
 }
@@ -168,7 +143,6 @@ pub enum BudgetSeverity {
 pub enum BudgetFindingKind {
     UnreadableFile,
     InvalidFrontmatter,
-    LinesExceeded,
     BytesExceeded,
     DescriptionBytesExceeded,
 }
@@ -751,19 +725,20 @@ fn collect_layer_roots(
     };
     push_root_if_dir(map, repo_root, &join_rel("skills"), InstructionDocKind::Skill, downstream);
     push_root_if_dir(map, repo_root, &join_rel("agents"), InstructionDocKind::Agent, downstream);
-    let plugins_dir = repo_root.join(join_rel("plugins"));
+    let plug_sub = if downstream { "plugins" } else { "packages" };
+    let plugins_dir = repo_root.join(join_rel(plug_sub));
     for (pname, _) in sorted_subdirs(&plugins_dir) {
         push_root_if_dir(
             map,
             repo_root,
-            &join_rel(&format!("plugins/{pname}/skills")),
+            &join_rel(&format!("{plug_sub}/{pname}/skills")),
             InstructionDocKind::Skill,
             downstream,
         );
         push_root_if_dir(
             map,
             repo_root,
-            &join_rel(&format!("plugins/{pname}/agents")),
+            &join_rel(&format!("{plug_sub}/{pname}/agents")),
             InstructionDocKind::Agent,
             downstream,
         );
@@ -891,7 +866,7 @@ fn check_threshold(
     }
 }
 
-/// Deterministically checks frontmatter validity and line/byte/description budgets for every
+/// Deterministically checks frontmatter validity and byte/description budgets for every
 /// `SKILL.md` and `AGENT.md` across all discovered instruction roots.
 pub fn check_instruction_budgets(
     repo_root: &Path,
@@ -944,19 +919,7 @@ pub fn check_instruction_budgets(
             }
         };
         let lines = raw.lines().count();
-        let (warn_lines, max_lines, warn_bytes, max_bytes) = budgets.limits_for(kind);
-        check_threshold(
-            &mut findings,
-            &rel,
-            kind,
-            ThresholdSpec {
-                kind: BudgetFindingKind::LinesExceeded,
-                label: "lines",
-                actual: lines,
-                warn: warn_lines,
-                max: max_lines,
-            },
-        );
+        let (warn_bytes, max_bytes) = budgets.limits_for(kind);
         check_threshold(
             &mut findings,
             &rel,
@@ -1088,7 +1051,7 @@ fn ensure_no_stray_overlay_docs(overlay_dir: &Path, roots: &[InstructionRoot]) -
             return Err(format!(
                 "overlay document `{rel}` is outside recognized instruction roots \
                  (mirror repo-relative paths such as `skills/<name>/SKILL.md`, \
-                 `ui/skills/<name>/SKILL.md`, `plugins/<plugin>/skills/<name>/SKILL.md`, \
+                 `ui/skills/<name>/SKILL.md`, `packages/<package>/skills/<name>/SKILL.md`, \
                  `agents/<name>/AGENT.md`, or `<layer>/skills/<name>/SKILL.md`)"
             ));
         }

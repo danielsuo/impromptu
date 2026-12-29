@@ -1,0 +1,19 @@
+# First-party `packages/media` v2 package (`specs/packages.md` §6.2 #11, §6.4 #4, §7.3 W4.3):
+# opt-in public-only external media acquisition, Store-backed canonicalization & clustering,
+# two-stage distillation with evidence-quote verification and outbound leak firewall, and
+# human-triaged proposal filing.
+schema_version = 2
+name = "media"
+version = "0.1.0"
+kind = "package"
+namespace = "media"
+description = "Opt-in public-only external media acquisition, two-stage distillation, outbound leak firewall, and human-triaged proposal filing."
+license = "Apache-2.0"
+min_imp_version = "0.0.1"
+default_enabled = false
+
+[[slots.agent]]
+id = "media"
+role = "bridge"
+manifest = "agent/media/plugin.toml"
+default_enabled = false

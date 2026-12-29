@@ -253,10 +253,10 @@ function buildHarnessHtml(): string {
     .sort()
     .map((f) => `  <link rel="stylesheet" href="/repo/ui/components/${f}">`)
     .join('\n');
-  const wbCss = readdirSync(resolve(REPO_ROOT, 'plugins/workbench/ui'))
+  const wbCss = readdirSync(resolve(REPO_ROOT, 'packages/workbench/ui'))
     .filter((f) => f.endsWith('.css'))
     .sort()
-    .map((f) => `  <link rel="stylesheet" href="/repo/plugins/workbench/ui/${f}">`)
+    .map((f) => `  <link rel="stylesheet" href="/repo/packages/workbench/ui/${f}">`)
     .join('\n');
   return `<!doctype html>
 <html lang="en" data-theme="default" data-scheme="dark" data-motion="reduce">
@@ -282,7 +282,7 @@ ${wbCss}
 <body>
   <div id="imp-root" data-imp-shell="mvp"></div>
   <script type="module">
-    import * as wb from '/repo/plugins/workbench/ui/dist/index.js';
+    import * as wb from '/repo/packages/workbench/ui/dist/index.js';
     import * as reactive from '@imp/core/reactive.js';
     import * as queueMod from '@imp/core/queue.js';
     import * as themeMod from '@imp/theme';
@@ -1208,8 +1208,8 @@ describe('M1.4 global P0/P1/P2 scheduler & 3-state view hibernation (Chrome CDP)
       }
 
       // Live SSE update while tasks is warm-frozen -> 0 frozen mutations -> visible after returning to tasks.
-      await evalAsync(cdp, `window.__impWorkbench.navigateView('tasks');`);
-      await waitFor(`document.querySelector('#pane-tasks article[data-task-id]')`, 'tasks mounted');
+      await evalAsync(cdp, `window.__impWorkbench.navigateView('tasks', { tab: 'pipeline' });`);
+      await waitFor(`document.querySelector('#pane-tasks .tp-item-row[data-task-id]')`, 'tasks mounted');
       await new Promise((r) => setTimeout(r, 300));
       await evalAsync(cdp, `
         window.__impWorkbench.navigateView('chat');
@@ -1238,7 +1238,7 @@ describe('M1.4 global P0/P1/P2 scheduler & 3-state view hibernation (Chrome CDP)
       `) as { mut: number; dirty: boolean; state: string };
       assert.equal(tasksFrozen.state, 'warm-frozen');
       assert.equal(tasksFrozen.mut, 0, `warm-frozen tasks mutated ${tasksFrozen.mut} times on live SSE`);
-      await evalAsync(cdp, `window.__impWorkbench.navigateView('tasks');`);
+      await evalAsync(cdp, `window.__impWorkbench.navigateView('tasks', { tab: 'pipeline' });`);
       await waitFor(
         `document.querySelector('#pane-tasks')?.textContent?.includes('M14 live SSE task')`,
         'tasks reconciled live SSE task after resume',

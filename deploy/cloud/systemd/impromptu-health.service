@@ -1,0 +1,41 @@
+[Unit]
+Description=Impromptu cloud RAM, swap, disk, and monthly egress health snapshot
+Documentation=https://github.com/danielsuo/impromptu
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=imp
+Group=imp
+WorkingDirectory=/var/lib/impromptu
+EnvironmentFile=-/etc/impromptu/cloud-provider.env
+ExecStart=/usr/bin/python3 /usr/local/libexec/impromptu-health.py
+MemoryMax=64M
+OOMScoreAdjust=200
+TimeoutStartSec=30s
+
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/impromptu/run
+ReadOnlyPaths=-/var/lib/impromptu/backups /etc/impromptu
+InaccessiblePaths=-/var/lib/impromptu/postgresql -/var/lib/impromptu/secrets -/var/lib/impromptu/auth -/var/lib/impromptu/provider-homes -/var/lib/impromptu/config/postgres.env
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=none
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @swap @reboot @module

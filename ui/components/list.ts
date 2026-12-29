@@ -169,7 +169,7 @@ export class ImpList<T = unknown> extends BaseEl {
         if (el.hasAttribute('data-selected') !== isSel) el.toggleAttribute('data-selected', isSel);
         if (el.hasAttribute('data-active') !== isAct) el.toggleAttribute('data-active', isAct);
         if (dis) setA('aria-disabled', 'true'); else if (el.hasAttribute('aria-disabled')) el.removeAttribute('aria-disabled');
-        const ti = !lDis && !dis && isAct ? 0 : -1; if (el.tabIndex !== ti) el.tabIndex = ti;
+        setA('tabindex', !lDis && !dis && isAct ? '0' : '-1');
         moveChild(this, el, cursor); cursor = el;
         if (refocus && !dis) ((sub >= 0 ? el.querySelectorAll<HTMLElement>(NESTED)[sub] : undefined) ?? el).focus({ preventScroll: true });
       }

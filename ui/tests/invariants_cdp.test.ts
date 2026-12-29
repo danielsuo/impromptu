@@ -38,9 +38,9 @@ import { inflateSync } from 'node:zlib';
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const UI_DIR = resolve(TEST_DIR, '..');
 const REPO_DIR = resolve(UI_DIR, '..');
-const WB_UI_DIR = join(REPO_DIR, 'plugins', 'workbench', 'ui');
+const WB_UI_DIR = join(REPO_DIR, 'packages', 'workbench', 'ui');
 const WB_DIST_DIR = join(WB_UI_DIR, 'dist');
-const SWARM_DIST_DIR = join(REPO_DIR, 'plugins', 'swarm', 'ui', 'dist');
+const SWARM_DIST_DIR = join(REPO_DIR, 'packages', 'swarm', 'ui', 'dist');
 const REQUIRE_CDP = process.env['IMP_REQUIRE_CDP'] === '1';
 
 function findChrome(): string | null {

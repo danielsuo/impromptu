@@ -1,17 +1,16 @@
 //! Shift-left regression guard: every embedded `ui/**/*.js` module's relative (`./`, `../`)
 //! and importmap (`@imp/*`) static & dynamic ES module imports must resolve to HTTP 200 with a
-//! JavaScript MIME type from the real `impromptu_ui` HTTP router, and `--hot-reload` disk mode
-//! must serve relative component helpers (`ui/components/dist/omnibox_helpers.js`) directly from disk.
+//! JavaScript MIME type from `StaticUiHost`, and `ui_dir` disk mode serves helper JS modules.
 
 use agent_test_common::http::raw_http;
-use impromptu_ui::asset_pack::{
-    compute_asset_manifest_hash, embedded_asset_manifest, AssetManifest, AssetManifestEntry,
-};
-use impromptu_ui::{start_server, ServerConfig};
-use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use axum::body::Bytes;
+use impromptu_ui::asset_pack::embedded_asset_manifest;
+use impromptu_ui::static_host::{StaticUiConfig, StaticUiHost};
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
+use std::net::SocketAddr;
 use tempfile::tempdir;
+use tokio::net::TcpListener;
 
 fn is_ident_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
@@ -291,14 +290,28 @@ async fn all_embedded_ui_js_imports_resolve_http_200_with_js_mime() {
         "ui/components/omnibox_helpers.js must be packed in asset_manifest.json"
     );
 
-    let tmp = tempdir().unwrap();
-    let db = tmp.path().join("embedded_imports.db");
-    let _store = impromptu_store::open_store_path(&db).unwrap();
-    let mut cfg = ServerConfig::new(&db);
-    cfg.port = 0;
-    cfg.frontend_dir = None;
-    let srv = start_server(cfg).await.unwrap();
-    let addr = srv.addr();
+
+    let hash = manifest.asset_manifest_hash.clone();
+    let mut builder = StaticUiHost::builder(StaticUiConfig {
+        ui_version: manifest.ui_version.clone(),
+        asset_manifest_hash: hash.clone(),
+        ..StaticUiConfig::default()
+    });
+    for idx in 0..impromptu_ui_assets::asset_count() {
+        if let Some((path, bytes)) = impromptu_ui_assets::asset_at(idx) {
+            builder = builder.embedded_asset(format!("assets/{hash}/{path}"), Bytes::from_static(bytes));
+        }
+    }
+    let host = builder.build().expect("build StaticUiHost");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            host.router().into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
 
     let hash = &manifest.asset_manifest_hash;
     let js_paths: Vec<String> = manifest
@@ -365,64 +378,36 @@ async fn all_embedded_ui_js_imports_resolve_http_200_with_js_mime() {
     );
     assert!(ok_set.contains("ui/components/omnibox_helpers.js"));
 
-    srv.shutdown().await;
+
+    task.abort();
 }
 
 #[tokio::test]
-async fn hot_reload_disk_mode_serves_component_helper_js_200_with_js_mime() {
+async fn disk_ui_dir_mode_serves_component_helper_js_200_with_js_mime() {
     let tmp = tempdir().unwrap();
-    let fe_dir = tmp.path().join("ui");
-    let comp_dist = fe_dir.join("components/dist");
-    let dist_dir = fe_dir.join("dist");
-    fs::create_dir_all(&comp_dist).unwrap();
-    fs::create_dir_all(&dist_dir).unwrap();
+    let comp_dir = tmp.path().join("assets/ui/components");
+    fs::create_dir_all(&comp_dir).unwrap();
+    fs::write(comp_dir.join("omnibox_helpers.js"), "export const ok = 1;\n").unwrap();
 
-    let sentinel = b"// hot-reload sentinel\nexport const OMNIBOX_HELPER_SENTINEL = 1;\n";
-    fs::write(comp_dist.join("omnibox_helpers.js"), sentinel).unwrap();
-
-    let digest = hex::encode(Sha256::digest(sentinel));
-    let mut assets = BTreeMap::new();
-    assets.insert(
-        "ui/components/omnibox_helpers.js".to_string(),
-        AssetManifestEntry {
-            sha256: digest.clone(),
-            sha16: digest[..16].to_string(),
-            bytes: sentinel.len() as u64,
-            gzip_bytes: sentinel.len() as u64,
-            mime: "text/javascript; charset=utf-8".to_string(),
-        },
-    );
-    let manifest_hash = compute_asset_manifest_hash(&assets);
-    let manifest = AssetManifest {
-        schema_version: 1,
-        asset_manifest_hash: manifest_hash.clone(),
-        ui_version: manifest_hash.clone(),
-        theme_bootstrap: String::new(),
-        assets,
-    };
-    fs::write(
-        dist_dir.join("asset_manifest.json"),
-        serde_json::to_string_pretty(&manifest).unwrap(),
-    )
+    let host = StaticUiHost::builder(StaticUiConfig {
+        ui_dir: Some(tmp.path().to_path_buf()),
+        ..StaticUiConfig::default()
+    })
+    .build()
     .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            host.router().into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
 
-    let db = tmp.path().join("hot_reload.db");
-    let _store = impromptu_store::open_store_path(&db).unwrap();
-    let mut cfg = ServerConfig::new(&db);
-    cfg.port = 0;
-    cfg.frontend_dir = Some(fe_dir);
-    impromptu_ui::register_ui_assets!(impromptu_ui_assets);
-    let srv = start_server(cfg).await.unwrap();
-
-    let url = format!("/assets/{manifest_hash}/ui/components/omnibox_helpers.js");
-    let reply = raw_http(srv.addr(), "GET", &url, &[], None).await;
-    assert_eq!(reply.status, 200, "GET {url} returned {}", reply.status);
-    assert!(
-        is_js_mime(&reply.headers),
-        "GET {url} missing JS MIME type:\n{}",
-        reply.headers
-    );
-    assert_eq!(reply.bytes, sentinel);
-
-    srv.shutdown().await;
+    let reply = raw_http(addr, "GET", "/assets/ui/components/omnibox_helpers.js", &[], None).await;
+    assert_eq!(reply.status, 200);
+    assert!(is_js_mime(&reply.headers), "headers={}", reply.headers);
+    assert_eq!(reply.body(), "export const ok = 1;\n");
+    task.abort();
 }

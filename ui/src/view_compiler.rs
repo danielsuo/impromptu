@@ -8,8 +8,8 @@ use crate::surface_verify::{
     TextVariant, ValueFormat, VerifiedViewSpec, VerifyDiagnostic, ViewActionSpec, ViewAtom,
     ViewLayout, ViewRegion, ViewSpec,
 };
-use impromptu_services::blocks::is_proto_segment;
-use impromptu_store::{ Filter as StoreTableFilter, FilterOp as StoreTableFilterOp, SqlVal, StoreRead };
+use impromptu_core::pkg::is_proto_segment;
+use impromptu_core::state::{Filter as StoreTableFilter, FilterOp as StoreTableFilterOp, SqlVal, StoreRead};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1352,10 +1352,10 @@ impl<'a> Compiler<'a> {
                     exclude_tags: clean_tag_vec(exclude_tags)?,
                     order_by: src.sort.as_ref().and_then(lower_node_order_by).or_else(|| {
                         let (field, dir) = match (*order_by)? {
-                            impromptu_store::NodeOrderBy::UpdatedAtDesc => ("updated_at", "desc"),
-                            impromptu_store::NodeOrderBy::UpdatedAtAsc => ("updated_at", "asc"),
-                            impromptu_store::NodeOrderBy::IdAsc => ("id", "asc"),
-                            impromptu_store::NodeOrderBy::IdDesc => ("id", "desc"),
+                            impromptu_core::state::NodeOrderBy::UpdatedAtDesc => ("updated_at", "desc"),
+                            impromptu_core::state::NodeOrderBy::UpdatedAtAsc => ("updated_at", "asc"),
+                            impromptu_core::state::NodeOrderBy::IdAsc => ("id", "asc"),
+                            impromptu_core::state::NodeOrderBy::IdDesc => ("id", "desc"),
                         };
                         Some(NodeOrderBy { field: field.into(), dir: dir.into() })
                     }),

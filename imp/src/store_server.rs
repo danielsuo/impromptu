@@ -1,0 +1,3916 @@
+//! Pluggable [`StoreBackendRegistry`], neutral 6-primitive HTTP/SSE Store wiring,
+//! fail-closed HTTP auth loading, and `imp store` (`--http`, `--listen`,
+//! and stdio) execution.
+//!
+//! All SQLite-specific symbols remain isolated in [`crate::builtins`]; this
+//! module stays free of `AgentServices`, LLM providers, domain plugins, UI
+//! assets, and agent loops so `imp store` performs a strictly subsystem-scoped
+//! boot.
+
+use crate::builtins::{configure_builtin_store_schemas, register_oss_builtins};
+use crate::cli::{AgentCli, EngineCommand, EngineOpts, OutputFormat};
+use crate::store_cli::{run_store_seed_command, StoreSubcommand};
+use async_trait::async_trait;
+use clap::{Args, Parser};
+use crate::runtime::{spawn_signal_shutdown, try_load_config_section};
+use crate::ui_static::{is_valid_static_store_id, StaticUiStoreConfig};
+use impromptu_core::child::is_die_with_parent_enabled;
+use impromptu_core::config::is_loopback_host;
+use impromptu_core::lock_or_recover;
+use impromptu_core::rpc::{RpcError, RpcErrorCode};
+use impromptu_core::state::{
+    is_effective_multi_user_backend, is_valid_store_uid, verify_pinned_store_uid_backend,
+    StoreAccessMode,
+};
+use impromptu_postgres_store::{
+    is_postgres_url, validate_argv_url_no_password, validate_scope, PostgresConfig,
+    PostgresStoreOpener, PostgresStoreOptions, ENV_POSTGRES_DATABASE, ENV_POSTGRES_TARGET,
+    ENV_POSTGRES_URL, PLUGIN_NAME as POSTGRES_PLUGIN_NAME,
+    PLUGIN_VERSION as POSTGRES_PLUGIN_VERSION,
+};
+use impromptu_store::{
+    canonical_store_path_str, generate_store_secret, is_memory_target, is_remote_store_target,
+    parse_store_uri_scheme, redact_store_path, redact_store_uri, redact_uri_passwords_in_text,
+    BackendStoreServerOpener,
+    resolve_store_db_path, resolve_ui_discovery_path, run_stdio_store_server_with_init,
+    run_unix_store_server_with_init, store_caller, validate_identifier, CommitAuthResolver,
+    CoreStoreSection,
+    MemoryStoreServerOpener, OpenedStore, RpcStoreBackend, RpcStoreOpener, Store, StoreBackendKind,
+    StoreConfig, StoreInitFn, StoreOpenParams, StoreServerAuth, StoreServerOpener,
+    DEFAULT_HUMAN_PRINCIPAL, DEFAULT_STORE_ALIAS, STORE_BACKEND_ENV_TARGET,
+};
+use impromptu_store_http::{
+    generate_instance_id, normalize_base_path, register_store_http_graph_schemas,
+    validate_auth_dir_outside_stores, validate_cors_origin, AuthBackend, AuthCredential,
+    AuthError, AuthScope, AuthenticatedIdentity, BearerToken, DenyAllAuthBackend, DeviceAuthStore,
+    DigestTokenAuthBackend, HmacTokenAuthBackend, IpCidr, Principal, ServerRole, StoreHttpConfig,
+    StoreHttpHandle, StoreHttpServer, TokenGrant, DEVICE_COOKIE_NAME, HOST_DEVICE_COOKIE_NAME,
+    HOST_SESSION_COOKIE_NAME, PRINCIPAL_HEADER, SESSION_COOKIE_NAME, STORE_UID_HEADER,
+};
+use serde::Deserialize;
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::{Arc, Mutex, OnceLock};
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
+
+/// Fallback environment variable holding a database connection URL (consulted
+/// after `IMP_POSTGRES_URL` / `IMP_POSTGRES_DATABASE` / `IMP_POSTGRES_TARGET`
+/// and before generic `DATABASE_URL`).
+pub const ENV_IMP_DATABASE_URL: &str = "IMP_DATABASE_URL";
+
+const ENV_CONFIG_PATH: &str = "IMP_CONFIG_PATH";
+const ENV_STORE_PATH: &str = "IMP_STORE_PATH";
+const POSTGRES_BACKEND_NAME: &str = "postgres";
+const POSTGRES_ALIASES: &[&str] =
+    &["postgresql", "postgres_store", "postgres-store", "postgresql_store", "postgresql-store"];
+const DB_URL_ENV_HINT: &str = "IMP_POSTGRES_URL or IMP_DATABASE_URL (or --database-url-file)";
+const MAX_ENV_VAR_NAME_BYTES: usize = 128;
+const MAX_INSTANCE_ID_BYTES: usize = 128;
+const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
+const MAX_AUTH_CONFIG_BYTES: u64 = 1024 * 1024;
+const REDACTED: &str = "<redacted>";
+
+/// CLI arguments for `imp store` (`EngineCommand::Store`).
+///
+/// Secrets are never accepted on `argv`: `--database-url` rejects embedded
+/// passwords, and HTTP Bearer/HMAC credentials are loaded strictly from
+/// environment variables or files via `--auth-token-env` / `--auth-config`.
+#[derive(Args, Clone, Default, PartialEq, Eq)]
+pub struct StoreArgs {
+    /// Unix domain socket path for the `core::rpc` server (serves stdio NDJSON when both `--listen` and `--http` are omitted).
+    #[arg(long)]
+    pub listen: Option<PathBuf>,
+    /// Socket address (`host:port`) for the passive HTTP/SSE Store server (mutually exclusive with `--listen`).
+    #[arg(long, value_name = "ADDR")]
+    pub http: Option<String>,
+    /// Store backend to serve: `sqlite` (default), `memory`, `postgres`, or a registered/OOP plugin backend.
+    #[arg(long)]
+    pub backend: Option<String>,
+    /// Backend connection URL without an embedded password (use `IMP_POSTGRES_URL`, `IMP_DATABASE_URL`, or `--database-url-file` for credentials).
+    #[arg(long)]
+    pub database_url: Option<String>,
+    /// Path to a file containing the backend connection URL (keeps credentials out of `argv`).
+    #[arg(long = "database-url-file", value_name = "PATH")]
+    pub database_url_file: Option<PathBuf>,
+    /// Optional default multi-tenant scope for scope-capable backends such as `postgres` (defaults to `default`).
+    #[arg(long)]
+    pub scope: Option<String>,
+    /// Environment variable name holding a single Bearer token for `--http` (bound to `--principal`, default `human:owner`).
+    #[arg(long = "auth-token-env", value_name = "VAR")]
+    pub auth_token_env: Option<String>,
+    /// Path to a TOML or JSON auth config file (`[hmac]` and/or `[[tokens]]`) for `--http`.
+    #[arg(long = "auth-config", value_name = "PATH")]
+    pub auth_config: Option<PathBuf>,
+    /// Allowed Bearer-only CORS origin (`scheme://host[:port]`) for `--http` (repeatable; wildcards rejected).
+    #[arg(long = "cors-origin", value_name = "ORIGIN")]
+    pub cors_origins: Vec<String>,
+    /// Optional subcommand (`seed`) instead of running the Store server.
+    #[command(subcommand)]
+    pub command: Option<StoreSubcommand>,
+}
+
+impl fmt::Debug for StoreArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoreArgs")
+            .field("listen", &self.listen)
+            .field("http", &self.http)
+            .field("backend", &self.backend)
+            .field("database_url", &self.database_url.as_deref().map(redact_store_uri))
+            .field("database_url_file", &self.database_url_file)
+            .field("scope", &self.scope)
+            .field("auth_token_env", &self.auth_token_env.as_deref().map(debug_env_var_name))
+            .field("auth_config", &self.auth_config)
+            .field("cors_origins", &self.cors_origins)
+            .field("command", &self.command)
+            .finish()
+    }
+}
+
+impl StoreArgs {
+    /// Borrows these CLI arguments together with shared top-level [`EngineOpts`].
+    pub fn as_cli_opts<'a>(&'a self, engine: &'a EngineOpts) -> StoreServerCliOpts<'a> {
+        StoreServerCliOpts {
+            listen: self.listen.as_deref(),
+            http: self.http.as_deref(),
+            backend: self.backend.as_deref(),
+            database_url: self.database_url.as_deref(),
+            database_url_file: self.database_url_file.as_deref(),
+            scope: self.scope.as_deref(),
+            store_path: engine.store.as_deref(),
+            config_path: engine.config.as_deref(),
+            principal: engine.principal.as_deref(),
+            auth_token_env: self.auth_token_env.as_deref(),
+            auth_config: self.auth_config.as_deref(),
+            cors_origins: &self.cors_origins,
+            output_format: engine.output_format,
+        }
+    }
+
+    /// Borrows these CLI arguments with only an optional config path and output format.
+    pub fn as_cli_opts_with_config<'a>(
+        &'a self,
+        config_path: Option<&'a Path>,
+        output_format: OutputFormat,
+    ) -> StoreServerCliOpts<'a> {
+        StoreServerCliOpts {
+            listen: self.listen.as_deref(),
+            http: self.http.as_deref(),
+            backend: self.backend.as_deref(),
+            database_url: self.database_url.as_deref(),
+            database_url_file: self.database_url_file.as_deref(),
+            scope: self.scope.as_deref(),
+            store_path: None,
+            config_path,
+            principal: None,
+            auth_token_env: self.auth_token_env.as_deref(),
+            auth_config: self.auth_config.as_deref(),
+            cors_origins: &self.cors_origins,
+            output_format,
+        }
+    }
+}
+
+/// Selected transport, backend, and auth options for `imp store` /
+/// [`run_store_server_with_opts`].
+#[derive(Clone, Default)]
+pub struct StoreServerCliOpts<'a> {
+    pub listen: Option<&'a Path>,
+    pub http: Option<&'a str>,
+    pub backend: Option<&'a str>,
+    pub database_url: Option<&'a str>,
+    pub database_url_file: Option<&'a Path>,
+    pub scope: Option<&'a str>,
+    pub store_path: Option<&'a Path>,
+    pub config_path: Option<&'a Path>,
+    pub principal: Option<&'a str>,
+    pub auth_token_env: Option<&'a str>,
+    pub auth_config: Option<&'a Path>,
+    pub cors_origins: &'a [String],
+    pub output_format: OutputFormat,
+}
+
+impl StoreServerCliOpts<'_> {
+    /// Returns `true` strictly for passive `imp store --http` mode (zero OOP
+    /// store-plugin background loops, zero `AgentServices`, zero UI serving).
+    /// Legacy `--listen` and stdio `core::rpc` servers always return `false`.
+    pub const fn pure_store(&self) -> bool {
+        self.http.is_some()
+    }
+}
+
+impl fmt::Debug for StoreServerCliOpts<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoreServerCliOpts")
+            .field("listen", &self.listen)
+            .field("http", &self.http)
+            .field("backend", &self.backend)
+            .field("database_url", &self.database_url.map(redact_store_uri))
+            .field("database_url_file", &self.database_url_file)
+            .field("scope", &self.scope)
+            .field("store_path", &self.store_path.map(redact_store_path))
+            .field("config_path", &self.config_path)
+            .field("principal", &self.principal)
+            .field("auth_token_env", &self.auth_token_env.map(debug_env_var_name))
+            .field("auth_config", &self.auth_config)
+            .field("cors_origins", &self.cors_origins)
+            .field("output_format", &self.output_format)
+            .field("pure_store", &self.pure_store())
+            .finish()
+    }
+}
+
+fn is_valid_env_var_name(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_ENV_VAR_NAME_BYTES {
+        return false;
+    }
+    let first = bytes[0];
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes[1..].iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+pub(crate) fn debug_env_var_name(raw: &str) -> &str {
+    if is_valid_env_var_name(raw.trim()) {
+        raw.trim()
+    } else {
+        REDACTED
+    }
+}
+
+pub(crate) fn validate_env_var_name<'a>(field: &str, raw: &'a str) -> Result<&'a str, String> {
+    let trimmed = raw.trim();
+    if !is_valid_env_var_name(trimmed) {
+        return Err(format!(
+            "{field} must be an environment variable name matching [A-Za-z_][A-Za-z0-9_]* (never pass a raw secret value)"
+        ));
+    }
+    Ok(trimmed)
+}
+
+pub(crate) fn non_empty_trimmed(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
+}
+
+pub(crate) fn read_non_empty_env(name: &str) -> Option<Zeroizing<String>> {
+    let raw = Zeroizing::new(std::env::var(name).ok()?);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(Zeroizing::new(trimmed.to_string()))
+    }
+}
+
+pub(crate) use crate::ui_static::{read_bounded_text_file, sanitize_parse_message};
+
+fn read_secret_file(label: &str, path: &Path) -> Result<Zeroizing<String>, String> {
+    let raw = read_bounded_text_file(label, path, MAX_SECRET_FILE_BYTES)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{label} '{}' is empty", path.display()));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(format!(
+            "{label} '{}' must not contain embedded control characters",
+            path.display()
+        ));
+    }
+    Ok(Zeroizing::new(trimmed.to_string()))
+}
+
+fn decode_hex_32(label: &str, raw: &str) -> Result<Zeroizing<[u8; 32]>, String> {
+    let mut out = Zeroizing::new([0u8; 32]);
+    hex::decode_to_slice(raw.trim(), out.as_mut())
+        .map_err(|_| format!("{label} must be exactly 64 hex characters (32 bytes)"))?;
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// StoreBackendRegistry
+// ---------------------------------------------------------------------------
+
+/// Context supplied to a downstream [`StoreOpenerFactory`].
+#[derive(Clone, Default)]
+pub struct StoreBackendOpenCtx {
+    pub config_path: Option<PathBuf>,
+    pub target: Option<String>,
+    pub scope: Option<String>,
+    pub read_only: bool,
+}
+
+impl fmt::Debug for StoreBackendOpenCtx {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoreBackendOpenCtx")
+            .field("config_path", &self.config_path)
+            .field("target", &self.target.as_deref().map(redact_store_uri))
+            .field("scope", &self.scope)
+            .field("read_only", &self.read_only)
+            .finish()
+    }
+}
+
+/// Factory constructing a [`StoreServerOpener`] for a registered downstream backend.
+pub type StoreOpenerFactory =
+    Arc<dyn Fn(&StoreBackendOpenCtx) -> Result<Arc<dyn StoreServerOpener>, String> + Send + Sync>;
+
+/// CLI capability flags advertised by a [`StoreBackendEntry`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StoreBackendCaps {
+    pub accepts_database_url: bool,
+    pub accepts_scope: bool,
+}
+
+#[derive(Clone)]
+pub(crate) enum StoreBackendDriver {
+    Sqlite,
+    Memory,
+    Postgres { oop_driver_fallback: bool },
+    Opener { plugin_name: &'static str, factory: StoreOpenerFactory },
+}
+
+/// Single backend registration inside [`StoreBackendRegistry`].
+#[derive(Clone)]
+pub struct StoreBackendEntry {
+    kind: StoreBackendKind,
+    aliases: Vec<String>,
+    caps: StoreBackendCaps,
+    pub(crate) driver: StoreBackendDriver,
+}
+
+impl fmt::Debug for StoreBackendEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoreBackendEntry")
+            .field("kind", &self.kind)
+            .field("aliases", &self.aliases)
+            .field("caps", &self.caps)
+            .finish()
+    }
+}
+
+impl StoreBackendEntry {
+    /// Creates a downstream-compiled backend entry backed by a [`StoreServerOpener`] factory.
+    pub fn from_opener<I, S, F>(
+        kind: StoreBackendKind,
+        plugin_name: &'static str,
+        aliases: I,
+        caps: StoreBackendCaps,
+        factory: F,
+    ) -> Result<Self, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+        F: Fn(&StoreBackendOpenCtx) -> Result<Arc<dyn StoreServerOpener>, String>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let canonical = normalize_backend_kind(&kind)?;
+        let mut norm_aliases = Vec::new();
+        for alias in aliases {
+            let a = normalize_backend_token(alias.as_ref())?;
+            if a != canonical.as_str() && !norm_aliases.contains(&a) {
+                norm_aliases.push(a);
+            }
+        }
+        Ok(Self {
+            kind: canonical,
+            aliases: norm_aliases,
+            caps,
+            driver: StoreBackendDriver::Opener { plugin_name, factory: Arc::new(factory) },
+        })
+    }
+
+    pub fn kind(&self) -> &StoreBackendKind {
+        &self.kind
+    }
+
+    pub fn caps(&self) -> StoreBackendCaps {
+        self.caps
+    }
+}
+
+/// Builds the first-party PostgreSQL [`StoreBackendEntry`].
+///
+/// Downstream builds compiled without the embedded PostgreSQL wire driver can
+/// pass `oop_driver_fallback = true` to delegate raw driver I/O to a pooled
+/// `impromptu-postgres-store driver` subprocess while keeping `StoreHooks` and
+/// schemas authoritative in-process.
+pub fn postgres_backend_entry(oop_driver_fallback: bool) -> StoreBackendEntry {
+    StoreBackendEntry {
+        kind: StoreBackendKind::Plugin(POSTGRES_BACKEND_NAME.to_string()),
+        aliases: POSTGRES_ALIASES.iter().map(|s| (*s).to_string()).collect(),
+        caps: StoreBackendCaps { accepts_database_url: true, accepts_scope: true },
+        driver: StoreBackendDriver::Postgres { oop_driver_fallback },
+    }
+}
+
+fn sqlite_backend_entry() -> StoreBackendEntry {
+    StoreBackendEntry {
+        kind: StoreBackendKind::Sqlite,
+        aliases: vec!["store".to_string()],
+        caps: StoreBackendCaps::default(),
+        driver: StoreBackendDriver::Sqlite,
+    }
+}
+
+fn memory_backend_entry() -> StoreBackendEntry {
+    StoreBackendEntry {
+        kind: StoreBackendKind::Memory,
+        aliases: vec![":memory:".to_string()],
+        caps: StoreBackendCaps::default(),
+        driver: StoreBackendDriver::Memory,
+    }
+}
+
+fn normalize_backend_token(raw: &str) -> Result<String, String> {
+    let norm = raw.trim().to_ascii_lowercase();
+    if norm.is_empty() {
+        return Err("store backend name must not be empty".into());
+    }
+    if norm != ":memory:"
+        && !norm.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    {
+        return Err(format!(
+            "invalid store backend name '{raw}' (expected ASCII alphanumeric, '_', or '-')"
+        ));
+    }
+    Ok(norm)
+}
+
+fn normalize_backend_kind(kind: &StoreBackendKind) -> Result<StoreBackendKind, String> {
+    match kind {
+        StoreBackendKind::Sqlite => Ok(StoreBackendKind::Sqlite),
+        StoreBackendKind::Memory => Ok(StoreBackendKind::Memory),
+        StoreBackendKind::Plugin(name) => {
+            let norm = normalize_backend_token(name)?;
+            Ok(StoreBackendKind::Plugin(norm))
+        }
+    }
+}
+
+fn extra_store_backends() -> &'static Mutex<Vec<StoreBackendEntry>> {
+    static EXTRA: OnceLock<Mutex<Vec<StoreBackendEntry>>> = OnceLock::new();
+    EXTRA.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Registers (or replaces by canonical [`StoreBackendKind`]) a downstream
+/// backend included in [`StoreBackendRegistry::with_defaults`].
+pub fn register_store_backend(entry: StoreBackendEntry) {
+    let mut guard = lock_or_recover(extra_store_backends());
+    guard.retain(|cur| cur.kind != entry.kind);
+    guard.push(entry);
+}
+
+/// Resolved backend selected by [`StoreBackendRegistry::resolve`].
+#[derive(Debug, Clone)]
+pub enum ResolvedStoreBackend {
+    Registered(StoreBackendEntry),
+    Oop { kind: StoreBackendKind, program: PathBuf, args: Vec<String> },
+}
+
+impl ResolvedStoreBackend {
+    pub fn kind(&self) -> &StoreBackendKind {
+        match self {
+            Self::Registered(entry) => &entry.kind,
+            Self::Oop { kind, .. } => kind,
+        }
+    }
+
+    pub fn is_postgres(&self) -> bool {
+        matches!(
+            self,
+            Self::Registered(StoreBackendEntry { driver: StoreBackendDriver::Postgres { .. }, .. })
+        )
+    }
+
+    pub fn is_oop(&self) -> bool {
+        matches!(self, Self::Oop { .. })
+    }
+}
+
+/// Registry of `imp store` backends keyed by canonical [`StoreBackendKind`].
+#[derive(Debug, Clone, Default)]
+pub struct StoreBackendRegistry {
+    entries: BTreeMap<String, StoreBackendEntry>,
+    aliases: BTreeMap<String, String>,
+}
+
+impl StoreBackendRegistry {
+    /// Creates an empty registry.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a registry populated with `sqlite`, `memory`, `postgres`, and
+    /// any downstream entries added via [`register_store_backend`].
+    pub fn with_defaults() -> Self {
+        let mut reg = Self::new();
+        reg.register(sqlite_backend_entry());
+        reg.register(memory_backend_entry());
+        reg.register(postgres_backend_entry(false));
+        let extras = lock_or_recover(extra_store_backends()).clone();
+        for entry in extras {
+            reg.register(entry);
+        }
+        reg
+    }
+
+    /// Inserts or replaces a backend entry by canonical [`StoreBackendKind`].
+    pub fn register(&mut self, entry: StoreBackendEntry) {
+        let key = entry.kind.as_str().to_ascii_lowercase();
+        self.aliases.retain(|_, target| target != &key);
+        for alias in &entry.aliases {
+            self.aliases.insert(alias.clone(), key.clone());
+        }
+        self.entries.insert(key, entry);
+    }
+
+    /// Looks up a registered backend by [`StoreBackendKind`] (resolving aliases).
+    pub fn get(&self, kind: &StoreBackendKind) -> Option<&StoreBackendEntry> {
+        let raw = kind.as_str().to_ascii_lowercase();
+        let key = self.aliases.get(&raw).map(String::as_str).unwrap_or(&raw);
+        self.entries.get(key)
+    }
+
+    /// Returns the sorted canonical [`StoreBackendKind`]s in this registry.
+    pub fn kinds(&self) -> Vec<StoreBackendKind> {
+        self.entries.values().map(|e| e.kind.clone()).collect()
+    }
+
+    /// Validates transport/argv-secret flags and resolves the backend for `opts`.
+    pub fn resolve(&self, opts: &StoreServerCliOpts<'_>) -> Result<ResolvedStoreBackend, String> {
+        validate_store_cli_flags(opts)?;
+
+        let raw_backend = non_empty_trimmed(opts.backend);
+        let db_url = non_empty_trimmed(opts.database_url);
+        let has_db_url = db_url.is_some() || opts.database_url_file.is_some();
+        let scope = non_empty_trimmed(opts.scope);
+
+        let requested_kind = if let Some(raw) = raw_backend {
+            StoreBackendKind::parse(raw).map_err(|_| self.unsupported_backend_err(raw))?
+        } else if has_db_url {
+            StoreBackendKind::Plugin(POSTGRES_BACKEND_NAME.to_string())
+        } else if opts.http.is_some() {
+            infer_http_backend_kind(opts)?
+        } else {
+            StoreBackendKind::Sqlite
+        };
+
+        if let Some(entry) = self.get(&requested_kind) {
+            if has_db_url && !entry.caps.accepts_database_url {
+                return Err(format!(
+                    "--database-url / --database-url-file is not valid with --backend {} (use [store].path or --store for SQLite)",
+                    entry.kind.as_str()
+                ));
+            }
+            if scope.is_some() && !entry.caps.accepts_scope {
+                return Err(format!(
+                    "--scope is only valid with a scope-capable backend such as --backend postgres (not '{}')",
+                    entry.kind.as_str()
+                ));
+            }
+            if matches!(entry.driver, StoreBackendDriver::Postgres { .. }) {
+                if let Some(u) = db_url {
+                    PostgresConfig::parse(u).map_err(|e| redact_uri_passwords_in_text(&e))?;
+                }
+                if let Some(s) = scope {
+                    let _ = validate_scope(s)?;
+                }
+            }
+            return Ok(ResolvedStoreBackend::Registered(entry.clone()));
+        }
+
+        if let StoreBackendKind::Plugin(ref name) = requested_kind {
+            if let Some((program, args)) =
+                resolve_oop_store_backend(&requested_kind, opts.config_path)?
+            {
+                return Ok(ResolvedStoreBackend::Oop { kind: requested_kind, program, args });
+            }
+            return Err(self.unsupported_backend_err(raw_backend.unwrap_or(name)));
+        }
+
+        Err(self.unsupported_backend_err(requested_kind.as_str()))
+    }
+
+    fn unsupported_backend_err(&self, raw: &str) -> String {
+        let names: Vec<String> = self.entries.keys().map(|k| format!("'{k}'")).collect();
+        format!(
+            "unsupported --backend '{raw}' (expected one of {} or an installed store plugin)",
+            names.join(", ")
+        )
+    }
+}
+
+fn validate_store_cli_flags(opts: &StoreServerCliOpts<'_>) -> Result<(), String> {
+    // Reject embedded passwords in argv before any other flag or backend error.
+    if let Some(raw_url) = opts.database_url {
+        validate_argv_url_no_password("--database-url", raw_url, DB_URL_ENV_HINT)?;
+    }
+    if let Some(store_path) = opts.store_path {
+        let raw = store_path.to_string_lossy();
+        if is_remote_store_target(&raw) {
+            validate_argv_url_no_password("--store", &raw, DB_URL_ENV_HINT)?;
+        }
+    }
+    if opts.database_url.is_some() && opts.database_url_file.is_some() {
+        return Err("--database-url and --database-url-file are mutually exclusive".into());
+    }
+    if opts.http.is_some() && opts.listen.is_some() {
+        return Err("--http and --listen are mutually exclusive".into());
+    }
+    if let Some(addr) = opts.http {
+        if addr.trim().is_empty() || addr.chars().any(char::is_control) {
+            return Err("--http must be a non-empty socket address (host:port)".into());
+        }
+    } else {
+        if opts.auth_token_env.is_some() {
+            return Err("--auth-token-env requires --http".into());
+        }
+        if opts.auth_config.is_some() {
+            return Err("--auth-config requires --http".into());
+        }
+        if !opts.cors_origins.is_empty() {
+            return Err("--cors-origin requires --http".into());
+        }
+    }
+    if opts.auth_token_env.is_some() && opts.auth_config.is_some() {
+        return Err("--auth-token-env and --auth-config are mutually exclusive".into());
+    }
+    if let Some(var) = opts.auth_token_env {
+        let _ = validate_env_var_name("--auth-token-env", var)?;
+    }
+    Ok(())
+}
+
+fn infer_http_backend_kind(opts: &StoreServerCliOpts<'_>) -> Result<StoreBackendKind, String> {
+    if let Some(path) = opts.store_path {
+        let raw = path.to_string_lossy();
+        let trimmed = raw.trim();
+        if is_memory_target(trimmed) {
+            return Ok(StoreBackendKind::Memory);
+        }
+        if let Some((scheme, _)) = parse_store_uri_scheme(trimmed) {
+            return StoreBackendKind::parse(scheme);
+        }
+        return Ok(StoreBackendKind::Sqlite);
+    }
+    let cfg_path = effective_http_config_path(opts.config_path)?;
+    if let Some(ref p) = cfg_path {
+        let sec = CoreStoreSection::load_from_path(Some(p))?;
+        return sec.resolve_backend();
+    }
+    Ok(StoreBackendKind::Sqlite)
+}
+
+fn resolve_oop_store_backend(
+    kind: &StoreBackendKind,
+    config_path: Option<&Path>,
+) -> Result<Option<(PathBuf, Vec<String>)>, String> {
+    let opener = RpcStoreOpener::from_config_path(config_path)?;
+    let Some((program, args)) = opener.resolve_plugin_cmd(kind) else {
+        return Ok(None);
+    };
+    if program.is_file() {
+        Ok(Some((program, args)))
+    } else {
+        Ok(None)
+    }
+}
+
+struct OopStoreOpener {
+    backend_name: String,
+    program: PathBuf,
+    args: Vec<String>,
+    default_open: Option<StoreOpenParams>,
+}
+
+impl StoreServerOpener for OopStoreOpener {
+    fn open(&self, params: &StoreOpenParams) -> Result<OpenedStore, RpcError> {
+        let arg_refs: Vec<&str> = self.args.iter().map(String::as_str).collect();
+        let backend = RpcStoreBackend::connect_stdio(
+            &self.program,
+            &arg_refs,
+            &[(STORE_BACKEND_ENV_TARGET, "")],
+            params.clone(),
+        )
+        .map_err(|e| {
+            RpcError::new(RpcErrorCode::InternalError, redact_uri_passwords_in_text(&e))
+        })?;
+        Ok(OpenedStore {
+            backend: Arc::new(backend),
+            backend_name: self.backend_name.clone(),
+            path: Some(redact_store_uri(&params.target)),
+            shared_hooks: None,
+        })
+    }
+
+    fn default_store(&self) -> Result<Option<(String, OpenedStore)>, RpcError> {
+        let Some(ref params) = self.default_open else {
+            return Ok(None);
+        };
+        Ok(Some(("default".to_string(), self.open(params)?)))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Neutral HTTP Store substrate helpers (L1 `lease`/`blob_ref` + generic RBAC)
+// ---------------------------------------------------------------------------
+
+pub(crate) fn apply_pure_store_http_substrate(
+    store: &Store,
+    auth_resolver: Option<&CommitAuthResolver>,
+) -> Result<(), String> {
+    if store.backend().is_remote_rpc() {
+        return Err("cannot apply local StoreHooks onto a remote RPC backend".into());
+    }
+    let seed_store = store.clone().with_caller(store_caller());
+    if seed_store.hooks().is_some_and(|h| h.has_schema_registry()) {
+        seed_store.register_graph_schemas(register_store_http_graph_schemas)?;
+        seed_store.set_enforce_registered_schemas(false)?;
+        seed_store.set_require_non_empty_edge_kinds(false)?;
+    }
+    if let Some(resolver) = auth_resolver {
+        let res = resolver.clone();
+        seed_store.mutate_hook_context(|ctx| {
+            if ctx.extensions.get::<CommitAuthResolver>().is_none() {
+                ctx.extensions.insert(res);
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Fail-closed HTTP auth configuration (env/file only; zero secrets in argv)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoreHttpAuthFile {
+    #[serde(default)]
+    instance_id: Option<String>,
+    #[serde(default)]
+    hmac: Option<HmacAuthSection>,
+    #[serde(default)]
+    tokens: Vec<TokenAuthEntry>,
+}
+
+impl fmt::Debug for StoreHttpAuthFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoreHttpAuthFile")
+            .field("instance_id", &self.instance_id)
+            .field("has_hmac", &self.hmac.is_some())
+            .field("token_count", &self.tokens.len())
+            .finish()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HmacAuthSection {
+    #[serde(default)]
+    secret_env: Option<String>,
+    #[serde(default)]
+    secret_file: Option<PathBuf>,
+    #[serde(default)]
+    auth_scope: Option<String>,
+    #[serde(default)]
+    default_scope: Option<AuthScope>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TokenAuthEntry {
+    principal: String,
+    scope: AuthScope,
+    #[serde(default)]
+    token_env: Option<String>,
+    #[serde(default)]
+    token_file: Option<PathBuf>,
+    #[serde(default)]
+    digest_sha256: Option<String>,
+    #[serde(default)]
+    device_id: Option<String>,
+    #[serde(default)]
+    expires_at_ms: Option<i64>,
+}
+
+struct ChainedAuthBackend {
+    instance_id: String,
+    digest: Arc<DigestTokenAuthBackend>,
+    hmac: Arc<HmacTokenAuthBackend>,
+}
+
+#[async_trait]
+impl AuthBackend for ChainedAuthBackend {
+    fn instance_id(&self) -> &str {
+        &self.instance_id
+    }
+
+    fn auth_modes(&self) -> Vec<&'static str> {
+        let mut modes = self.digest.auth_modes();
+        for m in self.hmac.auth_modes() {
+            if !modes.contains(&m) {
+                modes.push(m);
+            }
+        }
+        modes
+    }
+
+    async fn authenticate(
+        &self,
+        credential: &AuthCredential,
+    ) -> Result<AuthenticatedIdentity, AuthError> {
+        match self.digest.authenticate(credential).await {
+            Err(AuthError::InvalidCredential) => self.hmac.authenticate(credential).await,
+            other => other,
+        }
+    }
+
+    async fn is_active(&self, identity: &AuthenticatedIdentity) -> Result<bool, AuthError> {
+        if identity.session_id.is_some() {
+            self.digest.is_active(identity).await
+        } else {
+            self.hmac.is_active(identity).await
+        }
+    }
+
+    fn revocation_token(&self, identity: &AuthenticatedIdentity) -> Option<CancellationToken> {
+        if identity.session_id.is_some() {
+            self.digest.revocation_token(identity)
+        } else {
+            self.hmac.revocation_token(identity)
+        }
+    }
+}
+
+fn resolve_relative_to(base_dir: Option<&Path>, path: &Path) -> PathBuf {
+    if path.is_relative() {
+        if let Some(dir) = base_dir.filter(|d| !d.as_os_str().is_empty()) {
+            return dir.join(path);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn parse_auth_config_file(path: &Path) -> Result<StoreHttpAuthFile, String> {
+    let raw = read_bounded_text_file("--auth-config", path, MAX_AUTH_CONFIG_BYTES)?;
+    let is_json =
+        path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("json"));
+    if is_json {
+        serde_json::from_str::<StoreHttpAuthFile>(raw.as_str()).map_err(|e| {
+            let msg = e.to_string();
+            format!("invalid --auth-config '{}': {}", path.display(), sanitize_parse_message(&msg))
+        })
+    } else {
+        toml::from_str::<StoreHttpAuthFile>(raw.as_str()).map_err(|e| {
+            format!(
+                "invalid --auth-config '{}': {}",
+                path.display(),
+                sanitize_parse_message(e.message())
+            )
+        })
+    }
+}
+
+fn validate_instance_id(raw: Option<&str>) -> Result<String, String> {
+    let Some(id) = non_empty_trimmed(raw) else {
+        return generate_instance_id();
+    };
+    if id.len() > MAX_INSTANCE_ID_BYTES || id.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!(
+            "auth config instance_id must be 1..={MAX_INSTANCE_ID_BYTES} bytes without whitespace or control characters"
+        ));
+    }
+    Ok(id.to_string())
+}
+
+fn load_auth_backend(
+    opts: &StoreServerCliOpts<'_>,
+) -> Result<(Arc<dyn AuthBackend>, bool), String> {
+    if let Some(raw_var) = opts.auth_token_env {
+        let var = validate_env_var_name("--auth-token-env", raw_var)?;
+        let token = read_non_empty_env(var)
+            .ok_or_else(|| format!("--auth-token-env variable '{var}' is unset or empty"))?;
+        let _ = BearerToken::new(token.as_str())
+            .map_err(|e| format!("invalid Bearer token in --auth-token-env '{var}': {e}"))?;
+        let principal = match non_empty_trimmed(opts.principal) {
+            Some(raw) => Principal::parse(raw)
+                .map_err(|e| format!("invalid --principal for --auth-token-env: {e}"))?,
+            None => Principal::parse(DEFAULT_HUMAN_PRINCIPAL)?,
+        };
+        let scope = if principal.is_human() { AuthScope::Owner } else { AuthScope::Peer };
+        let backend = DigestTokenAuthBackend::new(generate_instance_id()?);
+        backend.insert(token.as_str(), TokenGrant::bearer(principal, scope))?;
+        return Ok((Arc::new(backend), true));
+    }
+
+    if let Some(path) = opts.auth_config {
+        let cfg = parse_auth_config_file(path)?;
+        if cfg.hmac.is_none() && cfg.tokens.is_empty() {
+            return Err(format!(
+                "--auth-config '{}' must configure [hmac] and/or at least one [[tokens]] entry",
+                path.display()
+            ));
+        }
+        let instance_id = validate_instance_id(cfg.instance_id.as_deref())?;
+        let base_dir = path.parent();
+
+        let hmac = match cfg.hmac {
+            Some(sec) => {
+                let raw_secret = match (sec.secret_env.as_deref(), sec.secret_file.as_deref()) {
+                    (Some(env_raw), None) => {
+                        let var = validate_env_var_name("hmac.secret_env", env_raw)?;
+                        read_non_empty_env(var).ok_or_else(|| {
+                            format!("hmac.secret_env variable '{var}' is unset or empty")
+                        })?
+                    }
+                    (None, Some(file)) => {
+                        let resolved = resolve_relative_to(base_dir, file);
+                        read_secret_file("hmac.secret_file", &resolved)?
+                    }
+                    _ => {
+                        return Err(
+                            "auth config [hmac] requires exactly one of secret_env or secret_file"
+                                .into(),
+                        );
+                    }
+                };
+                let secret = decode_hex_32("auth config [hmac] secret", raw_secret.as_str())?;
+                let auth_scope = non_empty_trimmed(sec.auth_scope.as_deref()).map(str::to_string);
+                let mut backend =
+                    HmacTokenAuthBackend::new(instance_id.clone(), *secret, auth_scope);
+                if let Some(scope) = sec.default_scope {
+                    backend = backend.with_default_scope(scope);
+                }
+                Some(Arc::new(backend))
+            }
+            None => None,
+        };
+
+        let digest = if cfg.tokens.is_empty() {
+            None
+        } else {
+            let backend = DigestTokenAuthBackend::new(instance_id.clone());
+            for (idx, entry) in cfg.tokens.into_iter().enumerate() {
+                let principal = Principal::parse(&entry.principal)
+                    .map_err(|e| format!("auth config tokens[{idx}].principal: {e}"))?;
+                if principal.is_agent() && entry.scope.is_owner() {
+                    return Err(format!(
+                        "auth config tokens[{idx}]: agent principal '{}' cannot be granted 'owner' scope",
+                        principal.as_str()
+                    ));
+                }
+                let mut grant = TokenGrant::bearer(principal, entry.scope);
+                grant.device_id = non_empty_trimmed(entry.device_id.as_deref()).map(str::to_string);
+                grant.expires_at_ms = entry.expires_at_ms;
+                match (
+                    entry.token_env.as_deref(),
+                    entry.token_file.as_deref(),
+                    entry.digest_sha256.as_deref(),
+                ) {
+                    (Some(env_raw), None, None) => {
+                        let label = format!("tokens[{idx}].token_env");
+                        let var = validate_env_var_name(&label, env_raw)?;
+                        let tok = read_non_empty_env(var)
+                            .ok_or_else(|| format!("{label} variable '{var}' is unset or empty"))?;
+                        let _ = BearerToken::new(tok.as_str())
+                            .map_err(|e| format!("invalid Bearer token in {label} '{var}': {e}"))?;
+                        backend.insert(tok.as_str(), grant)?;
+                    }
+                    (None, Some(file), None) => {
+                        let label = format!("tokens[{idx}].token_file");
+                        let resolved = resolve_relative_to(base_dir, file);
+                        let tok = read_secret_file(&label, &resolved)?;
+                        let _ = BearerToken::new(tok.as_str())
+                            .map_err(|e| format!("invalid Bearer token in {label}: {e}"))?;
+                        backend.insert(tok.as_str(), grant)?;
+                    }
+                    (None, None, Some(hex_digest)) => {
+                        let label = format!("tokens[{idx}].digest_sha256");
+                        let bytes = decode_hex_32(&label, hex_digest)?;
+                        backend.insert_digest(*bytes, grant);
+                    }
+                    _ => {
+                        return Err(format!(
+                            "auth config tokens[{idx}] requires exactly one of token_env, token_file, or digest_sha256"
+                        ));
+                    }
+                }
+            }
+            Some(Arc::new(backend))
+        };
+
+        let backend: Arc<dyn AuthBackend> = match (digest, hmac) {
+            (Some(d), Some(h)) => Arc::new(ChainedAuthBackend { instance_id, digest: d, hmac: h }),
+            (Some(d), None) => d,
+            (None, Some(h)) => h,
+            (None, None) => Arc::new(DenyAllAuthBackend::new(instance_id)),
+        };
+        return Ok((backend, true));
+    }
+
+    Ok((Arc::new(DenyAllAuthBackend::new_random()?), false))
+}
+
+// ---------------------------------------------------------------------------
+// Backend opening & server execution
+// ---------------------------------------------------------------------------
+
+pub(crate) fn effective_http_config_path(explicit: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    if let Some(p) = explicit {
+        if !p.is_file() {
+            return Err(format!("--config '{}' does not exist or is not a file", p.display()));
+        }
+        return Ok(Some(p.to_path_buf()));
+    }
+    if let Some(raw) = read_non_empty_env(ENV_CONFIG_PATH) {
+        let p = PathBuf::from(raw.as_str());
+        if p.is_file() {
+            return Ok(Some(p));
+        }
+    }
+    Ok(None)
+}
+
+fn load_store_http_config(
+    opts: &StoreServerCliOpts<'_>,
+    cfg_path: Option<&Path>,
+    bind_addr: &str,
+) -> Result<StoreHttpConfig, String> {
+    let mut cfg: StoreHttpConfig = match cfg_path {
+        Some(p) => try_load_config_section(p, "store.http")?,
+        None => StoreHttpConfig::default(),
+    };
+    cfg.bind = bind_addr.trim().to_string();
+    cfg.cors_origins.extend(opts.cors_origins.iter().cloned());
+    cfg.validated()
+}
+
+fn resolve_explicit_target(
+    opts: &StoreServerCliOpts<'_>,
+) -> Result<Option<Zeroizing<String>>, String> {
+    if let Some(u) = non_empty_trimmed(opts.database_url) {
+        return Ok(Some(Zeroizing::new(u.to_string())));
+    }
+    if let Some(file) = opts.database_url_file {
+        return Ok(Some(read_secret_file("--database-url-file", file)?));
+    }
+    if let Some(p) = opts.store_path {
+        let raw = p.to_string_lossy();
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Ok(Some(Zeroizing::new(trimmed.to_string())));
+        }
+    }
+    Ok(None)
+}
+
+fn build_postgres_options(
+    opts: &StoreServerCliOpts<'_>,
+    oop_driver_fallback: bool,
+) -> Result<PostgresStoreOptions, String> {
+    let mut pg_opts = PostgresStoreOptions::from_process_env()
+        .with_config_path(opts.config_path.map(Path::to_path_buf))
+        .with_oop_driver_fallback(oop_driver_fallback);
+    if let Some(u) = non_empty_trimmed(opts.database_url) {
+        pg_opts.default_target = Some(u.to_string());
+    } else if let Some(file) = opts.database_url_file {
+        let raw = read_secret_file("--database-url-file", file)?;
+        PostgresConfig::parse(raw.as_str()).map_err(|e| {
+            format!("invalid --database-url-file: {}", redact_uri_passwords_in_text(&e))
+        })?;
+        pg_opts.default_target = Some(raw.as_str().to_string());
+    } else if let Some(store_uri) = opts
+        .store_path
+        .map(|p| p.to_string_lossy().trim().to_string())
+        .filter(|s| is_postgres_url(s))
+    {
+        PostgresConfig::parse(&store_uri).map_err(|e| redact_uri_passwords_in_text(&e))?;
+        pg_opts.default_target = Some(store_uri);
+    } else if read_non_empty_env(ENV_POSTGRES_URL).is_none()
+        && read_non_empty_env(ENV_POSTGRES_DATABASE).is_none()
+        && read_non_empty_env(ENV_POSTGRES_TARGET).is_none()
+    {
+        if let Some(imp_db_url) = read_non_empty_env(ENV_IMP_DATABASE_URL) {
+            pg_opts.default_target = Some(imp_db_url.as_str().to_string());
+        }
+    }
+    if pg_opts.default_target.is_none() {
+        if let Some(p) = opts.config_path.filter(|p| p.is_file()) {
+            let sec = CoreStoreSection::load_from_path(Some(p))?;
+            if let Some(raw) =
+                non_empty_trimmed(sec.path.as_deref()).filter(|s| is_postgres_url(s))
+            {
+                PostgresConfig::parse(raw).map_err(|e| redact_uri_passwords_in_text(&e))?;
+                pg_opts.default_target = Some(raw.to_string());
+            }
+        }
+    }
+    if let Some(s) = non_empty_trimmed(opts.scope) {
+        pg_opts.default_scope = Some(s.to_string());
+    }
+    Ok(pg_opts)
+}
+
+pub(crate) fn resolve_sqlite_http_target(
+    opts: &StoreServerCliOpts<'_>,
+    cfg_path: Option<&Path>,
+) -> Result<String, String> {
+    let is_sqlite_candidate = |s: &str| {
+        let t = s.trim();
+        !t.is_empty() && (!is_remote_store_target(t) || t.starts_with("sqlite://"))
+    };
+    if let Some(p) = opts.store_path {
+        let raw = p.to_string_lossy().trim().to_string();
+        if raw.is_empty() {
+            return Err("--store must not be empty".into());
+        }
+        return Ok(raw);
+    }
+    for key in [STORE_BACKEND_ENV_TARGET, ENV_STORE_PATH] {
+        if let Some(val) = read_non_empty_env(key) {
+            if is_sqlite_candidate(val.as_str()) {
+                return Ok(val.as_str().to_string());
+            }
+        }
+    }
+    if let Some(p) = cfg_path {
+        let sec = CoreStoreSection::load_from_path(Some(p))?;
+        if let Some(path) = non_empty_trimmed(sec.path.as_deref()) {
+            if is_sqlite_candidate(path) {
+                return Ok(path.to_string());
+            }
+        }
+    }
+    Err(
+        "sqlite backend for --http requires --store <PATH>, IMP_STORE_PATH, IMP_STORE_TARGET, or [store].path (or pass --backend memory)"
+            .into(),
+    )
+}
+
+pub(crate) fn wrap_opened_http_store(
+    opened: OpenedStore,
+    server_auth: &StoreServerAuth,
+    read_only: bool,
+) -> Result<Store, String> {
+    // Single-hook rule: remote RPC backends already enforce StoreHooks once on
+    // the authoritative server; HTTP still enforces auth, ReadAuthorizer, and SSE ACLs.
+    if opened.backend.is_remote_rpc() {
+        let store = Store::from_backend_unhooked(opened.backend);
+        if server_auth.is_multi_user() && !store.is_multi_user()? {
+            return Err("remote RPC store is not configured for multi_user tenancy".into());
+        }
+        return Ok(store);
+    }
+    let store_key = opened.path.clone().unwrap_or_else(|| opened.backend_name.clone());
+    let store = match opened.shared_hooks {
+        Some(hooks) => Store::from_backend_unhooked(opened.backend).with_hooks(hooks),
+        None => Store::from_backend_unhooked(opened.backend).ensure_hooks(store_key)?,
+    };
+    if !read_only && server_auth.is_multi_user() {
+        store
+            .set_multi_user(true)
+            .map_err(|e| format!("failed to enforce multi_user store mode: {e}"))?;
+    } else if server_auth.is_multi_user() && !store.is_multi_user()? {
+        return Err("read-only store is not configured for multi_user tenancy".into());
+    }
+    apply_pure_store_http_substrate(&store, server_auth.auth_resolver())?;
+    Ok(store)
+}
+
+fn open_from_server_opener(
+    opener: &dyn StoreServerOpener,
+    backend_label: &str,
+    target: Option<&str>,
+    scope: Option<&str>,
+    cfg_path: Option<&Path>,
+    read_only: bool,
+) -> Result<OpenedStore, String> {
+    if let Some(t) = target {
+        let params = StoreOpenParams {
+            target: t.to_string(),
+            scope: scope.map(str::to_string),
+            config_path: cfg_path.map(|p| p.display().to_string()),
+            read_only,
+            ..Default::default()
+        };
+        return opener.open(&params).map_err(|e| redact_uri_passwords_in_text(&e.message));
+    }
+    match opener
+        .default_store()
+        .map_err(|e| redact_uri_passwords_in_text(&e.message))?
+    {
+        Some((_id, opened)) => Ok(opened),
+        None => Err(format!(
+            "backend '{backend_label}' for --http requires a target via --store, --database-url, --database-url-file, environment, or config"
+        )),
+    }
+}
+
+pub(crate) async fn open_store_for_opts(
+    resolved: &ResolvedStoreBackend,
+    opts: &StoreServerCliOpts<'_>,
+    cfg_path: Option<&Path>,
+    server_auth: &StoreServerAuth,
+    read_only: bool,
+) -> Result<Store, String> {
+    open_store_for_opts_inner(resolved, opts, cfg_path, server_auth, read_only, None).await
+}
+
+async fn open_store_for_opts_inner(
+    resolved: &ResolvedStoreBackend,
+    opts: &StoreServerCliOpts<'_>,
+    cfg_path: Option<&Path>,
+    server_auth: &StoreServerAuth,
+    read_only: bool,
+    config_target: Option<&str>,
+) -> Result<Store, String> {
+    let cfg_owned = cfg_path.map(Path::to_path_buf);
+    let auth_owned = server_auth.clone();
+
+    match resolved {
+        ResolvedStoreBackend::Registered(entry) => match &entry.driver {
+            StoreBackendDriver::Sqlite => {
+                let target = resolve_sqlite_http_target(opts, cfg_path)?;
+                crate::builtins::open_sqlite_http_store(target, read_only, auth_owned).await
+            }
+            StoreBackendDriver::Memory => {
+                let opened = MemoryStoreServerOpener
+                    .open(&StoreOpenParams {
+                        target: "memory://".to_string(),
+                        ..Default::default()
+                    })
+                    .map_err(|e| e.message)?;
+                wrap_opened_http_store(opened, server_auth, read_only)
+            }
+            StoreBackendDriver::Postgres { oop_driver_fallback } => {
+                let mut pg_opts = build_postgres_options(opts, *oop_driver_fallback)?;
+                let explicit_cfg_target = match config_target {
+                    Some(ct) => {
+                        PostgresConfig::parse(ct).map_err(|e| redact_uri_passwords_in_text(&e))?;
+                        pg_opts.default_target = Some(ct.to_string());
+                        Some(Zeroizing::new(ct.to_string()))
+                    }
+                    None => None,
+                };
+                tokio::task::spawn_blocking(move || {
+                    let opener = BackendStoreServerOpener::new(PostgresStoreOpener::new(pg_opts));
+                    let opened = open_from_server_opener(
+                        &opener,
+                        POSTGRES_BACKEND_NAME,
+                        explicit_cfg_target.as_ref().map(|t| t.as_str()),
+                        None,
+                        cfg_owned.as_deref(),
+                        read_only,
+                    )
+                    .map_err(|e| {
+                        if e.contains("requires a target") {
+                            "postgres backend for --http requires --database-url, --database-url-file, IMP_POSTGRES_URL, IMP_DATABASE_URL, or [store.postgres]".to_string()
+                        } else {
+                            e
+                        }
+                    })?;
+                    wrap_opened_http_store(opened, &auth_owned, read_only)
+                })
+                .await
+                .map_err(|e| format!("postgres store open task failed: {e}"))?
+            }
+            StoreBackendDriver::Opener { factory, .. } => {
+                let target = resolve_explicit_target(opts)?
+                    .or_else(|| config_target.map(|s| Zeroizing::new(s.to_string())));
+                let scope = non_empty_trimmed(opts.scope).map(str::to_string);
+                let label = entry.kind.as_str().to_string();
+                let factory = Arc::clone(factory);
+                let ctx = StoreBackendOpenCtx {
+                    config_path: cfg_owned.clone(),
+                    target: target.as_ref().map(|t| t.as_str().to_string()),
+                    scope: scope.clone(),
+                    read_only,
+                };
+                tokio::task::spawn_blocking(move || {
+                    let opener = factory(&ctx).map_err(|e| redact_uri_passwords_in_text(&e))?;
+                    let opened = open_from_server_opener(
+                        opener.as_ref(),
+                        &label,
+                        target.as_ref().map(|t| t.as_str()),
+                        scope.as_deref(),
+                        cfg_owned.as_deref(),
+                        read_only,
+                    )?;
+                    wrap_opened_http_store(opened, &auth_owned, read_only)
+                })
+                .await
+                .map_err(|e| format!("store backend open task failed: {e}"))?
+            }
+        },
+        ResolvedStoreBackend::Oop { kind, program, args } => {
+            let target = resolve_explicit_target(opts)?
+                .or_else(|| config_target.map(|s| Zeroizing::new(s.to_string())))
+                .or_else(|| read_non_empty_env(STORE_BACKEND_ENV_TARGET))
+                .ok_or_else(|| {
+                    format!(
+                        "OOP store backend '{}' requires --store, --database-url, --database-url-file, or {STORE_BACKEND_ENV_TARGET}",
+                        kind.as_str()
+                    )
+                })?;
+            let scope = non_empty_trimmed(opts.scope).map(str::to_string);
+            let opener = OopStoreOpener {
+                backend_name: kind.as_str().to_string(),
+                program: program.clone(),
+                args: args.clone(),
+                default_open: None,
+            };
+            let label = kind.as_str().to_string();
+            tokio::task::spawn_blocking(move || {
+                let opened = open_from_server_opener(
+                    &opener,
+                    &label,
+                    Some(target.as_str()),
+                    scope.as_deref(),
+                    cfg_owned.as_deref(),
+                    read_only,
+                )?;
+                wrap_opened_http_store(opened, &auth_owned, read_only)
+            })
+            .await
+            .map_err(|e| format!("OOP store backend open task failed: {e}"))?
+        }
+    }
+}
+
+async fn resolve_bind_addrs(bind: &str, auth_configured: bool) -> Result<Vec<SocketAddr>, String> {
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host(bind)
+        .await
+        .map_err(|e| format!("invalid --http address '{bind}': {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("--http address '{bind}' resolved to no socket addresses"));
+    }
+    if !auth_configured && addrs.iter().any(|a| !a.ip().is_loopback()) {
+        return Err(format!(
+            "--http on non-loopback address '{bind}' requires --auth-token-env or --auth-config"
+        ));
+    }
+    Ok(addrs)
+}
+
+/// Handle to a running passive `imp store --http` server.
+pub struct RunningStoreHttpServer {
+    handle: StoreHttpHandle,
+    backend_kind: StoreBackendKind,
+    pure_store: bool,
+    auth_configured: bool,
+}
+
+impl RunningStoreHttpServer {
+    pub fn local_addr(&self) -> SocketAddr {
+        self.handle.local_addr()
+    }
+
+    pub fn base_url(&self) -> String {
+        self.handle.base_url()
+    }
+
+    pub fn backend_kind(&self) -> &StoreBackendKind {
+        &self.backend_kind
+    }
+
+    pub const fn pure_store(&self) -> bool {
+        self.pure_store
+    }
+
+    pub const fn auth_configured(&self) -> bool {
+        self.auth_configured
+    }
+
+    pub fn invalidate_acl(&self) {
+        self.handle.invalidate_acl();
+    }
+
+    pub fn shutdown_token(&self) -> CancellationToken {
+        self.handle.shutdown_token()
+    }
+
+    /// Signals graceful shutdown and awaits server exit.
+    pub async fn shutdown(self) -> Result<(), String> {
+        self.handle.shutdown().await.map_err(|e| format!("store HTTP server shutdown error: {e}"))
+    }
+}
+
+/// Starts a passive `imp store --http` server using the default backend
+/// registry.
+pub async fn start_store_http_server(
+    opts: StoreServerCliOpts<'_>,
+) -> Result<RunningStoreHttpServer, String> {
+    start_store_http_server_with(opts, &StoreBackendRegistry::with_defaults()).await
+}
+
+/// Starts a passive `imp store --http` server using a caller-supplied backend
+/// registry, without loading domain plugins, domain schemas/projections,
+/// `AgentServices`, LLM providers, UI assets, or OOP store-plugin loops.
+pub async fn start_store_http_server_with(
+    opts: StoreServerCliOpts<'_>,
+    backends: &StoreBackendRegistry,
+) -> Result<RunningStoreHttpServer, String> {
+    let resolved = backends.resolve(&opts)?;
+    let bind_raw =
+        opts.http.ok_or_else(|| "start_store_http_server requires --http <ADDR>".to_string())?;
+    let cfg_path = effective_http_config_path(opts.config_path)?;
+    let http_cfg = load_store_http_config(&opts, cfg_path.as_deref(), bind_raw)?;
+
+    let (auth_backend, auth_configured) = load_auth_backend(&opts)?;
+    let bind_addrs = resolve_bind_addrs(&http_cfg.bind, auth_configured).await?;
+
+    let env_multi_user = read_non_empty_env("IMP_MULTI_USER")
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let mut server_auth = StoreServerAuth::from_env()
+        .with_config_path(cfg_path.clone())
+        .with_plugin_roots(Vec::new())
+        .with_multi_user(env_multi_user)
+        .with_auth_resolver(impromptu_services::rbac::build_commit_auth_resolver(None));
+
+    let store =
+        open_store_for_opts(&resolved, &opts, cfg_path.as_deref(), &server_auth, http_cfg.read_only)
+            .await?;
+
+    if store.is_multi_user().unwrap_or(false) && !server_auth.is_multi_user() {
+        server_auth = server_auth.with_multi_user(true);
+    }
+
+    let read_auth = store.declarative_policy_read_authorizer().unwrap_or_else(|| {
+        Arc::new(impromptu_store::DeclarativePolicyEngine::new()).read_authorizer()
+    });
+
+    let server = StoreHttpServer::from_store(store)
+        .config(http_cfg)
+        .server_auth(server_auth)
+        .read_authorizer(read_auth)
+        .auth_backend(auth_backend)
+        .role(ServerRole::store())
+        .server_version(crate::build_version())
+        .build()?;
+
+    let listener = TcpListener::bind(bind_addrs.as_slice())
+        .await
+        .map_err(|e| format!("failed to bind --http '{}': {e}", server.config().bind))?;
+    let handle =
+        server.spawn(listener).map_err(|e| format!("failed to spawn store HTTP server: {e}"))?;
+
+    Ok(RunningStoreHttpServer {
+        handle,
+        backend_kind: resolved.kind().clone(),
+        pure_store: true,
+        auth_configured,
+    })
+}
+
+fn emit_listening_banner(running: &RunningStoreHttpServer, fmt: OutputFormat) {
+    let addr = running.local_addr().to_string();
+    let url = running.base_url();
+    let backend = running.backend_kind().as_str();
+    match fmt {
+        OutputFormat::Json | OutputFormat::Jsonl => {
+            println!(
+                "{}",
+                json!({
+                    "event": "listening",
+                    "role": "store",
+                    "addr": addr,
+                    "url": url,
+                    "backend": backend,
+                    "pure_store": running.pure_store(),
+                    "auth_configured": running.auth_configured(),
+                })
+            );
+        }
+        OutputFormat::Text => {
+            println!(
+                "imp store listening on {url} (backend={backend}, pure_store={})",
+                running.pure_store()
+            );
+        }
+    }
+    let _ = std::io::stdout().flush();
+}
+
+/// Runs the passive `imp store --http` server until SIGINT/SIGTERM (or
+/// cancellation), printing the bound address once listening.
+pub async fn run_store_http_server(opts: StoreServerCliOpts<'_>) -> Result<(), String> {
+    let fmt = opts.output_format;
+    let running = start_store_http_server(opts).await?;
+    let shutdown = running.shutdown_token();
+    let sig_task = spawn_signal_shutdown(&shutdown);
+    emit_listening_banner(&running, fmt);
+    shutdown.cancelled().await;
+    let res = running.shutdown().await;
+    sig_task.abort();
+    let _ = sig_task.await;
+    res
+}
+
+fn legacy_builtin_store_init(operator_cfg: Option<PathBuf>) -> StoreInitFn {
+    Arc::new(move |store, cfg_path| {
+        configure_builtin_store_schemas(store, operator_cfg.as_deref().or(cfg_path)).map(|_| ())
+    })
+}
+
+/// Runs the embedded `core::rpc` store server over a Unix domain socket
+/// (`Some(sock)`) or stdio (`None`) with legacy `pure_store = false` wiring.
+pub async fn run_store_server(listen: Option<&Path>) -> Result<(), String> {
+    run_store_server_with_opts(StoreServerCliOpts { listen, ..Default::default() }).await
+}
+
+/// Runs `imp store` in either passive HTTP/SSE mode (`opts.http.is_some()`,
+/// `pure_store = true`) or legacy `core::rpc` mode (`--listen` / stdio,
+/// `pure_store = false`, keeping all built-in store-scoped plugins, domain
+/// schemas, and `ProtectedWritesRules` intact).
+pub async fn run_store_server_with_opts(opts: StoreServerCliOpts<'_>) -> Result<(), String> {
+    if opts.http.is_some() {
+        return run_store_http_server(opts).await;
+    }
+    let resolved = StoreBackendRegistry::with_defaults().resolve(&opts)?;
+    register_oss_builtins();
+    let operator_cfg = opts.config_path.map(Path::to_path_buf);
+    match resolved {
+        ResolvedStoreBackend::Registered(entry) => match entry.driver {
+            StoreBackendDriver::Sqlite | StoreBackendDriver::Memory => {
+                crate::builtins::run_sqlite_rpc_server(opts.listen, operator_cfg).await
+            }
+            StoreBackendDriver::Postgres { oop_driver_fallback } => {
+                let init = legacy_builtin_store_init(operator_cfg);
+                let pg_opts =
+                    build_postgres_options(&opts, oop_driver_fallback || opts.listen.is_some())?;
+                let opener: Arc<dyn StoreServerOpener> = Arc::new(
+                    BackendStoreServerOpener::new(PostgresStoreOpener::new(pg_opts)),
+                );
+                let res = match opts.listen {
+                    Some(sock) => {
+                        run_unix_store_server_with_init(
+                            POSTGRES_PLUGIN_NAME,
+                            Some(POSTGRES_PLUGIN_VERSION),
+                            opener,
+                            sock,
+                            Some(init),
+                        )
+                        .await
+                    }
+                    None => {
+                        run_stdio_store_server_with_init(
+                            POSTGRES_PLUGIN_NAME,
+                            Some(POSTGRES_PLUGIN_VERSION),
+                            opener,
+                            Some(init),
+                        )
+                        .await
+                    }
+                };
+                res.map_err(|e| redact_uri_passwords_in_text(&e))
+            }
+            StoreBackendDriver::Opener { plugin_name, factory } => {
+                let target = resolve_explicit_target(&opts)?;
+                let ctx = StoreBackendOpenCtx {
+                    config_path: operator_cfg.clone(),
+                    target: target.as_ref().map(|t| t.as_str().to_string()),
+                    scope: non_empty_trimmed(opts.scope).map(str::to_string),
+                    read_only: false,
+                };
+                let opener = factory(&ctx).map_err(|e| redact_uri_passwords_in_text(&e))?;
+                let init = legacy_builtin_store_init(operator_cfg);
+                match opts.listen {
+                    Some(sock) => {
+                        run_unix_store_server_with_init(
+                            plugin_name,
+                            Some(env!("CARGO_PKG_VERSION")),
+                            opener,
+                            sock,
+                            Some(init),
+                        )
+                        .await
+                    }
+                    None => {
+                        run_stdio_store_server_with_init(
+                            plugin_name,
+                            Some(env!("CARGO_PKG_VERSION")),
+                            opener,
+                            Some(init),
+                        )
+                        .await
+                    }
+                }
+            }
+        },
+        ResolvedStoreBackend::Oop { kind, program, args } => {
+            let target = resolve_explicit_target(&opts)?
+                .or_else(|| read_non_empty_env(STORE_BACKEND_ENV_TARGET));
+            let default_open = target.map(|t| StoreOpenParams {
+                target: t.as_str().to_string(),
+                scope: non_empty_trimmed(opts.scope).map(str::to_string),
+                config_path: operator_cfg.as_ref().map(|p| p.display().to_string()),
+                ..Default::default()
+            });
+            let opener: Arc<dyn StoreServerOpener> = Arc::new(OopStoreOpener {
+                backend_name: kind.as_str().to_string(),
+                program,
+                args,
+                default_open,
+            });
+            match opts.listen {
+                Some(sock) => {
+                    run_unix_store_server_with_init(
+                        "store",
+                        Some(env!("CARGO_PKG_VERSION")),
+                        opener,
+                        sock,
+                        None,
+                    )
+                    .await
+                }
+                None => {
+                    run_stdio_store_server_with_init(
+                        "store",
+                        Some(env!("CARGO_PKG_VERSION")),
+                        opener,
+                        None,
+                    )
+                    .await
+                }
+            }
+        }
+    }
+}
+
+/// Early subsystem-scoped entrypoint for `imp store` called before registering
+/// UI assets, `AgentServices`, or LLM provider plugins.
+///
+/// Returns `None` for all other subcommands (as well as `--help`, `--version`,
+/// `--build-info`, and parse errors, which fall through to [`crate::Agent::run`]).
+pub async fn try_run_store_cli_from_env() -> Option<Result<(), String>> {
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let cli = match AgentCli::try_parse_from(&raw_args) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            let rewritten = crate::state_migrate::rewrite_store_compat_alias(&raw_args)?;
+            match AgentCli::try_parse_from(rewritten) {
+                Ok(parsed) => parsed,
+                Err(err) => err.exit(),
+            }
+        }
+    };
+    match cli.command.as_ref()? {
+        EngineCommand::State(args) => {
+            if cli.resume.is_some() && cli.opts.fork.is_some() {
+                return Some(Err("--resume and --fork are mutually exclusive".into()));
+            }
+            if let Some(ref sub) = args.command {
+                return Some(
+                    crate::state_migrate::run_state_subcommand(sub, args, &cli.opts).await,
+                );
+            }
+            if args.http.is_none() {
+                crate::builtins::register_self_store_daemon();
+            }
+            Some(run_store_server_with_opts(args.as_cli_opts(&cli.opts)).await)
+        }
+        EngineCommand::Store(args) => {
+            if cli.resume.is_some() && cli.opts.fork.is_some() {
+                return Some(Err("--resume and --fork are mutually exclusive".into()));
+            }
+            if let Some(ref sub) = args.command {
+                return Some(match sub {
+                    StoreSubcommand::Seed(ref seed) => {
+                        run_store_seed_command(seed, args, &cli.opts).await
+                    }
+                });
+            }
+            if args.http.is_none() {
+                crate::builtins::register_self_store_daemon();
+            }
+            Some(run_store_server_with_opts(args.as_cli_opts(&cli.opts)).await)
+        }
+        _ => None,
+    }
+}
+
+/// Header carrying a store attachment's pinned UID (re-exported from `impromptu_store_http`).
+pub const COLOCATED_STORE_UID_HEADER: &str = STORE_UID_HEADER;
+/// Header marking requests arriving through Tailscale Funnel (never stripped via `Connection`).
+pub const COLOCATED_TAILSCALE_FUNNEL_HEADER: &str = "tailscale-funnel-request";
+
+const COLOCATED_LOOPBACK_BIND: &str = "127.0.0.1:0";
+const COLOCATED_AUTH_COOKIES: [&str; 4] = [
+    SESSION_COOKIE_NAME,
+    HOST_SESSION_COOKIE_NAME,
+    DEVICE_COOKIE_NAME,
+    HOST_DEVICE_COOKIE_NAME,
+];
+/// Forwarded / reverse-proxy identity headers stripped from untrusted peers before
+/// `StaticUiHost` forwards a request over `127.0.0.1` to a colocated `store_http` server
+/// (matching `packages/store_http/src/auth.rs` `PROXY_USER_HEADERS` + `x-real-ip` + `forwarded`).
+const UNTRUSTED_PROXY_IDENTITY_HEADERS: &[&str] = &[
+    "x-real-ip",
+    "forwarded",
+    "x-forwarded-user",
+    "x-forwarded-email",
+    "x-remote-user",
+    "remote-user",
+    "x-auth-request-user",
+    "x-auth-request-email",
+    "tailscale-user-login",
+    "tailscale-user-name",
+    "tailscale-user-profile-pic",
+    "tailscale-headers-info",
+];
+
+#[derive(Debug, Default, Deserialize)]
+struct UiPushEnabledSection {
+    #[serde(default)]
+    enabled: bool,
+}
+
+/// Options for launching one or more loopback-only `impromptu_store_http` servers
+/// colocated behind a default `StaticUiHost` (`/stores/<id>/api/v1/*`).
+pub struct ColocatedStoreHttpOpts<'a> {
+    /// Explicit CLI/caller `--store` override (or resolved agent store path).
+    pub store: Option<&'a Path>,
+    /// Whether `store` came directly from CLI argv (enforces no-password-in-argv).
+    pub store_from_cli: bool,
+    /// Fallback default store path from a UI preset when neither CLI nor config defines a store.
+    pub preset_store: Option<&'a Path>,
+    /// Optional config file path (explicit `--config` or resolved existing config).
+    pub config_path: Option<&'a Path>,
+    /// Raw UI bind host (for error diagnostics).
+    pub bind_host: &'a str,
+    /// Whether any resolved UI bind address is non-loopback.
+    pub non_loopback: bool,
+    /// Whether `--allow-remote` or `[ui].allow_remote` is enabled.
+    pub allow_remote: bool,
+    /// Whether `--no-auth` or `[ui].allow_unauthenticated` is enabled.
+    pub allow_unauthenticated: bool,
+    /// Resolved UI bearer auth token (`--auth-token`, env, or `[ui].auth_token`).
+    pub auth_token: Option<&'a str>,
+    /// Whether `[ui].device_auth` is enabled.
+    pub device_auth: bool,
+    /// Explicit `[ui].auth_dir`, if configured.
+    pub auth_dir: Option<&'a Path>,
+    /// Default `auth_dir` (e.g. `impromptu_ui::settings::default_auth_dir()`).
+    pub default_auth_dir: &'a Path,
+    /// UI `base_path` (empty or `/prefix`).
+    pub ui_base_path: &'a str,
+    /// Optional `[ui].public_url` forwarded when `[store.http].public_url` is empty.
+    pub public_url: Option<&'a str>,
+    /// Additional allowed CORS origins from `[ui].cors_origins`.
+    pub cors_origins: &'a [String],
+    /// Trusted reverse-proxy CIDRs from `[ui].trusted_proxies`.
+    pub trusted_proxies: &'a [String],
+}
+
+impl fmt::Debug for ColocatedStoreHttpOpts<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ColocatedStoreHttpOpts")
+            .field("store", &self.store.map(redact_store_path))
+            .field("store_from_cli", &self.store_from_cli)
+            .field("preset_store", &self.preset_store.map(redact_store_path))
+            .field("config_path", &self.config_path)
+            .field("bind_host", &self.bind_host)
+            .field("non_loopback", &self.non_loopback)
+            .field("allow_remote", &self.allow_remote)
+            .field("allow_unauthenticated", &self.allow_unauthenticated)
+            .field("auth_token", &self.auth_token.map(|_| REDACTED))
+            .field("device_auth", &self.device_auth)
+            .field("auth_dir", &self.auth_dir)
+            .field("default_auth_dir", &self.default_auth_dir)
+            .field("ui_base_path", &self.ui_base_path)
+            .field("public_url", &self.public_url)
+            .field("cors_origins", &self.cors_origins)
+            .field("trusted_proxies", &self.trusted_proxies)
+            .finish()
+    }
+}
+
+struct ColocatedStoreSpec {
+    id: String,
+    cli_store_path: Option<PathBuf>,
+    config_target: Option<Zeroizing<String>>,
+    backend_override: Option<String>,
+    scope: Option<String>,
+    display_path: Option<PathBuf>,
+    read_only: bool,
+    pinned_store_uid: Option<String>,
+}
+
+struct ColocatedProxyStore {
+    upstream_origin: String,
+    auto_bearer: Option<Zeroizing<String>>,
+    pinned_store_uid: Option<String>,
+    /// Lowercased `[store.http.auth.proxy].header` when `auth.proxy.enabled` is `true`.
+    proxy_auth_header: Option<String>,
+}
+
+struct ColocatedProxyPolicyInner {
+    base_path: String,
+    allow_remote: bool,
+    trusted_proxies: Vec<IpCidr>,
+    stores: BTreeMap<String, ColocatedProxyStore>,
+}
+
+/// Pure, transport-agnostic auth/CSRF/DNS-rebinding policy applied to incoming
+/// `{base_path}/stores/<id>/*` requests before `StaticUiHost`'s same-origin proxy
+/// forwards them to a colocated loopback `store_http` server.
+#[derive(Clone)]
+pub struct ColocatedProxyPolicy(Arc<ColocatedProxyPolicyInner>);
+
+impl fmt::Debug for ColocatedProxyPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ids: Vec<&str> = self.0.stores.keys().map(String::as_str).collect();
+        f.debug_struct("ColocatedProxyPolicy")
+            .field("base_path", &self.0.base_path)
+            .field("allow_remote", &self.0.allow_remote)
+            .field("trusted_proxies", &self.0.trusted_proxies.len())
+            .field("stores", &ids)
+            .finish()
+    }
+}
+
+/// Borrowed view of an incoming HTTP request inspected by [`ColocatedProxyPolicy`].
+/// `None` elements inside header slices represent non-UTF-8 header values.
+#[derive(Default)]
+pub struct ColocatedProxyReq<'a> {
+    pub method: &'a str,
+    pub path: &'a str,
+    pub peer_ip: Option<IpAddr>,
+    pub has_authorization: bool,
+    pub has_access_control_request_method: bool,
+    pub has_tailscale_funnel: bool,
+    pub hosts: &'a [Option<&'a str>],
+    pub origins: &'a [Option<&'a str>],
+    pub sec_fetch_sites: &'a [Option<&'a str>],
+    pub cookies: &'a [Option<&'a str>],
+    pub connections: &'a [Option<&'a str>],
+    pub x_forwarded_hosts: &'a [Option<&'a str>],
+    pub x_forwarded_protos: &'a [Option<&'a str>],
+    pub has_any_forwarded_header: bool,
+    pub store_uid_headers: &'a [Option<&'a str>],
+}
+
+impl fmt::Debug for ColocatedProxyReq<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let cookie_summary = if self.cookies.is_empty() { "[]" } else { REDACTED };
+        f.debug_struct("ColocatedProxyReq")
+            .field("method", &self.method)
+            .field("path", &self.path)
+            .field("peer_ip", &self.peer_ip)
+            .field("has_authorization", &self.has_authorization)
+            .field("has_access_control_request_method", &self.has_access_control_request_method)
+            .field("has_tailscale_funnel", &self.has_tailscale_funnel)
+            .field("hosts", &self.hosts)
+            .field("origins", &self.origins)
+            .field("sec_fetch_sites", &self.sec_fetch_sites)
+            .field("cookies", &cookie_summary)
+            .field("connections", &self.connections)
+            .field("x_forwarded_hosts", &self.x_forwarded_hosts)
+            .field("x_forwarded_protos", &self.x_forwarded_protos)
+            .field("has_any_forwarded_header", &self.has_any_forwarded_header)
+            .field("store_uid_headers", &self.store_uid_headers)
+            .finish()
+    }
+}
+
+/// Header mutations to apply when forwarding a request to a colocated `store_http`
+/// instance and returning its response.
+#[derive(Default)]
+pub struct ColocatedProxyAction {
+    inject_bearer: Option<Zeroizing<String>>,
+    /// When `Some`, replace `Origin` with the colocated upstream's `http://127.0.0.1:<port>`.
+    pub rewrite_origin: Option<String>,
+    /// When `Some`, attach `x-imp-store-uid` with the attachment's pinned UID.
+    pub inject_store_uid: Option<String>,
+    /// Lowercased request header names to remove before proxying (populated for untrusted peers
+    /// so reverse-proxy identity headers are never laundered across the `127.0.0.1` hop).
+    pub strip_headers: Vec<String>,
+    /// When `true`, ensure every returned `Set-Cookie` carries the `Secure` attribute.
+    pub force_secure_cookie: bool,
+}
+
+impl ColocatedProxyAction {
+    /// Ephemeral single-user bearer token to inject as `Authorization: Bearer <tok>`.
+    pub fn inject_bearer(&self) -> Option<&str> {
+        self.inject_bearer.as_ref().map(|s| s.as_str())
+    }
+}
+
+impl fmt::Debug for ColocatedProxyAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ColocatedProxyAction")
+            .field("inject_bearer", &self.inject_bearer.as_ref().map(|_| REDACTED))
+            .field("rewrite_origin", &self.rewrite_origin)
+            .field("inject_store_uid", &self.inject_store_uid)
+            .field("strip_headers", &self.strip_headers)
+            .field("force_secure_cookie", &self.force_secure_cookie)
+            .finish()
+    }
+}
+
+/// Rejection returned by [`ColocatedProxyPolicy::evaluate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColocatedProxyReject {
+    BadRequest(&'static str),
+    Forbidden(&'static str),
+}
+
+fn single_optional_header<'a>(vals: &'a [Option<&'a str>]) -> Result<Option<&'a str>, ()> {
+    match vals {
+        [] => Ok(None),
+        [Some(v)] => Ok(Some(v.trim())),
+        _ => Err(()),
+    }
+}
+
+fn is_forbidden_connection_token(tok: &str) -> bool {
+    tok.eq_ignore_ascii_case("origin")
+        || tok.eq_ignore_ascii_case("sec-fetch-site")
+        || tok.eq_ignore_ascii_case("cookie")
+        || tok.eq_ignore_ascii_case("authorization")
+        || tok.eq_ignore_ascii_case("host")
+        || tok.eq_ignore_ascii_case(PRINCIPAL_HEADER)
+        || tok.eq_ignore_ascii_case(STORE_UID_HEADER)
+        || tok.eq_ignore_ascii_case(COLOCATED_TAILSCALE_FUNNEL_HEADER)
+}
+
+fn is_loopback_ip(ip: IpAddr) -> bool {
+    ip.to_canonical().is_loopback()
+}
+
+fn extract_authority_host(authority: &str) -> &str {
+    if let Some(rest) = authority.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return &authority[..=end + 1];
+        }
+        return authority;
+    }
+    authority.rsplit_once(':').map_or(authority, |(h, _)| h)
+}
+
+fn normalize_http_origin(raw: &str) -> Option<(String, String)> {
+    let norm = validate_cors_origin(raw).ok()?;
+    let (scheme, auth) = norm.split_once("://")?;
+    if !matches!(scheme, "http" | "https") {
+        return None;
+    }
+    let host = extract_authority_host(auth).to_string();
+    Some((norm, host))
+}
+
+fn has_auth_cookie_header(cookies: &[Option<&str>]) -> bool {
+    for val in cookies {
+        let Some(raw) = val else {
+            // Non-UTF-8 Cookie header: fail closed and bypass ephemeral token injection.
+            return true;
+        };
+        for pair in raw.split(';') {
+            let trimmed = pair.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let name = trimmed.split_once('=').map_or(trimmed, |(k, _)| k).trim();
+            if COLOCATED_AUTH_COOKIES.contains(&name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_valid_nonempty_auth_cookie(cookies: &[Option<&str>]) -> bool {
+    for val in cookies {
+        let Some(raw) = val else {
+            continue;
+        };
+        for pair in raw.split(';') {
+            if let Some((k, v)) = pair.trim().split_once('=') {
+                if COLOCATED_AUTH_COOKIES.contains(&k.trim()) && !v.trim().is_empty() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn has_any_cookie_header(cookies: &[Option<&str>]) -> bool {
+    cookies.iter().any(|v| v.is_none_or(|s| !s.trim().is_empty()))
+}
+
+fn origins_match_upstream(origins: &[Option<&str>], upstream_origin: &str) -> bool {
+    origins.iter().any(|o| {
+        o.and_then(normalize_http_origin)
+            .is_some_and(|(norm, _)| norm == upstream_origin)
+    })
+}
+
+fn build_untrusted_strip_headers(
+    proxy_auth_header: Option<&str>,
+    has_definite_explicit_cred: bool,
+) -> Vec<String> {
+    let mut out: Vec<String> =
+        UNTRUSTED_PROXY_IDENTITY_HEADERS.iter().map(|s| (*s).to_string()).collect();
+    if let Some(custom) = proxy_auth_header.filter(|s| !s.is_empty()) {
+        let is_principal = custom.eq_ignore_ascii_case(PRINCIPAL_HEADER);
+        if (!is_principal || !has_definite_explicit_cred) && !out.iter().any(|h| h == custom) {
+            out.push(custom.to_string());
+        }
+    }
+    out
+}
+
+fn resolve_forwarded_proto(
+    vals: &[Option<&str>],
+    trusted_proxy: bool,
+) -> Result<bool, ColocatedProxyReject> {
+    if !trusted_proxy || vals.is_empty() {
+        return Ok(false);
+    }
+    let raw = single_optional_header(vals)
+        .map_err(|()| ColocatedProxyReject::Forbidden("invalid X-Forwarded-Proto header"))?;
+    let Some(first) = raw.and_then(|s| s.split(',').next()).map(str::trim) else {
+        return Ok(false);
+    };
+    if first.eq_ignore_ascii_case("https") {
+        Ok(true)
+    } else if first.eq_ignore_ascii_case("http") {
+        Ok(false)
+    } else {
+        Err(ColocatedProxyReject::Forbidden("invalid X-Forwarded-Proto header"))
+    }
+}
+
+fn resolve_effective_origin(
+    req: &ColocatedProxyReq<'_>,
+    trusted_proxy: bool,
+    is_https: bool,
+) -> Option<(String, String)> {
+    let raw_host = if trusted_proxy && !req.x_forwarded_hosts.is_empty() {
+        let v = single_optional_header(req.x_forwarded_hosts).ok()??;
+        v.split(',').next()?.trim()
+    } else {
+        single_optional_header(req.hosts).ok()??
+    };
+    if raw_host.is_empty() {
+        return None;
+    }
+    let scheme = if is_https { "https" } else { "http" };
+    normalize_http_origin(&format!("{scheme}://{raw_host}"))
+}
+
+fn verify_same_origin(
+    req: &ColocatedProxyReq<'_>,
+    expected: Option<&(String, String)>,
+    allow_remote: bool,
+    trusted_proxy: bool,
+    require_origin_or_sfs: bool,
+) -> Result<bool, ColocatedProxyReject> {
+    let sfs = single_optional_header(req.sec_fetch_sites)
+        .map_err(|()| ColocatedProxyReject::Forbidden("invalid Sec-Fetch-Site header"))?;
+    let origin = single_optional_header(req.origins)
+        .map_err(|()| ColocatedProxyReject::Forbidden("invalid Origin header"))?;
+    if let Some(v) = sfs {
+        if !v.eq_ignore_ascii_case("same-origin") && !v.eq_ignore_ascii_case("none") {
+            return Err(ColocatedProxyReject::Forbidden("cross-site request rejected"));
+        }
+    }
+    let Some((expected_origin, req_host)) = expected else {
+        return Err(ColocatedProxyReject::Forbidden("missing or invalid Host header"));
+    };
+    if !(is_loopback_host(req_host) || allow_remote || trusted_proxy) {
+        return Err(ColocatedProxyReject::Forbidden("disallowed Host header"));
+    }
+    if let Some(raw_origin) = origin {
+        let (norm_origin, origin_host) = normalize_http_origin(raw_origin)
+            .ok_or(ColocatedProxyReject::Forbidden("invalid Origin header"))?;
+        if !(is_loopback_host(&origin_host) || allow_remote || trusted_proxy) {
+            return Err(ColocatedProxyReject::Forbidden("disallowed Origin host"));
+        }
+        if &norm_origin != expected_origin {
+            return Err(ColocatedProxyReject::Forbidden("cross-origin request rejected"));
+        }
+        return Ok(true);
+    }
+    if require_origin_or_sfs && !sfs.is_some_and(|v| v.eq_ignore_ascii_case("same-origin")) {
+        return Err(ColocatedProxyReject::Forbidden("missing Origin header"));
+    }
+    Ok(false)
+}
+
+impl ColocatedProxyPolicy {
+    fn match_store(&self, path: &str) -> Option<&ColocatedProxyStore> {
+        let after_base = if self.0.base_path.is_empty() {
+            path
+        } else {
+            let rest = path.strip_prefix(&self.0.base_path)?;
+            if !rest.starts_with('/') {
+                return None;
+            }
+            rest
+        };
+        let rest = after_base.strip_prefix("/stores/")?;
+        let store_id = rest.split('/').next()?;
+        if store_id.is_empty() {
+            return None;
+        }
+        self.0.stores.get(store_id)
+    }
+
+    /// Evaluates an incoming request against this policy.
+    ///
+    /// Non-`/stores/` paths and external (non-colocated) proxy store IDs always
+    /// return a no-op [`ColocatedProxyAction`].
+    pub fn evaluate(
+        &self,
+        req: &ColocatedProxyReq<'_>,
+    ) -> Result<ColocatedProxyAction, ColocatedProxyReject> {
+        let Some(entry) = self.match_store(req.path) else {
+            return Ok(ColocatedProxyAction::default());
+        };
+        for val in req.connections {
+            let Some(raw) = val else {
+                return Err(ColocatedProxyReject::BadRequest("invalid Connection header"));
+            };
+            for tok in raw.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+                if is_forbidden_connection_token(tok) {
+                    return Err(ColocatedProxyReject::BadRequest(
+                        "forbidden Connection header token",
+                    ));
+                }
+            }
+        }
+        let trusted_proxy = req.peer_ip.is_some_and(|ip| {
+            let canon = ip.to_canonical();
+            self.0.trusted_proxies.iter().any(|c| c.contains(ip) || c.contains(canon))
+        });
+        let proto_res = resolve_forwarded_proto(req.x_forwarded_protos, trusted_proxy);
+        let is_https = proto_res.unwrap_or(false);
+        let expected = match proto_res {
+            Ok(https) => resolve_effective_origin(req, trusted_proxy, https),
+            Err(_) => None,
+        };
+        let force_secure_cookie = is_https
+            || (trusted_proxy && req.has_any_forwarded_header)
+            || !req.peer_ip.is_some_and(is_loopback_ip)
+            || !expected.as_ref().is_some_and(|(_, h)| is_loopback_host(h));
+
+        let inject_store_uid = if let Some(ref pin) = entry.pinned_store_uid {
+            match single_optional_header(req.store_uid_headers) {
+                Ok(None) => Some(pin.clone()),
+                Ok(Some(got)) if got == pin => None,
+                _ => return Err(ColocatedProxyReject::Forbidden("store_uid mismatch")),
+            }
+        } else {
+            None
+        };
+
+        let has_definite_explicit_cred =
+            req.has_authorization || has_valid_nonempty_auth_cookie(req.cookies);
+        let strip_headers = if trusted_proxy {
+            Vec::new()
+        } else {
+            build_untrusted_strip_headers(
+                entry.proxy_auth_header.as_deref(),
+                has_definite_explicit_cred,
+            )
+        };
+
+        // Never inject an ephemeral token or rewrite Origin on OPTIONS (including CORS preflight),
+        // and reject a spoofed Origin matching the internal loopback upstream.
+        if req.method.eq_ignore_ascii_case("OPTIONS") {
+            let matches_expected =
+                expected.as_ref().is_some_and(|(exp, _)| exp == &entry.upstream_origin);
+            if !matches_expected && origins_match_upstream(req.origins, &entry.upstream_origin) {
+                return Err(ColocatedProxyReject::Forbidden("cross-origin request rejected"));
+            }
+            return Ok(ColocatedProxyAction {
+                inject_bearer: None,
+                rewrite_origin: None,
+                inject_store_uid,
+                strip_headers,
+                force_secure_cookie,
+            });
+        }
+
+        let has_auth_cookie = has_auth_cookie_header(req.cookies);
+        let has_any_cookie = has_any_cookie_header(req.cookies);
+        let has_explicit_cred = req.has_authorization || has_auth_cookie;
+        let wants_auto_bearer = !has_explicit_cred
+            && !req.has_access_control_request_method
+            && !req.has_tailscale_funnel
+            && entry.auto_bearer.is_some();
+        let is_safe_method =
+            req.method.eq_ignore_ascii_case("GET") || req.method.eq_ignore_ascii_case("HEAD");
+        let trusted_proxy_auth = trusted_proxy && entry.proxy_auth_header.is_some();
+
+        let mut inject_bearer = None;
+        let mut rewrite_origin = None;
+        if wants_auto_bearer {
+            proto_res?;
+            let had_origin = verify_same_origin(
+                req,
+                expected.as_ref(),
+                self.0.allow_remote,
+                trusted_proxy,
+                !is_safe_method,
+            )?;
+            inject_bearer = entry.auto_bearer.clone();
+            if had_origin {
+                rewrite_origin = Some(entry.upstream_origin.clone());
+            }
+        } else if (has_any_cookie || trusted_proxy_auth) && !req.has_authorization && !is_safe_method
+        {
+            proto_res?;
+            let had_origin = verify_same_origin(
+                req,
+                expected.as_ref(),
+                self.0.allow_remote,
+                trusted_proxy,
+                true,
+            )?;
+            if had_origin {
+                rewrite_origin = Some(entry.upstream_origin.clone());
+            }
+        } else if !is_safe_method && !req.has_authorization {
+            // Cookieless same-origin POSTs (e.g. `/api/auth/pair/web`) need `Origin`
+            // rewritten to match the loopback upstream `Host` after strict validation.
+            let same_origin = proto_res.and_then(|_| {
+                verify_same_origin(
+                    req,
+                    expected.as_ref(),
+                    self.0.allow_remote,
+                    trusted_proxy,
+                    false,
+                )
+            });
+            if matches!(same_origin, Ok(true)) {
+                rewrite_origin = Some(entry.upstream_origin.clone());
+            } else if origins_match_upstream(req.origins, &entry.upstream_origin) {
+                return Err(ColocatedProxyReject::Forbidden("cross-origin request rejected"));
+            }
+        }
+
+        Ok(ColocatedProxyAction {
+            inject_bearer,
+            rewrite_origin,
+            inject_store_uid,
+            strip_headers,
+            force_secure_cookie,
+        })
+    }
+}
+
+/// Appends `; Secure` to a `Set-Cookie` header value if it does not already carry
+/// a `Secure` attribute. Returns `None` when no modification is needed.
+pub fn ensure_set_cookie_secure(raw: &str) -> Option<String> {
+    let already_secure = raw
+        .split(';')
+        .skip(1)
+        .map(str::trim)
+        .any(|attr| attr.split_once('=').map_or(attr, |(k, _)| k).trim().eq_ignore_ascii_case("secure"));
+    if already_secure {
+        None
+    } else {
+        Some(format!("{raw}; Secure"))
+    }
+}
+
+fn validate_colocated_bind_auth(
+    opts: &ColocatedStoreHttpOpts<'_>,
+) -> Result<Option<Zeroizing<String>>, String> {
+    let token = non_empty_trimmed(opts.auth_token).map(|s| Zeroizing::new(s.to_string()));
+    if let Some(ref tok) = token {
+        if tok.bytes().any(|b| b < 0x20 || b == 0x7f || b == b';') {
+            return Err("auth_token must not contain control characters or ';'".into());
+        }
+        BearerToken::new(tok.as_str()).map_err(|e| format!("invalid auth_token: {e}"))?;
+    }
+    if opts.allow_unauthenticated && token.is_some() {
+        return Err(
+            "conflicting auth_token and --no-auth / [ui].allow_unauthenticated; remove auth_token or omit --no-auth"
+                .into(),
+        );
+    }
+    if opts.allow_unauthenticated && opts.device_auth {
+        return Err(
+            "conflicting [ui].device_auth and --no-auth / [ui].allow_unauthenticated; disable device_auth or omit --no-auth"
+                .into(),
+        );
+    }
+    if (opts.allow_remote || opts.non_loopback)
+        && token.is_none()
+        && !opts.device_auth
+        && !opts.allow_unauthenticated
+    {
+        return Err(format!(
+            "refusing to bind '{}' with --allow-remote / non-loopback without an auth token or device_auth; pass --auth-token <TOKEN>, set IMP_UI_TOKEN / IMP_UI_AUTH_TOKEN, set [ui].auth_token or [ui].device_auth = true in config, or pass --no-auth / set [ui].allow_unauthenticated = true",
+            opts.bind_host.trim()
+        ));
+    }
+    Ok(token)
+}
+
+fn is_postgres_backend_kind(kind: &StoreBackendKind) -> bool {
+    let s = kind.as_str();
+    s.eq_ignore_ascii_case(POSTGRES_BACKEND_NAME)
+        || POSTGRES_ALIASES.iter().any(|a| s.eq_ignore_ascii_case(a))
+}
+
+fn validate_colocated_attachment_uid(
+    alias: &str,
+    uid: Option<&str>,
+) -> Result<Option<String>, String> {
+    let Some(raw) = non_empty_trimmed(uid) else {
+        return Ok(None);
+    };
+    if !is_valid_store_uid(raw) {
+        let scrubbed = redact_uri_passwords_in_text(raw);
+        return Err(format!(
+            "store attachment '{alias}' has invalid store_uid '{scrubbed}' (expected 32 lowercase hex chars)"
+        ));
+    }
+    Ok(Some(raw.to_string()))
+}
+
+fn spec_from_raw_target(
+    id: String,
+    raw: &str,
+    from_cli: bool,
+    read_only: bool,
+    pinned_store_uid: Option<String>,
+    scope: Option<String>,
+) -> Result<ColocatedStoreSpec, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("store '{id}' target must not be empty"));
+    }
+    let pinned_store_uid = validate_colocated_attachment_uid(&id, pinned_store_uid.as_deref())?;
+    if is_memory_target(trimmed) {
+        return Ok(ColocatedStoreSpec {
+            id,
+            cli_store_path: Some(PathBuf::from(trimmed)),
+            config_target: None,
+            backend_override: Some("memory".to_string()),
+            scope: None,
+            display_path: Some(PathBuf::from(trimmed)),
+            read_only,
+            pinned_store_uid,
+        });
+    }
+    if is_remote_store_target(trimmed) && !trimmed.starts_with("sqlite://") {
+        if from_cli {
+            validate_argv_url_no_password("--store", trimmed, DB_URL_ENV_HINT)?;
+            return Ok(ColocatedStoreSpec {
+                id,
+                cli_store_path: Some(PathBuf::from(trimmed)),
+                config_target: None,
+                backend_override: None,
+                scope,
+                display_path: Some(PathBuf::from(trimmed)),
+                read_only,
+                pinned_store_uid,
+            });
+        }
+        let backend_override = parse_store_uri_scheme(trimmed).map(|(s, _)| s.to_string());
+        return Ok(ColocatedStoreSpec {
+            id,
+            cli_store_path: None,
+            config_target: Some(Zeroizing::new(trimmed.to_string())),
+            backend_override,
+            scope,
+            display_path: Some(PathBuf::from(trimmed)),
+            read_only,
+            pinned_store_uid,
+        });
+    }
+    let resolved = resolve_store_db_path(Some(trimmed));
+    Ok(ColocatedStoreSpec {
+        id,
+        cli_store_path: Some(resolved.clone()),
+        config_target: None,
+        backend_override: Some("sqlite".to_string()),
+        scope: None,
+        display_path: Some(resolved),
+        read_only,
+        pinned_store_uid,
+    })
+}
+
+fn canonical_target_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if is_memory_target(trimmed) || (is_remote_store_target(trimmed) && !trimmed.starts_with("sqlite://")) {
+        canonical_store_path_str(Path::new(trimmed))
+    } else {
+        canonical_store_path_str(&resolve_store_db_path(Some(trimmed)))
+    }
+}
+
+fn resolve_colocated_store_specs(
+    opts: &ColocatedStoreHttpOpts<'_>,
+    cfg_path: Option<&Path>,
+) -> Result<(Vec<ColocatedStoreSpec>, String, Option<PathBuf>), String> {
+    let sc = match cfg_path {
+        Some(p) => StoreConfig::load_from_path(Some(p))?,
+        None => StoreConfig::default(),
+    };
+    let cfg_backend = match cfg_path {
+        Some(p) => CoreStoreSection::load_from_path(Some(p))?.resolve_backend()?,
+        None => StoreBackendKind::Sqlite,
+    };
+    let resolved_primary = cfg_path.and_then(|_| sc.resolve_primary_target(None).ok());
+    let primary_scope = resolved_primary.as_ref().and_then(|r| r.scope.clone());
+    let primary_cfg_key = resolved_primary
+        .as_ref()
+        .and_then(|r| non_empty_trimmed(r.target.as_deref()))
+        .map(canonical_target_key);
+    let mut synthesized_env_primary = false;
+    let atts = if cfg_path.is_some() {
+        match sc.effective_attachments() {
+            Ok(list) => list,
+            Err(_)
+                if resolved_primary.is_none()
+                    && (opts.store.is_some()
+                        || (cfg_backend != StoreBackendKind::Sqlite
+                            && (read_non_empty_env(ENV_IMP_DATABASE_URL).is_some()
+                                || read_non_empty_env("DATABASE_URL").is_some()))) =>
+            {
+                synthesized_env_primary = opts.store.is_none();
+                let mut validated = Vec::with_capacity(sc.attachments.len());
+                for raw in &sc.attachments {
+                    let mut att = raw.clone();
+                    att.alias = validate_identifier("store alias", &att.alias)
+                        .map_err(|e| redact_uri_passwords_in_text(&e.to_string()))?;
+                    att.store_uid =
+                        validate_colocated_attachment_uid(&att.alias, att.store_uid.as_deref())?;
+                    let valid_target = non_empty_trimmed(att.path.as_deref()).is_some_and(|p| {
+                        is_memory_target(p)
+                            || is_remote_store_target(p)
+                            || impromptu_core::config::resolve_path(p).is_some()
+                    });
+                    if !valid_target {
+                        return Err(format!(
+                            "store attachment '{}' requires a valid path",
+                            att.alias
+                        ));
+                    }
+                    validated.push(att);
+                }
+                validated
+            }
+            Err(err) => return Err(err),
+        }
+    } else {
+        Vec::new()
+    };
+
+    let mut specs = Vec::new();
+    let default_store: String;
+
+    if let Some(store_path) = opts.store {
+        let raw = store_path.to_string_lossy().trim().to_string();
+        if raw.is_empty() {
+            return Err("--store must not be empty".into());
+        }
+        let primary_key = canonical_target_key(&raw);
+        let matched = atts.iter().find(|a| {
+            non_empty_trimmed(a.path.as_deref())
+                .is_some_and(|p| canonical_target_key(p) == primary_key)
+        });
+        let (primary_id, read_only, pinned_uid) = match matched {
+            Some(a) => (
+                a.alias.clone(),
+                matches!(a.mode, StoreAccessMode::Ro),
+                a.store_uid.clone(),
+            ),
+            None => (DEFAULT_STORE_ALIAS.to_string(), false, None),
+        };
+        let matched_primary_scope = if primary_cfg_key.as_deref() == Some(primary_key.as_str())
+            && !is_postgres_backend_kind(&cfg_backend)
+        {
+            primary_scope.clone()
+        } else {
+            None
+        };
+        specs.push(spec_from_raw_target(
+            primary_id.clone(),
+            &raw,
+            opts.store_from_cli,
+            read_only,
+            pinned_uid,
+            matched_primary_scope,
+        )?);
+        default_store = primary_id.clone();
+
+        for att in &atts {
+            let Some(att_raw) = non_empty_trimmed(att.path.as_deref()) else {
+                if att.primary && att.alias.eq_ignore_ascii_case(&primary_id) {
+                    continue;
+                }
+                return Err(format!("store attachment '{}' is missing a path", att.alias));
+            };
+            if canonical_target_key(att_raw) == primary_key {
+                continue;
+            }
+            if att.primary && att.alias.eq_ignore_ascii_case(&primary_id) {
+                continue;
+            }
+            if att.alias.eq_ignore_ascii_case(&primary_id) {
+                return Err(format!("duplicate store alias '{}'", att.alias));
+            }
+            specs.push(spec_from_raw_target(
+                att.alias.clone(),
+                att_raw,
+                false,
+                matches!(att.mode, StoreAccessMode::Ro),
+                att.store_uid.clone(),
+                None,
+            )?);
+        }
+    } else if !atts.is_empty() {
+        if synthesized_env_primary {
+            specs.push(ColocatedStoreSpec {
+                id: DEFAULT_STORE_ALIAS.to_string(),
+                cli_store_path: None,
+                config_target: None,
+                backend_override: None,
+                scope: None,
+                display_path: None,
+                read_only: false,
+                pinned_store_uid: None,
+            });
+            default_store = atts
+                .iter()
+                .find(|a| a.primary)
+                .map_or_else(|| DEFAULT_STORE_ALIAS.to_string(), |a| a.alias.clone());
+        } else {
+            let primary_idx = atts.iter().position(|a| a.primary).unwrap_or(0);
+            default_store = atts[primary_idx].alias.clone();
+        }
+        for att in &atts {
+            let is_explicit = sc
+                .attachments
+                .iter()
+                .any(|e| e.alias.eq_ignore_ascii_case(&att.alias));
+            let read_only = matches!(att.mode, StoreAccessMode::Ro);
+            let pinned_uid = att.store_uid.clone();
+            if !is_explicit && att.alias.eq_ignore_ascii_case(DEFAULT_STORE_ALIAS) {
+                if cfg_backend != StoreBackendKind::Sqlite {
+                    let raw_att = non_empty_trimmed(att.path.as_deref());
+                    let display_path = raw_att.map(PathBuf::from);
+                    // Non-Postgres plugin/OOP openers do not read `[store.<backend>]` inside
+                    // `default_store()`, so carry the resolved target URI and `scope`. Keep
+                    // `config_target: None` for implicit Postgres primaries so
+                    // `PostgresStoreOpener` reads `[store.postgres]` directly (avoiding
+                    // `format_store_uri("postgres", "db")` turning a bare db name into
+                    // `postgres://db`).
+                    let (config_target, scope) = if is_postgres_backend_kind(&cfg_backend) {
+                        (None, None)
+                    } else {
+                        (
+                            raw_att.map(|s| Zeroizing::new(s.to_string())),
+                            primary_scope.clone(),
+                        )
+                    };
+                    specs.push(ColocatedStoreSpec {
+                        id: att.alias.clone(),
+                        cli_store_path: None,
+                        config_target,
+                        backend_override: None,
+                        scope,
+                        display_path,
+                        read_only,
+                        pinned_store_uid: pinned_uid,
+                    });
+                } else if let Some(att_raw) = non_empty_trimmed(att.path.as_deref()) {
+                    specs.push(spec_from_raw_target(
+                        att.alias.clone(),
+                        att_raw,
+                        false,
+                        read_only,
+                        pinned_uid,
+                        None,
+                    )?);
+                } else {
+                    let probe = StoreServerCliOpts {
+                        http: Some(COLOCATED_LOOPBACK_BIND),
+                        config_path: cfg_path,
+                        ..Default::default()
+                    };
+                    let fallback = resolve_sqlite_http_target(&probe, cfg_path)
+                        .map(|s| resolve_store_db_path(Some(&s)))
+                        .unwrap_or_else(|_| {
+                            opts.preset_store
+                                .filter(|p| !p.as_os_str().is_empty())
+                                .map(Path::to_path_buf)
+                                .unwrap_or_else(|| resolve_store_db_path(None))
+                        });
+                    specs.push(ColocatedStoreSpec {
+                        id: att.alias.clone(),
+                        cli_store_path: Some(fallback.clone()),
+                        config_target: None,
+                        backend_override: Some("sqlite".to_string()),
+                        scope: None,
+                        display_path: Some(fallback),
+                        read_only,
+                        pinned_store_uid: pinned_uid,
+                    });
+                }
+            } else if let Some(att_raw) = non_empty_trimmed(att.path.as_deref()) {
+                specs.push(spec_from_raw_target(
+                    att.alias.clone(),
+                    att_raw,
+                    false,
+                    read_only,
+                    pinned_uid,
+                    None,
+                )?);
+            } else if att.primary && cfg_backend != StoreBackendKind::Sqlite {
+                specs.push(ColocatedStoreSpec {
+                    id: att.alias.clone(),
+                    cli_store_path: None,
+                    config_target: None,
+                    backend_override: None,
+                    scope: (!is_postgres_backend_kind(&cfg_backend))
+                        .then(|| primary_scope.clone())
+                        .flatten(),
+                    display_path: None,
+                    read_only,
+                    pinned_store_uid: pinned_uid,
+                });
+            } else {
+                return Err(format!("store attachment '{}' is missing a path", att.alias));
+            }
+        }
+    } else {
+        default_store = DEFAULT_STORE_ALIAS.to_string();
+        if cfg_backend != StoreBackendKind::Sqlite {
+            specs.push(ColocatedStoreSpec {
+                id: default_store.clone(),
+                cli_store_path: None,
+                config_target: None,
+                backend_override: None,
+                scope: (!is_postgres_backend_kind(&cfg_backend))
+                    .then(|| primary_scope.clone())
+                    .flatten(),
+                display_path: None,
+                read_only: false,
+                pinned_store_uid: None,
+            });
+        } else {
+            let probe = StoreServerCliOpts {
+                http: Some(COLOCATED_LOOPBACK_BIND),
+                config_path: cfg_path,
+                ..Default::default()
+            };
+            let fallback = resolve_sqlite_http_target(&probe, cfg_path)
+                .map(|s| resolve_store_db_path(Some(&s)))
+                .unwrap_or_else(|_| {
+                    opts.preset_store
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| resolve_store_db_path(None))
+                });
+            specs.push(ColocatedStoreSpec {
+                id: default_store.clone(),
+                cli_store_path: Some(fallback.clone()),
+                config_target: None,
+                backend_override: Some("sqlite".to_string()),
+                scope: None,
+                display_path: Some(fallback),
+                read_only: false,
+                pinned_store_uid: None,
+            });
+        }
+    }
+
+    let mut seen = BTreeSet::new();
+    for spec in &specs {
+        if !is_valid_static_store_id(&spec.id) {
+            return Err(format!(
+                "store alias '{}' is not a valid static UI store ID",
+                spec.id
+            ));
+        }
+        if !seen.insert(spec.id.to_ascii_lowercase()) {
+            return Err(format!("duplicate store alias '{}'", spec.id));
+        }
+    }
+    let primary_path = specs
+        .iter()
+        .find(|s| s.id == default_store)
+        .and_then(|s| s.display_path.clone());
+    Ok((specs, default_store, primary_path))
+}
+
+fn mint_ephemeral_bearer_token() -> Result<Zeroizing<String>, String> {
+    use std::fmt::Write as _;
+    let secret = Zeroizing::new(generate_store_secret()?);
+    let mut hex = Zeroizing::new(String::with_capacity(secret.len() * 2));
+    for b in secret.iter() {
+        let _ = write!(&mut *hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+fn build_owner_digest_auth(
+    token: &str,
+    instance_id: Option<&str>,
+) -> Result<Arc<dyn AuthBackend>, String> {
+    let principal = Principal::parse(DEFAULT_HUMAN_PRINCIPAL)?;
+    let iid = match instance_id {
+        Some(id) => id.to_string(),
+        None => generate_instance_id()?,
+    };
+    let backend = DigestTokenAuthBackend::new(iid);
+    backend.insert(token, TokenGrant::bearer(principal, AuthScope::Owner))?;
+    Ok(Arc::new(backend))
+}
+
+fn probe_store_multi_user_and_uid(
+    store: &Store,
+    alias: &str,
+    pinned_uid: Option<&str>,
+    server_mu: bool,
+) -> Result<bool, String> {
+    if let Some(uid) = pinned_uid {
+        verify_pinned_store_uid_backend(alias, store.backend().as_ref(), uid)?;
+    }
+    let store_mu = store.is_multi_user()?;
+    let backend_mu = is_effective_multi_user_backend(store.backend().as_ref())?;
+    Ok(server_mu || store_mu || backend_mu)
+}
+
+/// Running set of loopback-only `store_http` servers colocated behind `StaticUiHost`.
+pub struct ColocatedStoreHttp {
+    servers: Vec<RunningStoreHttpServer>,
+    stores: Vec<StaticUiStoreConfig>,
+    default_store: String,
+    primary_store_path: Option<PathBuf>,
+    policy: ColocatedProxyPolicy,
+}
+
+impl ColocatedStoreHttp {
+    /// Same-origin proxied store entries to pass into `StaticUiServePlan::stores`.
+    pub fn stores(&self) -> &[StaticUiStoreConfig] {
+        &self.stores
+    }
+
+    /// Default (primary) store ID advertised in `/config.json`.
+    pub fn default_store(&self) -> &str {
+        &self.default_store
+    }
+
+    /// Resolved primary store path (when known), for `UiDiscoveryGuard` and `ui_construct`.
+    pub fn primary_store_path(&self) -> Option<&Path> {
+        self.primary_store_path.as_deref()
+    }
+
+    /// Proxy auth/CSRF/DNS-rebinding policy for `/stores/<id>/*`.
+    pub fn policy(&self) -> ColocatedProxyPolicy {
+        self.policy.clone()
+    }
+
+    /// Signals shutdown to every colocated `store_http` server without waiting,
+    /// allowing open proxied SSE/streaming responses to terminate concurrently with
+    /// the outer `StaticUiHost` graceful shutdown.
+    pub fn cancel(&self) {
+        for srv in &self.servers {
+            srv.shutdown_token().cancel();
+        }
+    }
+
+    /// Gracefully shuts down all colocated `store_http` servers.
+    pub async fn shutdown(self) {
+        shutdown_colocated_servers(self.servers).await;
+    }
+}
+
+async fn shutdown_colocated_servers(servers: Vec<RunningStoreHttpServer>) {
+    for srv in &servers {
+        srv.shutdown_token().cancel();
+    }
+    for srv in servers.into_iter().rev() {
+        let _ = srv.shutdown().await;
+    }
+}
+
+struct ColocatedLaunchCtx<'a> {
+    opts: &'a ColocatedStoreHttpOpts<'a>,
+    cfg_path: Option<&'a Path>,
+    ui_base_path: &'a str,
+    auth_token: Option<&'a str>,
+    device_store: Option<&'a DeviceAuthStore>,
+    server_mu: bool,
+    backends: &'a StoreBackendRegistry,
+}
+
+async fn launch_single_colocated_store(
+    ctx: &ColocatedLaunchCtx<'_>,
+    spec: &ColocatedStoreSpec,
+) -> Result<(RunningStoreHttpServer, StaticUiStoreConfig, ColocatedProxyStore), String> {
+    let cli_opts = StoreServerCliOpts {
+        http: Some(COLOCATED_LOOPBACK_BIND),
+        backend: spec.backend_override.as_deref(),
+        scope: spec.scope.as_deref(),
+        store_path: spec.cli_store_path.as_deref(),
+        config_path: ctx.cfg_path,
+        cors_origins: ctx.opts.cors_origins,
+        ..Default::default()
+    };
+    let resolved = ctx.backends.resolve(&cli_opts)?;
+    let mut http_cfg: StoreHttpConfig = match ctx.cfg_path {
+        Some(p) => try_load_config_section(p, "store.http")?,
+        None => StoreHttpConfig::default(),
+    };
+    http_cfg.bind = COLOCATED_LOOPBACK_BIND.to_string();
+    http_cfg.allow_remote = false;
+    if !http_cfg.auth.proxy.enabled {
+        // Prevent the loopback proxy hop (127.0.0.1) from being treated as a trusted
+        // reverse proxy when proxy identity auth is disabled.
+        http_cfg.trusted_proxies.clear();
+    }
+    http_cfg.base_path = format!("{}/stores/{}", ctx.ui_base_path, spec.id);
+    http_cfg.read_only = http_cfg.read_only || spec.read_only;
+    if http_cfg.public_url.trim().is_empty() {
+        if let Some(pu) = non_empty_trimmed(ctx.opts.public_url) {
+            http_cfg.public_url = pu.to_string();
+        }
+    }
+    http_cfg.cors_origins.extend(ctx.opts.cors_origins.iter().cloned());
+    let http_cfg = http_cfg.validated()?;
+
+    let proxy_auth_header = http_cfg
+        .auth
+        .proxy
+        .enabled
+        .then(|| http_cfg.auth.proxy.header.trim().to_ascii_lowercase());
+    let proxy_auth_usable = proxy_auth_header.as_deref().is_some_and(|hdr| {
+        !ctx.opts.trusted_proxies.is_empty() && !hdr.is_empty() && !hdr.starts_with("x-forwarded-")
+    });
+    // `tailscale.identity_auth` is Unix-socket-only and `x-forwarded-*` headers are stripped by
+    // `StaticUiHost`'s proxy, so neither counts as usable sole auth behind the colocated TCP hop.
+    let usable_external_auth = http_cfg.auth.oidc.enabled || proxy_auth_usable;
+    let any_external_auth = http_cfg.auth.oidc.enabled
+        || http_cfg.auth.proxy.enabled
+        || http_cfg.auth.tailscale.identity_auth;
+    if ctx.server_mu && ctx.auth_token.is_none() && !ctx.opts.device_auth && !usable_external_auth {
+        return Err(format!(
+            "refusing to serve multi-user store '{}' without authentication; pass --auth-token, set IMP_UI_TOKEN / IMP_UI_AUTH_TOKEN, set [ui].auth_token, or enable [ui].device_auth",
+            spec.id
+        ));
+    }
+
+    let mut server_auth = StoreServerAuth::from_env()
+        .with_config_path(ctx.cfg_path.map(Path::to_path_buf))
+        .with_plugin_roots(Vec::new())
+        .with_multi_user(ctx.server_mu)
+        .with_auth_resolver(impromptu_services::rbac::build_commit_auth_resolver(None));
+
+    let store = open_store_for_opts_inner(
+        &resolved,
+        &cli_opts,
+        ctx.cfg_path,
+        &server_auth,
+        http_cfg.read_only,
+        spec.config_target.as_ref().map(|s| s.as_str()),
+    )
+    .await?;
+
+    let alias = spec.id.clone();
+    let pinned_uid = spec.pinned_store_uid.clone();
+    let server_mu = ctx.server_mu;
+    let (store, effective_mu) = tokio::task::spawn_blocking(move || {
+        let mu = probe_store_multi_user_and_uid(&store, &alias, pinned_uid.as_deref(), server_mu)?;
+        Ok::<_, String>((store, mu))
+    })
+    .await
+    .map_err(|e| format!("store probe task failed: {e}"))??;
+
+    if effective_mu && !server_auth.is_multi_user() {
+        server_auth = server_auth.with_multi_user(true);
+    }
+
+    if effective_mu && ctx.auth_token.is_none() && !ctx.opts.device_auth && !usable_external_auth {
+        return Err(format!(
+            "refusing to serve multi-user store '{}' without authentication; pass --auth-token, set IMP_UI_TOKEN / IMP_UI_AUTH_TOKEN, set [ui].auth_token, or enable [ui].device_auth",
+            spec.id
+        ));
+    }
+
+    let (auth_backend, auto_bearer, auth_configured) = if let Some(tok) = ctx.auth_token {
+        // Reuse the persistent `<auth_dir>/instance_id` when `device_auth` is enabled so
+        // `CompositeAuthBackend::instance_id()` matches `imp pair` `&iid=` and survives restarts.
+        let persistent_iid = ctx.device_store.map(DeviceAuthStore::instance_id);
+        (Some(build_owner_digest_auth(tok, persistent_iid)?), None, true)
+    } else if ctx.opts.device_auth || any_external_auth {
+        (None, None, true)
+    } else {
+        let ephem = mint_ephemeral_bearer_token()?;
+        let backend = build_owner_digest_auth(ephem.as_str(), None)?;
+        (Some(backend), Some(ephem), true)
+    };
+
+    let read_auth = store.declarative_policy_read_authorizer().unwrap_or_else(|| {
+        Arc::new(impromptu_store::DeclarativePolicyEngine::new()).read_authorizer()
+    });
+
+    let mut builder = StoreHttpServer::from_store(store)
+        .config(http_cfg)
+        .server_auth(server_auth)
+        .read_authorizer(read_auth)
+        .role(ServerRole::store())
+        .server_version(crate::build_version());
+    if let Some(backend) = auth_backend {
+        builder = builder.auth_backend(backend);
+    }
+    if let Some(dev) = ctx.device_store {
+        builder = builder.device_auth(dev.clone());
+    }
+    let server = builder.build()?;
+
+    let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .map_err(|e| format!("failed to bind colocated store '{}' on loopback: {e}", spec.id))?;
+    let handle = server
+        .spawn(listener)
+        .map_err(|e| format!("failed to spawn colocated store '{}' HTTP server: {e}", spec.id))?;
+    let running = RunningStoreHttpServer {
+        handle,
+        backend_kind: resolved.kind().clone(),
+        pure_store: true,
+        auth_configured,
+    };
+    let upstream_origin = format!("http://{}", running.local_addr());
+    let static_cfg = StaticUiStoreConfig {
+        id: spec.id.clone(),
+        url: running.base_url(),
+        label: None,
+        same_origin_proxy: true,
+    };
+    let proxy_entry = ColocatedProxyStore {
+        upstream_origin,
+        auto_bearer,
+        pinned_store_uid: spec.pinned_store_uid.clone(),
+        proxy_auth_header,
+    };
+    Ok((running, static_cfg, proxy_entry))
+}
+
+/// Starts loopback-only `store_http` servers for all configured/requested stores
+/// and returns their same-origin proxy descriptors and [`ColocatedProxyPolicy`].
+///
+/// On partial startup failure, every already-spawned server is shut down before
+/// returning the error.
+pub async fn start_colocated_store_http(
+    opts: ColocatedStoreHttpOpts<'_>,
+) -> Result<ColocatedStoreHttp, String> {
+    let auth_token = validate_colocated_bind_auth(&opts)?;
+    let ui_base_path = normalize_base_path(opts.ui_base_path)?;
+    let mut trusted_proxies = Vec::with_capacity(opts.trusted_proxies.len());
+    for raw in opts.trusted_proxies {
+        let cidr = IpCidr::from_str(raw)
+            .map_err(|e| format!("invalid trusted proxy CIDR '{raw}': {e}"))?;
+        trusted_proxies.push(cidr);
+    }
+    let cfg_path = effective_http_config_path(opts.config_path)?;
+    let (specs, default_store, primary_store_path) =
+        resolve_colocated_store_specs(&opts, cfg_path.as_deref())?;
+
+    let store_paths: Vec<&Path> = specs.iter().filter_map(|s| s.display_path.as_deref()).collect();
+    let push_enabled = match cfg_path.as_deref() {
+        Some(p) => try_load_config_section::<UiPushEnabledSection>(p, "ui.push")?.enabled,
+        None => false,
+    };
+    let validated_auth_dir = if let Some(raw) = opts.auth_dir {
+        Some(validate_auth_dir_outside_stores(raw, store_paths.iter().copied())?)
+    } else if opts.allow_remote
+        || opts.non_loopback
+        || auth_token.is_some()
+        || opts.device_auth
+        || push_enabled
+        || !trusted_proxies.is_empty()
+    {
+        Some(validate_auth_dir_outside_stores(
+            opts.default_auth_dir,
+            store_paths.iter().copied(),
+        )?)
+    } else {
+        None
+    };
+    let device_store = if opts.device_auth {
+        let dir = validated_auth_dir.as_deref().unwrap_or(opts.default_auth_dir);
+        Some(DeviceAuthStore::open_outside_stores(dir, &store_paths)?)
+    } else {
+        None
+    };
+
+    let env_multi_user = read_non_empty_env("IMP_MULTI_USER")
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let rbac_multi_user = matches!(
+        impromptu_services::Rbac::from_config_path(cfg_path.as_deref())?.config.tenancy,
+        Some(impromptu_services::TenancyMode::MultiUser { .. })
+    );
+    let server_mu = env_multi_user || rbac_multi_user;
+
+    let backends = StoreBackendRegistry::with_defaults();
+    let ctx = ColocatedLaunchCtx {
+        opts: &opts,
+        cfg_path: cfg_path.as_deref(),
+        ui_base_path: &ui_base_path,
+        auth_token: auth_token.as_ref().map(|s| s.as_str()),
+        device_store: device_store.as_ref(),
+        server_mu,
+        backends: &backends,
+    };
+
+    let mut servers = Vec::with_capacity(specs.len());
+    let mut stores = Vec::with_capacity(specs.len());
+    let mut proxy_stores = BTreeMap::new();
+    for spec in &specs {
+        match launch_single_colocated_store(&ctx, spec).await {
+            Ok((srv, static_cfg, proxy_entry)) => {
+                proxy_stores.insert(spec.id.clone(), proxy_entry);
+                stores.push(static_cfg);
+                servers.push(srv);
+            }
+            Err(err) => {
+                shutdown_colocated_servers(servers).await;
+                return Err(err);
+            }
+        }
+    }
+
+    let policy = ColocatedProxyPolicy(Arc::new(ColocatedProxyPolicyInner {
+        base_path: ui_base_path,
+        allow_remote: opts.allow_remote,
+        trusted_proxies,
+        stores: proxy_stores,
+    }));
+    Ok(ColocatedStoreHttp {
+        servers,
+        stores,
+        default_store,
+        primary_store_path,
+        policy,
+    })
+}
+
+/// Atomically writes the `0600` UI peer discovery JSON descriptor for a non-memory
+/// store and removes it on drop only when the recorded PID still matches this process.
+pub struct UiDiscoveryGuard {
+    path: Option<PathBuf>,
+    pid: u32,
+}
+
+impl UiDiscoveryGuard {
+    /// Writes the discovery descriptor for `store_path` (no-op for `None` or memory stores).
+    pub fn write(
+        store_path: Option<&Path>,
+        addr: SocketAddr,
+        base_path: &str,
+        store_socket: Option<&Path>,
+    ) -> Self {
+        let own_pid = std::process::id();
+        let Some(sp) = store_path.filter(|p| !is_memory_target(&p.to_string_lossy())) else {
+            return Self { path: None, pid: own_pid };
+        };
+        let connect_addr = if addr.ip().is_unspecified() {
+            let ip = if addr.is_ipv6() {
+                IpAddr::V6(Ipv6Addr::LOCALHOST)
+            } else {
+                IpAddr::V4(Ipv4Addr::LOCALHOST)
+            };
+            SocketAddr::new(ip, addr.port())
+        } else {
+            addr
+        };
+        let p = resolve_ui_discovery_path(sp);
+        let desc = json!({
+            "pid": own_pid,
+            "url": format!("http://{connect_addr}{base_path}"),
+            "bind": addr.ip().to_string(),
+            "port": addr.port(),
+            "store_path": canonical_store_path_str(sp),
+            "store_socket": store_socket.map(|s| s.to_string_lossy().into_owned()),
+        });
+        if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let (Ok(raw), Ok(nonce)) = (serde_json::to_vec(&desc), generate_store_secret()) {
+            let suffix = u64::from_le_bytes([
+                nonce[0], nonce[1], nonce[2], nonce[3], nonce[4], nonce[5], nonce[6], nonce[7],
+            ]);
+            let tmp = p.with_extension(format!("tmp.{own_pid}.{suffix:016x}"));
+            let mut open_opts = std::fs::OpenOptions::new();
+            open_opts.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                open_opts.mode(0o600);
+            }
+            if let Ok(mut f) = open_opts.open(&tmp) {
+                if f.write_all(&raw).is_err() || std::fs::rename(&tmp, &p).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
+        }
+        Self { path: Some(p), pid: own_pid }
+    }
+}
+
+impl Drop for UiDiscoveryGuard {
+    fn drop(&mut self) {
+        let Some(ref p) = self.path else {
+            return;
+        };
+        let matches_pid = std::fs::read(p)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|v| v.get("pid")?.as_u64())
+            .is_some_and(|pid| pid == u64::from(self.pid));
+        if matches_pid {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_linux_ppid(status: &str) -> Option<u32> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("PPid:"))
+        .and_then(|v| v.trim().parse::<u32>().ok())
+}
+
+/// Cancels `shutdown` when `IMP_DIE_WITH_PARENT` is enabled and the parent PID changes
+/// (Linux `/proc/self/status` polling, matching the legacy UI host).
+pub fn arm_parent_death_watch(shutdown: &CancellationToken) {
+    if !is_die_with_parent_enabled() {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Some(initial_ppid) =
+            std::fs::read_to_string("/proc/self/status").ok().and_then(|s| parse_linux_ppid(&s))
+        else {
+            return;
+        };
+        if initial_ppid <= 1 {
+            shutdown.cancel();
+            return;
+        }
+        let tok = shutdown.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = tok.cancelled() => break,
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(150)) => {}
+                }
+                if let Some(cur) = tokio::fs::read_to_string("/proc/self/status")
+                    .await
+                    .ok()
+                    .and_then(|s| parse_linux_ppid(&s))
+                {
+                    if cur != initial_ppid || cur <= 1 {
+                        tok.cancel();
+                        break;
+                    }
+                }
+            }
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = shutdown;
+}
+
+#[cfg(test)]
+mod colocated_tests {
+    use super::*;
+
+    fn test_policy(base_path: &str, allow_remote: bool, trusted: &[&str]) -> ColocatedProxyPolicy {
+        let mut stores = BTreeMap::new();
+        stores.insert(
+            "default".into(),
+            ColocatedProxyStore {
+                upstream_origin: "http://127.0.0.1:41001".into(),
+                auto_bearer: Some(Zeroizing::new("tok-default".into())),
+                pinned_store_uid: None,
+                proxy_auth_header: None,
+            },
+        );
+        stores.insert(
+            "pinned".into(),
+            ColocatedProxyStore {
+                upstream_origin: "http://127.0.0.1:41002".into(),
+                auto_bearer: None,
+                pinned_store_uid: Some("0123456789abcdef0123456789abcdef".into()),
+                proxy_auth_header: None,
+            },
+        );
+        stores.insert(
+            "proxied".into(),
+            ColocatedProxyStore {
+                upstream_origin: "http://127.0.0.1:41003".into(),
+                auto_bearer: None,
+                pinned_store_uid: None,
+                proxy_auth_header: Some("x-custom-sso-user".into()),
+            },
+        );
+        stores.insert(
+            "proxied_principal".into(),
+            ColocatedProxyStore {
+                upstream_origin: "http://127.0.0.1:41004".into(),
+                auto_bearer: None,
+                pinned_store_uid: None,
+                proxy_auth_header: Some(PRINCIPAL_HEADER.to_ascii_lowercase()),
+            },
+        );
+        ColocatedProxyPolicy(Arc::new(ColocatedProxyPolicyInner {
+            base_path: base_path.into(),
+            allow_remote,
+            trusted_proxies: trusted.iter().map(|s| IpCidr::from_str(s).unwrap()).collect(),
+            stores,
+        }))
+    }
+
+    fn base_opts<'a>(default_auth_dir: &'a Path) -> ColocatedStoreHttpOpts<'a> {
+        ColocatedStoreHttpOpts {
+            store: None,
+            store_from_cli: false,
+            preset_store: None,
+            config_path: None,
+            bind_host: "127.0.0.1",
+            non_loopback: false,
+            allow_remote: false,
+            allow_unauthenticated: false,
+            auth_token: None,
+            device_auth: false,
+            auth_dir: None,
+            default_auth_dir,
+            ui_base_path: "",
+            public_url: None,
+            cors_origins: &[],
+            trusted_proxies: &[],
+        }
+    }
+
+    #[test]
+    fn infer_backend_uses_resolve_backend_and_does_not_shadow_postgres() {
+        let tmp = tempfile::tempdir().unwrap();
+        let auth_dir = tmp.path().join("auth");
+        for (name, body) in [
+            ("path.toml", "[store]\npath = \"postgres://u:secret@127.0.0.1:5432/db\"\n"),
+            ("sub.toml", "[store.postgres]\ndatabase = \"postgres://127.0.0.1:5432/db\"\n"),
+            ("only_backend.toml", "[store]\nbackend = \"postgres\"\n"),
+        ] {
+            let cfg = tmp.path().join(name);
+            std::fs::write(&cfg, body).unwrap();
+            let cli = StoreServerCliOpts {
+                http: Some("127.0.0.1:0"),
+                config_path: Some(&cfg),
+                ..Default::default()
+            };
+            let kind = infer_http_backend_kind(&cli).unwrap();
+            assert_eq!(kind, StoreBackendKind::parse("postgres").unwrap(), "{name}");
+            let opts = base_opts(&auth_dir);
+            if name == "only_backend.toml" {
+                match resolve_colocated_store_specs(&opts, Some(&cfg)) {
+                    Ok((specs, default_id, _)) => {
+                        assert_eq!(default_id, "default", "{name}");
+                        assert_eq!(specs.len(), 1, "{name}");
+                        assert!(specs[0].cli_store_path.is_none(), "{name}");
+                    }
+                    Err(e) => assert!(e.contains("postgres"), "{name}: {e}"),
+                }
+                // CLI `--store` still overrides `[store] backend = "postgres"` cleanly.
+                let local_db = tmp.path().join("override.db");
+                let mut ov = base_opts(&auth_dir);
+                ov.store = Some(&local_db);
+                ov.store_from_cli = true;
+                let (ov_specs, _, _) = resolve_colocated_store_specs(&ov, Some(&cfg)).unwrap();
+                assert_eq!(ov_specs[0].backend_override.as_deref(), Some("sqlite"));
+            } else {
+                let (specs, default_id, _) =
+                    resolve_colocated_store_specs(&opts, Some(&cfg)).unwrap();
+                assert_eq!(default_id, "default", "{name}");
+                assert_eq!(specs.len(), 1, "{name}");
+                assert!(
+                    specs[0].cli_store_path.is_none(),
+                    "{name} must not pass config postgres URI via cli_store_path or shadow with store.db"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_specs_handles_attachments_ro_uid_config_password_and_override() {
+        let tmp = tempfile::tempdir().unwrap();
+        let auth_dir = tmp.path().join("auth");
+        let p1 = tmp.path().join("p1.db");
+        let p2 = tmp.path().join("p2.db");
+        let override_db = tmp.path().join("override.db");
+        let uid = "0123456789abcdef0123456789abcdef";
+        let cfg = tmp.path().join("c.toml");
+        std::fs::write(
+            &cfg,
+            format!(
+                "[store]\npath = \"{}\"\n\n[[stores]]\nalias = \"ro_db\"\npath = \"{}\"\nmode = \"ro\"\nstore_uid = \"{uid}\"\n\n[[stores]]\nalias = \"pg_sec\"\npath = \"postgres://u:pw@127.0.0.1:5432/sec\"\n",
+                p1.display(),
+                p2.display(),
+            ),
+        )
+        .unwrap();
+        let (specs, def, _) = resolve_colocated_store_specs(&base_opts(&auth_dir), Some(&cfg)).unwrap();
+        assert_eq!(def, "default");
+        assert_eq!(specs.len(), 3);
+        let ro = specs.iter().find(|s| s.id == "ro_db").unwrap();
+        assert!(ro.read_only);
+        assert_eq!(ro.pinned_store_uid.as_deref(), Some(uid));
+        let pg = specs.iter().find(|s| s.id == "pg_sec").unwrap();
+        assert!(pg.cli_store_path.is_none());
+        assert_eq!(pg.config_target.as_ref().map(|s| s.as_str()), Some("postgres://u:pw@127.0.0.1:5432/sec"));
+        assert_eq!(pg.backend_override.as_deref(), Some("postgres"));
+
+        // CLI `--store` overrides primary `[store]` while retaining secondary attachments.
+        let mut ov = base_opts(&auth_dir);
+        ov.store = Some(&override_db);
+        ov.store_from_cli = true;
+        let (ov_specs, ov_def, ov_primary) = resolve_colocated_store_specs(&ov, Some(&cfg)).unwrap();
+        assert_eq!(ov_def, "default");
+        assert_eq!(ov_specs.len(), 3);
+        assert_eq!(ov_primary.as_deref(), Some(resolve_store_db_path(override_db.to_str()).as_path()));
+
+        // CLI `--store` with embedded password is still rejected.
+        let bad_cli = PathBuf::from("postgres://u:pw@127.0.0.1:5432/db");
+        ov.store = Some(&bad_cli);
+        assert!(resolve_colocated_store_specs(&ov, None).is_err());
+    }
+
+    #[test]
+    fn validate_bind_auth_matches_legacy_parity() {
+        let auth_dir = Path::new("/tmp/auth");
+        let mut o = base_opts(auth_dir);
+        o.allow_unauthenticated = true;
+        o.auth_token = Some("tok");
+        assert!(validate_colocated_bind_auth(&o).unwrap_err().contains("conflicting auth_token"));
+
+        let mut o = base_opts(auth_dir);
+        o.allow_unauthenticated = true;
+        o.device_auth = true;
+        assert!(validate_colocated_bind_auth(&o).unwrap_err().contains("device_auth"));
+
+        let mut o = base_opts(auth_dir);
+        o.auth_token = Some("bad;tok");
+        assert!(validate_colocated_bind_auth(&o).unwrap_err().contains("control characters"));
+
+        let mut o = base_opts(auth_dir);
+        o.allow_remote = true;
+        assert!(validate_colocated_bind_auth(&o).unwrap_err().contains("auth token"));
+    }
+
+    #[test]
+    fn proxy_policy_enforces_dns_rebinding_csrf_smuggling_cookies_and_uid() {
+        let lo = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let remote = Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)));
+        let p = test_policy("/imp", false, &["10.0.0.1/32"]);
+        let proxy_ip = Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
+
+        // Non-colocated / wrong base_path segment -> noop.
+        for path in ["/imp/config.json", "/imp/stores/external/api/v1/read", "/imp2/stores/default/api/v1/read"] {
+            let act = p.evaluate(&ColocatedProxyReq { method: "GET", path, peer_ip: lo, ..Default::default() }).unwrap();
+            assert!(act.inject_bearer().is_none());
+            assert!(act.rewrite_origin.is_none());
+        }
+
+        // Loopback GET injects; DNS rebinding blocked on GET & POST.
+        let act = p.evaluate(&ColocatedProxyReq {
+            method: "GET",
+            path: "/imp/stores/default/api/v1/events",
+            peer_ip: lo,
+            hosts: &[Some("127.0.0.1:7700")],
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(act.inject_bearer(), Some("tok-default"));
+        assert!(!act.force_secure_cookie);
+
+        for method in ["GET", "HEAD", "POST"] {
+            let err = p.evaluate(&ColocatedProxyReq {
+                method,
+                path: "/imp/stores/default/api/v1/read",
+                peer_ip: lo,
+                hosts: &[Some("evil.com:7700")],
+                origins: &[Some("http://evil.com:7700")],
+                ..Default::default()
+            }).unwrap_err();
+            assert!(matches!(err, ColocatedProxyReject::Forbidden(_)), "{method}: {err:?}");
+        }
+
+        // Duplicate / non-UTF-8 Origin & Sec-Fetch-Site, null Origin, missing Origin without SFS.
+        for (origins, sfs) in [
+            (&[Some("http://127.0.0.1:7700"), Some("http://127.0.0.1:7700")][..], &[][..]),
+            (&[None][..], &[][..]),
+            (&[Some("null")][..], &[][..]),
+            (&[Some("https://127.0.0.1:7700")][..], &[][..]),
+            (&[Some("http://127.0.0.1:7700")][..], &[Some("same-origin"), Some("same-origin")][..]),
+            (&[Some("http://127.0.0.1:7700")][..], &[None][..]),
+            (&[Some("http://127.0.0.1:7700")][..], &[Some("same-site")][..]),
+            (&[][..], &[][..]),
+            (&[][..], &[Some("none")][..]),
+        ] {
+            let err = p.evaluate(&ColocatedProxyReq {
+                method: "POST",
+                path: "/imp/stores/default/api/v1/commit",
+                peer_ip: lo,
+                hosts: &[Some("127.0.0.1:7700")],
+                origins,
+                sec_fetch_sites: sfs,
+                ..Default::default()
+            }).unwrap_err();
+            assert!(matches!(err, ColocatedProxyReject::Forbidden(_)));
+        }
+
+        // Missing Origin allowed with Sec-Fetch-Site: same-origin.
+        let sfs_ok = p.evaluate(&ColocatedProxyReq {
+            method: "POST",
+            path: "/imp/stores/default/api/v1/commit",
+            peer_ip: lo,
+            hosts: &[Some("127.0.0.1:7700")],
+            sec_fetch_sites: &[Some("same-origin")],
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(sfs_ok.inject_bearer(), Some("tok-default"));
+        assert!(sfs_ok.rewrite_origin.is_none());
+
+        // OPTIONS preflight never injects.
+        let opt = p.evaluate(&ColocatedProxyReq {
+            method: "OPTIONS",
+            path: "/imp/stores/default/api/v1/commit",
+            peer_ip: lo,
+            has_access_control_request_method: true,
+            hosts: &[Some("127.0.0.1:7700")],
+            origins: &[Some("http://127.0.0.1:7700")],
+            ..Default::default()
+        }).unwrap();
+        assert!(opt.inject_bearer().is_none());
+        assert!(opt.rewrite_origin.is_none());
+
+        // Connection smuggling rejected with 400.
+        for tok in [
+            "origin",
+            "Sec-Fetch-Site",
+            "cookie",
+            "authorization",
+            "host",
+            PRINCIPAL_HEADER,
+            STORE_UID_HEADER,
+            COLOCATED_TAILSCALE_FUNNEL_HEADER,
+        ] {
+            let err = p.evaluate(&ColocatedProxyReq {
+                method: "GET",
+                path: "/imp/stores/default/api/auth/status",
+                peer_ip: lo,
+                hosts: &[Some("127.0.0.1:7700")],
+                connections: &[Some(tok)],
+                ..Default::default()
+            }).unwrap_err();
+            assert!(matches!(err, ColocatedProxyReject::BadRequest(_)), "{tok}");
+        }
+        assert!(matches!(
+            p.evaluate(&ColocatedProxyReq {
+                method: "GET",
+                path: "/imp/stores/default/api/auth/status",
+                peer_ip: lo,
+                hosts: &[Some("127.0.0.1:7700")],
+                connections: &[None],
+                ..Default::default()
+            }),
+            Err(ColocatedProxyReject::BadRequest(_))
+        ));
+
+        // All 4 cookies + non-UTF-8 Cookie + Authorization bypass injection.
+        for cname in COLOCATED_AUTH_COOKIES {
+            let hdr = format!("theme=dark; {cname}=abc");
+            let act = p.evaluate(&ColocatedProxyReq {
+                method: "GET",
+                path: "/imp/stores/default/api/auth/status",
+                peer_ip: lo,
+                hosts: &[Some("127.0.0.1:7700")],
+                cookies: &[Some(&hdr)],
+                ..Default::default()
+            }).unwrap();
+            assert!(act.inject_bearer().is_none(), "{cname}");
+        }
+        let bad_cookie = p.evaluate(&ColocatedProxyReq {
+            method: "GET",
+            path: "/imp/stores/default/api/auth/status",
+            peer_ip: lo,
+            hosts: &[Some("127.0.0.1:7700")],
+            cookies: &[None],
+            ..Default::default()
+        }).unwrap();
+        assert!(bad_cookie.inject_bearer().is_none());
+
+        // X-Forwarded-{Host,Proto} honored ONLY from trusted proxy.
+        let trusted_ok = p.evaluate(&ColocatedProxyReq {
+            method: "POST",
+            path: "/imp/stores/pinned/api/auth/pair/web",
+            peer_ip: proxy_ip,
+            hosts: &[Some("127.0.0.1:7700")],
+            x_forwarded_hosts: &[Some("ui.example.test")],
+            x_forwarded_protos: &[Some("https")],
+            has_any_forwarded_header: true,
+            origins: &[Some("https://ui.example.test")],
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(trusted_ok.rewrite_origin.as_deref(), Some("http://127.0.0.1:41002"));
+        assert_eq!(trusted_ok.inject_store_uid.as_deref(), Some("0123456789abcdef0123456789abcdef"));
+        assert!(trusted_ok.force_secure_cookie);
+
+        let untrusted = p.evaluate(&ColocatedProxyReq {
+            method: "POST",
+            path: "/imp/stores/default/api/v1/commit",
+            peer_ip: remote,
+            hosts: &[Some("127.0.0.1:7700")],
+            x_forwarded_hosts: &[Some("ui.example.test")],
+            x_forwarded_protos: &[Some("https")],
+            has_any_forwarded_header: true,
+            origins: &[Some("https://ui.example.test")],
+            ..Default::default()
+        });
+        assert!(matches!(untrusted, Err(ColocatedProxyReject::Forbidden(_))));
+
+        // Spoofed Origin == upstream_origin rejected (even with Access-Control-Request-Method on POST).
+        let spoof = p.evaluate(&ColocatedProxyReq {
+            method: "POST",
+            path: "/imp/stores/pinned/api/auth/pair/web",
+            peer_ip: lo,
+            has_access_control_request_method: true,
+            hosts: &[Some("127.0.0.1:7700")],
+            origins: &[Some("http://127.0.0.1:41002")],
+            ..Default::default()
+        });
+        assert!(matches!(spoof, Err(ColocatedProxyReject::Forbidden(_))));
+
+        // Pinned store_uid mismatch rejected.
+        let bad_uid = p.evaluate(&ColocatedProxyReq {
+            method: "GET",
+            path: "/imp/stores/pinned/api/hello",
+            peer_ip: lo,
+            hosts: &[Some("127.0.0.1:7700")],
+            store_uid_headers: &[Some("ffffffffffffffffffffffffffffffff")],
+            ..Default::default()
+        });
+        assert!(matches!(bad_uid, Err(ColocatedProxyReject::Forbidden(_))));
+
+        // ensure_set_cookie_secure
+        assert_eq!(
+            ensure_set_cookie_secure("imp_ui_device=x; HttpOnly; Path=/stores/default/").as_deref(),
+            Some("imp_ui_device=x; HttpOnly; Path=/stores/default/; Secure")
+        );
+        assert_eq!(ensure_set_cookie_secure("imp_ui_device=x; Secure; HttpOnly"), None);
+
+        // P0: untrusted peers strip all proxy identity headers + custom auth.proxy.header;
+        // trusted proxy preserves them and enforces CSRF on mutating requests.
+        let untrusted_px = p.evaluate(&ColocatedProxyReq {
+            method: "GET",
+            path: "/imp/stores/proxied/api/v1/read",
+            peer_ip: remote,
+            hosts: &[Some("127.0.0.1:7700")],
+            ..Default::default()
+        }).unwrap();
+        for expected_hdr in UNTRUSTED_PROXY_IDENTITY_HEADERS {
+            assert!(
+                untrusted_px.strip_headers.iter().any(|h| h == expected_hdr),
+                "missing strip header {expected_hdr}"
+            );
+        }
+        assert!(untrusted_px.strip_headers.iter().any(|h| h == "x-custom-sso-user"));
+
+        let trusted_px_get = p.evaluate(&ColocatedProxyReq {
+            method: "GET",
+            path: "/imp/stores/proxied/api/v1/read",
+            peer_ip: proxy_ip,
+            hosts: &[Some("127.0.0.1:7700")],
+            ..Default::default()
+        }).unwrap();
+        assert!(trusted_px_get.strip_headers.is_empty());
+
+        // P2.4: trusted_proxy + auth.proxy requires same-origin on mutating requests.
+        let trusted_px_post_no_origin = p.evaluate(&ColocatedProxyReq {
+            method: "POST",
+            path: "/imp/stores/proxied/api/v1/commit",
+            peer_ip: proxy_ip,
+            hosts: &[Some("127.0.0.1:7700")],
+            ..Default::default()
+        });
+        assert!(matches!(trusted_px_post_no_origin, Err(ColocatedProxyReject::Forbidden(_))));
+
+        // P0: when auth.proxy.header == PRINCIPAL_HEADER, strip for untrusted peer without
+        // definite explicit cred (including empty/non-UTF-8 Cookie), keep with Authorization.
+        for cookies in [&[][..], &[None][..], &[Some("imp_ui_session=")][..]] {
+            let act = p.evaluate(&ColocatedProxyReq {
+                method: "GET",
+                path: "/imp/stores/proxied_principal/api/auth/status",
+                peer_ip: remote,
+                hosts: &[Some("127.0.0.1:7700")],
+                cookies,
+                ..Default::default()
+            }).unwrap();
+            assert!(act.strip_headers.iter().any(|h| h.eq_ignore_ascii_case(PRINCIPAL_HEADER)));
+        }
+        let with_bearer = p.evaluate(&ColocatedProxyReq {
+            method: "GET",
+            path: "/imp/stores/proxied_principal/api/auth/status",
+            peer_ip: remote,
+            has_authorization: true,
+            hosts: &[Some("127.0.0.1:7700")],
+            ..Default::default()
+        }).unwrap();
+        assert!(!with_bearer.strip_headers.iter().any(|h| h.eq_ignore_ascii_case(PRINCIPAL_HEADER)));
+
+        // P0: Tailscale Funnel suppresses auto_bearer injection.
+        let funnel = p.evaluate(&ColocatedProxyReq {
+            method: "GET",
+            path: "/imp/stores/default/api/auth/status",
+            peer_ip: lo,
+            has_tailscale_funnel: true,
+            hosts: &[Some("127.0.0.1:7700")],
+            ..Default::default()
+        }).unwrap();
+        assert!(funnel.inject_bearer().is_none());
+
+        // P2.4: spoofed Origin == upstream_origin rejected on OPTIONS too.
+        let opt_spoof = p.evaluate(&ColocatedProxyReq {
+            method: "OPTIONS",
+            path: "/imp/stores/pinned/api/v1/commit",
+            peer_ip: lo,
+            has_access_control_request_method: true,
+            hosts: &[Some("127.0.0.1:7700")],
+            origins: &[Some("http://127.0.0.1:41002")],
+            ..Default::default()
+        });
+        assert!(matches!(opt_spoof, Err(ColocatedProxyReject::Forbidden(_))));
+
+        // P2.5: ColocatedProxyReq Debug redacts raw cookies.
+        let dbg_str = format!(
+            "{:?}",
+            ColocatedProxyReq {
+                cookies: &[Some("imp_ui_session=super-secret-cookie-val")],
+                ..Default::default()
+            }
+        );
+        assert!(!dbg_str.contains("super-secret-cookie-val"), "{dbg_str}");
+        assert!(dbg_str.contains(REDACTED), "{dbg_str}");
+    }
+
+    #[test]
+    fn resolve_specs_carries_plugin_backend_target_and_scope_and_validates_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let auth_dir = tmp.path().join("auth");
+        // P1.3: config-backed non-Postgres plugin backend carries config_target & scope
+        // both for implicit primary and when opts.store matches the primary URI without ?scope=.
+        let cfg = tmp.path().join("plugin.toml");
+        std::fs::write(
+            &cfg,
+            "[store]\nbackend = \"customdb\"\n\n[store.customdb]\ndatabase = \"/db/prod/main\"\nscope = \"my-scope\"\n",
+        )
+        .unwrap();
+        let (specs, def, _) = resolve_colocated_store_specs(&base_opts(&auth_dir), Some(&cfg)).unwrap();
+        assert_eq!(def, "default");
+        assert_eq!(specs.len(), 1);
+        assert!(specs[0].cli_store_path.is_none());
+        let expected_uri = specs[0].config_target.as_ref().map(|s| s.as_str()).unwrap().to_string();
+        assert!(expected_uri.starts_with("customdb://") && expected_uri.contains("/db/prod/main"), "{expected_uri}");
+        assert_eq!(specs[0].scope.as_deref(), Some("my-scope"));
+
+        let matched_path = PathBuf::from(&expected_uri);
+        let mut wire_opts = base_opts(&auth_dir);
+        wire_opts.store = Some(&matched_path);
+        wire_opts.store_from_cli = false;
+        let (wspecs, _, _) = resolve_colocated_store_specs(&wire_opts, Some(&cfg)).unwrap();
+        assert_eq!(wspecs[0].config_target.as_ref().map(|s| s.as_str()), Some(expected_uri.as_str()));
+        assert_eq!(wspecs[0].scope.as_deref(), Some("my-scope"));
+
+        // Implicit Postgres primary keeps config_target: None even for bare db name.
+        let pg_cfg = tmp.path().join("pg_bare.toml");
+        std::fs::write(&pg_cfg, "[store]\nbackend = \"postgres\"\n\n[store.postgres]\ndatabase = \"mydb\"\n").unwrap();
+        let (pg_specs, _, _) = resolve_colocated_store_specs(&base_opts(&auth_dir), Some(&pg_cfg)).unwrap();
+        assert!(pg_specs[0].config_target.is_none());
+
+        // P2.1: fallback when primary fails to resolve still rejects pathless & bad-UID attachments.
+        let local_db = tmp.path().join("local.db");
+        let mut ov = base_opts(&auth_dir);
+        ov.store = Some(&local_db);
+        ov.store_from_cli = true;
+        let pathless = tmp.path().join("pathless.toml");
+        std::fs::write(&pathless, "[store]\nbackend = \"customdb\"\n\n[[stores]]\nalias = \"sec\"\n").unwrap();
+        assert!(resolve_colocated_store_specs(&ov, Some(&pathless)).is_err());
+
+        let bad_uid = tmp.path().join("bad_uid_fb.toml");
+        std::fs::write(
+            &bad_uid,
+            format!(
+                "[store]\nbackend = \"customdb\"\n\n[[stores]]\nalias = \"sec\"\npath = \"{}\"\nstore_uid = \"not-hex\"\n",
+                tmp.path().join("s.db").display()
+            ),
+        )
+        .unwrap();
+        assert!(resolve_colocated_store_specs(&ov, Some(&bad_uid)).is_err());
+    }
+
+    #[tokio::test]
+    async fn start_colocated_distinct_tokens_auth_dir_uid_and_multi_user_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stores_dir = tmp.path().join("stores");
+        let auth_dir = tmp.path().join("auth");
+        std::fs::create_dir_all(&stores_dir).unwrap();
+        let p1 = stores_dir.join("p1.db");
+        let p2 = stores_dir.join("p2.db");
+        let cfg = tmp.path().join("ok.toml");
+        std::fs::write(
+            &cfg,
+            format!(
+                "[store]\npath = \"{}\"\n\n[stores.sec]\npath = \"{}\"\n",
+                p1.display(),
+                p2.display()
+            ),
+        )
+        .unwrap();
+
+        // auth_dir inside store directory fails closed.
+        let inside_auth = stores_dir.join("auth_inside");
+        let mut bad_auth = base_opts(&auth_dir);
+        bad_auth.config_path = Some(&cfg);
+        bad_auth.auth_dir = Some(&inside_auth);
+        assert!(start_colocated_store_http(bad_auth).await.is_err());
+
+        // Distinct ephemeral tokens per colocated store.
+        let mut ok = base_opts(&auth_dir);
+        ok.config_path = Some(&cfg);
+        let running = start_colocated_store_http(ok).await.unwrap();
+        let lo = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let pol = running.policy();
+        let t1 = pol.evaluate(&ColocatedProxyReq {
+            method: "GET",
+            path: "/stores/default/api/auth/status",
+            peer_ip: lo,
+            hosts: &[Some("127.0.0.1:7700")],
+            ..Default::default()
+        }).unwrap().inject_bearer().unwrap().to_string();
+        let t2 = pol.evaluate(&ColocatedProxyReq {
+            method: "GET",
+            path: "/stores/sec/api/auth/status",
+            peer_ip: lo,
+            hosts: &[Some("127.0.0.1:7700")],
+            ..Default::default()
+        }).unwrap().inject_bearer().unwrap().to_string();
+        assert_eq!(t1.len(), 64);
+        assert_ne!(t1, t2);
+        running.shutdown().await;
+
+        // Partial startup failure (bad store_uid on secondary store) fails closed cleanly.
+        let bad_uid_cfg = tmp.path().join("bad_uid.toml");
+        std::fs::write(
+            &bad_uid_cfg,
+            format!(
+                "[store]\npath = \"{}\"\n\n[stores.sec]\npath = \"{}\"\nstore_uid = \"ffffffffffffffffffffffffffffffff\"\n",
+                p1.display(),
+                p2.display()
+            ),
+        )
+        .unwrap();
+        let mut bad_uid = base_opts(&auth_dir);
+        bad_uid.config_path = Some(&bad_uid_cfg);
+        assert!(start_colocated_store_http(bad_uid).await.is_err());
+
+        // Secondary store marked multi-user fails closed without auth (and `probe_store_multi_user_and_uid`
+        // also detects `store:meta` `profile = "shared"` on an in-memory store).
+        {
+            let opened = MemoryStoreServerOpener
+                .open(&StoreOpenParams { target: "memory://".into(), ..Default::default() })
+                .unwrap();
+            let mem = Store::from_backend_unhooked(opened.backend);
+            assert!(!probe_store_multi_user_and_uid(&mem, "mem", None, false).unwrap());
+            let op = impromptu_store::CommitOp::PutNode {
+                id: Some(impromptu_core::state::STORE_META_NODE_ID.into()),
+                tags: Vec::new(),
+                owner: "store".into(),
+                body: json!({"profile": "shared"}),
+            };
+            mem.commit_as(&store_caller(), &[], &[op]).unwrap();
+            assert!(probe_store_multi_user_and_uid(&mem, "mem", None, false).unwrap());
+
+            let s2 = crate::builtins::open_sqlite_http_store(
+                p2.to_string_lossy().into_owned(),
+                false,
+                StoreServerAuth::from_env().with_multi_user(true),
+            )
+            .await
+            .unwrap();
+            assert!(s2.is_multi_user().unwrap());
+        }
+        let mut mu = base_opts(&auth_dir);
+        mu.config_path = Some(&cfg);
+        let err = match start_colocated_store_http(mu).await {
+            Ok(r) => {
+                r.shutdown().await;
+                panic!("expected multi-user secondary store to fail closed");
+            }
+            Err(e) => e,
+        };
+        assert!(err.contains("multi-user") && err.contains("sec"), "{err}");
+
+        // `[plugins.rbac]` multi_user tenancy also fails closed before opening/creating the store.
+        let uncreated = stores_dir.join("uncreated_mu.db");
+        let rbac_cfg = tmp.path().join("rbac.toml");
+        std::fs::write(
+            &rbac_cfg,
+            format!(
+                "[store]\npath = \"{}\"\n\n[plugins.rbac.tenancy]\nmode = \"multi_user\"\nowners = [\"human:alice\"]\n",
+                uncreated.display()
+            ),
+        )
+        .unwrap();
+        let mut rbac_opts = base_opts(&auth_dir);
+        rbac_opts.config_path = Some(&rbac_cfg);
+        let err = match start_colocated_store_http(rbac_opts).await {
+            Ok(r) => {
+                r.shutdown().await;
+                panic!("expected rbac multi_user to fail closed");
+            }
+            Err(e) => e,
+        };
+        assert!(err.contains("multi-user"), "{err}");
+        assert!(!uncreated.exists(), "rejected multi-user boot must not create store on disk");
+
+        // P2.4: unusable external_auth (`x-forwarded-*` proxy header or Unix-only tailscale)
+        // is rejected as sole auth on a multi-user store behind the colocated TCP proxy.
+        for (name, extra) in [
+            (
+                "mu_xfwd.toml",
+                "[store.http]\ntrusted_proxies = [\"127.0.0.1/32\"]\n[store.http.auth.proxy]\nenabled = true\nheader = \"x-forwarded-email\"\n",
+            ),
+            (
+                "mu_ts.toml",
+                "[store.http.auth.tailscale]\nidentity_auth = true\n",
+            ),
+        ] {
+            let c = tmp.path().join(name);
+            std::fs::write(
+                &c,
+                format!(
+                    "[store]\npath = \"{}\"\n\n[plugins.rbac.tenancy]\nmode = \"multi_user\"\nowners = [\"human:alice\"]\n\n{extra}",
+                    uncreated.display()
+                ),
+            )
+            .unwrap();
+            let tp = vec!["10.0.0.1/32".to_string()];
+            let mut o = base_opts(&auth_dir);
+            o.config_path = Some(&c);
+            o.trusted_proxies = &tp;
+            assert!(start_colocated_store_http(o).await.is_err(), "{name}");
+            assert!(!uncreated.exists(), "{name}");
+        }
+    }
+
+    #[test]
+    fn ui_discovery_guard_writes_0600_and_checks_pid_on_drop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("d.db");
+        let disc = resolve_ui_discovery_path(&db);
+        let addr: SocketAddr = "127.0.0.1:45678".parse().unwrap();
+        {
+            let _g = UiDiscoveryGuard::write(Some(&db), addr, "/imp", None);
+            assert!(disc.is_file());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(std::fs::metadata(&disc).unwrap().permissions().mode() & 0o777, 0o600);
+            }
+            let v: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&disc).unwrap()).unwrap();
+            assert_eq!(v["url"], "http://127.0.0.1:45678/imp");
+            assert_eq!(v["pid"], std::process::id());
+        }
+        assert!(!disc.exists());
+
+        // Does not delete another PID's descriptor.
+        {
+            let _g = UiDiscoveryGuard::write(Some(&db), addr, "", None);
+            std::fs::write(&disc, r#"{"pid": 4294967290}"#).unwrap();
+        }
+        assert!(disc.exists());
+    }
+}

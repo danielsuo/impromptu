@@ -8,12 +8,14 @@ import WebKit
 /// Root container hosting the trusted bundled Zone A shell (`capacitor://localhost`),
 /// the isolated Zone B `InstanceViewManager`, and the always-reachable native escape hatch.
 @MainActor
-final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply, InstanceViewManagerDelegate, EmbeddedDemoControllerDelegate {
+final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply, InstanceViewManagerDelegate, EmbeddedDemoControllerDelegate, BackgroundEngineHostDelegate {
     private let configuration: AppConfiguration
+    private let backgroundEngine: BackgroundEngineController
     private let coordinator: PairingCoordinator
     private let uiBundleChannelConfig: UIBundleChannelConfig
     private let uiBundleManager: UIBundleManager
     private let liveActivityManager: LiveActivityManager
+    private let directStoreCoordinator: DirectStoreAppCoordinator
     private let networkMonitor = NetworkEnvironmentMonitor()
     private let zoneBContainer = UIView()
     private lazy var ssoController = SSOAuthController(presenter: self)
@@ -42,17 +44,19 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
 
     init(
         configuration: AppConfiguration,
-        liveActivityManager: LiveActivityManager? = nil
+        liveActivityManager: LiveActivityManager? = nil,
+        backgroundEngine: BackgroundEngineController? = nil
     ) {
+        let engine = backgroundEngine ?? .shared
+        let liveManager = liveActivityManager ?? .shared
         self.configuration = configuration
-        self.liveActivityManager = liveActivityManager ?? .shared
+        self.backgroundEngine = engine
+        self.liveActivityManager = liveManager
         let partitionManager = WebKitPartitionManager()
-        let credentialStore = KeychainCredentialStore(
-            service: configuration.keychainService
-        )
-        let registryStore = UserDefaultsRegistryStore()
+        let credentialStore = engine.credentialStore
+        let registryStore = engine.registryStore
         self.initialTheme = (try? registryStore.load().prefs.theme) ?? RegistryPrefs().theme
-        let apiClient = ImpromptuAPIClient(appVersion: configuration.appVersion)
+        let apiClient = engine.apiClient
         self.coordinator = PairingCoordinator(
             apiClient: apiClient,
             credentialStore: credentialStore,
@@ -61,22 +65,15 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         )
         let appSupportURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory.appendingPathComponent("impromptu-support", isDirectory: true)
-        let bundledUIBundleURL = Bundle.main.resourceURL?
-            .appendingPathComponent(ImpromptuConstants.bundledUIBundleDirectory, isDirectory: true)
-        let channelConfig = UIBundleManager.resolveChannelConfig(infoDictionary: Bundle.main.infoDictionary)
-        self.uiBundleChannelConfig = channelConfig
-        self.uiBundleManager = UIBundleManager(
-            appSupportURL: appSupportURL,
-            bundledURL: bundledUIBundleURL,
-            appVersion: configuration.appVersion,
-            requiredPublicKeyHex: channelConfig.requiredPublicKeyHex,
-            defaultManifestURL: channelConfig.defaultManifestURL
-        )
+        self.uiBundleChannelConfig = engine.uiBundleChannelConfig
+        self.uiBundleManager = engine.uiBundleManager
+        self.directStoreCoordinator = DirectStoreAppCoordinator(appSupportURL: appSupportURL)
         super.init(nibName: nil, bundle: nil)
         let manager = InstanceViewManager(
             coordinator: coordinator,
             hostContainer: zoneBContainer,
-            liveActivityManager: liveActivityManager
+            liveActivityManager: liveManager,
+            backgroundEngine: engine
         )
         manager.delegate = self
         self.instanceManager = manager
@@ -85,7 +82,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             appVersion: configuration.appVersion,
             uiBundleManager: uiBundleManager,
             hostContainer: zoneBContainer,
-            liveActivityManager: liveActivityManager
+            liveActivityManager: liveManager
         )
         demo.delegate = self
         self.demoController = demo
@@ -130,16 +127,26 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             guard let self else { return }
             Task { @MainActor in
                 await self.instanceManager.handleConnectivityChanged(online: online)
+                await self.directStoreCoordinator.handleConnectivityChanged(online: online)
             }
+        }
+        directStoreCoordinator.onEvent = { [weak self] event in
+            self?.handleDirectStoreSessionEvent(event)
         }
         networkMonitor.onConstraintsChanged = { [weak self] constraints in
             self?.syncHostConstraints(constraints)
         }
         networkMonitor.start()
         syncHostConstraints(networkMonitor.currentConstraints())
+        backgroundEngine.attach(
+            coordinator: coordinator,
+            liveActivityManager: liveActivityManager,
+            delegate: self
+        )
         Task { @MainActor [weak self] in
             guard let self else { return }
             await self.liveActivityManager.reconcileOnLaunch()
+            _ = await self.directStoreCoordinator.restoreSavedProfilesIfPresent()
         }
         loadZoneA()
     }
@@ -464,15 +471,22 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         // Use wall-clock ms because ProcessInfo.systemUptime pauses during iOS deep sleep.
         backgroundedAtMs = EpochClock.nowMs()
         instanceManager.handlePause()
-        liveActivityManager.beginBackgroundFlush()
+        backgroundEngine.handleSceneDidEnterBackground(environment: networkMonitor.snapshot())
+        let directStore = directStoreCoordinator
+        liveActivityManager.beginBackgroundFlush {
+            await directStore.handleSceneDidEnterBackground()
+        }
     }
 
     func handleSceneDidDisconnect() {
         guard isViewLoaded else { return }
         let wasDemo = demoController.isActive
         instanceManager.handlePause()
+        backgroundEngine.handleSceneDidEnterBackground(environment: networkMonitor.snapshot())
         let demo = demoController
+        let directStore = directStoreCoordinator
         liveActivityManager.beginBackgroundFlush {
+            await directStore.handleSceneDidDisconnect()
             if wasDemo {
                 await demo?.close()
             }
@@ -486,12 +500,53 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         guard let started = backgroundedAtMs else { return }
         backgroundedAtMs = nil
         let hiddenMs = max(0, EpochClock.nowMs() - started)
+        let activePairingId = instanceManager.activePairingId
+        let activeInstanceId = instanceManager.activeInstanceId
+        if !demoController.isActive, let activePairingId, let activeInstanceId {
+            backgroundEngine.emitPendingForSlot(pairingId: activePairingId, instanceId: activeInstanceId)
+        }
+        let env = networkMonitor.snapshot()
         Task { @MainActor [weak self] in
             guard let self else { return }
             await self.liveActivityManager.reconcileOnLaunch()
             await self.instanceManager.handleResume(hiddenMs: hiddenMs)
+            let directStore = self.directStoreCoordinator
+            let bgEngine = self.backgroundEngine
+            async let directResume: Void = directStore.handleSceneDidBecomeActive(hiddenMs: hiddenMs)
+            async let bgResume: Void = bgEngine.handleSceneDidBecomeActive(
+                activePairingId: activePairingId,
+                activeInstanceId: activeInstanceId,
+                environment: env
+            )
+            _ = await (directResume, bgResume)
         }
         scheduleAutomaticUIBundleCheckIfDue()
+    }
+
+    private func handleDirectStoreSessionEvent(_ event: DirectStoreSessionEvent) {
+        switch event {
+        case let .authRequired(storeId, status, _, message):
+            guard presentedViewController == nil else { return }
+            let alert = UIAlertController(
+                title: "Sign In Required",
+                message: "Store '\(storeId)' requires authentication (HTTP \(status)): \(message)",
+                preferredStyle: .alert
+            )
+            alert.addAction(UIAlertAction(title: "OK", style: .default))
+            topPresenter().present(alert, animated: true)
+        case let .upgradeRequired(storeId, serverVersion):
+            guard presentedViewController == nil else { return }
+            let verText = serverVersion.map { " (server protocol v\($0))" } ?? ""
+            let alert = UIAlertController(
+                title: "Update Required",
+                message: "Store '\(storeId)' requires a compatible client protocol\(verText).",
+                preferredStyle: .alert
+            )
+            alert.addAction(UIAlertAction(title: "OK", style: .default))
+            topPresenter().present(alert, animated: true)
+        default:
+            break
+        }
     }
 
     @discardableResult
@@ -810,6 +865,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             let saved = try await coordinator.saveRegistry(registry)
             applyTheme(saved.prefs.theme)
             instanceManager.refreshInstanceMetadata(from: saved)
+            await backgroundEngine.syncProfiles(from: saved)
             return .object(["ok": .bool(true)])
 
         case let .serverProbe(baseURL, timeoutMs):
@@ -843,9 +899,14 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
                 await liveActivityManager.endForDisconnect(instanceId: priorInstanceId)
             }
             await clearStalePairedHostUIBundleManifest(remaining: result.registry)
+            await clearStaleDirectStoreSessions(remaining: result.registry)
             if instanceManager.activePairingId == nil {
                 showZoneA()
             }
+            return result.toJSONValue()
+
+        case let .instanceSetPushMode(pairingId, mode):
+            let result = await backgroundEngine.setPushMode(pairingId: pairingId, mode: mode)
             return result.toJSONValue()
 
         case let .authOpenSSO(baseURL, pairingId, oidc):
@@ -856,6 +917,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
                 coordinator: coordinator
             )
             if completed, oidc, let registry = try? await coordinator.currentRegistry() {
+                await backgroundEngine.syncProfiles(from: registry)
                 await emitRegistryUpdated(registry)
             }
             return .object(["completed": .bool(completed)])
@@ -1030,6 +1092,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
                 }
                 if revoked {
                     await clearStalePairedHostUIBundleManifest(remaining: registry)
+                    await clearStaleDirectStoreSessions(remaining: registry)
                     await emitRegistryUpdated(registry)
                 }
                 return (fallbackReply(reason: reason, registry: registry), false)
@@ -1045,6 +1108,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             }
             if revoked {
                 await clearStalePairedHostUIBundleManifest(remaining: registry)
+                await clearStaleDirectStoreSessions(remaining: registry)
                 await emitRegistryUpdated(registry)
             }
             return (fallbackReply(reason: reason, registry: registry), false)
@@ -1190,6 +1254,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             showZoneA()
             if revoked {
                 await clearStalePairedHostUIBundleManifest(remaining: updatedRegistry)
+                await clearStaleDirectStoreSessions(remaining: updatedRegistry)
                 await emitRegistryUpdated(updatedRegistry)
             }
             return (fallbackReply(reason: reason, registry: updatedRegistry), false)
@@ -1332,6 +1397,15 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
             try? await uiBundleManager.setDefaultManifestURL(nil)
             emitZoneAEvent(.uiBundleUpdated(status: await uiBundleManager.status()))
         }
+    }
+
+    private func clearStaleDirectStoreSessions(remaining registry: InstanceRegistry) async {
+        let remainingOrigins = Set(
+            registry.instances.compactMap {
+                try? NormalizedServerURL.parse($0.baseURL, requireExplicitScheme: true).origin
+            }
+        )
+        await directStoreCoordinator.clearStaleStores(remainingOrigins: remainingOrigins)
     }
 
     private func openedReply(state: String, registry: InstanceRegistry) -> JSONValue {
@@ -1577,6 +1651,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         if revoked {
             Task { @MainActor in
                 await clearStalePairedHostUIBundleManifest(remaining: registry)
+                await clearStaleDirectStoreSessions(remaining: registry)
                 await emitRegistryUpdated(registry)
             }
         }
@@ -1595,6 +1670,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         showZoneA()
         Task { @MainActor in
             await clearStalePairedHostUIBundleManifest(remaining: result.registry)
+            await clearStaleDirectStoreSessions(remaining: result.registry)
             await emitRegistryUpdated(result.registry)
         }
     }
@@ -1605,6 +1681,73 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
 
     func instanceViewManagerCurrentInsets(_ manager: InstanceViewManager) -> SafeInsets {
         currentSafeInsets()
+    }
+
+    // MARK: - BackgroundEngineHostDelegate
+
+    func backgroundEngine(_ engine: BackgroundEngineController, didStageDelta delta: StagedDeltaRecord, forPairingId pairingId: String) {
+        guard !demoController.isActive else { return }
+        instanceManager.emitStagedDelta(delta, forPairingId: pairingId)
+    }
+
+    func backgroundEngine(_ engine: BackgroundEngineController, didSettleOutboxReceipts receipts: [BackgroundOutboxReceipt], forPairingId pairingId: String) {
+        guard !demoController.isActive else { return }
+        instanceManager.emitOutboxReceipts(receipts, forPairingId: pairingId)
+    }
+
+    func backgroundEngine(_ engine: BackgroundEngineController, didUpdateRegistry registry: InstanceRegistry) {
+        Task { @MainActor [weak self] in
+            await self?.emitRegistryUpdated(registry)
+        }
+    }
+
+    func backgroundEngine(_ engine: BackgroundEngineController, didReceiveDeepLink deepLink: NotificationDeepLink) {
+        Task { @MainActor [weak self] in
+            guard let self,
+                  let registry = try? await self.coordinator.currentRegistry(),
+                  let target = deepLink.resolve(in: registry) else {
+                return
+            }
+            await self.openPairedInstanceFromDeepLink(
+                pairingId: target.pairingId,
+                route: deepLink.route,
+                biometricLock: registry.prefs.biometricLock
+            )
+        }
+    }
+
+    func backgroundEngine(_ engine: BackgroundEngineController, didDetectRevocation pairingId: String) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let priorInstanceId = (try? await self.coordinator.currentRegistry())?
+                .instance(forPairingId: pairingId)?
+                .instanceId
+            guard let result = try? await self.coordinator.disconnect(pairingId: pairingId, attemptServerRevoke: false) else {
+                return
+            }
+            if let priorInstanceId,
+               !self.instanceManager.hasAnotherActiveSlot(forInstanceId: priorInstanceId, excludingPairingId: pairingId) {
+                await self.liveActivityManager.endForDisconnect(instanceId: priorInstanceId)
+            }
+            await self.clearStalePairedHostUIBundleManifest(remaining: result.registry)
+            await self.clearStaleDirectStoreSessions(remaining: result.registry)
+            await self.emitRegistryUpdated(result.registry)
+            if self.instanceManager.activePairingId == nil && !self.demoController.isActive {
+                self.showZoneA()
+            }
+        }
+    }
+
+    func backgroundEngine(_ engine: BackgroundEngineController, didUpdateUIBundle status: UIBundleStatus) {
+        emitZoneAEvent(.uiBundleUpdated(status: status))
+    }
+
+    func backgroundEngineCurrentEnvironment(_ engine: BackgroundEngineController) -> NetworkEnvironment {
+        networkMonitor.snapshot()
+    }
+
+    func backgroundEngineIsDemoActive(_ engine: BackgroundEngineController) -> Bool {
+        demoController.isActive
     }
 
     // MARK: - Native Modals & System Helpers

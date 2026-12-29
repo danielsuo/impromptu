@@ -19,7 +19,7 @@ import { fileURLToPath } from 'node:url';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const DIST_DIR = resolve(TEST_DIR, '..', 'core', 'dist');
-const ALLOWED = new Set(['floating.js', 'doors.js', 'focus.js', 'key.js', 'dispatch.js', 'drivable.js']);
+const ALLOWED = new Set(['reactive.js', 'floating.js', 'doors.js', 'focus.js', 'key.js', 'dispatch.js', 'drivable.js']);
 const REQUIRE_CDP = process.env['IMP_REQUIRE_CDP'] === '1';
 
 function findChrome(): string | null {
@@ -849,6 +849,39 @@ describe('M1b core headless Chrome CDP suite', { skip: !chromeBin ? 'Chrome not 
       const sh = document.getElementById('stickyHdr').getBoundingClientRect();
       const clearedStickyTop = r2.top >= Math.max(safe.top, sh.bottom) - 0.5;
 
+      // Nested L1 + L2 [data-imp-sticky-head] stack: ensureFocusVisible clears BOTH stacked headers.
+      const nestedSc = document.createElement('div');
+      nestedSc.style.cssText = 'position:fixed;inset:0;overflow-y:auto;background:#fff;';
+      const l1 = document.createElement('section');
+      const l1h = document.createElement('div');
+      l1h.setAttribute('data-imp-sticky-head', '1');
+      l1h.style.cssText = 'position:sticky;top:0;height:36px;background:#ddd;';
+      l1h.textContent = 'L1';
+      const l2 = document.createElement('div');
+      const l2h = document.createElement('div');
+      l2h.setAttribute('data-imp-sticky-head', '1');
+      l2h.style.cssText = 'position:sticky;top:36px;height:32px;background:#eee;';
+      l2h.textContent = 'L2';
+      l2.appendChild(l2h);
+      for (let i = 0; i < 30; i++) {
+        const btn = document.createElement('button');
+        btn.id = 'nitem-' + i;
+        btn.style.cssText = 'display:block;width:200px;height:40px;';
+        btn.textContent = 'Nested ' + i;
+        l2.appendChild(btn);
+      }
+      l1.append(l1h, l2);
+      nestedSc.appendChild(l1);
+      app.appendChild(nestedSc);
+      nestedSc.scrollTop = 180;
+      const nb2 = document.getElementById('nitem-2');
+      ensureFocusVisible(nb2);
+      const nr2 = nb2.getBoundingClientRect();
+      const n1r = l1h.getBoundingClientRect();
+      const n2r = l2h.getBoundingClientRect();
+      const clearedNestedSticky = nr2.top >= Math.max(safe.top, n1r.bottom, n2r.bottom) - 0.5;
+      nestedSc.remove();
+
       de.removeAttribute('dir');
       de.style.cssText = '';
       ac.abort();
@@ -856,7 +889,7 @@ describe('M1b core headless Chrome CDP suite', { skip: !chromeBin ? 'Chrome not 
       return {
         rtl1d, typeaheadHit, typeaheadActive, rtlGrid,
         safeRect: { left: safe.left, top: safe.top, right: safe.right, bottom: safe.bottom },
-        clearedStickyTop, clearedReserveBottom,
+        clearedStickyTop, clearedReserveBottom, clearedNestedSticky,
       };
     })()`);
 
@@ -867,6 +900,7 @@ describe('M1b core headless Chrome CDP suite', { skip: !chromeBin ? 'Chrome not 
     assert.deepEqual(r.safeRect, { left: 12, top: 40, right: 1224, bottom: 650 });
     assert.equal(r.clearedReserveBottom, true);
     assert.equal(r.clearedStickyTop, true);
+    assert.equal((r as { clearedNestedSticky?: boolean }).clearedNestedSticky, true);
   });
 
   it('wires key + hydra 600ms coalesce + doors + 5-trigger dispatch + data-anchor-owner + E_HUMAN_ACTIVE + drivable with 0 leaked listeners', async () => {

@@ -1,55 +1,57 @@
-//! Tailscale M1 transport hygiene, unified `/pair` web/PWA pairing, read-only
-//! `GET /api/auth/remote-access` status probe, zero-dependency ISO/IEC 18004
-//! byte-mode ECC-M QR encoder + terminal renderer, and offline
-//! [`DeviceAuthStore`] helpers (`specs/tailscale.md` sec. 3-7).
+//! Tailscale funnel path validation, read-only remote-access status probe, zero-dependency
+//! ISO/IEC 18004 byte-mode ECC-M QR encoder + terminal renderer, and offline
+//! [`DeviceAuthStore`] helpers.
 
-use crate::api_settings::{is_direct_human_caller, is_settings_request_tainted};
-use crate::asset_pack::{read_theme_css, CspNonce, UiAssetOverlay};
-use crate::auth::{
-    authority_host, client_ip_from_request, device_cookie_header, ensure_auth_dir_and_instance_id,
-    has_named_cookie, is_allowed_origin_host, is_auth_required, parse_single_origin_header,
-    resolve_http_caller, session_cookie_header, should_set_device_cookie_secure,
-    should_set_session_cookie_secure, AuthContext, TrustedProxy, SESSION_COOKIE_NAME,
+use crate::auth::{authority_host, ensure_auth_dir_and_instance_id};
+use crate::config::host_io::{
+    resolve_path, run_command_pgid, scrub_std_child_env, CommandRunOutcome,
 };
 use crate::device_auth::{
-    require_device_store, DeviceAuthError, DeviceAuthStore, DeviceScope, DeviceSummary,
-    PairExchangeInput, PairStartInput, PairStartOutput, RevokeOutcome, MAX_AUTH_BODY_BYTES,
+    DeviceAuthError, DeviceAuthStore, DeviceScope, DeviceSummary, PairStartInput, PairStartOutput,
+    PairingStatus, RevokeOutcome,
 };
-use crate::frame::resolve_request_origin_with;
-use crate::server::{blocking, json_ok, ApiErr, AppState};
-use crate::settings::{
-    default_auth_dir, strip_base_path, validate_auth_dir_path, validate_cors_origin, UiConfig,
-};
-use axum::body::Bytes;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, OriginalUri, State};
-use axum::http::header::{self, HeaderName, HeaderValue};
-use axum::http::{HeaderMap, StatusCode, Uri};
-use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use axum::Router;
+use crate::settings::{default_auth_dir, strip_base_path, validate_auth_dir_path, UiConfig};
+use axum::http::Uri;
 use chrono::{DateTime, Datelike};
-use impromptu_core::child::{run_command_pgid, scrub_std_child_env, CommandRunOutcome};
-use impromptu_core::config::{is_loopback_host, resolve_path, strip_brackets};
-use impromptu_store::epoch_now_ms;
+use impromptu_core::pkg::runtime::{is_loopback_host, strip_brackets};
+use impromptu_core::state::epoch_now_ms;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::ErrorKind;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::Ipv6Addr;
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_strict(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = hex_val(*bytes.get(i + 1)?)?;
+            let lo = hex_val(*bytes.get(i + 2)?)?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-/// Request header stamped by Tailscale on public Funnel ingress (always lowercased in `HeaderMap`).
-pub(crate) const TAILSCALE_FUNNEL_HEADER: &str = "tailscale-funnel-request";
-pub(crate) const TAILSCALE_USER_LOGIN_HEADER: &str = "tailscale-user-login";
-pub(crate) const TAILSCALE_USER_NAME_HEADER: &str = "tailscale-user-name";
-pub(crate) const TAILSCALE_USER_PIC_HEADER: &str = "tailscale-user-profile-pic";
-pub(crate) const TAILSCALE_HEADERS_INFO_HEADER: &str = "tailscale-headers-info";
-
-/// Maximum byte length of a single normalized `[ui].funnel_allow_paths` entry.
 pub const MAX_FUNNEL_ALLOW_PATH_BYTES: usize = 256;
 /// Hard ceiling on total `tailscale {status,serve status} --json` probe runtime.
 pub const MAX_REMOTE_ACCESS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -58,32 +60,18 @@ pub const QR_MAX_BYTES: usize = 450;
 /// Quiet-zone border (in modules) rendered around [`render_qr_terminal`] output.
 pub const QR_QUIET_ZONE: usize = 4;
 
-const MAX_TAILSCALE_LOGIN_BYTES: usize = 254;
-const MAX_TAILSCALE_NAME_BYTES: usize = 256;
-const MAX_TAILSCALE_URL_BYTES: usize = 2048;
 const MAX_PROBE_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PERCENT_DECODE_ROUNDS: usize = 4;
 const DEFAULT_UI_PORT: u16 = 7700;
 
 // ── Funnel path validation, matching & Tailscale header hygiene ─────────────
 
-/// Returns `true` when `ip` lies in Tailscale's IPv6 ULA range (`fd7a:115c:a1e0::/48`).
-pub(crate) fn is_tailscale_ipv6_ula(ip: Ipv6Addr) -> bool {
-    let s = ip.segments();
-    s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0
-}
 
 fn is_forbidden_funnel_auth_path(path: &str) -> bool {
     let lc = path.to_ascii_lowercase();
     lc == "/api/auth" || lc.starts_with("/api/auth/")
 }
 
-fn segment_prefix_match(path: &str, prefix: &str) -> bool {
-    path == prefix
-        || path
-            .strip_prefix(prefix)
-            .is_some_and(|rest| rest.starts_with('/'))
-}
 
 /// Validates and normalizes one `[ui].funnel_allow_paths` prefix (`"/mcp"`, `"/.well-known/"`).
 ///
@@ -168,284 +156,6 @@ pub(crate) fn normalize_funnel_allow_paths(
     Ok(out)
 }
 
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn percent_decode_strict(raw: &str) -> Option<String> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hi = hex_val(*bytes.get(i + 1)?)?;
-            let lo = hex_val(*bytes.get(i + 2)?)?;
-            out.push((hi << 4) | lo);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
-fn decode_funnel_segment(seg: &str) -> Option<String> {
-    if seg.is_empty() || seg == "." || seg == ".." {
-        return None;
-    }
-    let mut cur = seg.to_string();
-    for _ in 0..MAX_PERCENT_DECODE_ROUNDS {
-        if !cur.contains('%') {
-            return Some(cur);
-        }
-        let next = percent_decode_strict(&cur)?;
-        if next.is_empty()
-            || next == "."
-            || next == ".."
-            || next.chars().any(|c| c == '/' || c == '\\' || c.is_control())
-        {
-            return None;
-        }
-        cur = next;
-    }
-    (!cur.contains('%')).then_some(cur)
-}
-
-/// Evaluates whether a request carrying `Tailscale-Funnel-Request` may proceed.
-///
-/// Fails closed unless `allow_funnel` is `true`, `allow_paths` is non-empty, `raw_path` has no
-/// traversal / empty / percent-encoded dot or slash segments, is neither `/` nor `/api/auth*`
-/// (before or after stripping `base_path`), and matches an entry on a path-segment boundary.
-pub(crate) fn is_funnel_path_allowed(
-    raw_path: &str,
-    base_path: &str,
-    allow_funnel: bool,
-    allow_paths: &[String],
-) -> bool {
-    if !allow_funnel || allow_paths.is_empty() {
-        return false;
-    }
-    if !raw_path.starts_with('/')
-        || raw_path.contains("//")
-        || raw_path
-            .chars()
-            .any(|c| c == '\\' || c == '?' || c == '#' || c.is_control())
-    {
-        return false;
-    }
-    let raw_norm = if raw_path.len() > 1 {
-        raw_path.strip_suffix('/').unwrap_or(raw_path)
-    } else {
-        raw_path
-    };
-    if raw_norm == "/" {
-        return false;
-    }
-    let mut decoded = String::with_capacity(raw_norm.len());
-    for seg in raw_norm[1..].split('/') {
-        let Some(dec) = decode_funnel_segment(seg) else {
-            return false;
-        };
-        decoded.push('/');
-        decoded.push_str(&dec);
-    }
-    if decoded == "/" || is_forbidden_funnel_auth_path(&decoded) {
-        return false;
-    }
-    if base_path.is_empty() {
-        return allow_paths
-            .iter()
-            .any(|p| segment_prefix_match(raw_norm, p) && segment_prefix_match(&decoded, p));
-    }
-    let dec_rel = strip_base_path(&decoded, base_path);
-    let raw_rel = strip_base_path(raw_norm, base_path);
-    if dec_rel.is_some_and(|r| r == "/" || is_forbidden_funnel_auth_path(r))
-        || raw_rel.is_some_and(|r| r == "/" || is_forbidden_funnel_auth_path(r))
-    {
-        return false;
-    }
-    if let (Some(rr), Some(dr)) = (raw_rel, dec_rel) {
-        return allow_paths.iter().any(|p| {
-            (segment_prefix_match(rr, p) && segment_prefix_match(dr, p))
-                || (segment_prefix_match(raw_norm, p) && segment_prefix_match(&decoded, p))
-        });
-    }
-    // Outside `base_path`, only RFC 8615 root `/.well-known/*` is mounted.
-    segment_prefix_match(raw_norm, "/.well-known")
-        && allow_paths
-            .iter()
-            .any(|p| segment_prefix_match(raw_norm, p) && segment_prefix_match(&decoded, p))
-}
-
-/// Validates and normalizes an advisory `Tailscale-User-Login` value (e.g. `alice@example.com`,
-/// `alice@github`, or a bare Headscale handle). Never used for authentication.
-pub(crate) fn sanitize_tailscale_user_login(raw: &str) -> Option<String> {
-    if raw.chars().any(char::is_control) {
-        return None;
-    }
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_TAILSCALE_LOGIN_BYTES || trimmed.contains("..") {
-        return None;
-    }
-    let valid_local = |s: &str| {
-        !s.is_empty()
-            && !s.starts_with('.')
-            && !s.ends_with('.')
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-'))
-    };
-    if let Some((local, domain)) = trimmed.split_once('@') {
-        if !valid_local(local) || domain.is_empty() || domain.contains('@') {
-            return None;
-        }
-        let domain_ok = domain.split('.').all(|lbl| {
-            !lbl.is_empty()
-                && lbl.len() <= 63
-                && !lbl.starts_with('-')
-                && !lbl.ends_with('-')
-                && lbl.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        });
-        domain_ok.then(|| trimmed.to_string())
-    } else {
-        valid_local(trimmed).then(|| trimmed.to_string())
-    }
-}
-
-fn single_header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    let mut vals = headers.get_all(name).iter();
-    let first = vals.next()?;
-    if vals.next().is_some() {
-        return None;
-    }
-    first.to_str().ok()
-}
-
-fn is_valid_tailscale_meta_url(raw: &str) -> bool {
-    if raw.chars().any(char::is_control) {
-        return false;
-    }
-    let t = raw.trim();
-    if t.is_empty() || t.len() > MAX_TAILSCALE_URL_BYTES || t.chars().any(char::is_whitespace) {
-        return false;
-    }
-    t.parse::<Uri>().ok().is_some_and(|u| {
-        matches!(u.scheme_str(), Some(s) if s.eq_ignore_ascii_case("https") || s.eq_ignore_ascii_case("http"))
-            && u.authority().is_some_and(|a| !a.host().is_empty() && !a.as_str().contains('@'))
-    })
-}
-
-/// Drops all `Tailscale-User-*` and `Tailscale-Headers-Info` headers unconditionally.
-pub(crate) fn strip_tailscale_identity_headers(headers: &mut HeaderMap) {
-    let drop_names: Vec<HeaderName> = headers
-        .keys()
-        .filter(|k| {
-            let s = k.as_str();
-            s.starts_with("tailscale-user-") || s == TAILSCALE_HEADERS_INFO_HEADER
-        })
-        .cloned()
-        .collect();
-    for name in drop_names {
-        headers.remove(&name);
-    }
-}
-
-/// Validates `Tailscale-User-*` and `Tailscale-Headers-Info` supplied by a trusted proxy,
-/// dropping duplicate, control-character, non-UTF-8, oversized, or malformed values.
-pub(crate) fn sanitize_trusted_tailscale_headers(headers: &mut HeaderMap) {
-    if headers.contains_key(TAILSCALE_USER_LOGIN_HEADER) {
-        let clean = single_header_str(headers, TAILSCALE_USER_LOGIN_HEADER)
-            .and_then(sanitize_tailscale_user_login)
-            .and_then(|s| HeaderValue::from_str(&s).ok());
-        match clean {
-            Some(hv) => {
-                headers.insert(HeaderName::from_static(TAILSCALE_USER_LOGIN_HEADER), hv);
-            }
-            None => {
-                headers.remove(TAILSCALE_USER_LOGIN_HEADER);
-            }
-        }
-    }
-    if headers.contains_key(TAILSCALE_USER_NAME_HEADER) {
-        let ok = single_header_str(headers, TAILSCALE_USER_NAME_HEADER).is_some_and(|s| {
-            let t = s.trim();
-            !t.is_empty() && t.len() <= MAX_TAILSCALE_NAME_BYTES && !s.chars().any(char::is_control)
-        });
-        if !ok {
-            headers.remove(TAILSCALE_USER_NAME_HEADER);
-        }
-    }
-    for name in [TAILSCALE_USER_PIC_HEADER, TAILSCALE_HEADERS_INFO_HEADER] {
-        if headers.contains_key(name)
-            && !single_header_str(headers, name).is_some_and(is_valid_tailscale_meta_url)
-        {
-            headers.remove(name);
-        }
-    }
-    let bad_extra: Vec<HeaderName> = headers
-        .keys()
-        .filter(|k| {
-            k.as_str().starts_with("tailscale-user-")
-                && !headers
-                    .get_all(*k)
-                    .iter()
-                    .all(|v| v.to_str().is_ok_and(|s| !s.chars().any(char::is_control)))
-        })
-        .cloned()
-        .collect();
-    for name in bad_extra {
-        headers.remove(&name);
-    }
-}
-
-/// Extracts the sanitized advisory `Tailscale-User-Login` strictly when `trusted_proxy` is `true`.
-pub(crate) fn extract_trusted_tailscale_login(
-    headers: &HeaderMap,
-    trusted_proxy: bool,
-) -> Option<String> {
-    if !trusted_proxy {
-        return None;
-    }
-    single_header_str(headers, TAILSCALE_USER_LOGIN_HEADER).and_then(sanitize_tailscale_user_login)
-}
-
-/// Injects `[ui].allow_funnel` and `[ui].funnel_allow_paths` into the `SettingsCatalog` `ui`
-/// section schema without growing `ui/src/api_settings.rs` (`ui_domain_api_loc`).
-pub(crate) fn with_tailscale_ui_schema(mut schema: Value) -> Value {
-    if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
-        props.insert(
-            "allow_funnel".into(),
-            json!({
-                "type": "boolean",
-                "default": false,
-                "title": "Allow scoped Tailscale Funnel",
-                "description": "Permit requests carrying Tailscale-Funnel-Request strictly on normalized prefixes in ui.funnel_allow_paths (default false rejects all Funnel requests with 403; / and /api/auth/* remain blocked).",
-                "x-reload": "restart",
-                "x-door": "one-way",
-                "x-advanced": true
-            }),
-        );
-        props.insert(
-            "funnel_allow_paths".into(),
-            json!({
-                "type": "array",
-                "items": { "type": "string", "minLength": 2, "maxLength": MAX_FUNNEL_ALLOW_PATH_BYTES },
-                "default": [],
-                "title": "Tailscale Funnel allowlist paths",
-                "description": "Normalized '/' path prefixes matched on segment boundaries (e.g. /.well-known or /mcp) when ui.allow_funnel is true; rejects /, dot-segments, percent-encoding, and /api/auth/*.",
-                "x-reload": "restart",
-                "x-door": "one-way",
-                "x-advanced": true
-            }),
-        );
-    }
-    schema
-}
 
 /// Builds the unified `<base>/pair#code=<qr_code>` URL for `https://` and loopback `http://`
 /// origins (matching `mobile/src/pairing.ts` and `imp_ui_device` `Secure` cookie rules).
@@ -463,206 +173,6 @@ pub(crate) fn build_web_pair_url(base_url: &str, qr_code: &str) -> Option<String
     }
     let clean = base_url.trim_end_matches('/');
     Some(format!("{clean}/pair#code={qr_code}"))
-}
-
-// ── Unified `/pair` page & `POST /api/auth/pair/web` ────────────────────────
-
-const PAIR_HTML: &str = r##"<!doctype html>
-<html lang="en" data-theme="terminal-one-dark" data-scheme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="color-scheme" content="dark"><meta name="theme-color" content="#282c34"><meta name="referrer" content="no-referrer">
-<title>Pair Device — __IMP_DISPLAY_NAME__</title>
-<link rel="manifest" href="__IMP_BASE_PATH__/manifest.webmanifest">
-<link rel="icon" href="__IMP_BASE_PATH__/favicon.svg?v=__IMP_LOGO_V__" type="image/svg+xml" sizes="any">
-<link rel="apple-touch-icon" href="__IMP_BASE_PATH__/apple-touch-icon.png?v=__IMP_LOGO_V__" sizes="180x180">
-<script nonce="__IMP_NONCE__">(function(){try{var r=document.documentElement,s='';try{s=localStorage.getItem('imp:theme')||'';}catch(e){}var t=s.trim(),d=t==='light'||t==='dark'?{theme:'default',scheme:t}:(t?JSON.parse(t):{});if(d&&typeof d==='object'){var id=typeof d.theme==='string'?d.theme:d.id;if(typeof id==='string'&&/^[a-z][a-z0-9-]{1,31}$/.test(id))r.setAttribute('data-theme',id);var sc=d.scheme||d.colorScheme;if(sc==='light'||sc==='dark'){r.setAttribute('data-scheme',sc);}else if(t){r.removeAttribute('data-scheme');}else{r.setAttribute('data-scheme','dark');}}}catch(e){}})();</script>
-<style id="imp-tokens-css" nonce="__IMP_NONCE__">/*__IMP_THEME_CSS__*/</style>
-<style id="imp-pair-css" nonce="__IMP_NONCE__">
-  :root { color-scheme: light dark; }
-  html[data-scheme="dark"] { color-scheme: dark; }
-  html[data-scheme="light"] { color-scheme: light; }
-  body { margin: 0; min-block-size: 100vh; display: grid; place-items: center; font: 14px/1.45 var(--imp-font-sans, ui-monospace, monospace); background: var(--imp-bg, #21252b); color: var(--imp-fg, #f1f3f8); padding: 16px; box-sizing: border-box; }
-  .card { inline-size: min(400px, 100%); padding: 20px; border-radius: var(--imp-radius-lg, 4px); background: var(--imp-surface-1, #282c34); border: 1px solid var(--imp-border, #424854); box-sizing: border-box; }
-  h1 { margin: 0 0 6px; font-size: 17px; overflow-wrap: anywhere; }
-  p { margin: 0 0 12px; font-size: 13px; color: var(--imp-fg-muted, #5c5c66); line-height: 1.45; }
-  .origin { display: block; margin-block-end: 12px; padding: 8px 10px; border-radius: var(--imp-radius-sm, 6px); background: var(--imp-surface-2, rgba(0,0,0,0.04)); border: 1px solid var(--imp-border, #424854); font-family: var(--imp-font-mono, ui-monospace, monospace); font-size: 12px; color: var(--imp-fg, #f1f3f8); overflow-wrap: anywhere; }
-  .hint { margin-block-start: 12px; padding: 8px 10px; border-radius: var(--imp-radius-sm, 6px); background: var(--imp-surface-2, rgba(0,0,0,0.04)); font-size: 12px; color: var(--imp-fg-muted, #5c5c66); line-height: 1.45; }
-  label { display: block; margin-block-end: 4px; font-size: 12px; color: var(--imp-fg-muted, #5c5c66); }
-  code { font-family: var(--imp-font-mono, ui-monospace, monospace); font-size: 11.5px; color: var(--imp-fg, #f1f3f8); }
-  input { inline-size: 100%; box-sizing: border-box; min-block-size: 44px; padding: 8px 10px; border-radius: var(--imp-radius-sm, 6px); border: 1px solid var(--imp-border, #424854); background: var(--imp-bg, #21252b); color: var(--imp-fg, #f1f3f8); margin-block-end: 12px; font: inherit; }
-  #pair-code { font-family: var(--imp-font-mono, ui-monospace, monospace); letter-spacing: 0.08em; }
-  button, .btn-link { display: inline-flex; align-items: center; justify-content: center; inline-size: 100%; box-sizing: border-box; min-block-size: 44px; padding: 8px 12px; border-radius: var(--imp-radius-sm, 6px); font: inherit; font-weight: 600; text-decoration: none; cursor: pointer; }
-  button[type="submit"] { border: 0; background: var(--imp-accent, #1e62d0); color: var(--imp-accent-fg, #ffffff); }
-  button:disabled { opacity: 0.6; cursor: wait; }
-  .btn-link { margin-block-start: 8px; border: 1px solid var(--imp-border, #424854); background: var(--imp-surface-2, rgba(0,0,0,0.04)); color: var(--imp-fg, #f1f3f8); }
-  input:focus-visible, button:focus-visible, .btn-link:focus-visible { outline: 2px solid var(--imp-focus-ring, var(--imp-accent, #1e62d0)); outline-offset: 2px; }
-  [hidden] { display: none; }
-  #err { color: var(--imp-danger, #c62828); font-size: 12px; min-block-size: 16px; margin-block-start: 10px; }
-</style></head>
-<body data-base-path="__IMP_BASE_PATH__" data-instance-id="__IMP_INSTANCE_ID__" data-server-url="__IMP_SERVER_URL__" data-query-rejected="__IMP_QUERY_REJECTED__">
-<form class="card" id="pair-form" novalidate>
-<h1>Connect to __IMP_DISPLAY_NAME__</h1>
-<p>Confirm this server origin before pairing your device.</p>
-<code class="origin" id="pair-origin">__IMP_SERVER_URL__</code>
-<p id="code-ready" hidden>One-time pairing code loaded from link. Ready to connect.</p>
-<div id="code-wrap">
-<label for="pair-code">Pairing code</label>
-<input id="pair-code" type="text" placeholder="K7M4-P9Q2" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" maxlength="64" />
-</div>
-<label for="device-label">Device label</label>
-<input id="device-label" type="text" maxlength="128" autocomplete="off" />
-<button type="submit" id="connect-btn">Connect This Browser</button>
-<a class="btn-link" id="open-app" rel="noreferrer" hidden>Open in Impromptu App</a>
-<div id="err" role="alert" aria-live="polite">__IMP_INITIAL_ERR__</div>
-<div class="hint">iOS PWA: tap Share &rarr; Add to Home Screen before connecting, then enter the 8-character <code>imp pair</code> code on first launch (iOS isolates Home Screen storage from Safari).</div>
-</form>
-<script nonce="__IMP_NONCE__">
-(function(){
-  var body = document.body;
-  var base = body.getAttribute('data-base-path') || '';
-  var iid = body.getAttribute('data-instance-id') || '';
-  var serverUrl = body.getAttribute('data-server-url') || (location.origin + base);
-  var originEl = document.getElementById('pair-origin');
-  if (originEl && !originEl.textContent) originEl.textContent = serverUrl;
-  var queryRejected = body.getAttribute('data-query-rejected') === '1';
-  var rawHash = location.hash || '';
-  var rawSearch = location.search || '';
-  try { history.replaceState(null, '', base + '/pair'); } catch (e) {}
-
-  function detectDevice() {
-    var ua = navigator.userAgent || '';
-    var standalone = !!(navigator.standalone || (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches));
-    if (/iPhone/i.test(ua)) return standalone ? ['iPhone Home Screen', 'ios_pwa'] : [/Safari/i.test(ua) && !/CriOS|FxiOS/i.test(ua) ? 'iPhone Safari' : 'iPhone Browser', 'ios_web'];
-    if (/iPad/i.test(ua)) return standalone ? ['iPad Home Screen', 'ios_pwa'] : [/Safari/i.test(ua) && !/CriOS|FxiOS/i.test(ua) ? 'iPad Safari' : 'iPad Browser', 'ios_web'];
-    if (/Android/i.test(ua)) return standalone ? ['Android PWA', 'android_pwa'] : [/Chrome/i.test(ua) ? 'Android Chrome' : 'Android Browser', 'android_web'];
-    if (/Macintosh|Mac OS X/i.test(ua)) return ['Mac Browser', 'macos_web'];
-    if (/Windows/i.test(ua)) return ['Windows Browser', 'windows_web'];
-    if (/Linux/i.test(ua)) return ['Linux Browser', 'linux_web'];
-    return ['Web Browser', 'web'];
-  }
-
-  var det = detectDevice();
-  var labelEl = document.getElementById('device-label');
-  var codeEl = document.getElementById('pair-code');
-  var codeWrap = document.getElementById('code-wrap');
-  var readyEl = document.getElementById('code-ready');
-  var appLink = document.getElementById('open-app');
-  var btn = document.getElementById('connect-btn');
-  var errEl = document.getElementById('err');
-  labelEl.value = det[0];
-
-  var pendingCode = '';
-  function validCode(c) {
-    return /^[A-Za-z0-9_-]{22}$/.test(c) || /^[0-9A-Za-z]{8}$/.test(c.replace(/[-\s]/g, ''));
-  }
-  function activeCode() {
-    return pendingCode || codeEl.value.trim();
-  }
-  function syncAppLink() {
-    var c = activeCode();
-    if (validCode(c)) {
-      var uri = 'impromptu://pair?v=1&url=' + encodeURIComponent(serverUrl) + '&code=' + encodeURIComponent(c);
-      if (iid) uri += '&iid=' + encodeURIComponent(iid);
-      appLink.setAttribute('href', uri);
-      appLink.hidden = false;
-    } else {
-      appLink.removeAttribute('href');
-      appLink.hidden = true;
-    }
-  }
-
-  if (queryRejected || /(?:^|[?&])(?:code|token)(?:=|$)/i.test(rawSearch)) {
-    errEl.textContent = 'Pairing codes in the URL query string are rejected. Run imp pair for a fresh code.';
-    codeWrap.hidden = false;
-  } else if (rawHash.indexOf('#code=') === 0) {
-    var cand = rawHash.slice(6);
-    if (validCode(cand)) {
-      pendingCode = cand;
-      readyEl.hidden = false;
-      codeWrap.hidden = true;
-    } else {
-      errEl.textContent = 'Invalid pairing link fragment. Enter a fresh 8-character code from imp pair.';
-    }
-  }
-  rawHash = '';
-  rawSearch = '';
-  syncAppLink();
-
-  codeEl.addEventListener('input', function(e) {
-    if (e && e.isComposing) return;
-    pendingCode = '';
-    var v = codeEl.value;
-    if (/^[0-9A-Za-z -]*$/.test(v) && v.replace(/[-\s]/g, '').length <= 8 && v.length <= 10) {
-      var compact = v.replace(/[-\s]/g, '').toUpperCase();
-      codeEl.value = compact.length > 4 ? compact.slice(0, 4) + '-' + compact.slice(4) : compact;
-    }
-    syncAppLink();
-  });
-
-  document.getElementById('pair-form').addEventListener('submit', async function(e) {
-    e.preventDefault();
-    errEl.textContent = '';
-    var code = activeCode();
-    if (!code) {
-      errEl.textContent = 'Enter the 8-character pairing code from imp pair.';
-      codeWrap.hidden = false;
-      codeEl.focus();
-      return;
-    }
-    btn.disabled = true;
-    btn.textContent = 'Connecting...';
-    try {
-      var r = await fetch('__IMP_BASE_PATH__/api/auth/pair/web', {
-        method: 'POST',
-        credentials: 'same-origin',
-        cache: 'no-store',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          code: code,
-          device_label: labelEl.value.trim() || det[0],
-          platform: det[1]
-        })
-      });
-      if (r.ok) {
-        pendingCode = '';
-        codeEl.value = '';
-        location.replace('__IMP_BASE_PATH__/');
-        return;
-      }
-      var msg = 'Pairing failed. Run imp pair for a fresh code.';
-      try {
-        var data = await r.json();
-        if (data && typeof data.error === 'string' && data.error) msg = data.error;
-      } catch (je) {}
-      errEl.textContent = msg;
-      if (pendingCode && r.status !== 429 && r.status < 500) {
-        pendingCode = '';
-        readyEl.hidden = true;
-        codeWrap.hidden = false;
-        syncAppLink();
-      }
-    } catch (ne) {
-      errEl.textContent = 'Could not reach server. Check your connection and try again.';
-    } finally {
-      btn.disabled = false;
-      btn.textContent = 'Connect This Browser';
-    }
-  });
-})();
-</script></body></html>"##;
-
-fn escape_html(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 pub(crate) fn has_forbidden_pair_query_param(query: Option<&str>) -> bool {
@@ -692,215 +202,6 @@ pub(crate) fn has_forbidden_pair_query_param(query: Option<&str>) -> bool {
         }
     }
     false
-}
-
-fn build_pair_csp(nonce: &CspNonce) -> String {
-    format!(
-        "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; \
-img-src 'self'; manifest-src 'self'; connect-src 'self'; base-uri 'none'; \
-form-action 'self'; frame-ancestors 'none'; object-src 'none'"
-    )
-}
-
-pub(crate) fn routes(state: AppState) -> Router {
-    Router::new()
-        .route("/pair", get(handle_get_pair))
-        .route("/api/auth/pair/web", post(handle_post_pair_web))
-        .route("/api/auth/remote-access", get(handle_get_remote_access))
-        .with_state(state)
-        .layer(DefaultBodyLimit::max(MAX_AUTH_BODY_BYTES))
-}
-
-async fn handle_get_pair(
-    State(state): State<AppState>,
-    trusted_proxy: Option<Extension<TrustedProxy>>,
-    headers: HeaderMap,
-    OriginalUri(uri): OriginalUri,
-) -> Response {
-    if let Err(err) = require_device_store(&state) {
-        let mut resp = err.into_response();
-        resp.headers_mut()
-            .insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
-        return resp;
-    }
-    let query_rejected = has_forbidden_pair_query_param(uri.query());
-    let nonce = match CspNonce::generate() {
-        Ok(n) => n,
-        Err(_) => {
-            return ApiErr(StatusCode::INTERNAL_SERVER_ERROR, "failed to generate CSP nonce".into())
-                .into_response();
-        }
-    };
-    let csp = build_pair_csp(&nonce);
-    let Ok(csp_hv) = HeaderValue::from_str(&csp) else {
-        return ApiErr(StatusCode::INTERNAL_SERVER_ERROR, "invalid CSP header".into())
-            .into_response();
-    };
-    let is_trusted = trusted_proxy.is_some_and(|Extension(tp)| tp.0);
-    let req_url = resolve_request_origin_with(&headers, is_trusted)
-        .ok()
-        .map(|origin| format!("{origin}{}", state.cfg.base_path));
-    let server_url = req_url
-        .as_deref()
-        .or(state.cfg.public_url.as_deref())
-        .unwrap_or("");
-    let display_name = state.cfg.instance_name.as_deref().unwrap_or("Impromptu");
-    let logo_v = crate::logo::resolve_server_logo_colors(&state.cfg).cache_key();
-    let overlay = UiAssetOverlay::from_config(&state.cfg);
-    let theme_css = read_theme_css(&overlay);
-    let nonce_str = nonce.to_string();
-    let initial_err = if query_rejected {
-        "Pairing codes in the URL query string are rejected. Run imp pair for a fresh code."
-    } else {
-        ""
-    };
-    let html = PAIR_HTML
-        .replace("__IMP_NONCE__", &nonce_str)
-        .replace("__IMP_BASE_PATH__", &state.cfg.base_path)
-        .replace("__IMP_LOGO_V__", &logo_v)
-        .replace("__IMP_INSTANCE_ID__", &escape_html(&state.instance_id))
-        .replace("__IMP_QUERY_REJECTED__", if query_rejected { "1" } else { "0" })
-        .replace("__IMP_INITIAL_ERR__", initial_err)
-        .replacen("/*__IMP_THEME_CSS__*/", &theme_css.replace("</", "<\\/"), 1)
-        .replace("__IMP_SERVER_URL__", &escape_html(server_url))
-        .replace("__IMP_DISPLAY_NAME__", &escape_html(display_name));
-    let status = if query_rejected { StatusCode::BAD_REQUEST } else { StatusCode::OK };
-    let mut resp = (status, html).into_response();
-    let h = resp.headers_mut();
-    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
-    h.insert(header::CONTENT_SECURITY_POLICY, csp_hv);
-    resp
-}
-
-fn verify_pair_web_csrf_and_media(
-    headers: &HeaderMap,
-    allow_remote: bool,
-    trusted_proxy: bool,
-) -> Result<(), ApiErr> {
-    for raw in headers.get_all("sec-fetch-site") {
-        let Ok(val) = raw.to_str() else {
-            return Err(ApiErr(StatusCode::FORBIDDEN, "forbidden cross-site pairing request".into()));
-        };
-        if val.trim().eq_ignore_ascii_case("cross-site") {
-            return Err(ApiErr(StatusCode::FORBIDDEN, "forbidden cross-site pairing request".into()));
-        }
-    }
-    let Some(raw_origin) = parse_single_origin_header(headers).ok().flatten() else {
-        return Err(ApiErr(
-            StatusCode::FORBIDDEN,
-            "same-origin Origin header is required for web pairing".into(),
-        ));
-    };
-    let norm_origin = validate_cors_origin(raw_origin)
-        .ok()
-        .filter(|o| o.starts_with("http://") || o.starts_with("https://"))
-        .ok_or_else(|| ApiErr(StatusCode::FORBIDDEN, "forbidden cross-origin request".into()))?;
-    let origin_host = norm_origin
-        .parse::<Uri>()
-        .ok()
-        .and_then(|u| authority_host(u.authority()?.as_str()))
-        .ok_or_else(|| ApiErr(StatusCode::FORBIDDEN, "forbidden cross-origin request".into()))?;
-    let expected_origin = resolve_request_origin_with(headers, trusted_proxy)
-        .map_err(|_| ApiErr(StatusCode::FORBIDDEN, "forbidden cross-origin request".into()))?;
-    if !is_allowed_origin_host(&origin_host, headers, allow_remote, trusted_proxy)
-        || norm_origin != expected_origin
-    {
-        return Err(ApiErr(StatusCode::FORBIDDEN, "forbidden cross-origin request".into()));
-    }
-    let is_json = single_header_str(headers, header::CONTENT_TYPE.as_str()).is_some_and(|ct| {
-        ct.split(';')
-            .next()
-            .is_some_and(|m| m.trim().eq_ignore_ascii_case("application/json"))
-    });
-    if !is_json {
-        return Err(ApiErr(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "Content-Type must be application/json".into(),
-        ));
-    }
-    Ok(())
-}
-
-#[derive(Deserialize)]
-struct PairWebReq {
-    code: String,
-    #[serde(default)]
-    device_label: Option<String>,
-    #[serde(default)]
-    platform: Option<String>,
-    #[serde(default)]
-    app_version: Option<String>,
-}
-
-async fn handle_post_pair_web(
-    State(state): State<AppState>,
-    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
-    trusted_proxy: Option<Extension<TrustedProxy>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let store = match require_device_store(&state) {
-        Ok(s) => s,
-        Err(e) => return e.into_response(),
-    };
-    let is_trusted = trusted_proxy.is_some_and(|Extension(tp)| tp.0);
-    if let Err(e) = verify_pair_web_csrf_and_media(&headers, state.cfg.allow_remote, is_trusted) {
-        return e.into_response();
-    }
-    let Ok(req) = serde_json::from_slice::<PairWebReq>(&body) else {
-        return ApiErr::bad("invalid web pairing request JSON").into_response();
-    };
-    let peer_ip = connect_info.map(|Extension(ci)| ci.0.ip());
-    let client_ip = client_ip_from_request(peer_ip, &headers, is_trusted, &state.cfg.trusted_proxies)
-        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-    let tailscale_login = extract_trusted_tailscale_login(&headers, is_trusted);
-    let input = PairExchangeInput {
-        code: req.code,
-        device_label: req.device_label,
-        platform: req.platform.or_else(|| Some("web".into())),
-        app_version: req.app_version,
-    };
-    let out = match blocking(move || Ok(store.exchange_web_pairing(input, client_ip, tailscale_login)))
-        .await
-    {
-        Ok(Ok(o)) => o,
-        Ok(Err(e)) => return e.into_http_response(),
-        Err(e) => return e.into_response(),
-    };
-    let secure = should_set_device_cookie_secure(&headers, is_trusted, peer_ip);
-    let cookie = device_cookie_header(
-        &out.session_token,
-        out.expires_in,
-        secure,
-        false,
-        &state.cfg.base_path,
-    );
-    let mut resp = json_ok(
-        StatusCode::OK,
-        json!({
-            "ok": true,
-            "device_id": out.device_id,
-            "principal": out.principal,
-            "scopes": out.scopes,
-            "expires_in": out.expires_in,
-            "expires_at_ms": out.expires_at_ms,
-        }),
-    );
-    resp.headers_mut()
-        .insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
-    if let Ok(hv) = HeaderValue::from_str(&cookie) {
-        resp.headers_mut().append(header::SET_COOKIE, hv);
-    }
-    if has_named_cookie(&headers, SESSION_COOKIE_NAME) {
-        let sess_sec = should_set_session_cookie_secure(&headers, is_trusted);
-        let clear = session_cookie_header("", 0, sess_sec, true, &state.cfg.base_path);
-        if let Ok(hv) = HeaderValue::from_str(&clear) {
-            resp.headers_mut().append(header::SET_COOKIE, hv);
-        }
-    }
-    resp
 }
 
 // ── Read-only Tailscale remote-access probe (`GET /api/auth/remote-access`) ─
@@ -1377,10 +678,10 @@ async fn run_tailscale_json(
         return Err(ProbeCmdErr::TimedOut);
     }
     let mut cmd = Command::new(bin);
-    scrub_std_child_env(&mut cmd, &[]);
+    scrub_std_child_env(&mut cmd);
     cmd.args(args);
-    match run_command_pgid(cmd, None, budget, cancel).await {
-        Ok(CommandRunOutcome::Exited { code: 0, stdout, .. })
+    match run_command_pgid(cmd, budget, cancel).await {
+        Ok(CommandRunOutcome::Exited { code: 0, stdout })
             if stdout.len() <= MAX_PROBE_OUTPUT_BYTES =>
         {
             Ok(stdout)
@@ -1443,80 +744,6 @@ pub async fn probe_remote_access(
             }
         };
     classify_running_with_serve(opts, &status_bytes, &serve_bytes, now_ms)
-}
-
-async fn handle_get_remote_access(
-    State(state): State<AppState>,
-    auth_ctx: Option<Extension<AuthContext>>,
-    headers: HeaderMap,
-) -> Response {
-    let auth_required = is_auth_required(&state);
-    if auth_required && auth_ctx.is_none() {
-        let mut resp = ApiErr(StatusCode::UNAUTHORIZED, "unauthorized".into()).into_response();
-        resp.headers_mut()
-            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-        return resp;
-    }
-    if let Some(Extension(AuthContext::Device(ref dev))) = auth_ctx {
-        if !dev.has_scope(DeviceScope::Owner) {
-            return ApiErr(
-                StatusCode::FORBIDDEN,
-                "permission denied: owner scope required to inspect remote access".into(),
-            )
-            .into_response();
-        }
-    }
-    if is_settings_request_tainted(&state, &headers) {
-        return ApiErr(
-            StatusCode::FORBIDDEN,
-            "permission denied: untrusted or tainted request cannot inspect remote access".into(),
-        )
-        .into_response();
-    }
-    let caller = match resolve_http_caller(&headers) {
-        Ok(c) => c,
-        Err(e) => return e.into_response(),
-    };
-    if !is_direct_human_caller(&caller, &headers) {
-        return ApiErr(
-            StatusCode::FORBIDDEN,
-            "permission denied: only direct human callers may inspect remote access".into(),
-        )
-        .into_response();
-    }
-    let act = state.active.borrow().clone();
-    if let Err(e) = crate::api::require_ui_roster_admin(&state.cfg, &act.store, false, &caller) {
-        return ApiErr(StatusCode::FORBIDDEN, e.1).into_response();
-    }
-
-    let trusted_proxies_configured = state.cfg.trusted_proxies.iter().any(|cidr| {
-        cidr.contains(IpAddr::V4(Ipv4Addr::LOCALHOST))
-            || cidr.contains(IpAddr::V6(Ipv6Addr::LOCALHOST))
-    });
-    let opts = RemoteAccessProbeOptions {
-        tailscale_bin: state.cfg.tailscale_bin.clone(),
-        listen_port: if state.listen_port > 0 {
-            state.listen_port
-        } else if state.cfg.port > 0 {
-            state.cfg.port
-        } else {
-            DEFAULT_UI_PORT
-        },
-        base_path: state.cfg.base_path.clone(),
-        public_url: state.cfg.public_url.clone(),
-        device_auth: state.cfg.device_auth,
-        auth_configured: auth_required,
-        trusted_proxies_configured,
-        allow_funnel: state.cfg.allow_funnel,
-        funnel_allow_paths: state.cfg.funnel_allow_paths.clone(),
-        timeout: MAX_REMOTE_ACCESS_PROBE_TIMEOUT,
-    };
-    let status = probe_remote_access(&opts, Some(&state.stop)).await;
-    let mut resp = json_ok(StatusCode::OK, status);
-    let h = resp.headers_mut();
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
-    h.insert(header::VARY, HeaderValue::from_static("Cookie, Authorization"));
-    resp
 }
 
 // ── Zero-dep ISO/IEC 18004 QR encoder (byte mode, ECC-M, versions 1-16) ─────
@@ -1786,7 +1013,7 @@ fn qr_draw_function_patterns(version: usize, size: usize) -> (Vec<u8>, Vec<bool>
 }
 
 /// Encodes UTF-8 `text` as an ISO/IEC 18004 byte-mode ECC-M QR matrix (versions 1-16, up to
-/// [`QR_MAX_BYTES`] bytes). Matches `plugins/workbench/ui/settings.ts` `encodeQrMatrix` 1:1 and
+/// [`QR_MAX_BYTES`] bytes). Matches `packages/workbench/ui/settings.ts` `encodeQrMatrix` 1:1 and
 /// never echoes `text` in error messages.
 pub fn encode_qr(text: &str) -> Result<QrMatrix, String> {
     let bytes = text.as_bytes();
@@ -1963,6 +1190,26 @@ pub fn render_qr_terminal(qr: &QrMatrix) -> String {
     out
 }
 
+/// Renders `qr` as pure 7-bit ANSI-free ASCII (`"##"` light, `"  "` dark, 2 columns per module
+/// for ~1:1 monospace aspect ratio) with a symmetric [`QR_QUIET_ZONE`]-module light border
+/// (`2 * QR_QUIET_ZONE` columns horizontally, `QR_QUIET_ZONE` rows vertically).
+pub fn render_qr_ascii(qr: &QrMatrix) -> String {
+    let total = qr.size + 2 * QR_QUIET_ZONE;
+    let mut out = String::with_capacity(total * (total * 2 + 1));
+    for y in 0..total {
+        for x in 0..total {
+            let is_light = x < QR_QUIET_ZONE
+                || y < QR_QUIET_ZONE
+                || x >= QR_QUIET_ZONE + qr.size
+                || y >= QR_QUIET_ZONE + qr.size
+                || !qr.is_dark(x - QR_QUIET_ZONE, y - QR_QUIET_ZONE);
+            out.push_str(if is_light { "##" } else { "  " });
+        }
+        out.push('\n');
+    }
+    out
+}
+
 // ── Offline `DeviceAuthStore` helpers (reusable by `imp pair`) ──────────────
 
 /// Handle to a verified `0700` `auth_dir`, its persistent `instance_id`, and its `0600`
@@ -1995,6 +1242,11 @@ impl OfflineDeviceStore {
             base_url: req.base_url,
             instance_id: self.instance_id.clone(),
         })
+    }
+
+    /// Returns a secret-free status snapshot for `pairing_id` (reloading from disk if changed).
+    pub fn pairing_status(&self, pairing_id: &str) -> Result<PairingStatus, DeviceAuthError> {
+        self.store.pairing_status(pairing_id)
     }
 
     /// Lists scrubbed metadata for all paired devices (active and revoked).

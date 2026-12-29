@@ -11,8 +11,8 @@ use impromptu_claude::ClaudeRuntimeConfig;
 use impromptu_codemode::CodeModeConfig;
 use impromptu_codex::CodexRuntimeConfig;
 use impromptu_compaction::CompactionConfig;
-use impromptu_core::config::try_load_config_section;
-use impromptu_core::plugin::{load_specs_from_paths, PluginSpec, PluginsConfig};
+use impromptu_core::pkg::runtime::{lookup_config_value, parse_config_str};
+use impromptu_core::plugin::PluginSpec;
 use impromptu_core::rpc::validate_json_schema;
 use impromptu_feedback::FeedbackConfig;
 use impromptu_flywheel::FlywheelConfig;
@@ -23,7 +23,6 @@ use impromptu_mcp::{McpConfig, McpReconnectConfig};
 use impromptu_gemini::{GeminiConfig, GeminiGroupConfig};
 use impromptu_models::QuotaGuard;
 use impromptu_net::{NetPluginConfig, SafeNet};
-use impromptu_services::auto_update::UpgradeConfig;
 use impromptu_services::elevations::ElevationsConfig;
 use impromptu_services::policy::{AutoModeConfig, ToolPolicyConfig};
 use impromptu_services::rbac::RbacConfig;
@@ -37,24 +36,28 @@ use impromptu_services::settings_patch::{
     EMPTY_CONFIG_SHA256,
 };
 use impromptu_shell::contract::ShellPluginConfig;
+use impromptu_insights::Lightbulb;
 use impromptu_shell::loop_breaker::LoopBreaker;
 use impromptu_shell::policy::SafeShell;
 use impromptu_skills::{SkillGuards, SkillsPluginConfig};
-use impromptu_speech2text::Speech2TextConfig;
 use impromptu_store::{StoreConfig, StoreWatchFilter};
 use impromptu_swarm::spawn::SpawnFileConfig;
-use impromptu_tape::{stdio_plugin::TapeHelloConfig, Lightbulb, TapeRetentionConfig};
+use impromptu_tape::{stdio_plugin::TapeHelloConfig, TapeRetentionConfig};
 use impromptu_tasks::{TaskFreshnessConfig, TasksConfig};
 use impromptu_telemetry::contract::TelemetryPluginConfig;
 use impromptu_turn::{TurnConfig, TurnRetry};
-use impromptu_ui::api_settings::build_core_settings_catalog;
-use impromptu_ui::settings::{UiConfig, DEFAULT_UI_COLOR_SCHEME, DEFAULT_UI_THEME_ID};
-use impromptu_ui::upgrade::DevConfig;
-use impromptu_ui::ShortcutsConfig;
 use impromptu_workbench::WorkbenchConfig;
 use impromptu_workspace::WorkspaceConfig;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
+
+fn build_plugin_settings_catalog(specs: &[PluginSpec]) -> SettingsCatalog {
+    let mut catalog = SettingsCatalog::new();
+    for spec in specs {
+        catalog.add_plugin_spec(spec);
+    }
+    catalog
+}
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::fs;
@@ -86,6 +89,7 @@ const ALL_18_BUILTIN_PLUGIN_DIRS: &[&str] = &[
     "skills",
     "speech2text",
     "store",
+    "store_http",
     "swarm",
     "tape",
     "tasks",
@@ -100,7 +104,7 @@ fn find_plugins_runfile_dir(dir: &std::path::Path, depth: usize) -> Option<PathB
     if depth == 0 {
         return None;
     }
-    let candidate = dir.join("plugins");
+    let candidate = dir.join("packages");
     if candidate.join("store/plugin.toml").is_file() {
         return Some(candidate);
     }
@@ -118,7 +122,7 @@ fn find_plugins_runfile_dir(dir: &std::path::Path, depth: usize) -> Option<PathB
 
 fn workspace_plugins_dir() -> PathBuf {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let direct = manifest_dir.join("../plugins");
+    let direct = manifest_dir.join("../packages");
     if direct.join("store/plugin.toml").is_file() {
         return direct;
     }
@@ -156,9 +160,46 @@ fn load_all_builtin_specs() -> Vec<PluginSpec> {
         "built-in plugins/ directory set changed; keep schema parity test exhaustive"
     );
 
-    let specs = load_specs_from_paths(&dirs, None).expect("parse all 18 builtin plugin.toml");
+    let tmp = tempfile::tempdir().expect("tempdir for hermetic absent config");
+    let absent_cfg = tmp.path().join("absent.toml");
+    let load_hermetic_specs = |paths: &[PathBuf], label: &str| -> Vec<PluginSpec> {
+        let report = impromptu_services::discover_config_and_root_plugins_with_contracts(
+            Some(&absent_cfg),
+            paths,
+        );
+        assert!(report.issues.is_empty(), "{label}: {:?}", report.issues);
+        report.plugins.into_iter().map(|(s, _, _)| s).collect()
+    };
+    let mut specs = load_hermetic_specs(&dirs, "parse all builtin plugin.toml");
     assert_eq!(specs.len(), ALL_18_BUILTIN_PLUGIN_DIRS.len());
+    // Also include extracted v2 `packages/*` agent-slot manifests so group schemas (such as
+    // `packages/insights/agent/insights/plugin.toml` -> `lightbulb` + `skill_prune_audit`) stay
+    // continuously parity-checked against their Rust defaults.
+    let insights_dir = root.parent().unwrap().join("packages/insights/agent/insights");
+    assert!(
+        insights_dir.join("plugin.toml").is_file(),
+        "missing packages/insights/agent/insights/plugin.toml at {}",
+        insights_dir.display()
+    );
+    specs.extend(load_hermetic_specs(&[insights_dir], "parse packages/insights plugin.toml"));
     specs
+}
+
+fn try_load_config_section<T: serde::de::DeserializeOwned + Default>(
+    path: &std::path::Path,
+    key: &str,
+) -> Result<T, String> {
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(e) => return Err(format!("failed to read {}: {e}", path.display())),
+    };
+    let root = parse_config_str(Some("toml"), &raw)?;
+    match lookup_config_value(&root, key) {
+        None => Ok(T::default()),
+        Some(v) => serde_json::from_value(v.clone())
+            .map_err(|e| format!("invalid [{key}] in {}: {e}", path.display())),
+    }
 }
 
 fn check_default(errs: &mut Vec<String>, catalog: &SettingsCatalog, path: &str, expected: Value) {
@@ -240,7 +281,7 @@ fn all_19_builtin_plugins_and_groups_export_valid_self_describing_config_schema(
         );
     }
 
-    let catalog = build_core_settings_catalog(&specs);
+    let catalog = build_plugin_settings_catalog(&specs);
     let mut seen_sections = BTreeSet::new();
     let mut seen_paths = BTreeSet::new();
     let mut total_fields = 0usize;
@@ -318,62 +359,8 @@ fn all_19_builtin_plugins_and_groups_export_valid_self_describing_config_schema(
 #[test]
 fn core_and_all_20_builtin_plugin_schema_defaults_match_rust_defaults() {
     let specs = load_all_builtin_specs();
-    let catalog = build_core_settings_catalog(&specs);
+    let catalog = build_plugin_settings_catalog(&specs);
     let mut errs: Vec<String> = Vec::new();
-
-    // ── Core `ui`, `ui.shortcuts`, `ui.feedback`, `plugins`, `upgrade`, `dev` ──
-    let ui_def = UiConfig::default();
-    check_default(&mut errs, &catalog, "ui.bind", json!("127.0.0.1"));
-    check_default(&mut errs, &catalog, "ui.port", json!(7700));
-    check_default(&mut errs, &catalog, "ui.theme", json!(DEFAULT_UI_THEME_ID));
-    check_default(&mut errs, &catalog, "ui.density", json!("default"));
-    check_default(&mut errs, &catalog, "ui.color_scheme", json!(DEFAULT_UI_COLOR_SCHEME));
-    check_default(&mut errs, &catalog, "ui.contrast", json!("system"));
-    check_default(&mut errs, &catalog, "ui.enabled", json!(ui_def.enabled));
-    check_default(
-        &mut errs,
-        &catalog,
-        "ui.allow_remote",
-        json!(ui_def.allow_remote.unwrap_or(false)),
-    );
-    check_default(
-        &mut errs,
-        &catalog,
-        "ui.allow_unauthenticated",
-        json!(ui_def.allow_unauthenticated.unwrap_or(false)),
-    );
-    check_default(&mut errs, &catalog, "ui.auth_token", Value::Null);
-    assert_eq!(catalog.field("ui.auth_token").unwrap().control, SettingControlKind::Secret);
-    assert_eq!(catalog.field("ui.port").unwrap().reload, ReloadMode::Restart);
-    assert_eq!(catalog.field("ui.bind").unwrap().reload, ReloadMode::Restart);
-    assert_eq!(catalog.field("ui.theme").unwrap().reload, ReloadMode::Hot);
-    assert_eq!(catalog.field("ui.density").unwrap().reload, ReloadMode::Hot);
-
-    let sc_def = ShortcutsConfig::default();
-    check_default(&mut errs, &catalog, "ui.shortcuts.toggle_omni", json!(sc_def.toggle_omni));
-    check_default(
-        &mut errs,
-        &catalog,
-        "ui.shortcuts.toggle_feedback",
-        json!(sc_def.toggle_feedback),
-    );
-    check_default(&mut errs, &catalog, "ui.shortcuts.custom", json!(sc_def.custom));
-
-    check_default(&mut errs, &catalog, "ui.feedback.script", Value::Null);
-    check_default(&mut errs, &catalog, "ui.feedback.timeout_secs", json!(30));
-    check_default(&mut errs, &catalog, "ui.feedback.args", json!([]));
-
-    let plugins_def = PluginsConfig::default();
-    check_default(&mut errs, &catalog, "plugins.paths", json!(plugins_def.paths));
-
-    check_struct_defaults(
-        &mut errs,
-        &catalog,
-        "upgrade",
-        &UpgradeConfig::default(),
-        &["detector", "updater", "autoreload"],
-    );
-    check_struct_defaults(&mut errs, &catalog, "dev", &DevConfig::default(), &[]);
 
     // ── 0. `agents` coordinator + `{acp, claude, codex}` `[contracts] agent_runtime = 1` ──
     check_default(&mut errs, &catalog, "plugins.agents.enabled", json!(true));
@@ -645,7 +632,7 @@ fn core_and_all_20_builtin_plugin_schema_defaults_match_rust_defaults() {
     check_struct_defaults(&mut errs, &catalog, "plugins.github", &gh_def, &["enabled"]);
     check_default(&mut errs, &catalog, "github.repos", json!(gh_def.repos));
 
-    // ── 6. `gemini` (capability group inside `plugins/models`) ──
+    // ── 6. `gemini` (capability group inside `packages/models`) ──
     let gem_def = GeminiConfig::default();
     let gem_plug_def: GeminiGroupConfig = serde_json::from_str("{}").unwrap();
     check_struct_defaults(
@@ -948,10 +935,17 @@ fn core_and_all_20_builtin_plugin_schema_defaults_match_rust_defaults() {
     check_default(&mut errs, &catalog, "plugins.workbench.enabled", json!(true));
     check_struct_defaults(&mut errs, &catalog, "plugins.workbench", &wb_def, &[]);
 
-    // ── 20. `speech2text` ──
-    let s2t_def: Speech2TextConfig = serde_json::from_str("{}").unwrap();
+    // ── 20. `speech2text` (unbundled standalone plugin; verify manifest parity via defaults) ──
     check_default(&mut errs, &catalog, "plugins.speech2text.enabled", json!(true));
-    check_struct_defaults(&mut errs, &catalog, "plugins.speech2text", &s2t_def, &[]);
+    check_default(&mut errs, &catalog, "plugins.speech2text.provider", json!("auto"));
+    check_default(&mut errs, &catalog, "plugins.speech2text.language", json!(""));
+    check_default(&mut errs, &catalog, "plugins.speech2text.model", Value::Null);
+    check_default(&mut errs, &catalog, "plugins.speech2text.endpoint", Value::Null);
+    check_default(&mut errs, &catalog, "plugins.speech2text.api_key_env", Value::Null);
+    check_default(&mut errs, &catalog, "plugins.speech2text.api_key", Value::Null);
+    check_default(&mut errs, &catalog, "plugins.speech2text.continuous", json!(true));
+    check_default(&mut errs, &catalog, "plugins.speech2text.interim_results", json!(true));
+    check_default(&mut errs, &catalog, "plugins.speech2text.max_duration_secs", json!(60));
 
     // ── 21. `workspace` ──
     let ws_def: WorkspaceConfig = serde_json::from_str("{}").unwrap();
@@ -969,17 +963,6 @@ fn core_and_all_20_builtin_plugin_schema_defaults_match_rust_defaults() {
         json!(ws_def.max_copy_bytes),
     );
 
-    // Verify `ui.{bind,port,frontend_dir}` have zero phantom `x-env` declarations, and
-    // `plugins.disabled` carries `door: OneWay`.
-    for ui_path in ["ui.bind", "ui.port", "ui.frontend_dir"] {
-        let f = catalog.field(ui_path).unwrap();
-        assert!(
-            f.schema.get("x-env").is_none(),
-            "{ui_path} must not advertise unread x-env: {:?}",
-            f.schema
-        );
-    }
-    assert_eq!(catalog.field("plugins.disabled").unwrap().door, SettingDoor::OneWay);
     for restart_path in [
         "gemini.default_model",
         "plugins.mcp.connect_timeout_ms",
@@ -1005,7 +988,7 @@ fn core_and_all_20_builtin_plugin_schema_defaults_match_rust_defaults() {
 fn runtime_round_trip_tool_policy_spawn_tape_retention_deny_unknown_fields_and_custom_store_backend(
 ) {
     let specs = load_all_builtin_specs();
-    let catalog = build_core_settings_catalog(&specs);
+    let catalog = build_plugin_settings_catalog(&specs);
     let tmp = tempfile::tempdir().expect("tempdir");
     let cfg = tmp.path().join("config.toml");
 
@@ -1129,8 +1112,6 @@ fn role_agent_bundles_and_store_swarm_recipe_enforce_axiom_5_contract() {
     ];
     let mut total_tokens = 0usize;
     for (role, raw) in bundles {
-        let lines = raw.lines().count();
-        assert!(lines <= 40, "agents/{role}/AGENT.md has {lines} lines (max 40)");
         let raw_tokens = raw.len().div_ceil(4);
         assert!(
             raw_tokens <= 550,

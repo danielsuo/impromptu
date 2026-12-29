@@ -91,6 +91,25 @@ public enum Identifiers {
         matchesToken(value, maxLength: 128, allowColon: true)
     }
 
+    /// Validates a Workbench space (`store`) identifier against `/^[a-z0-9][a-z0-9._-]{0,63}$/`,
+    /// excluding the reserved `"all"` aggregate token (matching `mobile/src/pairing.ts`).
+    public static func isValidSpaceId(_ value: String) -> Bool {
+        guard value != "all" else { return false }
+        let bytes = value.utf8
+        guard (1...64).contains(bytes.count),
+              let first = bytes.first,
+              isLowerASCIIAlnum(first) else {
+            return false
+        }
+        for byte in bytes.dropFirst() {
+            if isLowerASCIIAlnum(byte) || byte == 0x2E || byte == 0x5F || byte == 0x2D {
+                continue
+            }
+            return false
+        }
+        return true
+    }
+
     /// Validates `uiVersion` and `assetManifestHash` against `/^[A-Za-z0-9._-]{1,64}$/` (§4.4).
     public static func isValidVersionToken(_ value: String) -> Bool {
         matchesToken(value, maxLength: 64, allowColon: false)
@@ -174,6 +193,10 @@ public enum Identifiers {
         return true
     }
 
+    private static func isLowerASCIIAlnum(_ byte: UInt8) -> Bool {
+        (0x30...0x39).contains(byte) || (0x61...0x7A).contains(byte)
+    }
+
     private static func isASCIIHex(_ byte: UInt8) -> Bool {
         (0x30...0x39).contains(byte)
             || (0x41...0x46).contains(byte)
@@ -232,7 +255,7 @@ public struct WebOrigin: Equatable, Hashable, Sendable {
     public static func from(url: URL) -> WebOrigin? {
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               let scheme = components.scheme, !scheme.isEmpty,
-              let host = components.host, !host.isEmpty else {
+              let host = components.encodedHost, !host.isEmpty else {
             return nil
         }
         return WebOrigin(scheme: scheme, host: host, port: components.port)
@@ -328,17 +351,19 @@ public struct NormalizedServerURL: Equatable, Hashable, Sendable {
             candidate = "https://\(trimmed)"
         }
 
-        if let schemeRange = candidate.range(of: "://") {
-            let afterScheme = candidate[schemeRange.upperBound...]
-            let authEnd = afterScheme.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? afterScheme.endIndex
-            let rawAuthority = String(afterScheme[..<authEnd])
-            if !rawAuthority.contains("@"),
-               !rawAuthority.hasPrefix("["),
-               parseIPv6(rawAuthority) != nil {
-                let schemePrefix = String(candidate[..<schemeRange.lowerBound]).lowercased()
-                let rawRest = String(afterScheme[authEnd...])
-                candidate = "\(schemePrefix)://[\(rawAuthority)]\(rawRest)"
-            }
+        guard let schemeRange = candidate.range(of: "://") else {
+            throw URLValidationError.invalidURL
+        }
+        let afterScheme = candidate[schemeRange.upperBound...]
+        let authEnd = afterScheme.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? afterScheme.endIndex
+        var rawAuthority = String(afterScheme[..<authEnd])
+        if !rawAuthority.contains("@"),
+           !rawAuthority.hasPrefix("["),
+           parseIPv6(rawAuthority) != nil {
+            let schemePrefix = String(candidate[..<schemeRange.lowerBound]).lowercased()
+            let rawRest = String(afterScheme[authEnd...])
+            rawAuthority = "[\(rawAuthority)]"
+            candidate = "\(schemePrefix)://\(rawAuthority)\(rawRest)"
         }
 
         guard let components = URLComponents(string: candidate) else {
@@ -351,7 +376,9 @@ public struct NormalizedServerURL: Equatable, Hashable, Sendable {
         if components.user != nil || components.password != nil || authorityContainsAtSign(candidate) {
             throw URLValidationError.userInfoForbidden
         }
-        guard let host = components.host, !host.isEmpty else {
+        // Use encodedHost instead of host/percentEncodedHost: Foundation IDNA-decodes punycode
+        // in host (breaking ASCII round-trips) and re-percent-encodes it in percentEncodedHost.
+        guard let encodedHost = components.encodedHost, !encodedHost.isEmpty else {
             throw URLValidationError.missingHost
         }
         if let port = components.port, !(1...65535).contains(port) {
@@ -361,9 +388,14 @@ public struct NormalizedServerURL: Equatable, Hashable, Sendable {
             || candidate.contains("?") || candidate.contains("#") {
             throw URLValidationError.queryOrFragmentForbidden
         }
+        guard let rawHost = Self.extractAuthorityHost(rawAuthority),
+              Self.isValidServerHost(rawHost),
+              Self.isValidServerHost(encodedHost) else {
+            throw URLValidationError.invalidURL
+        }
 
         let normalizedPath = try Self.normalizeBasePath(components.percentEncodedPath)
-        let origin = WebOrigin(scheme: scheme, host: host, port: components.port)
+        let origin = WebOrigin(scheme: scheme, host: encodedHost, port: components.port)
         guard URL(string: origin.serialized + normalizedPath) != nil else {
             throw URLValidationError.invalidURL
         }
@@ -414,7 +446,11 @@ public struct NormalizedServerURL: Equatable, Hashable, Sendable {
             return nil
         }
         if let route {
-            var items = [URLQueryItem(name: "view", value: route.view)]
+            var items: [URLQueryItem] = []
+            if let store = route.store, !store.isEmpty {
+                items.append(URLQueryItem(name: "store", value: store))
+            }
+            items.append(URLQueryItem(name: "view", value: route.view))
             if let channel = route.channel, !channel.isEmpty {
                 items.append(URLQueryItem(name: "channel", value: channel))
             }
@@ -442,7 +478,7 @@ public struct NormalizedServerURL: Equatable, Hashable, Sendable {
               components.user == nil,
               components.password == nil,
               let scheme = components.scheme,
-              let host = components.host,
+              let host = components.encodedHost,
               !host.isEmpty else {
             return nil
         }
@@ -478,7 +514,8 @@ public struct NormalizedServerURL: Equatable, Hashable, Sendable {
     }
 
     /// True if `url` is inside `(origin, basePath)` AND is NOT a sandboxed frame route
-    /// (`/widget_frame` or `/api/frame/{cap}`), which must never receive `ImpHost` (§4.4).
+    /// (`/widget_frame`, `/imp-frame.html`, `/frame/*`, or `/api/frame/{cap}`), which must never
+    /// receive `ImpHost` (§4.4).
     public func allowsImpHost(for url: URL) -> Bool {
         guard let rel = relativePath(for: url) else {
             return false
@@ -486,11 +523,14 @@ public struct NormalizedServerURL: Equatable, Hashable, Sendable {
         return !Self.isSandboxedFramePath(rel)
     }
 
-    /// True for `/widget_frame`, `/widget_frame/*`, `/api/frame`, and `/api/frame/*`.
+    /// True for `/widget_frame{,/*}`, `/imp-frame.html`, `/frame{,/*}`, and `/api/frame{,/*}`.
     public static func isSandboxedFramePath(_ relativePath: String) -> Bool {
         let lower = relativePath.lowercased()
         return lower == "/widget_frame"
             || lower.hasPrefix("/widget_frame/")
+            || lower == "/imp-frame.html"
+            || lower == "/frame"
+            || lower.hasPrefix("/frame/")
             || lower == "/api/frame"
             || lower.hasPrefix("/api/frame/")
     }
@@ -626,6 +666,88 @@ public struct NormalizedServerURL: Equatable, Hashable, Sendable {
         return .publicHost
     }
 
+    private static func extractAuthorityHost(_ rawAuthority: String) -> String? {
+        if rawAuthority.hasPrefix("[") {
+            guard let close = rawAuthority.firstIndex(of: "]") else {
+                return nil
+            }
+            let hostEnd = rawAuthority.index(after: close)
+            let rest = rawAuthority[hostEnd...]
+            if !rest.isEmpty {
+                guard rest.hasPrefix(":"),
+                      rest.dropFirst().utf8.allSatisfy({ (0x30...0x39).contains($0) }) else {
+                    return nil
+                }
+            }
+            return String(rawAuthority[..<hostEnd])
+        }
+        if let colon = rawAuthority.firstIndex(of: ":") {
+            let port = rawAuthority[rawAuthority.index(after: colon)...]
+            guard port.utf8.allSatisfy({ (0x30...0x39).contains($0) }) else {
+                return nil
+            }
+            return String(rawAuthority[..<colon])
+        }
+        return rawAuthority
+    }
+
+    private static func isValidServerHost(_ rawHost: String) -> Bool {
+        // Require printable ASCII without '%' before lowercasing so non-ASCII case folds
+        // (such as U+212A -> 'k') and percent-encoded hosts are rejected fail-closed.
+        let rawBytes = rawHost.utf8
+        guard !rawBytes.isEmpty,
+              rawBytes.allSatisfy({ (0x21...0x7E).contains($0) && $0 != 0x25 }) else {
+            return false
+        }
+        let host = rawHost.lowercased()
+        if host.contains("[") || host.contains("]") {
+            guard host.hasPrefix("["), host.hasSuffix("]"), host.count > 2 else {
+                return false
+            }
+            return parseIPv6(String(host.dropFirst().dropLast())) != nil
+        }
+        if host.contains(":") {
+            return parseIPv6(host) != nil
+        }
+        if parseIPv4(host) != nil {
+            return true
+        }
+        let dns = host.hasSuffix(".") ? String(host.dropLast()) : host
+        guard (1...253).contains(dns.utf8.count) else {
+            return false
+        }
+        let labels = dns.split(separator: ".", omittingEmptySubsequences: false)
+        for label in labels {
+            let bytes = label.utf8
+            guard (1...63).contains(bytes.count),
+                  bytes.first != 0x2D,
+                  bytes.last != 0x2D,
+                  bytes.allSatisfy({
+                      (0x61...0x7A).contains($0)
+                          || (0x30...0x39).contains($0)
+                          || $0 == 0x2D
+                  }) else {
+                return false
+            }
+        }
+        guard let last = labels.last else {
+            return false
+        }
+        let lastBytes = last.utf8
+        if lastBytes.allSatisfy({ (0x30...0x39).contains($0) }) {
+            return false
+        }
+        // Reject WHATWG hex IPv4 final labels (e.g. 0x7f000001, 0x64400001, 127.0.0.0x1)
+        // so Swift and WHATWG URL parsers cannot diverge on numeric IPv4 hosts.
+        if last.hasPrefix("0x"),
+           lastBytes.dropFirst(2).allSatisfy({
+               (0x30...0x39).contains($0) || (0x61...0x66).contains($0)
+           }) {
+            return false
+        }
+        return true
+    }
+
     private static func hasValidSubdomainSuffix(_ host: String, suffix: String) -> Bool {
         guard host.hasSuffix(suffix), host.count > suffix.count else { return false }
         let prefix = host.dropLast(suffix.count)
@@ -715,16 +837,30 @@ public struct NormalizedServerURL: Equatable, Hashable, Sendable {
     }
 }
 
-/// Validated deep-link route (`{ view, channel?, thread? }`, §4.4 & §5.4).
+/// Validated deep-link route (`{ store?, view, channel?, thread? }`).
 public struct InstanceRoute: Equatable, Sendable {
+    public let store: String?
     public let view: String
     public let channel: String?
     public let thread: String?
 
-    public init(view: String, channel: String? = nil, thread: String? = nil) throws {
+    public init(
+        view: String,
+        channel: String? = nil,
+        thread: String? = nil,
+        store: String? = nil
+    ) throws {
         let cleanView = view.trimmingCharacters(in: .whitespacesAndNewlines)
         guard Identifiers.isValidRouteToken(cleanView) else {
             throw URLValidationError.invalidRouteToken("view")
+        }
+        var cleanStore: String?
+        if let store {
+            let trimmed = store.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard Identifiers.isValidSpaceId(trimmed) else {
+                throw URLValidationError.invalidRouteToken("store")
+            }
+            cleanStore = trimmed
         }
         var cleanChannel: String?
         if let channel {
@@ -746,6 +882,7 @@ public struct InstanceRoute: Equatable, Sendable {
                 cleanThread = trimmed
             }
         }
+        self.store = cleanStore
         self.view = cleanView
         self.channel = cleanChannel
         self.thread = cleanThread
@@ -753,6 +890,7 @@ public struct InstanceRoute: Equatable, Sendable {
 
     public func toJSONValue() -> JSONValue {
         var dict: [String: JSONValue] = ["view": .string(view)]
+        if let store { dict["store"] = .string(store) }
         if let channel { dict["channel"] = .string(channel) }
         if let thread { dict["thread"] = .string(thread) }
         return .object(dict)
@@ -762,6 +900,15 @@ public struct InstanceRoute: Equatable, Sendable {
         guard let dict = value.objectValue,
               let view = dict["view"]?.stringValue else {
             throw URLValidationError.invalidRouteToken("view")
+        }
+        let store: String?
+        if let raw = dict["store"], !raw.isNull {
+            guard let str = raw.stringValue else {
+                throw URLValidationError.invalidRouteToken("store")
+            }
+            store = str
+        } else {
+            store = nil
         }
         let channel: String?
         if let raw = dict["channel"], !raw.isNull {
@@ -781,7 +928,7 @@ public struct InstanceRoute: Equatable, Sendable {
         } else {
             thread = nil
         }
-        return try InstanceRoute(view: view, channel: channel, thread: thread)
+        return try InstanceRoute(view: view, channel: channel, thread: thread, store: store)
     }
 }
 
@@ -792,6 +939,87 @@ public enum ImpromptuURI: Equatable, Sendable {
     case authCallback(code: String?, state: String?, error: String?)
 
     private static let forbiddenFragmentCodeBytes = Set("&#?=%+".utf8)
+    private static let allowedWebFragmentKeys: Set<String> = ["code", "store", "iid", "v"]
+    private static let allowedNativeFragmentKeys: Set<String> = ["code", "store", "url", "iid", "v"]
+
+    private static func parseFragmentParams(
+        _ rawFragment: String,
+        allowedKeys: Set<String>
+    ) throws -> [String: String] {
+        guard !rawFragment.isEmpty, !rawFragment.contains("#") else {
+            throw URLValidationError.invalidPairingCode
+        }
+        var params: [String: String] = [:]
+        for part in rawFragment.split(separator: "&", omittingEmptySubsequences: false) {
+            guard !part.isEmpty, let eq = part.firstIndex(of: "=") else {
+                throw URLValidationError.invalidPairingCode
+            }
+            let key = String(part[..<eq])
+            let rawValue = String(part[part.index(after: eq)...])
+            guard allowedKeys.contains(key), params[key] == nil, !rawValue.isEmpty else {
+                throw URLValidationError.invalidPairingCode
+            }
+            params[key] = rawValue
+        }
+        return params
+    }
+
+    private static func parseFragmentPairingCode(_ rawCode: String) throws -> String {
+        guard !rawCode.isEmpty,
+              !rawCode.utf8.contains(where: { forbiddenFragmentCodeBytes.contains($0) }),
+              let code = Identifiers.normalizePairingCode(rawCode) else {
+            throw URLValidationError.invalidPairingCode
+        }
+        return code
+    }
+
+    private static func decodeFragmentComponent(_ rawValue: String) throws -> String {
+        guard !rawValue.contains("+"),
+              let decoded = rawValue.removingPercentEncoding,
+              !decoded.isEmpty else {
+            throw URLValidationError.invalidURL
+        }
+        for scalar in decoded.unicodeScalars {
+            if scalar.value <= 0x20 || scalar.value == 0x7F {
+                throw URLValidationError.containsControlOrWhitespace
+            }
+        }
+        return decoded
+    }
+
+    private static func parseStoreTarget(
+        _ rawStore: String,
+        relativeTo baseURL: NormalizedServerURL?
+    ) throws -> NormalizedServerURL {
+        let decoded = try decodeFragmentComponent(rawStore)
+        if decoded.hasPrefix("/") {
+            guard let baseURL else {
+                throw URLValidationError.invalidURL
+            }
+            var clean = decoded
+            while clean.count > 1 && clean.hasSuffix("/") {
+                clean.removeLast()
+            }
+            let prefix = baseURL.basePath.isEmpty ? "/stores/" : "\(baseURL.basePath)/stores/"
+            let storeId: String
+            if clean.hasPrefix("/stores/") {
+                storeId = String(clean.dropFirst("/stores/".count))
+            } else if !baseURL.basePath.isEmpty && clean.hasPrefix(prefix) {
+                storeId = String(clean.dropFirst(prefix.count))
+            } else {
+                throw URLValidationError.invalidURL
+            }
+            guard StoreConnectionPool.isValidStoreId(storeId) else {
+                throw URLValidationError.invalidURL
+            }
+            let resolvedPath = baseURL.basePath.isEmpty ? "/stores/\(storeId)" : "\(baseURL.basePath)/stores/\(storeId)"
+            return try NormalizedServerURL.parse(
+                "\(baseURL.origin.serialized)\(resolvedPath)",
+                requireExplicitScheme: true
+            )
+        }
+        return try NormalizedServerURL.parse(decoded, requireExplicitScheme: true)
+    }
 
     public static func parse(_ raw: String) throws -> ImpromptuURI {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -814,7 +1042,7 @@ public enum ImpromptuURI: Equatable, Sendable {
         guard scheme == ImpromptuConstants.urlScheme else {
             throw URLValidationError.unsupportedScheme(scheme)
         }
-        if components.user != nil || components.password != nil {
+        if components.user != nil || components.password != nil || components.port != nil {
             throw URLValidationError.userInfoForbidden
         }
         let action = (components.host ?? "").lowercased()
@@ -833,6 +1061,35 @@ public enum ImpromptuURI: Equatable, Sendable {
         case "pair":
             guard path.isEmpty || path == "/" else {
                 throw URLValidationError.unsupportedURIAction("pair\(path)")
+            }
+            if let rawFragment = components.percentEncodedFragment {
+                guard components.percentEncodedQuery == nil else {
+                    throw URLValidationError.queryOrFragmentForbidden
+                }
+                let frag = try parseFragmentParams(rawFragment, allowedKeys: allowedNativeFragmentKeys)
+                if let version = frag["v"], version != "1" {
+                    throw URLValidationError.unsupportedURIVersion
+                }
+                if frag["store"] != nil && frag["url"] != nil {
+                    throw URLValidationError.invalidURL
+                }
+                guard let rawStore = frag["store"] ?? frag["url"] else {
+                    throw URLValidationError.missingQueryParameter("store")
+                }
+                let serverURL = try parseStoreTarget(rawStore, relativeTo: nil)
+                guard let rawCode = frag["code"] else {
+                    throw URLValidationError.invalidPairingCode
+                }
+                let code = try parseFragmentPairingCode(rawCode)
+                var instanceId: String?
+                if let rawIid = frag["iid"] {
+                    let iid = try decodeFragmentComponent(rawIid)
+                    guard Identifiers.isValidInstanceId(iid) else {
+                        throw URLValidationError.invalidInstanceId
+                    }
+                    instanceId = iid
+                }
+                return .pair(rawURI: trimmed, serverURL: serverURL, code: code, instanceId: instanceId)
             }
             guard params["v"] == "1" else {
                 throw URLValidationError.unsupportedURIVersion
@@ -864,10 +1121,12 @@ public enum ImpromptuURI: Equatable, Sendable {
                 throw URLValidationError.invalidInstanceId
             }
             let rawView = params["view"].flatMap { $0.isEmpty ? nil : $0 } ?? "chat"
+            let rawStore = params["store"].flatMap { $0.isEmpty ? nil : $0 }
             let route = try InstanceRoute(
                 view: rawView,
                 channel: params["channel"],
-                thread: params["thread"]
+                thread: params["thread"],
+                store: rawStore
             )
             return .open(instanceId: instanceId, route: route)
 
@@ -941,15 +1200,36 @@ public enum ImpromptuURI: Equatable, Sendable {
             )
         }
 
-        guard let rawFragment, rawFragment.hasPrefix("code=") else {
+        guard let rawFragment else {
             throw URLValidationError.invalidPairingCode
         }
-        let rawCode = String(rawFragment.dropFirst("code=".count))
-        guard !rawCode.isEmpty,
-              !rawCode.utf8.contains(where: { forbiddenFragmentCodeBytes.contains($0) }),
-              let code = Identifiers.normalizePairingCode(rawCode) else {
+        let frag = try parseFragmentParams(rawFragment, allowedKeys: allowedWebFragmentKeys)
+        if let version = frag["v"], version != "1" {
+            throw URLValidationError.unsupportedURIVersion
+        }
+        guard let rawCode = frag["code"] else {
             throw URLValidationError.invalidPairingCode
         }
-        return .pair(rawURI: trimmed, serverURL: serverURL, code: code, instanceId: nil)
+        let code = try parseFragmentPairingCode(rawCode)
+        let targetURL: NormalizedServerURL
+        if let rawStore = frag["store"] {
+            targetURL = try parseStoreTarget(rawStore, relativeTo: serverURL)
+            if !targetURL.isHTTPS && !targetURL.isLoopbackHost {
+                throw URLValidationError.cleartextForbidden(
+                    isTailscale: targetURL.isTailscaleCGNAT || targetURL.isTailscaleDNS
+                )
+            }
+        } else {
+            targetURL = serverURL
+        }
+        var instanceId: String?
+        if let rawIid = frag["iid"] {
+            let iid = try decodeFragmentComponent(rawIid)
+            guard Identifiers.isValidInstanceId(iid) else {
+                throw URLValidationError.invalidInstanceId
+            }
+            instanceId = iid
+        }
+        return .pair(rawURI: trimmed, serverURL: targetURL, code: code, instanceId: instanceId)
     }
 }

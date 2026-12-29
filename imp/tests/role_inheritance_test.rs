@@ -354,7 +354,8 @@ async fn zero_setup_ephemeral_store_and_warm_inproc_fork_edits_without_rereading
     let wired_a = wire_store_agent_lifecycle(
         &mut ctx_a,
         StoreWiringOpts {
-            ephemeral_when_unconfigured: Some(impromptu_store::EphemeralStoreMode::Memory),
+            store_host: Some(impromptu::default_swarm_store_host()),
+            ephemeral_when_unconfigured: Some(impromptu_swarm::EphemeralStoreMode::Memory),
             principal: Some("lead"),
             role: Some("lead"),
             ..Default::default()
@@ -364,7 +365,8 @@ async fn zero_setup_ephemeral_store_and_warm_inproc_fork_edits_without_rereading
     let wired_b = wire_store_agent_lifecycle(
         &mut ctx_b,
         StoreWiringOpts {
-            ephemeral_when_unconfigured: Some(impromptu_store::EphemeralStoreMode::Memory),
+            store_host: Some(impromptu::default_swarm_store_host()),
+            ephemeral_when_unconfigured: Some(impromptu_swarm::EphemeralStoreMode::Memory),
             principal: Some("lead"),
             role: Some("lead"),
             ..Default::default()
@@ -373,8 +375,8 @@ async fn zero_setup_ephemeral_store_and_warm_inproc_fork_edits_without_rereading
     .unwrap();
     assert!(wired_a.ephemeral && wired_a.resolved_store_path.is_none());
     assert!(wired_b.ephemeral && wired_b.resolved_store_path.is_none());
-    let st_a = wired_a.store.clone().unwrap();
-    let st_b = wired_b.store.clone().unwrap();
+    let st_a = impromptu::recover_host_swarm_store(wired_a.store.as_ref().unwrap());
+    let st_b = impromptu::recover_host_swarm_store(wired_b.store.as_ref().unwrap());
     st_a.commit_as(
         &impromptu_store::Caller::new("lead"),
         &[],

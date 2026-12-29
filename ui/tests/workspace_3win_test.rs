@@ -1,12 +1,9 @@
-use impromptu_turn::{ContextTurnExt, InputTurnExt};
-use crate::common::*;
+use crate::common::{json, Value};
 use agent_test_common::{reply_text, MockModel};
 use impromptu_core::{Context, Event, Output};
-use impromptu_skills::{
-    ensure_skill_tables, store::Skill, BundledSkills, SkillTurnUsage, SkillsState,
-};
-use impromptu_store::Caller;
-use impromptu_ui::{start_server, ServerConfig, Ui as ImpromptuUi};
+use impromptu_skills::{BundledSkills, SkillTurnUsage, SkillsState};
+use impromptu_turn::{ContextTurnExt, InputTurnExt};
+use impromptu_ui::Ui as ImpromptuUi;
 use std::sync::{Arc, Mutex};
 
 #[tokio::test]
@@ -21,16 +18,12 @@ async fn bundled_ui_skills_register_and_seed_store_idempotently() {
     )
     .expect("valid BundledSkills JSON");
 
-    let expected_skills = [
-        ("create-layout", "Creating Impromptu Layouts", None),
-        ("ui-widgets", "UI Widgets", None),
-        ("ui-interactions", "UI Interactions", None),
-        ("web-ui-design", "frontend-design", Some("Apache-2.0 AND MIT")),
-        ("ui-craft", "UI Craft", Some("Apache-2.0 AND MIT")),
-        ("ui-animations", "UI Motion & Animation Engineering", Some("Apache-2.0 AND MIT")),
-        ("ui-construct", "Live UI Construction Choreography", None),
-        ("views", "Views: Authoring, Data Modeling & Class/Instance Lifecycle", None),
-    ];
+    let expected_skills: [(&str, &str, Option<&str>); 1] = [(
+        "construct-view",
+        "Construct View: Declarative Views, Store Lifecycle & Live `ui_construct`",
+        None,
+    )];
+    assert_eq!(bundled.skills.len(), expected_skills.len());
     for (name, marker, license) in expected_skills {
         let sk = bundled
             .skills
@@ -51,128 +44,42 @@ async fn bundled_ui_skills_register_and_seed_store_idempotently() {
         assert!(body.len() < 12_000, "{name} should stay concise (<12 KB)");
     }
 
-    // Pre-seed a stale bundled UI skill + a same-named custom user skill + another custom skill.
-    let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("bundled_skill.db");
-    let store = impromptu_store::open_store_path(&db_path).unwrap();
-    ensure_skill_tables(&store).unwrap();
-    let caller = Caller::new("test");
-    store
-        .table_put(
-            &caller,
-            &Skill {
-                name: "legacy-bundled-view".into(),
-                description: "stale bundled skill".into(),
-                source: "bundled:ui/skills/legacy-bundled-view/SKILL.md".into(),
-                path: "ui/skills/legacy-bundled-view/SKILL.md".into(),
-                content: None,
-                model_invocable: true,
-                user_invocable: false,
-            },
-            None,
-            true,
-        )
-        .unwrap();
-    store
-        .table_put(
-            &caller,
-            &Skill {
-                name: "ui-craft".into(),
-                description: "custom user override".into(),
-                source: "/tmp/custom/ui-craft/SKILL.md".into(),
-                path: "/tmp/custom/ui-craft/SKILL.md".into(),
-                content: Some("user override body".into()),
-                model_invocable: true,
-                user_invocable: false,
-            },
-            None,
-            true,
-        )
-        .unwrap();
-    store
-        .table_put(
-            &caller,
-            &Skill {
-                name: "custom-user-skill".into(),
-                description: "keep me".into(),
-                source: "/tmp/custom/SKILL.md".into(),
-                path: "/tmp/custom/SKILL.md".into(),
-                content: Some("user body".into()),
-                model_invocable: true,
-                user_invocable: false,
-            },
-            None,
-            true,
-        )
-        .unwrap();
-
-    let mut cfg = ServerConfig::new(&db_path);
-    cfg.port = 0;
-    cfg.poll_ms = 15;
-    let srv = start_server(cfg).await.unwrap();
-    let u = Ui::from_parts(dir, db_path, store, srv);
-    upsert_agent(&u.store, "lead", "lead", None, None, None);
-
-    // Re-seeding an identical Store state via /api/store is idempotent (preserves row versions).
-    let versions_before: Vec<(&str, u64)> = expected_skills
-        .iter()
-        .map(|(name, _, _)| {
-            (
-                *name,
-                u.store
-                    .table_get_versioned::<Skill>(*name)
-                    .unwrap()
-                    .unwrap_or_else(|| panic!("{name} seeded in Store"))
-                    .version,
-            )
-        })
-        .collect();
-    u.req(
-        "POST",
-        "/api/store",
-        Some(&serde_json::json!({ "path": u.db.display().to_string() }).to_string()),
-        200,
-    )
-    .await;
-    let st = u.req("GET", "/api/state", None, 200).await;
-    let skills = st["skills"].as_array().unwrap();
-    for (name, _, _) in expected_skills {
-        assert!(skills.iter().any(|s| s["name"] == name), "{name} missing from /api/state");
-    }
-    assert!(!skills.iter().any(|s| s["name"] == "legacy-bundled-view"));
-    assert!(skills.iter().any(|s| s["name"] == "custom-user-skill"));
-    let preserved_override = u.store.table_get::<Skill>("ui-craft").unwrap().unwrap();
-    assert_eq!(preserved_override.source, "/tmp/custom/ui-craft/SKILL.md");
-    assert_eq!(preserved_override.description, "custom user override");
-    assert_eq!(preserved_override.content.as_deref(), Some("user override body"));
-    for (name, v_before) in versions_before {
-        let v_after = u
-            .store
-            .table_get_versioned::<Skill>(name)
-            .unwrap()
-            .unwrap_or_else(|| panic!("{name} still in Store"))
-            .version;
-        assert_eq!(v_before, v_after, "{name} seeding must be idempotent");
-    }
-
-    for (name, marker, _) in [
-        ("create-layout", "plugins/workbench/ui/layouts/default.layout.json", ()),
-        ("web-ui-design", "web-design-guidelines", ()),
-        ("ui-animations", "emilkowalski/skills", ()),
-        ("views", "validate_view.py", ()),
+    // Disk-only `design-ui` preserves the Apache-2.0 AND MIT license & upstream attributions
+    // migrated from the retired `web-ui-design`, `ui-craft`, and `ui-animations` skills.
+    let design_ui_path = std::env::var("CARGO_MANIFEST_DIR")
+        .ok()
+        .map(std::path::PathBuf::from)
+        .map(|p| p.join("skills/design-ui/SKILL.md"))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("skills/design-ui/SKILL.md")
+        });
+    let design_ui_raw = std::fs::read_to_string(&design_ui_path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", design_ui_path.display()));
+    let design_ui =
+        impromptu_skills::parse_skill_markdown("ui/skills/design-ui/SKILL.md", &design_ui_raw)
+            .expect("parse design-ui/SKILL.md");
+    assert_eq!(design_ui.license.as_deref(), Some("Apache-2.0 AND MIT"));
+    for attr in [
+        "anthropics/skills",
+        "vercel-labs/web-interface-guidelines",
+        "pbakaus/impeccable",
+        "Dammyjay93/interface-design",
+        "jakubkrehel/make-interfaces-feel-better",
+        "emilkowalski/skills",
     ] {
-        let path = format!("/api/skill_content?agent=lead&name={name}");
-        let content = u.req("GET", &path, None, 200).await;
-        assert_eq!(content["ok"], true);
-        assert_eq!(content["source"], format!("bundled:ui/skills/{name}/SKILL.md"));
-        assert!(content["content"].as_str().unwrap().contains(marker));
+        assert!(design_ui_raw.contains(attr), "design-ui missing attribution '{attr}'");
     }
-    let override_content =
-        u.req("GET", "/api/skill_content?agent=lead&name=ui-craft", None, 200).await;
-    assert_eq!(override_content["ok"], true);
-    assert_eq!(override_content["source"], "/tmp/custom/ui-craft/SKILL.md");
-    assert_eq!(override_content["content"], "user override body");
-    u.end().await;
+
+
+    // Re-registering bundled UI skills is strictly idempotent.
+    ImpromptuUi::register_bundled_skills(&mut ctx);
+    let again: BundledSkills = serde_json::from_value(
+        ctx.turn_state().plugin_state.get(BundledSkills::KEY).cloned().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(again.skills.len(), 1);
+    assert_eq!(again.skills[0].name, "construct-view");
 }
 
 #[tokio::test]
@@ -204,7 +111,7 @@ async fn bundled_ui_skill_turn_start_injects_body_instead_of_relative_read_file_
     ctx.source(move |sink, _| {
         let rx_src = Arc::clone(&rx_src);
         async move {
-            sink.push(Event::new("external", json!({"source": "cli", "text": "use /ui-craft"})));
+            sink.push(Event::new("external", json!({"source": "cli", "text": "use /construct-view"})));
             rx_src.lock().await.recv().await.unwrap();
             sink.push(Event::new("shutdown", Value::Null));
         }
@@ -215,8 +122,8 @@ async fn bundled_ui_skill_turn_start_injects_body_instead_of_relative_read_file_
     let used: &SkillTurnUsage = skills_state
         .turn_usage
         .iter()
-        .find(|u| u.name == "ui-craft")
-        .expect("ui-craft matched on turn.start");
+        .find(|u| u.name == "construct-view")
+        .expect("construct-view matched on turn.start");
     assert_eq!(used.mode, "injected");
     assert_eq!(used.path, None);
 
@@ -228,10 +135,13 @@ async fn bundled_ui_skill_turn_start_injects_body_instead_of_relative_read_file_
         .map(|m| m.content.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(user_msg.contains("<skill_hint name=\"ui-craft\""), "missing skill_hint: {user_msg}");
     assert!(
-        user_msg.contains("UI Craft: Static Layout, Typography, Color & Surfaces"),
-        "expected injected ui-craft body in {user_msg}"
+        user_msg.contains("<skill_hint name=\"construct-view\""),
+        "missing skill_hint: {user_msg}"
+    );
+    assert!(
+        user_msg.contains("Construct View: Declarative Views, Store Lifecycle & Live `ui_construct`"),
+        "expected injected construct-view body in {user_msg}"
     );
     assert!(
         !user_msg.contains("Use read_file to read instructions on demand"),

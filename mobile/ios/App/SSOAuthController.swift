@@ -52,31 +52,28 @@ final class SSOAuthController: NSObject, ASWebAuthenticationPresentationContextP
         }
         let challenge = Self.sha256Base64URL(verifier)
 
-        var authEndpoint = serverURL.endpointURL("/api/auth/oidc/start")
         var expectedInstanceId: String?
         if let pairingId,
            let reg = try? await coordinator.currentRegistry(),
            let inst = reg.instance(forPairingId: pairingId) {
             expectedInstanceId = inst.instanceId
         }
-        var discoveredHandshake: DiscoveryHandshake?
         let probe = await coordinator.probeServer(rawBaseURL: serverURL.baseURLString)
-        if case let .ok(_, handshake) = probe {
-            if let expectedInstanceId, handshake.instanceId != expectedInstanceId {
-                return false
-            }
-            guard handshake.compatibility.isCompatible else {
-                return false
-            }
-            discoveredHandshake = handshake
-            expectedInstanceId = handshake.instanceId
-            if let rawEndpoint = handshake.oidc?["authorization_endpoint"]?.stringValue,
-               let valid = NormalizedServerURL.validateExternalURL(rawEndpoint) {
-                authEndpoint = valid
-            }
+        guard case let .ok(_, handshake) = probe else {
+            return false
         }
-        guard let baseAuthURL = authEndpoint,
-              var components = URLComponents(url: baseAuthURL, resolvingAgainstBaseURL: false) else {
+        if let expectedInstanceId, handshake.instanceId != expectedInstanceId {
+            return false
+        }
+        guard handshake.compatibility.isCompatible,
+              handshake.authModes.contains("oidc"),
+              let rawEndpoint = handshake.oidc?["authorization_endpoint"]?.stringValue,
+              let baseAuthURL = Self.resolveOIDCAuthorizationURL(rawEndpoint, serverURL: serverURL) else {
+            return false
+        }
+        let discoveredHandshake = handshake
+        expectedInstanceId = handshake.instanceId
+        guard var components = URLComponents(url: baseAuthURL, resolvingAgainstBaseURL: false) else {
             return false
         }
         var items = components.queryItems ?? []
@@ -87,8 +84,7 @@ final class SSOAuthController: NSObject, ASWebAuthenticationPresentationContextP
             URLQueryItem(name: "code_challenge_method", value: "S256"),
             URLQueryItem(name: "state", value: state),
         ])
-        if case let .ok(_, handshake) = probe,
-           let clientId = handshake.oidc?["client_id"]?.stringValue,
+        if let clientId = handshake.oidc?["client_id"]?.stringValue,
            !clientId.isEmpty {
             items.append(URLQueryItem(name: "client_id", value: clientId))
         }
@@ -102,9 +98,6 @@ final class SSOAuthController: NSObject, ASWebAuthenticationPresentationContextP
             return false
         }
 
-        guard pairingId != nil || discoveredHandshake != nil else {
-            return false
-        }
         let targetPairingId = pairingId ?? UUID().uuidString.lowercased()
         let proxy = await coordinator.proxyHeaders(forPairingId: targetPairingId, serverURL: serverURL)
         do {
@@ -115,7 +108,8 @@ final class SSOAuthController: NSObject, ASWebAuthenticationPresentationContextP
                 codeVerifier: verifier,
                 redirectURI: Self.redirectURI,
                 deviceLabel: UIDevice.current.name,
-                proxyHeaders: proxy
+                proxyHeaders: proxy,
+                storeMountPrefix: discoveredHandshake.storeMountPrefix
             )
             try await coordinator.storeOIDCTokens(
                 pairingId: targetPairingId,
@@ -127,6 +121,14 @@ final class SSOAuthController: NSObject, ASWebAuthenticationPresentationContextP
         } catch {
             return false
         }
+    }
+
+    private static func resolveOIDCAuthorizationURL(_ raw: String, serverURL: NormalizedServerURL) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("/"), !trimmed.hasPrefix("//") {
+            return NormalizedServerURL.validateExternalURL("\(serverURL.origin.serialized)\(trimmed)")
+        }
+        return NormalizedServerURL.validateExternalURL(trimmed)
     }
 
     private func startWebAuthSession(url: URL, prefersEphemeral: Bool) async -> URL? {

@@ -153,14 +153,14 @@ fn ui_init_widget_roundtrip_passes_ui_check_and_plugin_check() {
         String::from_utf8_lossy(&html_chk.stderr)
     );
 
-    // `imp plugin check` passes too!
+    // `imp pkg check` passes too!
     let plug_chk = run_imp(
         dir.path(),
-        &["plugin", "check", basic_dir.to_str().unwrap(), "--json"],
+        &["pkg", "check", basic_dir.to_str().unwrap(), "--json"],
     );
     assert!(
         plug_chk.status.success(),
-        "imp plugin check failed: {}\n{}",
+        "imp pkg check failed: {}\n{}",
         String::from_utf8_lossy(&plug_chk.stdout),
         String::from_utf8_lossy(&plug_chk.stderr)
     );
@@ -195,11 +195,11 @@ fn ui_init_widget_roundtrip_passes_ui_check_and_plugin_check() {
     );
     let tbl_plug_chk = run_imp(
         dir.path(),
-        &["plugin", "check", tbl_dir.to_str().unwrap(), "--json"],
+        &["pkg", "check", tbl_dir.to_str().unwrap(), "--json"],
     );
     assert!(
         tbl_plug_chk.status.success(),
-        "table widget plugin check failed: {}",
+        "table widget pkg check failed: {}",
         String::from_utf8_lossy(&tbl_plug_chk.stdout)
     );
 
@@ -707,8 +707,13 @@ fn m2c_ui_check_and_init_widget_determinism_safety_and_schema_sections() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn m2c_imp_ui_state_tools_call_end_to_end_and_typed_exit_codes() {
-    use impromptu_ui::api_ui_drive::TurnTokenSpec;
+    use axum::extract::State;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::post;
+    use axum::{Json, Router};
     use serde_json::json;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
 
     let dir = tempfile::tempdir().expect("tempdir");
     // Zero secrets in argv: `--token` and `--turn-token` flags do not exist on any drive command.
@@ -717,17 +722,68 @@ async fn m2c_imp_ui_state_tools_call_end_to_end_and_typed_exit_codes() {
         assert!(AgentCli::try_parse_from(["imp", "ui", sub, "--turn-token", "secret"]).is_err());
     }
 
-    let db = dir.path().join("cli_drive.db");
-    let _store = impromptu_store::open_store_path(&db).expect("open store");
-    let mut cfg = impromptu_ui::ServerConfig::new(&db);
-    cfg.port = 0;
-    impromptu_ui::register_ui_assets!(impromptu_ui_assets);
-    let srv = impromptu_ui::start_server(cfg).await.expect("start server");
-    let addr = srv.addr();
-    let base_url = format!("http://{addr}");
-    let tok = srv.mint_turn_token(TurnTokenSpec::new("cli-turn-1", "agent:cli")).expect("mint");
+    #[derive(Clone)]
+    struct Stub {
+        tok: String,
+        tabs: Arc<Mutex<Vec<&'static str>>>,
+        tainted: Arc<AtomicBool>,
+    }
+    fn pick_tab(st: &Stub, hdrs: &HeaderMap, body: &Value) -> Result<String, (StatusCode, Json<Value>)> {
+        let got = hdrs.get("x-imp-turn-token").and_then(|v| v.to_str().ok());
+        if got != Some(st.tok.as_str()) {
+            return Err((StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "code": "E_UNAUTHORIZED"}))));
+        }
+        let tabs = st.tabs.lock().unwrap().clone();
+        if tabs.is_empty() {
+            return Err((StatusCode::SERVICE_UNAVAILABLE, Json(json!({"ok": false, "code": "E_NO_UI_CLIENT"}))));
+        }
+        if let Some(req_tab) = body.get("tab_id").and_then(Value::as_str) {
+            if tabs.contains(&req_tab) {
+                return Ok(req_tab.to_string());
+            }
+            return Err((StatusCode::NOT_FOUND, Json(json!({"ok": false, "code": "E_NO_UI_CLIENT"}))));
+        }
+        if tabs.len() > 1 {
+            let list: Vec<Value> = tabs.iter().map(|t| json!({"tab_id": t})).collect();
+            return Err((StatusCode::CONFLICT, Json(json!({"ok": false, "code": "E_AMBIGUOUS_CLIENT", "tabs": list}))));
+        }
+        Ok(tabs[0].to_string())
+    }
 
-    // Missing/wrong IMP_TURN_TOKEN -> exit code 6 (E_UNAUTHORIZED); non-loopback http:// -> exit code 6 (E_FORBIDDEN).
+    let tok = "cli-turn-token-1".to_string();
+    let tabs = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let taint_flag = Arc::new(AtomicBool::new(false));
+    let app = Router::new()
+        .route("/api/ui/state", post(|State(st): State<Stub>, h: HeaderMap, Json(b): Json<Value>| async move {
+            let tab = match pick_tab(&st, &h, &b) { Ok(t) => t, Err(e) => return e };
+            let is_t = st.tainted.load(Ordering::Relaxed);
+            (StatusCode::OK, Json(json!({"ok": true, "tab_id": tab, "surface_tainted": is_t, "state": {"tab": tab, "epoch": 42, "surfaceTainted": is_t}})))
+        }))
+        .route("/api/ui/tools", post(|State(st): State<Stub>, h: HeaderMap, Json(b): Json<Value>| async move {
+            let tab = match pick_tab(&st, &h, &b) { Ok(t) => t, Err(e) => return e };
+            let is_t = st.tainted.load(Ordering::Relaxed);
+            let mut tools = vec![json!({"name": "ui__inspect", "description": "Inspect", "inputSchema": {"type": "object"}, "annotations": {"door": "read"}})];
+            if !is_t {
+                tools.push(json!({"name": "swarm__post", "description": "Post", "inputSchema": {"type": "object"}, "annotations": {"door": "two-way"}}));
+            }
+            (StatusCode::OK, Json(json!({"ok": true, "tab_id": tab, "surface_tainted": is_t, "tools": tools})))
+        }))
+        .route("/api/ui/call", post(|State(st): State<Stub>, h: HeaderMap, Json(b): Json<Value>| async move {
+            let tab = match pick_tab(&st, &h, &b) { Ok(t) => t, Err(e) => return e };
+            let is_t = st.tainted.load(Ordering::Relaxed);
+            match b["tool"].as_str().unwrap_or("") {
+                "ui__inspect" => (StatusCode::OK, Json(json!({"ok": true, "tab_id": tab, "surface_tainted": is_t, "result": {"seen": tab}}))),
+                "busy__edit" => (StatusCode::CONFLICT, Json(json!({"ok": false, "code": "E_HUMAN_ACTIVE", "message": "user typing"}))),
+                "swarm__post" if is_t => (StatusCode::FORBIDDEN, Json(json!({"ok": false, "code": "E_TAINTED", "message": "tainted"}))),
+                "swarm__post" if b["expect_epoch"].as_u64() != Some(42) => (StatusCode::CONFLICT, Json(json!({"ok": false, "code": "E_STALE_TARGET", "message": "epoch moved", "snapshot": {"epoch": 42}}))),
+                _ => (StatusCode::OK, Json(json!({"ok": true, "tab_id": tab, "outcome": "applied", "result": {"echo": b["args"], "epoch": b["expect_epoch"]}}))),
+            }
+        }))
+        .with_state(Stub { tok: tok.clone(), tabs: Arc::clone(&tabs), tainted: Arc::clone(&taint_flag) });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let srv = tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+
     let no_tok = run_imp_env(dir.path(), &[("IMP_UI_URL", &base_url)], &["ui", "state", "--json"]);
     assert_eq!(no_tok.status.code(), Some(6));
     assert_eq!(serde_json::from_slice::<Value>(&no_tok.stdout).unwrap()["code"], "E_UNAUTHORIZED");
@@ -742,7 +798,6 @@ async fn m2c_imp_ui_state_tools_call_end_to_end_and_typed_exit_codes() {
     );
     assert_eq!(remote_http.status.code(), Some(6));
 
-    // 0 tabs -> exit code 7 (E_NO_UI_CLIENT); bad JSON args -> exit code 2 (E_INVALID_ARGS).
     let envs = [("IMP_UI_URL", base_url.as_str()), ("IMP_TURN_TOKEN", tok.as_str())];
     let no_tab = run_imp_env(dir.path(), &envs, &["ui", "state", "--json"]);
     assert_eq!(no_tab.status.code(), Some(7));
@@ -753,77 +808,7 @@ async fn m2c_imp_ui_state_tools_call_end_to_end_and_typed_exit_codes() {
     let proto_args = run_imp_env(dir.path(), &envs, &["ui", "call", "ui__act", r#"{"toString":1}"#, "--json"]);
     assert_eq!(proto_args.status.code(), Some(2));
 
-    // Spawn a fake browser tab over reqwest chunked SSE (`GET /api/events?tab_id=...`) replying to `/api/ui/drive_reply`.
-    let spawn_tab = |tab_id: &'static str, tainted: std::sync::Arc<std::sync::atomic::AtomicBool>| {
-        let base = base_url.clone();
-        tokio::spawn(async move {
-            let client = reqwest::Client::builder().no_proxy().build().unwrap();
-            let mut resp = client.get(format!("{base}/api/events?tab_id={tab_id}")).send().await.unwrap();
-            let mut pending = String::new();
-            let mut ev_name = String::new();
-            while let Ok(Some(chunk)) = resp.chunk().await {
-                pending.push_str(&String::from_utf8_lossy(&chunk));
-                while let Some(nl) = pending.find('\n') {
-                    let line = pending[..nl].trim_end_matches('\r').to_string();
-                    pending.drain(..=nl);
-                    if let Some(e) = line.strip_prefix("event: ") {
-                        ev_name = e.to_string();
-                    } else if let Some(d) = line.strip_prefix("data: ") {
-                        if ev_name == "ui_drive_req" {
-                            let q: Value = serde_json::from_str(d).unwrap();
-                            let is_t = tainted.load(std::sync::atomic::Ordering::Relaxed);
-                            let reply = match q["kind"].as_str().unwrap() {
-                                "state" => json!({
-                                    "req_id": q["req_id"], "tab_id": tab_id, "reply_nonce": q["reply_nonce"],
-                                    "ok": true, "surface_tainted": is_t,
-                                    "result": { "tab": tab_id, "epoch": 42, "surfaceTainted": is_t }
-                                }),
-                                "tools" => json!({
-                                    "req_id": q["req_id"], "tab_id": tab_id, "reply_nonce": q["reply_nonce"],
-                                    "ok": true, "surface_tainted": is_t,
-                                    "result": [
-                                        { "name": "ui__inspect", "description": "Inspect", "inputSchema": {"type":"object"}, "annotations": { "door": "read", "capabilities": ["ui.read"] } },
-                                        { "name": "swarm__post", "description": "Post", "inputSchema": {"type":"object"}, "annotations": { "door": "two-way", "capabilities": ["state.write:swarm"] } }
-                                    ]
-                                }),
-                                _ => match q["tool"].as_str().unwrap_or("") {
-                                    "ui__inspect" => json!({
-                                        "req_id": q["req_id"], "tab_id": tab_id, "reply_nonce": q["reply_nonce"],
-                                        "ok": true, "surface_tainted": is_t, "result": { "seen": tab_id }
-                                    }),
-                                    "busy__edit" => json!({
-                                        "req_id": q["req_id"], "tab_id": tab_id, "reply_nonce": q["reply_nonce"],
-                                        "ok": false, "surface_tainted": is_t, "code": "E_HUMAN_ACTIVE", "message": "user typing"
-                                    }),
-                                    "swarm__post" if q["expect_epoch"].as_u64() != Some(42) => json!({
-                                        "req_id": q["req_id"], "tab_id": tab_id, "reply_nonce": q["reply_nonce"],
-                                        "ok": false, "surface_tainted": is_t, "code": "E_STALE_TARGET", "message": "epoch moved", "snapshot": { "epoch": 42 }
-                                    }),
-                                    _ => json!({
-                                        "req_id": q["req_id"], "tab_id": tab_id, "reply_nonce": q["reply_nonce"],
-                                        "ok": true, "surface_tainted": is_t, "outcome": "applied",
-                                        "result": { "echo": q["args"], "epoch": q["expect_epoch"] }
-                                    }),
-                                },
-                            };
-                            let _ = client.post(format!("{base}/api/ui/drive_reply")).json(&reply).send().await;
-                        }
-                    } else if line.is_empty() {
-                        ev_name.clear();
-                    }
-                }
-            }
-        })
-    };
-
-    let taint_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let tab1 = spawn_tab("tab_one", std::sync::Arc::clone(&taint_flag));
-    for _ in 0..50 {
-        if srv.live_ui_tabs().len() == 1 { break; }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-
-    // `imp ui state --json`, `imp ui tools --json`, and `imp ui call` succeed against sole tab.
+    tabs.lock().unwrap().push("tab_one");
     let st_ok = run_imp_env(dir.path(), &envs, &["ui", "state", "--json"]);
     assert!(st_ok.status.success(), "state err: {}", String::from_utf8_lossy(&st_ok.stderr));
     let st_json: Value = serde_json::from_slice(&st_ok.stdout).unwrap();
@@ -831,8 +816,7 @@ async fn m2c_imp_ui_state_tools_call_end_to_end_and_typed_exit_codes() {
 
     let tl_ok = run_imp_env(dir.path(), &envs, &["ui", "tools", "--json"]);
     assert!(tl_ok.status.success());
-    let tl_json: Value = serde_json::from_slice(&tl_ok.stdout).unwrap();
-    assert_eq!(tl_json["tools"].as_array().unwrap().len(), 2);
+    assert_eq!(serde_json::from_slice::<Value>(&tl_ok.stdout).unwrap()["tools"].as_array().unwrap().len(), 2);
 
     let call_ok = run_imp_env(
         dir.path(), &envs,
@@ -841,7 +825,6 @@ async fn m2c_imp_ui_state_tools_call_end_to_end_and_typed_exit_codes() {
     assert!(call_ok.status.success(), "call ok: {}", String::from_utf8_lossy(&call_ok.stdout));
     assert_eq!(serde_json::from_slice::<Value>(&call_ok.stdout).unwrap()["result"]["echo"]["msg"], "hello");
 
-    // E_STALE_TARGET -> exit 4; E_HUMAN_ACTIVE -> exit 5.
     let stale = run_imp_env(dir.path(), &envs, &["ui", "call", "swarm__post", "{}", "--expect-epoch", "9", "--json"]);
     assert_eq!(stale.status.code(), Some(4));
     assert_eq!(serde_json::from_slice::<Value>(&stale.stdout).unwrap()["code"], "E_STALE_TARGET");
@@ -850,12 +833,7 @@ async fn m2c_imp_ui_state_tools_call_end_to_end_and_typed_exit_codes() {
     assert_eq!(human.status.code(), Some(5));
     assert_eq!(serde_json::from_slice::<Value>(&human.stdout).unwrap()["code"], "E_HUMAN_ACTIVE");
 
-    // 2 tabs without --tab -> exit 3 (E_AMBIGUOUS_CLIENT); with --tab tab_two -> exit 0.
-    let tab2 = spawn_tab("tab_two", std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
-    for _ in 0..50 {
-        if srv.live_ui_tabs().len() == 2 { break; }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    tabs.lock().unwrap().push("tab_two");
     let amb = run_imp_env(dir.path(), &envs, &["ui", "state", "--json"]);
     assert_eq!(amb.status.code(), Some(3));
     let amb_doc: Value = serde_json::from_slice(&amb.stdout).unwrap();
@@ -865,10 +843,9 @@ async fn m2c_imp_ui_state_tools_call_end_to_end_and_typed_exit_codes() {
     let explicit = run_imp_env(dir.path(), &envs, &["ui", "state", "--tab", "tab_two", "--json"]);
     assert!(explicit.status.success());
     assert_eq!(serde_json::from_slice::<Value>(&explicit.stdout).unwrap()["state"]["tab"], "tab_two");
-    tab2.abort();
+    tabs.lock().unwrap().retain(|t| *t != "tab_two");
 
-    // Tainted surface: state & clamped tools & read call exit 0; two-way call exits 6 (E_TAINTED).
-    taint_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    taint_flag.store(true, Ordering::Relaxed);
     let st_t = run_imp_env(dir.path(), &envs, &["ui", "state", "--tab", "tab_one", "--json"]);
     assert!(st_t.status.success());
     assert_eq!(serde_json::from_slice::<Value>(&st_t.stdout).unwrap()["surface_tainted"], true);
@@ -886,6 +863,5 @@ async fn m2c_imp_ui_state_tools_call_end_to_end_and_typed_exit_codes() {
     let ro_ok = run_imp_env(dir.path(), &envs, &["ui", "call", "ui__inspect", "{}", "--tab", "tab_one", "--json"]);
     assert!(ro_ok.status.success());
 
-    tab1.abort();
-    srv.shutdown().await;
+    srv.abort();
 }

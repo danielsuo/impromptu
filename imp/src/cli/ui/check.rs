@@ -1,9 +1,10 @@
 //! Static CSP, path confinement, theme token, and bundle validation for `imp ui check`.
 
 use super::MAX_WIDGET_ASSET_BYTES;
-use impromptu_core::config::try_load_config;
-use impromptu_core::stack::canonical_root_check;
-use impromptu_core::plugin::{is_safe_iframe_url, is_valid_plugin_ident, resolve_widget_descriptor, validate_and_load_plugin_path, Capability, ManifestCapabilities, PluginManifest, WidgetDescriptor, WidgetMode};
+use crate::runtime::plugin_fs::{resolve_widget_descriptor, validate_and_load_plugin_path};
+use crate::runtime::stack::canonical_root_check;
+use crate::runtime::try_load_config;
+use impromptu_core::plugin::{is_safe_iframe_url, is_valid_plugin_ident, Capability, ManifestCapabilities, PluginManifest, WidgetDescriptor, WidgetMode};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeSet;

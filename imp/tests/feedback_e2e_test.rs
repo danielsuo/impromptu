@@ -1,6 +1,6 @@
 //! E2E tests verifying `default_oss_plugin_roots()` / `imp` auto-loads `impromptu-feedback`,
 //! executes `feedback_{submit,list}` over `Store` (persisting `feedback` nodes without spawning
-//! duplicate `task-fb-*` tasks — task promotion is owned exclusively by `plugins/flywheel`), and
+//! duplicate `task-fb-*` tasks — task promotion is owned exclusively by `packages/flywheel`), and
 //! frames untrusted feedback on `turn.start`.
 
 use agent_test_common as common;
@@ -20,8 +20,8 @@ use std::sync::{Arc, Mutex};
 fn resolve_feedback_manifest_from_default_oss_roots() -> std::path::PathBuf {
     default_oss_plugin_roots()
         .into_iter()
-        .find(|p| p.to_string_lossy().ends_with("plugins/feedback/plugin.toml"))
-        .expect("default_oss_plugin_roots() must include plugins/feedback/plugin.toml")
+        .find(|p| p.to_string_lossy().ends_with("packages/feedback/plugin.toml"))
+        .expect("default_oss_plugin_roots() must include packages/feedback/plugin.toml")
 }
 
 #[test]
@@ -30,7 +30,7 @@ fn default_oss_plugin_roots_and_config_include_feedback() {
     assert!(manifest.is_file(), "missing manifest at {}", manifest.display());
 
     let root = manifest.parent().unwrap().to_path_buf();
-    let specs = impromptu_core::plugin::load_plugins_from_roots(&[root]).unwrap();
+    let specs = impromptu::runtime::plugin_fs::load_plugins_from_roots(&[root]).unwrap();
     assert_eq!(specs.len(), 1);
     let spec = &specs[0];
     assert_eq!(spec.name, "feedback");
@@ -231,7 +231,7 @@ fi"#,
     }
 
     // Verify Store state persisted by `impromptu-feedback`: a single `status:open` feedback node
-    // and ZERO duplicate `task-fb-*` tasks (task promotion is owned exclusively by `plugins/flywheel`).
+    // and ZERO duplicate `task-fb-*` tasks (task promotion is owned exclusively by `packages/flywheel`).
     let store = open_store_path(&db).expect("open feedback e2e db");
     let fb_nodes = store
         .node_query(impromptu_store::NodeQuery {
@@ -246,7 +246,7 @@ fi"#,
     assert!(fb_node.body.get("promoted_task_id").is_none());
     assert!(
         store.node_get(&format!("task-fb-{}", fb_node.id)).unwrap().is_none(),
-        "plugins/feedback must not create duplicate task-fb-* tasks"
+        "packages/feedback must not create duplicate task-fb-* tasks"
     );
     let fb_id = fb_node.id.clone();
     drop(store);

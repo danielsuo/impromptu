@@ -1,0 +1,4152 @@
+// Pure 6-primitive Option B Direct-Store adapter for packages/workbench/ui (lazy-loaded).
+import { type CommandApprovalInput, awaitCommandResult, dispatchCommand } from '@imp/core/commands';
+import { type ImpClient, getDefaultImpClient } from '@imp/core/host/client';
+import type { SyncTransport } from '@imp/core/state';
+import {
+  type CachedPageRecord,
+  type CachedPageTier,
+  type CommitErrorKind,
+  type CommitOp,
+  type EntityKey,
+  type Handle,
+  type JsonObject,
+  type JsonValue,
+  type NodeRecord,
+  type Precondition,
+  type SqlScalar,
+  type TableRowRecord,
+  parseDomainRevEtag,
+  utf8ByteLength,
+} from '@imp/core/idb';
+import type {
+  ApplyStoreEventsInput,
+  ApplyStoreEventsOptions,
+  ApplyStoreEventsResult,
+  IncomingTreesQueryLike,
+  IncomingTreesResultLike,
+  OfflineCache,
+  PutPageInput,
+  ReadCacheStoreBasesInput,
+  ReadCacheTransport,
+  SeedIncomingTreesOptions,
+  SeedIncomingTreesOutcome,
+  SeedRootFenceLike,
+  SeedRootItemLike,
+  StoreEventLike,
+} from './offline_cache';
+import {
+  type ConnectionState,
+  type InboundSyncEvent,
+  type OpProbeResult,
+  type ReadResultFor,
+  type ReadSyncHeaders,
+  type ResyncReason,
+  type StoreTransport,
+  type SyncCursor,
+  type SyncDeltaOp,
+  type TransportCommitRequest,
+  type TransportCommitResult,
+  type TransportReadQuery,
+  type TransportReadResult,
+  isValidClientOpId,
+} from '@imp/core/host/store';
+import { mintClientOpId } from '@imp/core/dispatch';
+
+export type DirectStoreAuth =
+  | { readonly kind: 'bearer'; readonly token: string }
+  | { readonly kind: 'cookie' };
+
+export interface StaticStoreConfigEntry {
+  readonly id: string;
+  readonly url: string;
+  readonly label?: string;
+}
+
+export interface StaticHostConfig {
+  readonly stores: readonly StaticStoreConfigEntry[];
+  readonly activeStoreId?: string;
+}
+
+export interface DirectStoreBinding {
+  readonly config: StaticHostConfig;
+  readonly basePath: string;
+  readonly activeStoreId: string;
+  readonly authForStore?: ((store: StaticStoreConfigEntry) => DirectStoreAuth | undefined) | undefined;
+  readonly onAuthRequired?: ((storeId: string) => void) | undefined;
+}
+
+export type DirectStoreInput =
+  | StaticHostConfig
+  | {
+      readonly config?: StaticHostConfig | null;
+      readonly basePath?: string;
+      readonly activeStoreId?: string;
+      readonly probe?: boolean;
+      readonly authForStore?: ((store: StaticStoreConfigEntry) => DirectStoreAuth | undefined) | undefined;
+      readonly onAuthRequired?: ((storeId: string) => void) | undefined;
+    };
+
+const STORE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const BAD_URL_RE = /[\x00-\x1f\x7f]|^(?:javascript|data|vbscript):|\/\/[^/@]*@/i;
+export const STORE_V1 = '/api' + '/v1';
+const GLOBAL_CFG_KEY = '__impDirectStoreConfig';
+const CLIENT_MAP = new WeakMap<object, DirectStoreBinding>();
+const PROBE_INFLIGHT = new WeakMap<object, Promise<DirectStoreBinding | null>>();
+const PROBE_EMPTY = new WeakSet<object>();
+
+const isObj = (v: unknown): v is Record<string, unknown> =>
+  !!v && typeof v === 'object' && !Array.isArray(v);
+const asStr = (v: unknown): string => (typeof v === 'string' ? v : '');
+const asTrim = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
+const isSafeInt = (v: unknown): v is number =>
+  typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+
+export function parseStoreConfigJson(raw: unknown): StaticHostConfig | null {
+  if (!isObj(raw) || !Array.isArray(raw['stores'])) return null;
+  const seen = new Set<string>();
+  const stores: StaticStoreConfigEntry[] = [];
+  for (const item of raw['stores']) {
+    if (!isObj(item)) return null;
+    const rawId = asTrim(item['id']);
+    const id = STORE_ID_RE.test(rawId) ? rawId : '';
+    const rawUrl = id && typeof item['url'] === 'string' ? item['url'].trim().replace(/\/+$/, '') : '';
+    let validUrl: string | null = null;
+    if (rawUrl && !BAD_URL_RE.test(rawUrl)) {
+      if (rawUrl.startsWith('/stores/')) {
+        validUrl = rawUrl;
+      } else if (/^https?:\/\//i.test(rawUrl)) {
+        try {
+          const parsed = new URL(rawUrl);
+          if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname) {
+            validUrl = rawUrl;
+          }
+        } catch {
+          validUrl = null;
+        }
+      }
+    }
+    if (!validUrl || seen.has(id)) return null;
+    seen.add(id);
+    const label = asTrim(item['label']);
+    stores.push({ id, url: validUrl, ...(label ? { label } : {}) });
+  }
+  if (!stores.length) return null;
+  const rawActive = asTrim(raw['activeStoreId']) || asTrim(raw['default_store']);
+  const activeStoreId = rawActive && seen.has(rawActive) ? rawActive : undefined;
+  return { stores, ...(activeStoreId ? { activeStoreId } : {}) };
+}
+
+interface StoreConfigProbeResult {
+  readonly config: StaticHostConfig | null;
+  readonly definitive: boolean;
+}
+
+async function probeStoreConfigInternal(opts: {
+  readonly baseUrl?: string;
+  readonly fetch?: typeof fetch;
+  readonly signal?: AbortSignal;
+}): Promise<StoreConfigProbeResult> {
+  const fx = opts.fetch ?? ((u: RequestInfo | URL, init?: RequestInit) => getDefaultImpClient().fetch(String(u), init));
+  const base = opts.fetch ? (opts.baseUrl ?? '').replace(/\/+$/, '') : '';
+  try {
+    const r = await fx(`${base}/config.json`, {
+      cache: 'no-store',
+      credentials: 'same-origin',
+      redirect: 'manual',
+      ...(opts.signal ? { signal: opts.signal } : {}),
+    });
+    const st = r.status || 302;
+    if (st === 404 || st === 204 || (st >= 400 && st < 500)) {
+      return { config: null, definitive: true };
+    }
+    if (!r.ok || st >= 300) {
+      return { config: null, definitive: st >= 300 && st < 500 };
+    }
+    const raw: unknown = await r.json().catch(() => null);
+    return { config: parseStoreConfigJson(raw), definitive: true };
+  } catch {
+    return { config: null, definitive: false };
+  }
+}
+
+export async function loadStoreConfigJson(opts: {
+  readonly baseUrl?: string;
+  readonly fetch?: typeof fetch;
+  readonly signal?: AbortSignal;
+} = {}): Promise<StaticHostConfig | null> {
+  return (await probeStoreConfigInternal(opts)).config;
+}
+
+function raceSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T | null> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.resolve(null);
+  return new Promise<T | null>((resolve, reject) => {
+    const onAbort = () => resolve(null);
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (v) => { signal.removeEventListener('abort', onAbort); resolve(v); },
+      (e) => { signal.removeEventListener('abort', onAbort); reject(e); },
+    );
+  });
+}
+
+export function bindDirectStoreConfig(
+  key: object,
+  config: StaticHostConfig,
+  opts?: {
+    readonly basePath?: string;
+    readonly activeStoreId?: string;
+    readonly authForStore?: ((store: StaticStoreConfigEntry) => DirectStoreAuth | undefined) | undefined;
+    readonly onAuthRequired?: ((storeId: string) => void) | undefined;
+  },
+): DirectStoreBinding {
+  const activeStoreId =
+    (opts?.activeStoreId && config.stores.some((s) => s.id === opts.activeStoreId)
+      ? opts.activeStoreId
+      : config.activeStoreId) ?? config.stores[0]!.id;
+  const binding: DirectStoreBinding = {
+    config,
+    basePath: (opts?.basePath ?? '').replace(/\/+$/, ''),
+    activeStoreId,
+    ...(opts?.authForStore ? { authForStore: opts.authForStore } : {}),
+    ...(opts?.onAuthRequired ? { onAuthRequired: opts.onAuthRequired } : {}),
+  };
+  CLIENT_MAP.set(key, binding);
+  PROBE_EMPTY.delete(key);
+  return binding;
+}
+
+export function getGlobalDirectStoreConfig(): StaticHostConfig | null {
+  const g = globalThis as Record<string, unknown>;
+  return parseStoreConfigJson(g[GLOBAL_CFG_KEY]);
+}
+
+export function getDirectStoreBinding(key: object | null | undefined): DirectStoreBinding | null {
+  if (key) {
+    const hit = CLIENT_MAP.get(key);
+    if (hit) return hit;
+  }
+  const globalCfg = getGlobalDirectStoreConfig();
+  if (globalCfg && key) {
+    return bindDirectStoreConfig(key, globalCfg);
+  }
+  return globalCfg ? { config: globalCfg, basePath: '', activeStoreId: globalCfg.activeStoreId ?? globalCfg.stores[0]!.id } : null;
+}
+
+export async function resolveDirectStoreBinding(
+  client: ImpClient,
+  input?: DirectStoreInput | null,
+  signal?: AbortSignal,
+): Promise<DirectStoreBinding | null> {
+  const cached = CLIENT_MAP.get(client);
+  if (cached) return cached;
+  if (input && typeof input === 'object' && 'stores' in input) {
+    const parsed = parseStoreConfigJson(input);
+    return parsed ? bindDirectStoreConfig(client, parsed, { basePath: client.baseUrl }) : null;
+  }
+  if (input && typeof input === 'object' && input.config !== undefined) {
+    if (!input.config) return null;
+    const parsed = parseStoreConfigJson(input.config);
+    return parsed
+      ? bindDirectStoreConfig(client, parsed, {
+          basePath: input.basePath ?? client.baseUrl,
+          ...(input.activeStoreId ? { activeStoreId: input.activeStoreId } : {}),
+          ...(input.authForStore ? { authForStore: input.authForStore } : {}),
+          ...(input.onAuthRequired ? { onAuthRequired: input.onAuthRequired } : {}),
+        })
+      : null;
+  }
+  const globalCfg = getGlobalDirectStoreConfig();
+  if (globalCfg) {
+    return bindDirectStoreConfig(client, globalCfg, {
+      basePath: (isObj(input) && typeof input['basePath'] === 'string' ? input['basePath'] : undefined) ?? client.baseUrl,
+      ...(isObj(input) && typeof input['authForStore'] === 'function' ? { authForStore: input['authForStore'] as DirectStoreBinding['authForStore'] } : {}),
+      ...(isObj(input) && typeof input['onAuthRequired'] === 'function' ? { onAuthRequired: input['onAuthRequired'] as DirectStoreBinding['onAuthRequired'] } : {}),
+    });
+  }
+  if (!isObj(input) || input['probe'] !== true) return null;
+  if (PROBE_EMPTY.has(client)) return null;
+  const inflight = PROBE_INFLIGHT.get(client);
+  if (inflight) return raceSignal(inflight, signal);
+  const basePath = (typeof input['basePath'] === 'string' ? input['basePath'] : client.baseUrl).replace(/\/+$/, '');
+  const job = probeStoreConfigInternal({
+    fetch: (u, init) => client.fetch(String(u), init),
+  })
+    .then(({ config, definitive }) => {
+      if (!config) {
+        if (definitive) PROBE_EMPTY.add(client);
+        return null;
+      }
+      return bindDirectStoreConfig(client, config, {
+        basePath,
+        ...(typeof input['activeStoreId'] === 'string' ? { activeStoreId: input['activeStoreId'] } : {}),
+        ...(typeof input['authForStore'] === 'function' ? { authForStore: input['authForStore'] as DirectStoreBinding['authForStore'] } : {}),
+        ...(typeof input['onAuthRequired'] === 'function' ? { onAuthRequired: input['onAuthRequired'] as DirectStoreBinding['onAuthRequired'] } : {}),
+      });
+    })
+    .finally(() => {
+      PROBE_INFLIGHT.delete(client);
+    });
+  PROBE_INFLIGHT.set(client, job);
+  return raceSignal(job, signal);
+}
+
+export function resolveStoreEntry(
+  binding: DirectStoreBinding,
+  storeId?: string,
+): { readonly entry: StaticStoreConfigEntry; readonly storeBase: string; readonly renderBase: string } {
+  const want = (storeId ?? '').trim();
+  let entry: StaticStoreConfigEntry | undefined;
+  if (want && want !== 'default') {
+    entry = binding.config.stores.find((s) => s.id === want);
+    if (!entry) {
+      throw Object.assign(new Error(`Unknown store_id: ${want}`), { status: 404, code: 'E_UNKNOWN_STORE' });
+    }
+  } else {
+    entry = binding.config.stores.find((s) => s.id === binding.activeStoreId) ?? binding.config.stores[0]!;
+  }
+  let storeBase = entry.url.replace(/\/+$/, '');
+  if (storeBase.startsWith('/') && binding.basePath && storeBase.startsWith(`${binding.basePath}/`)) {
+    storeBase = storeBase.slice(binding.basePath.length);
+  }
+  const renderBase =
+    storeBase.startsWith('/') && binding.basePath && storeBase !== binding.basePath
+      ? `${binding.basePath}${storeBase}`
+      : storeBase;
+  return { entry, storeBase, renderBase };
+}
+
+export async function storeFetch(
+  client: Pick<ImpClient, 'fetch'>,
+  binding: DirectStoreBinding,
+  storeId: string | undefined,
+  subPath: string,
+  init: RequestInit = {},
+): Promise<Response> {
+  const { entry, storeBase } = resolveStoreEntry(binding, storeId);
+  const url = `${storeBase}${subPath.startsWith('/') ? subPath : `/${subPath}`}`;
+  const auth = binding.authForStore?.(entry);
+  const headers = new Headers(init.headers);
+  let credentials = init.credentials;
+  if (auth?.kind === 'bearer' && auth.token) {
+    if (!headers.has('authorization')) headers.set('authorization', `Bearer ${auth.token}`);
+    credentials = 'omit';
+  } else if (auth?.kind === 'cookie' && !credentials) {
+    credentials = 'same-origin';
+  }
+  const resp = await client.fetch(url, {
+    ...init,
+    headers,
+    ...(credentials ? { credentials } : {}),
+  });
+  if (resp.status === 401) {
+    binding.onAuthRequired?.(entry.id);
+  }
+  return resp;
+}
+
+export function parseStoreSeqHeader(headers: Headers): number {
+  const raw = headers.get('x-imp-store-seq')?.trim() ?? '';
+  if (!/^\d+$/.test(raw)) return 0;
+  const n = Number(raw);
+  return Number.isSafeInteger(n) && n >= 0 ? n : 0;
+}
+
+export async function directStoreRead<T = unknown>(
+  client: ImpClient,
+  binding: DirectStoreBinding,
+  read: unknown,
+  opts?: {
+    readonly storeId?: string;
+    readonly fields?: readonly string[];
+    readonly max_body_bytes?: number;
+    readonly signal?: AbortSignal;
+  },
+): Promise<{ readonly result: T; readonly asOfSeq: number; readonly headers: Headers; readonly bodyTruncated?: boolean }> {
+  const payload: Record<string, unknown> = { op: 'read', read };
+  if (opts?.fields?.length) payload['fields'] = opts.fields;
+  if (opts?.max_body_bytes !== undefined) payload['max_body_bytes'] = opts.max_body_bytes;
+  const resp = await storeFetch(client, binding, opts?.storeId, `${STORE_V1}/read`, {
+    method: 'POST',
+    cache: 'no-store',
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify(payload),
+    ...(opts?.signal ? { signal: opts.signal } : {}),
+  });
+  const body: unknown = await resp.json().catch(() => null);
+  if (!resp.ok) {
+    const msg = isObj(body) && asTrim(body['error']) ? asTrim(body['error']) : `Store read failed (${resp.status})`;
+    const code = isObj(body) && asTrim(body['code']) ? asTrim(body['code']) : undefined;
+    throw Object.assign(new Error(msg), { status: resp.status, ...(code ? { code } : {}) });
+  }
+  const obj = isObj(body) ? body : {};
+  return {
+    result: obj['result'] as T,
+    asOfSeq: parseStoreSeqHeader(resp.headers),
+    headers: resp.headers,
+    ...(obj['body_truncated'] === true ? { bodyTruncated: true } : {}),
+  };
+}
+
+export async function directStoreQuery<T = unknown>(
+  client: ImpClient,
+  binding: DirectStoreBinding,
+  req:
+    | { readonly op: 'tagged_page'; readonly query: Record<string, unknown>; readonly fields?: readonly string[]; readonly max_body_bytes?: number }
+    | { readonly op: 'incoming_tree'; readonly query: Record<string, unknown>; readonly fields?: readonly string[]; readonly max_body_bytes?: number }
+    | { readonly op: 'active_nodes_page'; readonly after_id?: string | null; readonly limit?: number; readonly fields?: readonly string[]; readonly max_body_bytes?: number },
+  opts?: { readonly storeId?: string; readonly signal?: AbortSignal },
+): Promise<{ readonly result: T; readonly asOfSeq: number; readonly headers: Headers }> {
+  const resp = await storeFetch(client, binding, opts?.storeId, `${STORE_V1}/query`, {
+    method: 'POST',
+    cache: 'no-store',
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify(req),
+    ...(opts?.signal ? { signal: opts.signal } : {}),
+  });
+  const body: unknown = await resp.json().catch(() => null);
+  if (!resp.ok) {
+    const msg = isObj(body) && asTrim(body['error']) ? asTrim(body['error']) : `Store query failed (${resp.status})`;
+    const code = isObj(body) && asTrim(body['code']) ? asTrim(body['code']) : undefined;
+    throw Object.assign(new Error(msg), { status: resp.status, ...(code ? { code } : {}) });
+  }
+  const obj = isObj(body) ? body : {};
+  return {
+    result: obj['result'] as T,
+    asOfSeq: parseStoreSeqHeader(resp.headers),
+    headers: resp.headers,
+  };
+}
+
+export interface DirectCommitOutcome {
+  readonly ok: boolean;
+  readonly status: number;
+  readonly headSeq?: number;
+  readonly deduped?: boolean;
+  readonly clientOpId: string;
+  readonly nodes?: readonly unknown[];
+  readonly edges?: readonly unknown[];
+  readonly events?: readonly unknown[];
+  readonly tableRows?: readonly unknown[];
+  readonly deletedRows?: readonly unknown[];
+  readonly kind?: CommitErrorKind | 'network' | 'auth_required' | 'unknown';
+  readonly code?: string;
+  readonly message?: string;
+  readonly retryable?: boolean;
+  readonly pending?: boolean;
+  readonly retryAfterMs?: number;
+  readonly serverRecord?: JsonValue;
+  readonly serverVersion?: number;
+  readonly seq?: number;
+}
+
+function parseRetryAfterMs(raw: string | null): number | undefined {
+  if (!raw) return undefined;
+  const s = raw.trim();
+  if (/^\d+$/.test(s)) return Math.min(300_000, Math.max(250, Number(s) * 1000));
+  const t = Date.parse(s);
+  return Number.isFinite(t) ? Math.min(300_000, Math.max(250, t - Date.now())) : undefined;
+}
+
+/**
+ * Commits pre-built `{ preconditions, ops }` to `POST /api/v1/commit`.
+ * Serializes the payload ONCE before any network-drop retry so retries are
+ * byte-identical (`compute_commit_request_hash` returns `deduped: true` instead of `409`).
+ */
+export async function directStoreCommit(
+  client: ImpClient,
+  binding: DirectStoreBinding,
+  req: {
+    readonly preconditions?: readonly unknown[];
+    readonly ops: readonly unknown[];
+    readonly clientOpId?: string;
+    readonly storeId?: string;
+    readonly storeUid?: string;
+    readonly signal?: AbortSignal;
+    readonly maxRetries?: number;
+  },
+): Promise<DirectCommitOutcome> {
+  const clientOpId = req.clientOpId ?? mintClientOpId();
+  if (!isValidClientOpId(clientOpId)) {
+    return { ok: false, status: 400, clientOpId, kind: 'validation', message: 'Invalid client_op_id', retryable: false };
+  }
+  // Build and serialize ONCE so retries cannot mutate ops/timestamps.
+  const serializedBody = JSON.stringify({
+    client_op_id: clientOpId,
+    preconditions: req.preconditions ?? [],
+    ops: req.ops,
+  });
+  const maxRetries = Math.max(0, Math.min(4, req.maxRetries ?? 1));
+
+  let resp: Response;
+  let dataObj: Record<string, unknown> = {};
+  for (let attempt = 0; ; attempt++) {
+    if (req.signal?.aborted) {
+      return { ok: false, status: 0, clientOpId, kind: 'network', message: 'Aborted', retryable: false };
+    }
+    try {
+      resp = await storeFetch(client, binding, req.storeId, `${STORE_V1}/commit`, {
+        method: 'POST',
+        cache: 'no-store',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json',
+          ...(req.storeUid ? { 'x-imp-store-uid': req.storeUid } : {}),
+        },
+        body: serializedBody,
+        ...(req.signal ? { signal: req.signal } : {}),
+      });
+      const parsed: unknown = await resp.json().catch(() => null);
+      dataObj = isObj(parsed) ? parsed : {};
+      break;
+    } catch (err) {
+      if (req.signal?.aborted || attempt >= maxRetries) {
+        return {
+          ok: false,
+          status: 0,
+          clientOpId,
+          kind: 'network',
+          message: err instanceof Error ? err.message : String(err),
+          retryable: !req.signal?.aborted,
+        };
+      }
+      await new Promise<void>((resolve) => {
+        const tm = setTimeout(resolve, 100 * (attempt + 1));
+        req.signal?.addEventListener('abort', () => { clearTimeout(tm); resolve(); }, { once: true });
+      });
+    }
+  }
+
+  const st = resp.status;
+  const code = asTrim(dataObj['code']) || undefined;
+  const message = asTrim(dataObj['error']) || `HTTP ${st}`;
+  const retryAfterMs = parseRetryAfterMs(resp.headers.get('retry-after'));
+
+  if (st === 202) {
+    return { ok: false, status: 202, clientOpId, kind: 'unknown', pending: true, message: asTrim(dataObj['error']) || 'Pending', retryable: true, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) };
+  }
+  if (resp.ok) {
+    const rawHeadSeq = dataObj['head_seq'];
+    if (!isSafeInt(rawHeadSeq)) {
+      return { ok: false, status: st, clientOpId, kind: 'backend', message: 'Missing CommitResult.head_seq', retryable: false };
+    }
+    return {
+      ok: true,
+      status: st,
+      clientOpId,
+      headSeq: rawHeadSeq,
+      ...(dataObj['deduped'] === true ? { deduped: true } : {}),
+      ...(Array.isArray(dataObj['nodes']) ? { nodes: dataObj['nodes'] } : {}),
+      ...(Array.isArray(dataObj['edges']) ? { edges: dataObj['edges'] } : {}),
+      ...(Array.isArray(dataObj['events']) ? { events: dataObj['events'] } : {}),
+      ...(Array.isArray(dataObj['table_rows']) ? { tableRows: dataObj['table_rows'] } : {}),
+      ...(Array.isArray(dataObj['deleted_rows']) ? { deletedRows: dataObj['deleted_rows'] } : {}),
+    };
+  }
+  if (st === 401) {
+    return { ok: false, status: 401, clientOpId, kind: 'auth_required', ...(code ? { code } : {}), message, retryable: false };
+  }
+  if (st === 403) {
+    const vetoed = code === 'E_VETOED' || /veto/i.test(message);
+    return { ok: false, status: 403, clientOpId, kind: vetoed ? 'vetoed' : 'permission', ...(code ? { code } : {}), message, retryable: false };
+  }
+  if (st === 409) {
+    if (code === 'E_IDEMPOTENCY_MISMATCH') {
+      return { ok: false, status: 409, clientOpId, kind: 'idempotency', code, message, retryable: false };
+    }
+    if (code === 'E_OP_UNKNOWN') {
+      return { ok: false, status: 409, clientOpId, kind: 'unknown', code, message, retryable: false };
+    }
+    const sv = isSafeInt(dataObj['server_version']) ? dataObj['server_version'] : undefined;
+    const seq = isSafeInt(dataObj['seq']) ? dataObj['seq'] : undefined;
+    return {
+      ok: false,
+      status: 409,
+      clientOpId,
+      kind: 'precondition',
+      code: code ?? 'E_PRECONDITION_FAILED',
+      message,
+      retryable: false,
+      ...(dataObj['server_record'] !== undefined ? { serverRecord: dataObj['server_record'] as JsonValue } : {}),
+      ...(sv !== undefined ? { serverVersion: sv } : {}),
+      ...(seq !== undefined ? { seq } : {}),
+    };
+  }
+  if (st >= 400 && st < 500 && st !== 408 && st !== 429) {
+    return { ok: false, status: st, clientOpId, kind: 'validation', ...(code ? { code } : {}), message, retryable: false };
+  }
+  return {
+    ok: false,
+    status: st,
+    clientOpId,
+    kind: st === 508 ? 'depth' : 'backend',
+    ...(code ? { code } : {}),
+    message,
+    retryable: st === 408 || st === 429 || st >= 500,
+    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+  };
+}
+
+export async function dispatchAgentCommand<T = Record<string, unknown>>(
+  client: ImpClient,
+  binding: DirectStoreBinding,
+  opts: {
+    readonly op: string;
+    readonly door: 'read' | 'two_way' | 'one_way';
+    readonly params: Record<string, unknown>;
+    readonly storeId?: string;
+    readonly targetActor?: string;
+    readonly clientOpId?: string;
+    readonly ttlMs?: number;
+    readonly waitTimeoutMs?: number;
+    readonly approval?: CommandApprovalInput;
+    readonly signal?: AbortSignal;
+  },
+): Promise<{ readonly result: T; readonly node: Record<string, unknown>; readonly headSeq: number }> {
+  const sig = opts.signal ?? new AbortController().signal;
+  const storeId = opts.storeId || 'default';
+  const ttlMs = Math.max(5_000, opts.ttlMs ?? 30_000);
+  const inlineCmdNodes = new Map<string, { readonly node: NodeRecord; readonly headSeq: number }>();
+  let lastNode: Record<string, unknown> = {};
+  let commitErr: { readonly status: number; readonly code?: string; readonly kind: string; readonly message: string } | undefined;
+  let commitHeadSeq = 0;
+
+  const transport: SyncTransport = {
+    connect() {},
+    async read(_s, query, readSig) {
+      if (query.kind !== 'node') throw new Error(`Unsupported command read kind: ${query.kind}`);
+      const cached = inlineCmdNodes.get(query.id);
+      if (cached) {
+        inlineCmdNodes.delete(query.id);
+        lastNode = cached.node as unknown as Record<string, unknown>;
+        return { kind: 'node', node: cached.node, asOfSeq: cached.headSeq } as never;
+      }
+      const readRes = await directStoreRead<Record<string, unknown>>(
+        client,
+        binding,
+        { Node: { id: query.id } },
+        { ...(opts.storeId ? { storeId: opts.storeId } : {}), signal: readSig },
+      );
+      const rawNode = isObj(readRes.result) && 'Node' in readRes.result ? readRes.result['Node'] : readRes.result;
+      if (isObj(rawNode)) lastNode = rawNode;
+      const rec = toNodeRecord(rawNode);
+      return { kind: 'node', node: rec, asOfSeq: readRes.asOfSeq || commitHeadSeq } as never;
+    },
+    async commit(req, commitSig): Promise<TransportCommitResult> {
+      const committed = await directStoreCommit(client, binding, {
+        preconditions: req.preconditions,
+        ops: req.ops,
+        clientOpId: req.clientOpId,
+        ...(opts.storeId ? { storeId: opts.storeId } : {}),
+        signal: commitSig,
+      });
+      if (!committed.ok) {
+        const errKind: CommitErrorKind =
+          committed.kind === 'precondition'
+          || committed.kind === 'validation'
+          || committed.kind === 'permission'
+          || committed.kind === 'vetoed'
+          || committed.kind === 'idempotency'
+          || committed.kind === 'depth'
+          || committed.kind === 'backend'
+            ? committed.kind
+            : 'backend';
+        commitErr = {
+          status: committed.status,
+          ...(committed.code ? { code: committed.code } : {}),
+          kind: committed.kind ?? errKind,
+          message: committed.message ?? 'Agent command commit failed',
+        };
+        return {
+          ok: false,
+          kind: errKind,
+          ...(committed.code ? { code: committed.code } : {}),
+          message: committed.message ?? 'Agent command commit failed',
+          sent: true,
+        };
+      }
+      commitHeadSeq = committed.headSeq ?? 0;
+      for (const raw of committed.nodes ?? []) {
+        const rec = toNodeRecord(raw);
+        if (rec) inlineCmdNodes.set(rec.id, { node: rec, headSeq: commitHeadSeq });
+      }
+      return { ok: true, headSeq: commitHeadSeq, ...(committed.deduped ? { deduplicated: true } : {}) };
+    },
+  };
+
+  const dispatched = await dispatchCommand(transport, {
+    storeId,
+    op: opts.op,
+    door: opts.door,
+    params: opts.params as JsonObject,
+    ...(opts.clientOpId !== undefined ? { clientOpId: opts.clientOpId } : {}),
+    ...(opts.targetActor ? { assignee: opts.targetActor } : {}),
+    ...(opts.approval ? { approval: opts.approval } : {}),
+    extraTags: [`op:${opts.op}`],
+    ttlMs,
+  }, sig);
+
+  if (!dispatched.commit.ok) {
+    const ce = commitErr as { readonly status: number; readonly code?: string; readonly kind: string; readonly message: string } | undefined;
+    throw Object.assign(new Error(ce?.message ?? dispatched.commit.message), {
+      status: ce?.status ?? 400,
+      ...(ce?.code ? { code: ce.code } : dispatched.commit.code ? { code: dispatched.commit.code } : {}),
+      kind: ce?.kind ?? dispatched.commit.kind,
+    });
+  }
+
+  const waitTimeoutMs = Math.max(500, opts.waitTimeoutMs ?? 15_000);
+  const outcome = await awaitCommandResult(transport, storeId, dispatched.commandId, sig, { timeoutMs: waitTimeoutMs });
+  if (outcome.status !== 'succeeded') {
+    const errMsg = (typeof outcome.error?.['message'] === 'string' && outcome.error['message'])
+      || (typeof outcome.error?.['error'] === 'string' && outcome.error['error'])
+      || `Command ${opts.op} ${outcome.status}`;
+    const errCode = (typeof outcome.error?.['code'] === 'string' && outcome.error['code']) || 'E_AGENT_COMMAND_FAILED';
+    const errStatus = errCode === 'E_UPDATE_IN_PROGRESS' ? 409 : errCode === 'E_APPROVAL_REQUIRED' ? 403 : 500;
+    throw Object.assign(new Error(errMsg), { status: errStatus, code: errCode });
+  }
+  return {
+    result: (outcome.result ?? (isObj(lastNode['body']) ? lastNode['body'] : {})) as T,
+    node: lastNode,
+    headSeq: outcome.headSeq ?? commitHeadSeq,
+  };
+}
+
+// ── SqlVal & StoreRead decoding helpers ─────────────────────────────────────────
+
+const encodeSqlVal = (v: SqlScalar): unknown =>
+  v === null ? 'Null' : { [typeof v === 'string' ? 'Text' : typeof v === 'number' ? (Number.isSafeInteger(v) ? 'Int' : 'Real') : 'Bool']: v };
+
+const decodeSqlVal = (v: unknown): SqlScalar => {
+  if (v === 'Null' || v === null || v === undefined) return null;
+  if (isObj(v)) {
+    if ('Json' in v) return JSON.stringify(v['Json']);
+    const inner = v['Text'] ?? v['Int'] ?? v['Real'] ?? v['Bool'];
+    return inner === undefined ? null : (inner as SqlScalar);
+  }
+  return typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean' ? v : null;
+};
+
+const toNodeRecord = (v: unknown): NodeRecord | null => {
+  if (!isObj(v) || typeof v['id'] !== 'string' || !isObj(v['body']) || !isSafeInt(v['version'])) return null;
+  return {
+    id: v['id'],
+    tags: Array.isArray(v['tags']) ? v['tags'].filter((t): t is string => typeof t === 'string') : [],
+    owner: asStr(v['owner']),
+    body: v['body'] as JsonObject,
+    version: v['version'],
+    updated_at: typeof v['updated_at'] === 'number' ? v['updated_at'] : 0,
+  };
+};
+
+const toTableRowRecord = (table: string, raw: unknown, fallbackPk?: string | number): TableRowRecord | null => {
+  if (!isObj(raw)) return null;
+  const cols = isObj(raw['columns']) ? raw['columns'] : isObj(raw['fields']) ? raw['fields'] : null;
+  if (!cols) return null;
+  const fields: Record<string, SqlScalar> = {};
+  for (const [k, v] of Object.entries(cols)) fields[k] = decodeSqlVal(v);
+  const pkVal = fallbackPk ?? fields['id'] ?? Object.values(fields)[0] ?? '';
+  const pk = typeof pkVal === 'string' || typeof pkVal === 'number' ? pkVal : String(pkVal ?? '');
+  return {
+    table,
+    pk,
+    fields,
+    ...(isSafeInt(raw['version']) ? { version: raw['version'] } : {}),
+  };
+};
+
+const encodeTransportRead = (q: TransportReadQuery): unknown => {
+  if (q.kind === 'node') return { Node: { id: q.id } };
+  if (q.kind === 'table_get') return { TableGet: { table: q.table, pk: encodeSqlVal(q.pk) } };
+  if (q.kind === 'edges') {
+    const t = q.nodeId.trim();
+    const out = q.dir === 'out';
+    const dst = out ? null : /^(human|agent|role|node):/.test(t) ? t : `node:${t}`;
+    return { Edges: { src: out ? t : null, dst, ...(q.edgeKind ? { kind: q.edgeKind } : {}) } };
+  }
+  if (q.kind === 'tag_counts') return { TagCounts: { ...(q.prefix ? { prefix: q.prefix } : {}) } };
+  if (q.kind === 'sync_meta') return 'SyncMeta';
+  if (q.kind === 'snapshot') return { Snapshot: { reads: q.reads.map(encodeTransportRead) } };
+  if (q.kind === 'nodes') {
+    const lim = !q.cursor && isSafeInt(q.limit) ? Math.min(200, q.limit + 1) : 200;
+    return {
+      Nodes: {
+        ...(q.owner ? { owner: q.owner } : {}),
+        ...(q.tags?.length ? { tags: [...new Set(q.tags)] } : {}),
+        ...(q.anyTags?.length ? { any_tags: [...new Set(q.anyTags)] } : {}),
+        ...(q.excludeTags?.length ? { exclude_tags: [...new Set(q.excludeTags)] } : {}),
+        limit: lim,
+        ...(q.orderBy ? { order_by: `${q.orderBy.field}_${q.orderBy.dir}` } : {}),
+      },
+    };
+  }
+  const filters: unknown[] = [];
+  for (const f of q.filters ?? []) {
+    const opName = f.op.replace(/(^|_)(.)/g, (_, __, ch: string) => ch.toUpperCase());
+    if (f.op === 'like') continue;
+    filters.push({
+      column: f.col,
+      op: f.op === 'in' ? { In: f.vals.map(encodeSqlVal) } : 'val' in f ? { [opName]: encodeSqlVal(f.val) } : opName,
+    });
+  }
+  return {
+    TableQuery: {
+      table: q.table,
+      query: {
+        filters,
+        order_by: (q.orderBy ?? []).map((o) => ({ column: o.col, desc: o.dir === 'desc' })),
+        limit: !q.cursor && isSafeInt(q.limit) ? Math.min(200, q.limit + 1) : 200,
+      },
+    },
+  };
+};
+
+const decodeTransportRead = (
+  q: TransportReadQuery,
+  raw: unknown,
+  asOfSeq: number,
+  hdrs: Headers,
+): TransportReadResult => {
+  const syncHeaders: ReadSyncHeaders = {
+    storeUid: hdrs.get('x-imp-store-uid')?.trim() ?? '',
+    schemaVersion: Number(hdrs.get('x-imp-store-schema-version') ?? 0) || 0,
+    eventsFloorSeq: Number(hdrs.get('x-imp-store-floor-seq') ?? 0) || 0,
+  };
+  const d = isObj(raw) ? raw : {};
+  const base = { asOfSeq, ...syncHeaders };
+  if (q.kind === 'node') {
+    const node = toNodeRecord(d['Node']);
+    return { kind: 'node', ...base, node };
+  }
+  if (q.kind === 'nodes') {
+    const list = (Array.isArray(d['Nodes']) ? d['Nodes'] : []).map(toNodeRecord).filter((n): n is NodeRecord => n !== null);
+    const off = q.cursor && /^\d+$/.test(q.cursor) ? Number(q.cursor) : 0;
+    const lim = q.limit;
+    const sliced = list.slice(off);
+    const hasMore = isSafeInt(lim) && sliced.length > lim;
+    return {
+      kind: 'nodes',
+      ...base,
+      items: hasMore ? sliced.slice(0, lim) : sliced,
+      hasMore,
+      nextCursor: hasMore ? String(off + lim!) : null,
+      totalExact: hasMore ? null : list.length,
+    };
+  }
+  if (q.kind === 'edges') {
+    const edges = (Array.isArray(d['Edges']) ? d['Edges'] : [])
+      .filter((e): e is Record<string, unknown> => isObj(e) && typeof e['src'] === 'string' && typeof e['dst'] === 'string')
+      .map((e) => ({ src: e['src'] as string, dst: e['dst'] as Handle, kind: asStr(e['kind']), created_at: typeof e['created_at'] === 'number' ? e['created_at'] : 0 }));
+    return { kind: 'edges', ...base, edges };
+  }
+  if (q.kind === 'table_get') {
+    const row = toTableRowRecord(q.table, d['TableRow'], q.pk);
+    return { kind: 'table', ...base, items: row ? [row] : [], hasMore: false, nextCursor: null, totalExact: row ? 1 : 0 };
+  }
+  if (q.kind === 'table') {
+    const rows = (Array.isArray(d['TableRows']) ? d['TableRows'] : [])
+      .map((r) => toTableRowRecord(q.table, r))
+      .filter((r): r is TableRowRecord => r !== null);
+    const off = q.cursor && /^\d+$/.test(q.cursor) ? Number(q.cursor) : 0;
+    const lim = q.limit;
+    const sliced = rows.slice(off);
+    const hasMore = isSafeInt(lim) && sliced.length > lim;
+    return {
+      kind: 'table',
+      ...base,
+      items: hasMore ? sliced.slice(0, lim) : sliced,
+      hasMore,
+      nextCursor: hasMore ? String(off + lim!) : null,
+      totalExact: hasMore ? null : rows.length,
+    };
+  }
+  if (q.kind === 'tag_counts') {
+    const counts: Record<string, number> = {};
+    for (const c of Array.isArray(d['TagCounts']) ? d['TagCounts'] : []) {
+      if (isObj(c) && typeof c['tag'] === 'string') counts[c['tag']] = isSafeInt(c['count']) ? c['count'] : 0;
+    }
+    return { kind: 'tag_counts', ...base, counts };
+  }
+  if (q.kind === 'sync_meta') {
+    const m = isObj(d['SyncMeta']) ? d['SyncMeta'] : {};
+    return {
+      kind: 'sync_meta',
+      asOfSeq: isSafeInt(m['head_seq']) ? m['head_seq'] : asOfSeq,
+      storeUid: asStr(m['store_uid']) || syncHeaders.storeUid || '',
+      schemaVersion: isSafeInt(m['schema_version']) ? m['schema_version'] : (syncHeaders.schemaVersion ?? 0),
+      eventsFloorSeq: isSafeInt(m['events_floor_seq']) ? m['events_floor_seq'] : (syncHeaders.eventsFloorSeq ?? 0),
+    };
+  }
+  const snap = isObj(d['Snapshot']) ? d['Snapshot'] : {};
+  const results = Array.isArray(snap['results']) ? snap['results'] : [];
+  const snapSeq = isSafeInt(snap['seq']) ? snap['seq'] : asOfSeq;
+  return {
+    kind: 'snapshot',
+    asOfSeq: snapSeq,
+    storeUid: asStr(snap['store_uid']) || syncHeaders.storeUid || '',
+    schemaVersion: isSafeInt(snap['schema_version']) ? snap['schema_version'] : (syncHeaders.schemaVersion ?? 0),
+    eventsFloorSeq: isSafeInt(snap['events_floor_seq']) ? snap['events_floor_seq'] : (syncHeaders.eventsFloorSeq ?? 0),
+    results: q.reads.map((sub, i) => decodeTransportRead(sub, results[i], snapSeq, hdrs)),
+  };
+};
+
+const wirePreToRust = (p: Precondition): unknown => {
+  if ('NodeVersion' in p) return { NodeVersion: p.NodeVersion };
+  if ('EdgeExists' in p) return { EdgeExists: p.EdgeExists };
+  const tv = p.TableVersion;
+  return { TableVersion: { table: tv.table, pk: encodeSqlVal(tv.pk), expected: tv.expected } };
+};
+
+const wireOpToRust = (op: CommitOp): unknown => {
+  if ('TablePut' in op) {
+    const vals: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(op.TablePut.values)) vals[k] = encodeSqlVal(v);
+    return { TablePut: { ...op.TablePut, pk: encodeSqlVal(op.TablePut.pk), values: vals } };
+  }
+  if ('TablePatch' in op) {
+    const fields: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(op.TablePatch.fields)) fields[k] = encodeSqlVal(v);
+    return { TablePatch: { ...op.TablePatch, pk: encodeSqlVal(op.TablePatch.pk), fields } };
+  }
+  if ('TableDelete' in op) {
+    return { TableDelete: { ...op.TableDelete, pk: encodeSqlVal(op.TableDelete.pk) } };
+  }
+  return op;
+};
+
+/** Direct-Store `StoreTransport` over Store HTTP v1 primitives. */
+export function createDirectStoreSyncTransport(opts: {
+  readonly client: ImpClient;
+  readonly binding: DirectStoreBinding;
+  readonly signal?: AbortSignal;
+  readonly onAuthRequired?: () => void;
+  readonly onConnectionState?: (state: ConnectionState) => void;
+  readonly onStoreEvent?: (storeId: string, event: StoreEventLike) => void;
+}): StoreTransport {
+  const { client, binding } = opts;
+  const tabId = mintClientOpId();
+  let paused = false;
+  let authPaused = false;
+  let closed = false;
+  const streamAcs = new Set<AbortController>();
+  let lastCursors: readonly SyncCursor[] = [];
+  let lastHandler: ((ev: InboundSyncEvent) => void) | null = null;
+
+  const stopStreams = (): void => {
+    for (const ac of streamAcs) ac.abort();
+    streamAcs.clear();
+  };
+
+  const connectSingleStore = (
+    c: SyncCursor | undefined,
+    sid: string,
+    onEvent: (ev: InboundSyncEvent) => void,
+    signal: AbortSignal,
+  ): void => {
+    const ac = new AbortController();
+    streamAcs.add(ac);
+    signal.addEventListener('abort', () => { ac.abort(); streamAcs.delete(ac); }, { once: true });
+    const { storeBase } = resolveStoreEntry(binding, sid);
+    const sp = new URLSearchParams();
+    if (c && c.sinceSeq > 0) sp.set('since_seq', String(c.sinceSeq));
+    if (c?.storeUid) sp.set('store_uid', c.storeUid);
+    if (c?.schemaVersion) sp.set('schema_version', String(c.schemaVersion));
+    const url = `${storeBase}${STORE_V1}/events${sp.size > 0 ? `?${sp}` : ''}`;
+    const es = client.openSse(url, { signal: ac.signal });
+    es.onopen = () => {
+      opts.onConnectionState?.('live');
+      onEvent({ kind: 'status', state: 'live' });
+    };
+    es.onerror = () => {
+      opts.onConnectionState?.('reconnecting');
+      onEvent({ kind: 'status', state: 'reconnecting' });
+    };
+    es.addEventListener('hello', (ev: Event) => {
+      try {
+        const p: unknown = JSON.parse((ev as MessageEvent<string>).data);
+        if (isObj(p) && isSafeInt(p['head_seq'])) {
+          const revEpoch = asTrim(p['rev_epoch']);
+          onEvent({
+            kind: 'hello',
+            storeId: sid,
+            headSeq: p['head_seq'],
+            storeUid: asStr(p['store_uid']),
+            schemaVersion: isSafeInt(p['schema_version']) ? p['schema_version'] : 0,
+            eventsFloorSeq: isSafeInt(p['events_floor_seq']) ? p['events_floor_seq'] : 0,
+            ...(revEpoch ? { revEpoch } : {}),
+          });
+        }
+      } catch { /* ignore */ }
+    });
+    es.addEventListener('resync', (ev: Event) => {
+      try {
+        const p: unknown = JSON.parse((ev as MessageEvent<string>).data);
+        if (isObj(p)) {
+          const revEpoch = asTrim(p['rev_epoch']);
+          onEvent({
+            kind: 'resync',
+            storeId: sid,
+            reason: (asTrim(p['reason']) || 'gap_exceeded') as ResyncReason,
+            headSeq: isSafeInt(p['head_seq']) ? p['head_seq'] : 0,
+            storeUid: asStr(p['store_uid']),
+            schemaVersion: isSafeInt(p['schema_version']) ? p['schema_version'] : 0,
+            eventsFloorSeq: isSafeInt(p['events_floor_seq']) ? p['events_floor_seq'] : 0,
+            ...(revEpoch ? { revEpoch } : {}),
+          });
+        }
+      } catch { /* ignore */ }
+    });
+    es.addEventListener('store_event', (ev: Event) => {
+      try {
+        const p: unknown = JSON.parse((ev as MessageEvent<string>).data);
+        if (!isObj(p) || !isSafeInt(p['seq'])) return;
+        const kind = asStr(p['kind']);
+        const target = asStr(p['target']);
+        const payload = isObj(p['payload']) ? p['payload'] : {};
+        const createdAt = typeof p['created_at'] === 'number' ? p['created_at'] : 0;
+        const actor = asTrim(p['actor']);
+        opts.onStoreEvent?.(sid, {
+          seq: p['seq'],
+          kind,
+          ...(actor ? { actor } : {}),
+          target,
+          payload,
+          created_at: createdAt,
+        });
+        const ops: SyncDeltaOp[] = [];
+        if (kind === 'node.put') {
+          const n = toNodeRecord(payload['node'] ?? payload);
+          if (n) ops.push({ kind: 'put_node', node: n });
+        } else if (kind === 'node.deleted') {
+          const id = asStr(payload['id']) || target.replace(/^node:/, '');
+          if (id) ops.push({ kind: 'delete_node', id });
+        } else if (kind.startsWith('edge.') && isObj(payload)) {
+          const src = asStr(payload['src']);
+          const dst = asStr(payload['dst']) as Handle;
+          const ek = asStr(payload['kind']);
+          if (src && dst) {
+            ops.push(kind === 'edge.put'
+              ? { kind: 'put_edge', edge: { src, dst, kind: ek, created_at: createdAt } }
+              : { kind: 'delete_edge', src, dst, edgeKind: ek });
+          }
+        } else {
+          ops.push({ kind: 'emit_event', eventKind: kind, target, payload: payload as JsonObject });
+        }
+        const echoed = asTrim(p['client_op_id']);
+        onEvent({
+          kind: 'delta',
+          storeId: sid,
+          txSeq: p['seq'],
+          lastSeq: p['seq'],
+          ops,
+          ...(echoed ? { echoedOpIds: [echoed] } : {}),
+        });
+      } catch { /* ignore */ }
+    });
+  };
+
+  const connectMany = (
+    cursors: readonly SyncCursor[],
+    onEvent: (ev: InboundSyncEvent) => void,
+    signal: AbortSignal,
+  ): void => {
+    lastCursors = cursors;
+    lastHandler = onEvent;
+    if (closed || signal.aborted || paused || authPaused) return;
+    stopStreams();
+    if (cursors.length === 0) {
+      connectSingleStore(undefined, binding.activeStoreId, onEvent, signal);
+      return;
+    }
+    const seen = new Set<string>();
+    for (const c of cursors) {
+      const sid = c.storeId || binding.activeStoreId;
+      if (seen.has(sid)) continue;
+      seen.add(sid);
+      connectSingleStore(c, sid, onEvent, signal);
+    }
+  };
+
+  return {
+    tabId,
+    mode: 'direct',
+    uiVersion: null,
+    connect: (c, f, s) => connectMany([c], f, s),
+    connectMany,
+    subscribeTraces: () => () => {},
+    pause() { paused = true; stopStreams(); },
+    pauseAuth() { authPaused = true; stopStreams(); },
+    reopen() {
+      paused = false;
+      if (!authPaused && !closed && lastHandler) connectMany(lastCursors, lastHandler, opts.signal ?? new AbortController().signal);
+    },
+    resumeAuth() {
+      authPaused = false;
+      if (!paused && !closed && lastHandler) connectMany(lastCursors, lastHandler, opts.signal ?? new AbortController().signal);
+    },
+    close() { closed = true; stopStreams(); },
+    async read<Q extends TransportReadQuery>(storeId: string, query: Q, signal: AbortSignal): Promise<ReadResultFor<Q>> {
+      const encoded = encodeTransportRead(query);
+      const { result, asOfSeq, headers } = await directStoreRead(client, binding, encoded, { storeId, signal });
+      return decodeTransportRead(query, result, asOfSeq, headers) as ReadResultFor<Q>;
+    },
+    async commit(req: TransportCommitRequest, signal: AbortSignal): Promise<TransportCommitResult> {
+      const res = await directStoreCommit(client, binding, {
+        storeId: req.storeId,
+        clientOpId: req.clientOpId,
+        preconditions: req.preconditions.map(wirePreToRust),
+        ops: req.ops.map(wireOpToRust),
+        signal,
+      });
+      if (res.ok) {
+        const newVersions: Record<EntityKey, number> = {};
+        const nodeIds: string[] = [];
+        for (const n of res.nodes ?? []) {
+          const nr = toNodeRecord(n);
+          if (nr) {
+            nodeIds.push(nr.id);
+            newVersions[`node:${nr.id}`] = nr.version;
+          }
+        }
+        return {
+          ok: true,
+          headSeq: res.headSeq ?? 0,
+          ...(nodeIds.length ? { nodeIds } : {}),
+          ...(Object.keys(newVersions).length ? { newVersions } : {}),
+          ...(res.deduped ? { deduplicated: true } : {}),
+        };
+      }
+      if (res.kind === 'auth_required') opts.onAuthRequired?.();
+      return {
+        ok: false,
+        kind: res.kind ?? 'backend',
+        message: res.message ?? 'Commit failed',
+        sent: res.status !== 0 || res.kind === 'network',
+        ...(res.code ? { code: res.code } : {}),
+        ...(res.pending ? { pending: true } : {}),
+        ...(res.retryAfterMs !== undefined ? { retryAfterMs: res.retryAfterMs } : {}),
+        ...(res.serverRecord !== undefined ? { serverRecord: res.serverRecord } : {}),
+        ...(res.serverVersion !== undefined ? { serverVersion: res.serverVersion } : {}),
+        ...(res.seq !== undefined ? { seq: res.seq } : {}),
+      };
+    },
+    async probeOp(storeId: string, clientOpId: string, signal: AbortSignal): Promise<OpProbeResult> {
+      if (!isValidClientOpId(clientOpId)) throw new Error('Invalid client_op_id');
+      const resp = await storeFetch(client, binding, storeId, `${STORE_V1}/ops/${encodeURIComponent(clientOpId)}`, {
+        method: 'GET',
+        cache: 'no-store',
+        headers: { accept: 'application/json' },
+        signal,
+      });
+      if (resp.status === 404) return { status: 'not_found', committed: false };
+      const body: unknown = await resp.json().catch(() => null);
+      const rec = isObj(body) && isObj(body['record']) ? body['record'] : {};
+      const st = asTrim(rec['status']);
+      const outcome = rec['outcome'];
+      const bootId = asTrim(rec['boot_id']);
+      const code = asTrim(rec['code']);
+      if (st === 'committed') {
+        return {
+          status: 'committed',
+          committed: true,
+          ...(isSafeInt(rec['seq']) ? { headSeq: rec['seq'] } : {}),
+          ...(outcome !== undefined ? { outcome: outcome as JsonObject } : {}),
+          ...(bootId ? { bootId } : {}),
+          ...(code ? { code } : {}),
+        };
+      }
+      if (st === 'rejected') {
+        return {
+          status: 'rejected',
+          committed: false,
+          ...(asTrim(rec['error']) ? { error: asTrim(rec['error']) } : {}),
+          ...(outcome !== undefined ? { outcome: outcome as JsonObject } : {}),
+          ...(bootId ? { bootId } : {}),
+          ...(code ? { code } : {}),
+        };
+      }
+      if (st === 'pending') return { status: 'pending', committed: false, ...(outcome !== undefined ? { outcome: outcome as JsonObject } : {}), ...(bootId ? { bootId } : {}) };
+      return { status: 'unknown', committed: false, ...(outcome !== undefined ? { outcome: outcome as JsonObject } : {}), ...(bootId ? { bootId } : {}) };
+    },
+  };
+}
+
+// ── Workbench Domain Direct-Store Helpers ───────────────────────────────────────
+
+export async function fetchBootstrapDirect(
+  client: ImpClient,
+  binding: DirectStoreBinding,
+  opts?: { readonly includeMessages?: boolean; readonly storeId?: string; readonly signal?: AbortSignal },
+): Promise<{
+  readonly lastSeq?: number;
+  readonly nodesAgents: readonly unknown[];
+  readonly nodesMessages: readonly unknown[];
+  readonly uiConstructions: readonly unknown[];
+}> {
+  const includeMessages = opts?.includeMessages !== false;
+  const reads: unknown[] = [{ Nodes: { tags: ['actor', 'agent'], limit: 200 } }];
+  if (includeMessages) reads.push({ Nodes: { tags: ['message'], limit: 200 } });
+  const cIdx = reads.length;
+  reads.push({ Nodes: { tags: ['ui_construction'], limit: 64 } });
+  const { result, asOfSeq } = await directStoreRead<Record<string, unknown>>(
+    client,
+    binding,
+    { Snapshot: { reads } },
+    { ...(opts?.storeId ? { storeId: opts.storeId } : {}), ...(opts?.signal ? { signal: opts.signal } : {}) },
+  );
+  const snap = isObj(result['Snapshot']) ? result['Snapshot'] : {};
+  const results = Array.isArray(snap['results']) ? snap['results'] : [];
+  const r0 = isObj(results[0]) && Array.isArray(results[0]['Nodes']) ? results[0]['Nodes'] : [];
+  const r1 = includeMessages && isObj(results[1]) && Array.isArray(results[1]['Nodes']) ? results[1]['Nodes'] : [];
+  const rc = isObj(results[cIdx]) && Array.isArray(results[cIdx]['Nodes']) ? results[cIdx]['Nodes'] : [];
+  const snapSeq = isSafeInt(snap['seq']) ? snap['seq'] : asOfSeq;
+  return {
+    ...(snapSeq > 0 ? { lastSeq: snapSeq } : {}),
+    nodesAgents: r0,
+    nodesMessages: r1,
+    uiConstructions: rc,
+  };
+}
+
+export async function fetchOlderMessagesDirect(
+  client: ImpClient,
+  binding: DirectStoreBinding,
+  req: {
+    readonly channel?: string;
+    readonly threadRootId?: string;
+    readonly cursor: { readonly beforeTs: number; readonly beforeId: string } | null;
+    readonly limit?: number;
+    readonly storeId?: string;
+    readonly signal?: AbortSignal;
+  },
+): Promise<{ readonly root?: unknown; readonly items: readonly unknown[]; readonly hasMore: boolean; readonly nextCursor: { readonly beforeTs: number; readonly beforeId: string } | null }> {
+  const limit = Math.max(1, Math.min(100, Math.trunc(req.limit ?? 75)));
+  const callOpts = { ...(req.storeId ? { storeId: req.storeId } : {}), ...(req.signal ? { signal: req.signal } : {}) };
+  if (req.threadRootId) {
+    const [rootRes, treeRes] = await Promise.all([
+      directStoreRead<Record<string, unknown>>(client, binding, { Node: { id: req.threadRootId } }, callOpts),
+      directStoreQuery<Record<string, unknown>>(
+        client,
+        binding,
+        {
+          op: 'incoming_tree',
+          query: {
+            root_id: req.threadRootId,
+            edge_kinds: ['replies_to'],
+            limit,
+            ...(req.cursor ? { before_ts: req.cursor.beforeTs, before_id: req.cursor.beforeId } : {}),
+          },
+        },
+        callOpts,
+      ),
+    ]);
+    const rootNode = isObj(rootRes.result) ? rootRes.result['Node'] : undefined;
+    const rawItems = Array.isArray(treeRes.result?.['items']) ? treeRes.result['items'] : [];
+    const items = rawItems.map((it) => (isObj(it) && 'node' in it ? it['node'] : it));
+    const bts = treeRes.result?.['next_before_ts'];
+    const bid = typeof treeRes.result?.['next_before_id'] === 'string' ? treeRes.result['next_before_id'] : '';
+    const nextCursor = typeof bts === 'number' && Number.isFinite(bts) && bid
+      ? { beforeTs: Math.trunc(bts), beforeId: bid }
+      : null;
+    return {
+      ...(rootNode ? { root: rootNode } : {}),
+      items,
+      hasMore: treeRes.result?.['has_more'] === true && nextCursor !== null,
+      nextCursor,
+    };
+  }
+  const ch = (req.channel?.trim() || 'main');
+  const qRes = await directStoreQuery<Record<string, unknown>>(
+    client,
+    binding,
+    {
+      op: 'tagged_page',
+      query: {
+        tag: 'message',
+        require_tags: [`channel:${ch}`],
+        limit,
+        ...(req.cursor ? { before_ts: req.cursor.beforeTs, before_id: req.cursor.beforeId } : {}),
+      },
+    },
+    callOpts,
+  );
+  const rawItems = Array.isArray(qRes.result?.['items']) ? qRes.result['items'] : [];
+  const items = rawItems.map((it) => (isObj(it) && 'node' in it ? it['node'] : it));
+  const bts = qRes.result?.['next_before_ts'];
+  const bid = typeof qRes.result?.['next_before_id'] === 'string' ? qRes.result['next_before_id'] : '';
+  const nextCursor = typeof bts === 'number' && Number.isFinite(bts) && bid
+    ? { beforeTs: Math.trunc(bts), beforeId: bid }
+    : null;
+  return {
+    items,
+    hasMore: qRes.result?.['exhausted'] === false && nextCursor !== null,
+    nextCursor,
+  };
+}
+
+const toNodeHandle = (id: string): string => (/^(human|agent|role|node):/.test(id) ? id : `node:${id}`);
+
+export async function commitReplyDirect(
+  client: ImpClient,
+  binding: DirectStoreBinding,
+  input: {
+    readonly clientOpId: string;
+    readonly target: { readonly kind: string; readonly threadId?: string | null; readonly taskId?: string };
+    readonly body: string;
+    readonly mentions: readonly string[];
+    readonly attachments: readonly { readonly blobId: string; readonly name: string; readonly mime: string }[];
+    readonly channel?: string;
+    readonly sourceView?: string;
+    readonly storeId?: string;
+    readonly storeUid?: string;
+  },
+  signal?: AbortSignal,
+): Promise<{ readonly ok: true; readonly messageId: string; readonly seq?: number; readonly deduped?: boolean } | { readonly ok: false; readonly retryable: boolean; readonly status: number; readonly message: string; readonly code?: string; readonly retryAfterMs?: number }> {
+  const ch = (input.channel ?? 'main').trim() || 'main';
+  const msgId = `msg:${input.clientOpId}`;
+  const { renderBase } = resolveStoreEntry(binding, input.storeId);
+  const attLines = input.attachments.map((a) => {
+    const url = `${renderBase}${STORE_V1}/blobs/${encodeURIComponent(a.blobId)}`;
+    const mime = a.mime.split(';')[0]?.trim().toLowerCase() ?? '';
+    return /^image\/(png|jpeg|webp|gif)$/.test(mime) ? `[![${a.name}](${url})](${url})` : `[${a.name}](${url})`;
+  });
+  const textBody = [input.body, ...attLines].filter((s) => s.length > 0).join('\n\n');
+  const tags = ['message', `channel:${ch}`];
+  const nodeBody: Record<string, unknown> = {
+    body: textBody,
+    channel: ch,
+    to: [...input.mentions],
+    client_op_id: input.clientOpId,
+    ...(input.sourceView ? { source_view: input.sourceView } : {}),
+  };
+  const ops: unknown[] = [{ PutNode: { id: msgId, tags, body: nodeBody } }];
+  if (input.target.kind === 'thread' && input.target.threadId) {
+    nodeBody['thread_id'] = input.target.threadId;
+    ops.push({ PutEdge: { src: msgId, dst: toNodeHandle(input.target.threadId), kind: 'replies_to' } });
+  } else if (input.target.kind === 'task' && input.target.taskId) {
+    nodeBody['node_id'] = input.target.taskId;
+    if (input.target.threadId) nodeBody['thread_id'] = input.target.threadId;
+    ops.push({ PutEdge: { src: msgId, dst: toNodeHandle(input.target.threadId || input.target.taskId), kind: 'replies_to' } });
+  }
+  const res = await directStoreCommit(client, binding, {
+    preconditions: [{ NodeVersion: { id: msgId, expected: 0 } }],
+    ops,
+    clientOpId: input.clientOpId,
+    ...(input.storeId ? { storeId: input.storeId } : {}),
+    ...(input.storeUid ? { storeUid: input.storeUid } : {}),
+    ...(signal ? { signal } : {}),
+  });
+  if (res.ok) {
+    return {
+      ok: true,
+      messageId: msgId,
+      ...(res.headSeq !== undefined ? { seq: res.headSeq } : {}),
+      ...(res.deduped ? { deduped: true } : {}),
+    };
+  }
+  return {
+    ok: false,
+    retryable: Boolean(res.retryable),
+    status: res.status,
+    message: res.message ?? 'Reply failed',
+    ...(res.code ? { code: res.code } : {}),
+    ...(res.retryAfterMs !== undefined ? { retryAfterMs: res.retryAfterMs } : {}),
+  };
+}
+
+export async function uploadBlobDirect(
+  client: ImpClient,
+  binding: DirectStoreBinding,
+  data: BodyInit,
+  opts?: { readonly contentType?: string; readonly storeId?: string; readonly signal?: AbortSignal },
+): Promise<{ readonly id: string; readonly sha256: string; readonly mime_type: string; readonly size_bytes: number }> {
+  const resp = await storeFetch(client, binding, opts?.storeId, `${STORE_V1}/blobs`, {
+    method: 'POST',
+    headers: { 'content-type': opts?.contentType ?? 'application/octet-stream' },
+    body: data,
+    ...(opts?.signal ? { signal: opts.signal } : {}),
+  });
+  const body: unknown = await resp.json().catch(() => null);
+  const obj = isObj(body) ? body : {};
+  const sha = asTrim(obj['sha256']) || asTrim(obj['id']);
+  if (!resp.ok || !sha) {
+    const retryAfterMs = parseRetryAfterMs(resp.headers.get('retry-after'));
+    throw Object.assign(new Error(asTrim(obj['error']) || `Blob upload failed (${resp.status})`), {
+      status: resp.status,
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+    });
+  }
+  return {
+    id: asTrim(obj['id']) || sha,
+    sha256: sha,
+    mime_type: asTrim(obj['mime_type']) || opts?.contentType || 'application/octet-stream',
+    size_bytes: isSafeInt(obj['size_bytes']) ? obj['size_bytes'] : 0,
+  };
+}
+
+export async function submitFeedbackDirect(
+  client: ImpClient,
+  binding: DirectStoreBinding,
+  req: {
+    readonly title: string;
+    readonly body: string;
+    readonly images: readonly { readonly name?: string; readonly data_url?: string; readonly dataUrl?: string; readonly width?: number; readonly height?: number }[];
+    readonly clientOpId: string;
+    readonly context: unknown;
+  },
+  storeId?: string,
+  signal?: AbortSignal,
+): Promise<{ readonly ok: true; readonly id: string; readonly seq?: number; readonly deduped?: boolean } | { readonly ok: false; readonly retryable: boolean; readonly status: number; readonly message: string; readonly code?: string; readonly retryAfterMs?: number }> {
+  const uploaded: { readonly sha256: string; readonly mime_type: string; readonly width?: number; readonly height?: number }[] = [];
+  for (const img of req.images) {
+    const rawUrl = img.data_url ?? img.dataUrl ?? '';
+    const m = /^data:([^;]+);base64,(.+)$/.exec(rawUrl);
+    if (!m) continue;
+    const mime = m[1]!;
+    const binStr = typeof atob === 'function' ? atob(m[2]!) : '';
+    const bytes = new Uint8Array(binStr.length);
+    for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+    const meta = await uploadBlobDirect(client, binding, bytes, { contentType: mime, ...(storeId ? { storeId } : {}), ...(signal ? { signal } : {}) });
+    uploaded.push({
+      sha256: meta.sha256,
+      mime_type: meta.mime_type,
+      ...(img.width !== undefined ? { width: img.width } : {}),
+      ...(img.height !== undefined ? { height: img.height } : {}),
+    });
+  }
+  const fbId = `fb:${req.clientOpId}`;
+  const ops: unknown[] = [
+    {
+      PutNode: {
+        id: fbId,
+        tags: ['feedback', 'status:open'],
+        body: {
+          title: req.title,
+          body: req.body,
+          attachments: uploaded,
+          client_op_id: req.clientOpId,
+          ...(req.context !== null ? { context: req.context } : {}),
+        },
+      },
+    },
+  ];
+  for (const att of uploaded) {
+    ops.push({ PutEdge: { src: fbId, dst: toNodeHandle(`blob:${att.sha256}`), kind: 'relates_to' } });
+  }
+  const res = await directStoreCommit(client, binding, {
+    preconditions: [{ NodeVersion: { id: fbId, expected: 0 } }],
+    ops,
+    clientOpId: req.clientOpId,
+    ...(storeId ? { storeId } : {}),
+    ...(signal ? { signal } : {}),
+  });
+  if (res.ok) {
+    return {
+      ok: true,
+      id: fbId,
+      ...(res.headSeq !== undefined ? { seq: res.headSeq } : {}),
+      ...(res.deduped ? { deduped: true } : {}),
+    };
+  }
+  return {
+    ok: false,
+    retryable: Boolean(res.retryable),
+    status: res.status,
+    message: res.message ?? 'Feedback failed',
+    ...(res.code ? { code: res.code } : {}),
+    ...(res.retryAfterMs !== undefined ? { retryAfterMs: res.retryAfterMs } : {}),
+  };
+}
+
+export async function fetchPendingApprovalsDirect(
+  client: ImpClient,
+  binding: DirectStoreBinding,
+  storeId: string,
+  signal: AbortSignal,
+): Promise<{ readonly ok: boolean; readonly status: number; readonly items: readonly Record<string, unknown>[] }> {
+  try {
+    const { result } = await directStoreRead<Record<string, unknown>>(
+      client,
+      binding,
+      { Nodes: { tags: ['inbox', 'status:pending'], limit: 50 } },
+      { storeId, signal },
+    );
+    const rawNodes = Array.isArray(result['Nodes']) ? result['Nodes'] : [];
+    const items: Record<string, unknown>[] = [];
+    for (const n of rawNodes) {
+      if (!isObj(n) || n['deleted'] === true || !isObj(n['body'])) continue;
+      const body = n['body'];
+      const kind = asTrim(body['inbox_kind']) || asTrim(body['kind']);
+      if (kind !== 'tool_access_request') continue;
+      items.push({
+        ...body,
+        id: asTrim(n['id']),
+        node_version: isSafeInt(n['version']) ? n['version'] : 0,
+        status: 'pending',
+        updated_ms: typeof n['updated_at'] === 'number' ? n['updated_at'] : 0,
+      });
+    }
+    return { ok: true, status: 200, items };
+  } catch (err) {
+    const status = isObj(err) && typeof err['status'] === 'number' ? err['status'] : 0;
+    return { ok: false, status, items: [] };
+  }
+}
+
+export async function respondApprovalDirect(
+  client: ImpClient,
+  binding: DirectStoreBinding,
+  input: {
+    readonly id: string;
+    readonly decision: string;
+    readonly amendedTarget?: string;
+    readonly ttlSecs?: number;
+    readonly nodeVersion?: number;
+    readonly storeId?: string;
+    readonly clientOpId?: string;
+    readonly signal?: AbortSignal;
+  },
+): Promise<DirectCommitOutcome> {
+  const patch: Record<string, unknown> = {
+    status: 'resolved',
+    decision: input.decision,
+    ...(input.decision === 'amend' && input.amendedTarget !== undefined ? { amended_target: input.amendedTarget } : {}),
+    ...(typeof input.ttlSecs === 'number' && Number.isFinite(input.ttlSecs) && input.ttlSecs >= 0
+      ? { ttl_secs: Math.floor(input.ttlSecs) }
+      : {}),
+  };
+  const preconditions: unknown[] =
+    typeof input.nodeVersion === 'number' && input.nodeVersion > 0
+      ? [{ NodeVersion: { id: input.id, expected: input.nodeVersion } }]
+      : [];
+  return directStoreCommit(client, binding, {
+    preconditions,
+    ops: [
+      { PatchNode: { id: input.id, patch } },
+      { RemoveTags: { id: input.id, tags: ['status:pending'] } },
+      { AddTags: { id: input.id, tags: ['status:resolved'] } },
+    ],
+    ...(input.clientOpId ? { clientOpId: input.clientOpId } : {}),
+    ...(input.storeId ? { storeId: input.storeId } : {}),
+    ...(input.signal ? { signal: input.signal } : {}),
+  });
+}
+
+export async function fetchUiConstructionsDirect(
+  client: ImpClient,
+  binding: DirectStoreBinding,
+  opts?: { readonly storeId?: string; readonly signal?: AbortSignal },
+): Promise<readonly unknown[]> {
+  const { result } = await directStoreRead<Record<string, unknown>>(
+    client,
+    binding,
+    { Nodes: { tags: ['ui_construction'], limit: 64 } },
+    opts,
+  );
+  return Array.isArray(result['Nodes']) ? result['Nodes'] : [];
+}
+
+export async function fetchSettingsValuesDirect(
+  client: ImpClient,
+  binding: DirectStoreBinding,
+  storeId?: string,
+  signal?: AbortSignal,
+): Promise<{
+  readonly view: 'values';
+  readonly schemaHash: string;
+  readonly file: { readonly path: string; readonly exists: boolean; readonly writable: boolean; readonly baseHash: string; readonly overrideCount: number };
+  readonly values: Record<string, unknown>;
+}> {
+  const { result } = await directStoreRead<Record<string, unknown>>(
+    client,
+    binding,
+    {
+      Snapshot: {
+        reads: [
+          { Node: { id: 'policy:store.settings' } },
+          { Nodes: { tags: ['user_prefs'], limit: 20 } },
+          { Nodes: { tags: ['actor', 'agent'], limit: 20 } },
+        ],
+      },
+    },
+    { ...(storeId ? { storeId } : {}), ...(signal ? { signal } : {}) },
+  );
+  const snap = isObj(result['Snapshot']) ? result['Snapshot'] : {};
+  const results = Array.isArray(snap['results']) ? snap['results'] : [];
+  const policyNode = isObj(results[0]) && isObj(results[0]['Node']) ? results[0]['Node'] : null;
+  const body = policyNode && isObj(policyNode['body']) ? policyNode['body'] : {};
+  const ver = policyNode && isSafeInt(policyNode['version']) ? policyNode['version'] : 0;
+  const baseHash = `v${ver}`;
+  const values: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(body)) {
+    if (k !== 'schema_hash') values[k] = v;
+  }
+  return {
+    view: 'values',
+    schemaHash: asTrim(body['schema_hash']) || 'direct-store-v1',
+    file: { path: 'policy:store.settings', exists: Boolean(policyNode), writable: true, baseHash, overrideCount: Object.keys(values).length },
+    values,
+  };
+}
+
+export async function fetchSettingsSnapshotDirect(
+  client: ImpClient,
+  binding: DirectStoreBinding,
+  storeId?: string,
+  signal?: AbortSignal,
+): Promise<Record<string, unknown>> {
+  const vals = await fetchSettingsValuesDirect(client, binding, storeId, signal);
+  return {
+    file: vals.file,
+    pendingRestartKeys: [],
+    allowRestart: true,
+    sections: [],
+    unmodeledSections: [],
+    values: vals.values,
+  };
+}
+
+export async function patchSettingsDirect(
+  client: ImpClient,
+  binding: DirectStoreBinding,
+  baseHash: string,
+  ops: readonly { readonly op: string; readonly path: string; readonly value?: unknown }[],
+  opts?: { readonly storeId?: string; readonly validateOnly?: boolean; readonly signal?: AbortSignal; readonly clientOpId?: string },
+): Promise<{
+  readonly ok: boolean;
+  readonly changedPaths?: readonly string[];
+  readonly wrote?: boolean;
+  readonly status?: number;
+  readonly code?: string;
+  readonly error?: string;
+  readonly currentBaseHash?: string;
+}> {
+  const storePatch: Record<string, unknown> = {};
+  const hostOps: { readonly op: string; readonly path: string; readonly value?: unknown }[] = [];
+  const changedPaths: string[] = [];
+  for (const entry of ops) {
+    changedPaths.push(entry.path);
+    if (entry.path.startsWith('models.') || entry.path.startsWith('store.') || entry.path.startsWith('channels.')) {
+      storePatch[entry.path] = entry.op === 'unset' ? null : (entry.value ?? null);
+    } else {
+      hostOps.push(entry);
+    }
+  }
+  if (Object.keys(storePatch).length > 0 && !opts?.validateOnly) {
+    const m = /^v(\d+)$/.exec(baseHash.trim());
+    const expected = m ? Number(m[1]) : 0;
+    const res = await directStoreCommit(client, binding, {
+      preconditions: m ? [{ NodeVersion: { id: 'policy:store.settings', expected } }] : [],
+      ops: [
+        {
+          PatchNode: {
+            id: 'policy:store.settings',
+            patch: storePatch,
+          },
+        },
+      ],
+      ...(opts?.clientOpId ? { clientOpId: opts.clientOpId } : {}),
+      ...(opts?.storeId ? { storeId: opts.storeId } : {}),
+      ...(opts?.signal ? { signal: opts.signal } : {}),
+    });
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        ...(res.code ? { code: res.code } : {}),
+        error: res.message ?? 'Settings patch failed',
+        ...(res.serverVersion !== undefined ? { currentBaseHash: `v${res.serverVersion}` } : {}),
+      };
+    }
+  }
+  if (hostOps.length > 0) {
+    await dispatchAgentCommand(client, binding, {
+      op: 'settings.patch',
+      door: 'two_way',
+      params: { baseHash, ops: hostOps, ...(opts?.validateOnly ? { validateOnly: true } : {}) },
+      ...(opts?.storeId ? { storeId: opts.storeId } : {}),
+      ...(opts?.signal ? { signal: opts.signal } : {}),
+    });
+  }
+  return { ok: true, changedPaths, wrote: !opts?.validateOnly };
+}
+
+export async function callPluginWidgetActionDirect(
+  client: ImpClient,
+  binding: DirectStoreBinding,
+  input: {
+    readonly clientOpId?: string;
+    readonly commandId?: string;
+    readonly method?: string;
+    readonly plugin?: string;
+    readonly action?: string;
+    readonly door?: string;
+    readonly args?: Record<string, unknown>;
+    readonly storeId?: string;
+    readonly blockKind?: string;
+    readonly scopeId?: string;
+    readonly signal?: AbortSignal;
+  },
+): Promise<unknown> {
+  const door: 'read' | 'two_way' | 'one_way' =
+    input.door === 'read' ? 'read' : (input.door === 'one-way' || input.door === 'one_way') ? 'one_way' : 'two_way';
+  const { result } = await dispatchAgentCommand(client, binding, {
+    op: 'plugin.widget_action',
+    door,
+    params: {
+      ...(input.plugin ? { plugin: input.plugin } : {}),
+      ...(input.action ? { action: input.action } : {}),
+      ...(input.commandId ? { commandId: input.commandId } : {}),
+      ...(input.method ? { method: input.method } : {}),
+      ...(input.blockKind ? { blockKind: input.blockKind } : {}),
+      ...(input.scopeId ? { scopeId: input.scopeId } : {}),
+      args: input.args ?? {},
+    },
+    ...(input.clientOpId ? { clientOpId: input.clientOpId } : {}),
+    ...(input.storeId ? { storeId: input.storeId } : {}),
+    ...(input.signal ? { signal: input.signal } : {}),
+  });
+  return result;
+}
+
+export async function checkBlobExistsDirect(
+  client: ImpClient,
+  binding: DirectStoreBinding,
+  blobId: string,
+  opts?: { readonly storeId?: string; readonly signal?: AbortSignal },
+): Promise<boolean> {
+  const clean = blobId.trim();
+  if (!/^[a-f0-9]{64}$/i.test(clean)) return false;
+  const resp = await storeFetch(client, binding, opts?.storeId, `${STORE_V1}/blobs/${encodeURIComponent(clean)}`, {
+    method: 'HEAD',
+    cache: 'no-store',
+    ...(opts?.signal ? { signal: opts.signal } : {}),
+  });
+  return resp.ok;
+}
+
+export async function fetchRecentAttachmentsDirect(
+  client: ImpClient,
+  binding: DirectStoreBinding,
+  opts?: { readonly limit?: number; readonly storeId?: string; readonly signal?: AbortSignal },
+): Promise<readonly { readonly blobId: string; readonly name: string; readonly mime: string; readonly sizeBytes: number; readonly updatedAtMs?: number; readonly url: string }[]> {
+  const limit = Math.max(1, Math.min(100, Math.trunc(opts?.limit ?? 24)));
+  const { result } = await directStoreRead<Record<string, unknown>>(
+    client,
+    binding,
+    { Nodes: { tags: ['blob_ref'], limit } },
+    { ...(opts?.storeId ? { storeId: opts.storeId } : {}), ...(opts?.signal ? { signal: opts.signal } : {}) },
+  );
+  const { renderBase } = resolveStoreEntry(binding, opts?.storeId);
+  const rawNodes = Array.isArray(result['Nodes']) ? result['Nodes'] : [];
+  const out: { readonly blobId: string; readonly name: string; readonly mime: string; readonly sizeBytes: number; readonly updatedAtMs?: number; readonly url: string }[] = [];
+  for (const n of rawNodes) {
+    if (!isObj(n) || n['deleted'] === true || !isObj(n['body'])) continue;
+    const b = n['body'];
+    const sha = asTrim(b['sha256']) || asTrim(b['blob_id']) || asTrim(n['id']).replace(/^blob:/, '');
+    if (!/^[a-f0-9]{64}$/i.test(sha)) continue;
+    const mime = asTrim(b['mime_type']) || asTrim(b['mime']) || 'application/octet-stream';
+    const name = asTrim(b['name']) || sha.slice(0, 12);
+    const sizeBytes = isSafeInt(b['size_bytes']) ? b['size_bytes'] : 0;
+    out.push({
+      blobId: sha,
+      name,
+      mime,
+      sizeBytes,
+      ...(typeof n['updated_at'] === 'number' ? { updatedAtMs: n['updated_at'] } : {}),
+      url: `${renderBase}${STORE_V1}/blobs/${encodeURIComponent(sha)}`,
+    });
+  }
+  return out;
+}
+
+export async function fetchAttachmentSourcesDirect(
+  client: ImpClient,
+  binding: DirectStoreBinding,
+  opts?: { readonly storeId?: string; readonly signal?: AbortSignal },
+): Promise<readonly { readonly plugin: string; readonly id: string; readonly label: string }[]> {
+  const { result } = await directStoreRead<Record<string, unknown>>(
+    client,
+    binding,
+    { Nodes: { tags: ['attachment_source'], limit: 50 } },
+    opts,
+  );
+  const rawNodes = Array.isArray(result['Nodes']) ? result['Nodes'] : [];
+  const out: { readonly plugin: string; readonly id: string; readonly label: string }[] = [];
+  for (const n of rawNodes) {
+    if (!isObj(n) || n['deleted'] === true || !isObj(n['body'])) continue;
+    const b = n['body'];
+    const plugin = asTrim(b['plugin']);
+    const id = asTrim(b['id']);
+    if (!plugin || !id) continue;
+    out.push({ plugin, id, label: asTrim(b['label']) || `${plugin}:${id}` });
+  }
+  return out;
+}
+
+export async function listAttachmentSourceItemsDirect(
+  client: ImpClient,
+  binding: DirectStoreBinding,
+  source: { readonly plugin: string; readonly id: string },
+  query: { readonly path: string; readonly query: string; readonly limit: number; readonly signal?: AbortSignal },
+): Promise<unknown> {
+  const { result } = await dispatchAgentCommand(client, binding, {
+    op: 'attachments.source_items',
+    door: 'read',
+    params: { plugin: source.plugin, id: source.id, path: query.path, query: query.query, limit: query.limit },
+    ...(query.signal ? { signal: query.signal } : {}),
+  });
+  return result;
+}
+
+export async function attachSourceItemDirect(
+  client: ImpClient,
+  binding: DirectStoreBinding,
+  source: { readonly plugin: string; readonly id: string },
+  itemId: string,
+  signal?: AbortSignal,
+): Promise<unknown> {
+  const { result } = await dispatchAgentCommand(client, binding, {
+    op: 'attachments.source_attach',
+    door: 'two_way',
+    params: { plugin: source.plugin, id: source.id, itemId },
+    ...(signal ? { signal } : {}),
+  });
+  return result;
+}
+
+export async function uploadSourceAttachmentDirect(
+  client: ImpClient,
+  binding: DirectStoreBinding,
+  source: { readonly plugin: string; readonly id: string },
+  file: File,
+  signal?: AbortSignal,
+): Promise<unknown> {
+  const meta = await uploadBlobDirect(client, binding, file, {
+    contentType: file.type || 'application/octet-stream',
+    ...(signal ? { signal } : {}),
+  });
+  const { result } = await dispatchAgentCommand(client, binding, {
+    op: 'attachments.source_upload',
+    door: 'two_way',
+    params: {
+      plugin: source.plugin,
+      id: source.id,
+      blobId: meta.sha256,
+      name: file.name,
+      mime: meta.mime_type,
+      sizeBytes: meta.size_bytes,
+    },
+    ...(signal ? { signal } : {}),
+  });
+  return result;
+}
+
+export async function fetchStoreHelloDirect(
+  client: ImpClient,
+  binding: DirectStoreBinding,
+  storeId?: string,
+  signal?: AbortSignal,
+): Promise<unknown> {
+  const resp = await storeFetch(client, binding, storeId, '/api/hello', {
+    method: 'GET',
+    cache: 'no-store',
+    headers: { accept: 'application/json' },
+    ...(signal ? { signal } : {}),
+  });
+  if (!resp.ok) throw Object.assign(new Error(`Hello failed (${resp.status})`), { status: resp.status });
+  return resp.json().catch(() => null);
+}
+
+export async function storeAuthRequestDirect(
+  client: ImpClient,
+  binding: DirectStoreBinding,
+  subPath: string,
+  init: RequestInit = {},
+  storeId?: string,
+): Promise<unknown> {
+  const headers = new Headers(init.headers);
+  if (!headers.has('accept')) headers.set('accept', 'application/json');
+  if (init.body && !headers.has('content-type')) headers.set('content-type', 'application/json');
+  const resp = await storeFetch(client, binding, storeId, subPath, {
+    cache: 'no-store',
+    ...init,
+    headers,
+  });
+  const body: unknown = await resp.json().catch(() => null);
+  if (!resp.ok) {
+    const msg = isObj(body) && asTrim(body['error']) ? asTrim(body['error']) : `Auth request failed (${resp.status})`;
+    const code = isObj(body) && asTrim(body['code']) ? asTrim(body['code']) : undefined;
+    throw Object.assign(new Error(msg), { status: resp.status, ...(code ? { code } : {}) });
+  }
+  return body;
+}
+
+export async function fetchProviderSetupDirect(
+  client: ImpClient,
+  binding: DirectStoreBinding,
+  storeId?: string,
+  signal?: AbortSignal,
+): Promise<{
+  readonly kind: 'setup_report';
+  readonly generatedAt: string;
+  readonly plugins: readonly Record<string, unknown>[];
+  readonly summary: { readonly total: number; readonly ready: number; readonly needsSetup: number; readonly disabled: number; readonly failing: number };
+}> {
+  const { result } = await directStoreRead<Record<string, unknown>>(
+    client,
+    binding,
+    { Nodes: { tags: ['actor'], limit: 50 } },
+    { ...(storeId ? { storeId } : {}), ...(signal ? { signal } : {}) },
+  );
+  const rawNodes = Array.isArray(result['Nodes']) ? result['Nodes'] : [];
+  const plugins: Record<string, unknown>[] = [];
+  for (const n of rawNodes) {
+    if (!isObj(n) || n['deleted'] === true || !isObj(n['body'])) continue;
+    const b = n['body'];
+    const name = asTrim(b['plugin']) || asTrim(b['name']);
+    if (!name) continue;
+    const status = asTrim(b['setup_status']) || (b['offline'] ? 'disabled' : 'ready');
+    plugins.push({
+      plugin: name,
+      enabled: b['disabled'] !== true,
+      status,
+      ...(isObj(b['setup']) ? b['setup'] : {}),
+    });
+  }
+  let ready = 0;
+  let needsSetup = 0;
+  let disabled = 0;
+  let failing = 0;
+  for (const p of plugins) {
+    if (p['enabled'] === false || p['status'] === 'disabled') disabled++;
+    else if (p['status'] === 'failing' || p['status'] === 'error') failing++;
+    else if (p['status'] === 'needs_setup') needsSetup++;
+    else ready++;
+  }
+  return {
+    kind: 'setup_report',
+    generatedAt: new Date().toISOString(),
+    plugins,
+    summary: { total: plugins.length, ready, needsSetup, disabled, failing },
+  };
+}
+
+export async function runComputerDirect(
+  client: ImpClient,
+  binding: DirectStoreBinding,
+  kind: string,
+  args: Record<string, unknown>,
+  opts?: { readonly storeId?: string; readonly signal?: AbortSignal },
+): Promise<unknown> {
+  if (kind === 'refresh_frame' && !args['session_id'] && !args['capture']) {
+    const { result } = await directStoreRead<Record<string, unknown>>(
+      client,
+      binding,
+      {
+        Snapshot: {
+          reads: [
+            { Nodes: { tags: ['computer_session'], limit: 20 } },
+            { Nodes: { tags: ['inbox', 'status:pending'], limit: 20 } },
+          ],
+        },
+      },
+      opts,
+    );
+    const snap = isObj(result['Snapshot']) ? result['Snapshot'] : {};
+    const results = Array.isArray(snap['results']) ? snap['results'] : [];
+    const rawSessions = isObj(results[0]) && Array.isArray(results[0]['Nodes']) ? results[0]['Nodes'] : [];
+    const rawApprovals = isObj(results[1]) && Array.isArray(results[1]['Nodes']) ? results[1]['Nodes'] : [];
+    const { renderBase } = resolveStoreEntry(binding, opts?.storeId);
+    const isSafeDirectFrameUrl = (raw: string): boolean => {
+      const idx = raw.indexOf(`${STORE_V1}/blobs/`);
+      if (idx < 0) return false;
+      const prefix = raw.slice(0, idx);
+      if (prefix !== '' && !/^(?:\/[A-Za-z0-9._-]+)*\/stores\/[^/?#]+$/.test(prefix)) return false;
+      return /^[a-f0-9]{64}(?:[?#].*)?$/i.test(raw.slice(idx + STORE_V1.length + 7));
+    };
+    const sessions = rawSessions
+      .filter((n): n is Record<string, unknown> => isObj(n) && n['deleted'] !== true && isObj(n['body']))
+      .map((n) => {
+        const b = n['body'] as Record<string, unknown>;
+        const sid = asTrim(b['session_id']) || asTrim(n['id']).replace(/^cu:/, '');
+        const tainted = b['tainted'] === true;
+        const blobSha = asTrim(b['latest_frame_blob_id']);
+        const rawFu = asTrim(b['frame_url']);
+        const frameUrl = tainted
+          ? undefined
+          : /^[a-f0-9]{64}$/i.test(blobSha)
+            ? `${renderBase}${STORE_V1}/blobs/${encodeURIComponent(blobSha)}`
+            : (rawFu && isSafeDirectFrameUrl(rawFu) ? rawFu : undefined);
+        return {
+          ...b,
+          session_id: sid,
+          ...(frameUrl ? { frame_url: frameUrl } : { frame_url: '' }),
+        };
+      });
+    const approvals = rawApprovals
+      .filter((n): n is Record<string, unknown> => {
+        if (!isObj(n) || n['deleted'] === true || !isObj(n['body'])) return false;
+        const b = n['body'] as Record<string, unknown>;
+        const kindTag = asTrim(b['inbox_kind']) || asTrim(b['kind']);
+        return kindTag === 'computer_approval' || kindTag === 'computer_use' || 'approval_id' in b || 'session_id' in b;
+      })
+      .map((n) => {
+        const b = n['body'] as Record<string, unknown>;
+        return {
+          ...b,
+          approval_id: asTrim(b['approval_id']) || asTrim(n['id']),
+          node_version: isSafeInt(n['version']) ? n['version'] : 0,
+        };
+      });
+    return { sessions, approvals };
+  }
+  if (kind === 'approve' || kind === 'deny') {
+    const id = asTrim(args['id']) || asTrim(args['approval_id']) || asTrim(args['request_id']);
+    if (!id) throw Object.assign(new Error('Missing approval id'), { status: 400 });
+    const ver = isSafeInt(args['node_version']) ? args['node_version'] : undefined;
+    const out = await respondApprovalDirect(client, binding, {
+      id,
+      decision: kind === 'approve' ? 'allow_once' : 'deny',
+      ...(ver !== undefined ? { nodeVersion: ver } : {}),
+      ...(opts?.storeId ? { storeId: opts.storeId } : {}),
+      ...(opts?.signal ? { signal: opts.signal } : {}),
+    });
+    if (!out.ok) {
+      throw Object.assign(new Error(out.message ?? 'Approval failed'), { status: out.status, ...(out.code ? { code: out.code } : {}) });
+    }
+    return { ok: true, id, decision: kind, headSeq: out.headSeq };
+  }
+  const door: 'read' | 'two_way' | 'one_way' =
+    kind === 'refresh_frame' || kind === 'a11y' ? 'read' : kind === 'stop_session' ? 'one_way' : 'two_way';
+  const { result } = await dispatchAgentCommand(client, binding, {
+    op: `computer.${kind}`,
+    door,
+    params: args,
+    ...(opts?.storeId ? { storeId: opts.storeId } : {}),
+    ...(opts?.signal ? { signal: opts.signal } : {}),
+  });
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// RC S8b: Lazy Direct-Store POST /api/v1/* ReadCache Runtime
+// ---------------------------------------------------------------------------
+
+export interface V1ReadCacheBucketInfo {
+  readonly id: string;
+  readonly ep: number;
+  readonly uid: string | null;
+  readonly sv: number | null;
+  readonly vs: string | null;
+  readonly ut: boolean;
+  readonly re: string;
+  readonly sq: number;
+}
+
+export type V1ReadCacheHostTuple<B extends V1ReadCacheBucketInfo = V1ReadCacheBucketInfo> = readonly [
+  org: string,
+  bp: string,
+  state: () => readonly [def: string, dead: boolean, gep: number, mainL1Size: number, max1: number, maxL1Bytes: number, maxE: number],
+  /** Shared counters `[h1, c1, h2, n3, n2, jn, pw, ev, l1Bytes, v1L1Count]`. */
+  counters: number[],
+  onl: () => boolean,
+  send: ReadCacheTransport,
+  passU: (u: string) => string,
+  l2Of: (sid: string) => OfflineCache | null,
+  bktInfo: (sid?: string | null) => B,
+  syncFence: (
+    f: { readonly storeId?: string; readonly storeUid?: string | null; readonly schemaVersion?: number | null; readonly skipL2?: boolean },
+    etTok?: boolean,
+  ) => boolean,
+  bindV: (b: B, vs: string) => void,
+  p0d: (d: number) => void,
+  enq: (k: string | null, f: () => void | Promise<void>) => () => void,
+  purgeAuth: () => Promise<void>,
+  mDeg: (r: string) => void,
+  evictMainOne: () => boolean,
+  initialBases: ReadCacheStoreBasesInput,
+];
+
+export interface V1ReadCacheRuntime {
+  /** `setStoreBases` */
+  b(bases: ReadCacheStoreBasesInput): void;
+  /** `request` */
+  r(input: string, init?: RequestInit): Promise<Response>;
+  /** `applyStoreEvents` */
+  e(input: ApplyStoreEventsInput, opts?: ApplyStoreEventsOptions): ApplyStoreEventsResult | null;
+  /** `seedIncomingTrees` */
+  t(
+    result: IncomingTreesResultLike,
+    query: IncomingTreesQueryLike,
+    opts?: SeedIncomingTreesOptions,
+  ): Promise<SeedIncomingTreesOutcome>;
+  /** `evictOne` */
+  v(): boolean;
+  /** `stripNode` */
+  n(nodeId: string): void;
+  /** `onDisconnect` */
+  d(storeId?: string): void;
+  /** `onReset` */
+  k(storeId: string): void;
+  /** `onWipe` */
+  w(): void;
+}
+
+type V1Endpoint = 'read' | 'query' | 'table_revs' | 'commit';
+
+interface V1BaseEntry {
+  readonly storeId: string;
+  readonly origin: string;
+  readonly path: string;
+}
+
+interface V1Deps {
+  all?: boolean;
+  allNodes?: boolean;
+  allEdges?: boolean;
+  allTables?: boolean;
+  nodes?: string[];
+  tags?: string[];
+  tagPrefixes?: string[];
+  edgeKinds?: string[];
+  treeRoot?: string;
+  edgeSrcs?: string[];
+  edgeDsts?: string[];
+  tables?: string[];
+}
+
+interface V1Entry {
+  k: string;
+  l2k: string;
+  sk: string;
+  sid: string;
+  d: string;
+  uid: string;
+  sv: number;
+  vs: string;
+  et: string;
+  dr: number;
+  acl: number;
+  aclBg: number;
+  re: string;
+  reGen: number;
+  sq: number;
+  cGen: number;
+  deps: V1Deps;
+  t: string;
+  j?: JsonValue;
+  n: number;
+  f2?: boolean;
+}
+
+interface V1DirtyMark {
+  readonly g: number;
+  readonly sq: number;
+}
+
+interface V1Bucket {
+  id: string;
+  re: string;
+  reGen: number;
+  aclEpoch: number;
+  aclBg: number;
+  aclCleared: Set<string>;
+  sq: number;
+  coveredFrom: number;
+  confirmed: boolean;
+  mf: number;
+  cGen: number;
+  allCommit: V1DirtyMark | null;
+  anyTableCommit: V1DirtyMark | null;
+  tableCommit: Map<string, V1DirtyMark>;
+  allSeq: number;
+  allNodesSeq: number;
+  allEdgesSeq: number;
+  allTablesSeq: number;
+  visSeq: number;
+  nodeFloorSeq: number;
+  tagFloorSeq: number;
+  edgeFloorSeq: number;
+  edgeKindFloorSeq: number;
+  tableFloorSeq: number;
+  nodeSeq: Map<string, number>;
+  nodeTags: Map<string, string[]>;
+  tagSeq: Map<string, number>;
+  edgeSrcSeq: Map<string, number>;
+  edgeDstSeq: Map<string, number>;
+  edgeKindSeq: Map<string, number>;
+  tableSeq: Map<string, number>;
+}
+
+const V1_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const V1_L2_PFX = 'rc:v1:post:';
+const V1_FORCE_HDR = 'x-imp-force-revalidate';
+const V1_DEFAULT_PAGE_LIMIT = 100;
+const V1_MAX_PAGE_LIMIT = 500;
+const V1_DEFAULT_TREE_MAX_NODES = 2_000;
+const V1_MAX_TREE_MAX_NODES = 10_000;
+
+const v1BaseHdr = (s?: string, e?: string): Record<string, string> => ({
+  'cache-control': 'private, no-cache',
+  'content-type': 'application/json; charset=utf-8',
+  ...(s ? { 'x-imp-read-cache': s } : {}),
+  ...(e ? { etag: e } : {}),
+});
+
+const v1EtagHit = (inm: string | null | undefined, et: string): boolean => {
+  const w = (s: string) => s.trim().replace(/^W\//i, '');
+  const t = w(et);
+  return !!inm && t[0] === '"' && (inm.trim() === '*' || (inm.match(/(?:[^",]|"(?:\\.|[^"\\])*")+/g) ?? []).some((s) => w(s) === t));
+};
+
+const v1IsNoStore = (r: Response): boolean =>
+  /(?:^|,)\s*no-store\b/i.test(r.headers.get('cache-control') ?? '');
+
+function v1UidTrunc(u: string): string {
+  return u.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 12) || '0';
+}
+
+function v1UidMatches(a: string, b: string, bIsTok = false): boolean {
+  if (a === b) return true;
+  if (a.length === 12 && b.length > 12 && v1UidTrunc(b) === a) return true;
+  if (bIsTok && b.length === 12 && a.length > 12 && v1UidTrunc(a) === b) return true;
+  return false;
+}
+
+function v1NormTag(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  let out = '';
+  let lastDash = false;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]!;
+    if (/\s/.test(ch)) {
+      if (out && !lastDash) {
+        out += '-';
+        lastDash = true;
+      }
+      continue;
+    }
+    const lc = ch.toLowerCase();
+    lastDash = lc === '-';
+    out += lc;
+  }
+  return out.replace(/^-+|-+$/g, '');
+}
+
+function v1NormTags(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const s = new Set<string>();
+  for (const x of raw) {
+    const n = v1NormTag(x);
+    if (n) s.add(n);
+  }
+  return [...s].sort();
+}
+
+function v1NormEdgeKinds(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const s = new Set<string>();
+  for (const x of raw) {
+    if (typeof x === 'string') {
+      const t = x.trim();
+      if (t) s.add(t);
+    }
+  }
+  return [...s].sort();
+}
+
+function v1StripNodePfx(s: string): string {
+  const t = s.trim();
+  return t.startsWith('node:') ? t.slice(5).trim() : t;
+}
+
+function v1CanonicalJson(v: unknown): string {
+  if (v === null || typeof v !== 'object') return JSON.stringify(v) ?? 'null';
+  if (Array.isArray(v)) {
+    return `[${v.map((x) => (x === undefined ? 'null' : v1CanonicalJson(x))).join(',')}]`;
+  }
+  const obj = v as Record<string, unknown>;
+  const keys = Object.keys(obj)
+    .filter((k) => !V1_PROTO_KEYS.has(k) && obj[k] !== undefined)
+    .sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${v1CanonicalJson(obj[k])}`).join(',')}}`;
+}
+
+function v1ClampInt(v: unknown, defVal: number, minVal: number, maxVal: number): number {
+  if (typeof v === 'number' && Number.isFinite(v)) {
+    const n = Math.trunc(v);
+    return Math.max(minVal, Math.min(maxVal, n));
+  }
+  return defVal;
+}
+
+function v1NormExclusion(raw: unknown): Record<string, unknown> | undefined {
+  if (!isObj(raw)) return undefined;
+  const ex = v1NormTags(raw['exclude_tags']);
+  const cex = v1NormTags(raw['conditional_exclude_tags']);
+  const un = v1NormTag(raw['unless_tag']);
+  if (!ex.length && !cex.length && !un) return undefined;
+  const out: Record<string, unknown> = {};
+  if (ex.length) out['exclude_tags'] = ex;
+  if (cex.length) out['conditional_exclude_tags'] = cex;
+  if (un) out['unless_tag'] = un;
+  return out;
+}
+
+/**
+ * Normalizes a single `POST /api/v1/query` `{ op: 'incoming_tree', ... }` payload so
+ * standalone calls and `seedIncomingTrees` produce byte-identical canonical cache keys
+ * regardless of JSON key order or omitted default fields.
+ */
+export function normalizeIncomingTreeRequest(
+  query: Record<string, unknown>,
+  opts?: { readonly fields?: readonly string[] | undefined; readonly max_body_bytes?: number | null | undefined },
+): Record<string, unknown> | null {
+  const rootId = asTrim(query['root_id']);
+  if (!rootId) return null;
+  const edgeKinds = v1NormEdgeKinds(query['edge_kinds']);
+  const exclusion = v1NormExclusion(query['exclusion']);
+  const beforeTs = typeof query['before_ts'] === 'number' && Number.isSafeInteger(query['before_ts'])
+    ? query['before_ts']
+    : undefined;
+  const rawBeforeId = asTrim(query['before_id']);
+  const beforeId = beforeTs !== undefined && rawBeforeId ? rawBeforeId : undefined;
+  const limit = v1ClampInt(query['limit'], V1_DEFAULT_PAGE_LIMIT, 1, V1_MAX_PAGE_LIMIT);
+  const maxNodes = v1ClampInt(query['max_nodes'], V1_DEFAULT_TREE_MAX_NODES, 1, V1_MAX_TREE_MAX_NODES);
+  const includeTagEntries = query['include_tag_entries'] === true;
+
+  const q: Record<string, unknown> = {
+    root_id: rootId,
+    limit,
+    max_nodes: maxNodes,
+  };
+  if (edgeKinds.length) q['edge_kinds'] = edgeKinds;
+  if (exclusion) q['exclusion'] = exclusion;
+  if (beforeTs !== undefined) q['before_ts'] = beforeTs;
+  if (beforeId) q['before_id'] = beforeId;
+  if (includeTagEntries) q['include_tag_entries'] = true;
+
+  const req: Record<string, unknown> = { op: 'incoming_tree', query: q };
+  const fields = Array.isArray(opts?.fields)
+    ? opts.fields.filter((f): f is string => typeof f === 'string')
+    : [];
+  if (fields.length) req['fields'] = fields;
+  if (typeof opts?.max_body_bytes === 'number' && Number.isSafeInteger(opts.max_body_bytes) && opts.max_body_bytes >= 0) {
+    req['max_body_bytes'] = opts.max_body_bytes;
+  }
+  return req;
+}
+
+function v1HasAfterCursor(read: unknown): boolean {
+  if (read === 'AfterCursor') return true;
+  if (!isObj(read)) return false;
+  if ('AfterCursor' in read) return true;
+  const snap = read['Snapshot'];
+  if (isObj(snap) && Array.isArray(snap['reads'])) {
+    return snap['reads'].some((sub) => v1HasAfterCursor(sub));
+  }
+  return false;
+}
+
+function v1AddUniq(list: string[] | undefined, val: string): string[] {
+  const arr = list ?? [];
+  if (val && !arr.includes(val)) arr.push(val);
+  return arr;
+}
+
+function v1AddMany(list: string[] | undefined, vals: readonly string[]): string[] {
+  let arr = list ?? [];
+  for (const v of vals) {
+    if (v) arr = v1AddUniq(arr, v);
+  }
+  return arr;
+}
+
+function v1CollectReadDeps(read: unknown, deps: V1Deps): void {
+  if (typeof read === 'string') {
+    if (read === 'HeadSeq' || read === 'SyncMeta' || read === 'AfterCursor') deps.all = true;
+    return;
+  }
+  if (!isObj(read)) {
+    deps.all = true;
+    return;
+  }
+  if (isObj(read['Node'])) {
+    const id = asTrim(read['Node']['id']);
+    if (id) deps.nodes = v1AddUniq(deps.nodes, id);
+    else deps.allNodes = true;
+    return;
+  }
+  if (isObj(read['Nodes'])) {
+    const n = read['Nodes'];
+    const req = v1NormTags(n['tags']);
+    const any = v1NormTags(n['any_tags']);
+    const ex = v1NormTags(n['exclude_tags']);
+    if (!req.length && !any.length) {
+      deps.allNodes = true;
+    } else {
+      deps.tags = v1AddMany(deps.tags, [...req, ...any, ...ex]);
+    }
+    return;
+  }
+  if (isObj(read['TagCounts'])) {
+    const pfx = v1NormTag(read['TagCounts']['prefix']);
+    if (pfx) deps.tagPrefixes = v1AddUniq(deps.tagPrefixes, pfx);
+    else deps.allNodes = true;
+    return;
+  }
+  if (isObj(read['NodeTagEntries'])) {
+    const nte = read['NodeTagEntries'];
+    const id = asTrim(nte['id']);
+    const tag = v1NormTag(nte['tag']);
+    if (id) deps.nodes = v1AddUniq(deps.nodes, id);
+    else if (tag) deps.tags = v1AddUniq(deps.tags, tag);
+    else deps.allNodes = true;
+    return;
+  }
+  if (isObj(read['Edges'])) {
+    const ed = read['Edges'];
+    const src = v1StripNodePfx(asStr(ed['src']));
+    const dst = v1StripNodePfx(asStr(ed['dst']));
+    const kind = asTrim(ed['kind']);
+    if (src) {
+      deps.edgeSrcs = v1AddUniq(deps.edgeSrcs, src);
+      deps.nodes = v1AddUniq(deps.nodes, src);
+    }
+    if (dst) {
+      deps.edgeDsts = v1AddUniq(deps.edgeDsts, dst);
+      deps.nodes = v1AddUniq(deps.nodes, dst);
+    }
+    if (kind) deps.edgeKinds = v1AddUniq(deps.edgeKinds, kind);
+    if (!src && !dst) deps.allEdges = true;
+    return;
+  }
+  if (isObj(read['TableGet'])) {
+    const tbl = asTrim(read['TableGet']['table']);
+    if (tbl) deps.tables = v1AddUniq(deps.tables, tbl);
+    else deps.allTables = true;
+    return;
+  }
+  if (isObj(read['TableQuery'])) {
+    const tbl = asTrim(read['TableQuery']['table']);
+    if (tbl) deps.tables = v1AddUniq(deps.tables, tbl);
+    else deps.allTables = true;
+    return;
+  }
+  if (isObj(read['Snapshot']) && Array.isArray(read['Snapshot']['reads'])) {
+    for (const sub of read['Snapshot']['reads']) v1CollectReadDeps(sub, deps);
+    return;
+  }
+  deps.all = true;
+}
+
+function v1ExtractRequestDeps(ep: V1Endpoint, body: Record<string, unknown>): V1Deps {
+  const deps: V1Deps = {};
+  if (ep === 'table_revs') {
+    const tbls = Array.isArray(body['tables'])
+      ? body['tables'].filter((x): x is string => typeof x === 'string' && !!x.trim()).map((x) => x.trim())
+      : [];
+    if (tbls.length) deps.tables = [...new Set(tbls)];
+    else deps.allTables = true;
+    return deps;
+  }
+  if (ep === 'read') {
+    const op = asTrim(body['op']);
+    if (op === 'table_revs') {
+      return v1ExtractRequestDeps('table_revs', body);
+    }
+    if (op === 'try_read_table') {
+      const spec = body['spec'];
+      if (isObj(spec) && asTrim(spec['name'])) deps.tables = v1AddUniq(deps.tables, asTrim(spec['name']));
+      v1CollectReadDeps(body['read'], deps);
+      return deps;
+    }
+    v1CollectReadDeps(body['read'] ?? body, deps);
+    return deps;
+  }
+  if (ep === 'query') {
+    const op = asTrim(body['op']);
+    const q = isObj(body['query']) ? body['query'] : {};
+    if (op === 'tagged_page') {
+      const primary = v1NormTag(q['tag']);
+      if (!primary) {
+        deps.allNodes = true;
+      } else {
+        deps.tags = v1AddUniq(deps.tags, primary);
+        deps.tags = v1AddMany(deps.tags, v1NormTags(q['require_tags']));
+      }
+      const ex = isObj(q['exclusion']) ? q['exclusion'] : null;
+      if (ex) {
+        deps.tags = v1AddMany(deps.tags, v1NormTags(ex['exclude_tags']));
+        deps.tags = v1AddMany(deps.tags, v1NormTags(ex['conditional_exclude_tags']));
+        const un = v1NormTag(ex['unless_tag']);
+        if (un) deps.tags = v1AddUniq(deps.tags, un);
+      }
+      if (q['include_out_edges'] === true) deps.allEdges = true;
+      const exKinds = v1NormEdgeKinds(q['exclude_out_edge_kinds']);
+      if (exKinds.length) {
+        deps.edgeKinds = v1AddMany(deps.edgeKinds, exKinds);
+        deps.allNodes = true;
+      }
+      if (Array.isArray(q['exclude_out_edge_to_tagged']) && q['exclude_out_edge_to_tagged'].length) {
+        for (const f of q['exclude_out_edge_to_tagged']) {
+          if (!isObj(f)) continue;
+          deps.edgeKinds = v1AddMany(deps.edgeKinds, v1NormEdgeKinds(f['kinds']));
+          deps.tags = v1AddMany(deps.tags, v1NormTags(f['target_any_tags']));
+          deps.tags = v1AddMany(deps.tags, v1NormTags(f['target_exclude_tags']));
+        }
+        deps.allNodes = true;
+      }
+      if (isObj(q['incoming_summary'])) {
+        const inc = q['incoming_summary'];
+        const ik = v1NormEdgeKinds(inc['edge_kinds']);
+        if (ik.length) deps.edgeKinds = v1AddMany(deps.edgeKinds, ik);
+        else deps.allEdges = true;
+        const iex = isObj(inc['exclusion']) ? inc['exclusion'] : null;
+        if (iex) {
+          deps.tags = v1AddMany(deps.tags, v1NormTags(iex['exclude_tags']));
+          deps.tags = v1AddMany(deps.tags, v1NormTags(iex['conditional_exclude_tags']));
+          const un = v1NormTag(iex['unless_tag']);
+          if (un) deps.tags = v1AddUniq(deps.tags, un);
+        }
+      }
+      return deps;
+    }
+    if (op === 'incoming_tree') {
+      const rootId = v1StripNodePfx(asStr(q['root_id']));
+      if (rootId) {
+        deps.treeRoot = rootId;
+        deps.nodes = v1AddUniq(deps.nodes, rootId);
+      } else {
+        deps.allNodes = true;
+        deps.allEdges = true;
+      }
+      const ek = v1NormEdgeKinds(q['edge_kinds']);
+      if (ek.length) deps.edgeKinds = ek;
+      const ex = isObj(q['exclusion']) ? q['exclusion'] : null;
+      if (ex) {
+        deps.tags = v1AddMany(deps.tags, v1NormTags(ex['exclude_tags']));
+        deps.tags = v1AddMany(deps.tags, v1NormTags(ex['conditional_exclude_tags']));
+        const un = v1NormTag(ex['unless_tag']);
+        if (un) deps.tags = v1AddUniq(deps.tags, un);
+      }
+      return deps;
+    }
+    if (op === 'active_nodes_page') {
+      deps.allNodes = true;
+      return deps;
+    }
+  }
+  deps.all = true;
+  return deps;
+}
+
+function v1ExtractResponseNodes(
+  val: unknown,
+  out: Set<string>,
+  nodeTagsOut?: Map<string, string[]>,
+  cap = 2_048,
+): void {
+  if (out.size >= cap || !isObj(val)) return;
+  const recordNode = (n: Record<string, unknown>): void => {
+    const id = asTrim(n['id']);
+    if (!id) return;
+    out.add(id);
+    if (nodeTagsOut && Array.isArray(n['tags']) && n['tags'].every((x) => typeof x === 'string')) {
+      nodeTagsOut.delete(id);
+      nodeTagsOut.set(id, v1NormTags(n['tags']));
+      while (nodeTagsOut.size > 4_096) {
+        const old = nodeTagsOut.keys().next().value as string | undefined;
+        if (!old) break;
+        nodeTagsOut.delete(old);
+      }
+    }
+  };
+  const res = 'result' in val ? val['result'] : val;
+  if (Array.isArray(res)) {
+    for (const item of res) {
+      if (out.size >= cap) break;
+      if (isObj(item)) recordNode(item);
+    }
+    return;
+  }
+  if (!isObj(res)) return;
+  if (isObj(res['Node'])) recordNode(res['Node']);
+  if (Array.isArray(res['Nodes'])) {
+    for (const n of res['Nodes']) {
+      if (out.size >= cap) break;
+      if (isObj(n)) recordNode(n);
+    }
+  }
+  if (Array.isArray(res['items'])) {
+    for (const it of res['items']) {
+      if (out.size >= cap) break;
+      if (!isObj(it)) continue;
+      if (isObj(it['node'])) recordNode(it['node']);
+      else recordNode(it);
+      if (isObj(it['edge'])) {
+        const s = v1StripNodePfx(asStr(it['edge']['src']));
+        const d = v1StripNodePfx(asStr(it['edge']['dst']));
+        if (s && out.size < cap) out.add(s);
+        if (d && out.size < cap) out.add(d);
+      }
+    }
+  }
+  if (isObj(res['Snapshot']) && Array.isArray(res['Snapshot']['results'])) {
+    for (const sub of res['Snapshot']['results']) v1ExtractResponseNodes(sub, out, nodeTagsOut, cap);
+  }
+}
+
+function v1MergeResponseMembers(base: V1Deps, body: unknown, nodeTagsOut?: Map<string, string[]>): V1Deps {
+  const members = new Set<string>(base.nodes ?? []);
+  v1ExtractResponseNodes(body, members, nodeTagsOut, 2_048);
+  if (!members.size) return base;
+  return { ...base, nodes: [...members] };
+}
+
+function v1LruBump(map: Map<string, number>, key: string, seq: number, cap: number, onFloor: (f: number) => void): void {
+  const prev = map.get(key) ?? 0;
+  const next = Math.max(prev, seq);
+  map.delete(key);
+  map.set(key, next);
+  while (map.size > cap) {
+    const oldest = map.entries().next().value as [string, number] | undefined;
+    if (!oldest) break;
+    map.delete(oldest[0]);
+    onFloor(oldest[1]);
+  }
+}
+
+function v1ParseHeaderInt(h: Headers, name: string): number | null {
+  const raw = h.get(name)?.trim() ?? '';
+  if (!/^\d+$/.test(raw)) return null;
+  const n = Number(raw);
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+
+function v1ExtractTableOp(op: unknown): Record<string, unknown> | null {
+  if (!isObj(op)) return null;
+  for (const k of ['TablePut', 'TableUpdate', 'TablePatch', 'TableDelete']) {
+    if (isObj(op[k])) return op[k] as Record<string, unknown>;
+  }
+  return op;
+}
+
+function v1IsReadMarkersOnlyCommit(rawBody: unknown): boolean {
+  if (typeof rawBody !== 'string') return false;
+  try {
+    const parsed = JSON.parse(rawBody) as { ops?: unknown[] };
+    const ops = Array.isArray(parsed?.ops) ? parsed.ops.map(v1ExtractTableOp) : [];
+    return ops.length > 0 && ops.every((op) => op?.['table'] === 'ui_read_markers');
+  } catch {
+    return false;
+  }
+}
+
+function v1StripNodeFromJson(payload: JsonValue, nodeId: string): { changed: boolean; next: JsonValue } {
+  if (!isObj(payload) || !isObj(payload['result'])) return { changed: false, next: payload };
+  const res = payload['result'] as Record<string, JsonValue>;
+  let changed = false;
+  const nextRes: Record<string, JsonValue> = { ...res };
+  if (Array.isArray(res['items'])) {
+    const filtered = res['items'].filter((it) => {
+      if (!isObj(it)) return true;
+      if (isObj(it['node']) && it['node']['id'] === nodeId) return false;
+      return it['id'] !== nodeId;
+    });
+    if (filtered.length !== res['items'].length) {
+      nextRes['items'] = filtered;
+      changed = true;
+    }
+  }
+  if (isObj(res['Node']) && res['Node']['id'] === nodeId) {
+    nextRes['Node'] = null;
+    changed = true;
+  }
+  if (Array.isArray(res['Nodes'])) {
+    const filtered = res['Nodes'].filter((n) => !(isObj(n) && n['id'] === nodeId));
+    if (filtered.length !== res['Nodes'].length) {
+      nextRes['Nodes'] = filtered;
+      changed = true;
+    }
+  }
+  return changed ? { changed: true, next: { ...(payload as Record<string, JsonValue>), result: nextRes } } : { changed: false, next: payload };
+}
+
+function v1EncodeL2Payload(
+  dom: string,
+  vs: string,
+  et: string,
+  acl: number,
+  sq: number,
+  sv: number,
+  uid: string,
+  deps: V1Deps,
+  bodyJson: JsonValue,
+  re: string,
+): JsonValue {
+  return [dom, vs, et, acl, sq, sv, uid, deps as unknown as JsonValue, bodyJson, 'v1', re] as unknown as JsonValue;
+}
+
+function v1SeedQhash(kind: string, rootId: string, version: number, asOfSeq: number): string {
+  const input = `${kind}\0${rootId}\0${version}\0${asOfSeq}`;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b1;
+  for (let i = 0; i < input.length; i++) {
+    const c = input.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 ^ ((c + i) & 0xffff), 0x85ebca6b);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 0x85ebca6b);
+  h2 = Math.imul(h2 ^ (h2 >>> 13), 0xc2b2ae35);
+  return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+function v1IsSeedEntry(e: Pick<V1Entry, 'd' | 'et'> | null | undefined): boolean {
+  return !!e && (e.d === 'seed' || e.et.startsWith('W/"seed:'));
+}
+
+function v1HasProjection(
+  fields?: readonly string[],
+  maxBodyBytes?: number | null,
+): boolean {
+  if (Array.isArray(fields) && fields.some((f) => typeof f === 'string' && f.trim().length > 0)) return true;
+  return typeof maxBodyBytes === 'number' && Number.isSafeInteger(maxBodyBytes) && maxBodyBytes >= 0;
+}
+
+function v1ReadCommitSeq(r: Response): Promise<number> {
+  const hdrSeq = v1ParseHeaderInt(r.headers, 'x-imp-store-seq');
+  if (hdrSeq !== null && hdrSeq > 0) return Promise.resolve(hdrSeq);
+  if (r.status < 200 || r.status >= 300 || r.status === 204 || !/json/i.test(r.headers.get('content-type') ?? '')) {
+    return Promise.resolve(0);
+  }
+  return r.clone().json().then((j: unknown) => {
+    if (!isObj(j)) return 0;
+    const s = j['seq'] ?? j['head_seq'] ?? j['as_of_seq'];
+    return isSafeInt(s) && s > 0 ? s : 0;
+  }).catch(() => 0);
+}
+
+export function _rcV1<B extends V1ReadCacheBucketInfo>(hostArgs: V1ReadCacheHostTuple<B>): V1ReadCacheRuntime {
+  const [
+    org,
+    bp,
+    getState,
+    counts,
+    onl,
+    send,
+    passU,
+    l2Of,
+    bktInfo,
+    syncFence,
+    bindV,
+    p0d,
+    enq,
+    purgeAuth,
+    mDeg,
+    evictMainOne,
+    initialBases,
+  ] = hostArgs;
+  const bindViewer = (sid: string, vs: string): void => bindV(bktInfo(sid), vs);
+  const [, , , , max1, maxL1Bytes, maxE] = getState();
+  const def = (): string => getState()[0];
+  const dead = (): boolean => getState()[1];
+  const gep = (): number => getState()[2];
+  const l1Bytes = (): number => counts[8]!;
+  const l1Count = (): number => getState()[3] + counts[9]!;
+  const l1Adj = (db: number, dc: number): void => {
+    counts[8] = counts[8]! + db;
+    counts[9] = counts[9]! + dc;
+  };
+  const inc = (idx: number): void => {
+    counts[idx] = counts[idx]! + 1;
+  };
+  const bases: V1BaseEntry[] = [];
+  const v1l1 = new Map<string, V1Entry>();
+  const vbks = new Map<string, V1Bucket>();
+  const fly = new Map<
+    string,
+    {
+      p: Promise<readonly [number, string, HeadersInit, string | ArrayBuffer | null, string, boolean]>;
+      ac: AbortController;
+      w: number;
+    }
+  >();
+
+  const mkBucket = (sid: string): V1Bucket => ({
+    id: sid,
+    re: '',
+    reGen: 0,
+    aclEpoch: 0,
+    aclBg: 0,
+    aclCleared: new Set(),
+    sq: 0,
+    coveredFrom: Infinity,
+    confirmed: false,
+    mf: 0,
+    cGen: 0,
+    allCommit: null,
+    anyTableCommit: null,
+    tableCommit: new Map(),
+    allSeq: 0,
+    allNodesSeq: 0,
+    allEdgesSeq: 0,
+    allTablesSeq: 0,
+    visSeq: 0,
+    nodeFloorSeq: 0,
+    tagFloorSeq: 0,
+    edgeFloorSeq: 0,
+    edgeKindFloorSeq: 0,
+    tableFloorSeq: 0,
+    nodeSeq: new Map(),
+    nodeTags: new Map(),
+    tagSeq: new Map(),
+    edgeSrcSeq: new Map(),
+    edgeDstSeq: new Map(),
+    edgeKindSeq: new Map(),
+    tableSeq: new Map(),
+  });
+
+  const vbkt = (sid?: string | null): V1Bucket => {
+    const id = (sid ?? '').trim() || def();
+    let b = vbks.get(id);
+    if (!b) vbks.set(id, (b = mkBucket(id)));
+    return b;
+  };
+
+  const sweepCommits = (vb: V1Bucket, clearInf = false): void => {
+    if (vb.mf > 0) return;
+    if (vb.allCommit && (vb.allCommit.sq <= vb.sq || (clearInf && vb.allCommit.sq === Infinity))) vb.allCommit = null;
+    if (vb.anyTableCommit && (vb.anyTableCommit.sq <= vb.sq || (clearInf && vb.anyTableCommit.sq === Infinity))) vb.anyTableCommit = null;
+    for (const [tb, mk] of [...vb.tableCommit]) {
+      if (mk.sq <= vb.sq || (clearInf && mk.sq === Infinity)) vb.tableCommit.delete(tb);
+    }
+  };
+
+  const delV1 = (k: string): void => {
+    const e = v1l1.get(k);
+    if (e) {
+      v1l1.delete(k);
+      l1Adj(-e.n, -1);
+    }
+  };
+
+  const evictOne = (): boolean => {
+    const k = v1l1.keys().next().value as string | undefined;
+    if (!k) return false;
+    delV1(k);
+    inc(7);
+    return true;
+  };
+
+  const putV1 = (e: V1Entry): boolean => {
+    delV1(e.k);
+    if (dead() || !maxE || e.n > max1 || e.n > maxL1Bytes) return false;
+    while (l1Count() > 0 && (l1Bytes() + e.n > maxL1Bytes || l1Count() >= maxE)) {
+      if (!evictOne() && !evictMainOne()) break;
+    }
+    if (l1Bytes() + e.n > maxL1Bytes || l1Count() >= maxE) return false;
+    v1l1.set(e.k, e);
+    l1Adj(e.n, 1);
+    return true;
+  };
+
+  const touchV1 = (e: V1Entry): void => {
+    if (v1l1.has(e.k)) {
+      v1l1.delete(e.k);
+      v1l1.set(e.k, e);
+    }
+  };
+
+  const clearStoreV1 = (sid: string): void => {
+    const pfx = `${sid}\0`;
+    for (const k of [...v1l1.keys()]) {
+      if (k.startsWith(pfx)) delV1(k);
+    }
+    vbks.delete(sid);
+  };
+
+  const okFence = (b: V1ReadCacheBucketInfo, e: { uid: string; sv: number; vs: string }): boolean =>
+    (!b.uid || (!!e.uid && v1UidMatches(e.uid, b.uid, b.ut))) &&
+    (!b.sv || !e.sv || e.sv === b.sv) &&
+    (!b.vs || !e.vs || e.vs === b.vs);
+
+  const isPreRst = (vb: V1Bucket, e: V1Entry): boolean =>
+    e.reGen < vb.reGen || (!!vb.re && e.re !== vb.re);
+
+  const isAclBlocked = (vb: V1Bucket, e: V1Entry): boolean =>
+    e.aclBg < vb.aclBg;
+
+  const isDepsStale = (vb: V1Bucket, e: V1Entry): boolean => {
+    const sq = e.sq;
+    const cg = e.cGen;
+    const d = e.deps;
+    if (vb.allSeq > sq || (vb.allCommit && vb.allCommit.g > cg)) return true;
+    if (d.all) {
+      if (vb.allNodesSeq > sq || vb.allEdgesSeq > sq || vb.allTablesSeq > sq) return true;
+      if (vb.anyTableCommit && vb.anyTableCommit.g > cg) return true;
+    }
+    if (d.allNodes && vb.allNodesSeq > sq) return true;
+    if (d.allEdges && vb.allEdgesSeq > sq) return true;
+    if (d.allTables && (vb.allTablesSeq > sq || (vb.anyTableCommit && vb.anyTableCommit.g > cg))) return true;
+    if (vb.visSeq > sq && (d.all || d.allNodes || d.allEdges || d.treeRoot || d.nodes?.length || d.tags?.length || d.tagPrefixes?.length)) {
+      return true;
+    }
+    if (d.nodes?.length) {
+      if (vb.nodeFloorSeq > sq) return true;
+      for (const id of d.nodes) {
+        if ((vb.nodeSeq.get(id) ?? 0) > sq) return true;
+      }
+    }
+    if (d.tags?.length) {
+      if (vb.tagFloorSeq > sq) return true;
+      for (const t of d.tags) {
+        if ((vb.tagSeq.get(t) ?? 0) > sq) return true;
+      }
+    }
+    if (d.tagPrefixes?.length) {
+      if (vb.tagFloorSeq > sq) return true;
+      for (const [t, s] of vb.tagSeq) {
+        if (s > sq && d.tagPrefixes.some((p) => t.startsWith(p))) return true;
+      }
+    }
+    const edgeKindChanged = (): boolean => {
+      if (!d.edgeKinds?.length) return vb.allEdgesSeq > sq;
+      if (vb.edgeKindFloorSeq > sq) return true;
+      return d.edgeKinds.some((k) => (vb.edgeKindSeq.get(k) ?? 0) > sq);
+    };
+    if (d.treeRoot) {
+      if (edgeKindChanged()) {
+        if (vb.edgeFloorSeq > sq) return true;
+        if ((vb.edgeDstSeq.get(d.treeRoot) ?? 0) > sq) return true;
+        if (d.nodes?.some((id) => (vb.edgeDstSeq.get(id) ?? 0) > sq || (vb.edgeSrcSeq.get(id) ?? 0) > sq)) {
+          return true;
+        }
+      }
+    } else if (d.edgeSrcs?.length || d.edgeDsts?.length) {
+      if (edgeKindChanged()) {
+        if (vb.edgeFloorSeq > sq) return true;
+        if (d.edgeSrcs?.some((id) => (vb.edgeSrcSeq.get(id) ?? 0) > sq)) return true;
+        if (d.edgeDsts?.some((id) => (vb.edgeDstSeq.get(id) ?? 0) > sq)) return true;
+      }
+    } else if (d.edgeKinds?.length && edgeKindChanged()) {
+      return true;
+    }
+    if (d.tables?.length) {
+      if (vb.tableFloorSeq > sq) return true;
+      for (const tb of d.tables) {
+        if ((vb.tableSeq.get(tb) ?? 0) > sq || (vb.tableCommit.get(tb)?.g ?? 0) > cg) return true;
+      }
+    }
+    return false;
+  };
+
+  const isV1Fresh = (b: V1ReadCacheBucketInfo, vb: V1Bucket, e: V1Entry): boolean =>
+    okFence(b, e) &&
+    vb.confirmed &&
+    vb.mf === 0 &&
+    !isPreRst(vb, e) &&
+    !isAclBlocked(vb, e) &&
+    (vb.aclEpoch === 0 || e.acl >= vb.aclEpoch) &&
+    e.sq >= vb.coveredFrom &&
+    !isDepsStale(vb, e);
+
+  const v1RespHeaders = (src: string | undefined, e: V1Entry, seqOverride?: number): Record<string, string> => ({
+    ...v1BaseHdr(src, e.et),
+    ...(e.re ? { 'x-imp-rev-epoch': e.re } : {}),
+    ...(e.uid ? { 'x-imp-store-uid': e.uid } : {}),
+    ...(e.sv > 0 ? { 'x-imp-store-schema-version': String(e.sv) } : {}),
+    'x-imp-store-seq': String(seqOverride ?? e.sq),
+  });
+
+  const saveV1L2 = (b: V1ReadCacheBucketInfo, vb: V1Bucket, e: V1Entry): void => {
+    const gp = gep();
+    const bep = b.ep;
+    const sid = e.sid;
+    if (vb.aclBg > 0 && e.aclBg === vb.aclBg) vb.aclCleared.add(e.l2k);
+    if (dead() || !l2Of(sid)) return;
+    enq(`${e.k}:v1p`, async () => {
+      const c = l2Of(sid);
+      const curB = bktInfo(sid);
+      if (!c || dead() || gep() !== gp || curB.ep !== bep || !okFence(curB, e) || isPreRst(vb, e)) return;
+      try {
+        const j = e.j !== undefined ? e.j : (e.j = JSON.parse(e.t) as JsonValue);
+        const ok = await c.putPage({
+          key: e.l2k,
+          scopeKey: e.sk,
+          kind: 'read_cache',
+          payload: v1EncodeL2Payload(e.d, e.vs, e.et, e.acl, e.sq, e.sv, e.uid, e.deps, j, e.re),
+          storeUid: curB.ut ? null : (e.uid || curB.uid),
+          ...(e.sv > 0 ? { schemaVersion: e.sv } : {}),
+          asOfSeq: e.sq,
+          etag: e.et,
+          domainRev: e.dr,
+          ...(e.re ? { revEpoch: e.re } : {}),
+        });
+        if (ok) inc(6);
+        else if (c.storageDegraded) mDeg('read_cache');
+      } catch {
+        mDeg('read_cache');
+      }
+    });
+  };
+
+  const parseV1L2 = (
+    sid: string,
+    l1k: string,
+    l2k: string,
+    sk: string,
+    fallbackDeps: V1Deps,
+    b: V1ReadCacheBucketInfo,
+    vb: V1Bucket,
+    rec: CachedPageRecord | null,
+  ): V1Entry | null => {
+    const a = rec?.payload;
+    if (!rec || !Array.isArray(a) || a.length < 11 || a[9] !== 'v1') return null;
+    const dom = asStr(a[0]);
+    const vs = asStr(a[1]);
+    const et = asStr(a[2]);
+    const acl = isSafeInt(a[3]) ? a[3] : 0;
+    const sq = isSafeInt(a[4]) ? a[4] : rec.asOfSeq;
+    const sv = isSafeInt(a[5]) && a[5] > 0 ? a[5] : rec.schemaVersion;
+    const pe = parseDomainRevEtag(et);
+    const uid = asTrim(a[6]) || rec.storeUid || pe?.storeUid || '';
+    const deps = isObj(a[7]) ? (a[7] as unknown as V1Deps) : fallbackDeps;
+    const j = (a[8] ?? null) as JsonValue;
+    const re = asTrim(a[10]) || rec.revEpoch || '';
+    if (!dom || !et) return null;
+    const t = JSON.stringify(j);
+    const e: V1Entry = {
+      k: l1k,
+      l2k,
+      sk,
+      sid,
+      d: dom,
+      uid,
+      sv,
+      vs: vs || pe?.viewerScope || '',
+      et,
+      dr: pe?.domainRev ?? (rec.domainRev ?? 0),
+      acl: acl || (pe?.viewerRev ?? 0),
+      aclBg: vb.aclBg === 0 || vb.aclCleared.has(l2k) ? vb.aclBg : -1,
+      re,
+      reGen: vb.reGen,
+      sq,
+      cGen: 0,
+      deps,
+      t,
+      j,
+      n: utf8ByteLength(t),
+      f2: true,
+    };
+    return okFence(b, e) ? e : null;
+  };
+
+  const matchV1Url = (
+    input: string,
+  ): { readonly storeId: string; readonly ep: V1Endpoint; readonly sendUrl: string; readonly isCrossOrigin: boolean } | null => {
+    let u: URL;
+    try {
+      u = new URL(input, org);
+    } catch {
+      return null;
+    }
+    const pClean = u.pathname.replace(/\/+$/, '');
+    const suffix = `${STORE_V1}/`;
+    const idx = pClean.lastIndexOf(suffix);
+    if (idx < 0) return null;
+    const epRaw = pClean.slice(idx + suffix.length);
+    if (epRaw !== 'read' && epRaw !== 'query' && epRaw !== 'table_revs' && epRaw !== 'commit') return null;
+    const prefix = pClean.slice(0, idx);
+
+    for (const base of bases) {
+      if (u.origin === base.origin && prefix === base.path) {
+        return { storeId: base.storeId, ep: epRaw, sendUrl: input, isCrossOrigin: u.origin !== org };
+      }
+    }
+
+    if (u.origin !== org) return null;
+    const abs = /^https?:\/\//i.test(input);
+    let relPrefix = prefix;
+    if (bp) {
+      if (prefix === bp) {
+        relPrefix = '';
+      } else if (prefix.startsWith(`${bp}/`)) {
+        relPrefix = prefix.slice(bp.length);
+      } else if (abs || (prefix !== '' && !prefix.startsWith('/stores/'))) {
+        return null;
+      }
+    }
+    if (relPrefix === '') {
+      const storeId = (u.searchParams.get('store_id') ?? '').trim() || def();
+      return { storeId, ep: epRaw, sendUrl: passU(input), isCrossOrigin: false };
+    }
+    const sm = /^\/stores\/([^/]+)$/.exec(relPrefix);
+    if (sm) {
+      let sid = '';
+      try {
+        sid = decodeURIComponent(sm[1]!).trim();
+      } catch {
+        return null;
+      }
+      if (!sid) return null;
+      const sendUrl =
+        bp && !abs && u.pathname.startsWith('/stores/') && passU('/api/') !== '/api/'
+          ? `${bp}${input}`
+          : passU(input);
+      return { storeId: sid, ep: epRaw, sendUrl, isCrossOrigin: false };
+    }
+    return null;
+  };
+
+  const setStoreBases = (input: ReadCacheStoreBasesInput): void => {
+    bases.length = 0;
+    if (!input) return;
+    const add = (idRaw: string, urlRaw: string): void => {
+      const storeId = idRaw.trim();
+      const raw = urlRaw.trim();
+      if (!storeId || !raw || BAD_URL_RE.test(raw)) return;
+      try {
+        const u = new URL(raw, org);
+        if (u.protocol !== 'http:' && u.protocol !== 'https:') return;
+        bases.push({ storeId, origin: u.origin, path: u.pathname.replace(/\/+$/, '') });
+      } catch {
+        // Ignore malformed base URL fail-closed.
+      }
+    };
+    if (Array.isArray(input)) {
+      for (const entry of input) {
+        if (isObj(entry)) add(asStr(entry['id']), asStr(entry['url']));
+      }
+    } else if (isObj(input)) {
+      for (const [k, v] of Object.entries(input)) {
+        if (!V1_PROTO_KEYS.has(k) && typeof v === 'string') add(k, v);
+      }
+    }
+    bases.sort((a, b) => b.path.length - a.path.length);
+  };
+  if (initialBases) setStoreBases(initialBases);
+
+  const applyOneEvent = (vb: V1Bucket, rawEv: unknown): void => {
+    if (!isObj(rawEv)) return;
+    const kind = asTrim(rawEv['kind']).toLowerCase();
+    if (!kind) return;
+    const seq = isSafeInt(rawEv['seq']) && rawEv['seq'] > 0 ? rawEv['seq'] : vb.sq + 1;
+    if (seq > vb.sq) vb.sq = seq;
+    const payload = isObj(rawEv['payload']) ? rawEv['payload'] : {};
+    const target = asTrim(rawEv['target']);
+
+    if (kind === 'node.put' || kind === 'node.deleted' || kind === 'node.tags_added' || kind === 'node.tags_removed') {
+      vb.allNodesSeq = Math.max(vb.allNodesSeq, seq);
+      const nid = v1StripNodePfx(asTrim(payload['id']) || target);
+      if (nid) {
+        v1LruBump(vb.nodeSeq, nid, seq, 4_096, (f) => { vb.nodeFloorSeq = Math.max(vb.nodeFloorSeq, f); });
+        const prevTags = vb.nodeTags.get(nid);
+        if (prevTags) {
+          for (const t of prevTags) {
+            v1LruBump(vb.tagSeq, t, seq, 2_048, (f) => { vb.tagFloorSeq = Math.max(vb.tagFloorSeq, f); });
+            if (t.startsWith('visibility:')) vb.visSeq = Math.max(vb.visSeq, seq);
+          }
+        }
+      } else {
+        vb.nodeFloorSeq = Math.max(vb.nodeFloorSeq, seq);
+        vb.tagFloorSeq = Math.max(vb.tagFloorSeq, seq);
+        vb.visSeq = Math.max(vb.visSeq, seq);
+      }
+      if (payload['body_omitted'] === true || (Array.isArray(payload['visibility']) && payload['visibility'].length > 0)) {
+        vb.visSeq = Math.max(vb.visSeq, seq);
+      }
+      const tagFields: unknown[] =
+        kind === 'node.tags_added' || kind === 'node.tags_removed'
+          ? [payload['delta'], payload['added'], payload['removed'], payload['tags']]
+          : [payload['tags']];
+      let sawValidArray = false;
+      for (const tf of tagFields) {
+        if (Array.isArray(tf) && tf.every((x) => typeof x === 'string')) {
+          sawValidArray = true;
+          for (const t of v1NormTags(tf)) {
+            v1LruBump(vb.tagSeq, t, seq, 2_048, (f) => { vb.tagFloorSeq = Math.max(vb.tagFloorSeq, f); });
+            if (t.startsWith('visibility:')) vb.visSeq = Math.max(vb.visSeq, seq);
+          }
+        }
+      }
+      if (nid) {
+        if (kind === 'node.deleted') {
+          vb.nodeTags.delete(nid);
+        } else if (Array.isArray(payload['tags']) && payload['tags'].every((x) => typeof x === 'string')) {
+          vb.nodeTags.delete(nid);
+          vb.nodeTags.set(nid, v1NormTags(payload['tags']));
+          while (vb.nodeTags.size > 4_096) {
+            const old = vb.nodeTags.keys().next().value as string | undefined;
+            if (!old) break;
+            vb.nodeTags.delete(old);
+          }
+        }
+      }
+      if (!sawValidArray) {
+        vb.tagFloorSeq = Math.max(vb.tagFloorSeq, seq);
+      }
+      return;
+    }
+
+    if (kind === 'edge.put' || kind === 'edge.deleted') {
+      vb.allEdgesSeq = Math.max(vb.allEdgesSeq, seq);
+      const src = v1StripNodePfx(asStr(payload['src']));
+      const dst = v1StripNodePfx(asTrim(payload['dst']) || target);
+      if (src) v1LruBump(vb.edgeSrcSeq, src, seq, 4_096, (f) => { vb.edgeFloorSeq = Math.max(vb.edgeFloorSeq, f); });
+      if (dst) v1LruBump(vb.edgeDstSeq, dst, seq, 4_096, (f) => { vb.edgeFloorSeq = Math.max(vb.edgeFloorSeq, f); });
+      if (!src && !dst) vb.edgeFloorSeq = Math.max(vb.edgeFloorSeq, seq);
+      const ek = payload['kind'];
+      if (typeof ek === 'string' && ek.trim()) {
+        v1LruBump(vb.edgeKindSeq, ek.trim(), seq, 512, (f) => { vb.edgeKindFloorSeq = Math.max(vb.edgeKindFloorSeq, f); });
+      } else {
+        vb.edgeKindFloorSeq = Math.max(vb.edgeKindFloorSeq, seq);
+      }
+      return;
+    }
+
+    if (kind === 'table.put' || kind === 'table.patch' || kind === 'table.deleted') {
+      vb.allTablesSeq = Math.max(vb.allTablesSeq, seq);
+      let tbl = asTrim(payload['table']);
+      if (!tbl && target.includes(':')) tbl = target.slice(0, target.indexOf(':')).trim();
+      if (tbl) {
+        v1LruBump(vb.tableSeq, tbl, seq, 512, (f) => { vb.tableFloorSeq = Math.max(vb.tableFloorSeq, f); });
+      } else {
+        vb.tableFloorSeq = Math.max(vb.tableFloorSeq, seq);
+      }
+    }
+  };
+
+  const applyStoreEvents = (
+    input: ApplyStoreEventsInput,
+    opts?: ApplyStoreEventsOptions,
+  ): ApplyStoreEventsResult | null => {
+    if (dead() || !input) return null;
+    const isArr = Array.isArray(input);
+    const rec: Record<string, unknown> = isArr ? {} : isObj(input) ? (input as Record<string, unknown>) : {};
+    const events: readonly unknown[] = isArr ? input : Array.isArray(rec['events']) ? rec['events'] : [];
+    const sid = (opts?.storeId ?? asTrim(rec['store_id'])).trim() || def();
+    const storeUid = (opts?.store_uid ?? asTrim(rec['store_uid'])).trim() || null;
+    const rawSv = opts?.schema_version ?? rec['schema_version'];
+    const schemaVersion = isSafeInt(rawSv) && rawSv > 0 ? rawSv : null;
+    const revEpoch = (opts?.rev_epoch ?? asTrim(rec['rev_epoch'])).trim();
+    const rawAcl = opts?.acl_epoch ?? rec['acl_epoch'];
+    const aclEpoch = isSafeInt(rawAcl) ? rawAcl : null;
+    const rawHead = opts?.head_seq ?? rec['head_seq'];
+    const headSeq = isSafeInt(rawHead) ? rawHead : null;
+    const rawSince = opts?.since_seq ?? rec['since_seq'];
+    const sinceSeq = isSafeInt(rawSince) ? rawSince : null;
+    const hasMore = (opts?.has_more ?? rec['has_more']) === true;
+    const resyncRequired = (opts?.resync_required ?? rec['resync_required']) === true;
+    const resyncReason = (opts?.resync_reason ?? asTrim(rec['resync_reason'])).trim();
+
+    const fenceReset = (storeUid || schemaVersion)
+      ? syncFence({
+          storeId: sid,
+          ...(storeUid ? { storeUid } : {}),
+          ...(schemaVersion ? { schemaVersion } : {}),
+        })
+      : false;
+
+    const vb = vbkt(sid);
+    let revEpochRotated = false;
+    if (revEpoch) {
+      if (vb.re && vb.re !== revEpoch) {
+        vb.re = revEpoch;
+        vb.reGen++;
+        revEpochRotated = true;
+      } else if (!vb.re) {
+        vb.re = revEpoch;
+      }
+    }
+    if (resyncRequired && resyncReason === 'rev_epoch_changed' && !revEpochRotated) {
+      vb.reGen++;
+      revEpochRotated = true;
+    }
+
+    let aclChanged = false;
+    if (aclEpoch !== null && aclEpoch > vb.aclEpoch) {
+      if (vb.aclEpoch > 0) aclChanged = true;
+      vb.aclEpoch = aclEpoch;
+    }
+    if (resyncReason === 'acl_changed') {
+      vb.aclBg++;
+      vb.aclCleared.clear();
+      aclChanged = true;
+    }
+
+    const prevSq = vb.sq;
+    if (resyncRequired) {
+      vb.confirmed = false;
+      if (headSeq !== null && headSeq > vb.sq) vb.sq = headSeq;
+      if (resyncReason !== 'acl_changed' && resyncReason !== 'rev_epoch_changed') {
+        vb.allSeq = Math.max(vb.allSeq, vb.sq + 1);
+      }
+    } else {
+      for (const ev of events) applyOneEvent(vb, ev);
+      if (headSeq !== null && headSeq > vb.sq) vb.sq = headSeq;
+      if (sinceSeq !== null) {
+        if (vb.coveredFrom === Infinity) vb.coveredFrom = sinceSeq;
+        else if (sinceSeq > prevSq) vb.coveredFrom = sinceSeq;
+        else vb.coveredFrom = Math.min(vb.coveredFrom, sinceSeq);
+      } else if (vb.coveredFrom === Infinity) {
+        const minEv = events.reduce<number>(
+          (acc, ev) => (isObj(ev) && isSafeInt(ev['seq']) && ev['seq'] > 0 ? Math.min(acc, ev['seq'] - 1) : acc),
+          Infinity,
+        );
+        vb.coveredFrom = minEv < Infinity ? minEv : vb.sq;
+      }
+      vb.confirmed = !hasMore;
+      if (!hasMore) sweepCommits(vb, true);
+    }
+
+    return {
+      storeId: sid,
+      headSeq: vb.sq,
+      confirmed: vb.confirmed,
+      fenceReset,
+      revEpochRotated,
+      aclChanged,
+      eventsApplied: resyncRequired ? 0 : events.length,
+    };
+  };
+
+  const seedIncomingTrees = async (
+    result: IncomingTreesResultLike,
+    query: IncomingTreesQueryLike,
+    opts?: SeedIncomingTreesOptions,
+  ): Promise<SeedIncomingTreesOutcome> => {
+    if (dead() || !isObj(result) || !isObj(query)) {
+      return { seeded: 0, evicted: 0, rejected: true, reason: dead() ? 'disposed' : 'invalid_input' };
+    }
+    let sid = (opts?.storeId ?? '').trim();
+    if (!sid && opts?.baseUrl) {
+      const m = matchV1Url(`${opts.baseUrl.replace(/\/+$/, '')}${STORE_V1}/query`);
+      if (m) sid = m.storeId;
+    }
+    sid = sid || def();
+
+    const rUid = asTrim(result.store_uid);
+    const rSv = isSafeInt(result.schema_version) && result.schema_version > 0 ? result.schema_version : 0;
+    const rRe = asTrim(result.rev_epoch);
+    const rAcl = isSafeInt(result.acl_epoch) ? result.acl_epoch : 0;
+    const rSeq = isSafeInt(result.head_seq) ? result.head_seq : 0;
+    if (!rUid || !rSv || !rRe) {
+      return { seeded: 0, evicted: 0, rejected: true, reason: 'missing_fence' };
+    }
+
+    const b = bktInfo(sid);
+    const vb = vbkt(sid);
+    if (b.uid && !v1UidMatches(rUid, b.uid, b.ut)) {
+      return { seeded: 0, evicted: 0, rejected: true, reason: 'store_uid' };
+    }
+    if (b.sv && rSv !== b.sv) {
+      return { seeded: 0, evicted: 0, rejected: true, reason: 'schema_version' };
+    }
+    if (vb.re && rRe !== vb.re) {
+      return { seeded: 0, evicted: 0, rejected: true, reason: 'rev_epoch' };
+    }
+    if (vb.aclEpoch > 0 && rAcl < vb.aclEpoch) {
+      return { seeded: 0, evicted: 0, rejected: true, reason: 'acl_epoch' };
+    }
+
+    const trees = Array.isArray(result.trees) ? result.trees : [];
+    const missing = Array.isArray(result.missing) ? result.missing : [];
+    let batchVs = b.vs ?? '';
+    const parsedTrees: Array<{
+      readonly rootId: string;
+      readonly reqObj: Record<string, unknown>;
+      readonly canon: string;
+      readonly etag: string;
+      readonly domainRev: number;
+      readonly viewerScope: string;
+      readonly aclEpoch: number;
+      readonly bodyObj: JsonObject;
+      readonly deps: V1Deps;
+    }> = [];
+
+    for (const entry of trees) {
+      if (!isObj(entry)) continue;
+      const pe = parseDomainRevEtag(asStr(entry.etag));
+      if (!pe || pe.domain !== 'query' || !v1UidMatches(pe.storeUid, rUid)) {
+        return { seeded: 0, evicted: 0, rejected: true, reason: 'etag_fence' };
+      }
+      if (batchVs && pe.viewerScope !== batchVs) {
+        return { seeded: 0, evicted: 0, rejected: true, reason: 'viewer_scope' };
+      }
+      batchVs = pe.viewerScope;
+      const reqObj = normalizeIncomingTreeRequest(
+        { ...(query as Record<string, unknown>), root_id: entry.root_id },
+        { fields: opts?.fields, max_body_bytes: opts?.max_body_bytes },
+      );
+      if (!reqObj) continue;
+      const bodyObj: JsonObject = entry.body_truncated === true
+        ? { result: (entry.result ?? { items: [], has_more: false }) as JsonValue, body_truncated: true }
+        : { result: (entry.result ?? { items: [], has_more: false }) as JsonValue };
+      const deps = v1MergeResponseMembers(v1ExtractRequestDeps('query', reqObj), bodyObj, vb.nodeTags);
+      parsedTrees.push({
+        rootId: asTrim(entry.root_id),
+        reqObj,
+        canon: v1CanonicalJson(reqObj),
+        etag: pe.raw,
+        domainRev: pe.domainRev,
+        viewerScope: pe.viewerScope,
+        aclEpoch: pe.viewerRev || rAcl,
+        bodyObj,
+        deps,
+      });
+    }
+
+    if (!b.uid || !b.sv) {
+      syncFence({ storeId: sid, storeUid: rUid, schemaVersion: rSv });
+    }
+    if (batchVs && !b.vs) bindViewer(sid, batchVs);
+    if (!vb.re) vb.re = rRe;
+    if (rAcl > vb.aclEpoch) vb.aclEpoch = rAcl;
+    if (rSeq > vb.sq) vb.sq = rSeq;
+
+    const l2 = l2Of(sid);
+    const qEdgeKinds = v1NormEdgeKinds(query.edge_kinds);
+    const optEdgeKinds = v1NormEdgeKinds(opts?.rootEdgeKinds);
+    const rootEdgeKinds = optEdgeKinds.length ? optEdgeKinds : qEdgeKinds;
+    const evictEdgeKinds = v1NormEdgeKinds([...qEdgeKinds, ...optEdgeKinds]);
+    let evicted = 0;
+    for (const rawMiss of missing) {
+      if (typeof rawMiss !== 'string' || !rawMiss.trim()) continue;
+      const missId = rawMiss.trim();
+      const reqObj = normalizeIncomingTreeRequest(
+        { ...(query as Record<string, unknown>), root_id: missId },
+        { fields: opts?.fields, max_body_bytes: opts?.max_body_bytes },
+      );
+      if (!reqObj) continue;
+      const canon = v1CanonicalJson(reqObj);
+      const l2k = `${V1_L2_PFX}query:${canon}`;
+      delV1(`${sid}\0v1:query:${canon}`);
+      vb.aclCleared.delete(l2k);
+      if (l2) await l2.deletePage(l2k).catch(() => {});
+
+      const nodeCanon = v1CanonicalJson({ op: 'read', read: { Node: { id: missId } } });
+      const nodeL2k = `${V1_L2_PFX}read:${nodeCanon}`;
+      delV1(`${sid}\0v1:read:${nodeCanon}`);
+      vb.aclCleared.delete(nodeL2k);
+      if (l2) await l2.deletePage(nodeL2k).catch(() => {});
+      for (const ek of evictEdgeKinds) {
+        const edCanon = v1CanonicalJson({ op: 'read', read: { Edges: { src: missId, dst: null, kind: ek } } });
+        const edL2k = `${V1_L2_PFX}read:${edCanon}`;
+        delV1(`${sid}\0v1:read:${edCanon}`);
+        vb.aclCleared.delete(edL2k);
+        if (l2) await l2.deletePage(edL2k).catch(() => {});
+      }
+      evicted++;
+    }
+
+    const tier: CachedPageTier = opts?.tier === 'archive' ? 'archive' : 'primary';
+    const promoteL1 = opts?.promoteL1 !== undefined ? opts.promoteL1 : tier !== 'archive';
+    const pageInputs: PutPageInput[] = [];
+    const parsedTreeByRoot = new Map<string, (typeof parsedTrees)[number]>();
+    let l1Seeded = 0;
+
+    for (const item of parsedTrees) {
+      if (item.rootId) parsedTreeByRoot.set(item.rootId, item);
+      const l1k = `${sid}\0v1:query:${item.canon}`;
+      const l2k = `${V1_L2_PFX}query:${item.canon}`;
+      if (vb.aclBg > 0) vb.aclCleared.add(l2k);
+      const payload = v1EncodeL2Payload(
+        'query',
+        item.viewerScope,
+        item.etag,
+        item.aclEpoch,
+        rSeq,
+        rSv,
+        rUid,
+        item.deps,
+        item.bodyObj,
+        rRe,
+      );
+      pageInputs.push({
+        key: l2k,
+        scopeKey: 'rc:v1:tree',
+        kind: 'read_cache',
+        tier,
+        promoteL1,
+        storeUid: rUid,
+        schemaVersion: rSv,
+        asOfSeq: rSeq,
+        etag: item.etag,
+        domainRev: item.domainRev,
+        revEpoch: rRe,
+        payload,
+      });
+      if (promoteL1 || v1l1.has(l1k)) {
+        const t = JSON.stringify(item.bodyObj);
+        if (
+          putV1({
+            k: l1k,
+            l2k,
+            sk: 'rc:v1:tree',
+            sid,
+            d: 'query',
+            uid: rUid,
+            sv: rSv,
+            vs: item.viewerScope,
+            et: item.etag,
+            dr: item.domainRev,
+            acl: item.aclEpoch,
+            aclBg: vb.aclBg,
+            re: rRe,
+            reGen: vb.reGen,
+            sq: rSeq,
+            cGen: vb.cGen,
+            deps: item.deps,
+            t,
+            j: item.bodyObj,
+            n: utf8ByteLength(t),
+          })
+        ) {
+          l1Seeded++;
+        }
+      }
+    }
+
+    const rootPageInputs: PutPageInput[] = [];
+    let l1RootsSeeded = 0;
+    const rawRoots = opts?.roots;
+    const hasRootProjection = v1HasProjection(opts?.fields, opts?.max_body_bytes);
+    if (rawRoots && !hasRootProjection && parsedTreeByRoot.size > 0) {
+      const bNow = bktInfo(sid);
+      const iter: Iterable<SeedRootItemLike> = rawRoots instanceof Map
+        ? rawRoots.values()
+        : Array.isArray(rawRoots)
+          ? rawRoots
+          : [];
+      const seenRootIds = new Set<string>();
+      const shouldKeepExisting = async (
+        l1k: string,
+        l2k: string,
+        fallbackDeps: V1Deps,
+        sourceSeq: number,
+        effAcl: number,
+      ): Promise<boolean> => {
+        const check = (ex: V1Entry | null): boolean =>
+          !!ex
+          && okFence(bNow, ex)
+          && !isPreRst(vb, ex)
+          && !isAclBlocked(vb, ex)
+          && ex.acl >= effAcl
+          && (vb.aclEpoch === 0 || ex.acl >= vb.aclEpoch)
+          && (v1IsSeedEntry(ex) ? ex.sq > sourceSeq : ex.sq >= sourceSeq);
+        const curL1 = v1l1.get(l1k) ?? null;
+        if (curL1) return check(curL1);
+        if (!l2) return false;
+        const rec = l2.peekPage<unknown>(l2k) ?? (await l2.getPage<unknown>(l2k).catch(() => null));
+        if (!rec) return false;
+        return check(parseV1L2(sid, l1k, l2k, 'rc:v1:read', fallbackDeps, bNow, vb, rec));
+      };
+      const stageRootRead = async (
+        reqObj: Record<string, unknown>,
+        bodyObj: JsonObject,
+        etagKind: string,
+        rootId: string,
+        nodeVer: number,
+        fence: SeedRootFenceLike,
+      ): Promise<void> => {
+        const canon = v1CanonicalJson(reqObj);
+        const l1k = `${sid}\0v1:read:${canon}`;
+        const l2k = `${V1_L2_PFX}read:${canon}`;
+        const baseDeps = v1ExtractRequestDeps('read', reqObj);
+        if (await shouldKeepExisting(l1k, l2k, baseDeps, fence.asOfSeq, fence.acl_epoch)) return;
+        const deps = v1MergeResponseMembers(baseDeps, bodyObj, vb.nodeTags);
+        const qhash = v1SeedQhash(etagKind, rootId, nodeVer, fence.asOfSeq);
+        const seedEtag = `W/"seed:${v1UidTrunc(rUid)}:${fence.viewer_scope}:${fence.asOfSeq}:${fence.acl_epoch}:${qhash}"`;
+        if (!parseDomainRevEtag(seedEtag)) return;
+        if (vb.aclBg > 0) vb.aclCleared.add(l2k);
+        const payload = v1EncodeL2Payload(
+          'seed',
+          fence.viewer_scope,
+          seedEtag,
+          fence.acl_epoch,
+          fence.asOfSeq,
+          rSv,
+          rUid,
+          deps,
+          bodyObj,
+          rRe,
+        );
+        rootPageInputs.push({
+          key: l2k,
+          scopeKey: 'rc:v1:read',
+          kind: 'read_cache',
+          tier,
+          promoteL1,
+          storeUid: rUid,
+          schemaVersion: rSv,
+          asOfSeq: fence.asOfSeq,
+          etag: seedEtag,
+          domainRev: fence.asOfSeq,
+          revEpoch: rRe,
+          payload,
+        });
+        if (promoteL1 || v1l1.has(l1k)) {
+          const t = JSON.stringify(bodyObj);
+          if (
+            putV1({
+              k: l1k,
+              l2k,
+              sk: 'rc:v1:read',
+              sid,
+              d: 'seed',
+              uid: rUid,
+              sv: rSv,
+              vs: fence.viewer_scope,
+              et: seedEtag,
+              dr: fence.asOfSeq,
+              acl: fence.acl_epoch,
+              aclBg: vb.aclBg,
+              re: rRe,
+              reGen: vb.reGen,
+              sq: fence.asOfSeq,
+              cGen: vb.cGen,
+              deps,
+              t,
+              j: bodyObj,
+              n: utf8ByteLength(t),
+            })
+          ) {
+            l1RootsSeeded++;
+          }
+        }
+      };
+
+      for (const rootItem of iter) {
+        if (!isObj(rootItem) || !isObj(rootItem.node)) continue;
+        if (
+          rootItem.body_truncated === true
+          || rootItem.node['deleted'] === true
+          || rootItem.node['body_truncated'] === true
+          || v1HasProjection(rootItem.fields, rootItem.max_body_bytes)
+        ) {
+          continue;
+        }
+        const nodeId = asTrim(rootItem.node['id']);
+        if (!nodeId || seenRootIds.has(nodeId)) continue;
+        if (rootItem.id !== undefined && asTrim(rootItem.id) !== nodeId) continue;
+        const tree = parsedTreeByRoot.get(nodeId);
+        if (!tree) continue;
+
+        const f = rootItem.fence ?? opts?.rootFence;
+        if (!isObj(f) || f.noStore === true) continue;
+        const fUid = asTrim(f.store_uid);
+        const fSv = isSafeInt(f.schema_version) && f.schema_version > 0 ? f.schema_version : 0;
+        const fRe = asTrim(f.rev_epoch);
+        const fVs = asTrim(f.viewer_scope);
+        const fAcl = isSafeInt(f.acl_epoch) ? f.acl_epoch : -1;
+        const fSeq = isSafeInt(f.asOfSeq) && f.asOfSeq > 0 ? f.asOfSeq : 0;
+        if (
+          !fUid
+          || !v1UidMatches(fUid, rUid)
+          || (bNow.uid && !v1UidMatches(fUid, bNow.uid, bNow.ut))
+          || !fSv
+          || fSv !== rSv
+          || (bNow.sv && fSv !== bNow.sv)
+          || !fRe
+          || fRe !== rRe
+          || (vb.re && fRe !== vb.re)
+          || !fVs
+          || /[:\s"]/.test(fVs)
+          || fVs !== tree.viewerScope
+          || (bNow.vs && fVs !== bNow.vs)
+          || fAcl < 0
+          || fAcl !== tree.aclEpoch
+          || (vb.aclEpoch > 0 && fAcl < vb.aclEpoch)
+          || !fSeq
+        ) {
+          continue;
+        }
+        seenRootIds.add(nodeId);
+        const normFence: SeedRootFenceLike = {
+          store_uid: rUid,
+          schema_version: fSv,
+          rev_epoch: fRe,
+          viewer_scope: fVs,
+          acl_epoch: fAcl,
+          asOfSeq: fSeq,
+        };
+        const nodeVer = isSafeInt(rootItem.node['version']) ? rootItem.node['version'] : 0;
+
+        await stageRootRead(
+          { op: 'read', read: { Node: { id: nodeId } } },
+          { result: { Node: rootItem.node as JsonValue } },
+          'node',
+          nodeId,
+          nodeVer,
+          normFence,
+        );
+
+        const emptyKinds = Array.isArray(rootItem.emptyEdgeKinds)
+          ? new Set(v1NormEdgeKinds(rootItem.emptyEdgeKinds))
+          : null;
+        const hasOutEdges = Array.isArray(rootItem.out_edges);
+        for (const ek of rootEdgeKinds) {
+          let edgesForKind: JsonValue[] | null = null;
+          if (hasOutEdges) {
+            edgesForKind = [];
+            for (const ed of rootItem.out_edges!) {
+              if (!isObj(ed) || asTrim(ed['kind']) !== ek) continue;
+              const src = asTrim(ed['src']);
+              if (src && v1StripNodePfx(src) !== nodeId) continue;
+              edgesForKind.push(ed as JsonValue);
+            }
+          } else if (emptyKinds?.has(ek)) {
+            edgesForKind = [];
+          }
+          if (edgesForKind !== null) {
+            await stageRootRead(
+              { op: 'read', read: { Edges: { src: nodeId, dst: null, kind: ek } } },
+              { result: { Edges: edgesForKind } },
+              `edges:${ek}`,
+              nodeId,
+              nodeVer,
+              normFence,
+            );
+          }
+        }
+      }
+    }
+
+    let seeded = l1Seeded;
+    let rootsSeeded = l1RootsSeeded;
+    if (l2 && pageInputs.length) {
+      try {
+        seeded = await l2.putPages(pageInputs, { tier, promoteL1 });
+      } catch {
+        mDeg('seed_trees');
+      }
+    }
+    if (l2 && rootPageInputs.length) {
+      try {
+        rootsSeeded = await l2.putPages(rootPageInputs, { tier, promoteL1 });
+      } catch {
+        mDeg('seed_trees');
+      }
+    }
+    return {
+      seeded,
+      evicted,
+      rejected: false,
+      ...(rawRoots !== undefined ? { rootsSeeded } : {}),
+    };
+  };
+
+  const request = async (input: string, init?: RequestInit): Promise<Response> => {
+    const sig = init?.signal;
+    if (sig?.aborted) throw new DOMException('Aborted', 'AbortError');
+    const onlyCached = init?.cache === 'only-if-cached';
+    const cacheMiss504 = (): Response => new Response(null, { status: 504, headers: { 'cache-control': 'no-store' } });
+    const matched = matchV1Url(input);
+    if (!matched || dead()) {
+      return onlyCached ? cacheMiss504() : send(/^https?:\/\//i.test(input) ? input : passU(input), init);
+    }
+
+    const { storeId: sid, ep, sendUrl } = matched;
+    const hdrs = new Headers(init?.headers);
+    const hasFc = hdrs.has(V1_FORCE_HDR);
+    const fc = hdrs.get(V1_FORCE_HDR) === '1';
+    if (hasFc) hdrs.delete(V1_FORCE_HDR);
+    const cleanInit = hasFc ? { ...init, headers: hdrs } : init;
+
+    // POST .../api/v1/commit: fenced mutation with ui_read_markers narrowing.
+    if (ep === 'commit') {
+      const vb = vbkt(sid);
+      const isRm = v1IsReadMarkersOnlyCommit(init?.body);
+      const g0 = ++vb.cGen;
+      const sq0 = vb.sq;
+      const prevAll = vb.allCommit;
+      const prevAnyTbl = vb.anyTableCommit;
+      const prevRm = vb.tableCommit.get('ui_read_markers');
+      if (isRm) {
+        vb.tableCommit.set('ui_read_markers', { g: g0, sq: prevRm?.sq ?? 0 });
+        vb.anyTableCommit = { g: g0, sq: prevAnyTbl?.sq ?? 0 };
+      } else {
+        vb.allCommit = { g: g0, sq: prevAll?.sq ?? 0 };
+        vb.mf++;
+      }
+      let st = 0;
+      let wsq = 0;
+      try {
+        const r = await send(sendUrl, cleanInit);
+        st = r.status;
+        wsq = await v1ReadCommitSeq(r);
+        return r;
+      } finally {
+        if (!isRm) vb.mf = Math.max(0, vb.mf - 1);
+        if (st === 401) {
+          void purgeAuth();
+        } else if (!st || st < 400 || st === 409 || st >= 500) {
+          const g1 = ++vb.cGen;
+          const msq = st >= 200 && st < 300 && wsq > sq0 ? wsq : Infinity;
+          if (isRm) {
+            vb.tableCommit.set('ui_read_markers', { g: g1, sq: Math.max(vb.tableCommit.get('ui_read_markers')?.sq ?? 0, msq) });
+            vb.anyTableCommit = { g: g1, sq: Math.max(vb.anyTableCommit?.sq ?? 0, msq) };
+          } else {
+            vb.allCommit = { g: g1, sq: Math.max(vb.allCommit?.sq ?? 0, msq) };
+          }
+          sweepCommits(vb);
+        } else {
+          if (isRm) {
+            if (vb.tableCommit.get('ui_read_markers')?.g === g0) {
+              if (prevRm) vb.tableCommit.set('ui_read_markers', prevRm);
+              else vb.tableCommit.delete('ui_read_markers');
+            }
+            if (vb.anyTableCommit?.g === g0) vb.anyTableCommit = prevAnyTbl;
+          } else if (vb.allCommit?.g === g0) {
+            vb.allCommit = prevAll;
+          }
+          sweepCommits(vb);
+        }
+      }
+    }
+
+    let parsed: Record<string, unknown> | null = null;
+    if (typeof init?.body === 'string') {
+      try {
+        const raw: unknown = JSON.parse(init.body);
+        if (isObj(raw)) parsed = raw;
+      } catch {
+        parsed = null;
+      }
+    }
+    const op = parsed ? asTrim(parsed['op']) : '';
+    const nonCacheable =
+      !parsed ||
+      init?.cache === 'no-store' ||
+      (ep === 'query' && (op === 'events_page' || op === 'incoming_trees')) ||
+      (ep === 'read' && v1HasAfterCursor(parsed['read'] ?? parsed));
+
+    if (nonCacheable) {
+      if (onlyCached) return cacheMiss504();
+      const r = await send(sendUrl, cleanInit);
+      if (r.status === 401) await purgeAuth();
+      return r;
+    }
+
+    let canonObj: Record<string, unknown> = parsed!;
+    if (ep === 'query' && op === 'incoming_tree' && isObj(parsed!['query'])) {
+      const norm = normalizeIncomingTreeRequest(parsed!['query'] as Record<string, unknown>, {
+        fields: Array.isArray(parsed!['fields']) ? (parsed!['fields'] as string[]) : undefined,
+        max_body_bytes:
+          typeof parsed!['max_body_bytes'] === 'number' ? parsed!['max_body_bytes'] : undefined,
+      });
+      if (norm) canonObj = norm;
+    }
+    const canon = v1CanonicalJson(canonObj);
+    const l1k = `${sid}\0v1:${ep}:${canon}`;
+    const l2k = `${V1_L2_PFX}${ep}:${canon}`;
+    const sk = ep === 'query' && op === 'incoming_tree' ? 'rc:v1:tree' : `rc:v1:${ep}`;
+    const baseDeps = v1ExtractRequestDeps(ep, canonObj);
+    const inm = hdrs.get('if-none-match');
+    const b = bktInfo(sid);
+    const vb = vbkt(sid);
+
+    const serveCached = (e: V1Entry, src: 'l1' | 'l2' | 'offline'): Response => {
+      const hit = v1EtagHit(inm, e.et);
+      if (src === 'l1') {
+        touchV1(e);
+        inc(hit ? 1 : 0);
+      } else if (src === 'l2') {
+        e.f2 = false;
+        putV1(e);
+        inc(2);
+      }
+      return new Response(hit ? null : e.t, {
+        status: hit ? 304 : 200,
+        headers: v1RespHeaders(src, e),
+      });
+    };
+
+    let h = v1l1.get(l1k) ?? null;
+    if (h && !okFence(b, h)) {
+      delV1(l1k);
+      h = null;
+    }
+    if (h && !fc && isV1Fresh(b, vb, h)) {
+      const src = h.f2 ? 'l2' : 'l1';
+      if (h.f2) h.f2 = false;
+      return serveCached(h, src);
+    }
+    if (h && !fc && (!onl() || onlyCached) && !isAclBlocked(vb, h)) {
+      return serveCached(h, 'offline');
+    }
+    if (!h) {
+      const c = l2Of(sid);
+      if (c) {
+        try {
+          const rec = await c.getPage<unknown>(l2k);
+          if (sig?.aborted) throw new DOMException('Aborted', 'AbortError');
+          const curB = bktInfo(sid);
+          const s = v1l1.get(l1k);
+          if (s && !fc && isV1Fresh(curB, vb, s)) {
+            const src = s.f2 ? 'l2' : 'l1';
+            if (s.f2) s.f2 = false;
+            return serveCached(s, src);
+          }
+          const e2 = parseV1L2(sid, l1k, l2k, sk, baseDeps, curB, vb, rec);
+          if (e2) {
+            h = e2;
+            if (!fc && isV1Fresh(curB, vb, e2)) return serveCached(e2, 'l2');
+            if (!fc && (!onl() || onlyCached) && !isAclBlocked(vb, e2)) return serveCached(e2, 'offline');
+          }
+        } catch (err) {
+          if ((err as Error)?.name === 'AbortError') throw err;
+          mDeg('l2');
+        }
+      }
+    }
+    if (onlyCached) return cacheMiss504();
+
+    const curB0 = bktInfo(sid);
+    const fk = `${gep()}\0${curB0.ep}\0${vb.reGen}\0${vb.cGen}\0${curB0.vs ?? ''}\0${l1k}`;
+    let sl = fly.get(fk);
+    if (sl) {
+      inc(5);
+      sl.w++;
+    } else {
+      const ac = new AbortController();
+      const gp = gep();
+      const bep = curB0.ep;
+      const cg0 = vb.cGen;
+      const rg0 = vb.reGen;
+      const rstH = !!h && isPreRst(vb, h);
+      const seedH = v1IsSeedEntry(h);
+      const outHdrs = new Headers(hdrs);
+      if (!outHdrs.has('accept')) outHdrs.set('accept', 'application/json');
+      if (rstH || seedH) outHdrs.delete('if-none-match');
+      else if (h?.et && okFence(curB0, h)) outHdrs.set('if-none-match', h.et);
+
+      const cur = (sl = {
+        ac,
+        w: 1,
+        p: (async (): Promise<readonly [number, string, HeadersInit, string | ArrayBuffer | null, string, boolean]> => {
+          p0d(1);
+          let r: Response;
+          try {
+            r = await send(sendUrl, { ...init, cache: 'no-cache', method: 'POST', headers: outHdrs, signal: ac.signal });
+          } catch (err) {
+            const cb = bktInfo(sid);
+            if ((err as Error)?.name !== 'AbortError' && h && okFence(cb, h) && !onl() && !isAclBlocked(vb, h)) {
+              return [200, 'OK', v1RespHeaders('offline', h), h.t, h.et, true];
+            }
+            throw err;
+          } finally {
+            p0d(-1);
+          }
+
+          const rh: [string, string][] = [...r.headers];
+          if (r.status === 401) {
+            await purgeAuth();
+            return [401, r.statusText, rh, await r.text().catch(() => ''), '', false];
+          }
+
+          const et = r.headers.get('etag')?.trim() ?? '';
+          const rRe = r.headers.get('x-imp-rev-epoch')?.trim() ?? '';
+          const rUid = r.headers.get('x-imp-store-uid')?.trim() ?? '';
+          const rSv = v1ParseHeaderInt(r.headers, 'x-imp-store-schema-version') ?? 0;
+          const rSeq = v1ParseHeaderInt(r.headers, 'x-imp-store-seq');
+          const noStore = v1IsNoStore(r);
+
+          if ((rUid || rSv > 0) && !dead() && gep() === gp) {
+            syncFence({
+              storeId: sid,
+              ...(rUid ? { storeUid: rUid } : {}),
+              ...(rSv > 0 ? { schemaVersion: rSv } : {}),
+            });
+          }
+          if (rRe && !dead() && gep() === gp && bktInfo(sid).ep === bep) {
+            if (vb.re && vb.re !== rRe) {
+              vb.re = rRe;
+              vb.reGen++;
+            } else if (!vb.re) {
+              vb.re = rRe;
+            }
+          }
+
+          const cbNow = bktInfo(sid);
+          const can = (): boolean =>
+            !dead() &&
+            gep() === gp &&
+            bktInfo(sid).ep === bep &&
+            vb.reGen === rg0 &&
+            vb.mf === 0 &&
+            vb.cGen === cg0;
+
+          if ((r.status === 403 && !dead() && gep() === gp && cbNow.ep === bep) || (r.status === 404 && can())) {
+            delV1(l1k);
+            vb.aclCleared.delete(l2k);
+            void l2Of(sid)?.deletePage(l2k).catch(() => {});
+            return [r.status, r.statusText, rh, await r.arrayBuffer(), et, false];
+          }
+
+          if (r.status === 304 && h && !rstH && !seedH && okFence(cbNow, h) && (!rRe || !h.re || rRe === h.re)) {
+            inc(3);
+            const pe = parseDomainRevEtag(et || h.et);
+            const effUid = rUid || cbNow.uid || pe?.storeUid || h.uid;
+            const effSv = rSv || cbNow.sv || h.sv;
+            const effRe = rRe || vb.re || h.re;
+            const effSeq = rSeq !== null ? Math.max(h.sq, rSeq) : Math.max(h.sq, vb.sq);
+            const effAcl = pe?.viewerRev ?? h.acl;
+            if (pe && can() && !noStore) {
+              syncFence({ storeId: sid, storeUid: rUid || pe.storeUid, ...(effSv > 0 ? { schemaVersion: effSv } : {}) }, !rUid);
+              bindViewer(sid, pe.viewerScope);
+              if (effAcl > vb.aclEpoch) vb.aclEpoch = effAcl;
+              if (effSeq > vb.sq) vb.sq = effSeq;
+              const updated: V1Entry = {
+                ...h,
+                uid: effUid,
+                sv: effSv,
+                vs: pe.viewerScope,
+                et: pe.raw,
+                dr: pe.domainRev,
+                acl: effAcl,
+                aclBg: vb.aclBg,
+                re: effRe,
+                reGen: vb.reGen,
+                sq: effSeq,
+                cGen: vb.cGen,
+                f2: false,
+              };
+              putV1(updated);
+              saveV1L2(bktInfo(sid), vb, updated);
+              return [200, 'OK', v1RespHeaders('304', updated, effSeq), updated.t, updated.et, true];
+            }
+            const hdrOut = v1RespHeaders('304', { ...h, uid: effUid, sv: effSv, re: effRe, et: et || h.et }, effSeq);
+            return [200, 'OK', hdrOut, h.t, et || h.et, true];
+          }
+
+          if (r.status === 200 && /json/i.test(r.headers.get('content-type') ?? '')) {
+            inc(4);
+            const t = await r.text();
+            const pe = !noStore && !dead() && gep() === gp && bktInfo(sid).ep === bep && vb.mf === 0 && vb.cGen === cg0 && (rRe ? rRe === vb.re : vb.reGen === rg0)
+              ? parseDomainRevEtag(et)
+              : null;
+            if (pe) {
+              const effUid = rUid || cbNow.uid || pe.storeUid;
+              const effSv = rSv || cbNow.sv || 0;
+              const effRe = rRe || vb.re || '';
+              const effSeq = rSeq !== null ? rSeq : vb.sq;
+              syncFence(
+                { storeId: sid, storeUid: rUid || pe.storeUid, ...(effSv > 0 ? { schemaVersion: effSv } : {}) },
+                !rUid,
+              );
+              bindViewer(sid, pe.viewerScope);
+              if (pe.viewerRev > vb.aclEpoch) vb.aclEpoch = pe.viewerRev;
+              if (effSeq > vb.sq) vb.sq = effSeq;
+              let j: JsonValue | undefined;
+              let deps = baseDeps;
+              try {
+                j = JSON.parse(t) as JsonValue;
+                deps = v1MergeResponseMembers(baseDeps, j, vb.nodeTags);
+              } catch {
+                j = undefined;
+              }
+              const entry: V1Entry = {
+                k: l1k,
+                l2k,
+                sk,
+                sid,
+                d: pe.domain,
+                uid: bktInfo(sid).uid || effUid,
+                sv: bktInfo(sid).sv ?? effSv,
+                vs: pe.viewerScope,
+                et: pe.raw,
+                dr: pe.domainRev,
+                acl: pe.viewerRev,
+                aclBg: vb.aclBg,
+                re: effRe,
+                reGen: vb.reGen,
+                sq: effSeq,
+                cGen: vb.cGen,
+                deps,
+                t,
+                ...(j !== undefined ? { j } : {}),
+                n: utf8ByteLength(t),
+              };
+              if (putV1(entry)) saveV1L2(bktInfo(sid), vb, entry);
+            }
+            return [200, r.statusText, rh, t, et, false];
+          }
+
+          return [r.status, r.statusText, rh, r.status === 204 || r.status === 304 ? null : await r.arrayBuffer(), et, false];
+        })().finally(() => {
+          if (fly.get(fk) === cur) fly.delete(fk);
+        }),
+      });
+      fly.set(fk, cur);
+    }
+
+    const ref = sl;
+    const [s, st, rh, body, et, m3] = await (!sig
+      ? ref.p
+      : new Promise<Awaited<typeof ref.p>>((res, rej) => {
+          const ab = () => {
+            if (--ref.w <= 0) ref.ac.abort();
+            rej(new DOMException('Aborted', 'AbortError'));
+          };
+          sig.addEventListener('abort', ab, { once: true });
+          ref.p.then(res, rej).finally(() => sig.removeEventListener('abort', ab));
+        }));
+    if (s === 200 && v1EtagHit(inm, et)) {
+      const eNow = v1l1.get(l1k);
+      return new Response(null, {
+        status: 304,
+        headers: eNow ? v1RespHeaders(m3 ? '304' : undefined, eNow) : rh,
+      });
+    }
+    return new Response(body instanceof ArrayBuffer ? body.slice(0) : body, { status: s, statusText: st, headers: rh });
+  };
+
+  return {
+    b: setStoreBases,
+    r: request,
+    e: applyStoreEvents,
+    t: seedIncomingTrees,
+    v: evictOne,
+    n(nodeId: string): void {
+      if (dead() || !nodeId) return;
+      for (const e of v1l1.values()) {
+        const j = e.j !== undefined ? e.j : (e.j = JSON.parse(e.t) as JsonValue);
+        const s = v1StripNodeFromJson(j, nodeId);
+        if (s.changed) {
+          const nt = JSON.stringify(s.next);
+          const nn = utf8ByteLength(nt);
+          l1Adj(nn - e.n, 0);
+          e.j = s.next;
+          e.t = nt;
+          e.n = nn;
+        }
+      }
+    },
+    d(storeId?: string): void {
+      const vb = vbks.get((storeId ?? '').trim() || def());
+      if (vb) vb.confirmed = false;
+    },
+    k(storeId: string): void {
+      clearStoreV1(storeId);
+    },
+    w(): void {
+      for (const s of fly.values()) {
+        try { s.ac.abort(); } catch {}
+      }
+      fly.clear();
+      let bytes = 0;
+      const count = v1l1.size;
+      for (const e of v1l1.values()) bytes += e.n;
+      v1l1.clear();
+      vbks.clear();
+      if (bytes || count) l1Adj(-bytes, -count);
+    },
+  };
+}
+
+

@@ -50,19 +50,19 @@ function resolveAsset(urlPath: string): string | null {
   }
   if (clean.startsWith('/workbench/')) {
     const rest = clean.slice(11);
-    return rest.endsWith('.css') ? resolve(REPO_ROOT, 'plugins/workbench/ui', rest) : resolve(REPO_ROOT, 'plugins/workbench/ui/dist', `${rest.replace(/\.js$/, '')}.js`);
+    return rest.endsWith('.css') ? resolve(REPO_ROOT, 'packages/workbench/ui', rest) : resolve(REPO_ROOT, 'packages/workbench/ui/dist', `${rest.replace(/\.js$/, '')}.js`);
   }
   if (clean.startsWith('/swarm/')) {
     const rest = clean.slice(7);
-    return rest.endsWith('.css') ? resolve(REPO_ROOT, 'plugins/swarm/ui/dist', rest) : resolve(REPO_ROOT, 'plugins/swarm/ui/dist', `${rest.replace(/\.js$/, '')}.js`);
+    return rest.endsWith('.css') ? resolve(REPO_ROOT, 'packages/swarm/ui/dist', rest) : resolve(REPO_ROOT, 'packages/swarm/ui/dist', `${rest.replace(/\.js$/, '')}.js`);
   }
   if (clean.startsWith('/models/')) {
     const rest = clean.slice(8);
-    return rest.endsWith('.css') ? resolve(REPO_ROOT, 'plugins/models/ui', rest) : resolve(REPO_ROOT, 'plugins/models/ui/dist', `${rest.replace(/\.js$/, '')}.js`);
+    return rest.endsWith('.css') ? resolve(REPO_ROOT, 'packages/models/ui', rest) : resolve(REPO_ROOT, 'packages/models/ui/dist', `${rest.replace(/\.js$/, '')}.js`);
   }
   if (clean.startsWith('/speech2text/')) {
     const rest = clean.slice(13);
-    return rest.endsWith('.css') ? resolve(REPO_ROOT, 'plugins/speech2text/ui', rest) : resolve(REPO_ROOT, 'plugins/speech2text/ui/dist', `${rest.replace(/\.js$/, '')}.js`);
+    return rest.endsWith('.css') ? resolve(REPO_ROOT, 'packages/speech2text/ui', rest) : resolve(REPO_ROOT, 'packages/speech2text/ui/dist', `${rest.replace(/\.js$/, '')}.js`);
   }
   return null;
 }
@@ -1607,6 +1607,82 @@ describe('Offline M3.1–M3.3 real headless Chrome CDP resilience suite', { skip
         return out;
       })()`);
       assert.deepEqual(quotaRes, { rejected: true, degraded: true, outboxLen: 0, nodePresent: false });
+
+      // RC S7 real Chromium IDB verification: 1,000 cached pages with 0 full-store payload scans
+      // across boot index, prewarmL1 (<= capN), stats(), markPagesStale(), clearRemoteCache(),
+      // handleAuthRequired(), and persisted deleted-node tombstones across reload.
+      const s7Res = await t1.evalJs<Record<string, unknown>>(`(async () => {
+        const { idbMod, wb } = window.__m3;
+        const ph = wb.computePrincipalHash('s7-cdp', true);
+        const idb = idbMod.createIdbStorage({ instanceId: 'inst_s7cdp', principalHash: ph, storeId: 'default' });
+        const c1 = wb.createOfflineCache({ idb, storeUid: 'uid-cdp', schemaVersion: 4 });
+        const inputs = Array.from({ length: 1000 }, (_, i) => ({
+          key: wb.feedThreadPageKey('th' + i, 75),
+          scopeKey: wb.feedThreadScopeKey('th' + i),
+          kind: 'thread',
+          asOfSeq: 10,
+          payload: { replies: [{ id: 'del-x' }, { id: 'keep-' + i }] },
+        }));
+        const written = await c1.putPages(inputs, { tier: 'archive', promoteL1: false, batchSize: 100 });
+        await c1.putPage({ key: wb.snapPageKey('mvp_plugins'), scopeKey: 'snap', kind: 'snap', pinned: 1, payload: { v: 4 } });
+        await c1.stripDeletedNode('del-x', { seq: 15 });
+        c1.dispose();
+
+        // Spy on IDBObjectStore.prototype for 'pages' calls in real Chromium.
+        const origGet = IDBObjectStore.prototype.get;
+        const origGetAll = IDBObjectStore.prototype.getAll;
+        const origCursor = IDBObjectStore.prototype.openCursor;
+        const origPut = IDBObjectStore.prototype.put;
+        const origClear = IDBObjectStore.prototype.clear;
+        const cnt = { get: 0, getAll: 0, cursor: 0, put: 0, clear: 0 };
+        const reset = () => { cnt.get = cnt.getAll = cnt.cursor = cnt.put = cnt.clear = 0; };
+        IDBObjectStore.prototype.get = function (...a) { if (this.name === 'pages') cnt.get++; return origGet.apply(this, a); };
+        IDBObjectStore.prototype.getAll = function (...a) { if (this.name === 'pages') cnt.getAll++; return origGetAll.apply(this, a); };
+        IDBObjectStore.prototype.openCursor = function (...a) { if (this.name === 'pages') cnt.cursor++; return origCursor.apply(this, a); };
+        IDBObjectStore.prototype.put = function (...a) { if (this.name === 'pages') cnt.put++; return origPut.apply(this, a); };
+        IDBObjectStore.prototype.clear = function (...a) { if (this.name === 'pages') cnt.clear++; return origClear.apply(this, a); };
+        try {
+          const c2 = wb.createOfflineCache({ idb, storeUid: 'uid-cdp', schemaVersion: 4 });
+          reset();
+          const warmed = await c2.prewarmL1({ maxEntries: 6 });
+          const prewarmCnt = { ...cnt };
+          reset();
+          const st = await idb.stats();
+          const statsCnt = { ...cnt };
+          reset();
+          await c2.markPagesStale();
+          const staleCnt = { ...cnt };
+          const thHit = await c2.getPage(wb.feedThreadPageKey('th42', 75));
+          const replies = thHit?.payload?.replies?.map((r) => r.id) ?? [];
+          reset();
+          await c2.handleAuthRequired();
+          const authCnt = { ...cnt };
+          const afterAuth = (await idb.stats()).pages.count;
+          c2.dispose();
+          idb.close();
+          await idbMod.purgeInstance('inst_s7cdp');
+          return { written, warmed, prewarmCnt, pagesCount: st.pages.count, statsCnt, staleCnt, replies, authCnt, afterAuth };
+        } finally {
+          IDBObjectStore.prototype.get = origGet;
+          IDBObjectStore.prototype.getAll = origGetAll;
+          IDBObjectStore.prototype.openCursor = origCursor;
+          IDBObjectStore.prototype.put = origPut;
+          IDBObjectStore.prototype.clear = origClear;
+        }
+      })()`);
+      assert.equal(s7Res['written'], 1000);
+      assert.equal(s7Res['pagesCount'], 1001);
+      assert.ok((s7Res['warmed'] as number) > 0 && (s7Res['warmed'] as number) <= 6);
+      assert.equal((s7Res['prewarmCnt'] as Record<string, number>)['getAll'], 0);
+      assert.equal((s7Res['prewarmCnt'] as Record<string, number>)['cursor'], 0);
+      assert.ok((s7Res['prewarmCnt'] as Record<string, number>)['get']! <= 6);
+      assert.deepEqual(s7Res['statsCnt'], { get: 0, getAll: 0, cursor: 0, put: 0, clear: 0 });
+      assert.deepEqual(s7Res['staleCnt'], { get: 0, getAll: 0, cursor: 0, put: 0, clear: 0 });
+      assert.deepEqual(s7Res['replies'], ['keep-42']);
+      assert.equal((s7Res['authCnt'] as Record<string, number>)['clear'], 1);
+      assert.equal((s7Res['authCnt'] as Record<string, number>)['getAll'], 0);
+      assert.equal((s7Res['authCnt'] as Record<string, number>)['cursor'], 0);
+      assert.equal(s7Res['afterAuth'], 0);
 
       assert.equal(offWipe['lsB'], '{"sib":1}');
     } finally {

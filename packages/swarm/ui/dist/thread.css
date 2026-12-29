@@ -1,0 +1,128 @@
+/* swarm.thread — Collapsible reply thread across desktop split, compact drawer, and mobile nav-stack (WORKBENCH.md §5.3). */
+@layer widgets {
+  @keyframes swarm-thread { from { opacity: 0; transform: translateX(var(--_x, var(--imp-space-2))); } }
+  @scope (.swarm-thread, .swarm-agent-pane) to (imp-frame, imp-markdown, imp-dialog) {
+    :scope {
+      display: flex;
+      flex-direction: column;
+      inline-size: 22.5rem;
+      block-size: 100%;
+      min-inline-size: 0;
+      min-block-size: 0;
+      max-inline-size: 100%;
+      border-inline-start: var(--imp-border-width) solid var(--imp-border);
+      background: var(--imp-surface-1);
+      font-variant-numeric: tabular-nums lining-nums;
+      overflow-x: clip;
+      animation: swarm-thread var(--imp-duration-normal) var(--imp-ease-spring);
+    }
+
+    :scope:dir(rtl) { --_x: calc(0px - var(--imp-space-2)); }
+
+    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope { animation: none; }
+
+    @media (prefers-reduced-motion: reduce) {
+      :root:not([data-motion='full']) :scope {
+        animation: none;
+      }
+    }
+
+    :scope:not(imp-shell *, imp-drawer *) {
+      padding-block-end: max(var(--imp-inset-kb, 0px), var(--imp-inset-bottom, 0px));
+    }
+
+    :scope[data-layout]:not([data-layout='split']) {
+      inline-size: 100%;
+      border-inline-start: 0;
+      animation: none;
+    }
+
+    .swarm-thread-header {
+      flex: none;
+      display: flex;
+      align-items: center;
+      gap: var(--imp-space-2);
+      min-inline-size: 0;
+      min-block-size: 2rem;
+      padding: var(--imp-space-0h) var(--imp-space-3);
+      border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
+      > h2 {
+        flex: auto;
+        font-size: var(--imp-fs-sm);
+        font-weight: var(--imp-fw-semibold);
+        line-height: var(--imp-lh-heading);
+        min-inline-size: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        &:has(+div:not([hidden])) {
+          flex: 0 1 auto;
+          max-inline-size: 50%;
+        }
+      }
+      > span {
+        flex: none;
+        color: var(--imp-fg-muted);
+        font-size: var(--imp-fs-xs);
+        white-space: nowrap;
+      }
+      > imp-badge {
+        flex: none;
+      }
+    }
+
+    > imp-feed {
+      flex: 1;
+    }
+
+    .swarm-replies-divider {
+      display: flex;
+      align-items: center;
+      gap: var(--imp-space-2);
+      padding: var(--imp-space-1) var(--imp-space-3);
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-xs);
+      font-weight: var(--imp-fw-medium);
+      user-select: none;
+      &::after {
+        content: '';
+        flex: auto;
+        block-size: var(--imp-border-width);
+        background: var(--imp-border-subtle);
+      }
+    }
+
+    :scope > imp-state-card {
+      margin: auto;
+      max-inline-size: calc(100% - var(--imp-space-8));
+    }
+  }
+
+  @scope (.swarm-chat-stage) to (.swarm-feed, .swarm-thread) {
+    :scope {
+      display: flex;
+      inline-size: 100%;
+      block-size: 100%;
+      min-inline-size: 0;
+      min-block-size: 0;
+      overflow: hidden;
+    }
+
+    .swarm-chat-thread-slot {
+      flex: none;
+      block-size: 100%;
+      min-inline-size: 0;
+      min-block-size: 0;
+    }
+
+    .swarm-chat-feed-slot,
+    .swarm-chat-nav-stack,
+    :scope[data-layout]:not([data-layout='split']) .swarm-chat-thread-slot {
+      flex: auto;
+      inline-size: 100%;
+      block-size: 100%;
+      min-inline-size: 0;
+      min-block-size: 0;
+    }
+  }
+}

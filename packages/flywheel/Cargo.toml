@@ -1,0 +1,102 @@
+[package]
+name = "impromptu_flywheel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+autobins = false
+autotests = false
+
+[[bin]]
+name = "impromptu-flywheel"
+path = "src/bin/impromptu_flywheel.rs"
+
+[[test]]
+name = "flywheel_test"
+path = "tests/flywheel_test.rs"
+
+[[test]]
+name = "pure_store_test"
+path = "tests/pure_store_test.rs"
+
+[[test]]
+name = "ui_fast_test"
+path = "tests/ui_fast_test.rs"
+
+[[test]]
+name = "ui_lane_test"
+path = "tests/ui_lane_test.rs"
+
+[[test]]
+name = "health_test"
+path = "tests/health_test.rs"
+
+[[test]]
+name = "perf_health_test"
+path = "tests/perf_health_test.rs"
+
+[[test]]
+name = "efficiency_test"
+path = "tests/efficiency_test.rs"
+
+[[test]]
+name = "shift_left_test"
+path = "tests/shift_left_test.rs"
+
+[[test]]
+name = "proof_receipt_test"
+path = "tests/proof_receipt_test.rs"
+
+[[test]]
+name = "pre_promote_test"
+path = "tests/pre_promote_test.rs"
+
+[[test]]
+name = "flywheel_property_test"
+path = "tests/flywheel_property_test.rs"
+
+[[test]]
+name = "command_handlers_test"
+path = "tests/command_handlers_test.rs"
+
+[[test]]
+name = "host_bridge_test"
+path = "tests/host_bridge_test.rs"
+
+[[example]]
+name = "flywheel_host_bin"
+path = "tests/flywheel_host_bin.rs"
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+clap.workspace = true
+flate2.workspace = true
+globset.workspace = true
+impromptu_core.workspace = true
+nix.workspace = true
+process-wrap.workspace = true
+reqwest.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+shellexpand.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+impromptu_github.workspace = true
+impromptu_media.workspace = true
+impromptu_postgres_store.workspace = true
+impromptu_store.workspace = true
+impromptu_swarm = { workspace = true, features = ["store"] }
+impromptu_tasks.workspace = true
+proptest = "1.11"
+rusqlite.workspace = true
+stateright = "0.31"
+
+[lints]
+workspace = true

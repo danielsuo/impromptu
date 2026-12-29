@@ -1,0 +1,61 @@
+name = "race"
+version = "1.0.0"
+rpc_version = 1
+
+[capabilities]
+allow = ["widgets"]
+
+[ui]
+entry = "ui/dist/board.js"
+styles = ["ui/board.css"]
+
+[[ui.blocks]]
+kind = "race.board"
+title = "Race Leaderboard"
+description = "Compare blinded k-way race candidates and select a winner after the barrier opens."
+icon = "flag"
+cardinality = "singleton_per_target"
+
+[ui.blocks.capabilities]
+capabilities = [
+  "ui.read",
+  "ui.navigate",
+  "state.read:ac.scope",
+  "state.read:ac.scope_state",
+  "state.read:ac.move",
+  "state.read:ac.protocol",
+  "state.read:race",
+  "state.write:race",
+  "plugin.action:race.select_winner",
+  "plugin.action:race.cancel",
+]
+reads = ["ac.scope", "ac.scope_state", "ac.move", "ac.protocol", "race:summary", "race:entry"]
+writes = ["ac.move:race", "agent_command:race.select_winner", "agent_command:race.cancel"]
+
+[[ui.blocks.representations]]
+paradigm = "imp.view@1"
+min_version = 1
+max_version = 1
+display_modes = ["inline", "glance", "pane"]
+size_slots = ["sm", "md"]
+offline = "snapshot"
+spec_ref = "ui/race.view.json"
+
+[[ui.blocks.representations]]
+paradigm = "imp.frame@1"
+min_version = 1
+max_version = 1
+display_modes = ["pane", "drawer", "fullscreen"]
+offline = "online_only"
+entry = "ui/dist/board.js"
+
+[[ui.pages]]
+id = "race"
+title = "Races"
+description = "Open active and completed candidate races."
+icon = "flag"
+nav = "primary"
+mode = "frame"
+layout = "pane"
+frame_entry = "ui/dist/board.js"
+params = ["scope"]

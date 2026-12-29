@@ -1840,7 +1840,7 @@ function renderLlmsTxt(
     `> Zero-dependency, domain-free ES2022 Light-DOM UI system: ${theme.tokens.length} OKLCH tokens (ui/theme/), ${coreModules.length} headless core modules (ui/core/), ${components.length} <imp-*> components (ui/components/). Full CEM ${CEM_SCHEMA_VERSION}: /custom-elements.json`,
     '',
     '## Authoring Rules',
-    '- DAG: `theme -> core -> components -> plugins/<name>/ui/*` (0 cross-plugin imports, 0 3P deps, 0 Shadow DOM, 0 inline styles/raw colors/`!important`).',
+    '- DAG: `theme -> core -> components -> packages/<name>/ui/*` (0 cross-plugin imports, 0 3P deps, 0 Shadow DOM, 0 inline styles/raw colors/`!important`).',
     '- Cascade: `@layer reset, tokens, base, components, widgets;` using CSS logical properties (`dir="rtl"` ready) and 0-reparent `data-slot="<name>"` direct children.',
     '- State & Doors: reflect scalar/boolean attrs; pass objects/arrays via JS props; emit typed `imp-*` `CustomEvent`s (`bubbles: true, composed: true`); classify actions as `read | two-way | one-way` and expose WebMCP commands via `attachDrivable` (`expectEpoch` TOCTOU guard; `one-way` requires human `<imp-confirm-gate>`).',
     '',

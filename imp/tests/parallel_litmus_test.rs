@@ -11,12 +11,12 @@
 //! `ModelDecl` parsing, and negative verification that `verifiers/doctor.sh --strict`
 //! rejects seeded boundary/door/state-view violations.
 
-use impromptu_core::stack::{is_pane_decl_file, parse_pane_decl_file};
-use impromptu_core::config::parse_toml_str;
-use impromptu_core::stack::discover_assets_from_paths;
-use impromptu_core::plugin::{discover_config_and_root_plugins, Capability, PluginManifest, StateView, WidgetMode};
+use impromptu_core::pkg::runtime::parse_toml_str;
+use impromptu_core::plugin::{Capability, PluginManifest, StateView, WidgetDecl, WidgetMode};
 use impromptu_turn::DoorClass;
-use impromptu_services::validate_plugin_contracts_with_producers;
+use impromptu_services::{
+    discover_config_and_root_plugins_with_contracts, validate_plugin_contracts_with_producers,
+};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -148,7 +148,7 @@ tables = ["litmus_notes"]
     );
 
     // 2. Zero edits to protected/shared kernel, host, build, store, or UI monolith files.
-    let shared_prefixes = ["core/", "imp/", "Cargo.toml", "plugins/store/", "ui/src/", "ui/assets/"];
+    let shared_prefixes = ["core/", "imp/", "Cargo.toml", "packages/store/", "ui/src/", "ui/assets/"];
     for rel in files_a.iter().chain(files_b.iter()).chain(files_c.iter()) {
         for forbidden in shared_prefixes {
             assert!(
@@ -163,12 +163,10 @@ tables = ["litmus_notes"]
     let plugin_dirs = vec![plugins_root.join("litmus_provider"), plugins_root.join("litmus_notes")];
     let cfg_default_deny = root.join("deny_config.toml");
     std::fs::write(&cfg_default_deny, "[plugins]\n").unwrap();
-    let denied_specs: Vec<_> =
-        discover_config_and_root_plugins(Some(&cfg_default_deny), &plugin_dirs)
-            .unwrap()
-            .into_iter()
-            .map(|(s, _, _)| s)
-            .collect();
+    let denied_report =
+        discover_config_and_root_plugins_with_contracts(Some(&cfg_default_deny), &plugin_dirs);
+    assert!(denied_report.issues.is_empty(), "unexpected discovery issues: {:?}", denied_report.issues);
+    let denied_specs: Vec<_> = denied_report.plugins.into_iter().map(|(s, _, _)| s).collect();
     assert_eq!(denied_specs.len(), 2);
     for spec in &denied_specs {
         assert!(
@@ -185,11 +183,14 @@ tables = ["litmus_notes"]
         "[plugins.litmus_provider]\ngrant_manifest = true\n\n[plugins.litmus_notes]\ngrant_manifest = true\n",
     )
     .unwrap();
-    let specs: Vec<_> = discover_config_and_root_plugins(Some(&cfg_granted), &plugin_dirs)
-        .unwrap()
-        .into_iter()
-        .map(|(s, _, _)| s)
-        .collect();
+    let granted_report =
+        discover_config_and_root_plugins_with_contracts(Some(&cfg_granted), &plugin_dirs);
+    assert!(
+        granted_report.issues.is_empty(),
+        "unexpected granted discovery issues: {:?}",
+        granted_report.issues
+    );
+    let specs: Vec<_> = granted_report.plugins.into_iter().map(|(s, _, _)| s).collect();
     assert_eq!(specs.len(), 2);
     validate_plugin_contracts_with_producers(&specs, &["step.done".into()])
         .expect("parallel plugin contracts must validate cleanly");
@@ -216,20 +217,37 @@ tables = ["litmus_notes"]
     assert_eq!(notes.callbacks.len(), 1);
     assert_eq!(notes.callbacks[0].state, StateView::Meta);
 
-    // 5. Discover & parse Agent C's UI slice via production `discover_assets_from_paths` + `parse_pane_decl_file`.
-    let panes_dir = root.join("panes");
-    let discovered = discover_assets_from_paths(
-        &[panes_dir.display().to_string()],
-        Some(root),
-        &[],
-        "panes",
-        &|p, _r| Ok(p.to_path_buf()),
-        &is_pane_decl_file,
-    )
-    .unwrap();
+    // 5. Discover & parse Agent C's UI `pane.toml` slice into `WidgetDecl` via `parse_toml_str`.
+    fn collect_pane_decls(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap().filter_map(Result::ok) {
+            let p = entry.path();
+            if p.is_dir() {
+                collect_pane_decls(&p, out);
+            } else if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                let lc = n.to_ascii_lowercase();
+                lc == "pane.toml" || lc.ends_with(".pane.toml")
+            }) {
+                out.push(p);
+            }
+        }
+    }
+    let mut discovered = Vec::new();
+    collect_pane_decls(&root.join("panes"), &mut discovered);
+    discovered.sort();
     assert_eq!(discovered.len(), 1, "expected 1 discovered pane.toml");
-    let (decl, entry_abs) = parse_pane_decl_file(&discovered[0].path, |_, _| Ok(None)).unwrap();
-    assert!(entry_abs.is_none());
+    let pane_raw = std::fs::read_to_string(&discovered[0]).unwrap();
+    let mut decl: WidgetDecl = parse_toml_str(&pane_raw).unwrap();
+    if decl.kind.trim().is_empty() {
+        let fname = discovered[0].file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        decl.kind = fname
+            .strip_suffix(".pane.toml")
+            .or_else(|| {
+                discovered[0].parent().and_then(Path::file_name).and_then(|n| n.to_str())
+            })
+            .unwrap_or_default()
+            .to_string();
+    }
+    assert!(decl.entry.is_none());
     assert_eq!(decl.kind, "litmus_board");
     assert_eq!(decl.title, "Litmus Notes Board");
     assert_eq!(decl.infer_mode(), WidgetMode::Spec);
@@ -256,7 +274,7 @@ fn doctor_gates_reject_seeded_vendor_url_missing_door_and_hot_full_state() {
     // Minimal workspace skeleton accepted by doctor.sh Stage 0 preamble.
     std::fs::write(
         root.join("Cargo.toml"),
-        "[workspace]\nmembers = [\"core\", \"imp\", \"plugins/*\"]\n",
+        "[workspace]\nmembers = [\"core\", \"imp\", \"packages/*\"]\n",
     )
     .unwrap();
     let vdir = root.join("verifiers");
@@ -287,7 +305,7 @@ fn doctor_gates_reject_seeded_vendor_url_missing_door_and_hot_full_state() {
     std::fs::create_dir_all(root.join("core/src")).unwrap();
     std::fs::write(
         root.join("core/README.md"),
-        "# core\nplugins/README.md imp/README.md src/lib.rs\n",
+        "# core\npackages/README.md imp/README.md src/lib.rs\n",
     )
     .unwrap();
     std::fs::write(root.join("core/Cargo.toml"), "[package]\nname = \"impromptu_core\"\n").unwrap();
@@ -305,21 +323,22 @@ fn doctor_gates_reject_seeded_vendor_url_missing_door_and_hot_full_state() {
     std::fs::create_dir_all(root.join("imp/src")).unwrap();
     std::fs::write(
         root.join("imp/README.md"),
-        "# imp\ncore/README.md plugins/README.md imp/src/lib.rs imp/src/lifecycle.rs imp/src/bin/imp.rs\n",
+        "# imp\ncore/README.md packages/README.md imp/src/lib.rs imp/src/lifecycle.rs imp/src/bin/imp.rs\n",
     )
     .unwrap();
     std::fs::write(root.join("imp/Cargo.toml"), "[package]\nname = \"impromptu\"\n").unwrap();
-    std::fs::create_dir_all(root.join("plugins/bad_slice/src")).unwrap();
-    std::fs::create_dir_all(root.join("plugins/bad_slice/tests")).unwrap();
-    std::fs::write(root.join("plugins/bad_slice/tests/smoke.rs"), "#[test] fn ok() {}\n").unwrap();
+    std::fs::create_dir_all(root.join("packages/bad_slice/src")).unwrap();
+    std::fs::create_dir_all(root.join("packages/bad_slice/tests")).unwrap();
+    std::fs::write(root.join("packages/bad_slice/tests/smoke.rs"), "#[test] fn ok() {}\n")
+        .unwrap();
     std::fs::write(
-        root.join("plugins/README.md"),
-        "# plugins\nplugins/bad_slice/ Shell Fs Turn Cron NetEvents CompactionRuntime LoopBreaker Skills Console Telemetry Tracing Tape\n",
+        root.join("packages/README.md"),
+        "# plugins\npackages/bad_slice/ Shell Fs Turn Cron NetEvents CompactionRuntime LoopBreaker Skills Console Telemetry Tracing Tape\n",
     )
     .unwrap();
-    std::fs::write(root.join("plugins/bad_slice/README.md"), "# bad_slice\n").unwrap();
+    std::fs::write(root.join("packages/bad_slice/README.md"), "# bad_slice\n").unwrap();
     std::fs::write(
-        root.join("plugins/bad_slice/Cargo.toml"),
+        root.join("packages/bad_slice/Cargo.toml"),
         "[package]\nname = \"bad_slice\"\n",
     )
     .unwrap();
@@ -334,7 +353,7 @@ fn doctor_gates_reject_seeded_vendor_url_missing_door_and_hot_full_state() {
 
     // Seed violations #2 & #3 (#11d missing tool door, #11e hot-path state = "full").
     std::fs::write(
-        root.join("plugins/bad_slice/plugin.toml"),
+        root.join("packages/bad_slice/plugin.toml"),
         r#"name = "bad_slice"
 rpc_version = 1
 cmd = ["sh", "-c", "true"]
@@ -396,7 +415,7 @@ fn workspace_manifest_uses_plugins_glob_for_zero_collision_plugin_addition() {
     }
     let cargo_txt = std::fs::read_to_string(&root_cargo).unwrap();
     assert!(
-        cargo_txt.contains("\"plugins/*\""),
-        "Root Cargo.toml must declare \"plugins/*\" workspace glob so new plugins do not collide on Cargo.toml"
+        cargo_txt.contains("\"packages/*\""),
+        "Root Cargo.toml must declare \"packages/*\" workspace glob so new plugins do not collide on Cargo.toml"
     );
 }

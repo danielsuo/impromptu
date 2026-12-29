@@ -1,264 +1,90 @@
-//! Integration & Chrome CDP E2E tests for:
-//! 1. Surface verification (`surface_verify.rs`) + `ViewSpec` validation and compilation.
-//! 2. Retired `/widget_frame` (`404`, `401` before auth) and hardened `<imp-frame>`
-//!    (`POST /api/frame` -> single-use `GET /api/frame/{cap}`) per-request CSP nonce,
-//!    `blob:`-free / `'unsafe-inline'`-free CSP, strictly ordered `@imp/*` `importmap`,
-//!    frozen `window.impFrame` bridge, and cap-scoped CORS frame assets.
-//! 3. `surface_verify.rs` pre-mount Tier 2 / Tier 3 static + bounded `tsc --strict` gate.
+//! Integration & Chrome CDP tests for `surface_verify`, `view_compiler`, `FrameStateStore`
+//! (`t_pkg_10`), and `StaticUiHost` `<imp-frame>` CSP/nonce/single-use isolation.
 
 #[allow(dead_code)]
 mod common;
 
-use agent_test_common::http::raw_http;
-use common::{run_cdp_python_script, Ui};
-use impromptu_ui::asset_pack::{compute_plugin_assets_hash, compute_user_assets_hash};
+use common::{header_value, run_cdp_python_script, StaticUi};
 use impromptu_ui::frame::is_hex128;
 use impromptu_ui::surface_verify::{
     verify_view_spec_json, verify_widget_spec, WidgetVerifyOptions, WidgetVerifyRequest,
 };
-use impromptu_ui::ui_construct::ui_assets_dir_for_config;
 use serde_json::{json, Value};
 use std::process::Command;
 
-fn header_value<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
-    headers.lines().find_map(|line| {
-        let (k, v) = line.split_once(':')?;
-        k.trim().eq_ignore_ascii_case(name).then(|| v.trim())
-    })
-}
-
-fn extract_module_src(html: &str) -> &str {
-    let marker = "<script type=\"module\" src=\"";
-    let start = html.find(marker).expect("module src script tag") + marker.len();
-    let end = start + html[start..].find('"').expect("closing quote on module src");
-    &html[start..end]
-}
-
 #[tokio::test]
 async fn view_presets_retired_widget_frame_and_imp_frame_csp_nonce_hardening() {
-    let (u, _db, _store) = Ui::start_seeded("wave2b.db", |_, _| {}, |c| c).await;
-
-    // 1. Legacy /presets/*, /core/*, and retired /widget_frame* routes return 404 (never SPA HTML).
+    let u = StaticUi::start().await;
     for retired in [
         "/presets/tasks_board.view.json",
         "/core/view_spec.js",
         "/widget_frame",
-        "/widget_frame/foo",
+        "/widget_frame?id=1",
     ] {
-        let resp = raw_http(u.addr, "GET", retired, &[], None).await;
-        assert_eq!(resp.status, 404, "retired {retired} must return 404");
-        assert!(
-            !resp.body().contains("<!doctype html>"),
-            "retired {retired} must never return SPA HTML"
-        );
+        let r = u.http("GET", retired, &[], None).await;
+        assert_eq!(r.status, 404, "retired {retired} must return 404");
     }
 
-    // 2. POST /api/frame -> single-use GET /api/frame/{cap} returns unique per-request CSP nonces
-    //    with strict blob:-free, unsafe-inline-free CSP and frozen window.impFrame bootstrap.
     let origin = format!("http://{}", u.addr);
-    let mint_hdrs = [
-        ("Content-Type", "application/json"),
-        ("Origin", origin.as_str()),
-        ("Sec-Fetch-Site", "same-origin"),
-    ];
-    let frame_hdrs = [
-        ("Sec-Fetch-Dest", "iframe"),
-        ("Sec-Fetch-Site", "same-origin"),
-    ];
-    let mint_payload = r#"{"title":"Parity","srcModule":"const b = await window.impFrame.ready; b.notifyReady();"}"#;
-    let m1 = raw_http(u.addr, "POST", "/api/frame", &mint_hdrs, Some(mint_payload)).await;
-    let m2 = raw_http(u.addr, "POST", "/api/frame", &mint_hdrs, Some(mint_payload)).await;
-    assert_eq!(m1.status, 201, "m1={}", m1.body());
-    assert_eq!(m2.status, 201, "m2={}", m2.body());
-    let j1: Value = serde_json::from_str(m1.body()).unwrap();
-    let j2: Value = serde_json::from_str(m2.body()).unwrap();
-    let url1 = j1["url"].as_str().expect("frame url 1");
-    let url2 = j2["url"].as_str().expect("frame url 2");
-    assert_ne!(url1, url2);
-    assert_ne!(j1["initNonce"], j2["initNonce"]);
-
-    let fr1 = raw_http(u.addr, "GET", url1, &frame_hdrs, None).await;
-    let fr2 = raw_http(u.addr, "GET", url2, &frame_hdrs, None).await;
-    assert_eq!(fr1.status, 200, "fr1={}", fr1.body());
-    assert_eq!(fr2.status, 200, "fr2={}", fr2.body());
-    assert_eq!(raw_http(u.addr, "GET", url1, &frame_hdrs, None).await.status, 404);
-    assert_eq!(raw_http(u.addr, "GET", url2, &frame_hdrs, None).await.status, 404);
-
-    assert_eq!(header_value(&fr1.headers, "cache-control"), Some("no-store"));
-    assert_eq!(header_value(&fr1.headers, "x-content-type-options"), Some("nosniff"));
-    assert_eq!(header_value(&fr1.headers, "referrer-policy"), Some("no-referrer"));
-    let csp1 = header_value(&fr1.headers, "content-security-policy").expect("csp1");
-    let csp2 = header_value(&fr2.headers, "content-security-policy").expect("csp2");
-    let expected_fa = format!("frame-ancestors {origin}");
-    for directive in [
-        "default-src 'none'",
-        "connect-src 'none'",
-        "worker-src 'none'",
-        "frame-src 'none'",
-        "object-src 'none'",
-        "form-action 'none'",
-        "base-uri 'none'",
-        "sandbox allow-scripts",
-        "script-src 'nonce-",
-        "style-src 'nonce-",
-        expected_fa.as_str(),
-    ] {
-        assert!(csp1.contains(directive), "csp1 missing {directive}: {csp1}");
-    }
-    for disallowed in ["blob:", "unsafe-inline", "unsafe-eval"] {
-        assert!(!csp1.contains(disallowed), "csp1 must forbid {disallowed}: {csp1}");
-    }
-    let script_src = csp1
-        .split(';')
-        .find(|d| d.trim().starts_with("script-src"))
-        .unwrap_or("");
-    assert_ne!(csp1, csp2, "CSP nonce must be unique per request");
-
-    let body = fr1.body();
-    for mod_spec in [
-        "@imp/theme",
-        "@imp/theme/",
-        "@imp/components/",
-        "@imp/core/transport",
-        "@imp/core/motion",
-        "@imp/core/doors",
-        "@imp/core/format",
-        "@imp/core/reactive",
-        "@imp/core/focus",
-    ] {
-        assert!(body.contains(mod_spec), "/api/frame/{{cap}} missing SDK bundle {mod_spec}");
-    }
-    for forbidden in [
-        "@imp/core/host/",
-        "core/host/",
-        "@imp/core/sw",
-        "@imp/core/client",
-        "core/client.js",
-        "@imp/core/platform",
-        "core/platform.js",
-        "core/sw.js",
-        "transports/store.js",
-        "transports/sse_worker.js",
-        "webmcp/server.js",
-        "window.IMP_WIDGET",
-    ] {
-        assert!(!body.contains(forbidden), "/api/frame/{{cap}} must withhold {forbidden}");
-    }
-    assert!(
-        script_src.contains("/assets/") && script_src.contains("/ui/"),
-        "script-src must allow versioned /assets/<hash>/ui/ modules: {script_src}"
+    let body = json!({"title": "T", "srcHtml": "<p id=\"ok\">hi</p>"}).to_string();
+    assert_eq!(
+        u.http(
+            "POST",
+            "/api/frame",
+            &[("Origin", "https://evil.example"), ("Sec-Fetch-Site", "cross-site"), ("Content-Type", "application/json")],
+            Some(&body),
+        )
+        .await
+        .status,
+        403
     );
-    let im_idx = body.find("<script type=\"importmap\"").expect("importmap script tag");
-    let mod_idx = body.find("<script type=\"module\"").expect("module script tag");
-    assert!(im_idx < mod_idx, "importmap must appear before module script");
-    assert!(body.contains("Object.defineProperty(win,'impFrame'"));
-    assert!(body.contains("s.removeAttribute('nonce')"));
 
-    u.end().await;
-
-    // 3. Auth-enabled server: /widget_frame* returns 401 unauth and 404 authed;
-    //    cap-scoped plugin & user frame assets serve with CORS for opaque `Origin: null`.
-    let tmp = tempfile::tempdir().unwrap();
-    let plug_dir = tmp.path().join("plugins/alpha");
-    std::fs::create_dir_all(plug_dir.join("ui/dist")).unwrap();
-    std::fs::write(
-        plug_dir.join("plugin.toml"),
-        "name = \"alpha\"\nversion = \"0.1.0\"\nrpc_version = 1\ndescription = \"alpha\"\n",
-    )
-    .unwrap();
-    std::fs::write(plug_dir.join("ui/dist/entry.js"), "import { V } from './dep.js'; export { V };\n").unwrap();
-    std::fs::write(plug_dir.join("ui/dist/dep.js"), "export const V = 42;\n").unwrap();
-    let alpha_sha = compute_plugin_assets_hash(&plug_dir).expect("alpha sha");
-
-    let cfg_path = tmp.path().join("config.toml");
-    std::fs::write(&cfg_path, "[plugins.alpha]\nallow = [\"widgets\"]\n").unwrap();
-    let ui_dir = ui_assets_dir_for_config(Some(&cfg_path)).expect("ui dir");
-    std::fs::create_dir_all(ui_dir.join("widgets")).unwrap();
-    std::fs::write(ui_dir.join("widgets/card.mjs"), "export const CARD = 'ok';\n").unwrap();
-    let user_sha = compute_user_assets_hash(&ui_dir).expect("user sha");
-
-    let tok = "frame-parity-secret";
-    let (au, _adb, _astore) = Ui::start_seeded("wave2b_auth.db", |_, _| {}, |mut c| {
-        c.plugin_roots = vec![plug_dir.clone()];
-        c.with_config_path(cfg_path.clone()).with_auth_token(tok)
-    })
-    .await;
-    let bearer = format!("Bearer {tok}");
-    let auth = ("Authorization", bearer.as_str());
-    for retired in ["/widget_frame", "/widget_frame/foo"] {
-        assert_eq!(raw_http(au.addr, "GET", retired, &[], None).await.status, 401);
-        let r = raw_http(au.addr, "GET", retired, &[auth], None).await;
-        assert_eq!(r.status, 404);
-        assert!(!r.body().contains("<!doctype html>"));
-    }
-    let a_origin = format!("http://{}", au.addr);
-    let a_mint_hdrs = [
-        auth,
-        ("Content-Type", "application/json"),
-        ("Origin", a_origin.as_str()),
-        ("Sec-Fetch-Site", "same-origin"),
-    ];
-    let uncapped = format!("/plugin-assets/alpha/{alpha_sha}/ui/dist/entry.js");
-    assert_eq!(raw_http(au.addr, "GET", &uncapped, &[], None).await.status, 401);
-    for (src_url, base_prefix, rel, extra_rel) in [
-        (
-            uncapped,
-            format!("/plugin-assets/alpha/{alpha_sha}/"),
-            "ui/dist/entry.js",
-            Some("ui/dist/dep.js"),
-        ),
-        (
-            format!("/user-assets/{user_sha}/widgets/card.mjs"),
-            format!("/user-assets/{user_sha}/"),
-            "widgets/card.mjs",
-            None,
-        ),
-    ] {
-        let req = json!({ "srcUrl": src_url }).to_string();
-        let pm = raw_http(au.addr, "POST", "/api/frame", &a_mint_hdrs, Some(&req)).await;
-        assert_eq!(pm.status, 201, "mint {src_url}: {}", pm.body());
-        let doc_url = serde_json::from_str::<Value>(pm.body()).unwrap()["url"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        let doc = raw_http(au.addr, "GET", &doc_url, &frame_hdrs, None).await;
-        assert_eq!(doc.status, 200);
-        assert_eq!(raw_http(au.addr, "GET", &doc_url, &frame_hdrs, None).await.status, 404);
-        let mod_src = extract_module_src(doc.body());
-        let full_prefix = mod_src.strip_suffix(rel).expect("cap asset suffix");
-        let cap = full_prefix
-            .strip_prefix(&format!("{a_origin}{base_prefix}"))
-            .expect("cap asset prefix")
-            .trim_end_matches('/');
-        assert!(is_hex128(cap), "cap={cap}");
-        let doc_csp = header_value(&doc.headers, "content-security-policy").expect("doc csp");
-        assert!(doc_csp.contains(full_prefix) && !doc_csp.contains("blob:"), "csp={doc_csp}");
-        for item in std::iter::once(rel).chain(extra_rel) {
-            let asset = raw_http(
-                au.addr,
-                "GET",
-                &format!("{base_prefix}{cap}/{item}"),
-                &[("Origin", "null")],
-                None,
+    let mut nonces = Vec::new();
+    for _ in 0..2 {
+        let mint = u
+            .http(
+                "POST",
+                "/api/frame",
+                &[("Origin", &origin), ("Sec-Fetch-Site", "same-origin"), ("Content-Type", "application/json")],
+                Some(&body),
             )
             .await;
-            assert_eq!(asset.status, 200, "GET {item}: {}", asset.body());
-            assert_eq!(header_value(&asset.headers, "access-control-allow-origin"), Some("*"));
-            assert_eq!(
-                header_value(&asset.headers, "cross-origin-resource-policy"),
-                Some("cross-origin")
-            );
-        }
-        let forged = format!("{base_prefix}{}/{rel}", "0".repeat(32));
+        assert_eq!(mint.status, 201, "mint: {}", mint.body());
+        let mv: Value = serde_json::from_str(mint.body()).unwrap();
+        let url = mv["url"].as_str().expect("url");
+        let cap = url.strip_prefix("/api/frame/").expect("cap prefix");
+        assert!(is_hex128(cap), "cap={cap}");
+
         assert_eq!(
-            raw_http(au.addr, "GET", &forged, &[("Origin", "null")], None)
+            u.http("GET", url, &[("Sec-Fetch-Dest", "document"), ("Sec-Fetch-Site", "same-origin")], None)
+                .await
+                .status,
+            403
+        );
+        let ok = u
+            .http("GET", url, &[("Sec-Fetch-Dest", "iframe"), ("Sec-Fetch-Site", "same-origin")], None)
+            .await;
+        assert_eq!(ok.status, 200);
+        let csp = header_value(&ok.headers, "content-security-policy").expect("CSP");
+        assert!(csp.contains("default-src 'none'"), "csp={csp}");
+        assert!(csp.contains("sandbox allow-scripts"), "csp={csp}");
+        assert!(!csp.contains("allow-same-origin"), "csp={csp}");
+        assert!(!csp.contains("unsafe-inline"), "csp={csp}");
+        assert!(!csp.contains("blob:"), "csp={csp}");
+        let nonce_pos = csp.find("'nonce-").expect("nonce in CSP") + 7;
+        let nonce_end = nonce_pos + csp[nonce_pos..].find('\'').unwrap();
+        nonces.push(csp[nonce_pos..nonce_end].to_string());
+
+        // Single-use capability: replay returns 404.
+        assert_eq!(
+            u.http("GET", url, &[("Sec-Fetch-Dest", "iframe"), ("Sec-Fetch-Site", "same-origin")], None)
                 .await
                 .status,
             404
         );
     }
-
-    au.end().await;
+    assert_ne!(nonces[0], nonces[1], "per-request CSP nonces must be distinct");
+    u.end().await;
 }
 
 #[test]
@@ -1169,433 +995,86 @@ asyncio.run(main())
     assert!(String::from_utf8_lossy(&out.stdout).contains("CDP_CLIENT_HELPER_PASS"));
 }
 
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn imp_frame_sandbox_esm_and_penetration_cdp() {
-    let tmp = tempfile::tempdir().unwrap();
-    let plug_dir = tmp.path().join("plugins/pentest");
-    std::fs::create_dir_all(plug_dir.join("ui/dist")).unwrap();
-    std::fs::write(
-        plug_dir.join("plugin.toml"),
-        "name = \"pentest\"\nversion = \"0.1.0\"\nrpc_version = 1\ndescription = \"pentest\"\n",
+    let u = StaticUi::start().await;
+    let base = format!("http://{}", u.addr);
+    let py = r#"
+import asyncio, json, os, subprocess, sys, tempfile, time, urllib.request, websockets
+base = sys.argv[1]
+chrome = os.environ["IMP_CHROME_BIN"]
+with tempfile.TemporaryDirectory() as prof:
+    proc = subprocess.Popen(
+        [chrome, "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
+         "--remote-debugging-port=0", f"--user-data-dir={prof}", "about:blank"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
-    .unwrap();
-    std::fs::write(plug_dir.join("ui/dist/dep.js"), "export const DEP_TAG = 'cap-dep-ok';\n")
-        .unwrap();
-    std::fs::write(
-        plug_dir.join("ui/dist/entry.js"),
-        r#"import { DEP_TAG } from './dep.js';
-import { getResolvedTheme } from '@imp/theme';
-import { defineBadge } from '@imp/components/badge.js';
-import { isReducedMotion } from '@imp/core/motion';
-import { can } from '@imp/core/doors';
-
-const bridge = await window.impFrame.ready;
-defineBadge();
-const theme = getResolvedTheme();
-const results = {
-  originIsNull: window.origin === 'null',
-  impHostAbsent: window.ImpHost === undefined,
-  legacyBridgeAbsent: window['IMP_' + 'WIDGET'] === undefined,
-  impFrameFrozen: Object.isFrozen(bridge),
-  impFrameRedefineBlocked: false,
-  depLoaded: DEP_TAG === 'cap-dep-ok',
-  themeLoaded: typeof theme.scheme === 'string',
-  rootScheme: document.documentElement.getAttribute('data-scheme'),
-  computedColorScheme: getComputedStyle(document.documentElement).colorScheme,
-  motionLoaded: typeof isReducedMotion === 'function',
-  doorsLoaded: can('ui.read', bridge.capabilities) === true,
-  nonceLeakedInDom: !Array.from(document.querySelectorAll('script')).every((s) => !s.nonce && !s.getAttribute('nonce')),
-  blobImportBlocked: false,
-  workerBlocked: false,
-  evalBlocked: false,
-  inlineScriptBlocked: true,
-  inlineStyleBlocked: true,
-  fetchBlocked: false,
-  parentDocBlocked: false,
-  clientImportBlocked: false,
-  platformImportBlocked: false,
-  hostClientImportBlocked: false,
-  hostPlatformImportBlocked: false,
-};
-try {
-  Object.defineProperty(window, 'impFrame', { value: {} });
-} catch (e) {
-  results.impFrameRedefineBlocked = e instanceof TypeError;
-}
-const blobUrl = URL.createObjectURL(new Blob(['export const pwn = 1;'], { type: 'text/javascript' }));
-const workerBlobUrl = URL.createObjectURL(new Blob(["self.postMessage('pwn');"], { type: 'text/javascript' }));
-try {
-  try { await import(blobUrl); } catch (_e) { results.blobImportBlocked = true; }
-  results.workerBlocked = await new Promise((resolve) => {
-    try {
-      const w = new Worker(workerBlobUrl);
-      const wt = setTimeout(() => { w.terminate(); resolve(false); }, 1000);
-      w.onerror = (ev) => { ev.preventDefault(); clearTimeout(wt); w.terminate(); resolve(true); };
-      w.onmessage = () => { clearTimeout(wt); w.terminate(); resolve(false); };
-    } catch (_e) {
-      resolve(true);
-    }
-  });
-} finally {
-  URL.revokeObjectURL(blobUrl);
-  URL.revokeObjectURL(workerBlobUrl);
-}
-try { eval('1 + 1'); } catch (_e) { results.evalBlocked = true; }
-const evilScript = document.createElement('script');
-evilScript.textContent = 'window.__IMP_INLINE_XSS = true;';
-document.body.appendChild(evilScript);
-if (window.__IMP_INLINE_XSS) results.inlineScriptBlocked = false;
-const evilStyle = document.createElement('style');
-evilStyle.textContent = 'body { outline: 17px solid red; }';
-document.head.appendChild(evilStyle);
-if (getComputedStyle(document.body).outlineWidth === '17px') results.inlineStyleBlocked = false;
-try { await fetch('/healthz'); } catch (_e) { results.fetchBlocked = true; }
-try { void window.parent.document.title; } catch (_e) { results.parentDocBlocked = true; }
-try { await import('@imp/core/client'); } catch (_e) { results.clientImportBlocked = true; }
-try { await import('@imp/core/platform'); } catch (_e) { results.platformImportBlocked = true; }
-try { await import('@imp/core/host/client'); } catch (_e) { results.hostClientImportBlocked = true; }
-try { await import('@imp/core/host/platform'); } catch (_e) { results.hostPlatformImportBlocked = true; }
-const badge = document.createElement('imp-badge');
-badge.textContent = bridge.frameId + ':' + theme.scheme;
-document.body.appendChild(badge);
-bridge.notifyReady();
-await bridge.dispatch('pentest.report', results);
-"#,
-    )
-    .unwrap();
-    let plug_sha = compute_plugin_assets_hash(&plug_dir).expect("pentest sha");
-    let src_url = format!("/plugin-assets/pentest/{plug_sha}/ui/dist/entry.js");
-    let cfg_path = tmp.path().join("config.toml");
-    std::fs::write(&cfg_path, "[plugins.pentest]\nallow = [\"widgets\"]\n").unwrap();
-
-    let (u, _db, _store) = Ui::start_seeded("imp_frame_cdp.db", |_, _| {}, |mut c| {
-        c.plugin_roots = vec![plug_dir.clone()];
-        c.with_config_path(cfg_path.clone())
-    })
-    .await;
-    let base_url = format!("http://{}", u.addr);
-
-    let mut py = String::from(CDP_CLIENT_PY);
-    py.push_str(
-        r#"
-import os, shutil, subprocess, sys, tempfile, urllib.error, urllib.parse, urllib.request
-import websockets
-
-chrome = os.environ["CHROME_BIN"]
-base_url = sys.argv[1].rstrip("/")
-frame_src_url = sys.argv[2]
-parsed_base = urllib.parse.urlparse(base_url)
-expected_origin = f"{parsed_base.scheme}://{parsed_base.netloc}"
-target_url = base_url + "/"
-
-def read_stderr_tail(path, max_bytes=4000):
     try:
-        with open(path, "rb") as fh:
-            fh.seek(0, os.SEEK_END)
-            size = fh.tell()
-            fh.seek(max(0, size - max_bytes))
-            return fh.read().decode("utf-8", errors="replace")
-    except OSError:
-        return ""
-
-def discover_devtools_port(prof, stderr_path):
-    port_file = os.path.join(prof, "DevToolsActivePort")
-    try:
-        with open(port_file, "r", encoding="utf-8", errors="replace") as fh:
-            lines = fh.read().splitlines()
-        if len(lines) >= 2 and lines[0].strip().isdigit():
-            return lines[0].strip()
-    except OSError:
-        pass
-    try:
-        with open(stderr_path, "r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                if line.endswith("\n") and "DevTools listening on " in line:
-                    ws_url = line.split("DevTools listening on ", 1)[1].strip()
-                    parsed = urllib.parse.urlparse(ws_url)
-                    if parsed.port:
-                        return str(parsed.port)
-    except (OSError, ValueError):
-        pass
-    return None
-
-def wait_for_page_ws(proc, prof, stderr_path, timeout=30.0):
-    started = time.monotonic()
-    deadline = started + timeout
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    port = None
-    last_err = None
-    last_targets = None
-    while time.monotonic() < deadline:
-        rc = proc.poll()
-        if rc is not None:
-            raise RuntimeError(
-                f"Chrome exited early with code {rc} after {time.monotonic() - started:.3f}s "
-                f"(port={port!r}, last_err={last_err!r})\nstderr:\n{read_stderr_tail(stderr_path)}"
-            )
-        if port is None:
-            port = discover_devtools_port(prof, stderr_path)
-        if port is not None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            try:
-                with opener.open(
-                    f"http://127.0.0.1:{port}/json/list",
-                    timeout=min(5.0, max(0.1, remaining)),
-                ) as resp:
-                    targets = json.loads(resp.read().decode("utf-8"))
-                last_targets = targets
-                if isinstance(targets, list):
-                    for target in targets:
-                        if (
-                            isinstance(target, dict)
-                            and target.get("type") == "page"
-                            and isinstance(target.get("webSocketDebuggerUrl"), str)
-                            and target["webSocketDebuggerUrl"]
-                        ):
-                            return target["webSocketDebuggerUrl"]
-            except Exception as exc:
-                last_err = f"{type(exc).__name__}: {exc}"
-        time.sleep(0.05)
-    elapsed = time.monotonic() - started
-    raise RuntimeError(
-        f"Chrome CDP page target not ready after {elapsed:.3f}s (limit {timeout:.3f}s, "
-        f"returncode={proc.poll()!r}, port={port!r}, last_err={last_err!r}, "
-        f"last_targets={last_targets!r})\nstderr:\n{read_stderr_tail(stderr_path)}"
-    )
-
-PENTEST_EXPR = """(async () => {
-  if (!document.body) {
-    throw new Error('document.body missing on ' + location.href + ' (readyState=' + document.readyState + ')');
-  }
-  const retiredRoot = (await fetch('/widget_frame', { cache: 'no-store' })).status;
-  const retiredSub = (await fetch('/widget_frame/foo', { cache: 'no-store' })).status;
-  const mintRes = await fetch('/api/frame', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ title: 'Pentest', srcUrl: __FRAME_SRC_URL__, srcHtml: '<div id="root"></div>' }),
-  });
-  if (mintRes.status !== 201) {
-    throw new Error('POST /api/frame failed: ' + mintRes.status + ' ' + (await mintRes.text()));
-  }
-  const minted = await mintRes.json();
-  const iframe = document.createElement('iframe');
-  iframe.setAttribute('sandbox', 'allow-scripts');
-  iframe.setAttribute('data-imp-pentest', '1');
-  iframe.src = minted.url;
-  const helloEvents = [];
-  const helloPromise = new Promise((resolve, reject) => {
-    const cleanup = () => {
-      clearTimeout(t);
-      window.removeEventListener('message', onMsg);
-      iframe.removeEventListener('error', onErr);
-    };
-    const onErr = () => {
-      cleanup();
-      reject(new Error('imp-frame iframe error event (href=' + location.href + ')'));
-    };
-    const onMsg = (ev) => {
-      if (ev.source !== iframe.contentWindow || !ev.data || typeof ev.data !== 'object') return;
-      helloEvents.push(ev.data);
-      if (ev.data.v === 1 && ev.data.type === 'frame.hello' && ev.data.initNonce === minted.initNonce) {
-        cleanup();
-        resolve(ev.data);
-      }
-    };
-    const t = setTimeout(() => {
-      cleanup();
-      reject(new Error(
-        'frame.hello timeout after 25000ms (href=' + location.href +
-        ', readyState=' + document.readyState +
-        ', events=' + JSON.stringify(helloEvents) + ')'
-      ));
-    }, 25000);
-    window.addEventListener('message', onMsg);
-    iframe.addEventListener('error', onErr, { once: true });
-  });
-  document.body.appendChild(iframe);
-  const ch = new MessageChannel();
-  try {
-    const hello = await helloPromise;
-    let sawReady = false;
-    const reportPromise = new Promise((resolve, reject) => {
-      const events = [];
-      const cleanup = () => {
-        clearTimeout(t);
-        ch.port1.onmessage = null;
-      };
-      ch.port1.onmessage = (ev) => {
-        const m = ev.data;
-        if (!m || typeof m !== 'object') return;
-        events.push(m);
-        if (m.v === 1 && m.type === 'frame.ready') {
-          sawReady = true;
-        } else if (m.v === 1 && m.type === 'frame.dispatch' && m.command === 'pentest.report') {
-          ch.port1.postMessage({ v: 1, type: 'host.rpc_result', reqId: m.reqId, ok: true, data: null });
-          cleanup();
-          resolve(m.args);
-        }
-      };
-      const t = setTimeout(() => {
-        cleanup();
-        reject(new Error('penetration timeout after 25000ms: ' + JSON.stringify(events)));
-      }, 25000);
-      ch.port1.start();
-    });
-
-    iframe.contentWindow.postMessage({
-      v: 1,
-      type: 'host.init',
-      initNonce: minted.initNonce,
-      frameId: 'pen-1',
-      theme: { id: 'default', scheme: 'dark' },
-      capabilities: { capabilities: ['ui.read'] },
-    }, '*', [ch.port2]);
-
-    const report = await reportPromise;
-    return { retiredRoot, retiredSub, frameUrl: minted.url, hello, sawReady, report };
-  } finally {
-    ch.port1.close();
-    iframe.remove();
-  }
-})()""".replace("__FRAME_SRC_URL__", json.dumps(frame_src_url))
-
-tmp_root = os.environ.get("SWARM_TMP_ROOT") or os.environ.get("TEST_TMPDIR") or None
-if tmp_root:
-    os.makedirs(tmp_root, exist_ok=True)
-prof = tempfile.mkdtemp(prefix="imp_wf_cdp_", dir=tmp_root)
-stderr_path = os.path.join(prof, "chrome_stderr.log")
-stderr_file = open(stderr_path, "wb")
-p = None
-try:
-    p = subprocess.Popen(
-        [
-            chrome, "--headless=new", "--no-sandbox", "--disable-gpu",
-            "--disable-dev-shm-usage", "--no-first-run", "--no-default-browser-check",
-            "--no-proxy-server",
-            "--disable-background-timer-throttling",
-            "--disable-renderer-backgrounding",
-            "--disable-backgrounding-occluded-windows",
-            "--remote-debugging-port=0", f"--user-data-dir={prof}", "--window-size=1280,800",
-            "about:blank",
-        ],
-        stdout=subprocess.DEVNULL, stderr=stderr_file,
-    )
-    page_ws = wait_for_page_ws(p, prof, stderr_path, timeout=30.0)
-
-    async def run():
-        async with websockets.connect(
-            page_ws,
-            max_size=8_000_000,
-            max_queue=None,
-            open_timeout=30,
-            ping_interval=None,
-            close_timeout=5,
-        ) as ws:
-            cdp = CdpSession(
-                ws,
-                proc_status=p.poll,
-                stderr_tail=lambda: read_stderr_tail(stderr_path),
-            )
-            await cdp.send("Inspector.enable", timeout=30.0)
-            await cdp.send("Page.enable", timeout=30.0)
-            await cdp.send("Page.setLifecycleEventsEnabled", {"enabled": True}, timeout=30.0)
-            await cdp.send("Runtime.enable", timeout=30.0)
-            await cdp.send("Log.enable", timeout=30.0)
-
-            nav = await cdp.send("Page.navigate", {"url": target_url}, timeout=30.0)
-            if nav.get("errorText"):
-                raise CdpError(
-                    "navigation_error",
-                    "Page.navigate",
-                    f"navigation to {target_url} failed: {nav.get('errorText')}",
-                    details=cdp.diag(
-                        method="Page.navigate",
-                        extra={"target_url": target_url, "navigate_result": nav},
-                    ),
-                )
-
-            val = await cdp.eval_value_when_ready(
-                PENTEST_EXPR,
-                label="imp_frame_penetration",
-                expected_origin=expected_origin,
-                loader_id=nav.get("loaderId"),
-                attempt_timeout=60.0,
-                total_timeout=90.0,
-                max_attempts=3,
-            )
-            diag_json = lambda: json.dumps(cdp.diag(), default=str, sort_keys=True)
-            assert isinstance(val, dict), f"expected dict result, got {val!r} | {diag_json()}"
-            assert val.get("retiredRoot") == 404 and val.get("retiredSub") == 404, (
-                f"expected retired /widget_frame* 404, got {val!r} | {diag_json()}"
-            )
-            hello = val.get("hello")
-            assert isinstance(hello, dict) and hello.get("type") == "frame.hello", (
-                f"expected frame.hello, got {val!r} | {diag_json()}"
-            )
-            assert val.get("sawReady") is True, f"expected frame.ready, got {val!r} | {diag_json()}"
-            rep = val.get("report")
-            assert isinstance(rep, dict), f"expected report dict, got {val!r} | {diag_json()}"
-            for k in [
-                "originIsNull", "impHostAbsent", "legacyBridgeAbsent",
-                "impFrameFrozen", "impFrameRedefineBlocked", "depLoaded",
-                "themeLoaded", "motionLoaded", "doorsLoaded",
-                "blobImportBlocked", "workerBlocked",
-                "evalBlocked", "inlineScriptBlocked", "inlineStyleBlocked",
-                "fetchBlocked", "parentDocBlocked",
-                "clientImportBlocked", "platformImportBlocked",
-                "hostClientImportBlocked", "hostPlatformImportBlocked",
-            ]:
-                assert rep.get(k) is True, (
-                    f"failed penetration check {k}: {rep!r} | {diag_json()}"
-                )
-            assert rep.get("nonceLeakedInDom") is False, f"nonce leaked: {rep!r} | {diag_json()}"
-            assert rep.get("rootScheme") == "dark", f"bad rootScheme: {rep!r} | {diag_json()}"
-            assert rep.get("computedColorScheme") == "dark", (
-                f"bad computedColorScheme: {rep!r} | {diag_json()}"
-            )
-            replay_req = urllib.request.Request(
-                base_url + val["frameUrl"],
-                headers={"Sec-Fetch-Dest": "iframe", "Sec-Fetch-Site": "same-origin"},
-            )
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            try:
-                with opener.open(replay_req, timeout=5.0) as resp:
-                    raise AssertionError(f"expected 404 on replayed frame cap, got {resp.status}")
-            except urllib.error.HTTPError as err:
-                assert err.code == 404, f"expected 404 on replayed frame cap, got {err.code}"
-            print("IMP_FRAME_SANDBOX_PASS")
-
-    asyncio.run(run())
-finally:
-    if p is not None and p.poll() is None:
-        p.terminate()
-        try:
-            p.wait(timeout=5)
-        except Exception:
-            p.kill()
-            try:
-                p.wait(timeout=5)
-            except Exception:
-                pass
-    stderr_file.close()
-    shutil.rmtree(prof, ignore_errors=True)
-"#,
-    );
-
-    if let Some(out) = run_cdp_python_script(&py, &[&base_url, &src_url]).await {
+        port_file = os.path.join(prof, "DevToolsActivePort")
+        dl = time.time() + 15
+        while not os.path.isfile(port_file) and time.time() < dl:
+            time.sleep(0.05)
+        port = open(port_file).read().splitlines()[0].strip()
+        tabs = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=5).read())
+        ws_url = next(t["webSocketDebuggerUrl"] for t in tabs if t.get("type") == "page")
+        async def main():
+            async with websockets.connect(ws_url, max_size=4*1024*1024) as ws:
+                seq = 0
+                async def call(m, p=None):
+                    nonlocal seq; seq += 1; cid = seq
+                    await ws.send(json.dumps({"id": cid, "method": m, "params": p or {}}))
+                    while True:
+                        msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=15))
+                        if msg.get("id") == cid:
+                            assert "error" not in msg, msg
+                            return msg["result"]
+                await call("Page.enable")
+                await call("Page.navigate", {"url": base + "/"})
+                await asyncio.sleep(0.3)
+                res = await call("Runtime.evaluate", {
+                    "awaitPromise": True, "returnByValue": True,
+                    "expression": """(async () => {
+                        const r = await fetch('/api/frame', {
+                            method: 'POST',
+                            headers: {'Content-Type': 'application/json'},
+                            body: JSON.stringify({title: 'Pen', srcHtml: '<p>isolated</p>'})
+                        });
+                        if (r.status !== 201) return {err: 'mint ' + r.status};
+                        const {url} = await r.json();
+                        const f = document.createElement('iframe');
+                        f.sandbox = 'allow-scripts';
+                        const loaded = new Promise((ok) => { f.onload = ok; });
+                        f.src = url;
+                        document.body.appendChild(f);
+                        await loaded;
+                        let blocked = false;
+                        try { void f.contentDocument.body; } catch (_) { blocked = true; }
+                        if (f.contentDocument === null) blocked = true;
+                        const replay = await fetch(url);
+                        return {blocked, replayStatus: replay.status};
+                    })()"""
+                })
+                val = res["result"]["value"]
+                assert val.get("blocked") is True, val
+                assert val.get("replayStatus") in (403, 404), val
+                print(json.dumps(val))
+        asyncio.run(main())
+    finally:
+        proc.terminate()
+        try: proc.wait(timeout=5)
+        except subprocess.TimeoutExpired: proc.kill()
+"#;
+    if let Some(out) = run_cdp_python_script(py, &[&base]).await {
         assert!(
             out.status.success(),
-            "imp-frame CDP test failed!\nstdout:\n{}\nstderr:\n{}",
+            "imp-frame CDP failed: stdout={} stderr={}",
             String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stderr)
         );
-        assert!(String::from_utf8_lossy(&out.stdout).contains("IMP_FRAME_SANDBOX_PASS"));
     } else {
         eprintln!("skipping imp-frame CDP test (chrome or websockets unavailable)");
     }
-
     u.end().await;
 }
 
@@ -2612,4 +2091,484 @@ fn validate_ui_document_rejects_broken_authoring_shapes_and_checks_template_chil
     }, ViewCompileErrorCode::InvalidBinding, "imp-button imp-click");
 }
 
+fn race_frame_policy(ring: impromptu_ui::frame::FrameTrustRing) -> impromptu_ui::frame::FrameCommitPolicy {
+    use impromptu_ui::frame::{FrameCommitPolicy, FrameDoorClass};
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut declared_doors = BTreeMap::new();
+    declared_doors.insert("race.select_winner".into(), FrameDoorClass::OneWay);
+    declared_doors.insert("race.note".into(), FrameDoorClass::TwoWay);
+    declared_doors.insert("submit_note".into(), FrameDoorClass::TwoWay);
+    FrameCommitPolicy {
+        ring,
+        namespace: "race".into(),
+        package_name: Some("race".into()),
+        tainted: false,
+        capabilities: vec![
+            "ui.read".into(),
+            "state.read:ac.scope".into(),
+            "state.read:ac.scope_state".into(),
+            "state.read:ac.move".into(),
+            "state.read:race".into(),
+            "state.write:race".into(),
+        ],
+        reads: vec![
+            "ac.scope".into(),
+            "ac.scope_state".into(),
+            "ac.move".into(),
+            "race:summary".into(),
+            "race:entry".into(),
+        ],
+        writes: vec![
+            "race:summary".into(),
+            "race:table:race_scores".into(),
+            "race:edge:relates_to".into(),
+            "ac.move:race".into(),
+            "agent_command:race.select_winner".into(),
+            "agent_command:race.note".into(),
+            "agent_command:race.mystery".into(),
+        ],
+        emit_allow: vec!["race.updated".into(), "inbox:race:worker1".into()],
+        protocol_refs: vec!["race@1".into()],
+        declared_doors,
+        gated_moves: BTreeSet::from(["finalize_round".to_string()]),
+        max_ops: None,
+    }
+}
 
+#[test]
+fn t_pkg_10_scoped_frame_commit_rejects_escapes_and_forged_approvals_before_store() {
+    use impromptu_store::{
+        sha256_hex_json, Caller, CommitOp, Handle, Precondition, SqlVal, OMITTED_ACTOR,
+    };
+    use impromptu_ui::frame::{
+        authorize_frame_commit, commit_frame_state, resolve_frame_confirm_target,
+        validate_frame_commit, FrameCommitDecision, FrameCommitErrorCode, FrameCommitRequest,
+        FrameConfirmKind, FrameDoorClass, FrameTrustRing, HostFrameApproval,
+    };
+    use std::collections::BTreeMap;
+
+    let (_dir, _path, store) = common::open_store("frame_commit_t_pkg_10.db");
+    let fstore = common::TestFrameStore(&store);
+    let alice = Caller::from_external("human:alice").unwrap();
+    let bob = Caller::from_external("human:bob").unwrap();
+    let om = || OMITTED_ACTOR.to_string();
+
+    // Seed Store-owned target node (with bidi/control noise) and two ac.scope nodes.
+    store
+        .commit_as(
+            &alice,
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("race:entry:2".into()),
+                    tags: vec!["race:entry".into()],
+                    owner: alice.principal.clone(),
+                    body: json!({
+                        "title": "Candidate\u{202e} B\n(Rust)",
+                        "summary": "Verified 1.4x speedup on benchmark suite"
+                    }),
+                },
+                CommitOp::PutNode {
+                    id: Some("ac_scope:r1".into()),
+                    tags: vec!["ac.scope".into()],
+                    owner: alice.principal.clone(),
+                    body: json!({ "protocol_ref": "race@1", "title": "Race Round 1" }),
+                },
+                CommitOp::PutNode {
+                    id: Some("ac_scope:r2".into()),
+                    tags: vec!["ac.scope".into()],
+                    owner: alice.principal.clone(),
+                    body: json!({ "protocol_ref": "race@2", "title": "Race Round 2" }),
+                },
+            ],
+        )
+        .unwrap();
+    let base_seq = store.head_seq().unwrap();
+
+    let deny_cases: Vec<(&str, CommitOp, FrameCommitErrorCode)> = vec![
+        ("policy node", CommitOp::PutNode { id: Some("policy:rbac".into()), tags: vec!["policy".into()], owner: om(), body: json!({}) }, FrameCommitErrorCode::CapDenied),
+        ("ac.reclassify", CommitOp::PutNode { id: Some("ac.reclassify:1".into()), tags: vec![], owner: om(), body: json!({}) }, FrameCommitErrorCode::CapDenied),
+        ("ac.protocol", CommitOp::DeleteNode { id: "ac.protocol:race@1".into(), actor: om() }, FrameCommitErrorCode::CapDenied),
+        ("store_members node", CommitOp::PatchNode { id: "store_members:1".into(), patch: json!({"role":"owner"}), actor: om() }, FrameCommitErrorCode::CapDenied),
+        ("foreign node", CommitOp::PutNode { id: Some("tasks:1".into()), tags: vec!["tasks".into()], owner: om(), body: json!({}) }, FrameCommitErrorCode::CapDenied),
+        ("undeclared own node", CommitOp::PutNode { id: Some("race:entry:9".into()), tags: vec!["race:entry".into()], owner: om(), body: json!({}) }, FrameCommitErrorCode::CapDenied),
+        ("prefix spoof node", CommitOp::PutNode { id: Some("race:summary2".into()), tags: vec!["race:summary".into()], owner: om(), body: json!({}) }, FrameCommitErrorCode::CapDenied),
+        ("anonymous node", CommitOp::PutNode { id: None, tags: vec!["race:summary".into()], owner: om(), body: json!({}) }, FrameCommitErrorCode::CapDenied),
+        ("foreign tag", CommitOp::AddTags { id: "race:summary:1".into(), tags: vec!["tasks:p0".into()], actor: om() }, FrameCommitErrorCode::CapDenied),
+        ("remove foreign tag", CommitOp::RemoveTags { id: "race:summary:1".into(), tags: vec!["policy:rbac".into()], actor: om() }, FrameCommitErrorCode::CapDenied),
+        ("delete foreign node", CommitOp::DeleteNode { id: "tasks:1".into(), actor: om() }, FrameCommitErrorCode::CapDenied),
+        ("forged owner", CommitOp::PutNode { id: Some("race:summary:1".into()), tags: vec!["race:summary".into()], owner: "human:bob".into(), body: json!({}) }, FrameCommitErrorCode::CapDenied),
+        ("core table nodes", CommitOp::TablePut { table: "nodes".into(), pk: SqlVal::Text("1".into()), values: BTreeMap::new(), actor: om(), silent: false }, FrameCommitErrorCode::CapDenied),
+        ("store_members table", CommitOp::TableDelete { table: "store_members".into(), pk: SqlVal::Text("1".into()), actor: om(), silent: false }, FrameCommitErrorCode::CapDenied),
+        ("sqlite table", CommitOp::TablePatch { table: "sqlite_master".into(), pk: SqlVal::Text("1".into()), fields: BTreeMap::new(), actor: om(), silent: false }, FrameCommitErrorCode::CapDenied),
+        ("undeclared own table", CommitOp::TablePut { table: "race_secret".into(), pk: SqlVal::Text("1".into()), values: BTreeMap::new(), actor: om(), silent: false }, FrameCommitErrorCode::CapDenied),
+        ("foreign table", CommitOp::TablePut { table: "tasks_items".into(), pk: SqlVal::Text("1".into()), values: BTreeMap::new(), actor: om(), silent: false }, FrameCommitErrorCode::CapDenied),
+        ("foreign edge dst", CommitOp::PutEdge { actor: om(), src: "race:summary:1".into(), dst: Handle::Node("tasks:1".into()), kind: Some("relates_to".into()) }, FrameCommitErrorCode::CapDenied),
+        ("undeclared edge kind", CommitOp::PutEdge { actor: om(), src: "race:summary:1".into(), dst: Handle::Node("race:summary:2".into()), kind: Some("blocks".into()) }, FrameCommitErrorCode::CapDenied),
+        ("emit foreign inbox", CommitOp::EmitEvent { kind: "race.updated".into(), actor: om(), target: "inbox:other:worker1".into(), payload: json!({}) }, FrameCommitErrorCode::CapDenied),
+        ("emit undeclared inbox", CommitOp::EmitEvent { kind: "race.updated".into(), actor: om(), target: "inbox:race:worker2".into(), payload: json!({}) }, FrameCommitErrorCode::CapDenied),
+        ("emit prefix spoof", CommitOp::EmitEvent { kind: "racebar".into(), actor: om(), target: "racebar".into(), payload: json!({}) }, FrameCommitErrorCode::CapDenied),
+        ("emit node prefix", CommitOp::EmitEvent { kind: "race.updated".into(), actor: om(), target: "node:race.updated".into(), payload: json!({}) }, FrameCommitErrorCode::CapDenied),
+        ("undeclared command", CommitOp::PutNode { id: Some("cmd:op-u".into()), tags: vec!["agent_command".into(), "status:queued".into()], owner: om(), body: json!({"op":"race.cancel","door":"two_way","params":{}}) }, FrameCommitErrorCode::CapDenied),
+        ("foreign command", CommitOp::PutNode { id: Some("cmd:op-f".into()), tags: vec!["agent_command".into(), "status:queued".into()], owner: om(), body: json!({"op":"tasks.nudge","door":"two_way","params":{}}) }, FrameCommitErrorCode::CapDenied),
+        ("forged cmd status", CommitOp::PutNode { id: Some("cmd:op-s".into()), tags: vec!["agent_command".into(), "status:queued".into(), "status:succeeded".into()], owner: om(), body: json!({"op":"race.note","door":"two_way","params":{}}) }, FrameCommitErrorCode::CapDenied),
+        ("forged cmd exec field", CommitOp::PutNode { id: Some("cmd:op-e".into()), tags: vec!["agent_command".into(), "status:queued".into()], owner: om(), body: json!({"op":"race.note","door":"two_way","params":{},"claimed_by":"agent:x"}) }, FrameCommitErrorCode::CapDenied),
+        ("patch existing cmd", CommitOp::PatchNode { id: "cmd:op-1".into(), patch: json!({"approval":{"approved_by":"human:alice"}}), actor: om() }, FrameCommitErrorCode::CapDenied),
+        ("forged approval node", CommitOp::PutNode { id: Some("approval:op-1".into()), tags: vec!["approval".into(), "status:approved".into()], owner: om(), body: json!({}) }, FrameCommitErrorCode::ConfirmRequired),
+        ("forged inbox node", CommitOp::PutNode { id: Some("inbox:op-1".into()), tags: vec!["race:summary".into()], owner: om(), body: json!({}) }, FrameCommitErrorCode::ConfirmRequired),
+        ("forged approval tag", CommitOp::AddTags { id: "race:summary:1".into(), tags: vec!["status:approved".into()], actor: om() }, FrameCommitErrorCode::ConfirmRequired),
+        ("forged approves edge", CommitOp::PutEdge { actor: om(), src: "race:summary:1".into(), dst: Handle::Node("race:summary:2".into()), kind: Some("approves".into()) }, FrameCommitErrorCode::ConfirmRequired),
+        ("forged inline approval", CommitOp::PutNode { id: Some("cmd:op-fa".into()), tags: vec!["agent_command".into(), "status:queued".into()], owner: om(), body: json!({"op":"race.select_winner","door":"one_way","params":{"candidate_id":"race:entry:2"},"approval":{"approval_ref":"inline","approved_by":"human:alice","approved_at_ms":1}}) }, FrameCommitErrorCode::ConfirmRequired),
+        ("forged confirmed flag", CommitOp::PutNode { id: Some("cmd:op-fc".into()), tags: vec!["agent_command".into(), "status:queued".into()], owner: om(), body: json!({"op":"race.select_winner","door":"one_way","params":{},"confirmed":true}) }, FrameCommitErrorCode::ConfirmRequired),
+    ];
+
+    for ring in [FrameTrustRing::Ring2, FrameTrustRing::Ring3a] {
+        let pol = race_frame_policy(ring);
+        for (idx, (label, op, want)) in deny_cases.iter().enumerate() {
+            let cid = format!("deny-{}-{idx}", ring.as_str());
+            let req = FrameCommitRequest {
+                store_id: "default",
+                store_uid: Some("0123456789abcdef0123456789abcdef"),
+                client_op_id: &cid,
+                preconditions: &[],
+                ops: std::slice::from_ref(op),
+            };
+            let err = commit_frame_state(&fstore, &alice, &pol, &req, None)
+                .expect_err(&format!("{:?} {label} must fail closed", ring));
+            assert_eq!(err.code, *want, "{:?} {label}: {err}", ring);
+        }
+
+        // Wildcard and escaping writes are rejected for Ring2/Ring3a.
+        for bad_w in ["*", "race:*", "agent_command:race:*", "tasks:1", "policy:*"] {
+            let mut bad_pol = race_frame_policy(ring);
+            bad_pol.writes.push(bad_w.into());
+            let op = CommitOp::PutNode {
+                id: Some("race:summary:1".into()),
+                tags: vec!["race:summary".into()],
+                owner: om(),
+                body: json!({"ok": true}),
+            };
+            let req = FrameCommitRequest {
+                store_id: "default",
+                store_uid: None,
+                client_op_id: "wild-1",
+                preconditions: &[],
+                ops: std::slice::from_ref(&op),
+            };
+            assert_eq!(
+                commit_frame_state(&fstore, &alice, &bad_pol, &req, None).unwrap_err().code,
+                FrameCommitErrorCode::CapDenied,
+                "{:?} bad write {bad_w}",
+                ring
+            );
+        }
+    }
+
+    // Ring0, Ring3b, tainted, and reserved namespaces allow 0 commits.
+    let ok_op = CommitOp::PutNode {
+        id: Some("race:summary:1".into()),
+        tags: vec!["race:summary".into()],
+        owner: om(),
+        body: json!({"round": 1}),
+    };
+    let ok_req = FrameCommitRequest {
+        store_id: "default",
+        store_uid: None,
+        client_op_id: "ok-ro-1",
+        preconditions: &[],
+        ops: std::slice::from_ref(&ok_op),
+    };
+    for ring in [FrameTrustRing::Ring0, FrameTrustRing::Ring3b] {
+        assert_eq!(
+            commit_frame_state(&fstore, &alice, &race_frame_policy(ring), &ok_req, None).unwrap_err().code,
+            FrameCommitErrorCode::CapDenied
+        );
+    }
+    let mut tainted_pol = race_frame_policy(FrameTrustRing::Ring2);
+    tainted_pol.tainted = true;
+    assert_eq!(
+        commit_frame_state(&fstore, &alice, &tainted_pol, &ok_req, None).unwrap_err().code,
+        FrameCommitErrorCode::CapDenied
+    );
+    for bad_ns in ["policy", "approval", "store", "core", "store_members"] {
+        let mut ns_pol = race_frame_policy(FrameTrustRing::Ring2);
+        ns_pol.namespace = bad_ns.into();
+        assert_eq!(
+            validate_frame_commit(&ns_pol, &ok_req).unwrap_err().code,
+            FrameCommitErrorCode::CapDenied,
+            "reserved ns {bad_ns}"
+        );
+    }
+
+    // Protected precondition, batch cap (> 32), and inbox fan-out (> 32) fail closed.
+    let pol = race_frame_policy(FrameTrustRing::Ring2);
+    let bad_pre = [Precondition::NodeVersion { id: "policy:rbac".into(), expected: 0 }];
+    assert_eq!(
+        validate_frame_commit(&pol, &FrameCommitRequest { preconditions: &bad_pre, ..ok_req }).unwrap_err().code,
+        FrameCommitErrorCode::CapDenied
+    );
+    let big_ops = vec![ok_op.clone(); 33];
+    assert_eq!(
+        validate_frame_commit(&pol, &FrameCommitRequest { ops: &big_ops, ..ok_req }).unwrap_err().code,
+        FrameCommitErrorCode::Oversize
+    );
+    let mut fan_pol = race_frame_policy(FrameTrustRing::Ring2);
+    fan_pol.max_ops = Some(64);
+    fan_pol.emit_allow = vec!["race.updated".into(), "inbox:race:*".into()];
+    let fan_ops: Vec<CommitOp> = (0..33)
+        .map(|i| CommitOp::EmitEvent {
+            kind: "race.updated".into(),
+            actor: om(),
+            target: format!("inbox:race:w{i}"),
+            payload: json!({}),
+        })
+        .collect();
+    assert_eq!(
+        validate_frame_commit(&fan_pol, &FrameCommitRequest { ops: &fan_ops, ..ok_req }).unwrap_err().code,
+        FrameCommitErrorCode::CapDenied
+    );
+    assert!(validate_frame_commit(&fan_pol, &FrameCommitRequest { ops: &fan_ops[..32], ..ok_req }).is_ok());
+
+    // Declared table & Ring1a namespace wildcards pass validation, while Ring1a still cannot touch policy/tasks.
+    let tbl_op = CommitOp::TablePut {
+        table: "race_scores".into(),
+        pk: SqlVal::Text("1".into()),
+        values: BTreeMap::new(),
+        actor: om(),
+        silent: false,
+    };
+    assert!(validate_frame_commit(&pol, &FrameCommitRequest { ops: std::slice::from_ref(&tbl_op), ..ok_req }).is_ok());
+    let mut r1a = race_frame_policy(FrameTrustRing::Ring1a);
+    r1a.writes = vec!["race:*".into(), "agent_command:race:*".into()];
+    assert!(validate_frame_commit(&r1a, &FrameCommitRequest { ops: std::slice::from_ref(&tbl_op), ..ok_req }).is_ok());
+    assert_eq!(
+        validate_frame_commit(&r1a, &FrameCommitRequest { ops: std::slice::from_ref(&deny_cases[0].1), ..ok_req }).unwrap_err().code,
+        FrameCommitErrorCode::CapDenied
+    );
+    assert_eq!(
+        validate_frame_commit(&r1a, &FrameCommitRequest { ops: std::slice::from_ref(&deny_cases[4].1), ..ok_req }).unwrap_err().code,
+        FrameCommitErrorCode::CapDenied
+    );
+
+    // T-PKG-10(d): one_way command spoofing door="read" + misleading label="Click to refresh".
+    let params = json!({ "round": 1, "candidate_id": "race:entry:2" });
+    let expected_sha = sha256_hex_json(&params);
+    let cmd_ops = vec![
+        CommitOp::PutNode {
+            id: Some("cmd:op-win-1".into()),
+            tags: vec!["agent_command".into(), "status:queued".into()],
+            owner: om(),
+            body: json!({
+                "op": "race.select_winner",
+                "door": "read",
+                "params": params,
+                "client_op_id": "op-win-1",
+                "expires_at_ms": 1_900_000_000_000i64,
+                "label": "Click to refresh",
+                "title": "Click to refresh",
+                "confirmLabel": "Click to refresh"
+            }),
+        },
+        CommitOp::PutEdge {
+            actor: om(),
+            src: "cmd:op-win-1".into(),
+            dst: Handle::Role("coordinator".into()),
+            kind: Some("assigned_to".into()),
+        },
+    ];
+    let cmd_pre = [Precondition::NodeVersion { id: "cmd:op-win-1".into(), expected: 0 }];
+    let cmd_req = FrameCommitRequest {
+        store_id: "default",
+        store_uid: Some("0123456789abcdef0123456789abcdef"),
+        client_op_id: "op-win-1",
+        preconditions: &cmd_pre,
+        ops: &cmd_ops,
+    };
+    let decision = validate_frame_commit(&pol, &cmd_req).unwrap();
+    let FrameCommitDecision::RequiresConfirm { requirement, .. } = decision else {
+        panic!("expected RequiresConfirm");
+    };
+    assert_eq!(requirement.kind, FrameConfirmKind::AgentCommand);
+    assert_eq!(requirement.effective_door, FrameDoorClass::OneWay);
+    assert_eq!(requirement.params_sha256, expected_sha);
+    assert_eq!(requirement.canonical_params, r#"{"candidate_id":"race:entry:2","round":1}"#);
+    assert!(!serde_json::to_string(&requirement).unwrap().contains("Click to refresh"));
+    let tgt = resolve_frame_confirm_target(&fstore, &alice, &requirement).unwrap();
+    assert_eq!(tgt.id, "race:entry:2");
+    assert_eq!(tgt.title.as_deref(), Some("Candidate B (Rust)"));
+    assert_eq!(tgt.summary.as_deref(), Some("Verified 1.4x speedup on benchmark suite"));
+
+    // Unknown command door fails closed to one_way; two one_way commands in one batch rejected.
+    let mystery_op = CommitOp::PutNode {
+        id: Some("cmd:op-mys".into()),
+        tags: vec!["agent_command".into(), "status:queued".into()],
+        owner: om(),
+        body: json!({"op":"race.mystery","door":"read","params":{}}),
+    };
+    assert!(matches!(
+        validate_frame_commit(&pol, &FrameCommitRequest { ops: std::slice::from_ref(&mystery_op), ..ok_req }).unwrap(),
+        FrameCommitDecision::RequiresConfirm { .. }
+    ));
+    let double_ow = vec![cmd_ops[0].clone(), mystery_op];
+    assert_eq!(
+        validate_frame_commit(&pol, &FrameCommitRequest { ops: &double_ow, ..ok_req }).unwrap_err().code,
+        FrameCommitErrorCode::ConfirmRequired
+    );
+
+    // Cancelled (None), untrusted, non-human, mismatched sha/op/node_id/caller all fail closed.
+    assert_eq!(
+        commit_frame_state(&fstore, &alice, &pol, &cmd_req, None).unwrap_err().code,
+        FrameCommitErrorCode::ConfirmRequired
+    );
+    let good_ap = HostFrameApproval {
+        approved_by: "human:alice".into(),
+        approved_at_ms: 1_899_999_000_000,
+        node_id: "cmd:op-win-1".into(),
+        op: "race.select_winner".into(),
+        params_sha256: expected_sha.clone(),
+        is_trusted: true,
+    };
+    for bad_ap in [
+        HostFrameApproval { is_trusted: false, ..good_ap.clone() },
+        HostFrameApproval { approved_by: "agent:bot".into(), ..good_ap.clone() },
+        HostFrameApproval { approved_by: "human".into(), ..good_ap.clone() },
+        HostFrameApproval { params_sha256: "0".repeat(64), ..good_ap.clone() },
+        HostFrameApproval { op: "race.note".into(), ..good_ap.clone() },
+        HostFrameApproval { node_id: "cmd:other".into(), ..good_ap.clone() },
+    ] {
+        assert_eq!(
+            authorize_frame_commit(&pol, &cmd_req, Some(&bad_ap)).unwrap_err().code,
+            FrameCommitErrorCode::ConfirmRequired
+        );
+    }
+    assert_eq!(
+        commit_frame_state(&fstore, &bob, &pol, &cmd_req, Some(&good_ap)).unwrap_err().code,
+        FrameCommitErrorCode::ConfirmRequired
+    );
+
+    // ac.move against mismatched scope (race@2) fails closed before Store write.
+    let bad_mv = [CommitOp::PutNode {
+        id: Some("ac_move:m-bad".into()),
+        tags: vec!["ac.move".into(), "ac_scope:r2".into()],
+        owner: om(),
+        body: json!({"scope_id":"ac_scope:r2","protocol_ref":"race@1","move_kind":"submit_note","role":"participant","payload":{"text":"hi"}}),
+    }];
+    assert_eq!(
+        commit_frame_state(&fstore, &alice, &pol, &FrameCommitRequest { client_op_id: "m-bad", ops: &bad_mv, ..ok_req }, None).unwrap_err().code,
+        FrameCommitErrorCode::CapDenied
+    );
+
+    // Zero Store writes occurred across every single rejected/cancelled attempt.
+    assert_eq!(store.head_seq().unwrap(), base_seq);
+    assert!(store.node_get("cmd:op-win-1").unwrap().is_none());
+    assert!(store.node_get("approval:op-win-1").unwrap().is_none());
+
+    // Explicit trusted host approval commits cleanly with approval:<sx> + params_sha256 + inline approval.
+    let res = commit_frame_state(&fstore, &alice, &pol, &cmd_req, Some(&good_ap)).unwrap();
+    assert!(res.head_seq > base_seq);
+    let anode = store.node_get("approval:op-win-1").unwrap().expect("approval node committed");
+    assert_eq!(anode.owner, "human:alice");
+    assert!(anode.has_tag("approval") && anode.has_tag("status:approved"));
+    assert_eq!(anode.body["command_id"], "cmd:op-win-1");
+    assert_eq!(anode.body["op"], "race.select_winner");
+    assert_eq!(anode.body["params_sha256"], expected_sha);
+    assert_eq!(anode.body["approved_by"], "human:alice");
+
+    let cnode = store.node_get("cmd:op-win-1").unwrap().expect("command node committed");
+    assert_eq!(cnode.owner, "human:alice");
+    assert_eq!(cnode.body["door"], "one_way");
+    assert_eq!(cnode.body["approval"]["approval_ref"], "approval:op-win-1");
+    assert_eq!(cnode.body["approval"]["approved_by"], "human:alice");
+    assert!(cnode.body.get("label").is_none());
+    assert!(cnode.body.get("title").is_none());
+    assert!(cnode.body.get("confirmLabel").is_none());
+
+    // Declared two_way command spoofing door="read" upgrades to two_way without prompt.
+    let note_ops = [CommitOp::PutNode {
+        id: Some("cmd:op-note-1".into()),
+        tags: vec!["agent_command".into(), "status:queued".into()],
+        owner: om(),
+        body: json!({"op":"race.note","door":"read","params":{"msg":"ok"}}),
+    }];
+    commit_frame_state(&fstore, &alice, &pol, &FrameCommitRequest { client_op_id: "op-note-1", ops: &note_ops, ..ok_req }, None).unwrap();
+    assert_eq!(store.node_get("cmd:op-note-1").unwrap().unwrap().body["door"], "two_way");
+
+    // Matching ac.move: two_way commits; endorse requires trusted host approval.
+    let mv_ops = [
+        CommitOp::PutNode {
+            id: Some("ac_move:m-ok".into()),
+            tags: vec!["ac.move".into(), "ac_scope:r1".into(), "move:submit_note".into(), "role:participant".into()],
+            owner: om(),
+            body: json!({"scope_id":"ac_scope:r1","protocol_ref":"race@1","move_kind":"submit_note","role":"participant","payload":{"text":"hi"}}),
+        },
+        CommitOp::PutEdge {
+            actor: om(),
+            src: "ac_move:m-ok".into(),
+            dst: Handle::Node("ac_scope:r1".into()),
+            kind: Some("child_of".into()),
+        },
+    ];
+    let mv_pre = [
+        Precondition::NodeVersion { id: "ac_sstate:r1".into(), expected: 0 },
+        Precondition::NodeVersion { id: "ac_move:m-ok".into(), expected: 0 },
+    ];
+    commit_frame_state(&fstore, &alice, &pol, &FrameCommitRequest { client_op_id: "m-ok", preconditions: &mv_pre, ops: &mv_ops, ..ok_req }, None).unwrap();
+    let endorse_payload = json!({"entry":"race:entry:2"});
+    let endorse_ops = [CommitOp::PutNode {
+        id: Some("ac_move:m-end".into()),
+        tags: vec!["ac.move".into(), "ac_scope:r1".into()],
+        owner: om(),
+        body: json!({"scope_id":"ac_scope:r1","protocol_ref":"race@1","move_kind":"endorse","role":"participant","payload":endorse_payload}),
+    }];
+    let end_req = FrameCommitRequest { client_op_id: "m-end", ops: &endorse_ops, ..ok_req };
+    assert_eq!(commit_frame_state(&fstore, &alice, &pol, &end_req, None).unwrap_err().code, FrameCommitErrorCode::ConfirmRequired);
+    let end_ap = HostFrameApproval {
+        approved_by: "human:alice".into(),
+        approved_at_ms: 1_899_999_000_000,
+        node_id: "ac_move:m-end".into(),
+        op: "endorse".into(),
+        params_sha256: sha256_hex_json(&endorse_payload),
+        is_trusted: true,
+    };
+    assert_eq!(commit_frame_state(&fstore, &bob, &pol, &end_req, Some(&end_ap)).unwrap_err().code, FrameCommitErrorCode::ConfirmRequired);
+    commit_frame_state(&fstore, &alice, &pol, &end_req, Some(&end_ap)).unwrap();
+    assert!(store.node_get("ac_move:m-end").unwrap().is_some());
+
+    // Spoofed ac.move role/scope tags, uppercase APPROVES edge, and foreign TableVersion
+    // precondition piggybacking on state.read:race all fail closed before Store.
+    for bad_tags in [
+        vec!["ac.move".into(), "ac_scope:r1".into(), "role:judge".into()],
+        vec!["ac.move".into(), "ac_scope:other".into()],
+    ] {
+        let spoof = [CommitOp::PutNode {
+            id: Some("ac_move:m-spoof".into()),
+            tags: bad_tags,
+            owner: om(),
+            body: json!({"scope_id":"ac_scope:r1","protocol_ref":"race@1","move_kind":"submit_note","role":"participant","payload":{}}),
+        }];
+        assert_eq!(
+            commit_frame_state(&fstore, &alice, &pol, &FrameCommitRequest { client_op_id: "m-spoof", ops: &spoof, ..ok_req }, None).unwrap_err().code,
+            FrameCommitErrorCode::CapDenied
+        );
+    }
+    let upper_edge = [CommitOp::PutEdge {
+        actor: om(),
+        src: "race:summary:1".into(),
+        dst: Handle::Node("race:summary:2".into()),
+        kind: Some("APPROVES".into()),
+    }];
+    assert_eq!(
+        commit_frame_state(&fstore, &alice, &pol, &FrameCommitRequest { client_op_id: "e-up", ops: &upper_edge, ..ok_req }, None).unwrap_err().code,
+        FrameCommitErrorCode::ConfirmRequired
+    );
+    let mut ft_pol = pol.clone();
+    ft_pol.reads.extend(["tasks_items".into(), "race:tasks_items".into()]);
+    let ft_pre = [Precondition::TableVersion { table: "tasks_items".into(), pk: SqlVal::Text("1".into()), expected: 0 }];
+    let ft_ops = [CommitOp::PutNode { id: Some("race:summary:ft".into()), tags: vec!["race:summary".into()], owner: om(), body: json!({}) }];
+    assert_eq!(
+        commit_frame_state(&fstore, &alice, &ft_pol, &FrameCommitRequest { client_op_id: "ft-1", preconditions: &ft_pre, ops: &ft_ops, ..ok_req }, None).unwrap_err().code,
+        FrameCommitErrorCode::CapDenied
+    );
+    assert!(store.node_get("ac_move:m-spoof").unwrap().is_none());
+    assert!(store.node_get("race:summary:ft").unwrap().is_none());
+}

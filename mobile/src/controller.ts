@@ -20,40 +20,65 @@ import {
   type DemoStoreAction,
   type InstanceOpenResult,
   type InstanceRoute,
+  type PostWakeItemSummary,
+  type StorageLike,
   type UiBundleCheckResult,
   type UiBundleStatus,
   type ZoneAHostBridge,
   type ZoneANativeEvent,
   ZoneABridgeError,
+  fetchPostWakeStoresAll,
+  purgeScopedSpaceKeys,
 } from './host_bridge.js';
 import {
   DEFAULT_PAIR_TTL_MS,
+  type DecryptedPushPlaintext,
+  type OidcExchangeResult,
+  type OidcExchangeSuccess,
+  type OidcPkceRequest,
   type OriginConfirmation,
   type PairErrorCode,
   type PairingCodeKind,
+  type PushRelayEnvelope,
   buildOriginConfirmation,
+  buildWorkbenchDeepLinkUrl,
+  createOidcPkceRequest,
   describePairError,
+  exchangeOidcPkceCode,
   formatShortCodeInput,
   isPairErrorCode,
   isPairingUriCandidate,
   normalizeDeviceLabel,
   normalizeShortCode,
+  parseDecryptedPushPlaintext,
   parsePairingUri,
+  parseWorkbenchDeepLinkUrl,
+  validateOuterPushEnvelope,
 } from './pairing.js';
 import {
   type InstanceRegistry,
   type InstanceStatus,
   type PushMode,
+  type PushRegistrationMeta,
   type RegistryPrefs,
   type SavedInstance,
+  type ZoneBLinkedWorkbenchInput,
+  type ZoneBSpaceInput,
+  alignInstanceWithZoneB,
   clearOfflineShell,
+  computePrincipalHash,
   createEmptyPushMeta,
   createEmptyRegistry,
   findDuplicatePairing,
+  findPairingByAccount,
   mintPairingId,
+  normalizePrincipalHandle,
+  purgeRevokedSpaceFromInstance,
+  reconcileLinkedWorkbenches,
   reconcileRegistryCredentials,
   removeInstance,
   renameInstanceAlias,
+  resolvedPrincipalHash,
   setInstancePushMode,
   toCachedHandshake,
   updateInstance,
@@ -192,6 +217,35 @@ export interface ZoneAState {
   readonly bridgeKind: 'webkit' | 'fallback';
 }
 
+export interface SpaceRevokedWipeArgs {
+  readonly pairingId: string;
+  readonly instanceId: string;
+  readonly principalHash: string;
+  readonly storeId: string;
+}
+
+export type PushNotificationDispatchResult =
+  | {
+      readonly ok: true;
+      readonly mode: 'e2ee';
+      readonly pairingId: string;
+      readonly route: InstanceRoute;
+      readonly plaintext: DecryptedPushPlaintext;
+      readonly deepLinkUrl: string;
+    }
+  | {
+      readonly ok: true;
+      readonly mode: 'wake';
+      readonly pairingId: string;
+      readonly items: readonly PostWakeItemSummary[];
+      readonly revokedStores: readonly string[];
+      readonly deepLinkUrl: string | null;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: string;
+    };
+
 export interface ZoneAControllerOptions {
   readonly bridge: ZoneAHostBridge;
   readonly now?: () => number;
@@ -200,6 +254,10 @@ export interface ZoneAControllerOptions {
   readonly mintId?: (existing: ReadonlySet<string>) => string;
   readonly autoOpenOnBoot?: boolean;
   readonly signal?: AbortSignal;
+  readonly storage?: StorageLike | null;
+  readonly fetch?: typeof fetch;
+  readonly onWipeSpacePartition?: (args: SpaceRevokedWipeArgs) => Promise<void> | void;
+  readonly onRegisterOidcCredential?: (pairingId: string, exchange: OidcExchangeSuccess) => Promise<void> | void;
 }
 
 function emptyOnboarding(replacingPairingId: string | null = null, urlInput = ''): OnboardingDraft {
@@ -237,11 +295,24 @@ export class ZoneAController {
   readonly #pairTtlMs: number;
   readonly #mintId: (existing: ReadonlySet<string>) => string;
   readonly #autoOpenOnBoot: boolean;
+  readonly #storage: StorageLike | null;
+  readonly #fetch: typeof fetch | undefined;
+  readonly #onWipeSpacePartition: ((args: SpaceRevokedWipeArgs) => Promise<void> | void) | undefined;
+  readonly #onRegisterOidcCredential: ((pairingId: string, exchange: OidcExchangeSuccess) => Promise<void> | void) | undefined;
   readonly #listeners = new Set<(state: ZoneAState) => void>();
   readonly #credentialIds = new Set<string>();
   readonly #statuses = new Map<string, InstanceStatus>();
   readonly #offlineBootFailed = new Set<string>();
+  readonly #revokedStoresByPairing = new Map<string, Set<string>>();
+  readonly #wakeDeltaSinceByPairing = new Map<string, number>();
   readonly #unsubscribeBridge: () => void;
+
+  #pendingOidc: {
+    readonly request: OidcPkceRequest;
+    readonly handshake: DiscoveryHandshake;
+    readonly pairingId?: string;
+    readonly deviceLabel: string;
+  } | null = null;
 
   #view: ZoneAView = 'loading';
   #registry: InstanceRegistry = createEmptyRegistry();
@@ -267,6 +338,8 @@ export class ZoneAController {
   #heldPairingGen = 0;
   #probeGen = 0;
   #openGen = 0;
+  #pushModeGen = new Map<string, number>();
+  #pushModeBase = new Map<string, PushRegistrationMeta>();
   #disposed = false;
 
   constructor(opts: ZoneAControllerOptions) {
@@ -279,6 +352,10 @@ export class ZoneAController {
         : DEFAULT_PAIR_TTL_MS;
     this.#mintId = opts.mintId ?? mintPairingId;
     this.#autoOpenOnBoot = opts.autoOpenOnBoot ?? true;
+    this.#storage = opts.storage ?? null;
+    this.#fetch = opts.fetch;
+    this.#onWipeSpacePartition = opts.onWipeSpacePartition;
+    this.#onRegisterOidcCredential = opts.onRegisterOidcCredential;
     this.#unsubscribeBridge = this.#bridge.onEvent(
       (ev) => {
         void this.handleNativeEvent(ev);
@@ -435,6 +512,9 @@ export class ZoneAController {
     }
     for (const id of [...this.#offlineBootFailed]) {
       if (!validIds.has(id)) this.#offlineBootFailed.delete(id);
+    }
+    for (const id of [...this.#wakeDeltaSinceByPairing.keys()]) {
+      if (!validIds.has(id)) this.#wakeDeltaSinceByPairing.delete(id);
     }
     for (const missingId of rec.missingCredentialIds) {
       this.#statuses.set(missingId, 'Re-pair required');
@@ -1130,8 +1210,29 @@ export class ZoneAController {
         throw new ZoneABridgeError('identity_mismatch', describePairError('identity_mismatch'));
       }
       const now = this.#now();
+      this.#bumpPushModeGen(pairingId);
+      this.#pushModeBase.delete(pairingId);
       this.#credentialIds.add(pairingId);
       this.#offlineBootFailed.delete(pairingId);
+      const verifiedPrincipal = normalizePrincipalHandle(exchanged.principal);
+      const nextPrincipalHash =
+        verifiedPrincipal !== null ? computePrincipalHash(null, true, verifiedPrincipal) : null;
+      const prevPrincipalHash = replacing
+        ? replacing.principal_hash ??
+          (replacing.principal ? computePrincipalHash(null, true, replacing.principal) : null)
+        : null;
+      const principalChanged =
+        prevPrincipalHash !== null &&
+        nextPrincipalHash !== null &&
+        prevPrincipalHash !== nextPrincipalHash;
+      const identityChanged =
+        replacing !== null &&
+        (exchanged.identityChanged === true ||
+          replacing.instance_id !== exchanged.instanceId ||
+          principalChanged);
+      // Pair exchange mints a fresh device_id by default; retain push metadata only when
+      // native explicitly confirms both identity and device_id are unchanged.
+      const keepPush = replacing !== null && !identityChanged && exchanged.deviceChanged === false;
       const saved: SavedInstance = Object.freeze({
         pairing_id: pairingId,
         instance_id: exchanged.instanceId,
@@ -1141,12 +1242,22 @@ export class ZoneAController {
         last_connected_at: now,
         last_active_at: now,
         handshake: toCachedHandshake(pending.handshake),
-        push: replacing?.push ?? createEmptyPushMeta(),
+        push: keepPush ? replacing.push : createEmptyPushMeta(),
         offline_shell: null,
-        queued_outbox_count: replacing?.queued_outbox_count ?? 0,
+        queued_outbox_count: replacing && !identityChanged ? replacing.queued_outbox_count : 0,
         unread_count: 0,
+        ...(verifiedPrincipal !== null && nextPrincipalHash !== null
+          ? {
+              principal: verifiedPrincipal,
+              principal_hash: nextPrincipalHash,
+            }
+          : {}),
+        ...(replacing && !identityChanged && replacing.spaces ? { spaces: replacing.spaces } : {}),
+        ...(replacing && !identityChanged && replacing.linked_workbenches
+          ? { linked_workbenches: replacing.linked_workbenches }
+          : {}),
       });
-      const next = upsertInstance(this.#registry, saved, { makeActive: true });
+      const next = reconcileLinkedWorkbenches(upsertInstance(this.#registry, saved, { makeActive: true }));
       await this.#persistRegistry(next);
       this.#statuses.set(pairingId, 'Online');
       this.#clearHeldPairing();
@@ -1171,12 +1282,220 @@ export class ZoneAController {
     }
   }
 
+  /**
+   * Prepare an RFC 8252 OIDC PKCE (`S256`) flow against `/api/auth/oidc/{start,callback,exchange}`.
+   * Holds the PKCE `code_verifier` and `state` strictly in memory.
+   */
+  async prepareOidcPkce(args: {
+    readonly baseUrl: string;
+    readonly pairingId?: string;
+    readonly redirectUri?: string;
+    readonly state?: string;
+    readonly codeVerifier?: string;
+  }): Promise<OidcPkceRequest | null> {
+    const norm = normalizeServerUrl(args.baseUrl);
+    if (!norm.ok) {
+      this.#notice = { tone: 'danger', message: scrubPairingSecrets(norm.error) };
+      this.#emit();
+      return null;
+    }
+    const existingProbe =
+      this.#onboarding.probe.kind === 'verified' && this.#onboarding.probe.url.baseUrl === norm.value.baseUrl
+        ? this.#onboarding.probe.handshake
+        : null;
+    let handshake = existingProbe;
+    if (!handshake) {
+      const res = await this.#bridge.probeServer({
+        baseUrl: norm.value.baseUrl,
+        timeoutMs: this.#probeTimeoutMs,
+      });
+      if (res.status !== 'ok') {
+        this.#notice = { tone: 'danger', message: 'Server is unreachable or requires proxy SSO before OIDC.' };
+        this.#emit();
+        return null;
+      }
+      handshake = res.handshake;
+    }
+    if (args.pairingId) {
+      const saved = this.#registry.instances.find((i) => i.pairing_id === args.pairingId!.toLowerCase());
+      if (saved && saved.instance_id !== handshake.instance_id) {
+        this.#statuses.set(saved.pairing_id, 'Identity changed');
+        this.#notice = { tone: 'danger', message: describePairError('identity_mismatch') };
+        this.#emit();
+        return null;
+      }
+    }
+    const compat = evaluateProtocolCompatibility(handshake);
+    if (compat.status !== 'compatible') {
+      this.#notice = { tone: 'warning', message: compat.message };
+      this.#emit();
+      return null;
+    }
+    try {
+      const req = createOidcPkceRequest({
+        url: norm.value,
+        handshake,
+        ...(args.redirectUri !== undefined ? { redirectUri: args.redirectUri } : {}),
+        ...(args.state !== undefined ? { state: args.state } : {}),
+        ...(args.codeVerifier !== undefined ? { codeVerifier: args.codeVerifier } : {}),
+      });
+      this.#pendingOidc = Object.freeze({
+        request: req,
+        handshake,
+        ...(args.pairingId !== undefined ? { pairingId: args.pairingId.toLowerCase() } : {}),
+        deviceLabel: normalizeDeviceLabel(this.#onboarding.deviceLabel),
+      });
+      return req;
+    } catch (err) {
+      this.#notice = {
+        tone: 'danger',
+        message: err instanceof Error ? err.message : 'OIDC PKCE initialization failed.',
+      };
+      this.#emit();
+      return null;
+    }
+  }
+
+  /**
+   * Complete an RFC 8252 `impromptu://auth/callback?code=...&state=...` redirect,
+   * fail-closed on `state` or `code_verifier` mismatch, and create/update a
+   * `PrincipalHash`-isolated `SavedInstance`.
+   */
+  async completeOidcCallback(
+    callbackUri: string,
+    opts: {
+      readonly expectedState?: string | null;
+      readonly codeVerifier?: string;
+      readonly deviceLabel?: string;
+      readonly registerCredential?: (pairingId: string, exchange: OidcExchangeSuccess) => Promise<void> | void;
+    } = {},
+  ): Promise<OidcExchangeResult> {
+    const pending = this.#pendingOidc;
+    if (!pending) {
+      return {
+        ok: false,
+        code: 'invalid_callback',
+        error: 'No OIDC PKCE login session is active.',
+      };
+    }
+    this.#pendingOidc = null;
+
+    const exchange = await exchangeOidcPkceCode({
+      request: pending.request,
+      callbackUri,
+      deviceLabel: opts.deviceLabel ?? pending.deviceLabel,
+      ...(opts.expectedState !== undefined ? { expectedState: opts.expectedState } : {}),
+      ...(opts.codeVerifier !== undefined ? { codeVerifier: opts.codeVerifier } : {}),
+      ...(this.#fetch !== undefined ? { fetch: this.#fetch } : {}),
+    });
+
+    if (!exchange.ok) {
+      this.#notice = { tone: 'danger', message: exchange.error };
+      this.#emit();
+      return exchange;
+    }
+
+    const existingIds = new Set(this.#registry.instances.map((i) => i.pairing_id));
+    const requestedPairing = pending.pairingId
+      ? this.#registry.instances.find((i) => i.pairing_id === pending.pairingId) ?? null
+      : null;
+    const accountMatch = findPairingByAccount(
+      this.#registry,
+      pending.request.baseUrl,
+      exchange.instanceId,
+      exchange.principal,
+    );
+    // Keep distinct accounts on the same host strictly isolated under disjoint pairing_ids.
+    const replacing =
+      requestedPairing &&
+      (resolvedPrincipalHash(requestedPairing) === null ||
+        resolvedPrincipalHash(requestedPairing) === exchange.principalHash)
+        ? requestedPairing
+        : accountMatch;
+    const pairingId = replacing ? replacing.pairing_id : this.#mintId(existingIds);
+
+    await (opts.registerCredential ?? this.#onRegisterOidcCredential)?.(pairingId, exchange);
+    const now = this.#now();
+    this.#bumpPushModeGen(pairingId);
+    this.#pushModeBase.delete(pairingId);
+    this.#credentialIds.add(pairingId);
+    this.#offlineBootFailed.delete(pairingId);
+
+    const saved: SavedInstance = Object.freeze({
+      pairing_id: pairingId,
+      instance_id: exchange.instanceId,
+      base_url: pending.request.baseUrl,
+      display_name: pending.handshake.display_name,
+      alias: replacing?.alias ?? null,
+      last_connected_at: now,
+      last_active_at: now,
+      handshake: toCachedHandshake(pending.handshake),
+      push: replacing ? replacing.push : createEmptyPushMeta(),
+      offline_shell: null,
+      queued_outbox_count: replacing ? replacing.queued_outbox_count : 0,
+      unread_count: 0,
+      principal: exchange.principal,
+      principal_hash: exchange.principalHash,
+      ...(replacing?.spaces ? { spaces: replacing.spaces } : {}),
+      ...(replacing?.linked_workbenches ? { linked_workbenches: replacing.linked_workbenches } : {}),
+    });
+
+    const next = reconcileLinkedWorkbenches(upsertInstance(this.#registry, saved, { makeActive: true }));
+    await this.#persistRegistry(next);
+    this.#statuses.set(pairingId, 'Online');
+    this.#clearHeldPairing();
+    this.#pendingConfirmation = null;
+    this.#onboarding = emptyOnboarding();
+    this.#view = 'switcher';
+    this.#notice = {
+      tone: 'success',
+      message: `Signed in as ${exchange.principal}.`,
+    };
+    this.#emit();
+    return exchange;
+  }
+
   /** Open the bridge-less reverse-proxy SSO or OIDC PKCE auth sheet and re-probe. */
   async openSso(args: {
     readonly baseUrl: string;
     readonly pairingId?: string;
     readonly oidc?: boolean;
   }): Promise<boolean> {
+    if (args.oidc === true) {
+      const pkce = await this.prepareOidcPkce({
+        baseUrl: args.baseUrl,
+        ...(args.pairingId !== undefined ? { pairingId: args.pairingId } : {}),
+      });
+      if (!pkce) return false;
+      const res = await this.#bridge.openSso({
+        baseUrl: pkce.baseUrl,
+        ...(args.pairingId !== undefined ? { pairingId: args.pairingId } : {}),
+        oidc: true,
+        startUrl: pkce.startUrl,
+        redirectUri: pkce.redirectUri,
+        codeChallenge: pkce.codeChallenge,
+        codeChallengeMethod: pkce.codeChallengeMethod,
+        state: pkce.state,
+      });
+      if (!res.completed) {
+        this.#pendingOidc = null;
+        this.#notice = { tone: 'info', message: 'SSO sign-in was cancelled.' };
+        this.#emit();
+        return false;
+      }
+      if (res.callbackUri) {
+        const ex = await this.completeOidcCallback(res.callbackUri);
+        return ex.ok;
+      }
+      this.#pendingOidc = null;
+      if (args.pairingId) {
+        await this.openInstance(args.pairingId);
+      } else {
+        await this.probeUrl(pkce.baseUrl);
+      }
+      return true;
+    }
+
     const res = await this.#bridge.openSso(args);
     if (!res.completed) {
       this.#notice = { tone: 'info', message: 'SSO sign-in was cancelled.' };
@@ -1569,9 +1888,68 @@ export class ZoneAController {
     this.#emit();
   }
 
+  #bumpPushModeGen(pairingId: string): number {
+    const key = pairingId.toLowerCase();
+    const next = (this.#pushModeGen.get(key) ?? 0) + 1;
+    this.#pushModeGen.set(key, next);
+    return next;
+  }
+
   async setPushMode(pairingId: string, mode: PushMode | 'off'): Promise<void> {
-    const next = setInstancePushMode(this.#registry, pairingId, mode);
-    await this.#persistRegistry(next);
+    const key = pairingId.toLowerCase();
+    const prevInst = this.#registry.instances.find((i) => i.pairing_id === key);
+    if (!prevInst) return;
+    const optimistic = setInstancePushMode(this.#registry, key, mode);
+    const gen = this.#bumpPushModeGen(key);
+    if (!this.#pushModeBase.has(key)) {
+      this.#pushModeBase.set(key, prevInst.push);
+    }
+    this.#applyRegistry(optimistic);
+    this.#emit();
+    try {
+      const res = await this.#bridge.setInstancePushMode(key, mode);
+      if (this.#disposed || this.#pushModeGen.get(key) !== gen) return;
+      this.#pushModeBase.delete(key);
+      if (!this.#registry.instances.some((i) => i.pairing_id === key)) return;
+      const returnedInst = res.registry.instances.find((i) => i.pairing_id === key);
+      if (!returnedInst) {
+        this.#applyRegistry(removeInstance(this.#registry, key));
+        this.#emit();
+        return;
+      }
+      // Merge only this pairing's push metadata so a stale response can never resurrect a
+      // disconnected pairing via saveRegistry or clobber concurrent alias/sibling edits.
+      this.#applyRegistry(updateInstance(this.#registry, key, { push: returnedInst.push }));
+      if (!res.ok) {
+        this.#notice = {
+          tone: 'warning',
+          message: res.reason ?? 'Push notifications could not be updated right now.',
+        };
+      } else {
+        this.#notice = {
+          tone: 'success',
+          message:
+            mode === 'off'
+              ? 'Push notifications turned off for this server.'
+              : mode === 'e2ee'
+                ? 'Encrypted (E2EE) push notifications enabled.'
+                : 'Wake-only push notifications enabled.',
+        };
+      }
+    } catch (err) {
+      if (this.#disposed || this.#pushModeGen.get(key) !== gen) return;
+      const rollbackPush = this.#pushModeBase.get(key) ?? prevInst.push;
+      this.#pushModeBase.delete(key);
+      // Restore only this pairing's prior push metadata if still present (never resurrect a disconnect).
+      if (this.#registry.instances.some((i) => i.pairing_id === key)) {
+        const rolledBack = updateInstance(this.#registry, key, { push: rollbackPush });
+        this.#applyRegistry(rolledBack);
+      }
+      const detail = err instanceof Error && err.message.trim()
+        ? scrubPairingSecrets(err.message.trim())
+        : 'Push notifications could not be updated right now.';
+      this.#notice = { tone: 'warning', message: detail };
+    }
     this.#emit();
   }
 
@@ -1580,19 +1958,21 @@ export class ZoneAController {
     const pairingId = pairingIdRaw.toLowerCase();
     this.#openGen += 1;
     this.#openingPairingId = null;
+    this.#bumpPushModeGen(pairingId);
+    this.#pushModeBase.delete(pairingId);
     let serverRevoked = false;
     try {
       const res = await this.#bridge.disconnectInstance(pairingId);
       serverRevoked = res.serverRevoked;
       this.#credentialIds.delete(pairingId);
-      const ensured = removeInstance(res.registry, pairingId);
+      const ensured = reconcileLinkedWorkbenches(removeInstance(res.registry, pairingId));
       const { changed } = this.#applyRegistry(ensured);
       if (changed || ensured !== res.registry) {
         await this.#bridge.saveRegistry(this.#registry);
       }
     } catch {
       this.#credentialIds.delete(pairingId);
-      const next = removeInstance(this.#registry, pairingId);
+      const next = reconcileLinkedWorkbenches(removeInstance(this.#registry, pairingId));
       this.#applyRegistry(next);
       try {
         await this.#bridge.saveRegistry(this.#registry);
@@ -1602,6 +1982,8 @@ export class ZoneAController {
     }
     this.#statuses.delete(pairingId);
     this.#offlineBootFailed.delete(pairingId);
+    this.#revokedStoresByPairing.delete(pairingId);
+    this.#wakeDeltaSinceByPairing.delete(pairingId);
     if (this.#statusCard?.pairingId === pairingId) this.#statusCard = null;
     this.#notice = serverRevoked
       ? { tone: 'success', message: 'Disconnected, revoked device token, and wiped local data.' }
@@ -1652,6 +2034,15 @@ export class ZoneAController {
     switch (event.type) {
       case 'registry_updated': {
         const { changed } = this.#applyRegistry(event.registry, event.credentialPairingIds);
+        for (const id of [...this.#pushModeBase.keys()]) {
+          const live = this.#registry.instances.find((i) => i.pairing_id === id);
+          if (live) {
+            this.#pushModeBase.set(id, live.push);
+          } else {
+            this.#bumpPushModeGen(id);
+            this.#pushModeBase.delete(id);
+          }
+        }
         if (changed) {
           await this.#bridge.saveRegistry(this.#registry);
         }
@@ -1674,6 +2065,14 @@ export class ZoneAController {
         this.#openGen += 1;
         this.#openingPairingId = null;
         const { changed } = this.#applyRegistry(event.registry);
+        const fbKey = event.pairingId.toLowerCase();
+        if (
+          event.reason === 'identity_mismatch' ||
+          !this.#registry.instances.some((i) => i.pairing_id === fbKey)
+        ) {
+          this.#bumpPushModeGen(fbKey);
+          this.#pushModeBase.delete(fbKey);
+        }
         if (changed) {
           await this.#bridge.saveRegistry(this.#registry);
         }
@@ -1684,9 +2083,43 @@ export class ZoneAController {
         await this.handlePairingUri(event.uri);
         return;
       case 'deep_link': {
+        const targetStore = event.route.store?.toLowerCase();
+        if (event.pairingId) {
+          const targetId = event.pairingId.toLowerCase();
+          const exact = this.#registry.instances.find(
+            (i) => i.pairing_id === targetId && i.instance_id === event.instanceId,
+          );
+          if (exact) {
+            if (targetStore && this.isSpaceRevoked(exact.pairing_id, targetStore)) {
+              this.#notice = {
+                tone: 'warning',
+                message: `Access to shared space "${targetStore}" was revoked.`,
+              };
+              this.showSwitcher();
+            } else {
+              await this.openInstance(exact.pairing_id, event.route);
+            }
+          } else {
+            this.#notice = {
+              tone: 'warning',
+              message: 'No paired server matches that notification link.',
+            };
+            this.showSwitcher();
+          }
+          return;
+        }
         const matches = this.#registry.instances.filter((i) => i.instance_id === event.instanceId);
         if (matches.length === 1) {
-          await this.openInstance(matches[0]!.pairing_id, event.route);
+          const only = matches[0]!;
+          if (targetStore && this.isSpaceRevoked(only.pairing_id, targetStore)) {
+            this.#notice = {
+              tone: 'warning',
+              message: `Access to shared space "${targetStore}" was revoked.`,
+            };
+            this.showSwitcher();
+          } else {
+            await this.openInstance(only.pairing_id, event.route);
+          }
         } else if (matches.length > 1) {
           this.#notice = {
             tone: 'warning',
@@ -1941,5 +2374,240 @@ export class ZoneAController {
       this.#emit();
       return null;
     }
+  }
+
+  // ── Multi-User M6.1: Push Envelopes, /?store=<id> Deep Links, Zone B Sync & Single-Space Wipe ──
+
+  /** True if `storeId` was revoked for `pairingId` in this session. */
+  isSpaceRevoked(pairingIdRaw: string, storeIdRaw: string): boolean {
+    const key = pairingIdRaw.toLowerCase();
+    const storeId = storeIdRaw.trim().toLowerCase();
+    if (!storeId || storeId === 'default' || storeId === 'personal') return false;
+    return this.#revokedStoresByPairing.get(key)?.has(storeId) === true;
+  }
+
+  /**
+   * Align Zone A `SavedInstance` metadata with Zone B spaces and Linked Workbenches
+   * (`specs/multi-user.md`) and refresh `paired_pairing_id` cross-links.
+   */
+  async syncZoneBMetadata(
+    pairingIdRaw: string,
+    args: {
+      readonly spaces?: readonly ZoneBSpaceInput[];
+      readonly linkedWorkbenches?: readonly ZoneBLinkedWorkbenchInput[];
+    },
+  ): Promise<SavedInstance | null> {
+    const key = pairingIdRaw.toLowerCase();
+    if (!this.#registry.instances.some((i) => i.pairing_id === key)) return null;
+    const aligned = reconcileLinkedWorkbenches(alignInstanceWithZoneB(this.#registry, key, args));
+    await this.#persistRegistry(aligned);
+    this.#emit();
+    return this.#registry.instances.find((i) => i.pairing_id === key) ?? null;
+  }
+
+  /**
+   * Single-space revocation wipe (`403` / `member_revoked`, `specs/multi-user.md`):
+   * purges ONLY the revoked `storeId`'s cached state & push subscription for `(pairingId, principalHash)`
+   * without disturbing `Personal` (`default`/`personal`), sibling spaces, or sibling `pairing_id`s.
+   */
+  async handleSpaceRevoked(
+    pairingIdRaw: string,
+    storeIdRaw: string,
+    opts: { readonly reason?: string; readonly storage?: StorageLike | null } = {},
+  ): Promise<{ readonly wiped: boolean; readonly purgedKeys: number }> {
+    const key = pairingIdRaw.toLowerCase();
+    const storeId = storeIdRaw.trim().toLowerCase();
+    if (!storeId || storeId === 'default' || storeId === 'personal') {
+      return { wiped: false, purgedKeys: 0 };
+    }
+    const inst = this.#registry.instances.find((i) => i.pairing_id === key);
+    if (!inst) {
+      return { wiped: false, purgedKeys: 0 };
+    }
+    const principalHash = resolvedPrincipalHash(inst) ?? computePrincipalHash(null, true);
+    let set = this.#revokedStoresByPairing.get(key);
+    if (!set) {
+      set = new Set<string>();
+      this.#revokedStoresByPairing.set(key, set);
+    }
+    set.add(storeId);
+
+    const storage = opts.storage !== undefined ? opts.storage : this.#storage;
+    const purgedKeys = purgeScopedSpaceKeys(storage, {
+      instanceId: inst.instance_id,
+      principalHash,
+      storeId,
+      pairingId: key,
+    });
+    await this.#onWipeSpacePartition?.({
+      pairingId: key,
+      instanceId: inst.instance_id,
+      principalHash,
+      storeId,
+    });
+    const next = purgeRevokedSpaceFromInstance(this.#registry, key, storeId);
+    if (next !== this.#registry) {
+      await this.#persistRegistry(next);
+    }
+    this.#notice = {
+      tone: 'warning',
+      message:
+        opts.reason?.trim() ||
+        `Access to shared space "${storeId}" was revoked; cached state for that space was cleared.`,
+    };
+    this.#emit();
+    return { wiped: true, purgedKeys };
+  }
+
+  /**
+   * Process an incoming push notification (`e2ee` or zero-content `wake`) strictly per
+   * `specs/multi-user.md`:
+   * - Outer `e2ee` and `mode = "wake"` envelopes MUST contain zero `store_id` or target metadata.
+   * - `e2ee` extracts `route.store` strictly from decrypted HPKE plaintext.
+   * - `wake` fetches authorized summary & `store_id` post-wake from Option B `GET /api/{inbox,feed}?stores=all`.
+   */
+  async handlePushNotificationEnvelope(args: {
+    readonly pairingId: string;
+    readonly envelope: unknown;
+    readonly decryptPlaintext?: (
+      env: Extract<PushRelayEnvelope, { readonly mode: 'e2ee' }>,
+    ) => Promise<unknown> | unknown;
+    readonly accessToken?: string;
+    readonly fetch?: typeof fetch;
+  }): Promise<PushNotificationDispatchResult> {
+    const key = args.pairingId.toLowerCase();
+    const inst = this.#registry.instances.find((i) => i.pairing_id === key);
+    if (!inst) {
+      return { ok: false, reason: 'Unknown pairing_id for push notification.' };
+    }
+    const envRes = validateOuterPushEnvelope(args.envelope);
+    if (!envRes.ok) {
+      return { ok: false, reason: envRes.error };
+    }
+
+    if (envRes.value.mode === 'e2ee') {
+      if (!args.decryptPlaintext) {
+        return { ok: false, reason: 'Missing HPKE decryption handler for e2ee push envelope.' };
+      }
+      let rawPlain: unknown;
+      try {
+        rawPlain = await args.decryptPlaintext(envRes.value);
+      } catch (err) {
+        return { ok: false, reason: err instanceof Error ? err.message : 'HPKE decryption failed.' };
+      }
+      const parsed = parseDecryptedPushPlaintext(rawPlain);
+      if (!parsed.ok) {
+        return { ok: false, reason: parsed.error };
+      }
+      const targetStore = parsed.value.route.store?.toLowerCase();
+      if (targetStore && this.isSpaceRevoked(key, targetStore)) {
+        return { ok: false, reason: `Space "${targetStore}" is revoked.` };
+      }
+      const deepLinkUrl = buildWorkbenchDeepLinkUrl(inst.base_url, parsed.value.route);
+      return {
+        ok: true,
+        mode: 'e2ee',
+        pairingId: key,
+        route: parsed.value.route,
+        plaintext: parsed.value,
+        deepLinkUrl,
+      };
+    }
+
+    const fetchFn = args.fetch ?? this.#fetch;
+    const storeApiPrefix =
+      inst.handshake.store_api_prefix ??
+      (inst.handshake.role === 'store' || inst.handshake.role === 'ui' ? '/api/v1' : undefined);
+    const priorSince = this.#wakeDeltaSinceByPairing.get(key);
+    const postWake = await fetchPostWakeStoresAll({
+      baseUrl: inst.base_url,
+      ...(args.accessToken !== undefined ? { accessToken: args.accessToken } : {}),
+      ...(storeApiPrefix !== undefined ? { storeApiPrefix } : {}),
+      ...(priorSince !== undefined ? { sinceSeq: priorSince } : {}),
+      ...(fetchFn !== undefined ? { fetch: fetchFn } : {}),
+    });
+    if (postWake.headSeq !== undefined) {
+      this.#wakeDeltaSinceByPairing.set(key, postWake.headSeq);
+    }
+    for (const revokedStore of postWake.revokedStores) {
+      await this.handleSpaceRevoked(key, revokedStore);
+    }
+    if (postWake.authExpired) {
+      this.#statuses.set(key, 'Re-pair required');
+      this.#emit();
+      return { ok: false, reason: 'Device session expired during wake sync.' };
+    }
+    const usableItems = postWake.items.filter((it) => !this.isSpaceRevoked(key, it.storeId));
+    const first = usableItems[0];
+    const deepLinkUrl = first ? buildWorkbenchDeepLinkUrl(inst.base_url, first.route) : null;
+    return {
+      ok: true,
+      mode: 'wake',
+      pairingId: key,
+      items: Object.freeze(usableItems),
+      revokedStores: postWake.revokedStores,
+      deepLinkUrl,
+    };
+  }
+
+  /**
+   * Open a Zone B `/?store=<id>&...` or `impromptu://open?store=<id>&...` deep link
+   * against the matching `SavedInstance`, failing closed on revoked shared spaces.
+   */
+  async openDeepLinkUrl(
+    rawUrl: string,
+    opts: { readonly pairingId?: string } = {},
+  ): Promise<{ readonly ok: true; readonly pairingId: string; readonly route: InstanceRoute; readonly url: string } | { readonly ok: false; readonly reason: string }> {
+    const parsed = parseWorkbenchDeepLinkUrl(rawUrl);
+    if (!parsed.ok) {
+      this.#notice = { tone: 'warning', message: parsed.error };
+      this.#emit();
+      return { ok: false, reason: parsed.error };
+    }
+
+    let target: SavedInstance | null = null;
+    if (opts.pairingId) {
+      const wantId = opts.pairingId.toLowerCase();
+      target =
+        this.#registry.instances.find(
+          (i) =>
+            i.pairing_id === wantId &&
+            (parsed.baseUrl === null || i.base_url === parsed.baseUrl) &&
+            (parsed.instanceId === null || i.instance_id === parsed.instanceId),
+        ) ?? null;
+    } else if (parsed.instanceId) {
+      const matches = this.#registry.instances.filter((i) => i.instance_id === parsed.instanceId);
+      target =
+        matches.find((i) => i.pairing_id === this.#registry.active_pairing_id) ??
+        (matches.length === 1 ? matches[0]! : null);
+    } else if (parsed.baseUrl) {
+      const matches = this.#registry.instances.filter((i) => i.base_url === parsed.baseUrl);
+      target =
+        matches.find((i) => i.pairing_id === this.#registry.active_pairing_id) ??
+        (matches.length === 1 ? matches[0]! : null);
+    }
+
+    if (!target) {
+      const reason = 'No unambiguous paired server matches that deep link.';
+      this.#notice = { tone: 'warning', message: reason };
+      this.showSwitcher();
+      return { ok: false, reason };
+    }
+
+    const store = parsed.route.store?.toLowerCase();
+    if (store && this.isSpaceRevoked(target.pairing_id, store)) {
+      const reason = `Access to shared space "${store}" was revoked.`;
+      this.#notice = { tone: 'warning', message: reason };
+      this.showSwitcher();
+      return { ok: false, reason };
+    }
+
+    await this.openInstance(target.pairing_id, parsed.route);
+    return {
+      ok: true,
+      pairingId: target.pairing_id,
+      route: parsed.route,
+      url: buildWorkbenchDeepLinkUrl(target.base_url, parsed.route),
+    };
   }
 }

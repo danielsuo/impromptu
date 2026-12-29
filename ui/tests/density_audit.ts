@@ -188,6 +188,11 @@ export interface ChromeBand {
   readonly height: number;
 }
 
+export interface HiddenLeakSample {
+  readonly selector: string;
+  readonly display: string;
+}
+
 export interface DensitySnapshot {
   readonly viewportWidth: number;
   readonly viewportHeight: number;
@@ -220,6 +225,7 @@ export interface DensitySnapshot {
   readonly minContrastRatio: number | null;
   readonly lowContrast: readonly ContrastSample[];
   readonly kickers: readonly string[];
+  readonly hiddenLeaks?: readonly HiddenLeakSample[] | undefined;
 }
 
 export type DensityViolationCode =
@@ -234,7 +240,8 @@ export type DensityViolationCode =
   | 'contrast'
   | 'overflow'
   | 'cls'
-  | 'kicker';
+  | 'kicker'
+  | 'hidden_leak';
 
 export interface DensityViolation {
   readonly code: DensityViolationCode;
@@ -512,6 +519,17 @@ export function evaluateDensitySnapshot(
     });
   }
 
+  const hiddenLeaks = snapshot.hiddenLeaks ?? [];
+  if (hiddenLeaks.length > 0) {
+    violations.push({
+      code: 'hidden_leak',
+      message: `${spec.name}: ${hiddenLeaks.length} leaked [hidden] element(s) with computed display !== 'none'`,
+      actual: hiddenLeaks.length,
+      limit: 0,
+      detail: hiddenLeaks.slice(0, 5).map((h) => `${h.selector}(display:${h.display})`).join(', '),
+    });
+  }
+
   return {
     name: spec.name,
     ok: violations.length === 0,
@@ -597,7 +615,7 @@ export function buildDensityProbeExpression(spec: DensityAuditSpec): string {
 
     const isVisible = (el) => {
       if (!(el instanceof Element)) return false;
-      if (el.closest('[hidden]:not([hidden="until-found"]), [inert]')) return false;
+      if (el.closest('[inert]')) return false;
       const closedDetails = el.closest('details:not([open])');
       if (closedDetails) {
         const sum = el.closest('summary');
@@ -838,11 +856,17 @@ export function buildDensityProbeExpression(spec: DensityAuditSpec): string {
       for (const el of document.querySelectorAll(sel)) addChrome(el);
     }
     if (cfg.autoDetectPinnedChrome) {
+      const scForSticky = cfg.scrollerSelector ? document.querySelector(cfg.scrollerSelector) : null;
+      const scScrollTop = scForSticky ? scForSticky.scrollTop : 0;
       for (const el of scope.querySelectorAll('*')) {
         if (seenChrome.has(el)) continue;
         const cs = getComputedStyle(el);
         if (cs.position !== 'sticky' && cs.position !== 'fixed') continue;
         if (!isVisible(el)) continue;
+        if (cs.position === 'sticky' && el.hasAttribute('data-imp-sticky-head')) {
+          if (el.dataset.impStickyStuck !== 'true' && scScrollTop <= 1) continue;
+          if (el.dataset.impStickyStuck === 'false') continue;
+        }
         const r = el.getBoundingClientRect();
         if (r.width < frameWidth * 0.5) continue;
         if (r.height >= frameHeight * 0.85) continue;
@@ -1107,6 +1131,31 @@ export function buildDensityProbeExpression(spec: DensityAuditSpec): string {
       }
     }
 
+    const hiddenLeaks = [];
+    const seenHiddenLeak = new Set();
+    for (const el of scope.querySelectorAll('[hidden]:not([hidden="until-found" i])')) {
+      const cs = getComputedStyle(el);
+      if (cs.display === 'none') continue;
+      let ancestorHidden = false;
+      const closedDetails = el.closest('details:not([open])');
+      if (closedDetails) {
+        const sum = el.closest('summary');
+        if (!sum || sum.parentElement !== closedDetails) ancestorHidden = true;
+      }
+      for (let cur = el.parentElement; !ancestorHidden && cur && cur !== document.documentElement; cur = cur.parentElement) {
+        const pcs = getComputedStyle(cur);
+        if (pcs.display === 'none' || pcs.contentVisibility === 'hidden') { ancestorHidden = true; break; }
+        if (cur.matches('[popover]:not(:popover-open), dialog:not([open])')) { ancestorHidden = true; break; }
+      }
+      if (ancestorHidden) continue;
+      const desc = describe(el);
+      const key = desc + ':' + cs.display;
+      if (!seenHiddenLeak.has(key)) {
+        seenHiddenLeak.add(key);
+        hiddenLeaks.push({ selector: desc, display: cs.display });
+      }
+    }
+
     const clsState = window.__impDensityCls;
     return {
       viewportWidth: vw,
@@ -1140,6 +1189,7 @@ export function buildDensityProbeExpression(spec: DensityAuditSpec): string {
       minContrastRatio,
       lowContrast,
       kickers,
+      hiddenLeaks,
     };
   })()`;
 }

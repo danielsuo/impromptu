@@ -4,10 +4,15 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  type BackgroundCapabilities,
   type DeepLinkRoute,
   type SafeInsets,
   type SharedPayload,
+  type StagedDeltaRecord,
   createPlatformAdapter,
+  detectBackgroundCapabilities,
+  isValidSpaceId,
+  normalizeStagedDelta,
   validateExternalUrl,
 } from '../core/host/dist/platform.js';
 import { createImpClient } from '../core/host/dist/client.js';
@@ -441,5 +446,514 @@ describe('PlatformAdapter (ui/core/host/platform.ts)', () => {
       .map((c) => c.args[0] as { status: string; reason?: string })
       .filter((s) => s.status === 'failed');
     assert.deepEqual(failedStates.map((s) => s.reason), ['no_session', 'version_mismatch', 'missing_asset']);
+  });
+
+  it('selects adaptive background/push tiers across native ImpHost, PWA, browser, iOS Safari, and sandboxed subframes', async () => {
+    // 1. Native ImpHost with push + background capabilities routes badge, staged deltas, and outbox handoff natively
+    //    and strictly suppresses competing Web Push / SW sync.
+    const stagedListeners = new Set<(x: unknown) => void>();
+    const bgCalls: Array<{ op: string; args: unknown[] }> = [];
+    const rawDelta = {
+      v: 1,
+      instanceId: 'inst_1',
+      principalHash: 'ph_1',
+      storeId: 'default',
+      storeUid: 'uid_1',
+      schemaVersion: 2,
+      sinceSeq: 10,
+      headSeq: 14,
+      eventsFloorSeq: 1,
+      resyncRequired: false,
+      badges: { unread: 2, mentions: 1, waiting: 1, decide: 0 },
+      messages: [{ id: 'msg-14', channel: 'main', author: 'agent:lead', body: 'Done', seq: 14, created_at: 1000 }],
+      threads: [],
+      inbox: [],
+      brief: [],
+    };
+    const fake = makeFakeHost([
+      'auth.session_v1',
+      'push.relay_e2ee_v1',
+      'push.relay_wake_v1',
+      'background.v1',
+    ]);
+    const nativeHost = Object.freeze({
+      ...fake.host,
+      push: {
+        getStatus: async () => 'granted',
+        enable: async (mode: string) => { bgCalls.push({ op: 'push.enable', args: [mode] }); return true; },
+        disable: async () => { bgCalls.push({ op: 'push.disable', args: [] }); },
+      },
+      background: {
+        setBadge: async (n: number) => { bgCalls.push({ op: 'background.setBadge', args: [n] }); return true; },
+        clearBadge: async () => { bgCalls.push({ op: 'background.clearBadge', args: [] }); return true; },
+        drainStagedDeltas: async () => {
+          bgCalls.push({ op: 'background.drainStagedDeltas', args: [] });
+          return [
+            rawDelta,
+            { bad: true },
+            { ...rawDelta, headSeq: -1 },
+            { ...rawDelta, principalHash: '' },
+            { ...rawDelta, principalHash: '   ' },
+          ];
+        },
+        onStagedDelta: (fn: (x: unknown) => void) => {
+          stagedListeners.add(fn);
+          return () => { stagedListeners.delete(fn); };
+        },
+        handoffOutbox: async (items: unknown[]) => {
+          bgCalls.push({ op: 'background.handoffOutbox', args: [items] });
+          return true;
+        },
+        clearStagedDeltas: async () => { bgCalls.push({ op: 'background.clearStagedDeltas', args: [] }); },
+      },
+    });
+    const np = createPlatformAdapter({ host: nativeHost, window: null, document: null, navigator: null });
+    const nCaps: BackgroundCapabilities = detectBackgroundCapabilities(np);
+    assert.equal(nCaps.surface, 'native');
+    assert.equal(nCaps.tier, 'native');
+    assert.equal(nCaps.nativePush, true);
+    assert.equal(nCaps.nativeBackground, true);
+    assert.equal(nCaps.suppressedWebPush, true);
+    assert.equal(nCaps.backgroundSync, false);
+    assert.equal(await np.push.getStatus(), 'granted');
+    assert.equal(await np.push.enable('e2ee'), true);
+    assert.equal(await np.background.setBadge(42.9), true);
+    assert.equal(await np.background.clearBadge(), true);
+    const drained = await np.background.drainStagedDeltas();
+    assert.equal(drained.length, 1);
+    assert.equal(drained[0]!.headSeq, 14);
+    assert.equal(drained[0]!.badges.unread, 2);
+    const liveDeltas: StagedDeltaRecord[] = [];
+    const offDelta = np.background.onStagedDelta((d) => liveDeltas.push(d));
+    for (const fn of stagedListeners) {
+      fn(rawDelta);
+      fn({ v: 1, instanceId: '', storeId: 'default', headSeq: 1 });
+    }
+    offDelta();
+    assert.equal(liveDeltas.length, 1);
+    assert.equal(await np.background.handoffOutbox([
+      { clientOpId: 'op-1', storeId: 'default', door: 'two-way', kind: 'commit', createdAt: 100 },
+      { clientOpId: 'bad id!', storeId: 'default', door: 'two-way', kind: 'commit', createdAt: 100 },
+    ]), true);
+    await np.background.clearStagedDeltas();
+    const handoffCall = bgCalls.find((c) => c.op === 'background.handoffOutbox');
+    assert.equal((handoffCall?.args[0] as unknown[]).length, 1);
+    assert.equal(bgCalls.some((c) => c.op === 'background.setBadge' && c.args[0] === 42), true);
+    assert.equal(bgCalls.some((c) => c.op === 'background.clearBadge'), true);
+    assert.equal(bgCalls.some((c) => c.op === 'background.clearStagedDeltas'), true);
+
+    // 1b. Granular background.delta_v1 and background.outbox_v1 gate their respective bridge ops.
+    const deltaOnly = createPlatformAdapter({
+      host: Object.freeze({
+        ...nativeHost,
+        capabilities: new Set(['background.delta_v1']),
+        background: {
+          ...nativeHost.background,
+          drainStagedDeltas: async () => [{
+            ...rawDelta, next_since: 12, has_more: true, truncated: true,
+            badges: { unread: 2, mentions: 1, waiting: 2, decide: 1, needs_you: 2 },
+          }],
+        },
+      }),
+      window: null, document: null, navigator: null,
+    });
+    const dOnly = await deltaOnly.background.drainStagedDeltas();
+    assert.equal(dOnly.length, 1);
+    assert.equal(dOnly[0]!.hasMore, true);
+    assert.equal(dOnly[0]!.truncated, true);
+    assert.equal(dOnly[0]!.nextSince, 12);
+    assert.equal(dOnly[0]!.badges.needsYou, 2);
+    assert.equal(await deltaOnly.background.handoffOutbox([
+      { clientOpId: 'op-d', storeId: 'default', door: 'two-way', kind: 'commit', createdAt: 1 },
+    ]), false);
+
+    const outboxOnly = createPlatformAdapter({
+      host: Object.freeze({ ...nativeHost, capabilities: new Set(['background.outbox_v1']) }),
+      window: null, document: null, navigator: null,
+    });
+    assert.deepEqual(await outboxOnly.background.drainStagedDeltas(), []);
+    assert.equal(await outboxOnly.background.handoffOutbox([
+      { clientOpId: 'op-o', storeId: 'default', door: 'two-way', kind: 'commit', createdAt: 1 },
+    ]), true);
+
+    // 2. Installed PWA with PushManager + Badging + Sync + PeriodicSync.
+    let badgeSet: number | null = null;
+    let badgeCleared = 0;
+    const pwaWin = {
+      origin: 'https://imp.example.test',
+      PushManager: function PushManager() {},
+      Notification: { permission: 'default' },
+      matchMedia: (q: string) => ({ matches: q.includes('standalone') }),
+    } as unknown as Window;
+    (pwaWin as unknown as Record<string, unknown>)['top'] = pwaWin;
+    const pwaNav = {
+      userAgent: 'Mozilla/5.0 Chrome/130.0.0.0',
+      serviceWorker: {},
+      setAppBadge: async (n?: number) => { badgeSet = n ?? 0; },
+      clearAppBadge: async () => { badgeCleared += 1; },
+    } as unknown as Navigator;
+    const pwaReg = {
+      pushManager: {},
+      sync: { register: async () => {} },
+      periodicSync: { register: async () => {} },
+    } as unknown as ServiceWorkerRegistration;
+    const wp = createPlatformAdapter({ host: null, window: pwaWin, document: null, navigator: pwaNav });
+    const pwaCaps = detectBackgroundCapabilities(wp, { window: pwaWin, navigator: pwaNav, serviceWorkerRegistration: pwaReg });
+    assert.equal(pwaCaps.surface, 'pwa');
+    assert.equal(pwaCaps.tier, 'webpush');
+    assert.equal(pwaCaps.pushSupported, true);
+    assert.equal(pwaCaps.badging, true);
+    assert.equal(pwaCaps.backgroundSync, true);
+    assert.equal(pwaCaps.periodicSync, true);
+    assert.equal(pwaCaps.suppressedWebPush, false);
+    assert.equal(await wp.background.setBadge(7), true);
+    assert.equal(badgeSet, 7);
+    assert.equal(await wp.background.clearBadge(), true);
+    assert.equal(badgeCleared, 1);
+
+    // 3. iOS non-installed Safari (no PushManager in tab) -> honest ios-install-required guidance.
+    const iosWin = {
+      origin: 'https://imp.example.test',
+      matchMedia: () => ({ matches: false }),
+    } as unknown as Window;
+    (iosWin as unknown as Record<string, unknown>)['top'] = iosWin;
+    const iosNav = {
+      userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1',
+      serviceWorker: {},
+    } as unknown as Navigator;
+    const iosAdapter = createPlatformAdapter({ host: null, window: iosWin, document: null, navigator: iosNav });
+    const iosCaps = detectBackgroundCapabilities(iosAdapter, { window: iosWin, navigator: iosNav });
+    assert.equal(iosCaps.surface, 'browser');
+    assert.equal(iosCaps.tier, 'ios-install-required');
+    assert.equal(iosCaps.requiresInstall, true);
+    assert.equal(iosCaps.pushSupported, false);
+
+    // 4. Sandboxed <imp-frame> / subframe strictly withholds all push & background APIs.
+    const frameWin = {
+      origin: 'null',
+      top: {},
+      PushManager: function PushManager() {},
+      Notification: { permission: 'granted' },
+    } as unknown as Window;
+    const frameNav = {
+      serviceWorker: {},
+      setAppBadge: async () => { throw new Error('must not be called in subframe'); },
+      clearAppBadge: async () => { throw new Error('must not be called in subframe'); },
+    } as unknown as Navigator;
+    const fp = createPlatformAdapter({ host: nativeHost, window: frameWin, document: null, navigator: frameNav });
+    assert.equal(fp.kind, 'web');
+    const frameCaps = detectBackgroundCapabilities(fp, { window: frameWin, navigator: frameNav, serviceWorkerRegistration: pwaReg });
+    assert.equal(frameCaps.surface, 'frame');
+    assert.equal(frameCaps.tier, 'unsupported');
+    assert.equal(frameCaps.pushSupported, false);
+    assert.equal(frameCaps.badging, false);
+    assert.equal(frameCaps.backgroundSync, false);
+    assert.equal(frameCaps.periodicSync, false);
+    assert.equal(frameCaps.suppressedWebPush, true);
+    assert.equal(await fp.background.setBadge(3), false);
+    assert.equal(await fp.background.clearBadge(), false);
+    assert.deepEqual(await fp.background.drainStagedDeltas(), []);
+    assert.deepEqual(await fp.background.drainOutboxReceipts(), []);
+    assert.equal(await fp.background.handoffOutbox([
+      { clientOpId: 'op-frame', storeId: 'default', door: 'two-way', kind: 'commit', createdAt: 1, ops: [{ DeleteNode: { id: 'n1' } }] },
+    ]), false);
+    let frameRcptCalls = 0;
+    const offFrameRcpt = fp.background.onOutboxReceipts(() => { frameRcptCalls += 1; });
+    offFrameRcpt();
+    assert.equal(frameRcptCalls, 0);
+  });
+
+  it('forwards eligible outbox payloads within 64 KiB, downgrades one-way/oversized/tainted ops to hints, and adapts drainOutboxReceipts/onOutboxReceipts (incl. N-1 hosts)', async () => {
+    const handoffBatches: unknown[][] = [];
+    const rcptListeners = new Set<(x: unknown) => void>();
+    const rcptPages: unknown[][] = [
+      [
+        { clientOpId: 'op-ack', storeId: 'default', kind: 'commit', status: 'acked', deduped: true, seq: 42, httpStatus: 200, settledAtMs: 1000 },
+        { clientOpId: 'op-cf', storeId: 'default', kind: 'commit', status: 'conflict', deduped: false, httpStatus: 409, settledAtMs: 1001 },
+        { clientOpId: 'op-fail', storeId: 'default', kind: 'commit', status: 'failed', deduped: false, httpStatus: 200, settledAtMs: 1002 },
+        { clientOpId: 'op-unk', storeId: 'default', kind: 'commit', status: 'unknown', deduped: false, settledAtMs: 1003 },
+        { clientOpId: 'op-nf', storeId: 'default', kind: 'commit', status: 'not_found', deduped: false, httpStatus: 404, settledAtMs: 1004 },
+        { clientOpId: 'op-blob', storeId: 'default', kind: 'blob.upload', status: 'acked', deduped: false, blobId: 'a'.repeat(64), httpStatus: 201, settledAtMs: 1005 },
+        // Malformed / invalid receipts must be dropped fail-closed.
+        { clientOpId: 'bad id!', storeId: 'default', kind: 'commit', status: 'acked', deduped: false, settledAtMs: 1006 },
+        { clientOpId: 'op-bad-st', storeId: 'default', kind: 'commit', status: 'bogus', deduped: false, settledAtMs: 1007 },
+        { clientOpId: 'op-no-ts', storeId: 'default', kind: 'commit', status: 'acked', deduped: false, settledAtMs: -1 },
+      ],
+    ];
+    const fake = makeFakeHost(['background.outbox_v1']);
+    const host = Object.freeze({
+      ...fake.host,
+      background: {
+        handoffOutbox: async (items: unknown[]) => {
+          handoffBatches.push(items);
+          return true;
+        },
+        drainOutboxReceipts: async () => rcptPages.shift() ?? [],
+        onOutboxReceipts: (fn: (x: unknown) => void) => {
+          rcptListeners.add(fn);
+          return () => { rcptListeners.delete(fn); };
+        },
+      },
+    });
+    const np = createPlatformAdapter({ host, window: null, document: null, navigator: null });
+
+    // Eligible commit + blob payloads pass through; one-way, oversized (> 64 KiB), and tainted (Tier-1/proto/deep) downgrade to probe-only hints.
+    let deep: Record<string, unknown> = { leaf: 1 };
+    for (let i = 0; i < 16; i += 1) deep = { nested: deep };
+    const oversizedText = 'x'.repeat(70_000);
+    const ok = await np.background.handoffOutbox([
+      {
+        clientOpId: 'op-commit', storeId: 'default', door: 'two-way', kind: 'commit', createdAt: 10, needsProbe: true,
+        preconditions: [{ NodeVersion: { id: 'n1', expected: 1 } }],
+        ops: [{ PatchNode: { id: 'n1', patch: { title: 'hi' } } }],
+      },
+      {
+        clientOpId: 'op-blob', storeId: 'default', door: 'two-way', kind: 'blob.upload', createdAt: 11,
+        blobBase64: 'aGVsbG8=', mimeType: 'text/plain', filename: 'note.txt', blobId: 'b'.repeat(64),
+      },
+      {
+        clientOpId: 'op-oneway', storeId: 'default', door: 'one-way', kind: 'commit', createdAt: 12, needsProbe: true,
+        ops: [{ DeleteNode: { id: 'n2' } }],
+      },
+      {
+        clientOpId: 'op-big', storeId: 'default', door: 'two-way', kind: 'commit', createdAt: 13,
+        ops: [{ PutNode: { id: 'n3', body: { text: oversizedText } } }],
+      },
+      {
+        clientOpId: 'op-tainted', storeId: 'default', door: 'two-way', kind: 'commit', createdAt: 14,
+        ops: [{ PutNode: { id: 'n4', body: { access_token: 'secret' } } }],
+      },
+      {
+        clientOpId: 'op-deep', storeId: 'default', door: 'two-way', kind: 'commit', createdAt: 15,
+        ops: [{ PutNode: { id: 'n5', body: deep } }],
+      },
+    ]);
+    assert.equal(ok, true);
+    const flat = handoffBatches.flat() as Array<Record<string, unknown>>;
+    assert.equal(flat.length, 6);
+    const byId = new Map(flat.map((x) => [String(x['clientOpId']), x]));
+    assert.equal(Array.isArray(byId.get('op-commit')?.['ops']), true);
+    assert.equal(byId.get('op-commit')?.['needsProbe'], true);
+    assert.equal(byId.get('op-blob')?.['blobBase64'], 'aGVsbG8=');
+    assert.equal(byId.get('op-blob')?.['mimeType'], 'text/plain');
+    assert.equal(byId.get('op-blob')?.['filename'], 'note.txt');
+    assert.equal('ops' in byId.get('op-oneway')!, false, 'one-way op must never carry raw payload');
+    assert.equal(byId.get('op-oneway')?.['needsProbe'], true);
+    assert.equal('ops' in byId.get('op-big')!, false, 'oversized op must downgrade to probe-only hint');
+    assert.equal('ops' in byId.get('op-tainted')!, false, 'Tier-1-tainted op must downgrade to probe-only hint');
+    assert.equal('ops' in byId.get('op-deep')!, false, 'depth>16 op must downgrade to probe-only hint');
+
+    // Multi-item batch exceeding 64 KiB splits across multiple calls so each envelope stays <= 64 KiB.
+    handoffBatches.length = 0;
+    const chunkText = 'y'.repeat(35_000);
+    assert.equal(await np.background.handoffOutbox([
+      { clientOpId: 'op-c1', storeId: 'default', door: 'two-way', kind: 'commit', createdAt: 20, ops: [{ PutNode: { id: 'c1', body: { text: chunkText } } }] },
+      { clientOpId: 'op-c2', storeId: 'default', door: 'two-way', kind: 'commit', createdAt: 21, ops: [{ PutNode: { id: 'c2', body: { text: chunkText } } }] },
+    ]), true);
+    assert.equal(handoffBatches.length, 2, 'two 35 KiB items must split into 2 <=64 KiB bridge calls');
+
+    // drainOutboxReceipts & onOutboxReceipts normalize all 5 valid statuses and drop malformed items.
+    const drained = await np.background.drainOutboxReceipts();
+    assert.deepEqual(drained.map((r) => [r.clientOpId, r.status]), [
+      ['op-ack', 'acked'],
+      ['op-cf', 'conflict'],
+      ['op-fail', 'failed'],
+      ['op-unk', 'unknown'],
+      ['op-nf', 'not_found'],
+      ['op-blob', 'acked'],
+    ]);
+    assert.equal(drained[0]!.deduped, true);
+    assert.equal(drained[0]!.seq, 42);
+    assert.equal(drained[5]!.blobId, 'a'.repeat(64));
+
+    const pushed: unknown[] = [];
+    const offRcpts = np.background.onOutboxReceipts((list) => pushed.push(list));
+    for (const fn of rcptListeners) {
+      fn([{ clientOpId: 'op-live', storeId: 'default', kind: 'commit', status: 'acked', deduped: false, seq: 50, settledAtMs: 2000 }]);
+      fn([{ clientOpId: 'bad!', storeId: 'default', kind: 'commit', status: 'acked', deduped: false, settledAtMs: 2001 }]);
+    }
+    offRcpts();
+    assert.equal(pushed.length, 1);
+
+    // Older N-1 native ImpHost lacking drainOutboxReceipts/onOutboxReceipts degrades cleanly.
+    const nMinus1 = createPlatformAdapter({
+      host: Object.freeze({
+        ...fake.host,
+        background: { handoffOutbox: async () => true },
+      }),
+      window: null, document: null, navigator: null,
+    });
+    assert.deepEqual(await nMinus1.background.drainOutboxReceipts(), []);
+    const offOld = nMinus1.background.onOutboxReceipts(() => { throw new Error('must not fire'); });
+    offOld();
+
+    // Capability gating: background.delta_v1-only withholds drainOutboxReceipts/onOutboxReceipts.
+    const deltaOnly = createPlatformAdapter({
+      host: Object.freeze({
+        ...host,
+        capabilities: new Set(['background.delta_v1']),
+      }),
+      window: null, document: null, navigator: null,
+    });
+    assert.deepEqual(await deltaOnly.background.drainOutboxReceipts(), []);
+  });
+
+  it('normalizes Option B StagedDeltaRecord extensions (camel/snake, <=256 KiB UTF-8 stagedSyncJson) while preserving N-1 legacy records', () => {
+    const base = {
+      v: 1,
+      instance_id: 'inst_1',
+      principal_hash: 'ph_1',
+      store_id: 'default',
+      store_uid: 'uid_1',
+      schema_version: 2,
+      since_seq: 10,
+      head_seq: 20,
+      events_floor_seq: 1,
+      resync_required: false,
+      badges: { unread: 2, mentions: 1, waiting: 0, decide: 0 },
+      messages: [],
+      threads: [],
+      inbox: [],
+      brief: [],
+    };
+    // N-1 legacy record without events/fences/stagedSyncJson normalizes unchanged.
+    const legacy = normalizeStagedDelta(base);
+    assert.ok(legacy);
+    assert.equal('events' in legacy, false);
+    assert.equal('revEpoch' in legacy, false);
+    assert.equal('aclEpoch' in legacy, false);
+    assert.equal('viewerScope' in legacy, false);
+    assert.equal('stagedSyncJson' in legacy, false);
+
+    // Snake_case and camelCase Option B fields normalize cleanly, capping events to 100 objects.
+    const syncJson = JSON.stringify({ v: 1, eventsPage: { head_seq: 20, events: [] } });
+    const events120 = Array.from({ length: 120 }, (_, i) => ({ seq: i + 1, kind: 'node.put' }));
+    const snake = normalizeStagedDelta({
+      ...base,
+      rev_epoch: ' ep_abc ',
+      acl_epoch: 7,
+      viewer_scope: ' vs_alice ',
+      events: [...events120, 'bad-non-obj', null],
+      staged_sync_json: syncJson,
+    });
+    assert.ok(snake);
+    assert.equal(snake.revEpoch, 'ep_abc');
+    assert.equal(snake.aclEpoch, 7);
+    assert.equal(snake.viewerScope, 'vs_alice');
+    assert.equal(snake.events?.length, 100);
+    assert.equal(snake.stagedSyncJson, syncJson);
+
+    const camel = normalizeStagedDelta({
+      ...base,
+      revEpoch: 'ep_camel',
+      aclEpoch: 0,
+      viewerScope: 'vs_bob',
+      stagedSyncJson: syncJson,
+    });
+    assert.ok(camel);
+    assert.equal(camel.revEpoch, 'ep_camel');
+    assert.equal(camel.aclEpoch, 0);
+    assert.equal(camel.viewerScope, 'vs_bob');
+    assert.equal(camel.stagedSyncJson, syncJson);
+
+    // Oversized stagedSyncJson (> 262,144 ASCII chars or > 262,144 UTF-8 multi-byte bytes) or blank is
+    // stripped without discarding the valid base StagedDeltaRecord.
+    const overAscii = normalizeStagedDelta({ ...base, staged_sync_json: 'a'.repeat(262_145) });
+    assert.ok(overAscii);
+    assert.equal(overAscii.headSeq, 20);
+    assert.equal(overAscii.stagedSyncJson, undefined);
+
+    // 100,000 3-byte UTF-8 chars = 300,000 bytes (> 262,144 B) even though .length <= 262,144.
+    const overUtf8 = normalizeStagedDelta({ ...base, stagedSyncJson: '\u2603'.repeat(100_000) });
+    assert.ok(overUtf8);
+    assert.equal(overUtf8.headSeq, 20);
+    assert.equal(overUtf8.stagedSyncJson, undefined);
+
+    const blankSync = normalizeStagedDelta({ ...base, stagedSyncJson: '   ' });
+    assert.ok(blankSync);
+    assert.equal(blankSync.stagedSyncJson, undefined);
+
+    const badAcl = normalizeStagedDelta({ ...base, acl_epoch: -1 });
+    assert.ok(badAcl);
+    assert.equal(badAcl.aclEpoch, undefined);
+  });
+
+  it('validates deep-link route.store strictly and never widens clearStagedDeltas to a full-pairing wipe', async () => {
+    const invalidStores: readonly unknown[] = [
+      '', '   ', 'all', 'ALL', 'Team-Core', ' team-core ', '../x', '.a', '-a', 'a'.repeat(65), 123, {}, [],
+    ];
+    const validStores = ['team-core', 'default', 'a', 'a.b_c-1', 'a'.repeat(64)] as const;
+    for (const s of validStores) assert.equal(isValidSpaceId(s), true, `expected valid: ${s}`);
+    for (const s of [null, undefined, ...invalidStores]) assert.equal(isValidSpaceId(s), false, `expected invalid: ${JSON.stringify(s)}`);
+
+    const fake = makeFakeHost(['lifecycle.v1', 'background.delta_v1']);
+    const clearCalls: unknown[][] = [];
+    const host = Object.freeze({
+      ...fake.host,
+      background: {
+        clearStagedDeltas: async (...args: unknown[]) => { clearCalls.push(args); },
+      },
+    });
+    const p = createPlatformAdapter({ host, window: null, document: null, navigator: null });
+    const routes: DeepLinkRoute[] = [];
+    p.lifecycle.onDeepLink((r) => routes.push(r));
+    const emit = (r: unknown): void => { for (const fn of fake.listeners.deepLink) fn(r); };
+
+    emit({ view: 'chat', store: undefined });
+    emit({ view: 'tasks', store: null, channel: 'ops' });
+    for (const store of validStores) {
+      emit({ view: 'chat', store, channel: 'main', thread: 't-1' });
+    }
+    for (const store of invalidStores) {
+      emit({ view: 'chat', store, channel: 'main', thread: 't-bad' });
+    }
+
+    assert.equal(routes.length, 2 + validStores.length);
+    assert.deepEqual(routes[0], { view: 'chat' });
+    assert.equal('store' in routes[0]!, false);
+    assert.deepEqual(routes[1], { view: 'tasks', channel: 'ops' });
+    assert.equal('store' in routes[1]!, false);
+    validStores.forEach((store, i) => {
+      assert.deepEqual(routes[2 + i], { view: 'chat', store, channel: 'main', thread: 't-1' });
+      assert.equal(Object.isFrozen(routes[2 + i]), true);
+    });
+
+    await p.background.clearStagedDeltas();
+    await p.background.clearStagedDeltas(undefined);
+    await p.background.clearStagedDeltas('team-core');
+    await p.background.clearStagedDeltas('default');
+    await p.background.clearStagedDeltas('a.b_c-1');
+    for (const bad of [null, ...invalidStores, true, () => 'team-core']) {
+      await p.background.clearStagedDeltas(bad as unknown as string);
+    }
+    assert.deepEqual(clearCalls, [[], [], ['team-core'], ['default'], ['a.b_c-1']]);
+
+    // Missing background.delta_v1 / background.v1 makes 0 host calls.
+    const noCapCalls: unknown[][] = [];
+    const noCap = createPlatformAdapter({
+      host: Object.freeze({
+        ...fake.host,
+        capabilities: new Set(['background.outbox_v1']),
+        background: { clearStagedDeltas: async (...args: unknown[]) => { noCapCalls.push(args); } },
+      }),
+      window: null, document: null, navigator: null,
+    });
+    await noCap.background.clearStagedDeltas();
+    await noCap.background.clearStagedDeltas('team-core');
+    assert.deepEqual(noCapCalls, []);
+
+    // Subframe makes 0 host calls.
+    const frameCalls: unknown[][] = [];
+    const frameWin = { top: {}, origin: 'https://imp.example.test' } as unknown as Window;
+    const fp = createPlatformAdapter({
+      host: Object.freeze({
+        ...fake.host,
+        background: { clearStagedDeltas: async (...args: unknown[]) => { frameCalls.push(args); } },
+      }),
+      window: frameWin, document: null, navigator: null,
+    });
+    await fp.background.clearStagedDeltas();
+    await fp.background.clearStagedDeltas('team-core');
+    assert.deepEqual(frameCalls, []);
   });
 });

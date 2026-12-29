@@ -1,0 +1,40 @@
+{
+  "v": 1,
+  "id": "race-board-fallback",
+  "title": "Race Leaderboard",
+  "layout": "stack",
+  "params": {
+    "scope": { "type": "string", "default": "" }
+  },
+  "capabilities": ["ui.read", "state.read:race"],
+  "sources": {
+    "summary": {
+      "read": {
+        "Nodes": {
+          "tags": ["race:summary"],
+          "limit": 20
+        }
+      },
+      "capability": "state.read:race"
+    }
+  },
+  "atoms": [
+    {
+      "kind": "text",
+      "id": "race_heading",
+      "variant": "heading",
+      "title": "Blinded Candidate Race",
+      "template": "Blinded Candidate Race · Tier-1 snapshot view"
+    },
+    {
+      "kind": "list",
+      "id": "race_summaries",
+      "source": "summary",
+      "row_key": "$row.id",
+      "primary": "$row.body.scope_id",
+      "secondary": "$row.body.protocol_ref",
+      "empty_label": "No race summaries recorded yet."
+    }
+  ]
+}
+

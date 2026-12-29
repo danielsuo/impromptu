@@ -96,6 +96,7 @@ if [[ -z "${DEMO_TOOL}" ]]; then
   TARGET_DIR="${CARGO_TARGET_DIR:-${WORK_DIR}/cargo-target}"
   cargo build \
     --manifest-path "${REPO_ROOT}/mobile/rust/Cargo.toml" \
+    --features demo \
     --bin imp-mobile-demo \
     --target-dir "${TARGET_DIR}" \
     --quiet
@@ -117,7 +118,7 @@ FIXTURE="${WORK_DIR}/repo"
 mkdir -p \
   "${FIXTURE}/mobile/ios/Config" \
   "${FIXTURE}/ui/dist" \
-  "${FIXTURE}/plugins/feed/ui/dist"
+  "${FIXTURE}/packages/feed/ui/dist"
 cat > "${FIXTURE}/Cargo.toml" <<'TOML'
 [workspace]
 members = []
@@ -135,12 +136,12 @@ printf '<!doctype html><title>Impromptu</title><div id="app"></div>\n' > "${FIXT
 printf ':root{--bg:#101418;--fg:#e8edf2}\n' > "${FIXTURE}/ui/theme.css"
 cp -f "${FIXTURE}/ui/theme.css" "${FIXTURE}/ui/dist/theme.css"
 printf 'export const boot = () => "v1";\n' > "${FIXTURE}/ui/dist/main.js"
-cat > "${FIXTURE}/plugins/feed/plugin.toml" <<'TOML'
+cat > "${FIXTURE}/packages/feed/plugin.toml" <<'TOML'
 [plugin]
 id = "feed"
 version = "0.1.0"
 TOML
-printf 'export const renderFeed = () => "feed-v1";\n' > "${FIXTURE}/plugins/feed/ui/dist/index.js"
+printf 'export const renderFeed = () => "feed-v1";\n' > "${FIXTURE}/packages/feed/ui/dist/index.js"
 
 write_fixture_asset_manifest() {
   "${PYTHON_BIN}" - "$1" <<'PY'
@@ -227,7 +228,7 @@ fi
 
 # Disallowed native/executable extensions (.wasm, .sh, .dylib) fail closed (Guideline 2.5.2).
 for bad_ext in wasm sh dylib; do
-  bad_file="${FIXTURE}/plugins/feed/ui/dist/forbidden.${bad_ext}"
+  bad_file="${FIXTURE}/packages/feed/ui/dist/forbidden.${bad_ext}"
   printf 'forbidden\n' > "${bad_file}"
   rc=0
   err="$(env IMP_UI_BUNDLE_ED25519_PRIVATE_KEY="${SEED_A}" IMP_UI_BUNDLE_PUBLIC_KEY_HEX="${PUB_A}" \
@@ -318,7 +319,7 @@ assert_ne "verify-bundle rejects unsigned bundle when public key is pinned" "0" 
 #    preserving min_app_version=0.1.0 so already-installed v0.1.0 TestFlight apps hot-reload live!
 v1_ui="$(json_get "${out1}" ui_version)"
 v1_am="$(json_get "${out1}" asset_manifest_hash)"
-printf 'export const renderFeed = () => "feed-v2-live-ota";\n' > "${FIXTURE}/plugins/feed/ui/dist/index.js"
+printf 'export const renderFeed = () => "feed-v2-live-ota";\n' > "${FIXTURE}/packages/feed/ui/dist/index.js"
 stamp_json="$("${PYTHON_BIN}" "${RELEASE_META}" stamp-export --root "${FIXTURE}" --base-ref HEAD)"
 assert_eq "plugin-only stamp version is 0.1.1" "0.1.1" "$(json_get "${stamp_json}" version)"
 assert_eq "plugin-only stamp ios_delivery is ui-only" "ui-only" "$(json_get "${stamp_json}" ios_delivery)"
@@ -368,7 +369,20 @@ if [[ -f "${REPO_ROOT}/ui/dist/asset_manifest.json" ]]; then
   assert_eq "real-repo signed OTA dry-run signed" "true" "$(json_get "${real_out}" signed)"
   "${DEMO_TOOL}" verify-bundle --dir "${REAL_SITE}/ui-bundle" --app-version "${repo_ver}" --public-key-hex "${PUB_A}" >/dev/null
   "${DEMO_TOOL}" verify-store --db "${REAL_BUNDLE}/demo.sqlite" >/dev/null
-  pass "real-repo signed OTA site + seeded demo.sqlite pass imp-mobile-demo verification"
+  "${PYTHON_BIN}" - "${REAL_SITE}/ui-bundle/ui-bundle-manifest.json" "${REPO_ROOT}" <<'PY'
+import json, pathlib, sys
+manifest = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+root = pathlib.Path(sys.argv[2])
+files = manifest["files"]
+for rel in (
+    "plugins/flywheel/ui/glance.view.json",
+    "plugins/flywheel/ui/views/flywheel.view.json",
+    "plugins/views/ui/summary.view.json",
+):
+    if (root / rel).is_file():
+        assert rel in files, f"missing declarative spec_ref in ui-bundle: {rel}"
+PY
+  pass "real-repo signed OTA site + declarative *.view.json specs + seeded demo.sqlite pass imp-mobile-demo verification"
 fi
 
 echo "=== [ota_bundle_publish_test] ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="

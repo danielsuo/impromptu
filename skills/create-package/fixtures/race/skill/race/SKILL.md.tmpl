@@ -1,0 +1,15 @@
+---
+name: race
+description: "Participate in or evaluate a blinded k-way candidate race (`race@1`) over `Store` scopes, benchmark oracles, and gated winner selection."
+tags: [race, benchmark, protocol]
+argument-hint: "<scope_id>"
+---
+
+# Blinded Candidate Race (`race@1`)
+
+1.  Read the active `race:summary` node for `<scope_id>` before submitting an entry.
+2.  Run `race_bench_run` (`door = "read"`) against your candidate snapshot and
+    record deterministic metrics in `race:entry`.
+3.  Do not inspect sibling candidates before `barrier_open == true`.
+4.  Winner selection (`race.select_winner`, `door = "one_way"`) and cancellation
+    (`race.cancel`, `door = "two_way"`) require authorized judge confirmation.

@@ -1,0 +1,15 @@
+name = "race_tool_bench"
+version = "1.0.0"
+rpc_version = 1
+handshake = true
+cmd = ["bin/race-bench"]
+
+[capabilities]
+allow = ["tools"]
+
+[[tools]]
+name = "race_bench_run"
+description = "Run a deterministic read-only benchmark harness against a candidate snapshot."
+door = "read"
+timeout_ms = 30000
+parameters = { type = "object", required = ["candidate_id", "suite"], additionalProperties = false, properties = { candidate_id = { type = "string" }, suite = { type = "string" } } }

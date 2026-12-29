@@ -1,0 +1,1542 @@
+//! End-to-end integration tests for pure domain-free `imp store --http`,
+//! `StoreBackendRegistry`, fail-closed env/file auth, and `HttpStoreBackend`
+//! over SQLite and a disposable local PostgreSQL 17 cluster.
+
+use agent_test_common as common;
+use clap::{CommandFactory, Parser};
+use impromptu::{
+    start_store_http_server, start_store_http_server_with, AgentCli, EngineCommand,
+    StoreBackendCaps, StoreBackendEntry, StoreBackendRegistry, StoreServerCliOpts,
+};
+use impromptu_store::{
+    generate_store_secret, mint_store_auth_token, ColSpec, ColType, CommitError, CommitMeta,
+    CommitOp, MemoryStoreServerOpener, Precondition, RpcStoreBackend, SqlVal, StoreBackend,
+    StoreBackendKind, StoreOpenParams, StoreRead, StoreReadResult, TableSpec, TaggedPageQuery,
+};
+use impromptu_store_http::{
+    digest_bearer_token, BearerToken, HttpEventStream, HttpStoreBackend, HttpStoreClientConfig,
+    HttpWatchOptions, LeaseAcquireRequest, LeaseReleaseRequest, LeaseRenewRequest, QueryRequest,
+    ReadProjectionOpts, ReadRequest, ReconnectBackoff, SseMessage, TableRevsRequest,
+    PRINCIPAL_HEADER,
+};
+use reqwest::header::{self, HeaderValue};
+use reqwest::{Client, Method, StatusCode};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const ALICE: &str = "human:alice";
+const ALPHA: &str = "agent:alpha";
+const VIEWER: &str = "human:viewer";
+const HMAC_BOT: &str = "agent:hmacbot";
+
+const ALICE_TOKEN: &str = "tok-s1b-alice-owner-9182";
+const ALPHA_TOKEN: &str = "tok-s1b-alpha-peer-7364";
+const VIEWER_TOKEN: &str = "tok-s1b-viewer-ro-5510";
+const VIEWER_TOKEN_ENV: &str = "IMP_TEST_S1B_VIEWER_TOKEN";
+const HMAC_SCOPE: &str = "s1b-store-scope";
+const ALLOWED_ORIGIN: &str = "https://ui.example.com";
+
+fn isolated_imp_cmd(home: &Path, state_home: &Path) -> Command {
+    let mut cmd = common::agent_cmd(home, state_home);
+    for key in ["DATABASE_URL", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"] {
+        cmd.env_remove(key);
+    }
+    cmd
+}
+
+struct SpawnedStore {
+    child: Child,
+    base_url: String,
+    banner: Value,
+    banner_line: String,
+    stderr_path: PathBuf,
+}
+
+impl SpawnedStore {
+    fn spawn(
+        home: &Path,
+        state_home: &Path,
+        stderr_path: PathBuf,
+        args: &[&str],
+        envs: &[(&str, &str)],
+    ) -> Result<Self, String> {
+        let stderr_file =
+            fs::File::create(&stderr_path).map_err(|e| format!("create stderr log: {e}"))?;
+        let mut cmd = isolated_imp_cmd(home, state_home);
+        cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::from(stderr_file));
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().map_err(|e| format!("spawn imp: {e}"))?;
+        let stdout = child.stdout.take().ok_or_else(|| "missing child stdout".to_string())?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            let res = reader.read_line(&mut line).map(|n| (n, line));
+            let _ = tx.send(res);
+        });
+        match rx.recv_timeout(Duration::from_secs(20)) {
+            Ok(Ok((n, line))) if n > 0 => {
+                let banner: Value = serde_json::from_str(line.trim()).map_err(|e| {
+                    let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
+                    format!("parse listening banner '{line}': {e} | stderr: {stderr}")
+                })?;
+                let base_url = banner["url"]
+                    .as_str()
+                    .ok_or_else(|| format!("banner missing url: {banner}"))?
+                    .to_string();
+                Ok(Self { child, base_url, banner, banner_line: line, stderr_path })
+            }
+            other => {
+                let _ = child.kill();
+                let status = child.wait().ok();
+                let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
+                Err(format!(
+                    "imp store did not emit listening banner ({other:?}, status={status:?}): {stderr}"
+                ))
+            }
+        }
+    }
+
+    fn stderr_text(&self) -> String {
+        fs::read_to_string(&self.stderr_path).unwrap_or_default()
+    }
+
+    fn stop_gracefully(&mut self) -> std::process::ExitStatus {
+        #[cfg(unix)]
+        {
+            use nix::sys::signal::{kill, Signal};
+            use nix::unistd::Pid;
+            let _ = kill(Pid::from_raw(self.child.id() as i32), Signal::SIGTERM);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self.child.kill();
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = self.child.try_wait().expect("try_wait imp store") {
+                return status;
+            }
+            if Instant::now() >= deadline {
+                let _ = self.child.kill();
+                return self.child.wait().expect("wait killed imp store");
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+}
+
+impl Drop for SpawnedStore {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+struct AuthFixture {
+    config_path: PathBuf,
+    hmac_secret: [u8; 32],
+    hmac_bot_token: String,
+    wrong_scope_token: String,
+}
+
+fn write_auth_fixture(dir: &Path) -> AuthFixture {
+    let hmac_secret = generate_store_secret().expect("generate hmac secret");
+    let secret_file = dir.join("hmac.secret");
+    fs::write(&secret_file, format!("{}\n", hex::encode(hmac_secret))).expect("write hmac secret");
+
+    let alpha_file = dir.join("alpha.token");
+    fs::write(&alpha_file, format!("{ALPHA_TOKEN}\n")).expect("write alpha token");
+
+    let alice_digest = hex::encode(digest_bearer_token(ALICE_TOKEN).expect("digest alice"));
+    let config_path = dir.join("auth.toml");
+    let toml_body = format!(
+        r#"instance_id = "inst_s1b_test_01"
+
+[hmac]
+secret_file = "hmac.secret"
+auth_scope = "{HMAC_SCOPE}"
+default_scope = "peer"
+
+[[tokens]]
+principal = "{ALICE}"
+scope = "owner"
+digest_sha256 = "{alice_digest}"
+
+[[tokens]]
+principal = "{ALPHA}"
+scope = "peer"
+token_file = "alpha.token"
+device_id = "dev-alpha"
+
+[[tokens]]
+principal = "{VIEWER}"
+scope = "read_only"
+token_env = "{VIEWER_TOKEN_ENV}"
+"#
+    );
+    fs::write(&config_path, toml_body).expect("write auth.toml");
+
+    let hmac_bot_token =
+        mint_store_auth_token(&hmac_secret, Some(HMAC_SCOPE), HMAC_BOT).expect("mint hmac token");
+    let wrong_scope_token = mint_store_auth_token(&hmac_secret, Some("other-scope"), HMAC_BOT)
+        .expect("mint wrong-scope token");
+
+    AuthFixture { config_path, hmac_secret, hmac_bot_token, wrong_scope_token }
+}
+
+fn write_fast_http_config(dir: &Path) -> PathBuf {
+    let cfg = dir.join("store.toml");
+    // Deliberately include an invalid `[models]` section to prove `imp store --http`
+    // performs subsystem-scoped boot without loading `AgentServices` or model config.
+    fs::write(
+        &cfg,
+        "[models]\nretry = \"invalid\"\n\n[store.http]\nsse_catchup_poll_ms = 100\nsse_heartbeat_ms = 500\n",
+    )
+    .expect("write store.toml");
+    cfg
+}
+
+fn http_client() -> Client {
+    Client::builder().timeout(Duration::from_secs(10)).build().expect("build reqwest client")
+}
+
+fn connect_backend(base_url: &str, failover: &[String], token: &str) -> HttpStoreBackend {
+    let mut cfg =
+        HttpStoreClientConfig::new(base_url, BearerToken::new(token).expect("valid bearer token"));
+    cfg.failover_urls = failover.to_vec();
+    cfg.connect_timeout = Duration::from_secs(2);
+    cfg.request_timeout = Duration::from_secs(5);
+    cfg.sse_idle_timeout = Duration::from_secs(5);
+    cfg.max_retries = 6;
+    cfg.backoff = ReconnectBackoff { initial_ms: 25, max_ms: 150, jitter_ratio: 0.0 };
+    HttpStoreBackend::connect(cfg).expect("connect HttpStoreBackend")
+}
+
+fn put_node(id: &str, tags: &[&str], owner: &str, body: Value) -> CommitOp {
+    CommitOp::PutNode {
+        id: Some(id.to_string()),
+        tags: tags.iter().map(|t| (*t).to_string()).collect(),
+        owner: owner.to_string(),
+        body,
+    }
+}
+
+async fn next_non_heartbeat(stream: &mut HttpEventStream) -> SseMessage {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let msg = tokio::time::timeout_at(deadline, stream.recv())
+            .await
+            .expect("timed out waiting for SSE message")
+            .expect("SSE stream ended unexpectedly");
+        if !matches!(msg, SseMessage::Heartbeat { .. }) {
+            return msg;
+        }
+    }
+}
+
+async fn run_full_http_e2e_and_rolling_restart(
+    label: &str,
+    mut rep_a: SpawnedStore,
+    mut rep_b: SpawnedStore,
+    auth: &AuthFixture,
+    expected_backend: &str,
+) {
+    assert_eq!(rep_a.banner["event"], "listening", "{label}");
+    assert_eq!(rep_a.banner["role"], "store", "{label}");
+    assert_eq!(rep_a.banner["backend"], expected_backend, "{label}");
+    assert!(rep_a.banner.get("dialect").is_none(), "{label}: no dialect");
+    assert_eq!(rep_a.banner["pure_store"], true, "{label}");
+    assert_eq!(rep_a.banner["auth_configured"], true, "{label}");
+
+    let raw = http_client();
+    let url_a = rep_a.base_url.clone();
+    let url_b = rep_b.base_url.clone();
+
+    // 1. Public probes, discovery, and zero UI serving.
+    let hz: Value = raw
+        .get(format!("{url_a}/healthz"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hz["ok"], true, "{label}");
+
+    let rz: Value = raw
+        .get(format!("{url_a}/readyz"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rz["ok"], true, "{label}");
+    assert_eq!(rz["store_ok"], true, "{label}");
+
+    let hello: Value = raw
+        .get(format!("{url_a}/api/hello"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hello["role"], "store", "{label}");
+    assert_eq!(hello["protocol_version"], 2, "{label}");
+    assert_eq!(hello["instance_id"], "inst_s1b_test_01", "{label}");
+    assert_eq!(hello["ui_version"], "none", "{label}");
+
+    let root_resp = raw.get(format!("{url_a}/")).send().await.unwrap();
+    assert_eq!(root_resp.status(), StatusCode::NOT_FOUND, "{label}: no UI");
+
+    // 2. CORS allowlist (strict Bearer-only).
+    let cors_ok = raw
+        .request(Method::OPTIONS, format!("{url_a}/api/v1/read"))
+        .header(header::ORIGIN, ALLOWED_ORIGIN)
+        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+        .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "authorization, content-type")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        cors_ok.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+        Some(&HeaderValue::from_static(ALLOWED_ORIGIN)),
+        "{label}"
+    );
+    let cors_bad = raw
+        .request(Method::OPTIONS, format!("{url_a}/api/v1/read"))
+        .header(header::ORIGIN, "https://evil.example.com")
+        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+        .send()
+        .await
+        .unwrap();
+    assert!(cors_bad.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none(), "{label}");
+
+    // 3. Fail-closed 401/403 across digest, token_file, token_env, and HMAC auth.
+    assert_eq!(
+        raw.get(format!("{url_a}/api/auth/status")).send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED,
+        "{label}: missing auth"
+    );
+    assert_eq!(
+        raw.get(format!("{url_a}/api/auth/status"))
+            .bearer_auth("wrong-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED,
+        "{label}: wrong token"
+    );
+    assert_eq!(
+        raw.get(format!("{url_a}/api/auth/status"))
+            .bearer_auth(&auth.wrong_scope_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED,
+        "{label}: wrong HMAC scope"
+    );
+    let hmac_status: Value = raw
+        .get(format!("{url_a}/api/auth/status"))
+        .bearer_auth(&auth.hmac_bot_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hmac_status["principal"], HMAC_BOT, "{label}");
+
+    // Spoofed principal header -> 403.
+    assert_eq!(
+        raw.get(format!("{url_a}/api/auth/status"))
+            .bearer_auth(ALPHA_TOKEN)
+            .header(PRINCIPAL_HEADER, ALICE)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN,
+        "{label}: spoofed principal"
+    );
+    // Agent peer on owner-only admin export -> 403; human owner -> 200.
+    assert_eq!(
+        raw.post(format!("{url_a}/api/v1/admin/export"))
+            .bearer_auth(ALPHA_TOKEN)
+            .json(&json!({"op": "manifest"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN,
+        "{label}: agent admin export"
+    );
+    assert_eq!(
+        raw.post(format!("{url_a}/api/v1/admin/export"))
+            .bearer_auth(ALICE_TOKEN)
+            .json(&json!({"op": "manifest"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK,
+        "{label}: owner admin export"
+    );
+    // Read-only viewer can read (200) but cannot commit (403).
+    assert_eq!(
+        raw.get(format!("{url_a}/api/auth/status"))
+            .bearer_auth(VIEWER_TOKEN)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK,
+        "{label}: viewer status"
+    );
+    assert_eq!(
+        raw.post(format!("{url_a}/api/v1/commit"))
+            .bearer_auth(VIEWER_TOKEN)
+            .json(&json!({
+                "ops": [put_node("msg-ro", &["message"], VIEWER, json!({"text": "nope"}))]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN,
+        "{label}: viewer commit"
+    );
+
+    // 4. HttpStoreBackend: pure domain-free Store (arbitrary node kinds/tags accepted),
+    //    CAS commit, and client_op_id dedupe.
+    let alice_fo = connect_backend(&url_a, std::slice::from_ref(&url_b), ALICE_TOKEN);
+    let alpha_a = connect_backend(&url_a, &[], ALPHA_TOKEN);
+    assert_eq!(alice_fo.hello().unwrap().role.as_str(), "store", "{label}");
+    assert_eq!(alice_fo.hello().unwrap().protocol_version, 2, "{label}");
+    assert_eq!(alice_fo.auth_status().unwrap().principal.as_str(), ALICE, "{label}");
+
+    // Pure `imp store --http` does not enforce domain GraphSchemaRegistry or swarm rules.
+    alpha_a
+        .commit_with_meta(
+            ALPHA,
+            &[],
+            &[put_node(
+                "custom-free-1",
+                &["unregistered_widget", "user_channel"],
+                ALPHA,
+                json!({"x": 1}),
+            )],
+            &CommitMeta::default(),
+        )
+        .unwrap_or_else(|e| panic!("{label}: pure store must accept arbitrary kinds/tags: {e}"));
+
+    let cas_pre = [Precondition::NodeVersion { id: "msg-cas".to_string(), expected: 0 }];
+    let cas_op = [put_node("msg-cas", &["message", "s1b_tag"], ALICE, json!({"text": "hello"}))];
+    let c1 = alice_fo
+        .commit_with_meta(ALICE, &cas_pre, &cas_op, &CommitMeta::with_client_op_id("s1b-op-1"))
+        .unwrap_or_else(|e| panic!("{label}: initial CAS commit: {e}"));
+    assert!(!c1.deduped, "{label}");
+
+    // Same client_op_id + same payload -> idempotent dedupe.
+    let c1_dup = alice_fo
+        .commit_with_meta(ALICE, &cas_pre, &cas_op, &CommitMeta::with_client_op_id("s1b-op-1"))
+        .unwrap_or_else(|e| panic!("{label}: dedupe commit: {e}"));
+    assert!(c1_dup.deduped, "{label}");
+    assert_eq!(c1_dup.head_seq, c1.head_seq, "{label}");
+
+    // Same client_op_id + different payload -> rejected.
+    let c1_mismatch = alice_fo.commit_with_meta(
+        ALICE,
+        &cas_pre,
+        &[put_node("msg-cas", &["message"], ALICE, json!({"text": "mutated"}))],
+        &CommitMeta::with_client_op_id("s1b-op-1"),
+    );
+    assert!(c1_mismatch.is_err(), "{label}: mismatched dedupe payload");
+
+    // Stale CAS precondition with fresh op -> Conflict.
+    let stale = alice_fo.commit_with_meta(
+        ALICE,
+        &cas_pre,
+        &[put_node("msg-cas", &["message"], ALICE, json!({"text": "stale"}))],
+        &CommitMeta::default(),
+    );
+    assert!(
+        matches!(stale, Err(CommitError::PreconditionFailed(_))),
+        "{label}: expected PreconditionFailed, got {stale:?}"
+    );
+
+    // 5. read, query, table_revs + 304 Not Modified ETags.
+    match alice_fo.read(StoreRead::Node { id: "msg-cas".to_string() }).unwrap() {
+        StoreReadResult::Node(Some(n)) => assert_eq!(n.body["text"], "hello", "{label}"),
+        other => panic!("{label}: unexpected read result: {other:?}"),
+    }
+    let page = alice_fo
+        .query_tagged_page(&TaggedPageQuery { tag: "s1b_tag".to_string(), ..Default::default() })
+        .unwrap();
+    assert_eq!(page.items.len(), 1, "{label}");
+    assert_eq!(page.items[0].node.id, "msg-cas", "{label}");
+
+    let table_spec = TableSpec {
+        name: "s1b_kv".to_string(),
+        primary_key: "k".to_string(),
+        columns: vec![ColSpec::new("k", ColType::Text), ColSpec::new("v", ColType::Text)],
+        indexes: Vec::new(),
+        versioned: false,
+    };
+    alice_fo.ensure_table_spec(&table_spec).unwrap();
+    let rev0 =
+        alice_fo.table_revs(&["s1b_kv".to_string()]).unwrap().expect("backend supports table_revs")
+            ["s1b_kv"];
+    let mut vals = BTreeMap::new();
+    vals.insert("v".to_string(), SqlVal::Text("one".to_string()));
+    alice_fo
+        .commit_with_meta(
+            ALICE,
+            &[],
+            &[CommitOp::TablePut {
+                table: "s1b_kv".to_string(),
+                pk: SqlVal::Text("a".to_string()),
+                values: vals,
+                actor: ALICE.to_string(),
+                silent: false,
+            }],
+            &CommitMeta::default(),
+        )
+        .unwrap();
+    let rev1 =
+        alice_fo.table_revs(&["s1b_kv".to_string()]).unwrap().expect("backend supports table_revs")
+            ["s1b_kv"];
+    assert!(rev1 > rev0, "{label}: expected rev1 ({rev1}) > rev0 ({rev0})");
+
+    let read_body = ReadRequest::Read {
+        read: StoreRead::Node { id: "msg-cas".to_string() },
+        opts: ReadProjectionOpts::default(),
+    };
+    let query_body = QueryRequest::TaggedPage {
+        query: TaggedPageQuery { tag: "s1b_tag".to_string(), ..Default::default() },
+        opts: ReadProjectionOpts::default(),
+    };
+    let revs_body = TableRevsRequest { tables: vec!["s1b_kv".to_string()] };
+    for (path, payload) in [
+        ("/api/v1/read", serde_json::to_value(&read_body).unwrap()),
+        ("/api/v1/query", serde_json::to_value(&query_body).unwrap()),
+        ("/api/v1/table_revs", serde_json::to_value(&revs_body).unwrap()),
+    ] {
+        let first = raw
+            .post(format!("{url_a}{path}"))
+            .bearer_auth(ALICE_TOKEN)
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK, "{label}: {path} first");
+        let etag = first
+            .headers()
+            .get(header::ETAG)
+            .unwrap_or_else(|| panic!("{label}: missing ETag on {path}"))
+            .to_str()
+            .unwrap()
+            .to_string();
+        let second = raw
+            .post(format!("{url_a}{path}"))
+            .bearer_auth(ALICE_TOKEN)
+            .header(header::IF_NONE_MATCH, &etag)
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::NOT_MODIFIED, "{label}: {path} 304");
+    }
+
+    // 6. Blobs (put/head/get + 304 ETag) and fenced leases (acquire/renew/release).
+    let blob_bytes = b"impromptu-s1b-blob-payload";
+    let blob_meta = alice_fo
+        .put_blob(blob_bytes, Some("text/plain"))
+        .unwrap_or_else(|e| panic!("{label}: put_blob: {e}"));
+    assert!(blob_meta.created, "{label}");
+    let head = alice_fo.head_blob(&blob_meta.sha256).unwrap().expect("blob head");
+    assert_eq!(head.size_bytes, Some(blob_bytes.len() as u64), "{label}");
+    assert_eq!(
+        alice_fo.get_blob(&blob_meta.sha256).unwrap().as_deref(),
+        Some(blob_bytes.as_slice()),
+        "{label}"
+    );
+    let blob_304 = raw
+        .get(format!("{url_a}/api/v1/blobs/{}", blob_meta.sha256))
+        .bearer_auth(ALICE_TOKEN)
+        .header(header::IF_NONE_MATCH, format!("\"{}\"", blob_meta.sha256))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blob_304.status(), StatusCode::NOT_MODIFIED, "{label}");
+
+    let acq = alpha_a
+        .acquire_lease(&LeaseAcquireRequest {
+            namespace: "worker".to_string(),
+            key: "slot-1".to_string(),
+            holder_boot_id: "boot_alpha_1".to_string(),
+            ttl_ms: Some(30_000),
+        })
+        .unwrap_or_else(|e| panic!("{label}: acquire_lease: {e}"));
+    assert_eq!(acq.lease.fencing_token, 1, "{label}");
+    let ren = alpha_a
+        .renew_lease(&LeaseRenewRequest {
+            namespace: "worker".to_string(),
+            key: "slot-1".to_string(),
+            holder_boot_id: "boot_alpha_1".to_string(),
+            fencing_token: acq.lease.fencing_token,
+            ttl_ms: Some(45_000),
+        })
+        .unwrap_or_else(|e| panic!("{label}: renew_lease: {e}"));
+    assert_eq!(ren.lease.fencing_token, 1, "{label}");
+    let rel = alpha_a
+        .release_lease(&LeaseReleaseRequest {
+            namespace: "worker".to_string(),
+            key: "slot-1".to_string(),
+            holder_boot_id: "boot_alpha_1".to_string(),
+            fencing_token: ren.lease.fencing_token,
+            complete: true,
+        })
+        .unwrap_or_else(|e| panic!("{label}: release_lease: {e}"));
+    assert!(rel.completed, "{label}");
+
+    // 7. Last-Event-ID SSE streaming + rolling restart failover (A -> B).
+    let base_seq = match alice_fo.read(StoreRead::HeadSeq).unwrap() {
+        StoreReadResult::HeadSeq(s) => s,
+        other => panic!("{label}: unexpected HeadSeq: {other:?}"),
+    };
+    let mut sse = alice_fo
+        .watch_events(HttpWatchOptions { since_seq: Some(base_seq), ..Default::default() })
+        .unwrap();
+    assert!(
+        matches!(next_non_heartbeat(&mut sse).await, SseMessage::Hello(_)),
+        "{label}: expected initial SSE hello"
+    );
+
+    let m1 = alice_fo
+        .commit_with_meta(
+            ALICE,
+            &[],
+            &[put_node("sse-1", &["message"], ALICE, json!({"text": "1"}))],
+            &CommitMeta::with_client_op_id("s1b-sse-1"),
+        )
+        .unwrap();
+    let mut seen = Vec::new();
+    while seen.is_empty() {
+        match next_non_heartbeat(&mut sse).await {
+            SseMessage::Hello(_) => {}
+            SseMessage::Event(ev) => seen.push(ev.target),
+            other => panic!("{label}: unexpected SSE msg before restart: {other:?}"),
+        }
+    }
+    assert_eq!(seen, vec!["sse-1"], "{label}");
+
+    // Gracefully stop replica A while replica B serves the same backing Store.
+    drop(alpha_a);
+    let exit_a = tokio::task::spawn_blocking(move || {
+        let status = rep_a.stop_gracefully();
+        (status, rep_a.banner_line.clone(), rep_a.stderr_text())
+    })
+    .await
+    .unwrap();
+    assert!(
+        exit_a.0.success(),
+        "{label}: replica A did not exit cleanly on SIGTERM: {:?} | stderr: {}",
+        exit_a.0,
+        exit_a.2
+    );
+
+    let alice_b = connect_backend(&url_b, &[], ALICE_TOKEN);
+    alice_b
+        .commit_with_meta(
+            ALICE,
+            &[],
+            &[put_node("sse-2", &["message"], ALICE, json!({"text": "2"}))],
+            &CommitMeta::with_client_op_id("s1b-sse-2"),
+        )
+        .unwrap();
+    alice_fo
+        .commit_with_meta(
+            ALICE,
+            &[],
+            &[put_node("sse-3", &["message"], ALICE, json!({"text": "3"}))],
+            &CommitMeta::with_client_op_id("s1b-sse-3"),
+        )
+        .unwrap();
+
+    while seen.len() < 3 {
+        match next_non_heartbeat(&mut sse).await {
+            SseMessage::Hello(_) => {}
+            SseMessage::Event(ev) => seen.push(ev.target),
+            other => panic!("{label}: unexpected SSE msg after failover: {other:?}"),
+        }
+    }
+    assert_eq!(seen, vec!["sse-1", "sse-2", "sse-3"], "{label}");
+
+    // Explicit `Last-Event-ID` header replay against replica B skips `sse-1`.
+    let mut replay_resp = raw
+        .get(format!("{url_b}/api/v1/events"))
+        .bearer_auth(ALICE_TOKEN)
+        .header("last-event-id", m1.head_seq.to_string())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let mut replay_buf = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !replay_buf.contains("\"sse-3\"") {
+        let chunk = tokio::time::timeout_at(deadline, replay_resp.chunk())
+            .await
+            .expect("Last-Event-ID replay timeout")
+            .expect("read SSE chunk")
+            .expect("SSE replay closed early");
+        replay_buf.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    assert!(!replay_buf.contains("\"sse-1\""), "{label}: {replay_buf}");
+    assert!(replay_buf.contains("\"sse-2\""), "{label}: {replay_buf}");
+    assert!(replay_buf.contains("\"sse-3\""), "{label}: {replay_buf}");
+    drop(replay_resp);
+
+    // Durable dedupe + blob survived rolling restart onto replica B.
+    let c1_after = alice_b
+        .commit_with_meta(ALICE, &cas_pre, &cas_op, &CommitMeta::with_client_op_id("s1b-op-1"))
+        .unwrap();
+    assert!(c1_after.deduped, "{label}: dedupe survived restart");
+    assert_eq!(
+        alice_b.get_blob(&blob_meta.sha256).unwrap().as_deref(),
+        Some(blob_bytes.as_slice()),
+        "{label}: blob survived restart"
+    );
+
+    // 7b. Pure domain-free `imp store --http` mounts ZERO swarm projections (all 5 return 404).
+    for ep in ["channels", "feed?channel=main", "thread?thread_id=msg-cas", "tasks", "agents"] {
+        let r = raw
+            .get(format!("{url_b}/api/v1/projections/{ep}"))
+            .bearer_auth(ALICE_TOKEN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status(),
+            StatusCode::NOT_FOUND,
+            "{label}: pure store must return 404 for /api/v1/projections/{ep}"
+        );
+    }
+
+    drop(sse);
+    drop(alice_fo);
+    drop(alice_b);
+    let exit_b = tokio::task::spawn_blocking(move || {
+        let status = rep_b.stop_gracefully();
+        (status, rep_b.banner_line.clone(), rep_b.stderr_text())
+    })
+    .await
+    .unwrap();
+    assert!(
+        exit_b.0.success(),
+        "{label}: replica B did not exit cleanly: {:?} | stderr: {}",
+        exit_b.0,
+        exit_b.2
+    );
+
+    // 8. Zero secret leakage in stdout banners or stderr logs.
+    let hmac_hex = hex::encode(auth.hmac_secret);
+    for text in [&exit_a.1, &exit_a.2, &exit_b.1, &exit_b.2] {
+        for secret in [
+            ALICE_TOKEN,
+            ALPHA_TOKEN,
+            VIEWER_TOKEN,
+            hmac_hex.as_str(),
+            auth.hmac_bot_token.as_str(),
+        ] {
+            assert!(!text.contains(secret), "{label}: leaked secret in logs");
+        }
+    }
+}
+
+#[tokio::test] // allow_core_test
+async fn cli_parsing_and_argv_secret_rejection() {
+    let root = AgentCli::command();
+    assert!(root.find_subcommand("swarm").is_none());
+    assert!(root.find_subcommand("store").is_some());
+
+    let parsed = AgentCli::try_parse_from([
+        "imp",
+        "--store",
+        "/tmp/s.db",
+        "store",
+        "--http",
+        "127.0.0.1:7710",
+        "--backend",
+        "sqlite",
+        "--auth-token-env",
+        "MY_STORE_TOK",
+        "--cors-origin",
+        "https://a.example",
+        "--cors-origin",
+        "https://b.example",
+    ])
+    .expect("parse imp store --http");
+    let EngineCommand::Store(ref args) = *parsed.command.as_ref().unwrap() else {
+        panic!("expected EngineCommand::Store");
+    };
+    assert_eq!(args.http.as_deref(), Some("127.0.0.1:7710"));
+    assert_eq!(args.auth_token_env.as_deref(), Some("MY_STORE_TOK"));
+    assert_eq!(args.cors_origins, ["https://a.example", "https://b.example"]);
+    assert!(args.as_cli_opts(&parsed.opts).pure_store());
+
+    // `--dialect` was removed (Option B: `imp store --http` is pure domain-free).
+    assert!(
+        AgentCli::try_parse_from(["imp", "store", "--http", "127.0.0.1:0", "--dialect", "swarm",])
+            .is_err(),
+        "--dialect flag must be rejected"
+    );
+
+    // Legacy --listen and stdio stay strictly `pure_store = false`.
+    assert!(!StoreServerCliOpts { listen: Some(Path::new("/tmp/s.sock")), ..Default::default() }
+        .pure_store());
+    assert!(!StoreServerCliOpts::default().pure_store());
+
+    // Raw token flags are rejected by clap.
+    for flag in ["--auth-token", "--bearer-token", "--token", "--hmac-secret"] {
+        assert!(
+            AgentCli::try_parse_from(["imp", "store", "--http", "127.0.0.1:0", flag, "secret"])
+                .is_err(),
+            "raw token flag {flag} must be rejected"
+        );
+    }
+
+    // Embedded passwords in --database-url and --store fail closed and are redacted in Debug.
+    let reg = StoreBackendRegistry::with_defaults();
+    let pw = "s3cr3t_pw_999";
+    for bad_url in [
+        format!("postgres://user:{pw}@127.0.0.1:5432/db"),
+        format!("postgresql://user:{pw}@localhost/db"),
+        format!("postgres://user@localhost/db?password={pw}"),
+    ] {
+        let cli = AgentCli::try_parse_from([
+            "imp",
+            "store",
+            "--http",
+            "127.0.0.1:0",
+            "--database-url",
+            &bad_url,
+        ])
+        .unwrap();
+        let EngineCommand::Store(ref a) = *cli.command.as_ref().unwrap() else {
+            unreachable!();
+        };
+        let opts = a.as_cli_opts(&cli.opts);
+        assert!(!format!("{a:?}").contains(pw), "StoreArgs Debug leaked pw");
+        assert!(!format!("{opts:?}").contains(pw), "StoreServerCliOpts Debug leaked pw");
+        let err = reg.resolve(&opts).unwrap_err();
+        assert!(err.contains("password"), "unexpected error: {err}");
+        assert!(!err.contains(pw), "error leaked password: {err}");
+    }
+
+    let bad_store_uri = PathBuf::from(format!("postgres://user:{pw}@localhost/db"));
+    let err = reg
+        .resolve(&StoreServerCliOpts {
+            http: Some("127.0.0.1:0"),
+            store_path: Some(&bad_store_uri),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(err.contains("password") && !err.contains(pw), "{err}");
+
+    // Real CLI binary also rejects --database-url with password without echoing it.
+    let tmp = tempfile::tempdir().unwrap();
+    let out = isolated_imp_cmd(tmp.path(), &tmp.path().join("state"))
+        .args([
+            "store",
+            "--http",
+            "127.0.0.1:0",
+            "--database-url",
+            &format!("postgres://user:{pw}@127.0.0.1:5432/db"),
+        ])
+        .output()
+        .expect("run imp");
+    assert!(!out.status.success());
+    let combined =
+        format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(combined.contains("password"), "{combined}");
+    assert!(!combined.contains(pw), "CLI leaked password: {combined}");
+
+    // Accidental raw token passed to --auth-token-env is rejected and redacted.
+    let raw_tok = "tok-raw-secret-123";
+    let bad_env_opts = StoreServerCliOpts {
+        http: Some("127.0.0.1:0"),
+        backend: Some("memory"),
+        auth_token_env: Some(raw_tok),
+        ..Default::default()
+    };
+    assert!(!format!("{bad_env_opts:?}").contains(raw_tok));
+    let err = reg.resolve(&bad_env_opts).unwrap_err();
+    assert!(!err.contains(raw_tok), "error leaked raw token: {err}");
+
+    // Conflicting / HTTP-only flag combinations fail closed.
+    let cors = vec![ALLOWED_ORIGIN.to_string()];
+    let bad_cases = [
+        StoreServerCliOpts {
+            http: Some("127.0.0.1:0"),
+            listen: Some(Path::new("/tmp/s.sock")),
+            ..Default::default()
+        },
+        StoreServerCliOpts {
+            http: Some("127.0.0.1:0"),
+            auth_token_env: Some("TOK"),
+            auth_config: Some(Path::new("/tmp/a.toml")),
+            ..Default::default()
+        },
+        StoreServerCliOpts {
+            database_url: Some("postgres://u@localhost/db"),
+            database_url_file: Some(Path::new("/tmp/dsn")),
+            ..Default::default()
+        },
+        StoreServerCliOpts {
+            listen: Some(Path::new("/tmp/s.sock")),
+            auth_token_env: Some("TOK"),
+            ..Default::default()
+        },
+        StoreServerCliOpts {
+            listen: Some(Path::new("/tmp/s.sock")),
+            cors_origins: &cors,
+            ..Default::default()
+        },
+    ];
+    for case in &bad_cases {
+        assert!(reg.resolve(case).is_err(), "expected error for {case:?}");
+    }
+
+    // Non-loopback bind without auth fails closed before binding.
+    let err = start_store_http_server(StoreServerCliOpts {
+        http: Some("0.0.0.0:0"),
+        backend: Some("memory"),
+        ..Default::default()
+    })
+    .await
+    .err()
+    .expect("non-loopback without auth must fail");
+    assert!(err.contains("non-loopback"), "{err}");
+
+    // Wildcard CORS origin fails closed.
+    let wild = vec!["*".to_string()];
+    let err = start_store_http_server(StoreServerCliOpts {
+        http: Some("127.0.0.1:0"),
+        backend: Some("memory"),
+        cors_origins: &wild,
+        ..Default::default()
+    })
+    .await
+    .err()
+    .expect("wildcard CORS must fail");
+    assert!(err.contains("wildcard"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // allow_core_test
+async fn store_backend_registry_resolution_and_custom_opener() {
+    let mut reg = StoreBackendRegistry::with_defaults();
+    for (raw, want) in [
+        ("sqlite", "sqlite"),
+        ("store", "sqlite"),
+        ("memory", "memory"),
+        (":memory:", "memory"),
+        ("postgres", "postgres"),
+        ("postgresql", "postgres"),
+        ("postgres_store", "postgres"),
+        ("postgres-store", "postgres"),
+        ("postgresql_store", "postgres"),
+    ] {
+        let res = reg
+            .resolve(&StoreServerCliOpts { backend: Some(raw), ..Default::default() })
+            .unwrap_or_else(|e| panic!("resolve {raw}: {e}"));
+        assert_eq!(res.kind().as_str(), want);
+    }
+
+    assert!(reg
+        .resolve(&StoreServerCliOpts {
+            backend: Some("bogus_nonexistent_backend"),
+            ..Default::default()
+        })
+        .is_err());
+    assert!(reg
+        .resolve(&StoreServerCliOpts {
+            backend: Some("sqlite"),
+            database_url: Some("postgres://u@localhost/db"),
+            ..Default::default()
+        })
+        .is_err());
+    assert!(reg
+        .resolve(&StoreServerCliOpts {
+            backend: Some("memory"),
+            scope: Some("acme"),
+            ..Default::default()
+        })
+        .is_err());
+    assert!(reg
+        .resolve(&StoreServerCliOpts {
+            database_url: Some("postgres://u@localhost/db"),
+            ..Default::default()
+        })
+        .unwrap()
+        .is_postgres());
+    assert_eq!(
+        reg.resolve(&StoreServerCliOpts {
+            http: Some("127.0.0.1:0"),
+            store_path: Some(Path::new("memory://")),
+            ..Default::default()
+        })
+        .unwrap()
+        .kind(),
+        &StoreBackendKind::Memory
+    );
+
+    // Downstream-registered StoreServerOpener entry works cleanly over --http.
+    let custom = StoreBackendEntry::from_opener(
+        StoreBackendKind::Plugin("custom_sql".to_string()),
+        "custom_sql_store",
+        ["custom-sql"],
+        StoreBackendCaps { accepts_database_url: true, accepts_scope: true },
+        |_ctx| Ok(Arc::new(MemoryStoreServerOpener)),
+    )
+    .unwrap();
+    reg.register(custom);
+
+    let running = start_store_http_server_with(
+        StoreServerCliOpts {
+            http: Some("127.0.0.1:0"),
+            backend: Some("custom-sql"),
+            store_path: Some(Path::new("memory://")),
+            scope: Some("tenant_a"),
+            ..Default::default()
+        },
+        &reg,
+    )
+    .await
+    .expect("start custom backend");
+    assert_eq!(running.backend_kind().as_str(), "custom_sql");
+    assert!(running.pure_store());
+    assert!(!running.auth_configured());
+
+    let hello: Value = http_client()
+        .get(format!("{}/api/hello", running.base_url()))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hello["role"], "store");
+    assert_eq!(hello["protocol_version"], 2);
+    running.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // allow_core_test
+async fn auth_config_validation_and_unconfigured_deny_all() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&state).unwrap();
+
+    // Unconfigured loopback server mounts DenyAllAuthBackend -> 401 on every authed route.
+    let mut srv = SpawnedStore::spawn(
+        &home,
+        &state,
+        tmp.path().join("deny.err"),
+        &["--output-format", "json", "store", "--http", "127.0.0.1:0", "--backend", "memory"],
+        &[],
+    )
+    .expect("spawn deny-all store");
+    assert_eq!(srv.banner["auth_configured"], false);
+    let raw = http_client();
+    let hello: Value = raw
+        .get(format!("{}/api/hello", srv.base_url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hello["auth_modes"], json!([]));
+    assert_eq!(
+        raw.get(format!("{}/api/auth/status", srv.base_url)).send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        raw.get(format!("{}/api/auth/status", srv.base_url))
+            .bearer_auth("anything")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(srv.stop_gracefully().success());
+
+    // Unset --auth-token-env fails closed at startup.
+    let out = isolated_imp_cmd(&home, &state)
+        .args([
+            "store",
+            "--http",
+            "127.0.0.1:0",
+            "--backend",
+            "memory",
+            "--auth-token-env",
+            "IMP_DEFINITELY_UNSET_S1B_TOKEN",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unset or empty"));
+
+    // Invalid --auth-config cases fail closed without leaking misplaced plaintext tokens.
+    let secret_val = "plain-secret-must-not-leak-42";
+    let bad_configs = [
+        ("empty.toml", "".to_string(), "must configure"),
+        (
+            "plaintext.toml",
+            format!(
+                "[[tokens]]\nprincipal = \"human:alice\"\nscope = \"owner\"\ntoken = \"{secret_val}\"\n"
+            ),
+            "unknown field",
+        ),
+        (
+            "agent_owner.toml",
+            format!(
+                "[[tokens]]\nprincipal = \"agent:bot\"\nscope = \"owner\"\ndigest_sha256 = \"{}\"\n",
+                "00".repeat(32)
+            ),
+            "cannot be granted 'owner'",
+        ),
+        (
+            "bad_digest.toml",
+            "[[tokens]]\nprincipal = \"human:alice\"\nscope = \"peer\"\ndigest_sha256 = \"not-hex\"\n"
+                .to_string(),
+            "64 hex",
+        ),
+    ];
+    for (name, body, needle) in bad_configs {
+        let p = tmp.path().join(name);
+        fs::write(&p, body).unwrap();
+        let err = start_store_http_server(StoreServerCliOpts {
+            http: Some("127.0.0.1:0"),
+            backend: Some("memory"),
+            auth_config: Some(&p),
+            ..Default::default()
+        })
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("{name} must fail"));
+        assert!(err.contains(needle), "{name}: unexpected err: {err}");
+        assert!(!err.contains(secret_val), "{name}: leaked secret: {err}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // allow_core_test
+async fn pure_store_http_is_domain_free_and_enforces_agent_peer_scope() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    let cfg = write_fast_http_config(tmp.path());
+    let cfg_s = cfg.to_string_lossy().into_owned();
+
+    // `imp store --http` with `--auth-token-env` + `--principal agent:alpha`:
+    // pure domain-free 6-primitive Store, zero swarm schemas/rules, zero swarm projections,
+    // zero AgentServices/LLM keys.
+    let db = tmp.path().join("pure.db");
+    let db_s = db.to_string_lossy().into_owned();
+    let mut srv = SpawnedStore::spawn(
+        &home,
+        &state,
+        tmp.path().join("pure.err"),
+        &[
+            "--output-format",
+            "json",
+            "--config",
+            &cfg_s,
+            "--store",
+            &db_s,
+            "--principal",
+            ALPHA,
+            "store",
+            "--http",
+            "127.0.0.1:0",
+            "--auth-token-env",
+            "IMP_TEST_AGENT_TOK",
+        ],
+        &[("IMP_TEST_AGENT_TOK", ALPHA_TOKEN)],
+    )
+    .expect("spawn pure imp store --http");
+    assert!(srv.banner.get("dialect").is_none());
+    assert_eq!(srv.banner["pure_store"], true);
+    let alpha = connect_backend(&srv.base_url, &[], ALPHA_TOKEN);
+    assert_eq!(alpha.auth_status().unwrap().principal.as_str(), ALPHA);
+    alpha
+        .commit_with_meta(
+            ALPHA,
+            &[],
+            &[put_node(
+                "w-1",
+                &["unregistered_widget", "user_channel"],
+                ALPHA,
+                json!({"ok": true}),
+            )],
+            &CommitMeta::default(),
+        )
+        .expect("pure imp store --http allows arbitrary node kinds and omits swarm rules");
+    for ep in ["channels", "feed", "thread?thread_id=w-1", "tasks", "agents"] {
+        assert_eq!(
+            http_client()
+                .get(format!("{}/api/v1/projections/{ep}", srv.base_url))
+                .bearer_auth(ALPHA_TOKEN)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND,
+            "pure imp store --http must return 404 for /api/v1/projections/{ep}"
+        );
+    }
+    // `--auth-token-env` with agent principal is clamped to `peer` (no admin export).
+    assert_eq!(
+        http_client()
+            .post(format!("{}/api/v1/admin/export", srv.base_url))
+            .bearer_auth(ALPHA_TOKEN)
+            .json(&json!({"op": "manifest"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    drop(alpha);
+    assert!(srv.stop_gracefully().success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // allow_core_test
+async fn imp_store_http_sqlite_e2e_and_rolling_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&state).unwrap();
+
+    let auth = write_auth_fixture(tmp.path());
+    let cfg = write_fast_http_config(tmp.path());
+    let db = tmp.path().join("shared.db");
+    let (auth_s, cfg_s, db_s) = (
+        auth.config_path.to_string_lossy().into_owned(),
+        cfg.to_string_lossy().into_owned(),
+        db.to_string_lossy().into_owned(),
+    );
+    let args = [
+        "--output-format",
+        "json",
+        "--config",
+        &cfg_s,
+        "--store",
+        &db_s,
+        "store",
+        "--http",
+        "127.0.0.1:0",
+        "--backend",
+        "sqlite",
+        "--auth-config",
+        &auth_s,
+        "--cors-origin",
+        ALLOWED_ORIGIN,
+    ];
+    let envs = [(VIEWER_TOKEN_ENV, VIEWER_TOKEN)];
+    let rep_a = SpawnedStore::spawn(&home, &state, tmp.path().join("a.err"), &args, &envs)
+        .expect("spawn sqlite replica A");
+    let rep_b = SpawnedStore::spawn(&home, &state, tmp.path().join("b.err"), &args, &envs)
+        .expect("spawn sqlite replica B");
+
+    run_full_http_e2e_and_rolling_restart("sqlite", rep_a, rep_b, &auth, "sqlite").await;
+}
+
+fn find_pg_bin_dir() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = std::env::var_os("IMP_TEST_PG_BIN_DIR") {
+        candidates.push(PathBuf::from(dir));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        candidates.push(PathBuf::from(home).join(".local/opt/postgresql-17.12/bin"));
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        candidates.extend(std::env::split_paths(&path));
+    }
+    candidates.into_iter().find(|d| d.join("initdb").is_file() && d.join("pg_ctl").is_file())
+}
+
+struct DisposablePgCluster {
+    pg_ctl: PathBuf,
+    data_dir: PathBuf,
+    dsn: String,
+    _tmp: tempfile::TempDir,
+}
+
+impl DisposablePgCluster {
+    fn start(pg_bin: &Path) -> Result<Self, String> {
+        let tmp = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
+        let data_dir = tmp.path().join("data");
+        let sock_dir = tmp.path().join("sock");
+        let log_file = tmp.path().join("pg.log");
+        fs::create_dir_all(&sock_dir).map_err(|e| format!("mkdir sock: {e}"))?;
+
+        let init = Command::new(pg_bin.join("initdb"))
+            .args([
+                "-D",
+                &data_dir.to_string_lossy(),
+                "-U",
+                "imp",
+                "--auth=trust",
+                "--no-sync",
+                "--encoding=UTF8",
+                "--locale=C",
+            ])
+            .output()
+            .map_err(|e| format!("run initdb: {e}"))?;
+        if !init.status.success() {
+            return Err(format!("initdb failed: {}", String::from_utf8_lossy(&init.stderr)));
+        }
+
+        let port = loop {
+            let probe =
+                std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind: {e}"))?;
+            let p = probe.local_addr().map_err(|e| format!("addr: {e}"))?.port();
+            if p != 55430 && p != 7700 && p != 7701 {
+                break p;
+            }
+        };
+
+        let pg_ctl = pg_bin.join("pg_ctl");
+        let opts = format!(
+            "-k {} -h 127.0.0.1 -p {port} -c fsync=off -c synchronous_commit=off -c max_connections=32",
+            sock_dir.to_string_lossy()
+        );
+        let start = Command::new(&pg_ctl)
+            .args([
+                "-D",
+                &data_dir.to_string_lossy(),
+                "-l",
+                &log_file.to_string_lossy(),
+                "-w",
+                "-t",
+                "15",
+                "-o",
+                &opts,
+                "start",
+            ])
+            .output()
+            .map_err(|e| format!("run pg_ctl start: {e}"))?;
+        if !start.status.success() {
+            let log = fs::read_to_string(&log_file).unwrap_or_default();
+            return Err(format!(
+                "pg_ctl start failed: {} | log: {log}",
+                String::from_utf8_lossy(&start.stderr)
+            ));
+        }
+
+        Ok(Self {
+            pg_ctl,
+            data_dir,
+            dsn: format!("postgres://imp@127.0.0.1:{port}/postgres"),
+            _tmp: tmp,
+        })
+    }
+}
+
+impl Drop for DisposablePgCluster {
+    fn drop(&mut self) {
+        let _ = Command::new(&self.pg_ctl)
+            .args([
+                "-D",
+                &self.data_dir.to_string_lossy(),
+                "-m",
+                "immediate",
+                "-w",
+                "-t",
+                "5",
+                "stop",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // allow_core_test
+async fn imp_store_http_postgres_17_e2e_and_rolling_restart_if_available() {
+    let Some(pg_bin) = find_pg_bin_dir() else {
+        eprintln!("skipping PostgreSQL 17 E2E canary: initdb/pg_ctl not found");
+        return;
+    };
+    let cluster = tokio::task::spawn_blocking(move || DisposablePgCluster::start(&pg_bin))
+        .await
+        .expect("join pg start")
+        .expect("start disposable PostgreSQL 17 cluster");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&state).unwrap();
+
+    let auth = write_auth_fixture(tmp.path());
+    let cfg = write_fast_http_config(tmp.path());
+    let dsn_file = tmp.path().join("pg.dsn");
+    fs::write(&dsn_file, format!("{}\n", cluster.dsn)).unwrap();
+    let (auth_s, cfg_s, dsn_file_s) = (
+        auth.config_path.to_string_lossy().into_owned(),
+        cfg.to_string_lossy().into_owned(),
+        dsn_file.to_string_lossy().into_owned(),
+    );
+
+    // Replica A reads DSN from `IMP_DATABASE_URL`; replica B reads `--database-url-file`.
+    let rep_a = match SpawnedStore::spawn(
+        &home,
+        &state,
+        tmp.path().join("pg_a.err"),
+        &[
+            "--output-format",
+            "json",
+            "--config",
+            &cfg_s,
+            "store",
+            "--http",
+            "127.0.0.1:0",
+            "--backend",
+            "postgres",
+            "--scope",
+            "s1b_canary",
+            "--auth-config",
+            &auth_s,
+            "--cors-origin",
+            ALLOWED_ORIGIN,
+        ],
+        &[(VIEWER_TOKEN_ENV, VIEWER_TOKEN), ("IMP_DATABASE_URL", &cluster.dsn)],
+    ) {
+        Ok(s) => s,
+        Err(e) if e.contains(impromptu_store::DRIVERLESS_BACKEND_ERR_MARKER) => {
+            eprintln!("skipping PostgreSQL 17 E2E canary: driverless build ({e})");
+            return;
+        }
+        Err(e) => panic!("spawn postgres replica A: {e}"),
+    };
+
+    let rep_b = SpawnedStore::spawn(
+        &home,
+        &state,
+        tmp.path().join("pg_b.err"),
+        &[
+            "--output-format",
+            "json",
+            "--config",
+            &cfg_s,
+            "store",
+            "--http",
+            "127.0.0.1:0",
+            "--backend",
+            "postgres",
+            "--database-url-file",
+            &dsn_file_s,
+            "--scope",
+            "s1b_canary",
+            "--auth-config",
+            &auth_s,
+            "--cors-origin",
+            ALLOWED_ORIGIN,
+        ],
+        &[(VIEWER_TOKEN_ENV, VIEWER_TOKEN)],
+    )
+    .expect("spawn postgres replica B");
+
+    run_full_http_e2e_and_rolling_restart("postgres-17", rep_a, rep_b, &auth, "postgres").await;
+
+    // Also verify legacy `imp store --backend postgres --listen <sock>` now wires
+    // `PostgresStoreOptions::with_store_initializer` (strict GraphSchemaRegistry).
+    let sock = tmp.path().join("pg.sock");
+    let sock_s = sock.to_string_lossy().into_owned();
+    struct KillOnDrop(Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let daemon = KillOnDrop(
+        isolated_imp_cmd(&home, &state)
+            .args(["store", "--backend", "postgres", "--scope", "s1b_legacy", "--listen", &sock_s])
+            .env("IMP_POSTGRES_URL", &cluster.dsn)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn legacy pg --listen"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !sock.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(sock.exists(), "legacy pg --listen did not bind socket");
+    let rpc = RpcStoreBackend::connect_unix(
+        &sock,
+        StoreOpenParams {
+            target: cluster.dsn.clone(),
+            scope: Some("s1b_legacy".to_string()),
+            ..Default::default()
+        },
+    )
+    .expect("connect legacy pg --listen");
+    let bad = rpc.commit_with_meta(
+        ALICE,
+        &[],
+        &[put_node("legacy-bad", &["unregistered_widget"], ALICE, json!({}))],
+        &CommitMeta::default(),
+    );
+    assert!(
+        bad.is_err(),
+        "legacy pg --listen must enforce strict GraphSchemaRegistry via with_store_initializer"
+    );
+    rpc.commit_with_meta(
+        ALICE,
+        &[],
+        &[put_node("legacy-ok", &["message"], ALICE, json!({"text": "ok"}))],
+        &CommitMeta::default(),
+    )
+    .expect("legacy pg --listen accepts registered message node");
+    drop(rpc);
+    drop(daemon);
+    drop(cluster);
+}

@@ -590,7 +590,7 @@ assert jobs["verify"]["permissions"] == {"contents": "read"}
 assert jobs["build-server"]["permissions"] == {"contents": "read"}
 assert jobs["publish"]["permissions"] == {"contents": "write"}
 assert jobs["build-server"]["strategy"]["fail-fast"] is True
-assert set(jobs["publish"]["needs"]) == {"verify", "build-server"}
+assert set(jobs["publish"]["needs"]) == {"verify", "build-server", "cloud-canary-gate"}
 
 targets = {m["target"] for m in jobs["build-server"]["strategy"]["matrix"]["include"]}
 assert targets == {

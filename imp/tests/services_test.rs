@@ -91,6 +91,7 @@ fn agent_services_init_opens_canonical_store_db_and_collects_non_fatal_diagnosti
         open_store: true,
         open_default_store: true,
         strict_plugins: false,
+        store_host: Some(impromptu::default_services_store_host()),
         ..Default::default()
     })
     .expect("tolerant AgentServices::init should succeed despite non-fatal diagnostics");
@@ -132,6 +133,7 @@ fn agent_services_init_opens_canonical_store_db_and_collects_non_fatal_diagnosti
         open_store: true,
         open_default_store: true,
         strict_plugins: false,
+        store_host: Some(impromptu::default_services_store_host()),
         ..Default::default()
     })
     .unwrap();
@@ -139,7 +141,7 @@ fn agent_services_init_opens_canonical_store_db_and_collects_non_fatal_diagnosti
 
     // Single-pass table_initializers run cleanly for every opened store inside AgentServices::init.
     static INIT_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    fn count_init(_s: &impromptu_store::Store) -> Result<(), String> {
+    fn count_init(_s: &dyn impromptu_store::StoreBackend) -> Result<(), String> {
         INIT_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
@@ -149,6 +151,7 @@ fn agent_services_init_opens_canonical_store_db_and_collects_non_fatal_diagnosti
         open_default_store: true,
         table_initializers: vec![count_init],
         strict_plugins: false,
+        store_host: Some(impromptu::default_services_store_host()),
         ..Default::default()
     })
     .unwrap();
@@ -280,8 +283,7 @@ async fn auto_mode_telemetry_persists_usage_record_queryable_by_usage_window() {
                 })
             })
         }));
-    let mut runtime = ToolAccessRuntime::new("worker1");
-    runtime.store = Some(store.clone());
+    let mut runtime = ToolAccessRuntime::with_store(store.clone(), "worker1");
     runtime.role = Some("worker".into());
     impromptu_services::policy::evaluate_auto_mode(
         &policy,

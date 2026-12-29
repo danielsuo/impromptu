@@ -1016,6 +1016,51 @@ describe('@imp/theme — (d) 1:1 CSS <-> ThemeTokenName parity & structural puri
       }
     }
 
+    // Unlayered [hidden] cascade guard: must live outside all @layer blocks in base.css
+    // (0 !important) so normal display rules in @layer components/@layer widgets never beat [hidden].
+    const baseClean = stripCssComments(readCss('base.css'));
+    const hiddenRuleRe =
+      /\[hidden\]:not\(\[hidden=['"]until-found['"]\]\)\s*\{([^{}]*)\}/g;
+    const baseHiddenMatches = [...baseClean.matchAll(hiddenRuleRe)];
+    assert.ok(
+      baseHiddenMatches.length >= 1,
+      'base.css must declare [hidden]:not([hidden="until-found"]) { display: none; }',
+    );
+    const braceDepthAt = (css: string, offset: number): number => {
+      let depth = 0;
+      for (let i = 0; i < offset; i++) {
+        if (css[i] === '{') depth++;
+        else if (css[i] === '}') depth--;
+      }
+      return depth;
+    };
+    for (const m of baseHiddenMatches) {
+      const depth = braceDepthAt(baseClean, m.index ?? 0);
+      assert.equal(
+        depth,
+        0,
+        `base.css [hidden] rule must be unlayered (brace depth 0, got ${depth})`,
+      );
+      assert.match(m[1]!, /\bdisplay\s*:\s*none\b/);
+      assert.equal(
+        m[1]!.includes('!important'),
+        false,
+        'unlayered [hidden] rule must not use !important',
+      );
+    }
+    const bootCssPath = path.join(THEME_DIR, '..', 'dist', 'boot.css');
+    const bootClean = stripCssComments(fs.readFileSync(bootCssPath, 'utf8'));
+    const bootHiddenMatches = [...bootClean.matchAll(hiddenRuleRe)];
+    assert.ok(
+      bootHiddenMatches.some(
+        (m) =>
+          braceDepthAt(bootClean, m.index ?? 0) === 0 &&
+          /\bdisplay\s*:\s*none\b/.test(m[1]!) &&
+          !m[1]!.includes('!important'),
+      ),
+      'packed ui/dist/boot.css must ship an unlayered [hidden]:not([hidden="until-found"]){display:none} rule without !important',
+    );
+
     // Frequency-tiered motion bounds (0ms instant, 120-160ms enter, 80-110ms exit, 32-stop zeta=1 spring) & integer line-heights.
     const scales = stripCssComments(readCss('scales.css'));
     assert.match(scales, /--_scale-duration-instant:\s*0ms;/);

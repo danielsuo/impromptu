@@ -5,6 +5,7 @@ import { type Capability, defaultUndoStack } from '../core/doors';
 import { type DrivableHandle, type JsonObject, type JsonValue, attachDrivable } from '../core/drivable';
 import { isEditableElement, isElementInert, registerEscapePreemptor } from '../core/focus';
 import { type FormatKind, MISSING_VALUE, copyText, formatNumber, formatValue } from '../core/format';
+import { isProtoKey, own } from '../core/layout';
 import type { QueryCompleteness, QueryResult } from '../core/mount';
 import { attachPress } from '../core/press';
 import { type Virtualizer, createVirtualizer } from '../core/virtual';
@@ -74,6 +75,19 @@ const isNumericCol = <T>(c: TableColumn<T>): boolean => Boolean(c.format && NUME
 const asRecord = (v: unknown): Record<string, unknown> => (v && typeof v === 'object' ? (v as Record<string, unknown>) : {});
 const clamp = (v: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, v));
 
+function readField(row: unknown, field: string): unknown {
+  const rec = asRecord(row);
+  if (isProtoKey(field)) return undefined;
+  if (own(rec, field)) return rec[field];
+  if (!field.includes('.')) return undefined;
+  let cur: unknown = rec;
+  for (const seg of field.split('.')) {
+    if (!seg || isProtoKey(seg) || !cur || typeof cur !== 'object' || !own(cur, seg)) return undefined;
+    cur = (cur as Record<string, unknown>)[seg];
+  }
+  return cur;
+}
+
 function attr(el: Element, name: string, value: string | null): void {
   if (value === null) el.removeAttribute(name);
   else if (el.getAttribute(name) !== value) el.setAttribute(name, value);
@@ -128,7 +142,7 @@ export function sanitizeTsvCell(value: unknown): string {
 export function formatTableTsv<T>(
   columns: readonly TableColumn<T>[],
   rows: readonly T[],
-  readCell: (row: T, col: TableColumn<T>, index: number) => unknown = (r, c) => asRecord(r)[c.field ?? c.id],
+  readCell: (row: T, col: TableColumn<T>, index: number) => unknown = (r, c) => readField(r, c.field ?? c.id),
   includeHeader = true,
 ): string {
   const lines = includeHeader ? [columns.map((c) => sanitizeTsvCell(c.header)).join('\t')] : [];
@@ -335,7 +349,7 @@ export class ImpTable<T = JsonObject> extends ElementBase {
   }
   private _readCell(row: T, key: string, col: TableColumn<T>): unknown {
     const f = col.field ?? col.id, m = this._edits.get(key);
-    return m?.has(f) ? m.get(f) : asRecord(row)[f];
+    return m?.has(f) ? m.get(f) : readField(row, f);
   }
   private _colWidth(c: TableColumn<T>): number {
     return clampColumnWidth(this._widths.get(c.id) ?? (typeof c.width === 'number' ? c.width : c.pin ? 144 : 120), c.minWidth, c.maxWidth);
@@ -667,7 +681,7 @@ export class ImpTable<T = JsonObject> extends ElementBase {
     if (!col?.editable || idx < 0) throw new Error(`Cell '${itemKey}.${columnId}' not editable`);
     const row = this._itemAt(idx), field = col.field ?? col.id, previousValue = (this._readCell(row, itemKey, col) ?? null) as JsonValue;
     let map = this._edits.get(itemKey);
-    if (Object.is(value, asRecord(row)[field] ?? null)) { map?.delete(field); if (!map?.size) this._edits.delete(itemKey); }
+    if (Object.is(value, readField(row, field) ?? null)) { map?.delete(field); if (!map?.size) this._edits.delete(itemKey); }
     else { if (!map) this._edits.set(itemKey, (map = new Map())); map.set(field, value); }
     const top = this._sort.some((s) => s.id === columnId) ? (this._resort(), this._resetVirt(null)) : undefined;
     this._syncPin(); this._renderRows(true); this._setTop(top); this._drivable?.bumpEpoch();

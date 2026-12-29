@@ -21,13 +21,13 @@ registration seam, `Context::extensions` (`Extensions` + `ExtMergeFn`) holds
 typed copy-on-write runtime capabilities and extension hooks, `ForkHook`
 customizes `Context::fork`, and `core::emit` hosts pure `Func`-backed outbound
 event routing (`EmitRouter`, `SchemeRouter`, `EmitStatus`, `EmitReceipt`,
-`EmitAttachGuard`). Turn/model/tool types live in `plugins/turn/`
+`EmitAttachGuard`). Turn/model/tool types live in `packages/turn/`
 (`impromptu_turn`), and `PluginHost`/settings/policy services live in
-`plugins/services/` (`impromptu_services`); the former `host/` crate is
+`packages/services/` (`impromptu_services`); the former `host/` crate is
 permanently deleted.
 
--   **Batteries-included open-source plugins (`plugins/`)**: See
-    `../plugins/README.md` (`Shell`, `Fs`, `Cron`, `NetEvents`,
+-   **Batteries-included open-source plugins (`packages/`)**: See
+    `../packages/README.md` (`Shell`, `Fs`, `Cron`, `NetEvents`,
     `CompactionRuntime`, `LoopBreaker`, `Skills`, `Store`, `Console`,
     `Telemetry`, `Tape`, `Models`, `Turn`).
 -   **Agent composition runtime & thin CLI (`imp/`)**: See

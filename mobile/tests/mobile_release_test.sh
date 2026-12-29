@@ -189,12 +189,12 @@ assert_eq "check-sync rejects duplicate VERSION_NAME" "1" "${rc}"
 # 4. stamp-export: bootstrap, bump, CRLF preservation, zero-diff restore, higher-source preserve, mode change.
 STAMP_DIR="${WORK_DIR}/stamp_repo"
 init_git_repo "${STAMP_DIR}"
-mkdir -p "${STAMP_DIR}/core/src"
+mkdir -p "${STAMP_DIR}/imp/src"
 write_cargo "${STAMP_DIR}" "0.0.1"
 write_ios_cfg "${STAMP_DIR}" "0.0.1"
 mkdir -p "${STAMP_DIR}/mobile/android"
 printf 'VERSION_NAME=0.0.1\r\norg.gradle.parallel=true\r\n' > "${STAMP_DIR}/mobile/android/gradle.properties"
-printf 'pub fn a() {}\n' > "${STAMP_DIR}/core/src/lib.rs"
+printf 'pub fn a() {}\n' > "${STAMP_DIR}/imp/src/lib.rs"
 
 res="$("${PYTHON_BIN}" "${RELEASE_META}" stamp-export --root "${STAMP_DIR}" --base-ref HEAD)"
 assert_eq "bootstrap action" "bootstrap" "$(json_get "${res}" action)"
@@ -204,7 +204,7 @@ git -C "${STAMP_DIR}" add -A && git -C "${STAMP_DIR}" commit -q -m "c1"
 c1="$(git -C "${STAMP_DIR}" rev-parse HEAD)"
 
 # Non-mobile edit bumps to 0.0.2, syncs all 3 files, preserves CRLF, reports empty mobile_targets.
-printf 'pub fn b() {}\n' > "${STAMP_DIR}/core/src/lib.rs"
+printf 'pub fn b() {}\n' > "${STAMP_DIR}/imp/src/lib.rs"
 res="$("${PYTHON_BIN}" "${RELEASE_META}" stamp-export --root "${STAMP_DIR}" --base-ref HEAD)"
 assert_eq "non-mobile bump action" "bump" "$(json_get "${res}" action)"
 assert_eq "non-mobile bump version" "0.0.2" "$(json_get "${res}" version)"
@@ -274,18 +274,22 @@ git -C "${STAMP_DIR}" reset -q --hard "${c3}"
 # Path matrix: mobile_targets | ui_bundle_touched | ios_delivery.
 prev="${c3}"
 for case_spec in \
-  "core/src/rpc.rs|false|none|" \
-  "plugins/feed/src/lib.rs|false|none|" \
-  "plugins/store/src/lib.rs|true|native-ios|ios" \
-  "plugins/store/ui/dist/index.js|true|ui-only|" \
+  "imp/src/lib.rs|false|none|" \
+  "core/src/rpc.rs|true|native-ios|ios" \
+  "core/tests/pkg_test.rs|false|none|" \
+  "packages/insights/src/lib.rs|true|native-ios|ios" \
+  "packages/feed/src/lib.rs|false|none|" \
+  "packages/store/src/lib.rs|true|native-ios|ios" \
+  "packages/store/ui/dist/index.js|true|ui-only|" \
   "store/src/lib.rs|true|native-ios|ios" \
-  "plugins/workbench/ui/topbar.ts|true|ui-only|" \
-  "plugins/workbench/plugin.toml|true|ui-only|" \
-  "plugins/workbench/ui/topbar.test.ts|false|none|" \
+  "packages/workbench/ui/topbar.ts|true|ui-only|" \
+  "packages/workbench/plugin.toml|true|ui-only|" \
+  "packages/workbench/ui/topbar.test.ts|false|none|" \
   "ui/src/server.rs|true|native-ios|ios" \
   "ui/Cargo.toml|true|native-ios|ios" \
   "ui/embedded_assets/src/lib.rs|true|native-ios|ios" \
   "ui/shell/main.ts|true|ui-only|" \
+  "ui/tools/build_ui.mjs|true|ui-only|" \
   "ui/index.html|true|ui-only|" \
   "ui/theme.css|true|ui-only|" \
   "ui/tests/invariants.test.ts|false|none|" \
@@ -358,7 +362,7 @@ assert_eq "ui-only 1 keeps ota_min_app_version at last native version" "${nat1_v
 assert_eq "ota-min-version CLI matches detect-changes" "${nat1_ver}" \
   "$("${PYTHON_BIN}" "${RELEASE_META}" ota-min-version --root "${STAMP_DIR}" --rev "${c_ui1}")"
 
-printf 'store schema change\n' > "${STAMP_DIR}/plugins/store/src/lib.rs"
+printf 'store schema change\n' > "${STAMP_DIR}/packages/store/src/lib.rs"
 res_nat2="$("${PYTHON_BIN}" "${RELEASE_META}" stamp-export --root "${STAMP_DIR}" --base HEAD)"
 nat2_ver="$(json_get "${res_nat2}" version)"
 assert_eq "store change triggers both ios TestFlight + OTA" "ios" "$(json_get "${res_nat2}" mobile_targets)"
@@ -368,7 +372,7 @@ c_nat2="$(git -C "${STAMP_DIR}" rev-parse HEAD)"
 det_nat2="$("${PYTHON_BIN}" "${RELEASE_META}" detect-changes --root "${STAMP_DIR}" --before "${c_ui1}" --after "${c_nat2}")"
 assert_eq "store change advances ota_min_app_version fail-closed" "${nat2_ver}" "$(json_get "${det_nat2}" ota_min_app_version)"
 
-printf 'plugin ui only 2\n' > "${STAMP_DIR}/plugins/workbench/ui/topbar.ts"
+printf 'plugin ui only 2\n' > "${STAMP_DIR}/packages/workbench/ui/topbar.ts"
 "${PYTHON_BIN}" "${RELEASE_META}" stamp-export --root "${STAMP_DIR}" --base HEAD >/dev/null
 git -C "${STAMP_DIR}" add -A && git -C "${STAMP_DIR}" commit -q -m "plugin ui only 2"
 c_ui2="$(git -C "${STAMP_DIR}" rev-parse HEAD)"
@@ -379,7 +383,7 @@ prev="${c_ui2}"
 # Multi-commit: iOS commit followed by core-only commit still reports ios.
 printf 'ios2\n' > "${STAMP_DIR}/mobile/ios/App/Main.swift"
 git -C "${STAMP_DIR}" add -A && git -C "${STAMP_DIR}" commit -q -m "ios2"
-printf 'core2\n' > "${STAMP_DIR}/core/src/lib.rs"
+printf 'imp2\n' > "${STAMP_DIR}/imp/src/lib.rs"
 git -C "${STAMP_DIR}" add -A && git -C "${STAMP_DIR}" commit -q -m "core2"
 c_multi="$(git -C "${STAMP_DIR}" rev-parse HEAD)"
 det="$("${PYTHON_BIN}" "${RELEASE_META}" detect-changes --root "${STAMP_DIR}" --before "${prev}" --after "${c_multi}")"
@@ -399,7 +403,7 @@ git -C "${STAMP_DIR}" add -A && git -C "${STAMP_DIR}" commit -q -m "seed discove
 c_appv_base="$(git -C "${STAMP_DIR}" rev-parse HEAD)"
 
 # Non-mobile commit stamps APP_VERSION + defaultAppVersion in lockstep without firing mobile CI.
-printf 'core3\n' > "${STAMP_DIR}/core/src/lib.rs"
+printf 'imp3\n' > "${STAMP_DIR}/imp/src/lib.rs"
 res_appv="$("${PYTHON_BIN}" "${RELEASE_META}" stamp-export --root "${STAMP_DIR}" --base HEAD)"
 next_appv="$(json_get "${res_appv}" version)"
 assert_eq "non-mobile stamp skips mobile_targets with discovery+Constants" "" "$(json_get "${res_appv}" mobile_targets)"
@@ -462,7 +466,7 @@ git init -q --bare "${FP_REMOTE}"
 git --git-dir="${FP_REMOTE}" config uploadpack.allowAnySHA1InWant true
 git -C "${STAMP_DIR}" remote add origin "${FP_REMOTE}"
 git -C "${STAMP_DIR}" push -q origin "${c_multi}:refs/heads/main"
-printf 'core-only-force\n' > "${STAMP_DIR}/core/src/lib.rs"
+printf 'imp-only-force\n' > "${STAMP_DIR}/imp/src/lib.rs"
 git -C "${STAMP_DIR}" add -A
 fp_tree="$(git -C "${STAMP_DIR}" write-tree)"
 fp_root="$(git -C "${STAMP_DIR}" commit-tree "${fp_tree}" -m "clean-slate")"

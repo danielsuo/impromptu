@@ -14,7 +14,7 @@ import { type CdpHarness, findChromeBin, launchTierAHarness } from './craft_tier
 const REQUIRE_CDP = process.env['IMP_REQUIRE_CDP'] === '1';
 const CHROME = findChromeBin();
 const REPO_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
-const SHELL_CSS = readFileSync(resolve(REPO_DIR, 'plugins/workbench/ui/shell.css'), 'utf8');
+const SHELL_CSS = readFileSync(resolve(REPO_DIR, 'packages/workbench/ui/shell.css'), 'utf8');
 
 describe('pane slide-in/out transitions (CDP)', { skip: !CHROME && !REQUIRE_CDP ? 'Chrome not found' : false }, () => {
   let harness: CdpHarness;

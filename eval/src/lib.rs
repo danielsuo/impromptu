@@ -1,6 +1,8 @@
 //! Minimal, zero-Google-dependency evaluation runner (`TASK.md` -> isolated trial ->
 //! `results.jsonl`) and pure summary/diff reducers.
 
+#![forbid(unsafe_code)]
+
 pub mod analytics;
 pub mod analytics_fmt;
 pub mod compaction_suite;

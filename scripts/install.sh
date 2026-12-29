@@ -4,6 +4,7 @@
 # Supports all installer flags (--dry-run, --prefix, --head, --from-source, --with-service,
 # --with-tailscale, --port, --yes, --version, --install-dir, --skip-deps, --no-modify-path),
 # both locally (`./scripts/install.sh ...`) and piped:
+#   curl -fsSL https://suo.is/imp | sh -s -- ...
 #   curl -fsSL https://raw.githubusercontent.com/danielsuo/impromptu/main/scripts/install.sh | bash -s -- ...
 
 # Wrap the entire script so a truncated piped download never executes.

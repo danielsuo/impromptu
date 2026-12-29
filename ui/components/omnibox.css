@@ -366,6 +366,10 @@
       cursor: not-allowed;
     }
 
+    .imp-omnibox-send:disabled {
+      pointer-events: auto;
+    }
+
     .imp-omnibox-send[aria-busy='true'] {
       opacity: 1;
     }
@@ -657,6 +661,10 @@
       .imp-omnibox-send {
         min-inline-size: var(--imp-touch-min);
         min-block-size: var(--imp-touch-min);
+      }
+
+      .imp-omnibox-send:disabled {
+        pointer-events: none;
       }
 
       .imp-omnibox-filter-chip,

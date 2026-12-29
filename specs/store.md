@@ -166,16 +166,18 @@ the opt-in `sqlite` feature (`plugins/store/src/{sqlite,sqlite_util}.rs`):
 
 -   **Bounded read-only pool + serialized writer**: File-backed WAL stores pair
     one serialized read-write connection (`commit`, `ensure_table`,
-    `drop_table`, `prune_events`, `advance_after_cursor`, `op_dedupe`
+    `drop_table`, `prune_events`, `advance_after_cursor`,
+    `advance_after_cursor_fenced`, `op_dedupe`
     mutations, `compact`, and schema migrations) with a lazy bounded pool of
     `4..=8` (`SQLITE_READ_POOL_MIN_SIZE..=SQLITE_READ_POOL_MAX_SIZE`, sized
     from host parallelism via `sqlite_read_pool_size`) `SQLITE_OPEN_READ_ONLY`
     + `PRAGMA query_only = ON` connections serving all read-only `Store` and
     `core::rpc` queries (`StoreRead::*` including repeatable-read
     `StoreRead::Snapshot`, tag queries, `active_nodes_page`,
-    `query_tagged_page`, `query_incoming_tree`, `try_read_table_spec`,
-    `after_cursor`, `op_status`, `lookup_commit_dedupe`, `compact` dry-runs,
-    and `store/watch` catch-up).
+    `query_tagged_page`, `query_incoming_tree`, `query_events_page`,
+    `try_read_table_spec`, `table_revs`, `after_cursor`, `op_status`,
+    `lookup_commit_dedupe`,
+    `compact` dry-runs, and `store/watch` catch-up).
 -   **Tuned PRAGMAs**: Connections apply `busy_timeout = 5000`,
     `journal_mode = WAL` (file-backed writer), `synchronous = NORMAL` (writer),
     `cache_size = -64000` (64 MiB), `mmap_size = 268435456` (256 MiB,
@@ -254,6 +256,30 @@ the opt-in `sqlite` feature (`plugins/store/src/{sqlite,sqlite_util}.rs`):
     local SQLite file via an isolated `impromptu-store` peer with
     `read_only = true` (`SQLITE_OPEN_READ_ONLY`) and a fresh admin token,
     bypassing `IMP_STORE_SOCKET` and live shared daemon sockets.
+-   **O(1) table revision counters (`store/table_revs`)**
+    (`plugins/store/src/{backend,rpc,memory,sqlite,sqlite_orm,rpc_backend,rpc_server}.rs`,
+    `plugins/postgres_store/src/{backend,orm,queries,mirror_tables}.rs`):
+    `StoreBackend::table_revs` (exposed on `Store` and `scoped_read`
+    `METHOD_STORE_TABLE_REVS` = `store/table_revs`) validates up to
+    `MAX_SNAPSHOT_READS` (`64`) non-core dynamic ORM table names and returns
+    `Ok(Some(map))` in `O(tables)` with zero DDL and zero table-row scans
+    (empty input returns `Ok(Some({}))` with zero SQL queries; absent tables are
+    omitted; existing tables without a persisted counter row yet return `0`).
+    Backends without O(1) counter storage return `Ok(None)` after validation
+    (and `RpcStoreBackend` maps `MethodNotFound` from older servers to
+    `Ok(None)`). `SqliteBackend` and `PostgresBackend` persist counters with
+    zero DDL migration in `store_meta` under `table_rev:<table>` (read via a
+    single `sqlite_master LEFT JOIN store_meta` or autocommit
+    `store_tables LEFT JOIN store_meta` with `ANY($2::text[])`);
+    `MemoryBackend` tracks them in memory. Each committed `TablePut`,
+    `TablePatch`, or row-removing `TableDelete` (including `silent: true` and
+    unversioned tables), PostgreSQL mirror batch flush with affected rows, and
+    existing-table `drop_table` (plus SQLite `compact` `drop_empty_tables`)
+    bumps `table_rev:<table>` once per distinct table in sorted `BTreeSet`
+    order (before `head_seq`/`schema_version` on PostgreSQL), retaining the
+    bumped counter across `drop_table` + recreate. Node/edge-only, absent-row
+    delete, rolled-back, and `client_op_id`-deduplicated commits leave counters
+    unchanged.
 -   **PostgreSQL backend & streaming mirror** (`plugins/postgres_store/`):
     Pure-Rust (`0` `rusqlite`/`openssl`/`pq-sys`; optional `postgres-client`
     feature enabled by default in Cargo, disabled for driverless builds).
@@ -331,3 +357,146 @@ the opt-in `sqlite` feature (`plugins/store/src/{sqlite,sqlite_util}.rs`):
     `StoreRouter::tool_decls()` vs `plugins/store/plugin.toml`,
     `[contracts] store = 1` conformance coverage, and
     `plugins/store/skills/store/SKILL.md`.
+
+--------------------------------------------------------------------------------
+
+## 7. Composable Pipeline, Read Auth, Delete Visibility & Single-Hook RPC
+
+-   **Bridgeable pipeline traits** (`plugins/store/src/pipeline.rs`):
+    `CommitNormalizer`, `CommitValidator`, and `ReadAuthorizer` (plus
+    `CommitNormalizeContext`, `CommitValidateContext`, `ReadAuthContext`,
+    `ReadAuthorizerHandle`, `PipelineFut`, and `StoreReadFn`) keep
+    `plugins/store` `default = []` and domain-free. All inputs and outputs
+    (including `CommitCallerAuth` and `ProtectedWritesRules`) implement
+    `Serialize + Deserialize` alongside `impromptu_core::StateFn` or
+    `StoreReadFn` (never `&Store` or `&dyn StoreBackend`), allowing hosts to
+    bridge across separate `split_store_sqlite` crate builds while keeping
+    `CommitMeta::wake_verified` `#[serde(skip)]` (copied explicitly only by
+    in-process bridges).
+-   **`CommitNormalizer` ordering & retry purity**
+    (`plugins/store/src/hooks.rs`): Runs after `prepare_commit_caller_and_ops`,
+    `compute_commit_request_hash`, and `lookup_commit_dedupe`, and before
+    `store.commit.before` hooks (including when zero `.before` hooks are
+    registered, retaining recorded preconditions). Each distributed CAS retry
+    re-normalizes from a clean clone of the stamped client ops so
+    `client_op_id` retries match the original request hash and never
+    double-mutate. Mutated ops re-run `validate_commit_inputs` and strict-first
+    `validate_multi_user_commit` (reading `store:meta` only on strict failure)
+    while preserving server-stamped `CommitMeta` and `event.meta` provenance.
+-   **`CommitValidator` inside `ProtectedWrites`**
+    (`plugins/store/src/policy.rs`, `plugins/store/plugin.toml`): Stored in a
+    `#[serde(skip)]` shared handle mirroring `GraphSchemaHandle`, preserved
+    across `update_protected_writes`, `shared_clone`, and
+    `clone_live_protected_writes` (`with_protected_writes` also preserves
+    `CommitNormalizer`s and `Context::extensions`, including
+    `CommitAuthResolver`). Executes inside `ProtectedWrites` with zero extra
+    `store.commit.before` hooks (`state_reads = ["node:*", "tag_entries:*",
+    "table:*"]`) and must stay pure/idempotent under strict-first human
+    `PermissionDenied` retry.
+-   **Bounded `TableVersion` recording**
+    (`plugins/store/src/hooks/state_query.rs`): `table:<table>?pk=<val>`
+    (percent-decoded, calling `StoreRead::TableGet`) records
+    `Precondition::TableVersion { table, pk, expected }` (`row.version` when
+    `Some(v)`, `0` when absent) on primary-backend reads only. It skips
+    `?file=` sibling reads, full-table `table:<table>` scans, present
+    unversioned rows (`row.version == None`), and missing/unregistered tables;
+    explicit caller `TableVersion` (and `NodeVersion`) preconditions stay first,
+    exact matches deduplicate, and conflicting recorded pins are retained.
+-   **`ReadAuthorizer`, session seams & `*_with_auth` runners**
+    (`plugins/store/src/rpc_server/auth.rs`,
+    `plugins/store/src/rpc_server/read_policy.rs`,
+    `plugins/store/src/rpc_server/runners.rs`):
+    `StoreServerAuth::with_read_authorizer` attaches a monotonic
+    `ReadAuthorizer` evaluated alongside `SessionReadPolicy` across
+    `is_node_visible`, `is_table_readable`, `authorize_scratch_request`,
+    `filter_read_result`, `execute_read`, `execute_try_read_table`,
+    `execute_table_revs` (via `is_table_readable_for_backend`, returning
+    `Forbidden` on `Ok(false)` and propagating authorizer errors as
+    `InternalError`), `execute_active_nodes_page`, `execute_tagged_page`,
+    `execute_incoming_tree`, `execute_events_page`, `is_event_visible`, and
+    `pub` batched `filter_watch_events` (rejecting
+    `events.len() != matched.len()` with `InvalidParams`), plus `pub` `*_static`
+    pre-checks, `observe_event` cache invalidation, `invalidate_all()` on
+    `store/drop_table` when `dropped`, and `notify_read_authorizer_since` on
+    admin/unarmed writable `tools/call`.
+    `StoreSessionAuth::{for_principal, authorize_commit_for_store,
+    scoped_store}` expose principal-bound HTTP/projection seams
+    (`for_principal` rejects empty/omitted/`"store"`, enforces
+    `validate_multi_user_principal` in `multi_user` mode, and stays
+    principal-bound even when `secret` is `None`).
+    `run_io_store_server_with_auth`, `run_stdio_store_server_with_auth`,
+    `run_unix_store_server_with_auth`, and
+    `run_unix_store_server_with_opts_and_auth` inject custom `StoreServerAuth`
+    configuration while preserving `for_unix_socket` sidecar token cleanup.
+-   **Deleted-node visibility** (`plugins/store/src/backend.rs`):
+    `node_deleted_payload` stamps pre-delete `owner`, normalized `visibility`
+    markers (`[]` when unrestricted), and optional `channel` alongside `id` and
+    `tags` across every backend. `SessionReadPolicy::is_event_visible` fails
+    closed on `Node(None)` when an event lacks inline visibility or channel
+    metadata (or has `body_omitted: true` without explicit top-level
+    `visibility`), keeping explicit visibility markers and `SingleUser` owner
+    reads intact. For `SessionReadPolicy::Principal`, `execute_events_page`
+    (`store/events_page`, `ScopedRead`) bounds each RPC to at most
+    `MAX_EVENT_PAGE_SCAN_EVENTS` (`10_000`) raw events across ascending and
+    descending `EventsSince`/`EventsQuery` batches (retaining `payload.body`
+    until after visibility filtering) and returns a monotonic `next_seq` cursor
+    plus `has_more` so `RpcStoreBackend`, `SessionScopedBackend`, and
+    `StoreWatcher` advance past long invisible runs without per-RPC timeouts or
+    stalled cursors; direct `store/read` calls hitting the scan budget with zero
+    visible events fail with an explicit error naming `store/events_page`.
+-   **Single-hook remote RPC & `mutable_tag_prefixes`**
+    (`plugins/store/src/rpc.rs`, `plugins/store/src/rpc_server.rs`,
+    `plugins/store/src/rpc_backend.rs`): When `backend.is_remote_rpc()` is
+    `true`, authoritative opens and `store/open_sibling` skip `ensure_hooks`,
+    `run_initializer_once`, `attach_auth_resolver`, `load_oop_store_plugins`,
+    `replay_after_cursor`, and `start_periodic_cron_tick`, and read-verify
+    `store.is_multi_user()?` fail-closed instead of committing
+    `set_multi_user(true)` as `store`. Authoritative opens (including
+    `preinstalled_hooks`) run `run_initializer_once` before
+    `attach_auth_resolver` and advertise live `mutable_tag_prefixes` on
+    `StoreOpenResult` (defaulted, omitted when empty); `rpc_backend.rs`
+    hydrates returned remote `Store`s (falling back to `["status:"]` when
+    empty/omitted) while `update_protected_writes` remains `Err` on remote
+    clients.
+-   **Server-clock leased 2-phase `op_dedupe` (`store/renew_op`)**
+    (`plugins/store/src/{backend,memory,sqlite,rpc,rpc_backend,rpc_server}.rs`,
+    `plugins/postgres_store/src/{backend,op_dedupe,queries,schema}.rs`):
+    `reserve_op` stamps `lease_expires_at_ms = now_ms + OP_DEDUPE_LEASE_TTL_MS`
+    (`60_000` ms) and binds `renew_op` (`METHOD_STORE_RENEW_OP` =
+    `store/renew_op`, `scoped_write`, gated via `authorize_commit_for_store`),
+    `complete_op`, and `fail_op_unknown` to the reserving `(caller, boot_id)`.
+    `resolve_op_status` resolves `pending` to `unknown` strictly when
+    `lease_expires_at_ms` is `NULL`/`<= 0` (legacy rows) or
+    `server_now_ms >= lease_expires_at_ms` (never on bare `boot_id` mismatch
+    during `op_status` or `reserve_op`). SQLite adds nullable
+    `lease_expires_at_ms INTEGER` idempotently in `migrate_v4_sync_and_dedupe`
+    (treating a missing column as `NULL`/expired on unmigrated
+    `open_read_only` DBs); PostgreSQL adds nullable `lease_expires_at_ms BIGINT`
+    via idempotent migration `0002_op_dedupe_lease_expires_at_ms` while keeping
+    `POSTGRES_SCHEMA_VERSION = 1` and `OopPgDriver` wire JSON unchanged.
+-   **Distributed fenced `.after` & `cron.tick` tailer**
+    (`plugins/store/src/{backend,hooks,hooks/after_loop,policy}.rs`,
+    `plugins/postgres_store/src/op_dedupe.rs`): `ProtectedWrites` restricts
+    `lease:store:*` mutations to `STORE_PRINCIPAL` and exempts
+    `lease:store:<key>` (`"lease"` tag) from `enforce_registered_schemas` only
+    when no `"lease"` `NodeSchema` is registered.
+    `StoreBackend::advance_after_cursor_fenced(seq, lease_key, fencing_token)`
+    atomically checks `verify_lease_fence` (active, `"lease"`-tagged,
+    non-completed, matching `fencing_token`, non-empty holder,
+    `server_now_ms < expires_at_ms`) and advances `after_cursor` monotonically
+    without emitting events. When `is_distributed()` is `true`, `commit_async`
+    rejects non-empty `Output.emit` inside `store.commit.before` fail-closed
+    (keeping `dispatch_store_event` emits intact) and skips local `after_tx` /
+    `wait_drained()`; once `.after` or `cron.tick` subscribers are active, one
+    `lease:store:after_loop` leader (`DEFAULT_AFTER_LOOP_LEASE_TTL_MS = 15_000`,
+    renewed at `TTL / 3`, released in place with `expires_at_ms = 0` and
+    `holder_boot_id = ""` on shutdown/drop) gates `cron.tick`, tails
+    `events > after_cursor` in strict `seq` order on local-commit wake,
+    `subscribe_all` (`LISTEN/NOTIFY`), and `250 ms` poll fallback (skipping
+    `lease:store:after_loop` node events), and fences `StoreAfterCommit` and
+    `.after` state patches with `Precondition::NodeVersion` on the lease.
+    Replayed and tailed events propagate persisted `payload.provenance`
+    (malformed -> `untrusted_data`) and `payload.initiating_principal`, falling
+    back to `CommitAuthResolver` / `store_members` actor ceilings for
+    `human:*` and `agent:<owner>--*` actors when absent (fail-closed to
+    `untrusted_data` on error, zero `store:meta` reads without a resolver).

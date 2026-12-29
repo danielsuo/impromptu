@@ -13,17 +13,17 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 
 /// Bundler format version folded into deterministic packed plugin hashes.
-pub(crate) const ESM_PACK_VERSION: &str = "imp-esm-pack-v2";
+pub const ESM_PACK_VERSION: &str = "imp-esm-pack-v2";
 
 /// Maximum decoded byte size of a single packed ESM chunk (matches
 /// `MAX_PLUGIN_ASSET_BYTES` and the iOS offline shell warmer 2 MiB asset cap).
-pub(crate) const MAX_ESM_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_ESM_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 
 /// Failure reason when a module or chunk cannot be packed soundly.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct BundleError {
-    pub(crate) module: String,
-    pub(crate) reason: String,
+pub struct BundleError {
+    pub module: String,
+    pub reason: String,
 }
 
 impl BundleError {
@@ -43,9 +43,10 @@ impl fmt::Display for BundleError {
 
 mod parse;
 
+pub(crate) use parse::relative_posix;
 use parse::{
     collect_module_mutations, has_top_level_ref, in_ranges, is_after_dot, is_ascii_id_cont,
-    is_clean_segment, js_quote, parse_module, relative_posix, resolve_relative_posix,
+    is_clean_segment, js_quote, parse_module, resolve_relative_posix,
     DefaultAnonKind, DynImportArg, ExportItem, ImportKind, MutationEdit, ParsedModule, TokKind,
     ANON_DEFAULT_KEY,
 };
@@ -94,12 +95,12 @@ enum ChunkExportMode {
 
 /// Single 0-indexed ECMA-426 Source Map v3 mapping point (UTF-16 columns).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SourceMapSegment {
-    pub(crate) gen_line: usize,
-    pub(crate) gen_col: usize,
-    pub(crate) src_idx: usize,
-    pub(crate) src_line: usize,
-    pub(crate) src_col: usize,
+pub struct SourceMapSegment {
+    pub gen_line: usize,
+    pub gen_col: usize,
+    pub src_idx: usize,
+    pub src_line: usize,
+    pub src_col: usize,
 }
 
 const VLQ_BASE64: &[u8; 64] =
@@ -118,7 +119,7 @@ fn push_vlq(value: i64, out: &mut String) {
 }
 
 /// Encodes sorted [`SourceMapSegment`]s into a deterministic Source Map v3 `mappings` string.
-pub(crate) fn encode_sourcemap_mappings(segments: &[SourceMapSegment]) -> String {
+pub fn encode_sourcemap_mappings(segments: &[SourceMapSegment]) -> String {
     let mut out = String::with_capacity(segments.len() * 6);
     let (mut cur_line, mut first_on_line) = (0usize, true);
     let (mut prev_gc, mut prev_src, mut prev_sl, mut prev_sc) = (0i64, 0i64, 0i64, 0i64);
@@ -147,7 +148,7 @@ pub(crate) fn encode_sourcemap_mappings(segments: &[SourceMapSegment]) -> String
 }
 
 /// Serializes a deterministic, timestamp-free Source Map v3 JSON payload.
-pub(crate) fn render_sourcemap_v3(file: &str, sources: &[String], mappings: &str) -> Vec<u8> {
+pub fn render_sourcemap_v3(file: &str, sources: &[String], mappings: &str) -> Vec<u8> {
     let file_json = serde_json::to_string(file).unwrap_or_else(|_| "\"\"".to_string());
     let sources_json = serde_json::to_string(sources).unwrap_or_else(|_| "[]".to_string());
     let mappings_json = serde_json::to_string(mappings).unwrap_or_else(|_| "\"\"".to_string());
@@ -159,22 +160,22 @@ pub(crate) fn render_sourcemap_v3(file: &str, sources: &[String], mappings: &str
 
 /// Output of packing a single deterministic ESM chunk.
 #[derive(Debug, Clone)]
-pub(crate) struct PackedChunk {
-    pub(crate) bytes: Vec<u8>,
-    pub(crate) sha256: [u8; 32],
-    pub(crate) sha16: String,
-    pub(crate) members: Vec<String>,
-    pub(crate) external_imports: Vec<String>,
-    pub(crate) source_map_sources: Vec<String>,
-    pub(crate) source_map_mappings: String,
+pub struct PackedChunk {
+    pub bytes: Vec<u8>,
+    pub sha256: [u8; 32],
+    pub sha16: String,
+    pub members: Vec<String>,
+    pub external_imports: Vec<String>,
+    pub source_map_sources: Vec<String>,
+    pub source_map_mappings: String,
     #[cfg(test)]
     pub(crate) exports: Vec<String>,
-    pub(crate) mutable_exports: BTreeSet<String>,
+    pub mutable_exports: BTreeSet<String>,
 }
 
 impl PackedChunk {
     /// Renders a deterministic Source Map v3 JSON document for `file_name`.
-    pub(crate) fn source_map_bytes(&self, file_name: &str) -> Vec<u8> {
+    pub fn source_map_bytes(&self, file_name: &str) -> Vec<u8> {
         render_sourcemap_v3(file_name, &self.source_map_sources, &self.source_map_mappings)
     }
 }
@@ -1438,7 +1439,7 @@ where
 }
 
 /// Resolves a bare `@imp/*` or relative specifier inside `ui/` to a logical `ui/...` path.
-pub(crate) fn resolve_ui_specifier(from_logical: &str, spec: &str) -> Option<String> {
+pub fn resolve_ui_specifier(from_logical: &str, spec: &str) -> Option<String> {
     if spec == "@imp/theme" {
         return Some("ui/theme/index.js".to_string());
     }
@@ -1472,7 +1473,7 @@ pub(crate) fn resolve_ui_specifier(from_logical: &str, spec: &str) -> Option<Str
 const EXTRA_CSS_PREAMBLE: &str = "if(typeof document!=='undefined'&&!document.querySelector('link[data-imp-ui-extra-bundle]')){const b=document.querySelector('link[data-imp-ui-bundle]');if(b&&b.parentNode&&b.href){const l=document.createElement('link');l.rel='stylesheet';l.href=new URL('components-extra.css',b.href).href;l.setAttribute('data-imp-ui-extra-bundle','1');b.parentNode.insertBefore(l,b.nextSibling);}}";
 
 /// Returns true when `logical_path` matches a synthetic packed UI ESM chunk path.
-pub(crate) fn is_ui_esm_chunk_path(logical_path: &str) -> bool {
+pub fn is_ui_esm_chunk_path(logical_path: &str) -> bool {
     let rest = logical_path
         .strip_prefix("ui/theme/chunk-")
         .or_else(|| logical_path.strip_prefix("ui/core/host/chunk-"))
@@ -1481,9 +1482,9 @@ pub(crate) fn is_ui_esm_chunk_path(logical_path: &str) -> bool {
 }
 
 fn is_ui_standalone_js(logical: &str, lazy_js: &[&str]) -> bool {
-    // Note: `ui/core/sw.js` is packed into the main-thread `chunk-core` for ESM imports
-    // (saving a cold `/` modulepreload slot) while `/sw.js` and `/assets/<h>/ui/core/sw.js`
-    // remain served verbatim standalone and retained in offline precache.
+    // Note: `ui/core/sw.js` is listed in `LAZY_UI_JS`, so it stays standalone (served verbatim at
+    // `/sw.js` and `/assets/<h>/ui/core/sw.js`, retained in offline precache, and loaded lazily
+    // via `import('../sw.js')` from `ui/core/host/sw.js` inside `chunk-core`).
     if lazy_js.contains(&logical)
         || matches!(
             logical,
@@ -1508,32 +1509,32 @@ fn is_ui_standalone_js(logical: &str, lazy_js: &[&str]) -> bool {
 
 /// Options controlling domain-free `ui/` ESM chunk partitioning.
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct UiPackOptions<'a> {
+pub struct UiPackOptions<'a> {
     /// Strictly standalone on-demand modules (never packed into any chunk).
-    pub(crate) lazy_js: &'a [&'a str],
+    pub lazy_js: &'a [&'a str],
     /// Secondary UI modules deferred into `@imp/components-extra` unless a shell
     /// module transitively depends on them.
-    pub(crate) extra_js: &'a [&'a str],
+    pub extra_js: &'a [&'a str],
     /// Whether `ui/components-extra.css` exists for lazy stylesheet injection.
-    pub(crate) has_extra_css: bool,
+    pub has_extra_css: bool,
 }
 
 /// Result of packing domain-free `ui/` ES modules into coarse hashed chunks.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct PackedUiPlan {
+pub struct PackedUiPlan {
     /// `chunk_logical_path -> PackedChunk`.
-    pub(crate) chunks: BTreeMap<String, PackedChunk>,
+    pub chunks: BTreeMap<String, PackedChunk>,
     /// `original_logical_path -> target_logical_path` (chunk or standalone facade target).
-    pub(crate) module_map: BTreeMap<String, String>,
+    pub module_map: BTreeMap<String, String>,
     /// Canonical bare entry aliases (`@imp/theme`, `@imp/core`, `@imp/components-shell`,
     /// `@imp/components-extra`) mapped to their primary chunk logical path.
-    pub(crate) entry_aliases: BTreeMap<String, String>,
+    pub entry_aliases: BTreeMap<String, String>,
     /// Original logical paths inlined into a chunk or aliased away (omitted from precache).
-    pub(crate) replaced_modules: BTreeSet<String>,
+    pub replaced_modules: BTreeSet<String>,
     /// Deterministic SHA-256 signature of the entire plan (for `GET /` ETag).
-    pub(crate) signature: String,
+    pub signature: String,
     /// Non-fatal fallback reasons for diagnostics and tests.
-    pub(crate) fallbacks: Vec<BundleError>,
+    pub fallbacks: Vec<BundleError>,
 }
 
 fn exports_collide(
@@ -1656,7 +1657,7 @@ fn topo_sccs(nodes: &BTreeSet<String>, adj: &BTreeMap<String, Vec<String>>) -> V
 /// Packs non-lazy, non-worker `ui/` ES modules into deterministic, acyclic,
 /// export-collision-free, content-hashed coarse chunks (`<= MAX_ESM_CHUNK_BYTES`).
 /// Unparseable or incompatible modules fall back cleanly to standalone serving.
-pub(crate) fn pack_ui_chunks(
+pub fn pack_ui_chunks(
     sources: &BTreeMap<String, String>,
     opts: &UiPackOptions<'_>,
     existing_keys: &BTreeSet<String>,
@@ -1729,8 +1730,8 @@ pub(crate) fn pack_ui_chunks(
         }
     }
 
-    // Alias pure `export * from '<standalone_leaf>'` facades (e.g. host/sw.js -> sw.js)
-    // when the target has no `default` export, saving a round trip without packing workers.
+    // Alias pure `export * from '<standalone_leaf>'` facades when the target has no
+    // `default` export, saving a round trip without packing workers.
     let mut aliases: BTreeMap<String, String> = BTreeMap::new();
     for path in candidates.clone() {
         let Some(spec) = parsed[&path].pure_star_facade.as_deref() else {
@@ -2069,11 +2070,7 @@ pub(crate) fn pack_ui_chunks(
                                     }
                                 }
                                 plan.module_map.insert(m.clone(), logical.clone());
-                                // Keep standalone `ui/core/sw.js` in offline precache for
-                                // direct service-worker fetches (which bypass importmaps).
-                                if m != "ui/core/sw.js" {
-                                    plan.replaced_modules.insert(m.clone());
-                                }
+                                plan.replaced_modules.insert(m.clone());
                             }
                             if let Some(alias) = entry_alias {
                                 plan.entry_aliases.insert(alias.to_string(), logical.clone());
@@ -2113,14 +2110,14 @@ pub(crate) fn pack_ui_chunks(
 
 /// Result of packing a single first-party plugin's eager `ui/dist/` ESM closure.
 #[derive(Debug, Clone)]
-pub(crate) struct PackedPluginPlan {
+pub struct PackedPluginPlan {
     /// Deterministic 16-hex SHA-256 distinct from `raw_tree_sha16`.
-    pub(crate) packed_sha16: String,
+    pub packed_sha16: String,
     /// Overridden `ui/dist/...` entries served under `packed_sha16`.
-    pub(crate) chunks: BTreeMap<String, PackedChunk>,
+    pub chunks: BTreeMap<String, PackedChunk>,
     /// Eager `ui/dist/...` modules absorbed into `chunks` (omitted from `assetUrls`
     /// unless also present as a key in `chunks`).
-    pub(crate) inlined: BTreeSet<String>,
+    pub inlined: BTreeSet<String>,
 }
 
 fn resolve_plugin_rel(from: &str, spec: &str) -> Option<String> {
@@ -2139,7 +2136,7 @@ fn resolve_plugin_rel(from: &str, spec: &str) -> Option<String> {
 /// imported modules out of the eager chunk and rewriting any lazy module that
 /// statically shares an eager module so every module evaluates strictly once.
 /// Returns `Ok(None)` when the eager closure has fewer than 2 modules.
-pub(crate) fn pack_plugin_chunks(
+pub fn pack_plugin_chunks(
     raw_tree_sha16: &str,
     dist_js: &BTreeMap<String, &str>,
 ) -> Result<Option<PackedPluginPlan>, BundleError> {

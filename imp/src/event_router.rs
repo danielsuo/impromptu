@@ -1,11 +1,13 @@
 //! Thin `core::emit::EmitRouter` bridge, `[net-events]` config, and OOP
 //! `impromptu-net` RPC bridge (`net/emit`, `net/probe`, `net/serve`). All `http(s)://` and
-//! `unix://` transport, `emit_event` tool, & `axum` serving live exclusively in `plugins/net/`.
+//! `unix://` transport, `emit_event` tool, & `axum` serving live exclusively in `packages/net/`.
 
 use impromptu_core::emit::{EmitRouter, EmitStatus};
 use impromptu_core::{lock_or_recover, Context, Event, Func, Output};
-use impromptu_core::config::{config_path, try_load_config_section};
-use impromptu_core::plugin::{load_plugins_from_config, load_plugins_from_roots, resolve_bare_plugin_exe, Capability, CapabilitySet, PluginSpec};
+use crate::runtime::plugin_fs::{load_plugins_from_config, load_plugins_from_roots};
+use crate::runtime::{try_load_config_section, wait_shutdown_signal};
+use impromptu_core::pkg::runtime::config_path;
+use impromptu_core::plugin::{resolve_bare_plugin_exe, Capability, CapabilitySet, PluginSpec};
 use impromptu_turn::plugin::ExecPlugins;
 use impromptu_turn::{ContextTurnExt, EventPartsExt};
 use serde::{Deserialize, Serialize};
@@ -410,7 +412,7 @@ pub async fn serve_via_net_plugin(
     ctx.source(|sink, stop| async move {
         tokio::select! {
             _ = stop.cancelled() => {}
-            _ = impromptu_core::child::wait_shutdown_signal() => {
+            _ = wait_shutdown_signal() => {
                 sink.push(Event::new("shutdown", json!({"reason": "signal"})).with_priority(100));
             }
         }

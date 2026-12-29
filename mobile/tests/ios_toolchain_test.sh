@@ -28,7 +28,7 @@ trap cleanup EXIT INT TERM
 unset DEVELOPER_DIR GITHUB_ENV GITHUB_OUTPUT
 unset DEVELOPMENT_TEAM ASC_API_KEY_ID ASC_API_ISSUER_ID
 unset ASC_API_KEY_PATH ASC_API_KEY_P8 ASC_API_KEY_P8_BASE64
-unset IMP_BUNDLE_IDENTIFIER MARKETING_VERSION CURRENT_PROJECT_VERSION OUTPUT_DIR
+unset IMP_BUNDLE_IDENTIFIER IMP_APP_GROUP_IDENTIFIER IMP_PUSH_RELAY_URL MARKETING_VERSION CURRENT_PROJECT_VERSION OUTPUT_DIR
 
 PASS_COUNT=0
 FAIL_COUNT=0
@@ -136,6 +136,8 @@ if [[ "${1:-}" == "archive" ]]; then
   ota_url="https://impromptu.github.io/impromptu/ota/ui-bundle-manifest.json"
   ota_pub=""
   bundle_id="is.suo.impromptu"
+  app_group_id=""
+  push_relay_url="https://push.impromptu.suo.is"
   short_ver="0.0.1"
   build_ver="1"
   prev=""
@@ -155,6 +157,16 @@ if [[ "${1:-}" == "archive" ]]; then
       ota_pub="${arg#IMP_UI_BUNDLE_PUBLIC_KEY_HEX=}"
     elif [[ "${arg}" == IMP_BUNDLE_IDENTIFIER=* ]]; then
       bundle_id="${arg#IMP_BUNDLE_IDENTIFIER=}"
+    elif [[ "${arg}" == IMP_APP_GROUP_IDENTIFIER=* ]]; then
+      app_group_id="${arg#IMP_APP_GROUP_IDENTIFIER=}"
+    elif [[ "${arg}" == IMP_PUSH_RELAY_URL=* ]]; then
+      raw="${arg#IMP_PUSH_RELAY_URL=}"
+      raw="${raw%%//*}"
+      sep_tok='$(IMP_URL_SCHEME_SEP)'
+      while [[ "${raw}" == *"${sep_tok}"* ]]; do
+        raw="${raw%%"${sep_tok}"*}:/${raw#*"${sep_tok}"}"
+      done
+      push_relay_url="${raw}"
     elif [[ "${arg}" == MARKETING_VERSION=* ]]; then
       short_ver="${arg#MARKETING_VERSION=}"
     elif [[ "${arg}" == CURRENT_PROJECT_VERSION=* ]]; then
@@ -176,22 +188,37 @@ if [[ "${1:-}" == "archive" ]]; then
     if [[ "${STUB_OMIT_SUPPORTS_LIVE_ACTIVITIES:-0}" != "1" ]]; then
       live_act_xml=$'  <key>NSSupportsLiveActivities</key>\n  <true/>'
     fi
+    eff_app_group="${app_group_id:-group.${bundle_id}}"
+    bg_modes_xml=""
+    if [[ "${STUB_OMIT_BG_MODES:-0}" != "1" ]]; then
+      bg_modes_xml=$'  <key>UIBackgroundModes</key>\n  <array>\n    <string>remote-notification</string>\n    <string>fetch</string>\n    <string>processing</string>\n  </array>'
+    fi
     cat > "${app_dir}/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+  <key>BGTaskSchedulerPermittedIdentifiers</key>
+  <array>
+    <string>${bundle_id}.refresh</string>
+    <string>${bundle_id}.bundle-stage</string>
+  </array>
   <key>CFBundleIdentifier</key>
   <string>${bundle_id}</string>
   <key>CFBundleShortVersionString</key>
   <string>${short_ver}</string>
   <key>CFBundleVersion</key>
   <string>${build_ver}</string>
+  <key>IMPAppGroupIdentifier</key>
+  <string>${eff_app_group}</string>
+  <key>IMPPushRelayURL</key>
+  <string>${STUB_PLIST_PUSH_RELAY_URL:-${push_relay_url}}</string>
   <key>IMPUIBundleManifestURL</key>
   <string>${STUB_PLIST_MANIFEST_URL:-${ota_url}}</string>
   <key>IMPUIBundlePublicKeyHex</key>
   <string>${ota_pub}</string>
 ${live_act_xml}
+${bg_modes_xml}
 </dict>
 </plist>
 PLIST
@@ -217,6 +244,38 @@ PLIST
   <dict>
     <key>NSExtensionPointIdentifier</key>
     <string>com.apple.widgetkit-extension</string>
+  </dict>
+</dict>
+</plist>
+PLIST
+    fi
+    if [[ "${STUB_OMIT_NSE_APPEX:-0}" != "1" ]]; then
+      nse_dir="${app_dir}/PlugIns/ImpromptuNotificationService.appex"
+      mkdir -p "${nse_dir}"
+      printf '<plist version="1.0"><dict/></plist>' > "${nse_dir}/PrivacyInfo.xcprivacy"
+      nse_bid="${STUB_NSE_BUNDLE_ID:-${bundle_id}.NotificationService}"
+      nse_short="${STUB_NSE_SHORT_VER:-${short_ver}}"
+      nse_build="${STUB_NSE_BUILD_VER:-${build_ver}}"
+      nse_group="${STUB_NSE_APP_GROUP:-${eff_app_group}}"
+      cat > "${nse_dir}/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>${nse_bid}</string>
+  <key>CFBundleShortVersionString</key>
+  <string>${nse_short}</string>
+  <key>CFBundleVersion</key>
+  <string>${nse_build}</string>
+  <key>IMPAppGroupIdentifier</key>
+  <string>${nse_group}</string>
+  <key>NSExtension</key>
+  <dict>
+    <key>NSExtensionPointIdentifier</key>
+    <string>com.apple.usernotifications.service</string>
+    <key>NSExtensionPrincipalClass</key>
+    <string>ImpromptuNotificationService.NotificationService</string>
   </dict>
 </dict>
 </plist>
@@ -1083,6 +1142,352 @@ print("ok")
 PY
 assert_eq "Live Activity host wiring connects Constants, BridgeEnvelope, App controllers, and deep links" \
   "ok" "$(cat "${live_act_wiring_file}")"
+
+# 15c. Background engine, APNs/App Group entitlements, NSE target, and archive gates.
+bg_check_file="${WORK_DIR}/background_engine_check.txt"
+python3 - "${REPO_ROOT}" > "${bg_check_file}" <<'PY'
+import pathlib, plistlib, re, sys
+
+root = pathlib.Path(sys.argv[1])
+ios = root / "mobile" / "ios"
+
+xcconfig = (ios / "Config" / "Signing.xcconfig").read_text(encoding="utf-8")
+for needle in (
+    "IMP_APP_GROUP_IDENTIFIER = group.$(IMP_BUNDLE_IDENTIFIER)",
+    "IMP_PUSH_KEYCHAIN_SERVICE = $(IMP_BUNDLE_IDENTIFIER).push.v1",
+    "IMP_APS_ENVIRONMENT = development",
+    "IMP_PUSH_RELAY_URL = https$(IMP_URL_SCHEME_SEP)/push.impromptu.suo.is",
+):
+    assert needle in xcconfig, f"Signing.xcconfig missing: {needle}"
+
+app_ent = plistlib.loads((ios / "Impromptu.entitlements").read_bytes())
+assert app_ent.get("aps-environment") == "$(IMP_APS_ENVIRONMENT)", f"bad aps-environment: {app_ent}"
+assert app_ent.get("com.apple.security.application-groups") == ["$(IMP_APP_GROUP_IDENTIFIER)"], f"bad app groups: {app_ent}"
+
+nse_ent = plistlib.loads((ios / "NotificationService" / "ImpromptuNotificationService.entitlements").read_bytes())
+assert nse_ent.get("com.apple.security.application-groups") == ["$(IMP_APP_GROUP_IDENTIFIER)"], f"bad NSE app groups: {nse_ent}"
+assert "aps-environment" not in nse_ent, "NSE must not declare aps-environment"
+
+app_plist = plistlib.loads((ios / "Info.plist").read_bytes())
+assert set(app_plist.get("UIBackgroundModes") or []) == {"remote-notification", "fetch", "processing"}, "bad UIBackgroundModes"
+assert app_plist.get("BGTaskSchedulerPermittedIdentifiers") == [
+    "$(IMP_BUNDLE_IDENTIFIER).refresh",
+    "$(IMP_BUNDLE_IDENTIFIER).bundle-stage",
+], "bad BGTaskSchedulerPermittedIdentifiers"
+assert app_plist.get("IMPAppGroupIdentifier") == "$(IMP_APP_GROUP_IDENTIFIER)"
+assert app_plist.get("IMPPushKeychainService") == "$(IMP_PUSH_KEYCHAIN_SERVICE)"
+assert app_plist.get("IMPPushRelayURL") == "$(IMP_PUSH_RELAY_URL)"
+
+nse_plist = plistlib.loads((ios / "NotificationService" / "Info.plist").read_bytes())
+ns_ext = nse_plist.get("NSExtension") or {}
+assert ns_ext.get("NSExtensionPointIdentifier") == "com.apple.usernotifications.service"
+assert ns_ext.get("NSExtensionPrincipalClass") == "$(PRODUCT_MODULE_NAME).NotificationService"
+assert nse_plist.get("IMPAppGroupIdentifier") == "$(IMP_APP_GROUP_IDENTIFIER)"
+assert nse_plist.get("IMPKeychainService") == "$(IMP_KEYCHAIN_SERVICE)"
+assert nse_plist.get("IMPPushKeychainService") == "$(IMP_PUSH_KEYCHAIN_SERVICE)"
+
+privacy = plistlib.loads((ios / "PrivacyInfo.xcprivacy").read_bytes())
+api_map = {
+    entry["NSPrivacyAccessedAPIType"]: set(entry.get("NSPrivacyAccessedAPITypeReasons") or [])
+    for entry in privacy.get("NSPrivacyAccessedAPITypes") or []
+}
+assert api_map.get("NSPrivacyAccessedAPICategoryUserDefaults") == {"CA92.1"}, "unexpected UserDefaults privacy reasons"
+assert "C617.1" in api_map.get("NSPrivacyAccessedAPICategoryFileTimestamp", set()), "missing FileTimestamp reason C617.1"
+
+pbx = (ios / "Impromptu.xcodeproj" / "project.pbxproj").read_text(encoding="utf-8")
+for must_have in (
+    "name = ImpromptuNotificationService;",
+    "ImpromptuNotificationService.appex in Embed Foundation Extensions",
+    'PRODUCT_BUNDLE_IDENTIFIER = "$(IMP_BUNDLE_IDENTIFIER).NotificationService";',
+    "INFOPLIST_FILE = NotificationService/Info.plist;",
+    "CODE_SIGN_ENTITLEMENTS = NotificationService/ImpromptuNotificationService.entitlements;",
+    "NotificationService.swift",
+    "BackgroundEngineController.swift",
+    "PushCrypto.swift",
+    "AppGroupDeltaCache.swift",
+    "PushEngine.swift",
+    "BackgroundOutbox.swift",
+    "DirectStoreTransport.swift",
+    "DirectStoreAppCoordinator.swift",
+):
+    assert must_have in pbx, f"project.pbxproj missing: {must_have}"
+
+# Ensure every Swift source under Sources/ImpromptuIOSCore and App is listed in project.pbxproj.
+for sub in ("Sources/ImpromptuIOSCore", "App", "NotificationService"):
+    for sf in sorted((ios / sub).glob("*.swift")):
+        assert f"path = {sf.name};" in pbx, f"project.pbxproj missing fileRef for {sub}/{sf.name}"
+
+# Ensure NSE does not link the heavy embedded Rust demo staticlib (24 MB memory cap).
+nse_cfgs = re.findall(r"PRODUCT_MODULE_NAME = ImpromptuNotificationService;[^}]*", pbx)
+assert len(nse_cfgs) == 2, f"expected 2 NSE build configs, got {len(nse_cfgs)}"
+assert pbx.count("-limpromptu_mobile") == 2, "only host app Debug/Release may link -limpromptu_mobile"
+
+constants = (ios / "Sources/ImpromptuIOSCore/Constants.swift").read_text(encoding="utf-8")
+assert 'defaultAppGroupIdentifier = "group.is.suo.impromptu"' in constants
+demo_block = re.search(r"impHostDemoCapabilities:\s*\[String\]\s*=\s*\[(.*?)\]", constants, re.S).group(1)
+live_block = re.search(r"impHostCapabilities:\s*\[String\]\s*=\s*\[(.*?)\]", constants, re.S).group(1)
+for cap in ("push.v1", "push.relay_e2ee_v1", "push.relay_wake_v1", "background.delta_v1", "background.outbox_v1"):
+    assert f'"{cap}"' in live_block, f"impHostCapabilities missing {cap}"
+    assert f'"{cap}"' not in demo_block, f"impHostDemoCapabilities leaked {cap}"
+
+app_del = (ios / "App/AppDelegate.swift").read_text(encoding="utf-8")
+for needle in (
+    "didRegisterForRemoteNotificationsWithDeviceToken",
+    "didReceiveRemoteNotification",
+    "handleEventsForBackgroundURLSession",
+    "registerBackgroundTasks",
+):
+    assert needle in app_del, f"AppDelegate.swift missing {needle}"
+assert "try? PushRelayURL.normalize" not in app_del, "AppDelegate must not silently fall back on invalid IMPPushRelayURL"
+
+bg_ctrl = (ios / "App/BackgroundEngineController.swift").read_text(encoding="utf-8")
+assert "willPerformHTTPRedirection" not in bg_ctrl, "background URLSession never invokes willPerformHTTPRedirection"
+assert "didReceive response: URLResponse" not in bg_ctrl, "background URLSession upload tasks never invoke dataTask:didReceiveResponse:"
+assert "ResponseDisposition" not in bg_ctrl, "unused URLSession.ResponseDisposition handler must be removed"
+for needle in (
+    "didBecomeInvalidWithError",
+    "isPairingConfirmedAbsent",
+    "isSameUploadTarget",
+    "matchesServerTrustOrigin",
+    "reattachIfNeeded",
+    "cancelGenerations",
+    "fileExists(atPath: request.fileURL.path)",
+    "requireProfileInstanceId: instanceId",
+    "didReceive response: UNNotificationResponse",
+):
+    assert needle in bg_ctrl, f"BackgroundEngineController.swift missing {needle}"
+
+lam = (ios / "App/LiveActivityManager.swift").read_text(encoding="utf-8")
+for needle in ("pushToStartTokenUpdates", "pushTokenUpdates", "activityStateUpdates", "contentUpdates"):
+    assert needle in lam, f"LiveActivityManager.swift missing {needle}"
+
+for needle in ("isPairingForegroundActive", "setActiveForegroundPairingId", "maxReplyBytes"):
+    assert needle in bg_ctrl, f"BackgroundEngineController.swift missing {needle}"
+
+ivm_src = (ios / "App/InstanceViewManager.swift").read_text(encoding="utf-8")
+for needle in ("setActiveForegroundPairingId", "maxReplyBytes: request.maxReplyBytes", "withoutStagedSync"):
+    assert needle in ivm_src, f"InstanceViewManager.swift missing {needle}"
+
+push_eng = (ios / "Sources/ImpromptuIOSCore/PushEngine.swift").read_text(encoding="utf-8")
+for needle in ("maxStagedSyncBytes", '"events_page"', '"incoming_trees"', "allowStagedSync"):
+    assert needle in push_eng, f"PushEngine.swift missing {needle}"
+
+delta_cache = (ios / "Sources/ImpromptuIOSCore/AppGroupDeltaCache.swift").read_text(encoding="utf-8")
+for needle in ("stagedSyncJson", "withoutStagedSync", "allowStagedSync", "clearGeneration"):
+    assert needle in delta_cache, f"AppGroupDeltaCache.swift missing {needle}"
+
+nse_src = (ios / "NotificationService/NotificationService.swift").read_text(encoding="utf-8")
+for forbidden in ("events_page", "incoming_trees", "stagedSyncJson", "maxStagedSyncBytes"):
+    assert forbidden not in nse_src, f"NotificationService.swift must stay strictly on 64 KiB /api/push/delta (found {forbidden})"
+
+wf = (root / ".github" / "workflows" / "ios.yml").read_text(encoding="utf-8")
+assert "mobile/ios/NotificationService/Info.plist" in wf, "ios.yml missing plutil lint for NotificationService/Info.plist"
+assert "mobile/ios/NotificationService/ImpromptuNotificationService.entitlements" in wf, "ios.yml missing plutil lint for NotificationService entitlements"
+assert "PlugIns/ImpromptuNotificationService.appex" in wf, "ios.yml missing embedded NSE appex assertion"
+
+print("ok")
+PY
+assert_eq "Background engine plists, entitlements, PrivacyInfo, NSE target, and pbxproj pass structural audit" \
+  "ok" "$(cat "${bg_check_file}")"
+
+# 15d. Multi-user iOS route.store, strict ApnsImpEnvelope, and per-space delta/notification wipe wiring.
+m61b_check_file="${WORK_DIR}/multi_user_ios_check.txt"
+python3 - "${REPO_ROOT}" > "${m61b_check_file}" <<'PY'
+import pathlib, re, sys
+
+root = pathlib.Path(sys.argv[1])
+ios = root / "mobile" / "ios"
+
+server_url = (ios / "Sources/ImpromptuIOSCore/ServerURL.swift").read_text(encoding="utf-8")
+for needle in (
+    "public static func isValidSpaceId(_ value: String) -> Bool",
+    "public let store: String?",
+    'URLQueryItem(name: "store", value: store)',
+    'params["store"].flatMap { $0.isEmpty ? nil : $0 }',
+    'return URL(string: "\\(baseURLString)/shell.html?v=\\(warmedUIVersion)")',
+    'lower == "/imp-frame.html"',
+    'lower == "/frame"',
+    'lower.hasPrefix("/frame/")',
+):
+    assert needle in server_url, f"ServerURL.swift missing {needle}"
+
+bridge_env = (ios / "Sources/ImpromptuIOSCore/BridgeEnvelope.swift").read_text(encoding="utf-8")
+for needle in (
+    "lowerRel === '/imp-frame.html'",
+    "lowerRel === '/frame'",
+    "lowerRel.startsWith('/frame/')",
+    r"/^\\/stores\\/[a-z0-9][a-z0-9_-]{0,31}\\/api\\/v1\\/events$/.test(rel)",
+):
+    assert needle in bridge_env, f"BridgeEnvelope.swift missing {needle}"
+
+direct_store = (ios / "Sources/ImpromptuIOSCore/DirectStoreTransport.swift").read_text(encoding="utf-8")
+assert 'case defaultStore = "default_store"' in direct_store, "DirectStoreTransport.swift missing default_store support"
+
+retired_prefixes = (
+    "/api/artifacts",
+    "/api/friction",
+    "/api/onboarding",
+    "/api/tags",
+    "/api/reactions",
+    "/api/usage",
+    "/api/inspect",
+    "/api/skills",
+    "/api/presence",
+    "/api/attachments",
+)
+for sub in ("App", "Sources", "NotificationService", "LiveActivity"):
+    for sf in sorted((ios / sub).rglob("*.swift")):
+        for lineno, line in enumerate(sf.read_text(encoding="utf-8").splitlines(), 1):
+            stripped = line.lstrip()
+            if stripped.startswith("//"):
+                continue
+            for retired in retired_prefixes:
+                assert retired not in line, f"{sf.relative_to(root)}:{lineno} references retired route {retired}"
+
+la_bridge = (ios / "Sources/ImpromptuIOSCore/LiveActivityBridge.swift").read_text(encoding="utf-8")
+for needle in (
+    'URLQueryItem(name: "store", value: store)',
+    "serverURL.allowsImpHost(for: url)",
+):
+    assert needle in la_bridge, f"LiveActivityBridge.swift missing {needle}"
+
+push_crypto = (ios / "Sources/ImpromptuIOSCore/PushCrypto.swift").read_text(encoding="utf-8")
+for needle in (
+    'allowedKeys: Set<String> = ["pairing_id", "store", "view", "channel", "thread"]',
+    "Identifiers.isValidSpaceId",
+):
+    assert needle in push_crypto, f"PushCrypto.swift missing {needle}"
+
+push_eng = (ios / "Sources/ImpromptuIOSCore/PushEngine.swift").read_text(encoding="utf-8")
+for needle in (
+    'allowedE2EEKeys: Set<String> = ["v", "mode", "rid", "mid", "enc", "ct"]',
+    'allowedZeroContentKeys: Set<String> = ["v", "mode", "rid", "mid"]',
+    "keys == allowedE2EEKeys",
+    "keys == allowedZeroContentKeys",
+):
+    assert needle in push_eng, f"PushEngine.swift missing {needle}"
+
+delta_cache = (ios / "Sources/ImpromptuIOSCore/AppGroupDeltaCache.swift").read_text(encoding="utf-8")
+for needle in (
+    "storeId: String? = nil",
+    "Identifiers.isValidSpaceId(storeId)",
+    "record.storeId.lowercased() != storeId",
+    "cur.storeId.lowercased() == storeId",
+):
+    assert needle in delta_cache, f"AppGroupDeltaCache.swift missing {needle}"
+
+bg_ctrl = (ios / "App/BackgroundEngineController.swift").read_text(encoding="utf-8")
+for needle in (
+    "func clearStagedDeltas(pairingId: String, storeId: String? = nil)",
+    "try? cache.clearStagedDeltas(forPairingId: pairingId, resetCursor: false)",
+    "Identifiers.isValidSpaceId(storeId)",
+    "Identifiers.parsePairingId(pairingId)?.canonical",
+    "try? cache.clearStagedDeltas(forPairingId: canonical, storeId: storeId, resetCursor: true)",
+    "pendingDeepLinks.removeAll { $0.pairingId == canonical && $0.route.store == storeId }",
+    "removeDeliveredNotifications(forPairingId: canonical, storeId: storeId)",
+    "private func removeDeliveredNotifications(forPairingId pairingId: String, storeId: String? = nil)",
+    "storeId == nil || link.route.store == storeId",
+):
+    assert needle in bg_ctrl, f"BackgroundEngineController.swift missing {needle}"
+
+ivm_src = (ios / "App/InstanceViewManager.swift").read_text(encoding="utf-8")
+for needle in (
+    "case let .backgroundClearStagedDeltas(storeId):",
+    "backgroundEngine?.clearStagedDeltas(pairingId: slot.pairingId, storeId: storeId)",
+):
+    assert needle in ivm_src, f"InstanceViewManager.swift missing {needle}"
+
+bridge = (ios / "Sources/ImpromptuIOSCore/BridgeEnvelope.swift").read_text(encoding="utf-8")
+for needle in (
+    "case backgroundClearStagedDeltas(storeId: String? = nil)",
+    "Identifiers.isValidSpaceId(storeId)",
+    "clearStagedDeltas: (storeId) =>",
+    "storeId === undefined || storeId === null ? {} : { storeId }",
+    "let pendingNeedsYouStore = null;",
+    "function applyNeedsYouInboxRoute(store)",
+    "applyNeedsYouInboxRoute(store);",
+    "applyNeedsYouInboxRoute(rawStore);",
+):
+    assert needle in bridge, f"BridgeEnvelope.swift missing {needle}"
+
+fn_match = re.search(r"function applyNeedsYouInboxRoute\(store\)\s*\{([\s\S]*?)\n          \}", bridge)
+assert fn_match, "could not locate applyNeedsYouInboxRoute(store) body"
+fn_body = fn_match.group(1)
+positions = [
+    fn_body.index("next.set('store', store)"),
+    fn_body.index("next.set('view', 'tasks')"),
+    fn_body.index("next.set('tab', 'global')"),
+    fn_body.index("next.set('filter', 'needs_you')"),
+]
+assert positions == sorted(positions), "applyNeedsYouInboxRoute must prepend store before view/tab/filter"
+assert bridge.count("pendingNeedsYouStore = null;") >= 5, (
+    "pendingNeedsYouStore must be initialized and cleared on failed, flush, ready needs_you, and non-needs_you"
+)
+
+print("ok")
+PY
+assert_eq "Multi-user iOS route.store, strict ApnsImpEnvelope, and per-space wipe wiring pass audit" \
+  "ok" "$(cat "${m61b_check_file}")"
+
+rc=0
+out="$(STUB_XCODE_VER=$'Xcode 27.2\nBuild version 27B52' STUB_SDK_VER="27.2" \
+  STUB_OMIT_NSE_APPEX=1 \
+  run_archive "${STUB_PATH}" "${WORK_DIR}/out_nse_missing" --export-only)" || rc=$?
+assert_eq "archive rejects missing ImpromptuNotificationService.appex" "1" "${rc}"
+assert_contains "archive reports missing NSE appex" "ImpromptuNotificationService.appex" "${out}"
+
+rc=0
+out="$(STUB_XCODE_VER=$'Xcode 27.2\nBuild version 27B52' STUB_SDK_VER="27.2" \
+  STUB_NSE_BUNDLE_ID="is.suo.wrong.NotificationService" \
+  run_archive "${STUB_PATH}" "${WORK_DIR}/out_nse_bad_bid" --export-only)" || rc=$?
+assert_eq "archive rejects mismatched NSE CFBundleIdentifier" "1" "${rc}"
+
+rc=0
+out="$(STUB_XCODE_VER=$'Xcode 27.2\nBuild version 27B52' STUB_SDK_VER="27.2" \
+  STUB_OMIT_BG_MODES=1 \
+  run_archive "${STUB_PATH}" "${WORK_DIR}/out_no_bg_modes" --export-only)" || rc=$?
+assert_eq "archive rejects missing UIBackgroundModes" "1" "${rc}"
+
+rc=0
+out="$(STUB_XCODE_VER=$'Xcode 27.2\nBuild version 27B52' STUB_SDK_VER="27.2" \
+  STUB_NSE_APP_GROUP="group.is.suo.wrong" \
+  run_archive "${STUB_PATH}" "${WORK_DIR}/out_nse_bad_group" --export-only)" || rc=$?
+assert_eq "archive rejects mismatched NSE IMPAppGroupIdentifier" "1" "${rc}"
+
+rc=0
+out="$(IMP_APP_GROUP_IDENTIFIER="group.com.example.impromptu" IMP_PUSH_RELAY_URL="https://relay.example.com/" \
+  STUB_XCODE_VER=$'Xcode 27.2\nBuild version 27B52' STUB_SDK_VER="27.2" \
+  run_archive "${STUB_PATH}" "${WORK_DIR}/out_bg_custom" --export-only)" || rc=$?
+assert_eq "archive accepts custom IMP_APP_GROUP_IDENTIFIER and IMP_PUSH_RELAY_URL" "0" "${rc}"
+
+for bad_relay in "https://relay.example.internal" "https://10.0.0.5" "https://127.0.0.1" "https://relay.example.com/a/../b"; do
+  rc=0
+  out="$(IMP_PUSH_RELAY_URL="${bad_relay}" \
+    STUB_XCODE_VER=$'Xcode 27.2\nBuild version 27B52' STUB_SDK_VER="27.2" \
+    run_archive "${STUB_PATH}" "${WORK_DIR}/out_bg_bad_relay" --export-only)" || rc=$?
+  assert_eq "archive rejects disallowed IMP_PUSH_RELAY_URL (${bad_relay})" "1" "${rc}"
+done
+
+rc=0
+out="$(STUB_PLIST_PUSH_RELAY_URL="https://10.0.0.5" \
+  STUB_XCODE_VER=$'Xcode 27.2\nBuild version 27B52' STUB_SDK_VER="27.2" \
+  run_archive "${STUB_PATH}" "${WORK_DIR}/out_bg_bad_plist_relay" --export-only)" || rc=$?
+assert_eq "archive rejects disallowed archived Info.plist IMPPushRelayURL" "1" "${rc}"
+
+if command -v openssl >/dev/null 2>&1; then
+  ec_key="${WORK_DIR}/bootstrap_nse_ec.p8"
+  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out "${ec_key}" >/dev/null 2>&1
+  chmod 0600 "${ec_key}"
+  out="$(bash "${REPO_ROOT}/mobile/ios/scripts/bootstrap_testflight.sh" \
+    --team A1B2C3D4E5 \
+    --key-id ABC1234567 \
+    --issuer-id 00000000-0000-0000-0000-000000000000 \
+    --key-path "${ec_key}" \
+    --bundle-id is.suo.impromptu \
+    --dry-run 2>&1)"
+  assert_contains "bootstrap_testflight.sh plans NotificationService child Bundle ID" \
+    "is.suo.impromptu.NotificationService" "${out}"
+fi
 
 # 16. Ensure archive_testflight.sh and select_xcode.sh left no stray temp directories behind.
 stray="$(ls -d "${WORK_DIR}"/impromptu-asc.* "${WORK_DIR}"/impromptu-xcode.* 2>/dev/null || true)"

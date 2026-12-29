@@ -31,8 +31,10 @@ fn cli_pair_parses_flags_and_subcommands_and_rejects_invalid_args() {
             scope: PairScopeArg::Owner,
             ttl: 300,
             label: None,
+            url: None,
             native_qr: false,
             qr: false,
+            no_wait: false,
             open: false,
             json: false,
         }))
@@ -47,8 +49,11 @@ fn cli_pair_parses_flags_and_subcommands_and_rejects_invalid_args() {
         "120",
         "--label",
         "iPhone",
+        "--url",
+        "https://studio.tail1234.ts.net",
         "--native-qr",
         "--qr",
+        "--no-wait",
         "--open",
         "--json",
     ])
@@ -60,8 +65,10 @@ fn cli_pair_parses_flags_and_subcommands_and_rejects_invalid_args() {
             scope: PairScopeArg::ReadOnly,
             ttl: 120,
             label: Some("iPhone".into()),
+            url: Some("https://studio.tail1234.ts.net".into()),
             native_qr: true,
             qr: true,
+            no_wait: true,
             open: true,
             json: true,
         }))
@@ -169,11 +176,14 @@ fn imp_pair_offline_qr_suppression_json_no_cleartext_and_open_safety() {
     assert!(!stdout_text.contains("?code="), "must never emit ?code=: {stdout_text}");
     assert!(stdout_text.contains("180s") || stdout_text.contains("3m"), "expected expiry: {stdout_text}");
 
-    // 2. Explicit `--qr` renders compact Unicode half-block QR even on non-TTY.
+    // 2. Explicit `--qr` renders compact ANSI-free Unicode half-block QR even on non-TTY.
     let out_qr = Command::new(&imp)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", &xdg_cfg)
         .env("XDG_STATE_HOME", &xdg_state)
+        .env("LC_ALL", "C.UTF-8")
+        .env("TERM", "xterm-256color")
+        .env_remove("COLUMNS")
         .args(["pair", "--qr"])
         .output()
         .expect("run imp pair --qr");
@@ -183,6 +193,7 @@ fn imp_pair_offline_qr_suppression_json_no_cleartext_and_open_safety() {
         stdout_qr.contains('█') && (stdout_qr.contains('▀') || stdout_qr.contains('▄')),
         "expected half-block QR with --qr: {stdout_qr}"
     );
+    assert!(!stdout_qr.contains('\x1b'), "non-TTY --qr must stay ANSI-free");
     assert!(!stdout_qr.contains("?code="));
 
     // 3. `--json` returns unified `#code=` web_pair_url and native `impromptu://pair` qr_uri,
@@ -296,16 +307,20 @@ async fn imp_pair_list_and_revoke_work_live_with_running_ui_server() {
     let store_path = xdg_state.join("impromptu/store.db");
     let cfg_path = xdg_cfg.join("impromptu/config.toml");
 
-    // Start a real in-process `impromptu_ui` server with device_auth enabled on an ephemeral port.
+    // Start a real in-process `StoreHttpServer` with device_auth enabled on an ephemeral port.
     impromptu::register_oss_builtins();
-    impromptu_ui::register_ui_assets!(impromptu_ui_assets);
-    let mut ui_cfg = impromptu_ui::ServerConfig::new(&store_path);
-    ui_cfg.bind = "127.0.0.1".into();
-    ui_cfg.port = 0;
-    ui_cfg.device_auth = true;
-    ui_cfg.auth_dir = Some(auth_dir.clone());
-    let server = impromptu_ui::start_server(ui_cfg).await.expect("start ui server");
-    let addr = server.addr();
+    fs::create_dir_all(&auth_dir).unwrap();
+    let store = impromptu_store::open_store_path(&store_path).expect("open store");
+    let dev_store =
+        impromptu_store_http::DeviceAuthStore::open(&auth_dir).expect("open device auth");
+    let sh = impromptu_store_http::StoreHttpServer::from_store(store)
+        .device_auth(dev_store)
+        .auth_dir(&auth_dir)
+        .build()
+        .expect("build store_http");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let server = sh.spawn(listener).expect("spawn store_http");
+    let addr = server.local_addr();
 
     fs::write(
         &cfg_path,
@@ -444,5 +459,357 @@ async fn imp_pair_list_and_revoke_work_live_with_running_ui_server() {
         .expect("revoked device 2 request");
     assert_eq!(denied2.status(), reqwest::StatusCode::UNAUTHORIZED);
 
-    server.shutdown().await;
+    let _ = server.shutdown().await;
+}
+
+struct ChildGuard(std::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+async fn spawn_imp_ui(
+    imp: &Path,
+    home: &Path,
+    xdg_cfg: &Path,
+    xdg_state: &Path,
+    cfg_path: &Path,
+    store_path: &Path,
+) -> (ChildGuard, u16) {
+    use std::io::BufRead;
+    let mut child = Command::new(imp)
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", xdg_cfg)
+        .env("XDG_STATE_HOME", xdg_state)
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--store",
+            store_path.to_str().unwrap(),
+            "ui",
+            "--port",
+            "0",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn imp ui");
+    let stdout = child.stdout.take().expect("imp ui stdout");
+    let port = tokio::task::spawn_blocking(move || {
+        let reader = std::io::BufReader::new(stdout);
+        for line in reader.lines() {
+            let line = line.expect("read imp ui stdout");
+            if let Some(rest) = line.trim().strip_prefix("store-ui listening on http://") {
+                let addr: std::net::SocketAddr = rest.parse().expect("parse listen addr");
+                return addr.port();
+            }
+        }
+        panic!("imp ui exited before printing listening banner");
+    })
+    .await
+    .expect("join imp ui banner reader");
+    (ChildGuard(child), port)
+}
+
+#[test]
+fn imp_pair_loopback_warning_url_validation_ascii_fallback_and_narrow_terminal() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let xdg_cfg = tmp.path().join("xdg_cfg");
+    let xdg_state = tmp.path().join("xdg_state");
+    let stub_bin = tmp.path().join("bin");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(xdg_cfg.join("impromptu")).unwrap();
+    fs::create_dir_all(&xdg_state).unwrap();
+    write_exec(
+        &stub_bin.join("ip"),
+        "#!/bin/sh\n\
+         printf '2: wlan0 inet 192.168.1.42/24 scope global wlan0\\n'\n\
+         printf '3: tailscale0 inet 100.64.1.9/32 scope global tailscale0\\n'\n",
+    );
+    write_exec(
+        &stub_bin.join("ifconfig"),
+        "#!/bin/sh\n\
+         printf 'en0: flags=8863<UP>\\n\\tinet 192.168.1.42 netmask 0xffffff00\\n'\n\
+         printf 'utun4: flags=8051<UP>\\n\\tinet 100.64.1.9 netmask 0xffffffff\\n'\n",
+    );
+
+    let cfg_path = xdg_cfg.join("impromptu/config.toml");
+    let store_path = xdg_state.join("impromptu/store.db");
+    fs::write(
+        &cfg_path,
+        format!(
+            "[store]\npath = \"{}\"\n\n[ui]\nbind = \"127.0.0.1\"\nport = 7742\ndevice_auth = true\n",
+            store_path.display()
+        ),
+    )
+    .unwrap();
+
+    let imp = common::find_imp_binary();
+
+    // 1. Loopback-only config withholds QR and prints Tailscale + LAN guidance.
+    let lo = Command::new(&imp)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("PATH", &stub_bin)
+        .args(["pair"])
+        .output()
+        .expect("run imp pair loopback");
+    assert!(lo.status.success(), "stderr: {}", String::from_utf8_lossy(&lo.stderr));
+    let lo_out = String::from_utf8_lossy(&lo.stdout);
+    assert!(lo_out.contains("loopback-only") && lo_out.contains("Phone QR withheld"), "{lo_out}");
+    assert!(lo_out.contains("100.64.1.9") && lo_out.contains("HTTPS required"), "{lo_out}");
+    assert!(lo_out.contains("http://192.168.1.42:7742"), "{lo_out}");
+    assert!(!lo_out.contains("http://100.64.1.9"), "must never suggest cleartext Tailscale");
+    assert!(!lo_out.contains('█') && !lo_out.contains("########"));
+
+    // 2. Cleartext Tailscale & public --url rejected fail-closed.
+    for bad in ["http://100.64.0.5:7742", "http://box.tail1.ts.net", "http://imp.example.com"] {
+        let rej = Command::new(&imp)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &xdg_cfg)
+            .env("XDG_STATE_HOME", &xdg_state)
+            .args(["pair", "--url", bad])
+            .output()
+            .expect("run imp pair bad url");
+        assert!(!rej.status.success(), "expected {bad} to be rejected");
+    }
+
+    // 3. Explicit LAN --url emits native impromptu://pair?v=1&... QR payload (web_pair_url null).
+    let lan = Command::new(&imp)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .args(["pair", "--url", "http://192.168.1.42:7742", "--json"])
+        .output()
+        .expect("run imp pair lan json");
+    assert!(lan.status.success(), "stderr: {}", String::from_utf8_lossy(&lan.stderr));
+    let lan_val: Value = serde_json::from_slice(&lan.stdout).unwrap();
+    assert_eq!(lan_val["loopback_only"], false);
+    assert_eq!(lan_val["qr_payload_kind"], "native");
+    assert!(lan_val["web_pair_url"].is_null());
+    assert!(lan_val["qr_uri"]
+        .as_str()
+        .unwrap()
+        .starts_with("impromptu://pair?v=1&url=http%3A%2F%2F192.168.1.42%3A7742&code="));
+
+    // 4. TERM=dumb and LC_ALL=C render pure ASCII QR with symmetric 4-module (8-char) quiet zone.
+    for (term, locale) in [("dumb", "C.UTF-8"), ("xterm-256color", "C")] {
+        let ascii = Command::new(&imp)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &xdg_cfg)
+            .env("XDG_STATE_HOME", &xdg_state)
+            .env("TERM", term)
+            .env("LC_ALL", locale)
+            .env("COLUMNS", "200")
+            .args(["pair", "--url", "https://imp.example.com", "--qr"])
+            .output()
+            .expect("run imp pair ascii");
+        assert!(ascii.status.success(), "stderr: {}", String::from_utf8_lossy(&ascii.stderr));
+        let text = String::from_utf8_lossy(&ascii.stdout);
+        assert!(text.is_ascii() && !text.contains('\x1b'), "term={term} locale={locale}: {text}");
+        let qr_lines: Vec<&str> = text
+            .lines()
+            .filter(|l| l.len() >= 16 && l.bytes().all(|b| b == b'#' || b == b' '))
+            .collect();
+        assert!(qr_lines.len() >= 29, "expected ASCII QR rows, got {}", qr_lines.len());
+        let width = qr_lines[0].len();
+        assert_eq!(width, 2 * qr_lines.len(), "expected 2-char-per-module aspect");
+        for row in &qr_lines[..4] {
+            assert!(row.bytes().all(|b| b == b'#'));
+        }
+        for row in &qr_lines[qr_lines.len() - 4..] {
+            assert!(row.bytes().all(|b| b == b'#'));
+        }
+        for row in &qr_lines {
+            assert!(row.starts_with("########") && row.ends_with("########"));
+        }
+    }
+
+    // 5. Narrow terminal suppresses both UTF-8 (COLUMNS=30) and ASCII (COLUMNS=70) cleanly.
+    let narrow_utf8 = Command::new(&imp)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("TERM", "xterm-256color")
+        .env("LC_ALL", "C.UTF-8")
+        .env("COLUMNS", "30")
+        .args(["pair", "--url", "https://imp.example.com", "--qr"])
+        .output()
+        .expect("narrow utf8");
+    let nu = String::from_utf8_lossy(&narrow_utf8.stdout);
+    assert!(nu.contains("30 cols wide") && nu.contains("UTF-8 QR needs") && !nu.contains('█'), "{nu}");
+    assert!(nu.contains("Pair page:  https://imp.example.com/pair") && nu.contains("Short code: "));
+
+    let narrow_ascii = Command::new(&imp)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("TERM", "dumb")
+        .env("LC_ALL", "C")
+        .env("COLUMNS", "70")
+        .args(["pair", "--url", "https://imp.example.com", "--qr"])
+        .output()
+        .expect("narrow ascii");
+    let na = String::from_utf8_lossy(&narrow_ascii.stdout);
+    assert!(na.contains("70 cols wide") && na.contains("ASCII QR needs") && !na.contains("########"), "{na}");
+}
+
+#[tokio::test]
+async fn imp_pair_colocated_imp_ui_preserves_instance_id_and_rejects_replay_and_expiry() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let xdg_cfg = tmp.path().join("xdg_cfg");
+    let xdg_state = tmp.path().join("xdg_state");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(xdg_cfg.join("impromptu")).unwrap();
+    fs::create_dir_all(xdg_state.join("impromptu")).unwrap();
+
+    let auth_dir = xdg_cfg.join("impromptu/auth");
+    let store_path = xdg_state.join("impromptu/store.db");
+    let cfg_path = xdg_cfg.join("impromptu/config.toml");
+    // Both auth_token AND device_auth enabled (exact configuration written by `imp setup tailscale`).
+    fs::write(
+        &cfg_path,
+        format!(
+            "[store]\npath = \"{}\"\n\n[ui]\nbind = \"127.0.0.1\"\ndevice_auth = true\nauth_token = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\nauth_dir = \"{}\"\npublic_url = \"https://studio.tail1234.ts.net\"\n",
+            store_path.display(),
+            auth_dir.display(),
+        ),
+    )
+    .unwrap();
+
+    let imp = common::find_imp_binary();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let (ui1, port1) = spawn_imp_ui(&imp, &home, &xdg_cfg, &xdg_state, &cfg_path, &store_path).await;
+    let base1 = format!("http://127.0.0.1:{port1}");
+
+    // Root StaticUiHost discovery + /pair landing + ?code= 400 rejection.
+    let root_hello: Value = client
+        .get(format!("{base1}/.well-known/impromptu"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(root_hello["role"], "ui");
+    let store_mount = root_hello["stores"][0]["url"].as_str().unwrap().to_string();
+    assert_eq!(store_mount, "/stores/default");
+
+    let pair_resp = client.get(format!("{base1}/pair")).send().await.unwrap();
+    assert_eq!(pair_resp.status(), reqwest::StatusCode::OK);
+    let pair_html = pair_resp.text().await.unwrap();
+    assert!(pair_html.contains(r#"data-default-store="default""#));
+    assert!(pair_html.contains("Pairing code loaded from link."));
+    let bad_pair = client.get(format!("{base1}/pair?code=LEAK-1234")).send().await.unwrap();
+    assert_eq!(bad_pair.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert!(!bad_pair.text().await.unwrap().contains("LEAK-1234"));
+
+    // Unauthenticated /api/auth/status must return 401 (no auto_bearer).
+    let auth_st = client
+        .get(format!("{base1}{store_mount}/api/auth/status"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(auth_st.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Mint pairing offer and verify persistent instance_id matches live colocated store_http.
+    let mint = |ttl: &str| -> Value {
+        let out = Command::new(&imp)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &xdg_cfg)
+            .env("XDG_STATE_HOME", &xdg_state)
+            .args(["pair", "--ttl", ttl, "--json"])
+            .output()
+            .expect("imp pair");
+        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let offer = mint("120");
+    let offer_iid = offer["instance_id"].as_str().unwrap().to_string();
+    assert!(offer["qr_uri"].as_str().unwrap().contains(&format!("&iid={offer_iid}")));
+
+    let store_hello: Value = client
+        .get(format!("{base1}{store_mount}/.well-known/impromptu"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(store_hello["instance_id"], offer_iid, "colocated instance_id must match imp pair &iid=");
+    assert!(store_hello["auth_modes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m == "device_pair"));
+
+    // Single-use exchange succeeds with matching instance_id; replay returns 401.
+    let exchange_url = format!("{base1}{store_mount}/api/auth/pair/exchange");
+    let ex_ok = client
+        .post(&exchange_url)
+        .json(&serde_json::json!({
+            "code": offer["qr_code"],
+            "device_label": "iPhone",
+            "platform": "ios",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ex_ok.status(), reqwest::StatusCode::OK);
+    let ex_body: Value = ex_ok.json().await.unwrap();
+    assert_eq!(ex_body["instance_id"], offer_iid);
+    assert!(ex_body["access_token"].as_str().is_some_and(|s| !s.is_empty()));
+
+    let replay = client
+        .post(&exchange_url)
+        .json(&serde_json::json!({ "code": offer["qr_code"], "platform": "ios" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let replay_txt = replay.text().await.unwrap();
+    assert!(replay_txt.contains("already used"), "got: {replay_txt}");
+
+    // Expired offer returns 401 and creates no device.
+    let short_offer = mint("1");
+    tokio::time::sleep(std::time::Duration::from_millis(1_150)).await;
+    let expired = client
+        .post(&exchange_url)
+        .json(&serde_json::json!({ "code": short_offer["qr_code"], "platform": "ios" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(expired.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let expired_txt = expired.text().await.unwrap();
+    assert!(expired_txt.contains("expired"), "got: {expired_txt}");
+
+    let list_out = Command::new(&imp)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .args(["pair", "list", "--json"])
+        .output()
+        .unwrap();
+    let list_val: Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(list_val["devices"].as_array().unwrap().len(), 1);
+
+    // Restarting `imp ui` keeps the exact same persistent instance_id.
+    drop(ui1);
+    let (_ui2, port2) = spawn_imp_ui(&imp, &home, &xdg_cfg, &xdg_state, &cfg_path, &store_path).await;
+    let store_hello2: Value = client
+        .get(format!("http://127.0.0.1:{port2}{store_mount}/.well-known/impromptu"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(store_hello2["instance_id"], offer_iid, "instance_id must survive imp ui restart");
 }

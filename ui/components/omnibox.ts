@@ -110,7 +110,12 @@ export class ImpOmnibox extends HTMLElement {
     if (pId === nId && (this._target?.label ?? '') === (norm?.label ?? '') && (this._target?.clearable ?? true) === (norm?.clearable ?? true)) return;
     if (pId !== nId && this._ac && !this._isSearch()) saveTargetDraft(DRAFTS_KEY, `${this._scope}:${pId}`, this._isCmd(this._value) ? this._preCmd : this._value, { immediate: true });
     this._target = norm; this._dismissed = null; this._syncTarget();
-    if (pId !== nId && this._ac && !this._isSearch()) { this._preCmd = ''; this._setValue(loadTargetDraft(DRAFTS_KEY, `${this._scope}:${nId}`), false, false); }
+    if (pId !== nId && this._ac && !this._isSearch()) {
+      this._preCmd = '';
+      const draft = loadTargetDraft(DRAFTS_KEY, `${this._scope}:${nId}`);
+      if (draft !== this._value) this._setValue(draft, false, false);
+      else if (this._match) this._evalTrigger();
+    }
     this._drivable?.bumpEpoch();
   }
   get providers(): readonly OmniboxProvider[] { return this._providers; }
@@ -335,7 +340,9 @@ export class ImpOmnibox extends HTMLElement {
   }
   private _evalTrigger(keepCursor = false): void {
     if (!this._input || !this.isConnected || this._composing) return;
-    const srch = this._isSearch(), caret = this._input.selectionStart ?? this._value.length, rawMatch: TriggerMatch | null = srch ? (this._modalOpen.peek() ? { trigger: '?', query: this._value.trim(), start: 0, end: this._value.length } : null) : matchOmniboxTrigger(this._value, caret, this._allowedTriggers(), false);
+    const srch = this._isSearch(), empty = this._value === '';
+    if (empty && !srch) { this._closePopup(); return; }
+    const caret = empty ? 0 : (this._input.selectionStart ?? this._value.length), rawMatch: TriggerMatch | null = srch ? (this._modalOpen.peek() ? { trigger: '?', query: this._value.trim(), start: 0, end: this._value.length } : null) : matchOmniboxTrigger(this._value, caret, this._allowedTriggers(), false);
     const m: TriggerMatch | null = rawMatch ?? (!srch && this.dataset['bareQuery'] === 'true' && this._value.trim().length > 0 && !this._value.includes('\n') && !this._value.trimStart().startsWith('@') ? { trigger: '?', query: this._value.trim(), start: 0, end: this._value.length } : null);
     if (!m || mKey(m) === this._dismissed || m.trigger === this._dismissed) { this._closePopup(); return; }
     const pg = m.trigger === '?' && this._isPageQuery(), s = srch || pg, off = pg ? 1 : 0, raw = off ? this._value.slice(1) : this._value, rCaret = Math.max(0, caret - off);

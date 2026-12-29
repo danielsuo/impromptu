@@ -6,19 +6,26 @@
 //! layered config provenance (`defaults` -> `config` -> `role` -> `env` -> `cli`), read-only Store
 //! event trace, and non-persisting dry-run `rpc`, `tool`, and `*scratch*` `commit` validation.
 
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
 mod collect;
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
 mod dry_run;
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
 mod render;
 
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
 pub use collect::{collect_cli_inspection, RESTART_REQUIRED_KEYS};
 
 use super::{AgentCli, OutputFormat};
 use clap::{Args, Subcommand};
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
 use collect::build_cli_config_inspection;
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
 use dry_run::{
     run_commit_dry_run, run_rpc_dry_run, run_tool_dry_run, run_trace, CommitDryRunOpts,
     RpcDryRunOpts, TraceQueryOpts,
 };
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
 use render::{
     render_config, render_hooks, render_methods, render_overview, render_plugins, render_stack,
     render_tables, render_tools,
@@ -103,6 +110,7 @@ pub enum InspectCommand {
         ratchet: Option<PathBuf>,
     },
     /// Audit runtime efficiency (KV-cache/tokens, landing time, provider/quota balance) from Store telemetry.
+    #[cfg(feature = "pkg-flywheel")]
     Efficiency {
         /// Rolling lookback window in hours (default: 24).
         #[arg(long = "window-hours", default_value_t = crate::builtins::DEFAULT_EFFICIENCY_WINDOW_HOURS)]
@@ -187,6 +195,65 @@ pub enum InspectCommand {
     },
 }
 
+#[cfg(not(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn")))]
+pub async fn run_inspect_command(
+    cli: &AgentCli,
+    args: &InspectArgs,
+    cfg: Option<&Path>,
+    _builtin_plugin_roots: &[PathBuf],
+) -> Result<(), String> {
+    let as_json = args.json || cli.opts.output_format == OutputFormat::Json;
+    let paths = crate::pkg::PkgPaths::resolve(cfg);
+    match &args.command {
+        None | Some(InspectCommand::Plugins { .. }) => {
+            let filter = match &args.command {
+                Some(InspectCommand::Plugins { name }) => name.as_deref(),
+                _ => None,
+            };
+            let rep = crate::pkg::list_packages(&paths).map_err(|e| e.to_string())?;
+            let plugins: Vec<_> = rep
+                .packages
+                .into_iter()
+                .filter(|p| filter.is_none_or(|f| p.name == f))
+                .collect();
+            let builtins: Vec<&str> = crate::builtins::OSS_BUILTIN_PLUGIN_NAMES
+                .iter()
+                .copied()
+                .filter(|b| filter.is_none_or(|f| *b == f))
+                .collect();
+            if as_json {
+                let payload = serde_json::json!({
+                    "ok": true,
+                    "minimal": true,
+                    "config_path": paths.config_path,
+                    "builtins": builtins,
+                    "plugins": plugins,
+                    "hooks": [],
+                    "tools": [],
+                    "methods": crate::builtins::oss_builtin_contract_methods(),
+                    "tables": [],
+                });
+                println!("{}", serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?);
+            } else {
+                println!(
+                    "Impromptu minimal inspect: {} builtin(s), {} package(s) (config: {})",
+                    builtins.len(),
+                    plugins.len(),
+                    paths.config_path.display()
+                );
+            }
+            Ok(())
+        }
+        Some(_) => Err(super::emit_missing_provider(
+            "inspect",
+            "contract:agent_runtime@1",
+            "pkg-store, pkg-services, pkg-swarm, pkg-turn",
+            if as_json { OutputFormat::Json } else { cli.opts.output_format },
+        )),
+    }
+}
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
 pub async fn run_inspect_command(
     cli: &AgentCli,
     args: &InspectArgs,
@@ -201,17 +268,17 @@ pub async fn run_inspect_command(
     }
 
     if let Some(InspectCommand::Stack) = args.command {
-        let env_sel = std::env::var(impromptu_core::stack::STACK_ENV_VAR).ok();
-        let resolved_cfg = impromptu_core::config::resolve_config_path(cfg);
+        let env_sel = std::env::var(crate::runtime::stack::STACK_ENV_VAR).ok();
+        let resolved_cfg = crate::runtime::resolve_config_path(cfg);
         if cli.opts.stack.is_none() && env_sel.as_deref().is_none_or(|s| s.trim().is_empty()) {
             let has_stack = resolved_cfg
                 .as_deref()
                 .filter(|p| p.is_file())
                 .and_then(|p| {
-                    impromptu_core::config::load_config_json(p)
+                    crate::runtime::load_config_json(p)
                         .ok()
                         .and_then(|v| {
-                            impromptu_core::stack::parse_stack_entries(&v, p.parent()).ok()
+                            crate::runtime::stack::parse_stack_entries(&v, p.parent()).ok()
                         })
                 })
                 .is_some_and(|e| !e.is_empty());
@@ -228,13 +295,13 @@ pub async fn run_inspect_command(
                 return Ok(());
             }
         }
-        let entries = impromptu_core::stack::resolve_bootstrap_stack(
+        let entries = crate::runtime::stack::resolve_bootstrap_stack(
             cli.opts.stack.as_deref(),
             env_sel.as_deref(),
             resolved_cfg.as_deref(),
             &[],
         )?;
-        let resolved = impromptu_core::stack::resolve_stack(&entries, &[])?;
+        let resolved = crate::runtime::stack::resolve_stack(&entries, &[])?;
         return render_stack(&resolved, as_json);
     }
 
@@ -268,6 +335,7 @@ pub async fn run_inspect_command(
     if let Some(InspectCommand::GraphSchema { backfill, check }) = args.command {
         return run_inspect_graph_schema(cli, cfg, as_json, backfill, check);
     }
+    #[cfg(feature = "pkg-flywheel")]
     if let Some(InspectCommand::Efficiency {
         window_hours,
         min_samples,
@@ -299,10 +367,11 @@ pub async fn run_inspect_command(
 
     match &args.command {
         None => render_overview(&inspection, as_json),
+        #[cfg(feature = "pkg-flywheel")]
+        Some(InspectCommand::Efficiency { .. }) => unreachable!("handled above"),
         Some(
             InspectCommand::Stack
             | InspectCommand::Arch { .. }
-            | InspectCommand::Efficiency { .. }
             | InspectCommand::GraphSchema { .. },
         ) => {
             unreachable!("handled above")
@@ -390,13 +459,14 @@ pub async fn run_inspect_command(
     }
 }
 
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-flywheel"))]
 fn run_inspect_efficiency(
     cli: &AgentCli,
     cfg: Option<&Path>,
     _as_json: bool,
     args: crate::builtins::InspectEfficiencyArgs<'_>,
 ) -> Result<(), String> {
-    let resolved_cfg = impromptu_core::config::resolve_config_path(cfg);
+    let resolved_cfg = crate::runtime::resolve_config_path(cfg);
     let cfg_existing = resolved_cfg.as_deref().filter(|p| p.is_file());
     let store_cfg = impromptu_store::StoreConfig::load_from_path(cfg_existing)?;
 
@@ -415,7 +485,7 @@ fn run_inspect_efficiency(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
-                .unwrap_or_else(|| impromptu_core::config::state_dir().join("store.db"));
+                .unwrap_or_else(|| crate::runtime::default_state_dir().join("store.db"));
             p.is_file().then_some(p)
         }
     };
@@ -424,7 +494,7 @@ fn run_inspect_efficiency(
         Some(path) => {
             let sock = std::env::var(impromptu_store::STORE_SOCKET_ENV)
                 .ok()
-                .and_then(|s| impromptu_core::config::opt_trimmed(Some(&s)))
+                .and_then(|s| impromptu_core::pkg::runtime::opt_trimmed(Some(&s)))
                 .map(PathBuf::from);
             let opener =
                 impromptu_store::RpcStoreOpener::from_core_config(store_cfg.to_core_config())
@@ -439,6 +509,7 @@ fn run_inspect_efficiency(
     crate::builtins::run_inspect_efficiency_report(&store, args)
 }
 
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
 fn run_inspect_graph_schema(
     cli: &AgentCli,
     cfg: Option<&Path>,
@@ -446,7 +517,7 @@ fn run_inspect_graph_schema(
     backfill: bool,
     check: bool,
 ) -> Result<(), String> {
-    let resolved_cfg = impromptu_core::config::resolve_config_path(cfg);
+    let resolved_cfg = crate::runtime::resolve_config_path(cfg);
     let cfg_existing = resolved_cfg.as_deref().filter(|p| p.is_file());
     let store_cfg = impromptu_store::StoreConfig::load_from_path(cfg_existing)?;
     let path = match cli.opts.store.as_deref() {
@@ -463,7 +534,7 @@ fn run_inspect_graph_schema(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
-                .unwrap_or_else(|| impromptu_core::config::state_dir().join("store.db"));
+                .unwrap_or_else(|| crate::runtime::default_state_dir().join("store.db"));
             p.is_file().then_some(p)
         }
     };
@@ -471,7 +542,7 @@ fn run_inspect_graph_schema(
         Some(p) => {
             let sock = std::env::var(impromptu_store::STORE_SOCKET_ENV)
                 .ok()
-                .and_then(|s| impromptu_core::config::opt_trimmed(Some(&s)))
+                .and_then(|s| impromptu_core::pkg::runtime::opt_trimmed(Some(&s)))
                 .map(PathBuf::from);
             let opener =
                 impromptu_store::RpcStoreOpener::from_core_config(store_cfg.to_core_config())
@@ -541,10 +612,11 @@ fn run_inspect_graph_schema(
     Ok(())
 }
 
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
 fn resolve_arch_workspace_root() -> PathBuf {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     for anc in cwd.ancestors() {
-        if anc.join("Cargo.toml").is_file() && anc.join("plugins").is_dir() {
+        if anc.join("Cargo.toml").is_file() && anc.join("packages").is_dir() {
             return anc.to_path_buf();
         }
     }

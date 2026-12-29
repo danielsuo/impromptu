@@ -1,4 +1,4 @@
-//! In-process registration of all 29 first-party OSS plugins over the `core::rpc` boundary.
+//! In-process registration of all 28 first-party OSS plugins over the `core::rpc` boundary.
 //!
 //! Each entry wraps the plugin's existing `serve_io` / `run_plugin_io` entrypoint over a
 //! `tokio::io::duplex` stream so `imp` (and downstream binaries built atop `impromptu`) host
@@ -6,52 +6,85 @@
 //! `core::rpc` contract and external third-party OOP spawning intact.
 
 use impromptu_core::config::resolve_config_path;
-use impromptu_core::plugin::{register_builtin_plugins, BuiltinEntry, InprocLaunch};
+#[cfg(any(feature = "pkg-codemode", feature = "pkg-compaction", feature = "pkg-cron", feature = "pkg-turn"))]
+use impromptu_core::plugin::InprocLaunch;
+use impromptu_core::plugin::{register_builtin_plugins, BuiltinEntry};
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models", feature = "pkg-net"))]
 use impromptu_turn::ContextToolExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Once};
+#[cfg(feature = "pkg-store")]
+use std::sync::Arc;
+use std::sync::Once;
 
 // Non-unifying build graphs compile the SQLite-enabled store as a separate
 // `impromptu_store_sqlite` target (`--cfg=split_store_sqlite`), whereas Cargo
 // unifies the `sqlite` feature onto `impromptu_store` directly.
-#[cfg(not(split_store_sqlite))]
+#[cfg(all(feature = "pkg-store", not(split_store_sqlite)))]
 use impromptu_store::rpc_server as store_sqlite_rpc;
-#[cfg(split_store_sqlite)]
+#[cfg(all(feature = "pkg-store", split_store_sqlite))]
 use impromptu_store_sqlite::rpc_server as store_sqlite_rpc;
 
-/// Canonical names of all 29 first-party OSS plugins linked in-process into `impromptu`.
+/// Canonical names of all 28 first-party OSS plugins linked in-process into `impromptu`.
 pub const OSS_BUILTIN_PLUGIN_NAMES: &[&str] = &[
+    #[cfg(feature = "pkg-acp")]
     "acp",
+    #[cfg(feature = "pkg-agents")]
     "agents",
+    #[cfg(feature = "pkg-claude")]
     "claude",
+    #[cfg(feature = "pkg-codemode")]
     "codemode",
+    #[cfg(feature = "pkg-codex")]
     "codex",
+    #[cfg(feature = "pkg-compaction")]
     "compaction",
+    #[cfg(feature = "pkg-cron")]
     "cron",
+    #[cfg(feature = "pkg-feedback")]
     "feedback",
+    #[cfg(feature = "pkg-flywheel")]
     "flywheel",
+    #[cfg(feature = "pkg-fs")]
     "fs",
+    #[cfg(feature = "pkg-gemini")]
     "gemini",
+    #[cfg(feature = "pkg-github")]
     "github",
+    #[cfg(feature = "pkg-knowledge")]
     "knowledge",
+    #[cfg(feature = "pkg-mcp")]
     "mcp",
+    #[cfg(feature = "pkg-models")]
     "models",
+    #[cfg(feature = "pkg-net")]
     "net",
+    #[cfg(feature = "pkg-postgres-store")]
     "postgres_store",
+    #[cfg(feature = "pkg-services")]
     "rbac",
+    #[cfg(feature = "pkg-shell")]
     "shell",
+    #[cfg(feature = "pkg-skills")]
     "skills",
-    "speech2text",
+    #[cfg(feature = "pkg-store")]
     "store",
+    #[cfg(feature = "pkg-swarm")]
     "swarm",
+    #[cfg(feature = "pkg-tape")]
     "tape",
+    #[cfg(feature = "pkg-tasks")]
     "tasks",
+    #[cfg(feature = "pkg-telemetry")]
     "telemetry",
+    #[cfg(feature = "pkg-turn")]
     "turn",
+    #[cfg(feature = "pkg-workbench")]
     "workbench",
+    #[cfg(feature = "pkg-workspace")]
     "workspace",
 ];
 
+#[cfg(feature = "pkg-swarm")]
 const SWARM_CONSUMED: &[&str] = &[
     impromptu_store::EVENT_STORE_COMMIT_BEFORE,
     impromptu_store::EVENT_STORE_COMMIT_AFTER,
@@ -62,34 +95,51 @@ const SWARM_CONSUMED: &[&str] = &[
     impromptu_swarm::EVENT_WAKE_DISPATCH,
 ];
 
+#[cfg(any(feature = "pkg-codemode", feature = "pkg-compaction", feature = "pkg-cron", feature = "pkg-turn"))]
 fn launch_cfg_path(launch: &InprocLaunch) -> Option<PathBuf> {
     launch.config_path().or_else(|| resolve_config_path(None))
 }
 
-/// Builds the [`BuiltinEntry`] list for all 29 first-party OSS plugins.
+/// Builds the [`BuiltinEntry`] list for all 28 first-party OSS plugins.
 pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
     vec![
+        #[cfg(feature = "pkg-acp")]
         BuiltinEntry::new(
             "acp",
             "impromptu-acp",
-            Some(include_str!("../../plugins/acp/plugin.toml")),
+            Some(include_str!("../../packages/acp/plugin.toml")),
             |launch, r, w| async move {
                 impromptu_acp::run_plugin_io_with_scoped_secrets(r, w, launch.spec.scoped_secrets)
                     .await
             },
         ),
+        #[cfg(feature = "pkg-agents")]
         BuiltinEntry::new(
             "agents",
             "impromptu-agents",
-            Some(include_str!("../../plugins/agents/plugin.toml")),
+            Some(include_str!("../../packages/agents/plugin.toml")),
             |launch, r, w| async move {
-                impromptu_agents::run_plugin_io_with_env(r, w, &launch.spec.env).await
+                #[cfg(feature = "pkg-store")]
+                {
+                    impromptu_agents::run_plugin_io_with_env_and_host(
+                        r,
+                        w,
+                        &launch.spec.env,
+                        Arc::new(impromptu_store::tools::DefaultPluginStoreHost),
+                    )
+                    .await
+                }
+                #[cfg(not(feature = "pkg-store"))]
+                {
+                    impromptu_agents::run_plugin_io_with_env(r, w, &launch.spec.env).await
+                }
             },
         ),
+        #[cfg(feature = "pkg-claude")]
         BuiltinEntry::new(
             "claude",
             "impromptu-claude",
-            Some(include_str!("../../plugins/claude/plugin.toml")),
+            Some(include_str!("../../packages/claude/plugin.toml")),
             |launch, r, w| async move {
                 impromptu_claude::run_plugin_io_with_scoped_secrets(
                     r,
@@ -99,73 +149,113 @@ pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
                 .await
             },
         ),
+        #[cfg(feature = "pkg-codemode")]
         BuiltinEntry::new(
             "codemode",
             "impromptu-codemode",
-            Some(include_str!("../../plugins/codemode/plugin.toml")),
+            Some(include_str!("../../packages/codemode/plugin.toml")),
             |launch, r, w| async move {
                 let cfg = launch_cfg_path(&launch);
                 impromptu_codemode::run_stdio_plugin_with_io(cfg.as_deref(), r, w).await
             },
         ),
+        #[cfg(feature = "pkg-codex")]
         BuiltinEntry::new(
             "codex",
             "impromptu-codex",
-            Some(include_str!("../../plugins/codex/plugin.toml")),
+            Some(include_str!("../../packages/codex/plugin.toml")),
             |launch, r, w| async move {
                 impromptu_codex::run_plugin_io_with_scoped_secrets(r, w, launch.spec.scoped_secrets)
                     .await
             },
         ),
+        #[cfg(feature = "pkg-compaction")]
         BuiltinEntry::new(
             "compaction",
             "impromptu-compaction",
-            Some(include_str!("../../plugins/compaction/plugin.toml")),
+            Some(include_str!("../../packages/compaction/plugin.toml")),
             |launch, r, w| async move {
                 let cfg = launch_cfg_path(&launch);
                 let rt = impromptu_compaction::CompactionRuntime::from_config_path(cfg.as_deref());
                 impromptu_compaction::run_plugin_io(r, w, rt).await
             },
         ),
+        #[cfg(feature = "pkg-cron")]
         BuiltinEntry::new(
             "cron",
             "impromptu-cron",
-            Some(include_str!("../../plugins/cron/plugin.toml")),
+            Some(include_str!("../../packages/cron/plugin.toml")),
             |launch, r, w| async move {
                 let cfg = launch_cfg_path(&launch);
+                #[cfg(feature = "pkg-store")]
+                let rt = impromptu_cron::CronRuntime::from_config_path_with_host(
+                    cfg.as_deref(),
+                    Arc::new(impromptu_store::tools::DefaultPluginStoreHost),
+                );
+                #[cfg(not(feature = "pkg-store"))]
                 let rt = impromptu_cron::CronRuntime::from_config_path(cfg.as_deref());
                 impromptu_cron::run_plugin_io(r, w, rt).await
             },
         ),
+        #[cfg(feature = "pkg-feedback")]
         BuiltinEntry::new(
             "feedback",
             "impromptu-feedback",
-            Some(include_str!("../../plugins/feedback/plugin.toml")),
+            Some(include_str!("../../packages/feedback/plugin.toml")),
             |launch, r, w| async move {
-                impromptu_feedback::run_plugin_io_with_env(r, w, &launch.spec.env).await
+                #[cfg(feature = "pkg-store")]
+                {
+                    impromptu_feedback::run_plugin_io_with_env_and_host(
+                        r,
+                        w,
+                        &launch.spec.env,
+                        Arc::new(impromptu_store::tools::DefaultPluginStoreHost),
+                    )
+                    .await
+                }
+                #[cfg(not(feature = "pkg-store"))]
+                {
+                    impromptu_feedback::run_plugin_io_with_env(r, w, &launch.spec.env).await
+                }
             },
         ),
+        #[cfg(feature = "pkg-flywheel")]
         BuiltinEntry::new(
             "flywheel",
             "impromptu-flywheel",
-            Some(include_str!("../../plugins/flywheel/plugin.toml")),
+            Some(include_str!("../../packages/flywheel/plugin.toml")),
             |launch, r, w| async move {
-                impromptu_flywheel::run_plugin_io_with_env(r, w, &launch.spec.env).await
+                #[cfg(feature = "pkg-store")]
+                {
+                    impromptu_flywheel::run_plugin_io_with_env_and_host(
+                        r,
+                        w,
+                        &launch.spec.env,
+                        Arc::new(impromptu_store::tools::DefaultPluginStoreHost),
+                    )
+                    .await
+                }
+                #[cfg(not(feature = "pkg-store"))]
+                {
+                    impromptu_flywheel::run_plugin_io_with_env(r, w, &launch.spec.env).await
+                }
             },
         ),
+        #[cfg(feature = "pkg-fs")]
         BuiltinEntry::new(
             "fs",
             "impromptu-fs",
-            Some(include_str!("../../plugins/fs/plugin.toml")),
+            Some(include_str!("../../packages/fs/plugin.toml")),
             |launch, r, w| async move {
                 let cfg = launch.config_path();
                 impromptu_fs::run_plugin_io_with_env(cfg.as_deref(), launch.spec.env, r, w).await
             },
         ),
+        #[cfg(feature = "pkg-gemini")]
         BuiltinEntry::new(
             "gemini",
             "impromptu-gemini",
-            Some(include_str!("../../plugins/gemini/plugin.toml")),
+            Some(include_str!("../../packages/gemini/plugin.toml")),
             |launch, r, w| async move {
                 impromptu_gemini::run_gemini_plugin_io_with_scoped_secrets(
                     r,
@@ -175,38 +265,83 @@ pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
                 .await
             },
         ),
+        #[cfg(feature = "pkg-github")]
         BuiltinEntry::new(
             "github",
             "impromptu-github",
-            Some(include_str!("../../plugins/github/plugin.toml")),
+            Some(include_str!("../../packages/github/plugin.toml")),
             |launch, r, w| async move {
-                impromptu_github::run_plugin_io_with_env(r, w, &launch.spec.env).await
+                #[cfg(feature = "pkg-store")]
+                {
+                    impromptu_github::run_plugin_io_with_env_and_host(
+                        r,
+                        w,
+                        &launch.spec.env,
+                        Arc::new(impromptu_store::tools::DefaultPluginStoreHost),
+                    )
+                    .await
+                }
+                #[cfg(not(feature = "pkg-store"))]
+                {
+                    impromptu_github::run_plugin_io_with_env(r, w, &launch.spec.env).await
+                }
             },
         ),
+        #[cfg(feature = "pkg-knowledge")]
         BuiltinEntry::new(
             "knowledge",
             "impromptu-knowledge",
-            Some(include_str!("../../plugins/knowledge/plugin.toml")),
+            Some(include_str!("../../packages/knowledge/plugin.toml")),
             |launch, r, w| async move {
-                impromptu_knowledge::run_plugin_io_with_env(r, w, &launch.spec.env).await
+                #[cfg(feature = "pkg-store")]
+                {
+                    impromptu_knowledge::run_plugin_io_with_env_and_host(
+                        r,
+                        w,
+                        &launch.spec.env,
+                        Arc::new(impromptu_store::tools::DefaultPluginStoreHost),
+                    )
+                    .await
+                }
+                #[cfg(not(feature = "pkg-store"))]
+                {
+                    impromptu_knowledge::run_plugin_io_with_env(r, w, &launch.spec.env).await
+                }
             },
         ),
+        #[cfg(feature = "pkg-mcp")]
         BuiltinEntry::new(
             "mcp",
             "impromptu-mcp",
-            Some(include_str!("../../plugins/mcp/plugin.toml")),
+            Some(include_str!("../../packages/mcp/plugin.toml")),
             |_launch, r, w| async move { impromptu_mcp::run_mcp_plugin_io(r, w).await },
         ),
+        #[cfg(feature = "pkg-models")]
         BuiltinEntry::new(
             "models",
             "impromptu-models",
-            Some(include_str!("../../plugins/models/plugin.toml")),
-            |_launch, r, w| async move { impromptu_models::oop_bin::run_models_plugin_io(r, w).await },
+            Some(include_str!("../../packages/models/plugin.toml")),
+            |_launch, r, w| async move {
+                #[cfg(feature = "pkg-store")]
+                {
+                    impromptu_models::oop_bin::run_models_plugin_io_with_host(
+                        r,
+                        w,
+                        Arc::new(impromptu_store::tools::DefaultPluginStoreHost),
+                    )
+                    .await
+                }
+                #[cfg(not(feature = "pkg-store"))]
+                {
+                    impromptu_models::oop_bin::run_models_plugin_io(r, w).await
+                }
+            },
         ),
+        #[cfg(feature = "pkg-net")]
         BuiltinEntry::new(
             "net",
             "impromptu-net",
-            Some(include_str!("../../plugins/net/plugin.toml")),
+            Some(include_str!("../../packages/net/plugin.toml")),
             |launch, r, w| async move {
                 let cfg = launch.config_path();
                 let defer_listen = launch.has_arg("--defer-listen");
@@ -215,52 +350,109 @@ pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
                     .map_err(|e| e.to_string())
             },
         ),
+        #[cfg(feature = "pkg-services")]
         BuiltinEntry::new(
             "rbac",
             "impromptu-rbac",
-            Some(include_str!("../../plugins/services/plugin.toml")),
+            Some(include_str!("../../packages/services/plugin.toml")),
             |_launch, r, w| async move {
-                impromptu_services::rbac::build_rbac_oop_plugin()
-                    .serve_io(r, w)
-                    .await
+                impromptu_services::rbac::build_rbac_oop_plugin().serve_io(r, w).await
             },
         ),
+        #[cfg(feature = "pkg-shell")]
         BuiltinEntry::new(
             "shell",
             "impromptu-shell",
-            Some(include_str!("../../plugins/shell/plugin.toml")),
+            Some(include_str!("../../packages/shell/plugin.toml")),
             |launch, r, w| async move {
                 let cfg = launch.config_path();
-                impromptu_shell::run_plugin_io_with_env(cfg.as_deref(), launch.spec.env, r, w).await
-            },
-        ),
-        BuiltinEntry::new(
-            "skills",
-            "impromptu-skills",
-            Some(include_str!("../../plugins/skills/plugin.toml")),
-            |launch, r, w| async move {
-                impromptu_skills::plugin::run_plugin_io_with_env(r, w, launch.spec.env).await
-            },
-        ),
-        BuiltinEntry::new(
-            "postgres_store",
-            "impromptu-postgres-store",
-            Some(include_str!("../../plugins/postgres_store/plugin.toml")),
-            |launch, r, w| async move {
-                let cfg = launch.config_path();
-                impromptu_postgres_store::run_plugin_io_with_config_and_env(
+                #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-turn"))]
+                let auth_factory: Option<impromptu_shell::NetAuthorizerFactory> =
+                    Some(Arc::new(|host, env| {
+                        Arc::new(crate::net_authorizer::StoreNetAuthorizer::from_host_and_env(
+                            host.store_target.as_deref(),
+                            env,
+                        ))
+                    }));
+                #[cfg(not(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-turn")))]
+                let auth_factory: Option<impromptu_shell::NetAuthorizerFactory> = None;
+                impromptu_shell::run_plugin_io_with_env_and_authorizer(
                     cfg.as_deref(),
-                    &launch.spec.env,
+                    launch.spec.env,
+                    auth_factory,
                     r,
                     w,
                 )
                 .await
             },
         ),
+        #[cfg(feature = "pkg-skills")]
+        BuiltinEntry::new(
+            "skills",
+            "impromptu-skills",
+            Some(include_str!("../../packages/skills/plugin.toml")),
+            |launch, r, w| async move {
+                #[cfg(feature = "pkg-store")]
+                {
+                    impromptu_skills::plugin::run_plugin_io_with_env_and_host(
+                        r,
+                        w,
+                        launch.spec.env,
+                        Arc::new(impromptu_store::tools::DefaultPluginStoreHost),
+                    )
+                    .await
+                }
+                #[cfg(not(feature = "pkg-store"))]
+                {
+                    impromptu_skills::plugin::run_plugin_io_with_env(r, w, launch.spec.env).await
+                }
+            },
+        ),
+        #[cfg(feature = "pkg-postgres-store")]
+        BuiltinEntry::new(
+            "postgres_store",
+            "impromptu-postgres-store",
+            Some(include_str!("../../packages/postgres_store/plugin.toml")),
+            |launch, r, w| async move {
+                let cfg = launch.config_path();
+                #[cfg(feature = "pkg-store")]
+                {
+                    let opts = impromptu_postgres_store::PostgresStoreOptions::from_env_map(
+                        &launch.spec.env,
+                    )
+                    .with_config_path(cfg);
+                    let opener: Arc<dyn impromptu_store::StoreServerOpener> =
+                        Arc::new(impromptu_store::BackendStoreServerOpener::new(
+                            impromptu_postgres_store::PostgresStoreOpener::new(opts),
+                        ));
+                    impromptu_store::run_io_store_server_with_env(
+                        impromptu_postgres_store::PLUGIN_NAME,
+                        Some(impromptu_postgres_store::PLUGIN_VERSION),
+                        opener,
+                        &launch.spec.env,
+                        r,
+                        w,
+                    )
+                    .await
+                    .map_err(|e| impromptu_core::state::redact_uri_passwords_in_text(&e))
+                }
+                #[cfg(not(feature = "pkg-store"))]
+                {
+                    impromptu_postgres_store::run_plugin_io_with_config_and_env(
+                        cfg.as_deref(),
+                        &launch.spec.env,
+                        r,
+                        w,
+                    )
+                    .await
+                }
+            },
+        ),
+        #[cfg(feature = "pkg-store")]
         BuiltinEntry::new(
             "store",
             "impromptu-store",
-            Some(include_str!("../../plugins/store/plugin.toml")),
+            Some(include_str!("../../packages/store/plugin.toml")),
             |launch, r, w| async move {
                 let opener = Arc::new(store_sqlite_rpc::SharedStoreOpener::new(
                     store_sqlite_rpc::SqliteStoreOpener,
@@ -281,10 +473,11 @@ pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
                 .await
             },
         ),
+        #[cfg(feature = "pkg-swarm")]
         BuiltinEntry::new(
             "swarm",
             "impromptu-swarm",
-            Some(include_str!("../../plugins/swarm/plugin.toml")),
+            Some(include_str!("../../packages/swarm/plugin.toml")),
             |_launch, r, w| async move {
                 let builder = impromptu_swarm::store_util::build_oop_store_plugin_with_host(
                     impromptu_swarm::SWARM_NAME,
@@ -292,70 +485,104 @@ pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
                     SWARM_CONSUMED,
                     impromptu_swarm::Swarm::from_config_and_host,
                 );
-                impromptu_swarm::attach_oop_swarm_domain_tools(builder)
-                    .serve_io(r, w)
-                    .await
+                #[cfg(feature = "pkg-store")]
+                let builder = impromptu_swarm::attach_oop_swarm_domain_tools_with_host(
+                    builder,
+                    Arc::new(impromptu_store::tools::DefaultPluginStoreHost),
+                );
+                #[cfg(not(feature = "pkg-store"))]
+                let builder = impromptu_swarm::attach_oop_swarm_domain_tools(builder);
+                builder.serve_io(r, w).await
             },
         ),
+        #[cfg(feature = "pkg-tape")]
         BuiltinEntry::new(
             "tape",
             "impromptu-tape",
-            Some(include_str!("../../plugins/tape/plugin.toml")),
+            Some(include_str!("../../packages/tape/plugin.toml")),
             |launch, r, w| async move {
                 let cfg = impromptu_tape::TapeEnvConfig::from_env_map(&launch.spec.env);
                 impromptu_tape::stdio_plugin::run_plugin_io(r, w, cfg).await
             },
         ),
+        #[cfg(feature = "pkg-tasks")]
         BuiltinEntry::new(
             "tasks",
             "impromptu-tasks",
-            Some(include_str!("../../plugins/tasks/plugin.toml")),
+            Some(include_str!("../../packages/tasks/plugin.toml")),
             |launch, r, w| async move {
-                impromptu_tasks::run_plugin_io_with_env(r, w, &launch.spec.env).await
+                #[cfg(feature = "pkg-store")]
+                {
+                    impromptu_tasks::run_plugin_io_with_env_and_host(
+                        r,
+                        w,
+                        &launch.spec.env,
+                        Arc::new(impromptu_store::tools::DefaultPluginStoreHost),
+                    )
+                    .await
+                }
+                #[cfg(not(feature = "pkg-store"))]
+                {
+                    impromptu_tasks::run_plugin_io_with_env(r, w, &launch.spec.env).await
+                }
             },
         ),
+        #[cfg(feature = "pkg-telemetry")]
         BuiltinEntry::new(
             "telemetry",
             "impromptu-telemetry",
-            Some(include_str!("../../plugins/telemetry/plugin.toml")),
+            Some(include_str!("../../packages/telemetry/plugin.toml")),
             |launch, r, w| async move {
                 let cfg = launch.config_path();
-                impromptu_telemetry::run_plugin_io_with_env(r, w, cfg.as_deref(), launch.spec.env)
+                #[cfg(feature = "pkg-store")]
+                {
+                    impromptu_telemetry::run_plugin_io_with_env_and_host(
+                        r,
+                        w,
+                        cfg.as_deref(),
+                        launch.spec.env,
+                        Arc::new(impromptu_store::tools::DefaultPluginStoreHost),
+                    )
                     .await
+                }
+                #[cfg(not(feature = "pkg-store"))]
+                {
+                    impromptu_telemetry::run_plugin_io_with_env(
+                        r,
+                        w,
+                        cfg.as_deref(),
+                        launch.spec.env,
+                    )
+                    .await
+                }
             },
         ),
+        #[cfg(feature = "pkg-turn")]
         BuiltinEntry::new(
             "turn",
             "impromptu-turn",
-            Some(include_str!("../../plugins/turn/plugin.toml")),
+            Some(include_str!("../../packages/turn/plugin.toml")),
             |launch, r, w| async move {
                 let cfg = launch_cfg_path(&launch);
                 let rt = impromptu_turn::TurnRuntime::from_config_path(cfg.as_deref());
                 impromptu_turn::run_plugin_io(r, w, rt).await
             },
         ),
+        #[cfg(feature = "pkg-workbench")]
         BuiltinEntry::new(
             "workbench",
             "impromptu-workbench",
-            Some(include_str!("../../plugins/workbench/plugin.toml")),
+            Some(include_str!("../../packages/workbench/plugin.toml")),
             |launch, r, w| async move {
                 let cfg = launch.config_path();
                 impromptu_workbench::run_stdio_plugin_with_io(cfg.as_deref(), r, w).await
             },
         ),
-        BuiltinEntry::new(
-            "speech2text",
-            "impromptu-speech2text",
-            Some(include_str!("../../plugins/speech2text/plugin.toml")),
-            |launch, r, w| async move {
-                let cfg = launch.config_path();
-                impromptu_speech2text::run_stdio_plugin_with_io(cfg.as_deref(), r, w).await
-            },
-        ),
+        #[cfg(feature = "pkg-workspace")]
         BuiltinEntry::new(
             "workspace",
             "impromptu-workspace",
-            Some(include_str!("../../plugins/workspace/plugin.toml")),
+            Some(include_str!("../../packages/workspace/plugin.toml")),
             |launch, r, w| async move {
                 let cfg = launch.config_path();
                 impromptu_workspace::run_stdio_plugin_with_io(cfg.as_deref(), r, w).await
@@ -370,70 +597,270 @@ pub type EmbeddedUiAssetList = &'static [(&'static str, &'static [u8])];
 /// Static `(plugin_name, assets)` table returned by [`oss_embedded_plugin_ui_assets`].
 pub type EmbeddedPluginUiAssetTable = &'static [(&'static str, EmbeddedUiAssetList)];
 
-/// Returns compile-time embedded UI asset bundles `(plugin_name, &[(rel_path, bytes)])` for OSS
+/// Manifest-only placeholder for `workbench` (full UI pack lives in `impromptu_ui_assets`).
+#[cfg(feature = "pkg-workbench")]
+const WORKBENCH_MANIFEST_ONLY_ASSETS: EmbeddedUiAssetList = &[
+    ("plugin.toml", include_bytes!("../../packages/workbench/plugin.toml")),
+];
+
+/// Manifest-only placeholder for `speech2text` (full UI pack lives in `impromptu_ui_assets`; keeps
+/// the `impromptu_speech2text` server crate unlinked from `impromptu`).
+#[cfg(feature = "pkg-speech2text")]
+const SPEECH2TEXT_MANIFEST_ONLY_ASSETS: EmbeddedUiAssetList = &[
+    ("plugin.toml", include_bytes!("../../packages/speech2text/plugin.toml")),
+];
+
+/// Manifest-only placeholder for `models` (full UI pack lives in `impromptu_ui_assets`).
+#[cfg(feature = "pkg-models")]
+const MODELS_MANIFEST_ONLY_ASSETS: EmbeddedUiAssetList = &[
+    ("plugin.toml", include_bytes!("../../packages/models/plugin.toml")),
+];
+
+/// Manifest-only placeholder for `flywheel` (full UI pack lives in `impromptu_ui_assets`).
+#[cfg(feature = "pkg-flywheel")]
+const FLYWHEEL_MANIFEST_ONLY_ASSETS: EmbeddedUiAssetList = &[
+    ("plugin.toml", include_bytes!("../../packages/flywheel/plugin.toml")),
+];
+
+/// Manifest-only placeholder for `tasks` (full UI pack lives in `impromptu_ui_assets`).
+#[cfg(feature = "pkg-tasks")]
+const TASKS_MANIFEST_ONLY_ASSETS: EmbeddedUiAssetList = &[
+    ("plugin.toml", include_bytes!("../../packages/tasks/plugin.toml")),
+];
+
+/// Manifest-only placeholder for `swarm` (full UI pack lives in `impromptu_ui_assets`).
+#[cfg(feature = "pkg-swarm")]
+const SWARM_MANIFEST_ONLY_ASSETS: EmbeddedUiAssetList = &[
+    ("plugin.toml", include_bytes!("../../packages/swarm/plugin.toml")),
+];
+
+/// Manifest-only placeholder for `agents` (full UI pack lives in `impromptu_ui_assets`).
+#[cfg(feature = "pkg-agents")]
+const AGENTS_MANIFEST_ONLY_ASSETS: EmbeddedUiAssetList = &[
+    ("plugin.toml", include_bytes!("../../packages/agents/plugin.toml")),
+];
+
+/// Returns compile-time embedded UI asset entries `(plugin_name, &[(rel_path, bytes)])` for OSS
 /// built-in plugins that ship v2 `/plugin-assets/<plugin>/<sha16>/*` modules.
+///
+/// All first-party OSS UI plugins (`agents`, `flywheel`, `models`, `speech2text`, `swarm`, `tasks`,
+/// `workbench`) live in the zero-dependency `impromptu_ui_assets` leaf crate and carry only
+/// `plugin.toml` here so `impromptu` stays free of compiled frontend assets while
+/// [`resolve_oss_static_plugin_packs`] still evaluates manifest policy; UI hosts hydrate the full
+/// compiled pack at the binary boundary via `impromptu_ui_assets::lookup_plugin_pack` or
+/// `impromptu_ui::EmbeddedPluginAssetPack::lookup_registered_assets`.
 pub const fn oss_embedded_plugin_ui_assets() -> EmbeddedPluginUiAssetTable {
     const ASSETS: EmbeddedPluginUiAssetTable = &[
-        (
-            impromptu_workbench::PLUGIN_NAME,
-            impromptu_workbench::EMBEDDED_UI_ASSETS,
-        ),
-        (
-            impromptu_speech2text::PLUGIN_NAME,
-            impromptu_speech2text::EMBEDDED_UI_ASSETS,
-        ),
-        (
-            impromptu_models::PLUGIN_NAME,
-            impromptu_models::embedded_ui_assets(),
-        ),
-        (
-            impromptu_flywheel::PLUGIN_NAME,
-            impromptu_flywheel::embedded_ui_assets(),
-        ),
-        (
-            impromptu_tasks::PLUGIN_NAME,
-            impromptu_tasks::embedded_ui_assets(),
-        ),
-        (
-            impromptu_swarm::PLUGIN_NAME,
-            impromptu_swarm::embedded_ui_assets(),
-        ),
-        (
-            impromptu_agents::PLUGIN_NAME,
-            impromptu_agents::embedded_ui_assets(),
-        ),
+        #[cfg(feature = "pkg-workbench")]
+        (impromptu_workbench::PLUGIN_NAME, WORKBENCH_MANIFEST_ONLY_ASSETS),
+        #[cfg(feature = "pkg-speech2text")]
+        ("speech2text", SPEECH2TEXT_MANIFEST_ONLY_ASSETS),
+        #[cfg(feature = "pkg-models")]
+        (impromptu_models::PLUGIN_NAME, MODELS_MANIFEST_ONLY_ASSETS),
+        #[cfg(feature = "pkg-flywheel")]
+        (impromptu_flywheel::PLUGIN_NAME, FLYWHEEL_MANIFEST_ONLY_ASSETS),
+        #[cfg(feature = "pkg-tasks")]
+        (impromptu_tasks::PLUGIN_NAME, TASKS_MANIFEST_ONLY_ASSETS),
+        #[cfg(feature = "pkg-swarm")]
+        (impromptu_swarm::PLUGIN_NAME, SWARM_MANIFEST_ONLY_ASSETS),
+        #[cfg(feature = "pkg-agents")]
+        (impromptu_agents::PLUGIN_NAME, AGENTS_MANIFEST_ONLY_ASSETS),
     ];
     ASSETS
+}
+
+/// Enabled first-party (`Ring1a`) embedded UI packs plus explicitly disabled plugin names for
+/// stateless `StaticUiHost` construction.
+pub type ResolvedStaticPluginPacks = (Vec<(&'static str, EmbeddedUiAssetList)>, Vec<String>);
+
+/// Resolves enabled first-party (`Ring1a`) OSS embedded UI packs and explicitly disabled plugin
+/// names against optional operator config (`[plugins.<name>].{enabled,replace,cmd}`,
+/// `[plugins].disabled`) for stateless `StaticUiHost` construction without pushing config-file
+/// I/O into `StaticUiHost`.
+pub fn resolve_oss_static_plugin_packs(
+    explicit_config: Option<&Path>,
+) -> Result<ResolvedStaticPluginPacks, String> {
+    resolve_static_plugin_packs(oss_embedded_plugin_ui_assets(), explicit_config)
+}
+
+/// Resolves an arbitrary first-party embedded UI pack slice against optional operator config
+/// (`[plugins.<name>].{enabled,replace,cmd}`, `[plugins].disabled`) for `StaticUiHost`.
+pub fn resolve_static_plugin_packs(
+    packs: &[(&'static str, EmbeddedUiAssetList)],
+    explicit_config: Option<&Path>,
+) -> Result<ResolvedStaticPluginPacks, String> {
+    use impromptu_core::config::load_config_json;
+    use impromptu_core::pkg::is_proto_segment;
+    use impromptu_core::pkg::runtime::reject_legacy_plugin_config_keys;
+    use impromptu_core::plugin::{
+        is_plugin_name_enabled_in_config, is_spec_enabled_in_config, plugin_spec_from_manifest_toml,
+        PluginPolicyConfig, RESERVED_PLUGINS_TABLE_KEYS,
+    };
+    use impromptu_core::redact::redact_secrets;
+    use std::collections::BTreeSet;
+
+    let mut root_opt: Option<serde_json::Map<String, serde_json::Value>> = None;
+    let mut downgraded = BTreeSet::new();
+    if let Some(cp) = resolve_config_path(explicit_config) {
+        let meta = std::fs::metadata(&cp).map_err(|e| {
+            format!("plugin config {}: {}", cp.display(), redact_secrets(&e.to_string()))
+        })?;
+        if meta.is_dir() {
+            return Err(format!("plugin config {} is a directory", cp.display()));
+        }
+        let val = load_config_json(&cp).map_err(|e| redact_secrets(&e))?;
+        let root = val.as_object().cloned().ok_or_else(|| {
+            format!("plugin config {} must contain a top-level table", cp.display())
+        })?;
+        reject_legacy_plugin_config_keys(&root, Some(&cp)).map_err(|e| redact_secrets(&e))?;
+        if let Some(plugins_val) = root.get("plugins").filter(|v| !v.is_null()) {
+            let plugins_obj = plugins_val
+                .as_object()
+                .ok_or_else(|| format!("invalid [plugins] in {}: expected table", cp.display()))?;
+            if let Some(dis_val) = plugins_obj.get("disabled").filter(|v| !v.is_null()) {
+                let arr = dis_val.as_array().ok_or_else(|| {
+                    format!("invalid [plugins].disabled in {}: expected array", cp.display())
+                })?;
+                for item in arr {
+                    let s = item.as_str().ok_or_else(|| {
+                        format!(
+                            "invalid [plugins].disabled entry in {}: expected string",
+                            cp.display()
+                        )
+                    })?;
+                    if is_proto_segment(s) {
+                        return Err("forbidden plugin name in [plugins].disabled".into());
+                    }
+                }
+            }
+            for (name, entry) in plugins_obj {
+                if RESERVED_PLUGINS_TABLE_KEYS.contains(&name.as_str()) {
+                    continue;
+                }
+                let Some(tbl) = entry.as_object() else {
+                    continue;
+                };
+                if tbl.get("enabled").is_some_and(|v| !v.is_null() && !v.is_boolean()) {
+                    return Err(format!(
+                        "invalid [plugins.{name}].enabled in {}: expected boolean",
+                        cp.display()
+                    ));
+                }
+                if let Some(rep) = tbl.get("replace") {
+                    match rep.as_bool() {
+                        Some(true) => {
+                            downgraded.insert(name.clone());
+                        }
+                        Some(false) => {}
+                        None => {
+                            return Err(format!(
+                                "invalid [plugins.{name}].replace in {}: expected boolean",
+                                cp.display()
+                            ));
+                        }
+                    }
+                }
+                if tbl.get("cmd").is_some_and(|v| !v.is_null()) {
+                    downgraded.insert(name.clone());
+                }
+            }
+        }
+        root_opt = Some(root);
+    }
+
+    let policy = PluginPolicyConfig { grant_manifest: true, ..Default::default() };
+    let mut enabled_packs = Vec::new();
+    let mut disabled = Vec::new();
+    for &(plugin, assets) in packs {
+        let raw_toml = assets
+            .iter()
+            .find(|(k, _)| *k == "plugin.toml")
+            .map(|(_, b)| {
+                std::str::from_utf8(b)
+                    .map_err(|_| format!("embedded plugin '{plugin}' plugin.toml is invalid UTF-8"))
+            })
+            .transpose()?;
+        let enabled = match raw_toml {
+            Some(raw) => {
+                let spec = plugin_spec_from_manifest_toml(plugin, raw, PathBuf::new(), &policy)
+                    .map_err(|e| redact_secrets(&e))?;
+                is_spec_enabled_in_config(&spec, root_opt.as_ref(), None, None)
+            }
+            None => is_plugin_name_enabled_in_config(
+                root_opt.as_ref(),
+                "agent",
+                plugin,
+                true,
+                None,
+                None,
+            ),
+        };
+        if !enabled {
+            disabled.push(plugin.to_string());
+        } else if !downgraded.contains(plugin) {
+            enabled_packs.push((plugin, assets));
+        }
+    }
+    Ok((enabled_packs, disabled))
 }
 
 /// Returns domain `core::rpc` [`impromptu_core::rpc::MethodSpec`] contracts owned by the linked
 /// first-party OSS plugin crates (outside the core/turn protocol schema).
 pub fn oss_builtin_contract_methods() -> Vec<impromptu_core::rpc::MethodSpec> {
-    let mut out = Vec::new();
-    out.extend(impromptu_compaction::rpc::compaction_plugin_methods());
-    out.extend(impromptu_tape::rpc::tape_contract_methods());
-    out.push(impromptu_skills::rpc::skill_read_method_spec());
-    out.extend(impromptu_store::rpc::store_host_methods());
-    out.extend(impromptu_store::rpc::store_backend_methods());
-    out
-}
-
-/// Mounts `impromptu_net`'s `emit_event` tool onto `ctx` using the `EmitRouter` extension.
-pub(crate) fn register_net_emit_tool(ctx: &mut impromptu_core::Context) {
-    if let Some(er) = ctx
-        .extensions
-        .get::<Arc<impromptu_core::emit::EmitRouter>>()
+    #[cfg(any(
+        feature = "pkg-compaction",
+        feature = "pkg-tape",
+        feature = "pkg-insights",
+        feature = "pkg-skills",
+        feature = "pkg-store",
+    ))]
     {
-        ctx.tool(impromptu_net::emit_event_tool(&er));
+        let mut out = Vec::new();
+        #[cfg(feature = "pkg-compaction")]
+        out.extend(impromptu_compaction::rpc::compaction_plugin_methods());
+        #[cfg(feature = "pkg-tape")]
+        out.extend(impromptu_tape::rpc::tape_contract_methods());
+        #[cfg(feature = "pkg-insights")]
+        out.extend(impromptu_insights::insights_contract_methods());
+        #[cfg(feature = "pkg-skills")]
+        out.push(impromptu_skills::rpc::skill_read_method_spec());
+        #[cfg(feature = "pkg-store")]
+        {
+            out.extend(impromptu_store::rpc::store_host_methods());
+            out.extend(impromptu_store::rpc::store_backend_methods());
+        }
+        out
+    }
+    #[cfg(not(any(
+        feature = "pkg-compaction",
+        feature = "pkg-tape",
+        feature = "pkg-insights",
+        feature = "pkg-skills",
+        feature = "pkg-store",
+    )))]
+    {
+        Vec::new()
     }
 }
 
-/// Idempotently registers all 29 first-party OSS plugins in `impromptu_core`'s process-wide
+/// Mounts `impromptu_net`'s `emit_event` tool onto `ctx` using the `EmitRouter` extension.
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
+pub(crate) fn register_net_emit_tool(ctx: &mut impromptu_core::Context) {
+    #[cfg(feature = "pkg-net")]
+    if let Some(er) = ctx.extensions.get::<Arc<impromptu_core::emit::EmitRouter>>() {
+        ctx.tool(impromptu_net::emit_event_tool(&er));
+    }
+    #[cfg(not(feature = "pkg-net"))]
+    let _ = ctx;
+}
+
+/// Idempotently registers all 28 first-party OSS plugins in `impromptu_core`'s process-wide
 /// in-process built-in registry.
 pub fn register_oss_builtins() {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
         register_builtin_plugins(oss_builtin_entries());
+        #[cfg(feature = "pkg-store")]
         let _ = builtin_strict_graph_schema_registry();
     });
 }
@@ -444,112 +871,26 @@ pub fn register_oss_builtins() {
 /// Call only from CLI binaries that dispatch [`crate::EngineCommand::Store`] (never from test
 /// harnesses whose `current_exe()` does not accept `store --listen`).
 pub fn register_self_store_daemon() {
+    #[cfg(feature = "pkg-store")]
     if let Ok(exe) = std::env::current_exe() {
         impromptu_store::register_store_daemon_command(exe, vec!["store".to_string()]);
     }
 }
 
-/// Selected backend and connection options for `imp store` / [`run_store_server_with_opts`].
-#[derive(Debug, Clone, Default)]
-pub struct StoreServerCliOpts<'a> {
-    pub listen: Option<&'a Path>,
-    pub backend: Option<&'a str>,
-    pub database_url: Option<&'a str>,
-    pub scope: Option<&'a str>,
-    pub config_path: Option<&'a Path>,
-}
-
-/// Resolves whether `opts` selects the embedded SQLite WAL backend (`false`) or the PostgreSQL
-/// backend (`true`), failing closed on unknown backend names or conflicting flags.
-pub fn resolve_store_server_uses_postgres(opts: &StoreServerCliOpts<'_>) -> Result<bool, String> {
-    let raw_backend = opts.backend.map(str::trim).filter(|s| !s.is_empty());
-    let db_url = opts.database_url.map(str::trim).filter(|s| !s.is_empty());
-    match raw_backend.map(str::to_ascii_lowercase).as_deref() {
-        Some("sqlite" | "store" | "memory") => {
-            if db_url.is_some() {
-                return Err(
-                    "--database-url is only valid with --backend postgres (use [store].path or --store for SQLite)".into(),
-                );
-            }
-            if opts.scope.map(str::trim).is_some_and(|s| !s.is_empty()) {
-                return Err("--scope is only valid with --backend postgres".into());
-            }
-            Ok(false)
-        }
-        Some("postgres" | "postgresql" | "postgres_store" | "postgres-store") => {
-            if let Some(u) = db_url {
-                let _ = impromptu_postgres_store::PostgresConfig::parse(u)?;
-            }
-            if let Some(s) = opts.scope.map(str::trim).filter(|s| !s.is_empty()) {
-                let _ = impromptu_postgres_store::validate_scope(s)?;
-            }
-            Ok(true)
-        }
-        Some(other) => Err(format!(
-            "unsupported --backend '{other}' (expected 'sqlite' or 'postgres')"
-        )),
-        None => {
-            if let Some(u) = db_url {
-                let _ = impromptu_postgres_store::PostgresConfig::parse(u)?;
-                if let Some(s) = opts.scope.map(str::trim).filter(|s| !s.is_empty()) {
-                    let _ = impromptu_postgres_store::validate_scope(s)?;
-                }
-                return Ok(true);
-            }
-            if opts.scope.map(str::trim).is_some_and(|s| !s.is_empty()) {
-                return Err("--scope requires --backend postgres".into());
-            }
-            Ok(false)
-        }
-    }
-}
-
-/// Runs the embedded SQLite WAL + memory `core::rpc` store server over a Unix domain socket
-/// (`Some(sock)`) or stdio (`None`), with all 24 OSS built-in plugins registered in-process and
-/// strict `GraphSchemaRegistry` enforcement active by default (overridable via explicit
-/// `[store] schema_mode = "warn"`).
-pub async fn run_store_server(listen: Option<&Path>) -> Result<(), String> {
-    run_store_server_with_opts(StoreServerCliOpts {
-        listen,
-        ..Default::default()
-    })
-    .await
-}
-
-/// Runs the embedded `core::rpc` store server (`--backend sqlite` default or `--backend postgres`)
-/// over a Unix domain socket (`opts.listen = Some(sock)`) or stdio (`None`), with all 24 OSS
-/// built-in plugins (including store-scoped `rbac`, `swarm`, and `feedback`) registered in-process.
-pub async fn run_store_server_with_opts(opts: StoreServerCliOpts<'_>) -> Result<(), String> {
-    let use_postgres = resolve_store_server_uses_postgres(&opts)?;
-    register_oss_builtins();
-    if use_postgres {
-        let mut pg_opts = impromptu_postgres_store::PostgresStoreOptions::from_process_env()
-            .with_config_path(opts.config_path.map(Path::to_path_buf));
-        if let Some(u) = opts.database_url.map(str::trim).filter(|s| !s.is_empty()) {
-            pg_opts.default_target = Some(u.to_string());
-        }
-        if let Some(s) = opts.scope.map(str::trim).filter(|s| !s.is_empty()) {
-            pg_opts.default_scope = Some(s.to_string());
-        }
-        return match opts.listen {
-            Some(sock) => {
-                impromptu_postgres_store::run_unix_postgres_store_server_with_options(pg_opts, sock)
-                    .await
-            }
-            None => {
-                impromptu_postgres_store::run_stdio_postgres_store_server_with_options(pg_opts)
-                    .await
-            }
-        };
-    }
-    let opener = Arc::new(store_sqlite_rpc::SharedStoreOpener::new(
-        store_sqlite_rpc::SqliteStoreOpener,
-    ));
-    let operator_cfg = opts.config_path.map(Path::to_path_buf);
+/// Runs the legacy embedded SQLite WAL + memory `core::rpc` store server over a
+/// Unix domain socket (`Some(sock)`) or stdio (`None`) with strict
+/// `GraphSchemaRegistry` enforcement active by default (`pure_store = false`).
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
+pub(crate) async fn run_sqlite_rpc_server(
+    listen: Option<&Path>,
+    operator_cfg: Option<PathBuf>,
+) -> Result<(), String> {
+    let opener =
+        Arc::new(store_sqlite_rpc::SharedStoreOpener::new(store_sqlite_rpc::SqliteStoreOpener));
     let init: store_sqlite_rpc::StoreInitFn = Arc::new(move |store, cfg_path| {
         configure_sqlite_rpc_store_schemas(store, operator_cfg.as_deref().or(cfg_path))
     });
-    match opts.listen {
+    match listen {
         Some(sock) => {
             store_sqlite_rpc::run_unix_store_server_with_init(
                 "store",
@@ -572,16 +913,399 @@ pub async fn run_store_server_with_opts(opts: StoreServerCliOpts<'_>) -> Result<
     }
 }
 
-/// Forwards `imp flywheel <args...>` verbatim to `impromptu_flywheel`'s CLI (zero policy in `imp/`).
-pub async fn run_flywheel_cli(args: &[String], json_default: bool) -> Result<(), String> {
-    impromptu_flywheel::ui_fast::run_cli_from_args(args, json_default).await
+/// Opens a passive (`pure_store = true`) SQLite-backed [`impromptu_store::Store`]
+/// for `imp store --http`, applying only neutral L1 `store_http` schemas onto
+/// the authoritative local store as `Caller::store()` without loading domain
+/// plugins or OOP store-plugin background loops.
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", not(split_store_sqlite)))]
+pub(crate) async fn open_sqlite_http_store(
+    target: String,
+    read_only: bool,
+    server_auth: impromptu_store::StoreServerAuth,
+) -> Result<impromptu_store::Store, String> {
+    use impromptu_store::StoreServerOpener;
+    tokio::task::spawn_blocking(move || {
+        let opened = store_sqlite_rpc::SqliteStoreOpener
+            .open(&impromptu_store::StoreOpenParams { target, read_only, ..Default::default() })
+            .map_err(|e| impromptu_store::redact_uri_passwords_in_text(&e.message))?;
+        crate::store_server::wrap_opened_http_store(opened, &server_auth, read_only)
+    })
+    .await
+    .map_err(|e| format!("sqlite store open task failed: {e}"))?
 }
 
+/// Opens a passive (`pure_store = true`) SQLite-backed [`impromptu_store::Store`]
+/// across the `split_store_sqlite` crate boundary over an in-process duplex
+/// `RpcStoreBackend`, registering only neutral L1 `store_http` schemas onto the
+/// authoritative inner `impromptu_store_sqlite::Store` (with `config_path = None`
+/// and empty `plugin_roots` so zero domain plugins or OOP store loops start).
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", split_store_sqlite))]
+pub(crate) async fn open_sqlite_http_store(
+    target: String,
+    read_only: bool,
+    server_auth: impromptu_store::StoreServerAuth,
+) -> Result<impromptu_store::Store, String> {
+    let secret = match server_auth.secret() {
+        Some(s) => *s,
+        None => impromptu_store::generate_store_secret()?,
+    };
+    let scope = server_auth.scope().map(str::to_string);
+    let multi_user = server_auth.is_multi_user();
+    let admin_token = hex::encode(secret);
+    tokio::task::spawn_blocking(move || {
+        let apply_mu = multi_user && !read_only;
+        let init: store_sqlite_rpc::StoreInitFn = Arc::new(move |store, _open_cfg| {
+            configure_pure_split_sqlite_http_store(store, apply_mu)
+        });
+        let backend = impromptu_store::RpcStoreBackend::connect_in_process_registry_with_token(
+            move |shutdown| {
+                let auth = store_sqlite_rpc::StoreServerAuth::with_secret(secret, scope)
+                    .with_multi_user(multi_user)
+                    .with_config_path(None)
+                    .with_plugin_roots(Vec::new())
+                    .with_store_initializer(init);
+                store_sqlite_rpc::build_store_registry_with_auth(
+                    "store",
+                    Some(env!("CARGO_PKG_VERSION")),
+                    Arc::new(store_sqlite_rpc::SqliteStoreOpener),
+                    auth,
+                    shutdown,
+                )
+            },
+            Some(admin_token),
+            impromptu_store::StoreOpenParams { target, read_only, ..Default::default() },
+        )
+        .map_err(|e| impromptu_store::redact_uri_passwords_in_text(&e))?;
+        Ok(impromptu_store::Store::from_backend_unhooked(Arc::new(backend)))
+    })
+    .await
+    .map_err(|e| format!("sqlite store open task failed: {e}"))?
+}
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", split_store_sqlite))]
+pub(crate) fn backup_sqlite_store_file(
+    src: &std::path::Path,
+    dst: &std::path::Path,
+) -> Result<String, String> {
+    let report = impromptu_store_sqlite::backup_sqlite_store(src, dst)?;
+    Ok(report.sha256)
+}
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", not(split_store_sqlite)))]
+pub(crate) fn backup_sqlite_store_file(
+    src: &std::path::Path,
+    dst: &std::path::Path,
+) -> Result<String, String> {
+    let report = impromptu_store::backup_sqlite_store(src, dst)?;
+    Ok(report.sha256)
+}
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", not(split_store_sqlite)))]
+pub(crate) async fn seed_sqlite_store(
+    target: String,
+    server_auth: impromptu_store::StoreServerAuth,
+    docs: std::collections::BTreeMap<String, serde_json::Value>,
+    opts: crate::store_seed::SeedApplyOpts,
+) -> Result<crate::store_seed::StoreSeedReport, String> {
+    let store = open_sqlite_http_store(target, opts.dry_run, server_auth).await?;
+    tokio::task::spawn_blocking(move || {
+        crate::store_seed::seed_policy_docs_into_store(
+            &store,
+            &impromptu_store::store_caller(),
+            &docs,
+            &opts,
+        )
+    })
+    .await
+    .map_err(|e| format!("sqlite seed task failed: {e}"))?
+}
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", split_store_sqlite))]
+fn seed_split_sqlite_inner(
+    store: &impromptu_store_sqlite::Store,
+    docs: &std::collections::BTreeMap<String, serde_json::Value>,
+    opts: &crate::store_seed::SeedApplyOpts,
+) -> Result<crate::store_seed::StoreSeedReport, String> {
+    use crate::store_seed::{normalized_tags, SeedItemAction, SeedItemReport, StoreSeedReport};
+    use impromptu_services::rbac::{StoreMemberRole, StoreMemberStatus};
+    use impromptu_store::policy::ALL_POLICY_NODE_IDS;
+    use impromptu_store_sqlite::{ColDef, ColType, IndexDef, TableSchema};
+
+    const STORE_MEMBERS_SCHEMA: TableSchema = TableSchema {
+        name: "store_members",
+        primary_key: "principal",
+        columns: &[
+            ColDef::new("principal", ColType::Text),
+            ColDef::nullable("external_iss", ColType::Text),
+            ColDef::nullable("external_sub", ColType::Text),
+            ColDef::new("role", ColType::Text),
+            ColDef::new("status", ColType::Text),
+            ColDef::nullable("invited_by", ColType::Text),
+            ColDef::new("joined_at_ms", ColType::Int),
+            ColDef::new("updated_at_ms", ColType::Int),
+        ],
+        indexes: &[IndexDef::new("idx_store_members_role_status", &["role", "status"])],
+        versioned: true,
+    };
+
+    if let Some(ref owner) = opts.owner {
+        if !impromptu_store::is_human_principal(owner.trim()) {
+            return Err(format!("--owner '{owner}' must be a canonical human:* principal"));
+        }
+    }
+    let caller = impromptu_store_sqlite::store_caller();
+    let seed_store = store.clone().with_caller(caller.clone());
+    if opts.multi_user == Some(true)
+        && !opts.dry_run
+        && !seed_store.is_multi_user().map_err(|e| e.to_string())?
+    {
+        seed_store.set_multi_user(true).map_err(|e| e.to_string())?;
+    }
+
+    let expected_tags = vec!["policy".to_string()];
+    let mut items = Vec::with_capacity(ALL_POLICY_NODE_IDS.len());
+    let mut preconditions = Vec::new();
+    let mut ops = Vec::new();
+    let mut created = 0usize;
+    let mut updated = 0usize;
+    let mut unchanged = 0usize;
+
+    for id in ALL_POLICY_NODE_IDS.iter().copied() {
+        let body = docs
+            .get(id)
+            .ok_or_else(|| format!("missing composed policy document '{id}'"))?;
+        let existing = seed_store.node_get(id).map_err(|e| format!("node_get('{id}') failed: {e}"))?;
+        let matches = existing.as_ref().is_some_and(|node| {
+            !node.deleted && normalized_tags(&node.tags) == expected_tags && &node.body == body
+        });
+        if matches {
+            unchanged += 1;
+            items.push(SeedItemReport {
+                id: id.to_string(),
+                action: SeedItemAction::Unchanged,
+                prev_version: existing.as_ref().map(|n| n.version),
+            });
+            continue;
+        }
+        let prev_version = existing.as_ref().map(|n| n.version);
+        if prev_version.is_some() {
+            updated += 1;
+            items.push(SeedItemReport {
+                id: id.to_string(),
+                action: SeedItemAction::Update,
+                prev_version,
+            });
+        } else {
+            created += 1;
+            items.push(SeedItemReport {
+                id: id.to_string(),
+                action: SeedItemAction::Create,
+                prev_version: None,
+            });
+        }
+        preconditions.push(impromptu_store_sqlite::Precondition::NodeVersion {
+            id: id.to_string(),
+            expected: prev_version.unwrap_or(0),
+        });
+        ops.push(impromptu_store_sqlite::CommitOp::PutNode {
+            id: Some(id.to_string()),
+            tags: expected_tags.clone(),
+            owner: impromptu_store_sqlite::OMITTED_ACTOR.to_string(),
+            body: body.clone(),
+        });
+    }
+
+    if !opts.dry_run && !ops.is_empty() {
+        seed_store
+            .commit_as(&caller, &preconditions, &ops)
+            .map_err(|e| format!("policy seed commit failed: {e}"))?;
+    }
+
+    let mut owner_seeded = None;
+    if let Some(ref raw_owner) = opts.owner {
+        let owner = raw_owner.trim();
+        if !opts.dry_run {
+            seed_store
+                .ensure_table(&STORE_MEMBERS_SCHEMA)
+                .map_err(|e| e.to_string())?;
+            let pk = impromptu_store_sqlite::SqlVal::Text(owner.to_string());
+            let cur = seed_store
+                .backend()
+                .read(impromptu_store_sqlite::StoreRead::TableGet {
+                    table: "store_members".to_string(),
+                    pk: pk.clone(),
+                })
+                .map_err(|e| e.to_string())?;
+            let (needs_upsert, expected_ver, prev_joined) = match cur {
+                impromptu_store_sqlite::StoreReadResult::TableRow(Some(row)) => {
+                    let role = row
+                        .columns
+                        .get("role")
+                        .and_then(|v| match v {
+                            impromptu_store_sqlite::SqlVal::Text(s) => Some(s.as_str()),
+                            _ => None,
+                        })
+                        .unwrap_or("");
+                    let status = row
+                        .columns
+                        .get("status")
+                        .and_then(|v| match v {
+                            impromptu_store_sqlite::SqlVal::Text(s) => Some(s.as_str()),
+                            _ => None,
+                        })
+                        .unwrap_or("");
+                    let joined = row.columns.get("joined_at_ms").and_then(|v| match v {
+                        impromptu_store_sqlite::SqlVal::Int(n) => Some(*n),
+                        _ => None,
+                    });
+                    (
+                        role != StoreMemberRole::Owner.as_str()
+                            || status != StoreMemberStatus::Active.as_str(),
+                        row.version,
+                        joined,
+                    )
+                }
+                _ => (true, None, None),
+            };
+            if needs_upsert {
+                let now_ms = seed_store.backend().now_ms();
+                let mut cols = std::collections::BTreeMap::new();
+                cols.insert(
+                    "principal".to_string(),
+                    impromptu_store_sqlite::SqlVal::Text(owner.to_string()),
+                );
+                cols.insert(
+                    "role".to_string(),
+                    impromptu_store_sqlite::SqlVal::Text(StoreMemberRole::Owner.as_str().to_string()),
+                );
+                cols.insert(
+                    "status".to_string(),
+                    impromptu_store_sqlite::SqlVal::Text(StoreMemberStatus::Active.as_str().to_string()),
+                );
+                cols.insert(
+                    "invited_by".to_string(),
+                    impromptu_store_sqlite::SqlVal::Text(caller.principal.clone()),
+                );
+                cols.insert(
+                    "joined_at_ms".to_string(),
+                    impromptu_store_sqlite::SqlVal::Int(prev_joined.unwrap_or(now_ms)),
+                );
+                cols.insert(
+                    "updated_at_ms".to_string(),
+                    impromptu_store_sqlite::SqlVal::Int(now_ms),
+                );
+                let pre = match expected_ver {
+                    Some(v) => vec![impromptu_store_sqlite::Precondition::TableVersion {
+                        table: "store_members".to_string(),
+                        pk: pk.clone(),
+                        expected: v,
+                    }],
+                    None => Vec::new(),
+                };
+                seed_store
+                    .commit_as(
+                        &caller,
+                        &pre,
+                        &[impromptu_store_sqlite::CommitOp::TablePut {
+                            table: "store_members".to_string(),
+                            pk,
+                            values: cols,
+                            actor: caller.principal.clone(),
+                            silent: false,
+                        }],
+                    )
+                    .map_err(|e| format!("store_members owner seed failed: {e}"))?;
+            }
+        }
+        owner_seeded = Some(owner.to_string());
+    }
+
+    Ok(StoreSeedReport {
+        profile: opts.profile.clone(),
+        dry_run: opts.dry_run,
+        multi_user: opts.multi_user,
+        owner_seeded,
+        created,
+        updated,
+        unchanged,
+        items,
+    })
+}
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", split_store_sqlite))]
+pub(crate) async fn seed_sqlite_store(
+    target: String,
+    server_auth: impromptu_store::StoreServerAuth,
+    docs: std::collections::BTreeMap<String, serde_json::Value>,
+    opts: crate::store_seed::SeedApplyOpts,
+) -> Result<crate::store_seed::StoreSeedReport, String> {
+    let secret = match server_auth.secret() {
+        Some(s) => *s,
+        None => impromptu_store::generate_store_secret()?,
+    };
+    let scope = server_auth.scope().map(str::to_string);
+    let multi_user = server_auth.is_multi_user();
+    let admin_token = hex::encode(secret);
+    let read_only = opts.dry_run;
+    let report_slot: Arc<std::sync::Mutex<Option<crate::store_seed::StoreSeedReport>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let report_slot_cb = Arc::clone(&report_slot);
+    tokio::task::spawn_blocking(move || {
+        let init: store_sqlite_rpc::StoreInitFn = Arc::new(move |store, _open_cfg| {
+            configure_pure_split_sqlite_http_store(store, multi_user && !read_only)?;
+            let rep = seed_split_sqlite_inner(store, &docs, &opts)?;
+            *impromptu_core::lock_or_recover(&report_slot_cb) = Some(rep);
+            Ok(())
+        });
+        let backend = impromptu_store::RpcStoreBackend::connect_in_process_registry_with_token(
+            move |shutdown| {
+                let auth = store_sqlite_rpc::StoreServerAuth::with_secret(secret, scope)
+                    .with_multi_user(multi_user)
+                    .with_config_path(None)
+                    .with_plugin_roots(Vec::new())
+                    .with_store_initializer(init);
+                store_sqlite_rpc::build_store_registry_with_auth(
+                    "store",
+                    Some(env!("CARGO_PKG_VERSION")),
+                    Arc::new(store_sqlite_rpc::SqliteStoreOpener),
+                    auth,
+                    shutdown,
+                )
+            },
+            Some(admin_token),
+            impromptu_store::StoreOpenParams { target, read_only, ..Default::default() },
+        )
+        .map_err(|e| impromptu_store::redact_uri_passwords_in_text(&e))?;
+        drop(backend);
+        let rep = impromptu_core::lock_or_recover(&report_slot)
+            .take()
+            .ok_or_else(|| "sqlite store seed did not produce report".to_string())?;
+        Ok(rep)
+    })
+    .await
+    .map_err(|e| format!("sqlite store seed task failed: {e}"))?
+}
+
+/// Forwards `imp flywheel <args...>` verbatim to `impromptu_flywheel`'s CLI (zero policy in `imp/`).
+#[cfg(feature = "pkg-flywheel")]
+pub async fn run_flywheel_cli(args: &[String], json_default: bool) -> Result<(), String> {
+    #[cfg(feature = "pkg-store")]
+    let host: Option<Arc<dyn impromptu_core::state::PluginStoreHost>> =
+        Some(Arc::new(impromptu_store::tools::DefaultPluginStoreHost));
+    #[cfg(not(feature = "pkg-store"))]
+    let host: Option<Arc<dyn impromptu_core::state::PluginStoreHost>> = None;
+    impromptu_flywheel::ui_fast::run_cli_from_args_with_host(args, json_default, host).await
+}
+
+#[cfg(feature = "pkg-flywheel")]
 pub const DEFAULT_EFFICIENCY_WINDOW_HOURS: u64 =
     impromptu_flywheel::DEFAULT_EFFICIENCY_WINDOW_HOURS;
+#[cfg(feature = "pkg-flywheel")]
 pub const DEFAULT_MIN_CALL_SAMPLES: usize = impromptu_flywheel::DEFAULT_MIN_CALL_SAMPLES;
+#[cfg(feature = "pkg-flywheel")]
 pub const DEFAULT_MIN_TASK_SAMPLES: usize = impromptu_flywheel::DEFAULT_MIN_TASK_SAMPLES;
 
+#[cfg(feature = "pkg-flywheel")]
 pub struct InspectEfficiencyArgs<'a> {
     pub window_hours: u64,
     pub min_samples: usize,
@@ -594,6 +1318,7 @@ pub struct InspectEfficiencyArgs<'a> {
 }
 
 /// Evaluates `flywheel` runtime efficiency against `store` without exposing `impromptu_flywheel` outside `builtins.rs`.
+#[cfg(all(feature = "pkg-flywheel", feature = "pkg-store"))]
 pub fn run_inspect_efficiency_report(
     store: &impromptu_store::Store,
     args: InspectEfficiencyArgs<'_>,
@@ -616,10 +1341,7 @@ pub fn run_inspect_efficiency_report(
             .map_err(|e| format!("failed to serialize efficiency HealthReport: {e}"))?;
         println!("{rendered}");
     } else {
-        print!(
-            "{}",
-            impromptu_flywheel::render_efficiency_text(&report, args.verbose)
-        );
+        print!("{}", impromptu_flywheel::render_efficiency_text(&report, args.verbose));
     }
 
     if args.check
@@ -628,10 +1350,7 @@ pub fn run_inspect_efficiency_report(
         let msg = if ratchet_failures.is_empty() {
             "runtime efficiency check failed (status='fail')".to_string()
         } else {
-            format!(
-                "runtime efficiency check failed: {}",
-                ratchet_failures.join("; ")
-            )
+            format!("runtime efficiency check failed: {}", ratchet_failures.join("; "))
         };
         return Err(msg);
     }
@@ -640,6 +1359,15 @@ pub fn run_inspect_efficiency_report(
 
 /// Persists `AutoMode` judge token/latency usage into `telemetry.db` (`usage_events` table) and emits
 /// `"model.judge.completed"` into Store without exposing `impromptu_telemetry` outside `builtins.rs`.
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", not(feature = "pkg-telemetry")))]
+pub fn auto_mode_telemetry_sink(
+    _store: Option<&impromptu_store::Store>,
+) -> Option<impromptu_services::policy::AutoModeTelemetryFn> {
+    None
+}
+
+/// Persists `AutoMode` judge token/latency usage when `pkg-telemetry` is compiled in.
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-telemetry"))]
 pub fn auto_mode_telemetry_sink(
     store: Option<&impromptu_store::Store>,
 ) -> Option<impromptu_services::policy::AutoModeTelemetryFn> {
@@ -647,91 +1375,82 @@ pub fn auto_mode_telemetry_sink(
     static JUDGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
     let st = store.cloned()?;
-    Some(Arc::new(
-        move |ev: impromptu_services::policy::AutoModeTelemetryEvent| {
-            let st = st.clone();
-            Box::pin(async move {
-                let caller = impromptu_store::store_caller();
-                let model_id = ev.usage.model_id.trim();
-                let provider = ev.usage.provider.as_deref().unwrap_or("").trim();
-                let ts_ms = ev.ts_ms.max(0);
-                let seq = JUDGE_SEQ.fetch_add(1, Ordering::Relaxed);
-                let tokens_in = u64::try_from(ev.usage.tokens_in).unwrap_or(0);
-                let tokens_cached = u64::try_from(ev.usage.tokens_cached)
-                    .unwrap_or(0)
-                    .min(tokens_in);
-                let tokens_cw = u64::try_from(ev.usage.tokens_cache_write).unwrap_or(0);
-                let tokens_out = u64::try_from(ev.usage.tokens_out).unwrap_or(0);
-                let tokens_thought = u64::try_from(ev.usage.tokens_thought).unwrap_or(0);
-                let cw_other = (tokens_cw > 0).then_some(tokens_cw);
-                let input_uncached = tokens_in
-                    .saturating_sub(tokens_cached)
-                    .saturating_sub(tokens_cw);
-                let has_tokens =
-                    tokens_in > 0 || tokens_cw > 0 || tokens_out > 0 || tokens_thought > 0;
-                let usage_ev = impromptu_telemetry::UsageEvent {
-                    event_id: format!("auto_mode_judge:{}:{ts_ms}:{seq}", ev.principal),
-                    dedup_key: None,
-                    ts_ms,
-                    provenance: impromptu_telemetry::ObservationProvenance {
-                        source_kind: impromptu_telemetry::SourceKind::LiveTurn,
-                        source_id: "auto_mode_judge".to_string(),
-                        precedence: impromptu_telemetry::SourceKind::LiveTurn.default_precedence(),
-                        agent_id: ev.principal.clone(),
-                        ..Default::default()
+    Some(Arc::new(move |ev: impromptu_services::policy::AutoModeTelemetryEvent| {
+        let st = st.clone();
+        Box::pin(async move {
+            let caller = impromptu_store::store_caller();
+            let model_id = ev.usage.model_id.trim();
+            let provider = ev.usage.provider.as_deref().unwrap_or("").trim();
+            let ts_ms = ev.ts_ms.max(0);
+            let seq = JUDGE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tokens_in = u64::try_from(ev.usage.tokens_in).unwrap_or(0);
+            let tokens_cached = u64::try_from(ev.usage.tokens_cached).unwrap_or(0).min(tokens_in);
+            let tokens_cw = u64::try_from(ev.usage.tokens_cache_write).unwrap_or(0);
+            let tokens_out = u64::try_from(ev.usage.tokens_out).unwrap_or(0);
+            let tokens_thought = u64::try_from(ev.usage.tokens_thought).unwrap_or(0);
+            let cw_other = (tokens_cw > 0).then_some(tokens_cw);
+            let input_uncached = tokens_in.saturating_sub(tokens_cached).saturating_sub(tokens_cw);
+            let has_tokens = tokens_in > 0 || tokens_cw > 0 || tokens_out > 0 || tokens_thought > 0;
+            let usage_ev = impromptu_telemetry::UsageEvent {
+                event_id: format!("auto_mode_judge:{}:{ts_ms}:{seq}", ev.principal),
+                dedup_key: None,
+                ts_ms,
+                provenance: impromptu_telemetry::ObservationProvenance {
+                    source_kind: impromptu_telemetry::SourceKind::LiveTurn,
+                    source_id: "auto_mode_judge".to_string(),
+                    precedence: impromptu_telemetry::SourceKind::LiveTurn.default_precedence(),
+                    agent_id: ev.principal.clone(),
+                    ..Default::default()
+                },
+                target: impromptu_telemetry::ModelTargetRef {
+                    provider: provider.to_string(),
+                    endpoint: "auto_mode.judge".to_string(),
+                    bucket_key: if provider.is_empty() {
+                        "auto_mode.judge".to_string()
+                    } else {
+                        provider.to_string()
                     },
-                    target: impromptu_telemetry::ModelTargetRef {
-                        provider: provider.to_string(),
-                        endpoint: "auto_mode.judge".to_string(),
-                        bucket_key: if provider.is_empty() {
-                            "auto_mode.judge".to_string()
-                        } else {
-                            provider.to_string()
-                        },
-                        model: model_id.to_string(),
-                        ..Default::default()
-                    },
-                    tokens: has_tokens.then_some(impromptu_telemetry::TokenUsage {
-                        input_uncached: Some(input_uncached),
-                        cache_read: Some(tokens_cached),
-                        cache_write_other: cw_other,
-                        output_visible: Some(tokens_out),
-                        output_thought: (tokens_thought > 0).then_some(tokens_thought),
-                        ..Default::default()
-                    }),
-                    cost: None,
-                    outcome: impromptu_telemetry::CallOutcome {
-                        http_attempts: 1,
-                        completed_turns: u64::from(!ev.usage.is_429),
-                        errors_429: u64::from(ev.usage.is_429),
-                        errors_other: u64::from(ev.error.is_some() && !ev.usage.is_429),
-                        requests_429_tracked: 1,
-                        latency_ms: Some(ev.usage.latency_ms),
-                        http_status: ev.usage.http_status,
-                        ..Default::default()
-                    },
-                };
-                let _ = impromptu_telemetry::ingest_usage(&st, &caller, &[usage_ev]);
-                let target = if model_id.is_empty() {
-                    ev.tool_name.as_str()
-                } else {
-                    model_id
-                };
-                let _ = st.emit_event(
-                    &caller,
-                    "model.judge.completed",
-                    target,
-                    serde_json::to_value(&ev).ok(),
-                );
-            })
-        },
-    ))
+                    model: model_id.to_string(),
+                    ..Default::default()
+                },
+                tokens: has_tokens.then_some(impromptu_telemetry::TokenUsage {
+                    input_uncached: Some(input_uncached),
+                    cache_read: Some(tokens_cached),
+                    cache_write_other: cw_other,
+                    output_visible: Some(tokens_out),
+                    output_thought: (tokens_thought > 0).then_some(tokens_thought),
+                    ..Default::default()
+                }),
+                cost: None,
+                outcome: impromptu_telemetry::CallOutcome {
+                    http_attempts: 1,
+                    completed_turns: u64::from(!ev.usage.is_429),
+                    errors_429: u64::from(ev.usage.is_429),
+                    errors_other: u64::from(ev.error.is_some() && !ev.usage.is_429),
+                    requests_429_tracked: 1,
+                    latency_ms: Some(ev.usage.latency_ms),
+                    http_status: ev.usage.http_status,
+                    ..Default::default()
+                },
+            };
+            let _ = impromptu_telemetry::ingest_usage(&st, &caller, &[usage_ev]);
+            let target = if model_id.is_empty() { ev.tool_name.as_str() } else { model_id };
+            let _ = st.emit_event(
+                &caller,
+                "model.judge.completed",
+                target,
+                serde_json::to_value(&ev).ok(),
+            );
+        })
+    }))
 }
 
 /// Extension graph-schema registration callback for downstream host overlays (registered via
 /// [`register_extra_graph_schemas`]).
+#[cfg(feature = "pkg-store")]
 pub type ExtraGraphSchemaFn = fn(&mut impromptu_store::GraphSchemaRegistry) -> Result<(), String>;
 
+#[cfg(feature = "pkg-store")]
 fn extra_graph_schema_fns() -> &'static std::sync::Mutex<Vec<ExtraGraphSchemaFn>> {
     static EXTRA: std::sync::OnceLock<std::sync::Mutex<Vec<ExtraGraphSchemaFn>>> =
         std::sync::OnceLock::new();
@@ -739,11 +1458,10 @@ fn extra_graph_schema_fns() -> &'static std::sync::Mutex<Vec<ExtraGraphSchemaFn>
 }
 
 /// Registers an idempotent downstream graph-schema provider included in
-/// [`register_builtin_graph_schemas`] and enforced by [`run_store_server`].
+/// [`register_builtin_graph_schemas`] and enforced by [`crate::run_store_server`].
+#[cfg(feature = "pkg-store")]
 pub fn register_extra_graph_schemas(f: ExtraGraphSchemaFn) {
-    let mut guard = extra_graph_schema_fns()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut guard = extra_graph_schema_fns().lock().unwrap_or_else(|e| e.into_inner());
     if !guard.iter().any(|cur| std::ptr::fn_addr_eq(*cur, f)) {
         guard.push(f);
     }
@@ -752,33 +1470,45 @@ pub fn register_extra_graph_schemas(f: ExtraGraphSchemaFn) {
 /// Populates `reg` with all first-party built-in plugin [`impromptu_store::NodeSchema`]s and
 /// [`impromptu_store::EdgeSchema`]s (plus any registered downstream extensions), leaving
 /// `enforce_registered_schemas` control to the caller.
+#[cfg(feature = "pkg-store")]
 pub fn register_builtin_graph_schemas(
     reg: &mut impromptu_store::GraphSchemaRegistry,
 ) -> Result<(), String> {
+    #[cfg(feature = "pkg-tasks")]
     impromptu_tasks::register_tasks_graph_schemas(reg)?;
-    impromptu_swarm::register_swarm_graph_schemas(reg)?;
-    impromptu_swarm::register_legacy_goal_graph_schema(reg)?;
+    #[cfg(feature = "pkg-swarm")]
+    {
+        impromptu_swarm::register_swarm_graph_schemas(reg)?;
+        impromptu_swarm::register_legacy_goal_graph_schema(reg)?;
+    }
+    #[cfg(feature = "pkg-flywheel")]
     impromptu_flywheel::register_flywheel_graph_schemas(reg)?;
+    #[cfg(feature = "pkg-feedback")]
     impromptu_feedback::register_feedback_graph_schemas(reg)?;
+    #[cfg(feature = "pkg-services")]
     impromptu_services::register_services_graph_schemas(reg)?;
+    #[cfg(feature = "pkg-knowledge")]
     impromptu_knowledge::register_knowledge_graph_schemas(reg)?;
-    impromptu_tape::register_tape_graph_schemas(reg)?;
+    #[cfg(feature = "pkg-insights")]
+    impromptu_insights::register_insights_graph_schemas(reg)?;
+    #[cfg(feature = "pkg-github")]
     impromptu_github::register_github_graph_schemas(reg)?;
+    #[cfg(feature = "pkg-agents")]
     impromptu_agents::register_agent_graph_schemas(reg)?;
     for kind in [
+        #[cfg(feature = "pkg-cron")]
         impromptu_cron::trigger::CRON_TRIGGER_KIND,
         "ui_construction",
         "onboarding_state",
-    ] {
+    ]
+    {
         let schema = impromptu_store::NodeSchema::new(impromptu_store::NodeKind::new(kind)?);
         if reg.node_schema(kind).is_none_or(|cur| cur != &schema) {
             reg.register_node(schema)?;
         }
     }
-    let extras: Vec<ExtraGraphSchemaFn> = extra_graph_schema_fns()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let extras: Vec<ExtraGraphSchemaFn> =
+        extra_graph_schema_fns().lock().unwrap_or_else(|e| e.into_inner()).clone();
     for extra in extras {
         extra(reg)?;
     }
@@ -790,6 +1520,7 @@ pub fn register_builtin_graph_schemas(
 
 /// Builds a strict first-party [`impromptu_store::GraphSchemaRegistry`] snapshot (used by
 /// [`run_store_graph_backfill`] and full-graph strict validation).
+#[cfg(feature = "pkg-store")]
 pub fn builtin_strict_graph_schema_registry() -> Result<impromptu_store::GraphSchemaRegistry, String>
 {
     let mut reg = impromptu_store::GraphSchemaRegistry::new()
@@ -799,9 +1530,21 @@ pub fn builtin_strict_graph_schema_registry() -> Result<impromptu_store::GraphSc
     Ok(reg)
 }
 
-/// Registers all first-party Store graph schemas onto a hooked [`impromptu_store::Store`] and
-/// applies `[store].schema_mode` (defaulting to [`impromptu_store::GraphSchemaMode::Strict`];
-/// zero extra hooks).
+#[cfg(all(feature = "pkg-store", feature = "pkg-services"))]
+fn inbox_response_validator_from_config(
+    cfg_path: Option<&Path>,
+) -> Result<impromptu_services::InboxResponseValidator, String> {
+    let rbac = impromptu_services::Rbac::from_config_path(cfg_path)?;
+    Ok(impromptu_services::InboxResponseValidator::new(
+        rbac.config.enabled.then_some(rbac.config.tenancy).flatten(),
+    ))
+}
+
+/// Registers all first-party Store graph schemas (and, when `pkg-services` is enabled, the
+/// idempotent `impromptu_services::InboxResponseValidator` configured with RBAC tenancy from
+/// `cfg_path`) onto a hooked [`impromptu_store::Store`] and applies `[store].schema_mode`
+/// (defaulting to [`impromptu_store::GraphSchemaMode::Strict`]; zero extra hooks).
+#[cfg(feature = "pkg-store")]
 pub fn configure_builtin_store_schemas(
     store: &impromptu_store::Store,
     cfg_path: Option<&Path>,
@@ -815,10 +1558,14 @@ pub fn configure_builtin_store_schemas(
     store.set_enforce_registered_schemas(true)?;
     store.set_require_non_empty_edge_kinds(true)?;
     store.set_schema_warn_only(!strict)?;
+    #[cfg(feature = "pkg-services")]
+    if !store.has_commit_validator(impromptu_services::INBOX_RESPONSE_VALIDATOR_NAME) {
+        store.register_commit_validator(Arc::new(inbox_response_validator_from_config(cfg_path)?))?;
+    }
     Ok(mode)
 }
 
-#[cfg(not(split_store_sqlite))]
+#[cfg(all(feature = "pkg-store", not(split_store_sqlite)))]
 fn configure_sqlite_rpc_store_schemas(
     store: &impromptu_store::Store,
     cfg_path: Option<&Path>,
@@ -826,7 +1573,88 @@ fn configure_sqlite_rpc_store_schemas(
     configure_builtin_store_schemas(store, cfg_path).map(|_| ())
 }
 
-#[cfg(split_store_sqlite)]
+#[cfg(all(feature = "pkg-store", split_store_sqlite))]
+fn split_serde_map<T: serde::Serialize + ?Sized, U: serde::de::DeserializeOwned>(
+    value: &T,
+) -> Result<U, String> {
+    let v = serde_json::to_value(value).map_err(|e| e.to_string())?;
+    serde_json::from_value(v).map_err(|e| e.to_string())
+}
+
+#[cfg(all(feature = "pkg-store", split_store_sqlite))]
+fn copy_schema_registry_to_split_sqlite(
+    store: &impromptu_store_sqlite::Store,
+    src: &impromptu_store::GraphSchemaRegistry,
+) -> Result<(), String> {
+    store.register_graph_schemas(|reg| {
+        for ns in src.node_schemas() {
+            let mapped: impromptu_store_sqlite::NodeSchema = split_serde_map(ns)?;
+            if reg.node_schema(mapped.kind.as_str()).is_none_or(|cur| cur != &mapped) {
+                reg.register_node(mapped)?;
+            }
+        }
+        for es in src.edge_schemas() {
+            let mapped: impromptu_store_sqlite::EdgeSchema = split_serde_map(es)?;
+            if reg.edge_schema(mapped.kind.as_str()).is_none_or(|cur| cur != &mapped) {
+                reg.register_edge(mapped)?;
+            }
+        }
+        Ok(())
+    })
+}
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", split_store_sqlite))]
+fn configure_pure_split_sqlite_http_store(
+    store: &impromptu_store_sqlite::Store,
+    set_multi_user: bool,
+) -> Result<(), String> {
+    let seed_store = store.clone().with_caller(impromptu_store_sqlite::store_caller());
+    if set_multi_user && !seed_store.is_multi_user().map_err(|e| e.to_string())? {
+        seed_store.set_multi_user(true).map_err(|e| e.to_string())?;
+    }
+    if seed_store.hooks().is_some_and(|h| h.has_schema_registry()) {
+        let mut src = impromptu_store::GraphSchemaRegistry::new();
+        impromptu_store_http::register_store_http_graph_schemas(&mut src)?;
+        copy_schema_registry_to_split_sqlite(&seed_store, &src)?;
+        seed_store.set_enforce_registered_schemas(false)?;
+        seed_store.set_require_non_empty_edge_kinds(false)?;
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", split_store_sqlite))]
+struct SplitSqliteInboxResponseValidator(impromptu_services::InboxResponseValidator);
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", split_store_sqlite))]
+impl impromptu_store_sqlite::CommitValidator for SplitSqliteInboxResponseValidator {
+    fn name(&self) -> &str {
+        impromptu_services::INBOX_RESPONSE_VALIDATOR_NAME
+    }
+
+    fn validate<'a>(
+        &'a self,
+        ctx: &'a impromptu_store_sqlite::CommitValidateContext,
+        preconditions: &'a [impromptu_core::state::Precondition],
+        ops: &'a [impromptu_core::state::CommitOp],
+        state: &'a Option<impromptu_core::StateFn>,
+    ) -> impromptu_store_sqlite::PipelineFut<'a, Result<(), impromptu_core::state::CommitError>> {
+        Box::pin(async move {
+            let mut mapped: impromptu_store::CommitValidateContext =
+                split_serde_map(ctx).map_err(impromptu_core::state::CommitError::Validation)?;
+            mapped.meta.wake_verified = ctx.meta.wake_verified;
+            impromptu_store::CommitValidator::validate(
+                &self.0,
+                &mapped,
+                preconditions,
+                ops,
+                state,
+            )
+            .await
+        })
+    }
+}
+
+#[cfg(all(feature = "pkg-store", split_store_sqlite))]
 fn configure_sqlite_rpc_store_schemas(
     store: &impromptu_store_sqlite::Store,
     cfg_path: Option<&Path>,
@@ -836,48 +1664,28 @@ fn configure_sqlite_rpc_store_schemas(
         return Ok(());
     }
     let src = builtin_strict_graph_schema_registry()?;
-    store.register_graph_schemas(|reg| {
-        for ns in src.node_schemas() {
-            let v = serde_json::to_value(ns).map_err(|e| e.to_string())?;
-            let mapped: impromptu_store_sqlite::NodeSchema =
-                serde_json::from_value(v).map_err(|e| e.to_string())?;
-            if reg
-                .node_schema(mapped.kind.as_str())
-                .is_none_or(|cur| cur != &mapped)
-            {
-                reg.register_node(mapped)?;
-            }
-        }
-        for es in src.edge_schemas() {
-            let v = serde_json::to_value(es).map_err(|e| e.to_string())?;
-            let mapped: impromptu_store_sqlite::EdgeSchema =
-                serde_json::from_value(v).map_err(|e| e.to_string())?;
-            if reg
-                .edge_schema(mapped.kind.as_str())
-                .is_none_or(|cur| cur != &mapped)
-            {
-                reg.register_edge(mapped)?;
-            }
-        }
-        Ok(())
-    })?;
+    copy_schema_registry_to_split_sqlite(store, &src)?;
     let strict = mode.is_strict();
     store.set_enforce_registered_schemas(true)?;
     store.set_require_non_empty_edge_kinds(true)?;
     store.set_schema_warn_only(!strict)?;
+    #[cfg(feature = "pkg-services")]
+    if !store.has_commit_validator(impromptu_services::INBOX_RESPONSE_VALIDATOR_NAME) {
+        store.register_commit_validator(Arc::new(SplitSqliteInboxResponseValidator(
+            inbox_response_validator_from_config(cfg_path)?,
+        )))?;
+    }
     Ok(())
 }
 
 /// Runs the idempotent first-party typed node/edge backfill (unless `validate_only` is set) and
 /// audits the entire graph against [`builtin_strict_graph_schema_registry`].
+#[cfg(all(feature = "pkg-store", feature = "pkg-swarm"))]
 pub fn backfill_and_validate_builtin_store(
     store: &impromptu_store::Store,
     validate_only: bool,
 ) -> Result<
-    (
-        Option<impromptu_swarm::GraphBackfillReport>,
-        impromptu_store::GraphValidationReport,
-    ),
+    (Option<impromptu_swarm::GraphBackfillReport>, impromptu_store::GraphValidationReport),
     String,
 > {
     let registry = builtin_strict_graph_schema_registry()?;
@@ -889,15 +1697,776 @@ pub fn backfill_and_validate_builtin_store(
         } else {
             impromptu_store::human_caller()
         };
-        Some(impromptu_swarm::backfill_typed_graph(
-            store, &caller, &registry,
-        )?)
+        Some(impromptu_swarm::backfill_typed_graph(store, &caller, &registry)?)
     };
     let validation = store.validate_graph_against(&registry)?;
     Ok((backfill, validation))
 }
 
 /// Installs builtin Store coordination plugins into `ctx` for `imp inspect graph` contract merging.
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
 pub(crate) fn install_builtin_store_contract_plugins(ctx: &mut impromptu_core::Context) {
+    #[cfg(feature = "pkg-tasks")]
     let _ = ctx.install(&impromptu_tasks::TaskDag::default());
+    #[cfg(not(feature = "pkg-tasks"))]
+    let _ = ctx;
+}
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
+struct PoolCommandLeaseBackend {
+    pool: crate::agent_cli::AgentStorePool,
+    store_id: String,
+    bound: crate::agent_cli::BoundStore,
+    _store_binding: impromptu_store::CommandStoreBindingGuard,
+}
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
+impl PoolCommandLeaseBackend {
+    fn to_lease_info(resp: impromptu_store_http::LeaseResponse) -> impromptu_agents::CommandLeaseInfo {
+        impromptu_agents::CommandLeaseInfo {
+            holder_principal: resp.lease.holder_principal,
+            holder_boot_id: resp.lease.holder_boot_id,
+            fencing_token: resp.lease.fencing_token,
+            acquired_at_ms: resp.lease.acquired_at_ms,
+            expires_at_ms: resp.lease.expires_at_ms,
+            ttl_ms: resp.lease.ttl_ms,
+            completed_at_ms: resp.lease.completed_at_ms,
+        }
+    }
+}
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
+impl impromptu_agents::CommandLeaseBackend for PoolCommandLeaseBackend {
+    fn backend(&self) -> &Arc<dyn impromptu_store::StoreBackend> {
+        self.bound.store().backend()
+    }
+
+    fn caller_principal(&self) -> &str {
+        self.bound.caller_principal()
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.bound.is_read_only()
+    }
+
+    fn acquire_command_lease<'a>(
+        &'a self,
+        cmd_key: &'a str,
+        boot_id: &'a str,
+        ttl_ms: i64,
+    ) -> impromptu_core::RefFut<'a, Result<impromptu_agents::CommandLeaseOutcome, String>> {
+        Box::pin(async move {
+            let req = impromptu_store_http::LeaseAcquireRequest {
+                namespace: impromptu_agents::AGENT_COMMAND_LEASE_NAMESPACE.to_string(),
+                key: cmd_key.to_string(),
+                holder_boot_id: boot_id.to_string(),
+                ttl_ms: Some(ttl_ms),
+            };
+            match self.pool.acquire_lease_with_retry(&self.store_id, &req).await {
+                Ok(resp) => Ok(impromptu_agents::CommandLeaseOutcome::Acquired(
+                    Self::to_lease_info(resp),
+                )),
+                Err(impromptu_store_http::HttpStoreError::PreconditionFailed(msg)) => {
+                    Ok(impromptu_agents::CommandLeaseOutcome::Contended(msg))
+                }
+                Err(err) => Err(format!("acquire command lease failed: {err}")),
+            }
+        })
+    }
+
+    fn renew_command_lease<'a>(
+        &'a self,
+        cmd_key: &'a str,
+        boot_id: &'a str,
+        fencing_token: u64,
+        ttl_ms: i64,
+    ) -> impromptu_core::RefFut<'a, Result<impromptu_agents::CommandLeaseOutcome, String>> {
+        Box::pin(async move {
+            let req = impromptu_store_http::LeaseRenewRequest {
+                namespace: impromptu_agents::AGENT_COMMAND_LEASE_NAMESPACE.to_string(),
+                key: cmd_key.to_string(),
+                holder_boot_id: boot_id.to_string(),
+                fencing_token,
+                ttl_ms: Some(ttl_ms),
+            };
+            match self.pool.renew_lease_with_retry(&self.store_id, &req).await {
+                Ok(resp) => Ok(impromptu_agents::CommandLeaseOutcome::Acquired(
+                    Self::to_lease_info(resp),
+                )),
+                Err(
+                    impromptu_store_http::HttpStoreError::NotFound(msg)
+                    | impromptu_store_http::HttpStoreError::PreconditionFailed(msg),
+                ) => Ok(impromptu_agents::CommandLeaseOutcome::Contended(msg)),
+                Err(err) => Err(format!("renew command lease failed: {err}")),
+            }
+        })
+    }
+
+    fn release_command_lease<'a>(
+        &'a self,
+        cmd_key: &'a str,
+        boot_id: &'a str,
+        fencing_token: u64,
+        complete: bool,
+    ) -> impromptu_core::RefFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            let req = impromptu_store_http::LeaseReleaseRequest {
+                namespace: impromptu_agents::AGENT_COMMAND_LEASE_NAMESPACE.to_string(),
+                key: cmd_key.to_string(),
+                holder_boot_id: boot_id.to_string(),
+                fencing_token,
+                complete,
+            };
+            let _ = self.pool.release_lease_with_retry(&self.store_id, &req).await;
+            Ok(())
+        })
+    }
+
+    fn commit_with_retry<'a>(
+        &'a self,
+        preconditions: &'a [impromptu_store::Precondition],
+        ops: &'a [impromptu_store::CommitOp],
+        meta: &'a impromptu_store::CommitMeta,
+    ) -> impromptu_core::RefFut<'a, Result<impromptu_store::CommitResult, impromptu_store::CommitError>> {
+        Box::pin(async move {
+            self.pool
+                .commit_with_retry(&self.store_id, preconditions, ops, meta)
+                .await
+        })
+    }
+}
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
+enum AfterCommitWork {
+    Event {
+        store_id: String,
+        event: Box<impromptu_store::StoreEvent>,
+    },
+    Tick,
+}
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
+fn emit_command_outcome(
+    fmt: crate::cli::OutputFormat,
+    agent_name: &str,
+    store_id: &str,
+    outcome: &impromptu_store::CommandProcessOutcome,
+) {
+    match outcome {
+        impromptu_store::CommandProcessOutcome::Executed {
+            command_id,
+            op,
+            fencing_token,
+            deduped,
+        } => {
+            let v = serde_json::json!({
+                "event": "agent_command",
+                "store": store_id,
+                "command_id": command_id,
+                "op": op,
+                "status": "succeeded",
+                "fencing_token": fencing_token,
+                "deduped": deduped,
+            });
+            let text = format!(
+                "[agent:{agent_name}] store={store_id} cmd={command_id} op={op} status=succeeded fence={fencing_token} deduped={deduped}"
+            );
+            crate::agent_cli::emit_agent_line(fmt, &v, &text);
+        }
+        impromptu_store::CommandProcessOutcome::Failed {
+            command_id,
+            code,
+            fencing_token,
+        } => {
+            let v = serde_json::json!({
+                "event": "agent_command",
+                "store": store_id,
+                "command_id": command_id,
+                "status": "failed",
+                "code": code,
+                "fencing_token": fencing_token,
+            });
+            let text = format!(
+                "[agent:{agent_name}] store={store_id} cmd={command_id} status=failed code={code} fence={fencing_token}"
+            );
+            crate::agent_cli::emit_agent_line(fmt, &v, &text);
+        }
+        impromptu_store::CommandProcessOutcome::Expired {
+            command_id,
+            fencing_token,
+        } => {
+            let v = serde_json::json!({
+                "event": "agent_command",
+                "store": store_id,
+                "command_id": command_id,
+                "status": "expired",
+                "fencing_token": fencing_token,
+            });
+            let text = format!(
+                "[agent:{agent_name}] store={store_id} cmd={command_id} status=expired fence={fencing_token}"
+            );
+            crate::agent_cli::emit_agent_line(fmt, &v, &text);
+        }
+        impromptu_store::CommandProcessOutcome::Contended { .. }
+        | impromptu_store::CommandProcessOutcome::Skipped { .. } => {}
+    }
+}
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
+struct RunnerRuntime {
+    executors: std::collections::BTreeMap<String, Arc<impromptu_store::CommandExecutor>>,
+    in_flight: Arc<std::sync::Mutex<std::collections::BTreeSet<(String, String)>>>,
+    sem: Arc<tokio::sync::Semaphore>,
+    tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    shutdown: tokio_util::sync::CancellationToken,
+    agent_name: String,
+    after_tx: tokio::sync::mpsc::Sender<AfterCommitWork>,
+    after_task: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
+struct BuiltinsAgentCommandRunner {
+    fmt: crate::cli::OutputFormat,
+    explicit_commands: Option<Arc<dyn impromptu_agents::CommandHandlerRegistry>>,
+    after_commit: Arc<impromptu_agents::AfterCommitRegistry>,
+    state: std::sync::Mutex<Option<RunnerRuntime>>,
+}
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
+impl BuiltinsAgentCommandRunner {
+    fn new(
+        fmt: crate::cli::OutputFormat,
+        explicit_commands: Option<Arc<dyn impromptu_agents::CommandHandlerRegistry>>,
+        after_commit: Arc<impromptu_agents::AfterCommitRegistry>,
+    ) -> Self {
+        Self {
+            fmt,
+            explicit_commands,
+            after_commit,
+            state: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn spawn_command(&self, store_id: &str, cmd_id: String) {
+        let (exec, in_flight, sem, tasks, shutdown, agent_name) = {
+            let guard = impromptu_core::lock_or_recover(&self.state);
+            let Some(ref rt) = *guard else { return };
+            let Some(exec) = rt.executors.get(store_id).cloned() else { return };
+            {
+                let mut inflight = impromptu_core::lock_or_recover(&rt.in_flight);
+                if !inflight.insert((store_id.to_string(), cmd_id.clone())) {
+                    return;
+                }
+            }
+            (
+                exec,
+                Arc::clone(&rt.in_flight),
+                Arc::clone(&rt.sem),
+                Arc::clone(&rt.tasks),
+                rt.shutdown.clone(),
+                rt.agent_name.clone(),
+            )
+        };
+        let fmt = self.fmt;
+        let sid = store_id.to_string();
+        let handle = tokio::spawn(async move {
+            let _permit = match sem.acquire_owned().await {
+                Ok(p) => p,
+                Err(_) => {
+                    impromptu_core::lock_or_recover(&in_flight).remove(&(sid, cmd_id));
+                    return;
+                }
+            };
+            if !shutdown.is_cancelled() {
+                match exec.process_command(&cmd_id, &shutdown).await {
+                    Ok(outcome) => emit_command_outcome(fmt, &agent_name, &sid, &outcome),
+                    Err(err) => {
+                        eprintln!("[imp agent] command '{cmd_id}' on '{sid}' error: {err}");
+                    }
+                }
+            }
+            impromptu_core::lock_or_recover(&in_flight).remove(&(sid, cmd_id));
+        });
+        let mut tguard = impromptu_core::lock_or_recover(&tasks);
+        tguard.retain(|h| !h.is_finished());
+        tguard.push(handle);
+    }
+
+    fn spawn_catch_up(self: &Arc<Self>, store_id: &str) {
+        let (exec, tasks, shutdown) = {
+            let guard = impromptu_core::lock_or_recover(&self.state);
+            let Some(ref rt) = *guard else { return };
+            let Some(exec) = rt.executors.get(store_id).cloned() else { return };
+            (exec, Arc::clone(&rt.tasks), rt.shutdown.clone())
+        };
+        let this = Arc::clone(self);
+        let sid = store_id.to_string();
+        let handle = tokio::spawn(async move {
+            if shutdown.is_cancelled() {
+                return;
+            }
+            let res = tokio::task::spawn_blocking(move || exec.list_queued_command_ids()).await;
+            match res {
+                Ok(Ok(ids)) => {
+                    for cmd_id in ids {
+                        if shutdown.is_cancelled() {
+                            break;
+                        }
+                        this.spawn_command(&sid, cmd_id);
+                    }
+                }
+                Ok(Err(err)) => {
+                    eprintln!("[imp agent] queued command catch-up on '{sid}' error: {err}");
+                }
+                Err(err) => {
+                    eprintln!("[imp agent] queued command catch-up task panic on '{sid}': {err}");
+                }
+            }
+        });
+        let mut tguard = impromptu_core::lock_or_recover(&tasks);
+        tguard.retain(|h| !h.is_finished());
+        tguard.push(handle);
+    }
+}
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
+struct RunnerHandle(Arc<BuiltinsAgentCommandRunner>);
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
+#[async_trait::async_trait]
+impl crate::agent_cli::AgentCommandRunner for RunnerHandle {
+    async fn start(
+        &self,
+        pool: &crate::agent_cli::AgentStorePool,
+        boot_id: &str,
+        shutdown: &tokio_util::sync::CancellationToken,
+    ) {
+        let commands: Arc<dyn impromptu_agents::CommandHandlerRegistry> =
+            match self.0.explicit_commands {
+                Some(ref explicit) => Arc::clone(explicit),
+                None => {
+                    let store = Arc::new(pool.primary().store().clone());
+                    let caller = impromptu_store::Caller::new(pool.agent_principal());
+                    let cfg_path = resolve_config_path(None);
+                    let ws_roots = resolve_default_diff_workspace_roots(cfg_path.as_deref());
+                    let built = tokio::task::spawn_blocking(move || {
+                        build_default_builtin_command_registry(store, caller, cfg_path, ws_roots)
+                    })
+                    .await
+                    .map_err(|e| format!("command registry init panicked: {e}"))
+                    .and_then(|r| r);
+                    match built {
+                        Ok(reg) => Arc::new(reg),
+                        Err(err) => {
+                            eprintln!(
+                                "[imp agent] failed to initialize builtin command handlers: {err}"
+                            );
+                            let mut fallback =
+                                impromptu_agents::DefaultCommandHandlerRegistry::new();
+                            let _ = impromptu_agents::register_builtin_agent_command_handlers(
+                                &mut fallback,
+                            );
+                            Arc::new(fallback)
+                        }
+                    }
+                }
+            };
+        let mut executors = std::collections::BTreeMap::new();
+        let mut lease_backends: std::collections::BTreeMap<
+            String,
+            Arc<dyn impromptu_agents::CommandLeaseBackend>,
+        > = std::collections::BTreeMap::new();
+        for bound in pool.stores() {
+            let sid = bound.id().to_string();
+            let store_binding = impromptu_store::bind_command_store(bound.store());
+            let lease_backend: Arc<dyn impromptu_agents::CommandLeaseBackend> =
+                Arc::new(PoolCommandLeaseBackend {
+                    pool: pool.clone(),
+                    store_id: sid.clone(),
+                    bound: bound.clone(),
+                    _store_binding: store_binding,
+                });
+            let cfg = impromptu_store::CommandExecutorConfig::new(
+                sid.clone(),
+                pool.agent_name(),
+                bound.caller_principal(),
+                pool.role().map(str::to_string),
+                boot_id.to_string(),
+            );
+            let exec = Arc::new(impromptu_store::CommandExecutor::new(
+                cfg,
+                Arc::clone(&lease_backend),
+                Arc::clone(&commands),
+            ));
+            lease_backends.insert(sid.clone(), lease_backend);
+            if !bound.is_read_only() {
+                executors.insert(sid, exec);
+            }
+        }
+        let (after_tx, mut after_rx) = tokio::sync::mpsc::channel::<AfterCommitWork>(256);
+        let after_stop = shutdown.clone();
+        let after_reg = Arc::clone(&self.0.after_commit);
+        let after_boot = boot_id.to_string();
+        let after_task = tokio::spawn(async move {
+            loop {
+                let work = tokio::select! {
+                    biased;
+                    () = after_stop.cancelled() => break,
+                    w = after_rx.recv() => match w {
+                        Some(item) => item,
+                        None => break,
+                    }
+                };
+                match work {
+                    AfterCommitWork::Event { store_id, event } => {
+                        let Some(backend) = lease_backends.get(&store_id) else {
+                            continue;
+                        };
+                        let ctx = impromptu_agents::AfterCommitContext {
+                            store_id: store_id.clone(),
+                            backend: Arc::clone(backend),
+                            agent_principal: backend.caller_principal().to_string(),
+                            boot_id: after_boot.clone(),
+                            now_ms: backend.backend().now_ms(),
+                        };
+                        for (name, res) in after_reg.dispatch_event(&ctx, &event).await {
+                            if let Err(err) = res {
+                                eprintln!(
+                                    "[imp agent] after-commit '{name}' on '{store_id}' error: {err}"
+                                );
+                            }
+                        }
+                    }
+                    AfterCommitWork::Tick => {
+                        for (store_id, backend) in &lease_backends {
+                            if after_stop.is_cancelled() {
+                                break;
+                            }
+                            let ctx = impromptu_agents::AfterCommitContext {
+                                store_id: store_id.clone(),
+                                backend: Arc::clone(backend),
+                                agent_principal: backend.caller_principal().to_string(),
+                                boot_id: after_boot.clone(),
+                                now_ms: backend.backend().now_ms(),
+                            };
+                            for (name, res) in after_reg.dispatch_tick(&ctx).await {
+                                if let Err(err) = res {
+                                    eprintln!(
+                                        "[imp agent] after-tick '{name}' on '{store_id}' error: {err}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        {
+            let mut guard = impromptu_core::lock_or_recover(&self.0.state);
+            *guard = Some(RunnerRuntime {
+                executors,
+                in_flight: Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new())),
+                sem: Arc::new(tokio::sync::Semaphore::new(8)),
+                tasks: Arc::new(std::sync::Mutex::new(Vec::new())),
+                shutdown: shutdown.clone(),
+                agent_name: pool.agent_name().to_string(),
+                after_tx,
+                after_task,
+            });
+        }
+        for store_id in pool.store_ids() {
+            self.0.spawn_catch_up(store_id);
+        }
+    }
+
+    fn on_hello(&self, store_id: &str) {
+        self.0.spawn_catch_up(store_id);
+    }
+
+    fn on_resync(&self, store_id: &str) {
+        self.0.spawn_catch_up(store_id);
+    }
+
+    fn on_event(&self, store_id: &str, event: impromptu_store::StoreEvent) {
+        if let Some(cmd_id) = impromptu_agents::extract_candidate_command_id(&event) {
+            self.0.spawn_command(store_id, cmd_id);
+        }
+        let guard = impromptu_core::lock_or_recover(&self.0.state);
+        if let Some(ref rt) = *guard {
+            let _ = rt.after_tx.try_send(AfterCommitWork::Event {
+                store_id: store_id.to_string(),
+                event: Box::new(event),
+            });
+        }
+    }
+
+    fn on_tick(&self) {
+        let guard = impromptu_core::lock_or_recover(&self.0.state);
+        if let Some(ref rt) = *guard {
+            let _ = rt.after_tx.try_send(AfterCommitWork::Tick);
+        }
+    }
+
+    async fn shutdown(&self) {
+        let taken = {
+            let mut guard = impromptu_core::lock_or_recover(&self.0.state);
+            guard.take()
+        };
+        if let Some(rt) = taken {
+            drop(rt.after_tx);
+            let _ = rt.after_task.await;
+            let handles = {
+                let mut tguard = impromptu_core::lock_or_recover(&rt.tasks);
+                std::mem::take(&mut *tguard)
+            };
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async move {
+                for h in handles {
+                    let _ = h.await;
+                }
+            })
+            .await;
+        }
+    }
+}
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
+struct BuiltinHostCommandHandler(&'static str);
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
+impl impromptu_agents::CommandHandler for BuiltinHostCommandHandler {
+    fn op(&self) -> &str {
+        self.0
+    }
+
+    fn min_door(&self) -> impromptu_turn::DoorClass {
+        crate::host_commands::host_command_min_door(self.0)
+    }
+
+    fn execute<'a>(
+        &'a self,
+        ctx: &'a impromptu_agents::CommandContext,
+        params: serde_json::Value,
+    ) -> impromptu_core::RefFut<'a, impromptu_agents::AgentCommandResult> {
+        Box::pin(async move {
+            let hctx = crate::host_commands::HostCommandCtx {
+                store_id: ctx.store_id.clone(),
+                store: impromptu_store::store_for_command_backend(&ctx.store),
+                agent_name: ctx.agent_name.clone(),
+                agent_principal: ctx.agent_principal.clone(),
+                role: ctx.role.clone(),
+                boot_id: ctx.boot_id.clone(),
+                command_id: ctx.command_id.clone(),
+                door: ctx.door,
+                now_ms: ctx.now_ms,
+            };
+            crate::host_commands::execute_host_command(self.0, &hctx, params)
+                .await
+                .map_err(|e| {
+                    let code = match e.kind {
+                        crate::host_commands::HostCommandErrKind::InvalidCommand => {
+                            impromptu_agents::E_INVALID_COMMAND
+                        }
+                        crate::host_commands::HostCommandErrKind::HandlerFailed => {
+                            impromptu_agents::E_HANDLER_FAILED
+                        }
+                        crate::host_commands::HostCommandErrKind::ApprovalRequired => {
+                            impromptu_agents::E_APPROVAL_REQUIRED
+                        }
+                    };
+                    impromptu_agents::AgentCommandError::new(code, e.message)
+                })
+        })
+    }
+}
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
+const ENV_DIFF_WORKSPACE_ROOTS: &str = "IMP_DIFF_WORKSPACE_ROOTS";
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
+const ENV_WORKSPACE_ROOT: &str = "IMP_WORKSPACE_ROOT";
+
+/// Resolves non-empty explicit workspace roots for `diff.*` `agent_command` handlers.
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
+pub(crate) fn resolve_default_diff_workspace_roots(cfg_path: Option<&Path>) -> Vec<PathBuf> {
+    fn push_unique(roots: &mut Vec<PathBuf>, p: PathBuf) {
+        let canon = std::fs::canonicalize(&p).unwrap_or(p);
+        if !roots.contains(&canon) {
+            roots.push(canon);
+        }
+    }
+
+    let mut roots = Vec::new();
+    for key in [ENV_DIFF_WORKSPACE_ROOTS, ENV_WORKSPACE_ROOT] {
+        if let Ok(raw) = std::env::var(key) {
+            for p in std::env::split_paths(&raw) {
+                if !p.as_os_str().is_empty() {
+                    push_unique(&mut roots, p);
+                }
+            }
+        }
+    }
+    if let Some(cfg) = cfg_path {
+        if let Ok(root_json) = impromptu_core::config::load_config_json(cfg) {
+            if let Ok(entry) = impromptu_core::plugin::resolve_named_plugin_group(
+                root_json.as_object(),
+                "agent",
+                "diff",
+                true,
+                None,
+                None,
+            ) {
+                if let Some(repo_root) = entry.config.get("repo_root").and_then(|v| v.as_str()) {
+                    let p = PathBuf::from(repo_root.trim());
+                    if p.is_dir() {
+                        push_unique(&mut roots, p);
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "pkg-workspace")]
+        if let Ok(ws_cfg) =
+            impromptu_core::config::try_load_config_section::<impromptu_workspace::WorkspaceConfig>(
+                cfg,
+                "plugins.workspace",
+            )
+        {
+            if ws_cfg.root_dir.is_dir() {
+                push_unique(&mut roots, ws_cfg.root_dir);
+            }
+        }
+    }
+    if roots.is_empty() {
+        if let Ok(cwd) = std::env::current_dir() {
+            push_unique(&mut roots, cwd);
+        }
+    }
+    if roots.is_empty() {
+        let fallback = impromptu_core::config::state_dir();
+        let _ = std::fs::create_dir_all(&fallback);
+        push_unique(&mut roots, fallback);
+    }
+    roots
+}
+
+/// Builds the full builtin [`impromptu_agents::DefaultCommandHandlerRegistry`] wiring all
+/// `W3b` (`agent.ping`, `session.*`, `models.*`), `W3c` (`flywheel.*`), `W3d` (`computer.*`,
+/// `diff.*`), `W3e` (`tasks.*`, `plugin.*`, `skills.*`), and `W3f` (`attachments.*`,
+/// `inspect.*`, `upgrade.*`) `agent_command` handlers.
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
+pub fn build_default_builtin_command_registry(
+    store: Arc<impromptu_store::Store>,
+    caller: impromptu_store::Caller,
+    cfg_path: Option<PathBuf>,
+    allowed_workspace_roots: Vec<PathBuf>,
+) -> Result<impromptu_agents::DefaultCommandHandlerRegistry, String> {
+    use impromptu_agents::CommandHandlerRegistry;
+    if allowed_workspace_roots.is_empty() {
+        return Err(
+            "build_default_builtin_command_registry requires non-empty allowed_workspace_roots"
+                .to_string(),
+        );
+    }
+    let mut reg = impromptu_agents::DefaultCommandHandlerRegistry::new();
+    let coordinator = Arc::new(impromptu_agents::AgentCoordinator::new(store, caller)?);
+    impromptu_agents::register_agents_command_handlers(&mut reg, coordinator, None)?;
+    #[cfg(feature = "pkg-models")]
+    impromptu_models::register_models_command_handlers(&mut reg, None)?;
+
+    #[cfg(feature = "pkg-computer")]
+    {
+        let computer_state_dir = impromptu_core::config::state_dir().join("computer");
+        let computer_mgr = impromptu_computer::session::SessionManager::new(
+            impromptu_computer::ComputerConfig::default(),
+            Some(computer_state_dir),
+            impromptu_computer::policy::PolicyHandle::default(),
+        );
+        impromptu_computer::register_computer_command_handlers(
+            &mut reg,
+            Arc::new(impromptu_computer::ComputerCommandRuntime::new(
+                computer_mgr,
+                Arc::new(impromptu_store::StoreOneWayApprovalVerifier),
+            )),
+        )?;
+    }
+
+    #[cfg(feature = "pkg-diff")]
+    {
+        let diff_rt = Arc::new(
+            impromptu_diff::DiffCommandRuntime::new(impromptu_diff::types::DiffConfig::default())
+                .with_allowed_workspace_roots(allowed_workspace_roots),
+        );
+        impromptu_diff::register_diff_command_handlers(&mut reg, diff_rt)?;
+    }
+
+    #[cfg(feature = "pkg-flywheel")]
+    {
+        let flywheel_cfg = match cfg_path.as_deref().filter(|p| p.is_file()) {
+            Some(p) => impromptu_flywheel::FlywheelConfig::from_config_path_with_stack(p, None)?,
+            None => impromptu_flywheel::FlywheelConfig::default(),
+        };
+        let flywheel_rt = Arc::new(impromptu_flywheel::FlywheelCommandRuntime::new(flywheel_cfg));
+        impromptu_flywheel::register_flywheel_command_handlers(&mut reg, flywheel_rt)?;
+    }
+
+    #[cfg(feature = "pkg-tasks")]
+    impromptu_tasks::register_tasks_command_handlers(&mut reg)?;
+    #[cfg(feature = "pkg-knowledge")]
+    impromptu_knowledge::register_knowledge_command_handlers(&mut reg)?;
+
+    let services_rt =
+        Arc::new(impromptu_services::PluginCommandRuntime::default().with_config_path(cfg_path.clone()));
+    impromptu_services::register_services_command_handlers(&mut reg, services_rt)?;
+
+    #[cfg(feature = "pkg-skills")]
+    {
+        let skills_rt =
+            Arc::new(impromptu_skills::SkillsCommandRuntime::default().with_config_path(cfg_path));
+        impromptu_skills::register_skills_command_handlers(&mut reg, skills_rt)?;
+    }
+    #[cfg(not(feature = "pkg-skills"))]
+    let _ = cfg_path;
+
+    for &op in crate::host_commands::HOST_COMMAND_OPS {
+        reg.register(Arc::new(BuiltinHostCommandHandler(op)))?;
+    }
+    Ok(reg)
+}
+
+/// Builds the full builtin [`impromptu_agents::AfterCommitRegistry`] wiring
+/// [`impromptu_store::TtlSweepAfterCommitHandler`], `W3c` `PathLocksAfterCommitHandler`, and
+/// `W3e` `tasks` after-commit handlers.
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
+pub fn build_default_builtin_after_commit_registry(
+) -> Result<impromptu_agents::AfterCommitRegistry, String> {
+    let after = impromptu_agents::AfterCommitRegistry::new()
+        .with_handler(Arc::new(impromptu_store::TtlSweepAfterCommitHandler))?;
+    #[cfg(feature = "pkg-tasks")]
+    impromptu_tasks::register_tasks_after_commit(&after)?;
+    impromptu_swarm::path_locks::register_path_locks_after_commit(&after)?;
+    Ok(after)
+}
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
+pub(crate) fn default_agent_command_runner(
+    fmt: crate::cli::OutputFormat,
+) -> Result<Arc<dyn crate::agent_cli::AgentCommandRunner>, String> {
+    let after = build_default_builtin_after_commit_registry()?;
+    Ok(Arc::new(RunnerHandle(Arc::new(BuiltinsAgentCommandRunner::new(
+        fmt,
+        None,
+        Arc::new(after),
+    )))))
+}
+
+/// Runs `imp agent` with pluggable [`impromptu_agents::CommandHandlerRegistry`] (`W3b–W3f`) and
+/// [`impromptu_agents::AfterCommitRegistry`] hooks.
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
+pub async fn run_agent_cli_with(
+    opts: crate::agent_cli::AgentCliOpts<'_>,
+    commands: Arc<dyn impromptu_agents::CommandHandlerRegistry>,
+    after_commit: Arc<impromptu_agents::AfterCommitRegistry>,
+) -> Result<(), String> {
+    let runner: Arc<dyn crate::agent_cli::AgentCommandRunner> = Arc::new(RunnerHandle(Arc::new(
+        BuiltinsAgentCommandRunner::new(opts.output_format, Some(commands), after_commit),
+    )));
+    crate::agent_cli::run_agent_cli_with_runner(opts, Some(runner)).await
 }

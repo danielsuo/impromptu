@@ -1,0 +1,204 @@
+[package]
+name = "impromptu_swarm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+autobins = false
+autotests = false
+
+[features]
+default = []
+store = ["dep:globset", "dep:pulldown-cmark", "dep:toml_edit"]
+
+[[bin]]
+name = "impromptu-swarm"
+path = "src/bin/impromptu_swarm.rs"
+required-features = ["store"]
+
+[[test]]
+name = "spawn_store_free_test"
+path = "tests/spawn_store_free_test.rs"
+
+[[test]]
+name = "host_placement_test"
+path = "tests/host_placement_test.rs"
+
+[[test]]
+name = "rules_test"
+path = "tests/rules_test.rs"
+required-features = ["store"]
+
+[[test]]
+name = "channel_policy_test"
+path = "tests/channel_policy_test.rs"
+required-features = ["store"]
+
+[[test]]
+name = "task_shepherd_test"
+path = "tests/task_shepherd_test.rs"
+required-features = ["store"]
+
+[[test]]
+name = "activity_test"
+path = "tests/activity_test.rs"
+required-features = ["store"]
+
+[[test]]
+name = "wake_router_test"
+path = "tests/wake_router_test.rs"
+required-features = ["store"]
+
+[[test]]
+name = "reactions_test"
+path = "tests/reactions_test.rs"
+required-features = ["store"]
+
+[[example]]
+name = "swarm_host_bin"
+path = "tests/swarm_host_bin.rs"
+required-features = ["store"]
+
+[[test]]
+name = "oop_bridge_test"
+required-features = ["store"]
+
+[[test]]
+name = "oop_parity_test"
+path = "tests/oop_parity_test.rs"
+required-features = ["store"]
+
+[[test]]
+name = "supervisor_test"
+path = "tests/supervisor_test.rs"
+required-features = ["store"]
+
+[[test]]
+name = "lifecycle_test"
+path = "tests/lifecycle_test.rs"
+required-features = ["store"]
+
+[[test]]
+name = "role_pool_test"
+path = "tests/role_pool_test.rs"
+required-features = ["store"]
+
+[[test]]
+name = "fast_track_test"
+path = "tests/fast_track_test.rs"
+required-features = ["store"]
+
+[[test]]
+name = "task_dispatch_test"
+path = "tests/task_dispatch_test.rs"
+required-features = ["store"]
+
+[[test]]
+name = "workflow_tools_test"
+path = "tests/workflow_tools_test.rs"
+required-features = ["store"]
+
+[[test]]
+name = "role_fork_test"
+path = "tests/role_fork_test.rs"
+required-features = ["store"]
+
+[[test]]
+name = "agent_types_test"
+path = "tests/agent_types_test.rs"
+required-features = ["store"]
+
+[[test]]
+name = "pause_checkpoint_test"
+path = "tests/pause_checkpoint_test.rs"
+required-features = ["store"]
+
+[[test]]
+name = "swarm_property_test"
+path = "tests/swarm_property_test.rs"
+required-features = ["store"]
+
+[[test]]
+name = "waiting_test"
+path = "tests/waiting_test.rs"
+required-features = ["store"]
+
+[[test]]
+name = "tool_access_wait_test"
+path = "tests/tool_access_wait_test.rs"
+required-features = ["store"]
+
+[[test]]
+name = "migrate_test"
+path = "tests/migrate_test.rs"
+required-features = ["store"]
+
+[[test]]
+name = "lease_test"
+path = "tests/lease_test.rs"
+required-features = ["store"]
+
+[[test]]
+name = "commit_policy_test"
+path = "tests/commit_policy_test.rs"
+required-features = ["store"]
+
+[[test]]
+name = "path_locks_sweeper_test"
+path = "tests/path_locks_sweeper_test.rs"
+required-features = ["store"]
+
+[[test]]
+name = "side_chat_digest_test"
+path = "tests/side_chat_digest_test.rs"
+required-features = ["store"]
+
+[[test]]
+name = "task_leases_race_test"
+path = "tests/task_leases_race_test.rs"
+required-features = ["store"]
+
+[[test]]
+name = "multi_user_dispatch_soak_test"
+path = "tests/multi_user_dispatch_soak_test.rs"
+required-features = ["store"]
+
+[dependencies]
+async-trait.workspace = true
+dirs.workspace = true
+globset = { workspace = true, optional = true }
+impromptu_core.workspace = true
+nix.workspace = true
+process-wrap.workspace = true
+pulldown-cmark = { workspace = true, optional = true }
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+shellexpand.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+toml_edit = { workspace = true, optional = true }
+
+# Remaining multi-plugin integration dev-deps scheduled for relocation to `imp/tests/`:
+# - `impromptu_turn`: lifecycle, pause_checkpoint, role_fork, rules, spawn_store_free, supervisor, task_dispatch
+# - `impromptu_models`: supervisor_test (`Models` router swap/fallback cases)
+# - `impromptu_{fs,shell,tape,tasks,services,workspace,postgres_store}`: multi-plugin E2E & storage parity suites
+[dev-dependencies]
+agent_test_common.workspace = true
+impromptu_fs.workspace = true
+impromptu_models.workspace = true
+impromptu_postgres_store.workspace = true
+impromptu_services.workspace = true
+impromptu_shell.workspace = true
+impromptu_store.workspace = true
+impromptu_tape.workspace = true
+impromptu_tasks.workspace = true
+impromptu_turn.workspace = true
+impromptu_workspace.workspace = true
+proptest = "1.11"
+stateright = "0.31"
+tempfile.workspace = true
+toml.workspace = true
+
+[lints]
+workspace = true

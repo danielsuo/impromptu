@@ -3,8 +3,10 @@
 use super::store_swarm::OopWireState;
 use crate::{AgentCli, EngineCommand, OutputFormat};
 use impromptu_core::{Context, Input};
-use impromptu_core::config::opt_trimmed;
-use impromptu_core::plugin::{apply_host_and_config, is_store_backend_plugin, plugin_spec_from_manifest_toml, resolve_bare_plugin_exe, Capability, EventParams, HostContext, ModelDecl, PluginPolicyConfig, PluginSpec, METHOD_EVENT_HANDLE};
+use crate::runtime::plugin_fs::{collect_disabled_group_names, plugin_spec_from_manifest_toml};
+use crate::runtime::{default_state_dir, is_child_agent_process};
+use impromptu_core::pkg::runtime::{opt_trimmed, trace_id as trusted_trace_id};
+use impromptu_core::plugin::{apply_host_and_config, is_store_backend_plugin, resolve_bare_plugin_exe, Capability, EventParams, HostContext, ModelDecl, PluginPolicyConfig, PluginSpec, METHOD_EVENT_HANDLE};
 use impromptu_turn::plugin::ExecPlugins;
 use impromptu_models::{exec_models, OopModelRouter, PluginModel};
 use impromptu_turn::{ContextTurnExt, FuncToolExt};
@@ -81,8 +83,8 @@ pub(crate) fn build_plugin_bootstrap_and_hello(
         .get("model")
         .and_then(Value::as_str)
         .and_then(|s| opt_trimmed(Some(s)));
-    let trace_id = impromptu_core::config::trace_id(&ctx.trusted()).map(str::to_string);
-    let is_subagent = impromptu_core::config::is_child_agent_process(&ctx.trusted());
+    let trace_id = trusted_trace_id(&ctx.trusted()).map(str::to_string);
+    let is_subagent = is_child_agent_process(&ctx.trusted());
 
     let host = HostContext {
         cwd: std::env::current_dir().ok(),
@@ -212,7 +214,7 @@ fn apply_default_host_scoped_secrets(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(impromptu_core::config::state_dir);
+        .unwrap_or_else(default_state_dir);
     let secret_store = impromptu_services::secrets::SecretStore::default_host_in(state_dir);
     apply_scoped_secrets_from_store(specs, &secret_store, is_subagent)
 }
@@ -225,7 +227,7 @@ pub(crate) struct OopPluginWireOpts<'a> {
 }
 
 fn disabled_oop_plugin_names(services: &AgentServices) -> BTreeSet<String> {
-    let mut disabled = impromptu_core::plugin::collect_disabled_group_names(
+    let mut disabled = collect_disabled_group_names(
         services.config.root.as_object(),
         "agent",
     );
@@ -417,7 +419,7 @@ pub(crate) async fn prepare_oop_plugins(
     let ambient_policy = PluginPolicyConfig { grant_manifest: true, ..Default::default() };
     if let Ok(turn_spec) = plugin_spec_from_manifest_toml(
         "turn",
-        include_str!("../../../plugins/turn/plugin.toml"),
+        include_str!("../../../packages/turn/plugin.toml"),
         std::path::PathBuf::new(),
         &ambient_policy,
     ) {
@@ -426,7 +428,7 @@ pub(crate) async fn prepare_oop_plugins(
     if ctx.funcs.iter().any(|f| f.is_tool() && f.name == "node_get") {
         if let Ok(store_spec) = plugin_spec_from_manifest_toml(
             "store",
-            include_str!("../../../plugins/store/plugin.toml"),
+            include_str!("../../../packages/store/plugin.toml"),
             std::path::PathBuf::new(),
             &ambient_policy,
         ) {
@@ -450,7 +452,7 @@ pub(crate) async fn prepare_oop_plugins(
     }
     apply_host_and_config(&mut specs, &bootstrap.host, &bootstrap.plugin_configs);
     apply_per_plugin_env(&mut specs, plugin_env);
-    let is_subagent = impromptu_core::config::is_child_agent_process(&ctx.trusted());
+    let is_subagent = is_child_agent_process(&ctx.trusted());
     apply_default_host_scoped_secrets(&mut specs, &bootstrap.env, is_subagent)?;
     let shared_reload = ctx
         .extensions
@@ -503,7 +505,7 @@ fn resolve_models_plugin_spec() -> Option<PluginSpec> {
     resolve_bundled_plugin_spec(
         "models",
         "impromptu-models",
-        include_str!("../../../plugins/models/plugin.toml"),
+        include_str!("../../../packages/models/plugin.toml"),
     )
 }
 
@@ -511,7 +513,7 @@ fn resolve_gemini_plugin_spec() -> Option<PluginSpec> {
     resolve_bundled_plugin_spec(
         "gemini",
         "impromptu-gemini",
-        include_str!("../../../plugins/gemini/plugin.toml"),
+        include_str!("../../../packages/gemini/plugin.toml"),
     )
 }
 
@@ -638,7 +640,7 @@ pub(crate) async fn register_oop_models(
         let fallback_plugin = models_peer.as_ref().map(|_| "models".into());
         let active_slot = impromptu_turn::plugin::ActiveModelSlot::new(default_model.clone());
         ctx.extensions.insert(active_slot.clone());
-        ctx.set_model(Arc::new(OopModelRouter {
+        ctx.set_model(Arc::new(impromptu_turn::CoreModelAdapter(Arc::new(OopModelRouter {
             default_model,
             active_model: Some(active_slot),
             entries: oop_state.models.clone(),
@@ -646,6 +648,6 @@ pub(crate) async fn register_oop_models(
             delta_peer: models_peer,
             delta_event: Some("catalog.delta".into()),
             strip_meta_keys: vec!["_plugin_usage".into(), "catalog_delta".into()],
-        }));
+        }))));
     }
 }

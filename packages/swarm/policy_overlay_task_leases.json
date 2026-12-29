@@ -1,0 +1,68 @@
+{
+  "policy:tag_rules": {
+    "rules": [
+      {
+        "prefix": "execution:",
+        "syntax_regex": "^execution:(shared|owner:human:[a-z0-9](?:[a-z0-9._-]{0,22}[a-z0-9])?)$",
+        "max_per_node": 1,
+        "applies_to_kinds": [
+          "task"
+        ],
+        "reject_provenance": [
+          "untrusted_data"
+        ]
+      },
+      {
+        "prefix": "runner_cap:",
+        "syntax_regex": "^runner_cap:[a-z0-9._-]{1,64}$",
+        "applies_to_kinds": [
+          "task"
+        ],
+        "reject_provenance": [
+          "untrusted_data"
+        ]
+      }
+    ]
+  },
+  "policy:table_rules": {
+    "tables": {
+      "task_leases": {
+        "allowed_ops": [
+          "put",
+          "patch"
+        ],
+        "allowed_columns": [
+          "task_id",
+          "runner_id",
+          "worker_principal",
+          "fencing_token",
+          "lease_expires_at_ms",
+          "status",
+          "updated_at_ms"
+        ],
+        "non_negative_cols": [
+          "fencing_token",
+          "lease_expires_at_ms"
+        ],
+        "monotonic_max_cols": [
+          "fencing_token"
+        ],
+        "stamp_now_cols": [
+          "updated_at_ms"
+        ],
+        "reject_untrusted_provenance": true,
+        "target_node_checks": [
+          {
+            "col": "task_id",
+            "must_exist": true,
+            "check_scope_acl_read": false,
+            "check_scope_acl_write": false,
+            "required_tags": [
+              "task"
+            ]
+          }
+        ]
+      }
+    }
+  }
+}

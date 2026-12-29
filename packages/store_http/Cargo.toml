@@ -1,0 +1,98 @@
+[package]
+name = "impromptu_store_http"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+autobins = false
+autotests = false
+
+[[test]]
+name = "auth_test"
+path = "tests/auth_test.rs"
+
+[[test]]
+name = "cloud_pairing_test"
+path = "tests/cloud_pairing_test.rs"
+
+[[test]]
+name = "etag_and_dedupe_test"
+path = "tests/etag_and_dedupe_test.rs"
+
+[[test]]
+name = "sse_acl_test"
+path = "tests/sse_acl_test.rs"
+
+[[test]]
+name = "sse_ring_test"
+path = "tests/sse_ring_test.rs"
+
+[[test]]
+name = "http_conformance_test"
+path = "tests/http_conformance_test.rs"
+
+[[test]]
+name = "http_client_resilience_test"
+path = "tests/http_client_resilience_test.rs"
+
+[[test]]
+name = "device_auth_test"
+path = "tests/device_auth_test.rs"
+
+[[test]]
+name = "tailscale_test"
+path = "tests/tailscale_test.rs"
+
+[[test]]
+name = "w2b2_endpoints_test"
+path = "tests/w2b2_endpoints_test.rs"
+
+[[test]]
+name = "query_sync_test"
+path = "tests/query_sync_test.rs"
+
+[[test]]
+name = "presence_traces_test"
+path = "tests/presence_traces_test.rs"
+
+[[test]]
+name = "multi_user_auth_test"
+path = "tests/multi_user_auth_test.rs"
+
+[[test]]
+name = "scoped_tokens_and_invites_test"
+path = "tests/scoped_tokens_and_invites_test.rs"
+
+[[test]]
+name = "audit_export_test"
+path = "tests/audit_export_test.rs"
+
+[dependencies]
+async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
+chrono.workspace = true
+flate2.workspace = true
+hex.workspace = true
+image.workspace = true
+impromptu_core.workspace = true
+impromptu_store.workspace = true
+nix.workspace = true
+p256.workspace = true
+process-wrap.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tokio-util.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+toml.workspace = true
+
+[lints]
+workspace = true

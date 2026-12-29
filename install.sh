@@ -2,6 +2,7 @@
 # Idempotent, POSIX-portable installer for the standalone Impromptu (`imp`) server.
 #
 # Usage:
+#   curl -fsSL https://suo.is/imp | sh
 #   curl -fsSL https://raw.githubusercontent.com/danielsuo/impromptu/main/install.sh | sh
 #   curl -fsSL https://github.com/danielsuo/impromptu/releases/latest/download/install.sh | sh
 #

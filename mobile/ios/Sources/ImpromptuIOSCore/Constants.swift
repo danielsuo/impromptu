@@ -7,22 +7,66 @@ import CoreFoundation
 /// iOS companion app (`specs/mobile-native.md` and `specs/offline.md`).
 public enum ImpromptuConstants {
     public static let defaultBundleIdentifier = "is.suo.impromptu"
-    public static let defaultAppVersion = "0.0.1748"
+    public static let defaultAppGroupIdentifier = "group.is.suo.impromptu"
+    public static let defaultAppVersion = "0.0.2445"
     public static let platformName = "ios"
     public static let serviceName = "impromptu"
     public static let urlScheme = "impromptu"
 
     /// Supported server discovery protocol range `[APP_MIN_PROTO, APP_MAX_PROTO]`.
     public static let appMinProtocolVersion = 1
-    public static let appMaxProtocolVersion = 1
+    public static let appMaxProtocolVersion = 2
 
     /// Tier 2 `InstanceRegistry` key in app `UserDefaults` (§3.5).
     public static let registryStorageKey = "imp.instances.v1"
     public static let registryVersion = 1
     public static let maxAliasLength = 80
 
-    /// Tier 1 Keychain service identifier.
+    /// Tier 1 Keychain service identifiers (shared via App Group access group).
     public static let keychainService = "is.suo.impromptu.pairing.v1"
+    public static let pushKeychainService = "is.suo.impromptu.push.v1"
+
+    /// Default stateless E2EE push relay and Info.plist configuration keys.
+    public static let defaultPushRelayURL = "https://push.impromptu.suo.is"
+    public static let appGroupInfoPlistKey = "IMPAppGroupIdentifier"
+    public static let keychainServiceInfoPlistKey = "IMPKeychainService"
+    public static let pushKeychainServiceInfoPlistKey = "IMPPushKeychainService"
+    public static let pushRelayURLInfoPlistKey = "IMPPushRelayURL"
+
+    /// Background task identifier suffixes appended to the host bundle identifier.
+    public static let bgAppRefreshTaskSuffix = ".refresh"
+    public static let bgBundleProcessingTaskSuffix = ".bundle-stage"
+
+    /// Push relay, NSE, App Group delta cache, scheduler, and background outbox budgets.
+    public static let pushRelayTTLMs: Int64 = 30 * 24 * 60 * 60 * 1_000
+    public static let pushRelayRotationLeewayMs: Int64 = 7 * 24 * 60 * 60 * 1_000
+    public static let maxPushDeltaBytes = 64 * 1024
+    public static let defaultPushDeltaLimit = 50
+    public static let maxStagedSyncBytes = 256 * 1024
+    public static let maxStagedSyncRoots = 25
+    public static let defaultStagedEventsPageLimit = 200
+    public static let defaultStagedEventsBudgetBytes = 128 * 1024
+    public static let defaultStagedTreeLimit = 75
+    public static let defaultStagedTreeEdgeKinds = ["replies_to"]
+    public static let defaultStagedTreeExcludeTags = ["superseded"]
+    public static let maxStagedDeltaEntries = 8
+    public static let maxStagedDeltaTotalBytes = 512 * 1024
+    public static let maxStagedDeltaReplyBytes = 512 * 1024 + 16 * 1024
+    public static let stagedDeltaTTLMs: Int64 = 24 * 60 * 60 * 1_000
+    public static let maxBadgeCount = 999_999
+    public static let nseDeltaTimeoutSeconds: TimeInterval = 5.0
+    public static let nseWakeTimeoutSeconds: TimeInterval = 8.0
+    public static let backgroundDeltaTimeoutSeconds: TimeInterval = 12.0
+    public static let backgroundUploadTimeoutSeconds: TimeInterval = 25.0
+    public static let bgAppRefreshBaseIntervalSeconds: TimeInterval = 15 * 60
+    public static let bgAppRefreshConstrainedIntervalSeconds: TimeInterval = 60 * 60
+    public static let bgAppRefreshMaxBackoffSeconds: TimeInterval = 4 * 60 * 60
+    public static let bgBundleProcessingIntervalMs: Int64 = 6 * 60 * 60 * 1_000
+    public static let maxOutboxItems = 100
+    public static let maxOutboxReceipts = 200
+    public static let maxOutboxBlobIdBytes = 128
+    public static let maxOutboxPayloadBytes = 8 * 1024 * 1024
+    public static let maxOutboxTotalBytes = 16 * 1024 * 1024
 
     /// Session cookie name minted by `POST /api/auth/session` (§4.2).
     public static let sessionCookieName = "imp_ui_session"
@@ -41,6 +85,11 @@ public enum ImpromptuConstants {
     public static let impHostHandlerName = "impHost"
     public static let impHostCapabilities: [String] = [
         "auth.session_v1",
+        "push.v1",
+        "push.relay_e2ee_v1",
+        "push.relay_wake_v1",
+        "background.delta_v1",
+        "background.outbox_v1",
         "share.out_v1",
         "haptics.v1",
         "lifecycle.v1",
@@ -146,6 +195,9 @@ public enum ImpromptuConstants {
         "refreshToken",
         "relay_token",
         "revoke_secret",
+        "sender_tag",
+        "live_activity_token",
+        "push_token",
         "private_key",
         "hpke_private_key",
         "proxy_headers",
@@ -163,6 +215,7 @@ public enum ImpromptuConstants {
         "content-type",
         "transfer-encoding",
         "connection",
+        "idempotency-key",
     ]
 }
 

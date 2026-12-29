@@ -116,7 +116,7 @@ pub fn resolve_bare_plugin_exe(prog: &str) -> Option<PathBuf> {
                 if !anc.starts_with(&base) || anc == base {
                     continue;
                 }
-                for rel in ["plugins", "ui"] {
+                for rel in ["packages", "plugins", "ui"] {
                     let direct = anc.join(rel);
                     if direct.is_dir() && !roots.contains(&direct) {
                         roots.push(direct);
@@ -622,6 +622,309 @@ fn register_store_table_ops(
     Ok(())
 }
 
+
+fn is_declared_table(spec: &PluginSpec, table: &str) -> bool {
+    spec.tables.iter().any(|t| t.name == table)
+        || spec.table_access.iter().any(|a| a.name == table)
+}
+
+fn is_exact_table_grant(entry: &str) -> bool {
+    let t = entry.trim();
+    !t.is_empty() && t == entry && !t.contains('*')
+}
+
+fn has_exact_cross_plugin_table_grant(spec: &PluginSpec) -> bool {
+    spec.tables_allow
+        .iter()
+        .chain(&spec.read_tables)
+        .chain(&spec.write_tables)
+        .any(|a| is_exact_table_grant(a) && !is_declared_table(spec, a))
+}
+
+fn check_bridge_sibling_file(spec: &PluginSpec, filename: &str) -> Result<(), String> {
+    if !spec.allowed.allows(Capability::Tables) {
+        return Err(format!(
+            "plugin '{}': sibling file '{filename}' requires capability 'tables'",
+            spec.name
+        ));
+    }
+    let declared_match = spec
+        .tables
+        .iter()
+        .filter_map(|t| t.file.as_deref())
+        .chain(spec.table_access.iter().filter_map(|a| a.file.as_deref()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .any(|f| f == filename);
+    if declared_match || has_exact_cross_plugin_table_grant(spec) {
+        Ok(())
+    } else {
+        Err(format!("plugin '{}': sibling file '{filename}' is not permitted", spec.name))
+    }
+}
+
+fn check_bridge_table_access(
+    spec: &PluginSpec,
+    table: &str,
+    write: bool,
+    req_file: Option<&str>,
+) -> Result<(), String> {
+    if !spec.allowed.allows(Capability::Tables) {
+        return Err(format!("plugin '{}': capability 'tables' denied", spec.name));
+    }
+    if is_declared_table(spec, table) {
+        spec.check_table_access(table, write)?;
+        let expected_file = spec.declared_table_file(table);
+        if req_file != expected_file {
+            return Err(format!(
+                "plugin '{}': table '{table}' is bound to file {expected_file:?}, not {req_file:?}",
+                spec.name
+            ));
+        }
+        return Ok(());
+    }
+    // Undeclared cross-plugin tables (for example `[capabilities].{read_tables,write_tables}`
+    // granted by the host via `grant_manifest = true` or explicit `[plugins.<name>]` policy)
+    // require an exact, non-wildcard table name match.
+    let has_exact = |list: &[String]| list.iter().any(|a| is_exact_table_grant(a) && a == table);
+    let permitted = if write {
+        has_exact(&spec.tables_allow) || has_exact(&spec.write_tables)
+    } else {
+        has_exact(&spec.tables_allow)
+            || has_exact(&spec.read_tables)
+            || has_exact(&spec.write_tables)
+    };
+    if permitted {
+        Ok(())
+    } else {
+        Err(format!("plugin '{}': table '{table}' is not permitted", spec.name))
+    }
+}
+
+fn check_bridge_declared_table_spec(
+    spec: &PluginSpec,
+    table_spec: &crate::state::TableSpec,
+) -> Result<(), String> {
+    let Some(decl) = spec.tables.iter().find(|t| t.name == table_spec.name) else {
+        return Ok(());
+    };
+    if table_spec.primary_key != decl.primary_key {
+        return Err(format!(
+            "plugin '{}': table '{}' primary_key '{}' does not match declared '{}'",
+            spec.name, decl.name, table_spec.primary_key, decl.primary_key
+        ));
+    }
+    if table_spec.versioned != decl.versioned {
+        return Err(format!(
+            "plugin '{}': table '{}' versioned={} does not match declared {}",
+            spec.name, decl.name, table_spec.versioned, decl.versioned
+        ));
+    }
+    if table_spec.columns.len() != decl.columns.len() {
+        return Err(format!(
+            "plugin '{}': table '{}' column count {} does not match declared {}",
+            spec.name,
+            decl.name,
+            table_spec.columns.len(),
+            decl.columns.len()
+        ));
+    }
+    for dc in &decl.columns {
+        let expected_ty = crate::state::parse_plugin_col_type(&dc.ty)?;
+        let Some(col) = table_spec.columns.iter().find(|c| c.name == dc.name) else {
+            return Err(format!(
+                "plugin '{}': table '{}' missing declared column '{}'",
+                spec.name, decl.name, dc.name
+            ));
+        };
+        if col.ty != expected_ty || col.nullable != dc.nullable {
+            return Err(format!(
+                "plugin '{}': table '{}' column '{}' does not match declared schema",
+                spec.name, decl.name, dc.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_bridge_read_scope(spec: &PluginSpec, req: &crate::state::StoreRead) -> Result<(), String> {
+    use crate::state::StoreRead;
+    let plugin = &spec.name;
+    match req {
+        StoreRead::TableGet { .. } | StoreRead::TableQuery { .. } => {
+            if spec.allowed.allows(Capability::Tables) {
+                Ok(())
+            } else {
+                Err(format!("plugin '{plugin}': capability 'tables' denied"))
+            }
+        }
+        StoreRead::HeadSeq | StoreRead::AfterCursor | StoreRead::SyncMeta => Ok(()),
+        StoreRead::Snapshot { reads } => {
+            reads.iter().try_for_each(|sub| check_bridge_read_scope(spec, sub))
+        }
+        StoreRead::Node { .. }
+        | StoreRead::Nodes { .. }
+        | StoreRead::TagCounts { .. }
+        | StoreRead::NodeTagEntries { .. }
+        | StoreRead::Edges { .. }
+        | StoreRead::EventsSince { .. }
+        | StoreRead::EventsQuery { .. } => {
+            if spec.allowed.allows(Capability::GraphRead) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "plugin '{plugin}': graph and raw event reads require capability 'graph.read'"
+                ))
+            }
+        }
+    }
+}
+
+fn check_bridge_request_scope(
+    spec: &PluginSpec,
+    parsed: &crate::state::BridgeStoreRequest,
+) -> Result<(), RpcError> {
+    use crate::state::{BridgeStoreRequest, CommitOp, Precondition};
+    let forbid = |e: String| RpcError::new(RpcErrorCode::Forbidden, e);
+    let check_file = |file: Option<&str>| -> Result<(), RpcError> {
+        if let Some(f) = file {
+            check_bridge_sibling_file(spec, f).map_err(forbid)?;
+        }
+        Ok(())
+    };
+    match parsed {
+        BridgeStoreRequest::Read(p) => {
+            check_file(p.file.as_deref())?;
+            check_bridge_read_scope(spec, &p.req).map_err(forbid)
+        }
+        BridgeStoreRequest::TryReadTable(p) => {
+            check_file(p.file.as_deref())?;
+            check_bridge_read_scope(spec, &p.req).map_err(forbid)
+        }
+        BridgeStoreRequest::Commit(p) => {
+            check_file(p.file.as_deref())?;
+            let require_tables = || {
+                if spec.allowed.allows(Capability::Tables) {
+                    Ok(())
+                } else {
+                    Err(forbid(format!("plugin '{}': capability 'tables' denied", spec.name)))
+                }
+            };
+            let require_graph_write = |what: &str| {
+                if spec.allowed.allows(Capability::GraphWrite) {
+                    Ok(())
+                } else {
+                    Err(forbid(format!(
+                        "plugin '{}': {what} require capability 'graph.write'",
+                        spec.name
+                    )))
+                }
+            };
+            for pre in &p.preconditions {
+                match pre {
+                    Precondition::TableVersion { .. } => require_tables()?,
+                    Precondition::NodeVersion { .. } | Precondition::EdgeExists { .. } => {
+                        require_graph_write("graph preconditions")?;
+                    }
+                }
+            }
+            for op in &p.ops {
+                match op {
+                    CommitOp::TablePut { .. }
+                    | CommitOp::TablePatch { .. }
+                    | CommitOp::TableDelete { .. } => require_tables()?,
+                    CommitOp::EmitEvent { kind, .. } => {
+                        if kind.trim() != kind {
+                            return Err(forbid(format!(
+                                "plugin '{}': emit event kind must not have leading or trailing whitespace",
+                                spec.name
+                            )));
+                        }
+                        validate_emit_msg(
+                            &spec.allowed,
+                            &spec.emit_allow,
+                            EmitMsg {
+                                kind: kind.clone(),
+                                payload: Value::Null,
+                                parts: Vec::new(),
+                                priority: 0,
+                                targets: Vec::new(),
+                            },
+                        )
+                        .map_err(|e| forbid(format!("plugin '{}': {e}", spec.name)))?;
+                    }
+                    CommitOp::PutNode { .. }
+                    | CommitOp::PatchNode { .. }
+                    | CommitOp::DeleteNode { .. }
+                    | CommitOp::AddTags { .. }
+                    | CommitOp::RemoveTags { .. }
+                    | CommitOp::PutEdge { .. }
+                    | CommitOp::DeleteEdge { .. } => {
+                        require_graph_write("graph mutations")?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        BridgeStoreRequest::EnsureTable(p) => {
+            check_file(p.file.as_deref())?;
+            check_bridge_declared_table_spec(spec, &p.spec).map_err(forbid)
+        }
+        BridgeStoreRequest::OpenSibling(p) => {
+            check_bridge_sibling_file(spec, &p.filename).map_err(forbid)
+        }
+    }
+}
+
+fn register_store_bridge_ops(
+    reg: &mut RpcRegistry,
+    spec: &PluginSpec,
+    store_bridge: Option<Arc<dyn PluginStoreBridge>>,
+) -> Result<(), String> {
+    for method in crate::state::BRIDGE_STORE_METHODS {
+        let spec_c = spec.clone();
+        let bridge_c = store_bridge.clone();
+        reg.register_rpc(method, move |params: Value| {
+            let (spec_c, bridge_c) = (spec_c.clone(), bridge_c.clone());
+            async move {
+                let allows_tables = spec_c.allowed.allows(Capability::Tables);
+                let allows_graph_read = method == crate::state::BRIDGE_METHOD_STORE_READ
+                    && spec_c.allowed.allows(Capability::GraphRead);
+                let allows_graph_write = method == crate::state::BRIDGE_METHOD_STORE_COMMIT
+                    && spec_c.allowed.allows(Capability::GraphWrite);
+                if !allows_tables && !allows_graph_read && !allows_graph_write {
+                    return Err(RpcError::new(
+                        RpcErrorCode::Forbidden,
+                        format!("plugin '{}': capability 'tables' denied", spec_c.name),
+                    ));
+                }
+                let parsed = crate::state::parse_and_validate_bridge_request(
+                    &spec_c.name,
+                    method,
+                    params.clone(),
+                    |table, write, file| check_bridge_table_access(&spec_c, table, write, file),
+                )?;
+                check_bridge_request_scope(&spec_c, &parsed)?;
+                let Some(b) = bridge_c else {
+                    return Err(RpcError::new(
+                        RpcErrorCode::InternalError,
+                        "Store bridge unavailable",
+                    ));
+                };
+                let pname = spec_c.name;
+                tokio::task::spawn_blocking(move || b.call_rpc(&pname, method, params))
+                    .await
+                    .map_err(|e| {
+                        RpcError::new(
+                            RpcErrorCode::InternalError,
+                            format!("Store bridge task failed: {e}"),
+                        )
+                    })?
+            }
+        })?;
+    }
+    Ok(())
+}
 
 /// Constructs the LLM-free host-side [`RpcRegistry`] serving `state/get` and invoking optional
 /// `emit_registrar` / `extra_rpcs` hooks.
@@ -1253,7 +1556,8 @@ impl PluginChildHandle {
             )?;
             register_core_event_emit(&mut reg, launch_spec, inbox, bridges.emit_router)?;
             register_store_ensure_tables(&mut reg, launch_spec, bridges.store.clone())?;
-            register_store_table_ops(&mut reg, launch_spec, bridges.store)?;
+            register_store_table_ops(&mut reg, launch_spec, bridges.store.clone())?;
+            register_store_bridge_ops(&mut reg, launch_spec, bridges.store)?;
             Ok(reg)
         })
         .await
@@ -1362,5 +1666,838 @@ impl PluginChildHandle {
 impl Drop for PluginChildHandle {
     fn drop(&mut self) {
         self.kill_now();
+    }
+}
+
+#[cfg(test)]
+mod store_bridge_acl_tests {
+    use super::*;
+    use crate::plugin::{
+        plugin_spec_from_manifest_toml, LayoutDescriptor, PluginPolicyConfig, TableDecl,
+        WidgetDescriptor,
+    };
+    use crate::state::{
+        ColSpec, ColType, CommitOp, EventQuery, Handle, Precondition, SqlVal, StoreRead, TableSpec,
+        BRIDGE_METHOD_STORE_COMMIT, BRIDGE_METHOD_STORE_ENSURE_TABLE,
+        BRIDGE_METHOD_STORE_OPEN_SIBLING, BRIDGE_METHOD_STORE_READ,
+    };
+
+    struct EchoBridge(Mutex<Vec<(String, String)>>);
+
+    impl PluginStoreBridge for EchoBridge {
+        fn ensure_tables(&self, _plugin: &str, _tables: &[TableDecl]) -> Result<(), String> {
+            Ok(())
+        }
+        fn call_rpc(&self, plugin: &str, method: &str, _params: Value) -> Result<Value, RpcError> {
+            lock_or_recover(&self.0).push((plugin.to_string(), method.to_string()));
+            Ok(json!({ "ok": true }))
+        }
+        fn publish_descriptors(
+            &self,
+            _plugin: &str,
+            _widgets: &[WidgetDescriptor],
+            _layouts: &[LayoutDescriptor],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn make_spec(toml: &str, policy: &PluginPolicyConfig) -> PluginSpec {
+        plugin_spec_from_manifest_toml("demo", toml, PathBuf::from("/tmp/demo"), policy).unwrap()
+    }
+
+    fn spawn_bridge_pair(spec: &PluginSpec, echo: Arc<EchoBridge>) -> (RpcPeer, RpcPeer) {
+        let mut reg = RpcRegistry::new();
+        register_store_bridge_ops(&mut reg, spec, Some(echo)).unwrap();
+        let (cw, sr) = tokio::io::duplex(16 * 1024);
+        let (sw, cr) = tokio::io::duplex(16 * 1024);
+        let srv = RpcPeer::spawn(BufReader::new(sr), sw, reg);
+        let cli = RpcPeer::spawn(BufReader::new(cr), cw, RpcRegistry::new());
+        (srv, cli)
+    }
+
+    #[tokio::test]
+    async fn register_store_bridge_ops_enforces_caps_exact_tables_and_file_bindings() {
+        let manifest = r#"
+name = "demo"
+rpc_version = 1
+cmd = ["demo-bin"]
+
+[[tables]]
+name = "owned_sib"
+file = "sib.db"
+primary_key = "id"
+versioned = true
+[[tables.columns]]
+name = "id"
+type = "text"
+nullable = false
+[[tables.columns]]
+name = "note"
+type = "text"
+nullable = true
+
+[capabilities]
+allow = ["tables"]
+read_tables = ["models", "*"]
+write_tables = ["quota_profiles", "owned_sib"]
+"#;
+        let grant_all = PluginPolicyConfig { grant_manifest: true, ..Default::default() };
+        let echo = Arc::new(EchoBridge(Mutex::new(Vec::new())));
+
+        // 1. Without `tables` capability, every bridge call fails closed with Forbidden.
+        let no_cap = make_spec(manifest, &PluginPolicyConfig::default());
+        let (_srv, cli) = spawn_bridge_pair(&no_cap, echo.clone());
+        let err = cli
+            .call(BRIDGE_METHOD_STORE_READ, json!({ "req": StoreRead::HeadSeq }), None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, RpcErrorCode::Forbidden.code());
+        assert!(lock_or_recover(&echo.0).is_empty());
+
+        // 2. With `grant_manifest = true`: exact undeclared read/write allowed, wildcard `*` does
+        //    NOT unlock undeclared tables, declared sibling binding enforced, snapshot checked.
+        let granted = make_spec(manifest, &grant_all);
+        let (_srv2, cli2) = spawn_bridge_pair(&granted, echo.clone());
+
+        let get = |t: &str| StoreRead::TableGet { table: t.into(), pk: SqlVal::Text("1".into()) };
+        for ok_read in [
+            get("models"),
+            StoreRead::HeadSeq,
+            StoreRead::AfterCursor,
+            StoreRead::SyncMeta,
+            StoreRead::Snapshot { reads: vec![get("models"), StoreRead::HeadSeq] },
+        ] {
+            assert!(
+                cli2.call(BRIDGE_METHOD_STORE_READ, json!({ "req": ok_read }), None, None)
+                    .await
+                    .is_ok(),
+                "expected allowed: {ok_read:?}"
+            );
+        }
+        // Wildcard `*` must not grant undeclared `secrets_tbl`, even nested inside `Snapshot`.
+        let snap_err = cli2
+            .call(
+                BRIDGE_METHOD_STORE_READ,
+                json!({ "req": StoreRead::Snapshot { reads: vec![get("models"), get("secrets_tbl")] } }),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(snap_err.code, RpcErrorCode::Forbidden.code());
+        // Graph node/edge reads and raw event reads fail closed under `Capability::Tables`.
+        let nodes_read = StoreRead::Nodes {
+            owner: None,
+            tags: vec![],
+            any_tags: vec![],
+            exclude_tags: vec![],
+            order_by: None,
+            limit: None,
+        };
+        for denied_read in [
+            StoreRead::Node { id: "pub:1".into() },
+            nodes_read.clone(),
+            StoreRead::TagCounts { prefix: None },
+            StoreRead::NodeTagEntries {
+                id: None,
+                tag: Some("vis".into()),
+                before_ts: None,
+                before_id: None,
+                limit: None,
+            },
+            StoreRead::Edges { src: Some("pub:1".into()), dst: None, kind: None },
+            StoreRead::EventsSince { since_seq: 0, limit: Some(10) },
+            StoreRead::EventsQuery { query: EventQuery::default() },
+            StoreRead::Snapshot { reads: vec![get("models"), nodes_read] },
+        ] {
+            let err = cli2
+                .call(BRIDGE_METHOD_STORE_READ, json!({ "req": denied_read }), None, None)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, RpcErrorCode::Forbidden.code(), "read={denied_read:?}: {err:?}");
+        }
+        // Graph mutations, graph preconditions, and `EmitEvent` without `events.emit` fail closed.
+        for denied_op in [
+            CommitOp::PutNode {
+                id: Some("n1".into()),
+                tags: vec![],
+                owner: "agent:demo".into(),
+                body: json!({}),
+            },
+            CommitOp::PatchNode { id: "n1".into(), patch: json!({}), actor: "agent:demo".into() },
+            CommitOp::DeleteNode { id: "n1".into(), actor: "agent:demo".into() },
+            CommitOp::AddTags { id: "n1".into(), tags: vec!["t".into()], actor: "agent:demo".into() },
+            CommitOp::RemoveTags {
+                id: "n1".into(),
+                tags: vec!["t".into()],
+                actor: "agent:demo".into(),
+            },
+            CommitOp::PutEdge {
+                actor: "agent:demo".into(),
+                src: "n1".into(),
+                dst: Handle::Node("n2".into()),
+                kind: None,
+            },
+            CommitOp::DeleteEdge {
+                actor: "agent:demo".into(),
+                src: "n1".into(),
+                dst: Handle::Node("n2".into()),
+                kind: None,
+            },
+            CommitOp::EmitEvent {
+                kind: "quota.updated".into(),
+                actor: "agent:demo".into(),
+                target: "quota".into(),
+                payload: json!({}),
+            },
+        ] {
+            let err = cli2
+                .call(BRIDGE_METHOD_STORE_COMMIT, json!({ "ops": [denied_op] }), None, None)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, RpcErrorCode::Forbidden.code(), "op={denied_op:?}: {err:?}");
+        }
+        for denied_pre in [
+            Precondition::NodeVersion { id: "n1".into(), expected: 1 },
+            Precondition::EdgeExists {
+                src: "n1".into(),
+                dst: Handle::Node("n2".into()),
+                kind: None,
+                exists: true,
+            },
+        ] {
+            let err = cli2
+                .call(
+                    BRIDGE_METHOD_STORE_COMMIT,
+                    json!({ "preconditions": [denied_pre], "ops": [] }),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, RpcErrorCode::Forbidden.code(), "pre={denied_pre:?}: {err:?}");
+        }
+        // Read-only `models` cannot be written; `quota_profiles` can be written in sibling file
+        // with a `TableVersion` precondition, and cross-plugin grant permits `open_sibling`.
+        let ro_err = cli2
+            .call(
+                BRIDGE_METHOD_STORE_COMMIT,
+                json!({
+                    "ops": [CommitOp::TableDelete {
+                        table: "models".into(),
+                        pk: SqlVal::Text("1".into()),
+                        actor: "agent:demo".into(),
+                        silent: false,
+                    }]
+                }),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(ro_err.code, RpcErrorCode::Forbidden.code());
+        assert!(cli2
+            .call(
+                BRIDGE_METHOD_STORE_COMMIT,
+                json!({
+                    "file": "telemetry.db",
+                    "preconditions": [Precondition::TableVersion {
+                        table: "quota_profiles".into(),
+                        pk: SqlVal::Text("1".into()),
+                        expected: 1,
+                    }],
+                    "ops": [CommitOp::TableDelete {
+                        table: "quota_profiles".into(),
+                        pk: SqlVal::Text("1".into()),
+                        actor: "agent:demo".into(),
+                        silent: false,
+                    }]
+                }),
+                None,
+                None,
+            )
+            .await
+            .is_ok());
+        assert!(cli2
+            .call(
+                BRIDGE_METHOD_STORE_OPEN_SIBLING,
+                json!({ "filename": "telemetry.db" }),
+                None,
+                None,
+            )
+            .await
+            .is_ok());
+
+        // Declared `owned_sib` allows `sib.db` and rejects both `other.db` and omitted `file`.
+        assert!(cli2
+            .call(
+                BRIDGE_METHOD_STORE_READ,
+                json!({ "file": "sib.db", "req": get("owned_sib") }),
+                None,
+                None,
+            )
+            .await
+            .is_ok());
+        for bad_read in [
+            json!({ "file": "other.db", "req": get("owned_sib") }),
+            json!({ "req": get("owned_sib") }),
+        ] {
+            let err = cli2.call(BRIDGE_METHOD_STORE_READ, bad_read, None, None).await.unwrap_err();
+            assert_eq!(err.code, RpcErrorCode::Forbidden.code());
+        }
+
+        // `store/ensure_table` on a declared table enforces file binding and schema parity.
+        let owned_spec = TableSpec {
+            name: "owned_sib".into(),
+            primary_key: "id".into(),
+            versioned: true,
+            columns: vec![
+                ColSpec { name: "id".into(), ty: ColType::Text, nullable: false },
+                ColSpec { name: "note".into(), ty: ColType::Text, nullable: true },
+            ],
+            indexes: Vec::new(),
+        };
+        cli2.call(
+            BRIDGE_METHOD_STORE_ENSURE_TABLE,
+            json!({ "file": "sib.db", "spec": owned_spec }),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let omitted_ensure = cli2
+            .call(BRIDGE_METHOD_STORE_ENSURE_TABLE, json!({ "spec": owned_spec }), None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(omitted_ensure.code, RpcErrorCode::Forbidden.code());
+        let mut bad_pk = owned_spec.clone();
+        bad_pk.primary_key = "note".into();
+        bad_pk.columns[1].nullable = false;
+        let mut bad_ver = owned_spec.clone();
+        bad_ver.versioned = false;
+        let mut bad_ty = owned_spec.clone();
+        bad_ty.columns[1].ty = ColType::Int;
+        let mut bad_null = owned_spec.clone();
+        bad_null.columns[1].nullable = false;
+        let mut bad_extra = owned_spec.clone();
+        bad_extra.columns.push(ColSpec { name: "extra".into(), ty: ColType::Text, nullable: true });
+        for bad_spec in [bad_pk, bad_ver, bad_ty, bad_null, bad_extra] {
+            let err = cli2
+                .call(
+                    BRIDGE_METHOD_STORE_ENSURE_TABLE,
+                    json!({ "file": "sib.db", "spec": bad_spec }),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, RpcErrorCode::Forbidden.code(), "spec={bad_spec:?}: {err:?}");
+        }
+
+        // 3. `EmitEvent` with `events.emit` respects `emit_allow` and blocks `store.commit.apply`;
+        //    primary-table-only plugins (even with wildcard `*`) cannot open arbitrary siblings.
+        let primary_only_toml = r#"
+name = "demo"
+rpc_version = 1
+cmd = ["demo-bin"]
+
+[[tables]]
+name = "owned_primary"
+primary_key = "id"
+[[tables.columns]]
+name = "id"
+type = "text"
+
+[capabilities]
+allow = ["tables", "events.emit"]
+emit_allow = ["quota.updated", "store.commit.apply"]
+read_tables = ["*", "owned_primary"]
+"#;
+        let primary_only = make_spec(primary_only_toml, &grant_all);
+        let (_srv3, cli3) = spawn_bridge_pair(&primary_only, echo.clone());
+        let emit = |kind: &str| {
+            json!({
+                "ops": [CommitOp::EmitEvent {
+                    kind: kind.into(),
+                    actor: "agent:demo".into(),
+                    target: "quota".into(),
+                    payload: json!({}),
+                }]
+            })
+        };
+        assert!(cli3.call(BRIDGE_METHOD_STORE_COMMIT, emit("quota.updated"), None, None).await.is_ok());
+        for bad_kind in [
+            "plugin.status",
+            "models.refresh",
+            "store.commit.apply",
+            " quota.updated",
+            "",
+        ] {
+            let err = cli3
+                .call(BRIDGE_METHOD_STORE_COMMIT, emit(bad_kind), None, None)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, RpcErrorCode::Forbidden.code(), "kind={bad_kind:?}: {err:?}");
+        }
+        let evil_open = cli3
+            .call(BRIDGE_METHOD_STORE_OPEN_SIBLING, json!({ "filename": "evil.db" }), None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(evil_open.code, RpcErrorCode::Forbidden.code());
+        let evil_head = cli3
+            .call(
+                BRIDGE_METHOD_STORE_READ,
+                json!({ "file": "evil.db", "req": StoreRead::HeadSeq }),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(evil_head.code, RpcErrorCode::Forbidden.code());
+
+        // 4. A plugin with only a declared sibling table may open that sibling, not `evil.db`.
+        let sib_only_toml = r#"
+name = "demo"
+rpc_version = 1
+cmd = ["demo-bin"]
+
+[[tables]]
+name = "owned_sib"
+file = "sib.db"
+primary_key = "id"
+[[tables.columns]]
+name = "id"
+type = "text"
+
+[capabilities]
+allow = ["tables"]
+"#;
+        let sib_only = make_spec(sib_only_toml, &grant_all);
+        let (_srv4, cli4) = spawn_bridge_pair(&sib_only, echo.clone());
+        assert!(cli4
+            .call(BRIDGE_METHOD_STORE_OPEN_SIBLING, json!({ "filename": "sib.db" }), None, None)
+            .await
+            .is_ok());
+        let sib_evil = cli4
+            .call(BRIDGE_METHOD_STORE_OPEN_SIBLING, json!({ "filename": "evil.db" }), None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(sib_evil.code, RpcErrorCode::Forbidden.code());
+
+        // 5. `graph.read`-only permits graph/event + metadata reads on `store/read`, rejects
+        //    table reads (even when `read_tables` is listed), mixed snapshots, sibling files,
+        //    `state:*` nodes/edges, and all other four bridge methods.
+        let graph_only_toml = r#"
+name = "demo"
+rpc_version = 1
+cmd = ["demo-bin"]
+
+[capabilities]
+allow = ["graph.read"]
+read_tables = ["models"]
+"#;
+        let graph_only = make_spec(graph_only_toml, &grant_all);
+        let (_srv5, cli5) = spawn_bridge_pair(&graph_only, echo.clone());
+        let graph_reads = [
+            StoreRead::HeadSeq,
+            StoreRead::AfterCursor,
+            StoreRead::SyncMeta,
+            StoreRead::Node { id: "store:meta".into() },
+            StoreRead::Nodes {
+                owner: None,
+                tags: vec![],
+                any_tags: vec![],
+                exclude_tags: vec![],
+                order_by: None,
+                limit: Some(5),
+            },
+            StoreRead::TagCounts { prefix: None },
+            StoreRead::NodeTagEntries {
+                id: None,
+                tag: None,
+                before_ts: None,
+                before_id: None,
+                limit: Some(5),
+            },
+            StoreRead::Edges { src: Some("pub:1".into()), dst: None, kind: None },
+            StoreRead::EventsSince { since_seq: 0, limit: Some(10) },
+            StoreRead::EventsQuery { query: EventQuery::default() },
+            StoreRead::Snapshot {
+                reads: vec![
+                    StoreRead::HeadSeq,
+                    StoreRead::Node { id: "inbox_decision_1".into() },
+                    StoreRead::EventsSince { since_seq: 0, limit: Some(10) },
+                ],
+            },
+        ];
+        for ok_read in graph_reads {
+            assert!(
+                cli5.call(BRIDGE_METHOD_STORE_READ, json!({ "req": ok_read }), None, None)
+                    .await
+                    .is_ok(),
+                "expected graph.read to allow {ok_read:?}"
+            );
+        }
+        for denied_read in [
+            get("models"),
+            StoreRead::TableQuery {
+                table: "models".into(),
+                query: crate::state::TableQuery::new(),
+            },
+            StoreRead::Snapshot {
+                reads: vec![StoreRead::Node { id: "store:meta".into() }, get("models")],
+            },
+            StoreRead::Node { id: "state:secret".into() },
+            StoreRead::Edges { src: Some("state:secret".into()), dst: None, kind: None },
+        ] {
+            let err = cli5
+                .call(BRIDGE_METHOD_STORE_READ, json!({ "req": denied_read }), None, None)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, RpcErrorCode::Forbidden.code(), "read={denied_read:?}: {err:?}");
+        }
+        let graph_sib = cli5
+            .call(
+                BRIDGE_METHOD_STORE_READ,
+                json!({ "file": "sib.db", "req": StoreRead::Node { id: "store:meta".into() } }),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(graph_sib.code, RpcErrorCode::Forbidden.code());
+        for (method, params) in [
+            (
+                crate::state::BRIDGE_METHOD_STORE_TRY_READ_TABLE,
+                json!({ "spec": owned_spec, "req": get("owned_sib") }),
+            ),
+            (BRIDGE_METHOD_STORE_COMMIT, json!({ "ops": [] })),
+            (BRIDGE_METHOD_STORE_ENSURE_TABLE, json!({ "spec": owned_spec })),
+            (BRIDGE_METHOD_STORE_OPEN_SIBLING, json!({ "filename": "sib.db" })),
+        ] {
+            let err = cli5.call(method, params, None, None).await.unwrap_err();
+            assert_eq!(err.code, RpcErrorCode::Forbidden.code(), "method={method}: {err:?}");
+        }
+
+        // 6. `tables` + `graph.read` permits mixed snapshots while keeping graph mutations,
+        //    graph preconditions, and ungranted tables strictly forbidden.
+        let both_toml = r#"
+name = "demo"
+rpc_version = 1
+cmd = ["demo-bin"]
+
+[capabilities]
+allow = ["tables", "graph.read"]
+read_tables = ["tool_grants", "store_members"]
+"#;
+        let both = make_spec(both_toml, &grant_all);
+        let (_srv6, cli6) = spawn_bridge_pair(&both, echo.clone());
+        assert!(cli6
+            .call(
+                BRIDGE_METHOD_STORE_READ,
+                json!({
+                    "req": StoreRead::Snapshot {
+                        reads: vec![
+                            get("tool_grants"),
+                            StoreRead::Node { id: "store:meta".into() },
+                            StoreRead::EventsSince { since_seq: 0, limit: Some(10) },
+                        ]
+                    }
+                }),
+                None,
+                None,
+            )
+            .await
+            .is_ok());
+        assert_eq!(
+            cli6.call(BRIDGE_METHOD_STORE_READ, json!({ "req": get("models") }), None, None)
+                .await
+                .unwrap_err()
+                .code,
+            RpcErrorCode::Forbidden.code()
+        );
+        assert_eq!(
+            cli6.call(
+                BRIDGE_METHOD_STORE_COMMIT,
+                json!({
+                    "ops": [CommitOp::PutNode {
+                        id: Some("n1".into()),
+                        tags: vec![],
+                        owner: "agent:demo".into(),
+                        body: json!({}),
+                    }]
+                }),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err()
+            .code,
+            RpcErrorCode::Forbidden.code()
+        );
+        assert_eq!(
+            cli6.call(
+                BRIDGE_METHOD_STORE_COMMIT,
+                json!({
+                    "preconditions": [Precondition::NodeVersion { id: "n1".into(), expected: 0 }],
+                    "ops": []
+                }),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err()
+            .code,
+            RpcErrorCode::Forbidden.code()
+        );
+
+        // 7. `graph.write`-only allows graph ops/preconditions on `store/commit`, while rejecting
+        //    the other 4 bridge methods, all `Table*` ops/preconditions (even with declared/granted
+        //    tables), sibling `file`, unallowed `EmitEvent` / `store.commit.apply`, and
+        //    `state:*` / `node:state:*` across nodes, edges, preconditions, and events.
+        let gw_toml = r#"
+name = "demo"
+rpc_version = 1
+cmd = ["demo-bin"]
+
+[capabilities]
+allow = ["graph.write"]
+write_tables = ["models"]
+"#;
+        let gw = make_spec(gw_toml, &grant_all);
+        let (_srv7, cli7) = spawn_bridge_pair(&gw, echo.clone());
+        assert!(cli7
+            .call(
+                BRIDGE_METHOD_STORE_COMMIT,
+                json!({
+                    "preconditions": [
+                        Precondition::NodeVersion { id: "n1".into(), expected: 0 },
+                        Precondition::EdgeExists {
+                            src: "n1".into(),
+                            dst: Handle::Node("n2".into()),
+                            kind: None,
+                            exists: false,
+                        },
+                    ],
+                    "ops": [
+                        CommitOp::PutNode {
+                            id: Some("n1".into()),
+                            tags: vec!["cron_trigger".into()],
+                            owner: "agent:plugin.demo".into(),
+                            body: json!({}),
+                        },
+                        CommitOp::PatchNode {
+                            id: "n1".into(),
+                            patch: json!({ "a": 1 }),
+                            actor: "agent:plugin.demo".into(),
+                        },
+                        CommitOp::AddTags {
+                            id: "n1".into(),
+                            tags: vec!["t".into()],
+                            actor: "agent:plugin.demo".into(),
+                        },
+                        CommitOp::RemoveTags {
+                            id: "n1".into(),
+                            tags: vec!["t".into()],
+                            actor: "agent:plugin.demo".into(),
+                        },
+                        CommitOp::PutEdge {
+                            src: "n1".into(),
+                            dst: Handle::Node("n2".into()),
+                            kind: None,
+                            actor: "agent:plugin.demo".into(),
+                        },
+                        CommitOp::DeleteEdge {
+                            src: "n1".into(),
+                            dst: Handle::Node("n2".into()),
+                            kind: None,
+                            actor: "agent:plugin.demo".into(),
+                        },
+                        CommitOp::DeleteNode {
+                            id: "n1".into(),
+                            actor: "agent:plugin.demo".into(),
+                        },
+                    ],
+                }),
+                None,
+                None,
+            )
+            .await
+            .is_ok());
+        for (method, params) in [
+            (BRIDGE_METHOD_STORE_READ, json!({ "req": StoreRead::HeadSeq })),
+            (
+                BRIDGE_METHOD_STORE_READ,
+                json!({ "req": StoreRead::Node { id: "n1".into() } }),
+            ),
+            (
+                crate::state::BRIDGE_METHOD_STORE_TRY_READ_TABLE,
+                json!({ "spec": owned_spec, "req": get("owned") }),
+            ),
+            (BRIDGE_METHOD_STORE_ENSURE_TABLE, json!({ "spec": owned_spec })),
+            (BRIDGE_METHOD_STORE_OPEN_SIBLING, json!({ "filename": "sib.db" })),
+            (
+                BRIDGE_METHOD_STORE_COMMIT,
+                json!({
+                    "file": "sib.db",
+                    "ops": [CommitOp::DeleteNode { id: "n1".into(), actor: "agent:plugin.demo".into() }],
+                }),
+            ),
+            (
+                BRIDGE_METHOD_STORE_COMMIT,
+                json!({
+                    "preconditions": [Precondition::TableVersion {
+                        table: "models".into(),
+                        pk: SqlVal::Text("1".into()),
+                        expected: 0,
+                    }],
+                    "ops": [],
+                }),
+            ),
+            (
+                BRIDGE_METHOD_STORE_COMMIT,
+                json!({
+                    "ops": [
+                        CommitOp::DeleteNode { id: "n1".into(), actor: "agent:plugin.demo".into() },
+                        CommitOp::TableDelete {
+                            table: "models".into(),
+                            pk: SqlVal::Text("1".into()),
+                            actor: "agent:plugin.demo".into(),
+                            silent: false,
+                        },
+                    ],
+                }),
+            ),
+            (
+                BRIDGE_METHOD_STORE_COMMIT,
+                json!({
+                    "ops": [CommitOp::EmitEvent {
+                        kind: "demo.ok".into(),
+                        actor: "agent:plugin.demo".into(),
+                        target: "n1".into(),
+                        payload: json!({}),
+                    }],
+                }),
+            ),
+            (
+                BRIDGE_METHOD_STORE_COMMIT,
+                json!({
+                    "ops": [CommitOp::DeleteNode { id: "node:state:s".into(), actor: "agent:plugin.demo".into() }],
+                }),
+            ),
+            (
+                BRIDGE_METHOD_STORE_COMMIT,
+                json!({
+                    "preconditions": [Precondition::NodeVersion { id: "node:state:s".into(), expected: 0 }],
+                    "ops": [],
+                }),
+            ),
+        ] {
+            let err = cli7.call(method, params, None, None).await.unwrap_err();
+            assert_eq!(err.code, RpcErrorCode::Forbidden.code(), "method={method}: {err:?}");
+        }
+
+        // 8. `tables` + `graph.write` + `events.emit` permits mixed commits on allowed tables and
+        //    allowlisted events, while still blocking `store.commit.apply`, ungranted tables,
+        //    graph reads (without `graph.read`), and `state:*`/`node:state:*` event targets.
+        let mixed_toml = r#"
+name = "demo"
+rpc_version = 1
+cmd = ["demo-bin"]
+
+[capabilities]
+allow = ["tables", "graph.write", "events.emit"]
+emit_allow = ["demo.ok", "store.commit.apply"]
+write_tables = ["models"]
+"#;
+        let mixed = make_spec(mixed_toml, &grant_all);
+        let (_srv8, cli8) = spawn_bridge_pair(&mixed, echo);
+        assert!(cli8
+            .call(
+                BRIDGE_METHOD_STORE_COMMIT,
+                json!({
+                    "preconditions": [
+                        Precondition::NodeVersion { id: "n1".into(), expected: 0 },
+                        Precondition::TableVersion {
+                            table: "models".into(),
+                            pk: SqlVal::Text("1".into()),
+                            expected: 0,
+                        },
+                    ],
+                    "ops": [
+                        CommitOp::DeleteNode { id: "n1".into(), actor: "agent:plugin.demo".into() },
+                        CommitOp::TableDelete {
+                            table: "models".into(),
+                            pk: SqlVal::Text("1".into()),
+                            actor: "agent:plugin.demo".into(),
+                            silent: false,
+                        },
+                        CommitOp::EmitEvent {
+                            kind: "demo.ok".into(),
+                            actor: "agent:plugin.demo".into(),
+                            target: "n1".into(),
+                            payload: json!({}),
+                        },
+                    ],
+                }),
+                None,
+                None,
+            )
+            .await
+            .is_ok());
+        for (method, params) in [
+            (
+                BRIDGE_METHOD_STORE_READ,
+                json!({ "req": StoreRead::Node { id: "n1".into() } }),
+            ),
+            (
+                BRIDGE_METHOD_STORE_COMMIT,
+                json!({
+                    "ops": [CommitOp::TableDelete {
+                        table: "other".into(),
+                        pk: SqlVal::Text("1".into()),
+                        actor: "agent:plugin.demo".into(),
+                        silent: false,
+                    }],
+                }),
+            ),
+            (
+                BRIDGE_METHOD_STORE_COMMIT,
+                json!({
+                    "ops": [CommitOp::EmitEvent {
+                        kind: "store.commit.apply".into(),
+                        actor: "agent:plugin.demo".into(),
+                        target: "n1".into(),
+                        payload: json!({}),
+                    }],
+                }),
+            ),
+            (
+                BRIDGE_METHOD_STORE_COMMIT,
+                json!({
+                    "ops": [CommitOp::EmitEvent {
+                        kind: "demo.ok".into(),
+                        actor: "agent:plugin.demo".into(),
+                        target: "node:state:secret".into(),
+                        payload: json!({}),
+                    }],
+                }),
+            ),
+            (
+                BRIDGE_METHOD_STORE_COMMIT,
+                json!({
+                    "ops": [CommitOp::EmitEvent {
+                        kind: "demo.ok".into(),
+                        actor: "agent:plugin.demo".into(),
+                        target: "n1".into(),
+                        payload: json!({ "id": "state:secret" }),
+                    }],
+                }),
+            ),
+        ] {
+            let err = cli8.call(method, params, None, None).await.unwrap_err();
+            assert_eq!(err.code, RpcErrorCode::Forbidden.code(), "method={method}: {err:?}");
+        }
     }
 }

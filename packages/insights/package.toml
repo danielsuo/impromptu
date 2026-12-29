@@ -1,0 +1,18 @@
+# First-party `packages/insights` v2 package (`specs/packages.md` §6.2 #28, §6.4 #5, §7.3 W4.2):
+# background `Lightbulb` friction detector, on-demand friction & dream-observation diagnostics,
+# and structured `SKILL.md` hinted-vs-read telemetry + periodic/spare-quota pruning audit.
+schema_version = 2
+name = "insights"
+version = "0.1.0"
+kind = "package"
+namespace = "insights"
+description = "Proactive friction diagnosis, Lightbulb idea generation, dream-observation distillation, and SKILL.md read-telemetry pruning audits."
+license = "Apache-2.0"
+min_imp_version = "0.0.1"
+default_enabled = true
+
+[[slots.agent]]
+id = "insights"
+role = "bridge"
+manifest = "agent/insights/plugin.toml"
+default_enabled = true

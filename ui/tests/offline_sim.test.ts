@@ -2754,18 +2754,33 @@ async function runSwSimulation(env: SimEnv, stats: SwSimStats): Promise<string[]
     assert.equal(pendingOps.size, 0, `SW ops did not settle (${pendingOps.size} pending)`);
   };
 
+  const liveReqs = new WeakSet<Request>();
+  const trackLiveReq = (req: Request): Request => {
+    liveReqs.add(req);
+    return req;
+  };
+
   const navReq = (path: string, authStatus: 200 | 401 | 403 = 200): Request =>
-    Object.defineProperty(
+    trackLiveReq(Object.defineProperty(
       new Request(`${origin}${path}`, authStatus !== 200 ? { headers: { 'x-sim-auth': String(authStatus) } } : undefined),
       'mode',
       { value: 'navigate' },
-    );
+    ));
 
   const swFetch: typeof fetch = async (input) => {
     const req = input instanceof Request ? input : new Request(String(input));
     const u = new URL(req.url);
-    const isPrecache = req.cache === 'reload';
-    if (isPrecache) inFlightFetches++;
+    const isPrecache = !liveReqs.has(req);
+    if (isPrecache) {
+      const relPath = base && u.pathname.startsWith(`${base}/`) ? u.pathname.slice(base.length) : u.pathname;
+      const isImmPath = /^\/(?:assets\/[0-9a-f]{16}|plugin-assets\/[A-Za-z0-9._-]+\/[0-9a-f]{16})\//.test(relPath);
+      assert.equal(
+        req.cache,
+        isImmPath ? 'default' : 'reload',
+        `precache fetch for ${u.pathname} used unexpected cache mode ${req.cache}`,
+      );
+      inFlightFetches++;
+    }
     if (isPrecache && activePrecaches === 1 && inFlightFetches > maxSinglePrecacheFetches) {
       maxSinglePrecacheFetches = inFlightFetches;
     }
@@ -2915,7 +2930,7 @@ async function runSwSimulation(env: SimEnv, stats: SwSimStats): Promise<string[]
     stats.graphChecks++;
     for (const href of spec.requiredHrefs) {
       if (href === `${origin}${spec.shellUrl}`) continue;
-      const resP = sw.handleFetch(new Request(href), cid);
+      const resP = sw.handleFetch(trackLiveReq(new Request(href)), cid);
       if (myEp !== epoch) return;
       assert.ok(resP, `handleFetch bypassed cached asset ${href} for ${cid}`);
       let res: Response;
@@ -3144,7 +3159,7 @@ async function runSwSimulation(env: SimEnv, stats: SwSimStats): Promise<string[]
     await clock.drive(checkClientGraph(cid));
     stats.offlineNavs++;
   }
-  assert.ok(maxSinglePrecacheFetches <= 6, `Single precache exceeded concurrency 6: ${maxSinglePrecacheFetches}`);
+  assert.ok(maxSinglePrecacheFetches <= 1, `Single precache exceeded concurrency 1: ${maxSinglePrecacheFetches}`);
 
   await clock.drive(purgeServiceWorkerCaches({ instanceId: iid, caches, serviceWorker: null }));
   await clock.advance(100);

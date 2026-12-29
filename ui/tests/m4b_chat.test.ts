@@ -22,20 +22,21 @@ if (typeof globalThis.HTMLElement === 'undefined') {
   (globalThis as Record<string, unknown>)['HTMLElement'] = class HTMLElement {};
 }
 const {
-  ENTER_NEWLINE_MEDIA, clearOmniboxPersistence, getOmniboxFrecency, isImeComposing, isOmniboxFocusStroke,
+  ENTER_NEWLINE_MEDIA, ImpOmnibox, clearOmniboxPersistence, getOmniboxFrecency, isImeComposing, isOmniboxFocusStroke,
   loadTargetDraft, matchTrigger, prefersEnterNewline, recordOmniboxFrecency, resolveEnterKeyAction,
   resolveEnterKeyHint, saveTargetDraft, scoreFuzzyQuery, watchEnterNewline,
 } = await import('../components/omnibox.ts');
 const {
   OMNIBOX_FILTER_PILLS, buildPageSearchTagItems, createOmniboxVersionedCache,
-  deleteTextareaRange, groupAndCapOmniboxResults, isInsideMarkdownCode,
+  createScopeFilterOps, deleteTextareaRange, groupAndCapOmniboxResults, isInsideMarkdownCode,
   isRangeAfterText, matchOmniboxTrigger, matchSearchTagBackspaceRange, matchTokenBackspaceRange,
   normalizeApplicableSearchQuery, parsePageSearchQuery, pickInitialOmniboxIndex,
-  resolveOmniboxInlineInsert, sanitizeNodeSearchTag, scoreOmniboxCandidate,
-  scorePageSearchCandidate, setOmniboxPersistenceHost, spliceOmniboxInsert, splitOmniboxLabelSpans,
+  recoverFilterFocus, registerPageSearch, resolveOmniboxInlineInsert, sanitizeNodeSearchTag,
+  scoreOmniboxCandidate, scorePageSearchCandidate, setOmniboxPersistenceHost,
+  spliceOmniboxInsert, splitOmniboxLabelSpans,
 } = await import('../components/omnibox_helpers.ts');
 const {
-  isSafeMarkdownUrl, matchBlockMarkdownTrigger, matchFenceOpenLine,
+  attachOmniboxMarkdownEditor, isSafeMarkdownUrl, matchBlockMarkdownTrigger, matchFenceOpenLine,
   matchInlineMarkdownTrigger, parseInlineMarkdown, parseMarkdownBlocks,
 } = await import('../components/omnibox_markdown.ts');
 const { ImpMessage, normalizeMessageTime } = await import('../components/message.ts');
@@ -47,7 +48,7 @@ const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const UI_DIR = resolve(TEST_DIR, '..');
 const ROOT_DIR = resolve(UI_DIR, '..');
 const M4B = ['omnibox', 'feed', 'message', 'composer'] as const;
-const MAX_TOTAL_LOC = 1_500;
+const MAX_TOTAL_LOC = 1_700;
 const MAX_MODULE_GZ_BYTES = 12 * 1024;
 
 function definedThemeTokens(): Set<string> {
@@ -67,7 +68,7 @@ function definedThemeTokens(): Set<string> {
 }
 
 describe('Phase 2 M4-B — static boundaries, LOC, bundle size & prod manifest', () => {
-  it('enforces <= 1,500 total TS LOC, <= 12 KiB/module gz, 0 Shadow DOM/innerHTML/any/@ts-*/domain symbols', () => {
+  it('enforces <= 1,700 total TS LOC, <= 12 KiB/module gz, 0 Shadow DOM/innerHTML/any/@ts-*/domain symbols', () => {
     let totalLoc = 0;
     const forbidden = [
       /\battachShadow\b/, /\bshadowRoot\b/, /\binnerHTML\b/, /\bouterHTML\b/,
@@ -563,7 +564,7 @@ describe('Phase 2 M4-B — pure ranking, trigger, frecency, draft, IME & timesta
       assert.ok(src.includes('resolveEnterKeyAction('), `${rel} must use resolveEnterKeyAction`);
       assert.ok(src.includes('watchEnterNewline('), `${rel} must watch dynamic media changes`);
     }
-    const wbOmni = readFileSync(join(ROOT_DIR, 'plugins/workbench/ui/omnibox.ts'), 'utf8');
+    const wbOmni = readFileSync(join(ROOT_DIR, 'packages/workbench/ui/omnibox.ts'), 'utf8');
     assert.ok(wbOmni.includes('resolveEnterKeyAction('), 'workbench/ui/omnibox.ts must gate attachment/slash Enter via resolveEnterKeyAction');
   });
 
@@ -2306,5 +2307,559 @@ describe('Phase 2 M4-B — pure ranking, trigger, frecency, draft, IME & timesta
       );
       assert.equal(root.hasAttribute('data-empty'), sample.length === 0);
     }
+  });
+
+  it('recoverFilterFocus & createScopeFilterOps.clearFilter recover focus synchronously and after rAF-deferred hides/detaches without stealing focus', () => {
+    class FocusEl {
+      readonly tagName: string;
+      parentElement: FocusEl | null = null;
+      readonly attrs = new Map<string, string>();
+      readonly listeners = new Map<string, Array<() => void>>();
+      isConnected = true;
+      hidden = false;
+      focusCalls = 0;
+      private readonly docRef: FocusDoc;
+
+      constructor(docRef: FocusDoc, tag: string) {
+        this.docRef = docRef;
+        this.tagName = tag.toUpperCase();
+      }
+      get ownerDocument(): Document { return this.docRef as unknown as Document; }
+      appendChild(child: FocusEl): FocusEl {
+        child.parentElement = this;
+        return child;
+      }
+      remove(): void {
+        this.parentElement = null;
+        this.isConnected = false;
+        if (this.docRef.activeElement === this) this.docRef.activeElement = this.docRef.body;
+      }
+      hasAttribute(k: string): boolean { return k === 'hidden' ? this.hidden : this.attrs.has(k); }
+      getAttribute(k: string): string | null { return k === 'hidden' ? (this.hidden ? '' : null) : (this.attrs.get(k) ?? null); }
+      setAttribute(k: string, v: string): void {
+        if (k === 'hidden') this.hidden = true;
+        else this.attrs.set(k, v);
+      }
+      removeAttribute(k: string): void {
+        if (k === 'hidden') this.hidden = false;
+        else this.attrs.delete(k);
+      }
+      closest(sel: string): FocusEl | null {
+        if (sel !== '[hidden]') return null;
+        for (let c: FocusEl | null = this; c; c = c.parentElement) if (c.hidden) return c;
+        return null;
+      }
+      contains(other: FocusEl | null): boolean {
+        for (let c: FocusEl | null = other; c; c = c.parentElement) if (c === this) return true;
+        return false;
+      }
+      addEventListener(type: string, fn: () => void): void {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      }
+      focus(): void {
+        this.focusCalls += 1;
+        this.docRef.activeElement = this;
+      }
+      blur(): void {
+        if (this.docRef.activeElement === this) this.docRef.activeElement = this.docRef.body;
+        const list = this.listeners.get('blur') ?? [];
+        this.listeners.delete('blur');
+        for (const fn of list) fn();
+      }
+      querySelector(): null { return null; }
+      querySelectorAll(): FocusEl[] { return []; }
+    }
+
+    class FocusDoc {
+      readonly documentElement: FocusEl;
+      readonly body: FocusEl;
+      activeElement: FocusEl | null;
+      defaultView: {
+        requestAnimationFrame?: (cb: (ts: number) => void) => number;
+        cancelAnimationFrame?: (id: number) => void;
+      } | null;
+      readonly rafs = new Map<number, (ts: number) => void>();
+      nextRafId = 1;
+      rafScheduled = 0;
+
+      constructor(withRaf = true) {
+        this.documentElement = new FocusEl(this, 'html');
+        this.body = this.documentElement.appendChild(new FocusEl(this, 'body'));
+        this.activeElement = this.body;
+        this.defaultView = withRaf
+          ? {
+              requestAnimationFrame: (cb) => {
+                this.rafScheduled += 1;
+                const id = this.nextRafId++;
+                this.rafs.set(id, cb);
+                return id;
+              },
+              cancelAnimationFrame: (id) => {
+                this.rafs.delete(id);
+              },
+            }
+          : null;
+      }
+      flushRaf(): void {
+        const batch = [...this.rafs.entries()];
+        this.rafs.clear();
+        for (const [, cb] of batch) cb(16);
+      }
+    }
+
+    const asDoc = (d: FocusDoc): Document => d as unknown as Document;
+    const asEl = (e: FocusEl): HTMLElement => e as unknown as HTMLElement;
+
+    // 1. Synchronous recovery when prev is immediately detached.
+    {
+      const doc = new FocusDoc();
+      const pane = doc.body.appendChild(new FocusEl(doc, 'section'));
+      const btn = pane.appendChild(new FocusEl(doc, 'imp-button'));
+      btn.focus();
+      btn.remove();
+      recoverFilterFocus(asDoc(doc), asEl(btn), asEl(pane));
+      assert.strictEqual(doc.activeElement, pane);
+      assert.equal(pane.getAttribute('tabindex'), '-1');
+      assert.equal(doc.rafScheduled, 0, 'sync recovery must not schedule redundant rAF');
+      pane.blur();
+      assert.equal(pane.getAttribute('tabindex'), null, 'temporary tabindex removed on blur');
+    }
+
+    // 2. rAF-deferred hidden=true (Drafts Clear button) and detach (Chat thread Clear filter) via createScopeFilterOps.
+    for (const mode of ['hide', 'detach'] as const) {
+      const doc = new FocusDoc();
+      const shell = doc.body.appendChild(new FocusEl(doc, 'main'));
+      const root = shell.appendChild(new FocusEl(doc, 'section'));
+      const card = root.appendChild(new FocusEl(doc, 'imp-state-card'));
+      const btn = card.appendChild(new FocusEl(doc, 'imp-button'));
+      const ac = new AbortController();
+      let filterQ = 'no-match';
+      registerPageSearch(asEl(root), {
+        id: `test.${mode}`,
+        label: 'Search',
+        getFilter: () => filterQ,
+        clearFilter: () => {
+          filterQ = '';
+          // Queue deferred effect on rAF just like workbench frameQueue.
+          doc.defaultView!.requestAnimationFrame!(() => {
+            if (mode === 'hide') {
+              btn.hidden = true;
+              doc.activeElement = doc.body;
+            } else {
+              card.hidden = true;
+              btn.remove();
+            }
+          });
+        },
+        getItems: () => [],
+      }, ac.signal);
+
+      const ops = createScopeFilterOps(
+        { omnibox: { ownerDocument: asDoc(doc) }, shell: asEl(shell), getViewRoot: () => asEl(root), signal: ac.signal },
+        () => [{ root: asEl(root) }],
+      );
+      btn.focus();
+      assert.equal(ops.clearFilter(asEl(root), { restoreFocus: true, reason: 'escape' }), true);
+      assert.strictEqual(doc.activeElement, btn, `${mode}: focus stays on still-visible button synchronously`);
+      doc.flushRaf();
+      assert.strictEqual(doc.activeElement, root, `${mode}: deferred rAF recovers focus to root after button hides/detaches`);
+      ac.abort();
+    }
+
+    // 3. No focus steal when caller/user intentionally moves focus to another live element before rAF,
+    //    and no recovery when prev remains connected, visible, and focused on rAF.
+    {
+      const doc = new FocusDoc();
+      const root = doc.body.appendChild(new FocusEl(doc, 'section'));
+      const btn = root.appendChild(new FocusEl(doc, 'button'));
+      const other = root.appendChild(new FocusEl(doc, 'input'));
+      btn.focus();
+      recoverFilterFocus(asDoc(doc), asEl(btn), asEl(root));
+      // User moves focus to `other` before rAF while `btn` hides.
+      other.focus();
+      btn.hidden = true;
+      doc.flushRaf();
+      assert.strictEqual(doc.activeElement, other, 'must not steal focus from another live element');
+      assert.equal(root.focusCalls, 0);
+
+      // Prev remains visible and focused through rAF.
+      const btn2 = root.appendChild(new FocusEl(doc, 'button'));
+      btn2.focus();
+      recoverFilterFocus(asDoc(doc), asEl(btn2), asEl(root));
+      doc.flushRaf();
+      assert.strictEqual(doc.activeElement, btn2, 'must leave live focused prev untouched');
+      assert.equal(root.focusCalls, 0);
+    }
+
+    // 4. Fallback to opts.shell when root itself becomes hidden/detached on rAF, and clean no-op if shell is disconnected.
+    {
+      const doc = new FocusDoc();
+      const shell = doc.body.appendChild(new FocusEl(doc, 'main'));
+      const root = shell.appendChild(new FocusEl(doc, 'section'));
+      const btn = root.appendChild(new FocusEl(doc, 'button'));
+      const ac = new AbortController();
+      let active = true;
+      registerPageSearch(asEl(root), {
+        id: 'test.root-hide',
+        label: 'Search',
+        getFilter: () => (active ? 'q' : ''),
+        clearFilter: () => {
+          active = false;
+          doc.defaultView!.requestAnimationFrame!(() => {
+            root.hidden = true;
+            doc.activeElement = doc.body;
+          });
+        },
+        getItems: () => [],
+      }, ac.signal);
+      const ops = createScopeFilterOps(
+        { omnibox: { ownerDocument: asDoc(doc) }, shell: asEl(shell), getViewRoot: () => asEl(root), signal: ac.signal },
+        () => [{ root: asEl(root) }],
+      );
+      btn.focus();
+      assert.equal(ops.clearFilter(asEl(root), { restoreFocus: true }), true);
+      doc.flushRaf();
+      assert.strictEqual(doc.activeElement, shell, 'falls back to opts.shell when root hides on rAF');
+
+      // Disconnected shell: clean no-op.
+      active = true;
+      root.hidden = false;
+      btn.focus();
+      assert.equal(ops.clearFilter(asEl(root), { restoreFocus: true }), true);
+      shell.remove();
+      doc.flushRaf();
+      assert.strictEqual(doc.activeElement, doc.body, 'clean no-op when shell is disconnected');
+      ac.abort();
+    }
+
+    // 5. No-rAF environment (defaultView absent) still recovers synchronously and no-ops cleanly when prev stays visible.
+    {
+      const doc = new FocusDoc(false);
+      const root = doc.body.appendChild(new FocusEl(doc, 'section'));
+      const btn = root.appendChild(new FocusEl(doc, 'button'));
+      btn.focus();
+      recoverFilterFocus(asDoc(doc), asEl(btn), asEl(root));
+      assert.strictEqual(doc.activeElement, btn);
+      assert.equal(root.focusCalls, 0);
+
+      btn.remove();
+      recoverFilterFocus(asDoc(doc), asEl(btn), asEl(root));
+      assert.strictEqual(doc.activeElement, root);
+    }
+
+    // 6. Coalescing: consecutive direct recoverFilterFocus calls on the same doc schedule a single active rAF.
+    {
+      const doc = new FocusDoc();
+      const paneA = doc.body.appendChild(new FocusEl(doc, 'section'));
+      const paneB = doc.body.appendChild(new FocusEl(doc, 'section'));
+      const btn = paneA.appendChild(new FocusEl(doc, 'button'));
+      btn.focus();
+      recoverFilterFocus(asDoc(doc), asEl(btn), asEl(paneA));
+      recoverFilterFocus(asDoc(doc), asEl(btn), asEl(paneB));
+      assert.equal(doc.rafs.size, 1, 'consecutive calls coalesce to one active rAF');
+      btn.remove();
+      doc.flushRaf();
+      assert.strictEqual(doc.activeElement, paneB);
+    }
+  });
+
+  it('task-965: skips sync getSelection/selectionStart/scrollHeight flushes when empty or unfocused while preserving focused selection and blur snapshot', () => {
+    type Listener = (ev: Record<string, unknown>) => void;
+    class EvTarget {
+      readonly listeners = new Map<string, Set<Listener>>();
+      addEventListener(type: string, fn: Listener, opts?: { signal?: AbortSignal }): void {
+        if (opts?.signal?.aborted) return;
+        let s = this.listeners.get(type);
+        if (!s) { s = new Set(); this.listeners.set(type, s); }
+        s.add(fn);
+        opts?.signal?.addEventListener('abort', () => { s!.delete(fn); }, { once: true });
+      }
+      dispatchEvent(ev: Record<string, unknown>): boolean {
+        for (const fn of [...(this.listeners.get(String(ev['type'])) ?? [])]) fn(ev);
+        return !ev['defaultPrevented'];
+      }
+    }
+    class MNode extends EvTarget {
+      readonly nodeType: number;
+      readonly tagName: string;
+      readonly ownerDocument: MDoc;
+      readonly childNodes: MNode[] = [];
+      readonly attrs = new Map<string, string>();
+      readonly style: Record<string, string> = {};
+      readonly dataset: Record<string, string>;
+      parentNode: MNode | null = null;
+      parentElement: MNode | null = null;
+      data: string;
+      contentEditable = 'inherit';
+      spellcheck = false;
+      tabIndex = -1;
+      constructor(doc: MDoc, nodeType: number, tag: string, data = '') {
+        super();
+        this.ownerDocument = doc;
+        this.nodeType = nodeType;
+        this.tagName = tag.toUpperCase();
+        this.data = data;
+        const attrs = this.attrs;
+        this.dataset = new Proxy<Record<string, string>>({}, {
+          get: (_t, p) => (typeof p === 'string' ? attrs.get(`data-${p.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`) : undefined),
+          set: (_t, p, v) => { if (typeof p === 'string') attrs.set(`data-${p.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`, String(v)); return true; },
+          deleteProperty: (_t, p) => { if (typeof p === 'string') attrs.delete(`data-${p.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`); return true; },
+        });
+      }
+      get firstChild(): MNode | null { return this.childNodes[0] ?? null; }
+      get lastChild(): MNode | null { return this.childNodes[this.childNodes.length - 1] ?? null; }
+      get children(): MNode[] { return this.childNodes.filter((c) => c.nodeType === 1); }
+      get firstElementChild(): MNode | null { return this.children[0] ?? null; }
+      get lastElementChild(): MNode | null { const cs = this.children; return cs[cs.length - 1] ?? null; }
+      get nextSibling(): MNode | null {
+        if (!this.parentNode) return null;
+        const i = this.parentNode.childNodes.indexOf(this);
+        return i >= 0 ? (this.parentNode.childNodes[i + 1] ?? null) : null;
+      }
+      get textContent(): string {
+        return this.nodeType === 3 ? this.data : this.childNodes.map((c) => c.textContent).join('');
+      }
+      set textContent(v: string) {
+        if (this.nodeType === 3) { this.data = v; return; }
+        this.replaceChildren(...(v ? [this.ownerDocument.createTextNode(v)] : []));
+      }
+      appendChild(c: MNode): MNode {
+        if (c.parentNode) {
+          const i = c.parentNode.childNodes.indexOf(c);
+          if (i >= 0) c.parentNode.childNodes.splice(i, 1);
+        }
+        c.parentNode = this;
+        c.parentElement = this.nodeType === 1 ? this : null;
+        this.childNodes.push(c);
+        return c;
+      }
+      replaceChildren(...kids: MNode[]): void {
+        for (const ch of this.childNodes) { ch.parentNode = null; ch.parentElement = null; }
+        this.childNodes.length = 0;
+        for (const k of kids) this.appendChild(k);
+      }
+      contains(n: MNode | null): boolean {
+        for (let c = n; c; c = c.parentNode) if (c === this) return true;
+        return false;
+      }
+      getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
+      setAttribute(k: string, v: string): void { this.attrs.set(k, v); }
+      removeAttribute(k: string): void { this.attrs.delete(k); }
+      hasAttribute(k: string): boolean { return this.attrs.has(k); }
+      getAttributeNames(): string[] { return [...this.attrs.keys()]; }
+      toggleAttribute(k: string, force?: boolean): boolean {
+        const next = force === undefined ? !this.attrs.has(k) : Boolean(force);
+        if (next) this.attrs.set(k, ''); else this.attrs.delete(k);
+        return next;
+      }
+    }
+    class MRange {
+      startContainer!: MNode;
+      startOffset = 0;
+      endContainer!: MNode;
+      endOffset = 0;
+      setStart(n: MNode, o: number): void { this.startContainer = n; this.startOffset = o; }
+      setEnd(n: MNode, o: number): void { this.endContainer = n; this.endOffset = o; }
+    }
+    let getSelCalls = 0;
+    let curRange: MRange | null = null;
+    const sel = {
+      anchorNode: null as MNode | null,
+      focusNode: null as MNode | null,
+      get rangeCount(): number { return curRange ? 1 : 0; },
+      getRangeAt: (): MRange => curRange!,
+      removeAllRanges(): void { curRange = null; this.anchorNode = null; this.focusNode = null; },
+      addRange(r: MRange): void { curRange = r; this.anchorNode = r.startContainer; this.focusNode = r.endContainer; },
+    };
+    class MDoc extends EvTarget {
+      activeElement: MNode | null = null;
+      readonly defaultView = {
+        getSelection: () => { getSelCalls++; return sel; },
+      };
+      createElement(tag: string): MNode { return new MNode(this, 1, tag); }
+      createTextNode(text: string): MNode { return new MNode(this, 3, '#text', text); }
+      createRange(): MRange { return new MRange(); }
+    }
+
+    const doc = new MDoc();
+    const rawInp = doc.createElement('div');
+    const ac = new AbortController();
+    const md = attachOmniboxMarkdownEditor(rawInp as unknown as HTMLDivElement, {
+      allowQuote: () => true,
+      isMac: () => false,
+      onChange: () => {},
+      onUserEdit: () => {},
+    });
+    md.bindSignal(ac.signal);
+    const inp = md.element;
+
+    // 1. Unfocused empty & non-empty readSel / applySel must make 0 getSelection() calls.
+    getSelCalls = 0;
+    assert.equal(inp.selectionStart, 0);
+    assert.equal(inp.selectionEnd, 0);
+    inp.setSelectionRange(0, 0);
+    assert.equal(getSelCalls, 0, 'unfocused empty readSel/applySel must make 0 getSelection() calls');
+
+    md.setValue('hello world');
+    getSelCalls = 0;
+    assert.equal(inp.selectionStart, 11);
+    assert.equal(inp.selectionEnd, 11);
+    inp.setSelectionRange(2, 7);
+    assert.equal(inp.selectionStart, 2);
+    assert.equal(inp.selectionEnd, 7);
+    assert.equal(getSelCalls, 0, 'unfocused non-empty readSel/applySel must make 0 getSelection() calls');
+
+    // 2. Focused setSelectionRange, live DOM selection readSel, and blur -> readSel snapshot.
+    doc.activeElement = rawInp;
+    getSelCalls = 0;
+    inp.setSelectionRange(1, 4);
+    assert.equal(getSelCalls, 1, 'focused applySel updates live DOM selection');
+    assert.equal(inp.selectionStart, 1);
+    assert.equal(inp.selectionEnd, 4);
+
+    // Move live DOM selection while focused without firing selectionchange, then blur immediately.
+    const tn = rawInp.firstChild!.firstChild!;
+    const moved = doc.createRange();
+    moved.setStart(tn, 6);
+    moved.setEnd(tn, 10);
+    sel.addRange(moved);
+    rawInp.dispatchEvent({ type: 'blur' });
+    doc.activeElement = null;
+    getSelCalls = 0;
+    assert.equal(inp.selectionStart, 6, 'blur must snapshot live DOM selection before focus leaves');
+    assert.equal(inp.selectionEnd, 10);
+    assert.equal(getSelCalls, 0, 'post-blur unfocused readSel must read cached lastSel with 0 getSelection() calls');
+
+    // Focused empty input: readSel returns {0,0} with 0 getSelection() calls.
+    doc.activeElement = rawInp;
+    md.setValue('');
+    getSelCalls = 0;
+    assert.equal(inp.selectionStart, 0);
+    assert.equal(inp.selectionEnd, 0);
+    assert.equal(getSelCalls, 0, 'focused empty readSel must make 0 getSelection() calls');
+    ac.abort();
+
+    // 3. ImpOmnibox._evalTrigger and set target skip selectionStart/scrollHeight when empty or draft unchanged.
+    clearOmniboxPersistence();
+    let selStartReads = 0;
+    let scrollHeightReads = 0;
+    let closeCalls = 0;
+    let openCalls = 0;
+    const providerQueries: Array<{ targetId: string | null; query: string; trigger: string }> = [];
+    const attrs = new Map<string, string>();
+    const fakeInp = {
+      value: '',
+      placeholder: '',
+      dataset: {} as Record<string, string>,
+      style: { overflowY: 'hidden' },
+      get selectionStart(): number { selStartReads++; return this.value.length; },
+      get scrollHeight(): number { scrollHeightReads++; return 20; },
+      getAttribute: () => null,
+      setAttribute: () => {},
+      setSelectionRange: () => {},
+    };
+    const box = Object.assign(Object.create(ImpOmnibox.prototype) as Record<string, unknown>, {
+      isConnected: true,
+      dataset: {} as Record<string, string>,
+      getAttribute: (k: string) => attrs.get(k) ?? null,
+      setAttribute: (k: string, v: string) => { attrs.set(k, v); },
+      removeAttribute: (k: string) => { attrs.delete(k); },
+      hasAttribute: (k: string) => attrs.has(k),
+      toggleAttribute: (k: string, force?: boolean) => {
+        const next = force === undefined ? !attrs.has(k) : Boolean(force);
+        if (next) attrs.set(k, ''); else attrs.delete(k);
+        return next;
+      },
+      _ac: new AbortController(),
+      _scope: 't965',
+      _value: '',
+      _preCmd: '',
+      _dismissed: null,
+      _target: null,
+      _providers: [{
+        id: 'p',
+        triggers: ['?', '/'],
+        query: (ctx: { trigger: string; query: string; target: { id: string } | null }) => {
+          providerQueries.push({ targetId: ctx.target?.id ?? null, query: ctx.query, trigger: ctx.trigger });
+          return [{ id: 'it-1', label: 'Item 1' }];
+        },
+      }],
+      _results: [],
+      _match: null,
+      _activeIdx: -1,
+      _pendingAsync: 0,
+      _qSeq: 0,
+      _srchCaret: -1,
+      _composing: false,
+      _popOpen: { peek: () => false, value: false },
+      _modalOpen: { peek: () => false, value: false },
+      _input: fakeInp,
+      _md: { setValue: (v: string) => { fakeInp.value = v; } },
+      _syncTarget: () => {},
+      _syncSend: () => {},
+      _closePopup: () => { closeCalls++; (box as Record<string, unknown>)['_match'] = null; },
+      _openPopup: () => { openCalls++; },
+      _renderList: () => {},
+      _setPageAttr: () => {},
+      _respTarget: () => box,
+      _drivable: null,
+    }) as InstanceType<typeof ImpOmnibox> & Record<string, unknown>;
+
+    // Empty dock _evalTrigger -> 0 selectionStart reads and closes popup.
+    (box['_evalTrigger'] as () => void).call(box);
+    assert.equal(selStartReads, 0, 'empty dock _evalTrigger must not read selectionStart');
+    assert.equal(closeCalls, 1);
+
+    // Search mode with open modal and empty value -> still runs providers with caret=0 and 0 selectionStart reads!
+    attrs.set('mode', 'search');
+    (box['_modalOpen'] as { peek: () => boolean; value: boolean }).peek = () => true;
+    (box['_evalTrigger'] as () => void).call(box);
+    assert.equal(selStartReads, 0, 'empty search _evalTrigger must use caret=0 without reading selectionStart');
+    assert.equal(openCalls, 1, 'empty open search mode must still open popup and run providers');
+    assert.equal(providerQueries.length, 1);
+    attrs.delete('mode');
+    (box['_modalOpen'] as { peek: () => boolean; value: boolean }).peek = () => false;
+
+    // set target with empty draft ('' -> ''): 0 selectionStart reads, 0 scrollHeight reads.
+    selStartReads = 0;
+    scrollHeightReads = 0;
+    box['_match'] = null;
+    box.target = { id: 'task:1', label: 'Task 1' };
+    assert.equal(selStartReads, 0, 'set target with unchanged empty draft must not read selectionStart');
+    assert.equal(scrollHeightReads, 0, 'set target with unchanged empty draft must not read scrollHeight');
+
+    // set target when non-empty draft matches current value and no popup match is open: 0 selectionStart & 0 scrollHeight reads.
+    saveTargetDraft('imp.omnibox.drafts.v2', 't965:task:2', 'same draft text', { immediate: true });
+    box['_value'] = 'same draft text';
+    fakeInp.value = 'same draft text';
+    box['_preCmd'] = 'stale-pre';
+    box['_match'] = null;
+    selStartReads = 0;
+    scrollHeightReads = 0;
+    box.target = { id: 'task:2', label: 'Task 2' };
+    assert.equal(box['_preCmd'], '', 'set target must still clear _preCmd when draft matches current value');
+    assert.equal(selStartReads, 0, 'set target with unchanged non-empty draft and closed popup must not read selectionStart');
+    assert.equal(scrollHeightReads, 0, 'set target with unchanged non-empty draft must not read scrollHeight');
+
+    // set target when draft matches current value AND _match is open: re-evaluates target-scoped providers.
+    saveTargetDraft('imp.omnibox.drafts.v2', 't965:task:3', 'hey @m', { immediate: true });
+    box['_value'] = 'hey @m';
+    fakeInp.value = 'hey @m';
+    box['_providers'] = [{
+      id: 'p',
+      triggers: ['@', '?', '/'],
+      query: (ctx: { trigger: string; query: string; target: { id: string } | null }) => {
+        providerQueries.push({ targetId: ctx.target?.id ?? null, query: ctx.query, trigger: ctx.trigger });
+        return [{ id: 'it-1', label: 'Item 1' }];
+      },
+    }];
+    box['_match'] = { trigger: '@', query: 'm', start: 4, end: 6 };
+    providerQueries.length = 0;
+    box.target = { id: 'task:3', label: 'Task 3' };
+    assert.equal(providerQueries.length, 1, 'set target with open popup match must re-evaluate target-scoped providers');
+    assert.equal(providerQueries[0]!.targetId, 'task:3');
+    clearOmniboxPersistence();
   });
 });

@@ -55,7 +55,7 @@ const {createPrefetchScheduler} = await import('@imp/core/prefetch.js');
 const {createImpClient} = await import('../core/host/client.ts');
 const {createSseMuxHub} = await import('../core/host/sse_worker.ts');
 const {createReadCache, wrapImpClientWithReadCache} =
-  await import('../../plugins/workbench/ui/offline_cache.ts');
+  await import('../../packages/workbench/ui/offline_cache.ts');
 
 const unhandled: unknown[] = [];
 function onUnhandled(reason: unknown): void {

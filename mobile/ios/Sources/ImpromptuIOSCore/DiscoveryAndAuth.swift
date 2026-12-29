@@ -6,6 +6,7 @@ import FoundationNetworking
 public enum HTTPMethod: String, Equatable, Sendable {
     case get = "GET"
     case post = "POST"
+    case put = "PUT"
     case delete = "DELETE"
 }
 
@@ -15,19 +16,25 @@ public struct HTTPRequest: Equatable, Sendable {
     public let headers: [String: String]
     public let body: Data?
     public let timeoutSeconds: TimeInterval
+    public let maxResponseBytes: Int?
+    public let allowsConstrainedNetworkAccess: Bool
 
     public init(
         url: URL,
         method: HTTPMethod,
         headers: [String: String] = [:],
         body: Data? = nil,
-        timeoutSeconds: TimeInterval
+        timeoutSeconds: TimeInterval,
+        maxResponseBytes: Int? = nil,
+        allowsConstrainedNetworkAccess: Bool = true
     ) {
         self.url = url
         self.method = method
         self.headers = headers
         self.body = body
         self.timeoutSeconds = timeoutSeconds
+        self.maxResponseBytes = maxResponseBytes.map { max(0, $0) }
+        self.allowsConstrainedNetworkAccess = allowsConstrainedNetworkAccess
     }
 }
 
@@ -58,6 +65,7 @@ public enum HTTPTransportError: Error, Equatable, Sendable, CustomStringConverti
     case timeout(String)
     case offline(String)
     case network(String)
+    case responseTooLarge(Int)
     case cancelled
 
     public var isTLSFailure: Bool {
@@ -69,6 +77,8 @@ public enum HTTPTransportError: Error, Equatable, Sendable, CustomStringConverti
         switch self {
         case let .tlsFailed(msg), let .timeout(msg), let .offline(msg), let .network(msg):
             return msg
+        case let .responseTooLarge(limit):
+            return "HTTP response exceeded \(limit) bytes."
         case .cancelled:
             return "Request was cancelled."
         }
@@ -129,6 +139,7 @@ public protocol HTTPTransport: Sendable {
 /// are never forwarded across origins.
 public final class URLSessionHTTPTransport: NSObject, HTTPTransport, URLSessionTaskDelegate, @unchecked Sendable {
     private let session: URLSession
+    private let delegateProxy: NoRedirectDelegate
 
     public override init() {
         let config = URLSessionConfiguration.ephemeral
@@ -141,6 +152,7 @@ public final class URLSessionHTTPTransport: NSObject, HTTPTransport, URLSessionT
         config.waitsForConnectivity = false
         #endif
         let delegate = NoRedirectDelegate()
+        self.delegateProxy = delegate
         self.session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         super.init()
     }
@@ -157,9 +169,16 @@ public final class URLSessionHTTPTransport: NSObject, HTTPTransport, URLSessionT
         )
         urlRequest.httpMethod = request.method.rawValue
         urlRequest.httpShouldHandleCookies = false
+        #if canImport(Darwin)
+        urlRequest.allowsConstrainedNetworkAccess = request.allowsConstrainedNetworkAccess
+        #endif
         urlRequest.httpBody = request.body
         for (name, value) in request.headers {
             urlRequest.setValue(value, forHTTPHeaderField: name)
+        }
+
+        if let maxBytes = request.maxResponseBytes {
+            return try await sendBounded(urlRequest, maxBytes: maxBytes)
         }
 
         let box = TaskBox()
@@ -175,17 +194,7 @@ public final class URLSessionHTTPTransport: NSObject, HTTPTransport, URLSessionT
                         continuation.resume(throwing: HTTPTransportError.network("Invalid HTTP response."))
                         return
                     }
-                    var headers: [String: String] = [:]
-                    for (rawKey, rawVal) in http.allHeaderFields {
-                        if let key = rawKey as? String {
-                            headers[key.lowercased()] = String(describing: rawVal)
-                        }
-                    }
-                    continuation.resume(returning: HTTPResponse(
-                        statusCode: http.statusCode,
-                        headers: headers,
-                        body: data ?? Data()
-                    ))
+                    continuation.resume(returning: Self.makeResponse(http: http, body: data ?? Data()))
                 }
                 if !box.store(dataTask) {
                     if box.claimCompletion() {
@@ -201,7 +210,65 @@ public final class URLSessionHTTPTransport: NSObject, HTTPTransport, URLSessionT
         }
     }
 
-    private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private func sendBounded(_ urlRequest: URLRequest, maxBytes: Int) async throws -> HTTPResponse {
+        let box = TaskBox()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let dataTask = session.dataTask(with: urlRequest)
+                delegateProxy.register(taskId: dataTask.taskIdentifier, maxBytes: maxBytes) { result in
+                    guard box.claimCompletion() else { return }
+                    continuation.resume(with: result)
+                }
+                if !box.store(dataTask) {
+                    delegateProxy.finish(taskId: dataTask.taskIdentifier, result: .failure(.cancelled))
+                    dataTask.cancel()
+                    return
+                }
+                dataTask.resume()
+            }
+        } onCancel: {
+            box.cancel()
+        }
+    }
+
+    private static func makeResponse(http: HTTPURLResponse, body: Data) -> HTTPResponse {
+        var headers: [String: String] = [:]
+        for (rawKey, rawVal) in http.allHeaderFields {
+            if let key = rawKey as? String {
+                headers[key.lowercased()] = String(describing: rawVal)
+            }
+        }
+        return HTTPResponse(statusCode: http.statusCode, headers: headers, body: body)
+    }
+
+    private final class NoRedirectDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private struct BoundedEntry {
+            let maxBytes: Int
+            var response: HTTPURLResponse?
+            var buffer = Data()
+            let completion: (Result<HTTPResponse, HTTPTransportError>) -> Void
+        }
+
+        private let lock = NSLock()
+        private var entries: [Int: BoundedEntry] = [:]
+
+        func register(
+            taskId: Int,
+            maxBytes: Int,
+            completion: @escaping (Result<HTTPResponse, HTTPTransportError>) -> Void
+        ) {
+            lock.lock()
+            entries[taskId] = BoundedEntry(maxBytes: maxBytes, completion: completion)
+            lock.unlock()
+        }
+
+        func finish(taskId: Int, result: Result<HTTPResponse, HTTPTransportError>) {
+            lock.lock()
+            let entry = entries.removeValue(forKey: taskId)
+            lock.unlock()
+            entry?.completion(result)
+        }
+
         func urlSession(
             _ session: URLSession,
             task: URLSessionTask,
@@ -210,6 +277,72 @@ public final class URLSessionHTTPTransport: NSObject, HTTPTransport, URLSessionT
             completionHandler: @escaping (URLRequest?) -> Void
         ) {
             completionHandler(nil)
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            dataTask: URLSessionDataTask,
+            didReceive response: URLResponse,
+            completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+        ) {
+            guard let http = response as? HTTPURLResponse else {
+                finish(taskId: dataTask.taskIdentifier, result: .failure(.network("Invalid HTTP response.")))
+                completionHandler(.cancel)
+                return
+            }
+            lock.lock()
+            guard var entry = entries[dataTask.taskIdentifier] else {
+                lock.unlock()
+                completionHandler(.cancel)
+                return
+            }
+            if http.expectedContentLength > Int64(entry.maxBytes) {
+                entries.removeValue(forKey: dataTask.taskIdentifier)
+                lock.unlock()
+                entry.completion(.failure(.responseTooLarge(entry.maxBytes)))
+                completionHandler(.cancel)
+                return
+            }
+            entry.response = http
+            entries[dataTask.taskIdentifier] = entry
+            lock.unlock()
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            lock.lock()
+            guard var entry = entries[dataTask.taskIdentifier] else {
+                lock.unlock()
+                return
+            }
+            if entry.buffer.count + data.count > entry.maxBytes {
+                entries.removeValue(forKey: dataTask.taskIdentifier)
+                lock.unlock()
+                dataTask.cancel()
+                entry.completion(.failure(.responseTooLarge(entry.maxBytes)))
+                return
+            }
+            entry.buffer.append(data)
+            entries[dataTask.taskIdentifier] = entry
+            lock.unlock()
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            lock.lock()
+            guard let entry = entries.removeValue(forKey: task.taskIdentifier) else {
+                lock.unlock()
+                return
+            }
+            lock.unlock()
+            if let error {
+                entry.completion(.failure(HTTPTransportError.classify(error)))
+                return
+            }
+            guard let http = entry.response ?? (task.response as? HTTPURLResponse) else {
+                entry.completion(.failure(.network("Invalid HTTP response.")))
+                return
+            }
+            entry.completion(.success(URLSessionHTTPTransport.makeResponse(http: http, body: entry.buffer)))
         }
     }
 
@@ -284,10 +417,12 @@ public struct DiscoveryPush: Equatable, Sendable {
 
 /// Unauthenticated discovery handshake from `GET /.well-known/impromptu` or `GET /api/hello` (§3.1).
 public struct DiscoveryHandshake: Equatable, Sendable {
+    public let role: String?
     public let instanceId: String
     public let displayName: String?
     public let protocolVersion: Int
     public let minProtocolVersion: Int
+    public let storeApiPrefix: String?
     public let uiVersion: String
     public let assetManifestHash: String
     public let schemaVersion: Int64
@@ -305,7 +440,9 @@ public struct DiscoveryHandshake: Equatable, Sendable {
             minProtocolVersion: minProtocolVersion,
             uiVersion: uiVersion,
             authModes: authModes,
-            capabilities: capabilities
+            capabilities: capabilities,
+            role: role,
+            storeApiPrefix: storeApiPrefix
         )
     }
 
@@ -316,8 +453,18 @@ public struct DiscoveryHandshake: Equatable, Sendable {
         )
     }
 
+    /// Same-origin `StaticUiHost` proxied store mount (`/stores/<storeId>`), or `""` for direct/legacy hosts.
+    public var storeMountPrefix: String {
+        StoreHttpProtocol.proxiedStoreMountPrefix(fromStoreApiPrefix: storeApiPrefix)
+    }
+
+    /// True when the instance speaks Direct-Store `/api/v1/*` (standalone `store_http` or `StaticUiHost` proxy).
+    public var isDirectStore: Bool {
+        storeApiPrefix != nil || role == "store" || role == "ui"
+    }
+
     public func toJSONValue() -> JSONValue {
-        .object([
+        var obj: [String: JSONValue] = [
             "service": .string(ImpromptuConstants.serviceName),
             "instance_id": .string(instanceId),
             "display_name": displayName.map(JSONValue.string) ?? .null,
@@ -333,7 +480,14 @@ public struct DiscoveryHandshake: Equatable, Sendable {
             "limits": limits.toJSONValue(),
             "push": push.toJSONValue(),
             "oidc": oidc.map(JSONValue.object) ?? .null,
-        ])
+        ]
+        if let role, !role.isEmpty {
+            obj["role"] = .string(role)
+        }
+        if let storeApiPrefix, !storeApiPrefix.isEmpty {
+            obj["store_api_prefix"] = .string(storeApiPrefix)
+        }
+        return .object(obj)
     }
 
     public static func parse(data: Data) -> Result<DiscoveryHandshake, DiscoveryParseError> {
@@ -421,11 +575,34 @@ public struct DiscoveryHandshake: Equatable, Sendable {
         } else {
             oidc = nil
         }
+        let role: String?
+        if let rawRole = obj["role"], !rawRole.isNull {
+            guard let str = rawRole.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !str.isEmpty else {
+                return .failure(DiscoveryParseError("Discovery role must be a non-empty string or null."))
+            }
+            role = str
+        } else {
+            role = nil
+        }
+        let storeApiPrefix: String?
+        if let rawPrefix = obj["store_api_prefix"], !rawPrefix.isNull {
+            guard let str = rawPrefix.stringValue,
+                  str.hasPrefix("/"),
+                  let norm = try? NormalizedServerURL.normalizeBasePath(str),
+                  !norm.isEmpty else {
+                return .failure(DiscoveryParseError("Discovery store_api_prefix is invalid."))
+            }
+            storeApiPrefix = norm
+        } else {
+            storeApiPrefix = nil
+        }
         return .success(DiscoveryHandshake(
+            role: role,
             instanceId: instanceId,
             displayName: displayName,
             protocolVersion: Int(protoRaw),
             minProtocolVersion: Int(minProtoRaw),
+            storeApiPrefix: storeApiPrefix,
             uiVersion: uiVersion,
             assetManifestHash: manifestHash,
             schemaVersion: schemaVersion,
@@ -456,7 +633,7 @@ public struct DiscoveryParseError: Error, Equatable, Sendable {
     public init(_ message: String) { self.message = message }
 }
 
-/// Protocol version-skew check against `[APP_MIN_PROTO, APP_MAX_PROTO]` (`[1, 1]`, §3.4).
+/// Protocol version-skew check against `[APP_MIN_PROTO, APP_MAX_PROTO]` (`[1, 2]`, §3.4).
 public enum ProtocolCompatibility: Equatable, Sendable {
     case compatible(negotiatedVersion: Int)
     case serverTooOld
@@ -581,6 +758,26 @@ public struct PairExchangeResult: Equatable, Sendable {
     public let instanceId: String
     public let principal: String
     public let scopes: [String]
+    public let identityChanged: Bool
+    public let deviceChanged: Bool
+
+    public init(
+        pairingId: String,
+        deviceId: String,
+        instanceId: String,
+        principal: String,
+        scopes: [String],
+        identityChanged: Bool = false,
+        deviceChanged: Bool = false
+    ) {
+        self.pairingId = pairingId
+        self.deviceId = deviceId
+        self.instanceId = instanceId
+        self.principal = principal
+        self.scopes = scopes
+        self.identityChanged = identityChanged
+        self.deviceChanged = deviceChanged
+    }
 
     public func toJSONValue() -> JSONValue {
         .object([
@@ -589,6 +786,8 @@ public struct PairExchangeResult: Equatable, Sendable {
             "instanceId": .string(instanceId),
             "principal": .string(principal),
             "scopes": .array(scopes.map(JSONValue.string)),
+            "identityChanged": .bool(identityChanged),
+            "deviceChanged": .bool(deviceChanged),
         ])
     }
 }
@@ -857,7 +1056,8 @@ public struct ImpromptuAPIClient: Sendable {
     }
 
     /// Probes `<base>/.well-known/impromptu`, falling back to `<base>/api/hello` on `404`,
-    /// and `/readyz` on double-`404` to detect pre-M1 legacy servers (§3.1, §3.4).
+    /// following a single same-origin `StaticUiHost` (`role: "ui"`) `/stores/<id>` mount when
+    /// advertised, and checking `/readyz` on double-`404` to detect pre-M1 legacy servers (§3.1, §3.4).
     public func probeServer(
         rawBaseURL: String,
         timeoutMs: Int? = nil,
@@ -883,9 +1083,27 @@ public struct ImpromptuAPIClient: Sendable {
         var headers = PairingCredentials.sanitizeProxyHeaders(proxyHeaders)
         headers["Accept"] = "application/json"
 
+        return await probeResolvedServer(
+            serverURL: serverURL,
+            reportedBaseURL: baseURL,
+            endpointPrefix: "",
+            headers: headers,
+            timeoutSeconds: timeoutSeconds,
+            allowUIStoreHop: true
+        )
+    }
+
+    private func probeResolvedServer(
+        serverURL: NormalizedServerURL,
+        reportedBaseURL: String,
+        endpointPrefix: String,
+        headers: [String: String],
+        timeoutSeconds: TimeInterval,
+        allowUIStoreHop: Bool
+    ) async -> ServerProbeResult {
         for suffix in ["/.well-known/impromptu", "/api/hello"] {
-            guard let url = serverURL.endpointURL(suffix) else {
-                return .unreachable(baseURL: baseURL, error: "Malformed discovery URL.", tlsFailed: false, isTransportFailure: false)
+            guard let url = serverURL.endpointURL("\(endpointPrefix)\(suffix)") else {
+                return .unreachable(baseURL: reportedBaseURL, error: "Malformed discovery URL.", tlsFailed: false, isTransportFailure: false)
             }
             let response: HTTPResponse
             do {
@@ -893,12 +1111,13 @@ public struct ImpromptuAPIClient: Sendable {
                     url: url,
                     method: .get,
                     headers: headers,
-                    timeoutSeconds: timeoutSeconds
+                    timeoutSeconds: timeoutSeconds,
+                    maxResponseBytes: ImpromptuConstants.maxEnvelopeBytes
                 ))
             } catch {
                 let classified = HTTPTransportError.classify(error)
                 return .unreachable(
-                    baseURL: baseURL,
+                    baseURL: reportedBaseURL,
                     error: classified.description,
                     tlsFailed: classified.isTLSFailure,
                     isTransportFailure: !classified.isTLSFailure
@@ -908,7 +1127,7 @@ public struct ImpromptuAPIClient: Sendable {
             if Self.redirectStatuses.contains(response.statusCode) {
                 let loc = response.header("location")?.trimmingCharacters(in: .whitespacesAndNewlines)
                 return .ssoRequired(
-                    baseURL: baseURL,
+                    baseURL: reportedBaseURL,
                     httpStatus: response.statusCode,
                     location: (loc?.isEmpty == false) ? loc : nil
                 )
@@ -918,29 +1137,56 @@ public struct ImpromptuAPIClient: Sendable {
             }
             if (500...599).contains(response.statusCode) {
                 return .unreachable(
-                    baseURL: baseURL,
+                    baseURL: reportedBaseURL,
                     error: "Discovery endpoint returned HTTP \(response.statusCode).",
                     tlsFailed: false,
                     isTransportFailure: false
                 )
             }
             if Self.isHTMLResponse(response) {
-                return .ssoRequired(baseURL: baseURL, httpStatus: response.statusCode, location: nil)
+                return .ssoRequired(baseURL: reportedBaseURL, httpStatus: response.statusCode, location: nil)
             }
             if response.statusCode != 200 {
                 return .unreachable(
-                    baseURL: baseURL,
+                    baseURL: reportedBaseURL,
                     error: "Discovery endpoint returned HTTP \(response.statusCode).",
                     tlsFailed: false,
                     isTransportFailure: false
                 )
             }
+            if let uiHelloResult = Self.parseStaticUIHostHello(data: response.body, serverURL: serverURL) {
+                guard allowUIStoreHop else {
+                    return .unreachable(
+                        baseURL: reportedBaseURL,
+                        error: "Proxied store returned a nested UI host discovery response.",
+                        tlsFailed: false,
+                        isTransportFailure: false
+                    )
+                }
+                switch uiHelloResult {
+                case let .failure(err):
+                    return .unreachable(
+                        baseURL: reportedBaseURL,
+                        error: err.message,
+                        tlsFailed: false,
+                        isTransportFailure: false
+                    )
+                case let .success(uiHello):
+                    return await probeStaticUIHostStore(
+                        uiHello: uiHello,
+                        serverURL: serverURL,
+                        reportedBaseURL: reportedBaseURL,
+                        headers: headers,
+                        timeoutSeconds: timeoutSeconds
+                    )
+                }
+            }
             switch DiscoveryHandshake.parse(data: response.body) {
             case let .success(handshake):
-                return .ok(baseURL: baseURL, handshake: handshake)
+                return .ok(baseURL: reportedBaseURL, handshake: handshake)
             case let .failure(parseErr):
                 return .unreachable(
-                    baseURL: baseURL,
+                    baseURL: reportedBaseURL,
                     error: parseErr.message,
                     tlsFailed: false,
                     isTransportFailure: false
@@ -948,8 +1194,8 @@ public struct ImpromptuAPIClient: Sendable {
             }
         }
 
-        // Both discovery paths returned 404: check /readyz for a pre-M1 legacy server (specs/mobile-native.md).
-        if let readyURL = serverURL.endpointURL("/readyz") {
+        // Only probe /readyz for pre-M1 legacy detection on the top-level host, never on /stores/<id>.
+        if allowUIStoreHop, let readyURL = serverURL.endpointURL("/readyz") {
             do {
                 let ready = try await transport.send(HTTPRequest(
                     url: readyURL,
@@ -959,15 +1205,15 @@ public struct ImpromptuAPIClient: Sendable {
                 ))
                 if Self.redirectStatuses.contains(ready.statusCode) {
                     let loc = ready.header("location")?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    return .ssoRequired(baseURL: baseURL, httpStatus: ready.statusCode, location: loc)
+                    return .ssoRequired(baseURL: reportedBaseURL, httpStatus: ready.statusCode, location: loc)
                 }
                 if ready.statusCode == 200 && !Self.isHTMLResponse(ready) {
-                    return .legacy(baseURL: baseURL, httpStatus: 404)
+                    return .legacy(baseURL: reportedBaseURL, httpStatus: 404)
                 }
             } catch {
                 let classified = HTTPTransportError.classify(error)
                 return .unreachable(
-                    baseURL: baseURL,
+                    baseURL: reportedBaseURL,
                     error: classified.description,
                     tlsFailed: classified.isTLSFailure,
                     isTransportFailure: !classified.isTLSFailure
@@ -975,23 +1221,327 @@ public struct ImpromptuAPIClient: Sendable {
             }
         }
         return .unreachable(
-            baseURL: baseURL,
+            baseURL: reportedBaseURL,
             error: "Discovery endpoint returned HTTP 404.",
             tlsFailed: false,
             isTransportFailure: false
         )
     }
 
-    /// Calls `POST /api/auth/pair/exchange` and verifies `instance_id == expectedInstanceId`.
+    private func probeStaticUIHostStore(
+        uiHello: StaticUIHostHello,
+        serverURL: NormalizedServerURL,
+        reportedBaseURL: String,
+        headers: [String: String],
+        timeoutSeconds: TimeInterval
+    ) async -> ServerProbeResult {
+        guard !uiHello.proxiedStoreIds.isEmpty else {
+            let reason = uiHello.hasExternalStores
+                ? "UI host exposes only cross-origin direct stores; enter the Store URL directly."
+                : "UI host has no configured stores."
+            return .unreachable(
+                baseURL: reportedBaseURL,
+                error: reason,
+                tlsFailed: false,
+                isTransportFailure: false
+            )
+        }
+
+        var preferred = uiHello.preferredStoreId
+        if preferred == nil && (uiHello.proxiedStoreIds.count > 1 || uiHello.hasExternalStores) {
+            switch await fetchSameOriginConfigPreferredStore(
+                serverURL: serverURL,
+                headers: headers,
+                timeoutSeconds: timeoutSeconds
+            ) {
+            case let .success(configPreferred):
+                preferred = configPreferred
+            case let .failure(err):
+                return .unreachable(
+                    baseURL: reportedBaseURL,
+                    error: err.message,
+                    tlsFailed: false,
+                    isTransportFailure: false
+                )
+            }
+        }
+
+        let selectedStoreId: String
+        if let preferred {
+            guard uiHello.proxiedStoreIds.contains(preferred) else {
+                let reason = uiHello.externalStoreIds.contains(preferred)
+                    ? "UI host default store '\(preferred)' is cross-origin; enter the Store URL directly."
+                    : "UI host default store '\(preferred)' is not an active same-origin store."
+                return .unreachable(
+                    baseURL: reportedBaseURL,
+                    error: reason,
+                    tlsFailed: false,
+                    isTransportFailure: false
+                )
+            }
+            selectedStoreId = preferred
+        } else if uiHello.proxiedStoreIds.contains("default") {
+            selectedStoreId = "default"
+        } else {
+            selectedStoreId = uiHello.proxiedStoreIds[0]
+        }
+
+        let storeProbe = await probeResolvedServer(
+            serverURL: serverURL,
+            reportedBaseURL: reportedBaseURL,
+            endpointPrefix: "/stores/\(selectedStoreId)",
+            headers: headers,
+            timeoutSeconds: timeoutSeconds,
+            allowUIStoreHop: false
+        )
+        guard case let .ok(_, storeHandshake) = storeProbe else {
+            return storeProbe
+        }
+        let innerPrefix = storeHandshake.storeApiPrefix ?? StoreHttpProtocol.apiPrefix
+        guard let proxiedPrefix = StoreHttpProtocol.storeApiPrefix(
+            forProxiedStoreId: selectedStoreId,
+            innerPrefix: innerPrefix
+        ) else {
+            return .unreachable(
+                baseURL: reportedBaseURL,
+                error: "Proxied store advertised an invalid store_api_prefix.",
+                tlsFailed: false,
+                isTransportFailure: false
+            )
+        }
+        let merged = DiscoveryHandshake(
+            role: storeHandshake.role ?? "store",
+            instanceId: storeHandshake.instanceId,
+            displayName: storeHandshake.displayName,
+            protocolVersion: storeHandshake.protocolVersion,
+            minProtocolVersion: storeHandshake.minProtocolVersion,
+            storeApiPrefix: proxiedPrefix,
+            uiVersion: storeHandshake.uiVersion == "none" ? uiHello.uiVersion : storeHandshake.uiVersion,
+            assetManifestHash: storeHandshake.assetManifestHash == "none"
+                ? uiHello.assetManifestHash
+                : storeHandshake.assetManifestHash,
+            schemaVersion: storeHandshake.schemaVersion,
+            minClientSchema: storeHandshake.minClientSchema,
+            basePath: uiHello.basePath,
+            authModes: storeHandshake.authModes,
+            capabilities: storeHandshake.capabilities,
+            limits: storeHandshake.limits,
+            push: storeHandshake.push,
+            oidc: Self.rewriteProxiedStoreOIDC(
+                storeHandshake.oidc,
+                hostBasePath: uiHello.basePath,
+                storeId: selectedStoreId
+            )
+        )
+        return .ok(baseURL: reportedBaseURL, handshake: merged)
+    }
+
+    private func fetchSameOriginConfigPreferredStore(
+        serverURL: NormalizedServerURL,
+        headers: [String: String],
+        timeoutSeconds: TimeInterval
+    ) async -> Result<String?, DiscoveryParseError> {
+        guard let configURL = serverURL.endpointURL("/config.json") else {
+            return .success(nil)
+        }
+        guard let response = try? await transport.send(HTTPRequest(
+            url: configURL,
+            method: .get,
+            headers: headers,
+            timeoutSeconds: timeoutSeconds,
+            maxResponseBytes: ImpromptuConstants.maxEnvelopeBytes
+        )) else {
+            return .success(nil)
+        }
+        if response.statusCode == 404 || response.statusCode == 204 {
+            return .success(nil)
+        }
+        if Self.redirectStatuses.contains(response.statusCode) || response.statusCode != 200 || Self.isHTMLResponse(response) {
+            return .failure(DiscoveryParseError("UI host /config.json returned HTTP \(response.statusCode)."))
+        }
+        guard let json = try? JSONValue.parse(
+            data: response.body,
+            maxBytes: ImpromptuConstants.maxEnvelopeBytes,
+            maxDepth: ImpromptuConstants.maxEnvelopeDepth,
+            rejectTier1Keys: true
+        ),
+        let obj = json.objectValue else {
+            return .failure(DiscoveryParseError("UI host /config.json is not a valid JSON object."))
+        }
+        return Self.extractPreferredStoreId(from: obj)
+    }
+
+    private struct StaticUIHostHello {
+        let uiVersion: String
+        let assetManifestHash: String
+        let basePath: String
+        let proxiedStoreIds: [String]
+        let externalStoreIds: [String]
+        let preferredStoreId: String?
+
+        var hasExternalStores: Bool { !externalStoreIds.isEmpty }
+    }
+
+    private static func parseStaticUIHostHello(
+        data: Data,
+        serverURL: NormalizedServerURL
+    ) -> Result<StaticUIHostHello, DiscoveryParseError>? {
+        guard let json = try? JSONValue.parse(
+            data: data,
+            maxBytes: ImpromptuConstants.maxEnvelopeBytes,
+            maxDepth: ImpromptuConstants.maxEnvelopeDepth,
+            rejectTier1Keys: true
+        ),
+        let obj = json.objectValue,
+        obj["service"]?.stringValue == ImpromptuConstants.serviceName,
+        obj["role"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) == "ui",
+        (obj["instance_id"] == nil || obj["instance_id"]?.isNull == true) else {
+            return nil
+        }
+        guard let protoRaw = obj["protocol_version"]?.safeInt64Value,
+              protoRaw >= 0, protoRaw <= Int64(Int32.max),
+              let minProtoRaw = obj["min_protocol_version"]?.safeInt64Value,
+              minProtoRaw >= 0, minProtoRaw <= Int64(Int32.max),
+              ProtocolCompatibility.evaluate(
+                  protocolVersion: Int(protoRaw),
+                  minProtocolVersion: Int(minProtoRaw)
+              ).isCompatible else {
+            return .failure(DiscoveryParseError("UI host protocol version is incompatible."))
+        }
+        guard let rawUI = obj["ui_version"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawUI.isEmpty,
+              let rawHash = obj["asset_manifest_hash"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawHash.isEmpty else {
+            return .failure(DiscoveryParseError("UI host ui_version or asset_manifest_hash is missing."))
+        }
+        guard let rawBP = obj["base_path"]?.stringValue,
+              let basePath = try? NormalizedServerURL.normalizeBasePath(rawBP),
+              basePath == serverURL.basePath else {
+            return .failure(DiscoveryParseError("UI host base_path does not match requested URL."))
+        }
+        guard let rawStores = obj["stores"]?.arrayValue else {
+            return .failure(DiscoveryParseError("UI host stores list is missing."))
+        }
+        if rawStores.isEmpty {
+            return .failure(DiscoveryParseError("UI host has no configured stores."))
+        }
+        var seen = Set<String>()
+        var proxiedIds: [String] = []
+        var externalIds: [String] = []
+        for entry in rawStores {
+            guard let item = entry.objectValue,
+                  let storeId = item["id"]?.stringValue,
+                  StoreConnectionPool.isValidStoreId(storeId),
+                  seen.insert(storeId).inserted,
+                  let rawURL = item["url"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawURL.isEmpty else {
+                return .failure(DiscoveryParseError("UI host advertised an invalid store descriptor."))
+            }
+            let proxied: Bool
+            if let rawProxied = item["proxied"], !rawProxied.isNull {
+                guard let flag = rawProxied.boolValue else {
+                    return .failure(DiscoveryParseError("UI host store proxied flag must be a boolean."))
+                }
+                proxied = flag
+            } else {
+                proxied = false
+            }
+            if proxied {
+                var cleanURL = rawURL
+                while cleanURL.count > 1 && cleanURL.hasSuffix("/") {
+                    cleanURL.removeLast()
+                }
+                let unprefixed = "/stores/\(storeId)"
+                let prefixed = basePath.isEmpty ? unprefixed : "\(basePath)\(unprefixed)"
+                guard cleanURL == prefixed || cleanURL == unprefixed else {
+                    return .failure(DiscoveryParseError("UI host proxied store '\(storeId)' URL must match '\(prefixed)'."))
+                }
+                proxiedIds.append(storeId)
+            } else {
+                guard !rawURL.hasPrefix("/"),
+                      (try? NormalizedServerURL.parse(rawURL, requireExplicitScheme: true)) != nil else {
+                    return .failure(DiscoveryParseError("UI host direct store '\(storeId)' URL is invalid."))
+                }
+                externalIds.append(storeId)
+            }
+        }
+        switch extractPreferredStoreId(from: obj) {
+        case let .failure(err):
+            return .failure(err)
+        case let .success(preferred):
+            return .success(StaticUIHostHello(
+                uiVersion: rawUI,
+                assetManifestHash: rawHash,
+                basePath: basePath,
+                proxiedStoreIds: proxiedIds,
+                externalStoreIds: externalIds,
+                preferredStoreId: preferred
+            ))
+        }
+    }
+
+    private static func extractPreferredStoreId(
+        from obj: [String: JSONValue]
+    ) -> Result<String?, DiscoveryParseError> {
+        var resolved: String?
+        if let rawDefault = (obj["default_store"] ?? obj["defaultStore"]), !rawDefault.isNull {
+            guard let str = rawDefault.stringValue, StoreConnectionPool.isValidStoreId(str) else {
+                return .failure(DiscoveryParseError("UI host default_store is invalid."))
+            }
+            resolved = str
+        }
+        if let rawActive = (obj["active_store_id"] ?? obj["activeStoreId"]), !rawActive.isNull {
+            guard let str = rawActive.stringValue, StoreConnectionPool.isValidStoreId(str) else {
+                return .failure(DiscoveryParseError("UI host active_store_id is invalid."))
+            }
+            resolved = str
+        }
+        return .success(resolved)
+    }
+
+    private static func rewriteProxiedStoreOIDC(
+        _ oidc: [String: JSONValue]?,
+        hostBasePath: String,
+        storeId: String
+    ) -> [String: JSONValue]? {
+        guard var out = oidc else { return nil }
+        let mount = "/stores/\(storeId)"
+        let fullMount = hostBasePath.isEmpty ? mount : "\(hostBasePath)\(mount)"
+        for key in ["start_endpoint", "callback_endpoint", "exchange_endpoint", "authorization_endpoint"] {
+            guard let raw = out[key]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  raw.hasPrefix("/"),
+                  !raw.hasPrefix("//") else {
+                continue
+            }
+            let pathPart = raw.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? raw
+            if pathPart == fullMount || pathPart.hasPrefix(fullMount + "/") {
+                continue
+            }
+            if !hostBasePath.isEmpty && (pathPart == mount || pathPart.hasPrefix(mount + "/")) {
+                out[key] = .string("\(hostBasePath)\(raw)")
+            } else if !hostBasePath.isEmpty && pathPart.hasPrefix(hostBasePath + "/") {
+                let tail = String(raw.dropFirst(hostBasePath.count))
+                out[key] = .string("\(fullMount)\(tail)")
+            } else {
+                out[key] = .string("\(fullMount)\(raw)")
+            }
+        }
+        return out
+    }
+
+    /// Calls `POST <storeMount>/api/auth/pair/exchange` (falling back to
+    /// `POST <storeMount>/api/v1/auth/pair/exchange` on `404`) and verifies
+    /// `instance_id == expectedInstanceId`.
     public func exchangePairing(
         serverURL: NormalizedServerURL,
         expectedInstanceId: String,
         code: String,
         deviceLabel: String,
-        proxyHeaders: [String: String] = [:]
+        proxyHeaders: [String: String] = [:],
+        storeMountPrefix: String? = nil
     ) async throws -> TokenPairResponse {
-        guard let url = serverURL.endpointURL("/api/auth/pair/exchange") else {
-            throw PairExchangeError(.networkError, message: "Malformed pairing URL.")
+        guard let mount = StoreHttpProtocol.normalizeProxiedStoreMountPrefix(storeMountPrefix) else {
+            throw PairExchangeError(.networkError, message: "Malformed store mount prefix.")
         }
         var payload: [String: JSONValue] = [
             "code": .string(code),
@@ -1008,20 +1558,35 @@ public struct ImpromptuAPIClient: Sendable {
         headers["Content-Type"] = "application/json"
         headers["Accept"] = "application/json"
 
-        let response: HTTPResponse
-        do {
-            response = try await transport.send(HTTPRequest(
-                url: url,
-                method: .post,
-                headers: headers,
-                body: body,
-                timeoutSeconds: Double(ImpromptuConstants.defaultAuthTimeoutMs) / 1_000.0
-            ))
-        } catch {
-            let classified = HTTPTransportError.classify(error)
-            throw PairExchangeError(classified.isTLSFailure ? .tlsFailed : .networkError, message: classified.description)
+        let paths = ["\(mount)/api/auth/pair/exchange", "\(mount)/api/v1/auth/pair/exchange"]
+        var lastResponse: HTTPResponse?
+        for (idx, path) in paths.enumerated() {
+            guard let url = serverURL.endpointURL(path) else {
+                throw PairExchangeError(.networkError, message: "Malformed pairing URL.")
+            }
+            let response: HTTPResponse
+            do {
+                response = try await transport.send(HTTPRequest(
+                    url: url,
+                    method: .post,
+                    headers: headers,
+                    body: body,
+                    timeoutSeconds: Double(ImpromptuConstants.defaultAuthTimeoutMs) / 1_000.0
+                ))
+            } catch {
+                let classified = HTTPTransportError.classify(error)
+                throw PairExchangeError(classified.isTLSFailure ? .tlsFailed : .networkError, message: classified.description)
+            }
+            lastResponse = response
+            if response.statusCode == 404 && idx == 0 {
+                continue
+            }
+            break
         }
 
+        guard let response = lastResponse else {
+            throw PairExchangeError(.networkError, message: "Could not complete pairing with the server.")
+        }
         guard response.statusCode == 200 else {
             let code = Self.classifyPairHTTPError(status: response.statusCode, body: response.body)
             throw PairExchangeError(code)
@@ -1035,7 +1600,7 @@ public struct ImpromptuAPIClient: Sendable {
         return pair
     }
 
-    /// Calls `POST /api/auth/oidc/exchange` after `ASWebAuthenticationSession` PKCE callback (§4.3).
+    /// Calls `POST <storeMount>/api/auth/oidc/exchange` after `ASWebAuthenticationSession` PKCE callback (§4.3).
     public func exchangeOIDCCode(
         serverURL: NormalizedServerURL,
         expectedInstanceId: String?,
@@ -1043,9 +1608,11 @@ public struct ImpromptuAPIClient: Sendable {
         codeVerifier: String,
         redirectURI: String,
         deviceLabel: String,
-        proxyHeaders: [String: String] = [:]
+        proxyHeaders: [String: String] = [:],
+        storeMountPrefix: String? = nil
     ) async throws -> TokenPairResponse {
-        guard let url = serverURL.endpointURL("/api/auth/oidc/exchange") else {
+        guard let mount = StoreHttpProtocol.normalizeProxiedStoreMountPrefix(storeMountPrefix),
+              let url = serverURL.endpointURL("\(mount)/api/auth/oidc/exchange") else {
             throw AuthError.invalidResponse("Malformed OIDC exchange URL.")
         }
         let payload = JSONValue.object([
@@ -1083,14 +1650,17 @@ public struct ImpromptuAPIClient: Sendable {
         return pair
     }
 
-    /// Calls `POST /api/auth/token` with `grant_type=refresh_token` (§4.2).
+    /// Calls `POST <storeMount>/api/auth/token` with `grant_type=refresh_token` (§4.2).
     public func refreshToken(
         serverURL: NormalizedServerURL,
         expectedInstanceId: String,
         refreshToken: String,
-        proxyHeaders: [String: String] = [:]
+        proxyHeaders: [String: String] = [:],
+        timeoutSeconds: TimeInterval? = nil,
+        storeMountPrefix: String? = nil
     ) async throws -> TokenPairResponse {
-        guard let url = serverURL.endpointURL("/api/auth/token") else {
+        guard let mount = StoreHttpProtocol.normalizeProxiedStoreMountPrefix(storeMountPrefix),
+              let url = serverURL.endpointURL("\(mount)/api/auth/token") else {
             throw AuthError.invalidResponse("Malformed token refresh URL.")
         }
         let payload = JSONValue.object([
@@ -1111,7 +1681,8 @@ public struct ImpromptuAPIClient: Sendable {
                 method: .post,
                 headers: headers,
                 body: body,
-                timeoutSeconds: Double(ImpromptuConstants.defaultAuthTimeoutMs) / 1_000.0
+                timeoutSeconds: timeoutSeconds ?? (Double(ImpromptuConstants.defaultAuthTimeoutMs) / 1_000.0),
+                maxResponseBytes: 64 * 1024
             ))
         } catch {
             let classified = HTTPTransportError.classify(error)
@@ -1144,15 +1715,17 @@ public struct ImpromptuAPIClient: Sendable {
         return pair
     }
 
-    /// Calls `POST /api/auth/session` with `Authorization: Bearer <access_token>` and extracts
+    /// Calls `POST <storeMount>/api/auth/session` with `Authorization: Bearer <access_token>` and extracts
     /// the 15-minute `HttpOnly` `imp_ui_session` cookie (§4.2).
     public func mintSession(
         serverURL: NormalizedServerURL,
         accessToken: String,
         nowMs: Int64,
-        proxyHeaders: [String: String] = [:]
+        proxyHeaders: [String: String] = [:],
+        storeMountPrefix: String? = nil
     ) async throws -> SessionMintResult {
-        guard let url = serverURL.endpointURL("/api/auth/session") else {
+        guard let mount = StoreHttpProtocol.normalizeProxiedStoreMountPrefix(storeMountPrefix),
+              let url = serverURL.endpointURL("\(mount)/api/auth/session") else {
             throw AuthError.invalidResponse("Malformed session URL.")
         }
         var headers = PairingCredentials.sanitizeProxyHeaders(proxyHeaders)
@@ -1230,19 +1803,21 @@ public struct ImpromptuAPIClient: Sendable {
         )
     }
 
-    /// Best-effort `DELETE /api/auth/devices/{device_id}` (2 s timeout, §3.5 & §4.2).
+    /// Best-effort `DELETE <storeMount>/api/auth/devices/{device_id}` (2 s timeout, §3.5 & §4.2).
     public func revokeDevice(
         serverURL: NormalizedServerURL,
         deviceId: String,
         accessToken: String,
-        proxyHeaders: [String: String] = [:]
+        proxyHeaders: [String: String] = [:],
+        storeMountPrefix: String? = nil
     ) async -> Bool {
         var allowed = CharacterSet.alphanumerics
         allowed.insert(charactersIn: "-._~")
-        guard !deviceId.isEmpty,
+        guard let mount = StoreHttpProtocol.normalizeProxiedStoreMountPrefix(storeMountPrefix),
+              !deviceId.isEmpty,
               !accessToken.isEmpty,
               let encodedId = deviceId.addingPercentEncoding(withAllowedCharacters: allowed),
-              let url = serverURL.endpointURL("/api/auth/devices/\(encodedId)") else {
+              let url = serverURL.endpointURL("\(mount)/api/auth/devices/\(encodedId)") else {
             return false
         }
         var headers = PairingCredentials.sanitizeProxyHeaders(proxyHeaders)
@@ -1261,19 +1836,59 @@ public struct ImpromptuAPIClient: Sendable {
         }
     }
 
-    /// Optional `POST /api/feedback` submission with `Idempotency-Key` (§5.4, §6).
+    /// Attachment payload uploaded to Direct-Store `/api/v1/blobs` during feedback submission.
+    public struct FeedbackBlobAttachment: Equatable, Sendable {
+        public let data: Data
+        public let filename: String
+        public let mimeType: String
+
+        public init(data: Data, filename: String, mimeType: String) {
+            self.data = data
+            self.filename = filename
+            self.mimeType = mimeType
+        }
+    }
+
+    /// Feedback submission targeting Direct-Store (`/api/v1/blobs` + `/api/v1/commit`) when
+    /// `useDirectStore == true`, legacy monolith `POST /api/feedback` when `useDirectStore == false`,
+    /// or `POST /api/feedback` with `404` fallback to Direct-Store when `useDirectStore == nil`.
+    /// Callers retrying the same `idempotencyKey` must pass the same `createdAtMs` to avoid `409 E_IDEMPOTENCY_MISMATCH`.
     public func submitFeedback(
         serverURL: NormalizedServerURL,
         accessToken: String,
         summary: String,
         idempotencyKey: String,
-        proxyHeaders: [String: String] = [:]
+        proxyHeaders: [String: String] = [:],
+        principal: String? = nil,
+        createdAtMs: Int64? = nil,
+        useDirectStore: Bool? = nil,
+        attachments: [FeedbackBlobAttachment] = [],
+        storeApiPrefix: String = StoreHttpProtocol.apiPrefix
     ) async -> Bool {
+        let trimmedSummary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let firstLine = trimmedSummary.split(whereSeparator: \.isNewline).first.map(String.init) ?? trimmedSummary
+        let titleCandidate = String(firstLine.prefix(120)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = titleCandidate.isEmpty ? "iOS companion report" : titleCandidate
+        let effectiveCreatedMs = createdAtMs ?? EpochClock.nowMs()
+
+        if useDirectStore == true {
+            return await submitFeedbackDirectStore(
+                serverURL: serverURL,
+                accessToken: accessToken,
+                title: title,
+                body: summary,
+                clientOpId: idempotencyKey,
+                createdAtMs: effectiveCreatedMs,
+                principal: principal,
+                proxyHeaders: proxyHeaders,
+                attachments: attachments,
+                storeApiPrefix: storeApiPrefix
+            )
+        }
+
         guard let url = serverURL.endpointURL("/api/feedback") else { return false }
-        let firstLine = summary.split(whereSeparator: \.isNewline).first.map(String.init) ?? summary
-        let title = String(firstLine.prefix(120))
         let payload = JSONValue.object([
-            "title": .string(title.isEmpty ? "iOS companion report" : title),
+            "title": .string(title),
             "body": .string(summary),
             "context": .object([
                 "source": .string("ios-companion"),
@@ -1294,10 +1909,173 @@ public struct ImpromptuAPIClient: Sendable {
                 body: body,
                 timeoutSeconds: Double(ImpromptuConstants.defaultAuthTimeoutMs) / 1_000.0
             ))
-            return (200...299).contains(response.statusCode)
+            if (200...299).contains(response.statusCode) {
+                return true
+            }
+            if useDirectStore == nil && (response.statusCode == 404 || response.statusCode == 405 || response.statusCode == 501) {
+                return await submitFeedbackDirectStore(
+                    serverURL: serverURL,
+                    accessToken: accessToken,
+                    title: title,
+                    body: summary,
+                    clientOpId: idempotencyKey,
+                    createdAtMs: effectiveCreatedMs,
+                    principal: principal,
+                    proxyHeaders: proxyHeaders,
+                    attachments: attachments,
+                    storeApiPrefix: storeApiPrefix
+                )
+            }
+            return false
         } catch {
             return false
         }
+    }
+
+    private func submitFeedbackDirectStore(
+        serverURL: NormalizedServerURL,
+        accessToken: String,
+        title: String,
+        body: String,
+        clientOpId: String,
+        createdAtMs: Int64,
+        principal: String?,
+        proxyHeaders: [String: String],
+        attachments: [FeedbackBlobAttachment],
+        storeApiPrefix: String
+    ) async -> Bool {
+        let prefix = (try? NormalizedServerURL.normalizeBasePath(storeApiPrefix))
+            .flatMap { $0.isEmpty ? nil : $0 } ?? StoreHttpProtocol.apiPrefix
+        guard let commitURL = serverURL.endpointURL("\(prefix)/commit") else {
+            return false
+        }
+        let baseHeaders = buildDirectStoreHeaders(
+            accessToken: accessToken,
+            principal: principal,
+            proxyHeaders: proxyHeaders
+        )
+
+        var uploadedAttachments: [JSONValue] = []
+        uploadedAttachments.reserveCapacity(attachments.count)
+        if !attachments.isEmpty {
+            guard let blobsURL = serverURL.endpointURL("\(prefix)/blobs") else {
+                return false
+            }
+            for item in attachments {
+                var blobHeaders = baseHeaders
+                blobHeaders["Content-Type"] = item.mimeType
+                blobHeaders["Accept"] = "application/json"
+                do {
+                    let resp = try await transport.send(HTTPRequest(
+                        url: blobsURL,
+                        method: .post,
+                        headers: blobHeaders,
+                        body: item.data,
+                        timeoutSeconds: Double(ImpromptuConstants.defaultAuthTimeoutMs) / 1_000.0
+                    ))
+                    guard (200...299).contains(resp.statusCode),
+                          let json = try? JSONValue.parse(data: resp.body, rejectTier1Keys: true),
+                          let obj = json.objectValue,
+                          let sha = (obj["sha256"]?.stringValue ?? obj["id"]?.stringValue),
+                          !sha.isEmpty else {
+                        return false
+                    }
+                    let mime = obj["mime_type"]?.stringValue ?? item.mimeType
+                    let sizeBytes = obj["size_bytes"]?.safeInt64Value ?? Int64(item.data.count)
+                    uploadedAttachments.append(.object([
+                        "blob_id": .string(sha),
+                        "filename": .string(item.filename),
+                        "mime_type": .string(mime),
+                        "size_bytes": .int(sizeBytes),
+                    ]))
+                } catch {
+                    return false
+                }
+            }
+        }
+
+        let context = JSONValue.object([
+            "source": .string("ios-companion"),
+            "app_version": .string(appVersion),
+        ])
+        let trimmedBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        var text = "**Feedback: \(title)**"
+        if !trimmedBody.isEmpty {
+            text += "\n\n\(trimmedBody)"
+        }
+        var tags: [JSONValue] = [
+            .string("feedback"),
+            .string("status:open"),
+            .string("feedback_record"),
+        ]
+        if !uploadedAttachments.isEmpty {
+            tags.append(.string("has-attachments"))
+        }
+
+        let nodeBody = JSONValue.object([
+            "title": .string(title),
+            "body": .string(body),
+            "text": .string(text),
+            "status": .string("open"),
+            "context": context,
+            "attachments": .array(uploadedAttachments),
+            "created_ms": .int(createdAtMs),
+            "updated_ms": .int(createdAtMs),
+        ])
+        var putNode: [String: JSONValue] = [
+            "id": .string("fb-\(clientOpId)"),
+            "tags": .array(tags),
+            "body": nodeBody,
+        ]
+        if let principal, !principal.isEmpty {
+            putNode["owner"] = .string(principal)
+        }
+        let commitPayload = JSONValue.object([
+            "client_op_id": .string(clientOpId),
+            "preconditions": .array([]),
+            "ops": .array([.object(["PutNode": .object(putNode)])]),
+        ])
+        guard let commitData = try? commitPayload.encodeData() else {
+            return false
+        }
+
+        var commitHeaders = baseHeaders
+        commitHeaders["Content-Type"] = "application/json"
+        commitHeaders["Accept"] = "application/json"
+
+        do {
+            let response = try await transport.send(HTTPRequest(
+                url: commitURL,
+                method: .post,
+                headers: commitHeaders,
+                body: commitData,
+                timeoutSeconds: Double(ImpromptuConstants.defaultAuthTimeoutMs) / 1_000.0
+            ))
+            guard (200...299).contains(response.statusCode),
+                  response.statusCode != 202,
+                  let obj = (try? JSONValue.parse(data: response.body, maxBytes: 64 * 1024, rejectTier1Keys: true))?.objectValue,
+                  let headSeq = (obj["head_seq"]?.safeInt64Value ?? obj["seq"]?.safeInt64Value),
+                  headSeq >= 0 else {
+                return false
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func buildDirectStoreHeaders(
+        accessToken: String,
+        principal: String?,
+        proxyHeaders: [String: String]
+    ) -> [String: String] {
+        var headers = PairingCredentials.sanitizeProxyHeaders(proxyHeaders)
+        headers["Authorization"] = "Bearer \(accessToken)"
+        headers[StoreHttpProtocol.protocolVersionHeader] = String(StoreHttpProtocol.protocolVersion)
+        if let principal, !principal.isEmpty {
+            headers[StoreHttpProtocol.principalHeader] = principal
+        }
+        return headers
     }
 
     /// Maps `POST /api/auth/pair/exchange` HTTP errors to canonical `PairErrorCode`s

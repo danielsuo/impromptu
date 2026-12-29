@@ -3,8 +3,14 @@
 // or pass overrides via environment variables to scripts/archive_testflight.sh.
 
 IMP_BUNDLE_IDENTIFIER = is.suo.impromptu
+IMP_APP_GROUP_IDENTIFIER = group.$(IMP_BUNDLE_IDENTIFIER)
 IMP_KEYCHAIN_SERVICE = $(IMP_BUNDLE_IDENTIFIER).pairing.v1
+IMP_PUSH_KEYCHAIN_SERVICE = $(IMP_BUNDLE_IDENTIFIER).push.v1
 IMP_DISPLAY_NAME = Impromptu
+
+// APNs entitlement environment. Xcode automatic signing rewrites `development` to
+// `production` when exporting an App Store Connect / TestFlight archive.
+IMP_APS_ENVIRONMENT = development
 
 // Default single-origin HTTPS OTA UI bundle channel (`specs/mobile-native.md` §2.6).
 // Uses the GitHub Pages custom domain directly so requests avoid `danielsuo.github.io`'s
@@ -15,7 +21,11 @@ IMP_URL_SCHEME_SEP = :/
 IMP_UI_BUNDLE_MANIFEST_URL = https$(IMP_URL_SCHEME_SEP)/www.danielsuo.com/impromptu/ui-bundle/ui-bundle-manifest.json
 IMP_UI_BUNDLE_PUBLIC_KEY_HEX =
 
-MARKETING_VERSION = 0.0.1748
+// Default stateless E2EE push relay base URL (specs/mobile-native.md).
+// Override via Config/Local.xcconfig or IMP_PUSH_RELAY_URL for self-hosted forks.
+IMP_PUSH_RELAY_URL = https$(IMP_URL_SCHEME_SEP)/push.impromptu.suo.is
+
+MARKETING_VERSION = 0.0.2445
 CURRENT_PROJECT_VERSION = 1
 
 IPHONEOS_DEPLOYMENT_TARGET = 17.5

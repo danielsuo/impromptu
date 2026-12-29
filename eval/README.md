@@ -313,10 +313,10 @@ recurring review-caught specification-vs-contract defects (`red` 0/4, `naive`
     envelopes, and fenced cursor advancement.
 -   `spec-04-spec-origins-and-protected-roots`: auditing every `derived_from`
     origin (including mid-flight follow-ups), new repo-root
-    `plugins/*/plugin.toml` schema-parity registration, and line-wrapped
+    `packages/*/plugin.toml` schema-parity registration, and line-wrapped
     zero-LOC `imp/` claims against exhaustive `imp/src/` structs and retired
     constants with brace-aware citations (paired with `verifiers/doctor.sh`
-    `#16a` `plugins/store/Cargo.toml` transport-dep and
+    `#16a` `packages/store/Cargo.toml` transport-dep and
     `settings_schema_parity_test.rs` disk-parity guards).
 
 ```bash
@@ -332,7 +332,7 @@ eval report ./spec_gap.jsonl
     `sha2`, `shlex`, `tempfile`, `tokio`, `toml`)
 -   Binary & tests: `:eval`, `:eval_test`, `:agency_calibration_test`,
     `:eval_unit_test`, `correctness_suite_test` (`eval/Cargo.toml` and
-    `plugins/flywheel:correctness_suite_test`), `safety_suite_test`
-    (`eval/Cargo.toml` and `plugins/flywheel:safety_suite_test`),
+    `packages/flywheel:correctness_suite_test`), `safety_suite_test`
+    (`eval/Cargo.toml` and `packages/flywheel:safety_suite_test`),
     `spec_gap_suite_test` (`eval/Cargo.toml` and
-    `plugins/flywheel:spec_gap_suite_test`)
+    `packages/flywheel:spec_gap_suite_test`)

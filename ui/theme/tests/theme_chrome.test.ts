@@ -306,6 +306,13 @@ const FIXTURE_CSS = `
     color: var(--imp-fg);
   }
 }
+@layer widgets {
+  .w-flex { display: flex; }
+  .w-grid { display: grid; }
+  .w-block { display: block; }
+  .w-inline-flex { display: inline-flex; }
+  .w-scope .w-hi.w-spec { display: flex; }
+}
 `;
 
 const CHROME_BIN = findChrome();
@@ -397,6 +404,22 @@ describe(
             const full = path.join(THEME_DIR, rel);
             if (
               full.startsWith(THEME_DIR) &&
+              fs.existsSync(full) &&
+              full.endsWith('.css')
+            ) {
+              res.writeHead(200, {'content-type': 'text/css; charset=utf-8'});
+              res.end(fs.readFileSync(full));
+              return;
+            }
+          }
+          if (urlPath.startsWith('/components/')) {
+            const compDir = path.join(REPO_ROOT, 'ui', 'components');
+            const rel = path.posix.normalize(
+              urlPath.slice('/components/'.length),
+            );
+            const full = path.join(compDir, rel);
+            if (
+              full.startsWith(compDir) &&
               fs.existsSync(full) &&
               full.endsWith('.css')
             ) {
@@ -1391,6 +1414,111 @@ describe(
       })()`);
       assert.equal(osFlip.active, osFlip.expected);
       assert.equal(osFlip.active, osFlip.surface1Css);
+    });
+
+    it('enforces unlayered [hidden] across @layer components, @layer widgets & adoptedStyleSheets while preserving hidden="until-found"', async () => {
+      const res = await cdp!.evalJson<{
+        hiddenDisplays: Record<string, string>;
+        hiddenHeights: Record<string, number>;
+        unhiddenDisplays: Record<string, string>;
+        untilFoundDisplay: string;
+        untilFoundContentVisibility: string;
+        cspViolations: string[];
+      }>(`(async () => {
+        const compLinks = ['/components/input.css', '/components/button.css', '/components/tabs.css', '/components/switch.css'].map((href) => {
+          const link = document.createElement('link');
+          link.rel = 'stylesheet';
+          link.href = href;
+          return link;
+        });
+        await Promise.all(compLinks.map((link) => new Promise((resolve, reject) => {
+          link.addEventListener('load', () => resolve(), { once: true });
+          link.addEventListener('error', () => reject(new Error('failed to load ' + link.href)), { once: true });
+          document.head.appendChild(link);
+        })));
+        const host = document.createElement('div');
+        host.className = 'w-scope';
+        const mk = (tag, cls, attrs = {}) => {
+          const el = document.createElement(tag);
+          if (cls) el.className = cls;
+          for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+          el.textContent = 'probe';
+          host.appendChild(el);
+          return el;
+        };
+        const sheet = new CSSStyleSheet();
+        sheet.replaceSync('@layer widgets { .w-scope .adopted-w.adopted-hi { display: grid; } }');
+        const prevSheets = [...document.adoptedStyleSheets];
+        document.adoptedStyleSheets = [...prevSheets, sheet];
+        document.body.appendChild(host);
+        try {
+          const els = {
+            impInput: mk('imp-input', '', { hidden: '' }),
+            impButton: mk('imp-button', '', { hidden: '' }),
+            impTabs: mk('imp-tabs', '', { hidden: '' }),
+            impSwitch: mk('imp-switch', '', { hidden: '' }),
+            widgetFlex: mk('div', 'w-flex', { hidden: '' }),
+            widgetGrid: mk('div', 'w-grid', { hidden: '' }),
+            widgetBlock: mk('div', 'w-block', { hidden: '' }),
+            widgetInlineFlex: mk('div', 'w-inline-flex', { hidden: '' }),
+            widgetHiSpec: mk('div', 'w-hi w-spec', { hidden: '' }),
+            adoptedWidget: mk('div', 'adopted-w adopted-hi', { hidden: '' }),
+          };
+          const untilFound = mk('div', 'w-block', { hidden: 'until-found' });
+          const hiddenDisplays = {};
+          const hiddenHeights = {};
+          for (const [k, el] of Object.entries(els)) {
+            hiddenDisplays[k] = getComputedStyle(el).display;
+            hiddenHeights[k] = el.getBoundingClientRect().height;
+          }
+          const untilFoundCs = getComputedStyle(untilFound);
+          const untilFoundDisplay = untilFoundCs.display;
+          const untilFoundContentVisibility = untilFoundCs.contentVisibility;
+          const unhiddenDisplays = {};
+          for (const [k, el] of Object.entries(els)) {
+            el.hidden = false;
+            unhiddenDisplays[k] = getComputedStyle(el).display;
+          }
+          return {
+            hiddenDisplays,
+            hiddenHeights,
+            unhiddenDisplays,
+            untilFoundDisplay,
+            untilFoundContentVisibility,
+            cspViolations: [...window.__cspViolations],
+          };
+        } finally {
+          host.remove();
+          document.adoptedStyleSheets = prevSheets;
+          for (const link of compLinks) link.remove();
+        }
+      })()`);
+
+      assert.deepEqual(res.cspViolations, []);
+      for (const [k, display] of Object.entries(res.hiddenDisplays)) {
+        assert.equal(display, 'none', `${k}[hidden] must compute display: none`);
+        assert.equal(res.hiddenHeights[k], 0, `${k}[hidden] must occupy 0px height`);
+      }
+      assert.equal(res.unhiddenDisplays['impInput'], 'inline-flex');
+      assert.equal(res.unhiddenDisplays['impButton'], 'inline-flex');
+      assert.equal(res.unhiddenDisplays['impTabs'], 'flex');
+      assert.equal(res.unhiddenDisplays['impSwitch'], 'inline-flex');
+      assert.equal(res.unhiddenDisplays['widgetFlex'], 'flex');
+      assert.equal(res.unhiddenDisplays['widgetGrid'], 'grid');
+      assert.equal(res.unhiddenDisplays['widgetBlock'], 'block');
+      assert.equal(res.unhiddenDisplays['widgetInlineFlex'], 'inline-flex');
+      assert.equal(res.unhiddenDisplays['widgetHiSpec'], 'flex');
+      assert.equal(res.unhiddenDisplays['adoptedWidget'], 'grid');
+      assert.notEqual(
+        res.untilFoundDisplay,
+        'none',
+        'hidden="until-found" must not be forced to display: none',
+      );
+      assert.equal(
+        res.untilFoundContentVisibility,
+        'hidden',
+        'hidden="until-found" must keep UA content-visibility: hidden',
+      );
     });
   },
 );

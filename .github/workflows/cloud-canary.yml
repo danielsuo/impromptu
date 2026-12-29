@@ -1,0 +1,1282 @@
+name: Cloud Free-Tier Canary
+
+# Tier 2 scheduled live cloud free-tier canary & 6-hourly orphan sweeper
+# (specs/cloud.md §7.2, INV-CLOUD-15, INV-CLOUD-16, T-CLOUD-15, T-CLOUD-16).
+#
+# Authentication uses exclusively short-lived GitHub Actions OIDC workload
+# identity federation (ACTIONS_ID_TOKEN_REQUEST_URL via 0600 curl -K config,
+# matching .github/workflows/release.yml) — zero long-lived static cloud keys.
+#
+# Probe scope note: Mode A (tailscale) joins the runner via a second ephemeral
+# tagged key and verifies TLS /readyz plus tagged-peer 401/403 rejection; live
+# `imp state mirror`/cutover/rollback from specs/cloud.md §7.2 is not yet wired
+# in this probe.
+#
+# Required repository variables (non-secret) when IMP_CLOUD_CANARY_ENABLED=true:
+#   AWS:       IMP_CANARY_AWS_ROLE_ARN, IMP_CANARY_AWS_ACCOUNT_ID
+#   GCP:       IMP_CANARY_GCP_PROJECT_ID, IMP_CANARY_GCP_WIF_PROVIDER,
+#              IMP_CANARY_GCP_SERVICE_ACCOUNT, IMP_CANARY_GCP_BILLING_ACCOUNT
+#   Azure:     IMP_CANARY_AZURE_CLIENT_ID, IMP_CANARY_AZURE_TENANT_ID,
+#              IMP_CANARY_AZURE_SUBSCRIPTION_ID
+#   Tailscale: IMP_CANARY_TAILSCALE_OIDC_CLIENT_ID, IMP_CANARY_TAILSCALE_TAILNET,
+#              IMP_CANARY_TAILSCALE_TAG (default: tag:imp-canary)
+#   Optional:  IMP_CANARY_BUDGET_EMAIL, IMP_CANARY_TAILSCALE_OWNER_LOGIN
+
+on:
+  schedule:
+    # Weekly full live free-tier canary (Monday 06:17 UTC).
+    - cron: '17 6 * * 1'
+    # Independent 6-hourly orphan-resource sweeper.
+    - cron: '41 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Run live canary, orphan sweeper, or both'
+        type: choice
+        default: canary
+        options: [canary, sweep, both]
+      leg:
+        description: 'Optional single matrix leg id (or "all")'
+        type: string
+        default: all
+      inject_failure:
+        description: 'Abort mid-probe to verify unconditional if: always() teardown (T-CLOUD-16)'
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      mode:
+        description: 'Run live canary, orphan sweeper, or both'
+        type: string
+        default: canary
+      leg:
+        description: 'Optional single matrix leg id (or "all")'
+        type: string
+        default: all
+      inject_failure:
+        description: 'Abort mid-probe to verify unconditional if: always() teardown'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cloud-canary-${{ github.event_name == 'schedule' && github.event.schedule || github.run_id }}
+  # Never cancel an active canary or sweeper mid-teardown.
+  cancel-in-progress: false
+
+env:
+  PYTHONDONTWRITEBYTECODE: '1'
+  CANARY_BUDGET_MAX_USD: '1.00'
+  CANARY_ANOMALY_USD: '0.01'
+  CANARY_TTL_SECS: '3600'
+
+jobs:
+  canary:
+    name: Live Canary (${{ matrix.leg }})
+    if: >-
+      vars.IMP_CLOUD_CANARY_ENABLED == 'true' &&
+      (
+        (github.event_name == 'schedule' && github.event.schedule == '17 6 * * 1') ||
+        (github.event_name != 'schedule' && (inputs.mode == 'canary' || inputs.mode == 'both' || inputs.mode == ''))
+      )
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      id-token: write
+      issues: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: aws-local-pg-tailscale
+            cloud: aws
+            postgres_mode: local
+            connect_mode: tailscale
+            sku: t3.micro
+            region: us-east-1
+            readyz_timeout_secs: 300
+          - leg: aws-local-pg-pairing
+            cloud: aws
+            postgres_mode: local
+            connect_mode: pairing
+            sku: t3.micro
+            region: us-east-1
+            readyz_timeout_secs: 300
+          - leg: aws-rds-pg-tailscale
+            cloud: aws
+            postgres_mode: rds
+            connect_mode: tailscale
+            sku: t3.micro
+            region: us-east-1
+            readyz_timeout_secs: 720
+          - leg: gcp-local-pg-tailscale
+            cloud: gcp
+            postgres_mode: local
+            connect_mode: tailscale
+            sku: e2-micro
+            region: us-west1
+            readyz_timeout_secs: 300
+          - leg: gcp-local-pg-pairing
+            cloud: gcp
+            postgres_mode: local
+            connect_mode: pairing
+            sku: e2-micro
+            region: us-west1
+            readyz_timeout_secs: 300
+          - leg: azure-local-pg-tailscale
+            cloud: azure
+            postgres_mode: local
+            connect_mode: tailscale
+            sku: Standard_B1s
+            region: eastus
+            readyz_timeout_secs: 300
+          - leg: azure-local-pg-pairing
+            cloud: azure
+            postgres_mode: local
+            connect_mode: pairing
+            sku: Standard_B1s
+            region: eastus
+            readyz_timeout_secs: 300
+          - leg: azure-flexible-pg-tailscale
+            cloud: azure
+            postgres_mode: flexible
+            connect_mode: tailscale
+            sku: Standard_B1s
+            region: eastus
+            readyz_timeout_secs: 720
+    env:
+      CANARY_LEG: ${{ matrix.leg }}
+      CANARY_CLOUD: ${{ matrix.cloud }}
+      CANARY_PG_MODE: ${{ matrix.postgres_mode }}
+      CANARY_CONNECT_MODE: ${{ matrix.connect_mode }}
+      CANARY_SKU: ${{ matrix.sku }}
+      CANARY_REGION: ${{ matrix.region }}
+      CANARY_READYZ_TIMEOUT: ${{ matrix.readyz_timeout_secs }}
+      CANARY_RUN_ID: ${{ github.run_id }}
+      CANARY_INJECT_FAILURE: ${{ inputs.inject_failure && 'true' || 'false' }}
+      AWS_ROLE_ARN: ${{ vars.IMP_CANARY_AWS_ROLE_ARN || '' }}
+      AWS_ACCOUNT_ID: ${{ vars.IMP_CANARY_AWS_ACCOUNT_ID || '' }}
+      GCP_PROJECT_ID: ${{ vars.IMP_CANARY_GCP_PROJECT_ID || '' }}
+      GCP_WIF_PROVIDER: ${{ vars.IMP_CANARY_GCP_WIF_PROVIDER || '' }}
+      GCP_SERVICE_ACCOUNT: ${{ vars.IMP_CANARY_GCP_SERVICE_ACCOUNT || '' }}
+      GCP_BILLING_ACCOUNT: ${{ vars.IMP_CANARY_GCP_BILLING_ACCOUNT || '' }}
+      AZURE_CLIENT_ID: ${{ vars.IMP_CANARY_AZURE_CLIENT_ID || '' }}
+      AZURE_TENANT_ID: ${{ vars.IMP_CANARY_AZURE_TENANT_ID || '' }}
+      AZURE_SUBSCRIPTION_ID: ${{ vars.IMP_CANARY_AZURE_SUBSCRIPTION_ID || '' }}
+      TS_OIDC_CLIENT_ID: ${{ vars.IMP_CANARY_TAILSCALE_OIDC_CLIENT_ID || '' }}
+      TS_TAILNET: ${{ vars.IMP_CANARY_TAILSCALE_TAILNET || '' }}
+      TS_TAG: ${{ vars.IMP_CANARY_TAILSCALE_TAG || 'tag:imp-canary' }}
+      TS_OWNER_LOGIN: ${{ vars.IMP_CANARY_TAILSCALE_OWNER_LOGIN || '' }}
+      BUDGET_EMAIL: ${{ vars.IMP_CANARY_BUDGET_EMAIL || '' }}
+    steps:
+      - name: Checkout repository
+        if: inputs.leg == '' || inputs.leg == 'all' || inputs.leg == matrix.leg
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify Tier 1 cloud template parity before provisioning
+        if: inputs.leg == '' || inputs.leg == 'all' || inputs.leg == matrix.leg
+        run: ./verifiers/verify_cloud_templates.sh --fast
+
+      - name: Initialize isolated workspace & OIDC helper
+        id: auth
+        if: inputs.leg == '' || inputs.leg == 'all' || inputs.leg == matrix.leg
+        run: |
+          set -euo pipefail
+          set +x
+          umask 077
+
+          WORK="${RUNNER_TEMP}/cloud-canary-${CANARY_LEG}"
+          mkdir -p "${WORK}"
+          EXPIRES_EPOCH="$(( $(date -u +%s) + CANARY_TTL_SECS ))"
+          SHORT_ID="${CANARY_RUN_ID: -8}"
+          # Keep <= 30 chars to satisfy GCP instance_name validation (^[a-z]([a-z0-9-]{0,28}[a-z0-9])?$).
+          STACK_NAME="imp-c-${CANARY_CLOUD:0:2}${CANARY_PG_MODE:0:1}${CANARY_CONNECT_MODE:0:1}-${SHORT_ID}"
+          TS_HOST="${STACK_NAME}"
+
+          cat > "${WORK}/oidc_lib.sh" <<'SH'
+          set -euo pipefail
+          set +x
+          umask 077
+
+          fetch_oidc_jwt() {
+            local audience="$1" out_jwt="$2"
+            local cfg="${out_jwt}.curl.cfg" raw="${out_jwt}.json"
+            python3 -B - "${audience}" "${cfg}" <<'PY'
+          import os, pathlib, sys, urllib.parse
+          aud = sys.argv[1]
+          base = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
+          sep = "&" if "?" in base else "?"
+          url = f"{base}{sep}audience={urllib.parse.quote(aud, safe='')}"
+          tok = os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]
+          if any(c in url + tok for c in '\r\n"\\'):
+            sys.exit(1)
+          pathlib.Path(sys.argv[2]).write_text(
+              f'url = "{url}"\nheader = "Authorization: bearer {tok}"\n',
+              encoding="utf-8",
+          )
+          PY
+            curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsS -K "${cfg}" -o "${raw}"
+            python3 -B - "${raw}" "${out_jwt}" <<'PY'
+          import json, pathlib, sys
+          val = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))["value"]
+          pathlib.Path(sys.argv[2]).write_text(val, encoding="ascii")
+          PY
+            shred -u "${cfg}" "${raw}" 2>/dev/null || rm -f "${cfg}" "${raw}"
+          }
+
+          auth_cloud_oidc() {
+            local cloud="$1" work="$2"
+            case "${cloud}" in
+              aws)
+                [[ -n "${AWS_ROLE_ARN}" && -n "${AWS_ACCOUNT_ID}" ]] || { echo "::error::Missing AWS canary OIDC vars" >&2; exit 1; }
+                fetch_oidc_jwt "sts.amazonaws.com" "${work}/aws-oidc.jwt"
+                export AWS_WEB_IDENTITY_TOKEN_FILE="${work}/aws-oidc.jwt"
+                export AWS_ROLE_SESSION_NAME="imp-canary-${CANARY_RUN_ID:0:32}"
+                export AWS_REGION="${CANARY_REGION:-us-east-1}"
+                ;;
+              gcp)
+                [[ -n "${GCP_PROJECT_ID}" && -n "${GCP_WIF_PROVIDER}" && -n "${GCP_SERVICE_ACCOUNT}" ]] || { echo "::error::Missing GCP canary OIDC vars" >&2; exit 1; }
+                fetch_oidc_jwt "https://iam.googleapis.com/${GCP_WIF_PROVIDER}" "${work}/gcp-oidc.jwt"
+                export CLOUDSDK_CONFIG="${work}/gcloud"
+                mkdir -p "${CLOUDSDK_CONFIG}"
+                gcloud iam workload-identity-pools create-cred-config "${GCP_WIF_PROVIDER}" \
+                  --service-account="${GCP_SERVICE_ACCOUNT}" \
+                  --credential-source-file="${work}/gcp-oidc.jwt" \
+                  --output-file="${work}/gcp-wif.json" >/dev/null
+                gcloud auth login --cred-file="${work}/gcp-wif.json" --quiet >/dev/null
+                gcloud config set project "${GCP_PROJECT_ID}" --quiet >/dev/null
+                export GOOGLE_APPLICATION_CREDENTIALS="${work}/gcp-wif.json"
+                ;;
+              azure)
+                [[ -n "${AZURE_CLIENT_ID}" && -n "${AZURE_TENANT_ID}" && -n "${AZURE_SUBSCRIPTION_ID}" ]] || { echo "::error::Missing Azure canary OIDC vars" >&2; exit 1; }
+                fetch_oidc_jwt "api://AzureADTokenExchange" "${work}/azure-oidc.jwt"
+                export AZURE_CONFIG_DIR="${work}/azure"
+                mkdir -p "${AZURE_CONFIG_DIR}"
+                # Invoke Azure CLI strictly in-process so the OIDC JWT never enters argv.
+                local az_py=""
+                az_py="$(python3 -B - <<'PY'
+          import os, pathlib, re, shutil, subprocess
+          cands = ["/opt/az/bin/python3"]
+          az_bin = shutil.which("az")
+          if az_bin:
+            try:
+              txt = pathlib.Path(az_bin).read_text(encoding="utf-8", errors="ignore")[:4096]
+              for m in re.finditer(r"(/[^\s'\"$]*python[0-9.]*)", txt):
+                cands.append(m.group(1))
+            except OSError:
+              pass
+          py3 = shutil.which("python3")
+          if py3:
+            cands.append(py3)
+          seen = set()
+          for c in cands:
+            if c in seen or not (os.path.isfile(c) and os.access(c, os.X_OK)):
+              continue
+            seen.add(c)
+            r = subprocess.run([c, "-B", "-c", "import azure.cli.core"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if r.returncode == 0:
+              print(c)
+              break
+          PY
+          )"
+                if [[ -z "${az_py}" ]]; then
+                  echo "::error::Cannot locate Python interpreter with azure.cli.core for in-process OIDC login (refusing to pass JWT in argv)" >&2
+                  exit 1
+                fi
+                "${az_py}" -B - "${work}/azure-oidc.jwt" <<'PY'
+          import os, pathlib, sys
+          from azure.cli.core import get_default_cli
+          jwt = pathlib.Path(sys.argv[1]).read_text(encoding="ascii").strip()
+          rc = get_default_cli().invoke([
+              "login", "--service-principal",
+              "--username", os.environ["AZURE_CLIENT_ID"],
+              "--tenant", os.environ["AZURE_TENANT_ID"],
+              "--federated-token", jwt,
+              "--output", "none",
+          ])
+          sys.exit(rc)
+          PY
+                az account set --subscription "${AZURE_SUBSCRIPTION_ID}"
+                ;;
+              *)
+                echo "::error::Unsupported cloud: ${cloud}" >&2
+                exit 1
+                ;;
+            esac
+          }
+
+          mint_tailscale_auth_key() {
+            local work="$1" out_key="$2"
+            [[ -n "${TS_OIDC_CLIENT_ID}" && -n "${TS_TAILNET}" ]] || { echo "::error::Missing Tailscale OIDC vars" >&2; exit 1; }
+            fetch_oidc_jwt "api.tailscale.com" "${work}/ts-oidc.jwt"
+            python3 -B - "${work}" "${TS_OIDC_CLIENT_ID}" "${TS_TAG}" <<'PY'
+          import json, pathlib, sys, urllib.parse
+          work = pathlib.Path(sys.argv[1])
+          jwt = (work / "ts-oidc.jwt").read_text(encoding="ascii").strip()
+          form = urllib.parse.urlencode({"client_id": sys.argv[2], "jwt": jwt})
+          (work / "ts-exch.form").write_text(form, encoding="ascii")
+          (work / "ts-key-req.json").write_text(json.dumps({
+              "capabilities": {"devices": {"create": {
+                  "reusable": False, "ephemeral": True, "preauthorized": True, "tags": [sys.argv[3]],
+              }}},
+              "expirySeconds": 1800,
+          }), encoding="utf-8")
+          PY
+            curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsS \
+              -X POST --data-binary "@${work}/ts-exch.form" \
+              "https://api.tailscale.com/api/v2/oauth/token-exchange" \
+              -o "${work}/ts-tok.json"
+            python3 -B - "${work}/ts-tok.json" "${work}/ts-api.cfg" <<'PY'
+          import json, pathlib, sys
+          tok = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))["access_token"]
+          if any(c in tok for c in '\r\n"\\'):
+            sys.exit(1)
+          pathlib.Path(sys.argv[2]).write_text(f'header = "Authorization: Bearer {tok}"\n', encoding="utf-8")
+          PY
+            curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsS \
+              -K "${work}/ts-api.cfg" -H 'Content-Type: application/json' \
+              -X POST --data-binary "@${work}/ts-key-req.json" \
+              "https://api.tailscale.com/api/v2/tailnet/${TS_TAILNET}/keys" \
+              -o "${work}/ts-key.json"
+            python3 -B - "${work}/ts-key.json" "${out_key}" <<'PY'
+          import json, pathlib, sys
+          pathlib.Path(sys.argv[2]).write_text(json.loads(pathlib.Path(sys.argv[1]).read_text())["key"], encoding="ascii")
+          PY
+            shred -u "${work}/ts-oidc.jwt" "${work}/ts-exch.form" "${work}/ts-tok.json" "${work}/ts-api.cfg" "${work}/ts-key.json" 2>/dev/null \
+              || rm -f "${work}/ts-oidc.jwt" "${work}/ts-exch.form" "${work}/ts-tok.json" "${work}/ts-api.cfg" "${work}/ts-key.json"
+          }
+
+          assert_budget_cap() {
+            local cloud="$1" work="$2"
+            case "${cloud}" in
+              aws)
+                aws budgets describe-budgets --account-id "${AWS_ACCOUNT_ID}" --output json > "${work}/budgets.json"
+                python3 -B - "${work}/budgets.json" "${CANARY_BUDGET_MAX_USD}" "${CANARY_ANOMALY_USD}" <<'PY'
+          import json, pathlib, sys
+          doc = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          cap, anomaly = float(sys.argv[2]), float(sys.argv[3])
+          usd = [b for b in doc.get("Budgets", []) if b.get("BudgetLimit", {}).get("Unit") == "USD"]
+          limits = [float(b["BudgetLimit"]["Amount"]) for b in usd]
+          if not any(lim <= cap for lim in limits):
+            raise SystemExit(f"AWS canary account missing <= ${cap:.2f}/mo USD budget alarm (found {limits})")
+          for b in usd:
+            calc = b.get("CalculatedSpend") or {}
+            for field in ("ActualSpend", "ForecastedSpend"):
+              sp = calc.get(field) or {}
+              if sp.get("Unit") == "USD" and sp.get("Amount") is not None:
+                val = float(sp["Amount"])
+                if val > anomaly:
+                  raise SystemExit(f"AWS budget {b.get('BudgetName', '?')} {field}=${val:.4f} exceeds ${anomaly:.2f} anomaly threshold")
+          PY
+                ;;
+              gcp)
+                [[ -n "${GCP_BILLING_ACCOUNT}" ]] || { echo "::error::Missing IMP_CANARY_GCP_BILLING_ACCOUNT" >&2; exit 1; }
+                gcloud billing budgets list --billing-account="${GCP_BILLING_ACCOUNT}" --format=json > "${work}/budgets.json"
+                python3 -B - "${work}/budgets.json" "${CANARY_BUDGET_MAX_USD}" "${CANARY_ANOMALY_USD}" <<'PY'
+          import json, pathlib, sys
+          doc = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          cap, anomaly = float(sys.argv[2]), float(sys.argv[3])
+          limits = []
+          has_anomaly_rule = False
+          for b in doc:
+            amt = (b.get("amount") or {}).get("specifiedAmount") or {}
+            if amt.get("currencyCode") == "USD":
+              lim = float(amt.get("units", 0)) + float(amt.get("nanos", 0)) / 1e9
+              limits.append(lim)
+              # GCP Budgets list API omits live spend; verify a configured <= anomaly thresholdRule.
+              for rule in b.get("thresholdRules") or []:
+                pct = rule.get("thresholdPercent")
+                if pct is not None and lim * float(pct) <= anomaly + 1e-9:
+                  has_anomaly_rule = True
+          if not any(lim <= cap for lim in limits):
+            raise SystemExit(f"GCP canary account missing <= ${cap:.2f}/mo USD budget alarm (found {limits})")
+          if not has_anomaly_rule:
+            raise SystemExit(f"GCP canary account missing <= ${anomaly:.2f} USD budget thresholdRule")
+          PY
+                ;;
+              azure)
+                az consumption budget list --output json > "${work}/budgets.json"
+                python3 -B - "${work}/budgets.json" "${CANARY_BUDGET_MAX_USD}" "${CANARY_ANOMALY_USD}" <<'PY'
+          import json, pathlib, sys
+          doc = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          cap, anomaly = float(sys.argv[2]), float(sys.argv[3])
+          limits = [float(b["amount"]) for b in doc if "amount" in b]
+          if not any(lim <= cap for lim in limits):
+            raise SystemExit(f"Azure canary account missing <= ${cap:.2f}/mo budget alarm (found {limits})")
+          for b in doc:
+            for field in ("currentSpend", "forecastSpend"):
+              sp = b.get(field) or {}
+              if sp.get("amount") is not None:
+                val = float(sp["amount"])
+                if val > anomaly:
+                  raise SystemExit(f"Azure budget {b.get('name', '?')} {field}=${val:.4f} exceeds ${anomaly:.2f} anomaly threshold")
+          PY
+                ;;
+            esac
+          }
+          SH
+
+          {
+            printf 'CANARY_WORK=%s\n' "${WORK}"
+            printf 'CANARY_EXPIRES_EPOCH=%s\n' "${EXPIRES_EPOCH}"
+            printf 'CANARY_STACK_NAME=%s\n' "${STACK_NAME}"
+            printf 'CANARY_TS_HOST=%s\n' "${TS_HOST}"
+          } >> "${GITHUB_ENV}"
+
+          # shellcheck disable=SC1091
+          source "${WORK}/oidc_lib.sh"
+          auth_cloud_oidc "${CANARY_CLOUD}" "${WORK}"
+          assert_budget_cap "${CANARY_CLOUD}" "${WORK}"
+
+      - name: Pre-check live image resolution & free-tier SKU availability
+        id: precheck
+        if: inputs.leg == '' || inputs.leg == 'all' || inputs.leg == matrix.leg
+        run: |
+          set -euo pipefail
+          set +x
+          # shellcheck disable=SC1091
+          source "${CANARY_WORK}/oidc_lib.sh"
+          auth_cloud_oidc "${CANARY_CLOUD}" "${CANARY_WORK}"
+
+          case "${CANARY_CLOUD}" in
+            aws)
+              aws ssm get-parameter \
+                --name "/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id" \
+                --query 'Parameter.Value' --output text >/dev/null
+              aws ec2 describe-instance-type-offerings \
+                --location-type region \
+                --filters "Name=instance-type,Values=${CANARY_SKU}" \
+                --query 'InstanceTypeOfferings[0].InstanceType' --output text | grep -qxF "${CANARY_SKU}"
+              if [[ "${CANARY_PG_MODE}" == "rds" ]]; then
+                aws rds describe-orderable-db-instance-options \
+                  --engine postgres --engine-version 16 --db-instance-class db.t4g.micro \
+                  --query 'OrderableDBInstanceOptions[0].DBInstanceClass' --output text | grep -qxF "db.t4g.micro"
+              fi
+              ;;
+            gcp)
+              gcloud compute images describe-from-family ubuntu-2404-lts-amd64 \
+                --project=ubuntu-os-cloud --format='value(name)' >/dev/null
+              gcloud compute machine-types describe "${CANARY_SKU}" \
+                --zone="${CANARY_REGION}-b" --format='value(name)' | grep -qxF "${CANARY_SKU}"
+              ;;
+            azure)
+              az vm list-skus --location "${CANARY_REGION}" --resource-type virtualMachines \
+                --size "${CANARY_SKU}" --output json > "${CANARY_WORK}/skus.json"
+              python3 -B - "${CANARY_WORK}/skus.json" "${CANARY_SKU}" <<'PY'
+          import json, pathlib, sys
+          skus = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          want = sys.argv[2]
+          ok = any(s.get("name") == want and not s.get("restrictions") for s in skus)
+          if not ok:
+            raise SystemExit(f"Azure SKU {want} unavailable or restricted in target region")
+          PY
+              az vm image list --location "${CANARY_REGION}" --publisher Canonical \
+                --offer ubuntu-24_04-lts-gen2 --sku server --all --query '[-1].version' --output tsv >/dev/null
+              ;;
+          esac
+
+      - name: Deploy exact 1-click free-tier template (RetainStorageOnDelete=false)
+        id: deploy
+        if: inputs.leg == '' || inputs.leg == 'all' || inputs.leg == matrix.leg
+        run: |
+          set -euo pipefail
+          set +x
+          umask 077
+          # shellcheck disable=SC1091
+          source "${CANARY_WORK}/oidc_lib.sh"
+          auth_cloud_oidc "${CANARY_CLOUD}" "${CANARY_WORK}"
+
+          TS_KEY_FILE="${CANARY_WORK}/ts-auth.key"
+          : > "${TS_KEY_FILE}"
+          if [[ "${CANARY_CONNECT_MODE}" == "tailscale" ]]; then
+            mint_tailscale_auth_key "${CANARY_WORK}" "${TS_KEY_FILE}"
+          fi
+
+          DB_PW_FILE="${CANARY_WORK}/db.pass"
+          : > "${DB_PW_FILE}"
+          if [[ "${CANARY_PG_MODE}" == "rds" || "${CANARY_PG_MODE}" == "flexible" ]]; then
+            python3 -B -c 'import secrets, string, sys; a=string.ascii_letters+string.digits; open(sys.argv[1],"w").write("Aa1!" + "".join(secrets.choice(a) for _ in range(28)))' "${DB_PW_FILE}"
+          fi
+
+          touch "${CANARY_WORK}/deployed.marker"
+          case "${CANARY_CLOUD}" in
+            aws)
+              # Pass all parameters (including NoEcho secrets) via 0600 file, never argv.
+              python3 -B - "${CANARY_WORK}/cfn-params.json" "${TS_KEY_FILE}" "${DB_PW_FILE}" <<'PY'
+          import json, os, pathlib, sys
+          ts_key = pathlib.Path(sys.argv[2]).read_text(encoding="ascii").strip()
+          db_pw = pathlib.Path(sys.argv[3]).read_text(encoding="ascii").strip()
+          params = [
+              {"ParameterKey": "InstanceType", "ParameterValue": os.environ["CANARY_SKU"]},
+              {"ParameterKey": "PostgresMode", "ParameterValue": os.environ["CANARY_PG_MODE"]},
+              {"ParameterKey": "RdsInstanceClass", "ParameterValue": "db.t4g.micro"},
+              {"ParameterKey": "RdsMasterPassword", "ParameterValue": db_pw},
+              {"ParameterKey": "TailscaleAuthKey", "ParameterValue": ts_key},
+              {"ParameterKey": "TailscaleHostname", "ParameterValue": os.environ["CANARY_TS_HOST"]},
+              {"ParameterKey": "TailscaleOwnerLogin", "ParameterValue": os.environ.get("TS_OWNER_LOGIN", "")},
+              {"ParameterKey": "BudgetAlertEmail", "ParameterValue": os.environ.get("BUDGET_EMAIL", "")},
+              {"ParameterKey": "RetainStorageOnDelete", "ParameterValue": "false"},
+          ]
+          pathlib.Path(sys.argv[1]).write_text(json.dumps(params), encoding="utf-8")
+          PY
+              aws cloudformation create-stack \
+                --stack-name "${CANARY_STACK_NAME}" \
+                --template-body "file://${GITHUB_WORKSPACE}/deploy/cloud/aws/cloudformation.yaml" \
+                --parameters "file://${CANARY_WORK}/cfn-params.json" \
+                --tags \
+                  "Key=imp-canary,Value=true" \
+                  "Key=imp-canary-run,Value=${CANARY_RUN_ID}" \
+                  "Key=imp-canary-expires-epoch,Value=${CANARY_EXPIRES_EPOCH}" \
+                --on-failure DELETE >/dev/null
+              aws cloudformation wait stack-create-complete --stack-name "${CANARY_STACK_NAME}"
+              aws cloudformation describe-stacks --stack-name "${CANARY_STACK_NAME}" \
+                --query "Stacks[0].Outputs[?OutputKey=='WorkbenchUrl'].OutputValue | [0]" \
+                --output text > "${CANARY_WORK}/workbench.url"
+              aws ec2 describe-instances \
+                --filters "Name=tag:aws:cloudformation:stack-name,Values=${CANARY_STACK_NAME}" \
+                          "Name=instance-state-name,Values=running" \
+                --query 'Reservations[0].Instances[0].PublicIpAddress' \
+                --output text > "${CANARY_WORK}/public.ip"
+              ;;
+            gcp)
+              TF_DIR="${CANARY_WORK}/gcp-tf"
+              mkdir -p "${TF_DIR}"
+              cp -R "${GITHUB_WORKSPACE}/deploy/cloud" "${CANARY_WORK}/cloud"
+              python3 -B - "${CANARY_WORK}/canary.tfvars.json" "${TS_KEY_FILE}" <<'PY'
+          import json, os, pathlib, sys
+          ts_key = pathlib.Path(sys.argv[2]).read_text(encoding="ascii").strip()
+          pathlib.Path(sys.argv[1]).write_text(json.dumps({
+              "project_id": os.environ["GCP_PROJECT_ID"],
+              "instance_name": os.environ["CANARY_STACK_NAME"],
+              "region": os.environ["CANARY_REGION"],
+              "zone": f"{os.environ['CANARY_REGION']}-b",
+              "machine_type": os.environ["CANARY_SKU"],
+              "boot_disk_type": "pd-standard",
+              "boot_disk_size_gb": 30,
+              "allow_paid_sku": False,
+              "retain_storage_on_delete": False,
+              "postgres_mode": "local",
+              "tailscale_auth_key": ts_key,
+              "tailscale_hostname": os.environ["CANARY_TS_HOST"],
+              "tailscale_owner_login": os.environ.get("TS_OWNER_LOGIN", ""),
+          }), encoding="utf-8")
+          PY
+              terraform -chdir="${CANARY_WORK}/cloud/gcp" init -input=false >/dev/null
+              terraform -chdir="${CANARY_WORK}/cloud/gcp" apply -auto-approve -input=false \
+                -var-file="${CANARY_WORK}/canary.tfvars.json" \
+                -state="${TF_DIR}/terraform.tfstate" >/dev/null
+              gcloud compute instances add-labels "${CANARY_STACK_NAME}" \
+                --zone="${CANARY_REGION}-b" \
+                --labels="imp-canary=true,imp-canary-run=${CANARY_RUN_ID},imp-canary-expires-epoch=${CANARY_EXPIRES_EPOCH}" >/dev/null
+              gcloud compute instances describe "${CANARY_STACK_NAME}" \
+                --zone="${CANARY_REGION}-b" \
+                --format='value(networkInterfaces[0].accessConfigs[0].natIP)' > "${CANARY_WORK}/public.ip"
+              ATTR_KEY="workbench_url"
+              [[ "${CANARY_CONNECT_MODE}" == "pairing" ]] && ATTR_KEY="pairing_url"
+              for _ in $(seq 1 60); do
+                if gcloud compute instances get-guest-attributes "${CANARY_STACK_NAME}" \
+                    --zone="${CANARY_REGION}-b" --query-path="impromptu/${ATTR_KEY}" \
+                    --format='value(value)' > "${CANARY_WORK}/workbench.url" 2>/dev/null \
+                    && [[ -s "${CANARY_WORK}/workbench.url" ]]; then
+                  break
+                fi
+                sleep 5
+              done
+              ;;
+            azure)
+              python3 -B - "${CANARY_WORK}/arm-params.json" "${TS_KEY_FILE}" "${DB_PW_FILE}" <<'PY'
+          import json, os, pathlib, sys
+          ts_key = pathlib.Path(sys.argv[2]).read_text(encoding="ascii").strip()
+          db_pw = pathlib.Path(sys.argv[3]).read_text(encoding="ascii").strip()
+          pathlib.Path(sys.argv[1]).write_text(json.dumps({
+              "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+              "contentVersion": "1.0.0.0",
+              "parameters": {
+                  "vmName": {"value": "impromptu"},
+                  "vmSize": {"value": os.environ["CANARY_SKU"]},
+                  "osDiskSizeGB": {"value": 64},
+                  "osDiskStorageAccountType": {"value": "Premium_LRS"},
+                  "osDiskDeleteOption": {"value": "Delete"},
+                  "postgresMode": {"value": os.environ["CANARY_PG_MODE"]},
+                  "postgresAdminPassword": {"value": db_pw},
+                  "tailscaleAuthKey": {"value": ts_key},
+                  "tailscaleHostname": {"value": os.environ["CANARY_TS_HOST"]},
+                  "tailscaleOwnerLogin": {"value": os.environ.get("TS_OWNER_LOGIN", "")},
+                  "budgetAlertEmail": {"value": os.environ.get("BUDGET_EMAIL", "")},
+              },
+          }), encoding="utf-8")
+          PY
+              az group create --name "${CANARY_STACK_NAME}" --location "${CANARY_REGION}" \
+                --tags "imp-canary=true" "imp-canary-run=${CANARY_RUN_ID}" "imp-canary-expires-epoch=${CANARY_EXPIRES_EPOCH}" \
+                --output none
+              az deployment group create \
+                --resource-group "${CANARY_STACK_NAME}" \
+                --template-file "${GITHUB_WORKSPACE}/deploy/cloud/azure/azuredeploy.json" \
+                --parameters "@${CANARY_WORK}/arm-params.json" \
+                --output json > "${CANARY_WORK}/az-deploy.json"
+              az vm show -d --resource-group "${CANARY_STACK_NAME}" --name impromptu \
+                --query publicIps --output tsv > "${CANARY_WORK}/public.ip"
+              if [[ "${CANARY_CONNECT_MODE}" == "pairing" ]]; then
+                for _ in $(seq 1 30); do
+                  az vm run-command invoke --resource-group "${CANARY_STACK_NAME}" --name impromptu \
+                    --command-id RunShellScript \
+                    --scripts 'test -s /run/impromptu-pairing/pairing_url && cat /run/impromptu-pairing/pairing_url' \
+                    --query 'value[0].message' --output tsv > "${CANARY_WORK}/az-pair.raw" 2>/dev/null || true
+                  if grep -oE 'https://[^[:space:]]+\?pair=[A-Za-z0-9_-]{43}' "${CANARY_WORK}/az-pair.raw" | head -n 1 > "${CANARY_WORK}/workbench.url" \
+                      && [[ -s "${CANARY_WORK}/workbench.url" ]]; then
+                    break
+                  fi
+                  sleep 10
+                done
+              else
+                # main.bicep outputs a literal `<tailnet>` placeholder in Mode A;
+                # poll the VM's live tailscale status for its real MagicDNS FQDN.
+                for _ in $(seq 1 30); do
+                  az vm run-command invoke --resource-group "${CANARY_STACK_NAME}" --name impromptu \
+                    --command-id RunShellScript \
+                    --scripts 'tailscale status --json | python3 -c "import json,sys; d=json.load(sys.stdin); n=(d.get(\"Self\",{}).get(\"DNSName\") or \"\").rstrip(\".\"); print(\"https://\"+n) if d.get(\"BackendState\")==\"Running\" and n.endswith(\".ts.net\") else None"' \
+                    --query 'value[0].message' --output tsv > "${CANARY_WORK}/az-ts.raw" 2>/dev/null || true
+                  if grep -oE 'https://[a-z0-9][a-z0-9.-]*\.ts\.net' "${CANARY_WORK}/az-ts.raw" | head -n 1 > "${CANARY_WORK}/workbench.url" \
+                      && [[ -s "${CANARY_WORK}/workbench.url" ]]; then
+                    break
+                  fi
+                  sleep 10
+                done
+              fi
+              ;;
+          esac
+
+      - name: Probe external ports, TLS /readyz, pairing & /api/cloud/health
+        id: probe
+        if: inputs.leg == '' || inputs.leg == 'all' || inputs.leg == matrix.leg
+        run: |
+          set -euo pipefail
+          set +x
+          umask 077
+
+          if [[ "${CANARY_INJECT_FAILURE}" == "true" ]]; then
+            echo "::error::Fault-injected mid-run failure (T-CLOUD-16); verifying if: always() teardown." >&2
+            exit 1
+          fi
+
+          # 1. External TCP port scan: 0 open in Mode A, strictly {80, 443} in Mode B.
+          PUB_IP="$(tr -d '[:space:]' < "${CANARY_WORK}/public.ip")"
+          if [[ -n "${PUB_IP}" && "${PUB_IP}" != "None" ]]; then
+            python3 -B - "${PUB_IP}" "${CANARY_CONNECT_MODE}" <<'PY'
+          import socket, sys
+          ip, mode = sys.argv[1], sys.argv[2]
+          probe_ports = [22, 80, 443, 2019, 5432, 6543, 7700, 7710, 8080]
+          open_ports = []
+          for port in probe_ports:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+              s.settimeout(3.0)
+              if s.connect_ex((ip, port)) == 0:
+                open_ports.append(port)
+          want = [] if mode == "tailscale" else [80, 443]
+          if open_ports != want:
+            raise SystemExit(f"external port scan mismatch ({mode}): open={open_ports}, expected={want}")
+          print(f"OK: external TCP port scan ({mode}) open={open_ports}")
+          PY
+          fi
+
+          [[ -s "${CANARY_WORK}/workbench.url" ]] || { echo "::error::Missing workbench.url" >&2; exit 1; }
+
+          # 1b. Mode A: join the runner to the tailnet with a second single-use
+          # ephemeral tagged key AFTER the external public-IP TCP port scan
+          # (Funnel is off; key passed via file:, never argv; logged out in teardown).
+          if [[ "${CANARY_CONNECT_MODE}" == "tailscale" ]]; then
+            # shellcheck disable=SC1091
+            source "${CANARY_WORK}/oidc_lib.sh"
+            RUNNER_TS_KEY="${CANARY_WORK}/ts-runner-auth.key"
+            mint_tailscale_auth_key "${CANARY_WORK}" "${RUNNER_TS_KEY}"
+            if ! command -v tailscale >/dev/null 2>&1; then
+              sudo install -d -m 0755 /usr/share/keyrings
+              curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
+                https://pkgs.tailscale.com/stable/ubuntu/noble.noarmor.gpg \
+                -o "${CANARY_WORK}/tailscale-archive-keyring.gpg"
+              sudo install -m 0644 "${CANARY_WORK}/tailscale-archive-keyring.gpg" \
+                /usr/share/keyrings/tailscale-archive-keyring.gpg
+              printf 'deb [signed-by=/usr/share/keyrings/tailscale-archive-keyring.gpg] https://pkgs.tailscale.com/stable/ubuntu noble main\n' \
+                | sudo tee /etc/apt/sources.list.d/tailscale.list >/dev/null
+              sudo chmod 0644 /etc/apt/sources.list.d/tailscale.list
+              sudo apt-get update -qq
+              sudo apt-get install -y --no-install-recommends tailscale
+            fi
+            sudo systemctl enable --now tailscaled.service
+            touch "${CANARY_WORK}/tailscale-runner.marker"
+            sudo tailscale up \
+              --auth-key="file:${RUNNER_TS_KEY}" \
+              --hostname="imp-runner-${CANARY_STACK_NAME}" \
+              --ssh=false \
+              --accept-routes=false
+            shred -u "${RUNNER_TS_KEY}" 2>/dev/null || rm -f "${RUNNER_TS_KEY}"
+          fi
+
+          # 2. Strict TLS 1.2+ /readyz, pairing & /api/cloud/health (zero TLS bypass).
+          python3 -B - "${CANARY_WORK}" "${CANARY_CONNECT_MODE}" "${CANARY_READYZ_TIMEOUT}" "${CANARY_CLOUD}" <<'PY'
+          import http.cookiejar, json, pathlib, ssl, sys, time, urllib.error, urllib.parse, urllib.request
+          work = pathlib.Path(sys.argv[1])
+          mode = sys.argv[2]
+          timeout_s = int(sys.argv[3])
+          cloud = sys.argv[4]
+          raw_url = (work / "workbench.url").read_text(encoding="utf-8").strip()
+          u = urllib.parse.urlsplit(raw_url)
+          if u.scheme != "https" or not u.netloc or "<" in u.netloc or ">" in u.netloc:
+            raise SystemExit("workbench URL must be strict https:// without placeholder characters")
+          base = f"https://{u.netloc}"
+          ctx = ssl.create_default_context()
+          ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+          cj = http.cookiejar.CookieJar()
+          opener = urllib.request.build_opener(
+              urllib.request.HTTPSHandler(context=ctx),
+              urllib.request.HTTPCookieProcessor(cj),
+          )
+
+          deadline = time.monotonic() + timeout_s
+          ready = False
+          while time.monotonic() < deadline:
+            try:
+              with opener.open(f"{base}/readyz", timeout=10) as r:
+                if r.status == 200:
+                  ready = True
+                  break
+            except (urllib.error.URLError, TimeoutError, OSError):
+              pass
+            time.sleep(5)
+          if not ready:
+            raise SystemExit(f"GET /readyz did not return 200 within {timeout_s}s")
+          print("OK: GET /readyz == 200 over verified TLS 1.2+")
+
+          if mode == "pairing":
+            qs = dict(urllib.parse.parse_qsl(u.query))
+            tok = qs.get("pair", "")
+            if len(tok) != 43:
+              raise SystemExit("missing 43-char Mode B bootstrap pairing token")
+            # GET must not burn token.
+            with opener.open(raw_url, timeout=10) as r:
+              if r.status != 200:
+                raise SystemExit(f"GET /?pair=... returned {r.status}")
+            body = json.dumps({"code": tok, "device_label": "imp-cloud-canary"}).encode("utf-8")
+            req = urllib.request.Request(
+                f"{base}/api/auth/pair/web",
+                data=body,
+                headers={"Content-Type": "application/json", "Origin": base},
+                method="POST",
+            )
+            with opener.open(req, timeout=10) as r:
+              if r.status != 200:
+                raise SystemExit(f"POST /api/auth/pair/web returned {r.status}")
+              sc = " ".join(r.headers.get_all("Set-Cookie") or []).lower()
+              for attr in ("httponly", "secure", "samesite=strict"):
+                if attr not in sc:
+                  raise SystemExit(f"pairing Set-Cookie missing {attr}")
+            # Replay must fail with 401.
+            try:
+              opener.open(req, timeout=10)
+              raise SystemExit("replayed pairing token unexpectedly succeeded")
+            except urllib.error.HTTPError as exc:
+              if exc.code != 401:
+                raise SystemExit(f"expected 401 on pairing replay, got {exc.code}")
+            with opener.open(f"{base}/api/cloud/health", timeout=10) as r:
+              health = json.loads(r.read().decode("utf-8"))
+            if not health.get("swapfile_active") or not health.get("zram_active"):
+              raise SystemExit(
+                  f"expected swapfile_active=true and zram_active=true, got "
+                  f"swapfile={health.get('swapfile_active')!r} zram={health.get('zram_active')!r}"
+              )
+            if cloud == "gcp":
+              egress = int(health.get("egress_used_bytes", 0))
+              if egress >= 50 * 1024 * 1024:
+                raise SystemExit(f"GCP canary egress {egress} >= 50 MiB")
+            print("OK: Mode B pairing, cookie flags, replay 401 & /api/cloud/health verified")
+          else:
+            # Mode A: unauthenticated tagged tailnet peer must not claim owner (INV-CLOUD-04).
+            try:
+              with opener.open(f"{base}/api/cloud/health", timeout=10) as r:
+                raise SystemExit(f"Mode A tagged/unauthenticated peer unexpectedly got HTTP {r.status}")
+            except urllib.error.HTTPError as exc:
+              err_body = exc.read().decode("utf-8", errors="ignore")
+              if exc.code == 403 and "E_TAILSCALE_HUMAN_REQUIRED" in err_body:
+                print("OK: Mode A tagged-peer owner claim rejected with 403 E_TAILSCALE_HUMAN_REQUIRED")
+              elif exc.code in (401, 403):
+                print(f"OK: Mode A unauthenticated/tagged peer rejected ({exc.code})")
+              else:
+                raise SystemExit(f"unexpected Mode A status {exc.code}")
+          PY
+
+      - name: Unconditional teardown & zero-survivor assertion
+        id: teardown
+        if: always()
+        run: |
+          set -euo pipefail
+          set +x
+          WORK="${CANARY_WORK:-${RUNNER_TEMP}/cloud-canary-${CANARY_LEG}}"
+          cleanup_local() {
+            if [[ -f "${WORK}/tailscale-runner.marker" ]] && command -v tailscale >/dev/null 2>&1; then
+              sudo tailscale logout >/dev/null 2>&1 || true
+            fi
+            if [[ -d "${WORK}" ]]; then
+              find "${WORK}" -type f -exec shred -u {} + 2>/dev/null || true
+              rm -rf "${WORK}"
+            fi
+          }
+          trap cleanup_local EXIT
+
+          if [[ ! -f "${WORK}/deployed.marker" || ! -f "${WORK}/oidc_lib.sh" ]]; then
+            echo "No cloud deployment started; nothing to tear down."
+            exit 0
+          fi
+
+          # Refresh short-lived OIDC credentials before destroying resources.
+          # shellcheck disable=SC1091
+          source "${WORK}/oidc_lib.sh"
+          auth_cloud_oidc "${CANARY_CLOUD}" "${WORK}"
+
+          case "${CANARY_CLOUD}" in
+            aws)
+              aws cloudformation delete-stack --stack-name "${CANARY_STACK_NAME}" || true
+              aws cloudformation wait stack-delete-complete --stack-name "${CANARY_STACK_NAME}"
+              SURV_EC2="$(aws ec2 describe-instances \
+                --filters "Name=tag:aws:cloudformation:stack-name,Values=${CANARY_STACK_NAME}" \
+                          "Name=instance-state-name,Values=pending,running,stopping,stopped" \
+                --query 'length(Reservations[].Instances[])' --output text)"
+              SURV_VOL="$(aws ec2 describe-volumes \
+                --filters "Name=tag:aws:cloudformation:stack-name,Values=${CANARY_STACK_NAME}" \
+                --query 'length(Volumes)' --output text)"
+              SURV_VPC="$(aws ec2 describe-vpcs \
+                --filters "Name=tag:aws:cloudformation:stack-name,Values=${CANARY_STACK_NAME}" \
+                --query 'length(Vpcs)' --output text)"
+              aws rds describe-db-instances --output json > "${WORK}/aws-surv-rds.json"
+              SURV_RDS="$(python3 -B - "${WORK}/aws-surv-rds.json" "${CANARY_STACK_NAME}" <<'PY'
+          import json, pathlib, sys
+          stack = sys.argv[2]
+          dbs = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")).get("DBInstances", [])
+          print(sum(1 for db in dbs if {t["Key"]: t["Value"] for t in db.get("TagList", [])}.get("aws:cloudformation:stack-name") == stack))
+          PY
+          )"
+              if [[ "${SURV_EC2}" != "0" || "${SURV_VOL}" != "0" || "${SURV_VPC}" != "0" || "${SURV_RDS}" != "0" ]]; then
+                echo "::error::Surviving AWS resources: ec2=${SURV_EC2} vol=${SURV_VOL} vpc=${SURV_VPC} rds=${SURV_RDS}" >&2
+                exit 1
+              fi
+              ;;
+            gcp)
+              if [[ -f "${WORK}/gcp-tf/terraform.tfstate" ]]; then
+                terraform -chdir="${WORK}/cloud/gcp" destroy -auto-approve -input=false \
+                  -var-file="${WORK}/canary.tfvars.json" \
+                  -state="${WORK}/gcp-tf/terraform.tfstate" >/dev/null
+              fi
+              SURV_VM="$(gcloud compute instances list \
+                --filter="name=${CANARY_STACK_NAME}" --format='value(name)' | wc -l | tr -d '[:space:]')"
+              if [[ "${SURV_VM}" != "0" ]]; then
+                echo "::error::Surviving GCP VM count: ${SURV_VM}" >&2
+                exit 1
+              fi
+              ;;
+            azure)
+              if az group exists --name "${CANARY_STACK_NAME}" | grep -qx true; then
+                az group delete --name "${CANARY_STACK_NAME}" --yes --output none
+              fi
+              if az group exists --name "${CANARY_STACK_NAME}" | grep -qx true; then
+                echo "::error::Azure resource group ${CANARY_STACK_NAME} still exists" >&2
+                exit 1
+              fi
+              ;;
+          esac
+          echo "OK: teardown complete with 0 surviving resources for ${CANARY_STACK_NAME}"
+
+      - name: Open or update deduplicated cloud-canary issue on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          OUT_AUTH: ${{ steps.auth.outcome }}
+          OUT_PRECHECK: ${{ steps.precheck.outcome }}
+          OUT_DEPLOY: ${{ steps.deploy.outcome }}
+          OUT_PROBE: ${{ steps.probe.outcome }}
+          OUT_TEARDOWN: ${{ steps.teardown.outcome }}
+        run: |
+          set -euo pipefail
+          TITLE="[cloud-canary] Live free-tier canary failure (${CANARY_LEG})"
+          BODY_FILE="${RUNNER_TEMP}/cloud-canary-issue.md"
+          {
+            printf 'Automated Tier 2 `cloud-canary.yml` leg **%s** failed.\n\n' "${CANARY_LEG}"
+            printf -- '- Cloud: `%s` | PG: `%s` | Mode: `%s` | SKU: `%s` | Region: `%s`\n' \
+              "${CANARY_CLOUD}" "${CANARY_PG_MODE}" "${CANARY_CONNECT_MODE}" "${CANARY_SKU}" "${CANARY_REGION}"
+            printf -- '- Outcomes: auth=`%s`, precheck=`%s`, deploy=`%s`, probe=`%s`, teardown=`%s`\n' \
+              "${OUT_AUTH}" "${OUT_PRECHECK}" "${OUT_DEPLOY}" "${OUT_PROBE}" "${OUT_TEARDOWN}"
+            printf -- '- Run: %s\n' "${RUN_URL}"
+          } > "${BODY_FILE}"
+          gh label create cloud-canary --color d93f0b \
+            --description "Live cloud free-tier canary failure" 2>/dev/null || true
+          EXISTING="$(gh issue list --label cloud-canary --state open --search "${TITLE} in:title" --limit 1 --json number --jq '.[0].number // empty')"
+          if [[ -n "${EXISTING}" ]]; then
+            gh issue comment "${EXISTING}" --body-file "${BODY_FILE}"
+          else
+            gh issue create --title "${TITLE}" --label cloud-canary --body-file "${BODY_FILE}"
+          fi
+
+  orphan-sweeper:
+    name: 6-Hourly Orphan Resource Sweeper & $1 Budget Check
+    if: >-
+      vars.IMP_CLOUD_CANARY_ENABLED == 'true' &&
+      (
+        (github.event_name == 'schedule' && github.event.schedule == '41 */6 * * *') ||
+        (github.event_name != 'schedule' && (inputs.mode == 'sweep' || inputs.mode == 'both'))
+      )
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+      issues: write
+    env:
+      CANARY_RUN_ID: ${{ github.run_id }}
+      AWS_ROLE_ARN: ${{ vars.IMP_CANARY_AWS_ROLE_ARN || '' }}
+      AWS_ACCOUNT_ID: ${{ vars.IMP_CANARY_AWS_ACCOUNT_ID || '' }}
+      AWS_REGION: us-east-1
+      GCP_PROJECT_ID: ${{ vars.IMP_CANARY_GCP_PROJECT_ID || '' }}
+      GCP_WIF_PROVIDER: ${{ vars.IMP_CANARY_GCP_WIF_PROVIDER || '' }}
+      GCP_SERVICE_ACCOUNT: ${{ vars.IMP_CANARY_GCP_SERVICE_ACCOUNT || '' }}
+      GCP_BILLING_ACCOUNT: ${{ vars.IMP_CANARY_GCP_BILLING_ACCOUNT || '' }}
+      AZURE_CLIENT_ID: ${{ vars.IMP_CANARY_AZURE_CLIENT_ID || '' }}
+      AZURE_TENANT_ID: ${{ vars.IMP_CANARY_AZURE_TENANT_ID || '' }}
+      AZURE_SUBSCRIPTION_ID: ${{ vars.IMP_CANARY_AZURE_SUBSCRIPTION_ID || '' }}
+    steps:
+      - name: Sweep expired imp-canary resources & assert zero untagged billables
+        id: sweep
+        run: |
+          set -euo pipefail
+          set +x
+          umask 077
+
+          WORK="${RUNNER_TEMP}/cloud-orphan-sweep"
+          mkdir -p "${WORK}"
+          trap 'find "${WORK}" -type f -exec shred -u {} + 2>/dev/null || true; rm -rf "${WORK}"' EXIT
+          NOW_EPOCH="$(date -u +%s)"
+          FAILURES=0
+
+          fetch_jwt() {
+            local aud="$1" out="$2"
+            local cfg="${out}.cfg" raw="${out}.json"
+            python3 -B - "${aud}" "${cfg}" <<'PY'
+          import os, pathlib, sys, urllib.parse
+          base = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
+          sep = "&" if "?" in base else "?"
+          url = f"{base}{sep}audience={urllib.parse.quote(sys.argv[1], safe='')}"
+          tok = os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]
+          if any(c in url + tok for c in '\r\n"\\'):
+            sys.exit(1)
+          pathlib.Path(sys.argv[2]).write_text(f'url = "{url}"\nheader = "Authorization: bearer {tok}"\n', encoding="utf-8")
+          PY
+            curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsS -K "${cfg}" -o "${raw}"
+            python3 -B -c 'import json,pathlib,sys; pathlib.Path(sys.argv[2]).write_text(json.loads(pathlib.Path(sys.argv[1]).read_text())["value"], encoding="ascii")' "${raw}" "${out}"
+            shred -u "${cfg}" "${raw}" 2>/dev/null || rm -f "${cfg}" "${raw}"
+          }
+
+          # AWS sweep (expired stacks + untagged running EC2/RDS + $1.00 budget).
+          if [[ -n "${AWS_ROLE_ARN}" && -n "${AWS_ACCOUNT_ID}" ]]; then
+            fetch_jwt "sts.amazonaws.com" "${WORK}/aws.jwt"
+            export AWS_WEB_IDENTITY_TOKEN_FILE="${WORK}/aws.jwt"
+            export AWS_ROLE_SESSION_NAME="imp-sweep-${CANARY_RUN_ID:0:32}"
+            aws cloudformation describe-stacks --output json > "${WORK}/aws-stacks.json"
+            mapfile -t EXP_STACKS < <(python3 -B - "${WORK}/aws-stacks.json" "${NOW_EPOCH}" <<'PY'
+          import json, pathlib, sys
+          now = int(sys.argv[2])
+          for s in json.loads(pathlib.Path(sys.argv[1]).read_text()).get("Stacks", []):
+            tags = {t["Key"]: t["Value"] for t in s.get("Tags", [])}
+            if tags.get("imp-canary") == "true" and int(tags.get("imp-canary-expires-epoch", "0") or 0) < now:
+              print(s["StackName"])
+          PY
+            )
+            for st in "${EXP_STACKS[@]}"; do
+              echo "Deleting expired AWS stack: ${st}"
+              aws cloudformation delete-stack --stack-name "${st}"
+            done
+            aws ec2 describe-instances \
+              --filters "Name=instance-state-name,Values=pending,running,stopping,stopped" \
+              --output json > "${WORK}/aws-ec2.json"
+            aws rds describe-db-instances --output json > "${WORK}/aws-rds.json"
+            aws budgets describe-budgets --account-id "${AWS_ACCOUNT_ID}" --output json > "${WORK}/aws-budgets.json"
+            if ! python3 -B - "${WORK}/aws-ec2.json" "${WORK}/aws-rds.json" "${WORK}/aws-budgets.json" "${CANARY_BUDGET_MAX_USD}" "${CANARY_ANOMALY_USD}" <<'PY'
+          import json, pathlib, sys
+          bad = []
+          for r in json.loads(pathlib.Path(sys.argv[1]).read_text()).get("Reservations", []):
+            for i in r.get("Instances", []):
+              tags = {t["Key"]: t["Value"] for t in i.get("Tags", [])}
+              if tags.get("imp-canary") != "true":
+                bad.append(f"ec2:{i['InstanceId']}")
+          for db in json.loads(pathlib.Path(sys.argv[2]).read_text()).get("DBInstances", []):
+            tags = {t["Key"]: t["Value"] for t in db.get("TagList", [])}
+            if tags.get("imp-canary") != "true":
+              bad.append(f"rds:{db['DBInstanceIdentifier']}")
+          cap, anomaly = float(sys.argv[4]), float(sys.argv[5])
+          usd = [
+              b for b in json.loads(pathlib.Path(sys.argv[3]).read_text()).get("Budgets", [])
+              if b.get("BudgetLimit", {}).get("Unit") == "USD"
+          ]
+          limits = [float(b["BudgetLimit"]["Amount"]) for b in usd]
+          if not any(lim <= cap for lim in limits):
+            bad.append(f"missing-budget<=${cap:.2f}")
+          for b in usd:
+            calc = b.get("CalculatedSpend") or {}
+            for field in ("ActualSpend", "ForecastedSpend"):
+              sp = calc.get(field) or {}
+              if sp.get("Unit") == "USD" and sp.get("Amount") is not None and float(sp["Amount"]) > anomaly:
+                bad.append(f"budget:{b.get('BudgetName', '?')}:{field}=${float(sp['Amount']):.4f}>${anomaly:.2f}")
+          if bad:
+            raise SystemExit(f"AWS sweeper violations: {bad}")
+          PY
+            then
+              FAILURES=$((FAILURES + 1))
+            fi
+          else
+            echo "::error::Missing AWS canary OIDC vars for orphan-sweeper while IMP_CLOUD_CANARY_ENABLED=true" >&2
+            FAILURES=$((FAILURES + 1))
+          fi
+
+          # GCP sweep (expired VMs + companion firewall/subnet/VPC/SA + untagged VMs).
+          if [[ -n "${GCP_PROJECT_ID}" && -n "${GCP_WIF_PROVIDER}" && -n "${GCP_SERVICE_ACCOUNT}" ]]; then
+            fetch_jwt "https://iam.googleapis.com/${GCP_WIF_PROVIDER}" "${WORK}/gcp.jwt"
+            export CLOUDSDK_CONFIG="${WORK}/gcloud"
+            mkdir -p "${CLOUDSDK_CONFIG}"
+            gcloud iam workload-identity-pools create-cred-config "${GCP_WIF_PROVIDER}" \
+              --service-account="${GCP_SERVICE_ACCOUNT}" \
+              --credential-source-file="${WORK}/gcp.jwt" \
+              --output-file="${WORK}/gcp-wif.json" >/dev/null
+            gcloud auth login --cred-file="${WORK}/gcp-wif.json" --quiet >/dev/null
+            delete_gcp_companions() {
+              local inst="$1" region="$2"
+              local sa="imp-${inst:0:22}-vm@${GCP_PROJECT_ID}.iam.gserviceaccount.com"
+              if gcloud compute firewall-rules describe "${inst}-allow-http-https" --project="${GCP_PROJECT_ID}" >/dev/null 2>&1; then
+                gcloud compute firewall-rules delete "${inst}-allow-http-https" --project="${GCP_PROJECT_ID}" --quiet
+              fi
+              if [[ -n "${region}" ]] && gcloud compute networks subnets describe "${inst}-subnet" --region="${region}" --project="${GCP_PROJECT_ID}" >/dev/null 2>&1; then
+                gcloud compute networks subnets delete "${inst}-subnet" --region="${region}" --project="${GCP_PROJECT_ID}" --quiet
+              fi
+              if gcloud compute networks describe "${inst}-vpc" --project="${GCP_PROJECT_ID}" >/dev/null 2>&1; then
+                gcloud compute networks delete "${inst}-vpc" --project="${GCP_PROJECT_ID}" --quiet
+              fi
+              if gcloud iam service-accounts describe "${sa}" --project="${GCP_PROJECT_ID}" >/dev/null 2>&1; then
+                gcloud iam service-accounts delete "${sa}" --project="${GCP_PROJECT_ID}" --quiet
+              fi
+            }
+            gcloud compute instances list --project="${GCP_PROJECT_ID}" --format=json > "${WORK}/gcp-vms.json"
+            mapfile -t EXP_VMS < <(python3 -B - "${WORK}/gcp-vms.json" "${NOW_EPOCH}" <<'PY'
+          import json, pathlib, sys
+          now = int(sys.argv[2])
+          for vm in json.loads(pathlib.Path(sys.argv[1]).read_text()):
+            lbl = vm.get("labels") or {}
+            if lbl.get("imp-canary") == "true" and int(lbl.get("imp-canary-expires-epoch", "0") or 0) < now:
+              print(f"{vm['name']} {vm['zone'].rsplit('/', 1)[-1]}")
+          PY
+            )
+            for pair in "${EXP_VMS[@]}"; do
+              read -r vm_name vm_zone <<< "${pair}"
+              echo "Deleting expired GCP VM and companions: ${vm_name} (${vm_zone})"
+              gcloud compute instances delete "${vm_name}" --zone="${vm_zone}" --project="${GCP_PROJECT_ID}" --quiet
+              delete_gcp_companions "${vm_name}" "${vm_zone%-*}"
+            done
+            # Also reap orphaned imp-c-*-vpc stacks older than CANARY_TTL_SECS with no live VM.
+            gcloud compute networks list --project="${GCP_PROJECT_ID}" --format=json > "${WORK}/gcp-vpcs.json"
+            mapfile -t ORPHAN_VPCS < <(python3 -B - "${WORK}/gcp-vpcs.json" "${WORK}/gcp-vms.json" "${NOW_EPOCH}" "${CANARY_TTL_SECS}" <<'PY'
+          import datetime, json, pathlib, sys
+          now, ttl = int(sys.argv[3]), int(sys.argv[4])
+          live_vms = {
+              vm["name"]
+              for vm in json.loads(pathlib.Path(sys.argv[2]).read_text())
+              if not (
+                  (vm.get("labels") or {}).get("imp-canary") == "true"
+                  and int((vm.get("labels") or {}).get("imp-canary-expires-epoch", "0") or 0) < now
+              )
+          }
+          for net in json.loads(pathlib.Path(sys.argv[1]).read_text()):
+            name = net.get("name", "")
+            if not (name.startswith("imp-c-") and name.endswith("-vpc")):
+              continue
+            inst = name[:-4]
+            if inst in live_vms:
+              continue
+            ts_raw = net.get("creationTimestamp", "")
+            if not ts_raw:
+              continue
+            created = datetime.datetime.fromisoformat(ts_raw.replace("Z", "+00:00")).timestamp()
+            if now - created <= ttl:
+              continue
+            region = ""
+            for sub in net.get("subnetworks") or []:
+              parts = sub.split("/")
+              if "regions" in parts:
+                idx = parts.index("regions")
+                if idx + 1 < len(parts):
+                  region = parts[idx + 1]
+                  break
+            print(f"{inst} {region}")
+          PY
+            )
+            for pair in "${ORPHAN_VPCS[@]}"; do
+              read -r inst_name inst_region <<< "${pair}"
+              echo "Deleting orphaned GCP canary network/SA: ${inst_name}"
+              delete_gcp_companions "${inst_name}" "${inst_region:-}"
+            done
+            if [[ -n "${GCP_BILLING_ACCOUNT}" ]]; then
+              gcloud billing budgets list --billing-account="${GCP_BILLING_ACCOUNT}" --format=json > "${WORK}/gcp-budgets.json"
+            else
+              printf '[]\n' > "${WORK}/gcp-budgets.json"
+            fi
+            if ! python3 -B - "${WORK}/gcp-vms.json" "${WORK}/gcp-budgets.json" "${CANARY_BUDGET_MAX_USD}" "${CANARY_ANOMALY_USD}" <<'PY'
+          import json, pathlib, sys
+          bad = [f"vm:{vm['name']}" for vm in json.loads(pathlib.Path(sys.argv[1]).read_text()) if (vm.get("labels") or {}).get("imp-canary") != "true"]
+          cap, anomaly = float(sys.argv[3]), float(sys.argv[4])
+          limits = []
+          has_anomaly_rule = False
+          for b in json.loads(pathlib.Path(sys.argv[2]).read_text()):
+            amt = (b.get("amount") or {}).get("specifiedAmount") or {}
+            if amt.get("currencyCode") == "USD":
+              lim = float(amt.get("units", 0)) + float(amt.get("nanos", 0)) / 1e9
+              limits.append(lim)
+              for rule in b.get("thresholdRules") or []:
+                pct = rule.get("thresholdPercent")
+                if pct is not None and lim * float(pct) <= anomaly + 1e-9:
+                  has_anomaly_rule = True
+          if not any(lim <= cap for lim in limits):
+            bad.append(f"missing-budget<=${cap:.2f}")
+          if not has_anomaly_rule:
+            bad.append(f"missing-threshold-rule<=${anomaly:.2f}")
+          if bad:
+            raise SystemExit(f"GCP sweeper violations: {bad}")
+          PY
+            then
+              FAILURES=$((FAILURES + 1))
+            fi
+          else
+            echo "::error::Missing GCP canary OIDC vars for orphan-sweeper while IMP_CLOUD_CANARY_ENABLED=true" >&2
+            FAILURES=$((FAILURES + 1))
+          fi
+
+          # Azure sweep (expired resource groups + untagged VMs).
+          if [[ -n "${AZURE_CLIENT_ID}" && -n "${AZURE_TENANT_ID}" && -n "${AZURE_SUBSCRIPTION_ID}" ]]; then
+            fetch_jwt "api://AzureADTokenExchange" "${WORK}/az.jwt"
+            export AZURE_CONFIG_DIR="${WORK}/azure"
+            mkdir -p "${AZURE_CONFIG_DIR}"
+            # Invoke Azure CLI strictly in-process so the OIDC JWT never enters argv.
+            AZ_PY="$(python3 -B - <<'PY'
+          import os, pathlib, re, shutil, subprocess
+          cands = ["/opt/az/bin/python3"]
+          az_bin = shutil.which("az")
+          if az_bin:
+            try:
+              txt = pathlib.Path(az_bin).read_text(encoding="utf-8", errors="ignore")[:4096]
+              for m in re.finditer(r"(/[^\s'\"$]*python[0-9.]*)", txt):
+                cands.append(m.group(1))
+            except OSError:
+              pass
+          py3 = shutil.which("python3")
+          if py3:
+            cands.append(py3)
+          seen = set()
+          for c in cands:
+            if c in seen or not (os.path.isfile(c) and os.access(c, os.X_OK)):
+              continue
+            seen.add(c)
+            r = subprocess.run([c, "-B", "-c", "import azure.cli.core"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if r.returncode == 0:
+              print(c)
+              break
+          PY
+          )"
+            if [[ -z "${AZ_PY}" ]]; then
+              echo "::error::Cannot locate Python interpreter with azure.cli.core for in-process OIDC login (refusing to pass JWT in argv)" >&2
+              exit 1
+            fi
+            "${AZ_PY}" -B - "${WORK}/az.jwt" <<'PY'
+          import os, pathlib, sys
+          from azure.cli.core import get_default_cli
+          jwt = pathlib.Path(sys.argv[1]).read_text(encoding="ascii").strip()
+          sys.exit(get_default_cli().invoke([
+              "login", "--service-principal",
+              "--username", os.environ["AZURE_CLIENT_ID"],
+              "--tenant", os.environ["AZURE_TENANT_ID"],
+              "--federated-token", jwt, "--output", "none",
+          ]))
+          PY
+            az account set --subscription "${AZURE_SUBSCRIPTION_ID}"
+            az group list --output json > "${WORK}/az-rgs.json"
+            mapfile -t EXP_RGS < <(python3 -B - "${WORK}/az-rgs.json" "${NOW_EPOCH}" <<'PY'
+          import json, pathlib, sys
+          now = int(sys.argv[2])
+          for rg in json.loads(pathlib.Path(sys.argv[1]).read_text()):
+            tags = rg.get("tags") or {}
+            if tags.get("imp-canary") == "true" and int(tags.get("imp-canary-expires-epoch", "0") or 0) < now:
+              print(rg["name"])
+          PY
+            )
+            for rg in "${EXP_RGS[@]}"; do
+              echo "Deleting expired Azure resource group: ${rg}"
+              az group delete --name "${rg}" --yes --no-wait --output none
+            done
+            az vm list --output json > "${WORK}/az-vms.json"
+            az consumption budget list --output json > "${WORK}/az-budgets.json"
+            if ! python3 -B - "${WORK}/az-rgs.json" "${WORK}/az-vms.json" "${WORK}/az-budgets.json" "${CANARY_BUDGET_MAX_USD}" "${CANARY_ANOMALY_USD}" <<'PY'
+          import json, pathlib, sys
+          tagged_rgs = {
+              rg["name"].lower()
+              for rg in json.loads(pathlib.Path(sys.argv[1]).read_text())
+              if (rg.get("tags") or {}).get("imp-canary") == "true"
+          }
+          bad = [
+              f"vm:{vm['id']}" for vm in json.loads(pathlib.Path(sys.argv[2]).read_text())
+              if vm.get("resourceGroup", "").lower() not in tagged_rgs
+              and (vm.get("tags") or {}).get("imp-canary") != "true"
+          ]
+          cap, anomaly = float(sys.argv[4]), float(sys.argv[5])
+          budgets = json.loads(pathlib.Path(sys.argv[3]).read_text())
+          limits = [float(b["amount"]) for b in budgets if "amount" in b]
+          if not any(lim <= cap for lim in limits):
+            bad.append(f"missing-budget<=${cap:.2f}")
+          for b in budgets:
+            for field in ("currentSpend", "forecastSpend"):
+              sp = b.get(field) or {}
+              if sp.get("amount") is not None and float(sp["amount"]) > anomaly:
+                bad.append(f"budget:{b.get('name', '?')}:{field}=${float(sp['amount']):.4f}>${anomaly:.2f}")
+          if bad:
+            raise SystemExit(f"Azure sweeper violations: {bad}")
+          PY
+            then
+              FAILURES=$((FAILURES + 1))
+            fi
+          else
+            echo "::error::Missing Azure canary OIDC vars for orphan-sweeper while IMP_CLOUD_CANARY_ENABLED=true" >&2
+            FAILURES=$((FAILURES + 1))
+          fi
+
+          if (( FAILURES > 0 )); then
+            echo "::error::Orphan sweeper found ${FAILURES} violation(s) (missing OIDC vars, untagged resources, or budget/anomaly)" >&2
+            exit 1
+          fi
+          echo "OK: orphan sweep complete (0 untagged billable resources)"
+
+      - name: Open or update deduplicated cloud-canary issue on sweeper failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          TITLE="[cloud-canary] Orphan resource sweeper failure"
+          BODY_FILE="${RUNNER_TEMP}/cloud-sweep-issue.md"
+          printf '6-hourly `orphan-sweeper` failed (check for untagged billable resources or expired canary leaks).\n\n- Run: %s\n' "${RUN_URL}" > "${BODY_FILE}"
+          gh label create cloud-canary --color d93f0b \
+            --description "Live cloud free-tier canary failure" 2>/dev/null || true
+          EXISTING="$(gh issue list --label cloud-canary --state open --search "${TITLE} in:title" --limit 1 --json number --jq '.[0].number // empty')"
+          if [[ -n "${EXISTING}" ]]; then
+            gh issue comment "${EXISTING}" --body-file "${BODY_FILE}"
+          else
+            gh issue create --title "${TITLE}" --label cloud-canary --body-file "${BODY_FILE}"
+          fi

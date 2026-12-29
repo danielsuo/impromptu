@@ -1,4 +1,5 @@
 use super::*;
+use std::net::Ipv4Addr;
 
 fn mk_store() -> (tempfile::TempDir, DeviceAuthStore) {
     let tmp = tempfile::tempdir().unwrap();
@@ -431,4 +432,125 @@ fn replaying_older_than_previous_refresh_token_within_grace_revokes_device() {
     assert!(store
         .authenticate_access_token_at(&p2.access_token, t0 + 3_001)
         .is_none());
+}
+
+#[test]
+fn pairing_status_tracks_lifecycle_across_disk_reload_and_preserves_extra_db_keys() {
+    let (tmp, store_a) = mk_store();
+    let auth_dir = tmp.path().join("auth");
+    let store_b = DeviceAuthStore::open(&auth_dir).unwrap();
+    let iid = "inst_0123456789abcdef0123456789abcdef";
+    let t0 = 1_700_000_000_000i64;
+
+    // Unknown pairing ID -> NotFound.
+    let missing = store_a.pairing_status_at("pair_missing", t0).unwrap();
+    assert_eq!(missing.state, PairingState::NotFound);
+    assert_eq!(missing.expires_at_ms, None);
+    assert_eq!(missing.consumed_at_ms, None);
+
+    // Inject sibling store_http top-level keys + future key and confirm lossless round-trip.
+    let db_path = auth_dir.join(DEVICES_DB_FILENAME);
+    let mut raw_val: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&db_path).unwrap()).unwrap();
+    raw_val["cloud_bootstrap"] = serde_json::json!({
+        "pairing_id": "pair_cloud_1",
+        "token_hash": "deadbeef",
+        "expires_at_ms": t0 + 900_000,
+    });
+    raw_val["cloud_bootstrap_audit"] = serde_json::json!([{"source_ip_prefix": "203.0.113.0/24"}]);
+    raw_val["future_store_http_key"] = serde_json::json!({"v": 2});
+    std::fs::write(&db_path, serde_json::to_string_pretty(&raw_val).unwrap()).unwrap();
+
+    // Pending -> Consumed observed by a separate handle after atomic rename.
+    let offer = store_a
+        .start_pairing_at(pair_input(DeviceScope::Owner, 60), t0)
+        .unwrap();
+    let after_write: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&db_path).unwrap()).unwrap();
+    assert_eq!(after_write["cloud_bootstrap"], raw_val["cloud_bootstrap"]);
+    assert_eq!(
+        after_write["cloud_bootstrap_audit"],
+        raw_val["cloud_bootstrap_audit"]
+    );
+    assert_eq!(
+        after_write["future_store_http_key"],
+        raw_val["future_store_http_key"]
+    );
+
+    let pending = store_a.pairing_status_at(&offer.pairing_id, t0 + 100).unwrap();
+    assert_eq!(pending.state, PairingState::Pending);
+    assert_eq!(pending.expires_at_ms, Some(t0 + 60_000));
+    assert_eq!(pending.consumed_at_ms, None);
+
+    store_b
+        .exchange_pairing_at(
+            PairExchangeInput {
+                code: offer.qr_code.clone(),
+                device_label: Some("iPhone".into()),
+                platform: Some("ios".into()),
+                ..Default::default()
+            },
+            ip(2),
+            iid,
+            t0 + 5_000,
+        )
+        .unwrap();
+
+    // store_a must reload the atomically renamed devices.db and see Consumed + new device.
+    let consumed = store_a.pairing_status_at(&offer.pairing_id, t0 + 6_000).unwrap();
+    assert_eq!(consumed.state, PairingState::Consumed);
+    assert_eq!(consumed.consumed_at_ms, Some(t0 + 5_000));
+    let devices = store_a.list_devices(None).unwrap();
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0].created_at_ms, t0 + 5_000);
+
+    // Replay stays rejected and leaves status Consumed.
+    assert!(matches!(
+        store_b.exchange_pairing_at(
+            PairExchangeInput {
+                code: offer.qr_code,
+                ..Default::default()
+            },
+            ip(2),
+            iid,
+            t0 + 7_000,
+        ),
+        Err(DeviceAuthError::Unauthorized("pairing code already used"))
+    ));
+
+    // Expired offer -> Expired at exact boundary.
+    let exp_offer = store_a
+        .start_pairing_at(pair_input(DeviceScope::ReadOnly, 10), t0)
+        .unwrap();
+    assert_eq!(
+        store_a.pairing_status_at(&exp_offer.pairing_id, t0 + 9_999).unwrap().state,
+        PairingState::Pending
+    );
+    assert_eq!(
+        store_a.pairing_status_at(&exp_offer.pairing_id, t0 + 10_000).unwrap().state,
+        PairingState::Expired
+    );
+
+    // Burned offer after MAX_PAIR_FAILED_ATTEMPTS bad guesses -> Burned.
+    let burn_offer = store_a
+        .start_pairing_at(pair_input(DeviceScope::Owner, 300), t0 + 20_000)
+        .unwrap();
+    for i in 0..MAX_PAIR_FAILED_ATTEMPTS {
+        let _ = store_b.exchange_pairing_at(
+            PairExchangeInput {
+                code: "0000-0000".into(),
+                ..Default::default()
+            },
+            ip(10 + i as u8),
+            iid,
+            t0 + 21_000 + i64::from(i),
+        );
+    }
+    assert_eq!(
+        store_a
+            .pairing_status_at(&burn_offer.pairing_id, t0 + 22_000)
+            .unwrap()
+            .state,
+        PairingState::Burned
+    );
 }

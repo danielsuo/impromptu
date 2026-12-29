@@ -1,13 +1,12 @@
 # Impromptu OSS Skills
 
 Open-source, tool-agnostic, repo-neutral agent skills and engineering principle
-manuals loaded via `plugins/skills/` (`SKILL.md` discovery) and `skills.json`.
+manuals loaded via `packages/skills/` (`SKILL.md` discovery) and `skills.json`.
 
--   `create-plugin/`: Idempotent plugin scaffolder (`scripts/scaffold.py`,
-    `templates/`) and authoring guide for `asset`, `oop` (`core::rpc` v1 in
-    POSIX shell or Rust), and `inproc` (`core::Plugin`) plugins with mandatory
-    `tests/` and `verifiers/` (`<dir>/verifiers/verify.sh`), plus optional
-    strict-TS widget and bundled skill stubs.
+-   `create-package/`: Authoring, `.d.ts` codegen, validation, packing, and
+    installation guide for Impromptu v2 six-slot packages (`package.toml`,
+    `imp-bundle.toml` v2, `imp pkg`, `imp install`), plus the validated `race`
+    test-fixture package under `create-package/fixtures/race/`.
 -   `explain/`: Literal, analogy-free top-down technical explanation skill.
 -   `hacking-impromptu/`: Live workspace introspection (`imp inspect`), Command
     Palette (`Cmd+Shift+P`) hacking, declarative UI/workflow seams,
@@ -26,8 +25,9 @@ manuals loaded via `plugins/skills/` (`SKILL.md` discovery) and `skills.json`.
 
 Repo-specific Impromptu development, UI architecture, and self-hosting flywheel
 workflows are consolidated into the unified `flywheel` skill inside the
-first-party `flywheel` plugin at `plugins/flywheel/skills/flywheel/` (`SKILL.md`
-plus `references/`). See also `ui/skills/` for the 8 bundled UI skills
-(`create-layout`, `ui-animations`, `ui-construct`, `ui-craft`,
-`ui-interactions`, `ui-widgets`, `views`, `web-ui-design`) registered by
-`impromptu_ui` (`ui/src/api_skills.rs`).
+first-party `flywheel` plugin at `packages/flywheel/skills/flywheel/` (`SKILL.md`
+plus `references/`). See also `ui/skills/` for the 1 bundled UI skill
+(`construct-view`) registered by `impromptu_ui` (`ui/src/bundled_skills.rs`),
+plus the disk-discovered `design-ui` UI and dashboard authoring skill (with
+modular
+`references/`).

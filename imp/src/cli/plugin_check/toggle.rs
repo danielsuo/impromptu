@@ -5,10 +5,13 @@ use super::{
     build_cli_contract_graph, collect_manifest_dirs, normalize_schema_for_toml,
     probe_live_tools,
 };
-use impromptu_core::config::write_file_atomic;
+use crate::runtime::plugin_fs::{
+    load_spec_from_path_with_default_grant, validate_and_load_plugin_path,
+};
+use crate::runtime::write_file_atomic;
 use impromptu_services::plugin_config::set_plugin_groups_enabled;
 use impromptu_core::contracts::EntityScope;
-use impromptu_core::plugin::{is_store_backend_plugin, load_spec_from_path_with_default_grant, validate_and_load_plugin_path, ToolDecl};
+use impromptu_core::plugin::{is_store_backend_plugin, ToolDecl};
 use impromptu_services::{ContractGraph, ToggleImpact};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;

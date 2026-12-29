@@ -1,0 +1,2067 @@
+// Headless-Chrome CDP verification for the guided, declarative Harness Provider Onboarding &
+// API-Key Update flow (task-6796, goal-1455 Step 2) across Desktop (1440x900) & Mobile (390x844)
+// in Light & Dark themes under strict CSP (`style-src 'self' 'nonce-...'`).
+
+import assert from 'node:assert/strict';
+import {type ChildProcess, spawn} from 'node:child_process';
+import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {createServer, type Server} from 'node:http';
+import type {AddressInfo} from 'node:net';
+import {dirname, extname, join, resolve} from 'node:path';
+import {after, before, describe, it} from 'node:test';
+import {fileURLToPath} from 'node:url';
+
+import {findChromeBin, resolveTmpParent} from '../../../../ui/tests/craft_tier_a.ts';
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
+const UI_DIR = join(REPO_ROOT, 'ui');
+const WB_UI_DIR = join(REPO_ROOT, 'packages', 'workbench', 'ui');
+const WB_DIST_DIR = join(WB_UI_DIR, 'dist');
+const AG_UI_DIR = join(REPO_ROOT, 'packages', 'agents', 'ui');
+const AG_DIST_DIR = join(AG_UI_DIR, 'dist');
+const REQUIRE_CDP = process.env['IMP_REQUIRE_CDP'] === '1';
+const SHOT_DIR = process.env['IMP_SAVE_SCREENSHOTS'] ?? '';
+const CHROME = findChromeBin();
+const SKIP_CDP = !CHROME && !REQUIRE_CDP ? 'Chrome binary unavailable (set IMP_REQUIRE_CDP=1 to fail closed)' : false;
+const NONCE = 'imp-cdp-nonce-6796';
+
+const MANIFEST = JSON.parse(readFileSync(join(UI_DIR, 'dist', 'asset_manifest.json'), 'utf8')) as {
+  asset_manifest_hash: string;
+  assets: Record<string, { mime: string }>;
+};
+const MH = MANIFEST.asset_manifest_hash;
+const MIME: Record<string, string> = {
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.json': 'application/json; charset=utf-8',
+};
+
+function resolveUiAsset(logical: string): string | null {
+  if (logical === 'ui/theme.css') return join(UI_DIR, 'dist', 'theme.css');
+  if (logical === 'ui/boot.css') return join(UI_DIR, 'dist', 'boot.css');
+  if (logical === 'ui/boot.js') return join(UI_DIR, 'dist', 'boot.js');
+  if (!logical.startsWith('ui/')) return null;
+  const rel = logical.slice(3);
+  if (rel.endsWith('.css')) {
+    const p = resolve(UI_DIR, rel);
+    return p.startsWith(`${UI_DIR}/`) && existsSync(p) ? p : null;
+  }
+  if (rel.endsWith('.js')) {
+    const parts = rel.split('/');
+    if (parts.length < 2) return null;
+    const p = resolve(UI_DIR, [parts[0]!, 'dist', ...parts.slice(1)].join('/'));
+    if (p.startsWith(`${UI_DIR}/`) && existsSync(p)) return p;
+    const slash = rel.lastIndexOf('/');
+    const alt = resolve(UI_DIR, `${rel.slice(0, slash)}/dist/${rel.slice(slash + 1)}`);
+    return alt.startsWith(`${UI_DIR}/`) && existsSync(alt) ? alt : null;
+  }
+  return null;
+}
+
+function buildHtml(origin: string): string {
+  const base = `${origin}/assets/${MH}/ui`;
+  const imports: Record<string, string> = {
+    '@imp/theme': `${base}/theme/index.js`,
+    '@imp/theme/': `${base}/theme/`,
+    '@imp/core/': `${base}/core/`,
+    '@imp/components/': `${base}/components/`,
+    '@plugin/workbench/': `${origin}/plugin-assets/workbench/`,
+    '@plugin/agents/': `${origin}/plugin-assets/agents/`,
+  };
+  for (const k of Object.keys(MANIFEST.assets)) {
+    if (k.startsWith('ui/core/') && k.endsWith('.js')) {
+      const r = k.slice('ui/core/'.length);
+      imports[`@imp/core/${r}`] = `${base}/core/${r}`;
+      imports[`@imp/core/${r.slice(0, -3)}`] = `${base}/core/${r}`;
+    } else if (k.startsWith('ui/components/') && k.endsWith('.js')) {
+      const r = k.slice('ui/components/'.length);
+      imports[`@imp/components/${r}`] = `${base}/components/${r}`;
+      imports[`@imp/components/${r.slice(0, -3)}`] = `${base}/components/${r}`;
+    }
+  }
+  const compCss = Object.keys(MANIFEST.assets)
+    .filter((k) => k.startsWith('ui/components/') && k.endsWith('.css'))
+    .sort()
+    .map((k) => `<link rel="stylesheet" href="${base}/${k.slice(3)}">`)
+    .join('\n');
+  const wbCss = ['shell.css', 'topbar.css', 'bottombar.css', 'omnibox.css', 'feedback.css', 'settings.css']
+    .map((c) => `<link rel="stylesheet" href="${origin}/plugin-assets/workbench/${c}">`)
+    .join('\n');
+  return `<!doctype html>
+<html lang="en" data-theme="warm-paper" data-scheme="light" data-contrast="normal" dir="ltr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="${base}/theme.css">
+<link rel="stylesheet" href="${base}/theme/themes/terminal-one-dark.css">
+<link rel="stylesheet" href="${base}/theme/themes/warm-paper.css">
+<link rel="stylesheet" href="${base}/boot.css">
+${compCss}
+${wbCss}
+<style nonce="${NONCE}">html, body, #host { margin: 0; inline-size: 100%; block-size: 100dvh; overflow: hidden; }</style>
+<script type="importmap" nonce="${NONCE}">${JSON.stringify({ imports }).replace(/</g, '\\u003c')}</script>
+</head>
+<body>
+<div id="host"></div>
+<script type="module" nonce="${NONCE}">
+import { signal } from '@imp/core/reactive.js';
+import { createImpClient } from '@imp/core/host/client.js';
+import { createHttpDeviceAuthApi, mountWorkbenchSettings } from '@plugin/workbench/settings.js';
+import { defineAgentsView } from '@plugin/agents/agents_panel.js';
+window.__cspViolations = [];
+document.addEventListener('securitypolicyviolation', (e) => {
+  window.__cspViolations.push(e.violatedDirective + ':' + e.blockedURI);
+});
+window.__mod = { signal, createImpClient, createHttpDeviceAuthApi, mountWorkbenchSettings, defineAgentsView };
+window.__ready = true;
+</script>
+</body>
+</html>`;
+}
+
+interface Cdp {
+  send(method: string, params?: Record<string, unknown>): Promise<Record<string, unknown>>;
+  evalJs<T>(expr: string): Promise<T>;
+  close(): void;
+}
+
+describe('Harness Provider Onboarding & Key-Update CDP (task-6796)', { skip: SKIP_CDP }, () => {
+  let srv: Server;
+  let origin = '';
+  let chr: ChildProcess;
+  let tmpDir = '';
+  let cdp: Cdp;
+  const pageErrors: string[] = [];
+  const consoleErrors: string[] = [];
+
+  before(async () => {
+    assert.ok(CHROME, 'Chrome binary required when IMP_REQUIRE_CDP=1');
+    srv = createServer((req, res) => {
+      const u = (req.url ?? '/').split('?')[0] ?? '/';
+      if (u === '/') {
+        res.writeHead(200, {
+          'content-type': 'text/html; charset=utf-8',
+          'content-security-policy': `default-src 'self'; script-src 'self' 'nonce-${NONCE}'; style-src 'self' 'nonce-${NONCE}'; img-src 'self' data:;`,
+        });
+        res.end(buildHtml(origin));
+        return;
+      }
+      if (u === '/favicon.ico') {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      let fp: string | null = null;
+      if (u.startsWith(`/assets/${MH}/`)) {
+        fp = resolveUiAsset(u.slice(`/assets/${MH}/`.length));
+      } else if (u.startsWith('/plugin-assets/workbench/')) {
+        const rel = u.slice('/plugin-assets/workbench/'.length);
+        const dir = rel.endsWith('.css') ? WB_UI_DIR : WB_DIST_DIR;
+        const cand = resolve(dir, rel);
+        if (cand.startsWith(`${dir}/`) && existsSync(cand)) fp = cand;
+      } else if (u.startsWith('/plugin-assets/agents/')) {
+        const rel = u.slice('/plugin-assets/agents/'.length);
+        const dir = rel.endsWith('.css') ? AG_UI_DIR : AG_DIST_DIR;
+        const cand = resolve(dir, rel);
+        if (cand.startsWith(`${dir}/`) && existsSync(cand)) fp = cand;
+      }
+      if (fp && existsSync(fp)) {
+        res.writeHead(200, { 'content-type': MIME[extname(fp)] ?? 'application/octet-stream' });
+        res.end(readFileSync(fp));
+        return;
+      }
+      res.writeHead(404);
+      res.end('not found');
+    });
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+    origin = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+
+    tmpDir = mkdtempSync(join(resolveTmpParent(), 'imp-prov-cdp-'));
+    chr = spawn(
+      CHROME,
+      [
+        '--headless=new',
+        '--no-sandbox',
+        '--disable-gpu',
+        '--disable-dev-shm-usage',
+        '--no-first-run',
+        `--user-data-dir=${tmpDir}`,
+        '--remote-debugging-port=0',
+        'about:blank',
+      ],
+      { stdio: ['ignore', 'ignore', 'pipe'] },
+    );
+    const wsUrl = await new Promise<string>((res, rej) => {
+      let buf = '';
+      const t = setTimeout(() => rej(new Error(`Chrome startup timed out: ${buf}`)), 15_000);
+      chr.stderr?.on('data', (c) => {
+        buf += String(c);
+        const m = /DevTools listening on (ws:\/\/\S+)/.exec(buf);
+        if (m) {
+          clearTimeout(t);
+          res(m[1]!);
+        }
+      });
+    });
+    const httpBase = wsUrl.replace(/^ws:/, 'http:').replace(/\/devtools\/.*$/, '');
+    const targets = (await (await fetch(`${httpBase}/json/list`)).json()) as Array<{ type: string; webSocketDebuggerUrl: string }>;
+    const page = targets.find((t) => t.type === 'page');
+    assert.ok(page, 'Chrome must expose a page target');
+    const ws = new WebSocket(page.webSocketDebuggerUrl);
+    await new Promise<void>((r, rej) => {
+      ws.addEventListener('open', () => r(), { once: true });
+      ws.addEventListener('error', rej, { once: true });
+    });
+    let seq = 0;
+    const pending = new Map<number, { res: (v: Record<string, unknown>) => void; rej: (e: Error) => void }>();
+    ws.addEventListener('message', (ev) => {
+      const m = JSON.parse(String(ev.data)) as {
+        id?: number;
+        method?: string;
+        params?: Record<string, unknown>;
+        result?: Record<string, unknown>;
+        error?: { message?: string };
+      };
+      if (typeof m.id === 'number') {
+        const p = pending.get(m.id);
+        if (!p) return;
+        pending.delete(m.id);
+        if (m.error) p.rej(new Error(m.error.message ?? 'CDP error'));
+        else p.res(m.result ?? {});
+      } else if (m.method === 'Runtime.exceptionThrown') {
+        const det = m.params?.['exceptionDetails'] as { text?: string; exception?: { description?: string } } | undefined;
+        pageErrors.push(det?.exception?.description ?? det?.text ?? 'runtime exception');
+      } else if (m.method === 'Runtime.consoleAPICalled' && m.params?.['type'] === 'error') {
+        const args = (m.params['args'] as Array<{ value?: unknown; description?: string }> | undefined) ?? [];
+        consoleErrors.push(args.map((a) => String(a.description ?? a.value ?? '')).join(' '));
+      }
+    });
+    const send = (method: string, params: Record<string, unknown> = {}): Promise<Record<string, unknown>> =>
+      new Promise((res, rej) => {
+        const id = ++seq;
+        pending.set(id, { res, rej });
+        ws.send(JSON.stringify({ id, method, params }));
+      });
+    cdp = {
+      send,
+      async evalJs<T>(expression: string): Promise<T> {
+        const r = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+        const ex = r['exceptionDetails'] as { text?: string; exception?: { description?: string } } | undefined;
+        if (ex) throw new Error(ex.exception?.description ?? ex.text ?? 'eval error');
+        return (r['result'] as { value?: T } | undefined)?.value as T;
+      },
+      close: () => ws.close(),
+    };
+    await cdp.send('Page.enable');
+    await cdp.send('Runtime.enable');
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await cdp.send('Page.navigate', { url: origin });
+    await cdp.evalJs(`new Promise((r, j) => {
+      const t = setTimeout(() => j(new Error('boot timeout')), 15000);
+      const tick = () => window.__ready ? (clearTimeout(t), r(true)) : setTimeout(tick, 20);
+      tick();
+    })`);
+    if (SHOT_DIR) mkdirSync(SHOT_DIR, { recursive: true });
+  });
+
+  after(async () => {
+    cdp?.close();
+    if (chr && chr.exitCode === null) {
+      const exited = new Promise<void>((r) => chr.once('exit', () => r()));
+      chr.kill('SIGKILL');
+      await Promise.race([exited, new Promise<void>((r) => setTimeout(r, 2_000))]);
+    }
+    await new Promise<void>((r) => (srv ? srv.close(() => r()) : r()));
+    if (tmpDir) rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  it('runs full OFF -> ON -> format hint -> 401 recovery -> save -> verify -> update -> Escape -> OFF (keeps key) + auto-detect + 4 viewport/theme overflow checks', async () => {
+    const setupRes = await cdp.evalJs<Record<string, unknown>>(`(async () => {
+      const { signal, createImpClient, createHttpDeviceAuthApi, mountWorkbenchSettings } = window.__mod;
+      const state = {
+        enabled: { acp: false, claude: false, codex: false, gemini: false },
+        vault: {},
+        verifyMode: 'reject_401',
+        deleteCalls: 0,
+        patchCalls: [],
+        toggleCalls: [],
+        putCalls: [],
+      };
+      window.__state = state;
+
+      const buildReports = () => {
+        const gemKey = state.vault['gemini:GEMINI_API_KEY'];
+        const claudeKey = state.vault['claude:ANTHROPIC_API_KEY'];
+        return [
+          {
+            plugin: 'claude',
+            enabled: state.enabled.claude,
+            default_enabled: false,
+            is_harness_provider: true,
+            has_setup: true,
+            state: 'ready',
+            badge: 'Ready',
+            summary: 'Signed in via CLI.',
+            auth: { label: 'Claude CLI', authenticated: true, login_cmd: ['claude', 'auth', 'login'] },
+            secrets: [{
+              key: 'ANTHROPIC_API_KEY',
+              label: 'API key override',
+              optional: true,
+              present: Boolean(claudeKey),
+              ...(claudeKey ? { backend: 'vault', fingerprint: 'key_fp8:c1a2b3d4' } : {}),
+              satisfied_by_auth: true,
+              can_override: true,
+              help_url: 'https://keys.example.com/claude',
+              key_prefix: 'sk-ex-',
+              format_hint: 'Starts with sk-ex- with no spaces.',
+              find_instructions: 'Create a key in the fixture console.',
+              update_instructions: 'Generate a new override key in the fixture console and save it here.',
+              validate: { kind: 'http_get', url: 'https://api.example.com/v1/models' },
+            }],
+            onboarding: {
+              docs_url: 'https://docs.example.com/claude',
+              update_instructions: 'Rotate your override key anytime.',
+              freshness: { status: 'fresh', last_verified: '2026-12-24', age_days: 0, max_age_days: 90 },
+              auto_detected: {
+                already_authenticated: true,
+                binaries_ready: true,
+                detected_binaries: ['claude'],
+                sources: claudeKey ? ['cli_auth', 'vault'] : ['cli_auth'],
+                can_override_key: true,
+              },
+              steps: [
+                { id: 'detect', kind: 'detect', title: 'Check existing setup', body: 'Checking.', status: 'complete' },
+                { id: 'auth', kind: 'auth', title: 'Sign in with account', body: 'Run login.', status: 'complete' },
+                { id: 'secret', kind: 'secret', secret_key: 'ANTHROPIC_API_KEY', title: 'Or add an API key', body: 'Optional.', url: 'https://keys.example.com/claude', url_label: 'Open key console', status: 'skipped', can_override: true },
+                { id: 'verify', kind: 'verify', title: 'Verify connection', body: 'Confirm live access.', status: 'pending' },
+              ],
+            },
+          },
+          {
+            plugin: 'gemini',
+            enabled: state.enabled.gemini,
+            default_enabled: false,
+            is_harness_provider: true,
+            has_setup: true,
+            state: gemKey ? 'ready' : 'needs_secret',
+            badge: gemKey ? 'Ready' : 'Secret Required',
+            summary: gemKey ? 'Ready (vault key configured).' : 'Add GEMINI_API_KEY to continue.',
+            secrets: [{
+              key: 'GEMINI_API_KEY',
+              label: 'Gemini API key',
+              optional: false,
+              present: Boolean(gemKey),
+              ...(gemKey ? { backend: 'vault', fingerprint: gemKey.startsWith('gm-rot') ? 'key_fp8:99887766' : 'key_fp8:11223344' } : {}),
+              can_override: Boolean(gemKey),
+              help_url: 'https://keys.example.com/gemini',
+              placeholder: 'gm-...',
+              key_prefix: 'gm-',
+              format_hint: 'Starts with gm- with no spaces or quotes.',
+              find_instructions: 'Open the fixture key console, click Create API key, and paste it below.',
+              update_instructions: 'Create a replacement key in the fixture console, save it here, then revoke the old key.',
+              validate: { kind: 'http_get', url: 'https://api.example.com/v1/models' },
+            }],
+            onboarding: {
+              docs_url: 'https://docs.example.com/gemini',
+              update_instructions: 'Rotate the key in the fixture console.',
+              freshness: { status: 'fresh', last_verified: '2026-12-24', age_days: 0, max_age_days: 90 },
+              auto_detected: {
+                already_authenticated: Boolean(gemKey),
+                binaries_ready: true,
+                sources: gemKey ? ['vault'] : [],
+                can_override_key: Boolean(gemKey),
+              },
+              steps: [
+                { id: 'detect', kind: 'detect', title: 'Check existing key', body: 'Checking.', status: gemKey ? 'complete' : 'skipped' },
+                { id: 'secret', kind: 'secret', secret_key: 'GEMINI_API_KEY', title: 'Get and save your API key', body: 'Create a key.', url: 'https://keys.example.com/gemini', url_label: 'Open Gemini key console', status: gemKey ? 'complete' : 'action_required' },
+                { id: 'verify', kind: 'verify', title: 'Verify and enable', body: 'Run a quick read-only check.', status: 'pending' },
+              ],
+            },
+          },
+          {
+            plugin: 'codex',
+            enabled: state.enabled.codex,
+            default_enabled: false,
+            is_harness_provider: true,
+            has_setup: true,
+            state: 'error',
+            badge: 'Setup Error',
+            summary: 'CLI probe failed.',
+            onboarding: {
+              docs_url: 'javascript:alert(1)',
+              freshness: { status: 'stale', last_verified: '2026-06-01', age_days: 206, max_age_days: 90, stale: true },
+              auto_detected: { already_authenticated: false, binaries_ready: false },
+              steps: [{ id: 'verify', kind: 'verify', title: 'Verify connection', body: 'Retry check.', status: 'pending' }],
+            },
+          },
+          {
+            plugin: 'acp',
+            enabled: state.enabled.acp,
+            default_enabled: false,
+            is_harness_provider: true,
+            has_setup: true,
+            state: 'needs_binary',
+            badge: 'Needs CLI',
+            summary: 'Install one compatible CLI.',
+            onboarding: {
+              docs_url: 'https://docs.example.com/acp',
+              freshness: { status: 'fresh', last_verified: '2026-12-24', age_days: 0, max_age_days: 90 },
+              auto_detected: { already_authenticated: false, binaries_ready: false },
+              steps: [
+                { id: 'install', kind: 'install', title: 'Install one CLI', body: 'Pick a preset CLI.', url: 'https://docs.example.com/acp', url_label: 'ACP docs', status: 'action_required' },
+                { id: 'verify', kind: 'verify', title: 'Verify connection', body: 'Check readiness.', status: 'pending' },
+              ],
+            },
+          },
+        ];
+      };
+
+      const makeSnap = () => ({
+        file: { path: '/tmp/config.toml', exists: true, writable: true, baseHash: 'h1', overrideCount: 0 },
+        pendingRestartKeys: [],
+        allowRestart: true,
+        unmodeledSections: [],
+        sections: ['claude', 'gemini', 'codex'].map((id, i) => ({
+          id: 'plugins.' + id,
+          category: 'plugins',
+          title: id === 'claude' ? 'Claude Code' : id === 'codex' ? 'Codex' : 'Gemini',
+          order: i,
+          plugin: id,
+          enabledField: {
+            path: 'plugins.' + id + '.enabled',
+            key: 'enabled',
+            title: 'Enable ' + id,
+            description: 'Enable ' + id + ' provider plugin.',
+            owner: { kind: 'plugin', id, groupKind: 'capability' },
+            tags: [],
+            control: 'boolean',
+            defaultValue: false,
+            effectiveValue: state.enabled[id],
+            source: state.enabled[id] ? 'user' : 'default',
+            modified: state.enabled[id],
+            locked: false,
+            reload: 'hot',
+            pendingRestart: false,
+            schema: { type: 'boolean' },
+          },
+          fields: [],
+        })),
+      });
+
+      const jsonResp = (obj, status = 200) =>
+        new Response(JSON.stringify(obj), { status, headers: { 'content-type': 'application/json' } });
+
+      const client = createImpClient({
+        fetch: async (input, init) => {
+          const url = new URL(String(input), location.origin).pathname;
+          const method = init?.method ?? 'GET';
+          if (url === '/api/hello') return jsonResp({ capabilities: [] });
+          if (url === '/api/plugins/setup' && method === 'GET') {
+            state.setupGets = (state.setupGets ?? 0) + 1;
+            return jsonResp({ plugins: buildReports(), secret_store: { default_backend: 'vault' } });
+          }
+          const secM = /^\\/api\\/plugins\\/([^/]+)\\/secrets/.exec(url);
+          if (secM && method === 'DELETE') {
+            state.deleteCalls += 1;
+            return jsonResp({ ok: true });
+          }
+          if (secM && method === 'PUT') {
+            const p = secM[1];
+            const body = JSON.parse(String(init.body));
+            state.putCalls.push({ plugin: p, key: body.key, value: body.value });
+            state.vault[p + ':' + body.key] = body.value;
+            const rep = buildReports().find((r) => r.plugin === p);
+            const warn = p === 'gemini' && !body.value.startsWith('gm-')
+              ? "GEMINI_API_KEY does not match the expected 'gm-' prefix."
+              : undefined;
+            return jsonResp({ ok: true, plugin: p, key: body.key, ...(warn ? { format_warning: warn } : {}), setup: rep });
+          }
+          const verM = /^\\/api\\/plugins\\/([^/]+)\\/setup\\/verify$/.exec(url);
+          if (verM && method === 'POST') {
+            const p = verM[1];
+            const rep = buildReports().find((r) => r.plugin === p);
+            if (state.verifyMode === 'offline') throw new Error('Network unreachable');
+            if (state.verifyMode === 'reject_400') {
+              return jsonResp({
+                ok: false,
+                plugin: p,
+                status: 'upstream_error',
+                secret_key: 'GEMINI_API_KEY',
+                http_status: 400,
+                latency_ms: 39,
+                message: 'Provider returned HTTP 400.',
+                recovery: 'Double-check your API key.',
+                help_url: 'https://keys.example.com/gemini',
+                setup: rep,
+              });
+            }
+            if (state.verifyMode === 'reject_401') {
+              return jsonResp({
+                ok: false,
+                plugin: p,
+                status: 'key_rejected',
+                secret_key: 'GEMINI_API_KEY',
+                http_status: 401,
+                latency_ms: 42,
+                message: 'Key rejected \\u2014 double-check or generate a new key.',
+                recovery: 'Open the provider console to create a replacement key.',
+                help_url: 'https://keys.example.com/gemini',
+                setup: rep,
+              });
+            }
+            return jsonResp({
+              ok: true,
+              plugin: p,
+              status: 'verified',
+              secret_key: p === 'gemini' ? 'GEMINI_API_KEY' : undefined,
+              http_status: 200,
+              latency_ms: 37,
+              message: 'Connection verified (HTTP 200).',
+              setup: rep,
+            });
+          }
+          const togM = /^\\/api\\/plugins\\/([^/]+)\\/toggle$/.exec(url);
+          if (togM && method === 'POST') {
+            const p = togM[1];
+            const body = JSON.parse(String(init.body));
+            state.enabled[p] = Boolean(body.enabled);
+            state.toggleCalls.push({ plugin: p, enabled: state.enabled[p] });
+            return jsonResp({ ok: true });
+          }
+          return jsonResp({ error: 'not found' }, 404);
+        },
+      });
+
+      const snapSig = signal(makeSnap());
+      const querySig = signal('');
+      const modSig = signal(false);
+      const secSig = signal('');
+      const ac = new AbortController();
+      window.__sigs = { snapSig, querySig, modSig, secSig, ac };
+
+      const mounted = mountWorkbenchSettings(document.getElementById('host'), {
+        api: {
+          ...createHttpDeviceAuthApi(client),
+          getSettings: async () => makeSnap(),
+          getRawSettings: async () => ({ path: '/tmp/config.toml', content: '', baseHash: 'h1', exists: true }),
+          patchSettings: async (_h, ops) => {
+            for (const op of ops) {
+              const m = /^plugins\\.([^.]+)\\.enabled$/.exec(op.path);
+              if (m) {
+                state.enabled[m[1]] = Boolean(op.value);
+                state.patchCalls.push({ path: op.path, value: op.value });
+              }
+            }
+            return { ok: true, snapshot: makeSnap(), changedPaths: ops.map((o) => o.path), requiresRestart: [] };
+          },
+          requestRestart: async () => true,
+        },
+        snapshot: snapSig,
+        query: querySig,
+        modifiedOnly: modSig,
+        section: secSig,
+        setQuery: (q) => { querySig.value = q; },
+        setModifiedOnly: (m) => { modSig.value = m; },
+        setSection: (s) => { secSig.value = s; },
+        onSnapshotCommitted: () => {},
+        signal: ac.signal,
+      });
+      window.__mounted = mounted;
+      await new Promise((r) => setTimeout(r, 80));
+      const provBtn0 = document.querySelector('[data-disc-key="cat:providers"]');
+      const initialCollapsed = {
+        visible: !document.querySelector('[data-part="provider-onboarding"]').hidden,
+        expanded: provBtn0?.getAttribute('aria-expanded'),
+        setupGets: state.setupGets ?? 0,
+        chunkLoaded: performance.getEntriesByType('resource').some((e) => e.name.includes('provider_onboarding.js')),
+        cards: document.querySelectorAll('article[data-provider]').length,
+      };
+      secSig.value = 'providers';
+      await mounted.refreshProviders();
+
+      const waitFor = (fn, label) => new Promise((r, j) => {
+        const t = setTimeout(() => j(new Error('timeout: ' + label)), 5000);
+        const tick = () => { const v = fn(); if (v) { clearTimeout(t); r(v); } else setTimeout(tick, 15); };
+        tick();
+      });
+      window.__waitFor = waitFor;
+
+      const sec = document.querySelector('[data-part="provider-onboarding"]');
+      const cards = [...sec.querySelectorAll('[data-provider]')].filter((e) => e.tagName === 'ARTICLE');
+      const emptyCard = document.querySelector('.imp-wb-settings-body > div.imp-wb-settings-cat');
+      return {
+        initialCollapsed,
+        expandedAfterFilter: provBtn0?.getAttribute('aria-expanded'),
+        countCue: provBtn0?.querySelector('[data-part="disc-count"]')?.textContent ?? null,
+        hasCategoryAttr: sec.hasAttribute('data-category'),
+        visible: !sec.hidden,
+        emptyContentHidden: emptyCard ? emptyCard.hidden : null,
+        adoptedCount: document.adoptedStyleSheets.length,
+        cardDisplay: getComputedStyle(cards[0]).display,
+        cards: cards.map((c) => ({
+          id: c.dataset.provider,
+          title: c.querySelector('.imp-wb-prov-title')?.textContent,
+          status: c.dataset.status,
+          badge: c.querySelector('[data-part="provider-status"]')?.textContent,
+          badgeTone: c.querySelector('[data-part="provider-status"]')?.tone,
+          stale: c.querySelector('[data-part="freshness-badge"]')?.textContent ?? null,
+          hasGuide: Boolean(c.querySelector('[data-part="provider-guide"]')),
+        })),
+      };
+    })()`);
+
+    assert.deepEqual(setupRes['initialCollapsed'], {
+      visible: true,
+      expanded: 'false',
+      setupGets: 0,
+      chunkLoaded: false,
+      cards: 0,
+    });
+    assert.equal(setupRes['expandedAfterFilter'], 'true');
+    assert.equal(setupRes['countCue'], '4');
+    assert.equal(setupRes['hasCategoryAttr'], false);
+    assert.equal(setupRes['visible'], true);
+    assert.equal(setupRes['emptyContentHidden'], true, 'hides No matching settings on section=providers');
+    assert.ok((setupRes['adoptedCount'] as number) >= 1, 'adoptedStyleSheets loaded under strict CSP');
+    assert.equal(setupRes['cardDisplay'], 'flex');
+    const cards = setupRes['cards'] as Array<Record<string, unknown>>;
+    assert.equal(cards.length, 4);
+    for (const c of cards) {
+      assert.equal(c['status'], 'off');
+      assert.equal(c['badge'], 'Off');
+      assert.equal(c['badgeTone'], 'neutral', `OFF card ${String(c['id'])} must have quiet neutral badge`);
+      assert.equal(c['hasGuide'], false, 'OFF card stays collapsed');
+    }
+    assert.equal(cards.find((c) => c['id'] === 'codex')?.['stale'], 'Guide stale \u00b7 2026-06-01');
+    assert.equal(cards.find((c) => c['id'] === 'gemini')?.['stale'], null);
+    assert.equal(cards.find((c) => c['id'] === 'acp')?.['title'], 'ACP');
+    assert.equal(cards.find((c) => c['id'] === 'claude')?.['title'], 'Claude Code');
+
+    // Toggle Gemini ON -> check walkthrough, external link, masked input, format hints, 401 & offline recovery, save, verify, update, Escape, OFF.
+    const flow = await cdp.evalJs<Record<string, unknown>>(`(async () => {
+      const waitFor = window.__waitFor;
+      const card = (id) => document.querySelector('article[data-provider="' + id + '"]');
+      const toggle = (id) => {
+        const sw = card(id).querySelector('imp-switch[data-action="toggle-provider"]');
+        sw.click();
+      };
+      const typeKey = (id, val) => {
+        const impInp = card(id).querySelector('imp-input[data-secret="1"]');
+        const inner = impInp.inputElement;
+        inner.value = val;
+        inner.dispatchEvent(new Event('input', { bubbles: true }));
+      };
+
+      // 1. Toggle Gemini ON -> guide opens & focuses password input.
+      toggle('gemini');
+      await waitFor(() => card('gemini').querySelector('[data-part="provider-guide"]'), 'gemini guide');
+      const gInp = card('gemini').querySelector('imp-input[data-secret="1"]');
+      const focusedOnOpen = document.activeElement === gInp.inputElement || document.activeElement === gInp;
+      const link = card('gemini').querySelector('[data-part="console-link"]');
+      const linkInfo = { href: link?.getAttribute('href'), target: link?.getAttribute('target'), rel: link?.getAttribute('rel'), text: link?.textContent };
+      const findText = card('gemini').querySelector('[data-part="find-instructions"]')?.textContent;
+      const inputType = gInp.inputElement?.type;
+      const autocomplete = gInp.getAttribute('autocomplete');
+
+      // 2. Non-blocking format hint on unexpected prefix (zero secret echo).
+      const badSecret = 'bad-prefix-secret-994411';
+      typeKey('gemini', badSecret);
+      const warnHint = card('gemini').querySelector('[data-part="format-hint"]');
+      const warnInfo = { tone: warnHint?.dataset.tone, text: warnHint?.textContent };
+      const saveDisabled = card('gemini').querySelector('[data-action="save-secret"]').disabled;
+      const leakedWhileTyping = document.body.textContent.includes(badSecret) || document.body.innerHTML.includes(badSecret);
+
+      // 3. Save unexpected-prefix key -> succeeds, shows server format_warning & Update key button.
+      card('gemini').querySelector('[data-action="save-secret"]').click();
+      await waitFor(() => card('gemini').querySelector('[data-part="format-warning"]'), 'server format_warning');
+      const serverWarn = card('gemini').querySelector('[data-part="format-warning"]').textContent;
+      const hasUpdateBtnAfterSave = Boolean(card('gemini').querySelector('[data-action="update-key"]'));
+
+      // 4a. Verify -> 400 upstream_error (e.g. API_KEY_INVALID) also re-opens editor & keeps draft.
+      window.__state.verifyMode = 'reject_400';
+      card('gemini').querySelector('[data-action="verify-provider"]').click();
+      await waitFor(() => card('gemini').querySelector('[data-part="verify-receipt"][data-status="upstream_error"]'), '400 receipt');
+      const preserved400 = card('gemini').querySelector('imp-input[data-secret="1"]')?.value;
+      const secretHead = card('gemini').querySelector('.imp-wb-prov-secret-head');
+      const labelClasses = {
+        label: secretHead?.querySelector('.imp-wb-prov-step-title')?.textContent ?? null,
+        key: secretHead?.querySelector('.imp-wb-prov-key.imp-wb-prov-key-muted')?.textContent ?? null,
+      };
+      // Re-save to close editor before checking 401 re-open.
+      card('gemini').querySelector('[data-action="save-secret"]').click();
+      await waitFor(() => card('gemini').querySelector('[data-action="update-key"]'), 'resaved before 401');
+
+      // 4. Verify -> 401 key_rejected: clear message + console link + provider stays ON + input NOT cleared!
+      window.__state.verifyMode = 'reject_401';
+      card('gemini').querySelector('[data-action="verify-provider"]').click();
+      await waitFor(() => card('gemini').querySelector('[data-part="verify-receipt"][data-status="key_rejected"]'), '401 receipt');
+      const r401 = card('gemini').querySelector('[data-part="verify-receipt"]');
+      const r401Help = r401.querySelector('[data-part="verify-help-link"]');
+      const r401Info = {
+        text: r401.textContent,
+        helpHref: r401Help?.getAttribute('href'),
+        helpTarget: r401Help?.getAttribute('target'),
+        helpRel: r401Help?.getAttribute('rel'),
+        stillEnabled: card('gemini').dataset.enabled,
+        preservedInput: card('gemini').querySelector('imp-input[data-secret="1"]')?.value,
+        leakedInDom: document.body.textContent.includes(badSecret) || document.body.innerHTML.includes(badSecret),
+      };
+
+      // 5. Offline verify error also preserves input.
+      window.__state.verifyMode = 'offline';
+      const goodSecret = 'gm-valid-secret-772200';
+      typeKey('gemini', goodSecret);
+      const okHintTone = card('gemini').querySelector('[data-part="format-hint"]')?.dataset.tone;
+      card('gemini').querySelector('[data-action="verify-provider"]').click();
+      await waitFor(() => card('gemini').querySelector('[data-part="verify-receipt"][data-status="network_error"]'), 'offline receipt');
+      const preservedOffline = card('gemini').querySelector('imp-input[data-secret="1"]')?.value;
+
+      // 6. Save valid key + Verify -> 200 verified.
+      card('gemini').querySelector('[data-action="save-secret"]').click();
+      await waitFor(() => card('gemini').querySelector('[data-action="update-key"]'), 'saved good key');
+      window.__state.verifyMode = 'ok';
+      card('gemini').querySelector('[data-action="verify-provider"]').click();
+      await waitFor(() => card('gemini').querySelector('[data-part="verify-receipt"][data-status="verified"]'), '200 receipt');
+      const r200Text = card('gemini').querySelector('[data-part="verify-receipt"]').textContent;
+      const readyBadge = card('gemini').querySelector('[data-part="provider-status"]').textContent;
+
+      // 7. Click Update key -> shows update_instructions & fresh empty input; Escape closes editor & restores focus.
+      card('gemini').querySelector('[data-action="update-key"]').click();
+      await waitFor(() => card('gemini').querySelector('[data-part="update-instructions"]'), 'update instructions');
+      const updateText = card('gemini').querySelector('[data-part="update-instructions"]').textContent;
+      const freshUpdateVal = card('gemini').querySelector('imp-input[data-secret="1"]').value;
+      card('gemini').querySelector('imp-input[data-secret="1"]').inputElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      const updBtn = card('gemini').querySelector('[data-action="update-key"]');
+      const escClosedEditorOnly = Boolean(updBtn) && Boolean(card('gemini').querySelector('[data-part="provider-guide"]'));
+      const escFocusedUpdate = updBtn === document.activeElement || updBtn?.contains(document.activeElement);
+
+      // 8. Rotate key (atomic overwrite) + re-verify in 1 click.
+      const rotSecret = 'gm-rot-secret-331199';
+      updBtn.click();
+      typeKey('gemini', rotSecret);
+      card('gemini').querySelector('[data-action="save-secret"]').click();
+      await waitFor(() => card('gemini').textContent.includes('key_fp8:99887766'), 'rotated fp');
+      card('gemini').querySelector('[data-action="verify-provider"]').click();
+      await waitFor(() => card('gemini').querySelector('[data-part="verify-receipt"][data-status="verified"]'), 're-verify 200');
+
+      // 9a. Clicking Hide while Update key editor has a typed draft clears draft & closes editor.
+      card('gemini').querySelector('[data-action="update-key"]').click();
+      await waitFor(() => card('gemini').querySelector('imp-input[data-secret="1"]'), 'open editor before hide');
+      typeKey('gemini', 'gm-hide-draft-112233');
+      card('gemini').querySelector('[data-action="toggle-provider-guide"]').click();
+      await waitFor(() => !card('gemini').querySelector('[data-part="provider-guide"]'), 'hidden via button');
+      card('gemini').querySelector('[data-action="toggle-provider-guide"]').click();
+      await waitFor(() => card('gemini').querySelector('[data-part="provider-guide"]'), 'reopened after hide');
+      const hideClearedEditor = !card('gemini').querySelector('imp-input[data-secret="1"]') && Boolean(card('gemini').querySelector('[data-action="update-key"]'));
+
+      // 9. Escape inside walkthrough collapses guide & focuses Manage button.
+      card('gemini').querySelector('[data-action="verify-provider"]').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      const guideBtn = card('gemini').querySelector('[data-action="toggle-provider-guide"]');
+      const escCollapsedGuide = !card('gemini').querySelector('[data-part="provider-guide"]') && guideBtn?.textContent === 'Manage';
+      const escFocusedManage = guideBtn === document.activeElement || guideBtn?.contains(document.activeElement);
+
+      // 10. Toggle OFF while snapshot is null -> awaits getSettings() and uses PATCH (not /toggle),
+      //     keeps vault secret (0 DELETE calls), toggle back ON -> straight to Ready!
+      const togglesBeforeNullSnap = window.__state.toggleCalls.length;
+      const patchesBeforeNullSnap = window.__state.patchCalls.length;
+      window.__sigs.snapSig.value = null;
+      toggle('gemini');
+      await waitFor(() => card('gemini').dataset.enabled === 'false', 'gemini off');
+      const nullSnapUsedPatch =
+        window.__state.patchCalls.length === patchesBeforeNullSnap + 1 &&
+        window.__state.toggleCalls.length === togglesBeforeNullSnap;
+      const offSub = card('gemini').querySelector('.imp-wb-prov-sub').textContent;
+      const deleteCalls = window.__state.deleteCalls;
+      const vaultStillHas = window.__state.vault['gemini:GEMINI_API_KEY'] === rotSecret;
+      toggle('gemini');
+      await waitFor(() => card('gemini').dataset.enabled === 'true' && card('gemini').querySelector('[data-part="provider-guide"]'), 'gemini back on');
+      const backOnBadge = card('gemini').querySelector('[data-part="provider-status"]').textContent;
+
+      // 11. Dual-track Claude (CLI signed in still exposes API-key setup & active mode selector, zero masking).
+      toggle('claude');
+      await waitFor(() => card('claude').querySelector('[data-part="cli-access-track"]'), 'claude dual-track');
+      const claudeInfo = {
+        badge: card('claude').querySelector('[data-part="provider-status"]').textContent,
+        hasCliTrack: Boolean(card('claude').querySelector('[data-part="cli-access-track"]')),
+        hasApiTrack: Boolean(card('claude').querySelector('[data-part="api-access-track"]')),
+        hasModeBar: Boolean(card('claude').querySelector('[data-part="credential-mode-bar"]')),
+        addKeyLabel: card('claude').querySelector('[data-action="add-key"]')?.textContent,
+        hasVerifyCli: Boolean(card('claude').querySelector('[data-action="verify-cli"]')),
+        hasVerifyApi: Boolean(card('claude').querySelector('[data-action="verify-api"]')),
+        verifyBothLabel: card('claude').querySelector('[data-action="verify-provider"]')?.textContent,
+      };
+      // API-only Gemini renders zero CLI controls.
+      const geminiHasCliTrack = Boolean(card('gemini').querySelector('[data-part="cli-access-track"]'));
+
+      // 12. Unsafe javascript: docs_url is dropped on Codex (and Error badge shows once enabled).
+      toggle('codex');
+      await waitFor(() => card('codex').querySelector('[data-part="provider-guide"]'), 'codex guide');
+      const codexInfo = {
+        badge: card('codex').querySelector('[data-part="provider-status"]').textContent,
+        hasDocsLink: Boolean(card('codex').querySelector('[data-part="docs-link"]')),
+      };
+      toggle('codex');
+      await waitFor(() => card('codex').dataset.enabled === 'false', 'codex off');
+
+      // 13. OOP fallback toggle for ACP (no plugins.acp.enabled in SettingsSnapshot).
+      toggle('acp');
+      await waitFor(() => card('acp').dataset.enabled === 'true', 'acp on');
+      const acpBadge = card('acp').querySelector('[data-part="provider-status"]').textContent;
+      toggle('acp');
+      await waitFor(() => card('acp').dataset.enabled === 'false', 'acp off');
+
+      // 14. Section filtering: plugins, models, agent-runtimes, appearance, plugin-specific, providers.
+      const sec = document.querySelector('[data-part="provider-onboarding"]');
+      const vis = {};
+      for (const s of ['plugins', 'models', 'agent-runtimes', 'appearance', 'gemini', 'providers']) {
+        window.__sigs.secSig.value = s;
+        vis[s] = { hidden: sec.hidden, count: sec.querySelectorAll('article[data-provider]').length };
+      }
+
+      // Open Gemini Update key editor for rich screenshot inspection (no secret typed).
+      card('gemini').querySelector('[data-action="update-key"]').click();
+      await waitFor(() => card('gemini').querySelector('[data-part="update-instructions"]'), 'shot update open');
+
+      const anyLeak = [badSecret, goodSecret, rotSecret].some(
+        (s) => document.body.textContent.includes(s) || document.body.innerHTML.includes(s),
+      );
+
+      return {
+        focusedOnOpen, linkInfo, findText, inputType, autocomplete,
+        warnInfo, saveDisabled, leakedWhileTyping, serverWarn, hasUpdateBtnAfterSave,
+        preserved400, labelClasses, r401Info, okHintTone, preservedOffline, r200Text, readyBadge,
+        updateText, freshUpdateVal, escClosedEditorOnly, escFocusedUpdate,
+        hideClearedEditor, escCollapsedGuide, escFocusedManage, nullSnapUsedPatch,
+        offSub, deleteCalls, vaultStillHas, backOnBadge,
+        claudeInfo, geminiHasCliTrack, codexInfo, acpBadge, toggleCalls: window.__state.toggleCalls.length,
+        vis, anyLeak,
+      };
+    })()`);
+
+    assert.equal(flow['focusedOnOpen'], true);
+    assert.deepEqual(flow['linkInfo'], {
+      href: 'https://keys.example.com/gemini',
+      target: '_blank',
+      rel: 'noopener noreferrer',
+      text: 'Open Gemini key console',
+    });
+    assert.ok(String(flow['findText']).includes('Create API key'));
+    assert.equal(flow['inputType'], 'password');
+    assert.equal(flow['autocomplete'], 'off');
+    assert.equal((flow['warnInfo'] as Record<string, unknown>)['tone'], 'warn');
+    assert.equal(flow['saveDisabled'], false, 'format hint must never block save');
+    assert.equal(flow['leakedWhileTyping'], false);
+    assert.ok(String(flow['serverWarn']).includes('gm-'));
+    assert.equal(flow['hasUpdateBtnAfterSave'], true);
+
+    assert.equal(flow['preserved400'], 'bad-prefix-secret-994411', 'HTTP 400 must re-open editor and keep draft');
+    assert.deepEqual(flow['labelClasses'], { label: 'Gemini API key', key: 'GEMINI_API_KEY' });
+    const r401 = flow['r401Info'] as Record<string, unknown>;
+    assert.ok(String(r401['text']).includes('Key rejected \u2014 double-check or generate a new key.'));
+    assert.equal(r401['helpHref'], 'https://keys.example.com/gemini');
+    assert.equal(r401['helpTarget'], '_blank');
+    assert.equal(r401['helpRel'], 'noopener noreferrer');
+    assert.equal(r401['stillEnabled'], 'true');
+    assert.equal(r401['preservedInput'], 'bad-prefix-secret-994411', '401 must not clear user input');
+    assert.equal(r401['leakedInDom'], false);
+
+    assert.equal(flow['okHintTone'], 'ok');
+    assert.equal(flow['preservedOffline'], 'gm-valid-secret-772200', 'offline verify must not clear input');
+    assert.ok(String(flow['r200Text']).includes('37 ms'));
+    assert.equal(flow['readyBadge'], 'API key saved');
+    assert.ok(String(flow['updateText']).includes('replacement key'));
+    assert.equal(flow['freshUpdateVal'], '');
+    assert.equal(flow['escClosedEditorOnly'], true);
+    assert.equal(flow['escFocusedUpdate'], true);
+    assert.equal(flow['hideClearedEditor'], true, 'Hide must clear draft and close editor');
+    assert.equal(flow['escCollapsedGuide'], true);
+    assert.equal(flow['escFocusedManage'], true);
+    assert.equal(flow['nullSnapUsedPatch'], true, 'null snapshot must await getSettings() and PATCH instead of /toggle');
+    assert.ok(String(flow['offSub']).includes('saved key kept in vault'));
+    assert.equal(flow['deleteCalls'], 0, 'toggle OFF must never delete vault secret');
+    assert.equal(flow['vaultStillHas'], true);
+    assert.equal(flow['backOnBadge'], 'API key saved');
+
+    assert.equal(flow['geminiHasCliTrack'], false, 'API-only provider must omit CLI track');
+    const claude = flow['claudeInfo'] as Record<string, unknown>;
+    assert.equal(claude['badge'], 'CLI signed in');
+    assert.equal(claude['hasCliTrack'], true);
+    assert.equal(claude['hasApiTrack'], true);
+    assert.equal(claude['hasModeBar'], true);
+    assert.equal(claude['addKeyLabel'], 'Add API key');
+    assert.equal(claude['hasVerifyCli'], true);
+    assert.equal(claude['hasVerifyApi'], true);
+    assert.equal(claude['verifyBothLabel'], 'Verify both');
+
+    assert.deepEqual(flow['codexInfo'], { badge: 'Error', hasDocsLink: false });
+    assert.equal(flow['acpBadge'], 'Needs CLI');
+    assert.equal(flow['toggleCalls'], 2);
+    assert.deepEqual(flow['vis'], {
+      plugins: { hidden: false, count: 4 },
+      models: { hidden: false, count: 4 },
+      'agent-runtimes': { hidden: false, count: 4 },
+      appearance: { hidden: true, count: 4 },
+      gemini: { hidden: false, count: 1 },
+      providers: { hidden: false, count: 4 },
+    });
+    assert.equal(flow['anyLeak'], false);
+
+    // Desktop (1440x900) & Mobile (443x862, 375x812) x Light/Dark x LTR/RTL overflow check.
+    const matrix = [
+      { name: 'desktop_light', width: 1440, height: 900, mobile: false, theme: 'warm-paper', scheme: 'light', dir: 'ltr' },
+      { name: 'desktop_dark_rtl', width: 1440, height: 900, mobile: false, theme: 'terminal-one-dark', scheme: 'dark', dir: 'rtl' },
+      { name: 'mobile_443_light', width: 443, height: 862, mobile: true, theme: 'warm-paper', scheme: 'light', dir: 'ltr' },
+      { name: 'mobile_375_dark_rtl', width: 375, height: 812, mobile: true, theme: 'terminal-one-dark', scheme: 'dark', dir: 'rtl' },
+    ];
+    for (const m of matrix) {
+      await cdp.send('Emulation.setDeviceMetricsOverride', {
+        width: m.width,
+        height: m.height,
+        deviceScaleFactor: 1,
+        mobile: m.mobile,
+      });
+      const ov = await cdp.evalJs<{ doc: boolean; page: boolean; sec: boolean; details: string }>(`(async () => {
+        document.documentElement.dataset.theme = ${JSON.stringify(m.theme)};
+        document.documentElement.dataset.scheme = ${JSON.stringify(m.scheme)};
+        document.documentElement.dir = ${JSON.stringify(m.dir)};
+        const page = document.querySelector('.imp-wb-settings');
+        if (page) page.scrollTop = 0;
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const de = document.documentElement;
+        const sec = document.querySelector('[data-part="provider-onboarding"]');
+        const cards = [...sec.querySelectorAll('article[data-provider]')];
+        const cardOver = cards.filter((c) => c.scrollWidth > c.clientWidth + 1).map((c) => c.dataset.provider + ':' + c.scrollWidth + '>' + c.clientWidth);
+        return {
+          doc: de.scrollWidth <= de.clientWidth + 1,
+          page: page.scrollWidth <= page.clientWidth + 1,
+          sec: sec.scrollWidth <= sec.clientWidth + 1 && cardOver.length === 0,
+          details: JSON.stringify({ de: [de.scrollWidth, de.clientWidth], page: [page.scrollWidth, page.clientWidth], sec: [sec.scrollWidth, sec.clientWidth], cardOver }),
+        };
+      })()`);
+      assert.ok(ov.doc && ov.page && ov.sec, `horizontal overflow in ${m.name}: ${ov.details}`);
+      if (SHOT_DIR) {
+        const shot = await cdp.send('Page.captureScreenshot', { format: 'png' });
+        writeFileSync(join(SHOT_DIR, `provider_onboarding_${m.name}.png`), Buffer.from(String(shot['data']), 'base64'));
+        if (m.name === 'desktop_light' || m.name === 'mobile_dark') {
+          await cdp.evalJs(`(async () => {
+            document.querySelector('article[data-provider="gemini"]')?.scrollIntoView({ block: 'start' });
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          })()`);
+          const gShot = await cdp.send('Page.captureScreenshot', { format: 'png' });
+          writeFileSync(join(SHOT_DIR, `provider_onboarding_editor_${m.name}.png`), Buffer.from(String(gShot['data']), 'base64'));
+        }
+      }
+    }
+
+    // Clearing section=providers restores collapsed L1 with enabled/count cues; click expands.
+    const restoreRes = await cdp.evalJs<Record<string, unknown>>(`(() => {
+      const btn = document.querySelector('[data-disc-key="cat:providers"]');
+      window.__sigs.secSig.value = '';
+      const collapsed = btn.getAttribute('aria-expanded');
+      const panelHidden = document.getElementById(btn.getAttribute('aria-controls')).hidden;
+      const statusCue = btn.querySelector('[data-part="disc-status"]')?.textContent ?? null;
+      const countCue = btn.querySelector('[data-part="disc-count"]')?.textContent ?? null;
+      btn.click();
+      return { collapsed, panelHidden, statusCue, countCue, reopened: btn.getAttribute('aria-expanded') };
+    })()`);
+    assert.deepEqual(restoreRes, {
+      collapsed: 'false',
+      panelHidden: true,
+      statusCue: '2 on',
+      countCue: '4',
+      reopened: 'true',
+    });
+
+    // Also verify Agents empty-state & setup-banner links navigate straight to Settings -> Providers.
+    const agLinks = await cdp.evalJs<Record<string, unknown>>(`(async () => {
+      window.__sigs.ac.abort();
+      window.__mod.defineAgentsView();
+      const navs = [];
+      const host = document.getElementById('host');
+      const v = document.createElement('imp-agents-view');
+      v.autoLoad = false;
+      v.onOpenSettings = (section, href) => navs.push({ section, href });
+      v.transport = {
+        fetchRuntimes: async () => ({ ok: true, runtimes: [] }),
+        fetchPluginsSetup: async () => ({ ok: true, plugins: [] }),
+        fetchSessions: async () => ({ ok: true, sessions: [], pending_interactions: [] }),
+        fetchQuota: async () => ({ ok: true, buckets: [], profiles: [] }),
+      };
+      host.replaceChildren(v);
+      await v.refreshAll();
+      const emptyLink = v.querySelector('[data-testid="open-provider-setup"]');
+      const emptyHref = emptyLink?.getAttribute('href');
+      emptyLink?.click();
+      return { emptyHref, navs };
+    })()`);
+    assert.equal(agLinks['emptyHref'], '?view=settings&section=providers');
+    assert.deepEqual(agLinks['navs'], [{ section: 'providers', href: '?view=settings&section=providers' }]);
+
+    const csp = await cdp.evalJs<string[]>('window.__cspViolations');
+    assert.deepEqual(csp, [], `unexpected CSP violations: ${JSON.stringify(csp)}`);
+    assert.deepEqual(pageErrors, [], `unexpected page errors: ${JSON.stringify(pageErrors)}`);
+    assert.deepEqual(consoleErrors, [], `unexpected console errors: ${JSON.stringify(consoleErrors)}`);
+  });
+
+  it('task-443: dual-track CLI/API flows, confirm-gate, device-code poll/wipe, Share, mode rollback, Verify both, offline & 44px LTR/RTL', async () => {
+    pageErrors.length = 0;
+    consoleErrors.length = 0;
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+    await cdp.send('Page.navigate', { url: origin });
+    await cdp.evalJs(`new Promise((r, j) => {
+      const t = setTimeout(() => j(new Error('boot timeout')), 15000);
+      const tick = () => window.__ready ? (clearTimeout(t), r(true)) : setTimeout(tick, 20);
+      tick();
+    })`);
+
+    const waitExpr = async (expr: string, label: string, timeoutMs = 6_000): Promise<void> => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (await cdp.evalJs<boolean>(`Boolean(${expr})`)) return;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.fail(`timeout waiting for ${label}`);
+    };
+
+    const trustedClick = async (selector: string): Promise<void> => {
+      await waitExpr(`document.querySelector(${JSON.stringify(selector)})`, `selector ${selector}`);
+      const pt = await cdp.evalJs<{ x: number; y: number; w: number; h: number }>(`(async () => {
+        const el = document.querySelector(${JSON.stringify(selector)});
+        el.scrollIntoView({ block: 'center', inline: 'center' });
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const r = el.getBoundingClientRect();
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height };
+      })()`);
+      assert.ok(pt.w > 0 && pt.h > 0, `expected visible rect for ${selector}: ${JSON.stringify(pt)}`);
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: pt.x, y: pt.y });
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
+    };
+
+    const assertNoStuckOverlay = async (label: string): Promise<void> => {
+      const st = await cdp.evalJs<{ gates: number; inert: string[]; locks: string[]; bodyPe: string; hostPe: string; bodyOv: string; docOv: string }>(`(() => ({
+        gates: document.querySelectorAll('imp-confirm-gate[open]').length,
+        inert: [...document.querySelectorAll('[inert]')]
+          .filter((e) => !e.hidden && !e.closest('[hidden]') && getComputedStyle(e).display !== 'none' && !e.matches('imp-toast[data-state="exiting"]'))
+          .map((e) => e.tagName + '#' + e.id + '.' + e.className + (e.dataset.state ? '[state=' + e.dataset.state + ']' : '')),
+        locks: [...document.documentElement.attributes, ...document.body.attributes]
+          .filter((a) => /scroll-?lock|modal-open/i.test(a.name))
+          .map((a) => a.name),
+        bodyPe: document.body.style.pointerEvents,
+        hostPe: document.getElementById('host').style.pointerEvents,
+        bodyOv: document.body.style.overflow,
+        docOv: document.documentElement.style.overflow,
+      }))()`);
+      assert.deepEqual(st, { gates: 0, inert: [], locks: [], bodyPe: '', hostPe: '', bodyOv: '', docOv: '' }, `${label}: stuck overlay state`);
+    };
+
+    const confirmGateTrusted = async (expectedTitlePart: string): Promise<void> => {
+      await waitExpr(`document.querySelector('imp-confirm-gate[open]')`, `confirm gate (${expectedTitlePart})`);
+      const title = await cdp.evalJs<string>(`document.querySelector('imp-confirm-gate[open]').title`);
+      assert.ok(title.includes(expectedTitlePart), `expected gate title containing "${expectedTitlePart}", got "${title}"`);
+      await trustedClick('imp-confirm-gate[open] [data-part="confirm"]');
+      await waitExpr(`!document.querySelector('imp-confirm-gate[open]')`, `confirm gate closed (${expectedTitlePart})`);
+      await assertNoStuckOverlay(`after confirm ${expectedTitlePart}`);
+    };
+
+    await cdp.evalJs(`(async () => {
+      const { signal, createImpClient, createHttpDeviceAuthApi, mountWorkbenchSettings } = window.__mod;
+      localStorage.clear();
+      sessionStorage.clear();
+      const cacheSaves = [];
+      let cached = null;
+      const st = {
+        codexCli: false,
+        codexKey: true,
+        codexMode: 'auto',
+        acpShared: false,
+        acpMode: 'auto',
+        claudeMode: 'auto',
+        authSession: null,
+        nextAuthMode: 'insecure_login',
+        verifyMode: 'partial',
+        baseHash: 'bh-1',
+        authPosts: [],
+        authPollUrls: [],
+        cancelPosts: [],
+        putCalls: [],
+        deleteCalls: [],
+        verifyCalls: [],
+        patchCalls: [],
+        patchGate: null,
+        cacheSaves,
+        cacheClears: 0,
+      };
+      window.__dt = st;
+
+      const effOf = (mode, cli, stored, env) => {
+        if (mode === 'cli_login') return cli ? 'cli_login' : 'unconfigured';
+        if (mode === 'api_key') return (stored || env) ? 'api_key' : 'unconfigured';
+        return stored ? 'api_key' : cli ? 'cli_login' : env ? 'api_key' : 'unconfigured';
+      };
+
+      const buildReports = () => {
+        const codexReady = st.codexCli || st.codexKey;
+        const codexEff = effOf(st.codexMode, st.codexCli, st.codexKey, false);
+        const claudeEff = effOf(st.claudeMode, true, false, true);
+        const acpEff = effOf(st.acpMode, false, st.acpShared, false);
+        return [
+          {
+            plugin: 'acp',
+            enabled: true,
+            is_harness_provider: true,
+            has_setup: true,
+            state: st.acpShared ? 'ready' : 'needs_auth',
+            badge: st.acpShared ? 'Ready' : 'Sign-in Required',
+            summary: 'Multi-preset ACP runtime.',
+            require_any_binary: true,
+            binaries: [
+              { name: 'Gemini CLI', binary: 'gemini', optional: true, state: 'ready', detected_version: '0.9.2' },
+              { name: 'OpenCode', binary: 'opencode', optional: true, state: 'needs_binary' },
+              { name: 'Muse', binary: 'muse', optional: true, state: 'needs_binary' },
+            ],
+            cli_access: {
+              declared: true,
+              authenticated: false,
+              label: 'ACP preset CLI',
+              has_login: false,
+              has_device_login: false,
+              has_logout: false,
+              help: 'Sign in with \`gemini\`, \`opencode auth login\`, or \`muse login\`.',
+            },
+            api_access: {
+              declared: true,
+              configured: st.acpShared,
+              configured_keys: st.acpShared ? ['ANTHROPIC_API_KEY'] : [],
+              backends: st.acpShared ? ['vault'] : [],
+              has_stored_key: st.acpShared,
+              has_env_key: false,
+              ungranted_shareable_keys: st.acpShared ? [] : ['ANTHROPIC_API_KEY'],
+              shareable_from: st.acpShared ? {} : { ANTHROPIC_API_KEY: 'claude' },
+            },
+            both_configured: false,
+            credential_mode: st.acpMode,
+            effective_access: acpEff,
+            secrets: [
+              {
+                key: 'ANTHROPIC_API_KEY',
+                label: 'Anthropic key',
+                optional: true,
+                present: st.acpShared,
+                ...(st.acpShared
+                  ? { backend: 'vault', fingerprint: 'key_fp8:aa11bb22' }
+                  : { grant_required: true, shareable_from: 'claude' }),
+              },
+              {
+                key: 'OPENAI_API_KEY',
+                label: 'OpenAI key',
+                optional: true,
+                present: false,
+                grant_required: true,
+                shareable_from: 'codex',
+              },
+            ],
+            onboarding: {
+              docs_url: 'https://docs.example.com/acp',
+              freshness: { status: 'fresh', last_verified: '2026-12-24', max_age_days: 90 },
+              auto_detected: { already_authenticated: st.acpShared, binaries_ready: true },
+            },
+            checked_at_ms: Date.now(),
+          },
+          {
+            plugin: 'claude',
+            enabled: true,
+            is_harness_provider: true,
+            has_setup: true,
+            state: 'ready',
+            badge: 'Ready',
+            summary: 'CLI signed in; ambient env key present.',
+            cli_access: {
+              declared: true,
+              authenticated: true,
+              label: 'Claude CLI',
+              login_cmd: ['claude', 'auth', 'login'],
+              logout_cmd: ['claude', 'auth', 'logout'],
+              has_login: true,
+              has_device_login: false,
+              has_logout: true,
+            },
+            api_access: {
+              declared: true,
+              configured: true,
+              configured_keys: ['ANTHROPIC_API_KEY'],
+              backends: ['environment'],
+              has_stored_key: false,
+              has_env_key: true,
+            },
+            both_configured: true,
+            credential_mode: st.claudeMode,
+            effective_access: claudeEff,
+            secrets: [{
+              key: 'ANTHROPIC_API_KEY',
+              optional: true,
+              present: true,
+              backend: 'environment',
+              fingerprint: 'key_fp8:ee001122',
+              can_override: true,
+            }],
+            onboarding: {
+              docs_url: 'https://docs.example.com/claude',
+              freshness: { status: 'fresh', last_verified: '2026-12-24', max_age_days: 90 },
+              auto_detected: { already_authenticated: true, binaries_ready: true, sources: ['cli_auth', 'environment'] },
+            },
+            checked_at_ms: Date.now(),
+          },
+          {
+            plugin: 'cli_only',
+            enabled: true,
+            is_harness_provider: true,
+            has_setup: true,
+            state: 'ready',
+            badge: 'Ready',
+            summary: 'CLI-only runtime.',
+            cli_access: {
+              declared: true,
+              authenticated: true,
+              label: 'CLI Only',
+              login_cmd: ['clionly', 'login'],
+              logout_cmd: ['clionly', 'logout'],
+              has_login: true,
+              has_logout: true,
+            },
+            api_access: { declared: false, configured: false },
+            both_configured: false,
+            credential_mode: 'auto',
+            effective_access: 'cli_login',
+            secrets: [],
+            checked_at_ms: Date.now(),
+          },
+          {
+            plugin: 'codex',
+            enabled: true,
+            is_harness_provider: true,
+            has_setup: true,
+            state: codexReady ? 'ready' : 'needs_auth',
+            badge: codexReady ? 'Ready' : 'Sign-in Required',
+            summary: 'Codex dual-track runtime.',
+            cli_access: {
+              declared: true,
+              authenticated: st.codexCli,
+              label: 'Codex CLI',
+              login_cmd: ['codex', 'login'],
+              device_login_cmd: ['codex', 'login', '--device-auth'],
+              logout_cmd: ['codex', 'logout'],
+              has_login: true,
+              has_device_login: true,
+              has_logout: true,
+              device_auth_recommended: true,
+              docs_url: 'https://docs.example.com/codex-cli',
+            },
+            api_access: {
+              declared: true,
+              configured: st.codexKey,
+              configured_keys: st.codexKey ? ['OPENAI_API_KEY'] : [],
+              backends: st.codexKey ? ['vault'] : [],
+              has_stored_key: st.codexKey,
+              has_env_key: false,
+            },
+            both_configured: st.codexCli && st.codexKey,
+            credential_mode: st.codexMode,
+            effective_access: codexEff,
+            secrets: [{
+              key: 'OPENAI_API_KEY',
+              label: 'OpenAI API key',
+              optional: true,
+              present: st.codexKey,
+              ...(st.codexKey ? { backend: 'vault', fingerprint: 'key_fp8:99aa88bb' } : {}),
+              help_url: 'https://keys.example.com/codex',
+              validate: { kind: 'http_get', url: 'https://api.example.com/v1/models' },
+            }],
+            onboarding: {
+              docs_url: 'https://docs.example.com/codex',
+              freshness: { status: 'fresh', last_verified: '2026-12-24', max_age_days: 90 },
+              auto_detected: { already_authenticated: codexReady, binaries_ready: true },
+            },
+            checked_at_ms: Date.now(),
+          },
+          {
+            plugin: 'gemini',
+            enabled: true,
+            is_harness_provider: true,
+            has_setup: true,
+            state: 'ready',
+            badge: 'Ready',
+            summary: 'API-only provider.',
+            cli_access: { declared: false, authenticated: false },
+            api_access: {
+              declared: true,
+              configured: true,
+              configured_keys: ['GEMINI_API_KEY'],
+              backends: ['keychain'],
+              has_stored_key: true,
+            },
+            both_configured: false,
+            credential_mode: 'auto',
+            effective_access: 'api_key',
+            secrets: [{
+              key: 'GEMINI_API_KEY',
+              present: true,
+              backend: 'keychain',
+              fingerprint: 'key_fp8:77665544',
+              help_url: 'https://keys.example.com/gemini',
+            }],
+            checked_at_ms: Date.now(),
+          },
+        ];
+      };
+
+      const jsonResp = (obj, status = 200) =>
+        new Response(JSON.stringify(obj), { status, headers: { 'content-type': 'application/json' } });
+
+      const client = createImpClient({
+        fetch: async (input, init) => {
+          const parsed = new URL(String(input), location.origin);
+          const url = parsed.pathname + parsed.search;
+          const method = init?.method ?? 'GET';
+          if (parsed.pathname === '/api/hello') return jsonResp({ capabilities: [] });
+          if (url.startsWith('/api/plugins/setup') && method === 'GET') {
+            return jsonResp({ plugins: buildReports(), secret_store: { default_backend: 'vault' } });
+          }
+          if (url === '/api/settings?view=values' && method === 'GET') {
+            return jsonResp({ view: 'values', file: { baseHash: st.baseHash }, values: {} });
+          }
+          if (url === '/api/settings' && method === 'PATCH') {
+            const body = JSON.parse(String(init.body));
+            st.patchCalls.push(body);
+            if (st.patchGate) {
+              const g = st.patchGate;
+              st.patchGate = null;
+              const rep = await g;
+              if (rep.status >= 400) return jsonResp(rep.body, rep.status);
+            }
+            for (const op of body.ops ?? []) {
+              if (op.path === 'plugins.codex.credential_mode') st.codexMode = op.value;
+            }
+            st.baseHash = 'bh-' + (st.patchCalls.length + 1);
+            return jsonResp({ ok: true, changedPaths: (body.ops ?? []).map((o) => o.path) });
+          }
+          const authM = /^\\/api\\/plugins\\/([^/]+)\\/setup\\/auth(\\?.*)?$/.exec(url);
+          if (authM && method === 'POST') {
+            const p = authM[1];
+            const body = JSON.parse(String(init.body));
+            st.authPosts.push({ plugin: p, body });
+            if (body.action === 'logout') {
+              st.codexCli = false;
+              st.authSession = null;
+              return jsonResp({
+                ok: true,
+                plugin: p,
+                message: 'Signed out of CLI. Stored API keys remain intact.',
+                setup: buildReports().find((r) => r.plugin === p),
+              });
+            }
+            if (st.nextAuthMode === 'immediate_ok') {
+              st.codexCli = true;
+              st.authSession = null;
+              return jsonResp({
+                ok: true,
+                plugin: p,
+                session: { session_id: 's-ok', plugin: p, action: body.action, effective_action: body.action, state: 'completed', command: 'codex login', started_at_ms: 1, updated_at_ms: 2, expires_at_ms: 9 },
+                setup: buildReports().find((r) => r.plugin === p),
+              });
+            }
+            const isInsec = st.nextAuthMode === 'insecure_login';
+            const code = isInsec ? 'BAD-1111' : st.nextAuthMode === 'collapse' ? 'COLL-2222' : st.nextAuthMode === 'wipe' ? 'WIPE-5555' : 'WXYZ-9876';
+            const vUrl = isInsec ? 'http://insecure.example.com/phish' : 'https://auth.example.com/device';
+            st.authSession = {
+              session_id: 's-' + code,
+              plugin: p,
+              action: body.action,
+              effective_action: body.action,
+              state: 'awaiting_user',
+              command: body.action === 'device_login' ? 'codex login --device-auth' : 'codex login',
+              started_at_ms: 1,
+              updated_at_ms: 1,
+              expires_at_ms: 999999,
+              challenge: { verification_url: vUrl, user_code: code },
+              message: 'Approve in your browser.',
+            };
+            return jsonResp({ ok: true, plugin: p, session: st.authSession });
+          }
+          if (authM && method === 'GET') {
+            const p = authM[1];
+            st.authPollUrls.push(url);
+            const active = st.authSession && (st.authSession.state === 'running' || st.authSession.state === 'awaiting_user');
+            return jsonResp({
+              ok: true,
+              plugin: p,
+              ...(st.authSession ? { session: st.authSession } : {}),
+              ...(!active ? { setup: buildReports().find((r) => r.plugin === p) } : {}),
+            });
+          }
+          const cancelM = /^\\/api\\/plugins\\/([^/]+)\\/setup\\/auth\\/cancel$/.exec(url);
+          if (cancelM && method === 'POST') {
+            const p = cancelM[1];
+            const body = JSON.parse(String(init.body));
+            st.cancelPosts.push({ plugin: p, body });
+            st.authSession = null;
+            return jsonResp({ ok: true, plugin: p, setup: buildReports().find((r) => r.plugin === p) });
+          }
+          const secM = /^\\/api\\/plugins\\/([^/]+)\\/secrets(\\?.*)?$/.exec(url);
+          if (secM && method === 'PUT') {
+            const p = secM[1];
+            const body = JSON.parse(String(init.body));
+            st.putCalls.push({ plugin: p, body });
+            if (p === 'acp' && body.key === 'ANTHROPIC_API_KEY' && body.grant_existing && body.confirmed) st.acpShared = true;
+            if (p === 'codex' && body.key === 'OPENAI_API_KEY') st.codexKey = true;
+            return jsonResp({ ok: true, plugin: p, key: body.key, setup: buildReports().find((r) => r.plugin === p) });
+          }
+          if (secM && method === 'DELETE') {
+            const p = secM[1];
+            st.deleteCalls.push({ plugin: p, url });
+            if (p === 'codex') st.codexKey = false;
+            return jsonResp({ ok: true, plugin: p, key: 'OPENAI_API_KEY', deleted: true, setup: buildReports().find((r) => r.plugin === p) });
+          }
+          const verM = /^\\/api\\/plugins\\/([^/]+)\\/setup\\/verify$/.exec(url);
+          if (verM && method === 'POST') {
+            const p = verM[1];
+            const body = JSON.parse(String(init.body));
+            st.verifyCalls.push({ plugin: p, body });
+            const rep = buildReports().find((r) => r.plugin === p);
+            if (body.target === 'auth') {
+              return jsonResp({ ok: true, plugin: p, status: 'verified', target: 'auth', latency_ms: 14, message: 'CLI verified.', checks: [{ ok: true, status: 'verified', track: 'cli', latency_ms: 14, message: 'CLI session valid.' }], setup: rep });
+            }
+            if (body.target === 'secret') {
+              return jsonResp({ ok: true, plugin: p, status: 'verified', target: 'secret', secret_key: 'OPENAI_API_KEY', latency_ms: 21, message: 'API key verified.', checks: [{ ok: true, status: 'verified', track: 'api', secret_key: 'OPENAI_API_KEY', latency_ms: 21, message: 'HTTP 200.' }], setup: rep });
+            }
+            if (st.verifyMode === 'partial') {
+              return jsonResp({
+                ok: false,
+                plugin: p,
+                status: 'key_rejected',
+                target: 'both',
+                latency_ms: 33,
+                message: 'CLI passed; API key rejected.',
+                checks: [
+                  { ok: true, status: 'verified', track: 'cli', latency_ms: 10, message: 'CLI session valid.' },
+                  { ok: false, status: 'key_rejected', track: 'api', secret_key: 'OPENAI_API_KEY', http_status: 401, latency_ms: 23, message: 'HTTP 401 invalid key.' },
+                ],
+                setup: rep,
+              });
+            }
+            return jsonResp({
+              ok: true,
+              plugin: p,
+              status: 'verified',
+              target: 'both',
+              latency_ms: 28,
+              message: 'Both CLI and API key verified.',
+              checks: [
+                { ok: true, status: 'verified', track: 'cli', latency_ms: 9, message: 'CLI session valid.' },
+                { ok: true, status: 'verified', track: 'api', secret_key: 'OPENAI_API_KEY', latency_ms: 19, message: 'HTTP 200.' },
+              ],
+              setup: rep,
+            });
+          }
+          return jsonResp({ error: 'not found' }, 404);
+        },
+      });
+
+      const snap = { file: { path: '/tmp/config.toml', exists: true, writable: true, baseHash: 'bh-1', overrideCount: 0 }, pendingRestartKeys: [], allowRestart: true, unmodeledSections: [], sections: [] };
+      const offlineSig = signal(false);
+      const ac = new AbortController();
+      window.__dtOffline = offlineSig;
+      window.__dtAc = ac;
+      window.__dtMounted = mountWorkbenchSettings(document.getElementById('host'), {
+        api: {
+          ...createHttpDeviceAuthApi(client),
+          getSettings: async () => snap,
+          getRawSettings: async () => ({ path: '/tmp/config.toml', content: '', baseHash: 'bh-1', exists: true }),
+          patchSettings: async () => ({ ok: true, snapshot: snap, changedPaths: [], requiresRestart: [] }),
+          requestRestart: async () => true,
+        },
+        providerCache: {
+          peek: () => cached,
+          save: (ov) => { cached = ov; cacheSaves.push(JSON.stringify(ov)); },
+          clear: () => { cached = null; st.cacheClears += 1; },
+        },
+        snapshot: signal(snap),
+        query: signal(''),
+        modifiedOnly: signal(false),
+        section: signal('providers'),
+        offline: offlineSig,
+        setQuery: () => {},
+        setModifiedOnly: () => {},
+        onSnapshotCommitted: () => {},
+        signal: ac.signal,
+      });
+      await window.__dtMounted.refreshProviders();
+      const dl = Date.now() + 5000;
+      while (!document.querySelector('article[data-provider="acp"] [data-action="toggle-provider-guide"]') && Date.now() < dl) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      if (!document.querySelector('article[data-provider="acp"]')) {
+        const btn = document.querySelector('[data-disc-key="cat:providers"]');
+        throw new Error('no acp card; disc=' + btn?.getAttribute('aria-expanded') + ' secHidden=' + document.querySelector('[data-part="provider-onboarding"]')?.hidden + ' html=' + document.querySelector('[data-part="provider-onboarding"]')?.textContent?.slice(0, 200));
+      }
+      for (const id of ['acp', 'claude', 'cli_only', 'codex', 'gemini']) {
+        document.querySelector('article[data-provider="' + id + '"] [data-action="toggle-provider-guide"]').click();
+      }
+    })()`);
+
+    // 1. Track separation: CLI-only, API-only, ambient-env + CLI, API-saved without CLI (zero masking), ACP presets.
+    const shapes = await cdp.evalJs<Record<string, unknown>>(`(() => {
+      const c = (id) => document.querySelector('article[data-provider="' + id + '"]');
+      return {
+        cliOnly: {
+          badge: c('cli_only').querySelector('[data-part="provider-status"]').textContent,
+          cli: Boolean(c('cli_only').querySelector('[data-part="cli-access-track"]')),
+          api: Boolean(c('cli_only').querySelector('[data-part="api-access-track"]')),
+          mode: Boolean(c('cli_only').querySelector('[data-part="credential-mode-bar"]')),
+          verify: c('cli_only').querySelector('[data-action="verify-provider"]').textContent,
+        },
+        gemini: {
+          badge: c('gemini').querySelector('[data-part="provider-status"]').textContent,
+          cli: Boolean(c('gemini').querySelector('[data-part="cli-access-track"]')),
+          deadCli: c('gemini').querySelectorAll('[data-action="cli-sign-in"],[data-action="cli-device-login"],[data-action="cli-sign-out"],[data-action="verify-cli"]').length,
+          mode: Boolean(c('gemini').querySelector('[data-part="credential-mode-bar"]')),
+        },
+        claude: {
+          badge: c('claude').querySelector('[data-part="provider-status"]').textContent,
+          sub: c('claude').querySelector('.imp-wb-prov-sub').textContent,
+          envNote: c('claude').querySelector('[data-part="ambient-env-note"]')?.textContent ?? '',
+          upd: c('claude').querySelector('[data-action="update-key"]')?.textContent,
+          hasDel: Boolean(c('claude').querySelector('[data-action="delete-secret"]')),
+          hasSignOut: Boolean(c('claude').querySelector('[data-action="cli-sign-out"]')),
+        },
+        codex: {
+          badge: c('codex').querySelector('[data-part="provider-status"]').textContent,
+          devVariant: c('codex').querySelector('[data-action="cli-device-login"]')?.variant,
+          hasDevHint: Boolean(c('codex').querySelector('[data-part="device-auth-hint"]')),
+          signInLabel: c('codex').querySelector('[data-action="cli-sign-in"]')?.textContent,
+          cmds: [...c('codex').querySelectorAll('.imp-wb-prov-cmd code')].map((e) => e.textContent),
+        },
+        acpPresets: [...c('acp').querySelectorAll('[data-part="preset-cli-list"] [data-preset-binary]')].map((r) => ({
+          bin: r.dataset.presetBinary,
+          cmd: r.querySelector('.imp-wb-prov-cmd code')?.textContent ?? null,
+          badge: r.querySelector('imp-badge')?.textContent,
+        })),
+      };
+    })()`);
+    assert.deepEqual(shapes['cliOnly'], { badge: 'CLI signed in', cli: true, api: false, mode: false, verify: 'Verify CLI' });
+    assert.deepEqual(shapes['gemini'], { badge: 'API key saved', cli: false, deadCli: 0, mode: false });
+    const cl = shapes['claude'] as Record<string, unknown>;
+    assert.equal(cl['badge'], 'CLI + API ready');
+    assert.match(String(cl['sub']), /ambient env overridden/);
+    assert.match(String(cl['envNote']), /overridden by active CLI sign-in/);
+    assert.equal(cl['upd'], 'Override in vault');
+    assert.equal(cl['hasDel'], false, 'ambient env key must not offer vault Delete key');
+    assert.equal(cl['hasSignOut'], true);
+    assert.deepEqual(shapes['codex'], {
+      badge: 'API key saved',
+      devVariant: 'primary',
+      hasDevHint: true,
+      signInLabel: 'Sign in',
+      cmds: ['codex login', 'codex login --device-auth'],
+    });
+    assert.deepEqual(shapes['acpPresets'], [
+      { bin: 'gemini', cmd: 'gemini', badge: 'CLI installed' },
+      { bin: 'opencode', cmd: 'opencode auth login', badge: 'Not installed' },
+      { bin: 'muse', cmd: 'muse login', badge: 'Not installed' },
+    ]);
+
+    // 2. Sign in <imp-confirm-gate>: synthetic click rejected, Cancel aborts & restores focus,
+    //    trusted confirm rejects non-HTTPS challenge URL, Escape cancels & wipes challenge.
+    await trustedClick('article[data-provider="codex"] [data-action="cli-sign-in"]');
+    await waitExpr(`document.querySelector('imp-confirm-gate[open]')`, 'sign-in confirm gate');
+    await cdp.evalJs(`document.querySelector('imp-confirm-gate[open] [data-part="confirm"]').click()`);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(await cdp.evalJs<number>('window.__dt.authPosts.length'), 0, 'untrusted confirm click must be rejected');
+    await trustedClick('imp-confirm-gate[open] [data-part="cancel"]');
+    await waitExpr(`!document.querySelector('imp-confirm-gate[open]')`, 'sign-in gate cancelled');
+    await assertNoStuckOverlay('after sign-in cancel');
+    assert.equal(await cdp.evalJs<number>('window.__dt.authPosts.length'), 0);
+
+    await trustedClick('article[data-provider="codex"] [data-action="cli-sign-in"]');
+    await confirmGateTrusted('Sign in to codex');
+    await waitExpr(`document.querySelector('article[data-provider="codex"] [data-part="auth-challenge"]')`, 'insecure challenge shown');
+    assert.equal(
+      await cdp.evalJs<boolean>(`Boolean(document.querySelector('article[data-provider="codex"] [data-part="auth-challenge-link"]'))`),
+      false,
+      'non-HTTPS verification_url must be dropped by safeHttpsUrl',
+    );
+    await cdp.evalJs(`document.querySelector('article[data-provider="codex"] [data-action="cancel-auth"]').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+    await waitExpr(`window.__dt.cancelPosts.length === 1 && !document.querySelector('article[data-provider="codex"] [data-part="auth-challenge"]')`, 'Escape cancelled challenge');
+    const afterEsc = await cdp.evalJs<{ guideOpen: boolean; leaked: boolean; focused: boolean }>(`(() => {
+      const c = document.querySelector('article[data-provider="codex"]');
+      const b = c.querySelector('[data-action="cli-device-login"]');
+      return {
+        guideOpen: Boolean(c.querySelector('[data-part="provider-guide"]')),
+        leaked: document.body.textContent.includes('BAD-1111'),
+        focused: b === document.activeElement || Boolean(b?.contains(document.activeElement)),
+      };
+    })()`);
+    assert.deepEqual(afterEsc, { guideOpen: true, leaked: false, focused: true });
+
+    // 3. Device-code flow: HTTPS link, Copy code, zero cache/storage/URL persistence,
+    //    preserveDom across refresh & active poll (no ?refresh=1), auto-refresh to CLI + API ready.
+    await cdp.evalJs(`window.__dt.nextAuthMode = 'device';`);
+    await trustedClick('article[data-provider="codex"] [data-action="cli-device-login"]');
+    await confirmGateTrusted('device-code');
+    await waitExpr(`document.querySelector('article[data-provider="codex"] [data-part="auth-user-code"]')?.textContent === 'WXYZ-9876'`, 'device code shown');
+    const chAudit = await cdp.evalJs<Record<string, unknown>>(`(async () => {
+      const c = document.querySelector('article[data-provider="codex"]');
+      const a = c.querySelector('[data-part="auth-challenge-link"]');
+      c.querySelector('[data-action="copy-auth-code"]').click();
+      c.querySelector('[data-action="update-key"]').click();
+      const c2 = document.querySelector('article[data-provider="codex"]');
+      const inp = c2.querySelector('imp-input[data-secret-key="OPENAI_API_KEY"]');
+      inp.inputElement.focus();
+      inp.inputElement.value = 'sk-draft-keep-42';
+      inp.inputElement.dispatchEvent(new Event('input', { bubbles: true }));
+      window.__keepInp = inp;
+      window.__keepCh = c2.querySelector('[data-part="auth-challenge"]');
+      await window.__dtMounted.refreshProviders();
+      const ls = JSON.stringify(Object.entries(localStorage));
+      const ss = JSON.stringify(Object.entries(sessionStorage));
+      const cs = window.__dt.cacheSaves.join('\\n');
+      return {
+        href: a?.getAttribute('href'),
+        target: a?.getAttribute('target'),
+        rel: a?.getAttribute('rel'),
+        persisted: [ls, ss, cs, location.href].some((s) => s.includes('WXYZ-9876') || s.includes('auth.example.com/device')),
+      };
+    })()`);
+    assert.deepEqual(chAudit, {
+      href: 'https://auth.example.com/device',
+      target: '_blank',
+      rel: 'noopener noreferrer',
+      persisted: false,
+    });
+    await waitExpr(`window.__dt.authPollUrls.length >= 1`, 'first active auth poll');
+    const afterPoll = await cdp.evalJs<Record<string, unknown>>(`(() => {
+      const c = document.querySelector('article[data-provider="codex"]');
+      const inp = c.querySelector('imp-input[data-secret-key="OPENAI_API_KEY"]');
+      return {
+        pollUrls: window.__dt.authPollUrls.slice(),
+        sameInp: inp === window.__keepInp,
+        sameCh: c.querySelector('[data-part="auth-challenge"]') === window.__keepCh,
+        draftVal: inp?.value,
+        focused: document.activeElement === inp?.inputElement,
+        code: c.querySelector('[data-part="auth-user-code"]')?.textContent,
+      };
+    })()`);
+    assert.equal((afterPoll['pollUrls'] as string[]).some((u) => u.includes('refresh=1')), false, 'active auth poll must omit ?refresh=1');
+    assert.equal(afterPoll['sameInp'], true, 'preserveDom must keep password input node across refresh & unchanged poll');
+    assert.equal(afterPoll['sameCh'], true, 'preserveDom must keep active challenge node across refresh & unchanged poll');
+    assert.equal(afterPoll['draftVal'], 'sk-draft-keep-42');
+    assert.equal(afterPoll['focused'], true);
+    assert.equal(afterPoll['code'], 'WXYZ-9876');
+
+    // Complete device-code session -> auto-refresh to CLI + API ready & wipe challenge.
+    await cdp.evalJs(`(() => {
+      window.__dt.codexCli = true;
+      window.__dt.authSession = { ...window.__dt.authSession, state: 'completed', message: 'Signed in via device code.' };
+    })()`);
+    await waitExpr(`document.querySelector('article[data-provider="codex"] [data-part="provider-status"]')?.textContent === 'CLI + API ready'`, 'auto-refresh CLI + API ready');
+    assert.deepEqual(
+      await cdp.evalJs(`(() => { const c = document.querySelector('article[data-provider="codex"]'); return [c.dataset.status, c.dataset.accessStatus]; })()`),
+      ['ready', 'both_ready'],
+    );
+    assert.equal(await cdp.evalJs<boolean>(`!document.querySelector('article[data-provider="codex"] [data-part="auth-challenge"]') && !document.body.textContent.includes('WXYZ-9876')`), true);
+    await cdp.evalJs(`document.querySelector('article[data-provider="codex"] [data-action="cancel-secret"]')?.click()`);
+
+    // 4. Draft wipe on Add API key Cancel (no resurrection) + symmetric open/close wiping active challenge.
+    const draftWipe = await cdp.evalJs<string>(`(() => {
+      const c = () => document.querySelector('article[data-provider="acp"]');
+      c().querySelector('[data-action="add-key"][data-secret-key="OPENAI_API_KEY"]').click();
+      const inp = c().querySelector('imp-input[data-secret-key="OPENAI_API_KEY"]');
+      inp.inputElement.value = 'sk-cancel-leak';
+      inp.inputElement.dispatchEvent(new Event('input', { bubbles: true }));
+      c().querySelector('[data-action="cancel-secret"]').click();
+      c().querySelector('[data-action="add-key"][data-secret-key="OPENAI_API_KEY"]').click();
+      const reopened = c().querySelector('imp-input[data-secret-key="OPENAI_API_KEY"]').value;
+      c().querySelector('[data-action="cancel-secret"]').click();
+      return reopened;
+    })()`);
+    assert.equal(draftWipe, '', 'cancelled Add API key draft must not resurrect on reopen');
+
+    await cdp.evalJs(`window.__dt.nextAuthMode = 'collapse';`);
+    await trustedClick('article[data-provider="codex"] [data-action="cli-device-login"]');
+    await confirmGateTrusted('device-code');
+    await waitExpr(`document.querySelector('article[data-provider="codex"] [data-part="auth-user-code"]')?.textContent === 'COLL-2222'`, 'collapse challenge shown');
+    const sym = await cdp.evalJs<Record<string, unknown>>(`(() => {
+      const c = () => document.querySelector('article[data-provider="codex"]');
+      const e1 = c().querySelector('[data-action="toggle-provider-guide"]').getAttribute('aria-expanded');
+      c().querySelector('[data-action="toggle-provider-guide"]').click();
+      const e2 = c().querySelector('[data-action="toggle-provider-guide"]').getAttribute('aria-expanded');
+      const goneClosed = !c().querySelector('[data-part="provider-guide"]') && !document.body.textContent.includes('COLL-2222');
+      c().querySelector('[data-action="toggle-provider-guide"]').click();
+      const e3 = c().querySelector('[data-action="toggle-provider-guide"]').getAttribute('aria-expanded');
+      const goneReopen = !c().querySelector('[data-part="auth-challenge"]') && !document.body.textContent.includes('COLL-2222');
+      return { e1, e2, e3, goneClosed, goneReopen };
+    })()`);
+    assert.deepEqual(sym, { e1: 'true', e2: 'false', e3: 'true', goneClosed: true, goneReopen: true });
+    await waitExpr(`window.__dt.cancelPosts.length === 2`, 'collapse cancelled remote auth session');
+
+    // 5. Share from <plugin> behind <imp-confirm-gate>.
+    await trustedClick('article[data-provider="acp"] [data-action="grant-secret"][data-secret-key="ANTHROPIC_API_KEY"]');
+    await confirmGateTrusted('Share ANTHROPIC_API_KEY from claude');
+    await waitExpr(`document.querySelector('article[data-provider="acp"] [data-secret-key="ANTHROPIC_API_KEY"] [data-part="secret-status"]')?.textContent?.includes('Saved')`, 'shared key saved');
+    assert.deepEqual(await cdp.evalJs('window.__dt.putCalls'), [
+      { plugin: 'acp', body: { key: 'ANTHROPIC_API_KEY', grant_existing: true, confirmed: true } },
+    ]);
+
+    // 6. credential_mode 0ms optimistic switch + working toast morph + 500 rollback.
+    await cdp.evalJs(`for (const t of document.querySelectorAll('imp-toast')) { t.dismiss?.(); t.remove(); }`);
+    const mode0 = await cdp.evalJs<Record<string, unknown>>(`(() => {
+      window.__dt.patchGate = new Promise((r) => { window.__dtResolvePatch = r; });
+      document.querySelector('article[data-provider="codex"] [data-action="set-credential-mode"][data-mode="cli_login"]').click();
+      const c = document.querySelector('article[data-provider="codex"]');
+      const wt = [...document.querySelectorAll('imp-toast')].find((t) => !t.dismissed);
+      window.__dtWt = wt;
+      return {
+        pressed: c.querySelector('[data-mode="cli_login"]').getAttribute('aria-pressed'),
+        eff: c.querySelector('[data-part="effective-access-badge"]').textContent,
+        toastDur: wt?.duration,
+      };
+    })()`);
+    assert.deepEqual(mode0, { pressed: 'true', eff: 'Active: CLI login (subscription)', toastDur: 0 });
+    await cdp.evalJs(`window.__dtResolvePatch({ status: 200, body: { ok: true } })`);
+    await waitExpr(`window.__dtWt?.tone === 'ok' && !document.querySelector('article[data-provider="codex"] [data-mode="api_key"]').disabled`, 'mode switch settled ok');
+    const lastPatch = await cdp.evalJs<Record<string, unknown>>('window.__dt.patchCalls[0]');
+    assert.equal(lastPatch['baseHash'], 'bh-1');
+    assert.deepEqual(lastPatch['ops'], [{ op: 'set', path: 'plugins.codex.credential_mode', value: 'cli_login' }]);
+
+    await cdp.evalJs(`(() => {
+      for (const t of document.querySelectorAll('imp-toast')) { t.dismiss?.(); t.remove(); }
+      window.__dt.patchGate = new Promise((r) => { window.__dtResolvePatch = r; });
+      document.querySelector('article[data-provider="codex"] [data-action="set-credential-mode"][data-mode="api_key"]').click();
+      window.__dtWt = [...document.querySelectorAll('imp-toast')].find((t) => !t.dismissed);
+    })()`);
+    assert.equal(await cdp.evalJs<string>(`document.querySelector('article[data-provider="codex"] [data-mode="api_key"]').getAttribute('aria-pressed')`), 'true');
+    await cdp.evalJs(`window.__dtResolvePatch({ status: 500, body: { ok: false, error: 'disk full' } })`);
+    await waitExpr(`window.__dtWt?.tone === 'danger' && document.querySelector('article[data-provider="codex"] [data-mode="cli_login"]').getAttribute('aria-pressed') === 'true'`, 'mode rollback on 500');
+    assert.equal(await cdp.evalJs<boolean>(`Boolean(document.querySelector('article[data-provider="codex"] [data-part="provider-error"]'))`), true);
+
+    // 7. Verify CLI, Verify API key, Verify both (partial pass -> full pass).
+    await cdp.evalJs(`document.querySelector('article[data-provider="codex"] [data-action="verify-cli"]').click()`);
+    await waitExpr(`document.querySelector('article[data-provider="codex"] [data-part="verify-receipt"][data-target="auth"]')`, 'verify cli');
+    await cdp.evalJs(`document.querySelector('article[data-provider="codex"] [data-action="verify-api"]').click()`);
+    await waitExpr(`document.querySelector('article[data-provider="codex"] [data-part="verify-receipt"][data-target="secret"]')`, 'verify api');
+    await cdp.evalJs(`document.querySelector('article[data-provider="codex"] [data-action="verify-provider"]').click()`);
+    await waitExpr(`document.querySelector('article[data-provider="codex"] [data-part="verify-receipt"][data-target="both"][data-status="key_rejected"]')`, 'verify both partial');
+    const partial = await cdp.evalJs<{ badges: string[]; editorOpen: boolean }>(`(() => {
+      const c = document.querySelector('article[data-provider="codex"]');
+      return {
+        badges: [...c.querySelectorAll('[data-part="verify-check-badge"]')].map((e) => e.textContent),
+        editorOpen: Boolean(c.querySelector('imp-input[data-secret-key="OPENAI_API_KEY"]')),
+      };
+    })()`);
+    assert.deepEqual(partial, { badges: ['CLI: OK', 'OPENAI_API_KEY: Failed'], editorOpen: true });
+    await cdp.evalJs(`window.__dt.verifyMode = 'full'; document.querySelector('article[data-provider="codex"] [data-action="verify-provider"]').click();`);
+    await waitExpr(`document.querySelector('article[data-provider="codex"] [data-part="verify-receipt"][data-target="both"][data-status="verified"]')`, 'verify both full');
+    assert.deepEqual(
+      await cdp.evalJs<string[]>(`[...document.querySelectorAll('article[data-provider="codex"] [data-part="verify-check-badge"]')].map((e) => e.textContent)`),
+      ['CLI: OK', 'OPENAI_API_KEY: OK'],
+    );
+    assert.deepEqual(
+      await cdp.evalJs<string[]>(`window.__dt.verifyCalls.map((v) => v.body.target)`),
+      ['auth', 'secret', 'both', 'both'],
+    );
+
+    // 8. Offline disablement (E_OFFLINE_ONE_WAY) while both tracks are configured.
+    const offState = await cdp.evalJs<Record<string, unknown>>(`(() => {
+      window.__dtOffline.value = true;
+      const c = document.querySelector('article[data-provider="codex"]');
+      const acp = document.querySelector('article[data-provider="acp"]');
+      const dis = (el) => Boolean(el && el.disabled);
+      const res = {
+        noteCode: c.querySelector('[data-part="offline-note"]')?.dataset.code ?? null,
+        signIn: dis(c.querySelector('[data-action="cli-sign-in"]')),
+        device: dis(c.querySelector('[data-action="cli-device-login"]')),
+        signOut: dis(c.querySelector('[data-action="cli-sign-out"]')),
+        del: dis(c.querySelector('[data-action="delete-secret"]')),
+        mode: dis(c.querySelector('[data-mode="auto"]')),
+        verCli: dis(c.querySelector('[data-action="verify-cli"]')),
+        verApi: dis(c.querySelector('[data-action="verify-api"]')),
+        verBoth: dis(c.querySelector('[data-action="verify-provider"]')),
+        share: dis(acp.querySelector('[data-action="grant-secret"][data-secret-key="OPENAI_API_KEY"]')),
+      };
+      window.__dtOffline.value = false;
+      return { ...res, reEnabled: !document.querySelector('article[data-provider="codex"] [data-action="cli-sign-out"]').disabled };
+    })()`);
+    assert.deepEqual(offState, {
+      noteCode: 'E_OFFLINE_ONE_WAY',
+      signIn: true, device: true, signOut: true, del: true, mode: true,
+      verCli: true, verApi: true, verBoth: true, share: true, reEnabled: true,
+    });
+
+    // 8b. EC4: Card borders (uniform 1px, no 3px stripe), flattened guide nesting, status badge dot,
+    //     and disabled segmented-button opaque WCAG AA contrast (>= 4.5:1) across terminal-one-dark & default light/dark.
+    const contrastThemes = [
+      { theme: 'terminal-one-dark', scheme: 'dark' },
+      { theme: 'default', scheme: 'light' },
+      { theme: 'default', scheme: 'dark' },
+    ];
+    for (const ct of contrastThemes) {
+      const styleAudit = await cdp.evalJs<{
+        borderWidths: string[];
+        boxSideBorders: string[];
+        secretSideBorders: string[];
+        badgeDot: boolean;
+        maxBadgeHeight: number;
+        leakedHidden: string[];
+        primaryPerCard: number[];
+        segDisabled: Array<{ mode: string; pressed: string; opacity: string; cr: number }>;
+      }>(`(async () => {
+        document.documentElement.dataset.theme = ${JSON.stringify(ct.theme)};
+        document.documentElement.dataset.scheme = ${JSON.stringify(ct.scheme)};
+        window.__dtOffline.value = true;
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const cv = document.createElement('canvas');
+        cv.width = 1; cv.height = 1;
+        const cx = cv.getContext('2d', { willReadFrequently: true });
+        const parseColor = (s) => {
+          cx.clearRect(0, 0, 1, 1);
+          cx.fillStyle = s;
+          cx.fillRect(0, 0, 1, 1);
+          const d = cx.getImageData(0, 0, 1, 1).data;
+          return [d[0], d[1], d[2], d[3] / 255];
+        };
+        const toLin = (c) => { const v = c / 255; return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
+        const lum = ([r, g, b]) => 0.2126 * toLin(r) + 0.7152 * toLin(g) + 0.0722 * toLin(b);
+        const effBg = (el) => {
+          let cur = el;
+          while (cur) {
+            const bg = parseColor(getComputedStyle(cur).backgroundColor);
+            if (bg[3] > 0.95) return bg;
+            cur = cur.parentElement;
+          }
+          return [255, 255, 255, 1];
+        };
+        const ratio = (fg, bg) => {
+          const l1 = lum(fg), l2 = lum(bg);
+          return +((Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05)).toFixed(2);
+        };
+        const sec = document.querySelector('[data-part="provider-onboarding"]');
+        const c = document.querySelector('article[data-provider="codex"]');
+        const cs = getComputedStyle(c);
+        const borderWidths = [cs.borderTopWidth, cs.borderRightWidth, cs.borderBottomWidth, cs.borderLeftWidth];
+        const box = c.querySelector('.imp-wb-prov-box');
+        const bcs = getComputedStyle(box);
+        const boxSideBorders = [bcs.borderLeftWidth, bcs.borderRightWidth];
+        const sc = c.querySelector('.imp-wb-prov-secret');
+        const scs = getComputedStyle(sc);
+        const secretSideBorders = [scs.borderLeftWidth, scs.borderRightWidth];
+        const stBadge = c.querySelector('[data-part="provider-status"]');
+        const badges = [...sec.querySelectorAll('imp-badge')].filter((b) => b.getBoundingClientRect().height > 0);
+        const leakedHidden = [...sec.querySelectorAll('[hidden]:not([hidden="until-found"])')]
+          .filter((el) => getComputedStyle(el).display !== 'none')
+          .map((el) => el.dataset.part || el.tagName);
+        const primaryPerCard = [...sec.querySelectorAll('article[data-provider]')].map(
+          (card) => [...card.querySelectorAll('imp-button[variant="primary"]')].filter((b) => b.getBoundingClientRect().height > 0).length,
+        );
+        const segDisabled = [...c.querySelectorAll('.imp-wb-prov-seg-btn')].map((b) => {
+          const s = getComputedStyle(b);
+          return {
+            mode: b.dataset.mode,
+            pressed: b.getAttribute('aria-pressed'),
+            opacity: s.opacity,
+            cr: ratio(parseColor(s.color), effBg(b)),
+          };
+        });
+        window.__dtOffline.value = false;
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        return {
+          borderWidths,
+          boxSideBorders,
+          secretSideBorders,
+          badgeDot: Boolean(stBadge && stBadge.hasAttribute('dot')),
+          maxBadgeHeight: Math.max(0, ...badges.map((b) => Math.round(b.getBoundingClientRect().height))),
+          leakedHidden,
+          primaryPerCard,
+          segDisabled,
+        };
+      })()`);
+      assert.deepEqual(styleAudit.borderWidths, ['1px', '1px', '1px', '1px'], `${ct.theme}/${ct.scheme}: uniform 1px card border`);
+      assert.deepEqual(styleAudit.boxSideBorders, ['0px', '0px'], `${ct.theme}/${ct.scheme}: flattened guide box`);
+      assert.deepEqual(styleAudit.secretSideBorders, ['0px', '0px'], `${ct.theme}/${ct.scheme}: flattened secret box`);
+      assert.equal(styleAudit.badgeDot, true, `${ct.theme}/${ct.scheme}: provider status badge dot`);
+      assert.ok(styleAudit.maxBadgeHeight <= 24, `${ct.theme}/${ct.scheme}: badge height ${styleAudit.maxBadgeHeight} <= 24`);
+      assert.deepEqual(styleAudit.leakedHidden, [], `${ct.theme}/${ct.scheme}: 0 leaked [hidden]`);
+      for (const n of styleAudit.primaryPerCard) assert.ok(n <= 1, `${ct.theme}/${ct.scheme}: <= 1 primary CTA per card`);
+      for (const sb of styleAudit.segDisabled) {
+        assert.equal(sb.opacity, '1', `${ct.theme}/${ct.scheme} seg ${sb.mode}: opaque disabled button`);
+        assert.ok(sb.cr >= 4.5, `${ct.theme}/${ct.scheme} seg ${sb.mode} (pressed=${sb.pressed}): contrast ${sb.cr} < 4.5`);
+      }
+    }
+
+    // 9. EC1: 375/443/767/768/1024c/1024f/1440 x LTR & RTL + 600px split pane:
+    //    0px overflow, >= 44x44px coarse hits, 0 overlaps, and coarse decoupled from narrow stacking on 768/1024 touch tablets.
+    await cdp.evalJs(`document.querySelector('article[data-provider="codex"] [data-action="update-key"]').click();`);
+    for (const vp of [
+      { name: 'd1440_default_dark', width: 1440, height: 900, mobile: false, theme: 'default', scheme: 'dark', expectStack: false },
+      { name: 't1024f_fine', width: 1024, height: 768, mobile: false, theme: 'default', scheme: 'light', expectStack: false },
+      { name: 't1024c_coarse', width: 1024, height: 768, mobile: true, theme: 'default', scheme: 'light', expectStack: false },
+      { name: 't768_coarse', width: 768, height: 1024, mobile: true, theme: 'terminal-one-dark', scheme: 'dark', expectStack: false },
+      { name: 't767_seam', width: 767, height: 1024, mobile: true, theme: 'terminal-one-dark', scheme: 'dark', expectStack: true },
+      { name: 'm443_onedark', width: 443, height: 862, mobile: true, theme: 'terminal-one-dark', scheme: 'dark', expectStack: true },
+      { name: 'm375_onedark', width: 375, height: 812, mobile: true, theme: 'terminal-one-dark', scheme: 'dark', expectStack: true },
+    ]) {
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: vp.width, height: vp.height, deviceScaleFactor: 1, mobile: vp.mobile });
+      await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: vp.mobile });
+      for (const dir of ['ltr', 'rtl'] as const) {
+        const res = await cdp.evalJs<{ overflow: string[]; small: string[]; clippedPh: string[]; inpBasis: string; headAlign: string }>(`(async () => {
+          document.documentElement.dataset.theme = ${JSON.stringify(vp.theme)};
+          document.documentElement.dataset.scheme = ${JSON.stringify(vp.scheme)};
+          document.documentElement.dir = ${JSON.stringify(dir)};
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const de = document.documentElement;
+          const page = document.querySelector('.imp-wb-settings');
+          const sec = document.querySelector('[data-part="provider-onboarding"]');
+          const overflow = [];
+          for (const [k, el] of [['doc', de], ['page', page], ['sec', sec]]) {
+            if (el.scrollWidth > el.clientWidth) overflow.push(k + ':' + el.scrollWidth + '>' + el.clientWidth);
+          }
+          for (const c of sec.querySelectorAll('article[data-provider]')) {
+            if (c.scrollWidth > c.clientWidth) overflow.push(c.dataset.provider + ':' + c.scrollWidth + '>' + c.clientWidth);
+          }
+          const small = [];
+          if (${vp.mobile}) {
+            const hitSize = (el) => {
+              const r = el.getBoundingClientRect();
+              let w = r.width, h = r.height;
+              const af = getComputedStyle(el, '::after');
+              if (af.content && af.content !== 'none' && af.position === 'absolute') {
+                const aw = parseFloat(af.width), ah = parseFloat(af.height);
+                if (Number.isFinite(aw)) w = Math.max(w, aw);
+                if (Number.isFinite(ah)) h = Math.max(h, ah);
+              }
+              return [w, h];
+            };
+            for (const el of sec.querySelectorAll('imp-button, button, a[href], imp-input, imp-switch')) {
+              if (el.closest('[hidden]') || (el.tagName === 'BUTTON' && el.closest('imp-button, imp-input, imp-switch'))) continue;
+              const r = el.getBoundingClientRect();
+              if (r.width === 0 && r.height === 0) continue;
+              const [w, h] = hitSize(el);
+              if (w < 43.5 || h < 43.5) {
+                small.push((el.dataset.action || el.dataset.part || el.tagName) + ':' + Math.round(w) + 'x' + Math.round(h));
+              }
+            }
+          }
+          const mcv = document.createElement('canvas').getContext('2d');
+          const clippedPh = [];
+          for (const hostInp of sec.querySelectorAll('imp-input')) {
+            const nativeInp = hostInp.querySelector('input');
+            if (!nativeInp || !nativeInp.placeholder) continue;
+            const ir = nativeInp.getBoundingClientRect();
+            if (ir.width <= 0 || ir.height <= 0) continue;
+            const ics = getComputedStyle(nativeInp);
+            mcv.font = ics.font || (ics.fontSize + ' ' + ics.fontFamily);
+            const phW = mcv.measureText(nativeInp.placeholder).width;
+            const availW = ir.width - parseFloat(ics.paddingLeft) - parseFloat(ics.paddingRight);
+            if (phW > availW + 1) clippedPh.push(nativeInp.placeholder + ':' + Math.round(phW) + '>' + Math.round(availW));
+          }
+          const inp = document.querySelector('article[data-provider="codex"] .imp-wb-prov-row > imp-input');
+          const head = document.querySelector('article[data-provider="codex"] .imp-wb-prov-head');
+          return {
+            overflow,
+            small,
+            clippedPh,
+            inpBasis: inp ? getComputedStyle(inp).flexBasis : '',
+            headAlign: head ? getComputedStyle(head).alignItems : '',
+          };
+        })()`);
+        assert.deepEqual(res.overflow, [], `overflow at ${vp.name} ${dir}`);
+        assert.deepEqual(res.small, [], `hit targets < 44x44px at ${vp.name} ${dir}`);
+        assert.deepEqual(res.clippedPh, [], `clipped placeholders at ${vp.name} ${dir}`);
+        if (vp.expectStack) {
+          assert.equal(res.inpBasis, '100%', `${vp.name}: narrow width stacks input full-width`);
+          assert.ok(res.headAlign === 'flex-start' || res.headAlign === 'flow-start', `${vp.name}: narrow width aligns card head start (got ${res.headAlign})`);
+        } else {
+          assert.notEqual(res.inpBasis, '100%', `${vp.name}: wide/tablet (incl. coarse) must not prematurely stack input`);
+          assert.equal(res.headAlign, 'center', `${vp.name}: wide/tablet centers card head`);
+        }
+        if (SHOT_DIR && dir === 'ltr' && (vp.name === 'd1440_default_dark' || vp.name === 't1024c_coarse' || vp.name === 't768_coarse' || vp.name === 'm443_onedark')) {
+          await cdp.evalJs(`(async () => {
+            document.querySelectorAll('imp-toast').forEach((t) => t.remove());
+            document.querySelector('article[data-provider="codex"]')?.scrollIntoView({ block: 'start' });
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          })()`);
+          const shot = await cdp.send('Page.captureScreenshot', { format: 'png' });
+          writeFileSync(join(SHOT_DIR, `dual_track_codex_${vp.name}.png`), Buffer.from(String(shot['data']), 'base64'));
+        }
+      }
+    }
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+    // EC1: 600px split-pane container at 1440x900 triggers @container (max-inline-size: 40rem).
+    const splitProv = await cdp.evalJs<{ inpBasis: string; headAlign: string; secOv: number }>(`(async () => {
+      document.documentElement.dir = 'ltr';
+      const host = document.getElementById('host');
+      const prev = host.style.inlineSize;
+      host.style.inlineSize = '600px';
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const sec = document.querySelector('[data-part="provider-onboarding"]');
+      const inp = document.querySelector('article[data-provider="codex"] .imp-wb-prov-row > imp-input');
+      const head = document.querySelector('article[data-provider="codex"] .imp-wb-prov-head');
+      const out = {
+        inpBasis: getComputedStyle(inp).flexBasis,
+        headAlign: getComputedStyle(head).alignItems,
+        secOv: sec.scrollWidth - sec.clientWidth,
+      };
+      host.style.inlineSize = prev;
+      document.querySelector('article[data-provider="codex"] [data-action="cancel-secret"]')?.click();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      return out;
+    })()`);
+    assert.equal(splitProv.inpBasis, '100%', '600px split pane stacks provider input via @container');
+    assert.ok(splitProv.headAlign === 'flex-start' || splitProv.headAlign === 'flow-start', `600px split pane aligns provider head start via @container (got ${splitProv.headAlign})`);
+    assert.ok(splitProv.secOv <= 0, `600px split pane provider overflow: ${splitProv.secOv}`);
+
+    // 10. Sign out leaves stored API key intact; Delete key leaves CLI sign-in intact.
+    await trustedClick('article[data-provider="codex"] [data-action="cli-sign-out"]');
+    await confirmGateTrusted('Sign out of codex');
+    await waitExpr(`document.querySelector('article[data-provider="codex"] [data-part="cli-track-status"]')?.textContent === 'Not signed in'`, 'signed out of CLI');
+    assert.equal(await cdp.evalJs<string>(`document.querySelector('article[data-provider="codex"] [data-part="api-track-status"]').textContent`), 'API key saved');
+    assert.equal(await cdp.evalJs<number>('window.__dt.deleteCalls.length'), 0);
+
+    await cdp.evalJs(`window.__dt.nextAuthMode = 'immediate_ok';`);
+    await trustedClick('article[data-provider="codex"] [data-action="cli-sign-in"]');
+    await confirmGateTrusted('Sign in to codex');
+    await waitExpr(`document.querySelector('article[data-provider="codex"] [data-part="provider-status"]')?.textContent === 'CLI + API ready'`, 're-signed in');
+
+    await trustedClick('article[data-provider="codex"] [data-action="delete-secret"][data-secret-key="OPENAI_API_KEY"]');
+    await confirmGateTrusted('Delete OPENAI_API_KEY');
+    await waitExpr(`document.querySelector('article[data-provider="codex"] [data-part="api-track-status"]')?.textContent === 'Not configured'`, 'deleted API key');
+    assert.equal(await cdp.evalJs<string>(`document.querySelector('article[data-provider="codex"] [data-part="cli-track-status"]').textContent`), 'CLI signed in');
+    assert.deepEqual(await cdp.evalJs('window.__dt.deleteCalls'), [
+      { plugin: 'codex', url: '/api/plugins/codex/secrets?key=OPENAI_API_KEY' },
+    ]);
+
+    // 11. Sign-out / resetRemoteState wipes active challenge and stops polling.
+    await cdp.evalJs(`window.__dt.nextAuthMode = 'wipe';`);
+    await trustedClick('article[data-provider="codex"] [data-action="cli-device-login"]');
+    await confirmGateTrusted('device-code');
+    await waitExpr(`document.querySelector('article[data-provider="codex"] [data-part="auth-user-code"]')?.textContent === 'WIPE-5555'`, 'wipe challenge shown');
+    const pollsBefore = await cdp.evalJs<number>(`(() => {
+      window.__dtMounted.resetRemoteState();
+      return window.__dt.authPollUrls.length;
+    })()`);
+    assert.equal(
+      await cdp.evalJs<boolean>(`!document.querySelector('[data-part="auth-challenge"]') && !document.body.textContent.includes('WIPE-5555') && !window.__dt.cacheSaves.join('\\n').includes('WIPE-5555') && !JSON.stringify(Object.entries(localStorage)).includes('WIPE-5555')`),
+      true,
+      'resetRemoteState must immediately wipe active challenge',
+    );
+    await new Promise((r) => setTimeout(r, 1_350));
+    assert.equal(await cdp.evalJs<number>('window.__dt.authPollUrls.length'), pollsBefore, 'resetRemoteState must stop auth polling');
+    await cdp.evalJs(`window.__dtAc.abort();`);
+
+    assert.deepEqual(await cdp.evalJs<string[]>('window.__cspViolations'), []);
+    assert.deepEqual(pageErrors, []);
+    assert.deepEqual(consoleErrors, []);
+  });
+});

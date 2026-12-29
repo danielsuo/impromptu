@@ -165,7 +165,7 @@
       position: absolute;
       inset-block-start: calc(0px - var(--imp-space-1) - var(--imp-space-0h));
       inset-inline-end: calc(0px - var(--imp-space-2) - var(--imp-space-0h));
-      min-inline-size: max(var(--imp-space-4), calc(var(--imp-fs-2xs) + var(--imp-space-1)));
+      min-inline-size: max(var(--imp-space-5), calc(2ch + 2 * var(--imp-space-0h) + 2 * var(--imp-border-width)));
       block-size: max(var(--imp-space-4), calc(var(--imp-fs-2xs) + var(--imp-space-1)));
       padding-block: 0;
       padding-inline: var(--imp-space-0h);

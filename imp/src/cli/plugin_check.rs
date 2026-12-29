@@ -6,9 +6,12 @@ pub(super) use toggle::{cmd_sync_manifest, cmd_toggle_group, render_tool_table, 
 
 use super::plugin::{resolve_test_plugin_spec, target_config_path};
 use super::plugin_toml::read_config_plugin_entries;
-use impromptu_core::config::{load_config_json, resolve_path};
+use crate::runtime::plugin_fs::{
+    load_spec_from_path_with_default_grant, validate_and_load_plugin_path,
+};
+use crate::runtime::{load_config_json, resolve_path};
 use impromptu_core::contracts::EntityScope;
-use impromptu_core::plugin::{is_store_backend_plugin, load_spec_from_path_with_default_grant, validate_and_load_plugin_path, Capability, PluginSpec, ToolDecl, CORE_PLUGIN_RPC_VERSION};
+use impromptu_core::plugin::{is_store_backend_plugin, Capability, PluginSpec, ToolDecl, CORE_PLUGIN_RPC_VERSION};
 use impromptu_turn::plugin::ExecPlugins;
 use impromptu_services::{ContractCheckReport, ContractGraph};
 use serde::Serialize;
@@ -63,7 +66,7 @@ pub(super) fn collect_manifest_dirs(
 
     if all {
         let cwd = std::env::current_dir().map_err(|e| format!("cwd: {e}"))?;
-        let local_plugins = cwd.join("plugins");
+        let local_plugins = cwd.join("packages");
         if local_plugins.is_dir() {
             let mut entries: Vec<_> = std::fs::read_dir(&local_plugins)
                 .map_err(|e| format!("read {}: {e}", local_plugins.display()))?
@@ -79,7 +82,7 @@ pub(super) fn collect_manifest_dirs(
         if cfg_path.is_file() {
             if let Ok(root) = load_config_json(&cfg_path) {
                 if let Some(obj) = root.as_object() {
-                    impromptu_core::config::reject_legacy_plugin_config_keys(obj, Some(&cfg_path))?;
+                    impromptu_core::pkg::runtime::reject_legacy_plugin_config_keys(obj, Some(&cfg_path))?;
                 }
             }
             let (paths, _) = read_config_plugin_entries(Some(&cfg_path))?;
@@ -362,7 +365,7 @@ fn render_check_report(
             }
         }
     }
-    if any_failed { Err("imp plugin check failed".into()) } else { Ok(()) }
+    if any_failed { Err("imp pkg check failed".into()) } else { Ok(()) }
 }
 
 pub(super) async fn cmd_check(opts: CheckOpts<'_>) -> Result<(), String> {

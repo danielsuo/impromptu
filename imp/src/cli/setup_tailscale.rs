@@ -1,7 +1,7 @@
 //! Tailscale Serve HTTPS preflight, zero-clobber `[ui]` convergence, cert-readiness gate,
 //! `--status`, `--off`, and optional `--pair` orchestration (`specs/tailscale.md` M1).
 
-use crate::cli::pair::{create_and_render_pairing, PairArgs, PairRenderOpts};
+use crate::cli::pair::{create_render_and_maybe_wait_pairing, PairArgs, PairRenderOpts};
 use crate::cli::setup::{
     ensure_private_dir, read_existing_hints, render_starter_config, resolve_config_file,
     resolve_effective_port, resolve_store_file, summarize_output, ExistingConfigHints,
@@ -9,8 +9,10 @@ use crate::cli::setup::{
 };
 use crate::widgets::UiBackend;
 use chrono::{DateTime, Datelike};
-use impromptu_core::child::{run_command_pgid, scrub_std_child_env, CommandRunOutcome};
-use impromptu_core::config::{is_loopback_host, strip_brackets, write_file_atomic_mode};
+use crate::runtime::{
+    run_command_pgid, scrub_std_child_env, write_file_atomic_mode, CommandRunOutcome,
+};
+use impromptu_core::pkg::runtime::{is_loopback_host, strip_brackets};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -261,12 +263,12 @@ struct ServeInspection {
 }
 
 #[derive(Debug, Clone)]
-struct LocalUiProbe {
-    running: bool,
-    foreign: bool,
-    foreign_detail: Option<String>,
-    instance_id: Option<String>,
-    auth_modes: Vec<String>,
+pub(crate) struct LocalUiProbe {
+    pub(crate) running: bool,
+    pub(crate) foreign: bool,
+    pub(crate) foreign_detail: Option<String>,
+    pub(crate) instance_id: Option<String>,
+    pub(crate) auth_modes: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -684,7 +686,198 @@ fn parse_auth_modes(body: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-async fn probe_local_ui_port(bind_host: &str, port: u16, base_path: &str) -> LocalUiProbe {
+const MAX_PROXIED_STORE_PROBES: usize = 16;
+
+struct ResolvedHandshake {
+    instance_id: Option<String>,
+    auth_modes: Vec<String>,
+}
+
+fn parse_instance_id(body: &Value) -> Option<String> {
+    body.get("instance_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn is_valid_proxied_store_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    (1..=32).contains(&bytes.len())
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
+}
+
+/// Extracts strictly confined same-origin relative proxied store mounts (`<ui_base>/stores/<id>`)
+/// from a `StaticUiHost` (`role: "ui"`) discovery document. Never accepts external URLs or `//`.
+fn extract_confined_proxied_stores(
+    body: &Value,
+    ui_base: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let Some(stores) = body.get("stores").and_then(Value::as_array) else {
+        return Err("UI host discovery response is missing 'stores' array".into());
+    };
+    let mut out = Vec::new();
+    for entry in stores {
+        if entry.get("proxied").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        let Some(id) = entry.get("id").and_then(Value::as_str) else {
+            return Err("UI host proxied store entry is missing 'id'".into());
+        };
+        if !is_valid_proxied_store_id(id) {
+            return Err(format!("UI host proxied store has invalid id '{id}'"));
+        }
+        let Some(raw_url) = entry.get("url").and_then(Value::as_str) else {
+            return Err(format!("UI host proxied store '{id}' is missing 'url'"));
+        };
+        if !raw_url.starts_with('/')
+            || raw_url.starts_with("//")
+            || raw_url.contains(['?', '#', '\\'])
+            || raw_url.chars().any(char::is_control)
+        {
+            return Err(format!(
+                "UI host proxied store '{id}' must use a same-origin relative path"
+            ));
+        }
+        let clean = raw_url.trim_end_matches('/');
+        let expected = format!("{ui_base}/stores/{id}");
+        if clean != expected {
+            return Err(format!(
+                "UI host proxied store '{id}' path '{clean}' is outside '{expected}'"
+            ));
+        }
+        if !out.iter().any(|(existing, _)| existing == id) {
+            out.push((id.to_string(), expected));
+        }
+    }
+    if out.is_empty() {
+        return Err("UI host advertises no same-origin proxied stores".into());
+    }
+    if out.len() > MAX_PROXIED_STORE_PROBES {
+        return Err(format!(
+            "UI host advertises {} proxied stores (max {MAX_PROXIED_STORE_PROBES})",
+            out.len()
+        ));
+    }
+    Ok(out)
+}
+
+fn origin_of_url(raw: &str) -> Result<String, String> {
+    let parsed = reqwest::Url::parse(raw).map_err(|e| format!("invalid probe URL '{raw}': {e}"))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| format!("probe URL '{raw}' is missing host"))?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err(format!("unsupported probe URL scheme '{scheme}'"));
+    }
+    Ok(match parsed.port() {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    })
+}
+
+/// Resolves `(instance_id, auth_modes)` from an Impromptu `/.well-known/impromptu` payload.
+/// For `StaticUiHost` (`role: "ui"`), performs a single confined same-origin hop to each proxied
+/// `<base_path>/stores/<id>/.well-known/impromptu` and verifies `GET <mount>/api/auth/status`
+/// without credentials returns `401`/`403` (so colocated loopback `auto_bearer` injection, which
+/// returns `200` while advertising `["bearer_token"]`, is treated as unauthenticated).
+async fn resolve_impromptu_handshake(
+    client: &reqwest::Client,
+    probe_url: &str,
+    body: &Value,
+) -> Result<ResolvedHandshake, String> {
+    if body.get("role").and_then(Value::as_str) != Some("ui") {
+        return Ok(ResolvedHandshake {
+            instance_id: parse_instance_id(body),
+            auth_modes: parse_auth_modes(body),
+        });
+    }
+    let origin = origin_of_url(probe_url)?;
+    let raw_bp = body.get("base_path").and_then(Value::as_str).unwrap_or("");
+    let ui_base = normalize_ui_base_path(raw_bp)?;
+    if let Ok(parsed) = reqwest::Url::parse(probe_url) {
+        if let Some(prefix) = parsed.path().strip_suffix("/.well-known/impromptu") {
+            let clean_prefix = prefix.trim_end_matches('/');
+            if !clean_prefix.is_empty() && clean_prefix != ui_base {
+                return Err(format!(
+                    "UI host base_path '{ui_base}' does not match probed prefix '{clean_prefix}'"
+                ));
+            }
+        }
+    }
+    let proxied = extract_confined_proxied_stores(body, &ui_base)?;
+
+    let mut primary_id = proxied[0].0.clone();
+    if proxied.len() > 1 {
+        let cfg_url = format!("{origin}{ui_base}/config.json");
+        if let Ok(resp) = client.get(&cfg_url).send().await {
+            if resp.status().is_success() {
+                if let Ok(cfg_body) = read_bounded_json(resp).await {
+                    if let Some(def) = cfg_body.get("default_store").and_then(Value::as_str) {
+                        if proxied.iter().any(|(id, _)| id == def) {
+                            primary_id = def.to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut primary_instance_id = None;
+    let mut primary_auth_modes = Vec::new();
+    let mut all_auth_enforced = true;
+    for (id, mount) in &proxied {
+        let hello_url = format!("{origin}{mount}/.well-known/impromptu");
+        let resp = client
+            .get(&hello_url)
+            .send()
+            .await
+            .map_err(|e| format!("{hello_url} failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("{hello_url} returned HTTP {}", resp.status().as_u16()));
+        }
+        let store_body = read_bounded_json(resp)
+            .await
+            .map_err(|e| format!("{hello_url}: {e}"))?;
+        if store_body.get("service").and_then(Value::as_str) != Some("impromptu") {
+            return Err(format!("{hello_url} did not return service=\"impromptu\""));
+        }
+        if store_body.get("role").and_then(Value::as_str) == Some("ui") {
+            return Err(format!("{hello_url} returned nested role=\"ui\" discovery"));
+        }
+        let modes = parse_auth_modes(&store_body);
+        let status_url = format!("{origin}{mount}/api/auth/status");
+        let enforced = match client.get(&status_url).send().await {
+            Ok(sr) => matches!(
+                sr.status(),
+                reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+            ),
+            Err(_) => false,
+        };
+        if !enforced || !has_device_or_token_auth_mode(&modes) {
+            all_auth_enforced = false;
+        }
+        if *id == primary_id {
+            primary_instance_id = parse_instance_id(&store_body);
+            primary_auth_modes = modes;
+        }
+    }
+
+    Ok(ResolvedHandshake {
+        instance_id: primary_instance_id,
+        auth_modes: if all_auth_enforced { primary_auth_modes } else { Vec::new() },
+    })
+}
+
+pub(crate) async fn probe_local_ui_port(
+    bind_host: &str,
+    port: u16,
+    base_path: &str,
+) -> LocalUiProbe {
     let url = format!("http://{bind_host}:{port}{base_path}/.well-known/impromptu");
     let client = match reqwest::Client::builder()
         .no_proxy()
@@ -735,13 +928,11 @@ async fn probe_local_ui_port(bind_host: &str, port: u16, base_path: &str) -> Loc
             }
             match read_bounded_json(resp).await {
                 Ok(body) if body.get("service").and_then(Value::as_str) == Some("impromptu") => {
-                    let instance_id = body
-                        .get("instance_id")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned);
-                    let auth_modes = parse_auth_modes(&body);
+                    let (instance_id, auth_modes) =
+                        match resolve_impromptu_handshake(&client, &url, &body).await {
+                            Ok(hs) => (hs.instance_id, hs.auth_modes),
+                            Err(_) => (None, Vec::new()),
+                        };
                     LocalUiProbe {
                         running: true,
                         foreign: false,
@@ -777,13 +968,19 @@ async fn probe_local_ui_port(bind_host: &str, port: u16, base_path: &str) -> Loc
     }
 }
 
-fn has_device_or_token_auth_mode(modes: &[String]) -> bool {
+pub(crate) fn has_device_or_token_auth_mode(modes: &[String]) -> bool {
     modes.iter().any(|m| {
         matches!(
             m.as_str(),
             "device_pair" | "device" | "bearer_token" | "token"
         )
     })
+}
+
+pub(crate) fn has_device_pair_auth_mode(modes: &[String]) -> bool {
+    modes
+        .iter()
+        .any(|m| matches!(m.as_str(), "device_pair" | "device"))
 }
 
 async fn wait_for_https_cert_ready(
@@ -825,22 +1022,28 @@ async fn wait_for_https_cert_ready(
                     Ok(body) => {
                         if body.get("service").and_then(Value::as_str) != Some("impromptu") {
                             Err(format!("{probe_url} did not return service=\"impromptu\""))
-                        } else if let Some(want_id) = expected_instance_id.filter(|want| {
-                            body.get("instance_id").and_then(Value::as_str).unwrap_or("") != *want
-                        }) {
-                            let got_id =
-                                body.get("instance_id").and_then(Value::as_str).unwrap_or("");
-                            Err(format!(
-                                "{probe_url} returned instance_id '{got_id}' (expected '{want_id}')"
-                            ))
                         } else {
-                            let modes = parse_auth_modes(&body);
-                            if allow_unauthenticated || has_device_or_token_auth_mode(&modes) {
-                                Ok(())
-                            } else {
-                                Err(format!(
-                                    "{probe_url} has no device/token auth enabled yet (auth_modes={modes:?}); restart imp ui to apply [ui] auth settings"
-                                ))
+                            match resolve_impromptu_handshake(&client, &probe_url, &body).await {
+                                Err(e) => Err(format!("{probe_url}: {e}")),
+                                Ok(hs) => {
+                                    let got_id = hs.instance_id.as_deref().unwrap_or("");
+                                    if let Some(want_id) =
+                                        expected_instance_id.filter(|want| got_id != *want)
+                                    {
+                                        Err(format!(
+                                            "{probe_url} returned instance_id '{got_id}' (expected '{want_id}')"
+                                        ))
+                                    } else if allow_unauthenticated
+                                        || has_device_or_token_auth_mode(&hs.auth_modes)
+                                    {
+                                        Ok(())
+                                    } else {
+                                        Err(format!(
+                                            "{probe_url} has no device/token auth enabled yet (auth_modes={:?}); restart imp ui to apply [ui] auth settings",
+                                            hs.auth_modes
+                                        ))
+                                    }
+                                }
                             }
                         }
                     }
@@ -1222,12 +1425,27 @@ fn write_private_file_atomic(path: &Path, content: &[u8]) -> Result<(), String> 
     write_file_atomic_mode(path, content, true)
 }
 
-struct TailscaleConfigOutcome {
-    config_updated: bool,
-    updated_keys: Vec<String>,
-    auth_token_generated: bool,
-    allow_unauthenticated: bool,
-    note: Option<String>,
+pub(crate) struct UiConfigOutcome {
+    pub(crate) config_updated: bool,
+    pub(crate) updated_keys: Vec<String>,
+    pub(crate) auth_token_generated: bool,
+    pub(crate) allow_unauthenticated: bool,
+    pub(crate) note: Option<String>,
+}
+
+pub(crate) struct UiConfigConvergeOpts<'a> {
+    pub(crate) config_path: &'a Path,
+    pub(crate) explicit_store: Option<&'a Path>,
+    pub(crate) hints: Option<&'a ExistingConfigHints>,
+    pub(crate) port: u16,
+    pub(crate) public_url: Option<&'a str>,
+    pub(crate) add_loopback_trusted_proxies: bool,
+    /// When set (explicit LAN opt-in only), writes `ui.bind = <ip>` and `ui.allow_remote = true`.
+    pub(crate) lan_bind: Option<&'a str>,
+    /// When true, sets `ui.device_auth = true` even if an `auth_token` already exists
+    /// (still skipped when `ui.allow_unauthenticated = true`).
+    pub(crate) force_device_auth: bool,
+    pub(crate) dry_run: bool,
 }
 
 /// Ensures `config.toml` exists (`0600`) and converges `[ui]` Tailscale HTTPS + auth keys
@@ -1241,7 +1459,40 @@ fn ensure_tailscale_ui_config(
     port: u16,
     concrete_https_url: Option<&str>,
     dry_run: bool,
-) -> Result<TailscaleConfigOutcome, String> {
+) -> Result<UiConfigOutcome, String> {
+    converge_ui_pairing_config(
+        env,
+        UiConfigConvergeOpts {
+            config_path,
+            explicit_store,
+            hints,
+            port,
+            public_url: concrete_https_url,
+            add_loopback_trusted_proxies: true,
+            lan_bind: None,
+            force_device_auth: false,
+            dry_run,
+        },
+    )
+}
+
+/// Ensures `config.toml` exists (`0600`) and converges `[ui]` pairing/auth keys without altering
+/// unrelated user keys, custom proxy CIDRs, formatting, or comments.
+pub(crate) fn converge_ui_pairing_config(
+    env: &SetupEnv,
+    opts: UiConfigConvergeOpts<'_>,
+) -> Result<UiConfigOutcome, String> {
+    let UiConfigConvergeOpts {
+        config_path,
+        explicit_store,
+        hints,
+        port,
+        public_url: concrete_https_url,
+        add_loopback_trusted_proxies,
+        lan_bind,
+        force_device_auth,
+        dry_run,
+    } = opts;
     let mut created = false;
     let mut new_state_dir: Option<PathBuf> = None;
     let raw = match fs::read_to_string(config_path) {
@@ -1277,38 +1528,56 @@ fn ensure_tailscale_ui_config(
     let mut auth_token_generated = false;
     let mut note = None;
 
-    // 1. Converge `ui.trusted_proxies`: preserve all existing operator CIDRs and append missing loopback CIDRs.
-    match ui.get_mut("trusted_proxies") {
-        None => {
-            let mut proxies = toml_edit::Array::new();
-            for cidr in LOOPBACK_TRUSTED_PROXIES {
-                proxies.push(cidr);
-            }
-            ui.insert("trusted_proxies", toml_edit::value(proxies));
-            updated_keys.push("ui.trusted_proxies".to_string());
-        }
-        Some(item) => {
-            let arr = item.as_array_mut().ok_or_else(|| {
-                format!(
-                    "invalid [ui].trusted_proxies in {}: expected array of CIDR strings",
-                    config_path.display()
-                )
-            })?;
-            let existing: Vec<String> = arr
-                .iter()
-                .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
-                .collect();
-            let mut appended = false;
-            for cidr in LOOPBACK_TRUSTED_PROXIES {
-                let bare = cidr.split('/').next().unwrap_or(cidr);
-                if !existing.iter().any(|e| e == cidr || e == bare) {
-                    arr.push(cidr);
-                    appended = true;
+    // 1. Converge `ui.trusted_proxies` when requested: preserve existing operator CIDRs and append missing loopback CIDRs.
+    if add_loopback_trusted_proxies {
+        match ui.get_mut("trusted_proxies") {
+            None => {
+                let mut proxies = toml_edit::Array::new();
+                for cidr in LOOPBACK_TRUSTED_PROXIES {
+                    proxies.push(cidr);
                 }
-            }
-            if appended {
+                ui.insert("trusted_proxies", toml_edit::value(proxies));
                 updated_keys.push("ui.trusted_proxies".to_string());
             }
+            Some(item) => {
+                let arr = item.as_array_mut().ok_or_else(|| {
+                    format!(
+                        "invalid [ui].trusted_proxies in {}: expected array of CIDR strings",
+                        config_path.display()
+                    )
+                })?;
+                let existing: Vec<String> = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                    .collect();
+                let mut appended = false;
+                for cidr in LOOPBACK_TRUSTED_PROXIES {
+                    let bare = cidr.split('/').next().unwrap_or(cidr);
+                    if !existing.iter().any(|e| e == cidr || e == bare) {
+                        arr.push(cidr);
+                        appended = true;
+                    }
+                }
+                if appended {
+                    updated_keys.push("ui.trusted_proxies".to_string());
+                }
+            }
+        }
+    }
+
+    // 1b. Explicit LAN opt-in: bind the chosen LAN interface/port and enable `allow_remote`.
+    if let Some(bind_ip) = lan_bind {
+        if ui.get("bind").and_then(toml_edit::Item::as_str) != Some(bind_ip) {
+            ui.insert("bind", toml_edit::value(bind_ip));
+            updated_keys.push("ui.bind".to_string());
+        }
+        if ui.get("port").and_then(toml_edit::Item::as_integer) != Some(i64::from(port)) {
+            ui.insert("port", toml_edit::value(i64::from(port)));
+            updated_keys.push("ui.port".to_string());
+        }
+        if ui.get("allow_remote").and_then(toml_edit::Item::as_bool) != Some(true) {
+            ui.insert("allow_remote", toml_edit::value(true));
+            updated_keys.push("ui.allow_remote".to_string());
         }
     }
 
@@ -1362,7 +1631,7 @@ fn ensure_tailscale_ui_config(
                         config_path.display()
                     )
                 })?;
-                if !enabled && !has_any_token {
+                if !enabled && (force_device_auth || !has_any_token) {
                     ui.insert("device_auth", toml_edit::value(true));
                     updated_keys.push("ui.device_auth".to_string());
                 }
@@ -1409,7 +1678,7 @@ fn ensure_tailscale_ui_config(
         }
     }
 
-    Ok(TailscaleConfigOutcome {
+    Ok(UiConfigOutcome {
         config_updated,
         updated_keys,
         auth_token_generated,
@@ -1758,7 +2027,7 @@ pub fn setup_tailscale_off(
     block_on_setup_future(setup_tailscale_off_async(env, opts))
 }
 
-fn service_restart_hint(env: &SetupEnv) -> String {
+pub(crate) fn service_restart_hint(env: &SetupEnv) -> String {
     match env.platform {
         ServicePlatform::Linux => format!("systemctl --user restart {SYSTEMD_UNIT_NAME}"),
         ServicePlatform::MacOs => {
@@ -2114,7 +2383,7 @@ pub(crate) async fn run_tailscale_subcommand(
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| impromptu_store::human_caller().principal);
             let pair_out = ui_backend.pair_create(crate::widgets::PairCreateRequest {
-                config_path: impromptu_core::config::resolve_config_path(cfg),
+                config_path: crate::runtime::resolve_config_path(cfg),
                 store_paths,
                 principal: effective_principal,
                 scope: crate::widgets::PairScope::Owner,
@@ -2199,7 +2468,7 @@ pub(crate) async fn run_tailscale_subcommand(
                 "UI backend is not attached; --pair requires a UiBackend".to_string()
             })?;
             println!();
-            create_and_render_pairing(
+            create_render_and_maybe_wait_pairing(
                 ui_backend,
                 PairRenderOpts {
                     cfg,
@@ -2210,7 +2479,8 @@ pub(crate) async fn run_tailscale_subcommand(
                     tailnet_name: report.tailnet_name.as_deref(),
                     as_json: false,
                 },
-            )?;
+            )
+            .await?;
         }
     } else {
         println!("[imp-setup] Pair a phone or browser anytime with: imp pair");

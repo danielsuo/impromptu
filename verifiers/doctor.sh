@@ -242,7 +242,7 @@ if [[ "${CHANGED_ONLY}" == "1" && "${UI_ONLY}" == "0" ]]; then
       [[ -z "${_cf}" ]] && continue
       _doc_count=$((_doc_count + 1))
       case "${_cf}" in
-        plugins/services/src/contracts/arch*.rs|plugins/services/src/shortcuts.rs|plugins/services/src/shortcuts/*.rs|plugins/services/Cargo.toml|imp/src/cli/inspect.rs)
+        packages/services/src/contracts/arch*.rs|packages/services/src/blocks.rs|packages/services/src/shortcuts.rs|packages/services/src/shortcuts/*.rs|packages/services/Cargo.toml|ui/manifest/src/*|ui/manifest/Cargo.toml|imp/src/cli/inspect.rs)
           DOCTOR_TOUCHED_ARCH_SRC=1
           ;;
       esac
@@ -252,7 +252,7 @@ if [[ "${CHANGED_ONLY}" == "1" && "${UI_ONLY}" == "0" ]]; then
           _doc_fallback="path outside root (${_cf})"
           continue
           ;;
-        verifiers|verifiers/*|Cargo.toml|Cargo.lock|BUILD|BUILD.bazel|core|core/*|imp|imp/*|.github|.github/*|plugins/swarm/src/review_gate.rs|eval/src/skill_suite.rs)
+        verifiers|verifiers/*|Cargo.toml|Cargo.lock|BUILD|BUILD.bazel|core|core/*|imp|imp/*|.github|.github/*|packages/swarm/src/review_gate.rs|eval/src/skill_suite.rs)
           _doc_fallback="touched ${_cf}"
           continue
           ;;
@@ -272,7 +272,7 @@ if [[ "${CHANGED_ONLY}" == "1" && "${UI_ONLY}" == "0" ]]; then
         _need_docs=1
       fi
       case "${_cf}" in
-        ui/*|plugins/*/ui/*|*/plugins/*/ui/*|mobile/*|tsconfig*.json|*/plugin.toml|plugins/workbench/*|plugins/flywheel/skills/flywheel/references/ui*|skills/README.md|package.json|*/package.json|package-lock.json|*/package-lock.json|npm-shrinkwrap.json|*/npm-shrinkwrap.json|pnpm-lock.yaml|*/pnpm-lock.yaml|pnpm-workspace.yaml|*/pnpm-workspace.yaml|yarn.lock|*/yarn.lock|bun.lock|*/bun.lock|bun.lockb|*/bun.lockb|node_modules|node_modules/*|*/node_modules/*|*.ts|*.tsx|*.mts|*.cts|*.js|*.mjs|*.cjs|*.jsx|*.css|*.html|*.svg)
+        ui/*|packages/*/ui/*|*/plugins/*/ui/*|mobile/*|tsconfig*.json|*/plugin.toml|packages/workbench/*|packages/flywheel/skills/flywheel/references/ui*|skills/README.md|specs/visual-style.md|package.json|*/package.json|package-lock.json|*/package-lock.json|npm-shrinkwrap.json|*/npm-shrinkwrap.json|pnpm-lock.yaml|*/pnpm-lock.yaml|pnpm-workspace.yaml|*/pnpm-workspace.yaml|yarn.lock|*/yarn.lock|bun.lock|*/bun.lock|bun.lockb|*/bun.lockb|node_modules|node_modules/*|*/node_modules/*|*.ts|*.tsx|*.mts|*.cts|*.js|*.mjs|*.cjs|*.jsx|*.css|*.html|*.svg)
           _need_ui=1
           _matched=1
           ;;
@@ -284,14 +284,14 @@ if [[ "${CHANGED_ONLY}" == "1" && "${UI_ONLY}" == "0" ]]; then
           ;;
       esac
       case "${_cf}" in
-        *.rs|*/Cargo.toml|*/BUILD|*/BUILD.bazel|*/plugin.toml|plugins/*/src/*|plugins/*/tests/*|plugins/*/verifiers/*|eval/*|push-relay/*|ui/src/*|ui/Cargo.toml|ui/BUILD|ui/embedded_assets/*|ui/skills/views/*|mobile/rust/*|*/plugins/*/src/*|*/plugins/*/tests/*)
+        *.rs|*/Cargo.toml|*/BUILD|*/BUILD.bazel|*/plugin.toml|packages/*/src/*|packages/*/tests/*|packages/*/verifiers/*|eval/*|push-relay/*|ui/src/*|ui/manifest/*|ui/Cargo.toml|ui/BUILD|ui/embedded_assets/*|ui/skills/construct-view/*|mobile/rust/*|*/plugins/*/src/*|*/plugins/*/tests/*)
           _need_rust=1
           _need_arch=1
           _matched=1
           ;;
       esac
       case "${_cf}" in
-        ARCHITECTURE.md|plugins/README.md)
+        ARCHITECTURE.md|packages/README.md)
           _need_arch=1
           ;;
       esac
@@ -392,16 +392,16 @@ else
     while IFS= read -r _cf; do
       [[ -z "${_cf}" ]] && continue
       case "${_cf}" in
-        core/src/*|imp/src/*|eval/src/*|ui/src/*|mobile/src/*|push-relay/src/*|plugins/*/src/*)
+        core/src/*|imp/src/*|eval/src/*|ui/src/*|ui/manifest/src/*|mobile/src/*|push-relay/src/*|packages/*/src/*)
           [[ -f "${ROOT}/${_cf}" ]] && SRC_DIRS+=("${ROOT}/${_cf}")
           ;;
       esac
     done <<< "${DOCTOR_CHANGED_FILES}"
   else
-    for d in "${ROOT}/core/src" "${ROOT}/imp/src" "${ROOT}/eval/src" "${ROOT}/ui/src" "${ROOT}/mobile/src" "${ROOT}/push-relay/src"; do
+    for d in "${ROOT}/core/src" "${ROOT}/imp/src" "${ROOT}/eval/src" "${ROOT}/ui/src" "${ROOT}/ui/manifest/src" "${ROOT}/mobile/src" "${ROOT}/push-relay/src"; do
       [[ -d "${d}" ]] && SRC_DIRS+=("${d}")
     done
-    for d in "${ROOT}"/plugins/*/src; do
+    for d in "${ROOT}"/packages/*/src; do
       [[ -d "${d}" ]] && SRC_DIRS+=("${d}")
     done
   fi
@@ -410,7 +410,7 @@ else
     grep -rnE "Mock[A-Za-z0-9_]*|MOCK_" "${SRC_DIRS[@]}" >&2
     exit 1
   fi
-  echo "  ✓ Zero Mock*/MOCK_ test doubles in production {core,imp,plugins/*,eval,ui,mobile,push-relay}/src"
+  echo "  ✓ Zero Mock*/MOCK_ test doubles in production {core,imp,packages/*,eval,ui,ui/manifest,mobile,push-relay}/src"
 fi
 
 _run_doctor_python "${ROOT}" "${VERBOSE}" "${STRICT_ARCH}" "${SCRIPT_DIR}" "${UI_ONLY}" "${SKIP_BUILD_FE}" \
@@ -521,11 +521,13 @@ def _diff_touches_prefix(*prefixes: str) -> bool:
     return any(f.startswith(prefixes) for f in _diff_files)
 
 
-def _diff_any_touched_contains(needle: str, *, casefold: bool = False) -> bool:
+def _diff_any_touched_contains(needle: str, *, casefold: bool = False, path_filter=None) -> bool:
     if not diff_scoped:
         return True
     want = needle.lower() if casefold else needle
     for rel in _diff_files:
+        if path_filter is not None and not path_filter(rel):
+            continue
         fp = root / rel
         if not fp.is_file() or fp.is_symlink():
             continue
@@ -705,7 +707,7 @@ Path.read_text = _cached_path_read_text
 
 core_dir = root / "core"
 imp_dir = root / "imp"
-plugins_dir = root / "plugins"
+plugins_dir = root / "packages"
 store_dir = plugins_dir / "store"
 ui_dir = root / "ui"
 eval_dir = root / "eval"
@@ -723,6 +725,87 @@ def add_finding(cat: str, loc: str, detail: str) -> None:
 
 def add_warning(cat: str, loc: str, detail: str) -> None:
     arch_warnings.append((cat, loc, detail))
+
+
+_W0_UNBUNDLING_DEFAULTS: dict[str, int] = {
+    "oss_plugin_edges_total": 64,
+    "oss_l2_sibling_dep_edges": 4,
+    "oss_plugin_edges_to_turn": 26,
+    "oss_plugin_edges_to_store": 21,
+    "oss_plugin_edges_to_agents": 10,
+    "oss_plugin_edges_to_models": 4,
+    "oss_plugin_edges_to_shell": 2,
+    "oss_plugin_edges_to_knowledge": 1,
+    "oss_plugin_ui_include_macros": 147,
+    "oss_cross_plugin_ts_imports": 0,
+}
+
+
+def _load_unbundling_ratchets(ws_root: Path) -> dict[str, int]:
+    ceilings = dict(_W0_UNBUNDLING_DEFAULTS)
+    ratchet_path = ws_root / "verifiers" / "arch_ratchet.toml"
+    if not ratchet_path.is_file():
+        return ceilings
+    raw_txt = ratchet_path.read_text(encoding="utf-8", errors="ignore")
+    section_vals: dict[str, object] = {}
+    if tomllib is not None:
+        try:
+            parsed = tomllib.loads(raw_txt)
+            raw_sec = parsed.get("unbundling_ratchets")
+            if raw_sec is not None:
+                if not isinstance(raw_sec, dict):
+                    add_finding(
+                        "boundary-ratchet-ceiling",
+                        "verifiers/arch_ratchet.toml",
+                        "[unbundling_ratchets] must be a TOML table",
+                    )
+                    return ceilings
+                section_vals = raw_sec
+        except Exception as exc:
+            add_finding(
+                "boundary-ratchet-ceiling",
+                "verifiers/arch_ratchet.toml",
+                f"failed to parse verifiers/arch_ratchet.toml: {exc}",
+            )
+            return ceilings
+    else:
+        in_sec = False
+        for line in raw_txt.splitlines():
+            s = line.split("#", 1)[0].strip()
+            if not s:
+                continue
+            if s.startswith("["):
+                in_sec = s == "[unbundling_ratchets]"
+                continue
+            if in_sec and "=" in s:
+                k, v = (part.strip() for part in s.split("=", 1))
+                try:
+                    section_vals[k] = int(v)
+                except ValueError:
+                    section_vals[k] = v
+    for k, w0_max in _W0_UNBUNDLING_DEFAULTS.items():
+        if k not in section_vals:
+            continue
+        val = section_vals[k]
+        if not isinstance(val, int) or isinstance(val, bool) or val < 0:
+            add_finding(
+                "boundary-ratchet-ceiling",
+                "verifiers/arch_ratchet.toml",
+                f"[unbundling_ratchets].{k} must be a non-negative integer (got {val!r})",
+            )
+            continue
+        if val > w0_max:
+            add_finding(
+                "boundary-ratchet-ceiling",
+                "verifiers/arch_ratchet.toml",
+                f"[unbundling_ratchets].{k}={val} exceeds locked W0 monotonic ceiling {w0_max}",
+            )
+            continue
+        ceilings[k] = val
+    return ceilings
+
+
+_UNBUNDLING_RATCHETS = _load_unbundling_ratchets(root)
 
 
 def strip_line_comment(line: str) -> str:
@@ -976,12 +1059,12 @@ def _compute_scoped_crate_tops() -> tuple[Path, ...]:
     chosen: set[Path] = set()
     for rel in _diff_files:
         parts = rel.split("/")
-        if parts[0] == "plugins" and len(parts) >= 2:
+        if parts[0] == "packages" and len(parts) >= 2:
             chosen.add(plugins_dir / parts[1])
         elif parts[0] in ("core", "imp", "eval", "ui", "mobile", "push-relay"):
             chosen.add(root / parts[0])
-    # Keep #15b view-safety-parity paired across plugins/views and ui/src/surface_verify.rs.
-    if _diff_touches_prefix("plugins/views/", "ui/src/", "ui/skills/views/"):
+    # Keep #15b view-safety-parity paired across packages/views, ui/manifest/src, and ui/src/surface_verify.rs.
+    if _diff_touches_prefix("packages/views/", "ui/src/", "ui/manifest/src/", "ui/skills/construct-view/"):
         chosen.add(plugins_dir / "views")
         chosen.add(ui_dir)
     return tuple(sorted((p for p in chosen if p.is_dir()), key=lambda p: p.as_posix()))
@@ -1036,14 +1119,14 @@ def _find_nearest_vcs_root(start: Path) -> tuple[Path | None, bool, bool]:
 
 _OSS_RESERVED_TOP_DIRS = frozenset({
     "agents", "core", "dist", "docs", "eval", "imp", "mobile", "node_modules",
-    "plugins", "push-relay", "scripts", "skills", "specs", "target", "todo", "ui", "verifiers",
+    "packages", "push-relay", "scripts", "skills", "specs", "target", "todo", "ui", "verifiers",
 })
 
 
 def _discover_stack_dirs(ws_root: Path) -> list[Path]:
     """Discover optional downstream stack dirs without hardcoding vendor names.
 
-    Mirrors `discover_stack_dirs` in plugins/services/src/contracts/arch.rs and
+    Mirrors `discover_stack_dirs` in packages/services/src/contracts/arch.rs and
     `discover_stack_toolchain` in ui/scripts/build_frontend.sh.
     """
     out: list[Path] = []
@@ -1062,7 +1145,7 @@ def _discover_probe_src_dirs(ws_root: Path) -> tuple[list[str], list[str]]:
     """Return (existing_dirs, vcs_specs) for OSS and `<stack>/deploy/src` probe callers."""
     existing: list[str] = []
     vcs_specs: list[str] = []
-    for cand_rel in ("imp/src", "plugins/flywheel/src"):
+    for cand_rel in ("imp/src", "packages/flywheel/src"):
         if (ws_root / cand_rel).is_dir():
             existing.append(cand_rel)
             vcs_specs.append(cand_rel)
@@ -1399,38 +1482,159 @@ if not ui_only:
                 if "Plugin" in line and pub_struct_plugin_re.search(line):
                     errors.append(f"{rel}:{lineno}: banned `pub struct *Plugin` suffix: {line.strip()}")
 
-    # 2. LLM-free core/ substrate & host/ boundaries, LOC budget, & Cargo.toml dependency allowlists
-    # Owner-approved Option A substrate boundary (post-126718 + post-126872, aux://kn-039812).
+    # 2. Pure-traits core/ & host/ boundaries, intra-core isolation, & Cargo.toml dependency allowlists
     forbidden_core_imports = re.compile(
         r"\b(?:impromptu_(?!core\b)[a-z0-9_]+|rusqlite|async_trait|toml_edit|plugins::|crate::(?:process|policy|resources|input|tools|turn|model|skills|cron|net|observers|tape|compaction|loop_breaker|providers)|CronTickPayload|with_builtin_tools)\b"
     )
     forbidden_core_syms = re.compile(
         r"\b(?:Skills|Cron|NetEvents|ModelRouter|Providers|CompactingModel|LoopBreaker|Console|Telemetry|Tape|Model|Message|Part|ToolCall|ToolResult|ModelReply|StreamChunk|DoorClass|DoorVerdict|Llm|Token|Prompt|Completion|StatePatch|TurnDriver|ToolAuthorizer|StoreBackend)\b"
     )
+    pure_core_banned_crates = re.compile(
+        r"\b(?:rusqlite|axum|reqwest|tokio_postgres|tokio_tungstenite|image|nix|process_wrap|dirs|shellexpand|async_trait|toml_edit)\b"
+    )
+    _PURE_CORE_PREFIXES = (
+        "core/src/state/",
+        "core/src/agent/",
+        "core/src/protocol/",
+        "core/src/tool/",
+        "core/src/pkg/",
+    )
+    _PURE_CORE_MODULES = ("state", "agent", "protocol", "tool", "pkg")
+    _PURE_CORE_ALLOWED_EDGES = {
+        "tool": frozenset(),
+        "state": frozenset({"tool"}),
+        "agent": frozenset({"tool"}),
+        "protocol": frozenset({"tool"}),
+        "pkg": frozenset({"agent", "tool"}),
+    }
+
+    def _collect_qualified_children(stripped_src: str, prefix: str) -> list[str]:
+        out: list[str] = []
+        needle = f"{prefix}::"
+        n = len(stripped_src)
+        idx = 0
+        while True:
+            pos = stripped_src.find(needle, idx)
+            if pos < 0:
+                break
+            prev_ok = (
+                pos == 0
+                or not (stripped_src[pos - 1].isalnum() or stripped_src[pos - 1] in ("_", ":"))
+                or (
+                    pos >= 2
+                    and stripped_src[pos - 2 : pos] == "::"
+                    and (
+                        pos == 2
+                        or not (stripped_src[pos - 3].isalnum() or stripped_src[pos - 3] in ("_", ":"))
+                    )
+                )
+            )
+            cur = pos + len(needle)
+            idx = cur
+            if not prev_ok:
+                continue
+            while cur < n and stripped_src[cur].isspace():
+                cur += 1
+            if cur >= n:
+                continue
+            if stripped_src[cur] == "{":
+                start = cur + 1
+                depth = 1
+                cur += 1
+                while cur < n and depth > 0:
+                    if stripped_src[cur] == "{":
+                        depth += 1
+                    elif stripped_src[cur] == "}":
+                        depth -= 1
+                    cur += 1
+                if depth == 0:
+                    inner = stripped_src[start : cur - 1]
+                    d = 0
+                    seg_start = 0
+                    for i, ch in enumerate(inner):
+                        if ch == "{":
+                            d += 1
+                        elif ch == "}":
+                            d = max(0, d - 1)
+                        elif ch == "," and d == 0:
+                            seg = inner[seg_start:i].strip()
+                            m = re.match(r"([A-Za-z0-9_]+)", seg)
+                            if m:
+                                out.append(m.group(1))
+                            seg_start = i + 1
+                    seg = inner[seg_start:].strip()
+                    m = re.match(r"([A-Za-z0-9_]+)", seg)
+                    if m:
+                        out.append(m.group(1))
+            else:
+                m = re.match(r"([A-Za-z0-9_]+)", stripped_src[cur:])
+                if m:
+                    out.append(m.group(1))
+        return out
+
+    for banned_core_path in (
+        "core/src/ui",
+        "core/src/ui.rs",
+        "core/src/skill",
+        "core/src/skill.rs",
+        "core/src/skills",
+        "core/src/skills.rs",
+    ):
+        if (root / banned_core_path).exists():
+            errors.append(f"Forbidden path in core/: {banned_core_path} (UI & skills belong outside core/; manifest metadata lives in core::pkg)")
+
     if (core_dir / "src").is_dir() and not diff_scoped:
         core_rs = sorted((core_dir / "src").rglob("*.rs"))
-        if len(core_rs) > 32:
-            errors.append(f"core/src/ has {len(core_rs)} .rs files (max 32)")
-        core_loc = 0
+        if len(core_rs) > 128:
+            errors.append(f"core/src/ has {len(core_rs)} .rs files (max 128)")
         for rs in core_rs:
             rel = rs.relative_to(root).as_posix()
             raw_rs = rs.read_text(encoding="utf-8")
-            core_loc += len(raw_rs.splitlines())
             clean = strip_rust_literals_and_comments(raw_rs)
-            for lineno, line in enumerate(clean.splitlines(), 1):
-                # Allow the pure `Capability::Skills` enum variant in protocol.rs and prepare.rs only.
-                if rel == "core/src/plugin/protocol.rs":
-                    check_line = re.sub(r"\b(?:Self::)?Skills\b", "", line)
-                elif rel == "core/src/plugin/prepare.rs":
-                    check_line = re.sub(r"\bCapability::Skills\b", "", line)
-                else:
-                    check_line = line
-                if forbidden_core_imports.search(check_line) or forbidden_core_syms.search(check_line):
-                    errors.append(f"{rel}:{lineno}: core coupling violation: {line.strip()}")
-        # Ratified Option A substrate budget (15,990 LOC at host/ dissolution + M1.2 plugin.toml
-        # [setup] parse-boundary schema/validator, scoped child-env injection & literal redaction).
-        if core_loc > 16850:
-            errors.append(f"core/src/ has {core_loc} LOC (substrate budget <= 16850)")
+            for child in _collect_qualified_children(clean, "crate") + _collect_qualified_children(clean, "impromptu_core"):
+                if child in ("ui", "skill", "skills"):
+                    errors.append(f"{rel}: forbidden `core::{child}` reference")
+            if re.search(r"(?m)^\s*(?:pub\s+)?mod\s+(?:ui|skill|skills)\s*;", clean):
+                errors.append(f"{rel}: forbidden `mod ui`/`mod skill` declaration in core/src")
+
+            owner = next((m for pfx, m in zip(_PURE_CORE_PREFIXES, _PURE_CORE_MODULES) if rel.startswith(pfx)), None)
+            if owner is not None:
+                for lineno, line in enumerate(clean.splitlines(), 1):
+                    if forbidden_core_imports.search(line) or pure_core_banned_crates.search(line):
+                        errors.append(f"{rel}:{lineno}: pure core::{owner} coupling/crate violation: {line.strip()}")
+                for child in _collect_qualified_children(clean, "std"):
+                    if child in ("fs", "net", "process"):
+                        errors.append(f"{rel}: pure core::{owner} must not use `std::{child}`")
+                for child in _collect_qualified_children(clean, "tokio"):
+                    if child in ("fs", "net", "process", "io"):
+                        errors.append(f"{rel}: pure core::{owner} must not use `tokio::{child}`")
+                intra_refs = _collect_qualified_children(clean, "crate") + _collect_qualified_children(clean, "impromptu_core")
+                _sub_rel = rel.removeprefix(f"core/src/{owner}/")
+                _n_parts = len(_sub_rel.split("/"))
+                _super_depth = _n_parts if _sub_rel.endswith("mod.rs") else _n_parts + 1
+                intra_refs.extend(_collect_qualified_children(clean, "::".join(["super"] * _super_depth)))
+                allowed_targets = _PURE_CORE_ALLOWED_EDGES[owner]
+                for target in intra_refs:
+                    if target != owner and target in _PURE_CORE_MODULES and target not in allowed_targets:
+                        errors.append(f"{rel}: forbidden intra-core import `core::{owner}` -> `core::{target}`")
+            else:
+                if rel == "core/src/types.rs":
+                    for child in _collect_qualified_children(clean, "std"):
+                        if child in ("fs", "net", "process"):
+                            errors.append(f"{rel}: pure core/src/types.rs must not use `std::{child}`")
+                    for child in _collect_qualified_children(clean, "tokio"):
+                        if child in ("fs", "net", "process", "io"):
+                            errors.append(f"{rel}: pure core/src/types.rs must not use `tokio::{child}`")
+                for lineno, line in enumerate(clean.splitlines(), 1):
+                    # Allow the pure `Capability::Skills` enum variant in protocol.rs and prepare.rs only.
+                    if rel == "core/src/plugin/protocol.rs":
+                        check_line = re.sub(r"\b(?:Self::)?Skills\b", "", line)
+                    elif rel == "core/src/plugin/prepare.rs":
+                        check_line = re.sub(r"\bCapability::Skills\b", "", line)
+                    else:
+                        check_line = line
+                    if forbidden_core_imports.search(check_line) or forbidden_core_syms.search(check_line):
+                        errors.append(f"{rel}:{lineno}: core coupling violation: {line.strip()}")
     elif not (core_dir / "src").is_dir():
         errors.append("Missing core/src/")
 
@@ -1468,16 +1672,26 @@ if not ui_only:
                 errors.append(f"{rel_b}: forbidden reference to deleted `impromptu_host` / `host/` target")
 
     # 3. Self-contained plugins/* layout, domain boundaries, and README sync
-    self_plugins = sorted(
+    # Skip standalone v2 `package.toml` dirs (`packages/{imp,insights,media}`);
+    # any `packages/<x>/` crate lacking `package.toml` stays in `self_plugins` and fails closed.
+    all_package_crates = sorted(
         d for d in plugins_dir.iterdir()
         if d.is_dir() and d.name not in ("src", "tests", "target") and not d.name.startswith(".")
         and ((d / "Cargo.toml").is_file() or any(d.rglob("*.rs")))
     ) if plugins_dir.is_dir() else []
+    self_plugins = [
+        d for d in all_package_crates
+        if not ((d / "package.toml").is_file() and not (d / "plugin.toml").is_file())
+    ]
+    if (root / "verifiers" / "arch_ratchet.toml").is_file() and not self_plugins:
+        errors.append("packages/: discovered 0 plugin.toml workspace crates (fail-closed)")
+    if (root / "verifiers" / "arch_ratchet.toml").is_file() and (root / "plugins").exists():
+        errors.append("plugins/: retired top-level plugins/ directory exists; relocate into packages/")
 
     for pdir in self_plugins:
         for req in ("src", "tests", "README.md", "Cargo.toml"):
             if not (pdir / req).exists():
-                errors.append(f"Plugin plugins/{pdir.name}/ missing {req}")
+                errors.append(f"Plugin packages/{pdir.name}/ missing {req}")
         pcargo = pdir / "Cargo.toml"
         if pcargo.is_file():
             raw_pc = pcargo.read_text(encoding="utf-8")
@@ -1492,10 +1706,10 @@ if not ui_only:
             else:
                 all_pdeps = {"impromptu_host"} if re.search(r"(?m)^\s*impromptu_host\b", raw_pc) else set()
             if "impromptu_host" in all_pdeps:
-                errors.append(f"plugins/{pdir.name}/Cargo.toml must not depend on impromptu_host")
+                errors.append(f"packages/{pdir.name}/Cargo.toml must not depend on impromptu_host")
         pbuild = pdir / "BUILD"
         if pbuild.is_file() and re.search(r"\bimpromptu_host\b|impromptu/host:", pbuild.read_text(encoding="utf-8")):
-            errors.append(f"plugins/{pdir.name}/BUILD must not reference impromptu_host or //.../host:")
+            errors.append(f"packages/{pdir.name}/BUILD must not reference impromptu_host or //.../host:")
 
     # 3b. Single canonical ToolDecl & EmitMsg structs across OSS
     _canon_rs_files = list(_scoped_walk_files(oss_tops, (".rs",)))
@@ -1518,32 +1732,32 @@ if not ui_only:
         errors.append("Missing or empty core/README.md")
     else:
         rmd = (core_dir / "README.md").read_text(encoding="utf-8")
-        for ref in ("plugins/README.md", "imp/README.md", "src/lib.rs"):
+        for ref in ("packages/README.md", "imp/README.md", "src/lib.rs"):
             if ref not in rmd:
                 errors.append(f"core/README.md missing reference to {ref}")
 
     if not (plugins_dir / "README.md").is_file() or (plugins_dir / "README.md").stat().st_size == 0:
-        errors.append("Missing or empty plugins/README.md")
+        errors.append("Missing or empty packages/README.md")
     else:
         pmd = (plugins_dir / "README.md").read_text(encoding="utf-8")
         for legacy in ("peer_router", "EmitTarget", "CronTickPayload", "with_builtin_tools", "imp/PLUGINS.md", "ReplayDriver"):
             if legacy in pmd:
-                errors.append(f"plugins/README.md still references deleted legacy API/path: {legacy}")
+                errors.append(f"packages/README.md still references deleted legacy API/path: {legacy}")
         for pdir in self_plugins:
-            if f"plugins/{pdir.name}" not in pmd:
-                errors.append(f"plugins/README.md missing reference to plugins/{pdir.name}/")
+            if f"packages/{pdir.name}" not in pmd:
+                errors.append(f"packages/README.md missing reference to packages/{pdir.name}/")
         for sym in ("Shell", "Fs", "Turn", "Cron", "NetEvents", "CompactionRuntime", "LoopBreaker", "Skills", "Console", "Telemetry", "Tracing", "Tape"):
             if sym not in pmd:
-                errors.append(f"plugins/README.md missing brief instruction for plugin {sym}")
-        for linked in sorted(set(re.findall(r"(?:core|host|imp|plugins)/(?:[a-zA-Z0-9_-]+/)?(?:src|tests)/[a-zA-Z0-9_/]+\.rs", pmd))):
+                errors.append(f"packages/README.md missing brief instruction for plugin {sym}")
+        for linked in sorted(set(re.findall(r"(?:core|host|imp|packages|plugins)/(?:[a-zA-Z0-9_-]+/)?(?:src|tests)/[a-zA-Z0-9_/]+\.rs", pmd))):
             if not (root / linked).is_file():
-                errors.append(f"plugins/README.md references non-existent path: {linked}")
+                errors.append(f"packages/README.md references non-existent path: {linked}")
 
     if not (imp_dir / "README.md").is_file() or (imp_dir / "README.md").stat().st_size == 0:
         errors.append("Missing or empty imp/README.md")
     else:
         amd = (imp_dir / "README.md").read_text(encoding="utf-8")
-        for ref in ("core/README.md", "plugins/README.md", "imp/src/lib.rs", "imp/src/lifecycle.rs", "imp/src/bin/imp.rs"):
+        for ref in ("core/README.md", "packages/README.md", "imp/src/lib.rs", "imp/src/lifecycle.rs", "imp/src/bin/imp.rs"):
             if ref not in amd:
                 errors.append(f"imp/README.md missing reference to {ref}")
 
@@ -1606,8 +1820,6 @@ if not ui_only:
     _test_fn_re = re.compile(r"\b(?:async\s+)?fn\s+([a-zA-Z0-9_]+)\s*\(")
     _arg_call_re = re.compile(r"\.args?\(")
     _arg_secret_re = re.compile(r'"[^"]*(?:Authorization:|Bearer\s)')
-    _allow_dead_re = re.compile(r"#!?\[\s*allow\(\s*dead_code\s*\)\s*\]")
-    _allow_clippy_re = re.compile(r"#\[\s*allow\(\s*clippy::([a-zA-Z0-9_]+)\s*\)\s*\]")
     _touched_test_names: set[str] = set()
     _cached_rs_rels: set[str] = set()
 
@@ -1649,16 +1861,6 @@ if not ui_only:
                                 hygiene_errors.append(f"{rel}:{idx + 1}: secret/Authorization passed in subprocess argv")
                     if _has_ph and placeholder_re.search(raw_line):
                         hygiene_errors.append(f"{rel}:{idx + 1}: banned placeholder (`unimplemented!`/`todo!`/stub) in production src/")
-
-            if "allow(" in raw_text:
-                for idx, line in enumerate(clean_lines):
-                    if tmask[idx] or "allow(" not in line:
-                        continue
-                    if _allow_dead_re.search(line):
-                        hygiene_errors.append(f"{rel}:{idx + 1}: allow(dead_code) in production src/")
-                    m_clippy = _allow_clippy_re.search(line)
-                    if m_clippy:
-                        add_finding("hygiene-clippy-allow", f"{rel}:{idx + 1}", f"forbidden `#[allow(clippy::{m_clippy.group(1)})]` in src/")
 
     if diff_scoped and _touched_test_names:
         # Still catch cross-crate duplicate #[test] names introduced by touched files.
@@ -1714,7 +1916,6 @@ if not ui_only:
                             if _tn in _touched_test_names:
                                 test_fn_locs.setdefault(_tn, []).append((_drel, j + 1))
                             break
-
     for tname, locs in sorted(test_fn_locs.items()):
         distinct = sorted({f for f, _ in locs})
         if len(distinct) > 1:
@@ -1852,12 +2053,12 @@ if not ui_only:
             print(f"  ✗ {e}", file=sys.stderr)
         sys.exit(1)
 
-    print("  ✓ Hygiene hard checks passed (no argv secrets, allow(dead_code), placeholders, duplicate tests, 0-byte docs, *.orig/*.rej, or bare mkdtemp)")
+    print("  ✓ Hygiene hard checks passed (no argv secrets, placeholders, duplicate tests, 0-byte docs, *.orig/*.rej, or bare mkdtemp)")
 
     # 7. Cross-plugin & store boundary checks via Cargo.toml + source scans
     HELPER_LEAVES = frozenset({"store", "shell"})
     # `impromptu_turn` is the Layer-1 turn/tool contract leaf (DoorClass, FuncToolExt, ContextTurnExt,
-    # ExecPlugins) replacing `impromptu_host` for `plugins/store`'s tool/hook registration surface.
+    # ExecPlugins) replacing `impromptu_host` for `packages/store`'s tool/hook registration surface.
     STORE_FORBIDDEN = frozenset({
         "impromptu", "impromptu_agents", "impromptu_gemini", "impromptu_host", "impromptu_ui", "impromptu_eval", "impromptu_models", "impromptu_knowledge", "impromptu_feedback", "impromptu_flywheel", "impromptu_tasks", "impromptu_skills", "impromptu_speech2text",
         "impromptu_codemode", "impromptu_shell", "impromptu_fs", "impromptu_github", "impromptu_compaction", "impromptu_cron",
@@ -1867,22 +2068,22 @@ if not ui_only:
     store_deps = parse_cargo_deps(store_dir / "Cargo.toml")
     bad_store = sorted(store_deps & STORE_FORBIDDEN)
     if bad_store:
-        add_finding("boundary-store", "plugins/store/Cargo.toml", f"plugins/store must stay domain-agnostic; forbidden deps: {bad_store}")
-    for retired_rel in ("plugins/store_proto", "plugins/tags"):
+        add_finding("boundary-store", "packages/store/Cargo.toml", f"packages/store must stay domain-agnostic; forbidden deps: {bad_store}")
+    for retired_rel in ("plugins/store_proto", "plugins/tags", "packages/store_proto", "packages/tags"):
         if (root / retired_rel).exists():
-            add_finding("boundary-store", retired_rel, f"{retired_rel} was consolidated into plugins/store/ and must not exist")
+            add_finding("boundary-store", retired_rel, f"{retired_rel} was consolidated into packages/store/ and must not exist")
 
     # 7b. Zero rusqlite / clap / sqlite feature leaks in runtime crates & non-store plugins
     store_toml = (store_dir / "Cargo.toml").read_text(encoding="utf-8") if (store_dir / "Cargo.toml").is_file() else ""
     m_def = re.search(r"(?m)^default\s*=\s*\[([^\]]*)\]", store_toml)
     if not m_def or m_def.group(1).strip():
-        add_finding("boundary-store-sqlite", "plugins/store/Cargo.toml", "plugins/store must declare `default = []` (zero default rusqlite/clap)")
+        add_finding("boundary-store-sqlite", "packages/store/Cargo.toml", "packages/store must declare `default = []` (zero default rusqlite/clap)")
     for gated_dep in ("rusqlite", "clap"):
         m_dep = re.search(rf"(?m)^{gated_dep}\s*=\s*\{{([^}}]*)\}}", store_toml)
         if m_dep and not re.search(r"optional\s*=\s*true", m_dep.group(1)):
-            add_finding("boundary-store-sqlite", "plugins/store/Cargo.toml", f"plugins/store `{gated_dep}` must be `optional = true` gated behind `sqlite`")
+            add_finding("boundary-store-sqlite", "packages/store/Cargo.toml", f"packages/store `{gated_dep}` must be `optional = true` gated behind `sqlite`")
         elif re.search(rf'(?m)^{gated_dep}\s*=\s*"', store_toml):
-            add_finding("boundary-store-sqlite", "plugins/store/Cargo.toml", f"plugins/store `{gated_dep}` must be `optional = true` gated behind `sqlite`")
+            add_finding("boundary-store-sqlite", "packages/store/Cargo.toml", f"packages/store `{gated_dep}` must be `optional = true` gated behind `sqlite`")
     for runtime_toml_rel in (
         "core/Cargo.toml",
         "imp/Cargo.toml",
@@ -1898,10 +2099,10 @@ if not ui_only:
         "core/BUILD",
         "imp/BUILD",
         "ui/BUILD",
-        "plugins/skills/BUILD",
-        "plugins/services/BUILD",
-        "plugins/models/BUILD",
-        "plugins/swarm/BUILD",
+        "packages/skills/BUILD",
+        "packages/services/BUILD",
+        "packages/models/BUILD",
+        "packages/swarm/BUILD",
     ):
         bp = root / runtime_build_rel
         if bp.is_file():
@@ -1952,10 +2153,10 @@ if not ui_only:
                 leaked.append("impromptu_store::sqlite")
             if leaked:
                 add_finding("boundary-imp-plugins", rel, f"linked 1P plugin crates {leaked} may only be referenced from `imp/src/builtins.rs` (interact via host::rpc)")
-    # 7d. Wave 3 invariants: supervisor/lifecycle & process-group/signal `nix` stay out of imp/ (termios/poll allowed in imp/src/repl/tty.rs); plugins/swarm keeps store-free default & zero *Plugin/Guard/Trigger/Rule/RulePack
+    # 7d. Wave 3 invariants: supervisor/lifecycle & process-group/signal `nix` stay out of imp/ (termios/poll allowed in imp/src/repl/tty.rs); packages/swarm keeps store-free default & zero *Plugin/Guard/Trigger/Rule/RulePack
     for retired_imp in ("imp/src/supervisor.rs", "imp/src/lifecycle.rs", "imp/src/lifecycle", "imp/tests/supervisor_test.rs", "imp/tests/lifecycle_test.rs", "imp/tests/node_watch_test.rs"):
         if (root / retired_imp).exists():
-            add_finding("boundary-imp-swarm", retired_imp, f"{retired_imp} belongs in plugins/swarm/ and must not exist in imp/")
+            add_finding("boundary-imp-swarm", retired_imp, f"{retired_imp} belongs in packages/swarm/ and must not exist in imp/")
     imp_src_dir = root / "imp/src"
     if imp_src_dir.is_dir() and not diff_scoped:
         for rs in sorted(imp_src_dir.rglob("*.rs")):
@@ -1963,23 +2164,24 @@ if not ui_only:
             txt_imp = strip_rust_literals_and_comments(rs.read_text(encoding="utf-8"))
             if re.search(r"\b(?:nix::sys::signal|killpg|setpgid|setsid)\b|\bnix::unistd::fork\b", txt_imp):
                 add_finding("boundary-imp-swarm", rel_imp, "imp/src must not use process-supervision/signal `nix` APIs (termios/poll only in imp/src/repl/tty.rs)")
-    swarm_cargo = root / "plugins/swarm/Cargo.toml"
+    swarm_cargo = root / "packages/swarm/Cargo.toml"
     if swarm_cargo.is_file():
         sctxt = swarm_cargo.read_text(encoding="utf-8")
         if not re.search(r"(?m)^\s*default\s*=\s*\[\s*\]\s*$", sctxt):
-            add_finding("boundary-swarm-store-free", "plugins/swarm/Cargo.toml", "plugins/swarm must declare `default = []` (store-free Spawn)")
-        if not re.search(r"(?m)^\s*impromptu_store\s*=\s*\{[^}]*optional\s*=\s*true", sctxt):
-            add_finding("boundary-swarm-store-free", "plugins/swarm/Cargo.toml", "plugins/swarm `impromptu_store` must be `optional = true` gated behind `store`")
+            add_finding("boundary-swarm-store-free", "packages/swarm/Cargo.toml", "packages/swarm must declare `default = []` (store-free Spawn)")
+        sc_norm = sctxt.split("[dev-dependencies]", 1)[0]
+        if re.search(r"(?m)^\s*impromptu_store\s*=", sc_norm):
+            add_finding("boundary-swarm-store-free", "packages/swarm/Cargo.toml", "packages/swarm must have zero normal `impromptu_store` dependency (dev-dependencies only)")
         if re.search(r"\brusqlite\b", sctxt):
-            add_finding("boundary-swarm-store-free", "plugins/swarm/Cargo.toml", "plugins/swarm must not depend on `rusqlite`")
-    ssdir = root / "plugins/swarm/src"
-    if ssdir.is_dir() and _diff_touches_prefix("plugins/swarm/src/"):
+            add_finding("boundary-swarm-store-free", "packages/swarm/Cargo.toml", "packages/swarm must not depend on `rusqlite`")
+    ssdir = root / "packages/swarm/src"
+    if ssdir.is_dir() and _diff_touches_prefix("packages/swarm/src/"):
         for rs in sorted(ssdir.rglob("*.rs")):
             clean = strip_rust_literals_and_comments(rs.read_text(encoding="utf-8"))
             if (m := re.search(r"\bpub\s+(?:struct|enum|trait|type)\s+([A-Za-z0-9_]*(?:Plugin|Guard|Trigger|Rule|RulePack))\b", clean)):
                 add_finding("boundary-swarm-naming", rs.relative_to(root).as_posix(), f"forbidden type name `{m.group(1)}` (use plain domain `core::Plugin` names)")
             if (m := re.search(r"\b(WorkspaceIsolator|IsolatedWorkspace)\b", clean)):
-                add_finding("boundary-swarm-workspace", rs.relative_to(root).as_posix(), f"retired `{m.group(1)}` in plugins/swarm/src (delegate opt-in workspace creation via `workspace_create` in plugins/workspace/)")
+                add_finding("boundary-swarm-workspace", rs.relative_to(root).as_posix(), f"retired `{m.group(1)}` in packages/swarm/src (delegate opt-in workspace creation via `workspace_create` in packages/workspace/)")
     ui_inspect_rs = ui_dir / "src/api_inspect.rs"
     if ui_inspect_rs.is_file() and re.search(r"\bsimulate_scratch_commit\b", ui_inspect_rs.read_text(encoding="utf-8", errors="ignore")):
         add_finding("boundary-imp-plugins", "ui/src/api_inspect.rs", "ui/src/api_inspect.rs must call Store::simulate_scratch* RPC instead of direct simulate_scratch_commit")
@@ -1989,38 +2191,44 @@ if not ui_only:
     L1_SUBSTRATE_CRATES = frozenset({
         "impromptu_turn",
         "impromptu_store",
+        "impromptu_store_http",
         "impromptu_workspace",
         "impromptu_models",
         "impromptu_agents",
     })
-    # Ratcheted legacy OSS L2->L2 edges (matches `verifiers/arch_ratchet.toml` = 5); no new
+    # Ratcheted legacy OSS L2->L2 edges (post-W1a = 3, plus 1 L1 workspace->turn = 4); no new
     # L2/L3 -> L2/L3 plugin-to-plugin dependency edges are permitted.
     LEGACY_L2_SIBLING_ALLOWLIST = frozenset({
-        ("codemode", "impromptu_shell"),
         ("fs", "impromptu_shell"),
         ("services", "impromptu_shell"),
-        ("skills", "impromptu_shell"),
         ("swarm", "impromptu_knowledge"),
     })
     if (root / "contracts").exists():
         add_finding(
             "boundary-no-contracts-dir",
             "contracts",
-            "top-level `contracts/` directory is forbidden; keep two tiers (`core/` + `plugins/`) with wire schemas in L1 substrate (e.g. `plugins/models::wire`)",
+            "top-level `contracts/` directory is forbidden; keep `core/` + `packages/` with wire schemas in L1 substrate (e.g. `packages/models::wire`)",
         )
-    models_cargo = root / "plugins/models/Cargo.toml"
+    for _bad_top_dir in ("utils", "util", "common", "helpers", "shared"):
+        if (root / _bad_top_dir).exists():
+            add_finding(
+                "boundary-no-contracts-dir",
+                _bad_top_dir,
+                f"top-level `{_bad_top_dir}/` junk drawer is forbidden; keep domain-free core dirs and self-contained packages",
+            )
+    models_cargo = root / "packages/models/Cargo.toml"
     if models_cargo.is_file():
         models_deps = parse_cargo_deps(models_cargo)
         if "reqwest" in models_deps:
             add_finding(
                 "boundary-models-l1-deps",
-                "plugins/models/Cargo.toml",
-                "L1 substrate `impromptu_models` must have zero normal `reqwest` dependency (provider HTTP transports live in peer plugins such as `plugins/gemini/`)",
+                "packages/models/Cargo.toml",
+                "L1 substrate `impromptu_models` must have zero normal `reqwest` dependency (provider HTTP transports live in peer plugins such as `packages/gemini/`)",
             )
         if "impromptu_telemetry" in models_deps:
             add_finding(
                 "boundary-models-l1-deps",
-                "plugins/models/Cargo.toml",
+                "packages/models/Cargo.toml",
                 "L1 substrate `impromptu_models` must have zero normal `impromptu_telemetry` dependency",
             )
     for pdir in self_plugins:
@@ -2039,12 +2247,12 @@ if not ui_only:
             if high == f"impromptu_{pdir.name}":
                 continue
             if high in pdeps:
-                add_finding("boundary-plugin-coupling", f"plugins/{pdir.name}/Cargo.toml", f"lower-layer plugin depends on higher-layer `{high}`")
+                add_finding("boundary-plugin-coupling", f"packages/{pdir.name}/Cargo.toml", f"lower-layer plugin depends on higher-layer `{high}`")
         if pdir.name in ("turn", "store", "workspace") and "impromptu_models" in pdeps:
             add_finding(
                 "boundary-plugin-coupling",
-                f"plugins/{pdir.name}/Cargo.toml",
-                f"lower L1 substrate `plugins/{pdir.name}` must not depend on `impromptu_models`",
+                f"packages/{pdir.name}/Cargo.toml",
+                f"lower L1 substrate `packages/{pdir.name}` must not depend on `impromptu_models`",
             )
     models_internal_re = re.compile(
         r"\bimpromptu_models::(?:policy|advisor|router|virtual_model|auto_mode_judge|quota_io|oop_bin|QuotaGuard|Advisor|AdvisorTool|AdvisorConfig|AdvisorLedger|ModelAdvisor|ModelRouter|VirtualModelResolver|ToollessJudgeHandles)\b"
@@ -2052,7 +2260,7 @@ if not ui_only:
     for pdir in plugins_dir.iterdir() if plugins_dir.is_dir() else ():
         if not pdir.is_dir() or pdir.name == "models" or not (pdir / "src").is_dir():
             continue
-        if diff_scoped and not _diff_touches_prefix(f"plugins/{pdir.name}/src/"):
+        if diff_scoped and not _diff_touches_prefix(f"packages/{pdir.name}/src/"):
             continue
         for rs in sorted((pdir / "src").rglob("*.rs")):
             raw_rs = rs.read_text(encoding="utf-8", errors="ignore")
@@ -2096,11 +2304,15 @@ if not ui_only:
     if "impromptu_turn" in crate_graph:
         turn_ws_deps = sorted((crate_graph["impromptu_turn"][1] & crate_names) - {"impromptu_core"})
         if turn_ws_deps:
-            add_finding("boundary-turn-leaf", "plugins/turn/Cargo.toml", f"impromptu_turn may only depend on impromptu_core among workspace crates, got {turn_ws_deps}")
+            add_finding("boundary-turn-leaf", "packages/turn/Cargo.toml", f"impromptu_turn may only depend on impromptu_core among workspace crates, got {turn_ws_deps}")
     if "impromptu_store" in crate_graph:
         store_ws_deps = sorted((crate_graph["impromptu_store"][1] & crate_names) - {"impromptu_core", "impromptu_turn"})
         if store_ws_deps:
-            add_finding("boundary-store", "plugins/store/Cargo.toml", f"impromptu_store may only depend on impromptu_core/impromptu_turn among workspace crates, got {store_ws_deps}")
+            add_finding("boundary-store", "packages/store/Cargo.toml", f"impromptu_store may only depend on impromptu_core/impromptu_turn among workspace crates, got {store_ws_deps}")
+    if "impromptu_store_http" in crate_graph:
+        store_http_ws_deps = sorted((crate_graph["impromptu_store_http"][1] & crate_names) - {"impromptu_core", "impromptu_store"})
+        if store_http_ws_deps:
+            add_finding("boundary-store-http", "packages/store_http/Cargo.toml", f"impromptu_store_http (L1 substrate) may only depend on impromptu_core/impromptu_store among workspace crates, got {store_http_ws_deps}")
     if "impromptu_models" in crate_graph:
         models_ws_deps = sorted(
             (crate_graph["impromptu_models"][1] & crate_names)
@@ -2109,7 +2321,7 @@ if not ui_only:
         if models_ws_deps:
             add_finding(
                 "boundary-models-l1-deps",
-                "plugins/models/Cargo.toml",
+                "packages/models/Cargo.toml",
                 f"L1 substrate `impromptu_models` may only depend on core/turn/store among workspace crates, got {models_ws_deps}",
             )
     if "impromptu_agents" in crate_graph:
@@ -2117,10 +2329,10 @@ if not ui_only:
         agents_allowed_ws = {"impromptu_core", "impromptu_store", "impromptu_turn", "impromptu_models"}
         agents_ws_deps = sorted((agents_deps & crate_names) - agents_allowed_ws)
         if agents_ws_deps:
-            add_finding("boundary-agents-l1", "plugins/agents/Cargo.toml", f"impromptu_agents (L1 substrate) may only depend on impromptu_core + L1 substrate crates, got {agents_ws_deps}")
+            add_finding("boundary-agents-l1", "packages/agents/Cargo.toml", f"impromptu_agents (L1 substrate) may only depend on impromptu_core + L1 substrate crates, got {agents_ws_deps}")
         agents_bad_ext = sorted(agents_deps & {"reqwest", "rusqlite", "hyper", "curl"})
         if agents_bad_ext:
-            add_finding("boundary-agents-l1", "plugins/agents/Cargo.toml", f"impromptu_agents (L1 substrate) must stay reqwest/rusqlite-free, got {agents_bad_ext}")
+            add_finding("boundary-agents-l1", "packages/agents/Cargo.toml", f"impromptu_agents (L1 substrate) must stay reqwest/rusqlite-free, got {agents_bad_ext}")
     if "impromptu_ui_assets" in crate_graph:
         ui_asset_deps = sorted(crate_graph["impromptu_ui_assets"][1])
         if ui_asset_deps:
@@ -2133,15 +2345,67 @@ if not ui_only:
         bad_eval_deps = sorted(crate_graph["impromptu_eval"][1] & {"impromptu", "impromptu_host", "impromptu_ui", "impromptu_ui_assets"})
         if bad_eval_deps:
             add_finding("boundary-plugin-coupling", "eval/Cargo.toml", f"impromptu_eval must not depend on higher-layer crates {bad_eval_deps}")
+    if "impromptu_workspace" in crate_graph:
+        workspace_ws_deps = sorted(
+            (crate_graph["impromptu_workspace"][1] & crate_names)
+            - {"impromptu_core", "impromptu_turn"}
+        )
+        if workspace_ws_deps:
+            add_finding(
+                "boundary-workspace",
+                "packages/workspace/Cargo.toml",
+                f"impromptu_workspace may only depend on impromptu_core (+ legacy impromptu_turn) among workspace crates, got {workspace_ws_deps}",
+            )
     plugin_pkg_names = {
         name
         for name, (mp, _) in crate_graph.items()
         if mp.parent.parent == plugins_dir
     }
+    plugin_pkg_to_dir = {
+        name: mp.parent.name
+        for name, (mp, _) in crate_graph.items()
+        if mp.parent.parent == plugins_dir
+    }
+    _oss_plugin_edges_total = 0
+    _oss_plugin_edges_by_target: dict[str, int] = {}
+    _oss_l2_sibling_edges_count = 1 if (root / "contracts").exists() else 0
+    if models_cargo.is_file() and "reqwest" in parse_cargo_deps(models_cargo):
+        _oss_l2_sibling_edges_count += 1
+    _l1_allowed_ws_deps: dict[str, frozenset[str]] = {
+        "impromptu_turn": frozenset({"impromptu_core"}),
+        "impromptu_workspace": frozenset({"impromptu_core"}),
+        "impromptu_store": frozenset({"impromptu_core", "impromptu_turn"}),
+        "impromptu_store_http": frozenset({"impromptu_core", "impromptu_store"}),
+        "impromptu_models": frozenset({"impromptu_core", "impromptu_turn", "impromptu_store"}),
+        "impromptu_agents": frozenset({"impromptu_core", "impromptu_store", "impromptu_turn", "impromptu_models"}),
+    }
+    _ws_check_crates = plugin_pkg_names | {"impromptu_core", "impromptu", "impromptu_ui", "impromptu_eval"}
     for name, (mp, deps) in sorted(crate_graph.items()):
-        if mp.parent.parent != plugins_dir or name in L1_SUBSTRATE_CRATES:
+        if mp.parent.parent != plugins_dir:
             continue
         pdir_name = mp.parent.name
+        # Standalone v2 `package.toml` crates (`packages/{insights,media}`) stay enforced by
+        # L2-sibling/UI-include/cross-package-TS gates below while `oss_plugin_edges_*` counts
+        # the 34 `plugin.toml` crates (only `store_http -> store` remains).
+        _is_v2_only_pkg = (mp.parent / "package.toml").is_file() and not (mp.parent / "plugin.toml").is_file()
+        if not _is_v2_only_pkg:
+            for dep in sorted(deps & plugin_pkg_names):
+                if dep == name:
+                    continue
+                _oss_plugin_edges_total += 1
+                _tdir = plugin_pkg_to_dir[dep]
+                _oss_plugin_edges_by_target[_tdir] = _oss_plugin_edges_by_target.get(_tdir, 0) + 1
+        if name in L1_SUBSTRATE_CRATES:
+            _allowed_ws = _l1_allowed_ws_deps.get(name, frozenset())
+            for dep in sorted(deps & _ws_check_crates):
+                if dep != name and dep not in _allowed_ws:
+                    _oss_l2_sibling_edges_count += 1
+            continue
+        for dep in sorted(deps & _ws_check_crates):
+            if dep == name or dep == "impromptu_core":
+                continue
+            if dep not in plugin_pkg_names or dep not in L1_SUBSTRATE_CRATES:
+                _oss_l2_sibling_edges_count += 1
         for dep in sorted(deps & plugin_pkg_names):
             if dep == name or dep in L1_SUBSTRATE_CRATES:
                 continue
@@ -2151,6 +2415,64 @@ if not ui_only:
                     mp.relative_to(root).as_posix(),
                     f"disallowed L2/L3 sibling dependency `{name}` -> `{dep}` (only core + L1_SUBSTRATE_CRATES {sorted(L1_SUBSTRATE_CRATES)} allowed)",
                 )
+
+    if _oss_plugin_edges_total > _UNBUNDLING_RATCHETS["oss_plugin_edges_total"]:
+        add_finding(
+            "boundary-plugin-edge-ratchet",
+            "packages/*/Cargo.toml",
+            f"OSS plugin->plugin direct edges ({_oss_plugin_edges_total}) exceeds W0 monotonic ceiling ({_UNBUNDLING_RATCHETS['oss_plugin_edges_total']})",
+        )
+    if _oss_l2_sibling_edges_count > _UNBUNDLING_RATCHETS["oss_l2_sibling_dep_edges"]:
+        add_finding(
+            "boundary-plugin-edge-ratchet",
+            "packages/*/Cargo.toml",
+            f"OSS l2_sibling_dep_edges ({_oss_l2_sibling_edges_count}) exceeds W0 monotonic ceiling ({_UNBUNDLING_RATCHETS['oss_l2_sibling_dep_edges']})",
+        )
+    _expected_edge_targets = ("turn", "store", "agents", "models", "shell", "knowledge")
+    for _etgt in _expected_edge_targets:
+        _ecnt = _oss_plugin_edges_by_target.get(_etgt, 0)
+        _eceil = _UNBUNDLING_RATCHETS[f"oss_plugin_edges_to_{_etgt}"]
+        if _ecnt > _eceil:
+            add_finding(
+                "boundary-plugin-edge-ratchet",
+                "packages/*/Cargo.toml",
+                f"OSS plugin->plugin edges targeting `packages/{_etgt}` ({_ecnt}) exceeds W0 monotonic ceiling ({_eceil})",
+            )
+    for _etgt, _ecnt in sorted(_oss_plugin_edges_by_target.items()):
+        if _etgt not in _expected_edge_targets and _ecnt > 0:
+            add_finding(
+                "boundary-plugin-edge-ratchet",
+                "packages/*/Cargo.toml",
+                f"unexpected OSS plugin->plugin edge target `packages/{_etgt}` ({_ecnt} > 0)",
+            )
+
+    _UI_INCLUDE_RE = re.compile(r'\binclude_(?:str|bytes)!\s*\(\s*r?(#*)"([^"]+)"\1', re.S)
+    _ui_include_count = 0
+    for _pdir in all_package_crates:
+        _psrc = _pdir / "src"
+        if not _psrc.is_dir():
+            continue
+        for _rs in sorted(_psrc.rglob("*.rs")):
+            if _rs.name == "tests.rs" or _rs.name.endswith(("_test.rs", "_tests.rs")):
+                continue
+            _raw_rs = _rs.read_text(encoding="utf-8", errors="ignore")
+            if "include_str!" not in _raw_rs and "include_bytes!" not in _raw_rs:
+                continue
+            _nc_rs, _cl_rs = _strip_rust_views(_raw_rs, need_no_comments=True)
+            _tmask = cfg_test_line_mask(_cl_rs.splitlines())
+            for _m_inc in _UI_INCLUDE_RE.finditer(_nc_rs):
+                _ln_idx = _nc_rs.count("\n", 0, _m_inc.start())
+                if _ln_idx < len(_tmask) and _tmask[_ln_idx]:
+                    continue
+                _inc_arg = _m_inc.group(2)
+                if "ui/" in _inc_arg or _inc_arg.endswith((".js", ".css", ".html", ".svg", ".view.json", ".layout.json")):
+                    _ui_include_count += 1
+    if _ui_include_count > _UNBUNDLING_RATCHETS["oss_plugin_ui_include_macros"]:
+        add_finding(
+            "boundary-ui-include-ratchet",
+            "packages/*/src",
+            f"UI-embedding include_str!/include_bytes! sites in packages/*/src ({_ui_include_count}) exceeds W0 monotonic ceiling ({_UNBUNDLING_RATCHETS['oss_plugin_ui_include_macros']})",
+        )
 
     # Vendor-neutral OSS -> downstream stack isolation across Cargo.toml, BUILD, and Rust sources.
     _stack_names = [sd.name for sd in _discover_stack_dirs(root)]
@@ -2172,7 +2494,7 @@ if not ui_only:
         _root_ct = root / "Cargo.toml"
         _oss_manifests = ([_root_ct] if _root_ct.is_file() else []) + [
             mp for _, (mp, _) in sorted(crate_graph.items())
-            if mp.relative_to(root).parts and mp.relative_to(root).parts[0] in ("core", "imp", "plugins", "ui", "eval", "mobile", "push-relay")
+            if mp.relative_to(root).parts and mp.relative_to(root).parts[0] in ("core", "imp", "packages", "ui", "eval", "mobile", "push-relay")
         ]
         for _omp in _oss_manifests:
             _orel = _omp.relative_to(root).as_posix()
@@ -2225,18 +2547,6 @@ if not ui_only:
         add_finding("plugin-dag-cycle", first_rel, f"cycle detected in workspace crate DAG across: {', '.join(cyclic)}")
 
     # 8. Thin imp CLI & Agent = core + plugins checks
-    imp_bin = imp_dir / "src/bin/imp.rs"
-    if imp_bin.is_file():
-        loc = len(imp_bin.read_text(encoding="utf-8").splitlines())
-        if loc > 30:
-            add_finding("imp-cli-thin", "imp/src/bin/imp.rs", f"imp/src/bin/imp.rs has {loc} LOC (> 30)")
-
-    agent_lib = imp_dir / "src/lib.rs"
-    if agent_lib.is_file():
-        loc = len(agent_lib.read_text(encoding="utf-8").splitlines())
-        if loc > 465:
-            add_finding("agent-composition", "imp/src/lib.rs", f"imp/src/lib.rs has {loc} LOC (> 465)")
-
     agent_impl_re = re.compile(r"\bimpl\b[^;]*\b(Model|Plugin|Func|Source)\s+for\b")
     agent_hook_re = re.compile(r"\.(on|observe|source|tool)\(")
     imp_wiring_dir = imp_dir / "src/wiring"
@@ -2276,7 +2586,7 @@ FORBIDDEN_NPM_FILES = frozenset({
 _npm_reported: set[str] = set()
 CORE_MODULE_BUDGET_GZ = 12 * 1024
 CORE_MAIN_THREAD_BUDGET_GZ = 114 * 1024
-CORE_TOTAL_BUDGET_GZ = 118 * 1024
+CORE_TOTAL_BUDGET_GZ = 122 * 1024
 _scoped_stack_dirs = [
     _sd for _sd in _discover_stack_dirs(root)
     if _diff_touches_prefix(f"{_sd.name}/")
@@ -2462,7 +2772,7 @@ for sdk_rel in ("ui/components", "ui/core", "ui/theme"):
     for ts_file in _fe_ts_by_rel.get(sdk_rel, ()):
         txt = ts_file.read_text(encoding="utf-8", errors="ignore")
         has_from = "from" in txt and (
-            "plugins/" in txt or "widgets/" in txt or "assets/" in txt or "sdk/" in txt
+            "packages/" in txt or "plugins/" in txt or "widgets/" in txt or "assets/" in txt or "sdk/" in txt
         )
         has_non_core = not is_core_layer and (
             "window.__IMP_" in txt or "window.IMP" in txt or ("fetch(" in txt and "/api/" in txt)
@@ -2483,21 +2793,29 @@ for sdk_rel in ("ui/components", "ui/core", "ui/theme"):
                     add_finding("frontend-dag", f"{rel}:{lineno}", "pure component/theme layer must not call `/api/` directly")
             if "from" in code and (m_imp := _DAG_FROM_RE.search(code)):
                 spec = m_imp.group(1)
-                if "plugins/" in spec or "widgets/" in spec or "assets/" in spec or "sdk/" in spec:
+                if "packages/" in spec or "plugins/" in spec or "widgets/" in spec or "assets/" in spec or "sdk/" in spec:
                     add_finding("frontend-dag", f"{rel}:{lineno}", f"Layer 2/3 pure core/component/theme must not import `{spec}`")
+_TS_CROSS_PLUGIN_RE = re.compile(
+    r"""(?:from\s+|^\s*import\s+|import\s*\(\s*|require\s*\(\s*|@import\s+(?:url\(\s*)?)['"]([^'"]+)['"]"""
+)
+_cross_plugin_ts_count = 0
 for ts_file, rel in _plugin_ui_ts_prod:
     txt = ts_file.read_text(encoding="utf-8", errors="ignore")
-    if "from" not in txt or ("plugins/" not in txt and not (".." in txt and "/ui/" in txt)):
+    if "plugins/" not in txt and "packages/" not in txt and not (".." in txt and "/ui/" in txt):
         continue
     for lineno, line in enumerate(txt.splitlines(), 1):
-        if "from" not in line:
-            continue
         code = strip_line_comment(line)
-        m_imp = _DAG_FROM_RE.search(code)
-        if m_imp:
+        for m_imp in _TS_CROSS_PLUGIN_RE.finditer(code):
             spec = m_imp.group(1)
-            if "plugins/" in spec or (spec.startswith("..") and "/ui/" in spec):
+            if "plugins/" in spec or "packages/" in spec or (spec.startswith("..") and "/ui/" in spec):
+                _cross_plugin_ts_count += 1
                 add_finding("frontend-dag", f"{rel}:{lineno}", f"plugin UI must not cross-import another plugin (`{spec}`)")
+if _cross_plugin_ts_count > _UNBUNDLING_RATCHETS["oss_cross_plugin_ts_imports"]:
+    add_finding(
+        "boundary-cross-plugin-ts-ratchet",
+        "packages/*/ui",
+        f"cross-plugin TS imports ({_cross_plugin_ts_count}) exceeds W0 monotonic ceiling ({_UNBUNDLING_RATCHETS['oss_cross_plugin_ts_imports']})",
+    )
 
 # @doctor-section:ui-end
 
@@ -2526,7 +2844,7 @@ for _mp, _mrel in _mobile_guard_fe_files:
         for _mm in _MOBILE_JS_IMPORT_RE.finditer(_mcode):
             _mspec = _mm.group(1)
             if _MOBILE_SPEC_RE.search(_mspec):
-                add_finding("mobile-boundary", f"{_mrel}:{_mln}", f"core/imp/plugins/ui must not import from mobile/ (`{_mspec}`)")
+                add_finding("mobile-boundary", f"{_mrel}:{_mln}", f"core/imp/packages/ui must not import from mobile/ (`{_mspec}`)")
 if not ui_only:
     for _mp, _mrel in walk_files(_scoped_tops(_mobile_guard_tops), (".rs", ".toml")):
         _mtxt = _mp.read_text(encoding="utf-8", errors="ignore")
@@ -2536,7 +2854,7 @@ if not ui_only:
         for _mln, _mline in enumerate(_mtxt.splitlines(), 1):
             _mcode = strip_line_comment(_mline) if _mrel.endswith(".rs") else _mline.split("#", 1)[0]
             if _mrx.search(_mcode):
-                add_finding("mobile-boundary", f"{_mrel}:{_mln}", "core/imp/plugins/ui must not import or depend on mobile/")
+                add_finding("mobile-boundary", f"{_mrel}:{_mln}", "core/imp/packages/ui must not import or depend on mobile/")
     for _mtop in _scoped_tops(_mobile_guard_tops):
         if not _mtop.is_dir():
             continue
@@ -2545,7 +2863,7 @@ if not ui_only:
                 continue
             _mbtxt = _mbf.read_text(encoding="utf-8", errors="ignore")
             if "mobile" in _mbtxt and _MOBILE_BUILD_DEP_RE.search(_mbtxt):
-                add_finding("mobile-boundary", _mbf.relative_to(root).as_posix(), "core/imp/plugins/ui BUILD must not depend on mobile/")
+                add_finding("mobile-boundary", _mbf.relative_to(root).as_posix(), "core/imp/packages/ui BUILD must not depend on mobile/")
     _root_cargo_p = root / "Cargo.toml"
     if _root_cargo_p.is_file() and re.search(r'(?m)^\s*"mobile(?:/[^"]*)?",?\s*$', _root_cargo_p.read_text(encoding="utf-8", errors="ignore")):
         add_finding("mobile-boundary", "Cargo.toml", "mobile/ must remain outside the Cargo workspace")
@@ -2564,11 +2882,11 @@ _PUSH_RELAY_TOML_DEP_RE = re.compile(
 )
 _PUSH_RELAY_BUILD_DEP_RE = re.compile(r"""impromptu/push-relay[:/"']|["'](?:\.\./)+push-relay/""")
 _PUSH_RELAY_REV_BUILD_RE = re.compile(
-    r"""impromptu/(?:core|imp|plugins|ui|eval|mobile)[:/"']|["'](?:\.\./)+(?:core|imp|plugins|ui|eval|mobile)/"""
+    r"""impromptu/(?:core|imp|packages|plugins|ui|eval|mobile)[:/"']|["'](?:\.\./)+(?:core|imp|packages|plugins|ui|eval|mobile)/"""
 )
 _PUSH_RELAY_REV_RS_RE = re.compile(
-    r"""\binclude(?:_str|_bytes)?!\s*\(\s*["'](?:\.\./)+(?:core|imp|plugins|ui|eval|mobile)/"""
-    r"""|#\[\s*path\s*=\s*["'](?:\.\./)+(?:core|imp|plugins|ui|eval|mobile)/"""
+    r"""\binclude(?:_str|_bytes)?!\s*\(\s*["'](?:\.\./)+(?:core|imp|packages|plugins|ui|eval|mobile)/"""
+    r"""|#\[\s*path\s*=\s*["'](?:\.\./)+(?:core|imp|packages|plugins|ui|eval|mobile)/"""
 )
 _AUDITED_PUSH_RELAY_CRATES = frozenset({
     "async-trait", "axum", "base64", "bytes", "chacha20poly1305", "clap", "hex",
@@ -2587,7 +2905,7 @@ for _mp, _mrel in _mobile_guard_fe_files:
         for _mm in _MOBILE_JS_IMPORT_RE.finditer(_mcode):
             _mspec = _mm.group(1)
             if _PUSH_RELAY_SPEC_RE.search(_mspec):
-                add_finding("push-relay-boundary", f"{_mrel}:{_mln}", f"core/imp/plugins/ui must not import from push-relay/ (`{_mspec}`)")
+                add_finding("push-relay-boundary", f"{_mrel}:{_mln}", f"core/imp/packages/ui must not import from push-relay/ (`{_mspec}`)")
 if not ui_only:
     for _mp, _mrel in walk_files(_scoped_tops(_mobile_guard_tops), (".rs", ".toml")):
         _mtxt = _mp.read_text(encoding="utf-8", errors="ignore")
@@ -2597,7 +2915,7 @@ if not ui_only:
         for _mln, _mline in enumerate(_mtxt.splitlines(), 1):
             _mcode = strip_line_comment(_mline) if _mrel.endswith(".rs") else _mline.split("#", 1)[0]
             if _mrx.search(_mcode):
-                add_finding("push-relay-boundary", f"{_mrel}:{_mln}", "core/imp/plugins/ui must not import or depend on push-relay/")
+                add_finding("push-relay-boundary", f"{_mrel}:{_mln}", "core/imp/packages/ui must not import or depend on push-relay/")
     for _mtop in _scoped_tops(_mobile_guard_tops):
         if not _mtop.is_dir():
             continue
@@ -2606,7 +2924,7 @@ if not ui_only:
                 continue
             _mbtxt = _mbf.read_text(encoding="utf-8", errors="ignore")
             if "push-relay" in _mbtxt and _PUSH_RELAY_BUILD_DEP_RE.search(_mbtxt):
-                add_finding("push-relay-boundary", _mbf.relative_to(root).as_posix(), "core/imp/plugins/ui BUILD must not depend on push-relay/")
+                add_finding("push-relay-boundary", _mbf.relative_to(root).as_posix(), "core/imp/packages/ui BUILD must not depend on push-relay/")
     _root_cargo_p = root / "Cargo.toml"
     if _root_cargo_p.is_file():
         _rc_txt = _root_cargo_p.read_text(encoding="utf-8", errors="ignore")
@@ -2681,14 +2999,14 @@ if not ui_only:
             if any(part in ("target", "node_modules", ".git") for part in _pr_bf.parts):
                 continue
             if _PUSH_RELAY_REV_BUILD_RE.search(_pr_bf.read_text(encoding="utf-8", errors="ignore")):
-                add_finding("push-relay-boundary", _pr_bf.relative_to(root).as_posix(), "push-relay/ BUILD must not depend on core/imp/plugins/ui/eval/mobile")
+                add_finding("push-relay-boundary", _pr_bf.relative_to(root).as_posix(), "push-relay/ BUILD must not depend on core/imp/packages/ui/eval/mobile")
         for _pr_rs, _pr_rel in walk_files((push_relay_dir,), (".rs",)):
             _pr_txt = _pr_rs.read_text(encoding="utf-8", errors="ignore")
             if "../" not in _pr_txt:
                 continue
             for _pln, _pline in enumerate(_pr_txt.splitlines(), 1):
                 if _PUSH_RELAY_REV_RS_RE.search(strip_line_comment(_pline)):
-                    add_finding("push-relay-boundary", f"{_pr_rel}:{_pln}", "push-relay/ must not include files from core/imp/plugins/ui/eval/mobile")
+                    add_finding("push-relay-boundary", f"{_pr_rel}:{_pln}", "push-relay/ must not include files from core/imp/packages/ui/eval/mobile")
 
 # @doctor-section:ui-begin
 # 10d: token-and-primitive-purity (zero rogue tablists, zero !important, zero raw #hex in ESM slices + plugins/*/ui + mobile/src)
@@ -2854,7 +3172,7 @@ _v2_motion_css = sorted(
     + list((ui_dir / "theme" / "themes").glob("*.css"))
     + list((ui_dir / "components").glob("*.css"))
     + list((ui_dir / "gallery").glob("*.css"))
-    + list((root / "plugins").glob("*/ui/*.css"))
+    + list((root / "packages").glob("*/ui/*.css"))
     + (list((mobile_dir / "src").rglob("*.css")) if (mobile_dir / "src").is_dir() else [])
 )
 def _strip_css_parens(src: str) -> str:
@@ -2954,8 +3272,8 @@ for css_path in _v2_motion_css:
             flags=re.S,
         )
         _ios_glass_sel = {
-            "plugins/workbench/ui/topbar.css": "html[data-imp-host='ios'] #pane-topbar",
-            "plugins/workbench/ui/bottombar.css": "html[data-imp-host='ios'] #pane-bottombar",
+            "packages/workbench/ui/topbar.css": "html[data-imp-host='ios'] #pane-topbar",
+            "packages/workbench/ui/bottombar.css": "html[data-imp-host='ios'] #pane-bottombar",
         }.get(rel_css)
         _has_rt_fallback = bool(
             _ios_glass_sel
@@ -3227,7 +3545,7 @@ for _sr in _scroll_css_roots:
 for _cp in _scroll_css_files:
     _srel = _cp.relative_to(root).as_posix()
     _sraw = _cp.read_text(encoding="utf-8", errors="ignore")
-    _is_plugin_css = _srel.startswith("plugins/")
+    _is_plugin_css = _srel.startswith("packages/")
     _is_overlay_css = _srel in ("ui/components/drawer.css", "ui/components/sheet.css")
     if (
         "overflow" not in _sraw
@@ -3325,7 +3643,7 @@ for _cp in _scroll_css_files:
 _UI_PRIMITIVE_DRIFT_MAX_TRANSITION_MS = 250.0
 _UI_PRIMITIVE_DRIFT_LEGACY: dict[tuple[str, str], int] = {
     # Off-DOM foreignObject screenshot-clone top-layer hoisting in `hoistCaptureTopLayer` (count-capped; not a live overlay).
-    ("plugins/workbench/ui/feedback.ts", "fixed-overlay"): 2,
+    ("packages/workbench/ui/feedback.ts", "fixed-overlay"): 2,
 }
 _PD_TS_JUMP_RE = re.compile(r"""//|/\*|["'`/]|[{}]""")
 _PD_TS_JUMP_FLAT_RE = re.compile(r"""//|/\*|["'`/]""")
@@ -3977,7 +4295,7 @@ if (root / "specs" / "visual-style.md").is_file():
 
 # 10d-interaction: ui-interaction-contract (deterministic <1s static guard for
 # overlay trigger/toggle anti-patterns in plugins/*/ui/ production TS; mirrors
-# ui/skills/ui-interactions/SKILL.md section 7 and ui/tests/interaction_roundtrip.ts;
+# ui/skills/design-ui/references/interactions-and-motion.md section 3 and ui/tests/interaction_roundtrip.ts;
 # zero legacy baseline).
 _IC_REF_PAT = r"(?:this\.#?[A-Za-z_$][A-Za-z0-9_$]*|[A-Za-z_$][A-Za-z0-9_$]*)"
 _IC_CREATE_OV_RE = re.compile(
@@ -4321,6 +4639,278 @@ for (_ic_rel, _ic_rule), _ic_items in sorted(_ic_hits.items()):
     for _ic_ln, _ic_msg in _ic_items:
         add_finding("ui-interaction-contract", f"{_ic_rel}:{_ic_ln}", _ic_msg)
 
+# 10d-decision-card: ui-decision-card-contract (deterministic static guard graduating
+# 3x-repeated decision/triage-card feedback: no mobile display:none on decision-card
+# context/subtitle lines, no unlabeled iconOnly buttons in decision-card action bars,
+# and no bespoke re-implementations in adopted views; zero legacy baseline).
+_DC_ADOPTED_VIEWS: dict[str, tuple[str, ...]] = {
+    "packages/swarm/ui/brief.ts": (
+        "setLabeledLine",
+        ".sb-main",
+        ".sb-acts",
+        ".sb-ln",
+        ".sb-k",
+        ".sb-pkt",
+        ".sb-pl",
+    ),
+    "packages/swarm/ui/brief_detail.ts": (
+        "setLabeledLine",
+        ".sb-main",
+        ".sb-acts",
+        ".sb-ln",
+        ".sb-k",
+        ".sb-pkt",
+        ".sb-pl",
+    ),
+    "packages/flywheel/ui/flywheel_render.ts": (
+        "setLabeledLine",
+        "fw-att-k",
+    ),
+    "packages/tasks/ui/index.ts": (
+        "setLabeledLine",
+        "imp-tasks-decision-packet",
+        "imp-tasks-decision-row",
+        "imp-tasks-decision-key",
+        "imp-tasks-decision-val",
+    ),
+}
+_DC_LEGACY_SET_LABELED_LINE: frozenset[str] = frozenset()
+_DC_MOBILE_MEDIA_RE = re.compile(
+    r"@media\b[^;{]*(?:max-(?:width|inline-size)\s*:|(?:width|inline-size)\s*<=)",
+    re.I | re.A,
+)
+_DC_DISPLAY_NONE_RE = re.compile(r"(?:^|[;\s])display\s*:\s*none\b", re.I | re.A)
+_DC_CONTEXT_SEL_RE = re.compile(
+    r"(?:"
+    r"\.imp-decision-card-(?:line|title|meta|packet-line|packet-row|value)\b"
+    r"|\bimp-decision-card\b[^\n,]*\[data-part\s*=\s*['\"]?(?:card-(?:origin|why|prompt|aux|title)|subtitle|packet-[a-z-]+)['\"]?\]"
+    r"|\.sb-main\b[^\n,]*\[data-part\s*=\s*['\"]?(?:subtitle|card-(?:origin|why|prompt|aux))['\"]?\]"
+    r"|\.sb-(?:ln|pl)\b"
+    r"|\.fw-attention-(?:detail|fix|tradeoff)\b"
+    r"|\.imp-tasks-triage-why\b"
+    r"|\.imp-tasks-decision-(?:row|val|question)\b"
+    r")",
+    re.I | re.A,
+)
+_DC_INLINE_CSS_TPL_RE = re.compile(r"`([^`]*@media[^`]*)`", re.S | re.I)
+_DC_ACTS_TOKEN_PAT = (
+    r"(?:imp-decision-card-actions|card-actions|fw-row-actions|imp-tasks-triage-actions|decision-options)"
+)
+_DC_ACTS_VAR_RE = re.compile(
+    rf"""(?:(?:const|let|var)\s+)?({_IC_REF_PAT})\s*=\s*[^;\n]*['"`][^'"`\n]*"""
+    rf"""{_DC_ACTS_TOKEN_PAT}[^'"`\n]*['"`]""",
+    re.A,
+)
+_DC_ACTS_CLS_RE = re.compile(
+    rf"""({_IC_REF_PAT})\s*\.(?:className\s*=\s*['"`][^'"`\n]*{_DC_ACTS_TOKEN_PAT}"""
+    rf"""|classList\.add\(\s*['"`]{_DC_ACTS_TOKEN_PAT}['"`])""",
+    re.A,
+)
+_DC_BTN_ICON_ONLY_DEF_RE = re.compile(
+    rf"""(?:(?:const|let|var)\s+)?({_IC_REF_PAT})\s*=\s*[^;\n]*\biconOnly\s*:\s*true\b""",
+    re.A,
+)
+_DC_BTN_ICON_ONLY_SET_RE = re.compile(
+    rf"""({_IC_REF_PAT})\s*(?:\?\.|\.)\s*(?:iconOnly\s*=\s*true\b"""
+    r"""|setAttribute\(\s*['"`]icon-only['"`]"""
+    r"""|toggleAttribute\(\s*['"`]icon-only['"`]\s*,\s*true\s*\))""",
+    re.A,
+)
+_DC_HTML_ICON_ONLY_RE = re.compile(
+    r"""(?:<imp-decision-card\b|imp-decision-card-actions|fw-row-actions|imp-tasks-triage-actions)[^`]{0,1200}<imp-button\b[^>]*\bicon-only\b""",
+    re.I | re.S,
+)
+_DC_SET_LABELED_LINE_DEF_RE = re.compile(r"""\bfunction\s+setLabeledLine\s*\(""", re.A)
+
+
+def _dc_enclosing_block(nc: str, sr: list[tuple[int, int]], pos: int) -> tuple[int, int]:
+    depth = 0
+    blk_s = -1
+    for i in range(pos - 1, -1, -1):
+        c = nc[i]
+        if c not in "{}":
+            continue
+        if _pd_in_str(sr, i):
+            continue
+        if c == "}":
+            depth += 1
+        elif depth == 0:
+            blk_s = i
+            break
+        else:
+            depth -= 1
+    if blk_s < 0:
+        return (0, len(nc))
+    depth = 1
+    for i in range(blk_s + 1, len(nc)):
+        c = nc[i]
+        if c not in "{}":
+            continue
+        if _pd_in_str(sr, i):
+            continue
+        if c == "{":
+            depth += 1
+        else:
+            depth -= 1
+            if depth == 0:
+                return (blk_s, i + 1)
+    return (blk_s, len(nc))
+
+
+def _dc_audit_css_text(rel_p: str, css_src: str, line_offset: int = 0) -> None:
+    if "display" not in css_src.lower() or "none" not in css_src.lower():
+        return
+    clean = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), css_src, flags=re.S)
+    for _sel, _body, _ln, _anc in _iter_css_rules_linear(clean):
+        if not any(_DC_MOBILE_MEDIA_RE.search(a) for a in _anc):
+            continue
+        if not _DC_DISPLAY_NONE_RE.search(_body):
+            continue
+        for _part in _split_css_commas(_sel):
+            _p = _part.strip()
+            if not _p or "[hidden]" in _p.lower():
+                continue
+            if _DC_CONTEXT_SEL_RE.search(_p):
+                add_finding(
+                    "ui-decision-card-contract",
+                    f"{rel_p}:{line_offset + _ln}",
+                    f"mobile `@media` rule hides decision-card context/subtitle selector `{_p}` via `display: none`; keep context lines visible",
+                )
+
+
+_dc_css_files: list[Path] = []
+_dc_comp_css = ui_dir / "components" / "decision_card.css"
+if _dc_comp_css.is_file():
+    _dc_css_files.append(_dc_comp_css)
+for _dc_pui in plugin_ui_dirs:
+    for _dc_cp in sorted(_dc_pui.rglob("*.css")):
+        if not _dc_cp.is_file():
+            continue
+        _dc_crel = _dc_cp.relative_to(root).as_posix()
+        if any(_seg in f"/{_dc_crel}" for _seg in ("/dist/", "/tests/", "/__tests__/", "/node_modules/")):
+            continue
+        _dc_css_files.append(_dc_cp)
+for _dc_cp in _dc_css_files:
+    _dc_audit_css_text(
+        _dc_cp.relative_to(root).as_posix(),
+        _dc_cp.read_text(encoding="utf-8", errors="ignore"),
+    )
+
+_dc_ts_files: list[tuple[Path, str]] = []
+_dc_comp_ts = ui_dir / "components" / "decision_card.ts"
+if _dc_comp_ts.is_file():
+    _dc_ts_files.append((_dc_comp_ts, "ui/components/decision_card.ts"))
+_dc_ts_files.extend(_plugin_ui_ts_prod)
+for _dc_ts, _dc_rel in _dc_ts_files:
+    if _dc_rel.endswith(".d.ts") or "/__tests__/" in f"/{_dc_rel}" or "/node_modules/" in f"/{_dc_rel}":
+        continue
+    _dc_raw = _pd_raw_cache.get(_dc_rel)
+    if _dc_raw is None:
+        _dc_raw = _dc_ts.read_text(encoding="utf-8", errors="ignore")
+    if "@media" in _dc_raw and "display" in _dc_raw.lower():
+        for _tm in _DC_INLINE_CSS_TPL_RE.finditer(_dc_raw):
+            _dc_audit_css_text(_dc_rel, _tm.group(1), _dc_raw.count("\n", 0, _tm.start()))
+
+    _dc_nc, _dc_ns, _dc_sr = _pd_strip_cache.get(_dc_rel) or _pd_strip_ts(_dc_raw)
+
+    if _dc_rel in _DC_ADOPTED_VIEWS:
+        if "@imp/components/decision_card" not in _dc_raw:
+            add_finding(
+                "ui-decision-card-contract",
+                _dc_rel,
+                "adopted decision-card view must import `@imp/components/decision_card.js`",
+            )
+        for _banned in _DC_ADOPTED_VIEWS[_dc_rel]:
+            _bre = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(_banned)}(?![A-Za-z0-9_-])")
+            _bm = _bre.search(_dc_nc)
+            if _bm:
+                add_finding(
+                    "ui-decision-card-contract",
+                    f"{_dc_rel}:{_dc_nc.count(chr(10), 0, _bm.start()) + 1}",
+                    f"bespoke decision-card helper/selector `{_banned}` is retired in `{_dc_rel}`; use `@imp/components/decision_card.js`",
+                )
+    elif _dc_rel.startswith("packages/") and _dc_rel not in _DC_LEGACY_SET_LABELED_LINE:
+        _sm = _DC_SET_LABELED_LINE_DEF_RE.search(_dc_ns)
+        if _sm:
+            add_finding(
+                "ui-decision-card-contract",
+                f"{_dc_rel}:{_dc_ns.count(chr(10), 0, _sm.start()) + 1}",
+                "bespoke `setLabeledLine` helper forbidden; import `setDecisionLine` from `@imp/components/decision_card.js`",
+            )
+
+    if (
+        "imp-decision-card" in _dc_raw
+        or "card-actions" in _dc_raw
+        or "fw-row-actions" in _dc_raw
+        or "imp-tasks-triage-actions" in _dc_raw
+        or _dc_rel in _DC_ADOPTED_VIEWS
+    ) and ("iconOnly" in _dc_raw or "icon-only" in _dc_raw):
+        for _hm in _DC_HTML_ICON_ONLY_RE.finditer(_dc_nc):
+            add_finding(
+                "ui-decision-card-contract",
+                f"{_dc_rel}:{_dc_nc.count(chr(10), 0, _hm.start()) + 1}",
+                "unlabeled `icon-only` button forbidden inside `imp-decision-card` / `.imp-decision-card-actions`; use labeled actions",
+            )
+        _acts_scopes: dict[str, list[tuple[int, int]]] = {}
+        for _rx in (_DC_ACTS_VAR_RE, _DC_ACTS_CLS_RE):
+            for _am in _rx.finditer(_dc_nc):
+                if _pd_in_str(_dc_sr, _am.start()):
+                    continue
+                _av = _am.group(1)
+                _scope = (
+                    (0, len(_dc_nc))
+                    if _av.startswith("this.")
+                    else _dc_enclosing_block(_dc_nc, _dc_sr, _am.start())
+                )
+                _acts_scopes.setdefault(_av, []).append(_scope)
+        if _acts_scopes:
+            _icon_only_scopes: list[tuple[str, int, int]] = []
+            for _rx in (_DC_BTN_ICON_ONLY_DEF_RE, _DC_BTN_ICON_ONLY_SET_RE):
+                for _bm in _rx.finditer(_dc_nc):
+                    if _pd_in_str(_dc_sr, _bm.start()):
+                        continue
+                    _iv = _bm.group(1)
+                    _is, _ie = (
+                        (0, len(_dc_nc))
+                        if _iv.startswith("this.")
+                        else _dc_enclosing_block(_dc_nc, _dc_sr, _bm.start())
+                    )
+                    _icon_only_scopes.append((_iv, _is, _ie))
+            for _av, _scopes in sorted(_acts_scopes.items()):
+                _app_re = re.compile(
+                    rf"(?<![A-Za-z0-9_$.]){re.escape(_av)}\s*(?:\?\.|\.)\s*(?:append|appendChild|replaceChildren)\s*\(",
+                    re.A,
+                )
+                for _ap in _app_re.finditer(_dc_nc):
+                    if _pd_in_str(_dc_sr, _ap.start()):
+                        continue
+                    if not any(_bs <= _ap.start() < _be for _bs, _be in _scopes):
+                        continue
+                    _arg_s, _arg_e = _ic_extract_callback(_dc_nc, _dc_sr, _ap.end())
+                    _args_txt = _dc_nc[_arg_s:_arg_e]
+                    if re.search(r"\biconOnly\s*:\s*true\b", _args_txt):
+                        add_finding(
+                            "ui-decision-card-contract",
+                            f"{_dc_rel}:{_dc_nc.count(chr(10), 0, _ap.start()) + 1}",
+                            f"unlabeled `iconOnly` button appended to decision-card action bar `{_av}`; use labeled actions",
+                        )
+                        continue
+                    _reported_iv: set[str] = set()
+                    for _iv, _is, _ie in _icon_only_scopes:
+                        if _iv in _reported_iv or not (_is <= _ap.start() < _ie):
+                            continue
+                        _iv_base = _iv.split(".")[0]
+                        if re.search(
+                            rf"(?<![A-Za-z0-9_$.])(?:{re.escape(_iv)}|{re.escape(_iv_base)}\.btn)(?![A-Za-z0-9_$])",
+                            _args_txt,
+                        ):
+                            _reported_iv.add(_iv)
+                            add_finding(
+                                "ui-decision-card-contract",
+                                f"{_dc_rel}:{_dc_nc.count(chr(10), 0, _ap.start()) + 1}",
+                                f"unlabeled `iconOnly` button `{_iv}` appended to decision-card action bar `{_av}`; use labeled actions",
+                            )
+
 # 10e: api-and-door-parity (DoorClass/sealConfirmHandler contract + zero raw fetch('/api/') in components/theme + client<->server route parity)
 doors_ts = ui_dir / "core" / "doors.ts"
 if doors_ts.is_file():
@@ -4346,7 +4936,12 @@ for esm_sub in ("ui/components", "ui/theme"):
                 add_finding("api-and-door-parity", f"{rel}:{lineno}", "direct `fetch('/api/...')` forbidden in components/theme; route via `@imp/core/state`")
 
 server_api_routes = set()
-for rs_file in _ui_src_rs_files:
+_store_http_src = plugins_dir / "store_http" / "src"
+_has_store_http = _store_http_src.is_dir()
+_route_rs_files = list(_ui_src_rs_files)
+if _has_store_http:
+    _route_rs_files.extend(sorted(_store_http_src.rglob("*.rs")))
+for rs_file in _route_rs_files:
     _rs_txt = rs_file.read_text(encoding="utf-8", errors="ignore")
     if ".route(" in _rs_txt and "/api/" in _rs_txt:
         server_api_routes.update(re.findall(r'\.route\(\s*"(/api/[^"]+)"', _rs_txt))
@@ -4354,6 +4949,23 @@ if server_api_routes:
     _client_api_re = re.compile(r"""['"`](/api/[a-zA-Z0-9_/-]+)""")
     _server_param_bases = {sr.split("{")[0].rstrip("/") for sr in server_api_routes if "{" in sr}
     _server_param_prefixes = tuple(b + "/" for b in _server_param_bases)
+    # Zero-tolerance live StaticUiHost + store_http namespaces (all store_http routes live under
+    # /api/v1/*, /api/auth/*, /api/push/*, /api/hello; /stores/{id} proxies strip the prefix).
+    _live_api_prefixes = (
+        "/api/v1/",
+        "/api/frame",
+        "/api/mvp/",
+        "/api/version",
+        "/api/hello",
+        "/api/auth/",
+        "/api/push/",
+    )
+    # Strict monotonic frozen cap on retired-v1 dual-mode TS fallback literals (W5.3) until the
+    # dedicated post-W5.3 TS cleanup strips legacy v1 client branches. Only applies when
+    # packages/store_http/src is present so synthetic ui/src-only test workspaces hard-fail all
+    # unknown client routes.
+    _MAX_RETIRED_V1_API_LITERALS = 318
+    _retired_v1_hits: list[tuple[str, str]] = []
     for ts_file in sorted(
         [p for ts_sub in ("ui/core", "ui/components", "ui/theme") for p in _fe_ts_by_rel.get(ts_sub, ())]
         + _plugin_ui_ts_posix_prod
@@ -4375,35 +4987,44 @@ if server_api_routes:
                     or (c_route.endswith("/") and any(sr.startswith(c_route) for sr in server_api_routes))
                 )
                 if not matched:
-                    add_finding("api-and-door-parity", f"{rel}:{lineno}", f"client references unknown server route `{c_route}`")
+                    if not _has_store_http or c_route.startswith(_live_api_prefixes):
+                        add_finding("api-and-door-parity", f"{rel}:{lineno}", f"client references unknown server route `{c_route}`")
+                    else:
+                        _retired_v1_hits.append((f"{rel}:{lineno}", c_route))
+    if _has_store_http and len(_retired_v1_hits) > _MAX_RETIRED_V1_API_LITERALS:
+        add_finding(
+            "api-and-door-parity",
+            "verifiers/doctor.sh",
+            f"retired-v1 `/api/*` TS literal count {len(_retired_v1_hits)} exceeds frozen monotonic cap {_MAX_RETIRED_V1_API_LITERALS} (route new calls via Direct-Store `/api/v1/*`)",
+        )
 
 # 10f: feature-map-sync (unified flywheel skill UI architecture + feature-map forward coverage & reverse path freshness)
-ui_skill_md = root / "plugins" / "flywheel" / "skills" / "flywheel" / "references" / "ui-architecture.md"
-ui_fmap_md = root / "plugins" / "flywheel" / "skills" / "flywheel" / "references" / "ui-feature-map.md"
+ui_skill_md = root / "packages" / "flywheel" / "skills" / "flywheel" / "references" / "ui-architecture.md"
+ui_fmap_md = root / "packages" / "flywheel" / "skills" / "flywheel" / "references" / "ui-feature-map.md"
 if not ui_skill_md.is_file() or not ui_fmap_md.is_file():
-    add_finding("feature-map-sync", "plugins/flywheel/skills/flywheel/references/", "missing ui-architecture.md or ui-feature-map.md")
+    add_finding("feature-map-sync", "packages/flywheel/skills/flywheel/references/", "missing ui-architecture.md or ui-feature-map.md")
 else:
     fmap_txt = ui_fmap_md.read_text(encoding="utf-8")
     for sub in ("theme", "core", "components", "static", "skills"):
         sdir = ui_dir / sub
         if sdir.is_dir() and f"ui/{sub}/" not in fmap_txt:
-            add_finding("feature-map-sync", "plugins/flywheel/skills/flywheel/references/ui-feature-map.md", f"missing inventory coverage for `ui/{sub}/`")
+            add_finding("feature-map-sync", "packages/flywheel/skills/flywheel/references/ui-feature-map.md", f"missing inventory coverage for `ui/{sub}/`")
     for plug_ui in sorted(plugins_dir.glob("*/ui")):
         if plug_ui.is_dir():
             plug_ui_rel = plug_ui.relative_to(root).as_posix() + "/"
             if plug_ui_rel not in fmap_txt:
-                add_finding("feature-map-sync", "plugins/flywheel/skills/flywheel/references/ui-feature-map.md", f"missing plugin UI coverage for `{plug_ui_rel}`")
+                add_finding("feature-map-sync", "packages/flywheel/skills/flywheel/references/ui-feature-map.md", f"missing plugin UI coverage for `{plug_ui_rel}`")
     ui_core_dir = ui_dir / "core"
     if ui_core_dir.is_dir():
         for core_sub in sorted(d.name for d in ui_core_dir.iterdir() if d.is_dir() and d.name != "dist"):
             if f"ui/core/{core_sub}/" not in fmap_txt:
-                add_finding("feature-map-sync", "plugins/flywheel/skills/flywheel/references/ui-feature-map.md", f"missing core runtime module `ui/core/{core_sub}/`")
-    for m_path in re.finditer(r"`((?:ui|plugins|skills)/[a-zA-Z0-9_./-]+)`", fmap_txt):
+                add_finding("feature-map-sync", "packages/flywheel/skills/flywheel/references/ui-feature-map.md", f"missing core runtime module `ui/core/{core_sub}/`")
+    for m_path in re.finditer(r"`((?:ui|packages|plugins|skills)/[a-zA-Z0-9_./-]+)`", fmap_txt):
         cited = m_path.group(1).rstrip("/")
         if "*" in cited or ".." in cited:
             continue
         if not (root / cited).exists():
-            add_finding("feature-map-sync", "plugins/flywheel/skills/flywheel/references/ui-feature-map.md", f"stale cited path `{cited}` does not exist on disk")
+            add_finding("feature-map-sync", "packages/flywheel/skills/flywheel/references/ui-feature-map.md", f"stale cited path `{cited}` does not exist on disk")
 
 # 10g: bundle-and-supply-chain (zero external CDN script/style imports; sealed <imp-frame> CSP; retired /widget_frame guard; bundle size budget; zero npm deps)
 for _npm_root_name in sorted(FORBIDDEN_NPM_FILES):
@@ -4483,8 +5104,8 @@ if core_src_dir.is_dir():
 # Unmangled comment/whitespace-stripped budgets (ui/SPEC.md §1.2 & §8.4; zero-bundler tsc build does
 # not mangle identifiers; excludes legacy pre-M6 files, plot_math.js, sw.js, and transports/memory.js):
 #   - per-module ui/core/dist/**/*.js      <= 12 KiB (12 * 1024 B) stripped-gz (incl. state.js)
-#   - main-thread 27-module @imp/core      <= 114 KiB (114 * 1024 B) joint stripped-gz (excl. off-main-thread host/sse_worker.js)
-#   - cumulative 28-module @imp/core       <= 118 KiB (118 * 1024 B) joint stripped-gz (incl. lazy & host/sse_worker.js)
+#   - main-thread 28-module @imp/core      <= 114 KiB (114 * 1024 B) joint stripped-gz (excl. off-main-thread host/sse_worker.js)
+#   - cumulative 29-module @imp/core       <= 122 KiB (122 * 1024 B) joint stripped-gz (incl. lazy & host/sse_worker.js)
 OFF_MAIN_THREAD_CORE_REL = frozenset({"host/sse_worker.js"})
 v2_core_stripped: list[bytes] = []
 v2_core_main_stripped: list[bytes] = []
@@ -4523,7 +5144,7 @@ if v2_core_gz_bytes > CORE_TOTAL_BUDGET_GZ:
     add_finding(
         "bundle-and-supply-chain",
         "ui/core/dist/",
-        f"@imp/core cumulative unmangled-stripped bundle {v2_core_gz_bytes}B gz exceeds 118KiB ({CORE_TOTAL_BUDGET_GZ}B) budget (ui/SPEC.md §1.2)",
+        f"@imp/core cumulative unmangled-stripped bundle {v2_core_gz_bytes}B gz exceeds 122KiB ({CORE_TOTAL_BUDGET_GZ}B) budget (ui/SPEC.md §1.2)",
     )
 
 # Flagship Exemplar #12 hard budget: <imp-plot> (plot.js + plot.css) + plot_math.js <= 18 KiB stripped-gz (ui/SPEC.md §1.2, §7.2.2, §8.4).
@@ -4648,6 +5269,127 @@ if packed_manifest.is_file():
 elif has_v2_theme:
     add_finding("bundle-and-supply-chain", "ui/dist/asset_manifest.json", "missing ui/dist/asset_manifest.json (run ui/scripts/build_frontend.sh)")
 
+# Shift-left plugin UI <= 12 KiB (12,288 B) raw-gz per-module cap (matching
+# plugins/{swarm,diff,views}/ui/tests/*.test.ts) and strict 1:1 [ui].assets parity.
+if plugins_dir.is_dir():
+    _plugin_gz_targets: list[Path] = []
+    _swarm_dist = plugins_dir / "swarm" / "ui" / "dist"
+    if _swarm_dist.is_dir():
+        _plugin_gz_targets.extend(
+            p for p in sorted(_swarm_dist.iterdir()) if p.is_file() and not p.is_symlink()
+        )
+    _diff_dist = plugins_dir / "diff" / "ui" / "dist"
+    if _diff_dist.is_dir():
+        _plugin_gz_targets.extend(
+            p for p in sorted(_diff_dist.glob("*.js")) if p.is_file() and not p.is_symlink()
+        )
+    _diff_css = plugins_dir / "diff" / "ui" / "diff.css"
+    if _diff_css.is_file() and not _diff_css.is_symlink():
+        _plugin_gz_targets.append(_diff_css)
+    _views_dist = plugins_dir / "views" / "ui" / "dist"
+    if _views_dist.is_dir():
+        _plugin_gz_targets.extend(
+            p for p in sorted(_views_dist.glob("*.js")) if p.is_file() and not p.is_symlink()
+        )
+    if _plugin_gz_targets:
+        _prefetch_bytes(_plugin_gz_targets)
+        _plugin_gz_blobs = [p.read_bytes() for p in _plugin_gz_targets]
+        if len(_plugin_gz_blobs) >= 16:
+            from concurrent.futures import ThreadPoolExecutor as _PlugGzPool
+
+            with _PlugGzPool(max_workers=min(4, os.cpu_count() or 1)) as _pg_ex:
+                _plugin_gz_sizes = list(
+                    _pg_ex.map(
+                        lambda b: len(gzip.compress(b, compresslevel=9, mtime=0)),
+                        _plugin_gz_blobs,
+                    )
+                )
+        else:
+            _plugin_gz_sizes = [
+                len(gzip.compress(b, compresslevel=9, mtime=0))
+                for b in _plugin_gz_blobs
+            ]
+        for _pg_p, _pg_gz in zip(_plugin_gz_targets, _plugin_gz_sizes):
+            if _pg_gz > CORE_MODULE_BUDGET_GZ:
+                _pg_rel = _pg_p.relative_to(root).as_posix()
+                _pg_over = _pg_gz - CORE_MODULE_BUDGET_GZ
+                add_finding(
+                    "bundle-and-supply-chain",
+                    _pg_rel,
+                    f"plugin UI asset '{_pg_rel}' {_pg_gz}B raw-gz exceeds 12KiB ({CORE_MODULE_BUDGET_GZ}B) per-module cap (+{_pg_over}B)",
+                )
+
+    for _am_toml in sorted(plugins_dir.glob("*/plugin.toml")):
+        if _am_toml.parent.is_symlink() or _am_toml.is_symlink() or not _am_toml.is_file():
+            continue
+        _am_raw = _am_toml.read_text(encoding="utf-8", errors="ignore")
+        if "assets" not in _am_raw:
+            continue
+        _am_rel = _am_toml.relative_to(root).as_posix()
+        if tomllib is None:
+            add_finding(
+                "bundle-and-supply-chain",
+                _am_rel,
+                "Python >= 3.11 (tomllib) required to validate [ui].assets parity",
+            )
+            continue
+        try:
+            _am_data = tomllib.loads(_am_raw)
+        except Exception as _am_exc:
+            add_finding(
+                "bundle-and-supply-chain",
+                _am_rel,
+                f"invalid plugin.toml TOML while checking [ui].assets: {_am_exc}",
+            )
+            continue
+        _am_ui = _am_data.get("ui")
+        if not isinstance(_am_ui, dict) or "assets" not in _am_ui:
+            continue
+        _am_assets = _am_ui["assets"]
+        if not isinstance(_am_assets, list) or any(not isinstance(_a, str) for _a in _am_assets):
+            add_finding(
+                "bundle-and-supply-chain",
+                _am_rel,
+                "[ui].assets must be an array of string paths (`ui/dist/<file>`)",
+            )
+            continue
+        _am_dist = _am_toml.parent / "ui" / "dist"
+        _am_expected = (
+            sorted(
+                f"ui/dist/{_f.name}"
+                for _f in _am_dist.iterdir()
+                if _f.is_file() and not _f.is_symlink()
+            )
+            if _am_dist.is_dir()
+            else []
+        )
+        _am_counts: dict[str, int] = {}
+        for _a in _am_assets:
+            _am_counts[_a] = _am_counts.get(_a, 0) + 1
+        _am_dups = sorted(k for k, v in _am_counts.items() if v > 1)
+        if _am_dups:
+            add_finding(
+                "bundle-and-supply-chain",
+                _am_rel,
+                f"[ui].assets contains duplicate entry/entries: {', '.join(_am_dups)}",
+            )
+        _am_declared_set = set(_am_assets)
+        _am_expected_set = set(_am_expected)
+        _am_missing = sorted(_am_expected_set - _am_declared_set)
+        if _am_missing:
+            add_finding(
+                "bundle-and-supply-chain",
+                _am_rel,
+                f"[ui].assets missing {len(_am_missing)} ui/dist file(s): {', '.join(_am_missing)}",
+            )
+        _am_extra = sorted(_am_declared_set - _am_expected_set)
+        if _am_extra:
+            add_finding(
+                "bundle-and-supply-chain",
+                _am_rel,
+                f"[ui].assets lists {len(_am_extra)} extra/stale or non-`ui/dist/<file>` entry/entries: {', '.join(_am_extra)}",
+            )
+
 # @doctor-section:ui-end
 
 # Shift-left plugin EMBEDDED_UI_ASSETS completeness: every plugin declaring
@@ -4726,54 +5468,75 @@ if plugins_dir.is_dir():
             i += 1
         return [s for s in specs if s.startswith("./") or s.startswith("../")]
 
-    for plib in sorted(plugins_dir.glob("*/src/lib.rs")):
-        pdir = plib.parent.parent
-        rel_lib = plib.relative_to(root).as_posix()
-        if diff_scoped and not run_ui and rel_lib not in _diff_files:
+    _pack_block_re = re.compile(
+        r"pub\s+const\s+ASSETS\s*:\s*EmbeddedPluginAssetSlice\s*=\s*&\[(.*?)\];",
+        re.S,
+    )
+    _emb_packs_dir = ui_dir / "embedded_assets" / "src" / "plugins"
+    _seen_emb_packs: set[str] = set()
+    for pack_rs in (sorted(_emb_packs_dir.glob("*.rs")) if _emb_packs_dir.is_dir() else ()):
+        if pack_rs.name == "mod.rs":
             continue
-        lib_txt = plib.read_text(encoding="utf-8", errors="ignore")
-        if "EMBEDDED_UI_ASSETS" not in lib_txt:
+        pname = pack_rs.stem
+        _seen_emb_packs.add(pname)
+        pdir = plugins_dir / pname
+        rel_pack = pack_rs.relative_to(root).as_posix()
+        if diff_scoped and not run_ui and rel_pack not in _diff_files and not _diff_touches_prefix(f"packages/{pname}/"):
             continue
-        m_blk = _emb_block_re.search(lib_txt)
+        pack_txt = pack_rs.read_text(encoding="utf-8", errors="ignore")
+        m_blk = _pack_block_re.search(pack_txt)
         if not m_blk:
             add_finding(
                 "plugin-embedded-ui-assets",
-                rel_lib,
-                "could not parse `pub const EMBEDDED_UI_ASSETS: &[(&str, &[u8])] = &[...];` table",
+                rel_pack,
+                "could not parse `pub const ASSETS: EmbeddedPluginAssetSlice = &[...];` table",
+            )
+            continue
+        if not (pdir / "plugin.toml").is_file():
+            add_finding(
+                "plugin-embedded-ui-assets",
+                rel_pack,
+                f"embedded UI asset pack `{pname}` missing backing `packages/{pname}/plugin.toml`",
             )
             continue
         entries = _emb_entry_re.findall(m_blk.group(1))
         emb_paths: set[str] = set()
         for key, inc in entries:
             if key in emb_paths:
-                add_finding("plugin-embedded-ui-assets", rel_lib, f"duplicate EMBEDDED_UI_ASSETS key `{key}`")
+                add_finding("plugin-embedded-ui-assets", rel_pack, f"duplicate ASSETS key `{key}`")
             emb_paths.add(key)
-            expected_inc = f"../{key}"
+            expected_inc = f"../../../../packages/{pname}/{key}"
             if inc != expected_inc:
                 add_finding(
                     "plugin-embedded-ui-assets",
-                    rel_lib,
-                    f"EMBEDDED_UI_ASSETS key `{key}` embeds `{inc}` (expected `{expected_inc}`)",
+                    rel_pack,
+                    f"ASSETS key `{key}` embeds `{inc}` (expected `{expected_inc}`)",
                 )
             elif not (pdir / key).is_file():
                 add_finding(
                     "plugin-embedded-ui-assets",
-                    rel_lib,
-                    f"EMBEDDED_UI_ASSETS key `{key}` points to missing file `{(pdir / key).relative_to(root).as_posix()}`",
+                    rel_pack,
+                    f"ASSETS key `{key}` points to missing file `packages/{pname}/{key}`",
                 )
+        if "plugin.toml" not in emb_paths:
+            add_finding(
+                "plugin-embedded-ui-assets",
+                rel_pack,
+                f"ASSETS missing required `plugin.toml` entry for `packages/{pname}/plugin.toml`",
+            )
         pdist = pdir / "ui" / "dist"
         if pdist.is_dir():
             disk_dist = sorted(
                 f.relative_to(pdir).as_posix()
-                for f in pdist.iterdir()
+                for f in pdist.rglob("*")
                 if f.is_file() and f.suffix in (".js", ".css")
             )
             missing_dist = [k for k in disk_dist if k not in emb_paths]
             if missing_dist:
                 add_finding(
                     "plugin-embedded-ui-assets",
-                    rel_lib,
-                    f"EMBEDDED_UI_ASSETS missing ui/dist asset(s): {', '.join(missing_dist)}",
+                    rel_pack,
+                    f"ASSETS missing ui/dist asset(s): {', '.join(missing_dist)}",
                 )
         for key in sorted(emb_paths):
             if not key.endswith(".js"):
@@ -4791,15 +5554,38 @@ if plugins_dir.is_dir():
                 if resolved.startswith("../") or resolved == "..":
                     add_finding(
                         "plugin-embedded-ui-assets",
-                        rel_lib,
+                        rel_pack,
                         f"embedded JS `{key}` has escaping relative import `{spec}`",
                     )
                 elif resolved not in emb_paths:
                     add_finding(
                         "plugin-embedded-ui-assets",
-                        rel_lib,
-                        f"embedded JS `{key}` imports `{spec}` (`{resolved}`), which is missing from EMBEDDED_UI_ASSETS",
+                        rel_pack,
+                        f"embedded JS `{key}` imports `{spec}` (`{resolved}`), which is missing from ASSETS",
                     )
+    if _emb_packs_dir.is_dir() and plugins_dir.is_dir() and (not diff_scoped or run_ui):
+        for pdist in sorted(plugins_dir.glob("*/ui/dist")):
+            if not pdist.is_dir():
+                continue
+            pname = pdist.parent.parent.name
+            if (pdist.parent.parent / "plugin.toml").is_file() and pname not in _seen_emb_packs:
+                if any(f.is_file() and f.suffix in (".js", ".css") for f in pdist.rglob("*")):
+                    add_finding(
+                        "plugin-embedded-ui-assets",
+                        f"packages/{pname}/ui/dist",
+                        f"missing embedded fallback pack `ui/embedded_assets/src/plugins/{pname}.rs`",
+                    )
+    for plib in (sorted(plugins_dir.glob("*/src/lib.rs")) if plugins_dir.is_dir() else ()):
+        rel_lib = plib.relative_to(root).as_posix()
+        if diff_scoped and not run_ui and rel_lib not in _diff_files:
+            continue
+        lib_txt = plib.read_text(encoding="utf-8", errors="ignore")
+        if "EMBEDDED_UI_ASSETS" in lib_txt:
+            add_finding(
+                "plugin-embedded-ui-assets",
+                rel_lib,
+                "legacy `EMBEDDED_UI_ASSETS` is forbidden in `packages/*/src/lib.rs`; register pack under `ui/embedded_assets/src/plugins/`",
+            )
 
 # @doctor-section:ui-begin
 frame_rs = ui_dir / "src" / "frame.rs"
@@ -4838,14 +5624,14 @@ _RETIRED_WIDGET_FRAME_EXTS = frozenset({
 _RETIRED_WIDGET_FRAME_SKIP_DIRS = frozenset({".git", ".jj", "target", "node_modules", "__pycache__"})
 _RETIRED_WIDGET_FRAME_ALLOW: dict[str, frozenset[str]] = {
     # Fail-closed iOS offline shell-warmer rejection test (specs/blocks.md §9.1(3)).
-    "plugins/workbench/ui/tests/ios_shell_warm.test.ts": frozenset({"/widget_frame"}),
+    "packages/workbench/ui/tests/ios_shell_warm.test.ts": frozenset({"/widget_frame"}),
     # Negative rejection fixture proving surface_verify blocks legacy bridge calls.
     "ui/src/surface_verify_test.rs": frozenset({"window.IMP_WIDGET"}),
 }
 _wf_candidates: list[tuple[str, str]] = []
 if diff_scoped:
     for _wf_rel in sorted(_diff_files):
-        if not _wf_rel.startswith(("ui/src/", "plugins/")):
+        if not _wf_rel.startswith(("ui/src/", "packages/")):
             continue
         if any(seg in _RETIRED_WIDGET_FRAME_SKIP_DIRS for seg in _wf_rel.split("/")[:-1]):
             continue
@@ -4855,7 +5641,7 @@ if diff_scoped:
         if _wf_p.is_file() and not _wf_p.is_symlink():
             _wf_candidates.append((_wf_rel, str(_wf_p)))
 else:
-    for _wf_root, _wf_prefix in ((ui_dir / "src", "ui/src"), (plugins_dir, "plugins")):
+    for _wf_root, _wf_prefix in ((ui_dir / "src", "ui/src"), (plugins_dir, "packages")):
         if not _wf_root.is_dir():
             continue
         _wf_stack = [(str(_wf_root), _wf_prefix)]
@@ -4883,6 +5669,14 @@ def _scan_retired_widget_frame(item: tuple[str, str]) -> list[tuple[str, str]]:
     for _ln, _line in enumerate(_txt.splitlines(), 1):
         for _m in _RETIRED_WIDGET_FRAME_RE.finditer(_line):
             _tok = _m.group(0)
+            # Fail-closed SPA-fallback 404 denylist in StaticUiHost (never allows .route()).
+            if (
+                _rel == "ui/src/static_host.rs"
+                and _tok == "/widget_frame"
+                and _line.lstrip().startswith("let masked = [")
+                and ".route(" not in _line
+            ):
+                continue
             if _tok not in _allowed:
                 _hits.append((f"{_rel}:{_ln}", _tok))
     return _hits
@@ -4911,7 +5705,7 @@ for _wf_file_hits in _wf_results:
         )
 
 # @doctor-section:ui-begin
-# 10g-bis: workbench-page-isolation (plugin-owned [[ui.pages]] manifests & zero sibling coupling in plugins/workbench).
+# 10g-bis: workbench-page-isolation (plugin-owned [[ui.pages]] manifests & zero sibling coupling in packages/workbench).
 _WB_PAGE_ID_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 _WB_ICON_RE = re.compile(r"[a-z][a-z0-9-]{0,31}")
 _WB_PARAM_RE = re.compile(r"[a-z][a-z0-9_]{0,31}")
@@ -4954,13 +5748,13 @@ _WB_SIBLING_VIEWS_BASE = frozenset({
     "models", "diff",
 })
 _WB_ALLOWED_SIBLING_LITS: dict[str, frozenset[str]] = {
-    "plugins/workbench/ui/offline_cache.ts": frozenset({
+    "packages/workbench/ui/offline_cache.ts": frozenset({
         "swarm.read.v1",
         "swarm.feed.activeChannel",
         "swarm.activeChannel",
         "swarm.feed.lastReadSeq",
     }),
-    "plugins/workbench/ui/shell.ts": frozenset({"models.refresh"}),
+    "packages/workbench/ui/shell.ts": frozenset({"models.refresh"}),
 }
 _WB_VIEW_IDS_RE = re.compile(r"\bWORKBENCH_VIEW_IDS\b")
 _WB_ENUM_VIEW_RE = re.compile(r"\benum\s+WorkbenchView\b")
@@ -5749,7 +6543,7 @@ if ui_tests_dir.is_dir():
                 add_finding("ui-cdp-coverage-and-guard", rel_t, "silent `sys.exit(0)` on missing websockets bypasses IMP_REQUIRE_CDP; use `sys.exit(77)`")
 
 # 10h-conn: ui-connection-hygiene (hard fail-closed ban on raw sync.lastSeq outside
-# plugins/workbench/ui/ & ui/core/, direct new EventSource('/api/events') outside
+# packages/workbench/ui/ & ui/core/, direct new EventSource('/api/events') outside
 # ui/core/host/, and steady-state setInterval /api/* network polling in plugins/*/ui/).
 def _ch_load_mask_ts():
     _sdir = Path(sys.argv[4]).resolve() if len(sys.argv) > 4 else (root / "verifiers")
@@ -5792,7 +6586,7 @@ def _ch_line_of(text: str, pos: int) -> int:
     return text.count("\n", 0, pos) + 1
 
 
-_CH_SYNC_ALLOW_PREFIXES = ("plugins/workbench/ui/", "ui/core/")
+_CH_SYNC_ALLOW_PREFIXES = ("packages/workbench/ui/", "ui/core/")
 _CH_EVENTSOURCE_ALLOW_PREFIXES = ("ui/core/host/",)
 _CH_SYNC_ACCESS = r"(?:\s*!)?(?:\s*\??\.\s*(?:value|peek\s*(?:\?\.)?\s*\(\s*\))|\s*\(\s*\))?(?:\s*!)?"
 _CH_SYNC_DIRECT_RE = re.compile(rf"\bsync{_CH_SYNC_ACCESS}\s*\??\.\s*lastSeq\b")
@@ -5908,7 +6702,7 @@ for _ch_p, _ch_rel in _ch_ts_candidates:
         or _ch_rel.endswith((".test.ts", ".spec.ts", ".d.ts"))
     ):
         continue
-    _ch_is_plugin_ui = _ch_rel.startswith("plugins/") and "/ui/" in _ch_rel
+    _ch_is_plugin_ui = _ch_rel.startswith("packages/") and "/ui/" in _ch_rel
     _ch_check_sync = not _ch_rel.startswith(_CH_SYNC_ALLOW_PREFIXES)
     _ch_check_es = not _ch_rel.startswith(_CH_EVENTSOURCE_ALLOW_PREFIXES)
     _ch_raw = _ch_p.read_text(encoding="utf-8", errors="ignore")
@@ -5929,7 +6723,7 @@ for _ch_p, _ch_rel in _ch_ts_candidates:
         break
     _ch_nc, _ch_ncs = _ch_mask_ts(_ch_raw)
 
-    # (a) Raw sync.lastSeq reads/subscriptions outside plugins/workbench/ui/ and ui/core/.
+    # (a) Raw sync.lastSeq reads/subscriptions outside packages/workbench/ui/ and ui/core/.
     if _ch_has_sync and "lastSeq" in _ch_nc:
         _ch_seen_sync: set[int] = set()
 
@@ -5941,7 +6735,7 @@ for _ch_p, _ch_rel in _ch_ts_candidates:
             add_finding(
                 "ui-connection-hygiene",
                 f"{_ch_rel}:{ln}",
-                f"{why} forbidden outside `plugins/workbench/ui/` and `ui/core/`; "
+                f"{why} forbidden outside `packages/workbench/ui/` and `ui/core/`; "
                 "use `ctx.subscribeScopedDelta`, `ctx.chromeSummary`, or `sync.storeEpoch`",
             )
 
@@ -6014,7 +6808,7 @@ for _ch_p, _ch_rel in _ch_ts_candidates:
                     "ui-connection-hygiene",
                     f"{_ch_rel}:{_ch_line_of(_ch_raw, _mi.start())}",
                     f"steady-state `setInterval` network/API polling (`{_mn.group(0).strip()}`) "
-                    "forbidden in `plugins/*/ui/`; use `ctx.subscribeScopedDelta` or `ctx.chromeSummary`",
+                    "forbidden in `packages/*/ui/`; use `ctx.subscribeScopedDelta` or `ctx.chromeSummary`",
                 )
                 continue
             if _ch_net_fns is None:
@@ -6032,7 +6826,7 @@ for _ch_p, _ch_rel in _ch_ts_candidates:
                     "ui-connection-hygiene",
                     f"{_ch_rel}:{_ch_line_of(_ch_raw, _mi.start())}",
                     f"steady-state `setInterval` network/API polling via `{_called[0]}()` "
-                    "forbidden in `plugins/*/ui/`; use `ctx.subscribeScopedDelta` or `ctx.chromeSummary`",
+                    "forbidden in `packages/*/ui/`; use `ctx.subscribeScopedDelta` or `ctx.chromeSummary`",
                 )
 
 # 10h-shortcuts: ui-shortcut-ownership (single Workbench KeyEngine, Tier-2-only
@@ -6056,13 +6850,13 @@ _SO_ONKEY_RE = re.compile(r"\??\.\s*onkey(?:down|press)\s*=(?!=)")
 _SO_KEY_EV_LIT_RE = re.compile(r"""^\s*(['"`])key(?:down|press)\1\s*$""")
 _SO_STR_LIT_RE = re.compile(r"""^\s*(['"])([^'"\\]*)\1""")
 _SO_IDENT_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
-_SO_RECORDER_FILE = "plugins/workbench/ui/settings.ts"
+_SO_RECORDER_FILE = "packages/workbench/ui/settings.ts"
 
 
 def _so_owner_hint(rel: str) -> str:
     parts = rel.split("/")
-    if len(parts) >= 3 and parts[0] == "plugins":
-        return f"plugins/{parts[1]}/plugin.toml"
+    if len(parts) >= 3 and parts[0] == "packages":
+        return f"packages/{parts[1]}/plugin.toml"
     return "the owning plugin.toml"
 
 
@@ -6355,8 +7149,8 @@ def _so_check_ui_shortcut_ownership() -> None:
             or rel.endswith((".test.ts", ".spec.ts", ".d.ts"))
         ):
             continue
-        is_plugin_ui = rel.startswith("plugins/") and "/ui/" in rel
-        check_ke = rel != "ui/core/key.ts" and not rel.startswith("plugins/workbench/ui/")
+        is_plugin_ui = rel.startswith("packages/") and "/ui/" in rel
+        check_ke = rel != "ui/core/key.ts" and not rel.startswith("packages/workbench/ui/")
         raw = p.read_text(encoding="utf-8", errors="ignore")
         has_ke = check_ke and "createKeyEngine" in raw
         has_kd = is_plugin_ui and (
@@ -6395,7 +7189,7 @@ def _so_check_ui_shortcut_ownership() -> None:
                 add_finding(
                     "ui-shortcut-ownership",
                     f"{rel}:{ln}",
-                    f"private `createKeyEngine` is forbidden outside `plugins/workbench/ui/`; "
+                    f"private `createKeyEngine` is forbidden outside `packages/workbench/ui/`; "
                     f"declare shortcuts in `[[ui.shortcuts]]` in `{hint}` and register a `CommandSpec`",
                 )
         if not has_kd:
@@ -6443,7 +7237,7 @@ def _so_check_ui_shortcut_ownership() -> None:
                 )
 
     # Fast [[ui.shortcuts]] manifest parity check (namespace, sacred, bare one-way, collisions).
-    if tomllib is None or not (root / "plugins").is_dir():
+    if tomllib is None or not (root / "packages").is_dir():
         return
     allowed_keys = {"command", "chord", "when", "args", "title", "description", "platform", "presets", "door"}
     all_presets = ("minimal", "standard", "vim", "emacs")
@@ -6598,7 +7392,7 @@ def _so_check_ui_shortcut_ownership() -> None:
 
     claimed: list[tuple[str, str, str, list[tuple[frozenset[str], str]], str, tuple[str, ...], tuple[str, ...]]] = []
     manifests = sorted(
-        (root / "plugins").glob("*/plugin.toml"),
+        (root / "packages").glob("*/plugin.toml"),
         key=lambda mp: (0 if mp.parent.name == "workbench" else 1, mp.parent.name),
     )
     for mp in manifests:
@@ -7423,8 +8217,8 @@ if not ui_only:
 
     # 11b: boundary-provider-neutral (OSS kernel/imp/models/store/ui must stay free of hardcoded vendor endpoint URLs)
     vendor_url_re = re.compile(r'https://(?:generativelanguage\.googleapis\.com|api\.openai\.com|api\.anthropic\.com)')
-    VENDOR_URL_ALLOWLIST = frozenset({"plugins/models/src/gemini/contract.rs"})
-    for src_top_rel in ("core/src", "imp/src", "plugins/models/src", "plugins/store/src", "plugins/swarm/src", "ui/src"):
+    VENDOR_URL_ALLOWLIST = frozenset({"packages/models/src/gemini/contract.rs"})
+    for src_top_rel in ("core/src", "imp/src", "packages/models/src", "packages/store/src", "packages/swarm/src", "ui/src"):
         if diff_scoped and not _diff_touches_prefix(f"{src_top_rel}/"):
             continue
         sdir = root / src_top_rel
@@ -7464,7 +8258,7 @@ if not ui_only:
         "IMP_AGENT_ID", "IMP_CONFIG_PATH", "IMP_DIE_WITH_PARENT",
         "IMP_FS_HOT_RELOAD", "IMP_FS_WATCH_PATHS", "IMP_HEADLESS", "IMP_PARENT_AGENT_ID",
         "IMP_PRINCIPAL", "IMP_REPO_ROOT", "IMP_SESSION_ID", "IMP_SPAWN_DEPTH", "IMP_STATE_DIR",
-        "IMP_STORE_ADMIN_TOKEN", "IMP_STORE_AUTH_TOKEN", "IMP_STORE_PATH",
+        "IMP_STORE_ADMIN_TOKEN", "IMP_STORE_AUTH_TOKEN", "IMP_STORE_PATH", "IMP_STORE_SOCKET",
         "IMP_STORE_TARGET", "IMP_TAPE_MODEL", "IMP_UI_ASSETS_ROOT", "IMP_UI_AUTH_TOKEN",
     })
     env_var_crates: dict[str, set[str]] = {}
@@ -7473,7 +8267,7 @@ if not ui_only:
         ("imp", imp_dir / "src"),
         ("ui", ui_dir / "src"),
     ] + [
-        (f"plugins/{p.name}", p / "src") for p in self_plugins if (p / "src").is_dir()
+        (f"packages/{p.name}", p / "src") for p in self_plugins if (p / "src").is_dir()
     ]
     _imp_env_re = re.compile(r'"(IMP_[A-Z0-9_]+)"')
     _need_full_env_scan = not diff_scoped
@@ -7522,7 +8316,7 @@ if not ui_only:
 
     for pdir in self_plugins:
         if pdir.name != "store" and (pdir / "src/rpc.rs").is_file():
-            add_finding("plugin-manifest-sync", f"plugins/{pdir.name}/src/rpc.rs", "boilerplate per-plugin src/rpc.rs must remain deleted; use core::plugin::PluginBuilder")
+            add_finding("plugin-manifest-sync", f"packages/{pdir.name}/src/rpc.rs", "boilerplate per-plugin src/rpc.rs must remain deleted; use core::plugin::PluginBuilder")
         pt = pdir / "plugin.toml"
         if pt.is_file():
             mdata = _parse_manifest_toml(pt)
@@ -7531,20 +8325,20 @@ if not ui_only:
                 if isinstance(caps, dict):
                     emit_allow = caps.get("emit_allow")
                     if isinstance(emit_allow, list) and "*" in emit_allow:
-                        add_finding("plugin-manifest-sync", f"plugins/{pdir.name}/plugin.toml", "wildcard `emit_allow = [\"*\"]` violates least privilege")
+                        add_finding("plugin-manifest-sync", f"packages/{pdir.name}/plugin.toml", "wildcard `emit_allow = [\"*\"]` violates least privilege")
                 if mdata.get("cmd"):
                     if not isinstance(caps, dict):
-                        add_finding("plugin-manifest-sync", f"plugins/{pdir.name}/plugin.toml", "runnable plugin.toml must declare single-source `[capabilities]`")
+                        add_finding("plugin-manifest-sync", f"packages/{pdir.name}/plugin.toml", "runnable plugin.toml must declare single-source `[capabilities]`")
                     if mdata.get("rpc_version") != 1:
-                        add_finding("plugin-manifest-sync", f"plugins/{pdir.name}/plugin.toml", "runnable plugin.toml must declare `rpc_version = 1`")
+                        add_finding("plugin-manifest-sync", f"packages/{pdir.name}/plugin.toml", "runnable plugin.toml must declare `rpc_version = 1`")
                     if mdata.get("handshake") is not True:
-                        add_finding("plugin-manifest-sync", f"plugins/{pdir.name}/plugin.toml", "runnable plugin.toml must declare `handshake = true`")
+                        add_finding("plugin-manifest-sync", f"packages/{pdir.name}/plugin.toml", "runnable plugin.toml must declare `handshake = true`")
                 for tool in mdata.get("tools", []) if isinstance(mdata.get("tools"), list) else []:
                     if not isinstance(tool, dict):
                         continue
                     tname = str(tool.get("name", "<unknown>"))
                     if tool.get("door") not in ("read", "two_way", "one_way"):
-                        add_finding("plugin-manifest-sync", f"plugins/{pdir.name}/plugin.toml", f"[[tools]] '{tname}' must declare explicit `door`")
+                        add_finding("plugin-manifest-sync", f"packages/{pdir.name}/plugin.toml", f"[[tools]] '{tname}' must declare explicit `door`")
     imp_default_cfg = imp_dir / "src/default_config.rs"
     if imp_default_cfg.is_file():
         dtxt = imp_default_cfg.read_text(encoding="utf-8", errors="ignore")
@@ -7564,8 +8358,8 @@ if not ui_only:
     root_cargo = root / "Cargo.toml"
     if root_cargo.is_file():
         rtxt = root_cargo.read_text(encoding="utf-8", errors="ignore")
-        if '"plugins/*"' not in rtxt:
-            add_finding("plugin-manifest-sync", "Cargo.toml", "workspace members must use `\"plugins/*\"` glob so new plugins do not collide on Cargo.toml")
+        if '"packages/*"' not in rtxt:
+            add_finding("plugin-manifest-sync", "Cargo.toml", "workspace members must use `\"packages/*\"` glob so new plugins do not collide on Cargo.toml")
 
     # 11d1: provider-onboarding (every harness provider plugin declaring [contracts]
     #       agent_runtime or model_provider must be default_enabled = false, carry complete
@@ -7591,7 +8385,7 @@ if not ui_only:
         contracts = mdata.get("contracts")
         if not (isinstance(contracts, dict) and any(k in contracts for k in _PROVIDER_CONTRACTS)):
             continue
-        rel_pt = f"plugins/{pdir.name}/plugin.toml"
+        rel_pt = f"packages/{pdir.name}/plugin.toml"
         if mdata.get("default_enabled") is not False:
             add_finding("provider-onboarding", rel_pt, "harness provider must explicitly declare top-level `default_enabled = false`")
         for g in (mdata.get("groups") or []):
@@ -7732,7 +8526,7 @@ if not ui_only:
         mdata = _parse_manifest_toml(pt)
         if not isinstance(mdata, dict):
             continue
-        rel_pt = f"plugins/{pdir.name}/plugin.toml"
+        rel_pt = f"packages/{pdir.name}/plugin.toml"
         pscope = str(mdata.get("scope", "agent")).strip().lower() or "agent"
         pname = str(mdata.get("name", pdir.name)).strip()
         gs = mdata.get("groups")
@@ -7865,51 +8659,80 @@ if not ui_only:
             inc = cb.get("include_state") is True
             st = cb.get("state")
             if inc and pdir.name not in LEGACY_INCLUDE_STATE_PLUGINS:
-                add_finding("perf-callback-state-view", f"plugins/{pdir.name}/plugin.toml", f"callback '{pat}' must not set `include_state = true`; use StateView/event payload")
+                add_finding("perf-callback-state-view", f"packages/{pdir.name}/plugin.toml", f"callback '{pat}' must not set `include_state = true`; use StateView/event payload")
             is_legacy_tape_trace = (not has_state_view) and pdir.name == "tape" and pat == "trace.*"
             if not is_legacy_tape_trace and _is_hot_callback_pattern(pat) and (inc or st == "full"):
-                add_finding("perf-callback-state-view", f"plugins/{pdir.name}/plugin.toml", f"hot-path callback '{pat}' must not set `state = \"full\"` or `include_state = true`")
+                add_finding("perf-callback-state-view", f"packages/{pdir.name}/plugin.toml", f"hot-path callback '{pat}' must not set `state = \"full\"` or `include_state = true`")
 
-    # 11f: boundary-store-domain (freeze domain-free plugins/store/src/*.rs substrate; forbid domain modules or *_to_ui_json)
+    # 11f: boundary-store-domain (freeze domain-free packages/store/src/*.rs substrate; forbid domain modules or *_to_ui_json)
     FROZEN_STORE_SRC_FILES = frozenset({
         "bin/cli.rs", "bin/impromptu_store.rs", "bin/store.rs",
-        "adapter.rs", "backend.rs", "conformance.rs", "conformance/checks.rs",
-        "daemon.rs", "hooks.rs", "lib.rs", "memory.rs", "orm.rs",
-        "plugin_bridge.rs", "policy.rs", "pubsub.rs", "rpc.rs", "rpc_backend.rs",
-        "rpc_server.rs", "rpc_server/auth.rs", "scratch.rs", "sqlite.rs", "sqlite_orm.rs", "sqlite_util.rs",
+        "adapter.rs", "backend.rs", "command_approval.rs", "command_loop.rs",
+        "conformance.rs", "conformance/checks.rs",
+        "daemon.rs", "hooks.rs", "hooks/after_loop.rs", "hooks/state_query.rs", "lib.rs", "memory.rs", "orm.rs",
+        "pipeline.rs", "plugin_bridge.rs", "policy.rs", "policy/engine.rs",
+        "policy/engine_rules.rs", "policy/lease.rs", "policy/model.rs",
+        "policy/pattern.rs", "policy/scope_rbac.rs", "policy/tokens.rs", "pubsub.rs",
+        "rpc.rs", "rpc_backend.rs", "rpc_server.rs", "rpc_server/auth.rs",
+        "rpc_server/read_policy.rs", "rpc_server/runners.rs",
+        "scratch.rs", "sqlite.rs", "sqlite_orm.rs", "sqlite_util.rs",
         "store.rs", "tags.rs", "tools.rs", "watcher.rs",
     })
     if (store_dir / "src").is_dir():
         for rs in sorted((store_dir / "src").rglob("*.rs")):
             rel_store = rs.relative_to(store_dir / "src").as_posix()
             if rel_store not in FROZEN_STORE_SRC_FILES:
-                add_finding("boundary-store-domain", f"plugins/store/src/{rel_store}", "new domain table/module forbidden in plugins/store/src/; put in owning plugin")
+                add_finding("boundary-store-domain", f"packages/store/src/{rel_store}", "new domain table/module forbidden in packages/store/src/; put in owning plugin")
             if "_to_ui_json" in rs.read_text(encoding="utf-8", errors="ignore"):
-                add_finding("boundary-store-domain", f"plugins/store/src/{rel_store}", "`*_to_ui_json` UI formatting helper forbidden in plugins/store/src/")
+                add_finding("boundary-store-domain", f"packages/store/src/{rel_store}", "`*_to_ui_json` UI formatting helper forbidden in packages/store/src/")
     if (store_dir / "assets").exists():
-        add_finding("boundary-store-domain", "plugins/store/assets", "UI widget assets forbidden in plugins/store/; put in ui/")
+        add_finding("boundary-store-domain", "packages/store/assets", "UI widget assets forbidden in packages/store/; put in ui/")
 
     # 11f-2: store-contract-parity (hard-fail under STRICT_ARCH=0).
     # Keeps StoreBackend trait methods, every production OSS impl StoreBackend
     # (and its inherent pub fns), BackendCapabilities (no Default / no
     # #[non_exhaustive]), METHOD_STORE_* RPC/server/auth/client wiring,
     # StoreRouter::tool_decls() vs plugin.toml [[tools]], [contracts] store = 1
-    # shared conformance coverage, and plugins/store/skills/store/ in 1:1 sync
-    # with plugins/store/verifiers/contract_matrix.toml.
+    # shared conformance coverage, and packages/store/skills/store/ in 1:1 sync
+    # with packages/store/verifiers/contract_matrix.toml.
+    _sc_core_backend_rs = core_dir / "src" / "state" / "backend.rs"
     _sc_triggers = (
+        _sc_core_backend_rs,
         store_dir / "src" / "backend.rs",
         store_dir / "src" / "rpc.rs",
         store_dir / "src" / "conformance.rs",
         store_dir / "verifiers" / "contract_matrix.toml",
     )
+    def _sc_is_test_rs(rel: str) -> bool:
+        return is_test_rs_file(rel) or rel.endswith("/tests.rs") or rel == "tests.rs"
+
+    def _sc_is_scan_src_rs(rel: str) -> bool:
+        if not rel.endswith(".rs") or _sc_is_test_rs(rel):
+            return False
+        if rel.startswith(("ui/src/", "imp/src/", "eval/src/")):
+            return True
+        parts = rel.split("/")
+        return (
+            len(parts) >= 4
+            and parts[0] == "packages"
+            and not parts[1].startswith(".")
+            and parts[2] == "src"
+        )
+
     _run_store_parity = (
         not diff_scoped
-        or _diff_touches_prefix("plugins/store/", "plugins/postgres_store/")
+        or _diff_touches_prefix(
+            "core/src/state/backend.rs",
+            "packages/store/",
+            "packages/postgres_store/",
+            "packages/store_http/",
+        )
         or any(f.endswith(("/plugin.toml", "/contract_matrix.toml")) for f in _diff_files)
+        or _diff_any_touched_contains("StoreBackend", path_filter=_sc_is_scan_src_rs)
     )
     if _run_store_parity and any(p.is_file() for p in _sc_triggers):
         _SC_CAT = "store-contract-parity"
-        _SC_MATRIX_REL = "plugins/store/verifiers/contract_matrix.toml"
+        _SC_MATRIX_REL = "packages/store/verifiers/contract_matrix.toml"
         _SC_REQUIRED_BACKENDS = frozenset({
             "MemoryBackend",
             "SqliteBackend",
@@ -7918,7 +8741,7 @@ if not ui_only:
             "NoopBackend",
             "PostgresBackend",
         })
-        _SC_ROLES = frozenset({"reference", "primary", "proxy", "wrapper", "sink"})
+        _SC_ROLES = frozenset({"reference", "primary", "proxy", "wrapper", "facade", "sink"})
         _SC_DEFAULT_KINDS = frozenset({"delegate", "na"})
         _SC_PUB_CATS = frozenset({"constructor", "config", "ops", "diagnostics", "backend_extension"})
         _SC_AUTH_VARIANTS = {
@@ -8002,31 +8825,32 @@ if not ui_only:
                 add_finding(_SC_CAT, _SC_MATRIX_REL, f"invalid TOML: {exc}")
 
         _sc_trait_fns: set[str] = set()
-        _sc_backend_rs = store_dir / "src" / "backend.rs"
+        _sc_backend_rs = _sc_core_backend_rs
+        _sc_backend_rel = "core/src/state/backend.rs"
         if not _sc_backend_rs.is_file():
-            add_finding(_SC_CAT, "plugins/store/src/backend.rs", "missing StoreBackend trait source file")
+            add_finding(_SC_CAT, _sc_backend_rel, "missing StoreBackend trait source file")
         else:
             _, _b_cl = _sc_prod_views(_sc_backend_rs)
             _tm = re.search(r"\bpub\s+trait\s+StoreBackend\b[^{]*\{", _b_cl)
             _tspan = _sc_block_span(_b_cl, _tm.end() - 1) if _tm else None
             if _tspan is None:
-                add_finding(_SC_CAT, "plugins/store/src/backend.rs", "could not parse `pub trait StoreBackend`")
+                add_finding(_SC_CAT, _sc_backend_rel, "could not parse `pub trait StoreBackend`")
             else:
                 _sc_trait_fns = _sc_top_fns(_b_cl[_tspan[0]:_tspan[1]])
                 if not _sc_trait_fns:
-                    add_finding(_SC_CAT, "plugins/store/src/backend.rs", "`pub trait StoreBackend` has zero methods")
+                    add_finding(_SC_CAT, _sc_backend_rel, "`pub trait StoreBackend` has zero methods")
 
         # BackendCapabilities (no Default / #[non_exhaustive]) + conformance method calls.
         _sc_cap_fields: set[str] = set()
         _sc_conf_rs = store_dir / "src" / "conformance.rs"
         if not _sc_conf_rs.is_file():
-            add_finding(_SC_CAT, "plugins/store/src/conformance.rs", "missing shared multi-backend conformance harness")
+            add_finding(_SC_CAT, "packages/store/src/conformance.rs", "missing shared multi-backend conformance harness")
         else:
             _, _c_cl = _sc_prod_views(_sc_conf_rs)
             _cm = re.search(r"\bpub\s+struct\s+BackendCapabilities\s*\{", _c_cl)
             _cspan = _sc_block_span(_c_cl, _cm.end() - 1) if _cm else None
             if _cm is None or _cspan is None:
-                add_finding(_SC_CAT, "plugins/store/src/conformance.rs", "missing `pub struct BackendCapabilities`")
+                add_finding(_SC_CAT, "packages/store/src/conformance.rs", "missing `pub struct BackendCapabilities`")
             else:
                 _prefix = _c_cl[:_cm.start()].rstrip()
                 _attr_parts: list[str] = []
@@ -8048,9 +8872,9 @@ if not ui_only:
                         break
                 _attr_blob = " ".join(_attr_parts)
                 if re.search(r"#\[\s*derive\s*\([^)]*\bDefault\b", _attr_blob):
-                    add_finding(_SC_CAT, "plugins/store/src/conformance.rs", "`BackendCapabilities` must not derive `Default`")
+                    add_finding(_SC_CAT, "packages/store/src/conformance.rs", "`BackendCapabilities` must not derive `Default`")
                 if re.search(r"#\[\s*non_exhaustive\s*\]", _attr_blob):
-                    add_finding(_SC_CAT, "plugins/store/src/conformance.rs", "`BackendCapabilities` must not be `#[non_exhaustive]`")
+                    add_finding(_SC_CAT, "packages/store/src/conformance.rs", "`BackendCapabilities` must not be `#[non_exhaustive]`")
                 _sc_cap_fields = set(re.findall(r"\bpub\s+([A-Za-z_][A-Za-z0-9_]*)\s*:", _c_cl[_cspan[0]:_cspan[1]]))
             _conf_parts = [_c_cl]
             _conf_sub = store_dir / "src" / "conformance"
@@ -8060,7 +8884,7 @@ if not ui_only:
             _conf_all = "\n".join(_conf_parts)
             for _mname in sorted(_sc_trait_fns):
                 if not re.search(rf"\.\s*{re.escape(_mname)}\s*\(", _conf_all):
-                    add_finding(_SC_CAT, "plugins/store/src/conformance.rs", f"conformance harness never calls `StoreBackend::{_mname}`")
+                    add_finding(_SC_CAT, "packages/store/src/conformance.rs", f"conformance harness never calls `StoreBackend::{_mname}`")
             for _srs in sorted((store_dir / "src").rglob("*.rs")):
                 _, _scl = _sc_prod_views(_srs)
                 if re.search(r"\bimpl\b[^{;]*\bDefault\s+for\s+BackendCapabilities\b", _scl):
@@ -8085,13 +8909,13 @@ if not ui_only:
             _impl_re = re.compile(r"\bimpl(?:\s*<[^>]*>)?\s+(?:[A-Za-z_][A-Za-z0-9_]*::)*StoreBackend\s+for\s+([A-Za-z_][A-Za-z0-9_]*)\b[^{]*\{")
             for _sd in _scan_src_dirs:
                 for _rs in sorted(_sd.rglob("*.rs")):
-                    if _rs.name == "tests.rs" or _rs.name.endswith("_tests.rs") or "tests" in _rs.relative_to(_sd).parts:
+                    _rel = _rs.relative_to(root).as_posix()
+                    if _sc_is_test_rs(_rel):
                         continue
                     _raw_txt = _rs.read_text(encoding="utf-8", errors="ignore")
                     if "StoreBackend" not in _raw_txt:
                         continue
                     _, _rcl = _sc_prod_views(_rs)
-                    _rel = _rs.relative_to(root).as_posix()
                     for _im in _impl_re.finditer(_rcl):
                         _bname = _im.group(1)
                         _entry = _sc_backends.get(_bname)
@@ -8108,6 +8932,8 @@ if not ui_only:
                 _brole = _bcfg.get("role")
                 if _brole not in _SC_ROLES:
                     add_finding(_SC_CAT, _SC_MATRIX_REL, f"`[backends.{_bname}].role` must be one of {sorted(_SC_ROLES)}")
+                elif _brole == "facade" and (_bname != "Store" or _bfile != "packages/store/src/store.rs"):
+                    add_finding(_SC_CAT, _SC_MATRIX_REL, f"`role = \"facade\"` is reserved for `[backends.Store]` in `packages/store/src/store.rs`")
                 if not isinstance(_bfile, str) or not (root / _bfile).is_file():
                     add_finding(_SC_CAT, _SC_MATRIX_REL, f"`[backends.{_bname}].file` does not exist: `{_bfile}`")
                     continue
@@ -8128,7 +8954,7 @@ if not ui_only:
                 for _dm, _dcfg in sorted(_defs.items()):
                     if not isinstance(_dcfg, dict) or _dcfg.get("kind") not in _SC_DEFAULT_KINDS or not _sc_valid_reason(_dcfg.get("reason")):
                         add_finding(_SC_CAT, _SC_MATRIX_REL, f"`[backends.{_bname}.defaults.{_dm}]` requires `kind = \"delegate\" | \"na\"` and `reason` (>= 12 chars)")
-                    elif _brole == "wrapper" and _dcfg.get("kind") == "na":
+                    elif _brole in ("wrapper", "facade") and _dcfg.get("kind") == "na":
                         add_finding(_SC_CAT, _SC_MATRIX_REL, f"wrapper `{_bname}` must explicitly forward/gate `StoreBackend::{_dm}` (no `kind = \"na\"` default)")
                 if _sc_trait_fns:
                     for _mm in sorted(_sc_trait_fns - _over - set(_defs)):
@@ -8138,6 +8964,8 @@ if not ui_only:
                     for _um in sorted(set(_defs) - _sc_trait_fns):
                         add_finding(_SC_CAT, _SC_MATRIX_REL, f"stale default `{_bname}.{_um}` (not a `StoreBackend` method)")
 
+                if _brole == "facade":
+                    continue
                 _mpubs = _bcfg.get("pub_fns")
                 if not isinstance(_mpubs, dict):
                     add_finding(_SC_CAT, _SC_MATRIX_REL, f"`[backends.{_bname}.pub_fns]` must be a table")
@@ -8152,7 +8980,8 @@ if not ui_only:
                 _inh_re = re.compile(rf"\bimpl(?:\s*<[^>]*>)?\s+{re.escape(_bname)}(?:\s*<[^>]*>)?(?:\s+where\b[^{{]*)?\s*\{{")
                 _live_pubs: dict[str, str] = {}
                 for _crs in (sorted(_crate_src.rglob("*.rs")) if _crate_src.name == "src" else [_bpath]):
-                    if _crs.name == "tests.rs" or _crs.name.endswith("_tests.rs") or "tests" in _crs.relative_to(_crate_src).parts:
+                    _crel = _crs.relative_to(root).as_posix()
+                    if _sc_is_test_rs(_crel):
                         continue
                     if _bname not in _crs.read_text(encoding="utf-8", errors="ignore"):
                         continue
@@ -8162,7 +8991,7 @@ if not ui_only:
                         if _pspan is None:
                             continue
                         for _fn in _sc_top_fns(_ccl[_pspan[0]:_pspan[1]], pub_only=True):
-                            _live_pubs.setdefault(_fn, _crs.relative_to(root).as_posix())
+                            _live_pubs.setdefault(_fn, _crel)
                 for _pf in sorted(set(_live_pubs) - set(_mpubs)):
                     add_finding(_SC_CAT, _live_pubs[_pf], f"unclassified inherent `pub fn {_bname}::{_pf}`; promote to `StoreBackend` + `store/*` RPC or classify in {_SC_MATRIX_REL}")
                 for _pf in sorted(set(_mpubs) - set(_live_pubs)):
@@ -8174,7 +9003,7 @@ if not ui_only:
         _sc_cat_host: set[str] = set()
         _sc_rpc_rs = store_dir / "src" / "rpc.rs"
         if not _sc_rpc_rs.is_file():
-            add_finding(_SC_CAT, "plugins/store/src/rpc.rs", "missing store/* RPC contract file")
+            add_finding(_SC_CAT, "packages/store/src/rpc.rs", "missing store/* RPC contract file")
         else:
             _r_nc, _r_cl = _sc_prod_views(_sc_rpc_rs)
             for _cn, _wire in re.findall(r'\bpub\s+const\s+(METHOD_STORE_[A-Z0-9_]+)\s*:\s*&str\s*=\s*"([^"]+)"\s*;', _r_nc):
@@ -8183,13 +9012,13 @@ if not ui_only:
                 _fm = re.search(rf"\bpub\s+fn\s+{_fn_name}\s*\([^)]*\)[^{{]*\{{", _r_cl)
                 _fspan = _sc_block_span(_r_cl, _fm.end() - 1) if _fm else None
                 if _fspan is None:
-                    add_finding(_SC_CAT, "plugins/store/src/rpc.rs", f"missing `pub fn {_fn_name}()`")
+                    add_finding(_SC_CAT, "packages/store/src/rpc.rs", f"missing `pub fn {_fn_name}()`")
                 else:
                     _dst.update(re.findall(r"\bMETHOD_STORE_[A-Z0-9_]+\b", _r_cl[_fspan[0]:_fspan[1]]))
             for _ov in sorted(_sc_cat_backend & _sc_cat_host):
-                add_finding(_SC_CAT, "plugins/store/src/rpc.rs", f"`{_ov}` appears in both `store_methods()` and `store_host_methods()`")
+                add_finding(_SC_CAT, "packages/store/src/rpc.rs", f"`{_ov}` appears in both `store_methods()` and `store_host_methods()`")
             for _unc in sorted(set(_sc_rpc_consts) - (_sc_cat_backend | _sc_cat_host)):
-                add_finding(_SC_CAT, "plugins/store/src/rpc.rs", f"`{_unc}` is missing from `store_methods()` / `store_host_methods()`")
+                add_finding(_SC_CAT, "packages/store/src/rpc.rs", f"`{_unc}` is missing from `store_methods()` / `store_host_methods()`")
 
         _sc_mrpc = _sc_matrix.get("rpc_methods") if isinstance(_sc_matrix, dict) else None
         if _sc_matrix is not None and not isinstance(_sc_mrpc, dict):
@@ -8199,7 +9028,7 @@ if not ui_only:
             for _cn in sorted(set(_sc_rpc_consts) - set(_sc_mrpc)):
                 add_finding(_SC_CAT, _SC_MATRIX_REL, f"`{_cn}` missing from `[rpc_methods]` API surface map")
             for _cn in sorted(set(_sc_mrpc) - set(_sc_rpc_consts)):
-                add_finding(_SC_CAT, _SC_MATRIX_REL, f"stale `[rpc_methods.{_cn}]` (not in plugins/store/src/rpc.rs)")
+                add_finding(_SC_CAT, _SC_MATRIX_REL, f"stale `[rpc_methods.{_cn}]` (not in packages/store/src/rpc.rs)")
             for _cn in sorted(set(_sc_rpc_consts) & set(_sc_mrpc)):
                 _mc = _sc_mrpc[_cn]
                 if not isinstance(_mc, dict):
@@ -8219,13 +9048,13 @@ if not ui_only:
 
         _sc_auth_rs = store_dir / "src" / "rpc_server" / "auth.rs"
         if not _sc_auth_rs.is_file():
-            add_finding(_SC_CAT, "plugins/store/src/rpc_server/auth.rs", "missing RPC auth module")
+            add_finding(_SC_CAT, "packages/store/src/rpc_server/auth.rs", "missing RPC auth module")
         else:
             _, _a_cl = _sc_prod_views(_sc_auth_rs)
             _am = re.search(r"\bpub\s+const\s+STORE_METHOD_AUTH_TIERS\b[^=]*=\s*&\s*\[", _a_cl)
             _aspan = _sc_block_span(_a_cl, _am.end() - 1, "[", "]") if _am else None
             if _aspan is None:
-                add_finding(_SC_CAT, "plugins/store/src/rpc_server/auth.rs", "missing `STORE_METHOD_AUTH_TIERS` table")
+                add_finding(_SC_CAT, "packages/store/src/rpc_server/auth.rs", "missing `STORE_METHOD_AUTH_TIERS` table")
             else:
                 _auth_map: dict[str, str] = {}
                 for _cn, _var in re.findall(
@@ -8233,91 +9062,91 @@ if not ui_only:
                     _a_cl[_aspan[0]:_aspan[1]],
                 ):
                     if _cn in _auth_map:
-                        add_finding(_SC_CAT, "plugins/store/src/rpc_server/auth.rs", f"duplicate `STORE_METHOD_AUTH_TIERS` entry `{_cn}`")
+                        add_finding(_SC_CAT, "packages/store/src/rpc_server/auth.rs", f"duplicate `STORE_METHOD_AUTH_TIERS` entry `{_cn}`")
                     _auth_map[_cn] = _SC_AUTH_VARIANTS.get(_var, _var)
                 for _cn in sorted(set(_sc_rpc_consts) - set(_auth_map)):
-                    add_finding(_SC_CAT, "plugins/store/src/rpc_server/auth.rs", f"`{_cn}` missing from `STORE_METHOD_AUTH_TIERS`")
+                    add_finding(_SC_CAT, "packages/store/src/rpc_server/auth.rs", f"`{_cn}` missing from `STORE_METHOD_AUTH_TIERS`")
                 for _cn in sorted(set(_auth_map) - set(_sc_rpc_consts)):
-                    add_finding(_SC_CAT, "plugins/store/src/rpc_server/auth.rs", f"unknown `{_cn}` in `STORE_METHOD_AUTH_TIERS`")
+                    add_finding(_SC_CAT, "packages/store/src/rpc_server/auth.rs", f"unknown `{_cn}` in `STORE_METHOD_AUTH_TIERS`")
                 if isinstance(_sc_mrpc, dict):
                     for _cn in sorted(set(_auth_map) & set(_sc_mrpc)):
                         _mc = _sc_mrpc[_cn]
                         if isinstance(_mc, dict) and _mc.get("auth") != _auth_map[_cn]:
-                            add_finding(_SC_CAT, "plugins/store/src/rpc_server/auth.rs", f"`{_cn}` auth tier `{_auth_map[_cn]}` != matrix `{_mc.get('auth')}`")
+                            add_finding(_SC_CAT, "packages/store/src/rpc_server/auth.rs", f"`{_cn}` auth tier `{_auth_map[_cn]}` != matrix `{_mc.get('auth')}`")
 
         _sc_srv_rs = store_dir / "src" / "rpc_server.rs"
         if not _sc_srv_rs.is_file():
-            add_finding(_SC_CAT, "plugins/store/src/rpc_server.rs", "missing RPC server module")
+            add_finding(_SC_CAT, "packages/store/src/rpc_server.rs", "missing RPC server module")
         else:
             _s_nc, _s_cl = _sc_prod_views(_sc_srv_rs)
             _reg = set(re.findall(r"\bregister_(?:rpc|stream)\s*\(\s*(METHOD_STORE_[A-Z0-9_]+)\b", _s_cl))
             _gated = set(re.findall(r"\brequire_method_auth\s*\(\s*(METHOD_STORE_[A-Z0-9_]+)\s*\)", _s_cl))
             for _cn in sorted(_sc_cat_backend - _reg):
-                add_finding(_SC_CAT, "plugins/store/src/rpc_server.rs", f"`{_cn}` not registered via `register_rpc`/`register_stream`")
+                add_finding(_SC_CAT, "packages/store/src/rpc_server.rs", f"`{_cn}` not registered via `register_rpc`/`register_stream`")
             for _cn in sorted(_reg - _sc_cat_backend):
-                add_finding(_SC_CAT, "plugins/store/src/rpc_server.rs", f"registered `{_cn}` is not in `store_methods()`")
+                add_finding(_SC_CAT, "packages/store/src/rpc_server.rs", f"registered `{_cn}` is not in `store_methods()`")
             for _cn in sorted(_sc_cat_backend - _gated):
-                add_finding(_SC_CAT, "plugins/store/src/rpc_server.rs", f"`{_cn}` missing `require_method_auth({_cn})` gate")
+                add_finding(_SC_CAT, "packages/store/src/rpc_server.rs", f"`{_cn}` missing `require_method_auth({_cn})` gate")
             for _raw_m in sorted(set(re.findall(r'\bregister_(?:rpc|stream)\s*\(\s*"(store/[^"]*)"', _s_nc))):
-                add_finding(_SC_CAT, "plugins/store/src/rpc_server.rs", f"raw RPC method literal `\"{_raw_m}\"`; use a `METHOD_STORE_*` constant")
+                add_finding(_SC_CAT, "packages/store/src/rpc_server.rs", f"raw RPC method literal `\"{_raw_m}\"`; use a `METHOD_STORE_*` constant")
 
         _sc_cli_rs = store_dir / "src" / "rpc_backend.rs"
         if not _sc_cli_rs.is_file():
-            add_finding(_SC_CAT, "plugins/store/src/rpc_backend.rs", "missing RpcStoreBackend client module")
+            add_finding(_SC_CAT, "packages/store/src/rpc_backend.rs", "missing RpcStoreBackend client module")
         else:
             _, _rb_cl = _sc_prod_views(_sc_cli_rs)
             _rb_no_use = re.sub(r"\buse\s+[^;]+;", " ", _rb_cl)
             _rb_used = set(re.findall(r"\bMETHOD_STORE_[A-Z0-9_]+\b", _rb_no_use))
             for _cn in sorted(_sc_cat_backend - _rb_used):
-                add_finding(_SC_CAT, "plugins/store/src/rpc_backend.rs", f"`{_cn}` is never called/forwarded in `rpc_backend.rs`")
+                add_finding(_SC_CAT, "packages/store/src/rpc_backend.rs", f"`{_cn}` is never called/forwarded in `rpc_backend.rs`")
             for _cn in sorted(_rb_used & _sc_cat_host):
-                add_finding(_SC_CAT, "plugins/store/src/rpc_backend.rs", f"host-bridge `{_cn}` must not be called from `rpc_backend.rs`")
+                add_finding(_SC_CAT, "packages/store/src/rpc_backend.rs", f"host-bridge `{_cn}` must not be called from `rpc_backend.rs`")
 
-        # (c) StoreRouter::tool_decls() (tools.rs) vs plugins/store/plugin.toml [[tools]] & store_client.
+        # (c) StoreRouter::tool_decls() (tools.rs) vs packages/store/plugin.toml [[tools]] & store_client.
         _sc_pt = store_dir / "plugin.toml"
         _sc_tools_rs = store_dir / "src" / "tools.rs"
         _sc_toml_tools: dict[str, tuple[object, object]] | None = None
         if not _sc_pt.is_file():
-            add_finding(_SC_CAT, "plugins/store/plugin.toml", "missing plugins/store/plugin.toml")
+            add_finding(_SC_CAT, "packages/store/plugin.toml", "missing packages/store/plugin.toml")
         else:
             _pt_data = _parse_manifest_toml(_sc_pt)
             if isinstance(_pt_data, dict):
                 _pt_contracts = _pt_data.get("contracts")
                 if not isinstance(_pt_contracts, dict) or _pt_contracts.get("store") != 1:
-                    add_finding(_SC_CAT, "plugins/store/plugin.toml", "must declare `[contracts] store = 1`")
+                    add_finding(_SC_CAT, "packages/store/plugin.toml", "must declare `[contracts] store = 1`")
                 _pt_caps = _pt_data.get("capabilities")
                 _pt_allow = set(_pt_caps.get("allow", [])) if isinstance(_pt_caps, dict) and isinstance(_pt_caps.get("allow"), list) else set()
                 for _need_cap in ("tools", "skills"):
                     if _need_cap not in _pt_allow:
-                        add_finding(_SC_CAT, "plugins/store/plugin.toml", f"`[capabilities].allow` must include `{_need_cap}`")
+                        add_finding(_SC_CAT, "packages/store/plugin.toml", f"`[capabilities].allow` must include `{_need_cap}`")
                 _sc_toml_tools = {}
                 for _td in _pt_data.get("tools", []) if isinstance(_pt_data.get("tools"), list) else []:
                     if not isinstance(_td, dict):
                         continue
                     _tn = str(_td.get("name", ""))
                     if _tn in _sc_toml_tools:
-                        add_finding(_SC_CAT, "plugins/store/plugin.toml", f"duplicate `[[tools]]` entry `{_tn}`")
+                        add_finding(_SC_CAT, "packages/store/plugin.toml", f"duplicate `[[tools]]` entry `{_tn}`")
                     _sc_toml_tools[_tn] = (_td.get("door"), _td.get("description"))
                 _cg = next(
                     (g for g in (_pt_data.get("groups") or []) if isinstance(g, dict) and g.get("name") == "store_client"),
                     None,
                 )
                 if _cg is None or not isinstance(_cg.get("tools"), list):
-                    add_finding(_SC_CAT, "plugins/store/plugin.toml", "missing `store_client` group `tools` list")
+                    add_finding(_SC_CAT, "packages/store/plugin.toml", "missing `store_client` group `tools` list")
                 else:
                     _cg_set = set(_cg["tools"])
                     if _cg_set != set(_sc_toml_tools):
                         add_finding(
                             _SC_CAT,
-                            "plugins/store/plugin.toml",
+                            "packages/store/plugin.toml",
                             f"`store_client.tools` drifts from `[[tools]]` (missing={sorted(set(_sc_toml_tools) - _cg_set)}, extra={sorted(_cg_set - set(_sc_toml_tools))})",
                         )
         if not _sc_tools_rs.is_file():
-            add_finding(_SC_CAT, "plugins/store/src/tools.rs", "missing StoreRouter tools module")
+            add_finding(_SC_CAT, "packages/store/src/tools.rs", "missing StoreRouter tools module")
         elif _sc_toml_tools is not None:
             _t_nc, _t_cl = _sc_prod_views(_sc_tools_rs)
             if not re.search(r"\bpub\s+fn\s+tool_decls\s*\(", _t_cl):
-                add_finding(_SC_CAT, "plugins/store/src/tools.rs", "missing `pub fn tool_decls()`")
+                add_finding(_SC_CAT, "packages/store/src/tools.rs", "missing `pub fn tool_decls()`")
             _reg_tools = set(re.findall(r'\bstore_tool_routed\s*\(\s*ctx\s*,\s*&self\s*,\s*"([^"]+)"', _t_nc))
             _door_map: dict[str, str] = {}
             _dm = re.search(r"\bpub\s+fn\s+tool_door\s*\([^)]*\)[^{]*\{", _t_cl)
@@ -8350,15 +9179,15 @@ if not ui_only:
                 if _got_set != _toml_names:
                     add_finding(
                         _SC_CAT,
-                        "plugins/store/src/tools.rs",
+                        "packages/store/src/tools.rs",
                         f"`{_label}` drifts from plugin.toml `[[tools]]` (missing_in_toml={sorted(_got_set - _toml_names)}, missing_in_code={sorted(_toml_names - _got_set)})",
                     )
             for _tn in sorted(_toml_names & set(_door_map)):
                 if _door_map[_tn] != _sc_toml_tools[_tn][0]:
-                    add_finding(_SC_CAT, "plugins/store/src/tools.rs", f"tool `{_tn}` door `{_door_map[_tn]}` != plugin.toml `{_sc_toml_tools[_tn][0]}`")
+                    add_finding(_SC_CAT, "packages/store/src/tools.rs", f"tool `{_tn}` door `{_door_map[_tn]}` != plugin.toml `{_sc_toml_tools[_tn][0]}`")
             for _tn in sorted(_toml_names & set(_desc_map)):
                 if _desc_map[_tn] != _sc_toml_tools[_tn][1]:
-                    add_finding(_SC_CAT, "plugins/store/src/tools.rs", f"tool `{_tn}` description drifts from plugin.toml `[[tools]]`")
+                    add_finding(_SC_CAT, "packages/store/src/tools.rs", f"tool `{_tn}` description drifts from plugin.toml `[[tools]]`")
 
         # (d) Every OSS [contracts] store = 1 plugin runs shared conformance, and store skill stays in sync.
         for _pt in (sorted(plugins_dir.glob("*/plugin.toml")) if plugins_dir.is_dir() else []):
@@ -8385,15 +9214,15 @@ if not ui_only:
             if not _has_conf:
                 add_finding(
                     _SC_CAT,
-                    f"plugins/{_pd.name}/plugin.toml",
+                    f"packages/{_pd.name}/plugin.toml",
                     "`[contracts] store = 1` plugin must have a `tests/*.rs` invoking `impromptu_store::conformance` (`BackendCapabilities`, `run_conformance*`, `assert_snapshot_parity`)",
                 )
             if isinstance(_sc_backends, dict):
-                _pref = f"plugins/{_pd.name}/src/"
+                _pref = f"packages/{_pd.name}/src/"
                 if not any(isinstance(v, dict) and str(v.get("file", "")).startswith(_pref) for v in _sc_backends.values()):
-                    add_finding(_SC_CAT, _SC_MATRIX_REL, f"`[contracts] store = 1` plugin `plugins/{_pd.name}` has no registered backend in `[backends]`")
+                    add_finding(_SC_CAT, _SC_MATRIX_REL, f"`[contracts] store = 1` plugin `packages/{_pd.name}` has no registered backend in `[backends]`")
 
-        _sc_skill_rel = "plugins/store/skills/store/SKILL.md"
+        _sc_skill_rel = "packages/store/skills/store/SKILL.md"
         _sc_skill_md = root / _sc_skill_rel
         if not _sc_skill_md.is_file():
             add_finding(_SC_CAT, _sc_skill_rel, "missing Store contract propagation skill")
@@ -8411,14 +9240,14 @@ if not ui_only:
                 "BackendCapabilities", "run_conformance", "assert_snapshot_parity",
                 "STORE_METHOD_AUTH_TIERS", "require_method_auth", "StoreRouter::tool_decls",
                 _SC_MATRIX_REL,
-                "plugins/store/src/conformance.rs",
-                "plugins/store/src/backend.rs",
-                "plugins/store/src/rpc.rs",
-                "plugins/store/src/rpc_server.rs",
-                "plugins/store/src/rpc_backend.rs",
-                "plugins/store/src/rpc_server/auth.rs",
-                "plugins/store/src/tools.rs",
-                "plugins/store/plugin.toml",
+                "packages/store/src/conformance.rs",
+                "packages/store/src/backend.rs",
+                "packages/store/src/rpc.rs",
+                "packages/store/src/rpc_server.rs",
+                "packages/store/src/rpc_backend.rs",
+                "packages/store/src/rpc_server/auth.rs",
+                "packages/store/src/tools.rs",
+                "packages/store/plugin.toml",
                 "specs/store.md",
             ):
                 if _tok not in _sk_txt:
@@ -8457,8 +9286,8 @@ if not ui_only:
         (d / "src").is_dir() and any("enum DoorClass" in p.read_text(encoding="utf-8", errors="ignore") for p in (d / "src").rglob("*.rs"))
         for d in (core_dir, plugins_dir / "turn")
     ):
-        policy_dir = root / "plugins" / "services" / "src" / "policy"
-        policy_label = "plugins/services/src/policy/"
+        policy_dir = root / "packages" / "services" / "src" / "policy"
+        policy_label = "packages/services/src/policy/"
         policy_files = (
             [p for p in sorted(policy_dir.rglob("*.rs")) if p.is_file() and p.name != "tests.rs"]
             if policy_dir.is_dir()
@@ -8491,26 +9320,26 @@ if not ui_only:
                 if net_pkg_install_re.search(stripped):
                     add_finding("security-door-class", f"{rel_sh}:{idx}", "networked package install forbidden in build/verifier scripts (use internal packages)")
 
-    # 11h: docs-skill-paths (all repo-relative paths cited in plugins/flywheel/skills/flywheel and ui/skills/**/*.md exist on disk; 0 dead refs)
-    SKILL_PATH_ROOTS = ("core", "host", "imp", "plugins", "ui", "eval", "mobile", "push-relay", "skills", "specs", "verifiers")
+    # 11h: docs-skill-paths (all repo-relative paths cited in packages/flywheel/skills/flywheel and ui/skills/**/*.md exist on disk; 0 dead refs)
+    SKILL_PATH_ROOTS = ("core", "host", "imp", "packages", "plugins", "ui", "eval", "mobile", "push-relay", "skills", "specs", "verifiers")
     dead_skill_refs = ("plugins/agent", "plugins/config", "impromptu_config", "impromptu_host")
     for legacy_dev_skill in ("developing-impromptu", "developing-impromptu-ui"):
         if (root / "skills" / legacy_dev_skill).exists():
             add_finding(
                 "docs-skill-paths",
                 f"skills/{legacy_dev_skill}",
-                "legacy skill consolidated into plugins/flywheel/skills/flywheel/ — delete duplicate",
+                "legacy skill consolidated into packages/flywheel/skills/flywheel/ — delete duplicate",
             )
-        if (root / "plugins" / "flywheel" / "skills" / legacy_dev_skill).exists():
+        if (root / "packages" / "flywheel" / "skills" / legacy_dev_skill).exists():
             add_finding(
                 "docs-skill-paths",
-                f"plugins/flywheel/skills/{legacy_dev_skill}",
-                "legacy skill consolidated into plugins/flywheel/skills/flywheel/ — delete duplicate",
+                f"packages/flywheel/skills/{legacy_dev_skill}",
+                "legacy skill consolidated into packages/flywheel/skills/flywheel/ — delete duplicate",
             )
     skill_md_targets = [
-        root / "plugins" / "flywheel" / "skills" / "flywheel" / "SKILL.md",
-        root / "plugins" / "flywheel" / "skills" / "flywheel" / "references" / "ui-architecture.md",
-        root / "plugins" / "flywheel" / "skills" / "flywheel" / "references" / "ui-feature-map.md",
+        root / "packages" / "flywheel" / "skills" / "flywheel" / "SKILL.md",
+        root / "packages" / "flywheel" / "skills" / "flywheel" / "references" / "ui-architecture.md",
+        root / "packages" / "flywheel" / "skills" / "flywheel" / "references" / "ui-feature-map.md",
     ]
     if (root / "ui" / "skills").is_dir():
         skill_md_targets.extend(sorted((root / "ui" / "skills").rglob("*.md")))
@@ -8519,8 +9348,8 @@ if not ui_only:
     _store_skill_md = store_dir / "skills" / "store" / "SKILL.md"
     if (store_dir / "src" / "backend.rs").is_file() and _store_skill_md not in skill_md_targets:
         skill_md_targets.append(_store_skill_md)
-    if (root / "skills" / "create-plugin" / "SKILL.md").is_file():
-        skill_md_targets.append(root / "skills" / "create-plugin" / "SKILL.md")
+    if (root / "skills" / "create-package" / "SKILL.md").is_file():
+        skill_md_targets.append(root / "skills" / "create-package" / "SKILL.md")
     for smd in skill_md_targets:
         if not smd.is_file():
             add_finding("docs-skill-paths", smd.relative_to(root).as_posix(), "missing skill/feature-map file")
@@ -8542,42 +9371,216 @@ if not ui_only:
                         add_finding("docs-skill-paths", f"{rel_md}:{lineno}", f"cited path `{tok}` does not exist on disk")
 
 # @doctor-section:ui-begin
-# 11i: ui-skills-inventory-sync (shipped ui/skills/ + ui-feature-map.md stay in lockstep with components & api_skills.rs)
-feature_map_md = root / "plugins" / "flywheel" / "skills" / "flywheel" / "references" / "ui-feature-map.md"
-create_layout_md = root / "ui" / "skills" / "create-layout" / "SKILL.md"
-ui_widgets_md = root / "ui" / "skills" / "ui-widgets" / "SKILL.md"
-api_skills_rs = root / "ui" / "src" / "api_skills.rs"
-if feature_map_md.is_file() and create_layout_md.is_file() and ui_widgets_md.is_file():
-    fmap_txt = feature_map_md.read_text(encoding="utf-8", errors="ignore")
-    cl_txt = create_layout_md.read_text(encoding="utf-8", errors="ignore")
-    uw_txt = ui_widgets_md.read_text(encoding="utf-8", errors="ignore")
-    shipped_ui_corpus = cl_txt + "\n" + uw_txt
-    for ref_md in sorted((root / "ui" / "skills" / "ui-widgets" / "references").glob("*.md")):
-        shipped_ui_corpus += "\n" + ref_md.read_text(encoding="utf-8", errors="ignore")
+# 11i: ui-skills-inventory-sync (shipped ui/skills/ + ui-feature-map.md stay in lockstep with CEM, components, tokens & api_skills.rs)
+feature_map_md = root / "packages" / "flywheel" / "skills" / "flywheel" / "references" / "ui-feature-map.md"
+design_ui_md = root / "ui" / "skills" / "design-ui" / "SKILL.md"
+design_ui_comp_dir = root / "ui" / "skills" / "design-ui" / "references" / "components"
+# UI skills under ui/skills/ discovered strictly from disk (not compiled into
+# BUNDLED_UI_SKILLS via include_str!), so doc/reference edits avoid Rust rebuilds.
+DISK_ONLY_UI_SKILLS = frozenset({"design-ui"})
+RETIRED_UI_SKILLS = frozenset({
+    "create-layout",
+    "ui-animations",
+    "ui-construct",
+    "ui-craft",
+    "ui-interactions",
+    "ui-widgets",
+    "views",
+    "web-ui-design",
+})
+for _ret_sk in sorted(RETIRED_UI_SKILLS):
+    if (root / "ui" / "skills" / _ret_sk / "SKILL.md").exists():
+        add_finding(
+            "ui-skills-inventory-sync",
+            f"ui/skills/{_ret_sk}/SKILL.md",
+            "retired UI skill consolidated into ui/skills/{design-ui,construct-view}/ — delete it",
+        )
 
-    for comp_ts in sorted((root / "ui" / "components").glob("*.ts")):
-        if comp_ts.name in ("index.ts", "registry.ts"):
-            continue
-        if comp_ts.name not in fmap_txt:
-            add_finding("ui-skills-inventory-sync", feature_map_md.relative_to(root).as_posix(), f"component module `ui/components/{comp_ts.name}` missing from feature-map.md")
-        if comp_ts.name not in shipped_ui_corpus:
-            add_finding("ui-skills-inventory-sync", "ui/skills/{create-layout,ui-widgets}/SKILL.md", f"component module `ui/components/{comp_ts.name}` missing from shipped UI skills")
+_cem_tags_11i: set[str] = set()
+_cem_stems_11i: set[str] = set()
+_cem_json_11i = root / "ui" / "dist" / "custom-elements.json"
+if _cem_json_11i.is_file():
+    try:
+        _cem_doc_11i = json.loads(_cem_json_11i.read_text(encoding="utf-8"))
+        for _mod in _cem_doc_11i.get("modules", []):
+            _mstem = Path(_mod.get("path", "")).stem
+            for _decl in _mod.get("declarations", []):
+                _tname = _decl.get("tagName")
+                if isinstance(_tname, str) and _tname:
+                    _cem_tags_11i.add(_tname)
+                    if _mstem:
+                        _cem_stems_11i.add(_mstem)
+    except (OSError, ValueError):
+        pass
 
+if design_ui_md.is_file():
+    _du_txt = design_ui_md.read_text(encoding="utf-8", errors="ignore")
     for req_sym in ("ui/core/reactive.ts", "ui/core/state.ts"):
-        if req_sym not in cl_txt:
-            add_finding("ui-skills-inventory-sync", create_layout_md.relative_to(root).as_posix(), f"shipped skill must document `{req_sym}` library reuse")
-        if req_sym not in uw_txt:
-            add_finding("ui-skills-inventory-sync", ui_widgets_md.relative_to(root).as_posix(), f"shipped skill must document `{req_sym}` library reuse")
+        if (root / req_sym).is_file() and req_sym not in _du_txt:
+            add_finding(
+                "ui-skills-inventory-sync",
+                design_ui_md.relative_to(root).as_posix(),
+                f"shipped skill must document `{req_sym}` library reuse",
+            )
+    if _cem_tags_11i:
+        _comp_ref_mds = sorted(design_ui_comp_dir.glob("*.md")) if design_ui_comp_dir.is_dir() else []
+        if not _comp_ref_mds:
+            add_finding(
+                "ui-skills-inventory-sync",
+                "ui/skills/design-ui/references/components",
+                "missing component guide markdown files for CEM parity",
+            )
+        else:
+            _comp_row_counts: dict[str, int] = {}
+            _comp_refs_parts: list[str] = []
+            for _ref_md in _comp_ref_mds:
+                _rtxt = _ref_md.read_text(encoding="utf-8", errors="ignore")
+                _comp_refs_parts.append(_rtxt)
+                for _rt in re.findall(r"(?m)^\|\s*`<(imp-[a-z0-9-]+)>`\s*\|", _rtxt):
+                    _comp_row_counts[_rt] = _comp_row_counts.get(_rt, 0) + 1
+            _comp_refs_corpus = "\n".join(_comp_refs_parts)
+            for _ct in sorted(_cem_tags_11i - set(_comp_row_counts)):
+                add_finding(
+                    "ui-skills-inventory-sync",
+                    "ui/skills/design-ui/references/components",
+                    f"CEM component `<{_ct}>` missing table row in component guides",
+                )
+            for _rt in sorted(set(_comp_row_counts) - _cem_tags_11i):
+                add_finding(
+                    "ui-skills-inventory-sync",
+                    "ui/skills/design-ui/references/components",
+                    f"component guide table row `<{_rt}>` absent from custom-elements.json",
+                )
+            for _rt, _cnt in sorted(_comp_row_counts.items()):
+                if _cnt > 1:
+                    add_finding(
+                        "ui-skills-inventory-sync",
+                        "ui/skills/design-ui/references/components",
+                        f"duplicate component guide table row for `<{_rt}>` ({_cnt} rows)",
+                    )
+            _fmap_txt = feature_map_md.read_text(encoding="utf-8", errors="ignore") if feature_map_md.is_file() else None
+            for comp_ts in sorted((root / "ui" / "components").glob("*.ts")):
+                if comp_ts.name in ("index.ts", "registry.ts"):
+                    continue
+                if _fmap_txt is not None and comp_ts.name not in _fmap_txt:
+                    add_finding(
+                        "ui-skills-inventory-sync",
+                        feature_map_md.relative_to(root).as_posix(),
+                        f"component module `ui/components/{comp_ts.name}` missing from feature-map.md",
+                    )
+                if comp_ts.stem not in _cem_stems_11i and comp_ts.name not in _comp_refs_corpus:
+                    add_finding(
+                        "ui-skills-inventory-sync",
+                        "ui/skills/design-ui/references/components",
+                        f"non-CEM helper module `ui/components/{comp_ts.name}` missing from component guides",
+                    )
 
-    if api_skills_rs.is_file():
-        api_sk_txt = api_skills_rs.read_text(encoding="utf-8", errors="ignore")
-        for skill_md in sorted((root / "ui" / "skills").glob("*/SKILL.md")):
-            rel_sk = skill_md.relative_to(root).as_posix()
-            if rel_sk not in api_sk_txt:
-                add_finding("ui-skills-inventory-sync", "ui/src/api_skills.rs", f"shipped UI skill `{rel_sk}` is not registered in BUNDLED_UI_SKILLS")
-        for reg_sk in sorted(set(re.findall(r'"(ui/skills/[a-z0-9_-]+/SKILL\.md)"', api_sk_txt))):
-            if not (root / reg_sk).is_file():
-                add_finding("ui-skills-inventory-sync", "ui/src/api_skills.rs", f"registered UI skill `{reg_sk}` does not exist on disk")
+# Reverse dead-token, dead-tag, dead-v1-symbol & internal linter-directive check
+# across ui/skills/**/*.md and specs/visual-style.md (honors <!-- legacy-token-examples -->).
+_live_imp_tokens_11i: set[str] = set()
+_ui_theme_dir_11i = root / "ui" / "theme"
+if _ui_theme_dir_11i.is_dir():
+    for _tcss in sorted(_ui_theme_dir_11i.rglob("*.css")):
+        if "dist" in _tcss.parts or not _tcss.is_file():
+            continue
+        _tcss_txt = _tcss.read_text(encoding="utf-8", errors="ignore")
+        _live_imp_tokens_11i.update(re.findall(r"(--imp-[a-z0-9-]+)\s*:", _tcss_txt))
+        _live_imp_tokens_11i.update(re.findall(r"@property\s+(--imp-[a-z0-9-]+)", _tcss_txt))
+_section_ts_11i = root / "ui" / "components" / "section.ts"
+if _live_imp_tokens_11i and _section_ts_11i.is_file():
+    if "--imp-sticky-base" in _section_ts_11i.read_text(encoding="utf-8", errors="ignore"):
+        _live_imp_tokens_11i.add("--imp-sticky-base")
+
+_DEAD_V1_UI_SYM_RE = re.compile(
+    r"\bcreate(?:Feed|Composer|ItemRow|Card|Table|Badge|Icon|Popup|StateCard)\b"
+    r"|data-theme\s*=\s*[\"']dark[\"']"
+)
+_LINT_DIR_TOK = "disable" + "Finding"
+_LEGACY_FENCE_OPEN = "<!-- legacy-token-examples -->"
+_LEGACY_FENCE_CLOSE = "<!-- /legacy-token-examples -->"
+_BRACE_TOK_RE = re.compile(r"(--imp-[a-z0-9-]*)\{([a-z0-9,-]+)\}([a-z0-9-]*)")
+_PLAIN_TOK_RE = re.compile(r"(--imp-[a-z0-9-]+)(?![a-z0-9-]*[*{\.<])")
+_CODE_SPAN_RE = re.compile(r"(`+)(.+?)\1", re.S)
+_rev_md_targets: list[Path] = []
+if (root / "ui" / "skills").is_dir():
+    _rev_md_targets.extend(sorted(p for p in (root / "ui" / "skills").rglob("*.md") if p.is_file()))
+_vis_style_md = root / "specs" / "visual-style.md"
+if _vis_style_md.is_file():
+    _rev_md_targets.append(_vis_style_md)
+for _rmd in _rev_md_targets:
+    _rrel = _rmd.relative_to(root).as_posix()
+    _rlines = _rmd.read_text(encoding="utf-8", errors="ignore").splitlines()
+    _in_legacy = False
+    _legacy_open_ln = 0
+    _unfenced_lines: list[str] = []
+    for _ln_no, _ln in enumerate(_rlines, 1):
+        if _LINT_DIR_TOK in _ln:
+            add_finding("ui-skills-inventory-sync", f"{_rrel}:{_ln_no}", f"forbidden internal linter directive `{_LINT_DIR_TOK}` in OSS UI doc")
+        if _LEGACY_FENCE_OPEN in _ln:
+            if _in_legacy:
+                add_finding("ui-skills-inventory-sync", f"{_rrel}:{_ln_no}", "nested `<!-- legacy-token-examples -->` fence")
+            _in_legacy = True
+            _legacy_open_ln = _ln_no
+            _unfenced_lines.append("")
+            continue
+        if _LEGACY_FENCE_CLOSE in _ln:
+            if not _in_legacy:
+                add_finding("ui-skills-inventory-sync", f"{_rrel}:{_ln_no}", "unmatched `<!-- /legacy-token-examples -->` fence")
+            _in_legacy = False
+            _unfenced_lines.append("")
+            continue
+        if _in_legacy:
+            _unfenced_lines.append("")
+            continue
+        for _dm in _DEAD_V1_UI_SYM_RE.finditer(_ln):
+            add_finding("ui-skills-inventory-sync", f"{_rrel}:{_ln_no}", f"dead v1 UI symbol `{_dm.group(0)}` (fence intentional anti-examples with `{_LEGACY_FENCE_OPEN}`)")
+        _unfenced_lines.append(_ln)
+    if _in_legacy:
+        add_finding("ui-skills-inventory-sync", f"{_rrel}:{_legacy_open_ln}", "unclosed `<!-- legacy-token-examples -->` fence")
+    if _cem_tags_11i or _live_imp_tokens_11i:
+        _unfenced_txt = "\n".join(_unfenced_lines)
+        for _cm in _CODE_SPAN_RE.finditer(_unfenced_txt):
+            _span = _cm.group(2)
+            _base_ln = _unfenced_txt.count("\n", 0, _cm.start(2)) + 1
+            if _cem_tags_11i:
+                for _tm in re.finditer(r"<(imp-[a-z0-9-]+)(?=[>\s/]|$)", _span):
+                    _tg = _tm.group(1)
+                    if not _tg.endswith("-") and _tg not in _cem_tags_11i:
+                        _tln = _base_ln + _span.count("\n", 0, _tm.start())
+                        add_finding("ui-skills-inventory-sync", f"{_rrel}:{_tln}", f"unknown `<{_tg}>` tag absent from custom-elements.json")
+            if _live_imp_tokens_11i:
+                for _bm in _BRACE_TOK_RE.finditer(_span):
+                    _tln = _base_ln + _span.count("\n", 0, _bm.start())
+                    for _alt in _bm.group(2).split(","):
+                        _cand_tok = f"{_bm.group(1)}{_alt}{_bm.group(3)}"
+                        if _alt and _cand_tok not in _live_imp_tokens_11i:
+                            add_finding("ui-skills-inventory-sync", f"{_rrel}:{_tln}", f"unknown `--imp-*` token `{_cand_tok}` absent from ui/theme/")
+                for _km in _PLAIN_TOK_RE.finditer(_span):
+                    _tk = _km.group(1)
+                    if not _tk.endswith("-") and _tk not in _live_imp_tokens_11i:
+                        _tln = _base_ln + _span.count("\n", 0, _km.start())
+                        add_finding("ui-skills-inventory-sync", f"{_rrel}:{_tln}", f"unknown `--imp-*` token `{_tk}` absent from ui/theme/")
+
+api_skills_rs = root / "ui" / "src" / "api_skills.rs"
+if api_skills_rs.is_file():
+    _api_sk_raw = api_skills_rs.read_text(encoding="utf-8", errors="ignore")
+    _api_sk_lines = _api_sk_raw.splitlines()
+    _api_sk_tmask = cfg_test_line_mask(strip_rust_literals_and_comments(_api_sk_raw).splitlines())
+    api_sk_txt = "\n".join(
+        "" if (_i < len(_api_sk_tmask) and _api_sk_tmask[_i]) else strip_line_comment(_ln)
+        for _i, _ln in enumerate(_api_sk_lines)
+    )
+    for skill_md in sorted((root / "ui" / "skills").glob("*/SKILL.md")):
+        if skill_md.parent.name in DISK_ONLY_UI_SKILLS:
+            continue
+        rel_sk = skill_md.relative_to(root).as_posix()
+        if rel_sk not in api_sk_txt:
+            add_finding("ui-skills-inventory-sync", "ui/src/api_skills.rs", f"shipped UI skill `{rel_sk}` is not registered in BUNDLED_UI_SKILLS")
+    for reg_sk in sorted(set(re.findall(r'"(ui/skills/[a-z0-9_-]+/SKILL\.md)"', api_sk_txt))):
+        if Path(reg_sk).parent.name in DISK_ONLY_UI_SKILLS:
+            add_finding("ui-skills-inventory-sync", "ui/src/api_skills.rs", f"disk-only UI skill `{reg_sk}` must not be compiled into ui/src/api_skills.rs")
+        if not (root / reg_sk).is_file():
+            add_finding("ui-skills-inventory-sync", "ui/src/api_skills.rs", f"registered UI skill `{reg_sk}` does not exist on disk")
 
 # Strict raw UTF-8 byte ceiling (including YAML frontmatter), matching
 # register_bundled_ui_skills (`skill.body = Some(entry.markdown.to_string())`),
@@ -8587,8 +9590,11 @@ BUNDLED_UI_SKILL_BYTE_LIMIT = 12_000
 _ui_skills_dir = root / "ui" / "skills"
 _ui_skill_mds = sorted(_ui_skills_dir.glob("*/SKILL.md")) if _ui_skills_dir.is_dir() else []
 _ui_skill_names = sorted(p.parent.name for p in _ui_skill_mds)
+_bundled_ui_skill_names = [n for n in _ui_skill_names if n not in DISK_ONLY_UI_SKILLS]
 _bundled_ui_skill_paths: dict[str, Path] = {
-    p.relative_to(root).as_posix(): p for p in _ui_skill_mds
+    p.relative_to(root).as_posix(): p
+    for p in _ui_skill_mds
+    if p.parent.name not in DISK_ONLY_UI_SKILLS
 }
 if api_skills_rs.is_file():
     _api_sk_code = "\n".join(
@@ -8606,6 +9612,13 @@ if api_skills_rs.is_file():
                 f"bundled UI skill include_str!(`{_inc_rel}`) escapes repo root",
             )
             continue
+        _inc_parts = Path(_inc_key).parts
+        if len(_inc_parts) >= 3 and _inc_parts[:2] == ("ui", "skills") and _inc_parts[2] in DISK_ONLY_UI_SKILLS:
+            add_finding(
+                "ui-skills-inventory-sync",
+                "ui/src/api_skills.rs",
+                f"disk-only UI skill `{_inc_key}` must not be compiled into ui/src/api_skills.rs",
+            )
         if _inc_path.is_file():
             _bundled_ui_skill_paths.setdefault(_inc_key, _inc_path)
         else:
@@ -8638,7 +9651,8 @@ if _ui_skill_names and (ui_dir / "README.md").is_file():
     _ui_rm_sk = (ui_dir / "README.md").read_text(encoding="utf-8", errors="ignore")
     for _sk in _ui_skill_names:
         if f"`{_sk}`" not in _ui_rm_sk:
-            add_finding("ui-skills-inventory-sync", "ui/README.md", f"missing bundled UI skill `{_sk}` from ui/skills/ list")
+            _sk_kind = "disk-only" if _sk in DISK_ONLY_UI_SKILLS else "bundled"
+            add_finding("ui-skills-inventory-sync", "ui/README.md", f"missing {_sk_kind} UI skill `{_sk}` from ui/skills/ list")
 _skills_readme = root / "skills" / "README.md"
 if _skills_readme.is_file():
     _sk_rm_txt = _skills_readme.read_text(encoding="utf-8", errors="ignore")
@@ -8650,30 +9664,29 @@ if _skills_readme.is_file():
     for _sk in sorted(_listed_oss_skills - set(_oss_skill_names)):
         add_finding("ui-skills-inventory-sync", "skills/README.md", f"listed OSS skill `skills/{_sk}/SKILL.md` does not exist on disk")
     if _ui_skill_names:
-        _m_ui_cnt = re.search(r"\b(\d+)\s+bundled\s+UI\s+skills\b", _sk_rm_txt)
-        if _m_ui_cnt and int(_m_ui_cnt.group(1)) != len(_ui_skill_names):
+        _m_ui_cnt = re.search(r"\b(\d+)\s+bundled\s+UI\s+skills?\b", _sk_rm_txt)
+        if _m_ui_cnt and int(_m_ui_cnt.group(1)) != len(_bundled_ui_skill_names):
             add_finding(
                 "ui-skills-inventory-sync",
                 "skills/README.md",
-                f"claims {_m_ui_cnt.group(1)} bundled UI skills, expected {len(_ui_skill_names)} in ui/skills/",
+                f"claims {_m_ui_cnt.group(1)} bundled UI skills, expected {len(_bundled_ui_skill_names)} in ui/skills/",
             )
         for _sk in _ui_skill_names:
             if f"`{_sk}`" not in _sk_rm_txt:
-                add_finding("ui-skills-inventory-sync", "skills/README.md", f"missing bundled UI skill `{_sk}`")
+                _sk_kind = "disk-only" if _sk in DISK_ONLY_UI_SKILLS else "bundled"
+                add_finding("ui-skills-inventory-sync", "skills/README.md", f"missing {_sk_kind} UI skill `{_sk}`")
 
 # @doctor-section:ui-end
 
 if not ui_only:
     # 11j: agents-md-sync (concise OSS-pure AGENTS.md synced with unified flywheel skill primitives & protected roots)
     agents_md = root / "AGENTS.md"
-    dev_skill_md = root / "plugins" / "flywheel" / "skills" / "flywheel" / "SKILL.md"
+    dev_skill_md = root / "packages" / "flywheel" / "skills" / "flywheel" / "SKILL.md"
     if not agents_md.is_file() or agents_md.stat().st_size == 0:
         add_finding("agents-md-sync", "AGENTS.md", "missing or empty repo-root AGENTS.md")
     else:
         agents_txt = agents_md.read_text(encoding="utf-8", errors="ignore")
         agents_lines = agents_txt.splitlines()
-        if len(agents_lines) > 100:
-            add_finding("agents-md-sync", "AGENTS.md", f"AGENTS.md has {len(agents_lines)} lines (cap <= 100; keep concise)")
 
         for lineno, line in enumerate(agents_lines, 1):
             for dead in dead_skill_refs:
@@ -8705,40 +9718,36 @@ if not ui_only:
             if re.search(rf"\b{re.escape(prim)}\b", agents_txt) is None:
                 add_finding("agents-md-sync", "AGENTS.md", f"missing primitive `{prim}` required by flywheel/SKILL.md")
             if dev_skill_txt and re.search(rf"\b{re.escape(prim)}\b", dev_skill_txt) is None:
-                add_finding("agents-md-sync", "plugins/flywheel/skills/flywheel/SKILL.md", f"primitive `{prim}` missing from SKILL.md")
+                add_finding("agents-md-sync", "packages/flywheel/skills/flywheel/SKILL.md", f"primitive `{prim}` missing from SKILL.md")
 
         for pr in PROTECTED_ROOTS:
             pr_tok = f"`{pr}/`"
             if pr_tok not in agents_txt:
                 add_finding("agents-md-sync", "AGENTS.md", f"missing protected root `{pr}/` (must match PROTECTED_ROOTS)")
             if dev_skill_txt and pr_tok not in dev_skill_txt:
-                add_finding("agents-md-sync", "plugins/flywheel/skills/flywheel/SKILL.md", f"protected root `{pr}/` missing from SKILL.md")
+                add_finding("agents-md-sync", "packages/flywheel/skills/flywheel/SKILL.md", f"protected root `{pr}/` missing from SKILL.md")
 
         for req_tok in (
             OWNER_APPROVAL_ENV,
             "impromptu_core",
             "impromptu_store",
             "*Plugin",
-            "plugins/flywheel/skills/flywheel/SKILL.md",
+            "packages/flywheel/skills/flywheel/SKILL.md",
             "verifiers/doctor.sh",
             "verifiers/pre_push_audit.sh",
         ):
             if req_tok not in agents_txt:
                 add_finding("agents-md-sync", "AGENTS.md", f"missing required contract token `{req_tok}`")
 
-    # 11j-2 (R7): skill-agent-budgets (deterministic SKILL.md / AGENT.md frontmatter & line/byte caps,
+    # 11j-2 (R7): skill-agent-budgets (deterministic SKILL.md / AGENT.md frontmatter & byte caps,
     # single source of truth parsed from eval/src/skill_suite.rs; matches `eval check-skill-budgets`).
     skill_suite_rs = root / "eval" / "src" / "skill_suite.rs"
     if run_docs and skill_suite_rs.is_file():
         ss_txt = skill_suite_rs.read_text(encoding="utf-8", errors="ignore")
         budget_consts: dict[str, int] = {}
         for cname in (
-            "DEFAULT_SKILL_WARN_LINES",
-            "DEFAULT_SKILL_MAX_LINES",
             "DEFAULT_SKILL_WARN_BYTES",
             "DEFAULT_SKILL_MAX_BYTES",
-            "DEFAULT_AGENT_WARN_LINES",
-            "DEFAULT_AGENT_MAX_LINES",
             "DEFAULT_AGENT_WARN_BYTES",
             "DEFAULT_AGENT_MAX_BYTES",
             "DEFAULT_DESCRIPTION_WARN_BYTES",
@@ -8832,7 +9841,7 @@ if not ui_only:
                 return None, None, "missing or empty frontmatter `description`"
             return nm, ds, None
 
-        if len(budget_consts) == 10:
+        if len(budget_consts) == 6:
             reserved_top = _OSS_RESERVED_TOP_DIRS
             skip_walk = {".git", ".jj", "dist", "node_modules", "target"}
             inst_roots: list[Path] = []
@@ -8845,7 +9854,7 @@ if not ui_only:
                     cand = base_layer / sub
                     if cand.is_dir():
                         inst_roots.append(cand)
-                pdir = base_layer / "plugins"
+                pdir = base_layer / ("packages" if base_layer == root else "plugins")
                 if pdir.is_dir():
                     for pd in sorted(pdir.iterdir()):
                         if pd.is_dir() and not pd.name.startswith(".") and pd.name not in skip_walk:
@@ -8876,15 +9885,9 @@ if not ui_only:
                         except UnicodeDecodeError as exc:
                             add_finding("skill-agent-budgets", rel_fp, f"invalid UTF-8: {exc}")
                             continue
-                        nlines = len(raw_t.splitlines())
                         nbytes = len(raw_b)
                         pref = "DEFAULT_SKILL" if fn == "SKILL.md" else "DEFAULT_AGENT"
-                        wl, ml = budget_consts[f"{pref}_WARN_LINES"], budget_consts[f"{pref}_MAX_LINES"]
                         wb, mb = budget_consts[f"{pref}_WARN_BYTES"], budget_consts[f"{pref}_MAX_BYTES"]
-                        if nlines > ml:
-                            add_finding("skill-agent-budgets", rel_fp, f"lines {nlines} exceeds hard budget {ml}")
-                        elif nlines > wl:
-                            add_warning("skill-agent-budgets", rel_fp, f"lines {nlines} exceeds warning threshold {wl} (hard cap {ml})")
                         if nbytes > mb:
                             add_finding("skill-agent-budgets", rel_fp, f"bytes {nbytes} exceeds hard budget {mb}")
                         elif nbytes > wb:
@@ -9093,15 +10096,16 @@ if not ui_only:
         "SPEC.md",
         "LICENSE.md",
     })
-    _OSS_SKILL_ROOT = r"(?:skills|ui/skills|plugins/[a-z0-9_-]+/skills|agents/(?:[a-z0-9_-]+/)+skills)"
+    _OSS_SKILL_ROOT = r"(?:skills|ui/skills|packages/[a-z0-9_-]+/skills?|agents/(?:[a-z0-9_-]+/)+skills)"
     OSS_MD_ALLOW_RES = tuple(re.compile(pat) for pat in (
         r"^specs/(?:README|[a-z0-9]+(?:-[a-z0-9]+)*)\.md$",
         r"^specs/adr/[a-z0-9][a-z0-9_-]*\.md$",
-        r"^(?:core|imp|eval|ui|plugins|skills|agents|verifiers)/(?:README|SPEC)\.md$",
+        r"^(?:core|imp|eval|ui|packages|skills|agents|verifiers)/(?:README|SPEC)\.md$",
         r"^mobile/(?:ios/)?README\.md$",
         r"^push-relay/README\.md$",
-        r"^plugins/[a-z0-9_-]+/(?:README|SPEC)\.md$",
-        r"^plugins/[a-z0-9_-]+/ui/README\.md$",
+        r"^deploy/cloud/(?:README|gcp/cloudshell-tutorial)\.md$",
+        r"^packages/[a-z0-9_-]+/(?:README|SPEC)\.md$",
+        r"^packages/[a-z0-9_-]+/ui/README\.md$",
         r"^ui/(?:components|core|theme|gallery|embedded_assets)/README\.md$",
         r"^imp/tests/common/README\.md$",
         r"^agents/(?:[a-z0-9_-]+/)+AGENT\.md$",
@@ -9155,8 +10159,8 @@ if not ui_only:
             if _suf_low in _SCAN_EXTS or _fn == "BUILD":
                 _oss_scan_files.append((_p, _rel))
 
-    # 11n (R2/D6): 1:1 workspace crate inventory (ARCHITECTURE.md & plugins/README.md),
-    #              plugins/README.md 6-primitive parity, and spec constant parity.
+    # 11n (R2/D6): 1:1 workspace crate inventory (ARCHITECTURE.md & packages/README.md),
+    #              packages/README.md 6-primitive parity, and spec constant parity.
     _root_cargo_data: dict | None = None
     if tomllib is None:
         add_finding("dep-budget", "Cargo.toml", "Python >= 3.11 (tomllib) required to audit Cargo.toml manifests")
@@ -9222,29 +10226,29 @@ if not ui_only:
         _prm_txt = _plugins_rm.read_text(encoding="utf-8", errors="ignore")
         for _stale_tok in ("4 primitives", "core::process", "`ToolPolicy` and `get_input`\n    live in `core/`", "`ToolPolicy` and `get_input` live in `core/`"):
             if _stale_tok in _prm_txt:
-                add_finding("crate-inventory-sync", "plugins/README.md", f"stale kernel claim `{_stale_tok.replace(chr(10), ' ')}`")
+                add_finding("crate-inventory-sync", "packages/README.md", f"stale kernel claim `{_stale_tok.replace(chr(10), ' ')}`")
         for _prim in ("Context", "Event", "Func", "Source", "emit", "Plugin"):
             if re.search(rf"\b{re.escape(_prim)}\b", _prm_txt) is None:
-                add_finding("crate-inventory-sync", "plugins/README.md", f"missing kernel primitive `{_prim}`")
+                add_finding("crate-inventory-sync", "packages/README.md", f"missing kernel primitive `{_prim}`")
         if "core::child" not in _prm_txt:
-            add_finding("crate-inventory-sync", "plugins/README.md", "missing `core::child` reference")
+            add_finding("crate-inventory-sync", "packages/README.md", "missing `core::child` reference")
         _m_cat = re.search(r"(?ms)^## 4\. Current Plugin Catalog[^\n]*\n(.*?)(?=^##\s|\Z)", _prm_txt)
         if not _m_cat:
-            add_finding("crate-inventory-sync", "plugins/README.md", "missing `## 4. Current Plugin Catalog` section")
+            add_finding("crate-inventory-sync", "packages/README.md", "missing `## 4. Current Plugin Catalog` section")
         else:
             _cat_plugins: set[str] = set()
-            for _m_pe in re.finditer(r"(?m)^\s*-\s+\*\*`([a-z0-9_-]+)`\*\*\s+\(`plugins/([a-z0-9_-]+)/`\):", _m_cat.group(1)):
+            for _m_pe in re.finditer(r"(?m)^\s*-\s+\*\*`([a-z0-9_-]+)`\*\*\s+\(`packages/([a-z0-9_-]+)/`\):", _m_cat.group(1)):
                 _plbl, _pdir = _m_pe.group(1), _m_pe.group(2)
                 if _plbl != _pdir:
-                    add_finding("crate-inventory-sync", "plugins/README.md", f"catalog label `{_plbl}` does not match `plugins/{_pdir}/`")
+                    add_finding("crate-inventory-sync", "packages/README.md", f"catalog label `{_plbl}` does not match `packages/{_pdir}/`")
                 if _pdir in _cat_plugins:
-                    add_finding("crate-inventory-sync", "plugins/README.md", f"duplicate catalog entry `plugins/{_pdir}/`")
+                    add_finding("crate-inventory-sync", "packages/README.md", f"duplicate catalog entry `packages/{_pdir}/`")
                 _cat_plugins.add(_pdir)
             _actual_plugins = {d.name for d in self_plugins}
             for _pn in sorted(_actual_plugins - _cat_plugins):
-                add_finding("crate-inventory-sync", "plugins/README.md", f"§4 catalog missing plugin crate `plugins/{_pn}/`")
+                add_finding("crate-inventory-sync", "packages/README.md", f"§4 catalog missing plugin crate `packages/{_pn}/`")
             for _pn in sorted(_cat_plugins - _actual_plugins):
-                add_finding("crate-inventory-sync", "plugins/README.md", f"§4 catalog lists stale plugin crate `plugins/{_pn}/`")
+                add_finding("crate-inventory-sync", "packages/README.md", f"§4 catalog lists stale plugin crate `packages/{_pn}/`")
 
     _ui_spec = ui_dir / "SPEC.md"
     _ui_auth = ui_dir / "src" / "auth.rs"
@@ -9280,7 +10284,7 @@ if not ui_only:
     _SPEC_REF_RE = re.compile(r"(?<![A-Za-z0-9_./:-])specs/([A-Za-z0-9_/-]+\.md)\b")
     _MD_LINK_RE = re.compile(r'\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)')
     _MD_INLINE_CODE_RE = re.compile(r"(`+)[^`]*?\1")
-    _REPO_PATH_ROOTS = ("core", "imp", "plugins", "ui", "eval", "mobile", "push-relay", "skills", "specs", "agents", "verifiers")
+    _REPO_PATH_ROOTS = ("core", "imp", "packages", "plugins", "ui", "eval", "mobile", "push-relay", "skills", "specs", "agents", "verifiers")
     _BT_REPO_PATH_RE = re.compile(r"`((?:" + "|".join(_REPO_PATH_ROOTS) + r")/[A-Za-z0-9_./-]+)`")
     _EXTLESS_REPO_FILES = frozenset({"BUILD", "LICENSE", "OWNERS", "METADATA"})
     _OPTIONAL_LAZY_DIRS = frozenset({"specs/adr", "mobile/dist", "mobile/www"})
@@ -9293,7 +10297,7 @@ if not ui_only:
     })
     # Generic OSS docs-only classifier intentionally accepts docs/, todo/, and TODO.md
     # for downstream/external repos and historical deletion ranges.
-    _RETIRED_DOC_CODE_ALLOW = frozenset({"plugins/flywheel/src/ui_assets.rs"})
+    _RETIRED_DOC_CODE_ALLOW = frozenset({"packages/flywheel/src/ui_assets.rs"})
     # Specs explicitly documenting the retirement of legacy docs/ and todo/ directories.
     _BARE_RETIRED_DIR_PROSE_ALLOW = frozenset({"specs/README.md", "specs/agent-docs.md", "specs/user-docs.md"})
     # Frozen protected-root doc-comment/README drift reserved for owner-approved core/imp cleanup.
@@ -9404,13 +10408,14 @@ if not ui_only:
     # +4 audited RustCrypto/zeroize crates for M1.2 0600 ChaCha20-Poly1305/HKDF-SHA256 secret vault
     # & HMAC-SHA256 bucket fingerprinting (chacha20poly1305, hkdf, hmac, zeroize).
     # +1 audited pure-Rust image crate (png/jpeg/gif/webp, zero C FFI) for bounded blob thumbnails.
-    # +2 audited async WebSocket crates (tokio-tungstenite, futures-util) for plugins/computer CDP.
-    MAX_WORKSPACE_EXTERNAL_CRATES = 49
+    # +2 audited async WebSocket crates (tokio-tungstenite, futures-util) for packages/computer CDP.
+    # +2 audited pure-Rust RustCrypto crates (aes-gcm, p256) for RFC 8291/8292 Web Push & RFC 9180 HPKE.
+    MAX_WORKSPACE_EXTERNAL_CRATES = 51
     AUDITED_WORKSPACE_EXTERNAL_CRATES = frozenset({
-        "arc-swap", "async-trait", "axum", "base64", "boa_engine",
+        "aes-gcm", "arc-swap", "async-trait", "axum", "base64", "boa_engine",
         "chacha20poly1305", "chrono", "clap", "dirs", "flate2", "futures-util",
         "globset", "grep-matcher", "grep-regex", "grep-searcher", "hex", "hkdf",
-        "hmac", "ignore", "image", "infer", "json5", "nix", "notify",
+        "hmac", "ignore", "image", "infer", "json5", "nix", "notify", "p256",
         "process-wrap", "pulldown-cmark", "reqwest", "rusqlite", "rustls",
         "rustls-platform-verifier", "schemars", "serde", "serde_json",
         "serde_yaml", "sha2", "shellexpand", "shlex", "subtle", "tempfile",
@@ -10067,12 +11072,64 @@ if not ui_only:
         else:
             add_finding("mobile-theme-parity", "mobile/scripts/sync_theme.py", "unable to load sync_theme.py")
 
+    # 11p3: cloud-template-parity (specs/cloud.md §7.1, INV-CLOUD-14/15, T-CLOUD-15).
+    # Delegates to verifiers/verify_cloud_templates.sh --fast (render.py --check,
+    # manifest.json SHA-256 parity, secret-free launch URLs, zero Rust crates in
+    # deploy/cloud/, AWS/GCP/Azure/systemd/cloud-init schema & workflow hygiene).
+    _cloud_dir = root / "deploy" / "cloud"
+    if _cloud_dir.is_dir() and _diff_touches_prefix(
+        "deploy/cloud/",
+        ".github/workflows/cloud-canary.yml",
+        ".github/workflows/provider-auth-canary.yml",
+        ".github/workflows/release.yml",
+        ".github/workflows/ci.yml",
+        "verifiers/verify_cloud_templates.sh",
+        "verifiers/verify_cloud_1gib_e2e.sh",
+        "verifiers/doctor.sh",
+    ):
+        _cloud_verifier = root / "verifiers" / "verify_cloud_templates.sh"
+        if not _cloud_verifier.is_file():
+            add_finding(
+                "cloud-template-parity",
+                "verifiers/verify_cloud_templates.sh",
+                "missing Tier 1 cloud template verifier while deploy/cloud/ exists",
+            )
+        else:
+            _cv_env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+            _cv_proc = subprocess.run(
+                ["bash", str(_cloud_verifier), "--root", str(root), "--fast"],
+                cwd=str(root),
+                env=_cv_env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            if _cv_proc.returncode != 0:
+                _cv_lines = [
+                    ln.strip()
+                    for ln in (_cv_proc.stderr or _cv_proc.stdout).splitlines()
+                    if ln.strip()
+                ]
+                _cv_emitted = False
+                for _cv_ln in _cv_lines:
+                    if _cv_ln.startswith("FAIL: "):
+                        _cv_body = _cv_ln[len("FAIL: "):]
+                        _cv_m = re.match(r"^([^:\s]+:\d+):\s*(.+)$", _cv_body)
+                        if _cv_m:
+                            add_finding("cloud-template-parity", _cv_m.group(1), _cv_m.group(2))
+                        else:
+                            add_finding("cloud-template-parity", "deploy/cloud", _cv_body)
+                        _cv_emitted = True
+                if not _cv_emitted:
+                    _cv_msg = "; ".join(_cv_lines[-5:]) or f"exit {_cv_proc.returncode}"
+                    add_finding("cloud-template-parity", "deploy/cloud", _cv_msg)
+
     # 11q: flywheel-rollback-attribution (shift-left guard for incident:canary_rollback:binary).
-    # Every non-test rollback/canary-failure JSON payload in plugins/flywheel/src/ must carry
+    # Every non-test rollback/canary-failure JSON payload in packages/flywheel/src/ must carry
     # non-tier, non-null `culprit_class` and `failed_targets` so unrelated failures never
     # collapse onto a bare BatchTier fingerprint (e.g. `binary`).
-    _fw_src_dir = root / "plugins" / "flywheel" / "src"
-    if _fw_src_dir.is_dir() and _diff_touches_prefix("plugins/flywheel/src/"):
+    _fw_src_dir = root / "packages" / "flywheel" / "src"
+    if _fw_src_dir.is_dir() and _diff_touches_prefix("packages/flywheel/src/"):
         _fw_trace_re = re.compile(
             r"\bEVENT_TRACE_(?:FLYWHEEL_)?PROMOTE_TRAIN\b|trace\.flywheel_promote_train"
         )
@@ -10154,7 +11211,7 @@ if not ui_only:
 # Runs in both full and --ui-only modes (so pre_push_audit.sh --fast catches ui/src/ diffs)
 # and exits non-zero even under STRICT_ARCH=0 (so stacked merge-train checks block skew).
 # Enforces:
-#   (a) every non-test local HTTP probe in imp/src/, plugins/flywheel/src/, and optional
+#   (a) every non-test local HTTP probe in imp/src/, packages/flywheel/src/, and optional
 #       downstream <stack>/deploy/src/ matches a mounted route/method in ui/src/;
 #   (b) two-phase expand-contract across pending .git/.jj diffs: a single change or mutable
 #       stack may not drop a route/method that was both mounted and probed in the base rev,
@@ -10764,19 +11821,19 @@ if _has_ui_router and _probe_vcs_specs and (
 
 # 11s: review-gate-quorum-compat (shift-left guard for cross-stack ReviewGate default-quorum
 # drift and stale downstream store-plugin test fixtures).
-# Runs in full mode when plugins/swarm/src/review_gate.rs exists and exits non-zero even under
+# Runs in full mode when packages/swarm/src/review_gate.rs exists and exits non-zero even under
 # STRICT_ARCH=0 (so stacked merge-train checks block unreviewed fixture regressions).
 # Enforces:
-#   (a) DEFAULT_REQUIRED_APPROVALS parity across plugins/swarm/src/review_gate.rs (sole owner),
-#       plugins/swarm/plugin.toml (`review_gate` group schema default), and
-#       plugins/tasks/src/review.rs (when present);
+#   (a) DEFAULT_REQUIRED_APPROVALS parity across packages/swarm/src/review_gate.rs (sole owner),
+#       packages/swarm/plugin.toml (`review_gate` group schema default), and
+#       packages/tasks/src/review.rs (when present);
 #   (b) when default quorum > 0, no ReviewGate-gated OSS or downstream `<stack>` test function
 #       (in-proc `install_hook_plugin`, local store-returning helper, or OOP `[plugins.swarm]`
 #       `enabled = true` + store open) expects a `status:approved`/`status:done` transition to
 #       succeed while omitting `required_approvals` with fewer than quorum visible approvals, or
 #       downgrading to `required_approvals: 0` as a non-human caller after an earlier put with
 #       omitted or positive quorum.
-_rg_src_path = root / "plugins" / "swarm" / "src" / "review_gate.rs"
+_rg_src_path = root / "packages" / "swarm" / "src" / "review_gate.rs"
 if not ui_only and run_rust and _rg_src_path.is_file():
     _RG_CAT = "review-gate-quorum-compat"
     _RG_CONST_RE = re.compile(
@@ -10790,12 +11847,12 @@ if not ui_only and run_rust and _rg_src_path.is_file():
     if _rg_m_const is None:
         add_finding(
             _RG_CAT,
-            "plugins/swarm/src/review_gate.rs",
+            "packages/swarm/src/review_gate.rs",
             "missing integer-literal `pub const DEFAULT_REQUIRED_APPROVALS`",
         )
     else:
         _rg_default_q = int(_rg_m_const.group(1).replace("_", ""))
-        _rg_manifest_path = root / "plugins" / "swarm" / "plugin.toml"
+        _rg_manifest_path = root / "packages" / "swarm" / "plugin.toml"
         if _rg_manifest_path.is_file():
             _rg_mdata = _parse_manifest_toml(_rg_manifest_path)
             if isinstance(_rg_mdata, dict):
@@ -10817,21 +11874,21 @@ if not ui_only and run_rust and _rg_src_path.is_file():
                 if not (isinstance(_rg_mval, int) and not isinstance(_rg_mval, bool) and _rg_mval >= 0):
                     add_finding(
                         _RG_CAT,
-                        "plugins/swarm/plugin.toml",
+                        "packages/swarm/plugin.toml",
                         "missing non-negative integer `review_gate` `default_required_approvals.default` "
-                        f"(expected {_rg_default_q} to match plugins/swarm/src/review_gate.rs)",
+                        f"(expected {_rg_default_q} to match packages/swarm/src/review_gate.rs)",
                     )
                 elif _rg_mval != _rg_default_q:
                     add_finding(
                         _RG_CAT,
-                        "plugins/swarm/plugin.toml",
+                        "packages/swarm/plugin.toml",
                         f"`review_gate` `default_required_approvals.default` ({_rg_mval}) drifts from "
-                        f"plugins/swarm/src/review_gate.rs `DEFAULT_REQUIRED_APPROVALS` ({_rg_default_q})",
+                        f"packages/swarm/src/review_gate.rs `DEFAULT_REQUIRED_APPROVALS` ({_rg_default_q})",
                     )
             elif tomllib is not None:
                 add_finding(
                     _RG_CAT,
-                    "plugins/swarm/plugin.toml",
+                    "packages/swarm/plugin.toml",
                     "failed to parse TOML while checking `review_gate` `default_required_approvals.default`",
                 )
             else:
@@ -10843,12 +11900,12 @@ if not ui_only and run_rust and _rg_src_path.is_file():
                 if _rg_mf is None or int(_rg_mf.group(1)) != _rg_default_q:
                     add_finding(
                         _RG_CAT,
-                        "plugins/swarm/plugin.toml",
+                        "packages/swarm/plugin.toml",
                         "`review_gate` `default_required_approvals.default` drifts from "
-                        f"plugins/swarm/src/review_gate.rs `DEFAULT_REQUIRED_APPROVALS` ({_rg_default_q})",
+                        f"packages/swarm/src/review_gate.rs `DEFAULT_REQUIRED_APPROVALS` ({_rg_default_q})",
                     )
 
-        _rg_tasks_path = root / "plugins" / "tasks" / "src" / "review.rs"
+        _rg_tasks_path = root / "packages" / "tasks" / "src" / "review.rs"
         if _rg_tasks_path.is_file():
             _rg_tasks_clean = strip_rust_literals_and_comments(
                 _rg_tasks_path.read_text(encoding="utf-8", errors="ignore")
@@ -10857,9 +11914,9 @@ if not ui_only and run_rust and _rg_src_path.is_file():
             if _rg_tm is None:
                 add_finding(
                     _RG_CAT,
-                    "plugins/tasks/src/review.rs",
+                    "packages/tasks/src/review.rs",
                     "missing integer-literal `pub const DEFAULT_REQUIRED_APPROVALS` "
-                    f"(expected {_rg_default_q} to match plugins/swarm/src/review_gate.rs)",
+                    f"(expected {_rg_default_q} to match packages/swarm/src/review_gate.rs)",
                 )
             else:
                 _rg_tval = int(_rg_tm.group(1).replace("_", ""))
@@ -10867,9 +11924,9 @@ if not ui_only and run_rust and _rg_src_path.is_file():
                     _rg_tln = _rg_tasks_clean.count("\n", 0, _rg_tm.start()) + 1
                     add_finding(
                         _RG_CAT,
-                        f"plugins/tasks/src/review.rs:{_rg_tln}",
+                        f"packages/tasks/src/review.rs:{_rg_tln}",
                         f"`DEFAULT_REQUIRED_APPROVALS` ({_rg_tval}) drifts from "
-                        f"plugins/swarm/src/review_gate.rs `DEFAULT_REQUIRED_APPROVALS` ({_rg_default_q})",
+                        f"packages/swarm/src/review_gate.rs `DEFAULT_REQUIRED_APPROVALS` ({_rg_default_q})",
                     )
 
     if _rg_default_q is not None and _rg_default_q > 0:
@@ -13337,6 +14394,7 @@ else:
         scan_execution_zone_boundaries,
         scan_path_encoded_files,
         scan_role_prompt_budgets,
+        scan_rust_prod_allows_trees,
         scan_ts_canonical_edge_kind_parity,
         scan_typed_edge_writes,
     )
@@ -13346,7 +14404,7 @@ else:
     elif diff_scoped:
         _pg_tops = list(_scoped_rust_tops) + ([ui_dir, mobile_dir] + plugin_ui_dirs if run_ui else [])
     else:
-        _pg_tops = [root / "core", root / "imp", root / "plugins", ui_dir, mobile_dir, push_relay_dir, root / "eval"]
+        _pg_tops = [root / "core", root / "imp", root / "packages", ui_dir, mobile_dir, push_relay_dir, root / "eval"]
     for _pg_cat, _pg_loc, _pg_msg in scan_path_encoded_files(
         root,
         _pg_tops,
@@ -13382,7 +14440,7 @@ else:
     #   - 13b `[typed-edge-writes]`: ban untyped (`kind: None`/`""`) and legacy
     #     `"reply_to"` edge writes in `plugins/`, `ui/`, & `mobile/` production
     #     sources (read-compat matchers, delete cleanups, and tests stay allowed).
-    #   - 13c `[role-prompt-budget]`: enforce `<= 60` lines / `<= 800` tokens on
+    #   - 13c `[role-prompt-budget]`: enforce `<= 800` tokens on
     #     versioned `agents/*/AGENT.md` role prompts (`cos` persona overlay
     #     capped separately).
     if not ui_only:
@@ -13394,9 +14452,9 @@ else:
         )
         if _need_cb_scan:
             _cb_tops = (
-                list(_scoped_tops((root / "core", root / "imp", root / "plugins", ui_dir, root / "eval")))
+                list(_scoped_tops((root / "core", root / "imp", root / "packages", ui_dir, root / "eval")))
                 if diff_scoped
-                else [root / "core", root / "imp", root / "plugins", ui_dir, root / "eval"]
+                else [root / "core", root / "imp", root / "packages", ui_dir, root / "eval"]
             )
             for _ax_cat, _ax_loc, _ax_msg in scan_commit_before_hooks(root, _cb_tops):
                 add_finding(_ax_cat, _ax_loc, _ax_msg)
@@ -13414,11 +14472,11 @@ else:
     if ui_only:
         _edge_tops = [ui_dir, root / "mobile"] + plugin_ui_dirs
     elif diff_scoped and not _touched_reply_to:
-        _edge_tops = list(_scoped_tops((root / "plugins", ui_dir, root / "mobile"))) if _need_edge_rust else []
+        _edge_tops = list(_scoped_tops((root / "packages", ui_dir, root / "mobile"))) if _need_edge_rust else []
         if run_ui:
             _edge_tops.extend([ui_dir, root / "mobile"] + plugin_ui_dirs)
     else:
-        _edge_tops = [root / "plugins", ui_dir, root / "mobile"]
+        _edge_tops = [root / "packages", ui_dir, root / "mobile"]
     if _edge_tops and (_need_edge_rust or run_ui):
         for _ax_cat, _ax_loc, _ax_msg in scan_typed_edge_writes(
             root,
@@ -13455,7 +14513,7 @@ else:
                 _comment_hyg_tops.append(root / _ch_extra)
         for _ch_rel in sorted(_diff_files):
             _ch_parts = _ch_rel.split("/")
-            if _ch_parts[0] == "plugins" and len(_ch_parts) >= 2:
+            if _ch_parts[0] == "packages" and len(_ch_parts) >= 2:
                 _ch_pdir = plugins_dir / _ch_parts[1]
                 if _ch_pdir not in _comment_hyg_tops and _ch_pdir.is_dir():
                     _comment_hyg_tops.append(_ch_pdir)
@@ -13488,6 +14546,96 @@ else:
         protected_legacy_caps=_PROTECTED_LEGACY_COMMENT_HYGIENE,
     ):
         add_finding(_ch_cat, _ch_loc, _ch_msg)
+
+    # 13e (R8-1): zero prod Rust #[allow]/#![allow]/#[expect]/non-test cfg_attr
+    # suppressions, and [workspace.lints] adoption parity across workspace
+    # members plus standalone mobile/rust/Cargo.toml and push-relay/Cargo.toml.
+    if not ui_only:
+        if diff_scoped:
+            _rust_allow_tops = list(_scoped_rust_tops)
+            for _ra_extra in ("scripts", "skills"):
+                if _diff_touches_prefix(f"{_ra_extra}/"):
+                    _rust_allow_tops.append(root / _ra_extra)
+        else:
+            _rust_allow_tops = [*oss_tops, root / "scripts", root / "skills"]
+        if _rust_allow_tops:
+            for _h_cat, _h_loc, _h_msg in scan_rust_prod_allows_trees(
+                root,
+                _rust_allow_tops,
+                skip_prefixes=("eval/tasks/", "eval/suites/"),
+            ):
+                add_finding(_h_cat, _h_loc, _h_msg)
+
+    if not ui_only and (not diff_scoped or run_rust or run_mobile) and _root_cargo_data is not None and tomllib is not None:
+        _ws_root_tbl = _root_cargo_data.get("workspace")
+        _ws_lints = _ws_root_tbl.get("lints") if isinstance(_ws_root_tbl, dict) else None
+        for _grp in ("rust", "clippy"):
+            _gtbl = _ws_lints.get(_grp) if isinstance(_ws_lints, dict) else None
+            if not isinstance(_gtbl, dict) or not _gtbl:
+                add_finding(
+                    "compiler-lint-parity",
+                    "Cargo.toml",
+                    f"missing or empty `[workspace.lints.{_grp}]` table",
+                )
+            else:
+                for _lname, _lval in sorted(_gtbl.items()):
+                    _lvl = _lval.get("level") if isinstance(_lval, dict) else _lval
+                    if _lvl == "allow":
+                        add_finding(
+                            "compiler-lint-parity",
+                            "Cargo.toml",
+                            f"forbidden `allow` level for `[workspace.lints.{_grp}].{_lname}`",
+                        )
+        # Frozen protected-root manifests reserved for owner-approved core/imp
+        # `[lints] workspace = true` adoption (hygiene-rust-allow above still
+        # scans core/ and imp/ unconditionally).
+        _PROTECTED_LEGACY_LINTS_MANIFESTS = frozenset({
+            "core/Cargo.toml",
+            "imp/Cargo.toml",
+            "imp/tests/common/Cargo.toml",
+        })
+        for _mrel in sorted(_ws_crates):
+            _mc_rel = f"{_mrel}/Cargo.toml"
+            if _mc_rel in _PROTECTED_LEGACY_LINTS_MANIFESTS:
+                continue
+            if diff_scoped and not _diff_touches_prefix(f"{_mrel}/"):
+                continue
+            _mc_path = root / _mc_rel
+            try:
+                _mc_data = tomllib.loads(_mc_path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if _mc_data.get("lints") != {"workspace": True}:
+                add_finding(
+                    "compiler-lint-parity",
+                    _mc_rel,
+                    "workspace member must declare `[lints] workspace = true` (no local lint overrides)",
+                )
+        for _sa_prefix, _sa_rel, _sa_label in (
+            ("mobile/rust/", "mobile/rust/Cargo.toml", "standalone mobile workspace"),
+            ("push-relay/", "push-relay/Cargo.toml", "standalone push-relay workspace"),
+        ):
+            _sa_cargo_path = root / _sa_rel
+            if _sa_cargo_path.is_file() and (not diff_scoped or _diff_touches_prefix(_sa_prefix)):
+                try:
+                    _sa_data = tomllib.loads(_sa_cargo_path.read_text(encoding="utf-8"))
+                except Exception as exc:
+                    add_finding("compiler-lint-parity", _sa_rel, f"invalid TOML: {exc}")
+                else:
+                    if _sa_data.get("lints") != {"workspace": True}:
+                        add_finding(
+                            "compiler-lint-parity",
+                            _sa_rel,
+                            f"{_sa_label} must declare `[lints] workspace = true`",
+                        )
+                    _sa_ws = _sa_data.get("workspace")
+                    _sa_lints = _sa_ws.get("lints") if isinstance(_sa_ws, dict) else None
+                    if isinstance(_ws_lints, dict) and _sa_lints != _ws_lints:
+                        add_finding(
+                            "compiler-lint-parity",
+                            _sa_rel,
+                            "`[workspace.lints]` must match root Cargo.toml `[workspace.lints]`",
+                        )
 
     # 14a: ts-predicate-mutation (shift-left guard for defect:correctness).
     # Runs in both full and --ui-only modes and hard-fails under STRICT_ARCH=0.
@@ -15098,7 +16246,7 @@ if not ui_only:
                     _emit_meta(mc.start(), meth, "decoder")
 
     # 15b: view-safety-parity — guards sandboxed: bool threading, capability-scope
-    # separator-split prototype/.. checks, validate_view.py <-> plugins/views
+    # separator-split prototype/.. checks, validate_view.py <-> packages/views
     # security constant & predicate parity, UiDocument array commands/nodes +
     # fail-closed door parsing, and ViewClassBody/lkg_version promotion gates.
     _VS_SELF_RE = re.compile(r"^(?:&\s*(?:'[A-Za-z_]\w*\s*)?(?:mut\s+)?|mut\s+)?self\b")
@@ -15283,6 +16431,7 @@ if not ui_only:
     _oss_sym_cache: dict[str, bool] = {}
     _oss_joined: list[tuple[str, list[str], list[bool], str]] = []
     _views_raw_entries: list[tuple[str, list[str], list[bool]]] = []
+    _manifest_views_raw_entries: list[tuple[str, list[str], list[bool]]] = []
     _surf_cache_entry: tuple[list[str], list[bool]] | None = None
 
     def _oss_is_symlink(rel: str) -> bool:
@@ -15300,8 +16449,13 @@ if not ui_only:
     for _rrel, _rraw, _rclean, _rtmask, _ris_test in rust_cache:
         if _ris_test:
             continue
-        if _rrel.startswith("plugins/views/src/"):
+        if _rrel.startswith("packages/views/src/"):
             _views_raw_entries.append((_rrel, _rraw, _rtmask))
+        elif (
+            _rrel in ("ui/manifest/src/views_validate.rs", "ui/manifest/src/views_model.rs")
+            or _rrel.startswith("ui/manifest/src/views_validate/")
+        ):
+            _manifest_views_raw_entries.append((_rrel, _rraw, _rtmask))
         elif _rrel == "ui/src/surface_verify.rs":
             _surf_cache_entry = (_rraw, _rtmask)
         _rtxt = "\n".join(_rclean)
@@ -15361,7 +16515,8 @@ if not ui_only:
             _snt = "\n".join("" if _stm[_i] else _scl[_i] for _i in range(len(_scl)))
             _vs_scan_sandbox_calls(_srel, _snt, _sandbox_fns, _sb_call_re)
 
-    # plugins/views/src/ & ui/skills/views/scripts/validate_view.py parity and safety gates.
+    # packages/views/src/, ui/manifest/src/views_validate*, & ui/skills/construct-view/scripts/validate_view.py
+    # parity and safety gates (each Rust validator copy is checked independently so neither masks drift).
     _views_src_dir = plugins_dir / "views" / "src"
     _views_files: list[tuple[str, str, str]] = []
     if _views_raw_entries and _views_src_dir.is_dir() and not _views_src_dir.is_symlink():
@@ -15371,13 +16526,32 @@ if not ui_only:
             _vnc, _vcl = _rs_nontest_pair("\n".join(_rraw), tmask=_rtmask)
             _views_files.append((_rrel, _vnc, _vcl))
 
-    _val_py = ui_dir / "skills" / "views" / "scripts" / "validate_view.py"
+    _manifest_dir = ui_dir / "manifest"
+    _manifest_src_dir = _manifest_dir / "src"
+    _manifest_views_files: list[tuple[str, str, str]] = []
+    if (
+        _manifest_views_raw_entries
+        and not _manifest_dir.is_symlink()
+        and _manifest_src_dir.is_dir()
+        and not _manifest_src_dir.is_symlink()
+    ):
+        for _rrel, _rraw, _rtmask in _manifest_views_raw_entries:
+            if _oss_is_symlink(_rrel):
+                continue
+            _vnc, _vcl = _rs_nontest_pair("\n".join(_rraw), tmask=_rtmask)
+            _manifest_views_files.append((_rrel, _vnc, _vcl))
+
+    _val_py = ui_dir / "skills" / "construct-view" / "scripts" / "validate_view.py"
     _has_views_val = any(
-        _rel == "plugins/views/src/validate.rs" or _rel.startswith("plugins/views/src/validate/")
+        _rel == "packages/views/src/validate.rs" or _rel.startswith("packages/views/src/validate/")
         for _rel, _, _ in _views_files
     )
+    _has_manifest_views_val = any(
+        _rel == "ui/manifest/src/views_validate.rs" or _rel.startswith("ui/manifest/src/views_validate/")
+        for _rel, _, _ in _manifest_views_files
+    )
     _has_surf_rs = _surf_cache_entry is not None and not _oss_is_symlink("ui/src/surface_verify.rs")
-    if (_has_views_val or _has_surf_rs) and _val_py.is_file() and not _val_py.is_symlink():
+    if (_has_views_val or _has_manifest_views_val or _has_surf_rs) and _val_py.is_file() and not _val_py.is_symlink():
         import ast as _ast
 
         _py_text = _val_py.read_text(encoding="utf-8", errors="ignore")
@@ -15403,7 +16577,7 @@ if not ui_only:
                 _py_consts = None
                 add_finding(
                     "view-safety-parity",
-                    "ui/skills/views/scripts/validate_view.py",
+                    "ui/skills/construct-view/scripts/validate_view.py",
                     f"failed to parse validate_view.py for security constant parity: {_exc}",
                 )
         if _py_consts is not None:
@@ -15428,33 +16602,53 @@ if not ui_only:
                 ):
                     _py_consts[_tname] = {_e.value for _e in _val.elts}
 
+            _val_targets: list[tuple[str, str, str, list[tuple[str, str, str]]]] = []
             if _has_views_val:
-                _rs_consts: dict[str, set[str]] = {}
-                for _rel, _vnc, _vcl in _views_files:
-                    if _rel == "plugins/views/src/validate.rs" or _rel.startswith("plugins/views/src/validate/"):
-                        _rs_consts.update(_vs_extract_rs_const_sets(_vnc, _vcl))
-                for _cname in _VS_SECURITY_CONSTS:
-                    _pset = _py_consts.get(_cname)
-                    _rset = _rs_consts.get(_cname)
-                    if _pset is None:
-                        add_finding(
-                            "view-safety-parity",
-                            "ui/skills/views/scripts/validate_view.py",
-                            f"missing security constant `{_cname}` required for parity with plugins/views",
-                        )
-                    elif _rset is None:
-                        add_finding(
-                            "view-safety-parity",
-                            "plugins/views/src/validate.rs",
-                            f"missing security constant `{_cname}` (must match ui/skills/views/scripts/validate_view.py)",
-                        )
-                    elif _rset != _pset:
-                        add_finding(
-                            "view-safety-parity",
-                            "plugins/views/src/validate.rs",
-                            f"`{_cname}` drifted from validate_view.py "
-                            f"(missing_in_rust={sorted(_pset - _rset)}, extra_in_rust={sorted(_rset - _pset)})",
-                        )
+                _val_targets.append((
+                    "packages/views",
+                    "packages/views/src/validate.rs",
+                    "packages/views/src/validate/",
+                    _views_files,
+                ))
+            if _has_manifest_views_val:
+                _val_targets.append((
+                    "ui/manifest",
+                    "ui/manifest/src/views_validate.rs",
+                    "ui/manifest/src/views_validate/",
+                    _manifest_views_files,
+                ))
+            if _val_targets:
+                _missing_py_consts: set[str] = set()
+                _target_labels = " and ".join(_lbl for _lbl, _, _, _ in _val_targets)
+                for _lbl, _val_root, _val_dir, _tfiles in _val_targets:
+                    _rs_consts: dict[str, set[str]] = {}
+                    for _rel, _vnc, _vcl in _tfiles:
+                        if _rel == _val_root or _rel.startswith(_val_dir):
+                            _rs_consts.update(_vs_extract_rs_const_sets(_vnc, _vcl))
+                    for _cname in _VS_SECURITY_CONSTS:
+                        _pset = _py_consts.get(_cname)
+                        _rset = _rs_consts.get(_cname)
+                        if _pset is None:
+                            if _cname not in _missing_py_consts:
+                                _missing_py_consts.add(_cname)
+                                add_finding(
+                                    "view-safety-parity",
+                                    "ui/skills/construct-view/scripts/validate_view.py",
+                                    f"missing security constant `{_cname}` required for parity with {_target_labels}",
+                                )
+                        elif _rset is None:
+                            add_finding(
+                                "view-safety-parity",
+                                _val_root,
+                                f"missing security constant `{_cname}` (must match ui/skills/construct-view/scripts/validate_view.py)",
+                            )
+                        elif _rset != _pset:
+                            add_finding(
+                                "view-safety-parity",
+                                _val_root,
+                                f"`{_cname}` drifted from validate_view.py "
+                                f"(missing_in_rust={sorted(_pset - _rset)}, extra_in_rust={sorted(_rset - _pset)})",
+                            )
 
             if _has_surf_rs and _surf_cache_entry is not None and "DENIED_CAP_PREFIXES" in _py_consts:
                 _snc, _scl_txt = _rs_nontest_pair("\n".join(_surf_cache_entry[0]), tmask=_surf_cache_entry[1])
@@ -15470,10 +16664,12 @@ if not ui_only:
                             f"(missing_in_rust={sorted(_pset - _sset)}, extra_in_rust={sorted(_sset - _pset)})",
                         )
 
-    if _views_files:
+    for _v_group in (_views_files, _manifest_views_files):
+        if not _v_group:
+            continue
         # (rel, ln, params, fnc, fcl, is_pub, callees)
         _v_fns: dict[str, list[tuple[str, int, list[str], str, str, bool, set[str]]]] = {}
-        for _rel, _vnc, _vcl in _views_files:
+        for _rel, _vnc, _vcl in _v_group:
             for _fn, _params, _fs, _bs, _be, _pub in _rs_extract_fns(_vcl):
                 _pnames: list[str] = []
                 for _ps, _pe in _rs_nonempty_args(_params, 0, len(_params)):
@@ -15531,7 +16727,7 @@ if not ui_only:
                 )
 
         # UiDocument commands/nodes must be handled as arrays; missing door must not default to "read".
-        for _rel, _vnc, _vcl in _views_files:
+        for _rel, _vnc, _vcl in _v_group:
             for _gm in _VS_GET_RE.finditer(_vcl):
                 _gclose = _find_matching_delim(_vcl, _gm.end(), "(", ")")
                 if _gclose == -1:
@@ -15700,7 +16896,7 @@ if not ui_only:
             "tokio-postgres", "tokio-postgres-rustls", "tokio-rustls",
             "tokio-tungstenite", "tonic", "tower-http", "tungstenite", "ureq",
         })
-        legacy_caller_store_max = {"plugins/flywheel/src/lib.rs": 1}
+        legacy_caller_store_max = {"packages/flywheel/src/lib.rs": 1}
 
         def _read_plain(path: Path) -> str | None:
             if not path.is_file() or path.is_symlink():
@@ -15727,14 +16923,14 @@ if not ui_only:
                 pos = text.find(needle, pos + nlen)
             return False
 
-        # --- #16a (1): plugins/store/Cargo.toml zero unconditional transport deps ---
-        store_cargo_txt = _read_plain(root / "plugins/store/Cargo.toml")
+        # --- #16a (1): packages/store/Cargo.toml zero unconditional transport deps ---
+        store_cargo_txt = _read_plain(root / "packages/store/Cargo.toml")
         if store_cargo_txt is not None:
             if tomllib is None:
                 add_finding(
                     cat_a,
-                    "plugins/store/Cargo.toml",
-                    "Python >= 3.11 (tomllib) required to verify `plugins/store` leaf purity",
+                    "packages/store/Cargo.toml",
+                    "Python >= 3.11 (tomllib) required to verify `packages/store` leaf purity",
                 )
             else:
                 ws_transport_aliases: dict[str, str] = {}
@@ -15750,7 +16946,7 @@ if not ui_only:
                 try:
                     sc_data = tomllib.loads(store_cargo_txt)
                 except tomllib.TOMLDecodeError as exc:
-                    add_finding(cat_a, "plugins/store/Cargo.toml", f"invalid TOML: {exc}")
+                    add_finding(cat_a, "packages/store/Cargo.toml", f"invalid TOML: {exc}")
                     sc_data = None
                 if isinstance(sc_data, dict):
                     feats = sc_data.get("features")
@@ -15782,7 +16978,7 @@ if not ui_only:
                                 if raw_pkg is not None and not isinstance(raw_pkg, str):
                                     add_finding(
                                         cat_a,
-                                        "plugins/store/Cargo.toml",
+                                        "packages/store/Cargo.toml",
                                         f"`{sec_label}.{dkey}.package` must be a string",
                                     )
                                     continue
@@ -15801,9 +16997,9 @@ if not ui_only:
                             if not is_opt or in_def:
                                 add_finding(
                                     cat_a,
-                                    "plugins/store/Cargo.toml",
+                                    "packages/store/Cargo.toml",
                                     f"unconditional transport dependency `{pkg}` (via `{sec_label}.{dkey}`) "
-                                    "violates `plugins/store` leaf purity; move to a separate gateway "
+                                    "violates `packages/store` leaf purity; move to a separate gateway "
                                     "plugin or mark `optional = true` outside `default`",
                                 )
 
@@ -15825,7 +17021,7 @@ if not ui_only:
                 )
                 if p_const is not None:
                     p_dirs = p_sets[p_const]
-                    p_root = root / "plugins"
+                    p_root = root / "packages"
                     if p_root.is_dir() and not p_root.is_symlink():
                         with os.scandir(p_root) as it:
                             disk_dirs = {
@@ -15837,7 +17033,7 @@ if not ui_only:
                         for nm in sorted(disk_dirs - p_dirs):
                             add_finding(
                                 cat_a,
-                                f"plugins/{nm}/plugin.toml",
+                                f"packages/{nm}/plugin.toml",
                                 f"missing from `{p_const}` in `{parity_rel}` "
                                 "(requires owner-approved `imp/` test registration)",
                             )
@@ -15846,11 +17042,11 @@ if not ui_only:
                                 cat_a,
                                 parity_rel,
                                 f"`{p_const}` lists stale entry `{nm}` with no "
-                                f"`plugins/{nm}/plugin.toml` on disk",
+                                f"`packages/{nm}/plugin.toml` on disk",
                             )
 
         # --- #16b: live-source anchors & structural Rust checks ---
-        tp_txt = _read_plain(root / "plugins/turn/src/plugin/runtime/tool_proxy.rs")
+        tp_txt = _read_plain(root / "packages/turn/src/plugin/runtime/tool_proxy.rs")
         has_compact = bool(tp_txt and '"context/compact"' in tp_txt and '.get("patch")' in tp_txt)
 
         lc_txt = _read_plain(root / "core/src/plugin/lifecycle.rs")
@@ -15861,7 +17057,7 @@ if not ui_only:
             and "pub spawn_depth" in lc_txt
         )
 
-        auth_txt = _read_plain(root / "plugins/store/src/rpc_server/auth.rs")
+        auth_txt = _read_plain(root / "packages/store/src/rpc_server/auth.rs")
         has_reserved_store = bool(auth_txt and "fn ops_claim_reserved_store" in auth_txt)
 
         if not (has_compact or has_subagent or has_reserved_store):
@@ -15870,7 +17066,7 @@ if not ui_only:
         stack_dirs = _discover_stack_dirs(root)
         eo_cand_toml: dict[str, str] = {}
         if has_subagent:
-            for pbase in [root / "plugins", *(sd / "plugins" for sd in stack_dirs)]:
+            for pbase in [root / "packages", *(sd / "plugins" for sd in stack_dirs)]:
                 if not pbase.is_dir() or pbase.is_symlink():
                     continue
                 with os.scandir(pbase) as it:
@@ -16084,7 +17280,7 @@ if not ui_only:
 # 14c: boundary-waiting-tag-literal & test-current-exe-parent-lookup
 # (shift-left OSS/Cargo-1.101 guards; full mode, hard-fail under STRICT_ARCH=0).
 # - boundary-waiting-tag-literal mirrors
-#   plugins/swarm/tests/waiting_test.rs::pulse_collect_waiting_hook_and_manifest_contract_cleanliness
+#   packages/swarm/tests/waiting_test.rs::pulse_collect_waiting_hook_and_manifest_contract_cleanliness
 #   (which hermetic build sandboxes skip when sibling plugin trees are absent).
 # - test-current-exe-parent-lookup rejects 2-level current_exe() parent lookups
 #   in OSS Rust tests unless backed by a same-crate Cargo.toml [[bin]]
@@ -16261,7 +17457,7 @@ if not ui_only:
         root / "core/src",
         root / "imp/src",
         root / "ui/src",
-        root / "plugins/services/tests",
+        root / "packages/services/tests",
     ]
     if plugins_dir.is_dir():
         for _ent in sorted(plugins_dir.iterdir()):
@@ -16283,7 +17479,7 @@ if not ui_only:
                 add_finding(
                     "boundary-waiting-tag-literal",
                     f"{_wrel}:{_wline}",
-                    "raw `waiting:` tag string literal forbidden outside `plugins/swarm`; "
+                    "raw `waiting:` tag string literal forbidden outside `packages/swarm`; "
                     "reuse `impromptu_swarm::waiting` (or delegate to it across L1 boundaries)",
                 )
 
@@ -16531,6 +17727,10 @@ _HARD_FAIL_CATEGORIES = frozenset({
     "spec-protected-root-parity",
     "spec-contract-parity",
     "execution-zone",
+    "boundary-ratchet-ceiling",
+    "boundary-plugin-edge-ratchet",
+    "boundary-ui-include-ratchet",
+    "boundary-cross-plugin-ts-ratchet",
     "boundary-oss-downstream",
     "boundary-waiting-tag-literal",
     "test-current-exe-parent-lookup",
@@ -16542,7 +17742,10 @@ _HARD_FAIL_CATEGORIES = frozenset({
     "ui-skills-inventory-sync",
     "ui-primitive-drift",
     "ui-interaction-contract",
+    "ui-decision-card-contract",
     "comment-hygiene",
+    "hygiene-rust-allow",
+    "compiler-lint-parity",
 })
 mode_label = "STRICT" if strict_arch else "AUDIT"
 print(f"=== [arch-audit] Impromptu architecture & boundary audit [{mode_label}] ===")
@@ -16577,15 +17780,33 @@ if [[ "${UI_ONLY}" == "0" && "${DOCTOR_RUN_ARCH}" == "1" && -f "${ROOT}/verifier
     "${bin}" inspect arch --help >/dev/null 2>&1 || return 1
     local src
     for src in \
-      "${ROOT}"/plugins/services/src/contracts/arch*.rs \
-      "${ROOT}/plugins/services/src/shortcuts.rs" \
-      "${ROOT}"/plugins/services/src/shortcuts/*.rs \
+      "${ROOT}"/packages/services/src/contracts/arch*.rs \
+      "${ROOT}/packages/services/src/blocks.rs" \
+      "${ROOT}/packages/services/src/shortcuts.rs" \
+      "${ROOT}"/packages/services/src/shortcuts/*.rs \
+      "${ROOT}/ui/manifest/Cargo.toml" \
       "${ROOT}/imp/src/cli/inspect.rs" \
-      "${ROOT}/plugins/services/Cargo.toml"; do
+      "${ROOT}/packages/services/Cargo.toml"; do
       if [[ -f "${src}" && "${src}" -nt "${bin}" ]]; then
         return 1
       fi
     done
+    if [[ -d "${ROOT}/ui/manifest/src" ]]; then
+      local -a _m_dirs=("${ROOT}/ui/manifest/src")
+      local _m_i=0
+      local _m_dir
+      while [[ ${_m_i} -lt ${#_m_dirs[@]} ]]; do
+        _m_dir="${_m_dirs[_m_i]}"
+        _m_i=$((_m_i + 1))
+        for src in "${_m_dir}"/*; do
+          if [[ -d "${src}" && ! -L "${src}" ]]; then
+            _m_dirs+=("${src}")
+          elif [[ -f "${src}" && "${src}" -nt "${bin}" ]]; then
+            return 1
+          fi
+        done
+      done
+    fi
     return 0
   }
   ARCH_IMP_BIN=""

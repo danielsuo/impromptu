@@ -28,7 +28,7 @@ import {gzipSync} from 'node:zlib';
 
 import type {
   BootResponsePayload,
-} from '../../plugins/workbench/ui/offline_cache.ts';
+} from '../../packages/workbench/ui/offline_cache.ts';
 import type {
   MediaQueryListLike,
   RootAttributeTarget,
@@ -36,7 +36,7 @@ import type {
   TouchEventName,
   TouchEventTargetLike,
   TouchPointLike,
-} from '../../plugins/workbench/ui/ios_shell_warm.ts';
+} from '../../packages/workbench/ui/ios_shell_warm.ts';
 import type {PrefetchContext} from '../core/prefetch.ts';
 import {
   type CdpClient,
@@ -113,8 +113,8 @@ const [
   import('../core/prefetch.ts'),
   import('../core/host/platform.ts'),
   import('../core/idb.ts'),
-  import('../../plugins/workbench/ui/offline_cache.ts'),
-  import('../../plugins/workbench/ui/ios_shell_warm.ts'),
+  import('../../packages/workbench/ui/offline_cache.ts'),
+  import('../../packages/workbench/ui/ios_shell_warm.ts'),
 ]);
 
 const unhandled: unknown[] = [];
@@ -1557,8 +1557,8 @@ describe('M2.4 mobile / WKWebView & remote-tailnet fast path', () => {
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <link rel="stylesheet" href="/ui/dist/boot.css">
   <link rel="stylesheet" href="/ui/theme/themes/terminal-one-dark.css">
-  <link rel="stylesheet" href="/plugins/workbench/ui/topbar.css">
-  <link rel="stylesheet" href="/plugins/workbench/ui/bottombar.css">
+  <link rel="stylesheet" href="/packages/workbench/ui/topbar.css">
+  <link rel="stylesheet" href="/packages/workbench/ui/bottombar.css">
   <style>
     @layer widgets {
       .glass-probe {
@@ -1619,10 +1619,10 @@ describe('M2.4 mobile / WKWebView & remote-tailnet fast path', () => {
           const allowed =
             p === '/ui/dist/boot.css' ||
             p === '/ui/theme/themes/terminal-one-dark.css' ||
-            p === '/plugins/workbench/ui/topbar.css' ||
-            p === '/plugins/workbench/ui/bottombar.css' ||
+            p === '/packages/workbench/ui/topbar.css' ||
+            p === '/packages/workbench/ui/bottombar.css' ||
             p.startsWith('/ui/core/dist/') ||
-            p.startsWith('/plugins/workbench/ui/dist/');
+            p.startsWith('/packages/workbench/ui/dist/');
           const mapped = p.startsWith('/ui/core/dist/host/')
             ? `ui/core/host/dist/${p.slice('/ui/core/dist/host/'.length)}`
             : p.slice(1);
@@ -1895,7 +1895,7 @@ describe('M2.4 mobile / WKWebView & remote-tailnet fast path', () => {
         }>(`
           const { createPrefetchScheduler } = await import('/ui/core/dist/prefetch.js');
           const { attachTouchPrefetchIntent, attachHostConstraintBridge, PREFETCH_SCHEDULER_SYMBOL } =
-            await import('/plugins/workbench/ui/dist/ios_shell_warm.js');
+            await import('/packages/workbench/ui/dist/ios_shell_warm.js');
           const btn = document.getElementById('row-btn');
           const pf = createPrefetchScheduler({ authState: 'authenticated', bootQuiescent: true });
           const cb = attachHostConstraintBridge({ source: window.ImpHost.constraints });
@@ -1964,8 +1964,8 @@ describe('M2.4 mobile / WKWebView & remote-tailnet fast path', () => {
             l2Hits: number;
           }>(`
             const { createIdbStorage } = await import('/ui/core/dist/idb.js');
-            const { createOfflineCache, createReadCache } = await import('/plugins/workbench/ui/dist/offline_cache.js');
-            const { resolveMobileOfflineCacheOptions } = await import('/plugins/workbench/ui/dist/ios_shell_warm.js');
+            const { createOfflineCache, createReadCache } = await import('/packages/workbench/ui/dist/offline_cache.js');
+            const { resolveMobileOfflineCacheOptions } = await import('/packages/workbench/ui/dist/ios_shell_warm.js');
             const idb = createIdbStorage({
               instanceId: 'cdp-tailnet-${rttMs}',
               principalHash: 'e'.repeat(32),

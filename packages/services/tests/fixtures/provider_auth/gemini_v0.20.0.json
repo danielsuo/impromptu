@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "provider": "gemini",
+  "plugin": "acp",
+  "preset": "gemini",
+  "binary": "gemini",
+  "config_key": "gemini_binary_path",
+  "cli_version": "0.20.1",
+  "version_output": "0.20.1",
+  "provider_home": "gemini",
+  "provider_home_env": "XDG_CONFIG_HOME",
+  "cases": [
+    {
+      "id": "gemini_loopback_pkce",
+      "mode": "loopback",
+      "action": "login",
+      "headless": true,
+      "expected_args": [],
+      "redirect_host": "127.0.0.1",
+      "redirect_path": "/oauth2callback",
+      "state": "GEMINI_STATE_FIXTURE_0123456789",
+      "stdout_lines": [
+        "Please visit the following URL to authorize the application:",
+        "  \u001b[4;36mhttps://accounts.google.com/o/oauth2/v2/auth?client_id=fixture-gemini&response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A{PORT}%2Foauth2callback&code_challenge=FIXTURE_GEMINI_PKCE&code_challenge_method=S256&state=GEMINI_STATE_FIXTURE_0123456789\u001b[0m",
+        "Waiting for authentication..."
+      ],
+      "stderr_lines": [],
+      "expected_url": "https://accounts.google.com/o/oauth2/v2/auth?client_id=fixture-gemini&response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A{PORT}%2Foauth2callback&code_challenge=FIXTURE_GEMINI_PKCE&code_challenge_method=S256&state=GEMINI_STATE_FIXTURE_0123456789",
+      "must_scrub": ["GEMINI_STATE_FIXTURE_0123456789"]
+    },
+    {
+      "id": "gemini_oob_stdin",
+      "mode": "oob",
+      "action": "login",
+      "headless": true,
+      "expected_args": [],
+      "stdout_lines": [
+        "Please visit: \"https://accounts.google.com/o/oauth2/v2/auth?client_id=fixture-gemini&response_type=code&redirect_uri=https%3A%2F%2Fauth.example.com%2Fauthcode&code_challenge=FIXTURE_GEMINI_OOB&code_challenge_method=S256\"",
+        "Enter the authorization code:"
+      ],
+      "stderr_lines": [],
+      "expected_url": "https://accounts.google.com/o/oauth2/v2/auth?client_id=fixture-gemini&response_type=code&redirect_uri=https%3A%2F%2Fauth.example.com%2Fauthcode&code_challenge=FIXTURE_GEMINI_OOB&code_challenge_method=S256",
+      "oob_code": "GEMINI_OOB_FIXTURE_CODE_77",
+      "must_scrub": ["GEMINI_OOB_FIXTURE_CODE_77"]
+    },
+    {
+      "id": "gemini_error_banner",
+      "mode": "error",
+      "action": "login",
+      "headless": true,
+      "expected_args": [],
+      "exit_code": 1,
+      "stdout_lines": [],
+      "stderr_lines": [
+        "Failed to login: OAuth consent was denied by user.",
+        "client_secret=FIXTURE_SCRUB_GEMINI_SECRET"
+      ],
+      "expected_output_contains": "OAuth consent was denied by user.",
+      "must_scrub": ["FIXTURE_SCRUB_GEMINI_SECRET"]
+    }
+  ]
+}

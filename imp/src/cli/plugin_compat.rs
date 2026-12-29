@@ -11,7 +11,7 @@ use super::plugin_compat_schema::{
 use super::plugin_registry::{load_and_validate_registry, resolve_registry_path};
 use check::{check_plugin_dir, find_baseline_schema_path};
 use patch::{build_issue_payload, build_unified_diff};
-use impromptu_core::config::write_file_atomic;
+use crate::runtime::write_file_atomic;
 use impromptu_core::plugin::CORE_PLUGIN_RPC_VERSION;
 use impromptu_core::rpc::MethodSpec;
 use impromptu_turn::plugin::protocol_schema;
@@ -300,10 +300,17 @@ pub(super) async fn cmd_compat(
 
     if let Some(rp) = reg_path {
         let reg = load_and_validate_registry(&rp)?;
+        let pkg_paths = crate::pkg::PkgPaths::resolve(cfg);
         for entry in &reg.plugins {
-            if let Some((rep, patch_cand, writable)) =
-                sweep_registry_entry(entry, rp.parent(), args.fetch, args.live, &mut seen_manifests)
-                    .await
+            if let Some((rep, patch_cand, writable)) = sweep_registry_entry(
+                entry,
+                rp.parent(),
+                &pkg_paths,
+                args.fetch,
+                args.live,
+                &mut seen_manifests,
+            )
+            .await
             {
                 collector.process(rep, patch_cand, writable)?;
             }
@@ -342,6 +349,6 @@ pub(super) async fn cmd_compat(
     if ok {
         Ok(())
     } else {
-        Err("imp plugin compat detected incompatibilities".into())
+        Err("imp pkg compat detected incompatibilities".into())
     }
 }

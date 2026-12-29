@@ -881,7 +881,7 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
                     from: self,
                     receivedBootGeneration: receivedBootGeneration
                 )
-                try reply.validate(rejectTier1Keys: true)
+                try reply.validate(maxBytes: request.maxReplyBytes, rejectTier1Keys: true)
                 replyHandler(reply.toFoundation(), nil)
             } catch let err as BridgeError {
                 replyHandler(nil, BridgeError.encodeReplyError(code: err.code, message: err.description))
@@ -911,7 +911,7 @@ final class InstanceWebViewSlot: NSObject, WKNavigationDelegate, WKUIDelegate, W
             return
         }
         guard navigationAction.targetFrame?.isMainFrame == true else {
-            // Subframes (/widget_frame, /api/frame/{cap}, about:blank) never receive ImpHost.
+            // Subframes (/widget_frame, /imp-frame.html, /frame/*, /api/frame/{cap}, about:blank) never receive ImpHost.
             decisionHandler(.allow)
             return
         }
@@ -1079,23 +1079,79 @@ final class InstanceViewManager {
     let coordinator: PairingCoordinator
     let hostContainer: UIView
     let liveActivityManager: LiveActivityManager
+    let backgroundEngine: BackgroundEngineController?
     weak var delegate: InstanceViewManagerDelegate?
 
     private var lru: LRUTracker<String>
     private var slots: [String: InstanceWebViewSlot] = [:]
-    private(set) var activePairingId: String?
+    private(set) var activePairingId: String? {
+        didSet {
+            backgroundEngine?.setActiveForegroundPairingId(activePairingId)
+        }
+    }
     private var lastForegroundInstanceId: String?
+
+    var activeInstanceId: String? {
+        guard let activePairingId else { return nil }
+        return slots[activePairingId]?.instanceId
+    }
 
     init(
         coordinator: PairingCoordinator,
         hostContainer: UIView,
         liveActivityManager: LiveActivityManager? = nil,
+        backgroundEngine: BackgroundEngineController? = nil,
         lruCapacity: Int = ImpromptuConstants.maxInstanceViewLRUCapacity
     ) {
         self.coordinator = coordinator
         self.hostContainer = hostContainer
         self.liveActivityManager = liveActivityManager ?? .shared
+        self.backgroundEngine = backgroundEngine
         self.lru = LRUTracker(capacity: lruCapacity)
+    }
+
+    func emitStagedDelta(_ delta: StagedDeltaRecord, forPairingId pairingId: String) {
+        guard let slot = slots[pairingId.lowercased()],
+              slot.instanceId == delta.instanceId else {
+            return
+        }
+        let maxDepth = max(1, ImpromptuConstants.maxEnvelopeDepth - 2)
+        let primaryCap = delta.hasStagedSync
+            ? (ImpromptuConstants.maxStagedDeltaReplyBytes - 1_024)
+            : (ImpromptuConstants.maxPushDeltaBytes + 1_024)
+        var payload = delta.toJSONValue()
+        if (try? payload.validate(maxBytes: primaryCap, maxDepth: maxDepth, rejectTier1Keys: true)) == nil {
+            guard delta.hasStagedSync else { return }
+            let stripped = delta.withoutStagedSync().toJSONValue()
+            guard (try? stripped.validate(
+                maxBytes: ImpromptuConstants.maxPushDeltaBytes + 1_024,
+                maxDepth: maxDepth,
+                rejectTier1Keys: true
+            )) != nil else {
+                return
+            }
+            payload = stripped
+        }
+        slot.emitEvent(kind: "stagedDelta", payload: payload)
+    }
+
+    func emitOutboxReceipts(_ receipts: [BackgroundOutboxReceipt], forPairingId pairingId: String) {
+        guard !receipts.isEmpty, let slot = slots[pairingId.lowercased()] else { return }
+        let chunks = BackgroundOutboxEngine.chunkReceipts(
+            receipts,
+            maxBytes: ImpromptuConstants.maxEnvelopeBytes,
+            wrapperOverheadBytes: 16
+        )
+        for chunk in chunks {
+            let payload = JSONValue.array(chunk.map { $0.toJSONValue() })
+            guard (try? payload.validate(
+                maxBytes: ImpromptuConstants.maxEnvelopeBytes,
+                rejectTier1Keys: true
+            )) != nil else {
+                continue
+            }
+            slot.emitEvent(kind: "outboxReceipts", payload: payload)
+        }
     }
 
     static func workspaceLabel(for instance: SavedInstance) -> String {
@@ -1585,12 +1641,23 @@ final class InstanceViewManager {
             return .object(["ok": .bool(true)])
 
         case .pushGetStatus:
-            return .object(["status": .string("unsupported")])
+            guard let backgroundEngine else {
+                return .object(["status": .string(PushBridgeStatus.unsupported.rawValue)])
+            }
+            let status = await backgroundEngine.pushStatus(forPairingId: slot.pairingId)
+            return .object(["status": .string(status.rawValue)])
 
-        case .pushEnable:
-            return .object(["enabled": .bool(false)])
+        case let .pushEnable(mode):
+            guard let backgroundEngine else {
+                return .object(["enabled": .bool(false)])
+            }
+            let result = await backgroundEngine.setPushMode(pairingId: slot.pairingId, mode: mode)
+            return .object(["enabled": .bool(result.ok)])
 
         case .pushDisable:
+            if let backgroundEngine {
+                _ = await backgroundEngine.setPushMode(pairingId: slot.pairingId, mode: nil)
+            }
             return .object(["ok": .bool(true)])
 
         case let .shareOut(title, text, url):
@@ -1638,7 +1705,8 @@ final class InstanceViewManager {
                 liveRequest,
                 instanceId: slot.instanceId,
                 defaultWorkspaceLabel: slot.workspaceLabel,
-                isDemoContext: false
+                isDemoContext: false,
+                pairingId: slot.pairingId
             )
 
         case .offlineGetWarmPolicy:
@@ -1681,6 +1749,45 @@ final class InstanceViewManager {
             let registry = try await coordinator.clearShellCache(pairingId: slot.pairingId)
             delegate?.instanceViewManager(self, didUpdateRegistry: registry)
             return .object(["ok": .bool(true)])
+
+        case let .backgroundSetBadge(count):
+            let ok = await backgroundEngine?.setBadge(
+                pairingId: slot.pairingId,
+                instanceId: slot.instanceId,
+                count: count
+            ) ?? false
+            return .object(["ok": .bool(ok)])
+
+        case .backgroundClearBadge:
+            let ok = await backgroundEngine?.clearBadge(pairingId: slot.pairingId) ?? false
+            return .object(["ok": .bool(ok)])
+
+        case .backgroundDrainStagedDeltas:
+            let deltas = backgroundEngine?.drainStagedDeltas(
+                pairingId: slot.pairingId,
+                instanceId: slot.instanceId,
+                maxReplyBytes: request.maxReplyBytes
+            ) ?? []
+            return .object(["deltas": .array(deltas.map { $0.toJSONValue() })])
+
+        case let .backgroundClearStagedDeltas(storeId):
+            backgroundEngine?.clearStagedDeltas(pairingId: slot.pairingId, storeId: storeId)
+            return .object(["ok": .bool(true)])
+
+        case let .backgroundHandoffOutbox(items):
+            let accepted = await backgroundEngine?.handoffOutbox(
+                pairingId: slot.pairingId,
+                instanceId: slot.instanceId,
+                items: items
+            ) ?? false
+            return .object(["accepted": .bool(accepted)])
+
+        case .backgroundDrainOutboxReceipts:
+            let receipts = await backgroundEngine?.drainOutboxReceipts(
+                pairingId: slot.pairingId,
+                maxReplyBytes: request.maxReplyBytes
+            ) ?? []
+            return .object(["receipts": .array(receipts.map { $0.toJSONValue() })])
 
         case let .openExternal(url):
             let opened = await delegate?.instanceViewManager(self, openExternal: url) ?? false

@@ -75,12 +75,13 @@ Execute verification across two loops with strict step-gating and scaling:
         + `./verifiers/test.sh --fast <target>` or the full affected
         package/crate test target) — do not run unrelated crates or
         multi-package workspace sweeps unless shared cross-crate code changed.
-    *   *Plugin creation or single-plugin changes (`plugins/<name>/`)*: Run the
-        plugin's standalone `./plugins/<name>/verifiers/verify.sh`—every plugin
+    *   *Plugin creation or single-plugin changes (`packages/<name>/`)*: Run the
+        plugin's standalone `./packages/<name>/verifiers/verify.sh`—every plugin
         must ship behavioral `tests/` and an executable `verifiers/` script
-        (`plugins/<name>/verifiers/verify.sh`) covering manifest/boundary
+        (`packages/<name>/verifiers/verify.sh`) covering manifest/boundary
         checks, compile, `clippy -D warnings`, and feature-aware tests with
-        non-zero exit on failure (templates: `../create-plugin/SKILL.md`).
+        non-zero exit on failure (see `../create-package/SKILL.md` and
+        `templates/`).
     *   *Features, cross-crate refactors, shared UI/SDK changes, public APIs*:
         Full deterministic pipeline (`verify doctor`, `compile`, `test`,
         `mutants`).

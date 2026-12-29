@@ -4,18 +4,31 @@
 schema_version = 1
 
 [metrics]
-l2_sibling_dep_edges = 6
+l2_sibling_dep_edges = 0
 missing_manifests_or_unbundled = 0
 empty_plugin_groups = 2
 undeclared_or_colliding_tools = 8
-edge_alias_and_unowned_seams = 12
+edge_alias_and_unowned_seams = 9
 cross_plugin_state_or_config_peeks = 8
 missing_config_x_sections = 14
-undeclared_orm_tables = 20
+undeclared_orm_tables = 19
 ui_manifest_drift = 0
 dead_or_unmounted_surfaces = 2
-prod_rs_files_over_2500_loc = 18
-ui_plugin_dep_count = 11
-# Includes +1.5% calibrated headroom above 24772 to absorb stacked parallel changes.
-ui_domain_api_loc = 25150
+ui_plugin_dep_count = 0
 arch_doc_drift = 0
+
+# W0 Core/Packages unbundling monotonic boundary ceilings (enforced by verifiers/doctor.sh).
+# Values may only decrease toward 0 as W1-W5 land; never raise above these W0 ceilings.
+[unbundling_ratchets]
+# Counts the 34 relocated `plugin.toml` crates in `packages/*` (sole edge: `store_http -> store`);
+# v2 `package.toml` crates `packages/{insights,media}` (`-> store`) are still L2-sibling-gated.
+oss_plugin_edges_total = 1
+oss_l2_sibling_dep_edges = 0
+oss_plugin_edges_to_turn = 0
+oss_plugin_edges_to_store = 1
+oss_plugin_edges_to_agents = 0
+oss_plugin_edges_to_models = 0
+oss_plugin_edges_to_shell = 0
+oss_plugin_edges_to_knowledge = 0
+oss_plugin_ui_include_macros = 0
+oss_cross_plugin_ts_imports = 0

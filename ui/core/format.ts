@@ -210,6 +210,17 @@ export function formatValue(v: unknown, k: FormatKind, o?: FormatValueOptions): 
     : formatDuration(v, o?.maxDecimals === U && o?.decimals !== U ? { ...o, maxDecimals: o.decimals } : o);
 }
 
+const INVISIBLE_RE = /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\u{e0000}-\u{e007f}]/gu;
+
+/** Escapes control, bidi, and invisible format characters for textContent without escaping backslashes. */
+export function escapeApprovalText(raw: string): string {
+  if (!raw) return '';
+  return raw.replace(INVISIBLE_RE, (ch) => {
+    const cp = ch.codePointAt(0)!;
+    return cp === 9 ? '\\t' : cp === 10 ? '\\n' : cp === 13 ? '\\r' : `\\u{${cp.toString(16).toUpperCase()}}`;
+  });
+}
+
 /**
  * URL allowlist (`ui/SPEC.md` §6.1): allows `https:`, `http:`, `mailto:`, and same-origin relative URLs;
  * rejects `javascript:`, `data:`, `vbscript:`, `blob:`, protocol-relative `//`, and embedded control chars.

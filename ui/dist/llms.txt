@@ -1,8 +1,8 @@
 # Impromptu UI
-> Zero-dependency, domain-free ES2022 Light-DOM UI system: 44 OKLCH tokens (ui/theme/), 32 headless core modules (ui/core/), 55 <imp-*> components (ui/components/). Full CEM 2.1.0: /custom-elements.json
+> Zero-dependency, domain-free ES2022 Light-DOM UI system: 44 OKLCH tokens (ui/theme/), 32 headless core modules (ui/core/), 56 <imp-*> components (ui/components/). Full CEM 2.1.0: /custom-elements.json
 
 ## Authoring Rules
-- DAG: `theme -> core -> components -> plugins/<name>/ui/*` (0 cross-plugin imports, 0 3P deps, 0 Shadow DOM, 0 inline styles/raw colors/`!important`).
+- DAG: `theme -> core -> components -> packages/<name>/ui/*` (0 cross-plugin imports, 0 3P deps, 0 Shadow DOM, 0 inline styles/raw colors/`!important`).
 - Cascade: `@layer reset, tokens, base, components, widgets;` using CSS logical properties (`dir="rtl"` ready) and 0-reparent `data-slot="<name>"` direct children.
 - State & Doors: reflect scalar/boolean attrs; pass objects/arrays via JS props; emit typed `imp-*` `CustomEvent`s (`bubbles: true, composed: true`); classify actions as `read | two-way | one-way` and expose WebMCP commands via `attachDrivable` (`expectEpoch` TOCTOU guard; `one-way` requires human `<imp-confirm-gate>`).
 
@@ -15,19 +15,19 @@
 - Type, Shape, Depth & Motion (12): --imp-font-sans, --imp-font-mono, --imp-measure, --imp-border-width, --imp-radius-sm, --imp-radius-md, --imp-radius-lg, --imp-shadow-1, --imp-shadow-2, --imp-shadow-3, --imp-ease-standard, --imp-ease-spring
 
 ## Core Primitives (32 modules in ui/core/)
+- `ui/core/commands.js`: DEFAULT_COMMAND_TIMEOUT_MS
 - `ui/core/dispatch.js`: createDispatcher, defaultDispatcher (+8)
 - `ui/core/doors.js`: DoorError, can (+19)
 - `ui/core/drivable.js`: actOnDrivable, attachDrivable (+4)
 - `ui/core/floating.js`: attachFloating, computeFloatingPosition (+1)
 - `ui/core/focus.js`: announce, attachRovingFocus (+25)
-- `ui/core/format.js`: formatBytes, formatCount (+10)
+- `ui/core/format.js`: escapeApprovalText, formatBytes (+11)
 - `ui/core/gesture.js`: attachDrag, attachLongPress (+9)
 - `ui/core/host/client.js`: buildReadCoalesceKey, createFetchEventSource (+6)
-- `ui/core/host/platform.js`: createPlatformAdapter, getPlatformAdapter (+1)
+- `ui/core/host/platform.js`: createPlatformAdapter, detectBackgroundCapabilities (+4)
 - `ui/core/host/sse_worker.js`: abErr, buildEventsUrl (+19)
 - `ui/core/host/store.js`: createStoreTransport, isValidClientOpId
-- `ui/core/host/sw.js`: 
-- `ui/core/host/webmcp_server.js`: attachServerWebMcp, constantTimeEqual (+1)
+- `ui/core/host/sw.js`: instanceCachePrefix, isNativeZoneAOrigin (+2)
 - `ui/core/idb.js`: createIdbStorage, createLeaderLock (+15)
 - `ui/core/key.js`: applyAutoSafetyGuard, canonicalizeChord (+14)
 - `ui/core/layout.js`: applyLayoutMutation, applyReservedInsets (+24)
@@ -40,15 +40,15 @@
 - `ui/core/reactive.js`: ReactiveCycleError, batch (+9)
 - `ui/core/state.js`: StateError, applyMergePatch (+12)
 - `ui/core/state_ops.js`: collectParkedOpIds, resolveCommitBadge (+4)
-- `ui/core/sw.js`: createSwController, instanceCachePrefix (+3)
-- `ui/core/transports/frame.js`: bindFramePort, createFrameChannel (+4)
+- `ui/core/sw.js`: createSwController, instanceCachePrefix (+4)
+- `ui/core/transports/frame.js`: bindFramePort, createFrameChannel (+6)
 - `ui/core/transports/memory.js`: createMemoryTransport
 - `ui/core/virtual.js`: createVirtualizer
 - `ui/core/webmcp/browser.js`: attachBrowserWebMcp
 - `ui/core/webmcp/registry.js`: WebMcpError, createWebMcpRegistry (+4)
 - `ui/core/widgets.js`: WidgetError, createWidgetRegistry (+2)
 
-## Components (55 Light-DOM custom elements; paired .js + .css; full types in /custom-elements.json)
+## Components (56 Light-DOM custom elements; paired .js + .css; full types in /custom-elements.json)
 - `<imp-avatar>` (`ui/components/avatar.js`)|attrs:src,name,size,status
 - `<imp-badge>` (`ui/components/badge.js`)|attrs:tone,variant,size,dot|slots:default
 - `<imp-button>` (`ui/components/button.js`)|attrs:variant,size,tone,type,loading,disabled,icon-only,copy|props:accessibleName,copied|events:imp-action|slots:default,leading,trailing|cmds:button.copy,button.press
@@ -59,6 +59,7 @@
 - `<imp-code-block>` (`ui/components/code_block.js`)|attrs:code,language,line-numbers,highlight-lines,wrap|props:copied,isVirtualized,lineCount|events:imp-copy|cmds:code_block.copy
 - `<imp-composer>` (`ui/components/composer.js`)|attrs:value,placeholder,loading,disabled,accept,max-bytes,submit-key|props:attachments,inputElement,mentions,target|events:imp-action,imp-change,imp-input,imp-select|cmds:composer.clear,composer.remove_attachment,composer.set_value,composer.submit
 - `<imp-confirm-gate>` (`ui/components/confirm_gate.js`)|attrs:open,title,description,confirm-label,cancel-label,tone,require-match,reversibility,variant,guard-ms|props:guarded,intent,matchSatisfied,matchValue,onCancel,onConfirm,pending,requireTrusted|events:imp-cancel,imp-close,imp-confirm,imp-open-change|slots:default|cmds:confirm_gate.cancel
+- `<imp-decision-card>` (`ui/components/decision_card.js`)|attrs:kind,selected
 - `<imp-dialog>` (`ui/components/dialog.js`)|attrs:open,title,description,size,dismissible,loading|props:dialogElement|events:imp-close,imp-open-change|slots:default,actions,footer,header|cmds:dialog.close,dialog.open
 - `<imp-diff-view>` (`ui/components/diff_view.js`)|attrs:mode,wrap,ignore-whitespace,show-blame,language,aria-label|props:activeHunkIndex,annotations,blame,contextAvailable,contextUnavailableReason,effectiveMode,hunks,isVirtualized,renderAnnotation,rowCount,selection,totalNewLines,totalOldLines|events:imp-comment-open,imp-context-expand,imp-hunk-focus,imp-line-expand,imp-line-select|slots:empty|cmds:diff_view.copy,diff_view.expand_context,diff_view.focus_hunk,diff_view.open_comment,diff_view.select_lines,diff_view.set_mode,diff_view.set_options
 - `<imp-drawer>` (`ui/components/drawer.js`)|attrs:open,side,modal,size,width,pin,title,dismissible,loading|props:dragHandle|events:imp-close,imp-open-change,imp-pin-change|slots:default,actions,footer,header|cmds:drawer.close,drawer.open
@@ -67,7 +68,7 @@
 - `<imp-field>` (`ui/components/field.js`)|attrs:label,hint,error,required,orientation,disabled|props:controlElement,errorElement,hintElement,labelElement|slots:default,actions
 - `<imp-filter-box>` (`ui/components/filter_box.js`)|attrs:value,placeholder,open,size,disabled,aria-label,aria-labelledby|props:active,activeShortcuts,inputElement,observed,shortcuts,triggerElement|events:imp-change,imp-clear,imp-close,imp-input,imp-toggle|cmds:filter_box.clear,filter_box.set,filter_box.toggle
 - `<imp-form>` (`ui/components/form.js`)|attrs:disabled,busy,dirty,validate-on|props:errors,onSubmit,schema,validator,values|events:imp-change,imp-dirty,imp-invalid,imp-reset,imp-submit|slots:default,footer|cmds:form.reset,form.submit,form.validate
-- `<imp-frame>` (`ui/components/frame.js`)|attrs:title,src-html,src-module,src-url,protocol,max-height,dir|props:capabilities,faultReason,frameId,height,hostBridge,iframeElement,projectedTools,status|events:imp-error,imp-frame-chord,imp-ready,imp-resize,imp-selection|cmds:frame.reload
+- `<imp-frame>` (`ui/components/frame.js`)|attrs:title,src-html,src-module,src-url,protocol,max-height,dir|props:capabilities,commitPolicy,faultReason,frameId,height,hostBridge,iframeElement,projectedTools,status|events:imp-error,imp-frame-chord,imp-ready,imp-resize,imp-selection|cmds:frame.reload
 - `<imp-grid>` (`ui/components/grid.js`)|attrs:columns,min-col-width,gap|props:activeColumns|slots:default
 - `<imp-icon>` (`ui/components/icon.js`)|attrs:name,size,label
 - `<imp-input>` (`ui/components/input.js`)|attrs:type,value,placeholder,name,size,clearable,invalid,disabled,readonly,required,loading,min,max,step,minlength,maxlength,pattern,autocomplete,inputmode,spellcheck,enterkeyhint,aria-label,aria-labelledby|props:composing,defaultValue,inputElement,revealed|events:imp-change,imp-input|slots:leading,trailing|cmds:input.clear,input.focus,input.set
@@ -85,8 +86,8 @@
 - `<imp-popover>` (`ui/components/popover.js`)|attrs:open,anchor,placement,trigger,modal,arrow,disabled|props:chordSource|events:imp-close,imp-open-change|slots:default,actions,body,footer,header|cmds:popover.close,popover.open,popover.toggle
 - `<imp-progress>` (`ui/components/progress.js`)|attrs:value,max,label,tone,disabled,aria-invalid|props:indeterminate
 - `<imp-row>` (`ui/components/row.js`)|attrs:title,subtitle,selected,interactive,disabled,role,data-list-managed|events:imp-action|slots:leading,trailing|cmds:row.activate
-- `<imp-scroll>` (`ui/components/scroll.js`)|attrs:axis,pin,bounce,fade,has-more,load-dir|props:atBottom,loadingMore,onLoadMore,onRefresh,refreshing,unreadCount|events:imp-load-more,imp-pin-change|slots:default|cmds:scroll.load_more,scroll.page,scroll.refresh,scroll.to
-- `<imp-section>` (`ui/components/section.js`)|attrs:title,open,group,lazy,disabled|props:bodyMounted,renderBody|events:imp-open-change|slots:default,actions,body|cmds:section.toggle
+- `<imp-scroll>` (`ui/components/scroll.js`)|attrs:axis,pin,bounce,fade,has-more,load-dir|props:atBottom,loadingMore,onLoadMore,onRefresh,refreshing,rowSwipe,unreadCount|events:imp-load-more,imp-pin-change|slots:default|cmds:scroll.load_more,scroll.page,scroll.refresh,scroll.to
+- `<imp-section>` (`ui/components/section.js`)|attrs:title,open,group,lazy,disabled,sticky|props:bodyMounted,renderBody|events:imp-open-change|slots:default,actions,body|cmds:section.toggle
 - `<imp-select>` (`ui/components/select.js`)|attrs:value,placeholder,name,size,open,disabled,invalid,loading,required,placement,aria-label,aria-labelledby,aria-describedby|props:form,options,popupElement,triggerElement|events:imp-change,imp-open-change|slots:default|cmds:select.close,select.open,select.set
 - `<imp-sheet>` (`ui/components/sheet.js`)|attrs:open,side,title,dismissible,modal,active-detent|props:detents,handleElement|events:imp-change,imp-close,imp-open-change|slots:default,actions,footer,header|cmds:sheet.close,sheet.open,sheet.snap
 - `<imp-shell>` (`ui/components/shell.js`)|attrs:skip-label,kb-threshold|props:keyboardOpen,reservedInsets,safeWorkRect,tier|events:imp-safe-rect-change|slots:default,bottombar,drawer,float,main,rail,topbar|cmds:shell.cycle_region,shell.focus_main

@@ -22,14 +22,12 @@ Use this skill when a user (from chat, CLI, or Command Palette `Cmd+Shift+P` /
 —adding tools, skills, automated workflows, OOP plugins, Store views, or custom
 UI panes/windows.
 
-For full external host boundary specs, read `specs/app-host-contract.md`. Once
-you pick a plugin seam and want to scaffold a new `asset`, `oop`, or `inproc`
-plugin (including declarative `plugin.toml [setup]`, secrets, `[contracts]`, and
-internal `[config_schema]`), hand off to `skills/create-plugin/SKILL.md` (see
-`specs/plugin-setup.md` and `specs/agent-runtimes.md`). Impromptu keeps strictly
-two top-level code tiers (`core/` + `plugins/`, zero separate top-level contract
-or bundle directories); for crate DAG rules and protected-path locks, read
-`ARCHITECTURE.md` and `plugins/flywheel/skills/flywheel/SKILL.md`.
+For full external host boundary specs, read `specs/app-host-contract.md` and
+`specs/packages.md`. Once you pick a seam and want to build a distributable or
+multi-slot package (`package.toml` v2, `imp pkg`, `imp install`), hand off to
+`skills/create-package/SKILL.md` (see also `specs/plugin-setup.md` and
+`specs/agent-runtimes.md`). For crate DAG rules and protected-path locks, read
+`ARCHITECTURE.md` and `packages/flywheel/skills/flywheel/SKILL.md`.
 
 --------------------------------------------------------------------------------
 
@@ -60,7 +58,7 @@ imp inspect commit --ops '[{"PutNode":{"owner":"user","body":{"text":"test"}}}]'
 -   In the web UI, open **Inspector** (`GET /api/inspect`,
     `POST /api/inspect/dry-run`, `POST /api/inspect/scratch`) or press
     `Cmd+Shift+P` / `Ctrl+Shift+P` for deterministic commands and
-    UI-context-seeded requests (`plugins/workbench/ui/omnibox.ts`).
+    UI-context-seeded requests (`packages/workbench/ui/omnibox.ts`).
 
 --------------------------------------------------------------------------------
 
@@ -75,15 +73,15 @@ declarative zero-Rust extensions before adding Rust crates:
 
 | Need | Extension Seam | Where It Lives / Registers |
 |---|---|---|
-| Reusable prompt checklist / procedure | `SKILL.md` | `[skills].paths` or `skills/` inside a plugin (`plugins/skills/`) |
+| Reusable prompt checklist / procedure | `SKILL.md` | `[skills].paths` or `skills/` inside a plugin (`packages/skills/`) |
 | Scriptable CLI / HTTP tool | `ToolConfig` TOML (`[[tools]]`) | `[tools].paths` or `[[tools]]` in `plugin.toml` |
-| Scheduled background trigger | `[[cron]]` | `config.toml` (`plugins/cron/`) |
+| Scheduled background trigger | `[[cron]]` | `config.toml` (`packages/cron/`) |
 | Multi-step gated workflow / DAG | External script calling `imp spawn` / `impromptu::spawn` | Outside `impromptu/` wrapped in a thin `SKILL.md` (`specs/workflows.md`) |
-| Live Store dashboard / feed / board | `ui_construct` + Tier-2 declarative `ViewSpec` | `POST /api/ui/construct` + `~/.config/impromptu/ui/widgets/` (`ui/skills/ui-construct/SKILL.md`) |
-| Custom window / split layout | `.layout.json` / `.json` layout or `ui_construct` | `[windows].paths` or `~/.config/impromptu/ui/layouts/` (`ui/skills/create-layout/SKILL.md`) |
+| Live Store dashboard / feed / board | `ui_construct` + Tier-2 declarative `ViewSpec` | `POST /api/ui/construct` + `~/.config/impromptu/ui/widgets/` (`ui/skills/construct-view/SKILL.md`) |
+| Custom window / split layout | `.layout.json` / `.json` layout or `ui_construct` | `[windows].paths` or `~/.config/impromptu/ui/layouts/` (`ui/skills/design-ui/SKILL.md`) |
 | Custom interactive pane (zero UI rebuild) | Tier-3 `[[ui.blocks]]` (`imp.frame@1` `<imp-frame>` / `/api/frame`, or 1P `imp.module@1`) | `[panes].paths`, `~/.config/impromptu/ui/{widgets,components}/`, or `plugin.toml` (`window.impFrame` / `@imp/*`) |
-| Stateful daemon / custom model (`[[models]]` `schemes`) / custom Store table | OOP `plugin.toml` (`cmd` + `core::rpc` v1 + optional `[setup]`) | `[[stack]]` layer `plugins/<name>/` (`base` -> `user`; `skills/create-plugin/SKILL.md`, `plugins/README.md`, `specs/plugin-setup.md`) |
-| Peer external coding agent runtime (CLI REPL + session/approval/MCP/quota bridge) | Plain `plugin.toml` declaring `[contracts] agent_runtime = 1` + `[setup]` + internal `[config_schema]` | `plugins/<name>/` (or external `[plugins].roots`), composed in `[agents.<id>]` (`specs/agent-runtimes.md`, `skills/create-plugin/SKILL.md`) |
+| Stateful daemon / custom model / custom Store table | v2 six-slot `package.toml` (`[slots.protocol]`, `[slots.tool]`, `[slots.state]`) or OOP `plugin.toml` (`core::rpc` v1 + `[setup]`) | `~/.config/impromptu/packages/<name>/` or `packages/<name>/` (`skills/create-package/SKILL.md`, `specs/packages.md`) |
+| Peer external coding agent runtime (CLI REPL + session/approval/MCP/quota bridge) | `[[slots.agent]]` (`role = "runtime"`, `default_enabled = false`) or `plugin.toml` declaring `[contracts] agent_runtime = 1` + `[setup]` + internal `[config_schema]` | `~/.config/impromptu/packages/<name>/` or `packages/<name>/` (`specs/agent-runtimes.md`, `skills/create-package/SKILL.md`) |
 
 <!-- mdformat on -->
 
@@ -95,7 +93,7 @@ declarative zero-Rust extensions before adding Rust crates:
 
 ### A. Build a Live Dashboard or View Right Now (`ui_construct` + `ViewSpec`)
 
-1.  Read `ui/skills/ui-construct/SKILL.md` and call `ui_construct` across all
+1.  Read `ui/skills/construct-view/SKILL.md` and call `ui_construct` across all
     four calm stages (`shell -> skeleton -> controls -> live`) so the browser
     updates live in a split blueprint pane via server->UI SSE (and survives
     refresh via `Store` `ui_construction` hydration).
@@ -114,11 +112,9 @@ declarative zero-Rust extensions before adding Rust crates:
 
 ### B. Add a Custom Pane or OOP Plugin Block (`plugin.toml` + `<imp-frame>`)
 
-1.  Scaffold a new plugin directory with
-    `skills/create-plugin/scripts/scaffold.py` (see
-    `skills/create-plugin/SKILL.md` for `asset`, `oop`, `inproc`, `--with-ui`,
-    `--with-skill`, `--contract`, `--requires-bin`, `--secret`,
-    `--with-auth-probe`, `--with-config-schema`, and the mandatory `tests/` +
+1.  Scaffold a new v2 package directory with `imp pkg init <name> --slots ui
+    --ui-tier frame` (see `skills/create-package/SKILL.md` for `package.toml`,
+    six-slot composition, `imp pkg codegen`, and the mandatory `tests/` +
     `<dir>/verifiers/verify.sh` layout), or declare `[[ui.blocks]]`
     (`specs/blocks.md` §7.1; legacy `[[widgets]]` is still adapted read-only as
     sandboxed `imp.frame@1` and checked by `imp ui check`) inside an existing
@@ -140,22 +136,26 @@ declarative zero-Rust extensions before adding Rust crates:
         declare explicit block capabilities (or `tables = [...]` on legacy
         `[[widgets]]`; unlisted tables fail closed with `403`).
 3.  For first-party `imp.module@1` UIs (`trust === "first-party"` only), author
-    strict TypeScript under `plugins/*/ui/*.ts` using
+    strict TypeScript under `packages/*/ui/*.ts` using
     `@imp/{theme,core,components}`, compile via
     `./ui/scripts/build_frontend.sh`, and never commit plain `.js` sources
     outside `dist/`.
 
-### C. Register, Set Up, Validate & Share a Plugin
+### C. Register, Set Up, Validate & Share a Package or Plugin
 
 ```bash
-# Run the plugin's standalone verifier first, then register & smoke-test:
-./path/to/my-plugin/verifiers/verify.sh
+# v2 package workflow (skills/create-package/SKILL.md, specs/packages.md):
+imp pkg codegen ./my-pkg && imp pkg validate ./my-pkg --strict --live
+./my-pkg/verifiers/verify.sh
+imp pkg pack ./my-pkg --reproducible -o my-pkg-1.0.0.tar.gz
+imp install ./my-pkg-1.0.0.tar.gz   # alias `imp pkg install` (or `--link ./my-pkg`)
+imp uninstall my-pkg                # atomic single-dir removal (`imp pkg uninstall`)
+
+# Legacy plugin workflow + [setup] onboarding (specs/plugin-setup.md):
 imp plugin add ./path/to/my-plugin
 imp plugin test my-plugin
 imp plugin check ./path/to/my-plugin --strict --live
 imp plugin compat ./path/to/my-plugin --live
-
-# Onboard declared [setup] binaries, auth, and secrets (specs/plugin-setup.md):
 imp secret set MY_API_KEY       # silent TTY prompt or --stdin (never --value)
 imp secret list                 # metadata only (keychain / 0600 vault / env)
 imp plugin setup my-plugin      # DoorClass::OneWay install/auth + verification
@@ -163,9 +163,9 @@ imp plugin status my-plugin     # 6-state PluginSetupState readiness table
 imp doctor                      # runtime, plugin [setup], and vault health
 ```
 
--   Every plugin must ship behavioral `tests/` and an executable
-    `<dir>/verifiers/verify.sh` (canonical contract and templates in
-    `skills/create-plugin/SKILL.md`).
+-   Every package or plugin must ship behavioral `tests/` and an executable
+    `<dir>/verifiers/verify.sh` (canonical contract in
+    `skills/create-package/SKILL.md` and `skills/verify/SKILL.md`).
 -   Declare external CLIs, OAuth/auth probes, and API keys in `plugin.toml
     [setup]` (`[[setup.requires_binaries]]`, `[setup.auth]`,
     `[[setup.secrets]]`; `specs/plugin-setup.md`): `plugin enable`/`add` never
@@ -174,7 +174,7 @@ imp doctor                      # runtime, plugin [setup], and vault health
     an auto-clearing `Inbox` setup card.
 -   Never modify `core/` or `imp/` unless you have explicit owner
     approval (`IMPROMPTU_OWNER_APPROVED_CORE=1`); prefer external `plugin.toml`
-    or `plugins/<name>/` modules (`ARCHITECTURE.md`).
+    or `packages/<name>/` modules (`ARCHITECTURE.md`).
 -   Never declare reserved core Store tables (`nodes`, `edges`, `events`,
     `agents`, `windows`, `models`, `blobs`, etc.) inside a plugin's
     `[[tables]]`; use `table_access` + `[plugins.<name>]` grants instead.
@@ -184,7 +184,7 @@ imp doctor                      # runtime, plugin [setup], and vault health
 ## 4. Verification Before Finishing
 
 Scale checks to what you touched (see `skills/verify/SKILL.md` and
-`plugins/flywheel/skills/flywheel/SKILL.md`):
+`packages/flywheel/skills/flywheel/SKILL.md`):
 
 ```bash
 # Always after docs, skills, or plugin manifests:
@@ -196,7 +196,7 @@ Scale checks to what you touched (see `skills/verify/SKILL.md` and
 ./verifiers/test.sh --ui
 
 # After Rust or plugin code changes (run the plugin verifier when editing a plugin):
-./plugins/<name>/verifiers/verify.sh
+./packages/<name>/verifiers/verify.sh
 ./verifiers/compile.sh
 ./verifiers/test.sh <target>
 ```

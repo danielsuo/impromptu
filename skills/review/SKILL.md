@@ -164,7 +164,7 @@ Before hunk-by-hunk review, audit macro necessity and net-LOC direction; cast
 4.  **Feature-Toggle Modularity & Pre-Submit Gate** (`[Principle:
     boundary-discipline]`, `[Principle: encode-lessons-in-structure]`): Reject
     hidden coupling to optional plugins/UI (require disabled-path tests for new
-    toggles); in Impromptu verify `plugins/flywheel/skills/flywheel/SKILL.md`
+    toggles); in Impromptu verify `packages/flywheel/skills/flywheel/SKILL.md`
     (§5a) before merge-queue submission.
 
 ## 2.8. Canonical Style, Coordination Axioms & Fixed-Point Gate
@@ -174,70 +174,17 @@ On Impromptu diffs (or automated Code Health / UI audits), judge against:
 1.  **Code & Visual Style (`specs/code-style.md`, `specs/visual-style.md`)**: 6
     kernel primitives, 3 domain-free Store primitives, concentric trust rings
     (`specs/concentric-trust-rings.md`), `*Plugin` ban, capability/policy split,
-    loud config errors, zero `Mock*`/lint-suppression creep, Two-Edit tests; on
-    UI diffs, OKLCH tokens, `@imp/*` composition, `<= 220ms` motion, `<= 768px`
-    non-clipping layout, honest states, and fail-closed `IMP_REQUIRE_CDP=1`.
-    -   *UI generalization & shared-primitive gate* (`specs/visual-style.md`
-        §7): Reject (`P1`) any UI diff that omits the 2-line Generalization
-        Check (sibling-view scan across all `plugins/*/ui/` + abstraction call),
-        or that fixes a shared pattern in only one plugin or duplicates
-        DOM/CSS/helpers owned by `@imp/components` or `@imp/core` without an
-        explicit 1-line domain-unique local justification or linked
-        sibling-adoption task (shared primitive landed first). Enforce the rule
-        of two (`>= 2` views -> `ui/components/` or `ui/core/`); reject
-        speculative 1-caller wrappers and cross-plugin `plugins/<a>/ui` ->
-        `plugins/<b>/ui` imports, and require `2x`-repeated UI feedback to
-        graduate into a shared primitive + verifier check.
-    -   *`0 ms` optimistic UI/toast gate* (`ui/skills/ui-interactions/SKILL.md`
-        §2): Reject (`P1`) new await-before-paint delays, missing rollback, lost
-        drafts, or faked `one-way` completion. Reversible (`two-way`) actions
-        apply on the click frame (`0 ms`) via non-destructive per-item overlays
-        (preserving newer SSE state, `preserveDom`, focus handoff, single-flight
-        dedup) and cue one `<imp-toast>` (`createWorkingToasts`, `title` +
-        `description`) morphing to `ok`/`neutral` (+ `Undo`), `(queued)` when
-        outbox-backed offline, or rollback + `warn` (`409` + re-sync) / `danger`
-        (`4xx`/`5xx`/network). Irreversible (`one-way`) actions confirm upfront
-        (`<imp-confirm-gate>`), shift immediately on confirm to an explicit
-        in-progress/dismissed state + feedback, and fail closed offline
-        (`E_OFFLINE_ONE_WAY`). Require gated slow-response + `500`/`409`
-        rollback tests for stateful UI mutations.
-    -   *UI interaction-completeness gate* (`ui/skills/ui-interactions/SKILL.md`
-        §7): Reject (`P1`) UI diffs that wire or test only the happy path —
-        missing trigger/inner-icon re-tap close (3rd reopens; sibling 1-tap
-        switch, or dismiss-then-open on click-swallowing `<imp-menu>`),
-        outside/`Escape`/`×`/`Back`/swipe/`Tab`/item-select close, coarse-touch
-        (`375x812`/`443x862`, `>= 44px`) or keyboard parity (`imp-action` on
-        `<imp-button>`, IME/modifier safety, drag+keyboard), `0 ms` row/count
-        update or offline/error/`409` rollback (+ draft safety, 5 states, delete
-        cleanup), URL deep-link/reload + `Escape` filter/detail unwind (RTL,
-        themes, density), or synced `aria-expanded`, focus restore, and `0`
-        stuck `inert`/`pointer-events: none`/scroll-lock. Require real trusted
-        CDP round-trip proof (`ui/tests/interaction_roundtrip.ts`) and clean
-        `ui-interaction-contract` in `verifiers/doctor.sh`.
-    -   *UI density & vertical-budget gate* (`specs/visual-style.md` §4.2,
-        `ui/skills/ui-craft/SKILL.md` §1): Reject (`P1`) multi-line metadata
-        sprawl (3–4 stacked lines/row), oversized or wrapped headers/toolbars/
-        filter strips, nested cards, decorative kickers/eyebrows, redundant
-        labels/actions, uncollapsed passing/idle/secondary sections, read-only
-        badges `> 24px` (target `20–24px`), or repeating list/suite/table rows
-        exceeding `40px` desktop (1 line) / `56px` mobile (`<= 2` lines) or
-        pushing primary content below the fold (`< 65%` content height at
-        `375x812`/`443x862`, `< 75%` at `1440x900`, scaled proportionally by
-        `--imp-density` and `--imp-text-scale`). Require decoupled `>= 44x44px`
-        coarse hit targets (whole-row tap, `::after`, or `forced-colors`-clean
-        `padding-box`, zero overlap), `>= 11px` (`--imp-fs-2xs`), WCAG AA,
-        `0px` overflow, `CLS <= 0.01`, and `ui/tests/density_audit.ts` /
-        `layout_density_cdp.test.ts` receipts on layout/row diffs.
-    -   *Pane slide gate* (`ui/skills/ui-animations/SKILL.md` §2): Reuse
-        `<imp-{pane,split,drawer,sheet,nav-stack}>` (`140-180ms` in,
-        `100-130ms` out, `translate3d`/`opacity`, RTL, mobile push/pop &
-        vertical sheet); reject instant `hidden` toggles, `>250ms`, or
-        non-`0ms` mount/swap/tab/drag/reduced-motion.
-    -   *Single-bounded-scroller gate* (`ui/skills/ui-interactions/SKILL.md`
-        §5): Reject (`P1`) `clip`+`auto`/`scroll`, `min-block-size: 100%` +
-        `max-*`, blanket overlay `flex-shrink: 0`, clobbered `pan-y`, nested
-        `overscroll-behavior(-y): contain` (use `-x: contain; -y: auto`), or
-        raw SSE `replaceChildren` (use `createStableScrollBody`).
+    loud config errors, zero `Mock*`/lint-suppression creep, Two-Edit tests. On
+    UI diffs, load [`references/ui-rubric.md`](references/ui-rubric.md) and
+    [`ui/skills/design-ui/SKILL.md`](../../ui/skills/design-ui/SKILL.md) and
+    enforce all 6 blocking (`P1`) UI gates (generalization/reuse, `0 ms`
+    optimistic UI/toast, interaction completeness, density/vertical budget,
+    single-bounded scroller, and motion `<= 230ms` spatial with pane slides
+    `140-180ms` enter / `100-130ms` exit, never `> 250ms`), `IMP_REQUIRE_CDP=1`,
+    and `read_file`-inspected screenshots. Route new/redesigned surfaces to a
+    **top-tier model** (6-line brief + `R1`–`R12` `>= 20/24`, zero `0`s) and
+    small mechanical UI tweaks to a **second-tier model** (scoped CDP +
+    applicable items).
 2.  **Swarm Coordination Axioms & Typed Graph Checklist** (apply on-demand when
     diffs touch `store`, `tasks`, `swarm`, `flywheel`, `feedback`, `services`,
     `agents/*/AGENT.md`, or skills; reject violations as `P0`/`P1`):
@@ -254,7 +201,7 @@ On Impromptu diffs (or automated Code Health / UI audits), judge against:
     -   *A3 — One lease pool, one wake bus, one landing owner*: One
         `[deploy.<role>]` runtime and one `WakeRouter` (`MentionsOnly`, explicit
         targets + typed lifecycle events, zero English keyword scanning);
-        `plugins/flywheel` (`MergeTrain` + `PromoteTrain`) solely owns
+        `packages/flywheel` (`MergeTrain` + `PromoteTrain`) solely owns
         submit/stage/canary/promote and feedback-to-task intake.
     -   *A4 — One decision primitive & one access model*: Route waits,
         questions, and approvals through structured `Decision` +
@@ -275,11 +222,11 @@ On Impromptu diffs (or automated Code Health / UI audits), judge against:
 -   **`P0` (Blocker)**: Broken correctness, data loss/race, security/trust hole,
     fabricated/mock non-test data, hollow test, or failing `verify`.
 -   **`P1` (High)**: Architecture/boundary/axiom violation, band-aid or
-    LOC-gaming workaround, zombie shim, brittle tests, or unguarded shared
-    mutable state.
+    LOC-gaming workaround, zombie shim, brittle tests, unguarded shared mutable
+    state, unexplained primary metrics, missing `read_file`-inspected screenshot
+    proof on UI changes, or failing `references/ui-rubric.md` bar.
 -   **`P2` (Medium, non-blocking)**: Excess complexity/flags/layers, unbranded
-    primitives, non-idempotent script, unexplained metrics, or standalone
-    workaround note.
+    primitives, non-idempotent script, or standalone workaround note.
 -   **`P3` (Low, non-blocking)**: Local simplification, `GLOSSARY.md` naming
     polish, or minor dead-code cleanup.
 

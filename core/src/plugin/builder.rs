@@ -113,7 +113,7 @@ impl PluginEmitter {
 }
 
 /// Domain-free OOP `core::rpc` plugin builder driving [`Self::serve_stdio`] / [`Self::serve_io`].
-/// Domain plugins (such as `plugins/turn`) can use this directly; `host/` layers typed helpers
+/// Domain plugins (such as `packages/turn`) can use this directly; `host/` layers typed helpers
 /// (`tool_func`, `on_compact`, `on_model_complete`, `prompt_ui`) on top via generic RPC hooks.
 #[derive(Clone)]
 pub struct PluginBuilder {

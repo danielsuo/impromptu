@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os';
 import { dirname, extname, join, normalize, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { inflateSync } from 'node:zlib';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const UI_DIR = resolve(TEST_DIR, '..');
@@ -239,9 +240,9 @@ class Cdp {
     return (res['result'] as { value: T }).value;
   }
 
-  async setViewport(width: number, height: number, opts?: { mobile?: boolean; coarse?: boolean }): Promise<void> {
+  async setViewport(width: number, height: number, opts?: { mobile?: boolean; coarse?: boolean; dpr?: number }): Promise<void> {
     await this.send('Emulation.setDeviceMetricsOverride', {
-      width, height, deviceScaleFactor: 1, mobile: opts?.mobile ?? false,
+      width, height, deviceScaleFactor: opts?.dpr ?? 1, mobile: opts?.mobile ?? false,
     });
     if (opts?.coarse !== undefined) {
       await this.send('Emulation.setTouchEmulationEnabled', opts.coarse ? { enabled: true, maxTouchPoints: 5 } : { enabled: false });
@@ -1959,5 +1960,504 @@ describe('M4-A V0 layout & shell — real headless Chrome CDP suite', { skip: !c
     assert.ok(Math.abs(andrClose.top - 600) <= 1, `android close top=${andrClose.top}`);
     assert.equal(andrClose.botPad, 24);
     assert.deepEqual(cdp.errors, []);
+  });
+
+  it('hierarchical sticky <imp-section sticky>: 0 trapping ancestors, 3-level desktop stack, mobile 2-level folding trail, ResizeObserver, collapse anchor & forced-colors', async () => {
+    await cdp.setViewport(1440, 900, { mobile: false });
+    const res = await cdp.eval<{
+      openPanelTransform: string;
+      openBodyOverflow: string;
+      closedBodyOverflow: string;
+      desktopTops: [number, number, number];
+      desktopHeights: [number, number, number];
+      desktopZs: [number, number, number];
+      zRaised: number;
+      zChrome: number;
+      desktopStuck: [string, string, string];
+      desktopOpaque: boolean;
+      desktopBorderChanged: boolean;
+      l3RaisedOverlaps: boolean;
+      l3AboveRaisedChild: boolean;
+      l2AboveRaisedChild: boolean;
+      l1AboveRaisedChild: boolean;
+      scaledL2Top: number;
+      scaledL1Height: number;
+      collapseAnchored: boolean;
+      collapseHeaderVisible: boolean;
+      collapseExpanded: string;
+      collapseStickyPos: string;
+      chromeAboveSticky: boolean;
+      overlayAboveSticky: boolean;
+    }>(`(async () => {
+      const st = document.getElementById('stage'); st.replaceChildren();
+      const sc = document.createElement('div');
+      sc.id = 'sticky-sc';
+      sc.style.cssText = 'position:fixed;inset:0;overflow-y:auto;overflow-x:hidden;--imp-sticky-base:20px;background:var(--imp-surface-2);';
+      const filler = (n, lbl, raised = false) => {
+        const d = document.createElement('div');
+        for (let i = 0; i < n; i++) {
+          const r = document.createElement('div');
+          r.style.cssText = (raised ? 'position:relative;z-index:1;' : '') + 'height:64px;border-bottom:1px solid var(--imp-border-subtle);padding:8px;';
+          if (raised) r.dataset.raisedRow = '1';
+          r.textContent = lbl + ' row ' + i;
+          d.appendChild(r);
+        }
+        return d;
+      };
+      const s1 = document.createElement('imp-section'); s1.title = 'Category One'; s1.sticky = true; s1.open = true;
+      const s2 = document.createElement('imp-section'); s2.title = 'Section Two'; s2.sticky = true; s2.open = true;
+      const s3 = document.createElement('imp-section'); s3.title = 'Group Three'; s3.sticky = true; s3.open = true;
+      const sClosed = document.createElement('imp-section'); sClosed.title = 'Collapsed Four'; sClosed.sticky = true; sClosed.open = false;
+      s3.append(filler(14, 'L3', true));
+      s2.append(filler(4, 'L2-pre'), s3, filler(4, 'L2-post'));
+      s1.append(filler(4, 'L1-pre'), s2, filler(4, 'L1-post'));
+      sClosed.append(filler(4, 'Closed'));
+      sc.append(s1, sClosed, filler(10, 'Tail'));
+      st.appendChild(sc);
+      const ac = new AbortController();
+      const handle = window.__M4A.section.attachStickySections(sc, { signal: ac.signal });
+      await window.__frames(3);
+      handle.measure();
+      const h1 = s1.querySelector(':scope > [data-part="header"]');
+      const h2 = s2.querySelector(':scope > [data-part="header"]');
+      const h3 = s3.querySelector(':scope > [data-part="header"]');
+      const p1 = s1.querySelector(':scope > [data-part="panel"]');
+      const b1 = p1.querySelector(':scope > [data-part="body"]');
+      const bClosed = sClosed.querySelector(':scope > [data-part="panel"] > [data-part="body"]');
+      const openPanelTransform = getComputedStyle(p1).transform;
+      const openBodyOverflow = getComputedStyle(b1).overflowY;
+      const closedBodyOverflow = getComputedStyle(bClosed).overflowY;
+      const borderAtTop = getComputedStyle(h1).borderBottomColor;
+
+      // Scroll deep into L3 so L1, L2, and L3 are all stuck below --imp-sticky-base=20px.
+      sc.scrollTop = 760;
+      await window.__frames(3);
+      const r1 = h1.getBoundingClientRect(), r2 = h2.getBoundingClientRect(), r3 = h3.getBoundingClientRect();
+      const c1 = getComputedStyle(h1), c2 = getComputedStyle(h2), c3 = getComputedStyle(h3);
+      const desktopZs = [Number(c1.zIndex) || 0, Number(c2.zIndex) || 0, Number(c3.zIndex) || 0];
+      const rootCs = getComputedStyle(document.documentElement);
+      const zRaised = Number(rootCs.getPropertyValue('--imp-z-raised').trim());
+      const zChrome = Number(rootCs.getPropertyValue('--imp-z-chrome').trim());
+      const desktopStuck = [h1.dataset.impStickyStuck || '', h2.dataset.impStickyStuck || '', h3.dataset.impStickyStuck || ''];
+      const desktopOpaque = c1.backgroundColor !== 'rgba(0, 0, 0, 0)' && c2.backgroundColor !== 'rgba(0, 0, 0, 0)' && c3.backgroundColor !== 'rgba(0, 0, 0, 0)';
+      const desktopBorderChanged = c1.borderBottomColor !== borderAtTop;
+      const px = r3.left + 80;
+      const py3 = r3.top + r3.height / 2;
+      const l3RaisedOverlaps = [...s3.querySelectorAll('[data-raised-row="1"]')].some((row) => {
+        const rr = row.getBoundingClientRect();
+        return px >= rr.left && px <= rr.right && py3 >= rr.top && py3 <= rr.bottom;
+      });
+      const l3AboveRaisedChild = h3.contains(document.elementFromPoint(px, py3));
+      const l2AboveRaisedChild = h2.contains(document.elementFromPoint(px, r2.top + r2.height / 2));
+      const l1AboveRaisedChild = h1.contains(document.elementFromPoint(px, r1.top + r1.height / 2));
+
+      // Text scale 125% -> ResizeObserver remeasures and keeps L2 aligned with taller L1.
+      document.documentElement.style.setProperty('--imp-text-scale', '1.25');
+      await window.__frames(4);
+      const scaledL1Height = h1.getBoundingClientRect().height;
+      const scaledL2Top = h2.getBoundingClientRect().top;
+      document.documentElement.style.removeProperty('--imp-text-scale');
+      await window.__frames(3);
+
+      // Chrome (--imp-z-chrome) and overlay (--imp-z-sheet) inside the same stacking context sit strictly above stuck headers.
+      const ov = document.createElement('div');
+      ov.id = 'test-overlay';
+      ov.style.cssText = 'position:fixed;inset:0;z-index:var(--imp-z-chrome);background:rgba(0,0,0,0.2);';
+      sc.appendChild(ov);
+      const chromeAboveSticky = document.elementFromPoint(r1.left + 20, r1.top + 10) === ov;
+      ov.style.zIndex = 'var(--imp-z-sheet)';
+      const overlayAboveSticky = document.elementFromPoint(r1.left + 20, r1.top + 10) === ov;
+      ov.remove();
+
+      // Deep-scroll collapse of stuck L1 anchors scrollTop so L1 stays visible at top.
+      const beforeScroll = sc.scrollTop;
+      s1.querySelector(':scope > [data-part="header"] [data-part="trigger"]').click();
+      await window.__frames(3);
+      const afterScroll = sc.scrollTop;
+      const r1After = h1.getBoundingClientRect();
+      const collapseAnchored = afterScroll < beforeScroll - 100;
+      const collapseHeaderVisible = r1After.top >= -1 && r1After.top <= 40;
+      const collapseExpanded = s1.querySelector(':scope > [data-part="header"] [data-part="trigger"]').getAttribute('aria-expanded');
+      const collapseStickyPos = getComputedStyle(h1).position;
+
+      ac.abort();
+      st.replaceChildren();
+      return {
+        openPanelTransform, openBodyOverflow, closedBodyOverflow,
+        desktopTops: [r1.top, r2.top, r3.top],
+        desktopHeights: [r1.height, r2.height, r3.height],
+        desktopZs, zRaised, zChrome,
+        desktopStuck,
+        desktopOpaque, desktopBorderChanged,
+        l3RaisedOverlaps, l3AboveRaisedChild, l2AboveRaisedChild, l1AboveRaisedChild,
+        scaledL2Top, scaledL1Height,
+        collapseAnchored, collapseHeaderVisible, collapseExpanded, collapseStickyPos, chromeAboveSticky, overlayAboveSticky,
+      };
+    })()`);
+
+    assert.equal(res.openPanelTransform, 'none');
+    assert.equal(res.openBodyOverflow, 'visible');
+    assert.equal(res.closedBodyOverflow, 'hidden');
+    assert.ok(Math.abs(res.desktopTops[0] - 20) <= 1.5, `L1 top=${res.desktopTops[0]}`);
+    assert.ok(Math.abs(res.desktopTops[1] - (20 + res.desktopHeights[0])) <= 1.5, `L2 top=${res.desktopTops[1]} vs ${20 + res.desktopHeights[0]}`);
+    assert.ok(Math.abs(res.desktopTops[2] - (20 + res.desktopHeights[0] + res.desktopHeights[1])) <= 1.5, `L3 top=${res.desktopTops[2]}`);
+    assert.deepEqual(res.desktopZs, [4, 3, 2], `z=${JSON.stringify(res.desktopZs)}`);
+    assert.ok(res.desktopZs[2] > res.zRaised && res.desktopZs[0] < res.zChrome, `z=${JSON.stringify(res.desktopZs)} outside (${res.zRaised}, ${res.zChrome})`);
+    assert.equal(res.l3RaisedOverlaps, true, 'expected position:relative;z-index:1 row directly beneath stuck L3');
+    assert.equal(res.l3AboveRaisedChild, true, 'stuck L3 must paint above position:relative;z-index:1 child');
+    assert.equal(res.l2AboveRaisedChild, true, 'stuck L2 must paint above position:relative;z-index:1 child');
+    assert.equal(res.l1AboveRaisedChild, true, 'stuck L1 must paint above position:relative;z-index:1 child');
+    assert.deepEqual(res.desktopStuck, ['true', 'true', 'true']);
+    assert.equal(res.desktopOpaque, true);
+    assert.equal(res.desktopBorderChanged, true);
+    assert.ok(Math.abs(res.scaledL2Top - (20 + res.scaledL1Height)) <= 2, `RO scaled L2=${res.scaledL2Top} vs ${20 + res.scaledL1Height}`);
+    assert.equal(res.collapseAnchored, true);
+    assert.equal(res.collapseHeaderVisible, true);
+    assert.equal(res.collapseExpanded, 'false');
+    assert.equal(res.collapseStickyPos, 'static');
+    assert.equal(res.chromeAboveSticky, true);
+    assert.equal(res.overlayAboveSticky, true);
+
+    // Mobile 375x812: 3-level stack caps at 2 stuck rows, folds L2, shows trail on L3.
+    await cdp.setViewport(375, 812, { mobile: true });
+    const mob = await cdp.eval<{
+      l1Stuck: string; l2Folded: string; l2Pos: string; l3Stuck: string; l3Trail: string; l3Top: number; l1Bottom: number; stuckTotalH: number;
+    }>(`(async () => {
+      const st = document.getElementById('stage'); st.replaceChildren();
+      const sc = document.createElement('div');
+      sc.style.cssText = 'position:fixed;inset:0;overflow-y:auto;overflow-x:hidden;background:var(--imp-surface-2);';
+      const filler = (n) => { const d = document.createElement('div'); for (let i = 0; i < n; i++) { const r = document.createElement('div'); r.style.height = '64px'; r.textContent = 'Row ' + i; d.appendChild(r); } return d; };
+      const s1 = document.createElement('imp-section'); s1.title = 'Outer'; s1.sticky = true; s1.open = true;
+      const s2 = document.createElement('imp-section'); s2.title = 'Middle'; s2.sticky = true; s2.open = true;
+      const s3 = document.createElement('imp-section'); s3.title = 'Inner'; s3.sticky = true; s3.open = true;
+      s3.append(filler(14)); s2.append(filler(3), s3, filler(3)); s1.append(filler(3), s2, filler(3));
+      sc.append(s1, filler(8)); st.appendChild(sc);
+      const ac = new AbortController();
+      window.__M4A.section.attachStickySections(sc, { signal: ac.signal }).measure();
+      await window.__frames(2);
+      sc.scrollTop = 620;
+      await window.__frames(3);
+      const h1 = s1.querySelector(':scope > [data-part="header"]');
+      const h2 = s2.querySelector(':scope > [data-part="header"]');
+      const h3 = s3.querySelector(':scope > [data-part="header"]');
+      const r1 = h1.getBoundingClientRect(), r3 = h3.getBoundingClientRect();
+      const out = {
+        l1Stuck: h1.dataset.impStickyStuck || '',
+        l2Folded: h2.dataset.impStickyFolded || '',
+        l2Pos: getComputedStyle(h2).position,
+        l3Stuck: h3.dataset.impStickyStuck || '',
+        l3Trail: h3.dataset.impStickyTrail || '',
+        l3Top: r3.top,
+        l1Bottom: r1.bottom,
+        stuckTotalH: r1.height + r3.height,
+      };
+      window.__stickyMobCleanup = () => { ac.abort(); st.replaceChildren(); delete window.__stickyMobCleanup; };
+      return out;
+    })()`);
+    try {
+      await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'forced-colors', value: 'active' }] });
+      const fc = await cdp.eval<{ matched: boolean; bg: string; bw: number; bc: string }>(`(() => {
+        const h1 = document.querySelector('#stage imp-section[sticky] > [data-part="header"][data-imp-sticky-stuck="true"]');
+        const cs = getComputedStyle(h1);
+        return { matched: matchMedia('(forced-colors: active)').matches, bg: cs.backgroundColor, bw: parseFloat(cs.borderBottomWidth || '0'), bc: cs.borderBottomColor };
+      })()`);
+      assert.equal(fc.matched, true);
+      assert.notEqual(fc.bg, 'rgba(0, 0, 0, 0)');
+      assert.ok(fc.bw > 0, `forced-colors stuck borderBottomWidth=${fc.bw}`);
+      assert.notEqual(fc.bc, 'rgba(0, 0, 0, 0)', 'forced-colors stuck divider must be visible');
+    } finally {
+      await cdp.send('Emulation.setEmulatedMedia', { features: [] });
+      await cdp.eval(`window.__stickyMobCleanup?.()`);
+    }
+    assert.equal(mob.l1Stuck, 'true');
+    assert.equal(mob.l2Folded, 'true');
+    assert.equal(mob.l2Pos, 'static');
+    assert.equal(mob.l3Stuck, 'true');
+    assert.equal(mob.l3Trail, 'Middle');
+    assert.ok(Math.abs(mob.l3Top - mob.l1Bottom) <= 1.5, `mobile L3 top=${mob.l3Top} vs L1 bottom=${mob.l1Bottom}`);
+    assert.ok((812 - mob.stuckTotalH) / 812 >= 0.65, `mobile content ratio >= 65% (stuckH=${mob.stuckTotalH})`);
+    assert.deepEqual(cdp.errors, []);
+  });
+
+  it('task-901: seals fractional-DPR (443x862 dpr:2.44) sticky-section subpixel seam, keeps parent divider visible & clears shadow when unstuck/folded/forced-colors', async () => {
+    const decodePng = (base64: string): { width: number; height: number; bpp: number; data: Buffer } => {
+      const buf = Buffer.from(base64, 'base64');
+      let off = 8;
+      let width = 0;
+      let height = 0;
+      let colorType = 0;
+      const idats: Buffer[] = [];
+      while (off + 8 <= buf.length) {
+        const len = buf.readUInt32BE(off);
+        const type = buf.subarray(off + 4, off + 8).toString('ascii');
+        const chunk = buf.subarray(off + 8, off + 8 + len);
+        off += 12 + len;
+        if (type === 'IHDR') {
+          width = chunk.readUInt32BE(0);
+          height = chunk.readUInt32BE(4);
+          colorType = chunk[9]!;
+        } else if (type === 'IDAT') {
+          idats.push(chunk);
+        } else if (type === 'IEND') {
+          break;
+        }
+      }
+      const bpp = colorType === 6 ? 4 : 3;
+      const stride = width * bpp;
+      const raw = inflateSync(Buffer.concat(idats));
+      const data = Buffer.allocUnsafe(height * stride);
+      for (let y = 0; y < height; y++) {
+        const filter = raw[y * (stride + 1)]!;
+        const src = y * (stride + 1) + 1;
+        const dst = y * stride;
+        for (let x = 0; x < stride; x++) {
+          const v = raw[src + x]!;
+          const a = x >= bpp ? data[dst + x - bpp]! : 0;
+          const b = y > 0 ? data[dst - stride + x]! : 0;
+          const c = x >= bpp && y > 0 ? data[dst - stride + x - bpp]! : 0;
+          let pred = 0;
+          if (filter === 1) pred = a;
+          else if (filter === 2) pred = b;
+          else if (filter === 3) pred = (a + b) >> 1;
+          else if (filter === 4) {
+            const p = a + b - c;
+            const pa = Math.abs(p - a);
+            const pb = Math.abs(p - b);
+            const pc = Math.abs(p - c);
+            pred = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+          }
+          data[dst + x] = (v + pred) & 0xff;
+        }
+      }
+      return { width, height, bpp, data };
+    };
+
+    await cdp.setViewport(443, 862, { mobile: true, coarse: true, dpr: 2.44 });
+    try {
+      const probe = await cdp.eval<{
+        dpr: number;
+        headRect: { bottom: number };
+        l1Rect: { top: number; bottom: number };
+        l2Rect: { top: number; bottom: number };
+        l1Shadow: string;
+        l2Shadow: string;
+        l1BgRgb: [number, number, number];
+        headBorderRgb: [number, number, number];
+        unstuckHeadShadow: string;
+        unstuckSecShadow: string;
+        foldedShadow: string;
+        zOrder: [number, number, number];
+      }>(`(async () => {
+        document.documentElement.setAttribute('data-theme', 'terminal-one-dark');
+        document.documentElement.setAttribute('data-mode', 'dark');
+        document.documentElement.setAttribute('data-scheme', 'dark');
+        const st = document.getElementById('stage');
+        st.replaceChildren();
+
+        const sc = document.createElement('div');
+        sc.id = 'seam-sc';
+        sc.style.cssText = 'position:fixed;inset:0;overflow-y:auto;overflow-x:hidden;background:var(--imp-surface-2);';
+
+        // Higher-z sticky chrome header with fractional height (mirrors .imp-wb-settings-head at dpr:2.44).
+        const chrome = document.createElement('div');
+        chrome.id = 'seam-chrome';
+        chrome.style.cssText = 'position:sticky;inset-block-start:0;z-index:calc(var(--imp-z-sticky) + 3);block-size:165.34px;box-sizing:border-box;background:var(--imp-surface-2);border-block-end:var(--imp-border-width) solid var(--imp-border-subtle);padding:12px 16px;color:var(--imp-fg);font-weight:600;';
+        chrome.textContent = 'Settings Chrome';
+        sc.appendChild(chrome);
+
+        const makeBrightRows = (n, label) => {
+          const wrap = document.createElement('div');
+          for (let i = 0; i < n; i++) {
+            const r = document.createElement('div');
+            r.style.cssText = 'box-sizing:border-box;block-size:28px;padding:4px 16px;background:var(--imp-fg);color:var(--imp-bg);font-weight:700;border-block-end:1px solid var(--imp-fg);';
+            r.textContent = label + ' BRIGHT ROW ' + i;
+            wrap.appendChild(r);
+          }
+          return wrap;
+        };
+
+        // L1: .imp-section-sticky-head with fractional height (mirrors Settings category head).
+        const cat = document.createElement('section');
+        cat.setAttribute('data-imp-sticky-section', '1');
+        const l1Head = document.createElement('div');
+        l1Head.id = 'seam-l1';
+        l1Head.className = 'imp-section-sticky-head';
+        l1Head.setAttribute('data-imp-sticky-head', '1');
+        l1Head.style.cssText = 'box-sizing:border-box;block-size:44.34px;padding:12px 16px;color:var(--imp-fg);font-weight:600;display:flex;align-items:center;';
+        l1Head.textContent = 'PLUGINS';
+
+        // L2: <imp-section sticky> nested inside L1 (tests both sticky selectors).
+        const sec2 = document.createElement('imp-section');
+        sec2.id = 'seam-s2';
+        sec2.title = 'Offline cache & app shell';
+        sec2.sticky = true;
+        sec2.open = true;
+
+        // L3: nested inside L2 so on mobile (maxMobileLevels=2) L2 folds when L3 sticks.
+        const sec3 = document.createElement('imp-section');
+        sec3.id = 'seam-s3';
+        sec3.title = 'Deep Group';
+        sec3.sticky = true;
+        sec3.open = true;
+        sec3.append(makeBrightRows(24, 'L3'));
+
+        sec2.append(makeBrightRows(10, 'L2'), sec3, makeBrightRows(8, 'L2-tail'));
+        cat.append(l1Head, makeBrightRows(6, 'L1'), sec2, makeBrightRows(8, 'L1-tail'));
+
+        // Unstuck sibling section & .imp-section-sticky-head further down.
+        const unstuckCat = document.createElement('section');
+        unstuckCat.setAttribute('data-imp-sticky-section', '1');
+        const unstuckHead = document.createElement('div');
+        unstuckHead.id = 'seam-unstuck-head';
+        unstuckHead.className = 'imp-section-sticky-head';
+        unstuckHead.setAttribute('data-imp-sticky-head', '1');
+        unstuckHead.style.cssText = 'box-sizing:border-box;block-size:44px;padding:12px 16px;color:var(--imp-fg);';
+        unstuckHead.textContent = 'UNSTUCK';
+        unstuckCat.append(unstuckHead, makeBrightRows(6, 'U'));
+
+        const unstuckSec = document.createElement('imp-section');
+        unstuckSec.id = 'seam-unstuck-sec';
+        unstuckSec.title = 'Unstuck Section';
+        unstuckSec.sticky = true;
+        unstuckSec.open = true;
+        unstuckSec.append(makeBrightRows(6, 'US'));
+
+        sc.append(cat, unstuckCat, unstuckSec);
+        st.appendChild(sc);
+
+        // Mirror settings.ts:3685 0.1px rounding + a worst-case +0.4px fractional rounding step.
+        const headH = chrome.getBoundingClientRect().height;
+        const basePx = Math.round((headH + 0.4) * 10) / 10;
+        sc.style.setProperty('--imp-sticky-base', basePx + 'px');
+
+        const ac = new AbortController();
+        const handle = window.__M4A.section.attachStickySections(sc, { signal: ac.signal, maxMobileLevels: 2 });
+        await window.__frames(3);
+        handle.measure();
+
+        // Scroll deep into L3 first to verify folded L2 clears box-shadow.
+        sc.scrollTop = 640;
+        await window.__frames(3);
+        const l2Head = sec2.querySelector(':scope > [data-part="header"]');
+        const foldedShadow = l2Head.dataset.impStickyFolded === 'true' ? getComputedStyle(l2Head).boxShadow : 'NOT_FOLDED';
+
+        // Now scroll so L1 (.imp-section-sticky-head) and L2 (<imp-section sticky>) are both stuck
+        // right over bright scrolled rows (L3 not yet stuck).
+        sc.scrollTop = 260;
+        await window.__frames(3);
+
+        const toRgb = (cssColor) => {
+          const cv = document.createElement('canvas');
+          cv.width = 1; cv.height = 1;
+          const ctx = cv.getContext('2d', { willReadFrequently: true });
+          ctx.fillStyle = cssColor;
+          ctx.fillRect(0, 0, 1, 1);
+          const d = ctx.getImageData(0, 0, 1, 1).data;
+          return [d[0], d[1], d[2]];
+        };
+        const cChrome = getComputedStyle(chrome);
+        const c1 = getComputedStyle(l1Head);
+        const c2 = getComputedStyle(l2Head);
+        const unstuckSecHead = unstuckSec.querySelector(':scope > [data-part="header"]');
+
+        window.__seamCleanup = () => {
+          ac.abort();
+          st.replaceChildren();
+          document.documentElement.setAttribute('data-theme', 'default');
+          document.documentElement.setAttribute('data-mode', 'light');
+          document.documentElement.setAttribute('data-scheme', 'light');
+          delete window.__seamCleanup;
+        };
+
+        return {
+          dpr: window.devicePixelRatio,
+          headRect: { bottom: chrome.getBoundingClientRect().bottom },
+          l1Rect: { top: l1Head.getBoundingClientRect().top, bottom: l1Head.getBoundingClientRect().bottom },
+          l2Rect: { top: l2Head.getBoundingClientRect().top, bottom: l2Head.getBoundingClientRect().bottom },
+          l1Shadow: c1.boxShadow,
+          l2Shadow: c2.boxShadow,
+          l1BgRgb: toRgb(c1.backgroundColor),
+          headBorderRgb: toRgb(cChrome.borderBottomColor),
+          unstuckHeadShadow: getComputedStyle(unstuckHead).boxShadow,
+          unstuckSecShadow: getComputedStyle(unstuckSecHead).boxShadow,
+          foldedShadow,
+          zOrder: [Number(cChrome.zIndex) || 0, Number(c1.zIndex) || 0, Number(c2.zIndex) || 0],
+        };
+      })()`);
+
+      assert.ok(Math.abs(probe.dpr - 2.44) < 0.05, `expected dpr~2.44, got ${probe.dpr}`);
+      assert.ok(probe.zOrder[0] > probe.zOrder[1] && probe.zOrder[1] > probe.zOrder[2], `z-index ladder broken: ${JSON.stringify(probe.zOrder)}`);
+      assert.notEqual(probe.l1Shadow, 'none', 'stuck .imp-section-sticky-head must declare upward seam-seal box-shadow');
+      assert.notEqual(probe.l2Shadow, 'none', 'stuck <imp-section sticky> header must declare upward seam-seal box-shadow');
+      assert.match(probe.l1Shadow, /0px\s+-[12]px\s+0px/, `expected upward -1px..-2px box-shadow on L1, got ${probe.l1Shadow}`);
+      assert.match(probe.l2Shadow, /0px\s+-[12]px\s+0px/, `expected upward -1px..-2px box-shadow on L2, got ${probe.l2Shadow}`);
+      assert.equal(probe.unstuckHeadShadow, 'none', 'unstuck .imp-section-sticky-head must have box-shadow: none');
+      assert.equal(probe.unstuckSecShadow, 'none', 'unstuck <imp-section sticky> header must have box-shadow: none');
+      assert.equal(probe.foldedShadow, 'none', 'folded sticky header must have box-shadow: none');
+
+      // Capture compositor PNG at dpr:2.44 and assert 0 bright scrolled-text bleed pixels across both seams,
+      // while parent border-block-end remains visible on top of the lower header's upward shadow.
+      const shot = await cdp.send('Page.captureScreenshot', { format: 'png' }) as { data: string };
+      const png = decodePng(shot.data);
+      const scale = png.width / 443;
+      const bgRgb = probe.l1BgRgb;
+      const borderRgb = probe.headBorderRgb;
+      const maxSurfaceOrBorder = Math.max(bgRgb[0], bgRgb[1], bgRgb[2], borderRgb[0], borderRgb[1], borderRgb[2]);
+
+      const checkSeam = (label: string, upperBottomCss: number, lowerTopCss: number): void => {
+        const y0 = Math.max(0, Math.floor((upperBottomCss - 2.5) * scale));
+        const y1 = Math.min(png.height - 1, Math.ceil((lowerTopCss + 2.5) * scale));
+        const x0 = Math.floor(24 * scale);
+        const x1 = Math.floor(400 * scale);
+        let brightBleed = 0;
+        let sawBorderRow = false;
+        const borderDelta = Math.abs(borderRgb[0] - bgRgb[0]) + Math.abs(borderRgb[1] - bgRgb[1]) + Math.abs(borderRgb[2] - bgRgb[2]);
+        for (let y = y0; y <= y1; y++) {
+          let rowBorderMatch = 0;
+          for (let x = x0; x < x1; x++) {
+            const i = (y * png.width + x) * png.bpp;
+            const r = png.data[i]!;
+            const g = png.data[i + 1]!;
+            const b = png.data[i + 2]!;
+            const lum = Math.max(r, g, b);
+            // Catch even 1-device-px anti-aliased bright text bleed (> surface/border + 12).
+            if (lum > maxSurfaceOrBorder + 12) brightBleed++;
+            const dBg = Math.abs(r - bgRgb[0]) + Math.abs(g - bgRgb[1]) + Math.abs(b - bgRgb[2]);
+            if (borderDelta >= 12 && dBg >= 8 && lum <= maxSurfaceOrBorder + 12) rowBorderMatch++;
+          }
+          if (rowBorderMatch >= (x1 - x0) * 0.5) sawBorderRow = true;
+        }
+        assert.equal(brightBleed, 0, `${label}: detected ${brightBleed} bright scrolled-content bleed pixels across dpr:2.44 seam (y=${y0}..${y1})`);
+        assert.equal(sawBorderRow, true, `${label}: parent border-block-end divider must remain visible above lower header seam shadow`);
+      };
+
+      checkSeam('chrome->L1', probe.headRect.bottom, probe.l1Rect.top);
+      checkSeam('L1->L2', probe.l1Rect.bottom, probe.l2Rect.top);
+
+      // forced-colors: active clears box-shadow on both sticky header types while preserving dividers.
+      await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'forced-colors', value: 'active' }] });
+      const fc = await cdp.eval<{ matched: boolean; l1Shadow: string; l2Shadow: string; l1Bw: number; l2Bw: number }>(`(() => {
+        const l1 = document.getElementById('seam-l1');
+        const l2 = document.querySelector('#seam-s2 > [data-part="header"]');
+        const c1 = getComputedStyle(l1);
+        const c2 = getComputedStyle(l2);
+        return {
+          matched: matchMedia('(forced-colors: active)').matches,
+          l1Shadow: c1.boxShadow,
+          l2Shadow: c2.boxShadow,
+          l1Bw: parseFloat(c1.borderBottomWidth || '0'),
+          l2Bw: parseFloat(c2.borderBottomWidth || '0'),
+        };
+      })()`);
+      assert.equal(fc.matched, true);
+      assert.equal(fc.l1Shadow, 'none', 'forced-colors stuck .imp-section-sticky-head must clear box-shadow');
+      assert.equal(fc.l2Shadow, 'none', 'forced-colors stuck <imp-section sticky> header must clear box-shadow');
+      assert.ok(fc.l1Bw > 0 && fc.l2Bw > 0, `forced-colors dividers must stay visible: ${JSON.stringify(fc)}`);
+      assert.deepEqual(cdp.errors, []);
+    } finally {
+      await cdp.send('Emulation.setEmulatedMedia', { features: [] });
+      await cdp.eval(`window.__seamCleanup?.()`);
+      await cdp.setViewport(1280, 800, { mobile: false, coarse: false, dpr: 1 });
+    }
   });
 });

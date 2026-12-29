@@ -181,8 +181,8 @@ fn frontmatter_and_budget_checks_cover_all_roots_and_malformed_cases() {
     let repo = env.mkdir("repo");
     write(&repo.join("skills/alpha/SKILL.md"), &skill_doc("alpha", "Alpha skill.", "ok"));
     write(&repo.join("ui/skills/beta/SKILL.md"), &skill_doc("beta", "Beta skill.", "ok"));
-    write(&repo.join("plugins/p1/skills/gamma/SKILL.md"), &skill_doc("gamma", "Gamma.", "ok"));
-    write(&repo.join("plugins/tasks/skills/tasks/SKILL.md"), &skill_doc("tasks", "Tasks.", "ok"));
+    write(&repo.join("packages/p1/skills/gamma/SKILL.md"), &skill_doc("gamma", "Gamma.", "ok"));
+    write(&repo.join("packages/tasks/skills/tasks/SKILL.md"), &skill_doc("tasks", "Tasks.", "ok"));
     write(&repo.join("agents/helper/AGENT.md"), &skill_doc("helper", "Helper agent.", "ok"));
     write(&repo.join("vendor/skills/delta/SKILL.md"), &skill_doc("delta", "Downstream.", "ok"));
     write(&repo.join("vendor/agents/ops/AGENT.md"), &skill_doc("ops", "Downstream agent.", "ok"));
@@ -197,8 +197,8 @@ fn frontmatter_and_budget_checks_cover_all_roots_and_malformed_cases() {
         rels,
         vec![
             "agents",
-            "plugins/p1/skills",
-            "plugins/tasks/skills",
+            "packages/p1/skills",
+            "packages/tasks/skills",
             "skills",
             "ui/skills",
             "vendor/agents",
@@ -209,31 +209,46 @@ fn frontmatter_and_budget_checks_cover_all_roots_and_malformed_cases() {
     let oss_roots = discover_instruction_roots(&repo, &[], false);
     assert_eq!(oss_roots.len(), 5);
 
-    // Add one oversized skill, one warning-level agent, and one malformed skill.
-    let big_body = "line\n".repeat(12);
+    // Add one byte-oversized skill, one many-line skill within the byte budget, one
+    // warning-level agent, and one malformed skill.
+    let big_body = "x".repeat(1050);
+    let many_lines_body = "a\n".repeat(350);
+    let warn_agent_body = "a\n".repeat(200);
     write(&repo.join("skills/too-big/SKILL.md"), &skill_doc("too-big", "Big.", &big_body));
-    write(&repo.join("agents/warn-agent/AGENT.md"), &skill_doc("warn-agent", "Warn.", "a\nb\nc\nd"));
+    write(
+        &repo.join("skills/many-lines/SKILL.md"),
+        &skill_doc("many-lines", "Many.", &many_lines_body),
+    );
+    write(
+        &repo.join("agents/warn-agent/AGENT.md"),
+        &skill_doc("warn-agent", "Warn.", &warn_agent_body),
+    );
     write(&repo.join("skills/broken/SKILL.md"), "# missing frontmatter\n");
 
     let budgets = InstructionBudgets {
-        skill_warn_lines: 8,
-        skill_max_lines: 10,
-        agent_warn_lines: 6,
-        agent_max_lines: 20,
+        skill_warn_bytes: 900,
+        skill_max_bytes: 1000,
+        agent_warn_bytes: 300,
+        agent_max_bytes: 600,
         ..InstructionBudgets::default()
     };
     let rep = check_instruction_budgets(&repo, &[], true, &budgets).unwrap();
     assert!(!rep.passed);
-    assert_eq!(rep.docs.len(), 11);
+    assert_eq!(rep.docs.len(), 12);
     assert!(rep.findings.iter().any(|f| {
         f.rel_path == "skills/too-big/SKILL.md"
             && f.severity == BudgetSeverity::Error
-            && f.kind == BudgetFindingKind::LinesExceeded
+            && f.kind == BudgetFindingKind::BytesExceeded
     }));
+    assert!(
+        !rep.findings.iter().any(|f| f.rel_path == "skills/many-lines/SKILL.md"),
+        "line count alone must not trigger budget findings: {:?}",
+        rep.findings
+    );
     assert!(rep.findings.iter().any(|f| {
         f.rel_path == "agents/warn-agent/AGENT.md"
             && f.severity == BudgetSeverity::Warning
-            && f.kind == BudgetFindingKind::LinesExceeded
+            && f.kind == BudgetFindingKind::BytesExceeded
     }));
     assert!(rep.findings.iter().any(|f| {
         f.rel_path == "skills/broken/SKILL.md"
@@ -248,7 +263,7 @@ async fn run_skill_ablation_stages_overlays_across_roots_and_gates_regressions()
     let repo = env.mkdir("repo");
     write(&repo.join("skills/alpha/SKILL.md"), &skill_doc("alpha", "Alpha.", "MODE=base"));
     write(&repo.join("ui/skills/ui-a/SKILL.md"), &skill_doc("ui-a", "UI A.", "keep"));
-    write(&repo.join("plugins/p/skills/ps/SKILL.md"), &skill_doc("ps", "PS.", "keep"));
+    write(&repo.join("packages/p/skills/ps/SKILL.md"), &skill_doc("ps", "PS.", "keep"));
     write(&repo.join("agents/cos/AGENT.md"), &skill_doc("cos", "Cos.", "AGENT=base"));
     write(&repo.join("downstream/skills/ds/SKILL.md"), &skill_doc("ds", "DS.", "DS=base"));
     write(&repo.join("downstream/agents/da/AGENT.md"), &skill_doc("da", "DA.", "DA=base"));
@@ -377,6 +392,6 @@ fn checked_in_repo_instruction_docs_satisfy_budgets() {
             .collect::<Vec<_>>()
     );
     assert!(rep.docs.iter().any(|d| d.rel_path == "skills/review/SKILL.md"));
-    assert!(rep.docs.iter().any(|d| d.rel_path == "plugins/flywheel/skills/flywheel/SKILL.md"));
+    assert!(rep.docs.iter().any(|d| d.rel_path == "packages/flywheel/skills/flywheel/SKILL.md"));
     assert!(rep.docs.iter().any(|d| d.rel_path == "agents/cos/AGENT.md"));
 }

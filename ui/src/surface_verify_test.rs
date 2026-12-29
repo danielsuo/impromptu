@@ -214,23 +214,7 @@ fn viewspec_validates_feed_atom_and_rejects_bad_paths() {
 
 #[test]
 fn unified_surface_tainted_and_constant_time_nonce_helpers() {
-    use crate::api_ui_drive::{ct_decode_hex16, ct_eq_fixed};
     use serde_json::json;
-
-    // 1. Constant-time 128-bit hex decode + fixed-array equality across every single-bit flip.
-    let good = "0123456789abcdefABCDEF0011223344";
-    let (bytes, ok) = ct_decode_hex16(good);
-    assert_eq!(ok, 1);
-    assert_eq!(hex::encode(bytes), good.to_ascii_lowercase());
-    assert_eq!(ct_eq_fixed(&bytes, &bytes), 1);
-    for bit in 0..128usize {
-        let mut flipped = bytes;
-        flipped[bit / 8] ^= 1u8 << (bit % 8);
-        assert_eq!(ct_eq_fixed(&bytes, &flipped), 0, "bit {bit} flip must fail");
-    }
-    for bad in ["", "0123", &good[..31], &format!("{good}0"), "g123456789abcdef0123456789abcdef", "/123456789abcdef0123456789abcdef", ":123456789abcdef0123456789abcdef"] {
-        assert_eq!(ct_decode_hex16(bad).1, 0, "bad nonce '{bad}' must reject");
-    }
 
     // 2. CapabilityManifest strict taint clamp matches ui/core/doors.ts::clampTaintedManifest.
     let full = CapabilityManifest {

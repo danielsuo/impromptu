@@ -26,14 +26,121 @@ registerHooks({
     return nextResolve(specifier, context);
   },
 });
+type StubListener = (ev: Event) => void;
+interface StubDoc {
+  readonly defaultView: null;
+  activeElement: StubElement | null;
+  createElement(tag: string): StubElement;
+}
+class StubElement {
+  tagName = '';
+  className = '';
+  textContent = '';
+  hidden = false;
+  disabled = false;
+  value = '';
+  inert = false;
+  isConnected = true;
+  parentNode: StubElement | null = null;
+  ownerDocument!: StubDoc;
+  readonly dataset: Record<string, string> = {};
+  readonly children: StubElement[] = [];
+  private readonly _attrs = new Map<string, string>();
+  private readonly _listeners = new Map<string, Set<StubListener>>();
+
+  hasAttribute(k: string): boolean { return this._attrs.has(k); }
+  getAttribute(k: string): string | null { return this._attrs.get(k) ?? null; }
+  setAttribute(k: string, v: string): void {
+    const old = this._attrs.get(k) ?? null;
+    const next = String(v);
+    this._attrs.set(k, next);
+    this._notifyAttr(k, old, next);
+  }
+  removeAttribute(k: string): void {
+    if (!this._attrs.has(k)) return;
+    const old = this._attrs.get(k) ?? null;
+    this._attrs.delete(k);
+    this._notifyAttr(k, old, null);
+  }
+  toggleAttribute(k: string, force?: boolean): boolean {
+    const want = force === undefined ? !this.hasAttribute(k) : Boolean(force);
+    if (want) { if (!this.hasAttribute(k)) this.setAttribute(k, ''); }
+    else this.removeAttribute(k);
+    return want;
+  }
+  private _notifyAttr(k: string, old: string | null, next: string | null): void {
+    const ctor = this.constructor as { observedAttributes?: readonly string[] };
+    const self = this as { attributeChangedCallback?: (n: string, o: string | null, v: string | null) => void };
+    if (ctor.observedAttributes?.includes(k) && typeof self.attributeChangedCallback === 'function') {
+      self.attributeChangedCallback(k, old, next);
+    }
+  }
+  appendChild<T extends StubElement>(child: T): T {
+    if (child.parentNode) child.remove();
+    child.parentNode = this;
+    this.children.push(child);
+    return child;
+  }
+  append(...nodes: StubElement[]): void { for (const n of nodes) this.appendChild(n); }
+  replaceChildren(...nodes: StubElement[]): void {
+    for (const c of this.children) c.parentNode = null;
+    this.children.length = 0;
+    this.append(...nodes);
+  }
+  remove(): void {
+    if (!this.parentNode) return;
+    const i = this.parentNode.children.indexOf(this);
+    if (i >= 0) this.parentNode.children.splice(i, 1);
+    this.parentNode = null;
+  }
+  contains(node: StubElement | null): boolean {
+    for (let cur = node; cur; cur = cur.parentNode) if (cur === this) return true;
+    return false;
+  }
+  addEventListener(type: string, fn: StubListener, opts?: AddEventListenerOptions | boolean): void {
+    const sig = typeof opts === 'object' ? opts?.signal : undefined;
+    if (sig?.aborted) return;
+    let set = this._listeners.get(type);
+    if (!set) { set = new Set(); this._listeners.set(type, set); }
+    set.add(fn);
+    sig?.addEventListener('abort', () => set!.delete(fn), { once: true });
+  }
+  removeEventListener(type: string, fn: StubListener): void { this._listeners.get(type)?.delete(fn); }
+  dispatchEvent(ev: Event): boolean {
+    for (const fn of [...(this._listeners.get(ev.type) ?? [])]) fn(ev);
+    return true;
+  }
+  focus(): void { /* no-op in headless unit stub */ }
+  find(pred: (n: StubElement) => boolean): StubElement | undefined {
+    for (const c of this.children) {
+      if (pred(c)) return c;
+      const hit = c.find(pred);
+      if (hit) return hit;
+    }
+    return undefined;
+  }
+}
+function makeStubDoc(): StubDoc {
+  const doc: StubDoc = {
+    defaultView: null,
+    activeElement: null,
+    createElement(tag: string): StubElement {
+      const el = new StubElement();
+      el.tagName = tag.toUpperCase();
+      el.ownerDocument = doc;
+      return el;
+    },
+  };
+  return doc;
+}
 if (typeof (globalThis as Record<string, unknown>)['HTMLElement'] === 'undefined') {
-  (globalThis as Record<string, unknown>)['HTMLElement'] = class {};
+  (globalThis as Record<string, unknown>)['HTMLElement'] = StubElement;
 }
 
 const { avatarPaletteIndex, computeInitials } = await import('../components/avatar.ts');
 const { COPY_FEEDBACK_MS, VIRTUALIZE_THRESHOLD, normalizeLanguage, parseHighlightLines, tokenizeLine } =
   await import('../components/code_block.ts');
-const { CONFIRM_GUARD_MS } = await import('../components/confirm_gate.ts');
+const { CONFIRM_GUARD_MS, ImpConfirmGate } = await import('../components/confirm_gate.ts');
 const { formatBoundaryError } = await import('../components/error_boundary.ts');
 const { ICON_GLYPHS, RTL_FLIP_ICONS, hasIcon, listIcons } = await import('../components/icon.ts');
 const { formatKbdSequence } = await import('../components/kbd.ts');
@@ -470,5 +577,128 @@ describe('M4-C pure behavioral contracts (markdown, code-block, icon, avatar, kb
       false,
       'confirm_gate._buildDom must lazily create <imp-dialog> for modal variant only',
     );
+  });
+
+  it('ImpConfirmGate escapes rendered display text via shared format helper, keeps raw getters/matchSatisfied, and scopes pre-wrap CSS', async () => {
+    const cgSrc = readFileSync(resolve(UI_DIR, 'components/confirm_gate.ts'), 'utf8');
+    assert.match(cgSrc, /import\s*\{[^}]*\bescapeApprovalText\b[^}]*\}\s*from\s*['"]\.\.\/core\/format['"]/);
+    assert.equal(/\\u\{e0000\}|\\u202e/i.test(cgSrc), false, 'confirm_gate.ts must reuse escapeApprovalText');
+
+    const cgCss = stripComments(readFileSync(resolve(UI_DIR, 'components/confirm_gate.css'), 'utf8'));
+    const scopeIdx = cgCss.indexOf('@scope (imp-confirm-gate)');
+    assert.ok(scopeIdx >= 0);
+    const scopedCss = cgCss.slice(scopeIdx);
+    const preWrapRule = /([^{}]+)\{[^}]*white-space\s*:\s*pre-wrap\s*;[^}]*overflow-wrap\s*:\s*anywhere\s*;[^}]*\}/.exec(scopedCss);
+    assert.ok(preWrapRule, 'confirm_gate.css must declare a scoped pre-wrap + overflow-wrap: anywhere rule');
+    for (const sel of ['.imp-dialog-title', '.imp-dialog-desc', '.imp-cg-inline-title', '.imp-cg-inline-desc', '.imp-cg-details > dd', '.imp-cg-label']) {
+      assert.equal(preWrapRule[1]!.includes(sel), true, `pre-wrap rule missing ${sel}`);
+    }
+    const dlgCss = stripComments(readFileSync(resolve(UI_DIR, 'components/dialog.css'), 'utf8'));
+    assert.equal(/white-space\s*:\s*pre-wrap/.test(dlgCss), false, 'dialog.css must remain untouched');
+
+    const doc = makeStubDoc();
+    const gate = new ImpConfirmGate();
+    const root = gate as unknown as StubElement;
+    root.tagName = 'IMP-CONFIRM-GATE';
+    root.ownerDocument = doc;
+    const rawTitle = 'Run\u202E  cmd\x07';
+    const rawDesc = 'a   b\n\t\r\x00\x7f\x9f\u00AD\u061C\u200B\u2028\u2066\uFEFF\u{E0001} \\n';
+    const wantTitle = 'Run\\u{202E}  cmd\\u{7}';
+    const wantDesc = 'a   b\\n\\t\\r\\u{0}\\u{7F}\\u{9F}\\u{AD}\\u{61C}\\u{200B}\\u{2028}\\u{2066}\\u{FEFF}\\u{E0001} \\n';
+    const rawMatch = 'del\u200B  \u202Eok';
+    const wantMatch = 'del\\u{200B}  \\u{202E}ok';
+    try {
+      gate.title = rawTitle;
+      gate.description = rawDesc;
+      gate.requireMatch = rawMatch;
+      gate.confirmLabel = 'Go\u202E';
+      gate.cancelLabel = 'No\u200B';
+      gate.connectedCallback();
+
+      // Raw getters stay unmutated while modal and inline DOM sinks are escaped.
+      assert.equal(gate.title, rawTitle);
+      assert.equal(gate.description, rawDesc);
+      assert.equal(gate.requireMatch, rawMatch);
+      assert.equal(gate.confirmLabel, 'Go\u202E');
+      assert.equal(gate.cancelLabel, 'No\u200B');
+
+      const dlg = root.find((n) => n.tagName === 'IMP-DIALOG') as (StubElement & { title?: string; description?: string }) | undefined;
+      assert.ok(dlg);
+      assert.equal(dlg.title, wantTitle);
+      assert.equal(dlg.description, wantDesc);
+      assert.equal(root.find((n) => n.className === 'imp-cg-inline-title')?.textContent, wantTitle);
+      assert.equal(root.find((n) => n.className === 'imp-cg-inline-desc')?.textContent, wantDesc);
+      assert.equal(root.find((n) => n.className === 'imp-cg-label')?.textContent, `Type "${wantMatch}" to confirm`);
+      assert.equal(root.find((n) => n.dataset['part'] === 'confirm')?.textContent, 'Go\\u{202E}');
+      assert.equal(root.find((n) => n.dataset['part'] === 'cancel')?.textContent, 'No\\u{200B}');
+
+      // Exact matchSatisfied compares against raw requireMatch, not escaped label text.
+      const inp = root.find((n) => n.dataset['part'] === 'match-input')!;
+      inp.value = wantMatch;
+      assert.equal(gate.matchSatisfied, false);
+      inp.value = rawMatch;
+      assert.equal(gate.matchSatisfied, true);
+
+      // Intent provenance badge and every dt/dd pair are escaped while getters stay raw.
+      gate.intent = {
+        commandId: 'tool.run\u202E',
+        title: 'Intent\tTitle',
+        summary: 'Intent\n  Summary\u{E0001}',
+        target: 'dst\r\u00AD1',
+        actionLabel: 'Allow\u202E',
+        tone: 'danger',
+        capabilities: ['plugin.action:x\u200B'],
+        details: [{ key: 'k\u061C', value: 'v\u2069   w' }],
+        caller: { source: 'webmcp', actorLabel: 'Caller\u202E\x07', paneId: null, tainted: false },
+      };
+      assert.equal(gate.title, 'Intent\tTitle');
+      assert.equal(gate.description, 'Intent\n  Summary\u{E0001}');
+      assert.equal(gate.confirmLabel, 'Allow\u202E');
+      assert.equal(dlg.title, 'Intent\\tTitle');
+      assert.equal(dlg.description, 'Intent\\n  Summary\\u{E0001}');
+      assert.equal(root.find((n) => n.dataset['part'] === 'confirm')?.textContent, 'Allow\\u{202E}');
+      const meta = root.find((n) => n.dataset['part'] === 'meta')!;
+      assert.equal(meta.children[1]?.textContent, 'Caller\\u{202E}\\u{7} (webmcp)');
+      const dl = root.find((n) => n.dataset['part'] === 'details')!;
+      assert.deepEqual(dl.children.map((c) => `${c.tagName}:${c.textContent}`), [
+        'DT:Command', 'DD:tool.run\\u{202E}',
+        'DT:Target', 'DD:dst\\r\\u{AD}1',
+        'DT:k\\u{61C}', 'DD:v\\u{2069}   w',
+        'DT:Capabilities', 'DD:plugin.action:x\\u{200B}',
+      ]);
+
+      // Error text from rejected onConfirm (Error and non-Error) is escaped; untrusted Enter is ignored by default.
+      gate.intent = null;
+      gate.variant = 'inline';
+      gate.requireMatch = '';
+      gate.open = true;
+      let calls = 0;
+      gate.onConfirm = async () => {
+        calls++;
+        if (calls === 1) throw new Error('fail\u202E\n\t\x07');
+        throw 'raw\r\u{E0001}';
+      };
+      const pressEnter = (): void => {
+        inp.dispatchEvent({
+          type: 'keydown', key: 'Enter', repeat: false, isComposing: false, keyCode: 13, isTrusted: false,
+          preventDefault() {}, stopPropagation() {},
+        } as unknown as Event);
+      };
+      pressEnter();
+      await Promise.resolve();
+      assert.equal(calls, 0, 'untrusted Enter must be rejected when requireTrusted is true');
+
+      gate.requireTrusted = false;
+      const errEl = root.find((n) => n.className === 'imp-cg-error')!;
+      pressEnter();
+      await new Promise((r) => setTimeout(r, 0));
+      assert.equal(errEl.hidden, false);
+      assert.equal(errEl.textContent, 'fail\\u{202E}\\n\\t\\u{7}');
+      pressEnter();
+      await new Promise((r) => setTimeout(r, 0));
+      assert.equal(errEl.textContent, 'raw\\r\\u{E0001}');
+    } finally {
+      gate.disconnectedCallback();
+    }
   });
 });

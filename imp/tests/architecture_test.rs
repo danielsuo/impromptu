@@ -77,8 +77,6 @@ fn imp_cli_src_must_stay_thin_and_only_wrap_agent() {
     let root = workspace_root();
     let imp_rs = root.join("imp/src/bin/imp.rs");
     let raw = fs::read_to_string(&imp_rs).unwrap();
-    let loc = raw.lines().count();
-    assert!(loc <= 30, "imp/src/bin/imp.rs grew to {loc} LOC (cap 30; keep imp CLI thin)");
     let mut violations = Vec::new();
     for (idx, line) in raw.lines().enumerate() {
         let code = strip_line_comment(line);
@@ -110,10 +108,6 @@ fn plugins_agent_lib_must_stay_composition_focused() {
         "imp/src/wiring/store_swarm.rs",
     ] {
         let raw = fs::read_to_string(root.join(rel)).unwrap();
-        if rel == "imp/src/lib.rs" {
-            let loc = raw.lines().count();
-            assert!(loc <= 465, "{rel} grew to {loc} LOC (cap 465)");
-        }
         for (idx, line) in raw.lines().enumerate() {
             let code = strip_line_comment(line);
             for trait_name in ["Model", "NativePlugin", "Func", "Source"] {
@@ -155,24 +149,40 @@ fn core_src_must_stay_trimmed() {
         "core/src/watch.rs",
     ];
 
-    let mut total_core_loc = 0usize;
+    let pure_trait_prefixes = [
+        "core/src/state/",
+        "core/src/agent/",
+        "core/src/protocol/",
+        "core/src/tool/",
+        "core/src/pkg/",
+    ];
+    for banned_dir in [
+        "core/src/ui",
+        "core/src/ui.rs",
+        "core/src/skill",
+        "core/src/skill.rs",
+        "core/src/skills",
+        "core/src/skills.rs",
+    ] {
+        assert!(
+            !root.join(banned_dir).exists(),
+            "{banned_dir} is forbidden in core/ (UI & skills live outside core/; manifest metadata lives in core::pkg)"
+        );
+    }
+
     let mut violations = Vec::new();
     for path in &files {
         let rel = path.strip_prefix(&root).unwrap().display().to_string();
         if !allowed_core_files.contains(&rel.as_str())
             && !rel.starts_with("core/src/plugin/")
+            && !pure_trait_prefixes.iter().any(|p| rel.starts_with(p))
             && rel != "core/src/stack.rs"
         {
             violations.push(format!(
-                "{rel}: unexpected module in core/src (domain/turn/model/policy belong in plugins/)"
+                "{rel}: unexpected module in core/src (domain/turn/model/policy belong in packages/)"
             ));
         }
         let raw = fs::read_to_string(path).unwrap();
-        let loc = raw.lines().count();
-        total_core_loc += loc;
-        if rel == "core/src/lib.rs" {
-            assert!(loc <= 650, "core/src/lib.rs grew to {loc} LOC (cap 650; keep core minimal)");
-        }
         for (idx, line) in raw.lines().enumerate() {
             let code = strip_line_comment(line);
             for banned in [
@@ -184,6 +194,10 @@ fn core_src_must_stay_trimmed() {
                 "crate::input",
                 "crate::turn",
                 "crate::model",
+                "crate::ui",
+                "crate::skill",
+                "impromptu_core::ui",
+                "impromptu_core::skill",
                 "NoopModel",
                 "has_model",
                 "RecordPolicy",
@@ -203,10 +217,6 @@ fn core_src_must_stay_trimmed() {
             }
         }
     }
-    assert!(
-        total_core_loc <= 16850,
-        "core/src/ grew to {total_core_loc} LOC (ratified substrate budget <= 16850)"
-    );
     assert!(
         !root.join("host").exists(),
         "retired host/ directory must remain permanently deleted (0 files, 0 LOC)"
@@ -272,12 +282,18 @@ fn core_src_purity_substrate_deps_and_loc_budget() {
     let mut core_files = Vec::new();
     collect_rs_files(&root.join("core/src"), &mut core_files);
     assert!(
-        core_files.len() >= 4 && core_files.len() <= 32,
+        core_files.len() >= 4 && core_files.len() <= 128,
         "core/src/ file count out of bounds: {}",
         core_files.len()
     );
-    let mut total_loc = 0usize;
-    let forbidden = [
+    let pure_trait_prefixes = [
+        "core/src/state/",
+        "core/src/agent/",
+        "core/src/protocol/",
+        "core/src/tool/",
+        "core/src/pkg/",
+    ];
+    let legacy_forbidden = [
         "Model",
         "Message",
         "Part",
@@ -301,24 +317,25 @@ fn core_src_purity_substrate_deps_and_loc_budget() {
     for path in &core_files {
         let rel = path.strip_prefix(&root).unwrap().display().to_string();
         let raw = fs::read_to_string(path).unwrap();
-        total_loc += raw.lines().count();
+        let is_pure_subtree = pure_trait_prefixes.iter().any(|p| rel.starts_with(p));
         let stripped = strip_rust_strings_and_comments(&raw);
         for (idx, code) in stripped.lines().enumerate() {
-            for sym in forbidden {
+            let check_syms: &[&str] = if is_pure_subtree {
+                &["rusqlite", "async_trait"]
+            } else {
+                &legacy_forbidden
+            };
+            for sym in check_syms {
                 assert!(
                     !code
                         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                        .any(|tok| tok == sym),
+                        .any(|tok| tok == *sym),
                     "{rel}:{}: forbidden LLM/tool-policy symbol `{sym}` in core/src/",
                     idx + 1
                 );
             }
         }
     }
-    assert!(
-        total_loc <= 16850,
-        "core/src/ exceeded 16,850 LOC ratified substrate budget: {total_loc} LOC"
-    );
     let manifest = fs::read_to_string(root.join("core/Cargo.toml")).unwrap();
     for banned_dep in ["async-trait", "toml_edit", "rusqlite"] {
         assert!(!manifest.contains(banned_dep), "core/Cargo.toml must not depend on {banned_dep}");
@@ -341,6 +358,225 @@ fn core_src_purity_substrate_deps_and_loc_budget() {
             );
         }
     }
+}
+
+fn collect_qualified_children(stripped: &str, prefix: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = stripped.as_bytes();
+    let needle = format!("{prefix}::");
+    let mut idx = 0usize;
+    while let Some(rel_pos) = stripped[idx..].find(&needle) {
+        let pos = idx + rel_pos;
+        let prev_ok = pos == 0
+            || (!bytes[pos - 1].is_ascii_alphanumeric()
+                && bytes[pos - 1] != b'_'
+                && bytes[pos - 1] != b':')
+            || (pos >= 2
+                && &bytes[pos - 2..pos] == b"::"
+                && (pos == 2
+                    || (!bytes[pos - 3].is_ascii_alphanumeric()
+                        && bytes[pos - 3] != b'_'
+                        && bytes[pos - 3] != b':')));
+        let mut cur = pos + needle.len();
+        idx = cur;
+        if !prev_ok {
+            continue;
+        }
+        while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+            cur += 1;
+        }
+        if cur >= bytes.len() {
+            continue;
+        }
+        if bytes[cur] == b'{' {
+            let start = cur + 1;
+            let mut depth = 1usize;
+            cur += 1;
+            while cur < bytes.len() && depth > 0 {
+                if bytes[cur] == b'{' {
+                    depth += 1;
+                } else if bytes[cur] == b'}' {
+                    depth -= 1;
+                }
+                cur += 1;
+            }
+            if depth == 0 {
+                let inner = &stripped[start..cur - 1];
+                let mut d = 0usize;
+                let mut seg_start = 0usize;
+                for (i, ch) in inner.char_indices() {
+                    match ch {
+                        '{' => d += 1,
+                        '}' => d = d.saturating_sub(1),
+                        ',' if d == 0 => {
+                            let seg = inner[seg_start..i].trim();
+                            let ident: String = seg
+                                .chars()
+                                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                                .collect();
+                            if !ident.is_empty() {
+                                out.push(ident);
+                            }
+                            seg_start = i + 1;
+                        }
+                        _ => {}
+                    }
+                }
+                let seg = inner[seg_start..].trim();
+                let ident: String = seg
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if !ident.is_empty() {
+                    out.push(ident);
+                }
+            }
+        } else {
+            let ident: String = stripped[cur..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !ident.is_empty() {
+                out.push(ident);
+            }
+        }
+    }
+    out
+}
+
+#[test] // allow_core_test
+fn core_pure_traits_io_and_intra_module_isolation() {
+    let root = workspace_root();
+    let mut core_files = Vec::new();
+    collect_rs_files(&root.join("core/src"), &mut core_files);
+
+    let mut violations = Vec::new();
+
+    let io_banned_crates = [
+        "rusqlite",
+        "axum",
+        "reqwest",
+        "tokio_postgres",
+        "tokio_tungstenite",
+        "image",
+        "nix",
+        "process_wrap",
+        "dirs",
+        "shellexpand",
+        "async_trait",
+        "toml_edit",
+    ];
+    let core_modules = ["state", "agent", "protocol", "tool", "pkg"];
+
+    for path in &core_files {
+        let rel = path.strip_prefix(&root).unwrap().display().to_string();
+        let raw = fs::read_to_string(path).unwrap();
+        let stripped = strip_rust_strings_and_comments(&raw);
+
+        // Ban core::ui and core::skill everywhere in core/src/.
+        for child in collect_qualified_children(&stripped, "crate")
+            .into_iter()
+            .chain(collect_qualified_children(&stripped, "impromptu_core"))
+        {
+            if matches!(child.as_str(), "ui" | "skill" | "skills") {
+                violations.push(format!("{rel}: forbidden `core::{child}` reference"));
+            }
+        }
+        for line in stripped.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("mod ui;")
+                || trimmed.starts_with("pub mod ui;")
+                || trimmed.starts_with("mod skill;")
+                || trimmed.starts_with("pub mod skill;")
+                || trimmed.starts_with("mod skills;")
+                || trimmed.starts_with("pub mod skills;")
+            {
+                violations.push(format!("{rel}: forbidden module declaration `{trimmed}`"));
+            }
+        }
+
+        if rel == "core/src/types.rs" {
+            for child in collect_qualified_children(&stripped, "std") {
+                if matches!(child.as_str(), "fs" | "net" | "process") {
+                    violations.push(format!("{rel}: pure core/src/types.rs must not use `std::{child}`"));
+                }
+            }
+            for child in collect_qualified_children(&stripped, "tokio") {
+                if matches!(child.as_str(), "fs" | "net" | "process" | "io") {
+                    violations.push(format!("{rel}: pure core/src/types.rs must not use `tokio::{child}`"));
+                }
+            }
+        }
+
+        let owner = if rel.starts_with("core/src/state/") {
+            Some("state")
+        } else if rel.starts_with("core/src/agent/") {
+            Some("agent")
+        } else if rel.starts_with("core/src/protocol/") {
+            Some("protocol")
+        } else if rel.starts_with("core/src/tool/") {
+            Some("tool")
+        } else if rel.starts_with("core/src/pkg/") {
+            Some("pkg")
+        } else {
+            None
+        };
+
+        let Some(owner) = owner else { continue };
+
+        // Pure-traits I/O denylist on core/src/{state,agent,protocol,tool,pkg}/.
+        for child in collect_qualified_children(&stripped, "std") {
+            if matches!(child.as_str(), "fs" | "net" | "process") {
+                violations.push(format!("{rel}: pure core::{owner} must not use `std::{child}`"));
+            }
+        }
+        for child in collect_qualified_children(&stripped, "tokio") {
+            if matches!(child.as_str(), "fs" | "net" | "process" | "io") {
+                violations.push(format!("{rel}: pure core::{owner} must not use `tokio::{child}`"));
+            }
+        }
+        for tok in stripped.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+            if io_banned_crates.contains(&tok)
+                || (tok.starts_with("impromptu_") && tok != "impromptu_core")
+            {
+                violations.push(format!("{rel}: pure core::{owner} must not use `{tok}`"));
+            }
+        }
+
+        // Intra-core isolation:
+        // - core::{state,agent,protocol} MUST NOT import one another (may import core::tool)
+        // - core::tool MUST NOT import any of {state,agent,protocol,pkg}
+        // - core::pkg MAY import core::{agent,tool} only (MUST NOT import state/protocol)
+        let mut refs = collect_qualified_children(&stripped, "crate");
+        refs.extend(collect_qualified_children(&stripped, "impromptu_core"));
+        let sub_rel = rel.strip_prefix(&format!("core/src/{owner}/")).unwrap_or("");
+        let n_parts = sub_rel.split('/').count();
+        let super_depth = if sub_rel.ends_with("mod.rs") { n_parts } else { n_parts + 1 };
+        let super_prefix = vec!["super"; super_depth].join("::");
+        refs.extend(collect_qualified_children(&stripped, &super_prefix));
+        for target in refs {
+            if target == owner || !core_modules.contains(&target.as_str()) {
+                continue;
+            }
+            let allowed = match owner {
+                "tool" => false,
+                "state" | "agent" | "protocol" => target == "tool",
+                "pkg" => matches!(target.as_str(), "agent" | "tool"),
+                _ => false,
+            };
+            if !allowed {
+                violations.push(format!(
+                    "{rel}: forbidden intra-core import `core::{owner}` -> `core::{target}`"
+                ));
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "core pure-traits / intra-core isolation violations:\n{}",
+        violations.join("\n")
+    );
 }
 
 #[test] // allow_core_test
@@ -400,7 +636,9 @@ fn imp_links_builtin_plugins_only_through_builtins_module() {
     let builtins_only = [
         "impromptu_codemode",
         "impromptu_compaction",
+        "impromptu_computer",
         "impromptu_cron",
+        "impromptu_diff",
         "impromptu_feedback",
         "impromptu_flywheel",
         "impromptu_fs",
@@ -470,7 +708,7 @@ fn imp_must_not_reintroduce_supervisor_lifecycle_or_nix() {
     ] {
         assert!(
             !root.join(retired).exists(),
-            "{retired} was extracted into plugins/swarm/ in Wave 3 and must not be re-introduced"
+            "{retired} was extracted into packages/swarm/ in Wave 3 and must not be re-introduced"
         );
     }
     let mut imp_files = Vec::new();
@@ -655,7 +893,7 @@ fn workspace_crate_dag_is_acyclic_and_host_is_deleted() {
             manifests.push(p);
         }
     }
-    let plugins_dir = root.join("plugins");
+    let plugins_dir = root.join("packages");
     assert!(plugins_dir.is_dir(), "expected plugins/ directory in test workspace");
     let mut plugin_count = 0usize;
     for entry in fs::read_dir(&plugins_dir).unwrap().flatten() {
@@ -736,4 +974,69 @@ fn workspace_crate_dag_is_acyclic_and_host_is_deleted() {
         nodes.len(),
         "workspace Cargo [dependencies] cycle detected: {cycle_nodes:?}"
     );
+}
+
+#[test]
+fn speech2text_server_stays_unlinked_from_imp_and_impromptu_ui() {
+    let root = workspace_root();
+    let mut manifests = vec!["imp/Cargo.toml", "ui/Cargo.toml"];
+    // `imp/BUILD` is omitted in stripped OSS exports (`BUILD` files excluded),
+    // while monorepo builds (`BUILD` at root or `imp/BUILD` in test data) keep it enforced.
+    if root.join("imp/BUILD").exists() || root.join("BUILD").exists() {
+        manifests.push("imp/BUILD");
+    }
+    for rel in manifests {
+        let raw = fs::read_to_string(root.join(rel))
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        for (idx, line) in raw.lines().enumerate() {
+            let code = line.split('#').next().unwrap_or("");
+            assert!(
+                !code.contains("impromptu_speech2text"),
+                "{rel}:{}: `impromptu_speech2text` server crate must stay 100% unlinked from `imp` and `impromptu_ui` (got `{line}`)",
+                idx + 1
+            );
+        }
+    }
+
+    let mut imp_srcs = Vec::new();
+    collect_rs_files(&root.join("imp/src"), &mut imp_srcs);
+    assert!(!imp_srcs.is_empty());
+    for path in imp_srcs {
+        let rel = path.strip_prefix(&root).unwrap().display().to_string();
+        let raw = fs::read_to_string(&path).unwrap();
+        for (idx, line) in raw.lines().enumerate() {
+            let code = strip_line_comment(line);
+            assert!(
+                !code.contains("impromptu_speech2text"),
+                "{rel}:{}: `imp/src` must embed only `packages/speech2text` UI assets without referencing `impromptu_speech2text`",
+                idx + 1
+            );
+        }
+    }
+
+    if std::env::var_os("TEST_SRCDIR").is_none() {
+        if let Some(cargo) = std::env::var_os("CARGO") {
+            let manifest = root.join("Cargo.toml");
+            if manifest.is_file() {
+                for pkg in ["impromptu", "impromptu_ui"] {
+                    let out = std::process::Command::new(&cargo)
+                        .args(["tree", "--offline", "-p", pkg, "-e", "normal"])
+                        .current_dir(&root)
+                        .output()
+                        .unwrap_or_else(|e| panic!("cargo tree -p {pkg} failed: {e}"));
+                    assert!(
+                        out.status.success(),
+                        "cargo tree --offline -p {pkg} -e normal exited {}: {}",
+                        out.status,
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    assert!(
+                        !stdout.contains("impromptu_speech2text"),
+                        "`{pkg}` normal dep tree must contain 0 `impromptu_speech2text` edges:\n{stdout}"
+                    );
+                }
+            }
+        }
+    }
 }

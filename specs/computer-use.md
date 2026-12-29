@@ -71,7 +71,7 @@ Companion specs: [`specs/web.md`](web.md),
     keystroke logging and zero agent screenshots until explicit **Resume**.
 5.  **Immediate MCP parity + thin model-native adapter:** Parallel slice `CU-1`
     passes validated raster images through `plugins/mcp` as `Part::InlineData`
-    so external browser/desktop MCP servers gain vision immediately; `CU-6` adds
+    so external browser/desktop MCP servers gain vision immediately; `CU-5` adds
     a thin Gemini native `computer_use` + `safety_decision` adapter over the
     exact same six canonical tools.
 
@@ -422,7 +422,7 @@ Every seam below was verified directly against source files at `HEAD`:
 
 | Target Surface | Owning Seam | Transport | Why |
 |---|---|---|---|
-| **Impromptu Workbench itself** | `ui/src/api_ui_drive.rs` + `ui/core/host/webmcp_server.ts` | Authenticated SSE + `POST /api/ui/{state,tools,call}` | Semantic DOM/command tools, `0` pixels, `0` cursor contention, epoch CAS, native `E_HUMAN_ACTIVE`. |
+| **Impromptu Workbench itself** | `ui/src/api_ui_drive.rs` + `ui/shell/webmcp_server.ts` | Authenticated SSE + `POST /api/ui/{state,tools,call}` | Semantic DOM/command tools, `0` pixels, `0` cursor contention, epoch CAS, native `E_HUMAN_ACTIVE`. |
 | **External web apps & authenticated browser sessions** | `plugins/computer` (`backend = "browser"`) | Direct CDP over WebSocket | Hybrid `@eN` a11y + `0..1000` screenshots/zoom; isolated/persistent profiles or user-approved attach. |
 | **Non-browser Linux GUI apps** | `plugins/computer` (`backend = "desktop"`) | Xvfb/X11 or headless Wayland (+ optional container/VM) | Per-session isolated virtual framebuffer; zero interference with operator desktop. |
 | **Native local macOS/Linux desktop apps** | `plugins/computer` (`computer_host`, `backend = "host"`) | ScreenCaptureKit + `CGEvent` + `AXUIElement` / X11 or Wayland portal + AT-SPI2 | Opt-in (`default_enabled = false`), window-scoped, instant physical-input yield + `Mod+.` kill switch. |
@@ -618,10 +618,11 @@ over an owner-only per-session Unix domain socket (mirroring
     (`ui/src/server.rs:725`, canonicalized like `canonical_store_path_str` in
     `plugins/store/src/daemon.rs:34-59, 68-70`; `"nostore"` when unset) with a
     fixed 25-byte interior suffix `/cs-<12-hex>/ctl.sock`:
-    -   If optional `$IMP_RUNTIME_DIR` (preserved across `proc://` spawns by
-        `plugins/swarm/src/process.rs:108`; not set by default at `HEAD`,
-        matching `plugins/agents/src/hook_bridge.rs:168`) is an absolute path
-        whose `<IMP_RUNTIME_DIR>/cu-<store_key>` satisfies
+    -   If optional `$XDG_RUNTIME_DIR` (preserved across `proc://` spawns by
+        `plugins/swarm/src/process.rs:81`, avoiding a new cross-crate `IMP_*`
+        env channel under `doctor.sh` `boundary-env-channel`) is an existing,
+        writable, non-symlink, owner-only (`0700`, `uid == euid`) absolute
+        directory whose `<XDG_RUNTIME_DIR>/cu-<store_key>` satisfies
         `root.len() + 25 <= 100` (fixed root-only `SUN_LEN` check for macOS
         104-byte and Linux 108-byte `sun_path`), use that directory; otherwise
         use `<os_temp_dir>/imp-cu-<uid>/<store_key>` (`TMPDIR` is inherited at
@@ -651,18 +652,21 @@ over an owner-only per-session Unix domain socket (mirroring
             place and removed along with `<root>/<session_id>/` on session close
             or `Drop`. Stale directories whose `owner_pid` is dead or whose
             `ctl.sock` refuses connection are pruned idempotently on discovery.
-2.  **Control RPCs over `<session_id>/ctl.sock` (NDJSON `core::rpc` v1):**
+2.  **Control RPCs over `<session_id>/ctl.sock` (authenticated NDJSON):**
     Serves authenticated `computer/sessions` (single-session live status),
     `computer/frame` (latest/fresh `private, no-store` WebP/PNG frame + cursor/
     state metadata, matching `strict_asset_mime` in
     `ui/src/asset_pack.rs:8058-8073`, without advancing model
-    `computer.frame_count` or touching disk), `computer/control`
-    (`pause | takeover | resume | close`, immediately firing the session's
-    `CancellationToken` and `release_all_inputs()`), and
-    `computer/takeover_input` (only when `state == "paused_human_takeover"`,
-    zeroized immediately after backend dispatch; **never** written to Store,
-    `TraceDb`, or disk). Every mutating/input RPC also requires a
-    `caller_principal` (`actor`) verified by the UI server as
+    `computer.frame_count` or touching disk), `computer/a11y` (bounded
+    password-redacted `@eN` tree + compact agent-only `action_log`),
+    `computer/control`
+    (`pause | takeover | resume | close | revoke`, immediately firing the
+    session's `CancellationToken` and `release_all_inputs()`), and
+    `computer/takeover_input` (only when `state == "takeover"`, corresponding to
+    `paused_human_takeover` in §7.2; rejected with `E_HOST_DIRECT` on `host`
+    sessions; zeroized immediately after backend dispatch; **never** written to
+    Store, `TraceDb`, or disk). Every mutating/input/frame/a11y RPC also
+    requires a `caller_principal` (`actor`) verified by the UI server as
     `is_human_principal`.
 3.  **UI relay routing & confinement (`ui/src/computer_rpc.rs`, `CU-5`):**
     Enumerates active `<root>/<session_id>/lease.json` entries under the shared
@@ -1208,7 +1212,7 @@ process-local `cs-{seq}`, and default-`false` `allow_credential_fields`).
 declaring any new optional args explicitly on `#[serde(deny_unknown_fields)]`
 arg structs).
 
-### 5.2 Thin Model-Native Adapter (`CU-6`)
+### 5.2 Thin Model-Native Adapter (`CU-5`)
 
 Rather than duplicating backend or policy logic per model vendor,
 `plugins/computer` keeps one canonical actuator behind a thin schema/action
@@ -1219,8 +1223,10 @@ adapter:
     directly and receives `Part::InlineData` screenshots. Models tuned on
     screenshot-pixel coordinates (e.g., Anthropic `computer_*`) pass
     `coord_space = "cap_px"`.
-2.  **Gemini native `computer_use` adapter (`CU-6`, opt-in config
-    `[plugins.gemini] computer_use = true` or per-role override):**
+2.  **Gemini native `computer_use` adapter (`CU-5`, opt-in config
+    `[plugins.gemini] computer_use = true`, with optional
+    `computer_use_hybrid_tools`, `computer_use_environment`, and
+    `computer_use_search_url_template`):**
     -   **G1-clean wire & dispatch routing (zero `plugins/gemini` <->
         `plugins/computer` crate edge, zero duplicate `functionDeclarations`):**
         `plugins/turn/src/tools.rs:794` resolves `ToolCall.name` directly
@@ -1467,12 +1473,16 @@ model-supplied boolean, agent-authored `inbox` node, or `get_input`
             `SessionIdentity::Principal`-bound `proc://` child agents without
             `IMP_STORE_ADMIN_TOKEN`, `process.rs:247-249`, `auth.rs:459-468`):
             commits with `requested_by = principal` (canonical `agent:<id>`,
-            matching `persist_aod_inbox_node` at `tool_access_aod.rs:938-952`).
+            matching `persist_aod_inbox_node` at `tool_access_aod.rs:938-952`;
+            on `MultiUser` Stores, untrusted, disabled, or revoked `agent:*`
+            callers are rejected with `permission denied: `).
         -   Human-only `POST /api/computer/approvals` (`Admin` Store session):
             commits with `requested_by = caller.principal` (authenticated
-            `human:<id>`, matching `ui/src/plugins.rs:1094`) after recomputing
-            `title`, `question` (`prompt`), and `metadata` from the canonical
-            challenge template (never trusting caller-supplied prompt text).
+            `human:<id>`, matching `ui/src/plugins.rs:1094`; required to be an
+            active Store `Owner` on `MultiUser` Stores, never `human:owner`)
+            after recomputing `title`, `question` (`prompt`), and `metadata`
+            from the canonical challenge template (never trusting
+            caller-supplied prompt text).
         -   Because `summarize_inbox_node_full` (`ui/src/api_inbox.rs:876-890,
             934-975`) projects `title`, `prompt`, and `choices` — not `metadata`
             — both producers format the complete canonical human-readable
@@ -1481,28 +1491,46 @@ model-supplied boolean, agent-authored `inbox` node, or `get_input`
             `cdp_url`, host `scope` + `allowed_apps`, or
             `safety_decision.explanation`), `challenge_nonce`,
             `action_digest_sha256`, and `expires_at_ms` directly into `title`
-            and `prompt` (mirroring the structured fields in `metadata`), with
-            `decision_kind = DecisionPromptKind::Choice`,
+            and `prompt` (mirroring the structured fields in `metadata`;
+            rejecting non-canonical `host_session_open` `scope`, control
+            characters in `allowed_apps`, serialized `host_session_open` `args`
+            `> 6,144` B, post-scrub `safety_decision` `args` `> 16,384` B,
+            `session_id` `> 64` B or containing control characters, `title`
+            `> 512` chars, and `prompt` `> 8,192` chars without truncation or
+            raw-value echo), with `decision_kind = DecisionPromptKind::Choice`,
             `options = ["approve", "deny"]`, `context = None`, `subject = None`,
-            `target_handles = ["role:human", principal]`, and standard
+            `target_handles = ["role:human", principal]` on `SingleUser` Stores
+            or `["role:owner", principal]` on `MultiUser` Stores (populated
+            `store_members` or `store:meta` marked multi-user), and standard
             non-`owner_only` visibility (readable by principal-bound `agent:*`
-            clients under `rpc_server/auth.rs:590-605, 917-922`). Humans resolve
+            clients under `rpc_server/auth.rs:590-605, 917-922`, with
+            `store_members` outside `RESTRICTED_AGENT_TABLES`). Humans resolve
             the card via existing human-only `resolve_decision_inbox_node`
-            (`ui/src/api_inbox.rs:1472-1479, 1860-1862`, permitted on
+            (restricted to active Store `Owner`s on `MultiUser` Stores in both
+            `check_inbox_target_responder` and `InboxResponseValidator`,
+            including legacy `role:human` or omitted-`handles` cards;
+            `ui/src/api_inbox.rs:1472-1479, 1860-1862`, permitted on
             `agent:*`- and `human:*`-owned cards by
             `plugins/store/src/policy.rs:599-613`, also called by the watch
             pane's host-sealed `computer.approve`), emitting
             `DECISION_RESOLVED_EVENT` (`"decision.resolved"`).
-3.  **Fail-closed single-use verification in `computer_policy`:** Retrying the
-    identical call with `approval_id` succeeds iff all checks pass via read-only
+3.  **Fail-closed single-use verification in `computer_policy`:** Direct
+    `human:*` `computer_host_open` calls without `approval_id` stay permitted
+    on `SingleUser` and storeless setups, and require an active Store `Owner`
+    on `MultiUser` Stores whenever a Store source is configured (failing closed
+    on Store unavailability, read error, or timeout). Retrying the identical
+    call with `approval_id` succeeds iff all checks pass via read-only
     `RpcStoreBackend`: (a) `node_get(approval_id)` returns a non-deleted `inbox`
     node (`InboxNode::is_inbox_or_digest_node`, `status:responded`, no
     `attention:*`) with `node.owner == principal ||
-    is_human_principal(&node.owner)` and `node.version == 2` (tamper-evident
-    across any intervening `PutNode`, `PatchNode`, or `DeleteNode`+re-insert
-    between `v1` creation and `v2` resolution,
-    `plugins/store/src/sqlite.rs:2503-2510, 2607`); (b) `node.body` contains the
-    **closed 17-key (+ optional `handles`) set** emitted by
+    is_human_principal(&node.owner)` (and on `MultiUser`, any human
+    `node.owner` must be a currently active Store `Owner` in `store_members`,
+    or on an empty roster carry `role:owner` without `disabled` /
+    `status:suspended` / `role:revoked` / `rbac:denied`, never `human:owner`)
+    and `node.version == 2` (tamper-evident across any intervening `PutNode`,
+    `PatchNode`, or `DeleteNode`+re-insert between `v1` creation and `v2`
+    resolution, `plugins/store/src/sqlite.rs:2503-2510, 2607`); (b) `node.body`
+    contains the **closed 17-key (+ `handles`) set** emitted by
     `create_decision_inbox_node` (`inbox.rs:413-419, 851-878`, with `context =
     None`, `subject = None`) + `resolve_decision_inbox_node`
     (`inbox.rs:1168-1180`, `cancelled = false`) — `inbox_kind`
@@ -1511,12 +1539,15 @@ model-supplied boolean, agent-authored `inbox` node, or `get_input`
     approval_id`), `decision_kind` (`"choice"`), `title`, `prompt`, `options`
     (`== ["approve", "deny"]`), `principal` (`== node.owner`), `requested_by`
     (`== node.owner`), `created_at`, `metadata`, `resolved_by`
-    (`is_human_principal`), `resolved_at` (`<= expires_at_ms`), `answer`
-    (`"approve"`), `response` (`{"text": "approve", "value": "approve"}`), and
-    optional `handles` (`== ["role:human", principal]`, matching
-    `decision.requested.payload.handles`; multi-user `overridden_target` is
-    deferred to `CU-5`) — rejecting any extra override key (`summary`,
-    `context`, `reason`, `content`, `text`, `choices`, `target_ref`); (c)
+    (`is_human_principal`, and a currently active Store `Owner` on `MultiUser`
+    so post-approval demotion or revocation fails closed), `resolved_at` (`<=
+    expires_at_ms`), `answer` (`"approve"`), `response` (`{"text": "approve",
+    "value": "approve"}`), and `handles` (optional `== ["role:human",
+    principal]` on `SingleUser`; required `== ["role:owner", principal]` on
+    `MultiUser`, matching `decision.requested.payload.handles` so an active
+    `Owner` matches directly without emitting `overridden_target`) — rejecting
+    any extra override key (`summary`, `context`, `reason`, `content`, `text`,
+    `choices`, `target_ref`, `overridden_target`); (c)
     `metadata.challenge_nonce` resolves a live, unexpired (`now <=
     expires_at_ms`), unconsumed pending challenge (with neither `approval_id`
     nor `challenge_nonce` in `consumed_approvals.json`),
@@ -1542,7 +1573,8 @@ model-supplied boolean, agent-authored `inbox` node, or `get_input`
     (`res.seq > req.seq`, `res.target == approval_id`, Store-enforced
     `is_human_principal(&res.actor)`, `res.actor == body.resolved_by`,
     `payload.cancelled == false`, `payload.answer == "approve"`,
-    `payload.resolved_at <= expires_at_ms`); and (e) `computer_policy`
+    `payload.resolved_at <= expires_at_ms`, and on `MultiUser`
+    `payload.provenance == "directive"`); and (e) `computer_policy`
     atomically records `(approval_id, challenge_nonce)` as consumed (in memory +
     `0600` `consumed_approvals.json`) before executing the call.
 
@@ -1745,8 +1777,10 @@ and any `plugins/services` `taint_continuation`), supporting live
         actions from `computer.watch` dispatch to host-registered `dispatcher`
         commands (`ui/components/frame.ts:510-518`) gated on
         `plugin.action:computer`: `computer.{pause,toggle_takeover,resume,
-        stop_session,takeover_input,approve,refresh_frame,
-        toggle_a11y_inspector}`. Because browser fetches to `/api/computer/*`
+        stop_session,takeover_input,approve,deny,refresh_frame,
+        toggle_a11y_inspector}` (all registered with
+        `expose: { omnibox: false, webmcp: 'never' }`). Because browser fetches
+        to `/api/computer/*`
         carry the human session cookie, `computer.{resume,toggle_takeover,
         approve,takeover_input}` `MUST` declare `expose: { webmcp: 'never' }`
         (`ui/core/dispatch.ts:256-257`, `ui/core/doors.ts:142`) so an agent
@@ -1818,7 +1852,8 @@ and any `plugins/services` `taint_continuation`), supporting live
     `plugins/computer/ui/` (domain-unique single caller, zero cross-plugin
     imports).
 -   **High-density layout (`specs/visual-style.md`):** Single-row `<= 40 px`
-    toolbar (`>= 44x44 px` coarse touch hit targets via `::after` hit-slop on
+    desktop toolbar (wrapping to a compact 2-row `<= 76 px` bar at `<= 720 px`
+    with `>= 44x44 px` coarse touch hit targets via `::after` hit-slop on
     `375x812` / `443x862` mobile), live status badge (`Driving` /
     `Takeover (Paused)` / `Closed`, mapping 1:1 to §7.2 states `driving`,
     `paused_human_takeover`, and `closed`), compact URL/window title, primary
@@ -1867,13 +1902,15 @@ title = "Stop computer session"
 [[ui.shortcuts]]
 command = "computer.toggle_a11y_inspector"
 chord = "i"
-when = "view.id == 'computer' || pane.kind == 'computer.watch'"
+when = """view.id == 'computer' && !focus.editable && !focus.capture \
+  && !overlay.open"""
 title = "Toggle accessibility tree inspector"
 
 [[ui.shortcuts]]
 command = "computer.refresh_frame"
 chord = "r"
-when = "view.id == 'computer' || pane.kind == 'computer.watch'"
+when = """view.id == 'computer' && !focus.editable && !focus.capture \
+  && !overlay.open"""
 title = "Refresh live frame"
 ```
 
@@ -1919,8 +1956,8 @@ forking OSS code:
 | **`CU-2`** *(baseline landed; §5.1 deltas harmonized in `CU-3`–`CU-5`)* | **Core `plugins/computer` + Direct CDP `browser` + `computer_policy` + Rolling Pruning (`plugins/computer/`, `Cargo.toml`, `Cargo.lock`, `ARCHITECTURE.md`, `plugins/README.md`, `verifiers/doctor.sh` `dep-budget` entries for `tokio-tungstenite` + `futures-util`; `0 LOC` in `core/`/`imp/`):** Scaffold `impromptu-computer` (`distribution = "external-only"`, `default_enabled = false`), `DisplayBackend` + `AccessibilityBackend` + `NavigationBackend`, HiDPI/zoom coordinate pipeline, bounded `image` downscale + cursor overlay, CDP `browser` (`ephemeral`/`persistent`/`attach`, `Fetch.enable` wildcard request interception + `ws`/`wss` + download/upload containment), decoupled `computer_policy` (scheme/SSRF/redirect/domain allowlist, read-only `tool_grants` + nonced `decision_request`/`decision.resolved` verification in §6.2 — failing closed before the `CU-5` producer lands — password/upload/download/clipboard gates, monotonic `tainted` incl. nested `tool.call` guard, `step.start` -> `context/compact` returning `CompactResult { messages, patch: Some(StatePatch { .. }), retry: false }` with `keep_last_screenshots = 3`), in-process `computer/{sessions,control}`, and PGID teardown. Followed by a separate owner-approved (`IMPROMPTU_OWNER_APPROVED_CORE=1`) 1-line `imp/tests/settings_schema_parity_test.rs` registration of `"computer"`. | Hermetic unit + OOP `rpc_contract_test` + headless-Chromium CDP suite (clean skip only when Chromium absent): all §4.3 numeric vectors (`1x`/`2x`/`1.75x`/negative-origin/zoom/nested-zoom), `@eN` click/type, wildcard `Fetch.enable` SSRF/`file://`/redirect/unapproved-domain block + allowlist pass, fail-closed password/upload/download/clipboard/challenge-nonce gates, pause/takeover blocking agent actions & screenshots, monotonic `tainted = true` (incl. `CompactResult.patch` envelope preservation without message wipe), `>= 6`-frame pruning keeping last `3` + preserving user images & `ToolCall`/`ToolResult` pairing, `attach` detach-only, and `0` leaked PGIDs/temp dirs. |
 | **`CU-3`** | **Isolated Linux `desktop` Backend (`plugins/computer/src/desktop/`):** `Xvfb -displayfd` + `x11rb`/`XTest` driver, headless wlroots Wayland (`cage`/`sway` + `zwlr_screencopy_manager_v1`/virtual input) driver, optional container/VM display target, allowlisted `app_cmd` launch, fail-closed `network_namespace = true` + `require_network_namespace = true` (never falling back to ambient host `DISPLAY`/`WAYLAND_DISPLAY`/`~/.Xauthority`), optional AT-SPI2 `AccessibilityBackend`, and `#[cfg(target_os = "linux")]` compile isolation. | Hermetic protocol/geometry/isolation tests unconditionally + live Xvfb/headless-Wayland integration test (when binary present) verifying isolated launch, fail-closed refusal when `unshare` is unavailable and `require_network_namespace = true`, ambient-display stripping, fractional scale click accuracy, `computer_zoom`, AT-SPI2 password & X11 middle-click paste gating, and `0` orphan Xvfb/compositor processes on close/`plugin/shutdown`. |
 | **`CU-4`** *(landed; `verify.rs` pass-through & Workbench indicator in `CU-5`)* | **Opt-in Native Host Desktop (`computer_host` group, `plugins/computer/src/host/`):** `default_enabled = false`, `DoorClass::OneWay` `computer_host_open` + §6.2 single-use Store `approval_id` verification (`0600` `consumed_approvals.json`), subagents blocked across both `proc://` and `inproc://` (`[capabilities] allow_in_subagent = false` + `on_hello` `HostContext::{is_subagent, spawn_depth}` + `trusted["spawn_id"]` guard); macOS ScreenCaptureKit (14.0+ `SCScreenshotManager`) + `CGEvent` + `AXUIElement` + `IsSecureEventInputEnabled`, Linux local X11 (RandR 1.5 + `XTEST` + `XInput2` raw tap) / Wayland (`grim -o` + `wtype` + Sway IPC + `xdg-desktop-portal` probe + default-`true` `require_global_input_tap`) + optional app-filtered AT-SPI2, declarative `[setup]` `probe_rpc = "computer/setup_probe"`, active-window/app scoping, physical-input contention yield (`>= 12 px` / keypress -> `SessionState::PausedByUser`), `computer/host_stop` + `ControlAction::Revoke`, bounded `idle_pause_secs`/`idle_close_secs`, and global `Mod+.` kill switch with LIFO synthetic-input release. | Cross-OS `cargo check` / tests on Linux & macOS without display server; unit + fake-HID tests proving missing OS permission fails closed (`E_OS_PERMISSION_DENIED`) with actionable setup remediation, out-of-scope app focus fails closed (`E_SCOPE_MISMATCH`), physical input or `Mod+.` aborts within `< 50 ms` and releases all held modifiers/buttons, and `computer_host` rejects both `inproc://` (`trusted["spawn_id"]`) and `proc://` (`HelloParams.host.is_subagent = true` / `spawn_depth > 0`) subagents with `E_SUBAGENT_FORBIDDEN` even under `allow_in_subagent = true`. |
-| **`CU-5`** | **Cross-Process Session Rendezvous, Trusted Approval Producer & Workbench Live Watch/Takeover UI (`plugins/computer/src/{rendezvous,session,policy,contract}.rs`, `plugins/computer/ui/`, `plugins/computer/plugin.toml`, `plugins/services/` RPC-valid `create_decision_inbox_node` producer + `ToolPolicy` `computer.taint_pending` check + `extract_tool_resource_access`/`NetOneShotTracker`/`classify_auto_mode_ineligible` + opt-in `scoped_session`, `ui/src/{computer_rpc,frame,auth}.rs`, `ui/core/transports/frame.ts`, `ui/components/frame.ts`, `plugins/workbench/ui/shell.ts`):** Shared store-scoped `0700` rendezvous root (independent of per-agent `XDG_STATE_HOME` and per-session `SUN_LEN`) + globally unique `cs-<12-hex>` session IDs and atomic `0700` `<root>/<session_id>/{ctl.sock,ctl.token,lease.json}` with UI confinement check (§2.4), single RPC-valid Store `decision_request` approval flow (`requested_by = principal` / `caller.principal`, zero reserved `"store"`, full canonical action in `title`/`prompt`, `version == 2` + closed 17-key (+ optional `handles`) body + byte-exact `title`/`prompt`/`metadata` + filtered-page-safe `events_since` + replay-proof `challenge_nonce`, retiring/gating `allow_credential_fields`, §6.2), `[[ui.blocks]]` (`computer.watch`, `imp.frame@1`), `[[ui.pages]]` (`computer` mounted with validated block capabilities, unaffected by agent `TurnState.tainted`), `DeviceScope::Owner` `/api/computer/*` + logout `revoke_principal` + `import.meta.url`-derived `/plugin-assets/computer/<sha16>/<cap>/live/` `private, no-store` `img-src` streaming with pre-TTL cap refresh/remount (`64 KiB` / `60 msg/s` `MessageChannel` cap preserved, `<= 20 msg/s` coalesced pointer input), host `dispatcher` commands (`expose: { webmcp: 'never' }`, synchronous cache-backed `door: 'one-way'` sealed `requestConfirm` on `computer.approve`), `Mod+Period` in `FRAME_CHORDS`/`<imp-frame>`/`handleFrameChord` + `agent.stop_driving` fan-out, `[[ui.shortcuts]]` via landed `K1`, and zero-keystroke-logging SSO/2FA takeover. | Cross-process top-level & `proc://` (isolated-`XDG_STATE_HOME`, non-`Admin` Store) agent-child <-> UI-server integration + CDP UI tests (desktop `1440x900` & mobile `375x812`): concurrent multi-process sessions mint disjoint `cs-<12-hex>` IDs and UI watches/pauses/resumes/stops them under confined `<root>`; `> 64 KiB` (`>= 512 KiB`) frames render inside `<imp-frame>` with `private, no-store`, logout revokes frame caps, and `DeviceScope::ReadOnly` gets `403`; `0` `E_OVERSIZE`/rate-limit quarantines; `/computer` page dispatches cleanly even on tainted agent turns; WebMCP `api_ui_drive` gets `E_CAP_DENIED` on `computer.{resume,toggle_takeover,approve,takeover_input}`; `source: 'frame'` `computer.approve` requires host `<imp-confirm-gate>` from cached Store node; `create_decision_inbox_node` + `resolve_decision_inbox_node` succeed over `RpcStoreBackend` (incl. all-filtered `events_since` pages) while modified-prompt/extra-key/replayed `inbox` nodes are rejected; `0 ms` optimistic toggle, `>= 44px` touch targets, `403`/`409` takeover guards, zero keystrokes in `TraceDb`/Store/disk, `Mod+Period` kill switch from inside `<imp-frame>`, and `doctor.sh --strict` G8/`ui_manifest_drift = 0`. |
-| **`CU-6`** | **Model-Native `computer_use` Adapter & Eval Harness (`plugins/gemini/src/wire.rs`, `plugins/computer/src/{adapter,contract}.rs`, `eval/`):** G1-clean opt-in Gemini `computerUse` wire declaration (suppressing duplicate canonical `functionDeclarations`) + predefined `0..1000` action translation (incl. declared `_native_fn` and `type_text_at` `clear_first`/`press_enter` under `deny_unknown_fields`) through `tools.rs:794` and `computer_policy` + cross-turn restoration of both model `functionCall.{name,args}` (preserving `thoughtSignature`) and user `functionResponse.name` + `safety_decision = require_confirmation` -> §6.2 human approval -> `safety_acknowledgement` round-trip, generic VLM parity, and hermetic local-fixture `eval/` suite. | Wire golden tests in `plugins/gemini` (`computerUse` without duplicate `functionDeclarations`, exact multi-turn `functionCall.{name,args}`/`thoughtSignature` + `functionResponse.name` + `type_text_at` flags, `safety_decision` round-trip, `0` G1 sibling edge), adapter & `deny_unknown_fields` parity tests in `plugins/computer`, and reproducible hermetic `eval/` fixture tasks (login takeover, form fill, HiDPI canvas click, SSRF prompt-injection resistance) with `0` external network dependencies. |
+| **`CU-5`** *(landed; includes model-native `computer_use` adapter)* | **Cross-Process Session Rendezvous, Trusted Approval Producer & Workbench Live Watch/Takeover UI (`plugins/computer/src/{rendezvous,session,policy,contract}.rs`, `plugins/computer/ui/`, `plugins/computer/plugin.toml`, `plugins/services/` RPC-valid `create_decision_inbox_node` producer + `ToolPolicy` `computer.taint_pending` check + `extract_tool_resource_access`/`NetOneShotTracker`/`classify_auto_mode_ineligible` + opt-in `scoped_session`, `ui/src/{computer_rpc,frame,auth}.rs`, `ui/core/transports/frame.ts`, `ui/components/frame.ts`, `plugins/workbench/ui/shell.ts`):** Shared store-scoped `0700` rendezvous root (independent of per-agent `XDG_STATE_HOME` and per-session `SUN_LEN`) + globally unique `cs-<12-hex>` session IDs and atomic `0700` `<root>/<session_id>/{ctl.sock,ctl.token,lease.json}` with UI confinement check (§2.4), single RPC-valid Store `decision_request` approval flow (`requested_by = principal` / `caller.principal`, zero reserved `"store"`, full canonical action in `title`/`prompt`, `version == 2` + closed 17-key (+ optional `handles`) body + byte-exact `title`/`prompt`/`metadata` + filtered-page-safe `events_since` + replay-proof `challenge_nonce`, retiring/gating `allow_credential_fields`, §6.2), `[[ui.blocks]]` (`computer.watch`, `imp.frame@1`), `[[ui.pages]]` (`computer` mounted with validated block capabilities, unaffected by agent `TurnState.tainted`), `DeviceScope::Owner` `/api/computer/*` + logout `revoke_principal` + `import.meta.url`-derived `/plugin-assets/computer/<sha16>/<cap>/live/` `private, no-store` `img-src` streaming with pre-TTL cap refresh/remount (`64 KiB` / `60 msg/s` `MessageChannel` cap preserved, `<= 20 msg/s` coalesced pointer input), host `dispatcher` commands (`expose: { webmcp: 'never' }`, synchronous cache-backed `door: 'one-way'` sealed `requestConfirm` on `computer.approve`), `Mod+Period` in `FRAME_CHORDS`/`<imp-frame>`/`handleFrameChord` + `agent.stop_driving` fan-out, `[[ui.shortcuts]]` via landed `K1`, and zero-keystroke-logging SSO/2FA takeover. | Cross-process top-level & `proc://` (isolated-`XDG_STATE_HOME`, non-`Admin` Store) agent-child <-> UI-server integration + CDP UI tests (desktop `1440x900` & mobile `375x812`): concurrent multi-process sessions mint disjoint `cs-<12-hex>` IDs and UI watches/pauses/resumes/stops them under confined `<root>`; `> 64 KiB` (`>= 512 KiB`) frames render inside `<imp-frame>` with `private, no-store`, logout revokes frame caps, and `DeviceScope::ReadOnly` gets `403`; `0` `E_OVERSIZE`/rate-limit quarantines; `/computer` page dispatches cleanly even on tainted agent turns; WebMCP `api_ui_drive` gets `E_CAP_DENIED` on `computer.{resume,toggle_takeover,approve,takeover_input}`; `source: 'frame'` `computer.approve` requires host `<imp-confirm-gate>` from cached Store node; `create_decision_inbox_node` + `resolve_decision_inbox_node` succeed over `RpcStoreBackend` (incl. all-filtered `events_since` pages) while modified-prompt/extra-key/replayed `inbox` nodes are rejected; `0 ms` optimistic toggle, `>= 44px` touch targets, `403`/`409` takeover guards, zero keystrokes in `TraceDb`/Store/disk, `Mod+Period` kill switch from inside `<imp-frame>`, and `doctor.sh --strict` G8/`ui_manifest_drift = 0`. |
+| **`CU-6`** *(adapter landed in `CU-5`; `eval/` harness remaining)* | **Model-Native `computer_use` Adapter & Eval Harness (`plugins/gemini/src/wire.rs`, `plugins/computer/src/{adapter,contract}.rs`, `eval/`):** G1-clean opt-in Gemini `computerUse` wire declaration (suppressing duplicate canonical `functionDeclarations`) + predefined `0..1000` action translation (incl. declared `_native_fn` and `type_text_at` `clear_first`/`press_enter` under `deny_unknown_fields`) through `tools.rs:794` and `computer_policy` + cross-turn restoration of both model `functionCall.{name,args}` (preserving `thoughtSignature`) and user `functionResponse.name` + `safety_decision = require_confirmation` -> §6.2 human approval -> `safety_acknowledgement` round-trip, generic VLM parity, and hermetic local-fixture `eval/` suite. | Wire golden tests in `plugins/gemini` (`computerUse` without duplicate `functionDeclarations`, exact multi-turn `functionCall.{name,args}`/`thoughtSignature` + `functionResponse.name` + `type_text_at` flags, `safety_decision` round-trip, `0` G1 sibling edge), adapter & `deny_unknown_fields` parity tests in `plugins/computer`, and reproducible hermetic `eval/` fixture tasks (login takeover, form fill, HiDPI canvas click, SSRF prompt-injection resistance) with `0` external network dependencies. |
 
 <!-- mdformat on -->
 <!-- enableFinding(LINE_OVER_80) -->

@@ -124,13 +124,13 @@ export function createStoreTransport(o: StoreTransportOptions = {}): StoreTransp
       else if (t === 'chrome_summary') sf(() => o.onChromeSummary?.(m.summary));
       else if (t === 'domain_rev') sf(() => o.onDomainRev?.(m.delta));
       else if (t === 'hello') {
-        let h = m.hello; lv = !0; sf(() => o.onConnectionState?.('live')); oV(h.uiVersion);
+        let h = m.hello, hb = { ...h } as { -readonly [K in keyof typeof h]: (typeof h)[K] }; delete hb.revEpoch; lv = !0; sf(() => o.onConnectionState?.('live')); oV(h.uiVersion);
         ss.forEach((s) => {
           let r = h.stores?.filter((e) => s.m.has(e.storeId));
           for (let e of r?.length ? r : s.m.has(h.storeId) ? [h] : []) {
             let k = e.storeId, c = s.m.get(k)!, n = hq.get(k), q = e.headSeq, u = e.storeUid;
             n !== U && (n !== q || (u && c.storeUid && u !== c.storeUid)) && bp(k);
-            hq.set(k, q); s.m.set(k, { ...c, storeUid: c.storeUid ?? u, schemaVersion: c.schemaVersion ?? e.schemaVersion }); s.e({ kind: t, ...h, ...e });
+            hq.set(k, q); s.m.set(k, { ...c, storeUid: c.storeUid ?? u, schemaVersion: c.schemaVersion ?? e.schemaVersion }); s.e({ kind: t, ...hb, ...e });
           }
         });
       } else if (t === 'resync') {

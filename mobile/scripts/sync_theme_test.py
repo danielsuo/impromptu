@@ -711,8 +711,9 @@ class SyncThemeAppIconParityTest(unittest.TestCase):
     plus_one = _build_png([_compress(self.canonical_raw + b"\x00", level=1)])
     self._assert_check_fails(plus_one, f"exceeds expected {ICON_RAW_LEN}")
 
-    # Compress 64 MiB of zeros incrementally (~64 KiB payload).
-    comp = zlib.compressobj(level=9)
+    # Compress 64 MiB of zeros incrementally with Z_RLE (~64 KiB payload,
+    # invariant to deflate compression-level tuning across zlib runtimes).
+    comp = zlib.compressobj(level=9, strategy=zlib.Z_RLE)
     one_mib = bytes(1024 * 1024)
     parts = [comp.compress(one_mib) for _ in range(64)]
     parts.append(comp.flush(zlib.Z_FINISH))

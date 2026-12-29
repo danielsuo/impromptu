@@ -327,7 +327,11 @@ fn imp_inspect_introspects_plugins_hooks_tools_methods_tables_config_and_trace()
     );
 
     // 8. Non-mutating Store event trace + live turn traces from traces.db (read-only)
-    let tdb_path = impromptu_core::config::traces_db_path_for_store(&env.store_path);
+    let tdb_path = impromptu_core::pkg::runtime::RuntimePaths::from_roots(
+        PathBuf::new(),
+        PathBuf::from("/tmp"),
+    )
+    .traces_db_path_for_store(&env.store_path);
     assert!(!tdb_path.exists());
     let pre_trace = env.run_json(&["inspect", "trace", "--limit", "10", "--json"], &[]);
     assert_eq!(pre_trace["trace_head_seq"], json!(0));
@@ -337,13 +341,7 @@ fn imp_inspect_introspects_plugins_hooks_tools_methods_tables_config_and_trace()
     {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
-            let mut spec = impromptu_core::plugin::load_plugins_from_roots(&[
-                common::find_plugin_manifest("tape").parent().unwrap().to_path_buf(),
-            ])
-            .unwrap()
-            .into_iter()
-            .find(|s| s.name == "tape")
-            .unwrap();
+            let mut spec = common::load_test_plugin_spec(&common::find_plugin_manifest("tape"));
             spec.env.insert("IMP_STORE_PATH".into(), env.store_path.display().to_string());
             let mut exec = impromptu_turn::plugin::ExecPlugins::from_specs(vec![spec]);
             exec.prepare().await.unwrap();
@@ -722,9 +720,9 @@ fn inspect_arch_emits_deterministic_health_report_and_enforces_ratchet() {
         std::fs::write(p, body).unwrap();
     };
 
-    write("Cargo.toml", "[workspace]\nmembers = [\"core\", \"imp\", \"plugins/p1\"]\n");
+    write("Cargo.toml", "[workspace]\nmembers = [\"core\", \"imp\", \"packages/p1\"]\n");
     write("ARCHITECTURE.md", "# Arch\n- `plugins/p1/`\n");
-    write("plugins/README.md", "# Plugins\n- `plugins/p1/`\n");
+    write("packages/README.md", "# Plugins\n- `plugins/p1/`\n");
     write("core/Cargo.toml", "[package]\nname = \"impromptu_core\"\nversion = \"0.1.0\"\n[dependencies]\n");
     write("core/src/lib.rs", "pub fn ok() {}\n");
     write(
@@ -736,17 +734,17 @@ fn inspect_arch_emits_deterministic_health_report_and_enforces_ratchet() {
         "//! 1 OSS plugins.\npub const OSS_BUILTIN_PLUGIN_NAMES: &[&str] = &[\"p1\"];\n",
     );
     write(
-        "plugins/p1/Cargo.toml",
+        "packages/p1/Cargo.toml",
         "[package]\nname = \"impromptu_p1\"\nversion = \"0.1.0\"\n[dependencies]\nimpromptu_core = { path = \"../../core\" }\n",
     );
     write(
-        "plugins/p1/plugin.toml",
+        "packages/p1/plugin.toml",
         "name = \"p1\"\nrpc_version = 1\ninproc_only = true\n\n[capabilities]\nallow = [\"p1_ping\"]\nemit_allow = [\"p1.done\"]\n\n[[groups]]\nname = \"p1\"\ntools = [\"p1_ping\"]\n\n[groups.config_schema]\ntype = \"object\"\nx-section = \"plugins.p1\"\n",
     );
-    write("plugins/p1/src/lib.rs", "pub fn p1_ping() {}\n");
+    write("packages/p1/src/lib.rs", "pub fn p1_ping() {}\n");
     write(
         "verifiers/arch_ratchet.toml",
-        "schema_version = 1\n[metrics]\nl2_sibling_dep_edges = 0\nmissing_manifests_or_unbundled = 0\nempty_plugin_groups = 0\nundeclared_or_colliding_tools = 0\nedge_alias_and_unowned_seams = 0\ncross_plugin_state_or_config_peeks = 0\nmissing_config_x_sections = 0\nundeclared_orm_tables = 0\nui_manifest_drift = 0\ndead_or_unmounted_surfaces = 0\nprod_rs_files_over_2500_loc = 0\nui_plugin_dep_count = 0\nui_domain_api_loc = 0\narch_doc_drift = 0\n",
+        "schema_version = 1\n[metrics]\nl2_sibling_dep_edges = 0\nmissing_manifests_or_unbundled = 0\nempty_plugin_groups = 0\nundeclared_or_colliding_tools = 0\nedge_alias_and_unowned_seams = 0\ncross_plugin_state_or_config_peeks = 0\nmissing_config_x_sections = 0\nundeclared_orm_tables = 0\nui_manifest_drift = 0\ndead_or_unmounted_surfaces = 0\nui_plugin_dep_count = 0\narch_doc_drift = 0\n",
     );
 
     let ws_str = ws.display().to_string();

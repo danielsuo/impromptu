@@ -83,10 +83,21 @@ check_tmp_orphans() {
   local scan_dir="${2:-/tmp}"
   local after_file
   after_file="$(mktemp "${TMP_BASE}/imp_tmp_after.XXXXXX")"
-  snapshot_tmp_artifacts "${scan_dir}" "${after_file}"
+  if ! snapshot_tmp_artifacts "${scan_dir}" "${after_file}"; then
+    rm -f "${after_file}"
+    echo "  ✗ Post-run ${scan_dir} orphan artifact check failed (snapshot failed)" >&2
+    return 1
+  fi
   local leaked=""
-  leaked="$(comm -13 "${before_file}" "${after_file}" || true)"
+  local comm_rc=0
+  # Match Python entries.sort() UTF-8 byte/code-point order regardless of caller
+  # LC_ALL/LC_COLLATE, and fail closed if comm reports an error.
+  leaked="$(LC_ALL=C comm -13 "${before_file}" "${after_file}")" || comm_rc=$?
   rm -f "${after_file}"
+  if [[ "${comm_rc}" -ne 0 ]]; then
+    echo "  ✗ Post-run ${scan_dir} orphan artifact check failed (comm exited ${comm_rc} comparing '${before_file}')" >&2
+    return "${comm_rc}"
+  fi
   if [[ -n "${leaked}" ]]; then
     echo "  ✗ Post-run ${scan_dir} orphan artifact(s) leaked during test run:" >&2
     while IFS= read -r item; do
@@ -100,7 +111,6 @@ check_tmp_orphans() {
 }
 
 FULL_UI_CDP_TESTS=(
-  models_reconciliation_cdp_test
   view_spec_and_frame_test
   plugin_disable_modularity_test
   ui_cdp_core_test
@@ -353,7 +363,7 @@ import sys
 files = [l.strip().lstrip("./") for l in sys.argv[1].splitlines() if l.strip()]
 ui_files = [
     f for f in files
-    if f.startswith("ui/") or (f.startswith("plugins/") and "/ui/" in f)
+    if f.startswith("ui/") or (f.startswith("packages/") and "/ui/" in f)
 ]
 if not ui_files:
     print("none")
@@ -381,16 +391,12 @@ def add(t):
         targets.append(t)
 
 for f in ui_files:
-    if f.startswith("plugins/models/ui/"):
-        add("models_reconciliation_cdp_test")
-        add("ui_cdp_core_test")
-    elif f.startswith("plugins/") and "/ui/" in f:
+    if f.startswith("packages/") and "/ui/" in f:
         add("ui_cdp_core_test")
         add("view_spec_and_frame_test")
     elif f.startswith("ui/tests/") and f.endswith("_test.rs"):
         stem = f.rsplit("/", 1)[-1][:-3]
         if stem in {
-            "models_reconciliation_cdp_test",
             "view_spec_and_frame_test",
             "plugin_disable_modularity_test",
             "ui_cdp_core_test",
@@ -459,18 +465,18 @@ for f in files:
         add("INV-SCROLL-01", "INV-LAYOUT-05")
     elif starts(f, (
         *(f"ui/components/{d}{n}" for d in ("", "dist/") for n in ("omnibox", "composer")),
-        "plugins/workbench/ui/omnibox", "plugins/workbench/ui/dist/omnibox",
+        "packages/workbench/ui/omnibox", "packages/workbench/ui/dist/omnibox",
     )):
         add("INV-COMPOSER-03", "INV-FOCUS-02")
     elif starts(f, tuple(f"ui/components/{d}{n}" for d in ("", "dist/") for n in ("message", "chip", "markdown"))):
         add("INV-FEED-04", "INV-LAYOUT-05")
-    elif starts(f, tuple(f"plugins/workbench/ui/{d}{n}" for d in ("", "dist/") for n in ("shell", "topbar", "bottombar", "boot", "index"))):
+    elif starts(f, tuple(f"packages/workbench/ui/{d}{n}" for d in ("", "dist/") for n in ("shell", "topbar", "bottombar", "boot", "index"))):
         add("INV-SCROLL-01", "INV-FOCUS-02", "INV-LAYOUT-05")
-    elif starts(f, tuple(f"plugins/swarm/ui/{d}{n}" for d in ("", "dist/") for n in ("feed", "thread"))):
+    elif starts(f, tuple(f"packages/swarm/ui/{d}{n}" for d in ("", "dist/") for n in ("feed", "thread"))):
         add("INV-SCROLL-01", "INV-FOCUS-02", "INV-FEED-04", "INV-LAYOUT-05")
-    elif starts(f, tuple(f"plugins/swarm/ui/{d}{n}" for d in ("", "dist/") for n in ("bus", "channel_crud", "channels"))):
+    elif starts(f, tuple(f"packages/swarm/ui/{d}{n}" for d in ("", "dist/") for n in ("bus", "channel_crud", "channels"))):
         add("INV-FOCUS-02")
-    elif starts(f, tuple(f"plugins/swarm/ui/{d}{n}" for d in ("", "dist/") for n in ("graph", "tokens", "message_body", "message_status", "reactions"))):
+    elif starts(f, tuple(f"packages/swarm/ui/{d}{n}" for d in ("", "dist/") for n in ("graph", "tokens", "message_body", "message_status", "reactions"))):
         add("INV-FEED-04", "INV-LAYOUT-05")
 print("|".join(tags))
 PY
@@ -490,6 +496,18 @@ run_ui_invariant_gate() {
   if [[ -f "${ROOT}/ui/tests/s2a_state_perf.test.ts" ]]; then
     echo "  ▶ Running 10k-node state/IDB/boot-snapshot perf gate (ui/tests/s2a_state_perf.test.ts)"
     (cd "${ROOT}" && IMP_UI_ASSETS_ROOT="${ROOT}" "${node_bin}" --experimental-strip-types --no-warnings ui/tests/s2a_state_perf.test.ts)
+  fi
+  if [[ -f "${ROOT}/ui/shell/store_http_client.test.ts" ]]; then
+    echo "  ▶ Running StoreHttpClient & /config.json tests (ui/shell/store_http_client.test.ts)"
+    (cd "${ROOT}" && IMP_UI_ASSETS_ROOT="${ROOT}" "${node_bin}" --experimental-strip-types --no-warnings ui/shell/store_http_client.test.ts)
+  fi
+  if [[ -f "${ROOT}/ui/tests/direct_store_transport.test.ts" ]]; then
+    echo "  ▶ Running DirectStoreTransport & sw.ts /stores/ tests (ui/tests/direct_store_transport.test.ts)"
+    (cd "${ROOT}" && IMP_UI_ASSETS_ROOT="${ROOT}" "${node_bin}" --experimental-strip-types --no-warnings ui/tests/direct_store_transport.test.ts)
+  fi
+  if [[ -f "${ROOT}/ui/tests/direct_store_boot.test.ts" ]]; then
+    echo "  ▶ Running Direct-Store Web PWA boot & 6-primitive view tests (ui/tests/direct_store_boot.test.ts)"
+    (cd "${ROOT}" && IMP_UI_ASSETS_ROOT="${ROOT}" "${node_bin}" --experimental-strip-types --no-warnings ui/tests/direct_store_boot.test.ts)
   fi
   if [[ -x "${SCRIPT_DIR}/doctor.sh" ]]; then
     echo "  ▶ Running UI doctor gate (verifiers/doctor.sh --ui-only --skip-build-fe --strict)"
@@ -563,7 +581,7 @@ run_full_ui_cdp_suite() {
     local all_ts=()
     while IFS= read -r tf; do
       all_ts+=("${tf#${ROOT}/}")
-    done < <(find "${ROOT}/ui/tests" "${ROOT}/plugins" -path "*/tests/*.test.ts" | sort)
+    done < <(find "${ROOT}/ui/tests" "${ROOT}/packages" -path "*/tests/*.test.ts" | sort)
     run_node_ui_suites "${all_ts[@]}"
   fi
   echo "  ✓ Full-UI headless Chrome CDP suite passed (${#active_targets[@]} target(s) verified, 0 skipped)"
@@ -606,7 +624,7 @@ run_feature_ui_cdp_suite() {
   if [[ "${#extra_args[@]}" -eq 0 ]]; then
     local feat_ts=()
     while IFS= read -r cf; do
-      if [[ "${cf}" == plugins/*/ui/* ]]; then
+      if [[ "${cf}" == packages/*/ui/* ]]; then
         local plug_dir="${cf%%/ui/*}/ui/tests"
         if [[ -d "${ROOT}/${plug_dir}" ]]; then
           while IFS= read -r tf; do
@@ -615,12 +633,12 @@ run_feature_ui_cdp_suite() {
         fi
         if [[ "${cf}" != */tests/* && ( "${cf}" == *.ts || "${cf}" == *.js ) ]]; then
           feat_ts+=("ui/tests/multitab_budget_cdp.test.ts")
-          feat_ts+=("plugins/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts")
+          feat_ts+=("packages/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts")
         fi
       elif [[ "${cf}" == ui/core/* || "${cf}" == ui/src/* ]]; then
         if [[ "${cf}" != *.md && "${cf}" != *.css ]]; then
           feat_ts+=("ui/tests/multitab_budget_cdp.test.ts")
-          feat_ts+=("plugins/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts")
+          feat_ts+=("packages/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts")
         fi
       elif [[ "${cf}" == ui/tests/*.test.ts ]]; then
         feat_ts+=("${cf}")
@@ -757,7 +775,7 @@ if [[ -n "${TARGET}" ]]; then
   elif [[ -e "${ROOT}/${TARGET}" || -e "${TARGET}" ]]; then
     TARGET_REL="${TARGET#${ROOT}/}"
     TARGET_REL="${TARGET_REL#./}"
-    if [[ "${TARGET_REL}" == ui/* || "${TARGET_REL}" =~ ^plugins/[^/]+/ui/ ]]; then
+    if [[ "${TARGET_REL}" == ui/* || "${TARGET_REL}" =~ ^packages/[^/]+/ui/ ]]; then
       run_ui_invariant_gate "${TARGET_REL}"
     fi
     IFS='|' read -r OWNING_PKG TEST_TARGET CRATE_REL <<< "$(resolve_owning_crate_for_path "${TARGET}")"
@@ -816,6 +834,30 @@ sys.exit(0 if sys.argv[1] in names else 1)
   exit 0
 fi
 
+run_imp_zero_pkg_guard() {
+  if [[ ! -f "${ROOT}/imp/Cargo.toml" ]]; then
+    return 0
+  fi
+  echo "  ▶ [Guardrail 3 / T-PKG-02] Checking impromptu --no-default-features (0 plugin/package crates)"
+  local -a lock_flag=()
+  if [[ -f "${ROOT}/Cargo.lock" ]]; then
+    lock_flag=(--locked)
+  fi
+  cargo check "${OFFLINE_FLAG[@]}" "${lock_flag[@]}" -p impromptu --no-default-features
+  local tree_out leaked item
+  tree_out="$(cargo tree "${OFFLINE_FLAG[@]}" "${lock_flag[@]}" -p impromptu --no-default-features -e normal --prefix none --format '{p}')"
+  leaked="$(printf '%s\n' "${tree_out}" | awk '{print $1}' | grep -E '^impromptu_' | grep -vx 'impromptu_core' | sort -u || true)"
+  if [[ -n "${leaked}" ]]; then
+    echo "  ✗ impromptu --no-default-features linked unexpected plugin/package crate(s):" >&2
+    while IFS= read -r item; do
+      [[ -z "${item}" ]] && continue
+      echo "      - ${item}" >&2
+    done <<< "${leaked}"
+    return 1
+  fi
+  echo "  ✓ impromptu --no-default-features check passed (0 plugin/package crates linked)"
+}
+
 CHANGED_LIST="$(collect_changed_files "${CHANGED_FILES_ARG}")"
 UI_CLASS="$(classify_ui_changes "${CHANGED_LIST}")"
 
@@ -851,6 +893,9 @@ if [[ "${FAST}" == "1" ]]; then
     for pkg in "${NON_UI_PKGS[@]}"; do
       echo "  [fast] Running cargo test -p ${pkg}"
       run_cargo_test_for_pkg "${pkg}"
+      if [[ "${pkg}" == "impromptu" ]]; then
+        run_imp_zero_pkg_guard
+      fi
     done
     if [[ "${HAS_UI_PKG}" == "1" || "${UI_CLASS}" != "none" ]]; then
       if [[ "${UI_CLASS}" == "full" || "${REQUIRE_CDP_EXPLICIT}" == "1" ]]; then
@@ -876,6 +921,7 @@ if [[ "${FAST}" == "1" ]]; then
   cargo build -q "${OFFLINE_FLAG[@]}" -p impromptu_services --bin impromptu-rbac
   cargo test "${OFFLINE_FLAG[@]}" --workspace --exclude impromptu_ui
   cargo test "${OFFLINE_FLAG[@]}" -p impromptu_swarm --features store
+  run_imp_zero_pkg_guard
   if [[ "${UI_CLASS}" == "full" || "${REQUIRE_CDP_EXPLICIT}" == "1" ]]; then
     export IMP_REQUIRE_CDP=1
     run_full_ui_cdp_suite
@@ -925,6 +971,10 @@ cargo build "${OFFLINE_FLAG[@]}" -p impromptu_store --features sqlite --bin impr
 cargo build "${OFFLINE_FLAG[@]}" -p impromptu_swarm --features store --bin impromptu-swarm
 run_stage_cargo_test --workspace --exclude impromptu_ui
 run_stage_cargo_test -p impromptu_swarm --features store
+if ! run_imp_zero_pkg_guard; then
+  TEST_RC=1
+  [[ "${CI:-}" == "true" ]] || exit 1
+fi
 
 UI_STAGE_FLAGS=(
   --lib --bins
@@ -933,19 +983,11 @@ UI_STAGE_FLAGS=(
   --test ui_cdp_feedback_test
   --test ui_cdp_layout_test
   --test impromptu_ui_test
-  --test models_widget_test
-  --test construction_mode_test
-  --test usage_quota_test
-  --test aux_artifacts_test
-  --test inbox_input_test
-  --test thread_forking_test
-  --test sse_mux_presence_test
-  --test friction_ui_test
-  --test onboarding_ui_test
-  --test settings_api_test
-  --test api_latency_cache_test
-  --test inspector_test
-  --test theme_plugins_test
+  --test static_host_test
+  --test shell_http2_cache_test
+  --test device_auth_test
+  --test tailscale_test
+  --test speech2text_api_test
 )
 if [[ "${UI_CLASS}" == feature:* && "${INCLUDE_QUARANTINED}" != "1" ]]; then
   # When only a specific UI feature changed, run its mapped CDP targets + ui_test
@@ -975,41 +1017,51 @@ fi
 echo "  ✓ workspace & single-pass UI tests passed"
 
 IMP_HELP="$(cargo run -q "${OFFLINE_FLAG[@]}" -p impromptu --bin imp -- --help)"
-for subcmd in run emit serve repl ui plugin; do
+for subcmd in run emit serve repl ui pkg; do
   if ! echo "${IMP_HELP}" | grep -qE "^[[:space:]]+${subcmd}([[:space:]]|$)"; then
     echo "  ✗ imp --help missing expected subcommand '${subcmd}'" >&2
     exit 1
   fi
 done
+if echo "${IMP_HELP}" | grep -qE "^[[:space:]]+plugin([[:space:]]|$)"; then
+  echo "  ✗ imp --help still exposes removed subcommand 'plugin'" >&2
+  exit 1
+fi
 cargo run -q "${OFFLINE_FLAG[@]}" -p impromptu --bin imp -- -v --help >/dev/null
 cargo run -q "${OFFLINE_FLAG[@]}" -p impromptu --bin imp -- --verbose=false --help >/dev/null
-SCHEMA_OUT="$(cargo run -q "${OFFLINE_FLAG[@]}" -p impromptu --bin imp -- plugin schema)"
+SCHEMA_OUT="$(cargo run -q "${OFFLINE_FLAG[@]}" -p impromptu --bin imp -- pkg schema)"
 if ! echo "${SCHEMA_OUT}" | python3 -c "import json, sys; d = json.load(sys.stdin); assert isinstance(d, dict) and d"; then
-  echo "  ✗ imp plugin schema did not emit valid JSON schema object" >&2
+  echo "  ✗ imp pkg schema did not emit valid JSON schema object" >&2
   exit 1
 fi
-COMPAT_OUT="$(cargo run -q "${OFFLINE_FLAG[@]}" -p impromptu --bin imp -- plugin compat --all --json)"
+COMPAT_OUT="$(cargo run -q "${OFFLINE_FLAG[@]}" -p impromptu --bin imp -- pkg compat --all --json)"
 if ! echo "${COMPAT_OUT}" | python3 -c "import json, sys; d = json.load(sys.stdin); assert d.get('ok') is True and d.get('schema_compatible') is True"; then
-  echo "  ✗ imp plugin compat --all --json failed" >&2
+  echo "  ✗ imp pkg compat --all --json failed" >&2
   exit 1
 fi
-echo "  ✓ imp CLI flags, subcommands, and plugin schema/compat contracts validated"
-
-CREATE_PLUGIN_TEST="${ROOT}/verifiers/test_create_plugin.py"
-if [[ -f "${CREATE_PLUGIN_TEST}" ]]; then
-  IMP_BUILT_BIN="${CARGO_TARGET_DIR:-${ROOT}/target}/debug/imp"
-  if [[ -x "${IMP_BUILT_BIN}" ]]; then
-    IMP_BIN="${IMP_BUILT_BIN}" REQUIRE_IMP=1 REQUIRE_CARGO=1 python3 "${CREATE_PLUGIN_TEST}"
-  else
-    REQUIRE_CARGO=1 python3 "${CREATE_PLUGIN_TEST}"
-  fi
-  echo "  ✓ create-plugin skill scaffold & drift tests passed"
-fi
+echo "  ✓ imp CLI flags, subcommands, and pkg schema/compat contracts validated"
 
 VIEWS_SKILL_TEST="${ROOT}/verifiers/test_views_skill.py"
 if [[ -f "${VIEWS_SKILL_TEST}" ]]; then
   python3 "${VIEWS_SKILL_TEST}"
   echo "  ✓ views skill scaffold, validator & UX lint tests passed"
+fi
+
+CLOUD_TEMPLATES_SH="${ROOT}/verifiers/verify_cloud_templates.sh"
+if [[ -x "${CLOUD_TEMPLATES_SH}" && -d "${ROOT}/deploy/cloud" ]]; then
+  "${CLOUD_TEMPLATES_SH}" --root "${ROOT}" --self-test
+  echo "  ✓ Tier 1 cloud template, schema & mutation self-tests passed"
+fi
+
+CLOUD_1GIB_E2E_SH="${ROOT}/verifiers/verify_cloud_1gib_e2e.sh"
+if [[ -x "${CLOUD_1GIB_E2E_SH}" && -d "${ROOT}/deploy/cloud" ]]; then
+  IMP_BUILT_BIN="${CARGO_TARGET_DIR:-${ROOT}/target}/debug/imp"
+  if [[ -x "${IMP_BUILT_BIN}" ]]; then
+    "${CLOUD_1GIB_E2E_SH}" --root "${ROOT}" --imp-bin "${IMP_BUILT_BIN}"
+  else
+    "${CLOUD_1GIB_E2E_SH}" --root "${ROOT}"
+  fi
+  echo "  ✓ Tier 1 hermetic 1 GiB cloud E2E verification passed"
 fi
 
 AUDIT_SH="${ROOT}/verifiers/pre_push_audit.sh"

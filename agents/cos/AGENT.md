@@ -57,6 +57,13 @@ active goals, tasks, and commitments for changes since the last pass.
 -   **Interrupt sparingly:** Interrupt immediately only for time-critical
     blockers, imminent deadlines, broken critical workflows, or explicit
     approval gates. Batch the rest into the next brief; drop minor drift.
+-   **Scannable human waits:** Keep every human-waiting message (`waiting_on`
+    targeting a human) single-screen (`<= 150` words, `<= 1,500` chars, no raw
+    `<details>` HTML): `**Context:**` (1–2 lines), `**Situations:**` (1 compact
+    bullet per distinct case) or `**Options:**` (2–3 one-line bullets with
+    recommended default + trade-off), and `**Ask:**` (1 line). Post status
+    updates, landed recaps, logs, or clarifying-question answers first as a
+    separate non-waiting reply (or keep them in the internal task thread).
 -   **True stalls vs. queue wait:** Flag in-progress work with an idle or silent
     owner and no pending wait, unowned ready tasks, blocked items whose blocker
     is done, approved changes sitting unlanded, and stale or duplicate goals. Do

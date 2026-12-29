@@ -13,7 +13,7 @@ module and declarative `ViewSpec` counterpart, plus the rule-of-two extraction
 rule), see `specs/visual-style.md` §7 — it and `ui/dist/custom-elements.json`
 govern live v2 module ownership where older rows below predate v2. Run the
 mandatory 2-line UI Generalization Check (`AGENTS.md`,
-`ui/skills/create-layout/SKILL.md`) before adding or editing a component or
+`ui/skills/design-ui/SKILL.md`) before adding or editing a component or
 plugin view; do not duplicate that table here.
 
 ## Primitives (see `ui/dist/custom-elements.json` & `ui/core/motion.ts`)
@@ -93,6 +93,11 @@ plugin view; do not duplicate that table here.
 : `createStateCard`       :                     : / `info` card (`role="alert"` on      :
 :                         :                     : error, `role="status"` otherwise)     :
 :                         :                     : with optional action button.          :
+| `<imp-decision-card>`,  | `decision_card.ts`, | Lazy (`@imp/components-extra`)        |
+: `setDecisionLine`,      : `decision_card.css` : decision/triage card, labeled lines   :
+: `renderDecisionPacket`  :                     : (`From`/`Why`/`Decide`/`Fix`/         :
+:                         :                     : `Options`/`Recommended`/`Trade-off`), :
+:                         :                     : and `<= 3` labeled action bar.        :
 | `<imp-skeleton>`,       | `state.ts`          | Loading placeholders (`variant:       |
 : `createSkeleton`        :                     : 'list' | 'cards' | 'kv'`).            :
 | `<imp-toast>`,          | `toast.ts`          | `#imp-toast-stack` (`role="status"`,  |
@@ -174,17 +179,22 @@ plugin view; do not duplicate that table here.
 :                         :                     : `Download Bundle`) on reopen, and     :
 :                         :                     : optional `Compose | Triage` mode      :
 :                         :                     : switch via `renderTriage`.            :
-| `<imp-scroll>`          | `scroll.ts`         | Native 60fps scroll primitive with    |
-:                         :                     : sticky `pin="bottom"` + jump pill,    :
+| `<imp-scroll>`          | `scroll.ts`,        | Native 60fps scroll primitive with    |
+:                         : `swipe_helpers.ts`  : sticky `pin="bottom"` + jump pill,    :
 :                         :                     : opt-in root pull-to-refresh           :
-:                         :                     : (`onRefresh`, `scroll.refresh`), and  :
+:                         :                     : (`onRefresh`, `scroll.refresh`),      :
 :                         :                     : direction-aware progressive load-more :
 :                         :                     : (`has-more`, `load-dir="start|end"`,  :
 :                         :                     : `onLoadMore`, `loadMore()`,           :
 :                         :                     : `loadingMore`, `imp-load-more`,       :
 :                         :                     : `scroll.load_more`, anchor retention, :
 :                         :                     : in-flight dedup, retry & fallback     :
-:                         :                     : button for non-overflowing views).    :
+:                         :                     : button), and opt-in lazy 4-slot       :
+:                         :                     : logical row swipe (`rowSwipe` /       :
+:                         :                     : `attachRowSwipe`, `resolveSwipeTier`  :
+:                         :                     : in `@imp/components-extra`, `0`       :
+:                         :                     : paired `.css`, RTL-safe, `one_way`    :
+:                         :                     : gate-safe, reduced-motion parity).    :
 
 ## Incremental-Disclosure Row Pattern (`row_helpers.ts` + `row.css`)
 
@@ -205,4 +215,4 @@ navigation (for example, Agent Detail `Working on` and `Recent activity`):
 3. **Pane, Split, Drawer, Sheet & Nav-Stack Slides:** `<imp-pane>` (`slidePane` / `pane.slide`, `data-slide-side`), `<imp-split>` (collapse/expand, edge-peek, `nav-stack` mode), `<imp-drawer>` (overlay and `pin="docked"`; skips double-slide inside `imp-pane[data-slide-side]`), `<imp-sheet>`, and `<imp-nav-stack>` ship compositor-only (`translate3d` + scrim/`opacity`), RTL-logical `start`/`end`, interruptible slides via `spring().retarget({ durationMs })` (`140-180ms` enter / `PANE_ENTER_MS = 175`, `100-130ms` exit / `PANE_EXIT_MS = 125`, `zeta = 1.0`, never `> 250ms`). Desktop/tablet slides inline; mobile uses horizontal push/pop for drill-ins and vertical `<imp-sheet>`. Exiting panes turn `inert` + `pointer-events: none` and restore focus immediately before setting final `hidden`/`content-visibility: hidden`. Do not add bespoke instant `hidden` toggles on live pane open/close; keep cold mount/deep-links (`withHydrating`), already-open item swaps, splitter drags, tier flips, and lateral tab/view switches at `0ms`.
 4. **Reduced motion:** All WAAPI helpers (`isReducedMotion()`) and CSS transitions/animations collapse synchronously to `0ms` under `@media (prefers-reduced-motion: reduce)`, `[data-motion="reduce"|"reduced"|"none"]`, and `--imp-motion-scale: 0` while preserving synchronous dismiss cleanup.
 5. **Build & Check:** Run `./ui/scripts/build_frontend.sh` after editing any `.ts`/`.css` file; `ui/src/asset_pack.rs` serves `ui/dist/asset_manifest.json` ESM modules under `/assets/<sha16>/ui/*`.
-6. **UI Skill Suite:** Views authoring/data-modeling, layout plumbing, widget archetypes, and stateful interaction contracts live in `ui/skills/{create-layout,ui-animations,ui-construct,ui-craft,ui-interactions,ui-widgets,views,web-ui-design}/SKILL.md`.
+6. **UI Skill Suite:** Two MECE skills live under `ui/skills/`: `ui/skills/design-ui/SKILL.md` (disk-discovered authoring, purpose blueprints, component/token guides, layout, interactions, motion, copy, and anti-patterns) and `ui/skills/construct-view/SKILL.md` (runtime-bundled declarative View schema, Store data-modeling/CRUD lifecycle, and 4-stage `ui_construct` SSE protocol).

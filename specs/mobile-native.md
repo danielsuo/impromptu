@@ -617,6 +617,14 @@ response exposes **no** secrets, user handles, store data, or plugin inventory:
     Keychain slot and WebView partition is keyed by a **client-generated**
     UUIDv4 `pairing_id` bound to `(origin, base_path, instance_id)` so a
     malicious server B cannot spoof server A's `instance_id` to collide with A.
+-   **Truthful push discovery:** `[ui.push]` is opt-in (`enabled = false`,
+    `allowed_relays = []`, `vapid_subject = null`). When disabled, discovery
+    returns `push: { enabled: false, modes: [], webpush_vapid_pubkey: null }`
+    and omits all `push.*` capabilities. When enabled, `push.relay_e2ee_v1`,
+    `push.relay_wake_v1`, and `modes: ["e2ee", "wake"]` appear only when
+    `allowed_relays` is non-empty; `push.webpush_v1` and the unpadded base64url
+    65-byte `webpush_vapid_pubkey` appear only when `vapid_subject` is set.
+    `vapid_subject`, private keys, and subscriptions are never exposed.
 -   **Discovery order:** Normalize user input (default to `https://`, strip
     trailing `/`), probe `<url>/.well-known/impromptu`, then `<url>/api/hello`
     on `404`. Reject `service !== "impromptu"`. If the probe receives an HTML
@@ -1308,10 +1316,39 @@ export interface PlatformAdapter {
     reportQueuedCount(count: number): void; // non-quiet outbox hint (0..10000)
     clearShellCache(): Promise<void>; // online + gesture-gated; HTTP cache only
   };
+  readonly background: { // gated on background.{v1,delta_v1,outbox_v1}
+    setBadge(count: number): Promise<boolean>;
+    clearBadge(): Promise<boolean>;
+    drainStagedDeltas(): Promise<readonly StagedDeltaRecord[]>;
+    onStagedDelta(fn: (delta: StagedDeltaRecord) => void): () => void;
+    handoffOutbox(items: readonly BackgroundOutboxHint[]): Promise<boolean>;
+    drainOutboxReceipts(): Promise<readonly BackgroundOutboxReceipt[]>;
+    onOutboxReceipts(
+      fn: (receipts: readonly BackgroundOutboxReceipt[]) => void,
+    ): () => void;
+    clearStagedDeltas(): Promise<void>;
+  };
   openExternal(url: string): Promise<boolean>; // http(s) only, gesture-gated
   openInstanceSwitcher(): void;
 }
 ```
+
+Adaptive tier selection (`detectBackgroundCapabilities` in
+`ui/core/host/platform.ts` and lazy `plugins/workbench/ui/push_client.ts`)
+routes native `ImpHost` (`ios`/`android`) push enable/disable, `e2ee`/`wake`
+mode, app badges, frame-0 staged-delta ingestion (`drainStagedDeltas` /
+`onStagedDelta`), background outbox payload handoff (`handoffOutbox` with
+wire-encoded `commit`/`blob` payloads bounded by the `64 KiB` `BridgeEnvelope`
+cap and probe-only hint fallback for `one-way`, dependency-blocked, tainted, or
+oversized ops), and paginated receipt reconciliation (`drainOutboxReceipts` /
+`onOutboxReceipts` across `acked`, `conflict`, `failed`, `unknown`, and
+`not_found`, fenced on `storeId` and sign-out/abort with `N-1` feature
+detection) exclusively through `ImpHost` while suppressing competing VAPID Web
+Push subscriptions and Service Worker `sync`. Installed PWAs and browser tabs
+route through direct VAPID Web Push, SW delta pre-warm, Badging API, and
+progressive Chromium Background Sync / Periodic Background Sync (with
+iOS-Safari "Add to Home Screen" guidance and full withholding in sandboxed
+`<imp-frame>` subframes).
 
 **Hard bridge invariants (`imp-host-v1`):**
 
@@ -1362,8 +1399,8 @@ export interface PlatformAdapter {
     (`/widget_frame/*`) so clients stay fail-closed when paired with older
     servers (`specs/blocks.md` §9.1(3)). Host-only modules live under
     `ui/core/host/` (`client.ts`, `platform.ts`, `store.ts`, `sse_worker.ts`,
-    `sw.ts`, `webmcp_server.ts`) and are excluded by path (alongside
-    `ui/core/sw.js` and `*.{host,sw,worker}.{js,mjs}`) via
+    `sw.ts`) and are excluded by path (alongside `ui/core/sw.js`,
+    `ui/shell/webmcp_server.js`, and `*.{host,sw,worker}.{js,mjs}`) via
     `is_frame_excluded_core_asset` in `ui/src/frame.rs` (replacing the retired
     `OMITTED_CORE_IMPORTS` denylist), `ui/src/surface_verify.rs`, and
     `Cross-Origin-Resource-Policy: same-origin` (no
@@ -1413,9 +1450,12 @@ ID / package name (canonical default: `is.suo.impromptu`, iOS App Group
 `group.is.suo.impromptu`; see §7.1), so self-hosted servers cannot hold them. A
 standalone, open-source Rust service (`push-relay/`, `axum` + `reqwest`, outside
 `core/` and `imp/`) bridges `instance -> relay -> APNs/FCM` with **zero user
-database**. Operators can disable push (`[ui.push].enabled = false`) or point
-forks at a self-hosted relay via `[ui.push].allowed_relays` (proposed default:
-`https://push.impromptu.suo.is`).
+database**. Push is opt-in (`[ui.push].enabled = false`, `allowed_relays = []`,
+`vapid_subject = null`, strict unknown-field rejection in `ui/src/push.rs` and
+Settings); operators explicitly allowlist public HTTPS relays (for example
+`https://push.impromptu.suo.is` or a self-hosted fork) via
+`[ui.push].allowed_relays` and set `vapid_subject` (`mailto:` or public
+`https://`) to enable direct VAPID Web Push.
 
 ### 5.1 Registration, Delivery & Revocation Wire Spec
 
@@ -1431,10 +1471,12 @@ under a relay-only key (rotated via `kid`, 30-day TTL):
    <- { relay_token, route_id, revoke_secret, expires_at }
       (revoke_secret stays ONLY in device Keychain/Keystore)
 
-2. App -> Instance:  PUT /api/push/subscriptions/{device_id}  (Bearer)
+2. App -> Instance:  PUT /api/push/subscriptions/{id}  (Bearer or cookie+CSRF)
    { transport: "relay", relay_url, relay_token, route_id, mode: "e2ee",
-     enc_alg: "hpke-p256-hkdf-sha256-aes256gcm", enc_pubkey, sender_tag }
-   (Instance rejects relay_url unless in [ui.push].allowed_relays: no SSRF)
+     enc_alg: "hpke-p256-hkdf-sha256-aes256gcm", enc_pubkey, sender_tag,
+     silent_enabled?, live_activity_token?, muted_channels? }
+   (Instance rejects relay_url unless in [ui.push].allowed_relays: no SSRF;
+    GET returns a scrubbed view with weak ETag/304, omitting raw tokens/keys)
 
 3. Instance -> Relay: POST /v1/send  (TLS, Content-Length <= 4096)
    Relay unseals relay_token, checks exp + deny cache + rate limit,
@@ -1462,6 +1504,25 @@ Exact `POST /v1/send` request (instance -> relay):
 }
 ```
 
+-   **Relay `mode` variants (`POST /v1/send`, `<= 3,584` B emitted):**
+    -   `e2ee`: `priority: "high"`, includes `enc` and `ct`.
+    -   `wake`: `priority: "high"`, omits `enc` and `ct`.
+    -   `silent`: `priority: "normal"`, omits `enc` and `ct` (budgeted
+        background-refresh hint, default `4/hr` and `300 s` minimum spacing per
+        subscription; maps to APNs `background` / `content-available: 1` and
+        FCM normal-priority data-only).
+    -   `liveactivity`: `priority: "high"` (iOS only; Android returns `400
+        unsupported_platform`), sent with the subscription's separate
+        relay-sealed `live_activity_token` and `live_activity: { event: "update"
+        | "end", timestamp, content_state, stale_date?, dismissal_date?,
+        relevance_score? }` carrying only privacy-safe aggregate counts and
+        generic headlines matching `LiveActivityModels.swift` (since ActivityKit
+        bypasses the NSE; `dismissal_date` is valid only when `event == "end"`).
+    -   Relay-side scoping: `relay_token` is up to `2,048` B (`expires_at` in
+        Unix epoch ms), upstream `collapse_key` is per-route hashed
+        `hex(sha256(route_id || 0x00 || collapse_key)[..16])`, canonical-UUID
+        `apns-id` is lowercased while `imp.mid` stays verbatim, and `POST`
+        endpoints enforce a 10 s body-read timeout (`400 request_timeout`).
 -   **Relay responses:** `202 Accepted` (`{ "ok": true }`), `400` malformed,
     `401` invalid/expired `relay_token`, `410 Gone`
     (`{ "error": "unregistered" }` when revoked or when APNs returns
@@ -1515,20 +1576,33 @@ Exact `POST /v1/send` request (instance -> relay):
     -   *iOS:* `apns-push-type: alert`, `aps: { "alert": { "title": "Impromptu",
         "body": "New activity" }, "mutable-content": 1, "sound": "default",
         "thread-id": "<route_id>" }` plus `imp: { v, mode, rid, mid, enc, ct }`.
-        The NSE looks up `rid`, decrypts, checks `sender_tag` in constant time,
-        and populates the alert + local instance subtitle. Before first unlock
-        or on decrypt failure, the generic `"New activity"` fallback renders.
+        `ImpromptuNotificationService` (`mobile/ios/NotificationService/`,
+        linking only `ImpromptuIOSCore`—never `-limpromptu_mobile`—to stay well
+        under Apple's 24 MB / 30 s NSE budget) looks up `rid` in the shared App
+        Group, decrypts via `CryptoKit` HPKE, verifies `sender_tag` in constant
+        time, publishes the decrypted alert + local instance alias subtitle as
+        `bestAttemptContent` immediately (so offline/unreachable Tailscale or
+        expiry never loses the preview), strips raw `imp` while stamping a
+        validated `imp_route` dictionary, updates the per-`pairing_id` badge
+        sum, and runs a best-effort `5 s` bounded (`<= 64 KiB`)
+        `GET /api/push/delta` pre-warm. Before first unlock, on unknown `rid`,
+        or on decrypt/`sender_tag` failure, the generic `"New activity"`
+        fallback renders with zero route attached.
     -   *Android:* **Data-only** FCM message (never a `notification` block, so
         `FirebaseMessagingService.onMessageReceived` always runs in background).
         Decrypts, verifies `sender_tag`, and posts via `NotificationCompat` (or
         drops silently if `rid` is unknown or `sender_tag` fails).
--   **Zero-content fallback (`mode = "wake"`):** Omits `enc` and `ct`; relay
-    forwards only `{ v: 1, mode: "wake", rid, mid }`. The NSE (within its ~30s
-    budget) or `FirebaseMessagingService` fetches the latest summary directly
-    from the paired instance via `GET /api/inbox` / `GET /api/feed` using the
-    device Bearer token. If the instance is unreachable (e.g. LAN-only without
-    Tailscale), it displays `"New activity on <local instance label>"` using the
-    label stored solely on-device.
+-   **Zero-content fallback (`mode = "wake"`):** Omits `enc` and `ct` (and omits
+    `enc_alg`, `enc_pubkey`, and `sender_tag` on
+    `PUT /api/push/subscriptions/{device_id}`); relay forwards only
+    `{ v: 1, mode: "wake", rid, mid }`. The NSE (`8 s` timeout, `<= 64 KiB`
+    streaming response cap within its ~30s budget) or
+    `FirebaseMessagingService` fetches the latest summary directly from the
+    paired instance via `GET /api/push/delta?since=<seq>` using the device
+    Bearer token (refreshing once via `POST /api/auth/token` on `401`). If the
+    instance is unreachable (e.g. LAN-only without Tailscale), it displays
+    `"New activity on <local instance label>"` using the label stored solely
+    on-device.
 
 ### 5.3 Abuse Limits, Failure Degradation & Web Push Coexistence
 
@@ -1548,11 +1622,37 @@ Exact `POST /v1/send` request (instance -> relay):
     keep working normally and Settings surfaces a non-blocking status line.
 -   **Web Push (VAPID) coexistence:** Browsers/PWAs bypass the relay completely.
     They register via the same `PUT /api/push/subscriptions/{id}` endpoint with
-    `transport: "webpush"` (standard `endpoint` + `p256dh` + `auth` keys),
-    encrypted directly per RFC 8291/8292 using the server's
-    `<auth_dir>/vapid.key`, and handled by a `push` listener in `ui/core/sw.ts`.
-    Both transports share one trigger filter (mentions, `inbox` / `get_input`
-    approvals, `OneWay` gates, task updates).
+    `transport: "webpush"` (`endpoint`, `p256dh`, `auth`, and optional
+    `muted_channels`), encrypted directly per RFC 8291/8292 (`aes128gcm` + ES256
+    VAPID) using the server's `0600` `<auth_dir>/vapid.key` (persisted with
+    subscriptions in `DeviceAuthStore` outside every `store.db` parent tree),
+    and handled by a `push` listener in `ui/core/sw.ts`. Outbound delivery uses
+    strict HTTPS, two-phase DNS/IP SSRF blocking (rejecting private, loopback,
+    link-local, CGNAT, and metadata IPs plus mixed DNS answers), pinned DNS, no
+    proxy, and no redirects. Subscriptions auto-prune on logout, device revoke,
+    and upstream `404`/`410` (clearing only `live_activity_token` when a Live
+    Activity send expires). Both transports share one trigger filter (mentions,
+    `waiting:<viewer>`, pending `inbox` asks/approvals, and owned/assigned task
+    blockers/completions), suppressing visible alerts while the target
+    principal/device holds an active foreground lease in `PresenceRegistry` or
+    for muted/non-visible channels.
+-   **Compact background delta (`GET /api/push/delta`):** Shared by the PWA
+    Service Worker and native background refresh/NSE across cookie and `Bearer`
+    (including `read_only`) auth. Accepts `since` (default `0`), `limit`
+    (`1..=100`, default `50`), optional `store_id`, `subscription_id`, and
+    comma-separated `muted` channels. Returns `private, no-cache` JSON with a
+    viewer-scoped weak `ETag`/`304`, hard-capped at `64 KiB` (`v`,
+    `instance_id`, `principal_hash`, `store_id`, `store_uid`, `schema_version`,
+    `since_seq`, `head_seq`, `events_floor_seq`, `next_since`, `has_more`,
+    `truncated`, `resync_required`, optional `resync_reason`,
+    `badges: { unread, mentions, waiting, decide }`, and compact `messages`,
+    `threads`, `inbox`, and `brief` arrays) filtered by `channel_acls`,
+    `visibility:*`, inbox responder/tool access scoping, and muted channels.
+    `principal_hash` is the canonical 32-lowercase-hex SHA-256 prefix matching
+    Zone B's `computePrincipalHash` over the same sanitized viewer handle that
+    `GET /` emits in `<meta name="imp-user-name">` (so `Bearer` and
+    session-cookie callers agree before Zone B first opens, and older servers
+    omitting the field degrade safely).
 
 ### 5.4 Foreground/Background SSE Resume & Deep Links
 
@@ -1591,9 +1691,125 @@ Exact `POST /v1/send` request (instance -> relay):
     `plugins/workbench/ui/tests/ios_s8_mobile_cache.test.ts`,
     `plugins/workbench/ui/tests/s5f_instant_loads.test.ts`, and
     `plugins/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts`).
+-   **Native iOS background engine (`mobile/ios/`):**
+    -   *Entitlements & modes:* Host app declares `aps-environment`
+        (`$(IMP_APS_ENVIRONMENT)`), App Group `$(IMP_APP_GROUP_IDENTIFIER)`
+        (default `group.is.suo.impromptu`), `UIBackgroundModes`
+        (`remote-notification`, `fetch`, `processing`), and
+        `BGTaskSchedulerPermittedIdentifiers` (`<bundle_id>.refresh`,
+        `<bundle_id>.bundle-stage`). `ImpromptuNotificationService` shares only
+        the App Group (no `aps-environment`). `PrivacyInfo.xcprivacy` declares
+        `CA92.1` (app `UserDefaults`) and `C617.1` (file timestamps).
+    -   *Registration & rotation:* `PushRegistrationCoordinator` stores each
+        pairing's P-256 keypair, `sender_tag`, `relay_token`, `revoke_secret`,
+        and optional relay-sealed Live Activity route in the App Group Keychain
+        (`$(IMP_BUNDLE_IDENTIFIER).push.v1`,
+        `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, alongside
+        `$(IMP_BUNDLE_IDENTIFIER).pairing.v1` with one-way legacy migration),
+        fenced on `(instanceId, deviceId)`. `IMPPushRelayURL` defaults to
+        `https://push.impromptu.suo.is` only when absent, empty, or the
+        unexpanded `$(IMP_PUSH_RELAY_URL)` build setting; invalid or non-public
+        overrides fail closed instead of falling back to the default relay.
+        Tokens rotate 7 days before the 30-day `expires_at` (or on APNs
+        token / `env` change), and switching `e2ee -> wake` rotates the keypair
+        and rejects `e2ee` envelopes in the NSE. Paired Zone B exposes
+        `push.v1`, `push.relay_e2ee_v1`, `push.relay_wake_v1`,
+        `background.delta_v1`, and `background.outbox_v1` (all withheld in Demo
+        Mode and sandboxed frames); Zone A routes `instance.setPushMode` with
+        `0 ms` optimistic update, per-pairing generation guards, and rollback.
+    -   *Shared App Group delta cache & schedulers:* `AppGroupDeltaCache` stores
+        per-`pairing_id` `deltas.json`, `cursor.json`, and `outbox/` under
+        `completeUntilFirstUserAuthentication` with symlink rejection,
+        in-process mutex + POSIX `flock` (held strictly across local I/O), and
+        atomic temp-file replace. Base `/api/push/delta` records remain capped
+        at `<= 64 KiB` each (strictly enforced for `.nseWake`/`.nseE2EE` and
+        monolith pairings); `.silentPush` and `BGAppRefreshTask` wakes on
+        pairings with a non-empty `PairingBackgroundProfile.storeApiPrefix`
+        (when not low-power, constrained, expensive, low-storage, or active in
+        the foreground Zone B `InstanceView`) additionally run a bounded
+        (`<= 256 KiB` UTF-8, within `12 s`, `0` Tier 3b archive backfill)
+        `POST <storeApiPrefix>/query` pull (`events_page` + `incoming_trees`
+        with `{ edge_kinds: ["replies_to"], exclusion: { exclude_tags:
+        ["superseded"] }, limit: 75 }`, prioritizing any pushed target root
+        first, up to `25` roots), validate responses via `JSONValue.parse(...,
+        maxDepth: 16, rejectTier1Keys: true)` and 6-part weak-ETag
+        `viewer_scope` checks, and stage `stagedSyncJson` (`{ v: 1,
+        eventsPage?, incomingTrees?, treeQuery? }`) plus optional `events`,
+        `revEpoch`, `aclEpoch`, and `viewerScope` inside the per-pairing
+        `8`-entry / `512 KiB` / `24 h` TTL cache (raising `stageDelta`'s
+        single-record cap only for `allowStagedSync` wakes within the `528 KiB`
+        `ImpHost` reply ceiling, and dropping only `stagedSyncJson` if hygiene
+        or byte validation fails so base badges/delta are preserved). Entries
+        are deduplicated on `(storeId, sinceSeq, headSeq)` so quiet `sinceSeq
+        == headSeq` polls refresh only cursor/ETag and badges without erasing
+        prior payloads, `hasMore` pages, or `resyncRequired` markers (deferring
+        `resync_required` and `store_uid`/`schema_version`/`rev_epoch`/
+        `acl_epoch`/`viewer_scope` mismatches to foreground reopen without
+        downgrading `head_seq`, and evicting stale entries on rotation). Each
+        staged record carries the server-resolved `principal_hash` from
+        `GET /api/push/delta` (strictly validated as `[0-9a-f]{32}`, restricted
+        for non-generic human `creds.principal` to its raw or sanitized
+        viewer-handle hash, rejecting `anon` for authenticated pairings, and
+        falling back to `PrincipalHash.compute(creds.principal)` when an older
+        server omits the field so mismatched Zone B partitions fail closed)
+        while the outer cache entry, in-flight profile/`clearGeneration`
+        checks, and `drainStagedDeltas` / `onStagedDelta` (forwarding exact
+        `maxReplyBytes = 528 KiB` and leaving overflow queued for paginated
+        drains) stay natively fenced on `(instanceId,
+        PrincipalHash.compute(creds.principal), deviceId)` without exposing
+        owner metadata over `ImpHost`. NSE (`ImpromptuNotificationService`,
+        strictly `GET /api/push/delta` `<= 64 KiB`), silent
+        `content-available: 1` pushes, and `BGAppRefreshTask` (`15 min` base,
+        `60 min` constrained/low-power, `4 h` max exponential backoff, with
+        low-storage, low-data, expensive-network, foreground-active,
+        cancellation/expiration, and rate guards) run `GET /api/push/delta`
+        with `If-None-Match`/`304` and single-flight `401` refresh (wiping
+        staged payloads for that `pairing_id` only on `401` after refresh
+        failure, logout, disconnect, revoke, or `clearStagedDeltas`);
+        `BGProcessingTask` (`6 h` interval) pre-stages signed OTA UI bundles via
+        `UIBundleManager.checkAndApply(..., armBootWatchdog: false)` when
+        Ed25519 auto-check is enabled.
+    -   *Lock-safe outbox flush & Live Activity push:* `BackgroundOutboxEngine`
+        accepts `client_op_id`-keyed, `(instanceId, principalHash)`-fenced
+        handoffs (native engine caps: `<= 100` items, `<= 8 MiB` per payload,
+        `<= 16 MiB` total; inline `window.ImpHost.background.handoffOutbox`
+        calls remain bounded by the `64 KiB` `ImpHost` envelope limit, ~`48 KiB`
+        for base64 blobs, until a dedicated large-payload transport lands;
+        metadata hints matching `BackgroundOutboxHint` plus optional
+        `POST /api/commit` and `POST /api/blobs` payloads) and flushes across
+        screen lock via `beginBackgroundTask` and a cookieless per-`pairing_id`
+        background `URLSession` (`Idempotency-Key: <client_op_id>`). Because
+        iOS background `URLSession` tasks always follow HTTP `3xx` redirects
+        without invoking redirect delegates, the dispatcher cancels off-origin
+        TLS server-trust challenges, rejects responses whose final URL leaves
+        the requested origin or path (or exceeds `64 KiB`), and requires
+        validated JSON before settling (non-negative `head_seq`/`seq` for
+        commits, non-empty `<= 128 B` `id` for blobs, and `<= 68 KiB` JSON with
+        explicit `committed|pending|rejected|unknown` on
+        `/api/ops/{client_op_id}`).
+        `one-way` entries and hints are strictly probe-only; interrupted or
+        `401`-retried commits probe `GET /api/ops/{client_op_id}` before
+        re-uploading, and settled receipts surface in `<= 64 KiB`-bounded
+        chunks/pages via `onOutboxReceipts` / `drainOutboxReceipts` (keeping
+        overflow persisted).
+        `LiveActivityManager` requests `pushType: .token` for paired activities
+        (`nil` for Demo), observes `pushToStartTokenUpdates`,
+        `pushTokenUpdates`, `contentUpdates`, and `activityStateUpdates`, seals
+        each pairing's activity token separately via `POST /v1/register` as
+        `live_activity_token`, and clears/revokes it on end or disconnect.
+        Disconnect, revocation, identity mismatch, and cross-instance or
+        cross-principal re-pairing cancel the pairing's background `URLSession`
+        (re-attaching after cold relaunch when a deferred upload marker exists,
+        and skipping cancellation on BFU/I/O profile-read errors), wipe its App
+        Group directory, badge entry, delivered notifications, and Keychain
+        keys, and best-effort call `POST /v1/revoke` for both alert and Live
+        Activity routes (plus `DELETE /api/push/subscriptions/{device_id}` on
+        voluntary disconnect, omitted for revoked/mismatched/re-paired hosts).
 -   **Deep-link routing (`instance + channel + thread`):**
     -   *Notification taps:* Carry `{ pairing_id, view, channel, thread }` in
-        native `userInfo` / `Intent` extras (never via an untrusted URL string).
+        native `userInfo` (`imp_route`, trusted on iOS only after the NSE strips
+        the raw `imp` envelope and validated against paired UUIDv4
+        `pairing_id`s) / `Intent` extras (never via an untrusted URL string).
     -   *External scheme:*
         `impromptu://open?instance=<iid>&view=chat&channel=<ch>&thread=<id>`.
         (Universal Links / App Links cannot cover arbitrary user-owned domains
@@ -1837,7 +2053,7 @@ follow in parallel.
 | **M2.4** | `mobile/`, `ui/core/platform.ts`, `plugins/workbench/ui/` | `ImpHost` `PlatformAdapter` backend: haptics, gesture-gated `openExternal`, share-out, iOS Share Extension + Android `ACTION_SEND` (native upload to `/api/blobs` for chosen instance), keyboard/safe-area insets -> `--imp-inset-*`, iOS in-`WKWebView` atomic `ui_version` warmer (incl. active `[[stack]]` overlays, `<= 512` URLs / `32 MiB` decoded / `16 MiB` transfer caps, `10 s` debounce, `isExpensive`/`isConstrained`/`lowStorage` gating, `reportQueuedCount`, online `clearShellCache`), offline 15m session-expiry preservation, pause/resume/network-change handshake + SSE catch-up + outbox drain + background `ui_version` revalidation, optional biometric lock. *Oracle:* force-quit airplane-mode cold-launch full-UI test (incl. expired `imp_ui_session`, queued write, buffered deep link, and `[[stack]]` overlay), partial `v2` warm retaining `v1` (0 mixed-version imports), `schema_changed` invalidation, Wi-Fi-to-cellular/reconnect drain + `v2` staging (0 lost/dup ops); TestFlight + Play Internal Testing upload. | M3.3 |
 | **M3.1** | `push-relay/` (standalone Rust crate) | Stateless relay (`POST /v1/{register,send,revoke}`, `GET /healthz`), AEAD-sealed `relay_token` with `kid` rotation, APNs HTTP/2 + FCM HTTP v1 clients, in-memory rate limits, bounded TTL revocation tombstone cache, optional App Attest / Play Integrity check, zero-PII metrics. *Oracle:* unit/integration tests against mock APNs/FCM (`202`, `401`, `410`, `413`, `429`, revoke, key rotation, zero payload in logs). | M3.2, M3.3 |
 | **M3.2** | `ui/src/push.rs` (or `plugins/services/`), `ui/core/sw.ts` | `PUT\|GET\|DELETE /api/push/subscriptions/{id}` in `devices.db`, `[ui.push].{enabled,allowed_relays}`, RFC 9180 HPKE `e2ee` + `wake` + VAPID `webpush` senders, `PresenceRegistry` active-SSE suppression, async bounded queue with backoff/circuit breaker/`410` prune, SW `push` listener. *Oracle:* cross-language HPKE test vector, `<= 3,584`-byte envelope cap, relay-down non-blocking commit test, `410` auto-delete, VAPID test. | M3.3 |
-| **M3.3** | `mobile/ios/` (NSE), `mobile/android/` (FCM), `mobile/src/` | Per-`pairing_id` P-256 keypair + `sender_tag`, iOS NSE (decrypt + BFU fallback + `wake` fetch), Android data-only `FirebaseMessagingService`, 30d `relay_token` refresh, `POST /v1/revoke` on disconnect, validated deep links (`pairing_id` / `impromptu://open` -> `?view=chat&channel=&thread=`). *Oracle:* locked-device E2EE decrypt, wrong `sender_tag` rejected, `wake` offline fallback, tap opens exact instance + channel + thread, unpair stops delivery. | M3.4 |
+| **M3.3** | `mobile/ios/` (NSE), `mobile/android/` (FCM), `mobile/src/` | Per-`pairing_id` P-256 keypair + `sender_tag`, iOS `ImpromptuNotificationService` NSE (decrypt + BFU fallback + `wake` `/api/push/delta` fetch, shipped with silent push, `BGAppRefreshTask`/`BGProcessingTask`, App Group delta cache, lock-safe outbox flush, and Live Activity push-to-update), Android data-only `FirebaseMessagingService` (planned once `mobile/android/` lands), 30d `relay_token` refresh, `POST /v1/revoke` on disconnect, validated deep links (`pairing_id` / `impromptu://open` -> `?view=chat&channel=&thread=`). *Oracle:* locked-device E2EE decrypt, wrong `sender_tag` rejected, `wake` offline fallback, tap opens exact instance + channel + thread, unpair stops delivery. | M3.4 |
 | **M3.4** | `mobile/`, `.github/workflows/`, store metadata | Tag-driven `mobile-vX.Y.Z` CI release pipeline (§7.3), `push-relay` deployment (§7.5), native "Report content / issue" + "Disconnect & Revoke" polish, privacy labels / Data Safety / AI-content disclosures, reviewer walkthrough notes, full security & offline regression sweep (incl. iOS cold-offline boot, eviction fallback, and disconnect wipe), App Store + Google Play submission. *Oracle:* clean review-checklist pass on release builds (iOS + Android). | Launch |
 
 <!-- mdformat on -->

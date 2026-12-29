@@ -1,18 +1,17 @@
 //! CLI commands for platform-wide secure secrets and `plugin.toml [setup]` readiness:
 //! - `imp secret {set, delete, list}` (hidden TTY prompt or `--stdin` ONLY — never `--value` argv!)
-//! - `imp plugin status [<ID>] [--json]`
-//! - `imp plugin setup <ID> [--install|--uninstall <BIN>] [--verify [--key <SECRET_KEY>]] [--recipe <ID>] [--force] [--dry-run] [--yes] [--json]`
+//! - `imp pkg status [<ID>] [--json]`
+//! - `imp pkg setup <ID> [--install|--uninstall <BIN>] [--verify [--key <SECRET_KEY>]] [--recipe <ID>] [--force] [--dry-run] [--yes] [--json]`
 //! - `imp doctor [--plugin <ID>] [--strict] [--json]`
 
 use super::OutputFormat;
-use super::plugin::{plugins_data_dir, target_config_path};
+use super::plugin::target_config_path;
 use super::plugin_toml::read_config_plugin_entries;
 use clap::{Args, Subcommand};
-use impromptu_core::config::resolve_path;
-use impromptu_core::plugin::discovery::load_spec_from_path;
-use impromptu_core::plugin::exec::apply_host_config_and_groups;
+use crate::runtime::plugin_fs::{load_spec_from_path, plugin_spec_from_manifest_toml};
+use crate::runtime::resolve_path;
 use impromptu_core::plugin::{
-    HostContext, PluginPolicyConfig, PluginSpec, SetupSecretDecl, plugin_spec_from_manifest_toml,
+    HostContext, PluginPolicyConfig, PluginSpec, SetupSecretDecl, apply_host_config_and_groups,
     registered_builtin_plugins,
 };
 use impromptu_core::redact::redact_secrets;
@@ -353,25 +352,13 @@ fn declared_secret_decl(cfg: Option<&Path>, plugin: &str, key: &str) -> Option<S
         .and_then(|setup| setup.secrets.into_iter().find(|d| d.key == key))
 }
 
-/// Discovers installed, config-referenced, and registered builtin plugins with overlaid host
+/// Discovers config-referenced and registered builtin plugins with overlaid host
 /// `[plugins.<id>]` config and enabled state applied.
 pub fn discover_plugins_for_setup(cfg: Option<&Path>) -> Result<Vec<(PluginSpec, bool)>, String> {
     let cfg_path = target_config_path(cfg);
     let existing_cfg = cfg_path.exists().then_some(cfg_path.as_path());
     let (cfg_paths, cfg_entries) = read_config_plugin_entries(existing_cfg)?;
     let mut dirs: Vec<PathBuf> = Vec::new();
-
-    let data_dir = plugins_data_dir();
-    if data_dir.is_dir() {
-        let mut names: Vec<PathBuf> = std::fs::read_dir(&data_dir)
-            .map_err(|e| format!("read {}: {e}", data_dir.display()))?
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.join("plugin.toml").is_file())
-            .collect();
-        names.sort();
-        dirs.extend(names);
-    }
 
     let cfg_dir = cfg_path.parent();
     for raw in &cfg_paths {

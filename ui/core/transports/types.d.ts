@@ -4,7 +4,7 @@ import type { CommitErrorKind, CommitOp, EdgeRecord, EntityKey, Handle, JsonObje
 
 export type ResyncReason = 'gap_exceeded' | 'cursor_ahead' | 'store_changed' | 'schema_changed';
 export type ConnectionState = 'live' | 'reconnecting' | 'offline' | 'auth_required';
-export interface WireStoreMeta { readonly storeId: string; readonly storeUid: string; readonly schemaVersion: number; readonly headSeq: number; readonly eventsFloorSeq: number; }
+export interface WireStoreMeta { readonly storeId: string; readonly storeUid: string; readonly schemaVersion: number; readonly headSeq: number; readonly eventsFloorSeq: number; readonly revEpoch?: string; }
 export interface NodeQuerySpec { readonly kind: 'nodes'; readonly owner?: string; readonly tags?: readonly string[]; readonly anyTags?: readonly string[]; readonly excludeTags?: readonly string[]; readonly omitBody?: readonly string[]; readonly orderBy?: { readonly field: 'updated_at' | 'id' | `body.${string}`; readonly dir: 'asc' | 'desc' }; readonly limit?: number; readonly cursor?: string; }
 export type TableFilter = { readonly op: 'eq' | 'ne' | 'lt' | 'lte' | 'gt' | 'gte' | 'like'; readonly col: string; readonly val: SqlScalar } | { readonly op: 'in'; readonly col: string; readonly vals: readonly SqlScalar[] } | { readonly op: 'is_null'; readonly col: string } | { readonly op: 'is_not_null'; readonly col: string };
 export interface TableQuerySpec { readonly kind: 'table'; readonly table: string; readonly pkCol?: string; readonly filters?: readonly TableFilter[]; readonly orderBy?: readonly { readonly col: string; readonly dir: 'asc' | 'desc' }[]; readonly limit?: number; readonly cursor?: string; }
@@ -21,9 +21,9 @@ export type SyncDeltaOp =
   | { readonly kind: 'table_put'; readonly row: TableRowRecord } | { readonly kind: 'table_patch'; readonly table: string; readonly pk: string | number; readonly fields: Readonly<Record<string, SqlScalar>>; readonly version?: number } | { readonly kind: 'table_delete'; readonly table: string; readonly pk: string | number }
   | { readonly kind: 'emit_event'; readonly eventKind: string; readonly target: string; readonly payload?: JsonObject };
 export type InboundSyncEvent =
-  | { readonly kind: 'hello'; readonly storeId: string; readonly storeUid: string; readonly schemaVersion: number; readonly headSeq: number; readonly eventsFloorSeq: number; readonly maxGap?: number; readonly bootId?: string; readonly uiVersion?: string; readonly stores?: readonly WireStoreMeta[] }
+  | { readonly kind: 'hello'; readonly storeId: string; readonly storeUid: string; readonly schemaVersion: number; readonly headSeq: number; readonly eventsFloorSeq: number; readonly revEpoch?: string; readonly maxGap?: number; readonly bootId?: string; readonly uiVersion?: string; readonly stores?: readonly WireStoreMeta[] }
   | { readonly kind: 'delta'; readonly storeId: string; readonly txSeq: number; readonly lastSeq: number; readonly ops: readonly SyncDeltaOp[]; readonly echoedOpIds?: readonly string[] }
-  | { readonly kind: 'resync'; readonly storeId: string; readonly reason: ResyncReason; readonly storeUid?: string; readonly schemaVersion?: number; readonly headSeq?: number; readonly eventsFloorSeq?: number; readonly requestedSince?: number; readonly maxGap?: number }
+  | { readonly kind: 'resync'; readonly storeId: string; readonly reason: ResyncReason; readonly storeUid?: string; readonly schemaVersion?: number; readonly headSeq?: number; readonly eventsFloorSeq?: number; readonly revEpoch?: string; readonly requestedSince?: number; readonly maxGap?: number }
   | { readonly kind: 'status'; readonly state: ConnectionState; readonly silent?: boolean };
 export interface TransportCommitRequest { readonly storeId: string; readonly clientOpId: string; readonly preconditions: readonly Precondition[]; readonly ops: readonly CommitOp[]; }
 export type TransportCommitResult =

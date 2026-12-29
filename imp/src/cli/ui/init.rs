@@ -1,6 +1,6 @@
 //! Widget plugin bundle scaffolding (`imp ui init-widget`).
 
-use impromptu_core::config::{default_config_path, write_file_atomic};
+use crate::runtime::{default_config_path, write_file_atomic};
 use impromptu_core::plugin::{is_reserved_core_table, is_valid_plugin_ident, validate_plugin_name};
 use serde_json::json;
 use std::path::{Path, PathBuf};

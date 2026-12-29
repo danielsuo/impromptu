@@ -1,0 +1,256 @@
+#!/bin/sh
+# Out-of-process core::rpc v1 entrypoint for optional `packages/imp` (INV-UPD-11).
+#
+# Read-only status/package queries invoke `$IMP_BIN` with fixed, non-user-supplied
+# flags when configured. Because raw stdio JSON-RPC does not carry a host-verified
+# principal, RBAC role, or `<imp-confirm-gate>` approval record, all `two_way`
+# (preview/stage) and `one_way` (primary triad/package mutation) calls fail closed
+# here and MUST be routed through `imp::supervise::ImpPackageToolHost`.
+set -eu
+
+PLUGIN_NAME='imp_tool_control'
+PLUGIN_VERSION='1.0.0'
+TOOLS_JSON='[{"name":"imp.status","door":"read","description":"Inspect active supervisor triad status, slot/LKG snapshot, and tracked isolated previews (read-only)."},{"name":"imp.ps","door":"read","description":"List active primary triad processes and tracked isolated preview processes (read-only)."},{"name":"imp.update_check","door":"read","description":"Read the persisted UpdateCatalogSnapshot and current slot/upgrade status (read-only)."},{"name":"imp.pkg_list","door":"read","description":"List installed packages, built-ins, trust rings, and enabled slot states (read-only)."},{"name":"imp.start_state","door":"two_way","description":"Start an isolated preview imp state process on ephemeral port 0 with bounded TTL."},{"name":"imp.start_ui","door":"two_way","description":"Start an isolated preview imp ui process on ephemeral port 0 with bounded TTL."},{"name":"imp.start_agent","door":"two_way","description":"Start an isolated preview imp agent against an isolated preview store_url with bounded TTL."},{"name":"imp.stop","door":"two_way","description":"Stop an isolated preview process owned by the caller (or Owner)."},{"name":"imp.update_stage","door":"two_way","description":"Stage and canary-verify a candidate update slot (Owner or trusted local protocol only)."},{"name":"imp.restart","door":"one_way","description":"Restart the primary supervised triad (Owner-only + approval_ref + params_sha256)."},{"name":"imp.update_apply","door":"one_way","description":"Apply a self-update to the primary triad (Owner-only + approval_ref + params_sha256)."},{"name":"imp.pkg_install","door":"one_way","description":"Install a v2 package (Owner-only + approval_ref + params_sha256)."},{"name":"imp.pkg_uninstall","door":"one_way","description":"Uninstall a v2 package (Owner-only + approval_ref + params_sha256)."}]'
+
+parse_rpc_line() {
+  awk '
+    function skip_ws(    c) {
+      while (pos <= n) {
+        c = substr(s, pos, 1)
+        if (c == " " || c == "\t" || c == "\r" || c == "\n") pos++
+        else break
+      }
+    }
+    function read_str(    start, c, out) {
+      if (substr(s, pos, 1) != "\"") { ok = 0; return "" }
+      pos++
+      start = pos
+      while (pos <= n) {
+        c = substr(s, pos, 1)
+        if (c == "\\") {
+          pos += 2
+          if (pos - 1 > n) { ok = 0; return "" }
+        } else if (c == "\"") {
+          out = substr(s, start, pos - start)
+          pos++
+          return out
+        } else {
+          pos++
+        }
+      }
+      ok = 0
+      return ""
+    }
+    function read_val(path,    c, start, raw, k) {
+      skip_ws()
+      if (pos > n) { ok = 0; return "" }
+      c = substr(s, pos, 1)
+      start = pos
+      if (c == "\"") {
+        raw = read_str()
+        if (!ok) return ""
+        if (path == "jsonrpc") ver = raw
+        else if (path == "method") method = raw
+        else if (path == "params.name") tool = raw
+        else if (path == "id") req_id = "\"" raw "\""
+        else if (path == "params.rpc_version") bad_ver = 1
+        return substr(s, start, pos - start)
+      }
+      if (c == "{") {
+        if (path == "params.rpc_version") bad_ver = 1
+        pos++
+        skip_ws()
+        if (substr(s, pos, 1) == "}") { pos++; return "{}" }
+        while (ok && pos <= n) {
+          skip_ws()
+          k = read_str()
+          if (!ok) return ""
+          skip_ws()
+          if (substr(s, pos, 1) != ":") { ok = 0; return "" }
+          pos++
+          if (path == "") read_val(k)
+          else read_val(path "." k)
+          if (!ok) return ""
+          skip_ws()
+          c = substr(s, pos, 1)
+          if (c == ",") { pos++; continue }
+          if (c == "}") { pos++; return "{}" }
+          ok = 0
+          return ""
+        }
+        ok = 0
+        return ""
+      }
+      if (c == "[") {
+        if (path == "params.rpc_version") bad_ver = 1
+        pos++
+        skip_ws()
+        if (substr(s, pos, 1) == "]") { pos++; return "[]" }
+        while (ok && pos <= n) {
+          read_val(path "[]")
+          if (!ok) return ""
+          skip_ws()
+          c = substr(s, pos, 1)
+          if (c == ",") { pos++; continue }
+          if (c == "]") { pos++; return "[]" }
+          ok = 0
+          return ""
+        }
+        ok = 0
+        return ""
+      }
+      while (pos <= n) {
+        c = substr(s, pos, 1)
+        if (c == "," || c == "}" || c == "]" || c == " " || c == "\t" || c == "\r" || c == "\n") break
+        pos++
+      }
+      raw = substr(s, start, pos - start)
+      if (raw !~ /^(true|false|null|-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?)$/) {
+        ok = 0
+        return ""
+      }
+      if (path == "id" && raw != "null" && raw != "true" && raw != "false") req_id = raw
+      else if (path == "params.rpc_version" && raw != "1" && raw != "null") bad_ver = 1
+      return raw
+    }
+    {
+      s = $0; n = length(s); pos = 1; ok = 1; bad_ver = 0
+      req_id = ""; ver = ""; method = ""; tool = ""
+      skip_ws()
+      if (substr(s, pos, 1) != "{") ok = 0
+      else { read_val(""); skip_ws(); if (pos <= n) ok = 0 }
+      printf "ok:%d\nid:%s\nver:%s\nmethod:%s\ntool:%s\nbad_ver:%d\n", ok, req_id, ver, method, tool, bad_ver
+    }
+  '
+}
+
+json_escape_stdin() {
+  awk '
+    BEGIN { printf "\""; first = 1 }
+    {
+      if (!first) printf "\\n"
+      first = 0
+      gsub(/\\/, "\\\\")
+      gsub(/"/, "\\\"")
+      gsub(/\r/, "\\r")
+      gsub(/\t/, "\\t")
+      printf "%s", $0
+    }
+    END { printf "\"" }
+  '
+}
+
+reply_ok() {
+  if [ -n "$1" ]; then
+    printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$1" "$2"
+  fi
+}
+
+reply_err() {
+  if [ -n "$1" ]; then
+    printf '{"jsonrpc":"2.0","id":%s,"error":{"code":%s,"message":"%s"}}\n' "$1" "$2" "$3"
+  fi
+}
+
+run_readonly_imp() {
+  rid=$1
+  shift
+  imp_bin=${IMP_BIN:-}
+  if [ -z "$imp_bin" ] || [ ! -x "$imp_bin" ]; then
+    reply_err "$rid" -32001 "E_HOST_DISPATCH_REQUIRED: IMP_BIN is not configured for standalone read-only query"
+    return
+  fi
+  if [ -n "${IMP_CONFIG_PATH:-}" ]; then
+    set -- --config "$IMP_CONFIG_PATH" "$@"
+  fi
+  if out=$("$imp_bin" "$@" 2>/dev/null); then
+    escaped=$(printf '%s' "$out" | json_escape_stdin)
+    reply_ok "$rid" "{\"text\":${escaped}}"
+  else
+    reply_err "$rid" -32002 "E_PREVIEW_EXEC_FAILED: read-only imp command failed"
+  fi
+}
+
+while IFS= read -r line || [ -n "$line" ]; do
+  [ -z "$line" ] && continue
+  parsed=$(printf '%s\n' "$line" | parse_rpc_line)
+  ok=0; req_id=''; ver=''; method=''; tool_name=''; bad_ver=0
+  nl='
+'
+  old_ifs=$IFS
+  IFS=$nl
+  set -f
+  for entry in $parsed; do
+    case "$entry" in
+      ok:*) ok=${entry#ok:} ;;
+      id:*) req_id=${entry#id:} ;;
+      ver:*) ver=${entry#ver:} ;;
+      method:*) method=${entry#method:} ;;
+      tool:*) tool_name=${entry#tool:} ;;
+      bad_ver:*) bad_ver=${entry#bad_ver:} ;;
+    esac
+  done
+  set +f
+  IFS=$old_ifs
+
+  if [ "$ok" != "1" ]; then
+    reply_err "null" -32700 "parse error"
+    continue
+  fi
+  if [ -n "$ver" ] && [ "$ver" != "2.0" ]; then
+    reply_err "$req_id" -32600 "unsupported jsonrpc version"
+    continue
+  fi
+
+  case "$method" in
+    plugin/hello)
+      if [ "$bad_ver" = "1" ]; then
+        reply_err "$req_id" -32602 "unsupported rpc_version (expected 1)"
+      else
+        reply_ok "$req_id" "{\"rpc_version\":1,\"name\":\"${PLUGIN_NAME}\",\"version\":\"${PLUGIN_VERSION}\",\"tools\":${TOOLS_JSON},\"events\":[]}"
+      fi
+      ;;
+    tools/list)
+      reply_ok "$req_id" "{\"tools\":${TOOLS_JSON}}"
+      ;;
+    tools/call)
+      case "$tool_name" in
+        imp.status|imp.update_check)
+          if [ -n "${IMP_DATA_DIR:-}" ]; then
+            run_readonly_imp "$req_id" upgrade status --data-dir "$IMP_DATA_DIR" --json
+          else
+            run_readonly_imp "$req_id" upgrade status --json
+          fi
+          ;;
+        imp.pkg_list)
+          run_readonly_imp "$req_id" pkg list --json
+          ;;
+        imp.ps|imp.start_state|imp.start_ui|imp.start_agent|imp.stop|imp.update_stage)
+          reply_err "$req_id" -32001 "E_HOST_DISPATCH_REQUIRED: route through ImpPackageToolHost for verified principal, PreviewBounds, and TTL tracking"
+          ;;
+        imp.restart|imp.update_apply|imp.pkg_install|imp.pkg_uninstall)
+          reply_err "$req_id" -32001 "E_APPROVAL_REQUIRED: one_way tool requires host-verified human Owner, approval_ref, and params_sha256"
+          ;;
+        *)
+          reply_err "$req_id" -32601 "unknown tool"
+          ;;
+      esac
+      ;;
+    event/handle|event/observe)
+      reply_ok "$req_id" '{}'
+      ;;
+    config/reload)
+      reply_ok "$req_id" "{\"ok\":true,\"tools\":${TOOLS_JSON}}"
+      ;;
+    rpc/methods)
+      reply_ok "$req_id" '[]'
+      ;;
+    plugin/shutdown)
+      reply_ok "$req_id" '{"ok":true}'
+      break
+      ;;
+    *)
+      reply_err "$req_id" -32601 "unknown method"
+      ;;
+  esac
+done

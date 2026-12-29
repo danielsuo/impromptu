@@ -7,18 +7,26 @@ use crate::{
     TaskQuery, TelemetrySummary, DEFAULT_TIMEOUT_SECS,
 };
 use chrono::Utc;
-use impromptu_core::child::ChildProcessGroup;
+use process_wrap::std::{ChildWrapper, CommandWrap};
+#[cfg(unix)]
+use process_wrap::std::ProcessGroup;
+#[cfg(windows)]
+use process_wrap::std::{CreationFlags, JobObject};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::{
+    ChildStderr as TokioChildStderr, ChildStdin as TokioChildStdin,
+    ChildStdout as TokioChildStdout,
+};
 use tokio::sync::{Mutex, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 
@@ -63,8 +71,84 @@ async fn finish_drain(mut h: JoinHandle<Vec<u8>>, timed_out: bool) -> String {
     String::from_utf8_lossy(&r.unwrap_or_default()).into_owned()
 }
 
-fn std_cmd(program: &Path, args: &[&str], env: CommandEnv<'_>) -> std::process::Command {
-    let mut c = std::process::Command::new(program);
+/// Zero-`unsafe` process-group wrapper around `process_wrap::std::CommandWrap` that reaps the
+/// entire group on timeout or `Drop` unless [`Self::disarm`] is called after clean exit
+/// (`pre_exec(PR_SET_PDEATHSIG)` is omitted here to remain free of `unsafe`).
+struct ChildProcessGroup {
+    child: Box<dyn ChildWrapper>,
+    pid: u32,
+    kill_on_drop: bool,
+}
+
+impl ChildProcessGroup {
+    fn spawn(cmd: Command, kill_on_drop: bool) -> io::Result<Self> {
+        let mut wrap = CommandWrap::from(cmd);
+        #[cfg(unix)]
+        wrap.wrap(ProcessGroup::leader());
+        #[cfg(windows)]
+        {
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            wrap.wrap(CreationFlags(CREATE_NEW_PROCESS_GROUP));
+            wrap.wrap(JobObject);
+        }
+        let child = wrap.spawn()?;
+        let pid = child.id();
+        Ok(Self { child, pid, kill_on_drop })
+    }
+
+    fn take_tokio_pipes(
+        &mut self,
+    ) -> io::Result<(Option<TokioChildStdin>, Option<TokioChildStdout>, Option<TokioChildStderr>)>
+    {
+        let inner = self.child.inner_mut();
+        let stdin = inner.stdin().take().map(TokioChildStdin::from_std).transpose()?;
+        let stdout = inner.stdout().take().map(TokioChildStdout::from_std).transpose()?;
+        let stderr = inner.stderr().take().map(TokioChildStderr::from_std).transpose()?;
+        Ok((stdin, stdout, stderr))
+    }
+
+    fn signal_term(&self) {
+        #[cfg(unix)]
+        let _ = self.child.signal(nix::sys::signal::Signal::SIGTERM as i32);
+    }
+
+    fn kill_group(&mut self) {
+        if self.child.kill().is_err() {
+            let _ = self.child.try_wait();
+        }
+        #[cfg(unix)]
+        if let Ok(raw) = i32::try_from(self.pid) {
+            if raw > 1 {
+                let pgid = nix::unistd::Pid::from_raw(raw);
+                let _ = nix::sys::signal::killpg(pgid, nix::sys::signal::Signal::SIGKILL);
+            }
+        }
+        self.kill_on_drop = false;
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    fn wait(&mut self) -> io::Result<ExitStatus> {
+        self.child.wait()
+    }
+
+    fn disarm(&mut self) {
+        self.kill_on_drop = false;
+    }
+}
+
+impl Drop for ChildProcessGroup {
+    fn drop(&mut self) {
+        if self.kill_on_drop {
+            self.kill_group();
+        }
+    }
+}
+
+fn std_cmd(program: &Path, args: &[&str], env: CommandEnv<'_>) -> Command {
+    let mut c = Command::new(program);
     c.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     if let Some(d) = env.cwd {
         c.current_dir(d);

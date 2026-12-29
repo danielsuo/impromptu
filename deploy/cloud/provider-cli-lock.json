@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "description": "Latest canary-verified provider CLI semvers and auth contract hashes (specs/cloud.md §7.3). Updated by provider-auth-canary.yml.",
+  "last_canary_utc": null,
+  "providers": {
+    "claude": {
+      "plugin": "claude",
+      "binary": "claude",
+      "min_version": "2.1.0",
+      "version_regex": "(\\d+\\.\\d+\\.\\d+)",
+      "login_cmd": ["claude", "auth", "login"],
+      "device_login_cmd": null,
+      "logout_cmd": ["claude", "auth", "logout"],
+      "status_cmd": ["claude", "auth", "status"],
+      "verified_version": null,
+      "contract_sha256": null,
+      "status": "pending_canary"
+    },
+    "codex": {
+      "plugin": "codex",
+      "binary": "codex",
+      "min_version": "0.110.0",
+      "version_regex": "(\\d+\\.\\d+\\.\\d+)",
+      "login_cmd": ["codex", "login"],
+      "device_login_cmd": ["codex", "login", "--device-auth"],
+      "logout_cmd": ["codex", "logout"],
+      "status_cmd": ["codex", "login", "status"],
+      "verified_version": null,
+      "contract_sha256": null,
+      "status": "pending_canary"
+    },
+    "agy": {
+      "plugin": "acp",
+      "binary": "agy",
+      "min_version": null,
+      "version_regex": "(\\d+\\.\\d+\\.\\d+)",
+      "login_cmd": ["agy", "acp", "--login"],
+      "device_login_cmd": null,
+      "logout_cmd": null,
+      "status_cmd": null,
+      "verified_version": null,
+      "contract_sha256": null,
+      "status": "pending_canary"
+    },
+    "gemini": {
+      "plugin": "acp",
+      "binary": "gemini",
+      "min_version": null,
+      "version_regex": "(\\d+\\.\\d+\\.\\d+)",
+      "login_cmd": ["gemini"],
+      "device_login_cmd": null,
+      "logout_cmd": null,
+      "status_cmd": null,
+      "verified_version": null,
+      "contract_sha256": null,
+      "status": "pending_canary"
+    },
+    "opencode": {
+      "plugin": "acp",
+      "binary": "opencode",
+      "min_version": null,
+      "version_regex": "(\\d+\\.\\d+\\.\\d+)",
+      "login_cmd": ["opencode", "auth", "login"],
+      "device_login_cmd": ["opencode", "auth", "login"],
+      "logout_cmd": null,
+      "status_cmd": null,
+      "verified_version": null,
+      "contract_sha256": null,
+      "status": "pending_canary"
+    }
+  }
+}

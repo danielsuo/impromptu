@@ -4,7 +4,8 @@ use super::plugin::target_config_path;
 use super::plugin_git::{classify_plugin_source, PluginSourceKind};
 use super::plugin_toml::str_array;
 use super::{OutputFormat, RegistryCommand};
-use impromptu_core::config::{parse_toml_str, resolve_path, write_file_atomic};
+use crate::runtime::{resolve_path, write_file_atomic};
+use impromptu_core::pkg::runtime::parse_toml_str;
 use impromptu_core::plugin::{validate_plugin_name, validate_rpc_version, CORE_PLUGIN_RPC_VERSION};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -63,7 +64,7 @@ pub fn resolve_registry_path(explicit: Option<&Path>, cfg: Option<&Path>) -> Pat
         return p.to_path_buf();
     }
     if let Ok(cwd) = std::env::current_dir() {
-        let workspace_reg = cwd.join("plugins").join("registry.toml");
+        let workspace_reg = cwd.join("packages").join("registry.toml");
         if workspace_reg.is_file() {
             return workspace_reg;
         }
@@ -133,7 +134,7 @@ pub fn resolve_entry_source(
                 if rel.is_relative() {
                     let joined = base.join(rel);
                     if joined.exists() {
-                        return Ok(PluginSourceKind::Local(joined));
+                        return classify_plugin_source(&joined.to_string_lossy());
                     }
                 }
             }

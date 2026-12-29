@@ -217,6 +217,14 @@
       pointer-events: none;
     }
 
+    :scope[disabled]:is([variant='primary'], [variant='danger']) {
+      --_btn-bg: var(--imp-surface-3);
+      --_btn-fg: var(--imp-fg-subtle);
+      --_btn-bd: var(--imp-border-subtle);
+      --_btn-shadow: none;
+      opacity: 1;
+    }
+
     @media (prefers-reduced-motion: reduce) {
       :root:not([data-motion='full']) :scope[loading] { color: transparent; }
       :root:not([data-motion='full']) :scope[loading] > :not([data-part='overlay']) { visibility: hidden; }

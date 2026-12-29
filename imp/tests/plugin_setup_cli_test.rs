@@ -1,9 +1,9 @@
-//! End-to-end CLI tests for `imp secret {set,delete,list}`, `imp plugin {status,setup}`, and
+//! End-to-end CLI tests for `imp secret {set,delete,list}`, `imp pkg {status,setup}`, and
 //! `imp doctor`:
 //! - Rejects any `--value` / `-v` / trailing value positional on `imp secret set` (secrets never
 //!   enter `argv`).
 //! - Verifies hermetic `0600` AEAD vault roundtrip via `--stdin`, `DoorClass::OneWay` cross-plugin
-//!   `--grant`, `imp plugin status --json`, `imp plugin setup <id>` (`--dry-run`, non-TTY one-way
+//!   `--grant`, `imp pkg status --json`, `imp pkg setup <id>` (`--dry-run`, non-TTY one-way
 //!   refusal without `--yes`, `--install --yes`, `--uninstall --yes`), and `imp doctor` (including
 //!   insecure `0644` vault detection and `--strict`), with zero secret leakage across all outputs
 //!   and files on disk.
@@ -24,17 +24,19 @@ fn imp_secret_set_strictly_rejects_value_in_argv() {
         &["imp", "secret", "set", "ANTHROPIC_API_KEY", "--value=sk-test-secret-99999"][..],
         &["imp", "secret", "set", "ANTHROPIC_API_KEY", "-v", "sk-test-secret-99999"][..],
         &["imp", "secret", "set", "ANTHROPIC_API_KEY", "sk-test-secret-99999"][..],
-        &["imp", "plugin", "setup", "claude", "--key", "ANTHROPIC_API_KEY"][..],
-        &["imp", "plugin", "setup", "claude", "--verify", "--install", "claude"][..],
-        &["imp", "plugin", "setup", "claude", "--verify", "--uninstall", "claude"][..],
+        &["imp", "pkg", "setup", "claude", "--key", "ANTHROPIC_API_KEY"][..],
+        &["imp", "pkg", "setup", "claude", "--verify", "--install", "claude"][..],
+        &["imp", "pkg", "setup", "claude", "--verify", "--uninstall", "claude"][..],
+        &["imp", "plugin", "status", "--json"][..],
+        &["imp", "plugin", "setup", "claude", "--verify", "--json"][..],
     ] {
         assert!(
             AgentCli::try_parse_from(forbidden).is_err(),
-            "clap MUST reject secret in argv: {forbidden:?}"
+            "clap MUST reject invalid/removed argv: {forbidden:?}"
         );
     }
 
-    // Valid forms: interactive TTY default, --stdin, --plugin, --grant --yes, list/delete, plugin
+    // Valid forms: interactive TTY default, --stdin, --plugin, --grant --yes, list/delete, pkg
     // status/setup, and doctor.
     for valid in [
         &["imp", "secret", "set", "ANTHROPIC_API_KEY"][..],
@@ -42,12 +44,12 @@ fn imp_secret_set_strictly_rejects_value_in_argv() {
         &["imp", "secret", "set", "ANTHROPIC_API_KEY", "--plugin", "claude", "--grant", "--yes"][..],
         &["imp", "secret", "delete", "ANTHROPIC_API_KEY", "--plugin", "claude", "--json"][..],
         &["imp", "secret", "list", "--json"][..],
-        &["imp", "plugin", "status", "--json"][..],
-        &["imp", "plugin", "status", "claude", "--json"][..],
-        &["imp", "plugin", "setup", "claude", "--install", "claude", "--dry-run", "--json"][..],
-        &["imp", "plugin", "setup", "claude", "--uninstall", "claude", "--yes"][..],
-        &["imp", "plugin", "setup", "claude", "--verify", "--json"][..],
-        &["imp", "plugin", "setup", "claude", "--verify", "--key", "ANTHROPIC_API_KEY"][..],
+        &["imp", "pkg", "status", "--json"][..],
+        &["imp", "pkg", "status", "claude", "--json"][..],
+        &["imp", "pkg", "setup", "claude", "--install", "claude", "--dry-run", "--json"][..],
+        &["imp", "pkg", "setup", "claude", "--uninstall", "claude", "--yes"][..],
+        &["imp", "pkg", "setup", "claude", "--verify", "--json"][..],
+        &["imp", "pkg", "setup", "claude", "--verify", "--key", "ANTHROPIC_API_KEY"][..],
         &["imp", "doctor", "--strict", "--json"][..],
     ] {
         assert!(
@@ -159,10 +161,19 @@ description = "Sample API key"
 
     let secret = "sk-test-secret-99999";
 
-    // 1. `imp plugin status sample --json` -> `needs_binary` (never runs installer).
-    let out = run_imp(&home, &bin_dir, &cfg_path, &["plugin", "status", "sample", "--json"], None);
-    assert!(out.status.success(), "status failed: {}", String::from_utf8_lossy(&out.stderr));
+    // 1. `imp pkg status sample --json` -> `needs_binary` (never runs installer); removed
+    //    `imp plugin status` alias exits non-zero as an unknown subcommand.
+    let removed = run_imp(&home, &bin_dir, &cfg_path, &["plugin", "status", "sample", "--json"], None);
+    assert!(!removed.status.success(), "removed `imp plugin status` must fail cleanly");
+    let out = run_imp(&home, &bin_dir, &cfg_path, &["pkg", "status", "sample", "--json"], None);
+    assert!(out.status.success(), "pkg status failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).trim().is_empty(),
+        "unexpected stderr on `imp pkg status`: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let st_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(st_json.get("secret_store").is_some(), "missing secret_store: {st_json}");
     let sample_st = st_json
         .get("plugins")
         .and_then(Value::as_array)
@@ -177,23 +188,25 @@ description = "Sample API key"
         run_imp(&home, &bin_dir, &cfg_path, &["doctor", "--plugin", "sample", "--strict", "--json"], None);
     assert!(!doc_pre.status.success(), "doctor --strict must fail when setup incomplete");
 
-    // 3. `imp plugin setup sample --install --dry-run --json` previews without executing;
+    // 3. `imp pkg setup sample --install --dry-run --json` previews without executing;
     //    `--install` without `--yes` on non-TTY refuses DoorClass::OneWay; `--install --yes` installs!
     let dry = run_imp(
         &home,
         &bin_dir,
         &cfg_path,
-        &["plugin", "setup", "sample", "--install", "sample-agent-cli", "--dry-run", "--json"],
+        &["pkg", "setup", "sample", "--install", "sample-agent-cli", "--dry-run", "--json"],
         None,
     );
     assert!(dry.status.success(), "dry-run failed: {}", String::from_utf8_lossy(&dry.stderr));
+    let dry_json: Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(dry_json["plugin"], "sample", "{dry_json}");
     assert!(!fake_cli.exists());
 
     let no_yes = run_imp(
         &home,
         &bin_dir,
         &cfg_path,
-        &["plugin", "setup", "sample", "--install", "sample-agent-cli"],
+        &["pkg", "setup", "sample", "--install", "sample-agent-cli"],
         None,
     );
     assert!(!no_yes.status.success(), "non-TTY install without --yes must fail closed");
@@ -203,7 +216,7 @@ description = "Sample API key"
         &home,
         &bin_dir,
         &cfg_path,
-        &["plugin", "setup", "sample", "--install", "sample-agent-cli", "--yes", "--json"],
+        &["pkg", "setup", "sample", "--install", "sample-agent-cli", "--yes", "--json"],
         None,
     );
     assert!(inst.status.success(), "install --yes failed: {}", String::from_utf8_lossy(&inst.stderr));
@@ -263,9 +276,9 @@ description = "Sample API key"
     );
     assert!(g_ok.status.success(), "grant --yes failed: {}", String::from_utf8_lossy(&g_ok.stderr));
 
-    // 6. `imp plugin status sample --json` -> `ready` & `imp doctor --plugin sample --strict --json`
+    // 6. `imp pkg status sample --json` -> `ready` & `imp doctor --plugin sample --strict --json`
     //    exits 0 with 0600 vault!
-    let ready = run_imp(&home, &bin_dir, &cfg_path, &["plugin", "status", "sample", "--json"], None);
+    let ready = run_imp(&home, &bin_dir, &cfg_path, &["pkg", "status", "sample", "--json"], None);
     assert!(ready.status.success());
     let ready_str = String::from_utf8_lossy(&ready.stdout);
     assert!(!ready_str.contains(secret));
@@ -297,7 +310,7 @@ description = "Sample API key"
     assert!(!doc_bad.status.success(), "doctor must fail when vault permissions are 0644");
     fs::set_permissions(vault_path, fs::Permissions::from_mode(0o600)).unwrap();
 
-    // 7. 1-step `imp secret delete` + 1-step `imp plugin setup sample --uninstall <bin> --yes`.
+    // 7. 1-step `imp secret delete` + 1-step `imp pkg setup sample --uninstall <bin> --yes`.
     let del = run_imp(
         &home,
         &bin_dir,
@@ -311,7 +324,7 @@ description = "Sample API key"
         &bin_dir,
         &cfg_path,
         &[
-            "plugin",
+            "pkg",
             "setup",
             "sample",
             "--uninstall",
@@ -388,7 +401,7 @@ validate = { kind = "http_get", url = "https://api.example.com/v1/models", heade
     assert!(doc.status.success(), "stderr={}", String::from_utf8_lossy(&doc.stderr));
 
     // Text output shows declarative steps, console URL, format hint, and find/update copy.
-    let txt = run_imp(&home, &bin_dir, &cfg_path, &["plugin", "setup", "demo"], None);
+    let txt = run_imp(&home, &bin_dir, &cfg_path, &["pkg", "setup", "demo"], None);
     assert!(txt.status.success(), "stderr={}", String::from_utf8_lossy(&txt.stderr));
     let out_txt = String::from_utf8_lossy(&txt.stdout);
     for needle in [
@@ -407,7 +420,7 @@ validate = { kind = "http_get", url = "https://api.example.com/v1/models", heade
     let env_out = Command::new(agent_test_common::find_runfile_any(&["imp"]))
         .arg("--config")
         .arg(&cfg_path)
-        .args(["plugin", "setup", "demo", "--json"])
+        .args(["pkg", "setup", "demo", "--json"])
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("XDG_STATE_HOME", home.join(".local/state"))
@@ -442,7 +455,7 @@ validate = { kind = "http_get", url = "https://api.example.com/v1/models", heade
     assert!(set_v["format_warning"].as_str().is_some_and(|w| w.contains("dm-")));
 
     // JSON setup report reflects auto_detected + can_override_key + default_enabled = false.
-    let js = run_imp(&home, &bin_dir, &cfg_path, &["plugin", "setup", "demo", "--json"], None);
+    let js = run_imp(&home, &bin_dir, &cfg_path, &["pkg", "setup", "demo", "--json"], None);
     assert!(js.status.success());
     let js_s = String::from_utf8_lossy(&js.stdout);
     assert!(!js_s.contains(raw));
@@ -493,10 +506,10 @@ fn imp_builtin_provider_setup_secret_and_doctor_work_on_fresh_config() {
     };
 
     for id in ["gemini", "claude", "codex", "acp"] {
-        let out = run_hermetic(&["plugin", "setup", id, "--json"], None);
+        let out = run_hermetic(&["pkg", "setup", id, "--json"], None);
         assert!(
             out.status.success(),
-            "imp plugin setup {id} failed: {}",
+            "imp pkg setup {id} failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
         let v: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -620,7 +633,7 @@ header = "x-api-key"
     fs::write(&cfg_path, format!("[plugins]\npaths = [\"{}\"]\n", prov_dir.display())).unwrap();
 
     // 1. Default --verify falls back to [setup.auth] and exits 0.
-    let ok = run_imp(&home, &bin_dir, &cfg_path, &["plugin", "setup", "cliverify", "--verify", "--json"], None);
+    let ok = run_imp(&home, &bin_dir, &cfg_path, &["pkg", "setup", "cliverify", "--verify", "--json"], None);
     assert!(ok.status.success(), "stderr={}", String::from_utf8_lossy(&ok.stderr));
     let ok_v: Value = serde_json::from_slice(&ok.stdout).unwrap();
     assert_eq!(ok_v["ok"], true);
@@ -631,7 +644,7 @@ header = "x-api-key"
         &home,
         &bin_dir,
         &cfg_path,
-        &["plugin", "setup", "cliverify", "--verify", "--key", "CLI_MISSING_KEY", "--json"],
+        &["pkg", "setup", "cliverify", "--verify", "--key", "CLI_MISSING_KEY", "--json"],
         None,
     );
     assert!(!miss.status.success());
@@ -650,7 +663,7 @@ header = "x-api-key"
     assert!(set.status.success(), "stderr={}", String::from_utf8_lossy(&set.stderr));
 
     for extra in [&["--json"][..], &[][..]] {
-        let mut args = vec!["plugin", "setup", "cliverify", "--verify", "--key", "CLI_VERIFY_KEY"];
+        let mut args = vec!["pkg", "setup", "cliverify", "--verify", "--key", "CLI_VERIFY_KEY"];
         args.extend_from_slice(extra);
         let blk = run_imp(&home, &bin_dir, &cfg_path, &args, None);
         assert!(!blk.status.success());

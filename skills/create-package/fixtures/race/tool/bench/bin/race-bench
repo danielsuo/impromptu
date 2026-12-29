@@ -1,0 +1,27 @@
+#!/bin/sh
+# Minimal POSIX shell core::rpc v1 stub for the illustrative race benchmark tool slot.
+set -eu
+
+while IFS= read -r line; do
+  [ -z "${line}" ] && continue
+  req_id=$(printf '%s\n' "${line}" | sed -nE 's/.*"id"[[:space:]]*:[[:space:]]*([0-9]+|"[^"]*").*/\1/p' | head -n 1)
+  [ -z "${req_id}" ] && req_id="null"
+  case "${line}" in
+    *'"handshake"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"name":"race_tool_bench","version":"1.0.0","rpc_version":1,"capabilities":["tools"]}}\n' "${req_id}"
+      ;;
+    *'"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"race_bench_run","description":"Run a deterministic read-only benchmark harness against a candidate snapshot.","door":"read"}]}}\n' "${req_id}"
+      ;;
+    *'"tools/call"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"passed":true,"score":1.0,"elapsed_ms":12}}\n' "${req_id}"
+      ;;
+    *'"shutdown"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "${req_id}"
+      exit 0
+      ;;
+    *)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "${req_id}"
+      ;;
+  esac
+done

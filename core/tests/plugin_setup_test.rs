@@ -2,21 +2,21 @@
 //! - `plugin.toml [setup]` strict parse & validation (binaries, install/uninstall symmetry,
 //!   shell-wrapper bypass guard, `require_any_binary` / `any_of`, `[setup.auth]`, `[[setup.secrets]]`,
 //!   secret-in-argv/`[env]` prohibition, unknown-field rejection)
-//! - `core::child::ScopedSecretEnv` post-scrub declared-only child env injection & sibling isolation
+//! - `core::redact::ScopedSecretEnv` post-scrub declared-only child env injection & sibling isolation
 //! - `core::redact` exact-literal `ZeroizingSecret` registry (arbitrary non-prefixed tokens,
 //!   URL percent-encoding, longest-first overlap, `redact_json`, rotation & prefix cleanup)
 
 use impromptu_core::child::{
-    ScopedSecretEnv, inject_scoped_std_child_env, is_forbidden_secret_env_name,
-    is_valid_secret_env_name, scrub_and_inject_child_env, scrub_and_inject_std_child_env,
+    inject_scoped_std_child_env, scrub_and_inject_child_env, scrub_and_inject_std_child_env,
     scrub_std_child_env,
 };
 use impromptu_core::plugin::discovery::load_spec_from_path;
 use impromptu_core::plugin::{SetupAuthProbeFormat, SetupOsRecipes, SetupRecipe};
 use impromptu_core::redact::{
-    REDACTED, clear_secret_literals, redact_exact_literals, redact_json,
-    redact_json_with_extra_keys, redact_secrets, register_secret_literal,
-    unregister_secret_literal, unregister_secret_literals_with_prefix,
+    REDACTED, ScopedSecretEnv, clear_secret_literals, is_forbidden_secret_env_name,
+    is_valid_secret_env_name, redact_exact_literals, redact_json, redact_json_with_extra_keys,
+    redact_secrets, register_secret_literal, unregister_secret_literal,
+    unregister_secret_literals_with_prefix,
 };
 use serde_json::json;
 use std::process::Command;
@@ -322,6 +322,10 @@ name = "../evil"
 
 #[tokio::test]
 async fn scoped_child_env_injects_post_scrub_without_leaking_to_parent_or_siblings() {
+    assert_eq!(
+        std::any::TypeId::of::<ScopedSecretEnv>(),
+        std::any::TypeId::of::<impromptu_core::child::ScopedSecretEnv>()
+    );
     let secret_val = "sk-test-secret-99999-scoped";
     let binding = ScopedSecretEnv::new(
         "test:scoped_child:DEMO_API_KEY",

@@ -66,8 +66,31 @@ cargo_pool_dir_name() {
   printf 'pool-%s-%d\n' "${tc_tag}" "${slot}"
 }
 
+configure_sccache_wrapper() {
+  # Never override an explicit caller-set RUSTC_WRAPPER (including empty "").
+  if [[ -n "${RUSTC_WRAPPER+x}" ]]; then
+    return 0
+  fi
+  local sccache_bin=""
+  sccache_bin="$(command -v sccache 2>/dev/null || true)"
+  [[ -n "${sccache_bin}" ]] || return 0
+  if "${sccache_bin}" --version >/dev/null 2>&1; then
+    local stats_ok=0
+    if command -v timeout >/dev/null 2>&1; then
+      timeout 3 "${sccache_bin}" --show-stats >/dev/null 2>&1 && stats_ok=1
+    else
+      "${sccache_bin}" --show-stats >/dev/null 2>&1 && stats_ok=1
+    fi
+    if [[ "${stats_ok}" == "1" ]]; then
+      export RUSTC_WRAPPER="${sccache_bin}"
+    fi
+  fi
+  return 0
+}
+
 scope_cargo_target_dir() {
   local root="$1"
+  configure_sccache_wrapper
   [[ -z "${CARGO_TARGET_DIR:-}" ]] || return 0
 
   local shared_target=""

@@ -3317,4 +3317,266 @@ describe('M3b overlays headless Chrome CDP verification', () => {
       await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
     }
   });
+
+  it('16. task-901: <imp-sheet> handle :focus-visible outlines .imp-sheet-pill unclipped with 0 title overlap & <imp-dialog> centers 1-line title while keeping multi-line close top-aligned', async (t) => {
+    if (!cdp) { t.skip('no Chrome'); return; }
+    const pressTab = async (): Promise<void> => {
+      await cdp!.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9, nativeVirtualKeyCode: 9 });
+      await cdp!.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9, nativeVirtualKeyCode: 9 });
+    };
+    await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true });
+    try {
+      // Check both coarse mobile (443x862 dpr:2.44) and fine desktop (1440x900 dpr:1).
+      for (const vp of [
+        { tag: 'coarse-443', width: 443, height: 862, dpr: 2.44, coarse: true },
+        { tag: 'fine-1440', width: 1440, height: 900, dpr: 1, coarse: false },
+      ] as const) {
+        await cdp.send('Emulation.setTouchEmulationEnabled', vp.coarse ? { enabled: true, maxTouchPoints: 5 } : { enabled: false });
+        await cdp.send('Emulation.setDeviceMetricsOverride', {
+          width: vp.width, height: vp.height, deviceScaleFactor: vp.dpr, mobile: vp.coarse,
+        });
+        await cdp.send('Emulation.setEmulatedMedia', { features: [] });
+        await cdp.eval(`
+          await window.__resetStage();
+          document.documentElement.setAttribute('data-theme', 'terminal-one-dark');
+          document.documentElement.setAttribute('data-mode', 'dark');
+          const stage = document.getElementById('stage');
+          const sh = document.createElement('imp-sheet');
+          sh.id = 't16-sh';
+          sh.title = 'Customize navigation';
+          sh.detents = [0.55, 0.9];
+          const body = document.createElement('p');
+          body.textContent = 'Sheet body content';
+          sh.append(body);
+          stage.append(sh);
+          sh.open = true;
+          await window.__sleep(320);
+        `);
+
+        // Real keyboard Tab so native :focus-visible engages on .imp-sheet-handle.
+        await cdp.eval(`document.querySelector('#t16-sh .imp-sheet-handle').focus();`);
+        await pressTab();
+        await cdp.eval(`
+          const h = document.querySelector('#t16-sh .imp-sheet-handle');
+          if (document.activeElement !== h) h.focus();
+          await window.__raf(2);
+        `);
+
+        const sheetProbe = await cdp.eval<{
+          handleFocusVisible: boolean;
+          handleOutlineStyle: string;
+          pillOutlineStyle: string;
+          pillOutlineWidth: number;
+          pillOutlineOffset: number;
+          pillPe: string;
+          sheetInnerTop: number;
+          pillOutlineTop: number;
+          pillOutlineBottom: number;
+          titleTop: number;
+          headTop: number;
+          handleW: number;
+          handleH: number;
+          headOffset: number;
+          closeOverlap: boolean;
+        }>(`
+          const sh = document.getElementById('t16-sh');
+          const h = sh.querySelector('.imp-sheet-handle');
+          const pill = sh.querySelector('.imp-sheet-pill');
+          const head = sh.querySelector('.imp-sheet-head');
+          const title = sh.querySelector('.imp-sheet-title');
+          const close = sh.querySelector('.imp-sheet-close');
+          const hc = getComputedStyle(h);
+          const pc = getComputedStyle(pill);
+          const sr = sh.getBoundingClientRect();
+          const hr = h.getBoundingClientRect();
+          const pr = pill.getBoundingClientRect();
+          const hdr = head.getBoundingClientRect();
+          const tr = title.getBoundingClientRect();
+          const cr = close.getBoundingClientRect();
+          const ow = parseFloat(pc.outlineWidth || '0');
+          const oo = parseFloat(pc.outlineOffset || '0');
+          return {
+            handleFocusVisible: h.matches(':focus-visible'),
+            handleOutlineStyle: hc.outlineStyle,
+            pillOutlineStyle: pc.outlineStyle,
+            pillOutlineWidth: ow,
+            pillOutlineOffset: oo,
+            pillPe: pc.pointerEvents,
+            sheetInnerTop: sr.top + sh.clientTop,
+            pillOutlineTop: pr.top - oo - ow,
+            pillOutlineBottom: pr.bottom + oo + ow,
+            titleTop: tr.top,
+            headTop: hdr.top,
+            handleW: hr.width,
+            handleH: hr.height,
+            headOffset: hdr.top - sr.top,
+            closeOverlap: Math.min(hr.right, cr.right) > Math.max(hr.left, cr.left)
+              && Math.min(hr.bottom, cr.bottom) > Math.max(hr.top, cr.top),
+          };
+        `);
+
+        assert.equal(sheetProbe.handleFocusVisible, true, `${vp.tag}: handle must match :focus-visible`);
+        assert.equal(sheetProbe.handleOutlineStyle, 'none', `${vp.tag}: .imp-sheet-handle outline must be none`);
+        assert.equal(sheetProbe.pillOutlineStyle, 'solid', `${vp.tag}: .imp-sheet-pill must draw solid outline`);
+        assert.ok(sheetProbe.pillOutlineWidth >= 2, `${vp.tag}: pill outlineWidth ${sheetProbe.pillOutlineWidth} < 2`);
+        assert.equal(sheetProbe.pillPe, 'none', `${vp.tag}: .imp-sheet-pill must keep pointer-events: none`);
+        assert.ok(
+          sheetProbe.pillOutlineTop >= sheetProbe.sheetInnerTop + 1.5,
+          `${vp.tag}: pill focus ring clipped at sheet top (outlineTop=${sheetProbe.pillOutlineTop} vs sheetInnerTop=${sheetProbe.sheetInnerTop})`,
+        );
+        assert.ok(
+          sheetProbe.pillOutlineBottom < sheetProbe.titleTop,
+          `${vp.tag}: pill focus ring overlaps .imp-sheet-title (outlineBottom=${sheetProbe.pillOutlineBottom} vs titleTop=${sheetProbe.titleTop})`,
+        );
+        assert.ok(
+          sheetProbe.pillOutlineBottom <= sheetProbe.headTop,
+          `${vp.tag}: pill focus ring intrudes into .imp-sheet-head (outlineBottom=${sheetProbe.pillOutlineBottom} vs headTop=${sheetProbe.headTop})`,
+        );
+        if (vp.coarse) {
+          assert.ok(sheetProbe.handleW >= 44 && sheetProbe.handleH >= 44, `${vp.tag}: handle < 44px (${sheetProbe.handleW}x${sheetProbe.handleH})`);
+          assert.ok(sheetProbe.headOffset <= 26, `${vp.tag}: headOffset=${sheetProbe.headOffset} > 26`);
+          assert.equal(sheetProbe.closeOverlap, false, `${vp.tag}: handle overlaps close button`);
+        }
+
+        // Verify forced-colors: active keeps crisp >= 2px solid outline on .imp-sheet-pill.
+        await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'forced-colors', value: 'active' }] });
+        const fcSheet = await cdp.eval<{ matched: boolean; handleOutline: string; pillStyle: string; pillWidth: number; pillColor: string }>(`
+          const h = document.querySelector('#t16-sh .imp-sheet-handle');
+          const pill = document.querySelector('#t16-sh .imp-sheet-pill');
+          const hc = getComputedStyle(h);
+          const pc = getComputedStyle(pill);
+          return {
+            matched: matchMedia('(forced-colors: active)').matches,
+            handleOutline: hc.outlineStyle,
+            pillStyle: pc.outlineStyle,
+            pillWidth: parseFloat(pc.outlineWidth || '0'),
+            pillColor: pc.outlineColor,
+          };
+        `);
+        await cdp.send('Emulation.setEmulatedMedia', { features: [] });
+        assert.equal(fcSheet.matched, true, `${vp.tag}: forced-colors active`);
+        // Note: ui/theme/base.css:319 declares `:focus-visible { outline: 2px solid Highlight !important; }` in @layer base,
+        // which intentionally overrides @layer components in forced-colors mode; verify .imp-sheet-pill still renders crisp Highlight.
+        assert.equal(fcSheet.pillStyle, 'solid', `${vp.tag}: forced-colors pill outline solid`);
+        assert.ok(fcSheet.pillWidth >= 2, `${vp.tag}: forced-colors pill outlineWidth >= 2`);
+        assert.notEqual(fcSheet.pillColor, 'rgba(0, 0, 0, 0)', `${vp.tag}: forced-colors pill outline color visible`);
+
+        // Headless sheet (no title, dismissible=false): focus ring stays unclipped and headlessGap >= 0.
+        const headlessProbe = await cdp.eval<{
+          handleOutline: string; pillStyle: string; pillOutlineTop: number; sheetInnerTop: number; headlessGap: number;
+        }>(`
+          const sh = document.getElementById('t16-sh');
+          sh.open = false;
+          sh.remove();
+          const bare = document.createElement('imp-sheet');
+          bare.id = 't16-bare';
+          bare.dismissible = false;
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.textContent = 'First action';
+          bare.append(btn);
+          document.getElementById('stage').append(bare);
+          bare.open = true;
+          await window.__sleep(260);
+          const h = bare.querySelector('.imp-sheet-handle');
+          const pill = bare.querySelector('.imp-sheet-pill');
+          h.focus();
+          await window.__raf(2);
+          const hc = getComputedStyle(h);
+          const pc = getComputedStyle(pill);
+          const sr = bare.getBoundingClientRect();
+          const hr = h.getBoundingClientRect();
+          const pr = pill.getBoundingClientRect();
+          const br = btn.getBoundingClientRect();
+          const ow = parseFloat(pc.outlineWidth || '0');
+          const oo = parseFloat(pc.outlineOffset || '0');
+          const res = {
+            handleOutline: hc.outlineStyle,
+            pillStyle: pc.outlineStyle,
+            pillOutlineTop: pr.top - oo - ow,
+            sheetInnerTop: sr.top + bare.clientTop,
+            headlessGap: br.top - hr.bottom,
+          };
+          bare.open = false;
+          bare.remove();
+          return res;
+        `);
+        assert.equal(headlessProbe.handleOutline, 'none', `${vp.tag}: headless handle outline none`);
+        assert.equal(headlessProbe.pillStyle, 'solid', `${vp.tag}: headless pill outline solid`);
+        assert.ok(headlessProbe.pillOutlineTop >= headlessProbe.sheetInnerTop, `${vp.tag}: headless pill outline unclipped`);
+        assert.ok(headlessProbe.headlessGap >= 0, `${vp.tag}: headlessGap=${headlessProbe.headlessGap} < 0`);
+
+        // <imp-dialog>: 1-line title vertically centers with close button (<= 1.5px midpoint delta);
+        // 3-line title taller than close button keeps close button pinned to .imp-dialog-chrome top.
+        const dlgProbe = await cdp.eval<{
+          oneLineMidDelta: number;
+          oneLineCloseH: number;
+          multiTitleH: number;
+          multiCloseH: number;
+          multiCloseTopDelta: number;
+          multiCloseCenteredDelta: number;
+        }>(`
+          const stage = document.getElementById('stage');
+          const d1 = document.createElement('imp-dialog');
+          d1.title = 'User config.toml';
+          const p1 = document.createElement('p'); p1.textContent = 'Single-line title body.';
+          d1.append(p1);
+          stage.append(d1);
+          d1.open = true;
+          await window.__sleep(260);
+          const t1 = d1.querySelector('.imp-dialog-title').getBoundingClientRect();
+          const c1 = d1.querySelector('.imp-dialog-close').getBoundingClientRect();
+          const oneLineMidDelta = Math.abs((t1.top + t1.height / 2) - (c1.top + c1.height / 2));
+          const oneLineCloseH = c1.height;
+          d1.open = false;
+          d1.remove();
+
+          const d3 = document.createElement('imp-dialog');
+          d3.size = 'sm';
+          d3.title = 'Confirm rotating every workspace encryption key and revoking all paired devices immediately';
+          const p3 = document.createElement('p'); p3.textContent = 'Multi-line title body.';
+          d3.append(p3);
+          stage.append(d3);
+          d3.open = true;
+          await window.__sleep(260);
+          const ch3 = d3.querySelector('.imp-dialog-chrome').getBoundingClientRect();
+          const t3 = d3.querySelector('.imp-dialog-title').getBoundingClientRect();
+          const c3 = d3.querySelector('.imp-dialog-close').getBoundingClientRect();
+          d3.open = false;
+          d3.remove();
+          return {
+            oneLineMidDelta,
+            oneLineCloseH,
+            multiTitleH: t3.height,
+            multiCloseH: c3.height,
+            multiCloseTopDelta: Math.abs(c3.top - ch3.top),
+            multiCloseCenteredDelta: Math.abs((c3.top + c3.height / 2) - (ch3.top + ch3.height / 2)),
+          };
+        `);
+        assert.ok(
+          dlgProbe.oneLineMidDelta <= 1.5,
+          `${vp.tag}: 1-line dialog title midpoint off by ${dlgProbe.oneLineMidDelta.toFixed(2)}px from close button (> 1.5px)`,
+        );
+        assert.ok(
+          dlgProbe.multiTitleH > dlgProbe.multiCloseH + 12,
+          `${vp.tag}: expected 3-line title taller than close button (titleH=${dlgProbe.multiTitleH}, closeH=${dlgProbe.multiCloseH})`,
+        );
+        assert.ok(
+          dlgProbe.multiCloseTopDelta <= 1.5,
+          `${vp.tag}: multi-line dialog close button drifted from chrome top by ${dlgProbe.multiCloseTopDelta.toFixed(2)}px`,
+        );
+        assert.ok(
+          dlgProbe.multiCloseCenteredDelta > 6,
+          `${vp.tag}: multi-line dialog close button should stay top-aligned, not vertically centered (delta=${dlgProbe.multiCloseCenteredDelta.toFixed(2)}px)`,
+        );
+      }
+      assert.deepEqual(cdp.consoleErrors, []);
+    } finally {
+      await cdp.send('Emulation.setEmulatedMedia', { features: [] });
+      await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: false });
+      await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+      await cdp.eval(`await window.__resetStage();`);
+    }
+  });
 });

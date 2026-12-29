@@ -7,6 +7,9 @@ repository.workspace = true
 autobins = false
 autotests = false
 
+[lints]
+workspace = true
+
 [[bin]]
 name = "eval"
 path = "src/bin/eval.rs"
@@ -38,6 +41,8 @@ hex.workspace = true
 impromptu_compaction.workspace = true
 impromptu_core.workspace = true
 impromptu_turn.workspace = true
+nix.workspace = true
+process-wrap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

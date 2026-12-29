@@ -1,0 +1,273 @@
+name = "fs"
+version = "0.1.0"
+rpc_version = 1
+description = "Filesystem tools (read_file, edit_file, glob, grep), notify file watcher, and default-on SafeFs policy."
+cmd = ["impromptu-fs"]
+handshake = true
+handshake_timeout_ms = 15000
+emits = ["fs.changed"]
+lifecycle_emits = ["fs.changed"]
+
+[config_schema]
+type = "object"
+additionalProperties = false
+"x-section" = "fs"
+"x-category" = "plugins"
+"x-title" = "Filesystem Watcher"
+"x-description" = "Watched paths, hot-reload trigger, and debounce window for filesystem events."
+
+[config_schema.properties]
+watch_paths = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Watched paths", description = "Files or directories monitored for fs.changed events.", "x-reload" = "hot", "x-env" = ["IMP_FS_WATCH_PATHS"] }
+hot_reload = { type = "boolean", default = false, title = "Hot reload on change", description = "Trigger live plugin/config reload when watched paths change.", "x-reload" = "hot", "x-env" = ["IMP_FS_HOT_RELOAD"] }
+debounce_ms = { type = ["integer", "null"], minimum = 1, maximum = 60000, title = "Debounce window (ms)", description = "Optional coalescing window in milliseconds for filesystem change bursts.", "x-reload" = "hot" }
+
+[[groups]]
+name = "fs"
+scope = "agent"
+kind = "capability"
+default_enabled = true
+tools = ["read_file", "edit_file", "glob", "grep", "fs_watch", "fs_unwatch", "fs_list_watches"]
+emits = ["fs.changed"]
+lifecycle_emits = ["fs.changed"]
+
+[[groups]]
+name = "safe_fs"
+scope = "agent"
+kind = "policy"
+default_enabled = true
+requires = ["fs"]
+on = ["tool.call", "tool.done"]
+emits = []
+state_reads = ["fs.read_set"]
+state_writes = ["fs.read_set"]
+
+[groups.config_schema]
+type = "object"
+additionalProperties = true
+"x-section" = "plugins.safe_fs"
+"x-title" = "Safe Filesystem"
+"x-description" = "Root jailing, credential-file protection, and read-before-edit policy."
+
+[groups.config_schema.properties]
+jail_roots = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Jail roots", description = "Allowed filesystem root directories (empty disables root jailing).", "x-reload" = "hot", "x-door" = "one-way" }
+working_dir = { type = ["string", "null"], minLength = 1, title = "Working directory", description = "Optional base directory used to resolve relative tool paths.", "x-reload" = "hot" }
+spill_dir = { type = ["string", "null"], minLength = 1, title = "Spill directory", description = "Optional trusted tool-output spillover directory permitted for read_file.", "x-reload" = "hot", "x-advanced" = true }
+deny_credentials = { type = "boolean", default = true, title = "Deny credential files", description = "Block access to .env files, private keys, and cloud credential stores.", "x-reload" = "hot", "x-door" = "one-way" }
+require_read_before_edit = { type = "boolean", default = false, title = "Require read before edit", description = "Require read_file on an existing file before edit_file may modify it.", "x-reload" = "hot" }
+
+[[callbacks]]
+pattern = "tool.call"
+mode = "blocking"
+priority = -50
+
+[[callbacks]]
+pattern = "tool.done"
+mode = "blocking"
+
+[[tables]]
+name = "watched_paths"
+primary_key = "id"
+
+[[tables.columns]]
+name = "id"
+type = "text"
+
+[[tables.columns]]
+name = "path"
+type = "text"
+
+[[tables.columns]]
+name = "recursive"
+type = "bool"
+
+[[tables.columns]]
+name = "label"
+type = "text"
+nullable = true
+
+[[tables.columns]]
+name = "updated_ms"
+type = "int"
+
+
+[capabilities]
+allow = ["tools", "events.blocking", "events.emit", "tables"]
+emit_allow = ["fs.changed"]
+allow_in_subagent = true
+
+[[ui.attachment_sources]]
+id = "files"
+label = "Files"
+description = "Browse workspace files or upload from this device."
+icon = "file"
+group = "fs"
+browse = true
+upload = true
+max_bytes = 2097152
+order = 10
+
+[[tools]]
+name = "read_file"
+description = "Read a workspace file (text or inline media)."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["file_path"]
+title = "ReadArgs"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.file_path]
+type = "string"
+minLength = 1
+
+[tools.parameters.properties.offset]
+type = ["integer", "null"]
+format = "uint64"
+minimum = 1
+
+[tools.parameters.properties.limit]
+type = ["integer", "null"]
+format = "uint64"
+minimum = 1
+
+[[tools]]
+name = "edit_file"
+description = "Create or edit a workspace file."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["file_path", "new_string"]
+title = "EditArgs"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.file_path]
+type = "string"
+minLength = 1
+
+[tools.parameters.properties.mode]
+type = ["string", "null"]
+enum = ["create", "replace"]
+
+[tools.parameters.properties.old_string]
+type = ["string", "null"]
+
+[tools.parameters.properties.new_string]
+type = "string"
+
+[tools.parameters.properties.replace_all]
+type = "boolean"
+default = false
+
+[[tools]]
+name = "glob"
+description = "Bounded .gitignore-aware file glob."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["pattern"]
+title = "GlobArgs"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.pattern]
+type = "string"
+minLength = 1
+
+[tools.parameters.properties.path]
+type = ["string", "null"]
+
+[tools.parameters.properties.limit]
+type = ["integer", "null"]
+format = "uint"
+minimum = 1
+
+[[tools]]
+name = "grep"
+description = "Bounded .gitignore-aware regex grep."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["pattern"]
+title = "GrepArgs"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.pattern]
+type = "string"
+minLength = 1
+
+[tools.parameters.properties.path]
+type = ["string", "null"]
+
+[tools.parameters.properties.glob]
+type = ["string", "null"]
+
+[tools.parameters.properties.case_insensitive]
+type = "boolean"
+default = false
+
+[tools.parameters.properties.limit]
+type = ["integer", "null"]
+format = "uint"
+minimum = 1
+
+[[tools]]
+name = "fs_watch"
+description = "Watch a file or directory for changes and emit debounced fs.changed events."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["path"]
+title = "WatchArgs"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.path]
+type = "string"
+minLength = 1
+
+[tools.parameters.properties.recursive]
+type = ["boolean", "null"]
+
+[tools.parameters.properties.label]
+type = ["string", "null"]
+
+[[tools]]
+name = "fs_unwatch"
+description = "Stop watching a previously watched path or watch_id."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+title = "UnwatchArgs"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.path]
+type = ["string", "null"]
+
+[tools.parameters.properties.watch_id]
+type = ["string", "null"]
+
+[[tools]]
+name = "fs_list_watches"
+description = "List active filesystem watches registered with the fs plugin."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+title = "ListWatchesArgs"

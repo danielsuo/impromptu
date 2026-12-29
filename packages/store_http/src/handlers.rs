@@ -1,0 +1,1589 @@
+//! Core HTTP handlers: probes, discovery, auth status, bounded reads/queries,
+//! `table_revs`, atomic CAS commits, 2-phase `op_dedupe`, `tables/ensure`,
+//! `*scratch*`, and owner-only admin routes.
+
+use crate::auth::{
+    compose_read_authorizers, AuthContext, AuthScope, AuthTransport, Principal, PrincipalKind,
+};
+use crate::config::{
+    ApiError, ErrorCode, HelloLimits, HelloPush, HelloResponse, BASE_DISCOVERY_CAPABILITIES,
+    DISCOVERY_PROTOCOL_VERSION, HELLO_NONE_SENTINEL, MIN_CLIENT_SCHEMA_VERSION, PROBE_TIMEOUT,
+    PROTOCOL_VERSION_HEADER, STORE_API_PREFIX, TABLE_REVS_CAPABILITY,
+};
+use crate::etag::{
+    compute_qhash, compute_scoped_qhash, compute_viewer_tag, format_weak_etag,
+    if_none_match_matches, json_bytes_response_maybe_gzip, not_modified_response,
+    stamp_etag_headers, stamp_rev_epoch_header, stamp_sync_headers, PRIVATE_VARY,
+};
+use crate::query_sync::{
+    handle_events_page, handle_incoming_trees, EventsPageQuery, IncomingTreesQuery,
+};
+use crate::rev_index::{collect_incoming_descendant_ids, RevScope, RevSource};
+use crate::scoped_tokens::{
+    single_header_str, sync_revoked_members_after_commit, TokenStoreCtx, DIRECTIVE_TOKEN_HEADER,
+    EFFECTIVE_PROVENANCE_HEADER,
+};
+use crate::server::{run_blocking, AppState};
+use async_trait::async_trait;
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{Extension, Path, Query, State};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use impromptu_core::state::{
+    is_builtin_store_table, sha256_hex_json, validate_boot_id, validate_client_op_id,
+    validate_request_hash, validate_snapshot_reads, CommitError, CommitMeta, CommitOp,
+    CommitPrivilege, CommitProvenance, CommitResult, IncomingTreeQuery, Node, OpCompletion,
+    OpReserveResult, OpStatusKind, OpStatusRecord, Precondition, ScratchCommitRequest,
+    StoreBackend, StoreExportRequest, StoreRead, StoreReadResult, StoreSyncMeta, TableSpec,
+    TaggedPageQuery, MAX_NODE_PUT_INLINE_BODY_BYTES, MAX_SNAPSHOT_READS,
+};
+use impromptu_store::{rpc_error_to_commit, simulate_scratch_commit, SessionReadPolicy};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+const DEFAULT_READ_LIMIT: usize = 500;
+const MAX_READ_LIMIT: usize = 5_000;
+const DEFAULT_PAGE_LIMIT: usize = 100;
+const MAX_PAGE_LIMIT: usize = 500;
+pub(crate) const DEFAULT_TREE_MAX_NODES: usize = 2_000;
+pub(crate) const MAX_TREE_MAX_NODES: usize = 10_000;
+const MAX_ACTIVE_NODES_LIMIT: usize = 5_000;
+const MAX_PROJECTION_FIELDS: usize = 64;
+const MAX_ENSURE_TABLES: usize = 64;
+
+pub(crate) fn extract_json<T>(res: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
+    match res {
+        Ok(Json(v)) => Ok(v),
+        Err(JsonRejection::BytesRejection(_)) => {
+            Err(ApiError::payload_too_large("request body exceeds limit"))
+        }
+        Err(other) => Err(ApiError::bad_request(other.body_text())),
+    }
+}
+
+pub(crate) fn json_no_store(status: StatusCode, body: impl Serialize) -> Response {
+    let mut resp = (status, Json(body)).into_response();
+    let h = resp.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(
+        HeaderName::from_static(PROTOCOL_VERSION_HEADER),
+        HeaderValue::from(DISCOVERY_PROTOCOL_VERSION),
+    );
+    resp
+}
+
+pub(crate) async fn fetch_sync_meta(state: &AppState) -> Result<StoreSyncMeta, ApiError> {
+    let store = state.store.clone();
+    run_blocking(move || store.sync_meta().map_err(|_| ApiError::internal())).await
+}
+
+/// `GET /healthz` — unauthenticated `O(1)` process liveness probe.
+pub(crate) async fn handle_healthz(State(state): State<AppState>) -> Response {
+    let ok = !state.shutdown.is_cancelled();
+    let status = if ok {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    json_no_store(status, json!({ "ok": ok, "store_ok": ok }))
+}
+
+/// `GET /readyz` — unauthenticated minimal readiness probe (`{ ok, store_ok }`).
+pub(crate) async fn handle_readyz(State(state): State<AppState>) -> Response {
+    if state.shutdown.is_cancelled() {
+        return json_no_store(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({ "ok": false, "store_ok": false }),
+        );
+    }
+    let store = state.store.clone();
+    let store_ok = tokio::time::timeout(
+        PROBE_TIMEOUT,
+        tokio::task::spawn_blocking(move || store.head_seq().is_ok()),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or(false);
+    let status = if store_ok {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    json_no_store(status, json!({ "ok": store_ok, "store_ok": store_ok }))
+}
+
+/// `GET /.well-known/impromptu` and `GET /api/hello` — unauthenticated
+/// `HelloResponse` v2 discovery handshake (zero `store_uid`, plugin inventory,
+/// or `mutable_tag_prefixes`).
+pub(crate) async fn handle_hello(State(state): State<AppState>) -> Result<Response, ApiError> {
+    let store = state.store.clone();
+    let (schema_version, has_table_revs) = tokio::time::timeout(
+        PROBE_TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            let schema_version = store.sync_meta()?.schema_version;
+            let has_table_revs = store.backend().table_revs(&[]).ok().flatten().is_some();
+            Ok::<_, String>((schema_version, has_table_revs))
+        }),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .and_then(Result::ok)
+    .ok_or_else(|| ApiError::unavailable("discovery metadata unavailable"))?;
+
+    let mut capabilities: Vec<String> = BASE_DISCOVERY_CAPABILITIES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    if has_table_revs {
+        capabilities.push(TABLE_REVS_CAPABILITY.to_string());
+    }
+    for cap in state.auth_backend.capabilities() {
+        if !capabilities.iter().any(|c| c == cap) {
+            capabilities.push(cap.to_string());
+        }
+    }
+    let (push, push_caps) = match state.push.as_ref() {
+        Some(rt) => rt.discovery_metadata(),
+        None => (HelloPush::default(), Vec::new()),
+    };
+    for cap in push_caps {
+        if !capabilities.iter().any(|c| c == cap) {
+            capabilities.push(cap.to_string());
+        }
+    }
+    for cap in state.extra_capabilities.iter() {
+        if !capabilities.iter().any(|c| c == cap) {
+            capabilities.push(cap.clone());
+        }
+    }
+    let mut auth_modes: Vec<String> = state
+        .auth_backend
+        .auth_modes()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    if state.oidc.is_some() {
+        if !auth_modes.iter().any(|m| m == "oidc") {
+            auth_modes.push("oidc".to_string());
+        }
+        if !capabilities.iter().any(|c| c == "auth.oidc") {
+            capabilities.push("auth.oidc".to_string());
+        }
+    }
+    if state.config.auth.tailscale.identity_auth && !auth_modes.iter().any(|m| m == "tailscale") {
+        auth_modes.push("tailscale".to_string());
+    }
+    if state.config.auth.proxy.enabled && !auth_modes.iter().any(|m| m == "proxy") {
+        auth_modes.push("proxy".to_string());
+    }
+
+    Ok(json_no_store(
+        StatusCode::OK,
+        HelloResponse {
+            service: "impromptu".to_string(),
+            role: state.role.clone(),
+            instance_id: state.auth_backend.instance_id().to_string(),
+            display_name: state.display_name.clone(),
+            protocol_version: DISCOVERY_PROTOCOL_VERSION,
+            min_protocol_version: state.min_protocol_version,
+            server_version: state.server_version.clone(),
+            store_api_prefix: STORE_API_PREFIX.to_string(),
+            ui_version: HELLO_NONE_SENTINEL.to_string(),
+            asset_manifest_hash: HELLO_NONE_SENTINEL.to_string(),
+            schema_version,
+            min_client_schema: MIN_CLIENT_SCHEMA_VERSION,
+            base_path: state.config.base_path.clone(),
+            auth_modes,
+            capabilities,
+            limits: HelloLimits {
+                max_blob_bytes: state.config.max_blob_bytes,
+                sse_max_gap: state.config.sse_max_gap,
+            },
+            push,
+            oidc: state.oidc.as_ref().map(|o| o.hello_metadata()),
+        },
+    ))
+}
+
+/// Response body for `GET /api/auth/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthStatusResponse {
+    pub authenticated: bool,
+    pub principal: Principal,
+    pub kind: PrincipalKind,
+    pub scope: AuthScope,
+    pub transport: AuthTransport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+    pub read_only: bool,
+    #[serde(default)]
+    pub mutable_tag_prefixes: Vec<String>,
+}
+
+/// `GET /api/auth/status` — authenticated identity and `mutable_tag_prefixes`.
+pub(crate) async fn handle_auth_status(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> Response {
+    let id = &auth.identity;
+    json_no_store(
+        StatusCode::OK,
+        AuthStatusResponse {
+            authenticated: true,
+            principal: id.principal.clone(),
+            kind: id.principal.kind(),
+            scope: id.scope,
+            transport: id.transport,
+            device_id: id.device_id.clone(),
+            expires_at_ms: id.expires_at_ms,
+            read_only: state.config.read_only || !id.scope.can_write(),
+            mutable_tag_prefixes: state.store.mutable_tag_prefixes(),
+        },
+    )
+}
+
+/// Optional JSON-pointer field projection and inline body-size cap applied to
+/// returned `Node` payloads.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReadProjectionOpts {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_body_bytes: Option<usize>,
+}
+
+impl ReadProjectionOpts {
+    pub(crate) fn validate(&self) -> Result<(), ApiError> {
+        if self.fields.len() > MAX_PROJECTION_FIELDS {
+            return Err(ApiError::bad_request(format!(
+                "fields exceeds maximum {MAX_PROJECTION_FIELDS} entries"
+            )));
+        }
+        for ptr in &self.fields {
+            if !ptr.is_empty() && !ptr.starts_with('/') {
+                return Err(ApiError::bad_request(format!(
+                    "invalid JSON pointer '{ptr}': must be empty or start with '/'"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn effective_max_body_bytes(&self) -> usize {
+        self.max_body_bytes
+            .unwrap_or(MAX_NODE_PUT_INLINE_BODY_BYTES)
+    }
+}
+
+pub(crate) fn project_node_body(node: &mut Node, opts: &ReadProjectionOpts) -> bool {
+    if !opts.fields.is_empty() {
+        let mut projected = Map::new();
+        for ptr in &opts.fields {
+            if let Some(val) = node.body.pointer(ptr) {
+                projected.insert(ptr.clone(), val.clone());
+            }
+        }
+        node.body = Value::Object(projected);
+    }
+    let cap = opts.effective_max_body_bytes();
+    let encoded_len = serde_json::to_vec(&node.body).map_or(usize::MAX, |b| b.len());
+    if encoded_len > cap {
+        node.body = json!({
+            "body_truncated": true,
+            "body_bytes": encoded_len,
+        });
+        return true;
+    }
+    false
+}
+
+fn apply_read_projection(res: &mut StoreReadResult, opts: &ReadProjectionOpts) -> bool {
+    let mut truncated = false;
+    match res {
+        StoreReadResult::Node(Some(n)) => truncated |= project_node_body(n, opts),
+        StoreReadResult::Nodes(nodes) => {
+            for n in nodes {
+                truncated |= project_node_body(n, opts);
+            }
+        }
+        StoreReadResult::Snapshot(snap) => {
+            for sub in &mut snap.results {
+                truncated |= apply_read_projection(sub, opts);
+            }
+        }
+        _ => {}
+    }
+    truncated
+}
+
+fn validate_and_clamp_read(req: &mut StoreRead) -> Result<(), ApiError> {
+    req.validate_bounded_edges()
+        .map_err(ApiError::bad_request)?;
+    match req {
+        StoreRead::Nodes { limit, .. }
+        | StoreRead::NodeTagEntries { limit, .. }
+        | StoreRead::EventsSince { limit, .. } => {
+            *limit = Some(limit.unwrap_or(DEFAULT_READ_LIMIT).clamp(1, MAX_READ_LIMIT));
+        }
+        StoreRead::EventsQuery { query } => {
+            query.limit = Some(
+                query
+                    .limit
+                    .unwrap_or(DEFAULT_READ_LIMIT)
+                    .clamp(1, MAX_READ_LIMIT),
+            );
+        }
+        StoreRead::TableQuery { query, .. } => {
+            query.limit = Some(
+                query
+                    .limit
+                    .unwrap_or(DEFAULT_READ_LIMIT)
+                    .clamp(1, MAX_READ_LIMIT),
+            );
+        }
+        StoreRead::Snapshot { reads } => {
+            validate_snapshot_reads(reads).map_err(ApiError::bad_request)?;
+            for sub in reads {
+                validate_and_clamp_read(sub)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn collect_read_targets(
+    req: &StoreRead,
+    tables: &mut BTreeSet<String>,
+    nodes: &mut Vec<String>,
+    has_after_cursor: &mut bool,
+) {
+    match req {
+        StoreRead::TableGet { table, .. } | StoreRead::TableQuery { table, .. } => {
+            tables.insert(table.clone());
+        }
+        StoreRead::Node { id } => nodes.push(id.clone()),
+        StoreRead::AfterCursor => *has_after_cursor = true,
+        StoreRead::Snapshot { reads } => {
+            for sub in reads {
+                collect_read_targets(sub, tables, nodes, has_after_cursor);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn encode_table_revs(revs: &BTreeMap<String, u64>) -> String {
+    let mut out = String::new();
+    for (k, v) in revs {
+        out.push_str(k);
+        out.push('=');
+        out.push_str(&v.to_string());
+        out.push(';');
+    }
+    out
+}
+
+fn verify_nodes_visible(
+    policy: &SessionReadPolicy,
+    backend: &dyn StoreBackend,
+    node_ids: &[String],
+) -> Result<(), ApiError> {
+    for id in node_ids {
+        policy
+            .execute_read(backend, StoreRead::Node { id: id.clone() })
+            .map_err(ApiError::from_rpc_error)?;
+    }
+    Ok(())
+}
+
+/// Request body for `POST /api/v1/read`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ReadRequest {
+    Read {
+        read: StoreRead,
+        #[serde(flatten)]
+        opts: ReadProjectionOpts,
+    },
+    TryReadTable {
+        spec: TableSpec,
+        read: StoreRead,
+    },
+    TableRevs {
+        tables: Vec<String>,
+    },
+}
+
+/// Request body for `POST /api/v1/table_revs`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TableRevsRequest {
+    pub tables: Vec<String>,
+}
+
+/// `POST /api/v1/table_revs` — `O(1)` ACL-gated table revisions preserving
+/// `Some({})` vs `None` (`null`).
+pub(crate) async fn handle_table_revs(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    headers: HeaderMap,
+    payload: Result<Json<TableRevsRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let req = extract_json(payload)?;
+    execute_table_revs_http(&state, &auth, &headers, req.tables).await
+}
+
+pub(crate) fn effective_read_authorizer(
+    state: &AppState,
+    auth: &AuthContext,
+) -> Option<Arc<dyn impromptu_store::ReadAuthorizer>> {
+    match (
+        state.server_auth.read_authorizer().cloned(),
+        auth.identity.read_authorizer.clone(),
+    ) {
+        (Some(base), Some(id)) => Some(compose_read_authorizers(Some(base), id)),
+        (Some(base), None) => Some(base),
+        (None, Some(id)) => Some(id),
+        (None, None) => None,
+    }
+}
+
+pub(crate) fn build_scoped_etag(
+    domain: &str,
+    rev_epoch: &str,
+    meta: &StoreSyncMeta,
+    viewer: &str,
+    acl_epoch: u64,
+    scope: RevScope,
+    parts: &[(&str, &str)],
+) -> String {
+    let qhash = if scope.uses_events_floor {
+        compute_qhash(rev_epoch, meta, parts)
+    } else {
+        compute_scoped_qhash(rev_epoch, meta, parts)
+    };
+    format_weak_etag(
+        domain,
+        &meta.store_uid,
+        viewer,
+        scope.domain_rev,
+        acl_epoch,
+        &qhash,
+    )
+}
+
+pub(crate) fn not_modified_with_epoch(
+    etag: &str,
+    meta: &StoreSyncMeta,
+    rev_epoch: &str,
+) -> Response {
+    let mut resp = not_modified_response(etag, meta);
+    stamp_rev_epoch_header(&mut resp, rev_epoch);
+    resp
+}
+
+async fn execute_table_revs_http(
+    state: &AppState,
+    auth: &AuthContext,
+    headers: &HeaderMap,
+    tables: Vec<String>,
+) -> Result<Response, ApiError> {
+    if tables.len() > MAX_SNAPSHOT_READS {
+        return Err(ApiError::bad_request(format!(
+            "table_revs count exceeds maximum {MAX_SNAPSHOT_READS}"
+        )));
+    }
+    let authz = effective_read_authorizer(state, auth);
+    let _ = state.sse_hub.catchup(&state.store, authz.as_ref()).await;
+    let req_hash = sha256_hex_json(&json!({ "tables": &tables }));
+    let policy = auth.session.read_policy();
+    let store = state.store.clone();
+    let sse_hub = Arc::clone(&state.sse_hub);
+    let (meta, revs, acl_epoch, caught_up) = run_blocking(move || {
+        let revs = policy
+            .execute_table_revs(store.backend().as_ref(), &tables)
+            .map_err(ApiError::from_rpc_error)?;
+        let meta = store.sync_meta().map_err(|_| ApiError::internal())?;
+        let (caught_up, acl_epoch) = sse_hub.is_rev_caught_up(&meta);
+        Ok((meta, revs, acl_epoch, caught_up))
+    })
+    .await?;
+
+    let viewer = compute_viewer_tag(&auth.identity);
+    let (rev_tag, scope) = match &revs {
+        Some(map) if caught_up => (
+            format!("some:{}", encode_table_revs(map)),
+            RevScope {
+                domain_rev: map.values().copied().max().unwrap_or(0),
+                source: RevSource::Table,
+                uses_events_floor: false,
+            },
+        ),
+        Some(map) => (
+            format!("some:{}", encode_table_revs(map)),
+            RevScope {
+                domain_rev: meta.head_seq,
+                source: RevSource::HeadFallback,
+                uses_events_floor: true,
+            },
+        ),
+        None => (
+            "none".to_string(),
+            RevScope {
+                domain_rev: meta.head_seq,
+                source: RevSource::HeadFallback,
+                uses_events_floor: true,
+            },
+        ),
+    };
+    let etag = build_scoped_etag(
+        "table_revs",
+        &state.rev_epoch,
+        &meta,
+        &viewer,
+        acl_epoch,
+        scope,
+        &[
+            ("src", scope.source.as_str()),
+            ("req", &req_hash),
+            ("revs", &rev_tag),
+        ],
+    );
+    if if_none_match_matches(headers, &etag) {
+        return Ok(not_modified_with_epoch(&etag, &meta, &state.rev_epoch));
+    }
+    let raw = serde_json::to_vec(&json!({ "revs": revs })).map_err(|_| ApiError::internal())?;
+    let mut resp = json_bytes_response_maybe_gzip(headers, StatusCode::OK, raw);
+    stamp_etag_headers(&mut resp, &etag);
+    stamp_sync_headers(&mut resp, &meta);
+    stamp_rev_epoch_header(&mut resp, &state.rev_epoch);
+    Ok(resp)
+}
+
+/// `POST /api/v1/read` — bounded `StoreRead`, `try_read_table`, or `table_revs`
+/// with 6-part viewer-scoped weak `ETag` and `304 Not Modified`.
+pub(crate) async fn handle_read(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    headers: HeaderMap,
+    payload: Result<Json<ReadRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let req = extract_json(payload)?;
+    match req {
+        ReadRequest::TableRevs { tables } => {
+            execute_table_revs_http(&state, &auth, &headers, tables).await
+        }
+        ReadRequest::TryReadTable { spec, mut read } => {
+            validate_and_clamp_read(&mut read)?;
+            let authz = effective_read_authorizer(&state, &auth);
+            let _ = state.sse_hub.catchup(&state.store, authz.as_ref()).await;
+            let req_hash = sha256_hex_json(
+                &serde_json::to_value((&spec, &read)).map_err(|_| ApiError::internal())?,
+            );
+            let mut tables = BTreeSet::new();
+            let mut nodes = Vec::new();
+            let mut has_after_cursor = false;
+            tables.insert(spec.name.clone());
+            collect_read_targets(&read, &mut tables, &mut nodes, &mut has_after_cursor);
+            let table_list: Vec<String> = tables.into_iter().collect();
+            let policy = auth.session.read_policy();
+            let store = state.store.clone();
+            let sse_hub = Arc::clone(&state.sse_hub);
+            let viewer = compute_viewer_tag(&auth.identity);
+            let rev_epoch = state.rev_epoch.clone();
+            let inm_headers = headers.clone();
+            let outcome = run_blocking(move || {
+                let backend = store.backend().as_ref();
+                let revs = policy
+                    .execute_table_revs(backend, &table_list)
+                    .map_err(ApiError::from_rpc_error)?;
+                let meta = store.sync_meta().map_err(|_| ApiError::internal())?;
+                let (caught_up, acl_epoch) = sse_hub.is_rev_caught_up(&meta);
+                if let Some(map) = revs
+                    .as_ref()
+                    .filter(|_| !has_after_cursor && nodes.is_empty())
+                {
+                    let rev_tag = encode_table_revs(map);
+                    let scope = if caught_up {
+                        RevScope {
+                            domain_rev: map.values().copied().max().unwrap_or(0),
+                            source: RevSource::Table,
+                            uses_events_floor: false,
+                        }
+                    } else {
+                        RevScope {
+                            domain_rev: meta.head_seq,
+                            source: RevSource::HeadFallback,
+                            uses_events_floor: true,
+                        }
+                    };
+                    let etag = build_scoped_etag(
+                        "read",
+                        &rev_epoch,
+                        &meta,
+                        &viewer,
+                        acl_epoch,
+                        scope,
+                        &[
+                            ("op", "try_read_table"),
+                            ("src", scope.source.as_str()),
+                            ("req", &req_hash),
+                            ("revs", &rev_tag),
+                        ],
+                    );
+                    if if_none_match_matches(&inm_headers, &etag) {
+                        return Ok((meta, Some(etag), None));
+                    }
+                    let res = policy
+                        .execute_try_read_table(backend, &spec, read)
+                        .map_err(ApiError::from_rpc_error)?;
+                    Ok((meta, Some(etag), Some(res)))
+                } else {
+                    let res = policy
+                        .execute_try_read_table(backend, &spec, read)
+                        .map_err(ApiError::from_rpc_error)?;
+                    Ok((meta, None, Some(res)))
+                }
+            })
+            .await?;
+            match outcome {
+                (meta, Some(etag), None) => {
+                    Ok(not_modified_with_epoch(&etag, &meta, &state.rev_epoch))
+                }
+                (meta, etag, Some(result)) => {
+                    let raw = serde_json::to_vec(&json!({ "result": result }))
+                        .map_err(|_| ApiError::internal())?;
+                    let mut resp = json_bytes_response_maybe_gzip(&headers, StatusCode::OK, raw);
+                    if let Some(tag) = etag {
+                        stamp_etag_headers(&mut resp, &tag);
+                    } else {
+                        let h = resp.headers_mut();
+                        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                        h.insert(header::VARY, HeaderValue::from_static(PRIVATE_VARY));
+                    }
+                    stamp_sync_headers(&mut resp, &meta);
+                    stamp_rev_epoch_header(&mut resp, &state.rev_epoch);
+                    Ok(resp)
+                }
+                (_, None, None) => Err(ApiError::internal()),
+            }
+        }
+        ReadRequest::Read { mut read, opts } => {
+            opts.validate()?;
+            validate_and_clamp_read(&mut read)?;
+            let authz = effective_read_authorizer(&state, &auth);
+            let _ = state.sse_hub.catchup(&state.store, authz.as_ref()).await;
+            let req_hash = sha256_hex_json(
+                &serde_json::to_value((&read, &opts)).map_err(|_| ApiError::internal())?,
+            );
+            let mut tables = BTreeSet::new();
+            let mut nodes = Vec::new();
+            let mut has_after_cursor = false;
+            collect_read_targets(&read, &mut tables, &mut nodes, &mut has_after_cursor);
+            let table_list: Vec<String> = tables.into_iter().collect();
+            let policy = auth.session.read_policy();
+            let store = state.store.clone();
+            let sse_hub = Arc::clone(&state.sse_hub);
+            let viewer = compute_viewer_tag(&auth.identity);
+            let rev_epoch = state.rev_epoch.clone();
+            let inm_headers = headers.clone();
+            let outcome = run_blocking(move || {
+                let backend = store.backend().as_ref();
+                let table_revs_map = if table_list.is_empty() {
+                    Some(BTreeMap::new())
+                } else {
+                    policy
+                        .execute_table_revs(backend, &table_list)
+                        .map_err(ApiError::from_rpc_error)?
+                };
+                let meta = store.sync_meta().map_err(|_| ApiError::internal())?;
+                let etag = table_revs_map
+                    .as_ref()
+                    .filter(|_| !has_after_cursor)
+                    .map(|map| {
+                        let (scope, acl_epoch) = sse_hub.read_scope(&read, map, &meta);
+                        let rev_tag = encode_table_revs(map);
+                        build_scoped_etag(
+                            "read",
+                            &rev_epoch,
+                            &meta,
+                            &viewer,
+                            acl_epoch,
+                            scope,
+                            &[
+                                ("op", "read"),
+                                ("src", scope.source.as_str()),
+                                ("req", &req_hash),
+                                ("revs", &rev_tag),
+                            ],
+                        )
+                    });
+                if let Some(ref tag) = etag {
+                    if if_none_match_matches(&inm_headers, tag) {
+                        // Guard single-node reads against forged ETags on
+                        // restricted nodes before returning 304.
+                        verify_nodes_visible(&policy, backend, &nodes)?;
+                        return Ok((meta, Some(tag.clone()), None));
+                    }
+                }
+                let mut res = policy
+                    .execute_read(backend, read)
+                    .map_err(ApiError::from_rpc_error)?;
+                let truncated = apply_read_projection(&mut res, &opts);
+                Ok((meta, etag, Some((res, truncated))))
+            })
+            .await?;
+            match outcome {
+                (meta, Some(etag), None) => {
+                    Ok(not_modified_with_epoch(&etag, &meta, &state.rev_epoch))
+                }
+                (meta, etag, Some((result, body_truncated))) => {
+                    let mut body = json!({ "result": result });
+                    if body_truncated {
+                        body["body_truncated"] = Value::Bool(true);
+                    }
+                    let raw = serde_json::to_vec(&body).map_err(|_| ApiError::internal())?;
+                    let mut resp = json_bytes_response_maybe_gzip(&headers, StatusCode::OK, raw);
+                    if let Some(tag) = etag {
+                        stamp_etag_headers(&mut resp, &tag);
+                    } else {
+                        let h = resp.headers_mut();
+                        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                        h.insert(header::VARY, HeaderValue::from_static(PRIVATE_VARY));
+                    }
+                    stamp_sync_headers(&mut resp, &meta);
+                    stamp_rev_epoch_header(&mut resp, &state.rev_epoch);
+                    Ok(resp)
+                }
+                (_, None, None) => Err(ApiError::internal()),
+            }
+        }
+    }
+}
+
+/// Request body for `POST /api/v1/query`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum QueryRequest {
+    TaggedPage {
+        query: TaggedPageQuery,
+        #[serde(flatten)]
+        opts: ReadProjectionOpts,
+    },
+    IncomingTree {
+        query: IncomingTreeQuery,
+        #[serde(flatten)]
+        opts: ReadProjectionOpts,
+    },
+    ActiveNodesPage {
+        #[serde(default)]
+        after_id: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+        #[serde(flatten)]
+        opts: ReadProjectionOpts,
+    },
+    EventsPage {
+        query: EventsPageQuery,
+    },
+    IncomingTrees {
+        query: IncomingTreesQuery,
+        #[serde(flatten)]
+        opts: ReadProjectionOpts,
+    },
+}
+
+/// `POST /api/v1/query` — bounded keyset cursor queries with weak `ETag`/`304`.
+pub(crate) async fn handle_query(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    headers: HeaderMap,
+    payload: Result<Json<QueryRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let mut req = extract_json(payload)?;
+    match req {
+        QueryRequest::EventsPage { query } => {
+            return handle_events_page(&state, &auth, &headers, query).await;
+        }
+        QueryRequest::IncomingTrees { query, opts } => {
+            return handle_incoming_trees(&state, &auth, &headers, query, opts).await;
+        }
+        _ => {}
+    }
+    match &mut req {
+        QueryRequest::TaggedPage { query, opts } => {
+            opts.validate()?;
+            query.limit = Some(
+                query
+                    .limit
+                    .unwrap_or(DEFAULT_PAGE_LIMIT)
+                    .clamp(1, MAX_PAGE_LIMIT),
+            );
+        }
+        QueryRequest::IncomingTree { query, opts } => {
+            opts.validate()?;
+            query.root_id = query.root_id.trim().to_string();
+            query.limit = Some(
+                query
+                    .limit
+                    .unwrap_or(DEFAULT_PAGE_LIMIT)
+                    .clamp(1, MAX_PAGE_LIMIT),
+            );
+            query.max_nodes = Some(
+                query
+                    .max_nodes
+                    .unwrap_or(DEFAULT_TREE_MAX_NODES)
+                    .clamp(1, MAX_TREE_MAX_NODES),
+            );
+        }
+        QueryRequest::ActiveNodesPage { limit, opts, .. } => {
+            opts.validate()?;
+            *limit = Some(
+                limit
+                    .unwrap_or(DEFAULT_READ_LIMIT)
+                    .clamp(1, MAX_ACTIVE_NODES_LIMIT),
+            );
+        }
+        QueryRequest::EventsPage { .. } | QueryRequest::IncomingTrees { .. } => {
+            unreachable!("handled above")
+        }
+    }
+    let authz = effective_read_authorizer(&state, &auth);
+    let _ = state.sse_hub.catchup(&state.store, authz.as_ref()).await;
+    let req_hash = sha256_hex_json(&serde_json::to_value(&req).map_err(|_| ApiError::internal())?);
+    let policy = auth.session.read_policy();
+    let store = state.store.clone();
+    let sse_hub = Arc::clone(&state.sse_hub);
+    let viewer = compute_viewer_tag(&auth.identity);
+    let rev_epoch = state.rev_epoch.clone();
+    let inm_headers = headers.clone();
+
+    let (meta, etag, body) = run_blocking(move || {
+        let backend = store.backend().as_ref();
+        let meta = store.sync_meta().map_err(|_| ApiError::internal())?;
+        let tree_key = match &req {
+            QueryRequest::IncomingTree { .. } => Some(format!("it:{viewer}:{req_hash}")),
+            QueryRequest::TaggedPage { query, .. } if query.incoming_summary.is_some() => {
+                Some(format!("tp:{viewer}:{req_hash}"))
+            }
+            _ => None,
+        };
+        let (pre_scope, pre_acl_epoch) = sse_hub.query_scope(&req, tree_key.as_deref(), &meta);
+        let pre_etag = build_scoped_etag(
+            "query",
+            &rev_epoch,
+            &meta,
+            &viewer,
+            pre_acl_epoch,
+            pre_scope,
+            &[
+                ("op", "query"),
+                ("src", pre_scope.source.as_str()),
+                ("req", &req_hash),
+            ],
+        );
+        if if_none_match_matches(&inm_headers, &pre_etag) {
+            if let QueryRequest::IncomingTree { ref query, .. } = req {
+                verify_nodes_visible(&policy, backend, std::slice::from_ref(&query.root_id))?;
+            }
+            return Ok((meta, pre_etag, None));
+        }
+        let mut truncated = false;
+        let max_members = sse_hub.max_tree_members();
+        let mut observed_tree: Option<(Vec<String>, bool)> = None;
+        let result_val = match &req {
+            QueryRequest::TaggedPage { query, opts } => {
+                let mut page = policy
+                    .execute_tagged_page(backend, query)
+                    .map_err(ApiError::from_rpc_error)?;
+                if let Some(ref spec) = query.incoming_summary {
+                    let roots: Vec<String> =
+                        page.items.iter().map(|it| it.node.id.clone()).collect();
+                    observed_tree = collect_incoming_descendant_ids(
+                        backend,
+                        &roots,
+                        &spec.edge_kinds,
+                        max_members,
+                    )
+                    .ok();
+                }
+                for item in &mut page.items {
+                    truncated |= project_node_body(&mut item.node, opts);
+                }
+                serde_json::to_value(page).map_err(|_| ApiError::internal())?
+            }
+            QueryRequest::IncomingTree { query, opts } => {
+                let mut tree = policy
+                    .execute_incoming_tree(backend, query)
+                    .map_err(ApiError::from_rpc_error)?;
+                observed_tree = collect_incoming_descendant_ids(
+                    backend,
+                    std::slice::from_ref(&query.root_id),
+                    &query.edge_kinds,
+                    max_members,
+                )
+                .ok();
+                for item in &mut tree.items {
+                    truncated |= project_node_body(&mut item.node, opts);
+                }
+                serde_json::to_value(tree).map_err(|_| ApiError::internal())?
+            }
+            QueryRequest::ActiveNodesPage {
+                after_id,
+                limit,
+                opts,
+            } => {
+                let mut nodes = policy
+                    .execute_active_nodes_page(
+                        backend,
+                        after_id.as_deref(),
+                        limit.unwrap_or(DEFAULT_READ_LIMIT),
+                    )
+                    .map_err(ApiError::from_rpc_error)?;
+                for n in &mut nodes {
+                    truncated |= project_node_body(n, opts);
+                }
+                serde_json::to_value(nodes).map_err(|_| ApiError::internal())?
+            }
+            QueryRequest::EventsPage { .. } | QueryRequest::IncomingTrees { .. } => {
+                unreachable!("handled above")
+            }
+        };
+
+        let mut final_etag = pre_etag;
+        if let Some(ref key) = tree_key {
+            let post_meta = store.sync_meta().ok();
+            let same_meta = post_meta.as_ref() == Some(&meta);
+            if same_meta {
+                match observed_tree {
+                    Some((members, complete)) => {
+                        sse_hub.record_tree_members(key, members, complete, &meta);
+                    }
+                    None => sse_hub.forget_tree_members(key),
+                }
+                let (post_scope, post_acl_epoch) =
+                    sse_hub.query_scope(&req, Some(key.as_str()), &meta);
+                if post_acl_epoch == pre_acl_epoch {
+                    final_etag = build_scoped_etag(
+                        "query",
+                        &rev_epoch,
+                        &meta,
+                        &viewer,
+                        post_acl_epoch,
+                        post_scope,
+                        &[
+                            ("op", "query"),
+                            ("src", post_scope.source.as_str()),
+                            ("req", &req_hash),
+                        ],
+                    );
+                }
+            } else {
+                sse_hub.forget_tree_members(key);
+            }
+        }
+
+        let mut body = json!({ "result": result_val });
+        if truncated {
+            body["body_truncated"] = Value::Bool(true);
+        }
+        Ok((meta, final_etag, Some(body)))
+    })
+    .await?;
+
+    match body {
+        None => Ok(not_modified_with_epoch(&etag, &meta, &state.rev_epoch)),
+        Some(val) => {
+            let raw = serde_json::to_vec(&val).map_err(|_| ApiError::internal())?;
+            let mut resp = json_bytes_response_maybe_gzip(&headers, StatusCode::OK, raw);
+            stamp_etag_headers(&mut resp, &etag);
+            stamp_sync_headers(&mut resp, &meta);
+            stamp_rev_epoch_header(&mut resp, &state.rev_epoch);
+            Ok(resp)
+        }
+    }
+}
+
+/// Request body for `POST /api/v1/commit`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CommitRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caller: Option<String>,
+    pub preconditions: Vec<Precondition>,
+    pub ops: Vec<CommitOp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_op_id: Option<String>,
+    /// Accepted for wire compatibility and unconditionally ignored for peers in
+    /// favor of server-computed `compute_commit_request_hash`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_hash: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub delegated_tags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub initiating_principal: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<CommitProvenance>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wake_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub directive_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caller_privilege: Option<CommitPrivilege>,
+}
+
+fn provenance_header_value(prov: CommitProvenance) -> &'static str {
+    match prov {
+        CommitProvenance::Directive => "directive",
+        CommitProvenance::Request => "request",
+        CommitProvenance::UntrustedData => "untrusted_data",
+    }
+}
+
+/// Executes an authorized commit through the Store's single-hook pipeline,
+/// shared by `POST /api/v1/commit`, fenced leases, and blob pointer commits.
+pub(crate) async fn execute_authorized_commit(
+    state: &AppState,
+    auth: &AuthContext,
+    req: CommitRequest,
+) -> Result<CommitResult, ApiError> {
+    let (result, _) = execute_authorized_commit_with_directive(state, auth, req, None).await?;
+    Ok(result)
+}
+
+async fn execute_authorized_commit_with_directive(
+    state: &AppState,
+    auth: &AuthContext,
+    req: CommitRequest,
+    header_directive_token: Option<String>,
+) -> Result<(CommitResult, Option<CommitProvenance>), ApiError> {
+    auth.require_write(state.config.read_only)?;
+    let body_directive_token = req
+        .directive_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let directive_token = match (header_directive_token, body_directive_token) {
+        (Some(h), Some(b)) if h != b => {
+            return Err(ApiError::forbidden_reason(
+                "conflicting directive tokens in header and body",
+            ));
+        }
+        (Some(h), _) => Some(h),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
+    if req.ops.iter().any(|op| {
+        let target = match op {
+            CommitOp::PutNode { id: Some(id), .. }
+            | CommitOp::PatchNode { id, .. }
+            | CommitOp::DeleteNode { id, .. }
+            | CommitOp::AddTags { id, .. }
+            | CommitOp::RemoveTags { id, .. } => Some(id.as_str()),
+            _ => None,
+        };
+        target.is_some_and(|id| {
+            id.trim()
+                .eq_ignore_ascii_case(crate::tailscale::TAILSCALE_OWNER_PIN_NODE_ID)
+        })
+    }) {
+        return Err(ApiError::forbidden_reason(
+            "store:tailscale_owner_pin is immutable via client commit",
+        ));
+    }
+
+    let (caller, allowed_roles) = auth
+        .session
+        .authorize_commit_for_store(
+            Some(&state.store),
+            req.caller.as_deref(),
+            &req.ops,
+            &req.delegated_tags,
+        )
+        .await
+        .map_err(|e| ApiError::from_commit_error(rpc_error_to_commit(e)))?;
+
+    let policy = auth.session.read_policy();
+    SessionReadPolicy::validate_commit_emit_limits(&req.ops)
+        .map_err(ApiError::from_commit_error)?;
+    if !matches!(policy, SessionReadPolicy::AllowAll) {
+        let backend = Arc::clone(state.store.backend());
+        let pre = req.preconditions.clone();
+        let ops = req.ops.clone();
+        run_blocking(move || {
+            policy
+                .authorize_commit_tables_for_backend(backend.as_ref(), &pre, &ops)
+                .map_err(ApiError::from_commit_error)?;
+            policy
+                .authorize_commit_nodes(backend.as_ref(), &pre, &ops)
+                .map_err(ApiError::from_commit_error)
+        })
+        .await?;
+    }
+
+    let raw_wake_token = req.wake_token.clone();
+    let requested_provenance = req.provenance;
+    let mut meta = auth
+        .session
+        .stamp_commit_meta_for_store(
+            &caller,
+            &state.store,
+            CommitMeta {
+                client_op_id: req.client_op_id,
+                // Always compute request_hash server-side for peer principals.
+                request_hash: None,
+                delegated_tags: allowed_roles,
+                initiating_principal: req.initiating_principal,
+                provenance: req.provenance,
+                wake_token: req.wake_token,
+                caller_privilege: req.caller_privilege,
+                wake_verified: false,
+            },
+        )
+        .await
+        .map_err(|e| ApiError::from_commit_error(rpc_error_to_commit(e)))?;
+
+    if let Some(ref dtok) = directive_token {
+        if !matches!(auth.identity.principal, Principal::Agent(_)) {
+            return Err(ApiError::forbidden_reason(
+                "directive tokens are only valid for agent principals",
+            ));
+        }
+        let scoped = state.scoped_tokens.clone();
+        let store_clone = state.store.clone();
+        let server_multi_user = state.server_auth.is_multi_user();
+        let caller_principal = caller.principal.clone();
+        let dtok_owned = dtok.clone();
+        let (issuer_human, _) = run_blocking(move || {
+            let live_uid = store_clone
+                .sync_meta()
+                .map_err(|_| ApiError::internal())?
+                .store_uid;
+            scoped.verify_and_consume_directive_token(
+                TokenStoreCtx {
+                    backend: store_clone.backend().as_ref(),
+                    live_store_uid: &live_uid,
+                    server_multi_user,
+                },
+                &caller_principal,
+                &dtok_owned,
+            )
+        })
+        .await?;
+        let eff_prov = requested_provenance.map_or(CommitProvenance::Directive, |p| {
+            p.min(CommitProvenance::Directive)
+        });
+        meta.initiating_principal = Some(issuer_human);
+        meta.provenance = Some(eff_prov);
+        meta.caller_privilege = Some(CommitPrivilege::None);
+        meta.wake_verified = true;
+    } else if meta.wake_verified {
+        if let Some(ref wt) = raw_wake_token {
+            let scoped = state.scoped_tokens.clone();
+            let wt_owned = wt.clone();
+            let exp_ms = impromptu_core::state::epoch_now_ms().saturating_add(3_600_000);
+            run_blocking(move || scoped.consume_wt1_replay_guard(&wt_owned, exp_ms)).await?;
+        }
+    } else if matches!(auth.identity.principal, Principal::Agent(_)) {
+        // Remote agent HTTP calls without a valid Directive/wake token are clamped <= Request.
+        let ceil = CommitProvenance::Request;
+        let clamped = meta.provenance.map_or(ceil, |p| p.min(ceil));
+        meta.provenance = Some(clamped);
+        meta.caller_privilege = Some(CommitPrivilege::None);
+    }
+
+    // `wake_verified` is `#[serde(skip)]`; re-attach the verified token across
+    // an authoritative remote RPC backend strictly when verification succeeded.
+    if state.store.backend().is_remote_rpc() && meta.wake_verified {
+        meta.wake_token = raw_wake_token;
+    }
+    let effective_provenance = meta.provenance;
+
+    let result = if state.store.hooks().is_some() {
+        state
+            .store
+            .commit_async_with_meta(&caller, &req.preconditions, &req.ops, meta)
+            .await
+            .map_err(ApiError::from_commit_error)?
+    } else {
+        let store = state.store.clone();
+        let pre = req.preconditions;
+        let ops = req.ops;
+        run_blocking(move || {
+            store
+                .commit_with_meta(&caller, &pre, &ops, meta)
+                .map_err(ApiError::from_commit_error)
+        })
+        .await?
+    };
+
+    let st_for_rev = state.clone();
+    let events_for_rev = result.events.clone();
+    let _ = run_blocking(move || {
+        sync_revoked_members_after_commit(&st_for_rev, &events_for_rev);
+        Ok(())
+    })
+    .await;
+
+    if let Some(authz) = state.server_auth.read_authorizer() {
+        for ev in &result.events {
+            if authz.on_event(ev) {
+                state.sse_hub.record_acl_event(ev.seq);
+            }
+        }
+    }
+    if let Some(authz) = auth.identity.read_authorizer.as_ref() {
+        for ev in &result.events {
+            if authz.on_event(ev) {
+                state.sse_hub.record_acl_event(ev.seq);
+            }
+        }
+    }
+    Ok((result, effective_provenance))
+}
+
+/// `POST /api/v1/commit` — atomic CAS multi-op commit with `client_op_id`
+/// deduplication.
+pub(crate) async fn handle_commit(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    headers: HeaderMap,
+    payload: Result<Json<CommitRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let req = extract_json(payload)?;
+    let header_directive = single_header_str(&headers, DIRECTIVE_TOKEN_HEADER)?;
+    let (result, effective_prov) =
+        execute_authorized_commit_with_directive(&state, &auth, req, header_directive).await?;
+    let meta = fetch_sync_meta(&state).await?;
+    let mut resp = json_no_store(StatusCode::OK, result);
+    stamp_sync_headers(&mut resp, &meta);
+    if let Some(prov) = effective_prov {
+        if let Ok(hv) = HeaderValue::from_str(provenance_header_value(prov)) {
+            resp.headers_mut()
+                .insert(HeaderName::from_static(EFFECTIVE_PROVENANCE_HEADER), hv);
+        }
+    }
+    Ok(resp)
+}
+
+/// Optional adapter for `POST /api/v1/ops/renew` until `StoreBackend` exposes
+/// leased `store/renew_op` natively.
+#[async_trait]
+pub trait OpRenewHandler: Send + Sync + 'static {
+    async fn renew_op(
+        &self,
+        caller: &str,
+        client_op_id: &str,
+        boot_id: &str,
+    ) -> Result<OpStatusRecord, CommitError>;
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct OpStatusQuery {
+    #[serde(default)]
+    boot_id: Option<String>,
+    #[serde(default)]
+    expected_request_hash: Option<String>,
+}
+
+fn op_record_response(record: OpStatusRecord) -> Response {
+    match record.status {
+        OpStatusKind::Pending => json_no_store(StatusCode::ACCEPTED, json!({ "record": record })),
+        OpStatusKind::Unknown => json_no_store(
+            StatusCode::CONFLICT,
+            json!({ "ok": false, "code": ErrorCode::OpUnknown, "record": record }),
+        ),
+        OpStatusKind::Committed | OpStatusKind::Rejected => {
+            json_no_store(StatusCode::OK, json!({ "record": record }))
+        }
+    }
+}
+
+/// `GET /api/v1/ops/{client_op_id}` — caller-scoped `OpStatusRecord` probe.
+pub(crate) async fn handle_op_status(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(client_op_id): Path<String>,
+    Query(query): Query<OpStatusQuery>,
+) -> Result<Response, ApiError> {
+    let op_id = validate_client_op_id(&client_op_id).map_err(ApiError::bad_request)?;
+    let caller = auth.identity.principal.as_str().to_string();
+    let backend = Arc::clone(state.store.backend());
+    if let Some(raw_hash) = query.expected_request_hash {
+        let req_hash = validate_request_hash(&raw_hash).map_err(ApiError::bad_request)?;
+        let commit = run_blocking(move || {
+            backend
+                .lookup_commit_dedupe(&caller, &op_id, &req_hash)
+                .map_err(ApiError::from_commit_error)
+        })
+        .await?;
+        return match commit {
+            Some(c) => Ok(json_no_store(StatusCode::OK, json!({ "commit": c }))),
+            None => Err(ApiError::not_found("operation not found")),
+        };
+    }
+    let boot_id = match query.boot_id {
+        Some(b) => validate_boot_id(&b).map_err(ApiError::bad_request)?,
+        None => state.boot_id.clone(),
+    };
+    let record = run_blocking(move || {
+        backend
+            .op_status(&caller, &op_id, &boot_id)
+            .map_err(ApiError::bad_request)
+    })
+    .await?;
+    match record {
+        Some(rec) => Ok(op_record_response(rec)),
+        None => Err(ApiError::not_found("operation not found")),
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OpReserveRequest {
+    pub(crate) client_op_id: String,
+    pub(crate) boot_id: String,
+    pub(crate) request_hash: String,
+}
+
+pub(crate) async fn handle_op_reserve(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    payload: Result<Json<OpReserveRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    auth.require_write(state.config.read_only)?;
+    let req = extract_json(payload)?;
+    let op_id = validate_client_op_id(&req.client_op_id).map_err(ApiError::bad_request)?;
+    let boot_id = validate_boot_id(&req.boot_id).map_err(ApiError::bad_request)?;
+    let req_hash = validate_request_hash(&req.request_hash).map_err(ApiError::bad_request)?;
+    let caller = auth.identity.principal.as_str().to_string();
+    let backend = Arc::clone(state.store.backend());
+    let res = run_blocking(move || {
+        backend
+            .reserve_op(&caller, &op_id, &boot_id, &req_hash)
+            .map_err(ApiError::from_commit_error)
+    })
+    .await?;
+    match res {
+        OpReserveResult::Reserved => Ok(json_no_store(StatusCode::OK, res)),
+        OpReserveResult::Existing { record } => Ok(op_record_response(record)),
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OpBootRequest {
+    pub(crate) client_op_id: String,
+    pub(crate) boot_id: String,
+}
+
+pub(crate) async fn handle_op_renew(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    payload: Result<Json<OpBootRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    auth.require_write(state.config.read_only)?;
+    let req = extract_json(payload)?;
+    let op_id = validate_client_op_id(&req.client_op_id).map_err(ApiError::bad_request)?;
+    let boot_id = validate_boot_id(&req.boot_id).map_err(ApiError::bad_request)?;
+    let record = if let Some(handler) = state.op_renew_handler.as_ref() {
+        handler
+            .renew_op(auth.identity.principal.as_str(), &op_id, &boot_id)
+            .await
+            .map_err(ApiError::from_commit_error)?
+    } else {
+        let caller = auth.identity.principal.as_str().to_string();
+        let backend = Arc::clone(state.store.backend());
+        run_blocking(move || {
+            backend
+                .renew_op(&caller, &op_id, &boot_id)
+                .map_err(ApiError::from_commit_error)
+        })
+        .await?
+    };
+    Ok(op_record_response(record))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OpCompleteRequest {
+    pub(crate) client_op_id: String,
+    pub(crate) boot_id: String,
+    pub(crate) completion: OpCompletion,
+}
+
+pub(crate) async fn handle_op_complete(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    payload: Result<Json<OpCompleteRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    auth.require_write(state.config.read_only)?;
+    let req = extract_json(payload)?;
+    let op_id = validate_client_op_id(&req.client_op_id).map_err(ApiError::bad_request)?;
+    let boot_id = validate_boot_id(&req.boot_id).map_err(ApiError::bad_request)?;
+    let caller = auth.identity.principal.as_str().to_string();
+    let backend = Arc::clone(state.store.backend());
+    let record = run_blocking(move || {
+        backend
+            .complete_op(&caller, &op_id, &boot_id, req.completion)
+            .map_err(ApiError::from_commit_error)
+    })
+    .await?;
+    Ok(op_record_response(record))
+}
+
+pub(crate) async fn handle_op_fail_unknown(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    payload: Result<Json<OpBootRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    auth.require_write(state.config.read_only)?;
+    let req = extract_json(payload)?;
+    let op_id = validate_client_op_id(&req.client_op_id).map_err(ApiError::bad_request)?;
+    let boot_id = validate_boot_id(&req.boot_id).map_err(ApiError::bad_request)?;
+    let caller = auth.identity.principal.as_str().to_string();
+    let backend = Arc::clone(state.store.backend());
+    let record = run_blocking(move || {
+        backend
+            .fail_op_unknown(&caller, &op_id, &boot_id)
+            .map_err(ApiError::from_commit_error)
+    })
+    .await?;
+    Ok(json_no_store(StatusCode::OK, json!({ "record": record })))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EnsureTablesRequest {
+    pub(crate) tables: Vec<TableSpec>,
+}
+
+/// `POST /api/v1/tables/ensure` — idempotent `TableSpec` DDL rejecting core and
+/// restricted tables.
+pub(crate) async fn handle_tables_ensure(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    payload: Result<Json<EnsureTablesRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    auth.require_write(state.config.read_only)?;
+    let req = extract_json(payload)?;
+    if req.tables.is_empty() || req.tables.len() > MAX_ENSURE_TABLES {
+        return Err(ApiError::bad_request(format!(
+            "tables count must be in 1..={MAX_ENSURE_TABLES}"
+        )));
+    }
+    let policy = auth.session.read_policy();
+    let backend = Arc::clone(state.store.backend());
+    let count = req.tables.len();
+    run_blocking(move || {
+        for spec in &req.tables {
+            if is_builtin_store_table(&spec.name) {
+                return Err(ApiError::forbidden());
+            }
+            policy
+                .authorize_ensure_table_for_backend(backend.as_ref(), &spec.name)
+                .map_err(ApiError::from_rpc_error)?;
+        }
+        for spec in &req.tables {
+            backend
+                .ensure_table_spec(spec)
+                .map_err(ApiError::bad_request)?;
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(json_no_store(
+        StatusCode::OK,
+        json!({ "ok": true, "ensured": count }),
+    ))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ScratchRequest {
+    pub(crate) req: ScratchCommitRequest,
+    #[serde(default)]
+    pub(crate) known_tables: Vec<TableSpec>,
+    #[serde(default)]
+    pub(crate) empty: bool,
+}
+
+/// `POST /api/v1/scratch` — side-effect-free `*scratch*` commit simulation over
+/// the caller's scoped Store (or an empty unseeded Store when `empty` is true).
+pub(crate) async fn handle_scratch(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    payload: Result<Json<ScratchRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let body = extract_json(payload)?;
+    let policy = auth.session.read_policy();
+    let raw_backend = Arc::clone(state.store.backend());
+    let scoped = auth.session.scoped_store(state.store.clone());
+    let out = run_blocking(move || {
+        policy
+            .authorize_scratch_request_for_backend(raw_backend.as_ref(), &body.req)
+            .map_err(ApiError::from_rpc_error)?;
+        let seed = if body.empty { None } else { Some(&scoped) };
+        simulate_scratch_commit(seed, &body.known_tables, &body.req).map_err(ApiError::bad_request)
+    })
+    .await?;
+    Ok(json_no_store(StatusCode::OK, out))
+}
+
+/// `POST /api/v1/admin/export` — owner-only bounded Store export.
+pub(crate) async fn handle_admin_export(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    payload: Result<Json<StoreExportRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    auth.require_owner()?;
+    let req = extract_json(payload)?;
+    let backend = Arc::clone(state.store.backend());
+    let out = run_blocking(move || backend.export(req).map_err(|_| ApiError::internal())).await?;
+    Ok(json_no_store(StatusCode::OK, out))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PruneEventsRequest {
+    pub(crate) through_seq: u64,
+}
+
+/// `POST /api/v1/admin/prune-events` — owner-only event-log compaction.
+pub(crate) async fn handle_admin_prune_events(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    payload: Result<Json<PruneEventsRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    auth.require_owner()?;
+    auth.require_write(state.config.read_only)?;
+    let req = extract_json(payload)?;
+    let store = state.store.clone();
+    let (deleted, meta) = run_blocking(move || {
+        let deleted = store
+            .backend()
+            .prune_events_through(req.through_seq)
+            .map_err(|_| ApiError::internal())?;
+        let meta = store.sync_meta().map_err(|_| ApiError::internal())?;
+        Ok((deleted, meta))
+    })
+    .await?;
+    state.sse_hub.advance_floor(meta.events_floor_seq);
+    let mut resp = json_no_store(
+        StatusCode::OK,
+        json!({ "deleted": deleted, "events_floor_seq": meta.events_floor_seq }),
+    );
+    stamp_sync_headers(&mut resp, &meta);
+    Ok(resp)
+}

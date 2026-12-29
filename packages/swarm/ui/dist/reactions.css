@@ -1,0 +1,607 @@
+@layer widgets {
+  @scope (.swarm-entry) to (imp-frame) {
+    :scope {
+      -webkit-user-select: none;
+      user-select: none;
+      -webkit-touch-callout: none;
+    }
+
+    :scope:not([data-rx-pressing]) imp-markdown {
+      -webkit-user-select: text;
+      user-select: text;
+      -webkit-touch-callout: default;
+    }
+
+    .imp-message-header:has(> .swarm-reactions[data-empty='false']) {
+      row-gap: var(--imp-space-0h);
+    }
+
+    .swarm-reactions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: var(--imp-space-0h);
+      min-inline-size: 0;
+      max-inline-size: 100%;
+    }
+
+    .swarm-reactions[data-empty='true'] {
+      display: none;
+    }
+
+    .swarm-reactions-compact {
+      grid-column: 2;
+    }
+
+    .swarm-reactions > time {
+      flex: none;
+      color: var(--imp-fg-subtle);
+      font-size: var(--imp-fs-2xs);
+      white-space: nowrap;
+    }
+
+    .swarm-rx-chip {
+      gap: var(--imp-space-0h);
+      min-block-size: 1.25rem;
+      max-inline-size: 100%;
+      padding: 0 var(--imp-space-1);
+      border-color: var(--imp-border);
+      border-radius: var(--imp-radius-full);
+      background: var(--imp-surface-3);
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-2xs);
+      line-height: 1.2;
+      white-space: nowrap;
+      &:hover {
+        border-color: var(--imp-border-strong);
+        background: var(--imp-surface-4);
+      }
+      &[aria-pressed='true'] {
+        border-color: var(--imp-accent);
+        background: var(--imp-accent-soft);
+        color: var(--imp-on-accent-soft);
+      }
+      &[data-pending] {
+        border: var(--imp-border-width) dashed var(--imp-border-subtle);
+        opacity: .82;
+      }
+    }
+
+    .swarm-rx-glyph {
+      font-family: Apple Color Emoji, Segoe UI Emoji, Noto Color Emoji, Twemoji Mozilla, var(--imp-font-sans);
+      font-size: .8125rem;
+      line-height: 1;
+    }
+
+    .swarm-rx-img {
+      inline-size: .875rem;
+      block-size: .875rem;
+      object-fit: contain;
+    }
+
+    .swarm-rx-fallback {
+      max-inline-size: 14ch;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .swarm-row-actions {
+      position: absolute;
+      inset-block-start: 0;
+      inset-inline-end: 0;
+      z-index: var(--imp-z-raised);
+      grid-area: 1/2/2/3;
+      display: inline-flex;
+      align-items: center;
+      gap: var(--imp-space-0h);
+      padding: var(--imp-space-0h);
+      border: var(--imp-border-width) solid var(--imp-border);
+      border-radius: var(--imp-radius-md);
+      background: var(--imp-surface-overlay);
+      box-shadow: var(--imp-shadow-1);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity var(--imp-duration-fast) var(--imp-ease-standard);
+      > :where(button, [role='button']) {
+        flex: none;
+        inline-size: var(--imp-control-xs);
+        block-size: var(--imp-control-xs);
+        min-inline-size: 0;
+        min-block-size: 0;
+        padding: 0;
+        border-color: transparent;
+        border-radius: var(--imp-radius-sm);
+        background: none;
+        color: var(--imp-fg-muted);
+      }
+    }
+
+    :scope:not([data-has-actions='true']) .swarm-row-actions {
+      grid-column: 2/-1;
+    }
+
+    :scope[data-has-actions='true'] .swarm-row-actions {
+      inset-inline-end: calc(0px - var(--imp-space-1));
+    }
+
+    :scope:is(:focus-within, [data-rx-open='true']) .swarm-row-actions {
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    :scope[data-rx-open='true'] .swarm-rx-trigger {
+      background: var(--imp-state-hover);
+      color: var(--imp-fg);
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      :scope:hover .swarm-row-actions {
+        opacity: 1;
+        pointer-events: auto;
+      }
+      .swarm-row-actions > :where(button, [role='button']):hover {
+        background: var(--imp-state-hover);
+        color: var(--imp-fg);
+      }
+    }
+
+    @media (pointer: coarse), (hover: none) and (pointer: fine) {
+      .swarm-row-actions {
+        display: none;
+      }
+    }
+
+    :scope[data-mentions-self] {
+      background: color-mix(in oklab, var(--imp-warn) 7%, transparent);
+      box-shadow: inset 0 0 0 var(--imp-border-width) color-mix(in oklab, var(--imp-warn) 28%, transparent);
+    }
+
+    :scope[data-unread-mention] {
+      box-shadow: inset 0 0 0 var(--imp-border-width) var(--imp-warn);
+    }
+
+    :scope[data-unread-mention]::before {
+      content: '@'/'';
+      position: absolute;
+      inset-block-start: calc(1.5rem + var(--imp-space-3));
+      inset-inline-start: var(--_p);
+      inline-size: 1.5rem;
+      color: var(--imp-warn);
+      font-size: var(--imp-fs-2xs);
+      font-weight: var(--imp-fw-semibold);
+      line-height: 1;
+      text-align: center;
+      pointer-events: none;
+    }
+
+    :scope[data-compact]::before {
+      inset-block-start: calc(var(--imp-space-1) + var(--imp-space-0h));
+    }
+
+    :scope[data-compact]:is(:hover, :focus-within)::before {
+      opacity: 0;
+    }
+
+    :scope[data-has-mention] .swarm-entry-actions,
+    .swarm-mention-chip[data-mention-self] {
+      border-color: var(--imp-warn);
+    }
+
+    .swarm-mention-chip[data-mention-self] {
+      background: var(--imp-warn-soft);
+      color: var(--imp-on-warn-soft);
+      font-weight: var(--imp-fw-semibold);
+    }
+
+    :scope[data-wait-highlight] {
+      outline: 2px solid var(--imp-warn);
+      outline-offset: -2px;
+      background: var(--imp-warn-soft);
+    }
+
+    @media (forced-colors: active) {
+      :scope[data-mentions-self] {
+        outline: 1px solid Highlight;
+        outline-offset: -2px;
+      }
+      :scope[data-unread-mention],
+      :scope[data-wait-highlight] {
+        outline: 2px solid Highlight;
+      }
+      .swarm-mention-chip,
+      .swarm-link-chip {
+        border-color: ButtonText;
+      }
+      .swarm-mention-chip[data-mention-self] {
+        border-color: Highlight;
+      }
+    }
+  }
+
+  .swarm-rx-chips,
+  .swarm-wait-list {
+    display: contents;
+  }
+
+  @scope (.swarm-rx-bar) {
+    :scope:not([hidden]) {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--imp-space-0h);
+      padding: var(--imp-space-1);
+      max-inline-size: calc(100dvi - var(--imp-space-4));
+      border-radius: var(--imp-radius-full);
+      overflow: hidden;
+      scrollbar-gutter: auto;
+      transition-duration: var(--imp-duration-normal);
+    }
+
+    button {
+      flex: none;
+      inline-size: 2.25rem;
+      block-size: 2.25rem;
+      padding: 0;
+      border-color: transparent;
+      border-radius: var(--imp-radius-full);
+      background: none;
+      font-family: Apple Color Emoji, Segoe UI Emoji, Noto Color Emoji, Twemoji Mozilla, var(--imp-font-sans);
+      font-size: 1.25rem;
+      line-height: 1;
+      transition: transform var(--imp-duration-fast) var(--imp-ease-spring);
+      &:hover {
+        background: var(--imp-state-hover);
+        transform: scale(1.12);
+      }
+      &[aria-pressed='true'] {
+        border-color: var(--imp-accent);
+        background: var(--imp-accent-soft);
+        color: var(--imp-on-accent-soft);
+      }
+      @media (any-pointer: coarse) {
+        inline-size: var(--imp-touch-min);
+        block-size: var(--imp-touch-min);
+      }
+    }
+
+    .swarm-rx-more {
+      background: var(--imp-surface-3);
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-sm);
+    }
+
+    button:focus-visible { outline-offset: -2px; }
+
+    .swarm-rx-img {
+      inline-size: 1.25rem;
+      block-size: 1.25rem;
+      object-fit: contain;
+    }
+
+    .swarm-rx-fallback {
+      max-inline-size: 2rem;
+      font-size: var(--imp-fs-2xs);
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+  }
+
+  @scope (.swarm-rx-picker) {
+    :scope:not([hidden]) {
+      display: flex;
+      flex-direction: column;
+      gap: 0;
+      padding: 0;
+      overflow: hidden;
+      scrollbar-gutter: auto;
+    }
+
+    :scope[data-mode='popover'] {
+      inline-size: min(20.5rem, 100dvi - var(--imp-space-4));
+      block-size: min(22.5rem, 100dvh - var(--imp-space-4));
+      box-shadow: var(--imp-shadow-3);
+      transition-duration: var(--imp-duration-normal);
+    }
+
+    :scope[data-mode='sheet'] {
+      transition-duration: 0s;
+    }
+
+    .imp-sheet-head {
+      padding-inline: var(--imp-space-3) var(--imp-space-1);
+    }
+
+    .swarm-rx-picker-head {
+      flex: none;
+      display: flex;
+      align-items: center;
+      gap: var(--imp-space-2);
+      padding: var(--imp-space-2) var(--imp-space-3);
+    }
+
+    label {
+      flex: auto;
+      display: flex;
+      align-items: center;
+      gap: var(--imp-space-2);
+      min-inline-size: 0;
+      min-block-size: 2.25rem;
+      padding: 0 var(--imp-space-3);
+      border: var(--imp-border-width) solid var(--imp-border);
+      border-radius: var(--imp-radius-full);
+      background: var(--imp-surface-3);
+      color: var(--imp-fg-muted);
+      &:focus-within {
+        border-color: var(--imp-accent);
+        background: var(--imp-surface-2);
+        color: var(--imp-fg);
+      }
+    }
+
+    input {
+      flex: auto;
+      block-size: 2.25rem;
+      min-inline-size: 0;
+      min-block-size: 0;
+      padding: 0;
+      border: 0;
+      outline: 0;
+      background: none;
+      font-size: var(--imp-fs-sm);
+    }
+
+    button:where([class^='swarm-rx-']) {
+      flex: none;
+      min-inline-size: 0;
+      min-block-size: 0;
+      padding: 0;
+      border-color: transparent;
+      border-radius: var(--imp-radius-sm);
+      background: none;
+      color: var(--imp-fg-muted);
+      font-family: Apple Color Emoji, Segoe UI Emoji, Noto Color Emoji, Twemoji Mozilla, var(--imp-font-sans);
+      &:hover {
+        background: var(--imp-state-hover);
+      }
+    }
+
+    .swarm-rx-tone-btn,
+    .swarm-rx-tone-opt {
+      inline-size: 1.875rem;
+      block-size: 1.875rem;
+      border-radius: var(--imp-radius-full);
+      font-size: 1rem;
+    }
+
+    .swarm-rx-tones {
+      flex: none;
+      display: flex;
+      align-items: center;
+      gap: var(--imp-space-1);
+      justify-content: flex-end;
+      padding: 0 var(--imp-space-3) var(--imp-space-2);
+    }
+
+    .swarm-rx-tone-opt[aria-checked='true'],
+    .swarm-rx-item[aria-pressed='true'] {
+      border-color: var(--imp-accent);
+      background: var(--imp-accent-soft);
+      color: var(--imp-on-accent-soft);
+    }
+
+    .swarm-rx-tabs {
+      flex: none;
+      display: flex;
+      align-items: center;
+      gap: var(--imp-space-0h);
+      padding: 0 var(--imp-space-2) var(--imp-space-1);
+      border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
+      overflow-x: auto;
+      overscroll-behavior-x: contain;
+      scrollbar-width: none;
+    }
+
+    .swarm-rx-tab {
+      inline-size: 1.75rem;
+      block-size: 1.75rem;
+      font-size: .9375rem;
+      &[aria-selected='true'] {
+        background: var(--imp-state-selected);
+        color: var(--imp-accent-text);
+      }
+    }
+
+    .swarm-rx-scroll {
+      position: relative;
+      flex: auto;
+      padding: 0 var(--imp-space-2) var(--imp-space-2);
+      min-block-size: 0;
+      overflow: hidden auto;
+      overscroll-behavior: contain;
+      -webkit-overflow-scrolling: touch;
+      touch-action: pan-y;
+    }
+
+    .swarm-rx-cat-title {
+      position: sticky;
+      inset-block-start: 0;
+      z-index: var(--imp-z-sticky);
+      padding: var(--imp-space-1);
+      background: var(--imp-surface-overlay);
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-2xs);
+      font-weight: var(--imp-fw-semibold);
+    }
+
+    .swarm-rx-grid {
+      display: grid;
+      grid-template-columns: repeat(8, minmax(0, 1fr));
+      gap: var(--imp-space-0h);
+    }
+
+    .swarm-rx-item {
+      aspect-ratio: 1;
+      color: var(--imp-fg);
+      font-size: 1.25rem;
+      line-height: 1;
+    }
+
+    button:focus-visible { outline-offset: -2px; }
+
+    .swarm-rx-img {
+      inline-size: 1.25rem;
+      block-size: 1.25rem;
+      object-fit: contain;
+    }
+
+    .swarm-rx-fallback {
+      max-inline-size: 100%;
+      font-size: var(--imp-fs-2xs);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    p {
+      margin: var(--imp-space-6) 0;
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-sm);
+      text-align: center;
+    }
+
+    .swarm-rx-preview {
+      flex: none;
+      display: flex;
+      align-items: center;
+      gap: var(--imp-space-2);
+      min-block-size: 2rem;
+      padding: var(--imp-space-1) var(--imp-space-3);
+      border-block-start: var(--imp-border-width) solid var(--imp-border-subtle);
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-xs);
+      overflow: hidden;
+      white-space: nowrap;
+    }
+
+    .swarm-rx-preview-name {
+      color: var(--imp-fg);
+      font-weight: var(--imp-fw-medium);
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .swarm-rx-preview-code {
+      color: var(--imp-fg-subtle);
+      font-size: var(--imp-fs-2xs);
+      font-family: var(--imp-font-mono);
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    @media (any-pointer: coarse) {
+      label {
+        min-block-size: var(--imp-touch-min);
+      }
+      .swarm-rx-tone-btn,
+      .swarm-rx-tone-opt,
+      .swarm-rx-tab {
+        inline-size: var(--imp-touch-min);
+        block-size: var(--imp-touch-min);
+      }
+      .swarm-rx-grid {
+        grid-template-columns: repeat(auto-fill, minmax(var(--imp-touch-min), 1fr));
+      }
+    }
+  }
+
+  .swarm-agent-ref {
+    border-radius: var(--imp-radius-sm);
+    text-decoration: none;
+    cursor: pointer;
+    &.swarm-mention-chip {
+      overflow-wrap: anywhere;
+    }
+
+    &:focus-visible {
+      outline-offset: 1px;
+    }
+
+    @media (any-pointer: coarse) {
+      .swarm-agent-id > &::before {
+        content: '';
+        position: absolute;
+        inset-block: 0;
+        inline-size: var(--imp-touch-min);
+      }
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      &:hover {
+        text-decoration: underline;
+      }
+    }
+  }
+
+  :where(.swarm-agent-ref) {
+    color: inherit;
+  }
+
+  @scope (.swarm-wait-pill) {
+    :scope {
+      display: inline-flex;
+      align-items: center;
+      padding-inline-end: var(--imp-space-0h);
+      border: var(--imp-border-width) solid var(--imp-border-subtle);
+      font-weight: var(--imp-fw-medium);
+    }
+
+    :scope[data-clickable] { gap: 0; padding-inline-start: 0; }
+
+    button {
+      position: relative;
+      gap: var(--imp-space-1);
+      min-inline-size: 0;
+      min-block-size: 1.25rem;
+      padding: 0;
+      border: 0;
+      border-radius: var(--imp-radius-full);
+      background: none;
+      color: inherit;
+      font: inherit;
+    }
+
+    button:focus-visible { outline-offset: -2px; }
+
+    .swarm-wait-action { padding: 0 var(--imp-space-2); }
+
+    .swarm-wait-clear {
+      flex: none;
+      inline-size: 1.25rem;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      button:hover { background: var(--imp-state-hover); }
+      :scope[data-clickable]:hover { border-color: var(--imp-warn); }
+    }
+
+    @media (any-pointer: coarse) {
+      :scope { margin-inline-end: 1.5rem; }
+      /* Multi-pill & stacked wait chips split the tight vertical gap (26px+
+         tall, >= 44px wide); solo pills keep 44px inside the entry padding. */
+      button::after {
+        content: '';
+        position: absolute;
+        inset: calc(50% - 13px) 0;
+      }
+      :scope:only-child button::after {
+        inset-block: auto calc(50% - 13.5px - var(--imp-space-1));
+        block-size: var(--imp-touch-min);
+      }
+      [data-compact] :scope button::after { inset-block-end: calc(50% - 13px); }
+      [data-has-provenance] :scope button::after {
+        inset-block-start: calc(50% - 13px);
+        block-size: auto;
+      }
+      .swarm-wait-clear::after { inset-inline-end: -1.5rem; }
+    }
+  }
+}

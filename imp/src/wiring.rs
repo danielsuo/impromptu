@@ -77,6 +77,7 @@ pub(crate) fn init_services_for_cli_with_builtins_and_daemon(
         principal: o.principal.clone(),
         plugin_roots: Vec::new(),
         builtin_plugin_roots: builtin_plugin_roots.to_vec(),
+        store_host: Some(crate::default_services_store_host()),
         ..Default::default()
     })
 }
@@ -103,7 +104,7 @@ pub(crate) fn store_wiring_opts<'a>(
         && o.ui_port.is_none()
         && is_store_plugin_enabled_in_config(cfg_path, cli.role.as_deref())
     {
-        Some(impromptu_store::EphemeralStoreMode::Memory)
+        Some(impromptu_swarm::EphemeralStoreMode::Memory)
     } else {
         None
     };
@@ -118,6 +119,7 @@ pub(crate) fn store_wiring_opts<'a>(
         host_shared_store,
         auto_shared_store,
         ephemeral_when_unconfigured,
+        store_host: Some(crate::swarm_store_host::default_swarm_store_host()),
         ..Default::default()
     }
 }
@@ -126,7 +128,7 @@ fn is_store_plugin_enabled_in_config(cfg_path: Option<&Path>, role: Option<&str>
     let Some(path) = cfg_path.filter(|p| p.is_file()) else {
         return true;
     };
-    let Ok(root) = impromptu_core::config::load_config_json(path) else {
+    let Ok(root) = crate::runtime::load_config_json(path) else {
         return true;
     };
     impromptu_core::plugin::resolve_named_plugin_group(
@@ -147,8 +149,11 @@ pub(crate) fn attach_oop_store(oop: &OopWireState, w: &StoreWireResult) -> Resul
             .effective_principal
             .as_deref()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| st.default_caller().principal.as_str());
-        oop.slot.attach(st, actor, &oop.tables, &oop.widgets, &oop.layouts)?;
+            .map(str::to_string);
+        let host_st = crate::swarm_store_host::recover_host_swarm_store(st);
+        let actor = actor.unwrap_or_else(|| host_st.default_caller().principal.clone());
+        oop.slot.attach_rpc_host(crate::default_plugin_bridge_rpc_host(host_st.clone()));
+        oop.slot.attach(&host_st, &actor, &oop.tables, &oop.widgets, &oop.layouts)?;
     }
     Ok(())
 }
@@ -168,7 +173,7 @@ pub(crate) fn resolve_get_input_with_tty(
         return GetInput::reject_headless();
     }
     let non_interactive =
-        !stdin_is_tty || headless || impromptu_core::config::is_child_agent_process(&ctx.trusted());
+        !stdin_is_tty || headless || crate::runtime::is_child_agent_process(&ctx.trusted());
     if non_interactive {
         let externally_reachable =
             !(w.ephemeral && w.resolved_store_path.is_none() && w.store_socket.is_none());
@@ -176,7 +181,7 @@ pub(crate) fn resolve_get_input_with_tty(
             if let Some(store) = w.store.as_ref() {
                 let principal = w.effective_principal.as_deref().unwrap_or("agent");
                 return impromptu_services::store_get_input_handler(
-                    store.clone(),
+                    crate::swarm_store_host::recover_host_swarm_store(store),
                     principal,
                     Some(ctx.cancel.clone()),
                 );
@@ -374,13 +379,13 @@ pub(crate) fn wire_tool_access_with_cfg(
         }
     }
     if cur_policy.auto_mode.enabled && cur_policy.auto_mode_telemetry.is_none() {
-        if let Some(tel) = build_auto_mode_telemetry(w.store.as_ref()) {
+        if let Some(tel) = build_auto_mode_telemetry(w.store.as_ref().map(crate::swarm_store_host::recover_host_swarm_store).as_ref()) {
             cur_policy = cur_policy.with_auto_mode_telemetry(tel);
         }
     }
     let cfg_p = cfg_override
         .map(Path::to_path_buf)
-        .or_else(|| impromptu_core::config::config_path(&ctx.trusted()));
+        .or_else(|| impromptu_core::pkg::runtime::config_path(&ctx.trusted()));
     let rbac_enabled = impromptu_services::Rbac::from_config_path(cfg_p.as_deref())
         .map(|r| r.config.enabled)
         .unwrap_or(true);
@@ -425,13 +430,22 @@ pub(crate) fn wire_tool_access_with_cfg(
             std::sync::Arc::new(access_policy.clone());
         ctx.extensions.insert(auth);
         ctx.extensions.insert(access_policy);
+        if !ctx
+            .extensions
+            .contains::<std::sync::Arc<dyn impromptu_core::tool::ToolAuthorizer>>()
+        {
+            let net_auth: std::sync::Arc<dyn impromptu_core::tool::ToolAuthorizer> =
+                std::sync::Arc::new(crate::net_authorizer::StoreNetAuthorizer::default());
+            ctx.extensions.insert(net_auth);
+        }
         install_model_swap_guard(ctx);
         return Ok(());
     };
-    ensure_tool_grant_table(store)?;
+    let host_store = crate::swarm_store_host::recover_host_swarm_store(store);
+    ensure_tool_grant_table(&host_store)?;
     let session_grants = new_session_grant_cache();
     let mut policy = cur_policy.with_runtime_allow(store_runtime_allow(
-        store.clone(),
+        host_store.clone(),
         Some(session_grants.clone()),
         principal.clone(),
     ));
@@ -450,7 +464,7 @@ pub(crate) fn wire_tool_access_with_cfg(
     }
     register_request_tool_access(
         ctx,
-        store.clone(),
+        host_store.clone(),
         session_grants.clone(),
         principal.clone(),
         get_input.clone(),
@@ -466,7 +480,7 @@ pub(crate) fn wire_tool_access_with_cfg(
         })
         .collect();
     if !specs.is_empty() {
-        if let Err(e) = sync_tools_into_store(store, &impromptu_store::human_caller(), &specs) {
+        if let Err(e) = sync_tools_into_store(&host_store, &impromptu_store::human_caller(), &specs) {
             if !e.starts_with("permission denied:")
                 || std::env::var_os(impromptu_store::STORE_AUTH_TOKEN_ENV).is_none()
             {
@@ -474,7 +488,7 @@ pub(crate) fn wire_tool_access_with_cfg(
             }
         }
     }
-    let mut runtime = ToolAccessRuntime::with_store(store.clone(), principal)
+    let mut runtime = ToolAccessRuntime::with_store(host_store, principal)
         .with_session_grants(session_grants)
         .with_trusted_context(trusted_ctx)
         .with_rbac_enabled(rbac_enabled)
@@ -487,6 +501,14 @@ pub(crate) fn wire_tool_access_with_cfg(
         std::sync::Arc::new(access_policy.clone());
     ctx.extensions.insert(auth);
     ctx.extensions.insert(access_policy);
+    if !ctx
+        .extensions
+        .contains::<std::sync::Arc<dyn impromptu_core::tool::ToolAuthorizer>>()
+    {
+        let net_auth: std::sync::Arc<dyn impromptu_core::tool::ToolAuthorizer> =
+            std::sync::Arc::new(crate::net_authorizer::StoreNetAuthorizer::default());
+        ctx.extensions.insert(net_auth);
+    }
     install_model_swap_guard(ctx);
     Ok(())
 }

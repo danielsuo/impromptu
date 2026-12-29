@@ -1,14 +1,12 @@
 //! Deterministic, font-independent Concept B5 Prompt-Cursor `i` logo renderer (SVG, PNG, ICO)
 //! and strictly validated `#RGB` / `#RRGGBB` color types for `[ui].logo_{fg,bg,accent}`.
 
-use crate::ServerConfig;
 use flate2::write::ZlibEncoder;
 use flate2::{Compression, Crc};
 use impromptu_core::lock_or_recover;
 use std::collections::VecDeque;
 use std::fmt;
 use std::io::Write;
-use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 // Static default colorway (Concept B5 · M2 Pure Mono Dark, 17.0:1 WCAG AAA; `DEFAULT_LOGO_ACCENT`
@@ -244,7 +242,7 @@ impl LogoColors {
 /// Explicit per-channel `[ui].logo_{fg,bg,accent}` user overrides (before falling back to defaults
 /// or the active UI theme on the live web surface).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub(crate) struct LogoColorOverrides {
+pub struct LogoColorOverrides {
     pub fg: Option<HexColor>,
     pub bg: Option<HexColor>,
     pub accent: Option<HexColor>,
@@ -254,7 +252,7 @@ impl LogoColorOverrides {
     /// Resolves effective logo colors. When `logo_fg` is overridden and `logo_accent` is unset,
     /// the monochrome cursor tracks `fg` (so e.g. `logo_fg = "#18181b", logo_bg = "#fafaf9"` yields
     /// crisp Pure Mono Light instead of stranding a `#fafaf9` cursor on a `#fafaf9` tile).
-    pub(crate) fn resolve(self) -> LogoColors {
+    pub fn resolve(self) -> LogoColors {
         let def = LogoColors::default();
         let fg = self.fg.unwrap_or(def.fg);
         let bg = self.bg.unwrap_or(def.bg);
@@ -266,7 +264,7 @@ impl LogoColorOverrides {
 
     /// Emits strictly validated ` data-logo-override-{fg,bg,accent}="#rrggbb"` attributes for
     /// frame-0 client hydration (empty string when no explicit overrides are configured).
-    pub(crate) fn html_data_attrs(self) -> String {
+    pub fn html_data_attrs(self) -> String {
         let mut out = String::new();
         if let Some(fg) = self.fg {
             out.push_str(&format!(" data-logo-override-fg=\"{fg}\""));
@@ -286,7 +284,7 @@ impl LogoColorOverrides {
     /// light is its exact M1 Pure Mono Light inverse (`#fafaf9` / `#18181b`); other themes use
     /// their active `--imp-bg` + `--imp-fg`; explicit `ui.logo_{fg,bg,accent}` overrides win per
     /// channel.
-    pub(crate) fn resolve_for_theme(self, theme: &str, scheme: &str, contrast: &str) -> LogoColors {
+    pub fn resolve_for_theme(self, theme: &str, scheme: &str, contrast: &str) -> LogoColors {
         let (base_fg, base_bg) = match (theme, scheme, contrast) {
             (_, "dark", "more") => {
                 (HexColor::from_hex_const("#ffffff"), HexColor::from_hex_const("#000000"))
@@ -323,64 +321,6 @@ impl LogoColorOverrides {
         LogoColors { fg, bg, accent }
     }
 
-    fn apply_ui(&mut self, ui: &crate::settings::UiConfig) {
-        if let Some(parsed) = ui.logo_fg.as_deref().and_then(|s| HexColor::parse(s).ok()) {
-            self.fg = Some(parsed);
-        }
-        if let Some(parsed) = ui.logo_bg.as_deref().and_then(|s| HexColor::parse(s).ok()) {
-            self.bg = Some(parsed);
-        }
-        if let Some(parsed) = ui.logo_accent.as_deref().and_then(|s| HexColor::parse(s).ok()) {
-            self.accent = Some(parsed);
-        }
-    }
-}
-
-/// Resolves explicit logo overrides from a single config path.
-pub(crate) fn resolve_logo_overrides_from_path(cfg_path: Option<&Path>) -> LogoColorOverrides {
-    let mut ov = LogoColorOverrides::default();
-    if let Ok(ui) = crate::settings::load_ui_config(cfg_path) {
-        ov.apply_ui(&ui);
-    }
-    ov
-}
-
-/// Resolves explicit logo overrides honoring `bundle -> user -> env -> cli` settings precedence.
-pub(crate) fn resolve_server_logo_overrides(cfg: &ServerConfig) -> LogoColorOverrides {
-    let mut out = LogoColorOverrides::default();
-    let paths = crate::api_settings::resolve_settings_paths(cfg);
-    if let Some(ref bundle) = paths.bundle_path {
-        if let Ok(ui) = crate::settings::load_ui_config(Some(bundle)) {
-            out.apply_ui(&ui);
-        }
-    }
-    if let Some(ref user) = paths.user_path {
-        if let Ok(ui) = crate::settings::load_ui_config(Some(user)) {
-            out.apply_ui(&ui);
-        }
-    } else if paths.bundle_path.is_none() {
-        if let Some(ref cp) = cfg.config_path {
-            if let Ok(ui) = crate::settings::load_ui_config(Some(cp)) {
-                out.apply_ui(&ui);
-            }
-        }
-    }
-    for ov in cfg.env_overrides.iter().chain(cfg.cli_overrides.iter()) {
-        let Some(raw) = ov.value.as_str() else { continue };
-        let Ok(parsed) = HexColor::parse(raw) else { continue };
-        match ov.path.as_str() {
-            "ui.logo_fg" => out.fg = Some(parsed),
-            "ui.logo_bg" => out.bg = Some(parsed),
-            "ui.logo_accent" => out.accent = Some(parsed),
-            _ => {}
-        }
-    }
-    out
-}
-
-/// Resolves effective logo colors honoring `bundle -> user -> env -> cli` settings precedence.
-pub(crate) fn resolve_server_logo_colors(cfg: &ServerConfig) -> LogoColors {
-    resolve_server_logo_overrides(cfg).resolve()
 }
 
 /// Dynamic favicon / PWA icon endpoint variants.

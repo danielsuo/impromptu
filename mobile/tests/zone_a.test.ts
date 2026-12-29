@@ -57,6 +57,7 @@ const {
   isSafeExternalUrl,
   isTailscaleHostKind,
   normalizeServerUrl,
+  parseDiscoveryHandshake,
   probeServerHttp,
   resolveTailscaleHint,
   scrubPairingSecrets,
@@ -84,6 +85,7 @@ const {
   mintPairingId,
   parseInstanceRegistry,
   reconcileRegistryCredentials,
+  removeInstance,
   setInstancePushMode,
   supportedPushModes,
   toCachedHandshake,
@@ -497,6 +499,176 @@ describe('URL normalization & discovery fallback', () => {
     assert.equal(isSafeExternalUrl('impromptu://pair?v=1'), false);
   });
 
+  it('rejects malformed, sub-delim, percent-encoded, and non-canonical numeric hosts while preserving boundaries and error ordering', () => {
+    const secret = 'Zx9_Qw8-Er7Ty6Ui5Op4As';
+    const label63 = 'a'.repeat(63);
+    const label64 = 'a'.repeat(64);
+    const host253 = `${'a'.repeat(63)}.${'b'.repeat(63)}.${'c'.repeat(63)}.${'d'.repeat(61)}`;
+    const host254 = `${'a'.repeat(63)}.${'b'.repeat(63)}.${'c'.repeat(63)}.${'d'.repeat(62)}`;
+    assert.equal(host253.length, 253);
+    assert.equal(host254.length, 254);
+
+    const invalidExplicit = [
+      'https://store.example.ts.net&iid=x',
+      `https://store.example.ts.net&iid=${INST_A}`,
+      `https://store.example.ts.net&code=${secret}`,
+      'https://store.example.ts.net=1',
+      'https://store.example.ts.net;a',
+      'https://store.example.ts.net,b',
+      'https://store.example.ts.net+c',
+      'https://store.example.ts.net!d',
+      'https://store.example.ts.net$e',
+      "https://store.example.ts.net'f",
+      'https://store.example.ts.net(g)',
+      'https://store.example.ts.net*h',
+      'https://store_a.example.ts.net',
+      'https://store~a.example.ts.net',
+      'http://bad&host',
+      'https://store.example.ts.net%61',
+      'https://store.example.ts.net%61:8443',
+      'https://store.example.ts.net%26iid%3Dx',
+      'https://store.example.ts.net%253A8443',
+      'https://store.example.ts.net%3A8443',
+      'https://store.example.ts.net%20',
+      'https://store.example.ts.net%FF',
+      'https://store.example.ts.net&iid=x:8443',
+      'https://store.example.ts.net:8443&iid=x',
+      'https://bücher.example',
+      'https://\u212a.example.com',
+      'https://example\u3002com',
+      'https://exa\u00a0mple.com',
+      'https://exa\u0085mple.com',
+      'https://.',
+      'https://..',
+      'https://.example.com',
+      'https://store.example.ts.net..',
+      'https://a..b.example.com',
+      'https://-bad.example.com',
+      'https://bad-.example.com',
+      'https://-',
+      `https://${label64}.example.com`,
+      `https://${host254}`,
+      `https://${host254}.`,
+      'https://999.999.999.999',
+      'https://1.2.3.4.5',
+      'https://12345',
+      'https://0177.0.0.1',
+      'https://127.1',
+      'https://127.0.0.1.',
+      'https://0x7f.0.0.1',
+      'https://0x7f000001',
+      'http://0x64400001',
+      'https://127.0.0.0x1',
+      'https://example.123',
+      'https://example.0x1',
+      'https://[fe80::1%25en0]',
+      'https://[fe80::1%25en0]:7700',
+      'https://[fe80::1',
+      'https://fe80::1]',
+      'https://[::1]extra',
+      'https://[[::1]]',
+      'https://a[b.example.com',
+      'https://[127.0.0.1]',
+      'https://[]',
+      'https://[v1.fe80::a+en1]',
+      'https://[fd7a:115c:a1e0::1::2]',
+    ];
+    for (const bad of invalidExplicit) {
+      const res = normalizeServerUrl(bad, { requireExplicitScheme: true });
+      assert.equal(res.ok, false, `expected rejection for ${bad}`);
+      if (!res.ok) {
+        assert.equal(res.error, 'Enter a valid http:// or https:// server URL.', bad);
+        assert.equal(res.error.includes(secret), false);
+      }
+    }
+
+    for (const badBare of [
+      'store.example.ts.net&iid=x',
+      'store.example.ts.net%61',
+      'https%3A%2F%2Fstore.example.ts.net',
+      '0177.0.0.1',
+      '12345',
+      '.',
+      '..',
+      '-bad.example.com',
+    ]) {
+      const res = normalizeServerUrl(badBare);
+      assert.equal(res.ok, false, `expected rejection for bare ${badBare}`);
+      if (!res.ok) {
+        assert.equal(res.error, 'Enter a valid http:// or https:// server URL.', badBare);
+      }
+    }
+
+    for (const badCtrl of [
+      'https://exa mple.com',
+      'https://exa\tmple.com',
+      'https://exa\u0000mple.com',
+      'https://exa\u007fmple.com',
+    ]) {
+      const res = normalizeServerUrl(badCtrl, { requireExplicitScheme: true });
+      assert.equal(res.ok, false, `expected control/space rejection for ${JSON.stringify(badCtrl)}`);
+      if (!res.ok) assert.match(res.error, /spaces, control characters, or backslashes/);
+    }
+
+    const validCases: ReadonlyArray<readonly [string, string, 'tailscale_dns' | 'tailscale_cgnat' | 'loopback' | 'lan' | 'public']> = [
+      ['Box.Tail1234.ts.net.', 'https://box.tail1234.ts.net.', 'tailscale_dns'],
+      [`https://${label63}.example.com`, `https://${label63}.example.com`, 'public'],
+      [`https://${host253}`, `https://${host253}`, 'public'],
+      [`https://${host253}.`, `https://${host253}.`, 'public'],
+      ['https://xn--bcher-kva.example', 'https://xn--bcher-kva.example', 'public'],
+      ['https://123.example.com', 'https://123.example.com', 'public'],
+      ['https://0x1.example.com', 'https://0x1.example.com', 'public'],
+      ['http://macbook:7700', 'http://macbook:7700', 'lan'],
+      ['http://localhost:7700', 'http://localhost:7700', 'loopback'],
+      ['http://app.localhost:7700', 'http://app.localhost:7700', 'loopback'],
+      ['http://nas.local:7700', 'http://nas.local:7700', 'lan'],
+      ['100.64.0.10', 'https://100.64.0.10', 'tailscale_cgnat'],
+      ['http://192.168.1.20:7700', 'http://192.168.1.20:7700', 'lan'],
+      ['http://127.0.0.1:7700', 'http://127.0.0.1:7700', 'loopback'],
+      ['::1', 'https://[::1]', 'loopback'],
+      ['http://::1', 'http://[::1]', 'loopback'],
+      ['https://[::1]:8443', 'https://[::1]:8443', 'loopback'],
+      ['fd7a:115c:a1e0::1', 'https://[fd7a:115c:a1e0::1]', 'tailscale_cgnat'],
+      ['http://[fe80::1]', 'http://[fe80::1]', 'lan'],
+      ['http://[fe80::1]:7700', 'http://[fe80::1]:7700', 'lan'],
+      ['http://[::ffff:192.168.1.10]', 'http://[::ffff:c0a8:10a]', 'lan'],
+      ['https://[::ffff:100.64.0.1]', 'https://[::ffff:6440:1]', 'tailscale_cgnat'],
+    ];
+    for (const [raw, expectedBase, expectedKind] of validCases) {
+      const res = normalizeServerUrl(raw);
+      assert.equal(res.ok, true, `expected ok for ${raw}`);
+      if (res.ok) {
+        assert.equal(res.value.baseUrl, expectedBase);
+        assert.equal(res.value.hostKind, expectedKind);
+      }
+    }
+
+    for (const tsHttp of ['http://box.example.beta.tailscale.net.', 'http://[::ffff:100.64.0.1]']) {
+      const res = normalizeServerUrl(tsHttp, { requireExplicitScheme: true });
+      assert.equal(res.ok, false, `expected Tailscale cleartext rejection for ${tsHttp}`);
+      if (!res.ok) assert.equal(res.tailscaleHint, TAILSCALE_SERVE_HINT);
+    }
+
+    const orderedErrors: ReadonlyArray<readonly [string, RegExp]> = [
+      ['ftp://store.example.ts.net&iid=x', /Unsupported URL scheme/],
+      ['https://user:pass@store.example.ts.net&iid=x', /embedded user:pass@ credentials/],
+      ['https://@store.example.ts.net&iid=x', /embedded user:pass@ credentials/],
+      ['https://', /missing a hostname/],
+      ['https://example.com:65536', /^Enter a valid http:\/\/ or https:\/\/ server URL\.$/],
+      ['https://example.com:abc', /^Enter a valid http:\/\/ or https:\/\/ server URL\.$/],
+      [`https://store.example.ts.net&iid=x?token=${secret}`, /query parameters or fragments/],
+      [`https://store.example.ts.net&iid=x#code=${secret}`, /query parameters or fragments/],
+    ];
+    for (const [raw, pattern] of orderedErrors) {
+      const res = normalizeServerUrl(raw, { requireExplicitScheme: true });
+      assert.equal(res.ok, false, `expected rejection for ${raw}`);
+      if (!res.ok) {
+        assert.match(res.error, pattern, raw);
+        assert.equal(res.error.includes(secret), false);
+      }
+    }
+  });
+
   it('probes /.well-known/impromptu -> /api/hello -> /readyz and classifies SSO, legacy, bad service, and TLS', async () => {
     const calls: string[] = [];
     const okFallback = await probeServerHttp('https://home.example.ts.net/imp/', {
@@ -612,10 +784,56 @@ describe('QR URI, Crockford Base32 code & mandatory origin confirmation', () => 
       `impromptu://pair?v=1&url=${encodeURIComponent('https://a.example.com')}&url=${encodeURIComponent('https://b.example.com')}&code=${secret}`,
       `impromptu://pair?v=1&url=${encodeURIComponent('https://a.example.com')}&code=bad`,
       `impromptu://pair?v=1&url=${encodeURIComponent('https://a.example.com')}&code=${secret}&iid=../bad`,
+      `impromptu://pair?code=${secret}#store=${encodeURIComponent('https://a.example.com')}`,
+      `impromptu://pair#code=${secret}&store=${encodeURIComponent('https://a.example.com')}&extra=1`,
+      `impromptu://pair#code=${secret}`,
+      `impromptu://pair#code=K7M4-P9Q2&store=https%3A%2F%2Fstore.example.ts.net%26iid%3D${INST_A}`,
+      `impromptu://pair#code=${secret}&store=https%3A%2F%2Fstore.example.ts.net%26code%3D${secret}`,
+      `impromptu://pair#code=${secret}&store=https%253A%252F%252Fstore.example.ts.net`,
+      `impromptu://pair#code=${secret}&store=https%3A%2F%2Fstore.example.ts.net%253A8443`,
+      `impromptu://pair#code=${secret}&store=https%3A%2F%2Fstore.example.ts.net%2561`,
+      `impromptu://pair#code=${secret}&store=https%3A%2F%2Fstore.example.ts.net%2526iid%253Dx`,
+      `impromptu://pair?v=1&url=https%3A%2F%2Fstore.example.ts.net%26iid%3D${INST_A}&code=${secret}`,
+      `https://ui.example.ts.net/pair#code=${secret}&store=https%3A%2F%2Fstore.example.ts.net%26iid%3D${INST_A}`,
+      `https://store.example.ts.net&iid=x/pair#code=${secret}`,
     ]) {
       const res = parsePairingUri(bad);
       assert.equal(res.ok, false, `expected rejection for ${bad}`);
-      if (!res.ok) assert.equal(res.error.includes(secret), false);
+      if (!res.ok) {
+        assert.equal(res.error.includes(secret), false);
+        assert.equal(res.error.includes('K7M4-P9Q2'), false);
+      }
+    }
+
+    // Hash-only impromptu://pair#code=...&store=... & /pair#code=...&store=...
+    assert.equal(
+      isPairingUriCandidate(`impromptu://pair#code=${secret}&store=${encodeURIComponent('https://store.example.ts.net')}`),
+      true,
+    );
+    const nativeHash = parsePairingUri(
+      `impromptu://pair#code=${secret}&store=${encodeURIComponent('https://store.example.ts.net/imp')}&iid=${INST_A}`,
+    );
+    assert.equal(nativeHash.ok, true);
+    if (nativeHash.ok) {
+      assert.equal(nativeHash.value.url.baseUrl, 'https://store.example.ts.net/imp');
+      assert.equal(nativeHash.value.code, secret);
+      assert.equal(nativeHash.value.expectedInstanceId, INST_A);
+    }
+    const webHashWithStore = parsePairingUri(
+      `https://ui.example.ts.net/imp/pair#store=${encodeURIComponent('https://store-b.example.ts.net')}&code=k7m4p9q2`,
+    );
+    assert.equal(webHashWithStore.ok, true);
+    if (webHashWithStore.ok) {
+      assert.equal(webHashWithStore.value.url.baseUrl, 'https://store-b.example.ts.net');
+      assert.equal(webHashWithStore.value.code, 'K7M4-P9Q2');
+    }
+    const webHashProxiedStore = parsePairingUri(
+      `https://ui.example.ts.net/imp/pair#code=${secret}&store=${encodeURIComponent('/imp/stores/team-a')}`,
+    );
+    assert.equal(webHashProxiedStore.ok, true);
+    if (webHashProxiedStore.ok) {
+      assert.equal(webHashProxiedStore.value.url.baseUrl, 'https://ui.example.ts.net/imp/stores/team-a');
+      assert.equal(webHashProxiedStore.value.code, secret);
     }
   });
 
@@ -1498,19 +1716,29 @@ describe('InstanceRegistry v1, missing-Tier-1 restore & spoofed instance_id', ()
   });
 });
 
-describe('Protocol-skew matrix ([1, 1]) & loop-free offline fallback', () => {
+describe('Protocol-skew matrix ([1, 2]) & loop-free offline fallback', () => {
   it('evaluates the full protocol-skew matrix and blocks incompatible instance.open', async () => {
     assert.equal(APP_MIN_PROTO, 1);
-    assert.equal(APP_MAX_PROTO, 1);
-    assert.equal(evaluateProtocolCompatibility({ protocol_version: 1, min_protocol_version: 1 }).status, 'compatible');
-    assert.equal(evaluateProtocolCompatibility({ protocol_version: 2, min_protocol_version: 1 }).status, 'compatible');
+    assert.equal(APP_MAX_PROTO, 2);
+    assert.deepEqual(evaluateProtocolCompatibility({ protocol_version: 1, min_protocol_version: 1 }), {
+      status: 'compatible',
+      negotiatedVersion: 1,
+    });
+    assert.deepEqual(evaluateProtocolCompatibility({ protocol_version: 2, min_protocol_version: 1 }), {
+      status: 'compatible',
+      negotiatedVersion: 2,
+    });
+    assert.deepEqual(evaluateProtocolCompatibility({ protocol_version: 2, min_protocol_version: 2 }), {
+      status: 'compatible',
+      negotiatedVersion: 2,
+    });
     assert.equal(evaluateProtocolCompatibility({ protocol_version: 0, min_protocol_version: 0 }).status, 'server_too_old');
-    assert.equal(evaluateProtocolCompatibility({ protocol_version: 2, min_protocol_version: 2 }).status, 'server_too_new');
+    assert.equal(evaluateProtocolCompatibility({ protocol_version: 3, min_protocol_version: 3 }).status, 'server_too_new');
     assert.equal(evaluateProtocolCompatibility({ protocol_version: 1, min_protocol_version: 2 }).status, 'invalid_range');
 
     for (const [proto, minProto] of [
       [0, 0],
-      [2, 2],
+      [3, 3],
       [1, 2],
     ] as const) {
       let openCalls = 0;
@@ -2042,7 +2270,7 @@ describe('sync_web.sh determinism & mobile/src token/primitive purity', () => {
       const hash = '0123456789abcdef';
       mkdirSync(join(tmp, 'ui/dist'), { recursive: true });
       mkdirSync(join(tmp, 'ui/theme/dist'), { recursive: true });
-      mkdirSync(join(tmp, 'plugins/workbench/ui/dist'), { recursive: true });
+      mkdirSync(join(tmp, 'packages/workbench/ui/dist'), { recursive: true });
       mkdirSync(join(tmp, 'mobile/dist'), { recursive: true });
       writeFileSync(join(tmp, 'ui/dist/theme.css'), themeCss);
       writeFileSync(join(tmp, 'ui/theme/dist/index.js'), themeJs);
@@ -2066,7 +2294,7 @@ describe('sync_web.sh determinism & mobile/src token/primitive purity', () => {
           '  EmbeddedUiAsset { path: "ui/theme/index.js", bytes: include_bytes!("../theme/dist/index.js") },\n' +
           ']\n',
       );
-      writeFileSync(join(tmp, 'plugins/workbench/ui/dist/index.js'), 'export const wb = 1;\n');
+      writeFileSync(join(tmp, 'packages/workbench/ui/dist/index.js'), 'export const wb = 1;\n');
       writeFileSync(join(tmp, 'mobile/dist/main.js'), 'export {};\n');
       writeFileSync(join(tmp, 'mobile/dist/zone_a.css'), '@layer widgets {}\n');
 
@@ -2135,7 +2363,7 @@ describe('sync_web.sh determinism & mobile/src token/primitive purity', () => {
       if (!name.endsWith('.ts')) continue;
       const src = readFileSync(resolve(MOBILE_DIR, 'src', name), 'utf8');
       assert.equal(/<select\b|createElement\(\s*['"]select['"]\)|el\(\s*doc\s*,\s*['"]select['"]/.test(src), false, `raw <select> in ${name}`);
-      assert.equal(/from\s+['"][^'"]*plugins\//.test(src), false, `cross-plugin import in ${name}`);
+      assert.equal(/from\s+['"][^'"]*(?:packages|plugins)\//.test(src), false, `cross-plugin import in ${name}`);
     }
 
     const appSrc = readFileSync(resolve(MOBILE_DIR, 'src/app.ts'), 'utf8');
@@ -2471,5 +2699,686 @@ describe('sync_web.sh determinism & mobile/src token/primitive purity', () => {
     ctrl.dispose();
     pf.dispose();
     await new Promise((r) => setTimeout(r, 0));
+  });
+
+  it('routes instance.setPushMode through impZoneA with optimistic update, rollback, Tier 1 rejection, and exact pairing_id deep links', async () => {
+    const pairA = '11111111-1111-4111-8111-111111111111';
+    const pairB = '22222222-2222-4222-8222-222222222222';
+    const instA = makeSavedInstance({
+      pairing_id: pairA,
+      instance_id: INST_A,
+      base_url: 'https://a.example.com',
+      handshake: {
+        protocol_version: 1,
+        min_protocol_version: 1,
+        ui_version: '1.0.0',
+        auth_modes: ['device_pair'],
+        capabilities: ['push.relay_e2ee_v1', 'push.relay_wake_v1'],
+      },
+      unread_count: 0,
+    });
+    const instB = makeSavedInstance({
+      pairing_id: pairB,
+      instance_id: INST_A,
+      base_url: 'https://b.example.com',
+      unread_count: 0,
+    });
+    const initial = upsertInstance(upsertInstance(createEmptyRegistry(), instA), instB);
+
+    // Tier 1 push secrets must be rejected across the Zone A JSON boundary.
+    assert.throws(() => validateBridgeJson({ sender_tag: 'secret' }, 'test', { rejectTier1: true }));
+    assert.throws(() => validateBridgeJson({ live_activity_token: 'secret' }, 'test', { rejectTier1: true }));
+    assert.throws(() => validateBridgeJson({ push_token: 'secret' }, 'test', { rejectTier1: true }));
+
+    const calls: Array<{ op: string; args: Record<string, unknown> }> = [];
+    let currentReg = initial;
+    let pushOutcome: 'ok' | 'denied' | 'throw' = 'ok';
+    let releasePush: (() => void) | null = null;
+    const evTarget = new EventTarget();
+    const wkBridge = createWebKitZoneABridge(
+      {
+        postMessage: async (env) => {
+        const rec = env as { op: string; args: Record<string, unknown> };
+        calls.push(rec);
+        if (rec.op === 'registry.load') {
+          return { registry: currentReg, credentialPairingIds: [pairA, pairB] };
+        }
+        if (rec.op === 'registry.save') {
+          currentReg = parseInstanceRegistry(rec.args['registry']);
+          return { ok: true };
+        }
+        if (rec.op === 'instance.setPushMode') {
+          if (releasePush === null) {
+            await new Promise<void>((r) => { releasePush = r; });
+          }
+          if (pushOutcome === 'throw') throw new Error('relay unreachable');
+          if (pushOutcome === 'denied') {
+            return {
+              ok: false,
+              status: 'denied',
+              reason: 'Notifications are blocked in device Settings.',
+              registry: currentReg,
+            };
+          }
+          const mode = rec.args['mode'] as 'e2ee' | 'wake' | 'off';
+          currentReg = upsertInstance(currentReg, {
+            ...instA,
+            push: mode === 'off'
+              ? createEmptyPushMeta()
+              : {
+                  enabled: true,
+                  mode,
+                  relay_url: 'https://push.impromptu.suo.is',
+                  route_id: 'rt_123',
+                  expires_at: 1_800_000_000_000,
+                },
+          });
+          return { ok: true, status: mode === 'off' ? 'prompt' : 'granted', registry: currentReg };
+        }
+        if (rec.op === 'server.probe') {
+          return {
+            status: 'ok',
+            baseUrl: rec.args['baseUrl'],
+            handshake: makeHandshake({ instance_id: INST_A }),
+          };
+        }
+        if (rec.op === 'instance.open') {
+          return { state: 'opened_online', registry: currentReg };
+        }
+        throw new Error(`unexpected op ${rec.op}`);
+        },
+      },
+      { eventTarget: evTarget },
+    );
+
+    const ctrl = new ZoneAController({ bridge: wkBridge, autoOpenOnBoot: false });
+    await ctrl.boot();
+
+    // Optimistic 0 ms update before native RPC resolves, then settles with native route_id metadata.
+    const pending = ctrl.setPushMode(pairA, 'e2ee');
+    assert.equal(ctrl.state.registry.instances.find((i) => i.pairing_id === pairA)?.push.enabled, true);
+    assert.equal(ctrl.state.registry.instances.find((i) => i.pairing_id === pairA)?.push.mode, 'e2ee');
+    await new Promise((r) => setTimeout(r, 0));
+    (releasePush as (() => void) | null)?.();
+    await pending;
+    const afterOk = ctrl.state.registry.instances.find((i) => i.pairing_id === pairA)!;
+    assert.equal(afterOk.push.route_id, 'rt_123');
+    assert.equal(afterOk.push.relay_url, 'https://push.impromptu.suo.is');
+    assert.ok(calls.some((c) => c.op === 'instance.setPushMode' && c.args['pairingId'] === pairA && c.args['mode'] === 'e2ee'));
+
+    // Denied native response rolls back to previous persisted mode and surfaces notice.
+    pushOutcome = 'denied';
+    await ctrl.setPushMode(pairA, 'wake');
+    assert.equal(ctrl.state.registry.instances.find((i) => i.pairing_id === pairA)?.push.mode, 'e2ee');
+    assert.equal(ctrl.state.notice?.tone, 'warning');
+
+    // Transport error also rolls back cleanly.
+    pushOutcome = 'throw';
+    await ctrl.setPushMode(pairA, 'off');
+    assert.equal(ctrl.state.registry.instances.find((i) => i.pairing_id === pairA)?.push.enabled, true);
+
+    // Disable clears route metadata when native succeeds.
+    pushOutcome = 'ok';
+    await ctrl.setPushMode(pairA, 'off');
+    assert.equal(ctrl.state.registry.instances.find((i) => i.pairing_id === pairA)?.push.enabled, false);
+    assert.equal(ctrl.state.registry.instances.find((i) => i.pairing_id === pairA)?.push.route_id, null);
+
+    // Background unread sync via registry_updated updates per-instance unread_count.
+    const synced = upsertInstance(currentReg, { ...instB, unread_count: 5 });
+    currentReg = synced;
+    await ctrl.handleNativeEvent({ type: 'registry_updated', registry: synced, credentialPairingIds: [pairA, pairB] });
+    assert.equal(ctrl.state.registry.instances.find((i) => i.pairing_id === pairB)?.unread_count, 5);
+    assert.equal(ctrl.state.registry.instances.find((i) => i.pairing_id === pairA)?.unread_count, 0);
+
+    // Exact pairing_id deep link disambiguates two pairings sharing the same instance_id.
+    const badDl = parseZoneANativeEvent({
+      type: 'deep_link',
+      instanceId: INST_A,
+      pairingId: 'not-a-uuid',
+      route: { view: 'chat', channel: 'main' },
+    });
+    assert.equal(badDl, null);
+    const exactDl = parseZoneANativeEvent({
+      type: 'deep_link',
+      instanceId: INST_A,
+      pairingId: pairB.toUpperCase(),
+      route: { view: 'chat', channel: 'main', thread: 'msg-9' },
+    });
+    assert.ok(exactDl && exactDl.type === 'deep_link' && exactDl.pairingId === pairB);
+    await ctrl.handleNativeEvent(exactDl);
+    const openCall = calls.find((c) => c.op === 'instance.open');
+    assert.equal(openCall?.args['pairingId'], pairB);
+    assert.deepEqual(openCall?.args['route'], { view: 'chat', channel: 'main', thread: 'msg-9' });
+
+    // Fallback bridge supports instance.setPushMode for headless/web Zone A.
+    const fb = createFallbackZoneABridge({ initialRegistry: initial, initialCredentialPairingIds: [pairA, pairB] });
+    const fbRes = await fb.setInstancePushMode(pairA, 'wake');
+    assert.equal(fbRes.ok, true);
+    assert.equal(fbRes.registry.instances.find((i) => i.pairing_id === pairA)?.push.mode, 'wake');
+    ctrl.dispose();
+  });
+
+  it('guards setPushMode against concurrent disconnect resurrection, stale toggles, and re-pair push carryover', async () => {
+    const pairA = '11111111-1111-4111-8111-111111111111';
+    const pairB = '22222222-2222-4222-8222-222222222222';
+    const instA = makeSavedInstance({
+      pairing_id: pairA,
+      instance_id: INST_A,
+      base_url: 'https://a.example.com',
+      offline_shell: makeOfflineShell(),
+      queued_outbox_count: 3,
+      handshake: {
+        protocol_version: 1,
+        min_protocol_version: 1,
+        ui_version: '1.0.0',
+        auth_modes: ['device_pair'],
+        capabilities: ['push.relay_e2ee_v1', 'push.relay_wake_v1'],
+      },
+    });
+    const instB = makeSavedInstance({
+      pairing_id: pairB,
+      instance_id: INST_B,
+      base_url: 'https://b.example.com',
+      offline_shell: makeOfflineShell(),
+      queued_outbox_count: 2,
+      handshake: {
+        protocol_version: 1,
+        min_protocol_version: 1,
+        ui_version: '1.0.0',
+        auth_modes: ['device_pair'],
+        capabilities: ['push.relay_e2ee_v1', 'push.relay_wake_v1'],
+      },
+      push: {
+        enabled: true,
+        mode: 'e2ee',
+        relay_url: 'https://push.impromptu.suo.is',
+        route_id: 'rt_old_b',
+        expires_at: 1_800_000_000_000,
+      },
+    });
+    const initial = upsertInstance(upsertInstance(createEmptyRegistry(), instA), instB);
+    let persisted = initial;
+    const savedSnapshots: string[] = [];
+    const pendingPush: Array<{
+      pairingId: string;
+      mode: string;
+      resolve: (val: unknown) => void;
+      reject: (err: Error) => void;
+    }> = [];
+    let exchangeFlags: Record<string, boolean> = {};
+
+    const wkBridge = createWebKitZoneABridge(
+      {
+        postMessage: async (env) => {
+          const rec = env as { op: string; args: Record<string, unknown> };
+          if (rec.op === 'registry.load') {
+            return { registry: persisted, credentialPairingIds: [pairA, pairB] };
+          }
+          if (rec.op === 'registry.save') {
+            persisted = parseInstanceRegistry(rec.args['registry']);
+            savedSnapshots.push(JSON.stringify(persisted.instances.map((i) => i.pairing_id)));
+            return { ok: true };
+          }
+          if (rec.op === 'instance.setPushMode') {
+            return new Promise((resolve, reject) => {
+              pendingPush.push({
+                pairingId: String(rec.args['pairingId']),
+                mode: String(rec.args['mode']),
+                resolve,
+                reject,
+              });
+            });
+          }
+          if (rec.op === 'instance.disconnect') {
+            persisted = removeInstance(persisted, String(rec.args['pairingId']));
+            return { ok: true, serverRevoked: true, registry: persisted };
+          }
+          if (rec.op === 'server.probe') {
+            return {
+              status: 'ok',
+              baseUrl: rec.args['baseUrl'],
+              handshake: makeHandshake({
+                instance_id: INST_B,
+                capabilities: ['push.relay_e2ee_v1', 'push.relay_wake_v1'],
+              }),
+            };
+          }
+          if (rec.op === 'pair.exchange') {
+            return {
+              pairingId: rec.args['pairingId'],
+              deviceId: 'dev_b_new',
+              instanceId: INST_B,
+              principal: 'human:bob',
+              scopes: ['owner'],
+              ...exchangeFlags,
+            };
+          }
+          if (rec.op === 'instance.open') {
+            return { state: 'opened_online', registry: persisted };
+          }
+          throw new Error(`unexpected op ${rec.op}`);
+        },
+      },
+      { eventTarget: new EventTarget() },
+    );
+
+    const ctrl = new ZoneAController({ bridge: wkBridge, now: () => NOW, autoOpenOnBoot: false });
+    await ctrl.boot();
+
+    // 1. Rapid concurrent toggles: stale earlier response must not clobber newer toggle or concurrent alias edit.
+    const t1 = ctrl.setPushMode(pairB, 'wake');
+    const t2 = ctrl.setPushMode(pairB, 'off');
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(pendingPush.length, 2);
+    await ctrl.renameAlias(pairB, 'Renamed B');
+    const savesBeforeToggles = savedSnapshots.length;
+
+    const regOff = setInstancePushMode(initial, pairB, 'off');
+    pendingPush[1]!.resolve({ ok: true, status: 'prompt', registry: regOff });
+    await t2;
+    const regWake = setInstancePushMode(initial, pairB, 'wake');
+    pendingPush[0]!.resolve({ ok: true, status: 'granted', registry: regWake });
+    await t1;
+
+    const bAfter = ctrl.state.registry.instances.find((i) => i.pairing_id === pairB)!;
+    assert.equal(bAfter.push.enabled, false);
+    assert.equal(bAfter.push.mode, null);
+    assert.equal(bAfter.alias, 'Renamed B');
+    assert.equal(savedSnapshots.length, savesBeforeToggles);
+
+    // 2. Concurrent disconnect while setPushMode is in flight: stale pre-await registry must never resurrect pairA.
+    pendingPush.length = 0;
+    const staleA = ctrl.setPushMode(pairA, 'e2ee');
+    const siblingB = ctrl.setPushMode(pairB, 'e2ee');
+    await new Promise((r) => setTimeout(r, 0));
+    await ctrl.disconnectInstance(pairA);
+    const savesAfterDisconnect = savedSnapshots.length;
+
+    pendingPush[0]!.resolve({
+      ok: false,
+      status: 'denied',
+      reason: 'Notifications are blocked in device Settings.',
+      registry: initial,
+    });
+    await staleA;
+    assert.equal(ctrl.state.registry.instances.some((i) => i.pairing_id === pairA), false);
+    assert.equal(persisted.instances.some((i) => i.pairing_id === pairA), false);
+    assert.equal(savedSnapshots.length, savesAfterDisconnect);
+
+    // Sibling setPushMode returning a stale snapshot containing pairA also must not resurrect pairA.
+    pendingPush[1]!.resolve({ ok: true, status: 'granted', registry: initial });
+    await siblingB;
+    assert.equal(ctrl.state.registry.instances.some((i) => i.pairing_id === pairA), false);
+    assert.equal(savedSnapshots.length, savesAfterDisconnect);
+    assert.equal(ctrl.state.registry.instances.find((i) => i.pairing_id === pairB)?.push.route_id, 'rt_old_b');
+
+    // 3. Re-pairing pairB with a new deviceId/identity clears stale push metadata (and queued count on identity change).
+    exchangeFlags = { identityChanged: false, deviceChanged: true };
+    ctrl.showAddServer({ replacingPairingId: pairB, url: 'https://b.example.com' });
+    ctrl.setCodeInput('K7M4-P9Q2');
+    assert.equal(await ctrl.prepareCodePairing(), true);
+    const repairedDev = await ctrl.confirmPairing('https://b.example.com');
+    assert.ok(repairedDev);
+    assert.equal(repairedDev.push.enabled, false);
+    assert.equal(repairedDev.push.route_id, null);
+    assert.equal(repairedDev.queued_outbox_count, 2);
+
+    exchangeFlags = { identityChanged: true, deviceChanged: true };
+    ctrl.showAddServer({ replacingPairingId: pairB, url: 'https://b.example.com' });
+    ctrl.setCodeInput('K7M4-P9Q2');
+    assert.equal(await ctrl.prepareCodePairing(), true);
+    const repairedId = await ctrl.confirmPairing('https://b.example.com');
+    assert.ok(repairedId);
+    assert.equal(repairedId.push.enabled, false);
+    assert.equal(repairedId.queued_outbox_count, 0);
+
+    // 4. Two rapid toggles where the second throws roll back to the pre-toggle baseline, not toggle 1's optimistic state.
+    pendingPush.length = 0;
+    const r1 = ctrl.setPushMode(pairB, 'e2ee');
+    const r2 = ctrl.setPushMode(pairB, 'wake');
+    await new Promise((r) => setTimeout(r, 0));
+    pendingPush[1]!.reject(new Error('network down'));
+    await r2;
+    pendingPush[0]!.reject(new Error('stale failure'));
+    await r1;
+    assert.equal(ctrl.state.registry.instances.find((i) => i.pairing_id === pairB)?.push.enabled, false);
+    assert.equal(ctrl.state.registry.instances.find((i) => i.pairing_id === pairB)?.push.mode, null);
+    ctrl.dispose();
+  });
+});
+
+describe('Direct-Store v2 discovery, pair/exchange fallback & cached handshake', () => {
+  it('parses v2 DiscoveryHandshake role and store_api_prefix and rejects invalid v2 fields', () => {
+    const ok = parseDiscoveryHandshake({
+      ...makeHandshake({
+        protocol_version: 2,
+        min_protocol_version: 1,
+        ui_version: 'none',
+        asset_manifest_hash: 'none',
+      }),
+      role: 'store',
+      store_api_prefix: '/api/v1',
+    });
+    assert.equal(ok.ok, true);
+    if (ok.ok) {
+      assert.equal(ok.value.role, 'store');
+      assert.equal(ok.value.store_api_prefix, '/api/v1');
+      assert.equal(ok.value.ui_version, 'none');
+      assert.equal(ok.value.asset_manifest_hash, 'none');
+      const cached = toCachedHandshake(ok.value);
+      assert.equal(cached.role, 'store');
+      assert.equal(cached.store_api_prefix, '/api/v1');
+    }
+
+    const badPrefix = parseDiscoveryHandshake({
+      ...makeHandshake({ protocol_version: 2 }),
+      role: 'store',
+      store_api_prefix: 'api/v1',
+    });
+    assert.equal(badPrefix.ok, false);
+
+    const badRole = parseDiscoveryHandshake({
+      ...makeHandshake({ protocol_version: 2 }),
+      role: '   ',
+    });
+    assert.equal(badRole.ok, false);
+  });
+
+  it('falls back from /api/auth/pair/exchange 404 to /api/v1/auth/pair/exchange', async () => {
+    const calls: string[] = [];
+    const bridge = createFallbackZoneABridge({
+      storage: new MemoryStorage(),
+      eventTarget: new EventTarget(),
+      fetch: async (input) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        calls.push(url);
+        if (url.endsWith('/api/auth/pair/exchange')) {
+          return new Response(JSON.stringify({ ok: false, error: 'not found' }), { status: 404 });
+        }
+        if (url.endsWith('/api/v1/auth/pair/exchange')) {
+          return new Response(
+            JSON.stringify({
+              device_id: 'dev_v2',
+              instance_id: INST_A,
+              principal: 'human:owner',
+              scopes: ['owner'],
+              access_token: 'acc_v2',
+              refresh_token: 'ref_v2',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+    const out = await bridge.call('pair.exchange', {
+      pairingId: PAIR_A,
+      baseUrl: 'https://store.example.ts.net',
+      expectedInstanceId: INST_A,
+      code: 'K7M4-P9Q2',
+      deviceLabel: 'iPhone',
+    });
+    assert.deepEqual(calls, [
+      'https://store.example.ts.net/api/auth/pair/exchange',
+      'https://store.example.ts.net/api/v1/auth/pair/exchange',
+    ]);
+    assert.equal(out.deviceId, 'dev_v2');
+    assert.equal(out.instanceId, INST_A);
+    assert.equal('access_token' in out, false);
+  });
+
+  it('enforces HTTPS on web #store= targets and rejects store_api_prefix "/" in registry', () => {
+    const cleartextTarget = parsePairingUri(
+      'https://ui.example.ts.net/pair#code=K7M4-P9Q2&store=http%3A%2F%2F192.168.1.5%3A7700',
+    );
+    assert.equal(cleartextTarget.ok, false);
+
+    const loopbackTarget = parsePairingUri(
+      'https://ui.example.ts.net/pair#code=K7M4-P9Q2&store=http%3A%2F%2F127.0.0.1%3A7701',
+    );
+    assert.equal(loopbackTarget.ok, true);
+
+    const validReg = makeRegistry([makeSavedInstance()]);
+    const badReg = {
+      ...validReg,
+      instances: [
+        {
+          ...validReg.instances[0]!,
+          handshake: {
+            ...validReg.instances[0]!.handshake,
+            protocol_version: 2,
+            store_api_prefix: '/',
+          },
+        },
+      ],
+    };
+    assert.throws(() => parseInstanceRegistry(badReg), /store_api_prefix/);
+  });
+
+  it('discovers StaticUiHost role="ui" via same-origin /stores/<id>, routes pair & revoke, and fails closed on loops/cross-origin', async () => {
+    const { proxiedStoreMountFromApiPrefix } = await import('../src/discovery.ts');
+    assert.equal(proxiedStoreMountFromApiPrefix('/stores/default/api/v1'), '/stores/default');
+    assert.equal(proxiedStoreMountFromApiPrefix('/stores/team_a-1/api/v1/'), '/stores/team_a-1');
+    assert.equal(proxiedStoreMountFromApiPrefix('/api/v1'), '');
+    assert.equal(proxiedStoreMountFromApiPrefix('/stores/../api/v1'), '');
+    assert.equal(proxiedStoreMountFromApiPrefix('/stores/Bad/api/v1'), '');
+    assert.equal(proxiedStoreMountFromApiPrefix(undefined), '');
+
+    // 1. Default single-store StaticUiHost under /imp base_path + OIDC rewrite (no double-prefix) + pair + revoke.
+    const calls: string[] = [];
+    const uiHello = {
+      service: 'impromptu',
+      role: 'ui',
+      protocol_version: 2,
+      min_protocol_version: 1,
+      ui_version: '0.0.1-s6',
+      asset_manifest_hash: '7952e520bfe03d24',
+      base_path: '/imp',
+      stores: [{ id: 'default', url: '/imp/stores/default', proxied: true }],
+    };
+    const storeHello = {
+      ...makeHandshake({
+        protocol_version: 2,
+        min_protocol_version: 1,
+        ui_version: 'none',
+        asset_manifest_hash: 'none',
+        base_path: '',
+        auth_modes: ['device_pair', 'oidc'],
+        capabilities: ['auth.device', 'auth.oidc', 'store.v1'],
+      }),
+      role: 'store',
+      store_api_prefix: '/api/v1',
+      oidc: {
+        issuer_url: 'https://idp.example.com',
+        client_id: 'imp-ios',
+        authorization_endpoint: 'https://idp.example.com/authorize',
+        start_endpoint: '/api/auth/oidc/start',
+        callback_endpoint: '/imp/stores/default/api/auth/oidc/callback',
+        exchange_endpoint: '/stores/default/api/auth/oidc/exchange',
+      },
+    };
+    const storage = new MemoryStorage();
+    const bridge = createFallbackZoneABridge({
+      storage,
+      eventTarget: new EventTarget(),
+      fetch: async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        calls.push(`${init?.method ?? 'GET'} ${url}`);
+        if (url === 'https://box.tail1234.ts.net/imp/.well-known/impromptu') {
+          return new Response(JSON.stringify(uiHello), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url === 'https://box.tail1234.ts.net/imp/stores/default/.well-known/impromptu') {
+          return new Response(JSON.stringify(storeHello), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url === 'https://box.tail1234.ts.net/imp/stores/default/api/auth/pair/exchange') {
+          return new Response(
+            JSON.stringify({
+              device_id: 'dev_static_1',
+              instance_id: INST_A,
+              principal: 'human:owner',
+              scopes: ['owner'],
+              access_token: 'acc_static',
+              refresh_token: 'ref_static',
+              access_expires_in: 900,
+              refresh_expires_in: 86400,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url === 'https://box.tail1234.ts.net/imp/stores/default/api/auth/devices/dev_static_1') {
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+
+    const probe = await bridge.call('server.probe', { baseUrl: 'https://box.tail1234.ts.net/imp/' });
+    assert.equal(probe.status, 'ok');
+    if (probe.status !== 'ok') throw new Error('expected ok');
+    assert.equal(probe.baseUrl, 'https://box.tail1234.ts.net/imp');
+    assert.equal(probe.handshake.instance_id, INST_A);
+    assert.equal(probe.handshake.role, 'store');
+    assert.equal(probe.handshake.store_api_prefix, '/stores/default/api/v1');
+    assert.equal(probe.handshake.ui_version, '0.0.1-s6');
+    assert.equal(probe.handshake.asset_manifest_hash, '7952e520bfe03d24');
+    assert.equal(probe.handshake.base_path, '/imp');
+    assert.deepEqual(probe.handshake.oidc, {
+      issuer_url: 'https://idp.example.com',
+      client_id: 'imp-ios',
+      authorization_endpoint: 'https://idp.example.com/authorize',
+      start_endpoint: '/imp/stores/default/api/auth/oidc/start',
+      callback_endpoint: '/imp/stores/default/api/auth/oidc/callback',
+      exchange_endpoint: '/imp/stores/default/api/auth/oidc/exchange',
+    });
+
+    const exchanged = await bridge.call('pair.exchange', {
+      pairingId: PAIR_A,
+      baseUrl: 'https://box.tail1234.ts.net/imp',
+      expectedInstanceId: INST_A,
+      code: 'K7M4-P9Q2',
+      deviceLabel: 'iPhone',
+    });
+    assert.equal(exchanged.deviceId, 'dev_static_1');
+
+    // Save registry with store_api_prefix and verify disconnect hits /imp/stores/default/api/auth/devices/{id}.
+    await bridge.call('registry.save', {
+      registry: makeRegistry([
+        makeSavedInstance({
+          pairing_id: PAIR_A,
+          instance_id: INST_A,
+          base_url: 'https://box.tail1234.ts.net/imp',
+          handshake: {
+            protocol_version: 2,
+            min_protocol_version: 1,
+            ui_version: '0.0.1-s6',
+            auth_modes: ['device_pair'],
+            capabilities: ['auth.device', 'store.v1'],
+            role: 'store',
+            store_api_prefix: '/stores/default/api/v1',
+          },
+        }),
+      ]),
+    });
+    const disc = await bridge.call('instance.disconnect', { pairingId: PAIR_A, attemptServerRevoke: true });
+    assert.equal(disc.serverRevoked, true);
+    assert.deepEqual(calls, [
+      'GET https://box.tail1234.ts.net/imp/.well-known/impromptu',
+      'GET https://box.tail1234.ts.net/imp/stores/default/.well-known/impromptu',
+      'POST https://box.tail1234.ts.net/imp/stores/default/api/auth/pair/exchange',
+      'DELETE https://box.tail1234.ts.net/imp/stores/default/api/auth/devices/dev_static_1',
+    ]);
+
+    // 2. Multi-store StaticUiHost reads /config.json default_store when hello omits it.
+    const multiProbe = await probeServerHttp('https://multi.tail1234.ts.net', {
+      fetch: async (input) => {
+        const url = String(input);
+        if (url === 'https://multi.tail1234.ts.net/.well-known/impromptu') {
+          return new Response(
+            JSON.stringify({
+              service: 'impromptu',
+              role: 'ui',
+              protocol_version: 1,
+              min_protocol_version: 1,
+              ui_version: '1.0.0',
+              asset_manifest_hash: 'abcdef0123456789',
+              base_path: '',
+              stores: [
+                { id: 'alpha', url: '/stores/alpha', proxied: true },
+                { id: 'team-b', url: '/stores/team-b', proxied: true },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url === 'https://multi.tail1234.ts.net/config.json') {
+          return new Response(JSON.stringify({ default_store: 'team-b' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url === 'https://multi.tail1234.ts.net/stores/team-b/.well-known/impromptu') {
+          return new Response(
+            JSON.stringify({ ...storeHello, oidc: null }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+    assert.equal(multiProbe.status, 'ok');
+    if (multiProbe.status === 'ok') {
+      assert.equal(multiProbe.handshake.store_api_prefix, '/stores/team-b/api/v1');
+    }
+
+    // 3. Cross-origin-only stores[] & nested role="ui" & traversal store mount all fail closed (0 cross-origin fetches).
+    const crossCalls: string[] = [];
+    const crossOnly = await probeServerHttp('https://cdn.tail1234.ts.net', {
+      fetch: async (input) => {
+        const url = String(input);
+        crossCalls.push(url);
+        return new Response(
+          JSON.stringify({
+            service: 'impromptu',
+            role: 'ui',
+            protocol_version: 1,
+            min_protocol_version: 1,
+            ui_version: '1.0.0',
+            asset_manifest_hash: 'abcdef0123456789',
+            base_path: '',
+            stores: [{ id: 'remote', url: 'https://other.tail1234.ts.net', proxied: false }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      },
+    });
+    assert.equal(crossOnly.status, 'unreachable');
+    assert.deepEqual(crossCalls, ['https://cdn.tail1234.ts.net/.well-known/impromptu']);
+
+    const nestedLoop = await probeServerHttp('https://loop.tail1234.ts.net', {
+      fetch: async () =>
+        new Response(
+          JSON.stringify({
+            service: 'impromptu',
+            role: 'ui',
+            protocol_version: 1,
+            min_protocol_version: 1,
+            ui_version: '1.0.0',
+            asset_manifest_hash: 'abcdef0123456789',
+            base_path: '',
+            stores: [{ id: 'default', url: '/stores/default', proxied: true }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+    });
+    assert.equal(nestedLoop.status, 'unreachable');
+    if (nestedLoop.status === 'unreachable') {
+      assert.match(nestedLoop.error, /nested UI host/);
+    }
   });
 });

@@ -1,0 +1,11 @@
+name = "race_coord"
+version = "1.0.0"
+rpc_version = 1
+handshake = true
+scope = "store"
+cmd = ["bin/race-coord"]
+
+[capabilities]
+allow = ["events.observe", "events.emit", "tables"]
+emit_allow = ["race.*"]
+write_tables = ["race_rollups"]

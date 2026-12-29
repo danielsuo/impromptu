@@ -382,7 +382,7 @@ describe('M4-D <imp-canvas-annotator>, purity, LOC/bundle budgets, prod manifest
     assert.ok(frameRs.includes("prefix.strip_prefix('/').and_then(|s| s.strip_suffix('/'))"), 'validate_cap_prefix must handle "/" safely');
     assert.ok(frameRs.includes('pub fn resolve_request_origin_with'), 'resolve_request_origin_with must support proxy headers');
     assert.ok(frameRs.includes('async fn frame_http_routes_enforce_auth_csrf_csp_single_use_fetch_metadata_and_proxy'));
-    assert.ok(frameRs.includes('Mod+Shift+p') && frameRs.includes('Mod+Shift+f') && frameRs.includes('Mod+p') && frameRs.includes('Shift+F6'));
+    assert.ok(frameRs.includes('Mod+Comma') && frameRs.includes('Mod+Shift+p') && frameRs.includes('Mod+Shift+f') && frameRs.includes('Mod+p') && frameRs.includes('Shift+F6'));
     assert.ok(frameRs.includes("sendChord('prev','Mod+'+k)") && frameRs.includes('IS_MAC'), 'bootstrap must platform-gate Mod+1..9 forwarding');
     assert.ok(frameRs.includes("m.type==='host.chords'") && frameRs.includes('d.escapeChords'), 'bootstrap must accept dynamic escapeChords');
     assert.equal(FRAME_CHORDS.has('Mod+p'), true, 'FRAME_CHORDS missing Mod+p');

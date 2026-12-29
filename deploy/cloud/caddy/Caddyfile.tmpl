@@ -1,0 +1,58 @@
+# Impromptu Mode B Auto-TLS reverse proxy (specs/cloud.md §3.2, INV-CLOUD-05)
+# Port 80/tcp serves ACME HTTP-01 challenges and 308 HTTPS redirects only.
+# Zero plain-HTTP application fallback; URI query strings are stripped from logs.
+{
+  admin off
+  http_port 80
+  https_port 443
+  servers {
+    protocols h1 h2
+    trusted_proxies static 127.0.0.1/32
+  }
+}
+
+https://{{IMP_CADDY_HOST}} {
+  tls {
+    protocols tls1.2 tls1.3
+    {{IMP_CADDY_TLS_ISSUER}}
+  }
+
+  encode zstd gzip
+
+  @funnel header Tailscale-Funnel-Request *
+  respond @funnel 403
+
+  header {
+    Strict-Transport-Security "max-age=31536000"
+    Referrer-Policy "no-referrer"
+    X-Content-Type-Options "nosniff"
+    X-Frame-Options "DENY"
+    Cross-Origin-Opener-Policy "same-origin"
+    ?Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'"
+    -Server
+  }
+
+  reverse_proxy 127.0.0.1:7700 {
+    header_up X-Forwarded-Proto https
+    header_up X-Forwarded-For {remote_host}
+    header_up X-Forwarded-Host {host}
+    header_up -Tailscale-User-Login
+    header_up -Tailscale-User-Name
+    header_up -Tailscale-User-Profile-Pic
+    header_up -Tailscale-Headers-Info
+    header_up -Tailscale-Funnel-Request
+    flush_interval -1
+  }
+
+  log {
+    output stderr
+    format filter {
+      request>uri regexp "\?.*$" ""
+      request>headers>Cookie delete
+      request>headers>Authorization delete
+      request>headers>Referer delete
+      resp_headers>Set-Cookie delete
+      wrap json
+    }
+  }
+}

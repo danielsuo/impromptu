@@ -6,7 +6,8 @@ use super::super::plugin_compat_schema::{
 };
 use super::patch::generate_fixed_toml;
 use super::CompatPluginReport;
-use impromptu_core::plugin::{is_store_backend_plugin, validate_and_load_plugin_path, PluginManifest, PluginSpec, ToolDecl, CORE_PLUGIN_RPC_VERSION};
+use crate::runtime::plugin_fs::validate_and_load_plugin_path;
+use impromptu_core::plugin::{is_store_backend_plugin, PluginManifest, PluginSpec, ToolDecl, CORE_PLUGIN_RPC_VERSION};
 use impromptu_core::rpc::validate_schema_definition;
 use std::path::{Path, PathBuf};
 use toml_edit::{DocumentMut, Item};
@@ -78,7 +79,7 @@ fn check_manifest_versions_and_tables(
     findings: &mut Vec<CompatFinding>,
 ) -> Option<DocumentMut> {
     let doc_res: Result<DocumentMut, _> = raw.parse();
-    let manifest_res = impromptu_core::config::parse_config_str(Some("toml"), raw)
+    let manifest_res = impromptu_core::pkg::runtime::parse_config_str(Some("toml"), raw)
         .and_then(|v| serde_json::from_value::<PluginManifest>(v).map_err(|e| e.to_string()));
 
     if let Ok(ref m) = manifest_res {

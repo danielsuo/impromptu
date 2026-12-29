@@ -53,12 +53,12 @@ const HARNESS_HTML = `<!doctype html>
   <link rel="stylesheet" href="/ui/theme/themes/default.css">
   <link rel="stylesheet" href="/ui/theme/themes/terminal-one-dark.css">
   ${COMP_CSS.map((c) => `<link rel="stylesheet" href="/ui/components/${c}.css">`).join('\n  ')}
-  <link rel="stylesheet" href="/plugins/workbench/ui/topbar.css">
-  <link rel="stylesheet" href="/plugins/workbench/ui/bottombar.css">
-  <link rel="stylesheet" href="/plugins/models/ui/quota.css">
-  <link rel="stylesheet" href="/plugins/swarm/ui/feed.css">
-  <link rel="stylesheet" href="/plugins/swarm/ui/reactions.css">
-  <link rel="stylesheet" href="/plugins/swarm/ui/agents_pet.css">
+  <link rel="stylesheet" href="/packages/workbench/ui/topbar.css">
+  <link rel="stylesheet" href="/packages/workbench/ui/bottombar.css">
+  <link rel="stylesheet" href="/packages/models/ui/quota.css">
+  <link rel="stylesheet" href="/packages/swarm/ui/feed.css">
+  <link rel="stylesheet" href="/packages/swarm/ui/reactions.css">
+  <link rel="stylesheet" href="/packages/swarm/ui/agents_pet.css">
   <style>
     html[data-scheme='light'] { color-scheme: light; }
     html[data-scheme='dark'] { color-scheme: dark; }
@@ -116,10 +116,10 @@ const HARNESS_HTML = `<!doctype html>
     import { createMemoryTransport } from '@imp/core/transports/memory.js';
     import { createWidgetRegistry } from '@imp/core/widgets.js';
     import { setTheme } from '@imp/theme';
-    import { mountWorkbenchBottombar } from '/plugins/workbench/ui/bottombar.js';
-    import { mountWorkbenchTopbar } from '/plugins/workbench/ui/topbar.js';
-    import { defineModelsQuotaPill } from '/plugins/models/ui/quota_pill.js';
-    import { SWARM_AGENTS_PET_MANIFEST, createSwarmAgentsPetFactory } from '/plugins/swarm/ui/agents_pet.js';
+    import { mountWorkbenchBottombar } from '/packages/workbench/ui/bottombar.js';
+    import { mountWorkbenchTopbar } from '/packages/workbench/ui/topbar.js';
+    import { defineModelsQuotaPill } from '/packages/models/ui/quota_pill.js';
+    import { SWARM_AGENTS_PET_MANIFEST, createSwarmAgentsPetFactory } from '/packages/swarm/ui/agents_pet.js';
 
     defineModelsQuotaPill();
     const NOW = 1_760_000_000_000;
@@ -444,7 +444,7 @@ function resolveServedFile(urlPath: string): string | null {
   const distCandidate = clean
     .replace(/^ui\/(core|components|theme)\/([^/]+\.js)$/, 'ui/$1/dist/$2')
     .replace(/^ui\/core\/(host|webmcp|transports)\/([^/]+\.js)$/, 'ui/core/$1/dist/$2')
-    .replace(/^plugins\/([^/]+)\/ui\/([^/]+\.js)$/, 'plugins/$1/ui/dist/$2');
+    .replace(/^packages\/([^/]+)\/ui\/([^/]+\.js)$/, 'packages/$1/ui/dist/$2');
   for (const rel of [distCandidate, clean]) {
     const abs = join(REPO_ROOT, rel);
     if (abs.startsWith(REPO_ROOT) && existsSync(abs)) return abs;

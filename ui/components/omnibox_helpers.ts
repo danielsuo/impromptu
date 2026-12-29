@@ -1189,7 +1189,7 @@ export function syncOmniboxActionButton(
   }
 }
 
-/** Prevents primary pointer/mouse presses on a send button from stealing focus from a focused composer input. */
+/** Prevents primary pointer/mouse/touch presses on an active or disabled send button from blurring a focused composer input. */
 export function attachSendFocusGuard(
   btn: HTMLElement,
   getInput: () => HTMLElement | null,
@@ -1197,20 +1197,85 @@ export function attachSendFocusGuard(
   enabled?: () => boolean,
 ): () => boolean {
   let armedUntil = 0;
+  let disTouch: { id: number; x: number; y: number; hit: boolean } | null = null;
   const now = (): number => (typeof performance !== 'undefined' ? performance.now() : Date.now());
-  const onDown = (ev: Event): void => {
-    const btnIdx = (ev as MouseEvent).button;
+  const isDisabled = (): boolean =>
+    Boolean((btn as HTMLButtonElement).disabled)
+    || btn.hasAttribute('disabled')
+    || btn.getAttribute('aria-disabled') === 'true'
+    || (btn.getAttribute('aria-busy') === 'true' && (!enabled || enabled()));
+  const isInputFocused = (): boolean => {
     const inp = getInput();
-    if ((typeof btnIdx === 'number' && btnIdx > 0) || (enabled && !enabled()) || !inp) {
+    const ae = inp?.ownerDocument?.activeElement;
+    return Boolean(inp && ae && (ae === inp || inp.contains(ae)));
+  };
+  const isPrimary = (ev: Event): boolean => {
+    const b = (ev as MouseEvent).button;
+    return typeof b !== 'number' || b <= 0;
+  };
+  const parent = btn.parentElement;
+  const hitDisabledBtn = (ev: Event, pt?: { readonly clientX: number; readonly clientY: number }): boolean => {
+    const t = ev.target;
+    if (t === btn || (t != null && typeof (t as Node).nodeType === 'number' && btn.contains(t as Node))) return true;
+    if (parent && t !== parent) return false;
+    if (typeof btn.getBoundingClientRect !== 'function') return false;
+    const r = btn.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const x = pt ? pt.clientX : (ev as MouseEvent).clientX;
+    const y = pt ? pt.clientY : (ev as MouseEvent).clientY;
+    return typeof x === 'number' && typeof y === 'number' && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+  };
+  const onDown = (ev: Event): void => {
+    if (!isPrimary(ev)) {
       armedUntil = 0;
       return;
     }
-    const ae = inp.ownerDocument?.activeElement;
-    if (ae === inp || (ae && inp.contains(ae))) {
+    if (isDisabled()) {
+      armedUntil = 0;
+      if (isInputFocused() && ev.cancelable) ev.preventDefault();
+      return;
+    }
+    if (enabled && !enabled()) {
+      armedUntil = 0;
+      return;
+    }
+    if (isInputFocused()) {
       if (ev.cancelable) ev.preventDefault();
       armedUntil = now() + 5000;
     } else if (ev.type !== 'mousedown' || now() > armedUntil) {
       armedUntil = 0;
+    }
+  };
+  const onParentDown = (ev: Event): void => {
+    if (!isDisabled() || !isPrimary(ev) || !hitDisabledBtn(ev)) return;
+    armedUntil = 0;
+    if (isInputFocused() && ev.cancelable) ev.preventDefault();
+  };
+  const onTouchStart = (ev: Event): void => {
+    disTouch = null;
+    if (!isDisabled() || !isInputFocused()) return;
+    const te = ev as TouchEvent;
+    if (te.touches && te.touches.length > 1) return;
+    const pt = te.changedTouches?.[0] ?? te.touches?.[0];
+    if (pt) disTouch = { id: pt.identifier, x: pt.clientX, y: pt.clientY, hit: hitDisabledBtn(ev, pt) };
+  };
+  const onTouchEnd = (ev: Event): void => {
+    const dt = disTouch;
+    disTouch = null;
+    if (!isDisabled() || !isInputFocused()) return;
+    const list = (ev as TouchEvent).changedTouches;
+    let pt: Touch | undefined;
+    if (list) {
+      for (let i = 0; i < list.length; i++) {
+        if (!dt || list[i]!.identifier === dt.id) { pt = list[i]; break; }
+      }
+    }
+    const ok = dt
+      ? dt.hit && Boolean(pt && Math.hypot(pt.clientX - dt.x, pt.clientY - dt.y) <= 10)
+      : Boolean(pt && hitDisabledBtn(ev, pt));
+    if (ok) {
+      armedUntil = 0;
+      if (ev.cancelable) ev.preventDefault();
     }
   };
   btn.addEventListener('pointerdown', onDown, { signal });
@@ -1218,6 +1283,14 @@ export function attachSendFocusGuard(
   btn.addEventListener('pointerup', () => { if (armedUntil > 0) armedUntil = now() + 600; }, { passive: true, signal });
   btn.addEventListener('pointercancel', () => { armedUntil = 0; }, { passive: true, signal });
   btn.addEventListener('click', () => { if (armedUntil > 0) queueMicrotask(() => { armedUntil = 0; }); }, { capture: true, passive: true, signal });
+  const touchHost: EventTarget = parent ?? btn;
+  if (parent) {
+    parent.addEventListener('pointerdown', onParentDown, { capture: true, signal });
+    parent.addEventListener('mousedown', onParentDown, { capture: true, signal });
+  }
+  touchHost.addEventListener('touchstart', onTouchStart, { capture: true, passive: true, signal });
+  touchHost.addEventListener('touchend', onTouchEnd, { capture: true, signal });
+  touchHost.addEventListener('touchcancel', () => { disTouch = null; }, { capture: true, passive: true, signal });
   return () => {
     const ok = armedUntil > 0 && now() <= armedUntil;
     armedUntil = 0;

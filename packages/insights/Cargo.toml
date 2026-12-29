@@ -1,0 +1,46 @@
+[package]
+name = "impromptu_insights"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+autobins = false
+autotests = false
+
+[features]
+default = []
+store = ["dep:impromptu_store"]
+
+[[bin]]
+name = "impromptu-insights"
+path = "src/bin/insights.rs"
+
+[[test]]
+name = "insights_test"
+path = "tests/insights_test.rs"
+required-features = ["store"]
+
+[dependencies]
+dirs.workspace = true
+hex.workspace = true
+impromptu_core.workspace = true
+impromptu_store = { workspace = true, optional = true }
+nix.workspace = true
+process-wrap.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+walkdir.workspace = true
+
+[dev-dependencies]
+agent_test_common.workspace = true
+impromptu_store = { workspace = true, features = ["sqlite"] }
+impromptu_tape = { workspace = true, features = ["sqlite"] }
+impromptu_turn.workspace = true
+schemars.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

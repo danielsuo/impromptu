@@ -53,10 +53,13 @@ SHARED_MOBILE_PREFIXES = (
 SHARED_MOBILE_FILES = frozenset({
     "mobile/tsconfig.json",
 })
-# Embedded Rust Store + UI server paths compiled into `libimpromptu_mobile.a`
-# for iOS (requiring a full iOS TestFlight rebuild + matching OTA bundle).
+# Embedded Rust core/Store/UI paths compiled into `libimpromptu_mobile.a` (and
+# its `demo` runtime verified in `ios.yml`), requiring a full iOS TestFlight
+# rebuild + matching OTA bundle.
 IOS_EMBEDDED_RUST_PREFIXES = (
-    "plugins/store/",
+    "core/",
+    "packages/insights/",
+    "packages/store/",
     "store/",
     "ui/src/",
     "ui/embedded_assets/",
@@ -91,6 +94,7 @@ UI_BUNDLE_PREFIXES = (
     "ui/static/",
     "ui/dist/",
     "ui/scripts/",
+    "ui/tools/",
 )
 UI_BUNDLE_FILES = frozenset({
     ".github/workflows/ui-bundle.yml",
@@ -362,7 +366,7 @@ def _is_ios_embedded_rust_path(clean: str) -> bool:
   for prefix in IOS_EMBEDDED_RUST_PREFIXES:
     if clean.startswith(prefix):
       rest = clean[len(prefix) :].split("/")
-      if prefix == "plugins/store/" and rest[0] in ("ui", "assets"):
+      if prefix == "packages/store/" and rest[0] in ("ui", "assets"):
         return False
       return not _is_doc_or_test_subpath(rest)
   return False
@@ -383,14 +387,14 @@ def _is_ui_only_path(clean: str) -> bool:
     return leaf.rsplit(".", 1)[1].lower() in _UI_ROOT_EXTS
   if (
       len(segs) >= 4
-      and segs[0] == "plugins"
+      and segs[0] == "packages"
       and _PLUGIN_ID_RE.fullmatch(segs[1])
       and segs[2] in ("ui", "assets")
   ):
     return not _is_doc_or_test_subpath(segs[3:])
   if (
       len(segs) == 3
-      and segs[0] == "plugins"
+      and segs[0] == "packages"
       and _PLUGIN_ID_RE.fullmatch(segs[1])
       and segs[1] != "store"
       and segs[2] == "plugin.toml"

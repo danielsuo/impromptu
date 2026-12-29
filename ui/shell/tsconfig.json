@@ -2,9 +2,15 @@
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
     "noEmit": true
   },
   "include": [
-    "./shell_boot.ts"
+    "./shell_boot.ts",
+    "./store_http_client.ts",
+    "./direct_store_transport.ts",
+    "./direct_store_boot.ts",
+    "./webmcp_server.ts"
   ]
 }

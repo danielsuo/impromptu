@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "provider": "claude",
+  "plugin": "claude",
+  "preset": null,
+  "binary": "claude",
+  "config_key": "binary_path",
+  "cli_version": "2.1.42",
+  "version_output": "2.1.42 (Claude Code)",
+  "provider_home": "claude",
+  "provider_home_env": "CLAUDE_CONFIG_DIR",
+  "cases": [
+    {
+      "id": "claude_loopback_ansi_osc8_pkce",
+      "mode": "loopback",
+      "action": "login",
+      "headless": true,
+      "expected_args": ["auth", "login"],
+      "redirect_host": "localhost",
+      "redirect_path": "/callback",
+      "state": "CLAUDE_STATE_FIXTURE_0123456789",
+      "stdout_lines": [
+        "\u001b[1;36mClaude Code\u001b[0m v2.1.42 — signing in (browser unavailable)",
+        "debug access_token=FIXTURE_SCRUB_CLAUDE_TOK",
+        "Browser did not open? Visit \u001b]8;;https://claude.ai/oauth/authorize\u0007\u001b[4mhttps://claude.ai/oauth/authorize?client_id=fixture-claude&response_type=code&redirect_uri=http%3A%2F%2Flocalhost%3A{PORT}%2Fcallback&scope=user%3Ainference&code_challenge=FIXTURE_PKCE_CHALLENGE_ABCDEF&code_challenge_method=S256&state=CLAUDE_STATE_FIXTURE_0123456789\u001b[0m\u001b]8;;\u0007"
+      ],
+      "stderr_lines": [],
+      "expected_url": "https://claude.ai/oauth/authorize?client_id=fixture-claude&response_type=code&redirect_uri=http%3A%2F%2Flocalhost%3A{PORT}%2Fcallback&scope=user%3Ainference&code_challenge=FIXTURE_PKCE_CHALLENGE_ABCDEF&code_challenge_method=S256&state=CLAUDE_STATE_FIXTURE_0123456789",
+      "must_scrub": ["FIXTURE_SCRUB_CLAUDE_TOK", "CLAUDE_STATE_FIXTURE_0123456789"]
+    },
+    {
+      "id": "claude_oob_stdin_bracketed_url",
+      "mode": "oob",
+      "action": "login",
+      "headless": true,
+      "expected_args": ["auth", "login"],
+      "stdout_lines": [
+        "\u001b[33mNo local browser detected.\u001b[0m",
+        "Open <https://claude.ai/oauth/authorize?client_id=fixture-claude&response_type=code&redirect_uri=https%3A%2F%2Fconsole.anthropic.com%2Foauth%2Fcode%2Fcallback&code_challenge=FIXTURE_PKCE_OOB&code_challenge_method=S256> in your browser.",
+        "Paste code here if prompted >"
+      ],
+      "stderr_lines": [],
+      "expected_url": "https://claude.ai/oauth/authorize?client_id=fixture-claude&response_type=code&redirect_uri=https%3A%2F%2Fconsole.anthropic.com%2Foauth%2Fcode%2Fcallback&code_challenge=FIXTURE_PKCE_OOB&code_challenge_method=S256",
+      "oob_code": "CLAUDE_OOB_FIXTURE_CODE_42",
+      "must_scrub": ["CLAUDE_OOB_FIXTURE_CODE_42"]
+    },
+    {
+      "id": "claude_error_banner",
+      "mode": "error",
+      "action": "login",
+      "headless": true,
+      "expected_args": ["auth", "login"],
+      "exit_code": 2,
+      "stdout_lines": [],
+      "stderr_lines": [
+        "\u001b[31merror: authentication endpoint temporarily unavailable (exit 2)\u001b[0m",
+        "refresh_token=FIXTURE_SCRUB_CLAUDE_ERR"
+      ],
+      "expected_output_contains": "authentication endpoint temporarily unavailable",
+      "must_scrub": ["FIXTURE_SCRUB_CLAUDE_ERR"]
+    }
+  ]
+}

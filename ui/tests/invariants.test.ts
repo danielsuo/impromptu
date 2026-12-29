@@ -25,7 +25,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const UI_DIR = resolve(TEST_DIR, '..');
 const REPO_DIR = resolve(UI_DIR, '..');
-const PLUGINS_DIR = join(REPO_DIR, 'plugins');
+const PLUGINS_DIR = join(REPO_DIR, 'packages');
 
 const SKIP_DIRS = new Set(['dist', 'tests', '__tests__', 'gallery', 'node_modules', 'target']);
 
@@ -138,10 +138,10 @@ function readTs(rel: string): string {
 // Frozen legacy exceptions for compact nested sub-scrollers that predate this suite
 // (do NOT add new entries here; give new scrollers overscroll-behavior + -webkit-overflow-scrolling).
 const LEGACY_SCROLLER_MISSING_TOUCH = new Set([
-  'plugins/swarm/ui/activity_preview.css::.swarm-activity-details',
-  'plugins/swarm/ui/feed.css::.swarm-aux-pre',
-  'plugins/swarm/ui/reactions.css::.swarm-rx-tabs',
-  'plugins/workbench/ui/feedback.css::.imp-wb-fb-tools',
+  'packages/swarm/ui/activity_preview.css::.swarm-activity-details',
+  'packages/swarm/ui/feed.css::.swarm-aux-pre',
+  'packages/swarm/ui/reactions.css::.swarm-rx-tabs',
+  'packages/workbench/ui/feedback.css::.imp-wb-fb-tools',
   'ui/components/error_boundary.css::.imp-eb-stack',
   'ui/components/omnibox.css::.imp-omnibox-input > pre',
   'ui/components/omnibox.css::.imp-omnibox-list',
@@ -150,8 +150,8 @@ const LEGACY_SCROLLER_MISSING_TOUCH = new Set([
 ]);
 
 const LEGACY_SCROLLER_MISSING_OVERSCROLL = new Set([
-  'plugins/swarm/ui/activity_preview.css::.swarm-activity-details',
-  'plugins/swarm/ui/feed.css::.swarm-aux-pre',
+  'packages/swarm/ui/activity_preview.css::.swarm-activity-details',
+  'packages/swarm/ui/feed.css::.swarm-aux-pre',
   'ui/components/error_boundary.css::.imp-eb-stack',
   'ui/components/omnibox.css::.imp-omnibox-input > pre',
   'ui/components/plot.css::.tw',
@@ -167,7 +167,7 @@ const INHERITING_SCROLLER_MODIFIERS = new Set([
 // Only the shared gesture primitive and canvas feedback annotator may register non-passive listeners.
 const ALLOWED_NON_PASSIVE_TS = new Set([
   'ui/core/gesture.ts',
-  'plugins/workbench/ui/feedback.ts',
+  'packages/workbench/ui/feedback.ts',
 ]);
 
 describe('UI static & pure-Node invariants (write-protected)', () => {
@@ -175,8 +175,8 @@ describe('UI static & pure-Node invariants (write-protected)', () => {
   let hadHtmlElement = false;
 
   before(() => {
-    assert.ok(ALL_CSS_FILES.length >= 50, `expected dynamic CSS scan across ui/ and plugins/*/ui/, got ${ALL_CSS_FILES.length}`);
-    assert.ok(ALL_TS_FILES.length >= 80, `expected dynamic TS scan across ui/ and plugins/*/ui/, got ${ALL_TS_FILES.length}`);
+    assert.ok(ALL_CSS_FILES.length >= 50, `expected dynamic CSS scan across ui/ and packages/*/ui/, got ${ALL_CSS_FILES.length}`);
+    assert.ok(ALL_TS_FILES.length >= 80, `expected dynamic TS scan across ui/ and packages/*/ui/, got ${ALL_TS_FILES.length}`);
     assert.ok(PLUGIN_UI_DIRS.length >= 3, `expected >= 3 plugin UI roots, got ${PLUGIN_UI_DIRS.length}`);
 
     const g = globalThis as Record<string, unknown>;
@@ -248,7 +248,7 @@ describe('UI static & pure-Node invariants (write-protected)', () => {
 
     const shellCss = readCss('ui/components/shell.css');
     assert.match(shellCss, /overscroll-behavior\s*:\s*contain\b/, 'ui/components/shell.css must set overscroll-behavior: contain');
-    assert.match(readCss('plugins/workbench/ui/shell.css'), /overflow\s*:\s*clip\b/, 'workbench shell must clip root overflow so chrome stays pinned during bounce');
+    assert.match(readCss('packages/workbench/ui/shell.css'), /overflow\s*:\s*clip\b/, 'workbench shell must clip root overflow so chrome stays pinned during bounce');
 
     const scrollCss = readCss('ui/components/scroll.css');
     const scrollRules = extractCssRules(scrollCss);
@@ -327,7 +327,7 @@ describe('UI static & pure-Node invariants (write-protected)', () => {
       if (!hasAutofocus) continue;
       assert.equal(
         rel,
-        'plugins/swarm/ui/thread.ts',
+        'packages/swarm/ui/thread.ts',
         `${rel} sets autofocus; only the non-editable thread <aside> container may carry it`,
       );
       assert.match(ts, /createElement\('aside'\)[\s\S]{0,160}tabIndex\s*=\s*-1[\s\S]{0,80}setAttribute\('autofocus'/);
@@ -349,15 +349,15 @@ describe('UI static & pure-Node invariants (write-protected)', () => {
     assert.equal(helpers.shouldSuppressAutoFocus({ innerWidth: 1440, matchMedia: () => ({ matches: false }) }), false);
 
     assert.match(readTs('ui/core/focus.ts'), /\bsetFocusRestoreGuard\b/);
-    for (const rel of ['ui/components/omnibox.ts', 'ui/components/composer.ts', 'plugins/workbench/ui/shell.ts']) {
+    for (const rel of ['ui/components/omnibox.ts', 'ui/components/composer.ts', 'packages/workbench/ui/shell.ts']) {
       assert.match(readTs(rel), /\binstallComposerFocusRestoreGuard\s*\(\s*\)/, `${rel} must install the composer focus-restore guard`);
     }
     for (const rel of [
       'ui/components/nav_stack.ts',
-      'plugins/swarm/ui/bus.ts',
-      'plugins/swarm/ui/thread.ts',
-      'plugins/swarm/ui/channel_crud.ts',
-      'plugins/workbench/ui/shell.ts',
+      'packages/swarm/ui/bus.ts',
+      'packages/swarm/ui/thread.ts',
+      'packages/swarm/ui/channel_crud.ts',
+      'packages/workbench/ui/shell.ts',
     ]) {
       assert.match(readTs(rel), /\bshouldSuppressAutoFocus\s*\(/, `${rel} must gate navigation/restore focus with shouldSuppressAutoFocus`);
     }
@@ -420,7 +420,7 @@ describe('UI static & pure-Node invariants (write-protected)', () => {
     const scroll = (await import('../components/dist/scroll.js')) as { BOTTOM_THRESHOLD_PX: number };
     assert.equal(scroll.BOTTOM_THRESHOLD_PX, 24);
 
-    const graph = (await import('../../plugins/swarm/ui/dist/graph.js')) as {
+    const graph = (await import('../../packages/swarm/ui/dist/graph.js')) as {
       visibleAboutRefs: (
         msg: { id: string; body: string; replyTo: string | null; rootId: string | null; about: readonly string[] },
         knowledge?: ReadonlyMap<string, unknown>,
@@ -454,10 +454,10 @@ describe('UI static & pure-Node invariants (write-protected)', () => {
     );
     assert.deepEqual(refs, ['task-55', 'kn-000123', 'goal-4', 'node-doc-1']);
 
-    const msgBodyTs = readTs('plugins/swarm/ui/message_body.ts');
+    const msgBodyTs = readTs('packages/swarm/ui/message_body.ts');
     assert.match(msgBodyTs, /\bvisibleAboutRefs\s*\(/, 'message_body.ts must filter trailing about chips through visibleAboutRefs');
     assert.doesNotMatch(msgBodyTs, /\bmsg\.about\.(?:map|forEach|filter)\b/, 'message_body.ts must not iterate raw msg.about directly');
-    for (const rel of ['plugins/swarm/ui/feed.ts', 'plugins/swarm/ui/thread.ts']) {
+    for (const rel of ['packages/swarm/ui/feed.ts', 'packages/swarm/ui/thread.ts']) {
       assert.doesNotMatch(readTs(rel), /\bmsg\.about\b/, `${rel} must not bypass visibleAboutRefs with raw msg.about`);
     }
   });
@@ -547,9 +547,9 @@ describe('UI static & pure-Node invariants (write-protected)', () => {
 
     for (const rel of [
       'ui/components/scroll.ts',
-      'plugins/swarm/ui/activity_preview.ts',
-      'plugins/swarm/ui/feed.ts',
-      'plugins/swarm/ui/thread.ts',
+      'packages/swarm/ui/activity_preview.ts',
+      'packages/swarm/ui/feed.ts',
+      'packages/swarm/ui/thread.ts',
     ]) {
       assert.doesNotMatch(readTs(rel), /\.replaceChildren\(\s*\)/, `${rel} must update in place rather than calling replaceChildren()`);
     }

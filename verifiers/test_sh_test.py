@@ -121,7 +121,7 @@ class TestShUiAssetsRootTest(unittest.TestCase):
         self.incompat_stale / "ui/core/host/dist/client.js", _STALE_CORE
     )
     _write(
-        self.incompat_stale / "plugins/demo/ui/dist/index.js", _STALE_PLUGIN
+        self.incompat_stale / "packages/demo/ui/dist/index.js", _STALE_PLUGIN
     )
     _write(self.staged_dir / "ui/core/host/dist/client.js", _CANDIDATE_CORE)
 
@@ -136,17 +136,17 @@ class TestShUiAssetsRootTest(unittest.TestCase):
     )
     _write(self.ws / "ui/src/lib.rs", "")
     _write(self.ws / "ui/core/host/dist/client.js", _CANDIDATE_CORE)
-    _write(self.ws / "plugins/demo/ui/dist/index.js", _CANDIDATE_PLUGIN)
+    _write(self.ws / "packages/demo/ui/dist/index.js", _CANDIDATE_PLUGIN)
     _write(self.ws / "ui/tests/invariants.test.ts", "// stub\n")
     _write(self.ws / "ui/tests/invariants_cdp.test.ts", "// stub\n")
     _write(self.ws / "ui/tests/s2a_state_perf.test.ts", "// stub\n")
     _write(self.ws / "ui/tests/multitab_budget_cdp.test.ts", "// stub\n")
     _write(
         self.ws
-        / "plugins/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts",
+        / "packages/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts",
         "// stub\n",
     )
-    _write(self.ws / "plugins/demo/ui/tests/demo_cdp.test.ts", "// stub\n")
+    _write(self.ws / "packages/demo/ui/tests/demo_cdp.test.ts", "// stub\n")
 
     _write(
         self.ws / "verifiers/doctor.sh",
@@ -203,14 +203,14 @@ class TestShUiAssetsRootTest(unittest.TestCase):
         'case "${target}" in\n'
         "  ui/tests/invariants.test.ts|ui/tests/multitab_budget_cdp.test.ts"
         "|ui/tests/s2a_state_perf.test.ts"
-        "|plugins/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts)\n"
+        "|packages/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts)\n"
         '    check_asset "${assets_root}/ui/core/host/dist/client.js"'
         ' "CANDIDATE_ASSET_V2"\n'
         "    ;;\n"
-        "  plugins/demo/ui/tests/demo_cdp.test.ts)\n"
+        "  packages/demo/ui/tests/demo_cdp.test.ts)\n"
         '    check_asset "${assets_root}/ui/core/host/dist/client.js"'
         ' "CANDIDATE_ASSET_V2"\n'
-        '    check_asset "${assets_root}/plugins/demo/ui/dist/index.js"'
+        '    check_asset "${assets_root}/packages/demo/ui/dist/index.js"'
         ' "CANDIDATE_PLUGIN_V2"\n'
         "    ;;\n"
         "esac\n",
@@ -229,12 +229,12 @@ class TestShUiAssetsRootTest(unittest.TestCase):
         'elif [[ "${sub}" == "run" ]]; then\n'
         '  case "$*" in\n'
         '    *"--help"*)\n'
-        "      printf '  %s\\n' run emit serve repl ui plugin\n"
+        "      printf '  %s\\n' run emit serve repl ui pkg\n"
         "      ;;\n"
-        '    *"plugin schema"*)\n'
+        '    *"pkg schema"*)\n'
         '      printf \'{"ok":true}\\n\'\n'
         "      ;;\n"
-        '    *"plugin compat"*)\n'
+        '    *"pkg compat"*)\n'
         '      printf \'{"ok":true,"schema_compatible":true}\\n\'\n'
         "      ;;\n"
         "  esac\n"
@@ -342,8 +342,8 @@ class TestShUiAssetsRootTest(unittest.TestCase):
         "ui/tests/invariants_cdp.test.ts",
         "ui/tests/s2a_state_perf.test.ts",
         "ui/tests/multitab_budget_cdp.test.ts",
-        "plugins/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts",
-        "plugins/demo/ui/tests/demo_cdp.test.ts",
+        "packages/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts",
+        "packages/demo/ui/tests/demo_cdp.test.ts",
     }
     for label, ambient in (
         ("empty_stale", self.empty_stale),
@@ -355,7 +355,7 @@ class TestShUiAssetsRootTest(unittest.TestCase):
             [
                 "--ui",
                 "--changed-file",
-                "plugins/demo/ui/index.ts",
+                "packages/demo/ui/index.ts",
                 "--changed-file",
                 "ui/tests/invariants_cdp.test.ts",
             ],
@@ -384,8 +384,8 @@ class TestShUiAssetsRootTest(unittest.TestCase):
             "ui/tests/invariants_cdp.test.ts",
             "ui/tests/s2a_state_perf.test.ts",
             "ui/tests/multitab_budget_cdp.test.ts",
-            "plugins/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts",
-            "plugins/demo/ui/tests/demo_cdp.test.ts",
+            "packages/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts",
+            "packages/demo/ui/tests/demo_cdp.test.ts",
         },
     )
     self._assert_cargo_unset(rows)
@@ -401,7 +401,7 @@ class TestShUiAssetsRootTest(unittest.TestCase):
             "ui/tests/invariants.test.ts",
             "ui/tests/s2a_state_perf.test.ts",
             "ui/tests/multitab_budget_cdp.test.ts",
-            "plugins/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts",
+            "packages/workbench/ui/tests/s9_instant_loads_perf_cdp.test.ts",
         },
     )
     self._assert_cargo_unset(rows)

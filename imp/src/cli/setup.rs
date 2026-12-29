@@ -10,10 +10,11 @@ pub use crate::cli::setup_tailscale::{
 };
 
 use crate::cli::setup_tailscale::run_tailscale_subcommand;
+use crate::cli::setup_wizard::{run_guided_setup, GuidedSetupOpts};
 use crate::cli::OutputFormat;
 use crate::widgets::UiBackend;
-use clap::Subcommand;
-use impromptu_core::config::write_file_atomic;
+use clap::{Args, Subcommand};
+use crate::runtime::write_file_atomic;
 use impromptu_store::{is_memory_target, is_remote_store_target};
 use serde::Serialize;
 use std::ffi::{OsStr, OsString};
@@ -31,6 +32,33 @@ const LAUNCHD_PLIST_NAME: &str = "dev.impromptu.server.plist";
 pub(crate) const LOOPBACK_BIND: &str = "127.0.0.1";
 
 static INIT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
+pub struct SetupArgs {
+    #[command(subcommand)]
+    pub command: Option<SetupCommand>,
+    /// Local UI TCP port (defaults to `[ui].port` in config.toml or 7700).
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+    pub port: Option<u16>,
+    /// Phone-reachable server base URL (e.g. `https://host.tail.ts.net` or `http://192.168.1.20:7700`).
+    #[arg(long, value_name = "URL")]
+    pub url: Option<String>,
+    /// Skip interactive prompts (never silently binds LAN or emits a loopback phone QR).
+    #[arg(long = "non-interactive")]
+    pub non_interactive: bool,
+    /// Return immediately after printing the pairing QR/code instead of waiting for redemption on a TTY.
+    #[arg(long = "no-wait")]
+    pub no_wait: bool,
+    /// Force rendering the QR code even when stdout is not a TTY, offline, or loopback-only.
+    #[arg(long)]
+    pub qr: bool,
+    /// Print planned actions without writing files, modifying Tailscale, or minting a pairing offer.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Print machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
 
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum SetupCommand {
@@ -205,7 +233,7 @@ impl SetupEnv {
             .ok_or_else(|| format!("HOME is unset; cannot determine {context}"))
     }
 
-    /// Matches `impromptu_core::config::default_config_path()`: `XDG_CONFIG_HOME` when set,
+    /// Matches `crate::runtime::default_config_path()`: `XDG_CONFIG_HOME` when set,
     /// otherwise `~/Library/Application Support` on macOS and `~/.config` on Linux.
     pub(crate) fn config_base_dir(&self) -> Result<PathBuf, String> {
         if let Some(ref xdg) = self.xdg_config_home {
@@ -361,7 +389,7 @@ pub struct ServiceUninstallReport {
     pub warnings: Vec<String>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct ExistingConfigHints {
     pub store_path: Option<String>,
     pub ui_bind: Option<String>,
@@ -825,13 +853,14 @@ pub fn render_systemd_unit(
     let path_s = service_path_env(ServicePlatform::Linux, imp_bin);
     let exec_start = [
         format_systemd_arg(bin_s),
-        "ui".to_string(),
+        "up".to_string(),
+        "--supervised".to_string(),
         "--config".to_string(),
         format_systemd_arg(cfg_s),
         "--store".to_string(),
         format_systemd_arg(store_s),
-        "--bind".to_string(),
-        LOOPBACK_BIND.to_string(),
+        "--data-dir".to_string(),
+        format_systemd_arg(state_s),
         "--port".to_string(),
         port.to_string(),
     ]
@@ -843,7 +872,7 @@ pub fn render_systemd_unit(
     Ok(format!(
         "# Managed by `imp setup service` (re-run safely to update).\n\
          [Unit]\n\
-         Description=Impromptu local server (embedded UI and SQLite Store)\n\
+         Description=Impromptu supervised triad (state, ui, and lead agent)\n\
          After=network.target\n\
          \n\
          [Service]\n\
@@ -904,13 +933,14 @@ pub fn render_launchd_plist(
   <key>ProgramArguments</key>
   <array>
     <string>{bin_s}</string>
-    <string>ui</string>
+    <string>up</string>
+    <string>--supervised</string>
     <string>--config</string>
     <string>{cfg_s}</string>
     <string>--store</string>
     <string>{store_s}</string>
-    <string>--bind</string>
-    <string>{LOOPBACK_BIND}</string>
+    <string>--data-dir</string>
+    <string>{state_s}</string>
     <string>--port</string>
     <string>{port}</string>
   </array>
@@ -1567,6 +1597,35 @@ pub(crate) fn print_json<T: Serialize>(value: &T) -> Result<(), String> {
         "{}",
         serde_json::to_string_pretty(value).map_err(|e| e.to_string())?
     );
+    Ok(())
+}
+
+pub async fn run_setup_args(
+    args: &SetupArgs,
+    cfg: Option<&Path>,
+    store: Option<&Path>,
+    principal: Option<&str>,
+    fmt: OutputFormat,
+    ui: Option<&dyn UiBackend>,
+) -> Result<(), String> {
+    if let Some(ref cmd) = args.command {
+        return run_setup_command(cmd, cfg, store, principal, fmt, ui).await;
+    }
+    let mut env = SetupEnv::from_process()?;
+    env.has_env_ui_token |= ui.is_some_and(UiBackend::has_env_auth_token);
+    let as_json = args.json || fmt == OutputFormat::Json;
+    run_guided_setup(
+        &env,
+        GuidedSetupOpts {
+            args,
+            cfg,
+            store,
+            principal,
+            as_json,
+        },
+        ui,
+    )
+    .await?;
     Ok(())
 }
 

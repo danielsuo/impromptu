@@ -1,0 +1,1615 @@
+// Behavioral & contract tests for Cloud C6 (specs/cloud.md, INV-CLOUD-07, T-CLOUD-13, T-CLOUD-14).
+
+import assert from 'node:assert/strict';
+import { createDecipheriv, createECDH, createHmac } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { registerHooks } from 'node:module';
+import { dirname, extname, resolve } from 'node:path';
+import { describe, it } from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const THIS_DIR = dirname(fileURLToPath(import.meta.url));
+const WB_UI = resolve(THIS_DIR, '..');
+const REPO_ROOT = resolve(WB_UI, '..', '..', '..');
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === '@imp/theme') {
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/theme/index.ts')).href, context);
+    }
+    if (specifier.startsWith('@imp/core/')) {
+      const sub = specifier.slice('@imp/core/'.length).replace(/\.js$/, '');
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/core', `${sub}.ts`)).href, context);
+    }
+    if (specifier.startsWith('@imp/components/')) {
+      const sub = specifier.slice('@imp/components/'.length).replace(/\.js$/, '');
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/components', `${sub}.ts`)).href, context);
+    }
+    if (specifier.startsWith('.') && context.parentURL?.startsWith('file:')) {
+      const base = specifier.endsWith('.js') ? specifier.slice(0, -3) : !extname(specifier) ? specifier : '';
+      if (base) {
+        const candidate = resolve(dirname(fileURLToPath(context.parentURL)), `${base}.ts`);
+        if (existsSync(candidate)) return nextResolve(pathToFileURL(candidate).href, context);
+      }
+    }
+    return nextResolve(specifier, context);
+  },
+});
+
+const g = globalThis as Record<string, unknown>;
+if (typeof g['HTMLElement'] === 'undefined') {
+  g['HTMLElement'] = class HTMLElement {};
+}
+if (typeof g['customElements'] === 'undefined') {
+  const reg = new Map<string, unknown>();
+  g['customElements'] = {
+    get: (n: string) => reg.get(n),
+    define: (n: string, c: unknown) => { reg.set(n, c); },
+  };
+}
+if (typeof g['CustomEvent'] === 'undefined') {
+  g['CustomEvent'] = class CustomEvent extends Event {
+    readonly detail: unknown;
+    constructor(type: string, init?: { bubbles?: boolean; composed?: boolean; detail?: unknown }) {
+      super(type, init);
+      this.detail = init?.detail;
+    }
+  };
+}
+
+type Listener = (ev: Record<string, unknown>) => void;
+
+class FakeClassList {
+  private readonly set = new Set<string>();
+  syncFrom(raw: string): void {
+    this.set.clear();
+    for (const c of raw.split(/\s+/)) if (c) this.set.add(c);
+  }
+  toString(): string { return [...this.set].join(' '); }
+  add(...cls: string[]): void { for (const c of cls) if (c) this.set.add(c); }
+  remove(...cls: string[]): void { for (const c of cls) this.set.delete(c); }
+  contains(c: string): boolean { return this.set.has(c); }
+  toggle(c: string, force?: boolean): boolean {
+    const next = force ?? !this.set.has(c);
+    if (next) this.set.add(c); else this.set.delete(c);
+    return next;
+  }
+}
+
+const camelToKebab = (s: string): string => s.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`);
+const kebabToCamel = (s: string): string => s.replace(/-([a-z])/g, (_m, c: string) => c.toUpperCase());
+
+class FakeElement {
+  readonly tagName: string;
+  readonly localName: string;
+  readonly ownerDocument: FakeDocument;
+  readonly classList = new FakeClassList();
+  readonly dataset: Record<string, string> = {};
+  readonly attrs = new Map<string, string>();
+  readonly style: Record<string, unknown> = {
+    setProperty: () => {},
+    removeProperty: () => {},
+    getPropertyValue: () => '',
+  };
+  children: FakeElement[] = [];
+  parentNode: FakeElement | null = null;
+  private _text = '';
+  private readonly listeners = new Map<string, Array<{ fn: Listener; once: boolean }>>();
+
+  id = '';
+  hidden = false;
+  disabled = false;
+  checked = false;
+  open = false;
+  value: unknown = '';
+  type = '';
+  size = '';
+  variant = '';
+  tone = '';
+  title = '';
+  description = '';
+  confirmLabel = '';
+  cancelLabel = '';
+  reversibility = '';
+  requireMatch = '';
+  requireTrusted = false;
+  intent: unknown = null;
+  onConfirm: (() => unknown) | null = null;
+  onCancel: (() => void) | null = null;
+  options: unknown[] = [];
+  placeholder = '';
+  href = '';
+  target = '';
+  rel = '';
+  side = '';
+  modal = false;
+  dismissible = false;
+  label = '';
+  format: string | undefined;
+  min = 0;
+  max = 100;
+  warnAt: number | undefined;
+  dangerAt: number | undefined;
+  detents: number[] = [];
+  activeDetent = 0;
+  private _decisionResolve: ((ok: boolean) => void) | null = null;
+
+  waitForDecision(): Promise<boolean> {
+    return new Promise<boolean>((r) => { this._decisionResolve = r; });
+  }
+  resolveDecision(ok: boolean): void {
+    const r = this._decisionResolve;
+    this._decisionResolve = null;
+    r?.(ok);
+  }
+
+  constructor(tag: string, doc: FakeDocument) {
+    this.localName = tag.toLowerCase();
+    this.tagName = tag.toUpperCase();
+    this.ownerDocument = doc;
+  }
+
+  get className(): string { return this.classList.toString(); }
+  set className(v: string) { this.classList.syncFrom(v); }
+  get isConnected(): boolean {
+    let cur: FakeElement | null = this;
+    while (cur) {
+      if (cur === this.ownerDocument.body || cur === this.ownerDocument.documentElement) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+  get textContent(): string {
+    if (this.children.length === 0) return this._text;
+    return this._text + this.children.map((c) => c.textContent).join('');
+  }
+  set textContent(v: string | null) {
+    this._text = v ?? '';
+    this.children = [];
+  }
+  setAttribute(k: string, v: string): void {
+    this.attrs.set(k, String(v));
+    if (k.startsWith('data-')) this.dataset[kebabToCamel(k.slice(5))] = String(v);
+    if (k === 'id') this.id = String(v);
+    if (k === 'class') this.className = String(v);
+  }
+  getAttribute(k: string): string | null {
+    if (k.startsWith('data-')) {
+      const dv = this.dataset[kebabToCamel(k.slice(5))];
+      if (dv !== undefined) return dv;
+    }
+    return this.attrs.get(k) ?? null;
+  }
+  hasAttribute(k: string): boolean { return this.getAttribute(k) !== null; }
+  removeAttribute(k: string): void {
+    this.attrs.delete(k);
+    if (k.startsWith('data-')) delete this.dataset[kebabToCamel(k.slice(5))];
+  }
+  toggleAttribute(k: string, force?: boolean): boolean {
+    const next = force ?? !this.hasAttribute(k);
+    if (next) this.setAttribute(k, ''); else this.removeAttribute(k);
+    return next;
+  }
+  append(...nodes: Array<FakeElement | string>): void {
+    for (const n of nodes) {
+      if (typeof n === 'string') { this._text += n; continue; }
+      n.remove();
+      n.parentNode = this;
+      this.children.push(n);
+    }
+  }
+  appendChild(node: FakeElement): FakeElement {
+    this.append(node);
+    return node;
+  }
+  insertBefore(node: FakeElement, ref: FakeElement | null): FakeElement {
+    node.remove();
+    node.parentNode = this;
+    const idx = ref ? this.children.indexOf(ref) : -1;
+    if (idx >= 0) this.children.splice(idx, 0, node);
+    else this.children.push(node);
+    return node;
+  }
+  prepend(...nodes: FakeElement[]): void {
+    for (let i = nodes.length - 1; i >= 0; i--) {
+      const n = nodes[i]!;
+      n.remove();
+      n.parentNode = this;
+      this.children.unshift(n);
+    }
+  }
+  replaceChildren(...nodes: Array<FakeElement | string>): void {
+    for (const c of this.children) c.parentNode = null;
+    this.children = [];
+    this._text = '';
+    this.append(...nodes);
+  }
+  replaceWith(next: FakeElement): void {
+    const p = this.parentNode;
+    if (!p) return;
+    const idx = p.children.indexOf(this);
+    if (idx < 0) return;
+    next.remove();
+    this.parentNode = null;
+    next.parentNode = p;
+    p.children[idx] = next;
+  }
+  remove(): void {
+    const p = this.parentNode;
+    if (!p) return;
+    const idx = p.children.indexOf(this);
+    if (idx >= 0) p.children.splice(idx, 1);
+    this.parentNode = null;
+  }
+  contains(other: FakeElement | null): boolean {
+    let cur = other;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+  closest(): FakeElement | null { return null; }
+  focus(): void { this.ownerDocument.activeElement = this; }
+  getBoundingClientRect() { return { top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 }; }
+  addEventListener(type: string, fn: Listener, opts?: { once?: boolean; signal?: AbortSignal }): void {
+    if (opts?.signal?.aborted) return;
+    const list = this.listeners.get(type) ?? [];
+    list.push({ fn, once: Boolean(opts?.once) });
+    this.listeners.set(type, list);
+    opts?.signal?.addEventListener('abort', () => this.removeEventListener(type, fn), { once: true });
+  }
+  removeEventListener(type: string, fn: Listener): void {
+    const list = this.listeners.get(type);
+    if (!list) return;
+    this.listeners.set(type, list.filter((e) => e.fn !== fn));
+  }
+  dispatchEvent(ev: Record<string, unknown> | Event): boolean {
+    const type = String((ev as { type: string }).type);
+    const list = [...(this.listeners.get(type) ?? [])];
+    for (const entry of list) {
+      if (entry.once) this.removeEventListener(type, entry.fn);
+      entry.fn(ev as Record<string, unknown>);
+    }
+    return true;
+  }
+  click(): void {
+    this.dispatchEvent({ type: 'click', target: this, preventDefault: () => {}, stopPropagation: () => {} });
+    if (this.localName === 'imp-button' && !this.disabled) {
+      this.dispatchEvent({
+        type: 'imp-action',
+        target: this,
+        detail: { id: this.dataset['action'] ?? 'button', modality: 'virtual' },
+        preventDefault: () => {},
+        stopPropagation: () => {},
+      });
+    }
+  }
+  private matchesSimple(sel: string): boolean {
+    const s = sel.trim();
+    if (!s) return false;
+    const m = s.match(/^([a-z0-9-]+)?(?:\.([a-z0-9_-]+))?(?:\[([a-z0-9-]+)(?:="([^"]*)")?\])?$/i);
+    if (!m) return false;
+    const [, tag, cls, attr, val] = m;
+    if (tag && this.localName !== tag.toLowerCase()) return false;
+    if (cls && !this.classList.contains(cls)) return false;
+    if (attr) {
+      const got = this.getAttribute(attr);
+      if (got === null) return false;
+      if (val !== undefined && got !== val) return false;
+    }
+    return true;
+  }
+  querySelectorAll(sel: string): FakeElement[] {
+    const out: FakeElement[] = [];
+    if (sel.startsWith(':scope > ')) {
+      const sub = sel.slice(9).trim();
+      for (const c of this.children) if (c.matchesSimple(sub)) out.push(c);
+      return out;
+    }
+    const parts = sel.split(',').map((p) => p.trim()).filter(Boolean);
+    const walk = (node: FakeElement): void => {
+      for (const c of node.children) {
+        if (parts.some((p) => c.matchesSimple(p))) out.push(c);
+        walk(c);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel: string): FakeElement | null {
+    return this.querySelectorAll(sel)[0] ?? null;
+  }
+  allDatasetAttrs(): string {
+    return Object.entries(this.dataset).map(([k, v]) => `data-${camelToKebab(k)}=${v}`).join(' ');
+  }
+}
+
+class FakeDocument {
+  readonly documentElement: FakeElement;
+  readonly body: FakeElement;
+  readonly head: FakeElement;
+  activeElement: FakeElement | null = null;
+  adoptedStyleSheets: unknown[] = [];
+  defaultView: Record<string, unknown>;
+  constructor() {
+    this.documentElement = new FakeElement('html', this);
+    this.head = new FakeElement('head', this);
+    this.body = new FakeElement('body', this);
+    this.documentElement.append(this.head, this.body);
+    this.defaultView = {
+      CSSStyleSheet: class { css = ''; replaceSync(s: string) { this.css = s; } },
+    };
+  }
+  createElement(tag: string): FakeElement { return new FakeElement(tag, this); }
+  querySelector(sel: string): FakeElement | null { return this.documentElement.querySelector(sel); }
+  querySelectorAll(sel: string): FakeElement[] { return this.documentElement.querySelectorAll(sel); }
+  getElementById(id: string): FakeElement | null {
+    return findAll(this.documentElement, (e) => e.id === id)[0] ?? null;
+  }
+  addEventListener(): void {}
+  removeEventListener(): void {}
+}
+
+const findAll = (root: FakeElement, pred: (el: FakeElement) => boolean): FakeElement[] => {
+  const out: FakeElement[] = [];
+  const walk = (n: FakeElement): void => {
+    for (const c of n.children) {
+      if (pred(c)) out.push(c);
+      walk(c);
+    }
+  };
+  walk(root);
+  return out;
+};
+const byPart = (root: FakeElement, part: string): FakeElement | undefined =>
+  findAll(root, (e) => e.dataset['part'] === part)[0];
+const byAction = (root: FakeElement, action: string): FakeElement | undefined =>
+  findAll(root, (e) => e.dataset['action'] === action)[0];
+const flush = (ms = 10): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+const [
+  { sha256HexCanonicalJson },
+  launcher,
+  cloudSettings,
+  provMod,
+  omniboxMod,
+  settingsMod,
+  dsMod,
+  { createImpClient },
+] = await Promise.all([
+  import('@imp/core/commands'),
+  import('../cloud_launcher.ts'),
+  import('../cloud_launcher.ts'),
+  import('../provider_onboarding.ts'),
+  import('../omnibox.ts'),
+  import('../settings.ts'),
+  import('../direct_store.ts'),
+  import('@imp/core/host/client'),
+]);
+
+type CloudManifest = import('../cloud_launcher.ts').CloudManifest;
+type CloudHealthSnapshot = import('../cloud_launcher.ts').CloudHealthSnapshot;
+type CloudSettingsApi = import('../cloud_launcher.ts').CloudSettingsApi;
+type CloudSseEvent = import('../cloud_launcher.ts').CloudSseEvent;
+type MirrorStatus = import('../cloud_launcher.ts').MirrorStatus;
+type MigrationStatus = import('../cloud_launcher.ts').MigrationStatus;
+type OneWayApprovalMeta = import('../cloud_launcher.ts').OneWayApprovalMeta;
+type ConfirmIntent = import('@imp/core/doors').ConfirmIntent;
+type HostSealEnvelope = import('../provider_onboarding.ts').HostSealEnvelope;
+type ProviderSetupReport = import('../provider_onboarding.ts').ProviderSetupReport;
+
+// Independent Node crypto RFC 9180 HPKE Base opener (DHKEM(P-256, HKDF-SHA256), HKDF-SHA256, AES-256-GCM).
+function openHpkeWithNodeCrypto(
+  ecdh: ReturnType<typeof createECDH>,
+  env: HostSealEnvelope,
+  aad: Buffer,
+): Buffer {
+  const ver = Buffer.from('HPKE-v1', 'ascii');
+  const kemSuite = Buffer.from([0x4b, 0x45, 0x4d, 0x00, 0x10]);
+  const suite = Buffer.from([0x48, 0x50, 0x4b, 0x45, 0x00, 0x10, 0x00, 0x01, 0x00, 0x02]);
+  const lExtract = (sid: Buffer, salt: Buffer, label: string, ikm: Buffer): Buffer =>
+    createHmac('sha256', salt.length > 0 ? salt : Buffer.alloc(32))
+      .update(Buffer.concat([ver, sid, Buffer.from(label, 'ascii'), ikm]))
+      .digest();
+  const lExpand = (sid: Buffer, prk: Buffer, label: string, info: Buffer, len: number): Buffer => {
+    const lb = Buffer.alloc(2);
+    lb.writeUInt16BE(len, 0);
+    const labeled = Buffer.concat([lb, ver, sid, Buffer.from(label, 'ascii'), info, Buffer.from([1])]);
+    return createHmac('sha256', prk).update(labeled).digest().subarray(0, len);
+  };
+  const enc = Buffer.from(env.enc_b64, 'base64url');
+  const pkRm = ecdh.getPublicKey(undefined, 'uncompressed');
+  const dh = ecdh.computeSecret(enc);
+  const eaePrk = lExtract(kemSuite, Buffer.alloc(0), 'eae_prk', dh);
+  const shared = lExpand(kemSuite, eaePrk, 'shared_secret', Buffer.concat([enc, pkRm]), 32);
+  const pskIdHash = lExtract(suite, Buffer.alloc(0), 'psk_id_hash', Buffer.alloc(0));
+  const infoHash = lExtract(suite, Buffer.alloc(0), 'info_hash', Buffer.from('imp-host-seal-v1', 'ascii'));
+  const ksCtx = Buffer.concat([Buffer.from([0x00]), pskIdHash, infoHash]);
+  const secret = lExtract(suite, shared, 'secret', Buffer.alloc(0));
+  const key = lExpand(suite, secret, 'key', ksCtx, 32);
+  const nonce = lExpand(suite, secret, 'base_nonce', ksCtx, 12);
+  const rawCt = Buffer.from(env.ciphertext_b64, 'base64url');
+  const ct = rawCt.subarray(0, rawCt.length - 16);
+  const tag = rawCt.subarray(rawCt.length - 16);
+  const dec = createDecipheriv('aes-256-gcm', key, nonce);
+  dec.setAAD(aad);
+  dec.setAuthTag(tag);
+  return Buffer.concat([dec.update(ct), dec.final()]);
+}
+
+const MIB = 1024 * 1024;
+const makeHealth = (over: Partial<CloudHealthSnapshot> = {}): CloudHealthSnapshot => ({
+  schema_version: 1,
+  full_metrics: true,
+  sampled_at_utc: '2026-12-28T04:00:00Z',
+  backend: 'postgres',
+  cloud_provider: 'gcp',
+  connect_mode: 'tailscale',
+  ingress_mode: 'tailscale',
+  postgres_mode: 'local',
+  postgres_pool: { schema: 'public', scope: 'default', max_connections: 12, statement_cache_capacity: 64, listen: true },
+  free_tier_expires_months: 12,
+  free_tier_expiry: {
+    expires_months: 12,
+    days_remaining: 18,
+    notice_active: true,
+    dismissible: true,
+    dismissed: false,
+  },
+  mem_total_bytes: 1024 * MIB,
+  mem_available_bytes: 512 * MIB,
+  mem_used_bytes: 512 * MIB,
+  swap_total_bytes: 2304 * MIB,
+  swap_free_bytes: 2048 * MIB,
+  swap_used_bytes: 256 * MIB,
+  zram_active: true,
+  swapfile_active: true,
+  disk_total_bytes: 30 * 1024 * MIB,
+  disk_free_bytes: 20 * 1024 * MIB,
+  disk_used_bytes: 10 * 1024 * MIB,
+  egress_month: '2026-12',
+  egress_used_bytes: 920 * MIB,
+  egress_cap_bytes: 1024 * MIB,
+  egress_warning_bytes: 750 * MIB,
+  egress_conserve_bytes: 900 * MIB,
+  egress_state: 'conserve',
+  egress_conserve_enabled: true,
+  egress_conserve_active: true,
+  reboot_required: true,
+  last_backup_utc: '2026-12-28T02:00:00Z',
+  ...over,
+});
+
+const DIGEST = 'sha256:6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b';
+const makeMirror = (over: Partial<MirrorStatus> = {}): MirrorStatus => ({
+  schema_version: 1,
+  mirror_id: 'mir_9f3c2a1b',
+  phase: 'caught_up',
+  source: { kind: 'sqlite', uri: 'sqlite:///var/lib/impromptu/store.db', store_uid: 'suid_1', head_seq: 48210 },
+  target: { kind: 'https', uri: 'https://imp.example.ts.net', head_seq: 48210 },
+  snapshot_progress_pct: 100,
+  lag_events: 0,
+  lag_ms: 0,
+  bytes_synced: 184549376,
+  include_blobs: true,
+  redact_secrets: false,
+  cutover_eligible: true,
+  counts: { active_nodes: 12480, deleted_nodes: 312, edges: 18920, table_rows: 4215, blobs: 94 },
+  parity: {
+    algorithm: 'imp-state-parity-v1',
+    verified_at_seq: 48210,
+    source_digest: DIGEST,
+    target_digest: DIGEST,
+    match: true,
+    mismatch_sections: [],
+    sections: {
+      nodes: 'sha256:1111',
+      node_tags: 'sha256:2222',
+      edges: 'sha256:3333',
+      tables: 'sha256:4444',
+      blobs: 'sha256:5555',
+      policy: 'sha256:6666',
+      ac_protocol: 'sha256:7777',
+    },
+  },
+  last_error: null,
+  ...over,
+});
+
+describe('Cloud C6 — Workbench & Demo Cloud UI (T-CLOUD-13, T-CLOUD-14)', () => {
+  it('1. matches deploy/cloud/manifest.json and builds strictly secret-free AWS/GCP/Azure URLs (T-CLOUD-13)', () => {
+    const disk = JSON.parse(readFileSync(resolve(REPO_ROOT, 'deploy/cloud/manifest.json'), 'utf8')) as Record<string, unknown>;
+    assert.equal(launcher.DEFAULT_CLOUD_MANIFEST.schema_version, disk['schema_version']);
+    assert.equal(launcher.DEFAULT_CLOUD_MANIFEST.release_tag, disk['release_tag']);
+    assert.equal(launcher.DEFAULT_CLOUD_MANIFEST.eligibility_disclaimer, disk['eligibility_disclaimer']);
+    assert.deepEqual(launcher.DEFAULT_CLOUD_MANIFEST.connect_modes, disk['connect_modes']);
+    assert.deepEqual(launcher.DEFAULT_CLOUD_MANIFEST.providers, disk['providers']);
+
+    const parsed = launcher.parseCloudManifest(disk);
+    const fakeTsKey = ['tskey', 'auth', 'TESTFAKE01'].join('-');
+    const fakeDsn = ['postgres', '://user:PASSFAKE99@db.example:5432/imp'].join('');
+    const fakePair = 'PAIRTOK_FAKE_999';
+    const fakeApiKey = ['sk', 'testfake00001'].join('-');
+    const fakePw = 'RDS_PASS_FAKE_99';
+
+    for (const id of launcher.CLOUD_PROVIDER_ORDER) {
+      const prov = parsed.providers[id];
+      for (const region of prov.regions) {
+        for (const pg of prov.postgres_modes) {
+          for (const mode of ['tailscale', 'pairing'] as const) {
+            const url = launcher.buildCloudLaunchUrl(parsed, id, {
+              region,
+              postgresMode: pg.id,
+              connectMode: mode,
+              extraParams: {
+                TailscaleAuthKey: fakeTsKey,
+                tailscale_auth_key: fakeTsKey,
+                tailscaleAuthKey: fakeTsKey,
+                RdsMasterPassword: fakePw,
+                postgresAdminPassword: fakePw,
+                database_url: fakeDsn,
+                DATABASE_URL: fakeDsn,
+                pair: fakePair,
+                token: fakePair,
+                api_key: fakeApiKey,
+                BudgetAlertEmail: 'alice@example.com',
+                TailscaleHostname: 'imp-box',
+                DomainName: fakeTsKey, // secret-like value in non-secret param must be dropped
+              },
+            });
+            assert.ok(url.startsWith('https://'));
+            for (const needle of [fakeTsKey, fakeDsn, 'PASSFAKE99', fakePair, fakeApiKey, fakePw, 'alice@example.com', 'TailscaleAuthKey', 'RdsMasterPassword', 'database_url', 'pair=']) {
+              assert.equal(url.includes(needle), false, `${id} URL leaked ${needle}: ${url}`);
+              assert.equal(decodeURIComponent(url).includes(needle), false, `${id} decoded URL leaked ${needle}`);
+            }
+            if (id === 'aws') {
+              assert.ok(url.includes(`region=${region}`));
+              assert.ok(url.includes(`param_PostgresMode=${pg.id}`));
+              assert.ok(url.includes('param_TailscaleHostname=imp-box'));
+              assert.equal(url.includes('param_DomainName='), false);
+            }
+          }
+        }
+      }
+    }
+
+    // Tampered manifest templates fail closed.
+    const tamper = (patch: Partial<CloudManifest['providers']['aws']>): CloudManifest => ({
+      ...parsed,
+      providers: { ...parsed.providers, aws: { ...parsed.providers.aws, ...patch } },
+    });
+    assert.throws(() => launcher.buildCloudLaunchUrl(tamper({ launch_url_template: 'http://console.aws.amazon.com/cloudformation/home' }), 'aws'));
+    assert.throws(() => launcher.buildCloudLaunchUrl(tamper({ launch_url_template: 'https://user:pw@console.aws.amazon.com/cloudformation/home' }), 'aws'));
+    assert.throws(() => launcher.buildCloudLaunchUrl(tamper({ launch_url_template: 'https://evil.example/cloudformation/home' }), 'aws'));
+    assert.throws(() => launcher.buildCloudLaunchUrl(tamper({ launch_url_template: 'https://console.aws.amazon.com/cfn?x={TailscaleAuthKey}' }), 'aws'));
+    assert.throws(() => launcher.buildCloudLaunchUrl(tamper({ launch_url_template: `https://console.aws.amazon.com/cfn#/q?param_TailscaleAuthKey=${fakeTsKey}` }), 'aws'));
+    assert.throws(() => launcher.buildCloudLaunchUrl(tamper({ launch_url_template: 'https://console.aws.amazon.com/cfn#/q?pair=abc' }), 'aws'));
+    assert.throws(() => launcher.buildCloudLaunchUrl(tamper({ template_url: 'https://bucket.example/t.yaml?token=xyz' }), 'aws'));
+
+    // Even if manifest lies and sets secret: false on TailscaleAuthKey, it is never emitted.
+    const lying = tamper({
+      parameters: {
+        ...parsed.providers.aws.parameters,
+        TailscaleAuthKey: { type: 'string', secret: false, url_param: 'param_TailscaleAuthKey' },
+      },
+    });
+    const safeUrl = launcher.buildCloudLaunchUrl(lying, 'aws', { extraParams: { TailscaleAuthKey: 'plainval' } });
+    assert.equal(safeUrl.includes('plainval'), false);
+    assert.equal(safeUrl.includes('TailscaleAuthKey'), false);
+
+    // parseCloudTargetInput & redactCloudUri.
+    const pA = launcher.parseCloudTargetInput('https://imp.tail123.ts.net/');
+    assert.deepEqual(pA, { ok: true, value: { kind: 'https', targetUrl: 'https://imp.tail123.ts.net', displayUrl: 'https://imp.tail123.ts.net' } });
+    const pB = launcher.parseCloudTargetInput(`https://cloud.example/?pair=${fakePair}#frag`);
+    assert.equal(pB.ok, true);
+    if (pB.ok) {
+      assert.equal(pB.value.targetUrl, 'https://cloud.example');
+      assert.equal(pB.value.displayUrl, 'https://cloud.example');
+      assert.equal(pB.value.pairingToken, fakePair);
+    }
+    assert.equal(launcher.parseCloudTargetInput('http://cloud.example').ok, false);
+    assert.equal(launcher.parseCloudTargetInput('https://user:pw@cloud.example').ok, false);
+    assert.equal(launcher.parseCloudTargetInput(fakeDsn).ok, false);
+    const pPg = launcher.parseCloudTargetInput(fakeDsn, { allowPostgresDsn: true });
+    assert.equal(pPg.ok, true);
+    if (pPg.ok) assert.equal(pPg.value.displayUrl.includes('PASSFAKE99'), false);
+  });
+
+  it('2. renders Welcome/Demo chrome and 4-step <imp-drawer> with 0 raw dialog/select and 0 external demo requests (T-CLOUD-13)', async () => {
+    const fdoc = new FakeDocument();
+    const topbar = fdoc.createElement('div');
+    const topRight = fdoc.createElement('div');
+    topRight.className = 'imp-wb-topbar-right';
+    topbar.append(topRight);
+    const views = fdoc.createElement('div');
+    fdoc.body.append(topbar, views);
+
+    let fetchCalls = 0;
+    let demoStarts = 0;
+    let demoResets = 0;
+    let launcherOpens = 0;
+    const prevFetch = g['fetch'];
+    const prevLs = g['localStorage'];
+    let lsWrites = 0;
+    g['fetch'] = async () => { fetchCalls++; throw new Error('unexpected network'); };
+    g['localStorage'] = { setItem: () => { lsWrites++; }, getItem: () => null, removeItem: () => {} };
+    try {
+      launcher.mountCloudWelcomeChrome({
+        topbarHost: topbar as unknown as HTMLElement,
+        viewsHost: views as unknown as HTMLElement,
+        showWelcome: true,
+        onTryDemo: () => { demoStarts++; },
+        onResetDemo: () => { demoResets++; },
+        onOpenCloudLauncher: () => { launcherOpens++; },
+      });
+      const welcome = byPart(views, 'cloud-welcome-card')!;
+      assert.ok(welcome);
+      assert.equal(byAction(welcome, 'try-demo')?.textContent, 'Try Demo');
+      assert.equal(byAction(welcome, 'open-cloud-launcher')?.textContent, 'Set up on Cloud (Free Tier)');
+      assert.equal(fetchCalls, 0);
+
+      byAction(welcome, 'try-demo')!.click();
+      assert.equal(demoStarts, 1);
+      assert.equal(welcome.hidden, true);
+      const pill = byPart(topRight, 'demo-cloud-pill')!;
+      assert.ok(pill);
+      assert.ok(pill.textContent.includes('Demo \u00b7 Set up on Cloud (Free Tier)'));
+      byAction(pill, 'reset-demo')!.click();
+      assert.equal(demoResets, 1);
+      byAction(pill, 'open-cloud-launcher')!.click();
+      assert.equal(launcherOpens, 1);
+
+      const openedUrls: string[] = [];
+      const drw = launcher.mountCloudLauncherDrawer(fdoc.body as unknown as HTMLElement, {
+        demoMode: true,
+        providerStatuses: [{ id: 'claude', label: 'Claude', verified: true }],
+        onOpenExternal: (u) => openedUrls.push(u),
+      });
+      drw.open(1);
+      assert.equal(drw.isOpen(), true);
+      assert.equal(fetchCalls, 0, 'demo drawer must make 0 external requests on open');
+      const el = drw.element as unknown as FakeElement;
+      assert.equal(el.localName, 'imp-drawer');
+      assert.equal(el.querySelectorAll('dialog, select, option').length, 0, '0 raw dialog/select/option');
+
+      const cards = findAll(el, (n) => n.dataset['part'] === 'cloud-provider-card');
+      assert.deepEqual(cards.map((c) => c.dataset['provider']), ['aws', 'gcp', 'azure']);
+      const awsCard = cards[0]!;
+      const awsPg = byPart(awsCard, 'cloud-postgres-select')!;
+      awsPg.value = 'rds';
+      awsPg.dispatchEvent({ type: 'imp-change' });
+      const awsReg = byPart(awsCard, 'cloud-region-select')!;
+      awsReg.value = 'us-west-2';
+      awsReg.dispatchEvent({ type: 'imp-change' });
+      const awsLink = byPart(awsCard, 'cloud-launch-link')!;
+      assert.equal(awsLink.rel, 'noopener noreferrer');
+      assert.equal(awsLink.target, '_blank');
+      assert.ok(awsLink.href.includes('region=us-west-2'));
+      assert.ok(awsLink.href.includes('param_PostgresMode=rds'));
+      assert.equal(byPart(awsCard, 'tailscale-hint')!.hidden, false);
+      findAll(awsCard, (n) => n.dataset['mode'] === 'pairing')[0]!.click();
+      assert.equal(byPart(awsCard, 'tailscale-hint')!.hidden, true);
+      assert.equal(byPart(awsCard, 'pairing-hint')!.hidden, false);
+
+      // Step 2 demo mode: CORS/PNA error falls back to direct new-tab handoff without echoing token in DOM text.
+      drw.setStep(2);
+      const pairTok = 'DEMO_PAIR_SECRET_77';
+      const inp = byPart(el, 'cloud-target-input')!;
+      assert.equal(inp.type, 'password');
+      inp.value = `https://imp.private.ts.net/?pair=${pairTok}`;
+      byAction(el, 'connect-cloud-target')!.click();
+      await flush(20);
+      assert.equal(byPart(el, 'cloud-connect-status')?.dataset['phase'], 'cors_fallback');
+      assert.equal(el.textContent.includes(pairTok), false);
+      assert.equal(String(byPart(el, 'cloud-target-input')?.value).includes(pairTok), false);
+      byAction(el, 'handoff-cloud-instance')!.click();
+      assert.equal(openedUrls[0], `https://imp.private.ts.net/?pair=${pairTok}`);
+
+      // Step 3: provider tiles + Verified badge + Skip for now.
+      drw.setStep(3);
+      const tiles = findAll(el, (n) => n.dataset['part'] === 'cloud-auth-tile');
+      assert.deepEqual(tiles.map((t) => t.dataset['provider']), ['claude', 'codex', 'agy', 'gemini', 'more']);
+      assert.equal(byPart(tiles[0]!, 'cloud-auth-badge')?.textContent, 'Verified');
+      assert.equal(byPart(tiles[0]!, 'cloud-auth-badge')?.tone, 'ok');
+      byAction(el, 'skip-cloud-providers')!.click();
+      assert.equal(drw.getStep(), 4);
+      const openLink = byPart(el, 'open-cloud-workbench')!;
+      assert.equal(openLink.href, 'https://imp.private.ts.net/');
+      assert.equal(openLink.rel, 'noopener noreferrer');
+      assert.equal(lsWrites, 0, 'zero localStorage writes');
+      drw.dispose();
+    } finally {
+      g['fetch'] = prevFetch;
+      g['localStorage'] = prevLs;
+    }
+  });
+
+  it('3. polls Step 2 readiness in live mode, scrubs pairing token on connect/error, stops on close, and keeps Step 3 transfer unchecked', async () => {
+    const fdoc = new FakeDocument();
+    let probes = 0;
+    let connectedTok = '';
+    const pairTok = 'LIVE_PAIR_TOK_42';
+    const drw = launcher.mountCloudLauncherDrawer(fdoc.body as unknown as HTMLElement, {
+      pollIntervalMs: 25,
+      api: {
+        async probeTarget(targetUrl) {
+          probes++;
+          return {
+            target_url: targetUrl,
+            ready: probes >= 2,
+            readyz_status: probes >= 2 ? 200 : 503,
+            hello_status: probes >= 2 ? 200 : 503,
+            store_ok: probes >= 2,
+            instance_id: 'inst_abc',
+            store_uid: 'suid_abc',
+          };
+        },
+        async connectTarget(req) {
+          connectedTok = req.pairing_token ?? '';
+          return {
+            target_url: req.target_url,
+            instance_id: 'inst_abc',
+            store_uid: 'suid_abc',
+            secret_key: 'cloud_target_inst_abc',
+            connected_at_utc: '2026-12-28T04:00:00Z',
+          };
+        },
+        async startInlineMirror() {
+          return { phase: 'caught_up', snapshotProgressPct: 100, lagEvents: 0, parityMatch: true, cutoverEligible: true };
+        },
+      },
+    });
+    const el = drw.element as unknown as FakeElement;
+    drw.open(2);
+    byPart(el, 'cloud-target-input')!.value = `https://imp.live.ts.net/?pair=${pairTok}`;
+    byAction(el, 'connect-cloud-target')!.click();
+    assert.ok(byPart(el, 'cloud-connect-status')?.textContent.includes('Waiting for TLS & PostgreSQL'));
+    await flush(80);
+    assert.equal(probes, 2);
+    assert.equal(connectedTok, pairTok);
+    assert.equal(byPart(el, 'cloud-connect-status')?.dataset['phase'], 'ready');
+    assert.equal(el.textContent.includes(pairTok), false);
+
+    drw.setStep(3);
+    assert.equal(drw.isTransferSecretsSelected(), false);
+    assert.equal(byPart(el, 'transfer-secrets-toggle')?.checked, false);
+
+    drw.setStep(4);
+    byAction(el, 'mirror-migrate-local')!.click();
+    await flush(20);
+    assert.equal(byPart(el, 'cloud-inline-parity-badge')?.textContent, 'SHA-256 Parity Verified');
+    drw.dispose();
+
+    // Error echoing pairing token is scrubbed & close() stops polling.
+    let errProbes = 0;
+    const drwErr = launcher.mountCloudLauncherDrawer(fdoc.body as unknown as HTMLElement, {
+      pollIntervalMs: 25,
+      api: {
+        async probeTarget(u) {
+          errProbes++;
+          return { target_url: u, ready: true, readyz_status: 200, hello_status: 200, store_ok: true };
+        },
+        async connectTarget() {
+          throw new Error(`bad token ${pairTok} on ?pair=${pairTok}`);
+        },
+      },
+    });
+    const errEl = drwErr.element as unknown as FakeElement;
+    drwErr.open(2);
+    byPart(errEl, 'cloud-target-input')!.value = `https://imp.err.ts.net/?pair=${pairTok}`;
+    byAction(errEl, 'connect-cloud-target')!.click();
+    await flush(20);
+    assert.equal(errProbes, 1);
+    assert.equal(errEl.textContent.includes(pairTok), false);
+    drwErr.dispose();
+
+    let slowProbes = 0;
+    const drwSlow = launcher.mountCloudLauncherDrawer(fdoc.body as unknown as HTMLElement, {
+      pollIntervalMs: 25,
+      api: {
+        async probeTarget(u) {
+          slowProbes++;
+          return { target_url: u, ready: false, readyz_status: 503, hello_status: 503, store_ok: false };
+        },
+        async connectTarget() { throw new Error('unreachable'); },
+      },
+    });
+    const slowEl = drwSlow.element as unknown as FakeElement;
+    drwSlow.open(2);
+    byPart(slowEl, 'cloud-target-input')!.value = 'https://imp.slow.ts.net';
+    byAction(slowEl, 'connect-cloud-target')!.click();
+    await flush(10);
+    drwSlow.close();
+    const afterClose = slowProbes;
+    await flush(70);
+    assert.equal(slowProbes, afterClose, 'polling must stop immediately on close()');
+    drwSlow.dispose();
+  });
+
+  it('4. renders health/egress meters, gates Cutover & OneWay <imp-confirm-gate> with params_sha256, streams SSE, and supports Rollback (T-CLOUD-13)', async () => {
+    // Pure eligibility matrix.
+    assert.equal(cloudSettings.evaluateCutoverEligibility(makeMirror()).eligible, true);
+    assert.equal(cloudSettings.evaluateCutoverEligibility(makeMirror({ lag_events: 3 })).eligible, false);
+    assert.equal(cloudSettings.evaluateCutoverEligibility(makeMirror({ parity: { ...makeMirror().parity!, match: false, mismatch_sections: ['blobs'] } })).eligible, false);
+    assert.equal(cloudSettings.evaluateCutoverEligibility(makeMirror({ parity: { ...makeMirror().parity!, verified_at_seq: 48209 } })).eligible, false);
+    assert.equal(cloudSettings.evaluateCutoverEligibility(makeMirror({ redact_secrets: true })).eligible, false);
+    assert.equal(cloudSettings.evaluateCutoverEligibility(makeMirror({ include_blobs: false })).eligible, false);
+    assert.equal(cloudSettings.evaluateCutoverEligibility(makeMirror({ last_error: 'boom' })).eligible, false);
+    assert.equal(cloudSettings.evaluateCutoverEligibility(makeMirror({ phase: 'tailing' })).eligible, false);
+    assert.equal(cloudSettings.evaluateCutoverEligibility(makeMirror({ cutover_eligible: false })).eligible, false);
+
+    const fdoc = new FakeDocument();
+    const host = fdoc.createElement('div');
+    const gate = fdoc.createElement('imp-confirm-gate');
+    fdoc.body.append(host, gate);
+    const ac = new AbortController();
+
+    let curHealth = makeHealth();
+    let curMirror: MirrorStatus | null = makeMirror({ lag_events: 3, lag_ms: 1200, phase: 'tailing', cutover_eligible: false });
+    let curMig: MigrationStatus | null = null;
+    let sseEmit: ((ev: CloudSseEvent) => void) | null = null;
+    let sseClosed = false;
+    const patches: unknown[] = [];
+    const cutovers: Array<{ params: unknown; approval: OneWayApprovalMeta }> = [];
+    const rollbacks: Array<{ params: unknown; approval: OneWayApprovalMeta }> = [];
+    const starts: Array<{ params: unknown; approval: OneWayApprovalMeta }> = [];
+
+    const api: CloudSettingsApi = {
+      async getHealth() { return curHealth; },
+      async patchHealth(req) {
+        patches.push(req);
+        curHealth = {
+          ...curHealth,
+          ...(req.egress_conserve_enabled !== undefined ? { egress_conserve_enabled: req.egress_conserve_enabled } : {}),
+          ...(req.dismiss_free_tier_notice ? { free_tier_expiry: { ...curHealth.free_tier_expiry!, dismissed: true, notice_active: false } } : {}),
+        };
+        return curHealth;
+      },
+      async probeTarget(u) { return { target_url: u, ready: true, readyz_status: 200, hello_status: 200, store_ok: true, instance_id: 'inst_1', store_uid: 'suid_1' }; },
+      async connectTarget(req) { return { target_url: req.target_url, instance_id: 'inst_1', store_uid: 'suid_1', secret_key: 'k', connected_at_utc: '2026-12-28T04:00:00Z' }; },
+      async getMirrorStatus() { return curMirror; },
+      async startMirror(params, approval) { starts.push({ params, approval }); return curMirror!; },
+      async stopMirror() { curMirror = { ...curMirror!, phase: 'stopped', cutover_eligible: false }; return curMirror; },
+      async getMigrationStatus() { return curMig; },
+      async planMigration() {
+        return {
+          ok: true,
+          eligible: true,
+          source: 'sqlite:///var/lib/impromptu/store.db',
+          target: 'https://imp.example.ts.net',
+          head_seq: 48210,
+          parity_digest: DIGEST,
+          active_turn_count: 2,
+          drain_timeout_secs: 15,
+          rollback_mode: 'source-resume',
+        };
+      },
+      async cutoverMigration(params, approval) {
+        cutovers.push({ params, approval });
+        curMig = {
+          ok: true,
+          status: 'completed',
+          target_url: 'https://imp.example.ts.net',
+          manifest: '/var/lib/impromptu/backups/cutover-1/manifest.json',
+          fence_seq: 48210,
+          promoted_seq: 48211,
+          target_head_seq: 48211,
+          read_only_fenced: true,
+        };
+        return curMig;
+      },
+      async rollbackMigration(params, approval) {
+        rollbacks.push({ params, approval });
+        curMig = { ok: true, status: 'rolled_back', rolled_back: true, read_only_fenced: false };
+        return curMig;
+      },
+      subscribeEvents(onEv) {
+        sseEmit = onEv;
+        return () => { sseClosed = true; };
+      },
+    };
+
+    const ctrl = cloudSettings.mountCloudSettings(host as unknown as HTMLElement, {
+      api,
+      getApprovedBy: () => 'alice',
+      confirmGate: gate as unknown as import('@imp/components/confirm_gate').ImpConfirmGate,
+      availableSecrets: [{ scope: 'plugin', key: 'ANTHROPIC_API_KEY', provider: 'claude' }],
+      signal: ac.signal,
+    });
+    await flush(20);
+
+    // Health & egress meters.
+    assert.ok(byPart(host, 'cloud-backend-badge')?.textContent.includes('PostgreSQL 16'));
+    assert.equal(byPart(host, 'cloud-ingress-badge')?.textContent, 'Tailscale \u00b7 0 open ports');
+    assert.equal(byPart(host, 'cloud-egress-badge')?.textContent, 'Egress conserve');
+    assert.equal(byPart(host, 'cloud-reboot-badge')?.textContent, 'Security reboot required');
+    assert.ok(byPart(host, 'cloud-meter-ram'));
+    const swapTile = byPart(host, 'cloud-meter-swap')!;
+    const swapMeter = findAll(swapTile, (n) => n.localName === 'imp-meter')[0]!;
+    assert.ok(swapMeter.label.includes('zram active'));
+    assert.equal(swapMeter.format, 'percent');
+    assert.equal(findAll(swapTile, (n) => n.classList.contains('imp-wb-cloud-sb')).length, 0, 'no duplicate manual meter header');
+    assert.ok(byPart(host, 'cloud-meter-disk'));
+    assert.ok(byPart(host, 'cloud-meter-egress')?.textContent.includes('920 / 1,024 MiB'));
+    assert.ok(findAll(host, (n) => n.localName === 'imp-button' && n.variant === 'primary').length <= 1, '<= 1 primary CTA in Settings');
+    assert.ok(byPart(host, 'cloud-health-meta')?.textContent.includes('PG pool: max 12'));
+    assert.ok(byPart(host, 'cloud-expiry-notice')?.textContent.includes('18 days'));
+    byAction(host, 'dismiss-expiry-notice')!.click();
+    await flush(15);
+    assert.equal(byPart(host, 'cloud-expiry-notice'), undefined);
+    assert.deepEqual(patches[0], { dismiss_free_tier_notice: true });
+
+    // Conserve toggle calls patchHealth.
+    const sw = byPart(host, 'cloud-egress-conserve-toggle')!;
+    sw.checked = false;
+    sw.dispatchEvent({ type: 'imp-change' });
+    await flush(15);
+    assert.deepEqual(patches[1], { egress_conserve_enabled: false });
+
+    // Secret transfer unchecked by default.
+    assert.equal(ctrl.isSecretTransferChecked(), false);
+    assert.equal(byPart(host, 'cloud-secret-transfer-checkbox')?.checked, false);
+    assert.equal(byPart(host, 'cloud-secret-transfer-list'), undefined);
+
+    // Cutover disabled while lag_events == 3.
+    let cutBtn = byAction(host, 'cutover-to-target')!;
+    assert.equal(cutBtn.disabled, true);
+    assert.equal(cutBtn.getAttribute('aria-disabled'), 'true');
+    assert.equal(byPart(host, 'cloud-parity-badge')?.dataset['tone'], 'warn');
+
+    // Malformed SSE ignored.
+    assert.equal(cloudSettings.parseCloudSseFrame('state_mirror_progress', '{not-json'), null);
+    assert.equal(cloudSettings.parseCloudSseFrame('other_event', '{}'), null);
+
+    // SSE: parity mismatch -> red badge, still disabled.
+    sseEmit!(cloudSettings.parseCloudSseFrame('state_mirror_progress', JSON.stringify(
+      makeMirror({ cutover_eligible: false, parity: { ...makeMirror().parity!, match: false, mismatch_sections: ['blobs', 'edges'] } }),
+    ))!);
+    cutBtn = byAction(host, 'cutover-to-target')!;
+    assert.equal(cutBtn.disabled, true);
+    assert.equal(byPart(host, 'cloud-parity-badge')?.dataset['tone'], 'danger');
+    assert.ok(byPart(host, 'cloud-parity-badge')?.textContent.includes('blobs, edges'));
+
+    // SSE: caught up + parity match -> green badge, 7 sections, head_seq unchanged, Cutover enabled.
+    sseEmit!(cloudSettings.parseCloudSseFrame('state_mirror_progress', JSON.stringify(makeMirror()))!);
+    assert.equal(ctrl.getMirrorStatus()?.source?.head_seq, 48210);
+    assert.equal(byPart(host, 'cloud-parity-badge')?.textContent, 'SHA-256 Parity Verified');
+    assert.equal(byPart(host, 'cloud-parity-badge')?.dataset['tone'], 'ok');
+    assert.equal(findAll(byPart(host, 'cloud-parity-sections')!, (n) => n.localName === 'li').length, 7);
+    cutBtn = byAction(host, 'cutover-to-target')!;
+    assert.equal(cutBtn.disabled, false);
+    assert.equal(cutBtn.getAttribute('aria-disabled'), 'false');
+
+    // Start mirror OneWay gate: cancel dispatches 0 mutations.
+    byAction(host, 'start-live-mirror')!.click();
+    await flush(15);
+    assert.equal(gate.open, true);
+    assert.equal(gate.requireTrusted, true);
+    assert.equal(gate.reversibility, 'one-way');
+    gate.onCancel!();
+    gate.open = false;
+    await flush(10);
+    assert.equal(starts.length, 0);
+    assert.equal(gate.intent, null, 'shared confirmGate.intent must be cleared after close');
+
+    // Cutover OneWay gate: cancel -> 0 mutations, then confirm with opt-in secret transfer.
+    byAction(host, 'cutover-to-target')!.click();
+    await flush(15);
+    assert.equal(gate.open, true);
+    const skipIntent = gate.intent as ConfirmIntent;
+    assert.equal(skipIntent.commandId, 'state.migrate_cutover');
+    assert.ok(skipIntent.details?.some((d) => d.key === 'Secrets mode' && d.value.startsWith('skip')));
+    assert.ok(skipIntent.details?.some((d) => d.key === 'params_sha256' && d.value.length === 64));
+    gate.onCancel!();
+    gate.open = false;
+    await flush(10);
+    assert.equal(cutovers.length, 0);
+
+    // Enable opt-in HPKE secret transfer.
+    const secCb = byPart(host, 'cloud-secret-transfer-checkbox')!;
+    secCb.checked = true;
+    secCb.dispatchEvent({ type: 'imp-change' });
+    const keyCb = byPart(host, 'cloud-secret-key-checkbox')!;
+    keyCb.checked = true;
+    keyCb.dispatchEvent({ type: 'imp-change' });
+    const claudeCb = findAll(host, (n) => n.dataset['part'] === 'cloud-provider-auth-checkbox' && n.dataset['provider'] === 'claude')[0]!;
+    claudeCb.checked = true;
+    claudeCb.dispatchEvent({ type: 'imp-change' });
+
+    byAction(host, 'cutover-to-target')!.click();
+    await flush(15);
+    const txIntent = gate.intent as ConfirmIntent;
+    const shownHash = txIntent.details?.find((d) => d.key === 'params_sha256')?.value;
+    assert.ok(shownHash);
+    gate.onConfirm!();
+    gate.open = false;
+    await flush(20);
+    assert.equal(cutovers.length, 1);
+    const expectedHash = await sha256HexCanonicalJson(cutovers[0]!.params);
+    assert.equal(cutovers[0]!.approval.params_sha256, expectedHash);
+    assert.equal(shownHash, expectedHash);
+    assert.equal((cutovers[0]!.params as Record<string, unknown>)['secrets'], 'transfer');
+    assert.deepEqual((cutovers[0]!.params as Record<string, unknown>)['secret_keys'], ['ANTHROPIC_API_KEY']);
+    assert.deepEqual((cutovers[0]!.params as Record<string, unknown>)['include_provider_auth'], ['claude']);
+
+    // Post-cutover: Open Cloud Workbench -> + Rollback to Previous Instance (source-resume) + read-only banner.
+    assert.equal(byPart(host, 'open-cloud-workbench')?.textContent, 'Open Cloud Workbench ->');
+    assert.equal(byAction(host, 'rollback-migration')?.textContent, 'Rollback to Previous Instance');
+    assert.ok(byPart(host, 'cloud-rollback-mode')?.textContent.includes('source-resume'));
+    assert.ok(byPart(host, 'cloud-migrated-banner')?.textContent.includes('is read-only'));
+
+    // SSE: 5 new target events -> freeze-reverse rollback with OneWay gate + snake_case wire mode.
+    sseEmit!({
+      kind: 'state_migration_progress',
+      payload: { ...curMig!, target_head_seq: 48216, step: 8 },
+    });
+    assert.ok(byPart(host, 'cloud-rollback-mode')?.textContent.includes('freeze-reverse (5 new events'));
+    assert.equal(findAll(byPart(host, 'cloud-cutover-steps')!, (n) => n.localName === 'li').length, 8);
+    byAction(host, 'rollback-migration')!.click();
+    await flush(15);
+    assert.equal(gate.open, true);
+    assert.equal((gate.intent as ConfirmIntent).commandId, 'state.migrate_rollback');
+    gate.onConfirm!();
+    gate.open = false;
+    await flush(20);
+    assert.equal(rollbacks.length, 1);
+    assert.equal((rollbacks[0]!.params as Record<string, unknown>)['mode'], 'freeze_reverse');
+    assert.equal(rollbacks[0]!.approval.params_sha256, await sha256HexCanonicalJson(rollbacks[0]!.params));
+
+    ac.abort();
+    assert.equal(sseClosed, true, 'SSE stream must close on abort');
+  });
+
+  it('5. enforces non-Owner read-only topology summary, 403 cutover rejection, and HTTP wire contract', async () => {
+    const fdoc = new FakeDocument();
+    const host = fdoc.createElement('div');
+    fdoc.body.append(host);
+    const ac = new AbortController();
+    let mirrorReads = 0;
+    let cutoverCalls = 0;
+    const ctrl = cloudSettings.mountCloudSettings(host as unknown as HTMLElement, {
+      api: {
+        async getHealth() {
+          return {
+            schema_version: 1,
+            full_metrics: false,
+            sampled_at_utc: '2026-12-28T04:00:00Z',
+            backend: 'postgres',
+            cloud_provider: 'aws',
+            connect_mode: 'pairing',
+            ingress_mode: 'pairing',
+            postgres_mode: 'rds',
+            egress_state: 'warning',
+            egress_conserve_active: false,
+            reboot_required: false,
+          };
+        },
+        async probeTarget() { throw new Error('forbidden'); },
+        async connectTarget() { throw new Error('forbidden'); },
+        async getMirrorStatus() { mirrorReads++; return null; },
+        async startMirror() { throw new Error('forbidden'); },
+        async stopMirror() { return null; },
+        async planMigration() { return {}; },
+        async cutoverMigration() { cutoverCalls++; throw Object.assign(new Error('forbidden'), { status: 403 }); },
+        async rollbackMigration() { throw new Error('forbidden'); },
+      },
+      signal: ac.signal,
+    });
+    await flush(20);
+    assert.equal(mirrorReads, 0);
+    assert.ok(byPart(host, 'cloud-readonly-badge'));
+    assert.equal(byPart(host, 'cloud-egress-badge')?.textContent, 'Egress warning');
+    assert.equal(byPart(host, 'cloud-target-card'), undefined);
+    assert.equal(byPart(host, 'cloud-mirror-card'), undefined);
+    await ctrl.runAction('cutover');
+    assert.equal(cutoverCalls, 0);
+    assert.ok(byPart(host, 'cloud-mirror-notice')?.textContent.includes('403'));
+    ac.abort();
+
+    // Server-side 403 on cutoverMigration leaves migration null and surfaces 403.
+    const host2 = fdoc.createElement('div');
+    fdoc.body.append(host2);
+    const ac2 = new AbortController();
+    const ctrl2 = cloudSettings.mountCloudSettings(host2 as unknown as HTMLElement, {
+      confirm: async () => true,
+      api: {
+        async getHealth() { return makeHealth(); },
+        async probeTarget() { throw new Error('unused'); },
+        async connectTarget() { throw new Error('unused'); },
+        async getMirrorStatus() { return makeMirror(); },
+        async startMirror() { throw new Error('unused'); },
+        async stopMirror() { return null; },
+        async planMigration() { return { ok: true, eligible: true }; },
+        async cutoverMigration() { throw Object.assign(new Error('Owner required'), { status: 403 }); },
+        async rollbackMigration() { throw new Error('unused'); },
+      },
+      signal: ac2.signal,
+    });
+    await flush(20);
+    await ctrl2.runAction('cutover');
+    assert.equal(ctrl2.getMigrationStatus(), null);
+    assert.ok(byPart(host2, 'cloud-mirror-notice')?.textContent.includes('Forbidden (403)'));
+    ac2.abort();
+
+    // createHttpCloudSettingsApi wire paths & approval envelope.
+    const reqs: Array<{ url: string; method: string; body?: Record<string, unknown> }> = [];
+    const client = createImpClient({
+      baseUrl: '',
+      fetch: async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined;
+        reqs.push({ url, method, ...(body ? { body } : {}) });
+        if (url.includes('/api/state/migrate/cutover')) {
+          return new Response(JSON.stringify({ ok: true, status: 'completed' }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        return new Response(JSON.stringify(makeMirror()), { status: 200, headers: { 'content-type': 'application/json' } });
+      },
+    });
+    const httpApi = cloudSettings.createHttpCloudSettingsApi(client);
+    await httpApi.getMirrorStatus({ verifyDigest: true });
+    const params = { mirror_id: 'mir_1', secrets: 'skip' as const, drain_timeout_secs: 15 };
+    const ap = await cloudSettings.computeCloudOneWayApproval(params, { approvedBy: 'alice', clientOpId: 'op-123' });
+    await httpApi.cutoverMigration(params, ap);
+    assert.equal(reqs[0]!.url, '/api/state/mirror?verify_digest=true');
+    assert.equal(reqs[1]!.url, '/api/state/migrate/cutover');
+    assert.equal(reqs[1]!.body!['approval_ref'], 'confirm-gate:op-123');
+    assert.equal(reqs[1]!.body!['params_sha256'], await sha256HexCanonicalJson(params));
+    assert.equal(reqs[1]!.body!['confirmed'], true);
+    await assert.rejects(
+      () => cloudSettings.computeCloudOneWayApproval(params, { approvedBy: 'agent:worker1' }),
+      /human:\* Owner/i,
+    );
+  });
+
+  it('6. validates Path C loopback callbacks with zero echo and seals RFC 9180 HPKE envelopes (INV-CLOUD-07)', async () => {
+    const code = 'SECRET_CODE_99_XYZ';
+    const state = 'ST_VALID_12345678_ABC';
+    const ch = {
+      callback_mode: 'loopback_url' as const,
+      expected_callback_origin: 'http://localhost:54545',
+      expected_callback_path: '/callback',
+      remaining_attempts: 3,
+    };
+    for (const host of ['localhost', '127.0.0.1']) {
+      const ok = provMod.validateAuthCallbackInput(`http://${host}:54545/callback?code=${code}&state=${state}`, ch);
+      assert.ok(ok && ok.ok, `${host} should be accepted`);
+      assert.equal(ok.text, 'Matches localhost:54545/callback');
+      assert.equal(ok.text.includes(code), false);
+      assert.equal(ok.text.includes(state), false);
+    }
+    const badInputs = [
+      `https://localhost:54545/callback?code=${code}&state=${state}`,
+      `http://2130706433:54545/callback?code=${code}&state=${state}`,
+      `http://0x7f000001:54545/callback?code=${code}&state=${state}`,
+      `http://0177.0.0.1:54545/callback?code=${code}&state=${state}`,
+      `http://169.254.169.254:54545/callback?code=${code}&state=${state}`,
+      `http://localhost.evil.test:54545/callback?code=${code}&state=${state}`,
+      `http://localhost.:54545/callback?code=${code}&state=${state}`,
+      `http://127.0.0.1:54546/callback?code=${code}&state=${state}`,
+      `http://127.0.0.1:5432/callback?code=${code}&state=${state}`,
+      `http://user:pw@localhost:54545/callback?code=${code}&state=${state}`,
+      `http://localhost:54545/callback?code=${code}&state=${state}#access_token=FRAG99`,
+      `http://localhost:54545/callback/../admin?code=${code}&state=${state}`,
+      `http://localhost:54545/callback/%2e%2e/admin?code=${code}&state=${state}`,
+      `http://localhost:54545/other?code=${code}&state=${state}`,
+      `http://localhost:54545/callback?code=${code}&state=${state}&evil=1`,
+      `http://localhost:54545/callback?code=${code}&code=dup&state=${state}`,
+      `http://localhost:54545/callback?code=${code}`,
+      `http://localhost:54545/callback?state=${state}`,
+      `http://localhost:54545/callback?code=${code}&error=access_denied&state=${state}`,
+    ];
+    for (const bad of badInputs) {
+      const res = provMod.validateAuthCallbackInput(bad, ch);
+      assert.ok(res && !res.ok, `expected rejection for ${bad}`);
+      assert.equal(res.text.includes(code), false);
+      assert.equal(res.text.includes(state), false);
+      assert.equal(res.text.includes('FRAG99'), false);
+    }
+    assert.equal(provMod.validateAuthCallbackInput('ABCD-1234-EFGH', { callback_mode: 'oob_code' })?.ok, true);
+    assert.equal(provMod.validateAuthCallbackInput('short', { callback_mode: 'oob_code' })?.ok, false);
+    assert.equal(provMod.validateAuthCallbackInput('bad code\nline', { callback_mode: 'oob_code' })?.ok, false);
+
+    const pasted = `http://localhost:54545/callback?code=${code}&state=${state}`;
+    const scrubbed = provMod.sanitizeCallbackMessage(`failed for ${pasted} (${code}, ${state})`, pasted);
+    assert.equal(scrubbed.includes(code), false);
+    assert.equal(scrubbed.includes(state), false);
+
+    // RFC 9180 HPKE Base round-trip against independent node:crypto opener.
+    const ecdh = createECDH('prime256v1');
+    ecdh.generateKeys();
+    const nowMs = Date.now();
+    const pubKey = {
+      key_id: 'hsk_01',
+      boot_id: 'boot_01',
+      alg: provMod.ENC_ALG_HPKE_P256_AES256GCM,
+      public_key_b64: ecdh.getPublicKey(undefined, 'uncompressed').toString('base64url'),
+      expires_at_ms: nowMs + 3_600_000,
+    };
+    const pt = new TextEncoder().encode(JSON.stringify({ callback_url: pasted }));
+    const env = await provMod.sealHostEnvelope(
+      pubKey,
+      { storeUid: 'suid_test', clientOpId: 'op_1', op: provMod.OP_SETUP_AUTH_CALLBACK_SEALED },
+      pt,
+      { nowMs },
+    );
+    assert.equal(JSON.stringify(env).includes(code), false);
+    const aad = Buffer.from(`imp-host-seal-v1\0suid_test\0hsk_01\0op_1\0${provMod.OP_SETUP_AUTH_CALLBACK_SEALED}`, 'utf8');
+    assert.deepEqual(Buffer.from(provMod.buildHostSealAad({ storeUid: 'suid_test', keyId: 'hsk_01', clientOpId: 'op_1', op: provMod.OP_SETUP_AUTH_CALLBACK_SEALED })), aad);
+    const opened = openHpkeWithNodeCrypto(ecdh, env, aad);
+    assert.equal(opened.toString('utf8'), JSON.stringify({ callback_url: pasted }));
+    assert.throws(() => openHpkeWithNodeCrypto(ecdh, env, Buffer.from('wrong-aad')));
+    assert.throws(() => provMod.parseHostSealPublicKey({ ...pubKey, alg: pubKey.alg.toUpperCase() }, nowMs));
+    assert.throws(() => provMod.parseHostSealPublicKey({ ...pubKey, expires_at_ms: nowMs }, nowMs));
+    assert.throws(() => provMod.buildHostSealAad({ storeUid: 'a\0b', keyId: 'k', clientOpId: 'c', op: 'o' }));
+
+    // Direct-Store submitAuthCallback seals against system:host_seal_key and never writes plaintext.
+    const prevDs = g['__impDirectStoreConfig'];
+    try {
+      let committedRaw = '';
+      let sealNode: Record<string, unknown> | null = {
+        id: 'system:host_seal_key',
+        owner: 'agent:lead',
+        body: pubKey,
+      };
+      let lastCmdId = '';
+      const dsClient = createImpClient({
+        baseUrl: '',
+        fetch: async (input, init) => {
+          const url = String(input);
+          const bodyStr = typeof init?.body === 'string' ? init.body : '';
+          const body = bodyStr ? JSON.parse(bodyStr) as Record<string, unknown> : {};
+          if (url.endsWith('/api/v1/read')) {
+            const read = body['read'] as Record<string, Record<string, string>> | string;
+            if (typeof read === 'object' && read['Node']?.['id'] === 'system:host_seal_key') {
+              return new Response(JSON.stringify({ result: { Node: sealNode }, as_of_seq: 1 }), {
+                status: 200,
+                headers: { 'content-type': 'application/json', 'x-imp-store-uid': 'suid_ds' },
+              });
+            }
+            return new Response(JSON.stringify({
+              result: { Node: { id: lastCmdId, tags: ['agent_command', 'status:succeeded'], owner: 'human:alice', body: { status: 'succeeded', result: { ok: true, plugin: 'claude' } }, version: 2, updated_at: 1000 } },
+              as_of_seq: 2,
+            }), { status: 200, headers: { 'content-type': 'application/json' } });
+          }
+          if (url.endsWith('/api/v1/commit')) {
+            committedRaw = bodyStr;
+            const ops = body['ops'] as Array<{ PutNode?: { id: string; body: Record<string, unknown> } }>;
+            lastCmdId = ops[ops.length - 1]!.PutNode!.id;
+            return new Response(JSON.stringify({ ok: true, head_seq: 2 }), { status: 200, headers: { 'content-type': 'application/json' } });
+          }
+          throw new Error(`unexpected ${url}`);
+        },
+      });
+      const binding = dsMod.bindDirectStoreConfig(dsClient, { stores: [{ id: 'main', url: 'https://store.example' }] });
+      g['__impDirectStoreConfig'] = binding.config;
+      const pApi = provMod.createHttpProviderSetupApi(dsClient);
+      const res = await pApi.submitAuthCallback!('claude', { session_id: 'auth_1', callback_url: pasted, confirmed: true });
+      assert.equal(res.ok, true);
+      assert.equal(committedRaw.includes(code), false, 'zero plaintext code in Store commit');
+      assert.equal(committedRaw.includes(state), false, 'zero plaintext state in Store commit');
+      const commitObj = JSON.parse(committedRaw) as { ops: Array<{ PutNode: { body: { op: string; client_op_id: string; params: HostSealEnvelope } } }> };
+      const cmdBody = commitObj.ops[0]!.PutNode.body;
+      assert.equal(cmdBody.op, 'setup.auth_callback_sealed');
+      const cmdAad = Buffer.from(`imp-host-seal-v1\0suid_ds\0hsk_01\0${cmdBody.client_op_id}\0setup.auth_callback_sealed`, 'utf8');
+      const decPayload = JSON.parse(openHpkeWithNodeCrypto(ecdh, cmdBody.params, cmdAad).toString('utf8')) as Record<string, unknown>;
+      assert.equal(decPayload['plugin'], 'claude');
+      assert.equal(decPayload['session_id'], 'auth_1');
+      assert.equal(decPayload['callback_url'], pasted);
+      assert.equal(decPayload['confirmed'], true);
+      assert.ok((decPayload['exp_ms'] as number) > nowMs && (decPayload['exp_ms'] as number) <= Date.now() + 60_000);
+
+      // Fail closed on untrusted/empty/omitted owner and missing key (0 commits).
+      committedRaw = '';
+      for (const badOwner of ['agent:rogue', '', undefined]) {
+        sealNode = badOwner === undefined
+          ? { id: 'system:host_seal_key', body: pubKey }
+          : { id: 'system:host_seal_key', owner: badOwner, body: pubKey };
+        await assert.rejects(() => pApi.submitAuthCallback!('claude', { session_id: 'auth_1', callback_url: pasted, confirmed: true }), /untrusted/i);
+        assert.equal(committedRaw, '');
+      }
+      sealNode = null;
+      await assert.rejects(() => pApi.submitAuthCallback!('claude', { session_id: 'auth_1', callback_url: pasted, confirmed: true }), /unavailable/i);
+      assert.equal(committedRaw, '');
+
+      // Direct-Store createHttpCloudSettingsApi OneWay cutover commits approval: node with params_sha256.
+      const dsCloud = cloudSettings.createHttpCloudSettingsApi(dsClient);
+      const cutParams = { mirror_id: 'mir_ds', secrets: 'skip' as const, drain_timeout_secs: 15 };
+      const cutAp = await cloudSettings.computeCloudOneWayApproval(cutParams, { approvedBy: 'human:alice', clientOpId: 'op-ds-1' });
+      await dsCloud.cutoverMigration(cutParams, cutAp);
+      const dsOps = (JSON.parse(committedRaw) as { ops: Array<{ PutNode: { id: string; body: Record<string, unknown> } }> }).ops;
+      assert.equal(dsOps[0]!.PutNode.id, 'approval:op-ds-1');
+      assert.equal(dsOps[0]!.PutNode.body['params_sha256'], await sha256HexCanonicalJson(cutParams));
+      assert.equal(dsOps[1]!.PutNode.body['op'], 'state.migrate_cutover');
+      assert.equal(dsOps[1]!.PutNode.body['door'], 'one_way');
+    } finally {
+      g['__impDirectStoreConfig'] = prevDs;
+    }
+
+    // HTTP submitAuthCallback scrubs echoed error messages.
+    const httpClient = createImpClient({
+      baseUrl: '',
+      fetch: async (input, init) => {
+        assert.equal(String(input), '/api/plugins/claude/setup/auth/callback');
+        assert.equal(init?.method, 'POST');
+        return new Response(JSON.stringify({ error: `rejected ${code} ${state}` }), { status: 400, headers: { 'content-type': 'application/json' } });
+      },
+    });
+    const httpPApi = provMod.createHttpProviderSetupApi(httpClient);
+    await assert.rejects(
+      () => httpPApi.submitAuthCallback!('claude', { session_id: 'auth_1', callback_url: pasted, confirmed: true }),
+      (err: Error) => !err.message.includes(code) && !err.message.includes(state),
+    );
+  });
+
+  it('7. renders Path C paste UI in mountProviderOnboarding, clears input, and never echoes code/state', async () => {
+    const fdoc = new FakeDocument();
+    const prevDoc = g['document'];
+    g['document'] = fdoc;
+    const ac = new AbortController();
+    const code = 'UI_SECRET_CODE_88';
+    const state = 'UI_STATE_12345678';
+    const pasted = `http://127.0.0.1:54545/callback?code=${code}&state=${state}`;
+    try {
+      const sec = fdoc.createElement('section');
+      fdoc.body.append(sec);
+      const report: ProviderSetupReport = {
+        plugin: 'claude',
+        enabled: true,
+        has_setup: true,
+        is_harness_provider: true,
+        state: 'needs_auth',
+        checked_at_ms: 1,
+        cli_access: { declared: true, authenticated: false, has_login: true, has_device_login: false, has_logout: false },
+        api_access: { declared: false, configured: false, has_stored_key: false, has_env_key: false },
+      } as ProviderSetupReport;
+      let submitCount = 0;
+      provMod.mountProviderOnboarding(sec as unknown as HTMLElement, {
+        api: {
+          async listSetup() { return { plugins: [report] }; },
+          async putSecret() { throw new Error('unused'); },
+          async verifySetup() { throw new Error('unused'); },
+          async togglePlugin() {},
+          async startAuth() {
+            return {
+              ok: true,
+              plugin: 'claude',
+              session: {
+                session_id: 'auth_99',
+                plugin: 'claude',
+                action: 'login',
+                effective_action: 'login',
+                state: 'awaiting_callback',
+                command: 'claude auth login',
+                started_at_ms: 1,
+                updated_at_ms: 1,
+                expires_at_ms: Date.now() + 60_000,
+                challenge: {
+                  verification_url: 'https://auth.example/authorize',
+                  callback_mode: 'loopback_url',
+                  expected_callback_origin: 'http://localhost:54545',
+                  expected_callback_path: '/callback',
+                  remaining_attempts: 3,
+                },
+              },
+            };
+          },
+          async submitAuthCallback(_p, req) {
+            submitCount++;
+            assert.equal(req.callback_url, pasted);
+            if (submitCount === 1) {
+              throw Object.assign(new Error(`mismatch ${code} ${state}`), { status: 400, remaining_attempts: 2 });
+            }
+            return {
+              ok: true,
+              plugin: 'claude',
+              message: 'Verified',
+              setup: { ...report, state: 'ready', cli_access: { ...report.cli_access!, authenticated: true } },
+            };
+          },
+        },
+        getFilter: () => ({ query: '', modifiedOnly: false, section: 'providers' }),
+        isOffline: () => false,
+        setEnabled: async () => true,
+        signal: ac.signal,
+      });
+      await flush(20);
+      byAction(sec, 'toggle-provider-guide')?.click();
+      await flush(10);
+      // Confirm gate created by provider_onboarding askConfirm().
+      byAction(sec, 'cli-sign-in')!.click();
+      await flush(10);
+      const cg = findAll(fdoc.body, (n) => n.localName === 'imp-confirm-gate')[0]!;
+      assert.ok(cg);
+      cg.resolveDecision(true);
+      await flush(20);
+
+      const cbInp = byPart(sec, 'auth-callback-input')!;
+      assert.ok(cbInp, 'Path C callback input must render');
+      assert.equal(cbInp.type, 'password');
+      assert.equal(cbInp.dataset['impSecret'], '1');
+      cbInp.value = pasted;
+      cbInp.dispatchEvent({ type: 'imp-input' });
+      assert.equal(byPart(sec, 'auth-callback-hint')?.textContent, 'Matches localhost:54545/callback');
+      assert.equal(sec.textContent.includes(code), false);
+      assert.equal(sec.textContent.includes(state), false);
+
+      // 1st submit: server error echoed -> scrubbed, input cleared, remaining_attempts decremented to 2.
+      byAction(sec, 'submit-auth-callback')!.click();
+      await flush(20);
+      assert.equal(submitCount, 1);
+      assert.equal(sec.textContent.includes(code), false);
+      assert.equal(sec.textContent.includes(state), false);
+      assert.equal(byPart(sec, 'auth-callback-input')?.value, '');
+      assert.ok(byPart(sec, 'auth-callback-attempts')?.textContent.includes('2 attempts remaining'));
+
+      // 2nd submit: completes & clears challenge.
+      const cbInp2 = byPart(sec, 'auth-callback-input')!;
+      cbInp2.value = pasted;
+      byAction(sec, 'submit-auth-callback')!.click();
+      await flush(20);
+      assert.equal(submitCount, 2);
+      assert.equal(byPart(sec, 'auth-callback-box'), undefined);
+      assert.ok(byPart(sec, 'auth-notice')?.textContent.includes('Verified'));
+      assert.equal(sec.textContent.includes(code), false);
+    } finally {
+      ac.abort();
+      g['document'] = prevDoc;
+    }
+  });
+
+  it('8. registers Command Palette items, matchesCloudFilter, and enforces lazy/hygiene gates (T-CLOUD-14)', () => {
+    const fired: string[] = [];
+    const all = omniboxMod.buildCloudCommandItems('', (a) => fired.push(a));
+    const labels = all.map((i) => i.label);
+    for (const req of [
+      'Set up on Cloud (Free Tier)',
+      'Cloud & Migration Settings',
+      'Check Cloud Health & Parity',
+      'Cloud: Connect Cloud Target',
+      'Cloud: Start Live State Mirror',
+      'Cloud: Cutover to Mirrored Target',
+      'Cloud: Roll Back State Migration',
+      'Cloud: Authenticate Provider',
+    ]) {
+      assert.ok(labels.includes(req), `missing command palette item: ${req}`);
+    }
+    assert.equal(all.find((i) => i.id === 'cloud-cmd:cutover')?.door, 'one-way');
+    assert.equal(all.find((i) => i.id === 'cloud-cmd:rollback')?.door, 'one-way');
+    assert.equal(all.find((i) => i.id === 'cloud-cmd:mirror')?.door, 'one-way');
+    const parityHits = omniboxMod.buildCloudCommandItems('sha-256', (a) => fired.push(a));
+    assert.ok(parityHits.some((i) => i.id === 'cloud-cmd:parity'));
+    parityHits[0]!.onSelect!();
+    assert.ok(fired.length === 1);
+
+    assert.equal(settingsMod.CLOUD_SECTION_ID, 'cloud');
+    assert.equal(settingsMod.matchesCloudFilter('', false, 'cloud'), true);
+    assert.equal(settingsMod.matchesCloudFilter('egress', false, ''), true);
+    assert.equal(settingsMod.matchesCloudFilter('', true, 'cloud'), false);
+    assert.equal(settingsMod.matchesCloudFilter('', false, 'appearance'), false);
+
+    // Lazy boundary in built dist/.
+    const shellDist = readFileSync(resolve(WB_UI, 'dist/shell.js'), 'utf8');
+    const settingsDist = readFileSync(resolve(WB_UI, 'dist/settings.js'), 'utf8');
+    assert.equal(/^import\s+.*cloud_(?:launcher|settings)/m.test(shellDist), false, 'shell.js must not statically import cloud chunks');
+    assert.equal(/^import\s+.*cloud_(?:launcher|settings)/m.test(settingsDist), false, 'settings.js must not statically import cloud chunks');
+    assert.ok(/import\(['"]\.\/cloud_launcher\.js['"]\)/.test(shellDist), 'shell.js must lazily import cloud_launcher.js');
+    assert.ok(/import\(['"]\.\/cloud_launcher\.js['"]\)/.test(settingsDist), 'settings.js must lazily import cloud_launcher.js');
+
+    // Static hygiene on new module + centralized UI fallback pack (single chunk, 0 include-macro ratchet bump).
+    for (const file of ['cloud_launcher.ts']) {
+      const src = readFileSync(resolve(WB_UI, file), 'utf8');
+      assert.equal(/\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write)\b/.test(src), false, `${file}: unsafe HTML sink`);
+      assert.equal(/createElement\(\s*['"](?:dialog|select|option)['"]\s*\)/.test(src), false, `${file}: raw dialog/select`);
+      assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(src), false, `${file}: raw hex color`);
+      assert.equal(/\b(?:rgba?|hsla?)\s*\(/.test(src), false, `${file}: raw rgb/hsl color`);
+      assert.equal(/!important|\b100vw\b/.test(src), false, `${file}: forbidden !important/100vw`);
+      assert.equal(/\blocalStorage\s*\./.test(src), false, `${file}: must not touch localStorage`);
+      assert.equal(/\bsetInterval\s*\(/.test(src), false, `${file}: must not use setInterval`);
+      assert.equal(/(?<!\/api\/)(?:packages|plugins)\/(?!workbench)/.test(src), false, `${file}: cross-plugin reference`);
+      assert.equal(/var\(--imp-on-accent\)/.test(src), false, `${file}: undefined --imp-on-accent token`);
+      assert.ok(src.includes('var(--imp-accent-fg)'), `${file}: CTA uses --imp-accent-fg`);
+      assert.ok(src.includes('var(--imp-accent-text)'), `${file}: link uses --imp-accent-text`);
+      assert.equal(src.includes('max-width:48rem'), false, `${file}: must use 767.98px seam, not 48rem`);
+      assert.ok(src.includes('max-width:767.98px'), `${file}: uses 767.98px mobile seam`);
+      assert.ok(src.includes('any-pointer:coarse'), `${file}: decouples coarse touch sizing`);
+      assert.equal(/\.imp-wb-cloud\[hidden\]/.test(src), false, `${file}: redundant [hidden] rule pruned`);
+    }
+    const packRs = readFileSync(
+      resolve(WB_UI, '../../../ui/embedded_assets/src/plugins/workbench.rs'),
+      'utf8',
+    );
+    assert.ok(
+      packRs.includes('"ui/dist/cloud_launcher.js"') &&
+        packRs.includes('include_bytes!("../../../../packages/workbench/ui/dist/cloud_launcher.js")'),
+    );
+    assert.ok(
+      packRs.includes('"ui/layouts/default.layout.json"') &&
+        packRs.includes('include_bytes!("../../../../packages/workbench/ui/layouts/default.layout.json")'),
+    );
+  });
+
+  it('9. verifies 0 B swap neutral meter, error-without-loading, aria-expanded + focus restore, imp-action & <= 1 primary CTA', async () => {
+    const fdoc = new FakeDocument();
+    const host = fdoc.createElement('div');
+    fdoc.body.append(host);
+    const ac = new AbortController();
+
+    // Error state: shows cloud-health-error and 0 'Loading instance health…' text.
+    cloudSettings.mountCloudSettings(host as unknown as HTMLElement, {
+      api: {
+        async getHealth() { throw new Error('Backend offline (503)'); },
+        async probeTarget() { throw new Error('unused'); },
+        async connectTarget() { throw new Error('unused'); },
+        async getMirrorStatus() { return null; },
+        async startMirror() { throw new Error('unused'); },
+        async stopMirror() { return null; },
+        async planMigration() { return {}; },
+        async cutoverMigration() { throw new Error('unused'); },
+        async rollbackMigration() { throw new Error('unused'); },
+      },
+      signal: ac.signal,
+    });
+    await flush(20);
+    assert.ok(byPart(host, 'cloud-health-error'));
+    assert.equal(byPart(host, 'cloud-health-card')?.textContent.includes('Loading instance health'), false);
+    assert.equal(
+      findAll(host, (n) => n.localName === 'imp-button' && n.variant === 'primary').map((b) => b.dataset['action']).join(','),
+      'connect-cloud-target',
+      'idle Settings has exactly 1 primary CTA (Connect Target)',
+    );
+    ac.abort();
+
+    // 0 B swap neutral meter + toggle-launcher-cards aria-expanded + focus restore via imp-action.
+    const host2 = fdoc.createElement('div');
+    fdoc.body.append(host2);
+    const ac2 = new AbortController();
+    cloudSettings.mountCloudSettings(host2 as unknown as HTMLElement, {
+      api: {
+        async getHealth() {
+          return makeHealth({ swap_total_bytes: 0, swap_used_bytes: 0, swap_free_bytes: 0, zram_active: false });
+        },
+        async probeTarget(u) { return { target_url: u, ready: true, readyz_status: 200, hello_status: 200, store_ok: true, instance_id: 'i1', store_uid: 's1' }; },
+        async connectTarget(req) { return { target_url: req.target_url, instance_id: 'i1', store_uid: 's1', secret_key: 'k', connected_at_utc: '2026-12-28T06:00:00Z' }; },
+        async getMirrorStatus() { return null; },
+        async startMirror() { throw new Error('unused'); },
+        async stopMirror() { return null; },
+        async planMigration() { return {}; },
+        async cutoverMigration() { throw new Error('unused'); },
+        async rollbackMigration() { throw new Error('unused'); },
+      },
+      signal: ac2.signal,
+    });
+    await flush(20);
+    const swapTile = byPart(host2, 'cloud-meter-swap')!;
+    const swapMeter = findAll(swapTile, (n) => n.localName === 'imp-meter')[0]!;
+    assert.equal(swapMeter.format, 'percent');
+    assert.equal(swapMeter.tone, 'neutral');
+    assert.equal(swapMeter.warnAt, undefined);
+    assert.equal(swapMeter.dangerAt, undefined);
+
+    const toggle = byAction(host2, 'toggle-launcher-cards')!;
+    assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+    toggle.focus();
+    toggle.dispatchEvent({ type: 'imp-action', target: toggle, detail: { id: 'toggle-launcher-cards', modality: 'keyboard' } });
+    const toggleAfterOpen = byAction(host2, 'toggle-launcher-cards')!;
+    assert.equal(toggleAfterOpen.getAttribute('aria-expanded'), 'true');
+    assert.equal(fdoc.activeElement, toggleAfterOpen, 'focus restored to toggle-launcher-cards after expand');
+    toggleAfterOpen.dispatchEvent({ type: 'imp-action', target: toggleAfterOpen, detail: { id: 'toggle-launcher-cards', modality: 'keyboard' } });
+    const toggleAfterClose = byAction(host2, 'toggle-launcher-cards')!;
+    assert.equal(toggleAfterClose.getAttribute('aria-expanded'), 'false');
+    assert.equal(fdoc.activeElement, toggleAfterClose, 'focus restored to toggle-launcher-cards after collapse');
+
+    // Connect target promotes Start Live Mirror to the sole primary CTA.
+    const inp = byPart(host2, 'cloud-settings-target-input')!;
+    inp.value = 'https://imp.example.ts.net';
+    byAction(host2, 'connect-cloud-target')!.click();
+    await flush(20);
+    assert.deepEqual(
+      findAll(host2, (n) => n.localName === 'imp-button' && n.variant === 'primary').map((b) => b.dataset['action']),
+      ['start-live-mirror'],
+    );
+    ac2.abort();
+  });
+});

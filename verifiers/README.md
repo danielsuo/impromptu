@@ -40,13 +40,13 @@ subdirectory via `bash verifiers/<stage>.sh`.
     -   Verifies required tools (`cargo`, `python3`) and non-empty stage
         scripts.
     -   Enforces `core/` purity (`core/src/` zero plugin imports;
-        `core/Cargo.toml` dependency allowlist), `plugins/store/` domain
-        neutrality, and `plugins/*` cross-plugin isolation (only leaf helper
+        `core/Cargo.toml` dependency allowlist), `packages/store/` domain
+        neutrality, and `packages/*` cross-plugin isolation (only leaf helper
         `store` may be shared across non-app plugins).
     -   Enforces fail-closed protected-directory edit gating (`core/`, `imp/` —
         unlock with `IMPROMPTU_OWNER_APPROVED_CORE=1`) across both `.git` and
         `.jj` (including non-colocated) workspaces.
-    -   Enforces TypeScript-only frontend rules (`ui/` + `plugins/*/ui/`,
+    -   Enforces TypeScript-only frontend rules (`ui/` + `packages/*/ui/`,
         except the Node CLI build wrapper `ui/tools/build_ui.mjs`),
         `@imp/{theme,core,components}` isolation, supply chain / CSP invariants,
         unified `flywheel` UI feature-map sync, and fail-closed headless Chrome
@@ -58,7 +58,7 @@ subdirectory via `bash verifiers/<stage>.sh`.
         freshness, living-spec integrity, structural doc parity, and lean
         dependency budgets (`#11a-#11p`: `boundary-imp-no-ui`,
         `boundary-provider-neutral`, `boundary-env-channel`,
-        `plugin-manifest-sync` incl. `"plugins/*"` glob & `rpc_version = 1`,
+        `plugin-manifest-sync` incl. `"packages/*"` glob & `rpc_version = 1`,
         `perf-callback-state-view` banning hot-path `state = "full"` /
         `include_state = true`, `boundary-store-domain`, `security-door-class`
         incl. networked package-install ban, `docs-skill-paths`,
@@ -83,13 +83,23 @@ subdirectory via `bash verifiers/<stage>.sh`.
         citations; `///`, `//!`, JSDoc `/** */`, string/regex literals, URLs,
         and `SAFETY:` preserved), zero `Authorization:` / `Bearer` secrets in
         subprocess `argv`, zero duplicate `#[test]` names across files, zero
-        `unimplemented!()`/`todo!()` placeholders in production `src/`, thin
-        `imp/src/bin/imp.rs` (`<= 30` LOC) and `Agent = core + plugins` caps
-        (files and functions are scoped cleanly by domain/responsibility for
-        parallel work with zero arbitrary LOC caps).
+        `unimplemented!()`/`todo!()` placeholders in production `src/`, and thin
+        `imp/src/bin/imp.rs` and `Agent = core + plugins` boundaries (files and
+        functions are scoped cleanly by domain/responsibility for parallel work
+        with zero arbitrary LOC caps).
 
-2. **Stage 1 — `verifiers/compile.sh`**:
-   - Runs `cargo clippy --workspace --all-targets -- -D warnings`.
+2. **Stage 1 — `verifiers/compile.sh`** (`--changed-only|--diff`, `--files <LIST>`, `-p <PKG>`, `--full`):
+   - Default runs `cargo clippy --workspace --all-targets -- -D warnings`.
+   - `--changed-only` (worker inner loop) maps changed files to affected
+     `-p <crate>` packages on the primary toolchain (`1.101.0` when installed),
+     conservatively falling back to `--workspace` when root
+     `Cargo.toml`/`Cargo.lock`, `core/`, `packages/store/`, or `verifiers/`
+     change (or when diff metadata is unavailable).
+   - `--full` runs full-workspace clippy across configured toolchains
+     (`IMP_CLIPPY_TOOLCHAINS`, default `1.93.0 1.101.0` when installed).
+   - `_cargo_env.sh` also auto-enables `RUSTC_WRAPPER=sccache` when `sccache`
+     is on `PATH` and healthy (never overriding an explicit `RUSTC_WRAPPER`,
+     falling back cleanly to plain `rustc` when absent).
    - Runs `./ui/scripts/build_frontend.sh --check` when `tsc` (or `TSC_BIN`) is
      available (set `REQUIRE_TSC=1` to fail if `tsc` is missing).
 
@@ -125,13 +135,9 @@ subdirectory via `bash verifiers/<stage>.sh`.
      / `IMP_REQUIRE_CDP=1` is passed, and auto-enforcing `IMP_REQUIRE_CDP=1`
      with `--ui` or `--full-ui` when UI changes are detected), validates
      `imp --help`, `--verbose`/`-v` flag parsing, and `imp plugin schema`, runs
-     `verifiers/test_create_plugin.py` (deterministic scaffold and drift tests
-     for `skills/create-plugin/` across `asset`, `oop` shell/Rust, and `inproc`
-     flavors, `--with-ui`/`--with-skill`, `imp plugin {check,compat,test}`,
-     Rust compile/test checks, and `SKILL.md` budgets) and
      `verifiers/test_views_skill.py` (hermetic scaffold, validator, data-model,
-     taint, UX lint, and class-deletion tests for `ui/skills/views/`), and runs
-     `./verifiers/pre_push_audit.sh --skip-tests` when present.
+     taint, UX lint, and class-deletion tests for `ui/skills/construct-view/`),
+     and runs `./verifiers/pre_push_audit.sh --skip-tests` when present.
 
 4. **Stage 3 — `verifiers/mutants.sh`**:
    - Re-runs `verifiers/doctor.sh --strict` and `cargo test --workspace` to

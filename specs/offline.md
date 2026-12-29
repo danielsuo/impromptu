@@ -56,11 +56,12 @@ duplicate Workbench-only persistence:
 `CORE_MODULE_BUDGET_GZ = 12 KiB` per `@imp/core` module (including
 `ui/core/dist/state.js`), `CORE_MAIN_THREAD_BUDGET_GZ = 114 KiB` for the
 main-thread `@imp/core` bundle (excluding `host/sse_worker.js`, `sw.js`,
-`plot_math.js`, and `transports/memory.js`), `CORE_TOTAL_BUDGET_GZ = 118 KiB`
-total across all 28 modules (raised from `108 KiB` to `114 KiB` in M2.1
-alongside the `ui/core/state_ops.ts` helper split and to `118 KiB` for the
+`plot_math.js`, and `transports/memory.js`), `CORE_TOTAL_BUDGET_GZ = 122 KiB`
+total across all 29 modules (raised from `108 KiB` to `114 KiB` in M2.1
+alongside the `ui/core/state_ops.ts` helper split, to `118 KiB` for the
 dedicated `SharedWorker` read-fetch coalescer, SSE `chrome_summary` delta
-channel, and redacted plugin `sync`), and `30 KiB` for `PACKED_BOOT_MAX_GZ` and
+channel, and redacted plugin `sync`, and to `122 KiB` for shared
+`@imp/core/commands`), and `30 KiB` for `PACKED_BOOT_MAX_GZ` and
 `SHELL_BOOT_MAX_GZ`. `verifiers/perf_ratchet.sh` adds zero-tolerance static
 guards on lazy `settings`/`feedback` splitting and zero full-store `Edges`
 dumps, while `ui/tests/s2a_state_perf.test.ts` and
@@ -711,10 +712,10 @@ Extend `ui/core/idb.ts` from 5 to 8 object stores:
 
 Store           | KeyPath  | Indexes  | Evictable? | Budget (per partition)
 --------------- | -------- | -------- | ---------- | -------------------------
-`meta`          | `key`    | —        | Step 4     | `<= 64 KiB`
+`meta`          | `key`    | —        | Step 4     | `<= 4 MiB` (`m`/`pm:`/`dt`)
 `boot_snapshot` | `viewId` | —        | Yes        | 5 views, 512 KiB each
-`records`       | `key`    | `c`, `t` | Unpinned   | 10,000 / 25 MiB
-`pages`         | `key`    | `s`, `t` | Unpinned   | 256 / 16 MiB
+`records`       | `key`    | `c`, `t` | Unpinned   | 10,000 / 24 MiB
+`pages`         | `key`    | `s`, `t` | Unpinned   | 16,384 / 256 MiB (128 mob)
 `blobs`         | `id`     | `p`, `t` | `p === 0`  | 256 / 64 MiB (32 MiB mob)
 `outbox`        | `order`  | —        | **Never**  | 10,000 / 16 MiB cap
 `drafts`        | `key`    | —        | **Never**  | 64 targets, 64 KiB ea.
@@ -723,8 +724,15 @@ Store           | KeyPath  | Indexes  | Evictable? | Budget (per partition)
 Index keys: `c = collection`, `s = scopeKey`, `t = touchedAt` (epoch ms),
 `p = pinned` (`0 | 1` numeric so every IndexedDB engine indexes it). Pinned
 staged blobs (`p === 1`) use a separate **enqueue-time** cap of `64` entries /
-`32 MiB` and are never LRU-evicted. Total evictable ceiling is `~107.5 MiB` per
-partition on desktop (`~75.5 MiB` on mobile with the `32 MiB` remote-blob cap).
+`32 MiB` and are never LRU-evicted. `pages` is byte-governed, tier-aware
+(`tier: 'primary' | 'archive'`), and dynamically clamped via
+`navigator.storage.estimate()` (reserving `max(64 MiB, 15% of quota)` plus
+other-store/sibling usage so `outbox`/`drafts`/staged blobs stay writable);
+`meta` holds `m`, payload-free `pm:<key>` page-metadata rows, and bounded `dt`
+deleted-node tombstones (DB version stays `v1` for rollback safety). Total
+evictable ceiling is `~350.5 MiB` per partition on desktop (`~190.5 MiB` on
+mobile with the `128 MiB` page and `32 MiB` remote-blob caps, further clamped
+by browser storage quota).
 
 ```ts
 export interface PersistedMetaV2 extends PersistedMeta {
@@ -733,19 +741,44 @@ export interface PersistedMetaV2 extends PersistedMeta {
   readonly lastSyncedAt: number; // epoch ms of last live hello/delta/read
 }
 
+export type CachedPageTier = 'primary' | 'archive';
+
 export interface CachedPageRecord {
   readonly key: string;
   readonly scopeKey: string;
-  readonly kind: 'feed' | 'thread' | 'tasks' | 'snap';
+  readonly kind: 'feed' | 'thread' | 'tasks' | 'snap' | 'read_cache'
+    | 'boot_snapshot';
+  readonly tier?: CachedPageTier; // evict 'archive' before 'primary'/'snap'
   readonly storeUid: string | null;
   readonly schemaVersion: number;
   readonly asOfSeq: number;
   readonly fetchedAt: number;
   readonly touchedAt: number;
-  readonly bytes: number; // max 1 MiB per entry; skip oversize
+  readonly bytes: number; // max 4 MiB per entry; skip oversize
   readonly pinned?: 0 | 1; // 1 only for active/warmed snap:mvp_plugins*
   readonly stale?: boolean; // set on gap_exceeded / cursor_ahead
+  readonly etag?: string;
+  readonly domainRev?: number;
+  readonly revEpoch?: string;
   readonly payload: JsonValue;
+}
+
+export interface CachedPageMeta {
+  readonly key: string; // persisted in `meta` under `pm:<key>`
+  readonly scopeKey: string;
+  readonly kind: CachedPageRecord['kind'];
+  readonly tier: CachedPageTier;
+  readonly bytes: number;
+  readonly pinned: 0 | 1;
+  readonly stale: boolean;
+  readonly touchedAt: number;
+  readonly fetchedAt: number;
+  readonly storeUid: string | null;
+  readonly schemaVersion: number;
+  readonly asOfSeq: number;
+  readonly etag?: string;
+  readonly domainRev?: number;
+  readonly revEpoch?: string;
 }
 
 export interface CachedBlobRecord {
@@ -830,6 +863,72 @@ export interface CachedBlobRecord {
         adopt the new `storeUid`, and move all unacked `outbox` entries to
         `conflict` (`reason: 'store_changed'`) so unsent work is preserved for
         inspection and never silently dropped or applied to the wrong Store.
+-   **Compact background delta pre-warm (`GET /api/push/delta`):** Both the PWA
+    Service Worker (on Web Push wake or periodic sync) and native background
+    refresh/NSE share `GET /api/push/delta?since=<seq>&limit=<n>` (optional
+    `store_id`, `subscription_id`, and `muted`; implemented in
+    `ui/src/push/delta.rs`, accepting cookie and `Bearer` including `read_only`
+    auth). Responses carry `Cache-Control: private, no-cache` and a
+    viewer-scoped weak `ETag`/`304`, stay `<= 64 KiB` (setting `has_more` and
+    `truncated` with a monotonic `next_since` cursor when capped), return
+    `head_seq`, `events_floor_seq`, `badges` (`unread`, `mentions`, `waiting`,
+    `decide`), and compact ACL- and mute-filtered `messages`, `threads`,
+    `inbox`, and `brief` deltas, and set `resync_required: true` with empty
+    delta arrays on `compacted` (`since < events_floor_seq`), `cursor_ahead`
+    (`since > head_seq`), or `gap_exceeded`
+    (`head_seq - since > DEFAULT_SSE_RESYNC_MAX_GAP`). `ui/core/sw.ts` handles
+    `push`, `notificationclick` (same-origin + `basePath` fail-closed deep-link
+    validation, focusing an existing same-instance tab or opening a window),
+    `pushsubscriptionchange`, `sync` (`imp-outbox-flush`, flushing eligible
+    `two-way` outbox rows with single-leader lock, `SqlVal`-encoded `Table*`
+    ops, per-op read-merge-write persistence, and `GET /api/ops/{id}` `probeOp`
+    dedupe), and progressive `periodicsync` (`imp-delta-refresh`). Push context
+    persists across cold SW restarts in `imp-sw-ctx-v2:<instanceId>` (outside
+    `imp-sw-v2:*:ver:*` and `imp-ui-v2:*`, with `__imp_sw_meta__` fallback when
+    IndexedDB is absent). Strictly fenced monotonic
+    `(instanceId, principalHash, storeId)` deltas (requiring non-empty
+    `principalHash` and tracking `has_more`/`truncated`/`resync_required`) are
+    staged in IndexedDB `local['imp.push.staged_delta.v1']` and exposed via
+    `WorkbenchHandle.stagedDelta` to update badges and skip redundant
+    `/api/push/delta` refetches without overwriting `ReadCache` or suppressing
+    `handleSseReconnect`. Subscriptions, push context, app badges, visible
+    notifications, and staged deltas wipe within `<= 100 ms` on `PURGE_AUTH`,
+    `authScope` rotation, logout, or `401`/auth-failure responses.
+-   **Closed-app Option B SW wake staging & `ReadCache` ingestion:** When a
+    same-origin direct-store `storeApiBase` is configured via `SET_PUSH_CONTEXT`
+    (omitted in monolith mode; cross-origin values rejected fail-closed so
+    `credentials: 'same-origin'` is never sent off-origin), `ui/core/sw.ts`
+    still dispatches `showNotification`, app badge updates, and
+    `GET /api/push/delta` immediately on Web Push or Chromium `periodicsync`
+    (`imp-delta-refresh`), then performs a bounded (`<= 256 KiB` serialized
+    UTF-8, `<= 8 s` `AbortController`, `0` Tier 3b archive backfill)
+    `POST <storeApiBase>/api/v1/query` pull of `events_page` followed by
+    batched `incoming_trees` (using the domain-free `treeQuery` passed via
+    `SET_PUSH_CONTEXT`, ordering target `route.thread` first followed by
+    deduplicated `edge.put`/`edge.deleted` destinations matching
+    `treeQuery.edge_kinds` up to `<= 25` roots). The SW skips the full-payload
+    `POST` pull when a visible same-instance tab exists, when `saveData` or
+    `slow-2g`/`2g` is active, or when `navigator.storage.estimate()` lacks
+    headroom (`max(4 MiB, 10% of quota)` free). On `resync_required: true` or
+    `rev_epoch`/`acl_epoch` rotation, staging defers full catch-up to
+    foreground reopen rather than wiping or re-downloading the archive; any
+    `401` on `events_page` or `incoming_trees` triggers immediate
+    `purgeAllSw(true)` and every `await` re-verifies the push epoch (`pEp`) and
+    `exp`. Validated bundles stage as `stagedSyncJson`
+    (`{ v: 1, eventsPage?, incomingTrees?, treeQuery? }`, `<= 262_144` UTF-8
+    bytes) alongside optional `events`, `revEpoch`, `aclEpoch`, and
+    `viewerScope` on `StagedDeltaRecord` inside
+    `local['imp.push.staged_delta.v1']`. On reopen or drain (paginated up to 8
+    calls on native hosts carrying `stagedSyncJson`), lazy `push_client.ts`
+    validates byte limits, prototype/secret-key hygiene, partition/fence
+    equality (`instanceId`, `principalHash`, `storeId`, `store_uid`,
+    `schema_version`, `rev_epoch`, `acl_epoch`, `viewer_scope`), and live plus
+    cached `head_seq` monotonicity before feeding `readCache.applyStoreEvents`
+    and `readCache.seedIncomingTrees` (`rc:v1:post:query:...` + `pm:` metadata,
+    zero duplicated `pm:` index in `sw.ts`), then strips `stagedSyncJson` from
+    `local['imp.push.staged_delta.v1']` so no duplicate copy lingers. Note iOS
+    PWAs do not support silent push or `periodicsync` at the OS level; iOS PWAs
+    catch up on visible notification wakes or one bounded delta on reopen.
 
 #### Cursor-Keyed Page Cache (`/api/feed`, `/api/threads/*`, `snap:*`)
 
@@ -850,7 +949,7 @@ Canonical keys inside `pages` (where `<cur>` is `head` or
     (`GET /api/threads/branches`).
 -   Tasks ([`tasks.md`](tasks.md) §7.4):
     `tasks:list:<enc(filterKey)>:l<limit>:c<cur>` and `tasks:detail:<enc(id)>`.
--   Auxiliary redacted snapshots (`kind: 'snap'`, max 24 entries, evicted last
+-   Auxiliary redacted snapshots (`kind: 'snap'`, max 128 entries, evicted last
     within `pages`): `snap:mvp_plugins` and `snap:mvp_plugins:<uiVersion>`
     (`pinned: 1`, retaining at most 2 versioned entries — live and warmed/staged
     — so an incomplete upgrade never overwrites the prior warmed manifest),
@@ -885,19 +984,33 @@ synchronously within `<= 100 ms` while preserving `outbox`, `drafts`, and
 remote-cache-only eviction cascade, sets `storageDegraded`, and keeps cold or
 browser-evicted (e.g., Safari ITP) partitions readable and re-hydratable.
 
-**Per-scope & freshness rules:** Cap each `scopeKey` at `16` pages so scrolling
-one large channel cannot evict all other channels and threads. On read: emit the
-cached page immediately (updating `touchedAt`), and when `phase === 'live'`
-revalidate `head` pages, `snap:*`, and any `stale: true` page in the background
-unless the active SSE `domain_rev` already confirms the cached ETag is fresh
-(`isUrlFresh` skips redundant GETs until a `domain_rev` bump, reconnect, or
-explicit refresh; older cursor pages are immutable-window snapshots and only
-revalidate when `stale: true` or explicitly refreshed). Always merge cached feed
-pages through `mergeHistoryNodes` / `mergeHistoryEdges` with `remote` (higher
-`version` or `deleted` wins) and the `pending` stratum. On SSE `delete_node`,
-strip the deleted ID from cached `pages` on `P2` idle so deleted messages never
-resurrect after an offline reload. Never cache `404` or `5xx` responses as
-offline hits (except recording `notFound` in memory for the current online
+**Tier-aware byte budget, metadata index & freshness rules:** `pages` is
+byte-governed (`128 MiB` mobile / `256 MiB` desktop, clamped by
+`navigator.storage.estimate()`, `4 MiB` max entry, `16_384` safety cap, no
+narrow per-scope thread cap) and keeps payload-free `pm:<key>` metadata rows
+atomically in `meta` so boot indexing, `stats()`, fence checks, wipes,
+`touch` (throttled `60 s`), `markPagesStale`, and quota `trim` read/write `0`
+`pages` payloads (`prewarmL1` ranks `pm:` and reads strictly `<= capN`
+payloads; legacy/drifted DBs reconcile via `pages.getAllKeys()` + streaming
+cursor). Eviction drops `archive` before `primary` before `snap`, and
+`putPages(..., { tier: 'archive', promoteL1: false })` batches background
+archive writes without churning L1 RAM (`<= 16 MiB`). On read: emit the
+cached page immediately (updating metadata `touchedAt`), and when
+`phase === 'live'` revalidate `head` pages, `snap:*`, and any `stale: true`
+page in the background unless the active SSE `domain_rev` already confirms the
+cached ETag is fresh (`isUrlFresh` skips redundant GETs until a `domain_rev`
+bump, reconnect, or explicit refresh; older cursor pages are immutable-window
+snapshots and only revalidate when `stale: true` or explicitly refreshed).
+Always merge cached feed pages through `mergeHistoryNodes` /
+`mergeHistoryEdges` with `remote` (higher `version` or `deleted` wins) and the
+`pending` stratum. On SSE `delete_node`, `stripDeletedNode(nodeId, hints?)`
+scrubs targeted `{ threadId, channel, kind }` pages in `O(1)` when hinted or
+persists a bounded (`1,024`) deleted-node tombstone set in `meta['dt']`
+applied lazily on read across `feed`, `thread`, `tasks`, and `read_cache`
+pages (cleared on `clearRemoteCache`/purge, falling back to `markPagesStale`
+on overflow) so deleted messages never resurrect after an offline reload and
+never trigger a full-store payload scan. Never cache `404` or `5xx` responses
+as offline hits (except recording `notFound` in memory for the current online
 session).
 
 #### Content-Addressed Blob Cache (`/api/blobs/{id}`)
@@ -946,13 +1059,18 @@ session).
 On `QuotaExceededError` during any IndexedDB write, retry after each step in
 order:
 
-1.  Delete oldest 50% of `blobs` where `pinned === 0`.
-2.  Delete remaining `blobs` where `pinned === 0`, plus oldest 50% of `pages`
-    where `pinned !== 1` (non-`snap` before `snap`).
+1.  Delete oldest 50% of `blobs` where `pinned === 0` and all `archive`-tier
+    `pages` where `pinned !== 1` (archive writes themselves yield gracefully
+    after evicting older `archive` entries without latching permanent
+    `storageDegraded`).
+2.  Delete remaining `blobs` where `pinned === 0`, plus oldest 50% of
+    remaining `pages` where `pinned !== 1` (`archive` before `primary` before
+    `snap`).
 3.  Delete all remaining `pages` (`pinned !== 1`), clear `boot_snapshot`, and
     delete oldest 50% of `records` not in `pinsOf(outbox)`.
-4.  Delete all remaining `records` not in `pinsOf(outbox)` and clear `meta['m']`
-    (forcing a clean snapshot resync on reconnect).
+4.  Delete all remaining `records` not in `pinsOf(outbox)` and delete
+    `meta['m']` and `meta['dt']` (preserving pinned `pm:` rows and forcing a
+    clean snapshot resync on reconnect).
 5.  **Stop.** Never evict `outbox`, `drafts`, `local`, or `blobs` with
     `pinned === 1`. If a durable user write still fails, set
     `storageDegraded = true`, surface an explicit error toast, and retain the
@@ -1177,6 +1295,20 @@ so `GET /api/ops/{client_op_id}` resolves **all** of them.
     `task`/`goal` edits use `POST /api/commit` with
     `task-<uuidv7>`/`task-<uuidv7>` and `NodeVersion` CAS, never touching
     engine-managed `wl:*` tags.
+-   **Views ([`views.md`](views.md) §7.2):** `action: 'views.op'` routes every
+    reversible (`two-way`) Views mutation — instance create/clone, move/resize/
+    reorder (coalesced per instance while unsent via `vw:mv:<id>[:<prevOp>]`,
+    scoped after any preceding pending op to avoid dependency cycles), update,
+    selection, nav-pin sync, soft-close/restore, plus `view_annotation`,
+    `view_saved_filter`, and `view_record` save/delete — through the
+    partitioned outbox against `/api/views/*` 2-phase `client_op_id`
+    idempotency (`ui/src/views_rpc.rs`) and `GET /api/ops/{client_op_id}` probe
+    dedupe. Pending `vi_pending_<op>` creates chain post-create moves, updates,
+    pins, and overlays via `dependsOn` with deterministic server-ID
+    substitution (backed by `/api/ops/{chainOp}` after reload). `one-way` class
+    deletion and staged capability-widening approvals remain online-only with
+    `<imp-confirm-gate>` and `E_OFFLINE_ONE_WAY`; Ring 3b/tainted views enqueue
+    `0` mutations (`E_TAINT_BLOCKED`).
 -   **Read markers:** Always update `local['swarm.read.v1']`
     (`Record<scopeKey, number>`, per channel and thread) immediately offline
     (M1). In M2, also enqueue a `quiet: true` `POST /api/commit` `TablePut`
@@ -1218,24 +1350,28 @@ so `GET /api/ops/{client_op_id}` resolves **all** of them.
     independent `blob.upload`s ahead of their dependent op). Persist
     `status: 'inflight'`, `attempts + 1`, and `lastAttemptAt` to IndexedDB
     *before* calling the network.
--   **Outbox-first reversible writes & stall timeout (SP-1):** Reversible
+-   **Outbox-first reversible writes & stall timeout (SP-1, SP-2):** Reversible
     `two-way` writes in Chat/Threads/Reactions/Channels (create and
     description-only CAS update), Tasks (create, update, title, link, decide,
     defer, and proposal accept/dismiss/defer), Feedback (text-only on frame `0`;
-    media-backed with an immediate preparing count while encoding/staging), and
-    local Flywheel triage (`defer`, `reject`, `reopen`) commit through
+    media-backed with an immediate preparing count while encoding/staging),
+    local Flywheel triage (`defer`, `reject`, `reopen`), and Diff Mode
+    (`diff.progress`, `diff.comment.reply`, `diff.comment.resolve`, and local
+    `diff.review.submit` — lazy-registered on the host outbox so
+    `plugins/diff/ui/dist/index.js` stays `<= 680 B` gz) commit through
     `state.enqueue()` at `0 ms` even when `sync.phase === 'live'`, never
     blocking UI actions on a slow or black-holed socket. `one-way`, auth/key,
-    admin, host-approval, channel rename/delete, and external Flywheel `reject`
-    remain online-only. Every `/api/commit`, `/api/ops/{client_op_id}`
-    `probeOp` (including response-body reads), registered action executor, and
-    CAS fallback read is bounded by `attemptTimeoutMs` (default
-    `DEFAULT_ATTEMPT_TIMEOUT_MS = 10_000` ms, configurable on `StateOptions`,
-    `StoreTransportOptions`, and `MountWorkbenchOptions`). On timeout, the
-    per-attempt `AbortSignal` aborts and a `TimeoutError` race rejects even if
-    an executor ignores `ctx.signal`, marking in-flight attempts `sent: true`
-    -> `queued` (`needsProbe: true`) with backoff so single-leader drain never
-    wedges and dropped acks probe before retry.
+    admin, host-approval, channel rename/delete, external Flywheel `reject`,
+    and external Diff sync/publish remain online-only. Every `/api/commit`,
+    `/api/ops/{client_op_id}` `probeOp` (including response-body reads),
+    registered action executor, and CAS fallback read is bounded by
+    `attemptTimeoutMs` (default `DEFAULT_ATTEMPT_TIMEOUT_MS = 10_000` ms,
+    configurable on `StateOptions`, `StoreTransportOptions`, and
+    `MountWorkbenchOptions`). On timeout, the per-attempt `AbortSignal` aborts
+    and a `TimeoutError` race rejects even if an executor ignores `ctx.signal`,
+    marking in-flight attempts `sent: true` -> `queued` (`needsProbe: true`)
+    with backoff so single-leader drain never wedges and dropped acks probe
+    before retry.
 -   **Backoff & triggers:** Honor `Retry-After` (clamped to
     `[250 ms, 300_000 ms]`); otherwise use full-jitter exponential backoff
     `floor(random() * min(30_000, 250 * 2 ** min(10, attempts)))`. Reset backoff
@@ -1291,18 +1427,27 @@ so `GET /api/ops/{client_op_id}` resolves **all** of them.
     `@imp/core/state` and styled via `<imp-badge data-commit-state>`
     (`pending | queued | review`) in `ui/components/badge.css` with zero grace
     delay and stable width/line-height (`0` layout shift, preserving
-    `<= 40 px` desktop / `<= 56 px` mobile row density). Non-quiet uncommitted
+    (`<= 40 px` desktop / `<= 56 px` mobile row density). Non-quiet uncommitted
     messages, replies, channels, task rows/details/proposals, Flywheel triage
-    rows, and Sync & Queue items map `queued` (live, unsent, unblocked) and
-    `inflight` to **`Pending`** (`neutral`, subtle dashed outline), `queued`
-    (offline/reconnecting/auth-paused, `attempts > 0`, `needsProbe`, or
-    waiting on a parked/review dependency) to **`Queued`** (`neutral`, dashed
-    surface pill; `Queued offline` on offline Flywheel chips), and
+    rows, Diff Mode replies/resolves/progress/local review comments, Views
+    dashboard tiles/catalog rows/host headers/overlays/records, and Sync & Queue
+    items map `queued` (live, unsent, unblocked) and `inflight` to **`Pending`**
+    (`neutral`, subtle dashed outline), `queued` (offline, reconnecting,
+    auth-paused, `attempts > 0`, `needsProbe`, or waiting on a parked/review
+    dependency) to **`Queued`** (`neutral`, dashed surface pill;
+    `Queued offline` on offline Flywheel chips), and
     `conflict`/`unknown`/`failed` to **`Needs review`** (`warn` for
     `conflict`/`unknown`, `danger` for `failed`), clearing seamlessly in place
     on `acked`/SSE retirement. Live `Pending` chat messages reuse the inline
     `<imp-message>` header (or compact) `[data-part="pending-badge"]` so no
-    extra control strip shifts rows on fast ack. Reactions show a muted dashed
+    extra control strip shifts rows on fast ack. Once `/api/commit` or
+    `POST /api/reply` / `PATCH /api/tasks/{id}` acks before SSE or history
+    revalidation catches up, client send overlays (`bus.ackedSends` for Chat,
+    Thread, and `/btw`; per-client `replyOverlays` for Tasks discussion) retain
+    the committed row continuously across outbox retirement, stale pre-send
+    `/api/feed` or task `GET` responses, and SSE reconnect/resync until
+    confirmed by `id`/`client_op_id`, deleted on server, or wiped on
+    sign-out/store/principal switch. Reactions show a muted dashed
     ring with `data-pending`, `data-commit-state`, and `(<label>)` in
     `aria-label`/`title`; `quiet` read markers show no badge. Task overlays
     keep `conflict`/`unknown`/`failed` ops (and their dependents) from
@@ -1473,12 +1618,16 @@ compile time and in `verifiers/doctor.sh` (`verifiers/_path_guards.py`,
     `@imp/core/host/sw` facade; only `ui/core/host/` imports
     `ui/core/host/sse_worker.ts`).
 -   **Host-only core zone (`ui/core/host/`):** `client.ts`, `platform.ts`,
-    `store.ts`, `sse_worker.ts`, `sw.ts`, and `webmcp_server.ts` live under flat
-    `ui/core/host/` (`<= 1` subdirectory under `ui/core/`).
+    `store.ts`, `sse_worker.ts`, and `sw.ts` live under flat `ui/core/host/`
+    (`<= 1` subdirectory under `ui/core/`); the lazy server-drive relay lives
+    in host-only `ui/shell/webmcp_server.ts` outside `@imp/core`.
     `ui/src/frame.rs::is_frame_excluded_core_asset` withholds `ui/core/host/*`,
     `ui/core/sw.js`, and `*.{host,sw,worker}.{js,mjs}` from sandboxed frame
-    importmaps, `srcUrl`, `ui/src/surface_verify.rs`, and wildcard CORS
-    (`Cross-Origin-Resource-Policy: same-origin` in `ui/src/asset_pack.rs`).
+    importmaps, `srcUrl`, `ui/src/surface_verify.rs`, and wildcard CORS, and
+    `is_frame_excluded_ui_asset` additionally withholds `ui/shell/*`,
+    `ui/shell_boot.js`, and packed UI ESM chunks
+    (`Cross-Origin-Resource-Policy: same-origin` in `ui/src/asset_pack.rs` and
+    `ui/src/static_host.rs`).
     Frame-safe `ui/core/` shares `SyncTransport` contracts via zero-runtime
     `ui/core/transports/types.d.ts` and may not import `ui/core/host/*` or call
     `fetch`, `EventSource`, `Worker`, `SharedWorker`, `WebSocket`,
@@ -1492,14 +1641,16 @@ compile time and in `verifiers/doctor.sh` (`verifiers/_path_guards.py`,
     `plugins/<a>/ui -> plugins/<b>/ui` imports, and `0` unguarded top-level
     DOM/network/timer/worker side effects (including IIFEs and `static {}`
     blocks; `ui/core/` also forbids top-level network/timer/worker spawns).
-    Exactly two zero-import pre-core bootstrap files carry pinned,
-    subtraction-only caps in `OSS_PRE_CORE_RAW_API_CAPS` (and fail if they ever
-    add a static import): Layer-1 `ui/theme/theme.ts` (`localStorage: 5`,
-    preserving zero-import `@imp/theme` and zero-FOUC `imp:theme` bootstrap) and
-    standalone `ui/shell/shell_boot.ts` (`fetch: 1`, `localStorage: 1`,
+    Exactly three zero-import pre-core files carry pinned, subtraction-only caps
+    in `OSS_PRE_CORE_RAW_API_CAPS` (and fail if they ever add a static import):
+    Layer-1 `ui/theme/theme.ts` (`localStorage: 5`, preserving zero-import
+    `@imp/theme` and zero-FOUC `imp:theme` bootstrap), standalone
+    `ui/shell/shell_boot.ts` (`fetch: 1`, `localStorage: 1`,
     `sessionStorage: 2`, `indexedDB: 2`, `ImpHost: 1`, kept outside `ui/core/`
-    and `ui/dist/boot.js` for boot/core gzip budgets). See
-    [`mobile-native.md`](mobile-native.md) §4.4 for Zone A / Zone B rules.
+    and `ui/dist/boot.js` for boot/core gzip budgets), and standalone
+    `ui/shell/store_http_client.ts` (`fetch: 1`, direct-to-Store HTTP/SSE SDK
+    kept outside `ui/core/`). See [`mobile-native.md`](mobile-native.md) §4.4
+    for Zone A / Zone B rules.
 
 ## 7. Must-Handle Edge Cases
 

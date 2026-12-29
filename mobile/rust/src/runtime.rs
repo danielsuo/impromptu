@@ -15,20 +15,28 @@ use impromptu_core::plugin::{register_builtin_plugins, BuiltinEntry};
 use impromptu_store::rpc_server as store_sqlite_rpc;
 #[cfg(split_store_sqlite)]
 use impromptu_store_sqlite::rpc_server as store_sqlite_rpc;
-use impromptu_ui::asset_pack::EmbeddedPluginAssetPack;
-use impromptu_ui::{start_server, ServerConfig, ServerHandle};
+use axum::body::{Body, Bytes};
+use axum::extract::{Request, State};
+use axum::http::{header, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use impromptu_store_http::{
+    generate_instance_id, AuthScope, DigestTokenAuthBackend, Principal, StoreHttpHandle,
+    StoreHttpServer, TokenGrant,
+};
+use impromptu_ui::asset_pack::{embedded_asset_manifest, is_sha16, EmbeddedPluginAssetPack};
+use impromptu_ui::static_host::{StaticUiConfig, StaticUiHost};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Read as _;
-use std::path::{Path, PathBuf};
+use std::net::SocketAddr;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Once};
+use subtle::ConstantTimeEq;
 
 pub const DEMO_AUTH_COOKIE_NAME: &str = "imp_ui_auth";
 pub const DEMO_INSTANCE_NAME: &str = "Impromptu Demo";
 const DEMO_STAMP_FILE: &str = "demo-stamp.json";
-/// Keeps the standing in-process demo agents (`agent:solver`, `agent:reviewer`) live across an
-/// interactive demo session without spawning background heartbeat writers.
-const DEMO_STALE_AFTER_SECS: u64 = 14_400;
 
 const SWARM_CONSUMED: &[&str] = &[
     impromptu_store::EVENT_STORE_COMMIT_BEFORE,
@@ -44,42 +52,60 @@ const SWARM_CONSUMED: &[&str] = &[
 /// when no on-disk `ui_assets_root` overlay is supplied (and Ring 1a trust for
 /// bundled first-party plugin modules including `agents`, `diff`, and `views`).
 pub fn first_party_embedded_plugin_assets() -> Vec<EmbeddedPluginAssetPack> {
+    const WORKBENCH_UI_ASSETS: &[(&str, &[u8])] =
+        impromptu_ui_assets::require_plugin_pack(impromptu_workbench::PLUGIN_NAME);
+    const AGENTS_UI_ASSETS: &[(&str, &[u8])] =
+        impromptu_ui_assets::require_plugin_pack(impromptu_agents::PLUGIN_NAME);
+    const DIFF_UI_ASSETS: &[(&str, &[u8])] =
+        impromptu_ui_assets::require_plugin_pack(impromptu_diff::PLUGIN_NAME);
+    const SPEECH2TEXT_UI_ASSETS: &[(&str, &[u8])] =
+        impromptu_ui_assets::require_plugin_pack(impromptu_speech2text::PLUGIN_NAME);
+    const MODELS_UI_ASSETS: &[(&str, &[u8])] =
+        impromptu_ui_assets::require_plugin_pack(impromptu_models::PLUGIN_NAME);
+    const FLYWHEEL_UI_ASSETS: &[(&str, &[u8])] =
+        impromptu_ui_assets::require_plugin_pack(impromptu_flywheel::PLUGIN_NAME);
+    const TASKS_UI_ASSETS: &[(&str, &[u8])] =
+        impromptu_ui_assets::require_plugin_pack(impromptu_tasks::PLUGIN_NAME);
+    const SWARM_UI_ASSETS: &[(&str, &[u8])] =
+        impromptu_ui_assets::require_plugin_pack(impromptu_swarm::PLUGIN_NAME);
+    const VIEWS_UI_ASSETS: &[(&str, &[u8])] =
+        impromptu_ui_assets::require_plugin_pack(impromptu_views::PLUGIN_NAME);
     vec![
         EmbeddedPluginAssetPack {
             plugin: impromptu_workbench::PLUGIN_NAME,
-            assets: impromptu_workbench::EMBEDDED_UI_ASSETS,
+            assets: WORKBENCH_UI_ASSETS,
         },
         EmbeddedPluginAssetPack {
             plugin: impromptu_agents::PLUGIN_NAME,
-            assets: impromptu_agents::embedded_ui_assets(),
+            assets: AGENTS_UI_ASSETS,
         },
         EmbeddedPluginAssetPack {
-            plugin: "diff",
-            assets: impromptu_diff::EMBEDDED_UI_ASSETS,
+            plugin: impromptu_diff::PLUGIN_NAME,
+            assets: DIFF_UI_ASSETS,
         },
         EmbeddedPluginAssetPack {
             plugin: impromptu_speech2text::PLUGIN_NAME,
-            assets: impromptu_speech2text::EMBEDDED_UI_ASSETS,
+            assets: SPEECH2TEXT_UI_ASSETS,
         },
         EmbeddedPluginAssetPack {
             plugin: impromptu_models::PLUGIN_NAME,
-            assets: impromptu_models::embedded_ui_assets(),
+            assets: MODELS_UI_ASSETS,
         },
         EmbeddedPluginAssetPack {
             plugin: impromptu_flywheel::PLUGIN_NAME,
-            assets: impromptu_flywheel::embedded_ui_assets(),
+            assets: FLYWHEEL_UI_ASSETS,
         },
         EmbeddedPluginAssetPack {
             plugin: impromptu_tasks::PLUGIN_NAME,
-            assets: impromptu_tasks::embedded_ui_assets(),
+            assets: TASKS_UI_ASSETS,
         },
         EmbeddedPluginAssetPack {
             plugin: impromptu_swarm::PLUGIN_NAME,
-            assets: impromptu_swarm::embedded_ui_assets(),
+            assets: SWARM_UI_ASSETS,
         },
         EmbeddedPluginAssetPack {
-            plugin: "views",
-            assets: impromptu_views::EMBEDDED_UI_ASSETS,
+            plugin: impromptu_views::PLUGIN_NAME,
+            assets: VIEWS_UI_ASSETS,
         },
     ]
 }
@@ -89,53 +115,90 @@ fn embedded_mobile_builtin_entries() -> Vec<BuiltinEntry> {
         BuiltinEntry::new(
             "agents",
             "impromptu-agents",
-            Some(include_str!("../../../plugins/agents/plugin.toml")),
+            Some(include_str!("../../../packages/agents/plugin.toml")),
             |launch, r, w| async move {
-                impromptu_agents::run_plugin_io_with_env(r, w, &launch.spec.env).await
+                impromptu_agents::run_plugin_io_with_env_and_host(
+                    r,
+                    w,
+                    &launch.spec.env,
+                    Arc::new(impromptu_store::tools::DefaultPluginStoreHost),
+                )
+                .await
             },
         ),
         BuiltinEntry::new(
             "diff",
             "impromptu-diff",
-            Some(include_str!("../../../plugins/diff/plugin.toml")),
+            Some(include_str!("../../../packages/diff/plugin.toml")),
             |launch, r, w| async move {
-                impromptu_diff::run_plugin_io_with_env(r, w, &launch.spec.env).await
+                impromptu_diff::run_plugin_io_with_env_and_host(
+                    r,
+                    w,
+                    &launch.spec.env,
+                    Arc::new(impromptu_store::tools::DefaultPluginStoreHost),
+                )
+                .await
             },
         ),
         BuiltinEntry::new(
             "feedback",
             "impromptu-feedback",
-            Some(include_str!("../../../plugins/feedback/plugin.toml")),
+            Some(include_str!("../../../packages/feedback/plugin.toml")),
             |launch, r, w| async move {
-                impromptu_feedback::run_plugin_io_with_env(r, w, &launch.spec.env).await
+                impromptu_feedback::run_plugin_io_with_env_and_host(
+                    r,
+                    w,
+                    &launch.spec.env,
+                    Arc::new(impromptu_store::tools::DefaultPluginStoreHost),
+                )
+                .await
             },
         ),
         BuiltinEntry::new(
             "flywheel",
             "impromptu-flywheel",
-            Some(include_str!("../../../plugins/flywheel/plugin.toml")),
+            Some(include_str!("../../../packages/flywheel/plugin.toml")),
             |launch, r, w| async move {
-                impromptu_flywheel::run_plugin_io_with_env(r, w, &launch.spec.env).await
+                impromptu_flywheel::run_plugin_io_with_env_and_host(
+                    r,
+                    w,
+                    &launch.spec.env,
+                    Arc::new(impromptu_store::tools::DefaultPluginStoreHost),
+                )
+                .await
             },
         ),
         BuiltinEntry::new(
             "knowledge",
             "impromptu-knowledge",
-            Some(include_str!("../../../plugins/knowledge/plugin.toml")),
+            Some(include_str!("../../../packages/knowledge/plugin.toml")),
             |launch, r, w| async move {
-                impromptu_knowledge::run_plugin_io_with_env(r, w, &launch.spec.env).await
+                impromptu_knowledge::run_plugin_io_with_env_and_host(
+                    r,
+                    w,
+                    &launch.spec.env,
+                    Arc::new(impromptu_store::tools::DefaultPluginStoreHost),
+                )
+                .await
             },
         ),
         BuiltinEntry::new(
             "models",
             "impromptu-models",
-            Some(include_str!("../../../plugins/models/plugin.toml")),
-            |_launch, r, w| async move { impromptu_models::oop_bin::run_models_plugin_io(r, w).await },
+            Some(include_str!("../../../packages/models/plugin.toml")),
+            |_launch, r, w| async move {
+                impromptu_models::oop_bin::run_models_plugin_io_with_host(
+                    r,
+                    w,
+                    Arc::new(impromptu_store::tools::DefaultPluginStoreHost),
+                )
+                .await
+            },
         ),
         BuiltinEntry::new(
             "rbac",
             "impromptu-rbac",
-            Some(include_str!("../../../plugins/services/plugin.toml")),
+            Some(include_str!("../../../packages/services/plugin.toml")),
             |_launch, r, w| async move {
                 impromptu_services::rbac::build_rbac_oop_plugin()
                     .serve_io(r, w)
@@ -145,15 +208,21 @@ fn embedded_mobile_builtin_entries() -> Vec<BuiltinEntry> {
         BuiltinEntry::new(
             "skills",
             "impromptu-skills",
-            Some(include_str!("../../../plugins/skills/plugin.toml")),
+            Some(include_str!("../../../packages/skills/plugin.toml")),
             |launch, r, w| async move {
-                impromptu_skills::plugin::run_plugin_io_with_env(r, w, launch.spec.env).await
+                impromptu_skills::plugin::run_plugin_io_with_env_and_host(
+                    r,
+                    w,
+                    launch.spec.env,
+                    Arc::new(impromptu_store::tools::DefaultPluginStoreHost),
+                )
+                .await
             },
         ),
         BuiltinEntry::new(
             "speech2text",
             "impromptu-speech2text",
-            Some(include_str!("../../../plugins/speech2text/plugin.toml")),
+            Some(include_str!("../../../packages/speech2text/plugin.toml")),
             |launch, r, w| async move {
                 let cfg = launch.config_path();
                 impromptu_speech2text::run_stdio_plugin_with_io(cfg.as_deref(), r, w).await
@@ -162,7 +231,7 @@ fn embedded_mobile_builtin_entries() -> Vec<BuiltinEntry> {
         BuiltinEntry::new(
             "store",
             "impromptu-store",
-            Some(include_str!("../../../plugins/store/plugin.toml")),
+            Some(include_str!("../../../packages/store/plugin.toml")),
             |launch, r, w| async move {
                 let opener = Arc::new(store_sqlite_rpc::SharedStoreOpener::new(
                     store_sqlite_rpc::SqliteStoreOpener,
@@ -184,7 +253,7 @@ fn embedded_mobile_builtin_entries() -> Vec<BuiltinEntry> {
         BuiltinEntry::new(
             "swarm",
             "impromptu-swarm",
-            Some(include_str!("../../../plugins/swarm/plugin.toml")),
+            Some(include_str!("../../../packages/swarm/plugin.toml")),
             |_launch, r, w| async move {
                 let builder = impromptu_swarm::store_util::build_oop_store_plugin_with_host(
                     impromptu_swarm::SWARM_NAME,
@@ -200,7 +269,7 @@ fn embedded_mobile_builtin_entries() -> Vec<BuiltinEntry> {
         BuiltinEntry::new(
             "tape",
             "impromptu-tape",
-            Some(include_str!("../../../plugins/tape/plugin.toml")),
+            Some(include_str!("../../../packages/tape/plugin.toml")),
             |launch, r, w| async move {
                 let cfg = impromptu_tape::TapeEnvConfig::from_env_map(&launch.spec.env);
                 impromptu_tape::stdio_plugin::run_plugin_io(r, w, cfg).await
@@ -209,33 +278,51 @@ fn embedded_mobile_builtin_entries() -> Vec<BuiltinEntry> {
         BuiltinEntry::new(
             "tasks",
             "impromptu-tasks",
-            Some(include_str!("../../../plugins/tasks/plugin.toml")),
+            Some(include_str!("../../../packages/tasks/plugin.toml")),
             |launch, r, w| async move {
-                impromptu_tasks::run_plugin_io_with_env(r, w, &launch.spec.env).await
+                impromptu_tasks::run_plugin_io_with_env_and_host(
+                    r,
+                    w,
+                    &launch.spec.env,
+                    Arc::new(impromptu_store::tools::DefaultPluginStoreHost),
+                )
+                .await
             },
         ),
         BuiltinEntry::new(
             "telemetry",
             "impromptu-telemetry",
-            Some(include_str!("../../../plugins/telemetry/plugin.toml")),
+            Some(include_str!("../../../packages/telemetry/plugin.toml")),
             |launch, r, w| async move {
                 let cfg = launch.config_path();
-                impromptu_telemetry::run_plugin_io_with_env(r, w, cfg.as_deref(), launch.spec.env)
-                    .await
+                impromptu_telemetry::run_plugin_io_with_env_and_host(
+                    r,
+                    w,
+                    cfg.as_deref(),
+                    launch.spec.env,
+                    Arc::new(impromptu_store::tools::DefaultPluginStoreHost),
+                )
+                .await
             },
         ),
         BuiltinEntry::new(
             "views",
             "impromptu-views",
-            Some(include_str!("../../../plugins/views/plugin.toml")),
+            Some(include_str!("../../../packages/views/plugin.toml")),
             |launch, r, w| async move {
-                impromptu_views::run_plugin_io_with_env(r, w, &launch.spec.env).await
+                impromptu_views::run_plugin_io_with_env_and_host(
+                    r,
+                    w,
+                    &launch.spec.env,
+                    Arc::new(impromptu_store::tools::DefaultPluginStoreHost),
+                )
+                .await
             },
         ),
         BuiltinEntry::new(
             "workbench",
             "impromptu-workbench",
-            Some(include_str!("../../../plugins/workbench/plugin.toml")),
+            Some(include_str!("../../../packages/workbench/plugin.toml")),
             |launch, r, w| async move {
                 let cfg = launch.config_path();
                 impromptu_workbench::run_stdio_plugin_with_io(cfg.as_deref(), r, w).await
@@ -589,45 +676,234 @@ enabled = true
     Ok((auth_dir, cfg_path))
 }
 
-/// Collects sorted immediate `<plugins_dir>/<plugin>/` directories that contain a
-/// `plugin.toml` manifest, matching `core::plugin::discovery`'s per-plugin root contract.
-fn collect_bundled_plugin_dirs(plugins_dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(plugins_dir) else {
-        return Vec::new();
-    };
-    let mut dirs: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.is_dir() && p.join("plugin.toml").is_file())
-        .collect();
-    dirs.sort();
-    dirs
+#[derive(Clone)]
+struct DemoGateState {
+    auth_token: Arc<String>,
+    bearer_header: HeaderValue,
+    expected_origin: String,
+    ui_assets_root: Option<PathBuf>,
 }
 
-/// Materializes embedded built-in `plugin.toml` manifests under `<app_support>/demo-plugins/`
-/// when no on-disk `ui_assets_root/plugins/` bundle is supplied (embedded-asset fallback),
-/// so all first-party plugins still resolve identically to bundled/OTA launches.
-fn ensure_fallback_plugin_manifest_roots(app_support_dir: &Path) -> Result<Vec<PathBuf>, String> {
-    let base = app_support_dir.join("demo-plugins");
-    let manifests: Vec<(String, &'static str)> = embedded_mobile_builtin_entries()
-        .into_iter()
-        .filter_map(|e| e.manifest_toml.map(|m| (e.name, m)))
-        .collect();
-    let mut roots = Vec::with_capacity(manifests.len());
-    for (name, manifest_toml) in manifests {
-        let dir = base.join(&name);
-        fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-        let path = dir.join("plugin.toml");
-        let unchanged = fs::read_to_string(&path)
-            .ok()
-            .is_some_and(|cur| cur == manifest_toml);
-        if !unchanged {
-            write_atomic_file(&path, manifest_toml.as_bytes())?;
-        }
-        roots.push(dir);
+fn ct_token_eq(candidate: &str, expected: &str) -> bool {
+    let a = candidate.as_bytes();
+    let b = expected.as_bytes();
+    a.len() == b.len() && bool::from(a.ct_eq(b))
+}
+
+fn has_valid_bearer(req: &Request, expected: &str) -> bool {
+    let mut vals = req.headers().get_all(header::AUTHORIZATION).iter();
+    let Some(first) = vals.next() else {
+        return false;
+    };
+    if vals.next().is_some() {
+        return false;
     }
-    roots.sort();
-    Ok(roots)
+    first
+        .to_str()
+        .ok()
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .is_some_and(|tok| ct_token_eq(tok.trim(), expected))
+}
+
+fn has_valid_demo_cookie(req: &Request, expected: &str) -> bool {
+    let mut matched = false;
+    for hv in req.headers().get_all(header::COOKIE) {
+        let Ok(raw) = hv.to_str() else {
+            continue;
+        };
+        for pair in raw.split(';') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k.trim() == DEMO_AUTH_COOKIE_NAME {
+                    if !ct_token_eq(v.trim(), expected) {
+                        return false;
+                    }
+                    matched = true;
+                }
+            }
+        }
+    }
+    matched
+}
+
+fn is_same_origin_mutation(req: &Request, expected_origin: &str, require_origin: bool) -> bool {
+    let mut sfs = req.headers().get_all("sec-fetch-site").iter();
+    if let Some(first) = sfs.next() {
+        if !std::iter::once(first)
+            .chain(sfs)
+            .all(|v| v.to_str().is_ok_and(|s| s.trim().eq_ignore_ascii_case("same-origin")))
+        {
+            return false;
+        }
+    }
+    let mut origins = req.headers().get_all(header::ORIGIN).iter();
+    match origins.next() {
+        Some(first) if origins.next().is_none() => first
+            .to_str()
+            .is_ok_and(|o| o.trim().eq_ignore_ascii_case(expected_origin)),
+        Some(_) => false,
+        None => !require_origin,
+    }
+}
+
+fn overlay_mime(rel: &str) -> Option<&'static str> {
+    let ext = rel.rsplit_once('.')?.1;
+    match ext {
+        "css" => Some("text/css; charset=utf-8"),
+        "js" | "mjs" => Some("text/javascript; charset=utf-8"),
+        "json" => Some("application/json"),
+        "html" => Some("text/html; charset=utf-8"),
+        "svg" => Some("image/svg+xml"),
+        "png" => Some("image/png"),
+        "woff2" => Some("font/woff2"),
+        _ => None,
+    }
+}
+
+/// Serves `GET`/`HEAD` `/assets/<sha16>/ui/<rel>` from the live `ui_assets_root` symlink target
+/// when its `ui/dist/asset_manifest.json` matches `<sha16>`, strictly confined inside `ui/dist/`.
+fn try_serve_live_overlay_asset(
+    ui_root: &Path,
+    method: &Method,
+    req_path: &str,
+) -> Option<Response> {
+    if !matches!(*method, Method::GET | Method::HEAD) {
+        return None;
+    }
+    let after = req_path.strip_prefix("/assets/")?;
+    let (hash, rest) = after.split_once("/ui/")?;
+    if !is_sha16(hash)
+        || rest.is_empty()
+        || rest.contains('\\')
+        || rest.contains('\0')
+        || rest.contains('%')
+    {
+        return None;
+    }
+    let mime = overlay_mime(rest)?;
+    let canon_root = fs::canonicalize(ui_root).ok()?;
+    let canon_dist = fs::canonicalize(canon_root.join("ui/dist")).ok()?;
+    let mf_bytes = fs::read(canon_dist.join("asset_manifest.json")).ok()?;
+    let mf: serde_json::Value = serde_json::from_slice(&mf_bytes).ok()?;
+    if mf.get("asset_manifest_hash").and_then(|v| v.as_str()) != Some(hash) {
+        return None;
+    }
+    let mut cand = canon_dist.clone();
+    for comp in Path::new(rest).components() {
+        match comp {
+            Component::Normal(seg) if !seg.to_string_lossy().starts_with('.') => cand.push(seg),
+            _ => return None,
+        }
+    }
+    let canon_file = fs::canonicalize(&cand).ok()?;
+    let meta = fs::metadata(&canon_file).ok()?;
+    if !canon_file.starts_with(&canon_dist) || !meta.is_file() || meta.len() > 16 * 1024 * 1024 {
+        return None;
+    }
+    let bytes = fs::read(&canon_file).ok()?;
+    let body = if *method == Method::HEAD {
+        Body::empty()
+    } else {
+        Body::from(bytes)
+    };
+    let mut resp = (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        body,
+    )
+        .into_response();
+    if matches!(mime, "image/svg+xml" | "text/html; charset=utf-8") {
+        resp.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("default-src 'none'; sandbox"),
+        );
+    }
+    Some(resp)
+}
+
+async fn demo_auth_and_overlay_mw(
+    State(gate): State<DemoGateState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path().to_string();
+    let is_public = matches!(*req.method(), Method::GET | Method::HEAD)
+        && matches!(
+            path.as_str(),
+            "/healthz"
+                | "/readyz"
+                | "/api/hello"
+                | "/.well-known/impromptu"
+                | "/stores/default/healthz"
+                | "/stores/default/readyz"
+                | "/stores/default/api/hello"
+        );
+    if !is_public {
+        let has_auth = req.headers().contains_key(header::AUTHORIZATION);
+        let bearer_ok = has_auth && has_valid_bearer(&req, &gate.auth_token);
+        let cookie_ok = !has_auth && has_valid_demo_cookie(&req, &gate.auth_token);
+        if !bearer_ok && !cookie_ok {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        let is_safe = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
+        if !is_safe && !is_same_origin_mutation(&req, &gate.expected_origin, cookie_ok) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        if cookie_ok && (path == "/stores/default" || path.starts_with("/stores/default/")) {
+            req.headers_mut()
+                .insert(header::AUTHORIZATION, gate.bearer_header.clone());
+        }
+    }
+    if let Some(ref root) = gate.ui_assets_root {
+        if let Some(resp) = try_serve_live_overlay_asset(root, req.method(), &path) {
+            return resp;
+        }
+    }
+    next.run(req).await
+}
+
+fn build_demo_shell_html(hash: &str) -> String {
+    let boot_js = if impromptu_ui_assets::lookup_asset("ui/shell_boot.js").is_some() {
+        "ui/shell_boot.js"
+    } else {
+        "ui/boot.js"
+    };
+    format!(
+        "<!doctype html>\n\
+<html lang=\"en\" data-theme=\"terminal-one-dark\" data-scheme=\"dark\">\n\
+<head>\n\
+  <meta charset=\"utf-8\">\n\
+  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content\">\n\
+  <meta name=\"imp-asset-manifest\" content=\"{hash}\">\n\
+  <meta name=\"imp-static-shell\" content=\"1\">\n\
+  <title>Impromptu</title>\n\
+  <link rel=\"stylesheet\" href=\"/assets/{hash}/ui/theme.css\">\n\
+  <link rel=\"stylesheet\" href=\"/assets/{hash}/ui/boot.css\">\n\
+  <link rel=\"manifest\" href=\"/manifest.webmanifest\">\n\
+</head>\n\
+<body>\n\
+  <div id=\"imp-root\" data-imp-static-ui=\"1\"></div>\n\
+  <script type=\"module\" src=\"/assets/{hash}/{boot_js}\"></script>\n\
+</body>\n\
+</html>\n"
+    )
+}
+
+struct DemoServerHandle {
+    ui_shutdown: tokio::sync::oneshot::Sender<()>,
+    ui_task: tokio::task::JoinHandle<()>,
+    store_handle: StoreHttpHandle,
+}
+
+impl DemoServerHandle {
+    async fn shutdown(self) {
+        let _ = self.ui_shutdown.send(());
+        let _ = self.ui_task.await;
+        let _ = self.store_handle.shutdown().await;
+    }
 }
 
 /// Live in-process embedded Impromptu demo server (`127.0.0.1:<port>`).
@@ -635,11 +911,11 @@ pub struct EmbeddedDemoServer {
     cfg: EmbeddedDemoConfig,
     manager: DemoStoreManager,
     session: DemoSessionInfo,
-    handle: Option<ServerHandle>,
+    handle: Option<DemoServerHandle>,
 }
 
 impl EmbeddedDemoServer {
-    /// Starts the embedded loopback `impromptu_ui` + `impromptu_store` server.
+    /// Starts the embedded loopback `StaticUiHost` + colocated `StoreHttpServer`.
     pub async fn start(cfg: EmbeddedDemoConfig) -> Result<Self, String> {
         let manager =
             DemoStoreManager::new(&cfg.bundled_db_path, &cfg.app_support_dir, &cfg.app_version)?;
@@ -661,7 +937,7 @@ impl EmbeddedDemoServer {
         cfg: &EmbeddedDemoConfig,
         prepared: DemoStorePrepared,
         auth_token: String,
-    ) -> Result<(ServerHandle, DemoSessionInfo), String> {
+    ) -> Result<(DemoServerHandle, DemoSessionInfo), String> {
         register_embedded_mobile_builtins();
         let is_fresh_copy = matches!(
             prepared.action,
@@ -670,7 +946,7 @@ impl EmbeddedDemoServer {
                 | DemoStoreAction::ResetFromBundle
         );
         hydrate_demo_runtime_state(&prepared.store_path, is_fresh_copy)?;
-        let (auth_dir, cfg_path) =
+        let (auth_dir, _cfg_path) =
             ensure_isolated_demo_config(&cfg.app_support_dir, is_fresh_copy)?;
         let ui_root = cfg
             .ui_assets_root
@@ -678,38 +954,87 @@ impl EmbeddedDemoServer {
             .filter(|p| !p.as_os_str().is_empty())
             .cloned();
 
-        let mut srv_cfg = ServerConfig::new(&prepared.store_path)
-            .with_config_path(&cfg_path)
-            .with_user_config_path(&cfg_path)
-            .with_human_user(DEMO_HUMAN_HANDLE)
-            .with_embedded_plugin_assets(first_party_embedded_plugin_assets())
-            .with_ui_assets_root(ui_root.clone());
-        srv_cfg.bind = "127.0.0.1".into();
-        srv_cfg.port = cfg.port;
-        srv_cfg.allow_remote = false;
-        srv_cfg.allow_unauthenticated = false;
-        srv_cfg.hot_reload = false;
-        srv_cfg.allow_restart = false;
-        srv_cfg.device_auth = false;
-        srv_cfg.stale_after_secs = DEMO_STALE_AFTER_SECS;
-        srv_cfg.auth_dir = Some(auth_dir);
-        srv_cfg.auth_token = Some(auth_token.clone());
-        srv_cfg.instance_name = Some(DEMO_INSTANCE_NAME.into());
-        srv_cfg.upgrade.enabled = false;
-        let bundled_roots = ui_root
-            .as_ref()
-            .map(|root| collect_bundled_plugin_dirs(&root.join("plugins")))
-            .unwrap_or_default();
-        srv_cfg.builtin_plugin_roots = if bundled_roots.is_empty() {
-            ensure_fallback_plugin_manifest_roots(&cfg.app_support_dir)?
-        } else {
-            bundled_roots
-        };
+        let store = impromptu_store::open_store_path(&prepared.store_path)?;
+        let instance_id = generate_instance_id()?;
+        let auth = Arc::new(DigestTokenAuthBackend::new(instance_id));
+        let principal = Principal::parse(&format!("human:{DEMO_HUMAN_HANDLE}"))?;
+        auth.insert(&auth_token, TokenGrant::bearer(principal, AuthScope::Owner))?;
+        let store_server = StoreHttpServer::from_store(store)
+            .auth_backend(auth)
+            .auth_dir(auth_dir)
+            .display_name(DEMO_INSTANCE_NAME)
+            .build()?;
+        let store_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("bind demo store_http: {e}"))?;
+        let store_handle = store_server
+            .spawn(store_listener)
+            .map_err(|e| format!("spawn demo store_http: {e}"))?;
+        let store_url = reqwest::Url::parse(&store_handle.base_url())
+            .map_err(|e| format!("parse demo store_http URL: {e}"))?;
 
-        let handle = start_server(srv_cfg).await?;
-        let port = handle.addr().port();
+        let manifest = embedded_asset_manifest();
+        let hash = manifest.asset_manifest_hash.clone();
+        let mut ui_cfg = StaticUiConfig {
+            default_store: Some("default".into()),
+            ui_version: manifest.ui_version.clone(),
+            asset_manifest_hash: hash.clone(),
+            ..StaticUiConfig::default()
+        };
+        ui_cfg.proxy_stores.insert("default".into(), store_url);
+        let shell = Bytes::from(build_demo_shell_html(&hash));
+        let mut builder = StaticUiHost::builder(ui_cfg)
+            .embedded_asset("index.html", shell.clone())
+            .embedded_asset("shell.html", shell)
+            .embedded_asset("sw.js", Bytes::from_static(impromptu_ui_assets::SW_JS))
+            .embedded_plugin_packs(first_party_embedded_plugin_assets());
+        for idx in 0..impromptu_ui_assets::asset_count() {
+            if let Some((path, bytes)) = impromptu_ui_assets::asset_at(idx) {
+                builder = builder
+                    .embedded_asset(format!("assets/{hash}/{path}"), Bytes::from_static(bytes))
+                    .embedded_asset(format!("assets/{path}"), Bytes::from_static(bytes));
+            }
+        }
+        let host = builder.build().map_err(|e| e.to_string())?;
+
+        let ui_listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{}", cfg.port))
+            .await
+            .map_err(|e| format!("bind demo ui: {e}"))?;
+        let port = ui_listener
+            .local_addr()
+            .map_err(|e| format!("demo ui local_addr: {e}"))?
+            .port();
+        let base_url = format!("http://127.0.0.1:{port}");
+        let bearer_header = HeaderValue::from_str(&format!("Bearer {auth_token}"))
+            .map_err(|e| format!("invalid demo auth token header: {e}"))?;
+        let gate = DemoGateState {
+            auth_token: Arc::new(auth_token.clone()),
+            bearer_header,
+            expected_origin: base_url.clone(),
+            ui_assets_root: ui_root.clone(),
+        };
+        let router = host
+            .router()
+            .layer(middleware::from_fn_with_state(gate, demo_auth_and_overlay_mw));
+        let (ui_shutdown, rx) = tokio::sync::oneshot::channel::<()>();
+        let ui_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                ui_listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        let handle = DemoServerHandle {
+            ui_shutdown,
+            ui_task,
+            store_handle,
+        };
         let session = DemoSessionInfo {
-            base_url: format!("http://127.0.0.1:{port}"),
+            base_url,
             port,
             auth_token,
             cookie_name: DEMO_AUTH_COOKIE_NAME.into(),
@@ -743,6 +1068,16 @@ impl EmbeddedDemoServer {
     pub async fn shutdown(mut self) {
         if let Some(h) = self.handle.take() {
             h.shutdown().await;
+        }
+    }
+}
+
+impl Drop for EmbeddedDemoServer {
+    fn drop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            let _ = h.ui_shutdown.send(());
+            h.ui_task.abort();
+            h.store_handle.shutdown_token().cancel();
         }
     }
 }

@@ -1,0 +1,531 @@
+name: Provider Auth Canary
+
+# Tier 3 upstream provider CLI auth-contract drift canary
+# (specs/cloud.md §7.3, INV-CLOUD-16, T-CLOUD-16).
+#
+# Runs weekly, on manual dispatch, and exposes workflow_call for reusable runs.
+#   1. Replays the hermetic pinned fixture suite (`provider_auth_contract_test`).
+#   2. Inside a 1 GiB RAM-capped, scrubbed, non-interactive environment (zero
+#      ambient API keys, BROWSER=/bin/false), installs the latest publicly
+#      published releases of claude, codex, agy (when configured), gemini, and
+#      opencode, verifies `--version` against `plugin.toml` `version_regex` and
+#      `min_version`, checks declared `login_cmd`/`device_login_cmd`/
+#      `logout_cmd`/`status_cmd` flags (no unknown-flag exit 2), dry-starts the
+#      headless auth command to verify a strict-https:// challenge URL (plus
+#      user_code or loopback redirect_uri+state with child-PGID listener or OOB
+#      prompt) within 15 s, and reaps the entire child PGID within 2 s.
+#   3. Always uploads the sanitized `report.json` artifact, includes an updated
+#      candidate `deploy/cloud/provider-cli-lock.json` only on green (zero
+#      findings), and opens/updates a deduplicated `provider-auth-drift` GitHub
+#      Issue with sanitized diagnostics on any drift.
+
+on:
+  schedule:
+    # Weekly Monday 07:17 UTC (1 h after cloud-canary.yml).
+    - cron: '17 7 * * 1'
+  workflow_dispatch:
+    inputs:
+      provider:
+        description: 'Provider filter (all, claude, codex, agy, gemini, opencode)'
+        type: choice
+        default: all
+        options: [all, claude, codex, agy, gemini, opencode]
+      dry_start:
+        description: 'Dry-start live headless login commands (15 s timeout, PGID reaped)'
+        type: boolean
+        default: true
+  workflow_call:
+    inputs:
+      provider:
+        description: 'Provider filter (all, claude, codex, agy, gemini, opencode)'
+        type: string
+        default: all
+      dry_start:
+        description: 'Dry-start live headless login commands (15 s timeout, PGID reaped)'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: provider-auth-canary-${{ github.ref }}-${{ github.event_name == 'schedule' && 'scheduled' || github.run_id }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  pinned-fixtures:
+    name: Pinned Provider Auth Contract Fixtures
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Run provider_auth_contract_test & loopback_oauth_bridge_test
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/xdg-state"
+          XDG_STATE_HOME="${RUNNER_TEMP}/xdg-state" \
+            cargo test -p impromptu_services \
+              --test provider_auth_contract_test \
+              --test loopback_oauth_bridge_test
+
+  live-cli-smoke:
+    name: Upstream Provider CLI Auth Drift Smoke (1 GiB)
+    needs: [pinned-fixtures]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+
+      - name: Probe upstream provider CLI versions, auth flags & headless challenge
+        id: probe
+        env:
+          PROVIDER_FILTER: ${{ inputs.provider || 'all' }}
+          DRY_START: ${{ inputs.dry_start == false && 'false' || 'true' }}
+          AGY_NPM_PACKAGE: ${{ vars.IMP_AGY_CANARY_NPM_PACKAGE || '' }}
+          GEMINI_NPM_PACKAGE: ${{ vars.IMP_GEMINI_CANARY_NPM_PACKAGE || '' }}
+        run: |
+          set -euo pipefail
+          set +x
+          umask 077
+
+          WORK="${RUNNER_TEMP}/provider-auth-canary"
+          NPM_PREFIX="${WORK}/npm"
+          REPORT_JSON="${WORK}/report.json"
+          LOCK_OUT="${WORK}/provider-cli-lock.json"
+          mkdir -p "${NPM_PREFIX}" "${WORK}/homes"
+
+          # Install latest published provider CLIs from npm into an isolated prefix
+          # (zero global mutations, zero repo writes).
+          install_npm() {
+            local name="$1" pkg="$2"
+            if [[ "${PROVIDER_FILTER}" != "all" && "${PROVIDER_FILTER}" != "${name}" ]]; then
+              return 0
+            fi
+            if ! npm --prefix "${NPM_PREFIX}" install --global --no-audit --no-fund "${pkg}" \
+                >"${WORK}/install-${name}.log" 2>&1; then
+              echo "::warning::Failed to install ${name} (${pkg}); see sanitized report."
+            fi
+          }
+
+          install_npm claude "@anthropic-ai/claude-code@latest"
+          install_npm codex "@openai/codex@latest"
+          if [[ -n "${GEMINI_NPM_PACKAGE}" ]]; then
+            install_npm gemini "${GEMINI_NPM_PACKAGE}"
+          elif [[ "${PROVIDER_FILTER}" == "all" || "${PROVIDER_FILTER}" == "gemini" ]]; then
+            # Match packages/acp/plugin.toml's Linux installer for gemini-cli.
+            mkdir -p "${NPM_PREFIX}/bin"
+            if command -v brew >/dev/null 2>&1 && \
+                HOMEBREW_NO_AUTO_UPDATE=1 brew install gemini-cli >"${WORK}/install-gemini.log" 2>&1 && \
+                [[ -x "$(brew --prefix)/bin/gemini" ]]; then
+              ln -sf "$(brew --prefix)/bin/gemini" "${NPM_PREFIX}/bin/gemini"
+            else
+              echo "::warning::Failed to install gemini via brew (set IMP_GEMINI_CANARY_NPM_PACKAGE to override); see sanitized report."
+            fi
+          fi
+          install_npm opencode "opencode-ai@latest"
+          if [[ -n "${AGY_NPM_PACKAGE}" ]]; then
+            install_npm agy "${AGY_NPM_PACKAGE}"
+          fi
+
+          # Run the probe inside a 1 GiB RAM cgroup v2 scope when available,
+          # otherwise enforce a 1 GiB soft RLIMIT_DATA + 384 MiB Node heap cap.
+          PROBE_SCRIPT="${WORK}/probe.py"
+          cat > "${PROBE_SCRIPT}" <<'PY'
+          from __future__ import annotations
+
+          import datetime
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import re
+          import select
+          import shutil
+          import signal
+          import subprocess
+          import sys
+          import time
+          import tomllib
+          import urllib.parse
+
+          repo = pathlib.Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+          work = pathlib.Path(sys.argv[1]).resolve()
+          npm_bin = work / "npm" / "bin"
+          report_path = pathlib.Path(sys.argv[2])
+          lock_out = pathlib.Path(sys.argv[3])
+          provider_filter = os.environ.get("PROVIDER_FILTER", "all")
+          dry_start = os.environ.get("DRY_START", "true") == "true"
+
+          lock = json.loads((repo / "deploy/cloud/provider-cli-lock.json").read_text(encoding="utf-8"))
+          ansi_re = re.compile(r"\x1b(?:\[[0-9;?]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+          url_re = re.compile(r"https://[^\s<>\"'`]+")
+          code_re = re.compile(r"\b[A-Z0-9]{3,6}-[A-Z0-9]{3,6}\b")
+          now_utc = datetime.datetime.now(datetime.timezone.utc)
+          today = now_utc.date()
+
+          def semver_tuple(v: str) -> tuple[int, int, int]:
+            parts = v.split(".")
+            return (int(parts[0]), int(parts[1]), int(parts[2]))
+
+          def sanitize_url(raw: str) -> str:
+            u = urllib.parse.urlsplit(raw.rstrip(".,;:)]}!?"))
+            keys = sorted({k for k, _ in urllib.parse.parse_qsl(u.query, keep_blank_values=True)})
+            return f"{u.scheme}://{u.hostname or ''}{u.path}?keys={','.join(keys)}"
+
+          def pgid_pids(pgid: int) -> list[int]:
+            out: list[int] = []
+            for entry in pathlib.Path("/proc").iterdir():
+              if not entry.name.isdigit():
+                continue
+              try:
+                stat_txt = (entry / "stat").read_text(encoding="utf-8", errors="ignore")
+                after = stat_txt.rsplit(")", 1)[1].split()
+                if after[0] != "Z" and int(after[2]) == pgid:
+                  out.append(int(entry.name))
+              except (OSError, IndexError, ValueError):
+                continue
+            return out
+
+          def pgid_owns_loopback_port(pgid: int, port: int) -> bool:
+            inodes: set[str] = set()
+            hex_port = f"{port:04X}"
+            loopback_addrs = {
+                "0100007F",
+                "00000000000000000000000001000000",
+                "0000000000000000FFFF00000100007F",
+            }
+            for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+              p = pathlib.Path(table)
+              if not p.is_file():
+                continue
+              for ln in p.read_text(encoding="utf-8", errors="ignore").splitlines()[1:]:
+                cols = ln.split()
+                if len(cols) >= 10 and cols[3] == "0A":
+                  addr, _, phex = cols[1].partition(":")
+                  if phex == hex_port and addr.upper() in loopback_addrs:
+                    inodes.add(cols[9])
+            if not inodes:
+              return False
+            for pid in pgid_pids(pgid):
+              fd_dir = pathlib.Path(f"/proc/{pid}/fd")
+              try:
+                for fd in fd_dir.iterdir():
+                  target = os.readlink(fd)
+                  if target.startswith("socket:[") and target[8:-1] in inodes:
+                    return True
+              except OSError:
+                continue
+            return False
+
+          def reap_pgid(pgid: int) -> bool:
+            try:
+              os.killpg(pgid, signal.SIGTERM)
+            except ProcessLookupError:
+              return True
+            deadline = time.monotonic() + 1.2
+            while time.monotonic() < deadline:
+              if not pgid_pids(pgid):
+                return True
+              time.sleep(0.05)
+            try:
+              os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+              return True
+            deadline = time.monotonic() + 0.8
+            while time.monotonic() < deadline:
+              if not pgid_pids(pgid):
+                return True
+              time.sleep(0.05)
+            return not pgid_pids(pgid)
+
+          def manifest_auth(plugin_name: str, provider: str) -> tuple[dict, dict, dict]:
+            doc = tomllib.loads((repo / f"packages/{plugin_name}/plugin.toml").read_text(encoding="utf-8"))
+            setup = doc["setup"]
+            bins = {b["binary"]: b for b in setup.get("requires_binaries", [])}
+            auth = setup["auth"]
+            if plugin_name == "acp":
+              auth = auth["presets"][provider]
+            return setup, bins[provider], auth
+
+          findings: list[str] = []
+          results: dict[str, dict] = {}
+          node_bin_dir = str(pathlib.Path(shutil.which("node") or "/usr/bin/node").parent)
+          clean_path = f"{npm_bin}:{node_bin_dir}:/usr/bin:/bin"
+
+          for name, entry in sorted(lock["providers"].items()):
+            if provider_filter != "all" and provider_filter != name:
+              continue
+            plugin_name = entry["plugin"]
+            setup, bin_decl, auth_decl = manifest_auth(plugin_name, name)
+            res: dict = {"plugin": plugin_name, "status": "ok", "checks": []}
+
+            # Freshness check (90-day ONBOARDING_FRESHNESS_MAX_AGE_DAYS).
+            lv = setup.get("last_verified", "")
+            try:
+              lv_date = datetime.date.fromisoformat(lv)
+              age_days = (today - lv_date).days
+              if age_days > 90 or age_days < -1:
+                findings.append(f"{name}: packages/{plugin_name}/plugin.toml last_verified={lv} out of freshness window (age_days={age_days})")
+                res["status"] = "drift"
+            except ValueError:
+              findings.append(f"{name}: invalid last_verified={lv!r}")
+              res["status"] = "drift"
+
+            # Parity between provider-cli-lock.json and plugin.toml.
+            for lk, mk in (("login_cmd", "login_cmd"), ("device_login_cmd", "device_login_cmd"), ("logout_cmd", "logout_cmd"), ("status_cmd", "probe_cmd")):
+              if entry.get(lk) != auth_decl.get(mk):
+                findings.append(f"{name}: lock {lk}={entry.get(lk)!r} != manifest {mk}={auth_decl.get(mk)!r}")
+                res["status"] = "drift"
+
+            exe = shutil.which(entry["binary"], path=str(npm_bin))
+            if not exe:
+              if name == "agy" and not os.environ.get("AGY_NPM_PACKAGE"):
+                if res["status"] == "ok":
+                  res["status"] = "skipped_unavailable"
+                res["checks"].append("agy not publicly downloadable (set IMP_AGY_CANARY_NPM_PACKAGE)")
+                results[name] = res
+                continue
+              findings.append(f"{name}: binary `{entry['binary']}` missing after install")
+              res["status"] = "drift"
+              results[name] = res
+              continue
+
+            home = work / "homes" / name
+            home.mkdir(mode=0o700, exist_ok=True)
+            base_env = {
+                "PATH": clean_path,
+                "HOME": str(home),
+                "XDG_CONFIG_HOME": str(home),
+                "XDG_STATE_HOME": str(home),
+                "XDG_CACHE_HOME": str(home),
+                "BROWSER": "/bin/false",
+                "NO_COLOR": "1",
+                "CI": "1",
+                "NODE_OPTIONS": "--max-old-space-size=384",
+                "TMPDIR": str(work),
+            }
+            if auth_decl.get("provider_home_env"):
+              base_env[auth_decl["provider_home_env"]] = str(home)
+
+            # 1. --version vs version_regex & min_version.
+            ver_args = bin_decl.get("version_args", ["--version"])
+            vp = subprocess.run([exe, *ver_args], env=base_env, text=True, capture_output=True, timeout=20)
+            ver_text = ansi_re.sub("", (vp.stdout + "\n" + vp.stderr)).strip()
+            vm = re.search(bin_decl["version_regex"], ver_text)
+            if vp.returncode != 0 or not vm:
+              findings.append(f"{name}: --version failed (rc={vp.returncode}) or did not match {bin_decl['version_regex']!r}")
+              res["status"] = "drift"
+            else:
+              ver = vm.group(1)
+              res["version"] = ver
+              min_v = bin_decl.get("min_version")
+              if min_v and semver_tuple(ver) < semver_tuple(min_v):
+                findings.append(f"{name}: version {ver} < min_version {min_v}")
+                res["status"] = "drift"
+
+            # 2. Declared subcommand/flag acceptance via --help (no unknown-flag exit 2).
+            for field in ("login_cmd", "device_login_cmd", "logout_cmd", "status_cmd"):
+              cmd = entry.get(field)
+              if not cmd:
+                continue
+              sub = [t for t in cmd[1:] if not t.startswith("-")]
+              flags = [t for t in cmd[1:] if t.startswith("-")]
+              hp = subprocess.run([exe, *sub, "--help"], env=base_env, text=True, capture_output=True, timeout=20)
+              htxt = ansi_re.sub("", hp.stdout + "\n" + hp.stderr)
+              if hp.returncode == 2 or hp.returncode != 0:
+                findings.append(f"{name}: `{ ' '.join([cmd[0], *sub, '--help']) }` exited {hp.returncode}")
+                res["status"] = "drift"
+              for fl in flags:
+                if fl not in htxt:
+                  findings.append(f"{name}: flag `{fl}` missing from `{ ' '.join([cmd[0], *sub, '--help']) }` output")
+                  res["status"] = "drift"
+
+            # 3. Optional 15 s headless dry-start + 2 s PGID reap (zero human login).
+            if dry_start:
+              start_cmd = entry.get("device_login_cmd") or entry.get("login_cmd")
+              proc = subprocess.Popen(
+                  [exe, *start_cmd[1:]],
+                  env=base_env,
+                  stdin=subprocess.PIPE if auth_decl.get("oob_code_stdin") else subprocess.DEVNULL,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.STDOUT,
+                  start_new_session=True,
+              )
+              pgid = proc.pid
+              captured = ""
+              found_mode: str | None = None
+              found_url_shape: str | None = None
+              deadline = time.monotonic() + 15.0
+              try:
+                assert proc.stdout is not None
+                fd = proc.stdout.fileno()
+                while time.monotonic() < deadline:
+                  rlist, _, _ = select.select([fd], [], [], 0.25)
+                  if rlist:
+                    chunk = os.read(fd, 4096)
+                    if not chunk:
+                      break
+                    captured += chunk.decode("utf-8", errors="replace")
+                  elif proc.poll() is not None:
+                    break
+                  if captured:
+                    clean = ansi_re.sub("", captured)
+                    for um in url_re.finditer(clean):
+                      raw_u = um.group(0).rstrip(".,;:)]}!?")
+                      parsed = urllib.parse.urlsplit(raw_u)
+                      qs = dict(urllib.parse.parse_qsl(parsed.query))
+                      ruri = qs.get("redirect_uri", "")
+                      st = qs.get("state", "")
+                      if ruri.startswith("http://"):
+                        ru = urllib.parse.urlsplit(ruri)
+                        if ru.hostname in ("localhost", "127.0.0.1"):
+                          if len(st) >= 16 and ru.port and pgid_owns_loopback_port(pgid, ru.port):
+                            found_mode = "awaiting_callback"
+                            found_url_shape = sanitize_url(raw_u)
+                            break
+                          # Keep polling while the child binds its loopback port, and
+                          # never misclassify a missing/short-state loopback URL below.
+                          continue
+                      if code_re.search(clean):
+                        found_mode = "awaiting_user"
+                        found_url_shape = sanitize_url(raw_u)
+                        break
+                      if auth_decl.get("oob_code_stdin"):
+                        found_mode = "awaiting_code"
+                        found_url_shape = sanitize_url(raw_u)
+                        break
+                    if found_mode:
+                      break
+              finally:
+                reaped = reap_pgid(pgid)
+                try:
+                  proc.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                  pass
+              res["dry_start_mode"] = found_mode
+              res["challenge_url_shape"] = found_url_shape
+              res["pgid_reaped_within_2s"] = reaped
+              if not reaped:
+                findings.append(f"{name}: child PGID {pgid} was not reaped within 2 s")
+                res["status"] = "drift"
+              if not found_mode:
+                findings.append(f"{name}: dry-start `{ ' '.join(start_cmd) }` produced no valid headless challenge within 15 s (rc={proc.returncode})")
+                res["status"] = "drift"
+
+            if res["status"] == "ok" and res.get("version"):
+              contract_blob = json.dumps(
+                  {
+                      "provider": name,
+                      "version": res["version"],
+                      "login_cmd": entry.get("login_cmd"),
+                      "device_login_cmd": entry.get("device_login_cmd"),
+                      "logout_cmd": entry.get("logout_cmd"),
+                      "status_cmd": entry.get("status_cmd"),
+                      "dry_start_mode": res.get("dry_start_mode"),
+                      "challenge_url_shape": res.get("challenge_url_shape"),
+                  },
+                  sort_keys=True,
+              ).encode("utf-8")
+              entry["verified_version"] = res["version"]
+              entry["contract_sha256"] = hashlib.sha256(contract_blob).hexdigest()
+              entry["status"] = "verified"
+
+            results[name] = res
+
+          ts_utc = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+          if not findings:
+            lock["last_canary_utc"] = ts_utc
+            lock_out.write_text(json.dumps(lock, indent=2) + "\n", encoding="utf-8")
+          report = {
+              "timestamp_utc": ts_utc,
+              "provider_filter": provider_filter,
+              "dry_start": dry_start,
+              "results": results,
+              "findings": findings,
+          }
+          report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+          print(json.dumps(report, indent=2))
+          if findings:
+            sys.exit(1)
+          PY
+
+          if command -v systemd-run >/dev/null 2>&1 \
+              && systemd-run --user --quiet --scope -p MemoryAccounting=yes -p MemoryMax=1073741824 true >/dev/null 2>&1; then
+            systemd-run --user --quiet --scope -p MemoryAccounting=yes -p MemoryMax=1073741824 -- \
+              python3 -B "${PROBE_SCRIPT}" "${WORK}" "${REPORT_JSON}" "${LOCK_OUT}"
+          else
+            (
+              ulimit -S -d 1048576 2>/dev/null || true
+              python3 -B "${PROBE_SCRIPT}" "${WORK}" "${REPORT_JSON}" "${LOCK_OUT}"
+            )
+          fi
+
+      - name: Upload sanitized report (and candidate lock on green)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: provider-auth-canary-report
+          if-no-files-found: ignore
+          retention-days: 30
+          path: |
+            ${{ runner.temp }}/provider-auth-canary/report.json
+            ${{ runner.temp }}/provider-auth-canary/provider-cli-lock.json
+
+      - name: Open or update deduplicated provider-auth-drift issue on failure
+        if: failure() && steps.probe.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          REPORT_JSON: ${{ runner.temp }}/provider-auth-canary/report.json
+        run: |
+          set -euo pipefail
+          TITLE="[provider-auth-drift] Upstream provider CLI auth contract drift detected"
+          BODY_FILE="${RUNNER_TEMP}/provider-auth-issue.md"
+          {
+            printf 'Automated Tier 3 `provider-auth-canary.yml` detected drift.\n\n'
+            printf -- '- Run: %s\n' "${RUN_URL}"
+            printf -- '- Spec: `specs/cloud.md` §7.3 (`INV-CLOUD-16`, `T-CLOUD-16`)\n\n'
+            if [[ -f "${REPORT_JSON}" ]]; then
+              printf '```json\n'
+              cat "${REPORT_JSON}"
+              printf '\n```\n'
+            fi
+          } > "${BODY_FILE}"
+          gh label create provider-auth-drift --color d93f0b \
+            --description "Upstream provider CLI auth contract drift" 2>/dev/null || true
+          EXISTING="$(gh issue list --label provider-auth-drift --state open --limit 1 --json number --jq '.[0].number // empty')"
+          if [[ -n "${EXISTING}" ]]; then
+            gh issue comment "${EXISTING}" --body-file "${BODY_FILE}"
+          else
+            gh issue create --title "${TITLE}" --label provider-auth-drift --body-file "${BODY_FILE}"
+          fi

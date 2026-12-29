@@ -194,6 +194,82 @@ const askSw = async (msg: Record<string, unknown>, timeoutMs = 150): Promise<Rec
   });
 };
 
+export interface StaticDirectBootOptions {
+  readonly root: HTMLElement | null;
+  readonly baseUrl: string;
+  readonly doc?: Document;
+  readonly fetch?: typeof fetch;
+  readonly online?: boolean;
+  readonly signal?: AbortSignal;
+  readonly onBooted?: (dispose: () => void) => void;
+  readonly loadDirectBoot?: () => Promise<typeof import('./direct_store_boot.js')>;
+}
+
+export const tryBootStaticDirectStore = async (opts: StaticDirectBootOptions): Promise<boolean> => {
+  if (opts.online === false) return false;
+  const ac = typeof AbortController === 'function' ? new AbortController() : null;
+  const t = ac ? setTimeout(() => ac.abort(), 3_000) : undefined;
+  let bootRes: { close(): void } | null = null;
+  try {
+    let preloadedRaw: unknown = undefined;
+    if (!opts.loadDirectBoot) {
+      const fx = opts.fetch ?? globalThis.fetch;
+      if (typeof fx !== 'function') return false;
+      const bp = opts.baseUrl.replace(/\/+$/, '');
+      const r = await fx(`${bp}/config.json`, {
+        credentials: 'same-origin',
+        headers: { accept: 'application/json' },
+        ...(ac ? { signal: ac.signal } : {}),
+      }).catch(() => null);
+      if (!r || !r.ok || r.status === 204) return false;
+      preloadedRaw = await r.json().catch(() => null);
+      if (!isRec(preloadedRaw) || !Array.isArray(preloadedRaw['stores']) || !preloadedRaw['stores'].length) {
+        return false;
+      }
+    }
+    const mod = await (opts.loadDirectBoot ? opts.loadDirectBoot() : import('./direct_store_boot.js'));
+    const cfg = preloadedRaw !== undefined
+      ? mod.parseStoreConfigJson(preloadedRaw)
+      : await mod.loadStoreConfigJson({
+          baseUrl: opts.baseUrl,
+          ...(opts.fetch ? { fetch: opts.fetch } : {}),
+          ...(ac ? { signal: ac.signal } : {}),
+        }).catch(() => null);
+    if (t !== undefined) clearTimeout(t);
+    if (!cfg || !cfg.stores.length) return false;
+    const res = await mod.bootAutoStoreShell({
+      baseUrl: opts.baseUrl,
+      ...(opts.doc ? { doc: opts.doc } : {}),
+      config: cfg,
+      ...(opts.fetch ? { fetch: opts.fetch } : {}),
+      ...(opts.signal ? { signal: opts.signal } : {}),
+    });
+    bootRes = res;
+    if (res.mode !== 'direct') {
+      res.close();
+      return false;
+    }
+    let unmount: (() => void) | null = null;
+    if (opts.root) {
+      unmount = mod.mountDirectStoreShell(opts.root, res, {
+        ...(opts.doc ? { doc: opts.doc } : {}),
+        autoConnect: true,
+      });
+      void res.refreshActiveWorkspace().catch(() => undefined);
+    }
+    opts.onBooted?.(() => {
+      unmount?.();
+      res.close();
+    });
+    return true;
+  } catch {
+    bootRes?.close();
+    return false;
+  } finally {
+    if (t !== undefined) clearTimeout(t);
+  }
+};
+
 const boot = async (): Promise<void> => {
   const d = document;
   const meta = (name: string): string =>
@@ -338,6 +414,21 @@ const boot = async (): Promise<void> => {
     root.appendChild(box);
   };
 
+  let probedDirect = false;
+  const tryBootDirectStore = async (): Promise<boolean> => {
+    if (probedDirect) return false;
+    probedDirect = true;
+    return tryBootStaticDirectStore({
+      root: d.getElementById('imp-root'),
+      baseUrl: base,
+      doc: d,
+      online: navigator.onLine !== false,
+    });
+  };
+
+  const isStaticUi =
+    (meta('imp-static-shell') === '1' && !meta('imp-instance-id'))
+    || d.getElementById('imp-root')?.dataset['impStaticUi'] === '1';
   const sess = readSess();
   const [verMf, fallbackMf] = await readSnaps(sess);
   const cached = resolveCachedShellBoot({
@@ -352,7 +443,11 @@ const boot = async (): Promise<void> => {
   let mf = cached.manifest;
   let bootUrl = cached.bootUrl;
   let mismatch = cached.mismatch;
+  if (isStaticUi || (!bootUrl && !sess)) {
+    if (await tryBootDirectStore()) return;
+  }
   const hasNativeWarm = getNativeShellWarmHost() !== null;
+  let sawMvp404 = false;
   if (shouldFetchShellManifest({
     bootUrl,
     hasManifest: mf !== null,
@@ -367,6 +462,7 @@ const boot = async (): Promise<void> => {
         headers: { accept: 'application/json' },
         ...(ac ? { signal: ac.signal } : {}),
       });
+      if (r.status === 404) sawMvp404 = true;
       if (r.status === 401 || r.status === 403) {
         if (hasNativeWarm) {
           failCard('Signed out. Connect to sign in again.', 'no_session');
@@ -407,6 +503,7 @@ const boot = async (): Promise<void> => {
     }
   }
   if (!bootUrl) {
+    if (sawMvp404 && (await tryBootDirectStore())) return;
     const reason = !sess ? 'no_session' : mismatch ? 'version_mismatch' : 'not_ready';
     failCard(
       !sess

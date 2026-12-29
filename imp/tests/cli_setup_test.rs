@@ -9,8 +9,8 @@ use clap::Parser;
 use impromptu::cli::setup::{
     render_launchd_plist, render_systemd_unit, setup_init, setup_service, setup_service_status,
     setup_service_uninstall, setup_tailscale, setup_tailscale_async, setup_tailscale_off,
-    setup_tailscale_status, InitOpts, ServiceOpts, ServicePlatform, SetupCommand, SetupEnv,
-    TailscaleOpts, DEFAULT_HTTPS_PORT, LAUNCHD_LABEL, SYSTEMD_UNIT_NAME,
+    setup_tailscale_status, InitOpts, ServiceOpts, ServicePlatform, SetupArgs, SetupCommand,
+    SetupEnv, TailscaleOpts, DEFAULT_HTTPS_PORT, LAUNCHD_LABEL, SYSTEMD_UNIT_NAME,
 };
 use impromptu::{AgentCli, EngineCommand};
 use serde_json::Value;
@@ -67,28 +67,55 @@ fn unused_loopback_port() -> u16 {
 
 #[test]
 fn cli_setup_parses_subcommands_and_rejects_port_zero() {
+    let bare = AgentCli::try_parse_from([
+        "imp",
+        "setup",
+        "--port",
+        "8123",
+        "--url",
+        "https://imp.example.com",
+        "--non-interactive",
+        "--no-wait",
+        "--qr",
+        "--dry-run",
+        "--json",
+    ])
+    .expect("parse bare imp setup");
+    assert_eq!(
+        bare.command,
+        Some(EngineCommand::Setup(SetupArgs {
+            command: None,
+            port: Some(8123),
+            url: Some("https://imp.example.com".into()),
+            non_interactive: true,
+            no_wait: true,
+            qr: true,
+            dry_run: true,
+            json: true,
+        }))
+    );
+    assert!(AgentCli::try_parse_from(["imp", "setup", "--port", "0"]).is_err());
+
+    let wrap = |command| Some(EngineCommand::Setup(SetupArgs { command: Some(command), ..Default::default() }));
+
     let init = AgentCli::try_parse_from(["imp", "setup", "init", "--dry-run", "--port", "8123"])
         .expect("parse setup init");
     assert_eq!(
         init.command,
-        Some(EngineCommand::Setup {
-            command: SetupCommand::Init { port: Some(8123), dry_run: true, json: false },
-        })
+        wrap(SetupCommand::Init { port: Some(8123), dry_run: true, json: false })
     );
 
     let svc = AgentCli::try_parse_from(["imp", "setup", "service", "--json"])
         .expect("parse setup service");
     assert_eq!(
         svc.command,
-        Some(EngineCommand::Setup {
-            command: SetupCommand::Service {
-                port: None,
-                imp_bin: None,
-                status: false,
-                uninstall: false,
-                dry_run: false,
-                json: true,
-            },
+        wrap(SetupCommand::Service {
+            port: None,
+            imp_bin: None,
+            status: false,
+            uninstall: false,
+            dry_run: false,
+            json: true,
         })
     );
 
@@ -96,15 +123,13 @@ fn cli_setup_parses_subcommands_and_rejects_port_zero() {
         .expect("parse setup service --status");
     assert_eq!(
         svc_status.command,
-        Some(EngineCommand::Setup {
-            command: SetupCommand::Service {
-                port: None,
-                imp_bin: None,
-                status: true,
-                uninstall: false,
-                dry_run: false,
-                json: true,
-            },
+        wrap(SetupCommand::Service {
+            port: None,
+            imp_bin: None,
+            status: true,
+            uninstall: false,
+            dry_run: false,
+            json: true,
         })
     );
 
@@ -113,15 +138,13 @@ fn cli_setup_parses_subcommands_and_rejects_port_zero() {
             .expect("parse setup service --uninstall");
     assert_eq!(
         svc_uninst.command,
-        Some(EngineCommand::Setup {
-            command: SetupCommand::Service {
-                port: None,
-                imp_bin: None,
-                status: false,
-                uninstall: true,
-                dry_run: true,
-                json: false,
-            },
+        wrap(SetupCommand::Service {
+            port: None,
+            imp_bin: None,
+            status: false,
+            uninstall: true,
+            dry_run: true,
+            json: false,
         })
     );
     assert!(
@@ -143,34 +166,30 @@ fn cli_setup_parses_subcommands_and_rejects_port_zero() {
     .expect("parse setup tailscale");
     assert_eq!(
         ts.command,
-        Some(EngineCommand::Setup {
-            command: SetupCommand::Tailscale {
-                port: Some(9000),
-                https_port: 8443,
-                pair: true,
-                force: true,
-                status: false,
-                off: false,
-                dry_run: true,
-                json: false,
-            },
+        wrap(SetupCommand::Tailscale {
+            port: Some(9000),
+            https_port: 8443,
+            pair: true,
+            force: true,
+            status: false,
+            off: false,
+            dry_run: true,
+            json: false,
         })
     );
 
     let ts_default = AgentCli::try_parse_from(["imp", "setup", "tailscale"]).expect("ts default");
     assert_eq!(
         ts_default.command,
-        Some(EngineCommand::Setup {
-            command: SetupCommand::Tailscale {
-                port: None,
-                https_port: DEFAULT_HTTPS_PORT,
-                pair: false,
-                force: false,
-                status: false,
-                off: false,
-                dry_run: false,
-                json: false,
-            },
+        wrap(SetupCommand::Tailscale {
+            port: None,
+            https_port: DEFAULT_HTTPS_PORT,
+            pair: false,
+            force: false,
+            status: false,
+            off: false,
+            dry_run: false,
+            json: false,
         })
     );
 
@@ -277,7 +296,8 @@ fn setup_service_linux_systemd_generation_idempotency_and_port_update() {
     assert_eq!(dry.manager, "systemd");
     assert!(!dry.unit_path.exists());
     assert!(!log.exists());
-    assert!(dry.unit_content.contains("--bind 127.0.0.1 --port 7700"));
+    assert!(dry.unit_content.contains("up --supervised"));
+    assert!(dry.unit_content.contains("--port 7700"));
 
     // First install writes unit and enables --now (no redundant restart).
     let r1 = setup_service(
@@ -296,10 +316,11 @@ fn setup_service_linux_systemd_generation_idempotency_and_port_update() {
     assert!(unit.contains("KillMode=control-group"));
     assert!(unit.contains("WantedBy=default.target"));
     assert!(unit.contains(&format!(
-        "ExecStart={} ui --config {} --store {} --bind 127.0.0.1 --port 7700",
+        "ExecStart={} up --supervised --config {} --store {} --data-dir {} --port 7700",
         imp.display(),
         r1.config_path.display(),
-        r1.store_path.display()
+        r1.store_path.display(),
+        r1.store_path.parent().unwrap().display()
     )));
     assert_eq!(
         fs::read_to_string(&log).unwrap().lines().collect::<Vec<_>>(),
@@ -390,7 +411,9 @@ fn setup_service_macos_launchd_plist_generation_and_idempotency() {
     assert!(plist.contains("<string>dev.impromptu.server</string>"));
     assert!(plist.contains(&format!("<string>{}</string>", r1.config_path.display())));
     assert!(!home.join(".config/impromptu/config.toml").exists());
-    assert!(plist.contains("<string>127.0.0.1</string>"));
+    assert!(plist.contains("<string>up</string>"));
+    assert!(plist.contains("<string>--supervised</string>"));
+    assert!(plist.contains("<string>--data-dir</string>"));
     assert!(plist.contains("<string>7755</string>"));
     assert!(plist.contains("  <key>RunAtLoad</key>\n  <true/>"));
     assert!(plist.contains("    <key>SuccessfulExit</key>\n    <false/>"));
@@ -1507,19 +1530,23 @@ async fn setup_tailscale_pair_cert_readiness_gate_withholds_until_verified() {
         rep_down.pair_withheld_reason
     );
 
-    // 2. Start a real in-process `impromptu_ui` server with device_auth enabled.
+    // 2. Start a real in-process `StoreHttpServer` with device_auth enabled.
     let auth_dir = tmp.path().join("live_auth");
     let store_path = tmp.path().join("live_state/store.db");
     fs::create_dir_all(store_path.parent().unwrap()).unwrap();
+    fs::create_dir_all(&auth_dir).unwrap();
     impromptu::register_oss_builtins();
-    impromptu_ui::register_ui_assets!(impromptu_ui_assets);
-    let mut ui_cfg = impromptu_ui::ServerConfig::new(&store_path);
-    ui_cfg.bind = "127.0.0.1".into();
-    ui_cfg.port = 0;
-    ui_cfg.device_auth = true;
-    ui_cfg.auth_dir = Some(auth_dir.clone());
-    let server = impromptu_ui::start_server(ui_cfg).await.expect("start ui server");
-    let ui_port = server.addr().port();
+    let store = impromptu_store::open_store_path(&store_path).expect("open store");
+    let dev_store =
+        impromptu_store_http::DeviceAuthStore::open(&auth_dir).expect("open device auth");
+    let sh = impromptu_store_http::StoreHttpServer::from_store(store)
+        .device_auth(dev_store)
+        .auth_dir(&auth_dir)
+        .build()
+        .expect("build store_http");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let server = sh.spawn(listener).expect("spawn store_http");
+    let ui_port = server.local_addr().port();
 
     let live_cfg = tmp.path().join("live_cfg.toml");
     fs::write(
@@ -1593,7 +1620,7 @@ async fn setup_tailscale_pair_cert_readiness_gate_withholds_until_verified() {
     assert!(web_url.starts_with("https://studio.tail1.ts.net/pair#code="));
     assert!(!web_url.contains("?code="));
 
-    server.shutdown().await;
+    let _ = server.shutdown().await;
 }
 
 #[test]
@@ -1940,4 +1967,339 @@ fn setup_service_macos_status_and_uninstall_parse_plist_and_preserve_custom_auth
         "expected {expected_bootout} in {}",
         fs::read_to_string(&launch_log).unwrap()
     );
+}
+
+struct UiChildGuard(std::process::Child);
+
+impl Drop for UiChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+async fn spawn_live_imp_ui(
+    imp: &Path,
+    home: &Path,
+    xdg_cfg: &Path,
+    xdg_state: &Path,
+    cfg_path: &Path,
+    store_path: &Path,
+) -> (UiChildGuard, u16) {
+    use std::io::BufRead;
+    let mut child = Command::new(imp)
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", xdg_cfg)
+        .env("XDG_STATE_HOME", xdg_state)
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--store",
+            store_path.to_str().unwrap(),
+            "ui",
+            "--port",
+            "0",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn imp ui");
+    let stdout = child.stdout.take().expect("stdout");
+    let port = tokio::task::spawn_blocking(move || {
+        for line in std::io::BufReader::new(stdout).lines() {
+            let line = line.expect("read line");
+            if let Some(rest) = line.trim().strip_prefix("store-ui listening on http://") {
+                let addr: std::net::SocketAddr = rest.parse().expect("addr");
+                return addr.port();
+            }
+        }
+        panic!("imp ui exited before printing listening banner");
+    })
+    .await
+    .expect("banner join");
+    (UiChildGuard(child), port)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn setup_tailscale_handles_static_ui_host_hop_auto_bearer_and_confinement() {
+    let tmp = TempDir::new().expect("tempdir");
+    let bin = tmp.path().join("bin");
+    let home = tmp.path().join("home");
+    let xdg_cfg = tmp.path().join("xdg_cfg");
+    let xdg_state = tmp.path().join("xdg_state");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&xdg_cfg).unwrap();
+    fs::create_dir_all(xdg_state.join("impromptu")).unwrap();
+
+    let status_file = tmp.path().join("ts_status.json");
+    let serve_file = tmp.path().join("ts_serve.json");
+    let serve_calls = tmp.path().join("serve_calls.log");
+    fs::write(
+        &status_file,
+        r#"{
+          "BackendState": "Running",
+          "Self": {"DNSName": "studio.tail1.ts.net."},
+          "CurrentTailnet": {"Name": "example.com", "MagicDNSEnabled": true},
+          "CertDomains": ["studio.tail1.ts.net"]
+        }"#,
+    )
+    .unwrap();
+    fs::write(&serve_file, r#"{}"#).unwrap();
+    write_exec(
+        &bin.join("tailscale"),
+        &format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"status\" ]; then /bin/cat '{status}'; exit 0; fi\n\
+             if [ \"$1\" = \"serve\" ] && [ \"$2\" = \"status\" ]; then /bin/cat '{serve}'; exit 0; fi\n\
+             if [ \"$1\" = \"lock\" ]; then printf '{{\"Enabled\":false}}\\n'; exit 0; fi\n\
+             printf '%s\\n' \"$*\" >> '{calls}'\n\
+             exit 0\n",
+            status = status_file.display(),
+            serve = serve_file.display(),
+            calls = serve_calls.display(),
+        ),
+    );
+
+    let imp = common::find_imp_binary();
+    let store_path = xdg_state.join("impromptu/store.db");
+
+    // 1. Unconfined / external / protocol-relative proxied store URLs are refused fail-closed.
+    for bad_url in [
+        "https://evil.example/stores/default",
+        "//evil.example/stores/default",
+        "/other/stores/default",
+        "/stores/default?x=1",
+    ] {
+        let body = format!(
+            r#"{{"service":"impromptu","role":"ui","base_path":"","stores":[{{"id":"default","url":"{bad_url}","proxied":true}}]}}"#
+        );
+        let (port, srv) = spawn_one_shot_http_json_server(body, 2).await;
+        let env = test_env(&tmp, ServicePlatform::Linux, &bin);
+        let cfg = tmp.path().join("bad_hop.toml");
+        let err = setup_tailscale_async(
+            &env,
+            &TailscaleOpts {
+                config: Some(cfg),
+                port: Some(port),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("unconfined proxied store URL must fail closed");
+        assert!(err.contains("without device or token authentication"), "{bad_url}: {err}");
+        assert!(!serve_calls.exists(), "must not call tailscale serve for {bad_url}");
+        srv.abort();
+    }
+
+    // 2. Live unauthenticated colocated `imp ui` (auto_bearer advertises bearer_token, returns 200
+    //    on /api/auth/status) MUST be refused before running `tailscale serve`.
+    let cfg_path = xdg_cfg.join("impromptu/config.toml");
+    let auth_dir = xdg_cfg.join("impromptu/auth");
+    fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+    fs::write(
+        &cfg_path,
+        format!(
+            "[store]\npath = \"{}\"\n\n[ui]\nbind = \"127.0.0.1\"\nauth_dir = \"{}\"\n",
+            store_path.display(),
+            auth_dir.display(),
+        ),
+    )
+    .unwrap();
+    let (unauth_ui, unauth_port) =
+        spawn_live_imp_ui(&imp, &home, &xdg_cfg, &xdg_state, &cfg_path, &store_path).await;
+    let env = test_env(&tmp, ServicePlatform::Linux, &bin);
+    let err = setup_tailscale_async(
+        &env,
+        &TailscaleOpts {
+            config: Some(cfg_path.clone()),
+            port: Some(unauth_port),
+            pair: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect_err("unauthenticated auto_bearer colocated imp ui must be refused");
+    assert!(err.contains("without device or token authentication"), "got: {err}");
+    assert!(!serve_calls.exists(), "must never expose auto_bearer imp ui");
+    drop(unauth_ui);
+
+    // 3. Restart `imp ui` with the hardened config (device_auth + auth_token): single-hop
+    //    `role: "ui"` discovery + 401 `/api/auth/status` succeeds and passes cert-readiness!
+    let (_auth_ui, auth_port) =
+        spawn_live_imp_ui(&imp, &home, &xdg_cfg, &xdg_state, &cfg_path, &store_path).await;
+    let mut env_ok = test_env(&tmp, ServicePlatform::Linux, &bin);
+    env_ok.https_probe_url_override =
+        Some(format!("http://127.0.0.1:{auth_port}/.well-known/impromptu"));
+    env_ok.https_probe_timeout = Duration::from_secs(5);
+    let rep = setup_tailscale_async(
+        &env_ok,
+        &TailscaleOpts {
+            config: Some(cfg_path.clone()),
+            port: Some(auth_port),
+            pair: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("hardened colocated imp ui must pass setup_tailscale_async");
+    assert!(rep.local_ui_running);
+    assert_eq!(rep.cert_ready, Some(true));
+    assert!(serve_calls.exists());
+
+    // 4. Bare `imp setup --non-interactive --json` against the hardened live `imp ui` mints a
+    //    unified `/pair#code=` pairing offer with zero restart required.
+    let setup_out = Command::new(&imp)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("PATH", &bin)
+        .env("IMP_SECRET_BACKEND", "vault")
+        .args(["setup", "--port", &auth_port.to_string(), "--non-interactive", "--json"])
+        .output()
+        .expect("run bare imp setup --json");
+    assert!(
+        setup_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&setup_out.stderr)
+    );
+    let val: Value = serde_json::from_slice(&setup_out.stdout).expect("wizard json");
+    assert_eq!(val["loopback_only"], false);
+    assert_eq!(val["selected_mode"], "configured");
+    assert_eq!(val["server_running"], true);
+    assert_eq!(val["restart_required"], false);
+    let web_url = val["pairing"]["web_pair_url"].as_str().expect("web_pair_url");
+    assert!(web_url.starts_with("https://studio.tail1.ts.net/pair#code="));
+    assert!(!web_url.contains("?code="));
+}
+
+#[test]
+fn bare_imp_setup_non_interactive_guards_loopback_dry_run_and_lan_opt_in() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let xdg_cfg = tmp.path().join("xdg_cfg");
+    let xdg_state = tmp.path().join("xdg_state");
+    let bin = tmp.path().join("bin");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&xdg_cfg).unwrap();
+    fs::create_dir_all(&xdg_state).unwrap();
+    write_exec(
+        &bin.join("ip"),
+        "#!/bin/sh\n\
+         printf '2: wlan0 inet 192.168.1.42/24 scope global wlan0\\n'\n\
+         printf '3: tailscale0 inet 100.64.1.9/32 scope global tailscale0\\n'\n",
+    );
+    write_exec(
+        &bin.join("ifconfig"),
+        "#!/bin/sh\n\
+         printf 'en0: flags=8863<UP>\\n\\tinet 192.168.1.42 netmask 0xffffff00\\n'\n\
+         printf 'utun4: flags=8051<UP>\\n\\tinet 100.64.1.9 netmask 0xffffffff\\n'\n",
+    );
+
+    let imp = common::find_imp_binary();
+    let cfg_path = xdg_cfg.join("impromptu/config.toml");
+    let port = unused_loopback_port().to_string();
+
+    // 1. Invalid cleartext Tailscale --url fails before creating config.toml.
+    let bad = Command::new(&imp)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("PATH", &bin)
+        .env("IMP_SECRET_BACKEND", "vault")
+        .args(["setup", "--port", &port, "--url", "http://100.64.1.9:7700", "--non-interactive"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(!cfg_path.exists(), "invalid --url must not create config.toml");
+
+    // 2. --dry-run reports planned LAN convergence without creating config.toml, adopting the
+    //    explicit LAN HTTP port when --port is omitted (while keeping https:// on default 7700).
+    let lan_url = format!("http://192.168.1.42:{port}");
+    let dry = Command::new(&imp)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("PATH", &bin)
+        .env("IMP_SECRET_BACKEND", "vault")
+        .args(["setup", "--url", &lan_url, "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(dry.status.success(), "stderr: {}", String::from_utf8_lossy(&dry.stderr));
+    assert!(!cfg_path.exists(), "--dry-run must not create config.toml");
+    let dry_val: Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(dry_val["dry_run"], true);
+    assert_eq!(dry_val["selected_mode"], "lan_http");
+    assert_eq!(dry_val["port"].as_u64(), Some(port.parse::<u64>().unwrap()));
+    assert!(dry_val["pairing"].is_null());
+
+    let dry_https = Command::new(&imp)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("PATH", &bin)
+        .env("IMP_SECRET_BACKEND", "vault")
+        .args(["setup", "--url", "https://imp.example.com:8443", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(dry_https.status.success(), "stderr: {}", String::from_utf8_lossy(&dry_https.stderr));
+    let dry_https_val: Value = serde_json::from_slice(&dry_https.stdout).unwrap();
+    assert_eq!(dry_https_val["port"].as_u64(), Some(7700));
+
+    // 3. Fresh non-interactive run without --url stays loopback-only and never exposes LAN.
+    let fresh = Command::new(&imp)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("PATH", &bin)
+        .env("IMP_SECRET_BACKEND", "vault")
+        .args(["setup", "--port", &port, "--non-interactive", "--json"])
+        .output()
+        .unwrap();
+    assert!(fresh.status.success(), "stderr: {}", String::from_utf8_lossy(&fresh.stderr));
+    let fresh_val: Value = serde_json::from_slice(&fresh.stdout).unwrap();
+    assert_eq!(fresh_val["loopback_only"], true);
+    assert!(fresh_val["pairing"].is_null());
+    assert!(fresh_val["pair_withheld_reason"].as_str().unwrap().contains("loopback-only"));
+    assert_eq!(fresh_val["candidates"].as_array().unwrap().len(), 2);
+    let fresh_cfg = fs::read_to_string(&cfg_path).unwrap();
+    assert!(fresh_cfg.contains("bind = \"127.0.0.1\""));
+    assert!(!fresh_cfg.contains("allow_remote"));
+
+    // 4. Explicit --url http://192.168.1.42:<lan_port> (without --port) converges 0600 config
+    //    including [ui].port while preserving comments/keys (empty PATH avoids dialing stubbed IP).
+    let lan_port = unused_loopback_port();
+    let lan_url2 = format!("http://192.168.1.42:{lan_port}");
+    let empty_bin = tmp.path().join("empty_bin");
+    fs::create_dir_all(&empty_bin).unwrap();
+    fs::write(&cfg_path, format!("{fresh_cfg}\n# keep-my-comment\n[custom]\nflag = true\n")).unwrap();
+    let lan = Command::new(&imp)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("PATH", &empty_bin)
+        .env("IMP_SECRET_BACKEND", "vault")
+        .args(["setup", "--url", &lan_url2, "--non-interactive", "--json"])
+        .output()
+        .unwrap();
+    assert!(lan.status.success(), "stderr: {}", String::from_utf8_lossy(&lan.stderr));
+    let lan_val: Value = serde_json::from_slice(&lan.stdout).unwrap();
+    assert_eq!(lan_val["selected_mode"], "lan_http");
+    assert_eq!(lan_val["port"].as_u64(), Some(u64::from(lan_port)));
+    assert_eq!(lan_val["device_auth_enabled"], true);
+    assert_eq!(lan_val["auth_token_generated"], true);
+    assert_eq!(lan_val["server_running"], false);
+    assert!(lan_val["pairing"].is_null());
+    assert_eq!(fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777, 0o600);
+    let updated = fs::read_to_string(&cfg_path).unwrap();
+    assert!(updated.contains("# keep-my-comment"));
+    let doc: toml::Value = toml::from_str(&updated).unwrap();
+    assert_eq!(doc["custom"]["flag"].as_bool(), Some(true));
+    assert_eq!(doc["ui"]["bind"].as_str(), Some("192.168.1.42"));
+    assert_eq!(doc["ui"]["port"].as_integer(), Some(i64::from(lan_port)));
+    assert_eq!(doc["ui"]["allow_remote"].as_bool(), Some(true));
+    assert_eq!(doc["ui"]["device_auth"].as_bool(), Some(true));
+    assert_eq!(doc["ui"]["public_url"].as_str(), Some(lan_url2.as_str()));
+    let tok = doc["ui"]["auth_token"].as_str().expect("generated auth_token");
+    assert!(!String::from_utf8_lossy(&lan.stdout).contains(tok), "stdout must not leak auth_token");
 }

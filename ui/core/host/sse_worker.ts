@@ -8,9 +8,9 @@ export interface ReadCoalescer { readonly maxConcurrent: number; readonly active
 export type ResyncReason = 'gap_exceeded' | 'cursor_ahead' | 'store_changed' | 'schema_changed';
 export type ConnectionState = 'live' | 'reconnecting' | 'offline' | 'auth_required';
 export interface WireStoreCursor { readonly storeId: string; readonly storeUid?: string | null; readonly sinceSeq: number; readonly schemaVersion?: number; }
-export interface WireStoreMeta { readonly storeId: string; readonly storeUid: string; readonly schemaVersion: number; readonly headSeq: number; readonly eventsFloorSeq: number; }
+export interface WireStoreMeta { readonly storeId: string; readonly storeUid: string; readonly schemaVersion: number; readonly headSeq: number; readonly eventsFloorSeq: number; readonly revEpoch?: string; }
 export interface WireHello extends WireStoreMeta { readonly maxGap?: number; readonly bootId?: string; readonly uiVersion?: string; readonly stores?: readonly WireStoreMeta[]; }
-export interface WireResync { readonly storeId: string; readonly reason: ResyncReason; readonly storeUid?: string; readonly schemaVersion?: number; readonly headSeq?: number; readonly eventsFloorSeq?: number; readonly requestedSince?: number; readonly maxGap?: number; }
+export interface WireResync { readonly storeId: string; readonly reason: ResyncReason; readonly storeUid?: string; readonly schemaVersion?: number; readonly headSeq?: number; readonly eventsFloorSeq?: number; readonly revEpoch?: string; readonly requestedSince?: number; readonly maxGap?: number; }
 export interface WireStoreEvent { readonly storeId: string; readonly seq: number; readonly kind: string; readonly actor: string; readonly target: string; readonly payload: unknown; readonly createdAt: number; readonly clientOpId?: string; }
 export interface WireChromeSummary { readonly seq: number; readonly storeId: string; readonly waitingCount: number; readonly waitingForMeCount: number; readonly openApprovals: number; readonly activeTasks: number; readonly tasks: Readonly<Record<string, unknown>> | null; readonly extras?: Readonly<Record<string, unknown>>; }
 export interface WireDomainRevDelta { readonly storeId: string; readonly storeUid: string; readonly asOfSeq?: number; readonly revs?: Readonly<Record<string, number>>; readonly viewer?: string; readonly viewerRevs?: Readonly<Record<string, number>>; readonly resync?: boolean; }
@@ -201,7 +201,7 @@ export function createSseMuxHub(o: SseMuxHubOptions = {}): SseMuxHub {
     cP = (p: MuxPort, s?: Sl) => { s?.r.forEach((a) => a.abort()); s?.r.clear(); s?.p.clear(); while (s?.m) s.m--, rd.setMutating!(-1); s && (s.l = U); s?.w.clear(); s?.k?.abort(); s?.u?.(); p.onmessage = N; try0(() => p.close?.()); },
     drop = (p: MuxPort) => { let s = ps.get(p); ps.delete(p) && (cP(p, s), sL(), ps.size || (clearInterval(hb), hb = U), roG()); },
     sI = (d: Record<string, unknown>): string => str(d.store_id) || sh.keys().next().value || 'default',
-    mO = (d: Record<string, unknown>): WireStoreMeta | null => isQ(d.head_seq) ? { storeId: sI(d), storeUid: str(d.store_uid), schemaVersion: qv(d.schema_version), headSeq: d.head_seq, eventsFloorSeq: qv(d.events_floor_seq) } : N,
+    mO = (d: Record<string, unknown>, e = str(d.rev_epoch).trim()): WireStoreMeta | null => isQ(d.head_seq) ? { storeId: sI(d), storeUid: str(d.store_uid), schemaVersion: qv(d.schema_version), headSeq: d.head_seq, eventsFloorSeq: qv(d.events_floor_seq), ...(e && { revEpoch: e }) } : N,
     fR = (x: Record<string, unknown>, u: unknown, v: unknown, f: unknown) => (sIf(x, 'storeUid', u, isS), sIf(x, 'schemaVersion', v, isQ), sIf(x, 'eventsFloorSeq', f, isQ)),
     open = (fc = !1) => {
       let k = '' + [...sh.keys()].sort();
@@ -217,15 +217,15 @@ export function createSseMuxHub(o: SseMuxHubOptions = {}): SseMuxHub {
           if (!sk && p.sinceSeq !== U && sh.size === 1 && p.sinceSeq > z!.sinceSeq) z!.sinceSeq = p.sinceSeq;
         },
         rsy = (fb: ResyncReason, d: Record<string, unknown>): void => {
-          let i = sI(d), rn = (/^(gap_exceeded|cursor_ahead|store_changed|schema_changed)$/.test(str(d.reason)) ? d.reason : fb) as ResyncReason, hd = isQ(d.head_seq) ? d.head_seq : isQ(d.seq) ? d.seq : U, r: Record<string, unknown> = { storeId: i, reason: rn }, x = sh.get(i);
+          let i = sI(d), rn = (/^(gap_exceeded|cursor_ahead|store_changed|schema_changed)$/.test(str(d.reason)) ? d.reason : fb) as ResyncReason, hd = isQ(d.head_seq) ? d.head_seq : isQ(d.seq) ? d.seq : U, re = str(d.rev_epoch).trim(), r: Record<string, unknown> = { storeId: i, reason: rn, ...(re && { revEpoch: re }) }, x = sh.get(i), me = re || (rn[0] !== 's' ? x?.m?.revEpoch : '');
           fR(r, d.store_uid, d.schema_version, d.events_floor_seq); sIf(r, 'headSeq', hd); sIf(r, 'requestedSince', d.requested_since, isQ); sIf(r, 'maxGap', d.max_gap, isQ);
-          x && (rn[0] === 's' && rn[1] === 't' && delete x.y, isS(r.storeUid) && (x.storeUid = r.storeUid), isQ(r.schemaVersion) && (x.schemaVersion = r.schemaVersion), hd !== U && (x.sinceSeq = hd, x.storeUid && (x.m = { storeId: i, storeUid: x.storeUid, schemaVersion: qv(x.schemaVersion), headSeq: hd, eventsFloorSeq: qv(r.eventsFloorSeq) })));
+          x && (rn[0] === 's' && rn[1] === 't' && delete x.y, isS(r.storeUid) && (x.storeUid = r.storeUid), isQ(r.schemaVersion) && (x.schemaVersion = r.schemaVersion), (hd !== U ? (x.sinceSeq = hd, x.storeUid) : x.m && (re || rn[0] === 's')) && (x.m = { storeId: i, storeUid: x.storeUid || x.m!.storeUid, schemaVersion: qv(x.schemaVersion), headSeq: hd ?? x.m!.headSeq, eventsFloorSeq: hd !== U ? qv(r.eventsFloorSeq) : x.m!.eventsFloorSeq, ...(me && { revEpoch: me }) }));
           each((p, s) => { s.s.has(i) && (hd !== U && s.s.set(i, hd), tx(p, { type: 'resync', tabId: s.t, resync: r as unknown as WireResync })); });
         };
       src.onopen = up;
       on('hello', (d) => {
         let m0 = mO(d); if (!m0) return; up();
-        let ms = isA(d.stores) ? d.stores.flatMap((x) => (isO(x) && mO(x)) || []) : [], ls = ms.length ? ms : [m0], h: Record<string, unknown> = { ...m0 }, gs: WireResync[] = [], v = str(d.ui_version);
+        let ms = isA(d.stores) ? d.stores.flatMap((x) => (isO(x) && mO(x)) || []) : [], ls = ms.length ? ms : [m0], h: Record<string, unknown> = {}, gs: WireResync[] = [], v = str(d.ui_version);
         sIf(h, 'maxGap', d.max_gap, isQ); isS(d.boot_id) && (h.bootId = bi = d.boot_id); v && (h.uiVersion = uv = v); ms.length && (h.stores = ms);
         for (let m of ls) { let x = sh.get(m.storeId), pv = x?.sinceSeq ?? 0; x && (mx && !okT(x.storeUid) && pv !== m.headSeq && (x.sinceSeq = m.headSeq, gs.push({ ...m, reason: pv > m.headSeq ? 'cursor_ahead' : 'gap_exceeded', requestedSince: pv })), x.m = m, x.storeUid ||= m.storeUid, x.schemaVersion ??= m.schemaVersion); }
         each((p, s) => { if (s.t && s.s.size) { tx(p, { type: 'hello', tabId: s.t, hello: { ...(h as unknown as WireHello), ...(ls.find((m) => s.s.has(m.storeId)) ?? m0) } }); v && tx(p, { type: 'ui_version', tabId: s.t, uiVersion: v }); for (let r of gs) s.s.has(r.storeId) && (s.s.set(r.storeId, r.headSeq!), tx(p, { type: 'resync', tabId: s.t, resync: r })); } });

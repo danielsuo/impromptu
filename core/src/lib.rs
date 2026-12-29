@@ -14,16 +14,21 @@ use tokio::sync::Notify;
 use tokio::task::JoinSet;
 pub use tokio_util::sync::CancellationToken;
 
+pub mod agent;
 pub mod child;
 pub mod config;
 pub mod contracts;
 pub mod emit;
 pub mod kernel;
+pub mod pkg;
 pub mod plugin;
+pub mod protocol;
 pub mod redact;
 pub mod rpc;
 pub mod stack;
-mod types;
+pub mod state;
+pub mod tool;
+pub mod types;
 pub mod watch;
 
 pub use contracts::{

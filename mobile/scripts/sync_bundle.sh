@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Deterministically build/sync the full Impromptu Web UI bundle (ui/ + plugins/*/ui/dist/),
+# Deterministically build/sync the full Impromptu Web UI bundle (ui/ + packages/*/ui/dist/),
 # emit the fail-closed content-hashed ui-bundle-manifest.json (optionally Ed25519-signed),
 # sync mobile/www/ (Zone A shell), and generate + verify the compact Sudoku demo.sqlite Store.
 set -euo pipefail
@@ -40,13 +40,13 @@ Options:
   --out <DIR>               Bundle output directory (default: <root>/mobile/bundle)
   --www <DIR>               Zone A www output directory (default: <root>/mobile/www)
   --demo-tool <BIN>         Prebuilt imp-mobile-demo binary (otherwise built via cargo)
-  --ui-version <VER>        Override ui_version (default: 16-hex digest over ui/* + plugins/*/ui/*)
+  --ui-version <VER>        Override ui_version (default: 16-hex digest over ui/* + packages/*/ui/*)
   --min-app-version <VER>   Minimum compatible mobile app semver (default: current app version)
   --signing-key-env <ENV>   Env var holding optional 64-hex Ed25519 seed (never passed in argv)
   --signing-key-id <ID>     Optional key_id recorded when signing
   --expected-public-key-hex <HEX>  Optional pinned 64-hex Ed25519 public key (verified fail-closed)
   --require-signature       Fail closed if the Ed25519 signing seed env var is unset/empty
-  --skip-frontend-build     Reuse existing ui/dist/ + plugins/*/ui/dist/ without rebuilding
+  --skip-frontend-build     Reuse existing ui/dist/ + packages/*/ui/dist/ without rebuilding
   --skip-zone-a             Skip staging mobile/www/
   --skip-store              Skip generating/verifying demo.sqlite (UI bundle only)
   --check                   Verify existing <OUT_DIR> matches deterministic output without mutating
@@ -167,6 +167,7 @@ resolve_demo_tool() {
   local target_dir="${CARGO_TARGET_DIR:-${ROOT}/mobile/rust/target}"
   cargo build \
     --manifest-path "${ROOT}/mobile/rust/Cargo.toml" \
+    --features demo \
     --bin imp-mobile-demo \
     --target-dir "${target_dir}" \
     --quiet
@@ -298,9 +299,9 @@ for logical in sorted(assets_meta.keys()):
         raise SystemExit(f"  ✗ SHA-256 mismatch for {logical}: expected {expected}, got {actual}")
     add_file(src.relative_to(root).as_posix(), data)
 
-# Canonical built-in plugins/*/ui/dist/* bundles (+ plugin.toml when present).
+# Canonical built-in packages/*/ui/dist/* bundles (+ plugin.toml when present).
 plugins: dict[str, dict[str, object]] = {}
-plugins_root = root / "plugins"
+plugins_root = root / "packages"
 if plugins_root.is_dir():
     for pdir in sorted(plugins_root.iterdir(), key=lambda p: p.name):
         if not pdir.is_dir() or pdir.is_symlink() or not PLUGIN_RE.fullmatch(pdir.name):
@@ -310,17 +311,28 @@ if plugins_root.is_dir():
         if not pdist.is_dir() or pdist.is_symlink():
             continue
         pfiles: list[Path] = []
-        # Include plugin-level stylesheets (`plugins/<name>/ui/*.css`) and declarative layouts
-        # (`plugins/<name>/ui/layouts/*.json`) assembled by `impromptu_ui`'s plugin bundle loader,
+        # Include plugin-level stylesheets (`plugins/<name>/ui/*.css`), declarative layouts
+        # (`plugins/<name>/ui/layouts/*.json`), and declarative `imp.view@1` specs
+        # (`plugins/<name>/ui/{*.view.json,views/*.view.json}`) referenced via `spec_ref`,
         # alongside all interpreted `plugins/<name>/ui/dist/**` modules.
         for css in sorted(pui.glob("*.css"), key=lambda p: p.name):
             if not css.name.startswith(".") and (css.is_file() or css.is_symlink()):
                 pfiles.append(css)
+        for vf in sorted(pui.glob("*.view.json"), key=lambda p: p.name):
+            if not vf.name.startswith(".") and (vf.is_file() or vf.is_symlink()):
+                pfiles.append(vf)
         playouts = pui / "layouts"
         if playouts.is_dir() and not playouts.is_symlink():
             for lf in sorted(playouts.glob("*.json"), key=lambda p: p.name):
                 if not lf.name.startswith(".") and (lf.is_file() or lf.is_symlink()):
                     pfiles.append(lf)
+        pviews = pui / "views"
+        if pviews.is_dir() and not pviews.is_symlink():
+            for vf in sorted(pviews.glob("*.view.json"), key=lambda p: p.name):
+                if not vf.name.startswith(".") and (vf.is_file() or vf.is_symlink()):
+                    pfiles.append(vf)
+        if pviews.is_symlink():
+            raise SystemExit(f"  ✗ Refusing symlinked views directory in plugin UI bundle: {pviews}")
         for p in pdist.rglob("*"):
             if (p.is_file() or p.is_symlink()) and not any(
                 seg.startswith(".") for seg in p.relative_to(pdist).parts

@@ -1,0 +1,39 @@
+[package]
+name = "impromptu_media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+autobins = false
+autotests = false
+
+[[bin]]
+name = "impromptu-media"
+path = "src/bin/media.rs"
+
+[[test]]
+name = "media_test"
+path = "tests/media_test.rs"
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+flate2.workspace = true
+globset.workspace = true
+impromptu_core.workspace = true
+impromptu_store.workspace = true
+reqwest.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+impromptu_github.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

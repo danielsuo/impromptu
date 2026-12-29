@@ -5,18 +5,31 @@ import UIKit
 /// Runtime configuration resolved from `Info.plist` (populated via `Config/Signing.xcconfig`).
 struct AppConfiguration: Sendable {
     let bundleIdentifier: String
+    let appGroupIdentifier: String
     let keychainService: String
+    let pushKeychainService: String
+    let pushRelayURL: String
     let appVersion: String
 
     static func current(bundle: Bundle = .main) -> AppConfiguration {
         let bundleId = nonEmpty(bundle.bundleIdentifier) ?? ImpromptuConstants.defaultBundleIdentifier
-        let keychainService = nonEmpty(bundle.object(forInfoDictionaryKey: "IMPKeychainService") as? String)
+        let appGroupId = nonEmpty(bundle.object(forInfoDictionaryKey: ImpromptuConstants.appGroupInfoPlistKey) as? String)
+            ?? "group.\(bundleId)"
+        let keychainService = nonEmpty(bundle.object(forInfoDictionaryKey: ImpromptuConstants.keychainServiceInfoPlistKey) as? String)
             ?? "\(bundleId).pairing.v1"
+        let pushKeychainService = nonEmpty(bundle.object(forInfoDictionaryKey: ImpromptuConstants.pushKeychainServiceInfoPlistKey) as? String)
+            ?? "\(bundleId).push.v1"
+        let pushRelayURL = PushRelayURL.resolveConfigured(
+            bundle.object(forInfoDictionaryKey: ImpromptuConstants.pushRelayURLInfoPlistKey) as? String
+        )
         let version = nonEmpty(bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
             ?? ImpromptuConstants.defaultAppVersion
         return AppConfiguration(
             bundleIdentifier: bundleId,
+            appGroupIdentifier: appGroupId,
             keychainService: keychainService,
+            pushKeychainService: pushKeychainService,
+            pushRelayURL: pushRelayURL,
             appVersion: version
         )
     }
@@ -37,7 +50,45 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
-        true
+        BackgroundEngineController.shared.registerBackgroundTasks()
+        return true
+    }
+
+    func application(
+        _ application: UIApplication,
+        didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
+    ) {
+        BackgroundEngineController.shared.didRegisterForRemoteNotifications(deviceToken: deviceToken)
+    }
+
+    func application(
+        _ application: UIApplication,
+        didFailToRegisterForRemoteNotificationsWithError error: Error
+    ) {
+        _ = error
+        BackgroundEngineController.shared.didFailToRegisterForRemoteNotifications()
+    }
+
+    func application(
+        _ application: UIApplication,
+        didReceiveRemoteNotification userInfo: [AnyHashable: Any],
+        fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
+    ) {
+        BackgroundEngineController.shared.handleSilentPush(
+            userInfo: userInfo,
+            completionHandler: completionHandler
+        )
+    }
+
+    func application(
+        _ application: UIApplication,
+        handleEventsForBackgroundURLSession identifier: String,
+        completionHandler: @escaping () -> Void
+    ) {
+        BackgroundEngineController.shared.handleBackgroundURLSessionEvents(
+            identifier: identifier,
+            completionHandler: completionHandler
+        )
     }
 
     func application(

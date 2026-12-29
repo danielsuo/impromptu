@@ -2676,6 +2676,246 @@
     },
     {
       "kind": "javascript-module",
+      "path": "ui/components/decision_card.js",
+      "declarations": [
+        {
+          "kind": "class",
+          "description": "<imp-decision-card> — Shared lazy Light-DOM decision/triage card primitive and pure DOM helpers.",
+          "name": "ImpDecisionCard",
+          "superclass": {
+            "name": "HTMLElement"
+          },
+          "tagName": "imp-decision-card",
+          "customElement": true,
+          "attributes": [
+            {
+              "name": "kind",
+              "type": {
+                "text": "string"
+              },
+              "fieldName": "kind"
+            },
+            {
+              "name": "selected",
+              "type": {
+                "text": "boolean"
+              },
+              "fieldName": "selected"
+            }
+          ],
+          "members": [
+            {
+              "kind": "field",
+              "name": "kind",
+              "privacy": "public",
+              "type": {
+                "text": "string"
+              },
+              "attribute": "kind"
+            },
+            {
+              "kind": "field",
+              "name": "selected",
+              "privacy": "public",
+              "type": {
+                "text": "boolean"
+              },
+              "attribute": "selected"
+            }
+          ],
+          "custom": {
+            "stylesheet": "ui/components/decision_card.css",
+            "cssLayer": "components",
+            "cssScope": "@scope (imp-decision-card)",
+            "drivable": {
+              "registered": false,
+              "commands": []
+            },
+            "fixture": "ui/gallery/fixtures/decision_card.fixture.ts"
+          }
+        }
+      ],
+      "exports": [
+        {
+          "kind": "js",
+          "name": "IMP_DECISION_CARD_TAG",
+          "declaration": {
+            "name": "IMP_DECISION_CARD_TAG",
+            "module": "ui/components/decision_card.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "ImpDecisionCard",
+          "declaration": {
+            "name": "ImpDecisionCard",
+            "module": "ui/components/decision_card.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "armDecisionMenuButton",
+          "declaration": {
+            "name": "armDecisionMenuButton",
+            "module": "ui/components/decision_card.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "buildAnsweredPingAction",
+          "declaration": {
+            "name": "buildAnsweredPingAction",
+            "module": "ui/components/decision_card.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "buildCanonicalDecisionAction",
+          "declaration": {
+            "name": "buildCanonicalDecisionAction",
+            "module": "ui/components/decision_card.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "buildDecisionSnoozePresets",
+          "declaration": {
+            "name": "buildDecisionSnoozePresets",
+            "module": "ui/components/decision_card.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "createDecisionSnoozeMenu",
+          "declaration": {
+            "name": "createDecisionSnoozeMenu",
+            "module": "ui/components/decision_card.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "defineDecisionCard",
+          "declaration": {
+            "name": "defineDecisionCard",
+            "module": "ui/components/decision_card.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "formatAnsweredChoice",
+          "declaration": {
+            "name": "formatAnsweredChoice",
+            "module": "ui/components/decision_card.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "isCanonicalDecision",
+          "declaration": {
+            "name": "isCanonicalDecision",
+            "module": "ui/components/decision_card.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "isDuplicateDecisionText",
+          "declaration": {
+            "name": "isDuplicateDecisionText",
+            "module": "ui/components/decision_card.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "normalizeDecisionText",
+          "declaration": {
+            "name": "normalizeDecisionText",
+            "module": "ui/components/decision_card.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "readDecisionExpectedVersion",
+          "declaration": {
+            "name": "readDecisionExpectedVersion",
+            "module": "ui/components/decision_card.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "renderAnsweredDecisionStrip",
+          "declaration": {
+            "name": "renderAnsweredDecisionStrip",
+            "module": "ui/components/decision_card.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "renderCanonicalDecisionCard",
+          "declaration": {
+            "name": "renderCanonicalDecisionCard",
+            "module": "ui/components/decision_card.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "renderDecisionPacket",
+          "declaration": {
+            "name": "renderDecisionPacket",
+            "module": "ui/components/decision_card.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "resolveDecisionActionIcon",
+          "declaration": {
+            "name": "resolveDecisionActionIcon",
+            "module": "ui/components/decision_card.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "sanitizeDecisionEvidenceUrl",
+          "declaration": {
+            "name": "sanitizeDecisionEvidenceUrl",
+            "module": "ui/components/decision_card.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "setDecisionLine",
+          "declaration": {
+            "name": "setDecisionLine",
+            "module": "ui/components/decision_card.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "syncCanonicalDecisionHost",
+          "declaration": {
+            "name": "syncCanonicalDecisionHost",
+            "module": "ui/components/decision_card.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "toggleDecisionSnoozeMenu",
+          "declaration": {
+            "name": "toggleDecisionSnoozeMenu",
+            "module": "ui/components/decision_card.js"
+          }
+        },
+        {
+          "kind": "custom-element-definition",
+          "name": "imp-decision-card",
+          "declaration": {
+            "name": "ImpDecisionCard",
+            "module": "ui/components/decision_card.js"
+          }
+        }
+      ]
+    },
+    {
+      "kind": "javascript-module",
       "path": "ui/components/dialog.js",
       "declarations": [
         {
@@ -5646,6 +5886,14 @@
             },
             {
               "kind": "field",
+              "name": "commitPolicy",
+              "privacy": "public",
+              "type": {
+                "text": "FrameCommitPolicy | undefined"
+              }
+            },
+            {
+              "kind": "field",
               "name": "faultReason",
               "privacy": "public",
               "readonly": true,
@@ -5944,7 +6192,7 @@
                     "ui.navigate"
                   ],
                   "title": "Reload frame",
-                  "description": "Reloads the sandboxed frame with a fresh nonce and channel"
+                  "description": "Reload sandboxed frame"
                 }
               ]
             },
@@ -5958,6 +6206,14 @@
           "name": "DEFAULT_FRAME_CAPABILITIES",
           "declaration": {
             "name": "DEFAULT_FRAME_CAPABILITIES",
+            "module": "ui/components/frame.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "FRAME_DOWNLOAD_MIME_EXTS",
+          "declaration": {
+            "name": "FRAME_DOWNLOAD_MIME_EXTS",
             "module": "ui/components/frame.js"
           }
         },
@@ -6038,6 +6294,30 @@
           "name": "setDefaultFrameMinter",
           "declaration": {
             "name": "setDefaultFrameMinter",
+            "module": "ui/components/frame.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "validateFrameDownload",
+          "declaration": {
+            "name": "validateFrameDownload",
+            "module": "ui/components/frame.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "validateFramePresence",
+          "declaration": {
+            "name": "validateFramePresence",
+            "module": "ui/components/frame.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "validateFrameSend",
+          "declaration": {
+            "name": "validateFrameSend",
             "module": "ui/components/frame.js"
           }
         },
@@ -11117,6 +11397,14 @@
             },
             {
               "kind": "field",
+              "name": "rowSwipe",
+              "privacy": "public",
+              "type": {
+                "text": "RowSwipeOptions | null"
+              }
+            },
+            {
+              "kind": "field",
               "name": "unreadCount",
               "privacy": "public",
               "readonly": true,
@@ -11373,7 +11661,7 @@
       "declarations": [
         {
           "kind": "class",
-          "description": "<imp-section> — 0fr->1fr presence() disclosure & exclusive group accordion.",
+          "description": "<imp-section> — 0fr->1fr presence() disclosure, exclusive accordion & hierarchical sticky sections.",
           "name": "ImpSection",
           "superclass": {
             "name": "HTMLElement"
@@ -11415,6 +11703,13 @@
                 "text": "boolean"
               },
               "fieldName": "disabled"
+            },
+            {
+              "name": "sticky",
+              "type": {
+                "text": "boolean"
+              },
+              "fieldName": "sticky"
             }
           ],
           "members": [
@@ -11470,6 +11765,15 @@
               "type": {
                 "text": "SectionBodyFactory | null"
               }
+            },
+            {
+              "kind": "field",
+              "name": "sticky",
+              "privacy": "public",
+              "type": {
+                "text": "boolean"
+              },
+              "attribute": "sticky"
             },
             {
               "kind": "field",
@@ -11574,6 +11878,22 @@
           "name": "ImpSection",
           "declaration": {
             "name": "ImpSection",
+            "module": "ui/components/section.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "anchorCollapsedStickyHeader",
+          "declaration": {
+            "name": "anchorCollapsedStickyHeader",
+            "module": "ui/components/section.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "attachStickySections",
+          "declaration": {
+            "name": "attachStickySections",
             "module": "ui/components/section.js"
           }
         },

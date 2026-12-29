@@ -23,8 +23,93 @@ export type HapticKind = 'selection' | 'light' | 'medium' | 'success' | 'error';
 export type StatusBarStyle = 'light-content' | 'dark-content' | 'auto';
 export type PushStatus = 'unsupported' | 'prompt' | 'granted' | 'denied';
 export type PushMode = 'e2ee' | 'wake';
+export type BackgroundRuntimeSurface = 'native' | 'pwa' | 'browser' | 'frame';
+export type BackgroundTier = 'native' | 'webpush' | 'ios-install-required' | 'unsupported';
 export type ShellStateStatus = 'ready' | 'failed' | 'needs_rewarm' | 'invalidate';
 export type ShellStateReason = 'no_session' | 'version_mismatch' | 'missing_asset' | 'boot_error' | 'schema_changed';
+
+export interface BackgroundBadges {
+  readonly unread: number;
+  readonly mentions: number;
+  readonly waiting: number;
+  readonly decide: number;
+  readonly needsYou?: number;
+}
+
+export interface StagedDeltaRecord {
+  readonly v: 1;
+  readonly instanceId: string;
+  readonly principalHash: string;
+  readonly storeId: string;
+  readonly storeUid?: string;
+  readonly schemaVersion?: number;
+  readonly revEpoch?: string;
+  readonly aclEpoch?: number;
+  readonly viewerScope?: string;
+  readonly sinceSeq: number;
+  readonly headSeq: number;
+  readonly eventsFloorSeq: number;
+  readonly nextSince?: number;
+  readonly hasMore?: boolean;
+  readonly truncated?: boolean;
+  readonly resyncRequired: boolean;
+  readonly badges: BackgroundBadges;
+  readonly messages: readonly Record<string, unknown>[];
+  readonly threads: readonly Record<string, unknown>[];
+  readonly inbox: readonly Record<string, unknown>[];
+  readonly brief: readonly Record<string, unknown>[];
+  readonly events?: readonly Record<string, unknown>[];
+  readonly stagedSyncJson?: string;
+  readonly tsMs?: number;
+}
+
+export type BackgroundOutboxReceiptStatus = 'acked' | 'conflict' | 'failed' | 'unknown' | 'not_found';
+
+export interface BackgroundOutboxHint {
+  readonly clientOpId: string;
+  readonly storeId: string;
+  readonly door: 'two-way' | 'one-way';
+  readonly kind: string;
+  readonly createdAt: number;
+  readonly needsProbe?: boolean;
+  readonly preconditions?: readonly unknown[];
+  readonly ops?: readonly unknown[];
+  readonly blobBase64?: string;
+  readonly mimeType?: string;
+  readonly filename?: string;
+  readonly blobId?: string;
+}
+
+export interface BackgroundOutboxReceipt {
+  readonly clientOpId: string;
+  readonly storeId: string;
+  readonly kind: string;
+  readonly status: BackgroundOutboxReceiptStatus;
+  readonly deduped: boolean;
+  readonly seq?: number;
+  readonly blobId?: string;
+  readonly httpStatus?: number;
+  readonly settledAtMs: number;
+}
+
+export interface BackgroundCapabilities {
+  readonly surface: BackgroundRuntimeSurface;
+  readonly tier: BackgroundTier;
+  readonly nativePush: boolean;
+  readonly nativeBackground: boolean;
+  readonly pushSupported: boolean;
+  readonly badging: boolean;
+  readonly backgroundSync: boolean;
+  readonly periodicSync: boolean;
+  readonly requiresInstall: boolean;
+  readonly suppressedWebPush: boolean;
+}
+
+export interface DetectBackgroundOptions {
+  readonly window?: Window | null;
+  readonly navigator?: Navigator | null;
+  readonly serviceWorkerRegistration?: ServiceWorkerRegistration | null;
+}
 
 export interface SessionState {
   readonly authenticated: boolean;
@@ -40,6 +125,7 @@ export interface ShareOutItem {
 
 export interface DeepLinkRoute {
   readonly view: string;
+  readonly store?: string;
   readonly channel?: string;
   readonly thread?: string;
 }
@@ -121,6 +207,16 @@ export interface PlatformAdapter {
     reportQueuedCount(count: number): void;
     clearShellCache(): Promise<void>;
   };
+  readonly background: {
+    setBadge(count: number): Promise<boolean>;
+    clearBadge(): Promise<boolean>;
+    drainStagedDeltas(): Promise<readonly StagedDeltaRecord[]>;
+    onStagedDelta(fn: (delta: StagedDeltaRecord) => void): () => void;
+    handoffOutbox(items: readonly BackgroundOutboxHint[]): Promise<boolean>;
+    drainOutboxReceipts(): Promise<readonly BackgroundOutboxReceipt[]>;
+    onOutboxReceipts(fn: (receipts: readonly BackgroundOutboxReceipt[]) => void): () => void;
+    clearStagedDeltas(storeId?: string): Promise<void>;
+  };
   openExternal(url: string): Promise<boolean>;
   openInstanceSwitcher(): void;
 }
@@ -137,28 +233,45 @@ type Rec = Record<string, unknown>;
 type Fn = (...a: unknown[]) => unknown;
 
 const F = Object.freeze,
+  G = globalThis,
   N = null,
   U = undefined,
   VER = /^[A-Za-z0-9._-]{1,64}$/,
+  SPC = /^[a-z0-9][a-z0-9._-]{0,63}$/,
   RTE = /^[A-Za-z0-9._:-]{1,128}$/,
   HEX = /^#[0-9a-fA-F]{6}$/,
-  mkS = (s: string): Set<unknown> => new Set(s.split(' ')),
+  sp = (s: string): string[] => s.split(' '),
+  mkS = (s: string): Set<unknown> => new Set(sp(s)),
+  hasAny = (s: { has(v: string): boolean }, ks: string): boolean => sp(ks).some((k) => s.has(k)),
+  EA = F([] as const),
   HAP = mkS('selection light medium success error'),
   SBS = mkS('light-content dark-content auto'),
   PST = mkS('unsupported prompt granted denied'),
   SST = mkS('ready failed needs_rewarm invalidate'),
   SRN = mkS('no_session version_mismatch missing_asset boot_error schema_changed'),
-  IK = ['top', 'right', 'bottom', 'left'] as const,
+  RST = mkS('acked conflict failed unknown not_found'),
+  FORB = mkS('__proto__ constructor prototype access_token refresh_token accessToken refreshToken relay_token revoke_secret sender_tag live_activity_token push_token private_key hpke_private_key proxy_headers auth_token imp_ui_session'),
+  B64 = /^[A-Za-z0-9+/]+={0,2}$/,
+  MIME = /^[A-Za-z0-9.+-]+\/[A-Za-z0-9.+-]+$/,
+  TE = typeof TextEncoder === 'function' ? new TextEncoder() : N,
+  bLen = (s: string): number => TE ? TE.encode(s).byteLength : s.length * 3,
+  OB_CAP = 65280,
+  IK = sp('top right bottom left') as ('top' | 'right' | 'bottom' | 'left')[],
   noop = (): void => {},
   isO = (v: unknown): v is Rec => !!v && typeof v === 'object' && !Array.isArray(v),
   isS = (v: unknown): v is string => typeof v === 'string',
   isF = (v: unknown): v is Fn => typeof v === 'function',
   isN = (v: unknown): v is number => Number.isFinite(v),
+  isTs = (v: unknown): v is number => isN(v) && v >= 0 && v <= Number.MAX_SAFE_INTEGER,
   isI = (v: unknown, lo: number, hi = Infinity): v is number => Number.isSafeInteger(v) && (v as number) >= lo && (v as number) <= hi,
   pos = (v: unknown): number => isN(v) && v > 0 ? v : 0,
   err = (code: string, m: string, C: ErrorConstructor | TypeErrorConstructor = Error): Error => Object.assign(new C(m), { code }),
   offRef = (nv: Navigator | null): false => { if (nv?.onLine === !1) throw err('network_error', 'Offline', TypeError); return !1; },
-  mkIns = (g: (k: string) => unknown, kb: unknown): SafeInsets => F({ top: pos(g('top')), right: pos(g('right')), bottom: pos(g('bottom')), left: pos(g('left')), keyboard: pos(kb) }),
+  mkIns = (g: (k: string) => unknown, kb: unknown): SafeInsets => {
+    let o: Rec = { keyboard: pos(kb) };
+    for (let k of IK) o[k] = pos(g(k));
+    return F(o as unknown as SafeInsets);
+  },
   ZERO = mkIns(() => 0, 0),
   NO_CON: HostConstraints = F({ lowData: !1, lowPower: !1 }),
   NO_SESS: SessionState = F({ authenticated: !1, expiresAtMs: N, deviceId: N }),
@@ -178,10 +291,12 @@ const F = Object.freeze,
   sub = (o: unknown, k: string, cb: Fn): (() => void) => { let u = fn(o, k)?.(cb); return isF(u) ? () => { u(); } : noop; },
   on = (t: EventTarget | null | undefined, e: string, cb: () => void): (() => void) => t?.addEventListener ? (t.addEventListener(e, cb), () => t.removeEventListener(e, cb)) : noop,
   both = (a: () => void, b: () => void) => () => { a(); b(); },
+  isSpc = (v: unknown): v is string => isS(v) && v !== 'all' && SPC.test(v),
   nRoute = (r: unknown): DeepLinkRoute | null => {
     if (!isO(r) || !isS(r.view)) return N;
-    let view = r.view.trim(), out: { view: string; channel?: string; thread?: string } = { view };
+    let view = r.view.trim(), out: { view: string; store?: string; channel?: string; thread?: string } = { view };
     if (!RTE.test(view)) return N;
+    if (r.store != N) { if (!isSpc(r.store)) return N; out.store = r.store; }
     for (let k of ['channel', 'thread'] as const) {
       let v = r[k];
       if (v == N) continue;
@@ -215,6 +330,104 @@ const F = Object.freeze,
     return Object.keys(out).length ? out : N;
   },
   isVer = (v: unknown): v is string => isS(v) && VER.test(v),
+  OP_ID = /^[\w.:-]{1,128}$/,
+  isOpId = (v: unknown): v is string => isS(v) && !/^\.\.?$/.test(v) && OP_ID.test(v),
+  isFrameWin = (w: Window | null): boolean => {
+    if (!w) return !1;
+    try { if (w.top && w.top !== w) return !0; } catch { return !0; }
+    try { if ((w as unknown as Rec).origin === 'null') return !0; } catch { return !0; }
+    return !1;
+  },
+  sn = (k: string): string => k.replace(/[A-Z]/g, (c) => '_' + c.toLowerCase()),
+  gv = (r: Rec, k: string): unknown => r[k] ?? r[sn(k)],
+  gs = (r: Rec, k: string): string => { let a = r[k], b = isS(a) ? a : r[sn(k)]; return isS(b) ? b : ''; },
+  gt = (r: Rec, k: string): string => gs(r, k).trim(),
+  nBadges = (r: unknown): BackgroundBadges => {
+    let o = isO(r) ? r : {}, b: Rec = {}, ny = gv(o, 'needsYou');
+    for (let k of sp('unread mentions waiting decide')) b[k] = isI(o[k], 0, 999999) ? o[k] : 0;
+    if (isI(ny, 0, 999999)) b.needsYou = ny;
+    return F(b as unknown as BackgroundBadges);
+  },
+  arrO = (v: unknown): readonly Rec[] => Array.isArray(v) ? F(v.filter(isO).slice(0, 100)) : EA,
+  nDelta = (r: unknown): StagedDeltaRecord | null => {
+    if (!isO(r) || (r.v !== U && r.v !== 1)) return N;
+    let iid = gs(r, 'instanceId'), ph = gt(r, 'principalHash'), sid = gt(r, 'storeId'),
+      ss = gv(r, 'sinceSeq') ?? 0, hs = gv(r, 'headSeq'), ef = gv(r, 'eventsFloorSeq') ?? 0;
+    if (!isVer(iid) || !ph || !sid || !isI(hs, 0) || !isI(ss, 0) || !isI(ef, 0)) return N;
+    let o: Rec = {
+      v: 1, instanceId: iid, principalHash: ph, storeId: sid, sinceSeq: ss, headSeq: hs, eventsFloorSeq: ef,
+      resyncRequired: gv(r, 'resyncRequired') === !0, badges: nBadges(r.badges),
+    };
+    for (let k of sp('messages threads inbox brief')) o[k] = arrO(r[k]);
+    for (let k of sp('storeUid revEpoch viewerScope')) { let v = gt(r, k); if (v) o[k] = v; }
+    for (let k of sp('schemaVersion aclEpoch nextSince')) { let v = gv(r, k); if (isI(v, +(k[0] === 's'))) o[k] = v; }
+    for (let k of sp('hasMore truncated')) if (gv(r, k) === !0) o[k] = !0;
+    if (Array.isArray(r.events)) o.events = arrO(r.events);
+    let sj = gs(r, 'stagedSyncJson'), ts = gv(r, 'tsMs');
+    if (sj.length <= 262144 && sj.trim() && bLen(sj) <= 262144) o.stagedSyncJson = sj;
+    if (isN(ts) && ts >= 0) o.tsMs = ts;
+    return F(o as unknown as StagedDeltaRecord);
+  },
+  safeJ = (v: unknown, d: number, seen = new Set<unknown>()): boolean => {
+    if (d > 16) return !1;
+    if (v === N || typeof v === 'boolean' || isS(v)) return !0;
+    if (typeof v === 'number') return isN(v);
+    if (typeof v !== 'object' || seen.has(v)) return !1;
+    seen.add(v);
+    let ok = !0;
+    if (Array.isArray(v)) {
+      for (let i = 0; i < v.length && ok; i++) ok = safeJ(v[i], d + 1, seen);
+    } else {
+      let pr = Object.getPrototypeOf(v);
+      if (pr !== Object.prototype && pr !== N) ok = !1;
+      else for (let k of Object.getOwnPropertyNames(v)) {
+        if (FORB.has(k)) { ok = !1; break; }
+        let val = (v as Rec)[k];
+        if (val !== U && !safeJ(val, d + 1, seen)) { ok = !1; break; }
+      }
+    }
+    seen.delete(v);
+    return ok;
+  },
+  nOutbox = (items: readonly BackgroundOutboxHint[]): readonly [BackgroundOutboxHint, number][] =>
+    items.flatMap((x): [BackgroundOutboxHint, number][] => {
+      if (!isO(x) || !isOpId(x.clientOpId) || !isS(x.storeId)) return [];
+      let sid = x.storeId.trim();
+      if (!RTE.test(sid) || (x.door !== 'two-way' && x.door !== 'one-way') || !isS(x.kind) || !x.kind.length || x.kind.length > 64 || !isTs(x.createdAt)) return [];
+      let base: BackgroundOutboxHint = F({
+        clientOpId: x.clientOpId, storeId: sid, door: x.door, kind: x.kind, createdAt: x.createdAt,
+        ...(x.needsProbe === !0 ? { needsProbe: !0 } : {}),
+      });
+      if (x.door === 'two-way') {
+        let cand: BackgroundOutboxHint | null = N;
+        if (Array.isArray(x.ops) && x.ops.length > 0 && safeJ(x.ops, 4) && (x.preconditions === U || (Array.isArray(x.preconditions) && safeJ(x.preconditions, 4)))) {
+          cand = F({ ...base, ...(x.preconditions?.length ? { preconditions: x.preconditions } : {}), ops: x.ops });
+        } else if (isS(x.blobBase64) && x.blobBase64.length > 0 && x.blobBase64.length % 4 === 0 && B64.test(x.blobBase64)) {
+          let mt = isS(x.mimeType) && x.mimeType.length <= 128 && MIME.test(x.mimeType) ? x.mimeType : 'application/octet-stream',
+            fnm = isS(x.filename) && x.filename.length > 0 && x.filename.length <= 255 && !/[\\/]/.test(x.filename) ? x.filename : U,
+            bid = isOpId(x.blobId) ? x.blobId : U;
+          cand = F({ ...base, blobBase64: x.blobBase64, mimeType: mt, ...(fnm ? { filename: fnm } : {}), ...(bid ? { blobId: bid } : {}) });
+        }
+        if (cand) {
+          let sz = bLen(JSON.stringify(cand));
+          if (sz <= OB_CAP) return [[cand, sz]];
+        }
+      }
+      return [[base, bLen(JSON.stringify(base))]];
+    }).slice(0, 100),
+  nRcpt = (r: unknown): BackgroundOutboxReceipt | null => {
+    if (!isO(r)) return N;
+    let oid = gv(r, 'clientOpId'), sid = gt(r, 'storeId'), k = r.kind, st = r.status,
+      sa = gv(r, 'settledAtMs'), bi = gv(r, 'blobId'), hs = gv(r, 'httpStatus');
+    if (!isOpId(oid) || !RTE.test(sid) || !isS(k) || !k.length || k.length > 64 || !RST.has(st) || !isTs(sa)) return N;
+    let o: Rec = { clientOpId: oid, storeId: sid, kind: k, status: st, deduped: r.deduped === !0, settledAtMs: sa };
+    if (isI(r.seq, 0)) o.seq = r.seq;
+    if (isOpId(bi)) o.blobId = bi;
+    if (isI(hs, 100, 599)) o.httpStatus = hs;
+    return F(o as unknown as BackgroundOutboxReceipt);
+  },
+  nRcpts = (r: unknown): readonly BackgroundOutboxReceipt[] =>
+    Array.isArray(r) ? F(r.map(nRcpt).filter((x): x is BackgroundOutboxReceipt => !!x).slice(0, 200)) : EA,
   tryCall = (f: Fn | null, ...a: unknown[]): void => { if (f) try { f(...a); } catch {} },
   tryBool = async (f: Fn | null, ...a: unknown[]): Promise<boolean> => { if (!f) return !1; try { return (await f(...a)) === !0; } catch { return !1; } };
 
@@ -222,7 +435,7 @@ const F = Object.freeze,
 export function validateExternalUrl(raw: string): string | null {
   if (!isS(raw)) return N;
   let s = raw.trim(), i = s.indexOf('://');
-  if (!s || i < 0 || /[\x00-\x20\x7f]/.test(s) || new TextEncoder().encode(s).byteLength > 8192 || s.slice(i + 3).split(/[/?#\\]/, 1)[0]!.includes('@')) return N;
+  if (!s || i < 0 || /[\x00-\x20\x7f]/.test(s) || bLen(s) > 8192 || s.slice(i + 3).split(/[/?#\\]/, 1)[0]!.includes('@')) return N;
   try {
     let u = new URL(s);
     return (u.protocol === 'http:' || u.protocol === 'https:') && !u.username && !u.password && u.hostname && u.port !== '0' ? u.href : N;
@@ -231,15 +444,15 @@ export function validateExternalUrl(raw: string): string | null {
 
 /** Creates a `PlatformAdapter` backed by `window.ImpHost` (`imp-host-v1`) when present, else web defaults. */
 export function createPlatformAdapter(o: PlatformAdapterOptions = {}): PlatformAdapter {
-  let G = globalThis,
-    w = o.window !== U ? o.window : (G.window ?? N),
+  let w = o.window !== U ? o.window : (G.window ?? N),
     d = o.document !== U ? o.document : (w?.document ?? G.document ?? N),
     nv = o.navigator !== U ? o.navigator : (w?.navigator ?? G.navigator ?? N),
     now = o.now ?? Date.now,
+    subframe = isFrameWin(w),
     act = (): boolean => { let u = (nv as { userActivation?: { isActive?: boolean } } | null)?.userActivation; return !u || u.isActive === !0; },
-    h = 'host' in o ? o.host : (() => { try { return w && w.top === w ? (w as unknown as Rec).ImpHost : N; } catch { return N; } })();
+    h = subframe ? N : ('host' in o ? o.host : (() => { try { return w && w.top === w ? (w as unknown as Rec).ImpHost : N; } catch { return N; } })());
 
-  let hr = isO(h) && (h.kind === 'ios' || h.kind === 'android') && h.bridgeVersion === 1 && (h.protocol === U || h.protocol === 'imp-host-v1') && (h.version === U || h.version === 1) ? h : N,
+  let hr = !subframe && isO(h) && (h.kind === 'ios' || h.kind === 'android') && h.bridgeVersion === 1 && (h.protocol === U || h.protocol === 'imp-host-v1') && (h.version === U || h.version === 1) ? h : N,
     cs = new Set<string>(),
     rc = hr?.capabilities;
   if (rc && typeof rc === 'object' && isF((rc as Rec)[Symbol.iterator as unknown as string])) {
@@ -250,6 +463,9 @@ export function createPlatformAdapter(o: PlatformAdapterOptions = {}): PlatformA
     hp = hr?.push, hs = hr?.share, hl = hr?.lifecycle, hi = hr?.insets, ho = hr?.offline,
     hc = has('constraints.v1') ? hr?.constraints : N,
     hw = has('offline.shell_warm_v1') ? ho : N,
+    hb = hasAny(cs, 'background.v1 background.delta_v1 background.outbox_v1') ? hr?.background : N,
+    hbd = hasAny(cs, 'background.v1 background.delta_v1') ? hb : N,
+    hbo = hasAny(cs, 'background.v1 background.outbox_v1') ? hb : N,
     getIns = (): SafeInsets => {
       let de = d?.documentElement, s = de && w?.getComputedStyle?.(de), px = (k: string) => parseFloat(s!.getPropertyValue('--imp-inset-' + k));
       return s ? mkIns(px, px('kb')) : ZERO;
@@ -332,7 +548,8 @@ export function createPlatformAdapter(o: PlatformAdapterOptions = {}): PlatformA
         let f = fn(hw, 'reportWarm');
         if (!f) return;
         if (!isO(x) || !isVer(x.uiVersion) || !isVer(x.assetManifestHash) || !isI(x.schemaVersion, 1) || !isI(x.assetCount, 0, 512) || !isI(x.decodedBytes, 0, 33554432)) throw err('invalid_envelope', 'Invalid warm report');
-        await f({ uiVersion: x.uiVersion, assetManifestHash: x.assetManifestHash, schemaVersion: x.schemaVersion, assetCount: x.assetCount, decodedBytes: x.decodedBytes });
+        let { uiVersion, assetManifestHash, schemaVersion, assetCount, decodedBytes } = x;
+        await f({ uiVersion, assetManifestHash, schemaVersion, assetCount, decodedBytes });
       },
       async reportShellState(x) {
         let f = fn(hw, 'reportShellState');
@@ -349,11 +566,98 @@ export function createPlatformAdapter(o: PlatformAdapterOptions = {}): PlatformA
         await f();
       },
     }),
+    background: F<PlatformAdapter['background']>({
+      async setBadge(count) {
+        if (subframe || !isN(count)) return !1;
+        let c = Math.min(999999, Math.max(0, Math.trunc(count))), f = !hr && fn(nv, 'setAppBadge');
+        return hr ? tryBool(fn(hb, 'setBadge'), c) : !!f && tryBool(async () => (await f(c), !0));
+      },
+      async clearBadge() {
+        let f = !subframe && !hr && fn(nv, 'clearAppBadge');
+        return !subframe && (hr ? tryBool(fn(hb, 'clearBadge')) : !!f && tryBool(async () => (await f(), !0)));
+      },
+      async drainStagedDeltas() {
+        if (subframe || !hbd) return EA;
+        try {
+          let r = await fn(hbd, 'drainStagedDeltas')?.();
+          return Array.isArray(r) ? F(r.map(nDelta).filter((x): x is StagedDeltaRecord => !!x)) : EA;
+        } catch { return EA; }
+      },
+      onStagedDelta: (cb) => subframe || !hbd ? noop : sub(hbd, 'onStagedDelta', (x) => { let d = nDelta(x); if (d) cb(d); }),
+      async handoffOutbox(items) {
+        if (subframe || !hbo || !Array.isArray(items)) return !1;
+        let f = fn(hbo, 'handoffOutbox'), clean = f ? nOutbox(items) : [];
+        if (!clean.length) return !1;
+        let batch: BackgroundOutboxHint[] = [], used = 0, ok = !0;
+        for (let [it, sz] of clean) {
+          let sep = batch.length ? 1 : 0;
+          if (batch.length && used + sep + sz > OB_CAP) {
+            if (!(await tryBool(f, batch))) ok = !1;
+            batch = []; used = 0;
+          }
+          batch.push(it); used += (batch.length > 1 ? 1 : 0) + sz;
+        }
+        return batch.length ? (await tryBool(f, batch)) && ok : ok;
+      },
+      async drainOutboxReceipts() {
+        if (subframe || !hbo) return EA;
+        try { return nRcpts(await fn(hbo, 'drainOutboxReceipts')?.()); } catch { return EA; }
+      },
+      onOutboxReceipts: (cb) => subframe || !hbo ? noop : sub(hbo, 'onOutboxReceipts', (x) => { let rs = nRcpts(x); if (rs.length) cb(rs); }),
+      async clearStagedDeltas(storeId) {
+        let f = !subframe && (storeId === U || isSpc(storeId)) ? fn(hbd, 'clearStagedDeltas') : N;
+        if (f) try { await (storeId === U ? f() : f(storeId)); } catch {}
+      },
+    }),
     openExternal: async (url) => {
       let u = (hr || isF(w?.open)) && act() ? validateExternalUrl(url) : N;
       return !!u && (hr ? tryBool(fn(hr, 'openExternal'), u) : tryBool(() => (w!.open(u!, '_blank', 'noopener,noreferrer'), !0)));
     },
     openInstanceSwitcher: () => { if (has('switcher.v1')) tryCall(fn(hr, 'openInstanceSwitcher')); },
+  });
+}
+
+/** Validates a strict canonical space identifier (lowercase, untrimmed, excluding `all`). */
+export const isValidSpaceId: (raw: unknown) => raw is string = isSpc;
+
+/** Normalizes a staged push delta record, requiring non-empty instance, principalHash, and storeId. */
+export const normalizeStagedDelta: (raw: unknown) => StagedDeltaRecord | null = nDelta;
+
+/** Feature-detects the active background-update runtime surface and capability tier. */
+export function detectBackgroundCapabilities(
+  adapter: PlatformAdapter,
+  o: DetectBackgroundOptions = {},
+): BackgroundCapabilities {
+  let w = o.window !== U ? o.window : (G.window ?? N),
+    nv = o.navigator !== U ? o.navigator : (w?.navigator ?? G.navigator ?? N),
+    reg = o.serviceWorkerRegistration ?? N,
+    base: BackgroundCapabilities = {
+      surface: 'frame', tier: 'unsupported', nativePush: !1, nativeBackground: !1,
+      pushSupported: !1, badging: !1, backgroundSync: !1, periodicSync: !1,
+      requiresInstall: !1, suppressedWebPush: !0,
+    };
+  if (isFrameWin(w)) return F(base);
+  if (adapter.kind !== 'web') {
+    let cs = adapter.capabilities,
+      nativePush = hasAny(cs, 'push.relay_e2ee_v1 push.relay_wake_v1 push.v1'),
+      nativeBackground = hasAny(cs, 'background.v1 background.delta_v1 background.outbox_v1');
+    return F({ ...base, surface: 'native', tier: 'native', nativePush, nativeBackground, pushSupported: nativePush, badging: nativeBackground });
+  }
+  let mm = (q: string) => w?.matchMedia?.(`(display-mode: ${q})`)?.matches,
+    standalone = !!(mm('standalone') || mm('minimal-ui') || (nv as unknown as Rec | null)?.standalone === !0),
+    ua = isS(nv?.userAgent) ? nv.userAgent : '',
+    isIos = /iP(?:hone|ad|od)/i.test(ua) || (/Macintosh/i.test(ua) && ((nv as { maxTouchPoints?: number } | null)?.maxTouchPoints ?? 0) > 1),
+    hasSw = !!nv?.serviceWorker,
+    hasPm = !!(hasSw && (reg?.pushManager || (w as unknown as Rec | null)?.PushManager)),
+    badging = !!(isF((nv as unknown as Rec | null)?.setAppBadge) && isF((nv as unknown as Rec | null)?.clearAppBadge)),
+    swCap = (k: string, mg: string) => !!(hasSw && (reg ? isO((reg as unknown as Rec)[k]) && isF(((reg as unknown as Rec)[k] as Rec).register) : isF((w as unknown as Rec | null)?.[mg]))),
+    backgroundSync = swCap('sync', 'SyncManager'),
+    periodicSync = swCap('periodicSync', 'PeriodicSyncManager'),
+    requiresInstall = isIos && !standalone && !hasPm,
+    tier: BackgroundTier = hasPm ? 'webpush' : requiresInstall ? 'ios-install-required' : 'unsupported';
+  return F({
+    ...base, surface: standalone ? 'pwa' : 'browser', tier,
+    pushSupported: hasPm, badging, backgroundSync, periodicSync, requiresInstall, suppressedWebPush: !1,
   });
 }
 

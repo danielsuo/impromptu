@@ -5,6 +5,8 @@
  * filtering, no mid-gesture sheet↔scroll handoff, and deterministic `AbortSignal` teardown.
  */
 
+import { isReducedMotion } from './motion';
+
 export type GestureAxis = 'x' | 'y' | 'both';
 export type GestureRole = 'splitter' | 'sheet' | 'swipe-row' | 'edge-back' | 'ptr' | 'pan-zoom' | 'sortable';
 
@@ -93,17 +95,6 @@ const F = Number.isFinite, abs = Math.abs, mx = Math.max, mn = Math.min, hy = Ma
     return t === 'rtl' ? !0 : t === 'ltr' ? !1 : e.closest('[dir]')?.getAttribute('dir') === 'rtl';
   },
   vwOf = (t: HTMLElement): number => { let e = t.ownerDocument.defaultView; return e ? e.visualViewport?.width ?? e.innerWidth : 0; },
-  red = (t: HTMLElement): boolean => {
-    let { documentElement: n, defaultView: e } = t.ownerDocument, r = (t.closest?.('[data-motion]') ?? n)?.getAttribute('data-motion');
-    if (r === 'reduce' || r === 'reduced') return !0;
-    if (!e) return !1;
-    if (r !== 'full' && e.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return !0;
-    for (let r of [t.style, e.getComputedStyle(t), n.style, e.getComputedStyle(n)]) {
-      let e = r.getPropertyValue('--imp-motion-scale').trim();
-      if (e) return Number(e) <= 0;
-    }
-    return !1;
-  },
   sty = (e: HTMLElement, t: 'touchAction' | 'overscrollBehavior', n: string, r: AbortSignal): void => {
     if (e.style[t] === '') { e.style[t] = n; on(r, 'abort', () => { if (e.style[t] === n) e.style[t] = ''; }, { once: !0 }); }
   },
@@ -304,7 +295,7 @@ export function attachOverscroll(el: HTMLElement, o: OverscrollOptions): void {
     dim = () => mx(1, (e ? el.clientWidth : el.clientHeight) || 320),
     okP = () => !!s && !el.closest(OVL),
     vis = (r: number) => {
-      let t = red(el) ? 0 : r, n = el.style;
+      let t = isReducedMotion(el) ? 0 : r, n = el.style;
       if (t === b) return;
       if (!(b = t)) { n.transform = i ?? ''; n.willChange = l ?? ''; i = l = null; el.removeAttribute('data-overscroll'); }
       else {

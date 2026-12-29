@@ -412,6 +412,27 @@ pub enum SetupAuthProbeFormat {
     Json,
 }
 
+/// Per-preset CLI authentication metadata under `[setup.auth.presets.<id>]` for multi-preset
+/// runtimes (e.g. headless loopback OAuth, OOB stdin, and scoped `provider-homes/<name>`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct SetupAuthPresetDecl {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub login_cmd: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub device_login_cmd: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub loopback_callback: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub oob_code_stdin: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_home: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_home_env: Option<String>,
+}
+
 /// Declarative authentication probe & login/logout recipe (`[setup.auth]`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -432,6 +453,22 @@ pub struct SetupAuthDecl {
     pub device_login_cmd: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub logout_cmd: Vec<String>,
+    /// Whether `login_cmd` may run headlessly via the loopback OAuth callback bridge.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub loopback_callback: bool,
+    /// Whether `login_cmd` accepts a single-line out-of-band authorization code on piped `stdin`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub oob_code_stdin: bool,
+    /// Optional scoped subdirectory name under `provider-homes/` (`^[a-z0-9][a-z0-9_-]{0,63}$`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_home: Option<String>,
+    /// Optional environment variable pointing at the scoped `provider-homes/<name>` directory
+    /// (defaults to `XDG_CONFIG_HOME` when `provider_home` is set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_home_env: Option<String>,
+    /// Optional per-preset auth recipes for multi-preset runtimes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub presets: BTreeMap<String, SetupAuthPresetDecl>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub satisfies_secrets: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -692,7 +729,7 @@ pub struct PluginSpec<T = ToolDecl> {
     pub config: Value,
     pub has_background_source: bool,
     pub setup: Option<ManifestSetup>,
-    pub scoped_secrets: Vec<crate::child::ScopedSecretEnv>,
+    pub scoped_secrets: Vec<crate::redact::ScopedSecretEnv>,
     pub config_schema: Option<Value>,
 }
 

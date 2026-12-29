@@ -382,7 +382,7 @@ open standards, open-source systems, or published literature:
 
 | Artifact | Measured Size | Budget Cap | Headroom | Enforcement / Note |
 |---|---:|---:|---:|---|
-| `@imp/core` (28 modules, joint stripped-gz; 25 at audit) | `114,988 B` (`110,553 B` at audit) | `120,832 B` (`110,592 B` at audit) | **`1,748 B`** (`39 B` at audit) | `CORE_TOTAL_BUDGET_GZ = 118 KiB` (raised from `108 KiB` to `114 KiB` in [`offline.md`](offline.md) M2.1 and `118 KiB` for `SharedWorker` read coalescing / SSE `chrome_summary` / plugin `sync` redaction; excludes `sw.js`, `plot_math.js`, `transports/memory.js`). |
+| `@imp/core` (29 modules, joint stripped-gz; 25 at audit) | `114,988 B` (`110,553 B` at audit) | `124,928 B` (`110,592 B` at audit) | **`1,748 B`** (`39 B` at audit) | `CORE_TOTAL_BUDGET_GZ = 122 KiB` (raised from `108 KiB` to `114 KiB` in [`offline.md`](offline.md) M2.1, `118 KiB` for `SharedWorker` read coalescing / SSE `chrome_summary` / plugin `sync` redaction, and `122 KiB` for shared `@imp/core/commands`; excludes `sw.js`, `plot_math.js`, `transports/memory.js`). |
 | `ui/core/dist/state.js` (stripped-gz) | `12,271 B` | `12,288 B` | **`17 B`** | `CORE_MODULE_BUDGET_GZ = 12 KiB` (also caps each component `.js`/`.css`). |
 | Other key `@imp/core` modules (stripped-gz) | `mount.js` `8,793 B`, `idb.js` `6,774 B`, `layout.js` `6,770 B`, `webmcp/registry.js` `5,417 B`, `dispatch.js` `4,365 B`, `transports/frame.js` `3,583 B`, `widgets.js` `3,286 B`, `doors.js` `2,755 B`, `drivable.js` `2,474 B` | `12,288 B` each | `3,495`–`9,814 B` | Collapsing duplicate `transports/frame.ts` envelope reclaims joint headroom (OD-2). |
 | `ui/dist/llms.txt` | `16,178 B` | `16,384 B` | **`206 B`** | `16 KiB` cap (`ui/scripts/gen_cem.ts`); keep live block catalog out of static `llms.txt`. |
@@ -1582,7 +1582,7 @@ dashboards and high-craft generation loops remain tracked in §10.2.
 
 ### 9.2 Ordered Milestones (`M1`–`M4`) & Budget Discipline
 
-Every milestone holds `CORE_TOTAL_BUDGET_GZ = 118 KiB` (`@imp/core`),
+Every milestone holds `CORE_TOTAL_BUDGET_GZ = 122 KiB` (`@imp/core`),
 `CORE_MODULE_BUDGET_GZ = 12 KiB` (notably `state.js` and every component
 `.js`/`.css`), and `ui/dist/llms.txt <= 16 KiB` by placing orchestration in
 `plugins/services/`, `ui/src/`, and `plugins/workbench/ui/` (mirroring

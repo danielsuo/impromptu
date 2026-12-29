@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "provider": "codex",
+  "plugin": "codex",
+  "preset": null,
+  "binary": "codex",
+  "config_key": "binary_path",
+  "cli_version": "0.114.0",
+  "version_output": "codex-cli 0.114.0",
+  "provider_home": "codex",
+  "provider_home_env": "CODEX_HOME",
+  "cases": [
+    {
+      "id": "codex_device_code_ansi",
+      "mode": "device_code",
+      "action": "device_login",
+      "headless": true,
+      "expected_args": ["login", "--device-auth"],
+      "stdout_lines": [
+        "\u001b[1mFollow these steps to sign in with your ChatGPT account:\u001b[0m",
+        "Ignore insecure mirror http://insecure.example.invalid/device",
+        "1. Open this link in your browser: \u001b[36mhttps://auth.openai.com/codex/device\u001b[0m.",
+        "2. Enter this one-time code: \u001b[1;32mWXYZ-4821\u001b[0m",
+        "session_token=FIXTURE_SCRUB_CODEX_TOK"
+      ],
+      "stderr_lines": [],
+      "expected_url": "https://auth.openai.com/codex/device",
+      "expected_user_code": "WXYZ-4821",
+      "must_scrub": ["FIXTURE_SCRUB_CODEX_TOK"]
+    },
+    {
+      "id": "codex_headless_login_promotes_to_device_auth",
+      "mode": "device_code",
+      "action": "login",
+      "headless": true,
+      "expected_args": ["login", "--device-auth"],
+      "stdout_lines": [
+        "Visit https://auth.openai.com/codex/device and enter code: KLMN-7319"
+      ],
+      "stderr_lines": [],
+      "expected_url": "https://auth.openai.com/codex/device",
+      "expected_user_code": "KLMN-7319",
+      "must_scrub": []
+    },
+    {
+      "id": "codex_loopback_paren_wrapped_ipv4",
+      "mode": "loopback",
+      "action": "login",
+      "headless": false,
+      "expected_args": ["login"],
+      "redirect_host": "127.0.0.1",
+      "redirect_path": "/auth/callback",
+      "state": "CODEX_STATE_FIXTURE_9876543210",
+      "stdout_lines": [
+        "Starting local login server on port {PORT}.",
+        "If your browser did not open, navigate to (https://auth.openai.com/oauth/authorize?response_type=code&client_id=fixture-codex&redirect_uri=http%3A%2F%2F127.0.0.1%3A{PORT}%2Fauth%2Fcallback&code_challenge=FIXTURE_CODEX_PKCE&code_challenge_method=S256&state=CODEX_STATE_FIXTURE_9876543210)."
+      ],
+      "stderr_lines": [],
+      "expected_url": "https://auth.openai.com/oauth/authorize?response_type=code&client_id=fixture-codex&redirect_uri=http%3A%2F%2F127.0.0.1%3A{PORT}%2Fauth%2Fcallback&code_challenge=FIXTURE_CODEX_PKCE&code_challenge_method=S256&state=CODEX_STATE_FIXTURE_9876543210",
+      "must_scrub": ["CODEX_STATE_FIXTURE_9876543210"]
+    },
+    {
+      "id": "codex_error_banner_unknown_flag",
+      "mode": "error",
+      "action": "device_login",
+      "headless": true,
+      "expected_args": ["login", "--device-auth"],
+      "exit_code": 2,
+      "stdout_lines": [],
+      "stderr_lines": [
+        "error: unexpected argument '--device-auth' found"
+      ],
+      "expected_output_contains": "unexpected argument '--device-auth' found",
+      "must_scrub": []
+    }
+  ]
+}

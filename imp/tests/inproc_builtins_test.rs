@@ -83,7 +83,7 @@ done
 #[tokio::test] // allow_core_test
 async fn all_23_oss_builtins_registered_and_spawn_in_process_without_child_pids() {
     register_oss_builtins();
-    assert_eq!(OSS_BUILTIN_PLUGIN_NAMES.len(), 29);
+    assert_eq!(OSS_BUILTIN_PLUGIN_NAMES.len(), 28);
     for &name in OSS_BUILTIN_PLUGIN_NAMES {
         let entry = lookup_builtin_plugin(name)
             .unwrap_or_else(|| panic!("missing registered OSS built-in plugin `{name}`"));
@@ -408,7 +408,7 @@ grant_manifest = true
             .expect("depends_on with tasks:dag_epoch bump must succeed");
 
         // 3. Open feedback persists cleanly without auto-spawning duplicate `task-fb-*` tasks
-        //    (task promotion is owned exclusively by `plugins/flywheel`).
+        //    (task promotion is owned exclusively by `packages/flywheel`).
         let fb = store
             .node_put(
                 &owner,
@@ -1232,7 +1232,7 @@ async fn strict_schema_covers_hooked_swarm_inproc_store_migration_archive_and_al
     };
     use impromptu_swarm::{
         actor_create_agent, actor_update_config, actor_upsert, backfill_typed_graph,
-        configure_swarm_store, ActorUpsertReq, AgentCreateSpec, AgentTypeId, AgentUpdatePatch,
+        ActorUpsertReq, AgentCreateSpec, AgentTypeId, AgentUpdatePatch,
     };
     use impromptu_tasks::{
         TaskCreateReq, TaskEngine, TaskMigrateReq, TaskMigrator, TaskUpdateReq, TasksConfig,
@@ -1256,11 +1256,11 @@ async fn strict_schema_covers_hooked_swarm_inproc_store_migration_archive_and_al
     for swarm_first in [true, false] {
         let store = in_memory_store();
         if swarm_first {
-            configure_swarm_store(&store);
+            impromptu::configure_host_swarm_store(&store);
             configure_builtin_store_schemas(&store, None).unwrap();
         } else {
             configure_builtin_store_schemas(&store, None).unwrap();
-            configure_swarm_store(&store);
+            impromptu::configure_host_swarm_store(&store);
         }
         assert!(store.graph_schema_registry().enforce_registered_schemas);
         assert!(store.graph_schema_registry().requires_non_empty_edge_kinds());
@@ -1420,11 +1420,12 @@ async fn strict_schema_covers_hooked_swarm_inproc_store_migration_archive_and_al
             },
         )
         .unwrap();
-    configure_swarm_store(&strict_store);
+    impromptu::configure_host_swarm_store(&strict_store);
     configure_builtin_store_schemas(&strict_store, None).unwrap();
 
+    let strict_backend = strict_store.as_hooked_backend();
     let fb = submit_feedback_with_attachments(
-        &strict_store,
+        strict_backend.as_ref(),
         &owner,
         "default",
         NewFeedback { title: "Clipped pill", body: "body", context: json!({}), ..Default::default() },
@@ -1432,7 +1433,7 @@ async fn strict_schema_covers_hooked_swarm_inproc_store_migration_archive_and_al
     .unwrap();
     for st in ["triaged", "resolved", "archived"] {
         let updated = set_feedback_status(
-            &strict_store,
+            strict_backend.as_ref(),
             &owner,
             "default",
             &fb.id,
@@ -1442,7 +1443,7 @@ async fn strict_schema_covers_hooked_swarm_inproc_store_migration_archive_and_al
         assert_eq!(updated.feedback.status.as_str(), st);
     }
     let repaired = set_feedback_status(
-        &strict_store,
+        strict_backend.as_ref(),
         &owner,
         "default",
         "fb-legacy-collide",
@@ -1455,7 +1456,7 @@ async fn strict_schema_covers_hooked_swarm_inproc_store_migration_archive_and_al
     assert!(repaired.feedback.tags.iter().any(|t| t == "topic:task"));
     assert!(repaired.feedback.tags.iter().any(|t| t == "topic:tool"));
     let plain_upgraded = set_feedback_status(
-        &strict_store,
+        strict_backend.as_ref(),
         &owner,
         "default",
         "fb-legacy-plain",
@@ -1542,8 +1543,12 @@ async fn strict_schema_covers_hooked_swarm_inproc_store_migration_archive_and_al
                 raw.push("message".into());
                 raw.push("channel:main".into());
             }
-            let sanitized =
-                sanitize_feedback_node_tags(Some(&strict_store), raw, is_msg).unwrap();
+            let sanitized = sanitize_feedback_node_tags(
+                Some(&strict_store.graph_schema_registry()),
+                raw,
+                is_msg,
+            )
+            .unwrap();
             let matched: Vec<&str> = sanitized
                 .iter()
                 .filter(|t| reg.node_schema(t.as_str()).is_some())
@@ -1656,7 +1661,7 @@ async fn plugin_host_inproc_providers_receive_rotate_override_and_isolate_vault_
         fn probe_binary(&self, decl: &SetupBinaryDecl, _: Option<&str>) -> BinaryProbeOutcome {
             let ver = match decl.effective_binary() {
                 "codex" => {
-                    // Match `plugins/codex/plugin.toml`'s declared `identity_match` + semver.
+                    // Match `packages/codex/plugin.toml`'s declared `identity_match` + semver.
                     let id = decl.identity_match.as_deref().unwrap_or("codex-cli");
                     format!("{id} 99.0.0")
                 }
@@ -1858,7 +1863,9 @@ handshake_timeout_ms = 3000
 
     let db_path = tmp.path().join("host_store.db");
     let store = impromptu_store::open_store_path(&db_path).unwrap();
-    let bridge = Arc::new(StorePluginBridge::default());
+    let bridge = Arc::new(StorePluginBridge::with_rpc_host(
+        impromptu::default_plugin_bridge_rpc_host(store.clone()),
+    ));
     bridge.attach(&store, "plugin-host", &[], &[], &[]).unwrap();
     let secrets =
         Arc::new(SecretStore::vault_only(tmp.path().join("secrets")).with_env_fallback(true));
@@ -2337,4 +2344,893 @@ retry = {{ max_retries = 0 }}
             assert!(!db_s.contains(s), "secret leaked into headless store.db");
         }
     }
+}
+
+#[tokio::test]
+async fn oss_speech2text_ring1a_ui_pack_serves_and_disables_on_imp_ui_and_static_host() {
+    use agent_test_common::http::raw_http;
+    use impromptu::builtins::{oss_embedded_plugin_ui_assets, resolve_oss_static_plugin_packs};
+    use impromptu::default_config::{default_oss_plugin_roots, resolve_default_oss_config};
+    use std::io::{BufRead, BufReader};
+    use std::net::{SocketAddr, TcpListener};
+
+    // 1. In-memory table & unlinked-server invariant: `speech2text` has 0 `BuiltinEntry` (0 child
+    //    spawn), migrated `agents`/`flywheel`/`models`/`speech2text`/`swarm`/`tasks`/`workbench`
+    //    expose manifest-only `["plugin.toml"]` entries in `oss_embedded_plugin_ui_assets()` while
+    //    the binary host hydrates full compiled UI packs from `impromptu_ui_assets`, and
+    //    `external-only` `diff`/`views` stay omitted.
+    register_oss_builtins();
+    assert!(!OSS_BUILTIN_PLUGIN_NAMES.contains(&"speech2text"));
+    assert!(lookup_builtin_plugin("speech2text").is_none());
+    for external_only in ["diff", "views"] {
+        assert!(
+            !oss_embedded_plugin_ui_assets().iter().any(|(name, _)| *name == external_only),
+            "external-only {external_only} must remain omitted from oss_embedded_plugin_ui_assets",
+        );
+    }
+
+    for migrated in [
+        "agents",
+        "flywheel",
+        "models",
+        "speech2text",
+        "swarm",
+        "tasks",
+        "workbench",
+    ] {
+        let (_, assets) = oss_embedded_plugin_ui_assets()
+            .iter()
+            .find(|(name, _)| *name == migrated)
+            .unwrap_or_else(|| panic!("oss_embedded_plugin_ui_assets must include {migrated}"));
+        let keys: Vec<&str> = assets.iter().map(|(k, _)| *k).collect();
+        assert_eq!(keys, vec!["plugin.toml"], "{migrated} must be manifest-only in impromptu");
+        assert!(!assets[0].1.is_empty(), "empty {migrated} embedded plugin.toml");
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let empty_cwd = tmp.path().join("empty_cwd");
+    fs::create_dir_all(&empty_cwd).unwrap();
+
+    // Config-based static pack filter handles default-on, disable, downgrade, and fail-closed errors.
+    let (on_packs, on_dis) =
+        resolve_oss_static_plugin_packs(Some(Path::new("/dev/null"))).expect("empty config");
+    assert!(on_packs.iter().any(|(n, _)| *n == "speech2text"));
+    assert!(!on_dis.iter().any(|n| n == "speech2text"));
+
+    let off_cfg = tmp.path().join("s2t_off.toml");
+    fs::write(&off_cfg, "[plugins.speech2text]\nenabled = false\n").unwrap();
+    let (off_packs, off_dis) =
+        resolve_oss_static_plugin_packs(Some(&off_cfg)).expect("disabled config");
+    assert!(!off_packs.iter().any(|(n, _)| *n == "speech2text"));
+    assert!(off_dis.iter().any(|n| n == "speech2text"));
+
+    let dis_list_cfg = tmp.path().join("s2t_dis_list.toml");
+    fs::write(&dis_list_cfg, "[plugins]\ndisabled = [\"speech2text\"]\n").unwrap();
+    let (dl_packs, dl_dis) =
+        resolve_oss_static_plugin_packs(Some(&dis_list_cfg)).expect("disabled list config");
+    assert!(!dl_packs.iter().any(|(n, _)| *n == "speech2text"));
+    assert!(dl_dis.iter().any(|n| n == "speech2text"));
+
+    for (label, body) in [
+        ("replace", "[plugins.speech2text]\nreplace = true\n"),
+        ("cmd", "[plugins.speech2text]\ncmd = [\"/bin/true\"]\n"),
+    ] {
+        let p = tmp.path().join(format!("s2t_{label}.toml"));
+        fs::write(&p, body).unwrap();
+        let (packs, _) = resolve_oss_static_plugin_packs(Some(&p)).unwrap();
+        assert!(
+            !packs.iter().any(|(n, _)| *n == "speech2text"),
+            "{label} downgrade must strip Ring1a speech2text pack"
+        );
+    }
+    assert!(resolve_oss_static_plugin_packs(Some(&tmp.path().join("missing.toml"))).is_err());
+    let bad_cfg = tmp.path().join("bad.toml");
+    fs::write(&bad_cfg, "[plugins.speech2text\nbroken =").unwrap();
+    assert!(resolve_oss_static_plugin_packs(Some(&bad_cfg)).is_err());
+
+    // Zero-config default manifest parses as asset-only (`cmd.is_empty()`) and spawns 0 children.
+    let s2t_manifest = default_oss_plugin_roots()
+        .into_iter()
+        .find(|p| p.to_string_lossy().contains("speech2text"))
+        .expect("default_oss_plugin_roots must include speech2text");
+    let s2t_spec =
+        impromptu::runtime::plugin_fs::load_spec_from_path(&s2t_manifest, None).expect("load s2t");
+    assert!(
+        s2t_spec.cmd.is_empty(),
+        "speech2text manifest must omit cmd so unlinked hosts spawn 0 children: {:?}",
+        s2t_spec.cmd
+    );
+    let mut oop = ExecPlugins::from_specs(vec![s2t_spec]).with_agent_id("s2t-zero-spawn");
+    oop.prepare().await.expect("asset-only speech2text prepare must succeed unlinked");
+    oop.shutdown().await;
+    let _ = resolve_default_oss_config();
+
+    let imp_bin = agent_test_common::find_imp_binary();
+    let assert_enabled_s2t = |addr: SocketAddr, check_legacy_apis: bool| async move {
+        let root = raw_http(addr, "GET", "/", &[], None).await;
+        assert_eq!(root.status, 200);
+        let root_hdrs = root.headers.to_ascii_lowercase();
+        assert!(
+            root_hdrs.contains("microphone=(self)"),
+            "expected microphone=(self) on GET /, got {:?}",
+            root.headers
+        );
+
+        let frame =
+            raw_http(addr, "GET", "/imp-frame.html", &[("sec-fetch-site", "same-origin")], None)
+                .await;
+        if frame.status == 200 {
+            let fhdrs = frame.headers.to_ascii_lowercase();
+            assert!(
+                fhdrs.contains("microphone=()") && !fhdrs.contains("microphone=(self)"),
+                "<imp-frame> template must keep microphone=(), got {:?}",
+                frame.headers
+            );
+        }
+        let origin_hdr = format!("http://{addr}");
+        let mint = raw_http(
+            addr,
+            "POST",
+            "/api/frame",
+            &[
+                ("content-type", "application/json"),
+                ("origin", &origin_hdr),
+                ("sec-fetch-site", "same-origin"),
+            ],
+            Some(r#"{"srcHtml":"<p>x</p>"}"#),
+        )
+        .await;
+        assert_eq!(mint.status, 201, "POST /api/frame failed: {}", mint.body());
+        let mint_json: serde_json::Value = serde_json::from_str(mint.body()).unwrap();
+        let frame_url = mint_json["url"].as_str().expect("url");
+        let cap_frame = raw_http(
+            addr,
+            "GET",
+            frame_url,
+            &[("sec-fetch-site", "same-origin"), ("sec-fetch-dest", "iframe")],
+            None,
+        )
+        .await;
+        assert_eq!(cap_frame.status, 200);
+        let chdrs = cap_frame.headers.to_ascii_lowercase();
+        assert!(
+            chdrs.contains("microphone=()") && !chdrs.contains("microphone=(self)"),
+            "minted <imp-frame> must keep microphone=(), got {:?}",
+            cap_frame.headers
+        );
+
+        let mvp_res = raw_http(addr, "GET", "/api/mvp/plugins", &[], None).await;
+        assert_eq!(mvp_res.status, 200);
+        let mvp: serde_json::Value = serde_json::from_str(mvp_res.body()).unwrap();
+        let s2t = mvp["enabled"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "speech2text")
+            .unwrap_or_else(|| panic!("missing speech2text in /api/mvp/plugins: {mvp}"));
+        assert_eq!(s2t["trust"], "first-party");
+        assert_eq!(s2t["ring"], "ring1a");
+        assert_eq!(s2t["omnibox"]["enabled"], json!(true));
+        let entry_url = s2t["entryUrl"].as_str().expect("entryUrl").to_string();
+        assert!(entry_url.starts_with("/plugin-assets/speech2text/"), "{entry_url}");
+        assert!(entry_url.ends_with("/ui/dist/index.js"), "{entry_url}");
+        let prefix = entry_url.strip_suffix("ui/dist/index.js").unwrap();
+        for rel in [
+            "ui/dist/dictation.js",
+            "ui/dist/index.js",
+            "ui/dist/service.js",
+            "ui/speech2text.css",
+        ] {
+            let ar = raw_http(addr, "GET", &format!("{prefix}{rel}"), &[], None).await;
+            assert_eq!(ar.status, 200, "asset {prefix}{rel} failed");
+            assert!(!ar.bytes.is_empty(), "asset {rel} empty");
+        }
+        assert_eq!(
+            raw_http(addr, "GET", &format!("{prefix}plugin.toml"), &[], None).await.status,
+            404
+        );
+
+        if check_legacy_apis {
+            let plugins_res = raw_http(addr, "GET", "/api/plugins", &[], None).await;
+            assert_eq!(plugins_res.status, 200);
+            let plugins_json: serde_json::Value = serde_json::from_str(plugins_res.body()).unwrap();
+            let items = plugins_json["plugins"]
+                .as_array()
+                .or_else(|| plugins_json.as_array())
+                .expect("plugins list");
+            assert!(
+                items.iter().any(|p| p["name"] == "speech2text" && p["enabled"] == json!(true)),
+                "expected enabled speech2text in /api/plugins, got {plugins_json}"
+            );
+
+            let settings_res = raw_http(addr, "GET", "/api/settings", &[], None).await;
+            assert_eq!(settings_res.status, 200);
+            assert!(
+                settings_res.body().contains("plugins.speech2text.enabled")
+                    && settings_res.body().contains("plugins.speech2text.provider"),
+                "expected plugins.speech2text schema in /api/settings"
+            );
+        }
+        entry_url
+    };
+
+    let assert_disabled_s2t = |addr: SocketAddr, prev_entry_url: String| async move {
+        let root = raw_http(addr, "GET", "/", &[], None).await;
+        assert_eq!(root.status, 200);
+        let root_hdrs = root.headers.to_ascii_lowercase();
+        assert!(
+            root_hdrs.contains("microphone=()") && !root_hdrs.contains("microphone=(self)"),
+            "expected microphone=() when speech2text disabled, got {:?}",
+            root.headers
+        );
+        let mvp_res = raw_http(addr, "GET", "/api/mvp/plugins", &[], None).await;
+        assert_eq!(mvp_res.status, 200);
+        let mvp: serde_json::Value = serde_json::from_str(mvp_res.body()).unwrap();
+        assert!(
+            !mvp["enabled"].as_array().unwrap().iter().any(|p| p["name"] == "speech2text"),
+            "disabled speech2text must be omitted from enabled[]: {mvp}"
+        );
+        assert!(
+            mvp["disabled"].as_array().unwrap().iter().any(|d| d == "speech2text"),
+            "disabled speech2text must appear in disabled[]: {mvp}"
+        );
+        let asset_status = raw_http(addr, "GET", &prev_entry_url, &[], None).await.status;
+        assert!(
+            matches!(asset_status, 403 | 404),
+            "disabled speech2text entryUrl must not be served (got {asset_status})"
+        );
+    };
+
+    // 2. Isolated static `imp ui --listen 127.0.0.1:0` (enabled, explicit `--config`, and default
+    //    `$XDG_CONFIG_HOME/impromptu/config.toml` `[plugins.speech2text] enabled = false`).
+    let spawn_static = |tag: &str, cfg: Option<&Path>, xdg_cfg_body: Option<&str>| -> (KillOnDrop, SocketAddr) {
+        let home = tmp.path().join(format!("home_{tag}"));
+        let state = tmp.path().join(format!("state_{tag}"));
+        let xdg_cfg = home.join(".config");
+        fs::create_dir_all(&xdg_cfg).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        if let Some(body) = xdg_cfg_body {
+            let imp_cfg_dir = xdg_cfg.join("impromptu");
+            fs::create_dir_all(&imp_cfg_dir).unwrap();
+            fs::write(imp_cfg_dir.join("config.toml"), body).unwrap();
+        }
+        let mut cmd = Command::new(&imp_bin);
+        cmd.current_dir(&empty_cwd);
+        if let Some(c) = cfg {
+            cmd.arg("--config").arg(c);
+        }
+        cmd.args(["--output-format", "json", "ui", "--listen", "127.0.0.1:0"])
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &xdg_cfg)
+            .env("XDG_STATE_HOME", &state)
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env_remove("IMP_UI_ASSETS_ROOT")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = retry_etxtbsy(|| cmd.spawn()).expect("spawn static imp ui");
+        let stdout = child.stdout.take().unwrap();
+        let mut line = String::new();
+        BufReader::new(stdout).read_line(&mut line).expect("read static ui listening json");
+        let evt: serde_json::Value =
+            serde_json::from_str(line.trim()).unwrap_or_else(|e| panic!("bad json `{line}`: {e}"));
+        let addr: SocketAddr = evt["addr"].as_str().expect("addr").parse().unwrap();
+        (KillOnDrop(child), addr)
+    };
+
+    let (static_on_guard, static_on_addr) = spawn_static("static_on", None, None);
+    let static_entry = assert_enabled_s2t(static_on_addr, false).await;
+    drop(static_on_guard);
+
+    let (static_off_guard, static_off_addr) = spawn_static("static_off", Some(&off_cfg), None);
+    assert_disabled_s2t(static_off_addr, static_entry.clone()).await;
+    drop(static_off_guard);
+
+    let (static_xdg_guard, static_xdg_addr) =
+        spawn_static("static_xdg_off", None, Some("[plugins.speech2text]\nenabled = false\n"));
+    assert_disabled_s2t(static_xdg_addr, static_entry).await;
+    drop(static_xdg_guard);
+
+    // 3. Isolated legacy `imp ui --port <ephemeral> --store <tmp>` (enabled vs disabled).
+    async fn spawn_legacy(
+        imp_bin: &Path,
+        base: &Path,
+        cwd: &Path,
+        tag: &str,
+        cfg: Option<&Path>,
+    ) -> (KillOnDrop, SocketAddr) {
+        let home = base.join(format!("home_{tag}"));
+        let state = base.join(format!("state_{tag}"));
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        let store = base.join(format!("{tag}.db"));
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let mut cmd = Command::new(imp_bin);
+        cmd.current_dir(cwd);
+        if let Some(c) = cfg {
+            cmd.arg("--config").arg(c);
+        }
+        cmd.args([
+            "ui",
+            "--no-hot-reload",
+            "--bind",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+            "--store",
+            store.to_str().unwrap(),
+        ])
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_STATE_HOME", &state)
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env_remove("IMP_UI_ASSETS_ROOT")
+        .env_remove("IMP_UI_TOKEN")
+        .env_remove("IMP_UI_AUTH_TOKEN")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        let child = KillOnDrop(retry_etxtbsy(|| cmd.spawn()).expect("spawn legacy imp ui"));
+        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if tokio::net::TcpStream::connect(addr).await.is_ok() {
+                return (child, addr);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("legacy imp ui ({tag}) did not start listening on {addr}");
+    }
+
+    let (legacy_on_guard, legacy_on_addr) =
+        spawn_legacy(&imp_bin, tmp.path(), &empty_cwd, "legacy_on", None).await;
+    let legacy_entry = assert_enabled_s2t(legacy_on_addr, false).await;
+    drop(legacy_on_guard);
+
+    let (legacy_off_guard, legacy_off_addr) =
+        spawn_legacy(&imp_bin, tmp.path(), &empty_cwd, "legacy_off", Some(&off_cfg)).await;
+    assert_disabled_s2t(legacy_off_addr, legacy_entry).await;
+    drop(legacy_off_guard);
+}
+
+#[test]
+fn s2a_production_store_wires_inbox_response_validator_and_accepts_all_producers() {
+    use impromptu::configure_builtin_store_schemas;
+    use impromptu_flywheel::health_findings::route_health_finding_with_sla;
+    use impromptu_flywheel::triage::{
+        emit_triage_decision_node, route_lane_stop_with_sla, EscalationOutcome, FlywheelBinding,
+        LaneStopKind, LaneStopSpec, SourceItem, SourceItemKind, TriageState,
+        LEAD_FIRST_ESCALATION_SLA_MS,
+    };
+    use impromptu_services::decision::{Decision, DecisionStatus};
+    use impromptu_services::INBOX_RESPONSE_VALIDATOR_NAME;
+    use impromptu_store::{in_memory_store, Caller, NodePutReq};
+    use impromptu_swarm::{reply_in_store, ReplyReq};
+    use impromptu_tasks::types::{
+        BlockedKind, DecisionDoor, DecisionKind, DecisionOption, DecisionPacket, TaskCreateReq,
+        TaskDecideAction, TaskDecideReq, TaskStatus,
+    };
+    use impromptu_tasks::TaskEngine;
+    use std::sync::Arc;
+
+    let store = in_memory_store();
+    impromptu::configure_host_swarm_store(&store);
+    configure_builtin_store_schemas(&store, None).unwrap();
+    // Idempotent second registration must succeed.
+    configure_builtin_store_schemas(&store, None).unwrap();
+    assert!(store.has_commit_validator(INBOX_RESPONSE_VALIDATOR_NAME));
+
+    let lead = Caller::new("agent:lead");
+    let fw = Caller::new("agent:flywheel");
+    let owner = Caller::human("owner").unwrap();
+    let t0 = 1_800_001_000_000i64;
+
+    // 0. Full `InboxResponseValidator` blocks non-human resolution of legacy `input_request`
+    //    items and missing `response` payloads, while allowing requester clean-cancel.
+    let legacy_in = store
+        .node_put(
+            &lead,
+            NodePutReq {
+                id: Some("inbox_legacy_guard".into()),
+                tags: vec!["inbox".into(), "status:pending".into(), "attention:decision".into()],
+                body: json!({
+                    "inbox_kind": "input_request",
+                    "status": "pending",
+                    "attention_reason": "decision",
+                    "title": "Need env",
+                }),
+                expected_version: Some(0),
+            },
+        )
+        .unwrap();
+    let agent_res_err = store
+        .node_put(
+            &lead,
+            NodePutReq {
+                id: Some(legacy_in.id.clone()),
+                tags: vec!["inbox".into(), "status:resolved".into()],
+                body: json!({
+                    "inbox_kind": "input_request",
+                    "status": "resolved",
+                    "attention_reason": "decision",
+                    "title": "Need env",
+                    "response": { "value": "prod", "parts": [] },
+                }),
+                expected_version: Some(legacy_in.version),
+            },
+        )
+        .expect_err("agent must not resolve legacy input_request");
+    assert!(agent_res_err.to_ascii_lowercase().contains("permission denied"), "{agent_res_err}");
+    let missing_resp_err = store
+        .node_put(
+            &owner,
+            NodePutReq {
+                id: Some(legacy_in.id.clone()),
+                tags: vec!["inbox".into(), "status:responded".into()],
+                body: json!({
+                    "inbox_kind": "input_request",
+                    "status": "responded",
+                    "attention_reason": "decision",
+                    "title": "Need env",
+                }),
+                expected_version: Some(legacy_in.version),
+            },
+        )
+        .expect_err("human responded input_request without response must fail");
+    assert!(missing_resp_err.contains("missing value, data, or text"), "{missing_resp_err}");
+    store
+        .node_put(
+            &lead,
+            NodePutReq {
+                id: Some(legacy_in.id),
+                tags: vec!["inbox".into(), "status:cancelled".into()],
+                body: json!({
+                    "inbox_kind": "input_request",
+                    "status": "cancelled",
+                    "attention_reason": "decision",
+                    "title": "Need env",
+                    "close_reason": "session_closed",
+                }),
+                expected_version: Some(legacy_in.version),
+            },
+        )
+        .expect("requester clean-cancel without decision/response must succeed");
+
+    // 1. Production store rejects invalid recommended_option_id FK and raw machine IDs.
+    let put_raw = |id: &str, headline: &str, context: &str, rec: &str| {
+        store.node_put(
+            &lead,
+            NodePutReq {
+                id: Some(id.into()),
+                tags: vec![
+                    "attention:decision".into(),
+                    "decision:v1".into(),
+                    "inbox".into(),
+                    "status:pending".into(),
+                ],
+                body: json!({
+                    "inbox_kind": "decision_request",
+                    "status": "pending",
+                    "attention_reason": "decision",
+                    "blocked_kind": "decision_request",
+                    "request_id": id,
+                    "decision_kind": "choice",
+                    "title": headline,
+                    "prompt": headline,
+                    "context": context,
+                    "requested_by": "agent:lead",
+                    "created_at": t0,
+                    "decision_status": "open",
+                    "decision_packet": {
+                        "headline": headline,
+                        "context": context,
+                        "options": [
+                            { "id": "a", "label": "Option A", "door": "two_way" },
+                            { "id": "b", "label": "Option B", "door": "two_way" }
+                        ],
+                        "recommended_option_id": rec
+                    }
+                }),
+                expected_version: None,
+            },
+        )
+    };
+    let fk_err = put_raw("inb-bad-fk", "Pick option", "Need choice", "nope")
+        .expect_err("invalid recommended_option_id FK must fail closed");
+    assert!(fk_err.contains("recommended_option_id"), "{fk_err}");
+    let mid_err = put_raw(
+        "inb-bad-mid",
+        "Check msg-01a2ad8d-0624-7e9d-9d59-30522f3ba641",
+        "Need choice",
+        "a",
+    )
+    .expect_err("raw msg-<uuid> in headline must fail closed");
+    assert!(mid_err.contains("msg-01a2ad8d-0624-7e9d-9d59-30522f3ba641"), "{mid_err}");
+    let node_err = put_raw("inb-bad-node", "Pick option", "See node-1798423519450-25", "a")
+        .expect_err("raw node-<ts> in context must fail closed");
+    assert!(node_err.contains("node-1798423519450-25"), "{node_err}");
+
+    // 2. TaskEngine rejects blocked_kind=owner without linked Decision; task_decide emits a
+    //    canonical Decision accepted by strict schemas + InboxResponseValidator.
+    let eng = TaskEngine::new(Arc::new(store.clone()));
+    assert!(eng
+        .create(
+            &lead,
+            TaskCreateReq {
+                id: Some("t-prod-bad".into()),
+                title: "Unbacked owner hold".into(),
+                status: Some(TaskStatus::Blocked),
+                blocked_kind: Some(BlockedKind::Owner),
+                ..Default::default()
+            },
+        )
+        .is_err());
+    eng.create(
+        &lead,
+        TaskCreateReq {
+            id: Some("t-prod-ok".into()),
+            title: "Backed decision".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let opened = eng
+        .decide(
+            &lead,
+            TaskDecideReq {
+                task_id: "t-prod-ok".into(),
+                action: TaskDecideAction::Open,
+                kind: Some(DecisionKind::Choice),
+                decision_packet: Some(DecisionPacket {
+                    headline: "Pick rollout tier".into(),
+                    context: "Operator approval needed before rollout.".into(),
+                    options: vec![
+                        DecisionOption {
+                            id: "canary".into(),
+                            label: "Canary".into(),
+                            summary: Some("10% traffic".into()),
+                            tradeoff: Some("Slower".into()),
+                            what_happens_next: Some("Starts canary".into()),
+                            door: DecisionDoor::TwoWay,
+                        },
+                        DecisionOption {
+                            id: "full".into(),
+                            label: "Full".into(),
+                            summary: Some("100% traffic".into()),
+                            tradeoff: Some("Higher risk".into()),
+                            what_happens_next: Some("Rolls out everywhere".into()),
+                            door: DecisionDoor::OneWay,
+                        },
+                    ],
+                    recommended_option_id: Some("canary".into()),
+                    if_ignored: None,
+                    evidence: vec![],
+                    technical_details: None,
+                    recommendation_rationale: None,
+                    snoozed_until_ms: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .task;
+    let task_dec_id = opened.decision.unwrap().inbox_id.unwrap();
+    let task_dec = Decision::from_node(&store.node_get(&task_dec_id).unwrap().unwrap()).unwrap();
+    assert_eq!(task_dec.status, DecisionStatus::Open);
+
+    // 3. swarm reply(decision=...) passes strict schemas + validator with 0 dual-write.
+    store
+        .node_put(
+            &owner,
+            NodePutReq {
+                id: Some("msg-prod-root".into()),
+                tags: vec!["message".into(), "channel:main".into()],
+                body: json!({ "body": "How should we ship?", "channel": "main" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let reply_req: ReplyReq = serde_json::from_value(json!({
+        "thread_id": "msg-prod-root",
+        "body": "Two options ready.",
+        "waiting_on": ["role:owner"],
+        "decision": {
+            "headline": "Ship option A or B?",
+            "context": "Both pass checks.",
+            "options": [
+                { "id": "a", "label": "Option A", "door": "two_way" },
+                { "id": "b", "label": "Option B", "door": "two_way" }
+            ],
+            "recommended_option_id": "b"
+        }
+    }))
+    .unwrap();
+    let replied = reply_in_store(&store, &lead, reply_req).unwrap();
+    assert!(replied.message.body.get("decision").is_none());
+    let swarm_dec_id = replied.message.body["decision_id"].as_str().unwrap();
+    let swarm_dec = Decision::from_node(&store.node_get(swarm_dec_id).unwrap().unwrap()).unwrap();
+    assert_eq!(swarm_dec.packet.recommended_option_id.as_deref(), Some("b"));
+
+    // 4. flywheel triage, lane-stop SLA, and health-finding SLA all pass strict schemas +
+    //    InboxResponseValidator and parse cleanly as canonical Decision.
+    let mk_binding = |src: &str, id: &str, kind: SourceItemKind| {
+        FlywheelBinding::from_source_item(
+            &SourceItem {
+                source_name: src.into(),
+                source_item_id: id.into(),
+                dedup_key: format!("{src}:{id}"),
+                item_kind: kind,
+                author: "bot".into(),
+                trusted_author: true,
+                title: "Check regression".into(),
+                body: "Detailed output".into(),
+                url: None,
+                labels: vec![],
+                file_scopes: vec![],
+                revision_fingerprint: "r1".into(),
+                head_sha: None,
+                snapshot_id: None,
+                priority: 2,
+                created_at_ms: t0,
+                updated_at_ms: t0,
+                metadata: json!({}),
+            },
+            TriageState::Pending { re_triage_reason: None, prior_revision: None },
+            Some("impromptu"),
+            t0,
+        )
+    };
+    let tri_b = mk_binding("github", "i-1", SourceItemKind::Issue);
+    let EscalationOutcome::EscalatedToOwner { decision_id: tri_id, newly_emitted: true, .. } =
+        emit_triage_decision_node(&store, &fw, &tri_b, t0).unwrap()
+    else {
+        panic!("expected triage decision");
+    };
+    assert_eq!(
+        Decision::from_node(&store.node_get(&tri_id).unwrap().unwrap()).unwrap().status,
+        DecisionStatus::Open
+    );
+
+    let mut lane = LaneStopSpec {
+        kind: LaneStopKind::SubmitErrors { consecutive_errors: 3, phase: Some("verify".into()) },
+        waiting_count: 2,
+        error: Some("full verify stderr".into()),
+        since_ms: Some(t0),
+        incident_key: Some("b1-c0".into()),
+        resolved: false,
+    };
+    assert!(matches!(
+        route_lane_stop_with_sla(&store, &fw, &lane, t0).unwrap(),
+        EscalationOutcome::RoutedToLead { newly_emitted: true, .. }
+    ));
+    let EscalationOutcome::EscalatedToOwner { decision_id: lane_id, newly_emitted: true, .. } =
+        route_lane_stop_with_sla(&store, &fw, &lane, t0 + LEAD_FIRST_ESCALATION_SLA_MS).unwrap()
+    else {
+        panic!("expected lane escalation");
+    };
+    assert_eq!(
+        Decision::from_node(&store.node_get(&lane_id).unwrap().unwrap()).unwrap().status,
+        DecisionStatus::Open
+    );
+    lane.resolved = true;
+    assert_eq!(
+        route_lane_stop_with_sla(&store, &fw, &lane, t0 + LEAD_FIRST_ESCALATION_SLA_MS + 1)
+            .unwrap(),
+        EscalationOutcome::Resolved { cancelled_decision_id: Some(lane_id.clone()) }
+    );
+    assert_eq!(
+        Decision::from_node(&store.node_get(&lane_id).unwrap().unwrap()).unwrap().status,
+        DecisionStatus::Cancelled
+    );
+
+    let hb = mk_binding("health:arch", "h-1", SourceItemKind::Custom("health_finding".into()));
+    assert!(matches!(
+        route_health_finding_with_sla(&store, &fw, &hb, t0).unwrap(),
+        EscalationOutcome::RoutedToLead { newly_emitted: true, .. }
+    ));
+    let EscalationOutcome::EscalatedToOwner { decision_id: h_id, newly_emitted: true, .. } =
+        route_health_finding_with_sla(&store, &fw, &hb, t0 + LEAD_FIRST_ESCALATION_SLA_MS).unwrap()
+    else {
+        panic!("expected health escalation");
+    };
+    assert_eq!(
+        Decision::from_node(&store.node_get(&h_id).unwrap().unwrap()).unwrap().status,
+        DecisionStatus::Open
+    );
+
+    // 5. P2.5: task_decide(resolve) (answered -> resolved) and human triage reject/reopen +
+    //    Caller::store() revision bump all pass InboxResponseValidator.
+    use impromptu_flywheel::config::FlywheelConfig;
+    use impromptu_flywheel::triage::{
+        commit_binding_cas, handle_triage_rpc_ext, load_binding_node, TriageAction,
+        TriageMutationOpts, TriageReq, TriageRpcError,
+    };
+    use impromptu_services::decision::{apply_decision_mutation, DecisionChoice, DecisionMutation};
+
+    apply_decision_mutation(
+        &store,
+        &owner,
+        &task_dec_id,
+        DecisionMutation::Decide {
+            choice: DecisionChoice::Option { option_id: "canary".into(), note: None },
+        },
+        Default::default(),
+    )
+    .unwrap();
+    eng.decide(
+        &lead,
+        TaskDecideReq {
+            task_id: "t-prod-ok".into(),
+            action: TaskDecideAction::Resolve,
+            answer: Some("Applied canary".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        Decision::from_node(&store.node_get(&task_dec_id).unwrap().unwrap()).unwrap().status,
+        DecisionStatus::Resolved
+    );
+
+    let fw_cfg = FlywheelConfig::default();
+    let tri2 = mk_binding("github", "i-2", SourceItemKind::Issue);
+    commit_binding_cas(&store, &fw, &tri2, None, None).unwrap();
+    let EscalationOutcome::EscalatedToOwner { decision_id: tri2_d1, newly_emitted: false, .. } =
+        emit_triage_decision_node(&store, &fw, &tri2, t0).unwrap()
+    else {
+        panic!("expected tri2_d1");
+    };
+    let rej_req: TriageReq = serde_json::from_value(json!({
+        "action": TriageAction::Reject,
+        "binding_id": tri2.binding_id,
+        "reason": "duplicate",
+    }))
+    .unwrap();
+    handle_triage_rpc_ext(&store, &owner, false, &fw_cfg, &rej_req, &TriageMutationOpts::default())
+        .unwrap();
+    assert_eq!(
+        Decision::from_node(&store.node_get(&tri2_d1).unwrap().unwrap()).unwrap().status,
+        DecisionStatus::Cancelled
+    );
+    let reop_req: TriageReq = serde_json::from_value(json!({
+        "action": TriageAction::Reopen,
+        "binding_id": tri2.binding_id,
+        "expected_revision": "r1",
+        "reason": "not duplicate",
+    }))
+    .unwrap();
+    handle_triage_rpc_ext(&store, &owner, false, &fw_cfg, &reop_req, &TriageMutationOpts::default())
+        .unwrap();
+    let (t2n, mut t2b) = load_binding_node(&store, &tri2.binding_id).unwrap().unwrap();
+    let EscalationOutcome::EscalatedToOwner { decision_id: tri2_d2, newly_emitted: false, .. } =
+        emit_triage_decision_node(&store, &owner, &t2b, t0 + 1).unwrap()
+    else {
+        panic!("expected reopened tri2_d2");
+    };
+    t2b.revision_fingerprint = "r2".into();
+    t2b.updated_at_ms = t0 + 2;
+    commit_binding_cas(&store, &Caller::store(), &t2b, Some(t2n.version), None).unwrap();
+    assert_eq!(
+        Decision::from_node(&store.node_get(&tri2_d2).unwrap().unwrap()).unwrap().status,
+        DecisionStatus::Cancelled
+    );
+
+    // 6. P1.2: single-user tenancy from cfg_path allows configured owner `human:alice` and
+    //    rejects `human:owner` on role:owner decisions.
+    let tmp = tempfile::tempdir().unwrap();
+    let su_cfg = tmp.path().join("single_user.toml");
+    std::fs::write(
+        &su_cfg,
+        "[plugins.rbac]\nenabled = true\n\n[plugins.rbac.tenancy]\nmode = \"single_user\"\nowner = \"human:alice\"\n",
+    )
+    .unwrap();
+    let su_store = in_memory_store();
+    configure_builtin_store_schemas(&su_store, Some(&su_cfg)).unwrap();
+    let alice = Caller::human("alice").unwrap();
+    let su_lane = LaneStopSpec {
+        kind: LaneStopKind::PromoteCulprit { culprit_rev: 55 },
+        waiting_count: 1,
+        error: Some("boom".into()),
+        since_ms: Some(t0),
+        incident_key: Some(t0.to_string()),
+        resolved: false,
+    };
+    let _ = route_lane_stop_with_sla(&su_store, &fw, &su_lane, t0).unwrap();
+    let EscalationOutcome::EscalatedToOwner { decision_id: su_dec_id, .. } =
+        route_lane_stop_with_sla(&su_store, &fw, &su_lane, t0 + LEAD_FIRST_ESCALATION_SLA_MS)
+            .unwrap()
+    else {
+        panic!("expected su_dec_id");
+    };
+    let su_tenancy = impromptu_services::TenancyMode::single_user("human:alice");
+    let su_deny = apply_decision_mutation(
+        &su_store,
+        &owner,
+        &su_dec_id,
+        DecisionMutation::Decide {
+            choice: DecisionChoice::Option { option_id: "ping_lead".into(), note: None },
+        },
+        Default::default(),
+    )
+    .expect_err("human:owner must be rejected when single_user owner is human:alice");
+    assert!(su_deny.to_ascii_lowercase().contains("permission denied"), "{su_deny}");
+    apply_decision_mutation(
+        &su_store,
+        &alice,
+        &su_dec_id,
+        DecisionMutation::Decide {
+            choice: DecisionChoice::Option { option_id: "ping_lead".into(), note: None },
+        },
+        impromptu_services::decision::DecisionMutationOpts {
+            expected_version: None,
+            scope: impromptu_services::inbox::InboxResponderScope {
+                wait_targets: &[],
+                tenancy: Some(&su_tenancy),
+                override_target: false,
+            },
+        },
+    )
+    .expect("configured single_user owner human:alice must be allowed to answer role:owner decision");
+
+    // 7. P1.3: multi-user non-owner human triaging an escalated role:owner health finding fails
+    //    atomically with PermissionDenied (binding stays Pending, decision stays Open); owner
+    //    succeeds and cancels the decision atomically.
+    let mu_cfg = tmp.path().join("multi_user.toml");
+    std::fs::write(
+        &mu_cfg,
+        "[plugins.rbac]\nenabled = true\n\n[plugins.rbac.tenancy]\nmode = \"multi_user\"\nowners = [\"human:alice\"]\n\n[plugins.rbac.tenancy.members]\n\"human:admin\" = \"admin\"\n",
+    )
+    .unwrap();
+    let mu_store = in_memory_store();
+    configure_builtin_store_schemas(&mu_store, Some(&mu_cfg)).unwrap();
+    let mu_hb = mk_binding("health:arch", "h-mu", SourceItemKind::Custom("health_finding".into()));
+    commit_binding_cas(&mu_store, &fw, &mu_hb, None, None).unwrap();
+    let _ = route_health_finding_with_sla(&mu_store, &fw, &mu_hb, t0).unwrap();
+    let EscalationOutcome::EscalatedToOwner { decision_id: mu_dec_id, .. } =
+        route_health_finding_with_sla(&mu_store, &fw, &mu_hb, t0 + LEAD_FIRST_ESCALATION_SLA_MS)
+            .unwrap()
+    else {
+        panic!("expected mu_dec_id");
+    };
+    let acc_req: TriageReq = serde_json::from_value(json!({
+        "action": TriageAction::Accept,
+        "binding_id": mu_hb.binding_id,
+        "expected_revision": "r1",
+    }))
+    .unwrap();
+    let admin = Caller::human("admin").unwrap();
+    let err = handle_triage_rpc_ext(
+        &mu_store,
+        &admin,
+        false,
+        &fw_cfg,
+        &acc_req,
+        &TriageMutationOpts::default(),
+    )
+    .expect_err("non-owner admin must not cancel role:owner health decision");
+    assert!(matches!(err, TriageRpcError::PermissionDenied(_)), "got {err:?}");
+    let (_, mu_after_deny) = load_binding_node(&mu_store, &mu_hb.binding_id).unwrap().unwrap();
+    assert!(
+        matches!(mu_after_deny.triage_state, TriageState::Pending { .. }),
+        "binding must stay Pending after atomic PermissionDenied"
+    );
+    assert_eq!(
+        Decision::from_node(&mu_store.node_get(&mu_dec_id).unwrap().unwrap()).unwrap().status,
+        DecisionStatus::Open
+    );
+    handle_triage_rpc_ext(
+        &mu_store,
+        &alice,
+        false,
+        &fw_cfg,
+        &acc_req,
+        &TriageMutationOpts::default(),
+    )
+    .expect("configured owner human:alice must triage and cancel atomically");
+    let (_, mu_after_ok) = load_binding_node(&mu_store, &mu_hb.binding_id).unwrap().unwrap();
+    assert!(matches!(mu_after_ok.triage_state, TriageState::Accepted { .. }));
+    assert_eq!(
+        Decision::from_node(&mu_store.node_get(&mu_dec_id).unwrap().unwrap()).unwrap().status,
+        DecisionStatus::Cancelled
+    );
 }

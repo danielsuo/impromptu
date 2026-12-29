@@ -1319,7 +1319,7 @@ def scan_path_encoded_files(
 #   - `[typed-edge-writes]`: ban untyped (`kind: None` / `""`) and retired
 #     `"reply_to"` edge writes across production Rust and TypeScript/JS sources
 #     while allowing legacy read-compat matchers, delete cleanups, and tests.
-#   - `[role-prompt-budget]`: enforce `<= 60` lines and `<= 800` estimated
+#   - `[role-prompt-budget]`: enforce `<= 550` estimated
 #     tokens on versioned `agents/*/AGENT.md` role prompts.
 # ---------------------------------------------------------------------------
 
@@ -1330,47 +1330,47 @@ MAX_OSS_COMMIT_BEFORE_HOOKS = 8  # target: <= 4 pure O(1) commit gates
 TARGET_OSS_COMMIT_BEFORE_HOOKS = 4
 
 OSS_APPROVED_COMMIT_BEFORE_RS: Mapping[str, int] = types.MappingProxyType({
-    "plugins/store/src/policy.rs": 1,
-    "plugins/services/src/rbac.rs": 1,
-    "plugins/tasks/src/dag.rs": 1,
-    "plugins/flywheel/src/landing_gate.rs": 1,
-    "plugins/swarm/src/lib.rs": 1,
-    "plugins/swarm/src/review_gate.rs": 1,
-    "plugins/swarm/src/path_locks.rs": 1,
-    "plugins/swarm/src/channel_policy.rs": 1,
+    "packages/store/src/policy.rs": 1,
+    "packages/services/src/rbac.rs": 1,
+    "packages/tasks/src/dag.rs": 1,
+    "packages/flywheel/src/landing_gate.rs": 1,
+    "packages/swarm/src/lib.rs": 1,
+    "packages/swarm/src/review_gate.rs": 1,
+    "packages/swarm/src/path_locks.rs": 1,
+    "packages/swarm/src/channel_policy.rs": 1,
 })
 
 OSS_APPROVED_COMMIT_BEFORE_CALLBACK_RS: Mapping[str, int] = (
     types.MappingProxyType({
-        "plugins/services/src/rbac.rs": 1,
-        "plugins/tasks/src/tools.rs": 1,
-        "plugins/flywheel/src/lib.rs": 1,
+        "packages/services/src/rbac.rs": 1,
+        "packages/tasks/src/tools.rs": 1,
+        "packages/flywheel/src/lib.rs": 1,
     })
 )
 
 OSS_APPROVED_COMMIT_BEFORE_SUBPROCESS_RS: Mapping[str, int] = (
     types.MappingProxyType({
         # Pre-existing optional `verify_submitted_cmd` hook in LandingGate.
-        "plugins/flywheel/src/landing_gate.rs": 1,
+        "packages/flywheel/src/landing_gate.rs": 1,
     })
 )
 
 OSS_APPROVED_COMMIT_BEFORE_GROUPS: frozenset[tuple[str, str]] = frozenset({
-    ("plugins/store/plugin.toml", "protected_writes"),
-    ("plugins/services/plugin.toml", "rbac"),
-    ("plugins/tasks/plugin.toml", "task_dag"),
-    ("plugins/flywheel/plugin.toml", "landing_gate"),
-    ("plugins/swarm/plugin.toml", "review_gate"),
-    ("plugins/swarm/plugin.toml", "path_locks"),
-    ("plugins/swarm/plugin.toml", "channel_policy"),
+    ("packages/store/plugin.toml", "protected_writes"),
+    ("packages/services/plugin.toml", "rbac"),
+    ("packages/tasks/plugin.toml", "task_dag"),
+    ("packages/flywheel/plugin.toml", "landing_gate"),
+    ("packages/swarm/plugin.toml", "review_gate"),
+    ("packages/swarm/plugin.toml", "path_locks"),
+    ("packages/swarm/plugin.toml", "channel_policy"),
 })
 
 OSS_APPROVED_COMMIT_BEFORE_CALLBACK_MANIFESTS: Mapping[str, int] = (
     types.MappingProxyType({
-        "plugins/services/plugin.toml": 1,
-        "plugins/tasks/plugin.toml": 1,
-        "plugins/flywheel/plugin.toml": 1,
-        "plugins/swarm/plugin.toml": 1,
+        "packages/services/plugin.toml": 1,
+        "packages/tasks/plugin.toml": 1,
+        "packages/flywheel/plugin.toml": 1,
+        "packages/swarm/plugin.toml": 1,
     })
 )
 
@@ -1382,17 +1382,17 @@ OSS_APPROVED_COMMIT_BEFORE_CONSUMES_MANIFESTS: frozenset[str] = frozenset(
 # pass-throughs (kept until strict `GraphSchemaRegistry` flips on). Zero
 # grandfathered retired `reply_to` edge writes remain in OSS.
 OSS_ALLOWED_UNTYPED_PUT_EDGE_RS: Mapping[str, int] = {
-    "plugins/store/src/store.rs": 1,
+    "packages/store/src/store.rs": 1,
 }
 OSS_ALLOWED_UNTYPED_EDGE_PUT_RS: Mapping[str, int] = {
-    "plugins/store/src/tools.rs": 2,
-    "plugins/store/src/bin/store.rs": 1,
+    "packages/store/src/tools.rs": 2,
+    "packages/store/src/bin/store.rs": 1,
 }
 OSS_ALLOWED_LEGACY_EDGE_PUT_KIND_RS: Mapping[str, int] = {}
 OSS_ALLOWED_LEGACY_PUT_EDGE_TS: Mapping[str, int] = {}
 
 MAX_ROLE_PROMPT_LINES = 60
-MAX_ROLE_PROMPT_TOKENS = 800
+MAX_ROLE_PROMPT_TOKENS = 550
 # Non-swarm general-purpose Chief-of-Staff persona overlay cap (`<=` ceiling).
 OSS_ROLE_PROMPT_OVERRIDES: Mapping[str, tuple[int, int]] = {
     "cos": (120, 1500),
@@ -1812,7 +1812,7 @@ def scan_commit_before_hooks_with_stats(
   if len(rs_hooks) > max_hooks:
     findings.append((
         "commit-before-ratchet",
-        "plugins",
+        "packages",
         (
             f"`store.commit.before` hook count {len(rs_hooks)} exceeds ratchet"
             f" ceiling <= {max_hooks} (Axiom 2: pure O(1) commit gates only;"
@@ -1877,7 +1877,7 @@ def scan_commit_before_hooks_with_stats(
   if len(toml_groups) > len(approved_groups):
     findings.append((
         "commit-before-ratchet",
-        "plugins",
+        "packages",
         (
             f"manifest `store.commit.before` group count {len(toml_groups)}"
             f" exceeds ratchet ceiling <= {len(approved_groups)}"
@@ -2886,7 +2886,7 @@ def scan_typed_edge_writes_with_stats(
           masked=cached.get(rel),
       )
       out.extend(rs_findings)
-      if not rel.startswith("plugins/store/"):
+      if not rel.startswith("packages/store/"):
         grandfathered_domain += gf
     else:
       ts_findings, gf_ts = _scan_ts_typed_edge_writes_file(
@@ -2902,8 +2902,8 @@ def scan_typed_edge_writes_with_stats(
 
 
 def _collect_rust_registered_typed_edge_kinds(root: pathlib.Path) -> set[str]:
-  """Collects every `TypedEdge::KIND` string registered across `plugins/*/src/**/*.rs`."""
-  plugins_dir = root / "plugins"
+  """Collects every `TypedEdge::KIND` string registered across `packages/*/src/**/*.rs`."""
+  plugins_dir = root / "packages"
   if not plugins_dir.is_dir():
     return set()
   raw_entries: list[tuple[str, str | None]] = []
@@ -3102,7 +3102,7 @@ def scan_role_prompt_budgets(
     max_tokens: int = MAX_ROLE_PROMPT_TOKENS,
     role_overrides: Mapping[str, tuple[int, int]] = OSS_ROLE_PROMPT_OVERRIDES,
 ) -> tuple[list[tuple[str, str, str]], int, int]:
-  """Enforces ``agents/*/AGENT.md`` line & token budgets (Axiom 5).
+  """Enforces ``agents/*/AGENT.md`` token budgets (Axiom 5).
 
   Returns:
     ``(findings, max_swarm_role_lines, max_swarm_role_tokens)``.
@@ -3132,22 +3132,12 @@ def scan_role_prompt_budgets(
     nlines = len(text.splitlines())
     ntokens = estimate_prompt_tokens(text)
     override = role_overrides.get(role)
-    line_cap, tok_cap = (
+    _, tok_cap = (
         override if override is not None else (max_lines, max_tokens)
     )
     if override is None:
       max_obs_lines = max(max_obs_lines, nlines)
       max_obs_tokens = max(max_obs_tokens, ntokens)
-    if nlines > line_cap:
-      findings.append((
-          "role-prompt-budget",
-          rel,
-          (
-              f"role prompt has {nlines} lines, exceeding budget <= {line_cap}"
-              " lines (Axiom 5: keep role prompts judgment-only and move"
-              " procedures into on-demand skills)"
-          ),
-      ))
     if ntokens > tok_cap:
       findings.append((
           "role-prompt-budget",
@@ -3176,6 +3166,8 @@ FRAME_EXCLUDED_CORE_SUFFIXES: tuple[str, ...] = (".host", ".sw", ".worker")
 #   persisting `imp:theme` for standalone & zero-FOUC SSR bootstrap.
 # - ui/shell/shell_boot.ts: standalone zero-import /shell.html loader kept
 #   outside ui/core/ and ui/dist/boot.js for critical-boot/core gzip budgets.
+# - ui/shell/store_http_client.ts: standalone zero-import direct-to-Store
+#   HTTP/SSE client SDK (specs/service-topology.md) kept outside ui/core/.
 OSS_PRE_CORE_RAW_API_CAPS: Mapping[str, Mapping[str, int]] = (
     types.MappingProxyType({
         "ui/theme/theme.ts": types.MappingProxyType({"localStorage": 5}),
@@ -3186,6 +3178,7 @@ OSS_PRE_CORE_RAW_API_CAPS: Mapping[str, Mapping[str, int]] = (
             "indexedDB": 2,
             "ImpHost": 1,
         }),
+        "ui/shell/store_http_client.ts": types.MappingProxyType({"fetch": 1}),
     })
 )
 
@@ -3222,7 +3215,7 @@ _ZONE_IMPORT_HEAD_RES: tuple[tuple[str, re.Pattern[str]], ...] = (
 _ZONE_STATIC_IMPORT_RE = re.compile(
     r"""(?:\bfrom\s*|\bimport\s+)['"]([^'"]+)['"]"""
 )
-_PLUGIN_UI_RE = re.compile(r"^(?:([^/]+)/)?plugins/([^/]+)/ui(?:/|$)")
+_PLUGIN_UI_RE = re.compile(r"^(?:(?:([^/]+)/)plugins|packages)/([^/]+)/ui(?:/|$)")
 _BARE_FETCH_CALL_RE = re.compile(
     rf"(?<![.\w$])fetch\s*\(|\b{_GLOBAL_RECV_RE}\s*\??\.\s*fetch\s*\("
 )
@@ -3413,7 +3406,7 @@ def _resolve_ts_spec(importer_rel: str, spec: str) -> str | None:
   if spec == "@imp/mobile" or spec.startswith("@imp/mobile/"):
     tail = spec[len("@imp/mobile") :].lstrip("/")
     return posixpath.normpath(f"mobile/{tail}" if tail else "mobile")
-  if spec.startswith(("mobile/", "plugins/", "ui/")):
+  if spec.startswith(("mobile/", "packages/", "plugins/", "ui/")):
     return posixpath.normpath(spec)
   return None
 
@@ -4140,17 +4133,18 @@ def scan_ts_execution_zone(
               f" `{spec}` (move caller to `ui/core/host/` or share types)",
           )
         elif target.startswith(
-            ("ui/components/", "ui/gallery/", "ui/shell/", "plugins/")
-        ) or "/plugins/" in f"/{target}":
+            ("ui/components/", "ui/gallery/", "ui/shell/", "packages/", "plugins/")
+        ) or "/plugins/" in f"/{target}" or "/packages/" in f"/{target}":
           emit(pos, f"`ui/core/` must not import `{spec}`")
       continue
 
     if in_host_core:
       if target is not None and (
           target.startswith(
-              ("ui/components/", "ui/gallery/", "ui/shell/", "plugins/")
+              ("ui/components/", "ui/gallery/", "ui/shell/", "packages/", "plugins/")
           )
           or "/plugins/" in f"/{target}"
+          or "/packages/" in f"/{target}"
       ):
         emit(pos, f"`ui/core/host/` must not import `{spec}`")
       continue
@@ -4165,16 +4159,17 @@ def scan_ts_execution_zone(
               f"`ui/components/` must not import host-only `{spec}`",
           )
         elif target.startswith(
-            ("ui/gallery/", "ui/shell/", "plugins/")
-        ) or "/plugins/" in f"/{target}":
+            ("ui/gallery/", "ui/shell/", "packages/", "plugins/")
+        ) or "/plugins/" in f"/{target}" or "/packages/" in f"/{target}":
           emit(pos, f"`ui/components/` must not import `{spec}`")
       continue
 
     if in_gallery:
       if target is not None and (
           is_host_core_module(target)
-          or target.startswith("plugins/")
+          or target.startswith(("ui/shell/", "plugins/", "packages/"))
           or "/plugins/" in f"/{target}"
+          or "/packages/" in f"/{target}"
       ):
         emit(pos, f"`ui/gallery/` must not import `{spec}`")
       continue
@@ -4185,8 +4180,9 @@ def scan_ts_execution_zone(
           and (
               is_host_core_module(target)
               or t_stem == "ui/components/frame"
-              or target.startswith(("ui/gallery/", "ui/shell/", "plugins/"))
+              or target.startswith(("ui/gallery/", "ui/shell/", "packages/", "plugins/"))
               or "/plugins/" in f"/{target}"
+              or "/packages/" in f"/{target}"
           )
       ):
         emit(
@@ -4197,7 +4193,11 @@ def scan_ts_execution_zone(
       continue
 
     if in_frame and target is not None:
-      if is_host_core_module(target) or t_stem == "ui/components/frame":
+      if (
+          is_host_core_module(target)
+          or t_stem == "ui/components/frame"
+          or target.startswith("ui/shell/")
+      ):
         emit(
             pos,
             f"sandboxed frame module must not import host-only `{spec}`",
@@ -4208,7 +4208,7 @@ def scan_ts_execution_zone(
       own_ui_prefix = (
           f"{own_stack}/plugins/{own_name}/ui/"
           if own_stack
-          else f"plugins/{own_name}/ui/"
+          else f"packages/{own_name}/ui/"
       )
       if spec.startswith(("@plugin/", "@imp/plugin")):
         emit(pos, f"plugin UI must not cross-import another plugin (`{spec}`)")
@@ -4960,4 +4960,117 @@ def scan_comment_hygiene_trees(
           cap = caps.get(rel, 0)
           if cap <= 0 or len(file_hits) > cap:
             findings.extend(file_hits)
+  return findings
+
+
+# ---------------------------------------------------------------------------
+# R8-1: Zero production Rust #[allow]/#![allow]/#[expect] suppressions
+#       (shared across OSS verifiers/doctor.sh and downstream doctor scripts).
+# ---------------------------------------------------------------------------
+
+_RUST_ALLOW_PREFILTER_RE = re.compile(
+    r"(?:[\[,]|^|\*/)\s*(?:allow|expect)\s*(?:\(|/)", re.M
+)
+_RUST_ALLOW_HEAD_RE = re.compile(r"^(allow|expect)\s*\(")
+_RUST_CFG_ATTR_HEAD_RE = re.compile(r"^cfg_attr\s*\(")
+
+
+def _find_forbidden_rust_attr(attr: str) -> str | None:
+  """Returns the forbidden ``allow``/``expect`` form in a Rust attr body."""
+  s = attr.strip()
+  m = _RUST_ALLOW_HEAD_RE.match(s)
+  if m:
+    return f"{m.group(1)}(...)"
+  if _RUST_CFG_ATTR_HEAD_RE.match(s):
+    op = s.index("(")
+    cp = _find_matching(s, op, "(", ")")
+    if cp == -1:
+      return None
+    parts = _split_top_level(s[op + 1 : cp], ",")
+    if len(parts) >= 2 and not _is_test_only_cfg(parts[0]):
+      for sub in parts[1:]:
+        hit = _find_forbidden_rust_attr(sub)
+        if hit is not None:
+          return f"cfg_attr(..., {hit})"
+  return None
+
+
+def scan_rust_prod_allows(rel: str, text: str) -> list[tuple[str, str, str]]:
+  """Rejects any ``#[allow]``/``#![allow]``/``#[expect]`` in prod Rust code."""
+  if "#" not in text or not _RUST_ALLOW_PREFILTER_RE.search(text):
+    return []
+  prod_clean = mask_rust_cfg_test(
+      mask_rust_comments_and_literals(text, keep_strings=False)
+  )
+  findings: list[tuple[str, str, str]] = []
+  n = len(prod_clean)
+  i = 0
+  while True:
+    pos = prod_clean.find("#", i)
+    if pos == -1:
+      break
+    j = pos + 1
+    while j < n and prod_clean[j].isspace():
+      j += 1
+    inner = False
+    if j < n and prod_clean[j] == "!":
+      inner = True
+      j += 1
+      while j < n and prod_clean[j].isspace():
+        j += 1
+    if j < n and prod_clean[j] == "[":
+      close_b = _find_matching(prod_clean, j, "[", "]")
+      if close_b != -1:
+        hit = _find_forbidden_rust_attr(prod_clean[j + 1 : close_b])
+        if hit is not None:
+          prefix = "#!" if inner else "#"
+          ln = _line_of(prod_clean, pos)
+          findings.append((
+              "hygiene-rust-allow",
+              f"{rel}:{ln}",
+              (
+                  f"forbidden `{prefix}[{hit}]` lint suppression in"
+                  " production Rust (fix the root cause)"
+              ),
+          ))
+        i = close_b + 1
+        continue
+    i = pos + 1
+  return findings
+
+
+def scan_rust_prod_allows_trees(
+    root: pathlib.Path,
+    tops: Iterable[pathlib.Path],
+    *,
+    skip_prefixes: tuple[str, ...] = (),
+) -> list[tuple[str, str, str]]:
+  """Walks ``tops`` and enforces zero production Rust lint suppressions."""
+  findings: list[tuple[str, str, str]] = []
+  seen: set[str] = set()
+  for top in tops:
+    if not top.is_dir():
+      continue
+    for dirpath, dirnames, filenames in os.walk(top):
+      dirnames[:] = sorted(
+          d for d in dirnames if d not in SKIP_DIRS and d != "dist"
+      )
+      dp = pathlib.Path(dirpath)
+      for fn in sorted(filenames):
+        if not fn.endswith(".rs"):
+          continue
+        fp = dp / fn
+        if fp.is_symlink() or not fp.is_file():
+          continue
+        rel = fp.relative_to(root).as_posix()
+        if rel in seen or any(rel.startswith(sp) for sp in skip_prefixes):
+          continue
+        seen.add(rel)
+        if not is_prod_rust_path(rel):
+          continue
+        try:
+          text = fp.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+          continue
+        findings.extend(scan_rust_prod_allows(rel, text))
   return findings

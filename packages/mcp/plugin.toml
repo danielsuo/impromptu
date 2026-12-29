@@ -1,0 +1,175 @@
+name = "mcp"
+version = "0.1.0"
+rpc_version = 1
+description = "Stateless OSS-pure MCP stdio and Streamable-HTTP client plugin."
+cmd = ["impromptu-mcp"]
+handshake = true
+handshake_timeout_ms = 15000
+emits = [
+  "mcp.tools_changed",
+  "mcp.resources_changed",
+  "mcp.prompts_changed",
+  "mcp.resource_updated",
+  "mcp.notification",
+]
+lifecycle_emits = [
+  "mcp.tools_changed",
+  "mcp.resources_changed",
+  "mcp.prompts_changed",
+  "mcp.resource_updated",
+  "mcp.notification",
+]
+
+[config_schema]
+type = "object"
+additionalProperties = true
+"x-section" = "plugins.mcp"
+"x-category" = "plugins"
+"x-title" = "MCP"
+"x-description" = "Model Context Protocol stdio and Streamable-HTTP client configuration."
+
+[config_schema.properties]
+servers = { type = "object", default = {}, title = "MCP servers", description = "Configured MCP server definitions keyed by server ID.", "x-reload" = "restart" }
+max_output_bytes = { type = "integer", minimum = 256, maximum = 1048576, default = 32768, title = "Max output bytes", description = "Maximum UTF-8 text payload size returned per MCP tool or resource call.", "x-reload" = "restart" }
+max_inline_images = { type = "integer", minimum = 0, maximum = 16, default = 4, title = "Max inline images", description = "Maximum validated raster images attached inline per MCP tool or resource call (0 disables inline images).", "x-reload" = "restart" }
+max_inline_image_bytes = { type = "integer", minimum = 0, maximum = 8388608, default = 2097152, title = "Max inline image bytes", description = "Maximum decoded byte size per inline raster image returned by an MCP tool or resource call.", "x-reload" = "restart" }
+max_inline_image_total_bytes = { type = "integer", minimum = 0, maximum = 8388608, default = 4194304, title = "Max total inline image bytes", description = "Maximum combined decoded byte size of inline raster images returned per MCP tool or resource call.", "x-reload" = "restart" }
+connect_timeout_ms = { type = "integer", minimum = 100, default = 5000, title = "Connect timeout (ms)", description = "Initial MCP server connection and initialize handshake timeout in milliseconds.", "x-reload" = "restart" }
+default_timeout_ms = { type = "integer", minimum = 100, default = 30000, title = "Request timeout (ms)", description = "Default per-request MCP RPC timeout in milliseconds.", "x-reload" = "restart" }
+connect_on_hello = { type = "boolean", default = true, title = "Connect on startup", description = "Connect to configured MCP servers eagerly during plugin/hello.", "x-reload" = "restart" }
+max_subscriptions_per_server = { type = "integer", minimum = 1, maximum = 4096, default = 256, title = "Max subscriptions per server", description = "Maximum concurrent resource subscriptions per MCP server.", "x-reload" = "restart" }
+
+[[config_schema."x-sections"]]
+type = "object"
+additionalProperties = false
+"x-section" = "plugins.mcp.reconnect"
+"x-category" = "plugins"
+"x-title" = "MCP Reconnect"
+"x-description" = "Exponential backoff policy for dropped MCP server connections."
+
+[config_schema."x-sections".properties]
+enabled = { type = "boolean", default = true, title = "Auto-reconnect", description = "Automatically reconnect dropped MCP server transports.", "x-reload" = "restart" }
+max_retries = { type = "integer", minimum = 0, maximum = 20, default = 5, title = "Max reconnect retries", description = "Maximum reconnect attempts before marking an MCP server offline.", "x-reload" = "restart" }
+base_delay_ms = { type = "integer", minimum = 10, maximum = 60000, default = 200, title = "Base delay (ms)", description = "Initial reconnect backoff delay in milliseconds.", "x-reload" = "restart" }
+max_delay_ms = { type = "integer", minimum = 10, maximum = 120000, default = 10000, title = "Max delay (ms)", description = "Maximum reconnect backoff delay in milliseconds.", "x-reload" = "restart" }
+jitter_pct = { type = "integer", minimum = 0, maximum = 50, default = 20, title = "Jitter (%)", description = "Random jitter percentage applied to reconnect delays.", "x-reload" = "restart" }
+
+[capabilities]
+allow = ["tools", "events.emit"]
+emit_allow = [
+  "mcp.tools_changed",
+  "mcp.resources_changed",
+  "mcp.prompts_changed",
+  "mcp.resource_updated",
+  "mcp.notification",
+]
+allow_in_subagent = true
+
+[[groups]]
+name = "mcp"
+scope = "agent"
+kind = "capability"
+default_enabled = true
+description = "Stateless MCP stdio and Streamable-HTTP client tools and server notifications."
+tools = [
+  "mcp_servers",
+  "mcp_refresh",
+  "mcp_list_resources",
+  "mcp_read_resource",
+  "mcp_subscribe",
+  "mcp_unsubscribe",
+  "mcp_list_prompts",
+  "mcp_get_prompt",
+]
+emits = [
+  "mcp.tools_changed",
+  "mcp.resources_changed",
+  "mcp.prompts_changed",
+  "mcp.resource_updated",
+  "mcp.notification",
+]
+lifecycle_emits = [
+  "mcp.tools_changed",
+  "mcp.resources_changed",
+  "mcp.prompts_changed",
+  "mcp.resource_updated",
+  "mcp.notification",
+]
+
+[[tools]]
+name = "mcp_servers"
+description = "List configured MCP servers, connection status, discovered tools, and redacted errors."
+door = "read"
+
+[tools.parameters]
+type = "object"
+properties = {}
+
+[[tools]]
+name = "mcp_refresh"
+description = "Reconnect and refresh tools/list from one or all configured MCP servers."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+properties = { server = { type = "string", description = "Optional MCP server name; omit to refresh all enabled servers." } }
+
+[[tools]]
+name = "mcp_list_resources"
+description = "List resources exposed by a connected MCP server."
+door = "read"
+
+[tools.parameters]
+type = "object"
+required = ["server"]
+properties = { server = { type = "string", minLength = 1, description = "Configured MCP server name." }, cursor = { type = "string", description = "Optional pagination cursor." } }
+
+[[tools]]
+name = "mcp_read_resource"
+description = "Read a resource URI from a connected MCP server with automatic output-size guards."
+door = "read"
+
+[tools.parameters]
+type = "object"
+required = ["server", "uri"]
+properties = { server = { type = "string", minLength = 1, description = "Configured MCP server name." }, uri = { type = "string", minLength = 1, description = "MCP resource URI to read." } }
+
+[[tools]]
+name = "mcp_subscribe"
+description = "Subscribe to resource update notifications (resources/subscribe) for a URI on a connected MCP server."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+required = ["server", "uri"]
+properties = { server = { type = "string", minLength = 1, description = "Configured MCP server name." }, uri = { type = "string", minLength = 1, description = "MCP resource URI to subscribe to." } }
+
+[[tools]]
+name = "mcp_unsubscribe"
+description = "Unsubscribe from resource update notifications (resources/unsubscribe) for a URI on a connected MCP server."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+required = ["server", "uri"]
+properties = { server = { type = "string", minLength = 1, description = "Configured MCP server name." }, uri = { type = "string", minLength = 1, description = "MCP resource URI to unsubscribe from." } }
+
+[[tools]]
+name = "mcp_list_prompts"
+description = "List prompts exposed by a connected MCP server."
+door = "read"
+
+[tools.parameters]
+type = "object"
+required = ["server"]
+properties = { server = { type = "string", minLength = 1, description = "Configured MCP server name." }, cursor = { type = "string", description = "Optional pagination cursor." } }
+
+[[tools]]
+name = "mcp_get_prompt"
+description = "Fetch and render a named prompt from a connected MCP server."
+door = "read"
+
+[tools.parameters]
+type = "object"
+required = ["server", "name"]
+properties = { server = { type = "string", minLength = 1, description = "Configured MCP server name." }, name = { type = "string", minLength = 1, description = "Prompt name on the MCP server." }, arguments = { type = "object", description = "Optional prompt arguments map." } }

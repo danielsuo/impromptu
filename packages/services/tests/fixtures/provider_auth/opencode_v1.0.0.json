@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "provider": "opencode",
+  "plugin": "acp",
+  "preset": "opencode",
+  "binary": "opencode",
+  "config_key": "opencode_binary_path",
+  "cli_version": "1.0.5",
+  "version_output": "opencode 1.0.5",
+  "provider_home": "opencode",
+  "provider_home_env": "XDG_CONFIG_HOME",
+  "cases": [
+    {
+      "id": "opencode_device_code_standalone",
+      "mode": "device_code",
+      "action": "device_login",
+      "headless": true,
+      "expected_args": ["auth", "login"],
+      "stdout_lines": [
+        "\u001b[36mGo to:\u001b[0m https://opencode.ai/auth/device",
+        "ABCD-9012"
+      ],
+      "stderr_lines": [],
+      "expected_url": "https://opencode.ai/auth/device",
+      "expected_user_code": "ABCD-9012",
+      "must_scrub": []
+    },
+    {
+      "id": "opencode_loopback_pkce",
+      "mode": "loopback",
+      "action": "login",
+      "headless": false,
+      "expected_args": ["auth", "login"],
+      "redirect_host": "localhost",
+      "redirect_path": "/callback",
+      "state": "OPENCODE_STATE_FIXTURE_0123456",
+      "stdout_lines": [
+        "Go to `https://opencode.ai/oauth/authorize?client_id=fixture-opencode&response_type=code&redirect_uri=http%3A%2F%2Flocalhost%3A{PORT}%2Fcallback&code_challenge=FIXTURE_OC_PKCE&code_challenge_method=S256&state=OPENCODE_STATE_FIXTURE_0123456`"
+      ],
+      "stderr_lines": [],
+      "expected_url": "https://opencode.ai/oauth/authorize?client_id=fixture-opencode&response_type=code&redirect_uri=http%3A%2F%2Flocalhost%3A{PORT}%2Fcallback&code_challenge=FIXTURE_OC_PKCE&code_challenge_method=S256&state=OPENCODE_STATE_FIXTURE_0123456",
+      "must_scrub": ["OPENCODE_STATE_FIXTURE_0123456"]
+    },
+    {
+      "id": "opencode_oob_stdin",
+      "mode": "oob",
+      "action": "login",
+      "headless": false,
+      "expected_args": ["auth", "login"],
+      "stdout_lines": [
+        "Go to: https://opencode.ai/oauth/code",
+        "Paste the authorization code here:"
+      ],
+      "stderr_lines": [],
+      "expected_url": "https://opencode.ai/oauth/code",
+      "oob_code": "OPENCODE_OOB_FIXTURE_CODE_88",
+      "must_scrub": ["OPENCODE_OOB_FIXTURE_CODE_88"]
+    },
+    {
+      "id": "opencode_error_banner",
+      "mode": "error",
+      "action": "device_login",
+      "headless": true,
+      "expected_args": ["auth", "login"],
+      "exit_code": 2,
+      "stdout_lines": [],
+      "stderr_lines": [
+        "Error: unrecognized subcommand 'login'",
+        "api_key=FIXTURE_SCRUB_OC_KEY"
+      ],
+      "expected_output_contains": "unrecognized subcommand 'login'",
+      "must_scrub": ["FIXTURE_SCRUB_OC_KEY"]
+    }
+  ]
+}

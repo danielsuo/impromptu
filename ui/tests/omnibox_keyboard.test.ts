@@ -69,6 +69,7 @@ class FakeEl extends FakeTarget {
   blurCount = 0;
   focusCount = 0;
   lastSel: [number, number] | null = null;
+  rect = { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
 
   constructor(tag: string, attrs: Record<string, string> = {}) {
     super();
@@ -142,6 +143,10 @@ class FakeEl extends FakeTarget {
 
   setSelectionRange(start: number, end: number): void {
     this.lastSel = [start, end];
+  }
+
+  getBoundingClientRect(): { left: number; top: number; right: number; bottom: number; width: number; height: number } {
+    return this.rect;
   }
 }
 
@@ -312,6 +317,174 @@ describe('omnibox/composer focus retention & mobile scroll-to-dismiss (task-394)
 
     ac.abort();
     assert.equal(btn.listenerCount(), 0, 'zero leaked listeners on abort');
+    assert.equal(doc.body.listenerCount(), 0, 'zero leaked parent listeners on abort');
+  });
+
+  it('attachSendFocusGuard keeps focus on disabled/inactive send (parent pass-through, 44x44 corners, touchend, overlay) without arming or stealing focus', async () => {
+    const helpers = (await import('../components/dist/omnibox_helpers.js')) as Record<string, unknown>;
+    const attachSendFocusGuard = helpers['attachSendFocusGuard'] as (
+      btn: HTMLElement,
+      getInput: () => HTMLElement | null,
+      signal: AbortSignal,
+      enabled?: () => boolean,
+    ) => () => boolean;
+
+    const win = new FakeWin();
+    const doc = new FakeDoc(win);
+    const inp = new FakeEl('div', { contenteditable: 'true' });
+    const actions = new FakeEl('div', { 'data-part': 'actions' });
+    const mic = new FakeEl('button', { 'data-part': 'mic' });
+    const btn = new FakeEl('button', { 'data-part': 'send' });
+    const other = new FakeEl('button');
+    mic.rect = { left: 260, top: 400, right: 304, bottom: 444, width: 44, height: 44 };
+    btn.rect = { left: 308, top: 400, right: 352, bottom: 444, width: 44, height: 44 };
+    actions.append(mic, btn);
+    doc.body.append(inp, actions, other);
+
+    const ac = new AbortController();
+    let enabled = true;
+    const take = attachSendFocusGuard(
+      btn as unknown as HTMLElement,
+      () => inp as unknown as HTMLElement,
+      ac.signal,
+      () => enabled,
+    );
+
+    // Every touchstart / touchcancel listener must stay passive: true (never blocks scrolling).
+    for (const rec of [...actions.added, ...btn.added]) {
+      if (rec.type === 'touchstart' || rec.type === 'touchcancel') {
+        assert.equal(rec.passive, true, `${rec.type} listener must be passive: true`);
+      }
+    }
+
+    const mkPtr = (type: string, target: FakeEl, x: number, y: number, button = 0) => {
+      const ev = {
+        type, target, clientX: x, clientY: y, button, cancelable: true, prevented: false,
+        preventDefault() { ev.prevented = true; },
+      };
+      return ev;
+    };
+    const mkTouchEv = (type: string, target: FakeEl, x: number, y: number, id = 1) => {
+      const t = mkTouch(x, y, id);
+      const ev = {
+        type, target, touches: type === 'touchstart' ? [t] : [], changedTouches: [t],
+        cancelable: true, prevented: false,
+        preventDefault() { ev.prevented = true; },
+      };
+      return ev;
+    };
+
+    // 1. Disabled send with pointer-events: none -> events hit `actions` at center and outer 44x44 corners.
+    btn.disabled = true;
+    inp.focus();
+    for (const [x, y] of [[330, 422], [309, 401], [351, 443]] as const) {
+      const pd = mkPtr('pointerdown', actions, x, y, 0);
+      const md = mkPtr('mousedown', actions, x, y, 0);
+      const ts = mkTouchEv('touchstart', actions, x, y);
+      const te = mkTouchEv('touchend', actions, x, y);
+      actions.emit('pointerdown', pd, true);
+      actions.emit('mousedown', md, true);
+      actions.emit('touchstart', ts, true);
+      actions.emit('touchend', te, true);
+      assert.equal(pd.prevented, true, `disabled pointerdown at (${x},${y}) must preventDefault`);
+      assert.equal(md.prevented, true, `disabled mousedown at (${x},${y}) must preventDefault`);
+      assert.equal(ts.prevented, false, `passive touchstart at (${x},${y}) must not preventDefault`);
+      assert.equal(te.prevented, true, `disabled touchend at (${x},${y}) must preventDefault`);
+      assert.equal(take(), false, 'disabled tap must never arm armedUntil');
+    }
+
+    // 2. Slight finger jitter (<= 10px) ending just outside rect still cancels touchend; drag (> 10px) does NOT.
+    actions.emit('touchstart', mkTouchEv('touchstart', actions, 351, 422), true);
+    const teJitter = mkTouchEv('touchend', actions, 355, 422);
+    actions.emit('touchend', teJitter, true);
+    assert.equal(teJitter.prevented, true, 'sub-slop finger jitter on disabled send keeps focus');
+    actions.emit('touchstart', mkTouchEv('touchstart', actions, 330, 422), true);
+    const teDrag = mkTouchEv('touchend', actions, 330, 446);
+    actions.emit('touchend', teDrag, true);
+    assert.equal(teDrag.prevented, false, 'scroll drag >10px must not cancel touchend');
+
+    // 3. Disabled send in overlay/page-search (enabled() === false) and aria-busy="true" still prevent blur without arming.
+    enabled = false;
+    const pdOverlay = mkPtr('pointerdown', actions, 330, 422, 0);
+    const teOverlay = mkTouchEv('touchend', actions, 330, 422);
+    actions.emit('pointerdown', pdOverlay, true);
+    actions.emit('touchend', teOverlay, true);
+    assert.equal(pdOverlay.prevented, true, 'disabled send in overlay/page-search prevents blur');
+    assert.equal(teOverlay.prevented, true, 'disabled send touchend in overlay/page-search prevents blur');
+    assert.equal(take(), false, 'disabled overlay tap must not arm');
+    enabled = true;
+
+    btn.disabled = false;
+    btn.attrs.set('aria-busy', 'true');
+    const pdBusy = mkPtr('pointerdown', actions, 330, 422, 0);
+    const teBusy = mkTouchEv('touchend', actions, 330, 422);
+    actions.emit('pointerdown', pdBusy, true);
+    actions.emit('touchend', teBusy, true);
+    assert.equal(pdBusy.prevented, true, 'aria-busy send prevents blur');
+    assert.equal(teBusy.prevented, true, 'aria-busy send touchend prevents blur');
+    assert.equal(take(), false, 'aria-busy tap must not arm');
+    // Search/page-search close button stays enabled (disabled=false) even while aria-busy="true": do not cancel touchend.
+    enabled = false;
+    const teSearchBusy = mkTouchEv('touchend', btn, 330, 422);
+    actions.emit('touchend', teSearchBusy, true);
+    assert.equal(teSearchBusy.prevented, false, 'enabled search close button with aria-busy does not cancel touchend');
+    enabled = true;
+    btn.attrs.delete('aria-busy');
+    btn.disabled = true;
+
+    // 4. Secondary mouse button on disabled send is ignored.
+    const pdRight = mkPtr('pointerdown', actions, 330, 422, 2);
+    actions.emit('pointerdown', pdRight, true);
+    assert.equal(pdRight.prevented, false, 'right-click on disabled send ignored');
+
+    // 5. Sibling button (`mic`) and empty parent space outside `btn` rect are untouched.
+    const pdMic = mkPtr('pointerdown', mic, 280, 422, 0);
+    const teMic = mkTouchEv('touchend', mic, 280, 422);
+    actions.emit('pointerdown', pdMic, true);
+    actions.emit('touchend', teMic, true);
+    assert.equal(pdMic.prevented, false, 'sibling mic pointerdown untouched');
+    assert.equal(teMic.prevented, false, 'sibling mic touchend untouched');
+
+    const pdGap = mkPtr('pointerdown', actions, 200, 422, 0);
+    actions.emit('pointerdown', pdGap, true);
+    assert.equal(pdGap.prevented, false, 'parent area outside send rect untouched');
+
+    // 6. Hidden/zero-size disabled send (e.g. commands-only mode) does not intercept parent events.
+    btn.rect = { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+    const pdHidden = mkPtr('pointerdown', actions, 0, 0, 0);
+    actions.emit('pointerdown', pdHidden, true);
+    assert.equal(pdHidden.prevented, false, 'zero-size hidden send must not intercept');
+    btn.rect = { left: 308, top: 400, right: 352, bottom: 444, width: 44, height: 44 };
+
+    // 7. Unfocused input (body or another button focused): never prevents or steals focus.
+    doc.activeElement = other;
+    const focusBefore = inp.focusCount;
+    const pdUnf = mkPtr('pointerdown', actions, 330, 422, 0);
+    const teUnf = mkTouchEv('touchend', actions, 330, 422);
+    actions.emit('pointerdown', pdUnf, true);
+    actions.emit('touchend', teUnf, true);
+    assert.equal(pdUnf.prevented, false, 'unfocused disabled send does not preventDefault');
+    assert.equal(teUnf.prevented, false, 'unfocused disabled send touchend does not preventDefault');
+    assert.equal(doc.activeElement, other, 'unfocused disabled send never steals focus');
+    assert.equal(inp.focusCount, focusBefore);
+
+    // 8. Flipping enabled: touchend is NOT canceled on enabled send, and armedUntil works cleanly.
+    inp.focus();
+    btn.disabled = false;
+    assert.equal(take(), false, 'no stale arm carried over from disabled taps');
+    const pdEn = mkPtr('pointerdown', btn, 330, 422, 0);
+    const teEn = mkTouchEv('touchend', btn, 330, 422);
+    actions.emit('pointerdown', pdEn, true);
+    btn.emit('pointerdown', pdEn);
+    actions.emit('touchend', teEn, true);
+    btn.emit('touchend', teEn);
+    assert.equal(pdEn.prevented, true, 'enabled send prevents pointerdown focus steal');
+    assert.equal(teEn.prevented, false, 'enabled send never cancels touchend (click/attachPress must run)');
+    assert.equal(take(), true, 'enabled send arms focus retention');
+
+    ac.abort();
+    assert.equal(btn.listenerCount(), 0, 'zero leaked btn listeners on abort');
+    assert.equal(actions.listenerCount(), 0, 'zero leaked parent listeners on abort');
   });
 
   it('shouldDismissKeyboardOnSend & settleComposerFocusAfterSend blur on mobile phones (<=768px coarse) and retain focus on desktop/tablet/fine-pointer', async () => {

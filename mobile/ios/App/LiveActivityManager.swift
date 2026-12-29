@@ -8,20 +8,26 @@ import UIKit
 #endif
 
 /// Thin `ActivityKit` adapter implementing `LiveActivityDriving` on iOS 16.2+ (deployment target 17.5).
-/// Local & Demo Live Activities pass `pushType: nil` so zero APNs entitlement is required; an optional
-/// push-token stream hook is wired for future server-side APNs push-to-update support.
+/// Demo Live Activities always pass `pushType: nil`; paired Live Activities request `pushType: .token`
+/// when enabled and stream `pushTokenUpdates`, `contentUpdates`, and `activityStateUpdates`.
 final class ActivityKitLiveActivityDriver: LiveActivityDriving, @unchecked Sendable {
     private let enablePushTokens: Bool
     private let onPushToken: (@Sendable (String, String, Data) -> Void)?
+    private let onContentUpdate: (@Sendable (String, ImpromptuActivityAttributes.ContentState) -> Void)?
+    private let onActivityEnded: (@Sendable (String) -> Void)?
     private let lock = NSLock()
-    private var pushTokenTasks: [String: Task<Void, Never>] = [:]
+    private var activityObserverTasks: [String: [Task<Void, Never>]] = [:]
 
     init(
         enablePushTokens: Bool = false,
-        onPushToken: (@Sendable (String, String, Data) -> Void)? = nil
+        onPushToken: (@Sendable (String, String, Data) -> Void)? = nil,
+        onContentUpdate: (@Sendable (String, ImpromptuActivityAttributes.ContentState) -> Void)? = nil,
+        onActivityEnded: (@Sendable (String) -> Void)? = nil
     ) {
         self.enablePushTokens = enablePushTokens
         self.onPushToken = onPushToken
+        self.onContentUpdate = onContentUpdate
+        self.onActivityEnded = onActivityEnded
     }
 
     deinit {
@@ -65,29 +71,66 @@ final class ActivityKitLiveActivityDriver: LiveActivityDriving, @unchecked Senda
             staleDate: staleDate,
             relevanceScore: relevanceScore
         )
-        let pushType: PushType? = (enablePushTokens && !attributes.isDemo) ? .token : nil
+        var usedPushType: PushType? = (enablePushTokens && !attributes.isDemo) ? .token : nil
         let activity: Activity<ImpromptuActivityAttributes>
         do {
             activity = try Activity.request(
                 attributes: attributes,
                 content: content,
-                pushType: pushType
+                pushType: usedPushType
             )
         } catch {
+            #if targetEnvironment(simulator)
+            if usedPushType != nil,
+               let fallback = try? Activity.request(attributes: attributes, content: content, pushType: nil) {
+                usedPushType = nil
+                activity = fallback
+            } else {
+                throw LiveActivityError.startFailed(error.localizedDescription)
+            }
+            #else
             throw LiveActivityError.startFailed(error.localizedDescription)
+            #endif
         }
         let activityId = activity.id
-        if pushType != nil, let onPushToken {
+        var observers: [Task<Void, Never>] = []
+        if usedPushType != nil, let onPushToken {
             let instanceId = attributes.instanceId
+            if let initialToken = activity.pushToken {
+                onPushToken(activityId, instanceId, initialToken)
+            }
             let tokenUpdates = activity.pushTokenUpdates
-            let task = Task.detached { [weak self] in
+            observers.append(Task.detached {
                 for await tokenData in tokenUpdates {
                     if Task.isCancelled { break }
                     onPushToken(activityId, instanceId, tokenData)
                 }
-                self?.removePushTokenTask(forActivityId: activityId)
-            }
-            storePushTokenTask(task, forActivityId: activityId)
+            })
+        }
+        if usedPushType != nil, let onContentUpdate {
+            let contentUpdates = activity.contentUpdates
+            observers.append(Task.detached {
+                for await updated in contentUpdates {
+                    if Task.isCancelled { break }
+                    onContentUpdate(activityId, updated.state)
+                }
+            })
+        }
+        if let onActivityEnded {
+            let stateUpdates = activity.activityStateUpdates
+            observers.append(Task.detached { [weak self] in
+                for await nextState in stateUpdates {
+                    if Task.isCancelled { break }
+                    if nextState == .ended || nextState == .dismissed {
+                        onActivityEnded(activityId)
+                        self?.cancelPushTokenTask(forActivityId: activityId)
+                        break
+                    }
+                }
+            })
+        }
+        if !observers.isEmpty {
+            storeObserverTasks(observers, forActivityId: activityId)
         }
         return activityId
         #else
@@ -163,33 +206,27 @@ final class ActivityKitLiveActivityDriver: LiveActivityDriving, @unchecked Senda
         #endif
     }
 
-    private func storePushTokenTask(_ task: Task<Void, Never>, forActivityId activityId: String) {
+    private func storeObserverTasks(_ tasks: [Task<Void, Never>], forActivityId activityId: String) {
         lock.lock()
-        let previous = pushTokenTasks.updateValue(task, forKey: activityId)
+        let previous = activityObserverTasks.updateValue(tasks, forKey: activityId)
         lock.unlock()
-        previous?.cancel()
-    }
-
-    private func removePushTokenTask(forActivityId activityId: String) {
-        lock.lock()
-        _ = pushTokenTasks.removeValue(forKey: activityId)
-        lock.unlock()
+        previous?.forEach { $0.cancel() }
     }
 
     private func cancelPushTokenTask(forActivityId activityId: String) {
         lock.lock()
-        let existing = pushTokenTasks.removeValue(forKey: activityId)
+        let existing = activityObserverTasks.removeValue(forKey: activityId)
         lock.unlock()
-        existing?.cancel()
+        existing?.forEach { $0.cancel() }
     }
 
     private func cancelAllPushTokenTasks() {
         lock.lock()
-        let tasks = Array(pushTokenTasks.values)
-        pushTokenTasks.removeAll()
+        let groups = Array(activityObserverTasks.values)
+        activityObserverTasks.removeAll()
         lock.unlock()
-        for task in tasks {
-            task.cancel()
+        for group in groups {
+            group.forEach { $0.cancel() }
         }
     }
 }
@@ -199,13 +236,14 @@ final class ActivityKitLiveActivityDriver: LiveActivityDriving, @unchecked Senda
 /// embedded Demo Mode local simulations.
 @MainActor
 final class LiveActivityManager {
-    static let shared = LiveActivityManager()
+    static let shared = LiveActivityManager(enablePushTokens: true)
 
     let isSupported: Bool
     private let coordinator: LiveActivityCoordinator
     private var pendingFlushTask: Task<Void, Never>?
     private var demoAutoCycleTask: Task<Void, Never>?
     private var authorizationTask: Task<Void, Never>?
+    private var pushToStartTask: Task<Void, Never>?
 
     init(
         driver: LiveActivityDriving? = nil,
@@ -221,6 +259,12 @@ final class LiveActivityManager {
                 enablePushTokens: enablePushTokens,
                 onPushToken: { activityId, instanceId, data in
                     bridgeBox.forward(activityId: activityId, fallbackInstanceId: instanceId, data: data)
+                },
+                onContentUpdate: { activityId, state in
+                    bridgeBox.forwardContentUpdate(activityId: activityId, state: state)
+                },
+                onActivityEnded: { activityId in
+                    bridgeBox.forwardEnded(activityId: activityId)
                 }
             )
             let coord = LiveActivityCoordinator(driver: nativeDriver, configuration: configuration)
@@ -229,12 +273,16 @@ final class LiveActivityManager {
             self.coordinator = coord
         }
         startAuthorizationObserverIfSupported()
+        if enablePushTokens && driver == nil {
+            startPushToStartObserverIfSupported()
+        }
     }
 
     deinit {
         pendingFlushTask?.cancel()
         demoAutoCycleTask?.cancel()
         authorizationTask?.cancel()
+        pushToStartTask?.cancel()
     }
 
     /// Returns `base` capabilities extended with `live_activity.v1` when supported on this device.
@@ -250,6 +298,24 @@ final class LiveActivityManager {
     /// Registers a native-only observer for hex-encoded ActivityKit APNs push tokens.
     func setPushTokenObserver(_ observer: (@Sendable (String, String) -> Void)?) async {
         await coordinator.setPushTokenObserver(observer)
+    }
+
+    /// Registers a native-only observer for per-pairing ActivityKit push-token updates and clears.
+    func setPushTokenEventObserver(_ observer: (@Sendable (LiveActivityPushTokenEvent) -> Void)?) async {
+        await coordinator.setPushTokenEventObserver(observer)
+    }
+
+    /// Registers a native-only observer for ActivityKit `pushToStartToken` updates.
+    func setPushToStartTokenObserver(_ observer: (@Sendable (String) -> Void)?) async {
+        await coordinator.setPushToStartTokenObserver(observer)
+        if let observer, let existing = await coordinator.latestPushToStartToken() {
+            observer(existing)
+        }
+    }
+
+    /// Clears any cached ActivityKit push token owned by `pairingId`.
+    func clearPushToken(forPairingId pairingId: String) async {
+        await coordinator.clearPushToken(forPairingId: pairingId)
     }
 
     /// Cleans up orphaned Live Activities left over from a previous launch.
@@ -279,13 +345,15 @@ final class LiveActivityManager {
         _ request: LiveActivityBridgeRequest,
         instanceId: String,
         defaultWorkspaceLabel: String,
-        isDemoContext: Bool
+        isDemoContext: Bool,
+        pairingId: String? = nil
     ) async -> JSONValue {
         let status = await coordinator.dispatch(
             request,
             instanceId: instanceId,
             defaultWorkspaceLabel: defaultWorkspaceLabel,
-            isDemoContext: isDemoContext
+            isDemoContext: isDemoContext,
+            pairingId: pairingId
         )
         await reconcileDemoAutoCycle(op: request.op, isDemoContext: isDemoContext)
         await scheduleDeferredFlushIfNeeded()
@@ -573,6 +641,22 @@ final class LiveActivityManager {
         demoAutoCycleTask = nil
     }
 
+    private func startPushToStartObserverIfSupported() {
+        #if canImport(ActivityKit) && os(iOS)
+        guard #available(iOS 17.2, *) else { return }
+        let coord = coordinator
+        pushToStartTask = Task.detached {
+            if let initial = Activity<ImpromptuActivityAttributes>.pushToStartToken {
+                await coord.recordPushToStartToken(initial)
+            }
+            for await tokenData in Activity<ImpromptuActivityAttributes>.pushToStartTokenUpdates {
+                if Task.isCancelled { break }
+                await coord.recordPushToStartToken(tokenData)
+            }
+        }
+        #endif
+    }
+
     private func startAuthorizationObserverIfSupported() {
         #if canImport(ActivityKit) && os(iOS)
         guard #available(iOS 16.2, *) else { return }
@@ -615,20 +699,45 @@ private final class PushTokenForwarder: @unchecked Sendable {
             await coord.recordPushToken(data, forActivityId: activityId)
         }
     }
+
+    func forwardContentUpdate(activityId: String, state: ImpromptuActivityAttributes.ContentState) {
+        lock.lock()
+        let coord = coordinator
+        lock.unlock()
+        guard let coord else { return }
+        Task {
+            await coord.handleRemoteContentUpdate(activityId: activityId, state: state)
+        }
+    }
+
+    func forwardEnded(activityId: String) {
+        lock.lock()
+        let coord = coordinator
+        lock.unlock()
+        guard let coord else { return }
+        Task {
+            await coord.handleRemoteActivityEnded(activityId: activityId)
+        }
+    }
 }
 
 #if canImport(UIKit)
-/// One-shot `UIBackgroundTaskIdentifier` guard ensuring throttled Live Activity updates finish
-/// flushing before iOS suspends the process, without capturing mutable locals across Swift 6 domains.
-private final class BackgroundFlushToken: @unchecked Sendable {
+/// One-shot `UIBackgroundTaskIdentifier` guard ensuring Live Activity and outbox flushes finish
+/// before iOS suspends the process, ending synchronously on the main thread upon expiration.
+final class BackgroundFlushToken: @unchecked Sendable {
     private let lock = NSLock()
     private var identifier: UIBackgroundTaskIdentifier = .invalid
     private var finished = false
 
     @MainActor
-    static func begin(on application: UIApplication) -> BackgroundFlushToken {
+    static func begin(
+        on application: UIApplication,
+        name: String = "ImpromptuLiveActivityFlush",
+        onExpire: (@Sendable () -> Void)? = nil
+    ) -> BackgroundFlushToken {
         let token = BackgroundFlushToken()
-        let taskId = application.beginBackgroundTask(withName: "ImpromptuLiveActivityFlush") {
+        let taskId = application.beginBackgroundTask(withName: name) {
+            onExpire?()
             token.end()
         }
         token.store(taskId)

@@ -12,7 +12,8 @@ use common::{
     run_agent_ok, run_cfg_ok, write_exec_model_config, write_file, MockModel,
 };
 use impromptu_core::Context;
-use impromptu_core::plugin::{load_plugins_from_roots, Capability, CapabilitySet, EmitMsg, METHOD_AGENT_PING, METHOD_EVENT_EMIT};
+use impromptu::runtime::plugin_fs::load_plugins_from_roots;
+use impromptu_core::plugin::{Capability, CapabilitySet, EmitMsg, METHOD_AGENT_PING, METHOD_EVENT_EMIT};
 use impromptu_turn::plugin::ExecPlugins;
 use impromptu_core::rpc::{RpcPeer, RpcRegistry};
 use serde_json::json;

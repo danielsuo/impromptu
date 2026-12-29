@@ -1,0 +1,196 @@
+name = "media"
+version = "0.1.0"
+rpc_version = 1
+cmd = ["impromptu-media"]
+default_enabled = false
+handshake = true
+handshake_timeout_ms = 15000
+
+[capabilities]
+allow = ["tools", "tools.invoke"]
+allow_in_subagent = true
+
+[config_schema]
+type = "object"
+additionalProperties = false
+"x-section" = "plugins.media"
+"x-category" = "plugins"
+"x-title" = "Media"
+"x-description" = "Opt-in external media distillation loop filing human-triaged source:media GitHub issues."
+"x-order" = 51
+
+[config_schema.properties]
+enabled = { type = "boolean", default = false, title = "Enable Media", description = "Enable external media ingestion, two-stage distillation, and source:media issue filing.", "x-reload" = "hot" }
+sink = { type = "string", enum = ["github_issues", "store_draft", "dry_run"], default = "github_issues", title = "Proposal sink", description = "Where passing proposals are routed: GitHub issues (manual triage), local Store drafts, or dry-run.", "x-reload" = "hot" }
+target_repo = { type = ["string", "null"], minLength = 1, title = "Target repository", description = "Target <owner>/<repo> slug where source:media GitHub issues are filed.", "x-reload" = "hot" }
+self_hosts = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Self-loop guard hosts", description = "Additional mirror/docs hostnames ignored by acquisition to prevent self-loops.", "x-reload" = "hot" }
+issue_granularity = { type = "string", enum = ["per_proposal", "per_cluster"], default = "per_proposal", title = "Issue granularity", description = "File one single-concern issue per proposal or one digest per story cluster.", "x-reload" = "hot" }
+labels = { type = "array", items = { type = "string", minLength = 1 }, default = ["source:media"], title = "Fixed issue labels", description = "Trusted labels applied to every filed media issue.", "x-reload" = "hot" }
+allowed_area_labels = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Allowed area labels", description = "Optional pre-created area:* repository labels permitted on filed issues.", "x-reload" = "hot" }
+sync_reject_closes_issue = { type = "boolean", default = true, title = "Close rejected self-filed issues", description = "Close self-authored source:media GitHub issues as not_planned when rejected locally.", "x-reload" = "hot" }
+distill_model = { type = "string", minLength = 1, default = "default", title = "Distillation model", description = "Zero-tool Stage-2 synthesis model alias.", "x-reload" = "hot" }
+extract_model = { type = ["string", "null"], minLength = 1, title = "Transcript extract model", description = "Optional fast model alias for >32k-token transcript extraction.", "x-reload" = "hot", "x-advanced" = true }
+min_rubric_sum = { type = "integer", minimum = 1, maximum = 20, default = 16, title = "Minimum rubric score", description = "Minimum 4-axis rubric sum (out of 20) required to file a proposal (18 on protected roots).", "x-reload" = "hot" }
+max_proposals_per_cluster = { type = "integer", minimum = 1, maximum = 3, default = 2, title = "Max proposals per cluster", description = "Maximum number of independent proposals emitted from a single media cluster.", "x-reload" = "hot" }
+cluster_window_hours = { type = "integer", minimum = 1, maximum = 720, default = 72, title = "Cluster window (hours)", description = "Time window in hours for collapsing multi-source coverage of one story.", "x-reload" = "hot" }
+max_age_days = { type = "integer", minimum = 1, maximum = 365, default = 14, title = "Max item age (days)", description = "Drop entries older than this age on first poll to prevent historical archive floods.", "x-reload" = "hot" }
+prefilter_min_score = { type = "integer", minimum = 0, maximum = 100, default = 35, title = "Stage-1 prefilter threshold", description = "Minimum deterministic Stage-1 score (0..=100) before spending Stage-2 LLM tokens.", "x-reload" = "hot" }
+include_topics = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Included topics", description = "Curated engineering topics boosted during deterministic Stage-1 scoring.", "x-reload" = "hot" }
+exclude_keywords = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Excluded keywords", description = "Case-insensitive keywords dropped during Stage-1 prefiltering.", "x-reload" = "hot" }
+caption_cmd = { type = ["array", "null"], items = { type = "string", minLength = 1 }, title = "YouTube caption command", description = "Optional explicit argv helper invoked with validated 11-char video ID when public captions fail.", "x-reload" = "hot", "x-advanced" = true }
+auto_pause_noisy_sources = { type = "boolean", default = false, title = "Auto-pause noisy sources", description = "Recommend-only by default; when true, pauses sources exceeding low-precision calibration thresholds.", "x-reload" = "hot" }
+feeds = { type = "array", items = { type = "object" }, default = [], title = "Configured media feeds", description = "Configured external media sources ([[media.feeds]]).", "x-reload" = "hot", "x-advanced" = true }
+
+[[config_schema."x-sections"]]
+type = "object"
+additionalProperties = false
+"x-section" = "plugins.media.brief"
+"x-category" = "plugins"
+"x-title" = "Media Repo Brief"
+"x-description" = "Public-only allowlist and token ceilings for the prefix-cached Stage-2 RepoBrief."
+"x-order" = 52
+
+[config_schema."x-sections".properties]
+repo_root = { type = "string", minLength = 1, default = ".", title = "Repository root", description = "Repository root scanned for allowlisted OSS architecture and spec files.", "x-reload" = "hot" }
+allow_globs = { type = "array", items = { type = "string", minLength = 1 }, default = ["ARCHITECTURE.md", "README.md", "specs/**/*.md", "packages/README.md", "packages/*/plugin.toml", "packages/*/README.md"], title = "Allowlist globs", description = "Tracked OSS paths included when building the public-only RepoBrief.", "x-reload" = "hot" }
+deny_globs = { type = "array", items = { type = "string", minLength = 1 }, default = [".*", "**/*.secret*", "**/target/**", "**/node_modules/**"], title = "Denylist globs", description = "Paths always excluded from RepoBrief.", "x-reload" = "hot" }
+max_brief_tokens = { type = "integer", minimum = 1, default = 12000, title = "Max brief tokens", description = "Approximate token ceiling for the static prefix-cached RepoBrief.", "x-reload" = "hot" }
+max_excerpt_tokens = { type = "integer", minimum = 1, default = 4000, title = "Max excerpt tokens", description = "Approximate token ceiling for per-cluster spec excerpts.", "x-reload" = "hot" }
+
+[[config_schema."x-sections"]]
+type = "object"
+additionalProperties = false
+"x-section" = "plugins.media.audio"
+"x-category" = "plugins"
+"x-title" = "Media Audio"
+"x-description" = "Transcript-only default and opt-in Stage-1-gated podcast audio transcription."
+"x-order" = 53
+
+[config_schema."x-sections".properties]
+policy = { type = "string", enum = ["transcript_only", "transcribe_shortlisted"], default = "transcript_only", title = "Audio transcription policy", description = "Default transcript_only downloads zero audio; transcribe_shortlisted transcribes Stage-1 winners.", "x-reload" = "hot" }
+provider = { type = "string", enum = ["openai_compatible", "gemini", "command"], default = "openai_compatible", title = "Audio provider", description = "Speech-to-text backend for shortlisted episodes without text transcripts.", "x-reload" = "hot" }
+endpoint = { type = ["string", "null"], minLength = 1, title = "Audio endpoint URL", description = "HTTPS transcription API URL or operator-configured local Whisper server.", "x-reload" = "hot" }
+model = { type = ["string", "null"], minLength = 1, title = "Audio model", description = "Transcription model name (e.g. whisper-1).", "x-reload" = "hot" }
+api_key_env = { type = ["string", "null"], minLength = 1, title = "Audio API key env var", description = "Environment variable holding the transcription API key.", "x-reload" = "hot" }
+command = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Audio transcription command", description = "Explicit argv command when provider = command.", "x-reload" = "hot", "x-advanced" = true }
+languages = { type = "array", items = { type = "string", minLength = 1 }, default = ["en"], title = "Preferred languages", description = "Preferred caption/transcription language codes.", "x-reload" = "hot" }
+max_episode_minutes = { type = "integer", minimum = 1, default = 180, title = "Max episode minutes", description = "Maximum podcast episode duration eligible for transcription.", "x-reload" = "hot" }
+max_enclosure_bytes = { type = "integer", minimum = 1, default = 157286400, title = "Max enclosure bytes", description = "Maximum streamed download size for podcast audio enclosures (bytes).", "x-reload" = "hot" }
+
+[[config_schema."x-sections"]]
+type = "object"
+additionalProperties = false
+"x-section" = "plugins.media.budget"
+"x-category" = "plugins"
+"x-title" = "Media Daily Budgets"
+"x-description" = "Daily CAS distillation caps, manual drop reserve, backlog ceiling, and quota headroom gate."
+"x-order" = 54
+
+[config_schema."x-sections".properties]
+max_issues_per_day = { type = "integer", minimum = 0, default = 3, title = "Max issues per day", description = "Hard daily cap on newly filed source:media GitHub issues.", "x-reload" = "hot" }
+max_open_unaccepted_issues = { type = "integer", minimum = 0, default = 10, title = "Max open unaccepted issues", description = "Backpressure ceiling pausing background filing while unaccepted source:media issues wait in triage.", "x-reload" = "hot" }
+max_distill_calls_per_day = { type = "integer", minimum = 0, default = 25, title = "Max distill calls per day", description = "Total daily Stage-2 distillation LLM calls (including manual reserve).", "x-reload" = "hot" }
+manual_reserve_calls_per_day = { type = "integer", minimum = 0, default = 5, title = "Manual drop reserve calls", description = "Daily distillation calls reserved exclusively for owner manual_drop (/media) requests.", "x-reload" = "hot" }
+max_total_input_tokens_per_day = { type = "integer", minimum = 0, default = 1000000, title = "Max input tokens per day", description = "Daily ceiling on total Stage-2 input tokens.", "x-reload" = "hot" }
+max_uncached_input_tokens_per_day = { type = "integer", minimum = 0, default = 400000, title = "Max uncached tokens per day", description = "Daily ceiling on uncached Stage-2 input tokens.", "x-reload" = "hot" }
+max_output_tokens_per_day = { type = "integer", minimum = 0, default = 100000, title = "Max output tokens per day", description = "Daily ceiling on Stage-2 output tokens.", "x-reload" = "hot" }
+max_input_tokens_per_call = { type = "integer", minimum = 1, default = 64000, title = "Max input tokens per call", description = "Hard per-call input token ceiling keeping requests below long-context tier cliffs.", "x-reload" = "hot" }
+max_cost_cents_per_day = { type = "integer", minimum = 0, default = 200, title = "Max cost per day (cents)", description = "Daily USD cost ceiling in integer cents.", "x-reload" = "hot" }
+max_audio_minutes_per_day = { type = "integer", minimum = 0, default = 60, title = "Max audio minutes per day", description = "Daily cap on transcribed podcast audio minutes.", "x-reload" = "hot" }
+max_http_requests_per_poll = { type = "integer", minimum = 1, default = 60, title = "Max HTTP requests per poll", description = "Per-poll outbound HTTP request budget.", "x-reload" = "hot" }
+min_quota_remaining_pct = { type = "integer", minimum = 0, maximum = 100, default = 15, title = "Min quota remaining (%)", description = "Pause background distillation when active model bucket remaining quota falls below this percent.", "x-reload" = "hot" }
+
+[[groups]]
+name = "media"
+scope = "agent"
+kind = "capability"
+default_enabled = false
+description = "Opt-in external media distillation loop filing human-triaged source:media GitHub issues."
+tools = [
+  "media_poll",
+  "media_ingest",
+  "media_status",
+  "media_feedback",
+]
+
+[[tools]]
+name = "media_poll"
+description = "Run one public-only media poll + distillation + GitHub issue filing pass across enabled feeds."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+
+[tools.parameters.properties.feed_id]
+type = ["string", "null"]
+description = "Optional specific feed ID to poll."
+
+[tools.parameters.properties.dry_run]
+type = ["boolean", "null"]
+description = "Optional dry-run flag (stores proposals locally without filing GitHub issues)."
+
+[tools.parameters.properties.force]
+type = "boolean"
+default = false
+description = "Bypass per-feed cooldown/enabled gates (human/store privilege required when disabled)."
+
+[[tools]]
+name = "media_ingest"
+description = "Fetch, sanitize, cluster, and distill an external engineering URL into a public-safe manual-triage GitHub issue or dry-run Store proposal."
+door = "one_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["url"]
+
+[tools.parameters.properties.url]
+type = "string"
+description = "Public https:// URL to ingest (article, YouTube video, podcast/VTT, GitHub repo/release, HN item, arXiv, or X post)."
+
+[tools.parameters.properties.focus_note]
+type = ["string", "null"]
+description = "Optional human-only guidance note (stripped on non-human callers; never copied verbatim to public issues)."
+
+[tools.parameters.properties.sink_override]
+type = ["string", "null"]
+enum = ["github_issues", "store_draft", "dry_run"]
+description = "Optional sink override for this ingest call (non-privileged callers cannot escalate to github_issues)."
+
+[tools.parameters.properties.dry_run]
+type = ["boolean", "null"]
+description = "Optional dry-run override."
+
+[[tools]]
+name = "media_status"
+description = "Inspect media feed cursors, daily CAS budget usage, open triage backlog, and calibration metrics."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+
+[[tools]]
+name = "media_feedback"
+description = "Record human triage feedback (accepted|landed|rejected|deferred) for a media proposal and update calibration (privileged callers only)."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["proposal_id", "outcome"]
+
+[tools.parameters.properties.proposal_id]
+type = "string"
+description = "Target media_proposal Store node ID."
+
+[tools.parameters.properties.outcome]
+type = "string"
+enum = ["accepted", "landed", "rejected", "deferred"]
+description = "Human triage outcome."
+
+[tools.parameters.properties.reason]
+type = ["string", "null"]
+enum = ["already_done", "off_topic", "too_speculative", "over_complex", "low_signal_source", "duplicate", "closed_not_planned", "other"]
+description = "Optional structured rejection reason when outcome is rejected."

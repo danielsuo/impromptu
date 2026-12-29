@@ -83,7 +83,7 @@ describe('M3-A static craft, purity, LOC, CSS token & manifest gates', () => {
       assert.doesNotMatch(src, /\b(?:innerHTML|outerHTML|insertAdjacentHTML|attachShadow|shadowRoot)\b/, `${name}.ts DOM ban`);
       assert.doesNotMatch(src, /document\.write\b|\beval\s*\(/, `${name}.ts dynamic code ban`);
       assert.doesNotMatch(src, /:\s*any\b|\bas\s+any\b|@ts-ignore|@ts-expect-error/, `${name}.ts type-escape ban`);
-      assert.doesNotMatch(src, /window\.__IMP_|plugins\//, `${name}.ts boundary purity`);
+      assert.doesNotMatch(src, /window\.__IMP_|(?:packages|plugins)\//, `${name}.ts boundary purity`);
       for (const im of src.matchAll(/from\s+['"]([^'"]+)['"]/g)) {
         const spec = im[1]!;
         assert.ok(spec.startsWith('../core/') || spec.startsWith('./'), `${name}.ts illegal import ${spec}`);
@@ -185,6 +185,27 @@ describe('M3-A static craft, purity, LOC, CSS token & manifest gates', () => {
     for (const key of Object.keys(manifest.assets)) {
       assert.ok(!key.includes('gallery') && !key.includes('fixture') && !key.includes('legacy_forms'), `forbidden prod asset ${key}`);
     }
+  });
+
+  it('styles disabled filled primary/danger <imp-button> via opaque muted --_btn-* tokens without breaking forced-colors or loading', () => {
+    const css = readFileSync(join(UI_ROOT, 'components', 'button.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    const toneIdx = css.indexOf(":scope[variant='primary'][tone='info']");
+    const dangerIdx = css.indexOf(":scope[variant='danger']");
+    const disFilledRe = /:scope\[disabled\]:is\(\[variant='primary'\],\s*\[variant='danger'\]\)\s*\{([^}]*)\}/;
+    const m = disFilledRe.exec(css);
+    assert.ok(m, 'expected :scope[disabled]:is([variant=\'primary\'], [variant=\'danger\']) rule in button.css');
+    assert.ok(m.index > toneIdx && m.index > dangerIdx, 'disabled primary/danger rule must follow primary[tone] and danger rules');
+    const body = m[1]!;
+    assert.match(body, /--_btn-bg:\s*var\(--imp-surface-3\)/);
+    assert.match(body, /--_btn-fg:\s*var\(--imp-fg-(?:subtle|muted)\)/);
+    assert.match(body, /--_btn-bd:\s*var\(--imp-border-subtle\)/);
+    assert.match(body, /--_btn-shadow:\s*none/);
+    assert.match(body, /opacity:\s*1\b/);
+    assert.doesNotMatch(body, /!important/, 'zero !important in disabled primary/danger rule');
+    assert.doesNotMatch(body, /\b(?:background-color|color|border-color)\s*:/, 'must override --_btn-* custom props so forced-colors and loading color:transparent keep winning');
+    // Verify forced-colors disabled and loading color:transparent remain intact.
+    assert.match(css, /@media\s*\(forced-colors:\s*active\)[\s\S]*?:scope\[disabled\]\s*\{[^}]*background-color:\s*ButtonFace[^}]*color:\s*GrayText[^}]*border-color:\s*GrayText/);
+    assert.match(css, /:scope\[loading\]\[data-loading-shown\]\s*\{[^}]*color:\s*transparent/);
   });
 });
 

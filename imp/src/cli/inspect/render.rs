@@ -87,7 +87,7 @@ pub(super) fn render_overview(insp: &RuntimeInspection, as_json: bool) -> Result
 }
 
 pub(super) fn render_stack(
-    resolved: &impromptu_core::stack::ResolvedStack,
+    resolved: &crate::runtime::stack::ResolvedStack,
     as_json: bool,
 ) -> Result<(), String> {
     if as_json {

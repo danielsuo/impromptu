@@ -6,22 +6,26 @@ Covers:
   PROTECTED_ROOTS parity, plus non-protected edits without forced README churn.
 - Deterministic OSS .md path allowlist (and retired docs/, todo/, TODO.md).
 - D5 dependency budget (zero package.json/lockfile/node_modules in root, ui/,
-  and plugins/*/ui/; Cargo.toml external-crate ceiling, audit set, wildcard/git
+  and packages/*/ui/; Cargo.toml external-crate ceiling, audit set, wildcard/git
   rejection, and direct non-workspace member dependency rejection).
-- Structural drift checks: ARCHITECTURE.md & plugins/README.md 1:1 workspace
+- Structural drift checks: ARCHITECTURE.md & packages/README.md 1:1 workspace
   crate inventory, stale kernel claims, dead host/src/ & retired docs//todo/
   refs, broken specs/*.md/markdown-link/backticked in-repo paths, and D6
   generated-doc / skill / budget / SameSite parity.
 """
 
+import base64
 from collections.abc import Mapping
 import contextlib
 import datetime
+import gzip
+import hashlib
 import importlib.util
 import io
 import json
 import os
 import pathlib
+import re
 import runpy
 import shutil
 import stat
@@ -203,7 +207,11 @@ class DoctorGatesTest(unittest.TestCase):
         (
             "[workspace]\n"
             'resolver = "2"\n'
-            'members = ["core", "imp", "plugins/*"]\n\n'
+            'members = ["core", "imp", "packages/*"]\n\n'
+            "[workspace.lints.rust]\n"
+            'unsafe_op_in_unsafe_fn = "deny"\n\n'
+            "[workspace.lints.clippy]\n"
+            'todo = "deny"\n\n'
             "[workspace.dependencies]\n"
             'impromptu_core = { path = "core" }\n'
             f"{deps}\n"
@@ -212,7 +220,7 @@ class DoctorGatesTest(unittest.TestCase):
     _write(
         ws / "core/Cargo.toml",
         '[package]\nname = "impromptu_core"\nversion = "0.1.0"\nedition ='
-        ' "2021"\n',
+        ' "2021"\n\n[lints]\nworkspace = true\n',
     )
     _write(ws / "core/src/lib.rs", "pub fn ok() {}\n")
     _write(
@@ -221,38 +229,40 @@ class DoctorGatesTest(unittest.TestCase):
     )
     _write(
         ws / "core/README.md",
-        "# core\nSee plugins/README.md, imp/README.md, src/lib.rs\n",
+        "# core\nSee packages/README.md, imp/README.md, src/lib.rs\n",
     )
     _write(
         ws / "imp/Cargo.toml",
-        '[package]\nname = "impromptu"\nversion = "0.1.0"\nedition = "2021"\n',
+        '[package]\nname = "impromptu"\nversion = "0.1.0"\nedition = "2021"\n\n'
+        "[lints]\nworkspace = true\n",
     )
     _write(ws / "imp/src/lib.rs", "pub fn run() {}\n")
     _write(
         ws / "imp/README.md",
-        "# imp\ncore/README.md plugins/README.md imp/src/lib.rs "
+        "# imp\ncore/README.md packages/README.md imp/src/lib.rs "
         "imp/src/lifecycle.rs imp/src/bin/imp.rs\n",
     )
     _write(
-        ws / "plugins/store/Cargo.toml",
+        ws / "packages/store/Cargo.toml",
         (
             '[package]\nname = "impromptu_store"\nversion = "0.1.0"\n'
             'edition = "2021"\n\n'
             "[features]\ndefault = []\n\n"
+            "[lints]\nworkspace = true\n\n"
             "[dependencies]\nserde = { workspace = true }\n"
         ),
     )
-    _write(ws / "plugins/store/src/lib.rs", "pub fn store_ok() {}\n")
-    _write(ws / "plugins/store/tests/smoke_test.rs", "#[test]\nfn ok() {}\n")
-    _write(ws / "plugins/store/README.md", "# store\n")
+    _write(ws / "packages/store/src/lib.rs", "pub fn store_ok() {}\n")
+    _write(ws / "packages/store/tests/smoke_test.rs", "#[test]\nfn ok() {}\n")
+    _write(ws / "packages/store/README.md", "# store\n")
     _write(
-        ws / "plugins/README.md",
+        ws / "packages/README.md",
         (
             "# plugins\n\n"
             "Context Event Func Source emit Plugin core::child\n"
             f"{_PLUGIN_SYMS}\n\n"
             "## 4. Current Plugin Catalog\n\n"
-            "-   **`store`** (`plugins/store/`): Fixture store plugin.\n"
+            "-   **`store`** (`packages/store/`): Fixture store plugin.\n"
         ),
     )
     _write(
@@ -262,7 +272,7 @@ class DoctorGatesTest(unittest.TestCase):
             "### Crate Inventory & Direct Workspace Dependencies\n\n"
             "-   `core/` (`impromptu_core`): Kernel.\n"
             "-   `imp/` (`impromptu`): CLI.\n"
-            "-   `plugins/store/` (`impromptu_store`): Store.\n"
+            "-   `packages/store/` (`impromptu_store`): Store.\n"
         ),
     )
     _write(ws / "README.md", "# Fixture\nSee `specs/README.md`.\n")
@@ -271,27 +281,27 @@ class DoctorGatesTest(unittest.TestCase):
         (
             "# AGENTS\n"
             "Context Event Func Source emit Plugin Node Edge StoreEvent\n"
-            "`core/` `imp/` `plugins/store/` `verifiers/`\n"
+            "`core/` `imp/` `packages/store/` `verifiers/`\n"
             "IMPROMPTU_OWNER_APPROVED_CORE impromptu_core impromptu_store "
             "*Plugin\n"
-            "plugins/flywheel/skills/flywheel/SKILL.md "
+            "packages/flywheel/skills/flywheel/SKILL.md "
             "verifiers/doctor.sh verifiers/pre_push_audit.sh\n"
         ),
     )
     _write(
-        ws / "plugins/flywheel/skills/flywheel/SKILL.md",
+        ws / "packages/flywheel/skills/flywheel/SKILL.md",
         (
             "---\nname: flywheel\ndescription: Fixture skill.\n---\n"
             "Context Event Func Source emit Plugin Node Edge StoreEvent\n"
-            "`core/` `imp/` `plugins/store/` `verifiers/`\n"
+            "`core/` `imp/` `packages/store/` `verifiers/`\n"
         ),
     )
     _write(
-        ws / "plugins/flywheel/skills/flywheel/references/ui-architecture.md",
+        ws / "packages/flywheel/skills/flywheel/references/ui-architecture.md",
         "# UI Architecture\n",
     )
     _write(
-        ws / "plugins/flywheel/skills/flywheel/references/ui-feature-map.md",
+        ws / "packages/flywheel/skills/flywheel/references/ui-feature-map.md",
         "# Feature Map\nui/theme/ ui/core/ ui/components/ ui/static/"
         " ui/skills/\n",
     )
@@ -324,6 +334,7 @@ class DoctorGatesTest(unittest.TestCase):
       extra_args: tuple[str, ...] = (),
       extra_env: dict[str, str] | None = None,
       path_override: str | None = None,
+      strict: bool = True,
   ) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     for key in (
@@ -346,16 +357,17 @@ class DoctorGatesTest(unittest.TestCase):
     )
     if extra_env:
       env.update(extra_env)
+    cmd = [
+        "bash",
+        str(self.vdir / "doctor.sh"),
+        "--root",
+        str(root or self.ws),
+    ]
+    if strict:
+      cmd.append("--strict")
+    cmd.extend(["--skip-build-fe", *extra_args])
     return subprocess.run(
-        [
-            "bash",
-            str(self.vdir / "doctor.sh"),
-            "--root",
-            str(root or self.ws),
-            "--strict",
-            "--skip-build-fe",
-            *extra_args,
-        ],
+        cmd,
         env=env,
         capture_output=True,
         text=True,
@@ -768,7 +780,7 @@ class DoctorGatesTest(unittest.TestCase):
             path_override=jj_path,
             extra_env={
                 "FAKE_JJ_OUT": (
-                    "R sub/repo/{imp/src/old.rs => plugins/store/src/new.rs}\\n"
+                    "R sub/repo/{imp/src/old.rs => packages/store/src/new.rs}\\n"
                 )
             },
         ),
@@ -778,7 +790,7 @@ class DoctorGatesTest(unittest.TestCase):
     # mixed core/+imp/, non-"1" values, or failing jj exits).
     for imp_out in (
         "M imp/src/lib.rs\\n",
-        "R sub/repo/{imp/src/old.rs => plugins/store/src/new.rs}\\n",
+        "R sub/repo/{imp/src/old.rs => packages/store/src/new.rs}\\n",
     ):
       imp_ok = self._run_doctor(
           root=nested,
@@ -866,7 +878,7 @@ class DoctorGatesTest(unittest.TestCase):
         self._run_doctor(
             root=nested,
             path_override=jj_path,
-            extra_env={"FAKE_JJ_OUT": "M plugins/store/src/lib.rs\\n"},
+            extra_env={"FAKE_JJ_OUT": "M packages/store/src/lib.rs\\n"},
         )
     )
 
@@ -906,9 +918,9 @@ class DoctorGatesTest(unittest.TestCase):
     # Clean working copy passes even when only root() is immutable.
     self._assert_pass(self._run_doctor())
 
-    # Plugin edit passes without touching plugins/ or plugins/store/ README.md.
+    # Plugin edit passes without touching plugins/ or packages/store/ README.md.
     _write(
-        self.ws / "plugins/store/src/lib.rs", "pub fn store_ok() -> u8 { 1 }\n"
+        self.ws / "packages/store/src/lib.rs", "pub fn store_ok() -> u8 { 1 }\n"
     )
     self._assert_pass(self._run_doctor())
 
@@ -994,7 +1006,7 @@ class DoctorGatesTest(unittest.TestCase):
     )
 
     _write(
-        self.ws / "plugins/store/src/lib.rs", "pub fn store_ok() -> u8 { 1 }\n"
+        self.ws / "packages/store/src/lib.rs", "pub fn store_ok() -> u8 { 1 }\n"
     )
     self._assert_pass(self._run_doctor())
 
@@ -1030,7 +1042,7 @@ class DoctorGatesTest(unittest.TestCase):
     )
     _write(self.ws / "skills/demo/references/guide.md", "# Guide\n")
     _write(self.ws / "skills/README.md", "# Skills\n\n- `demo/`: Demo.\n")
-    _write(self.ws / "plugins/store/SPEC.md", "# Store Spec\n")
+    _write(self.ws / "packages/store/SPEC.md", "# Store Spec\n")
     _write(
         self.ws / "mobile/README.md",
         "# Mobile\n\nOutputs: `mobile/dist/` and `mobile/www/`.\n",
@@ -1041,7 +1053,7 @@ class DoctorGatesTest(unittest.TestCase):
 
     for bad in (
         "NOTES.md",
-        "plugins/store/NOTES.md",
+        "packages/store/NOTES.md",
         "specs/Bad_Name.md",
         "ui/scratch.markdown",
         "mobile/NOTES.md",
@@ -1065,7 +1077,7 @@ class DoctorGatesTest(unittest.TestCase):
     for npm_rel in (
         "package.json",
         "ui/package.json",
-        "plugins/store/ui/package.json",
+        "packages/store/ui/package.json",
         "ui/pnpm-lock.yaml",
     ):
       p = self.ws / npm_rel
@@ -1075,7 +1087,7 @@ class DoctorGatesTest(unittest.TestCase):
           self._run_doctor(extra_args=("--ui-only",)), "[dep-budget]"
       )
       p.unlink()
-    shutil.rmtree(self.ws / "plugins/store/ui", ignore_errors=True)
+    shutil.rmtree(self.ws / "packages/store/ui", ignore_errors=True)
 
     nm = self.ws / "ui/node_modules"
     nm.mkdir(parents=True)
@@ -1088,11 +1100,13 @@ class DoctorGatesTest(unittest.TestCase):
     extra = "".join(
         f'{c} = "0.1"\n'
         for c in (
+            "aes-gcm",
             "chacha20poly1305",
             "futures-util",
             "hkdf",
             "hmac",
             "image",
+            "p256",
             "tokio-tungstenite",
             "zeroize",
             "leftpad",
@@ -1100,7 +1114,7 @@ class DoctorGatesTest(unittest.TestCase):
     )
     _write(self.ws / "Cargo.toml", orig_cargo + extra)
     res = self._run_doctor()
-    self._assert_fail(res, "exceeds ceiling 49")
+    self._assert_fail(res, "exceeds ceiling 51")
     self._assert_fail(res, "unaudited external crate(s)")
 
     _write(
@@ -1118,55 +1132,55 @@ class DoctorGatesTest(unittest.TestCase):
     self._assert_fail(self._run_doctor(), "`git` source")
     _write(self.ws / "Cargo.toml", orig_cargo)
 
-    orig_store = (self.ws / "plugins/store/Cargo.toml").read_text(
+    orig_store = (self.ws / "packages/store/Cargo.toml").read_text(
         encoding="utf-8"
     )
-    _write(self.ws / "plugins/store/Cargo.toml", orig_store + 'rand = "0.8"\n')
+    _write(self.ws / "packages/store/Cargo.toml", orig_store + 'rand = "0.8"\n')
     self._assert_fail(
         self._run_doctor(), "unaudited direct non-workspace dependency `rand`"
     )
-    _write(self.ws / "plugins/store/Cargo.toml", orig_store)
+    _write(self.ws / "packages/store/Cargo.toml", orig_store)
 
   def test_raw_native_select_forbidden_outside_imp_select(self) -> None:
     fmap = (
         self.ws
-        / "plugins/flywheel/skills/flywheel/references/ui-feature-map.md"
+        / "packages/flywheel/skills/flywheel/references/ui-feature-map.md"
     )
-    _write(fmap, fmap.read_text(encoding="utf-8") + "plugins/store/ui/\n")
+    _write(fmap, fmap.read_text(encoding="utf-8") + "packages/store/ui/\n")
     # Allowed: <imp-select>, comments mentioning <select>, and test files.
     _write(
-        self.ws / "plugins/store/ui/ok.ts",
+        self.ws / "packages/store/ui/ok.ts",
         "// never use <select>\n/* createElement('select') */\n"
         "export type Option = { value: string };\n"
         "export type Opts = Array<Option>;\n"
         "export const mk = (d: Document) => d.createElement('imp-select');\n",
     )
     _write(
-        self.ws / "plugins/store/ui/tests/ok_cdp.test.ts",
+        self.ws / "packages/store/ui/tests/ok_cdp.test.ts",
         "export const s = document.createElement('select');\n",
     )
     self._assert_pass(self._run_doctor())
 
     for rel, snippet in (
         (
-            "plugins/store/ui/bad.ts",
+            "packages/store/ui/bad.ts",
             "export const s = doc.createElement('select');\n",
         ),
         (
-            "plugins/store/ui/bad.ts",
+            "packages/store/ui/bad.ts",
             "export const o = doc.createElement('option');\n",
         ),
         (
-            "plugins/store/ui/bad.ts",
+            "packages/store/ui/bad.ts",
             "export const s = el(doc, 'select', 'cls');\n",
         ),
-        ("plugins/store/ui/bad.ts", "export const o = new Option('A', 'a');\n"),
+        ("packages/store/ui/bad.ts", "export const o = new Option('A', 'a');\n"),
         (
             "ui/components/bad.ts",
             'export const h = `<select name="x"></select>`;\n',
         ),
         (
-            "plugins/store/ui/bad.html",
+            "packages/store/ui/bad.html",
             "<div><select><option>A</option></select></div>\n",
         ),
     ):
@@ -1183,12 +1197,12 @@ class DoctorGatesTest(unittest.TestCase):
   def test_retired_widget_frame_guard_and_frame_csp(self) -> None:
     fmap = (
         self.ws
-        / "plugins/flywheel/skills/flywheel/references/ui-feature-map.md"
+        / "packages/flywheel/skills/flywheel/references/ui-feature-map.md"
     )
     _write(
         fmap,
         fmap.read_text(encoding="utf-8")
-        + "plugins/store/ui/\nplugins/workbench/ui/\n",
+        + "packages/store/ui/\npackages/workbench/ui/\n",
     )
     good_frame = (
         'pub(crate) const HOST_CORE_PREFIX: &str = "ui/core/host/";\n'
@@ -1222,15 +1236,15 @@ class DoctorGatesTest(unittest.TestCase):
         'pub const G: &str = "window.IMP_WIDGET";\n',
     )
     _write(
-        self.ws / "plugins/workbench/ui/tests/ios_shell_warm.test.ts",
+        self.ws / "packages/workbench/ui/tests/ios_shell_warm.test.ts",
         "export const denied = ['/widget_frame'];\n",
     )
     _write(
-        self.ws / "plugins/workbench/ui/tests/ok_cdp.test.ts",
+        self.ws / "packages/workbench/ui/tests/ok_cdp.test.ts",
         "export const ok = true;\n",
     )
     _write(
-        self.ws / "plugins/store/ui/tests/ok_cdp.test.ts",
+        self.ws / "packages/store/ui/tests/ok_cdp.test.ts",
         "export const ok = true;\n",
     )
     _write(
@@ -1266,27 +1280,27 @@ class DoctorGatesTest(unittest.TestCase):
             "window.IMP_WIDGET",
         ),
         (
-            "plugins/store/src/bad.rs",
+            "packages/store/src/bad.rs",
             'pub const P: &str = "/widget_frame/foo";\n',
             "/widget_frame",
         ),
         (
-            "plugins/store/src/bad.rs",
+            "packages/store/src/bad.rs",
             "pub fn handle_widget_frame() {}\n",
             "handle_widget_frame",
         ),
         (
-            "plugins/store/ui/bad.ts",
+            "packages/store/ui/bad.ts",
             "export const w = (window as unknown) && 'window.IMP_WIDGET';\n",
             "window.IMP_WIDGET",
         ),
         (
-            "plugins/flywheel/skills/flywheel/references/ui-architecture.md",
+            "packages/flywheel/skills/flywheel/references/ui-architecture.md",
             "# UI Architecture\nUses `WIDGET_FRAME_HTML`.\n",
             "WIDGET_FRAME_HTML",
         ),
         (
-            "plugins/workbench/ui/tests/ios_shell_warm.test.ts",
+            "packages/workbench/ui/tests/ios_shell_warm.test.ts",
             "export const bad = 'WIDGET_FRAME_HTML';\n",
             "WIDGET_FRAME_HTML",
         ),
@@ -1333,35 +1347,35 @@ class DoctorGatesTest(unittest.TestCase):
   def test_workbench_page_isolation_gate(self) -> None:
     fmap = (
         self.ws
-        / "plugins/flywheel/skills/flywheel/references/ui-feature-map.md"
+        / "packages/flywheel/skills/flywheel/references/ui-feature-map.md"
     )
     _write(
         fmap,
         fmap.read_text(encoding="utf-8")
-        + "plugins/store/ui/\nplugins/workbench/ui/\n",
+        + "packages/store/ui/\npackages/workbench/ui/\n",
     )
     _write(
-        self.ws / "plugins/workbench/ui/tests/ok_cdp.test.ts",
+        self.ws / "packages/workbench/ui/tests/ok_cdp.test.ts",
         "export const WORKBENCH_VIEW_IDS = ['chat'];\n"
         "export const W = 'swarm.feed';\n",
     )
     _write(
-        self.ws / "plugins/store/ui/tests/ok_cdp.test.ts",
+        self.ws / "packages/store/ui/tests/ok_cdp.test.ts",
         "export const ok = true;\n",
     )
     _write(
-        self.ws / "plugins/workbench/ui/index.ts",
+        self.ws / "packages/workbench/ui/index.ts",
         "export function registerWidgets(): void {}\n",
     )
     _write(
-        self.ws / "plugins/workbench/ui/dist/index.js",
-        "// Code generated by tsc from plugins/workbench/ui/index.ts."
+        self.ws / "packages/workbench/ui/dist/index.js",
+        "// Code generated by tsc from packages/workbench/ui/index.ts."
         " DO NOT EDIT.\n"
         "// @generated\n"
         "export function registerWidgets() {}\n",
     )
     _write(
-        self.ws / "plugins/workbench/plugin.toml",
+        self.ws / "packages/workbench/plugin.toml",
         'name = "workbench"\n'
         'version = "0.1.0"\n'
         "rpc_version = 1\n"
@@ -1373,9 +1387,9 @@ class DoctorGatesTest(unittest.TestCase):
         'widget = "workbench.settings"\n'
         '[[ui.chrome]]\nid = "back"\ncommand = "workbench.nav.back"\n',
     )
-    _write(self.ws / "plugins/workbench/src/lib.rs", "pub fn ok() {}\n")
+    _write(self.ws / "packages/workbench/src/lib.rs", "pub fn ok() {}\n")
     _write(
-        self.ws / "plugins/workbench/ui/layouts/default.layout.json",
+        self.ws / "packages/workbench/ui/layouts/default.layout.json",
         json.dumps({
             "document": {
                 "params": {"view": {"default": ""}},
@@ -1393,12 +1407,12 @@ class DoctorGatesTest(unittest.TestCase):
         }),
     )
     _write(
-        self.ws / "plugins/workbench/ui/offline_cache.ts",
+        self.ws / "packages/workbench/ui/offline_cache.ts",
         "export const KEYS = ['swarm.read.v1', 'swarm.feed.activeChannel',"
         " 'swarm.activeChannel', 'swarm.feed.lastReadSeq'];\n",
     )
     _write(
-        self.ws / "plugins/workbench/ui/shell.ts",
+        self.ws / "packages/workbench/ui/shell.ts",
         "const tasks: number[] = [];\n"
         "tasks.push(1);\n"
         "export const ok = (p: string, ev: string): boolean =>"
@@ -1406,12 +1420,12 @@ class DoctorGatesTest(unittest.TestCase):
         " `workbench.view.${p}` === 'workbench.view.settings';\n",
     )
     _write(
-        self.ws / "plugins/store/ui/page.ts",
+        self.ws / "packages/store/ui/page.ts",
         "export function mount(): void {}\n",
     )
     _write(
-        self.ws / "plugins/store/ui/dist/page.js",
-        "// Code generated by tsc from plugins/store/ui/page.ts. DO NOT EDIT.\n"
+        self.ws / "packages/store/ui/dist/page.js",
+        "// Code generated by tsc from packages/store/ui/page.ts. DO NOT EDIT.\n"
         "// @generated\n"
         "export function mount() {}\n",
     )
@@ -1425,57 +1439,57 @@ class DoctorGatesTest(unittest.TestCase):
         'mode = "frame"\nframe_entry = "ui/dist/page.js"\nparams = ["q"]\n'
         'filter_params = ["q"]\nslash = "ledger"\nslash_arg_param = "q"\n'
     )
-    _write(self.ws / "plugins/store/plugin.toml", store_ok)
+    _write(self.ws / "packages/store/plugin.toml", store_ok)
     self._assert_pass(self._run_doctor(extra_args=("--ui-only",)))
 
     cases = (
         (
-            "plugins/workbench/ui/bad.ts",
+            "packages/workbench/ui/bad.ts",
             "export const WORKBENCH_VIEW_IDS = ['settings'];\n",
             "WORKBENCH_VIEW_IDS",
         ),
         (
-            "plugins/workbench/src/lib.rs",
+            "packages/workbench/src/lib.rs",
             "pub enum WorkbenchView { Settings }\n",
             "enum WorkbenchView",
         ),
         (
-            "plugins/workbench/src/lib.rs",
+            "packages/workbench/src/lib.rs",
             'pub const W: &str = "swarm.feed";\n',
             "swarm.feed",
         ),
         (
-            "plugins/workbench/ui/bad.ts",
+            "packages/workbench/ui/bad.ts",
             "export const W = 'swarm.feed';\n",
             "swarm.feed",
         ),
         (
-            "plugins/workbench/ui/bad.ts",
+            "packages/workbench/ui/bad.ts",
             "export const W = 'tasks.board';\n",
             "tasks.board",
         ),
         (
-            "plugins/workbench/ui/bad.ts",
+            "packages/workbench/ui/bad.ts",
             "export const W = 'flywheel.dashboard';\n",
             "flywheel.dashboard",
         ),
         (
-            "plugins/workbench/ui/bad.ts",
+            "packages/workbench/ui/bad.ts",
             "export const W = 'models.quota';\n",
             "models.quota",
         ),
         (
-            "plugins/workbench/ui/bad.ts",
+            "packages/workbench/ui/bad.ts",
             "export const f = (view: string): boolean => view === 'tasks';\n",
             "sibling view branch on `tasks`",
         ),
         (
-            "plugins/workbench/ui/bad.ts",
+            "packages/workbench/ui/bad.ts",
             "export const C = 'workbench.view.chat';\n",
             "workbench.view.chat",
         ),
         (
-            "plugins/workbench/ui/layouts/default.layout.json",
+            "packages/workbench/ui/layouts/default.layout.json",
             json.dumps({
                 "document": {
                     "params": {"view": {"default": "chat"}},
@@ -1494,28 +1508,28 @@ class DoctorGatesTest(unittest.TestCase):
             "sibling page node `chat`",
         ),
         (
-            "plugins/store/plugin.toml",
+            "packages/store/plugin.toml",
             store_ok
             + '\n[[ui.layouts]]\nid = "x"\nrequires_plugin = "tasks"\n',
             'requires_plugin = "tasks"',
         ),
         (
-            "plugins/store/plugin.toml",
+            "packages/store/plugin.toml",
             store_ok + 'requires_plugin = "tasks"\n',
             'requires_plugin = "tasks"',
         ),
         (
-            "plugins/store/plugin.toml",
+            "packages/store/plugin.toml",
             store_ok.replace('id = "ledger"', 'id = "BadSlug"'),
             "invalid or missing `id`",
         ),
         (
-            "plugins/store/plugin.toml",
+            "packages/store/plugin.toml",
             store_ok.replace('icon = "file"\n', ""),
             "requires valid `icon` slug",
         ),
         (
-            "plugins/store/plugin.toml",
+            "packages/store/plugin.toml",
             store_ok.replace(
                 'mode = "frame"\nframe_entry = "ui/dist/page.js"',
                 'mode = "module"\nwidget = "swarm.feed"',
@@ -1523,7 +1537,7 @@ class DoctorGatesTest(unittest.TestCase):
             "must use owning plugin prefix",
         ),
         (
-            "plugins/store/plugin.toml",
+            "packages/store/plugin.toml",
             store_ok
             + '\n[[ui.pages]]\nid = "ledger"\ntitle = "Dup"\nicon = "file"\n'
             'mode = "frame"\nframe_entry = "ui/dist/page.js"\n',
@@ -1560,14 +1574,14 @@ class DoctorGatesTest(unittest.TestCase):
   def test_css_will_change_and_scope_linear_guard(self) -> None:
     fmap = (
         self.ws
-        / "plugins/flywheel/skills/flywheel/references/ui-feature-map.md"
+        / "packages/flywheel/skills/flywheel/references/ui-feature-map.md"
     )
-    _write(fmap, fmap.read_text(encoding="utf-8") + "plugins/store/ui/\n")
+    _write(fmap, fmap.read_text(encoding="utf-8") + "packages/store/ui/\n")
     _write(
-        self.ws / "plugins/store/ui/tests/ok_cdp.test.ts",
+        self.ws / "packages/store/ui/tests/ok_cdp.test.ts",
         "export const ok = true;\n",
     )
-    css = self.ws / "plugins/store/ui/store.css"
+    css = self.ws / "packages/store/ui/store.css"
     # Large selector + declaration block without will-change stays fast (no
     # O(selector * body) regex backtracking) and allows transient/auto rules.
     big_sel = ", ".join(f".tok-{i}" for i in range(400))
@@ -1599,14 +1613,14 @@ class DoctorGatesTest(unittest.TestCase):
   def test_css_density_budget_gate(self) -> None:
     fmap = (
         self.ws
-        / "plugins/flywheel/skills/flywheel/references/ui-feature-map.md"
+        / "packages/flywheel/skills/flywheel/references/ui-feature-map.md"
     )
-    _write(fmap, fmap.read_text(encoding="utf-8") + "plugins/store/ui/\n")
+    _write(fmap, fmap.read_text(encoding="utf-8") + "packages/store/ui/\n")
     _write(
-        self.ws / "plugins/store/ui/tests/ok_cdp.test.ts",
+        self.ws / "packages/store/ui/tests/ok_cdp.test.ts",
         "export const ok = true;\n",
     )
-    css = self.ws / "plugins/store/ui/store.css"
+    css = self.ws / "packages/store/ui/store.css"
     ok_css = (
         ".st-row { min-block-size: var(--imp-control-md); font-size: 11px; }\n"
         ".st-badge { block-size: 22px; }\n"
@@ -1662,14 +1676,14 @@ class DoctorGatesTest(unittest.TestCase):
   def test_scroll_contract_gate(self) -> None:
     fmap = (
         self.ws
-        / "plugins/flywheel/skills/flywheel/references/ui-feature-map.md"
+        / "packages/flywheel/skills/flywheel/references/ui-feature-map.md"
     )
-    _write(fmap, fmap.read_text(encoding="utf-8") + "plugins/store/ui/\n")
+    _write(fmap, fmap.read_text(encoding="utf-8") + "packages/store/ui/\n")
     _write(
-        self.ws / "plugins/store/ui/tests/ok_cdp.test.ts",
+        self.ws / "packages/store/ui/tests/ok_cdp.test.ts",
         "export const ok = true;\n",
     )
-    css = self.ws / "plugins/store/ui/store.css"
+    css = self.ws / "packages/store/ui/store.css"
     ok_css = (
         "@layer widgets {\n"
         "  .st-scroll { overflow-y: auto; overflow-x: hidden;"
@@ -1836,16 +1850,16 @@ class DoctorGatesTest(unittest.TestCase):
   def test_ui_primitive_drift_gate_and_legacy_ratchet(self) -> None:
     fmap = (
         self.ws
-        / "plugins/flywheel/skills/flywheel/references/ui-feature-map.md"
+        / "packages/flywheel/skills/flywheel/references/ui-feature-map.md"
     )
     _write(
         fmap,
         fmap.read_text(encoding="utf-8")
-        + "plugins/store/ui/\nplugins/swarm/ui/\nplugins/workbench/ui/\n",
+        + "packages/store/ui/\npackages/swarm/ui/\npackages/workbench/ui/\n",
     )
     for plug in ("store", "swarm", "workbench"):
       _write(
-          self.ws / f"plugins/{plug}/ui/tests/ok_cdp.test.ts",
+          self.ws / f"packages/{plug}/ui/tests/ok_cdp.test.ts",
           "export const s = document.createElement('select');\n"
           "export const d = document.createElement('dialog');\n"
           "window.alert('test only');\n"
@@ -1870,13 +1884,13 @@ class DoctorGatesTest(unittest.TestCase):
         ".imp-dialog { position: fixed; inset: 0; }\n",
     )
     _write(
-        self.ws / "plugins/store/ui/dist/ignored.js",
-        "// Code generated by tsc from plugins/store/ui/ok.ts. DO NOT EDIT.\n"
+        self.ws / "packages/store/ui/dist/ignored.js",
+        "// Code generated by tsc from packages/store/ui/ok.ts. DO NOT EDIT.\n"
         "// @generated\n"
         "export const ok = () => window.confirm('ignored dist');\n",
     )
     _write(
-        self.ws / "plugins/store/ui/dist/ignored.css",
+        self.ws / "packages/store/ui/dist/ignored.css",
         ".ignored-dist { position: fixed; inset: 0; }\n",
     )
     ok_ts = (
@@ -1916,8 +1930,8 @@ class DoctorGatesTest(unittest.TestCase):
         "@keyframes st-pulse { from { opacity: 0.5; } to { opacity: 1; } }\n"
         ".st-dot { animation: st-pulse 1.4s ease-in-out infinite; }\n"
     )
-    ts_path = self.ws / "plugins/store/ui/ok.ts"
-    css_path = self.ws / "plugins/store/ui/store.css"
+    ts_path = self.ws / "packages/store/ui/ok.ts"
+    css_path = self.ws / "packages/store/ui/store.css"
     _write(ts_path, ok_ts)
     _write(css_path, ok_css)
     for args in (
@@ -2021,7 +2035,7 @@ class DoctorGatesTest(unittest.TestCase):
             "> 250ms",
         ),
     )
-    bad_ts = self.ws / "plugins/store/ui/drift.ts"
+    bad_ts = self.ws / "packages/store/ui/drift.ts"
     for snippet, needle in ts_bad_cases:
       with self.subTest(ts_needle=needle, snippet=snippet.splitlines()[0]):
         _write(bad_ts, snippet)
@@ -2112,11 +2126,11 @@ class DoctorGatesTest(unittest.TestCase):
 
     # Strictly downward-only legacy allowlist + stale-file fail-closed check
     # (activated when specs/visual-style.md marks the canonical UI repo).
-    rx_ts = self.ws / "plugins/swarm/ui/reactions.ts"
-    rx_css = self.ws / "plugins/swarm/ui/reactions.css"
-    fb_ts = self.ws / "plugins/workbench/ui/feedback.ts"
-    ob_ts = self.ws / "plugins/workbench/ui/omnibox.ts"
-    ob_css = self.ws / "plugins/workbench/ui/omnibox.css"
+    rx_ts = self.ws / "packages/swarm/ui/reactions.ts"
+    rx_css = self.ws / "packages/swarm/ui/reactions.css"
+    fb_ts = self.ws / "packages/workbench/ui/feedback.ts"
+    ob_ts = self.ws / "packages/workbench/ui/omnibox.ts"
+    ob_css = self.ws / "packages/workbench/ui/omnibox.css"
     _write(
         self.ws / "specs/visual-style.md",
         "---\ntitle: Visual Style\nstatus: active\n"
@@ -2167,10 +2181,10 @@ class DoctorGatesTest(unittest.TestCase):
     res_drained = self._run_doctor(extra_args=("--ui-only", "--skip-build-fe"))
     self._assert_fail(res_drained, "[ui-primitive-drift]")
     for rel in (
-        "plugins/swarm/ui/reactions.ts",
-        "plugins/swarm/ui/reactions.css",
-        "plugins/workbench/ui/omnibox.ts",
-        "plugins/workbench/ui/omnibox.css",
+        "packages/swarm/ui/reactions.ts",
+        "packages/swarm/ui/reactions.css",
+        "packages/workbench/ui/omnibox.ts",
+        "packages/workbench/ui/omnibox.css",
     ):
       self._assert_fail(res_drained, rel)
     for drained in (rx_ts, rx_css, ob_ts, ob_css):
@@ -2204,16 +2218,16 @@ class DoctorGatesTest(unittest.TestCase):
   def test_ui_interaction_contract_gate(self) -> None:
     fmap = (
         self.ws
-        / "plugins/flywheel/skills/flywheel/references/ui-feature-map.md"
+        / "packages/flywheel/skills/flywheel/references/ui-feature-map.md"
     )
     _write(
         fmap,
         fmap.read_text(encoding="utf-8")
-        + "plugins/store/ui/\nplugins/swarm/ui/\n",
+        + "packages/store/ui/\npackages/swarm/ui/\n",
     )
     # Tests, dist, and ui/components internals are ignored.
     _write(
-        self.ws / "plugins/store/ui/tests/ok_cdp.test.ts",
+        self.ws / "packages/store/ui/tests/ok_cdp.test.ts",
         "export function t(d: Document, a: HTMLElement): void {\n"
         "  const m = d.createElement('imp-menu');\n"
         "  (m as unknown as { show(x: HTMLElement): void }).show(a);\n"
@@ -2221,12 +2235,12 @@ class DoctorGatesTest(unittest.TestCase):
         "}\n",
     )
     _write(
-        self.ws / "plugins/swarm/ui/tests/ok_cdp.test.ts",
+        self.ws / "packages/swarm/ui/tests/ok_cdp.test.ts",
         "export const ok = true;\n",
     )
     _write(
-        self.ws / "plugins/store/ui/dist/ignored.js",
-        "// Code generated by tsc from plugins/store/ui/ok.ts. DO NOT EDIT.\n"
+        self.ws / "packages/store/ui/dist/ignored.js",
+        "// Code generated by tsc from packages/store/ui/ok.ts. DO NOT EDIT.\n"
         "// @generated\n"
         "export const f = (d, a) => { const m = d.createElement('imp-menu');"
         " m.show(a); };\n",
@@ -2271,7 +2285,7 @@ class DoctorGatesTest(unittest.TestCase):
         "  btn.setAttribute('aria-expanded', 'false');\n"
         "}\n"
     )
-    ts_path = self.ws / "plugins/store/ui/ok.ts"
+    ts_path = self.ws / "packages/store/ui/ok.ts"
     _write(ts_path, ok_ts)
     for args in (
         ("--ui-only", "--skip-build-fe"),
@@ -2377,8 +2391,8 @@ class DoctorGatesTest(unittest.TestCase):
     # Zero legacy baseline: formerly allowlisted swarm row-menu modules fail
     # closed on even a single missing-manual-trigger call.
     for rel in (
-        "plugins/swarm/ui/agent_crud.ts",
-        "plugins/swarm/ui/channel_crud.ts",
+        "packages/swarm/ui/agent_crud.ts",
+        "packages/swarm/ui/channel_crud.ts",
     ):
       p = self.ws / rel
       _write(
@@ -2394,72 +2408,334 @@ class DoctorGatesTest(unittest.TestCase):
       self._assert_fail(res_zero, 'without `trigger="manual"`')
       p.unlink()
 
+  def test_ui_decision_card_contract_gate(self) -> None:
+    fmap = (
+        self.ws
+        / "packages/flywheel/skills/flywheel/references/ui-feature-map.md"
+    )
+    _write(
+        fmap,
+        fmap.read_text(encoding="utf-8")
+        + "packages/store/ui/\npackages/swarm/ui/\npackages/flywheel/ui/\npackages/tasks/ui/\n",
+    )
+    for plug in ("store", "swarm", "flywheel", "tasks"):
+      _write(
+          self.ws / f"packages/{plug}/ui/tests/ok_cdp.test.ts",
+          "export const ok = true;\n",
+      )
+    ok_brief = (
+        "import { setDecisionLine } from '@imp/components/decision_card.js';\n"
+        "export function render(doc: Document, host: HTMLElement): void {\n"
+        "  const card = doc.createElement('imp-decision-card');\n"
+        "  const ln = doc.createElement('span');\n"
+        "  ln.className = 'imp-decision-card-line';\n"
+        "  setDecisionLine(doc, ln, 'Why:', 'Needs review');\n"
+        "  const acts = doc.createElement('div');\n"
+        "  acts.className = 'imp-decision-card-actions';\n"
+        "  const b = doc.createElement('imp-button');\n"
+        "  b.textContent = 'Reply';\n"
+        "  acts.append(b);\n"
+        "  card.append(ln, acts);\n"
+        "  host.append(card);\n"
+        "}\n"
+    )
+    # Detail header close × iconOnly button and [hidden] empty-line toggling
+    # plus unrelated compact list rows must produce zero false positives.
+    ok_detail = (
+        "import { renderDecisionPacket } from"
+        " '@imp/components/decision_card.js';\n"
+        "const CSS = `@layer widgets {\n"
+        "  .sb-root [hidden] { display: none; }\n"
+        "  .imp-decision-card-line[hidden] { display: none; }\n"
+        "  @media (max-width: 768px) {\n"
+        "    .unrelated-compact-row .aux-badge { display: none; }\n"
+        "    .imp-decision-card-line[hidden] { display: none; }\n"
+        "  }\n"
+        "}`;\n"
+        "export function mountDetail(\n"
+        "  doc: Document, head: HTMLElement,\n"
+        "): void {\n"
+        "  void CSS;\n"
+        "  const closeB = mkBtn(doc, 'ghost', 'close', { icon: 'x', iconOnly:"
+        " true });\n"
+        "  head.append(closeB.btn);\n"
+        "  const pkt = renderDecisionPacket(doc, { why: 'Reason' });\n"
+        "  head.append(pkt);\n"
+        "}\n"
+        "declare function mkBtn(d: Document, v: string, a: string, o:"
+        " Record<string, unknown>): { btn: HTMLElement };\n"
+    )
+    # Flywheel and Tasks both adopt @imp/components/decision_card (zero legacy
+    # exemptions); still-used imp-tasks-decision-question/meta,
+    # imp-tasks-triage-key, and unrelated header rows in separate blocks with
+    # iconOnly close buttons produce zero false positives.
+    ok_fw = (
+        "import { setDecisionLine } from '@imp/components/decision_card';\n"
+        "export function renderFw(doc: Document, el: HTMLElement): void {\n"
+        "  setDecisionLine(doc, el, 'Fix:', 'Apply patch');\n"
+        "  const attActions = doc.createElement('div');\n"
+        "  attActions.className = 'fw-row-actions';\n"
+        "  const btn = doc.createElement('button');\n"
+        "  btn.textContent = 'Accept';\n"
+        "  attActions.append(btn);\n"
+        "}\n"
+        "export function renderDrawerHeader(doc: Document): HTMLElement {\n"
+        "  const attActions = doc.createElement('div');\n"
+        "  const closeBtn = mkBtn(doc, { icon: 'x', iconOnly: true });\n"
+        "  attActions.append(closeBtn.btn);\n"
+        "  return attActions;\n"
+        "}\n"
+        "declare function mkBtn(d: Document, o: Record<string, unknown>):"
+        " { btn: HTMLElement };\n"
+    )
+    ok_tasks = (
+        "import { renderDecisionPacket } from"
+        " '@imp/components/decision_card';\n"
+        "export function renderTasks(\n"
+        "  doc: Document, host: HTMLElement,\n"
+        "): void {\n"
+        "  const q = doc.createElement('div');\n"
+        "  q.className = 'imp-tasks-decision-question';\n"
+        "  const m = doc.createElement('div');\n"
+        "  m.className = 'imp-tasks-decision-meta';\n"
+        "  const k = doc.createElement('span');\n"
+        "  k.className = 'imp-tasks-triage-key';\n"
+        "  const triageActions = doc.createElement('div');\n"
+        "  triageActions.className = 'imp-tasks-triage-actions';\n"
+        "  const b = doc.createElement('imp-button');\n"
+        "  b.textContent = 'Accept';\n"
+        "  triageActions.append(b);\n"
+        "  host.append(renderDecisionPacket(doc, { why: 'Blocked' }), q, m, k,"
+        " triageActions);\n"
+        "}\n"
+    )
+    brief_p = self.ws / "packages/swarm/ui/brief.ts"
+    detail_p = self.ws / "packages/swarm/ui/brief_detail.ts"
+    fw_p = self.ws / "packages/flywheel/ui/flywheel_render.ts"
+    tasks_p = self.ws / "packages/tasks/ui/index.ts"
+    fw_css = self.ws / "packages/flywheel/ui/flywheel.css"
+    tasks_css = self.ws / "packages/tasks/ui/tasks.css"
+    other_css = self.ws / "packages/store/ui/store.css"
+    other_ts = self.ws / "packages/store/ui/other.ts"
+    _write(brief_p, ok_brief)
+    _write(detail_p, ok_detail)
+    _write(fw_p, ok_fw)
+    _write(tasks_p, ok_tasks)
+    _write(fw_css, "")
+    _write(tasks_css, "")
+    _write(
+        other_css,
+        "@media (max-width: 768px) {\n"
+        "  .compact-list-meta { display: none; }\n"
+        "  .imp-decision-card-line[hidden] { display: none; }\n"
+        "  .fw-attention-detail[hidden] { display: none; }\n"
+        "}\n",
+    )
+    _write(other_ts, "export const ok = 1;\n")
+    for args in (
+        ("--ui-only", "--skip-build-fe"),
+        ("--strict", "--skip-build-fe"),
+    ):
+      self._assert_pass(self._run_doctor(extra_args=args))
+
+    # 1. Mobile @media display:none on .imp-decision-card-line, Flywheel, and
+    # Tasks context lines fails.
+    _write(
+        other_css,
+        "@media (max-width: 768px) {\n"
+        "  .imp-decision-card-line { display: none; }\n"
+        "}\n",
+    )
+    res = self._run_doctor(extra_args=("--ui-only", "--skip-build-fe"))
+    self._assert_fail(res, "[ui-decision-card-contract]")
+    self._assert_fail(res, ".imp-decision-card-line")
+    _write(other_css, "")
+
+    _write(
+        fw_css,
+        "@media (max-width: 768px) {\n"
+        "  .fw-attention-detail { display: none; }\n"
+        "}\n",
+    )
+    res = self._run_doctor(extra_args=("--ui-only", "--skip-build-fe"))
+    self._assert_fail(res, "[ui-decision-card-contract]")
+    self._assert_fail(res, ".fw-attention-detail")
+    _write(fw_css, "")
+
+    _write(
+        tasks_css,
+        "@media (max-width: 768px) {\n"
+        "  .imp-tasks-triage-why { display: none; }\n"
+        "}\n",
+    )
+    res = self._run_doctor(extra_args=("--ui-only", "--skip-build-fe"))
+    self._assert_fail(res, "[ui-decision-card-contract]")
+    self._assert_fail(res, ".imp-tasks-triage-why")
+    _write(tasks_css, "")
+
+    # 2. Inline CSS template hiding .sb-main [data-part='subtitle'] on mobile.
+    _write(
+        detail_p,
+        ok_detail.replace(
+            ".unrelated-compact-row .aux-badge { display: none; }",
+            ".sb-main [data-part='subtitle'] { display: none; }",
+        ),
+    )
+    res = self._run_doctor(extra_args=("--ui-only", "--skip-build-fe"))
+    self._assert_fail(res, "[ui-decision-card-contract]")
+    self._assert_fail(res, "[data-part='subtitle']")
+    _write(detail_p, ok_detail)
+
+    # 3. Unlabeled iconOnly buttons in Brief, Flywheel, and Tasks
+    # decision/triage action bars fail.
+    _write(
+        brief_p,
+        ok_brief.replace(
+            "  const b = doc.createElement('imp-button');\n"
+            "  b.textContent = 'Reply';\n"
+            "  acts.append(b);\n",
+            "  const snz = mkBtn(doc, 'ghost', 'snooze', { icon: 'hourglass',"
+            " iconOnly: true });\n"
+            "  acts.append(snz.btn);\n",
+        ),
+    )
+    res = self._run_doctor(extra_args=("--ui-only", "--skip-build-fe"))
+    self._assert_fail(res, "[ui-decision-card-contract]")
+    self._assert_fail(res, "iconOnly")
+    _write(brief_p, ok_brief)
+
+    _write(
+        fw_p,
+        ok_fw.replace(
+            "  const btn = doc.createElement('button');\n"
+            "  btn.textContent = 'Accept';\n"
+            "  attActions.append(btn);\n",
+            "  const snz = mkBtn(doc, { icon: 'hourglass', iconOnly: true });\n"
+            "  attActions.append(snz.btn);\n",
+        ),
+    )
+    res = self._run_doctor(extra_args=("--ui-only", "--skip-build-fe"))
+    self._assert_fail(res, "[ui-decision-card-contract]")
+    self._assert_fail(res, "iconOnly")
+    _write(fw_p, ok_fw)
+
+    _write(
+        tasks_p,
+        ok_tasks.replace(
+            "  triageActions.append(b);\n",
+            "  b.setAttribute('icon-only', '');\n"
+            "  triageActions.append(b);\n",
+        ),
+    )
+    res = self._run_doctor(extra_args=("--ui-only", "--skip-build-fe"))
+    self._assert_fail(res, "[ui-decision-card-contract]")
+    self._assert_fail(res, "iconOnly")
+    _write(tasks_p, ok_tasks)
+
+    # 4. Bespoke setLabeledLine and retired Brief/Flywheel/Tasks tokens fail.
+    _write(
+        other_ts,
+        "function setLabeledLine(el: HTMLElement): void { el.hidden = true; }\n"
+        "export const bad = setLabeledLine;\n",
+    )
+    res = self._run_doctor(extra_args=("--ui-only", "--skip-build-fe"))
+    self._assert_fail(res, "[ui-decision-card-contract]")
+    self._assert_fail(res, "bespoke `setLabeledLine`")
+    _write(other_ts, "export const ok = 1;\n")
+
+    _write(
+        brief_p,
+        ok_brief + "export const legacy = '.sb-main';\n",
+    )
+    res = self._run_doctor(extra_args=("--ui-only", "--skip-build-fe"))
+    self._assert_fail(res, "[ui-decision-card-contract]")
+    self._assert_fail(res, ".sb-main")
+    _write(brief_p, ok_brief)
+
+    _write(
+        fw_p,
+        ok_fw + "export const legacyKey = 'fw-att-k';\n",
+    )
+    res = self._run_doctor(extra_args=("--ui-only", "--skip-build-fe"))
+    self._assert_fail(res, "[ui-decision-card-contract]")
+    self._assert_fail(res, "fw-att-k")
+    _write(fw_p, ok_fw)
+
+    _write(
+        tasks_p,
+        ok_tasks + "export const legacyPkt = 'imp-tasks-decision-packet';\n",
+    )
+    res = self._run_doctor(extra_args=("--ui-only", "--skip-build-fe"))
+    self._assert_fail(res, "[ui-decision-card-contract]")
+    self._assert_fail(res, "imp-tasks-decision-packet")
+    _write(tasks_p, ok_tasks)
+
   def test_crate_inventory_dead_paths_and_generated_parity(self) -> None:
     orig_arch = (self.ws / "ARCHITECTURE.md").read_text(encoding="utf-8")
     _write(
         self.ws / "ARCHITECTURE.md",
-        orig_arch + "-   `plugins/ghost/` (`impromptu_ghost`): Stale.\n",
+        orig_arch + "-   `packages/ghost/` (`impromptu_ghost`): Stale.\n",
     )
     self._assert_fail(
-        self._run_doctor(), "stale crate inventory entry `plugins/ghost/`"
+        self._run_doctor(), "stale crate inventory entry `packages/ghost/`"
     )
     _write(
         self.ws / "ARCHITECTURE.md",
         orig_arch.replace(
-            "-   `plugins/store/` (`impromptu_store`): Store.\n", ""
+            "-   `packages/store/` (`impromptu_store`): Store.\n", ""
         ),
     )
     self._assert_fail(
-        self._run_doctor(), "missing workspace crate `plugins/store/`"
+        self._run_doctor(), "missing workspace crate `packages/store/`"
     )
     _write(self.ws / "ARCHITECTURE.md", orig_arch)
 
-    orig_prm = (self.ws / "plugins/README.md").read_text(encoding="utf-8")
+    orig_prm = (self.ws / "packages/README.md").read_text(encoding="utf-8")
     _write(
-        self.ws / "plugins/README.md",
-        orig_prm + "-   **`ghost`** (`plugins/ghost/`): Stale.\n",
+        self.ws / "packages/README.md",
+        orig_prm + "-   **`ghost`** (`packages/ghost/`): Stale.\n",
     )
-    self._assert_fail(self._run_doctor(), "stale plugin crate `plugins/ghost/`")
+    self._assert_fail(self._run_doctor(), "stale plugin crate `packages/ghost/`")
     _write(
-        self.ws / "plugins/README.md",
+        self.ws / "packages/README.md",
         orig_prm.replace(
-            "-   **`store`** (`plugins/store/`): Fixture store plugin.\n",
-            "Mentions plugins/store/ in prose only.\n",
+            "-   **`store`** (`packages/store/`): Fixture store plugin.\n",
+            "Mentions packages/store/ in prose only.\n",
         ),
     )
     self._assert_fail(
-        self._run_doctor(), "missing plugin crate `plugins/store/`"
+        self._run_doctor(), "missing plugin crate `packages/store/`"
     )
-    _write(self.ws / "plugins/README.md", orig_prm + "\nUses 4 primitives.\n")
+    _write(self.ws / "packages/README.md", orig_prm + "\nUses 4 primitives.\n")
     self._assert_fail(self._run_doctor(), "stale kernel claim")
-    _write(self.ws / "plugins/README.md", orig_prm)
+    _write(self.ws / "packages/README.md", orig_prm)
 
     _write(
-        self.ws / "plugins/store/src/lib.rs",
+        self.ws / "packages/store/src/lib.rs",
         "// See host/src/plugin/manifest\npub fn store_ok() {}\n",
     )
     self._assert_fail(
         self._run_doctor(), "dead reference to deleted `host/src/`"
     )
     _write(
-        self.ws / "plugins/store/src/lib.rs",
+        self.ws / "packages/store/src/lib.rs",
         "// See todo/OLD.md\npub fn store_ok() {}\n",
     )
     self._assert_fail(
         self._run_doctor(), "reference to retired path `todo/OLD.md`"
     )
     _write(
-        self.ws / "plugins/store/src/lib.rs",
+        self.ws / "packages/store/src/lib.rs",
         "// See specs/nope.md\npub fn store_ok() {}\n",
     )
     self._assert_fail(
         self._run_doctor(), "broken spec reference `specs/nope.md`"
     )
-    _write(self.ws / "plugins/store/src/lib.rs", "pub fn store_ok() {}\n")
+    _write(self.ws / "packages/store/src/lib.rs", "pub fn store_ok() {}\n")
 
     _write(
         self.ws / "README.md",
-        "# Fixture\nSee `plugins/store/src/missing.rs`.\n",
+        "# Fixture\nSee `packages/store/src/missing.rs`.\n",
     )
     self._assert_fail(self._run_doctor(), "does not exist on disk")
     _write(self.ws / "README.md", "# Fixture\nSee [bad](missing.md).\n")
@@ -2613,6 +2889,176 @@ class DoctorGatesTest(unittest.TestCase):
         " bytes",
     )
 
+  def test_disk_only_ui_skill_exempt_from_bundling(self) -> None:
+    """#11i keeps DISK_ONLY_UI_SKILLS out of BUNDLED_UI_SKILLS but indexed."""
+    _write(
+        self.ws / "ui/skills/alpha/SKILL.md",
+        "---\nname: alpha\ndescription: A.\n---\n",
+    )
+    _write(
+        self.ws / "ui/skills/design-ui/SKILL.md",
+        "---\nname: design-ui\ndescription: Design UI.\n---\n",
+    )
+    _write(
+        self.ws / "ui/skills/design-ui/references/purposes/example.md",
+        "# Example\n",
+    )
+    _write(
+        self.ws / "ui/src/api_skills.rs",
+        'const BUNDLED: &[&str] = &["ui/skills/alpha/SKILL.md"];\n',
+    )
+    _write(
+        self.ws / "skills/README.md",
+        "# Skills\nSee the 1 bundled UI skills (`alpha`).\n",
+    )
+    _write(self.ws / "ui/README.md", "# UI\n`alpha`\n")
+    missing = self._run_doctor(extra_args=("--ui-only",))
+    self._assert_fail(missing, "missing disk-only UI skill `design-ui`")
+    self.assertNotIn(
+        "claims 1 bundled UI skills", missing.stdout + missing.stderr
+    )
+
+    _write(
+        self.ws / "skills/README.md",
+        "# Skills\nSee the 1 bundled UI skill (`alpha`) plus `design-ui`.\n",
+    )
+    _write(self.ws / "ui/README.md", "# UI\n`alpha`, `design-ui`\n")
+    # #[cfg(test)] refs to retired/disk-only paths must not false-positive.
+    _write(
+        self.ws / "ui/src/api_skills.rs",
+        (
+            'const BUNDLED: &[&str] = &["ui/skills/alpha/SKILL.md"];\n'
+            "#[cfg(test)]\n"
+            "mod tests {\n"
+            '    const OLD: &str = "ui/skills/ui-craft/SKILL.md";\n'
+            "}\n"
+        ),
+    )
+    self._assert_pass(self._run_doctor(extra_args=("--ui-only",)))
+
+    # Ungated BUNDLED_UI_SKILLS check catches missing registration and
+    # string-literal registration of disk-only skills without legacy files.
+    _write(
+        self.ws / "ui/src/api_skills.rs",
+        'const BUNDLED: &[&str] = &["ui/skills/design-ui/SKILL.md"];\n',
+    )
+    reg_res = self._run_doctor(extra_args=("--ui-only",))
+    self._assert_fail(
+        reg_res,
+        "shipped UI skill `ui/skills/alpha/SKILL.md` is not registered in"
+        " BUNDLED_UI_SKILLS",
+    )
+    self._assert_fail(
+        reg_res,
+        "disk-only UI skill `ui/skills/design-ui/SKILL.md` must not be"
+        " compiled into ui/src/api_skills.rs",
+    )
+
+    _write(
+        self.ws / "ui/src/api_skills.rs",
+        (
+            'const BUNDLED: &[&str] = &["ui/skills/alpha/SKILL.md"];\n'
+            'const BAD: &str = include_str!("../skills/design-ui/SKILL.md");\n'
+        ),
+    )
+    self._assert_fail(
+        self._run_doctor(extra_args=("--ui-only",)),
+        "disk-only UI skill `ui/skills/design-ui/SKILL.md` must not be"
+        " compiled into ui/src/api_skills.rs",
+    )
+
+  def test_ui_skills_cem_parity_and_reverse_dead_token_gate(self) -> None:
+    """#11i checks 1:1 CEM/helper parity, retired skills, and dead v1 tokens."""
+    _write(
+        self.ws / "ui/theme/tokens.css",
+        (
+            "@property --imp-radius-outer { syntax: '*'; inherits: false; }\n"
+            ":root { --imp-bg: #fff; --imp-accent-fg: #000; }\n"
+        ),
+    )
+    _write(
+        self.ws / "ui/dist/custom-elements.json",
+        json.dumps({
+            "schemaVersion": "2.1.0",
+            "modules": [
+                {
+                    "path": "ui/components/button.js",
+                    "declarations": [{"tagName": "imp-button"}],
+                },
+                {
+                    "path": "ui/components/badge.js",
+                    "declarations": [{"tagName": "imp-badge"}],
+                },
+            ],
+        }),
+    )
+    _write(self.ws / "ui/components/row_helpers.ts", "export const ok = 1;\n")
+    _write(
+        self.ws
+        / "packages/flywheel/skills/flywheel/references/ui-feature-map.md",
+        "# Feature Map\nui/theme/ ui/core/ ui/components/ ui/static/ ui/skills/"
+        " row_helpers.ts\n",
+    )
+    _write(
+        self.ws / "ui/skills/design-ui/SKILL.md",
+        "---\nname: design-ui\ndescription: Design UI.\n---\n"
+        "Use `--imp-bg`, `--imp-radius-outer`, and `<imp-button>`.\n",
+    )
+    guide = self.ws / "ui/skills/design-ui/references/components/core.md"
+    _write(
+        guide,
+        (
+            "| Component | Use |\n| --- | --- |\n"
+            "| `<imp-button>` | Actions |\n"
+            "| `<imp-badge>` | Status |\n\n"
+            "Helper: `row_helpers.ts`.\n\n"
+            "<!-- legacy-token-examples -->\n"
+            "| `--imp-on-accent` `createFeed` `data-theme=\"dark\"` |"
+            " `--imp-accent-fg` |\n"
+            "<!-- /legacy-token-examples -->\n"
+        ),
+    )
+    clean = self._run_doctor(extra_args=("--ui-only",))
+    self.assertNotIn(
+        "[ui-skills-inventory-sync]", clean.stdout + clean.stderr
+    )
+
+    # Missing CEM tag, duplicate row, missing helper, dead tokens/tags/symbols,
+    # internal linter directive, unclosed fence, and resurrected retired skill.
+    lint_dir = "disable" + "Finding"
+    _write(
+        guide,
+        (
+            f"<!-- {lint_dir}(LINE_OVER_80) -->\n"
+            "| Component | Use |\n| --- | --- |\n"
+            "| `<imp-button>` | Actions |\n"
+            "| `<imp-button>` | Dup |\n"
+            "Bad `color:\nvar(--imp-on-accent)` and `--imp-{ok,bad}-soft`"
+            " and `<imp-card>` and `createFeed` and `data-theme=\"dark\"`.\n"
+            "<!-- legacy-token-examples -->\n"
+            "| `--imp-hairline` | `--imp-bg` |\n"
+        ),
+    )
+    _write(
+        self.ws / "ui/skills/ui-craft/SKILL.md",
+        "---\nname: ui-craft\ndescription: Retired.\n---\n",
+    )
+    bad = self._run_doctor(extra_args=("--ui-only", "--verbose"))
+    for needle in (
+        "CEM component `<imp-badge>` missing table row",
+        "duplicate component guide table row for `<imp-button>`",
+        "non-CEM helper module `ui/components/row_helpers.ts` missing",
+        "unknown `--imp-*` token `--imp-on-accent`",
+        "unknown `--imp-*` token `--imp-bad-soft`",
+        "unknown `<imp-card>` tag absent from custom-elements.json",
+        "dead v1 UI symbol `createFeed`",
+        'dead v1 UI symbol `data-theme="dark"`',
+        f"forbidden internal linter directive `{lint_dir}`",
+        "unclosed `<!-- legacy-token-examples -->` fence",
+        "retired UI skill consolidated",
+    ):
+      self._assert_fail(bad, needle)
+
   def test_mobile_boundary_no_npm_and_no_cdn(self) -> None:
     _write(self.ws / "mobile/src/ok.ts", "export const ok = true;\n")
     self._assert_pass(self._run_doctor())
@@ -2634,7 +3080,7 @@ class DoctorGatesTest(unittest.TestCase):
             "import { ok } from '../../mobile/src/ok';\nexport { ok };\n",
         ),
         (
-            "plugins/store/ui/leak.ts",
+            "packages/store/ui/leak.ts",
             "import { ok } from '../../../mobile/src/ok';\nexport { ok };\n",
         ),
         (
@@ -2656,8 +3102,14 @@ class DoctorGatesTest(unittest.TestCase):
             'name = "impromptu_push_relay"\n'
             'version = "0.0.1"\n'
             'edition = "2021"\n\n'
+            "[lints]\n"
+            "workspace = true\n\n"
             "[workspace]\n"
             'resolver = "2"\n\n'
+            "[workspace.lints.rust]\n"
+            'unsafe_op_in_unsafe_fn = "deny"\n\n'
+            "[workspace.lints.clippy]\n"
+            'todo = "deny"\n\n'
             "[workspace.dependencies]\n"
             'serde = "1"\n\n'
             "[dependencies]\n"
@@ -2682,7 +3134,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         ("imp/src/leak.rs", "use impromptu_push_relay::OK;\n"),
         (
-            "plugins/store/src/leak.rs",
+            "packages/store/src/leak.rs",
             "pub fn f() -> bool { impromptu_push_relay::OK }\n",
         ),
         (
@@ -2716,7 +3168,7 @@ class DoctorGatesTest(unittest.TestCase):
     self._assert_fail(self._run_doctor(), "[push-relay-boundary]")
     _write(root_cargo, orig_root)
 
-    store_cargo = self.ws / "plugins/store/Cargo.toml"
+    store_cargo = self.ws / "packages/store/Cargo.toml"
     orig_store = store_cargo.read_text(encoding="utf-8")
     _write(
         store_cargo,
@@ -2775,7 +3227,7 @@ class DoctorGatesTest(unittest.TestCase):
     # Subtraction is always rewarded: 0 hooks or a strict subset of approved
     # hooks (e.g. after removing goal_sync / channel_policy) passes cleanly.
     _write(
-        self.ws / "plugins/store/src/policy.rs",
+        self.ws / "packages/store/src/policy.rs",
         (
             '// Func::on("comment", ["store.commit.before"], h)\n'
             "pub fn reg(ctx: &mut Context) {\n"
@@ -2794,7 +3246,7 @@ class DoctorGatesTest(unittest.TestCase):
 
     # Adding a second before-commit hook even in an approved file fails.
     _write(
-        self.ws / "plugins/store/src/policy.rs",
+        self.ws / "packages/store/src/policy.rs",
         (
             "pub fn reg(ctx: &mut Context) {\n"
             '    ctx.func(Func::on("protected_writes", '
@@ -2806,20 +3258,20 @@ class DoctorGatesTest(unittest.TestCase):
     self._assert_fail(self._run_doctor(), "[commit-before-ratchet]")
     pg = _load_path_guards_module(self.vdir / "_path_guards.py")
     cb_findings, cb_count = pg.scan_commit_before_hooks_with_stats(
-        self.ws, [self.ws / "plugins"]
+        self.ws, [self.ws / "packages"]
     )
     self.assertEqual(cb_count, 2)
     self.assertEqual(
-        cb_findings, pg.scan_commit_before_hooks(self.ws, [self.ws / "plugins"])
+        cb_findings, pg.scan_commit_before_hooks(self.ws, [self.ws / "packages"])
     )
     self.assertEqual(
         cb_count,
-        len(pg.collect_commit_before_hooks(self.ws, [self.ws / "plugins"])[0]),
+        len(pg.collect_commit_before_hooks(self.ws, [self.ws / "packages"])[0]),
     )
 
     # Adding a subprocess inside a before-commit gate module fails (Axiom 2).
     _write(
-        self.ws / "plugins/store/src/policy.rs",
+        self.ws / "packages/store/src/policy.rs",
         (
             "pub fn reg(ctx: &mut Context) {\n"
             '    ctx.func(Func::on("protected_writes", '
@@ -2829,7 +3281,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     self._assert_fail(self._run_doctor(), "[commit-before-ratchet]")
-    (self.ws / "plugins/store/src/policy.rs").unlink()
+    (self.ws / "packages/store/src/policy.rs").unlink()
 
     # Unapproved new before-commit hook (direct, const alias, wildcard) fails.
     for body in (
@@ -2856,7 +3308,7 @@ class DoctorGatesTest(unittest.TestCase):
             "}\n"
         ),
     ):
-      p = self.ws / "plugins/store/src/rogue_gate.rs"
+      p = self.ws / "packages/store/src/rogue_gate.rs"
       _write(p, body)
       self._assert_fail(self._run_doctor(), "[commit-before-ratchet]")
       p.unlink()
@@ -2864,7 +3316,7 @@ class DoctorGatesTest(unittest.TestCase):
     # Observe-only wildcard callback in plugin.toml is allowed, while a new
     # blocking `store.commit.before` callback or group is rejected.
     _write(
-        self.ws / "plugins/store/plugin.toml",
+        self.ws / "packages/store/plugin.toml",
         (
             'name = "store"\nversion = "0.1.0"\nrpc_version = 1\n'
             '[[callbacks]]\npattern = "*"\nmode = "observe"\n'
@@ -2874,7 +3326,7 @@ class DoctorGatesTest(unittest.TestCase):
     self._assert_pass(self._run_doctor())
 
     _write(
-        self.ws / "plugins/store/plugin.toml",
+        self.ws / "packages/store/plugin.toml",
         (
             'name = "store"\nversion = "0.1.0"\nrpc_version = 1\n'
             '[[callbacks]]\npattern = "store.commit.before"\n'
@@ -2882,15 +3334,15 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     self._assert_fail(self._run_doctor(), "[commit-before-ratchet]")
-    (self.ws / "plugins/store/plugin.toml").unlink()
+    (self.ws / "packages/store/plugin.toml").unlink()
 
   def test_coordination_axiom_typed_edge_writes_vs_read_compat(self) -> None:
     # Read-compat constants, match arms, DeleteEdge cleanups, message body
     # `"reply_to"` fields, canonical `"replies_to"` writes, and #[cfg(test)]
     # fixtures all pass with zero false positives.
-    orig_store_lib = (self.ws / "plugins/store/src/lib.rs").read_text()
+    orig_store_lib = (self.ws / "packages/store/src/lib.rs").read_text()
     _write(
-        self.ws / "plugins/store/src/lib.rs",
+        self.ws / "packages/store/src/lib.rs",
         (
             'const LEGACY_READ_REPLY_TO: &str = "reply_to";\n'
             "const REPLY_READ_KINDS: &[&str] = "
@@ -2933,7 +3385,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     self._assert_pass(self._run_doctor())
-    _write(self.ws / "plugins/store/src/lib.rs", orig_store_lib)
+    _write(self.ws / "packages/store/src/lib.rs", orig_store_lib)
     (self.ws / "ui/core/edges_ok.ts").unlink()
 
     # Production untyped (`None` / `""`) and retired `"reply_to"` edge writes
@@ -2982,7 +3434,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     for rel, restore in (
-        ("plugins/store/src/lib.rs", orig_store_lib),
+        ("packages/store/src/lib.rs", orig_store_lib),
         ("ui/src/bad_edge.rs", None),
     ):
       p = self.ws / rel
@@ -3028,7 +3480,7 @@ class DoctorGatesTest(unittest.TestCase):
       )
     p_ts.unlink()
     # Zero grandfathered legacy `reply_to` PutEdge writes in swarm/ui/graph.ts.
-    p_swarm_ts = self.ws / "plugins/swarm/ui/graph.ts"
+    p_swarm_ts = self.ws / "packages/swarm/ui/graph.ts"
     _write(
         p_swarm_ts,
         "export const op = { PutEdge: { src: 'a', dst: 'node:b', kind:"
@@ -3037,7 +3489,7 @@ class DoctorGatesTest(unittest.TestCase):
     self._assert_fail(
         self._run_doctor(extra_args=("--ui-only",)), "[typed-edge-writes]"
     )
-    shutil.rmtree(self.ws / "plugins/swarm")
+    shutil.rmtree(self.ws / "packages/swarm")
 
     # Closed CanonicalWriteEdgeKind and Rust GraphSchemaRegistry 1:1 parity.
     idb_p = self.ws / "ui/core/idb.ts"
@@ -3049,7 +3501,7 @@ class DoctorGatesTest(unittest.TestCase):
         " readonly kind: CanonicalWriteEdgeKind } };\nexport type CommitOp = {"
         " readonly DeleteNode: { readonly id: string } } | PutEdgeOp;\n"
     )
-    rs_schema_p = self.ws / "plugins/store/src/lib.rs"
+    rs_schema_p = self.ws / "packages/store/src/lib.rs"
     rs_schema_orig = orig_store_lib + (
         "\nimpl TypedEdge for RepliesToEdge { const KIND: &'static str ="
         ' "replies_to"; }\nimpl TypedEdge for AboutEdge { const KIND: &\'static'
@@ -3094,38 +3546,125 @@ class DoctorGatesTest(unittest.TestCase):
     _write(rs_schema_p, orig_store_lib)
 
   def test_coordination_axiom_role_prompt_budget(self) -> None:
-    # Lean role prompt (<= 60 lines / <= 800 tokens) and cos overlay pass.
-    _write(
-        self.ws / "agents/worker/AGENT.md",
-        (
-            "---\nname: worker\ndescription: Scoped task executor.\n---\n\n"
-            "# Worker\n\nExecute scoped tasks cleanly.\n"
-        ),
-    )
-    cos_body = (
-        "---\nname: cos\ndescription: Chief of Staff.\n---\n"
-        + ("- concise bullet\n" * 80)
-    )
-    _write(self.ws / "agents/cos/AGENT.md", cos_body)
-    self._assert_pass(self._run_doctor())
+    pg = _load_path_guards_module(self.vdir / "_path_guards.py")
+    self.assertEqual(pg.MAX_ROLE_PROMPT_TOKENS, 550)
+    self.assertEqual(pg.OSS_ROLE_PROMPT_OVERRIDES, {"cos": (120, 1500)})
 
-    # Exceeding 60 lines fails on role prompt.
-    over_lines = (
-        "---\nname: worker\ndescription: Bloated.\n---\n" + ("- line\n" * 60)
-    )
-    _write(self.ws / "agents/worker/AGENT.md", over_lines)
-    self._assert_fail(self._run_doctor(), "[role-prompt-budget]")
+    worker_md = self.ws / "agents/worker/AGENT.md"
+    cos_md = self.ws / "agents/cos/AGENT.md"
+    try:
+      # Exact 550-token swarm role prompt (2,200 B) and >550-token cos overlay
+      # pass, while telemetry excludes cos.
+      hdr = "---\nname: worker\ndescription: Scoped task executor.\n---\n"
+      mid = ("a" * 58 + "\n") * 35
+      last_len = 2200 - len(hdr.encode("utf-8")) - len(mid.encode("utf-8")) - 1
+      exact_boundary = hdr + mid + ("a" * last_len) + "\n"
+      self.assertEqual(len(exact_boundary.splitlines()), 40)
+      self.assertEqual(len(exact_boundary.encode("utf-8")), 2200)
+      self.assertEqual(pg.estimate_prompt_tokens(exact_boundary), 550)
+      _write(worker_md, exact_boundary)
 
-    # Few lines but exceeding 800 estimated tokens also fails.
-    over_tokens = (
-        "---\nname: worker\ndescription: Dense.\n---\n\n"
-        + ("coordination " * 300)
-        + "\n"
-    )
-    _write(self.ws / "agents/worker/AGENT.md", over_tokens)
-    self._assert_fail(self._run_doctor(), "[role-prompt-budget]")
-    (self.ws / "agents/worker/AGENT.md").unlink()
-    (self.ws / "agents/cos/AGENT.md").unlink()
+      cos_body = (
+          "---\nname: cos\ndescription: Chief of Staff.\n---\n"
+          + ("- concise persona bullet item\n" * 80)
+      )
+      self.assertGreater(len(cos_body.splitlines()), 80)
+      self.assertGreater(pg.estimate_prompt_tokens(cos_body), 550)
+      _write(cos_md, cos_body)
+
+      findings, max_lines, max_tokens = pg.scan_role_prompt_budgets(self.ws)
+      self.assertEqual(findings, [])
+      self.assertEqual(max_lines, 40)
+      self.assertEqual(max_tokens, 550)
+      self._assert_pass(self._run_doctor())
+      self._assert_pass(
+          self._run_doctor(
+              extra_args=(
+                  "--changed-only",
+                  "--files",
+                  "agents/worker/AGENT.md",
+              )
+          )
+      )
+
+      # Exceeding 60 lines without exceeding 550 tokens passes (no LOC cap).
+      many_short_lines = (
+          "---\nname: worker\ndescription: Short.\n---\n" + ("- ok\n" * 70)
+      )
+      self.assertGreater(len(many_short_lines.splitlines()), 60)
+      self.assertLessEqual(pg.estimate_prompt_tokens(many_short_lines), 550)
+      _write(worker_md, many_short_lines)
+      self._assert_pass(self._run_doctor())
+      self._assert_pass(
+          self._run_doctor(
+              extra_args=(
+                  "--changed-only",
+                  "--files",
+                  "agents/worker/AGENT.md",
+              )
+          )
+      )
+
+      # 551 estimated tokens via UTF-8 byte ceiling (2,201 B, < 800 tokens)
+      # fails, including on a pure agents/*.md --changed-only invocation.
+      over_ascii_tokens = exact_boundary[:-1] + "x\n"
+      self.assertEqual(len(over_ascii_tokens.splitlines()), 40)
+      self.assertEqual(len(over_ascii_tokens.encode("utf-8")), 2201)
+      self.assertEqual(pg.estimate_prompt_tokens(over_ascii_tokens), 551)
+      _write(worker_md, over_ascii_tokens)
+      self._assert_fail(self._run_doctor(), "[role-prompt-budget]")
+      self._assert_fail(
+          self._run_doctor(
+              extra_args=(
+                  "--changed-only",
+                  "--files",
+                  "agents/worker/AGENT.md",
+              )
+          ),
+          "[role-prompt-budget]",
+      )
+
+      # Multi-byte UTF-8 pushing ceil(bytes/4) to 551 (< 2,200 chars, < 800
+      # tokens) also fails.
+      utf8_hdr = "---\nname: worker\ndescription: UTF-8.\n---\n"
+      pad_chars = (2201 - len(utf8_hdr.encode("utf-8")) - 1) // 2
+      over_utf8_tokens = utf8_hdr + ("é" * pad_chars) + "\n"
+      if len(over_utf8_tokens.encode("utf-8")) < 2201:
+        over_utf8_tokens = over_utf8_tokens[:-1] + "a\n"
+      self.assertLess(len(over_utf8_tokens), 2200)
+      self.assertEqual(len(over_utf8_tokens.encode("utf-8")), 2201)
+      self.assertEqual(pg.estimate_prompt_tokens(over_utf8_tokens), 551)
+      _write(worker_md, over_utf8_tokens)
+      self._assert_fail(
+          self._run_doctor(
+              extra_args=(
+                  "--changed-only",
+                  "--files",
+                  "agents/worker/AGENT.md",
+              )
+          ),
+          "[role-prompt-budget]",
+      )
+
+      # Word-count branch pushing estimate_prompt_tokens to 551 while
+      # ceil(bytes/4) <= 550 also fails.
+      word_hdr = "---\nname: worker\ndescription: Dense.\n---\n"
+      extra_words = 413 - len(word_hdr.split())
+      over_word_tokens = word_hdr + (" ".join(["a"] * extra_words)) + "\n"
+      self.assertLessEqual(
+          (len(over_word_tokens.encode("utf-8")) + 3) // 4, 550
+      )
+      self.assertEqual(pg.estimate_prompt_tokens(over_word_tokens), 551)
+      _write(worker_md, over_word_tokens)
+      findings, max_lines, max_tokens = pg.scan_role_prompt_budgets(self.ws)
+      self.assertEqual(len(findings), 1)
+      self.assertEqual(findings[0][0], "role-prompt-budget")
+      self.assertGreater(max_lines, 0)
+      self.assertEqual(max_tokens, 551)
+      self._assert_fail(self._run_doctor(), "[role-prompt-budget]")
+    finally:
+      worker_md.unlink(missing_ok=True)
+      cos_md.unlink(missing_ok=True)
 
   def test_typed_edge_writes_retired_reply_to_zero_allowlist_and_aliases(
       self,
@@ -3138,64 +3677,64 @@ class DoctorGatesTest(unittest.TestCase):
       root = pathlib.Path(td)
       cases = (
           (
-              "plugins/github/src/store_sync.rs",
+              "packages/github/src/store_sync.rs",
               'fn f() { store.edge_put_kind(c, "a", &d, "reply_to"); }\n',
           ),
           (
-              "plugins/swarm/ui/graph.ts",
+              "packages/swarm/ui/graph.ts",
               (
                   "export const o = { PutEdge: { src: 'a', dst: 'node:b', "
                   "kind: 'reply_to' } };\n"
               ),
           ),
           (
-              "plugins/demo/src/case_ws.rs",
+              "packages/demo/src/case_ws.rs",
               (
                   "fn f() { CommitOp::PutEdge { actor, src, dst, "
                   'kind: Some(" REPLY_TO ".to_string()) }; }\n'
               ),
           ),
           (
-              "plugins/demo/src/json_put.rs",
+              "packages/demo/src/json_put.rs",
               (
                   'fn f() { json!({ "PutEdge": { "src": "a", "dst": "node:b", '
                   '"kind": "reply_to" } }); }\n'
               ),
           ),
           (
-              "plugins/demo/src/shorthand_let.rs",
+              "packages/demo/src/shorthand_let.rs",
               (
                   'fn f() { let kind = Some("reply_to".into()); '
                   "CommitOp::PutEdge { actor, src, dst, kind }; }\n"
               ),
           ),
           (
-              "plugins/demo/src/let_and_helper.rs",
+              "packages/demo/src/let_and_helper.rs",
               (
                   'fn f() { let k = "reply_to"; '
                   'edge_put_custom(c, "a", &d, k); }\n'
               ),
           ),
           (
-              "plugins/demo/ui/writes.ts",
+              "packages/demo/ui/writes.ts",
               (
                   "export const c = { writes: "
                   "Object.freeze(['message', 'reply_to']) };\n"
               ),
           ),
           (
-              "plugins/demo/ui/ternary_bad.ts",
+              "packages/demo/ui/ternary_bad.ts",
               (
                   "export const o = { PutEdge: { src: 'a', dst: 'node:b', "
                   "kind: x ? 'reply_to' : 'about' } };\n"
               ),
           ),
           (
-              "plugins/demo/ui/edge_put_obj.ts",
+              "packages/demo/ui/edge_put_obj.ts",
               "edge_put({ src: 'a', dst: 'node:b', kind: 'reply_to' });\n",
           ),
           (
-              "plugins/demo/ui/cross_writer.ts",
+              "packages/demo/ui/cross_writer.ts",
               (
                   "import { OLD_TS as RT } from './cross_const.js';\n"
                   "export const c = { writes: Object.freeze([RT]) };\n"
@@ -3212,15 +3751,15 @@ class DoctorGatesTest(unittest.TestCase):
       for rel, src in cases:
         _write(root / rel, src)
       _write(
-          root / "plugins/demo/ui/cross_const.ts",
+          root / "packages/demo/ui/cross_const.ts",
           "export const OLD_TS = 'reply_to' as const;\n",
       )
       _write(
-          root / "plugins/demo/src/cross_const.rs",
+          root / "packages/demo/src/cross_const.rs",
           'pub const OLD_RS: &str = "reply_to";\n',
       )
       _write(
-          root / "plugins/demo/src/shadow_ok.rs",
+          root / "packages/demo/src/shadow_ok.rs",
           (
               'const OLD_RS: &str = "replies_to";\n'
               "fn ok() { CommitOp::PutEdge { actor, src, dst, "
@@ -3228,7 +3767,7 @@ class DoctorGatesTest(unittest.TestCase):
           ),
       )
       _write(
-          root / "plugins/demo/ui/ok.ts",
+          root / "packages/demo/ui/ok.ts",
           (
               "// { PutEdge: { kind: 'reply_to' } }\n"
               "const OLD_TS = 'replies_to';\n"
@@ -3245,7 +3784,7 @@ class DoctorGatesTest(unittest.TestCase):
           ),
       )
       _write(
-          root / "plugins/demo/tests/legacy_edge.rs",
+          root / "packages/demo/tests/legacy_edge.rs",
           'fn t() { store.edge_put_kind(c, "a", &d, "reply_to"); }\n',
       )
       _write(
@@ -3257,7 +3796,7 @@ class DoctorGatesTest(unittest.TestCase):
           ),
       )
       hits = pg.scan_typed_edge_writes(
-          root, [root / "plugins", root / "ui", root / "mobile"]
+          root, [root / "packages", root / "ui", root / "mobile"]
       )
       hit_files = {loc.split(":", 1)[0] for _, loc, _ in hits}
       self.assertEqual(hit_files, {rel for rel, _ in cases}, hits)
@@ -3265,7 +3804,7 @@ class DoctorGatesTest(unittest.TestCase):
       ds_hits = pg.scan_typed_edge_writes(
           root,
           [root / "downstream"],
-          extra_const_tops=[root / "plugins"],
+          extra_const_tops=[root / "packages"],
       )
       self.assertEqual(
           [loc for _, loc, _ in ds_hits], ["downstream/src/bad.rs:2"]
@@ -3274,11 +3813,11 @@ class DoctorGatesTest(unittest.TestCase):
     # Cross-file exported const alias hard-fails doctor.sh even with
     # STRICT_ARCH=0, and --ui-only scans mobile/ production TS.
     _write(
-        self.ws / "plugins/store/src/legacy_const.rs",
+        self.ws / "packages/store/src/legacy_const.rs",
         'pub(crate) const OLD_REPLY: &str = "reply_to";\n',
     )
     _write(
-        self.ws / "plugins/store/src/legacy_writer.rs",
+        self.ws / "packages/store/src/legacy_writer.rs",
         (
             "use crate::legacy_const::OLD_REPLY as R;\n"
             "fn w() { CommitOp::PutEdge { actor, src, dst, "
@@ -3289,8 +3828,8 @@ class DoctorGatesTest(unittest.TestCase):
         self._run_doctor(extra_env={"STRICT_ARCH": "0"}),
         "[typed-edge-writes]",
     )
-    (self.ws / "plugins/store/src/legacy_writer.rs").unlink()
-    (self.ws / "plugins/store/src/legacy_const.rs").unlink()
+    (self.ws / "packages/store/src/legacy_writer.rs").unlink()
+    (self.ws / "packages/store/src/legacy_const.rs").unlink()
 
     _write(
         self.ws / "mobile/src/bad_edge.ts",
@@ -3498,27 +4037,27 @@ class DoctorGatesTest(unittest.TestCase):
     bad_cases = [
         (
             "bare_fetch",
-            "plugins/demo/ui/index.ts",
+            "packages/demo/ui/index.ts",
             "export const f = () => fetch('/api/x');\n",
         ),
         (
             "global_fetch_call",
-            "plugins/demo/ui/index.ts",
+            "packages/demo/ui/index.ts",
             "export const f = () => globalThis.fetch('/api/x');\n",
         ),
         (
             "global_fetch_bind",
-            "plugins/demo/ui/index.ts",
+            "packages/demo/ui/index.ts",
             "export const f = () => window.fetch.bind(window);\n",
         ),
         (
             "raw_local_storage",
-            "plugins/demo/ui/index.ts",
+            "packages/demo/ui/index.ts",
             "export const f = () => localStorage.getItem('k');\n",
         ),
         (
             "win_session_storage",
-            "plugins/demo/ui/index.ts",
+            "packages/demo/ui/index.ts",
             "export const f = (w: Window) => w.sessionStorage.clear();\n",
         ),
         (
@@ -3528,12 +4067,12 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "storage_bracket",
-            "plugins/demo/ui/index.ts",
+            "packages/demo/ui/index.ts",
             "export const f = () => window['localStorage'];\n",
         ),
         (
             "storage_destruct_window",
-            "plugins/demo/ui/index.ts",
+            "packages/demo/ui/index.ts",
             (
                 "export const f = () => "
                 "{ const { localStorage: s } = window; return s; };\n"
@@ -3541,7 +4080,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "storage_di_alias_bypass",
-            "plugins/demo/ui/index.ts",
+            "packages/demo/ui/index.ts",
             (
                 "export const f = () => "
                 "{ const opts = window; return opts.localStorage; };\n"
@@ -3549,17 +4088,17 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "new_event_source",
-            "plugins/demo/ui/index.ts",
+            "packages/demo/ui/index.ts",
             "export const f = () => new EventSource('/api/events');\n",
         ),
         (
             "top_level_timer",
-            "plugins/demo/ui/index.ts",
+            "packages/demo/ui/index.ts",
             "setInterval(() => {}, 1000);\n",
         ),
         (
             "top_level_iife_timer",
-            "plugins/demo/ui/index.ts",
+            "packages/demo/ui/index.ts",
             "(() => { setTimeout(() => {}, 10); })();\n",
         ),
         (
@@ -3569,7 +4108,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "top_level_unguarded_dom",
-            "plugins/demo/ui/index.ts",
+            "packages/demo/ui/index.ts",
             "const el = document.querySelector('#app');\nexport { el };\n",
         ),
         (
@@ -3579,22 +4118,22 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "cross_plugin_static",
-            "plugins/alpha/ui/index.ts",
+            "packages/alpha/ui/index.ts",
             "import { x } from '../../beta/ui/index';\nexport { x };\n",
         ),
         (
             "cross_plugin_dynamic",
-            "plugins/alpha/ui/index.ts",
+            "packages/alpha/ui/index.ts",
             "export const load = () => import('../../beta/ui/index.js');\n",
         ),
         (
             "plugin_relative_ui_escape",
-            "plugins/alpha/ui/index.ts",
+            "packages/alpha/ui/index.ts",
             "import { x } from '../../../ui/core/format';\nexport { x };\n",
         ),
         (
             "sw_outside_core",
-            "plugins/alpha/ui/cache.sw.ts",
+            "packages/alpha/ui/cache.sw.ts",
             "export const ok = 1;\n",
         ),
         (
@@ -3604,7 +4143,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "main_imports_sw_direct",
-            "plugins/alpha/ui/index.ts",
+            "packages/alpha/ui/index.ts",
             (
                 "import { registerServiceWorker } from '@imp/core/sw';\n"
                 "export { registerServiceWorker };\n"
@@ -3612,7 +4151,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "main_imports_sse_worker",
-            "plugins/alpha/ui/index.ts",
+            "packages/alpha/ui/index.ts",
             (
                 "import { createSseMuxHub } from "
                 "'@imp/core/host/sse_worker';\n"
@@ -3656,7 +4195,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "sandbox_frame_imports_host",
-            "plugins/alpha/ui/frames/widget.ts",
+            "packages/alpha/ui/frames/widget.ts",
             (
                 "import { getDefaultImpClient } from "
                 "'@imp/core/host/client';\n"
@@ -3665,7 +4204,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "sandbox_frame_suffix_imports_host",
-            "plugins/alpha/ui/card.frame.ts",
+            "packages/alpha/ui/card.frame.ts",
             (
                 "import { getPlatformAdapter } from "
                 "'@imp/core/host/platform';\n"
@@ -3674,7 +4213,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "zone_b_imports_zone_a",
-            "plugins/alpha/ui/index.ts",
+            "packages/alpha/ui/index.ts",
             (
                 "import { boot } from '../../../mobile/zone-a/main';\n"
                 "export { boot };\n"
@@ -3682,7 +4221,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "zone_b_capacitor_global",
-            "plugins/alpha/ui/index.ts",
+            "packages/alpha/ui/index.ts",
             (
                 "export const c = () => "
                 "(window as { Capacitor?: unknown }).Capacitor;\n"
@@ -3701,7 +4240,7 @@ class DoctorGatesTest(unittest.TestCase):
             "zone_a_imports_plugin",
             "mobile/src/app.ts",
             (
-                "import { x } from '../../plugins/swarm/ui/index';\n"
+                "import { x } from '../../packages/swarm/ui/index';\n"
                 "export { x };\n"
             ),
         ),
@@ -3729,7 +4268,7 @@ class DoctorGatesTest(unittest.TestCase):
     good_cases = [
         (
             "di_storage_and_client_fetch",
-            "plugins/demo/ui/index.ts",
+            "packages/demo/ui/index.ts",
             (
                 "import { getWebStorage } from '@imp/core/idb';\n"
                 "import { getDefaultImpClient } from "
@@ -3777,7 +4316,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "comments_and_strings_ignored",
-            "plugins/demo/ui/index.ts",
+            "packages/demo/ui/index.ts",
             (
                 "// fetch('/x') localStorage new EventSource('/e')\n"
                 "export const s = \"fetch('/x') sessionStorage indexedDB\";\n"
@@ -3823,7 +4362,7 @@ class DoctorGatesTest(unittest.TestCase):
 
     # Rust crate DAG: renamed alias in [target.*.dependencies] & downstream.
     (self.ws / "acme/plugins").mkdir(parents=True, exist_ok=True)
-    store_cargo = self.ws / "plugins/store/Cargo.toml"
+    store_cargo = self.ws / "packages/store/Cargo.toml"
     orig_store = store_cargo.read_text(encoding="utf-8")
     _write(
         store_cargo,
@@ -3842,6 +4381,462 @@ class DoctorGatesTest(unittest.TestCase):
     self._assert_fail(self._run_doctor(), "impromptu_flywheel")
     _write(store_cargo, orig_store)
     shutil.rmtree(self.ws / "acme")
+
+  def test_gallery_and_frame_shell_and_package_import_guards(self) -> None:
+    pg = _load_path_guards_module(self.vdir / "_path_guards.py")
+
+    # Edge case 1: gallery & frame ui/shell/ (and gallery packages/) imports
+    # are rejected while preserving existing host-core, frame, and plugin rules.
+    exact_bad_cases = [
+        (
+            "gallery_shell_webmcp",
+            "ui/gallery/harness.ts",
+            "import { start } from '../shell/webmcp_server.js';\n",
+            "`ui/gallery/` must not import `../shell/webmcp_server.js`",
+        ),
+        (
+            "gallery_shell_direct_store_boot",
+            "ui/gallery/harness.ts",
+            "import { boot } from '../shell/direct_store_boot.js';\n",
+            "`ui/gallery/` must not import `../shell/direct_store_boot.js`",
+        ),
+        (
+            "gallery_shell_boot_side_effect",
+            "ui/gallery/harness.ts",
+            "import '../shell/shell_boot.js';\n",
+            "`ui/gallery/` must not import `../shell/shell_boot.js`",
+        ),
+        (
+            "gallery_fixture_shell_nested",
+            "ui/gallery/fixtures/demo.fixture.ts",
+            "import type { S } from '../../shell/webmcp_server.js';\n",
+            "`ui/gallery/` must not import `../../shell/webmcp_server.js`",
+        ),
+        (
+            "gallery_shell_dynamic",
+            "ui/gallery/harness.ts",
+            "export const load = () => import('../shell/webmcp_server.js');\n",
+            "`ui/gallery/` must not import `../shell/webmcp_server.js`",
+        ),
+        (
+            "gallery_shell_bare",
+            "ui/gallery/harness.ts",
+            "import { start } from 'ui/shell/webmcp_server.js';\n",
+            "`ui/gallery/` must not import `ui/shell/webmcp_server.js`",
+        ),
+        (
+            "gallery_shell_alias_traversal",
+            "ui/gallery/harness.ts",
+            "import { start } from '@imp/core/../shell/webmcp_server.js';\n",
+            (
+                "`ui/gallery/` must not import"
+                " `@imp/core/../shell/webmcp_server.js`"
+            ),
+        ),
+        (
+            "gallery_packages_relative",
+            "ui/gallery/harness.ts",
+            "import { x } from '../../packages/insights/ui/index.js';\n",
+            (
+                "`ui/gallery/` must not import"
+                " `../../packages/insights/ui/index.js`"
+            ),
+        ),
+        (
+            "gallery_packages_bare",
+            "ui/gallery/harness.ts",
+            "import { x } from 'packages/media/ui/index.js';\n",
+            "`ui/gallery/` must not import `packages/media/ui/index.js`",
+        ),
+        (
+            "gallery_packages_nested_stack",
+            "ui/gallery/harness.ts",
+            "import { x } from '../../acme/packages/imp/ui/index.js';\n",
+            (
+                "`ui/gallery/` must not import"
+                " `../../acme/packages/imp/ui/index.js`"
+            ),
+        ),
+        (
+            "gallery_packages_dynamic",
+            "ui/gallery/harness.ts",
+            (
+                "export const load = () =>"
+                " import('../../packages/insights/ui/index.js');\n"
+            ),
+            (
+                "`ui/gallery/` must not import"
+                " `../../packages/insights/ui/index.js`"
+            ),
+        ),
+        (
+            "gallery_preserves_host_core",
+            "ui/gallery/harness.ts",
+            "import { getDefaultImpClient } from '@imp/core/host/client';\n",
+            "`ui/gallery/` must not import `@imp/core/host/client`",
+        ),
+        (
+            "gallery_preserves_plugins_relative",
+            "ui/gallery/harness.ts",
+            "import { x } from '../../packages/alpha/ui/index.js';\n",
+            "`ui/gallery/` must not import `../../packages/alpha/ui/index.js`",
+        ),
+        (
+            "gallery_preserves_plugins_bare",
+            "ui/gallery/harness.ts",
+            "import { x } from 'packages/alpha/ui/index.js';\n",
+            "`ui/gallery/` must not import `packages/alpha/ui/index.js`",
+        ),
+        (
+            "gallery_preserves_plugins_nested_stack",
+            "ui/gallery/harness.ts",
+            "import { x } from '../../acme/plugins/alpha/ui/index.js';\n",
+            (
+                "`ui/gallery/` must not import"
+                " `../../acme/plugins/alpha/ui/index.js`"
+            ),
+        ),
+        (
+            "frame_non_plugin_shell_webmcp",
+            "ui/frames/guest.ts",
+            "import { start } from '../shell/webmcp_server.js';\n",
+            (
+                "sandboxed frame module must not import host-only"
+                " `../shell/webmcp_server.js`"
+            ),
+        ),
+        (
+            "frame_non_plugin_shell_direct_store_boot",
+            "ui/frames/guest.ts",
+            "import { boot } from '../shell/direct_store_boot.js';\n",
+            (
+                "sandboxed frame module must not import host-only"
+                " `../shell/direct_store_boot.js`"
+            ),
+        ),
+        (
+            "frame_non_plugin_shell_boot",
+            "ui/frames/guest.ts",
+            "import '../shell/shell_boot.js';\n",
+            (
+                "sandboxed frame module must not import host-only"
+                " `../shell/shell_boot.js`"
+            ),
+        ),
+        (
+            "frame_non_plugin_shell_dynamic",
+            "ui/frames/guest.ts",
+            "export const load = () => import('../shell/webmcp_server.js');\n",
+            (
+                "sandboxed frame module must not import host-only"
+                " `../shell/webmcp_server.js`"
+            ),
+        ),
+        (
+            "frame_non_plugin_suffix_shell",
+            "ui/widget.frame.ts",
+            "import { start } from './shell/webmcp_server.js';\n",
+            (
+                "sandboxed frame module must not import host-only"
+                " `./shell/webmcp_server.js`"
+            ),
+        ),
+        (
+            "frame_downstream_dir_shell_dynamic",
+            "acme/ui/frames/guest.ts",
+            (
+                "export const load = () =>"
+                " import('../../../ui/shell/direct_store_boot.js');\n"
+            ),
+            (
+                "sandboxed frame module must not import host-only"
+                " `../../../ui/shell/direct_store_boot.js`"
+            ),
+        ),
+        (
+            "frame_downstream_suffix_shell",
+            "acme/ui/card.frame.ts",
+            "import '../../ui/shell/shell_boot.js';\n",
+            (
+                "sandboxed frame module must not import host-only"
+                " `../../ui/shell/shell_boot.js`"
+            ),
+        ),
+        (
+            "frame_plugin_bare_shell",
+            "packages/alpha/ui/frames/widget.ts",
+            "import { start } from 'ui/shell/webmcp_server.js';\n",
+            (
+                "sandboxed frame module must not import host-only"
+                " `ui/shell/webmcp_server.js`"
+            ),
+        ),
+        (
+            "frame_plugin_alias_traversal_shell",
+            "packages/alpha/ui/card.frame.ts",
+            "import { start } from '@imp/core/../shell/webmcp_server.js';\n",
+            (
+                "sandboxed frame module must not import host-only"
+                " `@imp/core/../shell/webmcp_server.js`"
+            ),
+        ),
+        (
+            "frame_preserves_host_core",
+            "ui/frames/guest.ts",
+            "import { getDefaultImpClient } from '@imp/core/host/client';\n",
+            (
+                "sandboxed frame module must not import host-only"
+                " `@imp/core/host/client`"
+            ),
+        ),
+        (
+            "frame_preserves_frame_component_relative",
+            "ui/frames/guest.ts",
+            "import { defineFrame } from '../components/frame.js';\n",
+            (
+                "sandboxed frame module must not import host-only"
+                " `../components/frame.js`"
+            ),
+        ),
+        (
+            "frame_preserves_frame_component_alias",
+            "packages/alpha/ui/frames/widget.ts",
+            "import { defineFrame } from '@imp/components/frame';\n",
+            (
+                "sandboxed frame module must not import host-only"
+                " `@imp/components/frame`"
+            ),
+        ),
+        (
+            "frame_transport_core_shell",
+            "ui/core/transports/frame.ts",
+            "import { start } from '../../shell/webmcp_server.js';\n",
+            "`ui/core/` must not import `../../shell/webmcp_server.js`",
+        ),
+    ]
+    for label, rel, src, expected_msg in exact_bad_cases:
+      with self.subTest(bad=label):
+        self.assertEqual(
+            pg.scan_ts_execution_zone(rel, src),
+            [("execution-zone", f"{rel}:1", expected_msg)],
+        )
+
+    # Plugin frame relative escape emits the frame diagnostic alongside
+    # own_ui_prefix confinement.
+    rel_plugin_frame = "packages/alpha/ui/frames/widget.ts"
+    rel_plugin_hits = pg.scan_ts_execution_zone(
+        rel_plugin_frame,
+        "import { start } from '../../../../ui/shell/webmcp_server.js';\n",
+    )
+    self.assertIn(
+        (
+            "execution-zone",
+            f"{rel_plugin_frame}:1",
+            (
+                "sandboxed frame module must not import host-only"
+                " `../../../../ui/shell/webmcp_server.js`"
+            ),
+        ),
+        rel_plugin_hits,
+    )
+    self.assertEqual(len(rel_plugin_hits), 2)
+
+    # Edge case 2: prefix precision, allowed imports, unresolved bare specifiers
+    # (target is None), and ui/shell/-internal / host-shell callers.
+    good_cases = [
+        (
+            "gallery_allowed_and_unresolved",
+            "ui/gallery/harness.ts",
+            (
+                "import { defineShell } from '../components/shell.js';\n"
+                "import '@imp/components/shell.js';\n"
+                "import '../shell.css';\n"
+                "import 'ui/shell.css';\n"
+                "import { signal } from '../core/reactive.js';\n"
+                "import type { FrameChord } from"
+                " '../core/transports/frame.js';\n"
+                "import { register } from '../core/webmcp/registry.js';\n"
+                "import { defineFrame } from '../components/frame.js';\n"
+                "import '../components/packages.js';\n"
+                "import '../my_packages/helper.js';\n"
+                "import 'external-pkg';\n"
+                "import 'packages-util/index';\n"
+                "import 'node:assert';\n"
+                "export { defineShell, signal, register, defineFrame };\n"
+                "export type { FrameChord };\n"
+            ),
+        ),
+        (
+            "frame_non_plugin_allowed_and_unresolved",
+            "ui/frames/guest.ts",
+            (
+                "import { defineShell } from '../components/shell.js';\n"
+                "import '../shell.css';\n"
+                "import 'ui/shell.css';\n"
+                "import { signal } from '../core/reactive.js';\n"
+                "import type { FrameChord } from"
+                " '../core/transports/frame.js';\n"
+                "import { register } from '../core/webmcp/registry.js';\n"
+                "import 'external-pkg';\n"
+                "import 'node:assert';\n"
+                "export { defineShell, signal, register };\n"
+                "export type { FrameChord };\n"
+            ),
+        ),
+        (
+            "frame_plugin_allowed_and_unresolved",
+            "packages/alpha/ui/frames/widget.ts",
+            (
+                "import { defineShell } from '@imp/components/shell.js';\n"
+                "import 'ui/shell.css';\n"
+                "import { signal } from '@imp/core/reactive.js';\n"
+                "import type { FrameChord } from"
+                " '@imp/core/transports/frame.js';\n"
+                "import { register } from '@imp/core/webmcp/registry.js';\n"
+                "import { local } from './helper.js';\n"
+                "import 'external-pkg';\n"
+                "export { defineShell, signal, register, local };\n"
+                "export type { FrameChord };\n"
+            ),
+        ),
+        (
+            "shell_internal_static",
+            "ui/shell/direct_store_boot.ts",
+            (
+                "import { t } from './direct_store_transport.js';\n"
+                "import { c } from './store_http_client.js';\n"
+                "import { w } from './webmcp_server.js';\n"
+                "export { t, c, w };\n"
+            ),
+        ),
+        (
+            "shell_boot_internal_dynamic",
+            "ui/shell/shell_boot.ts",
+            (
+                "export const load = () =>"
+                " import('./direct_store_boot.js');\n"
+            ),
+        ),
+        (
+            "host_shell_downstream_caller",
+            "acme/ui/host.ts",
+            "import { start } from '../../ui/shell/webmcp_server.js';\n",
+        ),
+    ]
+    for label, rel, src in good_cases:
+      with self.subTest(good=label):
+        self.assertEqual(pg.scan_ts_execution_zone(rel, src), [])
+
+    # Edge case 3: tree scan keeps ui/shell/-internal and test imports clean,
+    # and doctor.sh --changed-only flags violating gallery imports.
+    _write(
+        self.ws / "ui/shell/direct_store_boot.ts",
+        "import { c } from './store_http_client.js';\nexport { c };\n",
+    )
+    _write(
+        self.ws / "ui/shell/store_http_client.test.ts",
+        "import './shell_boot.js';\n",
+    )
+    _write(
+        self.ws / "ui/shell/tests/static_shell_boot.test.ts",
+        "import '../shell_boot.ts';\n",
+    )
+    _write(
+        self.ws / "ui/tests/m2b_core.test.ts",
+        "import '../shell/webmcp_server.js';\n",
+    )
+    _write(
+        self.ws / "ui/gallery/harness.test.ts",
+        "import '../shell/webmcp_server.js';\n",
+    )
+    _write(
+        self.ws / "ui/gallery/tests/smoke.ts",
+        "import '../../shell/webmcp_server.js';\n",
+    )
+    _write(
+        self.ws / "ui/gallery/harness.ts",
+        "import '../components/shell.js';\nimport '../shell.css';\n",
+    )
+    _write(
+        self.ws / "ui/frames/guest.ts",
+        "import '../core/reactive.js';\n",
+    )
+    _write(
+        self.ws / "ui/frames/guest.test.ts",
+        "import '../shell/webmcp_server.js';\n",
+    )
+    tops = [
+        self.ws / "ui/shell",
+        self.ws / "ui/gallery",
+        self.ws / "ui/frames",
+        self.ws / "ui/tests",
+    ]
+    self.assertEqual(pg.scan_execution_zone_boundaries(self.ws, tops), ([], 3))
+
+    bad_gallery = self.ws / "ui/gallery/bad.ts"
+    bad_frame = self.ws / "ui/frames/bad.ts"
+    _write(bad_gallery, "import '../shell/webmcp_server.js';\n")
+    _write(bad_frame, "import '../shell/webmcp_server.js';\n")
+    findings, count = pg.scan_execution_zone_boundaries(self.ws, tops)
+    self.assertEqual(count, 5)
+    self.assertEqual(
+        findings,
+        [
+            (
+                "execution-zone",
+                "ui/gallery/bad.ts:1",
+                "`ui/gallery/` must not import `../shell/webmcp_server.js`",
+            ),
+            (
+                "execution-zone",
+                "ui/frames/bad.ts:1",
+                (
+                    "sandboxed frame module must not import host-only"
+                    " `../shell/webmcp_server.js`"
+                ),
+            ),
+        ],
+    )
+    self._assert_fail(
+        self._run_doctor(
+            extra_args=(
+                "--changed-only",
+                "--skip-build-fe",
+                "--files",
+                "ui/gallery/bad.ts",
+            )
+        ),
+        "`ui/gallery/` must not import `../shell/webmcp_server.js`",
+    )
+    bad_gallery.unlink()
+    bad_frame.unlink()
+    bad_plugin_frame = self.ws / "packages/store/ui/frames/bad.ts"
+    _write(bad_plugin_frame, "import 'ui/shell/webmcp_server.js';\n")
+    self._assert_fail(
+        self._run_doctor(
+            extra_args=(
+                "--changed-only",
+                "--skip-build-fe",
+                "--files",
+                "packages/store/ui/frames/bad.ts",
+            )
+        ),
+        (
+            "sandboxed frame module must not import host-only"
+            " `ui/shell/webmcp_server.js`"
+        ),
+    )
+    shutil.rmtree(self.ws / "packages/store/ui")
+    self._assert_pass(
+        self._run_doctor(
+            extra_args=(
+                "--changed-only",
+                "--skip-build-fe",
+                "--files",
+                "ui/gallery/harness.ts",
+            )
+        )
+    )
 
   def test_provider_onboarding_gate_rejects_url_and_duplicate_copy(
       self,
@@ -3865,7 +4860,7 @@ class DoctorGatesTest(unittest.TestCase):
     copy_line = (
         "Rotate DEMO_KEY inside the Demo Console and re-run imp secret set."
     )
-    prov_dir = self.ws / "plugins/demo_prov"
+    prov_dir = self.ws / "packages/demo_prov"
     _write(
         prov_dir / "plugin.toml",
         (
@@ -3941,16 +4936,16 @@ class DoctorGatesTest(unittest.TestCase):
     ):
       _write(self.ws / f"ui/tests/{cdp_name}", "// stub\n")
     _write(
-        self.ws / "plugins/workbench/ui/shell.ts",
+        self.ws / "packages/workbench/ui/shell.ts",
         "export const seq = (sync: { value: { lastSeq: number } }) =>"
         " sync.value.lastSeq;\n",
     )
     _write(
-        self.ws / "plugins/workbench/ui/tests/shell_cdp.test.ts",
+        self.ws / "packages/workbench/ui/tests/shell_cdp.test.ts",
         "// stub\n",
     )
     _write(
-        self.ws / "plugins/demo/ui/clean.ts",
+        self.ws / "packages/demo/ui/clean.ts",
         "// sync.value.lastSeq and new EventSource('/api/events') in comment\n"
         "/* setInterval(() => fetch('/api/status'), 1000); */\n"
         "export const note = \"sync.lastSeq new EventSource('/api/events')\";\n"
@@ -3964,7 +4959,7 @@ class DoctorGatesTest(unittest.TestCase):
         "}\n",
     )
     _write(
-        self.ws / "plugins/demo/ui/tests/demo_cdp.test.ts",
+        self.ws / "packages/demo/ui/tests/demo_cdp.test.ts",
         "const s = (sync: { value: { lastSeq: number } }) =>"
         " sync.value.lastSeq;\n"
         "const es = () => new EventSource('/api/events');\n"
@@ -3979,58 +4974,58 @@ class DoctorGatesTest(unittest.TestCase):
 
     bad_cases = (
         (
-            "plugins/demo/ui/bad_sync_dot.ts",
+            "packages/demo/ui/bad_sync_dot.ts",
             "export const f = (ctx: any) =>\n  ctx.state.sync.value.lastSeq;\n",
-            "plugins/demo/ui/bad_sync_dot.ts:2",
+            "packages/demo/ui/bad_sync_dot.ts:2",
         ),
         (
-            "plugins/demo/ui/bad_sync_peek.ts",
+            "packages/demo/ui/bad_sync_peek.ts",
             "export const f = (sync: any) => sync?.peek?.()?.lastSeq ?? 0;\n",
-            "plugins/demo/ui/bad_sync_peek.ts:1",
+            "packages/demo/ui/bad_sync_peek.ts:1",
         ),
         (
-            "plugins/demo/ui/bad_sync_bracket.ts",
+            "packages/demo/ui/bad_sync_bracket.ts",
             "export const f = (sync: any) => sync.value['lastSeq'];\n",
-            "plugins/demo/ui/bad_sync_bracket.ts:1",
+            "packages/demo/ui/bad_sync_bracket.ts:1",
         ),
         (
-            "plugins/demo/ui/bad_sync_sub.ts",
+            "packages/demo/ui/bad_sync_sub.ts",
             (
                 "export const f = (sync: any) =>"
                 " sync.subscribe((s: any) => s.lastSeq);\n"
             ),
-            "plugins/demo/ui/bad_sync_sub.ts:1",
+            "packages/demo/ui/bad_sync_sub.ts:1",
         ),
         (
-            "plugins/demo/ui/bad_sync_destruct.ts",
+            "packages/demo/ui/bad_sync_destruct.ts",
             (
                 "export function f(sync: any) {"
                 " const { lastSeq } = sync.value; return lastSeq; }\n"
             ),
-            "plugins/demo/ui/bad_sync_destruct.ts:1",
+            "packages/demo/ui/bad_sync_destruct.ts:1",
         ),
         (
-            "plugins/demo/ui/bad_sync_bind.ts",
+            "packages/demo/ui/bad_sync_bind.ts",
             (
                 "export function f(ctx: any) {\n"
                 "  const st = ctx.state.sync.value;\n"
                 "  return st.lastSeq;\n"
                 "}\n"
             ),
-            "plugins/demo/ui/bad_sync_bind.ts:3",
+            "packages/demo/ui/bad_sync_bind.ts:3",
         ),
         (
-            "plugins/demo/ui/bad_es_lit.ts",
+            "packages/demo/ui/bad_es_lit.ts",
             "export const open = () => new EventSource('/api/events');\n",
-            "plugins/demo/ui/bad_es_lit.ts:1",
+            "packages/demo/ui/bad_es_lit.ts:1",
         ),
         (
-            "plugins/workbench/ui/bad_es_tpl.ts",
+            "packages/workbench/ui/bad_es_tpl.ts",
             (
                 "export const open = (b: string) =>"
                 " new window.EventSource(`${b}/api/events?after_seq=1`);\n"
             ),
-            "plugins/workbench/ui/bad_es_tpl.ts:1",
+            "packages/workbench/ui/bad_es_tpl.ts:1",
         ),
         (
             "ui/core/bad_es_var.ts",
@@ -4041,30 +5036,30 @@ class DoctorGatesTest(unittest.TestCase):
             "ui/core/bad_es_var.ts:2",
         ),
         (
-            "plugins/demo/ui/bad_poll_inline.ts",
+            "packages/demo/ui/bad_poll_inline.ts",
             (
                 "export const p = () => setInterval("
                 "() => { void fetch('/api/status'); }, 5000);\n"
             ),
-            "plugins/demo/ui/bad_poll_inline.ts:1",
+            "packages/demo/ui/bad_poll_inline.ts:1",
         ),
         (
-            "plugins/demo/ui/bad_poll_client.ts",
+            "packages/demo/ui/bad_poll_client.ts",
             (
                 "export const p = (client: any) => setInterval("
                 "() => client.json('/api/x'), 2000);\n"
             ),
-            "plugins/demo/ui/bad_poll_client.ts:1",
+            "packages/demo/ui/bad_poll_client.ts:1",
         ),
         (
-            "plugins/demo/ui/bad_poll_helper.ts",
+            "packages/demo/ui/bad_poll_helper.ts",
             (
                 "const leaf = async (): Promise<void> =>"
                 " { await fetch('/api/x'); };\n"
                 "function poll() { void leaf(); }\n"
                 "export const p = () => setInterval(poll, 5000);\n"
             ),
-            "plugins/demo/ui/bad_poll_helper.ts:3",
+            "packages/demo/ui/bad_poll_helper.ts:3",
         ),
     )
 
@@ -4097,10 +5092,10 @@ class DoctorGatesTest(unittest.TestCase):
             loc, section, f"missing expected violation at {loc}:\n{section}"
         )
       for clean_rel in (
-          "plugins/demo/ui/clean.ts:",
-          "plugins/demo/ui/tests/demo_cdp.test.ts:",
+          "packages/demo/ui/clean.ts:",
+          "packages/demo/ui/tests/demo_cdp.test.ts:",
           "ui/core/host/sse_worker.ts:",
-          "plugins/workbench/ui/shell.ts:",
+          "packages/workbench/ui/shell.ts:",
       ):
         self.assertNotIn(clean_rel, section)
       for rel, _, _ in batch:
@@ -4108,9 +5103,9 @@ class DoctorGatesTest(unittest.TestCase):
 
     # Verify ui-connection-hygiene alone hard-fails even in non-strict AUDIT
     # mode (STRICT_ARCH=0), with zero execution-zone / frontend-esm findings.
-    (self.ws / "plugins/demo/ui/clean.ts").unlink()
+    (self.ws / "packages/demo/ui/clean.ts").unlink()
     _write(
-        self.ws / "plugins/demo/ui/only_sync.ts",
+        self.ws / "packages/demo/ui/only_sync.ts",
         "export const f = (sync: { value: { lastSeq: number } }) =>"
         " sync.value.lastSeq;\n",
     )
@@ -4132,7 +5127,7 @@ class DoctorGatesTest(unittest.TestCase):
         text=True,
         check=False,
     )
-    self._assert_fail(audit_res, "plugins/demo/ui/only_sync.ts:1")
+    self._assert_fail(audit_res, "packages/demo/ui/only_sync.ts:1")
     audit_out = f"{audit_res.stdout}\n{audit_res.stderr}"
     self.assertNotIn("[execution-zone]", audit_out)
 
@@ -4156,7 +5151,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     _write(
-        ws / "plugins/store/src/backend.rs",
+        ws / "core/src/state/backend.rs",
         (
             "pub trait StoreBackend: Send + Sync {\n"
             "    fn read(&self);\n"
@@ -4165,7 +5160,11 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     _write(
-        ws / "plugins/store/src/conformance.rs",
+        ws / "packages/store/src/backend.rs",
+        "pub use impromptu_core::state::StoreBackend;\n",
+    )
+    _write(
+        ws / "packages/store/src/conformance.rs",
         (
             "#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n"
             "pub struct BackendCapabilities {\n"
@@ -4179,7 +5178,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     _write(
-        ws / "plugins/store/src/memory.rs",
+        ws / "packages/store/src/memory.rs",
         (
             "pub struct MemoryBackend;\n"
             "impl MemoryBackend { pub fn new() -> Self { Self } }\n"
@@ -4195,7 +5194,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     _write(
-        ws / "plugins/store/src/sqlite.rs",
+        ws / "packages/store/src/sqlite.rs",
         (
             "pub struct SqliteBackend;\n"
             "impl StoreBackend for SqliteBackend {\n"
@@ -4205,7 +5204,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     _write(
-        ws / "plugins/store/src/store.rs",
+        ws / "packages/store/src/store.rs",
         (
             "pub struct NoopBackend;\n"
             "impl StoreBackend for NoopBackend {\n"
@@ -4214,7 +5213,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     _write(
-        ws / "plugins/store/src/rpc.rs",
+        ws / "packages/store/src/rpc.rs",
         (
             'pub const METHOD_STORE_READ: &str = "store/read";\n'
             'pub const METHOD_STORE_TABLE_GET: &str = "store/table_get";\n'
@@ -4227,7 +5226,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     _write(
-        ws / "plugins/store/src/rpc_server.rs",
+        ws / "packages/store/src/rpc_server.rs",
         (
             "pub fn register() {\n"
             "    reg.register_rpc(METHOD_STORE_READ, || {\n"
@@ -4237,7 +5236,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     _write(
-        ws / "plugins/store/src/rpc_backend.rs",
+        ws / "packages/store/src/rpc_backend.rs",
         (
             "use crate::rpc::METHOD_STORE_READ;\n"
             "pub struct RpcStoreBackend;\n"
@@ -4248,7 +5247,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     _write(
-        ws / "plugins/store/src/rpc_server/auth.rs",
+        ws / "packages/store/src/rpc_server/auth.rs",
         (
             "pub const STORE_METHOD_AUTH_TIERS: &[(&str, StoreMethodAuthTier)]"
             " = &[\n"
@@ -4263,7 +5262,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     _write(
-        ws / "plugins/store/src/tools.rs",
+        ws / "packages/store/src/tools.rs",
         (
             "fn store_tool_description(name: &'static str) -> &'static str {\n"
             "    match name {\n"
@@ -4290,7 +5289,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     _write(
-        ws / "plugins/store/plugin.toml",
+        ws / "packages/store/plugin.toml",
         (
             'name = "store"\nversion = "0.1.0"\nrpc_version = 1\n'
             'cmd = ["impromptu-store"]\nhandshake = true\n'
@@ -4313,31 +5312,31 @@ class DoctorGatesTest(unittest.TestCase):
         "}\n"
     )
     _write(
-        ws / "plugins/store/tests/conformance_test.rs",
+        ws / "packages/store/tests/conformance_test.rs",
         conf_test.replace("fn ok()", "fn store_conf_ok()"),
     )
     _write(
-        ws / "plugins/postgres_store/Cargo.toml",
+        ws / "packages/postgres_store/Cargo.toml",
         (
             '[package]\nname = "impromptu_postgres_store"\nversion = "0.1.0"\n'
-            'edition = "2021"\n'
+            'edition = "2021"\n\n[lints]\nworkspace = true\n'
         ),
     )
-    _write(ws / "plugins/postgres_store/README.md", "# postgres_store\n")
-    preadme = ws / "plugins/README.md"
+    _write(ws / "packages/postgres_store/README.md", "# postgres_store\n")
+    preadme = ws / "packages/README.md"
     _write(
         preadme,
         preadme.read_text(encoding="utf-8")
-        + "-   **`postgres_store`** (`plugins/postgres_store/`): Fixture PG.\n",
+        + "-   **`postgres_store`** (`packages/postgres_store/`): Fixture PG.\n",
     )
     arch = ws / "ARCHITECTURE.md"
     _write(
         arch,
         arch.read_text(encoding="utf-8")
-        + "-   `plugins/postgres_store/` (`impromptu_postgres_store`): PG.\n",
+        + "-   `packages/postgres_store/` (`impromptu_postgres_store`): PG.\n",
     )
     _write(
-        ws / "plugins/postgres_store/plugin.toml",
+        ws / "packages/postgres_store/plugin.toml",
         (
             'name = "postgres_store"\nversion = "0.1.0"\nrpc_version = 1\n'
             'cmd = ["impromptu-postgres-store"]\nhandshake = true\n'
@@ -4345,7 +5344,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     _write(
-        ws / "plugins/postgres_store/src/backend.rs",
+        ws / "packages/postgres_store/src/backend.rs",
         (
             "pub struct PostgresBackend;\n"
             "impl StoreBackend for PostgresBackend {\n"
@@ -4354,11 +5353,11 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     _write(
-        ws / "plugins/postgres_store/tests/conformance_test.rs",
+        ws / "packages/postgres_store/tests/conformance_test.rs",
         conf_test.replace("fn ok()", "fn pg_conf_ok()"),
     )
     _write(
-        ws / "plugins/store/verifiers/contract_matrix.toml",
+        ws / "packages/store/verifiers/contract_matrix.toml",
         (
             "schema_version = 1\n\n"
             "[rpc_methods]\n"
@@ -4368,31 +5367,31 @@ class DoctorGatesTest(unittest.TestCase):
             ' surface = "host_bridge", auth = "host_bridge",'
             ' api = "plugin_bridge::exec_store_table_rpc" }\n\n'
             "[backends.MemoryBackend]\n"
-            'file = "plugins/store/src/memory.rs"\nrole = "reference"\n'
+            'file = "packages/store/src/memory.rs"\nrole = "reference"\n'
             "[backends.MemoryBackend.defaults]\n"
             "[backends.MemoryBackend.pub_fns]\n"
             'new = { category = "constructor",'
             ' reason = "Constructs empty in-memory reference backend." }\n\n'
             "[backends.SqliteBackend]\n"
-            'file = "plugins/store/src/sqlite.rs"\nrole = "reference"\n'
+            'file = "packages/store/src/sqlite.rs"\nrole = "reference"\n'
             "[backends.SqliteBackend.defaults]\n"
             "[backends.SqliteBackend.pub_fns]\n\n"
             "[backends.RpcStoreBackend]\n"
-            'file = "plugins/store/src/rpc_backend.rs"\nrole = "proxy"\n'
+            'file = "packages/store/src/rpc_backend.rs"\nrole = "proxy"\n'
             "[backends.RpcStoreBackend.defaults]\n"
             "[backends.RpcStoreBackend.pub_fns]\n\n"
             "[backends.SessionScopedBackend]\n"
-            'file = "plugins/store/src/rpc_server/auth.rs"\nrole = "wrapper"\n'
+            'file = "packages/store/src/rpc_server/auth.rs"\nrole = "wrapper"\n'
             "[backends.SessionScopedBackend.defaults]\n"
             "[backends.SessionScopedBackend.pub_fns]\n\n"
             "[backends.NoopBackend]\n"
-            'file = "plugins/store/src/store.rs"\nrole = "sink"\n'
+            'file = "packages/store/src/store.rs"\nrole = "sink"\n'
             "[backends.NoopBackend.defaults]\n"
             'open_sibling = { kind = "na",'
             ' reason = "Stateless sink has no sibling stores." }\n'
             "[backends.NoopBackend.pub_fns]\n\n"
             "[backends.PostgresBackend]\n"
-            'file = "plugins/postgres_store/src/backend.rs"\nrole = "primary"\n'
+            'file = "packages/postgres_store/src/backend.rs"\nrole = "primary"\n'
             "[backends.PostgresBackend.defaults]\n"
             'open_sibling = { kind = "na",'
             ' reason = "Single-namespace SQL store returns Ok(None)." }\n'
@@ -4400,7 +5399,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     _write(
-        ws / "plugins/store/skills/store/SKILL.md",
+        ws / "packages/store/skills/store/SKILL.md",
         (
             "---\nname: store\ndescription: Fixture store skill.\n"
             "tags: [store, sqlite, postgres]\n---\n\n"
@@ -4412,23 +5411,23 @@ class DoctorGatesTest(unittest.TestCase):
             "StoreRouter::tool_decls\n"
             "`MemoryBackend` `SqliteBackend` `RpcStoreBackend`\n"
             "`SessionScopedBackend` `NoopBackend` `PostgresBackend`\n"
-            "`plugins/store/verifiers/contract_matrix.toml`\n"
-            "`plugins/store/src/conformance.rs`\n"
-            "`plugins/store/src/backend.rs` `plugins/store/src/rpc.rs`\n"
-            "`plugins/store/src/rpc_server.rs`\n"
-            "`plugins/store/src/rpc_backend.rs`\n"
-            "`plugins/store/src/rpc_server/auth.rs`\n"
-            "`plugins/store/src/tools.rs` `plugins/store/plugin.toml`\n"
+            "`packages/store/verifiers/contract_matrix.toml`\n"
+            "`packages/store/src/conformance.rs`\n"
+            "`packages/store/src/backend.rs` `packages/store/src/rpc.rs`\n"
+            "`packages/store/src/rpc_server.rs`\n"
+            "`packages/store/src/rpc_backend.rs`\n"
+            "`packages/store/src/rpc_server/auth.rs`\n"
+            "`packages/store/src/tools.rs` `packages/store/plugin.toml`\n"
             "`specs/store.md`\n"
         ),
     )
     _write(
-        ws / "plugins/store/skills/store/references/contract-surface.md",
+        ws / "packages/store/skills/store/references/contract-surface.md",
         (
             "# Surface\n\n"
-            "`plugins/store/src/memory.rs` `plugins/store/src/sqlite.rs`\n"
-            "`plugins/store/src/store.rs`\n"
-            "`plugins/postgres_store/src/backend.rs`\n"
+            "`packages/store/src/memory.rs` `packages/store/src/sqlite.rs`\n"
+            "`packages/store/src/store.rs`\n"
+            "`packages/postgres_store/src/backend.rs`\n"
             "`read` `open_sibling`\n"
             "`METHOD_STORE_READ` `METHOD_STORE_TABLE_GET`\n"
         ),
@@ -4464,13 +5463,13 @@ class DoctorGatesTest(unittest.TestCase):
     _expect_batch(
         [
             (
-                "plugins/store/src/backend.rs",
+                "core/src/state/backend.rs",
                 lambda s: s.replace(
                     "}\n", "    fn snapshot_meta(&self) {}\n}\n"
                 ),
             ),
             (
-                "plugins/store/verifiers/contract_matrix.toml",
+                "packages/store/verifiers/contract_matrix.toml",
                 lambda s: s.replace(
                     "Stateless sink has no sibling stores.", "short"
                 ).replace(
@@ -4481,14 +5480,14 @@ class DoctorGatesTest(unittest.TestCase):
                 ),
             ),
             (
-                "plugins/postgres_store/src/backend.rs",
+                "packages/postgres_store/src/backend.rs",
                 lambda s: s
                 + "impl PostgresBackend { pub fn sneaky_scan(&self) {} }\n"
                 + "pub struct Rogue;\n"
                 + "impl StoreBackend for Rogue { fn read(&self) {} }\n",
             ),
             (
-                "plugins/store/src/conformance.rs",
+                "packages/store/src/conformance.rs",
                 lambda s: s.replace(
                     "#[derive(Debug, Clone, Copy, PartialEq, Eq)]",
                     "#[derive(\n    Debug,\n    Default,\n)]\n"
@@ -4525,7 +5524,7 @@ class DoctorGatesTest(unittest.TestCase):
     # rpc/server/auth/client/matrix/skill, auth tier mismatch, import-only
     # rpc_backend.rs, StoreRouter tool/door/group/capability drift, missing
     # [contracts] store = 1 conformance + matrix entry, and skill drift.
-    extra_dir = self.ws / "plugins/custom_store"
+    extra_dir = self.ws / "packages/custom_store"
     _write(
         extra_dir / "plugin.toml",
         'name = "custom_store"\nversion = "0.1.0"\n[contracts]\nstore = 1\n',
@@ -4534,10 +5533,10 @@ class DoctorGatesTest(unittest.TestCase):
       _expect_batch(
           [
               (
-                  "plugins/store/verifiers/contract_matrix.toml",
+                  "packages/store/verifiers/contract_matrix.toml",
                   lambda s: s.replace(
                       "[backends.SqliteBackend]\n"
-                      'file = "plugins/store/src/sqlite.rs"\n'
+                      'file = "packages/store/src/sqlite.rs"\n'
                       'role = "reference"\n'
                       "[backends.SqliteBackend.defaults]\n"
                       "[backends.SqliteBackend.pub_fns]\n\n",
@@ -4545,7 +5544,7 @@ class DoctorGatesTest(unittest.TestCase):
                   ),
               ),
               (
-                  "plugins/store/src/rpc.rs",
+                  "packages/store/src/rpc.rs",
                   lambda s: (
                       'pub const METHOD_STORE_PING: &str = "store/ping";\n'
                       + s.replace(
@@ -4555,15 +5554,15 @@ class DoctorGatesTest(unittest.TestCase):
                   ),
               ),
               (
-                  "plugins/store/src/rpc_server/auth.rs",
+                  "packages/store/src/rpc_server/auth.rs",
                   lambda s: s.replace("ScopedRead", "AdminOnly"),
               ),
               (
-                  "plugins/store/src/rpc_backend.rs",
+                  "packages/store/src/rpc_backend.rs",
                   lambda s: s.replace("call(METHOD_STORE_READ);", ""),
               ),
               (
-                  "plugins/store/src/tools.rs",
+                  "packages/store/src/tools.rs",
                   lambda s: s.replace(
                       'store_tool_routed(ctx, &self, "node_get");',
                       'store_tool_routed(ctx, &self, "node_get");\n'
@@ -4571,22 +5570,22 @@ class DoctorGatesTest(unittest.TestCase):
                   ).replace("DoorClass::Read", "DoorClass::TwoWay"),
               ),
               (
-                  "plugins/store/plugin.toml",
+                  "packages/store/plugin.toml",
                   lambda s: s.replace(
                       'allow = ["tools", "skills"]', 'allow = ["tools"]'
                   ).replace('tools = ["node_get"]', "tools = []"),
               ),
               (
-                  "plugins/postgres_store/tests/conformance_test.rs",
+                  "packages/postgres_store/tests/conformance_test.rs",
                   lambda _: "#[test]\nfn smoke_only() {}\n",
               ),
               (
-                  "plugins/store/skills/store/SKILL.md",
+                  "packages/store/skills/store/SKILL.md",
                   lambda s: s.replace(
                       "`PostgresBackend`", "`METHOD_STORE_GONE`"
                   )
                   + ("x" * 81)
-                  + "\n`plugins/store/src/does_not_exist.rs`\n",
+                  + "\n`packages/store/src/does_not_exist.rs`\n",
               ),
           ],
           (
@@ -4615,9 +5614,9 @@ class DoctorGatesTest(unittest.TestCase):
               "tool `node_get` door `two_way` != plugin.toml `read`",
               "`[capabilities].allow` must include `skills`",
               "`store_client.tools` drifts from `[[tools]]`",
-              "plugins/postgres_store/plugin.toml: `[contracts] store = 1`",
-              "plugins/custom_store/plugin.toml: `[contracts] store = 1`",
-              "plugins/custom_store` has no registered backend",
+              "packages/postgres_store/plugin.toml: `[contracts] store = 1`",
+              "packages/custom_store/plugin.toml: `[contracts] store = 1`",
+              "packages/custom_store` has no registered backend",
               "missing registered backend `PostgresBackend`",
               "skill corpus cites stale RPC constant `METHOD_STORE_GONE`",
               "line exceeds 80 columns (81)",
@@ -4627,10 +5626,156 @@ class DoctorGatesTest(unittest.TestCase):
     finally:
       shutil.rmtree(extra_dir)
 
+    # Edge cases: singular `*_test.rs` alongside `*_tests.rs`, `tests.rs`, and
+    # `tests/` subdirs are excluded from both `impl StoreBackend` and inherent
+    # `pub fn` scans, while `foo.rs` and `*_test_helper.rs` still fail.
+    test_only_files = (
+        (
+            "ui/src/foo_test.rs",
+            "pub struct UiTestBackend;\n"
+            + "impl StoreBackend for UiTestBackend { fn read(&self) {} }\n",
+        ),
+        (
+            "ui/src/foo_tests.rs",
+            "pub struct UiTestsBackend;\n"
+            + "impl StoreBackend for UiTestsBackend { fn read(&self) {} }\n",
+        ),
+        (
+            "ui/src/tests.rs",
+            "pub struct UiModTestsBackend;\n"
+            + "impl StoreBackend for UiModTestsBackend { fn read(&self) {} }\n",
+        ),
+        (
+            "ui/src/tests/foo.rs",
+            "pub struct UiSubTestsBackend;\n"
+            + "impl StoreBackend for UiSubTestsBackend { fn read(&self) {} }\n",
+        ),
+        (
+            "packages/postgres_store/src/backend_test.rs",
+            "pub struct PgTestBackend;\n"
+            + "impl StoreBackend for PgTestBackend { fn read(&self) {} }\n"
+            + "impl PostgresBackend { pub fn pg_test_fn(&self) {} }\n",
+        ),
+        (
+            "packages/postgres_store/src/backend_tests.rs",
+            "pub struct PgTestsBackend;\n"
+            + "impl StoreBackend for PgTestsBackend { fn read(&self) {} }\n"
+            + "impl PostgresBackend { pub fn pg_tests_fn(&self) {} }\n",
+        ),
+        (
+            "packages/postgres_store/src/tests.rs",
+            "pub struct PgModTestsBackend;\n"
+            + "impl StoreBackend for PgModTestsBackend { fn read(&self) {} }\n"
+            + "impl PostgresBackend { pub fn pg_mod_tests_fn(&self) {} }\n",
+        ),
+        (
+            "packages/postgres_store/src/tests/sub.rs",
+            "pub struct PgSubTestsBackend;\n"
+            + "impl StoreBackend for PgSubTestsBackend { fn read(&self) {} }\n"
+            + "impl PostgresBackend { pub fn pg_sub_tests_fn(&self) {} }\n",
+        ),
+    )
+    prod_rogue_files = (
+        (
+            "ui/src/foo.rs",
+            "pub struct ProdUiBackend;\n"
+            + "impl StoreBackend for ProdUiBackend { fn read(&self) {} }\n",
+        ),
+        (
+            "ui/src/foo_test_helper.rs",
+            "pub struct ProdHelperBackend;\n"
+            + "impl StoreBackend for ProdHelperBackend { fn read(&self) {} }\n",
+        ),
+        (
+            "packages/postgres_store/src/backend_test_helper.rs",
+            "impl PostgresBackend { pub fn helper_pub_fn(&self) {} }\n",
+        ),
+    )
+    for rel, content in test_only_files:
+      _write(self.ws / rel, content)
+    try:
+      self._assert_pass(self._run_doctor(extra_args=("--verbose",)))
+
+      for rel, content in prod_rogue_files:
+        _write(self.ws / rel, content)
+      try:
+        prod_res = self._run_doctor(extra_args=("--verbose",))
+        self._assert_fail(prod_res, "[store-contract-parity]")
+        prod_out = f"{prod_res.stdout}\n{prod_res.stderr}"
+        for needle in (
+            "unregistered production `impl StoreBackend for ProdUiBackend`",
+            (
+                "unregistered production `impl StoreBackend for"
+                " ProdHelperBackend`"
+            ),
+            "unclassified inherent `pub fn PostgresBackend::helper_pub_fn`",
+        ):
+          self.assertIn(needle, prod_out, f"missing {needle!r}:\n{prod_out}")
+      finally:
+        for rel, _ in prod_rogue_files:
+          (self.ws / rel).unlink(missing_ok=True)
+
+      # `--changed-only` triggers on touched non-test `.rs` files containing
+      # `StoreBackend` under `{packages/*,ui,imp,eval}/src/`, stays skipped on
+      # unrelated/test diffs, and handles deleted paths safely.
+      sqlite_path = self.ws / "packages/store/src/sqlite.rs"
+      orig_sqlite = sqlite_path.read_text(encoding="utf-8")
+      _write(
+          sqlite_path,
+          orig_sqlite
+          + "impl SqliteBackend { pub fn untouched_bypass(&self) {} }\n",
+      )
+      _write(self.ws / "ui/src/other.rs", "pub fn other() {}\n")
+      _write(
+          self.ws / "ui/src/new_backend.rs",
+          "pub struct NewUiBackend;\n"
+          "impl StoreBackend for NewUiBackend { fn read(&self) {} }\n",
+      )
+      _write(
+          self.ws / "eval/src/eval_backend.rs",
+          "pub struct EvalBackend;\n"
+          "impl StoreBackend for EvalBackend { fn read(&self) {} }\n",
+      )
+      try:
+        for skip_rel in (
+            "ui/src/other.rs",
+            "ui/src/foo_test.rs",
+            "ui/src/foo_tests.rs",
+            "ui/src/tests.rs",
+            "ui/src/tests/foo.rs",
+            "ui/src/deleted_backend.rs",
+        ):
+          self._assert_pass(
+              self._run_doctor(
+                  extra_args=("--changed-only", "--files", skip_rel)
+              )
+          )
+        for trig_rel, expected_type in (
+            ("ui/src/new_backend.rs", "NewUiBackend"),
+            ("eval/src/eval_backend.rs", "EvalBackend"),
+        ):
+          trig_res = self._run_doctor(
+              extra_args=("--changed-only", "--files", trig_rel)
+          )
+          self._assert_fail(trig_res, "[store-contract-parity]")
+          self.assertIn(
+              f"unregistered production `impl StoreBackend for"
+              f" {expected_type}`",
+              f"{trig_res.stdout}\n{trig_res.stderr}",
+          )
+      finally:
+        _write(sqlite_path, orig_sqlite)
+        (self.ws / "ui/src/other.rs").unlink(missing_ok=True)
+        (self.ws / "ui/src/new_backend.rs").unlink(missing_ok=True)
+        (self.ws / "eval/src/eval_backend.rs").unlink(missing_ok=True)
+    finally:
+      for rel, _ in test_only_files:
+        (self.ws / rel).unlink(missing_ok=True)
+
     # Hard-fails even under STRICT_ARCH=0 (AUDIT mode).
     _write(
-        self.ws / "plugins/store/src/sqlite.rs",
-        (self.ws / "plugins/store/src/sqlite.rs").read_text(encoding="utf-8")
+        self.ws / "packages/store/src/sqlite.rs",
+        (self.ws / "packages/store/src/sqlite.rs").read_text(encoding="utf-8")
         + "impl SqliteBackend { pub fn bypass_api(&self) {} }\n",
     )
     env = dict(os.environ)
@@ -4658,29 +5803,27 @@ class DoctorGatesTest(unittest.TestCase):
     for pname in ("demo", "services", "swarm"):
       extra_toml = ""
       if pname == "swarm":
-        extra_toml = (
-            'store = ["dep:impromptu_store"]\n\n[dependencies]\n'
-            'impromptu_store = { path = "../store", optional = true }\n'
-        )
+        extra_toml = "store = []\n"
       _write(
-          self.ws / f"plugins/{pname}/Cargo.toml",
+          self.ws / f"packages/{pname}/Cargo.toml",
           (
               f'[package]\nname = "impromptu_{pname}"\nversion = "0.1.0"\n'
-              f'edition = "2021"\n\n[features]\ndefault = []\n{extra_toml}'
+              f'edition = "2021"\n\n[lints]\nworkspace = true\n\n'
+              f"[features]\ndefault = []\n{extra_toml}"
           ),
       )
-      _write(self.ws / f"plugins/{pname}/src/lib.rs", "pub fn ok() {}\n")
+      _write(self.ws / f"packages/{pname}/src/lib.rs", "pub fn ok() {}\n")
       _write(
-          self.ws / f"plugins/{pname}/tests/smoke_test.rs",
+          self.ws / f"packages/{pname}/tests/smoke_test.rs",
           f"#[test]\nfn {pname}_ok() {{}}\n",
       )
-      _write(self.ws / f"plugins/{pname}/README.md", f"# {pname}\n")
-    prm = self.ws / "plugins/README.md"
+      _write(self.ws / f"packages/{pname}/README.md", f"# {pname}\n")
+    prm = self.ws / "packages/README.md"
     _write(
         prm,
         prm.read_text(encoding="utf-8")
         + "".join(
-            f"-   **`{p}`** (`plugins/{p}/`): Fixture {p} plugin.\n"
+            f"-   **`{p}`** (`packages/{p}/`): Fixture {p} plugin.\n"
             for p in ("demo", "services", "swarm")
         ),
     )
@@ -4689,17 +5832,17 @@ class DoctorGatesTest(unittest.TestCase):
         arch,
         arch.read_text(encoding="utf-8")
         + "".join(
-            f"-   `plugins/{p}/` (`impromptu_{p}`): Fixture {p}.\n"
+            f"-   `packages/{p}/` (`impromptu_{p}`): Fixture {p}.\n"
             for p in ("demo", "services", "swarm")
         ),
     )
     # Negative (clean) cases for both shift-left gates in a single pass.
     _write(
-        self.ws / "plugins/swarm/src/waiting.rs",
+        self.ws / "packages/swarm/src/waiting.rs",
         'pub const WAITING_TAG_PREFIX: &str = "waiting:";\n',
     )
     _write(
-        self.ws / "plugins/demo/src/clean_wait.rs",
+        self.ws / "packages/demo/src/clean_wait.rs",
         (
             "pub struct WaitSet { pub waiting: Vec<String> }\n"
             "pub struct TaskEnrich { pub descendant_waiting: u32 }\n"
@@ -4717,7 +5860,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     _write(
-        self.ws / "plugins/demo/tests/clean_exe_test.rs",
+        self.ws / "packages/demo/tests/clean_exe_test.rs",
         (
             "fn find_ok(name: &str) {\n"
             "    // std::env::current_exe().unwrap().parent()"
@@ -4736,15 +5879,16 @@ class DoctorGatesTest(unittest.TestCase):
     )
     # Same-crate [[bin]] fallback backed by CARGO_BIN_EXE_<own-bin> is allowed.
     _write(
-        self.ws / "plugins/demo/Cargo.toml",
+        self.ws / "packages/demo/Cargo.toml",
         (
             '[package]\nname = "impromptu_demo"\nversion = "0.1.0"\n'
             'edition = "2021"\n\n'
+            "[lints]\nworkspace = true\n\n"
             '[[bin]]\nname = "impromptu-demo"\npath = "src/main.rs"\n'
         ),
     )
     _write(
-        self.ws / "plugins/demo/tests/own_bin_test.rs",
+        self.ws / "packages/demo/tests/own_bin_test.rs",
         (
             "fn demo_bin() {\n"
             '    let _ = option_env!("CARGO_BIN_EXE_impromptu-demo");\n'
@@ -4763,7 +5907,7 @@ class DoctorGatesTest(unittest.TestCase):
     # Positive (violation) cases for both gates, verified to hard-fail even
     # under STRICT_ARCH=0 (AUDIT mode).
     _write(
-        self.ws / "plugins/demo/src/bad_wait.rs",
+        self.ws / "packages/demo/src/bad_wait.rs",
         (
             'const P: &str = "waiting:";\n'
             'const T: &str = "waiting:human:";\n'
@@ -4775,11 +5919,11 @@ class DoctorGatesTest(unittest.TestCase):
         ),
     )
     _write(
-        self.ws / "plugins/services/tests/bad_svc_wait_test.rs",
+        self.ws / "packages/services/tests/bad_svc_wait_test.rs",
         'const S: &str = "waiting:owner";\n',
     )
     _write(
-        self.ws / "plugins/demo/tests/bad_exe_test.rs",
+        self.ws / "packages/demo/tests/bad_exe_test.rs",
         (
             "fn cross_crate_helper(name: &str) {\n"
             "    let exe = std::env::current_exe().ok();\n"
@@ -4830,11 +5974,11 @@ class DoctorGatesTest(unittest.TestCase):
     bad_out = f"{bad_res.stdout}\n{bad_res.stderr}"
     self._assert_fail(bad_res, "[boundary-waiting-tag-literal] 8 finding(s):")
     for ln in range(1, 8):
-      self.assertIn(f"plugins/demo/src/bad_wait.rs:{ln}:", bad_out)
-    self.assertIn("plugins/services/tests/bad_svc_wait_test.rs:1:", bad_out)
+      self.assertIn(f"packages/demo/src/bad_wait.rs:{ln}:", bad_out)
+    self.assertIn("packages/services/tests/bad_svc_wait_test.rs:1:", bad_out)
     self.assertIn("[test-current-exe-parent-lookup] 5 finding(s):", bad_out)
     for ln in (3, 7, 11, 17, 21):
-      self.assertIn(f"plugins/demo/tests/bad_exe_test.rs:{ln}:", bad_out)
+      self.assertIn(f"packages/demo/tests/bad_exe_test.rs:{ln}:", bad_out)
     self.assertIn("ancestors().skip(1).take(6)", bad_out)
     self.assertNotIn("clean_wait.rs:", bad_out)
     self.assertNotIn("clean_exe_test.rs:", bad_out)
@@ -4863,7 +6007,7 @@ class DoctorGatesTest(unittest.TestCase):
         'pub const URL: &str = "https://example.com/docs/v1";\n'
     )
     self.assertEqual(
-        pg.scan_comment_hygiene("plugins/store/src/ok.rs", clean_rs), []
+        pg.scan_comment_hygiene("packages/store/src/ok.rs", clean_rs), []
     )
 
     clean_ts = (
@@ -4901,28 +6045,28 @@ class DoctorGatesTest(unittest.TestCase):
     # Negative cases: bare/untracked markers, trailing // outside strings,
     # dead paths, volatile §X.Y, and downstream-only b/<id> in OSS mode.
     for label, rel, snippet, needle in (
-        ("bare_todo", "plugins/store/src/a.rs", "// TODO: clean up\n", "TODO"),
+        ("bare_todo", "packages/store/src/a.rs", "// TODO: clean up\n", "TODO"),
         (
             "spaceless_todo",
-            "plugins/store/src/a.rs",
+            "packages/store/src/a.rs",
             "//TODO: clean up\n",
             "TODO",
         ),
         (
             "untracked_owner_todo",
-            "plugins/store/src/a.rs",
+            "packages/store/src/a.rs",
             "// TODO(alice): clean up\n",
             "TODO",
         ),
         (
             "oss_rejects_unconfigured_prefix_ref",
-            "plugins/store/src/a.rs",
+            "packages/store/src/a.rs",
             "// TODO(ext/123456): non-default ref prefix rejected in OSS\n",
             "TODO",
         ),
         (
             "trailing_after_url_string",
-            "plugins/store/src/a.rs",
+            "packages/store/src/a.rs",
             'let u = "https://example.com"; // TODO fix\n',
             "TODO",
         ),
@@ -4934,17 +6078,17 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         ("bare_hack", "ui/core/a.ts", "// HACK workaround\n", "HACK"),
         ("bare_xxx", "mobile/ios/App/A.swift", "// XXX revisit\n", "XXX"),
-        ("four_slash", "plugins/store/src/a.rs", "//// TODO banner\n", "TODO"),
+        ("four_slash", "packages/store/src/a.rs", "//// TODO banner\n", "TODO"),
         (
             "dead_todo_dir",
-            "plugins/store/src/a.rs",
+            "packages/store/src/a.rs",
             "// See todo/OLD.md\n",
             "todo/",
         ),
         ("dead_docs_dir", "ui/core/a.ts", "// See docs/OLD.md\n", "docs/"),
         (
             "dead_host_src",
-            "plugins/store/src/a.rs",
+            "packages/store/src/a.rs",
             "// Moved from host/src/mod.rs\n",
             "host/src/",
         ),
@@ -4957,7 +6101,7 @@ class DoctorGatesTest(unittest.TestCase):
         ),
         (
             "sec_list",
-            "plugins/store/src/a.rs",
+            "packages/store/src/a.rs",
             "// Per specs/sample.md §§3, 7.2.\n",
             "§§3, 7.2",
         ),
@@ -4988,11 +6132,11 @@ class DoctorGatesTest(unittest.TestCase):
     # even under STRICT_ARCH=0 and --ui-only, and the 1-entry frozen cap for
     # imp/src/cli/setup_tailscale.rs allows 1 preexisting hit but rejects any
     # additional violation in core/ or imp/.
-    orig_store_lib = (self.ws / "plugins/store/src/lib.rs").read_text(
+    orig_store_lib = (self.ws / "packages/store/src/lib.rs").read_text(
         encoding="utf-8"
     )
     _write(
-        self.ws / "plugins/store/src/lib.rs",
+        self.ws / "packages/store/src/lib.rs",
         "//! Module doc §1.2\n"
         "/// Item doc §2.3 and TODO\n"
         "// SAFETY: invariant holds.\n"
@@ -5010,7 +6154,7 @@ class DoctorGatesTest(unittest.TestCase):
 
     # Violations hard-fail even in AUDIT mode (STRICT_ARCH=0) and --ui-only.
     _write(
-        self.ws / "plugins/store/src/lib.rs",
+        self.ws / "packages/store/src/lib.rs",
         "pub fn bad() {} // TODO fix\n// See specs/sample.md §4.2\n",
     )
     _write(
@@ -5036,8 +6180,8 @@ class DoctorGatesTest(unittest.TestCase):
         check=False,
     )
     self._assert_fail(res_audit, "[comment-hygiene]")
-    self._assert_fail(res_audit, "plugins/store/src/lib.rs:1:")
-    self._assert_fail(res_audit, "plugins/store/src/lib.rs:2:")
+    self._assert_fail(res_audit, "packages/store/src/lib.rs:1:")
+    self._assert_fail(res_audit, "packages/store/src/lib.rs:2:")
     self._assert_fail(res_audit, "mobile/src/bad_comment.ts:1:")
     self._assert_fail(res_audit, "mobile/src/bad_comment.ts:2:")
 
@@ -5045,7 +6189,7 @@ class DoctorGatesTest(unittest.TestCase):
     self._assert_fail(res_ui, "[comment-hygiene]")
     self._assert_fail(res_ui, "mobile/src/bad_comment.ts:1:")
 
-    _write(self.ws / "plugins/store/src/lib.rs", orig_store_lib)
+    _write(self.ws / "packages/store/src/lib.rs", orig_store_lib)
     (self.ws / "mobile/src/bad_comment.ts").unlink()
 
     # Protected roots: a 2nd hit in setup_tailscale.rs or any core/ hit fails.
@@ -5074,7 +6218,7 @@ class DoctorGatesTest(unittest.TestCase):
         "export function createKeyEngine(opts: unknown) { return opts; }\n",
     )
     _write(
-        self.ws / "plugins/workbench/ui/shell.ts",
+        self.ws / "packages/workbench/ui/shell.ts",
         "import { createKeyEngine } from '@imp/core/key';\n"
         "export function boot(\n"
         "  doc: Document, isImeComposing: (e: KeyboardEvent) => boolean,\n"
@@ -5088,7 +6232,7 @@ class DoctorGatesTest(unittest.TestCase):
         "}\n",
     )
     _write(
-        self.ws / "plugins/workbench/ui/settings.ts",
+        self.ws / "packages/workbench/ui/settings.ts",
         "declare function scEventToPortable(\n"
         "  ev: KeyboardEvent,\n"
         "): string | null;\n"
@@ -5105,7 +6249,7 @@ class DoctorGatesTest(unittest.TestCase):
         "}\n",
     )
     _write(
-        self.ws / "plugins/demo/ui/clean.ts",
+        self.ws / "packages/demo/ui/clean.ts",
         "// createKeyEngine({}) and doc.addEventListener('keydown', ...)\n"
         'export const note = "createKeyEngine() '
         "window.addEventListener('keydown', fn)\";\n"
@@ -5149,14 +6293,14 @@ class DoctorGatesTest(unittest.TestCase):
         "}\n",
     )
     _write(
-        self.ws / "plugins/demo/ui/tests/demo_cdp.test.ts",
+        self.ws / "packages/demo/ui/tests/demo_cdp.test.ts",
         "import { createKeyEngine } from '@imp/core/key';\n"
         "export const ke = createKeyEngine({});\n"
         "document.addEventListener('keydown', (ev) => {"
         " if (ev.key === 'j') ev.preventDefault(); });\n",
     )
     _write(
-        self.ws / "plugins/demo/plugin.toml",
+        self.ws / "packages/demo/plugin.toml",
         'name = "demo"\nversion = "0.1.0"\n[ui]\n'
         '[[ui.shortcuts]]\ncommand = "demo.next"\nchord = "j"\n'
         'when = "view.id == \'demo\'"\ndoor = "read"\n'
@@ -5169,7 +6313,7 @@ class DoctorGatesTest(unittest.TestCase):
         'chord = "Mod+Shift+d"\ndoor = "one-way"\n',
     )
     _write(
-        self.ws / "plugins/other/plugin.toml",
+        self.ws / "packages/other/plugin.toml",
         'name = "other"\nversion = "0.1.0"\n[ui]\n'
         '[[ui.shortcuts]]\ncommand = "other.next"\nchord = "j"\n'
         'when = "view.id == \'other\'"\ndoor = "read"\n',
@@ -5183,42 +6327,42 @@ class DoctorGatesTest(unittest.TestCase):
 
     bad_ts_cases = (
         (
-            "plugins/demo/ui/bad_engine.ts",
+            "packages/demo/ui/bad_engine.ts",
             (
                 "import { createKeyEngine } from '@imp/core/key';\n"
                 "export const e = createKeyEngine({});\n"
             ),
-            "plugins/demo/ui/bad_engine.ts:2:",
+            "packages/demo/ui/bad_engine.ts:2:",
         ),
         (
-            "plugins/demo/ui/bad_alias.ts",
+            "packages/demo/ui/bad_alias.ts",
             (
                 "import { createKeyEngine as mk } from '@imp/core/key';\n"
                 "export const e = mk({});\n"
             ),
-            "plugins/demo/ui/bad_alias.ts:1:",
+            "packages/demo/ui/bad_alias.ts:1:",
         ),
         (
-            "plugins/demo/ui/bad_doc_key.ts",
+            "packages/demo/ui/bad_doc_key.ts",
             (
                 "export const f = (doc: Document) =>\n"
                 "  doc.addEventListener('keydown', (ev) => {"
                 " if (ev.key === 'j') ev.preventDefault(); });\n"
             ),
-            "plugins/demo/ui/bad_doc_key.ts:2:",
+            "packages/demo/ui/bad_doc_key.ts:2:",
         ),
         (
-            "plugins/demo/ui/bad_win_map.ts",
+            "packages/demo/ui/bad_win_map.ts",
             (
                 "export function f(map: Record<string, () => void>) {\n"
                 "  const onKey = (ev: KeyboardEvent) => { map[ev.key]?.(); };\n"
                 "  window.addEventListener('keydown', onKey);\n"
                 "}\n"
             ),
-            "plugins/demo/ui/bad_win_map.ts:3:",
+            "packages/demo/ui/bad_win_map.ts:3:",
         ),
         (
-            "plugins/demo/ui/bad_switch.ts",
+            "packages/demo/ui/bad_switch.ts",
             (
                 "export function f(doc: Document) {\n"
                 "  doc.defaultView?.addEventListener('keydown', (ev) => {\n"
@@ -5227,10 +6371,10 @@ class DoctorGatesTest(unittest.TestCase):
                 "  });\n"
                 "}\n"
             ),
-            "plugins/demo/ui/bad_switch.ts:2:",
+            "packages/demo/ui/bad_switch.ts:2:",
         ),
         (
-            "plugins/demo/ui/bad_helper.ts",
+            "packages/demo/ui/bad_helper.ts",
             (
                 "export function f(doc: Document) {\n"
                 "  const sneak = (e: KeyboardEvent) => {"
@@ -5239,36 +6383,36 @@ class DoctorGatesTest(unittest.TestCase):
                 " if (ev.key === 'Escape') return; sneak(ev); });\n"
                 "}\n"
             ),
-            "plugins/demo/ui/bad_helper.ts:3:",
+            "packages/demo/ui/bad_helper.ts:3:",
         ),
         (
-            "plugins/demo/ui/bad_opaque.ts",
+            "packages/demo/ui/bad_opaque.ts",
             (
                 "declare function ext(ev: KeyboardEvent): void;\n"
                 "export const f = (doc: Document) =>"
                 " doc.addEventListener('keydown', (ev) => ext(ev));\n"
             ),
-            "plugins/demo/ui/bad_opaque.ts:2:",
+            "packages/demo/ui/bad_opaque.ts:2:",
         ),
         (
-            "plugins/demo/ui/bad_onkeydown.ts",
+            "packages/demo/ui/bad_onkeydown.ts",
             (
                 "export const f = () => { document.onkeydown = (ev) => {"
                 " if (ev.key === 'k') ev.preventDefault(); }; };\n"
             ),
-            "plugins/demo/ui/bad_onkeydown.ts:1:",
+            "packages/demo/ui/bad_onkeydown.ts:1:",
         ),
         (
-            "plugins/demo/ui/bad_code.ts",
+            "packages/demo/ui/bad_code.ts",
             (
                 "export const f = (doc: Document) =>\n"
                 "  doc.addEventListener('keydown', (ev) => {"
                 " if (ev.code === 'KeyK') ev.preventDefault(); });\n"
             ),
-            "plugins/demo/ui/bad_code.ts:2:",
+            "packages/demo/ui/bad_code.ts:2:",
         ),
         (
-            "plugins/demo/ui/bad_recorder_spoof.ts",
+            "packages/demo/ui/bad_recorder_spoof.ts",
             (
                 "declare function scEventToPortable(ev: KeyboardEvent):"
                 " string | null;\n"
@@ -5276,7 +6420,7 @@ class DoctorGatesTest(unittest.TestCase):
                 " doc.addEventListener('keydown', (ev) => {"
                 " void scEventToPortable(ev); });\n"
             ),
-            "plugins/demo/ui/bad_recorder_spoof.ts:2:",
+            "packages/demo/ui/bad_recorder_spoof.ts:2:",
         ),
     )
     for rel, body, _ in bad_ts_cases:
@@ -5291,10 +6435,10 @@ class DoctorGatesTest(unittest.TestCase):
         "\n  ✗ ", 1
     )[0]
     for clean_rel in (
-        "plugins/demo/ui/clean.ts:",
-        "plugins/demo/ui/tests/demo_cdp.test.ts:",
-        "plugins/workbench/ui/shell.ts:",
-        "plugins/workbench/ui/settings.ts:",
+        "packages/demo/ui/clean.ts:",
+        "packages/demo/ui/tests/demo_cdp.test.ts:",
+        "packages/workbench/ui/shell.ts:",
+        "packages/workbench/ui/settings.ts:",
         "ui/core/key.ts:",
     ):
       self.assertNotIn(clean_rel, bad_sec)
@@ -5343,7 +6487,7 @@ class DoctorGatesTest(unittest.TestCase):
     )
     for snippet, needle in bad_manifests:
       _write(
-          self.ws / "plugins/bad/plugin.toml",
+          self.ws / "packages/bad/plugin.toml",
           f'name = "bad"\nversion = "0.1.0"\n[ui]\n{snippet}',
       )
       mres = self._run_doctor(extra_args=("--ui-only", "-v"))
@@ -5351,11 +6495,11 @@ class DoctorGatesTest(unittest.TestCase):
       mout = f"{mres.stdout}\n{mres.stderr}"
       sec = mout.split("[ui-shortcut-ownership]", 1)[1].split("\n  ✗ ", 1)[0]
       self.assertIn(needle, sec.lower(), f"expected {needle!r} in:\n{sec}")
-    (self.ws / "plugins/bad/plugin.toml").unlink()
+    (self.ws / "packages/bad/plugin.toml").unlink()
 
     # Hard-fails even under STRICT_ARCH=0 (AUDIT mode).
     _write(
-        self.ws / "plugins/demo/ui/only_sc.ts",
+        self.ws / "packages/demo/ui/only_sc.ts",
         "export const f = (doc: Document) => doc.addEventListener('keydown',"
         " (ev) => { if (ev.key === 'j') ev.preventDefault(); });\n",
     )
@@ -5423,26 +6567,27 @@ class DoctorGatesTest(unittest.TestCase):
     _write(self.ws / "verifiers/arch_ratchet.toml", "[ratchet]\n")
     for pname in ("alpha", "beta", "services"):
       _write(
-          self.ws / f"plugins/{pname}/Cargo.toml",
+          self.ws / f"packages/{pname}/Cargo.toml",
           f'[package]\nname = "impromptu_{pname}"\nversion = "0.1.0"\nedition ='
-          ' "2021"\n\n[dependencies]\nserde = { workspace = true }\n',
+          ' "2021"\n\n[lints]\nworkspace = true\n\n'
+          "[dependencies]\nserde = { workspace = true }\n",
       )
-      _write(self.ws / f"plugins/{pname}/README.md", f"# {pname}\n")
-      _write(self.ws / f"plugins/{pname}/tests/smoke.rs", "// smoke\n")
-    _write(self.ws / "plugins/services/src/lib.rs", "pub fn svc_ok() {}\n")
-    _write(self.ws / "plugins/services/src/contracts/arch_gates.rs", "// ok\n")
-    _write(self.ws / "plugins/alpha/src/lib.rs", "pub fn alpha_ok() {}\n")
+      _write(self.ws / f"packages/{pname}/README.md", f"# {pname}\n")
+      _write(self.ws / f"packages/{pname}/tests/smoke.rs", "// smoke\n")
+    _write(self.ws / "packages/services/src/lib.rs", "pub fn svc_ok() {}\n")
+    _write(self.ws / "packages/services/src/contracts/arch_gates.rs", "// ok\n")
+    _write(self.ws / "packages/alpha/src/lib.rs", "pub fn alpha_ok() {}\n")
     _write(
-        self.ws / "plugins/beta/src/lib.rs",
+        self.ws / "packages/beta/src/lib.rs",
         "pub fn beta_ok() {}\n#[cfg(test)]\nmod tests {\n  #[test]\n"
         "  fn shared_dup_probe_test() {}\n}\n",
     )
-    plugins_readme = self.ws / "plugins/README.md"
+    plugins_readme = self.ws / "packages/README.md"
     _write(
         plugins_readme,
         plugins_readme.read_text(encoding="utf-8")
         + "".join(
-            f"-   **`{p}`** (`plugins/{p}/`): Fixture {p} plugin.\n"
+            f"-   **`{p}`** (`packages/{p}/`): Fixture {p} plugin.\n"
             for p in ("alpha", "beta", "services")
         ),
     )
@@ -5451,7 +6596,7 @@ class DoctorGatesTest(unittest.TestCase):
         arch_md,
         arch_md.read_text(encoding="utf-8")
         + "".join(
-            f"-   `plugins/{p}/` (`impromptu_{p}`): Fixture {p}.\n"
+            f"-   `packages/{p}/` (`impromptu_{p}`): Fixture {p}.\n"
             for p in ("alpha", "beta", "services")
         ),
     )
@@ -5465,7 +6610,7 @@ class DoctorGatesTest(unittest.TestCase):
 
     # 1. Single-plugin Rust diff skips UI + perf_ratchet, runs arch-ratchet.
     res = self._run_doctor(
-        extra_args=("--changed-only", "--files", "plugins/alpha/src/lib.rs"),
+        extra_args=("--changed-only", "--files", "packages/alpha/src/lib.rs"),
         extra_env=base_env,
     )
     self._assert_pass(res)
@@ -5489,7 +6634,7 @@ class DoctorGatesTest(unittest.TestCase):
     self.assertFalse(perf_log.exists())
 
     # 3. UI diff catches ui/core/bad.js; clean UI diff invokes perf_ratchet and
-    #    skips an untouched Rust violation in plugins/alpha.
+    #    skips an untouched Rust violation in packages/alpha.
     res = self._run_doctor(
         extra_args=("--changed-only", "--files", "ui/core/bad.js"),
         extra_env=base_env,
@@ -5498,7 +6643,7 @@ class DoctorGatesTest(unittest.TestCase):
     (self.ws / "ui/core/bad.js").unlink()
     _write(self.ws / "ui/core/ok.css", ".imp-ok { color: inherit; }\n")
     _write(
-        self.ws / "plugins/alpha/src/lib.rs",
+        self.ws / "packages/alpha/src/lib.rs",
         "#[allow(dead_code)]\npub struct MockAlpha;\n",
     )
     res = self._run_doctor(
@@ -5508,47 +6653,49 @@ class DoctorGatesTest(unittest.TestCase):
     self._assert_pass(res)
     self.assertTrue(perf_log.exists(), "perf_ratchet must run on UI diff")
 
-    # 4. Touched Rust diff catches Mock*, allow(dead_code), cross-crate
+    # 4. Touched Rust diff catches Mock*, hygiene-rust-allow, cross-crate
     #    duplicate #[test], and L2 sibling edge.
     res = self._run_doctor(
-        extra_args=("--changed-only", "--files", "plugins/alpha/src/lib.rs"),
+        extra_args=("--changed-only", "--files", "packages/alpha/src/lib.rs"),
         extra_env=base_env,
     )
     self._assert_fail(res, "MockAlpha")
     _write(
-        self.ws / "plugins/alpha/src/lib.rs",
+        self.ws / "packages/alpha/src/lib.rs",
         "#[allow(dead_code)]\nfn unused() {}\n",
     )
     res = self._run_doctor(
-        extra_args=("--changed-only", "--files", "plugins/alpha/src/lib.rs"),
+        extra_args=("--changed-only", "--files", "packages/alpha/src/lib.rs"),
         extra_env=base_env,
     )
-    self._assert_fail(res, "allow(dead_code)")
+    self._assert_fail(res, "hygiene-rust-allow")
     _write(
-        self.ws / "plugins/alpha/src/lib.rs",
+        self.ws / "packages/alpha/src/lib.rs",
         "pub fn alpha_ok() {}\n#[cfg(test)]\nmod tests {\n  #[test]\n"
         "  fn shared_dup_probe_test() {}\n}\n",
     )
     res = self._run_doctor(
-        extra_args=("--changed-only", "--files", "plugins/alpha/src/lib.rs"),
+        extra_args=("--changed-only", "--files", "packages/alpha/src/lib.rs"),
         extra_env=base_env,
     )
     self._assert_fail(res, "shared_dup_probe_test")
-    _write(self.ws / "plugins/alpha/src/lib.rs", "pub fn alpha_ok() {}\n")
+    _write(self.ws / "packages/alpha/src/lib.rs", "pub fn alpha_ok() {}\n")
     _write(
-        self.ws / "plugins/alpha/Cargo.toml",
+        self.ws / "packages/alpha/Cargo.toml",
         '[package]\nname = "impromptu_alpha"\nversion = "0.1.0"\nedition ='
-        ' "2021"\n\n[dependencies]\nimpromptu_beta = { path = "../beta" }\n',
+        ' "2021"\n\n[lints]\nworkspace = true\n\n'
+        '[dependencies]\nimpromptu_beta = { path = "../beta" }\n',
     )
     res = self._run_doctor(
-        extra_args=("--changed-only", "--files", "plugins/alpha/Cargo.toml"),
+        extra_args=("--changed-only", "--files", "packages/alpha/Cargo.toml"),
         extra_env=base_env,
     )
     self._assert_fail(res, "boundary-l2-sibling-edge")
     _write(
-        self.ws / "plugins/alpha/Cargo.toml",
+        self.ws / "packages/alpha/Cargo.toml",
         '[package]\nname = "impromptu_alpha"\nversion = "0.1.0"\nedition ='
-        ' "2021"\n\n[dependencies]\nserde = { workspace = true }\n',
+        ' "2021"\n\n[lints]\nworkspace = true\n\n'
+        "[dependencies]\nserde = { workspace = true }\n",
     )
 
     # 5. Fail-closed fallback to full --strict on verifiers/, Cargo.toml, BUILD,
@@ -5602,11 +6749,11 @@ class DoctorGatesTest(unittest.TestCase):
   ) -> None:
     pg = _load_path_guards_module(self.vdir / "_path_guards.py")
     _write(
-        self.ws / "plugins/store/src/consts.rs",
+        self.ws / "packages/store/src/consts.rs",
         'pub const EDGE_CUSTOM /* note */ : &str = "custom_link";\n',
     )
     _write(
-        self.ws / "plugins/store/src/edge.rs",
+        self.ws / "packages/store/src/edge.rs",
         (
             "impl TypedEdge for CustomEdge {\n"
             "  const KIND: &'static str = EDGE_CUSTOM;\n"
@@ -5619,6 +6766,1145 @@ class DoctorGatesTest(unittest.TestCase):
     kinds = pg._collect_rust_registered_typed_edge_kinds(self.ws)
     self.assertIn("custom_link", kinds)
     self.assertIn("lit_link", kinds)
+
+  def test_r8_rust_allow_and_compiler_lint_parity_gates(self) -> None:
+    pg = _load_path_guards_module(self.vdir / "_path_guards.py")
+
+    # Positive Rust cases: comments, strings, strictly test-only cfg/cfg_attr.
+    clean_rs = (
+        "// #[allow(dead_code)] in comment is fine\n"
+        'pub const S: &str = "#[allow(unused)]";\n'
+        'pub const R: &str = r#"#![allow(clippy::all)]"#;\n'
+        "#[cfg_attr(test, allow(dead_code))]\n"
+        "pub fn ok() {}\n"
+        "#[cfg(test)]\n"
+        "mod tests {\n"
+        "    #[allow(dead_code)]\n"
+        "    fn helper() {}\n"
+        "}\n"
+        "#[cfg(all(test, unix))]\n"
+        "#[expect(unused_variables)]\n"
+        "fn unix_test_only() {}\n"
+    )
+    self.assertEqual(
+        pg.scan_rust_prod_allows("packages/store/src/ok.rs", clean_rs), []
+    )
+
+    # Negative Rust cases: single/multi-line, inner, expect, non-test cfg.
+    for label, snippet in (
+        ("dead_code", "#[allow(dead_code)]\nfn f() {}\n"),
+        ("unused", "#[allow(unused)]\nfn f() {}\n"),
+        ("inner_clippy", "#![allow(clippy::too_many_arguments)]\n"),
+        (
+            "multiline",
+            "#[\n  allow(\n    clippy::needless_return,\n  )\n]\nfn f() {}\n",
+        ),
+        ("comment_split", "#[allow /* c */ (unused)]\nfn f() {}\n"),
+        ("comment_before", "#[/* c */ allow(unused)]\nfn f() {}\n"),
+        ("expect", "#[expect(dead_code)]\nfn f() {}\n"),
+        (
+            "cfg_not_test",
+            "#[cfg(not(test))]\n#[allow(dead_code)]\nfn f() {}\n",
+        ),
+        (
+            "cfg_any_test",
+            "#[cfg(any(test, unix))]\n#[allow(dead_code)]\nfn f() {}\n",
+        ),
+        (
+            "cfg_attr_not_test",
+            "#[cfg_attr(not(test), allow(unused))]\nfn f() {}\n",
+        ),
+        (
+            "cfg_attr_nested",
+            (
+                "#[cfg_attr(unix, cfg_attr(not(test), expect(dead_code)))]\n"
+                "fn f() {}\n"
+            ),
+        ),
+    ):
+      with self.subTest(rust_allow=label):
+        hits = pg.scan_rust_prod_allows("packages/store/src/bad.rs", snippet)
+        self.assertEqual(len(hits), 1, (label, hits))
+        self.assertEqual(hits[0][0], "hygiene-rust-allow")
+
+    # End-to-end through doctor.sh: test files may keep #[allow], while prod
+    # Rust suppressions hard-fail even under STRICT_ARCH=0.
+    _write(
+        self.ws / "packages/store/tests/allow_ok_test.rs",
+        "#[allow(dead_code)]\nfn unused_helper() {}\n#[test]\nfn t_ok() {}\n",
+    )
+    self._assert_pass(self._run_doctor())
+
+    orig_store_lib = (self.ws / "packages/store/src/lib.rs").read_text(
+        encoding="utf-8"
+    )
+    _write(
+        self.ws / "packages/store/src/lib.rs",
+        "#[\n  allow(unused)\n]\npub fn bad() {}\n",
+    )
+    res_audit = self._run_doctor(strict=False, extra_env={"STRICT_ARCH": "0"})
+    self._assert_fail(res_audit, "hygiene-rust-allow")
+    _write(self.ws / "packages/store/src/lib.rs", orig_store_lib)
+
+    # Compiler-lint parity: missing member [lints] fails closed even with
+    # STRICT_ARCH=0.
+    orig_store = (self.ws / "packages/store/Cargo.toml").read_text(
+        encoding="utf-8"
+    )
+    _write(
+        self.ws / "packages/store/Cargo.toml",
+        orig_store.replace("[lints]\nworkspace = true\n\n", ""),
+    )
+    self._assert_fail(
+        self._run_doctor(strict=False, extra_env={"STRICT_ARCH": "0"}),
+        "compiler-lint-parity",
+    )
+    _write(self.ws / "packages/store/Cargo.toml", orig_store)
+
+    # Frozen protected-root manifests (core/Cargo.toml, imp/Cargo.toml, and
+    # imp/tests/common/Cargo.toml) may temporarily omit `[lints] workspace =
+    # true`, while hygiene-rust-allow still enforces 0 violations across
+    # core/ and imp/, and every non-protected member (including newly added
+    # packages/* crates and eval/) must declare `[lints] workspace = true`.
+    orig_core_cargo = (self.ws / "core/Cargo.toml").read_text(encoding="utf-8")
+    orig_imp_cargo = (self.ws / "imp/Cargo.toml").read_text(encoding="utf-8")
+    orig_root = (self.ws / "Cargo.toml").read_text(encoding="utf-8")
+    orig_arch = (self.ws / "ARCHITECTURE.md").read_text(encoding="utf-8")
+    orig_plugins_md = (self.ws / "packages/README.md").read_text(
+        encoding="utf-8"
+    )
+    _write(
+        self.ws / "core/Cargo.toml",
+        orig_core_cargo.replace("\n[lints]\nworkspace = true\n", ""),
+    )
+    _write(
+        self.ws / "imp/Cargo.toml",
+        orig_imp_cargo.replace(
+            "[lints]\nworkspace = true\n",
+            '[lints.rust]\nunexpected_cfgs = { level = "warn", '
+            "check-cfg = ['cfg(split_store_sqlite)'] }\n",
+        ),
+    )
+    _write(
+        self.ws / "imp/tests/common/Cargo.toml",
+        '[package]\nname = "imp_test_common"\nversion = "0.1.0"\n'
+        'edition = "2021"\n',
+    )
+    _write(self.ws / "imp/tests/common/src/lib.rs", "pub fn helper() {}\n")
+    _write(
+        self.ws / "Cargo.toml",
+        orig_root.replace(
+            'members = ["core", "imp", "packages/*"]',
+            'members = ["core", "imp", "imp/tests/common", "packages/*"]',
+        ),
+    )
+    _write(
+        self.ws / "ARCHITECTURE.md",
+        orig_arch
+        + "-   `imp/tests/common/` (`imp_test_common`): Test helpers.\n",
+    )
+    self._assert_pass(self._run_doctor())
+
+    orig_core_lib = (self.ws / "core/src/lib.rs").read_text(encoding="utf-8")
+    orig_imp_lib = (self.ws / "imp/src/lib.rs").read_text(encoding="utf-8")
+    _write(self.ws / "core/src/lib.rs", "#[allow(unused)]\npub fn ok() {}\n")
+    _write(
+        self.ws / "imp/src/lib.rs",
+        "#[expect(dead_code)]\npub fn run() {}\n",
+    )
+    _write(
+        self.ws / "push-relay/src/bad.rs",
+        "#[allow(dead_code)]\npub fn relay_bad() {}\n",
+    )
+    res_prot = self._run_doctor()
+    self._assert_fail(res_prot, "hygiene-rust-allow")
+    self._assert_fail(res_prot, "core/src/lib.rs:1")
+    self._assert_fail(res_prot, "imp/src/lib.rs:1")
+    self._assert_fail(res_prot, "push-relay/src/bad.rs:1")
+    _write(self.ws / "core/src/lib.rs", orig_core_lib)
+    _write(self.ws / "imp/src/lib.rs", orig_imp_lib)
+    shutil.rmtree(self.ws / "push-relay")
+
+    _write(
+        self.ws / "packages/extra/Cargo.toml",
+        '[package]\nname = "impromptu_extra"\nversion = "0.1.0"\n'
+        'edition = "2021"\n',
+    )
+    _write(self.ws / "packages/extra/src/lib.rs", "pub fn extra_ok() {}\n")
+    _write(
+        self.ws / "packages/extra/tests/extra_test.rs",
+        "#[test]\nfn extra_smoke() {}\n",
+    )
+    _write(self.ws / "packages/extra/README.md", "# extra\n")
+    _write(
+        self.ws / "ARCHITECTURE.md",
+        orig_arch
+        + "-   `imp/tests/common/` (`imp_test_common`): Test helpers.\n"
+        + "-   `packages/extra/` (`impromptu_extra`): Extra.\n",
+    )
+    _write(
+        self.ws / "packages/README.md",
+        orig_plugins_md
+        + "-   **`extra`** (`packages/extra/`): Fixture extra plugin.\n",
+    )
+    res_new_plugin = self._run_doctor()
+    self._assert_fail(res_new_plugin, "compiler-lint-parity")
+    self._assert_fail(res_new_plugin, "packages/extra/Cargo.toml")
+
+    _write(
+        self.ws / "packages/extra/Cargo.toml",
+        '[package]\nname = "impromptu_extra"\nversion = "0.1.0"\n'
+        'edition = "2021"\n\n[lints.rust]\nunused_lifetimes = "warn"\n',
+    )
+    res_override = self._run_doctor()
+    self._assert_fail(res_override, "compiler-lint-parity")
+    self._assert_fail(res_override, "packages/extra/Cargo.toml")
+
+    _write(
+        self.ws / "packages/extra/Cargo.toml",
+        '[package]\nname = "impromptu_extra"\nversion = "0.1.0"\n'
+        'edition = "2021"\n\n[lints]\nworkspace = true\n',
+    )
+    self._assert_pass(self._run_doctor())
+
+    # Non-protected members (eval/, imp/extra/) are never carved out.
+    _write(
+        self.ws / "eval/Cargo.toml",
+        '[package]\nname = "impromptu_eval"\nversion = "0.1.0"\n'
+        'edition = "2021"\n',
+    )
+    _write(self.ws / "eval/src/lib.rs", "pub fn eval_ok() {}\n")
+    _write(
+        self.ws / "imp/extra/Cargo.toml",
+        '[package]\nname = "imp_extra"\nversion = "0.1.0"\nedition = "2021"\n',
+    )
+    _write(self.ws / "imp/extra/src/lib.rs", "pub fn extra() {}\n")
+    _write(
+        self.ws / "Cargo.toml",
+        orig_root.replace(
+            'members = ["core", "imp", "packages/*"]',
+            'members = ["core", "imp", "imp/tests/common", "imp/extra",'
+            ' "eval", "packages/*"]',
+        ),
+    )
+    _write(
+        self.ws / "ARCHITECTURE.md",
+        orig_arch
+        + "-   `eval/` (`impromptu_eval`): Eval.\n"
+        + "-   `imp/extra/` (`imp_extra`): Extra.\n"
+        + "-   `imp/tests/common/` (`imp_test_common`): Test helpers.\n"
+        + "-   `packages/extra/` (`impromptu_extra`): Extra.\n",
+    )
+    res_other = self._run_doctor()
+    self._assert_fail(res_other, "compiler-lint-parity")
+    self._assert_fail(res_other, "eval/Cargo.toml")
+    self._assert_fail(res_other, "imp/extra/Cargo.toml")
+    for carved in (
+        "core/Cargo.toml",
+        "imp/Cargo.toml",
+        "imp/tests/common/Cargo.toml",
+    ):
+      self.assertNotIn(carved, res_other.stdout + res_other.stderr)
+
+    shutil.rmtree(self.ws / "packages/extra")
+    shutil.rmtree(self.ws / "imp/tests/common")
+    shutil.rmtree(self.ws / "imp/extra")
+    shutil.rmtree(self.ws / "eval")
+    _write(self.ws / "core/Cargo.toml", orig_core_cargo)
+    _write(self.ws / "imp/Cargo.toml", orig_imp_cargo)
+    _write(self.ws / "Cargo.toml", orig_root)
+    _write(self.ws / "ARCHITECTURE.md", orig_arch)
+    _write(self.ws / "packages/README.md", orig_plugins_md)
+
+    # Standalone mobile/rust/Cargo.toml and push-relay/Cargo.toml parity, plus
+    # push-relay/ hygiene-rust-allow positive (tests/ & target/) and negative
+    # (src/ #[allow] & #[expect]) cases.
+    for sa_dir, sa_pkg in (
+        ("mobile/rust", "impromptu_mobile"),
+        ("push-relay", "impromptu_push_relay"),
+    ):
+      sa_cargo_rel = f"{sa_dir}/Cargo.toml"
+      sa_ok = (
+          f'[package]\nname = "{sa_pkg}"\nversion = "0.1.0"\n'
+          'edition = "2021"\n\n'
+          "[lints]\nworkspace = true\n\n"
+          '[workspace]\nresolver = "2"\n\n'
+          "[workspace.lints.rust]\n"
+          'unsafe_op_in_unsafe_fn = "deny"\n\n'
+          "[workspace.lints.clippy]\n"
+          'todo = "deny"\n'
+      )
+      _write(self.ws / sa_cargo_rel, sa_ok)
+      _write(self.ws / f"{sa_dir}/src/lib.rs", "pub fn ok() {}\n")
+      _write(
+          self.ws / f"{sa_dir}/tests/allow_ok_test.rs",
+          f"#[allow(dead_code)]\nfn helper() {{}}\n"
+          f"#[test]\nfn {sa_pkg}_allow_ok() {{}}\n",
+      )
+      _write(
+          self.ws / f"{sa_dir}/target/generated.rs",
+          "#[allow(dead_code)]\npub fn generated() {}\n",
+      )
+      self._assert_pass(self._run_doctor())
+
+      _write(
+          self.ws / f"{sa_dir}/src/bad_allow.rs",
+          "#[allow(dead_code)]\npub fn bad_allow() {}\n",
+      )
+      _write(
+          self.ws / f"{sa_dir}/src/bad_expect.rs",
+          "#[expect(unused_variables)]\npub fn bad_expect() {}\n",
+      )
+      res_sa_allow = self._run_doctor()
+      self._assert_fail(res_sa_allow, "hygiene-rust-allow")
+      self._assert_fail(res_sa_allow, f"{sa_dir}/src/bad_allow.rs:1")
+      self._assert_fail(res_sa_allow, f"{sa_dir}/src/bad_expect.rs:1")
+      self.assertNotIn(
+          f"{sa_dir}/tests/allow_ok_test.rs",
+          res_sa_allow.stdout + res_sa_allow.stderr,
+      )
+      self.assertNotIn(
+          f"{sa_dir}/target/generated.rs",
+          res_sa_allow.stdout + res_sa_allow.stderr,
+      )
+      (self.ws / f"{sa_dir}/src/bad_allow.rs").unlink()
+      (self.ws / f"{sa_dir}/src/bad_expect.rs").unlink()
+
+      _write(
+          self.ws / sa_cargo_rel,
+          sa_ok.replace("[lints]\nworkspace = true\n\n", ""),
+      )
+      res_sa_no_lints = self._run_doctor()
+      self._assert_fail(res_sa_no_lints, "compiler-lint-parity")
+      self._assert_fail(res_sa_no_lints, sa_cargo_rel)
+      _write(
+          self.ws / sa_cargo_rel,
+          sa_ok.replace('todo = "deny"\n', 'todo = "warn"\n'),
+      )
+      res_sa_drift = self._run_doctor()
+      self._assert_fail(res_sa_drift, "compiler-lint-parity")
+      self._assert_fail(res_sa_drift, sa_cargo_rel)
+      self._assert_fail(res_sa_drift, "must match root Cargo.toml")
+      shutil.rmtree(self.ws / sa_dir.split("/", 1)[0])
+
+    # Root Cargo.toml forbidden `allow` level and missing clippy table.
+    _write(
+        self.ws / "Cargo.toml",
+        orig_root.replace(
+            'unsafe_op_in_unsafe_fn = "deny"',
+            'unsafe_op_in_unsafe_fn = "allow"',
+        ),
+    )
+    self._assert_fail(self._run_doctor(), "forbidden `allow` level")
+    _write(
+        self.ws / "Cargo.toml",
+        orig_root.replace('[workspace.lints.clippy]\ntodo = "deny"\n\n', ""),
+    )
+    self._assert_fail(
+        self._run_doctor(), "missing or empty `[workspace.lints.clippy]`"
+    )
+    _write(self.ws / "Cargo.toml", orig_root)
+
+  def test_w0_unbundling_monotonic_ratchets(self) -> None:
+    """Verifies W0 OSS plugin-edge, UI-macro, TS cross-import, and top-level dir ratchets."""
+    arch_bin = self.tmp / "fake_arch_imp"
+    _write_exec(arch_bin, "#!/usr/bin/env bash\nexit 0\n")
+    base_env = {"IMP_ARCH_BIN": str(arch_bin)}
+    _write(
+        self.ws / "packages/turn/Cargo.toml",
+        '[package]\nname = "impromptu_turn"\nversion = "0.1.0"\nedition ='
+        ' "2021"\n\n[lints]\nworkspace = true\n',
+    )
+    _write(self.ws / "packages/turn/src/lib.rs", "pub fn turn_ok() {}\n")
+    _write(
+        self.ws / "packages/turn/plugin.toml",
+        'name = "turn"\nversion = "0.1.0"\nrpc_version = 1\n',
+    )
+    _write(self.ws / "packages/turn/README.md", "# Turn\n")
+    _write(
+        self.ws / "packages/turn/tests/turn_test.rs",
+        "#[test]\nfn w0_turn_smoke_test() {}\n",
+    )
+    _write(
+        self.ws / "packages/alpha/Cargo.toml",
+        '[package]\nname = "impromptu_alpha"\nversion = "0.1.0"\nedition ='
+        ' "2021"\n\n[lints]\nworkspace = true\n\n'
+        '[dependencies]\nimpromptu_turn = { path = "../turn" }\n',
+    )
+    _write(
+        self.ws / "packages/alpha/src/lib.rs",
+        'const MANIFEST: &str = include_str!("../plugin.toml");\n'
+        "pub fn alpha_ok() -> &'static str { MANIFEST }\n",
+    )
+    _write(
+        self.ws / "packages/alpha/plugin.toml",
+        'name = "alpha"\nversion = "0.1.0"\nrpc_version = 1\n',
+    )
+    _write(self.ws / "packages/alpha/README.md", "# Alpha\n")
+    _write(
+        self.ws / "packages/alpha/tests/alpha_test.rs",
+        "#[test]\nfn w0_alpha_smoke_test() {}\n",
+    )
+    _write(
+        self.ws / "ARCHITECTURE.md",
+        (self.ws / "ARCHITECTURE.md").read_text(encoding="utf-8")
+        + "- `packages/turn/` (`impromptu_turn`): Turn.\n"
+        + "- `packages/alpha/` (`impromptu_alpha`): Alpha.\n",
+    )
+    _write(
+        self.ws / "packages/README.md",
+        (self.ws / "packages/README.md").read_text(encoding="utf-8")
+        + "-   **`turn`** (`packages/turn/`): Fixture turn plugin.\n"
+        + "-   **`alpha`** (`packages/alpha/`): Fixture alpha plugin.\n",
+    )
+    _write(
+        self.ws / "verifiers/arch_ratchet.toml",
+        "schema_version = 1\n\n[unbundling_ratchets]\n"
+        "oss_plugin_edges_total = 64\n"
+        "oss_l2_sibling_dep_edges = 4\n"
+        "oss_plugin_edges_to_turn = 26\n"
+        "oss_plugin_edges_to_store = 21\n"
+        "oss_plugin_edges_to_agents = 10\n"
+        "oss_plugin_edges_to_models = 4\n"
+        "oss_plugin_edges_to_shell = 2\n"
+        "oss_plugin_edges_to_knowledge = 1\n"
+        "oss_plugin_ui_include_macros = 147\n"
+        "oss_cross_plugin_ts_imports = 0\n",
+    )
+    self._assert_pass(self._run_doctor(extra_env=base_env))
+
+    # 1. Raising ceiling above locked W0 baseline fails closed.
+    _write(
+        self.ws / "verifiers/arch_ratchet.toml",
+        "schema_version = 1\n\n[unbundling_ratchets]\n"
+        "oss_plugin_edges_total = 65\n",
+    )
+    self._assert_fail(
+        self._run_doctor(extra_env=base_env), "boundary-ratchet-ceiling"
+    )
+
+    # 2. Lowering edge ceiling below live edge count fails closed.
+    _write(
+        self.ws / "verifiers/arch_ratchet.toml",
+        "schema_version = 1\n\n[unbundling_ratchets]\n"
+        "oss_plugin_edges_total = 0\n"
+        "oss_plugin_edges_to_turn = 0\n",
+    )
+    self._assert_fail(
+        self._run_doctor(extra_env=base_env), "boundary-plugin-edge-ratchet"
+    )
+
+    # 3. UI include_bytes!/include_str! macro count fails past ratchet.
+    _write(
+        self.ws / "verifiers/arch_ratchet.toml",
+        "schema_version = 1\n\n[unbundling_ratchets]\n"
+        "oss_plugin_ui_include_macros = 0\n",
+    )
+    # Non-UI include_str!("../plugin.toml") must not trigger UI-macro count.
+    self._assert_pass(self._run_doctor(extra_env=base_env))
+    _write(
+        self.ws / "packages/alpha/src/lib.rs",
+        'const ASSET: &[u8] = include_bytes!("../ui/dist/index.js");\n'
+        "pub fn alpha_ok() -> usize { ASSET.len() }\n",
+    )
+    self._assert_fail(
+        self._run_doctor(extra_env=base_env), "boundary-ui-include-ratchet"
+    )
+    _write(
+        self.ws / "packages/alpha/src/lib.rs",
+        "pub fn alpha_ok() {}\n",
+    )
+    _write(
+        self.ws / "verifiers/arch_ratchet.toml",
+        "schema_version = 1\n\n[unbundling_ratchets]\n"
+        "oss_plugin_ui_include_macros = 147\n",
+    )
+
+    # 4. Cross-plugin TS import fails closed even via side-effect import.
+    _write(
+        self.ws / "packages/alpha/ui/index.ts",
+        "import '../../turn/ui/panel.js';\n",
+    )
+    res_ts = self._run_doctor(
+        extra_args=("--ui-only", "--skip-build-fe", "--strict"),
+        extra_env=base_env,
+    )
+    self._assert_fail(res_ts, "boundary-cross-plugin-ts-ratchet")
+    (self.ws / "packages/alpha/ui/index.ts").unlink()
+
+    # 5. Forbidden top-level junk drawer directory fails closed.
+    (self.ws / "utils").mkdir(exist_ok=True)
+    try:
+      self._assert_fail(
+          self._run_doctor(extra_env=base_env), "boundary-no-contracts-dir"
+      )
+    finally:
+      shutil.rmtree(self.ws / "utils", ignore_errors=True)
+
+  def test_w2_core_pure_traits_io_and_intra_isolation(self) -> None:
+    arch_bin = self.tmp / "fake_arch_imp"
+    _write_exec(arch_bin, "#!/usr/bin/env bash\nexit 0\n")
+    base_env = {
+        "IMPROMPTU_OWNER_APPROVED_CORE": "1",
+        "IMP_ARCH_BIN": str(arch_bin),
+    }
+    _write(
+        self.ws / "core/src/lib.rs",
+        "pub mod agent;\n"
+        "pub mod pkg;\n"
+        "pub mod protocol;\n"
+        "pub mod state;\n"
+        "pub mod tool;\n"
+        "pub mod types;\n",
+    )
+    _write(self.ws / "core/src/types.rs", "pub struct AgentId(String);\n")
+    _write(self.ws / "core/src/tool/mod.rs", "pub struct ToolSpec;\n")
+    _write(
+        self.ws / "core/src/state/mod.rs",
+        "use crate::tool::ToolSpec;\npub trait StoreBackend {}\n",
+    )
+    _write(
+        self.ws / "core/src/agent/mod.rs",
+        "pub enum CompactionTrigger { TurnDone }\n",
+    )
+    _write(
+        self.ws / "core/src/protocol/mod.rs",
+        "use crate::tool::ToolSpec;\npub trait Protocol {}\n",
+    )
+    _write(
+        self.ws / "core/src/pkg/mod.rs",
+        "use crate::agent::CompactionTrigger;\n"
+        "use crate::tool::ToolSpec;\n"
+        "pub struct PackageManifest;\n",
+    )
+    self._assert_pass(self._run_doctor(extra_env=base_env))
+
+    # 1. Pure-traits I/O denylist catches direct and grouped std/tokio I/O.
+    _write(
+        self.ws / "core/src/protocol/mod.rs",
+        "use std::{\n  collections::BTreeMap,\n  fs,\n};\npub trait"
+        " Protocol {}\n",
+    )
+    self._assert_fail(
+        self._run_doctor(extra_env=base_env),
+        "pure core::protocol must not use `std::fs`",
+    )
+    _write(
+        self.ws / "core/src/protocol/mod.rs",
+        "use tokio::{sync::Notify, net::TcpStream};\npub trait Protocol {}\n",
+    )
+    self._assert_fail(
+        self._run_doctor(extra_env=base_env),
+        "pure core::protocol must not use `tokio::net`",
+    )
+    _write(
+        self.ws / "core/src/protocol/mod.rs",
+        "use crate::tool::ToolSpec;\npub trait Protocol {}\n",
+    )
+
+    # 2. Intra-core isolation blocks state<->agent<->protocol and
+    # pkg->state/protocol.
+    _write(
+        self.ws / "core/src/protocol/mod.rs",
+        "use crate::{types::AgentId, state::StoreBackend};\npub trait"
+        " Protocol {}\n",
+    )
+    self._assert_fail(
+        self._run_doctor(extra_env=base_env),
+        "forbidden intra-core import `core::protocol` -> `core::state`",
+    )
+    _write(
+        self.ws / "core/src/pkg/mod.rs",
+        "use crate::protocol::Protocol;\npub struct PackageManifest;\n",
+    )
+    self._assert_fail(
+        self._run_doctor(extra_env=base_env),
+        "forbidden intra-core import `core::pkg` -> `core::protocol`",
+    )
+    _write(
+        self.ws / "core/src/pkg/mod.rs",
+        "use crate::agent::CompactionTrigger;\n"
+        "use crate::tool::ToolSpec;\n"
+        "pub struct PackageManifest;\n",
+    )
+    _write(
+        self.ws / "core/src/protocol/mod.rs",
+        "use crate::tool::ToolSpec;\npub trait Protocol {}\n",
+    )
+
+    # 3. core::ui and core::skill are strictly banned.
+    _write(self.ws / "core/src/ui/mod.rs", "pub struct Bad;\n")
+    self._assert_fail(
+        self._run_doctor(extra_env=base_env),
+        "Forbidden path in core/: core/src/ui",
+    )
+    shutil.rmtree(self.ws / "core/src/ui", ignore_errors=True)
+
+  def test_w3_1b_ui_manifest_arch_freshness_and_view_safety_parity(
+      self,
+  ) -> None:
+    """Verifies ui/manifest/src freshness, Mock* scan, and view-safety-parity."""
+    fake_bin = self.tmp / "w3_1b_bin"
+    cargo_log = self.tmp / "cargo_build.log"
+    arch_log = self.tmp / "arch_prebuilt.log"
+    arch_bin = self.tmp / "fake_arch_imp"
+    built_imp = self.ws / "target/debug/imp"
+    _write_exec(
+        arch_bin,
+        f'#!/usr/bin/env bash\necho "$*" >> "{arch_log}"\nexit 0\n',
+    )
+    # Shadow any host `imp` on PATH so _arch_is_fresh cannot fall back to it.
+    _write_exec(fake_bin / "imp", "#!/usr/bin/env bash\nexit 1\n")
+    _write_exec(
+        fake_bin / "cargo",
+        "#!/usr/bin/env bash\n"
+        'if [[ "${1:-}" == "build" ]]; then\n'
+        f'  echo "$*" >> "{cargo_log}"\n'
+        f'  out="${{CARGO_TARGET_DIR:-{self.ws}/target}}/debug/imp"\n'
+        '  mkdir -p "$(dirname "${out}")"\n'
+        '  printf \'#!/usr/bin/env bash\\nexit 0\\n\' > "${out}"\n'
+        '  chmod +x "${out}"\n'
+        "fi\n"
+        "exit 0\n",
+    )
+    path_override = f"{fake_bin}:{self.stub_bin}:{os.environ.get('PATH', '')}"
+    base_env = {
+        "BASH_ENV": "",
+        "IMP_BIN": "",
+        "CARGO_TARGET_DIR": "",
+        "IMP_ARCH_SKIP_PATH": "0",
+        "IMP_ARCH_BIN": str(arch_bin),
+    }
+
+    _write(self.ws / "verifiers/arch_ratchet.toml", "[ratchet]\n")
+    _write(
+        self.ws / "ui/manifest/Cargo.toml",
+        '[package]\nname = "impromptu_ui_manifest"\nversion = "0.1.0"\n'
+        'edition = "2021"\n\n[lints]\nworkspace = true\n',
+    )
+    _write(self.ws / "ui/manifest/src/lib.rs", "pub mod arch_pages;\n")
+    _write(self.ws / "ui/manifest/src/arch_pages.rs", "pub fn pages_ok() {}\n")
+    _write(self.ws / "ui/manifest/src/blocks.rs", "pub fn blocks_ok() {}\n")
+    _write(
+        self.ws / "ui/manifest/src/shortcuts/manifest.rs",
+        "pub fn shortcuts_ok() {}\n",
+    )
+    _write(
+        self.ws / "ui/manifest/src/views_validate/spec.rs",
+        "pub fn spec_ok() {}\n",
+    )
+
+    consts = {
+        "PROTO_SEGMENTS": ("__proto__", "prototype", "constructor"),
+        "DENIED_CAP_PREFIXES": ("shell", "fs"),
+        "UI_BARE_CAPS": ("ui.read",),
+        "FORBIDDEN_SANDBOX_CAPS": ("shell",),
+        "DISALLOWED_CMD_CAPS": ("shell",),
+        "SHELL_RESERVED_PAGES": ("home",),
+        "PROTECTED_DOMAIN_KINDS": ("task",),
+        "DISALLOWED_PROP_KEYS": ("dangerouslySetInnerHTML",),
+    }
+    py_lines = [
+        f"{name} = frozenset({list(vals)!r})\n"
+        for name, vals in consts.items()
+    ]
+    _write(
+        self.ws / "ui/skills/construct-view/scripts/validate_view.py",
+        "".join(py_lines),
+    )
+
+    def _rs_validator(
+        denied: tuple[str, ...] = ("shell", "fs"),
+        wildcard_guard: bool = True,
+    ) -> str:
+      lines = []
+      for name, vals in consts.items():
+        items = denied if name == "DENIED_CAP_PREFIXES" else vals
+        joined = ", ".join(f'"{v}"' for v in items)
+        lines.append(f"const {name}: &[&str] = &[{joined}];\n")
+      wc = ' || cap.ends_with(":*")' if wildcard_guard else ""
+      lines.append(
+          "fn is_denied_surface_capability(cap: &str) -> bool {\n"
+          '    cap == "plugin.action"'
+          f"{wc}\n"
+          '        || cap.starts_with("tools.call:")\n'
+          "        || DENIED_CAP_PREFIXES.iter().any(|p| cap == *p)\n"
+          "}\n"
+      )
+      return "".join(lines)
+
+    _write(
+        self.ws / "packages/views/Cargo.toml",
+        '[package]\nname = "impromptu_views"\nversion = "0.1.0"\n'
+        'edition = "2021"\n\n[lints]\nworkspace = true\n',
+    )
+    _write(self.ws / "packages/views/README.md", "# Views\n")
+    _write(self.ws / "packages/views/tests/smoke.rs", "// smoke\n")
+    _write(self.ws / "packages/views/src/validate.rs", _rs_validator())
+    _write(self.ws / "ui/manifest/src/views_validate.rs", _rs_validator())
+    _write(
+        self.ws / "packages/README.md",
+        (self.ws / "packages/README.md").read_text(encoding="utf-8")
+        + "-   **`views`** (`packages/views/`): Fixture views plugin.\n",
+    )
+    _write(
+        self.ws / "ARCHITECTURE.md",
+        (self.ws / "ARCHITECTURE.md").read_text(encoding="utf-8")
+        + "-   `packages/views/` (`impromptu_views`): Fixture views.\n",
+    )
+
+    def _reset_fresh(bin_mtime: float) -> None:
+      cargo_log.unlink(missing_ok=True)
+      arch_log.unlink(missing_ok=True)
+      built_imp.unlink(missing_ok=True)
+      os.utime(arch_bin, (bin_mtime, bin_mtime))
+
+    # 1. Fresh IMP_ARCH_BIN is reused and matching validators pass.
+    base_t = arch_bin.stat().st_mtime + 60
+    _reset_fresh(base_t)
+    self._assert_pass(
+        self._run_doctor(extra_env=base_env, path_override=path_override)
+    )
+    self.assertFalse(cargo_log.exists(), "fresh IMP_ARCH_BIN must be reused")
+    self.assertIn("--check", arch_log.read_text(encoding="utf-8"))
+
+    # 2. _arch_is_fresh rejects IMP_ARCH_BIN older than ui/manifest files
+    #    (top-level, nested, and Cargo.toml).
+    for idx, rel in enumerate((
+        "ui/manifest/src/arch_pages.rs",
+        "ui/manifest/src/shortcuts/manifest.rs",
+        "ui/manifest/Cargo.toml",
+    )):
+      bin_t = base_t + (idx + 1) * 100
+      _reset_fresh(bin_t)
+      os.utime(self.ws / rel, (bin_t + 20, bin_t + 20))
+      self._assert_pass(
+          self._run_doctor(extra_env=base_env, path_override=path_override)
+      )
+      self.assertTrue(
+          cargo_log.exists(), f"newer {rel} must trigger cargo build"
+      )
+      if arch_log.exists():
+        self.assertNotIn("--check", arch_log.read_text(encoding="utf-8"))
+
+    # 3. DOCTOR_TOUCHED_ARCH_SRC bypasses even a strictly newer IMP_ARCH_BIN.
+    for rel in (
+        "ui/manifest/src/blocks.rs",
+        "ui/manifest/src/shortcuts/manifest.rs",
+        "ui/manifest/src/views_validate/spec.rs",
+        "ui/manifest/Cargo.toml",
+    ):
+      _reset_fresh(base_t + 1000)
+      self._assert_pass(
+          self._run_doctor(
+              extra_args=("--changed-only", "--files", rel),
+              extra_env=base_env,
+              path_override=path_override,
+          )
+      )
+      self.assertTrue(
+          cargo_log.exists(),
+          f"--changed-only touching {rel} must bypass IMP_ARCH_BIN",
+      )
+      self.assertFalse(
+          arch_log.exists(),
+          f"IMP_ARCH_BIN must not run when {rel} is touched",
+      )
+
+    # 4. Constant drift in ui/manifest/src/views_validate.rs is not masked by
+    #    a clean packages/views/src/validate.rs (including --changed-only).
+    _write(
+        self.ws / "ui/manifest/src/views_validate.rs",
+        _rs_validator(denied=("shell",)),
+    )
+    res = self._run_doctor(
+        extra_args=(
+            "--changed-only",
+            "--files",
+            "ui/manifest/src/views_validate.rs",
+        ),
+        extra_env=base_env,
+        path_override=path_override,
+    )
+    self._assert_fail(res, "[view-safety-parity]")
+    self.assertIn("ui/manifest/src/views_validate.rs", res.stdout + res.stderr)
+    self.assertIn("DENIED_CAP_PREFIXES", res.stdout + res.stderr)
+
+    # 5. Predicate guard drop in ui/manifest/src/views_validate.rs is not
+    #    masked by packages/views/src/validate.rs's clean definition.
+    _write(
+        self.ws / "ui/manifest/src/views_validate.rs",
+        _rs_validator(wildcard_guard=False),
+    )
+    res = self._run_doctor(extra_env=base_env, path_override=path_override)
+    self._assert_fail(res, "[view-safety-parity]")
+    self.assertIn("ui/manifest/src/views_validate.rs", res.stdout + res.stderr)
+    self.assertIn("is_denied_surface_capability", res.stdout + res.stderr)
+    _write(self.ws / "ui/manifest/src/views_validate.rs", _rs_validator())
+
+    # 6. --changed-only on ui/manifest/src/ pairs with packages/views/.
+    _write(
+        self.ws / "packages/views/src/validate.rs",
+        _rs_validator(denied=("shell",)),
+    )
+    res = self._run_doctor(
+        extra_args=(
+            "--changed-only",
+            "--files",
+            "ui/manifest/src/views_validate.rs",
+        ),
+        extra_env=base_env,
+        path_override=path_override,
+    )
+    self._assert_fail(res, "[view-safety-parity]")
+    self.assertIn("packages/views/src/validate.rs", res.stdout + res.stderr)
+
+    # 7. Missing Python constant is reported once when both copies exist.
+    _write(self.ws / "packages/views/src/validate.rs", _rs_validator())
+    _write(
+        self.ws / "ui/skills/construct-view/scripts/validate_view.py",
+        "".join(l for l in py_lines if not l.startswith("UI_BARE_CAPS =")),
+    )
+    res = self._run_doctor(extra_env=base_env, path_override=path_override)
+    self._assert_fail(res, "missing security constant `UI_BARE_CAPS`")
+    self.assertEqual(
+        (res.stdout + res.stderr).count(
+            "missing security constant `UI_BARE_CAPS`"
+        ),
+        1,
+    )
+    _write(
+        self.ws / "ui/skills/construct-view/scripts/validate_view.py",
+        "".join(py_lines),
+    )
+
+    # 8. Post-dedup: ui/manifest/src/views_validate.rs alone still enforces
+    #    parity after packages/views/src/validate.rs is removed.
+    (self.ws / "packages/views/src/validate.rs").unlink()
+    _write(
+        self.ws / "ui/manifest/src/views_validate.rs",
+        _rs_validator(denied=("shell",)),
+    )
+    res = self._run_doctor(extra_env=base_env, path_override=path_override)
+    self._assert_fail(res, "ui/manifest/src/views_validate.rs")
+    _write(self.ws / "ui/manifest/src/views_validate.rs", _rs_validator())
+
+    # 9. Production Mock*/MOCK_ scan covers ui/manifest/src/.
+    _write(
+        self.ws / "ui/manifest/src/blocks.rs",
+        "pub struct MockManifestBlock;\n",
+    )
+    self._assert_fail(
+        self._run_doctor(
+            extra_args=(
+                "--changed-only",
+                "--files",
+                "ui/manifest/src/blocks.rs",
+            ),
+            extra_env=base_env,
+            path_override=path_override,
+        ),
+        "MockManifestBlock",
+    )
+    self._assert_fail(
+        self._run_doctor(extra_env=base_env, path_override=path_override),
+        "MockManifestBlock",
+    )
+
+  def test_plugin_ui_raw_gz_budget_and_assets_parity_gate(self) -> None:
+    # Standard zlib sets gzip XFL=2 for compresslevel=9 (exact 12,288/12,289 B
+    # boundary). Debug zlib builds that vary compresslevel across processes
+    # (XFL != 2) use >1 KiB fixture margins while still verifying the exact
+    # reported (actual - 12288) delta.
+    exact_zlib = gzip.compress(b"x" * 64, compresslevel=9, mtime=0)[8] == 2
+    budget_gz = 12288
+    ok_target = budget_gz if exact_zlib else 10240
+    over_target = budget_gz + 1 if exact_zlib else 14336
+    ignored_target = budget_gz + 1 if exact_zlib else 14336
+    uncapped_target = 12500 if exact_zlib else 14336
+    entropy = b"".join(
+        base64.b64encode(hashlib.sha256(idx.to_bytes(4, "big")).digest())
+        for idx in range(700)
+    )
+
+    def _make_raw_gz(
+        target_gz: int, header: str, *, at_least: bool = False
+    ) -> str:
+      body = header.encode("utf-8") + b"/* " + entropy
+      suffix = b" */\n"
+      lo = len(header) + 3
+      hi = len(body)
+      while lo < hi:
+        mid = (lo + hi) // 2
+        if (
+            len(gzip.compress(body[:mid] + suffix, compresslevel=9, mtime=0))
+            < target_gz
+        ):
+          lo = mid + 1
+        else:
+          hi = mid
+      if exact_zlib:
+        for cand in range(
+            max(len(header) + 3, lo - 4), min(len(body), lo + 12)
+        ):
+          payload = body[:cand] + suffix
+          if len(gzip.compress(payload, compresslevel=9, mtime=0)) == target_gz:
+            return payload.decode("ascii")
+        raise AssertionError(f"failed to synthesize exact {target_gz}B raw-gz")
+      if at_least:
+        payload = body[:lo] + suffix
+        self.assertGreaterEqual(
+            len(gzip.compress(payload, compresslevel=9, mtime=0)), target_gz
+        )
+        return payload.decode("ascii")
+      cand = max(len(header) + 3, lo - 1)
+      payload = body[:cand] + suffix
+      self.assertLessEqual(
+          len(gzip.compress(payload, compresslevel=9, mtime=0)), target_gz
+      )
+      return payload.decode("ascii")
+
+    def _assert_over_cap(
+        res: subprocess.CompletedProcess[str], rel: str
+    ) -> None:
+      self._assert_fail(res, "[bundle-and-supply-chain]")
+      self.assertIn(rel, res.stdout)
+      match = re.search(
+          rf"plugin UI asset '{re.escape(rel)}' (\d+)B raw-gz exceeds 12KiB"
+          rf" \({budget_gz}B\) per-module cap \(\+(\d+)B\)",
+          res.stdout,
+      )
+      self.assertIsNotNone(
+          match, f"missing over-cap finding for {rel}:\n{res.stdout}"
+      )
+      assert match is not None
+      actual_gz = int(match.group(1))
+      delta_gz = int(match.group(2))
+      self.assertEqual(delta_gz, actual_gz - budget_gz)
+      if exact_zlib:
+        self.assertEqual(actual_gz, budget_gz + 1)
+        self.assertEqual(delta_gz, 1)
+      else:
+        self.assertGreater(actual_gz, budget_gz + 1024)
+
+    fmap = (
+        self.ws
+        / "packages/flywheel/skills/flywheel/references/ui-feature-map.md"
+    )
+    _write(
+        fmap,
+        fmap.read_text(encoding="utf-8")
+        + "packages/swarm/ui/\npackages/diff/ui/\n"
+        + "packages/views/ui/\npackages/flywheel/ui/\n",
+    )
+    for plug in ("swarm", "diff", "views", "flywheel"):
+      _write(
+          self.ws / f"packages/{plug}/ui/tests/ok_cdp.test.ts",
+          "export const ok = true;\n",
+      )
+      _write(
+          self.ws / f"packages/{plug}/ui/mod.ts",
+          "export const ok = true;\n",
+      )
+
+    # Subdirectories inside ui/dist/ must be ignored by both raw-gz and
+    # [ui].assets parity checks.
+    (self.ws / "packages/swarm/ui/dist/nested_dir").mkdir(
+        parents=True, exist_ok=True
+    )
+    _write(
+        self.ws / "packages/swarm/ui/dist/nested_dir/ignored.js",
+        _make_raw_gz(
+            ignored_target,
+            "// Code generated by tsc from packages/swarm/ui/mod.ts."
+            " DO NOT EDIT.\n",
+            at_least=True,
+        ),
+    )
+
+    swarm_js_hdr = (
+        "// Code generated by tsc from packages/swarm/ui/mod.ts. DO NOT EDIT.\n"
+    )
+    diff_js_hdr = (
+        "// Code generated by tsc from packages/diff/ui/mod.ts. DO NOT EDIT.\n"
+    )
+    views_js_hdr = (
+        "// Code generated by tsc from packages/views/ui/mod.ts. DO NOT EDIT.\n"
+    )
+    fw_js_hdr = (
+        "// Code generated by tsc from packages/flywheel/ui/mod.ts."
+        " DO NOT EDIT.\n"
+    )
+    css_hdr = "@layer widgets { .ok { color: inherit; } }\n"
+
+    # Baseline at exact 12,288 B raw-gz (or <= 10 KiB on debug zlib) across
+    # swarm (JS + CSS), diff (JS + diff.css), and views (JS); flywheel > 12 KiB
+    # is intentionally uncapped; diff/views/flywheel omit [ui].assets and are
+    # ignored by parity.
+    _write(
+        self.ws / "packages/swarm/ui/dist/mod.js",
+        _make_raw_gz(ok_target, swarm_js_hdr),
+    )
+    _write(
+        self.ws / "packages/swarm/ui/dist/mod.css",
+        _make_raw_gz(ok_target, css_hdr),
+    )
+    _write(
+        self.ws / "packages/diff/ui/dist/mod.js",
+        _make_raw_gz(ok_target, diff_js_hdr),
+    )
+    _write(
+        self.ws / "packages/diff/ui/diff.css",
+        _make_raw_gz(ok_target, css_hdr),
+    )
+    _write(
+        self.ws / "packages/views/ui/dist/mod.js",
+        _make_raw_gz(ok_target, views_js_hdr),
+    )
+    _write(
+        self.ws / "packages/flywheel/ui/dist/mod.js",
+        _make_raw_gz(uncapped_target, fw_js_hdr, at_least=True),
+    )
+    swarm_toml = self.ws / "packages/swarm/plugin.toml"
+    swarm_toml_ok = (
+        'name = "swarm"\n'
+        'version = "0.1.0"\n'
+        "rpc_version = 1\n"
+        "[ui]\n"
+        'entry = "ui/dist/mod.js"\n'
+        'assets = ["ui/dist/mod.css", "ui/dist/mod.js"]\n'
+    )
+    _write(swarm_toml, swarm_toml_ok)
+    for plug in ("diff", "views", "flywheel"):
+      _write(
+          self.ws / f"packages/{plug}/plugin.toml",
+          f'name = "{plug}"\nversion = "0.1.0"\nrpc_version = 1\n'
+          '[ui]\nentry = "ui/dist/mod.js"\n',
+      )
+
+    # 1. Passing raw-gz baseline + 1:1 [ui].assets passes in --ui-only and full.
+    self._assert_pass(
+        self._run_doctor(extra_args=("--ui-only", "--skip-build-fe"))
+    )
+    self._assert_pass(self._run_doctor())
+
+    # 2. Over-cap fixture (exact 12,289 B / +1B on deterministic zlib; >1 KiB
+    #    over cap on debug zlib) fails across every capped surface with matching
+    #    delta.
+    over_cases = (
+        (
+            "packages/swarm/ui/dist/mod.js",
+            _make_raw_gz(over_target, swarm_js_hdr, at_least=True),
+            _make_raw_gz(ok_target, swarm_js_hdr),
+        ),
+        (
+            "packages/swarm/ui/dist/mod.css",
+            _make_raw_gz(over_target, css_hdr, at_least=True),
+            _make_raw_gz(ok_target, css_hdr),
+        ),
+        (
+            "packages/diff/ui/dist/mod.js",
+            _make_raw_gz(over_target, diff_js_hdr, at_least=True),
+            _make_raw_gz(ok_target, diff_js_hdr),
+        ),
+        (
+            "packages/diff/ui/diff.css",
+            _make_raw_gz(over_target, css_hdr, at_least=True),
+            _make_raw_gz(ok_target, css_hdr),
+        ),
+        (
+            "packages/views/ui/dist/mod.js",
+            _make_raw_gz(over_target, views_js_hdr, at_least=True),
+            _make_raw_gz(ok_target, views_js_hdr),
+        ),
+    )
+    for rel, over_body, ok_body in over_cases:
+      with self.subTest(over_cap=rel):
+        target = self.ws / rel
+        _write(target, over_body)
+        try:
+          res = self._run_doctor(extra_args=("--ui-only", "--skip-build-fe"))
+          _assert_over_cap(res, rel)
+        finally:
+          _write(target, ok_body)
+
+    # 3. [ui].assets parity: missing, extra/stale, wrong prefix, duplicate,
+    #    and empty array with non-empty ui/dist/ all fail under
+    #    bundle-and-supply-chain.
+    parity_cases = (
+        (
+            'assets = ["ui/dist/mod.js"]',
+            "missing 1 ui/dist file(s): ui/dist/mod.css",
+        ),
+        (
+            (
+                'assets = ["ui/dist/mod.css", "ui/dist/mod.js",'
+                ' "ui/dist/stale.js"]'
+            ),
+            (
+                "extra/stale or non-`ui/dist/<file>` entry/entries:"
+                " ui/dist/stale.js"
+            ),
+        ),
+        (
+            'assets = ["ui/dist/mod.css", "dist/mod.js"]',
+            "extra/stale or non-`ui/dist/<file>` entry/entries: dist/mod.js",
+        ),
+        (
+            'assets = ["ui/dist/mod.css", "ui/dist/mod.js", "ui/dist/mod.js"]',
+            "duplicate entry/entries: ui/dist/mod.js",
+        ),
+        (
+            "assets = []",
+            "missing 2 ui/dist file(s): ui/dist/mod.css, ui/dist/mod.js",
+        ),
+    )
+    for assets_line, needle in parity_cases:
+      with self.subTest(assets_parity=assets_line):
+        _write(
+            swarm_toml,
+            swarm_toml_ok.replace(
+                'assets = ["ui/dist/mod.css", "ui/dist/mod.js"]', assets_line
+            ),
+        )
+        try:
+          res = self._run_doctor(extra_args=("--ui-only", "--skip-build-fe"))
+          self._assert_fail(res, "[bundle-and-supply-chain]")
+          self.assertIn("packages/swarm/plugin.toml", res.stdout)
+          self.assertIn(needle, res.stdout)
+        finally:
+          _write(swarm_toml, swarm_toml_ok)
+
+    # 4. --changed-only runs the gate on plugin UI/manifest edits and skips it
+    #    on unrelated Rust-only edits.
+    _write(
+        self.ws / "packages/diff/ui/diff.css",
+        _make_raw_gz(over_target, css_hdr, at_least=True),
+    )
+    _write(
+        swarm_toml,
+        swarm_toml_ok.replace(
+            'assets = ["ui/dist/mod.css", "ui/dist/mod.js"]',
+            'assets = ["ui/dist/mod.js"]',
+        ),
+    )
+    res_rust = self._run_doctor(
+        extra_args=("--changed-only", "--files", "packages/store/src/lib.rs")
+    )
+    self._assert_pass(res_rust)
+    self.assertIn("ui=0 rust=1", res_rust.stdout)
+
+    res_css = self._run_doctor(
+        extra_args=("--changed-only", "--files", "packages/diff/ui/diff.css")
+    )
+    _assert_over_cap(res_css, "packages/diff/ui/diff.css")
+
+    res_toml = self._run_doctor(
+        extra_args=("--changed-only", "--files", "packages/swarm/plugin.toml")
+    )
+    self._assert_fail(res_toml, "[bundle-and-supply-chain]")
+    self.assertIn("packages/swarm/plugin.toml", res_toml.stdout)
+    self.assertIn("missing 1 ui/dist file(s): ui/dist/mod.css", res_toml.stdout)
 
 
 def _parse_shard_env(

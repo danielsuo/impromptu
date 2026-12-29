@@ -17,8 +17,8 @@ use std::sync::{Arc, Mutex};
 fn resolve_knowledge_manifest_from_default_oss_roots() -> std::path::PathBuf {
     default_oss_plugin_roots()
         .into_iter()
-        .find(|p| p.to_string_lossy().ends_with("plugins/knowledge/plugin.toml"))
-        .expect("default_oss_plugin_roots() must include plugins/knowledge/plugin.toml")
+        .find(|p| p.to_string_lossy().ends_with("packages/knowledge/plugin.toml"))
+        .expect("default_oss_plugin_roots() must include packages/knowledge/plugin.toml")
 }
 
 #[test]
@@ -27,7 +27,7 @@ fn default_oss_plugin_roots_and_config_include_knowledge() {
     assert!(manifest.is_file(), "missing manifest at {}", manifest.display());
 
     let root = manifest.parent().unwrap().to_path_buf();
-    let specs = impromptu_core::plugin::load_plugins_from_roots(&[root]).unwrap();
+    let specs = impromptu::runtime::plugin_fs::load_plugins_from_roots(&[root]).unwrap();
     assert_eq!(specs.len(), 1);
     let spec = &specs[0];
     assert_eq!(spec.name, "knowledge");

@@ -3,9 +3,11 @@
 use crate::event_router::{load_net_config_from_path, wire_client, EventRouter};
 use crate::widgets::is_ui_enabled;
 use crate::{AgentCli, EngineCommand};
-use impromptu_core::config::{
-    append_system_prompt, config_path, is_child_agent_process, match_role_entry, opt_trimmed,
-    resolve_path, state_dir, try_load_config,
+use crate::runtime::{
+    default_state_dir, is_child_agent_process, resolve_config_path, resolve_path, try_load_config,
+};
+use impromptu_core::pkg::runtime::{
+    append_system_prompt, config_path, match_role_entry, opt_trimmed,
 };
 use impromptu_core::plugin::{LayoutDescriptor, ModelDecl, TableDecl, WidgetDescriptor};
 use impromptu_core::{lock_or_recover, Context, Func, Output};
@@ -79,7 +81,7 @@ pub(crate) fn load_effective_tool_policy(
     role: Option<&str>,
 ) -> Result<Option<impromptu_services::RoleToolPolicyConfig>, String> {
     let base = impromptu_services::load_role_tool_policy_from_path(cfg, role)?;
-    let Some(p) = impromptu_core::config::resolve_config_path(cfg).filter(|p| p.is_file()) else {
+    let Some(p) = resolve_config_path(cfg).filter(|p| p.is_file()) else {
         return Ok(base);
     };
     let root: Value = try_load_config(&p)?;
@@ -199,8 +201,20 @@ pub fn wire_store_agent_context(
     let mut merged_wt = role_wt;
     merged_wt.extend(opts.watch_targets.iter().cloned());
     let reg_spec = opts.register_spec.clone();
-    let mut w =
-        wire_store_agent_lifecycle(ctx, StoreWiringOpts { watch_targets: &merged_wt, ..opts })?;
+    if !ctx
+        .extensions
+        .contains::<Arc<dyn impromptu_services::services::ServicesTurnHost>>()
+    {
+        ctx.extensions.insert(crate::default_services_turn_host());
+    }
+    let store_host = opts
+        .store_host
+        .clone()
+        .or_else(|| Some(crate::swarm_store_host::default_swarm_store_host()));
+    let mut w = wire_store_agent_lifecycle(
+        ctx,
+        StoreWiringOpts { watch_targets: &merged_wt, store_host, ..opts },
+    )?;
     if let Some(r) = opt_trimmed(w.resolved_role.as_deref().or(cli_role)) {
         w.resolved_role = Some(r.clone());
         ctx.set_trusted("role", r.as_str());
@@ -213,12 +227,13 @@ pub fn wire_store_agent_context(
     }
     let store_rbac = impromptu_services::Rbac::from_config_path(cfg_p.as_deref())?;
     for ws in &w.stores {
-        if ws.store.hooks().is_some() {
-            ws.store
+        let host_st = crate::swarm_store_host::recover_host_swarm_store(&ws.store);
+        if host_st.hooks().is_some() {
+            host_st
                 .mutate_hook_context(|hctx| impromptu_core::Plugin::register(&store_rbac, hctx))?;
-            crate::builtins::configure_builtin_store_schemas(&ws.store, cfg_p.as_deref())?;
+            crate::builtins::configure_builtin_store_schemas(&host_st, cfg_p.as_deref())?;
         }
-        AgentServices::ensure_store_tables(&ws.store)?;
+        AgentServices::ensure_store_tables(&host_st)?;
     }
     let hint_v = ctx.plugin_state_get("model_hint");
     let hint_m = opt_trimmed(hint_v.as_ref().and_then(|h| h["model"].as_str()));
@@ -228,7 +243,7 @@ pub fn wire_store_agent_context(
         if let (Some(s), Some(m)) = (reg_spec.as_ref(), final_m.as_deref()) {
             for ws in &w.stores {
                 if let Some(p) = ws.principal.as_deref() {
-                    register_agent_spec(&ws.store, p, ws.role.as_deref(), s, Some(m))?;
+                    register_agent_spec(ws.store.as_ref(), p, ws.role.as_deref(), s, Some(m))?;
                 }
             }
         }
@@ -295,6 +310,11 @@ pub(crate) fn register_for_run(
     reg: bool,
     remote: Option<Arc<dyn impromptu_swarm::RemoteTransport>>,
 ) -> Result<Option<ErrorRelay>, String> {
+    // Wire the supervisor before advertising `agent:<principal>` online so `ActorBridge::register`
+    // snapshots `boot_seq = head_seq()` before external callers can observe the agent online and
+    // emit `supervisor:<principal>` control events (such as `agent.spawn`) that would otherwise
+    // sit at `seq <= boot_seq` and be skipped when `spawn_control_loop` starts.
+    wire_agent_supervisor(ctx, cli, cfg, w, reg, remote)?;
     if reg {
         if w.stores.is_empty() {
             if let (Some(st), Some(p)) = (w.store.as_ref(), w.effective_principal.as_deref()) {
@@ -307,7 +327,7 @@ pub(crate) fn register_for_run(
                     is_ka,
                 );
                 register_agent_spec(
-                    st,
+                    st.as_ref(),
                     p,
                     w.resolved_role.as_deref(),
                     &spec,
@@ -326,7 +346,7 @@ pub(crate) fn register_for_run(
                         is_ka,
                     );
                     register_agent_spec(
-                        &ws.store,
+                        ws.store.as_ref(),
                         p,
                         ws.role.as_deref(),
                         &spec,
@@ -336,7 +356,6 @@ pub(crate) fn register_for_run(
             }
         }
     }
-    wire_agent_supervisor(ctx, cli, cfg, w, reg, remote)?;
     attach_role_error_escalation(ctx, cfg, w, None)
 }
 
@@ -438,7 +457,7 @@ fn heartbeat_targets_for_run(
             return Vec::new();
         }
         return match (w.store.as_ref(), clean_agent_principal(w.effective_principal.as_deref())) {
-            (Some(st), Some(p)) => vec![(st.clone(), p)],
+            (Some(st), Some(p)) => vec![(crate::swarm_store_host::recover_host_swarm_store(st), p)],
             _ => Vec::new(),
         };
     }
@@ -446,7 +465,7 @@ fn heartbeat_targets_for_run(
         .iter()
         .filter(|ws| !ws.watcher_bg)
         .filter_map(|ws| {
-            clean_agent_principal(ws.principal.as_deref()).map(|p| (ws.store.clone(), p))
+            clean_agent_principal(ws.principal.as_deref()).map(|p| (crate::swarm_store_host::recover_host_swarm_store(&ws.store), p))
         })
         .collect()
 }
@@ -553,7 +572,7 @@ pub(crate) fn attach_role_error_escalation(
     let lead_fallback = if !sup_caps.is_supervisor() {
         wire.store.as_ref().and_then(|st| {
             let me = wire.effective_principal.as_deref().unwrap_or("");
-            agent_list(st, Some(fallback_handle), None)
+            agent_list(st.as_ref(), Some(fallback_handle), None)
                 .ok()
                 .and_then(|agents| agents.into_iter().find(|a| a.id != me))
                 .map(|_| fallback_handle.to_string())
@@ -680,7 +699,7 @@ pub(crate) fn wire_agent_supervisor(
         depth: depth_from_env(),
         default_scheme: base_default_scheme.into(),
         config_path: cfg.map(Path::to_path_buf),
-        state_dir: Some(state_dir().join("agents")),
+        state_dir: Some(default_state_dir().join("agents")),
         default_process_args: child_base_args,
         persistent,
         shutdown: ctx.cancel.child_token(),
@@ -702,7 +721,7 @@ pub(crate) fn wire_agent_supervisor(
         let child_store =
             child_ctx.extensions.get::<impromptu_store::AttachedStore>().map(|a| a.store.clone());
         let child_w = StoreWireResult {
-            store: child_store,
+            store: child_store.as_ref().map(|s| crate::swarm_store_host::wrap_host_swarm_store(s.clone())),
             effective_principal: Some(spec.principal.clone()),
             resolved_role: spec.role.clone(),
             ..StoreWireResult::default()
@@ -710,7 +729,7 @@ pub(crate) fn wire_agent_supervisor(
         impromptu_services::wait_race::rebind_wait_tool(
             child_ctx,
             child_cfg_p.as_deref(),
-            child_w.store.as_ref(),
+            child_w.store.clone(),
             &spec.principal,
         )?;
         crate::wiring::wire_tool_access_with_cfg(
@@ -732,8 +751,9 @@ pub(crate) fn wire_agent_supervisor(
     }
     ctx.install(&spawn)?;
     ctx.extensions.insert(handle.clone());
-    impromptu_services::wait_race::register_wait_tool(ctx, cfg, Some(st), p)?;
-    let control_auth = build_control_authorizer(cfg, st.clone())?;
+    let host_st = crate::swarm_store_host::recover_host_swarm_store(st);
+    impromptu_services::wait_race::register_wait_tool(ctx, cfg, Some(Arc::clone(st)), p)?;
+    let control_auth = build_control_authorizer(cfg, host_st)?;
     let mut td_cfg = impromptu_swarm::TaskDispatchConfig::from_config_path(cfg)?;
     if supervisor.dispatch_tasks
         && persistent
@@ -742,7 +762,7 @@ pub(crate) fn wire_agent_supervisor(
     {
         let explicitly_disabled = cfg
             .filter(|p| p.exists())
-            .and_then(|p| impromptu_core::config::try_load_config::<serde_json::Value>(p).ok())
+            .and_then(|p| try_load_config::<serde_json::Value>(p).ok())
             .and_then(|root| {
                 root.get("swarm")
                     .and_then(|s| s.get("task_dispatch"))
@@ -762,6 +782,7 @@ pub(crate) fn wire_agent_supervisor(
     }
     let mut bridge = ActorBridge::new(ActorBridgeConfig {
         store: st.clone(),
+        store_host: Some(crate::swarm_store_host::default_swarm_store_host()),
         extra_stores,
         spawn: handle,
         default_model: w.resolved_model.clone().or_else(|| cli.model.clone()),

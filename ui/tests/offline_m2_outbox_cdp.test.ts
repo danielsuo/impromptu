@@ -39,15 +39,15 @@ function resolveAsset(urlPath: string): string | null {
   }
   if (clean.startsWith('/workbench/')) {
     const rest = clean.slice(11);
-    return rest.endsWith('.css') ? resolve(REPO_ROOT, 'plugins/workbench/ui', rest) : resolve(REPO_ROOT, 'plugins/workbench/ui/dist', `${rest.replace(/\.js$/, '')}.js`);
+    return rest.endsWith('.css') ? resolve(REPO_ROOT, 'packages/workbench/ui', rest) : resolve(REPO_ROOT, 'packages/workbench/ui/dist', `${rest.replace(/\.js$/, '')}.js`);
   }
   if (clean.startsWith('/swarm/')) {
     const rest = clean.slice(7);
-    return rest.endsWith('.css') ? resolve(REPO_ROOT, 'plugins/swarm/ui/dist', rest) : resolve(REPO_ROOT, 'plugins/swarm/ui/dist', `${rest.replace(/\.js$/, '')}.js`);
+    return rest.endsWith('.css') ? resolve(REPO_ROOT, 'packages/swarm/ui/dist', rest) : resolve(REPO_ROOT, 'packages/swarm/ui/dist', `${rest.replace(/\.js$/, '')}.js`);
   }
   if (clean.startsWith('/tasks/')) {
     const rest = clean.slice(7);
-    return rest.endsWith('.css') ? resolve(REPO_ROOT, 'plugins/tasks/ui', rest) : resolve(REPO_ROOT, 'plugins/tasks/ui/dist', `${rest.replace(/\.js$/, '')}.js`);
+    return rest.endsWith('.css') ? resolve(REPO_ROOT, 'packages/tasks/ui', rest) : resolve(REPO_ROOT, 'packages/tasks/ui/dist', `${rest.replace(/\.js$/, '')}.js`);
   }
   return null;
 }
@@ -409,7 +409,7 @@ describe('Offline M2.3–M2.5 real IndexedDB + reload CDP', { skip: !CHROME && !
         signal: ac.signal,
         dispatch: async () => undefined,
       });
-      tasks.mountTasksBoard(document.getElementById('board'), mkCtx({ tab: 'global' }), { client: offClient, state, offlineCache: cache });
+      tasks.mountTasksBoard(document.getElementById('board'), mkCtx({ tab: 'pipeline' }), { client: offClient, state, offlineCache: cache });
       tasks.mountTasksDetail(document.getElementById('detail'), mkCtx({ task: 't-uncached' }), { client: offClient, state, offlineCache: cache });
       await new Promise((r) => setTimeout(r, 60));
       const dCard = document.querySelector('#detail imp-state-card');

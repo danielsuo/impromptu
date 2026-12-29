@@ -1,16 +1,77 @@
 //! Keyboard shortcut schema, chord canonicalization, and `[ui.shortcuts]` loader.
 
 use crate::settings::load_ui_settings;
-pub use impromptu_services::shortcuts::ChordTimeout;
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+const MIN_CHORD_TIMEOUT_MS: u64 = 100;
+const MAX_CHORD_TIMEOUT_MS: u64 = 15_000;
+const DEFAULT_CHORD_TIMEOUT_MS: u64 = 1500;
+
+/// Multi-stroke prefix timeout (`100..=15000` ms, or `"none"` for WCAG 2.2.1 unlimited timing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChordTimeout {
+    Ms(u64),
+    None,
+}
+
+impl Default for ChordTimeout {
+    fn default() -> Self {
+        Self::Ms(DEFAULT_CHORD_TIMEOUT_MS)
+    }
+}
+
+impl ChordTimeout {
+    pub fn validate(self) -> Result<Self, String> {
+        match self {
+            Self::Ms(ms) if (MIN_CHORD_TIMEOUT_MS..=MAX_CHORD_TIMEOUT_MS).contains(&ms) => Ok(self),
+            Self::Ms(ms) => Err(format!(
+                "ui.shortcuts.chord_timeout_ms must be {MIN_CHORD_TIMEOUT_MS}..={MAX_CHORD_TIMEOUT_MS} or \"none\", got {ms}"
+            )),
+            Self::None => Ok(self),
+        }
+    }
+
+    pub fn from_json(val: &Value) -> Result<Self, String> {
+        match val {
+            Value::Number(n) => {
+                let ms = n.as_u64().ok_or_else(|| {
+                    format!(
+                        "ui.shortcuts.chord_timeout_ms must be an integer in {MIN_CHORD_TIMEOUT_MS}..={MAX_CHORD_TIMEOUT_MS} or \"none\""
+                    )
+                })?;
+                Self::Ms(ms).validate()
+            }
+            Value::String(s) if s == "none" => Ok(Self::None),
+            _ => Err(format!(
+                "ui.shortcuts.chord_timeout_ms must be an integer in {MIN_CHORD_TIMEOUT_MS}..={MAX_CHORD_TIMEOUT_MS} or \"none\""
+            )),
+        }
+    }
+}
+
+impl Serialize for ChordTimeout {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match *self {
+            Self::Ms(ms) => s.serialize_u64(ms),
+            Self::None => s.serialize_str("none"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ChordTimeout {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        Self::from_json(&v).map_err(serde::de::Error::custom)
+    }
+}
+use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShortcutsConfig {
-    /// Active v2 keymap preset (`minimal` binds `Mod+1..9`, `Mod+Shift+f`, `Mod+Shift+p`, and `Mod+p`).
+    /// Active v2 keymap preset (`minimal` binds `Mod+1..9`, `Mod+Comma`, `Mod+Shift+f`, `Mod+Shift+p`, and `Mod+p`).
     pub preset: String,
     /// Multi-stroke prefix timeout in milliseconds (`100..=15000`) or `"none"` (WCAG 2.2.1).
     pub chord_timeout_ms: ChordTimeout,
@@ -37,7 +98,7 @@ pub struct ShortcutsConfig {
     pub custom: BTreeMap<String, String>,
 }
 
-pub const SHORTCUT_PRESETS: &[&str] = impromptu_services::shortcuts::SHORTCUT_PRESET_IDS;
+pub const SHORTCUT_PRESETS: &[&str] = &["minimal", "standard", "vim", "emacs"];
 
 impl Default for ShortcutsConfig {
     fn default() -> Self {
@@ -60,17 +121,6 @@ impl Default for ShortcutsConfig {
     }
 }
 
-pub(crate) const SHORTCUT_SCHEMA_KEYS: &[(&str, &str, &str)] = &[
-    ("toggle_omni", "Mod+Shift+p", "Toggle Command Palette"),
-    ("toggle_feedback", "Mod+Shift+f", "Toggle Send Feedback modal"),
-    ("toggle_aux", "Mod+Shift+a", "Toggle Aux Artifacts Pane"),
-    ("focus_tmux_cmd", "Mod+;", "Focus tmux command input"),
-    ("refresh", "Mod+Shift+r", "Hard-refresh workspace"),
-    ("open_settings", "Mod+,", "Toggle Settings window"),
-    ("next_window", "Mod+]", "Select next window"),
-    ("prev_window", "Mod+[", "Select previous window"),
-    ("dismiss", "Escape", "Dismiss palette, popup, or Settings"),
-];
 
 fn split_chord_parts(raw: &str) -> Result<(Vec<&str>, &str), String> {
     if raw == "+" {
@@ -347,35 +397,6 @@ pub fn load_ui_shortcuts(cfg_p: Option<&Path>) -> Result<ShortcutsConfig, String
     Ok(load_ui_settings(cfg_p)?.shortcuts)
 }
 
-pub(crate) fn merge_shortcut_defaults(ui_obj: &mut Map<String, Value>) {
-    let Ok(sc_def) = serde_json::to_value(ShortcutsConfig::default()) else {
-        return;
-    };
-    let Some(sc_def_obj) = sc_def.as_object() else {
-        return;
-    };
-    let entry = ui_obj
-        .entry("shortcuts".to_string())
-        .or_insert_with(|| Value::Object(Map::new()));
-    if !entry.is_object() {
-        *entry = Value::Object(Map::new());
-    }
-    let Some(sc_obj) = entry.as_object_mut() else {
-        return;
-    };
-    for (k, v) in sc_def_obj {
-        if !sc_obj.contains_key(k) || sc_obj[k].is_null() {
-            sc_obj.insert(k.clone(), v.clone());
-        }
-    }
-    if let Ok(parsed) = serde_json::from_value::<ShortcutsConfig>(Value::Object(sc_obj.clone())) {
-        if let Ok(canon) = validate_shortcuts(&parsed) {
-            if let Ok(Value::Object(canon_obj)) = serde_json::to_value(canon) {
-                *sc_obj = canon_obj;
-            }
-        }
-    }
-}
 
 pub(crate) fn validate_shortcuts_value(sc_val: &Value) -> Result<(), String> {
     if sc_val.is_null() {
@@ -441,23 +462,10 @@ pub(crate) fn validate_shortcuts_value(sc_val: &Value) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn shortcuts_schema_fields() -> Vec<Value> {
-    SHORTCUT_SCHEMA_KEYS
-        .iter()
-        .map(|(key, default_val, desc)| {
-            json!({
-                "key": key,
-                "type": "string",
-                "default": default_val,
-                "description": desc,
-            })
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn shortcuts_defaults_and_partial_toml_override() {
@@ -508,16 +516,14 @@ mod tests {
 
     #[test]
     fn merge_defaults_and_validate_json_object() {
-        let mut ui = Map::new();
-        merge_shortcut_defaults(&mut ui);
-        let sc = ui["shortcuts"].as_object().unwrap();
-        assert_eq!(sc.len(), SHORTCUT_SCHEMA_KEYS.len() + 2);
+        let sc_val = serde_json::to_value(ShortcutsConfig::default()).unwrap();
+        let sc = sc_val.as_object().unwrap();
         assert_eq!(sc["preset"], json!("minimal"));
         assert_eq!(sc["chord_timeout_ms"], json!(1500));
         assert_eq!(sc["toggle_feedback"], json!("Mod+Shift+f"));
         assert_eq!(sc["toggle_aux"], json!("Mod+Shift+a"));
         assert_eq!(sc["open_settings"], json!("Mod+,"));
-        assert!(validate_shortcuts_value(&ui["shortcuts"]).is_ok());
+        assert!(validate_shortcuts_value(&sc_val).is_ok());
         assert!(validate_shortcuts_value(&json!({
             "preset": "minimal",
             "bindings": {
@@ -577,5 +583,33 @@ mod tests {
         let loaded = load_ui_shortcuts(Some(&cfg_p)).unwrap();
         assert_eq!(loaded.chord_timeout_ms, ChordTimeout::None);
         assert_eq!(loaded.plugins["ghost"]["ghost.old"], json!("Alt+9"));
+    }
+
+    #[test]
+    fn chord_timeout_and_presets_match_services_parity() {
+        assert_eq!(SHORTCUT_PRESETS, impromptu_services::shortcuts::SHORTCUT_PRESET_IDS);
+        assert_eq!(
+            serde_json::to_value(ChordTimeout::default()).unwrap(),
+            serde_json::to_value(impromptu_services::shortcuts::ChordTimeout::default()).unwrap(),
+        );
+        for v in [
+            json!(0),
+            json!(99),
+            json!(100),
+            json!(1500),
+            json!(15000),
+            json!(15001),
+            json!(-1),
+            json!(1.5),
+            json!("none"),
+            json!("NONE"),
+            json!(null),
+            json!(true),
+        ] {
+            let a = ChordTimeout::from_json(&v).map(|c| serde_json::to_value(c).unwrap());
+            let b = impromptu_services::shortcuts::ChordTimeout::from_json(&v)
+                .map(|c| serde_json::to_value(c).unwrap());
+            assert_eq!(a, b, "val={v}");
+        }
     }
 }

@@ -31,6 +31,7 @@ export interface CommandContext {
   readonly manifest: CapabilityManifest;
   readonly signal: AbortSignal;
   readonly clientOpId: string;
+  readonly prepare?: () => Promise<void> | void;
 }
 
 export interface CommandResult<T = unknown> {
@@ -84,6 +85,7 @@ export interface DispatchOptions {
   readonly writeScopes?: readonly string[];
   readonly context?: Readonly<Record<string, ContextValue | undefined>>;
   readonly verifyBeforeRun?: () => { readonly code: DispatchErrorCode; readonly message: string; readonly snapshot?: unknown } | null;
+  readonly prepare?: () => Promise<void> | void;
 }
 
 export type DispatchLifecycleEvent =
@@ -266,7 +268,7 @@ export function createDispatcher(opts: DispatcherOptions = {}): Dispatcher {
       const done = (result: DispatchResult<T>): DispatchResult<T> => (emit({ phase: 'after', ...base, result, undoToast }), result);
       try {
         emit({ phase: 'before', ...base });
-        const ctx: CommandContext = { target, scope, paneId, source, actorLabel, manifest, signal: ac.signal, clientOpId, ...(o.batchId ? { batchId: o.batchId } : {}) };
+        const ctx: CommandContext = { target, scope, paneId, source, actorLabel, manifest, signal: ac.signal, clientOpId, ...(o.batchId ? { batchId: o.batchId } : {}), ...(o.prepare ? { prepare: o.prepare } : {}) };
         if (spec.door === 'one-way') {
           if (offline()) return done(fail('E_OFFLINE_ONE_WAY', commandId));
           const c = spec.confirm!(args as Record<string, unknown>, ctx);

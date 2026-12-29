@@ -1,0 +1,2093 @@
+//! Standalone non-native `impromptu-tape` plugin runtime over `core::plugin` NDJSON.
+
+use crate::branch_state::{
+    infer_partition_root, parse_event_state_into, OopPartitionConfig, OopPartitionManager,
+    PartitionEventCtx, TurnPartitionRoute,
+};
+pub use crate::plugin_rpc::{
+    build_tape_plugin, run_plugin_io, run_stdio_plugin, TapeBranchSummaryParams,
+    TapeBranchSummaryResult, TapeLatestSeqParams, TapeLatestSeqResult, TapeRewindParams,
+    TapeSinceSeqParams, TapeSinceSeqResult, TapeSkillUsageParams, TapeSkillUsageResult,
+    METHOD_TAPE_LATEST_SEQ, METHOD_TAPE_SINCE_SEQ, METHOD_TAPE_SKILL_USAGE,
+};
+mod target_init;
+
+#[cfg(feature = "sqlite")]
+use crate::trace_db::{TraceDb, TrajectoryRecorder};
+#[cfg(feature = "sqlite")]
+use crate::trace_wire::{redact_store_path, redact_uri_passwords_in_text};
+use crate::local_io::{env_or_process, state_dir};
+use crate::trace_wire::traces_db_path_for_store;
+use crate::{
+    non_empty, RecordOutcome, Subscription, TapeBranchSummary, TapeRecorder, TapeRewindResult,
+};
+use impromptu_core::agent::{
+    Message, StatePatch, TurnEventHandleResult as EventHandleResult, TurnState as State,
+};
+use impromptu_core::plugin::{
+    core_contract_methods, CallbackDecl, CallbackDelivery, CallbackMode, EventParams,
+    GroupConfigEntry, HelloParams, OnTimeout, StateMeta, StateView, CORE_PLUGIN_RPC_VERSION,
+    METHOD_CONFIG_RELOAD, METHOD_EVENT_HANDLE, METHOD_EVENT_OBSERVE, METHOD_PLUGIN_HELLO,
+    METHOD_PLUGIN_SHUTDOWN, METHOD_TOOLS_LIST,
+};
+use impromptu_core::rpc::{
+    find_contract_method, MethodSpec, RpcError, RpcErrorCode, RPC_CANCEL_METHOD, RPC_METHODS_METHOD,
+};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle as ThreadJoinHandle;
+use target_init::{init_target, spawn_target_init, InitializedTarget, PendingInit, TargetInit};
+#[cfg(feature = "sqlite")]
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+
+pub const TAPE_PLUGIN_TOML: &str = include_str!("../plugin.toml");
+pub const PLUGIN_NAME: &str = "tape";
+pub const PLUGIN_VERSION: &str = "0.1.0";
+pub const RPC_VERSION: u32 = CORE_PLUGIN_RPC_VERSION;
+
+pub const EVENT_APP_START: &str = "app.start";
+pub const EVENT_TURN_START: &str = "turn.start";
+pub const EVENT_STEP_START: &str = "step.start";
+pub const EVENT_MODEL_THOUGHT: &str = "model.thought";
+pub const EVENT_MODEL_CHUNK: &str = "model.chunk";
+pub const EVENT_STEP_DONE: &str = "step.done";
+pub const EVENT_TOOL_CALL: &str = "tool.call";
+pub const EVENT_TOOL_DONE: &str = "tool.done";
+pub const EVENT_TURN_DONE: &str = "turn.done";
+pub const EVENT_COMPACTION_DONE: &str = "compaction.done";
+pub const EVENT_APP_SHUTDOWN: &str = "app.shutdown";
+pub const EVENT_TRACE_GLOB: &str = "trace.*";
+pub const EVENT_TRACE_PREFIX: &str = "trace.";
+
+pub const TAPE_CONSUMED_EVENTS: &[&str] = &[
+    EVENT_APP_START,
+    EVENT_TURN_START,
+    EVENT_STEP_START,
+    EVENT_MODEL_THOUGHT,
+    EVENT_MODEL_CHUNK,
+    EVENT_STEP_DONE,
+    EVENT_TOOL_CALL,
+    EVENT_TOOL_DONE,
+    EVENT_TURN_DONE,
+    EVENT_COMPACTION_DONE,
+    EVENT_APP_SHUTDOWN,
+    EVENT_TRACE_GLOB,
+];
+
+#[cfg(feature = "sqlite")]
+pub(crate) const TAPE_TRAJECTORY_EVENTS: &[&str] = &[
+    EVENT_APP_START,
+    EVENT_TURN_START,
+    EVENT_STEP_START,
+    EVENT_MODEL_THOUGHT,
+    EVENT_MODEL_CHUNK,
+    EVENT_STEP_DONE,
+    EVENT_TOOL_CALL,
+    EVENT_TOOL_DONE,
+    EVENT_TURN_DONE,
+    EVENT_COMPACTION_DONE,
+    EVENT_APP_SHUTDOWN,
+];
+
+pub const METHOD_TAPE_REWIND: &str = "tape/rewind";
+pub const METHOD_TAPE_BRANCH_SUMMARY: &str = "tape/branch_summary";
+pub const METHOD_TAPE_SKILL_TELEMETRY_TRACES: &str = "tape/skill_telemetry_traces";
+const TAPE_CALLBACK_PRIORITY: i32 = 2_147_483_646;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct TapeHelloConfig {
+    pub session: Option<String>,
+    pub resume: Option<String>,
+    pub fork: Option<String>,
+    pub tape_path: Option<String>,
+    pub mode: Option<String>,
+    pub prune: Option<bool>,
+    pub disabled: Option<bool>,
+    pub restore_on_turn_start: Option<bool>,
+    pub branch_summary: Option<bool>,
+    #[schemars(range(min = 1))]
+    pub retention_days: Option<u64>,
+    #[schemars(range(min = 1))]
+    pub max_files: Option<usize>,
+    pub max_age_secs: Option<u64>,
+    pub max_trajectories_bytes: Option<u64>,
+    pub max_blobs_bytes: Option<u64>,
+    pub prune_on_start: Option<bool>,
+}
+
+impl TapeHelloConfig {
+    pub fn from_plugin_value(val: &Value) -> Result<Self, String> {
+        let cfg: Self = if val.is_null() {
+            Self::default()
+        } else {
+            serde_json::from_value(val.clone()).map_err(|e| format!("invalid tape config: {e}"))?
+        };
+        if cfg.retention_days == Some(0) {
+            return Err("invalid tape config: retention_days must be >= 1".into());
+        }
+        if cfg.max_files == Some(0) {
+            return Err("invalid tape config: max_files must be >= 1".into());
+        }
+        if let Some(m) = cfg.mode.as_deref().and_then(non_empty) {
+            if !matches!(m.to_ascii_lowercase().as_str(), "new" | "fresh" | "append") {
+                return Err(format!(
+                    "invalid tape config: unsupported mode '{m}' (expected 'new', 'fresh', or 'append')"
+                ));
+            }
+        }
+        Ok(cfg)
+    }
+}
+
+/// Returns the collected [`MethodSpec`] catalog exposed by `impromptu-tape` over `core::rpc`.
+pub fn tape_plugin_methods() -> Vec<MethodSpec> {
+    let contracts = core_contract_methods();
+    let mut specs: Vec<MethodSpec> = [
+        METHOD_PLUGIN_HELLO,
+        METHOD_PLUGIN_SHUTDOWN,
+        METHOD_CONFIG_RELOAD,
+        METHOD_TOOLS_LIST,
+        METHOD_EVENT_HANDLE,
+        METHOD_EVENT_OBSERVE,
+        RPC_METHODS_METHOD,
+        RPC_CANCEL_METHOD,
+    ]
+    .into_iter()
+    .map(|m| {
+        find_contract_method(&contracts, m)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing contract method spec: {m}"))
+    })
+    .collect();
+    specs.extend([
+        MethodSpec::rpc::<TapeLatestSeqParams, TapeLatestSeqResult>(METHOD_TAPE_LATEST_SEQ),
+        MethodSpec::rpc::<TapeSinceSeqParams, TapeSinceSeqResult>(METHOD_TAPE_SINCE_SEQ),
+        MethodSpec::rpc::<TapeSkillUsageParams, TapeSkillUsageResult>(METHOD_TAPE_SKILL_USAGE),
+        MethodSpec::rpc::<TapeSinceSeqParams, TapeSinceSeqResult>(
+            METHOD_TAPE_SKILL_TELEMETRY_TRACES,
+        ),
+        MethodSpec::rpc::<TapeRewindParams, TapeRewindResult>(METHOD_TAPE_REWIND),
+        MethodSpec::rpc::<TapeBranchSummaryParams, TapeBranchSummaryResult>(
+            METHOD_TAPE_BRANCH_SUMMARY,
+        ),
+    ]);
+    specs
+}
+
+/// Returns the host-bound [`MethodSpec`] catalog invoked by `impromptu-tape` (currently none).
+pub fn tape_host_methods() -> Vec<MethodSpec> {
+    Vec::new()
+}
+
+/// Returns the deduplicated [`MethodSpec`] contract catalog for `impromptu-tape`.
+pub fn methods() -> Vec<MethodSpec> {
+    let mut out = tape_plugin_methods();
+    for spec in tape_host_methods() {
+        if !out.iter().any(|existing| existing.method == spec.method) {
+            out.push(spec);
+        }
+    }
+    out
+}
+
+fn tape_callback_decl(pattern: &str, mode: CallbackMode, state: StateView) -> CallbackDecl {
+    CallbackDecl {
+        pattern: pattern.into(),
+        mode,
+        command: None,
+        priority: TAPE_CALLBACK_PRIORITY,
+        timeout_ms: None,
+        on_timeout: OnTimeout::default(),
+        include_state: state != StateView::None,
+        state,
+        non_lossy: true,
+        delivery: CallbackDelivery::Reliable,
+    }
+}
+
+pub(crate) fn tape_callback_decls() -> Vec<CallbackDecl> {
+    vec![
+        tape_callback_decl(EVENT_APP_START, CallbackMode::Blocking, StateView::Own),
+        tape_callback_decl(EVENT_TURN_START, CallbackMode::Blocking, StateView::Delta),
+        tape_callback_decl(EVENT_STEP_START, CallbackMode::Async, StateView::None),
+        tape_callback_decl(EVENT_MODEL_THOUGHT, CallbackMode::Async, StateView::None),
+        tape_callback_decl(EVENT_MODEL_CHUNK, CallbackMode::Async, StateView::None),
+        tape_callback_decl(EVENT_STEP_DONE, CallbackMode::Async, StateView::None),
+        tape_callback_decl(EVENT_TOOL_CALL, CallbackMode::Async, StateView::None),
+        tape_callback_decl(EVENT_TOOL_DONE, CallbackMode::Async, StateView::None),
+        tape_callback_decl(EVENT_TRACE_GLOB, CallbackMode::Async, StateView::Delta),
+        tape_callback_decl(EVENT_TURN_DONE, CallbackMode::Blocking, StateView::Delta),
+        tape_callback_decl(EVENT_COMPACTION_DONE, CallbackMode::Async, StateView::None),
+        tape_callback_decl(EVENT_APP_SHUTDOWN, CallbackMode::Blocking, StateView::None),
+    ]
+}
+
+pub(crate) fn is_tape_group_enabled(
+    groups: &std::collections::BTreeMap<String, GroupConfigEntry>,
+) -> bool {
+    groups.get(PLUGIN_NAME).is_none_or(|g| g.enabled)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TapeEnvConfig {
+    pub tape_path: Option<PathBuf>,
+    pub append: bool,
+    pub parent_tape: Option<PathBuf>,
+    pub parent_node_id: Option<String>,
+    pub restore_on_turn_start: bool,
+    pub branch_summary: bool,
+    pub subscriptions: Vec<Subscription>,
+    pub trace_id: Option<String>,
+    pub model: Option<String>,
+    pub store_path: Option<PathBuf>,
+    pub principal: Option<String>,
+    pub state_dir: Option<PathBuf>,
+    pub resume: Option<String>,
+    pub fork: Option<String>,
+    pub session: Option<String>,
+    pub prune: bool,
+    pub disabled: bool,
+    pub cfg_path: Option<PathBuf>,
+}
+
+impl TapeEnvConfig {
+    pub fn from_env() -> Self {
+        Self::from_env_map(&std::collections::BTreeMap::new())
+    }
+
+    pub fn from_env_map(env: &std::collections::BTreeMap<String, String>) -> Self {
+        let env_str = |k: &str| {
+            env_or_process(env, k).and_then(|v| non_empty(&v).map(str::to_string))
+        };
+        let env_path = |k: &str| env_str(k).map(PathBuf::from);
+        let env_bool = |k: &str| {
+            env_str(k).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        };
+        let subs = env_str("IMP_TAPE_SUBSCRIPTIONS")
+            .and_then(|raw| serde_json::from_str::<Vec<Subscription>>(&raw).ok())
+            .unwrap_or_default();
+        let tape_path = env_path("IMP_TAPE_PATH");
+        let state_dir = env_path("IMP_STATE_DIR").or_else(|| tape_path.is_none().then(state_dir));
+        let restore_on_turn_start = env_bool("IMP_TAPE_RESTORE_ON_TURN_START");
+        let branch_summary = env_bool("IMP_TAPE_BRANCH_SUMMARY");
+        Self {
+            tape_path,
+            append: env_str("IMP_TAPE_MODE").is_some_and(|v| v.eq_ignore_ascii_case("append")),
+            parent_tape: env_path("IMP_TAPE_PARENT_TAPE"),
+            parent_node_id: env_str("IMP_TAPE_PARENT_NODE"),
+            restore_on_turn_start,
+            branch_summary,
+            subscriptions: subs,
+            trace_id: env_str("IMP_TAPE_TRACE_ID"),
+            model: env_str("IMP_TAPE_MODEL"),
+            store_path: env_path("IMP_STORE_PATH"),
+            principal: env_str("IMP_PRINCIPAL"),
+            state_dir,
+            resume: env_str("IMP_TAPE_RESUME"),
+            fork: env_str("IMP_TAPE_FORK"),
+            session: env_str("IMP_TAPE_SESSION"),
+            prune: env_bool("IMP_TAPE_PRUNE"),
+            disabled: env_bool("IMP_TAPE_DISABLED"),
+            cfg_path: env_path("IMP_CONFIG_PATH"),
+        }
+    }
+
+    pub fn apply_hello(&mut self, hello: &HelloParams) {
+        let _ = self.apply_hello_checked(hello);
+    }
+
+    pub fn apply_hello_checked(&mut self, hello: &HelloParams) -> Result<(), String> {
+        let parsed = TapeHelloConfig::from_plugin_value(&hello.config)?;
+        if let Some(d) = &hello.host.state_dir {
+            self.state_dir = Some(d.clone());
+        }
+        if let Some(p) = &hello.host.config_path {
+            self.cfg_path = Some(p.clone());
+        }
+        if let Some(sp) = hello.host.store_target.as_deref().and_then(non_empty) {
+            self.store_path = Some(PathBuf::from(sp));
+        }
+        if let Some(pr) = hello.host.principal.as_deref().and_then(non_empty) {
+            self.principal = Some(pr.to_string());
+        }
+        if let Some(m) = hello.host.model.as_deref().and_then(non_empty) {
+            self.model = Some(m.to_string());
+        }
+        if let Some(tid) = hello.host.trace_id.as_deref().and_then(non_empty) {
+            self.trace_id = Some(tid.to_string());
+        }
+        if let Some(s) = parsed.session.as_deref().and_then(non_empty) {
+            self.session = Some(s.to_string());
+        }
+        if let Some(r) = parsed.resume.as_deref().and_then(non_empty) {
+            self.resume = Some(r.to_string());
+        }
+        if let Some(f) = parsed.fork.as_deref().and_then(non_empty) {
+            self.fork = Some(f.to_string());
+        }
+        if let Some(p) = parsed.tape_path.as_deref().and_then(non_empty) {
+            self.tape_path = Some(PathBuf::from(p));
+        }
+        if let Some(m) = parsed.mode.as_deref().and_then(non_empty) {
+            self.append = m.eq_ignore_ascii_case("append");
+        }
+        if let Some(b) = parsed.prune {
+            self.prune = b;
+        }
+        if let Some(b) = parsed.disabled {
+            self.disabled = b;
+        }
+        if let Some(b) = parsed.restore_on_turn_start {
+            self.restore_on_turn_start = b;
+        }
+        if let Some(b) = parsed.branch_summary {
+            self.branch_summary = b;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "sqlite")]
+#[derive(Clone)]
+pub(crate) enum TrajectoryInitState {
+    Pending,
+    Ready(Option<TrajectoryRecorder>),
+}
+
+#[cfg(feature = "sqlite")]
+pub(crate) struct TrajectoryInit {
+    pub(crate) rx: watch::Receiver<TrajectoryInitState>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(feature = "sqlite")]
+pub(crate) async fn wait_trajectory_init(
+    mut rx: watch::Receiver<TrajectoryInitState>,
+) -> Option<TrajectoryRecorder> {
+    loop {
+        if let TrajectoryInitState::Ready(ref traj) = *rx.borrow_and_update() {
+            return traj.clone();
+        }
+        if rx.changed().await.is_err() {
+            return None;
+        }
+    }
+}
+
+#[cfg(feature = "sqlite")]
+async fn open_trajectory(
+    store_path: PathBuf,
+    agent_id: String,
+    stop: CancellationToken,
+) -> Option<TrajectoryRecorder> {
+    if stop.is_cancelled() {
+        return None;
+    }
+    let db_path = traces_db_path_for_store(&store_path);
+    match tokio::task::spawn_blocking(move || TraceDb::open(db_path)).await {
+        Ok(Ok(db)) => Some(TrajectoryRecorder::new(db, agent_id, stop)),
+        Ok(Err(e)) => {
+            eprintln!(
+                "[tape] traces.db {}: {}",
+                redact_store_path(&store_path),
+                redact_uri_passwords_in_text(&e)
+            );
+            None
+        }
+        Err(e) => {
+            eprintln!(
+                "[tape] traces.db {}: {}",
+                redact_store_path(&store_path),
+                redact_uri_passwords_in_text(&e.to_string())
+            );
+            None
+        }
+    }
+}
+
+fn startup_prune_in_flight() -> &'static Mutex<BTreeSet<PathBuf>> {
+    static IN_FLIGHT: OnceLock<Mutex<BTreeSet<PathBuf>>> = OnceLock::new();
+    IN_FLIGHT.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+fn prune_dir_key(state_dir: &Path) -> PathBuf {
+    std::fs::canonicalize(state_dir).unwrap_or_else(|_| state_dir.to_path_buf())
+}
+
+fn spawn_startup_prune_with<F>(state_dir: &Path, work: F) -> Option<ThreadJoinHandle<()>>
+where
+    F: FnOnce() + Send + 'static,
+{
+    let key = prune_dir_key(state_dir);
+    if !impromptu_core::lock_or_recover(startup_prune_in_flight()).insert(key.clone()) {
+        return None;
+    }
+    struct InFlightGuard(PathBuf);
+    impl Drop for InFlightGuard {
+        fn drop(&mut self) {
+            impromptu_core::lock_or_recover(startup_prune_in_flight()).remove(&self.0);
+        }
+    }
+    let guard = InFlightGuard(key);
+    match std::thread::Builder::new().name("tape-startup-prune".into()).spawn(move || {
+        let _guard = guard;
+        work();
+    }) {
+        Ok(handle) => Some(handle),
+        Err(e) => {
+            eprintln!("[tape] failed to spawn startup prune thread: {e}");
+            None
+        }
+    }
+}
+
+#[derive(Default)]
+struct TapeEventStatus {
+    attempted_io: bool,
+    newly_activated: bool,
+}
+
+pub struct TapePluginRuntime {
+    pub(crate) recorder: Option<TapeRecorder>,
+    pub(crate) tape_path: Option<PathBuf>,
+    #[cfg(feature = "sqlite")]
+    pub(crate) trajectory: Option<TrajectoryRecorder>,
+    #[cfg(feature = "sqlite")]
+    pub(crate) trajectory_init: Option<TrajectoryInit>,
+    #[cfg(feature = "sqlite")]
+    pub(crate) pending_trajectory: Option<(PathBuf, String)>,
+    pub(crate) pending_restore_messages: Option<Vec<Message>>,
+    pub(crate) pending_branch_meta: Option<crate::TapeBranchMeta>,
+    pub(crate) branch_summary: Option<TapeBranchSummary>,
+    pub(crate) init_error: Option<String>,
+    pending_init: Option<PendingInit>,
+    target_init: Option<TargetInit>,
+    pub(crate) stop: CancellationToken,
+    pub(crate) state_cache: Arc<State>,
+    pub(crate) tape_enabled: bool,
+    #[cfg(feature = "sqlite")]
+    pub(crate) store_path: Option<PathBuf>,
+    #[cfg(feature = "sqlite")]
+    pub(crate) agent_id: String,
+    pub(crate) trace_id: Option<String>,
+    pub(crate) partitions: OopPartitionManager,
+    pending_startup_prune: Option<(PathBuf, Option<PathBuf>)>,
+    startup_prune_handle: Option<ThreadJoinHandle<()>>,
+}
+
+impl Drop for TapePluginRuntime {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        if let Some(init) = self.target_init.take() {
+            init.handle.abort();
+        }
+        #[cfg(feature = "sqlite")]
+        if let Some(init) = self.trajectory_init.take() {
+            init.handle.abort();
+        }
+    }
+}
+
+impl TapePluginRuntime {
+    pub fn from_config(cfg: TapeEnvConfig, hello_agent_id: &str) -> Self {
+        Self::from_config_with_enabled(cfg, hello_agent_id, true)
+    }
+
+    pub fn from_config_with_enabled(
+        mut cfg: TapeEnvConfig,
+        hello_agent_id: &str,
+        tape_enabled: bool,
+    ) -> Self {
+        let store_path = cfg.store_path.clone();
+        let orig_disabled = cfg.disabled;
+        if !tape_enabled {
+            cfg.disabled = true;
+        }
+        let stop = CancellationToken::new();
+        // Defer resume/fork/restore tape decoding off the synchronous `plugin/hello` handshake so
+        // large tapes cannot block the runtime thread or exceed `handshake_timeout_ms`. The first
+        // state-requiring RPC joins `target_init` via `ensure_target_init`.
+        let (init, init_error, pending_init, target_init) = if cfg.needs_tape_load() {
+            match tokio::runtime::Handle::try_current() {
+                Ok(rt) => (
+                    InitializedTarget::default(),
+                    None,
+                    None,
+                    Some(spawn_target_init(&rt, cfg.clone(), hello_agent_id.to_owned(), &stop)),
+                ),
+                Err(_) => (
+                    InitializedTarget::default(),
+                    None,
+                    Some(PendingInit {
+                        cfg: cfg.clone(),
+                        hello_agent_id: hello_agent_id.to_owned(),
+                        app_start: None,
+                    }),
+                    None,
+                ),
+            }
+        } else {
+            match init_target(&cfg, hello_agent_id, None) {
+                Ok(init) => (init, None, None, None),
+                Err(e) => (
+                    InitializedTarget::default(),
+                    Some(e),
+                    Some(PendingInit {
+                        cfg: cfg.clone(),
+                        hello_agent_id: hello_agent_id.to_owned(),
+                        app_start: None,
+                    }),
+                    None,
+                ),
+            }
+        };
+        let InitializedTarget {
+            recorder,
+            tape_path,
+            branch_summary,
+            pending_restore_messages,
+            pending_startup_prune,
+        } = init;
+        #[cfg(feature = "sqlite")]
+        let explicit_principal = cfg
+            .principal
+            .as_deref()
+            .and_then(non_empty)
+            .or_else(|| non_empty(hello_agent_id))
+            .map(str::to_string);
+        // Defer `TraceDb::open` (which runs `PRAGMA busy_timeout=5000` + WAL/schema init under
+        // `retry_sqlite_busy`) off `plugin/hello` and the blocking `app.start` RPC onto a
+        // background task so a contended or checkpointing `traces.db` cannot fail startup.
+        #[cfg(feature = "sqlite")]
+        let pending_trajectory = if tape_enabled {
+            cfg.store_path.clone().zip(explicit_principal.clone())
+        } else {
+            None
+        };
+        #[cfg(feature = "sqlite")]
+        let agent_id = explicit_principal.unwrap_or_else(|| "agent".to_string());
+        let trace_id = cfg.trace_id.clone();
+        let part_root = infer_partition_root(
+            cfg.state_dir.as_deref(),
+            tape_path.as_deref().or(cfg.tape_path.as_deref()),
+        )
+        .or_else(|| {
+            store_path
+                .as_deref()
+                .and_then(|sp| traces_db_path_for_store(sp).parent().map(Path::to_path_buf))
+        });
+        let record_tape = !orig_disabled
+            && (cfg.tape_path.is_some()
+                || cfg.session.is_some()
+                || cfg.resume.is_some()
+                || cfg.fork.is_some()
+                || recorder.is_some()
+                || pending_init.is_some()
+                || target_init.is_some());
+        let partitions = OopPartitionManager::new(OopPartitionConfig {
+            root: part_root,
+            record_tape,
+            #[cfg(feature = "sqlite")]
+            record_trajectory: store_path.is_some(),
+            subscriptions: cfg.subscriptions.clone(),
+            model: cfg.model.clone(),
+        });
+        Self {
+            recorder,
+            tape_path,
+            #[cfg(feature = "sqlite")]
+            trajectory: None,
+            #[cfg(feature = "sqlite")]
+            trajectory_init: None,
+            #[cfg(feature = "sqlite")]
+            pending_trajectory,
+            pending_restore_messages,
+            pending_branch_meta: None,
+            branch_summary,
+            init_error,
+            pending_init,
+            target_init,
+            stop,
+            state_cache: Arc::new(State::default()),
+            tape_enabled,
+            #[cfg(feature = "sqlite")]
+            store_path,
+            #[cfg(feature = "sqlite")]
+            agent_id,
+            trace_id,
+            partitions,
+            pending_startup_prune,
+            startup_prune_handle: None,
+        }
+    }
+
+    pub(crate) fn apply_group_reload(
+        &mut self,
+        groups: &std::collections::BTreeMap<String, GroupConfigEntry>,
+    ) {
+        if let Some(tg) = groups.get(PLUGIN_NAME) {
+            self.tape_enabled = tg.enabled;
+        }
+    }
+
+    pub(crate) fn apply_rewind(
+        &mut self,
+        target_path: &Path,
+        res: &TapeRewindResult,
+    ) -> Result<(), String> {
+        let rewound =
+            crate::branch_state::rewound_tape_branch_meta(target_path, res.target_node_id.as_deref());
+        if let Some(rec) = self.recorder.as_mut() {
+            rec.set_branch_head(res.target_node_id.clone())?;
+            if rewound.is_some() {
+                rec.set_branch_meta(rewound.clone());
+            }
+        }
+        let mut next_state = res.state.clone();
+        if let Some(ref bm) = rewound {
+            if let Ok(mv) = serde_json::to_value(bm) {
+                next_state.plugin_state.insert(crate::TAPE_STATE_KEY.into(), mv);
+            }
+        }
+        self.state_cache = Arc::new(next_state);
+        self.pending_restore_messages = None;
+        self.pending_branch_meta = rewound;
+        Ok(())
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn schedule_app_start_trajectory(&mut self, turn: u64, payload: Value, state: &State) {
+        if self.stop.is_cancelled() {
+            return;
+        }
+        let prev_rx = self.trajectory_init.as_ref().map(|i| i.rx.clone());
+        let existing = if prev_rx.is_none() { self.trajectory.clone() } else { None };
+        let pending = if existing.is_none() && prev_rx.is_none() {
+            self.pending_trajectory.take()
+        } else {
+            None
+        };
+        if existing.is_none() && prev_rx.is_none() && pending.is_none() {
+            return;
+        }
+        let stop = self.stop.clone();
+        let state = state.clone();
+        let (tx, rx) = watch::channel(TrajectoryInitState::Pending);
+        let handle = tokio::spawn(async move {
+            let traj = if let Some(rec) = existing {
+                Some(rec)
+            } else if let Some(prev) = prev_rx {
+                wait_trajectory_init(prev).await
+            } else if let Some((sp, id)) = pending {
+                open_trajectory(sp, id, stop.clone()).await
+            } else {
+                None
+            };
+            if let Some(ref rec) = traj {
+                if !stop.is_cancelled() {
+                    rec.handle(EVENT_APP_START, turn, payload, &state).await;
+                }
+            }
+            let _ = tx.send(TrajectoryInitState::Ready(traj));
+        });
+        self.trajectory_init = Some(TrajectoryInit { rx, handle });
+    }
+
+    fn schedule_startup_prune(&mut self) {
+        if !self.tape_enabled || self.stop.is_cancelled() {
+            return;
+        }
+        let Some((prune_dir, prune_cfg)) = self.pending_startup_prune.take() else {
+            return;
+        };
+        let cancel = self.stop.child_token();
+        let key_dir = prune_dir.clone();
+        self.startup_prune_handle = spawn_startup_prune_with(&key_dir, move || {
+            crate::retention::prune_tapes_on_startup_with_cancel(
+                PLUGIN_NAME,
+                &prune_dir,
+                prune_cfg.as_deref(),
+                &cancel,
+            );
+        });
+    }
+
+    /// Waits for an in-flight background startup prune to finish without cancelling it.
+    pub async fn wait_for_startup_prune(&mut self) {
+        if let Some(handle) = self.startup_prune_handle.take() {
+            let _ = tokio::task::spawn_blocking(move || handle.join()).await;
+        }
+    }
+
+    #[cfg(feature = "sqlite")]
+    async fn ensure_trajectory(&mut self) {
+        if let Some(rx) = self.trajectory_init.as_ref().map(|i| i.rx.clone()) {
+            let resolved = wait_trajectory_init(rx).await;
+            self.trajectory_init = None;
+            if resolved.is_some() {
+                self.trajectory = resolved;
+            }
+            return;
+        }
+        if self.trajectory.is_some() {
+            return;
+        }
+        let Some((sp, id)) = self.pending_trajectory.take() else {
+            return;
+        };
+        self.trajectory = open_trajectory(sp, id, self.stop.clone()).await;
+    }
+
+    fn parse_event_state(
+        &mut self,
+        kind: &str,
+        raw_state: Option<Value>,
+    ) -> Result<Arc<State>, RpcError> {
+        parse_event_state_into(&mut self.state_cache, kind, raw_state, false)
+    }
+
+    fn queue_recovered_branch_meta(&mut self, had_meta: bool, kind: &str) {
+        if kind == EVENT_APP_START || had_meta || self.pending_branch_meta.is_some() {
+            return;
+        }
+        if let Some(mut bm) = self.recorder.as_ref().and_then(TapeRecorder::branch_meta).cloned() {
+            if bm.branch_summary.is_none() {
+                bm.branch_summary = self.branch_summary.clone();
+            }
+            self.pending_branch_meta = Some(bm);
+        }
+    }
+
+    async fn record_tape_event(
+        &mut self,
+        kind: &str,
+        turn: u64,
+        payload: Value,
+        state: &State,
+    ) -> TapeEventStatus {
+        if !self.tape_enabled {
+            return TapeEventStatus::default();
+        }
+        let had_meta = self.recorder.as_ref().and_then(TapeRecorder::branch_meta).is_some();
+        let was_active = self.recorder.as_ref().is_some_and(TapeRecorder::is_active);
+        let replayed_start = self.retry_pending_init(kind, &payload, state).await;
+        let mut attempted_io = replayed_start;
+        let replay_failed =
+            replayed_start && self.recorder.as_ref().is_some_and(|r| r.error().is_some());
+        if kind.starts_with(EVENT_TRACE_PREFIX) {
+            if !replay_failed {
+                if let Some(rec) = &mut self.recorder {
+                    if rec.record_event(kind, payload, state) != RecordOutcome::Skipped {
+                        attempted_io = true;
+                    }
+                }
+            }
+            self.queue_recovered_branch_meta(had_meta, kind);
+            let newly_activated =
+                !was_active && self.recorder.as_ref().is_some_and(TapeRecorder::is_active);
+            return TapeEventStatus { attempted_io, newly_activated };
+        }
+        #[cfg(not(feature = "sqlite"))]
+        let _ = turn;
+        #[cfg(feature = "sqlite")]
+        let traj_active = self.trajectory.is_some()
+            || self.trajectory_init.is_some()
+            || self.pending_trajectory.is_some();
+        #[cfg(not(feature = "sqlite"))]
+        let traj_active = false;
+        let mut payload_opt = Some(payload);
+        let mut event_failed = replay_failed;
+        if let Some(rec) = &mut self.recorder {
+            match kind {
+                EVENT_APP_START => {
+                    if let Some(pl) = payload_opt.as_ref() {
+                        let rid = pl["runtime_id"].as_u64().unwrap_or(0);
+                        let bt = Vec::<Value>::deserialize(&pl["base_tools"]).unwrap_or_default();
+                        let can_open = rec.can_open();
+                        rec.on_app_start(rid, state, bt, Vec::new(), None, None);
+                        if can_open {
+                            attempted_io = true;
+                        }
+                    }
+                }
+                EVENT_APP_SHUTDOWN => {
+                    let rid = payload_opt.as_ref().and_then(|p| p["runtime_id"].as_u64()).unwrap_or(0);
+                    rec.on_app_shutdown(rid);
+                    attempted_io = true;
+                }
+                EVENT_TURN_DONE if !replay_failed => {
+                    let rec_pl = if traj_active {
+                        payload_opt.clone().unwrap_or(Value::Null)
+                    } else {
+                        payload_opt.take().unwrap_or(Value::Null)
+                    };
+                    match rec.record_event(kind, rec_pl, state) {
+                        RecordOutcome::Skipped => {}
+                        RecordOutcome::Recorded => attempted_io = true,
+                        RecordOutcome::Failed => {
+                            attempted_io = true;
+                            event_failed = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if (kind == EVENT_TURN_DONE || kind == EVENT_APP_SHUTDOWN) && !event_failed {
+            if let Some(rec) = &mut self.recorder {
+                // `TapeRecorder::flush` records transient sync failures on the recorder itself
+                // (never in `init_error`) so subsequent writes/probes can clear them.
+                if rec.flush().is_err() {
+                    attempted_io = true;
+                }
+            }
+        }
+        self.queue_recovered_branch_meta(had_meta, kind);
+        let status = TapeEventStatus {
+            attempted_io,
+            newly_activated: !was_active
+                && self.recorder.as_ref().is_some_and(TapeRecorder::is_active),
+        };
+        #[cfg(feature = "sqlite")]
+        {
+            if kind == EVENT_APP_START {
+                // Keep `TraceDb::open` + `app.start` insert (and any WAL autocheckpoint or SQLite
+                // `busy_timeout` wait) off the fatal blocking `app.start` RPC; subsequent trajectory
+                // events and `tape/*` queries await `trajectory_init` to preserve ordering.
+                if let Some(pl) = payload_opt {
+                    self.schedule_app_start_trajectory(turn, pl, state);
+                }
+                return status;
+            }
+            if TAPE_TRAJECTORY_EVENTS.contains(&kind) {
+                self.ensure_trajectory().await;
+            }
+            if let Some(traj) = &self.trajectory {
+                if TAPE_TRAJECTORY_EVENTS.contains(&kind) {
+                    if let Some(mut traj_payload) = payload_opt {
+                        if let Some(obj) = traj_payload.as_object_mut() {
+                            if !obj.contains_key("trace_id") {
+                                if let Some(ref tid) = self.trace_id {
+                                    obj.insert("trace_id".into(), Value::String(tid.clone()));
+                                }
+                            }
+                            if !obj.contains_key("session_id") {
+                                if let Some(sid) = self
+                                    .recorder
+                                    .as_ref()
+                                    .and_then(|r| r.branch_meta().map(|bm| bm.session_id.clone()))
+                                {
+                                    obj.insert("session_id".into(), Value::String(sid));
+                                }
+                            }
+                        }
+                        traj.handle(kind, turn, traj_payload, state).await;
+                    }
+                }
+                if kind == EVENT_APP_SHUTDOWN {
+                    traj.flush_all().await;
+                }
+            }
+        }
+        status
+    }
+
+    fn compute_event_patch(
+        &mut self,
+        kind: &str,
+        state: &State,
+        state_meta: Option<&StateMeta>,
+    ) -> Option<StatePatch> {
+        if !self.tape_enabled {
+            return None;
+        }
+        let msgs_empty =
+            state_meta.map_or_else(|| state.messages.is_empty(), |m| m.message_count == 0);
+        if kind == EVENT_APP_START {
+            if let Some(mut bm) =
+                self.recorder.as_ref().and_then(TapeRecorder::branch_meta).cloned()
+            {
+                if bm.branch_summary.is_none() {
+                    bm.branch_summary = self.branch_summary.clone();
+                }
+                let mut p = StatePatch::default();
+                if let Ok(mv) = serde_json::to_value(&bm) {
+                    p.plugin_state_patch.insert(crate::TAPE_STATE_KEY.into(), mv);
+                }
+                return Some(p);
+            }
+            return self.tape_path.as_ref().map(|tp| {
+                let mut p = StatePatch::default();
+                let mut meta = serde_json::json!({
+                    "path": tp.display().to_string(),
+                    "session_id": crate::sess_id(None, tp),
+                    "branch_id": crate::DEFAULT_TAPE_BRANCH_ID,
+                });
+                if let Some(bs) = &self.branch_summary {
+                    meta["branch_summary"] = serde_json::json!(bs);
+                }
+                p.plugin_state_patch.insert(crate::TAPE_STATE_KEY.into(), meta);
+                p
+            });
+        }
+        if kind == EVENT_TURN_START {
+            let restored_msgs =
+                self.pending_restore_messages.take().filter(|_| msgs_empty).map(|mut msgs| {
+                    if let Some(m) = msgs.iter_mut().find(|m| m.role == "system") {
+                        if !state.system_prompt.trim().is_empty() {
+                            m.content = state.system_prompt.clone();
+                        }
+                    }
+                    msgs
+                });
+            let rewound_meta = self.pending_branch_meta.take();
+            if restored_msgs.is_some() || rewound_meta.is_some() {
+                let mut p = StatePatch { replace_messages: restored_msgs, ..Default::default() };
+                if let Some(bm) = rewound_meta {
+                    if let Ok(mv) = serde_json::to_value(&bm) {
+                        p.plugin_state_patch.insert(crate::TAPE_STATE_KEY.into(), mv);
+                    }
+                }
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn handle_event(
+        &mut self,
+        kind: &str,
+        turn: u64,
+        payload: Value,
+        raw_state: Option<Value>,
+        state_meta: Option<&StateMeta>,
+        is_rpc: bool,
+    ) -> Result<EventHandleResult, RpcError> {
+        let ev = EventParams {
+            kind: kind.to_string(),
+            turn,
+            payload,
+            state: raw_state,
+            state_meta: state_meta.cloned(),
+        };
+        self.handle_event_trusted(ev, &std::collections::BTreeMap::new(), is_rpc).await
+    }
+
+    pub(crate) async fn handle_event_trusted(
+        &mut self,
+        ev: EventParams,
+        trusted: &std::collections::BTreeMap<String, Value>,
+        is_rpc: bool,
+    ) -> Result<EventHandleResult, RpcError> {
+        let EventParams { kind: kind_owned, turn, payload, state: raw_state, state_meta } = ev;
+        let kind = kind_owned.as_str();
+        let state_meta = state_meta.as_ref();
+        match self
+            .partitions
+            .resolve_route(kind, turn, &payload, trusted)
+            .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?
+        {
+            TurnPartitionRoute::SkipInvalid => return Ok(EventHandleResult::default()),
+            TurnPartitionRoute::Partition(part) => {
+                return self
+                    .partitions
+                    .handle_event(
+                        &part,
+                        PartitionEventCtx {
+                            kind,
+                            #[cfg(feature = "sqlite")]
+                            turn,
+                            payload,
+                            raw_state,
+                            is_rpc,
+                            tape_enabled: self.tape_enabled,
+                            #[cfg(feature = "sqlite")]
+                            agent_id: &self.agent_id,
+                            trace_id: self.trace_id.as_deref(),
+                            #[cfg(feature = "sqlite")]
+                            stop: &self.stop,
+                        },
+                    )
+                    .await;
+            }
+            TurnPartitionRoute::Primary => {}
+        }
+        if kind == EVENT_APP_START {
+            let rid = payload["runtime_id"].as_u64().unwrap_or(0);
+            self.partitions.note_app_start(rid, self.trace_id.as_deref());
+        } else if kind == EVENT_APP_SHUTDOWN {
+            let rid = payload["runtime_id"].as_u64().unwrap_or(0);
+            self.partitions.on_app_shutdown(rid).await;
+        }
+        let state = self.parse_event_state(kind, raw_state)?;
+        let mut status = self.record_tape_event(kind, turn, payload, &state).await;
+        if !is_rpc {
+            if kind == EVENT_APP_START || status.newly_activated {
+                self.schedule_startup_prune();
+            }
+            return Ok(EventHandleResult::default());
+        }
+        if self.tape_enabled {
+            // Blocking events that do not append (e.g. `turn.start`) re-probe only while an
+            // earlier error is active, so an ongoing fault stays fail-closed and a cleared fault
+            // recovers immediately without masking an event that just failed on this call.
+            if self.init_error.is_none() && !status.attempted_io && kind != EVENT_APP_SHUTDOWN {
+                let had_meta = self.recorder.as_ref().and_then(TapeRecorder::branch_meta).is_some();
+                let was_active = self.recorder.as_ref().is_some_and(TapeRecorder::is_active);
+                if let Some(rec) = &mut self.recorder {
+                    let _ = rec.probe_recovery();
+                }
+                self.queue_recovered_branch_meta(had_meta, kind);
+                status.newly_activated |=
+                    !was_active && self.recorder.as_ref().is_some_and(TapeRecorder::is_active);
+            }
+            if let Some(err) = self
+                .init_error
+                .clone()
+                .or_else(|| self.recorder.as_ref().and_then(TapeRecorder::error).map(str::to_owned))
+            {
+                return Err(RpcError::new(RpcErrorCode::InternalError, err));
+            }
+        }
+        let patch = self.compute_event_patch(kind, &state, state_meta);
+        if kind == EVENT_APP_START || status.newly_activated {
+            self.schedule_startup_prune();
+        }
+        Ok(EventHandleResult { patch, ..Default::default() })
+    }
+
+    pub(crate) async fn shutdown(&mut self) {
+        self.stop.cancel();
+        if let Some(init) = self.target_init.take() {
+            init.handle.abort();
+        }
+        #[cfg(feature = "sqlite")]
+        {
+            if let Some(init) = self.trajectory_init.take() {
+                if init.handle.is_finished() {
+                    if let TrajectoryInitState::Ready(Some(traj)) = init.rx.borrow().clone() {
+                        self.trajectory = Some(traj);
+                    }
+                } else {
+                    init.handle.abort();
+                }
+            }
+            if let Some(traj) = &self.trajectory {
+                traj.flush_all().await;
+            }
+        }
+        if let Some(rec) = &mut self.recorder {
+            let _ = rec.flush();
+        }
+        self.partitions.shutdown().await;
+        self.wait_for_startup_prune().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        spawn_startup_prune_with, TapeEnvConfig, TapePluginRuntime, EVENT_APP_SHUTDOWN,
+        EVENT_APP_START, EVENT_TURN_DONE, EVENT_TURN_START,
+    };
+    use crate::{
+        blobs_dir, read_tape_log, walk_files, write_line_with_rollback, Tape, TapeRecorder,
+        TapeSink, TapeTargetSpec, TAPE_STATE_KEY,
+    };
+    use impromptu_core::rpc::RpcErrorCode;
+    use impromptu_core::{Context, Event};
+    use impromptu_core::agent::TurnState;
+    use serde_json::{json, Value};
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+    use std::fs::{self, File};
+    use std::io::{self, BufWriter, ErrorKind, Write};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::time::{Duration, Instant, SystemTime};
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "impromptu-tape-{label}-{}-{}-{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            Self(unique_temp_dir(label))
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn enospc() -> io::Error {
+        io::Error::new(ErrorKind::StorageFull, "No space left on device (os error 28)")
+    }
+
+    #[derive(Clone, Copy, Default)]
+    enum FaultMode {
+        #[default]
+        None,
+        /// Writes `prefix` bytes on the first `write` call, then returns `StorageFull` on the
+        /// follow-up `write` inside `write_all`. `remaining: None` repeats until cleared.
+        ShortWrite {
+            prefix: usize,
+            remaining: Option<usize>,
+        },
+        FlushFail {
+            remaining: Option<usize>,
+        },
+        SyncFail {
+            remaining: Option<usize>,
+        },
+    }
+
+    #[derive(Default)]
+    struct FaultState {
+        mode: FaultMode,
+        in_short_write: bool,
+        fail_rollbacks: usize,
+        write_calls: usize,
+    }
+
+    #[derive(Clone, Default)]
+    struct FaultControl(Arc<Mutex<FaultState>>);
+
+    impl FaultControl {
+        fn set(&self, mode: FaultMode) {
+            let mut st = self.0.lock().unwrap();
+            st.mode = mode;
+            st.in_short_write = false;
+        }
+
+        fn fail_next_rollbacks(&self, count: usize) {
+            self.0.lock().unwrap().fail_rollbacks = count;
+        }
+
+        fn write_calls(&self) -> usize {
+            self.0.lock().unwrap().write_calls
+        }
+    }
+
+    fn consume_remaining(remaining: Option<usize>) -> Option<Option<usize>> {
+        match remaining {
+            None => Some(None),
+            Some(0 | 1) => None,
+            Some(n) => Some(Some(n - 1)),
+        }
+    }
+
+    struct FaultySink {
+        inner: Box<dyn TapeSink>,
+        ctrl: FaultControl,
+    }
+
+    impl FaultySink {
+        fn new(inner: Box<dyn TapeSink>, ctrl: FaultControl) -> Self {
+            Self { inner, ctrl }
+        }
+    }
+
+    impl Write for FaultySink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let prefix = {
+                let mut st = self.ctrl.0.lock().unwrap();
+                st.write_calls += 1;
+                match st.mode {
+                    FaultMode::ShortWrite { prefix, remaining } => {
+                        if st.in_short_write || prefix == 0 || buf.len() <= 1 {
+                            st.in_short_write = false;
+                            st.mode = match consume_remaining(remaining) {
+                                Some(rem) => FaultMode::ShortWrite { prefix, remaining: rem },
+                                None => FaultMode::None,
+                            };
+                            return Err(enospc());
+                        }
+                        st.in_short_write = true;
+                        Some(prefix.min(buf.len() - 1))
+                    }
+                    _ => None,
+                }
+            };
+            match prefix {
+                Some(n) => {
+                    self.inner.write_all(&buf[..n])?;
+                    Ok(n)
+                }
+                None => self.inner.write(buf),
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            {
+                let mut st = self.ctrl.0.lock().unwrap();
+                if let FaultMode::FlushFail { remaining } = st.mode {
+                    st.mode = match consume_remaining(remaining) {
+                        Some(rem) => FaultMode::FlushFail { remaining: rem },
+                        None => FaultMode::None,
+                    };
+                    return Err(enospc());
+                }
+            }
+            self.inner.flush()
+        }
+    }
+
+    impl TapeSink for FaultySink {
+        fn seek_end(&mut self) -> io::Result<u64> {
+            self.inner.seek_end()
+        }
+
+        fn rollback(&mut self, len: u64) -> io::Result<()> {
+            {
+                let mut st = self.ctrl.0.lock().unwrap();
+                if st.fail_rollbacks > 0 {
+                    st.fail_rollbacks -= 1;
+                    return Err(io::Error::other("injected rollback failure"));
+                }
+            }
+            self.inner.rollback(len)
+        }
+
+        fn sync_data(&mut self) -> io::Result<()> {
+            {
+                let mut st = self.ctrl.0.lock().unwrap();
+                if let FaultMode::SyncFail { remaining } = st.mode {
+                    st.mode = match consume_remaining(remaining) {
+                        Some(rem) => FaultMode::SyncFail { remaining: rem },
+                        None => FaultMode::None,
+                    };
+                    return Err(enospc());
+                }
+            }
+            self.inner.sync_data()
+        }
+    }
+
+    struct BufferedSink(Option<BufWriter<Box<dyn TapeSink>>>);
+
+    impl BufferedSink {
+        fn new(inner: Box<dyn TapeSink>) -> Self {
+            Self(Some(BufWriter::with_capacity(8192, inner)))
+        }
+    }
+
+    impl Write for BufferedSink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.as_mut().expect("buffered sink present").write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.as_mut().expect("buffered sink present").flush()
+        }
+    }
+
+    impl TapeSink for BufferedSink {
+        fn seek_end(&mut self) -> io::Result<u64> {
+            self.0.as_mut().expect("buffered sink present").get_mut().seek_end()
+        }
+
+        fn rollback(&mut self, len: u64) -> io::Result<()> {
+            let (mut inner, _discarded) =
+                self.0.take().expect("buffered sink present").into_parts();
+            let res = inner.rollback(len);
+            self.0 = Some(BufWriter::with_capacity(8192, inner));
+            res
+        }
+
+        fn sync_data(&mut self) -> io::Result<()> {
+            self.0.as_mut().expect("buffered sink present").get_mut().sync_data()
+        }
+    }
+
+    fn assert_strict_jsonl(path: &Path, expected_lines: usize) {
+        let raw = fs::read(path).expect("read tape bytes");
+        assert!(!raw.contains(&0), "tape must not contain NUL bytes from un-seeked truncate");
+        let text = std::str::from_utf8(&raw).expect("tape must be valid UTF-8");
+        if expected_lines == 0 {
+            assert!(text.is_empty(), "expected empty tape, got {text:?}");
+            return;
+        }
+        assert!(text.ends_with('\n'), "tape must end with newline: {text:?}");
+        let lines: Vec<&str> = text[..text.len() - 1].split('\n').collect();
+        assert_eq!(lines.len(), expected_lines, "unexpected line count in {text:?}");
+        for (idx, line) in lines.iter().enumerate() {
+            assert!(!line.trim().is_empty(), "unexpected blank line at index {idx}");
+            serde_json::from_str::<Value>(line)
+                .unwrap_or_else(|e| panic!("torn JSONL line {idx}: {e}: {line:?}"));
+        }
+    }
+
+    #[test]
+    fn spawn_startup_prune_is_nonblocking_and_deduplicates_per_state_dir() {
+        let dir_a = unique_temp_dir("prune-test-a");
+        let dir_b = unique_temp_dir("prune-test-b");
+        let dir_a_alias = dir_a.join(".");
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let t0 = Instant::now();
+        let first = spawn_startup_prune_with(&dir_a, move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+        })
+        .expect("first prune spawned");
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "startup prune must return without waiting for work"
+        );
+        started_rx.recv_timeout(Duration::from_secs(2)).expect("worker started");
+
+        // Concurrent prune for the same state_dir (including non-canonical spelling) is skipped.
+        assert!(
+            spawn_startup_prune_with(&dir_a, || panic!("duplicate prune should not run")).is_none()
+        );
+        assert!(
+            spawn_startup_prune_with(&dir_a_alias, || panic!("alias prune should not run"))
+                .is_none()
+        );
+
+        // Distinct state_dir runs concurrently without blocking.
+        let (b_tx, b_rx) = mpsc::channel();
+        let other = spawn_startup_prune_with(&dir_b, move || {
+            let _ = b_tx.send(());
+        })
+        .expect("distinct dir spawned");
+        b_rx.recv_timeout(Duration::from_secs(2)).expect("distinct dir ran");
+        other.join().unwrap();
+
+        // Once the first prune finishes, the same state_dir can be pruned again.
+        release_tx.send(()).unwrap();
+        first.join().unwrap();
+        let (again_tx, again_rx) = mpsc::channel();
+        let second = spawn_startup_prune_with(&dir_a, move || {
+            let _ = again_tx.send(());
+        })
+        .expect("in-flight guard should clear after completion");
+        again_rx.recv_timeout(Duration::from_secs(2)).expect("second prune finished");
+        second.join().unwrap();
+
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    #[tokio::test]
+    async fn app_start_defers_prune_until_start_dedups_and_shutdown_cancels_and_joins() {
+        let dir = unique_temp_dir("prune-lifecycle");
+        let cfg = TapeEnvConfig {
+            state_dir: Some(dir.clone()),
+            session: Some("s1".into()),
+            prune: true,
+            ..Default::default()
+        };
+        let mut rt = TapePluginRuntime::from_config(cfg, "lead");
+        assert!(rt.pending_startup_prune.is_some(), "prune must stay deferred after from_config");
+        assert!(rt.startup_prune_handle.is_none(), "prune must not spawn during plugin/hello");
+
+        // Hold the single-flight slot to confirm two rapid app.start calls never overlap or block.
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let holder = spawn_startup_prune_with(&dir, move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+        })
+        .expect("holder spawned");
+        started_rx.recv_timeout(Duration::from_secs(2)).expect("holder started");
+
+        rt.handle_event(EVENT_APP_START, 0, json!({"runtime_id": 1}), None, None, true)
+            .await
+            .unwrap();
+        assert!(rt.pending_startup_prune.is_none());
+        assert!(rt.startup_prune_handle.is_none(), "overlapping prune must be skipped");
+
+        // Release holder; a second rapid app.start on the same runtime must not re-schedule.
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        rt.handle_event(EVENT_APP_START, 0, json!({"runtime_id": 1}), None, None, true)
+            .await
+            .unwrap();
+        assert!(rt.startup_prune_handle.is_none(), "duplicate app.start must not re-spawn prune");
+
+        // Attach a background prune thread observing `rt.stop` and confirm shutdown cancels+joins.
+        let cancel = rt.stop.child_token();
+        let observed_cancel = Arc::new(AtomicBool::new(false));
+        let observed_w = Arc::clone(&observed_cancel);
+        let (w_started_tx, w_started_rx) = mpsc::channel();
+        let (wake_tx, wake_rx) = mpsc::channel::<()>();
+        let cancel_wait = cancel.clone();
+        tokio::spawn(async move {
+            cancel_wait.cancelled().await;
+            let _ = wake_tx.send(());
+        });
+        rt.startup_prune_handle = spawn_startup_prune_with(&dir, move || {
+            let _ = w_started_tx.send(());
+            let _ = wake_rx.recv_timeout(Duration::from_secs(5));
+            observed_w.store(cancel.is_cancelled(), Ordering::SeqCst);
+        });
+        w_started_rx.recv_timeout(Duration::from_secs(2)).expect("prune worker started");
+
+        rt.shutdown().await;
+        assert!(observed_cancel.load(Ordering::SeqCst), "shutdown must cancel and join prune");
+        assert!(rt.startup_prune_handle.is_none());
+        // Single-flight slot is released once shutdown finishes joining.
+        let after = spawn_startup_prune_with(&dir, || {}).expect("slot released after shutdown");
+        after.join().unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn short_write_enospc_rolls_back_and_preserves_seq_and_delta_baselines() {
+        let tmp = TempDirGuard::new("rollback-seq");
+        let tape = tmp.path().join("trajectories/2026-12-25/s1.jsonl");
+        let spec = TapeTargetSpec {
+            path: tape.clone(),
+            is_append: false,
+            parent_tape: None,
+            parent_node_id: None,
+            restore_on_turn_start: false,
+            branch_summary: None,
+        };
+        let mut rec = TapeRecorder::new(spec, Vec::new(), None, Some("m1".into()));
+        let mut st = TurnState::default();
+        assert!(rec.on_app_start(1, &st, Vec::new(), Vec::new(), None, None).is_some());
+
+        let ctrl = FaultControl::default();
+        let c = ctrl.clone();
+        rec.wrap_sink_for_test(move |inner| Box::new(FaultySink::new(inner, c)));
+
+        let sys = json!({"role": "system", "content": "sys"});
+        let u1 = json!({"role": "user", "content": "u1"});
+        let m1_failed = json!({"role": "model", "content": "failed"});
+        let m1_ok = json!({"role": "model", "content": "ok"});
+
+        st.plugin_state = BTreeMap::from([("a".into(), json!(1)), ("keep".into(), json!("yes"))]);
+        rec.on_event(
+            "trace.model",
+            json!({"input": {"messages": [sys, u1]}, "output": {"text": "r1"}, "ms": 1}),
+            &st,
+        );
+        assert_eq!(rec.error(), None);
+        rec.flush().unwrap();
+        let good_bytes = fs::read(&tape).unwrap();
+        assert_strict_jsonl(&tape, 2);
+
+        // Short write + ENOSPC rolls back partial bytes and does not advance seq or baselines.
+        ctrl.set(FaultMode::ShortWrite { prefix: 17, remaining: None });
+        let failed_st = TurnState {
+            plugin_state: BTreeMap::from([
+                ("a".into(), json!(2)),
+                ("only_failed".into(), json!(true)),
+            ]),
+            ..Default::default()
+        };
+        rec.on_event(
+            "trace.model",
+            json!({"input": {"messages": [sys, u1, m1_failed]}, "output": {"text": "drop"}}),
+            &failed_st,
+        );
+        assert!(rec.error().unwrap().contains("No space left on device"));
+        assert_eq!(fs::read(&tape).unwrap(), good_bytes);
+        // A bare flush() must not clear a prior write failure while the sink may still be full.
+        assert!(rec.flush().is_ok());
+        assert!(rec.error().unwrap().contains("No space left on device"));
+
+        // Flush failure after writing a complete line also rolls back to `good_bytes`.
+        ctrl.set(FaultMode::FlushFail { remaining: Some(1) });
+        rec.on_event(
+            "trace.model",
+            json!({"input": {"messages": [sys, u1, m1_failed]}, "output": {"text": "drop2"}}),
+            &failed_st,
+        );
+        assert!(rec.error().unwrap().contains("No space left on device"));
+        assert_eq!(fs::read(&tape).unwrap(), good_bytes);
+
+        // Transient rollback failure retains `pending_rollback_len` and truncates on the next write.
+        ctrl.set(FaultMode::ShortWrite { prefix: 13, remaining: Some(1) });
+        ctrl.fail_next_rollbacks(1);
+        rec.on_event(
+            "trace.model",
+            json!({"input": {"messages": [sys, u1, m1_failed]}, "output": {"text": "drop3"}}),
+            &failed_st,
+        );
+        assert!(rec.error().unwrap().contains("rollback failed"));
+        assert_eq!(fs::read(&tape).unwrap().len(), good_bytes.len() + 13);
+
+        // Next append after fault clears truncates the stale 13 bytes and commits contiguous seq 2.
+        st.plugin_state = BTreeMap::from([("a".into(), json!(3)), ("keep".into(), json!("yes"))]);
+        rec.on_event(
+            "trace.model",
+            json!({"input": {"messages": [sys, u1, m1_ok]}, "output": {"text": "r2"}, "ms": 2}),
+            &st,
+        );
+        assert_eq!(rec.error(), None);
+        assert_strict_jsonl(&tape, 3);
+        let log = read_tape_log(&tape).unwrap();
+        assert_eq!(log.nodes.len(), 2);
+        assert_eq!(log.nodes[0].record.seq, 1);
+        assert_eq!(log.nodes[1].record.seq, 2);
+        assert_eq!(log.nodes[0].id.as_deref(), Some("s1:r1"));
+        assert_eq!(log.nodes[1].id.as_deref(), Some("s1:r2"));
+        assert_eq!(log.nodes[1].parent_id.as_deref(), Some("s1:r1"));
+        assert_eq!(log.nodes[1].record.plugin_state, st.plugin_state);
+        assert_eq!(log.nodes[1].record.input["messages"], json!([sys, u1, m1_ok]));
+        rec.on_app_shutdown(1);
+        assert_eq!(rec.error(), None);
+
+        // Append mode (`O_APPEND`) also rolls back short writes cleanly and recovers.
+        let before_append = fs::read(&tape).unwrap();
+        let append_spec = TapeTargetSpec {
+            path: tape.clone(),
+            is_append: true,
+            parent_tape: None,
+            parent_node_id: Some("s1:r2".into()),
+            restore_on_turn_start: false,
+            branch_summary: None,
+        };
+        let mut rec2 = TapeRecorder::new(append_spec, Vec::new(), None, None);
+        assert!(rec2.on_app_start(2, &st, Vec::new(), Vec::new(), None, None).is_some());
+        let ctrl2 = FaultControl::default();
+        let c2 = ctrl2.clone();
+        rec2.wrap_sink_for_test(move |inner| Box::new(FaultySink::new(inner, c2)));
+
+        ctrl2.set(FaultMode::ShortWrite { prefix: 11, remaining: None });
+        rec2.on_event("trace.event", json!({"input": null, "output": {"kind": "drop"}}), &st);
+        assert!(rec2.error().unwrap().contains("No space left on device"));
+        assert_eq!(fs::read(&tape).unwrap(), before_append);
+
+        ctrl2.set(FaultMode::None);
+        rec2.on_event("trace.event", json!({"input": null, "output": {"kind": "ok"}}), &st);
+        assert_eq!(rec2.error(), None);
+        assert_strict_jsonl(&tape, 4);
+        let log2 = read_tape_log(&tape).unwrap();
+        assert_eq!(log2.nodes.len(), 3);
+        assert_eq!(log2.nodes[2].id.as_deref(), Some("s1:r3"));
+        assert_eq!(log2.nodes[2].parent_id.as_deref(), Some("s1:r2"));
+        assert_eq!(log2.nodes[2].record.seq, 1);
+    }
+
+    #[tokio::test]
+    async fn runtime_turn_start_fails_closed_while_enospc_and_recovers_automatically() {
+        let tmp = TempDirGuard::new("rt-enospc");
+        let cfg = TapeEnvConfig {
+            state_dir: Some(tmp.path().to_path_buf()),
+            session: Some("rt1".into()),
+            ..Default::default()
+        };
+        let mut rt = TapePluginRuntime::from_config(cfg, "lead");
+        let tape = rt.tape_path.clone().expect("tape path");
+        rt.handle_event(EVENT_APP_START, 0, json!({"runtime_id": 1}), None, None, true)
+            .await
+            .unwrap();
+
+        let ctrl = FaultControl::default();
+        let c = ctrl.clone();
+        rt.recorder
+            .as_mut()
+            .unwrap()
+            .wrap_sink_for_test(move |inner| Box::new(FaultySink::new(inner, c)));
+
+        rt.handle_event(
+            "trace.event",
+            1,
+            json!({"input": null, "output": {"n": 1}}),
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let good_bytes = fs::read(&tape).unwrap();
+
+        // Persistent ENOSPC on async trace event leaves blocking turn.start fail-closed.
+        ctrl.set(FaultMode::ShortWrite { prefix: 19, remaining: None });
+        rt.handle_event(
+            "trace.event",
+            1,
+            json!({"input": null, "output": {"n": "drop"}}),
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(rt.recorder.as_ref().unwrap().error().is_some());
+        assert_eq!(fs::read(&tape).unwrap(), good_bytes);
+
+        for turn in [2, 3] {
+            let err = rt
+                .handle_event(EVENT_TURN_START, turn, json!({}), None, None, true)
+                .await
+                .expect_err("turn.start must fail closed while ENOSPC is active");
+            assert_eq!(err.code, RpcErrorCode::InternalError.code());
+            assert!(err.message.contains("No space left on device"), "{}", err.message);
+            assert_eq!(fs::read(&tape).unwrap(), good_bytes);
+        }
+
+        // A non-recorded `turn.done` (denied without `event`) must also stay fail-closed.
+        let denied_err = rt
+            .handle_event(EVENT_TURN_DONE, 3, json!({"status": "denied"}), None, None, true)
+            .await
+            .expect_err("skipped turn.done must stay fail-closed while ENOSPC is active");
+        assert_eq!(denied_err.code, RpcErrorCode::InternalError.code());
+        assert_eq!(fs::read(&tape).unwrap(), good_bytes);
+
+        // Once the fault clears, blocking turn.start recovers directly with no intervening trace.
+        ctrl.set(FaultMode::None);
+        rt.handle_event(EVENT_TURN_START, 4, json!({}), None, None, true)
+            .await
+            .expect("turn.start must recover immediately once fault clears");
+        assert_eq!(rt.recorder.as_ref().unwrap().error(), None);
+        assert_eq!(rt.init_error, None);
+        assert_eq!(fs::read(&tape).unwrap(), good_bytes, "probe must leave tape unchanged");
+
+        // Recovery via an intervening async trace append skips probing on the next turn.start.
+        ctrl.set(FaultMode::ShortWrite { prefix: 9, remaining: None });
+        let rpc_err = rt
+            .handle_event(
+                "trace.event",
+                4,
+                json!({"input": null, "output": {"n": "drop2"}}),
+                None,
+                None,
+                true,
+            )
+            .await
+            .expect_err("blocking trace event must return ENOSPC");
+        assert_eq!(rpc_err.code, RpcErrorCode::InternalError.code());
+        assert_eq!(fs::read(&tape).unwrap(), good_bytes);
+
+        ctrl.set(FaultMode::None);
+        rt.handle_event(
+            "trace.event",
+            4,
+            json!({"input": null, "output": {"n": 2}}),
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rt.recorder.as_ref().unwrap().error(), None);
+        let writes_before = ctrl.write_calls();
+        rt.handle_event(EVENT_TURN_START, 5, json!({}), None, None, true).await.unwrap();
+        assert_eq!(ctrl.write_calls(), writes_before, "healthy turn.start must not probe");
+
+        assert_strict_jsonl(&tape, 3);
+        let log = read_tape_log(&tape).unwrap();
+        let seqs: Vec<u64> = log.nodes.iter().map(|n| n.record.seq).collect();
+        assert_eq!(seqs, vec![1, 2]);
+        rt.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn runtime_turn_done_oneshot_write_flush_and_sync_errors_fail_event_then_recover() {
+        let tmp = TempDirGuard::new("rt-oneshot");
+        let cfg = TapeEnvConfig {
+            state_dir: Some(tmp.path().to_path_buf()),
+            session: Some("rt2".into()),
+            ..Default::default()
+        };
+        let mut rt = TapePluginRuntime::from_config(cfg, "lead");
+        let tape = rt.tape_path.clone().expect("tape path");
+        rt.handle_event(EVENT_APP_START, 0, json!({"runtime_id": 1}), None, None, true)
+            .await
+            .unwrap();
+        let ctrl = FaultControl::default();
+        let c = ctrl.clone();
+        rt.recorder
+            .as_mut()
+            .unwrap()
+            .wrap_sink_for_test(move |inner| Box::new(FaultySink::new(inner, c)));
+        let header_bytes = fs::read(&tape).unwrap();
+
+        for (turn, fault) in [
+            (1, FaultMode::ShortWrite { prefix: 15, remaining: Some(1) }),
+            (2, FaultMode::FlushFail { remaining: Some(1) }),
+        ] {
+            ctrl.set(fault);
+            let err = rt
+                .handle_event(
+                    EVENT_TURN_DONE,
+                    turn,
+                    json!({"turn": turn, "steps": 1, "status": "completed", "reply": "ok"}),
+                    None,
+                    None,
+                    true,
+                )
+                .await
+                .expect_err("one-shot failure must not be masked on the failing turn.done");
+            assert_eq!(err.code, RpcErrorCode::InternalError.code());
+            assert_eq!(rt.init_error, None);
+            assert_eq!(fs::read(&tape).unwrap(), header_bytes);
+
+            rt.handle_event(EVENT_TURN_START, turn + 1, json!({}), None, None, true)
+                .await
+                .expect("next turn.start must recover after one-shot write/flush failure");
+            assert_eq!(rt.recorder.as_ref().unwrap().error(), None);
+        }
+
+        // One-shot sync_data failure on both `completed` (sync_now in record_event) and `error`
+        // (post-event `rec.flush()`) must fail that turn.done without latching `init_error` or
+        // duplicating `seq` of the already-written complete line.
+        for (turn, status) in [(3, "completed"), (4, "error")] {
+            ctrl.set(FaultMode::SyncFail { remaining: Some(1) });
+            let err = rt
+                .handle_event(
+                    EVENT_TURN_DONE,
+                    turn,
+                    json!({"turn": turn, "steps": 1, "status": status, "reply": status}),
+                    None,
+                    None,
+                    true,
+                )
+                .await
+                .expect_err("one-shot sync_data failure must fail turn.done");
+            assert_eq!(err.code, RpcErrorCode::InternalError.code());
+            assert_eq!(rt.init_error, None, "flush error must never pollute init_error");
+
+            rt.handle_event(EVENT_TURN_START, turn + 1, json!({}), None, None, true)
+                .await
+                .expect("next turn.start must recover after transient sync_data failure");
+            assert_eq!(rt.recorder.as_ref().unwrap().error(), None);
+        }
+
+        rt.handle_event(
+            "trace.event",
+            5,
+            json!({"input": null, "output": {"after": true}}),
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_strict_jsonl(&tape, 4);
+        let log = read_tape_log(&tape).unwrap();
+        let seqs: Vec<u64> = log.nodes.iter().map(|n| n.record.seq).collect();
+        assert_eq!(seqs, vec![1, 2, 3]);
+        rt.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn runtime_transient_init_and_open_errors_recover_while_invalid_parent_stays_closed() {
+        let tmp = TempDirGuard::new("rt-init");
+
+        // A: `from_config` and `app.start` fail while `state_dir` is blocked by a file, then
+        // `turn.start` recovers, replays the saved `app.start`, and emits `TAPE_STATE_KEY`.
+        let state_a = tmp.path().join("state-a");
+        fs::write(&state_a, b"blocker").unwrap();
+        let mut rt_a = TapePluginRuntime::from_config(
+            TapeEnvConfig {
+                state_dir: Some(state_a.clone()),
+                session: Some("sa".into()),
+                ..Default::default()
+            },
+            "lead",
+        );
+        assert!(rt_a.init_error.is_some());
+        assert!(rt_a
+            .handle_event(
+                EVENT_APP_START,
+                0,
+                json!({"runtime_id": 7, "base_tools": [{"name": "ping"}]}),
+                None,
+                None,
+                true,
+            )
+            .await
+            .is_err());
+        assert!(rt_a
+            .handle_event(EVENT_TURN_START, 1, json!({}), None, None, true)
+            .await
+            .is_err());
+
+        fs::remove_file(&state_a).unwrap();
+        let recovered = rt_a
+            .handle_event(EVENT_TURN_START, 2, json!({}), None, None, true)
+            .await
+            .expect("turn.start must recover after state_dir becomes writable");
+        assert_eq!(rt_a.init_error, None);
+        assert!(rt_a.recorder.as_ref().unwrap().is_active());
+        assert_eq!(rt_a.recorder.as_ref().unwrap().error(), None);
+        assert!(recovered
+            .patch
+            .as_ref()
+            .is_some_and(|p| p.plugin_state_patch.contains_key(TAPE_STATE_KEY)));
+
+        rt_a.handle_event("trace.event", 2, json!({"output": {"ok": 1}}), None, None, false)
+            .await
+            .unwrap();
+        rt_a.handle_event(
+            EVENT_TURN_DONE,
+            2,
+            json!({"turn": 2, "steps": 1, "status": "completed", "reply": "done"}),
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        let tape_a = rt_a.tape_path.clone().expect("recovered tape path");
+        assert_strict_jsonl(&tape_a, 3);
+        let log_a = read_tape_log(&tape_a).unwrap();
+        assert_eq!(log_a.header.base_tools, vec![json!({"name": "ping"})]);
+        assert_eq!(
+            log_a.nodes.iter().map(|n| n.record.seq).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        rt_a.shutdown().await;
+
+        // B: `from_config` fails, blocker clears before `app.start`, `app.start` recovers.
+        let state_b = tmp.path().join("state-b");
+        fs::write(&state_b, b"blocker").unwrap();
+        let mut rt_b = TapePluginRuntime::from_config(
+            TapeEnvConfig {
+                state_dir: Some(state_b.clone()),
+                session: Some("sb".into()),
+                ..Default::default()
+            },
+            "lead",
+        );
+        assert!(rt_b.init_error.is_some());
+        fs::remove_file(&state_b).unwrap();
+        rt_b.handle_event(EVENT_APP_START, 0, json!({"runtime_id": 1}), None, None, true)
+            .await
+            .unwrap();
+        assert_eq!(rt_b.init_error, None);
+        assert!(rt_b.recorder.as_ref().unwrap().is_active());
+        rt_b.shutdown().await;
+
+        // C: `app.shutdown` does not create a fresh tape after a failed init.
+        let state_c = tmp.path().join("state-c");
+        fs::write(&state_c, b"blocker").unwrap();
+        let mut rt_c = TapePluginRuntime::from_config(
+            TapeEnvConfig {
+                state_dir: Some(state_c.clone()),
+                session: Some("sc".into()),
+                ..Default::default()
+            },
+            "lead",
+        );
+        fs::remove_file(&state_c).unwrap();
+        assert!(rt_c
+            .handle_event(EVENT_APP_SHUTDOWN, 0, json!({"runtime_id": 1}), None, None, true)
+            .await
+            .is_err());
+        assert!(!state_c.exists(), "shutdown must not lazily initialize a new tape dir");
+        rt_c.shutdown().await;
+
+        // D: Explicit `tape_path` fails in `TapeRecorder::on_app_start`, then recovers on
+        // `turn.start` once the parent directory is creatable.
+        let parent_d = tmp.path().join("parent-d");
+        fs::write(&parent_d, b"blocker").unwrap();
+        let tape_d = parent_d.join("sd.jsonl");
+        let mut rt_d = TapePluginRuntime::from_config(
+            TapeEnvConfig { tape_path: Some(tape_d.clone()), ..Default::default() },
+            "lead",
+        );
+        assert_eq!(rt_d.init_error, None);
+        assert!(rt_d
+            .handle_event(EVENT_APP_START, 0, json!({"runtime_id": 3}), None, None, true)
+            .await
+            .is_err());
+        assert!(rt_d
+            .handle_event(EVENT_TURN_START, 1, json!({}), None, None, true)
+            .await
+            .is_err());
+        fs::remove_file(&parent_d).unwrap();
+        let rec_d = rt_d
+            .handle_event(EVENT_TURN_START, 2, json!({}), None, None, true)
+            .await
+            .expect("turn.start must retry pending_open and recover");
+        assert!(rt_d.recorder.as_ref().unwrap().is_active());
+        assert_eq!(rt_d.recorder.as_ref().unwrap().error(), None);
+        assert!(rec_d
+            .patch
+            .as_ref()
+            .is_some_and(|p| p.plugin_state_patch.contains_key(TAPE_STATE_KEY)));
+        rt_d.handle_event("trace.event", 2, json!({"output": {"ok": 1}}), None, None, true)
+            .await
+            .unwrap();
+        assert_strict_jsonl(&tape_d, 2);
+        assert_eq!(read_tape_log(&tape_d).unwrap().nodes[0].record.seq, 1);
+        rt_d.shutdown().await;
+
+        // E: Permanent invalid `parent_node_id` remains strictly fail-closed.
+        let mut rt_e = TapePluginRuntime::from_config(
+            TapeEnvConfig {
+                tape_path: Some(tape_a),
+                append: true,
+                parent_node_id: Some("missing-node".into()),
+                ..Default::default()
+            },
+            "lead",
+        );
+        for (kind, turn) in [(EVENT_APP_START, 0), (EVENT_TURN_START, 1), (EVENT_TURN_START, 2)] {
+            let err = rt_e
+                .handle_event(kind, turn, json!({"runtime_id": 9}), None, None, true)
+                .await
+                .expect_err("invalid parent_node_id must stay fail-closed");
+            assert!(err.message.contains("not found"), "{}", err.message);
+        }
+        rt_e.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn runtime_blob_error_recovers_and_truncated_blob_is_replaced() {
+        let tmp = TempDirGuard::new("rt-blob");
+        let mut rt = TapePluginRuntime::from_config(
+            TapeEnvConfig {
+                state_dir: Some(tmp.path().to_path_buf()),
+                session: Some("sb".into()),
+                ..Default::default()
+            },
+            "lead",
+        );
+        let tape = rt.tape_path.clone().expect("tape path");
+        let bdir = blobs_dir(&tape);
+        rt.handle_event(EVENT_APP_START, 0, json!({"runtime_id": 1}), None, None, true)
+            .await
+            .unwrap();
+
+        // Pre-seed a truncated blob with the exact SHA-256 of `big1`; `spill_value` must replace
+        // it instead of reusing the truncated file.
+        let big1 = json!("Z".repeat(4096));
+        let sha1 = hex::encode(Sha256::digest(big1.to_string().as_bytes()));
+        let blob1_path = bdir.join(format!("{sha1}.json"));
+        fs::write(&blob1_path, b"\"truncated").unwrap();
+        rt.handle_event("trace.event", 1, json!({"output": big1}), None, None, true)
+            .await
+            .unwrap();
+        assert_eq!(read_tape_log(&tape).unwrap().nodes[0].record.output, big1);
+
+        // Block `blobs_dir` with a regular file (while the JSONL file itself remains writable).
+        let bdir_bak = tmp.path().join("blobs-bak");
+        fs::rename(&bdir, &bdir_bak).unwrap();
+        fs::write(&bdir, b"blocker").unwrap();
+        let big2 = json!("Y".repeat(4096));
+        assert!(rt
+            .handle_event("trace.event", 1, json!({"output": big2}), None, None, true)
+            .await
+            .is_err());
+        assert!(rt
+            .handle_event(EVENT_TURN_START, 2, json!({}), None, None, true)
+            .await
+            .is_err());
+
+        // A small non-spilling append commits to JSONL but must not clear the prior `Blob` error
+        // while `blobs_dir` remains unwritable.
+        rt.handle_event("trace.event", 2, json!({"output": "ok"}), None, None, false)
+            .await
+            .unwrap();
+        assert!(rt
+            .handle_event(EVENT_TURN_START, 2, json!({}), None, None, true)
+            .await
+            .is_err());
+
+        // Removing the blocker lets `turn.start` recreate `blobs_dir`, probe, and recover.
+        fs::remove_file(&bdir).unwrap();
+        rt.handle_event(EVENT_TURN_START, 3, json!({}), None, None, true)
+            .await
+            .expect("turn.start must recover once blobs_dir is writable");
+        assert_eq!(rt.recorder.as_ref().unwrap().error(), None);
+        assert!(bdir.is_dir());
+        assert_eq!(fs::read_dir(&bdir).unwrap().count(), 0, "probe temp file must be removed");
+
+        fs::copy(bdir_bak.join(format!("{sha1}.json")), &blob1_path).unwrap();
+        rt.handle_event("trace.event", 3, json!({"output": big2}), None, None, true)
+            .await
+            .unwrap();
+        assert_strict_jsonl(&tape, 4);
+        let log = read_tape_log(&tape).unwrap();
+        assert_eq!(log.nodes.iter().map(|n| n.record.seq).collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert_eq!(log.nodes[0].record.output, big1);
+        assert_eq!(log.nodes[1].record.output, json!("ok"));
+        assert_eq!(log.nodes[2].record.output, big2);
+        let leftovers: Vec<_> = fs::read_dir(&bdir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) != Some("json"))
+            .collect();
+        assert!(leftovers.is_empty(), "unexpected leftover temp files: {leftovers:?}");
+        rt.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn write_line_rollback_covers_empty_header_buffered_flush_and_tape_attach() {
+        let tmp = TempDirGuard::new("hdr-buf-attach");
+
+        // Short write on an empty file (header write path) truncates cleanly back to 0 bytes, and
+        // a buffered sink failing mid-flush discards uncommitted buffered bytes on rollback.
+        let path = tmp.path().join("buffered.jsonl");
+        let ctrl = FaultControl::default();
+        let file = File::create(&path).unwrap();
+        let mut sink = BufferedSink::new(Box::new(FaultySink::new(Box::new(file), ctrl.clone())));
+
+        ctrl.set(FaultMode::ShortWrite { prefix: 8, remaining: Some(1) });
+        assert!(write_line_with_rollback(&mut sink, b"{\"header\":{\"bad\":true}}\n").is_err());
+        assert_strict_jsonl(&path, 0);
+
+        assert!(write_line_with_rollback(&mut sink, b"{\"header\":{\"ok\":true}}\n").is_ok());
+        assert_strict_jsonl(&path, 1);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"header\":{\"ok\":true}}\n");
+
+        // In-process `Tape::attach` recovers when a blocked session root clears before `app.start`,
+        // and still reports an error when the root remains blocked.
+        let root_ok = tmp.path().join("attach-ok");
+        fs::write(&root_ok, b"blocker").unwrap();
+        let mut ctx_ok = Context::default();
+        ctx_ok.enable_memory_state();
+        let tape_ok = Tape::session(&root_ok, "s-ok");
+        let err_ok = tape_ok.error_slot();
+        tape_ok.attach(&mut ctx_ok);
+        fs::remove_file(&root_ok).unwrap();
+        ctx_ok.source(|sink, _| async move {
+            sink.push(Event::new("shutdown", json!({})));
+        });
+        ctx_ok.run().await.unwrap();
+        assert_eq!(*err_ok.lock().unwrap(), None);
+        let tapes: Vec<_> = walk_files(&root_ok.join("trajectories"), None).collect();
+        assert_eq!(tapes.len(), 1);
+        let log_ok = read_tape_log(&tapes[0]).unwrap();
+        assert_eq!(log_ok.header.session_id.as_deref(), Some("s-ok"));
+        assert_strict_jsonl(&tapes[0], 1 + log_ok.nodes.len());
+
+        let root_bad = tmp.path().join("attach-bad");
+        fs::write(&root_bad, b"blocker").unwrap();
+        let mut ctx_bad = Context::default();
+        ctx_bad.enable_memory_state();
+        let tape_bad = Tape::session(&root_bad, "s-bad");
+        let err_bad = tape_bad.error_slot();
+        tape_bad.attach(&mut ctx_bad);
+        ctx_bad.source(|sink, _| async move {
+            sink.push(Event::new("shutdown", json!({})));
+        });
+        ctx_bad.run().await.unwrap();
+        assert!(err_bad.lock().unwrap().is_some());
+    }
+}

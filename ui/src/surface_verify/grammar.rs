@@ -8,8 +8,8 @@ use super::{
     MAX_ACTION_BAR_ITEMS, MAX_SECTION_COLUMNS, MAX_SECTION_NESTING_DEPTH, MAX_VIEW_ATOMS,
     MAX_VIEW_DEPTH, MAX_VIEW_QUERY_LIMIT, MAX_VIEW_TABS,
 };
-use impromptu_services::blocks::is_proto_segment;
-use impromptu_store::{validate_identifier, StoreRead};
+use impromptu_core::pkg::is_proto_segment;
+use impromptu_core::state::{validate_store_identifier as validate_identifier, StoreRead};
 use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
 use std::collections::BTreeSet;

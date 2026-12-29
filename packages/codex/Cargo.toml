@@ -1,0 +1,33 @@
+[package]
+name = "impromptu_codex"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+autobins = false
+autotests = false
+
+[[bin]]
+name = "impromptu-codex"
+path = "src/bin/impromptu_codex.rs"
+
+[[test]]
+name = "codex_test"
+path = "tests/codex_test.rs"
+
+[dependencies]
+hex.workspace = true
+hmac.workspace = true
+impromptu_core.workspace = true
+nix.workspace = true
+process-wrap.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+toml.workspace = true
+
+[lints]
+workspace = true

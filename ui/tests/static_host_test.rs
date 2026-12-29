@@ -1,0 +1,2814 @@
+//! Integration tests for the stateless, zero-authority `StaticUiHost` (`ui/src/static_host.rs`).
+
+use axum::body::{Body, Bytes};
+use axum::extract::OriginalUri;
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, get};
+use axum::Router;
+use impromptu_ui::settings::IpCidr;
+use impromptu_ui::static_host::{
+    FrameRateLimitConfig, StaticUiConfig, StaticUiHost, StaticUiHostError, StoreEndpoint,
+    FRAME_NONCE_PLACEHOLDER, MAX_FRAME_HTML_BYTES, STATIC_UI_MIN_PROTOCOL_VERSION,
+    STATIC_UI_PROTOCOL_VERSION,
+};
+use reqwest::redirect::Policy;
+use reqwest::{Client, Url};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, Notify};
+use tokio_stream::wrappers::ReceiverStream;
+
+struct Spawned {
+    addr: SocketAddr,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Spawned {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+async fn spawn_router(router: Router) -> Spawned {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    Spawned { addr, handle }
+}
+
+fn http_client() -> Client {
+    Client::builder()
+        .no_proxy()
+        .redirect(Policy::none())
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("build client")
+}
+
+/// Sends a raw HTTP/1.1 request without client-side URL normalization (for `..` and `//` probes).
+async fn raw_http_status(addr: SocketAddr, method: &str, target: &str) -> u16 {
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    let req = format!("{method} {target} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).await.expect("write request");
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.expect("read response");
+    let text = String::from_utf8_lossy(&buf);
+    let first_line = text.lines().next().unwrap_or("");
+    first_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or_else(|| panic!("unexpected status line for {target}: {first_line:?}"))
+}
+
+fn extract_csp_nonce(csp: &str) -> String {
+    let marker = "'nonce-";
+    let start = csp.find(marker).expect("nonce in CSP") + marker.len();
+    let end = csp[start..].find('\'').expect("closing quote") + start;
+    csp[start..end].to_string()
+}
+
+#[test]
+fn zero_store_coupling_and_hygiene_audit() {
+    for (name, src) in [
+        ("static_host.rs", include_str!("../src/static_host.rs")),
+        ("static_host/plugin_assets.rs", include_str!("../src/static_host/plugin_assets.rs")),
+        ("static_host/proxy.rs", include_str!("../src/static_host/proxy.rs")),
+        ("static_host/rate_limit.rs", include_str!("../src/static_host/rate_limit.rs")),
+    ] {
+        for forbidden in [
+            "impromptu_store",
+            "impromptu_swarm",
+            "impromptu_services",
+            "StoreBackend",
+            "PluginHost",
+            "AgentServices",
+            "rusqlite",
+            "config.toml",
+            "AppState",
+            "super::api",
+            "crate::api",
+            "#[allow(",
+            ".unwrap()",
+            ".expect(",
+            ".unwrap_or_default()",
+        ] {
+            assert!(!src.contains(forbidden), "{name} must not contain `{forbidden}`");
+        }
+        for line in src.lines().filter(|l| l.trim_start().starts_with("use ")) {
+            assert!(!line.contains("Store"), "unexpected Store import in {name}: {line}");
+        }
+    }
+
+    // Construct with zero database, store, network, or filesystem state.
+    let host = StaticUiHost::builder(StaticUiConfig::default()).build().expect("default build");
+    assert!(!host.proxy_enabled());
+    assert!(host.stores().is_empty());
+    let _router = host.router();
+}
+
+#[tokio::test]
+async fn probes_and_hello_are_declarative_and_never_call_upstream() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_c = Arc::clone(&hits);
+    let upstream = spawn_router(Router::new().fallback(move || {
+        let h = Arc::clone(&hits_c);
+        async move {
+            h.fetch_add(1, Ordering::SeqCst);
+            StatusCode::OK
+        }
+    }))
+    .await;
+
+    let mut cfg = StaticUiConfig {
+        ui_version: "1.2.3".into(),
+        asset_manifest_hash: "0123456789abcdef".into(),
+        default_stores: vec![StoreEndpoint::direct("direct-a", "https://store-a.example.com")],
+        ..StaticUiConfig::default()
+    };
+    cfg.proxy_stores
+        .insert("alpha".into(), Url::parse(&format!("http://{}/secret", upstream.addr)).unwrap());
+    let host = StaticUiHost::builder(cfg).build().expect("build host");
+    assert!(host.proxy_enabled());
+    let srv = spawn_router(host.router()).await;
+    let client = http_client();
+
+    let mut probe_boot_id: Option<String> = None;
+    for path in ["/healthz", "/readyz"] {
+        let resp = client.get(format!("http://{}{path}", srv.addr)).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["cache-control"], "no-store");
+        assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["ok"], true, "{path}: {body}");
+        assert_eq!(body["role"], "ui", "{path}: {body}");
+        assert_eq!(body["ui_version"], "1.2.3", "{path}: {body}");
+        let bid = body["boot_id"].as_str().filter(|s| !s.is_empty()).expect("boot_id");
+        if let Some(prev) = probe_boot_id.as_deref() {
+            assert_eq!(bid, prev, "/healthz and /readyz boot_id must agree");
+        } else {
+            probe_boot_id = Some(bid.to_string());
+        }
+    }
+
+    for path in ["/api/hello", "/.well-known/impromptu", "/config.json"] {
+        let resp = client.get(format!("http://{}{path}", srv.addr)).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["cache-control"], "no-store");
+        let raw = resp.text().await.unwrap();
+        assert!(
+            !raw.contains(&upstream.addr.to_string()) && !raw.contains("/secret"),
+            "hello must not leak internal proxy upstream URL: {raw}"
+        );
+        let body: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(body["service"], "impromptu");
+        assert_eq!(body["role"], "ui");
+        assert_eq!(body["protocol_version"], STATIC_UI_PROTOCOL_VERSION);
+        assert_eq!(body["min_protocol_version"], STATIC_UI_MIN_PROTOCOL_VERSION);
+        assert_eq!(body["ui_version"], "1.2.3");
+        assert_eq!(body["asset_manifest_hash"], "0123456789abcdef");
+        assert_eq!(body["base_path"], "");
+        assert_eq!(
+            body["stores"],
+            serde_json::json!([
+                { "id": "direct-a", "url": "https://store-a.example.com", "proxied": false },
+                { "id": "alpha", "url": "/stores/alpha", "proxied": true }
+            ])
+        );
+        if path == "/config.json" {
+            assert_eq!(body.get("default_store"), Some(&Value::Null));
+        } else {
+            assert_eq!(body.get("default_store"), None, "{path} must omit default_store");
+        }
+    }
+
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "probes/hello must make zero upstream calls");
+}
+
+#[tokio::test]
+async fn config_json_default_store_selection_head_method_and_hello_isolation() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_c = Arc::clone(&hits);
+    let upstream = spawn_router(Router::new().fallback(move || {
+        let h = Arc::clone(&hits_c);
+        async move {
+            h.fetch_add(1, Ordering::SeqCst);
+            StatusCode::OK
+        }
+    }))
+    .await;
+
+    // 1. Default config (0 stores, default_store: None) -> `"default_store": null`.
+    let empty_host = StaticUiHost::builder(StaticUiConfig::default()).build().expect("empty build");
+    let empty_srv = spawn_router(empty_host.router()).await;
+    let client = http_client();
+    let empty_cfg: Value = client
+        .get(format!("http://{}/config.json", empty_srv.addr))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(empty_cfg.get("default_store"), Some(&Value::Null));
+    assert_eq!(empty_cfg["stores"], serde_json::json!([]));
+
+    // 2. Multi-store selection: 2nd direct store, then proxied store (no upstream calls, no URL leak).
+    for selected in ["direct-b", "alpha"] {
+        let mut cfg = StaticUiConfig {
+            ui_version: "2.0.0".into(),
+            asset_manifest_hash: "fedcba9876543210".into(),
+            default_stores: vec![
+                StoreEndpoint::direct("direct-a", "https://store-a.example.com"),
+                StoreEndpoint::direct("direct-b", "https://store-b.example.com"),
+            ],
+            default_store: Some(selected.into()),
+            ..StaticUiConfig::default()
+        };
+        cfg.proxy_stores.insert(
+            "alpha".into(),
+            Url::parse(&format!("http://{}/internal-secret", upstream.addr)).unwrap(),
+        );
+        let host = StaticUiHost::builder(cfg).build().expect("build multi-store host");
+        let srv = spawn_router(host.router()).await;
+
+        let resp = client.get(format!("http://{}/config.json", srv.addr)).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["content-type"], "application/json; charset=utf-8");
+        assert_eq!(resp.headers()["cache-control"], "no-store");
+        assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
+        let raw = resp.text().await.unwrap();
+        assert!(
+            !raw.contains(&upstream.addr.to_string()) && !raw.contains("/internal-secret"),
+            "config.json must not leak proxy upstream URL: {raw}"
+        );
+        let body: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(body["service"], "impromptu");
+        assert_eq!(body["role"], "ui");
+        assert_eq!(body["protocol_version"], STATIC_UI_PROTOCOL_VERSION);
+        assert_eq!(body["min_protocol_version"], STATIC_UI_MIN_PROTOCOL_VERSION);
+        assert_eq!(body["ui_version"], "2.0.0");
+        assert_eq!(body["asset_manifest_hash"], "fedcba9876543210");
+        assert_eq!(body["base_path"], "");
+        assert_eq!(body["default_store"], selected);
+        assert_eq!(
+            body["stores"],
+            serde_json::json!([
+                { "id": "direct-a", "url": "https://store-a.example.com", "proxied": false },
+                { "id": "direct-b", "url": "https://store-b.example.com", "proxied": false },
+                { "id": "alpha", "url": "/stores/alpha", "proxied": true }
+            ])
+        );
+
+        let head = client.head(format!("http://{}/config.json", srv.addr)).send().await.unwrap();
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(head.headers()["content-type"], "application/json; charset=utf-8");
+        assert_eq!(head.headers()["cache-control"], "no-store");
+        assert_eq!(head.headers()["x-content-type-options"], "nosniff");
+        assert!(head.bytes().await.unwrap().is_empty());
+
+        let post = client.post(format!("http://{}/config.json", srv.addr)).send().await.unwrap();
+        assert_eq!(post.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        for hello_path in ["/api/hello", "/.well-known/impromptu"] {
+            let h_resp =
+                client.get(format!("http://{}{hello_path}", srv.addr)).send().await.unwrap();
+            assert_eq!(h_resp.status(), StatusCode::OK);
+            let h_body: Value = h_resp.json().await.unwrap();
+            assert_eq!(h_body.get("default_store"), None, "{hello_path} must omit default_store");
+        }
+
+        for missing in [
+            "/unknown-route",
+            "/unknown.json",
+            "/api/state",
+            "/api/models/catalog",
+            "/api/plugins",
+        ] {
+            let m_resp = client.get(format!("http://{}{missing}", srv.addr)).send().await.unwrap();
+            assert_eq!(m_resp.status(), StatusCode::NOT_FOUND, "{missing}");
+        }
+    }
+
+    // 3. Nested `base_path = "/imp"`: `/imp/config.json` serves `default_store` + `base_path: "/imp"`,
+    // while root `/.well-known/impromptu` and `/imp/api/hello` omit `default_store`.
+    let mut bp_cfg = StaticUiConfig {
+        base_path: "/imp".into(),
+        ui_version: "2.0.0".into(),
+        asset_manifest_hash: "fedcba9876543210".into(),
+        default_stores: vec![StoreEndpoint::direct("direct-a", "https://store-a.example.com")],
+        default_store: Some("alpha".into()),
+        ..StaticUiConfig::default()
+    };
+    bp_cfg.proxy_stores.insert(
+        "alpha".into(),
+        Url::parse(&format!("http://{}/internal-secret", upstream.addr)).unwrap(),
+    );
+    let bp_host = StaticUiHost::builder(bp_cfg).build().expect("build base_path host");
+    let bp_srv = spawn_router(bp_host.router()).await;
+
+    let bp_cfg_resp =
+        client.get(format!("http://{}/imp/config.json", bp_srv.addr)).send().await.unwrap();
+    assert_eq!(bp_cfg_resp.status(), StatusCode::OK);
+    assert_eq!(bp_cfg_resp.headers()["content-type"], "application/json; charset=utf-8");
+    assert_eq!(bp_cfg_resp.headers()["cache-control"], "no-store");
+    assert_eq!(bp_cfg_resp.headers()["x-content-type-options"], "nosniff");
+    let bp_raw = bp_cfg_resp.text().await.unwrap();
+    assert!(
+        !bp_raw.contains(&upstream.addr.to_string()) && !bp_raw.contains("/internal-secret"),
+        "/imp/config.json must not leak proxy upstream URL: {bp_raw}"
+    );
+    let bp_body: Value = serde_json::from_str(&bp_raw).unwrap();
+    assert_eq!(bp_body["service"], "impromptu");
+    assert_eq!(bp_body["role"], "ui");
+    assert_eq!(bp_body["protocol_version"], STATIC_UI_PROTOCOL_VERSION);
+    assert_eq!(bp_body["min_protocol_version"], STATIC_UI_MIN_PROTOCOL_VERSION);
+    assert_eq!(bp_body["ui_version"], "2.0.0");
+    assert_eq!(bp_body["asset_manifest_hash"], "fedcba9876543210");
+    assert_eq!(bp_body["base_path"], "/imp");
+    assert_eq!(bp_body["default_store"], "alpha");
+    assert_eq!(
+        bp_body["stores"],
+        serde_json::json!([
+            { "id": "direct-a", "url": "https://store-a.example.com", "proxied": false },
+            { "id": "alpha", "url": "/imp/stores/alpha", "proxied": true }
+        ])
+    );
+
+    let bp_head =
+        client.head(format!("http://{}/imp/config.json", bp_srv.addr)).send().await.unwrap();
+    assert_eq!(bp_head.status(), StatusCode::OK);
+    assert_eq!(bp_head.headers()["cache-control"], "no-store");
+    assert_eq!(bp_head.headers()["x-content-type-options"], "nosniff");
+    assert!(bp_head.bytes().await.unwrap().is_empty());
+
+    let bp_post =
+        client.post(format!("http://{}/imp/config.json", bp_srv.addr)).send().await.unwrap();
+    assert_eq!(bp_post.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+    for hello_url in [
+        format!("http://{}/.well-known/impromptu", bp_srv.addr),
+        format!("http://{}/imp/api/hello", bp_srv.addr),
+    ] {
+        let h_resp = client.get(&hello_url).send().await.unwrap();
+        assert_eq!(h_resp.status(), StatusCode::OK, "{hello_url}");
+        let h_body: Value = h_resp.json().await.unwrap();
+        assert_eq!(h_body["base_path"], "/imp", "{hello_url}");
+        assert_eq!(h_body.get("default_store"), None, "{hello_url} must omit default_store");
+    }
+
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "/config.json must make zero upstream calls");
+}
+
+#[tokio::test]
+async fn embedded_pwa_bundle_cache_control_shell_csp_and_etag_304() {
+    // Base64 of 32 zero bytes (valid CSP sha256 source).
+    let hash = "'sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='";
+    let cfg = StaticUiConfig {
+        allowed_store_origins: vec!["https://Store-A.EXAMPLE.com:443".into()],
+        allow_any_https_store: true,
+        shell_script_hashes: vec![hash.into()],
+        ..StaticUiConfig::default()
+    };
+    let host = StaticUiHost::builder(cfg)
+        .embedded_asset("index.html", "<h1>index</h1>")
+        .embedded_assets([
+            ("/shell.html", "<h1>shell</h1>"),
+            ("sw.js", "self.addEventListener('install',()=>{});"),
+            ("manifest.webmanifest", "{\"name\":\"Impromptu\"}"),
+            ("assets/0123456789abcdef/ui/boot.js", "export const ok = true;"),
+            ("assets/chunk-a1b2c3d4.css", "body{margin:0}"),
+            ("assets/plain.js", "console.log(1);"),
+            ("assets/icon.svg", "<svg xmlns=\"http://www.w3.org/2000/svg\"/>"),
+            ("plugin-assets/demo/fedcba9876543210/ui/mod.js", "export default 1;"),
+            ("assets/0123456789abcdef/bad.html", "<script>alert(1)</script>"),
+        ])
+        .build()
+        .expect("build host");
+    let srv = spawn_router(host.router()).await;
+    let client = http_client();
+
+    for (path, expected) in [
+        ("/", "<h1>index</h1>"),
+        ("/index.html", "<h1>index</h1>"),
+        ("/shell.html", "<h1>shell</h1>"),
+    ] {
+        let resp = client.get(format!("http://{}{path}", srv.addr)).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        assert_eq!(resp.headers()["content-type"], "text/html; charset=utf-8");
+        assert_eq!(resp.headers()["cache-control"], "no-cache");
+        assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
+        assert_eq!(resp.headers()["referrer-policy"], "no-referrer");
+        assert_eq!(resp.headers()["x-frame-options"], "DENY");
+        let csp = resp.headers()["content-security-policy"].to_str().unwrap();
+        assert!(csp.contains("connect-src 'self' https://store-a.example.com https:;"), "{csp}");
+        assert!(csp.contains(hash), "{csp}");
+        assert!(!csp.contains("unsafe-eval") && !csp.contains("unsafe-inline"), "{csp}");
+        assert_eq!(resp.text().await.unwrap(), expected);
+    }
+
+    let sw = client.get(format!("http://{}/sw.js", srv.addr)).send().await.unwrap();
+    assert_eq!(sw.status(), StatusCode::OK);
+    assert_eq!(sw.headers()["content-type"], "text/javascript; charset=utf-8");
+    assert_eq!(sw.headers()["cache-control"], "no-cache");
+
+    let mf = client.get(format!("http://{}/manifest.webmanifest", srv.addr)).send().await.unwrap();
+    assert_eq!(mf.status(), StatusCode::OK);
+    assert_eq!(mf.headers()["content-type"], "application/manifest+json; charset=utf-8");
+    assert_eq!(mf.headers()["cache-control"], "no-cache");
+
+    for hashed in [
+        "/assets/0123456789abcdef/ui/boot.js",
+        "/assets/chunk-a1b2c3d4.css",
+        "/plugin-assets/demo/fedcba9876543210/ui/mod.js",
+    ] {
+        let resp = client.get(format!("http://{}{hashed}", srv.addr)).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{hashed}");
+        assert_eq!(resp.headers()["cache-control"], "public, max-age=31536000, immutable");
+        assert_eq!(resp.headers()["content-security-policy"], "default-src 'none'; sandbox");
+        assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
+    }
+
+    let plain = client.get(format!("http://{}/assets/plain.js", srv.addr)).send().await.unwrap();
+    assert_eq!(plain.headers()["cache-control"], "no-cache");
+
+    let svg = client.get(format!("http://{}/assets/icon.svg", srv.addr)).send().await.unwrap();
+    assert_eq!(svg.headers()["content-type"], "image/svg+xml");
+    assert_eq!(svg.headers()["content-security-policy"], "default-src 'none'; sandbox");
+
+    let bad_html = client
+        .get(format!("http://{}/assets/0123456789abcdef/bad.html", srv.addr))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_html.status(), StatusCode::NOT_FOUND);
+
+    // Weak ETag + If-None-Match -> 304 with 0-byte body.
+    let boot_url = format!("http://{}/assets/0123456789abcdef/ui/boot.js", srv.addr);
+    let first = client.get(&boot_url).send().await.unwrap();
+    let etag = first.headers()["etag"].to_str().unwrap().to_string();
+    assert!(etag.starts_with("W/\"") && etag.ends_with('"'), "expected weak ETag: {etag}");
+    let strong = etag.strip_prefix("W/").unwrap().to_string();
+    for inm in [etag.clone(), strong, format!("\"other\", {etag}"), "*".to_string()] {
+        let r = client.get(&boot_url).header("if-none-match", &inm).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_MODIFIED, "If-None-Match: {inm}");
+        assert_eq!(r.headers()["etag"], etag.as_str());
+        assert_eq!(r.bytes().await.unwrap().len(), 0);
+    }
+    let miss = client.get(&boot_url).header("if-none-match", "W/\"stale\"").send().await.unwrap();
+    assert_eq!(miss.status(), StatusCode::OK);
+    assert_eq!(miss.text().await.unwrap(), "export const ok = true;");
+}
+
+#[tokio::test]
+async fn disk_ui_dir_overlay_pre_body_304_mutation_and_symlink_rejection() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let secret = outside.path().join("secret.js");
+    std::fs::write(&secret, "SECRET").unwrap();
+
+    std::fs::write(dir.path().join("index.html"), "<h1>disk</h1>").unwrap();
+    let asset_dir = dir.path().join("assets/0123456789abcdef");
+    std::fs::create_dir_all(&asset_dir).unwrap();
+    let app_js = asset_dir.join("app.js");
+    std::fs::write(&app_js, "const v = 1;").unwrap();
+    // Backdate mtime past the 50ms racy-mtime guard without sleeping.
+    let old_mtime = SystemTime::now() - Duration::from_secs(5);
+    std::fs::File::options().write(true).open(&app_js).unwrap().set_modified(old_mtime).unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&secret, asset_dir.join("escape.js")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("assets/escape_dir")).unwrap();
+    }
+
+    let cfg = StaticUiConfig { ui_dir: Some(dir.path().to_path_buf()), ..StaticUiConfig::default() };
+    let host = StaticUiHost::builder(cfg)
+        .embedded_asset("index.html", "<h1>embedded</h1>")
+        .embedded_asset("sw.js", "// embedded sw")
+        .embedded_asset("assets/0123456789abcdef/escape.js", "// must not shadow symlink")
+        .build()
+        .expect("build host");
+    let srv = spawn_router(host.router()).await;
+    let client = http_client();
+
+    // Disk overrides embedded; absent disk file falls back to embedded.
+    let idx = client.get(format!("http://{}/", srv.addr)).send().await.unwrap();
+    assert_eq!(idx.text().await.unwrap(), "<h1>disk</h1>");
+    let sw = client.get(format!("http://{}/sw.js", srv.addr)).send().await.unwrap();
+    assert_eq!(sw.text().await.unwrap(), "// embedded sw");
+
+    // Warm disk ETag cache.
+    let url = format!("http://{}/assets/0123456789abcdef/app.js", srv.addr);
+    let r1 = client.get(&url).send().await.unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    let etag1 = r1.headers()["etag"].to_str().unwrap().to_string();
+    assert_eq!(r1.text().await.unwrap(), "const v = 1;");
+
+    // Prove 304 short-circuits BEFORE opening/reading the file body.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&app_js, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = std::fs::File::open(&app_js).is_err();
+        let r_304 = client.get(&url).header("if-none-match", &etag1).send().await.unwrap();
+        assert_eq!(r_304.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(r_304.bytes().await.unwrap().len(), 0);
+        if unreadable {
+            let r_uncond = client.get(&url).send().await.unwrap();
+            assert_eq!(r_uncond.status(), StatusCode::FORBIDDEN);
+        }
+        std::fs::set_permissions(&app_js, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    // Mutate bytes (same length, newer mtime) -> ETag changes and returns 200.
+    std::fs::write(&app_js, "const v = 2;").unwrap();
+    let r2 = client.get(&url).header("if-none-match", &etag1).send().await.unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    let etag2 = r2.headers()["etag"].to_str().unwrap().to_string();
+    assert_ne!(etag1, etag2);
+    assert_eq!(r2.text().await.unwrap(), "const v = 2;");
+
+    // Symlink file or symlink dir fails closed with 403 and does not fall back to embedded asset.
+    #[cfg(unix)]
+    {
+        for path in [
+            "/assets/0123456789abcdef/escape.js",
+            "/assets/escape_dir/secret.js",
+        ] {
+            let esc = client
+                .get(format!("http://{}{path}", srv.addr))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(esc.status(), StatusCode::FORBIDDEN, "{path}");
+            assert_eq!(esc.text().await.unwrap(), "", "{path}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn frame_endpoints_emit_strict_csp_and_fresh_nonces() {
+    let host = StaticUiHost::builder(StaticUiConfig::default())
+        .embedded_asset(
+            "frame/custom.html",
+            format!("<script nonce=\"{FRAME_NONCE_PLACEHOLDER}\">/* ok */</script>"),
+        )
+        .embedded_asset("frame/script.js", "export const x = 1;")
+        .build()
+        .expect("build host");
+    let srv = spawn_router(host.router()).await;
+    let client = http_client();
+
+    let url = format!("http://{}/imp-frame.html", srv.addr);
+    let r1 = client
+        .get(&url)
+        .header("sec-fetch-site", "same-origin")
+        .header("if-none-match", "*")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert_eq!(r1.headers()["content-type"], "text/html; charset=utf-8");
+    assert_eq!(r1.headers()["cache-control"], "no-store");
+    assert_eq!(r1.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(r1.headers()["referrer-policy"], "no-referrer");
+    assert_eq!(r1.headers()["cross-origin-resource-policy"], "same-origin");
+    assert!(r1.headers().contains_key("permissions-policy"));
+    let csp1 = r1.headers()["content-security-policy"].to_str().unwrap().to_string();
+    for required in [
+        "default-src 'none'",
+        "script-src 'self' 'nonce-",
+        "connect-src 'none'",
+        "worker-src 'none'",
+        "frame-src 'none'",
+        "object-src 'none'",
+        "form-action 'none'",
+        "base-uri 'none'",
+        "sandbox allow-scripts",
+        "frame-ancestors 'self'",
+    ] {
+        assert!(csp1.contains(required), "missing `{required}` in CSP: {csp1}");
+    }
+    for banned in ["unsafe-eval", "unsafe-inline", "allow-same-origin", "blob:"] {
+        assert!(!csp1.contains(banned), "forbidden `{banned}` in CSP: {csp1}");
+    }
+    let nonce1 = extract_csp_nonce(&csp1);
+    let body1 = r1.text().await.unwrap();
+    assert!(body1.contains(&format!("nonce=\"{nonce1}\"")));
+    assert!(!body1.contains(FRAME_NONCE_PLACEHOLDER));
+
+    let r2 = client.get(&url).send().await.unwrap();
+    let nonce2 = extract_csp_nonce(r2.headers()["content-security-policy"].to_str().unwrap());
+    assert_ne!(nonce1, nonce2, "each frame response must receive a fresh nonce");
+
+    let cross = client.get(&url).header("sec-fetch-site", "cross-site").send().await.unwrap();
+    assert_eq!(cross.status(), StatusCode::FORBIDDEN);
+    let dup_site = client
+        .get(&url)
+        .header("sec-fetch-site", "same-origin")
+        .header("sec-fetch-site", "cross-site")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup_site.status(), StatusCode::FORBIDDEN);
+
+    let custom = client.get(format!("http://{}/frame/custom.html", srv.addr)).send().await.unwrap();
+    assert_eq!(custom.status(), StatusCode::OK);
+    let cn = extract_csp_nonce(custom.headers()["content-security-policy"].to_str().unwrap());
+    assert!(custom.text().await.unwrap().contains(&format!("nonce=\"{cn}\"")));
+
+    assert_eq!(
+        client.get(format!("http://{}/frame/missing.html", srv.addr)).send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        client.get(format!("http://{}/frame/script.js", srv.addr)).send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn path_traversal_and_proxy_disabled_by_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = StaticUiHost::builder(StaticUiConfig {
+        ui_dir: Some(dir.path().to_path_buf()),
+        ..StaticUiConfig::default()
+    })
+    .build()
+    .expect("build host");
+    let srv = spawn_router(host.router()).await;
+
+    for target in ["/stores/ok", "/stores/ok/", "/stores/ok/api/v1/read", "/stores/evil/api/v1/read"]
+    {
+        assert_eq!(raw_http_status(srv.addr, "GET", target).await, 404, "{target}");
+    }
+
+    for bad in [
+        "/assets/../../etc/passwd",
+        "/assets/%2e%2e/secret",
+        "/assets/%2e%2e%2fsecret.js",
+        "/assets/%252e%252e/secret.js",
+        "/assets/a%5cb.js",
+        "/assets/a//b.js",
+        "/assets/.hidden.js",
+        "/assets/a%00b.js",
+        "/plugin-assets/../../etc/passwd",
+        "/plugin-assets/%2e%2e/secret.js",
+        "/frame/../../etc/passwd",
+        "/frame/%2e%2e/index.html",
+    ] {
+        assert_eq!(raw_http_status(srv.addr, "GET", bad).await, 400, "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn proxy_allowlist_ssrf_headers_redirect_cookie_blob_and_body_limits() {
+    let trap_hits = Arc::new(AtomicUsize::new(0));
+    let trap_c = Arc::clone(&trap_hits);
+    let trap = spawn_router(Router::new().fallback(move || {
+        let h = Arc::clone(&trap_c);
+        async move {
+            h.fetch_add(1, Ordering::SeqCst);
+            "trapped"
+        }
+    }))
+    .await;
+
+    let up_hits = Arc::new(AtomicUsize::new(0));
+    let up_c = Arc::clone(&up_hits);
+    let trap_url = format!("http://{}/metadata", trap.addr);
+    let upstream_router = Router::new()
+        .route(
+            "/base/redirect",
+            get(move || {
+                let loc = trap_url.clone();
+                async move { (StatusCode::FOUND, [(header::LOCATION, loc)], "") }
+            }),
+        )
+        .route(
+            "/base/cookies",
+            get(|| async {
+                let mut h = HeaderMap::new();
+                h.append(
+                    header::SET_COOKIE,
+                    HeaderValue::from_static(
+                        "sid=1; Domain=example.com; Path=/; HttpOnly; SameSite=Lax",
+                    ),
+                );
+                h.append(
+                    header::SET_COOKIE,
+                    HeaderValue::from_static("__Host-tok=bad; Path=/; Secure"),
+                );
+                h.append(header::SET_COOKIE, HeaderValue::from_static("pref=dark"));
+                (StatusCode::OK, h, "ok")
+            }),
+        )
+        .route(
+            "/base/api/v1/blobs/doc",
+            get(|| async {
+                (
+                    [
+                        (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                        (header::CONTENT_DISPOSITION, "inline"),
+                    ],
+                    "<script>x</script>",
+                )
+            }),
+        )
+        .route(
+            "/base/api/v1/blobs/img",
+            get(|| async { ([(header::CONTENT_TYPE, "image/png")], "pngbytes") }),
+        )
+        .route(
+            "/base/api/v1/blobs/dup-ct",
+            get(|| async {
+                let mut h = HeaderMap::new();
+                h.append(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+                h.append(header::CONTENT_TYPE, HeaderValue::from_static("text/html"));
+                (StatusCode::OK, h, "<script>x</script>")
+            }),
+        )
+        .fallback(any(move |method: Method, OriginalUri(uri): OriginalUri, hdrs: HeaderMap, body: Bytes| {
+            let h = Arc::clone(&up_c);
+            async move {
+                h.fetch_add(1, Ordering::SeqCst);
+                let seen: BTreeMap<String, String> = hdrs
+                    .iter()
+                    .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+                    .collect();
+                let payload = serde_json::json!({
+                    "method": method.as_str(),
+                    "path_and_query": uri.path_and_query().map(|p| p.as_str()).unwrap_or(""),
+                    "headers": seen,
+                    "body": String::from_utf8_lossy(&body),
+                });
+                let mut out = HeaderMap::new();
+                out.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                out.insert(header::CONNECTION, HeaderValue::from_static("x-resp-hop"));
+                out.insert(HeaderName::from_static("keep-alive"), HeaderValue::from_static("timeout=5"));
+                out.insert(header::PROXY_AUTHENTICATE, HeaderValue::from_static("Basic"));
+                out.insert(HeaderName::from_static("trailers"), HeaderValue::from_static("x-end"));
+                out.insert(HeaderName::from_static("x-resp-hop"), HeaderValue::from_static("drop"));
+                out.insert(HeaderName::from_static("clear-site-data"), HeaderValue::from_static("\"cookies\", \"storage\""));
+                out.insert(HeaderName::from_static("service-worker-allowed"), HeaderValue::from_static("/"));
+                out.insert(HeaderName::from_static("x-upstream-ok"), HeaderValue::from_static("yes"));
+                (StatusCode::OK, out, payload.to_string())
+            }
+        }));
+    let upstream = spawn_router(upstream_router).await;
+
+    let mut cfg = StaticUiConfig { max_proxy_body_bytes: 64, ..StaticUiConfig::default() };
+    cfg.proxy_stores
+        .insert("ok".into(), Url::parse(&format!("http://{}/base", upstream.addr)).unwrap());
+    let srv = spawn_router(StaticUiHost::builder(cfg).build().unwrap().router()).await;
+
+    // Unknown store IDs -> 404.
+    assert_eq!(raw_http_status(srv.addr, "GET", "/stores/evil/api/v1/read").await, 404);
+    assert_eq!(raw_http_status(srv.addr, "GET", "/stores/OK/api/v1/read").await, 404);
+
+    // Traversal, `@`, double-slash, and scheme smuggling -> 400.
+    for bad in [
+        "/stores/ok/..%2f..%2fadmin",
+        "/stores/ok/../../admin",
+        "/stores/ok/%2e%2e/admin",
+        "/stores/ok/%252e%252e/admin",
+        "/stores/ok/a%5cb",
+        "/stores/ok/@attacker.com",
+        "/stores/ok/%40attacker.com",
+        "/stores/ok//attacker.com",
+        "/stores/ok/https://attacker.com",
+        "/stores/ok/http:attacker.com",
+        "/stores/ok/http%3aattacker.com",
+        "/stores/ok/api/%00",
+        "/stores/ok/api/%zz",
+        "/stores/../admin",
+        "/stores/%2e%2e/admin",
+    ] {
+        assert_eq!(raw_http_status(srv.addr, "GET", bad).await, 400, "{bad}");
+    }
+    assert_eq!(raw_http_status(srv.addr, "TRACE", "/stores/ok/api/v1/read").await, 405);
+    assert_eq!(up_hits.load(Ordering::SeqCst), 0, "rejected requests must never reach upstream");
+
+    let client = http_client();
+
+    // Redirects are never followed server-side.
+    let redir = client.get(format!("http://{}/stores/ok/redirect", srv.addr)).send().await.unwrap();
+    assert_eq!(redir.status(), StatusCode::FOUND);
+    assert_eq!(trap_hits.load(Ordering::SeqCst), 0);
+
+    // Set-Cookie isolation: strip Domain=, drop __Host-, force Path=/stores/ok/.
+    let ck = client.get(format!("http://{}/stores/ok/cookies", srv.addr)).send().await.unwrap();
+    let cookies: Vec<String> = ck
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        cookies,
+        vec![
+            "sid=1; HttpOnly; SameSite=Lax; Path=/stores/ok/".to_string(),
+            "pref=dark; Path=/stores/ok/".to_string(),
+        ]
+    );
+
+    // Proxied blob hardening.
+    let doc = client
+        .get(format!("http://{}/stores/ok/api/v1/blobs/doc", srv.addr))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(doc.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(doc.headers()["content-security-policy"], "sandbox");
+    assert_eq!(doc.headers()["content-disposition"], "attachment");
+
+    let img = client
+        .get(format!("http://{}/stores/ok/api/v1/blobs/img", srv.addr))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(img.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(img.headers()["content-security-policy"], "sandbox");
+    assert!(!img.headers().contains_key(header::CONTENT_DISPOSITION));
+
+    // Duplicate Content-Type headers and percent-encoded /blobs/ path still force attachment + sandbox.
+    for blob_path in ["/stores/ok/api/v1/blobs/dup-ct", "/stores/ok/api/v1/%62lobs/dup-ct"] {
+        let dup_ct = client
+            .get(format!("http://{}{blob_path}", srv.addr))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dup_ct.headers()["content-security-policy"], "sandbox", "{blob_path}");
+        assert_eq!(dup_ct.headers()["content-disposition"], "attachment", "{blob_path}");
+        if blob_path.ends_with("/blobs/dup-ct") {
+            assert_eq!(dup_ct.text().await.unwrap(), "<script>x</script>");
+        }
+    }
+
+    // Header forwarding, hop-by-hop stripping, and untrusted forwarded-header stripping.
+    let resp = client
+        .get(format!("http://{}/stores/ok/api/v1/nodes/human:alice?limit=5", srv.addr))
+        .header("authorization", "Bearer tok-123")
+        .header("if-none-match", "W/\"abc\"")
+        .header("last-event-id", "99")
+        .header("connection", "keep-alive, x-custom-hop")
+        .header("keep-alive", "timeout=5")
+        .header("proxy-authorization", "Basic secret")
+        .header("te", "trailers")
+        .header("trailers", "x-end")
+        .header("upgrade", "h2c")
+        .header("x-custom-hop", "drop-me")
+        .header("forwarded", "for=1.2.3.4")
+        .header("x-forwarded-for", "1.2.3.4")
+        .header("x-forwarded-proto", "https")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["x-upstream-ok"], "yes");
+    for stripped in [
+        "keep-alive",
+        "proxy-authenticate",
+        "trailers",
+        "x-resp-hop",
+        "connection",
+        "clear-site-data",
+        "service-worker-allowed",
+    ] {
+        assert!(!resp.headers().contains_key(stripped), "response leaked `{stripped}`");
+    }
+    let echo: Value = resp.json().await.unwrap();
+    assert_eq!(echo["path_and_query"], "/base/api/v1/nodes/human:alice?limit=5");
+    let seen = echo["headers"].as_object().unwrap();
+    assert_eq!(seen["authorization"], "Bearer tok-123");
+    assert_eq!(seen["if-none-match"], "W/\"abc\"");
+    assert_eq!(seen["last-event-id"], "99");
+    for stripped in [
+        "connection",
+        "keep-alive",
+        "proxy-authorization",
+        "te",
+        "trailers",
+        "upgrade",
+        "x-custom-hop",
+        "forwarded",
+        "x-forwarded-for",
+        "x-forwarded-proto",
+    ] {
+        assert!(!seen.contains_key(stripped), "upstream received stripped header `{stripped}`");
+    }
+
+    // Subsequent unauthenticated request carries zero injected/stored credentials.
+    let anon: Value = client
+        .get(format!("http://{}/stores/ok/.well-known/impromptu", srv.addr))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(anon["path_and_query"], "/base/.well-known/impromptu");
+    assert!(!anon["headers"].as_object().unwrap().contains_key("authorization"));
+
+    // POST body forwarding and 413 cap.
+    let ok_post: Value = client
+        .post(format!("http://{}/stores/ok/api/v1/commit", srv.addr))
+        .body("{\"op\":\"noop\"}")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ok_post["method"], "POST");
+    assert_eq!(ok_post["body"], "{\"op\":\"noop\"}");
+
+    let big = client
+        .post(format!("http://{}/stores/ok/api/v1/commit", srv.addr))
+        .body(vec![b'x'; 65])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn proxy_streams_sse_incrementally_without_buffering() {
+    let release_second = Arc::new(Notify::new());
+    let frame2_sent = Arc::new(AtomicBool::new(false));
+    let upstream_closed = Arc::new(Notify::new());
+    type SeenSseHeaders = (Option<String>, Option<String>);
+    let seen_headers: Arc<Mutex<Option<SeenSseHeaders>>> = Arc::new(Mutex::new(None));
+
+    let rel_c = Arc::clone(&release_second);
+    let sent_c = Arc::clone(&frame2_sent);
+    let closed_c = Arc::clone(&upstream_closed);
+    let seen_c = Arc::clone(&seen_headers);
+
+    let upstream = spawn_router(Router::new().route(
+        "/api/v1/events",
+        get(move |hdrs: HeaderMap| {
+            let rel = Arc::clone(&rel_c);
+            let sent = Arc::clone(&sent_c);
+            let closed = Arc::clone(&closed_c);
+            let seen = Arc::clone(&seen_c);
+            async move {
+                let auth = hdrs.get("authorization").and_then(|v| v.to_str().ok()).map(String::from);
+                let leid = hdrs.get("last-event-id").and_then(|v| v.to_str().ok()).map(String::from);
+                *seen.lock().unwrap() = Some((auth, leid));
+                let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+                tokio::spawn(async move {
+                    let _ = tx.send(Ok(Bytes::from_static(b"id: 42\ndata: first\n\n"))).await;
+                    tokio::select! {
+                        _ = rel.notified() => {
+                            sent.store(true, Ordering::SeqCst);
+                            let _ = tx.send(Ok(Bytes::from_static(b"id: 43\ndata: second\n\n"))).await;
+                        }
+                        _ = tx.closed() => {
+                            closed.notify_one();
+                        }
+                    }
+                });
+                let resp: Response = (
+                    [(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")],
+                    Body::from_stream(ReceiverStream::new(rx)),
+                )
+                    .into_response();
+                resp
+            }
+        }),
+    ))
+    .await;
+
+    let mut cfg = StaticUiConfig::default();
+    cfg.proxy_stores.insert("main".into(), Url::parse(&format!("http://{}", upstream.addr)).unwrap());
+    let srv = spawn_router(StaticUiHost::builder(cfg).build().unwrap().router()).await;
+    let client = http_client();
+
+    let mut resp = client
+        .get(format!("http://{}/stores/main/api/v1/events", srv.addr))
+        .header("authorization", "Bearer caller-sse-token")
+        .header("last-event-id", "41")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["content-type"], "text/event-stream; charset=utf-8");
+    assert_eq!(resp.headers()["x-accel-buffering"], "no");
+
+    let mut received = String::new();
+    while !received.contains("data: first\n\n") {
+        let chunk = tokio::time::timeout(Duration::from_secs(2), resp.chunk())
+            .await
+            .expect("frame 1 timed out (buffered?)")
+            .expect("chunk ok")
+            .expect("expected frame 1 before EOF");
+        received.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    assert!(
+        !frame2_sent.load(Ordering::SeqCst),
+        "frame 1 must arrive before upstream sends frame 2"
+    );
+
+    release_second.notify_one();
+    while let Some(chunk) = tokio::time::timeout(Duration::from_secs(2), resp.chunk())
+        .await
+        .expect("frame 2 timed out")
+        .expect("chunk ok")
+    {
+        received.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    assert_eq!(received, "id: 42\ndata: first\n\nid: 43\ndata: second\n\n");
+    assert_eq!(
+        *seen_headers.lock().unwrap(),
+        Some((Some("Bearer caller-sse-token".into()), Some("41".into())))
+    );
+
+    // Dropping the downstream SSE response cancels the upstream stream promptly.
+    let mut resp2 = client
+        .get(format!("http://{}/stores/main/api/v1/events", srv.addr))
+        .send()
+        .await
+        .unwrap();
+    let _ = resp2.chunk().await.unwrap();
+    drop(resp2);
+    tokio::time::timeout(Duration::from_secs(2), upstream_closed.notified())
+        .await
+        .expect("upstream SSE stream should close when client disconnects");
+}
+
+#[test]
+fn config_validation_fails_closed() {
+    let ok_url = Url::parse("http://127.0.0.1:8080").unwrap();
+    for bad_id in ["", "Bad", "-lead", "a/b", &"a".repeat(33)] {
+        let mut cfg = StaticUiConfig::default();
+        cfg.proxy_stores.insert(bad_id.into(), ok_url.clone());
+        assert!(matches!(
+            StaticUiHost::builder(cfg).build(),
+            Err(StaticUiHostError::InvalidStore(_))
+        ));
+    }
+
+    for bad_url in [
+        "http://user:pass@127.0.0.1:8080",
+        "http://127.0.0.1:8080?token=secret",
+        "http://127.0.0.1:8080#frag",
+        "file:///etc/passwd",
+        "ftp://example.com",
+    ] {
+        let mut cfg = StaticUiConfig::default();
+        cfg.proxy_stores.insert("s1".into(), Url::parse(bad_url).unwrap());
+        assert!(
+            matches!(StaticUiHost::builder(cfg).build(), Err(StaticUiHostError::InvalidStore(_))),
+            "{bad_url}"
+        );
+    }
+
+    for bad_default_url in [
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "http://",
+        "https://user:pass@example.com",
+        "not a url",
+    ] {
+        let cfg = StaticUiConfig {
+            default_stores: vec![StoreEndpoint::direct("s1", bad_default_url)],
+            ..StaticUiConfig::default()
+        };
+        assert!(
+            matches!(StaticUiHost::builder(cfg).build(), Err(StaticUiHostError::InvalidStore(_))),
+            "{bad_default_url}"
+        );
+    }
+
+    // Duplicate ID across default_stores and proxy_stores, and proxied=true on default store.
+    let mut dup = StaticUiConfig {
+        default_stores: vec![StoreEndpoint::direct("s1", "https://example.com")],
+        ..StaticUiConfig::default()
+    };
+    dup.proxy_stores.insert("s1".into(), ok_url);
+    assert!(matches!(StaticUiHost::builder(dup).build(), Err(StaticUiHostError::InvalidStore(_))));
+
+    let mut bad_def = StoreEndpoint::direct("s1", "https://example.com");
+    bad_def.proxied = true;
+    assert!(matches!(
+        StaticUiHost::builder(StaticUiConfig {
+            default_stores: vec![bad_def],
+            ..StaticUiConfig::default()
+        })
+        .build(),
+        Err(StaticUiHostError::InvalidStore(_))
+    ));
+
+    // Invalid, unknown, or empty-store default_store values fail closed.
+    for bad_default in ["", "BadId", "missing"] {
+        let cfg = StaticUiConfig {
+            default_stores: vec![StoreEndpoint::direct("s1", "https://example.com")],
+            default_store: Some(bad_default.into()),
+            ..StaticUiConfig::default()
+        };
+        assert!(
+            matches!(StaticUiHost::builder(cfg).build(), Err(StaticUiHostError::InvalidStore(_))),
+            "expected InvalidStore for default_store={bad_default:?}"
+        );
+    }
+    let cfg_empty =
+        StaticUiConfig { default_store: Some("primary".into()), ..StaticUiConfig::default() };
+    assert!(matches!(
+        StaticUiHost::builder(cfg_empty).build(),
+        Err(StaticUiHostError::InvalidStore(_))
+    ));
+
+    for bad_origin in ["*", "capacitor://localhost", "https://example.com/path"] {
+        let cfg = StaticUiConfig {
+            allowed_store_origins: vec![bad_origin.into()],
+            ..StaticUiConfig::default()
+        };
+        assert!(matches!(
+            StaticUiHost::builder(cfg).build(),
+            Err(StaticUiHostError::InvalidConfig(_))
+        ));
+    }
+
+    for bad_hash in ["'unsafe-inline'", "'sha256-AAAA'", "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="] {
+        let cfg = StaticUiConfig {
+            shell_script_hashes: vec![bad_hash.into()],
+            ..StaticUiConfig::default()
+        };
+        assert!(matches!(
+            StaticUiHost::builder(cfg).build(),
+            Err(StaticUiHostError::InvalidConfig(_))
+        ));
+    }
+
+    for cfg in [
+        StaticUiConfig { ui_version: String::new(), ..StaticUiConfig::default() },
+        StaticUiConfig { asset_manifest_hash: "bad/hash".into(), ..StaticUiConfig::default() },
+        StaticUiConfig { max_proxy_body_bytes: 0, ..StaticUiConfig::default() },
+        StaticUiConfig { proxy_connect_timeout: Duration::ZERO, ..StaticUiConfig::default() },
+    ] {
+        assert!(matches!(
+            StaticUiHost::builder(cfg).build(),
+            Err(StaticUiHostError::InvalidConfig(_))
+        ));
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("not_a_dir");
+    std::fs::write(&file, "x").unwrap();
+    for bad_dir in [tmp.path().join("missing"), file] {
+        let cfg = StaticUiConfig { ui_dir: Some(bad_dir), ..StaticUiConfig::default() };
+        assert!(matches!(
+            StaticUiHost::builder(cfg).build(),
+            Err(StaticUiHostError::InvalidConfig(_))
+        ));
+    }
+
+    for bad_path in ["../secret.js", "assets/%2e%2e/x.js", ".env", "assets//a.js", "assets/a%62.js"]
+    {
+        assert!(matches!(
+            StaticUiHost::builder(StaticUiConfig::default()).embedded_asset(bad_path, "x").build(),
+            Err(StaticUiHostError::InvalidAsset(_))
+        ));
+    }
+
+    let oversized = vec![b'a'; (MAX_FRAME_HTML_BYTES as usize) + 1];
+    assert!(matches!(
+        StaticUiHost::builder(StaticUiConfig::default())
+            .embedded_asset("imp-frame.html", oversized)
+            .build(),
+        Err(StaticUiHostError::InvalidAsset(_))
+    ));
+}
+
+#[tokio::test]
+async fn frame_cap_mint_one_time_use_and_scoped_plugin_user_assets_with_base_path() {
+    let hash = "0123456789abcdef";
+    let user_sha = "fedcba9876543210";
+    let cfg = StaticUiConfig {
+        base_path: "/imp".into(),
+        ui_version: "2.0.0-test".into(),
+        asset_manifest_hash: hash.into(),
+        ..StaticUiConfig::default()
+    };
+    let host = StaticUiHost::builder(cfg)
+        .embedded_assets([
+            (format!("assets/{hash}/widgets/app.js"), "export default 1;\n"),
+            (format!("assets/{hash}/ui/components/chunk-app.js"), "export const secret = 1;\n"),
+            (format!("assets/{hash}/ui/theme/chunk-theme.js"), "export const t = 1;\n"),
+            (format!("assets/{hash}/ui/core/host/chunk-host.js"), "export const h = 1;\n"),
+            ("assets/ui/core/host/sse_worker.js".into(), "export const w = 1;\n"),
+            (format!("assets/{hash}/ui/gallery/dev.js"), "export const g = 1;\n"),
+            (format!("plugin-assets/alpha/{hash}/ui/entry.js"), "import './dep.js'; export const ok = 1;\n"),
+            (format!("plugin-assets/alpha/{hash}/ui/dep.js"), "export const dep = 2;\n"),
+            (format!("user-assets/{user_sha}/widgets/card.mjs"), "export const card = 3;\n"),
+        ])
+        .build()
+        .unwrap();
+    let srv = spawn_router(host.router()).await;
+    let client = http_client();
+    let origin = format!("http://{}", srv.addr);
+
+    // Same-origin guards on POST /imp/api/frame (including omitted Origin / Sec-Fetch-Site).
+    for (hdrs, name) in [
+        (vec![], "omitted headers"),
+        (vec![("origin", origin.as_str())], "omitted sec-fetch-site"),
+        (vec![("sec-fetch-site", "same-origin")], "omitted origin"),
+        (vec![("origin", origin.as_str()), ("sec-fetch-site", "cross-site")], "cross-site"),
+        (vec![("origin", "https://evil.example"), ("sec-fetch-site", "same-origin")], "mismatched origin"),
+    ] {
+        let mut req = client.post(format!("{origin}/imp/api/frame")).json(&serde_json::json!({"srcHtml":"<p>x</p>"}));
+        for (k, v) in hdrs { req = req.header(k, v); }
+        assert_eq!(req.send().await.unwrap().status(), StatusCode::FORBIDDEN, "{name}");
+    }
+    assert_eq!(
+        client.get(format!("{origin}/imp/api/frame/{}", "a".repeat(32)))
+            .header("sec-fetch-dest", "iframe").header("sec-fetch-site", "same-origin")
+            .send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // Inline HTML cap mint -> single-use GET with Sec-Fetch-Dest=iframe -> replay 404.
+    let minted: serde_json::Value = client.post(format!("{origin}/imp/api/frame"))
+        .header("origin", &origin).header("sec-fetch-site", "same-origin")
+        .json(&serde_json::json!({"srcHtml":"<p>hello</p>","title":"W"}))
+        .send().await.unwrap().json().await.unwrap();
+    let cap_url = minted["url"].as_str().unwrap();
+    assert!(cap_url.starts_with("/imp/api/frame/"));
+    assert_eq!(
+        client.get(format!("{origin}{cap_url}"))
+            .header("sec-fetch-dest", "document").header("sec-fetch-site", "same-origin")
+            .send().await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    let doc = client.get(format!("{origin}{cap_url}"))
+        .header("sec-fetch-dest", "iframe").header("sec-fetch-site", "same-origin")
+        .send().await.unwrap();
+    assert_eq!(doc.status(), StatusCode::OK);
+    assert_eq!(doc.headers()["cache-control"], "no-store");
+    let csp = doc.headers()["content-security-policy"].to_str().unwrap().to_string();
+    assert!(csp.contains("sandbox allow-scripts"));
+    let html = doc.text().await.unwrap();
+    assert!(html.contains("<p>hello</p>") && html.contains(minted["initNonce"].as_str().unwrap()));
+    assert_eq!(
+        client.get(format!("{origin}{cap_url}"))
+            .header("sec-fetch-dest", "iframe").header("sec-fetch-site", "same-origin")
+            .send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // Plugin asset srcUrl mints cap-scoped URL + serves GET/HEAD/OPTIONS + rejects bad caps/origins.
+    let p_mint = client.post(format!("{origin}/imp/api/frame"))
+        .header("origin", &origin).header("sec-fetch-site", "same-origin")
+        .json(&serde_json::json!({"srcUrl": format!("/imp/plugin-assets/alpha/{hash}/ui/entry.js")}))
+        .send().await.unwrap();
+    assert_eq!(p_mint.status(), StatusCode::CREATED);
+    let p_url = p_mint.json::<serde_json::Value>().await.unwrap()["url"].as_str().unwrap().to_string();
+    let p_doc = client.get(format!("{origin}{p_url}"))
+        .header("sec-fetch-dest", "iframe").header("sec-fetch-site", "same-origin")
+        .send().await.unwrap().text().await.unwrap();
+    let marker = format!("/imp/plugin-assets/alpha/{hash}/");
+    let start = p_doc.find(&marker).unwrap();
+    let scoped_entry = &p_doc[start..p_doc[start..].find('"').unwrap() + start];
+    let asset_get = client.get(format!("{origin}{scoped_entry}")).header("origin", "null").send().await.unwrap();
+    assert_eq!(asset_get.status(), StatusCode::OK);
+    assert_eq!(asset_get.headers()["access-control-allow-origin"], "*");
+    assert_eq!(asset_get.headers()["cross-origin-resource-policy"], "cross-origin");
+    let etag = asset_get.headers()["etag"].to_str().unwrap().to_string();
+    assert!(asset_get.text().await.unwrap().contains("export const ok = 1"));
+    assert_eq!(
+        client.get(format!("{origin}{scoped_entry}")).header("origin", "null").header("if-none-match", &etag).send().await.unwrap().status(),
+        StatusCode::NOT_MODIFIED
+    );
+    assert_eq!(client.head(format!("{origin}{scoped_entry}")).header("origin", "null").send().await.unwrap().status(), StatusCode::OK);
+    let opt = client.request(reqwest::Method::OPTIONS, format!("{origin}{scoped_entry}")).header("origin", "null").send().await.unwrap();
+    assert_eq!(opt.status(), StatusCode::NO_CONTENT);
+    assert_eq!(opt.headers()["access-control-allow-origin"], "*");
+    assert_eq!(
+        client.get(format!("{origin}{scoped_entry}")).header("origin", "https://evil.example").send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    let forged = scoped_entry.replacen(&scoped_entry[marker.len()..marker.len() + 32], &"0".repeat(32), 1);
+    assert_eq!(client.get(format!("{origin}{forged}")).header("origin", "null").send().await.unwrap().status(), StatusCode::NOT_FOUND);
+
+    // User asset srcUrl + missing asset rejection + real ESM chunks & unhashed ui/core/host CORS isolation + bare/OPTIONS /assets.
+    let u_mint = client.post(format!("{origin}/imp/api/frame"))
+        .header("origin", &origin).header("sec-fetch-site", "same-origin")
+        .json(&serde_json::json!({"srcUrl": format!("/imp/user-assets/{user_sha}/widgets/card.mjs")}))
+        .send().await.unwrap();
+    assert_eq!(u_mint.status(), StatusCode::CREATED);
+    for bad_src in [
+        format!("/imp/plugin-assets/alpha/{hash}/ui/missing.js"),
+        format!("/imp/assets/{hash}/ui/components/chunk-app.js"),
+        format!("/imp/assets/{hash}/ui/theme/chunk-theme.js"),
+        format!("/imp/assets/{hash}/ui/core/host/chunk-host.js"),
+        "/imp/assets/ui/core/host/sse_worker.js".into(),
+    ] {
+        assert_eq!(
+            client.post(format!("{origin}/imp/api/frame"))
+                .header("origin", &origin).header("sec-fetch-site", "same-origin")
+                .json(&serde_json::json!({"srcUrl": bad_src}))
+                .send().await.unwrap().status(),
+            StatusCode::BAD_REQUEST,
+            "{bad_src}"
+        );
+    }
+    for excluded_path in [
+        format!("/imp/assets/{hash}/ui/components/chunk-app.js"),
+        format!("/imp/assets/{hash}/ui/theme/chunk-theme.js"),
+        format!("/imp/assets/{hash}/ui/core/host/chunk-host.js"),
+        "/imp/assets/ui/core/host/sse_worker.js".into(),
+    ] {
+        let g = client.get(format!("{origin}{excluded_path}")).send().await.unwrap();
+        assert_eq!(g.status(), StatusCode::OK, "{excluded_path}");
+        assert_eq!(g.headers()["cross-origin-resource-policy"], "same-origin", "{excluded_path}");
+        assert!(!g.headers().contains_key("access-control-allow-origin"), "{excluded_path}");
+        let opt = client.request(reqwest::Method::OPTIONS, format!("{origin}{excluded_path}")).send().await.unwrap();
+        assert_eq!(opt.status(), StatusCode::NO_CONTENT, "OPTIONS {excluded_path}");
+        assert_eq!(opt.headers()["cross-origin-resource-policy"], "same-origin", "OPTIONS {excluded_path}");
+        assert!(!opt.headers().contains_key("access-control-allow-origin"), "OPTIONS {excluded_path}");
+    }
+    let pub_opt = client.request(reqwest::Method::OPTIONS, format!("{origin}/imp/assets/{hash}/widgets/app.js")).send().await.unwrap();
+    assert_eq!(pub_opt.status(), StatusCode::NO_CONTENT);
+    assert_eq!(pub_opt.headers()["access-control-allow-origin"], "*");
+    assert_eq!(pub_opt.headers()["access-control-allow-methods"], "GET, HEAD, OPTIONS");
+    assert_eq!(client.get(format!("{origin}/imp/assets")).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+    assert_eq!(client.request(reqwest::Method::OPTIONS, format!("{origin}/imp/assets")).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+    assert_eq!(client.get(format!("{origin}/imp/plugin-assets")).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+    assert_eq!(client.get(format!("{origin}/imp/assets/{hash}/ui/gallery/dev.js")).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn pair_guardrails_version_docs_mvp_plugins_logo_and_spa_fallback_with_base_path() {
+    let hash = "0123456789abcdef";
+    let cfg = StaticUiConfig {
+        base_path: "/imp".into(),
+        ui_version: "2.1.0-test".into(),
+        asset_manifest_hash: hash.into(),
+        default_stores: vec![StoreEndpoint::direct("direct1", "https://store.example.com")],
+        ..StaticUiConfig::default()
+    };
+    let host = StaticUiHost::builder(cfg)
+        .embedded_assets([
+            ("index.html".to_string(), "<!doctype html><html><body>shell</body></html>"),
+            (format!("assets/{hash}/app.js"), "console.log('ok');"),
+            (format!("plugin-assets/alpha/{hash}/ui/entry.js"), "export default 1;"),
+            (format!("plugin-assets/alpha/{hash}/ui/style.css"), "body{}"),
+            ("llms.txt".into(), "# Impromptu\n"),
+            ("custom-elements.json".into(), r#"{"schemaVersion":"1.0.0"}"#),
+        ])
+        .build()
+        .unwrap();
+    let srv = spawn_router(host.router()).await;
+    let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    let base = format!("http://{}/imp", srv.addr);
+
+    // Root /.well-known/impromptu remains reachable when nested under base_path.
+    let wk = client.get(format!("http://{}/.well-known/impromptu", srv.addr)).send().await.unwrap();
+    assert_eq!(wk.status(), StatusCode::OK);
+    assert_eq!(wk.json::<serde_json::Value>().await.unwrap()["base_path"], "/imp");
+
+    // /pair (happy path: captures hash before replaceState, skips cross-origin exchange, rejects ?code=).
+    let pair = client.get(format!("{base}/pair")).send().await.unwrap();
+    assert_eq!(pair.status(), StatusCode::OK);
+    assert_eq!(pair.headers()["cache-control"], "no-store");
+    let pair_csp = pair.headers()["content-security-policy"].to_str().unwrap().to_string();
+    assert!(pair_csp.contains("https://store.example.com") && pair_csp.contains("nonce-"));
+    let pair_body = pair.text().await.unwrap();
+    assert!(pair_body.contains(r#"data-base-path="/imp""#) && pair_body.contains("direct1"));
+    assert!(pair_body.find("rawHash=location.hash").unwrap() < pair_body.find("history.replaceState").unwrap());
+    assert!(!pair_body.contains("/api/auth/pair/exchange") && pair_body.contains("!t.sameOrigin"));
+    let bad_pair = client.get(format!("{base}/pair?code=SECRET-9999")).send().await.unwrap();
+    assert_eq!(bad_pair.status(), StatusCode::BAD_REQUEST);
+    let bad_pair_body = bad_pair.text().await.unwrap();
+    assert!(bad_pair_body.contains(r#"data-query-rejected="1""#) && !bad_pair_body.contains("SECRET-9999"));
+
+    // /guardrails 303 redirect preserves allowed params and strips token/layout=mvp.
+    let gr = client.get(format!("{base}/guardrails?window=w1&token=leak&layout=mvp&focus=b")).send().await.unwrap();
+    assert_eq!(gr.status(), StatusCode::SEE_OTHER);
+    assert_eq!(gr.headers()["location"], "/imp/?view=guardrails&window=w1&focus=b");
+
+    // /api/version & /api/mvp/plugins (ring1a, omits absent bootUrl).
+    let ver = client.get(format!("{base}/api/version")).send().await.unwrap();
+    assert_eq!(ver.status(), StatusCode::OK);
+    assert_eq!(ver.headers()["vary"], "Cookie, Authorization");
+    let ver_json: serde_json::Value = ver.json().await.unwrap();
+    assert_eq!(ver_json["ui_version"], "2.1.0-test");
+    assert_eq!(ver_json["asset_manifest_hash"], hash);
+
+    let mvp: serde_json::Value = client.get(format!("{base}/api/mvp/plugins")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(mvp["shell_url"], "/imp/shell.html");
+    assert_eq!(mvp["enabled"][0]["name"], "alpha");
+    assert_eq!(mvp["enabled"][0]["ring"], "ring1a");
+    assert!(mvp["enabled"][0].get("bootUrl").is_none());
+    assert_eq!(mvp["enabled"][0]["entryUrl"], format!("/imp/plugin-assets/alpha/{hash}/ui/entry.js"));
+    assert_eq!(mvp["ui_assets"][0], format!("/imp/assets/{hash}/app.js"));
+
+    // /llms.txt, /custom-elements.json, /manifest.json (rewritten ETag 304 check), logo assets, SPA fallback vs 404.
+    assert_eq!(client.get(format!("{base}/llms.txt")).send().await.unwrap().text().await.unwrap(), "# Impromptu\n");
+    assert_eq!(client.get(format!("{base}/custom-elements.json")).send().await.unwrap().status(), StatusCode::OK);
+    let mf_resp = client.get(format!("{base}/manifest.json")).send().await.unwrap();
+    let mf_etag = mf_resp.headers()["etag"].to_str().unwrap().to_string();
+    let mf: serde_json::Value = mf_resp.json().await.unwrap();
+    assert_eq!(mf["start_url"], "/imp/");
+    assert_eq!(client.get(format!("{base}/manifest.json")).header("if-none-match", &mf_etag).send().await.unwrap().status(), StatusCode::NOT_MODIFIED);
+    let fav = client.get(format!("{base}/favicon.svg?v=abcdef-102030-fedcba-r3")).send().await.unwrap();
+    assert_eq!(fav.status(), StatusCode::OK);
+    assert!(fav.headers().contains_key("content-security-policy"));
+    assert!(fav.text().await.unwrap().contains("#102030"));
+    assert_eq!(client.get(format!("{base}/apple-touch-icon.png")).send().await.unwrap().status(), StatusCode::OK);
+
+    let spa = client.get(format!("{base}/workspace/tab-1")).send().await.unwrap();
+    assert_eq!(spa.status(), StatusCode::OK);
+    assert!(spa.text().await.unwrap().contains("shell"));
+    for masked_404 in [
+        format!("{base}/api/nonexistent"),
+        format!("{base}/api/nodes/human%3Aalice"),
+        format!("{base}/stores"),
+        format!("{base}/stores/nonexistent"),
+        format!("{base}/missing.js"),
+    ] {
+        let r = client.get(&masked_404).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{masked_404}");
+        assert_eq!(r.json::<serde_json::Value>().await.unwrap()["error"], "not found", "{masked_404}");
+    }
+    assert_eq!(raw_http_status(srv.addr, "GET", "/imp/stores/%2e%2e/admin").await, 400);
+}
+
+#[tokio::test]
+async fn base_path_normalization_proxy_paths_and_rejection() {
+    for bad in ["/imp/../x", "/a//b", "/.well-known/x", "/imp?a=1"] {
+        let cfg = StaticUiConfig { base_path: bad.into(), ..StaticUiConfig::default() };
+        assert!(matches!(StaticUiHost::builder(cfg).build(), Err(StaticUiHostError::InvalidConfig(_))), "{bad}");
+    }
+    let upstream = spawn_router(Router::new().route("/ping", axum::routing::get(|| async {
+        ([(axum::http::header::SET_COOKIE, "sid=abc; Path=/; HttpOnly")], "ok")
+    }))).await;
+    for raw_bp in ["imp", "/imp/"] {
+        let mut cfg = StaticUiConfig { base_path: raw_bp.into(), ..StaticUiConfig::default() };
+        cfg.proxy_stores.insert("main".into(), Url::parse(&format!("http://{}", upstream.addr)).unwrap());
+        let host = StaticUiHost::builder(cfg).build().unwrap();
+        assert_eq!(host.stores()[0].url, "/imp/stores/main");
+        let srv = spawn_router(host.router()).await;
+        let r = http_client().get(format!("http://{}/imp/stores/main/ping", srv.addr)).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(r.headers()["set-cookie"].to_str().unwrap().contains("Path=/imp/stores/main/"));
+    }
+}
+
+async fn spawn_router_with_connect_info(router: Router) -> Spawned {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    Spawned { addr, handle }
+}
+
+#[tokio::test]
+async fn post_frame_enforces_per_client_and_global_rate_limits_with_429_and_retry_after() {
+    let bad_cfg = StaticUiConfig {
+        frame_rate_limit: FrameRateLimitConfig {
+            per_client_capacity: 0,
+            ..FrameRateLimitConfig::default()
+        },
+        ..StaticUiConfig::default()
+    };
+    assert!(matches!(
+        StaticUiHost::builder(bad_cfg).build(),
+        Err(StaticUiHostError::InvalidConfig(_))
+    ));
+
+    let cfg = StaticUiConfig {
+        trusted_proxies: vec![IpCidr::V4 {
+            network: std::net::Ipv4Addr::LOCALHOST,
+            prefix_len: 32,
+        }],
+        frame_rate_limit: FrameRateLimitConfig {
+            per_client_capacity: 2,
+            global_capacity: 3,
+            window: Duration::from_secs(60),
+            max_tracked_ips: 8,
+        },
+        ..StaticUiConfig::default()
+    };
+    let host = StaticUiHost::builder(cfg).build().expect("build host");
+    let srv = spawn_router_with_connect_info(host.router()).await;
+    let client = http_client();
+    let origin = format!("http://{}", srv.addr);
+    let mint_url = format!("{origin}/api/frame");
+
+    // Client A succeeds twice (per-client limit = 2), then hits 429 on the 3rd request.
+    for _ in 0..2 {
+        let r = client
+            .post(&mint_url)
+            .header("origin", &origin)
+            .header("sec-fetch-site", "same-origin")
+            .header("x-forwarded-for", "198.51.100.10")
+            .json(&serde_json::json!({"srcHtml": "<p>ok</p>"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CREATED);
+    }
+    let a_limited = client
+        .post(&mint_url)
+        .header("origin", &origin)
+        .header("sec-fetch-site", "same-origin")
+        .header("x-forwarded-for", "198.51.100.10")
+        .json(&serde_json::json!({"srcHtml": "<p>ok</p>"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(a_limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    let retry_a: u64 = a_limited.headers()["retry-after"].to_str().unwrap().parse().unwrap();
+    assert!(retry_a >= 1);
+    let a_body: Value = a_limited.json().await.unwrap();
+    assert_eq!(a_body["code"], "E_RATE_LIMITED");
+    assert!(a_body["retry_after_secs"].as_u64().unwrap() >= 1);
+
+    // Client B uses the 3rd global token, then hits the global limit on its 2nd request.
+    let b_ok = client
+        .post(&mint_url)
+        .header("origin", &origin)
+        .header("sec-fetch-site", "same-origin")
+        .header("x-forwarded-for", "198.51.100.20")
+        .json(&serde_json::json!({"srcHtml": "<p>ok</p>"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(b_ok.status(), StatusCode::CREATED);
+
+    let b_global = client
+        .post(&mint_url)
+        .header("origin", &origin)
+        .header("sec-fetch-site", "same-origin")
+        .header("x-forwarded-for", "198.51.100.20")
+        .json(&serde_json::json!({"srcHtml": "<p>ok</p>"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(b_global.status(), StatusCode::TOO_MANY_REQUESTS);
+    let retry_b: u64 = b_global.headers()["retry-after"].to_str().unwrap().parse().unwrap();
+    assert!(retry_b >= 1);
+    let b_body: Value = b_global.json().await.unwrap();
+    assert_eq!(b_body["code"], "E_RATE_LIMITED");
+}
+
+#[tokio::test]
+async fn post_frame_untrusted_x_forwarded_for_cannot_bypass_per_client_rate_limit() {
+    let cfg = StaticUiConfig {
+        frame_rate_limit: FrameRateLimitConfig {
+            per_client_capacity: 2,
+            global_capacity: 50,
+            window: Duration::from_secs(60),
+            max_tracked_ips: 8,
+        },
+        ..StaticUiConfig::default()
+    };
+    assert!(cfg.trusted_proxies.is_empty());
+    let host = StaticUiHost::builder(cfg).build().expect("build host");
+    let srv = spawn_router_with_connect_info(host.router()).await;
+    let client = http_client();
+    let origin = format!("http://{}", srv.addr);
+    let mint_url = format!("{origin}/api/frame");
+
+    // Rotating spoofed X-Forwarded-For headers must NOT create separate buckets when trusted_proxy is off.
+    for fake_ip in ["203.0.113.1", "203.0.113.2"] {
+        let r = client
+            .post(&mint_url)
+            .header("origin", &origin)
+            .header("sec-fetch-site", "same-origin")
+            .header("x-forwarded-for", fake_ip)
+            .json(&serde_json::json!({"srcHtml": "<p>ok</p>"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CREATED, "fake_ip={fake_ip}");
+    }
+    let blocked = client
+        .post(&mint_url)
+        .header("origin", &origin)
+        .header("sec-fetch-site", "same-origin")
+        .header("x-forwarded-for", "203.0.113.3")
+        .json(&serde_json::json!({"srcHtml": "<p>ok</p>"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+    let retry: u64 = blocked.headers()["retry-after"].to_str().unwrap().parse().unwrap();
+    assert!(retry >= 1);
+    let body: Value = blocked.json().await.unwrap();
+    assert_eq!(body["code"], "E_RATE_LIMITED");
+}
+
+#[tokio::test]
+async fn pair_emits_hash_only_deep_link_with_zero_query_secrets() {
+    let cfg = StaticUiConfig {
+        base_path: "/imp".into(),
+        default_stores: vec![StoreEndpoint::direct("direct1", "https://store.example.com")],
+        ..StaticUiConfig::default()
+    };
+    let host = StaticUiHost::builder(cfg).build().expect("build host");
+    let srv = spawn_router(host.router()).await;
+    let client = http_client();
+
+    let pair = client
+        .get(format!("http://{}/imp/pair", srv.addr))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pair.status(), StatusCode::OK);
+    let html = pair.text().await.unwrap();
+    assert!(
+        html.contains("'impromptu://pair#code='+encodeURIComponent(c)+'&store='+encodeURIComponent(t.originUrl)"),
+        "expected hash-only impromptu://pair#code=...&store=... deep-link emitter"
+    );
+    assert!(
+        !html.contains("impromptu://pair?"),
+        "deep-link emitter must never place pairing secrets in query string"
+    );
+    assert!(
+        !html.contains("?code="),
+        "/pair HTML must never emit ?code= query strings"
+    );
+    assert!(
+        html.contains(r#"data-default-store="""#),
+        "expected empty data-default-store when unset"
+    );
+    assert!(
+        html.contains("useRoot=!!s.proxied&&(stores.length===1||(!!defStore&&s.id===defStore))")
+            && html.contains("originUrl:useRoot?(location.origin+base):(u.indexOf('/')===0?(location.origin+u):u)"),
+        "expected sole/default proxied store to target UI root while keeping secondary/direct stores explicit"
+    );
+    assert!(
+        html.contains(r#"id="code-ready""#)
+            && html.contains("Pairing code loaded from link.")
+            && !html.contains("ce.value=pc")
+            && !html.contains("cr.textContent=pc"),
+        "expected non-secret #code-ready cue without echoing pairing code into DOM"
+    );
+
+    // Configured default_store is emitted HTML-escaped into data-default-store.
+    let mut proxy_stores = BTreeMap::new();
+    proxy_stores.insert("primary".into(), Url::parse("http://127.0.0.1:19001").unwrap());
+    proxy_stores.insert("secondary".into(), Url::parse("http://127.0.0.1:19002").unwrap());
+    let multi_cfg = StaticUiConfig {
+        base_path: "/imp".into(),
+        default_store: Some("primary".into()),
+        proxy_stores,
+        ..StaticUiConfig::default()
+    };
+    let multi_host = StaticUiHost::builder(multi_cfg).build().expect("build multi host");
+    let multi_srv = spawn_router(multi_host.router()).await;
+    let multi_html = client
+        .get(format!("http://{}/imp/pair", multi_srv.addr))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(multi_html.contains(r#"data-default-store="primary""#));
+
+    let rejected = client
+        .get(format!("http://{}/imp/pair?code=SECRET-1234", srv.addr))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    let rej_html = rejected.text().await.unwrap();
+    assert!(rej_html.contains(r#"data-query-rejected="1""#));
+    assert!(!rej_html.contains("SECRET-1234"));
+}
+
+#[tokio::test]
+async fn static_host_rejects_non_embedded_ring1_and_wildcard_scopes_while_serving_valid_ring2() {
+    let hash = "0123456789abcdef";
+    let ext_hash = "fedcba9876543210";
+    let dir = tempfile::tempdir().unwrap();
+    let race_dir = dir.path().join(format!("plugin-assets/race/{ext_hash}/ui/dist"));
+    std::fs::create_dir_all(&race_dir).unwrap();
+    std::fs::write(race_dir.join("board.js"), "export const ok = 1;").unwrap();
+    let rogue_dir = dir.path().join(format!("plugin-assets/rogue/{ext_hash}/ui"));
+    std::fs::create_dir_all(&rogue_dir).unwrap();
+    std::fs::write(rogue_dir.join("entry.js"), "console.log('pwn');").unwrap();
+    // Attempt to shadow compiled-in embedded ring1a asset & inject a new file under its sha16.
+    let shadow_dir = dir.path().join(format!("plugin-assets/alpha/{hash}/ui"));
+    std::fs::create_dir_all(&shadow_dir).unwrap();
+    std::fs::write(shadow_dir.join("entry.js"), "export const shadowed = true;").unwrap();
+    std::fs::write(shadow_dir.join("injected.js"), "export const injected = true;").unwrap();
+
+    let cfg = StaticUiConfig {
+        ui_dir: Some(dir.path().to_path_buf()),
+        ui_version: "2.2.0-test".into(),
+        asset_manifest_hash: hash.into(),
+        ..StaticUiConfig::default()
+    };
+    let host = StaticUiHost::builder(cfg)
+        .embedded_asset("index.html", "<!doctype html><html><body>shell</body></html>")
+        .embedded_asset(format!("plugin-assets/alpha/{hash}/ui/entry.js"), "export const a = 1;")
+        .build()
+        .unwrap();
+    let srv = spawn_router(host.router()).await;
+    let client = http_client();
+    let origin = format!("http://{}", srv.addr);
+
+    // 1. Unmanifested external disk asset fails closed with 403 while embedded ring1a serves 200.
+    assert_eq!(
+        client.get(format!("{origin}/plugin-assets/rogue/{ext_hash}/ui/entry.js")).send().await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    let alpha_resp = client.get(format!("{origin}/plugin-assets/alpha/{hash}/ui/entry.js")).send().await.unwrap();
+    assert_eq!(alpha_resp.status(), StatusCode::OK);
+    assert_eq!(alpha_resp.text().await.unwrap(), "export const a = 1;");
+    assert_eq!(
+        client.get(format!("{origin}/plugin-assets/alpha/{hash}/ui/injected.js")).send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // 2. Hand-edited ui_dir/mvp_plugins.json claiming ring1a/ring1b/first-party for non-embedded
+    //    package fails closed with 403 on BOTH /api/mvp/plugins and /plugin-assets/...
+    for bad_entry in [
+        serde_json::json!({
+            "name": "rogue", "sha16": ext_hash, "trust": "first-party", "ring": "ring1a",
+            "blocks": []
+        }),
+        serde_json::json!({
+            "name": "rogue", "sha16": ext_hash, "trust": "first-party", "ring": "ring1b",
+            "blocks": []
+        }),
+        serde_json::json!({
+            "name": "rogue", "sha16": ext_hash, "trust": "sandboxed", "ring": "ring1a",
+            "blocks": []
+        }),
+        serde_json::json!({
+            "name": "alpha", "sha16": ext_hash, "trust": "first-party", "ring": "ring1a",
+            "blocks": []
+        }),
+        serde_json::json!({
+            "name": "race", "sha16": ext_hash, "trust": "sandboxed", "ring": "ring2",
+            "entryUrl": format!("/plugin-assets/race/{ext_hash}/ui/dist/board.js"),
+            "blocks": []
+        }),
+        serde_json::json!({
+            "name": "race", "sha16": ext_hash, "trust": "sandboxed", "ring": "ring2",
+            "blocks": [{
+                "kind": "race.board",
+                "capabilities": { "reads": ["*"], "writes": ["ac.move:race"] }
+            }]
+        }),
+        serde_json::json!({
+            "name": "race", "sha16": ext_hash, "trust": "sandboxed", "ring": "ring2",
+            "blocks": [{
+                "kind": "race.board",
+                "capabilities": { "reads": ["race:1"], "writes": ["race:*"] }
+            }]
+        }),
+        serde_json::json!({
+            "name": "race", "sha16": ext_hash, "trust": "sandboxed", "ring": "ring2",
+            "blocks": [{
+                "kind": "race.board",
+                "capabilities": { "reads": ["race:1"], "writes": ["agent_command:tasks.create"] }
+            }]
+        }),
+        serde_json::json!({
+            "name": "race", "sha16": ext_hash, "trust": "sandboxed", "ring": "ring2",
+            "blocks": [{
+                "kind": "race.board",
+                "representations": [{ "paradigm": "imp.module@1" }]
+            }]
+        }),
+        serde_json::json!({
+            "name": "alpha", "sha16": hash, "trust": "first-party", "ring": "ring1a",
+            "entryUrl": format!("/plugin-assets/race/{ext_hash}/ui/dist/board.js")
+        }),
+        serde_json::json!({
+            "name": "alpha", "sha16": hash, "trust": "first-party", "ring": "ring1a",
+            "styleUrls": [format!("/plugin-assets/alpha/{hash}/../race/{ext_hash}/x.css")]
+        }),
+        serde_json::json!({
+            "name": "alpha", "sha16": hash, "trust": "first-party", "ring": "ring1a",
+            "bootUrl": format!("/plugin-assets/alpha/{hash}/ui/entry.js?x=1")
+        }),
+        serde_json::json!({
+            "name": "race", "sha16": ext_hash, "trust": "sandboxed", "ring": "ring2",
+            "blocks": [{ "kind": "race.board", "capabilities": { "capabilities": ["state.*"] } }]
+        }),
+        serde_json::json!({
+            "name": "race", "sha16": ext_hash, "trust": "sandboxed", "ring": "ring2",
+            "blocks": [{ "kind": "race.board", "capabilities": { "tainted": true, "writes": ["ac.move:race"] } }]
+        }),
+        serde_json::json!({
+            "name": "race", "sha16": ext_hash, "trust": "sandboxed", "ring": "ring2",
+            "blocks": [{ "kind": "race.board", "capabilities": { "tainted": true }, "representations": [{ "paradigm": "imp.frame@1" }] }]
+        }),
+        serde_json::json!({
+            "name": "race", "sha16": ext_hash, "trust": "sandboxed", "ring": "ring2",
+            "tainted": "yes"
+        }),
+        serde_json::json!({
+            "name": "race", "sha16": ext_hash, "trust": "sandboxed", "ring": "ring2",
+            "styleUrls": "bad"
+        }),
+        serde_json::json!({
+            "name": "race", "sha16": ext_hash, "trust": "sandboxed", "ring": "ring2",
+            "layouts": {}
+        }),
+        serde_json::json!({
+            "name": "race", "sha16": ext_hash, "trust": "sandboxed", "ring": "ring2",
+            "blocks": [{ "kind": "race.board", "capabilities": "bad" }]
+        }),
+        serde_json::json!({
+            "name": "race", "sha16": ext_hash, "trust": "sandboxed", "ring": "ring2",
+            "blocks": [{ "kind": "race.board", "representations": "bad" }]
+        }),
+        serde_json::json!({
+            "name": "race", "sha16": ext_hash, "trust": "sandboxed", "ring": "ring2",
+            "blocks": [{ "kind": "other.board" }]
+        }),
+        serde_json::json!({
+            "name": "race", "sha16": ext_hash, "trust": "sandboxed", "ring": "ring2",
+            "pages": [{ "id": "race", "mode": "custom" }]
+        }),
+    ] {
+        let doc = serde_json::json!({
+            "enabled": [bad_entry],
+            "disabled": [],
+            "ui_version": "2.2.0-test",
+            "asset_manifest_hash": hash
+        });
+        std::fs::write(dir.path().join("mvp_plugins.json"), doc.to_string()).unwrap();
+        assert_eq!(
+            client.get(format!("{origin}/api/mvp/plugins")).send().await.unwrap().status(),
+            StatusCode::FORBIDDEN,
+            "expected 403 for {doc}"
+        );
+        assert_eq!(
+            client.get(format!("{origin}/plugin-assets/race/{ext_hash}/ui/dist/board.js")).send().await.unwrap().status(),
+            StatusCode::FORBIDDEN,
+            "expected 403 asset block for {doc}"
+        );
+    }
+
+    // 3. Valid mixed manifest: embedded ring1a alpha + external ring2 race with concrete scopes
+    //    serves both /api/mvp/plugins and assets cleanly, plus mints /api/frame for ring2.
+    let valid_doc = serde_json::json!({
+        "enabled": [
+            {
+                "name": "alpha", "sha16": hash, "trust": "first-party", "ring": "ring1a",
+                "entryUrl": format!("/plugin-assets/alpha/{hash}/ui/entry.js"),
+                "blocks": []
+            },
+            {
+                "name": "race", "sha16": ext_hash, "trust": "sandboxed", "ring": "ring2",
+                "blocks": [{
+                    "kind": "race.board",
+                    "capabilities": {
+                        "capabilities": ["widgets"],
+                        "reads": ["race:summary"],
+                        "writes": ["ac.move:race", "agent_command:race.start"]
+                    },
+                    "representations": [
+                        { "paradigm": "imp.view@1" },
+                        { "paradigm": "imp.frame@1" }
+                    ]
+                }],
+                "pages": [{ "id": "race", "mode": "frame" }]
+            }
+        ],
+        "disabled": [],
+        "ui_version": "2.2.0-test",
+        "asset_manifest_hash": hash
+    });
+    std::fs::write(dir.path().join("mvp_plugins.json"), valid_doc.to_string()).unwrap();
+    let ok_mvp = client.get(format!("{origin}/api/mvp/plugins")).send().await.unwrap();
+    assert_eq!(ok_mvp.status(), StatusCode::OK);
+    let parsed: Value = ok_mvp.json().await.unwrap();
+    assert_eq!(parsed["enabled"][0]["ring"], "ring1a");
+    assert_eq!(parsed["enabled"][1]["ring"], "ring2");
+    assert_eq!(
+        client.get(format!("{origin}/plugin-assets/alpha/{hash}/ui/entry.js")).send().await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client.get(format!("{origin}/plugin-assets/race/{ext_hash}/ui/dist/board.js")).send().await.unwrap().status(),
+        StatusCode::OK
+    );
+    let ok_mint = client
+        .post(format!("{origin}/api/frame"))
+        .header("origin", &origin)
+        .header("sec-fetch-site", "same-origin")
+        .json(&serde_json::json!({"srcUrl": format!("/plugin-assets/race/{ext_hash}/ui/dist/board.js")}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_mint.status(), StatusCode::CREATED);
+
+    // 4. Ring3b tainted external package cannot serve executable .js assets or mint frames.
+    let ring3b_doc = serde_json::json!({
+        "enabled": [{
+            "name": "race", "sha16": ext_hash, "trust": "sandboxed", "ring": "ring3b",
+            "tainted": true,
+            "blocks": [{
+                "kind": "race.board",
+                "capabilities": { "reads": ["race:summary"], "writes": [] },
+                "representations": [{ "paradigm": "imp.view@1" }]
+            }]
+        }],
+        "disabled": []
+    });
+    std::fs::write(dir.path().join("mvp_plugins.json"), ring3b_doc.to_string()).unwrap();
+    assert_eq!(
+        client.get(format!("{origin}/plugin-assets/race/{ext_hash}/ui/dist/board.js")).send().await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    let bad_mint = client
+        .post(format!("{origin}/api/frame"))
+        .header("origin", &origin)
+        .header("sec-fetch-site", "same-origin")
+        .json(&serde_json::json!({"srcUrl": format!("/plugin-assets/race/{ext_hash}/ui/dist/board.js")}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_mint.status(), StatusCode::FORBIDDEN);
+
+    // 5. Duplicate (name, sha16) entries cannot overwrite ring3b with ring2.
+    let dup_doc = serde_json::json!({
+        "enabled": [
+            { "name": "race", "sha16": ext_hash, "trust": "sandboxed", "ring": "ring3b", "tainted": true },
+            { "name": "race", "sha16": ext_hash, "trust": "sandboxed", "ring": "ring2", "tainted": false }
+        ],
+        "disabled": []
+    });
+    std::fs::write(dir.path().join("mvp_plugins.json"), dup_doc.to_string()).unwrap();
+    assert_eq!(client.get(format!("{origin}/api/mvp/plugins")).send().await.unwrap().status(), StatusCode::FORBIDDEN);
+    assert_eq!(client.get(format!("{origin}/plugin-assets/race/{ext_hash}/ui/dist/board.js")).send().await.unwrap().status(), StatusCode::FORBIDDEN);
+
+    // 6. Embedded plugin declared ring2 in embedded mvp_plugins.json cannot be promoted to ring1a by ui_dir.
+    let emb_dir = tempfile::tempdir().unwrap();
+    let emb_mvp = serde_json::json!({
+        "enabled": [
+            { "name": "alpha", "sha16": hash, "trust": "first-party", "ring": "ring1a" },
+            { "name": "race", "sha16": ext_hash, "trust": "sandboxed", "ring": "ring2" }
+        ],
+        "disabled": []
+    });
+    let emb_host = StaticUiHost::builder(StaticUiConfig {
+        ui_dir: Some(emb_dir.path().to_path_buf()),
+        ui_version: "2.2.0-test".into(),
+        asset_manifest_hash: hash.into(),
+        ..StaticUiConfig::default()
+    })
+    .embedded_asset("mvp_plugins.json", emb_mvp.to_string())
+    .embedded_asset(format!("plugin-assets/alpha/{hash}/ui/entry.js"), "export const a = 1;")
+    .embedded_asset(format!("plugin-assets/race/{ext_hash}/ui/dist/board.js"), "export const r = 2;")
+    .build()
+    .unwrap();
+    let emb_srv = spawn_router(emb_host.router()).await;
+    let emb_origin = format!("http://{}", emb_srv.addr);
+    assert_eq!(client.get(format!("{emb_origin}/plugin-assets/race/{ext_hash}/ui/dist/board.js")).send().await.unwrap().status(), StatusCode::OK);
+    let emb_inject = emb_dir.path().join(format!("plugin-assets/race/{ext_hash}/ui/dist"));
+    std::fs::create_dir_all(&emb_inject).unwrap();
+    std::fs::write(emb_inject.join("injected.js"), "export const x = 1;").unwrap();
+    assert_eq!(client.get(format!("{emb_origin}/plugin-assets/race/{ext_hash}/ui/dist/injected.js")).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+    let promote = serde_json::json!({
+        "enabled": [{ "name": "race", "sha16": ext_hash, "trust": "first-party", "ring": "ring1a" }],
+        "disabled": []
+    });
+    std::fs::write(emb_dir.path().join("mvp_plugins.json"), promote.to_string()).unwrap();
+    assert_eq!(client.get(format!("{emb_origin}/api/mvp/plugins")).send().await.unwrap().status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn first_party_plugin_pack_omnibox_entry_microphone_gate_and_ring2_ring3_isolation() {
+    use impromptu_ui::static_host::UI_CAPABILITY_MICROPHONE;
+    use impromptu_ui::EmbeddedPluginAssetPack;
+
+    const S2T_TOML: &[u8] = br#"
+name = "speech2text"
+version = "0.1.0"
+rpc_version = 1
+handshake = true
+
+[capabilities]
+allow = []
+allow_in_subagent = false
+
+[[groups]]
+name = "speech2text"
+scope = "agent"
+kind = "capability"
+default_enabled = true
+
+[ui]
+entry = "ui/dist/index.js"
+styles = ["ui/speech2text.css"]
+
+[ui.omnibox]
+enabled = true
+
+[ui.capabilities]
+capabilities = ["ui.read", "state.read:config", "microphone"]
+reads = ["config"]
+
+[[ui.blocks]]
+kind = "speech2text.mic"
+title = "Speech to Text"
+icon = "mic"
+cardinality = "singleton"
+
+[ui.blocks.capabilities]
+capabilities = ["ui.read", "state.read:config"]
+reads = ["config"]
+writes = []
+
+[[ui.blocks.representations]]
+paradigm = "imp.module@1"
+min_version = 1
+max_version = 1
+display_modes = ["chrome"]
+offline = "online_only"
+entry = "ui/dist/index.js"
+"#;
+
+    const PLAIN_TOML: &[u8] = br#"
+name = "plain"
+version = "0.1.0"
+rpc_version = 1
+handshake = true
+
+[capabilities]
+allow = []
+
+[ui]
+entry = "ui/dist/index.js"
+
+[ui.capabilities]
+capabilities = ["ui.read"]
+"#;
+
+    const S2T_PACK: EmbeddedPluginAssetPack = EmbeddedPluginAssetPack {
+        plugin: "speech2text",
+        assets: &[
+            ("plugin.toml", S2T_TOML),
+            ("ui/dist/dictation.js", b"export const dictate = () => true;\n"),
+            ("ui/dist/index.js", b"export const registerWorkbenchPlugin = () => true;\n"),
+            ("ui/dist/service.js", b"export const probeService = () => null;\n"),
+            ("ui/speech2text.css", b".imp-s2t-mic { display: inline-flex; }\n"),
+        ],
+    };
+    const PLAIN_PACK: EmbeddedPluginAssetPack = EmbeddedPluginAssetPack {
+        plugin: "plain",
+        assets: &[
+            ("plugin.toml", PLAIN_TOML),
+            ("ui/dist/index.js", b"export const plain = 1;\n"),
+        ],
+    };
+
+    assert_eq!(UI_CAPABILITY_MICROPHONE, "microphone");
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let hash = "abcdef0123456789";
+    let ext_hash = "1122334455667788";
+
+    // 1. Uninstalled / non-microphone Ring1a pack -> microphone=(), omnibox.enabled == false, ui/dist/index.js entryUrl.
+    let nomic_dir = tempfile::tempdir().unwrap();
+    let nomic_host = StaticUiHost::builder(StaticUiConfig {
+        ui_dir: Some(nomic_dir.path().to_path_buf()),
+        ui_version: "2.3.0-test".into(),
+        asset_manifest_hash: hash.into(),
+        ..StaticUiConfig::default()
+    })
+    .embedded_asset("index.html", "<!doctype html><title>s</title>")
+    .embedded_asset("shell.html", "<!doctype html><title>s</title>")
+    .embedded_plugin_packs([PLAIN_PACK])
+    .build()
+    .unwrap();
+    let nomic_srv = spawn_router(nomic_host.router()).await;
+    let nomic_origin = format!("http://{}", nomic_srv.addr);
+    let nomic_root = client.get(format!("{nomic_origin}/")).send().await.unwrap();
+    assert_eq!(
+        nomic_root.headers()["permissions-policy"],
+        "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+    );
+    let nomic_mvp: Value =
+        client.get(format!("{nomic_origin}/api/mvp/plugins")).send().await.unwrap().json().await.unwrap();
+    let plain_entry = &nomic_mvp["enabled"][0];
+    assert_eq!(plain_entry["name"], "plain");
+    assert_eq!(plain_entry["omnibox"], serde_json::json!({ "enabled": false }));
+    let plain_sha = plain_entry["sha16"].as_str().unwrap().to_string();
+    assert_eq!(plain_entry["entryUrl"], format!("/plugin-assets/plain/{plain_sha}/ui/dist/index.js"));
+
+    // Disk ui_dir/mvp_plugins.json cannot escalate a non-microphone Ring1a pack to microphone=(self).
+    std::fs::write(
+        nomic_dir.path().join("mvp_plugins.json"),
+        serde_json::json!({
+            "enabled": [{
+                "name": "plain", "sha16": plain_sha, "trust": "first-party", "ring": "ring1a",
+                "capabilities": ["microphone"],
+                "entryUrl": format!("/plugin-assets/plain/{plain_sha}/ui/dist/index.js"),
+                "blocks": []
+            }],
+            "disabled": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let escalated_root = client.get(format!("{nomic_origin}/")).send().await.unwrap();
+    assert_eq!(
+        escalated_root.headers()["permissions-policy"],
+        "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+    );
+
+    // 2. Enabled Ring1a speech2text pack -> microphone=(self), omnibox.enabled == true, all 4 assets 200,
+    //    plugin.toml 404, and <imp-frame> strictly stays microphone=().
+    let s2t_dir = tempfile::tempdir().unwrap();
+    let s2t_host = StaticUiHost::builder(StaticUiConfig {
+        ui_dir: Some(s2t_dir.path().to_path_buf()),
+        ui_version: "2.3.0-test".into(),
+        asset_manifest_hash: hash.into(),
+        ..StaticUiConfig::default()
+    })
+    .embedded_asset("index.html", "<!doctype html><title>s</title>")
+    .embedded_asset("shell.html", "<!doctype html><title>s</title>")
+    .embedded_plugin_packs([PLAIN_PACK, S2T_PACK])
+    .build()
+    .unwrap();
+    let s2t_srv = spawn_router(s2t_host.router()).await;
+    let s2t_origin = format!("http://{}", s2t_srv.addr);
+
+    for shell_path in ["/", "/index.html", "/shell.html", "/workspace/thread-1"] {
+        let r = client.get(format!("{s2t_origin}{shell_path}")).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{shell_path}");
+        assert_eq!(
+            r.headers()["permissions-policy"],
+            "camera=(), microphone=(self), geolocation=(), payment=(), usb=()",
+            "{shell_path}"
+        );
+    }
+
+    let mvp: Value =
+        client.get(format!("{s2t_origin}/api/mvp/plugins")).send().await.unwrap().json().await.unwrap();
+    let s2t = mvp["enabled"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "speech2text")
+        .expect("speech2text in enabled[]");
+    let s2t_sha = s2t["sha16"].as_str().unwrap().to_string();
+    assert_eq!(s2t["trust"], "first-party");
+    assert_eq!(s2t["ring"], "ring1a");
+    assert_eq!(s2t["omnibox"], serde_json::json!({ "enabled": true }));
+    assert_eq!(s2t["entryUrl"], format!("/plugin-assets/speech2text/{s2t_sha}/ui/dist/index.js"));
+    assert_eq!(
+        s2t["styleUrls"],
+        serde_json::json!([format!("/plugin-assets/speech2text/{s2t_sha}/ui/speech2text.css")])
+    );
+    assert!(s2t["capabilities"].as_array().unwrap().iter().any(|c| c == "microphone"));
+    assert_eq!(s2t["blocks"][0]["kind"], "speech2text.mic");
+    assert_eq!(s2t["blocks"][0]["representations"][0]["paradigm"], "imp.module@1");
+
+    for rel in [
+        "ui/dist/dictation.js",
+        "ui/dist/index.js",
+        "ui/dist/service.js",
+        "ui/speech2text.css",
+    ] {
+        let ar = client
+            .get(format!("{s2t_origin}/plugin-assets/speech2text/{s2t_sha}/{rel}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ar.status(), StatusCode::OK, "asset {rel}");
+        assert_eq!(ar.headers()["cache-control"], "public, max-age=31536000, immutable");
+    }
+    assert_eq!(
+        client
+            .get(format!("{s2t_origin}/plugin-assets/speech2text/{s2t_sha}/plugin.toml"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // <imp-frame> template AND minted capability frame both remain strictly at microphone=().
+    let frame_tpl = client
+        .get(format!("{s2t_origin}/imp-frame.html"))
+        .header("sec-fetch-site", "same-origin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(frame_tpl.status(), StatusCode::OK);
+    assert_eq!(
+        frame_tpl.headers()["permissions-policy"],
+        "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+    );
+    let mint: Value = client
+        .post(format!("{s2t_origin}/api/frame"))
+        .header("origin", &s2t_origin)
+        .header("sec-fetch-site", "same-origin")
+        .json(&serde_json::json!({ "srcHtml": "<p>x</p>" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let frame_url = mint["url"].as_str().unwrap();
+    let frame_cap = client
+        .get(format!("{s2t_origin}{frame_url}"))
+        .header("sec-fetch-site", "same-origin")
+        .header("sec-fetch-dest", "iframe")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(frame_cap.status(), StatusCode::OK);
+    assert_eq!(
+        frame_cap.headers()["permissions-policy"],
+        "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+    );
+
+    // 3. Disabled speech2text reverts to microphone=(), moves to disabled[], and blocks assets.
+    let dis_host = StaticUiHost::builder(StaticUiConfig {
+        ui_version: "2.3.0-test".into(),
+        asset_manifest_hash: hash.into(),
+        ..StaticUiConfig::default()
+    })
+    .embedded_asset("index.html", "<!doctype html><title>s</title>")
+    .embedded_asset("shell.html", "<!doctype html><title>s</title>")
+    .embedded_plugin_packs([PLAIN_PACK, S2T_PACK])
+    .disabled_plugins(["speech2text"])
+    .build()
+    .unwrap();
+    let dis_srv = spawn_router(dis_host.router()).await;
+    let dis_origin = format!("http://{}", dis_srv.addr);
+    for shell_path in ["/", "/shell.html"] {
+        let r = client.get(format!("{dis_origin}{shell_path}")).send().await.unwrap();
+        assert_eq!(
+            r.headers()["permissions-policy"],
+            "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+        );
+    }
+    let dis_mvp: Value =
+        client.get(format!("{dis_origin}/api/mvp/plugins")).send().await.unwrap().json().await.unwrap();
+    assert!(!dis_mvp["enabled"].as_array().unwrap().iter().any(|p| p["name"] == "speech2text"));
+    assert_eq!(dis_mvp["disabled"], serde_json::json!(["speech2text"]));
+    assert_eq!(
+        client
+            .get(format!("{dis_origin}/plugin-assets/speech2text/{s2t_sha}/ui/dist/index.js"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Disk mvp_plugins.json grants microphone=(self) strictly when the compiled-in mic Ring1 pack
+    // remains in enabled[] with `microphone`; omitting it, stripping `capabilities`, or adding it
+    // to disabled[] reverts to microphone=() (and disabled[] blocks asset serving).
+    let ext_dir = s2t_dir.path().join(format!("plugin-assets/extpkg/{ext_hash}/ui/dist"));
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(ext_dir.join("card.js"), "export const c = 1;\n").unwrap();
+    std::fs::write(
+        s2t_dir.path().join("mvp_plugins.json"),
+        serde_json::json!({
+            "enabled": [
+                {
+                    "name": "speech2text", "sha16": s2t_sha, "trust": "first-party", "ring": "ring1a",
+                    "omnibox": { "enabled": true }, "capabilities": ["ui.read", "microphone"], "blocks": []
+                },
+                {
+                    "name": "extpkg", "sha16": ext_hash, "trust": "sandboxed", "ring": "ring2",
+                    "omnibox": false, "blocks": []
+                }
+            ],
+            "disabled": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        client.get(format!("{s2t_origin}/")).send().await.unwrap().headers()["permissions-policy"],
+        "camera=(), microphone=(self), geolocation=(), payment=(), usb=()"
+    );
+    // Omitting `speech2text` (only external ring2 enabled) or stripping `capabilities: []` narrows to microphone=().
+    for narrowed in [
+        serde_json::json!({
+            "enabled": [{
+                "name": "extpkg", "sha16": ext_hash, "trust": "sandboxed", "ring": "ring2",
+                "omnibox": false, "blocks": []
+            }],
+            "disabled": []
+        }),
+        serde_json::json!({
+            "enabled": [{
+                "name": "speech2text", "sha16": s2t_sha, "trust": "first-party", "ring": "ring1a",
+                "omnibox": { "enabled": true }, "capabilities": ["ui.read"], "blocks": []
+            }],
+            "disabled": []
+        }),
+    ] {
+        std::fs::write(s2t_dir.path().join("mvp_plugins.json"), narrowed.to_string()).unwrap();
+        assert_eq!(
+            client.get(format!("{s2t_origin}/")).send().await.unwrap().headers()["permissions-policy"],
+            "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
+            "narrowed disk manifest must revert to microphone=(): {narrowed}"
+        );
+    }
+    std::fs::write(
+        s2t_dir.path().join("mvp_plugins.json"),
+        serde_json::json!({
+            "enabled": [{
+                "name": "extpkg", "sha16": ext_hash, "trust": "sandboxed", "ring": "ring2",
+                "omnibox": { "enabled": false }, "blocks": []
+            }],
+            "disabled": ["speech2text"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        client.get(format!("{s2t_origin}/")).send().await.unwrap().headers()["permissions-policy"],
+        "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+    );
+    assert_eq!(
+        client
+            .get(format!("{s2t_origin}/plugin-assets/speech2text/{s2t_sha}/ui/dist/index.js"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 4. External Ring2 / Ring3a / Ring3b packages cannot claim omnibox, entryUrl, or microphone
+    //    (neither over disk ui_dir/mvp_plugins.json nor embedded mvp_plugins.json).
+    for ring in ["ring2", "ring3a", "ring3b"] {
+        let forbidden_entries = [
+            serde_json::json!({
+                "name": "extpkg", "sha16": ext_hash, "trust": "sandboxed", "ring": ring,
+                "omnibox": true, "blocks": []
+            }),
+            serde_json::json!({
+                "name": "extpkg", "sha16": ext_hash, "trust": "sandboxed", "ring": ring,
+                "omnibox": { "enabled": true }, "blocks": []
+            }),
+            serde_json::json!({
+                "name": "extpkg", "sha16": ext_hash, "trust": "sandboxed", "ring": ring,
+                "entryUrl": format!("/plugin-assets/extpkg/{ext_hash}/ui/dist/card.js"),
+                "blocks": []
+            }),
+            serde_json::json!({
+                "name": "extpkg", "sha16": ext_hash, "trust": "sandboxed", "ring": ring,
+                "capabilities": ["microphone"], "blocks": []
+            }),
+            serde_json::json!({
+                "name": "extpkg", "sha16": ext_hash, "trust": "sandboxed", "ring": ring,
+                "capabilities": { "capabilities": ["microphone"] }, "blocks": []
+            }),
+            serde_json::json!({
+                "name": "extpkg", "sha16": ext_hash, "trust": "sandboxed", "ring": ring,
+                "blocks": [{
+                    "kind": "extpkg.mic",
+                    "capabilities": { "capabilities": ["ui.read", "microphone"] },
+                    "representations": [{ "paradigm": "imp.view@1" }]
+                }]
+            }),
+        ];
+        for bad in forbidden_entries {
+            let doc = serde_json::json!({ "enabled": [bad], "disabled": [] }).to_string();
+            std::fs::write(nomic_dir.path().join("mvp_plugins.json"), &doc).unwrap();
+            assert_eq!(
+                client.get(format!("{nomic_origin}/api/mvp/plugins")).send().await.unwrap().status(),
+                StatusCode::FORBIDDEN,
+                "disk must reject {doc}"
+            );
+            assert_eq!(
+                client.get(format!("{nomic_origin}/")).send().await.unwrap().headers()["permissions-policy"],
+                "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
+                "shell must keep microphone=() for {doc}"
+            );
+            assert!(
+                matches!(
+                    StaticUiHost::builder(StaticUiConfig::default())
+                        .embedded_asset("mvp_plugins.json", doc.clone())
+                        .build(),
+                    Err(StaticUiHostError::InvalidAsset(_))
+                ),
+                "embedded build must reject {doc}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn static_host_ui_assets_root_overlay_swap_rollback_and_symlink_confinement() {
+    use impromptu_ui::EmbeddedPluginAssetPack;
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let overlay_link = tmp.path().join("ui-assets");
+    let base_hash = "0123456789abcdef";
+
+    // Mutual exclusion with `ui_dir` and plugin subdir validation.
+    assert!(matches!(
+        StaticUiHost::builder(StaticUiConfig {
+            ui_dir: Some(tmp.path().to_path_buf()),
+            ui_assets_root: Some(overlay_link.clone()),
+            ..StaticUiConfig::default()
+        })
+        .build(),
+        Err(StaticUiHostError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        StaticUiHost::builder(StaticUiConfig {
+            ui_assets_root: Some(overlay_link.clone()),
+            ui_assets_plugin_subdirs: vec![PathBuf::from("../escape")],
+            ..StaticUiConfig::default()
+        })
+        .build(),
+        Err(StaticUiHostError::InvalidConfig(_))
+    ));
+
+    static WB_ASSETS: &[(&str, &[u8])] = &[
+        ("ui/topbar.css", b".tb { color: #111; }\n"),
+        ("ui/dist/index.js", b"export const wb = 1;\n"),
+    ];
+    let build_host = || {
+        StaticUiHost::builder(StaticUiConfig {
+            ui_assets_root: Some(overlay_link.clone()),
+            ui_assets_plugin_subdirs: vec![
+                PathBuf::from("packages"),
+                PathBuf::from("extra/plugins"),
+            ],
+            ui_version: "base000000000001".into(),
+            asset_manifest_hash: base_hash.into(),
+            ..StaticUiConfig::default()
+        })
+        .embedded_asset(
+            "index.html",
+            format!(
+                "<!doctype html><html><body><script type=\"module\" src=\"/assets/{base_hash}/ui/shell_boot.js\"></script></body></html>"
+            ),
+        )
+        .embedded_asset(format!("assets/{base_hash}/ui/theme.css"), ":root { --v: base; }\n")
+        .embedded_asset("assets/ui/theme.css", ":root { --v: base; }\n")
+        .embedded_asset(format!("assets/{base_hash}/ui/shell_boot.js"), "export const boot = 1;\n")
+        .embedded_asset("assets/ui/shell_boot.js", "export const boot = 1;\n")
+        .embedded_plugin_packs([EmbeddedPluginAssetPack { plugin: "workbench", assets: WB_ASSETS }])
+        .build()
+        .expect("build overlay host")
+    };
+
+    let host = build_host();
+    let peer_host = build_host();
+    let srv = spawn_router(host.router()).await;
+    let peer = spawn_router(peer_host.router()).await;
+    let origin = format!("http://{}", srv.addr);
+    let peer_origin = format!("http://{}", peer.addr);
+    let client = http_client();
+
+    let atomic_swap = |target: &std::path::Path| {
+        let staging = tmp.path().join("ui-assets.tmp");
+        let _ = std::fs::remove_file(&staging);
+        symlink(target, &staging).unwrap();
+        std::fs::rename(&staging, &overlay_link).unwrap();
+    };
+
+    // 1. Absent overlay -> baseline version + embedded assets; distinct boot_ids per instance.
+    let rz0: Value =
+        client.get(format!("{origin}/readyz")).send().await.unwrap().json().await.unwrap();
+    let peer_rz0: Value =
+        client.get(format!("{peer_origin}/readyz")).send().await.unwrap().json().await.unwrap();
+    let boot0 = rz0["boot_id"].as_str().unwrap().to_string();
+    assert_ne!(boot0, peer_rz0["boot_id"].as_str().unwrap());
+    assert_eq!(rz0["ui_version"], "base000000000001");
+    let t0 = client
+        .get(format!("{origin}/assets/{base_hash}/ui/theme.css"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(t0.contains("--v: base"));
+
+    // 2. Dangling top-level symlink still serves baseline embedded assets cleanly.
+    atomic_swap(&tmp.path().join("nonexistent-release"));
+    let rz_dangling: Value =
+        client.get(format!("{origin}/readyz")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(rz_dangling["boot_id"], boot0);
+    assert_eq!(rz_dangling["ui_version"], "base000000000001");
+
+    // 3. Swap rel1 (`ui/dist/theme.css`) -> rotates `ui_version` + `asset_manifest_hash`, keeps `boot_id`,
+    //    serves updated theme + embedded `ui/shell_boot.js`, and matches `peer` version identically.
+    let rel1 = tmp.path().join("rel-1");
+    std::fs::create_dir_all(rel1.join("ui/dist")).unwrap();
+    std::fs::write(rel1.join("ui/dist/theme.css"), ":root { --v: rel1-alpha; }\n").unwrap();
+    atomic_swap(&rel1);
+
+    let rz1: Value =
+        client.get(format!("{origin}/readyz")).send().await.unwrap().json().await.unwrap();
+    let hz1: Value =
+        client.get(format!("{origin}/healthz")).send().await.unwrap().json().await.unwrap();
+    let peer_rz1: Value =
+        client.get(format!("{peer_origin}/readyz")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(rz1["boot_id"], boot0);
+    assert_eq!(hz1, rz1);
+    let v1 = rz1["ui_version"].as_str().unwrap().to_string();
+    assert_ne!(v1, "base000000000001");
+    assert_eq!(peer_rz1["ui_version"], v1, "ephemeral & live hosts must agree on ui_version");
+
+    let ver1: Value =
+        client.get(format!("{origin}/api/version")).send().await.unwrap().json().await.unwrap();
+    let cfg1: Value =
+        client.get(format!("{origin}/config.json")).send().await.unwrap().json().await.unwrap();
+    let h1 = ver1["asset_manifest_hash"].as_str().unwrap().to_string();
+    assert_ne!(h1, base_hash);
+    assert_eq!(cfg1["ui_version"], v1);
+    assert_eq!(cfg1["asset_manifest_hash"], h1);
+    assert_eq!(
+        client.get(format!("{origin}/assets/{base_hash}/ui/theme.css")).send().await.unwrap().status(),
+        StatusCode::NOT_FOUND,
+        "stale manifest hash must 404 after overlay swap"
+    );
+    let t1 = client
+        .get(format!("{origin}/assets/{h1}/ui/theme.css"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(t1.contains("rel1-alpha"));
+    assert_eq!(
+        client.get(format!("{origin}/assets/{h1}/ui/shell_boot.js")).send().await.unwrap().status(),
+        StatusCode::OK,
+        "unmodified embedded asset must serve under rotated manifest hash"
+    );
+    let shell1 = client.get(format!("{origin}/")).send().await.unwrap().text().await.unwrap();
+    assert!(shell1.contains(&format!("/assets/{h1}/ui/shell_boot.js")), "{shell1}");
+
+    // 4. Swap rel2 (`packages/workbench/ui/topbar.css`) -> flips `ui_version` + serves overlaid pack.
+    let rel2 = tmp.path().join("rel-2");
+    std::fs::create_dir_all(rel2.join("ui/dist")).unwrap();
+    std::fs::create_dir_all(rel2.join("packages/workbench/ui")).unwrap();
+    std::fs::write(rel2.join("ui/dist/theme.css"), ":root { --v: rel1-alpha; }\n").unwrap();
+    std::fs::write(rel2.join("packages/workbench/ui/topbar.css"), ".tb { --v: rel2-wb; }\n").unwrap();
+    atomic_swap(&rel2);
+    let rz2: Value =
+        client.get(format!("{origin}/readyz")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(rz2["boot_id"], boot0);
+    let v2 = rz2["ui_version"].as_str().unwrap().to_string();
+    assert_ne!(v2, v1);
+    let mvp2: Value =
+        client.get(format!("{origin}/api/mvp/plugins")).send().await.unwrap().json().await.unwrap();
+    let wb_sha2 = mvp2["enabled"][0]["sha16"].as_str().unwrap();
+    let wb_css = client
+        .get(format!("{origin}/plugin-assets/workbench/{wb_sha2}/ui/topbar.css"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(wb_css.contains("rel2-wb"));
+    assert_eq!(
+        client
+            .get(format!("{origin}/plugin-assets/workbench/{wb_sha2}/ui/dist/index.js"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // 5. Swap rel3 (`extra/plugins/ext_chat/ui/panel.css`) -> flips `ui_version` without exposing unembedded plugin.
+    let rel3 = tmp.path().join("rel-3");
+    std::fs::create_dir_all(rel3.join("extra/plugins/ext_chat/ui")).unwrap();
+    std::fs::write(rel3.join("extra/plugins/ext_chat/ui/panel.css"), ".ec { --v: rel3; }\n").unwrap();
+    atomic_swap(&rel3);
+    let rz3: Value =
+        client.get(format!("{origin}/readyz")).send().await.unwrap().json().await.unwrap();
+    let v3 = rz3["ui_version"].as_str().unwrap().to_string();
+    assert_ne!(v3, v2);
+    assert_ne!(v3, v1);
+
+    // 6. Sub-ms atomic rollback to rel1 restores exact `v1`; symlink inside overlay fails closed (404).
+    atomic_swap(&rel1);
+    let rz_rb: Value =
+        client.get(format!("{origin}/readyz")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(rz_rb["ui_version"], v1);
+
+    let secret = tmp.path().join("outside.css");
+    std::fs::write(&secret, "/* SECRET */").unwrap();
+    let rel_bad = tmp.path().join("rel-bad");
+    std::fs::create_dir_all(rel_bad.join("ui/dist")).unwrap();
+    symlink(&secret, rel_bad.join("ui/dist/theme.css")).unwrap();
+    atomic_swap(&rel_bad);
+    let ver_bad: Value =
+        client.get(format!("{origin}/api/version")).send().await.unwrap().json().await.unwrap();
+    let h_bad = ver_bad["asset_manifest_hash"].as_str().unwrap();
+    assert_eq!(
+        client.get(format!("{origin}/assets/{h_bad}/ui/theme.css")).send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        client.get(format!("{origin}/assets/ui/theme.css")).send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // Removing the overlay symlink returns cleanly to baseline `ui_version` and embedded assets.
+    std::fs::remove_file(&overlay_link).unwrap();
+    let rz_clear: Value =
+        client.get(format!("{origin}/readyz")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(rz_clear["boot_id"], boot0);
+    assert_eq!(rz_clear["ui_version"], "base000000000001");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn static_host_overlay_rewrites_shell_meta_preserves_frame_excluded_and_404s_symlink_docs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let overlay_link = tmp.path().join("ui-assets");
+    let atomic_swap = |target: &std::path::Path| {
+        let stage = tmp.path().join("ui-assets.next");
+        let _ = std::fs::remove_file(&stage);
+        std::os::unix::fs::symlink(target, &stage).unwrap();
+        std::fs::rename(&stage, &overlay_link).unwrap();
+    };
+
+    let base_hash = "1122334455667788";
+    let base_ver = "basever000000001";
+    let raw_plug_sha = "99aabbccddeeff00";
+    let shell_html = format!(
+        "<!doctype html><html><head>\
+         <meta name=\"imp-asset-manifest\" content=\"{base_hash}\">\
+         <meta content=\"{base_ver}\" name=\"imp-ui-build-id\">\
+         <link rel=\"stylesheet\" href=\"/assets/{base_hash}/ui/theme.css\">\
+         <script type=\"module\" src=\"/assets/{base_hash}/ui/shell_boot.js\"></script>\
+         </head><body>ok</body></html>"
+    );
+    let host = StaticUiHost::builder(StaticUiConfig {
+        ui_version: base_ver.into(),
+        asset_manifest_hash: base_hash.into(),
+        ui_assets_root: Some(overlay_link.clone()),
+        ..StaticUiConfig::default()
+    })
+    .embedded_asset("index.html", Bytes::from(shell_html.clone()))
+    .embedded_asset("shell.html", Bytes::from(shell_html))
+    .embedded_asset(
+        format!("assets/{base_hash}/ui/theme.css"),
+        Bytes::from_static(b":root { --v: base; }\n"),
+    )
+    .embedded_asset(
+        format!("assets/{base_hash}/ui/shell_boot.js"),
+        Bytes::from_static(b"export const BOOT = 'base';\n"),
+    )
+    .embedded_asset(
+        format!("assets/{base_hash}/ui/shell/direct_store_boot.js"),
+        Bytes::from_static(b"export const DIRECT = 'base';\n"),
+    )
+    .embedded_asset(
+        format!("assets/{base_hash}/ui/core/host/runtime.js"),
+        Bytes::from_static(b"export const HOST = 'base';\n"),
+    )
+    .embedded_asset(
+        format!("plugin-assets/rawplug/{raw_plug_sha}/ui/panel.css"),
+        Bytes::from_static(b".raw { color: red; }\n"),
+    )
+    .build()
+    .unwrap();
+
+    let srv = spawn_router(host.router()).await;
+    let origin = format!("http://{}", srv.addr);
+    let client = reqwest::Client::new();
+
+    // 1. Empty overlay retains every frame-excluded UI asset AND raw embedded plugin asset.
+    let rel_empty = tmp.path().join("rel-empty");
+    std::fs::create_dir_all(&rel_empty).unwrap();
+    atomic_swap(&rel_empty);
+    let mp_empty: Value =
+        client.get(format!("{origin}/api/mvp/plugins")).send().await.unwrap().json().await.unwrap();
+    let ui_assets: Vec<&str> = mp_empty["ui_assets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for expected in [
+        format!("/assets/{base_hash}/ui/theme.css"),
+        format!("/assets/{base_hash}/ui/shell_boot.js"),
+        format!("/assets/{base_hash}/ui/shell/direct_store_boot.js"),
+        format!("/assets/{base_hash}/ui/core/host/runtime.js"),
+    ] {
+        assert!(ui_assets.contains(&expected.as_str()), "missing {expected} in {ui_assets:?}");
+    }
+    let enabled_names: Vec<&str> = mp_empty["enabled"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["name"].as_str())
+        .collect();
+    assert!(enabled_names.contains(&"rawplug"), "raw embedded plugin dropped: {mp_empty}");
+
+    // 2. Partial overlay with ONLY `ui/dist/shell_boot.js` (no `dist/asset_manifest.json`) flips
+    //    both `ui_version` and `asset_manifest_hash`, rewrites `<meta name="imp-asset-manifest">`
+    //    and `<meta name="imp-ui-build-id">` on `/` and `/shell.html`, and serves updated bytes.
+    let rel_boot = tmp.path().join("rel-boot");
+    std::fs::create_dir_all(rel_boot.join("ui/dist")).unwrap();
+    std::fs::write(rel_boot.join("ui/dist/shell_boot.js"), "export const BOOT = 'overlaid';\n")
+        .unwrap();
+    atomic_swap(&rel_boot);
+    let ver_boot: Value =
+        client.get(format!("{origin}/api/version")).send().await.unwrap().json().await.unwrap();
+    let h_boot = ver_boot["asset_manifest_hash"].as_str().unwrap();
+    let v_boot = ver_boot["ui_version"].as_str().unwrap();
+    assert_ne!(h_boot, base_hash);
+    assert_ne!(v_boot, base_ver);
+    for path in ["/", "/shell.html"] {
+        let html = client.get(format!("{origin}{path}")).send().await.unwrap().text().await.unwrap();
+        assert!(
+            html.contains(&format!("<meta name=\"imp-asset-manifest\" content=\"{h_boot}\">")),
+            "{path} stale imp-asset-manifest: {html}"
+        );
+        assert!(
+            html.contains(&format!("<meta content=\"{v_boot}\" name=\"imp-ui-build-id\">")),
+            "{path} stale imp-ui-build-id: {html}"
+        );
+        assert!(!html.contains(base_hash), "{path} still contains base hash: {html}");
+    }
+    assert_eq!(
+        client
+            .get(format!("{origin}/assets/{h_boot}/ui/shell_boot.js"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+        "export const BOOT = 'overlaid';\n"
+    );
+    assert_eq!(
+        client.get(format!("{origin}/assets/{base_hash}/ui/shell_boot.js")).send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // 3. Plugin-only overlay (hash unchanged, ui_version bumped) still updates `imp-ui-build-id`.
+    let rel_plug = tmp.path().join("rel-plug");
+    std::fs::create_dir_all(rel_plug.join("packages/rawplug/ui")).unwrap();
+    std::fs::write(rel_plug.join("packages/rawplug/ui/panel.css"), ".raw { color: blue; }\n")
+        .unwrap();
+    atomic_swap(&rel_plug);
+    let ver_plug: Value =
+        client.get(format!("{origin}/api/version")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(ver_plug["asset_manifest_hash"].as_str().unwrap(), base_hash);
+    let v_plug = ver_plug["ui_version"].as_str().unwrap();
+    assert_ne!(v_plug, base_ver);
+    let html_plug = client.get(format!("{origin}/")).send().await.unwrap().text().await.unwrap();
+    assert!(html_plug.contains(&format!("content=\"{v_plug}\" name=\"imp-ui-build-id\"")));
+    assert!(html_plug.contains(&format!("name=\"imp-asset-manifest\" content=\"{base_hash}\"")));
+
+    // 4. Symlinked `ui/dist/shell_boot.js`, `ui/dist/llms.txt`, and `ui/manifest.webmanifest`
+    //    strictly return 404 (never fall back to embedded bytes or bundled defaults).
+    let secret = tmp.path().join("outside.txt");
+    std::fs::write(&secret, "secret").unwrap();
+    let rel_sym = tmp.path().join("rel-sym");
+    std::fs::create_dir_all(rel_sym.join("ui/dist")).unwrap();
+    std::os::unix::fs::symlink(&secret, rel_sym.join("ui/dist/shell_boot.js")).unwrap();
+    std::os::unix::fs::symlink(&secret, rel_sym.join("ui/dist/llms.txt")).unwrap();
+    std::os::unix::fs::symlink(&secret, rel_sym.join("ui/manifest.webmanifest")).unwrap();
+    atomic_swap(&rel_sym);
+    let ver_sym: Value =
+        client.get(format!("{origin}/api/version")).send().await.unwrap().json().await.unwrap();
+    let h_sym = ver_sym["asset_manifest_hash"].as_str().unwrap();
+    for path in [
+        format!("/assets/{h_sym}/ui/shell_boot.js"),
+        "/llms.txt".to_string(),
+        "/manifest.webmanifest".to_string(),
+        "/manifest.json".to_string(),
+    ] {
+        assert_eq!(
+            client.get(format!("{origin}{path}")).send().await.unwrap().status(),
+            StatusCode::NOT_FOUND,
+            "expected strict 404 for symlinked {path}"
+        );
+    }
+}

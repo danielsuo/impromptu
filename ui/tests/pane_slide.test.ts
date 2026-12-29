@@ -23,6 +23,7 @@ class FakeStyle {
   pointerEvents = '';
   transform = '';
   transformOrigin = '';
+  direction = '';
   getPropertyValue(k: string): string { return this._props.get(k) ?? ''; }
   setProperty(k: string, v: string): void { this._props.set(k, v); }
   removeProperty(k: string): string { const v = this._props.get(k) ?? ''; this._props.delete(k); return v; }
@@ -72,12 +73,21 @@ class FakeEl {
   ownerDocument: FakeDoc;
   parentElement: FakeEl | null = null;
   firstChild: FakeEl | null = null;
+  shadowHost: FakeEl | null = null;
   isConnected = true;
   hidden = false;
   inert = false;
   offsetWidth = 360;
   offsetHeight = 240;
   blurred = 0;
+
+  getRootNode(): { host?: FakeEl } | FakeDoc {
+    if (this.shadowHost) return { host: this.shadowHost };
+    for (let c: FakeEl | null = this; c; c = c.parentElement) {
+      if (c.shadowHost) return { host: c.shadowHost };
+    }
+    return this.ownerDocument;
+  }
 
   constructor(tag: string, doc: FakeDoc) {
     this.tagName = tag.toUpperCase();
@@ -151,6 +161,12 @@ class FakeDoc {
   activeElement: FakeEl | null = null;
   prefersReduced = false;
   computedScale = '';
+  computedStyleCalls = 0;
+  adoptedStyleSheets: Array<{
+    disabled?: boolean;
+    replaceSync?: (css: string) => void;
+    cssRules?: Array<{ selectorText?: string; style?: Partial<FakeStyle>; cssRules?: unknown[] }>;
+  }> = [];
   direction = 'ltr';
   readonly defaultView: {
     matchMedia: (q: string) => { matches: boolean };
@@ -161,10 +177,13 @@ class FakeDoc {
     this.documentElement = new FakeEl('html', this);
     this.defaultView = {
       matchMedia: (q: string) => ({ matches: q.includes('prefers-reduced-motion') && this.prefersReduced }),
-      getComputedStyle: (el: FakeEl) => ({
-        direction: this.direction,
-        getPropertyValue: (k: string) => el.style.getPropertyValue(k) || this.documentElement.style.getPropertyValue(k) || this.computedScale,
-      }),
+      getComputedStyle: (el: FakeEl) => {
+        this.computedStyleCalls++;
+        return {
+          direction: this.direction,
+          getPropertyValue: (k: string) => el.style.getPropertyValue(k) || this.documentElement.style.getPropertyValue(k) || this.computedScale,
+        };
+      },
     };
   }
 }
@@ -236,6 +255,140 @@ describe('pane slide-in/out motion & component contract (unit)', () => {
 
     doc.documentElement.style.setProperty('--imp-motion-scale', '0');
     assert.equal(getMotionScale(el as unknown as Element), 0, '--imp-motion-scale: 0 must return 0');
+  });
+
+  it('resolves getMotionScale / isReducedMotion with 0 getComputedStyle calls across inline ancestors, shadow hosts, detached elements, and adoptedStyleSheets', () => {
+    const getMotionScale = motion['getMotionScale'] as (r?: Element | null) => number;
+    const isReducedMotion = motion['isReducedMotion'] as (r?: Element | null) => boolean;
+    const doc = new FakeDoc();
+    const wrap = new FakeEl('div', doc);
+    const el = new FakeEl('imp-pane', doc);
+    doc.documentElement.append(wrap);
+    wrap.append(el);
+
+    // (a) Default (1), root/ancestor/element inline overrides, nearest-wins, clamping [0, 10], invalid/empty ignored.
+    assert.equal(getMotionScale(el as unknown as Element), 1);
+    assert.equal(isReducedMotion(el as unknown as Element), false);
+    assert.equal(doc.computedStyleCalls, 0, 'default getMotionScale must not call getComputedStyle');
+
+    doc.documentElement.style.setProperty('--imp-motion-scale', '0.5');
+    assert.equal(getMotionScale(el as unknown as Element), 0.5);
+    wrap.style.setProperty('--imp-motion-scale', '4');
+    assert.equal(getMotionScale(el as unknown as Element), 4, 'container=4 must beat html=0.5');
+    el.style.setProperty('--imp-motion-scale', '0.8');
+    assert.equal(getMotionScale(el as unknown as Element), 0.8, 'el=0.8 must beat wrap=4');
+
+    el.style.setProperty('--imp-motion-scale', '99');
+    assert.equal(getMotionScale(el as unknown as Element), 10, 'upper clamp to 10');
+    el.style.setProperty('--imp-motion-scale', '-3');
+    assert.equal(getMotionScale(el as unknown as Element), 0, 'lower clamp to 0');
+    assert.equal(isReducedMotion(el as unknown as Element), true);
+
+    for (const bad of ['', '   ', 'auto', 'NaN', 'Infinity']) {
+      el.style.setProperty('--imp-motion-scale', bad);
+      assert.equal(getMotionScale(el as unknown as Element), 4, `invalid inline "${bad}" must fall through to ancestor wrap=4`);
+    }
+    el.style.removeProperty('--imp-motion-scale');
+    wrap.style.removeProperty('--imp-motion-scale');
+    doc.documentElement.style.removeProperty('--imp-motion-scale');
+
+    // ShadowRoot host crossing: inline override on host applies to shadow child.
+    const host = new FakeEl('imp-card', doc);
+    doc.documentElement.append(host);
+    host.style.setProperty('--imp-motion-scale', '2.5');
+    const shadowInner = new FakeEl('div', doc);
+    const shadowLeaf = new FakeEl('span', doc);
+    shadowInner.shadowHost = host;
+    shadowInner.append(shadowLeaf);
+    assert.equal(getMotionScale(shadowLeaf as unknown as Element), 2.5, 'must cross ShadowRoot.host for inline scale');
+
+    // Cross-realm / fake-DOM element (not instanceof globalThis.HTMLElement).
+    const crossRealm = {
+      ownerDocument: doc,
+      parentElement: wrap,
+      style: new FakeStyle(),
+      getAttribute: () => null,
+      closest: () => null,
+    };
+    crossRealm.style.setProperty('--imp-motion-scale', '1.5');
+    assert.equal(getMotionScale(crossRealm as unknown as Element), 1.5, 'must read inline style without instanceof HTMLElement');
+
+    // data-motion values and prefers-reduced-motion: reduce (all with 0 getComputedStyle).
+    for (const val of ['none', 'reduce', 'reduced']) {
+      doc.documentElement.setAttribute('data-motion', val);
+      el.style.setProperty('--imp-motion-scale', '0.8');
+      assert.equal(getMotionScale(el as unknown as Element), 0, `root data-motion="${val}" must override inline el=0.8`);
+      assert.equal(isReducedMotion(el as unknown as Element), true);
+      doc.documentElement.removeAttribute('data-motion');
+    }
+    el.style.removeProperty('--imp-motion-scale');
+
+    doc.prefersReduced = true;
+    assert.equal(getMotionScale(el as unknown as Element), 0);
+    assert.equal(isReducedMotion(el as unknown as Element), true);
+
+    // (b) data-motion="full" overrides prefers-reduced-motion, while html inline --imp-motion-scale: 0 still returns 0.
+    doc.documentElement.setAttribute('data-motion', 'full');
+    assert.equal(getMotionScale(el as unknown as Element), 1);
+    doc.documentElement.style.setProperty('--imp-motion-scale', '0');
+    assert.equal(getMotionScale(el as unknown as Element), 0, 'data-motion="full" + html inline 0 must return 0');
+    assert.equal(isReducedMotion(el as unknown as Element), true);
+    doc.prefersReduced = false;
+
+    // (c) Detached element still falls back to documentElement inline style.
+    const detached = new FakeEl('div', doc);
+    detached.isConnected = false;
+    doc.documentElement.style.setProperty('--imp-motion-scale', '0.4');
+    assert.equal(getMotionScale(detached as unknown as Element), 0.4, 'detached element must inherit html inline scale');
+    doc.documentElement.style.removeProperty('--imp-motion-scale');
+
+    // (c) adoptedStyleSheets :root --imp-motion-scale (matching <imp-frame> applyTheme) is honored with 0 getComputedStyle.
+    const makeSheet = (sel: string, val: string, disabled = false) => {
+      const st = new FakeStyle();
+      if (val) st.setProperty('--imp-motion-scale', val);
+      return { disabled, cssRules: [{ selectorText: sel, style: st }] };
+    };
+    doc.adoptedStyleSheets = [makeSheet(':root', '0.5')];
+    assert.equal(getMotionScale(el as unknown as Element), 0.5, 'adoptedStyleSheets :root 0.5 must be honored');
+    doc.adoptedStyleSheets = [makeSheet(':root', '0')];
+    assert.equal(getMotionScale(el as unknown as Element), 0, 'adoptedStyleSheets :root 0 with data-motion="full" must return 0');
+    assert.equal(isReducedMotion(el as unknown as Element), true);
+    // Inline override on element/ancestor beats adoptedStyleSheets :root; disabled sheet ignored; later sheet wins.
+    doc.adoptedStyleSheets = [makeSheet(':root', '0.5'), makeSheet(':root', '2'), makeSheet(':root', '0', true)];
+    assert.equal(getMotionScale(el as unknown as Element), 2, 'last enabled adoptedStyleSheets :root wins');
+    wrap.style.setProperty('--imp-motion-scale', '3');
+    assert.equal(getMotionScale(el as unknown as Element), 3, 'inline ancestor beats adoptedStyleSheets :root');
+    wrap.style.removeProperty('--imp-motion-scale');
+    // Unrelated lazy adopted sheets (e.g. main-shell widget sheets or conditional :root[data-foo] rules) keep default 1.
+    doc.adoptedStyleSheets = [makeSheet('.lazy-widget', ''), makeSheet(":root[data-motion='reduce']", '0')];
+    assert.equal(getMotionScale(el as unknown as Element), 1);
+    // Minimal fake-DOM adopted sheets lacking cssRules or rule.style.getPropertyValue are skipped cleanly without throwing.
+    doc.adoptedStyleSheets = [
+      makeSheet(':root', '0.75'),
+      { replaceSync() {} },
+      { cssRules: [{ selectorText: ':root', style: {} }] },
+    ];
+    assert.equal(getMotionScale(el as unknown as Element), 0.75, 'sheets without cssRules/getPropertyValue must be skipped');
+    doc.adoptedStyleSheets = [{ replaceSync() {} }];
+    assert.equal(getMotionScale(el as unknown as Element), 1, 'cssRules-less adopted sheet alone must default to 1');
+
+    // EC3: root data-motion="reduce"|"reduced"|"none" (tokens.css --imp-motion-scale: 0 !important) still inherits 0
+    // into a subtree with data-motion="full" unless the subtree itself sets an inline --imp-motion-scale.
+    doc.adoptedStyleSheets = [];
+    wrap.setAttribute('data-motion', 'full');
+    for (const val of ['none', 'reduce', 'reduced']) {
+      doc.documentElement.setAttribute('data-motion', val);
+      doc.documentElement.style.setProperty('--imp-motion-scale', '1');
+      assert.equal(getMotionScale(el as unknown as Element), 0, `root data-motion="${val}" must inherit 0 into data-motion="full" subtree`);
+      wrap.style.setProperty('--imp-motion-scale', '0.8');
+      assert.equal(getMotionScale(el as unknown as Element), 0.8, 'subtree inline --imp-motion-scale overrides inherited root 0');
+      wrap.style.removeProperty('--imp-motion-scale');
+    }
+    doc.documentElement.style.removeProperty('--imp-motion-scale');
+    doc.documentElement.removeAttribute('data-motion');
+    wrap.removeAttribute('data-motion');
+
+    assert.equal(doc.computedStyleCalls, 0, 'getMotionScale/isReducedMotion must make 0 getComputedStyle calls');
   });
 
   it('runs spring().retarget() at exact durationMs (zeta=1, 0 overshoot) with exact keyframe-interpolated reversal', async () => {
@@ -458,28 +611,96 @@ describe('pane slide-in/out motion & component contract (unit)', () => {
     assert.equal(el.style.willChange, '');
   });
 
+  it('task-965: resolves isRtl with 0 getComputedStyle calls across default LTR shell, [dir], nested overrides, inline style.direction, shadow hosts, and falls back only on dir="auto"', () => {
+    const isRtl = helpers['isRtl'] as (el: HTMLElement) => boolean;
+    const doc = new FakeDoc();
+    const wrap = new FakeEl('div', doc);
+    const el = new FakeEl('imp-pane', doc);
+    doc.documentElement.append(wrap);
+    wrap.append(el);
+
+    // 1. Default LTR shell with NO dir attribute at all -> false, 0 getComputedStyle calls.
+    doc.computedStyleCalls = 0;
+    assert.equal(isRtl(el as unknown as HTMLElement), false);
+    assert.equal(doc.computedStyleCalls, 0, 'default shell without [dir] must not call getComputedStyle');
+
+    // 2. Root dir="ltr" and dir="rtl" -> 0 getComputedStyle calls.
+    doc.documentElement.setAttribute('dir', 'ltr');
+    assert.equal(isRtl(el as unknown as HTMLElement), false);
+    doc.documentElement.setAttribute('dir', 'rtl');
+    assert.equal(isRtl(el as unknown as HTMLElement), true);
+    assert.equal(doc.computedStyleCalls, 0, 'root dir="ltr"/"rtl" must not call getComputedStyle');
+
+    // 3. Nested subtree dir="ltr" inside root dir="rtl" (and invalid/empty dir="" skipped).
+    wrap.setAttribute('dir', 'ltr');
+    el.setAttribute('dir', '');
+    assert.equal(isRtl(el as unknown as HTMLElement), false, 'empty dir="" must fall through to ancestor dir="ltr"');
+    el.setAttribute('dir', 'invalid');
+    assert.equal(isRtl(el as unknown as HTMLElement), false, 'invalid dir value must fall through to ancestor dir="ltr"');
+    el.removeAttribute('dir');
+    assert.equal(doc.computedStyleCalls, 0);
+
+    // 4. Inline style.direction overrides [dir] on the same or nearer element with 0 getComputedStyle calls.
+    el.style.direction = 'rtl';
+    assert.equal(isRtl(el as unknown as HTMLElement), true, 'inline style.direction="rtl" must beat ancestor dir="ltr"');
+    el.style.direction = 'ltr';
+    wrap.setAttribute('dir', 'rtl');
+    assert.equal(isRtl(el as unknown as HTMLElement), false, 'inline style.direction="ltr" must beat ancestor dir="rtl"');
+    el.style.direction = '';
+    wrap.style.direction = 'ltr';
+    assert.equal(isRtl(el as unknown as HTMLElement), false, 'inline style.direction="ltr" on wrap must beat wrap dir="rtl"');
+    wrap.style.direction = '';
+    wrap.removeAttribute('dir');
+    doc.documentElement.removeAttribute('dir');
+    assert.equal(doc.computedStyleCalls, 0);
+
+    // 5. ShadowRoot.host crossing: host dir="rtl" and inline style.direction apply to shadow descendant with 0 getComputedStyle calls.
+    const host = new FakeEl('imp-card', doc);
+    doc.documentElement.append(host);
+    host.setAttribute('dir', 'rtl');
+    const shRoot = new FakeEl('div', doc);
+    const shLeaf = new FakeEl('span', doc);
+    shRoot.shadowHost = host;
+    shRoot.append(shLeaf);
+    assert.equal(isRtl(shLeaf as unknown as HTMLElement), true, 'must cross ShadowRoot.host for [dir="rtl"]');
+    assert.equal(doc.computedStyleCalls, 0);
+
+    // 6. dir="auto" falls back to getComputedStyle(el).direction.
+    wrap.setAttribute('dir', 'auto');
+    doc.direction = 'rtl';
+    assert.equal(isRtl(el as unknown as HTMLElement), true, 'dir="auto" must consult getComputedStyle(el).direction');
+    assert.equal(doc.computedStyleCalls, 1);
+    doc.direction = 'ltr';
+    assert.equal(isRtl(el as unknown as HTMLElement), false);
+    assert.equal(doc.computedStyleCalls, 2);
+
+    // 7. Static shell HTML carries default dir="ltr".
+    const shellHtml = readFileSync(resolve(UI_DIR, 'dist/shell.html'), 'utf8');
+    assert.match(shellHtml, /<html\b[^>]*\bdir="ltr"/, 'ui/dist/shell.html must set default dir="ltr"');
+  });
+
   it('wires CSS exit hooks, deletes obsolete peek keyframes, and codifies the contract in skills & specs', () => {
     const tokens = readFileSync(resolve(UI_DIR, 'theme/tokens.css'), 'utf8');
     assert.match(tokens, /\[data-motion='none'\]/);
 
-    const shellCss = readFileSync(resolve(REPO_DIR, 'plugins/workbench/ui/shell.css'), 'utf8');
+    const shellCss = readFileSync(resolve(REPO_DIR, 'packages/workbench/ui/shell.css'), 'utf8');
     assert.doesNotMatch(shellCss, /imp-wb-peek-enter/, 'obsolete imp-wb-peek-enter keyframes must be deleted');
     assert.match(shellCss, /\.imp-wb-page-split\s*>\s*imp-pane\[data-page-role='detail'\]\s*>\s*\.imp-wb-slot\s*>\s*\*,[\s\S]*?animation:\s*none;/);
     assert.match(shellCss, /\.imp-wb-construct\[data-slide-state='exiting'\]/);
 
-    const diffCss = readFileSync(resolve(REPO_DIR, 'plugins/diff/ui/diff.css'), 'utf8');
+    const diffCss = readFileSync(resolve(REPO_DIR, 'packages/diff/ui/diff.css'), 'utf8');
     assert.match(diffCss, /\.df-outline-dock:not\(\[data-slide-state='exiting'\]\)/);
 
-    const fwCss = readFileSync(resolve(REPO_DIR, 'plugins/flywheel/ui/flywheel.css'), 'utf8');
+    const fwCss = readFileSync(resolve(REPO_DIR, 'packages/flywheel/ui/flywheel.css'), 'utf8');
     assert.match(fwCss, /\.fw-detail-drawer\[pin='docked'\]\[data-state='exiting'\]/);
 
     const navCss = readFileSync(resolve(UI_DIR, 'components/nav_stack.css'), 'utf8');
     assert.match(navCss, /data-nav-state='exiting'[^}]*pointer-events:\s*none/);
 
     const docs = [
-      'ui/skills/ui-animations/SKILL.md',
-      'ui/skills/create-layout/SKILL.md',
-      'ui/skills/ui-widgets/SKILL.md',
+      'ui/skills/design-ui/SKILL.md',
+      'ui/skills/design-ui/references/interactions-and-motion.md',
+      'ui/skills/design-ui/references/components/layout-and-overlays.md',
       'specs/visual-style.md',
       'ui/components/README.md',
       'skills/review/SKILL.md',

@@ -15,6 +15,8 @@ import assert from 'node:assert/strict';
 import {execFileSync, spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {
+  accessSync,
+  constants as fsConstants,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -106,6 +108,38 @@ function getDeclMap(cem: CustomElementsManifest): Map<string, CemDeclaration> {
     map.set(decl.tagName, decl);
   }
   return map;
+}
+
+function resolveAssetPythonBin(): string {
+  const explicit = process.env['PYTHON3_BIN'];
+  if (explicit) return explicit;
+  const fallback = 'python3';
+  const systemPython = '/usr/bin/python3';
+  try {
+    accessSync(systemPython, fsConstants.X_OK);
+  } catch {
+    return fallback;
+  }
+  const defaultUsesZlibNg =
+    spawnSync(
+      fallback,
+      [
+        '-c',
+        'import sys, zlib; sys.exit(0 if "zlib-ng" in zlib.ZLIB_RUNTIME_VERSION else 1)',
+      ],
+      {stdio: 'ignore'},
+    ).status === 0;
+  if (!defaultUsesZlibNg) return fallback;
+  const systemUsesStockZlib =
+    spawnSync(
+      systemPython,
+      [
+        '-c',
+        'import sys, tomllib, zlib; sys.exit(0 if "zlib-ng" not in zlib.ZLIB_RUNTIME_VERSION else 1)',
+      ],
+      {stdio: 'ignore'},
+    ).status === 0;
+  return systemUsesStockZlib ? systemPython : fallback;
 }
 
 function resolveCompiledJs(relUiPath: string): string {
@@ -1114,7 +1148,7 @@ describe('M4-E CEM 2.1.0, /llms.txt, doctor.sh #10h, boot budget & dev gallery g
     assert.ok(shellCompiledJs.every((abs) => existsSync(abs)));
 
     const sizesJson = execFileSync(
-      'python3',
+      resolveAssetPythonBin(),
       [
         '-c',
         [
@@ -1535,16 +1569,24 @@ describe('M4-E CEM 2.1.0, /llms.txt, doctor.sh #10h, boot budget & dev gallery g
         join(UI_DIR, 'components', 'dist', 'shell.js'),
         'utf8',
       );
-      const regressedShellJs = origShellJs
-        .replace(
-          '// @generated\n',
-          "// @generated\nimport '../core/layout.js';\n",
-        )
-        .replace(
-          'connectedCallback() {',
-          "connectedCallback() { void import('../core/key.js');",
-        );
-      assert.notEqual(regressedShellJs, origShellJs);
+      const withStaticImport = origShellJs.replace(
+        '// @generated\n',
+        "// @generated\nimport '../core/layout.js';\n",
+      );
+      assert.notEqual(
+        withStaticImport,
+        origShellJs,
+        'expected // @generated header in ui/components/dist/shell.js',
+      );
+      const regressedShellJs = withStaticImport.replace(
+        /\bconnectedCallback\(\)\s*\{/,
+        "$& void import('../core/key.js');",
+      );
+      assert.notEqual(
+        regressedShellJs,
+        withStaticImport,
+        'expected connectedCallback() method in ui/components/dist/shell.js',
+      );
       rmSync(join(mirror, 'ui', 'components', 'dist', 'shell.js'));
       writeFileSync(
         join(mirror, 'ui', 'components', 'dist', 'shell.js'),

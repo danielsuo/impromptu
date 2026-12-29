@@ -438,12 +438,16 @@ function keepFocusedEditableVisible(
   if (er.height <= 0 || rawAr.height <= 0) return candidate;
   const delta = candidate - currentTop;
   let stickyTop = er.top;
-  if (el.children.length <= 32) {
-    for (const ch of Array.from(el.children)) {
-      if (ch === ae || ch.contains(ae) || win.getComputedStyle(ch).position !== 'sticky') continue;
-      const cr = ch.getBoundingClientRect();
-      if (cr.height > 0 && cr.top <= er.top + 2 && cr.bottom < er.bottom) stickyTop = Math.max(stickyTop, cr.bottom);
-    }
+  const stickyCands: Element[] = el.children.length <= 32 ? Array.from(el.children) : [];
+  const anc: Element[] = [];
+  for (let a = ae.parentElement; a && a !== el; a = a.parentElement) anc.push(a);
+  for (let i = anc.length - 1; i >= 0; i--) {
+    for (const c of Array.from(anc[i]!.children ?? [])) if (c.getAttribute?.('data-imp-sticky-head') != null) stickyCands.push(c);
+  }
+  for (const ch of stickyCands) {
+    if (ch === ae || ch.contains(ae) || win.getComputedStyle(ch).position !== 'sticky') continue;
+    const cr = ch.getBoundingClientRect();
+    if (cr.height > 0 && cr.top <= stickyTop + 2 && cr.bottom < er.bottom) stickyTop = Math.max(stickyTop, cr.bottom);
   }
   const avail = Math.max(0, er.bottom - stickyTop);
   const fr = field && field !== el && el.contains(field) ? field.getBoundingClientRect() : null;
@@ -485,7 +489,27 @@ export function attachKeyboardScrollAnchor(
   let ro: VisibleResizeObserver | null = null;
   let vvAc: AbortController | null = null;
   let vvRef: VisualViewport | null = null;
+  let resumeRaf = 0;
   let lastSeenCh = isInInactivePane(el) ? 0 : (el.clientHeight || 0);
+
+  const cancelResumeRaf = (): void => {
+    if (!resumeRaf) return;
+    const id = resumeRaf;
+    resumeRaf = 0;
+    if (typeof win?.cancelAnimationFrame === 'function') win.cancelAnimationFrame(id);
+  };
+
+  const scheduleResumeSync = (): void => {
+    cancelResumeRaf();
+    if (typeof win?.requestAnimationFrame === 'function') {
+      resumeRaf = win.requestAnimationFrame(() => {
+        resumeRaf = 0;
+        sync();
+      });
+    } else {
+      sync();
+    }
+  };
 
   const bindVv = (): void => {
     if (!win || ac.signal.aborted) return;
@@ -572,6 +596,7 @@ export function attachKeyboardScrollAnchor(
   };
 
   const cleanup = (): void => {
+    cancelResumeRaf();
     vvAc?.abort();
     vvAc = null;
     vvRef = null;
@@ -599,8 +624,8 @@ export function attachKeyboardScrollAnchor(
       el.addEventListener('scroll', () => { consumeScroll(); }, lopt);
       ro = createVisibleResizeObserver(el, () => { sync(); }, {
         probe: el,
-        onHide: () => { lastSeenCh = 0; anchor.markHidden(); },
-        onResume: () => { sync(); },
+        onHide: () => { cancelResumeRaf(); lastSeenCh = 0; anchor.markHidden(); },
+        onResume: scheduleResumeSync,
       });
       ro.observe(el);
     }
@@ -1730,8 +1755,21 @@ export function setOverlayScrollLock(d: Document, on: boolean): void {
   else if (c && --c.n <= 0) { h.style.overflow = c.ov; m.delete(d); }
 }
 export function isRtl(el: HTMLElement): boolean {
-  const d = el.closest?.('[dir]')?.getAttribute('dir')?.toLowerCase();
-  return d === 'rtl' || (d !== 'ltr' && el.ownerDocument?.defaultView?.getComputedStyle?.(el).direction === 'rtl');
+  const doc = el.ownerDocument;
+  for (let cur: Element | null = el; cur;) {
+    const inl = (cur as { style?: { direction?: string } }).style?.direction?.toLowerCase();
+    if (inl === 'rtl' || inl === 'ltr') return inl === 'rtl';
+    const d = cur.getAttribute?.('dir')?.toLowerCase();
+    if (d === 'rtl' || d === 'ltr') return d === 'rtl';
+    if (d === 'auto') return doc?.defaultView?.getComputedStyle?.(el).direction === 'rtl';
+    let next: Element | null = cur.parentElement ?? null;
+    if (!next && typeof cur.getRootNode === 'function') {
+      const rn = cur.getRootNode() as { host?: Element | null } | null;
+      if (rn && rn !== doc && rn.host && rn.host !== cur) next = rn.host;
+    }
+    cur = next;
+  }
+  return false;
 }
 export function createBoolSignal() {
   let v = false; const s = new Set<(b: boolean) => void>();

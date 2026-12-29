@@ -205,7 +205,11 @@ describe('M3-A real-Chromium CDP craft gate + 5 Must-Handle Edge Cases', { skip:
   let tmpPath = '';
 
   before(async () => {
-    harness = await launchTierAHarness({ componentCss: M3A_CSS, componentModules: M3A_MODULES });
+    harness = await launchTierAHarness({
+      componentCss: M3A_CSS,
+      componentModules: M3A_MODULES,
+      extraHeadHtml: '<link rel="stylesheet" href="/theme/themes/terminal-one-dark.css">',
+    });
     tmpPath = harness.tmpDir;
   });
 
@@ -1288,5 +1292,265 @@ describe('M3-A real-Chromium CDP craft gate + 5 Must-Handle Edge Cases', { skip:
     await cdp.send('Emulation.clearDeviceMetricsOverride');
     assert.ok(coarseCb.ctlW >= 43.5 && coarseCb.ctlH >= 43.5, `coarse ctl ${coarseCb.ctlW}x${coarseCb.ctlH}`);
     assert.equal(coarseCb.linkHit, true);
+  });
+
+  it('F6: disabled primary (all tones) & danger <imp-button> contrast >= 4.5:1 across 4 themes, forced-colors, loading+disabled & 0px shift', async () => {
+    const cdp = harness!.cdp;
+
+    // EC1: All 4 themes x light/dark x normal/more x surface-1/surface-2 across primary (all tones) + danger,
+    // plus visual distinction from enabled primary/danger/secondary/outline and sanity check on disabled non-filled variants.
+    const ec1 = await cdp.eval<{
+      checked: number;
+      minNormalRatio: number;
+      minMoreRatio: number;
+      minOtherDisabledRatio: number;
+      failures: string[];
+    }>(`(async () => {
+      const { parseRgba, blend, effectiveBg } = window.__tierA;
+      const lin = (c) => (c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4));
+      const lum = (c) => 0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2]);
+      const wcag = (a, b) => {
+        const l1 = lum(a), l2 = lum(b);
+        return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+      };
+      const effectiveTextContrast = (el) => {
+        const cs = getComputedStyle(el);
+        const op = Math.min(1, Math.max(0, parseFloat(cs.opacity || '1')));
+        const parentBg = effectiveBg(el, true);
+        const selfBg = parseRgba(cs.backgroundColor);
+        const selfFg = parseRgba(cs.color);
+        const bgRendered = blend([selfBg[0], selfBg[1], selfBg[2], selfBg[3] * op], parentBg);
+        const fgInGroup = blend(selfFg, selfBg);
+        const fgRendered = blend([fgInGroup[0], fgInGroup[1], fgInGroup[2], fgInGroup[3] * op], parentBg);
+        return wcag(fgRendered, bgRendered);
+      };
+      const stage = document.getElementById('stage'), html = document.documentElement;
+      const themes = ['default', 'warm-paper', 'terminal', 'terminal-one-dark'];
+      const cases = [
+        { variant: 'primary', tone: 'neutral', label: 'primary' },
+        { variant: 'primary', tone: 'ok', label: 'primary[ok]' },
+        { variant: 'primary', tone: 'warn', label: 'primary[warn]' },
+        { variant: 'primary', tone: 'danger', label: 'primary[danger]' },
+        { variant: 'primary', tone: 'info', label: 'primary[info]' },
+        { variant: 'danger', tone: 'neutral', label: 'danger' },
+      ];
+      const failures = [];
+      let checked = 0, minNormalRatio = Infinity, minMoreRatio = Infinity, minOtherDisabledRatio = Infinity;
+      for (const theme of themes) {
+        for (const mode of ['light', 'dark']) {
+          for (const c of ['normal', 'more']) {
+            html.setAttribute('data-theme', theme);
+            html.setAttribute('data-contrast', c);
+            html.style.colorScheme = mode;
+            for (const surf of ['var(--imp-surface-1)', 'var(--imp-surface-2)']) {
+              stage.replaceChildren();
+              const wrap = document.createElement('div');
+              wrap.style.background = surf;
+              wrap.style.padding = '12px';
+              wrap.style.display = 'flex';
+              wrap.style.gap = '8px';
+              const mk = (variant, tone, disabled, text) => {
+                const b = document.createElement('imp-button');
+                b.variant = variant;
+                if (tone && tone !== 'neutral') b.tone = tone;
+                b.disabled = disabled;
+                b.textContent = text;
+                wrap.appendChild(b);
+                return b;
+              };
+              const enPrimary = mk('primary', 'neutral', false, 'En Primary');
+              const enDanger = mk('danger', 'neutral', false, 'En Danger');
+              const enSecondary = mk('secondary', 'neutral', false, 'En Secondary');
+              const enOutline = mk('outline', 'neutral', false, 'En Outline');
+              const disFilled = cases.map((k) => ({ ...k, el: mk(k.variant, k.tone, true, k.label) }));
+              const disOther = ['secondary', 'outline', 'ghost'].map((v) => ({ v, el: mk(v, 'neutral', true, v) }));
+              stage.appendChild(wrap);
+              await new Promise((r) => requestAnimationFrame(r));
+
+              const sPri = getComputedStyle(enPrimary);
+              const sDan = getComputedStyle(enDanger);
+              const sSec = getComputedStyle(enSecondary);
+              const sOut = getComputedStyle(enOutline);
+              const minReq = c === 'more' ? 7.0 : 4.5;
+              const tag = theme + '/' + mode + '/' + c + '@' + surf;
+
+              for (const item of disFilled) {
+                const cs = getComputedStyle(item.el);
+                const op = parseFloat(cs.opacity);
+                const ratio = effectiveTextContrast(item.el);
+                checked++;
+                if (c === 'normal') minNormalRatio = Math.min(minNormalRatio, ratio);
+                else minMoreRatio = Math.min(minMoreRatio, ratio);
+                if (Math.abs(op - 1) > 0.001) failures.push(tag + ' ' + item.label + ' opacity=' + cs.opacity);
+                if (cs.pointerEvents !== 'none' || cs.cursor !== 'not-allowed') {
+                  failures.push(tag + ' ' + item.label + ' interaction=' + cs.pointerEvents + '/' + cs.cursor);
+                }
+                if (cs.boxShadow !== 'none') failures.push(tag + ' ' + item.label + ' shadow=' + cs.boxShadow);
+                if (ratio + 0.02 < minReq) failures.push(tag + ' ' + item.label + ' ratio=' + ratio.toFixed(2) + ' < ' + minReq);
+                // Distinct from enabled primary, danger, secondary, outline.
+                if (cs.backgroundColor === sPri.backgroundColor) failures.push(tag + ' ' + item.label + ' matches enabled primary bg');
+                if (cs.backgroundColor === sDan.backgroundColor) failures.push(tag + ' ' + item.label + ' matches enabled danger bg');
+                if (cs.backgroundColor === sSec.backgroundColor && cs.color === sSec.color && cs.borderTopColor === sSec.borderTopColor) {
+                  failures.push(tag + ' ' + item.label + ' indistinguishable from enabled secondary');
+                }
+                if (cs.color === sSec.color) failures.push(tag + ' ' + item.label + ' fg matches enabled secondary fg');
+                if (cs.backgroundColor === sOut.backgroundColor) failures.push(tag + ' ' + item.label + ' bg matches enabled outline bg');
+                if (cs.borderTopColor === sSec.borderTopColor) failures.push(tag + ' ' + item.label + ' border matches enabled secondary border');
+              }
+
+              for (const item of disOther) {
+                const ratio = effectiveTextContrast(item.el);
+                minOtherDisabledRatio = Math.min(minOtherDisabledRatio, ratio);
+              }
+            }
+          }
+        }
+      }
+      stage.replaceChildren();
+      html.setAttribute('data-theme', 'default');
+      html.setAttribute('data-contrast', 'normal');
+      html.style.colorScheme = 'light';
+      return { checked, minNormalRatio, minMoreRatio, minOtherDisabledRatio, failures };
+    })()`);
+    assert.equal(ec1.checked, 192);
+    assert.deepEqual(ec1.failures, [], `EC1 failures: ${ec1.failures.slice(0, 12).join('; ')}`);
+    assert.ok(ec1.minNormalRatio >= 4.48, `min normal ratio ${ec1.minNormalRatio}`);
+    assert.ok(ec1.minMoreRatio >= 6.98, `min contrast=more ratio ${ec1.minMoreRatio}`);
+
+    // EC2: forced-colors: active preserves ButtonFace bg + GrayText color/border on disabled primary & danger.
+    await cdp.setMedia([{ name: 'forced-colors', value: 'active' }]);
+    const ec2 = await cdp.eval<{ failures: string[] }>(`(async () => {
+      const stage = document.getElementById('stage');
+      stage.replaceChildren();
+      const ref = document.createElement('div');
+      ref.style.forcedColorAdjust = 'none';
+      ref.style.backgroundColor = 'ButtonFace';
+      ref.style.color = 'GrayText';
+      ref.style.border = '1px solid GrayText';
+      const refHi = document.createElement('div');
+      refHi.style.forcedColorAdjust = 'none';
+      refHi.style.backgroundColor = 'Highlight';
+      refHi.style.color = 'HighlightText';
+      const enPri = document.createElement('imp-button'); enPri.variant = 'primary'; enPri.textContent = 'En';
+      const disPri = document.createElement('imp-button'); disPri.variant = 'primary'; disPri.disabled = true; disPri.textContent = 'Dis Pri';
+      const disPriDangerTone = document.createElement('imp-button'); disPriDangerTone.variant = 'primary'; disPriDangerTone.tone = 'danger'; disPriDangerTone.disabled = true; disPriDangerTone.textContent = 'Dis Pri Tone';
+      const disDan = document.createElement('imp-button'); disDan.variant = 'danger'; disDan.disabled = true; disDan.textContent = 'Dis Dan';
+      stage.append(ref, refHi, enPri, disPri, disPriDangerTone, disDan);
+      await new Promise((r) => requestAnimationFrame(r));
+      const rc = getComputedStyle(ref);
+      const hc = getComputedStyle(refHi);
+      const failures = [];
+      const check = (name, el) => {
+        const cs = getComputedStyle(el);
+        if (cs.opacity !== '1') failures.push(name + ' opacity=' + cs.opacity);
+        if (cs.backgroundColor !== rc.backgroundColor) failures.push(name + ' bg=' + cs.backgroundColor + ' != ButtonFace(' + rc.backgroundColor + ')');
+        if (cs.color !== rc.color) failures.push(name + ' fg=' + cs.color + ' != GrayText(' + rc.color + ')');
+        if (cs.borderTopColor !== rc.borderTopColor) failures.push(name + ' bd=' + cs.borderTopColor + ' != GrayText(' + rc.borderTopColor + ')');
+      };
+      check('disPri', disPri);
+      check('disPriDangerTone', disPriDangerTone);
+      check('disDan', disDan);
+      const ep = getComputedStyle(enPri);
+      if (ep.backgroundColor !== hc.backgroundColor || ep.color !== hc.color) {
+        failures.push('enPri not Highlight/HighlightText');
+      }
+      stage.replaceChildren();
+      return { failures };
+    })()`);
+    await cdp.setMedia([{ name: 'forced-colors', value: 'none' }]);
+    assert.deepEqual(ec2.failures, [], `EC2 forced-colors failures: ${ec2.failures.join('; ')}`);
+
+    // EC3: 0px shift on disabled toggle, click/keyboard/drivable blocked, loading+disabled & data-copied+disabled preserve transparent label + visible overlay.
+    const ec3 = await cdp.eval<{
+      maxDw: number;
+      maxDh: number;
+      actions: number;
+      loadingOk: boolean;
+      copiedOk: boolean;
+      failures: string[];
+    }>(`(async () => {
+      const { effectiveBg, contrast } = window.__tierA;
+      const stage = document.getElementById('stage');
+      stage.replaceChildren();
+      let actions = 0;
+      const failures = [];
+      let maxDw = 0, maxDh = 0;
+      const btns = [
+        ['primary', 'neutral', 'Join space'],
+        ['primary', 'ok', 'Confirm'],
+        ['danger', 'neutral', 'Remove'],
+      ].map(([variant, tone, label]) => {
+        const b = document.createElement('imp-button');
+        b.variant = variant;
+        if (tone !== 'neutral') b.tone = tone;
+        b.textContent = label;
+        b.addEventListener('imp-action', () => actions++);
+        stage.appendChild(b);
+        return b;
+      });
+      await new Promise((r) => requestAnimationFrame(r));
+      const bases = btns.map((b) => b.getBoundingClientRect());
+      for (let i = 0; i < btns.length; i++) {
+        const b = btns[i];
+        b.disabled = true;
+        await new Promise((r) => requestAnimationFrame(r));
+        const r = b.getBoundingClientRect();
+        maxDw = Math.max(maxDw, Math.abs(r.width - bases[i].width));
+        maxDh = Math.max(maxDh, Math.abs(r.height - bases[i].height));
+        b.click();
+        b.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+        b.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }));
+        await window.__actDrivable(b.drivableRef, 'button.press');
+      }
+
+      // loading + disabled with data-loading-shown: label stays color:transparent, spinner overlay visible & >= 4.5:1.
+      const lp = btns[0];
+      lp.loading = true;
+      lp.setAttribute('data-loading-shown', '');
+      await new Promise((r) => requestAnimationFrame(r));
+      const ov = lp.querySelector('[data-part="overlay"]');
+      for (const anim of ov.getAnimations()) anim.finish();
+      const sp = lp.querySelector('[data-part="spinner"]');
+      for (const anim of sp.getAnimations()) {
+        if (anim.animationName === 'imp-button-reveal') anim.finish();
+      }
+      const lpCs = getComputedStyle(lp);
+      const ovCs = getComputedStyle(ov);
+      const spCs = getComputedStyle(sp);
+      const ovRatio = contrast(ovCs.color, effectiveBg(lp, false));
+      const lpRect = lp.getBoundingClientRect();
+      maxDw = Math.max(maxDw, Math.abs(lpRect.width - bases[0].width));
+      maxDh = Math.max(maxDh, Math.abs(lpRect.height - bases[0].height));
+      const loadingOk = lpCs.opacity === '1'
+        && (lpCs.color === 'rgba(0, 0, 0, 0)' || lpCs.color === 'transparent')
+        && ovCs.opacity === '1'
+        && spCs.opacity === '1'
+        && ovRatio >= 4.48;
+      if (!loadingOk) failures.push('loading+disabled: color=' + lpCs.color + ' op=' + lpCs.opacity + ' ovOp=' + ovCs.opacity + ' spOp=' + spCs.opacity + ' ovRatio=' + ovRatio.toFixed(2));
+      lp.loading = false;
+      lp.removeAttribute('data-loading-shown');
+
+      // data-copied + disabled: label stays color:transparent, check overlay visible.
+      const dp = btns[2];
+      dp.setAttribute('data-copied', '');
+      await new Promise((r) => requestAnimationFrame(r));
+      const dOv = dp.querySelector('[data-part="overlay"]');
+      for (const anim of dOv.getAnimations()) anim.finish();
+      const dChk = dp.querySelector('[data-part="check"]');
+      const dpCs = getComputedStyle(dp);
+      const copiedOk = dpCs.opacity === '1'
+        && (dpCs.color === 'rgba(0, 0, 0, 0)' || dpCs.color === 'transparent')
+        && getComputedStyle(dOv).opacity === '1'
+        && getComputedStyle(dChk).opacity === '1';
+      if (!copiedOk) failures.push('copied+disabled: color=' + dpCs.color + ' op=' + dpCs.opacity + ' ovOp=' + getComputedStyle(dOv).opacity + ' chkOp=' + getComputedStyle(dChk).opacity);
+
+      stage.replaceChildren();
+      return { maxDw, maxDh, actions, loadingOk, copiedOk, failures };
+    })()`);
+    assert.deepEqual(ec3.failures, []);
+    assert.ok(ec3.maxDw < 0.5 && ec3.maxDh < 0.5, `shift dw=${ec3.maxDw} dh=${ec3.maxDh}`);
+    assert.equal(ec3.actions, 0);
+    assert.equal(ec3.loadingOk, true);
+    assert.equal(ec3.copiedOk, true);
   });
 });

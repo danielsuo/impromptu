@@ -119,6 +119,10 @@
     }
 
     .imp-sheet-handle:focus-visible {
+      outline: none;
+    }
+
+    .imp-sheet-handle:focus-visible .imp-sheet-pill {
       outline: 2px solid var(--imp-focus-ring);
       outline-offset: 2px;
     }
@@ -232,10 +236,6 @@
         align-items: flex-start;
         padding-block: 6px 0;
         margin-block-end: -28px;
-      }
-
-      .imp-sheet-handle:focus-visible {
-        outline-offset: -2px;
       }
     }
 

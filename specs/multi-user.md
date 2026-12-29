@@ -7,9 +7,9 @@ updated: 2026-12-25
 
 # Multi-User & Multi-Store Coordination
 
-**Status:** Review (`OD-1`..`OD-8` carry recommended defaults so `M0` can start
-immediately once landed, pausing only on one-way choices or optional
-owner-approved `imp/` cleanups). \
+**Status:** Active (`OD-1`..`OD-8` locked to their recommended defaults;
+`M0`–`M3`, `M4.2`–`M4.3`, `M5.1`, `M5.3` landed; `M4.1` partial; `M5.2` & `M6`
+completing). \
 **Scope:** End-to-end architecture, security model, UI/UX contract, and
 `M0`..`M6` execution arc for multi-user Impromptu built on **one Personal Store
 plus `0..N` attached Shared Stores** (composing cleanly with hosted team
@@ -145,8 +145,9 @@ All three supported deployments compose the same primitives:
 -   [`store.md`](store.md) owns domain-free `Node`/`Edge`/`NodeKind`/`EdgeKind`
     schemas, `GraphSchemaRegistry`, and `ProtectedWrites` mechanisms; this spec
     layers multi-user session auth, `SessionReadPolicy` channel/owner scoping,
-    and a separate `plugins/store_gateway/` TLS adapter without adding domain
-    policy or HTTP/TLS dependencies to the `default = []` `plugins/store/` leaf.
+    and a separate `plugins/store_http/` HTTP/SSE transport without adding
+    domain policy or HTTP/TLS dependencies to the `default = []`
+    `plugins/store/` leaf.
 -   [`agent-types.md`](agent-types.md) owns `[agents.<id>]`, `[deploy.<name>]`,
     bundle inheritance, monotonic child attenuation, and
     `[deploy.<name>.stores.<alias>]` syntax; this spec defines multi-store
@@ -965,10 +966,12 @@ Authentication separates **UI session auth** (human <-> `impromptu-ui`) from
         optional downward `act_as` narrowing for debugging, never cross-human
         impersonation) and derives `Caller` solely from verified `AuthContext`.
 2.  **Remote Shared Store transport & scoped tokens `[planned]`:**
-    -   A separate lightweight HTTPS/WSS (and HTTP/2) `store/*` gateway plugin
-        crate (`plugins/store_gateway/` `[planned]`, reusing workspace `axum` /
-        `reqwest` / `rustls`) wraps `impromptu_store::rpc_server` on the server
-        side and connects to `StoreBackendKind::Plugin` on the client side,
+    -   A separate lightweight HTTP/SSE (and HTTP/2, over HTTPS/TLS) Store
+        transport plugin crate (`plugins/store_http/`, unified with
+        [`service-topology.md`](service-topology.md) `OD-7`, reusing workspace
+        `axum` / `reqwest` / `rustls`) wraps `impromptu_store` auth/read-policy
+        seams on the server side and connects via `HttpStoreBackend` `[planned]`
+        / `StoreBackendKind::Plugin` on the client side,
         keeping `plugins/store/` a `default = []` zero-SQLite, zero-HTTP/TLS
         leaf (`plugins/store/Cargo.toml`). TLS `>= 1.2` is mandatory for
         non-loopback; works over standard HTTPS, mTLS, or `tailscale serve`.
@@ -1595,7 +1598,7 @@ parameter).
 All management UI lives in a lazy-loaded `Spaces` section of `Settings`
 (`plugins/workbench/ui/settings.ts`, preserving `perf_ratchet.sh` boot budgets)
 and matching `impromptu-store {create,join,leave,invite,members}` CLI
-subcommands `[planned]` (`plugins/store/` + `plugins/store_gateway/`; see §9 for
+subcommands `[planned]` (`plugins/store/` + `plugins/store_http/`; see §9 for
 optional `imp store` top-level alias):
 
 -   **Join shared space:** Paste invite link/code -> fetches space metadata,
@@ -1736,15 +1739,17 @@ cheap and keeping `personal` local/operator-owned.
     `MAX_FORK_PRINCIPAL_LEN = 64`, and keeps the direct `owned_by` edge as the
     single `O(1)` authoritative ownership fact.
 -   **`OD-2` Remote Shared Store wire transport & crate boundary:** *Options:*
-    (a) Reuse `core::rpc` v1 `store/*` JSON-RPC over HTTPS/WSS in a separate
-    `plugins/store_gateway/` crate wrapping `impromptu_store::rpc_server` and
-    `StoreBackendKind::Plugin` (`0` HTTP/TLS deps in `plugins/store/`); (b)
-    gRPC/Connect; (c) proxy through `impromptu-ui` `/api/*`. \
-    *Recommended default:* **(a) `core::rpc` v1 `store/*` over HTTPS/WSS in
-    `plugins/store_gateway/`** — preserves `plugins/store`'s `default = []` leaf
-    purity, 1:1 method/auth parity for both `impromptu-ui` and headless agents,
-    compatibility with TLS proxies and `tailscale serve`, and zero protobuf/gRPC
-    toolchain.
+    (a) Versioned HTTP/SSE `/api/v1/*` (sharing `impromptu_store`'s auth,
+    `SessionReadPolicy`, and `StoreHooks` pipeline, with optional `core::rpc` v1
+    local compatibility) in the single domain-free `plugins/store_http/` crate
+    (unified with [`service-topology.md`](service-topology.md) `OD-7`, plus
+    `StoreBackendKind::Plugin` client-adapter parity; `0` HTTP/TLS deps in
+    `plugins/store/`); (b) gRPC/Connect; (c) proxy through `impromptu-ui`
+    `/api/*`. \
+    *Resolved default:* **(a) versioned HTTP/SSE in `plugins/store_http/`** —
+    preserves `plugins/store`'s `default = []` leaf purity, 1:1 method/auth
+    parity for both `impromptu-ui` and headless agents, compatibility with TLS
+    proxies and `tailscale serve`, and zero protobuf/gRPC toolchain.
 -   **`OD-3` Default personal-agent behavior on joining a shared space:**
     *Options:* (a) Detached by default (explicit opt-in per space); (b)
     auto-attach `cos` as `ro`, `lead` off; (c) auto-attach `lead` as `rw`. \
@@ -1800,8 +1805,40 @@ cheap and keeping `personal` local/operator-owned.
 
 Every milestone ships as small, single-concern, independently verifiable tasks
 keeping single-user behavior 100% green at every commit and maintaining **`0
-LOC` in `core/` and `0 LOC` required in `imp/`** (`M0` starts immediately on the
-recommended `OD-1`..`OD-8` defaults once this spec lands).
+LOC` in `core/` and `0 LOC` required in `imp/`**.
+
+### Milestone Status
+
+<!-- disableFinding(LINE_OVER_80) -->
+
+<!-- mdformat off(reason: standard GFM table rendering) -->
+
+| Milestone | Scope | Status | Landed Surface / Notes |
+| --- | --- | --- | --- |
+| `M0.1` | Canonical viewer & wait-target identity | `landed` | `plugins/swarm/src/{waiting,waiting_sync}.rs`, `plugins/tasks/src/{query,review}.rs`, `ui/src/{api_tasks_view,sse}.rs` |
+| `M0.2` | Multi-user caller hygiene & dispatch pause | `landed` | `plugins/store/`, `plugins/swarm/`, `plugins/tasks/`, `plugins/knowledge/`, `plugins/flywheel/`, `ui/src/` |
+| `M0.3` | Handle collision rules, `O(1)` `owned_by` & self-approval veto | `landed` | `plugins/swarm/src/{actors,edges,review_gate,role_fork}.rs`, `plugins/services/src/rbac/` |
+| `M1.1` | `WakeOrigin` & `TurnStoreScope` affinity + fair scheduling | `landed` | `plugins/turn/src/engine.rs`, `plugins/store/src/{adapter,tools,watcher}.rs`, `plugins/swarm/` |
+| `M1.2` | OOP `turn_store` forwarding & domain/service tool parity | `landed` | `plugins/turn/src/plugin/runtime/tool_proxy.rs`, `plugins/store/src/tools.rs`, domain plugins |
+| `M1.3` | Partitioned context, prompt-cache, activity, host-tool & child firewall | `landed` | `plugins/turn/`, `plugins/tape/`, `plugins/swarm/`, `plugins/services/`, `plugins/knowledge/` |
+| `M1.4` | Explicit cross-store `store_promote` (`Share...` / `Save to Personal`) | `landed` | `plugins/swarm/src/tools/promote.rs`, `plugins/views/` |
+| `M2.1` | `store_members`, `ProtectedWrites`, `Guest` path & provenance bounds | `landed` | `plugins/store/`, `plugins/services/src/rbac/`, `plugins/swarm/src/actor_bridge/` |
+| `M2.2` | End-to-end `SessionReadPolicy`, `file_action` & HTTP/SSE/cache isolation | `landed` | `plugins/store/src/{policy,rpc_server/auth}.rs`, `plugins/store_http/`, `plugins/swarm/ui/` |
+| `M2.3` | Three-scope settings (`user` / `store` / `instance`) | `landed` | `plugins/services/src/{settings.rs,settings/scopes.rs}`, `imp/src/store_seed.rs` |
+| `M3.1` | Multi-user HTTP auth lockdown, OIDC PKCE, proxy & Tailscale auth | `landed` | `plugins/store_http/src/{auth,oidc,tailscale}.rs`, `plugins/net/` |
+| `M3.2` | HTTPS/SSE `plugins/store_http`, scoped tokens, invites & revocation | `landed` | `plugins/store_http/src/{scoped_tokens,invites,auth,server}.rs` |
+| `M4.1` | Single-leader `store_leases` & fenced `after_cursor` | `partial` | `lease:*` schema & `advance_after_cursor_fenced` landed; `client_only` attachment & multi-replica `CronRuntime` pending |
+| `M4.2` | Multi-runner `task_leases`, receipt-verified owner execution & vault scoping | `landed` | `plugins/swarm/src/task_dispatch.rs`, `imp/src/store_seed.rs`, `plugins/services/src/secrets.rs`, `plugins/workspace/` |
+| `M4.3` | Personal vs. team usage attribution & `quota_scope` enforcement | `landed` | `plugins/models/`, `plugins/telemetry/` |
+| `M5.1` | Space filter, `?store=` URL, Linked Workbenches, write-safety & isolation | `landed` | `plugins/workbench/{plugin.toml,ui/**}` |
+| `M5.2` | Unified multi-space Chat, Brief, Tasks, Approvals, Views & Flywheel | `in_progress` | Active across `plugins/{swarm,tasks,views,diff,flywheel}/ui/**` |
+| `M5.3` | People & Agents roster, target-scoped `@mentions`, `Share...` & `Settings -> Spaces` | `landed` | `plugins/workbench/{src/lib.rs,ui/**}` |
+| `M6.1` | Mobile multi-user auth, encrypted `route.store` push & per-space wipe | `pending` | `mobile/` & `ui/src/{auth,device_auth}.rs` |
+| `M6.2` | Multi-user load, `Owner`-only audit export & `TH-1`..`TH-10` soak | `in_progress` | `GET /api/v1/audit/export` (`plugins/store_http/src/audit_export.rs`); load/security soak active |
+
+<!-- mdformat on -->
+
+<!-- enableFinding(LINE_OVER_80) -->
 
 **Protected-root discipline (`core/` & `imp/`):**
 
@@ -2028,7 +2065,7 @@ recommended `OD-1`..`OD-8` defaults once this spec lands).
     prefs or `config.toml`, gets `403` on `/api/settings/raw` and Store settings
     PATCH; `Admin` updates space `display_name` and `channel_acls`.
 
-### `M3` — Auth Providers, `store_gateway` TLS Transport & Invites `[P0]`
+### `M3` — Auth Providers, `store_http` TLS Transport & Invites `[P0]`
 
 *Depends on:* `M2.1`, `M2.2` (plus `M1` before enabling attached user agents).
 
@@ -2042,16 +2079,16 @@ recommended `OD-1`..`OD-8` defaults once this spec lands).
     *Oracle:* Mock-OIDC PKCE flow (web + mobile redirect), spoofed proxy/TCP
     Tailscale/principal header rejection tests, Funnel rejection test, and
     device scope clamping when member is demoted `Admin -> Guest`.
--   **`M3.2` HTTPS/WSS `plugins/store_gateway`, scoped tokens, invites &
-    revocation:** Ship standalone `plugins/store_gateway/` (keeping
+-   **`M3.2` HTTPS/SSE `plugins/store_http`, scoped tokens, invites &
+    revocation:** Extend standalone `plugins/store_http/` (keeping
     `plugins/store/Cargo.toml` at `default = []` with `0` HTTP/TLS deps) serving
-    `store/*` over TLS (`SqliteBackend`, `PostgresBackend`, or external
-    `store/*` plugin) plus client plugin adapter for `StoreBackendKind::Plugin`,
-    store-isolated member/token registry with `15 m` access tokens, attenuated
-    `agent:<me>--*` child tokens, and single-wake owner `Directive` tokens,
-    `impromptu-store` CLI + `#invite=` redemption, and `<= 2 s` revocation
-    across HTTP/SSE/`store/watch`. \
-    *Owns:* `plugins/store_gateway/` (`[planned]` new plugin crate),
+    versioned `/api/v1/*` over TLS (`SqliteBackend`, `PostgresBackend`, or
+    external `store/*` plugin) plus client plugin adapter for
+    `StoreBackendKind::Plugin`, store-isolated member/token registry with `15 m`
+    access tokens, attenuated `agent:<me>--*` child tokens, and single-wake
+    owner `Directive` tokens, `impromptu-store` CLI + `#invite=` redemption, and
+    `<= 2 s` revocation across HTTP/SSE/`store/watch`. \
+    *Owns:* `plugins/store_http/`,
     `plugins/store/src/{rpc_server,rpc_server/auth,bin/impromptu_store}.rs`,
     `plugins/postgres_store/src/server.rs`, `plugins/services/src/secrets.rs`,
     `ui/src/{auth,device_auth,multistore}.rs`. \
@@ -2177,10 +2214,13 @@ multi-store mounts right after `M2.2`).
     outer `e2ee` and `wake` relay envelopes, and single-space revocation wipe.
 -   **`M6.2` Multi-user load, audit export & security soak:** Benchmark `50`
     concurrent members + `20` agents on one `PostgresBackend` Shared Store,
-    enforce `p95` read/SSE/commit budgets, add `Owner`-only audit-log export,
-    and promote `TH-1`..`TH-10` invariants into permanent CI regression gates. \
-    *Owns:* `plugins/postgres_store/tests/`, `plugins/services/tests/`,
+    enforce `p95` read/SSE/commit budgets, add `Owner`-only audit-log export
+    (`GET /api/v1/audit/export` in `plugins/store_http`), and promote
+    `TH-1`..`TH-10` invariants into permanent CI regression gates. \
+    *Owns:* `plugins/store_http/src/audit_export.rs`,
+    `plugins/store_http/tests/audit_export_test.rs`,
+    `plugins/postgres_store/tests/`, `plugins/services/tests/`,
     `plugins/swarm/tests/`, `ui/src/*_test.rs`, `specs/multi-user.md`. \
     *Oracle:* Zero cross-store or cross-ACL leaks under fuzz/chaos, zero
-    duplicate dispatches, and `specs/multi-user.md` promoted to
-    `active`/`landed`.
+    duplicate dispatches, `Owner`-only secret-free JSON/NDJSON audit export,
+    and `specs/multi-user.md` promoted to `landed` once `M6.1`–`M6.2` land.

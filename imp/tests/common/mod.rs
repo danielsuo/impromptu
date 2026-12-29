@@ -1,15 +1,19 @@
 pub mod http;
-#[path = "../../../plugins/turn/tests/common/mod.rs"]
+#[path = "../../../packages/turn/tests/common/mod.rs"]
 mod imp_common;
 pub use imp_common::{
     reply_calls, reply_text, tc, with_test_turn_driver, AsyncModel, EchoModel, MockModel, MockStep,
 };
-pub use impromptu_core::child::{is_pid_alive, ChildProcessGroup};
-use impromptu_core::plugin::load_plugins_from_roots;
-use impromptu_core::plugin::Capability;
+pub use impromptu_core::child::is_pid_alive;
+use impromptu_core::pkg::runtime::parse_toml_str;
+use impromptu_core::plugin::{
+    Capability, CapabilitySet, CmdField, PluginManifest, PluginSpec, TableItem,
+    CORE_PLUGIN_RPC_VERSION,
+};
 use impromptu_core::{Context, Event};
 use impromptu_turn::plugin::ExecPlugins;
 use impromptu_turn::{ContextTurnExt, Message, ModelReply, TurnState as State};
+use process_wrap::std::{ChildWrapper, CommandWrap, ProcessGroup};
 use serde_json::{json, Value};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -107,7 +111,7 @@ pub fn find_imp_binary() -> PathBuf {
 }
 
 pub fn find_plugin_manifest(name: &str) -> PathBuf {
-    let rel = PathBuf::from("plugins").join(name).join("plugin.toml");
+    let rel = PathBuf::from("packages").join(name).join("plugin.toml");
     let md = option_env!("CARGO_MANIFEST_DIR").map(PathBuf::from);
     let cwd = std::env::current_dir().ok();
     for base in md.iter().chain(cwd.iter()) {
@@ -134,7 +138,7 @@ pub fn oss_plugins_toml(names: &[&str]) -> String {
         match *n {
             "fs" => out.push_str("\n[plugins.fs]\nallow = [\"tools\", \"events.emit\", \"tables\"]\nemit_allow = [\"fs.changed\"]\nallow_in_subagent = true\n"),
             "shell" => out.push_str("\n[plugins.shell]\nallow = [\"tools\", \"events.blocking\", \"events.observe\", \"events.emit\"]\nemit_allow = [\"*\"]\nallow_in_subagent = true\n"),
-            "skills" => out.push_str("\n[plugins.skills]\nallow = [\"events.blocking\", \"events.observe\", \"tables\"]\nread_tables = [\"skills\", \"role_skills\", \"agent_skills\", \"skill_paths\"]\nwrite_tables = [\"skills\", \"role_skills\", \"agent_skills\", \"skill_paths\"]\nallow_in_subagent = true\n"),
+            "skills" => out.push_str("\n[plugins.skills]\nallow = [\"events.blocking\", \"events.observe\", \"tables\", \"graph.read\"]\nread_tables = [\"skills\", \"role_skills\", \"agent_skills\", \"skill_paths\", \"store_members\"]\nwrite_tables = [\"skills\", \"role_skills\", \"agent_skills\", \"skill_paths\"]\nallow_in_subagent = true\n"),
             "knowledge" => out.push_str("\n[plugins.knowledge]\nallow = [\"tools\", \"events.blocking\"]\nallow_in_subagent = true\n"),
             "feedback" => out.push_str("\n[plugins.feedback]\nallow = [\"tools\", \"events.blocking\"]\nallow_in_subagent = true\n"),
             "flywheel" => out.push_str("\n[plugins.flywheel]\nallow = [\"tools\", \"tools.invoke\", \"skills\", \"events.blocking\", \"events.emit\"]\nemit_allow = [\"store.commit.apply\", \"trace.flywheel_landing_blocked\", \"trace.flywheel_cleanup\", \"task.promoted\", \"trace.flywheel_promote_train\", \"trace.flywheel_media_quarantined\", \"trace.flywheel_media_budget\"]\nallow_in_subagent = true\n"),
@@ -153,12 +157,298 @@ pub fn oss_plugins_toml(names: &[&str]) -> String {
     out
 }
 
+/// Process-group child guard for integration tests (mirrors `impromptu::runtime::ChildProcessGroup`
+/// without linking `impromptu`, avoiding a dev-dependency cycle with sibling plugin test crates).
+pub struct ChildProcessGroup {
+    child: Option<Box<dyn ChildWrapper>>,
+    pid: u32,
+    exit_status: Option<std::process::ExitStatus>,
+    kill_on_drop: bool,
+}
+
+impl ChildProcessGroup {
+    pub fn spawn(cmd: Command, kill_on_drop: bool) -> std::io::Result<Self> {
+        let mut wrap = CommandWrap::from(cmd);
+        #[cfg(unix)]
+        wrap.wrap(ProcessGroup::leader());
+        let child = wrap.spawn()?;
+        let pid = child.id();
+        Ok(Self { child: Some(child), pid, exit_status: None, kill_on_drop })
+    }
+
+    pub fn id(&self) -> u32 {
+        self.pid
+    }
+
+    pub fn take_std_pipes(
+        &mut self,
+    ) -> (
+        Option<std::process::ChildStdin>,
+        Option<std::process::ChildStdout>,
+        Option<std::process::ChildStderr>,
+    ) {
+        let Some(child) = self.child.as_mut() else {
+            return (None, None, None);
+        };
+        (
+            child.inner_mut().stdin().take(),
+            child.inner_mut().stdout().take(),
+            child.inner_mut().stderr().take(),
+        )
+    }
+
+    pub fn signal_term(&self) {
+        #[cfg(unix)]
+        {
+            const SIGTERM_NUM: i32 = 15;
+            if let Some(child) = self.child.as_ref() {
+                let _ = child.signal(SIGTERM_NUM);
+            }
+        }
+    }
+
+    pub fn kill_group(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.start_kill();
+            loop {
+                match child.wait() {
+                    Ok(status) => {
+                        self.exit_status.get_or_insert(status);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        if let Ok(Some(status)) = child.inner_mut().try_wait() {
+                            self.exit_status.get_or_insert(status);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        self.kill_on_drop = false;
+    }
+
+    pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        if let Some(status) = self.exit_status {
+            return Ok(Some(status));
+        }
+        let Some(child) = self.child.as_mut() else {
+            return Ok(None);
+        };
+        loop {
+            match child.inner_mut().try_wait() {
+                Ok(Some(status)) => {
+                    self.exit_status = Some(status);
+                    return Ok(Some(status));
+                }
+                Ok(None) => return Ok(None),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    pub fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        if let Some(status) = self.exit_status {
+            return Ok(status);
+        }
+        let Some(child) = self.child.as_mut() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "child already reaped",
+            ));
+        };
+        loop {
+            match child.wait() {
+                Ok(status) => {
+                    self.exit_status = Some(status);
+                    return Ok(status);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    pub fn disarm(&mut self) {
+        self.kill_on_drop = false;
+    }
+}
+
+impl Drop for ChildProcessGroup {
+    fn drop(&mut self) {
+        if self.kill_on_drop {
+            self.kill_group();
+        }
+    }
+}
+
+/// Parses a `plugin.toml` manifest directly into a manifest-granted [`PluginSpec`] for integration
+/// tests without importing `impromptu` or legacy `core::plugin::discovery`.
+pub fn load_test_plugin_spec(manifest_path: &Path) -> PluginSpec {
+    let raw = std::fs::read_to_string(manifest_path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", manifest_path.display()));
+    let manifest: PluginManifest = parse_toml_str(&raw)
+        .unwrap_or_else(|e| panic!("parse {}: {e}", manifest_path.display()));
+    let root_dir = manifest_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let fallback_name = root_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("plugin")
+        .to_string();
+    let name = manifest.name.unwrap_or(fallback_name);
+    let mut cmd = manifest.cmd.map(CmdField::into_vec).unwrap_or_default();
+    cmd.extend(manifest.args);
+    if let Some(first) = cmd.first_mut() {
+        if !first.contains('/') && !first.contains('\\') {
+            if let Some(resolved) = impromptu_core::plugin::resolve_bare_plugin_exe(first) {
+                *first = resolved.display().to_string();
+            }
+        }
+    }
+    let mut callbacks = manifest.callbacks;
+    callbacks.extend(manifest.events);
+    let mut tables = Vec::new();
+    let mut table_access = Vec::new();
+    for item in manifest.tables {
+        match item {
+            TableItem::Decl(d) => tables.push(d),
+            TableItem::Access(a) => table_access.push(a),
+        }
+    }
+    let mc = manifest.capabilities;
+    let allowed = CapabilitySet::from_strings(mc.allow.iter().map(String::as_str))
+        .unwrap_or_else(|e| panic!("capabilities in {}: {e}", manifest_path.display()));
+    let cwd = manifest.cwd.as_deref().map(|c| root_dir.join(c)).unwrap_or_else(|| root_dir.clone());
+    PluginSpec {
+        name,
+        version: manifest.version,
+        description: manifest.description,
+        scope: manifest.scope,
+        kind: manifest.kind,
+        default_enabled: manifest.default_enabled,
+        pinned: manifest.pinned,
+        rpc_version: manifest.rpc_version.unwrap_or(CORE_PLUGIN_RPC_VERSION),
+        contracts: manifest.contracts,
+        root_dir,
+        cmd,
+        cwd,
+        env: manifest.env,
+        handshake: manifest.handshake,
+        handshake_timeout_ms: manifest.handshake_timeout_ms,
+        allowed,
+        allow_in_subagent: mc.allow_in_subagent,
+        emit_allow: mc.emit_allow,
+        requires: manifest.requires,
+        emit_schemes: manifest.emit_schemes,
+        isolated_edge_kinds: manifest.isolated_edge_kinds,
+        consumes: manifest.consumes,
+        emits: manifest.emits,
+        lifecycle_emits: manifest.lifecycle_emits,
+        event_schemas: manifest.event_schemas,
+        state_keys: manifest.state_keys,
+        tables_allow: mc.tables_allow,
+        read_tables: mc.read_tables,
+        write_tables: mc.write_tables,
+        tools: manifest.tools,
+        callbacks,
+        widgets: manifest.widgets,
+        commands: manifest.commands,
+        objects: manifest.objects,
+        tables,
+        table_access,
+        models: manifest.models,
+        groups: manifest.groups,
+        config_schema: manifest.config_schema,
+        setup: manifest.setup,
+        ..PluginSpec::default()
+    }
+}
+
+struct AttachedBackendTestBridge(Arc<dyn impromptu_core::state::StoreBackend>);
+
+impl impromptu_core::plugin::PluginStoreBridge for AttachedBackendTestBridge {
+    fn ensure_tables(
+        &self,
+        _plugin: &str,
+        _tables: &[impromptu_core::plugin::TableDecl],
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn call_rpc(
+        &self,
+        plugin: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, impromptu_core::rpc::RpcError> {
+        use impromptu_core::rpc::{RpcError, RpcErrorCode};
+        use impromptu_core::state::{
+            BridgeCommitParams, BridgeEnsureTableParams, BridgeReadParams,
+            BridgeTryReadTableParams, BridgeTryReadTableResult, BRIDGE_METHOD_STORE_COMMIT,
+            BRIDGE_METHOD_STORE_ENSURE_TABLE, BRIDGE_METHOD_STORE_READ,
+            BRIDGE_METHOD_STORE_TRY_READ_TABLE,
+        };
+        let invalid = |e: serde_json::Error| RpcError::new(RpcErrorCode::InvalidParams, e.to_string());
+        let internal = |e: String| RpcError::new(RpcErrorCode::InternalError, e);
+        match method {
+            BRIDGE_METHOD_STORE_READ => {
+                let p: BridgeReadParams = serde_json::from_value(params).map_err(invalid)?;
+                let res = self.0.read(p.req).map_err(internal)?;
+                serde_json::to_value(res).map_err(|e| internal(e.to_string()))
+            }
+            BRIDGE_METHOD_STORE_TRY_READ_TABLE => {
+                let p: BridgeTryReadTableParams = serde_json::from_value(params).map_err(invalid)?;
+                let result = self.0.try_read_table_spec(&p.spec, p.req).map_err(internal)?;
+                serde_json::to_value(BridgeTryReadTableResult { result })
+                    .map_err(|e| internal(e.to_string()))
+            }
+            BRIDGE_METHOD_STORE_ENSURE_TABLE => {
+                let p: BridgeEnsureTableParams = serde_json::from_value(params).map_err(invalid)?;
+                self.0.ensure_table_spec(&p.spec).map_err(internal)?;
+                Ok(json!({ "ok": true }))
+            }
+            BRIDGE_METHOD_STORE_COMMIT => {
+                let p: BridgeCommitParams = serde_json::from_value(params).map_err(invalid)?;
+                let caller = format!("agent:plugin.{plugin}");
+                let meta = impromptu_core::state::CommitMeta {
+                    client_op_id: p.client_op_id,
+                    ..Default::default()
+                };
+                let res = self
+                    .0
+                    .commit_with_meta(&caller, &p.preconditions, &p.ops, &meta)
+                    .map_err(|e| internal(e.to_string()))?;
+                serde_json::to_value(res).map_err(|e| internal(e.to_string()))
+            }
+            other => Err(RpcError::new(
+                RpcErrorCode::MethodNotFound,
+                format!("unsupported test bridge method '{other}'"),
+            )),
+        }
+    }
+
+    fn publish_descriptors(
+        &self,
+        _plugin: &str,
+        _widgets: &[impromptu_core::plugin::WidgetDescriptor],
+        _layouts: &[impromptu_core::plugin::LayoutDescriptor],
+    ) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 pub async fn attach_skills_oop_for_test(ctx: &mut Context, cfg_p: Option<&Path>) {
     let manifest = find_plugin_manifest("skills");
-    let mut specs = load_plugins_from_roots(&[manifest.parent().unwrap().to_path_buf()]).unwrap();
-    let mut spec = specs.pop().expect("skills plugin.toml");
+    let mut spec = load_test_plugin_spec(&manifest);
     spec.allowed.0.insert(Capability::EventsBlocking);
     spec.allowed.0.insert(Capability::EventsObserve);
+    spec.allowed.0.insert(Capability::Tables);
+    spec.allowed.0.insert(Capability::GraphRead);
     spec.allow_in_subagent = true;
     let mut env = std::collections::BTreeMap::new();
     if let Some(p) = cfg_p {
@@ -166,6 +456,7 @@ pub async fn attach_skills_oop_for_test(ctx: &mut Context, cfg_p: Option<&Path>)
     }
     if let Some(sp) = ctx.trusted().get("store_path").and_then(Value::as_str) {
         env.insert("IMP_STORE_PATH".into(), sp.to_string());
+        spec.host.store_target = Some(sp.to_string());
     }
     if let Some(pr) = ctx.trusted().get("principal").and_then(Value::as_str) {
         env.insert("IMP_PRINCIPAL".into(), pr.to_string());
@@ -173,7 +464,28 @@ pub async fn attach_skills_oop_for_test(ctx: &mut Context, cfg_p: Option<&Path>)
     if let Some(r) = ctx.trusted().get("role").and_then(Value::as_str) {
         env.insert("IMP_ROLE".into(), r.to_string());
     }
+    let bridge_be = ctx
+        .extensions
+        .get::<impromptu_core::state::AttachedBackend>()
+        .map(|att| Arc::clone(&att.backend))
+        .or_else(|| {
+            let host = ctx
+                .extensions
+                .get::<Arc<dyn impromptu_core::state::PluginStoreHost>>()?;
+            let raw = spec.host.store_target.as_deref()?;
+            let target = if impromptu_core::state::is_memory_target(raw) {
+                impromptu_core::state::StoreTarget::Memory
+            } else if impromptu_core::state::parse_store_uri_scheme(raw).is_some() {
+                impromptu_core::state::StoreTarget::Uri(raw.to_string())
+            } else {
+                impromptu_core::state::StoreTarget::Sqlite(PathBuf::from(raw))
+            };
+            host.open_from_config(&target, cfg_p).ok()
+        });
     let mut oop = ExecPlugins::from_specs(vec![spec]).with_extra_env(env);
+    if let Some(be) = bridge_be {
+        oop = oop.with_store_bridge(Arc::new(AttachedBackendTestBridge(be)));
+    }
     oop.prepare().await.unwrap();
     oop.register(ctx);
 }

@@ -282,6 +282,7 @@ public enum ZoneARequest: Equatable, Sendable {
     )
     case instanceOpen(pairingId: String, mode: InstanceOpenMode, route: InstanceRoute?)
     case instanceDisconnect(pairingId: String)
+    case instanceSetPushMode(pairingId: String, mode: PushMode?)
     case authOpenSSO(baseURL: NormalizedServerURL, pairingId: String?, oidc: Bool)
     case systemOpenExternal(url: URL)
     case systemReportIssue(pairingId: String?, baseURL: String?, summary: String)
@@ -478,6 +479,22 @@ public enum ZoneARequest: Equatable, Sendable {
             }
             return .uiBundleSetPinned(pinned: pinned)
 
+        case "instance.setPushMode":
+            guard let rawId = args["pairingId"]?.stringValue,
+                  let parsed = Identifiers.parsePairingId(rawId) else {
+                throw BridgeError.invalidArguments("instance.setPushMode requires a UUIDv4 pairingId")
+            }
+            guard let rawMode = args["mode"]?.stringValue else {
+                throw BridgeError.invalidArguments("instance.setPushMode requires mode")
+            }
+            if rawMode == "off" {
+                return .instanceSetPushMode(pairingId: parsed.canonical, mode: nil)
+            }
+            guard let mode = PushMode(rawValue: rawMode) else {
+                throw BridgeError.invalidArguments("instance.setPushMode mode must be 'e2ee', 'wake', or 'off'")
+            }
+            return .instanceSetPushMode(pairingId: parsed.canonical, mode: mode)
+
         case "uiBundle.reset":
             return .uiBundleReset
 
@@ -493,6 +510,7 @@ public enum ZoneANativeEvent: Equatable, Sendable {
     case instanceFallback(pairingId: String, reason: String, registry: InstanceRegistry)
     case pairURI(uri: String)
     case deepLink(instanceId: String, route: InstanceRoute)
+    case pairingDeepLink(pairingId: String, instanceId: String, route: InstanceRoute)
     case demoExited
     case uiBundleUpdated(status: UIBundleStatus)
     case hostConstraints(HostConstraints)
@@ -520,6 +538,13 @@ public enum ZoneANativeEvent: Equatable, Sendable {
         case let .deepLink(instanceId, route):
             return .object([
                 "type": .string("deep_link"),
+                "instanceId": .string(instanceId),
+                "route": route.toJSONValue(),
+            ])
+        case let .pairingDeepLink(pairingId, instanceId, route):
+            return .object([
+                "type": .string("deep_link"),
+                "pairingId": .string(pairingId.lowercased()),
                 "instanceId": .string(instanceId),
                 "route": route.toJSONValue(),
             ])
@@ -685,6 +710,12 @@ public enum ImpHostRequest: Equatable, Sendable {
     case offlineReportShellState(status: ShellStateStatus, uiVersion: String?, reason: ShellStateReason?, bootGeneration: UInt64? = nil)
     case offlineReportQueuedCount(count: Int)
     case offlineClearShellCache
+    case backgroundSetBadge(count: Int)
+    case backgroundClearBadge
+    case backgroundDrainStagedDeltas
+    case backgroundClearStagedDeltas(storeId: String? = nil)
+    case backgroundHandoffOutbox(items: [BackgroundOutboxHandoff])
+    case backgroundDrainOutboxReceipts
     case openExternal(url: URL)
     case openInstanceSwitcher
 
@@ -707,6 +738,13 @@ public enum ImpHostRequest: Equatable, Sendable {
     public var requiresOnline: Bool {
         if case .offlineClearShellCache = self { return true }
         return false
+    }
+
+    public var maxReplyBytes: Int {
+        if case .backgroundDrainStagedDeltas = self {
+            return ImpromptuConstants.maxStagedDeltaReplyBytes
+        }
+        return ImpromptuConstants.maxEnvelopeBytes
     }
 
     public static func decode(
@@ -828,6 +866,53 @@ public enum ImpHostRequest: Equatable, Sendable {
             return .offlineReportQueuedCount(count: clamped)
         case "offline.clearShellCache":
             return .offlineClearShellCache
+        case "background.setBadge":
+            guard Self.hasAnyBackgroundCapability(capabilities, isDemoContext: isDemoContext) else {
+                throw BridgeError.unknownOp(envelope.op)
+            }
+            guard let rawCount = args["count"]?.finiteDoubleValue else {
+                throw BridgeError.invalidArguments("background.setBadge count must be a finite number")
+            }
+            let clamped = Int(min(max(rawCount.rounded(.towardZero), 0), Double(ImpromptuConstants.maxBadgeCount)))
+            return .backgroundSetBadge(count: clamped)
+        case "background.clearBadge":
+            guard Self.hasAnyBackgroundCapability(capabilities, isDemoContext: isDemoContext) else {
+                throw BridgeError.unknownOp(envelope.op)
+            }
+            return .backgroundClearBadge
+        case "background.drainStagedDeltas":
+            guard !isDemoContext,
+                  capabilities.contains("background.delta_v1") || capabilities.contains("background.v1") else {
+                throw BridgeError.unknownOp(envelope.op)
+            }
+            return .backgroundDrainStagedDeltas
+        case "background.clearStagedDeltas":
+            guard !isDemoContext,
+                  capabilities.contains("background.delta_v1") || capabilities.contains("background.v1") else {
+                throw BridgeError.unknownOp(envelope.op)
+            }
+            let storeId = try optionalString(args, key: "storeId", maxChars: 64)
+            if let storeId, !Identifiers.isValidSpaceId(storeId) {
+                throw BridgeError.invalidArguments("background.clearStagedDeltas storeId is invalid")
+            }
+            return .backgroundClearStagedDeltas(storeId: storeId)
+        case "background.handoffOutbox":
+            guard !isDemoContext,
+                  capabilities.contains("background.outbox_v1") || capabilities.contains("background.v1") else {
+                throw BridgeError.unknownOp(envelope.op)
+            }
+            guard let rawItems = args["items"]?.arrayValue,
+                  rawItems.count <= ImpromptuConstants.maxOutboxItems else {
+                throw BridgeError.invalidArguments("background.handoffOutbox items must be an array of at most \(ImpromptuConstants.maxOutboxItems) entries")
+            }
+            let parsed = try rawItems.map { try BackgroundOutboxHandoff.fromBridgeJSON($0) }
+            return .backgroundHandoffOutbox(items: parsed)
+        case "background.drainOutboxReceipts":
+            guard !isDemoContext,
+                  capabilities.contains("background.outbox_v1") || capabilities.contains("background.v1") else {
+                throw BridgeError.unknownOp(envelope.op)
+            }
+            return .backgroundDrainOutboxReceipts
         case "openExternal":
             guard let rawURL = args["url"]?.stringValue,
                   let url = NormalizedServerURL.validateExternalURL(rawURL) else {
@@ -849,6 +934,14 @@ public enum ImpHostRequest: Equatable, Sendable {
             }
             throw BridgeError.unknownOp(envelope.op)
         }
+    }
+
+    static func hasAnyBackgroundCapability(_ capabilities: [String], isDemoContext: Bool) -> Bool {
+        !isDemoContext && (
+            capabilities.contains("background.v1")
+                || capabilities.contains("background.delta_v1")
+                || capabilities.contains("background.outbox_v1")
+        )
     }
 
     private static func optionalString(_ args: [String: JSONValue], key: String, maxChars: Int) throws -> String? {
@@ -928,6 +1021,7 @@ public struct ImpHostGate: Sendable {
 /// subresource-error `WKUserScript` sources (`.atDocumentStart`, `forMainFrameOnly: true`).
 public enum ImpHostScripts {
     private static let liveActivityHostSlot = "/* __IMP_HOST_LIVE_ACTIVITY__ */"
+    private static let backgroundHostSlot = "/* __IMP_HOST_BACKGROUND__ */"
     private static let initialConstraintsSlot = "/* __IMP_HOST_INITIAL_CONSTRAINTS__ */ null"
 
     public static func makeBootstrapScript(
@@ -941,7 +1035,7 @@ public enum ImpHostScripts {
         isDemoContext: Bool = false,
         initialConstraints: HostConstraints = .none
     ) -> String {
-        let base = makeBaseBootstrapScript(
+        var base = makeBaseBootstrapScript(
             pairedServer: pairedServer,
             eventChannel: eventChannel,
             eventToken: eventToken,
@@ -954,6 +1048,9 @@ public enum ImpHostScripts {
             of: initialConstraintsSlot,
             with: jsonLiteral(initialConstraints.toJSONValue())
         )
+        if ImpHostRequest.hasAnyBackgroundCapability(capabilities, isDemoContext: isDemoContext) {
+            base = base.replacingOccurrences(of: backgroundHostSlot, with: makeBackgroundPropertySnippet())
+        }
         guard capabilities.contains(LiveActivityBridgeContract.capability) else {
             return base
         }
@@ -966,6 +1063,39 @@ public enum ImpHostScripts {
             .map { idx, line in idx == 0 ? String(line) : "    " + line }
             .joined(separator: "\n")
         return base.replacingOccurrences(of: liveActivityHostSlot, with: indented)
+    }
+
+    private static func makeBackgroundPropertySnippet() -> String {
+        """
+        background: freeze({
+              setBadge: (count) => {
+                if (typeof count !== 'number' || !Number.isFinite(count)) return Promise.resolve(false);
+                const clamped = Math.min(999999, Math.max(0, Math.trunc(count)));
+                return call('background.setBadge', { count: clamped }).then((r) => Boolean(r && r.ok));
+              },
+              clearBadge: () => call('background.clearBadge', {}).then((r) => Boolean(r && r.ok)),
+              drainStagedDeltas: () => {
+                if (!capSet.has('background.delta_v1') && !capSet.has('background.v1')) return Promise.resolve(freeze([]));
+                return call('background.drainStagedDeltas', {}).then((r) => (r && Array.isArray(r.deltas) ? freeze(r.deltas) : freeze([])));
+              },
+              onStagedDelta: (fn) => subscribe(listeners.stagedDelta, fn, false),
+              handoffOutbox: (items) => {
+                if (!capSet.has('background.outbox_v1') && !capSet.has('background.v1')) return Promise.resolve(false);
+                if (!Array.isArray(items) || items.length === 0) return Promise.resolve(false);
+                return call('background.handoffOutbox', { items: items.slice(0, 100) }).then((r) => Boolean(r && r.accepted));
+              },
+              drainOutboxReceipts: () => {
+                if (!capSet.has('background.outbox_v1') && !capSet.has('background.v1')) return Promise.resolve(freeze([]));
+                return call('background.drainOutboxReceipts', {}).then((r) => (r && Array.isArray(r.receipts) ? freeze(r.receipts) : freeze([])));
+              },
+              onOutboxReceipts: (fn) => subscribe(listeners.outboxReceipts, fn, false),
+              clearStagedDeltas: (storeId) => {
+                if (!capSet.has('background.delta_v1') && !capSet.has('background.v1')) return Promise.resolve();
+                const args = storeId === undefined || storeId === null ? {} : { storeId };
+                return call('background.clearStagedDeltas', args).then(() => undefined);
+              },
+            }),
+        """
     }
 
     private static func makeBaseBootstrapScript(
@@ -1017,6 +1147,9 @@ public enum ImpHostScripts {
           if (
             lowerRel === '/widget_frame' ||
             lowerRel.startsWith('/widget_frame/') ||
+            lowerRel === '/imp-frame.html' ||
+            lowerRel === '/frame' ||
+            lowerRel.startsWith('/frame/') ||
             lowerRel === '/api/frame' ||
             lowerRel.startsWith('/api/frame/')
           ) {
@@ -1155,17 +1288,25 @@ public enum ImpHostScripts {
             insets: new Set(),
             constraints: new Set(),
             share: new Set(),
+            stagedDelta: new Set(),
+            outboxReceipts: new Set(),
           };
           const pendingDeepLinks = [];
           const IS_DEMO_CONTEXT = \(isDemoContext ? "true" : "false");
+          const SPACE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+          function isValidSpaceId(value) {
+            return typeof value === 'string' && value !== 'all' && SPACE_ID_RE.test(value);
+          }
           let shellReportedReady = !capSet.has('offline.shell_warm_v1');
           let pendingNeedsYou = false;
+          let pendingNeedsYouStore = null;
 
-          function applyNeedsYouInboxRoute() {
+          function applyNeedsYouInboxRoute(store) {
             try {
               const hist = window.history;
               if (!hist || typeof hist.pushState !== 'function' || typeof URLSearchParams !== 'function') return;
               const next = new URLSearchParams();
+              if (isValidSpaceId(store)) next.set('store', store);
               next.set('view', 'tasks');
               next.set('tab', 'global');
               next.set('filter', 'needs_you');
@@ -1189,6 +1330,7 @@ public enum ImpHostScripts {
             const status = rawArgs && typeof rawArgs === 'object' ? rawArgs.status : null;
             if (status === 'failed') {
               pendingNeedsYou = false;
+              pendingNeedsYouStore = null;
               return;
             }
             if (status !== 'ready') return;
@@ -1200,8 +1342,10 @@ public enum ImpHostScripts {
               // deep link clears `pendingNeedsYou` first.
               const flush = () => {
                 if (!pendingNeedsYou) return;
+                const store = pendingNeedsYouStore;
                 pendingNeedsYou = false;
-                applyNeedsYouInboxRoute();
+                pendingNeedsYouStore = null;
+                applyNeedsYouInboxRoute(store);
               };
               if (typeof setTimeout === 'function') setTimeout(flush, 0);
               else Promise.resolve().then(() => Promise.resolve().then(() => Promise.resolve().then(flush)));
@@ -1476,6 +1620,11 @@ public enum ImpHostScripts {
             } else if (kind === 'network') {
               emit(listeners.network, Boolean(payload && payload.online), true);
             } else if (kind === 'deepLink' && payload && typeof payload.view === 'string') {
+              let rawStore = null;
+              if (payload.store !== undefined && payload.store !== null) {
+                if (!isValidSpaceId(payload.store)) return;
+                rawStore = payload.store;
+              }
               const rawView = payload.view.trim();
               const rawChannel = typeof payload.channel === 'string' ? payload.channel.trim() : '';
               const rawThread = typeof payload.thread === 'string' ? payload.thread.trim() : '';
@@ -1485,13 +1634,19 @@ public enum ImpHostScripts {
                 // where pre-`markReady()` buffering would fall back to the default `chat` page.
                 if (shellReportedReady) {
                   pendingNeedsYou = false;
-                  applyNeedsYouInboxRoute();
+                  pendingNeedsYouStore = null;
+                  applyNeedsYouInboxRoute(rawStore);
                 } else {
                   pendingNeedsYou = true;
+                  pendingNeedsYouStore = rawStore;
                 }
               } else {
                 pendingNeedsYou = false;
+                pendingNeedsYouStore = null;
                 const route = rawView === 'needs_you' ? { view: 'chat' } : { view: rawView };
+                if (rawStore !== null) {
+                  route.store = rawStore;
+                }
                 if (rawChannel.length > 0 && !(rawView === 'needs_you' && rawChannel.toLowerCase() === 'main')) {
                   route.channel = rawView === 'needs_you' ? rawChannel : payload.channel;
                 }
@@ -1516,6 +1671,10 @@ public enum ImpHostScripts {
               emit(listeners.constraints, currentConstraints, true);
             } else if (kind === 'share' && payload && typeof payload === 'object') {
               emit(listeners.share, freeze(Object.assign({}, payload)), true);
+            } else if (kind === 'stagedDelta' && !IS_DEMO_CONTEXT && (capSet.has('background.delta_v1') || capSet.has('background.v1')) && payload && typeof payload === 'object' && !Array.isArray(payload)) {
+              emit(listeners.stagedDelta, freeze(Object.assign({}, payload)), true);
+            } else if (kind === 'outboxReceipts' && !IS_DEMO_CONTEXT && (capSet.has('background.outbox_v1') || capSet.has('background.v1')) && Array.isArray(payload)) {
+              emit(listeners.outboxReceipts, freeze(payload.slice()), true);
             } else if (kind === 'memoryWarning') {
               emit(listeners.memoryWarning, undefined, false);
             } else if (kind === 'disarmOfflineGuard') {
@@ -1737,7 +1896,12 @@ public enum ImpHostScripts {
                     const es = reflectConstruct(Target, argList, newTarget);
                     try {
                       const rel = argList.length > 0 ? sameOriginRelPath(argList[0]) : null;
-                      if (rel === '/api/events' || rel === '/api/v1/events') {
+                      if (
+                        rel !== null &&
+                        (rel === '/api/events' ||
+                          rel === '/api/v1/events' ||
+                          /^\\/stores\\/[a-z0-9][a-z0-9_-]{0,31}\\/api\\/v1\\/events$/.test(rel))
+                      ) {
                         listenSafe(es, 'open', () => { lastLiveSummaryKey = ''; });
                         listenSafe(es, 'chrome_summary', (ev) => {
                           let rawData;
@@ -1826,6 +1990,7 @@ public enum ImpHostScripts {
               },
               clearShellCache: () => call('offline.clearShellCache', {}).then(() => undefined),
             }),
+            /* __IMP_HOST_BACKGROUND__ */
             openExternal: (url) => call('openExternal', { url }).then((r) => Boolean(r && r.opened)),
             openInstanceSwitcher: () => { call('openInstanceSwitcher', {}).catch(() => {}); },
           });

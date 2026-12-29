@@ -1,209 +1,194 @@
-//! Shared Store and UI server test helpers across `impromptu_ui` integration test crates.
+//! Shared `StaticUiHost`, Store, and fail-closed Chrome CDP helpers for `impromptu_ui` tests.
 
-use agent_test_common::http::raw_http;
-use impromptu_store::{Caller, Store};
-use impromptu_swarm::{Actor, ActorUpsertReq};
-use impromptu_ui::{start_server, ServerConfig, ServerHandle};
+use agent_test_common::http::{raw_http, HttpReply};
+use axum::body::Bytes;
+use impromptu_store::{
+    Caller, CommitError, CommitMeta, CommitOp, CommitResult, Node, Precondition, Store,
+    OMITTED_ACTOR,
+};
+use impromptu_ui::asset_pack::embedded_asset_manifest;
+use impromptu_ui::frame::FrameStateStore;
+use impromptu_ui::static_host::{StaticUiConfig, StaticUiHost};
+use impromptu_ui::EmbeddedPluginAssetPack;
+#[allow(unused_imports)]
 pub use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tempfile::TempDir;
+use tokio::net::TcpListener;
 
-fn find_plugins_tape_under(dir: &Path, depth: usize) -> Option<PathBuf> {
-    let cand = dir.join("plugins/tape");
-    if cand.join("plugin.toml").is_file() {
-        return Some(cand);
-    }
-    if depth == 0 {
-        return None;
-    }
-    for ent in std::fs::read_dir(dir).ok()?.flatten() {
-        let p = ent.path();
-        if p.is_dir() {
-            if let Some(found) = find_plugins_tape_under(&p, depth - 1) {
-                return Some(found);
-            }
+pub fn header_value<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
+    headers.lines().find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        k.trim().eq_ignore_ascii_case(name).then(|| v.trim())
+    })
+}
+
+pub fn open_store(name: &str) -> (TempDir, PathBuf, Store) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join(name);
+    let store = impromptu_store::open_store_path(&path).expect("open store");
+    (dir, path, store)
+}
+
+/// ACL-enforcing [`FrameStateStore`] adapter over [`impromptu_store::Store`] for tests.
+pub struct TestFrameStore<'a>(pub &'a Store);
+
+impl FrameStateStore for TestFrameStore<'_> {
+    fn read_node_for_caller(&self, caller: &Caller, id: &str) -> Option<Node> {
+        let principal = caller.principal.trim();
+        if principal.is_empty() || principal == OMITTED_ACTOR {
+            return None;
+        }
+        let backend = self.0.backend();
+        let multi_user = self.0.is_multi_user().ok()?
+            || impromptu_store::backend::store_members_is_populated(backend.as_ref()).ok()?;
+        let decl_authz = self.0.declarative_policy_read_authorizer().unwrap_or_else(|| {
+            Arc::new(impromptu_store::DeclarativePolicyEngine::new()).read_authorizer()
+        });
+        let ext_authz = self
+            .0
+            .hooks_context_snapshot()
+            .and_then(|c| c.extensions.get::<impromptu_store::ReadAuthorizerHandle>())
+            .map(|h| Arc::clone(h.as_arc()));
+        let policy = impromptu_store::SessionReadPolicy::Principal {
+            bound: principal.to_string(),
+            is_human: impromptu_store::is_human_principal(principal),
+            restricted_tables: BTreeSet::new(),
+            multi_user,
+            authorizer: Some(impromptu_store::ReadAuthorizerHandle::new(
+                impromptu_store::pipeline::compose_read_authorizers(ext_authz, decl_authz),
+            )),
+        };
+        match policy.execute_read(
+            backend.as_ref(),
+            impromptu_store::StoreRead::Node { id: id.to_string() },
+        ) {
+            Ok(impromptu_store::StoreReadResult::Node(Some(node))) if !node.deleted => Some(node),
+            _ => None,
         }
     }
-    None
+
+    fn commit_with_meta(
+        &self,
+        caller: &Caller,
+        preconditions: &[Precondition],
+        ops: &[CommitOp],
+        meta: CommitMeta,
+    ) -> Result<CommitResult, CommitError> {
+        self.0.commit_with_meta(caller, preconditions, ops, meta)
+    }
 }
 
-#[allow(dead_code)]
-pub fn tape_plugin_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("TEST_SRCDIR") {
-        if let Some(found) = find_plugins_tape_under(&PathBuf::from(dir), 5) {
-            return found;
-        }
-    }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../plugins/tape")
-}
-
-#[allow(dead_code)]
-pub fn with_tape_plugin(mut cfg: ServerConfig) -> ServerConfig {
-    let dir = tape_plugin_dir();
-    if !cfg.plugin_roots.contains(&dir) {
-        cfg.plugin_roots.push(dir);
-    }
-    cfg
-}
-
-#[allow(dead_code)]
-pub fn with_builtin_tape_plugin(mut cfg: ServerConfig) -> ServerConfig {
-    let dir = tape_plugin_dir();
-    if !cfg.builtin_plugin_roots.contains(&dir) {
-        cfg.builtin_plugin_roots.push(dir);
-    }
-    cfg
-}
-
-fn find_file_under(dir: &Path, name: &str, depth: usize) -> Option<PathBuf> {
-    let cand = dir.join(name);
-    if cand.is_file() {
-        return Some(cand);
-    }
-    if depth == 0 {
-        return None;
-    }
-    for ent in std::fs::read_dir(dir).ok()?.flatten() {
-        let p = ent.path();
-        if p.is_dir() {
-            if let Some(found) = find_file_under(&p, name, depth - 1) {
-                return Some(found);
-            }
-        }
-    }
-    None
-}
-
-fn find_plugin_dir_under(dir: &Path, plugin_name: &str, depth: usize) -> Option<PathBuf> {
-    let cand = dir.join("plugins").join(plugin_name);
-    if cand.join("plugin.toml").is_file() {
-        return Some(cand);
-    }
-    if depth == 0 {
-        return None;
-    }
-    for ent in std::fs::read_dir(dir).ok()?.flatten() {
-        let p = ent.path();
-        if p.is_dir() {
-            if let Some(found) = find_plugin_dir_under(&p, plugin_name, depth - 1) {
-                return Some(found);
-            }
-        }
-    }
-    None
-}
-
-#[allow(dead_code)]
-pub fn with_flywheel_plugin(staging_dir: &Path, mut cfg: ServerConfig) -> ServerConfig {
-    let fw_src_dir = std::env::var_os("TEST_SRCDIR")
-        .and_then(|d| find_plugin_dir_under(&PathBuf::from(d), "flywheel", 5))
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../plugins/flywheel"));
-    let exe_dir = std::env::current_exe().ok().and_then(|p| {
-        p.ancestors()
-            .skip(1)
-            .take(6)
-            .map(|d| d.join("impromptu-flywheel"))
-            .find(|c| c.is_file())
-    });
-    let bin = option_env!("CARGO_BIN_EXE_impromptu-flywheel")
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
-        .or_else(|| exe_dir.filter(|p| p.is_file()))
-        .or_else(|| {
-            std::env::var_os("TEST_SRCDIR")
-                .and_then(|d| find_file_under(&PathBuf::from(d), "impromptu-flywheel", 6))
-        })
-        .unwrap_or_else(|| fw_src_dir.join("impromptu-flywheel"));
-    let out_dir = staging_dir.join("flywheel-plugin");
-    std::fs::create_dir_all(&out_dir).expect("mkdir flywheel-plugin");
-    let raw_toml =
-        std::fs::read_to_string(fw_src_dir.join("plugin.toml")).expect("read flywheel plugin.toml");
-    let abs_bin = std::fs::canonicalize(&bin).unwrap_or(bin);
-    let patched = raw_toml.replace(
-        "cmd = [\"impromptu-flywheel\"]",
-        &format!(
-            "cmd = [{}]",
-            serde_json::to_string(&abs_bin.to_string_lossy()).unwrap()
-        ),
-    );
-    std::fs::write(out_dir.join("plugin.toml"), patched).expect("write test flywheel/plugin.toml");
-    if !cfg.plugin_roots.contains(&out_dir) {
-        cfg.plugin_roots.push(out_dir);
-    }
-    cfg
-}
-
-pub fn open_store(db: &str) -> (TempDir, PathBuf, Store) {
-    impromptu_ui::register_ui_assets!(impromptu_ui_assets);
-    let t = tempfile::tempdir().unwrap();
-    let p = t.path().join(db);
-    (t, p.clone(), impromptu_store::open_store_path(&p).unwrap())
-}
-
-pub fn upsert_agent(
-    s: &Store,
-    id: &str,
-    role: &str,
-    w: Option<&str>,
-    sp: Option<Value>,
-    mt: Option<Value>,
-) -> Actor {
-    let clean = id.trim().strip_prefix("agent:").unwrap_or(id.trim());
-    let role_tag = format!("role:{role}");
-    impromptu_swarm::actor_upsert_host_spawn(
-        s,
-        &Caller::new(clean),
-        ActorUpsertReq {
-            id: Some(clean.into()),
-            handles: vec![format!("agent:{clean}"), role_tag.clone()],
-            working_on: w.map(str::to_string),
-            spec: Some(sp.unwrap_or_else(|| json!({}))),
-            meta: Some(mt.unwrap_or_else(|| json!({}))),
-            ..Default::default()
-        },
-        &[role_tag],
+pub fn build_test_shell_html(hash: &str, base_path: &str) -> String {
+    let boot_js = if impromptu_ui_assets::lookup_asset("ui/shell_boot.js").is_some() {
+        "ui/shell_boot.js"
+    } else {
+        "ui/boot.js"
+    };
+    format!(
+        "<!doctype html>\n\
+<html lang=\"en\" data-theme=\"terminal-one-dark\" data-scheme=\"dark\">\n\
+<head>\n\
+  <meta charset=\"utf-8\">\n\
+  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content\">\n\
+  <meta name=\"imp-asset-manifest\" content=\"{hash}\">\n\
+  <meta name=\"imp-static-shell\" content=\"1\">\n\
+  <title>Impromptu</title>\n\
+  <link rel=\"stylesheet\" href=\"{base_path}/assets/{hash}/ui/theme.css\">\n\
+  <link rel=\"stylesheet\" href=\"{base_path}/assets/{hash}/ui/boot.css\">\n\
+  <link rel=\"manifest\" href=\"{base_path}/manifest.webmanifest\">\n\
+</head>\n\
+<body>\n\
+  <div id=\"imp-root\" data-imp-static-ui=\"1\"></div>\n\
+  <script type=\"module\" src=\"{base_path}/assets/{hash}/{boot_js}\"></script>\n\
+</body>\n\
+</html>\n"
     )
-    .unwrap()
 }
 
-pub struct Ui {
-    pub _tmp: TempDir,
+/// Running loopback [`StaticUiHost`] backed by embedded `impromptu_ui_assets`.
+pub struct StaticUi {
     pub addr: SocketAddr,
-    pub srv: ServerHandle,
+    pub hash: String,
+    pub ui_version: String,
+    task: tokio::task::JoinHandle<()>,
 }
 
-impl Ui {
-    pub async fn start_seeded(
-        name: &str,
-        seed: impl FnOnce(&Store, &Path),
-        f: impl FnOnce(ServerConfig) -> ServerConfig,
-    ) -> (Self, PathBuf, Store) {
-        let (_tmp, db, store) = open_store(name);
-        seed(&store, &db);
-        let mut cfg = ServerConfig::new(&db);
-        cfg.port = 0;
-        let srv = start_server(f(cfg)).await.unwrap();
-        let addr = srv.addr();
-        (Self { _tmp, addr, srv }, db, store)
+impl StaticUi {
+    pub async fn start() -> Self {
+        Self::start_with(|_| {}, Vec::new(), Vec::new()).await
     }
 
-    pub async fn req(&self, m: &str, p: &str, b: Option<&str>, want: u16) -> Value {
-        let orig = format!("http://127.0.0.1:{}", self.addr.port());
-        let mut hs = Vec::new();
-        if !matches!(m, "GET" | "HEAD") {
-            hs.push(("Origin", orig.as_str()));
+    pub async fn start_with(
+        configure: impl FnOnce(&mut StaticUiConfig),
+        packs: Vec<EmbeddedPluginAssetPack>,
+        disabled: Vec<String>,
+    ) -> Self {
+        impromptu_ui::register_ui_assets!(impromptu_ui_assets);
+        let manifest = embedded_asset_manifest();
+        let hash = manifest.asset_manifest_hash.clone();
+        let ui_version = manifest.ui_version.clone();
+        let mut cfg = StaticUiConfig {
+            ui_version: ui_version.clone(),
+            asset_manifest_hash: hash.clone(),
+            ..StaticUiConfig::default()
+        };
+        configure(&mut cfg);
+        let shell = Bytes::from(build_test_shell_html(&hash, &cfg.base_path));
+        let mut builder = StaticUiHost::builder(cfg)
+            .embedded_asset("index.html", shell.clone())
+            .embedded_asset("shell.html", shell)
+            .embedded_asset("sw.js", Bytes::from_static(impromptu_ui_assets::SW_JS))
+            .embedded_plugin_packs(packs)
+            .disabled_plugins(disabled);
+        for idx in 0..impromptu_ui_assets::asset_count() {
+            if let Some((path, bytes)) = impromptu_ui_assets::asset_at(idx) {
+                builder = builder
+                    .embedded_asset(format!("assets/{hash}/{path}"), Bytes::from_static(bytes))
+                    .embedded_asset(format!("assets/{path}"), Bytes::from_static(bytes));
+            }
         }
-        if b.is_some() {
-            hs.push(("Content-Type", "application/json"));
-        }
-        let r = raw_http(self.addr, m, p, &hs, b).await;
-        assert_eq!(r.status, want, "{m} {p}: {}", r.body());
-        serde_json::from_slice(&r.bytes).unwrap()
+        let host = builder.build().expect("build StaticUiHost");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
+        let addr = listener.local_addr().expect("local_addr");
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                host.router().into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+        Self { addr, hash, ui_version, task }
     }
 
-    pub async fn end(self) {
-        self.srv.shutdown().await;
+    pub async fn http(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<&str>,
+    ) -> HttpReply {
+        raw_http(self.addr, method, path, headers, body).await
+    }
+
+    pub async fn get_json(&self, path: &str, expected: u16) -> Value {
+        let r = self.http("GET", path, &[], None).await;
+        assert_eq!(r.status, expected, "GET {path}: {}", r.body());
+        serde_json::from_str(r.body()).unwrap_or_else(|e| panic!("GET {path} JSON ({e}): {}", r.body()))
+    }
+
+    pub async fn end(mut self) {
+        self.task.abort();
+        let _ = (&mut self.task).await;
+    }
+}
+
+impl Drop for StaticUi {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 

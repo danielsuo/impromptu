@@ -11,7 +11,9 @@ use super::{
 };
 use crate::{is_headless, AgentCli, EngineCommand, EventRouter, DEFAULT_COMMAND_TIMEOUT_SECS};
 use impromptu_core::Context;
-use impromptu_core::config as ic;
+use impromptu_core::pkg::runtime::{
+    trace_id, TRUSTED_CONFIG_PATH, TRUSTED_TIMEOUT_SECS, TRUSTED_TRACE_ID,
+};
 use impromptu_core::plugin::PluginSpec;
 use impromptu_turn::ContextTurnExt;
 use impromptu_services::services::AgentServices;
@@ -101,8 +103,8 @@ pub(crate) fn init_agent_context(
     ctx.set_system_prompt(DEFAULT_AGENT_SYSTEM_PROMPT);
     services.apply_diagnostics(bin, &mut ctx);
     let cmd_timeout = o.timeout.unwrap_or(DEFAULT_COMMAND_TIMEOUT_SECS).max(1);
-    ctx.set_trusted(ic::TRUSTED_TIMEOUT_SECS, cmd_timeout);
-    cfg.map(|p| ctx.set_trusted(ic::TRUSTED_CONFIG_PATH, p.to_string_lossy().as_ref()));
+    ctx.set_trusted(TRUSTED_TIMEOUT_SECS, cmd_timeout);
+    cfg.map(|p| ctx.set_trusted(TRUSTED_CONFIG_PATH, p.to_string_lossy().as_ref()));
     if matches!(cmd, EngineCommand::Emit { stdio: false, .. }) {
         ctx.set_trusted("operator_cli_emit", "true");
     }
@@ -222,14 +224,14 @@ pub(crate) async fn wire_plugins_and_models(
         headless,
         hooks,
     } = opts;
-    if impromptu_core::config::trace_id(&ctx.trusted()).is_none() {
+    if trace_id(&ctx.trusted()).is_none() {
         static NEXT_TRACE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let ts_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);
         let seq = NEXT_TRACE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tid = format!("imp-{}-{ts_ms}-{seq}", std::process::id());
-        ctx.set_trusted(impromptu_core::config::TRUSTED_TRACE_ID, serde_json::json!(tid));
+        ctx.set_trusted(TRUSTED_TRACE_ID, serde_json::json!(tid));
     }
     let bootstrap = build_plugin_bootstrap_and_hello(ctx, cli, bootstrap_opts);
     let has_custom_model_wiring = hooks.model_wiring.is_some();
@@ -256,12 +258,13 @@ pub(crate) async fn wire_plugins_and_models(
     }
     hooks.reg_plugins.into_iter().for_each(|r| r(ctx));
     if let Some(hook) = hooks.model_wiring {
+        let recovered = w.store.as_ref().map(crate::swarm_store_host::recover_host_swarm_store);
         hook(
             ctx,
             &oop_wire.models,
             &services.config.root,
             w.resolved_model.as_deref(),
-            w.store.as_ref(),
+            recovered.as_ref(),
             !headless,
         );
     } else {

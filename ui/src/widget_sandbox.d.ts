@@ -157,6 +157,28 @@ declare module '@imp/components/chip.js' {
   export function defineChip(): void;
 }
 
+declare module '@imp/components/decision_card.js' {
+  export class ImpDecisionCard extends HTMLElement {
+    kind: string;
+    selected: boolean;
+  }
+  export function defineDecisionCard(): typeof ImpDecisionCard;
+  export function normalizeDecisionText(raw: string): string;
+  export function isDuplicateDecisionText(candidate: string, shown: string, exact?: boolean): boolean;
+  export function setDecisionLine(
+    doc: Document,
+    el: HTMLElement,
+    label: string | null | undefined,
+    text: string,
+    opts?: { readonly formatText?: (cleanText: string) => string; readonly labelClass?: string },
+  ): boolean;
+  export function renderDecisionPacket(
+    doc: Document,
+    data: Readonly<Record<string, unknown>>,
+    opts?: Readonly<Record<string, unknown>>,
+  ): HTMLElement;
+}
+
 declare module '@imp/components/icon.js' {
   export class ImpIcon extends HTMLElement { name: string; }
   export function defineIcon(): void;
@@ -195,6 +217,58 @@ declare module '@imp/components/row.js' {
 declare module '@imp/components/section.js' {
   export class ImpSection extends HTMLElement { title: string; open: boolean; }
   export function defineSection(): void;
+}
+
+declare module '@imp/components/swipe_helpers.js' {
+  export type SwipeSide = 'start' | 'end';
+  export type SwipeTier = 'none' | 'short' | 'long';
+  export type SwipeActiveTier = 'short' | 'long';
+  export type SwipeTone = 'accent' | 'ok' | 'warn' | 'danger' | 'neutral';
+  export type SwipeDoor = 'read' | 'two_way' | 'one_way';
+  export interface SwipeAction {
+    readonly id: string;
+    readonly label: string;
+    readonly armedLabel?: string;
+    readonly icon?: string;
+    readonly tone?: SwipeTone;
+    readonly door?: SwipeDoor;
+  }
+  export interface SwipeSideConfig {
+    readonly short?: SwipeAction | null;
+    readonly long?: SwipeAction | null;
+  }
+  export interface RowSwipeConfig {
+    readonly start?: SwipeSideConfig | null;
+    readonly end?: SwipeSideConfig | null;
+  }
+  export interface RowSwipeCommitDetail {
+    readonly row: HTMLElement;
+    readonly side: SwipeSide;
+    readonly tier: SwipeActiveTier;
+    readonly action: SwipeAction;
+    readonly inlineDx: number;
+    readonly reduced: boolean;
+  }
+  export interface RowSwipeOptions {
+    readonly rowSelector: string;
+    readonly surfaceSelector?: string;
+    readonly allowSurfaceSelector?: string;
+    readonly resolveRow: (row: HTMLElement) => RowSwipeConfig | null | undefined;
+    readonly onCommit: (detail: RowSwipeCommitDetail) => void;
+    readonly canStart?: (row: HTMLElement, ev: PointerEvent) => boolean;
+    readonly shortThresholdPx?: number;
+    readonly longThresholdPx?: number;
+    readonly hysteresisPx?: number;
+    readonly clickSuppressMs?: number;
+    readonly signal?: AbortSignal;
+  }
+  export interface RowSwipeHandle {
+    cancel(): void;
+    dispose(): void;
+  }
+  export function computeSwipeLongThreshold(rowWidth?: number, shortPx?: number, hysteresisPx?: number): number;
+  export function resolveSwipeTier(inlineDx: number, opts?: Readonly<Record<string, unknown>>): SwipeTier;
+  export function attachRowSwipe(container: HTMLElement, opts: RowSwipeOptions): RowSwipeHandle;
 }
 
 declare module '@imp/components/sparkline.js' {

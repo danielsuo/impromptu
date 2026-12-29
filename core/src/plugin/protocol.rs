@@ -34,6 +34,10 @@ pub enum Capability {
     Themes,
     #[serde(rename = "tables")]
     Tables,
+    #[serde(rename = "graph.read")]
+    GraphRead,
+    #[serde(rename = "graph.write")]
+    GraphWrite,
     #[serde(rename = "models")]
     Models,
     #[serde(rename = "tools.invoke")]
@@ -53,6 +57,8 @@ impl Capability {
             "layouts" => Ok(Self::Layouts),
             "themes" => Ok(Self::Themes),
             "tables" => Ok(Self::Tables),
+            "graph.read" => Ok(Self::GraphRead),
+            "graph.write" => Ok(Self::GraphWrite),
             "models" => Ok(Self::Models),
             "tools.invoke" => Ok(Self::ToolsInvoke),
             other => Err(format!("unknown plugin capability '{other}'")),
@@ -71,6 +77,8 @@ impl Capability {
             Self::Layouts => "layouts",
             Self::Themes => "themes",
             Self::Tables => "tables",
+            Self::GraphRead => "graph.read",
+            Self::GraphWrite => "graph.write",
             Self::Models => "models",
             Self::ToolsInvoke => "tools.invoke",
         }

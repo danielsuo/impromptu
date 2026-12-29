@@ -1,0 +1,1295 @@
+//! Isolated candidate staging, streamed secret-scrubbed build execution,
+//! SQLite pre-swap backup helper, and ephemeral loopback canary verification (`U3`).
+
+use super::{
+    cleanup_staging_slot_dir, create_staging_slot_dir, ensure_private_dir_strict, now_epoch_ms,
+    read_slot_manifest, validate_run_id, validate_slot_id, write_slot_manifest, SlotManifest,
+    SuperviseLayout,
+};
+use crate::pkg::archive::validate_bundle_rel_path;
+use crate::runtime::{
+    scrub_child_env, scrub_std_child_env, write_file_atomic_mode, ChildProcessGroup,
+};
+use flate2::read::GzDecoder;
+use impromptu_core::pkg::runtime::parse_toml_str;
+use impromptu_core::redact::redact_secrets;
+use impromptu_postgres_store::{
+    backup_postgres_env_file, run_backup, BackupOptions, BackupReport, DEFAULT_BACKUP_KEEP,
+};
+use impromptu_services::auto_update::{
+    current_release_archive_triple, download_and_verify_release_archive, is_valid_executable_header,
+    load_upgrade_config, wait_for_readyz, ReleaseDownloadSpec, UpgradeConfig,
+    DEFAULT_MAX_STAGING_DISK_MB, DEFAULT_RELEASE_BASE_URL, DEFAULT_SIGNING_PUBKEY_PATH,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateStageKind {
+    AcquiringLock,
+    Staging,
+    Building,
+    Canary,
+    BackingUp,
+    Draining,
+    Stopping,
+    Swapping,
+    Restarting,
+    Soaking,
+    RollingBack,
+    Complete,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateStageEvent {
+    pub run_id: String,
+    pub stage: UpdateStageKind,
+    pub message: String,
+    pub timestamp_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_id: Option<String>,
+}
+
+/// Scrubs bearer tokens, API keys, PEM keys, URL credentials, and control bytes
+/// from a streamed build or updater log line (`INV-UPD-07`).
+pub fn scrub_update_log_line(raw: &str) -> String {
+    let single_line: String = raw
+        .chars()
+        .map(|c| match c {
+            '\r' | '\n' => ' ',
+            c if c.is_control() && c != '\t' => ' ',
+            c => c,
+        })
+        .collect();
+    redact_secrets(single_line.trim())
+}
+
+pub(crate) fn emit_stage(
+    tx: Option<&mpsc::UnboundedSender<UpdateStageEvent>>,
+    run_id: &str,
+    stage: UpdateStageKind,
+    slot_id: Option<&str>,
+    raw_message: impl AsRef<str>,
+) {
+    if let Some(sender) = tx {
+        let _ = sender.send(UpdateStageEvent {
+            run_id: run_id.to_string(),
+            stage,
+            message: scrub_update_log_line(raw_message.as_ref()),
+            timestamp_ms: now_epoch_ms(),
+            slot_id: slot_id.map(str::to_string),
+        });
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CandidateSource {
+    SourceBuild {
+        repo_dir: PathBuf,
+        #[serde(default)]
+        build_cmd: Option<Vec<String>>,
+        #[serde(default)]
+        cargo_target_dir: Option<PathBuf>,
+        #[serde(default)]
+        skip_frontend: bool,
+        #[serde(default)]
+        target_rev: Option<String>,
+    },
+    StagedBinary {
+        bin_path: PathBuf,
+        #[serde(default)]
+        ui_dir: Option<PathBuf>,
+        #[serde(default)]
+        target_rev: Option<String>,
+    },
+    PreStagedDir {
+        staging_dir: PathBuf,
+    },
+    /// Signed pre-built release archive (`SHA256SUMS.sig` Ed25519 + streaming SHA-256 +
+    /// two-pass streaming `tar.gz` audit/extract, `specs/cloud.md` §2.2, §5.5, `INV-CLOUD-02`).
+    ReleaseArtifact {
+        release_base_url: String,
+        tag: String,
+        #[serde(default)]
+        target_triple: Option<String>,
+        signing_pubkey_path: PathBuf,
+        #[serde(default)]
+        max_staging_disk_mb: Option<u64>,
+        #[serde(default)]
+        allow_loopback_http: bool,
+    },
+}
+
+/// CLI / IPC inputs resolved into a [`CandidateSource`] against `[upgrade]` policy.
+#[derive(Debug, Clone, Default)]
+pub struct CandidateSourceInput {
+    pub staging_dir: Option<PathBuf>,
+    pub bin_path: Option<PathBuf>,
+    pub ui_dir: Option<PathBuf>,
+    pub repo_dir: Option<PathBuf>,
+    pub target_rev: Option<String>,
+    pub skip_frontend: bool,
+}
+
+fn check_optional_config_file(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("failed inspecting config '{}': {e}", path.display())),
+    }
+    let meta = fs::metadata(path)
+        .map_err(|e| format!("failed resolving config '{}': {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("config path '{}' is not a regular file", path.display()));
+    }
+    Ok(true)
+}
+
+/// Loads `[upgrade]` strictly from `layout.config_path` (or `layout.config_dir/config.toml` when
+/// present), returning `UpgradeConfig::default()` only when the path does not exist (failing
+/// closed on unreadable paths, broken symlinks, or non-regular files) without probing the ambient
+/// home directory.
+pub fn load_layout_upgrade_config(layout: &SuperviseLayout) -> Result<UpgradeConfig, String> {
+    if let Some(ref p) = layout.config_path {
+        if check_optional_config_file(p)? {
+            return load_upgrade_config(Some(p));
+        }
+        return Ok(UpgradeConfig::default());
+    }
+    let candidate = layout.config_dir.join("config.toml");
+    if check_optional_config_file(&candidate)? {
+        return load_upgrade_config(Some(&candidate));
+    }
+    Ok(UpgradeConfig::default())
+}
+
+/// Resolves a [`CandidateSource`] while enforcing `[upgrade].allow_source_build` and
+/// `[upgrade].mode = "release_artifact"` (`E_SOURCE_BUILD_DISABLED`, `INV-CLOUD-12`).
+pub fn resolve_candidate_source_for_config(
+    cfg: &UpgradeConfig,
+    input: CandidateSourceInput,
+) -> Result<CandidateSource, String> {
+    if input.repo_dir.is_some() {
+        cfg.require_source_build_allowed()?;
+    }
+    if let Some(dir) = input.staging_dir {
+        return Ok(CandidateSource::PreStagedDir { staging_dir: dir });
+    }
+    if let Some(bin_path) = input.bin_path {
+        return Ok(CandidateSource::StagedBinary {
+            bin_path,
+            ui_dir: input.ui_dir,
+            target_rev: input.target_rev,
+        });
+    }
+    if let Some(repo_dir) = input.repo_dir {
+        cfg.require_source_build_allowed()?;
+        return Ok(CandidateSource::SourceBuild {
+            repo_dir,
+            build_cmd: None,
+            cargo_target_dir: None,
+            skip_frontend: input.skip_frontend,
+            target_rev: input.target_rev,
+        });
+    }
+    if cfg.is_release_artifact_mode() {
+        let tag = input
+            .target_rev
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "release_artifact mode requires --target-rev <vX.Y.Z> (or --bin / --staging-dir)"
+                    .to_string()
+            })?;
+        return Ok(CandidateSource::ReleaseArtifact {
+            release_base_url: cfg
+                .release_base_url
+                .clone()
+                .unwrap_or_else(|| DEFAULT_RELEASE_BASE_URL.to_string()),
+            tag,
+            target_triple: None,
+            signing_pubkey_path: cfg
+                .signing_pubkey_path
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_SIGNING_PUBKEY_PATH)),
+            max_staging_disk_mb: Some(cfg.max_staging_disk_mb),
+            allow_loopback_http: false,
+        });
+    }
+    cfg.require_source_build_allowed()?;
+    let repo_dir = std::env::current_dir().map_err(|e| format!("failed resolving cwd: {e}"))?;
+    Ok(CandidateSource::SourceBuild {
+        repo_dir,
+        build_cmd: None,
+        cargo_target_dir: None,
+        skip_frontend: input.skip_frontend,
+        target_rev: input.target_rev,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagedSlotReport {
+    pub run_id: String,
+    pub slot_id: String,
+    pub staging_dir: PathBuf,
+    pub bin_path: PathBuf,
+    pub bin_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_rev: Option<String>,
+    pub canary_passed: bool,
+    pub manifest: SlotManifest,
+}
+
+pub(crate) fn run_sqlite_backup(src: &Path, dst: &Path) -> Result<String, String> {
+    crate::builtins::backup_sqlite_store_file(src, dst)
+}
+
+fn layout_config_file(layout: &SuperviseLayout) -> Result<Option<PathBuf>, String> {
+    if let Some(ref p) = layout.config_path {
+        if check_optional_config_file(p)? {
+            return Ok(Some(p.clone()));
+        }
+        return Ok(None);
+    }
+    let candidate = layout.config_dir.join("config.toml");
+    Ok(check_optional_config_file(&candidate)?.then_some(candidate))
+}
+
+fn config_declared_store_backend(cfg_path: &Path) -> Result<Option<String>, String> {
+    let raw = fs::read_to_string(cfg_path)
+        .map_err(|e| format!("failed reading '{}': {e}", cfg_path.display()))?;
+    let doc: toml::Value = parse_toml_str(&raw)?;
+    Ok(doc
+        .get("store")
+        .and_then(|s| s.get("backend"))
+        .and_then(toml::Value::as_str)
+        .map(|b| b.trim().to_ascii_lowercase())
+        .filter(|b| !b.is_empty()))
+}
+
+/// Resolves the trusted server-side directory containing `pg_dump` and `pg_restore` from
+/// `IMP_PG_BIN_DIR` (falling back to `/usr/bin`). Never derived from remote request payloads.
+pub fn resolve_server_pg_bin_dir() -> PathBuf {
+    std::env::var("IMP_PG_BIN_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| PathBuf::from("/usr/bin"), PathBuf::from)
+}
+
+/// Detects PostgreSQL pre-migrate backup settings from `layout` (`[store].backend = "postgres"`,
+/// or an existing `postgres.env` in `config_dir` / `state_dir/config` when `[store].backend` is
+/// unset). Explicit non-PostgreSQL backends (such as `"sqlite"`) return `Ok(None)` even if a
+/// leftover `postgres.env` remains on disk after rollback.
+pub fn detect_postgres_pre_migrate_backup(
+    layout: &SuperviseLayout,
+) -> Result<Option<BackupOptions>, String> {
+    let cfg_file = layout_config_file(layout)?;
+    let declared_backend = match cfg_file.as_deref() {
+        Some(p) => config_declared_store_backend(p)?,
+        None => None,
+    };
+    let env_file = [
+        layout.config_dir.join("postgres.env"),
+        layout.state_dir.join("config/postgres.env"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file());
+    match (declared_backend.as_deref(), env_file) {
+        (Some("postgres"), None) => Err(format!(
+            "pre-migrate PostgreSQL backup required ([store].backend = \"postgres\"), but no postgres.env found in '{}'",
+            layout.config_dir.display()
+        )),
+        (Some("postgres") | None, Some(env_file)) => {
+            let pg_bin_dir = resolve_server_pg_bin_dir();
+            Ok(Some(BackupOptions {
+                env_file,
+                pg_bin_dir,
+                out_dir: layout.backups_dir.join("postgres"),
+                keep: DEFAULT_BACKUP_KEEP,
+                dry_run: false,
+                expected_schema: None,
+                config_path: cfg_file,
+            }))
+        }
+        (None, None) | (Some(_), _) => Ok(None),
+    }
+}
+
+/// Executes a locked, SHA-256-verified in-process PostgreSQL `pg_dump` backup (plus `0600`
+/// `postgres.env.bak`) via [`impromptu_postgres_store::run_backup`] (`INV-CLOUD-12`).
+pub fn run_postgres_pre_migrate_backup(opts: &BackupOptions) -> Result<BackupReport, String> {
+    let report = run_backup(opts)?;
+    if !opts.dry_run {
+        if !report.dump_path.is_file() {
+            return Err(format!(
+                "pre-migrate PostgreSQL backup missing dump file '{}'",
+                report.dump_path.display()
+            ));
+        }
+        if opts.env_file.is_file() {
+            let _ = backup_postgres_env_file(&opts.env_file, &opts.out_dir)?;
+        }
+    }
+    Ok(report)
+}
+
+const STREAM_BUF_BYTES: usize = 64 * 1024;
+const MAX_RELEASE_TAR_ENTRIES: usize = 4096;
+const TAR_SPECIAL_MODE_BITS: u64 = 0o7000;
+
+fn tar_cstr(bytes: &[u8]) -> Result<&str, String> {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    std::str::from_utf8(&bytes[..end]).map_err(|_| "non-UTF8 tar header field".to_string())
+}
+
+fn tar_octal(bytes: &[u8]) -> Result<u64, String> {
+    let raw = tar_cstr(bytes)?.trim_matches(|c: char| c == ' ' || c == '\0');
+    if raw.is_empty() {
+        return Ok(0);
+    }
+    u64::from_str_radix(raw, 8).map_err(|e| format!("invalid tar octal field '{raw}': {e}"))
+}
+
+fn verify_tar_checksum(hdr: &[u8; 512]) -> Result<(), String> {
+    let expected = tar_octal(&hdr[148..156])?;
+    let sum: u64 = hdr
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| if (148..156).contains(&i) { u64::from(b' ') } else { u64::from(b) })
+        .sum();
+    if sum != expected {
+        return Err(format!("tar header checksum mismatch (expected {expected}, got {sum})"));
+    }
+    Ok(())
+}
+
+fn read_tar_header<R: Read>(reader: &mut R, hdr: &mut [u8; 512]) -> Result<bool, String> {
+    let mut filled = 0usize;
+    while filled < 512 {
+        match reader.read(&mut hdr[filled..]) {
+            Ok(0) if filled == 0 => return Ok(false),
+            Ok(0) => return Err("truncated tar header in release archive".into()),
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("failed reading release archive: {e}")),
+        }
+    }
+    Ok(true)
+}
+
+fn discard_exact<R: Read>(reader: &mut R, mut remaining: u64, buf: &mut [u8]) -> Result<(), String> {
+    while remaining > 0 {
+        let step = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
+        reader
+            .read_exact(&mut buf[..step])
+            .map_err(|e| format!("truncated release archive payload: {e}"))?;
+        remaining -= step as u64;
+    }
+    Ok(())
+}
+
+fn stream_copy_exact<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    mut remaining: u64,
+    buf: &mut [u8],
+) -> Result<String, String> {
+    let mut hasher = Sha256::new();
+    while remaining > 0 {
+        let step = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
+        reader
+            .read_exact(&mut buf[..step])
+            .map_err(|e| format!("truncated release archive payload: {e}"))?;
+        hasher.update(&buf[..step]);
+        writer
+            .write_all(&buf[..step])
+            .map_err(|e| format!("failed writing extracted release file: {e}"))?;
+        remaining -= step as u64;
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn normalize_release_tar_path(raw: &str, is_dir: bool) -> Result<Option<String>, String> {
+    if raw.is_empty()
+        || raw.starts_with('/')
+        || raw.contains('\\')
+        || raw.contains("//")
+        || raw.chars().any(char::is_control)
+    {
+        return Err(format!("unsafe release archive path '{raw}'"));
+    }
+    let stripped = raw.strip_prefix("./").unwrap_or(raw);
+    let trimmed = if is_dir { stripped.trim_end_matches('/') } else { stripped };
+    if is_dir && (trimmed.is_empty() || trimmed == ".") {
+        return Ok(None);
+    }
+    validate_bundle_rel_path(trimmed).map(Some)
+}
+
+fn scan_or_extract_release_tar_gz(
+    tgz_path: &Path,
+    pkg_name: &str,
+    max_extract_bytes: u64,
+    extract_into: Option<&Path>,
+) -> Result<BTreeMap<String, String>, String> {
+    let file = fs::File::open(tgz_path)
+        .map_err(|e| format!("failed opening release archive '{}': {e}", tgz_path.display()))?;
+    let mut dec = GzDecoder::new(BufReader::with_capacity(STREAM_BUF_BYTES, file));
+    let mut hdr = [0u8; 512];
+    let mut buf = vec![0u8; STREAM_BUF_BYTES];
+    let mut seen = BTreeSet::new();
+    let mut extracted = BTreeMap::new();
+    let mut entries = 0usize;
+    let mut total_bytes = 0u64;
+    let mut saw_imp_bin = false;
+    let pkg_prefix = format!("{pkg_name}/");
+
+    while read_tar_header(&mut dec, &mut hdr)? {
+        if hdr.iter().all(|&b| b == 0) {
+            break;
+        }
+        verify_tar_checksum(&hdr)?;
+        entries += 1;
+        if entries > MAX_RELEASE_TAR_ENTRIES {
+            return Err(format!(
+                "release archive exceeds max entry count ({MAX_RELEASE_TAR_ENTRIES})"
+            ));
+        }
+
+        let typeflag = hdr[156];
+        let name = tar_cstr(&hdr[..100])?;
+        let prefix = tar_cstr(&hdr[345..500])?;
+        let raw_path = if prefix.is_empty() {
+            name.to_string()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let mode = tar_octal(&hdr[100..108])?;
+        if mode & TAR_SPECIAL_MODE_BITS != 0 {
+            return Err(format!(
+                "unsafe release archive entry '{raw_path}' has setuid/setgid/sticky mode 0o{mode:o}"
+            ));
+        }
+        let size = tar_octal(&hdr[124..136])?;
+        let is_dir = match typeflag {
+            b'5' => {
+                if size != 0 {
+                    return Err(format!(
+                        "unsafe release archive directory '{raw_path}' has non-zero size ({size})"
+                    ));
+                }
+                true
+            }
+            b'0' | b'\0' => false,
+            other => {
+                return Err(format!(
+                    "unsafe release archive entry '{raw_path}' with disallowed typeflag 0x{other:02x} (symlinks/hardlinks/special files rejected)"
+                ));
+            }
+        };
+
+        let Some(clean) = normalize_release_tar_path(&raw_path, is_dir)? else {
+            continue;
+        };
+        if is_dir {
+            if clean != pkg_name && !clean.starts_with(&pkg_prefix) {
+                return Err(format!(
+                    "release archive directory '{clean}' escapes expected root '{pkg_name}/'"
+                ));
+            }
+            continue;
+        }
+
+        let rel = clean.strip_prefix(&pkg_prefix).ok_or_else(|| {
+            format!("release archive entry '{clean}' escapes expected root '{pkg_name}/'")
+        })?;
+        if !seen.insert(clean.clone()) {
+            return Err(format!("duplicate release archive entry '{clean}' rejected"));
+        }
+        total_bytes = total_bytes
+            .checked_add(size)
+            .filter(|&t| t <= max_extract_bytes)
+            .ok_or_else(|| {
+                format!("release archive exceeds max staging disk budget ({max_extract_bytes} bytes)")
+            })?;
+
+        let is_imp_bin = rel == "bin/imp";
+        let is_ui_asset = rel.starts_with("ui/");
+        if is_imp_bin {
+            if size == 0 {
+                return Err("release archive entry 'bin/imp' is empty".into());
+            }
+            saw_imp_bin = true;
+        }
+
+        if let (Some(dest_root), true) = (extract_into, is_imp_bin || is_ui_asset) {
+            let dst = dest_root.join(rel);
+            let parent = dst.parent().ok_or_else(|| format!("invalid extract path '{rel}'"))?;
+            ensure_private_dir_strict(parent)?;
+            let mut open_opts = fs::OpenOptions::new();
+            open_opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                open_opts.mode(if is_imp_bin { 0o755 } else { 0o644 });
+            }
+            let mut out = open_opts
+                .open(&dst)
+                .map_err(|e| format!("failed creating '{}': {e}", dst.display()))?;
+            let sha = stream_copy_exact(&mut dec, &mut out, size, &mut buf)?;
+            out.sync_all()
+                .map_err(|e| format!("failed syncing '{}': {e}", dst.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(
+                    &dst,
+                    fs::Permissions::from_mode(if is_imp_bin { 0o755 } else { 0o644 }),
+                )
+                .map_err(|e| format!("failed chmod '{}': {e}", dst.display()))?;
+            }
+            extracted.insert(rel.to_string(), sha);
+        } else {
+            discard_exact(&mut dec, size, &mut buf)?;
+        }
+
+        let rem = size % 512;
+        if rem != 0 {
+            discard_exact(&mut dec, 512 - rem, &mut buf)?;
+        }
+    }
+
+    if !saw_imp_bin {
+        return Err(format!("release archive is missing '{pkg_name}/bin/imp'"));
+    }
+    Ok(extracted)
+}
+
+/// Audits and extracts a verified `imp-<tag>-<triple>.tar.gz` archive in two streaming passes
+/// using a fixed `64 KiB` buffer (`<= 64 MiB` RSS, `INV-CLOUD-02`). Pass 1 rejects traversal,
+/// absolute paths, symlinks, hardlinks, setuid/setgid/sticky bits, and special devices before
+/// Pass 2 writes a single byte into `staging_dir`.
+pub fn extract_release_tar_gz_streaming(
+    tgz_path: &Path,
+    pkg_name: &str,
+    staging_dir: &Path,
+    max_extract_bytes: u64,
+) -> Result<BTreeMap<String, String>, String> {
+    let clean_pkg = validate_bundle_rel_path(pkg_name)?;
+    if clean_pkg.contains('/') {
+        return Err(format!("invalid release package root '{pkg_name}'"));
+    }
+    // Pass 1: full archive audit, 0 files written.
+    scan_or_extract_release_tar_gz(tgz_path, &clean_pkg, max_extract_bytes, None)?;
+    // Pass 2: streaming unpack of `bin/imp` (0755) and optional `ui/**` (0644).
+    scan_or_extract_release_tar_gz(tgz_path, &clean_pkg, max_extract_bytes, Some(staging_dir))
+}
+
+pub(crate) fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    let mut f = fs::File::open(path)
+        .map_err(|e| format!("failed opening '{}' for sha256: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 32 * 1024];
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| format!("failed reading '{}' for sha256: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn copy_dir_recursive(
+    src: &Path,
+    dst: &Path,
+    rel_prefix: &str,
+    files: &mut BTreeMap<String, String>,
+) -> Result<(), String> {
+    ensure_private_dir_strict(dst)?;
+    let entries = fs::read_dir(src)
+        .map_err(|e| format!("failed reading directory '{}': {e}", src.display()))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("failed stating '{}': {e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing symlink '{}' in staged slot assets", path.display()));
+        }
+        let child_dst = dst.join(&name);
+        let rel = if rel_prefix.is_empty() { name } else { format!("{rel_prefix}/{name}") };
+        if meta.is_dir() {
+            copy_dir_recursive(&path, &child_dst, &rel, files)?;
+        } else if meta.is_file() {
+            fs::copy(&path, &child_dst).map_err(|e| {
+                format!("failed copying '{}' -> '{}': {e}", path.display(), child_dst.display())
+            })?;
+            files.insert(rel, sha256_file_hex(&child_dst)?);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn copy_executable_0755(src: &Path, dst: &Path) -> Result<(), String> {
+    let resolved = fs::canonicalize(src)
+        .map_err(|e| format!("missing candidate binary '{}': {e}", src.display()))?;
+    let meta = fs::metadata(&resolved)
+        .map_err(|e| format!("missing candidate binary '{}': {e}", src.display()))?;
+    if !meta.is_file() {
+        return Err(format!("candidate binary '{}' must resolve to a regular file", src.display()));
+    }
+    if fs::symlink_metadata(dst).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!("refusing to overwrite symlink target '{}'", dst.display()));
+    }
+    let parent = dst.parent().ok_or_else(|| format!("invalid target '{}'", dst.display()))?;
+    ensure_private_dir_strict(parent)?;
+    let seq = super::TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = parent.join(format!(".imp.tmp.{}.{seq}", std::process::id()));
+    let mut reader = fs::File::open(&resolved)
+        .map_err(|e| format!("failed opening candidate binary '{}': {e}", src.display()))?;
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o755);
+    }
+    let copy_res = (|| -> Result<(), String> {
+        let mut writer = open_opts
+            .open(&tmp)
+            .map_err(|e| format!("failed creating temp binary '{}': {e}", tmp.display()))?;
+        std::io::copy(&mut reader, &mut writer)
+            .map_err(|e| format!("failed copying candidate binary '{}': {e}", src.display()))?;
+        writer
+            .sync_all()
+            .map_err(|e| format!("failed syncing candidate binary '{}': {e}", tmp.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))
+                .map_err(|e| format!("failed chmod 0755 '{}': {e}", tmp.display()))?;
+        }
+        fs::rename(&tmp, dst)
+            .map_err(|e| format!("failed installing candidate binary '{}': {e}", dst.display()))?;
+        Ok(())
+    })();
+    if copy_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    copy_res
+}
+
+async fn run_build_command_streamed(
+    argv: &[String],
+    workdir: &Path,
+    extra_envs: &[(&str, &Path)],
+    timeout: Duration,
+    run_id: &str,
+    slot_id: &str,
+    progress_tx: Option<&mpsc::UnboundedSender<UpdateStageEvent>>,
+) -> Result<(), String> {
+    if argv.is_empty() {
+        return Err("build command argv must not be empty".into());
+    }
+    let mut cmd = tokio::process::Command::new(&argv[0]);
+    scrub_child_env(&mut cmd, &[]);
+    cmd.args(&argv[1..])
+        .current_dir(workdir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    for (k, v) in extra_envs {
+        cmd.env(k, v);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed spawning build command '{}': {e}", argv[0]))?;
+    let child_pid = child.id();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let (line_tx, mut line_rx) = mpsc::unbounded_channel::<String>();
+    if let Some(out) = stdout {
+        let tx = line_tx.clone();
+        tokio::spawn(async move {
+            let mut lines = tokio::io::BufReader::new(out).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    if let Some(err) = stderr {
+        let tx = line_tx.clone();
+        tokio::spawn(async move {
+            let mut lines = tokio::io::BufReader::new(err).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    drop(line_tx);
+
+    use tokio::io::AsyncBufReadExt;
+    let mut tail: Vec<String> = Vec::new();
+    let res = tokio::time::timeout(timeout, async {
+        while let Some(line) = line_rx.recv().await {
+            let scrubbed = scrub_update_log_line(&line);
+            emit_stage(progress_tx, run_id, UpdateStageKind::Building, Some(slot_id), &scrubbed);
+            if tail.len() >= 20 {
+                tail.remove(0);
+            }
+            tail.push(scrubbed);
+        }
+        let status = child.wait().await.map_err(|e| format!("wait build command failed: {e}"))?;
+        if !status.success() {
+            return Err(format!(
+                "isolated build failed with status {} ({})",
+                status,
+                tail.join(" | ")
+            ));
+        }
+        Ok(())
+    })
+    .await;
+    match res {
+        Ok(inner) => inner,
+        Err(_) => {
+            #[cfg(unix)]
+            if let Some(pid) = child_pid {
+                impromptu_core::child::signal_process_group_kill(pid);
+            }
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Err(format!("isolated build timed out after {}s", timeout.as_secs()))
+        }
+    }
+}
+
+/// Stages candidate binaries/assets into `slots/staging-<run_id>/` without touching
+/// `slots/current` or any live triad process (`INV-UPD-02`).
+pub async fn stage_candidate_into_slot(
+    layout: &SuperviseLayout,
+    run_id: &str,
+    slot_id: &str,
+    source: &CandidateSource,
+    build_timeout: Duration,
+    progress_tx: Option<&mpsc::UnboundedSender<UpdateStageEvent>>,
+) -> Result<(PathBuf, SlotManifest), String> {
+    let clean_run = validate_run_id(run_id)?;
+    let clean_slot = validate_slot_id(slot_id)?;
+
+    if matches!(source, CandidateSource::SourceBuild { .. }) {
+        load_layout_upgrade_config(layout)?.require_source_build_allowed()?;
+    }
+
+    if let CandidateSource::PreStagedDir { staging_dir } = source {
+        let bin = staging_dir.join("bin/imp");
+        if !staging_dir.is_dir() || !bin.is_file() {
+            return Err(format!("pre-staged dir '{}' missing bin/imp", staging_dir.display()));
+        }
+        let manifest = match read_slot_manifest(staging_dir)? {
+            Some(m) => m,
+            None => {
+                let sha = sha256_file_hex(&bin)?;
+                let m = SlotManifest {
+                    schema_version: 1,
+                    slot_id: clean_slot,
+                    version: None,
+                    git_sha: None,
+                    bin_sha256: sha.clone(),
+                    created_at_ms: now_epoch_ms(),
+                    files: BTreeMap::from([("bin/imp".to_string(), sha)]),
+                };
+                write_slot_manifest(staging_dir, &m)?;
+                m
+            }
+        };
+        return Ok((staging_dir.clone(), manifest));
+    }
+
+    let staging_dir = create_staging_slot_dir(layout, &clean_run)?;
+    emit_stage(
+        progress_tx,
+        &clean_run,
+        UpdateStageKind::Staging,
+        Some(&clean_slot),
+        format!("staging candidate slot '{clean_slot}' in isolated directory"),
+    );
+
+    let staged_res: Result<SlotManifest, String> = (async {
+        let mut files = BTreeMap::new();
+        let staged_bin = staging_dir.join("bin/imp");
+        let git_sha;
+
+        match source {
+            CandidateSource::SourceBuild {
+                repo_dir,
+                build_cmd,
+                cargo_target_dir,
+                skip_frontend,
+                target_rev,
+            } => {
+                git_sha = target_rev.clone();
+                let target_dir = cargo_target_dir
+                    .clone()
+                    .unwrap_or_else(|| layout.state_dir.join("build-target"));
+                ensure_private_dir_strict(&target_dir)?;
+                if let Some(argv) = build_cmd {
+                    run_build_command_streamed(
+                        argv,
+                        repo_dir,
+                        &[
+                            ("IMP_STAGING_DIR", &staging_dir),
+                            ("IMP_STAGING_BIN", &staged_bin),
+                            ("CARGO_TARGET_DIR", &target_dir),
+                        ],
+                        build_timeout,
+                        &clean_run,
+                        &clean_slot,
+                        progress_tx,
+                    )
+                    .await?;
+                    if !staged_bin.is_file() {
+                        let built_bin = target_dir.join("release/imp");
+                        if built_bin.is_file() {
+                            copy_executable_0755(&built_bin, &staged_bin)?;
+                        } else {
+                            return Err(format!(
+                                "build command succeeded but did not produce '{}'",
+                                staged_bin.display()
+                            ));
+                        }
+                    }
+                } else {
+                    let fe_script = repo_dir.join("ui/scripts/build_frontend.sh");
+                    if !*skip_frontend && fe_script.is_file() {
+                        let fe_argv = vec!["bash".to_string(), fe_script.display().to_string()];
+                        run_build_command_streamed(
+                            &fe_argv,
+                            repo_dir,
+                            &[("IMP_STAGING_DIR", &staging_dir)],
+                            build_timeout,
+                            &clean_run,
+                            &clean_slot,
+                            progress_tx,
+                        )
+                        .await?;
+                    }
+                    let cargo_argv = vec![
+                        "cargo".to_string(),
+                        "build".to_string(),
+                        "--release".to_string(),
+                        "--bin".to_string(),
+                        "imp".to_string(),
+                    ];
+                    run_build_command_streamed(
+                        &cargo_argv,
+                        repo_dir,
+                        &[("CARGO_TARGET_DIR", &target_dir)],
+                        build_timeout,
+                        &clean_run,
+                        &clean_slot,
+                        progress_tx,
+                    )
+                    .await?;
+                    let built_bin = target_dir.join("release/imp");
+                    copy_executable_0755(&built_bin, &staged_bin)?;
+                }
+            }
+            CandidateSource::StagedBinary { bin_path, ui_dir, target_rev } => {
+                git_sha = target_rev.clone();
+                copy_executable_0755(bin_path, &staged_bin)?;
+                if let Some(ui_src) = ui_dir {
+                    copy_dir_recursive(ui_src, &staging_dir.join("ui"), "ui", &mut files)?;
+                }
+            }
+            CandidateSource::ReleaseArtifact {
+                release_base_url,
+                tag,
+                target_triple,
+                signing_pubkey_path,
+                max_staging_disk_mb,
+                allow_loopback_http,
+            } => {
+                let triple = match target_triple.as_deref() {
+                    Some(t) if !t.trim().is_empty() => t.trim().to_string(),
+                    _ => current_release_archive_triple()?.to_string(),
+                };
+                let budget_mb = max_staging_disk_mb.unwrap_or(DEFAULT_MAX_STAGING_DISK_MB);
+                let max_staging_bytes = budget_mb.saturating_mul(1024 * 1024);
+                let dl_dir = staging_dir.join(".download");
+                let verified = download_and_verify_release_archive(
+                    &ReleaseDownloadSpec {
+                        release_base_url: release_base_url.clone(),
+                        tag: tag.clone(),
+                        target_triple: triple,
+                        signing_pubkey_path: signing_pubkey_path.clone(),
+                        max_archive_bytes: max_staging_bytes,
+                        allow_loopback_http: *allow_loopback_http,
+                        timeout: build_timeout,
+                    },
+                    &dl_dir,
+                )
+                .await?;
+                let pkg_name = verified
+                    .archive_name
+                    .strip_suffix(".tar.gz")
+                    .ok_or_else(|| "unexpected release archive suffix".to_string())?
+                    .to_string();
+                let remaining_budget = max_staging_bytes.saturating_sub(verified.bytes);
+                let archive_path = verified.archive_path.clone();
+                let stage_target = staging_dir.clone();
+                let extracted = tokio::task::spawn_blocking(move || {
+                    extract_release_tar_gz_streaming(
+                        &archive_path,
+                        &pkg_name,
+                        &stage_target,
+                        remaining_budget,
+                    )
+                })
+                .await
+                .map_err(|e| format!("release archive extraction task failed: {e}"))??;
+                let _ = fs::remove_dir_all(&dl_dir);
+                files.extend(extracted);
+                git_sha = Some(verified.tag);
+            }
+            CandidateSource::PreStagedDir { .. } => unreachable!(),
+        }
+
+        let bin_sha256 = sha256_file_hex(&staged_bin)?;
+        files.insert("bin/imp".to_string(), bin_sha256.clone());
+        let manifest = SlotManifest {
+            schema_version: 1,
+            slot_id: clean_slot.clone(),
+            version: None,
+            git_sha,
+            bin_sha256,
+            created_at_ms: now_epoch_ms(),
+            files,
+        };
+        write_slot_manifest(&staging_dir, &manifest)?;
+        Ok(manifest)
+    })
+    .await;
+
+    match staged_res {
+        Ok(manifest) => Ok((staging_dir, manifest)),
+        Err(e) => {
+            cleanup_staging_slot_dir(&staging_dir);
+            Err(e)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CanaryCheckOpts<'a> {
+    pub expected_version: Option<&'a str>,
+    pub expected_sha256: Option<&'a str>,
+    pub canary_timeout: Duration,
+    pub skip_canary_http: bool,
+}
+
+/// Verifies candidate binary executable header, `0755` permissions, SHA-256 digest,
+/// `--version` / `--build-info`, and an ephemeral loopback `imp state --http` canary probe
+/// BEFORE touching `slots/current`.
+pub async fn verify_staged_slot_canary(
+    layout: &SuperviseLayout,
+    staging_dir: &Path,
+    run_id: &str,
+    slot_id: &str,
+    check: CanaryCheckOpts<'_>,
+    progress_tx: Option<&mpsc::UnboundedSender<UpdateStageEvent>>,
+) -> Result<StagedSlotReport, String> {
+    let CanaryCheckOpts { expected_version, expected_sha256, canary_timeout, skip_canary_http } =
+        check;
+    let bin_path = staging_dir.join("bin/imp");
+    emit_stage(
+        progress_tx,
+        run_id,
+        UpdateStageKind::Canary,
+        Some(slot_id),
+        "verifying candidate checksum, permissions, --version, and canary health",
+    );
+
+    let meta = fs::symlink_metadata(&bin_path)
+        .map_err(|e| format!("canary missing candidate binary '{}': {e}", bin_path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
+        return Err(format!("candidate binary '{}' must be a non-empty regular file", bin_path.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return Err(format!("candidate binary '{}' is not executable", bin_path.display()));
+        }
+    }
+    if !is_valid_executable_header(&bin_path) {
+        return Err(format!("candidate binary '{}' failed executable magic check", bin_path.display()));
+    }
+
+    let bin_sha256 = sha256_file_hex(&bin_path)?;
+    if let Some(exp_sha) = expected_sha256 {
+        if !bin_sha256.eq_ignore_ascii_case(exp_sha.trim()) {
+            return Err(format!(
+                "candidate SHA-256 mismatch: expected {}, got {}",
+                exp_sha.trim(),
+                bin_sha256
+            ));
+        }
+    }
+
+    let mut ver_cmd = tokio::process::Command::new(&bin_path);
+    scrub_child_env(&mut ver_cmd, &[]);
+    ver_cmd.arg("--version").stdin(Stdio::null()).kill_on_drop(true);
+    let ver_out = tokio::time::timeout(Duration::from_secs(10), ver_cmd.output())
+        .await
+        .map_err(|_| "candidate `--version` timed out".to_string())?
+        .map_err(|e| format!("candidate `--version` spawn failed: {e}"))?;
+    if !ver_out.status.success() {
+        return Err(format!("candidate `--version` failed with status {}", ver_out.status));
+    }
+    let ver_text = String::from_utf8_lossy(&ver_out.stdout).trim().to_string();
+    if ver_text.is_empty() {
+        return Err("candidate `--version` produced empty output".into());
+    }
+
+    let mut parsed_version = ver_text
+        .split_whitespace()
+        .last()
+        .map(str::to_string)
+        .filter(|s| !s.is_empty());
+    let mut build_rev = None;
+
+    let mut bi_cmd = tokio::process::Command::new(&bin_path);
+    scrub_child_env(&mut bi_cmd, &[]);
+    bi_cmd.arg("--build-info").stdin(Stdio::null()).kill_on_drop(true);
+    let bi_out = tokio::time::timeout(Duration::from_secs(10), bi_cmd.output())
+        .await
+        .map_err(|_| "candidate `--build-info` timed out".to_string())?
+        .map_err(|e| format!("candidate `--build-info` spawn failed: {e}"))?;
+    if !bi_out.status.success() {
+        return Err(format!("candidate `--build-info` failed with status {}", bi_out.status));
+    }
+    if let Ok(v) = serde_json::from_slice::<Value>(&bi_out.stdout) {
+        if let Some(vs) = v.get("version").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            parsed_version = Some(vs.to_string());
+        }
+        build_rev = v
+            .get("build_rev")
+            .or_else(|| v.get("build_sha"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+    }
+
+    if let Some(exp_v) = expected_version.map(str::trim).filter(|s| !s.is_empty()) {
+        let matches = parsed_version.as_deref() == Some(exp_v)
+            || ver_text.split_whitespace().any(|t| t == exp_v)
+            || build_rev.as_deref() == Some(exp_v);
+        if !matches {
+            return Err(format!(
+                "candidate version '{:?}' does not match expected '{exp_v}'",
+                parsed_version
+            ));
+        }
+    }
+
+    if !skip_canary_http {
+        run_ephemeral_canary_probe(layout, &bin_path, canary_timeout).await?;
+    }
+
+    let mut manifest = read_slot_manifest(staging_dir)?.unwrap_or_else(|| SlotManifest {
+        schema_version: 1,
+        slot_id: slot_id.to_string(),
+        version: parsed_version.clone(),
+        git_sha: build_rev.clone(),
+        bin_sha256: bin_sha256.clone(),
+        created_at_ms: now_epoch_ms(),
+        files: BTreeMap::from([("bin/imp".to_string(), bin_sha256.clone())]),
+    });
+    manifest.version = parsed_version.clone().or(manifest.version);
+    manifest.git_sha = build_rev.clone().or(manifest.git_sha);
+    manifest.bin_sha256 = bin_sha256.clone();
+    write_slot_manifest(staging_dir, &manifest)?;
+
+    Ok(StagedSlotReport {
+        run_id: run_id.to_string(),
+        slot_id: slot_id.to_string(),
+        staging_dir: staging_dir.to_path_buf(),
+        bin_path,
+        bin_sha256,
+        version: parsed_version,
+        build_rev,
+        canary_passed: true,
+        manifest,
+    })
+}
+
+async fn run_ephemeral_canary_probe(
+    layout: &SuperviseLayout,
+    bin_path: &Path,
+    timeout: Duration,
+) -> Result<(), String> {
+    let canary_dir = tempfile::Builder::new()
+        .prefix("canary-")
+        .tempdir()
+        .map_err(|e| format!("failed creating canary tempdir: {e}"))?;
+    let canary_store = canary_dir.path().join("canary_store.db");
+    if layout.store_path.is_file() {
+        run_sqlite_backup(&layout.store_path, &canary_store)
+            .map_err(|e| format!("canary snapshot backup failed: {e}"))?;
+    }
+
+    let canary_secret = hex::encode(impromptu_store::generate_store_secret()?);
+    let digest = hex::encode(impromptu_store_http::digest_bearer_token(&canary_secret)?);
+    let canary_auth = canary_dir.path().join("canary_auth.toml");
+    let auth_toml = format!(
+        "[[tokens]]\nprincipal = \"human:owner\"\nscope = \"owner\"\ndigest_sha256 = \"{digest}\"\n"
+    );
+    write_file_atomic_mode(&canary_auth, auth_toml.as_bytes(), true)?;
+
+    let mut cmd = Command::new(bin_path);
+    scrub_std_child_env(&mut cmd, &[]);
+    cmd.args([
+        "--store",
+        &canary_store.to_string_lossy(),
+        "store",
+        "--http",
+        "127.0.0.1:0",
+        "--backend",
+        "sqlite",
+        "--auth-config",
+        &canary_auth.to_string_lossy(),
+        "--output-format",
+        "jsonl",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+
+    let mut group = ChildProcessGroup::spawn(cmd, true)
+        .map_err(|e| format!("canary failed to spawn candidate binary: {e}"))?;
+    let (_, stdout_opt, stderr_opt) = group.take_std_pipes();
+    let stdout = stdout_opt.ok_or_else(|| "canary child missing stdout".to_string())?;
+    let (tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
+    let stderr_handle = stderr_opt.map(|err| {
+        std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = BufReader::new(err).read_to_string(&mut s);
+            s
+        })
+    });
+    let stdout_handle = std::thread::spawn(move || {
+        let mut br = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match br.read_line(&mut line) {
+                Ok(0) => {
+                    let _ = tx.send(Err("canary exited before listening banner".into()));
+                    break;
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(format!("canary stdout read error: {e}")));
+                    break;
+                }
+                Ok(_) => {
+                    if let Ok(val) = serde_json::from_str::<Value>(line.trim()) {
+                        if val["event"].as_str() == Some("listening") {
+                            if let Some(url) = val["url"].as_str() {
+                                let _ = tx.send(Ok(url.to_string()));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let listen_url = match rx.recv_timeout(timeout) {
+        Ok(Ok(u)) => u,
+        other => {
+            let _ = group.kill_group();
+            let _ = group.wait();
+            group.disarm();
+            let _ = stdout_handle.join();
+            let err_tail = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+            let scrubbed = scrub_update_log_line(&err_tail);
+            return Err(match other {
+                Ok(Err(e)) => format!("canary probe failed ({e}); stderr={scrubbed}"),
+                Err(e) => format!("canary probe timed out ({e}); stderr={scrubbed}"),
+                Ok(Ok(_)) => unreachable!(),
+            });
+        }
+    };
+
+    let parsed_url = reqwest::Url::parse(&listen_url)
+        .map_err(|e| format!("canary returned invalid listen url '{listen_url}': {e}"))?;
+    let is_loopback = parsed_url.scheme() == "http"
+        && matches!(parsed_url.host_str(), Some("127.0.0.1" | "::1" | "[::1]"));
+    let probe_res = if !is_loopback {
+        Err(format!("canary refused non-loopback listen url '{listen_url}'"))
+    } else {
+        async {
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(3))
+                .build()
+                .map_err(|e| format!("canary client error: {e}"))?;
+            let health = client
+                .get(format!("{listen_url}/healthz"))
+                .send()
+                .await
+                .map_err(|e| format!("canary /healthz failed: {e}"))?;
+            if !health.status().is_success() {
+                return Err(format!("canary /healthz returned HTTP {}", health.status()));
+            }
+            wait_for_readyz(&format!("{listen_url}/readyz"), timeout, None, None).await?;
+            Ok(())
+        }
+        .await
+    };
+
+    let _ = group.signal_term();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if group.try_wait().ok().flatten().is_some() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = group.kill_group();
+            let _ = group.wait();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    group.disarm();
+    let _ = stdout_handle.join();
+    if let Some(h) = stderr_handle {
+        let _ = h.join();
+    }
+    probe_res
+}

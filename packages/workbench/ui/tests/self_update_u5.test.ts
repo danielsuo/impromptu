@@ -1,0 +1,602 @@
+// Behavioral unit tests for Self-Update U5 (specs/self-update-and-hot-reload.md).
+// Covers T-UPD-08 (unified prompt & sticky dismissal), T-UPD-09 UI (rollback alert & LKG),
+// T-UPD-10 UI (3-step onboarding policy/env detection), INV-UPD-01 (owner-only/approval), and INV-UPD-07 (redaction).
+
+import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { registerHooks } from 'node:module';
+import { dirname, extname, resolve } from 'node:path';
+import { describe, it } from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const WB_UI = resolve(HERE, '..');
+const REPO_ROOT = resolve(WB_UI, '..', '..', '..');
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === '@imp/theme') {
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/theme/index.ts')).href, context);
+    }
+    if (specifier.startsWith('@imp/core/')) {
+      const sub = specifier.slice('@imp/core/'.length).replace(/\.js$/, '');
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/core', `${sub}.ts`)).href, context);
+    }
+    if (specifier.startsWith('@imp/components/')) {
+      const sub = specifier.slice('@imp/components/'.length).replace(/\.js$/, '');
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/components', `${sub}.ts`)).href, context);
+    }
+    if (specifier.startsWith('.') && context.parentURL?.startsWith('file:')) {
+      const base = specifier.endsWith('.js') ? specifier.slice(0, -3) : !extname(specifier) ? specifier : '';
+      if (base) {
+        const candidate = resolve(dirname(fileURLToPath(context.parentURL)), `${base}.ts`);
+        if (existsSync(candidate)) return nextResolve(pathToFileURL(candidate).href, context);
+      }
+    }
+    return nextResolve(specifier, context);
+  },
+});
+
+if (typeof globalThis.HTMLElement === 'undefined') {
+  (globalThis as Record<string, unknown>)['HTMLElement'] = class {};
+}
+
+const ver = await import('../versions.ts');
+const ob = await import('../provider_onboarding.ts');
+const ds = await import('../direct_store.ts');
+const { createImpClient } = await import('@imp/core/host/client');
+const { sha256HexCanonicalJson } = await import('@imp/core/commands');
+
+function memStorage() {
+  const m = new Map<string, string>();
+  return {
+    map: m,
+    getItem: (k: string) => m.get(k) ?? null,
+    setItem: (k: string, v: string) => { m.set(k, v); },
+    removeItem: (k: string) => { m.delete(k); },
+  };
+}
+
+function makeCatalog(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    schema_version: 1,
+    checked_at_ms: 1_798_386_720_000,
+    mode: 'source_checkout',
+    read_only: false,
+    build_info: {
+      version: '0.4.2',
+      git_sha: 'abc1234567890def',
+      schema_version: 3,
+      ui_bundle_digest: '1111222233334444',
+    },
+    highest_tier: null,
+    active_run: null,
+    ui: {
+      status: 'up_to_date',
+      loaded_build_id: '1111222233334444',
+      available_build_id: '1111222233334444',
+      css_only: false,
+      staged: false,
+      can_apply: false,
+      invasiveness: 'seamless_ui_reload',
+    },
+    server: {
+      configured: true,
+      status: 'up_to_date',
+      current_version: '0.4.2',
+      current_rev: 'abc1234',
+      available_version: null,
+      available_rev: null,
+      source_kind: null,
+      channel: 'git',
+      summary: null,
+      release_url: null,
+      invasiveness: 'invasive_server_restart',
+      active_turns: 0,
+      can_check: true,
+      can_apply: false,
+      disabled_reason: null,
+    },
+    packages: [],
+    ...overrides,
+  };
+}
+
+function jsonRes(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json', ...headers },
+  });
+}
+
+describe('Self-Update U5 behavioral contracts', () => {
+  it('1. parses U2 UpdateCatalogSnapshot fail-closed, enforces read_only, and scrubs secrets (INV-UPD-07)', () => {
+    assert.equal(ver.parseUpdateCatalogSnapshot(null), null);
+    assert.equal(ver.parseUpdateCatalogSnapshot(makeCatalog({ schema_version: 2 })), null);
+    assert.equal(ver.parseUpdateCatalogSnapshot(makeCatalog({ checked_at_ms: -1 })), null);
+    assert.equal(ver.parseUpdateCatalogSnapshot(makeCatalog({ mode: 'bogus' })), null);
+    assert.equal(ver.parseUpdateCatalogSnapshot(makeCatalog({ build_info: { version: '0.4.2', schema_version: 0 } })), null);
+    assert.equal(ver.parseUpdateCatalogSnapshot(makeCatalog({ packages: new Array(257).fill({}) })), null);
+
+    const parsed = ver.parseUpdateCatalogSnapshot(makeCatalog({
+      read_only: true,
+      server: {
+        configured: true,
+        status: 'update_available',
+        current_version: '0.4.2',
+        current_rev: 'abc1234',
+        available_version: '0.4.2',
+        available_rev: 'abc1234',
+        source_kind: 'local_dirty',
+        channel: 'git',
+        summary: 'fix auth Bearer secretToken999 https://alice:pw123@example.com/r?token=xyz99 sk-test123456789',
+        release_url: 'http://example.com/insecure',
+        invasiveness: 'invasive_server_restart',
+        active_turns: 2,
+        can_check: true,
+        can_apply: true,
+      },
+      packages: [
+        { name: 'swarm', enabled: true, version: '1.2.0', available_version: '1.3.0', status: 'update_available', reload_tier: 'package_slot_reload', summary: 'api_key=leakme123' },
+        { name: 'offpkg', enabled: false, version: '0.1.0', available_version: '0.2.0', status: 'update_available', reload_tier: 'package_slot_reload' },
+        { name: '../bad', enabled: true, version: '1.0.0', available_version: '2.0.0', status: 'update_available', reload_tier: 'package_slot_reload' },
+      ],
+    }));
+    assert.ok(parsed);
+    // local_dirty stays update_available even when version & rev match.
+    assert.equal(parsed.server.status, 'update_available');
+    // read_only forces canCheck/canApply false.
+    assert.equal(parsed.server.canCheck, false);
+    assert.equal(parsed.server.canApply, false);
+    assert.equal(parsed.server.releaseUrl, null);
+    assert.equal(parsed.highestTier, 'invasive_server_restart');
+    assert.ok(parsed.server.summary?.includes('<redacted>'));
+    for (const leak of ['secretToken999', 'pw123', 'xyz99', 'sk-test123456789']) {
+      assert.equal(parsed.server.summary?.includes(leak), false, `leaked ${leak}`);
+    }
+    assert.equal(parsed.packages.length, 2);
+    assert.equal(parsed.packages[0]?.summary?.includes('leakme123'), false);
+    assert.equal(parsed.packages[1]?.status, 'unconfigured');
+
+    // Same version & rev without local_dirty downgrades to up_to_date.
+    const same = ver.parseUpdateCatalogSnapshot(makeCatalog({
+      server: {
+        configured: true,
+        status: 'update_available',
+        current_version: '0.4.2',
+        current_rev: 'abc1234',
+        available_version: '0.4.2',
+        available_rev: 'abc1234',
+        source_kind: 'local_ahead',
+        channel: 'git',
+        invasiveness: 'invasive_server_restart',
+        active_turns: 0,
+        can_check: true,
+        can_apply: true,
+      },
+    }));
+    assert.equal(same?.server.status, 'up_to_date');
+    assert.equal(same?.highestTier, null);
+  });
+
+  it('2. [T-UPD-08] coalesces CSS-only, UI, package, and server prompts with explicit invasiveness copy & sticky dismissal', () => {
+    const sess = memStorage();
+    const local = memStorage();
+    const prompts: Array<string> = [];
+    const cssSwaps: string[] = [];
+    const dismissedUi: string[] = [];
+    let clears = 0;
+
+    const ctrl = ver.createUnifiedUpdateController({
+      loadedUiBuildId: '1111222233334444',
+      storage: sess,
+      persistentStorage: local,
+      onPrompt: (p) => prompts.push(`${p.tier}:${p.title}:${p.revisionKey}`),
+      onClearPrompt: () => { clears++; },
+      onCssOnlyUpdate: (id) => cssSwaps.push(id),
+      onDismissUiBuild: (id) => dismissedUi.push(id),
+    });
+
+    // CSS-only: silent swap, 0 toast.
+    ctrl.applyCatalog(makeCatalog({
+      ui: {
+        status: 'update_available',
+        loaded_build_id: '1111222233334444',
+        available_build_id: '1111222299990000',
+        css_only: true,
+        staged: true,
+        can_apply: true,
+        invasiveness: 'seamless_ui_reload',
+      },
+    }));
+    assert.deepEqual(cssSwaps, ['1111222299990000']);
+    assert.equal(ctrl.state.peek().prompt, null);
+    assert.equal(prompts.length, 0);
+
+    // Tier 1 non-CSS UI update.
+    ctrl.setUiUpdate('5555666677778888');
+    const uiP = ctrl.state.peek().prompt;
+    assert.ok(uiP);
+    assert.equal(uiP.title, 'UI update available');
+    assert.equal(uiP.description, '11112222 -> 55556666 (instant refresh, chats stay live)');
+    assert.equal(uiP.actionLabel, 'Refresh UI');
+    assert.equal(uiP.tone, 'info');
+
+    // Tier 2 package update overrides Tier 1 prompt when both pending.
+    ctrl.applyCatalog(makeCatalog({
+      packages: [
+        { name: 'swarm', enabled: true, version: '1.2.0', available_version: '1.3.0', status: 'update_available', reload_tier: 'package_slot_reload' },
+      ],
+    }));
+    const pkgP = ctrl.state.peek().prompt;
+    assert.ok(pkgP);
+    assert.equal(pkgP.title, 'Package update available (swarm)');
+    assert.match(pkgP.description, /1\.2\.0 -> 1\.3\.0 \(hot-reloads swarm plugin slot\)/);
+    assert.equal(pkgP.actionLabel, 'Update Package');
+    assert.equal(pkgP.totalUpdates, 2);
+
+    // Tier 3 server update (source mode) overrides UI + package with warn tone & invasiveness copy.
+    const srvCat = makeCatalog({
+      server: {
+        configured: true,
+        status: 'update_available',
+        current_version: '0.4.2',
+        current_rev: 'abc1234',
+        available_version: '0.4.3',
+        available_rev: 'def5678',
+        source_kind: 'remote_behind',
+        channel: 'git',
+        summary: 'checkpoint flush',
+        release_url: 'https://example.com/releases/v0.4.3',
+        invasiveness: 'invasive_server_restart',
+        active_turns: 1,
+        can_check: true,
+        can_apply: true,
+      },
+      packages: [
+        { name: 'swarm', enabled: true, version: '1.2.0', available_version: '1.3.0', status: 'update_available', reload_tier: 'package_slot_reload' },
+      ],
+    });
+    ctrl.applyCatalog(srvCat);
+    const srvP = ctrl.state.peek().prompt;
+    assert.ok(srvP);
+    assert.equal(srvP.title, 'Server update available');
+    assert.equal(srvP.tone, 'warn');
+    assert.match(srvP.description, /abc1234 -> def5678 \(invasive: rebuilds, drains & pauses active turns, restarts server\)/);
+    assert.equal(srvP.actionLabel, 'Review & Update');
+    assert.equal(srvP.revisionKey, '5555666677778888|def5678|swarm@1.3.0');
+    assert.equal(srvP.totalUpdates, 3);
+
+    // "Later" dismissal persists to sessionStorage, keeps totalUpdates=3, suppresses re-poll & subset.
+    ctrl.dismissPrompt();
+    assert.equal(ctrl.state.peek().prompt, null);
+    assert.equal(ctrl.state.peek().totalUpdates, 3);
+    assert.equal(ctrl.state.peek().hasNonUiUpdate, true);
+    assert.equal(sess.getItem(ver.DISMISSED_UPDATE_REVISION_KEY), '5555666677778888|def5678|swarm@1.3.0');
+    assert.deepEqual(dismissedUi, ['5555666677778888']);
+    assert.ok(clears >= 1);
+
+    const beforeRepoll = prompts.length;
+    ctrl.applyCatalog(srvCat);
+    assert.equal(prompts.length, beforeRepoll);
+    assert.equal(ctrl.state.peek().prompt, null);
+
+    // Applying UI alone leaves subset |def5678|swarm@1.3.0 -> still suppressed (no re-nag!).
+    ctrl.setUiUpdate(null);
+    assert.equal(ctrl.state.peek().prompt, null);
+
+    // Simulated reload (fresh controller sharing sessionStorage) suppresses same rev.
+    const reloadedPrompts: string[] = [];
+    const ctrl2 = ver.createUnifiedUpdateController({
+      loadedUiBuildId: '5555666677778888',
+      storage: sess,
+      persistentStorage: local,
+      onPrompt: (p) => reloadedPrompts.push(p.revisionKey),
+    });
+    ctrl2.applyCatalog(srvCat);
+    assert.deepEqual(reloadedPrompts, []);
+    assert.equal(ctrl2.state.peek().totalUpdates, 2);
+
+    // Newer server rev re-prompts once!
+    const newerCat = makeCatalog({
+      mode: 'release_artifact',
+      server: {
+        ...(srvCat['server'] as Record<string, unknown>),
+        available_rev: '999aaaa',
+        available_version: '0.4.4',
+        source_kind: 'release_manifest',
+      },
+    });
+    ctrl2.applyCatalog(newerCat);
+    assert.deepEqual(reloadedPrompts, ['|999aaaa|']);
+    assert.equal(ver.serverUpdateActionLabel('release_artifact'), 'Update & Restart Server');
+    assert.equal(ver.serverUpdateActionLabel('source_checkout'), 'Rebuild & Restart Server');
+
+    // "Skip this revision" persists across a brand-new sessionStorage via persistentStorage.
+    ctrl2.dismissPrompt({ skip: true });
+    assert.equal(local.getItem(ver.SKIPPED_UPDATE_REVISION_KEY), '|999aaaa|');
+    const ctrl3 = ver.createUnifiedUpdateController({
+      loadedUiBuildId: '5555666677778888',
+      storage: memStorage(),
+      persistentStorage: local,
+    });
+    ctrl3.applyCatalog(newerCat);
+    assert.equal(ctrl3.state.peek().prompt, null);
+    assert.equal(ctrl3.state.peek().totalUpdates, 1);
+  });
+
+  it('3. [INV-UPD-01] suppresses destructive prompts for non-Owner/read-only and shows staged notice when running', () => {
+    const ctrl = ver.createUnifiedUpdateController({
+      loadedUiBuildId: '1111222233334444',
+      isOwner: () => false,
+    });
+    ctrl.applyCatalog(makeCatalog({
+      server: {
+        configured: true,
+        status: 'update_available',
+        current_version: '0.4.2',
+        available_version: '0.4.3',
+        available_rev: 'def5678',
+        channel: 'git',
+        invasiveness: 'invasive_server_restart',
+        active_turns: 0,
+        can_check: true,
+        can_apply: true,
+      },
+    }));
+    assert.equal(ctrl.state.peek().prompt, null, 'non-owner does not get server apply toast');
+
+    // Package update shows read-only "View in Settings".
+    ctrl.applyCatalog(makeCatalog({
+      packages: [{ name: 'swarm', enabled: true, version: '1.0.0', available_version: '1.1.0', status: 'update_available', reload_tier: 'package_slot_reload' }],
+    }));
+    assert.equal(ctrl.state.peek().prompt?.actionKind, 'open_settings');
+    assert.equal(ctrl.state.peek().prompt?.actionLabel, 'View in Settings');
+
+    // Active run displays read-only staged notice.
+    ctrl.applyCatalog(makeCatalog({
+      active_run: { run_id: 'run-42', stage: 'building', started_at_ms: 1000 },
+    }));
+    assert.equal(ctrl.state.peek().prompt?.title, 'Server update staged by owner');
+    assert.equal(ctrl.state.peek().prompt?.readOnlyNotice, true);
+    assert.equal(ctrl.state.peek().prompt?.actionKind, 'open_settings');
+  });
+
+  it('4. [T-UPD-09] tracks UpdateStageEvent, system:maintenance, server_restarting, reconnect hello, and attention:update_rolled_back', () => {
+    const ctrl = ver.createUnifiedUpdateController({ loadedUiBuildId: '1111222233334444', now: () => 5000 });
+
+    ctrl.handleEvent('update_stage', {
+      run_id: 'r1',
+      stage: 'building',
+      message: 'compiling with Authorization: Bearer supersecret999\nline2',
+      timestamp_ms: 5100,
+    });
+    assert.equal(ctrl.state.peek().phase, 'staging');
+    assert.equal(ctrl.state.peek().running, true);
+    assert.equal(ctrl.state.peek().reconnecting, false);
+    assert.equal(ctrl.state.peek().logs[0]?.message.includes('supersecret999'), false);
+    assert.equal(ctrl.state.peek().logs[0]?.message.includes('<redacted>'), true);
+
+    // U4 system:maintenance draining -> reconnecting pill on.
+    ctrl.handleNode({
+      id: 'system:maintenance',
+      tags: ['state', 'maintenance'],
+      body: { mode: 'draining', run_id: 'r1', target_slot: 'slot-v2', started_at_ms: 5200 },
+    });
+    assert.equal(ctrl.state.peek().phase, 'draining');
+    assert.equal(ctrl.state.peek().reconnecting, true);
+
+    ctrl.handleEvent('server_restarting', { reason: 'self_update', target_rev: 'def5678901234', retry_after_ms: 2000 });
+    assert.equal(ctrl.state.peek().phase, 'restarting');
+    assert.equal(ctrl.state.peek().reconnecting, true);
+
+    // Reconnect hello clears reconnecting pill and surfaces new UI build as opt-in prompt.
+    ctrl.handleReconnectHello('9999888877776666');
+    assert.equal(ctrl.state.peek().reconnecting, false);
+    assert.equal(ctrl.state.peek().stage, 'complete');
+    assert.equal(ctrl.state.peek().prompt?.title, 'UI update available');
+
+    // U3 rollback InboxNode (`attention:update_rolled_back`) renders scrubbed alert & clears on resolve/delete.
+    ctrl.handleNode({
+      id: 'inbox_update_rollback_1',
+      tags: ['inbox', 'status:pending', 'attention:stalled', 'update_rolled_back', 'attention:update_rolled_back'],
+      body: {
+        inbox_kind: 'digest',
+        status: 'pending',
+        blocked_kind: 'update_rolled_back',
+        payload: {
+          attention: 'attention:update_rolled_back',
+          title: 'Self-update rolled back to slot-v1',
+          run_id: 'r2',
+          failed_slot: 'slot-v2',
+          restored_slot: 'slot-v1',
+          reason: '/readyz timed out token=topsecret42',
+          quarantined: true,
+          created_at: 6000,
+        },
+      },
+    });
+    const rb = ctrl.state.peek().rollbackAlert;
+    assert.ok(rb);
+    assert.equal(rb.attention, 'attention:update_rolled_back');
+    assert.equal(rb.failedSlot, 'slot-v2');
+    assert.equal(rb.restoredSlot, 'slot-v1');
+    assert.equal(rb.quarantined, true);
+    assert.equal(rb.reason.includes('topsecret42'), false);
+    assert.equal(rb.reason.includes('<redacted>'), true);
+
+    // Resolved node clears banner.
+    ctrl.handleNode({
+      id: 'inbox_update_rollback_1',
+      tags: ['inbox', 'status:resolved', 'attention:update_rolled_back'],
+      body: { status: 'resolved', blocked_kind: 'update_rolled_back' },
+    });
+    assert.equal(ctrl.state.peek().rollbackAlert, null);
+
+    // Log cap stays bounded at 200.
+    for (let i = 0; i < 220; i++) ctrl.appendLog(`line ${i}`);
+    assert.equal(ctrl.state.peek().logs.length, 200);
+    assert.equal(ctrl.state.peek().logs[199]?.message, 'line 219');
+  });
+
+  it('5. dispatches strict Direct-Store & HTTP update commands with OneWay approval_ref + params_sha256', async () => {
+    const commits: Array<Record<string, unknown>> = [];
+    const client = createImpClient({
+      fetch: async (input, init) => {
+        const u = String(input);
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+        if (u.endsWith('/api/v1/commit')) {
+          commits.push(body);
+          return jsonRes({ head_seq: commits.length, nodes: [] });
+        }
+        if (u.endsWith('/api/v1/read')) {
+          const id = ((body['read'] as Record<string, Record<string, string>>)['Node']!)['id']!;
+          return jsonRes({
+            result: {
+              Node: {
+                id,
+                tags: ['agent_command', 'status:succeeded'],
+                owner: 'human:alice',
+                body: { result: { ok: true, restarting: true } },
+                version: 2,
+                updated_at: 1000,
+              },
+            },
+          });
+        }
+        return jsonRes({}, 404);
+      },
+    });
+    const binding = ds.bindDirectStoreConfig(client, { stores: [{ id: 'main', url: 'http://127.0.0.1:7710' }] });
+    (globalThis as Record<string, unknown>)['__impDirectStoreConfig'] = binding.config;
+    try {
+      const api = ver.createHttpVersionsApi(client);
+      await api.checkUpdates!();
+      const checkOps = commits[0]!['ops'] as Array<{ PutNode: { body: Record<string, unknown> } }>;
+      assert.equal(checkOps[0]!.PutNode.body['op'], 'upgrade.status');
+      assert.equal(checkOps[0]!.PutNode.body['door'], 'read');
+      assert.deepEqual(checkOps[0]!.PutNode.body['params'], { probe: true });
+
+      // Fail closed when approvedBy is missing or an agent principal.
+      await assert.rejects(() => api.applyServerUpdate!({ targetRev: 'def5678' }), /approval/i);
+      await assert.rejects(() => api.applyServerUpdate!({ targetRev: 'def5678', approvedBy: 'agent:worker1' }), /approval/i);
+
+      await api.applyServerUpdate!({ targetRev: 'def5678', force: false, approvedBy: 'human:alice' });
+      const applyOps = commits[1]!['ops'] as Array<{ PutNode: { id: string; tags: string[]; body: Record<string, unknown> } }>;
+      assert.equal(applyOps.length, 2, 'co-commits approval node + agent_command');
+      const approvalNode = applyOps[0]!.PutNode;
+      const cmdNode = applyOps[1]!.PutNode;
+      assert.deepEqual(approvalNode.tags, ['approval', 'status:approved']);
+      assert.equal(approvalNode.body['approved_by'], 'human:alice');
+      assert.equal(approvalNode.body['params_sha256'], await sha256HexCanonicalJson({ target_rev: 'def5678', force: false }));
+      assert.equal(cmdNode.body['op'], 'upgrade.apply');
+      assert.equal(cmdNode.body['door'], 'one_way');
+      // Strictly matches UpgradeApplyParams (deny_unknown_fields).
+      assert.deepEqual(cmdNode.body['params'], { target_rev: 'def5678', force: false });
+
+      await api.applyPackageUpdate!({ name: 'swarm' });
+      const pkgOps = commits[2]!['ops'] as Array<{ PutNode: { body: Record<string, unknown> } }>;
+      assert.equal(pkgOps[0]!.PutNode.body['op'], 'plugin.restart');
+      assert.deepEqual(pkgOps[0]!.PutNode.body['params'], { name: 'swarm' });
+      await assert.rejects(() => api.applyPackageUpdate!({ name: '../evil' }), /Invalid package/i);
+
+      await api.rollbackToLkg!({ targetSlot: 'slot-v1', approvedBy: 'alice' });
+      const rbOps = commits[3]!['ops'] as Array<{ PutNode: { body: Record<string, unknown> } }>;
+      assert.equal(rbOps[1]!.PutNode.body['op'], 'upgrade.rollback');
+      assert.deepEqual(rbOps[1]!.PutNode.body['params'], { target_slot: 'slot-v1' });
+    } finally {
+      delete (globalThis as Record<string, unknown>)['__impDirectStoreConfig'];
+    }
+
+    // HTTP mode calls only registered routes and fails closed cleanly on rollback (no fake route).
+    const httpCalls: string[] = [];
+    const httpClient = createImpClient({
+      fetch: async (input, init) => {
+        httpCalls.push(`${init?.method ?? 'GET'} ${String(input)}`);
+        return jsonRes({ ok: true, restarting: false });
+      },
+    });
+    const httpApi = ver.createHttpVersionsApi(httpClient);
+    await httpApi.applyServerUpdate!({ targetRev: 'def5678' });
+    await httpApi.applyPackageUpdate!({ name: 'swarm' });
+    await assert.rejects(() => httpApi.rollbackToLkg!({ targetSlot: 'slot-v1' }), /imp upgrade rollback/);
+    assert.deepEqual(httpCalls, ['POST /api/upgrade', 'POST /api/plugins/swarm/restart']);
+  });
+
+  it('6. handles cancel, 409 conflict, 403, and 401 in runConfirmedServerUpdate without losing state', async () => {
+    const updates = ver.createUnifiedUpdateController();
+    let calls = 0;
+    const cancelled = await ver.runConfirmedServerUpdate({
+      api: { applyServerUpdate: async () => { calls++; return { ok: true }; } },
+      updates,
+      mode: 'source_checkout',
+      server: { currentRev: 'abc', availableRev: 'def', activeTurns: 1, releaseUrl: 'https://example.com/r' },
+      confirm: async (req) => {
+        assert.equal(req.confirmLabel, 'Rebuild & Restart Server');
+        assert.match(req.description, /1 active agent turn will be safely paused, checkpointed, and resumed/);
+        assert.equal(req.releaseUrl, 'https://example.com/r');
+        return false;
+      },
+    });
+    assert.equal(cancelled, false);
+    assert.equal(calls, 0);
+    assert.equal(updates.state.peek().running, false);
+
+    // 409 conflict does not mark failed.
+    const conflict = await ver.runConfirmedServerUpdate({
+      api: { applyServerUpdate: async () => { throw Object.assign(new Error('busy'), { status: 409, code: 'E_UPDATE_IN_PROGRESS' }); } },
+      updates,
+      mode: 'source_checkout',
+      server: { currentRev: 'abc', availableRev: 'def' },
+      confirm: async () => true,
+    });
+    assert.equal(conflict, false);
+    assert.equal(updates.state.peek().lastError, null);
+    assert.match(updates.state.peek().logs.at(-1)!.message, /Another update is currently running/);
+
+    // 401 invokes onAuthRequired and clears optimistic running state.
+    let authHits = 0;
+    const unauth = await ver.runConfirmedServerUpdate({
+      api: { applyServerUpdate: async () => { throw Object.assign(new Error('nope'), { status: 401 }); } },
+      updates,
+      mode: 'source_checkout',
+      server: { currentRev: 'abc', availableRev: 'def' },
+      confirm: async () => true,
+      onAuthRequired: () => { authHits++; },
+    });
+    assert.equal(unauth, false);
+    assert.equal(authHits, 1);
+    assert.equal(updates.state.peek().running, false);
+  });
+
+  it('7. [T-UPD-10] maps 3-step onboarding update policies and shouldShowFirstRunOnboarding accurately', () => {
+    assert.deepEqual(
+      ob.FIRST_RUN_ONBOARDING_STEPS.map((s) => `${s.step}. ${s.label}`),
+      ['1. Provider', '2. Updates', '3. Ready'],
+    );
+    assert.deepEqual(ob.updatePolicyToSettings('prompt'), { enabled: true, autoApply: false, deferWhenBusy: true });
+    assert.deepEqual(ob.updatePolicyToSettings('auto_idle'), { enabled: true, autoApply: true, deferWhenBusy: true });
+    assert.deepEqual(ob.updatePolicyToSettings('manual'), { enabled: false, autoApply: false, deferWhenBusy: true });
+    assert.equal(ob.settingsToUpdatePolicy({ enabled: true, autoApply: false }), 'prompt');
+    assert.equal(ob.settingsToUpdatePolicy({ enabled: true, autoApply: true }), 'auto_idle');
+    assert.equal(ob.settingsToUpdatePolicy({ enabled: false, autoApply: true }), 'manual');
+    assert.equal(ob.parseUpdatePolicy('invalid'), null);
+
+    const store = memStorage();
+    const unconfigured = {
+      plugin: 'anthropic',
+      enabled: false,
+      has_setup: true,
+      is_harness_provider: true,
+      state: 'ready' as const,
+      summary: 'Detected env key',
+      binaries: [],
+      secrets: [{ key: 'ANTHROPIC_API_KEY', present: true, backend: 'environment' as const }],
+    };
+    assert.equal(ob.shouldShowFirstRunOnboarding({ providers: [unconfigured], storage: store }), true);
+    assert.equal(ob.shouldShowFirstRunOnboarding({ providers: [unconfigured], storage: store, readOnly: true }), false);
+    assert.equal(ob.shouldShowFirstRunOnboarding({ providers: [{ ...unconfigured, enabled: true }], storage: store }), false);
+    store.setItem(ob.FIRST_RUN_ONBOARDING_KEY, 'dismissed');
+    assert.equal(ob.shouldShowFirstRunOnboarding({ providers: [unconfigured], storage: store }), false);
+  });
+});

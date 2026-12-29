@@ -143,9 +143,9 @@ export function auditCompositorCss(css: string, label: string): string[] {
       : (m === "'ios'" || m === '"ios"' ? "'ios'" : '""'),
   );
   const iosGlassSel =
-    label === 'plugins/workbench/ui/topbar.css'
+    label === 'packages/workbench/ui/topbar.css'
       ? "html[data-imp-host='ios'] #pane-topbar"
-      : label === 'plugins/workbench/ui/bottombar.css'
+      : label === 'packages/workbench/ui/bottombar.css'
         ? "html[data-imp-host='ios'] #pane-bottombar"
         : null;
   const allowedBfSpans: Array<[number, number]> = [];
@@ -176,10 +176,10 @@ export function auditCompositorCss(css: string, label: string): string[] {
 
 function listV2CssFiles(): string[] {
   const dirs = ['ui/theme', 'ui/theme/themes', 'ui/components', 'ui/gallery'];
-  const pluginsRoot = join(REPO_DIR, 'plugins');
+  const pluginsRoot = join(REPO_DIR, 'packages');
   if (existsSync(pluginsRoot)) {
     for (const plug of readdirSync(pluginsRoot).sort()) {
-      if (existsSync(join(pluginsRoot, plug, 'ui'))) dirs.push(`plugins/${plug}/ui`);
+      if (existsSync(join(pluginsRoot, plug, 'ui'))) dirs.push(`packages/${plug}/ui`);
     }
   }
   const out: string[] = [];
@@ -251,7 +251,7 @@ describe('W6 120Hz static compositor-only, will-change, timer & reduced-motion g
       "@supports (backdrop-filter: blur(1px)) { html[data-imp-host='android'] #pane-topbar { backdrop-filter: blur(12px); } }\n" +
         "@media (prefers-reduced-transparency: reduce) { html[data-imp-host='ios'] #pane-topbar { backdrop-filter: none; } }",
     ]) {
-      const got = auditCompositorCss(badIos, 'plugins/workbench/ui/topbar.css');
+      const got = auditCompositorCss(badIos, 'packages/workbench/ui/topbar.css');
       assert.ok(got.some((f) => f.includes('backdrop-filter')), `expected iOS glass guard rejection, got ${JSON.stringify(got)}`);
     }
     assert.deepEqual(
@@ -267,16 +267,19 @@ describe('W6 120Hz static compositor-only, will-change, timer & reduced-motion g
   });
 
   it('keeps ambient & data widgets free of fixed-fps JS wobble loops and reduced-motion token rules complete', () => {
-    const pet = readFileSync(join(REPO_DIR, 'plugins/swarm/ui/agents_pet.ts'), 'utf8');
+    const pet = readFileSync(join(REPO_DIR, 'packages/swarm/ui/agents_pet.ts'), 'utf8');
     assert.doesNotMatch(pet, /requestAnimationFrame/, 'agents_pet.ts must not run a JS rAF wobble loop');
     assert.match(pet, /swarm-cat-bob/, 'agents_pet.ts renders compositor bob layer');
     const tokens = readFileSync(join(REPO_DIR, 'ui/theme/tokens.css'), 'utf8');
     assert.match(tokens, /html:is\(\[data-motion='reduce'\],\s*\[data-motion='reduced'\]\)/);
-    const petCss = readFileSync(join(REPO_DIR, 'plugins/swarm/ui/agents_pet.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    const petCss = readFileSync(join(REPO_DIR, 'packages/swarm/ui/agents_pet.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
     assert.doesNotMatch(petCss, /!important/, 'agents_pet.css must layer stop rules cleanly without !important');
-    const pill = readFileSync(join(REPO_DIR, 'plugins/models/ui/quota_pill.ts'), 'utf8');
-    assert.match(pill, /dial-needle-layer/, 'quota_pill uses compositor outer-SVG needle rotation layer');
-    assert.match(pill, /dial-hub-layer/, 'quota_pill preserves static hub cap layer above rotating needle');
+    const pill = readFileSync(join(REPO_DIR, 'packages/models/ui/quota_pill.ts'), 'utf8');
+    const dialHelpers = readFileSync(join(REPO_DIR, 'ui/components/dial_helpers.ts'), 'utf8');
+    assert.match(pill, /createDialStage/, 'quota_pill uses shared static radial arc dial stage');
+    assert.match(pill, /syncDialStage/, 'quota_pill updates radial arc dial in place via syncDialStage');
+    assert.doesNotMatch(pill, /dial-needle-layer|dial-hub-layer/, 'removed dial needle/hub layers must not return to quota_pill');
+    assert.doesNotMatch(dialHelpers, /dial-needle-layer|dial-hub-layer|requestAnimationFrame|animate\(/, 'dial_helpers stays static without rAF or removed needle/hub layers');
     assert.doesNotMatch(pill, /computeSmoothedNeedle|requestAnimationFrame/);
     assert.doesNotMatch(pet, /buildCatPetSvg/, 'dead duplicate buildCatPetSvg removed');
     const feedCss = readFileSync(join(REPO_DIR, 'ui/components/feed.css'), 'utf8');
@@ -359,9 +362,9 @@ const PAGE_HTML = `<!doctype html>
 </script>
 <link rel="stylesheet" href="/ui/theme/index.css">
 ${ALL_COMPONENTS.map((n) => `<link rel="stylesheet" href="/ui/components/${n}.css">`).join('\n')}
-<link rel="stylesheet" href="/plugins/swarm/ui/agents_pet.css">
-<link rel="stylesheet" href="/plugins/swarm/ui/thread.css">
-<link rel="stylesheet" href="/plugins/models/ui/quota.css">
+<link rel="stylesheet" href="/packages/swarm/ui/agents_pet.css">
+<link rel="stylesheet" href="/packages/swarm/ui/thread.css">
+<link rel="stylesheet" href="/packages/models/ui/quota.css">
 <style>
   html, body { inline-size: 100%; block-size: 100%; margin: 0; padding: 0; overflow: hidden; }
   #stage { position: relative; inline-size: 100%; block-size: 100%; padding: 16px; box-sizing: border-box; }
@@ -685,10 +688,10 @@ describe('W6 120Hz real headless Chrome CDP compositor, 4x-CPU mobile & reduced-
     await cdp.eval(`
       await Promise.all([
         ${ALL_COMPONENTS.map((n) => `import('/ui/components/${n}.js')`).join(',\n        ')},
-        import('/plugins/swarm/ui/agents_pet.js'),
-        import('/plugins/models/ui/quota_pill.js'),
+        import('/packages/swarm/ui/agents_pet.js'),
+        import('/packages/models/ui/quota_pill.js'),
       ]);
-      const { createSwarmAgentsPetFactory } = await import('/plugins/swarm/ui/agents_pet.js');
+      const { createSwarmAgentsPetFactory } = await import('/packages/swarm/ui/agents_pet.js');
       const { signal } = await import('/ui/core/reactive.js');
       window.__mountPet = (parent, state = 'working') => {
         const ac = new AbortController();
@@ -867,7 +870,7 @@ describe('W6 120Hz real headless Chrome CDP compositor, 4x-CPU mobile & reduced-
           const pr = document.createElement('imp-progress'); pr.setAttribute('aria-label', 'Busy'); stage.appendChild(pr);
           const mt = document.createElement('imp-meter'); mt.id = 'm-mt'; mt.setAttribute('label', 'Quota'); mt.value = 25; stage.appendChild(mt);
           const pill = document.createElement('imp-models-quota-pill'); pill.id = 'm-pill';
-          pill.setData({ buckets: [{ bucket_key: 'a:p1', display_name: 'Primary', provider: 'a', remaining_fraction: 0.80, updated_ms: Date.now() }] });
+          pill.setData({ profiles: [{ bucket_key: 'a:p1', display_name: 'Primary', provider: 'a', updated_ms: Date.now(), constraints: [{ kind: 'rolling_budget', id: 'primary', window_ms: 3_600_000, unit: 'requests', remaining_fraction: 0.80 }] }] });
           stage.appendChild(pill);
           if (window.__pet) window.__pet.dispose();
           window.__pet = window.__mountPet(stage, 'working');
@@ -907,7 +910,7 @@ describe('W6 120Hz real headless Chrome CDP compositor, 4x-CPU mobile & reduced-
           document.getElementById('m-cb').click(); await wait(240);
           const tabs = document.getElementById('m-tabs'); tabs.value = 't2'; await wait(260); tabs.value = 't3'; await wait(260);
           document.getElementById('m-mt').value = 78; await wait(240);
-          document.getElementById('m-pill').setData({ buckets: [{ bucket_key: 'a:p1', display_name: 'Primary', provider: 'a', remaining_fraction: 0.24, updated_ms: Date.now() }] });
+          document.getElementById('m-pill').setData({ profiles: [{ bucket_key: 'a:p1', display_name: 'Primary', provider: 'a', updated_ms: Date.now(), constraints: [{ kind: 'rolling_budget', id: 'primary', window_ms: 3_600_000, unit: 'requests', remaining_fraction: 0.24 }] }] });
           await wait(260);
           for (const [mood, tone] of [['idle', 'warn'], ['sleeping', 'warn'], ['attention', 'warn'], ['attention', 'danger'], ['working', 'warn']]) {
             window.__pet.setMood(mood, tone);
@@ -940,12 +943,13 @@ describe('W6 120Hz real headless Chrome CDP compositor, 4x-CPU mobile & reduced-
     }
   });
 
-  it('proves 0 idle rAF/Layout/Paint burn, 120ms button loading gate, 0 per-move plot reflow & compositor cat/dial', async (t) => {
+  it('proves 0 idle rAF/Layout/Paint burn, 120ms button loading gate, 0 per-move plot reflow & compositor cat/static dial', async (t) => {
     if (!cdp) { t.skip('Chrome unavailable'); return; }
-    // 1. Button 120ms LOADING_DELAY_MS gate + plot cached-rect hover with scroll invalidation + dial WAAPI delta glide.
+    // 1. Button 120ms LOADING_DELAY_MS gate + plot cached-rect hover with scroll invalidation + static radial arc dial update.
     const check = await cdp.eval<{
       btnHiddenAt40ms: boolean; btnShownAt190ms: boolean; btnFastNoFlash: boolean;
-      plotBcrReads: number; dialRotated: boolean; catRunningComposited: number;
+      plotBcrReads: number; dialUpdated: boolean; dialRemovedLayers: number;
+      dialRunningAnims: number; dialSetDataRafs: number; catRunningComposited: number;
     }>(`
       const stage = document.getElementById('stage');
       stage.replaceChildren();
@@ -983,13 +987,36 @@ describe('W6 120Hz real headless Chrome CDP compositor, 4x-CPU mobile & reduced-
 
       // Prepare idle scene: visible quota_pill, hidden skeleton, working agents_pet (compositor CSS only, 0 rAF),
       // and verify closed-popover pet is animation:none + attention+patted resolves to swarm-cat-pat-wiggle in FULL motion.
+      // When run standalone (--test-name-pattern), let headless Chrome's one-shot ~2.3s startup commit settle first.
+      if (performance.now() < 2600) await wait(Math.ceil(2600 - performance.now()));
       stage.replaceChildren();
       const pill = document.createElement('imp-models-quota-pill');
-      pill.setData({ buckets: [{ bucket_key: 'a:p1', display_name: 'Primary', provider: 'a', remaining_fraction: 0.85, updated_ms: Date.now() }] });
+      const pillProfile = (rem) => ({
+        profiles: [{
+          bucket_key: 'a:p1', display_name: 'Primary', provider: 'a', updated_ms: Date.now(),
+          constraints: [{ kind: 'rolling_budget', id: 'primary', window_ms: 3_600_000, unit: 'requests', remaining_fraction: rem }],
+        }],
+      });
+      pill.setData(pillProfile(0.85));
       stage.appendChild(pill);
-      pill.setData({ buckets: [{ bucket_key: 'a:p1', display_name: 'Primary', provider: 'a', remaining_fraction: 0.20, updated_ms: Date.now() }] });
-      const needleLayer = pill.querySelector('[data-part="dial-needle-layer"]');
-      const dialRotated = (needleLayer?.getAnimations().filter((a) => a.playState === 'running').length ?? 0) === 1;
+      const initialDialText = pill.querySelector('[data-part="dial-pct"]')?.textContent?.trim() || '';
+      const initialDialDash = pill.querySelector('[data-part="dial-arc"]')?.getAttribute('stroke-dasharray') || '';
+      let dialSetDataRafs = 0;
+      const origRaf = window.requestAnimationFrame.bind(window);
+      window.requestAnimationFrame = (cb) => { dialSetDataRafs++; return origRaf(cb); };
+      try {
+        pill.setData(pillProfile(0.20));
+      } finally {
+        window.requestAnimationFrame = origRaf;
+      }
+      const updatedDialText = pill.querySelector('[data-part="dial-pct"]')?.textContent?.trim() || '';
+      const updatedDialDash = pill.querySelector('[data-part="dial-arc"]')?.getAttribute('stroke-dasharray') || '';
+      const dialRemovedLayers = pill.querySelectorAll(
+        '[data-part="dial-needle-layer"], [data-part="dial-hub-layer"], [data-part="dial-needle"], [data-part="dial-hub"], [data-part="dial-empty"]',
+      ).length;
+      const dialRunningAnims = pill.getAnimations({ subtree: true }).filter((a) => a.playState === 'running').length;
+      const dialUpdated = initialDialText === '15%' && updatedDialText === '80%'
+        && initialDialDash === '15 100' && updatedDialDash === '80 100';
       await wait(240);
 
       const sk = document.createElement('imp-skeleton'); sk.hidden = true; stage.appendChild(sk);
@@ -1007,14 +1034,20 @@ describe('W6 120Hz real headless Chrome CDP compositor, 4x-CPU mobile & reduced-
       await wait(60);
       const catRunningComposited = closedPopAnim === 'none' && patOverAttn === 'swarm-cat-pat-wiggle'
         ? window.__pet.host.getAnimations({ subtree: true }).filter((a) => a.playState === 'running').length : -1;
-      return { btnHiddenAt40ms, btnShownAt190ms, btnFastNoFlash, plotBcrReads, dialRotated, catRunningComposited };
+      return {
+        btnHiddenAt40ms, btnShownAt190ms, btnFastNoFlash, plotBcrReads,
+        dialUpdated, dialRemovedLayers, dialRunningAnims, dialSetDataRafs, catRunningComposited,
+      };
     `);
 
     assert.equal(check.btnHiddenAt40ms, true);
     assert.equal(check.btnShownAt190ms, true);
     assert.equal(check.btnFastNoFlash, true);
     assert.equal(check.plotBcrReads, 2, '1 cached read across 30 moves + 1 fresh read across 10 post-scroll moves');
-    assert.equal(check.dialRotated, true);
+    assert.equal(check.dialUpdated, true, 'quota_pill static radial arc dial reflects setData (15% -> 80%)');
+    assert.equal(check.dialRemovedLayers, 0, 'removed dial-needle/hub/empty layers must stay absent');
+    assert.equal(check.dialRunningAnims, 0, 'static radial arc dial update runs 0 animations');
+    assert.equal(check.dialSetDataRafs, 0, 'quota_pill setData schedules 0 requestAnimationFrame callbacks');
     assert.ok(check.catRunningComposited >= 1, 'working cat runs pure CSS compositor keyframes');
 
     // 2. 1.2s idle settle window: 0 JS rAF, 0 Layout, 0 Paint while cat runs purely on compositor!
@@ -1100,9 +1133,15 @@ describe('W6 120Hz real headless Chrome CDP compositor, 4x-CPU mobile & reduced-
         }
         const petGuardsOk = wNone && dNone && aNone && closedPopNone;
         const pill = document.createElement('imp-models-quota-pill');
-        pill.setData({ buckets: [{ bucket_key: 'a:p1', display_name: 'P', provider: 'a', remaining_fraction: 0.90, updated_ms: Date.now() }] });
+        const mkPill = (rem) => ({
+          profiles: [{
+            bucket_key: 'a:p1', display_name: 'P', provider: 'a', updated_ms: Date.now(),
+            constraints: [{ kind: 'rolling_budget', id: 'primary', window_ms: 3_600_000, unit: 'requests', remaining_fraction: rem }],
+          }],
+        });
+        pill.setData(mkPill(0.90));
         stage.appendChild(pill);
-        pill.setData({ buckets: [{ bucket_key: 'a:p1', display_name: 'P', provider: 'a', remaining_fraction: 0.10, updated_ms: Date.now() }] });
+        pill.setData(mkPill(0.10));
         const dialAnims = pill.getAnimations({ subtree: true }).filter((a) => a.playState === 'running').length;
 
         const drw = document.createElement('imp-drawer'); drw.title = 'D'; stage.appendChild(drw);
@@ -1209,14 +1248,15 @@ describe('W6 120Hz real headless Chrome CDP compositor, 4x-CPU mobile & reduced-
     assert.ok(rmEdge.sheetClosedOff > 0, `expected sheet spring parked off-screen, got ${rmEdge.sheetClosedOff}`);
   });
 
-  it('preserves quota-pill hub z-order, C0 mid-flight needle retarget, and full popover row invalidation', async (t) => {
+  it('preserves quota-pill static radial arc stage, in-place rapid updates, and full popover row invalidation', async (t) => {
     if (!cdp) return t.skip('headless Chrome unavailable');
     await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] });
     const out = await cdp.eval<{
-      stageParts: string[]; midRetargetDeltaOk: boolean;
+      stageParts: string[]; dialParts: string[]; removedDialLayers: number;
+      rapidUpdatePreservedDom: boolean; rapidUpdateTexts: string[]; rapidUpdateDashes: string[];
+      rapidUpdateRunningAnims: number; rapidUpdateRafs: number;
       sameNodeOnNoop: boolean; badgeAfterWindowExpire: string; toneAfterWarn: string; navUrl: string;
     }>(`
-      const wait = (ms) => new Promise((r) => setTimeout(r, ms));
       const root = document.documentElement;
       root.removeAttribute('data-motion');
       root.style.removeProperty('--imp-motion-scale');
@@ -1224,37 +1264,59 @@ describe('W6 120Hz real headless Chrome CDP compositor, 4x-CPU mobile & reduced-
       stage.replaceChildren();
       const pill = document.createElement('imp-models-quota-pill');
       const now = Date.now();
-      pill.setData({ buckets: [{ bucket_key: 'a:p1', display_name: 'Pool A', provider: 'a', remaining_fraction: 0.90, window_seconds: 3600, reset_time_ms: now + 600_000, updated_ms: now }] });
+      const mkProfile = (rem, extra = {}) => ({
+        bucket_key: 'a:p1',
+        display_name: 'Pool A',
+        provider: 'a',
+        updated_ms: now,
+        constraints: [{ kind: 'rolling_budget', id: 'primary', window_ms: 3_600_000, unit: 'requests', remaining_fraction: rem, reset_at_ms: now + 600_000 }],
+        ...extra,
+      });
+      pill.setData({ profiles: [mkProfile(0.90)] }, now);
       stage.appendChild(pill);
+      const stageEl = pill.querySelector("[data-part='dial-stage']");
+      const dialEl = pill.querySelector("[data-part='dial']");
+      const arcEl = pill.querySelector("[data-part='dial-arc']");
+      const pctEl = pill.querySelector("[data-part='dial-pct']");
       const stageParts = [...pill.querySelectorAll("[data-part='dial-stage'] > *")].map((n) => n.getAttribute('data-part') || '');
+      const dialParts = [...pill.querySelectorAll("[data-part='dial'] > *")].map((n) => n.getAttribute('data-part') || '');
+      const removedDialLayers = pill.querySelectorAll(
+        "[data-part='dial-needle-layer'], [data-part='dial-hub-layer'], [data-part='dial-needle'], [data-part='dial-hub'], [data-part='dial-empty']",
+      ).length;
 
-      // Mid-flight needle retarget: swing 10% -> 90%, pause partway, then update 90% -> 88%;
-      // start keyframe of second WAAPI must stay near the current mid-flight angle (not jump to 0deg).
-      pill.setData({ buckets: [{ bucket_key: 'a:p1', display_name: 'Pool A', provider: 'a', remaining_fraction: 0.10, window_seconds: 3600, reset_time_ms: now + 600_000, updated_ms: now }] });
-      await wait(40);
-      const layer = pill.querySelector("[data-part='dial-needle-layer']");
-      const m1 = getComputedStyle(layer).transform.match(/^matrix\\(([^,]+),([^,]+)/);
-      const midAngle = m1 ? Math.abs((Math.atan2(Number(m1[2]), Number(m1[1])) * 180) / Math.PI) : 0;
-      pill.setData({ buckets: [{ bucket_key: 'a:p1', display_name: 'Pool A', provider: 'a', remaining_fraction: 0.12, window_seconds: 3600, reset_time_ms: now + 600_000, updated_ms: now }] });
-      const anim2 = layer.getAnimations().find((a) => a.playState === 'running');
-      const kf0 = anim2?.effect?.getKeyframes?.()?.[0]?.transform || '';
-      const rotMatch = String(kf0).match(/rotate\\(([-0-9.]+)deg\\)/);
-      const startDelta = rotMatch ? Math.abs(Number(rotMatch[1])) : 0;
-      const midRetargetDeltaOk = midAngle < 2 || startDelta > 8;
+      // Rapid setData updates (10% -> 90% -> 88%) mutate the static radial arc & percentage in place with 0 rAF / 0 running animations.
+      const rapidUpdateTexts = [pctEl?.textContent?.trim() || ''];
+      const rapidUpdateDashes = [arcEl?.getAttribute('stroke-dasharray') || ''];
+      let rapidUpdateRafs = 0;
+      const origRaf = window.requestAnimationFrame.bind(window);
+      window.requestAnimationFrame = (cb) => { rapidUpdateRafs++; return origRaf(cb); };
+      try {
+        pill.setData({ profiles: [mkProfile(0.10)] }, now);
+        rapidUpdateTexts.push(pctEl?.textContent?.trim() || '');
+        rapidUpdateDashes.push(arcEl?.getAttribute('stroke-dasharray') || '');
+        pill.setData({ profiles: [mkProfile(0.12)] }, now);
+        rapidUpdateTexts.push(pctEl?.textContent?.trim() || '');
+        rapidUpdateDashes.push(arcEl?.getAttribute('stroke-dasharray') || '');
+      } finally {
+        window.requestAnimationFrame = origRaf;
+      }
+      const rapidUpdatePreservedDom = pill.querySelector("[data-part='dial-stage']") === stageEl
+        && pill.querySelector("[data-part='dial']") === dialEl
+        && pill.querySelector("[data-part='dial-arc']") === arcEl
+        && pill.querySelector("[data-part='dial-pct']") === pctEl;
+      const rapidUpdateRunningAnims = pill.getAnimations({ subtree: true }).filter((a) => a.playState === 'running').length;
 
       // Popover list signature: identical snapshot keeps DOM identity, while window/dial metadata changes re-render.
       pill.openPopover();
       const row0 = pill.querySelector("[data-bucket-key='a:p1']");
-      pill.setData({ buckets: [{ bucket_key: 'a:p1', display_name: 'Pool A', provider: 'a', remaining_fraction: 0.12, window_seconds: 3600, reset_time_ms: now + 600_000, updated_ms: now }] });
-      const sameNodeOnNoop = pill.querySelector("[data-bucket-key='a:p1']") === row0;
+      pill.setData({ profiles: [mkProfile(0.12)] }, now);
+      const sameNodeOnNoop = Boolean(row0) && pill.querySelector("[data-bucket-key='a:p1']") === row0;
       pill.setData({
         routing: { quotaDial: 'lsp' },
-        buckets: [{
-          bucket_key: 'a:p1', display_name: 'Pool A', provider: 'a', remaining_fraction: 0.12,
-          window_seconds: 3600, reset_time_ms: now + 600_000, updated_ms: now,
+        profiles: [mkProfile(0.12, {
           meta: JSON.stringify({ dial: { source: 'lsp', ratio: 0.84, label: 'Peak', tsMs: now, warnPct: 70, dangerPct: 90 } }),
-        }],
-      });
+        })],
+      }, now);
       const badgeAfterWindowExpire = pill.querySelector("[data-bucket-key='a:p1'] imp-badge")?.textContent?.trim() || '';
       const toneAfterWarn = pill.querySelector("[data-bucket-key='a:p1'] imp-badge")?.getAttribute('tone') || '';
       // Change ONLY dial.targetRoute + pool_kind (leaving label/pct/subtitle unchanged) and assert imp-quota-navigate receives new URL.
@@ -1262,18 +1324,27 @@ describe('W6 120Hz real headless Chrome CDP compositor, 4x-CPU mobile & reduced-
       pill.addEventListener('imp-quota-navigate', (ev) => { navUrl = ev.detail?.url || ''; }, { once: true });
       pill.setData({
         routing: { quotaDial: 'lsp' },
-        buckets: [{
-          bucket_key: 'a:p1', display_name: 'Pool A', provider: 'a', remaining_fraction: 0.12, pool_kind: 'slot',
-          window_seconds: 3600, reset_time_ms: now + 600_000, updated_ms: now,
+        profiles: [mkProfile(0.12, {
+          pool_kind: 'slot',
           meta: JSON.stringify({ dial: { source: 'lsp', ratio: 0.84, label: 'Peak', tsMs: now, warnPct: 70, dangerPct: 90, targetRoute: '?view=quota&tab=slots&focus=a:p1' } }),
-        }],
-      });
+        })],
+      }, now);
       pill.querySelector("[data-bucket-key='a:p1']")?.click();
       pill.closePopover();
-      return { stageParts, midRetargetDeltaOk, sameNodeOnNoop, badgeAfterWindowExpire, toneAfterWarn, navUrl };
+      return {
+        stageParts, dialParts, removedDialLayers,
+        rapidUpdatePreservedDom, rapidUpdateTexts, rapidUpdateDashes, rapidUpdateRunningAnims, rapidUpdateRafs,
+        sameNodeOnNoop, badgeAfterWindowExpire, toneAfterWarn, navUrl,
+      };
     `);
-    assert.deepEqual(out.stageParts, ['dial', 'dial-needle-layer', 'dial-hub-layer']);
-    assert.equal(out.midRetargetDeltaOk, true);
+    assert.deepEqual(out.stageParts, ['dial', 'dial-pct']);
+    assert.deepEqual(out.dialParts, ['dial-track', 'dial-arc']);
+    assert.equal(out.removedDialLayers, 0);
+    assert.equal(out.rapidUpdatePreservedDom, true);
+    assert.deepEqual(out.rapidUpdateTexts, ['10%', '90%', '88%']);
+    assert.deepEqual(out.rapidUpdateDashes, ['10 100', '90 100', '88 100']);
+    assert.equal(out.rapidUpdateRunningAnims, 0);
+    assert.equal(out.rapidUpdateRafs, 0);
     assert.equal(out.sameNodeOnNoop, true);
     assert.equal(out.badgeAfterWindowExpire, '84%');
     assert.equal(out.toneAfterWarn, 'warn');

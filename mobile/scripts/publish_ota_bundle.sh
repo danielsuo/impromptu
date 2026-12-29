@@ -30,7 +30,7 @@ usage() {
   cat <<'EOF'
 Usage: mobile/scripts/publish_ota_bundle.sh --site-dir <DIR> [options]
 
-Packs the exact full Impromptu Web UI (ui/ + plugins/*/ui/dist/) via
+Packs the exact full Impromptu Web UI (ui/ + packages/*/ui/dist/) via
 mobile/scripts/sync_bundle.sh, enforces fail-closed Ed25519 signing and
 imp-mobile-demo verify-bundle validation (Apple Guideline 2.5.2 interpreted-asset
 allowlist, exact per-file SHA-256 + byte lengths, canonical asset_manifest_hash,
@@ -54,7 +54,7 @@ Options:
   --expected-public-key-hex <HEX>   Optional pinned 64-hex Ed25519 verifying key
   --allow-unsigned                  Allow unsigned SHA-256-only staging when signing
                                     secret AND expected public key are both unset
-  --skip-frontend-build             Reuse existing ui/dist/ + plugins/*/ui/dist/
+  --skip-frontend-build             Reuse existing ui/dist/ + packages/*/ui/dist/
   --skip-zone-a                     Skip staging mobile/www/ during sync_bundle.sh
   --skip-store                      Skip seeding/verifying demo.sqlite during staging
   --github-output <FILE>            Append structured key=value outputs for GitHub Actions
@@ -229,6 +229,7 @@ else
   TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT}/mobile/rust/target}"
   cargo build \
     --manifest-path "${ROOT}/mobile/rust/Cargo.toml" \
+    --features demo \
     --bin imp-mobile-demo \
     --target-dir "${TARGET_DIR}" \
     --quiet

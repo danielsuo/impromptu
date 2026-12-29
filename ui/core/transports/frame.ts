@@ -6,17 +6,31 @@ import type { InboundSyncEvent, OpProbeResult, ReadResultFor, SyncTransport, Tra
 export type EscapeFocusDir = 'prev' | 'next' | 'region';
 /** Allowlisted trusted keyboard chords forwarded out of a sandboxed frame. */
 export type FrameChord =
-  | 'F6' | 'Shift+F6' | 'Escape' | 'Mod+Shift+p' | 'Mod+Shift+f' | 'Mod+p'
+  | 'F6' | 'Shift+F6' | 'Escape' | 'Mod+Period' | 'Mod+Shift+p' | 'Mod+Shift+f' | 'Mod+p'
   | 'Mod+1' | 'Mod+2' | 'Mod+3' | 'Mod+4' | 'Mod+5' | 'Mod+6' | 'Mod+7' | 'Mod+8' | 'Mod+9'
   | (string & {});
-export type FrameStateMethod = 'read' | 'commit' | 'local' | 'probeOp' | 'sub' | 'unsub';
+export type FrameStateMethod = 'read' | 'commit' | 'local' | 'probeOp' | 'sub' | 'unsub' | 'patch';
 export type FrameAvailabilityStatus = 'ready' | 'starting' | 'degraded' | 'unavailable' | 'disabled';
-export interface FrameAvailability {
-  readonly status: FrameAvailabilityStatus; readonly reason: string; readonly retry_at_ms?: number;
-  readonly reload_pending: boolean; readonly host_message: string; readonly plugin_detail?: string;
-}
+export type WidgetCapability =
+  | 'widget.send' | 'widget.download' | `widget.state.read:${string}` | `widget.state.write:${string}` | `widget.presence:${string}`;
+export type FramePresenceState = 'active' | 'idle' | 'typing' | 'away';
+export interface FramePresenceCursor { readonly x: number; readonly y: number; readonly selection?: JsonValue; }
+export interface FramePresencePayload { readonly scopeId: string; readonly widgetId?: string; readonly state: FramePresenceState; readonly cursor?: FramePresenceCursor; readonly deviceId: string; readonly seqEpoch: number; readonly ttlMs?: number; }
+export interface FrameSendRequest { readonly scopeId: string; readonly text: string; readonly audience?: 'people' | 'agent'; readonly replyTo?: string; }
+export interface FrameDownloadRequest { readonly filename: string; readonly mime: string; readonly bytesBase64?: string; readonly text?: string; }
+export interface VerifiedFrameDownload { readonly filename: string; readonly mime: string; readonly bytes: Uint8Array; }
+export interface FrameAvailability { readonly status: FrameAvailabilityStatus; readonly reason: string; readonly retry_at_ms?: number; readonly reload_pending: boolean; readonly host_message: string; readonly plugin_detail?: string; }
 export interface FrameSelectionRef { readonly ref: string; readonly kind: string; readonly mime?: string; readonly label?: string; readonly range?: JsonValue; }
 export interface FrameRpcError { readonly code: string; readonly message: string; }
+/** Server-derived trust ring for a mounted `<imp-frame>` (never self-asserted by the guest). */
+export type FrameTrustRing = 'ring0' | 'ring1a' | 'ring1b' | 'ring2' | 'ring3a' | 'ring3b';
+/** Canonical command/move door slug matching `AgentCommandBody.door`. */
+export type FrameCommandDoor = 'read' | 'two_way' | 'one_way';
+/** Host-supplied namespace, ring & emit policy enforced on `frame.state('commit')` (specs/packages.md FB-7). */
+export interface FrameCommitPolicy {
+  readonly ring: FrameTrustRing; readonly namespace: string; readonly packageName?: string; readonly emitAllow?: readonly string[];
+  readonly protocolRefs?: readonly string[]; readonly declaredDoors?: Readonly<Record<string, FrameCommandDoor>>; readonly gatedMoves?: readonly string[]; readonly maxOps?: number;
+}
 /** Private MessageChannel messages after the single nonced frame.hello handshake (zero frame.confirm). */
 export type FrameBridgeMsg<TTheme = JsonObject, TTool = JsonObject> =
   | { readonly v: 1; readonly type: 'host.theme'; readonly theme: TTheme }
@@ -34,6 +48,9 @@ export type FrameBridgeMsg<TTheme = JsonObject, TTool = JsonObject> =
   | { readonly v: 1; readonly type: 'frame.cancel'; readonly reqId: string }
   | { readonly v: 1; readonly type: 'frame.open'; readonly reqId: string; readonly intent: JsonObject }
   | { readonly v: 1; readonly type: 'frame.selection'; readonly selection: readonly FrameSelectionRef[]; readonly reqId?: string }
+  | { readonly v: 1; readonly type: 'frame.send'; readonly reqId: string; readonly scopeId: string; readonly text: string; readonly audience?: 'people' | 'agent'; readonly replyTo?: string }
+  | { readonly v: 1; readonly type: 'frame.download'; readonly reqId: string; readonly filename: string; readonly mime: string; readonly bytesBase64?: string; readonly text?: string }
+  | { readonly v: 1; readonly type: 'frame.presence'; readonly reqId?: string; readonly scopeId: string; readonly widgetId?: string; readonly state: FramePresenceState; readonly cursor?: FramePresenceCursor; readonly deviceId: string; readonly seqEpoch: number; readonly ttlMs?: number }
   | { readonly v: 1; readonly type: 'frame.escape_focus'; readonly dir: EscapeFocusDir; readonly chord?: FrameChord; readonly nonce?: string }
   | { readonly v: 1; readonly type: 'frame.error'; readonly detail: string };
 export interface FrameBridgeLike { send(msg: Record<string, unknown>): boolean; onMessage(fn: (msg: unknown) => void): () => void; }
@@ -43,23 +60,20 @@ export interface FramePortOptions {
   readonly disconnectOnViolation?: boolean; readonly signal?: AbortSignal; readonly onViolation?: (reason: string) => void;
 }
 export interface FrameEndpoint { readonly closed: boolean; send(msg: Record<string, unknown>): string | null; close(): void; }
-export interface FrameTransportOptions extends FramePortOptions { readonly maxPending?: number; readonly timeoutMs?: number; readonly maxHeight?: number; }
+export interface FrameTransportOptions extends FramePortOptions { readonly maxPending?: number; readonly timeoutMs?: number; readonly commitTimeoutMs?: number; readonly maxHeight?: number; }
 export interface FrameTransport extends SyncTransport {
-  readonly closed: boolean;
-  dispatch(command: string, args?: Record<string, unknown>, signal?: AbortSignal): Promise<JsonValue>;
-  open(intent: JsonObject, signal?: AbortSignal): Promise<JsonValue>;
-  setSelection(selection: readonly FrameSelectionRef[], signal?: AbortSignal): Promise<boolean>;
-  resize(height: number): boolean;
-  escapeFocus(dir: EscapeFocusDir): boolean;
-  onTheme(fn: (theme: JsonObject) => void, signal?: AbortSignal): () => void;
-  onParams(fn: (params: JsonObject) => void, signal?: AbortSignal): () => void;
-  onAvailability(fn: (availability: FrameAvailability) => void, signal?: AbortSignal): () => void;
-  close(): void;
+  readonly closed: boolean; dispatch(command: string, args?: Record<string, unknown>, signal?: AbortSignal): Promise<JsonValue>;
+  open(intent: JsonObject, signal?: AbortSignal): Promise<JsonValue>; setSelection(selection: readonly FrameSelectionRef[], signal?: AbortSignal): Promise<boolean>;
+  patchState(scopeId: string, widgetId: string, expectedVersion: number, patch: JsonObject, signal?: AbortSignal): Promise<TransportCommitResult>;
+  send(req: FrameSendRequest, signal?: AbortSignal): Promise<unknown>; download(req: FrameDownloadRequest, signal?: AbortSignal): Promise<boolean>;
+  sendPresence(req: FramePresencePayload): boolean; resize(height: number): boolean; escapeFocus(dir: EscapeFocusDir): boolean;
+  onTheme(fn: (theme: JsonObject) => void, signal?: AbortSignal): () => void; onParams(fn: (params: JsonObject) => void, signal?: AbortSignal): () => void;
+  onAvailability(fn: (availability: FrameAvailability) => void, signal?: AbortSignal): () => void; close(): void;
 }
 
 export const FRAME_VERSION = 1, DEFAULT_FRAME_MAX_BYTES = 65_536, DEFAULT_FRAME_RATE = 60, DEFAULT_FRAME_BURST = 120;
 let mkS = (s: string): ReadonlySet<string> => new Set(s.split(' ')),
-  LOCAL = new WeakSet<Error>(), isA = Array.isArray, gSeq = 0,
+  LOCAL = new WeakSet<Error>(), isA = Array.isArray, gSeq = 0, U: undefined,
   isO = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !isA(v),
   isS = (v: unknown): v is string => typeof v === 'string',
   isBadKey = (k: string): boolean => k === '__proto__' || k === 'prototype' || Object.hasOwn(Object.prototype, k),
@@ -67,9 +81,16 @@ let mkS = (s: string): ReadonlySet<string> => new Set(s.split(' ')),
   locErr = (m: string): Error => { let e = new Error(m); LOCAL.add(e); return e; },
   emsg = (e: unknown): string => e instanceof Error && e.message ? e.message.slice(0, 256) : 'Frame error',
   fan = <T>(s: Set<(v: T) => void>, v: T): void => { for (let fn of [...s]) try { fn(v); } catch { /* isolate */ } },
-  UNSENT = mkS('E_CAP_DENIED E_INVALID_ARGS E_BUSY E_NOT_FOUND');
-export const ESCAPE_FOCUS_DIRS = mkS('prev next region'), FRAME_CHORDS = mkS('F6 Shift+F6 Escape Mod+Shift+p Mod+Shift+f Mod+p Mod+1 Mod+2 Mod+3 Mod+4 Mod+5 Mod+6 Mod+7 Mod+8 Mod+9'),
+  okId = (s: unknown, sc = false): s is string => isS(s) && (sc ? /^[\w.:-]{1,128}$/ : /^[\w.-]{1,128}$/).test(s) && !s.split(/[:.]/).some(isBadKey),
+  PERM = mkS('E_CAP_DENIED E_SCOPE_DENIED E_CONFIRM_REQUIRED E_TAINT_BLOCKED E_GESTURE_REQUIRED'),
+  UNSENT = mkS('E_CAP_DENIED E_SCOPE_DENIED E_CONFIRM_REQUIRED E_TAINT_BLOCKED E_GESTURE_REQUIRED E_CANCELLED E_INVALID_ARGS E_OVERSIZE E_BUSY E_NOT_FOUND');
+export const ESCAPE_FOCUS_DIRS = mkS('prev next region'), FRAME_CHORDS = mkS('F6 Shift+F6 Escape Mod+Period Mod+Shift+p Mod+Shift+f Mod+p Mod+1 Mod+2 Mod+3 Mod+4 Mod+5 Mod+6 Mod+7 Mod+8 Mod+9'),
   FRAME_READ_KINDS = mkS('nodes table node table_get edges tag_counts sync_meta snapshot');
+export const isValidWidgetCapability = (c: unknown): c is WidgetCapability => isS(c) && /^widget\.(?:send|download|(?:state\.(?:read|write)|presence):(?:\*|[\w.-]{1,128}))$/.test(c) && !/__proto__|prototype/.test(c);
+export function parseWidgetStateNodeId(id: unknown): { readonly scopeId: string; readonly widgetId: string } | null {
+  let r = isS(id) && id.startsWith('widget_state:') ? id.slice(13) : '', i = r.lastIndexOf(':'), s = r.slice(0, i), w = r.slice(i + 1);
+  return i > 0 && i < r.length - 1 && okId(s, true) && okId(w) ? { scopeId: s, widgetId: w } : null;
+}
 
 // Exact bounded UTF-8 byte count without allocating a host-side copy on huge strings.
 const addUtf8 = (s: string, pad: number, n: number, cap: number): number => {
@@ -119,9 +140,10 @@ export function bindFramePort(raw: MessagePort | FrameBridgeLike, o: FramePortOp
     onShut?.();
   };
   const bad = (w: string): void => { try { o.onViolation?.(w); } catch { /* isolate */ } if (o.disconnectOnViolation !== false) close(); };
+  const msgCap = (m: unknown): number => o.maxBytes ?? ((isO(m) && (m.type === 'frame.download' ? 14 << 20 : m.type === 'frame.state' && m.method === 'patch' ? 300 << 10 : 0)) || cap);
   const send = (m: Record<string, unknown>): string | null => {
     if (closed) return 'closed';
-    const f = m.jsonrpc === '2.0' ? m : { v: FRAME_VERSION, ...m }, e = verifyFrameMessage(f, cap, o.allowResizeNan);
+    const f = m.jsonrpc === '2.0' ? m : { v: FRAME_VERSION, ...m }, e = verifyFrameMessage(f, msgCap(f), o.allowResizeNan);
     if (e) return e;
     try { if (isP) p.postMessage(f); else if (!br.send(f)) return 'post_failed'; return null; } catch { return 'post_failed'; }
   };
@@ -129,7 +151,7 @@ export function bindFramePort(raw: MessagePort | FrameBridgeLike, o: FramePortOp
     if (closed) return;
     const now = performance.now(); tok = Math.min(burst, tok + Math.max(0, now - ts) * rate); ts = now;
     if (tok < 1) return bad('rate_limit'); tok -= 1;
-    const e = verifyFrameMessage(d, cap, o.allowResizeNan); if (e) return bad(e);
+    const e = verifyFrameMessage(d, msgCap(d), o.allowResizeNan); if (e) return bad(e);
     if (!isO(d)) return bad('bad_envelope');
     if (d.jsonrpc === '2.0') return o.allowJsonRpc ? onMsg(d, bad) : bad('protocol_mismatch');
     if (d.v !== FRAME_VERSION || !isS(d.type)) return bad('bad_envelope');
@@ -144,7 +166,7 @@ export function bindFramePort(raw: MessagePort | FrameBridgeLike, o: FramePortOp
 export const createFrameChannel = (): MessageChannel => new MessageChannel();
 
 export function createFrameTransport(port: MessagePort | FrameBridgeLike, o: FrameTransportOptions = {}): FrameTransport {
-  const { signal: sg, ...po } = o, maxP = o.maxPending ?? 64, tms = o.timeoutMs ?? 10_000, maxH = o.maxHeight ?? 4_096;
+  const { signal: sg, ...po } = o, maxP = o.maxPending ?? 64, tms = o.timeoutMs ?? 10_000, ctms = o.commitTimeoutMs ?? o.timeoutMs ?? 120_000, maxH = o.maxHeight ?? 4_096;
   const pend = new Map<string, [ok: (v: unknown) => void, no: (e: Error) => void, clr: () => void]>();
   const subs = new Map<string, [fn: (e: InboundSyncEvent) => void, clr: () => void]>();
   const themes = new Set<(t: JsonObject) => void>(), params = new Set<(p: JsonObject) => void>(), avails = new Set<(a: FrameAvailability) => void>();
@@ -175,16 +197,17 @@ export function createFrameTransport(port: MessagePort | FrameBridgeLike, o: Fra
     set.add(fn); const off = (): void => { set.delete(fn); sig?.removeEventListener('abort', off); };
     sig?.addEventListener('abort', off, { once: true }); return off;
   };
-  const rpc = <T>(msg: Record<string, unknown>, sig?: AbortSignal): Promise<T> => new Promise<T>((ok, no) => {
+  const rpc = <T>(msg: Record<string, unknown>, sig?: AbortSignal, ms = tms): Promise<T> => new Promise<T>((ok, no) => {
     if (sig?.aborted) { const e = abErr(); LOCAL.add(e); return no(e); }
     if (pend.size >= maxP) return no(locErr('rejected: max_pending'));
     const reqId = `t${++gSeq}`, drop = (e: Error): void => { if (pend.delete(reqId)) { clr(); ep.send({ type: 'frame.cancel', reqId }); no(e); } };
-    const ab = (): void => drop(abErr()), tm = setTimeout(() => drop(new Error('timeout')), tms);
+    const ab = (): void => drop(abErr()), tm = setTimeout(() => drop(new Error('timeout')), ms);
     const clr = (): void => { clearTimeout(tm); sig?.removeEventListener('abort', ab); };
     pend.set(reqId, [ok as (v: unknown) => void, no, clr]); sig?.addEventListener('abort', ab, { once: true });
     const err = ep.send({ ...msg, reqId }); if (err && pend.delete(reqId)) { clr(); no(locErr(`rejected: ${err}`)); }
   });
-  const st = <T>(method: FrameStateMethod, payload: unknown, sig?: AbortSignal): Promise<T> => rpc<T>({ type: 'frame.state', method, payload }, sig);
+  const st = <T>(method: FrameStateMethod, payload: unknown, sig?: AbortSignal, ms?: number): Promise<T> => rpc<T>({ type: 'frame.state', method, payload }, sig, ms),
+    rf = <T>(type: string, m: object, sig?: AbortSignal): Promise<T> => rpc<T>({ type, ...m }, sig);
   return {
     get closed() { return ep.closed; }, close,
     connect(cursor, onEvent, sig) {
@@ -194,14 +217,18 @@ export function createFrameTransport(port: MessagePort | FrameBridgeLike, o: Fra
       if (ep.send({ type: 'frame.state', reqId: id, method: 'sub', payload: { ...cursor, subId: id } }) && subs.delete(id)) sig.removeEventListener('abort', ab);
     },
     read: <Q extends TransportReadQuery>(storeId: string, query: Q, sig: AbortSignal) => st<ReadResultFor<Q>>('read', { storeId, query }, sig),
-    commit: (req, sig) => st<TransportCommitResult>('commit', req, sig).catch((e): TransportCommitResult => {
+    commit: (req, sig) => st<TransportCommitResult>('commit', req, sig, ctms).catch((e): TransportCommitResult => {
       let c = (e as { code?: string })?.code;
-      return { ok: false, kind: c === 'E_CAP_DENIED' ? 'permission' : c === 'E_INVALID_ARGS' ? 'validation' : 'network', ...(c && { code: c }), message: emsg(e), sent: !(c && UNSENT.has(c)) && !(e instanceof Error && LOCAL.has(e)) };
+      return { ok: false, kind: c && PERM.has(c) ? 'permission' : c === 'E_CANCELLED' ? 'vetoed' : c === 'E_INVALID_ARGS' || c === 'E_OVERSIZE' ? 'validation' : 'network', ...(c && { code: c }), message: emsg(e), sent: !(c && UNSENT.has(c)) && !(e instanceof Error && LOCAL.has(e)) };
     }),
     probeOp: (storeId, clientOpId, sig) => st<OpProbeResult>('probeOp', { storeId, clientOpId }, sig),
-    dispatch: (command, args, sig) => command.trim() ? rpc<JsonValue>({ type: 'frame.dispatch', command, ...(args !== undefined ? { args } : {}) }, sig) : Promise.reject(new Error('command required')),
-    open: (intent, sig) => rpc<JsonValue>({ type: 'frame.open', intent }, sig),
-    setSelection: (selection, sig) => rpc<boolean>({ type: 'frame.selection', selection }, sig),
+    dispatch: (command, args, sig) => command.trim() ? rf<JsonValue>('frame.dispatch', { command, ...(args !== U && { args }) }, sig) : Promise.reject(new Error('command required')),
+    open: (intent, sig) => rf<JsonValue>('frame.open', { intent }, sig),
+    setSelection: (selection, sig) => rf<boolean>('frame.selection', { selection }, sig),
+    patchState: (scopeId, widgetId, expectedVersion, patch, sig) => st<TransportCommitResult>('patch', { scopeId, widgetId, expectedVersion, patch }, sig),
+    send: (req, sig) => rf<unknown>('frame.send', req, sig),
+    download: (req, sig) => rf<boolean>('frame.download', req, sig),
+    sendPresence: (req) => !ep.send({ type: 'frame.presence', ...req }),
     resize(height) { const h = Number.isFinite(height) ? Math.round(Math.min(Math.max(48, maxH), Math.max(48, height))) : 0, now = performance.now(); if (!h || now - rTs < 100 || ep.send({ type: 'frame.resize', height: h })) return false; rTs = now; return true; },
     escapeFocus: (dir) => ESCAPE_FOCUS_DIRS.has(dir) && !ep.send({ type: 'frame.escape_focus', dir }),
     onTheme: (fn, sig) => addSub(themes, fn, sig), onParams: (fn, sig) => addSub(params, fn, sig), onAvailability: (fn, sig) => addSub(avails, fn, sig),

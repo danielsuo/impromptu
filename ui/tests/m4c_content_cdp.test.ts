@@ -1399,4 +1399,376 @@ describe('M4-C live headless Chrome CDP verification', { skip: !CHROME && !REQUI
     assert.ok(parseFloat(fcTok.borderW) >= 2);
     assert.deepEqual(cdp!.runtimeErrors, []);
   });
+
+  it('<imp-confirm-gate> escapes control/bidi text, preserves painted whitespace, isolates standalone <imp-dialog>, and wraps 8,192-char prompts across viewports & LTR/RTL', async () => {
+    try {
+      // 1. Escaped painted DOM sinks vs raw getters/matchSatisfied, escaped error alert, and Escape/Cancel false (modal + inline).
+      for (const variant of ['modal', 'inline'] as const) {
+        const rawTitle = 'Approve\u202E  op\x07 <img src=x>';
+        const rawDesc = 'a   b | \x00\x07\t\n\r\x7f\x9f\u00AD\u061C\u200B\u2028\u202E\u2066\u2069\uFEFF\u{E0001} | \\n | مرحبا שלום 你好 🚀';
+        const rawMatch = 'del\u200B  \u202Eok';
+        const wantTitle = 'Approve\\u{202E}  op\\u{7} <img src=x>';
+        const wantDesc = 'a   b | \\u{0}\\u{7}\\t\\n\\r\\u{7F}\\u{9F}\\u{AD}\\u{61C}\\u{200B}\\u{2028}\\u{202E}\\u{2066}\\u{2069}\\u{FEFF}\\u{E0001} | \\n | مرحبا שלום 你好 🚀';
+        const wantMatch = 'del\\u{200B}  \\u{202E}ok';
+
+        const snap = await cdp!.eval<{
+          rawTitle: string; rawDesc: string; rawMatch: string; rawConfirm: string; rawCancel: string;
+          paintedTitle: string; paintedDesc: string; paintedLabel: string; paintedConfirm: string; paintedCancel: string;
+          imgs: number; matchEscaped: boolean; matchCollapsed: boolean; matchRaw: boolean;
+          callsAfterUntrusted: boolean; confirmPt: { x: number; y: number };
+        }>(`(async () => {
+          const { confirmGate } = await import('/ui/components/confirm_gate.js');
+          const stage = document.getElementById('stage'); stage.replaceChildren();
+          const opener = Object.assign(document.createElement('button'), { id: 'cg-ws-opener', type: 'button', textContent: 'Open' });
+          stage.appendChild(opener); opener.focus();
+          window.__cgEsc = { calls: 0, res: 'pending' };
+          confirmGate({
+            variant: ${JSON.stringify(variant)},
+            host: stage,
+            title: ${JSON.stringify(rawTitle)},
+            description: ${JSON.stringify(rawDesc)},
+            requireMatch: ${JSON.stringify(rawMatch)},
+            confirmLabel: 'Go\\u202E',
+            cancelLabel: 'No\\u200B',
+            onConfirm: async () => { window.__cgEsc.calls++; throw new Error('boom\\u202E\\n\\t\\u{E0001}'); },
+          }).then((v) => { window.__cgEsc.res = v; });
+          const g = stage.querySelector('imp-confirm-gate');
+          const surf = g.querySelector('.imp-dialog-surface');
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          if (surf) await Promise.allSettled(surf.getAnimations().map((a) => a.finished));
+          const inp = g.querySelector('[data-part="match-input"]');
+          const setVal = (v) => { inp.value = v; inp.dispatchEvent(new Event('input', { bubbles: true })); return g.matchSatisfied; };
+          const matchEscaped = setVal(${JSON.stringify(wantMatch)});
+          const matchCollapsed = setVal('del\\u200B \\u202Eok');
+          const matchRaw = setVal(${JSON.stringify(rawMatch)});
+          const okBtn = g.querySelector('[data-part="confirm"]');
+          okBtn.click(); // untrusted -> ignored
+          okBtn.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const r = okBtn.getBoundingClientRect();
+          const tSel = ${JSON.stringify(variant === 'modal' ? '.imp-dialog-title' : '.imp-cg-inline-title')};
+          const dSel = ${JSON.stringify(variant === 'modal' ? '.imp-dialog-desc' : '.imp-cg-inline-desc')};
+          return {
+            rawTitle: g.title, rawDesc: g.description, rawMatch: g.requireMatch,
+            rawConfirm: g.confirmLabel, rawCancel: g.cancelLabel,
+            paintedTitle: g.querySelector(tSel)?.textContent ?? '',
+            paintedDesc: g.querySelector(dSel)?.textContent ?? '',
+            paintedLabel: g.querySelector('.imp-cg-label')?.textContent ?? '',
+            paintedConfirm: okBtn.textContent ?? '',
+            paintedCancel: g.querySelector('[data-part="cancel"]')?.textContent ?? '',
+            imgs: g.querySelectorAll('img').length,
+            matchEscaped, matchCollapsed, matchRaw,
+            callsAfterUntrusted: window.__cgEsc.calls === 0,
+            confirmPt: { x: r.left + r.width / 2, y: r.top + r.height / 2 },
+          };
+        })()`);
+        assert.equal(snap.rawTitle, rawTitle, `${variant} raw title`);
+        assert.equal(snap.rawDesc, rawDesc, `${variant} raw description`);
+        assert.equal(snap.rawMatch, rawMatch, `${variant} raw requireMatch`);
+        assert.equal(snap.rawConfirm, 'Go\u202E', `${variant} raw confirmLabel`);
+        assert.equal(snap.rawCancel, 'No\u200B', `${variant} raw cancelLabel`);
+        assert.equal(snap.paintedTitle, wantTitle, `${variant} painted title`);
+        assert.equal(snap.paintedDesc, wantDesc, `${variant} painted description`);
+        assert.equal(snap.paintedLabel, `Type "${wantMatch}" to confirm`, `${variant} painted label`);
+        assert.equal(snap.paintedConfirm, 'Go\\u{202E}', `${variant} painted confirmLabel`);
+        assert.equal(snap.paintedCancel, 'No\\u{200B}', `${variant} painted cancelLabel`);
+        assert.equal(snap.imgs, 0, `${variant} must not inject HTML`);
+        assert.equal(snap.matchEscaped, false, `${variant} escaped string must not satisfy raw requireMatch`);
+        assert.equal(snap.matchCollapsed, false, `${variant} collapsed spaces must not satisfy raw requireMatch`);
+        assert.equal(snap.matchRaw, true, `${variant} exact raw string satisfies requireMatch`);
+        assert.equal(snap.callsAfterUntrusted, true, `${variant} untrusted click ignored`);
+
+        await cdp!.clickAt(snap.confirmPt.x, snap.confirmPt.y);
+        const errSnap = await cdp!.eval<{ err: string; open: boolean; calls: number }>(`(async () => {
+          await new Promise((r) => setTimeout(r, 30));
+          const g = document.querySelector('imp-confirm-gate');
+          const e = g?.querySelector('[role="alert"]');
+          return { err: e && !e.hidden ? (e.textContent ?? '') : '', open: Boolean(g?.open), calls: window.__cgEsc.calls };
+        })()`);
+        assert.deepEqual(errSnap, { err: 'boom\\u{202E}\\n\\t\\u{E0001}', open: true, calls: 1 }, `${variant} escaped error`);
+
+        if (variant === 'modal') {
+          await cdp!.pressKey('Escape', 'Escape', 27);
+        } else {
+          await cdp!.clickSelector('imp-confirm-gate [data-part="cancel"]');
+        }
+        const closed = await cdp!.eval<{ res: unknown; focusId: string; overflow: string; remaining: number }>(`(async () => {
+          await new Promise((r) => setTimeout(r, 30));
+          return {
+            res: window.__cgEsc.res,
+            focusId: document.activeElement?.id ?? '',
+            overflow: document.documentElement.style.overflow,
+            remaining: document.querySelectorAll('imp-confirm-gate').length,
+          };
+        })()`);
+        assert.equal(closed.res, false, `${variant} dismiss resolves false`);
+        if (variant === 'modal') assert.equal(closed.focusId, 'cg-ws-opener', 'modal Escape restores focus');
+        assert.equal(closed.overflow, '', `${variant} leaves no scroll lock`);
+        assert.equal(closed.remaining, 0, `${variant} removes gate on close`);
+      }
+
+      // 2. Intent escaping, 350ms guard, painted whitespace (Range width), and standalone <imp-dialog> isolation (LTR & RTL).
+      for (const dir of ['ltr', 'rtl'] as const) {
+        const ws = await cdp!.eval<{
+          prov: string; rows: string[]; guarded: boolean; guardMs: number;
+          rawIntentTitle: string; rawIntentDesc: string; plainSpacesText: string;
+          styles: Record<string, { ws: string; ow: string }>;
+          widths: Record<string, { narrow: number; wide: number }>;
+          standalone: { titleWs: string; descWs: string; narrow: number; wide: number; outerDescWs: string };
+        }>(`(async () => {
+          document.documentElement.dir = ${JSON.stringify(dir)};
+          const stage = document.getElementById('stage'); stage.replaceChildren();
+          const settle = async (root) => {
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const surf = root.querySelector('.imp-dialog-surface');
+            if (surf) await Promise.allSettled(surf.getAnimations().map((a) => a.finished));
+            await new Promise((r) => requestAnimationFrame(r));
+          };
+          const rangeW = (el) => {
+            const rg = document.createRange();
+            rg.selectNodeContents(el);
+            return rg.getBoundingClientRect().width;
+          };
+          const styleOf = (el) => {
+            const cs = getComputedStyle(el);
+            return { ws: cs.whiteSpace, ow: cs.overflowWrap };
+          };
+          const mkIntent = (val) => ({
+            commandId: 'act.exec\\u202E',
+            title: val,
+            summary: val,
+            target: 'node\\u00AD1',
+            actionLabel: 'Run\\u202E',
+            tone: 'warn',
+            capabilities: ['plugin.action:op\\u200B'],
+            details: [{ key: 'k\\u061C', value: val }],
+            caller: { source: 'webmcp', actorLabel: 'Tool\\u202E\\t1', paneId: null, tainted: false },
+          });
+
+          const modal = document.createElement('imp-confirm-gate');
+          modal.intent = mkIntent('a b');
+          modal.requireMatch = 'a b';
+          stage.appendChild(modal);
+          modal.open = true;
+          const guarded = modal.guarded, guardMs = modal.guardMs;
+          await settle(modal);
+          const mTitle = modal.querySelector('.imp-dialog-title');
+          const mDesc = modal.querySelector('.imp-dialog-desc');
+          const mLbl = modal.querySelector('.imp-cg-label');
+          const mDd = () => modal.querySelectorAll('.imp-cg-details > dd')[2];
+          const mNarrow = { title: rangeW(mTitle), desc: rangeW(mDesc), dd: rangeW(mDd()), label: rangeW(mLbl) };
+          const styles = {
+            modalTitle: styleOf(mTitle), modalDesc: styleOf(mDesc), modalDd: styleOf(mDd()), modalLabel: styleOf(mLbl),
+          };
+          modal.intent = mkIntent('a     b');
+          modal.requireMatch = 'a     b';
+          await settle(modal);
+          const mWide = { title: rangeW(mTitle), desc: rangeW(mDesc), dd: rangeW(mDd()), label: rangeW(mLbl) };
+          const prov = modal.querySelectorAll('[data-part="meta"] imp-badge')[1]?.textContent ?? '';
+          const rows = [...modal.querySelectorAll('.imp-cg-details > *')].map((n) => n.tagName + ':' + n.textContent);
+          modal.intent = { ...mkIntent('a   b'), title: 'T\\u202E', summary: 'S\\n\\u{E0001}' };
+          const rawIntentTitle = modal.title, rawIntentDesc = modal.description;
+          modal.intent = null;
+          modal.description = 'a   b';
+          const plainSpacesText = mDesc.textContent ?? '';
+          modal.remove();
+
+          const inline = Object.assign(document.createElement('imp-confirm-gate'), { variant: 'inline', intent: mkIntent('a b'), open: true });
+          stage.appendChild(inline);
+          await settle(inline);
+          const iTitle = inline.querySelector('.imp-cg-inline-title');
+          const iDesc = inline.querySelector('.imp-cg-inline-desc');
+          const iDd = () => inline.querySelectorAll('.imp-cg-details > dd')[2];
+          const iNarrow = { title: rangeW(iTitle), desc: rangeW(iDesc), dd: rangeW(iDd()) };
+          styles.inlineTitle = styleOf(iTitle);
+          styles.inlineDesc = styleOf(iDesc);
+          styles.inlineDd = styleOf(iDd());
+          inline.intent = mkIntent('a     b');
+          await settle(inline);
+          const iWide = { title: rangeW(iTitle), desc: rangeW(iDesc), dd: rangeW(iDd()) };
+          inline.remove();
+
+          const dlg = Object.assign(document.createElement('imp-dialog'), { title: 'Plain dialog', description: 'a b' });
+          stage.appendChild(dlg);
+          dlg.open = true;
+          await settle(dlg);
+          const sTitle = dlg.querySelector('.imp-dialog-title');
+          const sDesc = dlg.querySelector('.imp-dialog-desc');
+          const sNarrow = rangeW(sDesc);
+          dlg.description = 'a     b';
+          await settle(dlg);
+          const sWide = rangeW(sDesc);
+          const titleWs = getComputedStyle(sTitle).whiteSpace;
+          const descWs = getComputedStyle(sDesc).whiteSpace;
+          const nestedInline = Object.assign(document.createElement('imp-confirm-gate'), { variant: 'inline', open: true, title: 'Inner', description: 'a   b' });
+          dlg.appendChild(nestedInline);
+          await settle(dlg);
+          const outerDescWs = getComputedStyle(sDesc).whiteSpace;
+          dlg.remove();
+
+          return {
+            prov, rows, guarded, guardMs, rawIntentTitle, rawIntentDesc, plainSpacesText, styles,
+            widths: {
+              modalTitle: { narrow: mNarrow.title, wide: mWide.title },
+              modalDesc: { narrow: mNarrow.desc, wide: mWide.desc },
+              modalDd: { narrow: mNarrow.dd, wide: mWide.dd },
+              modalLabel: { narrow: mNarrow.label, wide: mWide.label },
+              inlineTitle: { narrow: iNarrow.title, wide: iWide.title },
+              inlineDesc: { narrow: iNarrow.desc, wide: iWide.desc },
+              inlineDd: { narrow: iNarrow.dd, wide: iWide.dd },
+            },
+            standalone: { titleWs, descWs, narrow: sNarrow, wide: sWide, outerDescWs },
+          };
+        })()`);
+
+        assert.equal(ws.guarded, true, `${dir} intent arms guard`);
+        assert.equal(ws.guardMs, 350, `${dir} intent enforces 350ms guard`);
+        assert.equal(ws.prov, 'Tool\\u{202E}\\t1 (webmcp)', `${dir} provenance badge escaped`);
+        assert.deepEqual(ws.rows, [
+          'DT:Command', 'DD:act.exec\\u{202E}',
+          'DT:Target', 'DD:node\\u{AD}1',
+          'DT:k\\u{61C}', 'DD:a     b',
+          'DT:Capabilities', 'DD:plugin.action:op\\u{200B}',
+        ], `${dir} intent dt/dd escaped`);
+        assert.equal(ws.rawIntentTitle, 'T\u202E');
+        assert.equal(ws.rawIntentDesc, 'S\n\u{E0001}');
+        assert.equal(ws.plainSpacesText, 'a   b');
+        for (const [k, st] of Object.entries(ws.styles)) {
+          assert.deepEqual(st, { ws: 'pre-wrap', ow: 'anywhere' }, `${dir} ${k} computed style`);
+        }
+        for (const [k, w] of Object.entries(ws.widths)) {
+          assert.ok(w.wide > w.narrow + 4, `${dir} ${k}: expected "a     b" (${w.wide}px) > "a b" (${w.narrow}px)`);
+        }
+        assert.equal(ws.standalone.titleWs, 'normal', `${dir} standalone dialog title keeps normal`);
+        assert.equal(ws.standalone.descWs, 'normal', `${dir} standalone dialog desc keeps normal`);
+        assert.equal(ws.standalone.outerDescWs, 'normal', `${dir} outer dialog desc wrapping inline gate keeps normal`);
+        assert.ok(Math.abs(ws.standalone.wide - ws.standalone.narrow) < 0.5, `${dir} standalone dialog collapses spaces`);
+      }
+
+      // 3. 8,192-char prompt with long unbroken tokens: 0px horizontal overflow & reachable Cancel/Confirm at 375x812 and 1440x900 (LTR & RTL, modal & inline).
+      const prefix = `Confirm action? | note: a     b | token1: ${'x'.repeat(4_000)} | token2: `;
+      const longPrompt = prefix + 'y'.repeat(8_192 - prefix.length);
+      assert.equal(longPrompt.length, 8_192);
+      const longTitle = `Approve ${'t'.repeat(120)}`;
+      const longDd = 'd'.repeat(300);
+
+      for (const vp of [
+        { width: 375, height: 812, deviceScaleFactor: 2, mobile: true },
+        { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false },
+      ] as const) {
+        await cdp!.send('Emulation.setDeviceMetricsOverride', vp);
+        for (const dir of ['ltr', 'rtl'] as const) {
+          for (const variant of ['modal', 'inline'] as const) {
+            const tag = `${vp.width}x${vp.height} ${dir} ${variant}`;
+            const metrics = await cdp!.eval<{
+              docOverflow: number; boxOverflow: number; boxInVp: boolean; descInBox: boolean; titleInBox: boolean;
+              ddOverflow: number; ddInBox: boolean;
+              cancel: { ok: boolean; x: number; y: number; hit: string };
+              confirm: { ok: boolean; x: number; y: number; hit: string };
+            }>(`(async () => {
+              document.documentElement.dir = ${JSON.stringify(dir)};
+              window.scrollTo(0, 0);
+              const { confirmGate } = await import('/ui/components/confirm_gate.js');
+              const stage = document.getElementById('stage'); stage.replaceChildren();
+              const isModal = ${JSON.stringify(variant === 'modal')};
+              const settle = async (g) => {
+                await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+                const surf = g.querySelector('.imp-dialog-surface');
+                if (surf) await Promise.allSettled(surf.getAnimations().map((a) => a.finished));
+                await new Promise((r) => requestAnimationFrame(r));
+              };
+              const inBox = (el, br) => {
+                const r = el.getBoundingClientRect();
+                return r.left >= br.left - 0.5 && r.right <= br.right + 0.5;
+              };
+
+              // Check long unbroken <dd> inside intent details too.
+              const dg = Object.assign(document.createElement('imp-confirm-gate'), {
+                variant: ${JSON.stringify(variant)},
+                intent: {
+                  commandId: 'act.run', title: 'Check', summary: 'Short', actionLabel: 'Run', tone: 'warn',
+                  capabilities: [], details: [{ key: 'Payload', value: ${JSON.stringify(longDd)} }],
+                  caller: { source: 'webmcp', actorLabel: 'Tool', paneId: null, tainted: false },
+                },
+              });
+              stage.appendChild(dg); dg.open = true;
+              await settle(dg);
+              const dBox = dg.querySelector(isModal ? '.imp-dialog-surface' : '.imp-cg-body');
+              const ddEl = dg.querySelectorAll('.imp-cg-details > dd')[1];
+              const ddOverflow = Math.max(0, dBox.scrollWidth - dBox.clientWidth, document.documentElement.scrollWidth - document.documentElement.clientWidth);
+              const ddInBox = inBox(ddEl, dBox.getBoundingClientRect());
+              dg.remove();
+
+              window.__cgLong = 'pending';
+              confirmGate({
+                variant: ${JSON.stringify(variant)},
+                host: stage,
+                title: ${JSON.stringify(longTitle)},
+                description: ${JSON.stringify(longPrompt)},
+                confirmLabel: 'Approve',
+                cancelLabel: 'Cancel',
+              }).then((v) => { window.__cgLong = v; });
+              const g = stage.querySelector('imp-confirm-gate');
+              await settle(g);
+              const box = g.querySelector(isModal ? '.imp-dialog-surface' : '.imp-cg-body');
+              const br = box.getBoundingClientRect();
+              const vw = ${vp.width}, vh = ${vp.height};
+              const docOverflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+              const boxOverflow = box.scrollWidth - box.clientWidth;
+              const boxInVp = br.left >= -0.5 && br.right <= vw + 0.5;
+              const descInBox = inBox(g.querySelector(isModal ? '.imp-dialog-desc' : '.imp-cg-inline-desc'), br);
+              const titleInBox = inBox(g.querySelector(isModal ? '.imp-dialog-title' : '.imp-cg-inline-title'), br);
+              const probe = async (part) => {
+                const btn = g.querySelector('[data-part="' + part + '"]');
+                btn.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+                await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+                const r = btn.getBoundingClientRect();
+                const cr = box.getBoundingClientRect();
+                const x = r.left + r.width / 2, y = r.top + r.height / 2;
+                const top = document.elementFromPoint(x, y);
+                const inVp = r.width > 0 && r.height > 0 && r.left >= -0.5 && r.right <= vw + 0.5 && r.top >= -0.5 && r.bottom <= vh + 0.5;
+                const inSurf = !isModal || (r.top >= cr.top - 0.5 && r.bottom <= cr.bottom + 0.5 && r.left >= cr.left - 0.5 && r.right <= cr.right + 0.5);
+                const rect = [r.left, r.top, r.right, r.bottom].map((n) => n.toFixed(2)).join(',');
+                return { ok: inVp && inSurf && Boolean(top && btn.contains(top)), x, y, hit: (top ? top.tagName + '.' + top.className : 'null') + ' rect=[' + rect + '] inVp=' + inVp + ' inSurf=' + inSurf };
+              };
+              const cancel = await probe('cancel');
+              const confirm = await probe('confirm');
+              return { docOverflow, boxOverflow, boxInVp, descInBox, titleInBox, ddOverflow, ddInBox, cancel, confirm };
+            })()`);
+            assert.equal(metrics.docOverflow, 0, `${tag} document horizontal overflow`);
+            assert.equal(metrics.boxOverflow, 0, `${tag} container horizontal overflow`);
+            assert.equal(metrics.boxInVp, true, `${tag} container within viewport`);
+            assert.equal(metrics.descInBox, true, `${tag} description within container`);
+            assert.equal(metrics.titleInBox, true, `${tag} title within container`);
+            assert.equal(metrics.ddOverflow, 0, `${tag} long dd horizontal overflow`);
+            assert.equal(metrics.ddInBox, true, `${tag} long dd within container`);
+            assert.equal(metrics.cancel.ok, true, `${tag} Cancel reachable (hit=${metrics.cancel.hit})`);
+            assert.equal(metrics.confirm.ok, true, `${tag} Confirm reachable (hit=${metrics.confirm.hit})`);
+
+            const clickConfirm = dir === 'ltr';
+            const target = clickConfirm ? metrics.confirm : metrics.cancel;
+            await cdp!.clickAt(target.x, target.y);
+            const settled = await cdp!.eval<{ res: unknown; remaining: number; overflow: string }>(`(async () => {
+              await new Promise((r) => setTimeout(r, 30));
+              return {
+                res: window.__cgLong,
+                remaining: document.querySelectorAll('imp-confirm-gate').length,
+                overflow: document.documentElement.style.overflow,
+              };
+            })()`);
+            assert.deepEqual(settled, { res: clickConfirm, remaining: 0, overflow: '' }, `${tag} trusted ${clickConfirm ? 'Confirm' : 'Cancel'}`);
+          }
+        }
+      }
+      assert.deepEqual(cdp!.runtimeErrors, []);
+    } finally {
+      await cdp!.eval(`(() => {
+        document.querySelectorAll('imp-confirm-gate, imp-dialog').forEach((el) => el.remove());
+        document.getElementById('stage')?.replaceChildren();
+        document.documentElement.removeAttribute('dir');
+        window.scrollTo(0, 0);
+      })()`);
+      await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+    }
+  });
 });

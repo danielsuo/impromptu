@@ -175,6 +175,8 @@ public actor PairingCoordinator {
     public let partitionManager: WebDataPartitionManaging
     private let nowMs: @Sendable () -> Int64
 
+    private static let maxCachedProbedStoreMounts = 16
+
     private var generations: [String: UInt64] = [:]
     private var nextBootGeneration: UInt64 = 0
     private var activeOpenGenerations: [String: UInt64] = [:]
@@ -185,6 +187,31 @@ public actor PairingCoordinator {
     private var inFlightSessions: [String: InFlightSession] = [:]
     private var activeSessions: [String: ActiveSession] = [:]
     private var bootMachines: [String: OfflineBootStateMachine] = [:]
+    /// Bounded cache of same-origin `StaticUiHost` `/stores/<id>` mounts from recent `probeServer`
+    /// calls so the subsequent `exchangePairing` (before `SavedInstance` is upserted) routes directly.
+    private var probedStoreMounts: [String: String] = [:]
+    private var probedStoreMountOrder: [String] = []
+    private var backgroundDisconnectHook: (@Sendable (String, NormalizedServerURL?, PairingCredentials?, Bool) async -> Void)?
+    private var backgroundAuthExpiryHook: (@Sendable (String) async -> Void)?
+    private var backgroundDeviceChangedHook: (@Sendable (String) async -> Void)?
+
+    public func setBackgroundLifecycleHooks(
+        onDisconnect: (@Sendable (String, NormalizedServerURL?, PairingCredentials?, Bool) async -> Void)?,
+        onAuthExpiry: (@Sendable (String) async -> Void)? = nil,
+        onDeviceChanged: (@Sendable (String) async -> Void)? = nil
+    ) {
+        self.backgroundDisconnectHook = onDisconnect
+        self.backgroundAuthExpiryHook = onAuthExpiry
+        self.backgroundDeviceChangedHook = onDeviceChanged
+    }
+
+    public func principalHash(forPairingId pairingId: String) -> String? {
+        guard let creds = try? credentialStore.load(pairingId: pairingId),
+              !creds.requiresRepair else {
+            return nil
+        }
+        return PrincipalHash.compute(creds.principal)
+    }
 
     public init(
         apiClient: ImpromptuAPIClient,
@@ -270,7 +297,36 @@ public actor PairingCoordinator {
     // MARK: - Discovery & Pairing
 
     public func probeServer(rawBaseURL: String, timeoutMs: Int? = nil) async -> ServerProbeResult {
-        await apiClient.probeServer(rawBaseURL: rawBaseURL, timeoutMs: timeoutMs)
+        let result = await apiClient.probeServer(rawBaseURL: rawBaseURL, timeoutMs: timeoutMs)
+        if case let .ok(baseURL, handshake) = result {
+            recordProbedStoreMount(handshake.storeMountPrefix, forBaseURL: baseURL)
+        }
+        return result
+    }
+
+    private func recordProbedStoreMount(_ mount: String, forBaseURL baseURL: String) {
+        probedStoreMountOrder.removeAll { $0 == baseURL }
+        if mount.isEmpty {
+            probedStoreMounts.removeValue(forKey: baseURL)
+            return
+        }
+        probedStoreMounts[baseURL] = mount
+        probedStoreMountOrder.append(baseURL)
+        while probedStoreMountOrder.count > Self.maxCachedProbedStoreMounts {
+            let evicted = probedStoreMountOrder.removeFirst()
+            probedStoreMounts.removeValue(forKey: evicted)
+        }
+    }
+
+    private func resolveStoreMountPrefix(pairingId: String, serverURL: NormalizedServerURL) -> String {
+        if let saved = (try? registryStore.load())?.instance(forPairingId: pairingId),
+           saved.baseURL == serverURL.baseURLString {
+            let mount = saved.handshake.storeMountPrefix
+            if !mount.isEmpty {
+                return mount
+            }
+        }
+        return probedStoreMounts[serverURL.baseURLString] ?? ""
     }
 
     /// Exchanges a pairing code, verifies `instance_id`, persists Tier 1 tokens directly in
@@ -288,13 +344,15 @@ public actor PairingCoordinator {
         let canonical = parsed.canonical
         let existing = try? credentialStore.load(pairingId: canonical)
         let proxy = (existing?.origin == serverURL.origin.serialized) ? (existing?.proxyHeaders ?? [:]) : [:]
+        let storeMount = resolveStoreMountPrefix(pairingId: canonical, serverURL: serverURL)
 
         let pair = try await apiClient.exchangePairing(
             serverURL: serverURL,
             expectedInstanceId: expectedInstanceId,
             code: code,
             deviceLabel: deviceLabel,
-            proxyHeaders: proxy
+            proxyHeaders: proxy,
+            storeMountPrefix: storeMount
         )
         let now = nowMs()
         let creds = PairingCredentials(
@@ -313,13 +371,13 @@ public actor PairingCoordinator {
             proxyHeaders: proxy
         )
         // If re-pairing an existing slot as a different instance or principal, wipe the prior
-        // partition and clear any prior warm marker first.
-        if let existing,
-           existing.instanceId != pair.instanceId
-               || PrincipalHash.compute(existing.principal) != PrincipalHash.compute(pair.principal) {
-            _ = await wipePartition(pairingId: canonical, uuid: parsed.uuid)
-            clearRegistryShellAfterWipe(pairingId: canonical)
-        }
+        // partition and background state (revoking relay routes without contacting the new host).
+        let (identityChanged, deviceChanged) = await reconcileRepairTransition(
+            pairingId: canonical,
+            uuid: parsed.uuid,
+            existing: existing,
+            pair: pair
+        )
         do {
             try credentialStore.save(creds)
         } catch {
@@ -334,7 +392,9 @@ public actor PairingCoordinator {
             deviceId: pair.deviceId,
             instanceId: pair.instanceId,
             principal: pair.principal,
-            scopes: pair.scopes
+            scopes: pair.scopes,
+            identityChanged: identityChanged,
+            deviceChanged: deviceChanged
         )
     }
 
@@ -350,12 +410,12 @@ public actor PairingCoordinator {
         let canonical = parsed.canonical
         let existing = try? credentialStore.load(pairingId: canonical)
         let proxy = (existing?.origin == serverURL.origin.serialized) ? (existing?.proxyHeaders ?? [:]) : [:]
-        if let existing,
-           existing.instanceId != pair.instanceId
-               || PrincipalHash.compute(existing.principal) != PrincipalHash.compute(pair.principal) {
-            _ = await wipePartition(pairingId: canonical, uuid: parsed.uuid)
-            clearRegistryShellAfterWipe(pairingId: canonical)
-        }
+        _ = await reconcileRepairTransition(
+            pairingId: canonical,
+            uuid: parsed.uuid,
+            existing: existing,
+            pair: pair
+        )
         let now = nowMs()
         let creds = PairingCredentials(
             pairingId: canonical,
@@ -447,11 +507,13 @@ public actor PairingCoordinator {
             throw AuthError.expired(message: "Refresh token expired; re-pair required.")
         }
 
+        let storeMount = resolveStoreMountPrefix(pairingId: pairingId, serverURL: serverURL)
         let pair = try await apiClient.refreshToken(
             serverURL: serverURL,
             expectedInstanceId: expectedInstanceId,
             refreshToken: current.refreshToken,
-            proxyHeaders: current.proxyHeaders
+            proxyHeaders: current.proxyHeaders,
+            storeMountPrefix: storeMount
         )
         guard generations[pairingId, default: 0] == generation, !Task.isCancelled else {
             throw AuthError.cancelled
@@ -565,12 +627,14 @@ public actor PairingCoordinator {
             }
         }
 
+        let storeMount = resolveStoreMountPrefix(pairingId: pairingId, serverURL: serverURL)
         do {
             let minted = try await apiClient.mintSession(
                 serverURL: serverURL,
                 accessToken: creds.accessToken,
                 nowMs: nowMs(),
-                proxyHeaders: creds.proxyHeaders
+                proxyHeaders: creds.proxyHeaders,
+                storeMountPrefix: storeMount
             )
             guard generations[pairingId, default: 0] == generation, !Task.isCancelled else {
                 throw AuthError.cancelled
@@ -596,7 +660,8 @@ public actor PairingCoordinator {
                         serverURL: serverURL,
                         accessToken: creds.accessToken,
                         nowMs: nowMs(),
-                        proxyHeaders: creds.proxyHeaders
+                        proxyHeaders: creds.proxyHeaders,
+                        storeMountPrefix: storeMount
                     )
                     guard generations[pairingId, default: 0] == generation, !Task.isCancelled else {
                         throw AuthError.cancelled
@@ -677,11 +742,16 @@ public actor PairingCoordinator {
         cancelBootMachine(for: canonical, blockFlag: .identityChanged)
 
         _ = await wipePartition(pairingId: canonical, uuid: uuid)
+        // Wipe local background state and best-effort revoke relay routes without contacting
+        // the mismatched server (serverURL and credentials stay nil).
+        await backgroundDisconnectHook?(canonical, nil, nil, true)
 
         var registry = try registryStore.load()
         _ = registry.updateInstance(pairingId: canonical) { inst in
             inst.offlineShell = nil
             inst.queuedOutboxCount = 0
+            inst.push = PushRegistrationMeta()
+            inst.unreadCount = 0
         }
         try registryStore.save(registry)
         return registry
@@ -698,6 +768,7 @@ public actor PairingCoordinator {
         activeSessions.removeValue(forKey: canonical)
         cancelBootMachine(for: canonical, blockFlag: .repairRequired)
         await partitionManager.clearHTTPCache(uuid: uuid)
+        await backgroundAuthExpiryHook?(canonical)
         if var creds = credentials {
             creds.accessToken = ""
             creds.refreshToken = ""
@@ -1440,6 +1511,48 @@ public actor PairingCoordinator {
         return registry
     }
 
+    public func recordPushRegistration(pairingId: String, meta: PushRegistrationMeta) throws -> InstanceRegistry {
+        var registry = try registryStore.load()
+        let changed = registry.updateInstance(pairingId: pairingId) { $0.push = meta }
+        if changed {
+            try registryStore.save(registry)
+        }
+        return registry
+    }
+
+    public func recordUnreadCount(pairingId: String, count: Int) throws -> (registry: InstanceRegistry, changed: Bool) {
+        let clamped = min(max(count, 0), ImpromptuConstants.maxBadgeCount)
+        var registry = try registryStore.load()
+        var didChange = false
+        _ = registry.updateInstance(pairingId: pairingId) { inst in
+            if inst.unreadCount != clamped {
+                inst.unreadCount = clamped
+                didChange = true
+            }
+        }
+        if didChange {
+            try registryStore.save(registry)
+        }
+        return (registry, didChange)
+    }
+
+    public func syncUnreadCounts(_ badges: [String: PairingBadgeEntry]) throws -> (registry: InstanceRegistry, changed: Bool) {
+        var registry = try registryStore.load()
+        var didChange = false
+        for idx in registry.instances.indices {
+            let key = registry.instances[idx].pairingId.lowercased()
+            guard let entry = badges[key] else { continue }
+            if registry.instances[idx].unreadCount != entry.unreadCount {
+                registry.instances[idx].unreadCount = entry.unreadCount
+                didChange = true
+            }
+        }
+        if didChange {
+            try registryStore.save(registry)
+        }
+        return (registry, didChange)
+    }
+
     public func clearShellCache(pairingId: String) async throws -> InstanceRegistry {
         guard let parsed = Identifiers.parsePairingId(pairingId) else {
             return try registryStore.load()
@@ -1595,11 +1708,50 @@ public actor PairingCoordinator {
         return .stayOffline(registry: registry)
     }
 
+    private func reconcileRepairTransition(
+        pairingId canonical: String,
+        uuid: UUID,
+        existing: PairingCredentials?,
+        pair: TokenPairResponse
+    ) async -> (identityChanged: Bool, deviceChanged: Bool) {
+        let existingInstance = (try? registryStore.load())?.instance(forPairingId: canonical)
+        let identityChanged: Bool
+        let deviceChanged: Bool
+        if let existing {
+            identityChanged = existing.instanceId != pair.instanceId
+                || PrincipalHash.compute(existing.principal) != PrincipalHash.compute(pair.principal)
+            deviceChanged = existing.deviceId != pair.deviceId
+        } else if let existingInstance {
+            identityChanged = existingInstance.instanceId != pair.instanceId
+            deviceChanged = true
+        } else {
+            return (false, false)
+        }
+
+        if identityChanged {
+            generations[canonical, default: 0] &+= 1
+            inFlightRefreshes.removeValue(forKey: canonical)?.task.cancel()
+            inFlightSessions.removeValue(forKey: canonical)?.task.cancel()
+            _ = await wipePartition(pairingId: canonical, uuid: uuid)
+            await backgroundDisconnectHook?(canonical, nil, nil, true)
+            clearRegistryShellAfterWipe(pairingId: canonical)
+        } else if deviceChanged {
+            await backgroundDeviceChangedHook?(canonical)
+            if var registry = try? registryStore.load(),
+               registry.updateInstance(pairingId: canonical, { $0.push = PushRegistrationMeta() }) {
+                try? registryStore.save(registry)
+            }
+        }
+        return (identityChanged, deviceChanged)
+    }
+
     private func clearRegistryShellAfterWipe(pairingId: String) {
         guard var registry = try? registryStore.load() else { return }
         if registry.updateInstance(pairingId: pairingId, { inst in
             inst.offlineShell = nil
             inst.queuedOutboxCount = 0
+            inst.push = PushRegistrationMeta()
+            inst.unreadCount = 0
         }) {
             try? registryStore.save(registry)
         }
@@ -1634,22 +1786,40 @@ public actor PairingCoordinator {
         let existingRegistry = try registryStore.load()
         let existingInstance = existingRegistry.instance(forPairingId: canonical)
 
-        // 2. Best-effort server-side device revocation (never blocks local wipe).
+        // 2. Wipe background state (push subscription DELETE + relay revoke + App Group/outbox)
+        //    before revoking the device Bearer token; best-effort and never blocks local wipe.
+        let resolvedServerURL: NormalizedServerURL? = {
+            guard let baseCandidate = existingInstance?.baseURL
+                ?? existingCreds.map({ $0.origin + $0.basePath }) else {
+                return nil
+            }
+            return try? NormalizedServerURL.parse(baseCandidate, requireExplicitScheme: true)
+        }()
+        if let hook = backgroundDisconnectHook {
+            // Always allow best-effort relay POST /v1/revoke; omit serverURL and credentials
+            // when attemptServerRevoke is false so a revoked server is never contacted.
+            await hook(
+                canonical,
+                attemptServerRevoke ? resolvedServerURL : nil,
+                attemptServerRevoke ? existingCreds : nil,
+                true
+            )
+        }
+
         var serverRevoked = false
         if attemptServerRevoke,
            let creds = existingCreds,
            !creds.requiresRepair,
-           !creds.accessToken.isEmpty {
-            let baseCandidate = existingInstance?.baseURL ?? (creds.origin + creds.basePath)
-            if let serverURL = try? NormalizedServerURL.parse(baseCandidate, requireExplicitScheme: true),
-               creds.matchesBinding(serverURL: serverURL, instanceId: creds.instanceId) {
-                serverRevoked = await apiClient.revokeDevice(
-                    serverURL: serverURL,
-                    deviceId: creds.deviceId,
-                    accessToken: creds.accessToken,
-                    proxyHeaders: creds.proxyHeaders
-                )
-            }
+           !creds.accessToken.isEmpty,
+           let serverURL = resolvedServerURL,
+           creds.matchesBinding(serverURL: serverURL, instanceId: creds.instanceId) {
+            serverRevoked = await apiClient.revokeDevice(
+                serverURL: serverURL,
+                deviceId: creds.deviceId,
+                accessToken: creds.accessToken,
+                proxyHeaders: creds.proxyHeaders,
+                storeMountPrefix: existingInstance?.handshake.storeMountPrefix
+            )
         }
 
         // 3. Unconditionally wipe Tier 3 (detach/deallocate WKWebView first, remove(forIdentifier:),
@@ -1672,7 +1842,7 @@ public actor PairingCoordinator {
         )
     }
 
-    /// Best-effort report submission to a paired server's `POST /api/feedback` endpoint.
+    /// Best-effort report submission to a paired Direct-Store (`/api/v1/commit`) or legacy monolith (`/api/feedback`).
     public func submitIssueReportToServer(pairingId: String, summary: String) async -> Bool {
         let canonical = pairingId.lowercased()
         guard let registry = try? registryStore.load(),
@@ -1684,12 +1854,18 @@ public actor PairingCoordinator {
               creds.matchesBinding(serverURL: serverURL, instanceId: instance.instanceId) else {
             return false
         }
+        let isDirectStore = instance.handshake.isDirectStore
+        let useDirectStore: Bool? = isDirectStore ? true : (instance.handshake.protocolVersion >= 2 ? nil : false)
         return await apiClient.submitFeedback(
             serverURL: serverURL,
             accessToken: creds.accessToken,
             summary: summary,
             idempotencyKey: UUID().uuidString.lowercased(),
-            proxyHeaders: creds.proxyHeaders
+            proxyHeaders: creds.proxyHeaders,
+            principal: creds.principal,
+            createdAtMs: nowMs(),
+            useDirectStore: useDirectStore,
+            storeApiPrefix: instance.handshake.storeApiPrefix ?? StoreHttpProtocol.apiPrefix
         )
     }
 

@@ -59,7 +59,10 @@ fn assert_turn(model: &MockModel, idx: usize, beta: bool, tools: &[&str]) {
 }
 
 async fn wire_role(ctx: &mut Context, cfg_p: &Path, p: &str, role: &str, model: Option<&str>) {
-    ctx.set_trusted(impromptu_core::config::TRUSTED_CONFIG_PATH, cfg_p.to_string_lossy().as_ref());
+    ctx.set_trusted(
+        impromptu_core::pkg::runtime::TRUSTED_CONFIG_PATH,
+        cfg_p.to_string_lossy().as_ref(),
+    );
     if let Some(m) = model {
         ctx.plugin_state_insert("model_hint", json!({"model": m}));
     }
@@ -78,9 +81,11 @@ async fn wire_role(ctx: &mut Context, cfg_p: &Path, p: &str, role: &str, model: 
     )
     .unwrap();
     attach_skills_oop_for_test(ctx, Some(cfg_p)).await;
-    if let (Some(st), Some(m)) = (w.store.as_ref(), model) {
+    if let (Some(st_be), Some(m)) = (w.store.as_ref(), model) {
+        let st_owned = impromptu::recover_host_swarm_store(st_be);
+        let st = &st_owned;
         let spec = StoreAgentSpec { model: Some(m.into()), ..Default::default() };
-        register_agent_spec(st, p, Some(role), &spec, Some(m)).unwrap();
+        register_agent_spec(st_be.as_ref(), p, Some(role), &spec, Some(m)).unwrap();
         ensure_skill_tables(st).unwrap();
         let sel = impromptu_skills::read_agent_skill_selection(st, p, Some(role)).unwrap();
         ctx.plugin_state_insert(
@@ -92,8 +97,10 @@ async fn wire_role(ctx: &mut Context, cfg_p: &Path, p: &str, role: &str, model: 
                 "role": role,
             }),
         );
-        let patch = impromptu_skills::handle_app_start(&ctx.turn_state(), &json!({})).unwrap();
-        ctx.update_turn_state(|s| s.apply_patch(patch));
+        let sk_state = serde_json::from_value(serde_json::to_value(ctx.turn_state()).unwrap()).unwrap();
+        let patch = impromptu_skills::handle_app_start(&sk_state, &json!({})).unwrap();
+        let turn_patch = serde_json::from_value(serde_json::to_value(patch).unwrap()).unwrap();
+        ctx.update_turn_state(|s| s.apply_patch(turn_patch));
         let skills_state: SkillsState = ctx
             .turn_state().plugin_state
             .get(SkillsState::KEY)
@@ -101,7 +108,7 @@ async fn wire_role(ctx: &mut Context, cfg_p: &Path, p: &str, role: &str, model: 
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default();
         let caller = impromptu_store::Caller::new(p);
-        impromptu_skills::sync_skills_state_to_store(st, &caller, p, Some(role), &skills_state)
+        impromptu_skills::sync_skills_state_to_store(&impromptu::recover_host_swarm_store(st_be), &caller, p, Some(role), &skills_state)
             .unwrap();
     }
     let policy = impromptu_services::ToolPolicy::default();
@@ -472,7 +479,7 @@ async fn wire_store_skills_and_tape_trajectory_persist_skill_usage_in_traces_db(
         .await
         .unwrap();
 
-    let mut tape_spec = impromptu_core::plugin::load_plugins_from_roots(&[
+    let mut tape_spec = impromptu::runtime::plugin_fs::load_plugins_from_roots(&[
         common::find_plugin_manifest("tape").parent().unwrap().to_path_buf(),
     ])
     .unwrap()
@@ -767,7 +774,7 @@ async fn agent_conversation_boundary_separates_tape_thoughts_from_store_replies(
 
     // TraceDb separately preserves internal `model.thought`, `model.chunk`, `tool.call`, and
     // `tool.done`.
-    let mut tape_spec = impromptu_core::plugin::load_plugins_from_roots(&[
+    let mut tape_spec = impromptu::runtime::plugin_fs::load_plugins_from_roots(&[
         common::find_plugin_manifest("tape").parent().unwrap().to_path_buf(),
     ])
     .unwrap()
@@ -807,11 +814,15 @@ async fn agent_conversation_boundary_separates_tape_thoughts_from_store_replies(
 #[tokio::test]
 async fn cli_plugin_schema_command_parses_and_runs() {
     use impromptu::{
-        execute_engine_command, EngineCommand, EngineRunOpts, OutputFormat, PluginCommand,
+        execute_engine_command, EngineCommand, EngineRunOpts, OutputFormat, PkgCommand,
     };
 
-    let cli = AgentCli::try_parse_from(["imp", "plugin", "schema"]).unwrap();
-    assert!(matches!(cli.command, Some(EngineCommand::Plugin { command: PluginCommand::Schema })));
+    assert!(
+        AgentCli::try_parse_from(["imp", "plugin", "schema"]).is_err(),
+        "removed `imp plugin schema` alias must be rejected"
+    );
+    let cli = AgentCli::try_parse_from(["imp", "pkg", "schema"]).unwrap();
+    assert!(matches!(cli.command, Some(EngineCommand::Pkg { command: PkgCommand::Schema })));
     Agent::default().with_cli(cli).run().await.unwrap();
 
     let tmp = tempfile::tempdir().unwrap();
@@ -830,7 +841,7 @@ async fn cli_plugin_schema_command_parses_and_runs() {
         print_banner: false,
     };
     execute_engine_command(
-        EngineCommand::Plugin { command: PluginCommand::Schema },
+        EngineCommand::Pkg { command: PkgCommand::Schema },
         &mut ctx,
         opts,
     )

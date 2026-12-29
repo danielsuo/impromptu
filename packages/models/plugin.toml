@@ -1,0 +1,494 @@
+name = "models"
+version = "0.1.0"
+rpc_version = 1
+cmd = ["impromptu-models"]
+handshake = true
+handshake_timeout_ms = 15000
+description = "L1 model catalog, pure catalog/quota/usage wire contracts, branch-local virtual-model router, advisor tool, normalized Store quota/catalog applier, and decoupled QuotaGuard policy."
+emits = ["catalog.delta", "trace.quota_cooldown", "trace.quota_warning"]
+
+[config_schema]
+type = "object"
+additionalProperties = true
+"x-section" = "models"
+"x-category" = "models"
+"x-title" = "Models"
+"x-description" = "Default completion model, fallback order, and routing defaults."
+"x-order" = 10
+
+[config_schema.properties]
+default = { type = ["string", "null"], minLength = 1, title = "Default model", description = "Default provider:model identifier used when no explicit model override is active.", "x-reload" = "hot" }
+fallbacks = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Fallback models", description = "Ordered fallback model identifiers tried when the primary model fails or cools down.", "x-reload" = "hot" }
+cmd = { type = ["string", "null"], minLength = 1, title = "External model command", description = "Optional shell command invoked by the exec model adapter.", "x-reload" = "hot", "x-door" = "one-way" }
+timeout_secs = { type = ["integer", "null"], minimum = 1, maximum = 3600, title = "Request timeout (s)", description = "Per-request model completion timeout in seconds.", "x-reload" = "hot" }
+stream = { type = ["boolean", "null"], title = "Stream responses", description = "Stream incremental model tokens and thoughts when supported by the provider.", "x-reload" = "hot" }
+quota_dial = { type = ["string", "null"], minLength = 1, title = "Quota dial source", description = "Topbar quota dial signal source (unset = active default model's plugin signal if wired, else max cap proximity across active metered pools; 'default' = built-in max cap proximity; or a model plugin dial source ID).", "x-reload" = "hot" }
+
+[[config_schema."x-sections"]]
+type = "object"
+additionalProperties = false
+"x-section" = "models.policy"
+"x-category" = "models"
+"x-title" = "Provider Policy"
+"x-description" = "Provider allowlist, blocklist, and transport policy."
+"x-order" = 20
+
+[config_schema."x-sections".properties]
+allowed_providers = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Allowed providers", description = "When non-empty, restricts model routing to listed provider schemes.", "x-reload" = "hot" }
+blocked_providers = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Blocked providers", description = "Provider schemes excluded from model routing.", "x-reload" = "hot" }
+require_https = { type = "boolean", default = false, title = "Require HTTPS", description = "Require HTTPS for all non-loopback model provider endpoints.", "x-reload" = "hot" }
+
+[[config_schema."x-sections"]]
+type = "object"
+additionalProperties = false
+"x-section" = "models.retry"
+"x-category" = "models"
+"x-title" = "Retry & Failover"
+"x-description" = "Transient retry budget and cross-provider failover triggers."
+"x-order" = 30
+
+[config_schema."x-sections".properties]
+max_retries_per_target = { type = "integer", minimum = 0, maximum = 16, default = 0, title = "Max retries per target", description = "Transient retries attempted per provider target before failing over.", "x-reload" = "hot" }
+retry_backoff_ms = { type = "integer", minimum = 0, maximum = 60000, default = 50, title = "Retry backoff (ms)", description = "Initial retry backoff delay in milliseconds.", "x-reload" = "hot" }
+failover_on_429 = { type = "boolean", default = true, title = "Fail over on 429", description = "Fail over to the next candidate on HTTP 429 rate-limit responses.", "x-reload" = "hot" }
+failover_on_5xx = { type = "boolean", default = true, title = "Fail over on 5xx", description = "Fail over to the next candidate on HTTP 5xx server errors.", "x-reload" = "hot" }
+failover_on_4xx = { type = "boolean", default = false, title = "Fail over on 4xx", description = "Fail over to the next candidate on non-429 HTTP 4xx errors.", "x-reload" = "hot" }
+failover_on_transport_error = { type = "boolean", default = true, title = "Fail over on transport error", description = "Fail over to the next candidate on network or connection errors.", "x-reload" = "hot" }
+
+[[config_schema."x-sections"]]
+type = "object"
+"x-section" = "models.entries"
+"x-category" = "models"
+"x-title" = "Model Entries"
+"x-description" = "Per-model endpoint, credential, and timeout overrides keyed by model ID."
+"x-order" = 40
+"x-reload" = "hot"
+
+[config_schema."x-sections".additionalProperties]
+type = "object"
+additionalProperties = true
+
+[config_schema."x-sections".additionalProperties.properties]
+base_url = { type = "string", minLength = 1, title = "Endpoint URL", "x-reload" = "hot" }
+api_key = { type = "string", minLength = 1, title = "API key", "x-secret" = true, "x-reload" = "hot" }
+api_key_env = { type = "string", minLength = 1, title = "API key env var", "x-reload" = "hot" }
+timeout_secs = { type = "integer", minimum = 1, maximum = 3600, title = "Request timeout (s)", "x-reload" = "hot" }
+max_tokens = { type = "integer", minimum = 1, title = "Max output tokens", "x-reload" = "hot" }
+stream = { type = "boolean", title = "Stream responses", "x-reload" = "hot" }
+
+[[groups]]
+name = "models"
+kind = "capability"
+scope = "agent"
+default_enabled = true
+on = ["catalog.delta", "models.refresh", "model.swap", "model.fork", "model.call", "model.done", "model.error", "*.discovered", "*.usage"]
+# L1 `models` owns the `<provider>.discovered` discovery event contract so all
+# `model_provider` plugins can stay opt-in (`default_enabled = false`) cleanly.
+lifecycle_emits = ["models.refresh", "catalog.delta", "model.swap", "model.fork", "*.discovered"]
+state_reads = ["model_hint", "models.active", "models.branch", "models.virtual.*", "tape"]
+state_writes = ["model_hint", "models.active", "models.branch", "models.virtual.*"]
+
+[groups.config_schema]
+type = "object"
+additionalProperties = true
+"x-category" = "models"
+"x-title" = "Models Runtime"
+"x-description" = "Per-agent models group default and custom exec command overrides."
+"x-order" = 15
+
+[groups.config_schema.properties]
+default = { type = ["string", "null"], minLength = 1, title = "Group default model", description = "Default model identifier override for the models group (e.g. echo or gemini:gemini-2.5-flash).", "x-reload" = "hot" }
+exec_cmd = { type = ["string", "null"], minLength = 1, title = "Exec completion command", description = "Optional shell command backing custom exec completions (use [models].cmd for legacy root config).", "x-reload" = "hot", "x-door" = "one-way" }
+timeout_secs = { type = ["integer", "null"], minimum = 1, maximum = 3600, title = "Exec timeout (s)", description = "Exec completion timeout in seconds (defaults to 120 when unset).", "x-reload" = "hot" }
+
+[[groups]]
+name = "quota_guard"
+kind = "policy"
+scope = "agent"
+default_enabled = true
+on = ["model.call", "model.error", "model.done", "quota.cleared", "store.event"]
+emits = ["trace.quota_cooldown", "trace.quota_warning"]
+lifecycle_emits = ["quota.cleared"]
+state_reads = ["quota.mark.*", "quota.cleared.*", "quota.budget", "quota.scope.usage", "model_hint", "nodes?tag=quota_state"]
+state_writes = ["quota.mark.*", "quota.cleared.*", "quota.budget", "quota.scope.usage", "model_hint"]
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+"x-category" = "models"
+"x-title" = "Quota Guard"
+"x-description" = "Decoupled 429/503 cooldown, candidate failover, exhausted-quota turn parking, and token budget policy."
+"x-order" = 50
+
+[groups.config_schema.properties]
+default_cooldown_ms = { type = "integer", minimum = 0, default = 30000, title = "Default cooldown (ms)", description = "Default cooldown duration applied when a 429 response carries no Retry-After delay.", "x-reload" = "hot" }
+max_cooldown_ms = { type = "integer", minimum = 0, default = 300000, title = "Max cooldown (ms)", description = "Upper bound on per-model cooldown duration in milliseconds.", "x-reload" = "hot" }
+max_retry_after_ms = { type = "integer", minimum = 0, default = 10000, title = "Max inline Retry-After (ms)", description = "Maximum Retry-After delay waited inline before failing over or parking.", "x-reload" = "hot" }
+wake_jitter_ms = { type = "integer", minimum = 0, default = 250, title = "Wake jitter (ms)", description = "Random jitter added to scheduled quota.cleared wakeups.", "x-reload" = "hot" }
+park_on_exhausted = { type = "boolean", default = true, title = "Park on exhausted quota", description = "Park the active turn cleanly when all candidate models are in cooldown.", "x-reload" = "hot" }
+candidates = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Failover candidates", description = "Ordered failover candidate model identifiers evaluated by QuotaGuard.", "x-reload" = "hot" }
+max_total_tokens = { type = ["integer", "null"], minimum = 1, title = "Max total tokens", description = "Optional cumulative token budget cap per session.", "x-reload" = "hot" }
+warn_at_ratio = { type = "number", minimum = 0.0, maximum = 1.0, default = 0.8, title = "Budget warning ratio", description = "Fraction of max_total_tokens at which trace.quota_warning fires.", "x-reload" = "hot" }
+agent_id = { type = ["string", "null"], minLength = 1, title = "Agent ID override", description = "Optional actor identifier recorded on shared Store quota marks.", "x-reload" = "hot", "x-advanced" = true }
+quota_scope = { type = ["string", "null"], enum = ["team_or_deny", "personal_capped", "personal_unlimited", "personal"], title = "Shared-Store quota scope", description = "Quota pool enforcement mode on shared Stores (team_or_deny, personal_capped, or personal_unlimited).", "x-reload" = "hot" }
+controller_principal = { type = ["string", "null"], minLength = 1, title = "Controller principal", description = "Human principal owning this agent's personal quota pool (e.g. human:alice).", "x-reload" = "hot", "x-advanced" = true }
+has_team_key = { type = "boolean", default = false, title = "Has team-issued key", description = "Whether a team-issued model key/proxy is configured for shared-Store wakes.", "x-reload" = "hot" }
+personal_cap_tokens = { type = ["integer", "null"], minimum = 1, title = "Teammate personal token cap", description = "Optional rolling token budget cap for teammate wakes under personal_capped.", "x-reload" = "hot" }
+personal_cap_requests = { type = ["integer", "null"], minimum = 1, title = "Teammate personal request cap", description = "Optional rolling request cap for teammate wakes under personal_capped.", "x-reload" = "hot" }
+personal_cap_window_ms = { type = ["integer", "null"], minimum = 1, title = "Teammate cap window (ms)", description = "Rolling window duration in milliseconds for personal_capped teammate caps (defaults to 3600000).", "x-reload" = "hot", "x-advanced" = true }
+
+[[models]]
+name = "models"
+schemes = ["echo"]
+
+[[callbacks]]
+pattern = "catalog.delta"
+mode = "blocking"
+
+[[callbacks]]
+pattern = "models.refresh"
+mode = "blocking"
+
+[[callbacks]]
+pattern = "model.swap"
+mode = "blocking"
+priority = -25
+state = "delta"
+
+[[callbacks]]
+pattern = "model.fork"
+mode = "blocking"
+priority = -25
+state = "delta"
+
+[[callbacks]]
+pattern = "model.call"
+mode = "blocking"
+priority = -20
+timeout_ms = 15000
+on_timeout = "fail_closed"
+state = "delta"
+
+[[callbacks]]
+pattern = "model.error"
+mode = "blocking"
+priority = -20
+timeout_ms = 15000
+on_timeout = "fail_closed"
+state = "delta"
+
+[[callbacks]]
+pattern = "model.done"
+mode = "blocking"
+priority = -20
+timeout_ms = 15000
+on_timeout = "fail_closed"
+state = "delta"
+
+[[callbacks]]
+pattern = "quota.cleared"
+mode = "blocking"
+priority = -20
+state = "own"
+
+[[callbacks]]
+pattern = "store.event"
+mode = "blocking"
+priority = -20
+state = "own"
+
+[[callbacks]]
+pattern = "*.discovered"
+mode = "observe"
+
+[[callbacks]]
+pattern = "*.usage"
+mode = "observe"
+
+[[tables]]
+name = "models"
+access = "read_write"
+
+[state_keys]
+read = ["quota.mark.*", "quota.cleared.*", "quota.budget", "model_hint", "models.active", "models.branch", "models.virtual.*", "tape", "nodes?tag=quota_state"]
+write = ["quota.mark.*", "quota.cleared.*", "quota.budget", "model_hint", "models.active", "models.branch", "models.virtual.*"]
+
+[capabilities]
+allow = ["models", "tools", "events.blocking", "events.observe", "events.emit", "tables"]
+emit_allow = ["catalog.delta", "trace.quota_cooldown", "trace.quota_warning", "quota.cleared", "quota.updated", "model.swap", "model.fork"]
+read_tables = ["models", "quota_profiles", "quota_snapshots"]
+write_tables = ["models", "quota_profiles", "quota_snapshots"]
+allow_in_subagent = true
+
+[ui]
+entry = "ui/dist/index.js"
+styles = ["ui/quota.css"]
+providers = ["models.omnibox.models"]
+
+[ui.omnibox]
+enabled = true
+
+[[ui.blocks]]
+kind = "models.quota_pill"
+title = "Quota"
+description = "Icon-only cap-proximity quota dial (or active [models].quota_dial plugin metric) with hover summary popover."
+icon = "gauge"
+cardinality = "singleton"
+
+[ui.blocks.capabilities]
+capabilities = [
+  "ui.read",
+  "ui.navigate",
+  "state.read:models",
+  "state.read:quota_profiles",
+  "state.read:quota_snapshots",
+  "state.read:usage_events",
+  "state.read:agents",
+  "state.read:agent",
+  "state.read:actor",
+  "state.read:config",
+  "plugin.action:models",
+]
+reads = ["models", "quota_profiles", "quota_snapshots", "usage_events", "agents", "agent", "actor", "config"]
+writes = []
+
+[[ui.blocks.representations]]
+paradigm = "imp.module@1"
+min_version = 1
+max_version = 1
+display_modes = ["chrome", "glance"]
+offline = "snapshot"
+entry = "ui/dist/quota_pill.js"
+
+[[ui.blocks]]
+kind = "models.quota"
+title = "Quota"
+description = "Unified model and shared-slot quota, guardrail, reset-countdown, verified-429, and freshness view."
+icon = "gauge"
+cardinality = "singleton"
+
+[ui.blocks.capabilities]
+capabilities = [
+  "ui.read",
+  "ui.navigate",
+  "state.read:models",
+  "state.read:quota_profiles",
+  "state.read:quota_snapshots",
+  "state.read:usage_events",
+  "state.read:agents",
+  "state.read:agent",
+  "state.read:actor",
+  "state.read:config",
+  "plugin.action:models",
+]
+reads = ["models", "quota_profiles", "quota_snapshots", "usage_events", "agents", "agent", "actor", "config"]
+writes = []
+
+[[ui.blocks.representations]]
+paradigm = "imp.module@1"
+min_version = 1
+max_version = 1
+display_modes = ["pane", "drawer", "fullscreen"]
+offline = "snapshot"
+entry = "ui/dist/quota.js"
+
+[[ui.blocks]]
+kind = "models.quota_detail"
+title = "Quota detail"
+description = "Collapsible quota pool and member-model detail side pane docked beside the Quota view."
+icon = "gauge"
+cardinality = "singleton"
+
+[ui.blocks.capabilities]
+capabilities = [
+  "ui.read",
+  "ui.navigate",
+  "state.read:models",
+  "state.read:quota_profiles",
+  "state.read:quota_snapshots",
+  "state.read:usage_events",
+  "plugin.action:models",
+]
+reads = ["models", "quota_profiles", "quota_snapshots", "usage_events"]
+writes = []
+
+[[ui.blocks.representations]]
+paradigm = "imp.module@1"
+min_version = 1
+max_version = 1
+display_modes = ["pane", "drawer", "fullscreen"]
+offline = "snapshot"
+entry = "ui/dist/quota_drawer.js"
+
+[ui.capabilities]
+capabilities = [
+  "ui.read",
+  "ui.navigate",
+  "state.read:models",
+  "state.read:quota_profiles",
+  "state.read:quota_snapshots",
+  "state.read:usage_events",
+  "state.read:agents",
+  "state.read:config",
+  "plugin.action:models",
+]
+reads = ["models", "quota_profiles", "quota_snapshots", "usage_events", "agents", "config"]
+
+[[ui.pages]]
+id = "quota"
+title = "Quota"
+description = "Open shared-slot Quota, guardrails & historical telemetry view."
+icon = "gauge"
+aria_label = "Quota"
+nav = "primary"
+nav_order = 50
+nav_widget = "models.quota_pill"
+default_priority = 50
+mode = "module"
+layout = "split"
+widget = "models.quota"
+detail_widget = "models.quota_detail"
+detail_title = "Quota detail"
+detail_param = "focus"
+params = ["tab", "window", "scope", "metric", "series", "slot", "focus", "pool", "model", "q"]
+filter_params = ["window"]
+keep_inactive_filters = true
+unwind_params = ["focus", "pool", "model"]
+slash = "quota"
+slash_arg_param = "tab"
+omnibox = true
+focus = true
+
+[ui.pages.split]
+ratios = [0.60, 0.40]
+min_sizes_px = [360, 320]
+persist_key = "models.quota.split"
+allow_swap_float = false
+drawer_below_px = 1120
+stack_below_px = 768
+
+[ui.pages.search]
+enabled = true
+label = "Quota"
+placeholder = "Search quota on this page…"
+icon = "gauge"
+
+[[ui.pages.aux_views]]
+id = "caps"
+title = "Quota"
+description = "Tightest model caps, shared slots, and reset proximity."
+contexts = ["hover", "glance", "inline"]
+paradigm = "imp.module@1"
+block = "models.quota_pill"
+size_slot = "sm"
+max_rows = 5
+
+[ui.pages.offline]
+node_tag_tiers = [["channel", "actor", "agent"]]
+row_table_tiers = [["models", "quota_profiles", "quota_snapshots", "usage_events"]]
+row_budget_pct = 75
+edge_budget_pct = 5
+
+[[ui.pages.aliases]]
+id = "guardrails"
+params = { tab = "guardrails" }
+title = "Guardrails"
+description = "Open shared-slot Guardrails, policy bounds & telemetry."
+icon = "shield-alert"
+slash = "guardrails"
+slash_arg_param = "focus"
+omnibox = true
+
+[[ui.pages.aliases]]
+id = "slots"
+params = { tab = "slots" }
+title = "Quota: Slots"
+description = "Open shared-slot capacity & utilization view."
+icon = "gauge"
+slash = "slots"
+slash_arg_param = "focus"
+omnibox = true
+
+[[ui.pages.aliases]]
+id = "models"
+params = { tab = "slots" }
+title = "Quota: Slots"
+description = "Legacy alias for the shared-slot Quota view."
+icon = "gauge"
+slash = "models"
+omnibox = false
+
+[[ui.commands]]
+id = "models.quota.open"
+title = "Quota"
+description = "Inspect shared-slot quota pools, guardrails, history & freshness."
+door = "read"
+target = "?view=quota"
+aliases = ["quota", "/quota"]
+
+[[ui.commands]]
+id = "models.guardrails.open"
+title = "Slots"
+description = "Inspect shared-slot pools, guardrails & multi-metric telemetry."
+door = "read"
+target = "?view=quota&tab=slots"
+aliases = ["slots", "/slots", "guardrails", "/guardrails"]
+
+[[ui.commands]]
+id = "models.refresh"
+title = "Refresh quota"
+description = "Refresh model catalog and quota telemetry."
+door = "two-way"
+aliases = ["refresh", "/quota refresh"]
+
+[[ui.commands]]
+id = "models.set_default"
+title = "Set default model"
+description = "Update the active default completion model (models.default)."
+door = "two-way"
+aliases = ["model", "/model"]
+
+[[ui.shortcuts]]
+command = "models.quota.open"
+chord = ""
+title = "Open Quota"
+description = "Open the shared-slot Quota view."
+door = "read"
+
+[[ui.shortcuts]]
+command = "models.guardrails.open"
+chord = ""
+title = "Open Slots"
+description = "Open shared-slot pools, guardrails, and telemetry."
+door = "read"
+
+[[ui.shortcuts]]
+command = "models.refresh"
+chord = ""
+title = "Refresh model quota"
+description = "Refresh model catalog and live quota telemetry."
+door = "two-way"
+
+[[commands]]
+id = "models.switch"
+title = "Models"
+subtitle = "Inspect configured models, providers & quota buckets"
+kind = "open_window"
+target = "preset:models"
+category = "commands"
+aliases = ["models", "/models"]
+default_enabled = true
+
+[[objects]]
+id = "models"
+title = "Models"
+subtitle = "Configured models & providers"
+kind = "model"
+table = "models"
+id_field = "id"
+title_field = "display_name"
+subtitle_field = "provider"
+mention = "{id}"
+action_kind = "open_window"
+target = "preset:models"
+default_enabled = true

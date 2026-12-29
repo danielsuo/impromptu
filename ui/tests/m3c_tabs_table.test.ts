@@ -29,6 +29,7 @@ registerHooks({
 
 const {
   IMP_TABLE_TAG,
+  ImpTable,
   clampColumnWidth,
   compareCellValues,
   describeCompleteness,
@@ -216,6 +217,85 @@ describe('M3-C <imp-table> pure sort, resize, TSV, and QueryCompleteness', () =>
     assert.equal(lines[0], 'Name Col\tDelta\tNote');
     assert.equal(lines[1], 'alpha beta\t-12.5\tline1 line2');
     assert.equal(lines[2], '\'=HYPERLINK("x")\t\tok end');
+  });
+
+  it('resolves dotted own-property row fields safely and blocks prototype traversal', async () => {
+    const nullProtoBody = Object.assign(Object.create(null) as Record<string, unknown>, {
+      title: 'Beta',
+      triage_state: { state: 'accepted' },
+      capacity: { workers_active: 0 },
+      paused: false,
+    });
+    const inheritedBody = Object.create({ secret: 'leaked' }) as Record<string, unknown>;
+    inheritedBody['title'] = 'Alpha';
+    inheritedBody['triage_state'] = { state: 'pending' };
+    inheritedBody['capacity'] = { workers_active: 3 };
+    inheritedBody['paused'] = true;
+
+    const cols: readonly TableColumn<Record<string, unknown>>[] = [
+      { id: 'title', header: 'Item', field: 'body.title', editable: true },
+      { id: 'state', header: 'State', field: 'body.triage_state.state' },
+      { id: 'active', header: 'Active', field: 'body.capacity.workers_active', format: 'compact' },
+      { id: 'paused', header: 'Paused', field: 'body.paused' },
+    ];
+    const rows: Record<string, unknown>[] = [
+      { id: 'n-beta', body: nullProtoBody },
+      { id: 'n-alpha', body: inheritedBody },
+      { id: 'n-flat', 'body.title': 'Literal', body: { title: 'Shadowed', triage_state: null, capacity: 'scalar' } },
+    ];
+    const tsv = formatTableTsv(cols, rows, undefined, false).split('\n');
+    assert.deepEqual(tsv, [
+      'Beta\taccepted\t0\tfalse',
+      'Alpha\tpending\t3\ttrue',
+      'Literal\t\t\t',
+    ]);
+
+    const unsafeCols: readonly TableColumn<Record<string, unknown>>[] = [
+      '__proto__',
+      'constructor',
+      'prototype',
+      'toString',
+      'body.__proto__.secret',
+      'body.constructor.prototype',
+      'body.toString',
+      'body.secret',
+      'body..title',
+      '.body',
+      'body.',
+      'body.missing.deep',
+    ].map((field, i) => ({ id: `u${i}`, header: field, field }));
+    const unsafeRow = formatTableTsv(unsafeCols, [{ id: 'n-alpha', body: inheritedBody }], undefined, false);
+    assert.deepEqual(unsafeRow.split('\t'), unsafeCols.map(() => ''));
+
+    // ImpTable sorting, copySelectionTsv (_readCell), and edit-revert (_commitCell) honor dotted fields.
+    const tbl = Object.assign(new ImpTable(), {
+      getAttribute: () => null,
+      dispatchEvent: () => true,
+      _renderRows: () => {},
+    });
+    tbl.columns = cols;
+    tbl.rows = [rows[0]!, rows[1]!];
+    tbl.sort = [{ id: 'title', dir: 'asc' }];
+    const sorted = await tbl.copySelectionTsv({ includeHeader: false });
+    assert.deepEqual(sorted.tsv.split('\n'), [
+      'Alpha\tpending\t3\ttrue',
+      'Beta\taccepted\t0\tfalse',
+    ]);
+
+    const undo = tbl._commitCell('n-alpha', 'title', 'Zeta');
+    assert.equal(tbl._edits.size, 1);
+    const edited = await tbl.copySelectionTsv({ includeHeader: false });
+    assert.deepEqual(edited.tsv.split('\n'), [
+      'Beta\taccepted\t0\tfalse',
+      'Zeta\tpending\t3\ttrue',
+    ]);
+    undo();
+    assert.equal(tbl._edits.size, 0, 'reverting to original nested value must clear pending edit');
+    const reverted = await tbl.copySelectionTsv({ includeHeader: false });
+    assert.deepEqual(reverted.tsv.split('\n'), [
+      'Alpha\tpending\t3\ttrue',
+      'Beta\taccepted\t0\tfalse',
+    ]);
   });
 
   it('reports QueryCompleteness honestly and never fabricates exact totals on partial/offline/paginated data', () => {

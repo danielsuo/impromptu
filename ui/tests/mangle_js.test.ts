@@ -25,7 +25,7 @@ import {loadTypeScript, mangleJs, type TsApi} from '../scripts/mangle_js.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SKIP_STACK_DIRS = new Set([
-  'agents', 'core', 'imp', 'plugins', 'ui', 'eval', 'specs',
+  'agents', 'core', 'imp', 'packages', 'ui', 'eval', 'specs',
   'verifiers', 'scripts', 'docs', 'skills', 'target', 'node_modules',
 ]);
 
@@ -382,6 +382,176 @@ describe('ui/scripts/mangle_js.ts', () => {
       assert.ok(declMatch, `expected function declaration for ${fnLocal}`);
       const params = declMatch[1]!.split(',').map((s) => s.trim());
       assert.ok(!params.includes(fnLocal), `exported fn local '${fnLocal}' shadowed by param`);
+    });
+
+    it('compacts literals, Boolean(x), inside-fn const->let merges, single-stmt braces, and #private fields safely', async () => {
+      const {code} = await assertEquivalent(ts(), `
+        export const topFlag = true;
+        class SecretBox {
+          #secretValue = 10;
+          #otherSecret = 20;
+          #a = 5;
+          sum(extra) {
+            const first = this.#secretValue;
+            const second = this.#otherSecret;
+            let acc = this.#a;
+            if (Boolean(extra)) {
+              acc += extra;
+            } else {
+              acc += 1;
+            }
+            if (acc > 0) {
+              if (extra === undefined) {
+                acc += 2;
+              }
+            } else {
+              acc = -1;
+            }
+            for (const item of [1, 2]) {
+              acc += item;
+            }
+            return {
+              ok: true,
+              no: false,
+              missing: undefined,
+              truthy: Boolean(first && second),
+              trailingComma: Boolean(first,),
+              propKey: { true: 1, false: 2, undefined: 3 },
+              acc: acc + first + second,
+            };
+          }
+        }
+        export function run() {
+          const box = new SecretBox();
+          return [
+            topFlag,
+            box.sum(undefined),
+            box.sum(4),
+          ];
+        }
+      `, {minRenamed: 5});
+      assert.match(code, /!0/);
+      assert.match(code, /!1/);
+      assert.match(code, /void 0/);
+      assert.match(code, /!!/);
+      assert.doesNotMatch(code, /#secretValue/);
+      assert.doesNotMatch(code, /#otherSecret/);
+      assert.match(code, /#a\b/);
+
+      // Shadowed `Boolean` / `undefined` bindings keep exact semantics (never rewritten).
+      await assertEquivalent(ts(), `
+        function shadowedHelpers(Boolean, undefined) {
+          return [Boolean(1), undefined];
+        }
+        export function run() {
+          return shadowedHelpers((v) => v + 9, 'shadowed');
+        }
+      `, {minRenamed: 2});
+    });
+
+    it('compacts ternary flips, consecutive bare-jump ifs, zero-arg new, return undefined, and redundant parens safely', async () => {
+      const {code} = await assertEquivalent(ts(), `
+        export function run() {
+          const check = (first, second, third) => {
+            if (!first) { return; }
+            if (!second) { return; }
+            const map = new Map();
+            const out = !third ? 'no' : 'yes';
+            if (first > 1) {
+              map.set('a', (first + second));
+              map.set('b', out);
+            } else {
+              map.set('a', 0);
+            }
+            const noop = () => undefined;
+            noop();
+            return (map.get('a') + ':' + (map.get('b') ?? 'none'));
+          };
+          const retUndef = (flag) => {
+            if (flag) return undefined;
+            return 'ok';
+          };
+          const retMultiline = (a, b) => {
+            return (
+              a &&
+              b
+            );
+          };
+          return [check(0, 1, true), check(1, 0, true), check(2, 3, false), check(1, 2, true), retUndef(true), retUndef(false), retMultiline(true, 'kept')];
+        }
+      `, {minRenamed: 4});
+      assert.match(code, /new Map\b(?!\()/);
+      assert.match(code, /\|\|/);
+      assert.match(code, /=>\s*\{\}/);
+    });
+
+    it('guards #private collisions (>54 fields + existing 2-char #ee), ternary token fusion, arrow/yield bare-jump merge, and Boolean?.()', async () => {
+      // 1. Class with all 54 1-char private fields + an existing 2-char `#ee` + a higher-frequency long field.
+      const chars = 'etnrisouaflchpdvmgybwkxjqzETNRISOUAFLCHPDVMGYBWKXJQZ_$';
+      const oneCharDecls = Array.from(chars, (c, i) => `  #${c} = ${i};`).join('\n');
+      const oneCharSum = Array.from(chars, (c) => `this.#${c}`).join(' + ');
+      const {code: hugeCode} = await assertEquivalent(ts(), `
+        class HugePrivateClass {
+${oneCharDecls}
+          #ee = 1000;
+          #veryLongPrivateName = 7;
+          compute() {
+            const x = this.#veryLongPrivateName + this.#veryLongPrivateName + this.#veryLongPrivateName;
+            return (${oneCharSum}) + this.#ee + x;
+          }
+        }
+        export function run() {
+          return new HugePrivateClass().compute();
+        }
+      `, {minRenamed: 0});
+      assert.match(hugeCode, /#ee\b/);
+      assert.doesNotMatch(hugeCode, /#veryLongPrivateName/);
+      assert.match(hugeCode, /#te\b/);
+
+      // 2. Unspaced `return!a?1:2;` must never fuse into `returna?2:1;`.
+      const {code: fusedCode} = await assertEquivalent(ts(), `
+        function fused(a, b) {
+          if (b) { return!a?1:2; }
+          return!a ? 3 : 4;
+        }
+        export function run() {
+          return [fused(false, true), fused(true, true), fused(false, false), fused(true, false)];
+        }
+      `, {minRenamed: 1});
+      assert.doesNotMatch(fusedCode, /\breturn[A-Za-z0-9_$]/);
+
+      // 3. Bare-jump `if` merge must parenthesize ArrowFunction and YieldExpression conditions.
+      const {code: jumpCode} = await assertEquivalent(ts(), `
+        function arrowCond(flag) {
+          if (() => 1) return;
+          if (flag) return;
+          return 'unreachable';
+        }
+        function* yieldCond(flag) {
+          if (yield 1) return;
+          if (flag) return;
+          return 'done';
+        }
+        export function run() {
+          const g1 = yieldCond(false);
+          const first = g1.next();
+          const second = g1.next(false);
+          const g2 = yieldCond(false);
+          g2.next();
+          const third = g2.next(true);
+          return [arrowCond(false), first.value, second.value, third.value];
+        }
+      `, {minRenamed: 1});
+      assert.match(jumpCode, /\(\(\) => 1\)\|\|/);
+      assert.match(jumpCode, /\(yield 1\)\|\|/);
+
+      // 4. Optional `Boolean?.(x)` must not be rewritten to `!!x`.
+      const {code: optCode} = await assertEquivalent(ts(), `
+        export function run() {
+          return [Boolean?.(1), Boolean?.(0)];
+        }
+      `, {minRenamed: 0});
+      assert.match(optCode, /Boolean\?\./);
     });
   });
 });

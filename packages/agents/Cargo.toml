@@ -1,0 +1,70 @@
+[package]
+name = "impromptu_agents"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+autobins = false
+autotests = false
+
+[[bin]]
+name = "impromptu-agents"
+path = "src/bin/impromptu_agents.rs"
+
+[[test]]
+name = "agents_test"
+path = "tests/agents_test.rs"
+
+[[test]]
+name = "bridge_test"
+path = "tests/bridge_test.rs"
+
+[[test]]
+name = "checkpoints_quota_test"
+path = "tests/checkpoints_quota_test.rs"
+
+[[test]]
+name = "command_loop_test"
+path = "tests/command_loop_test.rs"
+
+[[test]]
+name = "draft_return_test"
+path = "tests/draft_return_test.rs"
+
+[[test]]
+name = "session_commands_test"
+path = "tests/session_commands_test.rs"
+
+[[test]]
+name = "standing_test"
+path = "tests/standing_test.rs"
+
+[[test]]
+name = "maintenance_drain_test"
+path = "tests/maintenance_drain_test.rs"
+
+[[test]]
+name = "oop_bridge_test"
+path = "tests/oop_bridge_test.rs"
+
+[dependencies]
+async-trait.workspace = true
+axum.workspace = true
+hex.workspace = true
+impromptu_core.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+impromptu_store.workspace = true
+reqwest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

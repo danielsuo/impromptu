@@ -57,10 +57,10 @@ assert_fail_contains() {
 make_fixture() {
   local dest="$1"
   mkdir -p "${dest}/core/src" "${dest}/core/tests" "${dest}/imp/src" \
-    "${dest}/plugins/store/src" "${dest}/plugins/store/tests" \
+    "${dest}/packages/store/src" "${dest}/packages/store/tests" \
     "${dest}/ui/dist" "${dest}/ui/components/dist" "${dest}/ui/core" \
     "${dest}/ui/theme" "${dest}/ui/static" "${dest}/ui/tests" \
-    "${dest}/plugins/flywheel/skills/flywheel/references" \
+    "${dest}/packages/flywheel/skills/flywheel/references" \
     "${dest}/ui/scripts" "${dest}/verifiers" "${dest}/.github/workflows"
 
   for f in Cargo.toml LICENSE; do
@@ -72,7 +72,7 @@ make_fixture() {
 
 ### Crate Inventory & Direct Workspace Dependencies
 
--   `plugins/store/` (`impromptu_store`): Minimal fixture store crate.
+-   `packages/store/` (`impromptu_store`): Minimal fixture store crate.
 EOF
   mkdir -p "${dest}/specs"
   cat > "${dest}/specs/sample.md" <<'EOF'
@@ -121,8 +121,8 @@ EOF
 
 *None yet.*
 EOF
-  cp -a "${ROOT}/plugins/store/Cargo.toml" "${dest}/plugins/store/Cargo.toml"
-  cp -a "${ROOT}/plugins/store/plugin.toml" "${dest}/plugins/store/plugin.toml"
+  cp -a "${ROOT}/packages/store/Cargo.toml" "${dest}/packages/store/Cargo.toml"
+  cp -a "${ROOT}/packages/store/plugin.toml" "${dest}/packages/store/plugin.toml"
   cp -a "${ROOT}/ui/theme/tokens.css" "${dest}/ui/theme/tokens.css"
   for f in theme.css boot.css boot.js index.html asset_manifest.json embedded_assets.in; do
     [[ -f "${ROOT}/ui/dist/${f}" ]] && cp -a "${ROOT}/ui/dist/${f}" "${dest}/ui/dist/${f}"
@@ -135,8 +135,8 @@ EOF
     "${ROOT}/verifiers/mutants.sh" "${ROOT}/verifiers/pre_push_audit.sh" "${dest}/verifiers/"
   printf '# Verifiers Fixture\nRun `verifiers/doctor.sh`.\n' > "${dest}/verifiers/README.md"
   cp -a "${ROOT}/ui/scripts/build_frontend.sh" "${dest}/ui/scripts/"
-  printf '# core\nSee plugins/README.md, imp/README.md, src/lib.rs\n' > "${dest}/core/README.md"
-  cat > "${dest}/plugins/README.md" <<'EOF'
+  printf '# core\nSee packages/README.md, imp/README.md, src/lib.rs\n' > "${dest}/core/README.md"
+  cat > "${dest}/packages/README.md" <<'EOF'
 # plugins
 
 Context Event Func Source emit Plugin core::child
@@ -144,20 +144,20 @@ Shell Fs Turn Cron NetEvents CompactionRuntime LoopBreaker Skills Console Teleme
 
 ## 4. Current Plugin Catalog
 
--   **`store`** (`plugins/store/`): Minimal fixture store crate.
+-   **`store`** (`packages/store/`): Minimal fixture store crate.
 EOF
-  printf '# store\n' > "${dest}/plugins/store/README.md"
-  printf '# imp\ncore/README.md plugins/README.md imp/src/lib.rs imp/src/lifecycle.rs imp/src/bin/imp.rs\n' > "${dest}/imp/README.md"
-  printf '#[test] fn store_smoke() {}\n' > "${dest}/plugins/store/tests/s_test.rs"
+  printf '# store\n' > "${dest}/packages/store/README.md"
+  printf '# imp\ncore/README.md packages/README.md imp/src/lib.rs imp/src/lifecycle.rs imp/src/bin/imp.rs\n' > "${dest}/imp/README.md"
+  printf '#[test] fn store_smoke() {}\n' > "${dest}/packages/store/tests/s_test.rs"
   printf 'pub fn ok() {}\n' > "${dest}/core/src/lib.rs"
   mkdir -p "${dest}/core/src/plugin"
   printf 'pub struct ToolDecl;\npub struct EmitMsg;\n' > "${dest}/core/src/plugin/protocol.rs"
-  printf '# Minimal AGENTS\nContext Event Func Source emit Plugin Node Edge StoreEvent\n`core/` `imp/` `plugins/store/` `verifiers/`\nIMPROMPTU_OWNER_APPROVED_CORE impromptu_core impromptu_store *Plugin\nplugins/flywheel/skills/flywheel/SKILL.md verifiers/doctor.sh verifiers/pre_push_audit.sh\n' \
+  printf '# Minimal AGENTS\nContext Event Func Source emit Plugin Node Edge StoreEvent\n`core/` `imp/` `packages/store/` `verifiers/`\nIMPROMPTU_OWNER_APPROVED_CORE impromptu_core impromptu_store *Plugin\npackages/flywheel/skills/flywheel/SKILL.md verifiers/doctor.sh verifiers/pre_push_audit.sh\n' \
     > "${dest}/AGENTS.md"
-  printf '# Minimal Flywheel Skill\nContext Event Func Source emit Plugin Node Edge StoreEvent\n`core/` `imp/` `plugins/store/` `verifiers/`\n' \
-    > "${dest}/plugins/flywheel/skills/flywheel/SKILL.md"
-  printf '# Minimal UI Architecture\n' > "${dest}/plugins/flywheel/skills/flywheel/references/ui-architecture.md"
-  printf '# Feature Map\nui/theme/ ui/core/ ui/components/ ui/static/ ui/skills/\n' > "${dest}/plugins/flywheel/skills/flywheel/references/ui-feature-map.md"
+  printf '# Minimal Flywheel Skill\nContext Event Func Source emit Plugin Node Edge StoreEvent\n`core/` `imp/` `packages/store/` `verifiers/`\n' \
+    > "${dest}/packages/flywheel/skills/flywheel/SKILL.md"
+  printf '# Minimal UI Architecture\n' > "${dest}/packages/flywheel/skills/flywheel/references/ui-architecture.md"
+  printf '# Feature Map\nui/theme/ ui/core/ ui/components/ ui/static/ ui/skills/\n' > "${dest}/packages/flywheel/skills/flywheel/references/ui-feature-map.md"
   cat > "${dest}/.github/workflows/release.yml" <<'EOF'
 name: Release
 jobs:
@@ -168,10 +168,10 @@ jobs:
       - run: |
           ./verifiers/doctor.sh --strict
           ./verifiers/pre_push_audit.sh --skip-tests
-          for manifest in plugins/*/plugin.toml; do
+          for manifest in packages/*/plugin.toml; do
             echo "${manifest}"
           done
-          find ui/dist ui/components/dist ui/core plugins -type f
+          find ui/dist ui/components/dist ui/core packages -type f
           cp ui/theme/tokens.css "${RUNNER_TEMP}/tokens.css"
           cp README.md "${RUNNER_TEMP}/README.md"
           cp LICENSE "${RUNNER_TEMP}/LICENSE"
@@ -295,11 +295,11 @@ cp "${TMP_ROOT}/release.yml.bak" "${FIX}/.github/workflows/release.yml"
 python3 - "${FIX}/.github/workflows/release.yml" <<'PY'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1])
-p.write_text(p.read_text(encoding="utf-8").replace("plugins/*/plugin.toml", "plugins/*/missing.toml"), encoding="utf-8")
+p.write_text(p.read_text(encoding="utf-8").replace("packages/*/plugin.toml", "packages/*/missing.toml"), encoding="utf-8")
 PY
 assert_fail_contains \
   "G1-OSS doctor.sh catches unmatched glob in .github/workflows/release.yml" \
-  "plugins/*/missing.toml" \
+  "packages/*/missing.toml" \
   "${DOCTOR_SH}" --root "${FIX}" --strict
 mv "${TMP_ROOT}/release.yml.bak" "${FIX}/.github/workflows/release.yml"
 
@@ -411,6 +411,162 @@ assert_fail_contains \
   "imp_leaked_orphan_999" \
   "${TEST_SH}" --check-tmp-orphans "${MOCK_SNAP}" "${MOCK_TMP}"
 rm -rf "${MOCK_TMP}/imp_leaked_orphan_999"
+
+# G2-OSS test.sh /tmp orphan check: empty snapshot, mixed-case/punctuation under
+# non-C UTF-8 locale (LC_ALL / LC_COLLATE), and fail-closed comm error handling.
+MOCK_EMPTY_TMP="${TMP_ROOT}/mock_tmp_empty"
+MOCK_EMPTY_SNAP="${TMP_ROOT}/mock_tmp_empty.snap"
+mkdir -p "${MOCK_EMPTY_TMP}"
+"${TEST_SH}" --snapshot-tmp "${MOCK_EMPTY_TMP}" "${MOCK_EMPTY_SNAP}"
+assert_pass \
+  "G2-OSS test.sh post-run /tmp check passes on empty snapshot" \
+  "${TEST_SH}" --check-tmp-orphans "${MOCK_EMPTY_SNAP}" "${MOCK_EMPTY_TMP}"
+
+MOCK_MIXED_TMP="${TMP_ROOT}/mock_tmp_mixed"
+MOCK_MIXED_SNAP="${TMP_ROOT}/mock_tmp_mixed.snap"
+mkdir -p "${MOCK_MIXED_TMP}"
+for name in imp-a imp_A imp_C imp_a imp_b; do
+  mkdir -p "${MOCK_MIXED_TMP}/${name}"
+done
+"${TEST_SH}" --snapshot-tmp "${MOCK_MIXED_TMP}" "${MOCK_MIXED_SNAP}"
+
+assert_tmp_check_clean_no_sort_err() {
+  local out=""
+  if ! out="$("$@" 2>&1)"; then
+    echo "${out}" >&2
+    return 1
+  fi
+  if printf '%s\n' "${out}" | grep -qiF "not in sorted order"; then
+    echo "unexpected 'not in sorted order' output:" >&2
+    echo "${out}" >&2
+    return 1
+  fi
+  if ! printf '%s\n' "${out}" | grep -qF "0 leaked artifacts"; then
+    echo "missing expected '0 leaked artifacts' output:" >&2
+    echo "${out}" >&2
+    return 1
+  fi
+}
+
+assert_tmp_check_leak_no_sort_err() {
+  local expected_leak="$1"
+  local unexpected_entry="$2"
+  shift 2
+  local out=""
+  local rc=0
+  out="$("$@" 2>&1)" || rc=$?
+  if [[ "${rc}" -eq 0 ]]; then
+    echo "expected non-zero exit for leaked artifact '${expected_leak}'" >&2
+    echo "${out}" >&2
+    return 1
+  fi
+  if printf '%s\n' "${out}" | grep -qiF "not in sorted order"; then
+    echo "unexpected 'not in sorted order' output:" >&2
+    echo "${out}" >&2
+    return 1
+  fi
+  if ! printf '%s\n' "${out}" | grep -qF "${expected_leak}"; then
+    echo "missing expected leaked artifact '${expected_leak}':" >&2
+    echo "${out}" >&2
+    return 1
+  fi
+  if [[ -n "${unexpected_entry}" ]] && printf '%s\n' "${out}" | grep -qF "${unexpected_entry}"; then
+    echo "unexpected false-positive entry '${unexpected_entry}' in leak report:" >&2
+    echo "${out}" >&2
+    return 1
+  fi
+}
+
+NON_C_UTF8_LOCALE=""
+if command -v locale >/dev/null 2>&1; then
+  NON_C_UTF8_LOCALE="$(locale -a 2>/dev/null | grep -iE '^en_US\.(utf-?8)$' | head -n 1 || true)"
+fi
+
+if [[ -n "${NON_C_UTF8_LOCALE}" ]]; then
+  assert_pass \
+    "G2-OSS test.sh post-run /tmp check has 0 false positives on unchanged mixed-case entries under LC_ALL=${NON_C_UTF8_LOCALE}" \
+    assert_tmp_check_clean_no_sort_err \
+      env LC_ALL="${NON_C_UTF8_LOCALE}" "${TEST_SH}" --check-tmp-orphans "${MOCK_MIXED_SNAP}" "${MOCK_MIXED_TMP}"
+  assert_pass \
+    "G2-OSS test.sh post-run /tmp check has 0 false positives on unchanged mixed-case entries under LC_COLLATE=${NON_C_UTF8_LOCALE}" \
+    assert_tmp_check_clean_no_sort_err \
+      env -u LC_ALL LC_COLLATE="${NON_C_UTF8_LOCALE}" "${TEST_SH}" --check-tmp-orphans "${MOCK_MIXED_SNAP}" "${MOCK_MIXED_TMP}"
+
+  # Removing a pre-existing entry (imp_C) causes GNU comm to diverge and check sort
+  # order; without LC_ALL=C, en_US collation emits 'not in sorted order' and
+  # misreports pre-existing imp_a/imp_b as newly leaked orphans.
+  rmdir "${MOCK_MIXED_TMP}/imp_C"
+  assert_pass \
+    "G2-OSS test.sh post-run /tmp check has 0 false positives when pre-existing mixed-case entry disappears under LC_ALL=${NON_C_UTF8_LOCALE}" \
+    assert_tmp_check_clean_no_sort_err \
+      env LC_ALL="${NON_C_UTF8_LOCALE}" "${TEST_SH}" --check-tmp-orphans "${MOCK_MIXED_SNAP}" "${MOCK_MIXED_TMP}"
+  assert_pass \
+    "G2-OSS test.sh post-run /tmp check has 0 false positives when pre-existing mixed-case entry disappears under LC_COLLATE=${NON_C_UTF8_LOCALE}" \
+    assert_tmp_check_clean_no_sort_err \
+      env -u LC_ALL LC_COLLATE="${NON_C_UTF8_LOCALE}" "${TEST_SH}" --check-tmp-orphans "${MOCK_MIXED_SNAP}" "${MOCK_MIXED_TMP}"
+  mkdir -p "${MOCK_MIXED_TMP}/imp_C"
+
+  mkdir -p "${MOCK_MIXED_TMP}/imp_Z_leaked"
+  assert_pass \
+    "G2-OSS test.sh post-run /tmp check detects only newly leaked entry on mixed-case snapshot under LC_ALL=${NON_C_UTF8_LOCALE}" \
+    assert_tmp_check_leak_no_sort_err "imp_Z_leaked" "/imp_a" \
+      env LC_ALL="${NON_C_UTF8_LOCALE}" "${TEST_SH}" --check-tmp-orphans "${MOCK_MIXED_SNAP}" "${MOCK_MIXED_TMP}"
+  rm -rf "${MOCK_MIXED_TMP}/imp_Z_leaked"
+else
+  echo "  - SKIP (en_US UTF-8 locale unavailable in locale -a): non-C locale collation check"
+  assert_pass \
+    "G2-OSS test.sh post-run /tmp check has 0 false positives on mixed-case entries (default locale)" \
+    assert_tmp_check_clean_no_sort_err \
+      "${TEST_SH}" --check-tmp-orphans "${MOCK_MIXED_SNAP}" "${MOCK_MIXED_TMP}"
+  mkdir -p "${MOCK_MIXED_TMP}/imp_Z_leaked"
+  assert_pass \
+    "G2-OSS test.sh post-run /tmp check detects only newly leaked entry on mixed-case snapshot (default locale)" \
+    assert_tmp_check_leak_no_sort_err "imp_Z_leaked" "/imp_a" \
+      "${TEST_SH}" --check-tmp-orphans "${MOCK_MIXED_SNAP}" "${MOCK_MIXED_TMP}"
+  rm -rf "${MOCK_MIXED_TMP}/imp_Z_leaked"
+fi
+
+assert_tmp_check_fails_closed_and_cleans_up() {
+  local snap_path="$1"
+  local tmp_base="$2"
+  rm -rf "${tmp_base}"
+  mkdir -p "${tmp_base}"
+  local out=""
+  local rc=0
+  out="$(SWARM_TMP_ROOT="${tmp_base}" "${TEST_SH}" --check-tmp-orphans "${snap_path}" "${MOCK_MIXED_TMP}" 2>&1)" || rc=$?
+  if [[ "${rc}" -eq 0 ]]; then
+    echo "expected non-zero exit when comm fails on ${snap_path}" >&2
+    echo "${out}" >&2
+    return 1
+  fi
+  if printf '%s\n' "${out}" | grep -qF "0 leaked artifacts"; then
+    echo "unexpected '0 leaked artifacts' on comm failure:" >&2
+    echo "${out}" >&2
+    return 1
+  fi
+  if ! printf '%s\n' "${out}" | grep -qF "comm exited"; then
+    echo "missing clear comm failure message on stderr:" >&2
+    echo "${out}" >&2
+    return 1
+  fi
+  local leftovers=""
+  leftovers="$(find "${tmp_base}" -maxdepth 1 -name 'imp_tmp_after.*' 2>/dev/null || true)"
+  if [[ -n "${leftovers}" ]]; then
+    echo "after_file was not cleaned up on comm failure: ${leftovers}" >&2
+    return 1
+  fi
+}
+
+FAIL_CLOSED_TMP_BASE="${TMP_ROOT}/fail_closed_tmp_base"
+assert_pass \
+  "G2-OSS test.sh check_tmp_orphans fails closed and cleans up after_file when before_file is missing" \
+  assert_tmp_check_fails_closed_and_cleans_up "${TMP_ROOT}/missing_before.snap" "${FAIL_CLOSED_TMP_BASE}"
+
+UNSORTED_SNAP="${TMP_ROOT}/unsorted_before.snap"
+printf 'imp_b\nimp_a\n' > "${UNSORTED_SNAP}"
+assert_pass \
+  "G2-OSS test.sh check_tmp_orphans fails closed and cleans up after_file when before_file is unsorted" \
+  assert_tmp_check_fails_closed_and_cleans_up "${UNSORTED_SNAP}" "${FAIL_CLOSED_TMP_BASE}"
 
 # G2-OSS test.sh passes --features bin-assets for impromptu_ui / health_probes_test
 # (matches ui/Cargo.toml required-features = ["bin-assets"]) across Stage 2, --fast, and Tier 0.
@@ -697,9 +853,9 @@ assert_pass "doctor.sh arch-ratchet reuses fresh IMP_ARCH_BIN without cargo buil
 assert_pass "doctor.sh arch-ratchet ignores IMP_ARCH_BIN when IMP_ARCH_SKIP_PATH=1" \
   check_arch_prebuilt_bin 1
 assert_pass "doctor.sh arch-ratchet bypasses IMP_ARCH_BIN when arch source is touched" \
-  check_arch_prebuilt_bin 0 "plugins/services/src/contracts/arch_gates.rs"
+  check_arch_prebuilt_bin 0 "packages/services/src/contracts/arch_gates.rs"
 assert_pass "doctor.sh arch-ratchet bypasses IMP_ARCH_BIN when fallback precedes arch source" \
-  check_arch_prebuilt_bin 0 "Cargo.toml,plugins/services/src/contracts/arch_gates.rs"
+  check_arch_prebuilt_bin 0 "Cargo.toml,packages/services/src/contracts/arch_gates.rs"
 
 ARCH_FOREIGN_LOG="${TMP_ROOT}/arch_foreign.log"
 check_arch_foreign_pool_imp() {
@@ -766,10 +922,10 @@ assert_pass "doctor.sh arch-ratchet still reuses explicit own-root CARGO_TARGET_
 
 # ── ui-connection-hygiene (raw sync.lastSeq, /api/events EventSource, setInterval poll) ──
 CONN_FIX="${TMP_ROOT}/conn_hygiene"
-mkdir -p "${CONN_FIX}/plugins/demo/ui/tests" "${CONN_FIX}/ui/tests"
+mkdir -p "${CONN_FIX}/packages/demo/ui/tests" "${CONN_FIX}/ui/tests"
 printf '// IMP_REQUIRE_CDP require_chrome_or_skip Some(77)\n' > "${CONN_FIX}/ui/tests/common.rs"
-printf '// stub\n' > "${CONN_FIX}/plugins/demo/ui/tests/demo_cdp.test.ts"
-cat > "${CONN_FIX}/plugins/demo/ui/clean.ts" <<'TS'
+printf '// stub\n' > "${CONN_FIX}/packages/demo/ui/tests/demo_cdp.test.ts"
+cat > "${CONN_FIX}/packages/demo/ui/clean.ts" <<'TS'
 // sync.value.lastSeq and new EventSource('/api/events') in comments are allowed.
 export const tick = (fn: () => void) => setInterval(fn, 1000);
 TS
@@ -783,19 +939,19 @@ check_conn_hygiene_clean() {
 }
 assert_pass "doctor.sh ui-connection-hygiene ignores comments and pure timers" \
   check_conn_hygiene_clean
-cat > "${CONN_FIX}/plugins/demo/ui/bad.ts" <<'TS'
+cat > "${CONN_FIX}/packages/demo/ui/bad.ts" <<'TS'
 export const a = (sync: { value: { lastSeq: number } }) => sync.value.lastSeq;
 export const b = () => new EventSource('/api/events');
 export const c = () => setInterval(() => { void fetch('/api/status'); }, 5000);
 TS
 assert_fail_contains "doctor.sh --strict rejects raw sync.lastSeq in plugin UI" \
-  "plugins/demo/ui/bad.ts:1" \
+  "packages/demo/ui/bad.ts:1" \
   "${SCRIPT_DIR}/doctor.sh" --root "${CONN_FIX}" --ui-only --skip-build-fe --strict
 assert_fail_contains "doctor.sh --strict rejects direct new EventSource('/api/events') in plugin UI" \
-  "plugins/demo/ui/bad.ts:2" \
+  "packages/demo/ui/bad.ts:2" \
   "${SCRIPT_DIR}/doctor.sh" --root "${CONN_FIX}" --ui-only --skip-build-fe --strict
 assert_fail_contains "doctor.sh --strict rejects setInterval fetch polling in plugin UI" \
-  "plugins/demo/ui/bad.ts:3" \
+  "packages/demo/ui/bad.ts:3" \
   "${SCRIPT_DIR}/doctor.sh" --root "${CONN_FIX}" --ui-only --skip-build-fe --strict
 
 echo "=== [test_oss_gates] ALL ${PASS_COUNT} ASSERTIONS PASSED ==="

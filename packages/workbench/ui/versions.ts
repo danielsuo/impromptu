@@ -1,0 +1,3192 @@
+// Lazy Settings Versions & Updates section + unified self-update catalog/controller (U5).
+import type { ImpClient } from '@imp/core/host/client';
+import { MISSING_VALUE, formatRelativeTime } from '@imp/core/format';
+import { type ReadonlySignal, effect, signal, untrack } from '@imp/core/reactive';
+import { type BadgeTone, type ImpBadge, defineBadge } from '@imp/components/badge';
+import { type ImpButton, defineButton } from '@imp/components/button';
+import { type ImpCallout, defineCallout } from '@imp/components/callout';
+import { type ConfirmGateTone, type ImpConfirmGate, defineConfirmGate } from '@imp/components/confirm_gate';
+import { type ImpRow, defineRow } from '@imp/components/row';
+import { type ImpSection, defineSection } from '@imp/components/section';
+import { type ImpToast, type WorkingToastScope, createWorkingToasts, toast } from '@imp/components/toast';
+
+export const VERSIONS_SECTION_ID = 'versions' as const;
+export const SYSTEM_UPDATE_STATUS_NODE_ID = 'system_update_status' as const;
+export const SYSTEM_MAINTENANCE_NODE_ID = 'system:maintenance' as const;
+export const UPDATE_ROLLED_BACK_ATTENTION = 'attention:update_rolled_back' as const;
+export const UPDATE_ROLLED_BACK_TAG = 'update_rolled_back' as const;
+export const DISMISSED_UPDATE_REVISION_KEY = 'imp-ui-v2:dismissedUpdateRevision' as const;
+export const SKIPPED_UPDATE_REVISION_KEY = 'imp-ui-v2:skippedUpdateRevision' as const;
+export const UPDATE_RECONNECTING_LABEL = 'Updating server \u2014 reconnecting...' as const;
+export const UPDATE_CATALOG_SCHEMA_VERSION = 1 as const;
+const MAX_PLUGINS = 256;
+const MAX_URL_LEN = 512;
+const MAX_UPDATE_LOGS = 200;
+const MAX_LOG_LINE_LEN = 1024;
+const PLUGIN_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
+const SLOT_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+const PRIVATE_IP_RE = /^(?:127\.|10\.|0\.|169\.254\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/;
+const PRIVATE_V6_RE = /^\[?(?:::1|::|f[cd][0-9a-f]{2}:|fe[89ab][0-9a-f]:)/;
+const LONG_HEX_RE = /^[0-9a-f]{12,}$/i;
+const FULL_SECTIONS = new Set(['', 'versions', 'version', 'updates', 'update', 'about', 'general']);
+const STATES = new Set<VersionUpdateState>(['unconfigured', 'unknown', 'up_to_date', 'update_available', 'updating', 'error']);
+const TIERS = new Set<UpdateInvasivenessTier>(['seamless_ui_reload', 'package_slot_reload', 'invasive_server_restart']);
+const MODES = new Set<UpdateSourceMode>(['source_checkout', 'release_artifact']);
+const SOURCE_KINDS = new Set<SourceUpdateKind>(['local_dirty', 'local_ahead', 'remote_behind', 'release_manifest']);
+const STAGE_KINDS = new Set<UpdateStageKind>([
+  'acquiring_lock', 'staging', 'building', 'canary', 'backing_up',
+  'draining', 'stopping', 'swapping', 'restarting', 'soaking',
+  'rolling_back', 'complete', 'failed',
+]);
+const RECONNECTING_STAGES = new Set<UpdateStageKind>(['draining', 'stopping', 'swapping', 'restarting', 'rolling_back']);
+const RESOLVED_TAGS = new Set(['status:resolved', 'status:dismissed', 'status:closed', 'status:archived', 'status:cancelled']);
+const OFFLINE_MSG = 'Unavailable offline';
+const REDACTED = '<redacted>';
+const ROLLBACK_CLI_HINT = 'Manual rollback required: run `imp upgrade rollback`.';
+
+const PEM_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
+const URL_CRED_RE = /\b(https?:\/\/)(?!<redacted>@)([^\s/@:]+:[^\s/@]+)@/gi;
+const QUERY_SECRET_RE = /([?&](?:api[_-]?key|auth[_-]?token|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|token|secret|password|passwd|sig|session|code)=)(?!<redacted>)([^&#\s]+)/gi;
+const AUTH_HDR_RE = /\b((?:authorization|proxy-authorization|x-api-key|x-goog-api-key|cookie|set-cookie)\s*[=:]\s*)(?!<redacted>)(?:(?:Bearer|Basic|Digest|Token)\s+)?[^\s,;}\]]+/gi;
+const BEARER_RE = /\b(Bearer|Basic)\s+(?!<redacted>)[A-Za-z0-9._~+/=-]{6,}/gi;
+const KV_SECRET_RE = /\b([a-z0-9_.-]*(?:api[_-]?key|auth[_-]?token|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|password|passwd|secret|token))\s*([=:])\s*(?!<redacted>)(?:"[^"]*"|'[^']*'|[^\s,;}\]]+)/gi;
+const PREFIXED_KEY_RE = /\b(?:(?:sk|pk|rk|ghp|gho|ghs|ghu|ghr|github_pat|glpat|xox[baprs])[-_][A-Za-z0-9_-]{7,}|AIza[A-Za-z0-9_-]{8,}|ya29\.[0-9A-Za-z_-]{16,}|AKIA[0-9A-Z]{16}|imp_(?:live|test|sess|tok|dev)_[A-Za-z0-9_-]{12,})\b/g;
+
+export type VersionUpdateState = 'unconfigured' | 'unknown' | 'up_to_date' | 'update_available' | 'updating' | 'error';
+export type VersionRowStatus = VersionUpdateState | 'offline';
+export type UpdateInvasivenessTier = 'seamless_ui_reload' | 'package_slot_reload' | 'invasive_server_restart';
+export type UpdateSourceMode = 'source_checkout' | 'release_artifact';
+export type SourceUpdateKind = 'local_dirty' | 'local_ahead' | 'remote_behind' | 'release_manifest';
+export type UpdateStageKind =
+  | 'acquiring_lock'
+  | 'staging'
+  | 'building'
+  | 'canary'
+  | 'backing_up'
+  | 'draining'
+  | 'stopping'
+  | 'swapping'
+  | 'restarting'
+  | 'soaking'
+  | 'rolling_back'
+  | 'complete'
+  | 'failed';
+export type UpdatePhase = 'staging' | 'draining' | 'restarting' | 'rehydrating';
+export type MaintenanceMode = 'live' | 'draining';
+export type UpdateStorageLike = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
+
+export const UPDATE_PHASES: readonly { readonly id: UpdatePhase; readonly label: string }[] = [
+  { id: 'staging', label: 'Building/Staging' },
+  { id: 'draining', label: 'Draining' },
+  { id: 'restarting', label: 'Restarting' },
+  { id: 'rehydrating', label: 'Rehydrating' },
+];
+
+export interface UpdateBuildInfo {
+  readonly version: string;
+  readonly gitSha: string | null;
+  readonly dirtySha256: string | null;
+  readonly schemaVersion: number;
+  readonly uiBundleDigest: string | null;
+}
+
+export interface ActiveUpdateRun {
+  readonly runId: string;
+  readonly stage: string;
+  readonly startedAtMs: number;
+}
+
+export interface UiUpdateCatalogEntry {
+  readonly status: VersionUpdateState;
+  readonly loadedBuildId: string | null;
+  readonly availableBuildId: string | null;
+  readonly cssOnly: boolean;
+  readonly staged: boolean;
+  readonly canApply: boolean;
+  readonly invasiveness: UpdateInvasivenessTier;
+}
+
+export interface ServerUpdateCatalogEntry {
+  readonly configured: boolean;
+  readonly status: VersionUpdateState;
+  readonly currentVersion: string | null;
+  readonly currentRev: string | null;
+  readonly availableVersion: string | null;
+  readonly availableRev: string | null;
+  readonly sourceKind: SourceUpdateKind | null;
+  readonly channel: string;
+  readonly summary: string | null;
+  readonly releaseUrl: string | null;
+  readonly invasiveness: UpdateInvasivenessTier;
+  readonly activeTurns: number;
+  readonly canCheck: boolean;
+  readonly canApply: boolean;
+  readonly disabledReason: string | null;
+}
+
+export interface PackageUpdateCatalogEntry {
+  readonly name: string;
+  readonly enabled: boolean;
+  readonly version: string | null;
+  readonly availableVersion: string | null;
+  readonly status: VersionUpdateState;
+  readonly reloadTier: UpdateInvasivenessTier;
+  readonly summary: string | null;
+}
+
+export interface UpdateCatalogSnapshot {
+  readonly schemaVersion: 1;
+  readonly checkedAtMs: number;
+  readonly mode: UpdateSourceMode;
+  readonly readOnly: boolean;
+  readonly buildInfo: UpdateBuildInfo;
+  readonly highestTier: UpdateInvasivenessTier | null;
+  readonly activeRun: ActiveUpdateRun | null;
+  readonly ui: UiUpdateCatalogEntry;
+  readonly server: ServerUpdateCatalogEntry;
+  readonly packages: readonly PackageUpdateCatalogEntry[];
+}
+
+export interface UpdateStageEvent {
+  readonly runId: string;
+  readonly stage: UpdateStageKind;
+  readonly message: string;
+  readonly timestampMs: number;
+  readonly slotId: string | null;
+}
+
+export interface MaintenanceState {
+  readonly mode: MaintenanceMode;
+  readonly runId: string | null;
+  readonly targetSlot: string | null;
+  readonly startedAtMs: number | null;
+}
+
+export interface UpdateRollbackAlert {
+  readonly id: string;
+  readonly attention: typeof UPDATE_ROLLED_BACK_ATTENTION;
+  readonly title: string;
+  readonly runId: string | null;
+  readonly failedSlot: string | null;
+  readonly restoredSlot: string | null;
+  readonly reason: string;
+  readonly quarantined: boolean;
+  readonly createdAtMs: number | null;
+}
+
+export interface UpdateLogEntry {
+  readonly stage: UpdateStageKind | null;
+  readonly message: string;
+  readonly timestampMs: number;
+  readonly runId: string | null;
+}
+
+export type UnifiedUpdateActionKind = 'refresh_ui' | 'update_package' | 'review_server' | 'open_settings' | 'none';
+
+export interface UnifiedUpdatePromptSpec {
+  readonly revisionKey: string;
+  readonly tier: UpdateInvasivenessTier;
+  readonly tone: 'info' | 'warn';
+  readonly title: string;
+  readonly description: string;
+  readonly actionKind: UnifiedUpdateActionKind;
+  readonly actionLabel: string | null;
+  readonly dismissLabel: string;
+  readonly skipLabel: string;
+  readonly packageName: string | null;
+  readonly uiBuildId: string | null;
+  readonly serverRev: string | null;
+  readonly totalUpdates: number;
+  readonly readOnlyNotice: boolean;
+}
+
+export interface UnifiedUpdateState {
+  readonly catalog: UpdateCatalogSnapshot | null;
+  readonly uiBuildId: string | null;
+  readonly loadedUiBuildId: string | null;
+  readonly revisionKey: string;
+  readonly totalUpdates: number;
+  readonly hasNonUiUpdate: boolean;
+  readonly highestTier: UpdateInvasivenessTier | null;
+  readonly activeRun: ActiveUpdateRun | null;
+  readonly stage: UpdateStageKind | null;
+  readonly phase: UpdatePhase | null;
+  readonly running: boolean;
+  readonly maintenance: MaintenanceState | null;
+  readonly reconnecting: boolean;
+  readonly logs: readonly UpdateLogEntry[];
+  readonly lastError: string | null;
+  readonly rollbackAlert: UpdateRollbackAlert | null;
+  readonly currentSlot: string | null;
+  readonly lkgSlot: string | null;
+  readonly prompt: UnifiedUpdatePromptSpec | null;
+  readonly dismissedRevision: string | null;
+}
+
+export interface UpdateStoreNodeLike {
+  readonly id: string;
+  readonly tags?: readonly string[];
+  readonly body?: unknown;
+  readonly deleted?: boolean;
+}
+
+export interface UnifiedUpdateControllerOptions {
+  readonly loadedUiBuildId?: string | null;
+  readonly getLoadedUiBuildId?: () => string | null;
+  readonly storage?: UpdateStorageLike | null;
+  readonly persistentStorage?: UpdateStorageLike | null;
+  readonly storageKey?: string;
+  readonly skipStorageKey?: string;
+  readonly isOffline?: () => boolean;
+  readonly isOwner?: () => boolean;
+  readonly isReadOnly?: () => boolean;
+  readonly now?: () => number;
+  readonly onPrompt?: (spec: UnifiedUpdatePromptSpec) => void;
+  readonly onClearPrompt?: () => void;
+  readonly onDismissUiBuild?: (buildId: string) => void;
+  readonly onCssOnlyUpdate?: (buildId: string) => void;
+  readonly onServerBuild?: (buildId: string, cssOnly: boolean) => void;
+}
+
+export interface UnifiedUpdateController {
+  readonly state: ReadonlySignal<UnifiedUpdateState>;
+  applyCatalog(raw: unknown): UpdateCatalogSnapshot | null;
+  applyVersionPayload(raw: unknown): void;
+  setUiUpdate(buildId: string | null, opts?: { readonly cssOnly?: boolean; readonly loadedBuildId?: string | null }): void;
+  setSlots(slots: { readonly currentSlot?: string | null; readonly lkgSlot?: string | null }): void;
+  handleStageEvent(raw: unknown): UpdateStageEvent | null;
+  handleMaintenance(raw: unknown): MaintenanceState | null;
+  handleRollbackAlert(raw: unknown, id?: string, tags?: readonly string[]): UpdateRollbackAlert | null;
+  handleEvent(kind: string, payload: unknown, target?: string): void;
+  handleNode(node: UpdateStoreNodeLike): void;
+  handleNodeDeleted(id: string): void;
+  handleReconnectHello(uiBuildId?: string | null): void;
+  handleOffline(): void;
+  appendLog(line: string, stage?: UpdateStageKind | null, runId?: string | null): void;
+  setError(message: string | null): void;
+  dismissPrompt(opts?: { readonly revisionKey?: string; readonly skip?: boolean }): void;
+  dismissRollbackAlert(id?: string): void;
+  refreshPrompt(): void;
+}
+
+export interface ApplyServerUpdateRequest {
+  readonly targetRev?: string | null;
+  readonly force?: boolean;
+  readonly mode?: UpdateSourceMode;
+  readonly expectedVersion?: string | null;
+  readonly approvedBy?: string | null;
+}
+
+export interface ApplyPackageUpdateRequest {
+  readonly name: string;
+  readonly targetVersion?: string | null;
+  readonly reloadTier?: UpdateInvasivenessTier;
+  readonly approvedBy?: string | null;
+}
+
+export interface RollbackUpdateRequest {
+  readonly targetSlot: string;
+  readonly approvedBy?: string | null;
+}
+
+export interface UpdateConfirmRequest {
+  readonly title: string;
+  readonly description: string;
+  readonly confirmLabel: string;
+  readonly cancelLabel?: string;
+  readonly tone: ConfirmGateTone;
+  readonly releaseUrl?: string | null;
+  readonly host?: HTMLElement;
+  readonly signal?: AbortSignal;
+}
+
+export interface ServerUpdateView {
+  readonly configured: boolean;
+  readonly available: boolean;
+  readonly status: VersionUpdateState;
+  readonly currentVersion: string | null;
+  readonly availableVersion: string | null;
+  readonly summary: string | null;
+  readonly channel: string;
+  readonly stage: string | null;
+  readonly canCheck: boolean;
+  readonly canApply: boolean;
+  readonly currentRev?: string | null;
+  readonly availableRev?: string | null;
+  readonly sourceKind?: SourceUpdateKind | null;
+  readonly releaseUrl?: string | null;
+  readonly activeTurns?: number;
+  readonly disabledReason?: string | null;
+}
+
+export interface PluginVersionEntry {
+  readonly name: string;
+  readonly label: string | null;
+  readonly enabled: boolean;
+  readonly source: string;
+  readonly version: string | null;
+  readonly availableVersion: string | null;
+  readonly updateAvailable: boolean;
+  readonly status: VersionUpdateState;
+  readonly summary: string | null;
+  readonly channel: string | null;
+  readonly releaseUrl: string | null;
+  readonly registered: boolean;
+  readonly reloadTier?: UpdateInvasivenessTier;
+}
+
+export interface VersionSnapshot {
+  readonly buildId: string | null;
+  readonly serverVersion: string | null;
+  readonly serverUpdate: ServerUpdateView | null;
+  readonly uiVersion: string | null;
+  readonly assetManifestHash: string | null;
+  readonly readOnly: boolean;
+  readonly plugins: readonly PluginVersionEntry[];
+  readonly catalog?: UpdateCatalogSnapshot | null;
+  readonly currentSlot?: string | null;
+  readonly lkgSlot?: string | null;
+  readonly checkedAtMs?: number | null;
+}
+
+export interface VersionBadgeSpec {
+  readonly status: VersionRowStatus;
+  readonly badge: string;
+  readonly tone: BadgeTone;
+  readonly dot: boolean;
+  readonly subtitle: string;
+}
+
+export interface UiVersionRowView extends VersionBadgeSpec {
+  readonly candidate: string | null;
+  readonly staged: boolean;
+  readonly canReload: boolean;
+  readonly reloadEnabled: boolean;
+}
+
+export interface VersionsView {
+  readonly loaded: boolean;
+  readonly server: VersionBadgeSpec;
+  readonly ui: UiVersionRowView;
+  readonly updatedPlugins: readonly PluginVersionEntry[];
+  readonly otherPlugins: readonly PluginVersionEntry[];
+  readonly totalUpdates: number;
+  readonly readOnly: boolean;
+}
+
+export interface ComputeVersionsInput {
+  readonly snapshot: VersionSnapshot | null;
+  readonly snapshotLive?: boolean;
+  readonly loadedUiVersion?: string | null;
+  readonly loadedManifestHash?: string | null;
+  readonly updateAvailable?: string | null;
+  readonly swReadyVersion?: string | null;
+  readonly iosReadyVersion?: string | null;
+  readonly offline: boolean;
+  readonly loadError: boolean;
+  readonly readOnly: boolean;
+}
+
+export interface FilteredVersionsView {
+  readonly visible: boolean;
+  readonly showServer: boolean;
+  readonly showUi: boolean;
+  readonly showPlugins: boolean;
+  readonly updatedPlugins: readonly PluginVersionEntry[];
+  readonly otherPlugins: readonly PluginVersionEntry[];
+  readonly autoExpandPlugins: boolean;
+}
+
+export interface VersionsApi {
+  getVersion(signal?: AbortSignal): Promise<unknown>;
+  checkUpdates?(signal?: AbortSignal): Promise<unknown>;
+  applyServerUpdate?(req: ApplyServerUpdateRequest, signal?: AbortSignal): Promise<unknown>;
+  applyPackageUpdate?(req: ApplyPackageUpdateRequest, signal?: AbortSignal): Promise<unknown>;
+  rollbackToLkg?(req: RollbackUpdateRequest, signal?: AbortSignal): Promise<unknown>;
+}
+
+export interface WorkbenchVersionsOptions extends Partial<VersionsApi> {
+  readonly getLoadedUiVersion?: () => string | null;
+  readonly getStagedUiVersion?: () => string | null;
+  readonly loadedManifestHash?: string | null;
+  readonly updateAvailable?: ReadonlySignal<string | null>;
+  readonly swState?: ReadonlySignal<{ readonly phase: string; readonly uiVersion: string | null }>;
+  readonly iosShellState?: ReadonlySignal<{ readonly phase: string; readonly warmedUiVersion: string | null }>;
+  readonly reloadUi?: () => Promise<boolean | void>;
+  readonly peekCached?: () => unknown;
+  readonly readCached?: () => Promise<unknown>;
+  readonly writeCached?: (raw: unknown) => void;
+  readonly onAuthRequired?: () => void;
+  readonly updates?: UnifiedUpdateController;
+  readonly getUpdates?: () => UnifiedUpdateController | null;
+  readonly isOwner?: () => boolean;
+  readonly getApprovedBy?: () => string | null;
+  readonly confirm?: (req: UpdateConfirmRequest) => Promise<boolean>;
+  readonly onVersionPayload?: (raw: unknown) => void;
+  readonly now?: () => number;
+}
+
+/** Summary counts reported to a host disclosure header. */
+export interface VersionsSummary {
+  readonly loaded: boolean;
+  readonly totalUpdates: number;
+  readonly plugins: number;
+}
+
+export interface MountVersionsOptions {
+  readonly api: VersionsApi;
+  readonly config: WorkbenchVersionsOptions;
+  readonly getFilter: () => { readonly query: string; readonly modifiedOnly: boolean; readonly section: string };
+  readonly isOffline: () => boolean;
+  readonly isReadOnly: () => boolean;
+  readonly isOwner?: () => boolean;
+  readonly toasts?: WorkingToastScope;
+  readonly onVisibilityChange?: () => void;
+  readonly container?: HTMLElement;
+  readonly isExpanded?: () => boolean;
+  readonly onSummaryChange?: (summary: VersionsSummary) => void;
+  readonly signal: AbortSignal;
+}
+
+export interface MountedVersionsSection {
+  sync(): void;
+  refresh(force?: boolean): Promise<void>;
+  check(): Promise<void>;
+  applyServerUpdate(): Promise<boolean>;
+  applyPackageUpdate(name: string): Promise<boolean>;
+  rollbackToLkg(): Promise<boolean>;
+  openLogs(open?: boolean): void;
+  readonly updates: UnifiedUpdateController;
+}
+
+export interface VersionsModule {
+  readonly createHttpVersionsApi: typeof createHttpVersionsApi;
+  readonly mountVersionsSection: typeof mountVersionsSection;
+  readonly createUnifiedUpdateController?: typeof createUnifiedUpdateController;
+}
+
+const STYLES = `@layer widgets{
+.imp-wb-ver{container-type:inline-size;inline-size:100%;box-sizing:border-box;gap:var(--imp-space-2);content-visibility:visible}
+.imp-wb-ver[data-disc-level]{gap:0}
+.imp-wb-ver>.imp-wb-disc-panel{gap:var(--imp-space-1);padding-block-start:var(--imp-space-1)}
+.imp-wb-ver>.imp-wb-disc-panel>.imp-wb-ver-head{justify-content:flex-end;margin-block-start:0}
+.imp-wb-ver-head{display:flex;align-items:center;justify-content:space-between;gap:var(--imp-space-2);min-inline-size:0;min-block-size:var(--imp-control-sm)}
+.imp-wb-ver-head>.imp-wb-settings-cat-title{min-inline-size:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.imp-wb-ver-head>imp-button{flex:0 0 auto}
+.imp-wb-ver-list{display:flex;flex-direction:column;min-inline-size:0;border:var(--imp-border-width) solid var(--imp-border-subtle);border-radius:var(--imp-radius-md);background:var(--imp-surface-1);overflow:clip}
+.imp-wb-ver-list:has(.imp-wb-ver-disc[open]){overflow:visible}
+.imp-wb-ver-list:has(.imp-wb-ver-disc[open])>:first-child{border-start-start-radius:calc(var(--imp-radius-md) - var(--imp-border-width));border-start-end-radius:calc(var(--imp-radius-md) - var(--imp-border-width))}
+.imp-wb-ver-list:has(.imp-wb-ver-disc[open]) .imp-wb-ver-others>:last-child{border-end-start-radius:calc(var(--imp-radius-md) - var(--imp-border-width));border-end-end-radius:calc(var(--imp-radius-md) - var(--imp-border-width))}
+.imp-wb-ver-updates,.imp-wb-ver-others{display:flex;flex-direction:column;min-inline-size:0}
+.imp-wb-ver-row{min-block-size:var(--imp-control-lg);padding-block:var(--imp-space-0h);padding-inline:var(--imp-space-3);border-width:0;border-radius:0;overflow:visible;box-shadow:inset 0 var(--imp-border-width) 0 0 var(--imp-border-subtle)}
+.imp-wb-ver-row[data-first='1']{box-shadow:none}
+.imp-wb-ver-disc[data-first='1']{border-block-start-width:0}
+.imp-wb-ver-row>[data-part='body']{flex-direction:row;align-items:baseline;justify-content:flex-start;gap:var(--imp-space-2);min-inline-size:0;overflow:hidden}
+.imp-wb-ver-row [data-part='title']{flex:0 0 auto;max-inline-size:45%}
+.imp-wb-ver-row [data-part='subtitle']{flex:1 1 auto;font-family:var(--imp-font-mono);font-variant-numeric:tabular-nums lining-nums}
+.imp-wb-ver-row>[data-slot='trailing']{max-inline-size:72%;overflow:visible;gap:var(--imp-space-2)}
+.imp-wb-ver-row imp-badge,.imp-wb-ver-disc imp-badge{flex:0 0 auto;max-block-size:24px;box-sizing:border-box}
+.imp-wb-ver-link{display:inline-flex;align-items:center;justify-content:center;padding-inline:var(--imp-space-1);color:var(--imp-accent);font-size:var(--imp-fs-xs);font-weight:var(--imp-fw-medium);text-decoration:underline;text-underline-offset:2px;white-space:nowrap;border-radius:var(--imp-radius-sm)}
+.imp-wb-ver-list :is(imp-button,button,a):focus-visible{outline:2px solid var(--imp-focus-ring);outline-offset:-2px}
+:is(.imp-wb-ver-disc,.imp-wb-ver-log-disc){border-block-start:var(--imp-border-width) solid var(--imp-border-subtle);--_sticky-bg:var(--imp-surface-1)}
+.imp-wb-ver-disc[sticky][open]>[data-part='header'][data-imp-sticky-stuck='true']{border-radius:0}
+:is(.imp-wb-ver-disc,.imp-wb-ver-log-disc)>[data-part='header']{padding-inline-end:var(--imp-space-3)}
+:is(.imp-wb-ver-disc,.imp-wb-ver-log-disc)>[data-part='header']>[data-part='heading']{font-weight:var(--imp-fw-medium)}
+:is(.imp-wb-ver-disc,.imp-wb-ver-log-disc)>[data-part='header']>[data-part='heading']>[data-part='trigger']{padding-inline:var(--imp-space-3);min-block-size:var(--imp-control-md);border-radius:0;font-variant-numeric:tabular-nums lining-nums}
+:is(.imp-wb-ver-disc,.imp-wb-ver-log-disc)>[data-part='panel']>[data-part='body'],:is(.imp-wb-ver-disc,.imp-wb-ver-log-disc)>[data-part='panel']:is([data-state='entering'],[data-state='open'],[data-state='exiting'])>[data-part='body']{padding:0}
+.imp-wb-ver-checked{margin-inline-end:auto;min-inline-size:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--imp-fg-muted);font-size:var(--imp-fs-2xs);font-variant-numeric:tabular-nums}
+.imp-wb-ver-pill{display:inline-flex;align-items:center;gap:var(--imp-space-2);align-self:flex-start;max-inline-size:100%;min-inline-size:0;padding:var(--imp-space-1) var(--imp-space-3);border:var(--imp-border-width) solid var(--imp-warn);border-radius:var(--imp-radius-full);background:var(--imp-warn-soft);color:var(--imp-on-warn-soft);font-size:var(--imp-fs-xs);font-weight:var(--imp-fw-medium);box-sizing:border-box}
+.imp-wb-ver-pill-dot{flex:0 0 auto;inline-size:8px;block-size:8px;border-radius:var(--imp-radius-full);background:var(--imp-warn)}
+.imp-wb-ver-pill-text{min-inline-size:0;overflow-wrap:anywhere}
+.imp-wb-ver-banner{min-inline-size:0;max-inline-size:100%}
+.imp-wb-ver-banner-body{display:flex;flex-direction:column;gap:var(--imp-space-2);min-inline-size:0;font-size:var(--imp-fs-xs);overflow-wrap:anywhere}
+.imp-wb-ver-banner-msg{margin:0;overflow-wrap:anywhere}
+.imp-wb-ver-banner-acts{display:flex;flex-wrap:wrap;align-items:center;gap:var(--imp-space-2)}
+.imp-wb-ver-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--imp-space-2);min-inline-size:0;padding:var(--imp-space-2) var(--imp-space-3);background:var(--imp-surface-2);border-block-start:var(--imp-border-width) solid var(--imp-border-subtle)}
+.imp-wb-ver-bar-meta,.imp-wb-ver-bar-btns{display:flex;flex-wrap:wrap;align-items:center;gap:var(--imp-space-2);min-inline-size:0;max-inline-size:100%}
+.imp-wb-ver-bar-btns{margin-inline-start:auto}
+.imp-wb-ver-bar imp-badge{flex:0 0 auto;max-block-size:24px;box-sizing:border-box}
+.imp-wb-ver-note{color:var(--imp-fg-muted);font-size:var(--imp-fs-2xs);overflow-wrap:anywhere}
+.imp-wb-ver-progress{display:flex;flex-direction:column;gap:var(--imp-space-2);min-inline-size:0;padding-block-start:var(--imp-space-2);background:var(--imp-surface-2);border-block-start:var(--imp-border-width) solid var(--imp-border-subtle)}
+.imp-wb-ver-stepper{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--imp-space-2);list-style:none;margin:0;padding:0 var(--imp-space-3);min-inline-size:0}
+.imp-wb-ver-step{display:flex;align-items:center;gap:var(--imp-space-1);min-inline-size:0;padding:var(--imp-space-1) var(--imp-space-2);border:var(--imp-border-width) solid var(--imp-border-subtle);border-radius:var(--imp-radius-sm);background:var(--imp-surface-1);color:var(--imp-fg-muted);font-size:var(--imp-fs-2xs);font-weight:var(--imp-fw-medium);overflow-wrap:anywhere}
+.imp-wb-ver-step[data-state='active']{border-color:var(--imp-warn);background:var(--imp-warn-soft);color:var(--imp-on-warn-soft)}
+.imp-wb-ver-step[data-state='done']{border-color:var(--imp-ok);background:var(--imp-ok-soft);color:var(--imp-on-ok-soft)}
+.imp-wb-ver-step[data-state='error']{border-color:var(--imp-danger);background:var(--imp-danger-soft);color:var(--imp-on-danger-soft)}
+.imp-wb-ver-logs{margin:0;padding:var(--imp-space-2) var(--imp-space-3);max-block-size:14rem;overflow:auto;overscroll-behavior:contain;background:var(--imp-surface-1);color:var(--imp-fg);font-family:var(--imp-font-mono);font-size:var(--imp-fs-2xs);line-height:1.45;white-space:pre-wrap;overflow-wrap:anywhere;border-block-start:var(--imp-border-width) solid var(--imp-border-subtle)}
+.imp-wb-ver-cg-link{display:inline-flex;align-items:center;margin-block-start:var(--imp-space-2);color:var(--imp-accent-text);font-size:var(--imp-fs-xs);text-decoration:underline;text-underline-offset:2px}
+imp-toast[data-imp-update-toast='true']{flex-wrap:wrap;row-gap:var(--imp-space-2)}
+imp-toast[data-imp-update-toast='true'] .imp-toast-copy{flex:1 1 12rem}
+imp-toast[data-imp-update-toast='true'] .imp-toast-actions{flex-wrap:wrap;margin-inline-start:auto;max-inline-size:100%}
+imp-toast[data-imp-update-toast='true'] .imp-toast-btn[data-kind='later'],imp-toast[data-imp-update-toast='true'] .imp-toast-btn[data-kind='skip']{background:transparent;color:var(--imp-fg-muted);border-color:var(--imp-border-subtle);font-weight:var(--imp-fw-medium)}
+@media (max-width:767.98px){
+.imp-wb-ver,.imp-wb-ver>.imp-wb-disc-panel{gap:0;padding-block-start:0}
+.imp-wb-ver-head{margin-block-start:calc(-1 * var(--imp-space-2))}
+.imp-wb-ver-row{padding-block:var(--imp-border-width)}
+.imp-wb-ver-row>[data-part='body']{flex-direction:column;align-items:stretch;justify-content:center;gap:0}
+.imp-wb-ver-row [data-part='title']{max-inline-size:100%}
+.imp-wb-ver-row [data-part='subtitle']{flex:0 0 auto;font-size:var(--imp-fs-2xs)}
+.imp-wb-ver-bar-btns{margin-inline-start:0}
+.imp-wb-ver-stepper{grid-template-columns:repeat(2,minmax(0,1fr))}
+.imp-wb-ver-pill,.imp-wb-ver-banner{margin-block-end:var(--imp-space-2)}
+}
+@container (max-inline-size:40rem){
+.imp-wb-ver-row{padding-block:var(--imp-border-width)}
+.imp-wb-ver-row>[data-part='body']{flex-direction:column;align-items:stretch;justify-content:center;gap:0}
+.imp-wb-ver-row [data-part='title']{max-inline-size:100%}
+.imp-wb-ver-row [data-part='subtitle']{flex:0 0 auto;font-size:var(--imp-fs-2xs)}
+.imp-wb-ver-bar-btns{margin-inline-start:0}
+.imp-wb-ver-stepper{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@media (any-pointer:coarse){
+.imp-wb-ver{gap:0}
+.imp-wb-ver-head{min-block-size:var(--imp-touch-min)}
+.imp-wb-ver-row{min-block-size:var(--imp-touch-min);padding-block:0}
+.imp-wb-ver-link,.imp-wb-ver-cg-link,.imp-wb-ver-bar imp-button,.imp-wb-ver-banner imp-button{min-block-size:var(--imp-touch-min);min-inline-size:var(--imp-touch-min)}
+:is(.imp-wb-ver-disc,.imp-wb-ver-log-disc)>[data-part='header']>[data-part='heading']>[data-part='trigger']{min-block-size:var(--imp-touch-min)}
+}
+@media (forced-colors:active){.imp-wb-ver-list,.imp-wb-ver-pill,.imp-wb-ver-step{border-color:CanvasText}.imp-wb-ver-row:not([data-first='1']){border-block-start:var(--imp-border-width) solid CanvasText;box-shadow:none}.imp-wb-ver-link,.imp-wb-ver-cg-link{color:LinkText}}
+}`;
+
+const styledDocs = new WeakSet<Document>();
+function ensureStyles(doc: Document): void {
+  if (styledDocs.has(doc)) return;
+  const Ctor = doc.defaultView?.CSSStyleSheet ?? (typeof CSSStyleSheet === 'function' ? CSSStyleSheet : null);
+  if (!Ctor || !Array.isArray(doc.adoptedStyleSheets)) return;
+  try {
+    const sh = new Ctor();
+    sh.replaceSync(STYLES);
+    doc.adoptedStyleSheets = [...doc.adoptedStyleSheets, sh];
+    styledDocs.add(doc);
+  } catch { /* ignore non-browser DOM shims */ }
+}
+
+const isRec = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+const str = (v: unknown, max = 240): string | null => {
+  if (typeof v !== 'string') return null;
+  const t = v.trim();
+  return t ? (t.length > max ? `${t.slice(0, max - 1)}\u2026` : t) : null;
+};
+const parseState = (v: unknown): VersionUpdateState =>
+  typeof v === 'string' && STATES.has(v as VersionUpdateState) ? (v as VersionUpdateState) : 'unconfigured';
+const setTxt = (el: { textContent: string | null }, v: string): void => { if (el.textContent !== v) el.textContent = v; };
+const errStatus = (e: unknown): number | null =>
+  isRec(e) && typeof e['status'] === 'number' ? e['status'] : null;
+const errCode = (e: unknown): string | null =>
+  isRec(e) && typeof e['code'] === 'string' ? e['code'] : null;
+const errMessage = (e: unknown, fallback: string): string => {
+  const raw = e instanceof Error ? e.message : isRec(e) && typeof e['message'] === 'string' ? e['message'] : '';
+  return redactUpdateText(raw, 280) || fallback;
+};
+const nonNegInt = (v: unknown): number | null =>
+  typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.trunc(v) : null;
+const parseTier = (v: unknown, fallback: UpdateInvasivenessTier): UpdateInvasivenessTier =>
+  typeof v === 'string' && TIERS.has(v as UpdateInvasivenessTier) ? (v as UpdateInvasivenessTier) : fallback;
+const parseSourceKind = (v: unknown): SourceUpdateKind | null =>
+  typeof v === 'string' && SOURCE_KINDS.has(v as SourceUpdateKind) ? (v as SourceUpdateKind) : null;
+const parseStageKind = (v: unknown): UpdateStageKind | null =>
+  typeof v === 'string' && STAGE_KINDS.has(v as UpdateStageKind) ? (v as UpdateStageKind) : null;
+const parseSlotId = (v: unknown): string | null => {
+  const s = str(v, 128);
+  return s && SLOT_ID_RE.test(s) ? s : null;
+};
+const tierRank = (t: UpdateInvasivenessTier): number =>
+  t === 'invasive_server_restart' ? 3 : t === 'package_slot_reload' ? 2 : 1;
+const maxTier = (a: UpdateInvasivenessTier | null, b: UpdateInvasivenessTier): UpdateInvasivenessTier =>
+  !a || tierRank(b) > tierRank(a) ? b : a;
+const readStore = (s: UpdateStorageLike | null | undefined, k: string): string | null => {
+  try { return s?.getItem(k) ?? null; } catch { return null; }
+};
+const writeStore = (s: UpdateStorageLike | null | undefined, k: string, v: string): void => {
+  try { s?.setItem(k, v); } catch { /* ignore quota/private-mode errors */ }
+};
+const stripControl = (raw: string): string => {
+  let out = '';
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw.charCodeAt(i);
+    out += (c < 0x20 && c !== 0x09) || c === 0x7f ? ' ' : raw[i]!;
+  }
+  return out;
+};
+
+/** Scrubs secrets, URL credentials, and control chars from update logs and summaries (`INV-UPD-07`). */
+export function redactUpdateText(raw: string, maxLen = MAX_LOG_LINE_LEN): string {
+  if (!raw) return '';
+  const scrubbed = stripControl(raw)
+    .replace(PEM_RE, REDACTED)
+    .replace(URL_CRED_RE, `$1${REDACTED}@`)
+    .replace(QUERY_SECRET_RE, `$1${REDACTED}`)
+    .replace(AUTH_HDR_RE, `$1${REDACTED}`)
+    .replace(BEARER_RE, `$1 ${REDACTED}`)
+    .replace(KV_SECRET_RE, `$1$2${REDACTED}`)
+    .replace(PREFIXED_KEY_RE, REDACTED)
+    .trim();
+  return scrubbed.length > maxLen ? `${scrubbed.slice(0, maxLen - 1)}\u2026` : scrubbed;
+}
+
+const cleanStr = (v: unknown, max = 240): string | null => {
+  if (typeof v !== 'string') return null;
+  const t = redactUpdateText(v, max);
+  return t || null;
+};
+
+/** Shortens long hex build/commit digests to 8 chars for crisp UI display. */
+export function shortUpdateRev(raw: string | null | undefined): string {
+  const t = (raw ?? '').trim();
+  return LONG_HEX_RE.test(t) ? t.slice(0, 8) : t;
+}
+
+/** Maps a supervisor `UpdateStageKind` onto the 4-step `Settings -> Updates` progress stepper. */
+export function stageToUpdatePhase(stage: UpdateStageKind | string | null | undefined): UpdatePhase | null {
+  switch (stage) {
+    case 'acquiring_lock':
+    case 'staging':
+    case 'building':
+    case 'canary':
+    case 'backing_up':
+    case 'syncing':
+      return 'staging';
+    case 'draining':
+    case 'stopping':
+      return 'draining';
+    case 'swapping':
+    case 'restarting':
+    case 'rolling_back':
+      return 'restarting';
+    case 'soaking':
+    case 'rehydrating':
+      return 'rehydrating';
+    default:
+      return null;
+  }
+}
+
+/** Returns the human-readable reload-tier label for a package entry. */
+export function formatReloadTierLabel(tier: UpdateInvasivenessTier): string {
+  if (tier === 'seamless_ui_reload') return 'Live View';
+  if (tier === 'invasive_server_restart') return 'Core Rebuild';
+  return 'Slot Restart';
+}
+
+/** Returns the primary server-update action label for the active delivery mode. */
+export function serverUpdateActionLabel(mode: UpdateSourceMode | null | undefined): string {
+  return mode === 'release_artifact' ? 'Update & Restart Server' : 'Rebuild & Restart Server';
+}
+
+/** Returns concise origin copy for a server `SourceUpdateKind`. */
+export function formatSourceKindLabel(kind: SourceUpdateKind | null | undefined, rev?: string | null): string | null {
+  const r = shortUpdateRev(rev);
+  switch (kind) {
+    case 'local_dirty': return 'Local changes ready to rebuild';
+    case 'local_ahead': return r ? `Rebuild local commit ${r}` : 'Rebuild local commit';
+    case 'remote_behind': return r ? `Sync & rebuild ${r}` : 'Sync & rebuild upstream';
+    case 'release_manifest': return r ? `Signed release ${r}` : 'Signed release';
+    default: return null;
+  }
+}
+
+/** Formats the live active-turn drain impact line for the server-update confirmation gate. */
+export function formatActiveTurnsImpact(activeTurns: number): string {
+  const n = Math.max(0, Math.trunc(Number.isFinite(activeTurns) ? activeTurns : 0));
+  if (n === 0) return 'No active agent turns right now; new turns pause briefly while the server restarts.';
+  return `${n} active agent turn${n === 1 ? '' : 's'} will be safely paused, checkpointed, and resumed after restart.`;
+}
+
+/** Returns a normalized public `https://` release URL without credentials, else null. */
+export function safeReleaseUrl(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const s = raw.trim();
+  if (!s.startsWith('https://') || s.length > MAX_URL_LEN || /[\s\\]/.test(s)) return null;
+  try {
+    const u = new URL(s);
+    const h = u.hostname.toLowerCase().replace(/\.+$/, '');
+    if (
+      u.protocol !== 'https:' || u.username || u.password || !h ||
+      h === 'localhost' || !h.includes('.') ||
+      /\.(?:localhost|local|localdomain|internal)$/.test(h) ||
+      PRIVATE_IP_RE.test(h) || PRIVATE_V6_RE.test(h)
+    ) return null;
+    return u.toString();
+  } catch {
+    return null;
+  }
+}
+
+/** Parses an untrusted U2 `UpdateCatalogSnapshot` payload fail-closed. */
+export function parseUpdateCatalogSnapshot(raw: unknown): UpdateCatalogSnapshot | null {
+  if (!isRec(raw)) return null;
+  if (raw['schema_version'] !== UPDATE_CATALOG_SCHEMA_VERSION) return null;
+  const checkedAtMs = nonNegInt(raw['checked_at_ms']);
+  if (checkedAtMs === null) return null;
+  const modeRaw = raw['mode'];
+  if (typeof modeRaw !== 'string' || !MODES.has(modeRaw as UpdateSourceMode)) return null;
+  const mode = modeRaw as UpdateSourceMode;
+  const readOnly = raw['read_only'] === true;
+
+  const biRaw = isRec(raw['build_info']) ? raw['build_info'] : null;
+  const biVer = biRaw ? str(biRaw['version'], 64) : null;
+  const biSchema = biRaw ? nonNegInt(biRaw['schema_version']) : null;
+  if (!biRaw || !biVer || biSchema === null || biSchema < 1) return null;
+  const buildInfo: UpdateBuildInfo = {
+    version: biVer,
+    gitSha: str(biRaw['git_sha'], 64),
+    dirtySha256: str(biRaw['dirty_sha256'], 64),
+    schemaVersion: biSchema,
+    uiBundleDigest: str(biRaw['ui_bundle_digest'], 64),
+  };
+
+  const uiRaw = raw['ui'];
+  const srvRaw = raw['server'];
+  if (!isRec(uiRaw) || !isRec(srvRaw)) return null;
+
+  let activeRun: ActiveUpdateRun | null = null;
+  if (isRec(raw['active_run'])) {
+    const runId = str(raw['active_run']['run_id'], 128);
+    const stage = str(raw['active_run']['stage'], 64);
+    const startedAtMs = nonNegInt(raw['active_run']['started_at_ms']);
+    if (runId && stage && startedAtMs !== null) activeRun = { runId, stage, startedAtMs };
+  }
+
+  const loadedBuildId = str(uiRaw['loaded_build_id'], 64);
+  const availableBuildId = str(uiRaw['available_build_id'], 64);
+  let uiStatus = parseState(uiRaw['status']);
+  if (uiStatus === 'update_available' && loadedBuildId && availableBuildId && loadedBuildId === availableBuildId) {
+    uiStatus = 'up_to_date';
+  }
+  const ui: UiUpdateCatalogEntry = {
+    status: uiStatus,
+    loadedBuildId,
+    availableBuildId,
+    cssOnly: uiRaw['css_only'] === true,
+    staged: uiRaw['staged'] === true,
+    canApply: uiRaw['can_apply'] === true,
+    invasiveness: parseTier(uiRaw['invasiveness'], 'seamless_ui_reload'),
+  };
+
+  const currentVersion = str(srvRaw['current_version'], 64);
+  const currentRev = str(srvRaw['current_rev'], 64);
+  const availableVersion = str(srvRaw['available_version'], 64);
+  const availableRev = str(srvRaw['available_rev'], 64);
+  const sourceKind = parseSourceKind(srvRaw['source_kind']);
+  let srvStatus = parseState(srvRaw['status']);
+  if (
+    srvStatus === 'update_available' &&
+    sourceKind !== 'local_dirty' &&
+    currentVersion &&
+    currentVersion === availableVersion &&
+    (!availableRev || availableRev === currentRev)
+  ) {
+    srvStatus = 'up_to_date';
+  }
+  const server: ServerUpdateCatalogEntry = {
+    configured: srvRaw['configured'] === true,
+    status: srvStatus,
+    currentVersion,
+    currentRev,
+    availableVersion,
+    availableRev,
+    sourceKind,
+    channel: str(srvRaw['channel'], 32) ?? 'default',
+    summary: cleanStr(srvRaw['summary'], 240),
+    releaseUrl: typeof srvRaw['release_url'] === 'string' ? safeReleaseUrl(srvRaw['release_url']) : null,
+    invasiveness: parseTier(srvRaw['invasiveness'], 'invasive_server_restart'),
+    activeTurns: nonNegInt(srvRaw['active_turns']) ?? 0,
+    canCheck: !readOnly && srvRaw['can_check'] === true,
+    canApply: !readOnly && srvRaw['can_apply'] === true,
+    disabledReason: cleanStr(srvRaw['disabled_reason'], 240),
+  };
+
+  const packages: PackageUpdateCatalogEntry[] = [];
+  if (raw['packages'] !== undefined && !Array.isArray(raw['packages'])) return null;
+  if (Array.isArray(raw['packages'])) {
+    if (raw['packages'].length > MAX_PLUGINS) return null;
+    const seen = new Set<string>();
+    for (const item of raw['packages']) {
+      if (!isRec(item)) continue;
+      const name = str(item['name'], 64);
+      if (!name || !PLUGIN_ID_RE.test(name) || seen.has(name)) continue;
+      seen.add(name);
+      const enabled = item['enabled'] !== false;
+      const version = str(item['version'], 64);
+      const pkgAvail = enabled ? str(item['available_version'], 64) : null;
+      let status: VersionUpdateState = enabled ? parseState(item['status']) : 'unconfigured';
+      if (status === 'update_available') {
+        if (!pkgAvail) status = 'unknown';
+        else if (version && version === pkgAvail) status = 'up_to_date';
+      }
+      packages.push({
+        name,
+        enabled,
+        version,
+        availableVersion: pkgAvail,
+        status,
+        reloadTier: parseTier(item['reload_tier'], 'package_slot_reload'),
+        summary: enabled ? cleanStr(item['summary'], 240) : null,
+      });
+    }
+  }
+
+  let highestTier: UpdateInvasivenessTier | null = null;
+  if (ui.status === 'update_available' && !ui.cssOnly) highestTier = maxTier(highestTier, ui.invasiveness);
+  for (const p of packages) {
+    if (p.enabled && p.status === 'update_available') highestTier = maxTier(highestTier, p.reloadTier);
+  }
+  if (server.status === 'update_available') highestTier = maxTier(highestTier, server.invasiveness);
+
+  return { schemaVersion: 1, checkedAtMs, mode, readOnly, buildInfo, highestTier, activeRun, ui, server, packages };
+}
+
+/** Parses an untrusted U3 `UpdateStageEvent` payload fail-closed and scrubs its message. */
+export function parseUpdateStageEvent(raw: unknown, fallbackNowMs = Date.now()): UpdateStageEvent | null {
+  if (!isRec(raw)) return null;
+  const stage = parseStageKind(raw['stage']);
+  if (!stage) return null;
+  const runId = str(raw['run_id'], 128) ?? 'update';
+  const message = cleanStr(raw['message'], MAX_LOG_LINE_LEN) ?? stage.replace(/_/g, ' ');
+  const timestampMs = nonNegInt(raw['timestamp_ms']) ?? Math.max(0, Math.trunc(fallbackNowMs));
+  return { runId, stage, message, timestampMs, slotId: parseSlotId(raw['slot_id']) };
+}
+
+/** Parses an untrusted U4 `system:maintenance` node body fail-closed. */
+export function parseMaintenanceState(raw: unknown): MaintenanceState | null {
+  if (!isRec(raw)) return null;
+  const modeRaw = typeof raw['mode'] === 'string' ? raw['mode'].trim().toLowerCase() : '';
+  if (modeRaw !== 'live' && modeRaw !== 'draining') return null;
+  return {
+    mode: modeRaw,
+    runId: str(raw['run_id'], 128),
+    targetSlot: parseSlotId(raw['target_slot']),
+    startedAtMs: nonNegInt(raw['started_at_ms']),
+  };
+}
+
+/** Parses a U3 `attention:update_rolled_back` `InboxNode` or `update.rolled_back` event payload. */
+export function parseRollbackAlert(raw: unknown, id?: string, tags?: readonly string[]): UpdateRollbackAlert | null {
+  if (tags?.some((t) => RESOLVED_TAGS.has(t))) return null;
+  if (!isRec(raw)) return null;
+  const status = typeof raw['status'] === 'string' ? raw['status'].trim().toLowerCase() : '';
+  if (status === 'resolved' || status === 'dismissed' || status === 'closed' || status === 'archived') return null;
+  const payload = isRec(raw['payload']) ? raw['payload'] : raw;
+  const tagged = Boolean(tags?.includes(UPDATE_ROLLED_BACK_ATTENTION) || tags?.includes(UPDATE_ROLLED_BACK_TAG));
+  const blocked = raw['blocked_kind'] === UPDATE_ROLLED_BACK_TAG || payload['blocked_kind'] === UPDATE_ROLLED_BACK_TAG;
+  const attn = payload['attention'] === UPDATE_ROLLED_BACK_ATTENTION || raw['attention'] === UPDATE_ROLLED_BACK_ATTENTION;
+  if (!tagged && !blocked && !attn) return null;
+  const failedSlot = parseSlotId(payload['failed_slot']) ?? str(payload['failed_slot'], 64);
+  const restoredSlot = parseSlotId(payload['restored_slot']) ?? str(payload['restored_slot'], 64);
+  const runId = str(payload['run_id'], 128);
+  const title = cleanStr(payload['title'], 160)
+    ?? (restoredSlot ? `Self-update rolled back to ${restoredSlot}` : 'Self-update rolled back to last known good');
+  const reason = cleanStr(payload['reason'], 280) ?? 'Candidate failed health checks and was rolled back.';
+  return {
+    id: str(id ?? raw['id'] ?? runId, 128) ?? 'update_rolled_back',
+    attention: UPDATE_ROLLED_BACK_ATTENTION,
+    title,
+    runId,
+    failedSlot,
+    restoredSlot,
+    reason,
+    quarantined: payload['quarantined'] === true,
+    createdAtMs: nonNegInt(payload['created_at'] ?? payload['created_at_ms']),
+  };
+}
+
+const cleanRevTok = (v: string | null | undefined): string => (v ?? '').trim().replace(/[|,\s]+/g, '_');
+
+function fnv1aHex(input: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
+
+/** Computes a deterministic package-update fingerprint segment for sticky dismissal keys. */
+export function computePackageRevisionSegment(
+  packages: readonly Pick<PackageUpdateCatalogEntry, 'name' | 'enabled' | 'status' | 'availableVersion'>[],
+): string {
+  const parts = packages
+    .filter((p) => p.enabled && p.status === 'update_available')
+    .map((p) => `${cleanRevTok(p.name)}@${cleanRevTok(p.availableVersion) || 'next'}`)
+    .sort();
+  if (!parts.length) return '';
+  const joined = parts.join(',');
+  return joined.length <= 512 ? joined : `h:${fnv1aHex(joined)}`;
+}
+
+/** Computes the canonical `"{ui_id}|{server_rev}|{pkg_hash}"` sticky dismissal key (`""` if no updates). */
+export function computeUpdateRevisionKey(inp: {
+  readonly uiBuildId?: string | null;
+  readonly serverRev?: string | null;
+  readonly packages?: readonly Pick<PackageUpdateCatalogEntry, 'name' | 'enabled' | 'status' | 'availableVersion'>[];
+}): string {
+  const ui = cleanRevTok(inp.uiBuildId);
+  const srv = cleanRevTok(inp.serverRev);
+  const pkg = inp.packages ? computePackageRevisionSegment(inp.packages) : '';
+  return ui || srv || pkg ? `${ui}|${srv}|${pkg}` : '';
+}
+
+/** True when `dismissed` covers every pending component of `current` (only a newer rev re-prompts). */
+export function isUpdateRevisionDismissed(current: string, dismissed: string | null | undefined): boolean {
+  if (!current || !dismissed) return false;
+  if (current === dismissed) return true;
+  const c = current.split('|');
+  const d = dismissed.split('|');
+  if (c.length !== 3 || d.length !== 3) return false;
+  if (c[0] && c[0] !== d[0]) return false;
+  if (c[1] && c[1] !== d[1]) return false;
+  if (c[2]) {
+    if (!d[2]) return false;
+    if (c[2] !== d[2]) {
+      if (c[2].startsWith('h:') || d[2].startsWith('h:')) return false;
+      const dSet = new Set(d[2].split(','));
+      for (const tok of c[2].split(',')) if (!dSet.has(tok)) return false;
+    }
+  }
+  return true;
+}
+
+function serverTargetRev(s: ServerUpdateCatalogEntry | null): string | null {
+  if (!s || s.status !== 'update_available') return null;
+  return s.availableRev ?? s.availableVersion ?? (s.sourceKind === 'local_dirty' ? 'local_dirty' : 'server');
+}
+
+function formatServerRevPair(s: Pick<ServerUpdateCatalogEntry, 'currentVersion' | 'currentRev' | 'availableVersion' | 'availableRev' | 'sourceKind'>): { readonly cur: string; readonly next: string } {
+  const cur = shortUpdateRev(s.currentRev) || s.currentVersion || 'current';
+  const next = shortUpdateRev(s.availableRev) || s.availableVersion || (s.sourceKind === 'local_dirty' ? 'local' : 'latest');
+  return { cur, next };
+}
+
+/** Builds the single coalesced opt-in update prompt spec (or `null` when nothing should prompt). */
+export function buildUnifiedUpdatePrompt(inp: {
+  readonly catalog: UpdateCatalogSnapshot | null;
+  readonly uiBuildId?: string | null;
+  readonly loadedUiBuildId?: string | null;
+  readonly isOwner: boolean;
+  readonly readOnly: boolean;
+  readonly running?: boolean;
+}): UnifiedUpdatePromptSpec | null {
+  const cat = inp.catalog;
+  const loadedUi = str(inp.loadedUiBuildId, 64) ?? cat?.ui.loadedBuildId ?? null;
+  const catUi = cat && cat.ui.status === 'update_available' && !cat.ui.cssOnly ? cat.ui.availableBuildId : null;
+  const rawUi = str(inp.uiBuildId, 64) ?? catUi;
+  const uiId = rawUi && (!loadedUi || rawUi !== loadedUi) ? rawUi : null;
+  const srv = cat?.server ?? null;
+  const srvPending = srv?.status === 'update_available';
+  const srvRev = serverTargetRev(srv);
+  const updPkgs = (cat?.packages ?? []).filter((p) => p.enabled && p.status === 'update_available');
+  const totalUpdates = (uiId ? 1 : 0) + (srvPending ? 1 : 0) + updPkgs.length;
+  const canMutate = inp.isOwner && !inp.readOnly && cat?.readOnly !== true;
+  const srvRunning = Boolean(inp.running || cat?.activeRun || srv?.status === 'updating');
+
+  if (!canMutate && srvRunning) {
+    const runKey = cat?.activeRun?.runId ?? srv?.availableRev ?? srv?.availableVersion ?? 'active';
+    return {
+      revisionKey: `|running:${cleanRevTok(runKey)}|`,
+      tier: 'invasive_server_restart',
+      tone: 'info',
+      title: 'Server update staged by owner',
+      description: 'An update is in progress. Your drafts stay saved locally.',
+      actionKind: 'open_settings',
+      actionLabel: 'View in Settings',
+      dismissLabel: 'Later',
+      skipLabel: 'Skip this revision',
+      packageName: null,
+      uiBuildId: null,
+      serverRev: null,
+      totalUpdates,
+      readOnlyNotice: true,
+    };
+  }
+
+  if (canMutate && srvPending && srv) {
+    const { cur, next } = formatServerRevPair(srv);
+    const revKey = computeUpdateRevisionKey({ uiBuildId: uiId, serverRev: srvRev, packages: updPkgs });
+    const isSource = cat?.mode !== 'release_artifact';
+    const note = isSource
+      ? 'invasive: rebuilds, drains & pauses active turns, restarts server'
+      : 'invasive: drains & pauses active turns, restarts server';
+    return {
+      revisionKey: revKey,
+      tier: 'invasive_server_restart',
+      tone: 'warn',
+      title: 'Server update available',
+      description: `${cur} -> ${next} (${note})`,
+      actionKind: srv.canApply ? 'review_server' : 'open_settings',
+      actionLabel: srv.canApply ? 'Review & Update' : 'View in Settings',
+      dismissLabel: 'Later',
+      skipLabel: 'Skip this revision',
+      packageName: null,
+      uiBuildId: uiId,
+      serverRev: srvRev,
+      totalUpdates,
+      readOnlyNotice: false,
+    };
+  }
+
+  if (updPkgs.length > 0) {
+    const first = updPkgs[0]!;
+    const revKey = computeUpdateRevisionKey({ uiBuildId: uiId, serverRev: null, packages: updPkgs });
+    const single = updPkgs.length === 1;
+    const cur = first.version ?? 'current';
+    const next = first.availableVersion ?? 'latest';
+    const names = updPkgs.slice(0, 3).map((p) => p.name).join(', ');
+    return {
+      revisionKey: revKey,
+      tier: 'package_slot_reload',
+      tone: 'info',
+      title: single ? `Package update available (${first.name})` : `Package updates available (${updPkgs.length})`,
+      description: single
+        ? `${cur} -> ${next} (hot-reloads ${first.name} plugin slot)`
+        : `${names} (hot-reloads package slots, server stays up)`,
+      actionKind: canMutate && single ? 'update_package' : 'open_settings',
+      actionLabel: canMutate && single ? 'Update Package' : 'View in Settings',
+      dismissLabel: 'Later',
+      skipLabel: 'Skip this revision',
+      packageName: single ? first.name : null,
+      uiBuildId: uiId,
+      serverRev: null,
+      totalUpdates,
+      readOnlyNotice: !canMutate,
+    };
+  }
+
+  if (uiId) {
+    const cur = shortUpdateRev(loadedUi);
+    const next = shortUpdateRev(uiId);
+    return {
+      revisionKey: computeUpdateRevisionKey({ uiBuildId: uiId }),
+      tier: 'seamless_ui_reload',
+      tone: 'info',
+      title: 'UI update available',
+      description: cur ? `${cur} -> ${next} (instant refresh, chats stay live)` : 'Instant refresh, chats stay live',
+      actionKind: 'refresh_ui',
+      actionLabel: 'Refresh UI',
+      dismissLabel: 'Later',
+      skipLabel: 'Skip this revision',
+      packageName: null,
+      uiBuildId: uiId,
+      serverRev: null,
+      totalUpdates,
+      readOnlyNotice: false,
+    };
+  }
+
+  return null;
+}
+
+function readSlotsFromPayload(raw: Record<string, unknown>): { readonly currentSlot: string | null; readonly lkgSlot: string | null; readonly hasAny: boolean } {
+  const box = isRec(raw['slots']) ? raw['slots'] : raw;
+  const hasCur = 'current_slot' in box;
+  const hasLkg = 'lkg_slot' in box || 'rollback_target' in box;
+  return {
+    currentSlot: parseSlotId(box['current_slot']),
+    lkgSlot: parseSlotId(box['lkg_slot'] ?? box['rollback_target']),
+    hasAny: hasCur || hasLkg,
+  };
+}
+
+/** Synthesizes a minimal `UpdateCatalogSnapshot` from a legacy `/api/version` snapshot when no `catalog` is embedded. */
+function synthesizeCatalogFromVersion(snap: VersionSnapshot, nowMs: number): UpdateCatalogSnapshot | null {
+  const su = snap.serverUpdate;
+  const hasPkgUpd = snap.plugins.some((p) => p.enabled && p.updateAvailable);
+  if (!su && !hasPkgUpd) return null;
+  const mode: UpdateSourceMode = su?.channel === 'release' || su?.channel === 'github' ? 'release_artifact' : 'source_checkout';
+  const server: ServerUpdateCatalogEntry = su
+    ? {
+        configured: su.configured,
+        status: su.status,
+        currentVersion: su.currentVersion ?? snap.serverVersion,
+        currentRev: su.currentRev ?? null,
+        availableVersion: su.availableVersion,
+        availableRev: su.availableRev ?? null,
+        sourceKind: su.sourceKind ?? null,
+        channel: su.channel,
+        summary: su.summary,
+        releaseUrl: su.releaseUrl ?? null,
+        invasiveness: 'invasive_server_restart',
+        activeTurns: su.activeTurns ?? 0,
+        canCheck: !snap.readOnly && su.canCheck,
+        canApply: !snap.readOnly && su.canApply,
+        disabledReason: su.disabledReason ?? null,
+      }
+    : {
+        configured: false,
+        status: 'unconfigured',
+        currentVersion: snap.serverVersion,
+        currentRev: null,
+        availableVersion: null,
+        availableRev: null,
+        sourceKind: null,
+        channel: 'default',
+        summary: null,
+        releaseUrl: null,
+        invasiveness: 'invasive_server_restart',
+        activeTurns: 0,
+        canCheck: false,
+        canApply: false,
+        disabledReason: null,
+      };
+  const packages: PackageUpdateCatalogEntry[] = snap.plugins.map((p) => ({
+    name: p.name,
+    enabled: p.enabled,
+    version: p.version,
+    availableVersion: p.availableVersion,
+    status: p.status,
+    reloadTier: p.reloadTier ?? 'package_slot_reload',
+    summary: p.summary,
+  }));
+  let highestTier: UpdateInvasivenessTier | null = null;
+  for (const p of packages) if (p.enabled && p.status === 'update_available') highestTier = maxTier(highestTier, p.reloadTier);
+  if (server.status === 'update_available') highestTier = maxTier(highestTier, 'invasive_server_restart');
+  return {
+    schemaVersion: 1,
+    checkedAtMs: snap.checkedAtMs ?? Math.max(0, Math.trunc(nowMs)),
+    mode,
+    readOnly: snap.readOnly,
+    buildInfo: { version: snap.serverVersion ?? '0.0.0', gitSha: null, dirtySha256: null, schemaVersion: 1, uiBundleDigest: snap.uiVersion },
+    highestTier,
+    activeRun: su?.status === 'updating' ? { runId: 'server', stage: su.stage ?? 'staging', startedAtMs: Math.max(0, Math.trunc(nowMs)) } : null,
+    ui: { status: 'up_to_date', loadedBuildId: null, availableBuildId: snap.uiVersion, cssOnly: false, staged: false, canApply: false, invasiveness: 'seamless_ui_reload' },
+    server,
+    packages,
+  };
+}
+
+/** Creates the unified client controller coordinating UI, package, and server updates (`INV-UPD-08`). */
+export function createUnifiedUpdateController(opts: UnifiedUpdateControllerOptions = {}): UnifiedUpdateController {
+  const nowFn = opts.now ?? (() => Date.now());
+  const storageKey = opts.storageKey?.trim() || DISMISSED_UPDATE_REVISION_KEY;
+  const skipKey = opts.skipStorageKey?.trim() || SKIPPED_UPDATE_REVISION_KEY;
+  const dismissedInMem = new Set<string>();
+  const dismissedAlerts = new Set<string>();
+  let catalog: UpdateCatalogSnapshot | null = null;
+  let uiBuildId: string | null = null;
+  let loadedUiBuildId: string | null = str(opts.loadedUiBuildId, 64);
+  let activeRun: ActiveUpdateRun | null = null;
+  let stage: UpdateStageKind | null = null;
+  let lastActivePhase: UpdatePhase | null = null;
+  let maintenance: MaintenanceState | null = null;
+  let restartSignal = false;
+  let logs: UpdateLogEntry[] = [];
+  let lastError: string | null = null;
+  let rollbackAlert: UpdateRollbackAlert | null = null;
+  let currentSlot: string | null = null;
+  let lkgSlot: string | null = null;
+  let lastPromptSig = '';
+  let lastDismissed: string | null = readStore(opts.storage, storageKey) ?? readStore(opts.persistentStorage, skipKey);
+
+  const getLoaded = (): string | null => str(opts.getLoadedUiBuildId?.(), 64) ?? loadedUiBuildId;
+
+  const isDismissed = (rev: string): boolean => {
+    if (!rev) return false;
+    for (const d of dismissedInMem) if (isUpdateRevisionDismissed(rev, d)) return true;
+    return (
+      isUpdateRevisionDismissed(rev, readStore(opts.storage, storageKey)) ||
+      isUpdateRevisionDismissed(rev, readStore(opts.persistentStorage, skipKey))
+    );
+  };
+
+  const pushLog = (rawLine: string, st: UpdateStageKind | null, runId: string | null, ts: number): void => {
+    const message = redactUpdateText(rawLine, MAX_LOG_LINE_LEN);
+    if (!message) return;
+    const entry: UpdateLogEntry = { stage: st, message, timestampMs: ts, runId };
+    logs = logs.length >= MAX_UPDATE_LOGS ? [...logs.slice(logs.length - MAX_UPDATE_LOGS + 1), entry] : [...logs, entry];
+  };
+
+  const compute = (): UnifiedUpdateState => {
+    const loaded = getLoaded();
+    const catUi = catalog && catalog.ui.status === 'update_available' && !catalog.ui.cssOnly ? catalog.ui.availableBuildId : null;
+    const effUiRaw = uiBuildId ?? catUi;
+    const effUi = effUiRaw && (!loaded || effUiRaw !== loaded) ? effUiRaw : null;
+    const srv = catalog?.server ?? null;
+    const srvPending = srv?.status === 'update_available';
+    const srvRev = serverTargetRev(srv);
+    const updPkgs = (catalog?.packages ?? []).filter((p) => p.enabled && p.status === 'update_available');
+    const hasNonUiUpdate = srvPending || updPkgs.length > 0;
+    const totalUpdates = (effUi ? 1 : 0) + (srvPending ? 1 : 0) + updPkgs.length;
+    let highestTier: UpdateInvasivenessTier | null = null;
+    if (effUi) highestTier = 'seamless_ui_reload';
+    for (const p of updPkgs) highestTier = maxTier(highestTier, p.reloadTier);
+    if (srvPending && srv) highestTier = maxTier(highestTier, srv.invasiveness);
+
+    const effRun = activeRun ?? catalog?.activeRun ?? null;
+    const draining = maintenance?.mode === 'draining';
+    const stageRunning = stage !== null && stage !== 'complete' && stage !== 'failed';
+    const running = stageRunning || effRun !== null || draining || restartSignal || srv?.status === 'updating';
+    const phase = stageToUpdatePhase(stage)
+      ?? (restartSignal ? 'restarting' : null)
+      ?? (draining ? 'draining' : null)
+      ?? stageToUpdatePhase(effRun?.stage)
+      ?? (stage === 'failed' ? lastActivePhase : null);
+    if (phase && stage !== 'failed') lastActivePhase = phase;
+    const reconnecting = draining || restartSignal || (stage !== null && RECONNECTING_STAGES.has(stage));
+    const revisionKey = computeUpdateRevisionKey({ uiBuildId: effUi, serverRev: srvRev, packages: updPkgs });
+    const offline = opts.isOffline?.() === true;
+    const isOwner = opts.isOwner ? opts.isOwner() : true;
+    const readOnly = (opts.isReadOnly?.() === true) || catalog?.readOnly === true;
+    const candidate = offline
+      ? null
+      : buildUnifiedUpdatePrompt({ catalog, uiBuildId: effUi, loadedUiBuildId: loaded, isOwner, readOnly, running });
+    const prompt = candidate && !isDismissed(candidate.revisionKey) ? candidate : null;
+    return {
+      catalog,
+      uiBuildId: effUi,
+      loadedUiBuildId: loaded,
+      revisionKey,
+      totalUpdates,
+      hasNonUiUpdate,
+      highestTier,
+      activeRun: effRun,
+      stage,
+      phase,
+      running,
+      maintenance,
+      reconnecting,
+      logs,
+      lastError,
+      rollbackAlert,
+      currentSlot,
+      lkgSlot,
+      prompt,
+      dismissedRevision: lastDismissed,
+    };
+  };
+
+  const stateSig = signal<UnifiedUpdateState>(compute());
+
+  const commit = (): void => {
+    const next = compute();
+    stateSig.value = next;
+    const p = next.prompt;
+    const sig = p ? `${p.revisionKey}\0${p.tier}\0${p.title}\0${p.description}\0${p.actionKind}\0${p.actionLabel ?? ''}` : '';
+    if (sig === lastPromptSig) return;
+    lastPromptSig = sig;
+    if (p) opts.onPrompt?.(p);
+    else opts.onClearPrompt?.();
+  };
+
+  const applyCatalog = (raw: unknown): UpdateCatalogSnapshot | null => {
+    const parsed = parseUpdateCatalogSnapshot(raw);
+    if (!parsed) return null;
+    catalog = parsed;
+    if (parsed.activeRun) {
+      activeRun = parsed.activeRun;
+      const st = parseStageKind(parsed.activeRun.stage);
+      if (st) stage = st;
+    } else if (stage === 'complete' || stage === 'failed') {
+      activeRun = null;
+    }
+    if (parsed.ui.status === 'update_available' && parsed.ui.availableBuildId) {
+      if (parsed.ui.cssOnly) {
+        opts.onCssOnlyUpdate?.(parsed.ui.availableBuildId);
+      }
+      opts.onServerBuild?.(parsed.ui.availableBuildId, parsed.ui.cssOnly);
+    }
+    commit();
+    return parsed;
+  };
+
+  const handleStageEvent = (raw: unknown): UpdateStageEvent | null => {
+    const ev = parseUpdateStageEvent(raw, nowFn());
+    if (!ev) return null;
+    stage = ev.stage;
+    pushLog(`[${ev.stage}] ${ev.message}`, ev.stage, ev.runId, ev.timestampMs);
+    if (ev.stage === 'complete') {
+      activeRun = null;
+      restartSignal = false;
+      lastError = null;
+    } else if (ev.stage === 'failed') {
+      activeRun = null;
+      restartSignal = false;
+      lastError = ev.message;
+    } else {
+      lastError = null;
+      activeRun = {
+        runId: ev.runId,
+        stage: ev.stage,
+        startedAtMs: activeRun?.runId === ev.runId ? activeRun.startedAtMs : ev.timestampMs,
+      };
+      if (ev.stage === 'restarting' || ev.stage === 'swapping') restartSignal = true;
+      if (ev.stage === 'soaking') restartSignal = false;
+    }
+    commit();
+    return ev;
+  };
+
+  const handleMaintenance = (raw: unknown): MaintenanceState | null => {
+    const m = parseMaintenanceState(raw);
+    if (!m) return null;
+    const prevMode = maintenance?.mode;
+    maintenance = m;
+    if (m.mode === 'draining') {
+      if (!stage || stage === 'complete' || stage === 'failed' || stageToUpdatePhase(stage) === 'staging') {
+        stage = 'draining';
+      }
+      if (prevMode !== 'draining') {
+        const note = m.targetSlot ? `Draining active turns for slot ${m.targetSlot}` : 'Draining active turns for server update';
+        pushLog(`[draining] ${note}`, 'draining', m.runId, m.startedAtMs ?? nowFn());
+      }
+    } else {
+      restartSignal = false;
+      if (stage && RECONNECTING_STAGES.has(stage)) {
+        stage = 'complete';
+        activeRun = null;
+      }
+      if (prevMode === 'draining') {
+        pushLog('[complete] Server maintenance cleared; live', 'complete', m.runId, nowFn());
+      }
+    }
+    commit();
+    return m;
+  };
+
+  const handleRollbackAlert = (raw: unknown, id?: string, tags?: readonly string[]): UpdateRollbackAlert | null => {
+    const alert = parseRollbackAlert(raw, id, tags);
+    if (!alert) {
+      if (id && rollbackAlert?.id === id) {
+        rollbackAlert = null;
+        commit();
+      }
+      return null;
+    }
+    if (dismissedAlerts.has(alert.id)) return null;
+    rollbackAlert = alert;
+    restartSignal = false;
+    activeRun = null;
+    if (maintenance?.mode === 'draining') maintenance = { ...maintenance, mode: 'live' };
+    if (stage && stage !== 'failed') stage = 'failed';
+    pushLog(`[rolling_back] ${alert.title}: ${alert.reason}`, 'rolling_back', alert.runId, alert.createdAtMs ?? nowFn());
+    commit();
+    return alert;
+  };
+
+  const applyVersionPayload = (raw: unknown): void => {
+    if (!isRec(raw)) return;
+    const slots = readSlotsFromPayload(raw);
+    if (slots.hasAny) {
+      if (slots.currentSlot !== null || 'current_slot' in raw || (isRec(raw['slots']) && 'current_slot' in raw['slots'])) {
+        currentSlot = slots.currentSlot;
+      }
+      if (slots.lkgSlot !== null || 'lkg_slot' in raw || 'rollback_target' in raw || (isRec(raw['slots']) && 'lkg_slot' in raw['slots'])) {
+        lkgSlot = slots.lkgSlot;
+      }
+    }
+    if (isRec(raw['maintenance'])) handleMaintenance(raw['maintenance']);
+    if (isRec(raw['rollback_alert'])) handleRollbackAlert(raw['rollback_alert']);
+    if (isRec(raw['catalog']) && applyCatalog(raw['catalog'])) return;
+    const snap = parseVersionPayload(raw);
+    if (snap) {
+      const synth = synthesizeCatalogFromVersion(snap, nowFn());
+      if (synth) {
+        catalog = synth;
+      } else if (catalog) {
+        catalog = null;
+      }
+    }
+    commit();
+  };
+
+  const handleEvent = (kind: string, payload: unknown, target?: string): void => {
+    if (kind === 'update_stage' || kind === 'update.stage') {
+      handleStageEvent(payload);
+      return;
+    }
+    if (kind === 'update_available' || kind === 'update.available') {
+      if (isRec(payload) && isRec(payload['catalog'])) applyCatalog(payload['catalog']);
+      else if (!applyCatalog(payload) && isRec(payload)) applyVersionPayload(payload);
+      return;
+    }
+    if (kind === 'upgrade_log') {
+      if (isRec(payload) && typeof payload['line'] === 'string') {
+        const st = parseStageKind(payload['stage']) ?? stage ?? 'building';
+        if (!stage || stage === 'complete' || stage === 'failed') stage = st;
+        pushLog(payload['line'], st, str(payload['run_id'], 128) ?? activeRun?.runId ?? null, nowFn());
+        commit();
+      } else {
+        handleStageEvent(payload);
+      }
+      return;
+    }
+    if (kind === 'upgrade_done') {
+      const restarting = isRec(payload) && payload['restarting'] === true;
+      if (isRec(payload) && Array.isArray(payload['logs'])) {
+        for (const l of payload['logs']) if (typeof l === 'string') pushLog(l, restarting ? 'restarting' : 'complete', activeRun?.runId ?? null, nowFn());
+      }
+      lastError = null;
+      if (restarting) {
+        stage = 'restarting';
+        restartSignal = true;
+      } else {
+        stage = 'complete';
+        activeRun = null;
+        restartSignal = false;
+      }
+      commit();
+      return;
+    }
+    if (kind === 'upgrade_failed') {
+      const msg = isRec(payload) ? cleanStr(payload['error'] ?? payload['message'], 280) : null;
+      if (isRec(payload) && Array.isArray(payload['logs'])) {
+        for (const l of payload['logs']) if (typeof l === 'string') pushLog(l, 'failed', activeRun?.runId ?? null, nowFn());
+      }
+      stage = 'failed';
+      activeRun = null;
+      restartSignal = false;
+      lastError = msg ?? 'Server update failed. Live processes were left untouched.';
+      pushLog(`[failed] ${lastError}`, 'failed', null, nowFn());
+      commit();
+      return;
+    }
+    if (kind === 'server_restarting') {
+      restartSignal = true;
+      stage = 'restarting';
+      const rev = isRec(payload) ? str(payload['target_rev'], 64) : null;
+      pushLog(rev ? `[restarting] Restarting server onto ${shortUpdateRev(rev)}` : '[restarting] Restarting server', 'restarting', activeRun?.runId ?? null, nowFn());
+      commit();
+      return;
+    }
+    if (kind === 'update.rolled_back' || kind === 'update_rolled_back') {
+      handleRollbackAlert(payload, target, [UPDATE_ROLLED_BACK_ATTENTION, UPDATE_ROLLED_BACK_TAG]);
+      return;
+    }
+    if (kind === 'system_maintenance' || kind === 'system:maintenance') {
+      handleMaintenance(payload);
+    }
+  };
+
+  const handleNode = (node: UpdateStoreNodeLike): void => {
+    if (node.deleted) {
+      handleNodeDeleted(node.id);
+      return;
+    }
+    if (node.id === SYSTEM_UPDATE_STATUS_NODE_ID || node.tags?.includes(SYSTEM_UPDATE_STATUS_NODE_ID)) {
+      applyCatalog(node.body);
+      return;
+    }
+    if (node.id === SYSTEM_MAINTENANCE_NODE_ID || node.tags?.includes('system_maintenance')) {
+      handleMaintenance(node.body);
+      return;
+    }
+    if (
+      node.tags?.includes(UPDATE_ROLLED_BACK_ATTENTION) ||
+      node.tags?.includes(UPDATE_ROLLED_BACK_TAG) ||
+      node.id === rollbackAlert?.id ||
+      (isRec(node.body) && (node.body['blocked_kind'] === UPDATE_ROLLED_BACK_TAG || (isRec(node.body['payload']) && node.body['payload']['attention'] === UPDATE_ROLLED_BACK_ATTENTION)))
+    ) {
+      handleRollbackAlert(node.body, node.id, node.tags);
+    }
+  };
+
+  const handleNodeDeleted = (id: string): void => {
+    if (id === SYSTEM_MAINTENANCE_NODE_ID && maintenance) {
+      handleMaintenance({ mode: 'live' });
+    } else if (rollbackAlert?.id === id) {
+      rollbackAlert = null;
+      commit();
+    }
+  };
+
+  return {
+    state: stateSig,
+    applyCatalog,
+    applyVersionPayload,
+    setUiUpdate(buildId, o) {
+      if (o?.loadedBuildId !== undefined) loadedUiBuildId = str(o.loadedBuildId, 64);
+      const clean = str(buildId, 64);
+      if (o?.cssOnly && clean) {
+        opts.onCssOnlyUpdate?.(clean);
+        return;
+      }
+      uiBuildId = clean;
+      commit();
+    },
+    setSlots(slots) {
+      if (slots.currentSlot !== undefined) currentSlot = parseSlotId(slots.currentSlot);
+      if (slots.lkgSlot !== undefined) lkgSlot = parseSlotId(slots.lkgSlot);
+      commit();
+    },
+    handleStageEvent,
+    handleMaintenance,
+    handleRollbackAlert,
+    handleEvent,
+    handleNode,
+    handleNodeDeleted,
+    handleReconnectHello(nextUiBuildId) {
+      const wasReconnecting = restartSignal || maintenance?.mode === 'draining' || (stage !== null && RECONNECTING_STAGES.has(stage));
+      if (wasReconnecting) {
+        restartSignal = false;
+        if (maintenance?.mode === 'draining') maintenance = { ...maintenance, mode: 'live' };
+        if (stage && RECONNECTING_STAGES.has(stage)) {
+          stage = 'complete';
+          activeRun = null;
+        }
+        pushLog('[complete] Reconnected to server', 'complete', null, nowFn());
+      }
+      const cleanUi = str(nextUiBuildId, 64);
+      if (cleanUi) {
+        const loaded = getLoaded();
+        if (loaded && cleanUi !== loaded) uiBuildId = cleanUi;
+        else if (loaded && cleanUi === loaded) uiBuildId = null;
+      }
+      if (wasReconnecting || cleanUi) commit();
+    },
+    handleOffline() {
+      if (lastPromptSig) {
+        lastPromptSig = '';
+        stateSig.value = { ...stateSig.peek(), prompt: null };
+        opts.onClearPrompt?.();
+      }
+    },
+    appendLog(line, st = null, runId = null) {
+      pushLog(line, st, runId, nowFn());
+      commit();
+    },
+    setError(message) {
+      lastError = message ? redactUpdateText(message, 280) : null;
+      commit();
+    },
+    dismissPrompt(o) {
+      const cur = stateSig.peek();
+      const target = (o?.revisionKey ?? cur.prompt?.revisionKey ?? cur.revisionKey).trim();
+      if (!target) return;
+      dismissedInMem.add(target);
+      lastDismissed = target;
+      writeStore(opts.storage, storageKey, target);
+      if (o?.skip) writeStore(opts.persistentStorage ?? opts.storage, skipKey, target);
+      const uiPart = target.split('|')[0]?.trim();
+      if (uiPart) opts.onDismissUiBuild?.(uiPart);
+      commit();
+    },
+    dismissRollbackAlert(id) {
+      const target = id ?? rollbackAlert?.id;
+      if (!target) return;
+      dismissedAlerts.add(target);
+      if (rollbackAlert?.id === target) {
+        rollbackAlert = null;
+        commit();
+      }
+    },
+    refreshPrompt: commit,
+  };
+}
+
+/** Builds the `<imp-confirm-gate>` prompt request for a Tier 3 server rebuild/restart. */
+export function buildServerUpdateConfirmRequest(inp: {
+  readonly mode: UpdateSourceMode;
+  readonly currentVersion?: string | null;
+  readonly currentRev?: string | null;
+  readonly availableVersion?: string | null;
+  readonly availableRev?: string | null;
+  readonly sourceKind?: SourceUpdateKind | null;
+  readonly summary?: string | null;
+  readonly releaseUrl?: string | null;
+  readonly activeTurns?: number;
+}): UpdateConfirmRequest {
+  const label = serverUpdateActionLabel(inp.mode);
+  const { cur, next } = formatServerRevPair({
+    currentVersion: inp.currentVersion ?? null,
+    currentRev: inp.currentRev ?? null,
+    availableVersion: inp.availableVersion ?? null,
+    availableRev: inp.availableRev ?? null,
+    sourceKind: inp.sourceKind ?? null,
+  });
+  const lines = [`Update ${cur} \u2192 ${next}.`];
+  const origin = formatSourceKindLabel(inp.sourceKind, inp.availableRev ?? inp.availableVersion);
+  if (origin) lines.push(`${origin}.`);
+  const sum = inp.summary ? redactUpdateText(inp.summary, 240) : '';
+  if (sum) lines.push(sum);
+  lines.push(formatActiveTurnsImpact(inp.activeTurns ?? 0));
+  return {
+    title: label,
+    description: lines.join(' '),
+    confirmLabel: label,
+    cancelLabel: 'Cancel',
+    tone: 'warn',
+    releaseUrl: safeReleaseUrl(inp.releaseUrl),
+  };
+}
+
+/** Opens a human-only `<imp-confirm-gate>` (`one-way`, `requireTrusted: true`) with optional safe release link. */
+export function openUpdateConfirmGate(req: UpdateConfirmRequest): Promise<boolean> {
+  const host = req.host ?? (typeof document !== 'undefined' ? document.body : null);
+  if (!host || req.signal?.aborted) return Promise.resolve(false);
+  const doc = host.ownerDocument;
+  defineConfirmGate();
+  ensureStyles(doc);
+  const gate = doc.createElement('imp-confirm-gate') as ImpConfirmGate;
+  gate.dataset['part'] = 'update-confirm-gate';
+  gate.title = req.title;
+  gate.description = req.description;
+  gate.confirmLabel = req.confirmLabel;
+  gate.cancelLabel = req.cancelLabel ?? 'Cancel';
+  gate.tone = req.tone;
+  gate.reversibility = 'one-way';
+  gate.requireTrusted = true;
+  const decision = gate.waitForDecision();
+  const onAbort = (): void => { if (gate.isConnected) gate.remove(); };
+  req.signal?.addEventListener('abort', onAbort, { once: true });
+  host.appendChild(gate);
+  const href = safeReleaseUrl(req.releaseUrl);
+  if (href) {
+    const body = gate.querySelector<HTMLElement>('[data-part="body"]');
+    if (body) {
+      const a = doc.createElement('a');
+      a.className = 'imp-wb-ver-cg-link';
+      a.dataset['part'] = 'confirm-release-link';
+      a.href = href;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      a.textContent = 'View release notes';
+      body.append(a);
+    }
+  }
+  gate.open = true;
+  return decision.finally(() => {
+    req.signal?.removeEventListener('abort', onAbort);
+    if (gate.isConnected) gate.remove();
+  });
+}
+
+const toastBindings = new WeakMap<ImpToast, {
+  spec: UnifiedUpdatePromptSpec;
+  skipped: boolean;
+  onDismiss: (spec: UnifiedUpdatePromptSpec, skip: boolean) => void;
+}>();
+
+/** Renders or updates the unified opt-in `<imp-toast>` with `Later` and `Skip this revision` controls. */
+export function showUnifiedUpdateToast(opts: {
+  readonly document: Document;
+  readonly spec: UnifiedUpdatePromptSpec;
+  readonly existing?: ImpToast | null;
+  readonly onAction: (spec: UnifiedUpdatePromptSpec) => void;
+  readonly onDismiss: (spec: UnifiedUpdatePromptSpec, skip: boolean) => void;
+  readonly signal?: AbortSignal;
+}): ImpToast | null {
+  const { document: doc, spec } = opts;
+  if (!doc.body || opts.signal?.aborted) return null;
+  ensureStyles(doc);
+  let el = opts.existing && !opts.existing.dismissed && opts.existing.isConnected ? opts.existing : null;
+  const attachMeta = (t: ImpToast): void => {
+    const hadBinding = toastBindings.has(t);
+    toastBindings.set(t, { spec, skipped: false, onDismiss: opts.onDismiss });
+    t.dataset['impUpdateToast'] = 'true';
+    t.dataset['impUpdateTier'] = spec.tier;
+    t.dataset['impUpdateRevision'] = spec.revisionKey;
+    if (spec.uiBuildId) t.dataset['impUpdateBuildId'] = spec.uiBuildId;
+    else delete t.dataset['impUpdateBuildId'];
+    const acts = t.querySelector<HTMLElement>('.imp-toast-actions');
+    const actBtn = acts?.querySelector<HTMLElement>('[data-kind="action"]') ?? null;
+    if (acts) {
+      const ensureBtn = (kind: 'later' | 'skip', action: string, label: string, isSkip: boolean): void => {
+        let b = acts.querySelector<HTMLButtonElement>(`[data-kind="${kind}"]`);
+        if (!b) {
+          b = doc.createElement('button');
+          b.type = 'button';
+          b.className = 'imp-toast-btn';
+          b.dataset['kind'] = kind;
+          b.dataset['action'] = action;
+          b.addEventListener('click', () => {
+            const cur = toastBindings.get(t);
+            if (cur) cur.skipped = isSkip;
+            t.dismiss('close-button');
+          }, opts.signal ? { signal: opts.signal } : undefined);
+          acts.insertBefore(b, actBtn);
+        }
+        b.textContent = label;
+      };
+      ensureBtn('later', 'dismiss-update-later', spec.dismissLabel, false);
+      if (!spec.readOnlyNotice) {
+        ensureBtn('skip', 'skip-update-revision', spec.skipLabel, true);
+      } else {
+        acts.querySelector('[data-kind="skip"]')?.remove();
+      }
+    }
+    if (!hadBinding) {
+      t.addEventListener(
+        'imp-dismiss',
+        (ev: Event) => {
+          const reason = (ev as CustomEvent<{ readonly reason?: string }>).detail?.reason;
+          const cur = toastBindings.get(t);
+          toastBindings.delete(t);
+          delete t.dataset['impUpdateToast'];
+          if (cur && reason !== 'action' && reason !== 'evict' && reason !== 'programmatic') {
+            cur.onDismiss(cur.spec, cur.skipped);
+          }
+        },
+        { once: true, ...(opts.signal ? { signal: opts.signal } : {}) },
+      );
+    }
+  };
+  if (el) {
+    el.tone = spec.tone;
+    el.message = spec.title;
+    el.description = spec.description;
+    el.action = spec.actionLabel ?? '';
+    el.onAction = spec.actionLabel ? () => opts.onAction(spec) : null;
+    attachMeta(el);
+    return el;
+  }
+  try {
+    el = toast({
+      title: spec.title,
+      description: spec.description,
+      tone: spec.tone,
+      durationMs: 0,
+      ...(spec.actionLabel ? { action: { label: spec.actionLabel, onAction: () => opts.onAction(spec) } } : {}),
+      document: doc,
+    });
+  } catch {
+    return null;
+  }
+  attachMeta(el);
+  return el;
+}
+
+/** Parses an untrusted `/api/version` JSON payload fail-closed. */
+export function parseVersionPayload(raw: unknown): VersionSnapshot | null {
+  if (!isRec(raw)) return null;
+  const buildId = str(raw['build_id'], 128);
+  const serverVersion = str(raw['server_version'], 64);
+  const assetManifestHash = str(raw['asset_manifest_hash'], 64);
+  const uiVersion = str(raw['ui_version'], 64) ?? str(raw['ui_build_id'], 64) ?? assetManifestHash;
+  if (!buildId && !serverVersion && !uiVersion) return null;
+
+  let serverUpdate: ServerUpdateView | null = null;
+  const su = raw['server_update'];
+  if (isRec(su)) {
+    const currentVersion = str(su['current_version'], 64);
+    const availableVersion = str(su['available_version'], 64);
+    let status = parseState(su['status']);
+    if (status === 'update_available' && currentVersion && currentVersion === availableVersion) status = 'up_to_date';
+    serverUpdate = {
+      configured: su['configured'] !== false,
+      available: status === 'update_available' || (status === 'updating' && su['available'] === true),
+      status,
+      currentVersion,
+      availableVersion,
+      summary: str(su['summary'], 240),
+      channel: str(su['channel'], 32) ?? 'default',
+      stage: str(su['stage'], 32),
+      canCheck: su['can_check'] === true,
+      canApply: su['can_apply'] === true,
+    };
+  }
+
+  const plugins: PluginVersionEntry[] = [];
+  if (Array.isArray(raw['plugins'])) {
+    const seen = new Set<string>();
+    for (const item of raw['plugins']) {
+      if (plugins.length >= MAX_PLUGINS) break;
+      if (!isRec(item)) continue;
+      const name = str(item['name'], 64);
+      if (!name || !PLUGIN_ID_RE.test(name) || seen.has(name)) continue;
+      seen.add(name);
+      const enabled = item['enabled'] !== false;
+      const version = str(item['version'], 64);
+      const label = str(item['label'], 64);
+      const source = str(item['source'], 32) ?? 'external';
+      if (!enabled) {
+        plugins.push({
+          name, label, enabled: false, source, version,
+          availableVersion: null, updateAvailable: false, status: 'unconfigured',
+          summary: null, channel: null, releaseUrl: null, registered: false,
+        });
+        continue;
+      }
+      const availableVersion = str(item['available_version'], 64);
+      let status = parseState(item['status']);
+      if (status === 'update_available') {
+        if (!availableVersion) status = 'unknown';
+        else if (version && version === availableVersion) status = 'up_to_date';
+      }
+      plugins.push({
+        name, label, enabled: true, source, version, availableVersion,
+        updateAvailable: status === 'update_available',
+        status,
+        summary: str(item['summary'], 240),
+        channel: str(item['channel'], 32),
+        releaseUrl: typeof item['release_url'] === 'string' ? safeReleaseUrl(item['release_url']) : null,
+        registered: item['registered'] === true,
+      });
+    }
+  }
+  const catalog = isRec(raw['catalog']) ? parseUpdateCatalogSnapshot(raw['catalog']) : null;
+  const slots = readSlotsFromPayload(raw);
+  const checkedAtMs = nonNegInt(raw['checked_at_ms']) ?? catalog?.checkedAtMs ?? null;
+  return {
+    buildId,
+    serverVersion,
+    serverUpdate,
+    uiVersion,
+    assetManifestHash,
+    readOnly: raw['read_only'] === true,
+    plugins,
+    ...(catalog ? { catalog } : {}),
+    ...(slots.currentSlot ? { currentSlot: slots.currentSlot } : {}),
+    ...(slots.lkgSlot ? { lkgSlot: slots.lkgSlot } : {}),
+    ...(checkedAtMs !== null ? { checkedAtMs } : {}),
+  };
+}
+
+/** Merges a live `UpdateCatalogSnapshot` onto a `VersionSnapshot` for `Settings -> Updates` display. */
+export function mergeCatalogIntoSnapshot(
+  snap: VersionSnapshot | null,
+  cat: UpdateCatalogSnapshot | null,
+): VersionSnapshot | null {
+  if (!cat) return snap;
+  const s = cat.server;
+  const serverUpdate: ServerUpdateView = {
+    configured: s.configured,
+    available: s.status === 'update_available' || s.status === 'updating',
+    status: s.status,
+    currentVersion: s.currentVersion ?? snap?.serverUpdate?.currentVersion ?? null,
+    availableVersion: s.availableVersion ?? snap?.serverUpdate?.availableVersion ?? null,
+    summary: s.summary,
+    channel: s.channel,
+    stage: cat.activeRun?.stage ?? snap?.serverUpdate?.stage ?? null,
+    canCheck: s.canCheck,
+    canApply: s.canApply,
+    currentRev: s.currentRev,
+    availableRev: s.availableRev,
+    sourceKind: s.sourceKind,
+    releaseUrl: s.releaseUrl,
+    activeTurns: s.activeTurns,
+    disabledReason: s.disabledReason,
+  };
+  const byName = new Map<string, PluginVersionEntry>();
+  for (const p of snap?.plugins ?? []) byName.set(p.name, p);
+  for (const pkg of cat.packages) {
+    const prev = byName.get(pkg.name);
+    byName.set(pkg.name, {
+      name: pkg.name,
+      label: prev?.label ?? null,
+      enabled: pkg.enabled,
+      source: prev?.source ?? 'package',
+      version: pkg.version ?? prev?.version ?? null,
+      availableVersion: pkg.enabled ? pkg.availableVersion : null,
+      updateAvailable: pkg.enabled && pkg.status === 'update_available',
+      status: pkg.enabled ? pkg.status : 'unconfigured',
+      summary: pkg.enabled ? (pkg.summary ?? prev?.summary ?? null) : null,
+      channel: prev?.channel ?? null,
+      releaseUrl: pkg.enabled ? (prev?.releaseUrl ?? null) : null,
+      registered: prev?.registered ?? true,
+      reloadTier: pkg.reloadTier,
+    });
+  }
+  const catUi = cat.ui.status === 'update_available' && !cat.ui.cssOnly ? cat.ui.availableBuildId : null;
+  return {
+    buildId: snap?.buildId ?? cat.buildInfo.gitSha ?? cat.buildInfo.version,
+    serverVersion: snap?.serverVersion ?? cat.buildInfo.version,
+    serverUpdate,
+    uiVersion: catUi ?? snap?.uiVersion ?? cat.ui.loadedBuildId ?? cat.buildInfo.uiBundleDigest,
+    assetManifestHash: snap?.assetManifestHash ?? null,
+    readOnly: Boolean(snap?.readOnly || cat.readOnly),
+    plugins: [...byName.values()],
+    catalog: cat,
+    ...(snap?.currentSlot ? { currentSlot: snap.currentSlot } : {}),
+    ...(snap?.lkgSlot ? { lkgSlot: snap.lkgSlot } : {}),
+    checkedAtMs: cat.checkedAtMs,
+  };
+}
+
+function badgeForState(status: VersionUpdateState, uncfgLabel: string): { badge: string; tone: BadgeTone; dot: boolean } {
+  switch (status) {
+    case 'update_available': return { badge: 'Update available', tone: 'warn', dot: true };
+    case 'updating': return { badge: 'Updating', tone: 'info', dot: true };
+    case 'up_to_date': return { badge: 'Up to date', tone: 'ok', dot: true };
+    case 'error': return { badge: 'Check failed', tone: 'danger', dot: true };
+    case 'unknown': return { badge: 'Not checked', tone: 'neutral', dot: false };
+    default: return { badge: uncfgLabel, tone: 'neutral', dot: false };
+  }
+}
+
+/** Projects server, loaded-vs-live/staged UI, and plugin version rows without side effects. */
+export function computeVersionsView(inp: ComputeVersionsInput): VersionsView {
+  const snap = inp.snapshot;
+  const su = snap?.serverUpdate ?? null;
+  const sv = snap?.serverVersion ?? null;
+  const curSrv = su?.currentVersion && su.currentVersion !== sv
+    ? (sv ? `${sv} \u00b7 ${su.currentVersion}` : su.currentVersion)
+    : (sv ?? su?.currentVersion ?? null);
+
+  let server: VersionBadgeSpec;
+  if (inp.offline) {
+    server = { status: 'offline', badge: 'Offline', tone: 'neutral', dot: false, subtitle: curSrv ?? MISSING_VALUE };
+  } else if (!snap) {
+    server = inp.loadError
+      ? { status: 'error', badge: 'Unavailable', tone: 'warn', dot: false, subtitle: MISSING_VALUE }
+      : { status: 'unknown', badge: MISSING_VALUE, tone: 'neutral', dot: false, subtitle: MISSING_VALUE };
+  } else if (!su) {
+    server = { status: 'unconfigured', badge: 'No checker', tone: 'neutral', dot: false, subtitle: curSrv ?? MISSING_VALUE };
+  } else {
+    let sub = curSrv ?? MISSING_VALUE;
+    const curRev = shortUpdateRev(su.currentRev);
+    const availRev = shortUpdateRev(su.availableRev);
+    if (curRev && !sub.includes(curRev)) sub = sub === MISSING_VALUE ? curRev : `${sub} (${curRev})`;
+    if (su.status === 'update_available' || su.status === 'updating') {
+      const nextVer = su.availableVersion && su.availableVersion !== su.currentVersion ? su.availableVersion : null;
+      const nextRev = availRev && availRev !== curRev ? availRev : null;
+      if (nextVer && nextRev && !nextVer.includes(nextRev)) sub = `${sub} \u2192 ${nextVer} (${nextRev})`;
+      else if (nextVer) sub = `${sub} \u2192 ${nextVer}`;
+      else if (nextRev) sub = `${sub} \u2192 ${nextRev}`;
+      else if (su.sourceKind === 'local_dirty') sub = `${sub} \u2192 local`;
+    }
+    const note = su.status === 'updating' ? (su.stage ?? su.summary) : su.summary;
+    if (note) sub = `${sub} \u00b7 ${note}`;
+    server = { status: su.status, ...badgeForState(su.status, 'No checker'), subtitle: sub };
+  }
+
+  const loadedUi = str(inp.loadedUiVersion, 64);
+  const loadedMh = str(inp.loadedManifestHash, 64);
+  const cachedUi = snap?.uiVersion ?? null;
+  const liveUi = inp.snapshotLive === false ? (cachedUi === loadedUi ? cachedUi : null) : cachedUi;
+  const sigUi = str(inp.updateAvailable, 64);
+  const differs = (v: string | null): boolean => Boolean(v && loadedUi && v !== loadedUi && (!loadedMh || v !== loadedMh));
+  const candidate = differs(sigUi) ? sigUi : differs(liveUi) ? liveUi : null;
+  const staged = Boolean(candidate && (str(inp.swReadyVersion, 64) === candidate || str(inp.iosReadyVersion, 64) === candidate));
+  const canReload = candidate !== null;
+  const reloadEnabled = canReload && !inp.offline;
+
+  let uiBase: VersionBadgeSpec;
+  if (candidate) {
+    uiBase = { status: 'update_available', badge: 'Update available', tone: 'warn', dot: true, subtitle: `${loadedUi} \u2192 ${candidate}` };
+  } else if (inp.offline) {
+    uiBase = { status: 'offline', badge: 'Offline', tone: 'neutral', dot: false, subtitle: loadedUi ?? cachedUi ?? MISSING_VALUE };
+  } else if (liveUi) {
+    uiBase = { status: 'up_to_date', badge: 'Up to date', tone: 'ok', dot: true, subtitle: loadedUi ?? liveUi };
+  } else if (inp.loadError) {
+    uiBase = { status: 'error', badge: 'Unavailable', tone: 'warn', dot: false, subtitle: loadedUi ?? MISSING_VALUE };
+  } else {
+    uiBase = { status: 'unknown', badge: MISSING_VALUE, tone: 'neutral', dot: false, subtitle: loadedUi ?? MISSING_VALUE };
+  }
+
+  const updatedPlugins: PluginVersionEntry[] = [];
+  const otherPlugins: PluginVersionEntry[] = [];
+  for (const p of snap?.plugins ?? []) (p.enabled && p.updateAvailable ? updatedPlugins : otherPlugins).push(p);
+
+  return {
+    loaded: snap !== null,
+    server,
+    ui: { ...uiBase, candidate, staged, canReload, reloadEnabled },
+    updatedPlugins,
+    otherPlugins,
+    totalUpdates: (server.status === 'update_available' ? 1 : 0) + (uiBase.status === 'update_available' ? 1 : 0) + updatedPlugins.length,
+    readOnly: inp.readOnly || snap?.readOnly === true,
+  };
+}
+
+const matchesPlugin = (p: PluginVersionEntry, q: string): boolean =>
+  [p.name, p.label, p.version, p.availableVersion, p.summary, p.channel, p.status, p.enabled ? '' : 'disabled']
+    .some((v) => Boolean(v && v.toLowerCase().includes(q)));
+
+/** Applies Settings `?q=`, `modifiedOnly`, and `?section=` filters to a projected view. */
+export function filterVersionsView(view: VersionsView, query: string, modifiedOnly: boolean, sectionFilter = ''): FilteredVersionsView {
+  const none: FilteredVersionsView = { visible: false, showServer: false, showUi: false, showPlugins: false, updatedPlugins: [], otherPlugins: [], autoExpandPlugins: false };
+  if (modifiedOnly) return none;
+  const sec = sectionFilter.trim().toLowerCase();
+  const q = query.trim().toLowerCase();
+  const isFullSec = FULL_SECTIONS.has(sec);
+  const isPluginsSec = sec === 'plugins';
+  const pluginSec = !isFullSec && !isPluginsSec ? (sec.startsWith('plugins.') ? sec.slice(8) : sec) : '';
+
+  let upd = view.updatedPlugins;
+  let oth = view.otherPlugins;
+  if (pluginSec) {
+    upd = upd.filter((p) => p.name.toLowerCase() === pluginSec);
+    oth = oth.filter((p) => p.name.toLowerCase() === pluginSec);
+    if (!upd.length && !oth.length) return none;
+  }
+
+  let showServer = isFullSec;
+  let showUi = isFullSec;
+  let showPlugins = isFullSec || isPluginsSec || Boolean(pluginSec);
+  let autoExpandPlugins = Boolean(pluginSec && oth.length);
+
+  if (q) {
+    const broad = 'versions & updates version update build release'.includes(q);
+    if (!broad) {
+      showServer = showServer && `server ${view.server.subtitle} ${view.server.badge}`.toLowerCase().includes(q);
+      showUi = showUi && `ui client shell reload ${view.ui.subtitle} ${view.ui.badge}`.toLowerCase().includes(q);
+      const plugWord = 'plugins plugin packages package'.includes(q);
+      if (!plugWord) {
+        upd = upd.filter((p) => matchesPlugin(p, q));
+        oth = oth.filter((p) => matchesPlugin(p, q));
+        autoExpandPlugins = oth.length > 0;
+      }
+      showPlugins = showPlugins && (plugWord || upd.length > 0 || oth.length > 0);
+    }
+  }
+  return { visible: showServer || showUi || showPlugins, showServer, showUi, showPlugins, updatedPlugins: upd, otherPlugins: oth, autoExpandPlugins };
+}
+
+function normalizeHumanApprover(raw: string | null | undefined): string {
+  const t = (raw ?? '').trim();
+  const user = t.replace(/^human:/, '').trim();
+  if (!t || /^(?:agent|role|node|store):/i.test(t) || !user) {
+    throw Object.assign(new Error('Owner human approval identity is required for this update.'), {
+      status: 403,
+      code: 'E_APPROVAL_REQUIRED',
+    });
+  }
+  return `human:${user}`;
+}
+
+async function resolveDirectStore(client: ImpClient, sig?: AbortSignal) {
+  const g = (globalThis as Record<string, unknown>)['__impDirectStoreConfig'];
+  const isStatic = typeof document !== 'undefined' && Boolean(document.querySelector?.('meta[name="imp-static-shell"][content="1"]'));
+  if (!g && !isStatic) return null;
+  const ds = await import('./direct_store.js');
+  const binding = ds.getDirectStoreBinding(client)
+    ?? (isStatic ? await ds.resolveDirectStoreBinding(client, { probe: true, basePath: client.baseUrl }, sig) : null);
+  return binding ? { ds, binding } : null;
+}
+
+/** Creates `no-store` HTTP / Direct-Store callers for version checks and self-update actions. */
+export function createHttpVersionsApi(client: ImpClient): VersionsApi {
+  return {
+    getVersion: (sig) => client.json<unknown>('/api/version', { method: 'GET', cache: 'no-store', ...(sig ? { signal: sig } : {}) }),
+    async checkUpdates(sig) {
+      const ctx = await resolveDirectStore(client, sig);
+      if (ctx) {
+        const out = await ctx.ds.dispatchAgentCommand(client, ctx.binding, {
+          op: 'upgrade.status',
+          door: 'read',
+          params: { probe: true },
+          ...(sig ? { signal: sig } : {}),
+        });
+        return out.result;
+      }
+      return client.json<unknown>('/api/update/check', {
+        method: 'POST',
+        cache: 'no-store',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+        ...(sig ? { signal: sig } : {}),
+      });
+    },
+    async applyServerUpdate(req, sig) {
+      const ctx = await resolveDirectStore(client, sig);
+      if (ctx) {
+        const approvedBy = normalizeHumanApprover(req.approvedBy);
+        const targetRev = str(req.targetRev, 64);
+        const out = await ctx.ds.dispatchAgentCommand(client, ctx.binding, {
+          op: 'upgrade.apply',
+          door: 'one_way',
+          params: { ...(targetRev ? { target_rev: targetRev } : {}), force: req.force === true },
+          approval: { approvedBy },
+          ttlMs: 300_000,
+          waitTimeoutMs: 120_000,
+          ...(sig ? { signal: sig } : {}),
+        });
+        return out.result;
+      }
+      return client.json<unknown>('/api/upgrade', {
+        method: 'POST',
+        cache: 'no-store',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+        ...(sig ? { signal: sig } : {}),
+      });
+    },
+    async applyPackageUpdate(req, sig) {
+      const name = req.name.trim();
+      if (!PLUGIN_ID_RE.test(name)) {
+        throw Object.assign(new Error('Invalid package name.'), { status: 400, code: 'E_INVALID_PACKAGE' });
+      }
+      const ctx = await resolveDirectStore(client, sig);
+      if (ctx) {
+        const out = await ctx.ds.dispatchAgentCommand(client, ctx.binding, {
+          op: 'plugin.restart',
+          door: 'two_way',
+          params: { name },
+          ...(sig ? { signal: sig } : {}),
+        });
+        return out.result;
+      }
+      return client.json<unknown>(`/api/plugins/${encodeURIComponent(name)}/restart`, {
+        method: 'POST',
+        cache: 'no-store',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+        ...(sig ? { signal: sig } : {}),
+      });
+    },
+    async rollbackToLkg(req, sig) {
+      const targetSlot = parseSlotId(req.targetSlot);
+      if (!targetSlot) {
+        throw Object.assign(new Error('Invalid rollback slot.'), { status: 400, code: 'E_INVALID_SLOT' });
+      }
+      const ctx = await resolveDirectStore(client, sig);
+      if (ctx) {
+        const approvedBy = normalizeHumanApprover(req.approvedBy);
+        const out = await ctx.ds.dispatchAgentCommand(client, ctx.binding, {
+          op: 'upgrade.rollback',
+          door: 'one_way',
+          params: { target_slot: targetSlot },
+          approval: { approvedBy },
+          ttlMs: 120_000,
+          waitTimeoutMs: 60_000,
+          ...(sig ? { signal: sig } : {}),
+        });
+        return out.result;
+      }
+      throw Object.assign(new Error(ROLLBACK_CLI_HINT), { status: 501, code: 'E_ROLLBACK_CLI_ONLY' });
+    },
+  };
+}
+
+/** Formats an action failure into a calm, redacted user-facing title and message. */
+function classifyUpdateError(err: unknown, fallback: string): { readonly status: number | null; readonly title: string; readonly detail: string; readonly tone: 'warn' | 'danger' } {
+  const st = errStatus(err);
+  const code = errCode(err);
+  if (st === 409 || code === 'E_UPDATE_IN_PROGRESS') {
+    return { status: 409, title: 'Update already in progress', detail: 'Another update is currently running. Wait for it to finish.', tone: 'warn' };
+  }
+  if (st === 403 || code === 'E_APPROVAL_REQUIRED') {
+    return { status: 403, title: 'Owner permission required', detail: errMessage(err, 'Only the workspace owner can apply server or package updates.'), tone: 'danger' };
+  }
+  if (st === 501 || code === 'E_ROLLBACK_CLI_ONLY' || code === 'E_UNKNOWN_COMMAND') {
+    return { status: st ?? 501, title: 'Manual rollback required', detail: ROLLBACK_CLI_HINT, tone: 'warn' };
+  }
+  return { status: st, title: fallback, detail: errMessage(err, fallback), tone: 'danger' };
+}
+
+/** Runs the `<imp-confirm-gate>`-gated Tier 3 server update flow (shared by toast & Settings panel). */
+export async function runConfirmedServerUpdate(opts: {
+  readonly api: Pick<VersionsApi, 'applyServerUpdate'>;
+  readonly updates: UnifiedUpdateController;
+  readonly mode: UpdateSourceMode;
+  readonly server: {
+    readonly currentVersion?: string | null;
+    readonly currentRev?: string | null;
+    readonly availableVersion?: string | null;
+    readonly availableRev?: string | null;
+    readonly sourceKind?: SourceUpdateKind | null;
+    readonly summary?: string | null;
+    readonly releaseUrl?: string | null;
+    readonly activeTurns?: number;
+  };
+  readonly approvedBy?: string | null;
+  readonly confirm?: (req: UpdateConfirmRequest) => Promise<boolean>;
+  readonly toasts?: WorkingToastScope;
+  readonly host?: HTMLElement;
+  readonly onAuthRequired?: () => void;
+  readonly signal?: AbortSignal;
+}): Promise<boolean> {
+  if (!opts.api.applyServerUpdate || opts.signal?.aborted) return false;
+  const req: UpdateConfirmRequest = {
+    ...buildServerUpdateConfirmRequest({ mode: opts.mode, ...opts.server }),
+    ...(opts.host ? { host: opts.host } : {}),
+    ...(opts.signal ? { signal: opts.signal } : {}),
+  };
+  const ok = await (opts.confirm ?? openUpdateConfirmGate)(req);
+  if (!ok || opts.signal?.aborted) return false;
+  const targetRev = opts.server.availableRev ?? opts.server.availableVersion ?? null;
+  const runId = `ui-${Date.now()}`;
+  opts.updates.setError(null);
+  opts.updates.handleStageEvent({
+    run_id: runId,
+    stage: 'staging',
+    message: targetRev ? `Starting server update to ${shortUpdateRev(targetRev)}` : 'Starting server update',
+  });
+  const wt = opts.toasts?.open('Staging server update\u2026') ?? null;
+  try {
+    const res = await opts.api.applyServerUpdate({
+      targetRev,
+      force: false,
+      mode: opts.mode,
+      expectedVersion: opts.server.availableVersion ?? null,
+      approvedBy: opts.approvedBy ?? null,
+    }, opts.signal);
+    if (opts.signal?.aborted) { opts.toasts?.dismiss(wt); return false; }
+    const restarting = isRec(res) && res['restarting'] === true;
+    if (isRec(res) && res['ok'] === false) {
+      const msg = cleanStr(res['error'], 280) ?? 'Server update failed.';
+      opts.updates.handleEvent('upgrade_failed', { error: msg, logs: res['logs'] });
+      opts.toasts?.settle(wt, { title: 'Server update failed', description: msg, tone: 'danger', durationMs: 5000 });
+      return false;
+    }
+    opts.updates.handleEvent('upgrade_done', { restarting, ...(isRec(res) && Array.isArray(res['logs']) ? { logs: res['logs'] } : {}) });
+    opts.toasts?.settle(wt, restarting
+      ? { title: UPDATE_RECONNECTING_LABEL, tone: 'warn', durationMs: 4000 }
+      : { title: 'Server update complete', tone: 'ok', durationMs: 3000 });
+    return true;
+  } catch (err) {
+    if (opts.signal?.aborted) { opts.toasts?.dismiss(wt); return false; }
+    const info = classifyUpdateError(err, 'Server update failed');
+    if (info.status === 401) {
+      opts.updates.handleEvent('upgrade_failed', { error: 'Authentication required.' });
+      opts.toasts?.dismiss(wt);
+      opts.onAuthRequired?.();
+      return false;
+    }
+    if (info.status === 409) {
+      opts.updates.appendLog(`[staging] ${info.detail}`, 'staging', runId);
+    } else {
+      opts.updates.handleEvent('upgrade_failed', { error: info.detail });
+    }
+    opts.toasts?.settle(wt, { title: info.title, description: info.detail, tone: info.tone, durationMs: 5000 });
+    return false;
+  }
+}
+
+/** Runs the `<imp-confirm-gate>`-gated Tier 2 package update flow (shared by toast & Settings panel). */
+export async function runConfirmedPackageUpdate(opts: {
+  readonly api: Pick<VersionsApi, 'applyPackageUpdate'>;
+  readonly updates: UnifiedUpdateController;
+  readonly pkg: {
+    readonly name: string;
+    readonly label?: string | null;
+    readonly version?: string | null;
+    readonly availableVersion?: string | null;
+    readonly reloadTier?: UpdateInvasivenessTier;
+    readonly summary?: string | null;
+  };
+  readonly approvedBy?: string | null;
+  readonly confirm?: (req: UpdateConfirmRequest) => Promise<boolean>;
+  readonly toasts?: WorkingToastScope;
+  readonly host?: HTMLElement;
+  readonly onAuthRequired?: () => void;
+  readonly signal?: AbortSignal;
+}): Promise<boolean> {
+  if (!opts.api.applyPackageUpdate || opts.signal?.aborted) return false;
+  const tier = opts.pkg.reloadTier ?? 'package_slot_reload';
+  const titleName = opts.pkg.label ?? opts.pkg.name;
+  if (tier !== 'seamless_ui_reload') {
+    const cur = opts.pkg.version ?? 'current';
+    const next = opts.pkg.availableVersion ?? 'latest';
+    const impact = tier === 'invasive_server_restart'
+      ? 'Requires a core rebuild and brief server restart.'
+      : `Drains in-flight calls and hot-reloads only the ${opts.pkg.name} package slot; the server stays up.`;
+    const ok = await (opts.confirm ?? openUpdateConfirmGate)({
+      title: `Update ${titleName}`,
+      description: `Update ${cur} \u2192 ${next}. ${impact}`,
+      confirmLabel: 'Update Package',
+      cancelLabel: 'Cancel',
+      tone: 'warn',
+      ...(opts.host ? { host: opts.host } : {}),
+      ...(opts.signal ? { signal: opts.signal } : {}),
+    });
+    if (!ok || opts.signal?.aborted) return false;
+  }
+  const wt = opts.toasts?.open(`Updating ${titleName}\u2026`) ?? null;
+  try {
+    await opts.api.applyPackageUpdate({
+      name: opts.pkg.name,
+      targetVersion: opts.pkg.availableVersion ?? null,
+      reloadTier: tier,
+      approvedBy: opts.approvedBy ?? null,
+    }, opts.signal);
+    if (opts.signal?.aborted) { opts.toasts?.dismiss(wt); return false; }
+    opts.updates.appendLog(`[complete] Reloaded package ${opts.pkg.name}`, 'complete', null);
+    opts.toasts?.settle(wt, { title: `Updated ${titleName}`, tone: 'ok', durationMs: 3000 });
+    return true;
+  } catch (err) {
+    if (opts.signal?.aborted) { opts.toasts?.dismiss(wt); return false; }
+    const info = classifyUpdateError(err, `Could not update ${titleName}`);
+    if (info.status === 401) { opts.toasts?.dismiss(wt); opts.onAuthRequired?.(); return false; }
+    opts.updates.setError(info.detail);
+    opts.updates.appendLog(`[failed] ${opts.pkg.name}: ${info.detail}`, 'failed', null);
+    opts.toasts?.settle(wt, { title: info.title, description: info.detail, tone: info.tone, durationMs: 5000 });
+    return false;
+  }
+}
+
+interface RowNodes {
+  readonly row: ImpRow;
+  readonly trail: HTMLElement;
+  readonly badge: ImpBadge;
+  link?: HTMLAnchorElement;
+  readonly btn?: ImpButton;
+  pkgBar?: HTMLDivElement;
+  pkgTierBadge?: ImpBadge;
+  pkgUpdateBtn?: ImpButton;
+}
+
+function syncBadge(b: ImpBadge, text: string, tone: BadgeTone, dot: boolean): void {
+  if (b.tone !== tone) b.tone = tone;
+  if (b.dot !== dot) b.dot = dot;
+  setTxt(b, text);
+}
+
+function syncRowText(row: ImpRow, title: string, subtitle: string): void {
+  if (row.title !== title) row.title = title;
+  if (row.subtitle !== subtitle) row.subtitle = subtitle;
+  const subEl = row.querySelector?.<HTMLElement>('[data-part="subtitle"]');
+  if (subEl && subEl.title !== subtitle) subEl.title = subtitle;
+}
+
+function mkRow(doc: Document, opts: { part?: string; badgePart?: string; plugin?: string; btn?: ImpButton }): RowNodes {
+  const row = doc.createElement('imp-row') as ImpRow;
+  row.className = 'imp-wb-ver-row';
+  if (opts.part) row.dataset['part'] = opts.part;
+  if (opts.plugin) row.dataset['plugin'] = opts.plugin;
+  const trail = doc.createElement('div');
+  trail.dataset['slot'] = 'trailing';
+  const badge = doc.createElement('imp-badge') as ImpBadge;
+  badge.size = 'sm';
+  badge.variant = 'soft';
+  if (opts.badgePart) badge.dataset['part'] = opts.badgePart;
+  trail.append(badge);
+  if (opts.btn) trail.append(opts.btn);
+  row.append(trail);
+  return { row, trail, badge, ...(opts.btn ? { btn: opts.btn } : {}) };
+}
+
+function readMeta(doc: Document, name: string): string | null {
+  return str(doc.querySelector?.(`meta[name="${name}"]`)?.getAttribute('content'), 64);
+}
+
+/** Mounts the compact Versions & Updates section into `section`. */
+export function mountVersionsSection(section: HTMLElement, opts: MountVersionsOptions): MountedVersionsSection {
+  const doc = section.ownerDocument;
+  defineBadge();
+  defineButton();
+  defineCallout();
+  defineRow();
+  defineSection();
+  ensureStyles(doc);
+
+  const nowFn = opts.config.now ?? (() => Date.now());
+  const isOwnerNow = (): boolean => (opts.config.isOwner ? opts.config.isOwner() : opts.isOwner ? opts.isOwner() : true);
+  const toasts = opts.toasts ?? createWorkingToasts(doc, opts.signal);
+  const metaBuild = readMeta(doc, 'imp-ui-build-id');
+  const metaManifest = readMeta(doc, 'imp-asset-manifest');
+  const getLoadedUi = (): string | null => opts.config.getLoadedUiVersion?.() ?? metaBuild ?? metaManifest;
+  const updates = opts.config.updates ?? opts.config.getUpdates?.() ?? createUnifiedUpdateController({
+    getLoadedUiBuildId: getLoadedUi,
+    isOffline: opts.isOffline,
+    isOwner: isOwnerNow,
+    isReadOnly: opts.isReadOnly,
+    now: nowFn,
+  });
+
+  const mkBtn = (label: string, variant: ImpButton['variant'], action: string): ImpButton => {
+    const b = doc.createElement('imp-button') as ImpButton;
+    b.size = 'sm';
+    b.variant = variant;
+    b.dataset['action'] = action;
+    b.textContent = label;
+    return b;
+  };
+  const mkBadge = (part?: string): ImpBadge => {
+    const b = doc.createElement('imp-badge') as ImpBadge;
+    b.size = 'sm';
+    b.variant = 'soft';
+    if (part) b.dataset['part'] = part;
+    return b;
+  };
+
+  section.className = 'imp-wb-settings-cat imp-wb-ver';
+  delete section.dataset['category'];
+  section.dataset['part'] = 'versions-updates';
+  section.dataset['sectionId'] = VERSIONS_SECTION_ID;
+  section.dataset['near'] = 'true';
+
+  const head = doc.createElement('div');
+  head.className = 'imp-wb-ver-head';
+  const lastCheckedEl = doc.createElement('span');
+  lastCheckedEl.className = 'imp-wb-ver-checked';
+  lastCheckedEl.dataset['part'] = 'last-checked';
+  lastCheckedEl.hidden = true;
+  const checkBtn = mkBtn('Check Now', 'ghost', 'check-updates');
+  if (!opts.container) {
+    const title = doc.createElement('h2');
+    title.className = 'imp-wb-settings-cat-title';
+    title.textContent = 'Versions & Updates';
+    head.append(title);
+  }
+  head.append(lastCheckedEl, checkBtn);
+
+  // Subtle inline reconnecting pill during server drain/swap/restart (hidden when idle -> 0px CLS).
+  const reconnectPill = doc.createElement('div');
+  reconnectPill.className = 'imp-wb-ver-pill';
+  reconnectPill.dataset['part'] = 'update-reconnecting-pill';
+  reconnectPill.setAttribute('role', 'status');
+  reconnectPill.setAttribute('aria-live', 'polite');
+  reconnectPill.hidden = true;
+  const pillDot = doc.createElement('span');
+  pillDot.className = 'imp-wb-ver-pill-dot';
+  pillDot.setAttribute('aria-hidden', 'true');
+  const pillText = doc.createElement('span');
+  pillText.className = 'imp-wb-ver-pill-text';
+  pillText.textContent = UPDATE_RECONNECTING_LABEL;
+  reconnectPill.append(pillDot, pillText);
+
+  // Automatic LKG rollback alert banner (`attention:update_rolled_back`).
+  const rbBanner = doc.createElement('imp-callout') as ImpCallout;
+  rbBanner.className = 'imp-wb-ver-banner';
+  rbBanner.tone = 'danger';
+  rbBanner.dataset['part'] = 'update-rollback-banner';
+  rbBanner.dataset['attention'] = UPDATE_ROLLED_BACK_ATTENTION;
+  rbBanner.hidden = true;
+  const rbBody = doc.createElement('div');
+  rbBody.className = 'imp-wb-ver-banner-body';
+  const rbMsg = doc.createElement('p');
+  rbMsg.className = 'imp-wb-ver-banner-msg';
+  rbMsg.dataset['part'] = 'update-rollback-message';
+  const rbActs = doc.createElement('div');
+  rbActs.className = 'imp-wb-ver-banner-acts';
+  const rbRetryBtn = mkBtn('Retry', 'secondary', 'retry-server-update');
+  const rbLogsBtn = mkBtn('View Logs', 'ghost', 'view-rollback-logs');
+  const rbDismissBtn = mkBtn('Dismiss', 'ghost', 'dismiss-rollback-alert');
+  rbActs.append(rbRetryBtn, rbLogsBtn, rbDismissBtn);
+  rbBody.append(rbMsg, rbActs);
+  rbBanner.append(rbBody);
+
+  // Prior failed update callout.
+  const errBanner = doc.createElement('imp-callout') as ImpCallout;
+  errBanner.className = 'imp-wb-ver-banner';
+  errBanner.tone = 'danger';
+  errBanner.title = 'Update failed';
+  errBanner.dataset['part'] = 'update-error-banner';
+  errBanner.hidden = true;
+  const errBody = doc.createElement('div');
+  errBody.className = 'imp-wb-ver-banner-body';
+  const errMsgEl = doc.createElement('p');
+  errMsgEl.className = 'imp-wb-ver-banner-msg';
+  errMsgEl.dataset['part'] = 'update-error-message';
+  const errActs = doc.createElement('div');
+  errActs.className = 'imp-wb-ver-banner-acts';
+  const errRetryBtn = mkBtn('Retry', 'secondary', 'retry-failed-update');
+  const errLogsBtn = mkBtn('View Logs', 'ghost', 'view-error-logs');
+  errActs.append(errRetryBtn, errLogsBtn);
+  errBody.append(errMsgEl, errActs);
+  errBanner.append(errBody);
+
+  const reloadBtn = mkBtn('Update UI', 'secondary', 'reload-ui-version');
+  reloadBtn.hidden = true;
+
+  const srv = mkRow(doc, { part: 'version-server', badgePart: 'version-server-badge' });
+
+  // Server action/metadata strip (hidden when no catalog update, apply/rollback action, or logs -> 0px CLS).
+  const srvBar = doc.createElement('div');
+  srvBar.className = 'imp-wb-ver-bar';
+  srvBar.dataset['part'] = 'version-server-actions';
+  srvBar.hidden = true;
+  const srvMeta = doc.createElement('div');
+  srvMeta.className = 'imp-wb-ver-bar-meta';
+  const srvChannelBadge = mkBadge('version-server-channel');
+  const srvInvasiveBadge = mkBadge('version-server-invasiveness');
+  syncBadge(srvInvasiveBadge, 'Restarts server', 'warn', false);
+  const srvNote = doc.createElement('span');
+  srvNote.className = 'imp-wb-ver-note';
+  srvNote.dataset['part'] = 'version-server-note';
+  const srvLink = doc.createElement('a');
+  srvLink.className = 'imp-wb-ver-link';
+  srvLink.dataset['part'] = 'server-release-link';
+  srvLink.target = '_blank';
+  srvLink.rel = 'noopener noreferrer';
+  srvLink.textContent = 'Notes';
+  srvLink.setAttribute('aria-label', 'Server release notes');
+  srvLink.hidden = true;
+  srvMeta.append(srvChannelBadge, srvInvasiveBadge, srvNote);
+  const srvBtns = doc.createElement('div');
+  srvBtns.className = 'imp-wb-ver-bar-btns';
+  const logsToggleBtn = mkBtn('View Logs', 'ghost', 'toggle-update-logs');
+  logsToggleBtn.setAttribute('aria-expanded', 'false');
+  logsToggleBtn.hidden = true;
+  const rollbackBtn = mkBtn('Rollback to LKG', 'secondary', 'rollback-lkg');
+  rollbackBtn.hidden = true;
+  const applySrvBtn = mkBtn('Rebuild & Restart Server', 'primary', 'apply-server-update');
+  applySrvBtn.hidden = true;
+  srvBtns.append(srvLink, logsToggleBtn, rollbackBtn, applySrvBtn);
+  srvBar.append(srvMeta, srvBtns);
+
+  // Live 4-phase progress stepper + collapsible redacted log drawer.
+  const progressDrawer = doc.createElement('div');
+  progressDrawer.className = 'imp-wb-ver-progress';
+  progressDrawer.dataset['part'] = 'update-progress-drawer';
+  progressDrawer.hidden = true;
+  const stepper = doc.createElement('ol');
+  stepper.className = 'imp-wb-ver-stepper';
+  stepper.dataset['part'] = 'update-phase-stepper';
+  stepper.setAttribute('aria-label', 'Update progress');
+  const stepEls = UPDATE_PHASES.map((ph, idx) => {
+    const li = doc.createElement('li');
+    li.className = 'imp-wb-ver-step';
+    li.dataset['phase'] = ph.id;
+    li.dataset['state'] = 'pending';
+    li.textContent = `${idx + 1}. ${ph.label}`;
+    stepper.append(li);
+    return li;
+  });
+  const logOut = doc.createElement('pre');
+  logOut.className = 'imp-wb-ver-logs';
+  logOut.dataset['part'] = 'update-log-output';
+  logOut.setAttribute('role', 'log');
+  logOut.setAttribute('aria-live', 'polite');
+  const logDisc = doc.createElement('imp-section') as ImpSection;
+  logDisc.className = 'imp-wb-ver-log-disc';
+  logDisc.dataset['part'] = 'update-log-disclosure';
+  logDisc.title = 'Update logs (0)';
+  logDisc.append(logOut);
+  progressDrawer.append(stepper, logDisc);
+
+  const ui = mkRow(doc, { part: 'version-ui', badgePart: 'version-ui-badge', btn: reloadBtn });
+  const updList = doc.createElement('div');
+  updList.className = 'imp-wb-ver-updates';
+  updList.dataset['part'] = 'version-plugin-updates';
+  updList.hidden = true;
+
+  const othList = doc.createElement('div');
+  othList.className = 'imp-wb-ver-others';
+  othList.dataset['part'] = 'version-plugins-list';
+  const disc = doc.createElement('imp-section') as ImpSection;
+  disc.className = 'imp-wb-ver-disc';
+  disc.dataset['part'] = 'version-plugins-disclosure';
+  disc.lazy = true;
+  disc.sticky = true;
+  const discBadge = mkBadge('version-plugins-badge');
+  discBadge.dataset['slot'] = 'actions';
+  disc.append(discBadge);
+
+  const list = doc.createElement('div');
+  list.className = 'imp-wb-ver-list';
+  list.append(srv.row, srvBar, progressDrawer, ui.row, updList, disc);
+  (opts.container ?? section).replaceChildren(head, reconnectPill, rbBanner, errBanner, list);
+
+  let snapshot = parseVersionPayload(opts.config.peekCached?.());
+  let hasLive = false;
+  let loadError = false;
+  let authCleared = false;
+  let checking = false;
+  let reloading = false;
+  let applyingServer = false;
+  let rollingBack = false;
+  const applyingPkgs = new Set<string>();
+  let userDiscOpen = false;
+  let discMounted = false;
+  let logsOpen = false;
+  let lastHidden = section.hidden;
+  let lastOther: readonly PluginVersionEntry[] = [];
+  let inflight: Promise<number | null> | null = null;
+  let fetchGen = 0;
+  const updRows = new Map<string, RowNodes>();
+  const othRows = new Map<string, RowNodes>();
+
+  const effectiveSnapshot = (): VersionSnapshot | null => {
+    const us = updates.state.peek();
+    return mergeCatalogIntoSnapshot(snapshot, us.catalog ?? snapshot?.catalog ?? null);
+  };
+
+  const syncPluginList = (
+    host: HTMLElement,
+    pool: Map<string, RowNodes>,
+    items: readonly PluginVersionEntry[],
+    allowActions: boolean,
+    canMutate: boolean,
+    off: boolean,
+  ): void => {
+    const keep = new Set<string>();
+    const ordered: HTMLElement[] = [];
+    for (const p of items) {
+      keep.add(p.name);
+      let n = pool.get(p.name);
+      if (!n) {
+        n = mkRow(doc, { plugin: p.name });
+        pool.set(p.name, n);
+      }
+      n.row.dataset['enabled'] = p.enabled ? 'true' : 'false';
+      n.row.dataset['status'] = p.status;
+      let sub = p.version ?? MISSING_VALUE;
+      if (p.updateAvailable && p.availableVersion) sub = `${sub} \u2192 ${p.availableVersion}`;
+      if (p.summary) sub = `${sub} \u00b7 ${p.summary}`;
+      syncRowText(n.row, p.label ?? p.name, sub);
+      const spec = p.enabled ? badgeForState(p.status, 'Installed') : { badge: 'Disabled', tone: 'neutral' as BadgeTone, dot: false };
+      syncBadge(n.badge, spec.badge, spec.tone, spec.dot);
+      if (p.releaseUrl) {
+        if (!n.link) {
+          const a = doc.createElement('a');
+          a.className = 'imp-wb-ver-link';
+          a.dataset['part'] = 'release-link';
+          a.target = '_blank';
+          a.rel = 'noopener noreferrer';
+          a.textContent = 'Notes';
+          n.trail.append(a);
+          n.link = a;
+        }
+        if (n.link.href !== p.releaseUrl) n.link.href = p.releaseUrl;
+        n.link.setAttribute('aria-label', `${p.label ?? p.name} release notes`);
+      } else if (n.link) {
+        n.link.remove();
+        delete n.link;
+      }
+      ordered.push(n.row);
+
+      const showPkgBtn = allowActions && p.enabled && p.updateAvailable && canMutate && Boolean(opts.api.applyPackageUpdate);
+      const showPkgBar = allowActions && p.enabled && p.updateAvailable && (showPkgBtn || p.reloadTier !== undefined);
+      if (showPkgBar) {
+        if (!n.pkgBar) {
+          const bar = doc.createElement('div');
+          bar.className = 'imp-wb-ver-bar';
+          bar.dataset['part'] = 'package-update-actions';
+          bar.dataset['package'] = p.name;
+          const meta = doc.createElement('div');
+          meta.className = 'imp-wb-ver-bar-meta';
+          const tb = mkBadge('package-reload-tier');
+          meta.append(tb);
+          const btns = doc.createElement('div');
+          btns.className = 'imp-wb-ver-bar-btns';
+          const ub = mkBtn('Update Package', 'secondary', 'update-package');
+          ub.dataset['package'] = p.name;
+          const pkgName = p.name;
+          ub.addEventListener('click', () => { void applyPackageUpdate(pkgName); }, { signal: opts.signal });
+          btns.append(ub);
+          bar.append(meta, btns);
+          n.pkgBar = bar;
+          n.pkgTierBadge = tb;
+          n.pkgUpdateBtn = ub;
+        }
+        const tier = p.reloadTier ?? 'package_slot_reload';
+        syncBadge(
+          n.pkgTierBadge!,
+          formatReloadTierLabel(tier),
+          tier === 'invasive_server_restart' ? 'warn' : 'neutral',
+          false,
+        );
+        const busy = applyingPkgs.has(p.name);
+        n.pkgUpdateBtn!.hidden = !showPkgBtn;
+        n.pkgUpdateBtn!.disabled = off || busy;
+        n.pkgUpdateBtn!.title = off ? OFFLINE_MSG : '';
+        if (busy) n.pkgUpdateBtn!.setAttribute('aria-busy', 'true');
+        else n.pkgUpdateBtn!.removeAttribute('aria-busy');
+        ordered.push(n.pkgBar);
+      } else if (n.pkgBar) {
+        n.pkgBar.remove();
+      }
+    }
+    for (const [k, n] of pool) {
+      if (!keep.has(k)) { n.row.remove(); n.pkgBar?.remove(); pool.delete(k); }
+    }
+    for (let i = 0; i < ordered.length; i++) {
+      const r = ordered[i]!;
+      if (host.children[i] !== r) host.insertBefore(r, host.children[i] ?? null);
+    }
+  };
+
+  disc.renderBody = () => {
+    discMounted = true;
+    syncPluginList(othList, othRows, lastOther, false, false, opts.isOffline());
+    return othList;
+  };
+  disc.addEventListener('imp-open-change', (ev: Event) => {
+    const open = (ev as CustomEvent<{ open?: boolean }>).detail?.open;
+    if (typeof open === 'boolean') userDiscOpen = open;
+  }, { signal: opts.signal });
+  logDisc.addEventListener('imp-open-change', (ev: Event) => {
+    const open = (ev as CustomEvent<{ open?: boolean }>).detail?.open;
+    if (typeof open === 'boolean') {
+      logsOpen = open;
+      logsToggleBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+      setTxt(logsToggleBtn, open ? 'Hide Logs' : 'View Logs');
+    }
+  }, { signal: opts.signal });
+
+  const project = (): VersionsView => {
+    const sw = opts.config.swState?.peek();
+    const ios = opts.config.iosShellState?.peek();
+    const us = updates.state.peek();
+    const effSnap = effectiveSnapshot();
+    return computeVersionsView({
+      snapshot: effSnap,
+      snapshotLive: hasLive || us.catalog !== null,
+      loadedUiVersion: getLoadedUi(),
+      loadedManifestHash: opts.config.loadedManifestHash ?? metaManifest,
+      updateAvailable: opts.config.updateAvailable?.peek() ?? us.uiBuildId ?? null,
+      swReadyVersion: opts.config.getStagedUiVersion?.() ?? (sw?.phase === 'ready' ? sw.uiVersion : null),
+      iosReadyVersion: ios?.phase === 'ready' ? ios.warmedUiVersion : null,
+      offline: opts.isOffline(),
+      loadError,
+      readOnly: opts.isReadOnly(),
+    });
+  };
+
+  let lastSumKey = '';
+  const emitSummary = (view: VersionsView): void => {
+    if (!opts.onSummaryChange) return;
+    const plugins = view.updatedPlugins.length + view.otherPlugins.length;
+    const k = `${view.loaded ? 1 : 0}:${view.totalUpdates}:${plugins}`;
+    if (k === lastSumKey) return;
+    lastSumKey = k;
+    opts.onSummaryChange({ loaded: view.loaded, totalUpdates: view.totalUpdates, plugins });
+  };
+
+  const sync = (): void => {
+    if (opts.signal.aborted) return;
+    const off = opts.isOffline();
+    const us = updates.state.peek();
+    const effSnap = effectiveSnapshot();
+    const cat = effSnap?.catalog ?? null;
+    const su = effSnap?.serverUpdate ?? null;
+    const view = project();
+    const canMutate = isOwnerNow() && !view.readOnly;
+    const { query, modifiedOnly, section: secFilter } = opts.getFilter();
+    const f = filterVersionsView(view, query, modifiedOnly, secFilter);
+    section.hidden = !f.visible;
+    section.dataset['readOnly'] = view.readOnly ? 'true' : 'false';
+    emitSummary(view);
+    if (section.hidden !== lastHidden) {
+      lastHidden = section.hidden;
+      opts.onVisibilityChange?.();
+    }
+    if (!f.visible || (opts.isExpanded && !opts.isExpanded())) return;
+
+    const checkedAt = effSnap?.checkedAtMs ?? null;
+    if (checkedAt !== null) {
+      const rel = formatRelativeTime(checkedAt, { now: nowFn(), style: 'short' });
+      setTxt(lastCheckedEl, `Last checked: ${rel && rel !== MISSING_VALUE ? rel : 'just now'}`);
+      lastCheckedEl.hidden = false;
+    } else {
+      lastCheckedEl.hidden = true;
+    }
+
+    checkBtn.disabled = off || checking;
+    if (checking) checkBtn.setAttribute('aria-busy', 'true');
+    else checkBtn.removeAttribute('aria-busy');
+    checkBtn.title = off ? OFFLINE_MSG : view.readOnly ? 'Read-only device: refreshes live UI and cached server versions.' : '';
+    if (view.readOnly) checkBtn.setAttribute('aria-label', 'Check Now (read-only refresh)');
+    else checkBtn.removeAttribute('aria-label');
+
+    reconnectPill.hidden = !us.reconnecting;
+
+    const mode: UpdateSourceMode = cat?.mode ?? (su?.channel === 'release' || su?.channel === 'github' ? 'release_artifact' : 'source_checkout');
+    const canApplySrv = Boolean(canMutate && su?.canApply && opts.api.applyServerUpdate && !us.running);
+    const showApplySrv = Boolean(canApplySrv && su?.status === 'update_available');
+    const curSlot = us.currentSlot ?? effSnap?.currentSlot ?? null;
+    const lkgSlot = us.lkgSlot ?? effSnap?.lkgSlot ?? null;
+    const rollbackTarget = lkgSlot && lkgSlot !== curSlot ? lkgSlot : null;
+    const showRollback = Boolean(canMutate && rollbackTarget && !us.running);
+    const hasLogs = us.logs.length > 0;
+
+    // Rollback alert banner (`attention:update_rolled_back`).
+    const rb = us.rollbackAlert;
+    rbBanner.hidden = !rb;
+    if (rb) {
+      if (rbBanner.title !== rb.title) rbBanner.title = rb.title;
+      const parts: string[] = [];
+      if (rb.failedSlot && rb.restoredSlot) parts.push(`Restored ${rb.restoredSlot} after ${rb.failedSlot} failed.`);
+      else if (rb.restoredSlot) parts.push(`Restored ${rb.restoredSlot}.`);
+      parts.push(rb.reason);
+      if (rb.quarantined) parts.push('Failed slot quarantined.');
+      setTxt(rbMsg, parts.join(' '));
+      rbRetryBtn.hidden = !canApplySrv;
+      rbRetryBtn.disabled = off || applyingServer;
+      rbLogsBtn.hidden = !hasLogs;
+    }
+
+    // Failure callout (distinct from rollback banner).
+    const showErr = Boolean(us.lastError && !us.running && !rb);
+    errBanner.hidden = !showErr;
+    if (showErr && us.lastError) {
+      setTxt(errMsgEl, us.lastError);
+      errRetryBtn.hidden = !canApplySrv;
+      errRetryBtn.disabled = off || applyingServer;
+      errLogsBtn.hidden = !hasLogs;
+    }
+
+    srv.row.hidden = !f.showServer;
+    const srvStatus: VersionRowStatus = us.running && !off ? 'updating' : view.server.status;
+    srv.row.dataset['status'] = srvStatus;
+    syncRowText(srv.row, 'Server', view.server.subtitle);
+    if (us.running && !off) syncBadge(srv.badge, 'Updating', 'info', true);
+    else syncBadge(srv.badge, view.server.badge, view.server.tone, view.server.dot);
+
+    const showSrvCatalogMeta = Boolean(cat && (su?.status === 'update_available' || us.running));
+    const showLogsBtn = us.running || hasLogs;
+    const showSrvBar = f.showServer && (showApplySrv || showRollback || showSrvCatalogMeta || showLogsBtn);
+    srvBar.hidden = !showSrvBar;
+    if (showSrvBar) {
+      srvChannelBadge.hidden = !cat;
+      if (cat) syncBadge(srvChannelBadge, cat.mode === 'release_artifact' ? 'GitHub Release' : 'Git Source', 'neutral', false);
+      srvInvasiveBadge.hidden = su?.status !== 'update_available';
+      const notes: string[] = [];
+      if (su?.status === 'update_available' && typeof su.activeTurns === 'number' && su.activeTurns > 0) {
+        notes.push(`${su.activeTurns} active turn${su.activeTurns === 1 ? '' : 's'}`);
+      }
+      if (rollbackTarget) notes.push(`LKG: ${rollbackTarget}`);
+      if (!canMutate && su?.status === 'update_available') notes.push('Owner required to apply');
+      else if (su?.disabledReason && su.status === 'update_available' && !su.canApply) notes.push(su.disabledReason);
+      setTxt(srvNote, notes.join(' \u00b7 '));
+      srvNote.hidden = notes.length === 0;
+      const href = safeReleaseUrl(su?.releaseUrl);
+      srvLink.hidden = !href;
+      if (href && srvLink.href !== href) srvLink.href = href;
+
+      setTxt(applySrvBtn, serverUpdateActionLabel(mode));
+      applySrvBtn.hidden = !showApplySrv;
+      applySrvBtn.disabled = off || applyingServer || rollingBack;
+      applySrvBtn.title = off ? OFFLINE_MSG : '';
+      if (applyingServer) applySrvBtn.setAttribute('aria-busy', 'true');
+      else applySrvBtn.removeAttribute('aria-busy');
+
+      rollbackBtn.hidden = !showRollback;
+      rollbackBtn.disabled = off || rollingBack || applyingServer;
+      rollbackBtn.title = off ? OFFLINE_MSG : rollbackTarget ? `Restore last-known-good slot ${rollbackTarget}` : '';
+      if (rollbackTarget) rollbackBtn.dataset['targetSlot'] = rollbackTarget;
+      else delete rollbackBtn.dataset['targetSlot'];
+      if (rollingBack) rollbackBtn.setAttribute('aria-busy', 'true');
+      else rollbackBtn.removeAttribute('aria-busy');
+
+      logsToggleBtn.hidden = !showLogsBtn;
+      logsToggleBtn.setAttribute('aria-expanded', logsOpen ? 'true' : 'false');
+      setTxt(logsToggleBtn, logsOpen ? 'Hide Logs' : 'View Logs');
+    }
+
+    const showProgress = f.showServer && (us.running || logsOpen);
+    progressDrawer.hidden = !showProgress;
+    if (showProgress) {
+      const activeIdx = us.phase ? UPDATE_PHASES.findIndex((p) => p.id === us.phase) : -1;
+      for (let i = 0; i < stepEls.length; i++) {
+        const li = stepEls[i]!;
+        let st: 'pending' | 'active' | 'done' | 'error' = 'pending';
+        if (us.stage === 'complete') st = 'done';
+        else if (us.stage === 'failed') st = i < activeIdx ? 'done' : (i === activeIdx || (activeIdx < 0 && i === 0)) ? 'error' : 'pending';
+        else if (activeIdx >= 0) st = i < activeIdx ? 'done' : i === activeIdx ? 'active' : 'pending';
+        li.dataset['state'] = st;
+        if (st === 'active') li.setAttribute('aria-current', 'step');
+        else li.removeAttribute('aria-current');
+      }
+      const logTitle = `Update logs (${us.logs.length})`;
+      if (logDisc.title !== logTitle) logDisc.title = logTitle;
+      if (logDisc.open !== logsOpen) logDisc.open = logsOpen;
+      setTxt(logOut, us.logs.length ? us.logs.map((l) => l.message).join('\n') : 'No log output yet.');
+    }
+
+    ui.row.hidden = !f.showUi;
+    ui.row.dataset['status'] = view.ui.status;
+    syncRowText(ui.row, 'UI', view.ui.subtitle);
+    syncBadge(ui.badge, view.ui.badge, view.ui.tone, view.ui.dot);
+    reloadBtn.hidden = !view.ui.canReload;
+    reloadBtn.disabled = !view.ui.reloadEnabled || reloading;
+    reloadBtn.title = !view.ui.reloadEnabled && off ? (view.ui.staged ? 'Staged; reconnect to reload' : OFFLINE_MSG) : '';
+    if (reloading) reloadBtn.setAttribute('aria-busy', 'true');
+    else reloadBtn.removeAttribute('aria-busy');
+
+    const showUpd = f.showPlugins && f.updatedPlugins.length > 0;
+    updList.hidden = !showUpd;
+    syncPluginList(updList, updRows, showUpd ? f.updatedPlugins : [], true, canMutate, off);
+
+    lastOther = f.otherPlugins;
+    const showDisc = f.showPlugins && (f.otherPlugins.length > 0 || !showUpd);
+    disc.hidden = !showDisc;
+    if (showDisc) {
+      const n = f.otherPlugins.length;
+      const u = f.updatedPlugins.length;
+      const nextTitle = !view.loaded ? 'Plugins' : u > 0 ? `Other plugins (${n})` : `Plugins (${n})`;
+      if (disc.title !== nextTitle) disc.title = nextTitle;
+      disc.disabled = n === 0;
+      if (!view.loaded) syncBadge(discBadge, off ? 'Offline' : MISSING_VALUE, 'neutral', false);
+      else if (u > 0) syncBadge(discBadge, `${u} update${u === 1 ? '' : 's'} above`, 'warn', true);
+      else if (n === 0) syncBadge(discBadge, 'None', 'neutral', false);
+      else {
+        const allOk = f.otherPlugins.every((p) => !p.enabled || p.status === 'up_to_date') && f.otherPlugins.some((p) => p.enabled);
+        syncBadge(discBadge, allOk ? 'Up to date' : `${n} installed`, allOk ? 'ok' : 'neutral', allOk);
+      }
+      const wantOpen = n > 0 && (userDiscOpen || f.autoExpandPlugins);
+      if (disc.open !== wantOpen) {
+        disc.open = wantOpen;
+        if (typeof CustomEvent === 'function' && typeof list.dispatchEvent === 'function') {
+          list.dispatchEvent(new CustomEvent('imp-open-change', { bubbles: true, detail: { open: wantOpen } }));
+        }
+      }
+      if (discMounted) syncPluginList(othList, othRows, lastOther, false, false, off);
+    }
+
+    let seenFirst = false;
+    const mark = (el: HTMLElement, vis: boolean): void => {
+      if (vis && !seenFirst) { el.dataset['first'] = '1'; seenFirst = true; }
+      else delete el.dataset['first'];
+    };
+    mark(srv.row, f.showServer);
+    mark(ui.row, f.showUi);
+    for (const ch of Array.from(updList.children)) mark(ch as HTMLElement, showUpd);
+    mark(disc, showDisc);
+  };
+
+  const ingestRichPayload = (raw: unknown): void => {
+    if (!isRec(raw)) return;
+    const slots = readSlotsFromPayload(raw);
+    if (slots.hasAny) updates.setSlots({ currentSlot: slots.currentSlot, lkgSlot: slots.lkgSlot });
+    if (isRec(raw['maintenance'])) updates.handleMaintenance(raw['maintenance']);
+    if (isRec(raw['rollback_alert'])) updates.handleRollbackAlert(raw['rollback_alert']);
+    if (isRec(raw['catalog'])) updates.applyCatalog(raw['catalog']);
+  };
+
+  const fetchOnce = (force = false): Promise<number | null> => {
+    if (opts.signal.aborted) return Promise.resolve(0);
+    if (inflight && !force) return inflight;
+    if (opts.isOffline()) { sync(); return Promise.resolve(0); }
+    const gen = ++fetchGen;
+    const run = (async (): Promise<number | null> => {
+      try {
+        const raw = await opts.api.getVersion(opts.signal);
+        if (opts.signal.aborted || gen !== fetchGen) return 0;
+        const parsed = parseVersionPayload(raw);
+        if (!parsed) { loadError = true; return 500; }
+        snapshot = parsed;
+        hasLive = true;
+        loadError = false;
+        authCleared = false;
+        ingestRichPayload(raw);
+        opts.config.onVersionPayload?.(raw);
+        opts.config.writeCached?.(raw);
+        return null;
+      } catch (err) {
+        if (opts.signal.aborted || gen !== fetchGen) return 0;
+        const st = errStatus(err);
+        if (st === 401) { snapshot = null; hasLive = false; authCleared = true; opts.config.onAuthRequired?.(); return 401; }
+        if (!opts.isOffline()) loadError = true;
+        return st ?? 500;
+      } finally {
+        if (gen === fetchGen) {
+          inflight = null;
+          sync();
+        }
+      }
+    })();
+    inflight = run;
+    return run;
+  };
+
+  const check = async (): Promise<void> => {
+    if (checking || opts.signal.aborted) return;
+    if (opts.isOffline()) {
+      toasts.emit({ title: OFFLINE_MSG, tone: 'warn', durationMs: 2600 });
+      return;
+    }
+    checking = true;
+    sync();
+    const wt = toasts.open('Checking for updates\u2026');
+    const effBefore = effectiveSnapshot();
+    let ro = opts.isReadOnly() || effBefore?.readOnly === true;
+    let checkErr: number | null = null;
+    try {
+      if (!ro && effBefore?.serverUpdate?.canCheck && opts.api.checkUpdates) {
+        try {
+          const res = await opts.api.checkUpdates(opts.signal);
+          if (!opts.signal.aborted) ingestRichPayload(res);
+        } catch (err) {
+          const st = errStatus(err);
+          if (st === 403) ro = true;
+          else if (st === 401) { snapshot = null; hasLive = false; authCleared = true; opts.config.onAuthRequired?.(); checkErr = 401; }
+          else checkErr = st ?? 500;
+        }
+      }
+      const getErr = checkErr === 401 || opts.signal.aborted ? checkErr : await fetchOnce(true);
+      if (opts.signal.aborted || checkErr === 401 || getErr === 401) {
+        toasts.dismiss(wt);
+        return;
+      }
+      if (getErr !== null || checkErr !== null) {
+        toasts.settle(wt, { title: 'Could not check for updates', tone: 'danger', durationMs: 4500 });
+        return;
+      }
+      const view = project();
+      const effAfter = effectiveSnapshot();
+      const roDesc = (ro || view.readOnly) && effAfter?.serverUpdate ? 'Read-only device; skipped upstream server check.' : undefined;
+      if (view.totalUpdates > 0) {
+        const n = view.totalUpdates;
+        toasts.settle(wt, { title: `${n} update${n === 1 ? '' : 's'} available`, ...(roDesc ? { description: roDesc } : {}), tone: 'warn', durationMs: 4000 });
+      } else if (view.server.status === 'error') {
+        toasts.settle(wt, { title: 'Server update check failed', tone: 'warn', durationMs: 4000 });
+      } else {
+        const uncfg = view.server.status === 'unconfigured';
+        const desc = roDesc ?? (uncfg ? 'No server update checker configured.' : undefined);
+        toasts.settle(wt, { title: uncfg ? 'UI is up to date' : 'Everything is up to date', ...(desc ? { description: desc } : {}), tone: 'ok', durationMs: 2800 });
+      }
+    } finally {
+      checking = false;
+      sync();
+    }
+  };
+
+  const applyServerUpdate = async (): Promise<boolean> => {
+    if (applyingServer || rollingBack || opts.signal.aborted) return false;
+    if (opts.isOffline()) { toasts.emit({ title: OFFLINE_MSG, tone: 'warn', durationMs: 2600 }); return false; }
+    const eff = effectiveSnapshot();
+    const su = eff?.serverUpdate;
+    if (!su || !su.canApply || !isOwnerNow() || opts.isReadOnly() || eff?.readOnly || !opts.api.applyServerUpdate) return false;
+    const mode: UpdateSourceMode = eff?.catalog?.mode ?? (su.channel === 'release' || su.channel === 'github' ? 'release_artifact' : 'source_checkout');
+    applyingServer = true;
+    sync();
+    try {
+      const ok = await runConfirmedServerUpdate({
+        api: opts.api,
+        updates,
+        mode,
+        server: {
+          currentVersion: su.currentVersion ?? eff?.serverVersion ?? null,
+          currentRev: su.currentRev ?? null,
+          availableVersion: su.availableVersion,
+          availableRev: su.availableRev ?? null,
+          sourceKind: su.sourceKind ?? null,
+          summary: su.summary,
+          releaseUrl: su.releaseUrl ?? null,
+          activeTurns: su.activeTurns ?? 0,
+        },
+        approvedBy: opts.config.getApprovedBy?.() ?? null,
+        ...(opts.config.confirm ? { confirm: opts.config.confirm } : {}),
+        toasts,
+        ...(doc.body ? { host: doc.body } : {}),
+        ...(opts.config.onAuthRequired ? { onAuthRequired: opts.config.onAuthRequired } : {}),
+        signal: opts.signal,
+      });
+      if (ok && !updates.state.peek().reconnecting && !opts.signal.aborted) void fetchOnce(true);
+      return ok;
+    } finally {
+      applyingServer = false;
+      sync();
+    }
+  };
+
+  const applyPackageUpdate = async (name: string): Promise<boolean> => {
+    if (applyingPkgs.has(name) || opts.signal.aborted) return false;
+    if (opts.isOffline()) { toasts.emit({ title: OFFLINE_MSG, tone: 'warn', durationMs: 2600 }); return false; }
+    const eff = effectiveSnapshot();
+    const pkg = eff?.plugins.find((p) => p.name === name && p.enabled && p.updateAvailable);
+    if (!pkg || !isOwnerNow() || opts.isReadOnly() || eff?.readOnly || !opts.api.applyPackageUpdate) return false;
+    applyingPkgs.add(name);
+    sync();
+    try {
+      const ok = await runConfirmedPackageUpdate({
+        api: opts.api,
+        updates,
+        pkg,
+        approvedBy: opts.config.getApprovedBy?.() ?? null,
+        ...(opts.config.confirm ? { confirm: opts.config.confirm } : {}),
+        toasts,
+        ...(doc.body ? { host: doc.body } : {}),
+        ...(opts.config.onAuthRequired ? { onAuthRequired: opts.config.onAuthRequired } : {}),
+        signal: opts.signal,
+      });
+      if (ok && !opts.signal.aborted) void fetchOnce(true);
+      return ok;
+    } finally {
+      applyingPkgs.delete(name);
+      sync();
+    }
+  };
+
+  const rollbackToLkg = async (): Promise<boolean> => {
+    if (rollingBack || applyingServer || opts.signal.aborted) return false;
+    if (opts.isOffline()) { toasts.emit({ title: OFFLINE_MSG, tone: 'warn', durationMs: 2600 }); return false; }
+    const us = updates.state.peek();
+    const eff = effectiveSnapshot();
+    const curSlot = us.currentSlot ?? eff?.currentSlot ?? null;
+    const lkgSlot = us.lkgSlot ?? eff?.lkgSlot ?? null;
+    const targetSlot = lkgSlot && lkgSlot !== curSlot ? lkgSlot : null;
+    if (!targetSlot || !isOwnerNow() || opts.isReadOnly() || eff?.readOnly) return false;
+    rollingBack = true;
+    sync();
+    try {
+      const ok = await (opts.config.confirm ?? openUpdateConfirmGate)({
+        title: 'Rollback to LKG',
+        description: `Restore last-known-good slot ${targetSlot}${curSlot ? ` (replacing ${curSlot})` : ''}. Active turns pause briefly while the server restarts.`,
+        confirmLabel: 'Rollback to LKG',
+        cancelLabel: 'Cancel',
+        tone: 'danger',
+        ...(doc.body ? { host: doc.body } : {}),
+        signal: opts.signal,
+      });
+      if (!ok || opts.signal.aborted) return false;
+      if (!opts.api.rollbackToLkg) {
+        updates.setError(ROLLBACK_CLI_HINT);
+        toasts.emit({ title: 'Manual rollback required', description: ROLLBACK_CLI_HINT, tone: 'warn', durationMs: 5000 });
+        return false;
+      }
+      const wt = toasts.open(`Rolling back to ${targetSlot}\u2026`);
+      updates.handleStageEvent({ run_id: `rb-${Date.now()}`, stage: 'rolling_back', slot_id: targetSlot, message: `Rolling back to LKG slot ${targetSlot}` });
+      try {
+        const res = await opts.api.rollbackToLkg({ targetSlot, approvedBy: opts.config.getApprovedBy?.() ?? null }, opts.signal);
+        if (opts.signal.aborted) { toasts.dismiss(wt); return false; }
+        const restarting = isRec(res) && res['restarting'] === true;
+        updates.handleEvent('upgrade_done', { restarting });
+        toasts.settle(wt, restarting
+          ? { title: UPDATE_RECONNECTING_LABEL, tone: 'warn', durationMs: 4000 }
+          : { title: `Rolled back to ${targetSlot}`, tone: 'ok', durationMs: 3500 });
+        if (!restarting) void fetchOnce(true);
+        return true;
+      } catch (err) {
+        if (opts.signal.aborted) { toasts.dismiss(wt); return false; }
+        const info = classifyUpdateError(err, 'Rollback failed');
+        if (info.status === 401) {
+          updates.handleEvent('upgrade_failed', { error: 'Authentication required.' });
+          toasts.dismiss(wt);
+          opts.config.onAuthRequired?.();
+          return false;
+        }
+        updates.handleEvent('upgrade_failed', { error: info.detail });
+        toasts.settle(wt, { title: info.title, description: info.detail, tone: info.tone, durationMs: 5000 });
+        return false;
+      }
+    } finally {
+      rollingBack = false;
+      sync();
+    }
+  };
+
+  const openLogs = (open = true): void => {
+    logsOpen = open;
+    sync();
+  };
+
+  checkBtn.addEventListener('click', () => { void check(); }, { signal: opts.signal });
+  applySrvBtn.addEventListener('click', () => { void applyServerUpdate(); }, { signal: opts.signal });
+  rbRetryBtn.addEventListener('click', () => { void applyServerUpdate(); }, { signal: opts.signal });
+  errRetryBtn.addEventListener('click', () => { void applyServerUpdate(); }, { signal: opts.signal });
+  rollbackBtn.addEventListener('click', () => { void rollbackToLkg(); }, { signal: opts.signal });
+  logsToggleBtn.addEventListener('click', () => { openLogs(!logsOpen); }, { signal: opts.signal });
+  rbLogsBtn.addEventListener('click', () => { openLogs(true); }, { signal: opts.signal });
+  errLogsBtn.addEventListener('click', () => { openLogs(true); }, { signal: opts.signal });
+  rbDismissBtn.addEventListener('click', () => { updates.dismissRollbackAlert(); }, { signal: opts.signal });
+  reloadBtn.addEventListener('click', () => {
+    if (reloading || opts.signal.aborted || !project().ui.reloadEnabled) return;
+    reloading = true;
+    sync();
+    const wt = toasts.open('Reloading UI\u2026');
+    const doReload = opts.config.reloadUi ?? (async () => { doc.defaultView?.location.reload(); });
+    void doReload().then(
+      (ok) => {
+        reloading = false;
+        if (ok === false) toasts.settle(wt, { title: OFFLINE_MSG, tone: 'warn', durationMs: 2600 });
+        else toasts.dismiss(wt);
+        sync();
+      },
+      () => { reloading = false; toasts.settle(wt, { title: 'Could not reload UI', tone: 'danger', durationMs: 4500 }); sync(); },
+    );
+  }, { signal: opts.signal });
+
+  let booted = false;
+  const stopSig = effect(() => {
+    void opts.config.updateAvailable?.value;
+    void opts.config.swState?.value;
+    void opts.config.iosShellState?.value;
+    void updates.state.value;
+    if (!booted) { booted = true; return; }
+    untrack(sync);
+  });
+  opts.signal.addEventListener('abort', () => { stopSig(); }, { once: true });
+
+  sync();
+  if (!snapshot && opts.config.readCached) {
+    void opts.config.readCached().then((raw) => {
+      if (opts.signal.aborted || hasLive || snapshot || authCleared) return;
+      const parsed = parseVersionPayload(raw);
+      if (parsed) { snapshot = parsed; sync(); }
+    }).catch(() => undefined);
+  }
+  if (!opts.isOffline()) void fetchOnce(false);
+
+  return {
+    sync,
+    refresh: async (force) => { await fetchOnce(force); },
+    check,
+    applyServerUpdate,
+    applyPackageUpdate,
+    rollbackToLkg,
+    openLogs,
+    updates,
+  };
+}

@@ -107,9 +107,46 @@ const M = Math, mx = M.max, mn = M.min, abs = M.abs, rd = M.round, F = Number.is
   },
   HAP: Record<'selection' | 'threshold' | 'confirm', number | number[]> = { selection: 6, threshold: 10, confirm: [8, 24, 12] },
   now = (): number => globalThis.performance?.now() ?? Date.now(),
-  rSc = (el: Element | null, w: Window): number | null => {
-    let s = el ? ((el instanceof HTMLElement && el.style.getPropertyValue(MS)) || w.getComputedStyle(el).getPropertyValue(MS)).trim() : '';
+  isRed = (v: string | null | undefined): boolean => v === 'reduce' || v === 'reduced' || v === NO,
+  pSc = (v: string | null | undefined): number | null => {
+    let s = v?.trim() ?? '';
     return s && F(+s) ? cl(+s, 0, 10) : N;
+  },
+  rInl = (el: { style?: CSSStyleDeclaration | null } | Element | null | undefined): number | null => {
+    let st = (el as { style?: CSSStyleDeclaration | null } | null)?.style;
+    return st && isF(st.getPropertyValue) ? pSc(st.getPropertyValue(MS)) : N;
+  },
+  rSh = (d: Document | null | undefined): number | null => {
+    let shs = d?.adoptedStyleSheets;
+    if (!shs?.length) return N;
+    for (let i = shs.length - 1; i >= 0; i--) {
+      let sh = shs[i];
+      if (!sh || sh.disabled) continue;
+      let rs: CSSRuleList | undefined;
+      try { rs = sh.cssRules; } catch { continue; }
+      if (!rs?.length) continue;
+      for (let j = rs.length - 1; j >= 0; j--) {
+        let ru = rs[j] as { selectorText?: string; style?: CSSStyleDeclaration } | undefined;
+        if (!ru?.selectorText || !/(?:^|,)\s*(?::root|html)\s*(?:,|$)/.test(ru.selectorText)) continue;
+        let v = rInl(ru);
+        if (v !== N) return v;
+      }
+    }
+    return N;
+  },
+  rSc = (r: Element | null | undefined, de: Element | null, d: Document | null | undefined): number | null => {
+    for (let cur: Element | null = r ?? N; cur && cur !== de;) {
+      let v = rInl(cur);
+      if (v !== N) return v;
+      let next: Element | null = cur.parentElement ?? N;
+      if (!next && isF(cur.getRootNode)) {
+        let rn = cur.getRootNode() as { host?: Element | null } | null;
+        if (rn && rn !== d && rn.host && rn.host !== cur) next = rn.host;
+      }
+      cur = next;
+    }
+    if (isRed(de?.getAttribute?.(DM))) return 0;
+    return rInl(de) ?? rSh(d);
   },
   raf = (cb: (t: number) => void): (() => void) => {
     if (isF(globalThis.requestAnimationFrame)) { let i = requestAnimationFrame(cb); return () => cancelAnimationFrame(i); }
@@ -165,11 +202,11 @@ export function getMotionScale(r?: Element | null): number {
   let d = r?.ownerDocument ?? globalThis.document,
     de = d?.documentElement ?? N,
     dm = (r?.closest?.(`[${DM}]`) ?? r ?? de)?.getAttribute?.(DM) || de?.getAttribute?.(DM);
-  if (dm === 'reduce' || dm === 'reduced' || dm === NO) return 0;
+  if (isRed(dm)) return 0;
   let w = d?.defaultView ?? globalThis.window;
   if (!w) return 1;
   if (dm !== 'full' && w.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return 0;
-  return (r && r !== de ? rSc(r, w) : N) ?? rSc(de, w) ?? 1;
+  return rSc(r, de, d) ?? 1;
 }
 
 export const isReducedMotion = (r?: Element | null): boolean => !getMotionScale(r);

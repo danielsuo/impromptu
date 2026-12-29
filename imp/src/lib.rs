@@ -1,31 +1,346 @@
 //! Standalone OSS runnable agent runtime (`impromptu`) composing `core` +
 //! `plugins/*` (with [`UiBackend`] inversion for embedded or detached `imp ui`).
 
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
+pub mod agent_cli;
 pub mod builtins;
 pub mod cli;
 pub mod default_config;
+#[cfg(feature = "pkg-turn")]
 pub mod event_router;
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
+pub mod host_commands;
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-turn"))]
+pub mod net_authorizer;
+pub mod pkg;
+#[cfg(all(feature = "pkg-services", feature = "pkg-turn"))]
 mod repl;
+#[cfg(all(feature = "pkg-services", feature = "pkg-turn"))]
 mod runner;
+pub mod runtime;
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
+pub mod state_migrate;
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
+pub mod store_cli;
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm"))]
+pub mod store_seed;
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
+pub mod store_server;
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
+pub mod supervise;
+#[cfg(all(feature = "pkg-store", feature = "pkg-swarm"))]
+pub mod swarm_store_host;
+#[cfg(all(feature = "pkg-store", feature = "pkg-swarm"))]
+pub use swarm_store_host::{
+    configure_host_swarm_store, default_swarm_store_host, recover_host_swarm_store, wrap_host_swarm_store,
+    DefaultSwarmStoreHost, HookedSwarmStore,
+};
+pub mod ui_static;
 pub mod widgets;
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
 mod wiring;
 
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
+pub use agent_cli::{
+    resolve_agent_pool_config, run_agent_cli, run_agent_cli_with_runner,
+    try_run_agent_cli_from_env, try_run_subsystem_cli_from_env, AgentArgs, AgentCliOpts,
+    AgentCommandRunner, AgentStoreEndpointConfig, AgentStorePool, AgentStorePoolConfig, BoundStore,
+    StoreEndpointConfig, StoresFileConfig, PRIMARY_STORE_ID,
+};
+#[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn")))]
+pub async fn try_run_subsystem_cli_from_env() -> Option<Result<(), String>> {
+    #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
+    {
+        try_run_store_cli_from_env().await
+    }
+    #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm")))]
+    {
+        None
+    }
+}
 pub use builtins::{
-    backfill_and_validate_builtin_store, builtin_strict_graph_schema_registry,
-    configure_builtin_store_schemas, oss_builtin_entries, register_builtin_graph_schemas,
-    register_extra_graph_schemas, register_oss_builtins, register_self_store_daemon,
-    resolve_store_server_uses_postgres, run_store_server, run_store_server_with_opts,
-    ExtraGraphSchemaFn, StoreServerCliOpts, OSS_BUILTIN_PLUGIN_NAMES,
+    oss_builtin_entries, register_oss_builtins, register_self_store_daemon,
+    OSS_BUILTIN_PLUGIN_NAMES,
 };
+#[cfg(feature = "pkg-store")]
+pub use builtins::{
+    builtin_strict_graph_schema_registry, configure_builtin_store_schemas,
+    register_builtin_graph_schemas, register_extra_graph_schemas, ExtraGraphSchemaFn,
+};
+#[cfg(all(feature = "pkg-store", feature = "pkg-swarm"))]
+pub use builtins::backfill_and_validate_builtin_store;
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
+pub use builtins::run_agent_cli_with;
 pub use cli::{
-    is_headless, parse_output_schema, AgentCli, AgentCliWith, EngineCommand, EngineOpts,
-    InspectArgs, InspectCommand, OutputFormat, PluginCommand, UiCommand,
+    apply_subcommand_store, augment_non_ui_global_store, is_headless,
+    parse_output_schema,
+    AgentCli, AgentCliWith, EngineCommand, EngineOpts, InspectArgs, InspectCommand, OutputFormat,
+    PkgCommand, UiCommand,
 };
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
+pub use cli::UpArgs;
+#[cfg(feature = "pkg-turn")]
 pub use event_router::EventRouter;
+#[cfg(feature = "pkg-services")]
 pub use impromptu_services::services::{
     AgentConfigState, AgentModelsState, AgentOopPluginsState, AgentServices, AgentServicesInitOpts,
     AgentToolsState, DiagnosticSeverity, StartupDiagnostic,
 };
+#[cfg(all(feature = "pkg-store", feature = "pkg-services"))]
+mod services_host {
+    use impromptu_core::plugin::{TableAccessDecl, TableDecl};
+    use impromptu_core::rpc::RpcError;
+    use serde_json::Value;
+    use impromptu_core::state::{
+        redact_uri_passwords_in_text, verify_pinned_store_uid_backend, AttachedBackend, Caller,
+        StoreAccessKind, StoreBackend, StoreBackendOpener, StoreTarget, TrustedStoreEntry,
+        TurnStoreResolver,
+    };
+    use impromptu_core::{lock_or_recover, Context, Plugin};
+    use impromptu_services::plugin_bridge::PluginBridgeRpcHost;
+    use impromptu_services::services::{
+        is_local_sqlite_target, ServiceStoreOpenReq, ServicesRouterHit, ServicesStoreHost,
+        ServicesTurnHost,
+    };
+    use impromptu_store::plugin_bridge::{
+        exec_store_bridge_rpc, exec_store_table_rpc, extract_store_table_and_write, RowFormat,
+    };
+    use impromptu_store::rpc::StoreOpenParams;
+    use impromptu_store::tools::{
+        has_ambient_store_auth, open_alias_store, AliasOpenSpec, TurnRouteOpts,
+    };
+    use impromptu_store::{
+        ensure_store_daemon_for_target, AttachedStore, RpcStoreBackend, RpcStoreOpener, Store,
+        StoreOpener, StoreRouter,
+    };
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    pub struct DefaultServicesStoreHost {
+        opener: Mutex<Option<Arc<RpcStoreOpener>>>,
+        primary: Mutex<Option<Store>>,
+        stores: Mutex<Vec<(String, PathBuf, Store)>>,
+    }
+
+    impl DefaultServicesStoreHost {
+        pub fn new() -> Arc<Self> {
+            Arc::new(Self::default())
+        }
+
+        pub fn take_primary_store(&self) -> Option<Store> {
+            lock_or_recover(&self.primary).take()
+        }
+
+        pub fn take_stores(&self) -> Vec<(String, PathBuf, Store)> {
+            std::mem::take(&mut *lock_or_recover(&self.stores))
+        }
+    }
+
+    impl ServicesStoreHost for DefaultServicesStoreHost {
+        fn ensure_daemon(
+            &self,
+            cfg_path: Option<&Path>,
+            sock: &Path,
+            db_path: &Path,
+            store_plugin_roots: &[PathBuf],
+        ) -> Result<(), String> {
+            ensure_store_daemon_for_target(None, cfg_path, sock, Some(db_path), store_plugin_roots)
+                .map(|_| ())
+        }
+
+        fn build_opener(
+            &self,
+            cfg_path: Option<&Path>,
+            store_plugin_roots: &[PathBuf],
+            store_socket: Option<&Path>,
+        ) -> Result<Arc<dyn StoreBackendOpener>, String> {
+            let rpc = Arc::new(
+                RpcStoreOpener::from_config_path(cfg_path)?
+                    .with_store_plugin_roots(store_plugin_roots.to_vec())
+                    .with_optional_store_socket(store_socket),
+            );
+            *lock_or_recover(&self.opener) = Some(Arc::clone(&rpc));
+            Ok(rpc)
+        }
+
+        fn open_store(
+            &self,
+            _opener: &dyn StoreBackendOpener,
+            req: &ServiceStoreOpenReq<'_>,
+        ) -> Result<Arc<dyn StoreBackend>, String> {
+            let store_op = lock_or_recover(&self.opener)
+                .clone()
+                .ok_or_else(|| "DefaultServicesStoreHost opener not initialized".to_string())?;
+            let mut st = match req.target {
+                StoreTarget::Sqlite(p) if req.read_only && is_local_sqlite_target(req.target) => {
+                    if let Some(sock) = req.sqlite_socket {
+                        let be = RpcStoreBackend::connect_unix(
+                            sock,
+                            StoreOpenParams {
+                                target: p.to_string_lossy().into_owned(),
+                                read_only: true,
+                                ..Default::default()
+                            },
+                        )
+                        .map_err(|e| redact_uri_passwords_in_text(&e))?;
+                        Store::from_backend(Arc::new(be))
+                    } else {
+                        store_op.open_read_only_sqlite(p)?
+                    }
+                }
+                _ => StoreOpener::open(
+                    store_op.as_ref(),
+                    &impromptu_store::StoreTarget::from(req.target.clone()),
+                )?,
+            };
+            let hooked = st.as_hooked_backend();
+            if let Some(uid) = req.pinned_store_uid {
+                verify_pinned_store_uid_backend(req.alias, hooked.as_ref(), uid)
+                    .map_err(|e| redact_uri_passwords_in_text(&e))?;
+            }
+            if req.disable_protected_writes {
+                st = st.without_protected_writes();
+            }
+            if st.hooks().is_some() {
+                st.mutate_hook_context(|ctx| Plugin::register(req.store_rbac, ctx))?;
+            }
+            let out = st.as_hooked_backend();
+            if req.primary {
+                *lock_or_recover(&self.primary) = Some(st.clone());
+            }
+            if !req.read_only || req.primary {
+                lock_or_recover(&self.stores)
+                    .push((req.alias.to_string(), req.path.to_path_buf(), st));
+            }
+            Ok(out)
+        }
+    }
+
+    pub fn default_services_store_host() -> Arc<dyn ServicesStoreHost> {
+        DefaultServicesStoreHost::new()
+    }
+
+    struct DefaultServicesTurnHost;
+
+    impl ServicesTurnHost for DefaultServicesTurnHost {
+        fn attached_backend(&self, ctx: &Context) -> Option<AttachedBackend> {
+            ctx.extensions
+                .get::<AttachedStore>()
+                .as_deref()
+                .map(AttachedStore::to_attached_backend)
+        }
+
+        fn has_router(&self, ctx: &Context) -> bool {
+            ctx.extensions.contains::<StoreRouter>()
+        }
+
+        fn resolve_router(
+            &self,
+            ctx: &Context,
+            store_arg: Option<&str>,
+            trusted: Option<&BTreeMap<String, Value>>,
+            access: StoreAccessKind,
+        ) -> Option<Result<ServicesRouterHit, String>> {
+            let router = ctx.extensions.get::<StoreRouter>()?;
+            Some(
+                TurnStoreResolver::resolve_turn_store(&*router, store_arg, trusted, access).map(
+                    |resolved| {
+                        let read_only = router.mode_for(&resolved.alias).is_read_only();
+                        ServicesRouterHit { resolved, read_only }
+                    },
+                ),
+            )
+        }
+
+        fn open_trusted_alias(
+            &self,
+            alias: &str,
+            entry: &TrustedStoreEntry,
+            open_ro: bool,
+            fallback_caller: &Caller,
+            cfg_path: Option<&Path>,
+        ) -> Result<Arc<dyn StoreBackend>, String> {
+            let raw_target = entry.path.as_deref().ok_or_else(|| {
+                format!("permission denied: store '{alias}' has no configured target path")
+            })?;
+            let opts = TurnRouteOpts {
+                label: "services",
+                cfg_path,
+                primary_target: None,
+                primary_socket: None,
+                cfg_store_id: None,
+                preconfigured: false,
+                fallback_caller,
+                has_ambient_auth: has_ambient_store_auth(),
+            };
+            let st = open_alias_store(
+                AliasOpenSpec {
+                    alias,
+                    raw_target,
+                    socket: entry.socket.as_deref(),
+                    auth_token: entry.auth_token.clone(),
+                    scope_param: entry.scope.clone(),
+                    pinned_uid: entry.store_uid.as_deref(),
+                    is_primary: entry.primary,
+                    open_ro,
+                    strict_env_socket: true,
+                },
+                &opts,
+            )
+            .map_err(|e| redact_uri_passwords_in_text(&e))?;
+            Ok(st.as_hooked_backend())
+        }
+    }
+
+    pub fn default_services_turn_host() -> Arc<dyn ServicesTurnHost> {
+        Arc::new(DefaultServicesTurnHost)
+    }
+
+    struct StoreBridgeRpcHost(Store);
+
+    impl PluginBridgeRpcHost for StoreBridgeRpcHost {
+        fn exec_bridge_rpc(
+            &self,
+            plugin: &str,
+            resolver: Option<&dyn TurnStoreResolver>,
+            method: &str,
+            params: Value,
+        ) -> Result<Value, RpcError> {
+            exec_store_bridge_rpc(&self.0, plugin, resolver, method, params)
+        }
+
+        fn extract_table_and_write(
+            &self,
+            method: &str,
+            params: &Value,
+        ) -> Result<(String, bool), RpcError> {
+            extract_store_table_and_write(method, params)
+        }
+
+        fn exec_table_rpc(
+            &self,
+            actor: &str,
+            decl: Option<&TableDecl>,
+            access: Option<&TableAccessDecl>,
+            method: &str,
+            params: Value,
+        ) -> Result<Value, RpcError> {
+            exec_store_table_rpc(&self.0, actor, decl, access, method, params, RowFormat::Nested)
+        }
+    }
+
+    pub fn default_plugin_bridge_rpc_host(store: Store) -> Arc<dyn PluginBridgeRpcHost> {
+        Arc::new(StoreBridgeRpcHost(store))
+    }
+}
+#[cfg(all(feature = "pkg-store", feature = "pkg-services"))]
+pub use services_host::{
+    default_plugin_bridge_rpc_host, default_services_store_host, default_services_turn_host,
+    DefaultServicesStoreHost,
+};
+#[cfg(feature = "pkg-swarm")]
 pub use impromptu_swarm::{
     attach_error_escalation, register_agent_spec, wire_store_agent_lifecycle, Actor, ActorBridge,
     ActorBridgeConfig, ActorUpsertReq, ErrorRelay, InprocForkMode, InprocLifetime, InprocOptions,
@@ -34,33 +349,104 @@ pub use impromptu_swarm::{
     INPROC_SCHEME, MAX_CHILDREN_PER_PARENT, MAX_SPAWN_DEPTH, PROC_SCHEME, REPLY_BOUNDARY_PROMPT,
     STDIO_SCHEME, UNIX_SCHEME,
 };
+#[cfg(feature = "pkg-turn")]
 pub use impromptu_turn::{
     run_single_turn_prompt, run_turn_loop, Turn, TurnConfig, TurnRetry, TURN_RETRY_NAME,
 };
+#[cfg(all(feature = "pkg-services", feature = "pkg-turn"))]
 pub use runner::RunOutcome;
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
+pub use store_server::{
+    arm_parent_death_watch, ensure_set_cookie_secure, postgres_backend_entry,
+    register_store_backend, run_store_http_server, run_store_server, run_store_server_with_opts,
+    start_colocated_store_http, start_store_http_server, start_store_http_server_with,
+    try_run_store_cli_from_env, ColocatedProxyAction, ColocatedProxyPolicy, ColocatedProxyReject,
+    ColocatedProxyReq, ColocatedStoreHttp, ColocatedStoreHttpOpts, ResolvedStoreBackend,
+    RunningStoreHttpServer, StoreArgs, StoreBackendCaps, StoreBackendEntry, StoreBackendOpenCtx,
+    StoreBackendRegistry, StoreOpenerFactory, StoreServerCliOpts, UiDiscoveryGuard,
+    COLOCATED_STORE_UID_HEADER, COLOCATED_TAILSCALE_FUNNEL_HEADER, ENV_IMP_DATABASE_URL,
+};
+pub use ui_static::{
+    extract_http_origin, is_valid_static_store_id, resolve_static_bind_addrs,
+    resolve_static_ui_plan, StaticUiFileConfig, StaticUiFileStoreEntry, StaticUiServePlan,
+    StaticUiStoreConfig,
+};
 pub use widgets::{UiBackend, UiCliArgs, UiHandle, UiWireOpts};
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
 pub use wiring::{
     init_services_for_cli, resolve_effective_oop_specs, wire_store_agent_context,
     DEFAULT_AGENT_SYSTEM_PROMPT,
 };
 
 use clap::Parser;
-use impromptu_core::config as ic;
-use impromptu_core::plugin::{ModelDecl, PluginSpec};
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
+use impromptu_core::pkg::runtime::{ExecPluginsConfig, RuntimeExecPlugins};
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
+use impromptu_core::plugin::{DefaultRuntimeBridge, ModelDecl, PluginSpec};
+#[cfg(all(feature = "pkg-services", feature = "pkg-turn"))]
 use impromptu_core::Context;
-pub use impromptu_services::auto_update::{build_version, set_build_version};
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
 use impromptu_models::PluginModel;
+#[cfg(feature = "pkg-services")]
+pub use impromptu_services::auto_update::{build_version, set_build_version};
+#[cfg(not(feature = "pkg-services"))]
+static RUNTIME_BUILD_VERSION: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+#[cfg(not(feature = "pkg-services"))]
+pub fn set_build_version(version: Option<&'static str>) {
+    if let Some(v) = version.map(str::trim).filter(|s| !s.is_empty()) {
+        let _ = RUNTIME_BUILD_VERSION.set(v);
+    }
+}
+#[cfg(not(feature = "pkg-services"))]
+pub fn build_version() -> &'static str {
+    RUNTIME_BUILD_VERSION.get().copied().unwrap_or(impromptu_core::IMP_VERSION)
+}
+
+/// Projects `ctx`'s attached Store handle into a pure [`impromptu_core::state::AttachedBackend`]
+/// so binary-only UI adapters stay decoupled from `impromptu_store` while preserving forked
+/// `inproc://` child store handles and principals.
+pub fn ctx_attached_backend(
+    ctx: &impromptu_core::Context,
+) -> Option<impromptu_core::state::AttachedBackend> {
+    #[cfg(feature = "pkg-store")]
+    {
+        if let Some(att) = ctx.extensions.get::<impromptu_store::AttachedStore>() {
+            let mut proj = att.to_attached_backend();
+            if att.store.has_explicit_caller() {
+                proj.principal = Some(att.store.default_caller().principal.clone());
+            }
+            return Some(proj);
+        }
+    }
+    ctx.extensions.get::<impromptu_core::state::AttachedBackend>().map(|a| (*a).clone())
+}
+
+/// Returns the default [`impromptu_core::state::PluginStoreHost`] when `pkg-store` is enabled.
+pub fn default_plugin_store_host() -> Option<Arc<dyn impromptu_core::state::PluginStoreHost>> {
+    #[cfg(feature = "pkg-store")]
+    {
+        Some(Arc::new(impromptu_store::tools::DefaultPluginStoreHost))
+    }
+    #[cfg(not(feature = "pkg-store"))]
+    {
+        None
+    }
+}
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
 use impromptu_store::Store;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
 pub use wiring::ModelWiringHook;
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
 use wiring::{
     build_bootstrap_opts, init_agent_context, wire_plugins_and_models, AgentContextInitOpts,
     BootstrapBuildOpts, PluginHook, PluginModelWireOpts, PluginSetupHooks,
 };
 
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
 pub(crate) const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 120;
 
 pub struct EngineRunOpts<'a> {
@@ -82,6 +468,7 @@ type DefaultConfigFn = Arc<dyn Fn() -> Result<Option<PathBuf>, String> + Send + 
 #[derive(Default)]
 pub struct Agent {
     cli: Option<AgentCli>,
+    #[cfg(feature = "pkg-turn")]
     pub event_router: Arc<EventRouter>,
     pub fallback_principal: Option<String>,
     pub has_bg: bool,
@@ -90,13 +477,19 @@ pub struct Agent {
     pub ui: Option<Box<dyn UiBackend>>,
     pub ui_detached: bool,
     pub builtin_plugin_roots: Vec<std::path::PathBuf>,
+    #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
     input_handler: Option<impromptu_services::InputHandler>,
     pub init_plugin_state: BTreeMap<String, Value>,
+    #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
     plugin_env: BTreeMap<String, BTreeMap<String, String>>,
     default_config: Option<DefaultConfigFn>,
+    #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
     extra_plugins: Vec<PluginSpec>,
+    #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
     model_wiring: Option<ModelWiringHook>,
+    #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
     pub(crate) remote_transport: Option<Arc<dyn impromptu_swarm::RemoteTransport>>,
+    #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
     plugins: Vec<PluginHook>,
 }
 
@@ -117,10 +510,12 @@ impl Agent {
         self.ui_detached = true;
         self
     }
+    #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
     pub fn with_input_handler(mut self, handler: impromptu_services::InputHandler) -> Self {
         self.input_handler = Some(handler);
         self
     }
+    #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
     pub fn with_remote_transport(
         mut self,
         remote: Arc<dyn impromptu_swarm::RemoteTransport>,
@@ -128,6 +523,7 @@ impl Agent {
         self.remote_transport = Some(remote);
         self
     }
+    #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
     pub fn with_plugin_env(
         mut self,
         plugin: impl Into<String>,
@@ -137,6 +533,7 @@ impl Agent {
         self.plugin_env.entry(plugin.into()).or_default().insert(key.into(), val.into());
         self
     }
+    #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
     pub fn with_plugin_envs<I, K, V>(mut self, plugin: impl Into<String>, vars: I) -> Self
     where
         I: IntoIterator<Item = (K, V)>,
@@ -156,10 +553,12 @@ impl Agent {
         self.default_config = Some(Arc::new(f));
         self
     }
+    #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
     pub fn with_plugin_specs(mut self, specs: Vec<PluginSpec>) -> Self {
         self.extra_plugins.extend(specs);
         self
     }
+    #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
     pub fn with_model_wiring<F>(mut self, hook: F) -> Self
     where
         F: FnOnce(
@@ -182,6 +581,7 @@ impl Agent {
         self.builtin_plugin_roots.extend(roots);
         self
     }
+    #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
     pub fn hook(mut self, f: impl FnOnce(&mut Context) + Send + 'static) -> Self {
         self.plugins.push(Box::new(f));
         self
@@ -191,7 +591,7 @@ impl Agent {
         self
     }
     fn resolve_cfg_path(&self, cli: &AgentCli) -> Result<Option<PathBuf>, String> {
-        match ic::resolve_config_path(cli.opts.config.as_deref()) {
+        match runtime::resolve_config_path(cli.opts.config.as_deref()) {
             Some(p) => Ok(Some(p)),
             None => match &self.default_config {
                 Some(f) => f(),
@@ -201,14 +601,29 @@ impl Agent {
     }
 
     pub async fn run(mut self) -> Result<(), String> {
-        if impromptu_core::plugin::maybe_handle_build_info_flag(env!("CARGO_PKG_NAME"), build_version())
-        {
+        if impromptu_core::plugin::maybe_handle_build_info_flag(
+            env!("CARGO_PKG_NAME"),
+            build_version(),
+        ) {
             return Ok(());
         }
-        register_oss_builtins();
         let cli = self.cli.take().unwrap_or_else(AgentCli::parse);
         let bin = self.bin_name.as_deref().unwrap_or("imp");
         let cmd = cli.command.clone().unwrap_or_default();
+        if !matches!(
+            cmd,
+            EngineCommand::State(_)
+                | EngineCommand::Store(_)
+                | EngineCommand::Agent(_)
+                | EngineCommand::Pkg { .. }
+                | EngineCommand::Install(_)
+                | EngineCommand::Uninstall(_)
+                | EngineCommand::Init(_)
+                | EngineCommand::Status(_)
+        ) && !matches!(cmd, EngineCommand::Ui(ref a) if a.is_static_mode())
+        {
+            register_oss_builtins();
+        }
         if cli.resume.is_some() && cli.opts.fork.is_some() {
             return Err("--resume and --fork are mutually exclusive".into());
         }
@@ -216,7 +631,7 @@ impl Agent {
             return res;
         }
         if let EngineCommand::Inspect(ref args) = cmd {
-            let ro_cfg = ic::resolve_config_path(cli.opts.config.as_deref());
+            let ro_cfg = runtime::resolve_config_path(cli.opts.config.as_deref());
             return cli::inspect::run_inspect_command(
                 &cli,
                 args,
@@ -225,7 +640,8 @@ impl Agent {
             )
             .await;
         }
-        let dir = ic::state_dir();
+        #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
+        let dir = runtime::default_state_dir();
         let cfg_p = self.resolve_cfg_path(&cli)?;
         let cfg = cfg_p.as_deref();
         let has_br = cli.resume.is_some() || cli.opts.fork.is_some();
@@ -235,11 +651,24 @@ impl Agent {
                 cli.opts.store.as_deref(),
                 cfg,
                 has_br,
-                a,
+                *a,
+                cli.opts.output_format,
                 ui_preset.as_deref(),
             )
             .await;
         }
+        #[cfg(not(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models")))]
+        {
+            let _ = (bin, ui_preset, ui_detached);
+            Err(cli::emit_missing_provider(
+                "run",
+                "contract:agent_runtime@1",
+                "pkg-store, pkg-services, pkg-swarm, pkg-turn, pkg-models",
+                cli.opts.output_format,
+            ))
+        }
+        #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
+        {
         let headless_ui = ui_preset.is_none() || ui_detached;
         if headless_ui
             && (cli.opts.ui || widgets::is_ui_enabled(cfg)?)
@@ -285,10 +714,11 @@ impl Agent {
             store_socket: w.store_socket.as_deref(),
             builtin_plugin_roots: &self.builtin_plugin_roots,
         };
-        // Pre-register a shared `PluginReloadHandle` before `wire_ui` so the embedded UI
-        // settings endpoint receives live `config/reload` slots + bootstrap plugin overrides once
-        // `wire_plugins_and_models` prepares OOP plugins.
-        ctx.extensions.insert(impromptu_core::plugin::PluginReloadHandle::default());
+        // Pre-register a shared `Arc<dyn RuntimeExecPlugins>` alongside `PluginReloadHandle`
+        // before `wire_ui` so the embedded UI settings endpoint binds `RuntimeExecPlugins` and
+        // receives live `config/reload` slots + bootstrap plugin overrides once
+        // `wire_plugins_and_models` prepares OOP plugins (keeping `PluginReloadHandle` intact).
+        preregister_runtime_exec_reload(&mut ctx, bin)?;
         let (has_ui_bg, ui_srv) = widgets::wire_ui(
             ui_preset.as_deref(),
             ui_detached,
@@ -381,30 +811,100 @@ impl Agent {
         drop(ctx);
         drop(oop_wire);
         res
+        }
     }
 }
 
+#[cfg(all(feature = "pkg-services", feature = "pkg-turn"))]
 pub async fn execute_engine_command(
     cmd: EngineCommand,
     ctx: &mut Context,
     opts: EngineRunOpts<'_>,
 ) -> Result<(), String> {
-    if let EngineCommand::Store { listen, backend, database_url, scope } = cmd {
-        return run_store_server_with_opts(StoreServerCliOpts {
-            listen: listen.as_deref(),
-            backend: backend.as_deref(),
-            database_url: database_url.as_deref(),
-            scope: scope.as_deref(),
-            config_path: opts.cfg_path,
-        })
+    #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
+    if let EngineCommand::State(args) = cmd {
+        if let Some(ref sub) = args.command {
+            let engine = EngineOpts {
+                config: opts.cfg_path.map(Path::to_path_buf),
+                output_format: opts.output_format,
+                ..EngineOpts::default()
+            };
+            return state_migrate::run_state_subcommand(sub, &args, &engine).await;
+        }
+        return run_store_server_with_opts(
+            args.as_cli_opts_with_config(opts.cfg_path, opts.output_format),
+        )
         .await;
     }
+    #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm")))]
+    if matches!(cmd, EngineCommand::State(_)) {
+        return Err(cli::emit_missing_provider(
+            "state",
+            "contract:store@1",
+            "pkg-store, pkg-store-http, pkg-postgres-store, pkg-services, pkg-swarm",
+            opts.output_format,
+        ));
+    }
+    #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
+    if let EngineCommand::Store(args) = cmd {
+        return run_store_server_with_opts(
+            args.as_cli_opts_with_config(opts.cfg_path, opts.output_format),
+        )
+        .await;
+    }
+    #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm")))]
+    if matches!(cmd, EngineCommand::Store(_)) {
+        return Err(cli::emit_missing_provider(
+            "store",
+            "contract:store@1",
+            "pkg-store, pkg-store-http, pkg-postgres-store, pkg-services, pkg-swarm",
+            opts.output_format,
+        ));
+    }
+    #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
+    if let EngineCommand::Agent(args) = cmd {
+        let engine = EngineOpts { output_format: opts.output_format, ..EngineOpts::default() };
+        return run_agent_cli(args.as_cli_opts(&engine, None)).await;
+    }
+    #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn")))]
+    if matches!(cmd, EngineCommand::Agent(_)) {
+        return Err(cli::emit_missing_provider(
+            "agent",
+            "contract:agent_runtime@1",
+            "pkg-agents, pkg-store, pkg-store-http, pkg-postgres-store, pkg-services, pkg-swarm, pkg-turn",
+            opts.output_format,
+        ));
+    }
+    #[cfg(feature = "pkg-flywheel")]
     if let EngineCommand::Flywheel { args } = cmd {
         return builtins::run_flywheel_cli(&args, opts.output_format == OutputFormat::Json).await;
     }
-    if let EngineCommand::Plugin { command } = cmd {
-        return cli::plugin::run_plugin_command(&command, opts.cfg_path, opts.output_format, &[])
+    match cmd {
+        EngineCommand::Pkg { command } => {
+            return cli::pkg::run_pkg_command(&command, opts.cfg_path, opts.output_format, &[])
+                .await;
+        }
+        EngineCommand::Install(args) => {
+            return cli::pkg::run_install_command(&args, opts.cfg_path, opts.output_format).await;
+        }
+        EngineCommand::Uninstall(args) => {
+            return cli::pkg::run_uninstall_command(&args, opts.cfg_path, opts.output_format).await;
+        }
+        EngineCommand::Init(args) => {
+            return cli::pkg::run_imp_init_command(
+                &args,
+                opts.cfg_path,
+                None,
+                None,
+                opts.output_format,
+                None,
+            )
             .await;
+        }
+        EngineCommand::Status(args) => {
+            return cli::pkg::run_status_command(&args, opts.cfg_path, opts.output_format);
+        }
+        _ => {}
     }
     if let EngineCommand::Inspect(args) = cmd {
         let mut synth = AgentCli::parse_from(["imp"]);
@@ -417,4 +917,140 @@ pub async fn execute_engine_command(
         opts.print_banner.then(|| println!("[{}] Harness v{}", opts.bin_name, build_version()));
     }
     runner::dispatch_engine_command(cmd, ctx, opts).await
+}
+
+/// Pre-registers a late-bound reload/shutdown [`RuntimeExecPlugins`] facade sharing `ctx`'s
+/// [`impromptu_core::plugin::PluginReloadHandle`] (`mounted_slots()` remains empty until `W4.1b`
+/// mounts OOP slots directly through [`runtime::HostExecPlugins`]).
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
+pub(crate) fn preregister_runtime_exec_reload(
+    ctx: &mut Context,
+    bin: &str,
+) -> Result<(), String> {
+    let shared_reload = impromptu_core::plugin::PluginReloadHandle::default();
+    let exec_cfg = if bin.trim().is_empty() {
+        ExecPluginsConfig::default()
+    } else {
+        ExecPluginsConfig { agent_id: bin.to_string(), ..ExecPluginsConfig::default() }
+    };
+    let shared_runtime_exec: Arc<dyn RuntimeExecPlugins> = Arc::new(
+        runtime::HostExecPlugins::from_mounted(
+            Vec::new(),
+            exec_cfg,
+            Arc::new(DefaultRuntimeBridge),
+        )?
+        .with_reload_handle(shared_reload.clone()),
+    );
+    ctx.extensions.insert(shared_reload);
+    ctx.extensions.insert(shared_runtime_exec);
+    Ok(())
+}
+
+#[cfg(all(test, feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
+mod tests {
+    use super::*;
+    use impromptu_core::lock_or_recover;
+    use impromptu_core::plugin::inproc::{register_builtin_plugin, BuiltinEntry};
+    use impromptu_core::plugin::{
+        apply_host_and_config, ConfigReloadParams, ConfigReloadResult, HostContext, PluginBuilder,
+        PluginPolicyConfig, PluginReloadHandle,
+    };
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    #[tokio::test]
+    async fn preregistered_runtime_exec_plugins_delivers_late_bound_reload_and_preserves_bootstrap() {
+        static SEEN: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+        lock_or_recover(&SEEN).clear();
+        const MANIFEST: &str = r#"
+name = "lib_late_reload_probe"
+version = "0.1.0"
+rpc_version = 1
+cmd = ["impromptu-lib-late-reload-probe"]
+"#;
+        register_builtin_plugin(BuiltinEntry::new(
+            "lib_late_reload_probe",
+            "impromptu-lib-late-reload-probe",
+            Some(MANIFEST),
+            |_launch, reader, writer| async move {
+                PluginBuilder::new("lib_late_reload_probe")
+                    .version("0.1.0")
+                    .on_config_reload(|params: ConfigReloadParams| async move {
+                        lock_or_recover(&SEEN).push(params.config);
+                        Ok(ConfigReloadResult { ok: true, ..Default::default() })
+                    })
+                    .serve_io(reader, writer)
+                    .await
+            },
+        ));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("config.toml");
+        std::fs::write(&cfg_path, "[lib_late_reload_probe]\ntag = \"v1\"\n").unwrap();
+
+        // 1. Pre-register before UI wiring (also verify empty `bin` falls back cleanly).
+        let mut empty_ctx = Context::default();
+        preregister_runtime_exec_reload(&mut empty_ctx, "   ").unwrap();
+        assert!(empty_ctx.extensions.get::<Arc<dyn RuntimeExecPlugins>>().is_some());
+
+        let mut ctx = Context::default();
+        preregister_runtime_exec_reload(&mut ctx, "imp").unwrap();
+        let early_exec = Arc::clone(
+            &ctx.extensions
+                .get::<Arc<dyn RuntimeExecPlugins>>()
+                .expect("Arc<dyn RuntimeExecPlugins> pre-registered for wire_ui"),
+        );
+
+        // 2. Late-bind OOP/inproc plugin onto the shared PluginReloadHandle (as in wiring/oop.rs).
+        let shared_reload = (*ctx
+            .extensions
+            .get::<PluginReloadHandle>()
+            .expect("PluginReloadHandle fallback preserved"))
+        .clone();
+        let bootstrap = BTreeMap::from([(
+            "lib_late_reload_probe".to_string(),
+            json!({"cli_pin": "kept"}),
+        )]);
+        shared_reload.set_bootstrap_configs(bootstrap.clone());
+
+        let policy = PluginPolicyConfig { grant_manifest: true, ..Default::default() };
+        let mut specs = vec![runtime::plugin_fs::plugin_spec_from_manifest_toml(
+            "lib_late_reload_probe",
+            MANIFEST,
+            tmp.path().to_path_buf(),
+            &policy,
+        )
+        .unwrap()];
+        let host = HostContext { config_path: Some(cfg_path.clone()), ..Default::default() };
+        apply_host_and_config(&mut specs, &host, &bootstrap);
+
+        let mut oop = impromptu_turn::plugin::ExecPlugins::from_specs(specs)
+            .with_agent_id("imp")
+            .with_reload_handle(shared_reload);
+        oop.prepare().await.unwrap();
+        oop.register(&mut ctx);
+
+        // 3. Reload through the early-captured `Arc<dyn RuntimeExecPlugins>` after editing config.
+        std::fs::write(&cfg_path, "[lib_late_reload_probe]\ntag = \"v2\"\n").unwrap();
+        let empty_cfgs = BTreeMap::new();
+        let empty_groups = BTreeMap::new();
+        let results = early_exec
+            .reload_from_config(Some(&cfg_path), &empty_cfgs, &empty_groups)
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].0, "lib_late_reload_probe");
+        assert!(results[0].1.ok);
+
+        let last = lock_or_recover(&SEEN).last().cloned().expect("config/reload delivered");
+        assert_eq!(last.get("tag"), Some(&json!("v2")));
+        assert_eq!(last.get("cli_pin"), Some(&json!("kept")));
+
+        // 4. Shutdown through `Arc<dyn RuntimeExecPlugins>` reaps the late-bound slot cleanly.
+        early_exec.shutdown_all().await;
+        assert_eq!(
+            ctx.extensions.get::<PluginReloadHandle>().unwrap().live_plugin_count(),
+            0
+        );
+    }
 }

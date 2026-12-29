@@ -10,7 +10,7 @@ import {dirname, resolve} from 'node:path';
 import {describe, it} from 'node:test';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 
-import type {WorkbenchViewportStamp} from '../../plugins/workbench/ui/pages.ts';
+import type {WorkbenchViewportStamp} from '../../packages/workbench/ui/pages.ts';
 import type {IdleDeadlineLike, QueueHost} from '../core/queue.ts';
 import type {RunnableEffect} from '../core/reactive.ts';
 import type {UiState} from '../core/state.ts';
@@ -73,7 +73,7 @@ const {
   WORKBENCH_VIEW_LIFECYCLE_EVENT,
   clampWorkbenchViewSnapshot,
   createWorkbenchViewLifecycle,
-} = await import('../../plugins/workbench/ui/pages.ts');
+} = await import('../../packages/workbench/ui/pages.ts');
 
 
 function makeFakeHost(opts?: { readonly withRic?: boolean; readonly withYield?: boolean }) {
@@ -401,7 +401,7 @@ describe('M1.4 P0/P1/P2 frame scheduler (ui/core/{queue,reactive,widgets}.ts)', 
   });
 });
 
-describe('M1.4 3-state view lifecycle & < 64 KiB snapshot clamping (plugins/workbench/ui/pages.ts)', () => {
+describe('M1.4 3-state view lifecycle & < 64 KiB snapshot clamping (packages/workbench/ui/pages.ts)', () => {
   it('enforces A -> B -> C -> D LRU (1 active, bounded warm-frozen, A hibernated), frame immediate eviction, and dirty carry-over', () => {
     assert.equal(MAX_WARM_FROZEN_VIEWS, 6);
     assert.equal(MAX_WARM_FROZEN_VIEWS_MOBILE, 4);
@@ -638,16 +638,16 @@ describe('M1.4 3-state view lifecycle & < 64 KiB snapshot clamping (plugins/work
       assert.equal(m, null, `${rel} leaked domain symbol: ${m?.[0]}`);
     }
     for (const rel of [
-      'plugins/flywheel/ui/index.ts',
-      'plugins/agents/ui/agents_panel.ts',
-      'plugins/swarm/ui/activity_preview.ts',
-      'plugins/swarm/ui/agents.ts',
-      'plugins/models/ui/index.ts',
+      'packages/flywheel/ui/index.ts',
+      'packages/agents/ui/agents_panel.ts',
+      'packages/swarm/ui/activity_preview.ts',
+      'packages/swarm/ui/agents.ts',
+      'packages/models/ui/index.ts',
     ]) {
       const src = readFileSync(resolve(REPO_ROOT, rel), 'utf8');
       assert.ok(src.includes('[data-pane-inactive="true"]'), `${rel} must guard timer/poll on inactive pane`);
     }
-    const fw = readFileSync(resolve(REPO_ROOT, 'plugins/flywheel/ui/index.ts'), 'utf8');
+    const fw = readFileSync(resolve(REPO_ROOT, 'packages/flywheel/ui/index.ts'), 'utf8');
     assert.ok(fw.includes(WORKBENCH_VIEW_LIFECYCLE_EVENT), 'flywheel must pause/resume schedulers on view lifecycle');
   });
 });

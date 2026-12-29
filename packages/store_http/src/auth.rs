@@ -1,0 +1,2580 @@
+//! Pluggable [`AuthBackend`], typed [`Principal`] (`human:*` vs `agent:*`),
+//! fail-closed authentication middleware, cookie CSRF guard, and strict
+//! Bearer-only CORS middleware.
+
+use crate::config::{
+    authority_host, normalize_base_path, parse_strict_host_port, split_host_port,
+    validate_cors_origin, ApiError, ErrorCode, IpCidr, ProxyAuthConfig,
+    BUILTIN_MOBILE_CORS_ORIGINS, DISCOVERY_PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER,
+};
+use crate::device_auth::{DeviceAuthStore, DeviceScope};
+pub use crate::invites::{ensure_auth_dir_and_instance_id, validate_auth_dir_outside_stores};
+use crate::scoped_tokens::{
+    check_store_uid_header, node_has_revocation_tag, read_live_node, TokenAccessMode,
+};
+use crate::server::{run_blocking, AppState};
+use crate::tailscale::TailscaleUnixPeerCred;
+use async_trait::async_trait;
+use axum::extract::{ConnectInfo, Request, State};
+use axum::http::{header, uri::Authority, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use impromptu_core::pkg::runtime::{is_loopback_host, strip_brackets};
+use impromptu_core::lock_or_recover;
+use impromptu_core::state::{
+    canonical_caller_principal, epoch_now_ms, is_agent_principal, is_human_principal,
+    is_store_principal, validate_multi_user_principal, ColSpec, ColType, SqlVal, StoreBackend,
+    StoreRead, StoreReadResult, TableSpec, OMITTED_ACTOR, STORE_PRINCIPAL,
+};
+use impromptu_store::backend::store_members_is_populated;
+pub(crate) use impromptu_store::pipeline::compose_read_authorizers;
+use impromptu_store::policy::{
+    is_multi_user_meta_body, owned_agent_namespace_owner, STORE_META_NODE_ID,
+};
+use impromptu_store::{
+    generate_store_secret, verify_store_auth_token, ClockFn, ReadAuthorizer, StoreSessionAuth,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fmt;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use subtle::ConstantTimeEq;
+use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
+
+/// Session cookie name accepted by the same-origin cookie bridge.
+pub const SESSION_COOKIE_NAME: &str = "imp_ui_session";
+/// RFC 6265bis `__Host-` session cookie name issued at `Path=/` over HTTPS
+/// (cloud bootstrap & Tailscale first-owner claim; `HttpOnly; Secure; SameSite=Strict`).
+pub const HOST_SESSION_COOKIE_NAME: &str = "__Host-imp_ui_session";
+/// Persistent paired browser device cookie name set by `POST /api/auth/pair/web`.
+pub const DEVICE_COOKIE_NAME: &str = "imp_ui_device";
+/// RFC 6265bis `__Host-` paired browser device cookie name issued at `Path=/` over
+/// HTTPS (`HttpOnly; Secure; SameSite=Strict`).
+pub const HOST_DEVICE_COOKIE_NAME: &str = "__Host-imp_ui_device";
+/// Optional caller-supplied principal header; must match the authenticated
+/// principal when present (otherwise `403 Forbidden`).
+pub const PRINCIPAL_HEADER: &str = "x-impromptu-principal";
+
+const BEARER_DIGEST_DOMAIN: &[u8] = b"imp-store-http-bearer-v1\0";
+const SESSION_DIGEST_DOMAIN: &[u8] = b"imp-store-http-session-v1\0";
+const CORS_ALLOW_METHODS: &str = "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS";
+const CORS_ALLOW_HEADERS: &str = "authorization, content-type, accept, cache-control, last-event-id, idempotency-key, if-none-match, x-impromptu-principal, x-imp-protocol-version, x-imp-turn-token, x-imp-store-uid, x-imp-directive-token";
+const CORS_EXPOSE_HEADERS: &str = "etag, x-imp-protocol-version, x-imp-rev-epoch, x-imp-store-uid, x-imp-store-schema-version, x-imp-store-floor-seq, x-imp-store-seq, retry-after";
+const CORS_MAX_AGE: &str = "600";
+
+/// Request extension recording whether the immediate TCP peer matched `store.http.trusted_proxies`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TrustedProxy(pub(crate) bool);
+
+/// Request extension recording that `Tailscale-Funnel-Request` was present on ingress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FunnelRequest(pub(crate) bool);
+
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && bool::from(a.ct_eq(b))
+}
+
+pub(crate) fn is_hex128(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub(crate) fn hdr<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let mut vals = headers.get_all(name).iter();
+    let first = vals.next()?;
+    if vals.next().is_some() {
+        return None;
+    }
+    first.to_str().ok()
+}
+
+/// Generates a random `inst_<24-hex>` instance identifier.
+pub fn generate_instance_id() -> Result<String, String> {
+    let bytes = generate_store_secret()?;
+    Ok(format!("inst_{}", hex::encode(&bytes[..12])))
+}
+
+/// Discriminator distinguishing human and agent principals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrincipalKind {
+    Human,
+    Agent,
+}
+
+/// Canonical authenticated peer principal (`human:<id>` or `agent:<id>`).
+///
+/// Human and agent identities are strictly distinct variants and can never be
+/// conflated. Bare identifiers, `role:*`, `node:*`, and the reserved internal
+/// `"store"` principal are always rejected.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum Principal {
+    Human(String),
+    Agent(String),
+}
+
+impl Principal {
+    /// Parses a canonical `human:<id>` or `agent:<id>` principal string.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == OMITTED_ACTOR || trimmed.chars().any(char::is_control) {
+            return Err("principal must be non-empty without control characters".into());
+        }
+        if trimmed == STORE_PRINCIPAL || is_store_principal(trimmed) {
+            return Err("reserved internal principal 'store' is not allowed".into());
+        }
+        if !trimmed.starts_with("human:") && !trimmed.starts_with("agent:") {
+            return Err("principal must carry an explicit 'human:' or 'agent:' prefix".into());
+        }
+        let canon = canonical_caller_principal(trimmed)?;
+        if is_store_principal(&canon) {
+            return Err("reserved internal principal 'store' is not allowed".into());
+        }
+        if is_human_principal(&canon) {
+            Ok(Self::Human(canon))
+        } else if is_agent_principal(&canon) {
+            Ok(Self::Agent(canon))
+        } else {
+            Err("principal must resolve to 'human:<id>' or 'agent:<id>'".into())
+        }
+    }
+
+    /// Returns the canonical `human:<id>` or `agent:<id>` string.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Human(s) | Self::Agent(s) => s.as_str(),
+        }
+    }
+
+    /// Returns whether this principal is human or agent.
+    pub const fn kind(&self) -> PrincipalKind {
+        match self {
+            Self::Human(_) => PrincipalKind::Human,
+            Self::Agent(_) => PrincipalKind::Agent,
+        }
+    }
+
+    /// Returns `true` strictly for `Principal::Human`.
+    pub const fn is_human(&self) -> bool {
+        matches!(self, Self::Human(_))
+    }
+
+    /// Returns `true` strictly for `Principal::Agent`.
+    pub const fn is_agent(&self) -> bool {
+        matches!(self, Self::Agent(_))
+    }
+}
+
+impl fmt::Display for Principal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl TryFrom<String> for Principal {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+
+impl From<Principal> for String {
+    fn from(p: Principal) -> Self {
+        match p {
+            Principal::Human(s) | Principal::Agent(s) => s,
+        }
+    }
+}
+
+/// Token authority scope enforced before Store-level RBAC and `ReadAuthorizer`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthScope {
+    /// Reads, queries, projections, `table_revs`, `scratch`, `op_status`, blobs
+    /// `GET`/`HEAD`, and SSE only.
+    ReadOnly,
+    /// Read/write peer clamped by the principal's Store policy and RBAC,
+    /// without operator `/api/v1/admin/*` authority.
+    Peer,
+    /// Full owner/operator scope (including `/api/v1/admin/*` when paired with
+    /// a [`Principal::Human`] identity).
+    Owner,
+}
+
+impl AuthScope {
+    pub const fn can_write(self) -> bool {
+        matches!(self, Self::Peer | Self::Owner)
+    }
+
+    pub const fn is_owner(self) -> bool {
+        matches!(self, Self::Owner)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::Peer => "peer",
+            Self::Owner => "owner",
+        }
+    }
+}
+
+/// HTTP transport carrying an authenticated credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthTransport {
+    Bearer,
+    Cookie,
+}
+
+/// Extracted raw credential presented to [`AuthBackend::authenticate`].
+///
+/// Secrets are zeroized on drop and redacted in `Debug` output.
+#[derive(Clone)]
+pub enum AuthCredential {
+    Bearer(Zeroizing<String>),
+    SessionCookie(Zeroizing<String>),
+    DeviceCookie(Zeroizing<String>),
+}
+
+impl AuthCredential {
+    pub const fn transport(&self) -> AuthTransport {
+        match self {
+            Self::Bearer(_) => AuthTransport::Bearer,
+            Self::SessionCookie(_) | Self::DeviceCookie(_) => AuthTransport::Cookie,
+        }
+    }
+
+    pub fn secret(&self) -> &str {
+        match self {
+            Self::Bearer(s) | Self::SessionCookie(s) | Self::DeviceCookie(s) => s.as_str(),
+        }
+    }
+}
+
+impl fmt::Debug for AuthCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bearer(_) => f.write_str("AuthCredential::Bearer([REDACTED])"),
+            Self::SessionCookie(_) => f.write_str("AuthCredential::SessionCookie([REDACTED])"),
+            Self::DeviceCookie(_) => f.write_str("AuthCredential::DeviceCookie([REDACTED])"),
+        }
+    }
+}
+
+/// Verified caller identity returned by [`AuthBackend::authenticate`].
+#[derive(Clone)]
+pub struct AuthenticatedIdentity {
+    pub principal: Principal,
+    pub scope: AuthScope,
+    pub transport: AuthTransport,
+    pub device_id: Option<String>,
+    pub session_id: Option<String>,
+    pub expires_at_ms: Option<i64>,
+    /// Optional non-secret ACL revision/fingerprint folded into weak ETags.
+    pub viewer_acl_tag: Option<String>,
+    /// Optional per-identity [`ReadAuthorizer`] composed monotonically (AND)
+    /// with any server-wide `ReadAuthorizer`.
+    pub read_authorizer: Option<Arc<dyn ReadAuthorizer>>,
+    /// Original device scope (for live role clamping in MultiUser mode).
+    pub(crate) device_scope: Option<DeviceScope>,
+    /// True when identity was minted by an external SSO transport (OIDC, trusted proxy, Tailscale).
+    pub(crate) is_external_sso: bool,
+    /// Provenance tag set exclusively by [`crate::device_auth::DeviceAuthStore`]
+    /// so primary `AuthBackend` grants carrying `device_id` cannot collide.
+    pub(crate) from_device_auth: bool,
+    /// Exact `store_uid` pinned to a scoped token (`imps1.` / `impc1.`).
+    pub(crate) pinned_store_uid: Option<String>,
+    /// True when identity was minted by [`crate::scoped_tokens::ScopedTokenStore`].
+    pub(crate) is_scoped_token: bool,
+    /// Optional explicit access mode (`ro` / `rw`) from a scoped token.
+    pub(crate) token_mode: Option<TokenAccessMode>,
+}
+
+impl AuthenticatedIdentity {
+    pub fn new(principal: Principal, scope: AuthScope, transport: AuthTransport) -> Self {
+        Self {
+            principal,
+            scope,
+            transport,
+            device_id: None,
+            session_id: None,
+            expires_at_ms: None,
+            viewer_acl_tag: None,
+            read_authorizer: None,
+            device_scope: None,
+            is_external_sso: false,
+            from_device_auth: false,
+            pinned_store_uid: None,
+            is_scoped_token: false,
+            token_mode: None,
+        }
+    }
+
+    pub fn is_expired_at(&self, now_ms: i64) -> bool {
+        self.expires_at_ms.is_some_and(|exp| now_ms >= exp)
+    }
+}
+
+impl fmt::Debug for AuthenticatedIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthenticatedIdentity")
+            .field("principal", &self.principal)
+            .field("scope", &self.scope)
+            .field("transport", &self.transport)
+            .field("device_id", &self.device_id)
+            .field("session_id", &self.session_id)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("viewer_acl_tag", &self.viewer_acl_tag)
+            .field(
+                "read_authorizer",
+                &self.read_authorizer.as_ref().map(|a| a.name()),
+            )
+            .finish()
+    }
+}
+
+/// Authentication failure returned by [`AuthBackend`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthError {
+    InvalidCredential,
+    Expired,
+    Revoked,
+    Forbidden,
+    Internal(String),
+}
+
+impl AuthError {
+    fn into_api_error(self) -> ApiError {
+        match self {
+            Self::InvalidCredential => ApiError::unauthorized("invalid credential"),
+            Self::Expired => ApiError::unauthorized("credential expired"),
+            Self::Revoked => ApiError::unauthorized("credential revoked"),
+            Self::Forbidden => ApiError::forbidden(),
+            Self::Internal(_) => ApiError::internal(),
+        }
+    }
+}
+
+/// Pluggable, domain-free authentication backend kept strictly outside Store
+/// tables and `store/export`.
+#[async_trait]
+pub trait AuthBackend: Send + Sync + 'static {
+    /// Stable `inst_*` instance identifier advertised in `HelloResponse`.
+    fn instance_id(&self) -> &str;
+
+    /// Static auth mode names advertised in `HelloResponse::auth_modes`.
+    fn auth_modes(&self) -> Vec<&'static str> {
+        vec!["bearer_token"]
+    }
+
+    /// Optional static auth capabilities advertised in `HelloResponse`.
+    fn capabilities(&self) -> Vec<&'static str> {
+        Vec::new()
+    }
+
+    /// Resolves a single Bearer or session-cookie credential into a verified
+    /// [`AuthenticatedIdentity`].
+    async fn authenticate(
+        &self,
+        credential: &AuthCredential,
+    ) -> Result<AuthenticatedIdentity, AuthError>;
+
+    /// Checks whether an already-authenticated identity remains active (polled
+    /// on open SSE streams). Errors fail closed and terminate the stream.
+    async fn is_active(&self, identity: &AuthenticatedIdentity) -> Result<bool, AuthError> {
+        Ok(!identity.is_expired_at(epoch_now_ms()))
+    }
+
+    /// Optional cancellation token fired immediately on credential revocation
+    /// to close open SSE streams without waiting for the next poll tick.
+    fn revocation_token(&self, _identity: &AuthenticatedIdentity) -> Option<CancellationToken> {
+        None
+    }
+}
+
+/// Default fail-closed [`AuthBackend`] that rejects every credential with `401`.
+#[derive(Debug, Clone)]
+pub struct DenyAllAuthBackend {
+    instance_id: String,
+}
+
+impl DenyAllAuthBackend {
+    pub fn new(instance_id: impl Into<String>) -> Self {
+        Self {
+            instance_id: instance_id.into(),
+        }
+    }
+
+    pub fn new_random() -> Result<Self, String> {
+        Ok(Self::new(generate_instance_id()?))
+    }
+}
+
+#[async_trait]
+impl AuthBackend for DenyAllAuthBackend {
+    fn instance_id(&self) -> &str {
+        &self.instance_id
+    }
+
+    fn auth_modes(&self) -> Vec<&'static str> {
+        Vec::new()
+    }
+
+    async fn authenticate(
+        &self,
+        _credential: &AuthCredential,
+    ) -> Result<AuthenticatedIdentity, AuthError> {
+        Err(AuthError::InvalidCredential)
+    }
+
+    async fn is_active(&self, _identity: &AuthenticatedIdentity) -> Result<bool, AuthError> {
+        Ok(false)
+    }
+}
+
+/// [`AuthBackend`] verifying scoped HMAC-SHA256 Bearer tokens minted by
+/// [`impromptu_store::mint_store_auth_token`].
+///
+/// Tokens are bound to a single canonical `human:*` or `agent:*` principal and
+/// optional `auth_scope` (so a token for Store A fails closed on Store B).
+pub struct HmacTokenAuthBackend {
+    instance_id: String,
+    secret: Zeroizing<[u8; 32]>,
+    auth_scope: Option<String>,
+    default_scope: AuthScope,
+}
+
+impl HmacTokenAuthBackend {
+    pub fn new(
+        instance_id: impl Into<String>,
+        secret: [u8; 32],
+        auth_scope: Option<String>,
+    ) -> Self {
+        Self {
+            instance_id: instance_id.into(),
+            secret: Zeroizing::new(secret),
+            auth_scope,
+            default_scope: AuthScope::Peer,
+        }
+    }
+
+    /// Sets the [`AuthScope`] granted to verified HMAC tokens (defaults to
+    /// [`AuthScope::Peer`]).
+    pub fn with_default_scope(mut self, scope: AuthScope) -> Self {
+        self.default_scope = scope;
+        self
+    }
+}
+
+impl fmt::Debug for HmacTokenAuthBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HmacTokenAuthBackend")
+            .field("instance_id", &self.instance_id)
+            .field("auth_scope", &self.auth_scope)
+            .field("default_scope", &self.default_scope)
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+impl AuthBackend for HmacTokenAuthBackend {
+    fn instance_id(&self) -> &str {
+        &self.instance_id
+    }
+
+    async fn authenticate(
+        &self,
+        credential: &AuthCredential,
+    ) -> Result<AuthenticatedIdentity, AuthError> {
+        let AuthCredential::Bearer(token) = credential else {
+            return Err(AuthError::InvalidCredential);
+        };
+        let raw_principal =
+            verify_store_auth_token(&self.secret, self.auth_scope.as_deref(), token.as_str())
+                .map_err(|_| AuthError::InvalidCredential)?;
+        let principal = Principal::parse(&raw_principal).map_err(|_| AuthError::Forbidden)?;
+        let scope = if self.default_scope == AuthScope::Owner && !principal.is_human() {
+            AuthScope::Peer
+        } else {
+            self.default_scope
+        };
+        Ok(AuthenticatedIdentity::new(
+            principal,
+            scope,
+            AuthTransport::Bearer,
+        ))
+    }
+}
+
+/// Parameters for registering a token in [`DigestTokenAuthBackend`].
+#[derive(Clone)]
+pub struct TokenGrant {
+    pub principal: Principal,
+    pub scope: AuthScope,
+    pub transport: AuthTransport,
+    pub device_id: Option<String>,
+    pub expires_at_ms: Option<i64>,
+    pub viewer_acl_tag: Option<String>,
+    pub read_authorizer: Option<Arc<dyn ReadAuthorizer>>,
+    pub(crate) device_scope: Option<DeviceScope>,
+    pub(crate) is_external_sso: bool,
+}
+
+impl TokenGrant {
+    pub fn bearer(principal: Principal, scope: AuthScope) -> Self {
+        Self {
+            principal,
+            scope,
+            transport: AuthTransport::Bearer,
+            device_id: None,
+            expires_at_ms: None,
+            viewer_acl_tag: None,
+            read_authorizer: None,
+            device_scope: None,
+            is_external_sso: false,
+        }
+    }
+
+    pub fn session_cookie(principal: Principal, scope: AuthScope) -> Self {
+        Self {
+            transport: AuthTransport::Cookie,
+            ..Self::bearer(principal, scope)
+        }
+    }
+}
+
+struct TokenEntry {
+    session_id: String,
+    digest: [u8; 32],
+    grant: TokenGrant,
+    revoked: bool,
+    cancel: CancellationToken,
+}
+
+fn digest_credential(transport: AuthTransport, raw: &str) -> [u8; 32] {
+    let mut h = Sha256::new();
+    match transport {
+        AuthTransport::Bearer => h.update(BEARER_DIGEST_DOMAIN),
+        AuthTransport::Cookie => h.update(SESSION_DIGEST_DOMAIN),
+    }
+    h.update(raw.as_bytes());
+    h.finalize().into()
+}
+
+/// Computes the domain-separated SHA-256 digest of a raw Bearer token for
+/// [`DigestTokenAuthBackend::insert_digest`] so operators can store digests
+/// rather than plaintext tokens in auth configuration files.
+pub fn digest_bearer_token(raw_token: &str) -> Result<[u8; 32], String> {
+    if raw_token.trim().is_empty() || raw_token.chars().any(char::is_control) {
+        return Err("token must be non-empty without control characters".into());
+    }
+    Ok(digest_credential(AuthTransport::Bearer, raw_token))
+}
+
+/// In-memory, digest-only [`AuthBackend`] storing domain-separated SHA-256
+/// hashes verified in constant time with [`ConstantTimeEq`], supporting token
+/// expiry and instant revocation via [`CancellationToken`].
+pub struct DigestTokenAuthBackend {
+    instance_id: String,
+    clock: ClockFn,
+    entries: Mutex<Vec<TokenEntry>>,
+    next_id: Mutex<u64>,
+}
+
+impl DigestTokenAuthBackend {
+    pub fn new(instance_id: impl Into<String>) -> Self {
+        Self {
+            instance_id: instance_id.into(),
+            clock: Arc::new(epoch_now_ms),
+            entries: Mutex::new(Vec::new()),
+            next_id: Mutex::new(1),
+        }
+    }
+
+    pub fn with_clock(mut self, clock: ClockFn) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Registers a raw token (storing only its domain-separated SHA-256 digest)
+    /// and returns its opaque `session_id`.
+    pub fn insert(&self, raw_token: &str, grant: TokenGrant) -> Result<String, String> {
+        if raw_token.trim().is_empty() || raw_token.chars().any(char::is_control) {
+            return Err("token must be non-empty without control characters".into());
+        }
+        let digest = digest_credential(grant.transport, raw_token);
+        Ok(self.insert_digest(digest, grant))
+    }
+
+    /// Registers a precomputed domain-separated SHA-256 token digest (see
+    /// [`digest_bearer_token`]) and returns its opaque `session_id`.
+    pub fn insert_digest(&self, digest: [u8; 32], grant: TokenGrant) -> String {
+        let session_id = {
+            let mut id = lock_or_recover(&self.next_id);
+            let cur = *id;
+            *id = cur.saturating_add(1);
+            format!("sess_{cur}")
+        };
+        let mut entries = lock_or_recover(&self.entries);
+        entries.retain(|e| {
+            let same = e.grant.transport == grant.transport && bool::from(e.digest.ct_eq(&digest));
+            if same {
+                e.cancel.cancel();
+            }
+            !same
+        });
+        entries.push(TokenEntry {
+            session_id: session_id.clone(),
+            digest,
+            grant,
+            revoked: false,
+            cancel: CancellationToken::new(),
+        });
+        session_id
+    }
+
+    /// Revokes a token by opaque `session_id`, cancelling any open SSE streams.
+    pub fn revoke_session(&self, session_id: &str) -> bool {
+        let mut entries = lock_or_recover(&self.entries);
+        let mut hit = false;
+        for entry in entries.iter_mut() {
+            if bool::from(entry.session_id.as_bytes().ct_eq(session_id.as_bytes())) {
+                entry.revoked = true;
+                entry.cancel.cancel();
+                hit = true;
+            }
+        }
+        hit
+    }
+
+    /// Revokes all tokens belonging to `device_id`.
+    pub fn revoke_device(&self, device_id: &str) -> usize {
+        let mut entries = lock_or_recover(&self.entries);
+        let mut count = 0usize;
+        for entry in entries.iter_mut() {
+            if entry.grant.device_id.as_deref() == Some(device_id) {
+                entry.revoked = true;
+                entry.cancel.cancel();
+                count += 1;
+            }
+        }
+        count
+    }
+}
+
+impl fmt::Debug for DigestTokenAuthBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DigestTokenAuthBackend")
+            .field("instance_id", &self.instance_id)
+            .field("entries", &lock_or_recover(&self.entries).len())
+            .finish()
+    }
+}
+
+#[async_trait]
+impl AuthBackend for DigestTokenAuthBackend {
+    fn instance_id(&self) -> &str {
+        &self.instance_id
+    }
+
+    fn auth_modes(&self) -> Vec<&'static str> {
+        vec!["bearer_token", "cookie"]
+    }
+
+    async fn authenticate(
+        &self,
+        credential: &AuthCredential,
+    ) -> Result<AuthenticatedIdentity, AuthError> {
+        let transport = match credential {
+            AuthCredential::Bearer(_) => AuthTransport::Bearer,
+            AuthCredential::SessionCookie(_) => AuthTransport::Cookie,
+            AuthCredential::DeviceCookie(_) => return Err(AuthError::InvalidCredential),
+        };
+        let candidate = digest_credential(transport, credential.secret());
+        let now_ms = (self.clock)();
+        let entries = lock_or_recover(&self.entries);
+        let mut matched: Option<&TokenEntry> = None;
+        for entry in entries.iter() {
+            let eq = entry.digest.ct_eq(&candidate);
+            if bool::from(eq) && entry.grant.transport == transport {
+                matched = Some(entry);
+            }
+        }
+        let Some(entry) = matched else {
+            return Err(AuthError::InvalidCredential);
+        };
+        if entry.revoked {
+            return Err(AuthError::Revoked);
+        }
+        if entry.grant.expires_at_ms.is_some_and(|exp| now_ms >= exp) {
+            return Err(AuthError::Expired);
+        }
+        Ok(AuthenticatedIdentity {
+            principal: entry.grant.principal.clone(),
+            scope: entry.grant.scope,
+            transport,
+            device_id: entry.grant.device_id.clone(),
+            session_id: Some(entry.session_id.clone()),
+            expires_at_ms: entry.grant.expires_at_ms,
+            viewer_acl_tag: entry.grant.viewer_acl_tag.clone(),
+            read_authorizer: entry.grant.read_authorizer.clone(),
+            device_scope: entry.grant.device_scope,
+            is_external_sso: entry.grant.is_external_sso,
+            from_device_auth: false,
+            pinned_store_uid: None,
+            is_scoped_token: false,
+            token_mode: None,
+        })
+    }
+
+    async fn is_active(&self, identity: &AuthenticatedIdentity) -> Result<bool, AuthError> {
+        let now_ms = (self.clock)();
+        if identity.is_expired_at(now_ms) {
+            return Ok(false);
+        }
+        let Some(sid) = identity.session_id.as_deref() else {
+            return Ok(false);
+        };
+        let entries = lock_or_recover(&self.entries);
+        Ok(entries.iter().any(|e| {
+            bool::from(e.session_id.as_bytes().ct_eq(sid.as_bytes()))
+                && !e.revoked
+                && e.grant.expires_at_ms.is_none_or(|exp| now_ms < exp)
+        }))
+    }
+
+    fn revocation_token(&self, identity: &AuthenticatedIdentity) -> Option<CancellationToken> {
+        let sid = identity.session_id.as_deref()?;
+        let entries = lock_or_recover(&self.entries);
+        entries
+            .iter()
+            .find(|e| bool::from(e.session_id.as_bytes().ct_eq(sid.as_bytes())))
+            .map(|e| e.cancel.clone())
+    }
+}
+
+/// Verified per-request authentication context injected by [`auth_middleware`].
+#[derive(Clone)]
+pub(crate) struct AuthContext {
+    pub(crate) identity: AuthenticatedIdentity,
+    pub(crate) session: StoreSessionAuth,
+}
+
+impl AuthContext {
+    pub(crate) fn require_write(&self, read_only: bool) -> Result<(), ApiError> {
+        if read_only {
+            return Err(ApiError::forbidden_reason("store is read-only"));
+        }
+        if !self.identity.scope.can_write() {
+            return Err(ApiError::forbidden());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_owner(&self) -> Result<(), ApiError> {
+        if !self.identity.scope.is_owner() || !self.identity.principal.is_human() {
+            return Err(ApiError::forbidden());
+        }
+        Ok(())
+    }
+}
+
+/// Composes a primary [`AuthBackend`] with a persistent [`DeviceAuthStore`],
+/// checking `DeviceCookie` strictly against `DeviceAuthStore` and falling back
+/// from `primary` to `DeviceAuthStore` on `Bearer`/`SessionCookie` ONLY when
+/// `primary` returns [`AuthError::InvalidCredential`].
+pub(crate) struct CompositeAuthBackend {
+    primary: Arc<dyn AuthBackend>,
+    device_auth: Arc<DeviceAuthStore>,
+}
+
+impl CompositeAuthBackend {
+    pub(crate) fn new(primary: Arc<dyn AuthBackend>, device_auth: Arc<DeviceAuthStore>) -> Self {
+        Self {
+            primary,
+            device_auth,
+        }
+    }
+}
+
+#[async_trait]
+impl AuthBackend for CompositeAuthBackend {
+    fn instance_id(&self) -> &str {
+        self.primary.instance_id()
+    }
+
+    fn auth_modes(&self) -> Vec<&'static str> {
+        let mut modes = self.primary.auth_modes();
+        for m in self.device_auth.auth_modes() {
+            if !modes.contains(&m) {
+                modes.push(m);
+            }
+        }
+        modes
+    }
+
+    fn capabilities(&self) -> Vec<&'static str> {
+        let mut caps = self.primary.capabilities();
+        for c in self.device_auth.capabilities() {
+            if !caps.contains(&c) {
+                caps.push(c);
+            }
+        }
+        caps
+    }
+
+    async fn authenticate(
+        &self,
+        credential: &AuthCredential,
+    ) -> Result<AuthenticatedIdentity, AuthError> {
+        if matches!(credential, AuthCredential::DeviceCookie(_)) {
+            return self.device_auth.authenticate(credential).await;
+        }
+        match self.primary.authenticate(credential).await {
+            Err(AuthError::InvalidCredential) => self.device_auth.authenticate(credential).await,
+            other => other,
+        }
+    }
+
+    async fn is_active(&self, identity: &AuthenticatedIdentity) -> Result<bool, AuthError> {
+        if identity.from_device_auth {
+            self.device_auth.is_active(identity).await
+        } else {
+            self.primary.is_active(identity).await
+        }
+    }
+
+    fn revocation_token(&self, identity: &AuthenticatedIdentity) -> Option<CancellationToken> {
+        if identity.from_device_auth {
+            self.device_auth.revocation_token(identity)
+        } else {
+            self.primary.revocation_token(identity)
+        }
+    }
+}
+
+/// Chains a primary [`AuthBackend`] with a secondary [`AuthBackend`] (used when
+/// OIDC mints session cookies/bearer tokens alongside a primary static or
+/// delegate backend).
+pub(crate) struct ChainAuthBackend {
+    primary: Arc<dyn AuthBackend>,
+    secondary: Arc<dyn AuthBackend>,
+}
+
+impl ChainAuthBackend {
+    pub(crate) fn new(primary: Arc<dyn AuthBackend>, secondary: Arc<dyn AuthBackend>) -> Self {
+        Self { primary, secondary }
+    }
+}
+
+#[async_trait]
+impl AuthBackend for ChainAuthBackend {
+    fn instance_id(&self) -> &str {
+        self.primary.instance_id()
+    }
+
+    fn auth_modes(&self) -> Vec<&'static str> {
+        let mut modes = self.primary.auth_modes();
+        for m in self.secondary.auth_modes() {
+            if !modes.contains(&m) {
+                modes.push(m);
+            }
+        }
+        modes
+    }
+
+    fn capabilities(&self) -> Vec<&'static str> {
+        let mut caps = self.primary.capabilities();
+        for c in self.secondary.capabilities() {
+            if !caps.contains(&c) {
+                caps.push(c);
+            }
+        }
+        caps
+    }
+
+    async fn authenticate(
+        &self,
+        credential: &AuthCredential,
+    ) -> Result<AuthenticatedIdentity, AuthError> {
+        match self.primary.authenticate(credential).await {
+            Err(AuthError::InvalidCredential) => self.secondary.authenticate(credential).await,
+            other => other,
+        }
+    }
+
+    async fn is_active(&self, identity: &AuthenticatedIdentity) -> Result<bool, AuthError> {
+        match self.primary.is_active(identity).await {
+            Ok(false) | Err(AuthError::InvalidCredential) => {
+                self.secondary.is_active(identity).await
+            }
+            other => other,
+        }
+    }
+
+    fn revocation_token(&self, identity: &AuthenticatedIdentity) -> Option<CancellationToken> {
+        self.primary
+            .revocation_token(identity)
+            .or_else(|| self.secondary.revocation_token(identity))
+    }
+}
+
+/// Composes [`crate::scoped_tokens::ScopedTokenStore`] ahead of an inner
+/// [`AuthBackend`], routing `is_active` and `revocation_token` strictly by
+/// `identity.is_scoped_token` so non-scoped backends keep their exact
+/// live-revocation semantics.
+pub(crate) struct ScopedChainAuthBackend {
+    scoped: Arc<crate::scoped_tokens::ScopedTokenStore>,
+    inner: Arc<dyn AuthBackend>,
+}
+
+impl ScopedChainAuthBackend {
+    pub(crate) fn new(
+        scoped: Arc<crate::scoped_tokens::ScopedTokenStore>,
+        inner: Arc<dyn AuthBackend>,
+    ) -> Self {
+        Self { scoped, inner }
+    }
+}
+
+#[async_trait]
+impl AuthBackend for ScopedChainAuthBackend {
+    fn instance_id(&self) -> &str {
+        self.inner.instance_id()
+    }
+
+    fn auth_modes(&self) -> Vec<&'static str> {
+        let mut modes = self.inner.auth_modes();
+        if !modes.is_empty() {
+            for m in self.scoped.auth_modes() {
+                if !modes.contains(&m) {
+                    modes.push(m);
+                }
+            }
+        }
+        modes
+    }
+
+    fn capabilities(&self) -> Vec<&'static str> {
+        let mut caps = self.inner.capabilities();
+        for c in self.scoped.capabilities() {
+            if !caps.contains(&c) {
+                caps.push(c);
+            }
+        }
+        caps
+    }
+
+    async fn authenticate(
+        &self,
+        credential: &AuthCredential,
+    ) -> Result<AuthenticatedIdentity, AuthError> {
+        match self.scoped.authenticate(credential).await {
+            Err(AuthError::InvalidCredential) => self.inner.authenticate(credential).await,
+            other => other,
+        }
+    }
+
+    async fn is_active(&self, identity: &AuthenticatedIdentity) -> Result<bool, AuthError> {
+        if identity.is_scoped_token {
+            self.scoped.is_active(identity).await
+        } else {
+            self.inner.is_active(identity).await
+        }
+    }
+
+    fn revocation_token(&self, identity: &AuthenticatedIdentity) -> Option<CancellationToken> {
+        if identity.is_scoped_token {
+            self.scoped.revocation_token(identity)
+        } else {
+            self.inner.revocation_token(identity)
+        }
+    }
+}
+
+fn has_query_token(query: Option<&str>) -> bool {
+    let Some(q) = query else { return false };
+    q.split('&').any(|pair| {
+        let key = pair.split_once('=').map_or(pair, |(k, _)| k);
+        key.eq_ignore_ascii_case("token")
+            || key.eq_ignore_ascii_case("access_token")
+            || key.eq_ignore_ascii_case("auth_token")
+    })
+}
+
+pub(crate) fn extract_named_cookie_value(
+    headers: &HeaderMap,
+    name: &str,
+) -> Result<Option<String>, ApiError> {
+    let mut found: Option<String> = None;
+    for hv in headers.get_all(header::COOKIE) {
+        let raw = hv
+            .to_str()
+            .map_err(|_| ApiError::unauthorized("malformed Cookie header"))?;
+        for part in raw.split(';') {
+            let Some((k, v)) = part.split_once('=') else {
+                continue;
+            };
+            if k.trim() != name {
+                continue;
+            }
+            let val = v.trim();
+            if val.is_empty() || val.chars().any(char::is_control) {
+                return Err(ApiError::unauthorized("malformed session cookie"));
+            }
+            if let Some(prev) = &found {
+                if !ct_eq(prev.as_bytes(), val.as_bytes()) {
+                    return Err(ApiError::unauthorized("duplicate session cookie"));
+                }
+            } else {
+                found = Some(val.to_string());
+            }
+        }
+    }
+    Ok(found)
+}
+
+pub(crate) fn has_named_cookie(headers: &HeaderMap, name: &str) -> bool {
+    !matches!(extract_named_cookie_value(headers, name), Ok(None))
+}
+
+pub(crate) fn has_any_cookie(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .any(|v| v.to_str().map_or(true, |s| !s.trim().is_empty()))
+}
+
+fn extract_credential(headers: &HeaderMap) -> Result<AuthCredential, ApiError> {
+    let mut auth_vals = headers.get_all(header::AUTHORIZATION).iter();
+    if let Some(first) = auth_vals.next() {
+        if auth_vals.next().is_some() {
+            return Err(ApiError::unauthorized("multiple Authorization headers"));
+        }
+        let raw = first
+            .to_str()
+            .map_err(|_| ApiError::unauthorized("malformed Authorization header"))?
+            .trim();
+        let Some((scheme, rest)) = raw.split_once(' ') else {
+            return Err(ApiError::unauthorized("malformed Authorization header"));
+        };
+        if !scheme.eq_ignore_ascii_case("bearer") {
+            return Err(ApiError::unauthorized("unsupported Authorization scheme"));
+        }
+        let token = rest.trim();
+        if token.is_empty() || token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(ApiError::unauthorized("malformed Bearer token"));
+        }
+        return Ok(AuthCredential::Bearer(Zeroizing::new(token.to_string())));
+    }
+
+    if let Some(val) = extract_named_cookie_value(headers, HOST_SESSION_COOKIE_NAME)? {
+        return Ok(AuthCredential::SessionCookie(Zeroizing::new(val)));
+    }
+    if let Some(val) = extract_named_cookie_value(headers, SESSION_COOKIE_NAME)? {
+        return Ok(AuthCredential::SessionCookie(Zeroizing::new(val)));
+    }
+    if let Some(val) = extract_named_cookie_value(headers, HOST_DEVICE_COOKIE_NAME)? {
+        return Ok(AuthCredential::DeviceCookie(Zeroizing::new(val)));
+    }
+    if let Some(val) = extract_named_cookie_value(headers, DEVICE_COOKIE_NAME)? {
+        return Ok(AuthCredential::DeviceCookie(Zeroizing::new(val)));
+    }
+    Err(ApiError::unauthorized("authentication required"))
+}
+
+fn check_principal_header(headers: &HeaderMap, expected: &Principal) -> Result<(), ApiError> {
+    let mut vals = headers.get_all(PRINCIPAL_HEADER).iter();
+    let Some(first) = vals.next() else {
+        return Ok(());
+    };
+    if vals.next().is_some() {
+        return Err(ApiError::forbidden());
+    }
+    let raw = first.to_str().map_err(|_| ApiError::forbidden())?;
+    let parsed = Principal::parse(raw).map_err(|_| ApiError::forbidden())?;
+    if &parsed != expected {
+        return Err(ApiError::forbidden());
+    }
+    Ok(())
+}
+
+fn check_protocol_version(headers: &HeaderMap, min_version: u32) -> Result<(), ApiError> {
+    let mut vals = headers.get_all(PROTOCOL_VERSION_HEADER).iter();
+    let Some(first) = vals.next() else {
+        return Ok(());
+    };
+    if vals.next().is_some() {
+        return Err(ApiError::bad_request(
+            "multiple x-imp-protocol-version headers",
+        ));
+    }
+    let raw = first
+        .to_str()
+        .map_err(|_| ApiError::bad_request("invalid x-imp-protocol-version header"))?
+        .trim();
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ApiError::bad_request(
+            "invalid x-imp-protocol-version header",
+        ));
+    }
+    let version = raw
+        .parse::<u32>()
+        .map_err(|_| ApiError::bad_request("invalid x-imp-protocol-version header"))?;
+    if version < min_version || version > DISCOVERY_PROTOCOL_VERSION {
+        return Err(ApiError::new(
+            StatusCode::UPGRADE_REQUIRED,
+            ErrorCode::UpgradeRequired,
+            format!(
+                "unsupported protocol version {version}; supported range is {min_version}..={DISCOVERY_PROTOCOL_VERSION}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_single_origin(headers: &HeaderMap) -> Result<Option<&str>, ()> {
+    let mut vals = headers.get_all(header::ORIGIN).iter();
+    let Some(first) = vals.next() else {
+        return Ok(None);
+    };
+    if vals.next().is_some() {
+        return Err(());
+    }
+    first.to_str().map(|s| Some(s.trim())).map_err(|_| ())
+}
+
+pub(crate) fn is_trusted_proxy_peer(peer: Option<IpAddr>, trusted: &[IpCidr]) -> bool {
+    peer.is_some_and(|ip| trusted.iter().any(|cidr| cidr.contains(ip)))
+}
+
+pub(crate) fn client_ip_from_request(
+    peer_ip: Option<IpAddr>,
+    headers: &HeaderMap,
+    trusted_proxy: bool,
+    trusted_proxies: &[IpCidr],
+) -> Option<IpAddr> {
+    if trusted_proxy {
+        if let Some(xff) = hdr(headers, "x-forwarded-for") {
+            let mut leftmost = None;
+            for part in xff.split(',').rev() {
+                if let Ok(ip) = part.trim().parse::<IpAddr>() {
+                    leftmost = Some(ip);
+                    if !is_trusted_proxy_peer(Some(ip), trusted_proxies) {
+                        return Some(ip);
+                    }
+                }
+            }
+            if let Some(ip) = leftmost {
+                return Some(ip);
+            }
+        }
+    }
+    peer_ip
+}
+
+const PROXY_USER_HEADERS: &[&str] = &[
+    "x-forwarded-user",
+    "x-remote-user",
+    "remote-user",
+    "x-auth-request-user",
+    "x-auth-request-email",
+    "x-forwarded-email",
+    crate::tailscale::TAILSCALE_USER_LOGIN_HEADER,
+    crate::tailscale::TAILSCALE_USER_NAME_HEADER,
+    crate::tailscale::TAILSCALE_USER_PIC_HEADER,
+    crate::tailscale::TAILSCALE_HEADERS_INFO_HEADER,
+];
+
+fn normalize_forwarded_proto(headers: &HeaderMap) -> Option<&'static str> {
+    let raw = headers.get("x-forwarded-proto")?.to_str().ok()?;
+    let first = raw.split(',').next()?.trim();
+    if first.eq_ignore_ascii_case("https") {
+        Some("https")
+    } else if first.eq_ignore_ascii_case("http") {
+        Some("http")
+    } else {
+        None
+    }
+}
+
+fn normalize_forwarded_host(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get("x-forwarded-host")?.to_str().ok()?;
+    let first = raw.split(',').next()?.trim();
+    let auth: Authority = first.parse().ok()?;
+    if auth.as_str() != first {
+        return None;
+    }
+    let (host, port) = parse_strict_host_port(&auth)?;
+    Some(match port {
+        Some(p) => format!("{host}:{p}"),
+        None => host,
+    })
+}
+
+fn normalize_forwarded_for(headers: &HeaderMap) -> Option<String> {
+    let mut ips = Vec::new();
+    for val in headers.get_all("x-forwarded-for") {
+        let raw = val.to_str().ok()?;
+        for part in raw.split(',') {
+            let entry = part.trim();
+            if entry.is_empty() {
+                return None;
+            }
+            let ip: IpAddr = entry.parse().ok()?;
+            ips.push(ip.to_string());
+        }
+    }
+    (!ips.is_empty()).then(|| ips.join(", "))
+}
+
+fn normalize_forwarded_prefix(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get("x-forwarded-prefix")?.to_str().ok()?;
+    let first = raw.split(',').next()?.trim();
+    let norm = normalize_base_path(first).ok()?;
+    (!norm.is_empty()).then_some(norm)
+}
+
+fn replace_or_remove_header(headers: &mut HeaderMap, name: &'static str, val: Option<String>) {
+    match val.and_then(|s| HeaderValue::from_str(&s).ok()) {
+        Some(hv) => {
+            headers.insert(HeaderName::from_static(name), hv);
+        }
+        None => {
+            headers.remove(name);
+        }
+    }
+}
+
+fn sanitize_forwarded_headers(
+    headers: &mut HeaderMap,
+    trusted: bool,
+    proxy_cfg: &ProxyAuthConfig,
+) {
+    if !trusted {
+        let custom_proxy_hdr = proxy_cfg.header.trim().to_ascii_lowercase();
+        let to_remove: Vec<HeaderName> = headers
+            .keys()
+            .filter(|k| {
+                let s = k.as_str();
+                s.starts_with("x-forwarded-")
+                    || s == "forwarded"
+                    || s == "x-real-ip"
+                    || PROXY_USER_HEADERS.contains(&s)
+                    || (!custom_proxy_hdr.is_empty()
+                        && custom_proxy_hdr != PRINCIPAL_HEADER
+                        && s == custom_proxy_hdr)
+            })
+            .cloned()
+            .collect();
+        for name in to_remove {
+            headers.remove(&name);
+        }
+        crate::tailscale::strip_tailscale_identity_headers(headers);
+        return;
+    }
+
+    if headers.contains_key("x-forwarded-proto") {
+        let proto = normalize_forwarded_proto(headers).map(str::to_string);
+        replace_or_remove_header(headers, "x-forwarded-proto", proto);
+    }
+    if headers.contains_key("x-forwarded-host") {
+        let host = normalize_forwarded_host(headers);
+        replace_or_remove_header(headers, "x-forwarded-host", host);
+    }
+    if headers.contains_key("x-forwarded-for") {
+        let xff = normalize_forwarded_for(headers);
+        replace_or_remove_header(headers, "x-forwarded-for", xff);
+    }
+    if headers.contains_key("x-forwarded-prefix") {
+        let pfx = normalize_forwarded_prefix(headers);
+        replace_or_remove_header(headers, "x-forwarded-prefix", pfx);
+    }
+    for &name in PROXY_USER_HEADERS {
+        if headers.contains_key(name) {
+            let valid = headers
+                .get_all(name)
+                .iter()
+                .all(|v| v.to_str().is_ok_and(|s| !s.chars().any(char::is_control)));
+            if !valid {
+                headers.remove(name);
+            }
+        }
+    }
+    crate::tailscale::sanitize_trusted_tailscale_headers(headers);
+}
+
+/// Outermost middleware enforcing the fail-closed `Tailscale-Funnel-Request`
+/// guard and `store.http.trusted_proxies` header sanitization against the
+/// immediate peer (`SocketAddr` or Unix `SO_PEERCRED`).
+pub(crate) async fn trusted_proxy_middleware(
+    State(state): State<AppState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let is_funnel = req
+        .headers()
+        .contains_key(crate::tailscale::TAILSCALE_FUNNEL_HEADER);
+    if is_funnel
+        && !crate::tailscale::is_funnel_path_allowed(
+            req.uri().path(),
+            &state.config.base_path,
+            state.config.allow_funnel,
+            &state.config.funnel_allow_paths,
+        )
+    {
+        return ApiError::forbidden_reason("Tailscale Funnel requests are not accepted")
+            .into_response();
+    }
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip());
+    let has_ts_unix = match req
+        .extensions()
+        .get::<ConnectInfo<TailscaleUnixPeerCred>>()
+        .map(|ci| ci.0)
+    {
+        Some(cred) => {
+            let expected_uid = state
+                .config
+                .auth
+                .tailscale
+                .expected_daemon_uid
+                .unwrap_or(0);
+            if cred.uid != expected_uid {
+                sanitize_forwarded_headers(req.headers_mut(), false, &state.config.auth.proxy);
+                return ApiError::forbidden_reason("untrusted Unix socket peer UID")
+                    .into_response();
+            }
+            true
+        }
+        None => false,
+    };
+    let trusted =
+        is_trusted_proxy_peer(peer_ip, &state.config.trusted_proxies) || has_ts_unix;
+    sanitize_forwarded_headers(req.headers_mut(), trusted, &state.config.auth.proxy);
+    // `INV-CLOUD-04`: When Unix-socket Tailscale identity auth is active, TCP
+    // loopback (`127.0.0.1`) is NEVER trusted for `Tailscale-User-*` headers —
+    // even when listed in `trusted_proxies` for reverse-proxy `X-Forwarded-*`.
+    if is_funnel || (!has_ts_unix && state.config.auth.tailscale.identity_auth) {
+        crate::tailscale::strip_tailscale_identity_headers(req.headers_mut());
+    }
+    req.extensions_mut().insert(TrustedProxy(trusted));
+    req.extensions_mut().insert(FunnelRequest(is_funnel));
+    next.run(req).await
+}
+
+pub(crate) fn is_https_request(headers: &HeaderMap, trusted_proxy: bool) -> bool {
+    trusted_proxy
+        && hdr(headers, "x-forwarded-proto").is_some_and(|v| {
+            v.split(',')
+                .next()
+                .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
+        })
+}
+
+pub(crate) fn effective_request_host_port(
+    headers: &HeaderMap,
+    trusted_proxy: bool,
+) -> Option<(String, Option<u16>)> {
+    if trusted_proxy {
+        if let Some(fwd) = hdr(headers, "x-forwarded-host")
+            .and_then(|h| h.split(',').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Ok(hp) = split_host_port(fwd) {
+                return Some(hp);
+            }
+        }
+    }
+    let raw_host = hdr(headers, header::HOST.as_str())?.trim();
+    split_host_port(raw_host).ok()
+}
+
+pub(crate) fn effective_request_host(headers: &HeaderMap, trusted_proxy: bool) -> Option<String> {
+    effective_request_host_port(headers, trusted_proxy).map(|(h, _)| h)
+}
+
+pub(crate) fn resolve_request_origin_with(
+    headers: &HeaderMap,
+    trusted_proxy: bool,
+) -> Result<String, ApiError> {
+    let scheme = if is_https_request(headers, trusted_proxy) {
+        "https"
+    } else {
+        "http"
+    };
+    let (host, port) = effective_request_host_port(headers, trusted_proxy)
+        .ok_or_else(|| ApiError::forbidden_reason("missing or invalid Host header"))?;
+    let is_default = matches!((scheme, port), ("http", Some(80)) | ("https", Some(443)));
+    let auth = match port.filter(|_| !is_default) {
+        Some(p) => format!("{host}:{p}"),
+        None => host,
+    };
+    Ok(format!("{scheme}://{auth}"))
+}
+
+pub(crate) fn is_allowed_origin_host(
+    origin_host: &str,
+    headers: &HeaderMap,
+    allow_remote: bool,
+    trusted_proxy: bool,
+) -> bool {
+    let Some(req_host) = effective_request_host(headers, trusted_proxy) else {
+        return false;
+    };
+    if is_loopback_host(origin_host) {
+        return is_loopback_host(&req_host);
+    }
+    (allow_remote || trusted_proxy) && origin_host.eq_ignore_ascii_case(&req_host)
+}
+
+fn is_local_cleartext_host(host: &str) -> bool {
+    if is_loopback_host(host) {
+        return true;
+    }
+    let bare = strip_brackets(host);
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+            IpAddr::V6(v6) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    v4.is_loopback() || v4.is_private() || v4.is_link_local()
+                } else {
+                    v6.is_loopback()
+                        || ((v6.segments()[0] & 0xfe00) == 0xfc00
+                            && !crate::tailscale::is_tailscale_ipv6_ula(v6))
+                        || (v6.segments()[0] & 0xffc0) == 0xfe80
+                }
+            }
+        };
+    }
+    if host.contains('[') || host.contains(']') {
+        return false;
+    }
+    let lc = bare.to_ascii_lowercase();
+    if lc.is_empty() || lc.contains(':') || lc.starts_with('.') {
+        return false;
+    }
+    lc.ends_with(".local") || lc.ends_with(".localhost") || !lc.contains('.')
+}
+
+pub(crate) fn should_set_session_cookie_secure(headers: &HeaderMap, trusted_proxy: bool) -> bool {
+    if is_https_request(headers, trusted_proxy) {
+        return true;
+    }
+    let Some(host) = effective_request_host(headers, trusted_proxy) else {
+        return true;
+    };
+    !is_local_cleartext_host(&host)
+}
+
+fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map_or_else(|| v6.is_loopback(), |v4| v4.is_loopback()),
+    }
+}
+
+pub(crate) fn should_set_device_cookie_secure(
+    headers: &HeaderMap,
+    trusted_proxy: bool,
+    peer_ip: Option<IpAddr>,
+) -> bool {
+    if is_https_request(headers, trusted_proxy) {
+        return true;
+    }
+    if trusted_proxy
+        && [
+            "x-forwarded-proto",
+            "x-forwarded-host",
+            "x-forwarded-for",
+            "forwarded",
+            "x-real-ip",
+        ]
+        .iter()
+        .any(|name| headers.contains_key(*name))
+    {
+        return true;
+    }
+    if !peer_ip.is_some_and(is_loopback_ip) {
+        return true;
+    }
+    let Some(host) = effective_request_host(headers, trusted_proxy) else {
+        return true;
+    };
+    !is_loopback_host(&host)
+}
+
+fn scoped_cookie_header(
+    name: &str,
+    token: &str,
+    max_age_secs: u64,
+    secure: bool,
+    clear: bool,
+    base_path: &str,
+) -> String {
+    let sec = if secure { "; Secure" } else { "" };
+    let path = if base_path.is_empty() { "/" } else { base_path };
+    if clear {
+        format!("{name}=; HttpOnly; SameSite=Lax; Path={path}; Max-Age=0{sec}")
+    } else {
+        format!("{name}={token}; HttpOnly; SameSite=Lax; Path={path}; Max-Age={max_age_secs}{sec}")
+    }
+}
+
+pub(crate) fn session_cookie_header(
+    token: &str,
+    max_age_secs: u64,
+    secure: bool,
+    clear: bool,
+    base_path: &str,
+) -> String {
+    scoped_cookie_header(
+        SESSION_COOKIE_NAME,
+        token,
+        max_age_secs,
+        secure,
+        clear,
+        base_path,
+    )
+}
+
+pub(crate) fn device_cookie_header(
+    token: &str,
+    max_age_secs: u64,
+    secure: bool,
+    clear: bool,
+    base_path: &str,
+) -> String {
+    scoped_cookie_header(
+        DEVICE_COOKIE_NAME,
+        token,
+        max_age_secs,
+        secure,
+        clear,
+        base_path,
+    )
+}
+
+/// Formats an HTTPS-only `HttpOnly; Secure; SameSite=Strict` cookie header using
+/// the RFC 6265bis `__Host-` prefix when mounted at `/` (`base_path.is_empty()`),
+/// or falling back to `fallback_name` scoped to `Path=<base_path>` on sub-paths.
+fn strict_host_cookie_header(
+    host_name: &str,
+    fallback_name: &str,
+    token: &str,
+    max_age_secs: u64,
+    clear: bool,
+    base_path: &str,
+) -> String {
+    let (name, path) = if base_path.is_empty() {
+        (host_name, "/")
+    } else {
+        (fallback_name, base_path)
+    };
+    if clear {
+        format!("{name}=; HttpOnly; Secure; SameSite=Strict; Path={path}; Max-Age=0")
+    } else {
+        format!("{name}={token}; HttpOnly; Secure; SameSite=Strict; Path={path}; Max-Age={max_age_secs}")
+    }
+}
+
+pub(crate) fn strict_session_cookie_header(
+    token: &str,
+    max_age_secs: u64,
+    clear: bool,
+    base_path: &str,
+) -> String {
+    strict_host_cookie_header(
+        HOST_SESSION_COOKIE_NAME,
+        SESSION_COOKIE_NAME,
+        token,
+        max_age_secs,
+        clear,
+        base_path,
+    )
+}
+
+pub(crate) fn strict_device_cookie_header(
+    token: &str,
+    max_age_secs: u64,
+    clear: bool,
+    base_path: &str,
+) -> String {
+    strict_host_cookie_header(
+        HOST_DEVICE_COOKIE_NAME,
+        DEVICE_COOKIE_NAME,
+        token,
+        max_age_secs,
+        clear,
+        base_path,
+    )
+}
+
+pub(crate) fn append_strict_web_cookies(
+    headers: &mut HeaderMap,
+    bundle: &crate::device_auth::WebCookieBundle,
+    base_path: &str,
+) {
+    let dev_cookie = strict_device_cookie_header(
+        &bundle.device_token,
+        bundle.device_expires_in,
+        false,
+        base_path,
+    );
+    let sess_cookie = strict_session_cookie_header(
+        &bundle.session_token,
+        bundle.session_expires_in,
+        false,
+        base_path,
+    );
+    for raw in [dev_cookie, sess_cookie] {
+        if let Ok(hv) = HeaderValue::from_str(&raw) {
+            headers.append(header::SET_COOKIE, hv);
+        }
+    }
+}
+
+pub(crate) fn check_cookie_csrf(
+    method: &Method,
+    headers: &HeaderMap,
+    allow_remote: bool,
+    trusted_proxy: bool,
+) -> Result<(), ApiError> {
+    if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        return Ok(());
+    }
+    let mut sfs_vals = headers.get_all("sec-fetch-site").iter();
+    let sfs_single = if let Some(first) = sfs_vals.next() {
+        if sfs_vals.next().is_some() {
+            return Err(ApiError::forbidden_reason(
+                "cross-origin cookie request rejected",
+            ));
+        }
+        let val = first.to_str().map_err(|_| ApiError::forbidden())?.trim();
+        if !val.eq_ignore_ascii_case("same-origin") && !val.eq_ignore_ascii_case("none") {
+            return Err(ApiError::forbidden_reason(
+                "cross-origin cookie request rejected",
+            ));
+        }
+        Some(val)
+    } else {
+        None
+    };
+    let origin = parse_single_origin(headers)
+        .map_err(|_| ApiError::forbidden_reason("invalid Origin header"))?;
+    let Some(raw_origin) = origin else {
+        let is_same_origin_fetch =
+            sfs_single.is_some_and(|v| v.eq_ignore_ascii_case("same-origin"));
+        return if is_same_origin_fetch {
+            Ok(())
+        } else {
+            Err(ApiError::forbidden_reason(
+                "missing Origin header for cookie request",
+            ))
+        };
+    };
+    let norm_origin = validate_cors_origin(raw_origin)
+        .map_err(|_| ApiError::forbidden_reason("invalid Origin header"))?;
+    let Some((scheme, origin_auth)) = norm_origin.split_once("://") else {
+        return Err(ApiError::forbidden_reason("invalid Origin header"));
+    };
+    if !matches!(scheme, "http" | "https") {
+        return Err(ApiError::forbidden_reason(
+            "cross-origin cookie request rejected",
+        ));
+    }
+    let Some(host) = effective_request_host(headers, trusted_proxy) else {
+        return Err(ApiError::forbidden_reason("missing or invalid Host header"));
+    };
+    if !is_allowed_origin_host(&host, headers, allow_remote, trusted_proxy) {
+        return Err(ApiError::forbidden_reason(
+            "cross-origin cookie request rejected",
+        ));
+    }
+    let Some(origin_host) = authority_host(origin_auth) else {
+        return Err(ApiError::forbidden_reason("invalid Origin header"));
+    };
+    if !is_allowed_origin_host(&origin_host, headers, allow_remote, trusted_proxy) {
+        return Err(ApiError::forbidden_reason(
+            "cross-origin cookie request rejected",
+        ));
+    }
+    let expected_origin = resolve_request_origin_with(headers, trusted_proxy)?;
+    if norm_origin != expected_origin {
+        return Err(ApiError::forbidden_reason(
+            "cross-origin cookie request rejected",
+        ));
+    }
+    Ok(())
+}
+
+/// Maps an external login / handle / email (`"alice@example.com"`, `"alice"`,
+/// or `"human:alice"`) into a validated `Principal::Human("human:<id>")`,
+/// enforcing `allowed_domains` when non-empty and multi-user principal rules
+/// when `multi_user` is true.
+pub(crate) fn map_external_login_to_human_principal(
+    raw: &str,
+    allowed_domains: &[String],
+    multi_user: bool,
+) -> Result<Principal, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err("empty or control-character login".to_string());
+    }
+    let without_prefix = trimmed.strip_prefix("human:").unwrap_or(trimmed);
+    let local = if let Some((l, dom)) = without_prefix.split_once('@') {
+        if !allowed_domains.is_empty() {
+            let dom_lc = dom.trim().to_ascii_lowercase();
+            if !allowed_domains.iter().any(|d| d == &dom_lc) {
+                return Err(format!("login domain '{dom_lc}' is not in allowed_domains"));
+            }
+        }
+        l
+    } else {
+        if !allowed_domains.is_empty() {
+            return Err("login is missing email domain required by allowed_domains".to_string());
+        }
+        without_prefix
+    };
+    let normalized = local.trim().to_ascii_lowercase();
+    if normalized.is_empty()
+        || normalized.len() > 64
+        || normalized.contains("--")
+        || !normalized
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        || matches!(
+            normalized.as_str(),
+            "store"
+                | "system"
+                | "plugin"
+                | "agent"
+                | "role"
+                | "human"
+                | "owner"
+                | "local"
+                | "user"
+                | "you"
+                | "all"
+                | "personal"
+                | "team"
+        )
+    {
+        return Err(format!("invalid human login handle '{normalized}'"));
+    }
+    let candidate = format!("human:{normalized}");
+    if multi_user {
+        validate_multi_user_principal("external login", &candidate).map_err(|e| e.to_string())?;
+    }
+    Principal::parse(&candidate).map_err(|_| format!("invalid human principal '{candidate}'"))
+}
+
+fn min_auth_scope(a: AuthScope, b: AuthScope) -> AuthScope {
+    let rank = |s: AuthScope| match s {
+        AuthScope::ReadOnly => 0u8,
+        AuthScope::Peer => 1u8,
+        AuthScope::Owner => 2u8,
+    };
+    if rank(a) <= rank(b) {
+        a
+    } else {
+        b
+    }
+}
+
+fn store_members_table_spec() -> TableSpec {
+    TableSpec {
+        name: "store_members".into(),
+        primary_key: "principal".into(),
+        columns: vec![
+            ColSpec::new("principal", ColType::Text),
+            ColSpec::new("role", ColType::Text),
+            ColSpec::new("status", ColType::Text),
+        ],
+        indexes: Vec::new(),
+        versioned: true,
+    }
+}
+
+pub(crate) fn is_multi_user_store_meta(backend: &dyn StoreBackend) -> Result<bool, ApiError> {
+    let Some(node) = read_live_node(backend, STORE_META_NODE_ID)? else {
+        return Ok(false);
+    };
+    let shared_profile = node
+        .body
+        .get("profile")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("shared"));
+    Ok(is_multi_user_meta_body(&node.body) || shared_profile || node.has_tag("mode:multi-user"))
+}
+
+/// Checks canonical revocation tags on `principal` (and its `human:<owner>`
+/// controller for owned `agent:<owner>--*` handles), rejecting deleted
+/// `agent:*` tombstones while treating deleted `human:*` tombstones as absent.
+/// Returns `Ok(Some(reason))` when revoked, or sanitized `500` on read errors.
+pub(crate) fn principal_node_revoked_reason(
+    backend: &dyn StoreBackend,
+    principal: &Principal,
+) -> Result<Option<&'static str>, ApiError> {
+    let owned_owner;
+    let human_id = match principal {
+        Principal::Human(h) => Some(h.as_str()),
+        Principal::Agent(a) => {
+            match backend.read(StoreRead::Node { id: a.clone() }) {
+                Ok(StoreReadResult::Node(Some(n))) if n.deleted || node_has_revocation_tag(&n) => {
+                    return Ok(Some("agent principal is revoked or suspended"));
+                }
+                Ok(StoreReadResult::Node(_)) => {}
+                Ok(_) | Err(_) => return Err(ApiError::internal()),
+            }
+            owned_owner = owned_agent_namespace_owner(a);
+            owned_owner.as_deref()
+        }
+    };
+    if let Some(human) = human_id {
+        if read_live_node(backend, human)?.is_some_and(|n| node_has_revocation_tag(&n)) {
+            return Ok(Some("store member is revoked or suspended"));
+        }
+    }
+    Ok(None)
+}
+
+fn append_viewer_acl_tag(identity: &mut AuthenticatedIdentity, tag: String) {
+    identity.viewer_acl_tag = Some(match identity.viewer_acl_tag.take() {
+        Some(prev) => format!("{prev}|{tag}"),
+        None => tag,
+    });
+}
+
+pub(crate) fn lookup_store_member_row(
+    backend: &dyn StoreBackend,
+    human: &str,
+) -> Result<Option<(String, String)>, String> {
+    let req = StoreRead::TableGet {
+        table: "store_members".into(),
+        pk: SqlVal::Text(human.to_string()),
+    };
+    match backend.try_read_table_spec(&store_members_table_spec(), req)? {
+        None | Some(StoreReadResult::TableRow(None)) => Ok(None),
+        Some(StoreReadResult::TableRow(Some(row))) => {
+            let role = match row.columns.get("role") {
+                Some(SqlVal::Text(s)) => s.trim().to_ascii_lowercase(),
+                _ => String::new(),
+            };
+            let status = match row.columns.get("status") {
+                Some(SqlVal::Text(s)) => s.trim().to_ascii_lowercase(),
+                _ => String::new(),
+            };
+            Ok(Some((role, status)))
+        }
+        Some(other) => Err(format!("unexpected store_members read result: {other:?}")),
+    }
+}
+
+fn role_to_auth_scope_ceiling(role: &str, is_human: bool) -> Result<AuthScope, ApiError> {
+    match role {
+        "owner" => Ok(if is_human {
+            AuthScope::Owner
+        } else {
+            AuthScope::Peer
+        }),
+        "admin" | "member" => Ok(AuthScope::Peer),
+        "guest" => Ok(AuthScope::ReadOnly),
+        _ => Err(ApiError::forbidden_reason("invalid store_members role")),
+    }
+}
+
+/// Evaluates `MultiUser` principal constraints, principal-node revocation, and
+/// `store_members` role clamping for `identity`. Mutates `identity.scope` to
+/// `min(identity.scope, device_ceiling, role_ceiling)` (clamped to `ReadOnly`
+/// for `TokenAccessMode::Ro`) and folds `mu:<role>:<status>:<scope>` into
+/// `identity.viewer_acl_tag` so weak ETags invalidate on membership changes.
+///
+/// Returns `Ok(effective_multi_user)`.
+pub(crate) fn evaluate_store_member_access(
+    backend: &dyn StoreBackend,
+    server_multi_user: bool,
+    identity: &mut AuthenticatedIdentity,
+) -> Result<bool, ApiError> {
+    let has_members = store_members_is_populated(backend).map_err(|_| ApiError::internal())?;
+    let meta_mu = is_multi_user_store_meta(backend)?;
+    if !(server_multi_user || has_members || meta_mu) {
+        return Ok(false);
+    }
+
+    if validate_multi_user_principal("session principal", identity.principal.as_str()).is_err() {
+        return Err(ApiError::forbidden_reason(
+            "principal is not permitted in MultiUser mode",
+        ));
+    }
+    if let Some(reason) = principal_node_revoked_reason(backend, &identity.principal)? {
+        return Err(ApiError::forbidden_reason(reason));
+    }
+
+    let mut base_ceiling = identity.device_scope.map_or(identity.scope, |ds| {
+        min_auth_scope(identity.scope, ds.into_auth_scope(&identity.principal))
+    });
+    if identity.token_mode == Some(TokenAccessMode::Ro) {
+        base_ceiling = AuthScope::ReadOnly;
+    }
+
+    if !has_members {
+        identity.scope = if identity.principal.is_human() {
+            base_ceiling
+        } else {
+            min_auth_scope(base_ceiling, AuthScope::Peer)
+        };
+        return Ok(true);
+    }
+
+    let (lookup_human, is_human) = match &identity.principal {
+        Principal::Human(h) => (h.clone(), true),
+        Principal::Agent(a) => match owned_agent_namespace_owner(a) {
+            Some(owner) => (owner, false),
+            None => {
+                // Unprefixed team agent in a populated MultiUser store: clamp to <= Peer.
+                let clamped = min_auth_scope(base_ceiling, AuthScope::Peer);
+                identity.scope = clamped;
+                append_viewer_acl_tag(identity, format!("mu:team-agent:{clamped:?}"));
+                return Ok(true);
+            }
+        },
+    };
+
+    let Some((role, status)) =
+        lookup_store_member_row(backend, &lookup_human).map_err(|_| ApiError::internal())?
+    else {
+        if identity.is_external_sso {
+            return Err(ApiError::forbidden_reason(
+                "principal is not an active store member",
+            ));
+        }
+        let clamped = min_auth_scope(base_ceiling, AuthScope::ReadOnly);
+        identity.scope = clamped;
+        append_viewer_acl_tag(identity, format!("mu:guest:unlisted:{clamped:?}"));
+        return Ok(true);
+    };
+    if status != "active" {
+        return Err(ApiError::forbidden_reason(
+            "store member is revoked or suspended",
+        ));
+    }
+
+    let role_ceiling = role_to_auth_scope_ceiling(&role, is_human)?;
+    let clamped = min_auth_scope(base_ceiling, role_ceiling);
+    identity.scope = clamped;
+    append_viewer_acl_tag(identity, format!("mu:{role}:{status}:{clamped:?}"));
+    Ok(true)
+}
+
+/// Checks whether a previously authenticated `identity` is still active and has
+/// not been revoked or downgraded in `store_members` (used by live SSE streams).
+pub(crate) fn is_store_member_active_for_identity(
+    backend: &dyn StoreBackend,
+    server_multi_user: bool,
+    identity: &AuthenticatedIdentity,
+) -> Result<bool, AuthError> {
+    let mut probe = identity.clone();
+    match evaluate_store_member_access(backend, server_multi_user, &mut probe) {
+        Ok(_) => Ok(min_auth_scope(probe.scope, identity.scope) == identity.scope),
+        Err(e) if e.status == StatusCode::FORBIDDEN || e.status == StatusCode::UNAUTHORIZED => {
+            Ok(false)
+        }
+        Err(e) => Err(AuthError::Internal(e.message)),
+    }
+}
+
+fn authenticate_proxy_header(
+    headers: &HeaderMap,
+    proxy_cfg: &ProxyAuthConfig,
+    multi_user: bool,
+) -> Result<AuthenticatedIdentity, ApiError> {
+    let hdr_name = proxy_cfg.header.trim();
+    if hdr_name.is_empty() {
+        return Err(ApiError::unauthorized("proxy auth header is not configured"));
+    }
+    let mut vals = headers.get_all(hdr_name).iter();
+    let Some(first) = vals.next() else {
+        return Err(ApiError::unauthorized("authentication required"));
+    };
+    if vals.next().is_some() {
+        return Err(ApiError::unauthorized("multiple proxy identity headers"));
+    }
+    let raw = first
+        .to_str()
+        .map_err(|_| ApiError::unauthorized("malformed proxy identity header"))?;
+    let principal =
+        map_external_login_to_human_principal(raw, &proxy_cfg.allowed_domains, multi_user)
+            .map_err(|_| ApiError::forbidden_reason("invalid proxy identity principal"))?;
+    let mut identity = AuthenticatedIdentity::new(
+        principal.clone(),
+        proxy_cfg.default_scope.into_auth_scope(&principal),
+        AuthTransport::Bearer,
+    );
+    identity.device_scope = Some(proxy_cfg.default_scope);
+    identity.is_external_sso = true;
+    Ok(identity)
+}
+
+/// Fail-closed authentication, principal-binding, CSRF, and protocol-version
+/// middleware applied to every `/api/v1/*` and authenticated `/api/auth/*` route.
+pub(crate) async fn auth_middleware(
+    State(state): State<AppState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    if has_query_token(req.uri().query()) {
+        return ApiError::unauthorized("credentials in URL query strings are not accepted")
+            .into_response();
+    }
+    let trusted_proxy = req
+        .extensions()
+        .get::<TrustedProxy>()
+        .is_some_and(|tp| tp.0);
+    let is_funnel = req
+        .extensions()
+        .get::<FunnelRequest>()
+        .is_some_and(|f| f.0);
+
+    let has_explicit_cred = req.headers().contains_key(header::AUTHORIZATION)
+        || has_named_cookie(req.headers(), HOST_SESSION_COOKIE_NAME)
+        || has_named_cookie(req.headers(), SESSION_COOKIE_NAME)
+        || has_named_cookie(req.headers(), HOST_DEVICE_COOKIE_NAME)
+        || has_named_cookie(req.headers(), DEVICE_COOKIE_NAME);
+
+    let mut via_proxy_principal_hdr = false;
+    let mut claimed_ts_cookies: Option<crate::device_auth::WebCookieBundle> = None;
+    let mut identity = if has_explicit_cred {
+        let credential = match extract_credential(req.headers()) {
+            Ok(c) => c,
+            Err(e) => return e.into_response(),
+        };
+        let expected_transport = credential.transport();
+        let id = match state.auth_backend.authenticate(&credential).await {
+            Ok(id) => id,
+            Err(e) => return e.into_api_error().into_response(),
+        };
+        if id.transport != expected_transport {
+            return ApiError::unauthorized("credential transport mismatch").into_response();
+        }
+        id
+    } else if let Some(peer_cred) = req
+        .extensions()
+        .get::<ConnectInfo<TailscaleUnixPeerCred>>()
+        .map(|ci| ci.0)
+    {
+        if is_funnel {
+            return ApiError::forbidden_reason("Tailscale Funnel requests are not accepted")
+                .into_response();
+        }
+        if !state.config.auth.tailscale.identity_auth {
+            return ApiError::unauthorized("authentication required").into_response();
+        }
+        let outcome = match crate::tailscale::authenticate_and_claim_tailscale_unix_request(
+            &state,
+            peer_cred,
+            req.headers(),
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => return e.into_response(),
+        };
+        claimed_ts_cookies = outcome.claimed_cookies;
+        let mut id = AuthenticatedIdentity::new(
+            outcome.principal.clone(),
+            outcome.device_scope.into_auth_scope(&outcome.principal),
+            AuthTransport::Bearer,
+        );
+        id.device_scope = Some(outcome.device_scope);
+        id.is_external_sso = true;
+        id
+    } else if trusted_proxy && !is_funnel && state.config.auth.proxy.enabled {
+        let id = match authenticate_proxy_header(
+            req.headers(),
+            &state.config.auth.proxy,
+            state.server_auth.is_multi_user(),
+        ) {
+            Ok(id) => id,
+            Err(e) => return e.into_response(),
+        };
+        if state.config.auth.proxy.header.eq_ignore_ascii_case(PRINCIPAL_HEADER) {
+            via_proxy_principal_hdr = true;
+        }
+        id
+    } else {
+        return ApiError::unauthorized("authentication required").into_response();
+    };
+
+    if Principal::parse(identity.principal.as_str()).ok().as_ref() != Some(&identity.principal) {
+        return ApiError::forbidden().into_response();
+    }
+    if identity.is_expired_at(state.store.backend().now_ms()) {
+        return ApiError::unauthorized("credential expired").into_response();
+    }
+    if !via_proxy_principal_hdr {
+        if let Err(e) = check_principal_header(req.headers(), &identity.principal) {
+            return e.into_response();
+        }
+    }
+    if identity.transport == AuthTransport::Cookie {
+        if let Err(e) = check_cookie_csrf(
+            req.method(),
+            req.headers(),
+            state.config.allow_remote,
+            trusted_proxy,
+        ) {
+            return e.into_response();
+        }
+    }
+    if let Err(e) = check_protocol_version(req.headers(), state.min_protocol_version) {
+        return e.into_response();
+    }
+
+    let store_clone = state.store.clone();
+    let server_mu = state.server_auth.is_multi_user();
+    let mut id_for_mu = identity.clone();
+    let pinned_uid = identity.pinned_store_uid.clone();
+    let headers_for_uid = req.headers().clone();
+    let effective_mu = match run_blocking(move || {
+        let live_uid = store_clone
+            .sync_meta()
+            .map_err(|_| ApiError::internal())?
+            .store_uid;
+        check_store_uid_header(&headers_for_uid, &live_uid)?;
+        if let Some(ref pinned) = pinned_uid {
+            if !ct_eq(pinned.as_bytes(), live_uid.as_bytes()) {
+                return Err(ApiError::forbidden_reason("store_uid mismatch"));
+            }
+        }
+        let mu = evaluate_store_member_access(
+            store_clone.backend().as_ref(),
+            server_mu,
+            &mut id_for_mu,
+        )?;
+        Ok((mu, id_for_mu))
+    })
+    .await
+    {
+        Ok((mu, updated)) => {
+            identity = updated;
+            mu
+        }
+        Err(e) => return e.into_response(),
+    };
+
+    if let (true, Some(device_id), Some(dev_store)) = (
+        identity.from_device_auth,
+        identity.device_id.as_deref(),
+        state.device_auth.as_ref(),
+    ) {
+        if let Some(login) =
+            crate::tailscale::extract_trusted_tailscale_login(req.headers(), trusted_proxy)
+        {
+            dev_store.record_tailscale_login(device_id, login);
+        }
+    }
+
+    let mut server_auth = state.server_auth.clone().with_multi_user(effective_mu);
+    if let Some(id_authz) = identity.read_authorizer.clone() {
+        let combined = compose_read_authorizers(server_auth.read_authorizer().cloned(), id_authz);
+        server_auth = server_auth.with_read_authorizer(combined);
+    }
+    let session = match StoreSessionAuth::for_principal(server_auth, identity.principal.as_str()) {
+        Ok(s) => s,
+        Err(_) => return ApiError::forbidden().into_response(),
+    };
+
+    req.extensions_mut()
+        .insert(AuthContext { identity, session });
+    let mut resp = next.run(req).await;
+    if let Some(bundle) = claimed_ts_cookies.filter(|_| resp.status().is_success()) {
+        resp.headers_mut().insert(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        );
+        append_strict_web_cookies(resp.headers_mut(), &bundle, &state.config.base_path);
+    }
+    resp
+}
+
+fn match_allowed_cors_origin(raw: &str, allowed: &[String]) -> Option<String> {
+    let norm = validate_cors_origin(raw).ok()?;
+    if BUILTIN_MOBILE_CORS_ORIGINS.contains(&norm.as_str()) || allowed.iter().any(|o| o == &norm) {
+        Some(norm)
+    } else {
+        None
+    }
+}
+
+fn is_allowed_preflight_method(raw: &str) -> bool {
+    let m = raw.trim();
+    CORS_ALLOW_METHODS.split(',').any(|tok| tok.trim() == m)
+}
+
+fn are_allowed_preflight_headers(headers: &HeaderMap) -> bool {
+    for hv in headers.get_all(header::ACCESS_CONTROL_REQUEST_HEADERS) {
+        let Ok(raw) = hv.to_str() else { return false };
+        for item in raw.split(',') {
+            let name = item.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let ok = CORS_ALLOW_HEADERS
+                .split(',')
+                .any(|allowed| allowed.trim().eq_ignore_ascii_case(name));
+            if !ok {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn append_vary_token(headers: &mut HeaderMap, token: &str) {
+    let existing = headers
+        .get(header::VARY)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    match existing {
+        None => {
+            if let Ok(hv) = HeaderValue::from_str(token) {
+                headers.insert(header::VARY, hv);
+            }
+        }
+        Some(cur) => {
+            if cur
+                .split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case(token))
+            {
+                return;
+            }
+            if let Ok(hv) = HeaderValue::from_str(&format!("{cur}, {token}")) {
+                headers.insert(header::VARY, hv);
+            }
+        }
+    }
+}
+
+/// Strict Bearer-only CORS and `OPTIONS` preflight middleware.
+///
+/// Never emits `Access-Control-Allow-Credentials: true` and withholds
+/// `Access-Control-Allow-Origin` on cookie-bearing requests or responses
+/// setting cookies.
+pub(crate) async fn cors_middleware(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let allowed_origin = parse_single_origin(req.headers())
+        .ok()
+        .flatten()
+        .and_then(|raw| match_allowed_cors_origin(raw, &state.config.cors_origins));
+    let is_preflight = req.method() == Method::OPTIONS
+        && req
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
+    if is_preflight {
+        let method_ok = req
+            .headers()
+            .get(header::ACCESS_CONTROL_REQUEST_METHOD)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(is_allowed_preflight_method);
+        let headers_ok = are_allowed_preflight_headers(req.headers());
+        let Some(origin) = allowed_origin.filter(|_| method_ok && headers_ok) else {
+            let mut resp = ApiError::forbidden_reason("forbidden CORS preflight").into_response();
+            append_vary_token(resp.headers_mut(), "Origin");
+            return resp;
+        };
+        let mut resp = StatusCode::NO_CONTENT.into_response();
+        let h = resp.headers_mut();
+        if let Ok(hv) = HeaderValue::from_str(&origin) {
+            h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, hv);
+        }
+        h.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static(CORS_ALLOW_METHODS),
+        );
+        h.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static(CORS_ALLOW_HEADERS),
+        );
+        h.insert(
+            header::ACCESS_CONTROL_MAX_AGE,
+            HeaderValue::from_static(CORS_MAX_AGE),
+        );
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        append_vary_token(h, "Origin");
+        append_vary_token(h, "Access-Control-Request-Method");
+        append_vary_token(h, "Access-Control-Request-Headers");
+        return resp;
+    }
+
+    let had_cookie = has_any_cookie(req.headers());
+    let mut resp = next.run(req).await;
+    append_vary_token(resp.headers_mut(), "Origin");
+    let sets_cookie = resp.headers().contains_key(header::SET_COOKIE);
+    if !had_cookie && !sets_cookie {
+        if let Some(origin) = allowed_origin {
+            if let Ok(hv) = HeaderValue::from_str(&origin) {
+                resp.headers_mut()
+                    .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, hv);
+            }
+            resp.headers_mut().insert(
+                header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                HeaderValue::from_static(CORS_EXPOSE_HEADERS),
+            );
+        }
+    }
+    resp.headers_mut()
+        .remove(header::ACCESS_CONTROL_ALLOW_CREDENTIALS);
+    resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use impromptu_core::state::{
+        CommitError, CommitOp, CommitResult, Handle, Node, Precondition, StoreSubscription,
+        TableSchema,
+    };
+    use impromptu_store::MemoryBackend;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    #[derive(Clone)]
+    enum NodeOverride {
+        Err(&'static str),
+        Unexpected,
+        Tombstone(Vec<&'static str>),
+    }
+
+    struct AuthFaultBackend {
+        inner: MemoryBackend,
+        fault: Mutex<Option<(String, NodeOverride)>>,
+    }
+
+    impl AuthFaultBackend {
+        fn new() -> Self {
+            Self { inner: MemoryBackend::new(), fault: Mutex::new(None) }
+        }
+        fn set(&self, fault: Option<(&str, NodeOverride)>) {
+            *self.fault.lock().unwrap() = fault.map(|(id, ov)| (id.to_string(), ov));
+        }
+    }
+
+    impl StoreBackend for AuthFaultBackend {
+        fn ensure_table(&self, s: &TableSchema) -> Result<(), String> { self.inner.ensure_table(s) }
+        fn commit(&self, p: &[Precondition], o: &[CommitOp]) -> Result<CommitResult, CommitError> { self.inner.commit(p, o) }
+        fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
+            if let StoreRead::Node { ref id } = req {
+                if let Some((target, ov)) = self.fault.lock().unwrap().clone() {
+                    if &target == id {
+                        return match ov {
+                            NodeOverride::Err(msg) => Err(msg.to_string()),
+                            NodeOverride::Unexpected => Ok(StoreReadResult::Nodes(Vec::new())),
+                            NodeOverride::Tombstone(tags) => Ok(StoreReadResult::Node(Some(Node {
+                                id: id.clone(), owner: id.clone(), body: json!({}),
+                                tags: tags.into_iter().map(str::to_string).collect(),
+                                version: 2, updated_at: 1, deleted: true,
+                            }))),
+                        };
+                    }
+                }
+            }
+            self.inner.read(req)
+        }
+        fn try_read_table_spec(&self, s: &TableSpec, r: StoreRead) -> Result<Option<StoreReadResult>, String> {
+            self.inner.try_read_table_spec(s, r)
+        }
+        fn subscribe(&self, h: &[Handle]) -> StoreSubscription { self.inner.subscribe(h) }
+        fn subscribe_all(&self) -> StoreSubscription { self.inner.subscribe_all() }
+    }
+
+    fn seed_owner(backend: &MemoryBackend, principal: &str) {
+        backend.ensure_table_spec(&store_members_table_spec()).unwrap();
+        let values = BTreeMap::from([
+            ("principal".into(), SqlVal::Text(principal.into())),
+            ("role".into(), SqlVal::Text("owner".into())),
+            ("status".into(), SqlVal::Text("active".into())),
+        ]);
+        let op = CommitOp::TablePut {
+            table: "store_members".into(), pk: SqlVal::Text(principal.into()),
+            values, actor: "store".into(), silent: false,
+        };
+        backend.commit(&[], &[op]).unwrap();
+    }
+
+    fn mk_id(p: &str, scope: AuthScope, ds: Option<DeviceScope>, mode: Option<TokenAccessMode>) -> AuthenticatedIdentity {
+        let mut id = AuthenticatedIdentity::new(Principal::parse(p).unwrap(), scope, AuthTransport::Bearer);
+        id.device_scope = ds;
+        id.token_mode = mode;
+        id
+    }
+
+    #[test]
+    fn device_scope_never_widens_and_ro_mode_clamps_every_multi_user_branch() {
+        use {AuthScope as A, DeviceScope as D};
+        let ro = Some(TokenAccessMode::Ro);
+        let empty = AuthFaultBackend::new();
+        for (p, scope, ds, mode, want) in [
+            ("human:alice", A::ReadOnly, Some(D::Full), None, A::ReadOnly),
+            ("human:alice", A::Peer, Some(D::Full), None, A::Peer),
+            ("human:alice", A::Owner, Some(D::ReadOnly), None, A::ReadOnly),
+            ("human:alice", A::Owner, Some(D::Full), ro, A::ReadOnly),
+            ("agent:team", A::Owner, None, ro, A::ReadOnly),
+            ("agent:team", A::Owner, Some(D::ReadOnly), None, A::ReadOnly),
+            ("agent:alice--w1", A::Peer, None, ro, A::ReadOnly),
+        ] {
+            let mut id = mk_id(p, scope, ds, mode);
+            assert!(evaluate_store_member_access(&empty, true, &mut id).unwrap());
+            assert_eq!(id.scope, want, "empty {p} {scope:?} {ds:?} {mode:?}");
+        }
+        let pop = AuthFaultBackend::new();
+        seed_owner(&pop.inner, "human:alice");
+        for (p, scope, ds, mode, want) in [
+            ("human:alice", A::ReadOnly, Some(D::Full), None, A::ReadOnly),
+            ("human:alice", A::Peer, Some(D::Full), None, A::Peer),
+            ("human:alice", A::Owner, Some(D::Peer), None, A::Peer),
+            ("human:alice", A::Owner, Some(D::Full), ro, A::ReadOnly),
+            ("agent:team", A::ReadOnly, Some(D::Full), None, A::ReadOnly),
+            ("agent:team", A::Owner, Some(D::Peer), ro, A::ReadOnly),
+            ("agent:alice--w1", A::ReadOnly, Some(D::Peer), None, A::ReadOnly),
+            ("agent:alice--w1", A::Peer, None, ro, A::ReadOnly),
+            ("human:eve", A::Owner, Some(D::Full), ro, A::ReadOnly),
+        ] {
+            let mut id = mk_id(p, scope, ds, mode);
+            assert!(evaluate_store_member_access(&pop, false, &mut id).unwrap());
+            assert_eq!(id.scope, want, "populated {p} {scope:?} {ds:?} {mode:?}");
+        }
+    }
+
+    #[test]
+    fn sse_member_active_returns_sanitized_internal_and_honors_tombstones() {
+        let fb = AuthFaultBackend::new();
+        seed_owner(&fb.inner, "human:alice");
+        let internal = Err(AuthError::Internal("internal server error".into()));
+        let active = |p, s| is_store_member_active_for_identity(&fb, true, &mk_id(p, s, None, None));
+        for (p, scope, target) in [
+            ("human:alice", AuthScope::Owner, "human:alice"),
+            ("agent:team", AuthScope::Peer, "agent:team"),
+            ("agent:alice--w1", AuthScope::Peer, "agent:alice--w1"),
+            ("agent:alice--w1", AuthScope::Peer, "human:alice"),
+            ("human:eve", AuthScope::ReadOnly, "human:eve"),
+        ] {
+            for ov in [NodeOverride::Err("SECRET_SSE_DETAIL"), NodeOverride::Unexpected] {
+                fb.set(Some((target, ov)));
+                assert_eq!(active(p, scope), internal, "{p} via {target}");
+            }
+            fb.set(None);
+            for tag in ["disabled", "status:suspended", "role:revoked", "rbac:denied"] {
+                let put = CommitOp::PutNode {
+                    id: Some(target.into()), tags: vec![tag.into()], owner: target.into(), body: json!({}),
+                };
+                fb.inner.commit(&[], &[put]).unwrap();
+                assert_eq!(active(p, scope), Ok(false), "{p} via {target} tag={tag}");
+            }
+            let del = CommitOp::DeleteNode { id: target.into(), actor: "store".into() };
+            fb.inner.commit(&[], &[del]).unwrap();
+        }
+        fb.set(Some(("human:alice", NodeOverride::Tombstone(vec!["disabled", "rbac:denied"]))));
+        assert_eq!(active("human:alice", AuthScope::Owner), Ok(true));
+        assert_eq!(active("agent:alice--w1", AuthScope::Peer), Ok(true));
+        for agent in ["agent:team", "agent:alice--w1"] {
+            fb.set(Some((agent, NodeOverride::Tombstone(Vec::new()))));
+            assert_eq!(active(agent, AuthScope::Peer), Ok(false), "tombstone {agent}");
+        }
+    }
+
+    struct StubActiveAuth {
+        active: Result<bool, AuthError>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl StubActiveAuth {
+        fn new(active: Result<bool, AuthError>) -> Arc<Self> {
+            Arc::new(Self { active, calls: std::sync::atomic::AtomicUsize::new(0) })
+        }
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl AuthBackend for StubActiveAuth {
+        fn instance_id(&self) -> &str { "inst_stub" }
+        async fn authenticate(&self, _: &AuthCredential) -> Result<AuthenticatedIdentity, AuthError> {
+            Err(AuthError::InvalidCredential)
+        }
+        async fn is_active(&self, _: &AuthenticatedIdentity) -> Result<bool, AuthError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.active.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn chain_auth_is_active_propagates_primary_errors_and_preserves_oidc_fallback() {
+        let id = mk_id("human:alice", AuthScope::Owner, None, None);
+        for sec_res in [Ok(true), Ok(false), Err(AuthError::Internal("sec".into()))] {
+            let sec = StubActiveAuth::new(sec_res);
+            let chain = ChainAuthBackend::new(StubActiveAuth::new(Ok(true)), sec.clone());
+            assert_eq!(chain.is_active(&id).await, Ok(true));
+            assert_eq!(sec.calls(), 0);
+        }
+        for pri_res in [Ok(false), Err(AuthError::InvalidCredential)] {
+            for sec_res in [Ok(true), Ok(false), Err(AuthError::Revoked), Err(AuthError::Internal("sec".into()))] {
+                let sec = StubActiveAuth::new(sec_res.clone());
+                let chain = ChainAuthBackend::new(StubActiveAuth::new(pri_res.clone()), sec.clone());
+                assert_eq!(chain.is_active(&id).await, sec_res, "pri={pri_res:?}");
+                assert_eq!(sec.calls(), 1, "pri={pri_res:?}");
+            }
+        }
+        for err in [
+            AuthError::Internal("primary boom".into()),
+            AuthError::Revoked,
+            AuthError::Expired,
+            AuthError::Forbidden,
+        ] {
+            for sec_res in [Ok(true), Ok(false)] {
+                let sec = StubActiveAuth::new(sec_res.clone());
+                let chain = ChainAuthBackend::new(StubActiveAuth::new(Err(err.clone())), sec.clone());
+                assert_eq!(chain.is_active(&id).await, Err(err.clone()), "sec={sec_res:?}");
+                assert_eq!(sec.calls(), 0, "err={err:?} sec={sec_res:?}");
+            }
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let dev = DeviceAuthStore::open(dir.path()).unwrap();
+        let oidc = Arc::new(DigestTokenAuthBackend::new(dev.instance_id()));
+        let mut grant = TokenGrant::session_cookie(Principal::parse("human:alice").unwrap(), AuthScope::Owner);
+        grant.is_external_sso = true;
+        let sid = oidc.insert("oidc-cookie-tok", grant).unwrap();
+        let primaries: [Arc<dyn AuthBackend>; 3] = [
+            Arc::new(DenyAllAuthBackend::new(dev.instance_id())),
+            Arc::new(dev.clone()),
+            Arc::new(CompositeAuthBackend::new(
+                Arc::new(DigestTokenAuthBackend::new(dev.instance_id())),
+                Arc::new(dev),
+            )),
+        ];
+        let cred = AuthCredential::SessionCookie(Zeroizing::new("oidc-cookie-tok".into()));
+        for primary in primaries {
+            let chain = ChainAuthBackend::new(primary, oidc.clone());
+            let oidc_id = chain.authenticate(&cred).await.unwrap();
+            assert_eq!(chain.is_active(&oidc_id).await, Ok(true));
+        }
+        let oidc_id = oidc.authenticate(&cred).await.unwrap();
+        assert!(oidc.revoke_session(&sid));
+        let chain = ChainAuthBackend::new(Arc::new(DenyAllAuthBackend::new("inst_stub")), oidc);
+        assert_eq!(chain.is_active(&oidc_id).await, Ok(false));
+    }
+}

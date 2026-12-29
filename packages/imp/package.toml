@@ -1,0 +1,22 @@
+# Optional first-party `packages/imp` v2 package (`specs/self-update-and-hot-reload.md` §2.3, INV-UPD-11).
+# Disabled by default so hosts and protocols explicitly opt in to agent-callable
+# process inspection, isolated preview sandboxes, and Owner-gated lifecycle tools.
+schema_version = 2
+name = "imp"
+version = "1.0.0"
+kind = "package"
+namespace = "imp"
+description = "Optional agent-callable Impromptu inspection, isolated preview sandbox, and Owner-gated update/package tools."
+license = "Apache-2.0"
+min_imp_version = "0.0.1"
+default_enabled = false
+
+[[slots.tool]]
+id = "control"
+manifest = "tool/control/plugin.toml"
+default_enabled = true
+
+[[slots.skill]]
+id = "imp"
+path = "skill/imp/SKILL.md"
+default_enabled = true

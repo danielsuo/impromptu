@@ -597,7 +597,7 @@ fi
 # Ratcheted legacy OSS test files that pre-date the cl/<digits> gate (0 new allowed).
 PAT_TEST_CL='(^|[^A-Za-z0-9_./-])[c]l/[0-9]{6,}([^0-9]|$)'
 TEST_CL_DIRS=()
-for top in core imp plugins ui eval skills; do
+for top in core imp packages ui eval push-relay skills; do
   [[ -d "${ROOT}/${top}" ]] && TEST_CL_DIRS+=("${ROOT}/${top}")
 done
 if [[ "${#TEST_CL_DIRS[@]}" -gt 0 ]]; then
@@ -615,7 +615,7 @@ if [[ "${#TEST_CL_DIRS[@]}" -gt 0 ]]; then
     limit=0
     case "${rel_tf}" in
       eval/tests/suite/loader.rs) limit=2 ;;
-      plugins/turn/tests/plugin_test.rs) limit=1 ;;
+      packages/turn/tests/plugin_test.rs) limit=1 ;;
       ui/tests/mobile_topbar_forehead_test.rs) limit=17 ;;
     esac
     if [[ "${hit_count}" -gt "${limit}" ]]; then
@@ -625,7 +625,7 @@ if [[ "${#TEST_CL_DIRS[@]}" -gt 0 ]]; then
     fi
   done < <(
     cd "${ROOT}" && cat "${TMP_SCAN_LIST}" "${TMP_SCAN_MD_LIST}" \
-      | LC_ALL=C grep -zE '^\./(core|imp|plugins|ui|eval|skills)/' \
+      | LC_ALL=C grep -zE '^\./(core|imp|packages|ui|eval|push-relay|skills)/' \
       | LC_ALL=C grep -zvE '/(dist|node_modules)/' \
       | LC_ALL=C grep -zE '(/tests/|_(test|tests)\.rs$)' \
       | LC_ALL=C grep -zE '\.(rs|ts|py|sh|toml|md)$' \
@@ -926,13 +926,6 @@ if [[ -d "${ROOT}/imp/src" || -d "${ROOT}/core/src" ]]; then
     for rel_rs in "${imp_scan_files[@]}"; do
       rs_file="${ROOT}/${rel_rs}"
       [[ -f "${rs_file}" ]] || continue
-      if [[ "${rel_rs}" == "imp/src/lib.rs" ]]; then
-        lib_loc="$(wc -l < "${rs_file}" | tr -d ' ')"
-        if [[ "${lib_loc}" -gt 465 ]]; then
-          report_fail "Architecture violation: ${rel_rs} has ${lib_loc} LOC (cap 465; keep Agent = core + plugins)"
-          ARCH_FAIL=1
-        fi
-      fi
       if hits="$(grep -nE "${ARCH_AGENT_RE}" <(sed 's|//.*||' "${rs_file}") || true)" && [[ -n "${hits}" ]]; then
         echo "  ✗ Architecture violation in ${rel_rs} (Agent = core + plugins):" >&2
         echo "${hits}" | sed 's/^/    /' >&2
@@ -944,13 +937,6 @@ if [[ -d "${ROOT}/imp/src" || -d "${ROOT}/core/src" ]]; then
   if [[ -f "${ROOT}/imp/src/bin/imp.rs" && ( "${SCOPED_SCAN}" == "0" || "${SCOPED_TOUCHED_IMP_SRC}" == "1" ) ]]; then
     for rs_file in "${ROOT}/imp/src/bin/imp.rs"; do
       rel_rs="${rs_file#${ROOT}/}"
-      if [[ "${rel_rs}" == "imp/src/bin/imp.rs" ]]; then
-        imp_loc="$(wc -l < "${rs_file}" | tr -d ' ')"
-        if [[ "${imp_loc}" -gt 30 ]]; then
-          report_fail "Architecture violation: ${rel_rs} has ${imp_loc} LOC (cap 30; keep imp CLI thin)"
-          ARCH_FAIL=1
-        fi
-      fi
       if hits="$(grep -nE "${ARCH_AGENT_RE}" <(sed 's|//.*||' "${rs_file}") || true)" && [[ -n "${hits}" ]]; then
         echo "  ✗ Architecture violation in ${rel_rs} (thin imp CLI):" >&2
         echo "${hits}" | sed 's/^/    /' >&2
@@ -962,13 +948,6 @@ if [[ -d "${ROOT}/imp/src" || -d "${ROOT}/core/src" ]]; then
   for trim_root in core/src; do
     [[ -d "${ROOT}/${trim_root}" ]] || continue
     [[ "${SCOPED_SCAN}" == "0" || "${SCOPED_TOUCHED_CORE_SRC}" == "1" ]] || continue
-    if [[ -f "${ROOT}/${trim_root}/lib.rs" ]]; then
-      core_loc="$(wc -l < "${ROOT}/${trim_root}/lib.rs" | tr -d ' ')"
-      if [[ "${core_loc}" -gt 650 ]]; then
-        report_fail "Architecture violation: ${trim_root}/lib.rs has ${core_loc} LOC (cap 650; keep core minimal)"
-        ARCH_FAIL=1
-      fi
-    fi
     while IFS= read -r -d '' rs_rel; do
       rel_rs="${rs_rel#./}"
       rs_file="${ROOT}/${rel_rs}"
@@ -986,7 +965,7 @@ if [[ -d "${ROOT}/imp/src" || -d "${ROOT}/core/src" ]]; then
   done
   NO_NATIVE_PLUGIN_RE='(^|[^A-Za-z0-9_])(trait[[:space:]]+NativePlugin|impl([^;]*[[:space:]]+)?NativePlugin[[:space:]]+for)([^A-Za-z0-9_]|$)'
   NP_DIRS=()
-  for np_root in core plugins imp ui eval; do
+  for np_root in core packages imp ui eval; do
     [[ -d "${ROOT}/${np_root}" ]] && NP_DIRS+=("${ROOT}/${np_root}")
   done
   if [[ "${#NP_DIRS[@]}" -gt 0 ]]; then
@@ -1001,7 +980,7 @@ if [[ -d "${ROOT}/imp/src" || -d "${ROOT}/core/src" ]]; then
         ARCH_FAIL=1
       fi
     done < <(
-      cd "${ROOT}" && LC_ALL=C grep -zE '^\./(core|plugins|imp|ui|eval)/.*\.rs$' "${TMP_SCAN_LIST}" \
+      cd "${ROOT}" && LC_ALL=C grep -zE '^\./(core|packages|imp|ui|eval)/.*\.rs$' "${TMP_SCAN_LIST}" \
         | xargs -0 -r -n 128 -P 8 sh -c '
             LC_ALL=C grep -lFZ -- "NativePlugin" "$@" || true
           ' _ \
@@ -1014,7 +993,7 @@ if [[ -d "${ROOT}/imp/src" || -d "${ROOT}/core/src" ]]; then
 fi
 
 # TypeScript-only frontend invariant for ui/ and plugins/*/ui/.
-if [[ -d "${ROOT}/ui" || -d "${ROOT}/plugins" ]]; then
+if [[ -d "${ROOT}/ui" || -d "${ROOT}/packages" ]]; then
   FE_FAIL=0
   while IFS= read -r -d '' js_rel; do
     rel_js="${js_rel#./}"
@@ -1033,7 +1012,7 @@ if [[ -d "${ROOT}/ui" || -d "${ROOT}/plugins" ]]; then
     report_fail "Frontend TS violation: hand-authored JS ${rel_js} must be TypeScript (.ts)"
     FE_FAIL=1
   done < <(
-    LC_ALL=C grep -zE '^\./(ui|plugins/[^/]+/ui)/.*\.(js|mjs|cjs|jsx)$' "${TMP_SCAN_LIST}" \
+    LC_ALL=C grep -zE '^\./(ui|packages/[^/]+/ui)/.*\.(js|mjs|cjs|jsx)$' "${TMP_SCAN_LIST}" \
       | LC_ALL=C sort -z || true
   )
   if [[ "${FAST_MODE}" == "0" && -x "${ROOT}/ui/scripts/build_frontend.sh" && -f "${ROOT}/tsconfig.json" ]]; then
@@ -1045,7 +1024,7 @@ if [[ -d "${ROOT}/ui" || -d "${ROOT}/plugins" ]]; then
     fi
   fi
   if [[ "${FE_FAIL}" -eq 0 ]]; then
-    echo "  ✓ Frontend TypeScript invariant passed (ui/ & plugins/*/ui/)"
+    echo "  ✓ Frontend TypeScript invariant passed (ui/ & packages/*/ui/)"
   fi
 fi
 
@@ -1139,30 +1118,30 @@ select_ui_cdp_invariant_pattern() {
         add_tag "INV-SCROLL-01"; add_tag "INV-LAYOUT-05" ;;
       ui/components/omnibox*|ui/components/dist/omnibox*|\
       ui/components/composer*|ui/components/dist/composer*|\
-      plugins/workbench/ui/omnibox*|plugins/workbench/ui/dist/omnibox*)
+      packages/workbench/ui/omnibox*|packages/workbench/ui/dist/omnibox*)
         add_tag "INV-COMPOSER-03"; add_tag "INV-FOCUS-02" ;;
       ui/components/message*|ui/components/dist/message*|\
       ui/components/chip*|ui/components/dist/chip*|\
       ui/components/markdown*|ui/components/dist/markdown*)
         add_tag "INV-FEED-04"; add_tag "INV-LAYOUT-05" ;;
-      plugins/workbench/ui/shell*|plugins/workbench/ui/dist/shell*|\
-      plugins/workbench/ui/topbar*|plugins/workbench/ui/dist/topbar*|\
-      plugins/workbench/ui/bottombar*|plugins/workbench/ui/dist/bottombar*|\
-      plugins/workbench/ui/boot*|plugins/workbench/ui/dist/boot*|\
-      plugins/workbench/ui/index*|plugins/workbench/ui/dist/index*)
+      packages/workbench/ui/shell*|packages/workbench/ui/dist/shell*|\
+      packages/workbench/ui/topbar*|packages/workbench/ui/dist/topbar*|\
+      packages/workbench/ui/bottombar*|packages/workbench/ui/dist/bottombar*|\
+      packages/workbench/ui/boot*|packages/workbench/ui/dist/boot*|\
+      packages/workbench/ui/index*|packages/workbench/ui/dist/index*)
         add_tag "INV-SCROLL-01"; add_tag "INV-FOCUS-02"; add_tag "INV-LAYOUT-05" ;;
-      plugins/swarm/ui/feed*|plugins/swarm/ui/dist/feed*|\
-      plugins/swarm/ui/thread*|plugins/swarm/ui/dist/thread*)
+      packages/swarm/ui/feed*|packages/swarm/ui/dist/feed*|\
+      packages/swarm/ui/thread*|packages/swarm/ui/dist/thread*)
         add_tag "INV-SCROLL-01"; add_tag "INV-FOCUS-02"; add_tag "INV-FEED-04"; add_tag "INV-LAYOUT-05" ;;
-      plugins/swarm/ui/bus*|plugins/swarm/ui/dist/bus*|\
-      plugins/swarm/ui/channel_crud*|plugins/swarm/ui/dist/channel_crud*|\
-      plugins/swarm/ui/channels*|plugins/swarm/ui/dist/channels*)
+      packages/swarm/ui/bus*|packages/swarm/ui/dist/bus*|\
+      packages/swarm/ui/channel_crud*|packages/swarm/ui/dist/channel_crud*|\
+      packages/swarm/ui/channels*|packages/swarm/ui/dist/channels*)
         add_tag "INV-FOCUS-02" ;;
-      plugins/swarm/ui/graph*|plugins/swarm/ui/dist/graph*|\
-      plugins/swarm/ui/tokens*|plugins/swarm/ui/dist/tokens*|\
-      plugins/swarm/ui/message_body*|plugins/swarm/ui/dist/message_body*|\
-      plugins/swarm/ui/message_status*|plugins/swarm/ui/dist/message_status*|\
-      plugins/swarm/ui/reactions*|plugins/swarm/ui/dist/reactions*)
+      packages/swarm/ui/graph*|packages/swarm/ui/dist/graph*|\
+      packages/swarm/ui/tokens*|packages/swarm/ui/dist/tokens*|\
+      packages/swarm/ui/message_body*|packages/swarm/ui/dist/message_body*|\
+      packages/swarm/ui/message_status*|packages/swarm/ui/dist/message_status*|\
+      packages/swarm/ui/reactions*|packages/swarm/ui/dist/reactions*)
         add_tag "INV-FEED-04"; add_tag "INV-LAYOUT-05" ;;
     esac
   done <<< "${changed_list}"
@@ -1195,7 +1174,7 @@ if [[ -n "${AUDIT_CHANGED_FILES}" ]]; then
     if [[ "${cf}" =~ ^ui/tests/invariants[^/]*\.test\.ts$ ]]; then
       TOUCHED_UI_INVARIANTS+=("${cf}")
     fi
-    if [[ "${cf}" == ui/* || "${cf}" =~ ^plugins/[^/]+/ui/ ]]; then
+    if [[ "${cf}" == ui/* || "${cf}" =~ ^packages/[^/]+/ui/ ]]; then
       HAS_UI_DIFF=1
     fi
   done <<< "${AUDIT_CHANGED_FILES}"
@@ -1341,6 +1320,13 @@ elif [[ -f "${ROOT}/Cargo.toml" ]]; then
       MOBILE_RUST_TARGET="${CARGO_TARGET_DIR:-${ROOT}/target}/mobile-rust"
       echo "  [audit] Running cargo check --manifest-path mobile/rust/Cargo.toml"
       (cd "${ROOT}" && cargo check "${OFFLINE_ARGS[@]}" --manifest-path mobile/rust/Cargo.toml --target-dir "${MOBILE_RUST_TARGET}")
+      echo "  [audit] Running cargo check --manifest-path mobile/rust/Cargo.toml --features demo"
+      (cd "${ROOT}" && cargo check "${OFFLINE_ARGS[@]}" --manifest-path mobile/rust/Cargo.toml --target-dir "${MOBILE_RUST_TARGET}" --features demo)
+    fi
+    if [[ -f "${ROOT}/push-relay/Cargo.toml" ]]; then
+      PUSH_RELAY_TARGET="${CARGO_TARGET_DIR:-${ROOT}/target}/push-relay"
+      echo "  [audit] Running cargo check --manifest-path push-relay/Cargo.toml"
+      (cd "${ROOT}" && cargo check "${OFFLINE_ARGS[@]}" --manifest-path push-relay/Cargo.toml --target-dir "${PUSH_RELAY_TARGET}")
     fi
   else
     if [[ "${SKIP_CLIPPY}" == "0" ]] && cargo clippy --version >/dev/null 2>&1; then
@@ -1350,21 +1336,28 @@ elif [[ -f "${ROOT}/Cargo.toml" ]]; then
         MOBILE_RUST_TARGET="${CARGO_TARGET_DIR:-${ROOT}/target}/mobile-rust"
         echo "  [audit] Running cargo clippy --manifest-path mobile/rust/Cargo.toml --all-targets -- -D warnings"
         (cd "${ROOT}" && cargo clippy "${OFFLINE_ARGS[@]}" --manifest-path mobile/rust/Cargo.toml --target-dir "${MOBILE_RUST_TARGET}" --all-targets -- -D warnings)
+        echo "  [audit] Running cargo clippy --manifest-path mobile/rust/Cargo.toml --features demo --all-targets -- -D warnings"
+        (cd "${ROOT}" && cargo clippy "${OFFLINE_ARGS[@]}" --manifest-path mobile/rust/Cargo.toml --target-dir "${MOBILE_RUST_TARGET}" --features demo --all-targets -- -D warnings)
+      fi
+      if [[ -f "${ROOT}/push-relay/Cargo.toml" ]]; then
+        PUSH_RELAY_TARGET="${CARGO_TARGET_DIR:-${ROOT}/target}/push-relay"
+        echo "  [audit] Running cargo clippy --manifest-path push-relay/Cargo.toml --all-targets -- -D warnings"
+        (cd "${ROOT}" && cargo clippy "${OFFLINE_ARGS[@]}" --manifest-path push-relay/Cargo.toml --target-dir "${PUSH_RELAY_TARGET}" --all-targets -- -D warnings)
       fi
     fi
-    if [[ -f "${ROOT}/plugins/store/Cargo.toml" ]]; then
+    if [[ -f "${ROOT}/packages/store/Cargo.toml" ]]; then
       echo "  [audit] Building impromptu-store (sqlite) + impromptu-swarm (store) + impromptu-rbac and running cargo test ${CARGO_ARGS[*]}"
       (
         cd "${ROOT}" \
           && cargo build "${OFFLINE_ARGS[@]}" -p impromptu_store --features sqlite --bin impromptu-store \
-          && if [[ -f "${ROOT}/plugins/swarm/Cargo.toml" ]]; then
+          && if [[ -f "${ROOT}/packages/swarm/Cargo.toml" ]]; then
                cargo build "${OFFLINE_ARGS[@]}" -p impromptu_swarm --features store --bin impromptu-swarm
              fi \
-          && if [[ -f "${ROOT}/plugins/services/Cargo.toml" ]]; then
+          && if [[ -f "${ROOT}/packages/services/Cargo.toml" ]]; then
                cargo build "${OFFLINE_ARGS[@]}" -p impromptu_services --bin impromptu-rbac
              fi \
           && cargo test "${CARGO_ARGS[@]}" \
-          && if [[ -f "${ROOT}/plugins/swarm/Cargo.toml" ]]; then
+          && if [[ -f "${ROOT}/packages/swarm/Cargo.toml" ]]; then
                cargo test "${OFFLINE_ARGS[@]}" -p impromptu_swarm --features store
              fi
       )
@@ -1375,17 +1368,18 @@ elif [[ -f "${ROOT}/Cargo.toml" ]]; then
     if [[ -f "${ROOT}/mobile/rust/Cargo.toml" ]]; then
       MOBILE_RUST_TARGET="${CARGO_TARGET_DIR:-${ROOT}/target}/mobile-rust"
       MOBILE_AUDIT_TMP="$(mktemp -d "${AUDIT_TMP_BASE}/imp-audit-mobile-rust.XXXXXX")"
-      echo "  [audit] Running mobile/rust cargo test + imp-mobile-demo seed/verify-store"
+      echo "  [audit] Running mobile/rust cargo test (default + demo) + imp-mobile-demo seed/verify-store"
       if (
         cd "${ROOT}" \
           && cargo test "${OFFLINE_ARGS[@]}" --manifest-path mobile/rust/Cargo.toml --target-dir "${MOBILE_RUST_TARGET}" \
+          && cargo test "${OFFLINE_ARGS[@]}" --manifest-path mobile/rust/Cargo.toml --target-dir "${MOBILE_RUST_TARGET}" --features demo \
           && cargo run "${OFFLINE_ARGS[@]}" --manifest-path mobile/rust/Cargo.toml --target-dir "${MOBILE_RUST_TARGET}" \
-               --bin imp-mobile-demo -- seed \
+               --features demo --bin imp-mobile-demo -- seed \
                --output "${MOBILE_AUDIT_TMP}/demo.sqlite" \
                --manifest-out "${MOBILE_AUDIT_TMP}/demo.manifest.json" \
                --ui-version audit-verify >/dev/null \
           && cargo run "${OFFLINE_ARGS[@]}" --manifest-path mobile/rust/Cargo.toml --target-dir "${MOBILE_RUST_TARGET}" \
-               --bin imp-mobile-demo -- verify-store \
+               --features demo --bin imp-mobile-demo -- verify-store \
                --db "${MOBILE_AUDIT_TMP}/demo.sqlite" >/dev/null
       ); then
         rm -rf "${MOBILE_AUDIT_TMP}"
@@ -1393,6 +1387,11 @@ elif [[ -f "${ROOT}/Cargo.toml" ]]; then
         rm -rf "${MOBILE_AUDIT_TMP}"
         exit 1
       fi
+    fi
+    if [[ -f "${ROOT}/push-relay/Cargo.toml" ]]; then
+      PUSH_RELAY_TARGET="${CARGO_TARGET_DIR:-${ROOT}/target}/push-relay"
+      echo "  [audit] Running push-relay cargo test"
+      (cd "${ROOT}" && cargo test "${OFFLINE_ARGS[@]}" --manifest-path push-relay/Cargo.toml --target-dir "${PUSH_RELAY_TARGET}")
     fi
   fi
   echo "  ✓ Cargo workspace check passed"

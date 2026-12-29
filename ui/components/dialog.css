@@ -93,6 +93,7 @@
 
     .imp-dialog-title {
       flex: 1 1 auto;
+      align-self: center;
       min-inline-size: 0;
       color: var(--imp-fg);
       font-size: var(--imp-fs-lg);

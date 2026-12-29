@@ -1,9 +1,9 @@
 /**
  * Real headless Chrome CDP integration, security, layout reflow & zero-leak suite for M2b:
- * `ui/core/webmcp/{registry,browser,server}.ts` and `ui/core/{mount,layout,widgets}.ts`.
+ * `ui/core/webmcp/{registry,browser}.ts`, `ui/shell/webmcp_server.ts`, and `ui/core/{mount,layout,widgets}.ts`.
  *
  * Honors `IMP_REQUIRE_CDP=1` fail-closed, `IMP_CHROME_BIN`, and `SWARM_TMP_ROOT`, serving compiled
- * `ui/core/dist/*.js` and `ui/core/webmcp/dist/*.js` over loopback `127.0.0.1:0` with zero leaks.
+ * `ui/core/dist/*.js`, `ui/core/webmcp/dist/*.js`, and `ui/shell/dist/*.js` over loopback `127.0.0.1:0` with zero leaks.
  */
 
 import assert from 'node:assert/strict';
@@ -18,13 +18,13 @@ import { fileURLToPath } from 'node:url';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const CORE_DIST = resolve(TEST_DIR, '..', 'core', 'dist');
-const HOST_DIST = resolve(TEST_DIR, '..', 'core', 'host', 'dist');
+const SHELL_DIST = resolve(TEST_DIR, '..', 'shell', 'dist');
 const WEBMCP_DIST = resolve(TEST_DIR, '..', 'core', 'webmcp', 'dist');
 const CORE_ALLOW = new Set([
   'dispatch.js', 'doors.js', 'drivable.js', 'floating.js', 'focus.js',
   'format.js', 'key.js', 'layout.js', 'mount.js', 'reactive.js', 'widgets.js',
 ]);
-const HOST_ALLOW = new Set(['webmcp_server.js']);
+const SHELL_ALLOW = new Set(['webmcp_server.js']);
 const WEBMCP_ALLOW = new Set(['registry.js', 'browser.js']);
 const REQUIRE_CDP = process.env['IMP_REQUIRE_CDP'] === '1';
 
@@ -195,10 +195,10 @@ describe('M2b headless Chrome CDP verification (webmcp, mount, layout, widgets)'
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(INDEX_HTML);
         return;
       }
-      if (path.startsWith('/core/host/')) {
-        const name = path.slice('/core/host/'.length);
-        if (HOST_ALLOW.has(name) && existsSync(join(HOST_DIST, name))) {
-          res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' }).end(readFileSync(join(HOST_DIST, name)));
+      if (path.startsWith('/shell/')) {
+        const name = path.slice('/shell/'.length);
+        if (SHELL_ALLOW.has(name) && existsSync(join(SHELL_DIST, name))) {
+          res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' }).end(readFileSync(join(SHELL_DIST, name)));
           return;
         }
       } else if (path.startsWith('/core/webmcp/')) {
@@ -443,7 +443,7 @@ describe('M2b headless Chrome CDP verification (webmcp, mount, layout, widgets)'
     const out = await cdp!.evalJson<Record<string, unknown>>(sessionId, `
       const { createDispatcher } = await import('/core/dispatch.js');
       const { createWebMcpRegistry } = await import('/core/webmcp/registry.js');
-      const { attachServerWebMcp } = await import('/core/host/webmcp_server.js');
+      const { attachServerWebMcp } = await import('/shell/webmcp_server.js');
 
       const baseLeaks = window.__LEAK_AUDIT.count();
       const app = document.getElementById('app');

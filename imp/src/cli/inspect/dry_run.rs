@@ -6,7 +6,8 @@ use super::collect::{
     open_existing_store,
 };
 use super::render::{compact_val, parse_json_arg, print_json, render_scratch};
-use impromptu_core::plugin::{load_plugins_from_config, load_plugins_from_roots, resolve_bare_plugin_exe, PluginSpec};
+use crate::runtime::plugin_fs::{load_plugins_from_config, load_plugins_from_roots};
+use impromptu_core::plugin::{resolve_bare_plugin_exe, PluginSpec};
 use impromptu_turn::plugin::ExecPlugins;
 use impromptu_store::rpc::METHOD_STORE_READ;
 use impromptu_services::services::AgentServices;
@@ -340,7 +341,7 @@ pub(super) async fn run_trace(
             if let Some(pat) = kind {
                 events.retain(|ev| event_matches_pattern(pat, &ev.kind));
             }
-            let tdb_path = impromptu_core::config::traces_db_path_for_store(&path);
+            let tdb_path = crate::runtime::traces_db_path_for_store(&path);
             let (traces_db_path, trace_head_seq, traces) = if tdb_path.is_file() {
                 let (t_head, mut rows) =
                     query_traces_via_tape_rpc(&path, cfg, builtin_plugin_roots, since_seq, cap)

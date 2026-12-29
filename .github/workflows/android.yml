@@ -9,7 +9,7 @@ on:
     paths:
       - 'mobile/**'
       - 'ui/**'
-      - 'plugins/*/ui/**'
+      - 'packages/*/ui/**'
       - '.github/workflows/android.yml'
   workflow_dispatch:
     inputs:

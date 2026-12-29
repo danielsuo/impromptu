@@ -576,6 +576,12 @@ public protocol LiveActivityDriving: Sendable {
     func endAllStale(excludingActivityId: String?) async
 }
 
+/// Native-only lifecycle event for per-pairing ActivityKit APNs push-to-update tokens.
+public enum LiveActivityPushTokenEvent: Equatable, Sendable {
+    case updated(pairingId: String?, instanceId: String, tokenHex: String)
+    case cleared(pairingId: String?, instanceId: String)
+}
+
 /// Errors raised exclusively by local payload/driver checks inside `LiveActivityCoordinator`.
 public enum LiveActivityError: Error, Equatable, Sendable, CustomStringConvertible {
     case payloadTooLarge(bytes: Int, limit: Int)
@@ -619,6 +625,8 @@ public actor LiveActivityCoordinator {
         /// Trimmed raw caller instance ID (or `"demo"` for Demo Mode) so disconnect/end and bridge status
         /// scoping remain exact even when `attributes.instanceId` was redacted to `"workspace"`.
         let ownerInstanceId: String
+        /// Optional canonical lowercase `pairing_id` isolating push tokens when two pairings share an `instance_id`.
+        let ownerPairingId: String?
         let generation: UInt64
         let attributes: ImpromptuActivityAttributes
         var lastDeliveredState: ImpromptuActivityAttributes.ContentState
@@ -643,7 +651,12 @@ public actor LiveActivityCoordinator {
     /// so suspended `driver.start`/`driver.update` calls never resurrect ended sessions or orphan activities.
     private var sessionGeneration: UInt64 = 0
     private var pushTokenObserver: (@Sendable (String, String) -> Void)?
+    private var pushTokenEventObserver: (@Sendable (LiveActivityPushTokenEvent) -> Void)?
+    private var pushToStartTokenObserver: (@Sendable (String) -> Void)?
     private var latestPushTokensByInstance: [String: String] = [:]
+    private var latestPushTokensByPairing: [String: (instanceId: String, tokenHex: String)] = [:]
+    private var pendingStartPushTokens: [String: Data] = [:]
+    private var latestPushToStartTokenHex: String?
 
     public init(
         driver: LiveActivityDriving,
@@ -663,6 +676,85 @@ public actor LiveActivityCoordinator {
         self.pushTokenObserver = observer
     }
 
+    /// Registers a native-only observer for per-pairing ActivityKit push-token updates and clears.
+    public func setPushTokenEventObserver(_ observer: (@Sendable (LiveActivityPushTokenEvent) -> Void)?) {
+        self.pushTokenEventObserver = observer
+    }
+
+    /// Registers a native-only observer for hex-encoded ActivityKit `pushToStartTokenUpdates` (iOS 17.2+).
+    public func setPushToStartTokenObserver(_ observer: (@Sendable (String) -> Void)?) {
+        self.pushToStartTokenObserver = observer
+    }
+
+    /// Records a raw ActivityKit `pushToStartToken` (deduplicated, never exposed to WebView JS).
+    public func recordPushToStartToken(_ tokenData: Data) {
+        guard !tokenData.isEmpty, tokenData.count <= 256 else { return }
+        let hex = Self.hexEncode(tokenData)
+        guard latestPushToStartTokenHex != hex else { return }
+        latestPushToStartTokenHex = hex
+        pushToStartTokenObserver?(hex)
+    }
+
+    public func latestPushToStartToken() -> String? {
+        latestPushToStartTokenHex
+    }
+
+    /// Applies a sanitized remote APNs `content-state` update observed via `activity.contentUpdates`.
+    @discardableResult
+    public func handleRemoteContentUpdate(
+        activityId: String,
+        state: ImpromptuActivityAttributes.ContentState
+    ) -> LiveActivityStatus? {
+        guard var session = activeSession,
+              session.activityId == activityId,
+              !session.attributes.isDemo else {
+            return nil
+        }
+        guard state != session.lastDeliveredState,
+              state.updatedAtEpochSeconds >= session.lastDeliveredState.updatedAtEpochSeconds else {
+            return Self.makeStatus(from: session, throttled: session.pendingState != nil, deduplicated: true)
+        }
+        session.lastDeliveredState = state
+        session.lastDeliveredAt = nowMonotonic()
+        if let pending = session.pendingState,
+           pending.updatedAtEpochSeconds <= state.updatedAtEpochSeconds {
+            session.pendingState = nil
+        }
+        activeSession = session
+        return Self.makeStatus(from: session, throttled: session.pendingState != nil, deduplicated: false)
+    }
+
+    /// Handles a remote APNs push-to-end or user dismissal observed via `activity.activityStateUpdates`.
+    @discardableResult
+    public func handleRemoteActivityEnded(activityId: String) -> LiveActivityStatus? {
+        guard let existing = activeSession, existing.activityId == activityId else {
+            return nil
+        }
+        _ = invalidateGeneration()
+        activeSession = nil
+        clearPushToken(for: existing)
+        return status()
+    }
+
+    /// Purges any cached ActivityKit push token owned by `pairingId` without affecting sibling pairings.
+    public func clearPushToken(forPairingId pairingId: String) {
+        let key = pairingId.lowercased()
+        if let removed = latestPushTokensByPairing.removeValue(forKey: key) {
+            pushTokenEventObserver?(.cleared(pairingId: key, instanceId: removed.instanceId))
+        }
+    }
+
+    private func clearPushToken(for session: ActiveSession) {
+        guard !session.attributes.isDemo else { return }
+        if let pairingId = session.ownerPairingId {
+            if latestPushTokensByPairing.removeValue(forKey: pairingId) != nil {
+                pushTokenEventObserver?(.cleared(pairingId: pairingId, instanceId: session.ownerInstanceId))
+            }
+        } else if latestPushTokensByInstance.removeValue(forKey: session.ownerInstanceId) != nil {
+            pushTokenEventObserver?(.cleared(pairingId: nil, instanceId: session.ownerInstanceId))
+        }
+    }
+
     /// Resolves the raw `ownerInstanceId` for a currently tracked `activityId` and records its push token.
     /// Drops late tokens arriving after `end` / `endForDisconnect` when no matching active session exists.
     public func recordPushToken(
@@ -672,13 +764,19 @@ public actor LiveActivityCoordinator {
         guard let session = activeSession,
               session.activityId == activityId,
               !session.attributes.isDemo else {
+            if let inflight = inFlightStart, !inflight.isDemo, !tokenData.isEmpty, tokenData.count <= 256 {
+                if pendingStartPushTokens.count >= 4 {
+                    pendingStartPushTokens.removeAll()
+                }
+                pendingStartPushTokens[activityId] = tokenData
+            }
             return
         }
-        recordPushToken(tokenData, forInstanceId: session.ownerInstanceId)
+        recordPushToken(tokenData, forInstanceId: session.ownerInstanceId, pairingId: session.ownerPairingId)
     }
 
     /// Records a raw ActivityKit push token from `activity.pushTokenUpdates` and notifies native observers.
-    public func recordPushToken(_ tokenData: Data, forInstanceId instanceId: String) {
+    public func recordPushToken(_ tokenData: Data, forInstanceId instanceId: String, pairingId: String? = nil) {
         guard !tokenData.isEmpty, tokenData.count <= 256 else { return }
         let trimmed = instanceId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
@@ -687,22 +785,34 @@ public actor LiveActivityCoordinator {
             return
         }
         let hex = Self.hexEncode(tokenData)
+        if let canonicalPairing = pairingId.flatMap({ Identifiers.parsePairingId($0)?.canonical }) {
+            guard latestPushTokensByPairing[canonicalPairing]?.tokenHex != hex else { return }
+            latestPushTokensByPairing[canonicalPairing] = (trimmed, hex)
+            pushTokenObserver?(trimmed, hex)
+            pushTokenEventObserver?(.updated(pairingId: canonicalPairing, instanceId: trimmed, tokenHex: hex))
+            return
+        }
         guard latestPushTokensByInstance[trimmed] != hex else { return }
         latestPushTokensByInstance[trimmed] = hex
         pushTokenObserver?(trimmed, hex)
+        pushTokenEventObserver?(.updated(pairingId: nil, instanceId: trimmed, tokenHex: hex))
     }
 
     /// Ends orphaned Live Activities left behind by a prior app session when no activity is tracked.
     public func reconcileOnLaunch() async {
         guard driver.isSupported() else {
             _ = invalidateGeneration()
-            activeSession = nil
+            if let existing = activeSession {
+                activeSession = nil
+                clearPushToken(for: existing)
+            }
             return
         }
         if !driver.areActivitiesEnabled() {
             _ = invalidateGeneration()
             if let existing = activeSession {
                 activeSession = nil
+                clearPushToken(for: existing)
                 await driver.end(activityId: existing.activityId, finalState: nil, dismissal: .immediate)
             }
             await driver.endAllStale(excludingActivityId: nil)
@@ -722,6 +832,7 @@ public actor LiveActivityCoordinator {
             _ = invalidateGeneration()
             if let existing = activeSession {
                 activeSession = nil
+                clearPushToken(for: existing)
                 await driver.end(activityId: existing.activityId, finalState: nil, dismissal: .immediate)
             }
         }
@@ -780,7 +891,8 @@ public actor LiveActivityCoordinator {
         _ request: LiveActivityBridgeRequest,
         instanceId: String,
         defaultWorkspaceLabel: String,
-        isDemoContext: Bool
+        isDemoContext: Bool,
+        pairingId: String? = nil
     ) async -> LiveActivityStatus {
         let callerOwner = Self.ownerKey(for: instanceId, isDemo: isDemoContext)
         let raw: LiveActivityStatus
@@ -793,7 +905,8 @@ public actor LiveActivityCoordinator {
                 instanceId: callerOwner,
                 workspaceLabel: syncReq.workspaceLabel ?? defaultWorkspaceLabel,
                 isDemo: isDemoContext,
-                endWhenIdle: syncReq.endWhenIdle
+                endWhenIdle: syncReq.endWhenIdle,
+                pairingId: isDemoContext ? nil : pairingId
             )
         case let .end(reason, immediate):
             raw = await end(
@@ -827,7 +940,8 @@ public actor LiveActivityCoordinator {
         instanceId: String,
         workspaceLabel: String?,
         isDemo: Bool = false,
-        endWhenIdle: Bool = false
+        endWhenIdle: Bool = false,
+        pairingId: String? = nil
     ) async -> LiveActivityStatus {
         guard await ensureAuthorized() != nil else {
             return LiveActivityStatus(
@@ -855,12 +969,15 @@ public actor LiveActivityCoordinator {
             updatedAtEpochSeconds: epochSeconds
         )
 
+        let canonicalPairing = isDemo ? nil : pairingId.flatMap { Identifiers.parsePairingId($0)?.canonical }
+
         // End cleanly when an active session returns to idle and `endWhenIdle` is set.
         if nextState.phase == .idle, endWhenIdle {
             if let existing = activeSession,
-               Self.matchesOwner(existing, ownerKey: owner, isDemo: isDemo) {
+               Self.matchesOwner(existing, ownerKey: owner, isDemo: isDemo, pairingId: canonicalPairing) {
                 _ = invalidateGeneration()
                 activeSession = nil
+                clearPushToken(for: existing)
                 await driver.end(activityId: existing.activityId, finalState: nextState, dismissal: .immediate)
             } else if let inflight = inFlightStart,
                       inflight.isDemo == isDemo,
@@ -871,7 +988,7 @@ public actor LiveActivityCoordinator {
         }
 
         if let existing = activeSession,
-           Self.matchesOwner(existing, ownerKey: owner, isDemo: isDemo) {
+           Self.matchesOwner(existing, ownerKey: owner, isDemo: isDemo, pairingId: canonicalPairing) {
             // Check ActivityKit's 4 KiB budget against the live session's persisted attributes.
             guard let byteCount = try? existing.attributes.encodedPayloadByteCount(with: nextState),
                   byteCount <= configuration.maxPayloadBytes else {
@@ -901,6 +1018,7 @@ public actor LiveActivityCoordinator {
 
         return await startReplacingExisting(
             ownerInstanceId: owner,
+            ownerPairingId: canonicalPairing,
             attributes: attributes,
             state: nextState,
             demoStepIndex: nil,
@@ -1112,9 +1230,7 @@ public actor LiveActivityCoordinator {
 
         _ = invalidateGeneration()
         activeSession = nil
-        if reason == .disconnect && !existing.attributes.isDemo {
-            latestPushTokensByInstance.removeValue(forKey: existing.ownerInstanceId)
-        }
+        clearPushToken(for: existing)
         let dismissal = reason.defaultDismissal(explicitImmediate: explicitImmediate)
         let finalState: ImpromptuActivityAttributes.ContentState?
         if reason == .completed {
@@ -1165,6 +1281,11 @@ public actor LiveActivityCoordinator {
         }
         _ = invalidateGeneration()
         latestPushTokensByInstance.removeAll()
+        let removedPairings = latestPushTokensByPairing
+        latestPushTokensByPairing.removeAll()
+        for (pid, entry) in removedPairings {
+            pushTokenEventObserver?(.cleared(pairingId: pid, instanceId: entry.instanceId))
+        }
         if let existing = activeSession {
             activeSession = nil
             await driver.end(activityId: existing.activityId, finalState: nil, dismissal: .immediate)
@@ -1191,10 +1312,16 @@ public actor LiveActivityCoordinator {
     private static func matchesOwner(
         _ session: ActiveSession,
         ownerKey: String,
-        isDemo: Bool
+        isDemo: Bool,
+        pairingId: String? = nil
     ) -> Bool {
         guard session.attributes.isDemo == isDemo else { return false }
-        return isDemo || session.ownerInstanceId == ownerKey
+        if isDemo { return true }
+        guard session.ownerInstanceId == ownerKey else { return false }
+        if let pairingId, let existingPairing = session.ownerPairingId {
+            return pairingId == existingPairing
+        }
+        return true
     }
 
     private static func matchesFilter(
@@ -1256,6 +1383,7 @@ public actor LiveActivityCoordinator {
     private func invalidateGeneration() -> UInt64 {
         sessionGeneration &+= 1
         inFlightStart = nil
+        pendingStartPushTokens.removeAll()
         return sessionGeneration
     }
 
@@ -1270,6 +1398,7 @@ public actor LiveActivityCoordinator {
             _ = invalidateGeneration()
             if let existing = activeSession {
                 activeSession = nil
+                clearPushToken(for: existing)
                 if driver.isSupported() {
                     await driver.end(activityId: existing.activityId, finalState: nil, dismissal: .immediate)
                 }
@@ -1286,6 +1415,7 @@ public actor LiveActivityCoordinator {
 
     private func startReplacingExisting(
         ownerInstanceId: String,
+        ownerPairingId: String? = nil,
         attributes: ImpromptuActivityAttributes,
         state: ImpromptuActivityAttributes.ContentState,
         demoStepIndex: Int?,
@@ -1300,6 +1430,7 @@ public actor LiveActivityCoordinator {
         )
         if let previous = activeSession {
             activeSession = nil
+            clearPushToken(for: previous)
             await driver.end(activityId: previous.activityId, finalState: nil, dismissal: .immediate)
         }
         // Abort cleanly if a newer start, disconnect/stop, or authorization drop ran during `driver.end`.
@@ -1331,6 +1462,7 @@ public actor LiveActivityCoordinator {
             let session = ActiveSession(
                 activityId: activityId,
                 ownerInstanceId: ownerInstanceId,
+                ownerPairingId: ownerPairingId,
                 generation: generation,
                 attributes: attributes,
                 lastDeliveredState: state,
@@ -1339,6 +1471,11 @@ public actor LiveActivityCoordinator {
                 demoStepIndex: demoStepIndex
             )
             activeSession = session
+            let earlyToken = pendingStartPushTokens.removeValue(forKey: activityId)
+            pendingStartPushTokens.removeAll()
+            if let earlyToken, !session.attributes.isDemo {
+                recordPushToken(earlyToken, forInstanceId: session.ownerInstanceId, pairingId: session.ownerPairingId)
+            }
             return Self.makeStatus(from: session, throttled: false, deduplicated: false)
         } catch {
             clearInFlightIfMatching(generation)
@@ -1628,14 +1765,7 @@ public enum LiveActivityDeepLinkRouter {
         for serverURL: NormalizedServerURL,
         link: LiveActivityDeepLink
     ) -> URL? {
-        guard var components = URLComponents(string: serverURL.baseURLString + "/") else {
-            return nil
-        }
-        components.queryItems = workbenchQueryItems(for: link)
-        guard let url = components.url, serverURL.allowsImpHost(for: url) else {
-            return nil
-        }
-        return url
+        workbenchEntryURL(for: serverURL, queryItems: workbenchQueryItems(for: link))
     }
 
     /// Builds an in-scope Workbench entry URL from a trusted `NormalizedServerURL` and validated
@@ -1653,7 +1783,26 @@ public enum LiveActivityDeepLinkRouter {
               ) else {
             return nil
         }
-        return workbenchEntryURL(for: serverURL, link: link)
+        var items = workbenchQueryItems(for: link)
+        if let store = route.store {
+            guard Identifiers.isValidSpaceId(store) else { return nil }
+            items.insert(URLQueryItem(name: "store", value: store), at: 0)
+        }
+        return workbenchEntryURL(for: serverURL, queryItems: items)
+    }
+
+    private static func workbenchEntryURL(
+        for serverURL: NormalizedServerURL,
+        queryItems: [URLQueryItem]
+    ) -> URL? {
+        guard var components = URLComponents(string: serverURL.baseURLString + "/") else {
+            return nil
+        }
+        components.queryItems = queryItems
+        guard let url = components.url, serverURL.allowsImpHost(for: url) else {
+            return nil
+        }
+        return url
     }
 
     private static func nonMainChannel(_ channel: String?) -> String? {

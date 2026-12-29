@@ -10,19 +10,79 @@ use impromptu_turn::ContextTurnExt;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
-use tokio::time::{sleep, Duration};
+use tokio::time::{sleep, Duration, Instant};
 
-async fn wait_for_file(p: &Path, mut child: Option<&mut super::common::ChildProcessGroup>) -> bool {
-    for _ in 0..250 {
+const WAIT_FOR_FILE_TIMEOUT: Duration = Duration::from_secs(30);
+const WAIT_FOR_FILE_POLL: Duration = Duration::from_millis(20);
+
+async fn wait_for_file_within(
+    p: &Path,
+    mut child: Option<&mut super::common::ChildProcessGroup>,
+    timeout: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
         if p.exists() {
             return true;
         }
         if child.as_deref_mut().is_some_and(|c| c.try_wait().unwrap().is_some()) {
-            return false;
+            return p.exists();
         }
-        sleep(Duration::from_millis(20)).await;
+        let now = Instant::now();
+        if now >= deadline {
+            return p.exists();
+        }
+        sleep((deadline - now).min(WAIT_FOR_FILE_POLL)).await;
     }
-    false
+}
+
+async fn wait_for_file(p: &Path, child: Option<&mut super::common::ChildProcessGroup>) -> bool {
+    wait_for_file_within(p, child, WAIT_FOR_FILE_TIMEOUT).await
+}
+
+#[tokio::test] // allow_core_test
+async fn wait_for_file_honors_deadline_and_early_child_exit() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // Immediate true when the file already exists (even with a zero timeout).
+    let existing = tmp.path().join("existing.sock");
+    std::fs::write(&existing, b"").unwrap();
+    assert!(wait_for_file_within(&existing, None, Duration::ZERO).await);
+
+    // Returns false once the monotonic deadline elapses without the file appearing.
+    let missing = tmp.path().join("missing.sock");
+    let timeout = Duration::from_millis(50);
+    let started = Instant::now();
+    assert!(!wait_for_file_within(&missing, None, timeout).await);
+    assert!(started.elapsed() >= timeout);
+
+    // Returns true when the file appears asynchronously before the deadline.
+    let delayed = tmp.path().join("delayed.sock");
+    let delayed_writer = delayed.clone();
+    tokio::spawn(async move {
+        sleep(Duration::from_millis(30)).await;
+        std::fs::write(&delayed_writer, b"").unwrap();
+    });
+    assert!(wait_for_file_within(&delayed, None, Duration::from_secs(5)).await);
+
+    // Returns false promptly when the child exits before creating the file (never waits 30s).
+    let mut exit_cmd = std::process::Command::new("sh");
+    exit_cmd.args(["-c", "exit 0"]);
+    let mut exited = super::common::ChildProcessGroup::spawn(exit_cmd, true).unwrap();
+    let early_started = Instant::now();
+    assert!(!wait_for_file(&missing, Some(&mut exited)).await);
+    assert!(
+        early_started.elapsed() < WAIT_FOR_FILE_TIMEOUT / 2,
+        "early child exit should return promptly, took {:?}",
+        early_started.elapsed()
+    );
+
+    // Returns true when the child creates the file and exits cleanly.
+    let created = tmp.path().join("created_by_child.sock");
+    let mut touch_cmd = std::process::Command::new("sh");
+    touch_cmd.args(["-c", ": > \"$1\"", "sh", &created.display().to_string()]);
+    let mut creator = super::common::ChildProcessGroup::spawn(touch_cmd, true).unwrap();
+    assert!(wait_for_file(&created, Some(&mut creator)).await);
 }
 
 fn opts<'a>(d: &'a Path, s: &'a str, bg: bool) -> EngineRunOpts<'a> {
@@ -63,7 +123,9 @@ async fn serve_is_headless_omits_banner_and_console_observer() {
         .stderr(Stdio::piped());
     let mut child = super::common::ChildProcessGroup::spawn(c, true).unwrap();
     let (_, stdout_pipe, stderr_pipe) = child.take_std_pipes();
+    let bind_started = Instant::now();
     let bound = wait_for_file(&sock, Some(&mut child)).await;
+    let bind_elapsed = bind_started.elapsed();
     child.kill_group();
     let status = child.wait().unwrap();
     let mut stdout_buf = Vec::new();
@@ -78,7 +140,7 @@ async fn serve_is_headless_omits_banner_and_console_observer() {
     let stderr = String::from_utf8_lossy(&stderr_buf);
     assert!(
         bound,
-        "serve.sock did not bind: status={status:?} stdout={stdout:?} stderr={stderr:?}"
+        "serve.sock did not bind: elapsed={bind_elapsed:?} status={status:?} stdout={stdout:?} stderr={stderr:?}"
     );
     assert!(!stdout.contains("Harness v"), "serve emitted banner: {stdout:?}");
 

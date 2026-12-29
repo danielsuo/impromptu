@@ -60,7 +60,8 @@ response (including `404` and `405`) sets `Cache-Control: no-store` and
     `{ v: 1, relay_token, msg_id, mode, priority?, ttl_secs?, collapse_key?,
     enc?, ct?, live_activity? }` and returns `202` (`{ "ok": true }`), `400`,
     `401`, `410` (`{ "error": "unregistered" }`), `413`, `429` (with
-    `Retry-After`), `502`, or `503`. When set, `collapse_key` is forwarded as
+    `Retry-After`), `502`, or `503`. When set (except on `mode:
+    "liveactivity"`), `collapse_key` is forwarded as
     `hex(sha256(route_id || 0x00 || collapse_key)[..16])` so one paired server
     cannot overwrite another server's notification on the same device.
     -   `mode: "e2ee"` — requires 65-byte uncompressed P-256 `enc` and HPKE `ct`
@@ -75,7 +76,8 @@ response (including `404` and `405`) sets `Cache-Control: no-store` and
     -   `mode: "liveactivity"` (iOS only) — requires `live_activity: { event:
         "update" | "end", timestamp?, content_state, stale_date?,
         dismissal_date?, relevance_score? }` and sends to APNs topic
-        `<app_id>.push-type.liveactivity`.
+        `<app_id>.push-type.liveactivity`; `collapse_key` is omitted (no
+        `apns-collapse-id` header is sent).
 -   `POST /v1/revoke` (`<= 4096 B`) — accepts `{ relay_token, revoke_secret }`
     and returns `200` (`{ "ok": true }`) or `401`.
 -   `GET /metrics` (only on optional `IMP_RELAY_METRICS_BIND`, never mounted on

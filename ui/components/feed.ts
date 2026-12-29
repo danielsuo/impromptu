@@ -320,18 +320,23 @@ export class ImpFeed<T = FeedDefaultItem> extends HTMLElement {
     for (const a of anchors) { const ni = idxOf(a.key); if (ni > a.index) return a; if (ni >= 0 && !first) first = a; }
     return first;
   }
+  private _snapTop(top: number): number {
+    const t = Math.max(0, top), d = this.ownerDocument.defaultView?.devicePixelRatio || 0;
+    return d > 0 ? Math.round(t * d) / d : t;
+  }
   private _restoreAnchor(anchor: FeedScrollAnchor): void {
     const virt = this._virt, sc = this._scroller, idx = virt?.indexOfKey(anchor.key) ?? -1; if (!virt || !sc || idx < 0) return;
     const lead = this._lead(), base = lead + this._logPad, estTop = Math.max(0, base + virt.offsetOf(idx) - anchor.relTop), vh = this._viewH();
     // Write spacers before scrollTop so history prepend near top/tail never clamps.
-    this._setVp(Math.max(0, estTop - base), vh); this._renderWindow(false); this._setTop(estTop);
+    this._setVp(Math.max(0, estTop - base), vh); this._renderWindow(false); this._setTop(this._snapTop(estTop));
     for (let pass = 0; pass < 3; pass++) {
       const ch = this._measureEntries(Array.from(this._mounted.values()), false);
       const hit = this._mounted.get(anchor.key); if (!hit) { if (pass === 0) { this._setVp(virt.offsetOf(idx), vh); this._renderWindow(false); continue; } break; }
       const drift = hit.wrap.getBoundingClientRect().top - sc.getBoundingClientRect().top - anchor.relTop;
-      if (Math.abs(drift) > 0.25) this._setTop(sc.scrollTop + drift);
+      const target = this._snapTop(sc.scrollTop + drift), needTop = Math.abs(target - sc.scrollTop) > 0.25;
+      if (needTop) this._setTop(target);
       this._setVp(Math.max(0, sc.scrollTop - base), vh); const r = this._range();
-      if (Math.abs(drift) <= 0.25 && (!ch || (r.startIndex === this._winStart && r.endIndex === this._winEnd))) break;
+      if (!needTop && (!ch || (r.startIndex === this._winStart && r.endIndex === this._winEnd))) break;
       this._renderWindow(false, r);
     }
   }
@@ -448,7 +453,7 @@ export class ImpFeed<T = FeedDefaultItem> extends HTMLElement {
     // Batch all geometry reads before pin/attribute/DOM writes to avoid forced synchronous layout.
     const top = sc.scrollTop; const ch = sc.clientHeight; const sh = sc.scrollHeight; const dist = Math.max(0, sh - ch - top); const lead = this._lead(); const base = lead + this._logPad; const up = this._movedUp(top, ch) && dist > 1; const down = top > this._lastTop + 1; const gest = isScrollGestureActive(sc);
     if (this._shouldStick() && !gest && !hasScrollIntent(sc) && dist > 1 && ((up && isPinLayoutClamp(sc)) || (!up && (dist > BOTTOM_THRESHOLD_PX || isPinLayoutClamp(sc))))) { this._flushBottom(); return; }
-    if (Math.abs(top - this._lastTop) > 1) this._restored = null;
+    if (Math.abs(top - this._lastTop) > 1 || gest || hasScrollIntent(sc)) this._restored = null;
     if (Math.abs(top - this._lastTop) > 1 || ch !== this._lastCh || (dist <= BOTTOM_THRESHOLD_PX && ((!gest && !hasScrollIntent(sc)) || down))) { this._lastTop = top; this._lastCh = ch; this._lastSh = sh; } else if (down) { this._lastTop = top; this._lastSh = sh; }
     if (up && dist > BOTTOM_THRESHOLD_PX) this._setPinned(false, dist);
     else if (dist <= BOTTOM_THRESHOLD_PX && (!gest || this._pinnedSig.peek() || down)) { if ((gest || (dist > 1 && hasScrollIntent(sc))) && !down && this._pinnedSig.peek()) { if (this._unreadSig.peek() > 0) this._setUnread(0); } else this._pinAtBottom(top, ch, sh); }
@@ -489,9 +494,9 @@ export class ImpFeed<T = FeedDefaultItem> extends HTMLElement {
     if (this._shouldStick() && userUp && dist > BOTTOM_THRESHOLD_PX && (this._lastSh <= 0 || Math.max(0, this._lastSh - ch) - top > BOTTOM_THRESHOLD_PX)) this._setPinned(false, dist);
     if (this._shouldStick() && !hold) { if (itemCh || scCh || (logCh && dist > 1)) this._flushBottom(); else if (logCh && dist <= 1) { this._lastTop = top; this._lastCh = ch; this._lastSh = sh; noteScrollBaseline(sc, top, ch, sh); } }
     else {
-      const still = Math.abs(top - this._lastTop) <= 1 || dist <= 1; if (!still) this._restored = null; const rHit = !this._shouldStick() && itemCh && this._restored ? this._pickAnchor([this._restored]) : null;
+      const still = Math.abs(top - this._lastTop) <= 1 || dist <= 1; if (!still || gest || hasScrollIntent(sc)) this._restored = null; const rHit = !this._shouldStick() && (itemCh || logCh) && this._restored ? this._pickAnchor([this._restored]) : null;
       const wHit = rHit ?? (!this._shouldStick() && wCh && itemCh && still && this._saved && !this._saved.pinned ? this._pickAnchor(this._saved.anchors) : null);
-      if (wHit) { const ws = this._winStart, we = this._winEnd; this._restoreAnchor(wHit); if (!hold && this._isAtBottom()) this._pinAtBottom(); this._recordScroll(); if (rHit && this._winStart === ws && this._winEnd === we && this._saved?.anchors[0]?.key === rHit.key) this._restored = null; return; }
+      if (wHit) { const ws = this._winStart, we = this._winEnd; this._restoreAnchor(wHit); if (!hold && this._isAtBottom()) this._pinAtBottom(); this._recordScroll(); const a0 = this._saved?.anchors[0]; if (rHit && this._winStart === ws && this._winEnd === we && ((a0?.key === rHit.key && Math.abs(a0.relTop - rHit.relTop) <= 0.6) || (sc.scrollTop === 0 && top === 0))) this._restored = null; return; }
       const adjBase = adj < 0 && dist <= 1 && ch === this._lastCh && this._lastTop > top + 0.5 ? this._lastTop : top;
       if (adj !== 0) this._setTop(adjBase + adj);
       const curTop = adj !== 0 ? this._lastTop : top;
@@ -530,7 +535,7 @@ export class ImpFeed<T = FeedDefaultItem> extends HTMLElement {
         this._mounted.set(key, e); this._wrapKey.set(wrap, key); this._ro?.observe(wrap, { box: 'border-box' }); fresh.push(e);
       } else { if (e.index !== idx) { e.index = idx; e.wrap.dataset['index'] = String(idx); } if (e.item !== item) { this._patchEntry(e, item, idx); fresh.push(e); } }
       const sh = this._sizeCache.get(key);
-      if (sh !== undefined) { const iv = `auto ${Math.round(sh)}px`; if (e.wrap.style.containIntrinsicBlockSize !== iv) e.wrap.style.containIntrinsicBlockSize = iv; }
+      if (sh !== undefined) { const iv = `auto ${Math.round(sh * 64) / 64}px`; if (e.wrap.style.containIntrinsicBlockSize !== iv) e.wrap.style.containIntrinsicBlockSize = iv; }
       const off = sh !== undefined && !vi.pinned && this._focusedKey !== key && (vi.end <= cs || vi.start >= ce);
       if (e.wrap.hasAttribute('data-offscreen') !== off) e.wrap.toggleAttribute('data-offscreen', off);
       const ti = this._focusedKey === key || (this._focusedKey === null && idx === r.endIndex - 1) ? 0 : -1;

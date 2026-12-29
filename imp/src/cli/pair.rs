@@ -1,17 +1,96 @@
 //! `imp pair` CLI (`create`, `list`, `revoke`) delegating offline device auth and ISO/IEC 18004
 //! QR rendering to [`crate::UiBackend`] so `impromptu` lib stays decoupled from `impromptu_ui`.
 
+use crate::cli::setup::ServicePlatform;
 use crate::cli::OutputFormat;
-use crate::widgets::{PairCreateOutput, PairCreateRequest, PairScope, UiBackend};
+use crate::runtime::{default_config_path, default_state_dir, resolve_config_path, resolve_path};
+use crate::widgets::{
+    PairCreateOutput, PairCreateRequest, PairScope, PairState, PairedDeviceSummary, UiBackend,
+};
 use clap::{Args, Subcommand, ValueEnum};
-use impromptu_core::config::{resolve_config_path, resolve_path, state_dir};
+use impromptu_core::pkg::runtime::strip_brackets;
 use impromptu_store::{human_caller, is_memory_target, is_remote_store_target};
-use serde_json::json;
-use std::io::IsTerminal;
+use impromptu_store_http::{
+    clamp_cloud_bootstrap_ttl_secs, validate_http_base_url, CloudBootstrapInput,
+    CloudBootstrapOutput, DeviceAuthError, DeviceAuthStore, CLOUD_BOOTSTRAP_PAIR_TTL_SECS,
+};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::io::{IsTerminal, Write};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
 
 pub const DEFAULT_PAIR_TTL_SECS: u64 = 300;
+/// Default poll interval for live TTY pairing-redemption confirmation.
+pub const DEFAULT_PAIR_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const MAX_TERMINAL_COLUMNS: usize = 1000;
+const TAILSCALE_DNS_SUFFIXES: [&str; 2] = [".ts.net", ".beta.tailscale.net"];
+const VIRTUAL_IFACE_PREFIXES: [&str; 7] =
+    ["docker", "veth", "br-", "virbr", "cni", "flannel", "podman"];
+/// Exit code returned by `imp pair {create,regenerate} --cloud-bootstrap` when an
+/// active owner device is already paired and `--add-device` was not supplied.
+pub const EXIT_OWNER_ALREADY_PAIRED: i32 = 4;
+
+/// Structured, secret-free error returned by [`run_pair_command_typed`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairCliError {
+    pub exit_code: i32,
+    pub code: &'static str,
+    pub message: String,
+    pub as_json: bool,
+    pub body: Value,
+}
+
+impl PairCliError {
+    fn new(exit_code: i32, code: &'static str, message: impl Into<String>, as_json: bool) -> Self {
+        let message = message.into();
+        let body = json!({
+            "ok": false,
+            "code": code,
+            "error": message,
+        });
+        Self {
+            exit_code,
+            code,
+            message,
+            as_json,
+            body,
+        }
+    }
+
+    fn plain(message: impl Into<String>) -> Self {
+        Self::new(1, "E_PAIR_FAILED", message, false)
+    }
+
+    fn from_device_auth(err: DeviceAuthError, as_json: bool) -> Self {
+        match err {
+            DeviceAuthError::OwnerAlreadyPaired => Self::new(
+                EXIT_OWNER_ALREADY_PAIRED,
+                "E_OWNER_ALREADY_PAIRED",
+                err.to_string(),
+                as_json,
+            ),
+            DeviceAuthError::TlsRequired(m) => Self::new(1, "E_TLS_REQUIRED", m, as_json),
+            DeviceAuthError::BadRequest(m) => Self::new(1, "E_VALIDATION", m, as_json),
+            DeviceAuthError::PairLockedOut => {
+                Self::new(1, "E_PAIR_LOCKED_OUT", err.to_string(), as_json)
+            }
+            DeviceAuthError::PairCodeExpired => {
+                Self::new(1, "E_PAIR_CODE_EXPIRED", err.to_string(), as_json)
+            }
+            DeviceAuthError::PairCodeUsed => {
+                Self::new(1, "E_PAIR_CODE_USED", err.to_string(), as_json)
+            }
+            other => Self::new(1, "E_PAIR_FAILED", other.to_string(), as_json),
+        }
+    }
+}
 
 #[derive(ValueEnum, Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PairScopeArg {
@@ -44,12 +123,18 @@ pub struct PairArgs {
     /// Optional friendly label for the paired device (e.g. "iPhone").
     #[arg(long, value_name = "NAME")]
     pub label: Option<String>,
+    /// Override the phone-reachable server base URL (e.g. `https://host.tail.ts.net` or `http://192.168.1.20:7700`).
+    #[arg(long, value_name = "URL")]
+    pub url: Option<String>,
     /// Encode a native `impromptu://pair?v=1&...` URI in the QR code instead of the unified `/pair#code=` web URL.
     #[arg(long = "native-qr")]
     pub native_qr: bool,
-    /// Force rendering the UTF-8 half-block QR code even when stdout is not a TTY.
+    /// Force rendering the QR code even when stdout is not a TTY or the URL is loopback-only.
     #[arg(long)]
     pub qr: bool,
+    /// Return immediately after printing the pairing QR/code instead of waiting for redemption on a TTY.
+    #[arg(long = "no-wait")]
+    pub no_wait: bool,
     /// Open the local loopback `/pair` page in a desktop browser (never passes secrets in argv or query strings).
     #[arg(long)]
     pub open: bool,
@@ -65,8 +150,10 @@ impl Default for PairArgs {
             scope: PairScopeArg::Owner,
             ttl: DEFAULT_PAIR_TTL_SECS,
             label: None,
+            url: None,
             native_qr: false,
             qr: false,
+            no_wait: false,
             open: false,
             json: false,
         }
@@ -75,6 +162,42 @@ impl Default for PairArgs {
 
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum PairSubcommand {
+    /// Mint a single-use pairing offer (or a 256-bit 15-minute Mode B `--cloud-bootstrap` URL).
+    Create {
+        /// Mint a 256-bit, single-use Mode B cloud bootstrap pairing URL (TTL clamped to 60..=900s).
+        #[arg(long = "cloud-bootstrap")]
+        cloud_bootstrap: bool,
+        /// Pairing offer validity in seconds (default 900 for `--cloud-bootstrap`, clamped to 60..=900).
+        #[arg(long)]
+        ttl: Option<u64>,
+        /// Permit minting when an active owner device already exists in `<auth_dir>/devices.db`.
+        #[arg(long = "add-device")]
+        add_device: bool,
+        /// Optional canonical `https://<host>` public URL override for `--cloud-bootstrap`.
+        #[arg(long, value_name = "HTTPS_URL")]
+        url: Option<String>,
+        /// Print machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Atomically burn any prior Mode B cloud bootstrap offer and mint a fresh 256-bit 15-minute URL.
+    Regenerate {
+        /// Regenerate the single-use Mode B cloud bootstrap pairing token (required).
+        #[arg(long = "cloud-bootstrap", required = true)]
+        cloud_bootstrap: bool,
+        /// Pairing token validity in seconds (clamped to 60..=900; default 900).
+        #[arg(long, default_value_t = CLOUD_BOOTSTRAP_PAIR_TTL_SECS)]
+        ttl: u64,
+        /// Explicitly authorize adding another owner device when an owner is already paired.
+        #[arg(long = "add-device")]
+        add_device: bool,
+        /// Optional canonical `https://<host>` public URL override.
+        #[arg(long, value_name = "HTTPS_URL")]
+        url: Option<String>,
+        /// Print machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
     /// List paired devices (active and revoked) from `<auth_dir>/devices.db`.
     List {
         /// Print machine-readable JSON output.
@@ -131,7 +254,7 @@ pub(crate) fn collect_store_paths(cfg: Option<&Path>, explicit_store: Option<&Pa
             }
         }
     }
-    push_if_local(&mut paths, state_dir().join("store.db"));
+    push_if_local(&mut paths, default_state_dir().join("store.db"));
     paths
 }
 
@@ -192,34 +315,490 @@ fn open_local_pair_page(local_base_url: &str) -> Result<String, String> {
     Ok(pair_page)
 }
 
-/// Renders the human-readable pairing card (with optional UTF-8 half-block QR).
+/// Host reachability class matching `mobile/ios/Sources/ImpromptuIOSCore/ServerURL.swift`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairHostKind {
+    Loopback,
+    Tailscale,
+    Lan,
+    Public,
+}
+
+fn classify_ipv4(ip: Ipv4Addr) -> PairHostKind {
+    let [a, b, _, _] = ip.octets();
+    if a == 127 {
+        PairHostKind::Loopback
+    } else if a == 100 && (64..=127).contains(&b) {
+        PairHostKind::Tailscale
+    } else if a == 10
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 168)
+        || (a == 169 && b == 254)
+    {
+        PairHostKind::Lan
+    } else {
+        PairHostKind::Public
+    }
+}
+
+fn classify_ipv6(ip: Ipv6Addr) -> PairHostKind {
+    if ip.is_loopback() {
+        return PairHostKind::Loopback;
+    }
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return classify_ipv4(v4);
+    }
+    let g = ip.segments();
+    if g[0] == 0xfd7a && g[1] == 0x115c && g[2] == 0xa1e0 {
+        PairHostKind::Tailscale
+    } else if (g[0] & 0xfe00) == 0xfc00 || (g[0] & 0xffc0) == 0xfe80 {
+        PairHostKind::Lan
+    } else {
+        PairHostKind::Public
+    }
+}
+
+fn has_valid_subdomain_suffix(host: &str, suffix: &str) -> bool {
+    host.strip_suffix(suffix)
+        .is_some_and(|prefix| !prefix.is_empty() && prefix.split('.').all(|l| !l.is_empty()))
+}
+
+/// Classifies a server hostname or IP literal using the same rules as iOS `ServerURL.swift`.
+pub fn classify_pair_host(raw_host: &str) -> PairHostKind {
+    let h = raw_host.trim().to_ascii_lowercase();
+    if h.is_empty() {
+        return PairHostKind::Public;
+    }
+    if h.starts_with('[') || h.ends_with(']') || h.contains(':') {
+        return match strip_brackets(&h).parse::<Ipv6Addr>() {
+            Ok(v6) => classify_ipv6(v6),
+            Err(_) => PairHostKind::Public,
+        };
+    }
+    let dns = h.strip_suffix('.').unwrap_or(&h);
+    if dns.is_empty() || dns.starts_with('.') || dns.ends_with('.') || dns.contains("..") {
+        return PairHostKind::Public;
+    }
+    if let Ok(v4) = dns.parse::<Ipv4Addr>() {
+        return classify_ipv4(v4);
+    }
+    if dns == "localhost" || has_valid_subdomain_suffix(dns, ".localhost") {
+        PairHostKind::Loopback
+    } else if TAILSCALE_DNS_SUFFIXES
+        .iter()
+        .any(|s| has_valid_subdomain_suffix(dns, s))
+    {
+        PairHostKind::Tailscale
+    } else if has_valid_subdomain_suffix(dns, ".local") || !dns.contains('.') {
+        PairHostKind::Lan
+    } else {
+        PairHostKind::Public
+    }
+}
+
+/// Returns `(is_https, PairHostKind)` for a parsed `http://` or `https://` URL.
+pub fn classify_pair_url(raw: &str) -> Option<(bool, PairHostKind)> {
+    let parsed = reqwest::Url::parse(raw.trim()).ok()?;
+    let is_https = match parsed.scheme() {
+        "https" => true,
+        "http" => false,
+        _ => return None,
+    };
+    let host = parsed.host_str()?;
+    Some((is_https, classify_pair_host(host)))
+}
+
+fn is_unspecified_host(raw_host: &str) -> bool {
+    let bare = strip_brackets(raw_host.trim());
+    bare.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_unspecified())
+        || bare.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_unspecified())
+}
+
+/// Validates and normalizes a pairing base URL, rejecting unspecified hosts (`0.0.0.0`/`::`) and
+/// cleartext `http://` on Tailscale or public hosts (matching iOS `ServerURL.swift`).
+pub fn validate_pairing_base_url(raw: &str) -> Result<(String, PairHostKind), String> {
+    let norm = validate_http_base_url(raw).map_err(|_| {
+        "invalid pairing URL (expected http:// or https:// host without credentials, query, or fragment)"
+            .to_string()
+    })?;
+    let parsed = reqwest::Url::parse(&norm).map_err(|_| "invalid pairing URL".to_string())?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "pairing URL must include a host".to_string())?;
+    if is_unspecified_host(host) {
+        return Err(
+            "pairing URL cannot use an unspecified bind address (0.0.0.0 or ::); choose a concrete LAN IP, Tailscale HTTPS URL, or public https:// URL"
+                .to_string(),
+        );
+    }
+    let is_https = parsed.scheme() == "https";
+    let kind = classify_pair_host(host);
+    if !is_https {
+        match kind {
+            PairHostKind::Tailscale => {
+                return Err(
+                    "HTTPS is required for Tailscale hosts (100.64.0.0/10, fd7a:115c:a1e0::/48, *.ts.net, *.beta.tailscale.net); run 'imp setup tailscale' or pass an https:// URL"
+                        .to_string(),
+                );
+            }
+            PairHostKind::Public => {
+                return Err(
+                    "HTTPS is required for public server hosts (cleartext http:// is allowed only on local LAN or loopback); pass an https:// URL or run 'imp setup tailscale'"
+                        .to_string(),
+                );
+            }
+            PairHostKind::Loopback | PairHostKind::Lan => {}
+        }
+    }
+    Ok((norm, kind))
+}
+
+/// Non-loopback IPv4 addresses discovered from local host interfaces (RFC 1918 LAN vs Tailscale CGNAT).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct DiscoveredHostIps {
+    pub lan: Vec<Ipv4Addr>,
+    pub tailscale: Vec<Ipv4Addr>,
+}
+
+fn is_virtual_bridge_iface(iface: &str) -> bool {
+    VIRTUAL_IFACE_PREFIXES.iter().any(|p| iface.starts_with(p))
+}
+
+fn record_discovered_ipv4(out: &mut DiscoveredHostIps, iface: &str, ip: Ipv4Addr) {
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_link_local() {
+        return;
+    }
+    match classify_ipv4(ip) {
+        PairHostKind::Tailscale => {
+            if !out.tailscale.contains(&ip) {
+                out.tailscale.push(ip);
+            }
+        }
+        PairHostKind::Lan if !is_virtual_bridge_iface(iface) && !out.lan.contains(&ip) => {
+            out.lan.push(ip);
+        }
+        _ => {}
+    }
+}
+
+/// Parses `ip -4 -o addr show scope global` output into LAN and Tailscale IPv4 addresses.
+pub(crate) fn parse_ip_addr_ipv4(stdout: &str) -> DiscoveredHostIps {
+    let mut out = DiscoveredHostIps::default();
+    for line in stdout.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(_idx) = parts.next() else { continue };
+        let Some(iface) = parts.next() else { continue };
+        while let Some(tok) = parts.next() {
+            if tok == "inet" {
+                if let Some(cidr) = parts.next() {
+                    let addr = cidr.split('/').next().unwrap_or(cidr);
+                    if let Ok(ip) = addr.parse::<Ipv4Addr>() {
+                        record_discovered_ipv4(&mut out, iface, ip);
+                    }
+                }
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Parses `ifconfig` output (macOS/BSD/Linux) into LAN and Tailscale IPv4 addresses.
+pub(crate) fn parse_ifconfig_ipv4(stdout: &str) -> DiscoveredHostIps {
+    let mut out = DiscoveredHostIps::default();
+    let mut cur_iface = "";
+    for line in stdout.lines() {
+        if let Some(first) = line.chars().next() {
+            if !first.is_whitespace() {
+                cur_iface = line
+                    .split(|c: char| c == ':' || c.is_whitespace())
+                    .next()
+                    .unwrap_or("");
+                continue;
+            }
+        }
+        let mut parts = line.split_whitespace();
+        if parts.next() == Some("inet") {
+            if let Some(raw) = parts.next() {
+                let addr = raw.strip_prefix("addr:").unwrap_or(raw);
+                if let Ok(ip) = addr.parse::<Ipv4Addr>() {
+                    record_discovered_ipv4(&mut out, cur_iface, ip);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn find_exec_in(path_var: Option<&OsStr>, name: &str) -> Option<PathBuf> {
+    let path_var = path_var?;
+    std::env::split_paths(path_var)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join(name))
+        .find(|cand| crate::cli::setup::is_executable_file(cand))
+}
+
+/// Discovers local RFC 1918 LAN and Tailscale CGNAT IPv4 addresses using `ip` (Linux) or
+/// `ifconfig` (macOS) from `path_var` (zero `unsafe`, zero network packets).
+pub(crate) fn discover_host_ipv4s(
+    path_var: Option<&OsStr>,
+    platform: ServicePlatform,
+) -> DiscoveredHostIps {
+    let run = |bin: &Path, args: &[&str]| -> Option<String> {
+        let out = Command::new(bin)
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    if platform == ServicePlatform::Linux {
+        if let Some(ip_bin) = find_exec_in(path_var, "ip") {
+            if let Some(text) = run(&ip_bin, &["-4", "-o", "addr", "show", "scope", "global"]) {
+                return parse_ip_addr_ipv4(&text);
+            }
+        }
+    }
+    if let Some(ifconfig_bin) = find_exec_in(path_var, "ifconfig") {
+        if let Some(text) = run(&ifconfig_bin, &[]) {
+            return parse_ifconfig_ipv4(&text);
+        }
+    }
+    DiscoveredHostIps::default()
+}
+
+fn build_loopback_hints(base_url: &str, ips: &DiscoveredHostIps) -> Vec<String> {
+    let mut hints = Vec::new();
+    let (port, base_path) = reqwest::Url::parse(base_url)
+        .ok()
+        .map(|u| {
+            let p = u.port_or_known_default().unwrap_or(7700);
+            let bp = u.path().trim_end_matches('/').to_string();
+            (p, bp)
+        })
+        .unwrap_or((7700, String::new()));
+    if let Some(ts_ip) = ips.tailscale.first() {
+        hints.push(format!(
+            "Tailscale detected ({ts_ip}; HTTPS required): run 'imp setup tailscale --pair'"
+        ));
+    } else {
+        hints.push("Private HTTPS (recommended): run 'imp setup tailscale --pair'".to_string());
+    }
+    for ip in ips.lan.iter().take(3) {
+        hints.push(format!(
+            "Local LAN: run 'imp setup --url http://{ip}:{port}{base_path}' (or 'imp pair --url http://{ip}:{port}{base_path}' once bound)"
+        ));
+    }
+    hints.push("Custom public HTTPS URL: run 'imp pair --url https://<host>'".to_string());
+    hints
+}
+
+/// Terminal capabilities controlling QR rendering, ASCII fallback, ANSI contrast, and width gating.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalCaps {
+    pub is_tty: bool,
+    pub utf8: bool,
+    pub dumb: bool,
+    pub no_color: bool,
+    pub columns: Option<usize>,
+}
+
+pub(crate) fn detect_utf8_locale(
+    lc_all: Option<&str>,
+    lc_ctype: Option<&str>,
+    lang: Option<&str>,
+) -> bool {
+    let chosen = [lc_all, lc_ctype, lang]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|s| !s.is_empty());
+    match chosen {
+        None => true,
+        Some(val) => {
+            let lc = val.to_ascii_lowercase();
+            lc.contains("utf-8") || lc.contains("utf8")
+        }
+    }
+}
+
+fn parse_columns(raw: &str) -> Option<usize> {
+    raw.trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|&c| (1..=MAX_TERMINAL_COLUMNS).contains(&c))
+}
+
+fn detect_tty_columns_via_stty() -> Option<usize> {
+    let stty = find_in_path("stty")?;
+    let out = Command::new(stty)
+        .arg("size")
+        .stdin(Stdio::inherit())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let cols_tok = text.split_whitespace().nth(1)?;
+    parse_columns(cols_tok)
+}
+
+impl TerminalCaps {
+    pub fn detect() -> Self {
+        let is_tty = std::io::stdout().is_terminal();
+        let dumb = std::env::var("TERM")
+            .ok()
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case("dumb"));
+        let no_color = std::env::var_os("NO_COLOR").is_some();
+        let lc_all = std::env::var("LC_ALL").ok();
+        let lc_ctype = std::env::var("LC_CTYPE").ok();
+        let lang = std::env::var("LANG").ok();
+        let utf8 = detect_utf8_locale(lc_all.as_deref(), lc_ctype.as_deref(), lang.as_deref());
+        let columns = std::env::var("COLUMNS")
+            .ok()
+            .and_then(|s| parse_columns(&s))
+            .or_else(|| {
+                if is_tty && std::io::stdin().is_terminal() {
+                    detect_tty_columns_via_stty()
+                } else {
+                    None
+                }
+            });
+        Self { is_tty, utf8, dumb, no_color, columns }
+    }
+}
+
+/// Wraps each rendered QR line in bright-white-on-black ANSI SGR (`\x1b[97;40m...\x1b[0m`)
+/// without spanning `\n`, preventing background bleed past the 4-module right quiet zone and
+/// keeping dark-on-light QR polarity scannable on light-themed terminals.
+pub(crate) fn wrap_qr_ansi_per_line(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + raw.lines().count() * 12);
+    for line in raw.lines() {
+        out.push_str("\x1b[97;40m");
+        out.push_str(line);
+        out.push_str("\x1b[0m\n");
+    }
+    out
+}
+
+/// Outcome of deciding how (or whether) to render a terminal QR code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum QrDisplay {
+    Rendered { text: String, forced_loopback: bool },
+    SuppressedNonTty,
+    SuppressedLoopback { hints: Vec<String> },
+    SuppressedNarrow { cols: usize, needed: usize, is_ascii: bool },
+    Unavailable,
+}
+
+pub(crate) fn select_and_render_qr(
+    ui: &dyn UiBackend,
+    payload: Option<&str>,
+    is_loopback: bool,
+    force_qr: bool,
+    caps: TerminalCaps,
+    loopback_hints: impl FnOnce() -> Vec<String>,
+) -> Result<QrDisplay, String> {
+    if is_loopback && !force_qr {
+        return Ok(QrDisplay::SuppressedLoopback { hints: loopback_hints() });
+    }
+    if !caps.is_tty && !force_qr {
+        return Ok(QrDisplay::SuppressedNonTty);
+    }
+    let Some(payload) = payload else {
+        return Ok(QrDisplay::Unavailable);
+    };
+    let use_ascii = caps.dumb || !caps.utf8;
+    let raw = if use_ascii {
+        ui.render_qr_ascii(payload)?
+    } else {
+        ui.render_qr_terminal(payload)?
+    };
+    let needed = raw.lines().map(|l| l.chars().count()).max().unwrap_or(0);
+    if let Some(cols) = caps.columns {
+        if cols < needed {
+            return Ok(QrDisplay::SuppressedNarrow { cols, needed, is_ascii: use_ascii });
+        }
+    }
+    let text = if caps.is_tty && caps.utf8 && !caps.no_color && !caps.dumb {
+        wrap_qr_ansi_per_line(&raw)
+    } else {
+        raw
+    };
+    Ok(QrDisplay::Rendered { text, forced_loopback: is_loopback && force_qr })
+}
+
+/// Renders the human-readable pairing card (with optional UTF-8 half-block or ASCII QR).
 pub(crate) fn render_pair_card_text(
     out: &PairCreateOutput,
-    qr_rendered: Option<&str>,
+    qr: &QrDisplay,
     tailnet_name: Option<&str>,
     opened_url: Option<&str>,
-    qr_suppressed_non_tty: bool,
 ) -> String {
     let mut buf = String::new();
-    let tailnet_label = tailnet_name.unwrap_or("your tailnet");
-    if out.base_url.starts_with("https://") {
+    let (is_https, host_kind) =
+        classify_pair_url(&out.base_url).unwrap_or((out.base_url.starts_with("https://"), PairHostKind::Public));
+    if tailnet_name.is_some() || host_kind == PairHostKind::Tailscale {
+        let tailnet_label = tailnet_name.unwrap_or("your tailnet");
         buf.push_str(&format!(
             "1. On your phone, install Tailscale and sign in to {tailnet_label}.\n"
         ));
-    } else {
+    } else if is_https && host_kind != PairHostKind::Loopback {
+        buf.push_str(&format!(
+            "1. Make sure your phone can reach {} over HTTPS.\n",
+            out.base_url
+        ));
+    } else if host_kind == PairHostKind::Lan {
         buf.push_str(
-            "1. For remote phone access over private HTTPS, run 'imp setup tailscale' (and install Tailscale on your phone).\n",
+            "1. Connect your phone to the same local network (Wi-Fi) as this host.\n",
         );
+    } else {
+        buf.push_str(&format!(
+            "1. Warning: {} is loopback-only — a phone cannot reach it directly.\n",
+            out.base_url
+        ));
     }
-    if let Some(qr) = qr_rendered {
-        buf.push_str("2. Scan this QR code with your phone camera or the Impromptu app:\n\n");
-        buf.push_str(qr);
-        if !qr.ends_with('\n') {
+    match qr {
+        QrDisplay::Rendered { text, forced_loopback } => {
+            if *forced_loopback {
+                buf.push_str(
+                    "2. Local/simulator loopback QR (forced via --qr; unreachable from a physical phone):\n\n",
+                );
+            } else {
+                buf.push_str(
+                    "2. Scan this QR code with your phone camera or the Impromptu app:\n\n",
+                );
+            }
+            buf.push_str(text);
+            if !text.ends_with('\n') {
+                buf.push('\n');
+            }
             buf.push('\n');
         }
-        buf.push('\n');
-    } else if qr_suppressed_non_tty {
-        buf.push_str("2. Terminal QR suppressed (stdout is not a TTY; pass --qr to render).\n");
+        QrDisplay::SuppressedNonTty => {
+            buf.push_str("2. Terminal QR suppressed (stdout is not a TTY; pass --qr to render).\n");
+        }
+        QrDisplay::SuppressedLoopback { hints } => {
+            buf.push_str(
+                "2. Phone QR withheld for loopback URL (run 'imp setup' or pass --url <URL>; pass --qr only for local/simulator testing).\n",
+            );
+            for hint in hints {
+                buf.push_str(&format!("   - {hint}\n"));
+            }
+        }
+        QrDisplay::SuppressedNarrow { cols, needed, is_ascii } => {
+            let kind = if *is_ascii { "ASCII" } else { "UTF-8" };
+            buf.push_str(&format!(
+                "2. Terminal QR suppressed (terminal is {cols} cols wide; {kind} QR needs {needed} cols — widen the terminal or use the URL and short code below).\n"
+            ));
+        }
+        QrDisplay::Unavailable => {}
     }
     let scope_list: Vec<&str> = out.scopes.iter().map(|s| s.as_str()).collect();
     buf.push_str(&format!("Server URL: {}\n", out.base_url));
@@ -263,11 +842,25 @@ pub(crate) struct PairRenderOpts<'a> {
     pub as_json: bool,
 }
 
+fn sanitize_terminal_text(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
 /// Mints a pairing offer via `ui` and prints the formatted pairing card or JSON payload.
 pub(crate) fn create_and_render_pairing(
     ui: &dyn UiBackend,
     opts: PairRenderOpts<'_>,
 ) -> Result<PairCreateOutput, String> {
+    create_and_render_pairing_with_caps(ui, opts, TerminalCaps::detect()).map(|(out, _)| out)
+}
+
+fn create_and_render_pairing_with_caps(
+    ui: &dyn UiBackend,
+    opts: PairRenderOpts<'_>,
+    caps: TerminalCaps,
+) -> Result<(PairCreateOutput, bool), String> {
     let PairRenderOpts {
         cfg,
         store,
@@ -277,6 +870,14 @@ pub(crate) fn create_and_render_pairing(
         tailnet_name,
         as_json,
     } = opts;
+    let validated_override = match base_url_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(validate_pairing_base_url(raw)?.0),
+        None => None,
+    };
     let store_paths = collect_store_paths(cfg, store);
     let effective_principal = principal
         .map(str::trim)
@@ -290,19 +891,21 @@ pub(crate) fn create_and_render_pairing(
         scope: args.scope.into(),
         ttl_secs: args.ttl,
         label: args.label.clone(),
-        base_url_override,
+        base_url_override: validated_override,
     })?;
 
+    let is_loopback =
+        classify_pair_url(&out.base_url).is_some_and(|(_, k)| k == PairHostKind::Loopback);
     let (qr_payload, qr_kind) = select_qr_payload(&out, args.native_qr);
-    let is_tty = std::io::stdout().is_terminal();
-    let should_render_qr = !as_json && (args.qr || is_tty);
-    let qr_rendered = if should_render_qr {
-        match qr_payload {
-            Some(payload) => Some(ui.render_qr_terminal(payload)?),
-            None => None,
-        }
+    let qr_display = if as_json {
+        QrDisplay::Unavailable
     } else {
-        None
+        select_and_render_qr(ui, qr_payload, is_loopback, args.qr, caps, || {
+            let ips = ServicePlatform::detect()
+                .map(|p| discover_host_ipv4s(std::env::var_os("PATH").as_deref(), p))
+                .unwrap_or_default();
+            build_loopback_hints(&out.base_url, &ips)
+        })?
     };
 
     let mut opened_url: Option<String> = None;
@@ -324,6 +927,7 @@ pub(crate) fn create_and_render_pairing(
             "web_pair_url": out.web_pair_url,
             "qr_payload_kind": qr_kind,
             "base_url": out.base_url,
+            "loopback_only": is_loopback,
             "local_pair_url": format!("{}/pair", out.local_base_url.trim_end_matches('/')),
             "instance_id": out.instance_id,
             "principal": out.principal,
@@ -342,23 +946,499 @@ pub(crate) fn create_and_render_pairing(
     } else {
         if !out.device_auth_enabled {
             eprintln!(
-                "[imp-pair] note: [ui].device_auth is not enabled in config.toml; enable device_auth = true (or run 'imp setup tailscale') so imp ui accepts paired devices."
+                "[imp-pair] note: [ui].device_auth is not enabled in config.toml; enable device_auth = true (or run 'imp setup' / 'imp setup tailscale') so imp ui accepts paired devices."
             );
         }
-        let card = render_pair_card_text(
-            &out,
-            qr_rendered.as_deref(),
-            tailnet_name,
-            opened_url.as_deref(),
-            !should_render_qr,
-        );
+        let card = render_pair_card_text(&out, &qr_display, tailnet_name, opened_url.as_deref());
         print!("{card}");
+        let _ = std::io::stdout().flush();
     }
 
     if let Some(err) = open_err {
         return Err(err);
     }
+    Ok((out, is_loopback))
+}
+
+/// Terminal outcome of [`wait_for_pairing_redemption`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PairWaitOutcome {
+    Paired(Option<Box<PairedDeviceSummary>>),
+    Expired,
+    Burned,
+    NotFound,
+    Cancelled,
+}
+
+/// Options passed to [`wait_for_pairing_redemption`].
+pub struct PairWaitOpts<'a> {
+    pub config_path: Option<&'a Path>,
+    pub store_paths: &'a [PathBuf],
+    pub pairing_id: &'a str,
+    pub principal: &'a str,
+    pub prior_device_ids: &'a BTreeSet<String>,
+    pub poll_interval: Duration,
+    pub cancel: &'a CancellationToken,
+}
+
+fn match_redeemed_device(
+    devices: Vec<PairedDeviceSummary>,
+    prior_ids: &BTreeSet<String>,
+    principal: &str,
+    consumed_at_ms: Option<i64>,
+) -> Option<PairedDeviceSummary> {
+    let candidates: Vec<PairedDeviceSummary> = devices
+        .into_iter()
+        .filter(|d| {
+            !prior_ids.contains(&d.device_id)
+                && d.revoked_at_ms.is_none()
+                && d.principal == principal
+        })
+        .collect();
+    if let Some(ts) = consumed_at_ms {
+        if let Some(exact) = candidates.iter().find(|d| d.created_at_ms == ts) {
+            return Some(exact.clone());
+        }
+    }
+    candidates.into_iter().max_by_key(|d| d.created_at_ms)
+}
+
+/// Polls [`UiBackend::pair_status`] until `pairing_id` is consumed, expired, burned, missing,
+/// or `cancel` fires. On `Consumed`, reloads [`UiBackend::pair_list`] to identify the new device.
+pub async fn wait_for_pairing_redemption(
+    ui: &dyn UiBackend,
+    opts: PairWaitOpts<'_>,
+) -> Result<PairWaitOutcome, String> {
+    let interval = opts.poll_interval.max(Duration::from_millis(10));
+    loop {
+        if opts.cancel.is_cancelled() {
+            return Ok(PairWaitOutcome::Cancelled);
+        }
+        let status = ui.pair_status(opts.config_path, opts.store_paths, opts.pairing_id)?;
+        match status.state {
+            PairState::Pending => {}
+            PairState::Consumed => {
+                let devices = ui.pair_list(opts.config_path, opts.store_paths)?;
+                let matched = match_redeemed_device(
+                    devices,
+                    opts.prior_device_ids,
+                    opts.principal,
+                    status.consumed_at_ms,
+                );
+                return Ok(PairWaitOutcome::Paired(matched.map(Box::new)));
+            }
+            PairState::Expired => return Ok(PairWaitOutcome::Expired),
+            PairState::Burned => return Ok(PairWaitOutcome::Burned),
+            PairState::NotFound => return Ok(PairWaitOutcome::NotFound),
+        }
+        tokio::select! {
+            _ = opts.cancel.cancelled() => return Ok(PairWaitOutcome::Cancelled),
+            _ = tokio::time::sleep(interval) => {}
+        }
+    }
+}
+
+pub(crate) fn format_pair_wait_outcome(pairing_id: &str, outcome: &PairWaitOutcome) -> String {
+    match outcome {
+        PairWaitOutcome::Paired(Some(dev)) => {
+            let label = sanitize_terminal_text(&dev.label);
+            let platform = sanitize_terminal_text(dev.platform.as_deref().unwrap_or("device"));
+            let id = sanitize_terminal_text(&dev.device_id);
+            format!("Paired! {label} ({platform}, {id})")
+        }
+        PairWaitOutcome::Paired(None) => {
+            format!("Paired! Pairing offer {} was redeemed.", sanitize_terminal_text(pairing_id))
+        }
+        PairWaitOutcome::Expired => {
+            "Pairing code expired. Run 'imp pair' for a fresh code.".to_string()
+        }
+        PairWaitOutcome::Burned => {
+            "Pairing code was burned or revoked. Run 'imp pair' for a fresh code.".to_string()
+        }
+        PairWaitOutcome::NotFound => {
+            "Pairing offer is no longer present. Run 'imp pair' for a fresh code.".to_string()
+        }
+        PairWaitOutcome::Cancelled => {
+            "\nStopped waiting. The pairing code remains valid until it expires (run 'imp pair list' to check)."
+                .to_string()
+        }
+    }
+}
+
+/// Mints and prints a pairing offer, then on an interactive TTY (unless `--no-wait`, `--json`,
+/// loopback-withheld, or `device_auth` disabled) waits live for the phone to redeem it.
+pub(crate) async fn create_render_and_maybe_wait_pairing(
+    ui: &dyn UiBackend,
+    opts: PairRenderOpts<'_>,
+) -> Result<PairCreateOutput, String> {
+    let caps = TerminalCaps::detect();
+    let cfg_path = resolve_config_path(opts.cfg);
+    let store_paths = collect_store_paths(opts.cfg, opts.store);
+    let as_json = opts.as_json;
+    let no_wait = opts.args.no_wait;
+    let force_qr = opts.args.qr;
+    let opened = opts.args.open;
+    if let Some(raw) = opts
+        .base_url_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let _ = validate_pairing_base_url(raw)?;
+    }
+    let prior_ids: BTreeSet<String> = if caps.is_tty && !as_json && !no_wait {
+        ui.pair_list(cfg_path.as_deref(), &store_paths)
+            .map(|list| list.into_iter().map(|d| d.device_id).collect())
+            .unwrap_or_default()
+    } else {
+        BTreeSet::new()
+    };
+    let (out, is_loopback) = create_and_render_pairing_with_caps(ui, opts, caps)?;
+    let should_wait = caps.is_tty
+        && !as_json
+        && !no_wait
+        && out.device_auth_enabled
+        && (!is_loopback || force_qr || opened);
+    if !should_wait {
+        return Ok(out);
+    }
+    println!(
+        "\nWaiting for phone to scan and pair (press Ctrl-C to stop waiting; code expires in {})...",
+        format_ttl_human(out.expires_in)
+    );
+    let _ = std::io::stdout().flush();
+    let cancel = CancellationToken::new();
+    let sig_cancel = cancel.clone();
+    let sig_task = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            sig_cancel.cancel();
+        }
+    });
+    let outcome = wait_for_pairing_redemption(
+        ui,
+        PairWaitOpts {
+            config_path: cfg_path.as_deref(),
+            store_paths: &store_paths,
+            pairing_id: &out.pairing_id,
+            principal: &out.principal,
+            prior_device_ids: &prior_ids,
+            poll_interval: DEFAULT_PAIR_POLL_INTERVAL,
+            cancel: &cancel,
+        },
+    )
+    .await;
+    sig_task.abort();
+    let _ = sig_task.await;
+    let outcome = outcome?;
+    println!("{}", format_pair_wait_outcome(&out.pairing_id, &outcome));
+    let _ = std::io::stdout().flush();
     Ok(out)
+}
+
+struct CloudBootstrapResolvedConfig {
+    auth_dir: PathBuf,
+    public_url: String,
+}
+
+fn default_offline_auth_dir() -> PathBuf {
+    default_config_path()
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.join("auth"))
+        .unwrap_or_else(|| PathBuf::from(".config/impromptu/auth"))
+}
+
+fn read_opt_string_field(
+    tbl: &toml::map::Map<String, toml::Value>,
+    key: &str,
+    section: &str,
+    cfg_path: &Path,
+    as_json: bool,
+) -> Result<Option<String>, PairCliError> {
+    let Some(val) = tbl.get(key) else {
+        return Ok(None);
+    };
+    let Some(raw) = val.as_str() else {
+        return Err(PairCliError::new(
+            1,
+            "E_VALIDATION",
+            format!("invalid [{section}].{key} in {}: expected string", cfg_path.display()),
+            as_json,
+        ));
+    };
+    if raw.chars().any(char::is_control) {
+        return Err(PairCliError::new(
+            1,
+            "E_VALIDATION",
+            format!(
+                "invalid [{section}].{key} in {}: must not contain control characters",
+                cfg_path.display()
+            ),
+            as_json,
+        ));
+    }
+    let trimmed = raw.trim();
+    Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+}
+
+fn resolve_cloud_bootstrap_config(
+    cfg_path: Option<&Path>,
+    url_override: Option<&str>,
+    as_json: bool,
+) -> Result<CloudBootstrapResolvedConfig, PairCliError> {
+    let mut cfg_auth_dir: Option<PathBuf> = None;
+    let mut cfg_public_url: Option<String> = None;
+
+    if let Some(path) = cfg_path.filter(|p| p.is_file()) {
+        let raw = std::fs::read_to_string(path).map_err(|e| {
+            PairCliError::new(
+                1,
+                "E_PAIR_FAILED",
+                format!("failed reading config {}: {e}", path.display()),
+                as_json,
+            )
+        })?;
+        let doc = toml::from_str::<toml::Value>(&raw).map_err(|e| {
+            PairCliError::new(
+                1,
+                "E_VALIDATION",
+                format!("invalid TOML in {}: {e}", path.display()),
+                as_json,
+            )
+        })?;
+        let ui_tbl = doc.get("ui").and_then(toml::Value::as_table);
+        let sh_tbl = doc
+            .get("store")
+            .and_then(|s| s.get("http"))
+            .and_then(toml::Value::as_table);
+
+        let raw_dir = match ui_tbl {
+            Some(t) => read_opt_string_field(t, "auth_dir", "ui", path, as_json)?,
+            None => None,
+        }
+        .or(match sh_tbl {
+            Some(t) => read_opt_string_field(t, "auth_dir", "store.http", path, as_json)?,
+            None => None,
+        });
+        if let Some(raw_d) = raw_dir {
+            let expanded = resolve_path(&raw_d).unwrap_or_else(|| PathBuf::from(&raw_d));
+            let resolved = if expanded.is_absolute() {
+                expanded
+            } else if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                parent.join(expanded)
+            } else {
+                expanded
+            };
+            cfg_auth_dir = Some(resolved);
+        }
+
+        let sh_url = match sh_tbl {
+            Some(t) => read_opt_string_field(t, "public_url", "store.http", path, as_json)?,
+            None => None,
+        };
+        let ui_url = match ui_tbl {
+            Some(t) => read_opt_string_field(t, "public_url", "ui", path, as_json)?,
+            None => None,
+        };
+        cfg_public_url = sh_url.or(ui_url);
+    }
+
+    let raw_url = url_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or(cfg_public_url)
+        .ok_or_else(|| {
+            PairCliError::new(
+                1,
+                "E_TLS_REQUIRED",
+                "cloud bootstrap pairing requires an https:// public_url in config.toml ([store.http].public_url or [ui].public_url) or --url https://<host>",
+                as_json,
+            )
+        })?;
+    let norm_url = validate_http_base_url(&raw_url).map_err(|_| {
+        PairCliError::new(
+            1,
+            "E_VALIDATION",
+            "invalid cloud bootstrap public URL (expected https://<host> without query or fragment)",
+            as_json,
+        )
+    })?;
+    if !norm_url.starts_with("https://") {
+        return Err(PairCliError::new(
+            1,
+            "E_TLS_REQUIRED",
+            "cloud bootstrap pairing requires an https:// URL (refusing plain HTTP)",
+            as_json,
+        ));
+    }
+
+    Ok(CloudBootstrapResolvedConfig {
+        auth_dir: cfg_auth_dir.unwrap_or_else(default_offline_auth_dir),
+        public_url: norm_url,
+    })
+}
+
+pub(crate) struct CloudBootstrapCliOpts<'a> {
+    pub(crate) cfg_path: Option<&'a Path>,
+    pub(crate) store_paths: &'a [PathBuf],
+    pub(crate) principal: Option<&'a str>,
+    pub(crate) label: Option<String>,
+    pub(crate) ttl_secs: u64,
+    pub(crate) allow_add_device: bool,
+    pub(crate) url_override: Option<&'a str>,
+    pub(crate) regenerate: bool,
+    pub(crate) as_json: bool,
+}
+
+/// Mints or regenerates a single-use `256-bit` Mode B cloud bootstrap pairing
+/// offer in `0600` `<auth_dir>/devices.db` without logging a single token byte.
+pub(crate) fn issue_cloud_bootstrap_offer(
+    opts: CloudBootstrapCliOpts<'_>,
+) -> Result<(CloudBootstrapOutput, String), PairCliError> {
+    let clamped_ttl = clamp_cloud_bootstrap_ttl_secs(opts.ttl_secs)
+        .map_err(|e| PairCliError::from_device_auth(e, opts.as_json))?;
+    let resolved =
+        resolve_cloud_bootstrap_config(opts.cfg_path, opts.url_override, opts.as_json)?;
+    let store_refs: Vec<&Path> = opts.store_paths.iter().map(PathBuf::as_path).collect();
+    let dev_store = DeviceAuthStore::open_outside_stores(&resolved.auth_dir, &store_refs)
+        .map_err(|msg| PairCliError::new(1, "E_PAIR_FAILED", msg, opts.as_json))?;
+    let effective_principal = opts
+        .principal
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| human_caller().principal);
+    let input = CloudBootstrapInput {
+        principal: effective_principal,
+        ttl_secs: clamped_ttl,
+        label: opts.label,
+        base_url: Some(resolved.public_url.clone()),
+        instance_id: dev_store.instance_id().to_string(),
+        allow_add_device: opts.allow_add_device,
+    };
+    let out = if opts.regenerate {
+        dev_store.regenerate_cloud_bootstrap(input)
+    } else {
+        dev_store.start_cloud_bootstrap(input)
+    }
+    .map_err(|e| PairCliError::from_device_auth(e, opts.as_json))?;
+    Ok((out, resolved.public_url))
+}
+
+fn print_cloud_bootstrap_output(
+    out: CloudBootstrapOutput,
+    base_url: &str,
+    as_json: bool,
+) -> Result<(), PairCliError> {
+    let pair_url = Zeroizing::new(out.pair_url.ok_or_else(|| {
+        PairCliError::new(1, "E_TLS_REQUIRED", "missing https:// pairing URL", as_json)
+    })?);
+    let token = Zeroizing::new(out.token);
+    if as_json {
+        let payload = json!({
+            "ok": true,
+            "mode": "cloud_bootstrap",
+            "pairing_id": out.pairing_id,
+            "code": &*token,
+            "pair_url": &*pair_url,
+            "base_url": base_url,
+            "instance_id": out.instance_id,
+            "principal": out.principal,
+            "scopes": out.scopes,
+            "label": out.label,
+            "expires_in": out.expires_in,
+            "expires_at_ms": out.expires_at_ms,
+        });
+        let rendered = Zeroizing::new(
+            serde_json::to_string_pretty(&payload)
+                .map_err(|e| PairCliError::new(1, "E_PAIR_FAILED", e.to_string(), true))?,
+        );
+        println!("{}", *rendered);
+    } else {
+        // Strict single-URL stdout emission (`specs/cloud.md` `INV-CLOUD-05`): zero stderr bytes.
+        println!("{}", *pair_url);
+    }
+    Ok(())
+}
+
+/// Async entrypoint for `imp pair` that additionally runs the live TTY redemption wait loop
+/// for standard `imp pair` / `imp pair create` offers (unless `--no-wait` or `--json`).
+pub async fn run_pair_command_typed_async(
+    args: &PairArgs,
+    cfg: Option<&Path>,
+    store: Option<&Path>,
+    principal: Option<&str>,
+    fmt: OutputFormat,
+    ui: Option<&dyn UiBackend>,
+) -> Result<(), PairCliError> {
+    match &args.command {
+        None => {
+            let Some(ui_backend) = ui else {
+                return Err(PairCliError::plain(
+                    "UI backend is not attached; device pairing requires a UiBackend (run via the `imp` binary)",
+                ));
+            };
+            let as_json = args.json || fmt == OutputFormat::Json;
+            create_render_and_maybe_wait_pairing(
+                ui_backend,
+                PairRenderOpts {
+                    cfg,
+                    store,
+                    principal,
+                    args,
+                    base_url_override: args.url.clone(),
+                    tailnet_name: None,
+                    as_json,
+                },
+            )
+            .await
+            .map_err(PairCliError::plain)?;
+            Ok(())
+        }
+        Some(PairSubcommand::Create {
+            cloud_bootstrap: false,
+            ttl,
+            add_device: _,
+            url,
+            json,
+        }) => {
+            let Some(ui_backend) = ui else {
+                return Err(PairCliError::plain(
+                    "UI backend is not attached; device pairing requires a UiBackend (run via the `imp` binary)",
+                ));
+            };
+            let as_json = *json || args.json || fmt == OutputFormat::Json;
+            let mut eff = args.clone();
+            if let Some(t) = *ttl {
+                if !(1..=3600).contains(&t) {
+                    return Err(PairCliError::new(
+                        1,
+                        "E_VALIDATION",
+                        "ttl must be between 1 and 3600 seconds",
+                        as_json,
+                    ));
+                }
+                eff.ttl = t;
+            }
+            create_render_and_maybe_wait_pairing(
+                ui_backend,
+                PairRenderOpts {
+                    cfg,
+                    store,
+                    principal,
+                    args: &eff,
+                    base_url_override: url.clone().or_else(|| args.url.clone()),
+                    tailnet_name: None,
+                    as_json,
+                },
+            )
+            .await
+            .map_err(PairCliError::plain)?;
+            Ok(())
+        }
+        _ => run_pair_command_typed(args, cfg, store, principal, fmt, ui),
+    }
 }
 
 pub fn run_pair_command(
@@ -369,14 +1449,101 @@ pub fn run_pair_command(
     fmt: OutputFormat,
     ui: Option<&dyn UiBackend>,
 ) -> Result<(), String> {
-    let Some(ui_backend) = ui else {
-        return Err(
-            "UI backend is not attached; device pairing requires a UiBackend (run via the `imp` binary)"
-                .into(),
-        );
-    };
+    run_pair_command_typed(args, cfg, store, principal, fmt, ui).map_err(|e| e.message)
+}
+
+pub fn run_pair_command_typed(
+    args: &PairArgs,
+    cfg: Option<&Path>,
+    store: Option<&Path>,
+    principal: Option<&str>,
+    fmt: OutputFormat,
+    ui: Option<&dyn UiBackend>,
+) -> Result<(), PairCliError> {
     let cfg_path = resolve_config_path(cfg);
     let store_paths = collect_store_paths(cfg, store);
+
+    match &args.command {
+        Some(PairSubcommand::Create {
+            cloud_bootstrap: true,
+            ttl,
+            add_device,
+            url,
+            json,
+        }) => {
+            let as_json = *json || args.json || fmt == OutputFormat::Json;
+            if args.scope != PairScopeArg::Owner {
+                return Err(PairCliError::new(
+                    1,
+                    "E_VALIDATION",
+                    "--cloud-bootstrap always pairs an owner device; omit non-owner --scope",
+                    as_json,
+                ));
+            }
+            let ttl_secs = ttl.unwrap_or(CLOUD_BOOTSTRAP_PAIR_TTL_SECS);
+            let (out, base_url) = issue_cloud_bootstrap_offer(CloudBootstrapCliOpts {
+                cfg_path: cfg_path.as_deref(),
+                store_paths: &store_paths,
+                principal,
+                label: args.label.clone(),
+                ttl_secs,
+                allow_add_device: *add_device,
+                url_override: url.as_deref().or(args.url.as_deref()),
+                regenerate: false,
+                as_json,
+            })?;
+            return print_cloud_bootstrap_output(out, &base_url, as_json);
+        }
+        Some(PairSubcommand::Regenerate {
+            cloud_bootstrap: true,
+            ttl,
+            add_device,
+            url,
+            json,
+        }) => {
+            let as_json = *json || args.json || fmt == OutputFormat::Json;
+            if args.scope != PairScopeArg::Owner {
+                return Err(PairCliError::new(
+                    1,
+                    "E_VALIDATION",
+                    "--cloud-bootstrap always pairs an owner device; omit non-owner --scope",
+                    as_json,
+                ));
+            }
+            let (out, base_url) = issue_cloud_bootstrap_offer(CloudBootstrapCliOpts {
+                cfg_path: cfg_path.as_deref(),
+                store_paths: &store_paths,
+                principal,
+                label: args.label.clone(),
+                ttl_secs: *ttl,
+                allow_add_device: *add_device,
+                url_override: url.as_deref().or(args.url.as_deref()),
+                regenerate: true,
+                as_json,
+            })?;
+            return print_cloud_bootstrap_output(out, &base_url, as_json);
+        }
+        Some(PairSubcommand::Regenerate {
+            cloud_bootstrap: false,
+            json,
+            ..
+        }) => {
+            let as_json = *json || args.json || fmt == OutputFormat::Json;
+            return Err(PairCliError::new(
+                1,
+                "E_VALIDATION",
+                "'imp pair regenerate' requires --cloud-bootstrap",
+                as_json,
+            ));
+        }
+        _ => {}
+    }
+
+    let Some(ui_backend) = ui else {
+        return Err(PairCliError::plain(
+            "UI backend is not attached; device pairing requires a UiBackend (run via the `imp` binary)",
+        ));
+    };
 
     match &args.command {
         None => {
@@ -388,21 +1555,65 @@ pub fn run_pair_command(
                     store,
                     principal,
                     args,
-                    base_url_override: None,
+                    base_url_override: args.url.clone(),
                     tailnet_name: None,
                     as_json,
                 },
-            )?;
+            )
+            .map_err(PairCliError::plain)?;
             Ok(())
         }
+        Some(PairSubcommand::Create {
+            cloud_bootstrap: false,
+            ttl,
+            add_device: _,
+            url,
+            json,
+        }) => {
+            let as_json = *json || args.json || fmt == OutputFormat::Json;
+            let mut eff = args.clone();
+            if let Some(t) = *ttl {
+                if !(1..=3600).contains(&t) {
+                    return Err(PairCliError::new(
+                        1,
+                        "E_VALIDATION",
+                        "ttl must be between 1 and 3600 seconds",
+                        as_json,
+                    ));
+                }
+                eff.ttl = t;
+            }
+            create_and_render_pairing(
+                ui_backend,
+                PairRenderOpts {
+                    cfg,
+                    store,
+                    principal,
+                    args: &eff,
+                    base_url_override: url.clone().or_else(|| args.url.clone()),
+                    tailnet_name: None,
+                    as_json,
+                },
+            )
+            .map_err(PairCliError::plain)?;
+            Ok(())
+        }
+        Some(PairSubcommand::Create {
+            cloud_bootstrap: true,
+            ..
+        })
+        | Some(PairSubcommand::Regenerate { .. }) => unreachable!("handled above"),
         Some(PairSubcommand::List { json }) => {
             let as_json = *json || args.json || fmt == OutputFormat::Json;
-            let devices = ui_backend.pair_list(cfg_path.as_deref(), &store_paths)?;
+            let devices = ui_backend
+                .pair_list(cfg_path.as_deref(), &store_paths)
+                .map_err(PairCliError::plain)?;
             if as_json {
                 let payload = json!({ "ok": true, "devices": devices });
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+                    serde_json::to_string_pretty(&payload)
+                        .map_err(|e| PairCliError::plain(e.to_string()))?
                 );
                 return Ok(());
             }
@@ -433,12 +1644,14 @@ pub fn run_pair_command(
         }
         Some(PairSubcommand::Revoke { device_id, all, json }) => {
             let as_json = *json || args.json || fmt == OutputFormat::Json;
-            let res = ui_backend.pair_revoke(
-                cfg_path.as_deref(),
-                &store_paths,
-                device_id.as_deref(),
-                *all,
-            )?;
+            let res = ui_backend
+                .pair_revoke(
+                    cfg_path.as_deref(),
+                    &store_paths,
+                    device_id.as_deref(),
+                    *all,
+                )
+                .map_err(PairCliError::plain)?;
             if as_json {
                 let payload = json!({
                     "ok": true,
@@ -449,7 +1662,8 @@ pub fn run_pair_command(
                 });
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+                    serde_json::to_string_pretty(&payload)
+                        .map_err(|e| PairCliError::plain(e.to_string()))?
                 );
                 return Ok(());
             }
@@ -468,5 +1682,570 @@ pub fn run_pair_command(
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::{AgentCli, EngineCommand};
+    use clap::Parser;
+    use impromptu_store_http::{
+        digest_cloud_bootstrap_token, CloudBootstrapState, DeviceScope,
+        CLOUD_BOOTSTRAP_TOKEN_B64_LEN, DEVICES_DB_FILENAME,
+    };
+    use std::fs;
+
+    #[test]
+    fn cloud_bootstrap_cli_flags_and_regeneration_contract() {
+        // Clap parses both `imp pair create --cloud-bootstrap` and
+        // `imp pair regenerate --cloud-bootstrap`, and rejects bare `regenerate`.
+        let create_cli = AgentCli::try_parse_from([
+            "imp",
+            "pair",
+            "create",
+            "--cloud-bootstrap",
+            "--ttl",
+            "900",
+        ])
+        .expect("parse imp pair create --cloud-bootstrap");
+        assert_eq!(
+            create_cli.command,
+            Some(EngineCommand::Pair(PairArgs {
+                command: Some(PairSubcommand::Create {
+                    cloud_bootstrap: true,
+                    ttl: Some(900),
+                    add_device: false,
+                    url: None,
+                    json: false,
+                }),
+                ..PairArgs::default()
+            }))
+        );
+
+        let regen_cli = AgentCli::try_parse_from([
+            "imp",
+            "pair",
+            "regenerate",
+            "--cloud-bootstrap",
+            "--ttl",
+            "1800",
+            "--add-device",
+            "--url",
+            "https://imp.example.com",
+            "--json",
+        ])
+        .expect("parse imp pair regenerate --cloud-bootstrap");
+        assert_eq!(
+            regen_cli.command,
+            Some(EngineCommand::Pair(PairArgs {
+                command: Some(PairSubcommand::Regenerate {
+                    cloud_bootstrap: true,
+                    ttl: 1800,
+                    add_device: true,
+                    url: Some("https://imp.example.com".into()),
+                    json: true,
+                }),
+                ..PairArgs::default()
+            }))
+        );
+        assert!(AgentCli::try_parse_from(["imp", "pair", "regenerate"]).is_err());
+
+        // End-to-end offline mint + TTL clamp + zero-raw-token storage + exit-4 owner guard.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let auth_dir = tmp.path().join("auth");
+        let store_dir = tmp.path().join("data");
+        fs::create_dir_all(&store_dir).expect("mkdir data");
+        let store_path = store_dir.join("store.db");
+        let cfg_path = tmp.path().join("config.toml");
+        fs::write(
+            &cfg_path,
+            format!(
+                "[store]\npath = '{}'\n\n[ui]\nauth_dir = '{}'\npublic_url = 'https://imp.example.com'\ndevice_auth = true\n",
+                store_path.display(),
+                auth_dir.display(),
+            ),
+        )
+        .expect("write config.toml");
+
+        let store_paths = vec![store_path.clone()];
+        let issue = |cfg: &Path, ttl_secs, allow_add_device, url_override, regenerate| {
+            issue_cloud_bootstrap_offer(CloudBootstrapCliOpts {
+                cfg_path: Some(cfg),
+                store_paths: &store_paths,
+                principal: None,
+                label: None,
+                ttl_secs,
+                allow_add_device,
+                url_override,
+                regenerate,
+                as_json: false,
+            })
+        };
+        let (first, base) =
+            issue(&cfg_path, 3600, false, None, false).expect("initial cloud bootstrap mint");
+        assert_eq!(base, "https://imp.example.com");
+        assert_eq!(first.expires_in, 900);
+        assert_eq!(first.token.len(), CLOUD_BOOTSTRAP_TOKEN_B64_LEN);
+        assert_eq!(
+            first.pair_url.as_deref(),
+            Some(format!("https://imp.example.com/?pair={}", first.token).as_str())
+        );
+        // Redacted Debug never leaks raw token or pair_url.
+        let dbg = format!("{first:?}");
+        assert!(!dbg.contains(&first.token));
+
+        // Raw `devices.db` is 0600, holds domain-separated SHA-256 digest only, 0 raw token bytes.
+        let db_path = auth_dir.join(DEVICES_DB_FILENAME);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&db_path).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let raw_db = fs::read_to_string(&db_path).expect("read devices.db");
+        assert!(!raw_db.contains(&first.token), "raw token leaked into devices.db");
+        let expected_hash = digest_cloud_bootstrap_token(&first.token).expect("digest");
+        assert!(raw_db.contains(&expected_hash));
+
+        // Low TTL clamps to 60s; regenerate atomically burns the first offer.
+        let (second, _) =
+            issue(&cfg_path, 10, false, None, true).expect("regenerate cloud bootstrap");
+        assert_eq!(second.expires_in, 60);
+        assert_ne!(second.token, first.token);
+        let raw_db2 = fs::read_to_string(&db_path).expect("read devices.db");
+        assert!(!raw_db2.contains(&first.token));
+        assert!(!raw_db2.contains(&second.token));
+        assert!(!raw_db2.contains(&expected_hash), "prior digest must be burned");
+
+        // Plain HTTP URL override rejected fail-closed with E_TLS_REQUIRED.
+        let tls_err = issue(&cfg_path, 900, false, Some("http://imp.example.com"), true)
+            .expect_err("plain http must fail");
+        assert_eq!(tls_err.code, "E_TLS_REQUIRED");
+
+        // Zero TTL rejected fail-closed.
+        let zero_err = issue(&cfg_path, 0, false, None, true).expect_err("ttl=0 must fail");
+        assert_eq!(zero_err.code, "E_VALIDATION");
+
+        // Once an active Owner device exists, `regenerate --cloud-bootstrap` without
+        // `--add-device` refuses with E_OWNER_ALREADY_PAIRED (exit 4), while
+        // `--add-device` succeeds cleanly.
+        let dev_store = DeviceAuthStore::open(&auth_dir).expect("open store");
+        assert_eq!(
+            dev_store.cloud_bootstrap_status().expect("status").map(|s| s.state),
+            Some(CloudBootstrapState::Active)
+        );
+        dev_store
+            .issue_direct_device_tokens(
+                "human:owner",
+                DeviceScope::Owner,
+                Some("Owner Laptop"),
+                Some("web"),
+                None,
+                dev_store.instance_id(),
+            )
+            .expect("pair owner device");
+
+        let regen_args = PairArgs {
+            command: Some(PairSubcommand::Regenerate {
+                cloud_bootstrap: true,
+                ttl: 900,
+                add_device: false,
+                url: None,
+                json: true,
+            }),
+            ..PairArgs::default()
+        };
+        let paired_err = run_pair_command_typed(
+            &regen_args,
+            Some(&cfg_path),
+            Some(&store_path),
+            None,
+            OutputFormat::Text,
+            None,
+        )
+        .expect_err("must refuse owner takeover");
+        assert_eq!(paired_err.exit_code, EXIT_OWNER_ALREADY_PAIRED);
+        assert_eq!(paired_err.code, "E_OWNER_ALREADY_PAIRED");
+        assert_eq!(paired_err.body["code"], "E_OWNER_ALREADY_PAIRED");
+
+        let (third, _) =
+            issue(&cfg_path, 900, true, None, true).expect("regenerate with --add-device");
+        assert_eq!(third.expires_in, 900);
+        assert_ne!(third.token, second.token);
+
+        // `auth_dir` inside the Store parent tree is rejected fail-closed.
+        let bad_cfg = tmp.path().join("bad_config.toml");
+        fs::write(
+            &bad_cfg,
+            format!(
+                "[store]\npath = '{}'\n\n[ui]\nauth_dir = '{}'\npublic_url = 'https://imp.example.com'\n",
+                store_path.display(),
+                store_dir.join("auth").display(),
+            ),
+        )
+        .expect("write bad config");
+        assert!(issue(&bad_cfg, 900, false, None, true).is_err());
+    }
+
+    #[test]
+    fn host_classification_url_validation_and_iface_parsers_match_ios_contract() {
+        assert_eq!(classify_pair_host("127.0.0.1"), PairHostKind::Loopback);
+        assert_eq!(classify_pair_host("[::1]"), PairHostKind::Loopback);
+        assert_eq!(classify_pair_host("[::ffff:127.0.0.1]"), PairHostKind::Loopback);
+        assert_eq!(classify_pair_host("localhost"), PairHostKind::Loopback);
+        assert_eq!(classify_pair_host("app.localhost."), PairHostKind::Loopback);
+        assert_eq!(classify_pair_host("100.64.0.1"), PairHostKind::Tailscale);
+        assert_eq!(classify_pair_host("100.127.255.254"), PairHostKind::Tailscale);
+        assert_eq!(classify_pair_host("100.128.0.1"), PairHostKind::Public);
+        assert_eq!(classify_pair_host("[fd7a:115c:a1e0::1]"), PairHostKind::Tailscale);
+        assert_eq!(classify_pair_host("[::ffff:100.64.1.2]"), PairHostKind::Tailscale);
+        assert_eq!(classify_pair_host("box.tail123.ts.net"), PairHostKind::Tailscale);
+        assert_eq!(classify_pair_host("box.beta.tailscale.net"), PairHostKind::Tailscale);
+        assert_eq!(classify_pair_host("192.168.1.42"), PairHostKind::Lan);
+        assert_eq!(classify_pair_host("10.0.0.5"), PairHostKind::Lan);
+        assert_eq!(classify_pair_host("172.16.0.1"), PairHostKind::Lan);
+        assert_eq!(classify_pair_host("169.254.1.2"), PairHostKind::Lan);
+        assert_eq!(classify_pair_host("[fe80::1]"), PairHostKind::Lan);
+        assert_eq!(classify_pair_host("[fd00::1]"), PairHostKind::Lan);
+        assert_eq!(classify_pair_host("mac-mini.local"), PairHostKind::Lan);
+        assert_eq!(classify_pair_host("imp.example.com"), PairHostKind::Public);
+
+        assert_eq!(
+            validate_pairing_base_url("https://box.tail1.ts.net/imp/").unwrap(),
+            ("https://box.tail1.ts.net/imp".into(), PairHostKind::Tailscale)
+        );
+        assert_eq!(
+            validate_pairing_base_url("http://192.168.1.42:7700").unwrap(),
+            ("http://192.168.1.42:7700".into(), PairHostKind::Lan)
+        );
+        assert_eq!(
+            validate_pairing_base_url("http://127.0.0.1:7700").unwrap(),
+            ("http://127.0.0.1:7700".into(), PairHostKind::Loopback)
+        );
+        for bad in [
+            "http://100.64.0.5:7700",
+            "http://box.tail1.ts.net:7700",
+            "http://[fd7a:115c:a1e0::1]:7700",
+            "http://imp.example.com",
+            "http://0.0.0.0:7700",
+            "http://[::]:7700",
+            "https://user:pass@imp.example.com",
+            "https://imp.example.com?code=abc",
+            "https://imp.example.com#code=abc",
+        ] {
+            assert!(validate_pairing_base_url(bad).is_err(), "must reject {bad}");
+        }
+
+        let linux_out = "\
+2: wlan0    inet 192.168.1.42/24 brd 192.168.1.255 scope global wlan0\n\
+3: docker0  inet 172.17.0.1/16 scope global docker0\n\
+4: veth123  inet 10.99.0.2/24 scope global veth123\n\
+5: tailscale0 inet 100.64.1.9/32 scope global tailscale0\n\
+6: eth0     inet 169.254.2.3/16 scope link eth0\n\
+7: eth1     inet 192.168.1.42/24 scope global eth1\n";
+        let parsed_linux = parse_ip_addr_ipv4(linux_out);
+        assert_eq!(parsed_linux.lan, vec![Ipv4Addr::new(192, 168, 1, 42)]);
+        assert_eq!(parsed_linux.tailscale, vec![Ipv4Addr::new(100, 64, 1, 9)]);
+
+        let mac_out = "\
+lo0: flags=8049<UP,LOOPBACK>\n\
+\tinet 127.0.0.1 netmask 0xff000000\n\
+en0: flags=8863<UP,BROADCAST>\n\
+\tinet 10.0.1.15 netmask 0xffffff00 broadcast 10.0.1.255\n\
+utun4: flags=8051<UP,POINTOPOINT>\n\
+\tinet 100.101.2.3 --> 100.101.2.3 netmask 0xffffffff\n";
+        let parsed_mac = parse_ifconfig_ipv4(mac_out);
+        assert_eq!(parsed_mac.lan, vec![Ipv4Addr::new(10, 0, 1, 15)]);
+        assert_eq!(parsed_mac.tailscale, vec![Ipv4Addr::new(100, 101, 2, 3)]);
+    }
+
+    struct FakePairUi {
+        qr_size: usize,
+        states: std::sync::Mutex<std::collections::VecDeque<crate::widgets::PairStatusOutput>>,
+        devices: std::sync::Mutex<Vec<PairedDeviceSummary>>,
+    }
+
+    #[async_trait::async_trait]
+    impl UiBackend for FakePairUi {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn render_qr_terminal(&self, _payload: &str) -> Result<String, String> {
+            let w = self.qr_size + 8;
+            Ok(format!("{}\n{}\n", "█".repeat(w), "▀".repeat(w)))
+        }
+        fn render_qr_ascii(&self, _payload: &str) -> Result<String, String> {
+            let w = 2 * (self.qr_size + 8);
+            Ok(format!("{}\n{}\n", "#".repeat(w), "#".repeat(w)))
+        }
+        fn pair_status(
+            &self,
+            _cfg: Option<&Path>,
+            _stores: &[PathBuf],
+            pairing_id: &str,
+        ) -> Result<crate::widgets::PairStatusOutput, String> {
+            let mut q = self.states.lock().unwrap();
+            Ok(q.pop_front().unwrap_or(crate::widgets::PairStatusOutput {
+                pairing_id: pairing_id.to_string(),
+                state: PairState::Pending,
+                expires_at_ms: Some(10_000),
+                consumed_at_ms: None,
+            }))
+        }
+        fn pair_list(
+            &self,
+            _cfg: Option<&Path>,
+            _stores: &[PathBuf],
+        ) -> Result<Vec<PairedDeviceSummary>, String> {
+            Ok(self.devices.lock().unwrap().clone())
+        }
+        async fn run_subcommand(
+            &self,
+            _: Option<&Path>,
+            _: Option<&Path>,
+            _: bool,
+            _: crate::UiCliArgs,
+        ) -> Result<(), String> {
+            Err("unused".into())
+        }
+        async fn wire(
+            &self,
+            _: crate::UiWireOpts<'_>,
+            _: Option<&Path>,
+            _: bool,
+            _: &mut impromptu_core::Context,
+        ) -> Result<(bool, Option<Box<dyn crate::UiHandle>>), String> {
+            Err("unused".into())
+        }
+    }
+
+    fn fake_dev(id: &str, label: &str, principal: &str, created_at_ms: i64, revoked: bool) -> PairedDeviceSummary {
+        PairedDeviceSummary {
+            device_id: id.into(),
+            label: label.into(),
+            platform: Some("ios".into()),
+            app_version: None,
+            tailscale_login: None,
+            principal: principal.into(),
+            scopes: vec![PairScope::Owner],
+            created_at_ms,
+            last_seen_ms: created_at_ms,
+            refresh_expires_at_ms: created_at_ms + 100_000,
+            revoked_at_ms: revoked.then_some(created_at_ms + 1),
+            revoke_reason: None,
+            current: false,
+        }
+    }
+
+    #[test]
+    fn qr_display_handles_loopback_ansi_no_color_ascii_and_narrow_widths() {
+        assert!(detect_utf8_locale(None, None, None));
+        assert!(detect_utf8_locale(Some("en_US.UTF-8"), Some("C"), Some("C")));
+        assert!(!detect_utf8_locale(Some("C"), Some("en_US.UTF-8"), None));
+        assert!(!detect_utf8_locale(None, None, Some("POSIX")));
+
+        let ui = FakePairUi {
+            qr_size: 21, // UTF-8 width = 29, ASCII width = 58
+            states: Default::default(),
+            devices: Default::default(),
+        };
+        let payload = Some("https://imp.example.com/pair#code=K7M4P9Q2abcdefghijklmn");
+        let color_tty = TerminalCaps {
+            is_tty: true,
+            utf8: true,
+            dumb: false,
+            no_color: false,
+            columns: Some(80),
+        };
+
+        // Loopback suppressed on TTY unless --qr.
+        assert!(matches!(
+            select_and_render_qr(&ui, payload, true, false, color_tty, || vec!["hint".into()]).unwrap(),
+            QrDisplay::SuppressedLoopback { .. }
+        ));
+        assert!(matches!(
+            select_and_render_qr(&ui, payload, true, true, color_tty, Vec::new).unwrap(),
+            QrDisplay::Rendered { forced_loopback: true, .. }
+        ));
+
+        // Color UTF-8 TTY wraps strictly per line without spanning '\n'.
+        let QrDisplay::Rendered { text, .. } =
+            select_and_render_qr(&ui, payload, false, false, color_tty, Vec::new).unwrap()
+        else {
+            panic!("expected rendered QR");
+        };
+        for line in text.lines() {
+            assert!(line.starts_with("\x1b[97;40m") && line.ends_with("\x1b[0m"));
+            assert_eq!(line.matches("\x1b[97;40m").count(), 1);
+        }
+
+        // NO_COLOR and non-TTY --qr stay strictly ANSI-free.
+        for caps in [
+            TerminalCaps { no_color: true, ..color_tty },
+            TerminalCaps { is_tty: false, ..color_tty },
+        ] {
+            let QrDisplay::Rendered { text, .. } =
+                select_and_render_qr(&ui, payload, false, true, caps, Vec::new).unwrap()
+            else {
+                panic!("expected rendered QR");
+            };
+            assert!(!text.contains('\x1b'));
+            assert!(text.contains('█'));
+        }
+
+        // Narrow width checks: 29 for UTF-8, 58 for ASCII.
+        assert_eq!(
+            select_and_render_qr(
+                &ui,
+                payload,
+                false,
+                false,
+                TerminalCaps { columns: Some(28), ..color_tty },
+                Vec::new,
+            )
+            .unwrap(),
+            QrDisplay::SuppressedNarrow { cols: 28, needed: 29, is_ascii: false }
+        );
+        assert_eq!(
+            select_and_render_qr(
+                &ui,
+                payload,
+                false,
+                false,
+                TerminalCaps { dumb: true, columns: Some(57), ..color_tty },
+                Vec::new,
+            )
+            .unwrap(),
+            QrDisplay::SuppressedNarrow { cols: 57, needed: 58, is_ascii: true }
+        );
+        let QrDisplay::Rendered { text: ascii, .. } = select_and_render_qr(
+            &ui,
+            payload,
+            false,
+            false,
+            TerminalCaps { utf8: false, columns: Some(58), ..color_tty },
+            Vec::new,
+        )
+        .unwrap()
+        else {
+            panic!("expected ASCII QR");
+        };
+        assert!(ascii.is_ascii() && !ascii.contains('\x1b') && ascii.contains("##"));
+
+        // Step-1 card copy distinguishes generic HTTPS, LAN, Tailscale, and loopback.
+        let mk_out = |base: &str| PairCreateOutput {
+            pairing_id: "pair_1".into(),
+            code: "K7M4-P9Q2".into(),
+            qr_code: "secret".into(),
+            qr_uri: None,
+            web_pair_url: None,
+            base_url: base.into(),
+            local_base_url: "http://127.0.0.1:7700".into(),
+            instance_id: "inst_1".into(),
+            principal: "human:owner".into(),
+            scopes: vec![PairScope::Owner],
+            label: None,
+            expires_in: 300,
+            expires_at_ms: 1000,
+            auth_dir: PathBuf::from("/tmp/auth"),
+            device_auth_enabled: true,
+            public_url: None,
+        };
+        assert!(!render_pair_card_text(&mk_out("https://imp.example.com"), &QrDisplay::SuppressedNonTty, None, None).contains("Tailscale"));
+        assert!(render_pair_card_text(&mk_out("https://box.tail1.ts.net"), &QrDisplay::SuppressedNonTty, None, None).contains("Tailscale"));
+        assert!(render_pair_card_text(&mk_out("http://192.168.1.42:7700"), &QrDisplay::SuppressedNonTty, None, None).contains("local network"));
+        assert!(render_pair_card_text(&mk_out("http://127.0.0.1:7700"), &QrDisplay::SuppressedLoopback { hints: vec![] }, None, None).contains("loopback-only"));
+    }
+
+    #[tokio::test]
+    async fn wait_for_pairing_redemption_matches_device_and_handles_terminal_states() {
+        let mk_status = |state, consumed_at_ms| crate::widgets::PairStatusOutput {
+            pairing_id: "pair_1".into(),
+            state,
+            expires_at_ms: Some(10_000),
+            consumed_at_ms,
+        };
+        let ui = FakePairUi {
+            qr_size: 21,
+            states: std::sync::Mutex::new(
+                [mk_status(PairState::Pending, None), mk_status(PairState::Consumed, Some(5_000))]
+                    .into(),
+            ),
+            devices: std::sync::Mutex::new(vec![
+                fake_dev("dev_old", "Old", "human:owner", 1_000, false),
+                fake_dev("dev_other", "Other", "human:alice", 5_000, false),
+                fake_dev("dev_rev", "Revoked", "human:owner", 5_000, true),
+                fake_dev("dev_new", "iPhone\x1b[31m", "human:owner", 5_000, false),
+                fake_dev("dev_later", "Later", "human:owner", 6_000, false),
+            ]),
+        };
+        let prior: BTreeSet<String> = ["dev_old".to_string()].into();
+        let cancel = CancellationToken::new();
+        let outcome = wait_for_pairing_redemption(
+            &ui,
+            PairWaitOpts {
+                config_path: None,
+                store_paths: &[],
+                pairing_id: "pair_1",
+                principal: "human:owner",
+                prior_device_ids: &prior,
+                poll_interval: Duration::from_millis(10),
+                cancel: &cancel,
+            },
+        )
+        .await
+        .unwrap();
+        match &outcome {
+            PairWaitOutcome::Paired(Some(d)) => assert_eq!(d.device_id, "dev_new"),
+            other => panic!("expected Paired(dev_new), got {other:?}"),
+        }
+        let msg = format_pair_wait_outcome("pair_1", &outcome);
+        assert!(msg.starts_with("Paired! iPhone") && !msg.contains('\x1b'));
+
+        for (st, want) in [
+            (PairState::Expired, PairWaitOutcome::Expired),
+            (PairState::Burned, PairWaitOutcome::Burned),
+            (PairState::NotFound, PairWaitOutcome::NotFound),
+        ] {
+            ui.states.lock().unwrap().push_back(mk_status(st, None));
+            let got = wait_for_pairing_redemption(
+                &ui,
+                PairWaitOpts {
+                    config_path: None,
+                    store_paths: &[],
+                    pairing_id: "pair_1",
+                    principal: "human:owner",
+                    prior_device_ids: &prior,
+                    poll_interval: Duration::from_millis(10),
+                    cancel: &cancel,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(got, want);
+        }
+
+        let cancel2 = CancellationToken::new();
+        let c_trig = cancel2.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            c_trig.cancel();
+        });
+        let cancelled = wait_for_pairing_redemption(
+            &ui,
+            PairWaitOpts {
+                config_path: None,
+                store_paths: &[],
+                pairing_id: "pair_1",
+                principal: "human:owner",
+                prior_device_ids: &prior,
+                poll_interval: Duration::from_secs(5),
+                cancel: &cancel2,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(cancelled, PairWaitOutcome::Cancelled);
     }
 }

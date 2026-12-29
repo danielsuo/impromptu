@@ -21,6 +21,11 @@
  *     `.imp-drawer-edge`), and skipping downward vertical `touchmove` on `axis: 'x'`.
  *  7. `createStableScrollBody` no-op skip, revision-token swap, insert-before-remove
  *     `scrollTop` preservation, key/reset scroll-to-top, and passive mid-touch deferral.
+ *  8. Plugin sticky-section adoption & CSS hygiene: every `plugins/<name>/ui/*.ts`
+ *     creating `<imp-section>` or marking `data-imp-sticky-section` wires `sticky` /
+ *     `attachStickySections` (unless explicitly opted out with `sticky="false"` or
+ *     compact non-scrolling mount), and plugin CSS sticky section headers keep opaque
+ *     surface backing without wiping stuck dividers via `border: 0`.
  */
 
 import assert from 'node:assert/strict';
@@ -34,7 +39,7 @@ const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const ROOT_OVERRIDE = process.env['IMP_SCROLL_CONTRACT_ROOT']?.trim();
 const REPO_DIR = ROOT_OVERRIDE ? resolve(ROOT_OVERRIDE) : resolve(TEST_DIR, '..', '..');
 const UI_DIR = join(REPO_DIR, 'ui');
-const PLUGINS_DIR = join(REPO_DIR, 'plugins');
+const PLUGINS_DIR = join(REPO_DIR, 'packages');
 const SKIP_DIRS = new Set(['dist', 'tests', '__tests__', 'gallery', 'node_modules', 'target']);
 
 // Nested inline/capped sub-scrollers mounted inside a scrolling ancestor; they must
@@ -43,19 +48,19 @@ const SKIP_DIRS = new Set(['dist', 'tests', '__tests__', 'gallery', 'node_module
 const NESTED_VERTICAL_CHAIN_SCROLLERS: ReadonlyArray<readonly [string, string]> = [
   ['ui/components/row.css', ":scope[data-disclosure] [data-part='disclosure-prose']"],
   ['ui/components/textarea.css', "[data-part='control']"],
-  ['plugins/agents/ui/agents.css', '.ag-preview'],
-  ['plugins/agents/ui/agents.css', '.ag-tape'],
-  ['plugins/diff/ui/diff.css', '.df-sym-list'],
-  ['plugins/diff/ui/diff.css', '.df-fix-code'],
-  ['plugins/flywheel/ui/flywheel.css', '.fw-drawer-prose'],
-  ['plugins/tasks/ui/tasks.css', '.imp-tasks-blocker-pre'],
-  ['plugins/tasks/ui/tasks.css', '.imp-tasks-approval-cmd'],
-  ['plugins/tasks/ui/tasks.css', '.imp-tasks-triage-evidence'],
-  ['plugins/views/ui/views.css', '.vw-code'],
-  ['plugins/workbench/ui/settings.css', '.imp-wb-pair-uri'],
-  ['plugins/workbench/ui/shell.css', '.imp-wb-approval-cmd'],
-  ['plugins/workbench/ui/shell.css', '.imp-wb-construct-tabs'],
-  ['plugins/workbench/ui/topbar.css', '.imp-wb-sync-list'],
+  ['packages/agents/ui/agents.css', '.ag-preview'],
+  ['packages/agents/ui/agents.css', '.ag-tape'],
+  ['packages/diff/ui/diff.css', '.df-sym-list'],
+  ['packages/diff/ui/diff.css', '.df-fix-code'],
+  ['packages/flywheel/ui/flywheel.css', '.fw-drawer-prose'],
+  ['packages/tasks/ui/tasks.css', '.imp-tasks-blocker-pre'],
+  ['packages/tasks/ui/tasks.css', '.imp-tasks-approval-cmd'],
+  ['packages/tasks/ui/tasks.css', '.imp-tasks-triage-evidence'],
+  ['packages/views/ui/views.css', '.vw-code'],
+  ['packages/workbench/ui/settings.css', '.imp-wb-pair-uri'],
+  ['packages/workbench/ui/shell.css', '.imp-wb-approval-cmd'],
+  ['packages/workbench/ui/shell.css', '.imp-wb-construct-tabs'],
+  ['packages/workbench/ui/topbar.css', '.imp-wb-sync-list'],
 ];
 
 function entryKind(dir: string, ent: { name: string; isDirectory(): boolean; isFile(): boolean; isSymbolicLink(): boolean }): 'dir' | 'file' | 'other' {
@@ -70,7 +75,7 @@ function entryKind(dir: string, ent: { name: string; isDirectory(): boolean; isF
   }
 }
 
-function walkCss(dir: string): string[] {
+function walkExt(dir: string, ext: string): string[] {
   if (!existsSync(dir)) return [];
   const out: string[] = [];
   const visit = (cur: string): void => {
@@ -78,13 +83,110 @@ function walkCss(dir: string): string[] {
       const kind = entryKind(cur, ent);
       if (kind === 'dir') {
         if (!SKIP_DIRS.has(ent.name)) visit(join(cur, ent.name));
-      } else if (kind === 'file' && ent.name.endsWith('.css')) {
+      } else if (kind === 'file' && ent.name.endsWith(ext)) {
         out.push(join(cur, ent.name));
       }
     }
   };
   visit(dir);
   return out.sort();
+}
+
+function walkCss(dir: string): string[] {
+  return walkExt(dir, '.css');
+}
+
+function stripTsComments(src: string): string {
+  return src.replace(/\/\*[\s\S]*?\*\/|(?<![:\\])\/\/[^\n]*/g, '');
+}
+
+const TS_CREATES_SECTION_RE = /(?:createElement|mkEl|makeEl|\bel)\s*(?:<[^>]*>)?\s*\([^)]*['"]imp-section['"]|<imp-section\b/;
+const TS_MARKS_STICKY_SECTION_RE = /['"]data-imp-sticky-section['"]|\bimpStickySection\b/;
+const TS_WIRES_SECTION_STICKY_RE =
+  /\.sticky\s*=\s*true\b|setAttribute\s*\(\s*['"]sticky['"]\s*,\s*['"](?:|true|1)['"]\s*\)|toggleAttribute\s*\(\s*['"]sticky['"]|enableConstructStickySections\s*\(|<imp-section\b[^>]*\bsticky(?:\s*=\s*['"](?:|true|1)['"])?(?=[\s>])/;
+const TS_EXPLICIT_STICKY_EXEMPT_RE =
+  /\.sticky\s*=\s*false\b|setAttribute\s*\(\s*['"]sticky['"]\s*,\s*['"]false['"]\s*\)|<imp-section\b[^>]*\bsticky\s*=\s*['"]false['"]|\bdata-imp-sticky-exempt\b/;
+const TS_ATTACH_STICKY_RE = /\battachStickySections\s*\(/;
+
+function auditPluginStickySectionsTs(
+  entries: ReadonlyArray<{ readonly plugin: string; readonly file: string; readonly src: string }>,
+): string[] {
+  const cleaned = entries.map((e) => ({ ...e, code: stripTsComments(e.src) }));
+  const pluginsWithAttach = new Set<string>();
+  for (const e of cleaned) {
+    if (TS_ATTACH_STICKY_RE.test(e.code)) pluginsWithAttach.add(e.plugin);
+  }
+  const violations: string[] = [];
+  for (const e of cleaned) {
+    const createsSec = TS_CREATES_SECTION_RE.test(e.code);
+    const marksSticky = TS_MARKS_STICKY_SECTION_RE.test(e.code);
+    if (!createsSec && !marksSticky) continue;
+    if (createsSec && !TS_WIRES_SECTION_STICKY_RE.test(e.code) && !TS_EXPLICIT_STICKY_EXEMPT_RE.test(e.code)) {
+      violations.push(`${e.file}: creates <imp-section> without sticky opt-in or explicit sticky="false" opt-out`);
+    }
+    const needsAttach = marksSticky || (createsSec && !TS_EXPLICIT_STICKY_EXEMPT_RE.test(e.code));
+    if (needsAttach && !pluginsWithAttach.has(e.plugin)) {
+      violations.push(`${e.file}: plugin "${e.plugin}" uses sticky sections without calling attachStickySections()`);
+    }
+  }
+  return violations;
+}
+
+const CSS_STICKY_POS_RE = /(?:^|[;\s])position\s*:\s*sticky\b/;
+const CSS_STICKY_TOP_RE = /(?:^|[;\s])(?:inset-block-start|top)\s*:/;
+const CSS_STICKY_BOTTOM_RE = /(?:^|[;\s])(?:inset-block-end|bottom)\s*:/;
+const CSS_STICKY_HEAD_SEL_RE = /imp-section-sticky-head|data-imp-sticky-head|\[sticky\]\[open\]\s*>\s*\[data-part=['"]header['"]\]/;
+const CSS_NON_STUCK_STATE_SEL_RE = /\[data-imp-sticky-(?:collapsed|folded)=['"]true['"]\]|:focus-visible\b|::(?:before|after)\b/;
+const CSS_STICKY_HEAD_CHILD_SEL_RE = /(?:imp-section-sticky-head|data-imp-sticky-head)[^\s,{]*\s+(?:>\s*)?\S/;
+const CSS_BG_PROP_RE = /(?:^|[;\s])background(?:-color)?\s*:\s*([^;]+)/;
+const CSS_TRANSPARENT_BG_RE = /^(?:transparent|none|rgba\(\s*[^,]+,\s*[^,]+,\s*[^,]+,\s*0(?:\.0+)?\s*\))\b/i;
+const CSS_WIPES_DIVIDER_RE = /(?:^|[;\s])border(?:-block-end|-bottom)?\s*:\s*(?:0(?:px|rem|em)?|none)\b/;
+
+function auditPluginStickySectionCss(
+  entries: ReadonlyArray<{ readonly file: string; readonly css: string }>,
+): string[] {
+  const violations: string[] = [];
+  for (const e of entries) {
+    const rules = leafRules(stripCssComments(e.css));
+    for (const rule of rules) {
+      const key = `${e.file}::${rule.selector}`;
+      const isStickyPos = CSS_STICKY_POS_RE.test(rule.body);
+      const isStickyBottomOnly = isStickyPos && CSS_STICKY_BOTTOM_RE.test(rule.body) && !CSS_STICKY_TOP_RE.test(rule.body);
+      const isSectionHeadSel = CSS_STICKY_HEAD_SEL_RE.test(rule.selector);
+      const isSectionHeadChild = CSS_STICKY_HEAD_CHILD_SEL_RE.test(rule.selector);
+      const isNonStuckState = CSS_NON_STUCK_STATE_SEL_RE.test(rule.selector);
+
+      if (isStickyBottomOnly) continue;
+
+      if ((isStickyPos || (isSectionHeadSel && !isSectionHeadChild)) && !isNonStuckState) {
+        if (CSS_WIPES_DIVIDER_RE.test(rule.body)) {
+          violations.push(`${key}: sticky section header must not wipe stuck divider with border: 0/none`);
+        }
+      }
+
+      if (
+        isSectionHeadChild
+        && !isNonStuckState
+        && /(?:^|[;\s])flex\s*:\s*1\s+1\s+auto\b/.test(rule.body)
+        && /(?:^|[;\s])inline-size\s*:\s*100%(?=[;\s]|$)/.test(rule.body)
+      ) {
+        violations.push(`${key}: flex child inside sticky section header must use flex: 1 1 0% instead of flex: 1 1 auto + inline-size: 100%`);
+      }
+
+      const bgMatch = CSS_BG_PROP_RE.exec(rule.body);
+      if (isSectionHeadSel && !isSectionHeadChild && !isNonStuckState && bgMatch && CSS_TRANSPARENT_BG_RE.test(bgMatch[1]!.trim())) {
+        violations.push(`${key}: sticky section header must keep opaque surface backing`);
+      }
+
+      if (isStickyPos && !isSectionHeadSel) {
+        const bgVal = bgMatch?.[1]?.trim() ?? '';
+        if (!bgVal || CSS_TRANSPARENT_BG_RE.test(bgVal)) {
+          violations.push(`${key}: plugin sticky header must declare an opaque background surface token`);
+        }
+      }
+    }
+  }
+  return violations;
 }
 
 function stripCssComments(src: string): string {
@@ -368,7 +470,7 @@ describe('UI scrollability & overlay cascade contracts', () => {
             (/(?:^|[;\s])overscroll-behavior\s*:\s*contain(?:\s+contain)?\s*(?:;|$)/.test(rule.body) &&
               !/(?:^|[;\s])overscroll-behavior(?:-y|-block)\s*:\s*auto\b/.test(rule.body));
           if (trapsY) horizTraps.push(key);
-          if (r.startsWith('plugins/') && /(?:^|[;\s])touch-action\s*:\s*pan-x\s*(?:;|$)/.test(rule.body)) {
+          if (r.startsWith('packages/') && /(?:^|[;\s])touch-action\s*:\s*pan-x\s*(?:;|$)/.test(rule.body)) {
             horizPanXOnly.push(key);
           }
         }
@@ -623,5 +725,119 @@ describe('UI scrollability & overlay cascade contracts', () => {
     ac.abort();
     assert.equal(doc.listenerCount(), 0);
     assert.equal(doc.defaultView.listenerCount(), 0);
+  });
+
+  it('enforces sticky-section adoption and opaque/divider CSS hygiene across packages/*/ui/ with positive and negative fixtures', () => {
+    const pluginDirs = readdirSync(PLUGINS_DIR, { withFileTypes: true })
+      .filter((d) => entryKind(PLUGINS_DIR, d) === 'dir')
+      .map((d) => d.name)
+      .sort();
+
+    const tsEntries = pluginDirs.flatMap((plugin) =>
+      walkExt(join(PLUGINS_DIR, plugin, 'ui'), '.ts').map((abs) => ({
+        plugin,
+        file: rel(abs),
+        src: readFileSync(abs, 'utf8'),
+      })),
+    );
+    const cssEntries = pluginDirs.flatMap((plugin) =>
+      walkCss(join(PLUGINS_DIR, plugin, 'ui')).map((abs) => ({
+        file: rel(abs),
+        css: readFileSync(abs, 'utf8'),
+      })),
+    );
+
+    assert.ok(tsEntries.length >= 20, `expected >= 20 plugin TS files, got ${tsEntries.length}`);
+    assert.ok(cssEntries.length >= 10, `expected >= 10 plugin CSS files, got ${cssEntries.length}`);
+    assert.equal(
+      cssEntries.some((e) => e.file.includes('ui/components/table.css')),
+      false,
+      'plugin sticky CSS audit excludes ui/components/table.css',
+    );
+
+    // Real workspace must pass cleanly (all migrated plugins, reactions.css, sticky-bottom footers).
+    assert.deepEqual(auditPluginStickySectionsTs(tsEntries), [], 'every plugin creating <imp-section> or data-imp-sticky-section must wire sticky/attachStickySections');
+    assert.deepEqual(auditPluginStickySectionCss(cssEntries), [], 'every plugin CSS sticky header must keep opaque surface backing and preserve stuck dividers');
+
+    // Positive fixtures: explicit sticky="false", proper sticky + attachStickySections, sticky-bottom footer,
+    // reactions.css, and ui/components/table.css (excluded from plugin CSS scope) all pass.
+    assert.deepEqual(
+      auditPluginStickySectionsTs([
+        {
+          plugin: 'fixture_opt_out',
+          file: 'packages/fixture_opt_out/ui/compact.ts',
+          src: `const s = doc.createElement('imp-section'); s.setAttribute('sticky', 'false');`,
+        },
+        {
+          plugin: 'fixture_ok',
+          file: 'packages/fixture_ok/ui/panel.ts',
+          src: `const s = doc.createElement('imp-section'); s.sticky = true; attachStickySections(scroller);`,
+        },
+        {
+          plugin: 'fixture_split',
+          file: 'packages/fixture_split/ui/dom.ts',
+          src: `sec.setAttribute('data-imp-sticky-section', '1');`,
+        },
+        {
+          plugin: 'fixture_split',
+          file: 'packages/fixture_split/ui/host.ts',
+          src: `attachStickySections(scroller, { signal });`,
+        },
+      ]),
+      [],
+      'positive TS fixtures must pass',
+    );
+
+    const reactionsCss = readFileSync(join(PLUGINS_DIR, 'swarm', 'ui', 'reactions.css'), 'utf8');
+    assert.deepEqual(
+      auditPluginStickySectionCss([
+        { file: 'packages/swarm/ui/reactions.css', css: reactionsCss },
+        {
+          file: 'packages/fixture/ui/footer.css',
+          css: `@layer widgets { .fix-foot { position: sticky; inset-block-end: 0; border: 0; } }`,
+        },
+        {
+          file: 'packages/fixture/ui/head.css',
+          css: `@layer widgets { .fix-head { position: sticky; inset-block-start: 0; background: var(--imp-surface-overlay); border-block-end: var(--imp-border-width) solid var(--imp-border-subtle); } }`,
+        },
+      ]),
+      [],
+      'positive CSS fixtures (reactions.css, sticky-bottom footer, opaque sticky head) must pass',
+    );
+
+    // Negative fixtures: unstuck <imp-section>, data-imp-sticky-section missing attachStickySections,
+    // data-imp-sticky-head wiping divider with border: 0, and sticky header missing opaque backing must fail.
+    const badTs = auditPluginStickySectionsTs([
+      {
+        plugin: 'bad_unstuck',
+        file: 'packages/bad_unstuck/ui/view.ts',
+        src: `const sec = doc.createElement('imp-section'); sec.open = true;`,
+      },
+      {
+        plugin: 'bad_no_attach',
+        file: 'packages/bad_no_attach/ui/view.ts',
+        src: `sec.dataset['impStickySection'] = '1';`,
+      },
+    ]);
+    assert.equal(badTs.length, 3, `expected 3 TS violations on negative fixtures, got: ${JSON.stringify(badTs)}`);
+    assert.ok(badTs.some((v) => v.includes('bad_unstuck') && v.includes('<imp-section>')));
+    assert.ok(badTs.some((v) => v.includes('bad_no_attach') && v.includes('attachStickySections')));
+
+    const badCss = auditPluginStickySectionCss([
+      {
+        file: 'packages/bad/ui/bad.css',
+        css: `@layer widgets {
+          [data-imp-sticky-head] { border: 0; }
+          .imp-section-sticky-head > .bad-title { flex: 1 1 auto; inline-size: 100%; }
+          .bad-sticky-transparent { position: sticky; inset-block-start: 0; background: transparent; }
+          .bad-sticky-nobg { position: sticky; inset-block-start: 0; z-index: var(--imp-z-sticky); }
+        }`,
+      },
+    ]);
+    assert.equal(badCss.length, 4, `expected 4 CSS violations on negative fixtures, got: ${JSON.stringify(badCss)}`);
+    assert.ok(badCss.some((v) => v.includes('[data-imp-sticky-head]') && v.includes('border: 0/none')));
+    assert.ok(badCss.some((v) => v.includes('.bad-title') && v.includes('flex: 1 1 0%')));
+    assert.ok(badCss.some((v) => v.includes('.bad-sticky-transparent') && v.includes('opaque')));
+    assert.ok(badCss.some((v) => v.includes('.bad-sticky-nobg') && v.includes('opaque')));
   });
 });

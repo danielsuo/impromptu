@@ -1,8 +1,5 @@
 use super::*;
-use crate::auth::{
-    device_cookie_header, sanitize_forwarded_headers, should_set_device_cookie_secure,
-    should_set_session_cookie_secure,
-};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 
 fn qr_hash(qr: &QrMatrix) -> String {
@@ -112,7 +109,7 @@ fn decode_qr_byte_mode_and_verify_rs(qr: &QrMatrix) -> Vec<u8> {
 
 #[test]
 fn tailscale_m1_qr_golden_vectors_roundtrip_and_terminal_render() {
-    // 1:1 parity with plugins/workbench/ui/tests/workbench.test.ts (verified vs python-qrcode).
+    // 1:1 parity with packages/workbench/ui/tests/workbench.test.ts (verified vs python-qrcode).
     let hello = encode_qr("hello").unwrap();
     assert_eq!((hello.version, hello.size, hello.mask), (1, 21, 0));
     assert_eq!(
@@ -198,58 +195,6 @@ fn tailscale_m1_funnel_paths_headers_and_cookie_secure_rules() {
     assert!(normalize_funnel_allow_paths(&["/imp".into()], "/imp").is_err());
     assert!(normalize_funnel_allow_paths(&["/imp/api/auth/status".into()], "/imp").is_err());
 
-    let allow = vec!["/mcp".into(), "/.well-known".into(), "/api".into()];
-    assert!(!is_funnel_path_allowed("/mcp", "", false, &allow));
-    assert!(!is_funnel_path_allowed("/mcp", "", true, &[]));
-    assert!(is_funnel_path_allowed("/mcp", "", true, &allow));
-    assert!(is_funnel_path_allowed("/mcp/", "", true, &allow));
-    assert!(is_funnel_path_allowed("/mcp/v1", "", true, &allow));
-    assert!(!is_funnel_path_allowed("/mcp-admin", "", true, &allow));
-    assert!(!is_funnel_path_allowed("/%6dcp", "", true, &allow));
-    assert!(!is_funnel_path_allowed("/api/auth", "", true, &allow));
-    assert!(!is_funnel_path_allowed("/api/%61uth/status", "", true, &allow));
-    assert!(!is_funnel_path_allowed("/mcp/%252e%252e/x", "", true, &allow));
-    assert!(!is_funnel_path_allowed("/mcp", "/imp", true, &allow));
-    assert!(is_funnel_path_allowed("/imp/mcp", "/imp", true, &allow));
-    assert!(is_funnel_path_allowed("/.well-known/impromptu", "/imp", true, &allow));
-
-    // Untrusted strips all Tailscale-User-* & Tailscale-Headers-Info.
-    let mut h = HeaderMap::new();
-    h.insert("tailscale-user-login", HeaderValue::from_static("alice@example.com"));
-    h.insert("tailscale-user-name", HeaderValue::from_static("Alice"));
-    h.insert("tailscale-user-profile-pic", HeaderValue::from_static("https://example.com/a.png"));
-    h.insert("tailscale-user-extra", HeaderValue::from_static("x"));
-    h.insert("tailscale-headers-info", HeaderValue::from_static("https://tailscale.com/s/serve-headers"));
-    sanitize_forwarded_headers(&mut h, false);
-    assert!(h.is_empty(), "untrusted headers left behind: {h:?}");
-
-    // Trusted keeps valid values and drops control-char, duplicate, and malformed values.
-    let mut ok = HeaderMap::new();
-    ok.insert("tailscale-user-login", HeaderValue::from_static(" alice@github "));
-    ok.insert("tailscale-user-name", HeaderValue::from_static("Alice"));
-    ok.insert("tailscale-user-profile-pic", HeaderValue::from_static("https://example.com/a.png"));
-    ok.insert("tailscale-headers-info", HeaderValue::from_static("https://tailscale.com/s/serve-headers"));
-    sanitize_forwarded_headers(&mut ok, true);
-    assert_eq!(extract_trusted_tailscale_login(&ok, true).as_deref(), Some("alice@github"));
-    assert_eq!(extract_trusted_tailscale_login(&ok, false), None);
-
-    let mut bad = HeaderMap::new();
-    bad.insert("tailscale-user-login", HeaderValue::from_bytes(b"alice\t@example.com").unwrap());
-    bad.insert("tailscale-user-name", HeaderValue::from_bytes(b"A\tB").unwrap());
-    bad.insert("tailscale-user-profile-pic", HeaderValue::from_static("javascript:alert(1)"));
-    bad.insert("tailscale-headers-info", HeaderValue::from_static("not-a-url"));
-    sanitize_forwarded_headers(&mut bad, true);
-    assert!(bad.is_empty(), "malformed trusted headers left: {bad:?}");
-
-    let mut dup = HeaderMap::new();
-    dup.append("tailscale-user-login", HeaderValue::from_static("a@example.com"));
-    dup.append("tailscale-user-login", HeaderValue::from_static("b@example.com"));
-    sanitize_forwarded_headers(&mut dup, true);
-    assert!(!dup.contains_key("tailscale-user-login"));
-    for malformed in ["", "a b", "a,b@c", "<script>", "a@b@c", "@example.com", "alice@", "a..b@c"] {
-        assert_eq!(sanitize_tailscale_user_login(malformed), None, "{malformed:?}");
-    }
-
     // web_pair_url & query code detection.
     assert_eq!(
         build_web_pair_url("https://box.tail1234.ts.net/imp", "abc").as_deref(),
@@ -270,27 +215,6 @@ fn tailscale_m1_funnel_paths_headers_and_cookie_secure_rules() {
     assert!(has_forbidden_pair_query_param(Some("token=x")));
     assert!(!has_forbidden_pair_query_param(Some("mode=pwa")));
 
-    // imp_ui_device Secure flag & Tailscale IPv6 ULA exclusion.
-    let lo = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
-    let lan = Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)));
-    let mut lh = HeaderMap::new();
-    lh.insert(header::HOST, HeaderValue::from_static("127.0.0.1:7700"));
-    assert!(!should_set_device_cookie_secure(&lh, false, lo));
-    assert!(!should_set_device_cookie_secure(&lh, true, lo));
-    assert!(should_set_device_cookie_secure(&lh, false, lan));
-    lh.insert("x-forwarded-for", HeaderValue::from_static("100.64.0.9"));
-    assert!(should_set_device_cookie_secure(&lh, true, lo));
-
-    let mut ula = HeaderMap::new();
-    ula.insert(header::HOST, HeaderValue::from_static("[fd7a:115c:a1e0::1]:7700"));
-    assert!(should_set_session_cookie_secure(&ula, false));
-    assert!(should_set_device_cookie_secure(&ula, false, None));
-    ula.insert(header::HOST, HeaderValue::from_static("[fd7a:115c:a1e1::1]:7700"));
-    assert!(!should_set_session_cookie_secure(&ula, false));
-    assert!(should_set_device_cookie_secure(&ula, false, None));
-
-    let ck = device_cookie_header("tok", 2_592_000, true, false, "/imp");
-    assert_eq!(ck, "imp_ui_device=tok; HttpOnly; SameSite=Lax; Path=/imp; Max-Age=2592000; Secure");
 }
 
 #[test]
@@ -349,4 +273,99 @@ fn tailscale_m1_classify_serve_subpath_non443_foreground_and_config_load() {
     assert!(crate::settings::load_ui_config(Some(&bad_p)).is_err());
     assert!(crate::settings::validate_ui_settings_value(&json!({"allow_funnel": "yes"})).is_err());
     assert!(crate::settings::validate_ui_settings_value(&json!({"funnel_allow_paths": ["/"]})).is_err());
+}
+
+fn parse_rendered_halfblock_qr(rendered: &str, expected_mask: u8) -> QrMatrix {
+    assert!(!rendered.contains('\x1b'), "render_qr_terminal must stay ANSI-free");
+    let lines: Vec<Vec<char>> = rendered.lines().map(|l| l.chars().collect()).collect();
+    let total = lines[0].len();
+    assert_eq!(lines.len(), total.div_ceil(2));
+    assert!(total > 2 * QR_QUIET_ZONE + 17);
+    let size = total - 2 * QR_QUIET_ZONE;
+    assert_eq!((size - 17) % 4, 0);
+    let version = ((size - 17) / 4) as u8;
+    let mut modules = vec![0u8; size * size];
+    for (r, row) in lines.iter().enumerate() {
+        assert_eq!(row.len(), total);
+        for (x, &ch) in row.iter().enumerate() {
+            let (top_light, bot_light) = match ch {
+                '█' => (true, true),
+                '▀' => (true, false),
+                '▄' => (false, true),
+                ' ' => (false, false),
+                other => panic!("unexpected half-block glyph {other:?}"),
+            };
+            for (dy, is_light) in [(0, top_light), (1, bot_light)] {
+                let y = r * 2 + dy;
+                if y >= total {
+                    assert!(!is_light, "trailing pad half-row must be dark at ({x}, {y})");
+                } else if x < QR_QUIET_ZONE
+                    || y < QR_QUIET_ZONE
+                    || x >= QR_QUIET_ZONE + size
+                    || y >= QR_QUIET_ZONE + size
+                {
+                    assert!(is_light, "quiet zone must be light at ({x}, {y})");
+                } else {
+                    modules[(y - QR_QUIET_ZONE) * size + (x - QR_QUIET_ZONE)] = u8::from(!is_light);
+                }
+            }
+        }
+    }
+    QrMatrix { version, size, mask: expected_mask, modules }
+}
+
+fn parse_rendered_ascii_qr(rendered: &str, expected_mask: u8) -> QrMatrix {
+    assert!(rendered.is_ascii(), "render_qr_ascii must be pure 7-bit ASCII");
+    assert!(!rendered.contains('\x1b'), "render_qr_ascii must stay ANSI-free");
+    let lines: Vec<&str> = rendered.lines().collect();
+    let total = lines.len();
+    let size = total - 2 * QR_QUIET_ZONE;
+    assert_eq!((size - 17) % 4, 0);
+    let version = ((size - 17) / 4) as u8;
+    let mut modules = vec![0u8; size * size];
+    let quiet_h = "#".repeat(2 * QR_QUIET_ZONE);
+    for (y, line) in lines.iter().enumerate() {
+        assert_eq!(line.len(), 2 * total, "expected 2 * (size + 8) columns");
+        assert!(line.starts_with(&quiet_h) && line.ends_with(&quiet_h));
+        if y < QR_QUIET_ZONE || y >= QR_QUIET_ZONE + size {
+            assert!(line.bytes().all(|b| b == b'#'), "quiet row {y} must be all '#'");
+        }
+        for x in 0..total {
+            let cell = &line[x * 2..x * 2 + 2];
+            let is_light = match cell {
+                "##" => true,
+                "  " => false,
+                other => panic!("unexpected ASCII QR cell {other:?} at ({x}, {y})"),
+            };
+            if x >= QR_QUIET_ZONE
+                && y >= QR_QUIET_ZONE
+                && x < QR_QUIET_ZONE + size
+                && y < QR_QUIET_ZONE + size
+            {
+                modules[(y - QR_QUIET_ZONE) * size + (x - QR_QUIET_ZONE)] = u8::from(!is_light);
+            }
+        }
+    }
+    QrMatrix { version, size, mask: expected_mask, modules }
+}
+
+#[test]
+fn qr_rendered_halfblock_and_ascii_decode_roundtrip_with_quiet_zone() {
+    for payload in [
+        "https://studio.tail1234.ts.net/imp/pair#code=K7M4P9Q2abcdefghijklmn",
+        "impromptu://pair?v=1&url=http%3A%2F%2F192.168.1.42%3A7700&code=K7M4P9Q2abcdefghijklmn&iid=inst_9f4c2a1e8b7d4051a3c6e2f01948b7d2",
+    ] {
+        let qr = encode_qr(payload).unwrap();
+        let half = render_qr_terminal(&qr);
+        let decoded_half = parse_rendered_halfblock_qr(&half, qr.mask);
+        assert_eq!(decoded_half.size, qr.size);
+        assert_eq!(decode_qr_byte_mode_and_verify_rs(&decoded_half), payload.as_bytes());
+
+        let ascii = render_qr_ascii(&qr);
+        assert_eq!(ascii.lines().next().unwrap().len(), 2 * (qr.size + 2 * QR_QUIET_ZONE));
+        assert_eq!(ascii.lines().count(), qr.size + 2 * QR_QUIET_ZONE);
+        let decoded_ascii = parse_rendered_ascii_qr(&ascii, qr.mask);
+        assert_eq!(decoded_ascii.size, qr.size);
+        assert_eq!(decode_qr_byte_mode_and_verify_rs(&decoded_ascii), payload.as_bytes());
+    }
 }

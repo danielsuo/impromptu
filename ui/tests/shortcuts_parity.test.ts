@@ -1,7 +1,7 @@
 /**
  * Shared golden-fixture parity test locking `ui/core/key.ts` 1:1 with the Rust
- * shortcut validator in `plugins/services/src/shortcuts.rs`
- * (`plugins/services/tests/shortcuts_golden.json`).
+ * shortcut validator in `packages/services/src/shortcuts.rs`
+ * (`packages/services/tests/shortcuts_golden.json`).
  */
 
 import assert from 'node:assert/strict';
@@ -55,7 +55,7 @@ interface GoldenFixture {
 }
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
-const FIXTURE_PATH = resolve(TEST_DIR, '../../plugins/services/tests/shortcuts_golden.json');
+const FIXTURE_PATH = resolve(TEST_DIR, '../../packages/services/tests/shortcuts_golden.json');
 const golden = JSON.parse(readFileSync(FIXTURE_PATH, 'utf8')) as GoldenFixture;
 
 describe('shortcuts shared golden fixture parity (ui/core/key.ts)', () => {

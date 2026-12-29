@@ -1,0 +1,2525 @@
+use impromptu_core::state::{
+    ColSpec, ColType, CommandContext, CommandHandlerRegistry, CommitError, CommitMeta,
+    CommitResult, DefaultCommandHandlerRegistry, Node, OpCompletion, OpReserveResult,
+    OpStatusRecord, Precondition, SqlVal, StoreBackend, StoreEvent, StoreEventKind, StoreRead,
+    StoreReadResult, StoreSubscription, TableSchema, TableSpec, E_APPROVAL_REQUIRED,
+    E_HANDLER_FAILED, E_INVALID_COMMAND, STORE_PRINCIPAL,
+};
+use impromptu_core::tool::DoorClass;
+use impromptu_store::policy::{
+    approval_vote_node_id, ApprovalVerdict, ApprovalVoteBody, STORE_META_NODE_ID,
+};
+use impromptu_store::{
+    register_agent_command_graph_schema, CommandExecutor, CommandExecutorConfig,
+    CommandProcessOutcome, StoreCommandLeaseBackend,
+};
+#[path = "support/spec.rs"]
+mod test_spec;
+
+use impromptu_core::plugin::manifest::{SetupAuthDecl, SetupBinaryDecl, SetupRecipe};
+use impromptu_core::plugin::PluginSpec;
+
+fn load_spec_from_path(
+    path: &std::path::Path,
+    cfg_path: Option<&std::path::Path>,
+) -> Result<PluginSpec, String> {
+    test_spec::load_spec_with_grant(path, cfg_path, false)
+}
+use impromptu_services::plugin_bridge::upsert_plugin_spec;
+use impromptu_services::plugin_setup::{
+    AuthProbeOutcome, BinaryProbeOutcome, RawRecipeOutput, RecipeExecutor, SetupProbe,
+};
+use impromptu_services::secrets::{SecretStore, SetSecretOptions};
+use impromptu_services::{
+    register_services_command_handlers, PluginCommandRuntime, OP_PLUGIN_DELETE,
+    OP_PLUGIN_GROUP_CONFIG, OP_PLUGIN_GROUP_TOGGLE, OP_PLUGIN_RESTART, OP_PLUGIN_SETUP_AUTH,
+    OP_PLUGIN_SETUP_AUTH_CANCEL, OP_PLUGIN_SETUP_INSTALL, OP_PLUGIN_SETUP_UNINSTALL,
+    OP_PLUGIN_SETUP_VERIFY, OP_PLUGIN_TOGGLE,
+};
+use impromptu_store::{sha256_hex_json, Caller, CommitOp, Handle, MemoryBackend, NodeQuery, Store};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+struct FakeProbe {
+    os: &'static str,
+    bins: Mutex<BTreeMap<String, BinaryProbeOutcome>>,
+    auth: Mutex<AuthProbeOutcome>,
+    host_tools: BTreeSet<String>,
+}
+
+impl FakeProbe {
+    fn new(os: &'static str, present: bool, auth_ok: bool) -> Self {
+        let mut bins = BTreeMap::new();
+        if present {
+            bins.insert(
+                "demo-cli".to_string(),
+                BinaryProbeOutcome::Found {
+                    path: "/usr/local/bin/demo-cli".into(),
+                    version_output: "demo-cli 1.0.0".into(),
+                },
+            );
+        }
+        let auth = if auth_ok {
+            AuthProbeOutcome::Authenticated {
+                detail: Some("ok".into()),
+            }
+        } else {
+            AuthProbeOutcome::Unauthenticated { detail: None }
+        };
+        Self {
+            os,
+            bins: Mutex::new(bins),
+            auth: Mutex::new(auth),
+            host_tools: ["npm", "brew", "curl", "echo"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+        }
+    }
+}
+
+impl SetupProbe for FakeProbe {
+    fn target_os(&self) -> &'static str {
+        self.os
+    }
+
+    fn has_binary(&self, binary: &str) -> bool {
+        self.host_tools.contains(binary)
+    }
+
+    fn probe_binary(
+        &self,
+        decl: &SetupBinaryDecl,
+        _override_path: Option<&str>,
+    ) -> BinaryProbeOutcome {
+        self.bins
+            .lock()
+            .unwrap()
+            .get(decl.effective_binary())
+            .cloned()
+            .unwrap_or(BinaryProbeOutcome::Missing)
+    }
+
+    fn probe_auth(&self, _plugin: &str, _decl: &SetupAuthDecl) -> AuthProbeOutcome {
+        self.auth.lock().unwrap().clone()
+    }
+}
+
+struct FakeExec;
+
+impl RecipeExecutor for FakeExec {
+    fn execute(
+        &self,
+        _recipe: &SetupRecipe,
+        _timeout: Duration,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<RawRecipeOutput, String>> + Send + '_>>
+    {
+        Box::pin(async move {
+            Ok(RawRecipeOutput {
+                exit_code: 0,
+                stdout: "ok".into(),
+                stderr: String::new(),
+            })
+        })
+    }
+}
+
+fn demo_spec(root: &Path) -> PluginSpec {
+    let dir = root.join("demo");
+    fs::create_dir_all(&dir).expect("mkdir plugin");
+    fs::write(
+        dir.join("plugin.toml"),
+        r#"
+name = "demo"
+version = "1.0.0"
+description = "Demo plugin"
+
+[config_schema]
+type = "object"
+additionalProperties = false
+[config_schema.properties.mode]
+type = "string"
+[config_schema.properties.api_key]
+type = "string"
+
+[[setup.requires_binaries]]
+name = "Demo CLI"
+binary = "demo-cli"
+
+[[setup.requires_binaries.install.linux]]
+id = "shell-install"
+label = "Install demo-cli"
+cmd = ["echo", "install"]
+requires_bin = "echo"
+
+[[setup.requires_binaries.uninstall.linux]]
+id = "shell-install"
+label = "Uninstall demo-cli"
+cmd = ["echo", "uninstall"]
+requires_bin = "echo"
+
+[[setup.secrets]]
+key = "DEMO_API_TOKEN"
+description = "Demo API key"
+
+[setup.auth]
+label = "Demo account or API key"
+probe_cmd = ["demo-cli", "status"]
+device_login_cmd = ["sleep", "5"]
+satisfies_secrets = ["DEMO_API_TOKEN"]
+"#,
+    )
+    .expect("write plugin.toml");
+    load_spec_from_path(&dir, None).expect("parse plugin.toml")
+}
+
+fn queue_two_way(store: &Store, caller: &Caller, cmd_id: &str, op: &str, params: Value) {
+    store
+        .commit_as(
+            caller,
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some(cmd_id.into()),
+                    tags: vec!["agent_command".into(), "status:queued".into()],
+                    owner: caller.principal.clone(),
+                    body: json!({
+                        "op": op,
+                        "door": "two_way",
+                        "params": params,
+                        "created_at_ms": store.now_ms(),
+                    }),
+                },
+                CommitOp::PutEdge {
+                    actor: caller.principal.clone(),
+                    src: cmd_id.into(),
+                    dst: Handle::parse("agent:worker-svc").unwrap(),
+                    kind: Some("assigned_to".into()),
+                },
+            ],
+        )
+        .expect("queue two_way");
+}
+
+fn queue_one_way(
+    store: &Store,
+    cmd_owner: &Caller,
+    cmd_id: &str,
+    op: &str,
+    params: &Value,
+    approval: Option<(&str, &str, &str)>,
+) {
+    let human = Caller::new("human:alice");
+    let mut approval_json = Value::Null;
+    if let Some((appr_op, appr_sha, appr_ref)) = approval {
+        if appr_ref.starts_with("approval:") || appr_ref.starts_with("inbox:") {
+            store
+                .commit_as(
+                    &human,
+                    &[],
+                    &[CommitOp::PutNode {
+                        id: Some(appr_ref.into()),
+                        tags: vec!["approval".into(), "status:approved".into()],
+                        owner: "human:alice".into(),
+                        body: json!({
+                            "kind": "command_approval",
+                            "status": "approved",
+                            "command_id": cmd_id,
+                            "op": appr_op,
+                            "params_sha256": appr_sha,
+                            "decided_by": "human:alice",
+                        }),
+                    }],
+                )
+                .expect("create approval");
+        }
+        approval_json = json!({
+            "approved_by": "human:alice",
+            "approval_ref": appr_ref,
+        });
+    }
+    let mut body = json!({
+        "op": op,
+        "door": "one_way",
+        "params": params,
+        "created_at_ms": store.now_ms(),
+    });
+    if !approval_json.is_null() {
+        body["approval"] = approval_json;
+    }
+    store
+        .commit_as(
+            cmd_owner,
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some(cmd_id.into()),
+                    tags: vec!["agent_command".into(), "status:queued".into()],
+                    owner: cmd_owner.principal.clone(),
+                    body,
+                },
+                CommitOp::PutEdge {
+                    actor: cmd_owner.principal.clone(),
+                    src: cmd_id.into(),
+                    dst: Handle::parse("agent:worker-svc").unwrap(),
+                    kind: Some("assigned_to".into()),
+                },
+            ],
+        )
+        .expect("queue one_way");
+}
+
+#[tokio::test]
+async fn services_commands_via_real_command_executor_and_security_gates() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cfg_path = tmp.path().join("config.toml");
+    fs::write(&cfg_path, "[plugins.demo]\nenabled = true\n").expect("write config");
+
+    let secret_store = Arc::new(SecretStore::vault_only(tmp.path().join("state")));
+    let secret_literal = "example-test-value-987654321";
+    secret_store
+        .set_secret(
+            "DEMO_API_TOKEN",
+            secret_literal,
+            SetSecretOptions::for_plugin("demo"),
+        )
+        .expect("set secret");
+
+    let spec = demo_spec(tmp.path());
+    let rt = Arc::new(
+        PluginCommandRuntime::default()
+            .with_config_path(Some(cfg_path.clone()))
+            .with_secret_store(Arc::clone(&secret_store))
+            .with_probe(Arc::new(FakeProbe::new("linux", true, true)))
+            .with_executor(Arc::new(FakeExec))
+            .with_plugins_override(vec![(spec.clone(), true)]),
+    );
+
+    let mut reg = DefaultCommandHandlerRegistry::new();
+    register_services_command_handlers(&mut reg, Arc::clone(&rt)).expect("register");
+
+    let store = Store::from_backend(Arc::new(MemoryBackend::new()));
+    store
+        .register_graph_schemas(register_agent_command_graph_schema)
+        .expect("agent schemas");
+    let human = Caller::new("human:alice");
+    upsert_plugin_spec(&store, &human, &spec, "external").expect("register plugin");
+
+    let backend = Arc::new(StoreCommandLeaseBackend::new(
+        store.clone(),
+        "agent:worker-svc",
+    ));
+    let exec = CommandExecutor::new(
+        CommandExecutorConfig::new(
+            "default",
+            "worker-svc",
+            "agent:worker-svc",
+            Some("worker".into()),
+            "boot-svc",
+        ),
+        backend,
+        Arc::new(reg),
+    );
+    let stop = CancellationToken::new();
+    let peer = Caller::new("agent:peer");
+
+    // 1. OneWay `plugin.setup.install`: unapproved fails, bad sha fails, deleted approval fails,
+    //    both human-owned+approval:* and agent-owned+approval:* succeed through real CommandExecutor!
+    let install_params = json!({ "plugin": "demo", "binary": "demo-cli" });
+    queue_one_way(
+        &store,
+        &peer,
+        "cmd:i0",
+        OP_PLUGIN_SETUP_INSTALL,
+        &install_params,
+        None,
+    );
+    assert!(matches!(
+        exec.process_command("cmd:i0", &stop).await.unwrap(),
+        CommandProcessOutcome::Failed { ref code, .. } if code == E_APPROVAL_REQUIRED
+    ));
+
+    queue_one_way(
+        &store,
+        &peer,
+        "cmd:i-bad",
+        OP_PLUGIN_SETUP_INSTALL,
+        &install_params,
+        Some((
+            OP_PLUGIN_SETUP_INSTALL,
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            "approval:cmd:i-bad",
+        )),
+    );
+    assert!(matches!(
+        exec.process_command("cmd:i-bad", &stop).await.unwrap(),
+        CommandProcessOutcome::Failed { ref code, .. } if code == E_APPROVAL_REQUIRED
+    ));
+
+    let good_install_sha = sha256_hex_json(&install_params);
+    queue_one_way(
+        &store,
+        &human,
+        "cmd:i-human-ok",
+        OP_PLUGIN_SETUP_INSTALL,
+        &install_params,
+        Some((
+            OP_PLUGIN_SETUP_INSTALL,
+            &good_install_sha,
+            "approval:cmd:i-human-ok",
+        )),
+    );
+    assert!(matches!(
+        exec.process_command("cmd:i-human-ok", &stop).await.unwrap(),
+        CommandProcessOutcome::Executed { .. }
+    ));
+    let installed = &store.node_get("cmd:i-human-ok").unwrap().unwrap().body["result"];
+    assert_eq!(installed["action"], json!("install"));
+    assert_eq!(installed["executed"], json!(true));
+    assert_eq!(installed["exit_code"], json!(0));
+
+    // 2. TwoWay `plugin.setup.verify` runs cleanly and leaks zero plaintext secrets in Store nodes.
+    queue_two_way(
+        &store,
+        &human,
+        "cmd:verify",
+        OP_PLUGIN_SETUP_VERIFY,
+        json!({ "plugin": "demo" }),
+    );
+    assert!(matches!(
+        exec.process_command("cmd:verify", &stop).await.unwrap(),
+        CommandProcessOutcome::Executed { .. }
+    ));
+    let verified = &store.node_get("cmd:verify").unwrap().unwrap().body["result"];
+    assert_eq!(verified["plugin"], json!("demo"));
+    for n in store.node_query(NodeQuery::default()).expect("nodes") {
+        assert!(!n.body.to_string().contains(secret_literal));
+    }
+
+    // 3. OneWay `plugin.setup.auth` & `plugin.setup.auth.cancel` require pinned OneWay approval.
+    let auth_params = json!({ "plugin": "demo", "action": "device_login" });
+    queue_one_way(
+        &store,
+        &peer,
+        "cmd:a0",
+        OP_PLUGIN_SETUP_AUTH,
+        &auth_params,
+        None,
+    );
+    assert!(matches!(
+        exec.process_command("cmd:a0", &stop).await.unwrap(),
+        CommandProcessOutcome::Failed { ref code, .. } if code == E_APPROVAL_REQUIRED
+    ));
+
+    let auth_sha = sha256_hex_json(&auth_params);
+    queue_one_way(
+        &store,
+        &human,
+        "cmd:a-ok",
+        OP_PLUGIN_SETUP_AUTH,
+        &auth_params,
+        Some((OP_PLUGIN_SETUP_AUTH, &auth_sha, "approval:cmd:a-ok")),
+    );
+    assert!(matches!(
+        exec.process_command("cmd:a-ok", &stop).await.unwrap(),
+        CommandProcessOutcome::Executed { .. }
+    ));
+
+    let cancel_params = json!({ "plugin": "demo" });
+    let cancel_sha = sha256_hex_json(&cancel_params);
+    queue_one_way(
+        &store,
+        &human,
+        "cmd:ac-ok",
+        OP_PLUGIN_SETUP_AUTH_CANCEL,
+        &cancel_params,
+        Some((
+            OP_PLUGIN_SETUP_AUTH_CANCEL,
+            &cancel_sha,
+            "approval:cmd:ac-ok",
+        )),
+    );
+    match exec.process_command("cmd:ac-ok", &stop).await.unwrap() {
+        CommandProcessOutcome::Executed { .. } => {}
+        CommandProcessOutcome::Failed { code, .. } => assert_eq!(code, E_INVALID_COMMAND),
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+
+    // 4. OneWay `plugin.setup.uninstall` with agent-owned command + pinned approval node.
+    let un_params = json!({ "plugin": "demo", "binary": "demo-cli" });
+    let un_sha = sha256_hex_json(&un_params);
+    queue_one_way(
+        &store,
+        &peer,
+        "cmd:un-agent-ok",
+        OP_PLUGIN_SETUP_UNINSTALL,
+        &un_params,
+        Some((
+            OP_PLUGIN_SETUP_UNINSTALL,
+            &un_sha,
+            "approval:cmd:un-agent-ok",
+        )),
+    );
+    assert!(matches!(
+        exec.process_command("cmd:un-agent-ok", &stop).await.unwrap(),
+        CommandProcessOutcome::Executed { .. }
+    ));
+
+    // 5. Peer agent cannot invoke mutating `TwoWay` host commands (`plugin.group.toggle`, `plugin.group.config`, `plugin.toggle`, `plugin.restart`).
+    queue_two_way(
+        &store,
+        &peer,
+        "cmd:peer-gt",
+        OP_PLUGIN_GROUP_TOGGLE,
+        json!({ "group": "demo", "enabled": false }),
+    );
+    assert!(matches!(
+        exec.process_command("cmd:peer-gt", &stop).await.unwrap(),
+        CommandProcessOutcome::Failed { ref code, .. } if code == E_APPROVAL_REQUIRED
+    ));
+
+    queue_two_way(
+        &store,
+        &peer,
+        "cmd:peer-gc",
+        OP_PLUGIN_GROUP_CONFIG,
+        json!({ "group": "demo", "config": { "mode": "fast" } }),
+    );
+    assert!(matches!(
+        exec.process_command("cmd:peer-gc", &stop).await.unwrap(),
+        CommandProcessOutcome::Failed { ref code, .. } if code == E_APPROVAL_REQUIRED
+    ));
+
+    queue_two_way(
+        &store,
+        &peer,
+        "cmd:peer-pt",
+        OP_PLUGIN_TOGGLE,
+        json!({ "plugin": "demo", "enabled": false }),
+    );
+    assert!(matches!(
+        exec.process_command("cmd:peer-pt", &stop).await.unwrap(),
+        CommandProcessOutcome::Failed { ref code, .. } if code == E_APPROVAL_REQUIRED
+    ));
+
+    queue_two_way(
+        &store,
+        &peer,
+        "cmd:peer-pr",
+        OP_PLUGIN_RESTART,
+        json!({ "plugin": "demo" }),
+    );
+    assert!(matches!(
+        exec.process_command("cmd:peer-pr", &stop).await.unwrap(),
+        CommandProcessOutcome::Failed { ref code, .. } if code == E_APPROVAL_REQUIRED
+    ));
+
+    // 6. Human-owned `plugin.group.toggle` (dry_run + apply) and `plugin.group.config` (rejecting secrets + unknown fields).
+    queue_two_way(
+        &store,
+        &human,
+        "cmd:gt-dry",
+        OP_PLUGIN_GROUP_TOGGLE,
+        json!({ "group": "demo", "enabled": false, "dry_run": true }),
+    );
+    assert!(matches!(
+        exec.process_command("cmd:gt-dry", &stop).await.unwrap(),
+        CommandProcessOutcome::Executed { .. }
+    ));
+
+    queue_two_way(
+        &store,
+        &human,
+        "cmd:gt-apply",
+        OP_PLUGIN_GROUP_TOGGLE,
+        json!({ "group": "demo", "enabled": true }),
+    );
+    assert!(matches!(
+        exec.process_command("cmd:gt-apply", &stop).await.unwrap(),
+        CommandProcessOutcome::Executed { .. }
+    ));
+
+    queue_two_way(
+        &store,
+        &human,
+        "cmd:gc-secret",
+        OP_PLUGIN_GROUP_CONFIG,
+        json!({ "group": "demo", "config": { "api_key": "never-store-this" } }),
+    );
+    assert!(matches!(
+        exec.process_command("cmd:gc-secret", &stop).await.unwrap(),
+        CommandProcessOutcome::Failed { ref code, .. } if code == E_INVALID_COMMAND
+    ));
+
+    queue_two_way(
+        &store,
+        &human,
+        "cmd:gc-declared-secret",
+        OP_PLUGIN_GROUP_CONFIG,
+        json!({ "group": "demo", "config": { "DEMO_API_TOKEN": "raw-token" } }),
+    );
+    assert!(matches!(
+        exec.process_command("cmd:gc-declared-secret", &stop)
+            .await
+            .unwrap(),
+        CommandProcessOutcome::Failed { ref code, .. } if code == E_INVALID_COMMAND
+    ));
+
+    queue_two_way(
+        &store,
+        &human,
+        "cmd:gc-bad",
+        OP_PLUGIN_GROUP_CONFIG,
+        json!({ "group": "demo", "config": { "unknown_field": 123 } }),
+    );
+    assert!(matches!(
+        exec.process_command("cmd:gc-bad", &stop).await.unwrap(),
+        CommandProcessOutcome::Failed { ref code, .. } if code == E_INVALID_COMMAND
+    ));
+
+    queue_two_way(
+        &store,
+        &human,
+        "cmd:gc-ok",
+        OP_PLUGIN_GROUP_CONFIG,
+        json!({ "group": "demo", "config": { "mode": "fast" } }),
+    );
+    assert!(matches!(
+        exec.process_command("cmd:gc-ok", &stop).await.unwrap(),
+        CommandProcessOutcome::Executed { .. }
+    ));
+    let ok_cfg = &store.node_get("cmd:gc-ok").unwrap().unwrap().body["result"];
+    assert_eq!(ok_cfg["ok"], json!(true));
+    assert_eq!(ok_cfg["config"]["mode"], json!("fast"));
+
+    // 7. Human-owned `plugin.toggle`, `plugin.restart`, and pinned OneWay `plugin.delete`.
+    queue_two_way(
+        &store,
+        &human,
+        "cmd:pt0",
+        OP_PLUGIN_TOGGLE,
+        json!({ "plugin": "demo", "enabled": false }),
+    );
+    assert!(matches!(
+        exec.process_command("cmd:pt0", &stop).await.unwrap(),
+        CommandProcessOutcome::Executed { .. }
+    ));
+    assert_eq!(
+        store.node_get("cmd:pt0").unwrap().unwrap().body["result"]["plugin"]["enabled"],
+        json!(false)
+    );
+
+    queue_two_way(
+        &store,
+        &human,
+        "cmd:pr0",
+        OP_PLUGIN_RESTART,
+        json!({ "plugin": "demo" }),
+    );
+    assert!(matches!(
+        exec.process_command("cmd:pr0", &stop).await.unwrap(),
+        CommandProcessOutcome::Failed { ref code, .. } if code == E_HANDLER_FAILED
+    ));
+
+    queue_two_way(
+        &store,
+        &human,
+        "cmd:pt1",
+        OP_PLUGIN_TOGGLE,
+        json!({ "plugin": "demo", "enabled": true }),
+    );
+    assert!(matches!(
+        exec.process_command("cmd:pt1", &stop).await.unwrap(),
+        CommandProcessOutcome::Executed { .. }
+    ));
+
+    queue_two_way(
+        &store,
+        &human,
+        "cmd:pr1",
+        OP_PLUGIN_RESTART,
+        json!({ "plugin": "demo" }),
+    );
+    assert!(matches!(
+        exec.process_command("cmd:pr1", &stop).await.unwrap(),
+        CommandProcessOutcome::Executed { .. }
+    ));
+
+    let del_params = json!({ "plugin": "demo" });
+    queue_one_way(&store, &peer, "cmd:del0", OP_PLUGIN_DELETE, &del_params, None);
+    assert!(matches!(
+        exec.process_command("cmd:del0", &stop).await.unwrap(),
+        CommandProcessOutcome::Failed { ref code, .. } if code == E_APPROVAL_REQUIRED
+    ));
+
+    let del_sha = sha256_hex_json(&del_params);
+    queue_one_way(
+        &store,
+        &human,
+        "cmd:del-ok",
+        OP_PLUGIN_DELETE,
+        &del_params,
+        Some((OP_PLUGIN_DELETE, &del_sha, "approval:cmd:del-ok")),
+    );
+    assert!(matches!(
+        exec.process_command("cmd:del-ok", &stop).await.unwrap(),
+        CommandProcessOutcome::Executed { .. }
+    ));
+    let deleted = &store.node_get("cmd:del-ok").unwrap().unwrap().body["result"];
+    assert_eq!(deleted["ok"], json!(true));
+    assert_eq!(deleted["removed"], json!("demo"));
+
+    // Inline human-owned OneWay (without approval:* node) also works at version=3 under real CommandExecutor!
+    let verify_install_params = json!({ "plugin": "demo", "binary": "demo-cli" });
+    queue_one_way(
+        &store,
+        &human,
+        "cmd:inline-install",
+        OP_PLUGIN_SETUP_INSTALL,
+        &verify_install_params,
+        Some((OP_PLUGIN_SETUP_INSTALL, "", "inline-confirmed")),
+    );
+    assert!(matches!(
+        exec.process_command("cmd:inline-install", &stop).await.unwrap(),
+        CommandProcessOutcome::Executed { .. }
+    ));
+}
+
+#[derive(Clone)]
+enum NodeOverride {
+    Node(Node),
+    Err(String),
+}
+
+#[derive(Clone)]
+enum EventsOverride {
+    Err(String),
+    Replace(Vec<StoreEvent>),
+    StripBody,
+    OmitBody,
+    NonAdvancingSeq,
+    OverflowPages,
+}
+
+struct OverlayBackend {
+    inner: MemoryBackend,
+    node_overrides: Mutex<BTreeMap<String, NodeOverride>>,
+    events_overrides: Mutex<BTreeMap<String, EventsOverride>>,
+    fail_store_members: Mutex<Option<String>>,
+    event_query_calls: Mutex<usize>,
+}
+
+impl OverlayBackend {
+    fn new() -> Self {
+        Self {
+            inner: MemoryBackend::new(),
+            node_overrides: Mutex::new(BTreeMap::new()),
+            events_overrides: Mutex::new(BTreeMap::new()),
+            fail_store_members: Mutex::new(None),
+            event_query_calls: Mutex::new(0),
+        }
+    }
+
+    fn set_node_override(&self, id: &str, ov: NodeOverride) {
+        self.node_overrides
+            .lock()
+            .unwrap()
+            .insert(id.to_string(), ov);
+    }
+
+    fn clear_node_override(&self, id: &str) {
+        self.node_overrides.lock().unwrap().remove(id);
+    }
+
+    fn set_events_override(&self, target: &str, ov: EventsOverride) {
+        self.events_overrides
+            .lock()
+            .unwrap()
+            .insert(target.to_string(), ov);
+    }
+
+    fn clear_events_override(&self, target: &str) {
+        self.events_overrides.lock().unwrap().remove(target);
+    }
+
+    fn set_fail_store_members(&self, err: Option<&str>) {
+        *self.fail_store_members.lock().unwrap() = err.map(str::to_string);
+    }
+
+    fn reset_event_query_calls(&self) {
+        *self.event_query_calls.lock().unwrap() = 0;
+    }
+
+    fn event_query_calls(&self) -> usize {
+        *self.event_query_calls.lock().unwrap()
+    }
+
+    fn ensure_members(&self) {
+        self.inner
+            .ensure_table_spec(&TableSpec {
+                name: "store_members".into(),
+                primary_key: "principal".into(),
+                columns: vec![
+                    ColSpec::new("principal", ColType::Text),
+                    ColSpec::new("role", ColType::Text),
+                    ColSpec::new("status", ColType::Text),
+                ],
+                indexes: Vec::new(),
+                versioned: true,
+            })
+            .expect("ensure store_members");
+    }
+
+    fn seed_member(&self, principal: &str, role: &str, status: &str) {
+        self.ensure_members();
+        self.inner
+            .commit(
+                &[],
+                &[CommitOp::TablePut {
+                    table: "store_members".into(),
+                    pk: SqlVal::Text(principal.into()),
+                    values: BTreeMap::from([
+                        ("principal".into(), SqlVal::Text(principal.into())),
+                        ("role".into(), SqlVal::Text(role.into())),
+                        ("status".into(), SqlVal::Text(status.into())),
+                    ]),
+                    actor: STORE_PRINCIPAL.into(),
+                    silent: false,
+                }],
+            )
+            .expect("seed store_members row");
+    }
+
+    fn set_multi_user_meta(&self) {
+        self.inner
+            .commit(
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some(STORE_META_NODE_ID.into()),
+                    tags: vec!["meta".into()],
+                    owner: STORE_PRINCIPAL.into(),
+                    body: json!({ "tenancy": "multi_user" }),
+                }],
+            )
+            .expect("seed store:meta");
+    }
+
+    fn seed_actor_node(&self, principal: &str, tags: &[&str]) {
+        self.inner
+            .commit(
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some(principal.into()),
+                    tags: tags.iter().map(|t| (*t).to_string()).collect(),
+                    owner: STORE_PRINCIPAL.into(),
+                    body: json!({}),
+                }],
+            )
+            .expect("seed actor node");
+    }
+}
+
+impl StoreBackend for OverlayBackend {
+    fn ensure_table(&self, schema: &TableSchema) -> Result<(), String> {
+        self.inner.ensure_table(schema)
+    }
+
+    fn ensure_table_spec(&self, spec: &TableSpec) -> Result<(), String> {
+        self.inner.ensure_table_spec(spec)
+    }
+
+    fn commit(
+        &self,
+        preconditions: &[Precondition],
+        ops: &[CommitOp],
+    ) -> Result<CommitResult, CommitError> {
+        self.inner.commit(preconditions, ops)
+    }
+
+    fn commit_with_meta(
+        &self,
+        caller: &str,
+        preconditions: &[Precondition],
+        ops: &[CommitOp],
+        meta: &CommitMeta,
+    ) -> Result<CommitResult, CommitError> {
+        self.inner
+            .commit_with_meta(caller, preconditions, ops, meta)
+    }
+
+    fn commit_as_caller(
+        &self,
+        caller: &str,
+        preconditions: &[Precondition],
+        ops: &[CommitOp],
+        delegated_tags: &[String],
+    ) -> Result<CommitResult, CommitError> {
+        self.inner
+            .commit_as_caller(caller, preconditions, ops, delegated_tags)
+    }
+
+    fn lookup_commit_dedupe(
+        &self,
+        caller: &str,
+        client_op_id: &str,
+        request_hash: &str,
+    ) -> Result<Option<CommitResult>, CommitError> {
+        self.inner
+            .lookup_commit_dedupe(caller, client_op_id, request_hash)
+    }
+
+    fn reserve_op(
+        &self,
+        caller: &str,
+        client_op_id: &str,
+        boot_id: &str,
+        request_hash: &str,
+    ) -> Result<OpReserveResult, CommitError> {
+        self.inner
+            .reserve_op(caller, client_op_id, boot_id, request_hash)
+    }
+
+    fn renew_op(
+        &self,
+        caller: &str,
+        client_op_id: &str,
+        boot_id: &str,
+    ) -> Result<OpStatusRecord, CommitError> {
+        self.inner.renew_op(caller, client_op_id, boot_id)
+    }
+
+    fn complete_op(
+        &self,
+        caller: &str,
+        client_op_id: &str,
+        boot_id: &str,
+        completion: OpCompletion,
+    ) -> Result<OpStatusRecord, CommitError> {
+        self.inner
+            .complete_op(caller, client_op_id, boot_id, completion)
+    }
+
+    fn fail_op_unknown(
+        &self,
+        caller: &str,
+        client_op_id: &str,
+        boot_id: &str,
+    ) -> Result<Option<OpStatusRecord>, CommitError> {
+        self.inner.fail_op_unknown(caller, client_op_id, boot_id)
+    }
+
+    fn op_status(
+        &self,
+        caller: &str,
+        client_op_id: &str,
+        current_boot_id: &str,
+    ) -> Result<Option<OpStatusRecord>, String> {
+        self.inner.op_status(caller, client_op_id, current_boot_id)
+    }
+
+    fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
+        if let StoreRead::Node { ref id } = req {
+            if let Some(ov) = self.node_overrides.lock().unwrap().get(id).cloned() {
+                return match ov {
+                    NodeOverride::Node(n) => Ok(StoreReadResult::Node(Some(n))),
+                    NodeOverride::Err(e) => Err(e),
+                };
+            }
+        }
+        if let StoreRead::EventsQuery { ref query } = req {
+            let target = query
+                .any_of
+                .first()
+                .and_then(|f| f.targets.first())
+                .cloned();
+            if let Some(ref t) = target {
+                *self.event_query_calls.lock().unwrap() += 1;
+                if let Some(ov) = self.events_overrides.lock().unwrap().get(t).cloned() {
+                    let lim = query.limit.unwrap_or(500);
+                    return match ov {
+                        EventsOverride::Err(e) => Err(e),
+                        EventsOverride::Replace(evs) => Ok(StoreReadResult::Events(
+                            evs.into_iter()
+                                .filter(|e| e.seq > query.since_seq)
+                                .take(lim)
+                                .collect(),
+                        )),
+                        EventsOverride::StripBody | EventsOverride::OmitBody => {
+                            let omit = matches!(ov, EventsOverride::OmitBody);
+                            let mut res = self.inner.read(req)?;
+                            if let StoreReadResult::Events(ref mut evs) = res {
+                                for ev in evs {
+                                    if ev.kind == StoreEventKind::NodePut.as_str() {
+                                        if let Some(obj) = ev.payload.as_object_mut() {
+                                            obj.remove("body");
+                                            if omit {
+                                                obj.insert("body_omitted".into(), json!(true));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(res)
+                        }
+                        EventsOverride::NonAdvancingSeq => {
+                            let since_seq = query.since_seq;
+                            let mut res = self.inner.read(req)?;
+                            if let StoreReadResult::Events(ref mut evs) = res {
+                                for ev in evs {
+                                    ev.seq = since_seq;
+                                }
+                            }
+                            Ok(res)
+                        }
+                        EventsOverride::OverflowPages => {
+                            let since_seq = query.since_seq;
+                            let mut page = Vec::with_capacity(lim);
+                            if since_seq == 0 {
+                                if let StoreReadResult::Events(real) = self.inner.read(req)? {
+                                    page.extend(real.into_iter().take(lim));
+                                }
+                            }
+                            let mut next_seq = page
+                                .last()
+                                .map_or(since_seq, |e| e.seq)
+                                .saturating_add(1);
+                            while page.len() < lim {
+                                page.push(StoreEvent {
+                                    seq: next_seq,
+                                    kind: "test.note".into(),
+                                    actor: "human:alice".into(),
+                                    target: t.clone(),
+                                    payload: json!({}),
+                                    created_at: 1,
+                                    client_op_id: None,
+                                });
+                                next_seq += 1;
+                            }
+                            Ok(StoreReadResult::Events(page))
+                        }
+                    };
+                }
+            }
+        }
+        self.inner.read(req)
+    }
+
+    fn try_read_table_spec(
+        &self,
+        spec: &TableSpec,
+        req: StoreRead,
+    ) -> Result<Option<StoreReadResult>, String> {
+        if spec.name == "store_members" {
+            if let Some(err) = self.fail_store_members.lock().unwrap().clone() {
+                return Err(err);
+            }
+        }
+        self.inner.try_read_table_spec(spec, req)
+    }
+
+    fn subscribe(&self, handles: &[Handle]) -> StoreSubscription {
+        self.inner.subscribe(handles)
+    }
+
+    fn subscribe_all(&self) -> StoreSubscription {
+        self.inner.subscribe_all()
+    }
+}
+
+fn raw_actor_node(id: &str, tags: &[&str], deleted: bool) -> Node {
+    Node {
+        id: id.to_string(),
+        tags: tags.iter().map(|t| (*t).to_string()).collect(),
+        owner: STORE_PRINCIPAL.to_string(),
+        body: json!({}),
+        version: 1,
+        updated_at: 1,
+        deleted,
+    }
+}
+
+struct SvcHarness {
+    _tmp: tempfile::TempDir,
+    cfg_path: std::path::PathBuf,
+    spec: PluginSpec,
+    overlay: Arc<OverlayBackend>,
+    store: Store,
+    reg: Arc<DefaultCommandHandlerRegistry>,
+    exec: CommandExecutor,
+    stop: CancellationToken,
+}
+
+impl SvcHarness {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg_path = tmp.path().join("config.toml");
+        fs::write(&cfg_path, "[plugins.demo]\nenabled = true\n").expect("write config");
+        let secret_store = Arc::new(SecretStore::vault_only(tmp.path().join("state")));
+        let spec = demo_spec(tmp.path());
+        let rt = Arc::new(
+            PluginCommandRuntime::default()
+                .with_config_path(Some(cfg_path.clone()))
+                .with_secret_store(secret_store)
+                .with_probe(Arc::new(FakeProbe::new("linux", true, true)))
+                .with_executor(Arc::new(FakeExec))
+                .with_plugins_override(vec![(spec.clone(), true)]),
+        );
+        let mut reg = DefaultCommandHandlerRegistry::new();
+        register_services_command_handlers(&mut reg, rt).expect("register");
+        let reg = Arc::new(reg);
+        let overlay = Arc::new(OverlayBackend::new());
+        let store = Store::from_backend(Arc::clone(&overlay) as Arc<dyn StoreBackend>);
+        store
+            .register_graph_schemas(register_agent_command_graph_schema)
+            .expect("agent schemas");
+        upsert_plugin_spec(&store, &Caller::new("human:alice"), &spec, "external")
+            .expect("register plugin");
+        let lease_backend = Arc::new(StoreCommandLeaseBackend::new(
+            store.clone(),
+            "agent:worker-svc",
+        ));
+        let exec = CommandExecutor::new(
+            CommandExecutorConfig::new(
+                "default",
+                "worker-svc",
+                "agent:worker-svc",
+                Some("worker".into()),
+                "boot-svc",
+            ),
+            lease_backend,
+            Arc::clone(&reg) as Arc<dyn CommandHandlerRegistry>,
+        );
+        Self {
+            _tmp: tmp,
+            cfg_path,
+            spec,
+            overlay,
+            store,
+            reg,
+            exec,
+            stop: CancellationToken::new(),
+        }
+    }
+
+    fn direct_ctx(&self, cmd_id: &str, op: &str, door: DoorClass) -> CommandContext {
+        CommandContext {
+            store_id: "default".into(),
+            store: self.store.backend().clone(),
+            agent_id: None,
+            agent_name: "worker-svc".into(),
+            agent_principal: "agent:worker-svc".into(),
+            role: Some("worker".into()),
+            boot_id: "boot-svc".into(),
+            command_id: cmd_id.into(),
+            op: op.into(),
+            door,
+            fencing_token: 1,
+            client_op_id: None,
+            cancellation: CancellationToken::new(),
+            now_ms: self.store.now_ms(),
+        }
+    }
+
+    fn raw_queue(&self, owner: &str, cmd_id: &str, body: Value) {
+        self.overlay
+            .inner
+            .commit(
+                &[],
+                &[
+                    CommitOp::PutNode {
+                        id: Some(cmd_id.into()),
+                        tags: vec!["agent_command".into(), "status:queued".into()],
+                        owner: owner.into(),
+                        body,
+                    },
+                    CommitOp::PutEdge {
+                        actor: owner.into(),
+                        src: cmd_id.into(),
+                        dst: Handle::parse("agent:worker-svc").unwrap(),
+                        kind: Some("assigned_to".into()),
+                    },
+                ],
+            )
+            .expect("raw queue command");
+    }
+
+    fn raw_queue_two_way(&self, owner: &str, cmd_id: &str, op: &str, params: &Value) {
+        self.raw_queue(
+            owner,
+            cmd_id,
+            json!({
+                "op": op,
+                "door": "two_way",
+                "params": params,
+                "created_at_ms": self.store.now_ms(),
+            }),
+        );
+    }
+
+    fn reseed_demo_plugin(&self) {
+        upsert_plugin_spec(&self.store, &Caller::new("human:alice"), &self.spec, "external")
+            .expect("reseed plugin");
+    }
+}
+
+fn two_way_admin_ops() -> Vec<(&'static str, &'static str, Value)> {
+    vec![
+        ("verify", OP_PLUGIN_SETUP_VERIFY, json!({ "plugin": "demo" })),
+        ("toggle", OP_PLUGIN_TOGGLE, json!({ "plugin": "demo", "enabled": true })),
+        ("restart", OP_PLUGIN_RESTART, json!({ "plugin": "demo" })),
+        (
+            "gtoggle",
+            OP_PLUGIN_GROUP_TOGGLE,
+            json!({ "group": "demo", "enabled": true }),
+        ),
+        (
+            "gconfig",
+            OP_PLUGIN_GROUP_CONFIG,
+            json!({ "group": "demo", "config": { "mode": "safe" } }),
+        ),
+    ]
+}
+
+const REVOKED_TAG_VARIANTS: [&str; 4] = [
+    "  STATUS:SUSPENDED ",
+    " Role:Revoked",
+    "RBAC:DENIED\t",
+    " Disabled ",
+];
+
+fn queue_all_two_way(h: &SvcHarness, prefix: &str, actor: &str) {
+    for (slug, op, params) in two_way_admin_ops() {
+        let cmd_id = format!("cmd:{prefix}-{slug}");
+        h.raw_queue_two_way(actor, &cmd_id, op, &params);
+    }
+}
+
+async fn run_all_two_way(h: &SvcHarness, prefix: &str, actor: &str, expect_ok: bool) {
+    for (slug, op, _) in two_way_admin_ops() {
+        let cmd_id = format!("cmd:{prefix}-{slug}");
+        let out = h
+            .exec
+            .process_command(&cmd_id, &h.stop)
+            .await
+            .unwrap_or_else(|e| panic!("{cmd_id} process error: {e}"));
+        if expect_ok {
+            assert!(
+                matches!(out, CommandProcessOutcome::Executed { .. }),
+                "{cmd_id} ({actor} / {op}) expected Executed, got {out:?} node={:?}",
+                h.store.node_get(&cmd_id).ok().flatten().map(|n| n.body)
+            );
+        } else {
+            assert!(
+                matches!(out, CommandProcessOutcome::Failed { ref code, .. } if code == E_APPROVAL_REQUIRED),
+                "{cmd_id} ({actor} / {op}) expected E_APPROVAL_REQUIRED, got {out:?} node={:?}",
+                h.store.node_get(&cmd_id).ok().flatten().map(|n| n.body)
+            );
+        }
+    }
+}
+
+async fn assert_all_two_way(h: &SvcHarness, prefix: &str, actor: &str, expect_ok: bool) {
+    queue_all_two_way(h, prefix, actor);
+    run_all_two_way(h, prefix, actor, expect_ok).await;
+}
+
+fn seed_standard_roster(overlay: &OverlayBackend) {
+    overlay.seed_member("human:alice", "owner", "active");
+    overlay.seed_member("human:admin", "admin", "active");
+    overlay.seed_member("human:member", "member", "active");
+    overlay.seed_member("human:guest", "guest", "active");
+    overlay.seed_member("human:suspended", "owner", "suspended");
+    overlay.seed_member("human:revoked", "owner", "revoked");
+}
+
+#[tokio::test]
+async fn m2_2a29_ec1_multi_user_roles_revocation_and_single_user_parity() {
+    // Populated store_members both without and with store:meta.
+    for with_meta in [false, true] {
+        let h = SvcHarness::new();
+        seed_standard_roster(&h.overlay);
+        let tag_label = if with_meta { "meta" } else { "nometa" };
+        // Pre-queue default-human commands before store:meta multi_user so the handler gate is
+        // exercised on pre-existing queued commands.
+        queue_all_two_way(&h, &format!("{tag_label}-def-lo"), "human:owner");
+        queue_all_two_way(&h, &format!("{tag_label}-def-hi"), "human:OWNER");
+        if with_meta {
+            h.overlay.set_multi_user_meta();
+        }
+
+        // Active Owner succeeds across all five TwoWay ops.
+        assert_all_two_way(&h, &format!("{tag_label}-alice"), "human:alice", true).await;
+
+        // Non-Owner, inactive, unlisted, default human (both cases), and agent fail closed.
+        let cfg_before = fs::read_to_string(&h.cfg_path).expect("read cfg");
+        for (idx, denied) in [
+            "human:admin",
+            "human:member",
+            "human:guest",
+            "human:suspended",
+            "human:revoked",
+            "human:unlisted",
+            "agent:peer",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_all_two_way(&h, &format!("{tag_label}-deny-{idx}"), denied, false).await;
+        }
+        run_all_two_way(&h, &format!("{tag_label}-def-lo"), "human:owner", false).await;
+        run_all_two_way(&h, &format!("{tag_label}-def-hi"), "human:OWNER", false).await;
+        assert_eq!(fs::read_to_string(&h.cfg_path).expect("read cfg"), cfg_before);
+
+        // plugin.group.toggle dry_run: true stays non-mutating.
+        let dry_id = format!("cmd:{tag_label}-dry");
+        h.raw_queue_two_way(
+            "human:member",
+            &dry_id,
+            OP_PLUGIN_GROUP_TOGGLE,
+            &json!({ "group": "demo", "enabled": false, "dry_run": true }),
+        );
+        let dry_out = h.exec.process_command(&dry_id, &h.stop).await.unwrap();
+        assert!(matches!(dry_out, CommandProcessOutcome::Executed { .. }), "{dry_out:?}");
+        assert_eq!(
+            h.store.node_get(&dry_id).unwrap().unwrap().body["result"]["applied"],
+            json!(false)
+        );
+        assert_eq!(fs::read_to_string(&h.cfg_path).expect("read cfg"), cfg_before);
+
+        // Active Owner carrying any of the 4 revocation tags (trimmed ASCII-CI) fails closed.
+        for (idx, rev_tag) in REVOKED_TAG_VARIANTS.iter().enumerate() {
+            h.overlay.set_node_override(
+                "human:alice",
+                NodeOverride::Node(raw_actor_node("human:alice", &[rev_tag], false)),
+            );
+            assert_all_two_way(&h, &format!("{tag_label}-rev-{idx}"), "human:alice", false).await;
+        }
+
+        // Deleted tombstone carrying revocation tags is ignored.
+        h.overlay.set_node_override(
+            "human:alice",
+            NodeOverride::Node(raw_actor_node("human:alice", &REVOKED_TAG_VARIANTS, true)),
+        );
+        assert_all_two_way(&h, &format!("{tag_label}-tomb"), "human:alice", true).await;
+        h.overlay.clear_node_override("human:alice");
+    }
+
+    // Empty-roster store:meta multi_user: only non-revoked role:owner non-default human succeeds.
+    let h_meta = SvcHarness::new();
+    h_meta.overlay.ensure_members();
+    queue_all_two_way(&h_meta, "em-def-lo", "human:owner");
+    queue_all_two_way(&h_meta, "em-def-hi", "human:OWNER");
+    h_meta.overlay.set_multi_user_meta();
+    h_meta.overlay.seed_actor_node("human:alice", &["role:owner"]);
+    h_meta.overlay.seed_actor_node("human:carol", &["role:admin"]);
+    h_meta.overlay.seed_actor_node("human:owner", &["role:owner"]);
+    h_meta.overlay.seed_actor_node("human:OWNER", &["role:owner"]);
+    assert_all_two_way(&h_meta, "em-alice", "human:alice", true).await;
+    for (idx, denied) in ["human:carol", "human:bob", "agent:peer"]
+        .into_iter()
+        .enumerate()
+    {
+        assert_all_two_way(&h_meta, &format!("em-deny-{idx}"), denied, false).await;
+    }
+    run_all_two_way(&h_meta, "em-def-lo", "human:owner", false).await;
+    run_all_two_way(&h_meta, "em-def-hi", "human:OWNER", false).await;
+    for (idx, rev_tag) in REVOKED_TAG_VARIANTS.iter().enumerate() {
+        h_meta.overlay.set_node_override(
+            "human:alice",
+            NodeOverride::Node(raw_actor_node("human:alice", &["role:owner", rev_tag], false)),
+        );
+        assert_all_two_way(&h_meta, &format!("em-rev-{idx}"), "human:alice", false).await;
+    }
+    // Deleted role:owner tombstone does not confer owner role on empty-roster multi_user.
+    h_meta.overlay.set_node_override(
+        "human:alice",
+        NodeOverride::Node(raw_actor_node("human:alice", &["role:owner"], true)),
+    );
+    assert_all_two_way(&h_meta, "em-tomb", "human:alice", false).await;
+
+    // SingleUser parity: human:alice and human:owner succeed; revoked human and agent fail closed.
+    let h_solo = SvcHarness::new();
+    assert_all_two_way(&h_solo, "solo-alice", "human:alice", true).await;
+    assert_all_two_way(&h_solo, "solo-owner", "human:owner", true).await;
+    assert_all_two_way(&h_solo, "solo-agent", "agent:peer", false).await;
+    for (idx, rev_tag) in REVOKED_TAG_VARIANTS.iter().enumerate() {
+        h_solo.overlay.set_node_override(
+            "human:alice",
+            NodeOverride::Node(raw_actor_node("human:alice", &[rev_tag], false)),
+        );
+        assert_all_two_way(&h_solo, &format!("solo-rev-{idx}"), "human:alice", false).await;
+    }
+    h_solo.overlay.set_node_override(
+        "human:alice",
+        NodeOverride::Node(raw_actor_node("human:alice", &["disabled"], true)),
+    );
+    assert_all_two_way(&h_solo, "solo-tomb", "human:alice", true).await;
+    h_solo.overlay.clear_node_override("human:alice");
+
+    // Backend read errors fail closed (actor node, store_members, store:meta, events).
+    let verify_handler = h_solo.reg.resolve(OP_PLUGIN_SETUP_VERIFY).unwrap();
+    let vparams = json!({ "plugin": "demo" });
+    h_solo.raw_queue_two_way("human:alice", "cmd:solo-err", OP_PLUGIN_SETUP_VERIFY, &vparams);
+    let vctx = h_solo.direct_ctx("cmd:solo-err", OP_PLUGIN_SETUP_VERIFY, DoorClass::TwoWay);
+
+    h_solo
+        .overlay
+        .set_node_override("human:alice", NodeOverride::Err("actor read boom".into()));
+    assert_eq!(
+        verify_handler.execute(&vctx, vparams.clone()).await.unwrap_err().code,
+        E_APPROVAL_REQUIRED
+    );
+    h_solo.overlay.clear_node_override("human:alice");
+
+    h_solo.overlay.set_fail_store_members(Some("members read boom"));
+    assert_eq!(
+        verify_handler.execute(&vctx, vparams.clone()).await.unwrap_err().code,
+        E_APPROVAL_REQUIRED
+    );
+    h_solo.overlay.set_fail_store_members(None);
+
+    h_solo
+        .overlay
+        .set_node_override(STORE_META_NODE_ID, NodeOverride::Err("meta read boom".into()));
+    assert_eq!(
+        verify_handler.execute(&vctx, vparams.clone()).await.unwrap_err().code,
+        E_APPROVAL_REQUIRED
+    );
+    h_solo.overlay.clear_node_override(STORE_META_NODE_ID);
+
+    h_solo
+        .overlay
+        .set_events_override("cmd:solo-err", EventsOverride::Err("events read boom".into()));
+    assert_eq!(
+        verify_handler.execute(&vctx, vparams).await.unwrap_err().code,
+        E_APPROVAL_REQUIRED
+    );
+}
+
+fn simulate_executor_claim(overlay: &OverlayBackend, cmd_id: &str) {
+    overlay
+        .inner
+        .commit_with_meta(
+            "agent:worker-svc",
+            &[],
+            &[
+                CommitOp::RemoveTags {
+                    id: cmd_id.into(),
+                    tags: vec!["status:queued".into()],
+                    actor: "agent:worker-svc".into(),
+                },
+                CommitOp::AddTags {
+                    id: cmd_id.into(),
+                    tags: vec!["status:claimed".into()],
+                    actor: "agent:worker-svc".into(),
+                },
+                CommitOp::PatchNode {
+                    id: cmd_id.into(),
+                    patch: json!({ "claimed_by": "agent:worker-svc", "fencing_token": 1 }),
+                    actor: "agent:worker-svc".into(),
+                },
+            ],
+            &CommitMeta::default(),
+        )
+        .expect("simulate claim");
+}
+
+#[tokio::test]
+async fn m2_2a29_ec3_provenance_tampering_pinning_and_pagination() {
+    for multi_user in [false, true] {
+        let h = SvcHarness::new();
+        if multi_user {
+            h.overlay.seed_member("human:alice", "owner", "active");
+            h.overlay.seed_member("human:bob", "member", "active");
+        }
+        let handler = h.reg.resolve(OP_PLUGIN_RESTART).unwrap();
+        let params = json!({ "plugin": "demo" });
+
+        // Pre-claim third-party human:bob PatchNode, PutNode, AddTags.
+        // Also verify pre-claim owner tag mutation stays valid for TwoWay commands.
+        h.raw_queue_two_way("human:alice", "cmd:pre-owner-tag", OP_PLUGIN_RESTART, &params);
+        h.overlay
+            .inner
+            .commit_with_meta(
+                "human:alice",
+                &[],
+                &[CommitOp::AddTags {
+                    id: "cmd:pre-owner-tag".into(),
+                    tags: vec!["note:alice".into()],
+                    actor: "human:alice".into(),
+                }],
+                &CommitMeta::default(),
+            )
+            .expect("alice pre-claim tag");
+        let owner_tag_out = h
+            .exec
+            .process_command("cmd:pre-owner-tag", &h.stop)
+            .await
+            .unwrap();
+        assert!(
+            matches!(owner_tag_out, CommandProcessOutcome::Executed { .. }),
+            "mu={multi_user} pre-owner-tag: {owner_tag_out:?}"
+        );
+
+        for (kind, op) in [
+            (
+                "patch",
+                CommitOp::PatchNode {
+                    id: "cmd:pre-patch".into(),
+                    patch: json!({ "note": "tampered" }),
+                    actor: "human:bob".into(),
+                },
+            ),
+            (
+                "put",
+                CommitOp::PutNode {
+                    id: Some("cmd:pre-put".into()),
+                    tags: vec!["agent_command".into(), "status:queued".into()],
+                    owner: "human:bob".into(),
+                    body: json!({ "op": OP_PLUGIN_RESTART, "door": "two_way", "params": params }),
+                },
+            ),
+            (
+                "tag",
+                CommitOp::AddTags {
+                    id: "cmd:pre-tag".into(),
+                    tags: vec!["note:bob".into()],
+                    actor: "human:bob".into(),
+                },
+            ),
+        ] {
+            let cmd_id = format!("cmd:pre-{kind}");
+            h.raw_queue_two_way("human:alice", &cmd_id, OP_PLUGIN_RESTART, &params);
+            h.overlay
+                .inner
+                .commit_with_meta("human:bob", &[], &[op], &CommitMeta::default())
+                .expect("bob mutate");
+            let out = h.exec.process_command(&cmd_id, &h.stop).await.unwrap();
+            assert!(
+                matches!(out, CommandProcessOutcome::Failed { ref code, .. } if code == E_APPROVAL_REQUIRED),
+                "mu={multi_user} {cmd_id}: got {out:?}"
+            );
+        }
+
+        // Post-claim mutation by non-executor (even owner or another human/agent).
+        for (slug, actor) in [("bob", "human:bob"), ("alice", "human:alice"), ("peer", "agent:peer")]
+        {
+            let cmd_id = format!("cmd:post-nonexec-{slug}");
+            h.raw_queue_two_way("human:alice", &cmd_id, OP_PLUGIN_RESTART, &params);
+            simulate_executor_claim(&h.overlay, &cmd_id);
+            h.overlay
+                .inner
+                .commit_with_meta(
+                    actor,
+                    &[],
+                    &[CommitOp::PatchNode {
+                        id: cmd_id.clone(),
+                        patch: json!({ "started_at_ms": 123 }),
+                        actor: actor.into(),
+                    }],
+                    &CommitMeta::default(),
+                )
+                .expect("non-executor post-claim patch");
+            let ctx = h.direct_ctx(&cmd_id, OP_PLUGIN_RESTART, DoorClass::TwoWay);
+            let err = handler.execute(&ctx, params.clone()).await.unwrap_err();
+            assert_eq!(err.code, E_APPROVAL_REQUIRED, "mu={multi_user} {cmd_id}: {err:?}");
+        }
+
+        // Post-claim executor mutating each pinned field (op, door, params, approval).
+        for (field, patch, exec_params) in [
+            ("op", json!({ "op": OP_PLUGIN_TOGGLE }), params.clone()),
+            ("door", json!({ "door": "read" }), params.clone()),
+            (
+                "params",
+                json!({ "params": { "plugin": "demo", "extra": true } }),
+                json!({ "plugin": "demo", "extra": true }),
+            ),
+            (
+                "approval",
+                json!({ "approval": { "approved_by": "human:alice", "approval_ref": "x" } }),
+                params.clone(),
+            ),
+        ] {
+            let cmd_id = format!("cmd:post-pin-{field}");
+            h.raw_queue_two_way("human:alice", &cmd_id, OP_PLUGIN_RESTART, &params);
+            simulate_executor_claim(&h.overlay, &cmd_id);
+            h.overlay
+                .inner
+                .commit_with_meta(
+                    "agent:worker-svc",
+                    &[],
+                    &[CommitOp::PatchNode {
+                        id: cmd_id.clone(),
+                        patch,
+                        actor: "agent:worker-svc".into(),
+                    }],
+                    &CommitMeta::default(),
+                )
+                .expect("executor tamper");
+            let ctx = h.direct_ctx(&cmd_id, OP_PLUGIN_RESTART, DoorClass::TwoWay);
+            let err = handler.execute(&ctx, exec_params).await.unwrap_err();
+            assert_eq!(err.code, E_APPROVAL_REQUIRED, "mu={multi_user} {cmd_id}: {err:?}");
+        }
+
+        // Post-claim executor changing a non-status:* tag via AddTags or PutNode.
+        h.raw_queue_two_way("human:alice", "cmd:post-tag", OP_PLUGIN_RESTART, &params);
+        simulate_executor_claim(&h.overlay, "cmd:post-tag");
+        h.overlay
+            .inner
+            .commit_with_meta(
+                "agent:worker-svc",
+                &[],
+                &[CommitOp::AddTags {
+                    id: "cmd:post-tag".into(),
+                    tags: vec!["priority:high".into()],
+                    actor: "agent:worker-svc".into(),
+                }],
+                &CommitMeta::default(),
+            )
+            .expect("executor add non-status tag");
+        let err = handler
+            .execute(
+                &h.direct_ctx("cmd:post-tag", OP_PLUGIN_RESTART, DoorClass::TwoWay),
+                params.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, E_APPROVAL_REQUIRED, "mu={multi_user} post-tag: {err:?}");
+
+        h.raw_queue_two_way("human:alice", "cmd:post-put-tag", OP_PLUGIN_RESTART, &params);
+        simulate_executor_claim(&h.overlay, "cmd:post-put-tag");
+        h.overlay
+            .inner
+            .commit_with_meta(
+                "agent:worker-svc",
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some("cmd:post-put-tag".into()),
+                    tags: vec![
+                        "agent_command".into(),
+                        "status:running".into(),
+                        "priority:high".into(),
+                    ],
+                    owner: "agent:worker-svc".into(),
+                    body: json!({
+                        "op": OP_PLUGIN_RESTART,
+                        "door": "two_way",
+                        "params": params,
+                        "claimed_by": "agent:worker-svc",
+                    }),
+                }],
+                &CommitMeta::default(),
+            )
+            .expect("executor put non-status tag");
+        let err = handler
+            .execute(
+                &h.direct_ctx("cmd:post-put-tag", OP_PLUGIN_RESTART, DoorClass::TwoWay),
+                params.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, E_APPROVAL_REQUIRED, "mu={multi_user} post-put-tag: {err:?}");
+
+        // Forged claimed_by transition splits: v1 pre-claimed, executor patching before claim
+        // without claimed_by, executor clearing claimed_by post-claim, and bob claiming.
+        h.raw_queue(
+            "human:alice",
+            "cmd:forge-v1",
+            json!({
+                "op": OP_PLUGIN_RESTART,
+                "door": "two_way",
+                "params": params,
+                "claimed_by": "agent:worker-svc",
+            }),
+        );
+        assert_eq!(
+            handler
+                .execute(
+                    &h.direct_ctx("cmd:forge-v1", OP_PLUGIN_RESTART, DoorClass::TwoWay),
+                    params.clone(),
+                )
+                .await
+                .unwrap_err()
+                .code,
+            E_APPROVAL_REQUIRED
+        );
+
+        h.raw_queue_two_way("human:alice", "cmd:forge-unclaim", OP_PLUGIN_RESTART, &params);
+        simulate_executor_claim(&h.overlay, "cmd:forge-unclaim");
+        h.overlay
+            .inner
+            .commit_with_meta(
+                "agent:worker-svc",
+                &[],
+                &[CommitOp::PatchNode {
+                    id: "cmd:forge-unclaim".into(),
+                    patch: json!({ "claimed_by": null }),
+                    actor: "agent:worker-svc".into(),
+                }],
+                &CommitMeta::default(),
+            )
+            .expect("clear claimed_by");
+        assert_eq!(
+            handler
+                .execute(
+                    &h.direct_ctx("cmd:forge-unclaim", OP_PLUGIN_RESTART, DoorClass::TwoWay),
+                    params.clone(),
+                )
+                .await
+                .unwrap_err()
+                .code,
+            E_APPROVAL_REQUIRED
+        );
+
+        h.raw_queue_two_way("human:alice", "cmd:forge-bob-claim", OP_PLUGIN_RESTART, &params);
+        h.overlay
+            .inner
+            .commit_with_meta(
+                "human:bob",
+                &[],
+                &[CommitOp::PatchNode {
+                    id: "cmd:forge-bob-claim".into(),
+                    patch: json!({ "claimed_by": "agent:worker-svc" }),
+                    actor: "human:bob".into(),
+                }],
+                &CommitMeta::default(),
+            )
+            .expect("bob forge claim");
+        assert_eq!(
+            handler
+                .execute(
+                    &h.direct_ctx("cmd:forge-bob-claim", OP_PLUGIN_RESTART, DoorClass::TwoWay),
+                    params.clone(),
+                )
+                .await
+                .unwrap_err()
+                .code,
+            E_APPROVAL_REQUIRED
+        );
+
+        h.raw_queue_two_way("human:alice", "cmd:forge-other-claim", OP_PLUGIN_RESTART, &params);
+        h.overlay
+            .inner
+            .commit_with_meta(
+                "agent:worker-svc",
+                &[],
+                &[CommitOp::PatchNode {
+                    id: "cmd:forge-other-claim".into(),
+                    patch: json!({ "claimed_by": "agent:other" }),
+                    actor: "agent:worker-svc".into(),
+                }],
+                &CommitMeta::default(),
+            )
+            .expect("other claimed_by");
+        assert_eq!(
+            handler
+                .execute(
+                    &h.direct_ctx("cmd:forge-other-claim", OP_PLUGIN_RESTART, DoorClass::TwoWay),
+                    params.clone(),
+                )
+                .await
+                .unwrap_err()
+                .code,
+            E_APPROVAL_REQUIRED
+        );
+
+        // Executor patching an unclaimed command without setting claimed_by fails closed.
+        h.raw_queue_two_way("human:alice", "cmd:forge-exec-unclaimed", OP_PLUGIN_RESTART, &params);
+        h.overlay
+            .inner
+            .commit_with_meta(
+                "agent:worker-svc",
+                &[],
+                &[CommitOp::PatchNode {
+                    id: "cmd:forge-exec-unclaimed".into(),
+                    patch: json!({ "note": "pre-claim-exec" }),
+                    actor: "agent:worker-svc".into(),
+                }],
+                &CommitMeta::default(),
+            )
+            .expect("exec unclaimed patch");
+        assert_eq!(
+            handler
+                .execute(
+                    &h.direct_ctx("cmd:forge-exec-unclaimed", OP_PLUGIN_RESTART, DoorClass::TwoWay),
+                    params.clone(),
+                )
+                .await
+                .unwrap_err()
+                .code,
+            E_APPROVAL_REQUIRED
+        );
+
+        // body_omitted: true, missing body, NodeDeleted (even if recreated by owner), and
+        // live node.body mismatch.
+        h.raw_queue_two_way("human:alice", "cmd:body-check", OP_PLUGIN_RESTART, &params);
+        let bctx = h.direct_ctx("cmd:body-check", OP_PLUGIN_RESTART, DoorClass::TwoWay);
+        h.overlay
+            .set_events_override("cmd:body-check", EventsOverride::OmitBody);
+        assert_eq!(
+            handler.execute(&bctx, params.clone()).await.unwrap_err().code,
+            E_APPROVAL_REQUIRED
+        );
+        h.overlay
+            .set_events_override("cmd:body-check", EventsOverride::StripBody);
+        assert_eq!(
+            handler.execute(&bctx, params.clone()).await.unwrap_err().code,
+            E_APPROVAL_REQUIRED
+        );
+        h.overlay.clear_events_override("cmd:body-check");
+
+        // Real >16 KiB command body triggers backend body_omitted: true and fails closed.
+        let big_params = json!({ "plugin": "demo", "pad": "x".repeat(17 * 1024) });
+        h.raw_queue_two_way("human:alice", "cmd:body-big", OP_PLUGIN_RESTART, &big_params);
+        assert_eq!(
+            handler
+                .execute(
+                    &h.direct_ctx("cmd:body-big", OP_PLUGIN_RESTART, DoorClass::TwoWay),
+                    big_params,
+                )
+                .await
+                .unwrap_err()
+                .code,
+            E_APPROVAL_REQUIRED
+        );
+
+        // NodeDeleted in history (delete + recreate by owner) fails closed.
+        h.raw_queue_two_way("human:alice", "cmd:deleted", OP_PLUGIN_RESTART, &params);
+        h.overlay
+            .inner
+            .commit_with_meta(
+                "human:alice",
+                &[],
+                &[
+                    CommitOp::DeleteNode {
+                        id: "cmd:deleted".into(),
+                        actor: "human:alice".into(),
+                    },
+                    CommitOp::PutNode {
+                        id: Some("cmd:deleted".into()),
+                        tags: vec!["agent_command".into(), "status:queued".into()],
+                        owner: "human:alice".into(),
+                        body: json!({
+                            "op": OP_PLUGIN_RESTART,
+                            "door": "two_way",
+                            "params": params,
+                        }),
+                    },
+                ],
+                &CommitMeta::default(),
+            )
+            .expect("delete and recreate");
+        assert_eq!(
+            handler
+                .execute(
+                    &h.direct_ctx("cmd:deleted", OP_PLUGIN_RESTART, DoorClass::TwoWay),
+                    params.clone(),
+                )
+                .await
+                .unwrap_err()
+                .code,
+            E_APPROVAL_REQUIRED
+        );
+
+        // Live node.body mismatch against pinned event body fails closed.
+        let mut drifted = h.store.node_get("cmd:body-check").unwrap().unwrap();
+        drifted.body["params"] = json!({ "plugin": "demo", "drifted": true });
+        h.overlay
+            .set_node_override("cmd:body-check", NodeOverride::Node(drifted));
+        assert_eq!(
+            handler
+                .execute(&bctx, json!({ "plugin": "demo", "drifted": true }))
+                .await
+                .unwrap_err()
+                .code,
+            E_APPROVAL_REQUIRED
+        );
+        h.overlay.clear_node_override("cmd:body-check");
+
+        // Passed params diverging from live node.body fails closed.
+        assert_eq!(
+            handler
+                .execute(&bctx, json!({ "plugin": "demo", "extra": 1 }))
+                .await
+                .unwrap_err()
+                .code,
+            E_APPROVAL_REQUIRED
+        );
+
+        // Missing delta key in post-claim tag event (even after a valid claim) fails closed.
+        h.overlay.set_events_override(
+            "cmd:body-check",
+            EventsOverride::Replace(vec![
+                StoreEvent {
+                    seq: 1,
+                    kind: StoreEventKind::NodePut.as_str().into(),
+                    actor: "human:alice".into(),
+                    target: "cmd:body-check".into(),
+                    payload: json!({
+                        "id": "cmd:body-check",
+                        "tags": ["agent_command", "status:queued"],
+                        "owner": "human:alice",
+                        "version": 1,
+                        "body": { "op": OP_PLUGIN_RESTART, "door": "two_way", "params": params },
+                    }),
+                    created_at: 1,
+                    client_op_id: None,
+                },
+                StoreEvent {
+                    seq: 2,
+                    kind: StoreEventKind::NodePut.as_str().into(),
+                    actor: "agent:worker-svc".into(),
+                    target: "cmd:body-check".into(),
+                    payload: json!({
+                        "id": "cmd:body-check",
+                        "tags": ["agent_command", "status:claimed"],
+                        "owner": "human:alice",
+                        "version": 2,
+                        "body": {
+                            "op": OP_PLUGIN_RESTART,
+                            "door": "two_way",
+                            "params": params,
+                            "claimed_by": "agent:worker-svc",
+                        },
+                    }),
+                    created_at: 2,
+                    client_op_id: None,
+                },
+                StoreEvent {
+                    seq: 3,
+                    kind: StoreEventKind::NodeTagsAdded.as_str().into(),
+                    actor: "agent:worker-svc".into(),
+                    target: "cmd:body-check".into(),
+                    payload: json!({
+                        "id": "cmd:body-check",
+                        "tags": ["agent_command", "status:running"],
+                        "version": 3,
+                    }),
+                    created_at: 3,
+                    client_op_id: None,
+                },
+            ]),
+        );
+        let mut v3 = h.store.node_get("cmd:body-check").unwrap().unwrap();
+        v3.version = 3;
+        v3.tags = vec!["agent_command".into(), "status:running".into()];
+        v3.body["claimed_by"] = json!("agent:worker-svc");
+        h.overlay
+            .set_node_override("cmd:body-check", NodeOverride::Node(v3));
+        assert_eq!(
+            handler.execute(&bctx, params.clone()).await.unwrap_err().code,
+            E_APPROVAL_REQUIRED
+        );
+        h.overlay.clear_node_override("cmd:body-check");
+        h.overlay.clear_events_override("cmd:body-check");
+
+        // > 500 events: 501 benign events before tampering is paginated and caught;
+        // 501 benign events without tampering still succeeds.
+        h.raw_queue_two_way("human:alice", "cmd:page-ok", OP_PLUGIN_RESTART, &params);
+        h.raw_queue_two_way("human:alice", "cmd:page-bad", OP_PLUGIN_RESTART, &params);
+        for target in ["cmd:page-ok", "cmd:page-bad"] {
+            let ops: Vec<CommitOp> = (0..501)
+                .map(|i| CommitOp::EmitEvent {
+                    actor: "human:alice".into(),
+                    kind: "test.benign".into(),
+                    target: target.into(),
+                    payload: json!({ "i": i }),
+                })
+                .collect();
+            h.overlay.inner.commit(&[], &ops).expect("emit 501 benign");
+        }
+        h.overlay
+            .inner
+            .commit_with_meta(
+                "agent:peer",
+                &[],
+                &[CommitOp::PatchNode {
+                    id: "cmd:page-bad".into(),
+                    patch: json!({ "note": "late-tamper" }),
+                    actor: "agent:peer".into(),
+                }],
+                &CommitMeta::default(),
+            )
+            .expect("late tamper");
+        assert!(handler
+            .execute(
+                &h.direct_ctx("cmd:page-ok", OP_PLUGIN_RESTART, DoorClass::TwoWay),
+                params.clone(),
+            )
+            .await
+            .is_ok());
+        assert_eq!(
+            handler
+                .execute(
+                    &h.direct_ctx("cmd:page-bad", OP_PLUGIN_RESTART, DoorClass::TwoWay),
+                    params.clone(),
+                )
+                .await
+                .unwrap_err()
+                .code,
+            E_APPROVAL_REQUIRED
+        );
+
+        // Non-advancing seq and overflow past MAX_PAGES (20) fail closed.
+        h.overlay
+            .set_events_override("cmd:body-check", EventsOverride::NonAdvancingSeq);
+        h.overlay.reset_event_query_calls();
+        assert_eq!(
+            handler.execute(&bctx, params.clone()).await.unwrap_err().code,
+            E_APPROVAL_REQUIRED
+        );
+        assert_eq!(h.overlay.event_query_calls(), 1);
+
+        h.overlay
+            .set_events_override("cmd:body-check", EventsOverride::OverflowPages);
+        h.overlay.reset_event_query_calls();
+        assert_eq!(
+            handler.execute(&bctx, params.clone()).await.unwrap_err().code,
+            E_APPROVAL_REQUIRED
+        );
+        assert_eq!(h.overlay.event_query_calls(), 20);
+        h.overlay.clear_events_override("cmd:body-check");
+    }
+}
+
+fn commit_raw_approval(overlay: &OverlayBackend, author: &str, appr_id: &str, body: Value) {
+    overlay
+        .inner
+        .commit_with_meta(
+            author,
+            &[],
+            &[CommitOp::PutNode {
+                id: Some(appr_id.into()),
+                tags: vec!["approval".into(), "status:approved".into()],
+                owner: author.into(),
+                body,
+            }],
+            &CommitMeta::default(),
+        )
+        .expect("commit approval");
+}
+
+fn commit_raw_vote(
+    overlay: &OverlayBackend,
+    appr_id: &str,
+    voter: &str,
+    op: &str,
+    params_sha: &str,
+    now_ms: i64,
+) {
+    let vote_id = approval_vote_node_id(appr_id, voter);
+    let body = ApprovalVoteBody {
+        approval_id: appr_id.into(),
+        voter: voter.into(),
+        verdict: ApprovalVerdict::Approve,
+        op: op.into(),
+        params_sha256: params_sha.into(),
+        voted_at_ms: now_ms,
+    };
+    overlay
+        .inner
+        .commit_with_meta(
+            voter,
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some(vote_id),
+                    tags: vec![
+                        "approval_vote".into(),
+                        ApprovalVerdict::Approve.tag_str().into(),
+                    ],
+                    owner: voter.into(),
+                    body: serde_json::to_value(body).expect("vote json"),
+                },
+                CommitOp::PutEdge {
+                    actor: voter.into(),
+                    src: voter.into(),
+                    dst: Handle::Node(appr_id.into()),
+                    kind: Some(ApprovalVerdict::Approve.edge_kind().into()),
+                },
+            ],
+            &CommitMeta::default(),
+        )
+        .expect("commit vote");
+}
+
+async fn check_one_way_denied_direct_and_exec(
+    h: &SvcHarness,
+    cmd_id: &str,
+    op: &str,
+    params: &Value,
+    label: &str,
+) {
+    let handler = h.reg.resolve(op).unwrap();
+    let ctx = h.direct_ctx(cmd_id, op, DoorClass::OneWay);
+    let direct_err = handler
+        .execute(&ctx, params.clone())
+        .await
+        .expect_err(&format!("{label} ({cmd_id}): direct execute must fail"));
+    assert_eq!(
+        direct_err.code, E_APPROVAL_REQUIRED,
+        "{label} ({cmd_id}): direct err={direct_err:?}"
+    );
+    let out = h
+        .exec
+        .process_command(cmd_id, &h.stop)
+        .await
+        .expect("process_command");
+    assert!(
+        matches!(out, CommandProcessOutcome::Failed { ref code, .. } if code == E_APPROVAL_REQUIRED),
+        "{label} ({cmd_id}): exec out={out:?}"
+    );
+}
+
+#[tokio::test]
+async fn m2_2a29_ec4_one_way_min_approver_role_quorum_and_direct_calls() {
+    let h = SvcHarness::new();
+    seed_standard_roster(&h.overlay);
+    let now_ms = h.store.now_ms();
+
+    for (op_slug, op, params) in [
+        (
+            "inst",
+            OP_PLUGIN_SETUP_INSTALL,
+            json!({ "plugin": "demo", "binary": "demo-cli" }),
+        ),
+        ("del", OP_PLUGIN_DELETE, json!({ "plugin": "demo" })),
+    ] {
+        let sha = sha256_hex_json(&params);
+
+        // Top-level min_approver_role downgrade ("member" / "admin") for non-Owner and Owner.
+        for (role, author) in [
+            ("member", "human:member"),
+            ("admin", "human:admin"),
+            ("member", "human:alice"),
+            ("admin", "human:alice"),
+        ] {
+            let who = author.strip_prefix("human:").unwrap();
+            let cmd_id = format!("cmd:ow-{op_slug}-top-{role}-{who}");
+            let appr_id = format!("approval:{cmd_id}");
+            commit_raw_approval(
+                &h.overlay,
+                author,
+                &appr_id,
+                json!({
+                    "command_id": cmd_id,
+                    "op": op,
+                    "params_sha256": sha,
+                    "min_approver_role": role,
+                }),
+            );
+            h.raw_queue(
+                "agent:peer",
+                &cmd_id,
+                json!({
+                    "op": op,
+                    "door": "one_way",
+                    "params": params,
+                    "approval": { "approved_by": author, "approval_ref": appr_id },
+                }),
+            );
+            check_one_way_denied_direct_and_exec(&h, &cmd_id, op, &params, "top-level downgrade")
+                .await;
+        }
+
+        // approval_policy.min_approver_role downgrade with quorum votes, where approved_by names
+        // either an Owner (human:alice) or a Member/Admin, plus conflicting top-level downgrade.
+        for (role, voter) in [("member", "human:member"), ("admin", "human:admin")] {
+            for approved_by in ["human:alice", voter] {
+                let who = approved_by.strip_prefix("human:").unwrap();
+                let cmd_id = format!("cmd:ow-{op_slug}-pol-{role}-{who}");
+                let appr_id = format!("approval:{cmd_id}");
+                commit_raw_approval(
+                    &h.overlay,
+                    voter,
+                    &appr_id,
+                    json!({
+                        "command_id": cmd_id,
+                        "op": op,
+                        "params_sha256": sha,
+                        "approval_policy": {
+                            "rule": "quorum",
+                            "quorum_count": 1,
+                            "min_approver_role": role,
+                            "candidate_approvers": [voter, "human:alice"],
+                        },
+                    }),
+                );
+                commit_raw_vote(&h.overlay, &appr_id, voter, op, &sha, now_ms);
+                h.raw_queue(
+                    "agent:peer",
+                    &cmd_id,
+                    json!({
+                        "op": op,
+                        "door": "one_way",
+                        "params": params,
+                        "approval": { "approved_by": approved_by, "approval_ref": appr_id },
+                    }),
+                );
+                check_one_way_denied_direct_and_exec(
+                    &h,
+                    &cmd_id,
+                    op,
+                    &params,
+                    "quorum policy downgrade",
+                )
+                .await;
+            }
+        }
+
+        // Conflicting approval_policy.min_approver_role = "owner" with top-level "member".
+        let conflict_id = format!("cmd:ow-{op_slug}-conflict");
+        let conflict_appr = format!("approval:{conflict_id}");
+        commit_raw_approval(
+            &h.overlay,
+            "human:alice",
+            &conflict_appr,
+            json!({
+                "command_id": conflict_id,
+                "op": op,
+                "params_sha256": sha,
+                "min_approver_role": "member",
+                "approval_policy": {
+                    "rule": "first",
+                    "min_approver_role": "owner",
+                    "candidate_approvers": ["human:alice"],
+                },
+            }),
+        );
+        commit_raw_vote(&h.overlay, &conflict_appr, "human:alice", op, &sha, now_ms);
+        h.raw_queue(
+            "agent:peer",
+            &conflict_id,
+            json!({
+                "op": op,
+                "door": "one_way",
+                "params": params,
+                "approval": { "approved_by": "human:alice", "approval_ref": conflict_appr },
+            }),
+        );
+        check_one_way_denied_direct_and_exec(&h, &conflict_id, op, &params, "conflicting role")
+            .await;
+
+        // approved_by is non-Owner or human:owner on MultiUser (without min_approver_role).
+        for (idx, bad_approver) in [
+            "human:admin",
+            "human:member",
+            "human:guest",
+            "human:owner",
+            "human:OWNER",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let cmd_id = format!("cmd:ow-{op_slug}-badappr-{idx}");
+            let appr_id = format!("approval:{cmd_id}");
+            commit_raw_approval(
+                &h.overlay,
+                bad_approver,
+                &appr_id,
+                json!({ "command_id": cmd_id, "op": op, "params_sha256": sha }),
+            );
+            h.raw_queue(
+                "agent:peer",
+                &cmd_id,
+                json!({
+                    "op": op,
+                    "door": "one_way",
+                    "params": params,
+                    "approval": { "approved_by": bad_approver, "approval_ref": appr_id },
+                }),
+            );
+            check_one_way_denied_direct_and_exec(&h, &cmd_id, op, &params, "bad approver").await;
+        }
+
+        // approved_by is a revoked active Owner.
+        h.overlay.set_node_override(
+            "human:alice",
+            NodeOverride::Node(raw_actor_node("human:alice", &[" Role:Revoked "], false)),
+        );
+        let rev_appr_cmd = format!("cmd:ow-{op_slug}-rev-appr");
+        let rev_appr_id = format!("approval:{rev_appr_cmd}");
+        commit_raw_approval(
+            &h.overlay,
+            "human:alice",
+            &rev_appr_id,
+            json!({ "command_id": rev_appr_cmd, "op": op, "params_sha256": sha }),
+        );
+        h.raw_queue(
+            "agent:peer",
+            &rev_appr_cmd,
+            json!({
+                "op": op,
+                "door": "one_way",
+                "params": params,
+                "approval": { "approved_by": "human:alice", "approval_ref": rev_appr_id },
+            }),
+        );
+        check_one_way_denied_direct_and_exec(&h, &rev_appr_cmd, op, &params, "revoked approver")
+            .await;
+        h.overlay.clear_node_override("human:alice");
+
+        // cmd.owner is a revoked agent (even with valid active-Owner approval).
+        h.overlay.set_node_override(
+            "agent:peer",
+            NodeOverride::Node(raw_actor_node("agent:peer", &[" STATUS:SUSPENDED "], false)),
+        );
+        let rev_agent_cmd = format!("cmd:ow-{op_slug}-rev-agent");
+        let rev_agent_appr = format!("approval:{rev_agent_cmd}");
+        commit_raw_approval(
+            &h.overlay,
+            "human:alice",
+            &rev_agent_appr,
+            json!({ "command_id": rev_agent_cmd, "op": op, "params_sha256": sha }),
+        );
+        h.raw_queue(
+            "agent:peer",
+            &rev_agent_cmd,
+            json!({
+                "op": op,
+                "door": "one_way",
+                "params": params,
+                "approval": { "approved_by": "human:alice", "approval_ref": rev_agent_appr },
+            }),
+        );
+        check_one_way_denied_direct_and_exec(&h, &rev_agent_cmd, op, &params, "revoked agent")
+            .await;
+        h.overlay.clear_node_override("agent:peer");
+
+        // Agent-owned command mutated pre-claim by a third-party agent fails closed.
+        let third_agent_cmd = format!("cmd:ow-{op_slug}-3p-agent");
+        let third_agent_appr = format!("approval:{third_agent_cmd}");
+        commit_raw_approval(
+            &h.overlay,
+            "human:alice",
+            &third_agent_appr,
+            json!({ "command_id": third_agent_cmd, "op": op, "params_sha256": sha }),
+        );
+        h.raw_queue(
+            "agent:peer",
+            &third_agent_cmd,
+            json!({
+                "op": op,
+                "door": "one_way",
+                "params": params,
+                "approval": { "approved_by": "human:alice", "approval_ref": third_agent_appr },
+            }),
+        );
+        h.overlay
+            .inner
+            .commit_with_meta(
+                "agent:other",
+                &[],
+                &[CommitOp::PatchNode {
+                    id: third_agent_cmd.clone(),
+                    patch: json!({ "note": "third-party" }),
+                    actor: "agent:other".into(),
+                }],
+                &CommitMeta::default(),
+            )
+            .expect("third-party agent patch");
+        check_one_way_denied_direct_and_exec(
+            &h,
+            &third_agent_cmd,
+            op,
+            &params,
+            "third-party agent pre-claim",
+        )
+        .await;
+
+        // cmd.door != OneWay even when ctx.door == OneWay.
+        let bad_door_cmd = format!("cmd:ow-{op_slug}-bad-door");
+        let bad_door_appr = format!("approval:{bad_door_cmd}");
+        commit_raw_approval(
+            &h.overlay,
+            "human:alice",
+            &bad_door_appr,
+            json!({ "command_id": bad_door_cmd, "op": op, "params_sha256": sha }),
+        );
+        h.raw_queue(
+            "agent:peer",
+            &bad_door_cmd,
+            json!({
+                "op": op,
+                "door": "two_way",
+                "params": params,
+                "approval": { "approved_by": "human:alice", "approval_ref": bad_door_appr },
+            }),
+        );
+        check_one_way_denied_direct_and_exec(&h, &bad_door_cmd, op, &params, "cmd.door != one_way")
+            .await;
+
+        // Missing or mismatched command_id, op, params_sha256.
+        for (slug, body_fn) in [
+            ("no-cmd", json!({ "op": op, "params_sha256": sha })),
+            (
+                "bad-cmd",
+                json!({ "command_id": "cmd:other", "op": op, "params_sha256": sha }),
+            ),
+            ("no-op", json!({ "params_sha256": sha })),
+            (
+                "bad-op",
+                json!({ "op": OP_PLUGIN_RESTART, "params_sha256": sha }),
+            ),
+            ("no-sha", json!({ "op": op })),
+            (
+                "bad-sha",
+                json!({ "op": op, "params_sha256": "0".repeat(64) }),
+            ),
+        ] {
+            let cmd_id = format!("cmd:ow-{op_slug}-pin-{slug}");
+            let appr_id = format!("approval:{cmd_id}");
+            let mut body = body_fn;
+            if slug != "no-cmd" && slug != "bad-cmd" {
+                body["command_id"] = json!(cmd_id);
+            }
+            commit_raw_approval(&h.overlay, "human:alice", &appr_id, body);
+            h.raw_queue(
+                "agent:peer",
+                &cmd_id,
+                json!({
+                    "op": op,
+                    "door": "one_way",
+                    "params": params,
+                    "approval": { "approved_by": "human:alice", "approval_ref": appr_id },
+                }),
+            );
+            check_one_way_denied_direct_and_exec(&h, &cmd_id, op, &params, slug).await;
+        }
+
+        // Agent-owned + active-Owner approval:* with explicit min_approver_role = "owner"
+        // and quorum vote also succeeds (plus plain approval:* direct and via CommandExecutor).
+        let ok_quorum = format!("cmd:ow-{op_slug}-ok-quorum");
+        let ok_quorum_appr = format!("approval:{ok_quorum}");
+        commit_raw_approval(
+            &h.overlay,
+            "human:alice",
+            &ok_quorum_appr,
+            json!({
+                "command_id": ok_quorum,
+                "op": op,
+                "params_sha256": sha,
+                "approval_policy": {
+                    "rule": "quorum",
+                    "quorum_count": 1,
+                    "min_approver_role": "owner",
+                    "candidate_approvers": ["human:alice"],
+                },
+            }),
+        );
+        commit_raw_vote(&h.overlay, &ok_quorum_appr, "human:alice", op, &sha, now_ms);
+        h.raw_queue(
+            "agent:peer",
+            &ok_quorum,
+            json!({
+                "op": op,
+                "door": "one_way",
+                "params": params,
+                "approval": { "approved_by": "human:alice", "approval_ref": ok_quorum_appr },
+            }),
+        );
+        let q_out = h.exec.process_command(&ok_quorum, &h.stop).await.unwrap();
+        assert!(
+            matches!(q_out, CommandProcessOutcome::Executed { .. }),
+            "{ok_quorum}: {q_out:?}"
+        );
+        if op == OP_PLUGIN_DELETE {
+            h.reseed_demo_plugin();
+        }
+
+        // Agent-owned + active-Owner approval:* succeeds (direct and via CommandExecutor).
+        let ok_direct = format!("cmd:ow-{op_slug}-ok-direct");
+        let ok_direct_appr = format!("approval:{ok_direct}");
+        commit_raw_approval(
+            &h.overlay,
+            "human:alice",
+            &ok_direct_appr,
+            json!({ "command_id": ok_direct, "op": op, "params_sha256": sha }),
+        );
+        h.raw_queue(
+            "agent:peer",
+            &ok_direct,
+            json!({
+                "op": op,
+                "door": "one_way",
+                "params": params,
+                "approval": { "approved_by": "human:alice", "approval_ref": ok_direct_appr },
+            }),
+        );
+        let handler = h.reg.resolve(op).unwrap();
+        handler
+            .execute(&h.direct_ctx(&ok_direct, op, DoorClass::OneWay), params.clone())
+            .await
+            .unwrap_or_else(|e| panic!("{ok_direct} direct failed: {e:?}"));
+        if op == OP_PLUGIN_DELETE {
+            h.reseed_demo_plugin();
+        }
+
+        let ok_exec = format!("cmd:ow-{op_slug}-ok-exec");
+        let ok_exec_appr = format!("approval:{ok_exec}");
+        commit_raw_approval(
+            &h.overlay,
+            "human:alice",
+            &ok_exec_appr,
+            json!({ "command_id": ok_exec, "op": op, "params_sha256": sha }),
+        );
+        h.raw_queue(
+            "agent:peer",
+            &ok_exec,
+            json!({
+                "op": op,
+                "door": "one_way",
+                "params": params,
+                "approval": { "approved_by": "human:alice", "approval_ref": ok_exec_appr },
+            }),
+        );
+        let out = h.exec.process_command(&ok_exec, &h.stop).await.unwrap();
+        assert!(
+            matches!(out, CommandProcessOutcome::Executed { .. }),
+            "{ok_exec}: {out:?}"
+        );
+    }
+
+    // SingleUser human:alice direct + executor OneWay parity with agent-owned command.
+    let h_solo = SvcHarness::new();
+    let params = json!({ "plugin": "demo", "binary": "demo-cli" });
+    let sha = sha256_hex_json(&params);
+    commit_raw_approval(
+        &h_solo.overlay,
+        "human:alice",
+        "approval:cmd:solo-ow",
+        json!({ "command_id": "cmd:solo-ow", "op": OP_PLUGIN_SETUP_INSTALL, "params_sha256": sha }),
+    );
+    h_solo.raw_queue(
+        "agent:peer",
+        "cmd:solo-ow",
+        json!({
+            "op": OP_PLUGIN_SETUP_INSTALL,
+            "door": "one_way",
+            "params": params,
+            "approval": { "approved_by": "human:alice", "approval_ref": "approval:cmd:solo-ow" },
+        }),
+    );
+    h_solo
+        .reg
+        .resolve(OP_PLUGIN_SETUP_INSTALL)
+        .unwrap()
+        .execute(
+            &h_solo.direct_ctx("cmd:solo-ow", OP_PLUGIN_SETUP_INSTALL, DoorClass::OneWay),
+            params,
+        )
+        .await
+        .expect("solo direct one_way");
+    let out = h_solo
+        .exec
+        .process_command("cmd:solo-ow", &h_solo.stop)
+        .await
+        .unwrap();
+    assert!(matches!(out, CommandProcessOutcome::Executed { .. }), "{out:?}");
+}

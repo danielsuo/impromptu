@@ -12,11 +12,30 @@ use crate::view_compiler::{
     validate_ui_document, MountMode, UiDocument, UiNode, UiPatch, UiRoot, ViewCompileOptions,
     UI_DOCUMENT_SCHEMA_VERSION,
 };
+use impromptu_core::agent::model::register_turn_tool;
 use impromptu_core::plugin::is_valid_plugin_ident;
-use impromptu_core::stack::canonical_root_check;
+use impromptu_core::tool::{ContextToolExt, DoorClass, FuncToolExt};
 use impromptu_core::{Context, Func, Output};
-use impromptu_store::{Caller, NodePutReq, RowData, SqlVal, Store, StoreReadResult};
-use impromptu_turn::{ContextToolExt, ContextTurnExt, DoorClass, FuncToolExt};
+use impromptu_core::pkg::runtime::opt_trimmed;
+use impromptu_core::state::{
+    epoch_now_ms, Caller, NodePutReq, RowData, SqlVal, StoreBackend,
+    StoreBackendExt as _, StoreReadResult,
+};
+
+fn canonical_root_check(path: &Path, root: &Path) -> Result<PathBuf, String> {
+    let canon_root = std::fs::canonicalize(root)
+        .map_err(|e| format!("cannot canonicalize asset root '{}': {e}", root.display()))?;
+    let canon_path = std::fs::canonicalize(path)
+        .map_err(|e| format!("cannot canonicalize asset '{}': {e}", path.display()))?;
+    if !canon_path.starts_with(&canon_root) {
+        return Err(format!(
+            "asset '{}' escapes configured root '{}'",
+            path.display(),
+            root.display()
+        ));
+    }
+    Ok(canon_path)
+}
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -215,7 +234,7 @@ fn row_data_to_json(row: RowData) -> Value {
     Value::Object(obj)
 }
 
-pub(crate) fn snapshot_store_sources(store: &Store, verified: &VerifiedViewSpec) -> BTreeMap<String, Vec<Value>> {
+pub(crate) fn snapshot_store_sources(store: &dyn StoreBackend, verified: &VerifiedViewSpec) -> BTreeMap<String, Vec<Value>> {
     let mut out = BTreeMap::new();
     for (name, src) in &verified.spec.sources {
         let Some(ref read) = src.read else {
@@ -372,7 +391,7 @@ fn build_controls_toolbar_node(
 }
 
 struct StageCompileInput<'a> {
-    store: &'a Store,
+    store: &'a dyn StoreBackend,
     session_id: &'a str,
     stage: UiConstructStage,
     title: &'a str,
@@ -631,7 +650,7 @@ fn persist_live_view_spec_to_disk(
 }
 
 /// Durable `ViewClass` + `ViewRevision` + placed `ViewInstance` summary attached to a `stage = "live"`
-/// `ui_construct` session when `plugins/views` graduates the verified `ViewSpec`.
+/// `ui_construct` session when `packages/views` graduates the verified `ViewSpec`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct UiConstructGraduation {
     pub class_id: String,
@@ -648,7 +667,7 @@ pub struct UiConstructGraduation {
     pub disk_mirror_path: Option<String>,
 }
 
-/// Input forwarded to an optional decoupled `plugins/views` graduator on `stage = "live"`.
+/// Input forwarded to an optional decoupled `packages/views` graduator on `stage = "live"`.
 #[derive(Debug, Clone)]
 pub struct UiConstructGraduateInput {
     pub session_id: String,
@@ -695,7 +714,7 @@ pub fn derive_construct_view_slug(view_spec: &Value, session_id: &str) -> String
             let keep = MAX_LEN.saturating_sub(2);
             format!("s-{}", &trimmed[..trimmed.len().min(keep)])
         };
-        (!impromptu_services::blocks::is_proto_segment(&slug)).then_some(slug)
+        (!impromptu_core::pkg::is_proto_segment(&slug)).then_some(slug)
     }
     let raw_id = view_spec.get("id").and_then(Value::as_str).unwrap_or("");
     normalize(raw_id)
@@ -703,260 +722,11 @@ pub fn derive_construct_view_slug(view_spec: &Value, session_id: &str) -> String
         .unwrap_or_else(|| "constructed-view".to_string())
 }
 
-/// Clamps a verified `imp.view@1` `ViewSpec` JSON object to strict read-only Ring 3b/tainted form
-/// (filtering mutating capabilities and stripping non-`read` actions and their atom references).
-pub(crate) fn clamp_view_spec_value_read_only(spec: &Value, mark_tainted: bool) -> Value {
-    let Some(obj) = spec.as_object() else {
-        return spec.clone();
-    };
-    let mut out = obj.clone();
-    if mark_tainted {
-        out.insert("tainted".into(), json!(true));
-    }
-    if let Some(caps) = out.get("capabilities").and_then(Value::as_array) {
-        let clamped: Vec<String> = crate::surface_verify::clamp_capabilities(
-            &caps
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect::<Vec<_>>(),
-            true,
-        )
-        .into_iter()
-        .filter(|c| !c.trim().ends_with(":*"))
-        .collect();
-        out.insert("capabilities".into(), json!(clamped));
-    }
-    let mut kept_actions = BTreeSet::new();
-    if let Some(actions) = out.get_mut("actions").and_then(Value::as_object_mut) {
-        actions.retain(|name, act| {
-            let door = act.get("door").and_then(Value::as_str).unwrap_or("");
-            let cap = act.get("capability").and_then(Value::as_str).unwrap_or("").trim();
-            let keep = door == "read"
-                && !cap.ends_with(":*")
-                && crate::surface_verify::is_read_only_capability(cap)
-                && !crate::surface_verify::is_denied_surface_capability(cap);
-            if keep {
-                kept_actions.insert(name.clone());
-            }
-            keep
-        });
-    }
-    if let Some(atoms) = out.get_mut("atoms").and_then(Value::as_array_mut) {
-        clamp_atoms_read_only(atoms, &kept_actions);
-        if atoms.is_empty() {
-            atoms.push(json!({
-                "kind": "text",
-                "id": "read-only-notice",
-                "variant": "muted",
-                "template": "Read-only view: mutating actions were removed."
-            }));
-        }
-    }
-    Value::Object(out)
-}
-
-pub(crate) fn clamp_atoms_read_only(atoms: &mut Vec<Value>, kept_actions: &BTreeSet<String>) {
-    atoms.retain_mut(|atom| {
-        let Some(aobj) = atom.as_object_mut() else { return true };
-        match aobj.get("kind").and_then(Value::as_str) {
-            Some("button" | "confirm_gate") => {
-                return aobj
-                    .get("action_id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| kept_actions.contains(id));
-            }
-            Some("action_bar") => {
-                let Some(items) = aobj.get_mut("items").and_then(Value::as_array_mut) else {
-                    return false;
-                };
-                items.retain(|it| {
-                    it.get("action_id")
-                        .and_then(Value::as_str)
-                        .is_some_and(|id| kept_actions.contains(id))
-                });
-                return !items.is_empty();
-            }
-            Some("section") => {
-                let Some(kids) = aobj.get_mut("atoms").and_then(Value::as_array_mut) else {
-                    return false;
-                };
-                clamp_atoms_read_only(kids, kept_actions);
-                return !kids.is_empty();
-            }
-            Some("tabs") => {
-                let Some(tabs) = aobj.get_mut("tabs").and_then(Value::as_array_mut) else {
-                    return false;
-                };
-                tabs.retain_mut(|t| {
-                    let Some(kids) = t.get_mut("atoms").and_then(Value::as_array_mut) else {
-                        return false;
-                    };
-                    clamp_atoms_read_only(kids, kept_actions);
-                    !kids.is_empty()
-                });
-                if tabs.is_empty() {
-                    return false;
-                }
-                let first = tabs[0].get("id").and_then(Value::as_str).map(str::to_string);
-                let ids: BTreeSet<String> = tabs
-                    .iter()
-                    .filter_map(|t| t.get("id").and_then(Value::as_str).map(str::to_string))
-                    .collect();
-                if aobj.get("default_tab").and_then(Value::as_str).is_some_and(|d| !ids.contains(d)) {
-                    if let Some(f) = first { aobj.insert("default_tab".into(), json!(f)); }
-                }
-                return true;
-            }
-            _ => {}
-        }
-        if let Some(ra) = aobj.get_mut("row_actions").and_then(Value::as_array_mut) {
-            ra.retain(|v| v.as_str().is_some_and(|id| kept_actions.contains(id)));
-        }
-        if aobj.get("move_action").and_then(Value::as_str).is_some_and(|id| !kept_actions.contains(id)) {
-            aobj.remove("move_action");
-        }
-        true
-    });
-}
-
-/// Captures the graduation input for a `stage = "live"` snapshot (if applicable) without
-/// depending on `impromptu_views`.
-pub(crate) fn extract_live_graduation_input(
-    store: &Store,
-    result: &Value,
-) -> Option<UiConstructGraduateInput> {
-    let snap = result.get("snapshot")?.as_object()?;
-    if snap.get("stage").and_then(Value::as_str) != Some("live") {
-        return None;
-    }
-    let session_id = snap.get("session_id")?.as_str()?.to_string();
-    let title = snap
-        .get("title")
-        .and_then(Value::as_str)
-        .unwrap_or("Constructing View")
-        .to_string();
-    let status_text = snap
-        .get("status_text")
-        .and_then(Value::as_str)
-        .unwrap_or("Live")
-        .to_string();
-    let target = snap
-        .get("target")
-        .and_then(|v| serde_json::from_value::<UiConstructTarget>(v.clone()).ok())
-        .unwrap_or_default();
-    let view_spec = snap.get("view_spec")?.clone();
-    let tainted = crate::surface_verify::detect_surface_tainted(&view_spec)
-        || result
-            .pointer("/snapshot/ui_document/capabilities/tainted")
-            .and_then(Value::as_bool)
-            == Some(true);
-    let slug = derive_construct_view_slug(&view_spec, &session_id);
-    let prev = store
-        .node_get(&session_id)
-        .ok()
-        .flatten()
-        .filter(|n| n.has_tag(UI_CONSTRUCT_NODE_KIND));
-    let previous_class_id = prev
-        .as_ref()
-        .and_then(|n| n.body.pointer("/graduated_view/class_id"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let previous_instance_id = prev
-        .as_ref()
-        .and_then(|n| n.body.pointer("/graduated_view/instance_id"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    Some(UiConstructGraduateInput {
-        session_id,
-        slug,
-        title,
-        status_text,
-        target,
-        view_spec,
-        tainted,
-        previous_class_id,
-        previous_instance_id,
-    })
-}
-
-/// Persists `graduated_view` (and synced mirror metadata) back onto the `ui_construction` node and
-/// response object without emitting an extra `ui.construct` SSE stage transition.
-pub(crate) fn attach_graduation_to_construct_result(
-    store: &Store,
-    caller: &Caller,
-    ui_dir: Option<&Path>,
-    result: &mut Value,
-    grad: &UiConstructGraduation,
-) -> Result<(), String> {
-    let grad_val = serde_json::to_value(grad)
-        .map_err(|e| format!("failed to serialize graduated_view: {e}"))?;
-    let mirror_abs = match (ui_dir, grad.disk_mirror_path.as_deref()) {
-        (Some(dir), Some(rel)) if !grad.tainted => dir.canonicalize().ok().and_then(|root| {
-            canonical_root_check(&root.join(rel), &root)
-                .ok()
-                .filter(|p| p.is_file())
-                .map(|p| p.display().to_string())
-        }),
-        _ => None,
-    };
-    let session_id = result
-        .get("session_id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "missing session_id in ui_construct result".to_string())?
-        .to_string();
-    if let Some(existing) = store
-        .node_get(&session_id)
-        .map_err(|e| e.to_string())?
-        .filter(|n| n.has_tag(UI_CONSTRUCT_NODE_KIND))
-    {
-        let mut body = existing.body;
-        if let Some(obj) = body.as_object_mut() {
-            obj.insert("graduated_view".into(), grad_val.clone());
-            obj.insert("view_class_id".into(), json!(grad.class_id));
-            obj.insert("view_instance_id".into(), json!(grad.instance_id));
-            if grad.tainted {
-                obj.remove("saved_path");
-                obj.remove("saved_widget_kind");
-            } else if let Some(ref abs) = mirror_abs {
-                obj.insert("saved_path".into(), json!(abs));
-                obj.insert("saved_widget_kind".into(), json!(grad.slug));
-            }
-        }
-        let updated = store.node_put(
-            caller,
-            NodePutReq {
-                id: Some(session_id),
-                tags: vec![UI_CONSTRUCT_NODE_KIND.into()],
-                body: body.clone(),
-                expected_version: Some(existing.version),
-            },
-        )?;
-        if let Some(robj) = result.as_object_mut() {
-            robj.insert("version".into(), json!(updated.version));
-            robj.insert("snapshot".into(), body);
-        }
-    }
-    if let Some(robj) = result.as_object_mut() {
-        robj.insert("graduated_view".into(), grad_val);
-        robj.insert("view_class_id".into(), json!(grad.class_id));
-        robj.insert("view_instance_id".into(), json!(grad.instance_id));
-        if grad.tainted {
-            robj.remove("saved_path");
-            robj.remove("saved_widget_kind");
-        } else if let Some(abs) = mirror_abs {
-            robj.insert("saved_path".into(), json!(abs));
-            robj.insert("saved_widget_kind".into(), json!(grad.slug));
-            robj.remove("save_error");
-        }
-    }
-    Ok(())
-}
 
 /// Applies one `ui_construct` stage transition to `store`, persisting the durable snapshot node
 /// and emitting the real-time `ui.construct` Store event pushed over `/api/events`.
 pub fn apply_ui_construct(
-    store: &Store,
+    store: &dyn StoreBackend,
     caller: &Caller,
     args: UiConstructArgs,
 ) -> Result<Value, String> {
@@ -967,12 +737,12 @@ pub fn apply_ui_construct(
 /// resolved `ui_dir`, also atomically saves the verified `ViewSpec` to
 /// `<ui_dir>/widgets/<id>.view.json` so it is durable on disk and auto-discovered as a local widget.
 pub fn apply_ui_construct_with_ui_dir(
-    store: &Store,
+    store: &dyn StoreBackend,
     caller: &Caller,
     args: UiConstructArgs,
     ui_dir: Option<&Path>,
 ) -> Result<Value, String> {
-    let now = store.now_ms();
+    let now = epoch_now_ms();
     let session_id = match args.session_id.as_deref() {
         Some(raw) if !raw.trim().is_empty() => validate_session_id(raw)?,
         _ => format!("ui-build-{now}"),
@@ -1283,74 +1053,9 @@ pub fn ui_construct_tool_spec() -> Value {
     })
 }
 
-/// HTTP handler for `POST /api/ui/construct` (with `DeviceScope::Owner` / `MultiUser` caller
-/// scoping and decoupled `plugins/views` auto-graduation on `stage = "live"`).
-pub(crate) async fn handle_post_ui_construct(
-    axum::extract::State(s): axum::extract::State<crate::server::AppState>,
-    headers: axum::http::HeaderMap,
-    auth: Option<axum::Extension<crate::auth::AuthContext>>,
-    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
-    b: axum::body::Bytes,
-) -> Result<axum::response::Response, crate::server::ApiErr> {
-    use axum::http::StatusCode;
-    use crate::server::ApiErr;
-    let caller = crate::views_rpc::resolve_ui_construct_caller(
-        s.cfg.config_path.as_deref(),
-        &headers,
-        auth.as_ref().map(|e| &e.0),
-    )?;
-    let untrusted = crate::auth::is_http_untrusted(&headers);
-    let mut val: Value = crate::server::parse_req_json(&b, "ui_construct")?;
-    let sid = crate::multistore::extract_and_strip_store_id(&q, &mut val)?;
-    let req: UiConstructArgs = serde_json::from_value(val)
-        .map_err(|e| ApiErr::bad(format!("invalid ui_construct JSON: {e}")))?;
-    let is_live = req.stage == UiConstructStage::Live;
-    let target = crate::multistore::resolve_target_store(&s, sid.as_deref())?;
-    let views_cfg = if is_live {
-        crate::views_rpc::load_views_config(&s, &target).await.ok().flatten()
-    } else {
-        None
-    };
-    let views_ui_dir = views_cfg.as_ref().and_then(|c| c.ui_dir.clone());
-    let cfg = s.cfg.clone();
-    let caller_for_apply = caller.clone();
-    let store_for_apply = target.store.clone();
-    let (mut out, ui_dir) = crate::server::blocking(move || {
-        if is_live || untrusted {
-            crate::api::require_ui_roster_admin(&cfg, &store_for_apply, untrusted, &caller_for_apply)?;
-        }
-        let ui_dir = views_ui_dir.or_else(|| ui_assets_dir_for_config(cfg.config_path.as_deref()));
-        let out = apply_ui_construct_with_ui_dir(
-            &store_for_apply,
-            &caller_for_apply,
-            req,
-            ui_dir.as_deref(),
-        )
-        .map_err(|e| ApiErr(StatusCode::BAD_REQUEST, e))?;
-        Ok::<_, ApiErr>((out, ui_dir))
-    })
-    .await?;
-    if is_live {
-        if let Some(vcfg) = views_cfg {
-            crate::views_rpc::maybe_graduate_http_ui_construct(
-                &s,
-                &target,
-                &vcfg,
-                &caller,
-                ui_dir.as_deref(),
-                &mut out,
-            )
-            .await;
-        }
-        s.read_cache.invalidate_catalog();
-    } else {
-        s.read_cache.invalidate_state();
-    }
-    Ok(crate::server::json_ok(StatusCode::OK, out))
-}
 
 /// Registers the `ui_construct` tool on an agent `Context`, backed by the shared Store.
-pub fn register_ui_construct_tool(ctx: &mut Context, store: Arc<Store>) {
+pub fn register_ui_construct_tool(ctx: &mut Context, store: Arc<dyn StoreBackend>) {
     register_ui_construct_tool_with_ui_dir(ctx, store, None);
 }
 
@@ -1358,7 +1063,7 @@ pub fn register_ui_construct_tool(ctx: &mut Context, store: Arc<Store>) {
 /// `ViewSpec` documents under `<ui_dir>/widgets/<id>.view.json` when `ui_dir` is provided.
 pub fn register_ui_construct_tool_with_ui_dir(
     ctx: &mut Context,
-    store: Arc<Store>,
+    store: Arc<dyn StoreBackend>,
     ui_dir: Option<PathBuf>,
 ) {
     let cur_tr = ctx.trusted();
@@ -1370,43 +1075,44 @@ pub fn register_ui_construct_tool_with_ui_dir(
         .filter(|s| !s.is_empty())
         .unwrap_or("agent")
         .to_string();
-    let cfg_path = cur_tr
-        .get("config_path")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            ui_dir
-                .as_deref()
-                .and_then(Path::parent)
-                .map(|p| p.join("config.toml"))
-                .filter(|p| p.is_file())
-        });
-    ctx.tool(
+    register_turn_tool(
+        ctx,
         Func::tool(ui_construct_tool_spec(), move |input| {
             let store = store.clone();
             let actor = default_actor.clone();
             let ui_dir = ui_dir.clone();
-            let cfg_path = cfg_path.clone();
             async move {
                 let args: UiConstructArgs = input
                     .parse()
                     .map_err(|e| format!("Invalid arguments for '{UI_CONSTRUCT_TOOL_NAME}': {e}"))?;
-                let is_live = args.stage == UiConstructStage::Live;
-                let caller = Caller::new(actor);
-                let mut out =
-                    apply_ui_construct_with_ui_dir(&store, &caller, args, ui_dir.as_deref())?;
-                if is_live {
-                    crate::views_rpc::maybe_graduate_tool_ui_construct(
-                        store,
-                        caller,
-                        cfg_path,
-                        ui_dir,
-                        &mut out,
-                    )
-                    .await;
-                }
+                // Prefer the calling context's own `AttachedBackend` so forked `inproc://`
+                // children commit as their own principal instead of escalating to the parent.
+                let ctx_attached =
+                    input.ctx.as_deref().and_then(crate::resolve_ctx_attached_backend);
+                let eff_store: Arc<dyn StoreBackend> = ctx_attached
+                    .as_ref()
+                    .map(|a| Arc::clone(&a.backend))
+                    .unwrap_or(store);
+                let eff_actor = ctx_attached
+                    .as_ref()
+                    .and_then(|a| opt_trimmed(a.principal.as_deref()))
+                    .or_else(|| {
+                        input.ctx.as_ref().and_then(|c| {
+                            let tr = c.trusted();
+                            tr.get("spawn_id")
+                                .or_else(|| tr.get("principal"))
+                                .and_then(Value::as_str)
+                                .and_then(|s| opt_trimmed(Some(s)))
+                        })
+                    })
+                    .unwrap_or(actor);
+                let caller = Caller::new(eff_actor);
+                let out = apply_ui_construct_with_ui_dir(
+                    eff_store.as_ref(),
+                    &caller,
+                    args,
+                    ui_dir.as_deref(),
+                )?;
                 Ok(Output::text(out.to_string()))
             }
         })
@@ -1418,7 +1124,7 @@ pub fn register_ui_construct_tool_with_ui_dir(
 mod tests {
     use super::*;
 
-    fn open_tmp_store() -> Store {
+    fn open_tmp_store() -> impromptu_store::Store {
         impromptu_store::in_memory_store()
     }
 
@@ -1876,5 +1582,53 @@ mod tests {
             all_sub.try_recv().is_some(),
             "subscribe_all() (UI SSE) must still receive ui.construct events"
         );
+    }
+
+    #[test]
+    fn register_ui_construct_tool_is_idempotent_and_syncs_turn_state() {
+        let store: Arc<dyn StoreBackend> = Arc::clone(open_tmp_store().backend());
+        let mut ctx = Context::default();
+        register_ui_construct_tool(&mut ctx, Arc::clone(&store));
+        register_ui_construct_tool(&mut ctx, store);
+
+        assert_eq!(
+            ctx.funcs.iter().filter(|f| f.is_tool() && f.name == UI_CONSTRUCT_TOOL_NAME).count(),
+            1,
+            "re-registering ui_construct must replace rather than duplicate the tool Func"
+        );
+        let turn_state = impromptu_core::agent::model::read_turn_state(&ctx);
+        assert_eq!(
+            turn_state
+                .tool_specs
+                .iter()
+                .filter(|s| s["name"].as_str() == Some(UI_CONSTRUCT_TOOL_NAME))
+                .count(),
+            1,
+            "TurnState::tool_specs must contain exactly one ui_construct entry"
+        );
+        let auth_state = ctx.tool_auth_state();
+        assert_eq!(
+            auth_state
+                .tool_specs
+                .iter()
+                .filter(|s| s["name"].as_str() == Some(UI_CONSTRUCT_TOOL_NAME))
+                .count(),
+            1,
+            "ToolAuthState::tool_specs must contain exactly one ui_construct entry"
+        );
+        let snapshot = ctx
+            .extensions
+            .get::<impromptu_core::agent::model::TurnTranscriptSnapshot>()
+            .expect("TurnTranscriptSnapshot synchronized");
+        assert_eq!(
+            snapshot
+                .tool_specs
+                .iter()
+                .filter(|s| s["name"].as_str() == Some(UI_CONSTRUCT_TOOL_NAME))
+                .count(),
+            1,
+            "TurnTranscriptSnapshot::tool_specs must contain exactly one ui_construct entry"
+        );
+        assert_eq!(ctx.tool_doors().get(UI_CONSTRUCT_TOOL_NAME), Some(&DoorClass::TwoWay));
     }
 }

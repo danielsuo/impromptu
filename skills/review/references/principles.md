@@ -115,10 +115,10 @@ finding must cite at least one `[Principle: <slug>]` from the 24 slugs below.
     `.unwrap_or_default()` swallowing config/file parse errors; secrets or
     `Authorization:` tokens passed in subprocess `argv`; business logic
     entangled with I/O or HTTP frameworks; Store contract or single-backend
-    edits (`plugins/store/`, `plugins/postgres_store/`, or any
+    edits (`packages/store/`, `packages/postgres_store/`, or any
     `[contracts] store = 1` plugin) that skip bidirectional propagation across
     `StoreBackend`, `store/*` RPC/auth, shared conformance, and sibling
-    backends (audit against `plugins/store/skills/store/SKILL.md`).
+    backends (audit against `packages/store/skills/store/SKILL.md`).
 -   **Diagnostic test**: *"Is this data crossing a trust boundary right now? Do
     config/boundary failures fail loudly and keep secrets out of `argv`?"*
 

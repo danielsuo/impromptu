@@ -341,7 +341,7 @@ fn packs_all_workspace_plugin_ui_dirs_when_present() {
         return;
     };
     let root = std::path::PathBuf::from(root);
-    let plugins_dir = root.join("plugins");
+    let plugins_dir = root.join("packages");
     let mut entries: Vec<_> = std::fs::read_dir(&plugins_dir)
         .expect("read plugins")
         .flatten()

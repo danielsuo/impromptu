@@ -901,7 +901,13 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
           ),
         );
       }
-      if (handshake.auth_modes.includes('oidc') && compatibility.status === 'compatible') {
+      if (
+        handshake.auth_modes.includes('oidc') &&
+        handshake.oidc !== null &&
+        (typeof handshake.oidc['authorization_endpoint'] === 'string' ||
+          typeof handshake.oidc['start_endpoint'] === 'string') &&
+        compatibility.status === 'compatible'
+      ) {
         const ssoRow = el(doc, 'div', 'imp-za-btn-row');
         ssoRow.appendChild(
           button(
@@ -1393,6 +1399,15 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
         size: 'sm',
       }),
     );
+    if (inst.principal) {
+      badges.appendChild(badge(doc, inst.principal, 'neutral', { size: 'sm' }));
+    }
+    const sharedSpaceCount = inst.spaces?.filter((sp) => sp.is_shared).length ?? 0;
+    if (sharedSpaceCount > 0) {
+      badges.appendChild(
+        badge(doc, `${sharedSpaceCount} shared`, 'info', { size: 'sm', className: 'imp-za-tabular' }),
+      );
+    }
     const pushModes = supportedPushModes(inst);
     if (pushModes.length > 0) {
       badges.appendChild(
@@ -1466,6 +1481,33 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
         );
       }
       entry.appendChild(sub);
+    }
+
+    if (inst.linked_workbenches && inst.linked_workbenches.length > 0) {
+      const linksRow = el(doc, 'div', 'imp-za-btn-row');
+      linksRow.dataset['testid'] = `linked-workbenches-${inst.pairing_id}`;
+      for (const wb of inst.linked_workbenches) {
+        const pairedId = wb.paired_pairing_id ?? null;
+        linksRow.appendChild(
+          button(
+            doc,
+            pairedId ? wb.label : `Pair ${wb.label}`,
+            () => {
+              if (pairedId) {
+                void controller.openInstance(pairedId);
+              } else {
+                controller.showAddServer({ url: wb.url });
+              }
+            },
+            {
+              variant: 'ghost',
+              leadingIcon: 'external-link',
+              testId: `linked-wb-${inst.pairing_id}-${wb.id}`,
+            },
+          ),
+        );
+      }
+      entry.appendChild(linksRow);
     }
 
     return entry;

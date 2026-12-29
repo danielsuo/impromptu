@@ -1,0 +1,144 @@
+name = "tape"
+version = "0.1.0"
+rpc_version = 1
+cmd = ["impromptu-tape"]
+handshake = true
+handshake_timeout_ms = 15000
+consumes = [
+  "app.start",
+  "turn.start",
+  "step.start",
+  "model.thought",
+  "model.chunk",
+  "step.done",
+  "tool.call",
+  "tool.done",
+  "turn.done",
+  "compaction.done",
+  "app.shutdown",
+  "trace.*",
+]
+
+[config_schema]
+type = "object"
+additionalProperties = false
+"x-section" = "tape"
+"x-category" = "plugins"
+"x-title" = "Tape Retention"
+"x-description" = "Trajectory recording retention window and disk storage caps."
+
+[config_schema.properties]
+max_age_secs = { type = "integer", minimum = 0, default = 604800, title = "Max retention age (s)", description = "Maximum age in seconds for retained tape trajectories (default 7 days).", "x-reload" = "hot" }
+max_trajectories_bytes = { type = "integer", minimum = 0, default = 536870912, title = "Max trajectories size (bytes)", description = "Disk budget in bytes for stored trajectory logs (default 512 MiB).", "x-reload" = "hot" }
+max_blobs_bytes = { type = "integer", minimum = 0, default = 536870912, title = "Max blobs size (bytes)", description = "Disk budget in bytes for tape blob artifacts (default 512 MiB).", "x-reload" = "hot" }
+prune_on_start = { type = "boolean", default = true, title = "Prune on startup", description = "Prune expired or over-budget tape files on startup.", "x-reload" = "restart" }
+
+[[callbacks]]
+pattern = "app.start"
+mode = "blocking"
+state = "own"
+delivery = "reliable"
+priority = 2147483646
+
+[[callbacks]]
+pattern = "turn.start"
+mode = "blocking"
+state = "delta"
+delivery = "reliable"
+priority = 2147483646
+
+[[callbacks]]
+pattern = "step.start"
+mode = "async"
+state = "none"
+delivery = "reliable"
+priority = 2147483646
+
+[[callbacks]]
+pattern = "model.thought"
+mode = "async"
+state = "none"
+delivery = "reliable"
+priority = 2147483646
+
+[[callbacks]]
+pattern = "model.chunk"
+mode = "async"
+state = "none"
+delivery = "reliable"
+priority = 2147483646
+
+[[callbacks]]
+pattern = "step.done"
+mode = "async"
+state = "none"
+delivery = "reliable"
+priority = 2147483646
+
+[[callbacks]]
+pattern = "tool.call"
+mode = "async"
+state = "none"
+delivery = "reliable"
+priority = 2147483646
+
+[[callbacks]]
+pattern = "tool.done"
+mode = "async"
+state = "none"
+delivery = "reliable"
+priority = 2147483646
+
+[[callbacks]]
+pattern = "trace.*"
+mode = "async"
+state = "delta"
+delivery = "reliable"
+priority = 2147483646
+
+[[callbacks]]
+pattern = "turn.done"
+mode = "blocking"
+state = "delta"
+delivery = "reliable"
+priority = 2147483646
+
+[[callbacks]]
+pattern = "compaction.done"
+mode = "async"
+state = "none"
+delivery = "reliable"
+priority = 2147483646
+
+[[callbacks]]
+pattern = "app.shutdown"
+mode = "blocking"
+state = "none"
+delivery = "reliable"
+priority = 2147483646
+
+[capabilities]
+allow = ["events.blocking", "events.async", "events.observe"]
+allow_in_subagent = true
+
+[[groups]]
+name = "tape"
+scope = "agent"
+kind = "capability"
+default_enabled = true
+on = [
+  "app.start",
+  "turn.start",
+  "step.start",
+  "model.thought",
+  "model.chunk",
+  "step.done",
+  "tool.call",
+  "tool.done",
+  "turn.done",
+  "compaction.done",
+  "app.shutdown",
+  "trace.*",
+]
+state_reads = ["tape"]
+state_writes = ["tape"]

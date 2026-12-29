@@ -13,7 +13,7 @@ fn test_spec(name: &str) -> PluginSpec {
 
 fn store_wire_with(store: impromptu_store::Store) -> StoreWireResult {
     StoreWireResult {
-        store: Some(store),
+        store: Some(crate::swarm_store_host::wrap_host_swarm_store(store)),
         stores: vec![],
         resolved_store_path: None,
         store_socket: None,
@@ -238,7 +238,7 @@ async fn r1_p2_wire_supervisor_loads_spawn_limits_and_propagates_invalid_toml() 
     )
     .expect("open memory store via RPC");
     let w = StoreWireResult {
-        store: Some(store),
+        store: Some(crate::swarm_store_host::wrap_host_swarm_store(store)),
         stores: vec![],
         resolved_store_path: None,
         store_socket: None,
@@ -336,7 +336,7 @@ owners = ["human:alice"]
 
     let store = impromptu_store::in_memory_store();
     let w = StoreWireResult {
-        store: Some(store.clone()),
+        store: Some(crate::swarm_store_host::wrap_host_swarm_store(store.clone())),
         stores: vec![],
         resolved_store_path: None,
         store_socket: None,
@@ -369,8 +369,8 @@ owners = ["human:alice"]
     handle.sync_context(&ctx);
     let control_auth =
         crate::wiring::store_swarm::build_control_authorizer(Some(&cfg_p), store.clone()).unwrap();
-    let bridge = impromptu_swarm::ActorBridge::new(impromptu_swarm::ActorBridgeConfig {
-        store: store.clone(),
+    let bridge = impromptu_swarm::ActorBridge::new(impromptu_swarm::ActorBridgeConfig { store_host: Some(crate::default_swarm_store_host()),
+        store: crate::swarm_store_host::wrap_host_swarm_store(store.clone()),
         extra_stores: vec![],
         spawn: handle.clone(),
         default_model: Some("m1".into()),
@@ -488,7 +488,7 @@ async fn wire_agent_supervisor_gates_task_dispatcher_strictly_on_is_lead_and_per
     for (principal, role) in [("reviewer", "reviewer"), ("worker1", "worker"), ("chat", "chat")] {
         let mut ctx = Context::default();
         let w = StoreWireResult {
-            store: Some(store.clone()),
+            store: Some(crate::swarm_store_host::wrap_host_swarm_store(store.clone())),
             stores: vec![],
             resolved_store_path: None,
             store_socket: None,
@@ -522,7 +522,7 @@ async fn wire_agent_supervisor_gates_task_dispatcher_strictly_on_is_lead_and_per
     {
         let mut ctx = Context::default();
         let w = StoreWireResult {
-            store: Some(store.clone()),
+            store: Some(crate::swarm_store_host::wrap_host_swarm_store(store.clone())),
             stores: vec![],
             resolved_store_path: None,
             store_socket: None,
@@ -555,7 +555,7 @@ async fn wire_agent_supervisor_gates_task_dispatcher_strictly_on_is_lead_and_per
     {
         let mut ctx = Context::default();
         let w = StoreWireResult {
-            store: Some(store.clone()),
+            store: Some(crate::swarm_store_host::wrap_host_swarm_store(store.clone())),
             stores: vec![],
             resolved_store_path: None,
             store_socket: None,
@@ -626,7 +626,7 @@ hosts = [{ id = "local", uri = "proc://" }]
     // Invalid `[swarm.watchdog]` fails strictly.
     let mut bad_ctx = Context::default();
     let lead_w = StoreWireResult {
-        store: Some(store.clone()),
+        store: Some(crate::swarm_store_host::wrap_host_swarm_store(store.clone())),
         effective_principal: Some("lead".into()),
         resolved_role: Some("lead".into()),
         ..Default::default()
@@ -690,7 +690,7 @@ hosts = [{ id = "local", uri = "proc://" }]
         wire_agent_supervisor(&mut ctx_os, &oneshot_cli, Some(&cfg_p), &lead_w, true, None).unwrap();
         let mut ctx_w1 = Context::default();
         let w1 = StoreWireResult {
-            store: Some(store.clone()),
+            store: Some(crate::swarm_store_host::wrap_host_swarm_store(store.clone())),
             effective_principal: Some("w1".into()),
             resolved_role: Some("worker".into()),
             ..Default::default()
@@ -1189,6 +1189,8 @@ impl impromptu_turn::Model for SlowToolModel {
     }
 }
 
+type CommitOkHook = Box<dyn FnMut(&impromptu_store::MemoryBackend) + Send>;
+
 struct ControlledStoreBackend {
     inner: impromptu_store::MemoryBackend,
     clock_ms: Option<std::sync::Arc<std::sync::atomic::AtomicI64>>,
@@ -1200,6 +1202,10 @@ struct ControlledStoreBackend {
     commit_entered: std::sync::Arc<std::sync::atomic::AtomicBool>,
     commit_finished: std::sync::Arc<std::sync::atomic::AtomicBool>,
     commit_release: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    head_seq_commits_seen: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
+    subscribe_all_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    events_since_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    on_commit_ok: std::sync::Arc<std::sync::Mutex<Option<CommitOkHook>>>,
 }
 
 impl ControlledStoreBackend {
@@ -1217,6 +1223,10 @@ impl ControlledStoreBackend {
             commit_entered: Arc::new(AtomicBool::new(false)),
             commit_finished: Arc::new(AtomicBool::new(false)),
             commit_release: Arc::new((Mutex::new(false), Condvar::new())),
+            head_seq_commits_seen: Arc::new(Mutex::new(Vec::new())),
+            subscribe_all_count: Arc::new(AtomicUsize::new(0)),
+            events_since_count: Arc::new(AtomicUsize::new(0)),
+            on_commit_ok: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -1248,6 +1258,9 @@ impl impromptu_store::StoreBackend for ControlledStoreBackend {
         let res = self.inner.commit(preconditions, ops);
         if res.is_ok() {
             self.commit_count.fetch_add(1, Ordering::AcqRel);
+            if let Some(mut cb) = self.on_commit_ok.lock().unwrap().take() {
+                cb(&self.inner);
+            }
         }
         if gated {
             self.commit_finished.store(true, Ordering::Release);
@@ -1264,6 +1277,18 @@ impl impromptu_store::StoreBackend for ControlledStoreBackend {
             self.failed_ops.fetch_add(1, Ordering::AcqRel);
             return Err("transient read rpc failure".into());
         }
+        match &req {
+            impromptu_store::StoreRead::HeadSeq => {
+                self.head_seq_commits_seen
+                    .lock()
+                    .unwrap()
+                    .push(self.commit_count.load(Ordering::Acquire));
+            }
+            impromptu_store::StoreRead::EventsSince { .. } => {
+                self.events_since_count.fetch_add(1, Ordering::AcqRel);
+            }
+            _ => {}
+        }
         self.inner.read(req)
     }
 
@@ -1275,6 +1300,7 @@ impl impromptu_store::StoreBackend for ControlledStoreBackend {
     }
 
     fn subscribe_all(&self) -> impromptu_store::StoreSubscription {
+        self.subscribe_all_count.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.inner.subscribe_all()
     }
 
@@ -1342,7 +1368,7 @@ async fn run_heartbeat_skips_unwired_ephemeral_watched_and_non_prompt_runs() {
         StoreWiringOpts {
             principal: Some("w1"),
             role: Some("worker"),
-            ephemeral_when_unconfigured: Some(impromptu_store::EphemeralStoreMode::Memory),
+            ephemeral_when_unconfigured: Some(impromptu_swarm::EphemeralStoreMode::Memory),
             ..Default::default()
         },
     )
@@ -1359,10 +1385,10 @@ async fn run_heartbeat_skips_unwired_ephemeral_watched_and_non_prompt_runs() {
     assert!(start_run_heartbeat(&run_p, &mut ctx, &watched).is_none());
 
     let watched_multi = StoreWireResult {
-        store: Some(st.clone()),
+        store: Some(crate::swarm_store_host::wrap_host_swarm_store(st.clone())),
         stores: vec![WiredStore {
             alias: "default".into(),
-            store: st.clone(),
+            store: crate::swarm_store_host::wrap_host_swarm_store(st.clone()),
             path: Some(PathBuf::from("/tmp/a.db")),
             principal: Some("w1".into()),
             role: Some("worker".into()),
@@ -1417,11 +1443,11 @@ async fn run_heartbeat_skips_unwired_ephemeral_watched_and_non_prompt_runs() {
     tokio::time::sleep(Duration::from_millis(5)).await;
 
     let mixed_w = StoreWireResult {
-        store: Some(primary.clone()),
+        store: Some(crate::swarm_store_host::wrap_host_swarm_store(primary.clone())),
         stores: vec![
             WiredStore {
                 alias: "primary".into(),
-                store: primary.clone(),
+                store: crate::swarm_store_host::wrap_host_swarm_store(primary.clone()),
                 path: Some(PathBuf::from("/tmp/p.db")),
                 principal: Some("w-multi".into()),
                 role: Some("worker".into()),
@@ -1430,7 +1456,7 @@ async fn run_heartbeat_skips_unwired_ephemeral_watched_and_non_prompt_runs() {
             },
             WiredStore {
                 alias: "secondary".into(),
-                store: secondary.clone(),
+                store: crate::swarm_store_host::wrap_host_swarm_store(secondary.clone()),
                 path: Some(PathBuf::from("/tmp/s.db")),
                 principal: Some("agent:w-multi".into()),
                 role: Some("worker".into()),
@@ -1553,19 +1579,19 @@ async fn run_heartbeat_refreshes_during_slow_tool_turn_and_stops_cleanly_on_exit
         .expect("slow_work tool should start")
         .unwrap();
 
-    let a0 = wait_for_actor(&store, "w-proc", Duration::from_secs(2), |a| {
+    let a0 = wait_for_actor(&crate::swarm_store_host::recover_host_swarm_store(&store), "w-proc", Duration::from_secs(2), |a| {
         a.is_turn_active() && !a.offline && a.heartbeat_ms.is_some()
     })
     .await;
     let hb0 = a0.heartbeat_ms.unwrap();
 
     // Heartbeat must advance across multiple ticks while the tool call stays blocked.
-    let a1 = wait_for_actor(&store, "w-proc", Duration::from_secs(2), |a| {
+    let a1 = wait_for_actor(&crate::swarm_store_host::recover_host_swarm_store(&store), "w-proc", Duration::from_secs(2), |a| {
         a.heartbeat_ms.is_some_and(|h| h > hb0)
     })
     .await;
     let hb1 = a1.heartbeat_ms.unwrap();
-    let a2 = wait_for_actor(&store, "w-proc", Duration::from_secs(2), |a| {
+    let a2 = wait_for_actor(&crate::swarm_store_host::recover_host_swarm_store(&store), "w-proc", Duration::from_secs(2), |a| {
         a.heartbeat_ms.is_some_and(|h| h > hb1)
     })
     .await;
@@ -1580,7 +1606,7 @@ async fn run_heartbeat_refreshes_during_slow_tool_turn_and_stops_cleanly_on_exit
     // A stale `offline` tag applied mid-turn is cleared on the next heartbeat tick.
     let st_tag = store.clone();
     tokio::task::spawn_blocking(move || {
-        st_tag
+        crate::swarm_store_host::recover_host_swarm_store(&st_tag)
             .commit_as(
                 &Caller::raw("agent:w-proc"),
                 &[],
@@ -1594,7 +1620,7 @@ async fn run_heartbeat_refreshes_during_slow_tool_turn_and_stops_cleanly_on_exit
     })
     .await
     .unwrap();
-    let recovered = wait_for_actor(&store, "w-proc", Duration::from_secs(2), |a| {
+    let recovered = wait_for_actor(&crate::swarm_store_host::recover_host_swarm_store(&store), "w-proc", Duration::from_secs(2), |a| {
         !a.offline && a.heartbeat_ms.is_some_and(|h| h > hb2)
     })
     .await;
@@ -1611,7 +1637,7 @@ async fn run_heartbeat_refreshes_during_slow_tool_turn_and_stops_cleanly_on_exit
         .expect("run -p should succeed");
 
     assert!(hb.is_stopped(), "app.shutdown hook must stop heartbeat before run -p returns");
-    let exited = wait_for_actor(&store, "w-proc", Duration::from_secs(2), |a| a.offline).await;
+    let exited = wait_for_actor(&crate::swarm_store_host::recover_host_swarm_store(&store), "w-proc", Duration::from_secs(2), |a| a.offline).await;
     assert!(!exited.is_turn_active());
     let (online_after, _, _, exit_ui) = actor_to_ui_json(&exited, 120, exited.updated_at);
     assert!(!online_after);
@@ -1621,7 +1647,7 @@ async fn run_heartbeat_refreshes_during_slow_tool_turn_and_stops_cleanly_on_exit
     // No post-exit heartbeat ticks may bump version or resurrect the offline actor.
     tokio::time::sleep(interval * 5).await;
     let st_chk = store.clone();
-    let settled = tokio::task::spawn_blocking(move || impromptu_swarm::actor_get(&st_chk, "w-proc"))
+    let settled = tokio::task::spawn_blocking(move || impromptu_swarm::actor_get(st_chk.as_ref(), "w-proc"))
         .await
         .unwrap()
         .unwrap()
@@ -1947,7 +1973,7 @@ deny = ["run_shell_command"]
         principal: Some("cos"),
         role: Some("cos"),
         auto_shared_store: false,
-        ephemeral_when_unconfigured: Some(impromptu_store::EphemeralStoreMode::Memory),
+        ephemeral_when_unconfigured: Some(impromptu_swarm::EphemeralStoreMode::Memory),
         ..Default::default()
     };
     let wire =
@@ -2052,7 +2078,7 @@ min_confidence = 0.85
     ctx.install(&base_policy).unwrap();
 
     let w = StoreWireResult {
-        store: Some(store.clone()),
+        store: Some(crate::swarm_store_host::wrap_host_swarm_store(store.clone())),
         resolved_store_path: None,
         effective_principal: Some("worker1".into()),
         resolved_role: Some("worker".into()),
@@ -2118,4 +2144,386 @@ min_confidence = 0.85
     let events = store.events_since(0, Some(50)).unwrap();
     assert!(events.iter().any(|e| e.kind == "policy.auto_mode"));
     assert!(events.iter().any(|e| e.kind == "model.judge.completed"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn register_for_run_wires_supervisor_before_registering_agent_online() {
+    use crate::wiring::store_swarm::register_for_run;
+    use clap::Parser as _;
+    use impromptu_core::{Event, EventQueue};
+    use impromptu_store::{CommitOp, Store, StoreBackend};
+    use impromptu_swarm::{actor_get, AgentStopArgs, SpawnHandle, WiredStore};
+    use impromptu_turn::{ChunkSink, Message, Model, ModelReply};
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    struct IdleModel;
+    #[async_trait::async_trait]
+    impl Model for IdleModel {
+        async fn complete(
+            &self,
+            _: &[Message],
+            _: &[serde_json::Value],
+            _: ChunkSink<'_>,
+        ) -> Result<ModelReply, String> {
+            Ok(ModelReply { text: "ok".into(), ..Default::default() })
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let empty_cfg = tmp.path().join("empty.toml");
+    std::fs::write(&empty_cfg, "").unwrap();
+    let serve_cli = AgentCli::parse_from(["imp", "serve"]);
+
+    for multi_store in [false, true] {
+        let primary_backend = Arc::new(ControlledStoreBackend::new(None));
+        let primary_store = Store::from_backend(primary_backend.clone());
+        let secondary_backend = Arc::new(ControlledStoreBackend::new(None));
+        let secondary_store = Store::from_backend(secondary_backend.clone());
+
+        // Inject an `agent.spawn` targeting `supervisor:lead` at the exact instant `agent:lead`
+        // is first committed online — reproducing the UI `POST /api/workers` TOCTOU window.
+        *primary_backend.on_commit_ok.lock().unwrap() = Some(Box::new(|inner| {
+            inner
+                .commit(
+                    &[],
+                    &[CommitOp::EmitEvent {
+                        kind: "agent.spawn".into(),
+                        actor: "human:owner".into(),
+                        target: "supervisor:lead".into(),
+                        payload: json!({
+                            "target": "inproc://worker1",
+                            "principal": "worker1",
+                            "role": "worker",
+                        }),
+                    }],
+                )
+                .expect("inject agent.spawn right after agent:lead registration commit");
+        }));
+
+        let w = if multi_store {
+            StoreWireResult {
+                store: Some(crate::swarm_store_host::wrap_host_swarm_store(primary_store.clone())),
+                stores: vec![
+                    WiredStore {
+                        alias: "default".into(),
+                        store: crate::swarm_store_host::wrap_host_swarm_store(primary_store.clone()),
+                        path: None,
+                        principal: Some("lead".into()),
+                        role: Some("lead".into()),
+                        primary: true,
+                        watcher_bg: false,
+                    },
+                    WiredStore {
+                        alias: "shared".into(),
+                        store: crate::swarm_store_host::wrap_host_swarm_store(secondary_store.clone()),
+                        path: None,
+                        principal: Some("lead".into()),
+                        role: Some("lead".into()),
+                        primary: false,
+                        watcher_bg: false,
+                    },
+                ],
+                effective_principal: Some("lead".into()),
+                resolved_role: Some("lead".into()),
+                ..Default::default()
+            }
+        } else {
+            StoreWireResult {
+                store: Some(crate::swarm_store_host::wrap_host_swarm_store(primary_store.clone())),
+                stores: vec![],
+                effective_principal: Some("lead".into()),
+                resolved_role: Some("lead".into()),
+                ..Default::default()
+            }
+        };
+
+        let mut ctx = Context::default();
+        ctx.set_model(Arc::new(IdleModel));
+        let _relay =
+            register_for_run(&mut ctx, &serve_cli, Some(&empty_cfg), &w, false, true, None)
+                .unwrap();
+
+        let head_seq_reads = primary_backend.head_seq_commits_seen.lock().unwrap().clone();
+        assert!(
+            !head_seq_reads.is_empty(),
+            "multi_store={multi_store}: persistent ActorBridge::register must snapshot HeadSeq"
+        );
+        assert!(
+            head_seq_reads.iter().all(|&c| c == 0),
+            "multi_store={multi_store}: every StoreRead::HeadSeq during register_for_run (including ActorBridge::register boot_seq) must happen before register_agent_spec commits agent:lead (saw commits={head_seq_reads:?})"
+        );
+        assert!(
+            primary_backend.commit_count.load(Ordering::Acquire) >= 1,
+            "multi_store={multi_store}: register_agent_spec must commit agent:lead on primary store"
+        );
+        assert!(
+            actor_get(&primary_store, "lead").unwrap().is_some_and(|a| !a.offline),
+            "multi_store={multi_store}: agent:lead must be online on primary store"
+        );
+        if multi_store {
+            assert!(
+                secondary_backend.commit_count.load(Ordering::Acquire) >= 1,
+                "multi_store=true: register_agent_spec must commit agent:lead on secondary store"
+            );
+            assert!(
+                actor_get(&secondary_store, "lead").unwrap().is_some_and(|a| !a.offline),
+                "multi_store=true: agent:lead must be online on secondary store"
+            );
+        }
+        assert_eq!(
+            primary_backend.subscribe_all_count.load(Ordering::Acquire),
+            0,
+            "multi_store={multi_store}: no background control loop may start before ctx.run()"
+        );
+        assert_eq!(
+            primary_backend.events_since_count.load(Ordering::Acquire),
+            0,
+            "multi_store={multi_store}: no control polling may run before ctx.run()"
+        );
+
+        let handle = ctx.extensions.get::<SpawnHandle>().expect("SpawnHandle").as_ref().clone();
+        let q = EventQueue::default();
+        ctx.event_queue = Some(q.clone());
+        let run_task = tokio::spawn(async move { ctx.run().await });
+
+        let worker = wait_for_actor(&primary_store, "worker1", Duration::from_secs(3), |a| {
+            !a.offline && !a.endpoints.is_empty() && handle.is_running("worker1")
+        })
+        .await;
+        assert_eq!(worker.short_id(), "worker1");
+        assert!(
+            handle.is_running("worker1"),
+            "multi_store={multi_store}: injected agent.spawn must be processed once ctx.run() starts"
+        );
+
+        let _ = handle
+            .tool_stop(AgentStopArgs { principal: "worker1".into(), ..Default::default() })
+            .await;
+        q.push(Event::new("shutdown", serde_json::Value::Null));
+        tokio::time::timeout(Duration::from_secs(5), run_task)
+            .await
+            .expect("ctx.run() shutdown timeout")
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[test]
+fn register_for_run_fail_closed_zero_writes_and_reg_false() {
+    use crate::wiring::store_swarm::register_for_run;
+    use clap::Parser as _;
+    use impromptu_store::Store;
+    use impromptu_swarm::{actor_get, SpawnHandle};
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let empty_cfg = tmp.path().join("empty.toml");
+    std::fs::write(&empty_cfg, "").unwrap();
+    let bad_limits = tmp.path().join("bad_limits.toml");
+    std::fs::write(&bad_limits, "[spawn_limits]\nunknown_knob = 99\n").unwrap();
+    let serve_cli = AgentCli::parse_from(["imp", "serve"]);
+
+    // 1. Direct `wire_agent_supervisor` performs 0 Store writes and starts 0 background tasks before `ctx.run()`.
+    let sup_backend = Arc::new(ControlledStoreBackend::new(None));
+    let sup_store = Store::from_backend(sup_backend.clone());
+    let sup_w = StoreWireResult {
+        store: Some(crate::swarm_store_host::wrap_host_swarm_store(sup_store)),
+        effective_principal: Some("lead".into()),
+        resolved_role: Some("lead".into()),
+        ..Default::default()
+    };
+    let mut sup_ctx = Context::default();
+    wire_agent_supervisor(&mut sup_ctx, &serve_cli, Some(&empty_cfg), &sup_w, true, None).unwrap();
+    assert_eq!(sup_backend.commit_count.load(Ordering::Acquire), 0);
+    assert_eq!(sup_backend.subscribe_all_count.load(Ordering::Acquire), 0);
+    assert_eq!(sup_backend.events_since_count.load(Ordering::Acquire), 0);
+    assert_eq!(*sup_backend.head_seq_commits_seen.lock().unwrap(), vec![0]);
+
+    // 2. Malformed supervisor config fails `register_for_run` before publishing `agent:lead`.
+    let bad_backend = Arc::new(ControlledStoreBackend::new(None));
+    let bad_store = Store::from_backend(bad_backend.clone());
+    let bad_w = StoreWireResult {
+        store: Some(crate::swarm_store_host::wrap_host_swarm_store(bad_store.clone())),
+        effective_principal: Some("lead".into()),
+        resolved_role: Some("lead".into()),
+        ..Default::default()
+    };
+    let mut bad_ctx = Context::default();
+    let err = register_for_run(&mut bad_ctx, &serve_cli, Some(&bad_limits), &bad_w, false, true, None)
+        .map(|_| ())
+        .unwrap_err();
+    assert!(err.contains("invalid [spawn_limits]"), "unexpected err: {err}");
+    assert_eq!(bad_backend.commit_count.load(Ordering::Acquire), 0);
+    assert!(actor_get(&bad_store, "lead").unwrap().is_none());
+    assert_eq!(bad_backend.subscribe_all_count.load(Ordering::Acquire), 0);
+    assert_eq!(bad_backend.events_since_count.load(Ordering::Acquire), 0);
+
+    // 3. `register_agent_spec` commit failure returns `Err` with 0 Store commits and 0 bg tasks.
+    let fail_backend = Arc::new(ControlledStoreBackend::new(None));
+    fail_backend.fail_commits.store(true, Ordering::Release);
+    let fail_store = Store::from_backend(fail_backend.clone());
+    let fail_w = StoreWireResult {
+        store: Some(crate::swarm_store_host::wrap_host_swarm_store(fail_store.clone())),
+        effective_principal: Some("lead".into()),
+        resolved_role: Some("lead".into()),
+        ..Default::default()
+    };
+    let mut fail_ctx = Context::default();
+    let fail_err =
+        register_for_run(&mut fail_ctx, &serve_cli, Some(&empty_cfg), &fail_w, false, true, None)
+            .map(|_| ())
+            .unwrap_err();
+    assert!(fail_err.contains("transient rpc failure"), "unexpected err: {fail_err}");
+    assert_eq!(fail_backend.commit_count.load(Ordering::Acquire), 0);
+    assert!(fail_backend.failed_ops.load(Ordering::Acquire) >= 1);
+    assert!(actor_get(&fail_store, "lead").unwrap().is_none());
+    assert_eq!(fail_backend.subscribe_all_count.load(Ordering::Acquire), 0);
+    assert_eq!(fail_backend.events_since_count.load(Ordering::Acquire), 0);
+
+    // 4. `reg = false` (`EngineCommand::Emit` & non-registering runs) skips both supervisor and spec registration.
+    let emit_cli = AgentCli::parse_from(["imp", "emit", "--kind", "ping"]);
+    for cli in [&emit_cli, &serve_cli] {
+        let nr_backend = Arc::new(ControlledStoreBackend::new(None));
+        let nr_store = Store::from_backend(nr_backend.clone());
+        let nr_w = StoreWireResult {
+            store: Some(crate::swarm_store_host::wrap_host_swarm_store(nr_store.clone())),
+            effective_principal: Some("lead".into()),
+            resolved_role: Some("lead".into()),
+            ..Default::default()
+        };
+        let mut nr_ctx = Context::default();
+        register_for_run(&mut nr_ctx, cli, Some(&empty_cfg), &nr_w, false, false, None).unwrap();
+        assert_eq!(nr_backend.commit_count.load(Ordering::Acquire), 0);
+        assert!(nr_backend.head_seq_commits_seen.lock().unwrap().is_empty());
+        assert!(nr_ctx.extensions.get::<SpawnHandle>().is_none());
+        assert!(actor_get(&nr_store, "lead").unwrap().is_none());
+        assert_eq!(nr_backend.subscribe_all_count.load(Ordering::Acquire), 0);
+        assert_eq!(nr_backend.events_since_count.load(Ordering::Acquire), 0);
+    }
+}
+
+#[test]
+fn register_for_run_scoped_child_token_fails_closed_without_commits_or_bg_tasks() {
+    use crate::wiring::store_swarm::register_for_run;
+    use clap::Parser as _;
+    use impromptu_store::{Caller, NodePutReq, Store, STORE_AUTH_TOKEN_ENV};
+    use impromptu_swarm::{actor_get, actor_upsert, ActorUpsertReq};
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    const CHILD_MODE_ENV: &str = "IMP_TEST_REGISTER_FOR_RUN_SCOPED_CHILD_MODE";
+    if let Ok(mode) = std::env::var(CHILD_MODE_ENV) {
+        let tmp = tempfile::tempdir().unwrap();
+        let empty_cfg = tmp.path().join("empty.toml");
+        std::fs::write(&empty_cfg, "").unwrap();
+        let serve_cli = AgentCli::parse_from(["imp", "serve"]);
+
+        let backend = Arc::new(ControlledStoreBackend::new(None));
+        let store = Store::from_backend(backend.clone());
+        match mode.as_str() {
+            "unregistered" => {}
+            "fenced_retired" => {
+                store
+                    .node_put(
+                        &Caller::human("owner").unwrap(),
+                        NodePutReq {
+                            id: Some("agent:w-child".into()),
+                            tags: vec![
+                                "actor".into(),
+                                "agent".into(),
+                                "role:worker".into(),
+                                "ephemeral".into(),
+                                "retired".into(),
+                            ],
+                            body: json!({
+                                "endpoints": [],
+                                "spec": {},
+                                "meta": { "lifecycle": "retired" },
+                            }),
+                            expected_version: None,
+                        },
+                    )
+                    .unwrap();
+            }
+            "fenced_stopped" => {
+                actor_upsert(
+                    &store,
+                    &Caller::human("owner").unwrap(),
+                    ActorUpsertReq {
+                        id: Some("w-child".into()),
+                        handles: vec!["role:worker".into()],
+                        meta: Some(json!({ "manually_stopped": true })),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            }
+            other => panic!("unknown child mode: {other}"),
+        }
+        let commits_before = backend.commit_count.load(Ordering::Acquire);
+        let w = StoreWireResult {
+            store: Some(crate::swarm_store_host::wrap_host_swarm_store(store.clone())),
+            effective_principal: Some("w-child".into()),
+            resolved_role: Some("worker".into()),
+            ..Default::default()
+        };
+        let mut ctx = Context::default();
+        let err = register_for_run(&mut ctx, &serve_cli, Some(&empty_cfg), &w, false, true, None)
+            .map(|_| ())
+            .unwrap_err();
+        match mode.as_str() {
+            "unregistered" => {
+                assert!(err.contains("not pre-registered"), "unexpected err: {err}");
+                assert!(actor_get(&store, "w-child").unwrap().is_none());
+            }
+            "fenced_retired" => {
+                assert!(err.contains("retired"), "unexpected err: {err}");
+            }
+            "fenced_stopped" => {
+                assert!(err.contains("manually stopped"), "unexpected err: {err}");
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            backend.commit_count.load(Ordering::Acquire),
+            commits_before,
+            "mode={mode}: scoped-child failure must perform 0 new Store commits"
+        );
+        assert_eq!(
+            backend.subscribe_all_count.load(Ordering::Acquire),
+            0,
+            "mode={mode}: no background tasks may start before ctx.run()"
+        );
+        assert_eq!(
+            backend.events_since_count.load(Ordering::Acquire),
+            0,
+            "mode={mode}: no control polling may start before ctx.run()"
+        );
+        return;
+    }
+
+    let exe = std::env::current_exe().expect("current test binary");
+    for mode in ["unregistered", "fenced_retired", "fenced_stopped"] {
+        let out = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "wiring::tests::register_for_run_scoped_child_token_fails_closed_without_commits_or_bg_tasks",
+                "--nocapture",
+            ])
+            .env_remove("TESTBRIDGE_TEST_ONLY")
+            .env(CHILD_MODE_ENV, mode)
+            .env(STORE_AUTH_TOKEN_ENV, "scoped-child-test-token")
+            .output()
+            .expect("spawn scoped-child subprocess");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "mode={mode} subprocess failed: status={:?}\nstdout={stdout}\nstderr={stderr}",
+            out.status
+        );
+    }
 }

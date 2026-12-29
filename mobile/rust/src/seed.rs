@@ -155,7 +155,7 @@ pub fn register_demo_graph_schemas(reg: &mut GraphSchemaRegistry) -> Result<(), 
     impromptu_feedback::register_feedback_graph_schemas(reg)?;
     impromptu_services::register_services_graph_schemas(reg)?;
     impromptu_knowledge::register_knowledge_graph_schemas(reg)?;
-    impromptu_tape::register_tape_graph_schemas(reg)?;
+    impromptu_insights::register_insights_graph_schemas(reg)?;
     impromptu_diff::policy::register_diff_graph_schemas(reg)?;
     impromptu_views::register_views_graph_schemas(reg)?;
     impromptu_agents::coordinator::register_agent_graph_schemas(reg)?;
@@ -248,7 +248,7 @@ fn populate_sudoku_workspace(store: &Arc<Store>) -> Result<DemoSeedCounts, Strin
 
     // 1. Actors: owner + 2 compact Sudoku agents (builder + reviewer).
     actor_upsert(
-        store,
+        store.as_ref(),
         &owner,
         ActorUpsertReq {
             id: Some(DEMO_OWNER_ID.into()),
@@ -262,7 +262,7 @@ fn populate_sudoku_workspace(store: &Arc<Store>) -> Result<DemoSeedCounts, Strin
         },
     )?;
     let solver_actor = actor_upsert(
-        store,
+        store.as_ref(),
         &owner,
         ActorUpsertReq {
             id: Some("agent:solver".into()),
@@ -292,7 +292,7 @@ fn populate_sudoku_workspace(store: &Arc<Store>) -> Result<DemoSeedCounts, Strin
         },
     )?;
     actor_upsert(
-        store,
+        store.as_ref(),
         &owner,
         ActorUpsertReq {
             id: Some("agent:reviewer".into()),
@@ -317,7 +317,7 @@ fn populate_sudoku_workspace(store: &Arc<Store>) -> Result<DemoSeedCounts, Strin
 
     // 2. Channel: `#sudoku`.
     channel_create(
-        store,
+        store.as_ref(),
         &owner,
         ChannelCreateReq {
             name: DEMO_CHANNEL.into(),
@@ -331,7 +331,7 @@ fn populate_sudoku_workspace(store: &Arc<Store>) -> Result<DemoSeedCounts, Strin
 
     // 3. Two concise, realistic Sudoku threads (6 messages total).
     let t1 = reply_in_store(
-        store,
+        store.as_ref(),
         &owner,
         ReplyReq {
             body: "Let's build a clean 9x9 Sudoku game with guaranteed unique-solution puzzles, pencil marks, and a thumb-friendly number keypad.".into(),
@@ -343,7 +343,7 @@ fn populate_sudoku_workspace(store: &Arc<Store>) -> Result<DemoSeedCounts, Strin
     .map_err(|e| format!("seed thread 1 root: {e}"))?;
 
     reply_in_store(
-        store,
+        store.as_ref(),
         &builder,
         ReplyReq {
             body: "Shipped the symmetric clue-removal generator and 9-bit row/col/box constraint solver (sub-millisecond uniqueness check across Easy/Medium/Hard). Moving on to the touch keypad, pencil-mark toggle, and undo stack next.".into(),
@@ -355,7 +355,7 @@ fn populate_sudoku_workspace(store: &Arc<Store>) -> Result<DemoSeedCounts, Strin
     .map_err(|e| format!("seed thread 1 reply 1: {e}"))?;
 
     reply_in_store(
-        store,
+        store.as_ref(),
         &reviewer,
         ReplyReq {
             body: "Verified `has_unique_solution()` stops counting at 2 and rejects ambiguous 24-clue boards; 42/42 solver and symmetry tests pass.".into(),
@@ -367,7 +367,7 @@ fn populate_sudoku_workspace(store: &Arc<Store>) -> Result<DemoSeedCounts, Strin
     .map_err(|e| format!("seed thread 1 reply 2: {e}"))?;
 
     let t2 = reply_in_store(
-        store,
+        store.as_ref(),
         &owner,
         ReplyReq {
             body: "For the hint button, highlight the target cell and explain the rule first instead of filling the digit right away.".into(),
@@ -379,7 +379,7 @@ fn populate_sudoku_workspace(store: &Arc<Store>) -> Result<DemoSeedCounts, Strin
     .map_err(|e| format!("seed thread 2 root: {e}"))?;
 
     reply_in_store(
-        store,
+        store.as_ref(),
         &builder,
         ReplyReq {
             body: "Added `next_hint()` in `src/hint.rs`: first tap spotlights the cell + remaining candidate mask (`naked_single` before `hidden_single`), and a second tap fills the digit. Ready for review.".into(),
@@ -392,7 +392,7 @@ fn populate_sudoku_workspace(store: &Arc<Store>) -> Result<DemoSeedCounts, Strin
     .map_err(|e| format!("seed thread 2 reply 1: {e}"))?;
 
     reply_in_store(
-        store,
+        store.as_ref(),
         &reviewer,
         ReplyReq {
             body: "Checking edge cases when a user has conflicting pencil marks entered — patch looks crisp and stays under 30 lines.".into(),
@@ -525,7 +525,7 @@ fn populate_sudoku_workspace(store: &Arc<Store>) -> Result<DemoSeedCounts, Strin
 
     // Link `agent:solver`'s `working_on` edge to `task-4`.
     actor_upsert(
-        store,
+        store.as_ref(),
         &builder,
         ActorUpsertReq {
             id: Some(solver_actor.id),
@@ -540,7 +540,7 @@ fn populate_sudoku_workspace(store: &Arc<Store>) -> Result<DemoSeedCounts, Strin
     )?;
 
     // 5. One compact Sudoku diff artifact (`src/hint.rs` + `src/solver.rs`) with live review state.
-    let diff = DiffEngine::new(store.clone());
+    let diff = DiffEngine::new(store.as_hooked_backend());
     let patch_sha = sha256_hex(SUDOKU_HINT_PATCH.as_bytes());
     let change_ref = format!("patch:blob:{patch_sha}");
     let captured = diff
@@ -725,7 +725,7 @@ fn populate_sudoku_workspace(store: &Arc<Store>) -> Result<DemoSeedCounts, Strin
         scan_store: true,
         ..CoordinationAuditOptions::default()
     };
-    let audit_report = evaluate_coordination_axioms(store, None, &audit_opts)
+    let audit_report = evaluate_coordination_axioms(store.as_ref(), None, &audit_opts)
         .map_err(|e| format!("evaluate demo coordination_axioms: {e}"))?;
     if !audit_report.violations.is_empty() {
         return Err(format!(
@@ -1163,7 +1163,7 @@ fn normalize_seeded_timestamps(db_path: &Path) -> Result<(), String> {
         }
     }
 
-    // Normalize the `models` ORM table (`plugins/store` names ORM tables `spec.name` directly
+    // Normalize the `models` ORM table (`packages/store` names ORM tables `spec.name` directly
     // with JSON metadata column `meta`) so zero live build-clock epochs remain in `demo.sqlite`.
     let has_models_table: bool = conn
         .query_row(

@@ -672,20 +672,20 @@ pub fn find_builtin_plugin_bin(
     super::resolve_bare_plugin_exe(bin_name)
 }
 
-/// Locates `plugins/<plugin_name>/` manifest directory from `CARGO_MANIFEST_DIR`, cwd, or `TEST_SRCDIR`.
+/// Locates `packages/<plugin_name>/` manifest directory from `CARGO_MANIFEST_DIR`, cwd, or `TEST_SRCDIR`.
 pub fn find_builtin_plugin_dir(plugin_name: &str) -> Option<PathBuf> {
     let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from);
     let cwd = std::env::current_dir().ok();
     find_builtin_plugin_dir_in(plugin_name, manifest_dir.as_deref(), cwd.as_deref())
 }
 
-/// Locates `plugins/<plugin_name>/` manifest directory using explicit `manifest_dir` and `cwd` hints.
+/// Locates `packages/<plugin_name>/` manifest directory using explicit `manifest_dir` and `cwd` hints.
 pub fn find_builtin_plugin_dir_in(
     plugin_name: &str,
     manifest_dir: Option<&Path>,
     cwd: Option<&Path>,
 ) -> Option<PathBuf> {
-    let sub = format!("plugins/{plugin_name}");
+    let sub = format!("packages/{plugin_name}");
     for base in [manifest_dir, cwd].into_iter().flatten() {
         if is_named_manifest_dir(base, plugin_name) {
             return Some(absolutize_path(base.to_path_buf()));

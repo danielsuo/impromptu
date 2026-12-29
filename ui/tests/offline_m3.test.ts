@@ -61,12 +61,12 @@ const [
   import('@imp/core/dispatch'),
   import('@imp/core/doors'),
   import('@imp/core/transports/memory'),
-  import('../../plugins/workbench/ui/index.ts'),
-  import('../../plugins/workbench/ui/settings.ts'),
-  import('../../plugins/swarm/ui/outbox.ts'),
-  import('../../plugins/swarm/ui/channel_crud.ts'),
-  import('../../plugins/swarm/ui/agent_crud.ts'),
-  import('../../plugins/speech2text/ui/dictation.ts'),
+  import('../../packages/workbench/ui/index.ts'),
+  import('../../packages/workbench/ui/settings.ts'),
+  import('../../packages/swarm/ui/outbox.ts'),
+  import('../../packages/swarm/ui/channel_crud.ts'),
+  import('../../packages/swarm/ui/agent_crud.ts'),
+  import('../../packages/speech2text/ui/dictation.ts'),
 ]);
 
 import type { OutboxEntry } from '../core/idb.ts';

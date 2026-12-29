@@ -1,0 +1,188 @@
+// Unit tests for packages/diff/ui Direct-Store (Option B 6-primitive) adapter.
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { registerHooks } from 'node:module';
+import { dirname, extname, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = resolve(HERE, '..', '..', '..', '..');
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === '@imp/theme') {
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/theme/index.ts')).href, context);
+    }
+    if (specifier.startsWith('@imp/core/')) {
+      const sub = specifier.slice('@imp/core/'.length).replace(/\.js$/, '');
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/core', `${sub}.ts`)).href, context);
+    }
+    if (specifier.startsWith('@imp/components/')) {
+      const sub = specifier.slice('@imp/components/'.length).replace(/\.js$/, '');
+      return nextResolve(pathToFileURL(resolve(REPO_ROOT, 'ui/components', `${sub}.ts`)).href, context);
+    }
+    if (specifier.startsWith('.') && context.parentURL?.startsWith('file:')) {
+      const base = specifier.endsWith('.js') ? specifier.slice(0, -3) : !extname(specifier) ? specifier : '';
+      if (base) {
+        const candidate = resolve(dirname(fileURLToPath(context.parentURL)), `${base}.ts`);
+        if (existsSync(candidate)) return nextResolve(pathToFileURL(candidate).href, context);
+      }
+    }
+    return nextResolve(specifier, context);
+  },
+});
+
+if (typeof globalThis.HTMLElement === 'undefined') {
+  (globalThis as Record<string, unknown>)['HTMLElement'] = class {};
+}
+
+const { createImpClient } = await import('@imp/core/host/client');
+const { createDiffApi } = await import('../diff_api.ts');
+const { executeDiffOutboxAction } = await import('../diff_types.ts');
+
+function jsonRes(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+describe('diff Direct-Store adapter (Option B)', () => {
+  it('routes createDiffApi reads/mutations via agent_command, tasks via Store Snapshot, and blobs via /api/v1/blobs', async () => {
+    const calls: Array<{ url: string; raw: string; body: unknown }> = [];
+    const client = createImpClient({
+      fetch: async (input, init) => {
+        const u = String(input);
+        const raw = typeof init?.body === 'string' ? init.body : '';
+        const b = raw ? JSON.parse(raw) : null;
+        calls.push({ url: u, raw, body: b });
+        if (u === 'http://127.0.0.1:7710/api/v1/commit') {
+          const putNode = b.ops?.[0]?.PutNode;
+          const op = putNode?.body?.op;
+          let result: unknown = {};
+          if (op === 'diff.changes') result = { schema_version: 1, providers: [], page: { items: [{ change_ref: 'git:HEAD', title: 'Test' }] } };
+          else if (op === 'diff.snapshot') result = { schema_version: 1, change_ref: 'git:HEAD', snapshot_hash: 'h1', files: [] };
+          else if (op === 'diff.progress') result = { change_key: 'ck-1', reviewed_hashes: ['abc'], version: 2 };
+          return jsonRes({
+            head_seq: 91,
+            nodes: [{ id: putNode.id, tags: ['agent_command', 'status:succeeded'], body: { result }, version: 2, updated_at: 100 }],
+          });
+        }
+        if (u === 'http://127.0.0.1:7710/api/v1/read') {
+          assert.equal(b.op, 'read', 'POST /api/v1/read MUST carry op: "read"');
+          if (b.read?.Snapshot) {
+            assert.equal(b.read.Snapshot.reads[1]?.Edges?.dst, 'node:task-42', 'Edges.dst MUST carry node: Handle prefix');
+            return jsonRes({
+              result: {
+                Snapshot: {
+                  seq: 91,
+                  results: [
+                    { Node: { id: 'task-42', tags: ['task'], body: { status: 'in_progress', title: 'Fix diff' }, version: 1, updated_at: 100 } },
+                    { Edges: [{ src: 'agent:worker1', dst: 'node:task-42', kind: 'working_on', created_at: 100 }] },
+                  ],
+                },
+              },
+            });
+          }
+          return jsonRes({ result: { Node: null } });
+        }
+        if (u.startsWith('http://127.0.0.1:7710/api/v1/blobs/')) {
+          return new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { 'content-type': 'image/png' } });
+        }
+        return jsonRes({ error: `unexpected ${u}` }, 500);
+      },
+    });
+
+    (globalThis as Record<string, unknown>)['__impDirectStoreConfig'] = {
+      stores: [{ id: 'main', url: 'http://127.0.0.1:7710' }],
+      activeStoreId: 'main',
+    };
+    try {
+      const api = createDiffApi(client, () => 'main', {});
+      const sig = new AbortController().signal;
+      const changes = await api.listChanges('workspace', 20, false, sig);
+      assert.equal((changes as { page: { items: unknown[] } }).page.items.length, 1);
+
+      const snap = await api.getSnapshot('git:HEAD', '', '', 'workspace', sig);
+      assert.equal((snap as { snapshot_hash: string }).snapshot_hash, 'h1');
+
+      const prog = await api.saveProgress({ change_ref: 'git:HEAD', add_reviewed_hashes: ['abc'] }, sig, 'op-prog-1');
+      assert.equal(prog.version, 2);
+
+      const tasksMap = new Map();
+      const changed = await api.fetchTasks(['task-42'], tasksMap, sig);
+      assert.equal(changed, true);
+      assert.equal(tasksMap.get('task-42')?.assignee, 'agent:worker1');
+
+      const origCreateObj = URL.createObjectURL;
+      URL.createObjectURL = () => 'blob:direct-store-test';
+      try {
+        const blobUrl = await api.fetchBlob('blob:deadbeef', sig);
+        assert.equal(blobUrl, 'blob:direct-store-test');
+      } finally {
+        URL.createObjectURL = origCreateObj;
+      }
+
+      // Outbox action commit + delayed client_op_id byte-identical retry + 401/403/409 mapping
+      const fixedOutboxEntry = {
+        clientOpId: 'op-diff-outbox-1',
+        createdAt: 1_700_000_000_000,
+        action: { kind: 'diff.progress', payload: { change_ref: 'git:HEAD', add_reviewed_hashes: ['abc'] } },
+        ops: [],
+        preconditions: [],
+      } as unknown as Parameters<typeof executeDiffOutboxAction>[0];
+      const outOk = await executeDiffOutboxAction(
+        fixedOutboxEntry,
+        { storeId: 'main', signal: sig, getBlob: async () => null, resolveId: (id) => id },
+        client,
+      );
+      assert.equal(outOk.ok, true);
+      if (outOk.ok) assert.equal(outOk.headSeq, 91);
+      await new Promise((r) => setTimeout(r, 8));
+      const outRetry = await executeDiffOutboxAction(
+        fixedOutboxEntry,
+        { storeId: 'main', signal: sig, getBlob: async () => null, resolveId: (id) => id },
+        client,
+      );
+      assert.equal(outRetry.ok, true);
+      const retryBodies = calls.filter((c) => c.url.endsWith('/api/v1/commit') && (c.body as { client_op_id?: string })?.client_op_id === 'op-diff-outbox-1').map((c) => c.raw);
+      assert.equal(retryBodies.length, 2);
+      assert.equal(retryBodies[0], retryBodies[1], 'delayed client_op_id retry MUST be byte-identical');
+
+      for (const [status, code, expectedKind] of [
+        [401, 'E_UNAUTHORIZED', 'auth_required'],
+        [403, 'E_PERMISSION_DENIED', 'permission'],
+        [409, 'E_CAS_CONFLICT', 'precondition'],
+      ] as const) {
+        const errClient = createImpClient({
+          fetch: async () => jsonRes({ error: `err ${status}`, code, server_version: 5 }, status),
+        });
+        const resErr = await executeDiffOutboxAction(
+          {
+            clientOpId: `op-diff-err-${status}`,
+            createdAt: Date.now(),
+            action: { kind: 'diff.comment.resolve', payload: { comment_id: 'c1', resolved: true, expected_version: 4 } },
+            ops: [],
+            preconditions: [],
+          } as unknown as Parameters<typeof executeDiffOutboxAction>[0],
+          { storeId: 'main', signal: sig, getBlob: async () => null, resolveId: (id) => id },
+          errClient,
+        );
+        assert.equal(resErr.ok, false);
+        if (!resErr.ok) assert.equal(resErr.kind, expectedKind);
+      }
+
+      // Unknown storeId fails closed + relative baseUrl '/imp' does not double-prefix
+      const { resolveDiffStoreBase } = await import('../diff_direct_store.ts');
+      const relClient = createImpClient({ baseUrl: '/imp', fetch: async () => jsonRes({}) });
+      assert.equal(resolveDiffStoreBase({ stores: [{ id: 'main', url: '/stores/main' }], activeStoreId: 'main' }, relClient, 'main'), '/stores/main');
+      assert.throws(() => resolveDiffStoreBase({ stores: [{ id: 'main', url: '/stores/main' }] }, relClient, 'missing'), (err: unknown) => (err as { status?: number }).status === 404);
+
+      assert.equal(calls.some((c) => c.url.includes('/api/diff/') || c.url.includes('/api/tasks/')), false);
+      api.dispose();
+    } finally {
+      delete (globalThis as Record<string, unknown>)['__impDirectStoreConfig'];
+    }
+  });
+});

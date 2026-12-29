@@ -1102,7 +1102,7 @@ describe('Frontend /api/* hygiene gate (M1.4)', () => {
       join(REPO_ROOT, 'ui', 'theme'),
       join(REPO_ROOT, 'ui', 'gallery'),
     ];
-    const pluginsDir = join(REPO_ROOT, 'plugins');
+    const pluginsDir = join(REPO_ROOT, 'packages');
     if (existsSync(pluginsDir)) {
       for (const ent of readdirSync(pluginsDir, { withFileTypes: true })) {
         if (ent.isDirectory()) roots.push(join(pluginsDir, ent.name, 'ui'));

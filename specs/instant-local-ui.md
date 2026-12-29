@@ -249,12 +249,12 @@ Byte units below are binary (`1 KB = 1 KiB = 1,024 B`,
 | **Channel / thread / task switch** — 1st open / warm revisit `2×rAF` | Ch: `235.7-333.2 ms` / `81.8 ms` (`283 KB` refetch); Task: `85.7-170.5 ms` / `61.2 ms`; Thread: `18.3-29.5 ms` | `<= 40 ms` / `<= 16 ms` | **`<= 16 ms`** (cached or hover-prefetched), **`<= 50 ms`** uncached shell+seed | `INV-PERF-NAV-03` |
 | **Optimistic send / reaction / task / triage / setting ack** | Chat send/react optimistic; task/flywheel/diff wait on RTT | All P0 actions optimistic | **`<= 16 ms` visual commit** (INP `<= 50 ms` p95); durable outbox + clean `409` rollback | `INV-PERF-OPT-01` |
 | **Feed & board scroll (`40` frames)** — frame `p50` / `p95` / `>16.7 ms` | `28.8 ms` / `72.6 ms` (max `90.9 ms`) / `38/40` missed (`844.7 ms` RecalcStyle) | `<= 12 ms` / `<= 16 ms` / `<= 2` | **`p95 <= 12 ms` (60 Hz), `<= 8 ms` target (120 Hz)**, **`0` FSL per scroll frame** | `INV-PERF-SCROLL-01` |
-| **15 s hands-off idle (active multi-agent Store)** — Task CPU / LoAFs / bg GETs | `3,235.6 ms` (`21.6%` core) / `22` LoAFs (`229.8 ms` max) / `12` reqs (`7×` flywheel dash) | `<= 300 ms` / `0` / `0` | **`<= 150 ms` (`<= 1%` core)**, **`0` Long Tasks/LoAFs**, **`0` bg HTTP polls**, **`<= 30 ms` style+layout** | `INV-PERF-IDLE-01` |
+| **15 s hands-off idle (active multi-agent Store)** — Task CPU / LoAFs / bg GETs | `3,235.6 ms` (`21.6%` core) / `22` LoAFs (`229.8 ms` max) / `12` reqs (`7×` flywheel dash) | `<= 300 ms` / `0` / `0` | **`<= 150 ms` (`<= 1%` core)**, **`0` Long Tasks/LoAFs**, **`0` bg HTTP polls / heartbeat-driven requests once synced** (SSE-driven coalesced data-only refresh with off-screen DOM frozen), **`<= 30 ms` style+layout** | `INV-PERF-IDLE-01` |
 | **DOM & listener footprint** — active view / post 6-view tour | `2,971` Nodes (`1,850` els), `2,589` listeners -> `9,075` Nodes (`3,245` els), `7,051` listeners | `<= 2,200` / `<= 3,500` | **`<= 1,500` live DOM elements & `<= 800` listeners** (delegated); post-tour growth **`<= +25%`** | `INV-PERF-DOM-01` |
 | **Style & layout cost** — per view switch `RecalcStyle` + `Layout` | `90.7-767.2 ms` style + `5.2-44.0 ms` layout (`agents`: `811.2 ms` combined) | `<= 40 ms` | **`<= 12 ms` combined** (`RecalcStyle <= 8 ms`, `Layout <= 4 ms`, `0` forced sync layout) | `INV-PERF-LAYOUT-01` |
-| **Memory & local storage** — JS heap / IDB / CacheStorage / mobile blobs | Heap `33.5 -> 180.4 MB`; IDB `2.97 -> 14.31 MB` (1 tour); L1 unbounded | Heap `<= 65 MB`; IDB `<= 16 MB` | **Heap `<= 50 MB` desktop / `<= 35 MB` mobile** (post-GC); **L1 `<= 16 MB`**; **IDB `<= 24 MB` data + `<= 32 MB` thumb blobs**; **SW assets `<= 12 MB`** | `INV-PERF-MEM-01` |
+| **Memory & local storage** — JS heap / IDB / CacheStorage / mobile blobs | Heap `33.5 -> 180.4 MB`; IDB `2.97 -> 14.31 MB` (1 tour); L1 unbounded | Heap `<= 65 MB`; IDB `<= 16 MB` | **Heap `<= 50 MB` desktop / `<= 35 MB` mobile** (post-GC); **L1 `<= 16 MiB`**; **IDB `records <= 24 MiB` + `pages <= 128 MiB` mobile / `256 MiB` desktop (quota-clamped) + `<= 32 MB` thumb blobs**; **SW assets `<= 12 MB`** | `INV-PERF-MEM-01` |
 | **Origin connections & coalescing (`N` open tabs)** | `1` SharedWorker SSE + per-tab uncoalesced GETs (dup `2×` in 1 tab) | `1` SSE, `<= 4` GETs, `0` dups | **`1` SSE + `<= 4` concurrent origin reads across all `N` tabs**, **`0` duplicate in-flight GETs** | `INV-PERF-CONN-01` |
-| **Prefetch discipline** — concurrency / waste / cancel latency / data-saver | Ad hoc (`0` shared scheduler) | `<= 1` slot, abort `< 1 ms` | **`<= 1` concurrent prefetch** (`<= 2` on HTTP/2 loopback), **`<= 256 KB/min`**, **`>= 40%` hit rate** (auto-backoff below `20%`), **`0` prefetches** on `Save-Data`/`2g`/hidden/offline | `INV-PERF-PREFETCH-01` |
+| **Prefetch & progressive sync discipline** — concurrency / waste / cancel latency / data-saver | Ad hoc (`0` shared scheduler) | `<= 1` slot, abort `< 1 ms` | **`<= 1` concurrent intent prefetch** (`<= 2` on HTTP/2 loopback), **`<= 256 KB/min`**, **`>= 40%` hit rate** (auto-backoff below `20%`), plus separate lazy single-leader Option A Tier 1–3a + direct-store Tier 3b archive sync (`1` in flight, `priority: 'low'`, preempts on tap/write/P0, stops on `!archiveHeadroomOk()`); **`0` background requests** on `Save-Data`/Low-Data/Low-Power/`2g`/offline/`<imp-frame>` | `INV-PERF-PREFETCH-01` |
 | **Server hot-read latency & `304` short-circuit** | `/api/feed` `894 ms`, `/api/models/catalog` `609 ms` (`304: 503 ms`), `/api/diff/changes` `444 ms`, `/api/inbox` `279 ms`, `/api/flywheel/health` `299 ms` | `p95 <= 30 ms`, `304 <= 3 ms` | **Hot GET `p95 <= 15 ms` (loopback), `304 p99 <= 2 ms` (zero DB/RPC on `rev` match)**; inline item `<= 16 KiB`; page `<= 128 KiB` raw | `INV-PERF-SRV-01` |
 | **Cache safety & plugin isolation** | Scoped IDB (`imp-ui-v2:<inst>:<principal>:<store>`), `0` per-plugin perf caps | Per-plugin static + runtime caps | **`0` cross-principal/cross-store cache hits**; sign-out wipes L1+L2+SW+prefetch across tabs in **`<= 250 ms`**; `@imp/core <= 118 KiB` gz; per-plugin entry `<= 60 KiB` gz | `INV-PERF-SAFE-01` |
 
@@ -696,7 +696,7 @@ All six design decisions (`OD-1`–`OD-6`) were approved by the owner on
 Preventing a single `+500 ms` regression is easy; preventing **slow
 accumulation** (30 plugins each adding `40 KB` of JS, 1 eager boot query, 120
 DOM nodes, 1 `:has()` rule, and 1 background poll over six months) requires
-**aggregate monotonic ratchets + per-plugin isolation budgets** across four
+**cold-route monotonic ratchets + per-plugin isolation budgets** across four
 enforcement tiers. All thresholds live in a single machine-readable
 `verifiers/perf_ratchet.toml` (companion to `verifiers/arch_ratchet.toml`,
 protected by the same pending-change owner-waiver guard as
@@ -706,7 +706,7 @@ protected by the same pending-change owner-waiver guard as
 
 Blocks every violating commit/CL before review:
 
-1.  **Aggregate + per-plugin byte ratchets (closes the `5.95 MB` blind spot):**
+1.  **Cold-route + per-plugin byte ratchets (closes the `5.95 MB` blind spot):**
     -   Existing `@imp/core <= 114 KiB` main-thread gz (`<= 118 KiB` total incl.
         `host/sse_worker.js`), per-module `<= 12 KiB` gz (incl. `state.js`),
         `<imp-plot> <= 18 KiB` gz, and packed + `<imp-shell>` boot closure
@@ -717,9 +717,13 @@ Blocks every violating commit/CL before review:
         (ratcheted monotonically in `perf_ratchet.toml`); cold `/` CSS closure
         `<= 40 KiB` gz; `<= 6` `<link rel="modulepreload">` entries; per-plugin
         `ui/dist` entry closure `<= 60 KiB` gz (lazy secondary chunks
-        `<= 80 KiB` gz); **total workspace `ui + plugins/*/ui` shipped JS**
-        ratcheted with a sub-linear per-plugin allowance (`+35 KiB` gz max when
-        a new plugin is added, `0 B` added to cold `/` closure!).
+        `<= 80 KiB` gz; new plugins and lazy pages add `0 B` to cold `/`).
+        **Total workspace `ui + plugins/*/ui` shipped JS**
+        (`workspace_js_gz_bytes`, packed wire chunks matching `pack_ui_chunks` +
+        `pack_plugin_chunks` when ESM packing is enabled, or per-file sum
+        unpacked) is reported as informational telemetry (`--json`, `-v`) with
+        no repo-wide ceiling so independent lazy UI features are gated strictly
+        by cold `/`, per-plugin entry, and per-lazy-chunk budgets.
 2.  **Structural anti-pattern bans across `ui/` and `plugins/*/ui/`:**
     -   Forbid static imports of lazy modules (`settings`, `feedback`, `omnibox`
         body, inactive plugin entries) from `boot.ts` / `shell.ts`.

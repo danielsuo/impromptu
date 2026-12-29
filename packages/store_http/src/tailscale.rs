@@ -1,0 +1,2120 @@
+//! Tailscale transport hygiene, Funnel allowlist path guard, `tailscale`
+//! identity header sanitization, and opt-in read-only
+//! `GET /api/auth/remote-access` status probe.
+
+use crate::auth::{
+    ct_eq, hdr, map_external_login_to_human_principal, principal_node_revoked_reason, AuthContext,
+    Principal,
+};
+use crate::config::{authority_host, ApiError};
+use crate::device_auth::{DeviceScope, WebCookieBundle};
+use crate::local_io::{run_command_pgid, scrub_std_child_env, CommandRunOutcome};
+use crate::scoped_tokens::full_store_members_table_spec;
+use crate::server::{run_blocking, AppState};
+use axum::extract::{Extension, State};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use chrono::{DateTime, Datelike};
+use impromptu_core::pkg::runtime::is_loopback_host;
+use impromptu_core::state::{
+    epoch_now_ms, validate_multi_user_principal, Caller, CommitError, CommitOp, Filter, OrderBy,
+    Precondition, SqlVal, StoreBackend, StoreRead, StoreReadResult, TableQuery,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::io;
+use std::io::ErrorKind;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{UnixListener, UnixStream};
+use tokio_util::sync::CancellationToken;
+
+/// Request header stamped by Tailscale on public Funnel ingress.
+pub(crate) const TAILSCALE_FUNNEL_HEADER: &str = "tailscale-funnel-request";
+pub(crate) const TAILSCALE_USER_LOGIN_HEADER: &str = "tailscale-user-login";
+pub(crate) const TAILSCALE_USER_NAME_HEADER: &str = "tailscale-user-name";
+pub(crate) const TAILSCALE_USER_PIC_HEADER: &str = "tailscale-user-profile-pic";
+pub(crate) const TAILSCALE_HEADERS_INFO_HEADER: &str = "tailscale-headers-info";
+
+/// Maximum byte length of a single normalized `store.http.funnel_allow_paths` entry.
+pub const MAX_FUNNEL_ALLOW_PATH_BYTES: usize = 256;
+/// Hard ceiling on total `tailscale {status,serve status} --json` probe runtime.
+pub const MAX_REMOTE_ACCESS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Singleton Store node holding the atomic first-owner `TailscaleOwnerLogin` CAS
+/// pin (`INV-CLOUD-04`). Immutable to client `/api/v1/commit` writes.
+pub const TAILSCALE_OWNER_PIN_NODE_ID: &str = "store:tailscale_owner_pin";
+
+const OWNER_CLAIM_MEMBERS_PAGE_SIZE: usize = 500;
+
+const MAX_TAILSCALE_LOGIN_BYTES: usize = 254;
+const MAX_TAILSCALE_NAME_BYTES: usize = 256;
+const MAX_TAILSCALE_URL_BYTES: usize = 2048;
+const MAX_PROBE_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PERCENT_DECODE_ROUNDS: usize = 4;
+const DEFAULT_HTTP_PORT: u16 = 7710;
+
+/// Returns `true` when `ip` lies in Tailscale's IPv6 ULA range (`fd7a:115c:a1e0::/48`).
+pub(crate) fn is_tailscale_ipv6_ula(ip: Ipv6Addr) -> bool {
+    let s = ip.segments();
+    s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0
+}
+
+fn is_forbidden_funnel_auth_path(path: &str) -> bool {
+    let lc = path.to_ascii_lowercase();
+    lc == "/api/auth" || lc.starts_with("/api/auth/")
+}
+
+fn segment_prefix_match(path: &str, prefix: &str) -> bool {
+    path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn strip_base_path<'a>(path: &'a str, base_path: &str) -> Option<&'a str> {
+    if base_path.is_empty() {
+        return Some(path);
+    }
+    let rest = path.strip_prefix(base_path)?;
+    if rest.is_empty() {
+        Some("/")
+    } else if rest.starts_with('/') {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
+/// Validates and normalizes one `store.http.funnel_allow_paths` prefix.
+///
+/// Rejects empty values, root `"/"`, missing leading `'/'`, `"//"`, `.`/`..`
+/// segments, query/fragment, wildcards, backslashes, percent-encoding, control
+/// characters, whitespace, and `/api/auth` or `/api/auth/*`.
+pub fn validate_funnel_allow_path(raw: &str) -> Result<String, String> {
+    if raw.chars().any(char::is_control) {
+        return Err("store.http.funnel_allow_paths entry must not contain control characters".into());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("store.http.funnel_allow_paths entry must not be empty".into());
+    }
+    if trimmed == "/" {
+        return Err("store.http.funnel_allow_paths must not allow root '/'".into());
+    }
+    if !trimmed.starts_with('/') {
+        return Err(format!(
+            "store.http.funnel_allow_paths entry '{trimmed}' must start with '/'"
+        ));
+    }
+    if trimmed.contains('?') || trimmed.contains('#') {
+        return Err(format!(
+            "store.http.funnel_allow_paths entry '{trimmed}' must not contain a query string or fragment"
+        ));
+    }
+    if trimmed.contains("//") {
+        return Err(format!(
+            "store.http.funnel_allow_paths entry '{trimmed}' must not contain '//'"
+        ));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~'))
+    {
+        return Err(format!(
+            "store.http.funnel_allow_paths entry '{trimmed}' contains unsupported characters"
+        ));
+    }
+    let stripped = trimmed.strip_suffix('/').unwrap_or(trimmed);
+    if stripped.len() > MAX_FUNNEL_ALLOW_PATH_BYTES {
+        return Err(format!(
+            "store.http.funnel_allow_paths entry exceeds {MAX_FUNNEL_ALLOW_PATH_BYTES} bytes"
+        ));
+    }
+    for seg in stripped[1..].split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(format!(
+                "store.http.funnel_allow_paths entry '{trimmed}' must not contain empty, '.', or '..' segments"
+            ));
+        }
+    }
+    if is_forbidden_funnel_auth_path(stripped) {
+        return Err(
+            "store.http.funnel_allow_paths must not allow /api/auth or /api/auth/*".into(),
+        );
+    }
+    Ok(stripped.to_string())
+}
+
+pub(crate) fn normalize_funnel_allow_paths(
+    paths: &[String],
+    base_path: &str,
+) -> Result<Vec<String>, String> {
+    let mut out = Vec::with_capacity(paths.len());
+    for (idx, raw) in paths.iter().enumerate() {
+        let norm = validate_funnel_allow_path(raw)
+            .map_err(|e| format!("store.http.funnel_allow_paths[{idx}]: {e}"))?;
+        if !base_path.is_empty() {
+            if let Some(rel) = strip_base_path(&norm, base_path) {
+                if rel == "/" {
+                    return Err(format!(
+                        "store.http.funnel_allow_paths[{idx}]: must not allow mounted root '{base_path}'"
+                    ));
+                }
+                if is_forbidden_funnel_auth_path(rel) {
+                    return Err(format!(
+                        "store.http.funnel_allow_paths[{idx}]: must not allow /api/auth or /api/auth/*"
+                    ));
+                }
+            }
+        }
+        if !out.contains(&norm) {
+            out.push(norm);
+        }
+    }
+    Ok(out)
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_strict(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = hex_val(*bytes.get(i + 1)?)?;
+            let lo = hex_val(*bytes.get(i + 2)?)?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn decode_funnel_segment(seg: &str) -> Option<String> {
+    if seg.is_empty() || seg == "." || seg == ".." {
+        return None;
+    }
+    let mut cur = seg.to_string();
+    for _ in 0..MAX_PERCENT_DECODE_ROUNDS {
+        if !cur.contains('%') {
+            return Some(cur);
+        }
+        let next = percent_decode_strict(&cur)?;
+        if next.is_empty()
+            || next == "."
+            || next == ".."
+            || next.chars().any(|c| c == '/' || c == '\\' || c.is_control())
+        {
+            return None;
+        }
+        cur = next;
+    }
+    (!cur.contains('%')).then_some(cur)
+}
+
+pub(crate) fn is_funnel_path_allowed(
+    raw_path: &str,
+    base_path: &str,
+    allow_funnel: bool,
+    allow_paths: &[String],
+) -> bool {
+    if !allow_funnel || allow_paths.is_empty() {
+        return false;
+    }
+    if !raw_path.starts_with('/')
+        || raw_path.contains("//")
+        || raw_path
+            .chars()
+            .any(|c| c == '\\' || c == '?' || c == '#' || c.is_control())
+    {
+        return false;
+    }
+    let raw_norm = if raw_path.len() > 1 {
+        raw_path.strip_suffix('/').unwrap_or(raw_path)
+    } else {
+        raw_path
+    };
+    if raw_norm == "/" {
+        return false;
+    }
+    let mut decoded = String::with_capacity(raw_norm.len());
+    for seg in raw_norm[1..].split('/') {
+        let Some(dec) = decode_funnel_segment(seg) else {
+            return false;
+        };
+        decoded.push('/');
+        decoded.push_str(&dec);
+    }
+    if decoded == "/" || is_forbidden_funnel_auth_path(&decoded) {
+        return false;
+    }
+    if base_path.is_empty() {
+        return allow_paths
+            .iter()
+            .any(|p| segment_prefix_match(raw_norm, p) && segment_prefix_match(&decoded, p));
+    }
+    let dec_rel = strip_base_path(&decoded, base_path);
+    let raw_rel = strip_base_path(raw_norm, base_path);
+    if dec_rel.is_some_and(|r| r == "/" || is_forbidden_funnel_auth_path(r))
+        || raw_rel.is_some_and(|r| r == "/" || is_forbidden_funnel_auth_path(r))
+    {
+        return false;
+    }
+    if let (Some(rr), Some(dr)) = (raw_rel, dec_rel) {
+        return allow_paths.iter().any(|p| {
+            (segment_prefix_match(rr, p) && segment_prefix_match(dr, p))
+                || (segment_prefix_match(raw_norm, p) && segment_prefix_match(&decoded, p))
+        });
+    }
+    segment_prefix_match(raw_norm, "/.well-known")
+        && allow_paths
+            .iter()
+            .any(|p| segment_prefix_match(raw_norm, p) && segment_prefix_match(&decoded, p))
+}
+
+pub(crate) fn sanitize_tailscale_user_login(raw: &str) -> Option<String> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_TAILSCALE_LOGIN_BYTES || trimmed.contains("..") {
+        return None;
+    }
+    let valid_local = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with('.')
+            && !s.ends_with('.')
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-'))
+    };
+    if let Some((local, domain)) = trimmed.split_once('@') {
+        if !valid_local(local) || domain.is_empty() || domain.contains('@') {
+            return None;
+        }
+        let domain_ok = domain.split('.').all(|lbl| {
+            !lbl.is_empty()
+                && lbl.len() <= 63
+                && !lbl.starts_with('-')
+                && !lbl.ends_with('-')
+                && lbl.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+        domain_ok.then(|| trimmed.to_string())
+    } else {
+        valid_local(trimmed).then(|| trimmed.to_string())
+    }
+}
+
+/// Returns `true` when `raw` denotes a tagged or non-human Tailscale device
+/// identity (such as `tagged-devices` or `tag:<name>`).
+pub(crate) fn is_non_human_tailscale_login(raw: &str) -> bool {
+    let lc = raw.trim().to_ascii_lowercase();
+    let local = lc.split('@').next().unwrap_or(lc.as_str());
+    lc == "tagged-devices"
+        || local == "tagged-devices"
+        || lc.starts_with("tag:")
+        || local.starts_with("tag:")
+}
+
+/// Sanitizes a Tailscale login and rejects tagged/non-human device identities.
+pub(crate) fn sanitize_tailscale_human_login(raw: &str) -> Option<String> {
+    sanitize_tailscale_user_login(raw).filter(|s| !is_non_human_tailscale_login(s))
+}
+
+fn is_valid_tailscale_meta_url(raw: &str) -> bool {
+    if raw.chars().any(char::is_control) {
+        return false;
+    }
+    let t = raw.trim();
+    if t.is_empty() || t.len() > MAX_TAILSCALE_URL_BYTES || t.chars().any(char::is_whitespace) {
+        return false;
+    }
+    t.parse::<Uri>().ok().is_some_and(|u| {
+        matches!(u.scheme_str(), Some(s) if s.eq_ignore_ascii_case("https") || s.eq_ignore_ascii_case("http"))
+            && u.authority().is_some()
+    })
+}
+
+pub(crate) fn strip_tailscale_identity_headers(headers: &mut HeaderMap) {
+    for name in [
+        TAILSCALE_USER_LOGIN_HEADER,
+        TAILSCALE_USER_NAME_HEADER,
+        TAILSCALE_USER_PIC_HEADER,
+        TAILSCALE_HEADERS_INFO_HEADER,
+    ] {
+        headers.remove(name);
+    }
+}
+
+pub(crate) fn sanitize_trusted_tailscale_headers(headers: &mut HeaderMap) {
+    let clean_login = hdr(headers, TAILSCALE_USER_LOGIN_HEADER)
+        .and_then(sanitize_tailscale_user_login)
+        .and_then(|s| HeaderValue::from_str(&s).ok());
+    match clean_login {
+        Some(hv) => {
+            headers.insert(HeaderName::from_static(TAILSCALE_USER_LOGIN_HEADER), hv);
+        }
+        None => {
+            headers.remove(TAILSCALE_USER_LOGIN_HEADER);
+        }
+    }
+    let clean_name = hdr(headers, TAILSCALE_USER_NAME_HEADER)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= MAX_TAILSCALE_NAME_BYTES && !s.chars().any(char::is_control))
+        .and_then(|s| HeaderValue::from_str(s).ok());
+    match clean_name {
+        Some(hv) => {
+            headers.insert(HeaderName::from_static(TAILSCALE_USER_NAME_HEADER), hv);
+        }
+        None => {
+            headers.remove(TAILSCALE_USER_NAME_HEADER);
+        }
+    }
+    let clean_pic = hdr(headers, TAILSCALE_USER_PIC_HEADER)
+        .filter(|s| is_valid_tailscale_meta_url(s))
+        .and_then(|s| HeaderValue::from_str(s.trim()).ok());
+    match clean_pic {
+        Some(hv) => {
+            headers.insert(HeaderName::from_static(TAILSCALE_USER_PIC_HEADER), hv);
+        }
+        None => {
+            headers.remove(TAILSCALE_USER_PIC_HEADER);
+        }
+    }
+    let clean_info = hdr(headers, TAILSCALE_HEADERS_INFO_HEADER)
+        .filter(|s| is_valid_tailscale_meta_url(s))
+        .and_then(|s| HeaderValue::from_str(s.trim()).ok());
+    match clean_info {
+        Some(hv) => {
+            headers.insert(HeaderName::from_static(TAILSCALE_HEADERS_INFO_HEADER), hv);
+        }
+        None => {
+            headers.remove(TAILSCALE_HEADERS_INFO_HEADER);
+        }
+    }
+}
+
+pub(crate) fn extract_trusted_tailscale_login(
+    headers: &HeaderMap,
+    trusted_proxy: bool,
+) -> Option<String> {
+    if !trusted_proxy || headers.contains_key(TAILSCALE_FUNNEL_HEADER) {
+        return None;
+    }
+    hdr(headers, TAILSCALE_USER_LOGIN_HEADER).and_then(sanitize_tailscale_user_login)
+}
+
+/// Builds `<base>/pair#code=<qr_code>` for `https://` and loopback `http://` origins.
+pub(crate) fn build_web_pair_url(base_url: &str, qr_code: &str) -> Option<String> {
+    let uri = base_url.parse::<Uri>().ok()?;
+    let scheme = uri.scheme_str()?;
+    let is_https = scheme.eq_ignore_ascii_case("https");
+    let is_loopback_http = scheme.eq_ignore_ascii_case("http")
+        && uri
+            .authority()
+            .and_then(|a| authority_host(a.as_str()))
+            .is_some_and(|h| is_loopback_host(&h));
+    if !is_https && !is_loopback_http {
+        return None;
+    }
+    let clean = base_url.trim_end_matches('/');
+    Some(format!("{clean}/pair#code={qr_code}"))
+}
+
+// ── Opt-in read-only Tailscale probe (`GET /api/auth/remote-access`) ────────
+
+/// Normalized Tailscale remote-access status reported by `GET /api/auth/remote-access`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteAccessState {
+    Off,
+    NotInstalled,
+    DaemonStopped,
+    NeedsLogin,
+    NeedsMachineAuth,
+    CertPending,
+    Active,
+    FunnelWarning,
+}
+
+/// Secret-free payload returned by `GET /api/auth/remote-access` and [`probe_remote_access`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteAccessStatus {
+    pub ok: bool,
+    pub state: RemoteAccessState,
+    pub https_url: Option<String>,
+    pub public_url: Option<String>,
+    pub dns_name: Option<String>,
+    pub tailnet_name: Option<String>,
+    pub device_auth: bool,
+    pub trusted_proxies_configured: bool,
+    pub allow_funnel: bool,
+    pub funnel_allow_paths: Vec<String>,
+    pub funnel_active: bool,
+    pub hints: Vec<String>,
+}
+
+/// Inputs governing a single read-only, non-mutating Tailscale status probe.
+#[derive(Debug, Clone)]
+pub struct RemoteAccessProbeOptions {
+    pub tailscale_bin: Option<PathBuf>,
+    pub listen_port: u16,
+    pub base_path: String,
+    pub public_url: Option<String>,
+    pub device_auth: bool,
+    pub auth_configured: bool,
+    pub trusted_proxies_configured: bool,
+    pub allow_funnel: bool,
+    pub funnel_allow_paths: Vec<String>,
+    pub timeout: Duration,
+}
+
+#[derive(Deserialize)]
+struct TsStatusJson {
+    #[serde(rename = "BackendState")]
+    backend_state: Option<String>,
+    #[serde(rename = "Self")]
+    self_node: Option<TsSelfNode>,
+    #[serde(rename = "CurrentTailnet")]
+    current_tailnet: Option<TsTailnet>,
+    #[serde(rename = "CertDomains")]
+    cert_domains: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct TsSelfNode {
+    #[serde(rename = "DNSName")]
+    dns_name: Option<String>,
+    #[serde(rename = "KeyExpiry")]
+    key_expiry: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TsTailnet {
+    #[serde(rename = "Name")]
+    name: Option<String>,
+    #[serde(rename = "MagicDNSEnabled")]
+    magic_dns_enabled: Option<bool>,
+}
+
+#[derive(Default, Deserialize)]
+struct TsServeJson {
+    #[serde(rename = "TCP", default)]
+    tcp: BTreeMap<String, TsServeTcp>,
+    #[serde(rename = "Web", default)]
+    web: BTreeMap<String, TsServeWeb>,
+    #[serde(rename = "AllowFunnel", default)]
+    allow_funnel: BTreeMap<String, bool>,
+    #[serde(rename = "Foreground", default)]
+    foreground: BTreeMap<String, TsServeJson>,
+}
+
+#[derive(Default, Deserialize)]
+struct TsServeTcp {
+    #[serde(rename = "HTTPS")]
+    https: Option<bool>,
+}
+
+#[derive(Default, Deserialize)]
+struct TsServeWeb {
+    #[serde(rename = "Handlers", default)]
+    handlers: BTreeMap<String, TsServeHandler>,
+}
+
+#[derive(Default, Deserialize)]
+struct TsServeHandler {
+    #[serde(rename = "Proxy")]
+    proxy: Option<String>,
+}
+
+fn is_valid_dns_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 || !host.contains('.') {
+        return false;
+    }
+    host.split('.').all(|lbl| {
+        !lbl.is_empty()
+            && lbl.len() <= 63
+            && !lbl.starts_with('-')
+            && !lbl.ends_with('-')
+            && lbl.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+fn clean_dns_name(raw: Option<&str>) -> Option<String> {
+    let norm = raw?.trim().trim_end_matches('.').to_ascii_lowercase();
+    is_valid_dns_hostname(&norm).then_some(norm)
+}
+
+fn clean_tailnet_name(raw: Option<&str>) -> Option<String> {
+    let t = raw?.trim();
+    (!t.is_empty() && t.len() <= 128 && !t.chars().any(char::is_control)).then(|| t.to_string())
+}
+
+fn is_key_expired(raw: Option<&str>, now_ms: i64) -> bool {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Ok(dt) = DateTime::parse_from_rfc3339(s) else {
+        return false;
+    };
+    dt.year() > 1 && dt.timestamp_millis() <= now_ms
+}
+
+fn proxy_matches_local(raw: &str, port: u16, base_path: &str) -> bool {
+    let Ok(uri) = raw.trim().parse::<Uri>() else {
+        return false;
+    };
+    if !uri.scheme_str().is_some_and(|s| s.eq_ignore_ascii_case("http")) {
+        return false;
+    }
+    let Some(auth) = uri.authority() else {
+        return false;
+    };
+    let Some(host) = authority_host(auth.as_str()) else {
+        return false;
+    };
+    if !is_loopback_host(&host) || auth.port_u16().unwrap_or(80) != port {
+        return false;
+    }
+    let p = uri.path().trim_end_matches('/');
+    p == base_path
+}
+
+fn parse_serve_host_port(key: &str) -> Option<(String, u16)> {
+    let (host_raw, port_raw) = key.rsplit_once(':')?;
+    let host = clean_dns_name(Some(host_raw))?;
+    let port = port_raw.parse::<u16>().ok().filter(|&p| p >= 1)?;
+    Some((host, port))
+}
+
+fn scan_serve_config(
+    cfg: &TsServeJson,
+    listen_port: u16,
+    base_path: &str,
+) -> (Option<(String, u16, bool)>, Vec<u16>) {
+    let mut matched: Option<(String, u16, bool)> = None;
+    let mut funnel_ports = Vec::new();
+    let want_mount = if base_path.is_empty() { "/" } else { base_path };
+    for entry in std::iter::once(cfg).chain(cfg.foreground.values()) {
+        for (hp, &enabled) in &entry.allow_funnel {
+            if enabled {
+                let port = hp
+                    .rsplit_once(':')
+                    .and_then(|(_, p)| p.parse::<u16>().ok())
+                    .unwrap_or(443);
+                if !funnel_ports.contains(&port) {
+                    funnel_ports.push(port);
+                }
+            }
+        }
+        if matched.is_none() {
+            for (hp, web) in &entry.web {
+                let Some((host, https_port)) = parse_serve_host_port(hp) else {
+                    continue;
+                };
+                let hit = web.handlers.iter().any(|(mount, handler)| {
+                    let norm_mount = if mount.len() > 1 {
+                        mount.trim_end_matches('/')
+                    } else {
+                        mount.as_str()
+                    };
+                    handler.proxy.as_deref().is_some_and(|p| {
+                        (norm_mount == want_mount && proxy_matches_local(p, listen_port, base_path))
+                            || (!base_path.is_empty()
+                                && norm_mount == "/"
+                                && proxy_matches_local(p, listen_port, ""))
+                    })
+                });
+                if hit {
+                    let tcp_https = entry
+                        .tcp
+                        .get(&https_port.to_string())
+                        .is_some_and(|t| t.https == Some(true));
+                    matched = Some((host, https_port, tcp_https));
+                    break;
+                }
+            }
+        }
+    }
+    funnel_ports.sort_unstable();
+    (matched, funnel_ports)
+}
+
+fn make_status(
+    opts: &RemoteAccessProbeOptions,
+    state: RemoteAccessState,
+    hints: Vec<String>,
+) -> RemoteAccessStatus {
+    RemoteAccessStatus {
+        ok: true,
+        state,
+        https_url: None,
+        public_url: opts.public_url.clone(),
+        dns_name: None,
+        tailnet_name: None,
+        device_auth: opts.device_auth,
+        trusted_proxies_configured: opts.trusted_proxies_configured,
+        allow_funnel: opts.allow_funnel,
+        funnel_allow_paths: opts.funnel_allow_paths.clone(),
+        funnel_active: false,
+        hints,
+    }
+}
+
+fn tailscale_up_hint() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Run `tailscale up` to sign in, then `imp setup tailscale`."
+    } else {
+        "Run `sudo tailscale up` to sign in, then `imp setup tailscale`."
+    }
+}
+
+fn daemon_stopped_hint(timed_out: bool) -> Vec<String> {
+    if timed_out {
+        return vec![
+            "Tailscale status probe timed out after 2 s. Check `tailscale status` and retry."
+                .into(),
+        ];
+    }
+    if cfg!(target_os = "macos") {
+        vec!["Open Tailscale.app to start the daemon, then run `imp setup tailscale`.".into()]
+    } else {
+        vec![
+            "Start tailscaled (`sudo systemctl enable --now tailscaled`), then run `imp setup tailscale`."
+                .into(),
+        ]
+    }
+}
+
+fn not_installed_hints() -> Vec<String> {
+    if cfg!(target_os = "macos") {
+        vec![
+            "Install Tailscale from https://tailscale.com/download/mac (and enable the CLI), then run `imp setup tailscale`."
+                .into(),
+        ]
+    } else {
+        vec![
+            "Install Tailscale from https://tailscale.com/download/linux, then run `imp setup tailscale`."
+                .into(),
+        ]
+    }
+}
+
+enum StatusCheck {
+    Running(TsStatusJson),
+    Done(RemoteAccessStatus),
+}
+
+fn classify_status_only(
+    opts: &RemoteAccessProbeOptions,
+    status_bytes: &[u8],
+    now_ms: i64,
+) -> StatusCheck {
+    let Ok(parsed) = serde_json::from_slice::<TsStatusJson>(status_bytes) else {
+        return StatusCheck::Done(make_status(
+            opts,
+            RemoteAccessState::DaemonStopped,
+            vec!["Could not parse `tailscale status --json`. Check `tailscale status`.".into()],
+        ));
+    };
+    let dns_name = clean_dns_name(parsed.self_node.as_ref().and_then(|s| s.dns_name.as_deref()));
+    let tailnet_name = clean_tailnet_name(
+        parsed
+            .current_tailnet
+            .as_ref()
+            .and_then(|t| t.name.as_deref()),
+    );
+    let with_meta = |state, hints| {
+        let mut st = make_status(opts, state, hints);
+        st.dns_name = dns_name.clone();
+        st.tailnet_name = tailnet_name.clone();
+        StatusCheck::Done(st)
+    };
+    match parsed.backend_state.as_deref().map(str::trim) {
+        Some("Running") => {
+            let expiry = parsed
+                .self_node
+                .as_ref()
+                .and_then(|s| s.key_expiry.as_deref());
+            if is_key_expired(expiry, now_ms) {
+                return with_meta(
+                    RemoteAccessState::NeedsLogin,
+                    vec![format!("Tailscale node key expired. {}", tailscale_up_hint())],
+                );
+            }
+            StatusCheck::Running(parsed)
+        }
+        Some("NeedsMachineAuth") => with_meta(
+            RemoteAccessState::NeedsMachineAuth,
+            vec![
+                "Approve this machine at https://login.tailscale.com/admin/machines, then run `imp setup tailscale`."
+                    .into(),
+            ],
+        ),
+        Some("Starting") => with_meta(
+            RemoteAccessState::DaemonStopped,
+            vec!["Tailscale is still starting. Check `tailscale status` and retry.".into()],
+        ),
+        _ => with_meta(
+            RemoteAccessState::NeedsLogin,
+            vec![tailscale_up_hint().into()],
+        ),
+    }
+}
+
+pub fn classify_running_with_serve(
+    opts: &RemoteAccessProbeOptions,
+    status_bytes: &[u8],
+    serve_bytes: &[u8],
+    now_ms: i64,
+) -> RemoteAccessStatus {
+    let status = match classify_status_only(opts, status_bytes, now_ms) {
+        StatusCheck::Running(s) => s,
+        StatusCheck::Done(out) => return out,
+    };
+    let dns_name = clean_dns_name(status.self_node.as_ref().and_then(|s| s.dns_name.as_deref()));
+    let tailnet_name = clean_tailnet_name(
+        status
+            .current_tailnet
+            .as_ref()
+            .and_then(|t| t.name.as_deref()),
+    );
+    let trimmed = std::str::from_utf8(serve_bytes).ok().map(str::trim);
+    let serve: TsServeJson = match trimmed {
+        Some("") | Some("null") => TsServeJson::default(),
+        Some(s) => match serde_json::from_str(s) {
+            Ok(v) => v,
+            Err(_) => {
+                let mut st = make_status(
+                    opts,
+                    RemoteAccessState::DaemonStopped,
+                    vec![
+                        "Could not parse `tailscale serve status --json`. Check `tailscale serve status`."
+                            .into(),
+                    ],
+                );
+                st.dns_name = dns_name;
+                st.tailnet_name = tailnet_name;
+                return st;
+            }
+        },
+        None => {
+            return make_status(
+                opts,
+                RemoteAccessState::DaemonStopped,
+                vec!["Invalid UTF-8 from `tailscale serve status --json`.".into()],
+            );
+        }
+    };
+
+    let (matched, funnel_ports) = scan_serve_config(&serve, opts.listen_port, &opts.base_path);
+    let https_url = matched.as_ref().map(|(host, port, _)| {
+        if *port == 443 {
+            format!("https://{host}{}", opts.base_path)
+        } else {
+            format!("https://{host}:{port}{}", opts.base_path)
+        }
+    });
+    let funnel_active = !funnel_ports.is_empty();
+    let magic_dns_ok = status
+        .current_tailnet
+        .as_ref()
+        .is_none_or(|t| t.magic_dns_enabled != Some(false));
+
+    let (state, mut hints) = if funnel_active {
+        let port = funnel_ports[0];
+        let mut h = vec![format!(
+            "Tailscale Funnel is enabled; disable public exposure with `tailscale funnel --https={port} off`."
+        )];
+        if opts.allow_funnel {
+            h.push(
+                "`store.http.allow_funnel = true` limits Funnel ingress to `store.http.funnel_allow_paths`."
+                    .into(),
+            );
+        } else {
+            h.push(
+                "Store HTTP currently rejects all Funnel requests with HTTP 403 (`store.http.allow_funnel = false`)."
+                    .into(),
+            );
+        }
+        (RemoteAccessState::FunnelWarning, h)
+    } else if let Some((ref host, _, tcp_https)) = matched {
+        let cert_domain_ok = status.cert_domains.as_ref().is_some_and(|domains| {
+            domains
+                .iter()
+                .any(|d| d.trim().trim_end_matches('.').eq_ignore_ascii_case(host))
+        });
+        if !magic_dns_ok || !cert_domain_ok || !tcp_https {
+            (
+                RemoteAccessState::CertPending,
+                vec![
+                    "Enable MagicDNS and HTTPS Certificates at https://login.tailscale.com/admin/dns."
+                        .into(),
+                    format!(
+                        "Check certificate readiness with `tailscale cert {host}` or `imp setup tailscale --status`."
+                    ),
+                ],
+            )
+        } else {
+            (
+                RemoteAccessState::Active,
+                vec![
+                    "Pair a device via POST /api/auth/pair/start, or stop serving with `imp setup tailscale --off`."
+                        .into(),
+                ],
+            )
+        }
+    } else {
+        let mut h = vec![format!(
+            "Run `imp setup tailscale --port {}` to publish over private Tailscale HTTPS.",
+            opts.listen_port
+        )];
+        if !magic_dns_ok || dns_name.is_none() {
+            h.push(
+                "Enable MagicDNS and HTTPS Certificates at https://login.tailscale.com/admin/dns."
+                    .into(),
+            );
+        }
+        (RemoteAccessState::Off, h)
+    };
+
+    if matches!(
+        state,
+        RemoteAccessState::Active
+            | RemoteAccessState::CertPending
+            | RemoteAccessState::FunnelWarning
+    ) {
+        if !opts.auth_configured {
+            hints.push(
+                "Configure an AuthBackend / DeviceAuthStore before sharing on a tailnet.".into(),
+            );
+        }
+        if !opts.trusted_proxies_configured {
+            hints.push(
+                "Add `127.0.0.1/32` and `::1/128` to `store.http.trusted_proxies`."
+                    .into(),
+            );
+        }
+        if let (Some(ref live), Some(ref configured)) = (&https_url, &opts.public_url) {
+            if live != configured {
+                hints.push(
+                    "`store.http.public_url` differs from the active Tailscale HTTPS URL.".into(),
+                );
+            }
+        }
+    }
+
+    let mut out = make_status(opts, state, hints);
+    out.https_url = https_url;
+    out.dns_name = dns_name;
+    out.tailnet_name = tailnet_name;
+    out.funnel_active = funnel_active;
+    out
+}
+
+enum ProbeCmdErr {
+    NotInstalled,
+    TimedOut,
+    Failed,
+}
+
+async fn run_tailscale_json(
+    bin: &Path,
+    args: &[&str],
+    budget: Duration,
+    cancel: Option<&CancellationToken>,
+) -> Result<Vec<u8>, ProbeCmdErr> {
+    if budget.is_zero() {
+        return Err(ProbeCmdErr::TimedOut);
+    }
+    let mut cmd = Command::new(bin);
+    scrub_std_child_env(&mut cmd);
+    cmd.args(args);
+    match run_command_pgid(cmd, budget, cancel).await {
+        Ok(CommandRunOutcome::Exited { code: 0, stdout }) if stdout.len() <= MAX_PROBE_OUTPUT_BYTES => Ok(stdout),
+        Ok(CommandRunOutcome::TimedOut) => Err(ProbeCmdErr::TimedOut),
+        Ok(_) => Err(ProbeCmdErr::Failed),
+        Err(e) if e.kind() == ErrorKind::NotFound => Err(ProbeCmdErr::NotInstalled),
+        Err(_) => Err(ProbeCmdErr::Failed),
+    }
+}
+
+/// Executes a bounded (`<= 2 s`), read-only `tailscale {status,serve status} --json`
+/// probe with scrubbed child environment and zero host mutation.
+pub async fn probe_remote_access(
+    opts: &RemoteAccessProbeOptions,
+    cancel: Option<&CancellationToken>,
+) -> RemoteAccessStatus {
+    let bin = opts
+        .tailscale_bin
+        .as_deref()
+        .unwrap_or_else(|| Path::new("tailscale"));
+    let cap = opts.timeout.min(MAX_REMOTE_ACCESS_PROBE_TIMEOUT);
+    let deadline = tokio::time::Instant::now() + cap;
+    let status_bytes = match run_tailscale_json(bin, &["status", "--json"], cap, cancel).await {
+        Ok(b) => b,
+        Err(ProbeCmdErr::NotInstalled) => {
+            return make_status(opts, RemoteAccessState::NotInstalled, not_installed_hints());
+        }
+        Err(ProbeCmdErr::TimedOut) => {
+            return make_status(
+                opts,
+                RemoteAccessState::DaemonStopped,
+                daemon_stopped_hint(true),
+            );
+        }
+        Err(ProbeCmdErr::Failed) => {
+            return make_status(
+                opts,
+                RemoteAccessState::DaemonStopped,
+                daemon_stopped_hint(false),
+            );
+        }
+    };
+    let now_ms = epoch_now_ms();
+    if let StatusCheck::Done(early) = classify_status_only(opts, &status_bytes, now_ms) {
+        return early;
+    }
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let serve_bytes =
+        match run_tailscale_json(bin, &["serve", "status", "--json"], remaining, cancel).await {
+            Ok(b) => b,
+            Err(ProbeCmdErr::NotInstalled) => {
+                return make_status(opts, RemoteAccessState::NotInstalled, not_installed_hints());
+            }
+            Err(ProbeCmdErr::TimedOut) => {
+                return make_status(
+                    opts,
+                    RemoteAccessState::DaemonStopped,
+                    daemon_stopped_hint(true),
+                );
+            }
+            Err(ProbeCmdErr::Failed) => {
+                return make_status(
+                    opts,
+                    RemoteAccessState::DaemonStopped,
+                    daemon_stopped_hint(false),
+                );
+            }
+        };
+    classify_running_with_serve(opts, &status_bytes, &serve_bytes, now_ms)
+}
+
+fn parse_listen_port(bind: &str) -> u16 {
+    bind.trim()
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok())
+        .filter(|&p| p >= 1)
+        .unwrap_or(DEFAULT_HTTP_PORT)
+}
+
+/// `GET /api/auth/remote-access` — owner-only, opt-in read-only Tailscale
+/// status probe (disabled with `404` unless `store.http.enable_tailscale_probe`
+/// is `true`).
+pub(crate) async fn handle_get_remote_access(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> Result<Response, ApiError> {
+    auth.require_owner()?;
+    if !state.config.enable_tailscale_probe {
+        return Err(ApiError::not_found(
+            "tailscale remote-access probe is disabled",
+        ));
+    }
+    let trusted_proxies_configured = state.config.trusted_proxies.iter().any(|cidr| {
+        cidr.contains(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            || cidr.contains(IpAddr::V6(Ipv6Addr::LOCALHOST))
+    });
+    let bound_port = state.bound_port.load(std::sync::atomic::Ordering::Acquire);
+    let listen_port = if bound_port > 0 {
+        bound_port
+    } else {
+        parse_listen_port(&state.config.bind)
+    };
+    let opts = RemoteAccessProbeOptions {
+        tailscale_bin: state.tailscale_bin.clone(),
+        listen_port,
+        base_path: state.config.base_path.clone(),
+        public_url: state.config.public_url_opt().map(str::to_string),
+        device_auth: state.device_auth.is_some(),
+        auth_configured: !state.auth_backend.auth_modes().is_empty(),
+        trusted_proxies_configured,
+        allow_funnel: state.config.allow_funnel,
+        funnel_allow_paths: state.config.funnel_allow_paths.clone(),
+        timeout: MAX_REMOTE_ACCESS_PROBE_TIMEOUT,
+    };
+    let status = probe_remote_access(&opts, Some(&state.shutdown)).await;
+    let mut resp = (StatusCode::OK, Json(status)).into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    h.insert(
+        header::VARY,
+        HeaderValue::from_static("Cookie, Authorization"),
+    );
+    Ok(resp)
+}
+
+// ── M3.1 Unix-socket `tailscaled` LocalAPI `whois` identity auth ────────────
+
+const MAX_WHOIS_RESPONSE_BYTES: usize = 512 * 1024;
+pub const DEFAULT_WHOIS_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Verified peer credentials attached to connections accepted on a Tailscale
+/// Serve Unix domain socket (`SO_PEERCRED` / `LOCAL_PEERCRED`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TailscaleUnixPeerCred {
+    pub uid: u32,
+    pub gid: u32,
+    pub pid: Option<i32>,
+}
+
+impl axum::extract::connect_info::Connected<
+    axum::serve::IncomingStream<'_, TailscaleServeUnixListener>,
+> for TailscaleUnixPeerCred
+{
+    fn connect_info(
+        stream: axum::serve::IncomingStream<'_, TailscaleServeUnixListener>,
+    ) -> Self {
+        *stream.remote_addr()
+    }
+}
+
+/// Verified identity returned by `tailscaled` LocalAPI `/localapi/v0/whois`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TailscaleWhoisIdentity {
+    pub login_name: String,
+    pub display_name: Option<String>,
+    pub user_id: Option<u64>,
+    pub node_id: Option<u64>,
+    pub node_stable_id: Option<String>,
+    pub node_name: Option<String>,
+    pub tags: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct LocalApiWhoisJson {
+    #[serde(rename = "Node")]
+    node: Option<LocalApiWhoisNode>,
+    #[serde(rename = "UserProfile")]
+    user_profile: Option<LocalApiWhoisUser>,
+}
+
+#[derive(Deserialize)]
+struct LocalApiWhoisNode {
+    #[serde(rename = "ID")]
+    id: Option<u64>,
+    #[serde(rename = "StableID")]
+    stable_id: Option<String>,
+    #[serde(rename = "Name")]
+    name: Option<String>,
+    #[serde(rename = "Tags", default)]
+    tags: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct LocalApiWhoisUser {
+    #[serde(rename = "ID")]
+    id: Option<u64>,
+    #[serde(rename = "LoginName")]
+    login_name: Option<String>,
+    #[serde(rename = "DisplayName")]
+    display_name: Option<String>,
+}
+
+/// Verifies `stream.peer_cred()` UID matches `expected_uid`.
+pub(crate) fn verify_unix_peer_uid(
+    stream: &UnixStream,
+    expected_uid: u32,
+) -> Result<TailscaleUnixPeerCred, ApiError> {
+    #[cfg(unix)]
+    {
+        let cred = stream
+            .peer_cred()
+            .map_err(|_| ApiError::forbidden_reason("failed to verify Unix peer credentials"))?;
+        if cred.uid() != expected_uid {
+            return Err(ApiError::forbidden_reason(
+                "untrusted Unix socket peer UID",
+            ));
+        }
+        Ok(TailscaleUnixPeerCred {
+            uid: cred.uid(),
+            gid: cred.gid(),
+            pid: cred.pid(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (stream, expected_uid);
+        Err(ApiError::forbidden_reason(
+            "Unix peer credentials require a Unix host",
+        ))
+    }
+}
+
+/// [`axum::serve::Listener`] wrapper over [`tokio::net::UnixListener`] that
+/// checks `SO_PEERCRED` (`peer_cred().uid() == expected_uid`) at accept time.
+pub struct TailscaleServeUnixListener {
+    inner: UnixListener,
+    expected_uid: u32,
+    socket_path: PathBuf,
+}
+
+impl TailscaleServeUnixListener {
+    /// Binds a Unix domain socket for `tailscale serve` with strict `0600` permissions.
+    pub fn bind(path: impl AsRef<Path>, expected_uid: u32) -> io::Result<Self> {
+        let socket_path = path.as_ref().to_path_buf();
+        if let Some(parent) = socket_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        match std::fs::symlink_metadata(&socket_path) {
+            Ok(meta) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::FileTypeExt;
+                    if !meta.file_type().is_socket() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            "refusing to remove non-socket file at serve_socket path",
+                        ));
+                    }
+                }
+                std::fs::remove_file(&socket_path)?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let inner = UnixListener::bind(&socket_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(Self {
+            inner,
+            expected_uid,
+            socket_path,
+        })
+    }
+
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+}
+
+impl Drop for TailscaleServeUnixListener {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+impl axum::serve::Listener for TailscaleServeUnixListener {
+    type Io = UnixStream;
+    type Addr = TailscaleUnixPeerCred;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.inner.accept().await {
+                Ok((stream, _)) => match verify_unix_peer_uid(&stream, self.expected_uid) {
+                    Ok(cred) => return (stream, cred),
+                    Err(_) => {
+                        drop(stream);
+                    }
+                },
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        #[cfg(unix)]
+        {
+            Ok(TailscaleUnixPeerCred {
+                uid: self.expected_uid,
+                gid: 0,
+                pid: None,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Unix sockets are unsupported on this platform",
+            ))
+        }
+    }
+}
+
+fn percent_encode_query_val(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(
+                char::from_digit((b >> 4) as u32, 16)
+                    .unwrap_or('0')
+                    .to_ascii_uppercase(),
+            );
+            out.push(
+                char::from_digit((b & 0x0f) as u32, 16)
+                    .unwrap_or('0')
+                    .to_ascii_uppercase(),
+            );
+        }
+    }
+    out
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+    loop {
+        let Some(rel_end) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Err("truncated chunked whois response".into());
+        };
+        let line = std::str::from_utf8(&raw[pos..pos + rel_end])
+            .map_err(|_| "non-UTF-8 chunk size".to_string())?;
+        let hex_len = line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(hex_len, 16)
+            .map_err(|_| "invalid chunk size in whois response".to_string())?;
+        pos += rel_end + 2;
+        if size == 0 {
+            return Ok(out);
+        }
+        if out.len().saturating_add(size) > MAX_WHOIS_RESPONSE_BYTES {
+            return Err("whois response exceeds maximum size".into());
+        }
+        let end = pos
+            .checked_add(size)
+            .filter(|&e| e + 2 <= raw.len())
+            .ok_or_else(|| "truncated chunk payload in whois response".to_string())?;
+        out.extend_from_slice(&raw[pos..end]);
+        if &raw[end..end + 2] != b"\r\n" {
+            return Err("malformed chunk terminator in whois response".into());
+        }
+        pos = end + 2;
+    }
+}
+
+fn parse_http_json_response(buf: &[u8]) -> Result<Vec<u8>, ApiError> {
+    let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err(ApiError::unauthorized("malformed tailscaled whois response"));
+    };
+    let head_str = std::str::from_utf8(&buf[..hdr_end])
+        .map_err(|_| ApiError::unauthorized("malformed tailscaled whois header"))?;
+    let mut lines = head_str.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| ApiError::unauthorized("missing HTTP status from tailscaled"))?;
+    if status_code != 200 {
+        return Err(ApiError::unauthorized("tailscaled whois rejected peer"));
+    }
+    let mut is_chunked = false;
+    let mut content_len: Option<usize> = None;
+    for line in lines {
+        if let Some((name, val)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && val.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            } else if name.trim().eq_ignore_ascii_case("content-length") {
+                content_len = val.trim().parse::<usize>().ok();
+            }
+        }
+    }
+    let body = &buf[hdr_end + 4..];
+    if is_chunked {
+        decode_chunked_body(body).map_err(|_| ApiError::unauthorized("invalid whois chunked body"))
+    } else if let Some(len) = content_len {
+        body.get(..len)
+            .map(|s| s.to_vec())
+            .ok_or_else(|| ApiError::unauthorized("truncated tailscaled whois body"))
+    } else {
+        Ok(body.to_vec())
+    }
+}
+
+pub(crate) fn parse_single_forwarded_ip(headers: &HeaderMap) -> Result<SocketAddr, ApiError> {
+    let raw = hdr(headers, "x-forwarded-for")
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains(','))
+        .ok_or_else(|| {
+            ApiError::unauthorized("single-IP X-Forwarded-For header is required on Serve Unix socket")
+        })?;
+    if let Ok(sa) = raw.parse::<SocketAddr>() {
+        return Ok(sa);
+    }
+    let ip: IpAddr = raw
+        .parse()
+        .map_err(|_| ApiError::unauthorized("invalid X-Forwarded-For IP"))?;
+    Ok(SocketAddr::new(ip, 0))
+}
+
+/// Queries `tailscaled` LocalAPI `/localapi/v0/whois?addr=<addr>` over its Unix socket.
+pub(crate) async fn query_tailscaled_whois(
+    socket_path: &Path,
+    remote_addr: SocketAddr,
+    timeout: Duration,
+) -> Result<TailscaleWhoisIdentity, ApiError> {
+    if socket_path.as_os_str().is_empty() {
+        return Err(ApiError::unauthorized("tailscaled socket path is empty"));
+    }
+    let addr_param = if remote_addr.port() == 0 {
+        remote_addr.ip().to_string()
+    } else {
+        remote_addr.to_string()
+    };
+    let enc = percent_encode_query_val(&addr_param);
+    let req = format!(
+        "GET /localapi/v0/whois?addr={enc} HTTP/1.1\r\nHost: local-tailscaled.sock\r\nSec-Tailscale: localapi\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    );
+    let path_owned = socket_path.to_path_buf();
+    let raw = tokio::time::timeout(timeout, async move {
+        let mut stream = UnixStream::connect(&path_owned)
+            .await
+            .map_err(|_| ApiError::unauthorized("failed to connect to tailscaled LocalAPI socket"))?;
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .map_err(|_| ApiError::unauthorized("failed writing tailscaled whois request"))?;
+        let mut buf = Vec::with_capacity(4096);
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = stream
+                .read(&mut chunk)
+                .await
+                .map_err(|_| ApiError::unauthorized("failed reading tailscaled whois response"))?;
+            if n == 0 {
+                break;
+            }
+            if buf.len().saturating_add(n) > MAX_WHOIS_RESPONSE_BYTES {
+                return Err(ApiError::unauthorized("tailscaled whois response exceeds limit"));
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        Ok(buf)
+    })
+    .await
+    .map_err(|_| ApiError::unauthorized("tailscaled whois request timed out"))??;
+
+    let body = parse_http_json_response(&raw)?;
+    let parsed: LocalApiWhoisJson = serde_json::from_slice(&body)
+        .map_err(|_| ApiError::unauthorized("invalid tailscaled whois JSON"))?;
+    let node = parsed.node;
+    let tags = node
+        .as_ref()
+        .map(|n| {
+            n.tags
+                .iter()
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if !tags.is_empty() {
+        return Err(ApiError::tailscale_human_required(
+            "tagged Tailscale nodes cannot authenticate as human users",
+        ));
+    }
+    let user = parsed.user_profile.ok_or_else(|| {
+        ApiError::tailscale_human_required("Tailscale peer has no human user profile")
+    })?;
+    let raw_login = user
+        .login_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ApiError::tailscale_human_required("Tailscale peer has no human LoginName")
+        })?;
+    if is_non_human_tailscale_login(raw_login) {
+        return Err(ApiError::tailscale_human_required(
+            "tagged Tailscale device peers cannot authenticate as human users",
+        ));
+    }
+    let login_name = sanitize_tailscale_human_login(raw_login)
+        .map(|s| s.to_ascii_lowercase())
+        .ok_or_else(|| ApiError::unauthorized("invalid LoginName in tailscaled whois"))?;
+    let display_name = user
+        .display_name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control));
+    Ok(TailscaleWhoisIdentity {
+        login_name,
+        display_name,
+        user_id: user.id,
+        node_id: node.as_ref().and_then(|n| n.id),
+        node_stable_id: node.as_ref().and_then(|n| n.stable_id.clone()),
+        node_name: node.as_ref().and_then(|n| n.name.clone()),
+        tags,
+    })
+}
+
+/// Persisted first-owner Tailscale identity pin stored at [`TAILSCALE_OWNER_PIN_NODE_ID`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TailscaleOwnerPin {
+    pub owner_login: String,
+    pub principal: String,
+    pub claimed_at_ms: i64,
+}
+
+enum PinLookup {
+    Absent,
+    Valid(TailscaleOwnerPin),
+    Corrupt,
+}
+
+fn inspect_tailscale_owner_pin(backend: &dyn StoreBackend) -> Result<PinLookup, ApiError> {
+    match backend.read(StoreRead::Node {
+        id: TAILSCALE_OWNER_PIN_NODE_ID.to_string(),
+    }) {
+        Ok(StoreReadResult::Node(None)) => Ok(PinLookup::Absent),
+        Ok(StoreReadResult::Node(Some(n))) if n.deleted => Ok(PinLookup::Absent),
+        Ok(StoreReadResult::Node(Some(n))) => {
+            let Some(raw_login) = n.body.get("owner_login").and_then(|v| v.as_str()) else {
+                return Ok(PinLookup::Corrupt);
+            };
+            let Some(clean_login) = sanitize_tailscale_human_login(raw_login) else {
+                return Ok(PinLookup::Corrupt);
+            };
+            let Some(raw_principal) = n.body.get("principal").and_then(|v| v.as_str()) else {
+                return Ok(PinLookup::Corrupt);
+            };
+            if validate_multi_user_principal("tailscale owner principal", raw_principal).is_err()
+                || !Principal::parse(raw_principal).is_ok_and(|p| p.is_human())
+            {
+                return Ok(PinLookup::Corrupt);
+            }
+            let claimed_at_ms = n
+                .body
+                .get("claimed_at_ms")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            Ok(PinLookup::Valid(TailscaleOwnerPin {
+                owner_login: clean_login.to_ascii_lowercase(),
+                principal: raw_principal.to_string(),
+                claimed_at_ms,
+            }))
+        }
+        Ok(_) | Err(_) => Err(ApiError::internal()),
+    }
+}
+
+/// Reads the persisted Mode A first-owner `TailscaleOwnerLogin` pin, if claimed.
+pub fn read_tailscale_owner_pin(
+    backend: &dyn StoreBackend,
+) -> Result<Option<TailscaleOwnerPin>, String> {
+    match inspect_tailscale_owner_pin(backend) {
+        Ok(PinLookup::Absent) => Ok(None),
+        Ok(PinLookup::Valid(pin)) => Ok(Some(pin)),
+        Ok(PinLookup::Corrupt) => Err("corrupt store:tailscale_owner_pin record".into()),
+        Err(_) => Err("failed reading store:tailscale_owner_pin".into()),
+    }
+}
+
+/// Maps a verified lowercase human `Tailscale-User-Login` to a valid multi-user
+/// `Principal::Human`, falling back to a collision-resistant `human:ts_<stem>_<8hex>`
+/// identifier when the email local part is reserved (e.g. `owner@example.com`),
+/// exceeds 24 bytes, or contains `+`.
+pub(crate) fn map_tailscale_login_to_member_principal(
+    canonical_login: &str,
+) -> Result<Principal, ApiError> {
+    if let Ok(p) = map_external_login_to_human_principal(canonical_login, &[], true) {
+        if crate::scoped_tokens::validate_human_member_principal(
+            "principal",
+            p.as_str(),
+            ApiError::forbidden,
+        )
+        .is_ok()
+        {
+            return Ok(p);
+        }
+    }
+    let local = canonical_login.split('@').next().unwrap_or(canonical_login);
+    let mut stem = String::with_capacity(11);
+    for b in local.bytes() {
+        if b.is_ascii_lowercase() || b.is_ascii_digit() {
+            stem.push(b as char);
+            if stem.len() == 11 {
+                break;
+            }
+        }
+    }
+    if stem.is_empty() {
+        stem.push('u');
+    }
+    let digest = Sha256::digest(canonical_login.as_bytes());
+    let suffix = hex::encode(&digest[..4]);
+    let candidate = format!("human:ts_{stem}_{suffix}");
+    crate::scoped_tokens::validate_human_member_principal(
+        "principal",
+        &candidate,
+        ApiError::forbidden,
+    )
+    .map_err(|_| {
+        ApiError::forbidden_reason("Tailscale login cannot map to a valid human principal")
+    })?;
+    Principal::parse(&candidate).map_err(|_| {
+        ApiError::forbidden_reason("Tailscale login cannot map to a valid human principal")
+    })
+}
+
+fn store_members_has_active_owner(backend: &dyn StoreBackend) -> Result<bool, ApiError> {
+    let spec = full_store_members_table_spec();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut query = TableQuery::new()
+            .order_by(OrderBy::asc("principal"))
+            .limit(OWNER_CLAIM_MEMBERS_PAGE_SIZE);
+        if let Some(ref prev) = cursor {
+            query = query.filter(Filter::gt("principal", SqlVal::Text(prev.clone())));
+        }
+        let req = StoreRead::TableQuery {
+            table: "store_members".into(),
+            query,
+        };
+        let rows = match backend.try_read_table_spec(&spec, req) {
+            Ok(None) => return Ok(false),
+            Ok(Some(StoreReadResult::TableRows(rows))) => rows,
+            Ok(_) | Err(_) => return Err(ApiError::internal()),
+        };
+        let count = rows.len();
+        let mut last_pk: Option<String> = None;
+        for row in rows {
+            let Some(SqlVal::Text(pk)) = row.columns.get("principal") else {
+                return Err(ApiError::internal());
+            };
+            if last_pk.as_deref().is_some_and(|prev| pk.as_str() <= prev)
+                || cursor.as_deref().is_some_and(|prev| pk.as_str() <= prev)
+            {
+                return Err(ApiError::internal());
+            }
+            let role = match row.columns.get("role") {
+                Some(SqlVal::Text(s)) => s.trim(),
+                _ => "",
+            };
+            let status = match row.columns.get("status") {
+                Some(SqlVal::Text(s)) => s.trim(),
+                _ => "",
+            };
+            if role.eq_ignore_ascii_case("owner") && status.eq_ignore_ascii_case("active") {
+                return Ok(true);
+            }
+            last_pk = Some(pk.clone());
+        }
+        if count < OWNER_CLAIM_MEMBERS_PAGE_SIZE {
+            return Ok(false);
+        }
+        cursor = last_pk;
+    }
+}
+
+struct FullMemberRow {
+    columns: BTreeMap<String, SqlVal>,
+    role: String,
+    status: String,
+    external_iss: Option<String>,
+    external_sub: Option<String>,
+    version: u64,
+}
+
+fn read_full_member_row(
+    backend: &dyn StoreBackend,
+    principal: &str,
+) -> Result<Option<FullMemberRow>, ApiError> {
+    let spec = full_store_members_table_spec();
+    let req = StoreRead::TableGet {
+        table: "store_members".into(),
+        pk: SqlVal::Text(principal.to_string()),
+    };
+    match backend.try_read_table_spec(&spec, req) {
+        Ok(None) | Ok(Some(StoreReadResult::TableRow(None))) => Ok(None),
+        Ok(Some(StoreReadResult::TableRow(Some(row)))) => {
+            let text_col = |k: &str| match row.columns.get(k) {
+                Some(SqlVal::Text(s)) => {
+                    let t = s.trim();
+                    (!t.is_empty()).then(|| t.to_string())
+                }
+                _ => None,
+            };
+            let role = text_col("role").unwrap_or_default().to_ascii_lowercase();
+            let status = text_col("status").unwrap_or_default().to_ascii_lowercase();
+            let external_iss = text_col("external_iss").map(|s| s.to_ascii_lowercase());
+            let external_sub = text_col("external_sub").map(|s| s.to_ascii_lowercase());
+            let version = row.version.unwrap_or(0);
+            Ok(Some(FullMemberRow {
+                columns: row.columns,
+                role,
+                status,
+                external_iss,
+                external_sub,
+                version,
+            }))
+        }
+        Ok(_) | Err(_) => Err(ApiError::internal()),
+    }
+}
+
+/// Admits an explicitly invited active `store_members` principal strictly when
+/// `external_iss = "tailscale"` and `external_sub` matches `canonical_login` in
+/// constant time (no cross-domain TOFU binding of unbound non-owner rows; an
+/// unbound `owner` row is admitted only when it explicitly matched configured
+/// `TailscaleOwnerLogin` and its binding commit succeeds on a writable Store).
+fn try_admit_invited_tailscale_member(
+    state: &AppState,
+    principal: &Principal,
+    canonical_login: &str,
+    in_ro: bool,
+    allow_unpinned_owner: bool,
+) -> Result<Option<DeviceScope>, ApiError> {
+    let backend = state.store.backend().as_ref();
+    if principal_node_revoked_reason(backend, principal)?.is_some() {
+        return Ok(None);
+    }
+    let Some(row) = read_full_member_row(backend, principal.as_str())? else {
+        return Ok(None);
+    };
+    if row.status != "active" {
+        return Ok(None);
+    }
+    match (row.external_iss.as_deref(), row.external_sub.as_deref()) {
+        (Some("tailscale"), Some(sub)) => {
+            if !ct_eq(sub.as_bytes(), canonical_login.as_bytes()) {
+                return Ok(None);
+            }
+        }
+        (None, None)
+            if row.role == "owner"
+                && allow_unpinned_owner
+                && !state.config.read_only
+                && row.version > 0 =>
+        {
+            let now_ms = backend.now_ms();
+            let mut values = row.columns.clone();
+            values.insert(
+                "principal".into(),
+                SqlVal::Text(principal.as_str().to_string()),
+            );
+            values.insert("external_iss".into(), SqlVal::Text("tailscale".into()));
+            values.insert(
+                "external_sub".into(),
+                SqlVal::Text(canonical_login.to_string()),
+            );
+            values.insert("updated_at_ms".into(), SqlVal::Int(now_ms));
+            let pre = vec![Precondition::TableVersion {
+                table: "store_members".into(),
+                pk: SqlVal::Text(principal.as_str().to_string()),
+                expected: row.version,
+            }];
+            let ops = vec![CommitOp::TablePut {
+                table: "store_members".into(),
+                pk: SqlVal::Text(principal.as_str().to_string()),
+                values,
+                actor: principal.as_str().to_string(),
+                silent: false,
+            }];
+            if state.store.commit_as(&Caller::store(), &pre, &ops).is_err() {
+                return Ok(None);
+            }
+        }
+        _ => return Ok(None),
+    }
+
+    let scope = if in_ro || row.role == "viewer" {
+        DeviceScope::ReadOnly
+    } else if row.role == "owner" && allow_unpinned_owner {
+        DeviceScope::Owner
+    } else {
+        DeviceScope::Full
+    };
+    Ok(Some(scope))
+}
+
+pub(crate) struct TailscaleAuthOutcome {
+    pub(crate) principal: Principal,
+    pub(crate) device_scope: DeviceScope,
+    pub(crate) claimed_cookies: Option<WebCookieBundle>,
+}
+
+fn verify_against_pin(
+    state: &AppState,
+    cfg: &crate::config::TailscaleIdentityConfig,
+    identity: &TailscaleWhoisIdentity,
+    pin: &TailscaleOwnerPin,
+    in_ro: bool,
+) -> Result<TailscaleAuthOutcome, ApiError> {
+    if ct_eq(pin.owner_login.as_bytes(), identity.login_name.as_bytes()) {
+        if !cfg.owner_login.is_empty()
+            && !ct_eq(cfg.owner_login.as_bytes(), identity.login_name.as_bytes())
+        {
+            return Err(ApiError::tailscale_owner_mismatch(
+                "Tailscale login does not match configured TailscaleOwnerLogin",
+            ));
+        }
+        let principal = Principal::parse(&pin.principal).map_err(|_| ApiError::forbidden())?;
+        let backend = state.store.backend().as_ref();
+        if let Some(reason) = principal_node_revoked_reason(backend, &principal)? {
+            return Err(ApiError::forbidden_reason(reason));
+        }
+        if let Some(row) = read_full_member_row(backend, principal.as_str())? {
+            if row.status != "active" {
+                return Err(ApiError::forbidden_reason("member_revoked"));
+            }
+        }
+        return Ok(TailscaleAuthOutcome {
+            principal,
+            device_scope: if in_ro {
+                DeviceScope::ReadOnly
+            } else {
+                DeviceScope::Owner
+            },
+            claimed_cookies: None,
+        });
+    }
+
+    // Distinct tailnet login after owner is pinned: admit ONLY if explicitly
+    // invited as an active distinct member in `store_members`; otherwise 403.
+    let candidate = map_tailscale_login_to_member_principal(&identity.login_name)?;
+    if candidate.as_str() != pin.principal {
+        if let Some(scope) =
+            try_admit_invited_tailscale_member(state, &candidate, &identity.login_name, in_ro, false)?
+        {
+            return Ok(TailscaleAuthOutcome {
+                principal: candidate,
+                device_scope: scope,
+                claimed_cookies: None,
+            });
+        }
+    }
+    Err(ApiError::tailscale_owner_mismatch(
+        "Tailscale login does not match claimed store owner and has no active invite",
+    ))
+}
+
+fn resolve_or_claim_tailscale_owner(
+    state: &AppState,
+    identity: &TailscaleWhoisIdentity,
+) -> Result<TailscaleAuthOutcome, ApiError> {
+    let cfg = &state.config.auth.tailscale;
+    let in_ro = cfg
+        .read_only_users
+        .iter()
+        .any(|u| u.eq_ignore_ascii_case(&identity.login_name));
+    let backend = state.store.backend().as_ref();
+
+    match inspect_tailscale_owner_pin(backend)? {
+        PinLookup::Corrupt => {
+            return Err(ApiError::forbidden_reason(
+                "corrupt Tailscale owner pin; refusing access",
+            ));
+        }
+        PinLookup::Valid(pin) => {
+            return verify_against_pin(state, cfg, identity, &pin, in_ro);
+        }
+        PinLookup::Absent => {}
+    }
+
+    let matches_cfg_owner = !cfg.owner_login.is_empty()
+        && ct_eq(cfg.owner_login.as_bytes(), identity.login_name.as_bytes());
+    let has_device_owner = match state.device_auth.as_ref() {
+        Some(dev) => dev
+            .has_active_owner_device()
+            .map_err(|_| ApiError::internal())?,
+        None => false,
+    };
+
+    if store_members_has_active_owner(backend)? || (cfg.owner_login.is_empty() && has_device_owner)
+    {
+        let candidate = map_tailscale_login_to_member_principal(&identity.login_name)?;
+        let allow_owner = cfg.owner_login.is_empty() || matches_cfg_owner;
+        if let Some(scope) = try_admit_invited_tailscale_member(
+            state,
+            &candidate,
+            &identity.login_name,
+            in_ro,
+            allow_owner && matches_cfg_owner,
+        )? {
+            return Ok(TailscaleAuthOutcome {
+                principal: candidate,
+                device_scope: scope,
+                claimed_cookies: None,
+            });
+        }
+        return Err(ApiError::tailscale_owner_mismatch(
+            "store owner is already established; Tailscale login is not authorized",
+        ));
+    }
+
+    // Store has zero owners and zero pin: enforce `TailscaleOwnerLogin` pin when set.
+    if !cfg.owner_login.is_empty() && !matches_cfg_owner {
+        return Err(ApiError::tailscale_owner_mismatch(
+            "Tailscale login does not match configured TailscaleOwnerLogin",
+        ));
+    }
+    if in_ro {
+        return Err(ApiError::tailscale_owner_mismatch(
+            "read-only Tailscale login cannot claim store ownership",
+        ));
+    }
+    if state.config.read_only {
+        return Err(ApiError::forbidden_reason("store is read-only"));
+    }
+
+    let principal = map_tailscale_login_to_member_principal(&identity.login_name)?;
+    let principal_str = principal.as_str().to_string();
+    if let Some(reason) = principal_node_revoked_reason(backend, &principal)? {
+        return Err(ApiError::forbidden_reason(reason));
+    }
+    let Some(bare_handle) = principal_str.strip_prefix("human:") else {
+        return Err(ApiError::forbidden());
+    };
+    let colliding_agent = format!("agent:{bare_handle}");
+    let existing_node_ver = match backend.read(StoreRead::Node {
+        id: principal_str.clone(),
+    }) {
+        Ok(StoreReadResult::Node(None)) => 0,
+        Ok(StoreReadResult::Node(Some(n))) if n.deleted => 0,
+        Ok(StoreReadResult::Node(Some(n))) => n.version,
+        Ok(_) | Err(_) => return Err(ApiError::internal()),
+    };
+
+    state
+        .store
+        .ensure_table_spec(&full_store_members_table_spec())
+        .map_err(|_| ApiError::internal())?;
+    if store_members_has_active_owner(backend)? {
+        return Err(ApiError::tailscale_owner_mismatch(
+            "store owner is already established; Tailscale login is not authorized",
+        ));
+    }
+
+    let now_ms = backend.now_ms();
+    let mut values = BTreeMap::new();
+    values.insert("principal".into(), SqlVal::Text(principal_str.clone()));
+    values.insert("external_iss".into(), SqlVal::Text("tailscale".into()));
+    values.insert(
+        "external_sub".into(),
+        SqlVal::Text(identity.login_name.clone()),
+    );
+    values.insert("role".into(), SqlVal::Text("owner".into()));
+    values.insert("status".into(), SqlVal::Text("active".into()));
+    values.insert("invited_by".into(), SqlVal::Text(principal_str.clone()));
+    values.insert("joined_at_ms".into(), SqlVal::Int(now_ms));
+    values.insert("updated_at_ms".into(), SqlVal::Int(now_ms));
+
+    // Single-winner CAS anchored on singleton `store:tailscale_owner_pin` (expected: 0):
+    // under any number of concurrent first-owner requests from distinct tailnet users,
+    // strictly one transaction commits and every contender fails closed with 403.
+    let pre = vec![
+        Precondition::NodeVersion {
+            id: TAILSCALE_OWNER_PIN_NODE_ID.to_string(),
+            expected: 0,
+        },
+        Precondition::TableVersion {
+            table: "store_members".into(),
+            pk: SqlVal::Text(principal_str.clone()),
+            expected: 0,
+        },
+        Precondition::NodeVersion {
+            id: colliding_agent,
+            expected: 0,
+        },
+        Precondition::NodeVersion {
+            id: principal_str.clone(),
+            expected: existing_node_ver,
+        },
+    ];
+    let ops = vec![
+        CommitOp::PutNode {
+            id: Some(TAILSCALE_OWNER_PIN_NODE_ID.to_string()),
+            tags: vec!["system".into(), "auth:tailscale_owner_pin".into()],
+            owner: principal_str.clone(),
+            body: json!({
+                "owner_login": identity.login_name,
+                "principal": principal_str,
+                "claimed_at_ms": now_ms,
+            }),
+        },
+        CommitOp::TablePut {
+            table: "store_members".into(),
+            pk: SqlVal::Text(principal_str.clone()),
+            values,
+            actor: principal_str.clone(),
+            silent: false,
+        },
+        CommitOp::PutNode {
+            id: Some(principal_str.clone()),
+            tags: vec!["actor".into(), "human".into(), "role:owner".into()],
+            owner: principal_str.clone(),
+            body: json!({
+                "principal": principal_str,
+                "role": "owner",
+                "tailscale_login": identity.login_name,
+            }),
+        },
+    ];
+
+    match state.store.commit_as(&Caller::store(), &pre, &ops) {
+        Ok(_) => {
+            state.sse_hub.bump_acl_epoch();
+            match state.store.set_multi_user(true) {
+                Ok(true) => {
+                    state.sse_hub.bump_acl_epoch();
+                }
+                Ok(false) => {}
+                Err(err) => return Err(ApiError::from_commit_error(err)),
+            }
+            let claimed_cookies = match state.device_auth.as_ref() {
+                Some(dev) => Some(
+                    dev.issue_direct_web_cookies(
+                        &principal_str,
+                        DeviceScope::Owner,
+                        identity.display_name.as_deref(),
+                        Some("tailscale-web"),
+                        Some(identity.login_name.clone()),
+                    )
+                    .map_err(|_| ApiError::internal())?,
+                ),
+                None => None,
+            };
+            Ok(TailscaleAuthOutcome {
+                principal,
+                device_scope: DeviceScope::Owner,
+                claimed_cookies,
+            })
+        }
+        Err(CommitError::PreconditionFailed(_)) => match inspect_tailscale_owner_pin(backend)? {
+            PinLookup::Valid(winner_pin) => {
+                verify_against_pin(state, cfg, identity, &winner_pin, in_ro)
+            }
+            PinLookup::Absent | PinLookup::Corrupt => Err(ApiError::tailscale_owner_mismatch(
+                "concurrent Tailscale first-owner claim rejected",
+            )),
+        },
+        Err(other) => Err(ApiError::from_commit_error(other)),
+    }
+}
+
+pub(crate) async fn verify_tailscale_unix_whois(
+    peer_cred: TailscaleUnixPeerCred,
+    cfg: &crate::config::TailscaleIdentityConfig,
+    headers: &HeaderMap,
+) -> Result<TailscaleWhoisIdentity, ApiError> {
+    if headers.contains_key(TAILSCALE_FUNNEL_HEADER) {
+        return Err(ApiError::forbidden_reason(
+            "Tailscale Funnel requests are not accepted",
+        ));
+    }
+    let expected_uid = cfg.expected_daemon_uid.unwrap_or(0);
+    if peer_cred.uid != expected_uid {
+        return Err(ApiError::forbidden_reason("untrusted Unix socket peer UID"));
+    }
+    let client_addr = parse_single_forwarded_ip(headers)?;
+    let identity = query_tailscaled_whois(
+        Path::new(&cfg.tailscaled_socket),
+        client_addr,
+        DEFAULT_WHOIS_TIMEOUT,
+    )
+    .await?;
+
+    if headers.contains_key(TAILSCALE_USER_LOGIN_HEADER) {
+        let Some(raw_hdr) = hdr(headers, TAILSCALE_USER_LOGIN_HEADER) else {
+            return Err(ApiError::forbidden_reason(
+                "invalid Tailscale-User-Login header",
+            ));
+        };
+        if is_non_human_tailscale_login(raw_hdr) {
+            return Err(ApiError::tailscale_human_required(
+                "tagged Tailscale device peers cannot authenticate as human users",
+            ));
+        }
+        let Some(hdr_login) = sanitize_tailscale_human_login(raw_hdr) else {
+            return Err(ApiError::forbidden_reason(
+                "invalid Tailscale-User-Login header",
+            ));
+        };
+        if !hdr_login.eq_ignore_ascii_case(&identity.login_name) {
+            return Err(ApiError::forbidden_reason(
+                "Tailscale-User-Login header does not match tailscaled whois identity",
+            ));
+        }
+    }
+    Ok(identity)
+}
+
+/// Verifies a request accepted on [`TailscaleServeUnixListener`] via `SO_PEERCRED`
+/// and live `query_tailscaled_whois`, enforcing either Cloud Mode A single-winner
+/// first-owner CAS claim (`owner_login` / `auto_claim_owner`) or the explicit
+/// `allow_users` / `read_only_users` allowlist.
+pub(crate) async fn authenticate_and_claim_tailscale_unix_request(
+    state: &AppState,
+    peer_cred: TailscaleUnixPeerCred,
+    headers: &HeaderMap,
+) -> Result<TailscaleAuthOutcome, ApiError> {
+    let cfg = &state.config.auth.tailscale;
+    let identity = verify_tailscale_unix_whois(peer_cred, cfg, headers).await?;
+
+    if cfg.auto_claim_owner || !cfg.owner_login.is_empty() {
+        let state_owned = state.clone();
+        return run_blocking(move || resolve_or_claim_tailscale_owner(&state_owned, &identity))
+            .await;
+    }
+
+    let in_ro = cfg
+        .read_only_users
+        .iter()
+        .any(|u| u.eq_ignore_ascii_case(&identity.login_name));
+    let in_full = cfg
+        .allow_users
+        .iter()
+        .any(|u| u.eq_ignore_ascii_case(&identity.login_name));
+
+    let device_scope = if in_ro {
+        DeviceScope::ReadOnly
+    } else if in_full {
+        DeviceScope::Full
+    } else {
+        return Err(ApiError::forbidden_reason(
+            "Tailscale user is not in allow_users",
+        ));
+    };
+    let principal = map_external_login_to_human_principal(
+        &identity.login_name,
+        &[],
+        state.server_auth.is_multi_user(),
+    )
+    .map_err(|_| {
+        ApiError::forbidden_reason("Tailscale login cannot map to a valid human principal")
+    })?;
+
+    Ok(TailscaleAuthOutcome {
+        principal,
+        device_scope,
+        claimed_cookies: None,
+    })
+}

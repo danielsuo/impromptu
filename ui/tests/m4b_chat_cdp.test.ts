@@ -2514,11 +2514,11 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
       'ui/components/menu.css',
       'ui/components/tabs.css',
       'ui/components/nav_stack.css',
-      'plugins/workbench/ui/settings.css',
-      'plugins/workbench/ui/feedback.css',
-      'plugins/workbench/ui/shell.css',
-      'plugins/models/ui/quota.css',
-      'plugins/swarm/ui/feed.css',
+      'packages/workbench/ui/settings.css',
+      'packages/workbench/ui/feedback.css',
+      'packages/workbench/ui/shell.css',
+      'packages/models/ui/quota.css',
+      'packages/swarm/ui/feed.css',
     ].map((rel) => readFileSync(join(ROOT_DIR, rel), 'utf8')).join('\n');
 
     const r = await cdp.eval<Record<string, unknown>>(`(async () => {
@@ -2642,7 +2642,6 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
       checkSurface('imp-tabs-vertical', (h) => { const el = document.createElement('imp-tabs'); el.dataset.orientation = 'vertical'; const tl = document.createElement('div'); tl.setAttribute('role', 'tablist'); el.appendChild(tl); h.appendChild(el); return tl; });
       checkSurface('imp-nav-stack-view', (h) => { const el = document.createElement('imp-nav-stack'); const v = document.createElement('div'); v.dataset.part = 'view'; el.appendChild(v); h.appendChild(el); return v; });
       checkSurface('wb-settings', (h) => { const el = document.createElement('div'); el.className = 'imp-wb-settings'; h.appendChild(el); return el; });
-      checkSurface('wb-solo-scroll', (h) => { const el = document.createElement('div'); el.className = 'imp-wb-solo-scroll'; h.appendChild(el); return el; });
       checkSurface('wb-feedback-form', (h) => { const el = document.createElement('div'); el.className = 'imp-wb-fb-form'; h.appendChild(el); return el; });
       checkSurface('models-quota', (h) => { const el = document.createElement('imp-models-quota-view'); h.appendChild(el); return el; });
       checkSurface('swarm-aux-dialog', (h) => { const el = document.createElement('div'); el.className = 'swarm-aux-dialog-body'; h.appendChild(el); return el; });
@@ -2744,6 +2743,7 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
 
       sc.scrollTop = Math.max(0, sc.scrollHeight - sc.clientHeight - 16);
       sc.dispatchEvent(new Event('scroll'));
+      sc.dispatchEvent(new Event('scrollend'));
       feed.items = [...feed.items, mk('m21', 80)];
       await frames();
       const afterNearBottom = snap();
@@ -3636,7 +3636,8 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
       const cbLine = richMsg.querySelector('imp-code-block [data-part="line"]');
       const cbSc = richMsg.querySelector('imp-code-block .imp-cb-scroll');
       cbSc.focus();
-      sel.collapse(cbLine.firstChild, 2);
+      const cbTxt = document.createTreeWalker(cbLine, NodeFilter.SHOW_TEXT).nextNode();
+      sel.collapse(cbTxt, 2);
       await settle();
       const ctrlA = (target) => {
         const ev = new KeyboardEvent('keydown', { key: 'a', code: 'KeyA', ctrlKey: true, bubbles: true, cancelable: true });

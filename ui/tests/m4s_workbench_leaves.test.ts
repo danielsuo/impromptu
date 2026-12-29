@@ -299,3 +299,220 @@ describe('M4-S <imp-nav-stack> horizontal scroll guard', () => {
     assert.equal(isInHorizontalScroller(h, impFrame as unknown as EventTarget), true);
   });
 });
+
+describe('M4-S <imp-list> managed <imp-row> roving tabindex attribute', () => {
+  it('writes explicit tabindex="-1" / "0" HTML attributes on managed rows so non-active custom elements accept programmatic .focus()', () => {
+    class FakeRowEl {
+      readonly nodeType = 1;
+      readonly tagName: string;
+      readonly attrs = new Map<string, string>();
+      readonly dataset: Record<string, string> = {};
+      readonly style: Record<string, string> = {};
+      readonly children: FakeRowEl[] = [];
+      readonly listeners = new Map<string, Array<(ev: unknown) => void>>();
+      parentNode: FakeRowEl | null = null;
+      parentElement: FakeRowEl | null = null;
+      isConnected = false;
+      id = '';
+      title = '';
+      subtitle = '';
+      interactive = false;
+      selected = false;
+      disabled = false;
+      textContent = '';
+      ariaHidden = '';
+      clientHeight = 320;
+      scrollTop = 0;
+      tabindexWrites = 0;
+      readonly ownerDocument: FakeDoc;
+
+      constructor(doc: FakeDoc, tag: string) {
+        this.ownerDocument = doc;
+        this.tagName = tag.toUpperCase();
+      }
+      // Mirrors browser HTMLElement.prototype.tabIndex on custom elements:
+      // default is -1 even when no `tabindex` attribute is present.
+      get tabIndex(): number {
+        const raw = this.attrs.get('tabindex');
+        if (raw === undefined) return -1;
+        const n = Number(raw);
+        return Number.isFinite(n) ? Math.trunc(n) : -1;
+      }
+      set tabIndex(v: number) {
+        this.setAttribute('tabindex', String(Math.trunc(v)));
+      }
+      get nextSibling(): FakeRowEl | null {
+        if (!this.parentElement) return null;
+        const i = this.parentElement.children.indexOf(this);
+        return i >= 0 ? (this.parentElement.children[i + 1] ?? null) : null;
+      }
+      get firstChild(): FakeRowEl | null { return this.children[0] ?? null; }
+      getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
+      hasAttribute(k: string): boolean { return this.attrs.has(k); }
+      setAttribute(k: string, v: string): void {
+        if (k === 'tabindex') this.tabindexWrites += 1;
+        this.attrs.set(k, v);
+      }
+      removeAttribute(k: string): void { this.attrs.delete(k); }
+      toggleAttribute(k: string, force?: boolean): boolean {
+        const on = force === undefined ? !this.attrs.has(k) : Boolean(force);
+        if (on) this.attrs.set(k, '');
+        else this.attrs.delete(k);
+        return on;
+      }
+      prepend(...nodes: FakeRowEl[]): void {
+        for (let i = nodes.length - 1; i >= 0; i--) this.insertBefore(nodes[i]!, this.children[0] ?? null);
+      }
+      append(...nodes: FakeRowEl[]): void {
+        for (const n of nodes) this.insertBefore(n, null);
+      }
+      appendChild(n: FakeRowEl): FakeRowEl { return this.insertBefore(n, null); }
+      insertBefore(node: FakeRowEl, ref: FakeRowEl | null): FakeRowEl {
+        if (node.parentElement) node.remove();
+        node.parentElement = this;
+        node.parentNode = this;
+        node.isConnected = this.isConnected;
+        const idx = ref ? this.children.indexOf(ref) : -1;
+        if (idx >= 0) this.children.splice(idx, 0, node);
+        else this.children.push(node);
+        return node;
+      }
+      remove(): void {
+        if (this.parentElement) {
+          const i = this.parentElement.children.indexOf(this);
+          if (i >= 0) this.parentElement.children.splice(i, 1);
+        }
+        this.parentElement = null;
+        this.parentNode = null;
+        this.isConnected = false;
+        if (this.ownerDocument.activeElement === this) this.ownerDocument.activeElement = this.ownerDocument.body;
+      }
+      contains(other: FakeRowEl | null): boolean {
+        for (let c: FakeRowEl | null = other; c; c = c.parentElement) if (c === this) return true;
+        return false;
+      }
+      closest(sel: string): FakeRowEl | null {
+        const tag = sel.toUpperCase();
+        for (let c: FakeRowEl | null = this; c; c = c.parentElement) if (c.tagName === tag) return c;
+        return null;
+      }
+      querySelector(): null { return null; }
+      querySelectorAll(): FakeRowEl[] { return []; }
+      getBoundingClientRect(): { left: number; top: number; right: number; bottom: number; width: number; height: number } {
+        return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+      }
+      addEventListener(type: string, fn: (ev: unknown) => void, opts?: { signal?: AbortSignal }): void {
+        if (opts?.signal?.aborted) return;
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      }
+      removeEventListener(type: string, fn: (ev: unknown) => void): void {
+        const list = this.listeners.get(type);
+        if (!list) return;
+        this.listeners.set(type, list.filter((x) => x !== fn));
+      }
+      dispatchEvent(): boolean { return true; }
+      // Mirrors Chromium: custom elements only accept programmatic .focus() when an explicit tabindex attribute is set.
+      focus(): void {
+        if (!this.isConnected || !this.hasAttribute('tabindex')) return;
+        this.ownerDocument.activeElement = this;
+      }
+    }
+
+    class FakeDoc {
+      readonly body: FakeRowEl;
+      activeElement: FakeRowEl | null;
+      defaultView = null;
+      constructor() {
+        this.body = new FakeRowEl(this, 'body');
+        this.body.isConnected = true;
+        this.activeElement = this.body;
+      }
+      createElement(tag: string): FakeRowEl { return new FakeRowEl(this, tag); }
+      getElementById(): null { return null; }
+      querySelectorAll(): FakeRowEl[] { return []; }
+      addEventListener(): void {}
+      removeEventListener(): void {}
+    }
+
+    const doc = new FakeDoc();
+    const list = new ImpList<{ readonly id: string; readonly title: string; readonly disabled?: boolean }>();
+    const host = new FakeRowEl(doc, 'imp-list');
+    host.isConnected = true;
+    // Bind DOM surface onto the SSR-safe ImpList instance (methods first so ImpList accessors work).
+    for (const k of Object.getOwnPropertyNames(FakeRowEl.prototype)) {
+      if (k === 'constructor' || k in ImpList.prototype) continue;
+      Object.defineProperty(list, k, Object.getOwnPropertyDescriptor(FakeRowEl.prototype, k)!);
+    }
+    for (const k of Object.keys(host) as Array<keyof FakeRowEl>) {
+      if (k in ImpList.prototype) continue;
+      (list as unknown as Record<string, unknown>)[k] = host[k];
+    }
+
+    const rowsById = new Map<string, FakeRowEl>();
+    list.selection = 'single';
+    list.items = [
+      { id: 'alpha', title: 'Alpha' },
+      { id: 'beta', title: 'Beta' },
+      { id: 'gamma', title: 'Gamma', disabled: true },
+    ];
+    list.renderItem = (item) => {
+      const r = new FakeRowEl(doc, 'imp-row');
+      rowsById.set(item.id, r);
+      return r as unknown as HTMLElement;
+    };
+    list.connectedCallback();
+
+    const alpha = rowsById.get('alpha')!;
+    const beta = rowsById.get('beta')!;
+    const gamma = rowsById.get('gamma')!;
+    assert.equal(alpha.getAttribute('tabindex'), '0', 'active enabled row has tabindex="0"');
+    assert.equal(beta.getAttribute('tabindex'), '-1', 'non-active managed <imp-row> must carry explicit tabindex="-1" (not null)');
+    assert.equal(gamma.getAttribute('tabindex'), '-1', 'disabled managed <imp-row> must carry explicit tabindex="-1"');
+
+    // Programmatic .focus() on non-active beta moves activeElement without putting beta in Tab order.
+    beta.focus();
+    assert.strictEqual(doc.activeElement, beta, 'non-active beta.focus() moves activeElement');
+    assert.equal(beta.getAttribute('tabindex'), '-1', 'beta stays out of sequential Tab order');
+
+    // Steady-state re-render performs 0 redundant tabindex attribute writes.
+    const writesBefore = { a: alpha.tabindexWrites, b: beta.tabindexWrites, g: gamma.tabindexWrites };
+    list.items = list.items;
+    assert.deepEqual(
+      { a: alpha.tabindexWrites, b: beta.tabindexWrites, g: gamma.tabindexWrites },
+      writesBefore,
+      'steady-state re-render avoids redundant tabindex writes',
+    );
+
+    // Active-row transition via keyboard roving updates alpha -> -1 and beta -> 0 cleanly.
+    const prevElement = (globalThis as Record<string, unknown>)['Element'];
+    (globalThis as Record<string, unknown>)['Element'] = FakeRowEl;
+    try {
+      const keyHandlers = host.listeners.get('keydown') ?? [];
+      for (const fn of keyHandlers) {
+        fn({ key: 'ArrowDown', preventDefault() {}, target: list });
+      }
+    } finally {
+      if (prevElement === undefined) delete (globalThis as Record<string, unknown>)['Element'];
+      else (globalThis as Record<string, unknown>)['Element'] = prevElement;
+    }
+    assert.equal(list.activeKey, 'beta', 'ArrowDown advances activeKey to beta');
+    const alpha2 = rowsById.get('alpha')!;
+    const beta2 = rowsById.get('beta')!;
+    assert.equal(alpha2.getAttribute('tabindex'), '-1', 'previous active row drops to tabindex="-1"');
+    assert.equal(beta2.getAttribute('tabindex'), '0', 'new active row promotes to tabindex="0"');
+    assert.strictEqual(doc.activeElement, beta2, 'roving ArrowDown focuses new active row');
+
+    // Disabling the list forces all rows (including active beta) to tabindex="-1", and re-enabling restores "0".
+    list.disabled = true;
+    list.attributeChangedCallback('disabled', null, '');
+    assert.equal(rowsById.get('beta')!.getAttribute('tabindex'), '-1', 'disabled list forces active row to tabindex="-1"');
+    list.disabled = false;
+    list.attributeChangedCallback('disabled', '', null);
+    assert.equal(rowsById.get('beta')!.getAttribute('tabindex'), '0', 're-enabling list restores active row tabindex="0"');
+    assert.equal(rowsById.get('gamma')!.getAttribute('tabindex'), '-1', 'disabled item stays tabindex="-1"');
+
+    list.disconnectedCallback();
+  });
+});

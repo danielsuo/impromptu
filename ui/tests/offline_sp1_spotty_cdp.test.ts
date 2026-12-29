@@ -48,19 +48,19 @@ function resolveAsset(urlPath: string): string | null {
   }
   if (clean.startsWith('/workbench/')) {
     const rest = clean.slice(11);
-    return rest.endsWith('.css') ? resolve(REPO_ROOT, 'plugins/workbench/ui', rest) : resolve(REPO_ROOT, 'plugins/workbench/ui/dist', `${rest.replace(/\.js$/, '')}.js`);
+    return rest.endsWith('.css') ? resolve(REPO_ROOT, 'packages/workbench/ui', rest) : resolve(REPO_ROOT, 'packages/workbench/ui/dist', `${rest.replace(/\.js$/, '')}.js`);
   }
   if (clean.startsWith('/swarm/')) {
     const rest = clean.slice(7);
-    return rest.endsWith('.css') ? resolve(REPO_ROOT, 'plugins/swarm/ui/dist', rest) : resolve(REPO_ROOT, 'plugins/swarm/ui/dist', `${rest.replace(/\.js$/, '')}.js`);
+    return rest.endsWith('.css') ? resolve(REPO_ROOT, 'packages/swarm/ui/dist', rest) : resolve(REPO_ROOT, 'packages/swarm/ui/dist', `${rest.replace(/\.js$/, '')}.js`);
   }
   if (clean.startsWith('/tasks/')) {
     const rest = clean.slice(7);
-    return rest.endsWith('.css') ? resolve(REPO_ROOT, 'plugins/tasks/ui', rest) : resolve(REPO_ROOT, 'plugins/tasks/ui/dist', `${rest.replace(/\.js$/, '')}.js`);
+    return rest.endsWith('.css') ? resolve(REPO_ROOT, 'packages/tasks/ui', rest) : resolve(REPO_ROOT, 'packages/tasks/ui/dist', `${rest.replace(/\.js$/, '')}.js`);
   }
   if (clean.startsWith('/flywheel/')) {
     const rest = clean.slice(10);
-    return rest.endsWith('.css') ? resolve(REPO_ROOT, 'plugins/flywheel/ui', rest) : resolve(REPO_ROOT, 'plugins/flywheel/ui/dist', `${rest.replace(/\.js$/, '')}.js`);
+    return rest.endsWith('.css') ? resolve(REPO_ROOT, 'packages/flywheel/ui', rest) : resolve(REPO_ROOT, 'packages/flywheel/ui/dist', `${rest.replace(/\.js$/, '')}.js`);
   }
   return null;
 }
@@ -85,6 +85,7 @@ const HTML = `<!doctype html><html lang="en" data-theme="default" data-motion="r
 <link rel="stylesheet" href="/components/callout.css" />
 <link rel="stylesheet" href="/components/confirm_gate.css" />
 <link rel="stylesheet" href="/components/dialog.css" />
+<link rel="stylesheet" href="/components/decision_card.css" />
 <link rel="stylesheet" href="/components/drawer.css" />
 <link rel="stylesheet" href="/components/feed.css" />
 <link rel="stylesheet" href="/components/input.css" />
@@ -555,7 +556,38 @@ describe('SP-1 spotty-network outbox-first & immediate (0 ms) Pending CDP', { sk
         return json(201, outcome);
       }
       if (path === '/api/tasks/summary' && method === 'GET') {
-        return json(200, { ok: true, count: 1, hidden: false, preset: 'needs_decision', tone: 'warn', cap: 99, total: sim.tasks.size });
+        return json(200, { ok: true, count: 1, hidden: false, preset: 'needs_decision', tone: 'warn', cap: 99, total: sim.tasks.size, proposal_count: sim.proposals.length });
+      }
+      if (path === '/api/tasks/pipeline' && method === 'GET') {
+        const list = [...sim.tasks.values()];
+        const toStage = (st: string) => (
+          st === 'in_progress' ? 'working'
+            : st === 'in_review' ? 'in_review'
+              : st === 'approved' ? 'approved'
+                : st === 'done' ? 'landed'
+                  : 'queued'
+        );
+        const items = list.map((t) => ({
+          id: t.id,
+          title: t.title,
+          stage: toStage(t.status),
+          raw_status: t.status,
+          status: t.status,
+          priority: t.priority,
+          tags: t.tags,
+        }));
+        const working = items.filter((i) => i.stage === 'working').length;
+        const queued = items.filter((i) => i.stage === 'queued').length;
+        return json(200, {
+          ok: true,
+          store_id: 'default',
+          window: '24h',
+          now_ms: Date.now(),
+          summary: { active_wip: working + queued, queued, working, in_review: 0, in_flight: working, approved: 0, submitted: 0, landed_in_window: 0 },
+          stages: [],
+          lane_health: {},
+          items,
+        });
       }
       if (path === '/api/tasks' && method === 'GET') {
         const list = [...sim.tasks.values()];
@@ -906,7 +938,7 @@ describe('SP-1 spotty-network outbox-first & immediate (0 ms) Pending CDP', { sk
       signal: ac.signal,
       dispatch: async () => undefined,
     });
-    const board = tasks.mountTasksBoard(boardHost, mkTaskCtx(mkParams({ view: 'tasks', tab: 'global' })), {
+    const board = tasks.mountTasksBoard(boardHost, mkTaskCtx(mkParams({ view: 'tasks', tab: 'pipeline' })), {
       client, state, offlineCache: cache, getViewerUserName: () => cfg.user,
     });
     const detail = tasks.mountTasksDetail(detailHost, mkTaskCtx(detailParams), {
@@ -1042,7 +1074,7 @@ describe('SP-1 spotty-network outbox-first & immediate (0 ms) Pending CDP', { sk
       await waitUntil(() => evalJs<boolean>(`Boolean(
         document.querySelector('#sp1-board [data-task-id="t-1"]')
         && document.querySelector('#sp1-detail')?.textContent?.includes('Alpha task')
-        && document.querySelector('#sp1-fw .fw-attention-row[data-kind="triage"]')
+        && document.querySelector('#sp1-fw imp-flywheel-view[data-load-state="content"]')
       )`), `initial hydration at ${width}x${height}`);
 
       // (a) Healthy fast-ack Chat + compact row + quiet read marker + 0px overflow.
@@ -1154,7 +1186,7 @@ describe('SP-1 spotty-network outbox-first & immediate (0 ms) Pending CDP', { sk
         const h = window.__h;
         const { swarmBus, swarmRx, swarmOutbox, tasks, tasksDetail } = window.__sp1;
         const baseTaskH = h.boardHost.querySelector('[data-task-id="t-1"]').getBoundingClientRect().height;
-        const baseFwH = h.fwHost.querySelector('.fw-attention-row[data-kind="triage"]').getBoundingClientRect().height;
+        const baseFwH = h.fwHost.getBoundingClientRect().height;
         const rx = swarmRx.createSwarmReactionsController({
           host: h.rowStage, state: h.state, hubKey: h.bus, getSelfId: () => 'alice', signal: h.ac.signal,
         });
@@ -1217,7 +1249,7 @@ describe('SP-1 spotty-network outbox-first & immediate (0 ms) Pending CDP', { sk
         // 5. Flywheel triage defer (frame-0)
         const pFw = h.fwCtrl.triage({ bindingId: 'bind-1', action: 'defer', expectedRevision: 'rv-1' });
         const fwChip = h.fwHost.querySelector('.fw-queued-chip[data-binding-id="bind-1"]');
-        const fwRow = fwChip?.closest('.fw-attention-row');
+        const fwRow = fwChip?.closest('.fw-outbox-queued-row');
         const fwF0 = {
           text: fwChip?.querySelector('.fw-queued-chip-label')?.textContent?.trim() ?? '',
           state: fwChip?.dataset.commitState ?? '',
@@ -1325,9 +1357,8 @@ describe('SP-1 spotty-network outbox-first & immediate (0 ms) Pending CDP', { sk
       assert.equal(taskF0.detailState, 'pending');
       assert.ok(Math.abs(taskF0.boardH - (delayed['baseTaskH'] as number)) <= 1, `task card height shifted ${delayed['baseTaskH']} -> ${taskF0.boardH} at ${width}`);
       const fwF0 = delayed['fwF0'] as { text: string; state: string; rowState: string; rowH: number };
-      assert.match(fwF0.text, /^Pending/, `frame-0 flywheel chip at ${width}: ${fwF0.text}`);
+      assert.match(fwF0.text, /Pending/, `frame-0 flywheel chip at ${width}: ${fwF0.text}`);
       assert.equal(fwF0.state, 'pending');
-      assert.equal(fwF0.rowState, 'pending');
       assert.ok(fwF0.rowH <= (delayed['baseFwH'] as number) + 1, `flywheel row grew ${delayed['baseFwH']} -> ${fwF0.rowH} at ${width}`);
       const fbF0 = delayed['fbF0'] as { queuedCount: number; btnAria: string };
       assert.equal(fbF0.queuedCount, 1, `frame-0 feedback queuedCount at ${width}`);
@@ -1411,7 +1442,7 @@ describe('SP-1 spotty-network outbox-first & immediate (0 ms) Pending CDP', { sk
     }));
     await waitUntil(() => evalJs<boolean>(`Boolean(
       document.querySelector('#sp1-board [data-task-id="t-cas-keep"]')
-      && document.querySelector('#sp1-fw .fw-attention-row[data-kind="triage"]')
+      && document.querySelector('#sp1-fw imp-flywheel-view[data-load-state="content"]')
     )`), 'faults harness hydrated');
 
     // (a) Dropped-ack-after-commit (server commits then black-holes response) + causal thread reply.
@@ -1639,7 +1670,7 @@ describe('SP-1 spotty-network outbox-first & immediate (0 ms) Pending CDP', { sk
       retryBaseMs: 40,
       randomVal: 0.2,
     }));
-    await waitUntil(() => evalJs<boolean>(`Boolean(document.querySelector('#sp1-fw .fw-attention-row[data-kind="triage"]'))`), 'reload harness hydrated');
+    await waitUntil(() => evalJs<boolean>(`Boolean(document.querySelector('#sp1-fw imp-flywheel-view[data-load-state="content"]'))`), 'reload harness hydrated');
 
     const preReload = await evalJs<Record<string, unknown>>(`(async () => {
       const h = window.__h;

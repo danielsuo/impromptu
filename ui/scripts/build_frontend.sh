@@ -88,7 +88,7 @@ STACK_TSC_SRC=""
 
 # Discover optional downstream stack toolchain helpers without hardcoding any
 # vendor or stack directory name. Mirrors `discover_stack_dirs` in
-# plugins/services/src/contracts/arch.rs: non-hidden, non-symlink, non-OSS
+# packages/services/src/contracts/arch.rs: non-hidden, non-symlink, non-OSS
 # top-level directories under ROOT containing `plugins/` or
 # `verifiers/arch_ratchet.toml` may provide `deploy/frontend_toolchain.sh`.
 # Output is strictly parsed as `NODE_BIN=<abs>` / `TSC_BIN=<abs>` (never sourced
@@ -103,7 +103,7 @@ discover_stack_toolchain() {
   while IFS= read -r -d '' sdir; do
     name="${sdir##*/}"
     case "${name}" in
-      agents|core|imp|plugins|ui|eval|specs|verifiers|scripts|docs|skills|target|node_modules)
+      agents|core|imp|packages|ui|eval|specs|verifiers|scripts|docs|skills|target|node_modules)
         continue
         ;;
     esac
@@ -324,14 +324,14 @@ if [[ -f "${ROOT}/ui/gallery/tsconfig.json" ]]; then
   launch_tsc "gallery" -p "${ROOT}/ui/gallery/tsconfig.json" --noEmit false --outDir "${TMP_OUT}/gallery" --rootDir "${ROOT}/ui"
 fi
 if [[ -f "${ROOT}/ui/shell/tsconfig.json" && -f "${ROOT}/ui/shell/shell_boot.ts" ]]; then
-  launch_tsc "shell_boot" -p "${ROOT}/ui/shell/tsconfig.json" --noEmit false --outDir "${TMP_OUT}/shell_boot" --rootDir "${ROOT}/ui/shell"
+  launch_tsc "shell_boot" -p "${ROOT}/ui/shell/tsconfig.json" --noEmit false --outDir "${TMP_OUT}/shell_boot" --rootDir "${ROOT}/ui"
 fi
-if [[ -d "${ROOT}/plugins" ]]; then
+if [[ -d "${ROOT}/packages" ]]; then
   while IFS= read -r -d '' ptsconfig; do
     pui_dir="$(dirname "${ptsconfig}")"
     pname="$(basename "$(dirname "${pui_dir}")")"
     launch_tsc "plugin_${pname}" -p "${ptsconfig}" --noEmit false --outDir "${TMP_OUT}/plugin_ui/${pname}" --rootDir "${ROOT}"
-  done < <(find "${ROOT}/plugins" -mindepth 3 -maxdepth 3 -type f -path '*/ui/tsconfig.json' -print0 | LC_ALL=C sort -z)
+  done < <(find "${ROOT}/packages" -mindepth 3 -maxdepth 3 -type f -path '*/ui/tsconfig.json' -print0 | LC_ALL=C sort -z)
 fi
 
 TSC_FAIL=0
@@ -369,11 +369,20 @@ if [[ -d "${ROOT}/ui/core" ]]; then
     collect_ts_dir "${cdir#${ROOT}/}"
   done < <(find "${ROOT}/ui/core" -mindepth 1 -maxdepth 1 -type d -print0 | LC_ALL=C sort -z)
 fi
-if [[ -d "${ROOT}/plugins" ]]; then
+if [[ -d "${ROOT}/ui/shell" ]]; then
+  while IFS= read -r -d '' sf; do
+    sbase="$(basename "${sf}")"
+    case "${sbase}" in
+      shell_boot.ts|*.test.ts|*.spec.ts|*.d.ts) continue ;;
+    esac
+    TS_SOURCES+=("ui/shell/${sbase}")
+  done < <(find "${ROOT}/ui/shell" -maxdepth 1 -type f -name '*.ts' -print0 | LC_ALL=C sort -z)
+fi
+if [[ -d "${ROOT}/packages" ]]; then
   while IFS= read -r -d '' ptsconfig; do
     pui_dir="$(dirname "${ptsconfig}")"
     collect_ts_dir "${pui_dir#${ROOT}/}"
-  done < <(find "${ROOT}/plugins" -mindepth 3 -maxdepth 3 -type f -path '*/ui/tsconfig.json' -print0 | LC_ALL=C sort -z)
+  done < <(find "${ROOT}/packages" -mindepth 3 -maxdepth 3 -type f -path '*/ui/tsconfig.json' -print0 | LC_ALL=C sort -z)
 fi
 
 if [[ "${#TS_SOURCES[@]}" -eq 0 ]]; then
@@ -415,8 +424,10 @@ for src_rel in "${TS_SOURCES[@]}"; do
     fi
   elif [[ "${src_rel}" == ui/theme/* && -f "${TMP_OUT}/theme/${stem}.js" ]]; then
     compiled="${TMP_OUT}/theme/${stem}.js"
-  elif [[ "${src_rel}" == plugins/*/ui/* ]]; then
-    pname="${src_rel#plugins/}"
+  elif [[ "${src_rel}" == ui/shell/* ]]; then
+    compiled="${TMP_OUT}/shell_boot/shell/${stem}.js"
+  elif [[ "${src_rel}" == packages/*/ui/* ]]; then
+    pname="${src_rel#packages/}"
     pname="${pname%%/*}"
     compiled="${TMP_OUT}/plugin_ui/${pname}/${dir_rel}/${stem}.js"
   else
@@ -436,7 +447,7 @@ for src_rel in "${TS_SOURCES[@]}"; do
   {
     printf '%s\n' "${banner}"
     printf '%s\n' "// @generated"
-    if [[ "${src_rel}" == plugins/*/ui/* ]]; then
+    if [[ "${src_rel}" == packages/*/ui/* ]]; then
       sed -E \
         -e "s#(from '(\./|\.\./)+[a-z0-9_/]+)';#\1.js';#g" \
         -e "s#(from '@imp/(core|components)/[a-z0-9_/]+)';#\1.js';#g" \
@@ -444,7 +455,7 @@ for src_rel in "${TS_SOURCES[@]}"; do
         -e "s#(import\('@imp/(core|components)/[a-z0-9_/]+)'\)#\1.js')#g" \
         -e "s#(import\('(\./|\.\./)+[a-z0-9_/]+)'\)#\1.js')#g" \
         "${compiled}"
-    elif [[ "${src_rel}" == ui/theme/* || "${src_rel}" == ui/components/* || "${src_rel}" == ui/core/* ]]; then
+    elif [[ "${src_rel}" == ui/theme/* || "${src_rel}" == ui/components/* || "${src_rel}" == ui/core/* || "${src_rel}" == ui/shell/* ]]; then
       sed -E "s#(from '(\./|\.\./)+[a-z0-9_/]+)';#\1.js';#g" "${compiled}"
     else
       cat "${compiled}"
@@ -481,8 +492,8 @@ if [[ "${HAS_JS_MINIFY}" == "1" ]]; then
       exit 127
     fi
     MANGLE_ARGS=(--tsc "${RESOLVED_TSC:-}" --manifest "${STAGE_MANIFEST}")
-    if [[ -f "${TMP_OUT}/shell_boot/shell_boot.js" ]]; then
-      MANGLE_ARGS+=(--file "${TMP_OUT}/shell_boot/shell_boot.js")
+    if [[ -f "${TMP_OUT}/shell_boot/shell/shell_boot.js" ]]; then
+      MANGLE_ARGS+=(--file "${TMP_OUT}/shell_boot/shell/shell_boot.js")
     fi
     "${RESOLVED_NODE}" --experimental-strip-types --no-warnings "${ROOT}/ui/scripts/mangle_js.ts" "${MANGLE_ARGS[@]}"
   fi
@@ -903,9 +914,9 @@ PY
   fi
 fi
 
-# Sync/check paired plugin `ui/dist/*.css` mirrors (e.g. `plugins/swarm/ui/dist/*.css`)
+# Sync/check paired plugin `ui/dist/*.css` mirrors (e.g. `packages/swarm/ui/dist/*.css`)
 # when a plugin ships compiled stylesheets alongside its `ui/dist/*.js` bundle.
-if [[ -d "${ROOT}/plugins" ]]; then
+if [[ -d "${ROOT}/packages" ]]; then
   while IFS= read -r -d '' pdist_css; do
     pdist_dir="$(dirname "${pdist_css}")"
     pui_dir="$(dirname "${pdist_dir}")"
@@ -923,7 +934,7 @@ if [[ -d "${ROOT}/plugins" ]]; then
         cp "${psrc_css}" "${pdist_css}"
       fi
     fi
-  done < <(find "${ROOT}/plugins" -mindepth 4 -maxdepth 4 -type f -path '*/ui/dist/*.css' -print0 | LC_ALL=C sort -z)
+  done < <(find "${ROOT}/packages" -mindepth 4 -maxdepth 4 -type f -path '*/ui/dist/*.css' -print0 | LC_ALL=C sort -z)
 fi
 
 # Emit/check the dev-only Component Gallery module map (`ui/gallery/dist/dev_modules.json`)
@@ -1521,13 +1532,19 @@ theme_bootstrap = extract_theme_bootstrap(theme_js_file)
 
 # Standalone static-shell loader for GET /shell.html (specs/offline.md §4.1), compiled from ui/shell/shell_boot.ts.
 # Kept outside ui/core/ and ui/dist/boot.js so critical-boot and @imp/core budgets stay tight.
-shell_boot_compiled = pathlib.Path(sys.argv[3]) / "shell_boot" / "shell_boot.js"
+shell_boot_compiled = pathlib.Path(sys.argv[3]) / "shell_boot" / "shell" / "shell_boot.js"
 if not shell_boot_compiled.is_file():
     raise SystemExit("  ✗ Missing compiled ui/shell/shell_boot.ts output")
+shell_boot_min = (
+    minify_js(shell_boot_compiled.read_text(encoding="utf-8"))
+    .strip()
+    .replace("'./direct_store_boot.js'", "'./shell/direct_store_boot.js'")
+    .replace('"./direct_store_boot.js"', '"./shell/direct_store_boot.js"')
+)
 shell_boot_js = (
     "// Code generated by tsc from ui/shell/shell_boot.ts. DO NOT EDIT.\n"
     "// @generated\n"
-    + minify_js(shell_boot_compiled.read_text(encoding="utf-8")).strip()
+    + shell_boot_min
     + "\n"
 ).encode("utf-8")
 
@@ -1572,6 +1589,12 @@ if comp_dir.is_dir():
             js_key = f"ui/components/{js_p.name}"
             assets[js_key] = manifest_entry(js_p.read_bytes(), "text/javascript; charset=utf-8")
             embed_sources[js_key] = f"../{js_p.relative_to(ui_dir).as_posix()}"
+shell_dist = ui_dir / "shell" / "dist"
+if shell_dist.is_dir():
+    for js_p in sorted(shell_dist.glob("*.js")):
+        js_key = f"ui/shell/{js_p.name}"
+        assets[js_key] = manifest_entry(js_p.read_bytes(), "text/javascript; charset=utf-8")
+        embed_sources[js_key] = f"../{js_p.relative_to(ui_dir).as_posix()}"
 
 # Enforce ui/SPEC.md §1.1–§1.2: zero gallery or plugin entries in public /assets/<sha16>/ui/*.
 generated_docs: dict[str, dict[str, object]] = {}
@@ -1635,7 +1658,7 @@ static_csp = (
 )
 shell_html_bytes = (
     "<!doctype html>\n"
-    '<html lang="en" data-theme="terminal-one-dark" data-scheme="dark">\n'
+    '<html lang="en" dir="ltr" data-theme="terminal-one-dark" data-scheme="dark">\n'
     "<head>\n"
     '  <meta charset="utf-8">\n'
     '  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">\n'
@@ -1711,15 +1734,16 @@ if [[ "${CHECK_ONLY}" == "1" ]]; then
   check_stale_dist_dir "ui/theme/dist"
   check_stale_dist_dir "ui/components/dist"
   check_stale_dist_dir "ui/core/dist"
+  check_stale_dist_dir "ui/shell/dist"
   if [[ -d "${ROOT}/ui/core" ]]; then
     while IFS= read -r -d '' cdist; do
       check_stale_dist_dir "${cdist#${ROOT}/}"
     done < <(find "${ROOT}/ui/core" -mindepth 2 -maxdepth 2 -type d -name 'dist' -print0 | LC_ALL=C sort -z)
   fi
-  if [[ -d "${ROOT}/plugins" ]]; then
+  if [[ -d "${ROOT}/packages" ]]; then
     while IFS= read -r -d '' pdist; do
       check_stale_dist_dir "${pdist#${ROOT}/}"
-    done < <(find "${ROOT}/plugins" -mindepth 3 -maxdepth 3 -type d -path '*/ui/dist' -print0 | LC_ALL=C sort -z)
+    done < <(find "${ROOT}/packages" -mindepth 3 -maxdepth 3 -type d -path '*/ui/dist' -print0 | LC_ALL=C sort -z)
   fi
   if ! run_gen_cem; then
     DRIFT=1

@@ -11,7 +11,7 @@ use super::OutputFormat;
 use clap::Subcommand;
 use drive::{DriveCallOpts, DriveStateOpts};
 use impromptu_core::plugin::{CommandDecl, CommandDescriptor, LayoutDecl, LayoutDescriptor, ManifestCapabilities, WidgetDecl, WidgetDescriptor, WidgetMode};
-use impromptu_turn::schema_for;
+use impromptu_core::rpc::schema_for;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 

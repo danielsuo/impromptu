@@ -1,6 +1,6 @@
 /**
  * Deterministic unit, adversarial security-boundary, and static-purity suite for all 6 M2b
- * headless `@imp/core` v2.0 modules: `ui/core/webmcp/{registry,browser,server}.ts` and
+ * headless v2.0 modules: `ui/core/webmcp/{registry,browser}.ts`, `ui/shell/webmcp_server.ts`, and
  * `ui/core/{mount,layout,widgets}.ts` (paired with live headless Chrome CDP tests in
  * `ui/tests/m2b_core_cdp.test.ts`).
  */
@@ -15,8 +15,11 @@ import { gzipSync } from 'node:zlib';
 
 registerHooks({
   resolve(spec, ctx, next) {
-    if ((ctx.parentURL?.includes('/ui/core/webmcp/dist/') || ctx.parentURL?.includes('/ui/core/host/dist/')) && spec.startsWith('../') && spec.endsWith('.js')) {
+    if (ctx.parentURL?.includes('/ui/core/webmcp/dist/') && spec.startsWith('../') && spec.endsWith('.js')) {
       return next(`../../dist/${spec.slice(3)}`, ctx);
+    }
+    if (ctx.parentURL?.includes('/ui/shell/dist/') && spec.startsWith('../core/') && spec.endsWith('.js')) {
+      return next(`../../core/dist/${spec.slice('../core/'.length)}`, ctx);
     }
     return next(spec, ctx);
   },
@@ -71,7 +74,7 @@ import type { CapabilityManifest, ConfirmIntent } from '../core/doors.ts';
 import type { LayoutDocument, LayoutNode } from '../core/layout.ts';
 import type { JsonObject, JsonValue, Signal, UiDocument, UiState } from '../core/mount.ts';
 import type { ModelContextLike, ModelContextToolDef } from '../core/webmcp/browser.ts';
-import type { ServerDriveReply, ServerRelayTransport, TabPresence } from '../core/host/webmcp_server.ts';
+import type { ServerDriveReply, ServerRelayTransport, TabPresence } from '../shell/webmcp_server.ts';
 import type { ResolvedTheme, SandboxFrameRequest } from '../core/widgets.ts';
 
 const {
@@ -91,17 +94,17 @@ const {
   attachServerWebMcp,
   constantTimeEqual,
   mintTabId,
-} = await import('../core/host/dist/webmcp_server.js');
+} = await import('../shell/dist/webmcp_server.js');
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const UI_DIR = resolve(TEST_DIR, '..');
 const M2B_SOURCES = [
-  ['webmcp/registry.ts', 'webmcp/dist/registry.js'],
-  ['webmcp/browser.ts', 'webmcp/dist/browser.js'],
-  ['host/webmcp_server.ts', 'host/dist/webmcp_server.js'],
-  ['mount.ts', 'dist/mount.js'],
-  ['layout.ts', 'dist/layout.js'],
-  ['widgets.ts', 'dist/widgets.js'],
+  ['core/webmcp/registry.ts', 'core/webmcp/dist/registry.js'],
+  ['core/webmcp/browser.ts', 'core/webmcp/dist/browser.js'],
+  ['shell/webmcp_server.ts', 'shell/dist/webmcp_server.js'],
+  ['core/mount.ts', 'core/dist/mount.js'],
+  ['core/layout.ts', 'core/dist/layout.js'],
+  ['core/widgets.ts', 'core/dist/widgets.js'],
 ] as const;
 
 // Minimal synchronous DOM fake for deterministic Node tests (real DOM tested in m2b_core_cdp.test.ts).
@@ -293,7 +296,7 @@ describe('M2b static purity, DAG, prototype hygiene & size discipline', () => {
     let totalLoc = 0;
     const strippedJs: Buffer[] = [];
     for (const [tsRel, jsRel] of M2B_SOURCES) {
-      const ts = readFileSync(resolve(UI_DIR, 'core', tsRel), 'utf8');
+      const ts = readFileSync(resolve(UI_DIR, tsRel), 'utf8');
       const code = stripCode(ts);
       totalLoc += ts.split('\n').length - (ts.endsWith('\n') ? 1 : 0);
 
@@ -302,16 +305,16 @@ describe('M2b static purity, DAG, prototype hygiene & size discipline', () => {
       assert.doesNotMatch(code, /\beval\s*\(|\bnew\s+Function\b|\.(?:innerHTML|outerHTML)\b|insertAdjacentHTML|document\.write/, `${tsRel} uses unsafe dynamic code/HTML`);
       assert.doesNotMatch(code, /window\.__IMP_|\bfetch\s*\(|new\s+(?:WebSocket|EventSource|XMLHttpRequest)\b/, `${tsRel} leaks global/network`);
       assert.doesNotMatch(code, /\b(?:channels|kanban|observatory|models_widget|feedback_triage|agents_table)\b/i, `${tsRel} leaks domain symbol`);
-      if (tsRel !== 'webmcp/browser.ts') {
+      if (tsRel !== 'core/webmcp/browser.ts') {
         assert.doesNotMatch(code, /\b(?:modelContext|toolManager)\b/, `${tsRel} must not touch browser WebMCP globals`);
       }
       for (const m of code.matchAll(/\bfrom\s+['"]([^'"]+)['"]/g)) {
         const spec = m[1]!;
         assert.ok(spec.startsWith('./') || spec.startsWith('../'), `${tsRel} imports non-relative 3P/alias module: ${spec}`);
-        assert.doesNotMatch(spec, /components|widgets\/|plugins|sdk|assets/, `${tsRel} violates headless core DAG: ${spec}`);
+        assert.doesNotMatch(spec, /components|widgets\/|packages|plugins|sdk|assets/, `${tsRel} violates headless core DAG: ${spec}`);
       }
 
-      const js = readFileSync(resolve(UI_DIR, 'core', jsRel), 'utf8');
+      const js = readFileSync(resolve(UI_DIR, jsRel), 'utf8');
       const body = js.replace(/\/\*[\s\S]*?\*\/|^\s*\/\/.*$/gm, '').split('\n').map((l) => l.trim()).filter(Boolean).join('\n');
       const buf = Buffer.from(body, 'utf8');
       strippedJs.push(buf);
@@ -593,7 +596,7 @@ describe('Edge Case #1: webmcp/registry.ts <= 32-tool cap, priority/modal gating
   });
 });
 
-describe('Edge Case #2: host/webmcp_server.ts reply_nonce, expectEpoch, E_HUMAN_ACTIVE & stopAgentDriving', () => {
+describe('Edge Case #2: shell/webmcp_server.ts reply_nonce, expectEpoch, E_HUMAN_ACTIVE & stopAgentDriving', () => {
   it('fails closed on bad/replayed nonce or tab, returns E_STALE_TARGET + snapshot, enforces E_HUMAN_ACTIVE per pane, and emits terminal E_ABORTED on stopAgentDriving', async () => {
     resetFocusState();
     const doc = new FakeDocument();

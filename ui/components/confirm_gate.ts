@@ -2,6 +2,7 @@
 import { type ConfirmIntent, type ConfirmSeal, type DoorClass, sealConfirmHandler } from '../core/doors';
 import { type DrivableHandle, attachDrivable } from '../core/drivable';
 import { isElementVisible, pushFocusScope } from '../core/focus';
+import { escapeApprovalText } from '../core/format';
 import { attachPress } from '../core/press';
 import { type ImpBadge, defineBadge } from './badge';
 import { ImpDialog } from './dialog';
@@ -195,7 +196,7 @@ export class ImpConfirmGate extends HTMLElement {
     } catch (err) {
       if (run !== this._runId || !this._ac) return;
       this._pending = false;
-      if (this._errEl) { this._errEl.textContent = err instanceof Error ? err.message : String(err); this._errEl.hidden = false; }
+      if (this._errEl) { this._errEl.textContent = escapeApprovalText(err instanceof Error ? err.message : String(err)); this._errEl.hidden = false; }
       this._syncControls(); this._drv?.bumpEpoch();
     }
   }
@@ -203,6 +204,7 @@ export class ImpConfirmGate extends HTMLElement {
   private _sync(): void {
     if (!this._panel || !this._doorBadge || !this._provBadge || !this._dl || !this._matchWrap || !this._matchLbl) return;
     const [inline, tone, intent, req, doc] = [this.variant === 'inline', this.tone, this._intent, this.requireMatch, this.ownerDocument];
+    const title = escapeApprovalText(this.title), desc = escapeApprovalText(this.description);
     this.dataset['tone'] = tone; this.dataset['variant'] = this.variant;
     if (inline) {
       if (this._dlg) { this._scopeAc?.abort(); this._scopeAc = null; this._opener = null; this._dlg.open = false; this._dlg.hidden = true; this._dlg.remove(); }
@@ -211,31 +213,31 @@ export class ImpConfirmGate extends HTMLElement {
       const dlg = this._ensureDlg(); dlg.hidden = false;
       if (!dlg.contains(this._panel)) dlg.appendChild(this._panel);
       if (dlg.parentNode !== this) this.appendChild(dlg);
-      dlg.title = this.title; dlg.description = this.description;
+      dlg.title = title; dlg.description = desc;
       if (this.open && !dlg.open && this._ac) this._openModalDlg(dlg);
     }
     this._panel.hidden = inline && !this.open;
-    this._inlineTitle!.textContent = this.title; this._inlineDesc!.textContent = this.description;
+    this._inlineTitle!.textContent = title; this._inlineDesc!.textContent = desc;
     this._inlineDesc!.hidden = !inline || !this.description;
     this._doorBadge.tone = tone; this._doorBadge.textContent = this.reversibility === 'one-way' ? 'One-way · cannot undo' : this.reversibility;
     if (intent) {
-      this._provBadge.hidden = false; this._provBadge.textContent = `${intent.caller.actorLabel} (${intent.caller.source})`;
+      this._provBadge.hidden = false; this._provBadge.textContent = escapeApprovalText(`${intent.caller.actorLabel} (${intent.caller.source})`);
       const pairs: [string, string][] = [['Command', intent.commandId]];
       if (intent.target) pairs.push(['Target', intent.target]);
       for (const d of intent.details ?? []) pairs.push([d.key, d.value]);
       if (intent.capabilities.length) pairs.push(['Capabilities', intent.capabilities.join(', ')]);
-      this._dl.replaceChildren(...pairs.flatMap(([k, v]) => [Object.assign(doc.createElement('dt'), { textContent: k }), Object.assign(doc.createElement('dd'), { textContent: v })]));
+      this._dl.replaceChildren(...pairs.flatMap(([k, v]) => [Object.assign(doc.createElement('dt'), { textContent: escapeApprovalText(k) }), Object.assign(doc.createElement('dd'), { textContent: escapeApprovalText(v) })]));
       this._dl.hidden = false;
     } else { this._provBadge.hidden = true; this._dl.replaceChildren(); this._dl.hidden = true; }
-    this._matchWrap.hidden = !req; if (req) this._matchLbl.textContent = `Type "${req}" to confirm`;
+    this._matchWrap.hidden = !req; if (req) this._matchLbl.textContent = `Type "${escapeApprovalText(req)}" to confirm`;
     this._syncControls();
   }
   private _syncControls(): void {
     if (!this._confirmBtn || !this._cancelBtn || !this._input) return;
     this.toggleAttribute('data-pending', this._pending); this.toggleAttribute('data-guarded', this._guarded);
     if (this._dlg) { this._dlg.loading = this._pending; this._dlg.dismissible = !this._pending; }
-    this._cancelBtn.textContent = this.cancelLabel; this._cancelBtn.disabled = this._pending;
-    this._confirmBtn.textContent = this.confirmLabel;
+    this._cancelBtn.textContent = escapeApprovalText(this.cancelLabel); this._cancelBtn.disabled = this._pending;
+    this._confirmBtn.textContent = escapeApprovalText(this.confirmLabel);
     this._confirmBtn.disabled = this._pending || this._guarded || !this.matchSatisfied;
     if (this._pending) this._confirmBtn.setAttribute('aria-busy', 'true'); else this._confirmBtn.removeAttribute('aria-busy');
     this._input.disabled = this._pending;

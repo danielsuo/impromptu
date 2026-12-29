@@ -131,7 +131,7 @@ Three structural approaches were evaluated:
     lanes & engine controls, lane/batch/override drawers, Pipeline Items, and
     Trends & Dwell via `/api/tasks/pipeline`). `Flywheel` (`/?view=flywheel`,
     `plugins/flywheel`) stays focused strictly on managing Impromptu: calm
-    verdict + **Triaging**, stack-layered **Sources & Executors**,
+    verdict + **Needs You**, stack-layered **Sources & Executors**,
     **Auto-Fixing**, and **Project Health** (suites, ratchets, findings, and
     manual re-runs). Neither plugin imports the other's Rust crate or TypeScript
     bundle. Both share one canonical `Store` triage contract
@@ -182,8 +182,8 @@ icon derive from one deterministic `FlywheelVerdict` computed over live state:
 
 | Verdict State | Entry Predicate | Top Verdict Copy (Plain English) | Visual Tone & Icon | Bottom-Nav Badge |
 |---|---|---|---|---|
-| **`needs_you` (blocking)** | `blocking_count > 0` (global circuit breaker open, promote lane halted on canary/culprit failure, `gate = "blocking"` health suite failed/errored, or merge train halted past auto-recovery) | `Blocked · {blocking_count} blocking` (+ `· {action_count} to review` if `> 0`) — names primary blocker | `--imp-danger` + `shield-alert` | `{ tone: "danger", count: needs_you_count, cap: 99 }` |
-| **`needs_you` (action)** | `blocking_count == 0` and `action_needed_count > 0` (operator pause active, failure-parked tasks, pending human triage items, human-waiting/stranded flywheel tasks, or non-blocking suite runner crash) | `{action_needed_count} need you · Pipeline shipping ({landed_rate}/hr)` | `--imp-warn` + `alert-triangle` | `{ tone: "warn", count: needs_you_count, cap: 99 }` |
+| **`needs_you` (blocking)** | `blocking_count > 0` (global circuit breaker open, promote lane halted on canary/culprit failure, `gate = "blocking"` health suite failed/errored/timed out, or merge train halted past auto-recovery) | `Blocked · {blocking_count} blocking` (+ `· {action_count} to review` if `> 0`) — names primary blocker | `--imp-danger` + `shield-alert` | `{ tone: "danger", count: needs_you_count, cap: 99 }` |
+| **`needs_you` (action)** | `blocking_count == 0` and `action_needed_count > 0` (operator pause active, failure-parked tasks, pending human triage items, human-waiting/stranded flywheel tasks, or non-blocking `gate = "triage"` / `"advisory"` suite execution error) | `{action_needed_count} need you · Pipeline shipping ({landed_rate}/hr)` | `--imp-warn` + `alert-triangle` | `{ tone: "warn", count: needs_you_count, cap: 99 }` |
 | **`swarm_working`** | `needs_you_count == 0` and `active_wip > 0` | `Healthy · nothing needs you · {in_flight} in flight, {landing} landing` | `--imp-ok` dot on quiet neutral surface + `check-circle` | **`null`** *(no badge — zero noise)* |
 | **`healthy_idle`** | `needs_you_count == 0` and `active_wip == 0` | `Healthy · idle · Live @{live_rev} · {suites_clean}/{suites_active} suites clean` | `--imp-ok` dot on quiet neutral surface + `check-circle` | **`null`** *(no badge)* |
 
@@ -192,10 +192,13 @@ icon derive from one deterministic `FlywheelVerdict` computed over live state:
 <!-- enableFinding(LINE_OVER_80) -->
 
 `needs_you_count = blocking_count + action_needed_count` MUST equal the exact
-number of items in the `Needs You` queue (§2.4). Autonomous handoffs (normal
-worker turns, active reviews within SLA, queued merge-train batches, healthy
-`depends_on` waits, snoozed triage with `until_ms > now_ms`, accepted triage
-with an active fix task, and advisory goal gaps) MUST NEVER increment
+number of items in the `Needs You` queue (§2.4; `attention_items_total`).
+Autonomous handoffs (normal worker turns, active reviews within SLA, queued
+merge-train batches, healthy `depends_on` waits, dependency-blocked parents with
+live active `subtask_of`/`child_of` children, `TAG_SUPERSEDED` (`superseded`)
+tasks, snoozed tasks with `deferred_until_ms > now_ms`, snoozed triage with
+`until_ms > now_ms`, accepted non-terminal triage bindings — including `Queued`
+bindings awaiting a dispatch slot — and advisory goal gaps) MUST NEVER increment
 `needs_you_count`.
 
 ### 2.2 Q1 — Single-Source-of-Truth KPI Dictionary
@@ -214,8 +217,8 @@ same projection formulas so external digests never contradict `/?view=flywheel`.
 
 | KPI | Scope | Canonical Label & Primary Value | Exact Formula & Algebraic Invariant | Sub-line & Tap-to-Explain Reconciliation |
 |---|---|---|---|---|
-| **Needs You** | `Now` | `Needs You: K` (hidden / `0` when clear) | `K = blocking_count + action_needed_count`, deduplicated by canonical subject (`lane`, `task_id`, `binding_id`, `suite_id`). | Breakdown by kind (`breaker`, `train`, `parked`, `triage`, `stranded`, `gate`) + oldest waiting age. |
-| **Queued** | `Now` | `Queued: Q` | Active items in `PipelineStage::Queued`, partitioned disjointly into `ready_count` (runnable unparked `todo` with all typed `depends_on` satisfied) + `dag_waiting_count` (waiting solely on active typed `depends_on` tasks) + `attention_blocked_count` (failure-parked, `waiting_on` human / `awaiting_trust`, or prose-only stranded) + `stopped_count` (operator-stopped). **Invariant:** `Q == ready + dag_waiting + attention_blocked + stopped`. | Sub-line: `{ready} ready · {dag_waiting} on deps` (+ `· {attention_blocked} parked/blocked` in `--imp-warn` only when `> 0`). Bottleneck tone fires **only** when `attention_blocked > 0` or `ready > 0` with oldest ready wait exceeding queue SLA (default `45m`) — never for healthy `dag_waiting` tasks. |
+| **Needs You** | `Now` | `Needs You: K` (hidden / `0` when clear) | `K = blocking_count + action_needed_count`, deduplicated by canonical subject (`lane`, `task_id`, `binding_id`, `suite_id`); excludes `TAG_SUPERSEDED` and snoozed (`deferred_until_ms > now_ms`) tasks. | Breakdown by kind (`breaker`, `train`, `parked`, `triage`, `stranded`, `gate`) + oldest waiting age. |
+| **Queued** | `Now` | `Queued: Q` | Active items in `PipelineStage::Queued`, partitioned disjointly into `ready_count` (runnable unparked `todo` with all typed `depends_on` satisfied) + `dag_waiting_count` (`QueuedBucket::DagWaiting`: waiting on active typed `depends_on` tasks, or `BlockerCategory::Dependency` parents with `>= 1` live non-terminal, non-superseded `subtask_of`/`child_of` child) + `attention_blocked_count` (failure-parked, `needs_decision`, `waiting_on` human / `awaiting_trust`, or stranded without an active typed `depends_on` edge or live active child) + `stopped_count` (operator-stopped). **Invariant:** `Q == ready + dag_waiting + attention_blocked + stopped`. | Sub-line: `{ready} ready · {dag_waiting} on deps` (+ `· {attention_blocked} parked/blocked` in `--imp-warn` only when `> 0`). Bottleneck tone fires **only** when `attention_blocked > 0` or `ready > 0` with oldest ready wait exceeding queue SLA (default `45m`) — never for healthy `dag_waiting` tasks. |
 | **In Flight** | `Now` | `In Flight: F` | `F = working_count + in_review_count`. Worker utilization: `workers_active / workers_max` (or `working_count` when pool cap is unconfigured). | Sub-line: `{workers_active}/{workers_max} workers · {in_review} review` (no cryptic `w`/`r`). Explain popover shows reviewer pool utilization, median/p90 active turn age, and any stalled/orphan seats. |
 | **Approved** *(Submit Lane)* | `Now` | `Approved: A` | Active items with verified review approval and no landed change yet, partitioned into `in_batch_count` (inside `active_prep.candidate_task_ids`) + `waiting_batch_count`. | Sub-line: `batch #{id} {phase}` when active, `clear` when `0`. Tone is calm `--imp-accent` while actively draining within SLA; `--imp-warn` only when submit lane is paused, backing off, or oldest approved wait exceeds submit SLA (`45m`). |
 | **Promoting** *(Promote Lane)* | `Now` | `Promoting: P` | Active items with a landed change awaiting canary/live promotion (`PipelineStage::Submitted`). | Sub-line always labels revision role: `to @{target_tip}` (plus `+{k-1}` when multiple distinct changes are promoting — never reversed `first..last4` suffixes) and `live @{live_promoted_rev}` when idle. Header and Promote pill always show `live @{live_promoted_rev}` explicitly (`PromoteTrainState.last_promoted_rev`, plus `last_promoted_binary_rev` in drawer when docs/UI fast-path promoted ahead of binary). |
@@ -254,8 +257,8 @@ fields:
 
 | `display_status` | Predicate | Badge Label | Tone & Icon | Default Placement |
 |---|---|---|---|---|
-| **`blocking_fail`** | `gate == "blocking"` and (`last_status in {"fail","error"}` or `!ratchet_ok`) | `Blocking` | `--imp-danger` + `x-circle` | Surfaces in `Needs You` (blocking) + top of `Project Health`. |
-| **`run_error`** | `gate != "blocking"` and `last_status == "error"` (command crash, timeout, malformed report) | `Check error` | `--imp-warn` + `alert-circle` | Surfaces in `Needs You` (action) + top of `Project Health` with 1-click `Re-run`. |
+| **`blocking_fail`** | `gate == "blocking"` and (`last_status in {"fail","error"}` or `!ratchet_ok`) | `Blocking` | `--imp-danger` + `x-circle` | Surfaces in `Needs You` (`Blocking` / `P0`, `blocks_landing: true`, `kind_label: "Health check"`) + top of `Project Health`. |
+| **`run_error`** | `gate != "blocking"` and `last_status == "error"` (command crash, timeout, malformed report) | `Check error` | `--imp-warn` + `alert-circle` | Surfaces in `Needs You` (`ActionNeeded` / `P2`, `blocks_landing: false`, `kind_label: "Health check"`) + top of `Project Health` with 1-click `Re-run`. |
 | **`needs_triage`** | `gate == "triage"` and (`!ratchet_ok` or `unhandled_error_findings > 0`) | `Needs triage ({n})` | `--imp-warn` + `inbox` | Grouped proposal surfaces in `Needs You`; suite row shows `[Triage]` + `[Run]`. *(Never red `Failed`.)* |
 | **`fixing`** | `gate == "triage"` and all open error findings / ratchet breaches belong to `Accepted` bindings with active fix tasks (`unhandled_error_findings == 0`, `fixing_count > 0`) | `Fixing ({k})` | `--imp-accent` + `wrench` | Surfaces in `Swarm Auto-Fixing`; suite row links directly to `task-<N>`. |
 | **`advisory`** | (`gate == "advisory"` and (`!ratchet_ok` or `net_new_findings > 0`)) or (`gate == "triage"` with warn-only unhandled findings and `ratchet_ok`) | `Advisory ({n})` | `--imp-info` + `info` | Calm row in `Project Health`; zero `Needs You` alert. |
@@ -265,6 +268,24 @@ fields:
 <!-- mdformat on -->
 
 <!-- enableFinding(LINE_OVER_80) -->
+
+Dashboard suite alerts (`HealthSuiteAlert`, declared in
+`ui/src/flywheel_index.rs`, populated in `ui/src/flywheel_snapshot.rs`, and
+projected by `ui/src/api_flywheel_hot/verdict.rs`) derive severity strictly
+from `gate`: `gate = "blocking"` suites with `last_status` in
+`fail | failed | error | run_error | timeout` emit `AttentionSeverity::Blocking`
+(`P0`, `blocks_landing: true`), whereas `gate = "triage"` and
+`gate = "advisory"` suites with execution errors (`error | run_error |
+timeout`) emit `AttentionSeverity::ActionNeeded` (`P2`,
+`blocks_landing: false`, never flipping `verdict` to `blocking` / `Blocked:`),
+and non-blocking `fail`/`failed` runs stay omitted from suite alerts (handled
+via findings and triage bindings). Both keep `kind = "gate"`,
+`kind_label = "Health check"`, `source_label = "Project Health"`,
+`primary_action = "run_health_suite"`, and title `"{label} check failed to run"`
+on run errors (or `"{label} blocking check failed"` on blocking failures),
+stripping `health suite '<id>' exited with code N (...):` wrapper boilerplate
+from `detail` and `why_it_matters` while retaining the full `last_error` in
+`/api/flywheel/health`.
 
 3.  **Check-level clarity (no proximity false alarms, `OD-2`):**
     -   **`over_limit`** (`value > baseline` for `down`, `value < baseline` for
@@ -338,13 +359,36 @@ Health classifies into **exactly one** ownership bucket:
 
 | Ownership Bucket | Meaning to Operator | Concrete Members | Presentation & Required Metadata |
 |---|---|---|---|
-| **1. `Needs You`** *(Human Action Required)* | *"Act on these K items (or snooze/dismiss them), then you are done."* | **(a)** Global circuit breaker open or operator dispatch/train pause active. **(b)** Promote lane halted on canary failure / culprit revision (`PromoteTrainState.blocked_culprit_cl`, projected as `blocked_culprit_rev`), or Merge lane stuck in `baseline_red` / repeated error backoff past threshold. **(c)** Failure-parked tasks (`parked_items[]`, e.g. retry/step-cap/canary exhaustion) and stalled active tasks breaching SLA. **(d)** `gate = "blocking"` health suite failure or any active suite `run_error`. **(e)** `Pending` human triage bindings (`health:*` grouped rule/ratchet proposals, `shift_left` verifier proposals, external issues/PRs, `media` proposals, untrusted feedback), excluding superseded bindings cleared by `>= 2` clean runs (`OD-5`). **(f)** Flywheel tasks waiting on viewer decision/trust (`waiting_on`, `awaiting_trust`) or stranded by prose-only task blockers lacking typed `depends_on` edges. | Expanded at top of page (sorted: `blocking` first -> priority `P0..P4` -> descending `blocks_count` blast radius -> oldest age; first `5` shown inline with `Show all K`). Every row MUST carry: **1-sentence plain-English ask**, **why / blast radius** (`blocks N tasks`, `holds M ready`), **age**, **1-tap primary CTA**, and **1–2 secondary CTAs**. |
-| **2. `Swarm Auto-Fixing`** *(Autonomous Remediation in Flight)* | *"The system already owns this — no action needed unless you want to watch or override."* | **(a)** `Accepted` health, `shift_left`, and feedback triage bindings whose linked `task-<N>` is active (`queued`, `working`, `in_review`, `approved`, `promoting`). **(b)** Active MergeTrain conflict-peel auto-rebases and baseline-recovery probes (`batch #<id>`). **(c)** Active PromoteTrain canary verification / automatic culprit bisection. **(d)** Normal in-flight worker and reviewer pipeline execution. | Calm compact strip (`Swarm fixing ({M})`) + clickable links on every owning suite/finding (`Fixing -> task-312 · @worker · in review · diff`). Zero red/amber styling; 1-click `[View Task]` or `[Open Diff]` for curiosity or override. |
-| **3. `Background / Informational`** *(Healthy, Sequenced, Snoozed, or Historical)* | *"Safe to ignore; one click away when investigating."* | **(a)** `Passing` and `Advisory` health suites, within-limit ratchet progress (`K toward goal`), and baseline-capped debt. **(b)** `Deferred` (snoozed, showing `until` timestamp) and `Rejected` (dismissed, showing reason and actor) bindings. **(c)** Healthy typed `depends_on` queued tasks (`dag_waiting`), operator-stopped tasks, and recently landed items. **(d)** Historical `Queue Pressure`, `Landing Throughput`, `Stage Dwell`, and `Executors & Sources` diagnostics. | Collapsed by default behind single-line disclosures or inside the detail drawer/bottom sheet (`OD-6`). Snoozed and dismissed items remain auditable and 1-click reversible (`Unsnooze` / `Reopen`). |
+| **1. `Needs You`** *(Human Action Required)* | *"Act on these K items (or snooze/dismiss them), then you are done."* | **(a)** Global circuit breaker open or operator dispatch/train pause active. **(b)** Promote lane halted on canary failure / culprit revision (`PromoteTrainState.blocked_culprit_cl`, projected as `blocked_culprit_rev`), or Merge lane stuck in `baseline_red` / repeated error backoff past threshold. **(c)** Failure-parked tasks (`parked_items[]`, e.g. retry/step-cap/canary exhaustion) and stalled active tasks breaching SLA. **(d)** `gate = "blocking"` health suite failure/error/timeout (`Blocking` / `P0`) or non-blocking (`triage` / `advisory`) active suite execution error (`ActionNeeded` / `P2`, `Health check`; §2.3). **(e)** `Pending` human triage bindings (`health:*` grouped rule/ratchet proposals, `shift_left` verifier proposals — including high-risk `self` items held from `triage = "auto"` per §7.5 — external issues/PRs, `media` proposals, untrusted feedback), excluding superseded bindings cleared by `>= 2` clean runs (`OD-5`). **(f)** Flywheel tasks waiting on viewer decision/trust (`needs_decision`, `waiting_on`, `awaiting_trust`) or stranded without an active typed `depends_on` edge or live active `subtask_of`/`child_of` child. Excludes `TAG_SUPERSEDED` and snoozed (`deferred_until_ms > now_ms`) tasks. | Expanded at top of page (sorted: `blocking` first -> priority `P0..P4` -> descending `blocks_count` blast radius -> oldest age -> `subject`; first `5` shown inline on desktop with `Show all K`, `3` on mobile with `Show all K items`). Every card shares the unified 4-part anatomy (header with category/priority/impact/source/age, plain-English title, `Why:`, `Fix:`, optional `Trade-off:`) and a uniform `<= 3`-button 1-tap action bar (§4.2–§4.3). |
+| **2. `Swarm Auto-Fixing`** *(Autonomous Remediation in Flight)* | *"The system already owns this — no action needed unless you want to watch or override."* | **(a)** `Accepted` non-terminal health, `shift_left`, and feedback triage bindings whose linked `task-<N>` is active and not stalled (`queued`, `working`, `in_review`, `approved`, `promoting`), or that are `Queued` with `execution_id = None` awaiting a dispatch slot (including `policy:auto` `self` bindings under §7.5). **(b)** Active MergeTrain conflict-peel auto-rebases and baseline-recovery probes (`batch #<id>`). **(c)** Active PromoteTrain canary verification / automatic culprit bisection. **(d)** Normal in-flight worker and reviewer pipeline execution. | Calm compact strip (`Swarm fixing ({M})`) + clickable links on every owning suite/finding (`Fixing -> task-312 · @worker · in review · diff`). Zero red/amber styling; 1-click `[View Task]` or `[Open Diff]` for curiosity or override. |
+| **3. `Background / Informational`** *(Healthy, Sequenced, Snoozed, or Historical)* | *"Safe to ignore; one click away when investigating."* | **(a)** `Passing` and `Advisory` health suites, within-limit ratchet progress (`K toward goal`), and baseline-capped debt. **(b)** `Deferred` (snoozed, showing `until` timestamp) and `Rejected` (dismissed, showing reason and actor) bindings, plus snoozed tasks (`deferred_until_ms > now_ms`). **(c)** Healthy `DagWaiting` (`dag_waiting`) queued tasks (active typed `depends_on` waits and dependency-blocked parents with live active `subtask_of`/`child_of` children), `TAG_SUPERSEDED` tasks (omitted from `attention_items[]`), operator-stopped tasks, and recently landed items. **(d)** Historical `Queue Pressure`, `Landing Throughput`, `Stage Dwell`, and `Executors & Sources` diagnostics. | Collapsed by default behind single-line disclosures or inside the detail drawer/bottom sheet (`OD-6`). Snoozed and dismissed items remain auditable and 1-click reversible (`Unsnooze` / `Reopen`). |
 
 <!-- mdformat on -->
 
 <!-- enableFinding(LINE_OVER_80) -->
+
+-   **Parent-container `DagWaiting` & `TAG_SUPERSEDED` exclusion**
+    (`ui/src/flywheel_snapshot.rs`, `ui/src/flywheel_index.rs`): a
+    `BlockerCategory::Dependency` task with `>= 1` live non-terminal,
+    non-superseded `task` child linked via `subtask_of` or `child_of` (with a
+    bounded `<= FAST_NODES_CLAMP` lookup of unloaded children for blocked
+    parents when `tasks_truncated` is true) classifies as
+    `QueuedBucket::DagWaiting` and stays out of `attention_items[]`. If all
+    children are terminal, deleted, or superseded and no active typed
+    `depends_on` edge exists, the parent still surfaces as `stranded`. Parents
+    that are parked (`dispatch_parked`, `parked`, or `circuit-open`),
+    `awaiting_trust`, `needs_decision`, or `BlockerCategory::Waiting` still
+    surface in `attention_items[]`. Tasks carrying `TAG_SUPERSEDED`
+    (`superseded`) are always omitted from `attention_items[]` (Tasks Pipeline's
+    `include_all_tasks = true` filter continues skipping both `TAG_SUPERSEDED`
+    and container tasks).
+-   **Task snooze filtering (`deferred_until_ms`):** tasks with
+    `deferred_until_ms > now_ms` (via `deferred_until_ms_of`; `None` or `<= 0`
+    is not snoozed) are omitted from `attention_items[]` and
+    `verdict.needs_you_count`. Future expiries for active non-superseded tasks
+    fold into `next_defer_expiry_ms` and `lookup_dashboard_swr`'s
+    `defer_crossed` check so a snoozed task reappears immediately once
+    `now_ms >= deferred_until_ms`, even against a warm encoded cache entry.
 
 #### Finding-to-Task & Triage Linkage + Clean-Run Auto-Resolution
 
@@ -371,7 +415,12 @@ To eliminate orphaned findings:
     accumulate as ghost `Needs You` items. Human `Accepted` bindings with active
     tasks and explicit `Rejected` dismissals are left untouched; expired
     `Deferred` bindings auto-close if already clean across `>= 2` runs instead
-    of re-paging the operator on a solved issue.
+    of re-paging the operator on a solved issue. Undispatched `policy:auto`
+    `Accepted` `health:<suite>` bindings (no `execution_id` and no human
+    `accept`/`reject` audit) follow the same `>= 2` clean-run auto-resolution
+    (preserving `Queued` through run 1 and treating `error -> warning`/`info`
+    demotions on grouped `error` rule bindings as clean), while human `Accepted`
+    and dispatched `policy:auto` bindings stay untouched.
 
 --------------------------------------------------------------------------------
 
@@ -412,20 +461,24 @@ three-variant `DoorClass` contract in [`blocks.md`](blocks.md) §6.2–§6.3
 
 | Action (Where Shown) | HTTP Route & Plugin RPC | `DoorClass` & Confirm | Required Capability & Auth | Offline Mode | Reversibility & Receipt |
 |---|---|---|---|---|---|
-| **Inspect item / suite / lane / batch / KPI / blocked DAG** *(any row, tile, or lane pill)* | `GET /api/flywheel/{dashboard,health,triage}` (+ `GET /api/tasks/{id}` deep link when loaded) | `read` | `ui.read`, `state.read:flywheel`, `state.read:tasks` | `snapshot` (`imp-ui-v2` IDB) | Updates `?view=flywheel&focus=...`; `Escape` / `Back` / swipe closes and restores focus. |
-| **Open Task / Open Diff** *(fixing row, parked row, finding chip, promoting chip)* | Client navigation to `/?view=tasks&task=<id>` or `/?view=diff&change=<ref>` (or `isSafeUrl` external URL) | `read` | `ui.navigate` | `snapshot` (local views) | Standard Workbench `Back` returns to exact scroll & drawer state. |
-| **Accept triage -> Create fix task** *(`Needs You` triage row, suite finding row, drawer)* | `POST /api/flywheel/triage/{binding_id}` (`action: "accept"`, `expected_revision`, `executor?`, `priority?`, `client_op_id`) -> `flywheel/triage` | `two-way` *(local Store executor)*; **`one-way`** `<imp-confirm-gate>` *(external repo/PR executor)* | `plugin.action:flywheel`, `state.write:flywheel`, `state.write:tasks`; verified `human:*` + `DeviceScope::Owner` | `online_only` *(triggers dispatch)* | Moves row to `Swarm Fixing (task-<N>)`; `Undo` cancels newly created unclaimed task and restores `pending`; `409` on stale `expected_revision`. |
-| **Snooze (Defer) finding / proposal** *(`Needs You` triage row, mobile swipe, suite finding row)* | `POST /api/flywheel/triage/{binding_id}` (`action: "defer"`, `expected_revision`, `until_ms` [`24h \| 7d \| custom`], `reason?`, `client_op_id`) -> `flywheel/triage` | `two-way` | `plugin.action:flywheel`, `state.write:flywheel`; verified `human:*` + `DeviceScope::Owner` | **`queueable`** (`OutboxAction`, CAS `expected_revision`) | Instant toast `Snoozed until <time> · Undo`; `Undo` or `[Unsnooze]` calls `action: "reopen"`. |
-| **Dismiss (Reject) finding / proposal** *(`Needs You` triage row, suite finding row, drawer)* | `POST /api/flywheel/triage/{binding_id}` (`action: "reject"`, `expected_revision`, `reason` [`false_positive \| accepted_debt \| duplicate \| already_fixed \| out_of_scope \| not_actionable`], `note?`, `client_op_id`) -> `flywheel/triage` | `two-way` *(local binding)*; **`one-way`** `<imp-confirm-gate>` *(if closing an external PR/issue)* | `plugin.action:flywheel`, `state.write:flywheel`; verified `human:*` + `DeviceScope::Owner` | **`queueable`** *(local binding, CAS)*; `E_OFFLINE_ONE_WAY` *(external)* | Records structured reason & actor; toast `Dismissed · Undo`; stays visible under `Dismissed` filter with 1-click `[Reopen]`. |
+| **Inspect item / suite / lane / batch / KPI / blocked DAG** *(any card, row, tile, or lane pill)* | `GET /api/flywheel/{dashboard,health,triage}` (+ on-demand `GET /api/tasks/{id}` on task drawer open; `0` cold `/api/tasks` fetches) | `read` | `ui.read`, `state.read:flywheel`, `state.read:tasks` | `snapshot` (`imp-ui-v2` IDB) | Updates `?view=flywheel&focus=...`; 2nd tap on active card / `Escape` / `Back` / swipe closes and restores focus. |
+| **Open in Tasks / Open thread / Open Diff** *(fixing row, task/triage drawer, finding chip, promoting chip)* | Client navigation to `/?view=tasks&task=<id>` (when `tasks` is registered), validated `/?thread=<id>` (when `thread_id` is set), or `/?view=diff&change=<ref>` (or `isSafeUrl` external URL) | `read` | `ui.navigate` | `snapshot` (local views) | Standard Workbench `Back` returns to exact scroll & drawer state. |
+| **Accept triage -> Create fix task** *(`Needs You` triage card, suite finding row, drawer)* | `POST /api/flywheel/triage/{binding_id}` (`action: "accept"`, `expected_revision`, `executor?`, `priority?`, `client_op_id`) -> `flywheel/triage` | `two-way` *(local Store executor)*; **`one-way`** `<imp-confirm-gate>` *(external repo/PR executor)* | `plugin.action:flywheel`, `state.write:flywheel`, `state.write:tasks`; verified `human:*` + `DeviceScope::Owner` | `online_only` *(triggers dispatch)* | Moves row to `Swarm Fixing (task-<N>)`; `Undo` cancels newly created unclaimed task and restores `pending`; `409` on stale `expected_revision`. |
+| **Snooze (Defer) finding / proposal** *(`Needs You` triage card & mobile swipe: `Snooze 24h`; triage drawer: `Snooze 7d` desktop / `Snooze 24h` mobile; suite finding row: `Snooze` [`7d`])* | `POST /api/flywheel/triage/{binding_id}` (`action: "defer"`, `expected_revision`, `until_ms` [`24h \| 7d \| custom`], `reason?`, `client_op_id`) -> `flywheel/triage` | `two-way` | `plugin.action:flywheel`, `state.write:flywheel`; verified `human:*` + `DeviceScope::Owner` | **`queueable`** (`OutboxAction`, CAS `expected_revision`) | Instant toast `Snoozed until <time> · Undo`; `Undo` or `[Unsnooze]` calls `action: "reopen"`. |
+| **Dismiss (Reject) finding / proposal** *(`Needs You` triage card on desktop & mobile, suite finding row, drawer)* | `POST /api/flywheel/triage/{binding_id}` (`action: "reject"`, `expected_revision`, `reason` [`wont_fix \| false_positive \| accepted_debt \| duplicate \| already_fixed \| out_of_scope \| not_actionable`, default `wont_fix`], `note?`, `client_op_id`) -> `flywheel/triage` | `two-way` *(local binding)*; **`one-way`** `<imp-confirm-gate>` *(if closing an external PR/issue)* | `plugin.action:flywheel`, `state.write:flywheel`; verified `human:*` + `DeviceScope::Owner` | **`queueable`** *(local binding, CAS)*; `E_OFFLINE_ONE_WAY` *(external)* | Records structured reason & actor; toast `Dismissed · Undo`; stays visible under `Dismissed` filter with 1-click `[Reopen]`. |
 | **Triage unbound health finding** *(advisory or single-rule finding without existing `binding_id`)* | `POST /api/flywheel/health/findings` (`suite_id`, `gate_id`, `fingerprints[]`, `action: "accept" \| "defer" \| "reject"`, `until_ms?`, `reason?`, `client_op_id`) -> `flywheel/triage` | Matches `accept` / `defer` / `reject` above | Same as above | `queueable` for `defer`/`reject`; `online_only` for `accept` | Deterministically materializes `flywheel_binding:<hash>` and applies transition atomically; idempotent on retry. |
 | **Reopen / Unsnooze finding** *(drawer `Snoozed` / `Dismissed` list, `Undo` toast)* | `POST /api/flywheel/triage/{binding_id}` (`action: "reopen"`, `expected_revision`, `client_op_id`) -> `flywheel/triage` | `two-way` | `plugin.action:flywheel`, `state.write:flywheel`; verified `human:*` + `DeviceScope::Owner` | **`queueable`** (CAS `expected_revision`) | Transitions `Deferred \| Rejected -> Pending` (and unclaimed `Accepted -> Pending`); emits `trace.flywheel_triage`. |
 | **Unpark & Retry single task** *(`Needs You` parked row, Breaker drawer, Pipeline item row)* | `POST /api/flywheel/control` (`action: "unpark_task"`, `task_id`, `expected_version?`, `client_op_id`) | `two-way` | `plugin.action:flywheel`, `state.write:tasks`; verified `human:*` + roster-admin + `DeviceScope::Owner` | `online_only` | Atomically clears task park state + bumps `unpark_epoch` and reconciles `swarm.task_dispatch.state` (§3.3); toast `Unparked task-<N> · Undo` (re-parks if not yet claimed). |
 | **Unpark & Retry all parked tasks** *(Breaker drawer header when `parked_count > 1`)* | `POST /api/flywheel/control` (`action: "unpark_all"`, `task_ids[]`, `client_op_id`) | **`one-way`** (`inline_double_tap` for `2..=3`; `<imp-confirm-gate>` sheet for `> 3`) | Same as `unpark_task` (`OD-7`) | `E_OFFLINE_ONE_WAY` | Lists exact `task_ids[]` (never blind wildcard); returns per-task results + `ProofReceipt`. |
-| **Re-run health suite / Run due / Run all** *(suite row, suite drawer, health header, `?` search)* | `POST /api/flywheel/health/run` (`suite_id?`, `only_due?`, `force?`, `client_op_id`) -> `flywheel/health_run` | `two-way` *(single suite or `only_due`)*; **`one-way`** `inline_double_tap` *(forced `Run All` when `> 3` active suites)* | `plugin.action:flywheel`, `state.write:flywheel`; verified `human:*` + `DeviceScope::Owner` | `online_only` | Inline row spinner (non-blocking), invalidates health & triage caches on finish, updates `ProofReceipt` (`duration_ms`, `rev`, `trigger: "manual"`). |
-| **Pause / Resume dispatch** *(Tasks Pipeline Breaker lane & drawer, `Triaging` paused row)* | `POST /api/flywheel/control` (`action: "pause_dispatch" \| "resume_dispatch"`, `reason?`, `client_op_id`) | `two-way` | `plugin.action:flywheel`, `state.write:flywheel`; verified `human:*` + roster-admin + `DeviceScope::Owner` | `online_only` | Commits `STATE_TASK_DISPATCH_PAUSE` (`paused: true \| false`, `reason`, `updated_by`) + emits `task_dispatch.pause` / `resume`; 1-click inverse action + `Undo`. |
-| **Reset open circuit breaker** *(`Needs You` blocking breaker row, Breaker drawer)* | `POST /api/flywheel/control` (`action: "reset_breaker"`, `unpark_canary_tasks: bool`, `reason?`, `client_op_id`) | **`one-way`** `<imp-confirm-gate>` | Same as `pause_dispatch` (`OD-7`) | `E_OFFLINE_ONE_WAY` | Preview sheet shows trip reason, failure count, and affected tasks; writes `STATE_TASK_DISPATCH_PAUSE` (`paused: false, reset_circuit: true`) + audit event. |
-| **Pause / Resume / Kick train lane** *(Tasks Pipeline Submit & Promote lanes & drawers, `Triaging` lane row)* | `POST /api/flywheel/control` (`action: "pause_train" \| "resume_train" \| "kick_train"`, `lane: "submit" \| "promote" \| "both"`, `override_culprit_rev?`, `reason?`, `client_op_id`) -> `flywheel/control` | `two-way` *(pause, resume, normal kick/clear-backoff)*; **`one-way`** `<imp-confirm-gate>` *(when `override_culprit_rev` is set)* | Same as `pause_dispatch` (`OD-7`) | `online_only` (`E_OFFLINE_ONE_WAY` on override) | Persists `paused`, `pause_reason`, `paused_by`, `kick_requested_at_ms` on `STATE_MERGE_TRAIN_KEY` / `STATE_PROMOTE_TRAIN_KEY`; active submit/swap finishes its safe checkpoint before pausing. |
-| **Sync prose blockers to typed DAG edges** *(`coordination-axioms` finding row / Blocked DAG drawer)* | `POST /api/flywheel/control` (`action: "sync_dag_edges"`, `task_ids[]`, `dry_run: bool`, `client_op_id`) -> `flywheel/control` | `read` (`dry_run: true`); **`one-way`** `<imp-confirm-gate>` (`dry_run: false`) | `plugin.action:flywheel`, `state.write:tasks`; verified `human:*` + roster-admin + `DeviceScope::Owner` | `E_OFFLINE_ONE_WAY` | Preview lists exact `(src -> depends_on -> dst)` typed edges, cycle-check status, and tasks that will immediately auto-unblock (all deps terminal); clears redundant prose task-ID `parked_reason` on commit and triggers `coordination-axioms` recheck. |
+| **Resolve task decision (`Accept default` / drawer reply)** *(`Needs You` `gate` card when open `decision.recommendation` is set and not `awaiting_trust`; task drawer options & custom reply)* | `POST /api/tasks/{id}/decide` (`action: "resolve"`, `decision_id`, `answer`, `expected_version?`, `client_op_id`) -> `TaskEngine::decide` | `two-way` *(`question`, `choice`, `escalation`)*; **`one-way`** `<imp-confirm-gate>` *(`decision.kind == "approval"`, `isTrusted` checked on click)* | `state.write:tasks`; trusted HTTP caller (`tasks` enabled; human caller + schema check when linked to a pending inbox item) | `online_only` (`E_OFFLINE_ONE_WAY`) | `0 ms` optimistic card removal + morphing `<imp-toast>` (`Decision resolved`, no automatic `Undo`); rolls back on `409`/`403`/`500`/network error. |
+| **Unblock task** *(`Needs You` `stranded` card without prose task-ID deps; task drawer for non-parked, non-`awaiting_trust` `blocked`/`needs_decision`/`stranded`/`gate` tasks with no open decision)* | `PATCH /api/tasks/{id}` (`status: "todo"`, `expected_version?`, `client_op_id`) | `two-way` | `state.write:tasks`; trusted HTTP caller (`tasks` enabled) | `online_only` (`E_OFFLINE_ONE_WAY`) | `0 ms` optimistic card removal + morphing `<imp-toast>` `Task unblocked · Undo` (`Undo` restores `needs_decision` or `blocked` with returned `expected_version`); server rejects tasks with any open decision with `409 Conflict`; rolls back on `409`/`403`/`500`/network error. |
+| **Nudge task** *(`Needs You` task cards; task drawer when `nudge_enabled != false`)* | `POST /api/tasks/{id}/nudge` (`client_op_id`) | `two-way` | `state.write:tasks`; trusted HTTP caller + RBAC (`tasks` and `swarm` enabled) | `online_only` (`E_OFFLINE_ONE_WAY`) | Keeps card visible; morphing `<imp-toast>` settles to `Nudge sent` (or `Already nudged recently` when `cooldown: true`); error toast on `409`/`403`/`500`/network failure. |
+| **Snooze task (`Snooze 24h`)** *(`Needs You` task cards; task drawer)* | `PATCH /api/tasks/{id}` (`deferred_until_ms` [`now_ms + 24h`], `expected_version?`, `client_op_id`) | `two-way` | `state.write:tasks`; trusted HTTP caller (`tasks` enabled) | `online_only` (`E_OFFLINE_ONE_WAY`) | `0 ms` optimistic card removal + morphing `<imp-toast>` `Snoozed 24h · Undo` (`Undo` sends `deferred_until_ms: 0` with returned `expected_version`); rolls back on `409`/`403`/`500`/network error. |
+| **Re-run health suite / Run due / Run all** *(`Needs You` suite card, suite row, suite drawer, health header, `?` search)* | `POST /api/flywheel/health/run` (`suite_id?`, `only_due?`, `force?`, `client_op_id`) -> `flywheel/health_run` | `two-way` *(single suite or `only_due`)*; **`one-way`** `inline_double_tap` *(forced `Run All` when `> 3` active suites)* | `plugin.action:flywheel`, `state.write:flywheel`; verified `human:*` + `DeviceScope::Owner` | `online_only` | Inline row spinner (non-blocking), invalidates health & triage caches on finish, updates `ProofReceipt` (`duration_ms`, `rev`, `trigger: "manual"`). |
+| **Pause / Resume dispatch** *(Tasks Pipeline Breaker lane & drawer, `Needs You` paused card)* | `POST /api/flywheel/control` (`action: "pause_dispatch" \| "resume_dispatch"`, `reason?`, `client_op_id`) | `two-way` | `plugin.action:flywheel`, `state.write:flywheel`; verified `human:*` + roster-admin + `DeviceScope::Owner` | `online_only` | Commits `STATE_TASK_DISPATCH_PAUSE` (`paused: true \| false`, `reason`, `updated_by`) + emits `task_dispatch.pause` / `resume`; 1-click inverse action + `Undo`. |
+| **Reset open circuit breaker** *(`Needs You` blocking breaker card, Breaker drawer)* | `POST /api/flywheel/control` (`action: "reset_breaker"`, `unpark_canary_tasks: bool`, `reason?`, `client_op_id`) | **`one-way`** `<imp-confirm-gate>` | Same as `pause_dispatch` (`OD-7`) | `E_OFFLINE_ONE_WAY` | Preview sheet shows trip reason, failure count, and affected tasks; writes `STATE_TASK_DISPATCH_PAUSE` (`paused: false, reset_circuit: true`) + audit event. |
+| **Pause / Resume / Kick train lane** *(Tasks Pipeline Submit & Promote lanes & drawers, `Needs You` lane card)* | `POST /api/flywheel/control` (`action: "pause_train" \| "resume_train" \| "kick_train"`, `lane: "submit" \| "promote" \| "both"`, `override_culprit_rev?`, `reason?`, `client_op_id`) -> `flywheel/control` | `two-way` *(pause, resume, normal kick/clear-backoff)*; **`one-way`** `<imp-confirm-gate>` *(when `override_culprit_rev` is set)* | Same as `pause_dispatch` (`OD-7`) | `online_only` (`E_OFFLINE_ONE_WAY` on override) | Persists `paused`, `pause_reason`, `paused_by`, `kick_requested_at_ms` on `STATE_MERGE_TRAIN_KEY` / `STATE_PROMOTE_TRAIN_KEY`; active submit/swap finishes its safe checkpoint before pausing. |
+| **Sync prose blockers to typed DAG edges** *(`Needs You` `stranded` card with prose task-ID deps, `coordination-axioms` finding row, task drawer)* | `POST /api/flywheel/control` (`action: "sync_dag_edges"`, `task_ids[]`, `dry_run: bool`, `client_op_id`) -> `flywheel/control` | `read` (`dry_run: true`); **`one-way`** `<imp-confirm-gate>` (`dry_run: false`) | `plugin.action:flywheel`, `state.write:tasks`; verified `human:*` + roster-admin + `DeviceScope::Owner` | `E_OFFLINE_ONE_WAY` | Preview lists exact `(src -> depends_on -> dst)` typed edges, cycle-check status, and tasks that will immediately auto-unblock (all deps terminal); clears redundant prose task-ID `parked_reason` on commit and triggers `coordination-axioms` recheck. |
 | **Archive retired suite snapshot** *(collapsed `Inactive suites` row in Project Health)* | `POST /api/flywheel/control` (`action: "archive_retired_suite"`, `suite_id`, `client_op_id`) -> `flywheel/control` | `two-way` | `plugin.action:flywheel`, `state.write:flywheel`; verified `human:*` + `DeviceScope::Owner` | `online_only` | Rejects active `configured == true` suites (`409`); soft-deletes retired `flywheel_health_snapshot` with `Undo`. |
 
 <!-- mdformat on -->
@@ -525,17 +578,57 @@ uses a single monotonic Store contract shared by **both**
     preserved; accepts optional `tz` IANA name or `tz_offset_min`, defaulting to
     UTC for machine callers):
     -   `verdict`: `{ state: "needs_you" | "swarm_working" | "healthy_idle",
-        blocking_count, action_needed_count, needs_you_count, headline,
-        live_promoted_rev, live_promoted_binary_rev }`.
-    -   `attention_items[]`: bounded (`<= 50`), priority-sorted `Needs You`
-        entries `{ id, kind: "breaker" | "train" | "parked_task" |
-        "blocking_suite" | "suite_error" | "triage" | "stranded_task", blocking:
-        bool, priority, title, ask, detail, blocks_count, age_ms, focus_key,
-        expected_revision?, expected_version?, task_id?, suite_id?, binding_id?,
-        primary_action, secondary_actions[] }` — each action descriptor carries
-        `{ id, label, door, confirm_style?, offline, endpoint, payload }`.
-    -   `auto_fixing[]`: bounded (`<= 25`) active autonomous remediations `{ id,
-        kind: "triage_task" | "peel_rebase" | "baseline_recovery" |
+        severity: "blocking" | "action_needed" | "none", blocking_count,
+        action_needed_count, needs_you_count, headline, live_promoted_rev,
+        last_promoted_binary_rev }`.
+    -   `attention_items[]` (`ui/src/api_flywheel_hot/verdict.rs`): bounded
+        (`<= 100`, `MAX_ATTENTION_ITEMS_RETURNED`, with exact
+        `attention_items_total` and `attention_items_truncated`),
+        priority-sorted `Needs You` entries `{ subject, kind: "breaker" |
+        "train" | "parked" | "triage" | "stranded" | "gate", severity:
+        "blocking" | "action_needed", priority, title, detail, blocks_count,
+        age_ms, primary_action, task_id?, binding_id?, expected_revision?,
+        suite_id?, source_id?, executor_id? }` (where `subject` is `lane:*`,
+        `suite:<id>`, `task:<id>`, or `binding:<id>`, and `primary_action` is
+        `"reset_breaker" | "resume_dispatch" | "kick_train" |
+        "run_health_suite" | "unpark_task" | "open_task" | "accept_triage"`),
+        plus 12 additive optional fields (omitted when `None`) projected across
+        all 6 `AttentionKind`s: `kind_label?`, `blocks_landing?`,
+        `why_it_matters?`, `recommendation?`, `why_recommended?`, `downsides?`,
+        `source_label?`, `blocker_kind?`, `raw_status?`, `task_version?`
+        (`node.version` for CAS `expected_version`), `thread_id?`
+        (`discussion_thread_id` -> `origin_thread_id` -> `thread_id`), and
+        `decision?` (`{ id, kind: "question" | "choice" | "approval" |
+        "escalation", question, why_blocked?, options: string[],
+        recommendation? }`, populated only for an open, unresolved
+        `TaskDecision`; `options` capped at `<= 8` items of `<= 160` chars).
+        Card text redacts embedded URI passwords before collapsing control and
+        whitespace characters to single spaces and clamping labels (`<= 80`),
+        titles (`<= 240`), and prose fields (`<= 360`) in Unicode scalar values.
+    -   **Fresh `TriageContext` enrichment & non-pinning**
+        (`ui/src/flywheel_rpc.rs`): before encoding,
+        `enrich_and_cache_dashboard` queries
+        `get_cached_pending_triage_contexts` for pending `triage` items (`0`
+        RPCs when none are wanted or `flywheel` is not running). A
+        revision-matching (`expected_revision`), non-empty RPC `TriageContext`
+        rebuilds the item cleanly from the snapshot binding without mixing in
+        stale persisted `body.metadata.triage_context` fields (`headline` ->
+        `title`, `summary` else `why_it_matters` -> `detail`, `why_it_matters`,
+        `recommendation`, `accept_hint` -> `why_recommended`, `downsides` else
+        `caveat` -> `downsides`, `kind_label`, `source_label`,
+        `blocks_landing`). Revision-mismatched RPC entries are ignored, falling
+        back to persisted `body.metadata.triage_context` (or raw `title` and
+        `Awaiting triage from <source>`). `finalize_and_cache_dashboard` caches
+        the encoded payload only when
+        `cacheable && !invalidate_when_flywheel_running`, so unenriched
+        fallbacks (stopped `flywheel` or RPC timeout/error) are never pinned
+        across startup or recovery; background triage-cache refreshes that
+        change contexts and `invalidate_triage_cache` drop cached encoded
+        dashboard responses while retaining the warm snapshot so `ETag`/`304`
+        stays exact.
+    -   `auto_fixing[]`: bounded (`<= 100`, `MAX_AUTO_FIXING_RETURNED` in
+        `ui/src/api_flywheel_hot/verdict.rs`) active autonomous remediations
+        `{ id, kind: "triage_task" | "peel_rebase" | "baseline_recovery" |
         "canary_verify", label, task_id?, task_status?, owner?, change_ref?,
         suite_id?, batch_id?, started_at_ms }`.
     -   `summary` additions: `ready_count`, `dag_waiting_count`,
@@ -547,7 +640,7 @@ uses a single monotonic Store contract shared by **both**
         `triage_counts: { pending, fixing, snoozed, dismissed }`.
     -   `lane_health` additions: `submit_lane.{paused, pause_reason,
         backoff_until_ms, last_error, baseline_red}`, `promote_lane.{paused,
-        pause_reason, target_revs, live_promoted_rev, live_promoted_binary_rev,
+        pause_reason, target_revs, live_promoted_rev, last_promoted_binary_rev,
         consecutive_canary_failures, blocked_culprit_rev, last_error}`,
         `circuit_breaker.{reason, opened_at_ms, paused_by, stopped_count,
         parked_items[]}`, and `merge_train.{window, batches_assembled,
@@ -617,20 +710,71 @@ without scrolling when `<= 4` items need attention:
         1-click `Reset`), and icon `Refresh`. Dispatch, breaker, and train
         actions live on Tasks Pipeline (`/?view=tasks&tab=pipeline`); `Run Due`
         lives on Project Health.
-2.  **Band 1 — `Triaging` Action Queue (`[data-band="needs-you"]`, `0 px` when
-    `K == 0`):**
+2.  **Band 1 — `Needs You (N)` Action Queue (`[data-band="needs-you"]`, `0 px`
+    when `K == 0`):**
     -   Elevated surface card (`--imp-surface-1`) with hairline severity accent
-        (red start rail only for `blocking` rows, amber for `action` rows —
-        never full-card red wash unless globally blocked) and header access to
-        snoozed/dismissed history (`Reopen`).
-    -   Each row shows: `[Category chip]` · **Title & 1-sentence plain-English
-        ask** (with `source -> executor` attribution on triage items) ·
-        `Blast radius / age` (`blocks 2 tasks · 2h`) | end-aligned **Primary
-        CTA** (`Accept`, `Unpark & Retry`, `Resume`, `Reset Breaker`,
-        `Sync DAG`) + compact secondary actions (`Snooze`, `Dismiss`, or
-        `Open`). Clicking a triage/suite/task row opens full evidence in the
-        right drawer; lane/override actions forward to
-        `/?view=tasks&tab=pipeline&focus=lane:<id>`.
+        (red start rail only for `blocking` cards, amber for `action_needed`
+        cards — never full-card red wash unless globally blocked), heading/aria
+        label/section crumb `Needs You` (`Needs You (N)`, or
+        `Needs You (M of N)` when search-filtered; `section=triage` and
+        `tab=triage` still alias to `attention`, while the declarative
+        `plugins/flywheel/ui/views/flywheel.view.json` tab retains its
+        `Triaging` label), and header access to snoozed/dismissed history
+        (`Reopen`).
+    -   **Unified 4-part card anatomy (`.fw-attention-row`):** every card
+        across all 6 `AttentionKind`s shares one stacked layout consuming the
+        optional §3.4 fields and omitting empty lines cleanly (zero blank
+        labels):
+        1.  *Compact header:* category chip (`kind_label`, falling back to
+            `ATTENTION_KIND_LABELS`: `Breaker`, `Train`, `Parked`, `Triage`,
+            `Blocked`, `Decision`), `P0`–`P4` chip, impact chip
+            (`Blocks landing`, `blocks N`, or `Blocks landing · blocks N`),
+            concise source/route (`source → executor` when
+            `enabledExecutorCount > 1` or the source/executor is external, else
+            an informative `source_label` distinct from `kind_label` and not
+            `self`/`flywheel`/`impromptu`, omitted when used as fallback
+            detail), compact task ID (when absent from `title` and the `Why`
+            text), and age.
+        2.  *Title:* plain-English `title` (clamped to 2 lines).
+        3.  *`Why:` line:* `why_it_matters`, else `detail` (on triage items,
+            falling back to `source → executor` only when `why_it_matters` is
+            empty and `detail` is empty or starts with `Awaiting triage from`;
+            rendered unlabeled when `why_it_matters`,
+            `recommendation`/`decision.recommendation`, and `downsides` are all
+            empty; clamped to 2 lines).
+        4.  *`Fix:` and optional `Trade-off:` lines:* `recommendation` (falling
+            back to `decision.recommendation`), appending non-duplicate
+            `why_recommended` after " — " (clamped to 2 lines), plus
+            `Trade-off:` from `downsides` when set (clamped to 1 line).
+    -   **Uniform 1-tap action bar (`<= 3` buttons):** always visible,
+        start-aligned on desktop (full-width single row on mobile, §4.3), in
+        consistent `[Primary resolve] [Secondary push/defer] [Tertiary
+        dismiss/defer/details]` order:
+        -   `triage`: `Accept` / `Snooze 24h` / `Dismiss` (replaced in place by
+            `.fw-queued-chip` while queued/inflight; external-binding `Dismiss`
+            stays online-only).
+        -   `gate` task (not `awaiting_trust`): `Accept default` (when open
+            `decision.id` and `decision.recommendation` exist;
+            `decision.kind == "approval"` gated behind `<imp-confirm-gate>` and
+            `isTrusted` on click) or `Decide` (opens the in-place task drawer) /
+            `Nudge` / `Snooze 24h`.
+        -   `awaiting_trust` task: `Details` (opens the in-place task drawer) /
+            `Nudge` / `Snooze 24h` (never offers `Unblock` or
+            `Accept default`).
+        -   `stranded` task: `Sync DAG` (when `detail` cites other prose task
+            IDs, opening the task drawer with DAG-sync preview) or `Unblock` /
+            `Nudge` / `Snooze 24h`.
+        -   `parked` task: `Unpark & Retry` / `Nudge` / `Snooze 24h`.
+        -   `suite`: `Re-run` / `Details` (opens `focus=suite:<id>`).
+        -   `breaker` / `train`: `Reset Breaker` or `Resume` (breaker), or
+            `Resume` (paused) / `Kick Lane` (train), plus `Override @<rev>`
+            (unpaused promote lane with `blocked_culprit_rev`) or `Details`.
+    -   Clicking a triage/suite/task card body opens full evidence in the right
+        drawer, and a second click/tap on the already-open card closes it and
+        restores focus. `breaker`/`train` card bodies and their
+        `Details`/`Override @<rev>` buttons forward to
+        `/?view=tasks&tab=pipeline&focus=lane:<id>` (buttons are disabled, and
+        card-body clicks show a notice, when `tasks` is unavailable).
     -   Caps inline height at `5` rows with `Show all K` disclosure so lower
         bands remain visible above the fold even during a large incident.
     -   When `snoozed + dismissed > 0`, a compact resolved-triage link opens the
@@ -691,7 +835,9 @@ zero flash) across four `focus` targets (legacy `lane:*`, `batch:*`, and
     findings/files with clickable `task-<N>` and path chips, source,
     `stack_layer` provenance & revision fingerprint, priority selector,
     executor selector (shown when `> 1` enabled executor exists), and
-    `[Accept]`, `[Snooze]`, `[Dismiss]` (or `[Reopen]` / `[Open in Tasks]`).
+    `[Accept]`, `[Snooze 7d]` on desktop (`[Snooze 24h]` on mobile),
+    `[Dismiss]` (or `[Unsnooze]` / `[Reopen]` / `[Inspect <task_id>]` /
+    `[Open in Tasks]`).
 -   `focus=suite:<suite_id>`: header with gate, truthful freshness,
     schedule/path scope, and `[Re-run]`; three clean tabs — **`Findings`**
     (grouped by `Unhandled`, `Fixing` with live task link, `Snoozed/Dismissed`,
@@ -700,11 +846,22 @@ zero flash) across four `focus` targets (legacy `lane:*`, `batch:*`, and
     **`Checks`** (hard-limit compliance first, goal-progress bars second, with
     exact `value / limit / goal`), and **`Runs`** (last 12 runs with trigger,
     duration, revision, finding delta, and expandable error output).
--   `focus=task:<task_id>`: blocker diagnosis, direct upstream/downstream typed
-    `depends_on` mini-DAG (`blocks N`, `waiting on M`, highlighting any
-    prose-only missing edges with 1-click `[Sync DAG Edges]`), retry/attempt
-    history, inline `[Unpark & Retry]` / `[Decide]`, and 1-click
-    `[Open in Tasks]` + `[Open Diff]`.
+-   `focus=task:<task_id>`: blocker diagnosis and `Fix:` / `Trade-off:` brief,
+    in-place open-decision panel (`Decision Required` or `Approval Required`,
+    omitted on `awaiting_trust`) with question, `why_blocked`, up to `6`
+    deduplicated option buttons (recommended option first, labeled
+    `(recommended)`), and a `Custom decision reply` input + `Send` (draft
+    preserved across SSE `preserveDom` updates; `approval` gated behind
+    `<imp-confirm-gate>`), direct upstream/downstream typed `depends_on`
+    mini-DAG (`blocks N`, `waiting on M`, highlighting any prose-only missing
+    edges with 1-click `[Sync DAG Edges]`), retry/attempt history, inline
+    `[Unpark & Retry]` (when parked) or `[Unblock]` (non-parked,
+    non-`awaiting_trust` `blocked`/`needs_decision`/`stranded`/`gate` tasks with
+    no open decision; server returns `409 Conflict` while any decision remains
+    open), `[Nudge]` (when `nudge_enabled != false`),
+    `[Snooze 24h]`, `[Open thread]` (validated `/?thread=<id>` when `thread_id`
+    is set), `[Open in Tasks]` (when `tasks` is registered), and `[Open Diff]`
+    (when `diff` is registered and a change ref is present).
 -   `focus=kpi:revision`: live promoted vs. binary revision provenance table
     with a direct jump link to `/?view=tasks&tab=pipeline` when registered.
 
@@ -713,7 +870,7 @@ zero flash) across four `focus` targets (legacy `lane:*`, `batch:*`, and
 Honoring Workbench's strict 2-global-shortcut ceiling
 ([`workbench.md`](workbench.md) §0.1), all Flywheel keys are view-local and
 suppressed whenever an editable element, IME composition, or modal
-`<imp-confirm-gate>` is active: `j` / `k` move focus across visible `Triaging`,
+`<imp-confirm-gate>` is active: `j` / `k` move focus across visible `Needs You`,
 `Auto-Fixing`, and suite rows; `Enter` opens the detail drawer (or navigates an
 auto-fixing row to Tasks); `Escape` closes popover -> drawer -> active filter;
 `r` re-runs the focused suite (or refreshes snapshot when no suite is focused);
@@ -741,17 +898,24 @@ vertical thumb flow — **zero** horizontal scrolling
         `32 px` status strip pins directly beneath the header:
         `Offline · showing snapshot from 12m ago` (amber) or
         `Reconnecting… · 1 queued action` (with `[Retry]` tap target).
-2.  **`Needs You` Action Cards (First above the fold):**
-    -   Vertical stack of compact cards (`12 px` padding, `8 px` gap). Each card
-        contains:
-        -   *Line 1:* Category + priority badge (`Parked · P1`, `Triage`,
-            `Breaker`) and age (`2h`).
-        -   *Line 2:* Bold 1–2 line title + plain-English ask and blast radius
-            (`task-256 stopped after 2 step-cap hits · blocks 2 tasks`).
-        -   *Line 3 (thumb action bar):* Full-height (`44 px`) primary action
-            button (`Unpark & Retry`, `Create Task`, `Resume`) + secondary
-            button (`Snooze` or `Details`).
-    -   Tapping a card body opens its `<imp-sheet>` bottom sheet. Horizontal
+2.  **`Needs You (N)` Action Cards (First above the fold):**
+    -   Vertical stack of compact cards (`--imp-space-2` surface padding) using
+        the same unified 4-part anatomy as desktop §4.2 (compact header,
+        `title`, `Why:`, `Fix:`, optional `Trade-off:`) with no single-button
+        side-layout override.
+    -   Every card ends with one full-width, single-row (`flex-wrap: nowrap`),
+        `<= 3`-button thumb action bar matching §4.2's slot order, with
+        `>= 44x44 px` non-overlapping coarse hit targets and `0 px` horizontal
+        overflow (verified at `375x812` and `443x862`, LTR/RTL, `100%` and
+        `125%` text scale). Triage cards keep all three buttons — `Accept` /
+        `Snooze 24h` / `Dismiss` — visible inline on mobile (`Dismiss` is never
+        hidden; external-binding `Dismiss` stays online-only). Inline triage and
+        task cards, swipe-to-snooze, the task sheet, and the mobile triage sheet
+        all use `Snooze 24h` (desktop triage drawer uses `Snooze 7d`).
+    -   Tapping a triage/suite/task card body opens its `<imp-sheet>` bottom
+        sheet (a second tap on the active card closes it and restores focus;
+        `breaker`/`train` cards forward to
+        `/?view=tasks&tab=pipeline&focus=lane:<id>`). Horizontal
         swipe on a `Triage` card triggers `Snooze 24h` (`ui/core/gesture.ts`,
         respecting `prefers-reduced-motion` and never conflicting with
         screen-edge back-swipe) with an immediate `Snoozed 24h · Undo` toast
@@ -813,18 +977,21 @@ Aligned with [`offline.md`](offline.md), [`blocks.md`](blocks.md) §6.3, and
     decisions (`defer`, local `reject`, `reopen`) enqueue in the causal outbox
     (`client_op_id`, `expected_revision`,
     `coalesceKey = "flywheel.triage:" + binding_id`), render an optimistic
-    `Queued offline · Undo` chip, and replay on reconnect (surfacing a
-    non-destructive `Needs review` conflict card on `409`). All `online_only`
-    actions (`accept` dispatch, `unpark_task`, `pause/resume/kick`,
-    `health/run`) and all `one-way` actions render disabled with concise
-    `Needs connection` affordance and reject programmatic invocation with
-    `E_OFFLINE_ONE_WAY`.
+    `Queued offline · Undo` chip (`.fw-queued-chip`, replacing the card's
+    action buttons in place without growing row height), and replay on reconnect
+    (surfacing a non-destructive `Needs review` conflict card on `409`). All
+    `online_only` actions (`accept` dispatch, external-binding `reject`,
+    in-place task `nudge`/`snooze`/`unblock`/`decide`, `unpark_task`,
+    `pause/resume/kick`, `health/run`) and all `one-way` actions render disabled
+    with concise `Needs connection` affordance and reject programmatic
+    invocation with `E_OFFLINE_ONE_WAY`.
 -   **Foreground resume & deep links:** Returning a mobile PWA or native
     companion app to the foreground triggers one coalesced `If-None-Match`
     revalidation of `dashboard` and `health` (`304` zero-reparse fast path) and
     resumes SSE. Canonical URL parameters `window`, `executor`, `source`,
     `scope`, `tab`, `section`, `focus`, and legacy `drawer` open the matching
-    section, drawer, or bottom sheet (with `section` or `tab` in
+    section, drawer, or bottom sheet (with `section=triage` / `tab=triage`
+    aliased to `attention`, and `section` or `tab` in
     `pipeline|lanes|items|trends`,
     `drawer|focus=lane:*|batch:*|kpi:<stage|cycle>`, and stage `scope`
     forwarded via replace navigation to `/?view=tasks&tab=pipeline`, preserving
@@ -1017,7 +1184,7 @@ Audit logic stays decoupled from board transport behind a portable
 | Mode | Card Mutation & Triage Authority | Dispatch & Anti-Collision Mechanism |
 |---|---|---|
 | **External Board / Coordinator Sink** *(auditor lacks direct task mutation)* | Persists local hysteresis/cooldown state (`card_request_cooldown_secs = 3600` per dedup key + revision) and emits structured `[card-request]` and `[close-request]` digests to `@lead`. | `@lead` applies §7.1 triage, enforces §7.2 slicing, sequences overlapping file locks (`blocked` with typed `depends_on`), and closes cards once `[close-request]` clears. |
-| **Native Impromptu Store/UI Sink** *(local `Store`, `flywheel_binding`, `/api/flywheel/*`, `/api/feedback`)* | Emits fingerprinted `flywheel_binding` triage items (or direct `task` nodes when `TriageMode::Auto` is explicitly configured for trusted sources) with zero external dependencies. | `plugins/swarm/` (`TaskDispatcher`, `PathLocks`, `ActorBridge`, `WakeRouter`, `ReviewGate`, role pools) + `plugins/tasks/` (`TaskDag`) + `plugins/flywheel/` (`LandingGate`, `MergeTrainCoordinator`, `PromoteTrain`, `WorkspaceCleaner`) execute, verify, land, promote, and clean up. |
+| **Native Impromptu Store/UI Sink** *(local `Store`, `flywheel_binding`, `/api/flywheel/*`, `/api/feedback`)* | Emits fingerprinted `flywheel_binding` triage items (or auto-accepted bindings / direct `task` nodes when `TriageMode::Auto` is explicitly configured for trusted sources, subject to the guarded `kind = "self"` risk gate and cap in §7.5) with zero external dependencies. | `plugins/swarm/` (`TaskDispatcher`, `PathLocks`, `ActorBridge`, `WakeRouter`, `ReviewGate`, role pools) + `plugins/tasks/` (`TaskDag`) + `plugins/flywheel/` (`LandingGate`, `MergeTrainCoordinator`, `PromoteTrain`, `WorkspaceCleaner`) execute, verify, land, promote, and clean up. |
 
 <!-- mdformat on -->
 
@@ -1048,6 +1215,29 @@ Paired with [`self-hosting-tiers.md`](self-hosting-tiers.md):
     `--build-info`, and `/readyz` before cutover, maintain SHA-256-verified
     `.lkg/` and `.lkg.prev/` snapshots, and auto-roll back on failed probes so
     Impromptu always stays bootable to fix Impromptu.
+-   **Detached-Restart Verification & Drift Clamping**: When a binary
+    `promote_main_cmd` schedules a detached self-restart returning JSON
+    `restart_pending: true` while `[flywheel.promotion].serving_rev_cmd` is
+    configured, `PromoteTrain` persists `PromoteTrainState.pending_restart`
+    without advancing `last_promoted_rev` / `last_promoted_binary_rev`, emitting
+    `task.promoted`, or closing tasks `status:done`. Before auto-closing
+    `submitted_cl <= last_promoted_rev` tasks on subsequent ticks,
+    `PromoteTrain` probes `serving_rev_cmd`
+    (`{ ready, serving_rev, boot_id?, rolled_back?, rollback_reason? }`):
+    staying pending while `!ready` or `boot_id == pre_restart_boot_id` within
+    the bounded restart timeout (`clamp(canary_timeout_secs, 180s, 600s)`),
+    committing the batch only once `ready && !rolled_back` with a new `boot_id`
+    (when pinned) and `serving_rev >= target_rev`, and on explicit rollback,
+    regressed `serving_rev < target_rev` on a new boot, or timeout clearing
+    `pending_restart`, leaving tasks `status:approved`, recording `target_rev`
+    in `failed_revs`, holding behind `blocked_culprit_cl`, and emitting a
+    rollback trace plus deduplicated `role:lead` alert. When `pending_restart`
+    is `None`, a per-boot cached/throttled `serving_rev_cmd` check clamps
+    `last_promoted_binary_rev` and `last_promoted_rev` (plus trace + deduped
+    `role:lead` alert) whenever `ready && 0 < serving_rev <
+    last_promoted_binary_rev`, while ignoring docs/UI fast-path leads where
+    `serving_rev >= last_promoted_binary_rev` and failing closed on malformed or
+    unstamped probe output.
 -   **External Supervisor Watchdog**: An out-of-tree watchdog monitors `:7700`
     task progress/SLAs (ignoring transient `< 90 s` promotion restarts), `:7701`
     feedback/audit reopenings, and `.lkg` rollback events; on repeated rollbacks
@@ -1141,10 +1331,122 @@ explicit verified-human `OneWay` confirmation (§3.1).
     (`shift_left.enabled = false` by default; enabled when omitted alongside an
     active `self` source, or set `false` to opt out) require an opt-in
     `kind = "self"` source (absent by default; `triage = "manual"` by default,
-    or `auto`).
+    or guarded `triage = "auto"` below; `trusted_owners` is rejected).
     Without an enabled `self` source, health suites still run, persist
     snapshots, enforce `gate = "blocking"`, and support explicit
     human-initiated finding fix/triage while emitting `0` unsolicited items.
+-   **Guarded low-risk `triage = "auto"` for `kind = "self"`**
+    (`plugins/flywheel/src/triage_reconcile.rs`, `health.rs`, `shift_left.rs`,
+    `pipeline.rs`, `triage_context.rs`, `executor.rs`): reuses existing
+    `TriageModeKind::Auto` with `0` new config keys; the OSS default stays
+    `triage = "manual"`, and `verify_human_triage_caller`, `LandingGate`,
+    scoped execution, `1/1` review, and `MergeTrain`/`PromoteTrain` gates stay
+    unchanged.
+    -   *Fail-closed risk gate (`classify_self_auto_triage_risk`):* only
+        `health:*` and `shift_left` sources with `item_kind` in
+        `health_finding` or `shift_left_ratchet` are eligible. An item stays
+        `Pending` with a concise `metadata.auto_triage_hold_reason` (appended as
+        `Held for human review: <reason>.` to `TriageContext.caveat` while
+        `Pending` for `health_finding` and `shift_left_ratchet`) when: the
+        source is non-`self` or `item_kind` is anything else;
+        `!trusted_author`; the executor does not resolve to an enabled local
+        `impromptu` executor (`is_local_impromptu_executor`); it hits a blocking
+        gate (`metadata.blocks_landing == true`,
+        `metadata.triage_context.blocks_landing == true`,
+        `metadata.gate == "blocking"`, `gate:blocking` label, or suite
+        configured with `gate = "blocking"`); it is a metric ratchet breach
+        (`:ratchet:` in `source_item_id`, `:ratchet` suffix on `dedup_key`,
+        `metadata` `gate_id`/`rule_id` of `RATCHET` or `SEM-RATCHET`,
+        `metadata.fingerprint` starting with `ratchet:`,
+        `metadata.ratchet_breach == true`, `metadata`
+        `kind`/`item_kind`/`event_kind == "ratchet_breach"`, or
+        `gate:ratchet`/`gate:sem-ratchet`/`ratchet_breach`/`ratchet-breach`
+        label); it is a `safety` defect (case-insensitive
+        `metadata.defect_class == "safety"`,
+        `metadata.fingerprint == "defect:safety"`, or
+        `defect-class:safety`/`defect:safety` label); or any non-empty
+        `file_scopes` entry or `metadata.path` (normalizing backslashes to `/`,
+        dropping `.` segments, lowercasing) contains `..` traversal, reduces to
+        a broad root scope (e.g. `.` or `/`), has first segment `*` or `**`,
+        targets protected root `core/` or `imp/` (first segment `core` or
+        `imp`), has any `*_ratchet.toml` segment (including before `:`), or
+        matches `ui/tests/invariants*`. Low-risk `health_finding` items
+        (including synthetic probe scopes such as `ui:*` and `store.db:*`) and
+        non-safety `shift_left_ratchet` items (including `verifiers/doctor.sh`,
+        `eval/`, and nested paths such as `ui/core/*`) classify as `LowRisk`.
+    -   *Idempotent untouched-backlog promotion:* in
+        `FlywheelPipeline::sync_once` before Phase B dispatch, when
+        `active_self_source()` has `triage = "auto"` and the caller is
+        privileged (`store` or `human:*`; never `agent:*`),
+        `promote_untouched_self_auto_triage_bindings` CAS-promotes untouched
+        low-risk `Pending` `self` bindings (`re_triage_reason: None`,
+        `prior_revision: None`, empty `triage_audit`, `execution_id: None`,
+        non-terminal `execution_phase`) to `Accepted`
+        (`accepted_by = "policy:auto"`, `execution_phase = Queued`, clamped
+        priority, clearing any prior `metadata.auto_triage_hold_reason`, and
+        emitting `trace.flywheel_triage` with `action: "auto_accept"`), moving
+        them from `Needs You` into `Auto-Fixing`. Held untouched bindings stay
+        `Pending` with `metadata.auto_triage_hold_reason` stamped idempotently.
+        `Deferred`, `Rejected`, `Pending` with `re_triage_reason` (such as
+        `defer_expired` or `revision_changed`) or `prior_revision`,
+        human-reopened (non-empty `triage_audit`), already-dispatched,
+        terminal, and non-`self` bindings are left untouched.
+    -   *Priority floor & concurrency cap:* `policy:auto` `self` bindings and
+        tasks clamp priority to `3..=4` (`P3`–`P4`,
+        `AUTO_SELF_TASK_MIN_PRIORITY = 3`, `clamp_auto_self_priority`).
+        Concurrent active dispatched `policy:auto` `self` tasks (non-empty
+        `execution_id` and non-terminal `execution_phase`; `shift_left` also
+        skips bindings whose linked task node is no longer open) are capped at
+        `MAX_ACTIVE_AUTO_SELF_TASKS = 3` across both `sync_once` Phase B and
+        `shift_left` emission. Phase B cancels rejected bindings and polls
+        active executions first (Pass 1) so freed slots count immediately, then
+        dispatches in deterministic
+        `(effective_priority, created_at_ms, binding_id)` order (Pass 2),
+        leaving excess `policy:auto` `self` bindings `Accepted` with
+        `execution_id = None` and `execution_phase = Queued` until a slot
+        opens. Human-accepted bindings are never throttled by this cap and keep
+        their requested `P0`–`P4` priority.
+    -   *Evaluate-first `health_finding` dispatch & no re-dispatch loop:*
+        `ImpromptuExecutor::dispatch` formats `health_finding` tasks via
+        `build_health_finding_dispatch_copy` (`TriageContext.headline` title,
+        structured check/rule, `why_it_matters`, `summary`, observed findings,
+        `detail`, `recommendation`, `caveat`, and trusted `related_task_ids`,
+        preserving `binding_id`, `accepted_revision`, and `file_scopes`) with 3
+        evaluate-first acceptance criteria (`health_finding_task_acceptance`):
+        verify the finding is real, still reproducible, and worth fixing; close
+        stale, already-fixed, duplicate, or unwarranted findings with
+        `resolution="no_code"`, `"already_shipped"`, or `"duplicate"` and
+        concrete evidence; and escalate via `task_decide` instead of editing if
+        fixing requires `core/`, `imp/`, `*_ratchet.toml` baselines,
+        `ui/tests/invariants*`, or a high-risk trade-off (otherwise ship the
+        smallest verified fix and passing tests). Auto-emitted `shift_left`
+        tasks likewise use `build_shift_left_dispatch_copy` and the `P3`–`P4`
+        clamp. Closing a `health_finding` task on an `Accepted` binding (e.g.
+        `no_code`, `already_shipped`, or `duplicate`) does not reopen or
+        re-dispatch the same occurrence on later runs; a fresh `occ-(N+1)`
+        binding is emitted only after the finding clears and later returns.
+-   **Shift-left triage decision context**: `shift_left_ratchet` bindings
+    project bounded, zero-LLM/zero-I/O `TriageContext` fields (`headline`,
+    `summary`, `findings`, `why_it_matters`, `recommendation`, `caveat`, and
+    optional `downsides`) across all review defect classes, signal kinds, and
+    canary-rollback subtypes, dropping raw `Audit key`/`Signal`/`Sample
+    reviews`/`Actors` lines from `detail`. `ShiftLeftOccurrence` carries an
+    optional bounded `summary`, and referenced `review`/`task` nodes hydrate at
+    emit time and in one bounded `StoreRead::Snapshot` (`<= 64` reads) at read
+    time without changing `revision_fingerprint` — gated on `trusted_author`,
+    `validate_id`, non-deleted status, required `review`/`task` tag, matching
+    `imp::flywheel` channel, and absence of restricted visibility markers, with
+    secrets, URI passwords, `[AGENTS.md: ...]` watermarks, and internal
+    `node-*`/`fw-thread-*` pointer clutter stripped. Both the Tasks triage card
+    and the Flywheel triage drawer render Problem/Findings, Proposed guard, and
+    Downsides & trade-offs (falling back to plain `body`/`body_preview` when
+    `context` is absent, and escaping untrusted text), and Flywheel Band 1
+    `Needs You` cards surface the enriched `headline`, `Why:`, `Fix:`, and
+    `Trade-off:` summary (§3.4, §4.2). Emitted and
+    `ImpromptuExecutor`-dispatched shift-left tasks instruct workers to verify
+    a shared mechanical root cause first and allow closing with
+    `resolution="no_code"` or `resolution="already_shipped"` instead of forcing
+    a `verifiers/doctor.sh` guard.
 -   **ID-keyed `[[stack]]` merge & provenance**: `sources` and `executors`
     merge bottom-to-top across ordered `[[stack]]` `<layer>/config.toml` and
     root `config.toml` layers by normalized `id`, leaf-merging matching entries,

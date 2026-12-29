@@ -564,7 +564,7 @@ pub fn validate_manifest_setup(
     manifest_cmd: &[String],
     manifest_env: &std::collections::BTreeMap<String, String>,
 ) -> Result<(), String> {
-    use crate::child::{is_forbidden_secret_env_name, is_valid_secret_env_name};
+    use crate::redact::{is_forbidden_secret_env_name, is_valid_secret_env_name};
     let ok_env = |s: &str| s.trim() == s && is_valid_secret_env_name(s) && !is_forbidden_secret_env_name(s);
 
     let (mut seen_keys, mut seen_envs, mut secret_vars) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
@@ -694,6 +694,80 @@ pub fn validate_manifest_setup(
                 "plugin '{plugin}': setup.auth.satisfies_secrets undeclared or duplicate secret '{sk}'"
             );
         }
+        let check_provider_home = |loc: &str,
+                                   home: Option<&str>,
+                                   home_env: Option<&str>|
+         -> Result<(), String> {
+            if let Some(h) = home {
+                setup_ensure!(
+                    is_valid_provider_home_name(h),
+                    "plugin '{plugin}': {loc}.provider_home '{h}' must match ^[a-z0-9][a-z0-9_-]{{0,63}}$"
+                );
+            }
+            if let Some(ev) = home_env {
+                setup_ensure!(
+                    home.is_some(),
+                    "plugin '{plugin}': {loc}.provider_home_env requires provider_home"
+                );
+                setup_ensure!(
+                    ok_env(ev)
+                        && !secret_vars.contains(ev)
+                        && !ev.starts_with("IMP_")
+                        && (ev.ends_with("_HOME") || ev.ends_with("_CONFIG_DIR"))
+                        && !matches!(
+                            ev,
+                            "CARGO_HOME"
+                                | "RUSTUP_HOME"
+                                | "JAVA_HOME"
+                                | "PYTHON_HOME"
+                                | "GIT_CONFIG_DIR"
+                                | "SSH_HOME"
+                        ),
+                    "plugin '{plugin}': {loc}.provider_home_env '{ev}' is invalid or forbidden"
+                );
+            }
+            Ok(())
+        };
+        check_provider_home(
+            "setup.auth",
+            auth.provider_home.as_deref(),
+            auth.provider_home_env.as_deref(),
+        )?;
+        for (preset_id, preset) in &auth.presets {
+            setup_ensure!(
+                is_valid_provider_home_name(preset_id),
+                "plugin '{plugin}': setup.auth.presets invalid preset id '{preset_id}'"
+            );
+            setup_ensure!(
+                !preset.login_cmd.is_empty() || !preset.device_login_cmd.is_empty(),
+                "plugin '{plugin}': setup.auth.presets.{preset_id} must declare login_cmd or device_login_cmd"
+            );
+            if !preset.login_cmd.is_empty() {
+                let lbl = format!("setup.auth.presets.{preset_id}.login_cmd");
+                check_direct_argv(plugin, &lbl, &preset.login_cmd, &secret_vars)?;
+            }
+            if !preset.device_login_cmd.is_empty() {
+                let lbl = format!("setup.auth.presets.{preset_id}.device_login_cmd");
+                check_direct_argv(plugin, &lbl, &preset.device_login_cmd, &secret_vars)?;
+            }
+            let loc = format!("setup.auth.presets.{preset_id}");
+            check_provider_home(
+                &loc,
+                preset.provider_home.as_deref(),
+                preset.provider_home_env.as_deref(),
+            )?;
+        }
     }
     Ok(())
+}
+
+/// Returns `true` when `name` is a safe single-segment `provider-homes/<name>` or auth preset
+/// identifier (`^[a-z0-9][a-z0-9_-]{0,63}$`).
+pub fn is_valid_provider_home_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    (1..=64).contains(&b.len())
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && b[1..]
+            .iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'-'))
 }

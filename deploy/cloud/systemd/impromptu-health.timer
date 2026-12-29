@@ -1,0 +1,12 @@
+[Unit]
+Description=Sample Impromptu cloud health and monthly egress every 5 minutes
+Documentation=https://github.com/danielsuo/impromptu
+
+[Timer]
+OnBootSec=2m
+OnUnitActiveSec=5m
+AccuracySec=15s
+Unit=impromptu-health.service
+
+[Install]
+WantedBy=timers.target

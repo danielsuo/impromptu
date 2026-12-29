@@ -1,0 +1,669 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Impromptu 1-click AWS Free Tier deployment (Ubuntu 24.04 LTS, 1 GiB RAM
+  hardened cloud-init, local tuned PostgreSQL 16 or private Free-Tier RDS
+  PostgreSQL 16, zero-SSH Tailscale or Auto-TLS one-time pairing).
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Connection Mode (Zero SSH)
+        Parameters:
+          - TailscaleAuthKey
+          - TailscaleHostname
+          - TailscaleOwnerLogin
+          - DomainName
+      - Label:
+          default: Compute & PostgreSQL 16 (Free Tier)
+        Parameters:
+          - InstanceType
+          - PostgresMode
+          - RdsInstanceClass
+          - RdsMasterPassword
+          - RetainStorageOnDelete
+      - Label:
+          default: Cost Guardrails & Base Image
+        Parameters:
+          - BudgetAlertEmail
+          - UbuntuAmiId
+          - UbuntuArm64AmiId
+
+Parameters:
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues:
+      - t3.micro
+      - t2.micro
+      - t4g.micro
+    Description: >-
+      Free-tier EC2 instance type (1 GiB RAM). Use t2.micro for legacy accounts
+      or regions where t3.micro is outside the classic Free Tier, or t4g.micro
+      for ARM64.
+
+  UbuntuAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id
+    Description: Rolling Canonical Ubuntu 24.04 LTS amd64 SSM parameter.
+
+  UbuntuArm64AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/canonical/ubuntu/server/24.04/stable/current/arm64/hvm/ebs-gp3/ami-id
+    Description: Rolling Canonical Ubuntu 24.04 LTS arm64 SSM parameter (used for t4g.micro).
+
+  PostgresMode:
+    Type: String
+    Default: local
+    AllowedValues:
+      - local
+      - rds
+    Description: >-
+      local runs tuned PostgreSQL 16 on the VM (default). rds provisions a
+      private Single-AZ 20 GiB Free-Tier RDS PostgreSQL 16 instance.
+
+  RdsInstanceClass:
+    Type: String
+    Default: db.t4g.micro
+    AllowedValues:
+      - db.t4g.micro
+      - db.t3.micro
+    Description: Free-tier RDS instance class (used only when PostgresMode is rds).
+
+  RdsMasterPassword:
+    Type: String
+    Default: ''
+    NoEcho: true
+    MaxLength: 128
+    AllowedPattern: '^$|^[^/@" \t\r\n]{16,128}$'
+    ConstraintDescription: >-
+      Leave empty for local mode; for rds mode enter 16-128 printable characters
+      excluding /, @, ", and whitespace. Rotated on first boot to a fresh
+      32-byte CSPRNG password stored only in 0600 postgres.env.
+    Description: >-
+      Initial bootstrap password for RDS (required only when PostgresMode is
+      rds). Never placed in launch URLs; rotated automatically on first boot.
+
+  TailscaleAuthKey:
+    Type: String
+    Default: ''
+    NoEcho: true
+    MaxLength: 256
+    Description: >-
+      Optional one-off pre-authorized Tailscale auth key. Non-empty selects Mode
+      A (0 public inbound ports). Empty selects Mode B (Auto-TLS on 80/443 +
+      15-minute single-use pairing link).
+
+  TailscaleHostname:
+    Type: String
+    Default: imp
+    AllowedPattern: '^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$'
+    ConstraintDescription: 1-32 lowercase ASCII letters, digits, or internal hyphens.
+    Description: Tailscale MagicDNS hostname label for Mode A.
+
+  TailscaleOwnerLogin:
+    Type: String
+    Default: ''
+    MaxLength: 254
+    Description: >-
+      Optional exact tailnet login pin (recommended on shared/org tailnets, e.g.
+      alice@example.com or alice@github).
+
+  DomainName:
+    Type: String
+    Default: ''
+    MaxLength: 253
+    Description: >-
+      Optional custom domain for Mode B Auto-TLS. Leave empty for automatic
+      short-lived IP ACME certificate with sslip.io fallback.
+
+  BudgetAlertEmail:
+    Type: String
+    Default: ''
+    MaxLength: 254
+    Description: >-
+      Optional email address for a $1.00 USD/month AWS Budgets alert (80% actual
+      and 100% forecasted).
+
+  RetainStorageOnDelete:
+    Type: String
+    Default: 'true'
+    AllowedValues:
+      - 'true'
+      - 'false'
+    Description: >-
+      When true, retains the root EBS volume on instance termination and takes a
+      final snapshot on RDS deletion. Set false for clean full teardown.
+
+Rules:
+  RequireRdsPasswordWhenRds:
+    RuleCondition: !Equals [!Ref PostgresMode, rds]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref RdsMasterPassword, '']]
+        AssertDescription: RdsMasterPassword (16-128 chars) is required when PostgresMode is rds.
+
+Conditions:
+  IsArm64: !Equals [!Ref InstanceType, t4g.micro]
+  UseTailscale: !Not [!Equals [!Ref TailscaleAuthKey, '']]
+  UsePairing: !Equals [!Ref TailscaleAuthKey, '']
+  UseRds: !Equals [!Ref PostgresMode, rds]
+  RetainStorage: !Equals [!Ref RetainStorageOnDelete, 'true']
+  UseRdsRetain: !And [!Condition UseRds, !Condition RetainStorage]
+  UseRdsDelete: !And [!Condition UseRds, !Not [!Condition RetainStorage]]
+  HasBudgetAlertEmail: !Not [!Equals [!Ref BudgetAlertEmail, '']]
+
+Resources:
+  ImpVpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.42.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-vpc'
+
+  ImpInternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-igw'
+
+  ImpVpcGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref ImpVpc
+      InternetGatewayId: !Ref ImpInternetGateway
+
+  ImpPublicSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref ImpVpc
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: 10.42.1.0/24
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-public-a'
+
+  ImpPublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref ImpVpc
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-public-rt'
+
+  ImpPublicDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: ImpVpcGatewayAttachment
+    Properties:
+      RouteTableId: !Ref ImpPublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref ImpInternetGateway
+
+  ImpPublicSubnetRouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref ImpPublicSubnet
+      RouteTableId: !Ref ImpPublicRouteTable
+
+  ImpRdsSubnetA:
+    Type: AWS::EC2::Subnet
+    Condition: UseRds
+    Properties:
+      VpcId: !Ref ImpVpc
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: 10.42.10.0/24
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-rds-a'
+
+  ImpRdsSubnetB:
+    Type: AWS::EC2::Subnet
+    Condition: UseRds
+    Properties:
+      VpcId: !Ref ImpVpc
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: 10.42.11.0/24
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-rds-b'
+
+  ImpRdsSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Condition: UseRds
+    Properties:
+      DBSubnetGroupDescription: Private subnets for Impromptu RDS PostgreSQL 16 (no NAT, no IGW)
+      SubnetIds:
+        - !Ref ImpRdsSubnetA
+        - !Ref ImpRdsSubnetB
+
+  ImpSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Impromptu VM firewall (0 ports in Tailscale mode; 80/443 only in pairing mode)
+      VpcId: !Ref ImpVpc
+      SecurityGroupIngress: !If
+        - UsePairing
+        - - IpProtocol: tcp
+            FromPort: 80
+            ToPort: 80
+            CidrIp: 0.0.0.0/0
+            Description: ACME HTTP-01 and 308 redirect to HTTPS
+          - IpProtocol: tcp
+            FromPort: 80
+            ToPort: 80
+            CidrIpv6: ::/0
+            Description: ACME HTTP-01 and 308 redirect to HTTPS (IPv6)
+          - IpProtocol: tcp
+            FromPort: 443
+            ToPort: 443
+            CidrIp: 0.0.0.0/0
+            Description: Caddy Auto-TLS HTTPS
+          - IpProtocol: tcp
+            FromPort: 443
+            ToPort: 443
+            CidrIpv6: ::/0
+            Description: Caddy Auto-TLS HTTPS (IPv6)
+        - []
+      SecurityGroupEgress:
+        - IpProtocol: '-1'
+          CidrIp: 0.0.0.0/0
+          Description: Outbound HTTPS, apt, Tailscale, and private RDS
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-sg'
+
+  ImpRdsSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: UseRds
+    Properties:
+      GroupDescription: Permit PostgreSQL 5432/tcp solely from ImpSecurityGroup
+      VpcId: !Ref ImpVpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref ImpSecurityGroup
+          Description: PostgreSQL 16 from Impromptu EC2 instance only
+      SecurityGroupEgress: []
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-rds-sg'
+
+  ImpRdsInstanceRetain:
+    Type: AWS::RDS::DBInstance
+    Condition: UseRdsRetain
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      Engine: postgres
+      EngineVersion: '16'
+      DBInstanceClass: !Ref RdsInstanceClass
+      AllocatedStorage: '20'
+      StorageType: gp3
+      MultiAZ: false
+      PubliclyAccessible: false
+      StorageEncrypted: true
+      BackupRetentionPeriod: 7
+      DeletionProtection: false
+      CopyTagsToSnapshot: true
+      EnablePerformanceInsights: false
+      MonitoringInterval: 0
+      DBName: impromptu
+      MasterUsername: impromptu
+      MasterUserPassword: !Ref RdsMasterPassword
+      Port: '5432'
+      DBSubnetGroupName: !Ref ImpRdsSubnetGroup
+      VPCSecurityGroups:
+        - !Ref ImpRdsSecurityGroup
+
+  ImpRdsInstanceDelete:
+    Type: AWS::RDS::DBInstance
+    Condition: UseRdsDelete
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      Engine: postgres
+      EngineVersion: '16'
+      DBInstanceClass: !Ref RdsInstanceClass
+      AllocatedStorage: '20'
+      StorageType: gp3
+      MultiAZ: false
+      PubliclyAccessible: false
+      StorageEncrypted: true
+      BackupRetentionPeriod: 7
+      DeletionProtection: false
+      EnablePerformanceInsights: false
+      MonitoringInterval: 0
+      DBName: impromptu
+      MasterUsername: impromptu
+      MasterUserPassword: !Ref RdsMasterPassword
+      Port: '5432'
+      DBSubnetGroupName: !Ref ImpRdsSubnetGroup
+      VPCSecurityGroups:
+        - !Ref ImpRdsSecurityGroup
+
+  ImpReadyHandle:
+    Type: AWS::CloudFormation::WaitConditionHandle
+
+  ImpInstance:
+    Type: AWS::EC2::Instance
+    DependsOn: ImpPublicDefaultRoute
+    Properties:
+      InstanceType: !Ref InstanceType
+      ImageId: !If [IsArm64, !Ref UbuntuArm64AmiId, !Ref UbuntuAmiId]
+      SubnetId: !Ref ImpPublicSubnet
+      SecurityGroupIds:
+        - !Ref ImpSecurityGroup
+      Monitoring: false
+      CreditSpecification:
+        CPUCredits: standard
+      MetadataOptions:
+        HttpEndpoint: enabled
+        HttpTokens: required
+        HttpPutResponseHopLimit: 1
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs:
+            VolumeSize: 30
+            VolumeType: gp3
+            Encrypted: true
+            DeleteOnTermination: !If [RetainStorage, false, true]
+      UserData:
+        Fn::Base64:
+          Fn::Sub:
+            # BEGIN GENERATED STAGE0 USERDATA
+            - |
+              #cloud-config
+              # Generated by deploy/cloud/render.py from cloud-init.yaml.tmpl (do not edit).
+              disable_root: true
+              ssh_pwauth: false
+              package_update: false
+              package_upgrade: false
+              write_files:
+                - path: /etc/impromptu/cloud-provider.env
+                  owner: root:root
+                  permissions: '0644'
+                  content: |
+                    IMP_CLOUD_PROVIDER=aws
+                    IMP_CONNECT_MODE=${ConnectMode}
+                    IMP_POSTGRES_MODE=${PostgresMode}
+                    IMP_PUBLIC_DOMAIN=
+                    IMP_EGRESS_CAP_MB=0
+                    IMP_EGRESS_CONSERVE=false
+                    IMP_FREE_TIER_EXPIRES_MONTHS=12
+                    IMP_RELEASE_TAG=v0.0.1
+                    IMP_RELEASE_BASE_URL=https://github.com/danielsuo/impromptu/releases
+                    IMP_CLOUD_BUNDLE_SHA256=465a8f2c3898bb5dc63e2dd6cdd5d586e619e546f960a83d6c0f17e1deefdeba
+                    IMP_TS_HOSTNAME=${TailscaleHostname}
+                    IMP_TAILSCALE_OWNER_LOGIN=
+                    IMP_DB_HOST=${DbHost}
+                    IMP_DB_PORT=5432
+                    IMP_DB_NAME=impromptu
+                    IMP_DB_USER=impromptu
+                    IMP_DISK_CLASS=ssd
+                    IMP_ADMIN_SSH_KEY_PROVIDED=false
+                - path: /run/impromptu-bootstrap/ts.key
+                  owner: root:root
+                  permissions: '0600'
+                  encoding: b64
+                  content: "${TailscaleAuthKeyB64}"
+                - path: /run/impromptu-bootstrap/db.pass
+                  owner: root:root
+                  permissions: '0600'
+                  encoding: b64
+                  content: "${RdsPasswordB64}"
+                - path: /run/impromptu-bootstrap/db.url
+                  owner: root:root
+                  permissions: '0600'
+                  encoding: b64
+                  content: ""
+                - path: /run/impromptu-bootstrap/cfn.url
+                  owner: root:root
+                  permissions: '0600'
+                  encoding: b64
+                  content: "${CfnSignalUrlB64}"
+                - path: /run/impromptu-bootstrap/domain.txt
+                  owner: root:root
+                  permissions: '0600'
+                  encoding: b64
+                  content: "${DomainNameB64}"
+                - path: /run/impromptu-bootstrap/ts-owner.txt
+                  owner: root:root
+                  permissions: '0600'
+                  encoding: b64
+                  content: "${TailscaleOwnerLoginB64}"
+                - path: /etc/impromptu/release-signing-key.pub
+                  owner: root:root
+                  permissions: '0644'
+                  content: |
+                    # Impromptu Ed25519 release-signing SPKI public key (specs/cloud.md §2.2, INV-CLOUD-02)
+                    # STATUS: UNPROVISIONED
+                    #
+                    # While unprovisioned, cloud-init and `imp upgrade` strictly fail closed and
+                    # refuse to install any release archive. To provision before the first signed
+                    # cloud release:
+                    #   1. umask 077
+                    #   2. openssl genpkey -algorithm ED25519 -out /tmp/imp-release.key
+                    #   3. openssl pkey -in /tmp/imp-release.key -pubout -out deploy/cloud/release-signing-key.pub
+                    #   4. gh secret set IMP_RELEASE_ED25519_PRIVATE_KEY -R danielsuo/impromptu < /tmp/imp-release.key
+                    #   5. shred -u /tmp/imp-release.key
+                    #   6. python3 deploy/cloud/render.py
+                    #
+                    # Replace this entire file with the 3-line RFC 8410 Ed25519 SPKI PEM output from
+                    # step 3 (44-byte DER, OID 1.3.101.112). Once pinned, .github/workflows/release.yml
+                    # fails closed unless IMP_RELEASE_ED25519_PRIVATE_KEY matches this exact key.
+                - path: /run/impromptu-bootstrap/stage0.sh
+                  owner: root:root
+                  permissions: '0700'
+                  content: |
+                    #!/usr/bin/env bash
+                    set -euo pipefail
+                    set +x
+                    umask 077
+
+                    ROOT="${!IMP_STAGE0_ROOT:-}"
+                    BOOT="${!ROOT}/run/impromptu-bootstrap"
+                    ENV_F="${!ROOT}/etc/impromptu/cloud-provider.env"
+                    PUB="${!ROOT}/etc/impromptu/release-signing-key.pub"
+                    BUNDLE="cloud-init.bundle.json"
+
+                    die() { printf '[imp-stage0] error: %s\n' "$*" >&2; exit 1; }
+
+                    cfn_fail() {
+                      [[ -s "${!BOOT}/cfn.url" ]] || return 0
+                      python3 - "${!BOOT}/cfn.url" "${!BOOT}/cfn-f.json" "${!BOOT}/cfn-f.cfg" <<'PY' || return 0
+                    import json, pathlib, sys
+                    u = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").strip()
+                    if not u.startswith("https://") or any(c in u for c in '\r\n"\\'):
+                      sys.exit(1)
+                    p = {"Status": "FAILURE", "Reason": "Impromptu stage0 verification failed", "UniqueId": "workbench_url", "Data": ""}
+                    pathlib.Path(sys.argv[2]).write_text(json.dumps(p, separators=(",", ":")), encoding="utf-8")
+                    pathlib.Path(sys.argv[3]).write_text(f'url = "{u}"\n', encoding="utf-8")
+                    PY
+                      curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsS -X PUT \
+                        -H 'Content-Type:' --data-binary "@${!BOOT}/cfn-f.json" \
+                        -K "${!BOOT}/cfn-f.cfg" >/dev/null 2>&1 || true
+                    }
+
+                    on_exit() {
+                      local rc=$?
+                      if [[ "${!rc}" -ne 0 ]]; then
+                        cfn_fail
+                        if [[ -d "${!BOOT}" ]]; then
+                          find "${!BOOT}" -type f -exec shred -u {} + 2>/dev/null || true
+                          rm -rf "${!BOOT}"
+                        fi
+                        chmod 0600 "${!ROOT}"/var/log/cloud-init*.log 2>/dev/null || true
+                      fi
+                    }
+                    trap on_exit EXIT
+
+                    if ! command -v curl >/dev/null 2>&1 || ! command -v openssl >/dev/null 2>&1; then
+                      (umask 022 && apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl openssl)
+                    fi
+
+                    read_env() {
+                      python3 - "${!ENV_F}" "$1" <<'PY'
+                    import pathlib, sys
+                    for ln in pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
+                      if ln.startswith(sys.argv[2] + "="):
+                        print(ln.split("=", 1)[1].strip())
+                        break
+                    PY
+                    }
+
+                    BASE="$(read_env IMP_RELEASE_BASE_URL)"
+                    BASE="${!BASE%/}"
+                    TAG="$(read_env IMP_RELEASE_TAG)"
+                    PIN_SHA="$(read_env IMP_CLOUD_BUNDLE_SHA256)"
+
+                    [[ "${!BASE}" =~ ^https://[A-Za-z0-9._:-]+(/[A-Za-z0-9._~/-]*)?$ ]] || die "invalid release base URL"
+                    [[ "${!TAG}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] || die "invalid release tag"
+                    [[ "${!PIN_SHA}" =~ ^[0-9a-f]{64}$ ]] || die "invalid pinned bundle sha256"
+                    [[ -f "${!PUB}" && ! -L "${!PUB}" ]] || die "missing signing public key"
+                    grep -qxF -- '-----BEGIN PUBLIC KEY-----' "${!PUB}" || die "signing public key is unprovisioned"
+
+                    openssl pkey -pubin -in "${!PUB}" -outform DER -out "${!BOOT}/pub.der" >/dev/null 2>&1 || die "invalid SPKI key"
+                    python3 - "${!BOOT}/pub.der" <<'PY' || die "signing key is not Ed25519 SPKI"
+                    import pathlib, sys
+                    d = pathlib.Path(sys.argv[1]).read_bytes()
+                    sys.exit(0 if len(d) == 44 and d.startswith(bytes.fromhex("302a300506032b6570032100")) else 1)
+                    PY
+
+                    DL="${!BASE}/download/${!TAG}"
+                    C=(--proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 2 --retry-delay 2 --max-time 120)
+                    curl "${!C[@]}" -o "${!BOOT}/SHA256SUMS" "${!DL}/SHA256SUMS"
+                    curl "${!C[@]}" -o "${!BOOT}/SHA256SUMS.sig" "${!DL}/SHA256SUMS.sig"
+                    [[ "$(wc -c < "${!BOOT}/SHA256SUMS.sig" | tr -d '[:space:]')" == "64" ]] || die "invalid signature length"
+                    openssl pkeyutl -verify -pubin -inkey "${!PUB}" -rawin -in "${!BOOT}/SHA256SUMS" -sigfile "${!BOOT}/SHA256SUMS.sig" >/dev/null || die "SHA256SUMS.sig verification failed"
+
+                    grep -qE "^${!PIN_SHA} [ *]cloud-init\.bundle\.json$" "${!BOOT}/SHA256SUMS" || die "bundle hash missing or mismatched in signed SHA256SUMS"
+                    curl "${!C[@]}" -o "${!BOOT}/${!BUNDLE}" "${!DL}/${!BUNDLE}"
+                    printf '%s  %s\n' "${!PIN_SHA}" "${!BUNDLE}" > "${!BOOT}/bundle.sha256"
+                    (cd "${!BOOT}" && sha256sum -c --strict bundle.sha256 >/dev/null) || die "bundle sha256 mismatch"
+
+                    python3 - "${!BOOT}/${!BUNDLE}" "${!ROOT:-/}" <<'PY' || die "bundle unpack rejected"
+                    import json, os, pathlib, sys
+                    doc = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+                    root = pathlib.Path(sys.argv[2])
+                    if doc.get("schema_version") != 1 or not isinstance(doc.get("files"), list) or not doc["files"]:
+                      sys.exit(1)
+                    os.umask(0o022)
+                    validated = []
+                    for item in doc["files"]:
+                      p, mode, content = item.get("path", ""), item.get("permissions", ""), item.get("content")
+                      if not isinstance(p, str) or not p.startswith(("/etc/", "/usr/local/libexec/")):
+                        sys.exit(1)
+                      if ".." in p.split("/") or "\\" in p or any(ord(c) < 0x20 for c in p):
+                        sys.exit(1)
+                      if mode not in ("0600", "0644", "0755") or not isinstance(content, str):
+                        sys.exit(1)
+                      if p == "/etc/impromptu/release-signing-key.pub":
+                        continue
+                      validated.append((root / p.lstrip("/"), int(mode, 8), content))
+                    for dst, m, content in validated:
+                      if dst.is_symlink():
+                        sys.exit(1)
+                      dst.parent.mkdir(parents=True, exist_ok=True)
+                      tmp = dst.parent / f".{dst.name}.imp.{os.getpid()}"
+                      tmp.write_text(content, encoding="utf-8")
+                      os.chmod(tmp, m)
+                      os.replace(tmp, dst)
+                    PY
+
+                    if [[ "${!IMP_STAGE0_NO_EXEC:-0}" == "1" ]]; then
+                      exit 0
+                    fi
+                    exec "${!ROOT}/usr/local/libexec/impromptu-bootstrap.sh"
+              runcmd:
+                - ["/run/impromptu-bootstrap/stage0.sh"]
+            # END GENERATED STAGE0 USERDATA
+            - ConnectMode: !If [UseTailscale, tailscale, pairing]
+              DbHost: !If
+                - UseRds
+                - !If
+                  - RetainStorage
+                  - !GetAtt ImpRdsInstanceRetain.Endpoint.Address
+                  - !GetAtt ImpRdsInstanceDelete.Endpoint.Address
+                - ''
+              TailscaleAuthKeyB64:
+                Fn::Base64: !Ref TailscaleAuthKey
+              RdsPasswordB64: !If
+                - UseRds
+                - Fn::Base64: !Ref RdsMasterPassword
+                - ''
+              CfnSignalUrlB64:
+                Fn::Base64: !Ref ImpReadyHandle
+              DomainNameB64:
+                Fn::Base64: !Ref DomainName
+              TailscaleOwnerLoginB64:
+                Fn::Base64: !Ref TailscaleOwnerLogin
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-vm'
+
+  ImpReadyWait:
+    Type: AWS::CloudFormation::WaitCondition
+    DependsOn: ImpInstance
+    Properties:
+      Handle: !Ref ImpReadyHandle
+      Timeout: '900'
+      Count: 1
+
+  ImpMonthlyBudget:
+    Type: AWS::Budgets::Budget
+    Condition: HasBudgetAlertEmail
+    Properties:
+      Budget:
+        BudgetName: !Sub '${AWS::StackName}-free-tier-1usd'
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: 1
+          Unit: USD
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 80
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref BudgetAlertEmail
+        - Notification:
+            NotificationType: FORECASTED
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref BudgetAlertEmail
+
+Outputs:
+  WorkbenchUrl:
+    Description: >-
+      Tailscale HTTPS URL (Mode A) or single-use 15-minute HTTPS pairing link
+      (Mode B), signaled after /readyz returns 200.
+    Value: !Select [3, !Split ['"', !GetAtt ImpReadyWait.Data]]
+
+  ConnectMode:
+    Description: Active zero-SSH connection mode (tailscale or pairing).
+    Value: !If [UseTailscale, tailscale, pairing]
+
+  PostgresMode:
+    Description: Active PostgreSQL 16 mode (local or rds).
+    Value: !Ref PostgresMode
+
+  FreeTierNotice:
+    Description: Free-tier eligibility and teardown notice.
+    Value: >-
+      Free for 1 always-on instance per eligible account (12 months on classic
+      AWS Free Tier; verify active eligibility in AWS Billing -> Free Tier).
+      Delete this stack to remove resources; note RetainStorageOnDelete controls
+      EBS retention and final RDS snapshots.

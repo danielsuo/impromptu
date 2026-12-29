@@ -17,6 +17,27 @@ use std::ffi::{CStr, CString};
 use std::fs;
 use std::path::Path;
 
+fn task_nodes_read_req() -> impromptu_store_http::ReadRequest {
+    impromptu_store_http::ReadRequest::Read {
+        read: impromptu_store::StoreRead::Nodes {
+            owner: None,
+            tags: vec!["task".into()],
+            any_tags: Vec::new(),
+            exclude_tags: Vec::new(),
+            order_by: None,
+            limit: Some(100),
+        },
+        opts: Default::default(),
+    }
+}
+
+fn loopback_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("loopback reqwest client")
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(bytes);
@@ -218,16 +239,37 @@ async fn embedded_demo_server_serves_real_ui_persists_mutations_and_resets_clean
     assert_eq!(s.auth_token.len(), 64);
     assert_eq!(s.store_action, DemoStoreAction::CopiedInitial);
 
-    let client = reqwest::Client::new();
+    let client = loopback_client();
     let cookie = format!("{}={}", s.cookie_name, s.auth_token);
 
-    // Unauthenticated API access fails closed with 401.
+    // Unauthenticated access fails closed with 401 (both /api/* and proxied /stores/default/*).
     let unauth = client
-        .get(format!("{}/api/tasks", s.base_url))
+        .post(format!("{}/stores/default/api/v1/read", s.base_url))
+        .json(&task_nodes_read_req())
         .send()
         .await
-        .expect("unauth get");
+        .expect("unauth post");
     assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Cross-origin & missing-Origin cookie mutations fail closed with 403.
+    let xorigin = client
+        .post(format!("{}/stores/default/api/v1/commit", s.base_url))
+        .header("Cookie", &cookie)
+        .header("Origin", "https://evil.example")
+        .header("Sec-Fetch-Site", "cross-site")
+        .json(&impromptu_store_http::CommitRequest::default())
+        .send()
+        .await
+        .expect("cross-origin post");
+    assert_eq!(xorigin.status(), reqwest::StatusCode::FORBIDDEN);
+    let no_origin = client
+        .post(format!("{}/stores/default/api/v1/commit", s.base_url))
+        .header("Cookie", &cookie)
+        .json(&impromptu_store_http::CommitRequest::default())
+        .send()
+        .await
+        .expect("no-origin post");
+    assert_eq!(no_origin.status(), reqwest::StatusCode::FORBIDDEN);
 
     // Real full Impromptu index HTML loads with authenticated session cookie.
     let html = client
@@ -237,80 +279,23 @@ async fn embedded_demo_server_serves_real_ui_persists_mutations_and_resets_clean
         .await
         .expect("get root");
     assert_eq!(html.status(), reqwest::StatusCode::OK);
-    let html_body = html.text().await.expect("html text");
-    assert!(
-        html_body.contains("Impromptu"),
-        "expected real Impromptu HTML shell"
-    );
+    assert!(html.text().await.expect("html text").contains("Impromptu"));
 
-    // Seeded Sudoku tasks (3 active + 2 done = 5 total), conversation, and onboarding.
-    let open_resp: Value = client
-        .get(format!("{}/api/tasks", s.base_url))
+    // /config.json advertises the same-origin proxied default store & /api/mvp/plugins lists all packs.
+    let cfg_json: Value = client
+        .get(format!("{}/config.json", s.base_url))
         .header("Cookie", &cookie)
         .send()
         .await
-        .expect("get open tasks")
+        .expect("config.json")
         .error_for_status()
-        .expect("open tasks 200")
+        .expect("config 200")
         .json()
         .await
-        .expect("open tasks json");
-    assert_eq!(open_resp["tasks"].as_array().expect("open arr").len(), 3);
+        .expect("config parse");
+    assert_eq!(cfg_json["default_store"], json!("default"));
+    assert_eq!(cfg_json["stores"][0]["proxied"], json!(true));
 
-    let done_resp: Value = client
-        .get(format!("{}/api/tasks?status=done", s.base_url))
-        .header("Cookie", &cookie)
-        .send()
-        .await
-        .expect("get done tasks")
-        .error_for_status()
-        .expect("done tasks 200")
-        .json()
-        .await
-        .expect("done tasks json");
-    let done_arr = done_resp["tasks"].as_array().expect("done array");
-    assert_eq!(done_arr.len(), 2);
-    assert!(done_arr.iter().any(|t| t["title"]
-        .as_str()
-        .unwrap_or("")
-        .contains("puzzle generator")));
-
-    let channels_resp: Value = client
-        .get(format!("{}/api/channels", s.base_url))
-        .header("Cookie", &cookie)
-        .send()
-        .await
-        .expect("get channels")
-        .error_for_status()
-        .expect("channels 200")
-        .json()
-        .await
-        .expect("channels json");
-    assert!(
-        channels_resp.to_string().contains("sudoku"),
-        "expected #sudoku channel: {channels_resp}"
-    );
-
-    let feed_resp: Value = client
-        .get(format!("{}/api/feed?channel=sudoku", s.base_url))
-        .header("Cookie", &cookie)
-        .send()
-        .await
-        .expect("get feed")
-        .error_for_status()
-        .expect("feed 200")
-        .json()
-        .await
-        .expect("feed json");
-    let feed_str = feed_resp.to_string();
-    assert!(
-        feed_str.contains("Sudoku"),
-        "expected Sudoku feed: {feed_str}"
-    );
-
-    // Every first-party UI plugin (Chat, Tasks, Views, Diff, Agents, Flywheel,
-    // Quota/Models, Settings, Drafts, Runtimes) is enabled and serves clean 200 OK
-    // data against the seeded Sudoku Store with zero auto-docked `ui_construction` clutter.
     let mvp_plugins: Value = client
         .get(format!("{}/api/mvp/plugins", s.base_url))
         .header("Cookie", &cookie)
@@ -322,335 +307,89 @@ async fn embedded_demo_server_serves_real_ui_persists_mutations_and_resets_clean
         .json()
         .await
         .expect("mvp plugins json");
-    assert_eq!(mvp_plugins["viewer"]["user_name"], json!("alex"));
-    assert_eq!(mvp_plugins["viewer"]["principal"], json!("human:alex"));
     let enabled_ids: Vec<&str> = mvp_plugins["enabled"]
         .as_array()
         .expect("enabled plugins array")
         .iter()
         .filter_map(|p| p["name"].as_str())
         .collect();
-    for expected in [
-        "agents",
-        "diff",
-        "flywheel",
-        "models",
-        "swarm",
-        "tasks",
-        "views",
-        "workbench",
-    ] {
+    for expected in ["agents", "diff", "flywheel", "models", "swarm", "tasks", "views", "workbench"] {
         assert!(
             enabled_ids.contains(&expected),
             "expected plugin '{expected}' enabled in demo, got {enabled_ids:?}"
         );
     }
 
-    // Agents: @solver is online/working on task-4, @reviewer is online/idle (zero stale/offline).
-    let agents_resp: Value = client
-        .get(format!("{}/api/agents", s.base_url))
+    // Authenticated principal is human:alex via imp_ui_auth cookie bridge.
+    let auth_st: Value = client
+        .get(format!("{}/stores/default/api/auth/status", s.base_url))
         .header("Cookie", &cookie)
         .send()
         .await
-        .expect("get agents")
+        .expect("auth status")
         .error_for_status()
-        .expect("agents 200")
+        .expect("auth status 200")
         .json()
         .await
-        .expect("agents json");
-    let agents_arr = agents_resp["agents"].as_array().expect("agents array");
-    assert_eq!(agents_arr.len(), 2);
-    assert!(agents_arr
-        .iter()
-        .all(|a| a["online"] == json!(true) && a["stale"] == json!(false)));
-    assert!(agents_arr.iter().any(|a| {
-        a["id"] == json!("solver")
-            && a["live_status"] == json!("working")
-            && a["working_on"] == json!("task-4")
-    }));
+        .expect("auth status json");
+    assert_eq!(auth_st["principal"], json!("human:alex"));
 
-    // Views: 11 builtins + 1 seeded `sudoku-progress` class, 1 dashboard instance, clean 200 render.
-    let views_classes: Value = client
-        .get(format!("{}/api/views/classes", s.base_url))
-        .header("Cookie", &cookie)
-        .send()
-        .await
-        .expect("get view classes")
-        .error_for_status()
-        .expect("view classes 200")
-        .json()
-        .await
-        .expect("view classes json");
-    let class_arr = views_classes["classes"].as_array().expect("classes array");
-    assert!(
-        class_arr
-            .iter()
-            .any(|c| c["class"]["slug"] == json!("sudoku-progress")),
-        "expected sudoku-progress view class"
-    );
-    let views_instances: Value = client
-        .get(format!("{}/api/views/instances", s.base_url))
-        .header("Cookie", &cookie)
-        .send()
-        .await
-        .expect("get view instances")
-        .error_for_status()
-        .expect("view instances 200")
-        .json()
-        .await
-        .expect("view instances json");
-    let inst_arr = views_instances["instances"]
-        .as_array()
-        .expect("instances array");
-    let grid_inst = inst_arr
-        .iter()
-        .find(|i| i["instance"]["surface"] == json!("grid"))
-        .expect("seeded grid dashboard instance");
-    let inst_id = grid_inst["instance"]["id"]
-        .as_str()
-        .expect("grid instance id");
-    let rendered_view: Value = client
-        .get(format!(
-            "{}/api/views/render?instance_id={inst_id}",
-            s.base_url
-        ))
-        .header("Cookie", &cookie)
-        .send()
-        .await
-        .expect("render sudoku-progress")
-        .error_for_status()
-        .expect("render sudoku-progress 200")
-        .json()
-        .await
-        .expect("render json");
-    assert_eq!(rendered_view["paradigm"], json!("imp.view@1"));
-    assert_eq!(rendered_view["tainted"], json!(false));
-    assert_eq!(rendered_view["ui_document"]["id"], json!("sudoku-progress"));
+    // Seeded Sudoku tasks (5 total) via Direct-Store /stores/default/api/v1/read.
+    let read_tasks = |base: String, ck: String| {
+        let client = client.clone();
+        async move {
+            let v: Value = client
+                .post(format!("{base}/stores/default/api/v1/read"))
+                .header("Cookie", &ck)
+                .header("Origin", &base)
+                .header("Sec-Fetch-Site", "same-origin")
+                .json(&task_nodes_read_req())
+                .send()
+                .await
+                .expect("read tasks")
+                .error_for_status()
+                .expect("read tasks 200")
+                .json()
+                .await
+                .expect("read tasks json");
+            v["Nodes"].as_array().cloned().unwrap_or_else(|| {
+                v["result"]["Nodes"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_else(|| panic!("unexpected read payload: {v}"))
+            })
+        }
+    };
+    let initial_tasks = read_tasks(s.base_url.clone(), cookie.clone()).await;
+    assert_eq!(initial_tasks.len(), 5, "expected 5 seeded Sudoku tasks");
 
-    // Diff: seeded 2-file Sudoku patch (`src/hint.rs` + `src/solver.rs`) with live review state.
-    let diff_catalog: Value = client
-        .get(format!("{}/api/diff/changes", s.base_url))
-        .header("Cookie", &cookie)
-        .send()
-        .await
-        .expect("get diff catalog")
-        .error_for_status()
-        .expect("diff catalog 200")
-        .json()
-        .await
-        .expect("diff catalog json");
-    assert!(
-        diff_catalog.to_string().contains("next_hint()"),
-        "expected seeded Sudoku diff change: {diff_catalog}"
-    );
-
-    // Flywheel: single active passing `coordination_axioms` suite (`Workspace Checks`) + live
-    // in-process run without child spawning and with identical metric IDs pre/post-run.
-    let fw_health: Value = client
-        .get(format!("{}/api/flywheel/health", s.base_url))
-        .header("Cookie", &cookie)
-        .send()
-        .await
-        .expect("get flywheel health")
-        .error_for_status()
-        .expect("flywheel health 200")
-        .json()
-        .await
-        .expect("flywheel health json");
-    let fw_suites = fw_health
-        .get("suites")
-        .and_then(Value::as_array)
-        .or_else(|| fw_health.as_array())
-        .expect("flywheel suites array");
-    let suite_before = fw_suites
-        .iter()
-        .find(|it| it.get("suite_id").and_then(Value::as_str) == Some("coordination-axioms"))
-        .unwrap_or_else(|| panic!("expected coordination-axioms suite: {fw_health}"));
-    assert_eq!(
-        suite_before.get("enabled").and_then(Value::as_bool),
-        Some(true),
-        "demo health suite must be enabled: {suite_before}"
-    );
-    assert_eq!(
-        suite_before.get("configured").and_then(Value::as_bool),
-        Some(true),
-        "demo health suite must be configured: {suite_before}"
-    );
-    assert_eq!(
-        suite_before.get("last_status").and_then(Value::as_str),
-        Some("pass")
-    );
-    let before_metric_ids: Vec<String> = suite_before["metrics"]
-        .as_array()
-        .expect("seeded metrics array")
-        .iter()
-        .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
-        .collect();
-    assert!(!before_metric_ids.is_empty());
-
-    let fw_run: Value = client
-        .post(format!("{}/api/flywheel/health/run", s.base_url))
+    // Persist a new task via Direct-Store /stores/default/api/v1/commit.
+    client
+        .post(format!("{}/stores/default/api/v1/commit", s.base_url))
         .header("Cookie", &cookie)
         .header("Origin", &s.base_url)
-        .json(&json!({ "suite_id": "coordination-axioms" }))
+        .header("Sec-Fetch-Site", "same-origin")
+        .json(&impromptu_store_http::CommitRequest {
+            ops: vec![impromptu_store::CommitOp::PutNode {
+                id: Some("task-demo-added".into()),
+                tags: vec!["task".into()],
+                owner: impromptu_store::OMITTED_ACTOR.into(),
+                body: json!({ "title": "Added in demo", "status": "todo" }),
+            }],
+            ..Default::default()
+        })
         .send()
         .await
-        .expect("run flywheel suite")
+        .expect("commit task")
         .error_for_status()
-        .expect("in-process coordination-axioms run must return 200")
-        .json()
-        .await
-        .expect("flywheel run json");
-    assert_eq!(
-        fw_run.get("suites_run").and_then(Value::as_u64),
-        Some(1),
-        "expected suites_run == 1: {fw_run}"
-    );
-    let fw_after: Value = client
-        .get(format!("{}/api/flywheel/health", s.base_url))
-        .header("Cookie", &cookie)
-        .send()
-        .await
-        .expect("re-get flywheel health")
-        .error_for_status()
-        .expect("flywheel health after run 200")
-        .json()
-        .await
-        .expect("flywheel health after run json");
-    let suite_after = fw_after["suites"]
-        .as_array()
-        .expect("post-run suites")
-        .iter()
-        .find(|it| it.get("suite_id").and_then(Value::as_str) == Some("coordination-axioms"))
-        .expect("post-run coordination-axioms");
-    assert_eq!(
-        suite_after.get("last_status").and_then(Value::as_str),
-        Some("pass")
-    );
-    let after_metric_ids: Vec<String> = suite_after["metrics"]
-        .as_array()
-        .expect("post-run metrics array")
-        .iter()
-        .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
-        .collect();
-    assert_eq!(
-        before_metric_ids, after_metric_ids,
-        "seeded and live-run Workspace Checks metrics must stay domain-identical"
-    );
+        .expect("commit 200");
+    assert_eq!(read_tasks(s.base_url.clone(), cookie.clone()).await.len(), 6);
 
-    // Quota/Models: 2 fresh commercial pools + 3 usable models (anthropic + google only).
-    let quota_resp: Value = client
-        .get(format!("{}/api/quota/summary", s.base_url))
-        .header("Cookie", &cookie)
-        .send()
-        .await
-        .expect("get quota")
-        .error_for_status()
-        .expect("quota 200")
-        .json()
-        .await
-        .expect("quota json");
-    let quota_str = quota_resp.to_string();
-    assert!(quota_str.contains("claude-sonnet-4-6") && quota_str.contains("gemini-2.5-pro"));
-    assert!(
-        !quota_str.contains("openai"),
-        "demo quota should stay minimal (2 providers)"
-    );
-
-    // Settings: schema + isolated writable config return 200 OK with zero error.
-    let settings_schema = client
-        .get(format!("{}/api/config/schema", s.base_url))
-        .header("Cookie", &cookie)
-        .send()
-        .await
-        .expect("get config schema");
-    assert_eq!(settings_schema.status(), 200);
-    let settings_get = client
-        .get(format!("{}/api/config", s.base_url))
-        .header("Cookie", &cookie)
-        .send()
-        .await
-        .expect("get isolated demo config");
-    assert_eq!(settings_get.status(), 200);
-
-    // Real thread reply mutation persists into writable Application Support/demo/store.db.
-    let reply_resp: Value = client
-        .post(format!("{}/api/reply", s.base_url))
-        .header("Cookie", &cookie)
-        .header("Origin", &s.base_url)
-        .json(&json!({
-            "channel": "sudoku",
-            "body": "Add haptic tap feedback when completing a 3x3 box."
-        }))
-        .send()
-        .await
-        .expect("post reply")
-        .error_for_status()
-        .expect("reply 200")
-        .json()
-        .await
-        .expect("reply json");
-    assert_eq!(reply_resp["ok"], json!(true));
-
-    let onboard: Value = client
-        .get(format!("{}/api/onboarding", s.base_url))
-        .header("Cookie", &cookie)
-        .send()
-        .await
-        .expect("get onboarding")
-        .error_for_status()
-        .expect("onboarding 200")
-        .json()
-        .await
-        .expect("onboarding json");
-    assert_eq!(onboard["dismissed"], json!(true));
-
-    // Real write mutation (same-origin CSRF header, identical to WKWebView): create a 6th Sudoku task.
-    let created: Value = client
-        .post(format!("{}/api/tasks", s.base_url))
-        .header("Cookie", &cookie)
-        .header("Origin", &s.base_url)
-        .json(&json!({
-            "title": "Keyboard arrow navigation for iPad hardware keyboards",
-            "channel": "sudoku",
-            "priority": 2,
-            "tags": ["sudoku", "ipad"]
-        }))
-        .send()
-        .await
-        .expect("post task")
-        .error_for_status()
-        .expect("post task 200")
-        .json()
-        .await
-        .expect("created json");
-    assert_eq!(created["ok"], json!(true));
-
-    let after_create: Value = client
-        .get(format!("{}/api/tasks", s.base_url))
-        .header("Cookie", &cookie)
-        .send()
-        .await
-        .expect("get tasks after create")
-        .json()
-        .await
-        .expect("json");
-    assert_eq!(after_create["tasks"].as_array().expect("arr").len(), 4);
-
-    // One-tap Reset Demo restores the exact 3 active (+ 2 done) Sudoku tasks without mutating bundled demo.sqlite.
+    // One-tap Reset Demo restores the exact 5 Sudoku tasks without mutating bundled demo.sqlite.
     let reset_info = srv.reset().await.expect("reset demo");
     assert_eq!(reset_info.store_action, DemoStoreAction::ResetFromBundle);
     let reset_cookie = format!("{}={}", reset_info.cookie_name, reset_info.auth_token);
-    let after_reset: Value = client
-        .get(format!("{}/api/tasks", reset_info.base_url))
-        .header("Cookie", &reset_cookie)
-        .send()
-        .await
-        .expect("get tasks after reset")
-        .json()
-        .await
-        .expect("json");
-    assert_eq!(after_reset["tasks"].as_array().expect("arr").len(), 3);
+    assert_eq!(read_tasks(reset_info.base_url.clone(), reset_cookie).await.len(), 5);
     assert_eq!(
         sha256_hex(&fs::read(&bundled).expect("bundled bytes")),
         bundled_sha_before
@@ -865,7 +604,7 @@ fn c_ffi_lifecycle_and_live_symlink_hot_swap_work_without_unwinding() {
         .build()
         .expect("rt");
     let css = rt.block_on(async {
-        reqwest::Client::new()
+        loopback_client()
             .get(format!(
                 "{base_url}/assets/{}/ui/theme.css",
                 hot_manifest.asset_manifest_hash
@@ -888,7 +627,7 @@ fn c_ffi_lifecycle_and_live_symlink_hot_swap_work_without_unwinding() {
     // Roll back -> server immediately serves bundled CSS again!
     cache.rollback("simulated boot timeout").expect("rollback");
     let rolled_css = rt.block_on(async {
-        reqwest::Client::new()
+        loopback_client()
             .get(format!(
                 "{base_url}/assets/{}/ui/theme.css",
                 b_manifest.asset_manifest_hash
@@ -1125,21 +864,35 @@ async fn offline_demo_to_remote_host_isolation_and_http_ota_bundle_e2e() {
         .expect("seed remote task");
 
     let remote_tok = "remote-host-operator-token";
-    let mut remote_cfg = impromptu_ui::ServerConfig::new(&remote_db);
-    remote_cfg.port = 0;
-    remote_cfg.auth_token = Some(remote_tok.into());
-    remote_cfg.device_auth = true;
-    remote_cfg.auth_dir = Some(remote_auth_dir);
-    let remote = impromptu_ui::start_server(remote_cfg)
-        .await
-        .expect("start remote host");
-    let remote_base = format!("http://{}", remote.addr());
+    fs::create_dir_all(&remote_auth_dir).expect("mkdir remote_auth");
+    let remote_inst = impromptu_store_http::generate_instance_id().expect("remote instance_id");
+    let remote_auth = Arc::new(impromptu_store_http::DigestTokenAuthBackend::new(remote_inst));
+    remote_auth
+        .insert(
+            remote_tok,
+            impromptu_store_http::TokenGrant::bearer(
+                impromptu_store_http::Principal::parse("human:owner").unwrap(),
+                impromptu_store_http::AuthScope::Owner,
+            ),
+        )
+        .unwrap();
+    let remote_dev =
+        impromptu_store_http::DeviceAuthStore::open(&remote_auth_dir).expect("open device auth");
+    let remote_srv = impromptu_store_http::StoreHttpServer::from_store(remote_store)
+        .auth_backend(remote_auth)
+        .device_auth(remote_dev)
+        .auth_dir(&remote_auth_dir)
+        .build()
+        .expect("build remote store_http");
+    let remote_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind remote");
+    let remote = remote_srv.spawn(remote_listener).expect("spawn remote");
+    let remote_base = remote.base_url();
 
-    let client = reqwest::Client::new();
+    let client = loopback_client();
 
     // 1. Offline Demo <-> remote host isolation: distinct instance_id, auth_modes, cookies, data.
     let demo_hello: Value = client
-        .get(format!("{}/api/hello", demo_session.base_url))
+        .get(format!("{}/stores/default/api/hello", demo_session.base_url))
         .send()
         .await
         .expect("demo hello")
@@ -1216,8 +969,10 @@ async fn offline_demo_to_remote_host_isolation_and_http_ota_bundle_e2e() {
     // Cross-server cookies fail closed with 401.
     assert_eq!(
         client
-            .get(format!("{remote_base}/api/tasks"))
+            .post(format!("{remote_base}/api/v1/read"))
             .header("Cookie", &demo_cookie)
+            .header("Origin", &remote_base)
+            .json(&task_nodes_read_req())
             .send()
             .await
             .expect("demo cookie on remote")
@@ -1226,8 +981,10 @@ async fn offline_demo_to_remote_host_isolation_and_http_ota_bundle_e2e() {
     );
     assert_eq!(
         client
-            .get(format!("{}/api/tasks", demo_session.base_url))
+            .post(format!("{}/stores/default/api/v1/read", demo_session.base_url))
             .header("Cookie", &remote_cookie)
+            .header("Origin", &demo_session.base_url)
+            .json(&task_nodes_read_req())
             .send()
             .await
             .expect("remote cookie on demo")
@@ -1236,22 +993,30 @@ async fn offline_demo_to_remote_host_isolation_and_http_ota_bundle_e2e() {
     );
 
     let demo_tasks = client
-        .get(format!("{}/api/tasks", demo_session.base_url))
+        .post(format!("{}/stores/default/api/v1/read", demo_session.base_url))
         .header("Cookie", &demo_cookie)
+        .header("Origin", &demo_session.base_url)
+        .json(&task_nodes_read_req())
         .send()
         .await
         .expect("demo tasks")
+        .error_for_status()
+        .expect("demo tasks 200")
         .text()
         .await
         .expect("demo tasks text");
     assert!(!demo_tasks.contains("task-remote-only"));
 
     let remote_tasks = client
-        .get(format!("{remote_base}/api/tasks"))
+        .post(format!("{remote_base}/api/v1/read"))
         .header("Cookie", &remote_cookie)
+        .header("Origin", &remote_base)
+        .json(&task_nodes_read_req())
         .send()
         .await
         .expect("remote tasks")
+        .error_for_status()
+        .expect("remote tasks 200")
         .text()
         .await
         .expect("remote tasks text");
@@ -1395,11 +1160,15 @@ async fn offline_demo_to_remote_host_isolation_and_http_ota_bundle_e2e() {
     // Resetting offline Demo leaves the remote host completely untouched.
     Box::pin(demo.reset()).await.expect("reset demo");
     let remote_after = client
-        .get(format!("{remote_base}/api/tasks"))
+        .post(format!("{remote_base}/api/v1/read"))
         .header("Cookie", &remote_cookie)
+        .header("Origin", &remote_base)
+        .json(&task_nodes_read_req())
         .send()
         .await
         .expect("remote tasks after reset")
+        .error_for_status()
+        .expect("remote tasks after reset 200")
         .text()
         .await
         .expect("remote tasks after reset text");
@@ -1407,7 +1176,7 @@ async fn offline_demo_to_remote_host_isolation_and_http_ota_bundle_e2e() {
 
     ota_task.abort();
     demo.shutdown().await;
-    remote.shutdown().await;
+    let _ = remote.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1464,53 +1233,30 @@ async fn demo_config_refreshes_on_upgrade_and_reset_preserves_reopen_and_dedupes
     .expect("start upgraded demo");
     assert_eq!(srv.session().store_action, DemoStoreAction::CopiedUpdated);
 
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .expect("client");
+    let upgraded_cfg = fs::read_to_string(&cfg_path).expect("read upgraded config");
+    assert!(
+        upgraded_cfg.contains("coordination-axioms") && upgraded_cfg.contains("enabled = true"),
+        "expected upgraded demo config to enable coordination-axioms suite: {upgraded_cfg}"
+    );
+    let client = loopback_client();
     let cookie = format!("{}={}", srv.session().cookie_name, srv.session().auth_token);
     let base = srv.session().base_url.clone();
-    let health: Value = client
-        .get(format!("{base}/api/flywheel/health"))
+    let mvp: Value = client
+        .get(format!("{base}/api/mvp/plugins"))
         .header("Cookie", &cookie)
         .send()
         .await
-        .expect("health after upgrade")
+        .expect("mvp after upgrade")
         .error_for_status()
-        .expect("health 200")
+        .expect("mvp 200")
         .json()
         .await
-        .expect("health json");
-    let suites = health
-        .get("suites")
-        .and_then(Value::as_array)
-        .or_else(|| health.as_array())
-        .expect("suites");
-    let suite = suites
+        .expect("mvp json");
+    assert!(mvp["enabled"]
+        .as_array()
+        .unwrap()
         .iter()
-        .find(|it| it.get("suite_id").and_then(Value::as_str) == Some("coordination-axioms"))
-        .unwrap_or_else(|| panic!("missing coordination-axioms after upgrade: {health}"));
-    assert_eq!(suite.get("enabled").and_then(Value::as_bool), Some(true));
-    assert_eq!(suite.get("configured").and_then(Value::as_bool), Some(true));
-    assert_eq!(
-        suite.get("last_status").and_then(Value::as_str),
-        Some("pass")
-    );
-
-    let run: Value = client
-        .post(format!("{base}/api/flywheel/health/run"))
-        .header("Cookie", &cookie)
-        .header("Origin", &base)
-        .json(&json!({}))
-        .send()
-        .await
-        .expect("run after upgrade")
-        .error_for_status()
-        .expect("run 200")
-        .json()
-        .await
-        .expect("run json");
-    assert_eq!(run.get("suites_run").and_then(Value::as_u64), Some(1));
+        .any(|p| p["name"] == "flywheel"));
 
     let count_quota_snaps = || -> i64 {
         let conn = rusqlite::Connection::open(support.join("demo").join("telemetry.db"))

@@ -105,7 +105,7 @@ STACK_TSC_BIN=""
 STACK_TSC_SRC=""
 
 # Mirrors ui/scripts/build_frontend.sh and discover_stack_dirs in
-# plugins/services/src/contracts/arch.rs (output strictly parsed, never sourced).
+# packages/services/src/contracts/arch.rs (output strictly parsed, never sourced).
 discover_stack_toolchain() {
   local need_node="$1" need_tsc="$2"
   STACK_NODE_BIN=""
@@ -116,7 +116,7 @@ discover_stack_toolchain() {
   while IFS= read -r -d '' sdir; do
     name="${sdir##*/}"
     case "${name}" in
-      agents|core|imp|plugins|ui|eval|mobile|specs|verifiers|scripts|docs|skills|target|node_modules)
+      agents|core|imp|packages|ui|eval|mobile|specs|verifiers|scripts|docs|skills|target|node_modules)
         continue
         ;;
     esac

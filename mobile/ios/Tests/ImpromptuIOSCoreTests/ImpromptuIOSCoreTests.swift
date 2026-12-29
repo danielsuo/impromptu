@@ -487,6 +487,213 @@ final class ImpromptuIOSCoreTests: XCTestCase {
         }
     }
 
+    func testServerURLHostValidationBoundariesAndErrorOrdering() throws {
+        let secret = "Zx9_Qw8-Er7Ty6Ui5Op4As"
+        let label63 = String(repeating: "a", count: 63)
+        let label64 = String(repeating: "a", count: 64)
+        let host253 = [
+            String(repeating: "a", count: 63),
+            String(repeating: "b", count: 63),
+            String(repeating: "c", count: 63),
+            String(repeating: "d", count: 61),
+        ].joined(separator: ".")
+        let host254 = [
+            String(repeating: "a", count: 63),
+            String(repeating: "b", count: 63),
+            String(repeating: "c", count: 63),
+            String(repeating: "d", count: 62),
+        ].joined(separator: ".")
+        XCTAssertEqual(host253.count, 253)
+        XCTAssertEqual(host254.count, 254)
+
+        let invalidExplicit = [
+            "https://store.example.ts.net&iid=x",
+            "https://store.example.ts.net&iid=\(instanceA)",
+            "https://store.example.ts.net&code=\(secret)",
+            "https://store.example.ts.net=1",
+            "https://store.example.ts.net;a",
+            "https://store.example.ts.net,b",
+            "https://store.example.ts.net+c",
+            "https://store.example.ts.net!d",
+            "https://store.example.ts.net$e",
+            "https://store.example.ts.net'f",
+            "https://store.example.ts.net(g)",
+            "https://store.example.ts.net*h",
+            "https://store_a.example.ts.net",
+            "https://store~a.example.ts.net",
+            "http://bad&host",
+            "https://store.example.ts.net%61",
+            "https://store.example.ts.net%61:8443",
+            "https://store.example.ts.net%26iid%3Dx",
+            "https://store.example.ts.net%253A8443",
+            "https://store.example.ts.net%3A8443",
+            "https://store.example.ts.net%20",
+            "https://store.example.ts.net%FF",
+            "https://store.example.ts.net&iid=x:8443",
+            "https://store.example.ts.net:8443&iid=x",
+            "https://bücher.example",
+            "https://\u{212A}.example.com",
+            "https://example\u{3002}com",
+            "https://exa\u{00A0}mple.com",
+            "https://exa\u{0085}mple.com",
+            "https://.",
+            "https://..",
+            "https://.example.com",
+            "https://store.example.ts.net..",
+            "https://a..b.example.com",
+            "https://-bad.example.com",
+            "https://bad-.example.com",
+            "https://-",
+            "https://\(label64).example.com",
+            "https://\(host254)",
+            "https://\(host254).",
+            "https://999.999.999.999",
+            "https://1.2.3.4.5",
+            "https://12345",
+            "https://0177.0.0.1",
+            "https://127.1",
+            "https://127.0.0.1.",
+            "https://0x7f.0.0.1",
+            "https://0x7f000001",
+            "http://0x64400001",
+            "https://127.0.0.0x1",
+            "https://example.123",
+            "https://example.0x1",
+            "https://[fe80::1%25en0]",
+            "https://[fe80::1%25en0]:7700",
+            "https://[fe80::1",
+            "https://fe80::1]",
+            "https://[::1]extra",
+            "https://[[::1]]",
+            "https://a[b.example.com",
+            "https://[127.0.0.1]",
+            "https://[]",
+            "https://[v1.fe80::a+en1]",
+            "https://[fd7a:115c:a1e0::1::2]",
+        ]
+        for bad in invalidExplicit {
+            XCTAssertThrowsError(try NormalizedServerURL.parse(bad, requireExplicitScheme: true), bad) { err in
+                XCTAssertEqual(err as? URLValidationError, .invalidURL, bad)
+                XCTAssertFalse(String(describing: err).contains(secret), "secret leaked in error")
+            }
+        }
+
+        for badBare in [
+            "store.example.ts.net&iid=x",
+            "store.example.ts.net%61",
+            "https%3A%2F%2Fstore.example.ts.net",
+            "0177.0.0.1",
+            "12345",
+            ".",
+            "..",
+            "-bad.example.com",
+        ] {
+            XCTAssertThrowsError(try NormalizedServerURL.parse(badBare), badBare) { err in
+                XCTAssertEqual(err as? URLValidationError, .invalidURL, badBare)
+            }
+        }
+
+        for badCtrl in [
+            "https://exa mple.com",
+            "https://exa\tmple.com",
+            "https://exa\u{0000}mple.com",
+            "https://exa\u{007F}mple.com",
+        ] {
+            XCTAssertThrowsError(try NormalizedServerURL.parse(badCtrl, requireExplicitScheme: true), badCtrl) { err in
+                XCTAssertEqual(err as? URLValidationError, .containsControlOrWhitespace)
+            }
+        }
+
+        let validCases: [(raw: String, expectedBase: String, tsDNS: Bool, tsCGNAT: Bool, loopback: Bool, local: Bool)] = [
+            ("Box.Tail1234.ts.net.", "https://box.tail1234.ts.net.", true, false, false, false),
+            ("https://\(label63).example.com", "https://\(label63).example.com", false, false, false, false),
+            ("https://\(host253)", "https://\(host253)", false, false, false, false),
+            ("https://\(host253).", "https://\(host253).", false, false, false, false),
+            ("https://xn--bcher-kva.example", "https://xn--bcher-kva.example", false, false, false, false),
+            ("https://123.example.com", "https://123.example.com", false, false, false, false),
+            ("https://0x1.example.com", "https://0x1.example.com", false, false, false, false),
+            ("http://macbook:7700", "http://macbook:7700", false, false, false, true),
+            ("http://localhost:7700", "http://localhost:7700", false, false, true, true),
+            ("http://app.localhost:7700", "http://app.localhost:7700", false, false, true, true),
+            ("http://nas.local:7700", "http://nas.local:7700", false, false, false, true),
+            ("100.64.0.10", "https://100.64.0.10", false, true, false, false),
+            ("http://192.168.1.20:7700", "http://192.168.1.20:7700", false, false, false, true),
+            ("http://127.0.0.1:7700", "http://127.0.0.1:7700", false, false, true, true),
+            ("::1", "https://[::1]", false, false, true, true),
+            ("http://::1", "http://[::1]", false, false, true, true),
+            ("https://[::1]:8443", "https://[::1]:8443", false, false, true, true),
+            ("fd7a:115c:a1e0::1", "https://[fd7a:115c:a1e0::1]", false, true, false, false),
+            ("http://[fe80::1]", "http://[fe80::1]", false, false, false, true),
+            ("http://[fe80::1]:7700", "http://[fe80::1]:7700", false, false, false, true),
+            ("http://[::ffff:192.168.1.10]", "http://[::ffff:192.168.1.10]", false, false, false, true),
+            ("https://[::ffff:100.64.0.1]", "https://[::ffff:100.64.0.1]", false, true, false, false),
+        ]
+        for tc in validCases {
+            let parsed = try NormalizedServerURL.parse(tc.raw)
+            XCTAssertEqual(parsed.baseURLString, tc.expectedBase, tc.raw)
+            XCTAssertEqual(parsed.isTailscaleDNS, tc.tsDNS, tc.raw)
+            XCTAssertEqual(parsed.isTailscaleCGNAT, tc.tsCGNAT, tc.raw)
+            XCTAssertEqual(parsed.isLoopbackHost, tc.loopback, tc.raw)
+            XCTAssertEqual(parsed.isLocalNetworkHost, tc.local, tc.raw)
+        }
+
+        // Punycode and bracketed IPv6 preserve ASCII/canonical origins across round-trips and origin checks.
+        for roundTripRaw in ["https://xn--bcher-kva.example/imp", "https://[::1]:8443/imp"] {
+            let parsed = try NormalizedServerURL.parse(roundTripRaw, requireExplicitScheme: true)
+            XCTAssertEqual(try NormalizedServerURL.parse(parsed.baseURLString, requireExplicitScheme: true), parsed)
+            let entry = try XCTUnwrap(parsed.onlineEntryURL())
+            XCTAssertEqual(WebOrigin.from(url: entry), parsed.origin, roundTripRaw)
+            XCTAssertTrue(parsed.contains(entry), roundTripRaw)
+            XCTAssertTrue(parsed.allowsImpHost(for: entry), roundTripRaw)
+        }
+        let coma = try NormalizedServerURL.parse("https://lab.example.coma", requireExplicitScheme: true)
+        if let encodedComa = URL(string: "https://lab.example.com%61/") {
+            XCTAssertFalse(coma.contains(encodedComa))
+        }
+
+        let orderedErrors: [(String, URLValidationError)] = [
+            ("ftp://store.example.ts.net&iid=x", .unsupportedScheme("ftp")),
+            ("https://user:pass@store.example.ts.net&iid=x", .userInfoForbidden),
+            ("https://@store.example.ts.net&iid=x", .userInfoForbidden),
+            ("https://", .missingHost),
+            ("https://:7700", .missingHost),
+            ("https://example.com:0", .invalidPort),
+            ("https://example.com:65536", .invalidPort),
+            ("https://store.example.ts.net&iid=x:0", .invalidPort),
+            ("https://store.example.ts.net&iid=x:65536", .invalidPort),
+            ("https://example.com?token=abc", .queryOrFragmentForbidden),
+            ("https://example.com#frag", .queryOrFragmentForbidden),
+            ("https://store.example.ts.net&iid=x?token=\(secret)", .queryOrFragmentForbidden),
+            ("https://store.example.ts.net&iid=x#code=\(secret)", .queryOrFragmentForbidden),
+            ("http://box.example.beta.tailscale.net.", .cleartextForbidden(isTailscale: true)),
+            ("http://[::ffff:100.64.0.1]", .cleartextForbidden(isTailscale: true)),
+        ]
+        for (raw, expected) in orderedErrors {
+            XCTAssertThrowsError(try NormalizedServerURL.parse(raw, requireExplicitScheme: true), raw) { err in
+                XCTAssertEqual(err as? URLValidationError, expected, raw)
+                XCTAssertFalse(String(describing: err).contains(secret), "secret leaked in error")
+            }
+        }
+
+        for badPair in [
+            "impromptu://pair#code=K7M4-P9Q2&store=https%3A%2F%2Fstore.example.ts.net%26iid%3D\(instanceA)",
+            "impromptu://pair#code=\(secret)&store=https%3A%2F%2Fstore.example.ts.net%26code%3D\(secret)",
+            "impromptu://pair#code=\(secret)&store=https%253A%252F%252Fstore.example.ts.net",
+            "impromptu://pair#code=\(secret)&store=https%3A%2F%2Fstore.example.ts.net%253A8443",
+            "impromptu://pair#code=\(secret)&store=https%3A%2F%2Fstore.example.ts.net%2561",
+            "impromptu://pair#code=\(secret)&store=https%3A%2F%2Fstore.example.ts.net%2526iid%253Dx",
+            "impromptu://pair?v=1&url=https%3A%2F%2Fstore.example.ts.net%26iid%3D\(instanceA)&code=\(secret)",
+            "https://ui.example.ts.net/pair#code=\(secret)&store=https%3A%2F%2Fstore.example.ts.net%26iid%3D\(instanceA)",
+            "https://store.example.ts.net&iid=x/pair#code=\(secret)",
+        ] {
+            XCTAssertThrowsError(try ImpromptuURI.parse(badPair), badPair) { err in
+                let desc = String(describing: err)
+                XCTAssertFalse(desc.contains(secret), "secret leaked in error")
+                XCTAssertFalse(desc.contains("K7M4-P9Q2"), "short code leaked in error")
+            }
+        }
+    }
+
     // MARK: - InstanceRegistry v1 & Missing-Keychain Restore
 
     func testRegistryRoundTripExplicitNullsAndMissingKeychainRestore() async throws {
@@ -590,10 +797,12 @@ final class ImpromptuIOSCoreTests: XCTestCase {
         let legacy = await client.probeServer(rawBaseURL: "https://lab.example.com")
         XCTAssertEqual(legacy, .legacy(baseURL: "https://lab.example.com", httpStatus: 404))
 
-        // Protocol skew [1, 1]
+        // Protocol skew [1, 2]
         XCTAssertEqual(ProtocolCompatibility.evaluate(protocolVersion: 1, minProtocolVersion: 1), .compatible(negotiatedVersion: 1))
+        XCTAssertEqual(ProtocolCompatibility.evaluate(protocolVersion: 2, minProtocolVersion: 1), .compatible(negotiatedVersion: 2))
+        XCTAssertEqual(ProtocolCompatibility.evaluate(protocolVersion: 2, minProtocolVersion: 2), .compatible(negotiatedVersion: 2))
         XCTAssertEqual(ProtocolCompatibility.evaluate(protocolVersion: 0, minProtocolVersion: 0), .serverTooOld)
-        XCTAssertEqual(ProtocolCompatibility.evaluate(protocolVersion: 2, minProtocolVersion: 2), .serverTooNew)
+        XCTAssertEqual(ProtocolCompatibility.evaluate(protocolVersion: 3, minProtocolVersion: 3), .serverTooNew)
         XCTAssertEqual(ProtocolCompatibility.evaluate(protocolVersion: 1, minProtocolVersion: 2), .invalidRange)
     }
 
@@ -2236,5 +2445,749 @@ final class ImpromptuIOSCoreTests: XCTestCase {
         XCTAssertTrue(vOld < vCur)
         XCTAssertTrue(vCur < vFuture)
         XCTAssertNil(UIBundleManifest.parseSemver("0.0.01420"))
+    }
+
+    // MARK: - W4d Direct-Store v2 Discovery, Hash-Only Pairing & Feedback
+
+    func testDiscoveryHandshakeV2PairExchangeFallbackAndHashOnlyPairing() async throws {
+        // 1. DiscoveryHandshake v2 role + store_api_prefix + none sentinels.
+        let v2Data = Data("""
+        {
+          "service": "impromptu",
+          "role": "store",
+          "instance_id": "\(instanceA)",
+          "display_name": "Direct Store",
+          "protocol_version": 2,
+          "min_protocol_version": 1,
+          "store_api_prefix": "/api/v1",
+          "ui_version": "none",
+          "asset_manifest_hash": "none",
+          "schema_version": 7,
+          "min_client_schema": 1,
+          "base_path": "",
+          "auth_modes": ["device_pair", "bearer"],
+          "capabilities": ["store.http_v1"],
+          "limits": { "max_blob_bytes": 2097152, "sse_max_gap": 2000 },
+          "push": { "enabled": false, "modes": [], "webpush_vapid_pubkey": null },
+          "oidc": null
+        }
+        """.utf8)
+        let parsedV2 = try DiscoveryHandshake.parse(data: v2Data).get()
+        XCTAssertEqual(parsedV2.role, "store")
+        XCTAssertEqual(parsedV2.storeApiPrefix, "/api/v1")
+        XCTAssertEqual(parsedV2.uiVersion, "none")
+        XCTAssertEqual(parsedV2.compatibility, .compatible(negotiatedVersion: 2))
+        XCTAssertEqual(parsedV2.cached.role, "store")
+        XCTAssertEqual(parsedV2.cached.storeApiPrefix, "/api/v1")
+
+        // 2. Hash-only impromptu://pair#code=...&store=... & /pair#code=...&store=... + ?code= rejection.
+        let secret = "Zx9_Qw8-Er7Ty6Ui5Op4As"
+        let nativeHash = try ImpromptuURI.parse(
+            "impromptu://pair#code=\(secret)&store=https%3A%2F%2Fstore.example.ts.net%2Fimp&iid=\(instanceA)"
+        )
+        guard case let .pair(_, nativeURL, nativeCode, nativeIid) = nativeHash else {
+            return XCTFail("Expected hash-only native pair URI")
+        }
+        XCTAssertEqual(nativeURL.baseURLString, "https://store.example.ts.net/imp")
+        XCTAssertEqual(nativeCode, secret)
+        XCTAssertEqual(nativeIid, instanceA)
+
+        let webHashStore = try ImpromptuURI.parse(
+            "https://ui.example.ts.net/imp/pair#store=https%3A%2F%2Fstore-b.example.ts.net&code=k7m4p9q2"
+        )
+        guard case let .pair(_, webStoreURL, webCode, _) = webHashStore else {
+            return XCTFail("Expected web pair URI with #store=")
+        }
+        XCTAssertEqual(webStoreURL.baseURLString, "https://store-b.example.ts.net")
+        XCTAssertEqual(webCode, "K7M4-P9Q2")
+
+        let webProxied = try ImpromptuURI.parse(
+            "https://ui.example.ts.net/imp/pair#code=\(secret)&store=%2Fimp%2Fstores%2Fteam-a"
+        )
+        guard case let .pair(_, proxiedURL, _, _) = webProxied else {
+            return XCTFail("Expected web pair URI with proxied #store=")
+        }
+        XCTAssertEqual(proxiedURL.baseURLString, "https://ui.example.ts.net/imp/stores/team-a")
+
+        for bad in [
+            "https://ui.example.ts.net/pair?code=\(secret)",
+            "https://ui.example.ts.net/pair#code=\(secret)&store=http%3A%2F%2F192.168.1.5%3A7700",
+            "impromptu://pair?code=\(secret)#store=https%3A%2F%2Fstore.example.ts.net",
+            "impromptu://pair?v=1&url=https://store.example.ts.net&code=\(secret)#store=https%3A%2F%2Fstore.example.ts.net",
+            "impromptu://pair#code=K7M4%2DP9Q2&store=https%3A%2F%2Fstore.example.ts.net",
+            "impromptu://pair#code=K7M4-P9Q2&store=https%3A%2F%2Fstore.example.ts.net%26iid%3D\(instanceA)",
+            "impromptu://pair#code=K7M4-P9Q2&store=https%253A%252F%252Fstore.example.ts.net",
+            "impromptu://pair#code=\(secret)",
+            "impromptu://pair#code=\(secret)&store=https%3A%2F%2Fstore.example.ts.net&extra=1",
+        ] {
+            XCTAssertThrowsError(try ImpromptuURI.parse(bad), bad)
+        }
+
+        // Reject root-only store_api_prefix "/" in DiscoveryHandshake.
+        let slashPrefixData = Data("""
+        {
+          "service": "impromptu",
+          "role": "store",
+          "instance_id": "\(instanceA)",
+          "display_name": "Store",
+          "protocol_version": 2,
+          "min_protocol_version": 1,
+          "store_api_prefix": "/",
+          "ui_version": "none",
+          "asset_manifest_hash": "none",
+          "schema_version": 2,
+          "min_client_schema": 1,
+          "base_path": "",
+          "auth_modes": ["device_pair"],
+          "capabilities": ["store.http_v1"],
+          "limits": { "max_blob_bytes": 2097152, "sse_max_gap": 2000 },
+          "push": { "enabled": false, "modes": [], "webpush_vapid_pubkey": null },
+          "oidc": null
+        }
+        """.utf8)
+        if case .success = DiscoveryHandshake.parse(data: slashPrefixData) {
+            XCTFail("Expected store_api_prefix '/' to be rejected")
+        }
+
+        // 3. exchangePairing falls back from /api/auth/pair/exchange 404 to /api/v1/auth/pair/exchange.
+        let serverURL = try NormalizedServerURL.parse("https://store.example.ts.net", requireExplicitScheme: true)
+        let tokenData = makeTokenPairData(access: "acc_v1", refresh: "ref_v1")
+        let pairTransport = MockHTTPTransport { req in
+            if req.url.path == "/api/auth/pair/exchange" {
+                return HTTPResponse(statusCode: 404)
+            }
+            return HTTPResponse(
+                statusCode: 200,
+                headers: ["Content-Type": "application/json"],
+                body: tokenData
+            )
+        }
+        let apiClient = ImpromptuAPIClient(transport: pairTransport)
+        let pair = try await apiClient.exchangePairing(
+            serverURL: serverURL,
+            expectedInstanceId: instanceA,
+            code: "K7M4-P9Q2",
+            deviceLabel: "iPhone"
+        )
+        XCTAssertEqual(pairTransport.requests.map(\.url.path), ["/api/auth/pair/exchange", "/api/v1/auth/pair/exchange"])
+        XCTAssertEqual(pair.accessToken, "acc_v1")
+    }
+
+    func testFeedbackRoutesToDirectStoreCommitAndLegacyFallback() async throws {
+        // 1. Direct-Store feedback uploads blobs (/api/v1/blobs) and commits PutNode (/api/v1/commit) with zero /api/feedback calls.
+        let sampleSha = String(repeating: "ab12cd34", count: 8)
+        let directTransport = MockHTTPTransport { req in
+            if req.url.path == "/api/v1/blobs" {
+                XCTAssertEqual(req.headers[StoreHttpProtocol.protocolVersionHeader], "2")
+                XCTAssertEqual(req.headers[StoreHttpProtocol.principalHeader], "human:owner")
+                let meta = "{\"sha256\":\"\(sampleSha)\",\"mime_type\":\"image/png\",\"size_bytes\":3,\"created\":true}"
+                return HTTPResponse(statusCode: 201, headers: ["Content-Type": "application/json"], body: Data(meta.utf8))
+            }
+            if req.url.path == "/api/v1/commit" {
+                return HTTPResponse(statusCode: 200, headers: ["Content-Type": "application/json"], body: Data("{\"head_seq\":10}".utf8))
+            }
+            return HTTPResponse(statusCode: 404)
+        }
+        let directClient = ImpromptuAPIClient(transport: directTransport)
+        let serverURL = try NormalizedServerURL.parse("https://store.example.ts.net", requireExplicitScheme: true)
+        let fixedOpId = "11111111-2222-4333-8444-555555555555"
+        let okDirect = await directClient.submitFeedback(
+            serverURL: serverURL,
+            accessToken: "tok-1",
+            summary: "Direct feedback title\nBody details",
+            idempotencyKey: fixedOpId,
+            principal: "human:owner",
+            createdAtMs: 1_700_000_123_456,
+            useDirectStore: true,
+            attachments: [ImpromptuAPIClient.FeedbackBlobAttachment(data: Data([1, 2, 3]), filename: "shot.png", mimeType: "image/png")]
+        )
+        XCTAssertTrue(okDirect)
+        let directPaths = directTransport.requests.map(\.url.path)
+        XCTAssertEqual(directPaths, ["/api/v1/blobs", "/api/v1/commit"])
+        XCTAssertFalse(directPaths.contains("/api/feedback"))
+
+        let commitBody = try XCTUnwrap(directTransport.requests.last(where: { $0.url.path == "/api/v1/commit" })?.body)
+        let commitJSON = try JSONValue.parse(data: commitBody, rejectTier1Keys: true)
+        let commitObj = try XCTUnwrap(commitJSON.objectValue)
+        XCTAssertEqual(commitObj["client_op_id"]?.stringValue, fixedOpId)
+        let putNode = try XCTUnwrap(commitObj["ops"]?.arrayValue?.first?.objectValue?["PutNode"]?.objectValue)
+        XCTAssertEqual(putNode["id"]?.stringValue, "fb-\(fixedOpId)")
+        XCTAssertEqual(putNode["tags"]?.arrayValue?.compactMap(\.stringValue), ["feedback", "status:open", "feedback_record", "has-attachments"])
+        let nodeBody = try XCTUnwrap(putNode["body"]?.objectValue)
+        XCTAssertEqual(nodeBody["created_ms"]?.safeInt64Value, 1_700_000_123_456)
+        XCTAssertEqual(nodeBody["updated_ms"]?.safeInt64Value, 1_700_000_123_456)
+        XCTAssertEqual(nodeBody["status"]?.stringValue, "open")
+
+        // 2. PairingCoordinator routes Direct-Store v2 instances directly to /api/v1/commit without calling /api/feedback,
+        //    and routes legacy v1 instances to /api/feedback.
+        let coordTransport = MockHTTPTransport { req in
+            if req.url.path == "/api/v1/commit" {
+                return HTTPResponse(statusCode: 200, body: Data("{\"head_seq\":11}".utf8))
+            }
+            if req.url.path == "/api/feedback" {
+                return HTTPResponse(statusCode: 200, body: Data("{\"ok\":true}".utf8))
+            }
+            return HTTPResponse(statusCode: 404)
+        }
+        let credStore = InMemoryCredentialStore()
+        try credStore.save(makeCredentials(pairingId: pairingA, origin: "https://store.example.ts.net"))
+        try credStore.save(makeCredentials(pairingId: pairingB, origin: "https://legacy.example.com"))
+
+        var instDirect = try makeSavedInstance(pairingId: pairingA, baseURL: "https://store.example.ts.net")
+        instDirect.handshake = CachedHandshake(
+            protocolVersion: 2,
+            minProtocolVersion: 1,
+            uiVersion: "none",
+            authModes: ["device_pair"],
+            capabilities: ["store.http_v1"],
+            role: "store",
+            storeApiPrefix: "/api/v1"
+        )
+        let instLegacy = try makeSavedInstance(pairingId: pairingB, baseURL: "https://legacy.example.com")
+        let regStore = try InMemoryRegistryStore(initial: InstanceRegistry(activePairingId: pairingA, instances: [instDirect, instLegacy]))
+        let coord = PairingCoordinator(
+            apiClient: ImpromptuAPIClient(transport: coordTransport),
+            credentialStore: credStore,
+            registryStore: regStore,
+            partitionManager: MockPartitionManager(),
+            nowMs: { [baseNowMs] in baseNowMs }
+        )
+
+        let sentDirect = await coord.submitIssueReportToServer(pairingId: pairingA, summary: "Store bug")
+        XCTAssertTrue(sentDirect)
+        let sentLegacy = await coord.submitIssueReportToServer(pairingId: pairingB, summary: "Legacy bug")
+        XCTAssertTrue(sentLegacy)
+        XCTAssertEqual(coordTransport.requests.map(\.url.path), ["/api/v1/commit", "/api/feedback"])
+
+        // 3. Direct-Store feedback rejects 202 Accepted and 200 missing head_seq.
+        let badDirectClient202 = ImpromptuAPIClient(transport: MockHTTPTransport { _ in
+            HTTPResponse(statusCode: 202, body: Data("{\"head_seq\":12}".utf8))
+        })
+        let rejected202 = await badDirectClient202.submitFeedback(
+            serverURL: serverURL,
+            accessToken: "tok-1",
+            summary: "Pending",
+            idempotencyKey: fixedOpId,
+            createdAtMs: 1_700_000_123_456,
+            useDirectStore: true
+        )
+        XCTAssertFalse(rejected202)
+        let badDirectClientNoSeq = ImpromptuAPIClient(transport: MockHTTPTransport { _ in
+            HTTPResponse(statusCode: 200, body: Data("{\"ok\":true}".utf8))
+        })
+        let rejectedNoSeq = await badDirectClientNoSeq.submitFeedback(
+            serverURL: serverURL,
+            accessToken: "tok-1",
+            summary: "No seq",
+            idempotencyKey: fixedOpId,
+            createdAtMs: 1_700_000_123_456,
+            useDirectStore: true
+        )
+        XCTAssertFalse(rejectedNoSeq)
+    }
+
+    func testSpaceIdValidationAndInstanceRouteStoreDeepLinks() throws {
+        let validSpaces = [
+            "team-core",
+            "default",
+            "personal",
+            "a",
+            "0",
+            "s_1.2-3",
+            "team.core",
+            "a" + String(repeating: "b", count: 63),
+        ]
+        let invalidSpaces = [
+            "all",
+            "",
+            "   ",
+            "a" + String(repeating: "b", count: 64),
+            "Team-Core",
+            "TEAM",
+            ".team",
+            "_team",
+            "-team",
+            ".",
+            "..",
+            "/",
+            "\\",
+            ":",
+            "?",
+            "#",
+            "a/b",
+            "a\\b",
+            "a:b",
+            "a?b",
+            "a#b",
+            "../x",
+            "café",
+            "a\u{0301}",
+            "a" + String(repeating: "b", count: 62) + "é",
+        ]
+
+        for space in validSpaces {
+            XCTAssertTrue(Identifiers.isValidSpaceId(space), "expected valid space \(space)")
+        }
+        for bad in invalidSpaces + [" team-core ", "team-core ", " team-core", "team core"] {
+            XCTAssertFalse(Identifiers.isValidSpaceId(bad), "expected invalid space \(bad.debugDescription)")
+        }
+
+        // Single-store parity: omitted and null store preserve identical JSON and URLs.
+        let omitted = try InstanceRoute.fromJSONValue(.object([
+            "view": .string("chat"),
+            "channel": .string("ops"),
+            "thread": .string("t1"),
+        ]))
+        let explicitNull = try InstanceRoute.fromJSONValue(.object([
+            "store": .null,
+            "view": .string("chat"),
+            "channel": .string("ops"),
+            "thread": .string("t1"),
+        ]))
+        let expectedNoStoreJSON: JSONValue = .object([
+            "view": .string("chat"),
+            "channel": .string("ops"),
+            "thread": .string("t1"),
+        ])
+        XCTAssertNil(omitted.store)
+        XCTAssertNil(explicitNull.store)
+        XCTAssertEqual(omitted, explicitNull)
+        XCTAssertEqual(omitted.toJSONValue(), expectedNoStoreJSON)
+        XCTAssertEqual(explicitNull.toJSONValue(), expectedNoStoreJSON)
+
+        for space in validSpaces {
+            let direct = try InstanceRoute(view: "chat", store: space)
+            XCTAssertEqual(direct.store, space)
+            let parsed = try InstanceRoute.fromJSONValue(.object([
+                "store": .string(space),
+                "view": .string("chat"),
+            ]))
+            XCTAssertEqual(parsed, direct)
+            XCTAssertEqual(parsed.toJSONValue(), .object([
+                "store": .string(space),
+                "view": .string("chat"),
+            ]), "expected valid space \(space) to round-trip")
+        }
+
+        let trimmedRoute = try InstanceRoute.fromJSONValue(.object([
+            "store": .string("  team-core\n"),
+            "view": .string("chat"),
+            "channel": .string("ops"),
+            "thread": .string("t1"),
+        ]))
+        XCTAssertEqual(trimmedRoute.store, "team-core")
+        XCTAssertEqual(
+            trimmedRoute,
+            try InstanceRoute(view: "chat", channel: "ops", thread: "t1", store: " team-core ")
+        )
+        XCTAssertEqual(trimmedRoute.toJSONValue(), .object([
+            "store": .string("team-core"),
+            "view": .string("chat"),
+            "channel": .string("ops"),
+            "thread": .string("t1"),
+        ]))
+
+        for bad in invalidSpaces {
+            XCTAssertThrowsError(try InstanceRoute(view: "chat", store: bad)) { err in
+                XCTAssertEqual(err as? URLValidationError, .invalidRouteToken("store"))
+            }
+            XCTAssertThrowsError(
+                try InstanceRoute.fromJSONValue(.object(["store": .string(bad), "view": .string("chat")])),
+                "expected invalid store \(bad.debugDescription) to fail"
+            ) { err in
+                XCTAssertEqual(err as? URLValidationError, .invalidRouteToken("store"))
+            }
+        }
+        for badValue: JSONValue in [.int(1), .bool(true), .array([]), .object([:])] {
+            XCTAssertThrowsError(
+                try InstanceRoute.fromJSONValue(.object(["store": badValue, "view": .string("chat")]))
+            ) { err in
+                XCTAssertEqual(err as? URLValidationError, .invalidRouteToken("store"))
+            }
+        }
+
+        // onlineEntryURL prepends store when present; offlineShellURL stays strictly /shell.html?v=<ver>.
+        let rootServer = try NormalizedServerURL.parse("https://lab.example.com")
+        let subServer = try NormalizedServerURL.parse("https://lab.example.com/imp")
+        XCTAssertEqual(
+            rootServer.onlineEntryURL(route: omitted)?.absoluteString,
+            "https://lab.example.com/?view=chat&channel=ops&thread=t1"
+        )
+        XCTAssertEqual(
+            rootServer.onlineEntryURL(route: trimmedRoute)?.absoluteString,
+            "https://lab.example.com/?store=team-core&view=chat&channel=ops&thread=t1"
+        )
+        let scopedTasks = try InstanceRoute.fromJSONValue(.object([
+            "store": .string("team-core"),
+            "view": .string("tasks"),
+        ]))
+        XCTAssertEqual(
+            subServer.onlineEntryURL(route: scopedTasks)?.absoluteString,
+            "https://lab.example.com/imp/?store=team-core&view=tasks"
+        )
+        XCTAssertEqual(
+            rootServer.offlineShellURL(warmedUIVersion: "1.2.3")?.absoluteString,
+            "https://lab.example.com/shell.html?v=1.2.3"
+        )
+        XCTAssertEqual(
+            subServer.offlineShellURL(warmedUIVersion: "1.2.3")?.absoluteString,
+            "https://lab.example.com/imp/shell.html?v=1.2.3"
+        )
+
+        // LiveActivityDeepLinkRouter.workbenchEntryURL(for:route:) prepends store and preserves allowsImpHost.
+        let needsYouScoped = try InstanceRoute.fromJSONValue(.object([
+            "store": .string("team-core"),
+            "view": .string("needs_you"),
+        ]))
+        let needsYouURL = try XCTUnwrap(LiveActivityDeepLinkRouter.workbenchEntryURL(for: subServer, route: needsYouScoped))
+        XCTAssertEqual(
+            needsYouURL.absoluteString,
+            "https://lab.example.com/imp/?store=team-core&view=tasks&tab=global&filter=needs_you"
+        )
+        XCTAssertTrue(subServer.allowsImpHost(for: needsYouURL))
+
+        let needsYouPlain = try InstanceRoute(view: "needs_you")
+        XCTAssertEqual(
+            LiveActivityDeepLinkRouter.workbenchEntryURL(for: subServer, route: needsYouPlain)?.absoluteString,
+            "https://lab.example.com/imp/?view=tasks&tab=global&filter=needs_you"
+        )
+
+        let needsYouThread = try InstanceRoute.fromJSONValue(.object([
+            "store": .string("team-core"),
+            "view": .string("needs_you"),
+            "channel": .string("ops"),
+            "thread": .string("msg-9"),
+        ]))
+        XCTAssertEqual(
+            LiveActivityDeepLinkRouter.workbenchEntryURL(for: subServer, route: needsYouThread)?.absoluteString,
+            "https://lab.example.com/imp/?store=team-core&view=chat&channel=ops&thread=msg-9"
+        )
+        XCTAssertEqual(
+            LiveActivityDeepLinkRouter.workbenchEntryURL(for: subServer, route: scopedTasks)?.absoluteString,
+            "https://lab.example.com/imp/?store=team-core&view=tasks"
+        )
+        let disallowedView = try InstanceRoute.fromJSONValue(.object([
+            "store": .string("team-core"),
+            "view": .string("settings"),
+        ]))
+        XCTAssertNil(LiveActivityDeepLinkRouter.workbenchEntryURL(for: subServer, route: disallowedView))
+
+        // ImpromptuURI open forwards non-empty store and rejects invalid/duplicate store.
+        guard case let .open(openIid, openRoute) = try ImpromptuURI.parse(
+            "impromptu://open?instance=\(instanceA)&store=team-core&view=chat&channel=ops&thread=msg-123"
+        ) else {
+            return XCTFail("Expected open URI")
+        }
+        XCTAssertEqual(openIid, instanceA)
+        XCTAssertEqual(openRoute.store, "team-core")
+        XCTAssertEqual(openRoute.toJSONValue(), .object([
+            "store": .string("team-core"),
+            "view": .string("chat"),
+            "channel": .string("ops"),
+            "thread": .string("msg-123"),
+        ]))
+
+        guard case let .open(_, defaultViewRoute) = try ImpromptuURI.parse(
+            "impromptu://open?instance=\(instanceA)&store=team-core"
+        ) else {
+            return XCTFail("Expected open URI")
+        }
+        XCTAssertEqual(defaultViewRoute.store, "team-core")
+        XCTAssertEqual(defaultViewRoute.toJSONValue(), .object([
+            "store": .string("team-core"),
+            "view": .string("chat"),
+        ]))
+
+        guard case let .open(_, emptyStoreRoute) = try ImpromptuURI.parse(
+            "impromptu://open?instance=\(instanceA)&store=&view=chat"
+        ) else {
+            return XCTFail("Expected open URI")
+        }
+        XCTAssertNil(emptyStoreRoute.store)
+        XCTAssertEqual(emptyStoreRoute.toJSONValue(), .object(["view": .string("chat")]))
+
+        for badQuery in [
+            "store=%20%20",
+            "store=all",
+            "store=../x",
+            "store=Team-Core",
+            "store=a%2Fb",
+            "store=a:b",
+            "store=a&store=b",
+        ] {
+            XCTAssertThrowsError(
+                try ImpromptuURI.parse("impromptu://open?instance=\(instanceA)&\(badQuery)&view=chat"),
+                "expected open URI with \(badQuery) to fail"
+            )
+        }
+    }
+
+    func testStaticUIHostProxiedStoreDiscoveryAuthSessionFeedbackPushAndFrameGuard() async throws {
+        // 1. StaticUiHost sandboxed frame paths (/imp-frame.html & /frame/*) never receive ImpHost.
+        let hostURL = try NormalizedServerURL.parse("https://box.tail1234.ts.net/imp", requireExplicitScheme: true)
+        XCTAssertFalse(hostURL.allowsImpHost(for: URL(string: "https://box.tail1234.ts.net/imp/imp-frame.html")!))
+        XCTAssertFalse(hostURL.allowsImpHost(for: URL(string: "https://box.tail1234.ts.net/imp/frame/card.html")!))
+        XCTAssertFalse(hostURL.allowsImpHost(for: URL(string: "https://box.tail1234.ts.net/imp/api/frame/cap1")!))
+        XCTAssertTrue(hostURL.allowsImpHost(for: URL(string: "https://box.tail1234.ts.net/imp/shell.html?v=0.0.1")!))
+
+        XCTAssertEqual(StoreHttpProtocol.proxiedStoreMountPrefix(fromStoreApiPrefix: "/stores/default/api/v1"), "/stores/default")
+        XCTAssertEqual(StoreHttpProtocol.proxiedStoreMountPrefix(fromStoreApiPrefix: "/api/v1"), "")
+        XCTAssertEqual(StoreHttpProtocol.proxiedStoreMountPrefix(fromStoreApiPrefix: "/stores/../api/v1"), "")
+        XCTAssertNil(StoreHttpProtocol.normalizeProxiedStoreMountPrefix("/stores/.."))
+        XCTAssertTrue(StoreHttpProtocol.acceptsOutboxStoreId("default", forDirectStoreApiPrefix: "/stores/default/api/v1"))
+        XCTAssertTrue(StoreHttpProtocol.acceptsOutboxStoreId("team-a", forDirectStoreApiPrefix: "/stores/team-a/api/v1"))
+        XCTAssertTrue(StoreHttpProtocol.acceptsOutboxStoreId("default", forDirectStoreApiPrefix: "/stores/team-a/api/v1"))
+        XCTAssertFalse(StoreHttpProtocol.acceptsOutboxStoreId("team-b", forDirectStoreApiPrefix: "/stores/default/api/v1"))
+        XCTAssertFalse(StoreHttpProtocol.acceptsOutboxStoreId("team-b", forDirectStoreApiPrefix: "/api/v1"))
+
+        // 2. Full StaticUiHost + /stores/default lifecycle under /imp: probe, pair, session (with
+        //    Path=/imp/stores/default/), token refresh, Direct-Store feedback commit, headless NSE
+        //    refresh + push delta, and device revoke.
+        let uiHello = Data("""
+        {
+          "service": "impromptu",
+          "role": "ui",
+          "protocol_version": 2,
+          "min_protocol_version": 1,
+          "ui_version": "0.0.1-s6",
+          "asset_manifest_hash": "7952e520bfe03d24",
+          "base_path": "/imp",
+          "stores": [{"id": "default", "url": "/imp/stores/default", "proxied": true}]
+        }
+        """.utf8)
+        let storeHello = Data("""
+        {
+          "service": "impromptu",
+          "role": "store",
+          "instance_id": "\(instanceA)",
+          "display_name": "Studio",
+          "protocol_version": 2,
+          "min_protocol_version": 1,
+          "store_api_prefix": "/api/v1",
+          "ui_version": "none",
+          "asset_manifest_hash": "none",
+          "schema_version": 3,
+          "min_client_schema": 1,
+          "base_path": "",
+          "auth_modes": ["device_pair", "oidc"],
+          "capabilities": ["auth.device", "auth.oidc", "store.v1"],
+          "limits": {"max_blob_bytes": 1048576, "sse_max_gap": 256},
+          "push": {"enabled": true, "modes": ["e2ee", "wake"], "webpush_vapid_pubkey": null},
+          "oidc": {
+            "issuer_url": "https://idp.example.com",
+            "client_id": "imp-ios",
+            "authorization_endpoint": "https://idp.example.com/authorize",
+            "start_endpoint": "/api/auth/oidc/start",
+            "callback_endpoint": "/imp/stores/default/api/auth/oidc/callback",
+            "exchange_endpoint": "/stores/default/api/auth/oidc/exchange"
+          }
+        }
+        """.utf8)
+        let sessionResp = makeSessionResponse(token: "sess_proxied", path: "/imp/stores/default/", secure: true)
+        let pairResp = makeTokenPairData(deviceId: "dev_s6", access: "acc_s6", refresh: "ref_s6")
+        let refreshedResp = makeTokenPairData(deviceId: "dev_s6", access: "acc_s6_2", refresh: "ref_s6_2")
+        let iid = instanceA
+
+        let transport = MockHTTPTransport { req in
+            switch (req.method, req.url.path) {
+            case (.get, "/imp/.well-known/impromptu"):
+                return HTTPResponse(statusCode: 200, headers: ["Content-Type": "application/json"], body: uiHello)
+            case (.get, "/imp/stores/default/.well-known/impromptu"):
+                return HTTPResponse(statusCode: 200, headers: ["Content-Type": "application/json"], body: storeHello)
+            case (.post, "/imp/stores/default/api/auth/pair/exchange"):
+                return HTTPResponse(statusCode: 200, headers: ["Content-Type": "application/json"], body: pairResp)
+            case (.post, "/imp/stores/default/api/auth/session"):
+                return sessionResp
+            case (.post, "/imp/stores/default/api/auth/token"):
+                return HTTPResponse(statusCode: 200, headers: ["Content-Type": "application/json"], body: refreshedResp)
+            case (.post, "/imp/stores/default/api/v1/commit"):
+                return HTTPResponse(
+                    statusCode: 200,
+                    headers: ["Content-Type": "application/json"],
+                    body: Data("{\"head_seq\":7,\"deduped\":false}".utf8)
+                )
+            case (.get, "/imp/stores/default/api/push/delta"):
+                let delta = """
+                {"v":1,"instance_id":"\(iid)","store_id":"default","store_uid":"uid_1","schema_version":3,"since_seq":0,"head_seq":7,"next_since":7,"has_more":false,"badges":{"unread":1,"mentions":0,"waiting":0,"decide":0,"needs_you":1},"messages":[],"threads":[],"inbox":[],"brief":[],"events":[]}
+                """
+                return HTTPResponse(statusCode: 200, headers: ["Content-Type": "application/json"], body: Data(delta.utf8))
+            case (.delete, "/imp/stores/default/api/auth/devices/dev_s6"):
+                return HTTPResponse(statusCode: 200, headers: ["Content-Type": "application/json"], body: Data("{\"ok\":true}".utf8))
+            default:
+                return HTTPResponse(statusCode: 404)
+            }
+        }
+
+        let apiClient = ImpromptuAPIClient(transport: transport)
+        let credStore = InMemoryCredentialStore()
+        let regStore = try InMemoryRegistryStore()
+        let coordinator = PairingCoordinator(
+            apiClient: apiClient,
+            credentialStore: credStore,
+            registryStore: regStore,
+            partitionManager: MockPartitionManager(),
+            nowMs: { [baseNowMs] in baseNowMs }
+        )
+
+        let probe = await coordinator.probeServer(rawBaseURL: "https://box.tail1234.ts.net/imp/")
+        guard case let .ok(probedBase, hs) = probe else {
+            return XCTFail("Expected .ok probe, got \(probe)")
+        }
+        XCTAssertEqual(probedBase, "https://box.tail1234.ts.net/imp")
+        XCTAssertEqual(hs.storeApiPrefix, "/stores/default/api/v1")
+        XCTAssertEqual(hs.storeMountPrefix, "/stores/default")
+        XCTAssertTrue(hs.isDirectStore)
+        XCTAssertEqual(hs.uiVersion, "0.0.1-s6")
+        XCTAssertEqual(hs.assetManifestHash, "7952e520bfe03d24")
+        XCTAssertEqual(hs.oidc?["start_endpoint"]?.stringValue, "/imp/stores/default/api/auth/oidc/start")
+        XCTAssertEqual(hs.oidc?["callback_endpoint"]?.stringValue, "/imp/stores/default/api/auth/oidc/callback")
+        XCTAssertEqual(hs.oidc?["exchange_endpoint"]?.stringValue, "/imp/stores/default/api/auth/oidc/exchange")
+
+        let exchanged = try await coordinator.exchangePairing(
+            pairingId: pairingA,
+            serverURL: hostURL,
+            expectedInstanceId: instanceA,
+            code: "K7M4-P9Q2",
+            deviceLabel: "iPhone"
+        )
+        XCTAssertEqual(exchanged.deviceId, "dev_s6")
+
+        let savedInst = SavedInstance(
+            pairingId: pairingA,
+            instanceId: instanceA,
+            baseURL: hostURL.baseURLString,
+            displayName: hs.displayName,
+            alias: nil,
+            lastConnectedAtMs: baseNowMs,
+            lastActiveAtMs: baseNowMs,
+            handshake: hs.cached,
+            offlineShell: nil,
+            queuedOutboxCount: 0,
+            unreadCount: 0
+        )
+        _ = try await coordinator.saveRegistry(InstanceRegistry(activePairingId: pairingA, instances: [savedInst]))
+
+        let sess = try await coordinator.ensureSession(pairingId: pairingA, forceRefresh: true)
+        guard case let .refreshed(minted) = sess else {
+            return XCTFail("Expected refreshed session, got \(sess)")
+        }
+        XCTAssertEqual(minted.cookie.path, "/imp/stores/default/")
+
+        let submitted = await coordinator.submitIssueReportToServer(pairingId: pairingA, summary: "S6 smoke ok")
+        XCTAssertTrue(submitted)
+        XCTAssertFalse(transport.requests.contains { $0.url.path.hasSuffix("/api/feedback") })
+
+        // Headless NSE refresh + wake delta fetch against /imp/stores/default/api/{auth/token,push/delta}.
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("imp-s6-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let cache = AppGroupDeltaCache(rootURL: tmpDir)
+        try cache.upsertProfile(PairingBackgroundProfile(
+            pairingId: pairingA,
+            instanceId: instanceA,
+            baseURL: hostURL.baseURLString,
+            localLabel: "Studio",
+            principalHash: PrincipalHash.compute("human:owner"),
+            deviceId: "dev_s6",
+            pushMode: .wake,
+            pushEnabled: true,
+            storeId: "default",
+            storeApiPrefix: hs.storeApiPrefix,
+            updatedAtMs: baseNowMs
+        ))
+        let nseProvider = CredentialStoreBearerProvider(
+            credentialStore: credStore,
+            apiClient: apiClient,
+            cache: cache,
+            nowMs: { [baseNowMs] in baseNowMs }
+        )
+        let rotated = try await nseProvider.validCredentials(
+            pairingId: pairingA,
+            serverURL: hostURL,
+            expectedInstanceId: instanceA,
+            forceRefresh: true
+        )
+        XCTAssertEqual(rotated.accessToken, "acc_s6_2")
+
+        let fetcher = BackgroundDeltaFetcher(
+            transport: transport,
+            tokenProvider: nseProvider,
+            cache: cache,
+            nowMs: { [baseNowMs] in baseNowMs }
+        )
+        let deltaOut = await fetcher.fetch(
+            pairingId: pairingA,
+            trigger: .nseWake,
+            environment: NetworkEnvironment(isSatisfied: true),
+            skipFullPayloadSync: true
+        )
+        guard case .staged = deltaOut else {
+            return XCTFail("Expected .staged delta on proxied store, got \(deltaOut)")
+        }
+
+        let disconnected = try await coordinator.disconnect(pairingId: pairingA, attemptServerRevoke: true)
+        XCTAssertTrue(disconnected.serverRevoked)
+
+        // 3. Fail-closed: cross-origin-only stores[] makes zero cross-origin fetches, and nested role="ui" rejects loops.
+        let crossTransport = MockHTTPTransport { _ in
+            HTTPResponse(
+                statusCode: 200,
+                headers: ["Content-Type": "application/json"],
+                body: Data("""
+                {"service":"impromptu","role":"ui","protocol_version":1,"min_protocol_version":1,"ui_version":"1.0","asset_manifest_hash":"abcd1234","base_path":"","stores":[{"id":"ext","url":"https://other.tail1234.ts.net","proxied":false}]}
+                """.utf8)
+            )
+        }
+        let crossProbe = await ImpromptuAPIClient(transport: crossTransport).probeServer(rawBaseURL: "https://cdn.tail1234.ts.net")
+        if case .unreachable = crossProbe {
+            XCTAssertEqual(crossTransport.requests.count, 1)
+        } else {
+            XCTFail("Expected cross-origin-only UI host probe to fail closed, got \(crossProbe)")
+        }
+
+        let loopTransport = MockHTTPTransport { _ in
+            HTTPResponse(
+                statusCode: 200,
+                headers: ["Content-Type": "application/json"],
+                body: Data("""
+                {"service":"impromptu","role":"ui","protocol_version":1,"min_protocol_version":1,"ui_version":"1.0","asset_manifest_hash":"abcd1234","base_path":"","stores":[{"id":"default","url":"/stores/default","proxied":true}]}
+                """.utf8)
+            )
+        }
+        let loopProbe = await ImpromptuAPIClient(transport: loopTransport).probeServer(rawBaseURL: "https://loop.tail1234.ts.net")
+        if case let .unreachable(_, err, _, _) = loopProbe {
+            XCTAssertTrue(err.contains("nested UI host"), "unexpected error: \(err)")
+        } else {
+            XCTFail("Expected nested UI host probe to fail closed, got \(loopProbe)")
+        }
+
+        // 4. Multi-store StaticUiHost honors /config.json default_store when hello omits it.
+        let multiTransport = MockHTTPTransport { req in
+            switch req.url.path {
+            case "/.well-known/impromptu":
+                return HTTPResponse(
+                    statusCode: 200,
+                    headers: ["Content-Type": "application/json"],
+                    body: Data("""
+                    {"service":"impromptu","role":"ui","protocol_version":1,"min_protocol_version":1,"ui_version":"1.0","asset_manifest_hash":"abcd1234","base_path":"","stores":[{"id":"alpha","url":"/stores/alpha","proxied":true},{"id":"team-b","url":"/stores/team-b","proxied":true}]}
+                    """.utf8)
+                )
+            case "/config.json":
+                return HTTPResponse(
+                    statusCode: 200,
+                    headers: ["Content-Type": "application/json"],
+                    body: Data("{\"default_store\":\"team-b\"}".utf8)
+                )
+            case "/stores/team-b/.well-known/impromptu":
+                return HTTPResponse(statusCode: 200, headers: ["Content-Type": "application/json"], body: storeHello)
+            default:
+                return HTTPResponse(statusCode: 404)
+            }
+        }
+        let multiProbe = await ImpromptuAPIClient(transport: multiTransport).probeServer(rawBaseURL: "https://multi.tail1234.ts.net")
+        guard case let .ok(_, multiHS) = multiProbe else {
+            return XCTFail("Expected .ok multi-store probe, got \(multiProbe)")
+        }
+        XCTAssertEqual(multiHS.storeApiPrefix, "/stores/team-b/api/v1")
+        XCTAssertEqual(multiHS.storeMountPrefix, "/stores/team-b")
     }
 }

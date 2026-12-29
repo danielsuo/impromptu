@@ -18,8 +18,6 @@ byte_hysteresis_pct = 1.5
 byte_hysteresis_min_bytes = 1024
 timing_headroom_pct = 5
 auto_tighten_min_improvement_pct = 10
-# §6.1: max sub-linear workspace JS growth per newly added plugin (0 B on cold /).
-new_plugin_allowance_gz_bytes = 35840  # 35 KiB gz
 max_store_query_limit = 200
 
 [targets]
@@ -32,12 +30,10 @@ plugin_lazy_chunk_gz_bytes = 81920  # 80 KiB gz
 
 [metrics]
 # Current deterministic ceilings (gzip -9, mtime=0). Compatible with Flywheel RatchetFile.
-# M1.3b measured: workspace=1680401, cold_root_js=645397, cold_root_css=56136, preloads=6,
-# swarm=157970 (17/36 eager, 19/36 lazy; down from 802504 cold_root_js / 304424 swarm at HEAD).
-# Strictly tightened below prior HEAD with bounded headroom (+16 KiB cold_root_js,
-# +2 KiB swarm; workspace +24 KiB = 1704977 capped at prior HEAD 1693217 so +12816 B
-# headroom remains for concurrent M1.2 without raising any ceiling; 0 waivers).
-workspace_js_gz_bytes = 1693217
+# When ESM packing is enabled, `cold_root_js_gz_bytes` measures packed coarse wire chunks
+# mirroring `pack_ui_chunks` + `pack_plugin_chunks` (falling back to per-file gzip sums
+# when unpacked). Repo-wide `workspace_js_gz_bytes` is reported as informational telemetry
+# only (`--json` and `-v`); per-plugin entry and lazy-chunk caps below enforce isolation.
 cold_root_js_gz_bytes = 661781
 cold_root_css_gz_bytes = 57939
 cold_root_modulepreload_count = 6
@@ -45,11 +41,11 @@ cold_root_modulepreload_count = 6
 [plugin_entry_gz_bytes]
 # Per-plugin ui/dist entry static-import closure (gzip -9, mtime=0, plugin-local files).
 # Shell plugin includes ui/dist/boot.js + declared [ui].entry (or ui/dist/index.js).
-agents = 20382
+agents = 6800
 diff = 680
-flywheel = 100988
-models = 114774
-speech2text = 10240
+flywheel = 84000
+models = 99000
+speech2text = 9600
 swarm = 160018
 tasks = 146625
 views = 960

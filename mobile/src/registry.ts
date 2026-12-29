@@ -5,6 +5,7 @@ import {DEFAULT_COLOR_SCHEME} from '@imp/theme';
 
 import {
   type DiscoveryHandshake,
+  isValidBasePath,
   isValidInstanceId,
   normalizeServerUrl,
 } from './discovery.js';
@@ -13,6 +14,117 @@ export const REGISTRY_VERSION = 1 as const;
 export const MAX_OFFLINE_SHELL_ASSETS = 512;
 export const MAX_OFFLINE_SHELL_BYTES = 32 * 1024 * 1024;
 export const MAX_ALIAS_LENGTH = 80;
+export const MAX_LINKED_WORKBENCHES = 64;
+export const MAX_SAVED_SPACES = 64;
+export const PRINCIPAL_HASH_RE = /^[0-9a-f]{32}$/;
+const SPACE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const PRINCIPAL_RE = /^[A-Za-z0-9._:@+-]{1,128}$/;
+
+const SHA_K = new Uint32Array(64);
+const SHA_H = new Uint32Array(8);
+const UTF8 = new TextEncoder();
+const shaRotr = (x: number, n: number): number => (x >>> n) | (x << (32 - n));
+for (let p = 2, n = 0, d = 0; n < 64; p += 1) {
+  for (d = 2; d * d <= p && p % d !== 0; d += 1);
+  if (d * d > p) {
+    if (n < 8) SHA_H[n] = ((p ** 0.5 % 1) * 4294967296) >>> 0;
+    SHA_K[n++] = ((Math.cbrt(p) % 1) * 4294967296) >>> 0;
+  }
+}
+
+/** Compact FIPS 180-4 SHA-256 digest returning raw 32 bytes (zero WebCrypto dependency). */
+export function sha256BytesSync(input: Uint8Array | string): Uint8Array {
+  const data = typeof input === 'string' ? UTF8.encode(input) : input;
+  const bits = data.length * 8;
+  const pad = ((data.length + 72) >> 6) << 6;
+  const buf = new Uint8Array(pad);
+  const dv = new DataView(buf.buffer);
+  const h = new Uint32Array(SHA_H);
+  const w = new Uint32Array(64);
+  buf.set(data);
+  buf[data.length] = 128;
+  dv.setUint32(pad - 8, Math.floor(bits / 4294967296));
+  dv.setUint32(pad - 4, bits >>> 0);
+  for (let o = 0; o < pad; o += 64) {
+    for (let i = 0; i < 64; i += 1) {
+      const x = w[i - 15]!;
+      const y = w[i - 2]!;
+      w[i] =
+        i < 16
+          ? dv.getUint32(o + i * 4)
+          : (w[i - 16]! + (shaRotr(x, 7) ^ shaRotr(x, 18) ^ (x >>> 3)) + w[i - 7]! + (shaRotr(y, 17) ^ shaRotr(y, 19) ^ (y >>> 10))) >>>
+            0;
+    }
+    let [a, b, c, d, e, f, g, z] = h as unknown as [number, number, number, number, number, number, number, number];
+    for (let i = 0; i < 64; i += 1) {
+      const t1 = (z + (shaRotr(e, 6) ^ shaRotr(e, 11) ^ shaRotr(e, 25)) + ((e & f) ^ (~e & g)) + SHA_K[i]! + w[i]!) >>> 0;
+      z = g;
+      g = f;
+      f = e;
+      e = (d + t1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (t1 + (((shaRotr(b, 2) ^ shaRotr(b, 13) ^ shaRotr(b, 22)) + ((b & d) ^ (c & (b ^ d)))) >>> 0)) >>> 0;
+    }
+    [a, b, c, d, e, f, g, z].forEach((v, j) => {
+      h[j] = (h[j]! + v) >>> 0;
+    });
+  }
+  const out = new Uint8Array(32);
+  const outDv = new DataView(out.buffer);
+  for (let i = 0; i < 8; i += 1) {
+    outDv.setUint32(i * 4, h[i]!);
+  }
+  return out;
+}
+
+/** Synchronous SHA-256 hex digest matching `packages/workbench/ui/offline_cache.ts`. */
+export function sha256HexSync(input: Uint8Array | string): string {
+  const bytes = sha256BytesSync(input);
+  let hex = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    hex += bytes[i]!.toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
+export function isPrincipalHash(value: string): boolean {
+  return PRINCIPAL_HASH_RE.test(value);
+}
+
+/**
+ * Canonical 32-hex `principalHash` matching `computePrincipalHash` in
+ * `packages/workbench/ui/offline_cache.ts`, `PrincipalHash.compute` in Swift,
+ * and `compute_client_principal_hash` in `ui/src/push/delta.rs`.
+ */
+export function computePrincipalHash(
+  userName?: string | null,
+  authRequired = true,
+  verifiedPrincipal?: string | null,
+): string {
+  const vp = (verifiedPrincipal ?? '').trim().replace(/^@+/, '');
+  if (vp) {
+    const canonical = /^(?:human|agent|role|node):/i.test(vp) ? vp : `human:${vp}`;
+    return sha256HexSync(canonical).slice(0, 32);
+  }
+  const c = (userName ?? '').trim().replace(/^human:/, '');
+  return sha256HexSync(c ? `human:${c}` : authRequired ? 'human:owner' : 'anon').slice(0, 32);
+}
+
+/** Normalize a human/actor principal token (`human:<id>`), rejecting reserved `"store"`. */
+export function normalizePrincipalHandle(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().replace(/^@+/, '');
+  if (!trimmed || trimmed.toLowerCase() === 'store' || !PRINCIPAL_RE.test(trimmed)) return null;
+  if (/^(?:human|agent|role|node):/i.test(trimmed)) {
+    const colon = trimmed.indexOf(':');
+    const kind = trimmed.slice(0, colon).toLowerCase();
+    const body = trimmed.slice(colon + 1);
+    return body ? `${kind}:${body}` : null;
+  }
+  return `human:${trimmed}`;
+}
 
 export const FORBIDDEN_PROTO_KEYS: ReadonlySet<string> = new Set([
   '__proto__',
@@ -27,6 +139,9 @@ export const FORBIDDEN_TIER1_KEYS: ReadonlySet<string> = new Set([
   'refreshToken',
   'relay_token',
   'revoke_secret',
+  'sender_tag',
+  'live_activity_token',
+  'push_token',
   'private_key',
   'hpke_private_key',
   'proxy_headers',
@@ -61,6 +176,8 @@ export interface CachedHandshake {
   readonly ui_version: string;
   readonly auth_modes: readonly string[];
   readonly capabilities: readonly string[];
+  readonly role?: string | null;
+  readonly store_api_prefix?: string | null;
 }
 
 export interface PushRegistrationMeta {
@@ -69,6 +186,22 @@ export interface PushRegistrationMeta {
   readonly relay_url: string | null;
   readonly route_id: string | null;
   readonly expires_at: number | null;
+}
+
+export interface SavedSpaceMeta {
+  readonly id: string;
+  readonly display_name: string;
+  readonly is_shared: boolean;
+  readonly is_primary?: boolean;
+  readonly store_uid?: string;
+  readonly push_enabled?: boolean;
+}
+
+export interface LinkedWorkbenchEntry {
+  readonly id: string;
+  readonly label: string;
+  readonly url: string;
+  readonly paired_pairing_id?: string | null;
 }
 
 export interface SavedInstance {
@@ -84,6 +217,10 @@ export interface SavedInstance {
   readonly offline_shell: OfflineShellState | null;
   readonly queued_outbox_count: number;
   readonly unread_count: number;
+  readonly principal?: string | null;
+  readonly principal_hash?: string | null;
+  readonly spaces?: readonly SavedSpaceMeta[];
+  readonly linked_workbenches?: readonly LinkedWorkbenchEntry[];
 }
 
 export interface RegistryPrefs {
@@ -223,6 +360,110 @@ function parseOfflineShell(raw: unknown, path: string): OfflineShellState | null
   });
 }
 
+function parseSavedSpaces(raw: unknown, path: string): readonly SavedSpaceMeta[] {
+  if (!Array.isArray(raw) || raw.length > MAX_SAVED_SPACES) {
+    throw new Error(`Invalid InstanceRegistry: ${path} must be an array of at most ${MAX_SAVED_SPACES} spaces.`);
+  }
+  const seen = new Set<string>();
+  const out: SavedSpaceMeta[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const obj = assertCleanObject(raw[i], `${path}[${i}]`);
+    const idRaw = obj['id'];
+    if (typeof idRaw !== 'string' || !SPACE_ID_RE.test(idRaw.trim().toLowerCase())) {
+      throw new Error(`Invalid InstanceRegistry: ${path}[${i}].id is invalid.`);
+    }
+    const id = idRaw.trim().toLowerCase();
+    if (seen.has(id)) {
+      throw new Error(`Invalid InstanceRegistry: duplicate space id "${id}" at ${path}.`);
+    }
+    seen.add(id);
+    const displayRaw = obj['display_name'];
+    if (typeof displayRaw !== 'string' || !displayRaw.trim()) {
+      throw new Error(`Invalid InstanceRegistry: ${path}[${i}].display_name must be non-empty.`);
+    }
+    if (typeof obj['is_shared'] !== 'boolean') {
+      throw new Error(`Invalid InstanceRegistry: ${path}[${i}].is_shared must be a boolean.`);
+    }
+    const isPrimary = obj['is_primary'];
+    if (isPrimary !== undefined && typeof isPrimary !== 'boolean') {
+      throw new Error(`Invalid InstanceRegistry: ${path}[${i}].is_primary must be a boolean.`);
+    }
+    const storeUid = obj['store_uid'];
+    if (storeUid !== undefined && (typeof storeUid !== 'string' || !storeUid.trim())) {
+      throw new Error(`Invalid InstanceRegistry: ${path}[${i}].store_uid must be a non-empty string.`);
+    }
+    const pushEnabled = obj['push_enabled'];
+    if (pushEnabled !== undefined && typeof pushEnabled !== 'boolean') {
+      throw new Error(`Invalid InstanceRegistry: ${path}[${i}].push_enabled must be a boolean.`);
+    }
+    out.push(
+      Object.freeze({
+        id,
+        display_name: displayRaw.trim().slice(0, MAX_ALIAS_LENGTH),
+        is_shared: obj['is_shared'],
+        ...(isPrimary !== undefined ? { is_primary: isPrimary } : {}),
+        ...(typeof storeUid === 'string' ? { store_uid: storeUid.trim() } : {}),
+        ...(pushEnabled !== undefined ? { push_enabled: pushEnabled } : {}),
+      }),
+    );
+  }
+  return Object.freeze(out);
+}
+
+function parseLinkedWorkbenches(raw: unknown, path: string): readonly LinkedWorkbenchEntry[] {
+  if (!Array.isArray(raw) || raw.length > MAX_LINKED_WORKBENCHES) {
+    throw new Error(
+      `Invalid InstanceRegistry: ${path} must be an array of at most ${MAX_LINKED_WORKBENCHES} linked workbenches.`,
+    );
+  }
+  const seen = new Set<string>();
+  const out: LinkedWorkbenchEntry[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const obj = assertCleanObject(raw[i], `${path}[${i}]`);
+    const idRaw = obj['id'];
+    if (typeof idRaw !== 'string' || !SPACE_ID_RE.test(idRaw.trim().toLowerCase())) {
+      throw new Error(`Invalid InstanceRegistry: ${path}[${i}].id is invalid.`);
+    }
+    const id = idRaw.trim().toLowerCase();
+    if (seen.has(id)) {
+      throw new Error(`Invalid InstanceRegistry: duplicate linked workbench id "${id}" at ${path}.`);
+    }
+    seen.add(id);
+    const labelRaw = obj['label'];
+    if (typeof labelRaw !== 'string' || !labelRaw.trim()) {
+      throw new Error(`Invalid InstanceRegistry: ${path}[${i}].label must be non-empty.`);
+    }
+    const urlRaw = obj['url'];
+    if (typeof urlRaw !== 'string') {
+      throw new Error(`Invalid InstanceRegistry: ${path}[${i}].url must be a string.`);
+    }
+    const norm = normalizeServerUrl(urlRaw, { requireExplicitScheme: true });
+    if (!norm.ok) {
+      throw new Error(`Invalid InstanceRegistry: ${path}[${i}].url invalid (${norm.error})`);
+    }
+    const pairedRaw = obj['paired_pairing_id'];
+    let pairedPairingId: string | null | undefined;
+    if (pairedRaw !== undefined) {
+      if (pairedRaw === null) {
+        pairedPairingId = null;
+      } else if (typeof pairedRaw === 'string' && isUuidV4(pairedRaw)) {
+        pairedPairingId = pairedRaw.toLowerCase();
+      } else {
+        throw new Error(`Invalid InstanceRegistry: ${path}[${i}].paired_pairing_id must be a UUIDv4 or null.`);
+      }
+    }
+    out.push(
+      Object.freeze({
+        id,
+        label: labelRaw.trim().slice(0, MAX_ALIAS_LENGTH),
+        url: norm.value.baseUrl,
+        ...(pairedPairingId !== undefined ? { paired_pairing_id: pairedPairingId } : {}),
+      }),
+    );
+  }
+  return Object.freeze(out);
+}
+
 function parseSavedInstance(raw: unknown, index: number): SavedInstance {
   const path = `instances[${index}]`;
   const obj = assertCleanObject(raw, path);
@@ -259,6 +500,64 @@ function parseSavedInstance(raw: unknown, index: number): SavedInstance {
     throw new Error(`Invalid InstanceRegistry: ${path}.push.mode must be 'e2ee', 'wake', or null.`);
   }
 
+  const rawRole = hs['role'];
+  let role: string | undefined;
+  if (rawRole !== undefined && rawRole !== null) {
+    if (typeof rawRole !== 'string' || !rawRole.trim()) {
+      throw new Error(`Invalid InstanceRegistry: ${path}.handshake.role must be a non-empty string.`);
+    }
+    role = rawRole.trim();
+  }
+  const rawStorePrefix = hs['store_api_prefix'];
+  let storeApiPrefix: string | undefined;
+  if (rawStorePrefix !== undefined && rawStorePrefix !== null) {
+    if (typeof rawStorePrefix !== 'string' || !rawStorePrefix.startsWith('/') || !isValidBasePath(rawStorePrefix)) {
+      throw new Error(`Invalid InstanceRegistry: ${path}.handshake.store_api_prefix must be a valid path.`);
+    }
+    storeApiPrefix = rawStorePrefix;
+  }
+
+  let principal: string | null | undefined;
+  if (obj['principal'] !== undefined) {
+    if (obj['principal'] === null) {
+      principal = null;
+    } else if (typeof obj['principal'] === 'string') {
+      const normalized = normalizePrincipalHandle(obj['principal']);
+      if (!normalized) {
+        throw new Error(`Invalid InstanceRegistry: ${path}.principal is invalid.`);
+      }
+      principal = normalized;
+    } else {
+      throw new Error(`Invalid InstanceRegistry: ${path}.principal must be a string or null.`);
+    }
+  }
+
+  let principalHash: string | null | undefined;
+  if (obj['principal_hash'] !== undefined) {
+    if (obj['principal_hash'] === null) {
+      principalHash = null;
+    } else if (typeof obj['principal_hash'] === 'string' && isPrincipalHash(obj['principal_hash'])) {
+      principalHash = obj['principal_hash'];
+    } else {
+      throw new Error(`Invalid InstanceRegistry: ${path}.principal_hash must be a 32-hex digest or null.`);
+    }
+  }
+  if (typeof principal === 'string') {
+    const expectedHash = computePrincipalHash(null, true, principal);
+    if (typeof principalHash === 'string' && principalHash !== expectedHash) {
+      throw new Error(`Invalid InstanceRegistry: ${path}.principal_hash does not match principal.`);
+    }
+    if (principalHash === undefined) {
+      principalHash = expectedHash;
+    }
+  }
+
+  const spaces = obj['spaces'] !== undefined ? parseSavedSpaces(obj['spaces'], `${path}.spaces`) : undefined;
+  const linkedWorkbenches =
+    obj['linked_workbenches'] !== undefined
+      ? parseLinkedWorkbenches(obj['linked_workbenches'], `${path}.linked_workbenches`)
+      : undefined;
+
   return Object.freeze({
     pairing_id: pairingId.toLowerCase(),
     instance_id: instanceId,
@@ -273,6 +572,8 @@ function parseSavedInstance(raw: unknown, index: number): SavedInstance {
       ui_version: uiVersion.trim(),
       auth_modes: readStringArray(hs['auth_modes'], `${path}.handshake.auth_modes`),
       capabilities: readStringArray(hs['capabilities'], `${path}.handshake.capabilities`),
+      ...(role !== undefined ? { role } : {}),
+      ...(storeApiPrefix !== undefined ? { store_api_prefix: storeApiPrefix } : {}),
     }),
     push: Object.freeze({
       enabled: push['enabled'],
@@ -284,6 +585,10 @@ function parseSavedInstance(raw: unknown, index: number): SavedInstance {
     offline_shell: parseOfflineShell(obj['offline_shell'], `${path}.offline_shell`),
     queued_outbox_count: readNonNegInt(obj['queued_outbox_count'], `${path}.queued_outbox_count`),
     unread_count: readNonNegInt(obj['unread_count'], `${path}.unread_count`),
+    ...(principal !== undefined ? { principal } : {}),
+    ...(principalHash !== undefined ? { principal_hash: principalHash } : {}),
+    ...(spaces !== undefined ? { spaces } : {}),
+    ...(linkedWorkbenches !== undefined ? { linked_workbenches: linkedWorkbenches } : {}),
   });
 }
 
@@ -405,6 +710,10 @@ export function toCachedHandshake(h: DiscoveryHandshake): CachedHandshake {
     ui_version: h.ui_version,
     auth_modes: Object.freeze([...h.auth_modes]),
     capabilities: Object.freeze([...h.capabilities]),
+    ...(typeof h.role === 'string' && h.role.trim() ? { role: h.role.trim() } : {}),
+    ...(typeof h.store_api_prefix === 'string' && h.store_api_prefix.trim()
+      ? { store_api_prefix: h.store_api_prefix.trim() }
+      : {}),
   });
 }
 
@@ -429,18 +738,198 @@ export function activeInstanceId(registry: InstanceRegistry): string | null {
   return activeInstance(registry)?.instance_id ?? null;
 }
 
+/** Resolve the canonical 32-hex `principal_hash` for a saved instance if bound to an account. */
+export function resolvedPrincipalHash(inst: SavedInstance): string | null {
+  if (typeof inst.principal_hash === 'string' && isPrincipalHash(inst.principal_hash)) {
+    return inst.principal_hash;
+  }
+  if (typeof inst.principal === 'string' && inst.principal.trim()) {
+    return computePrincipalHash(null, true, inst.principal);
+  }
+  return null;
+}
+
 /**
  * Find an existing pairing with the exact `(origin, base_path, instance_id)` tuple.
- * A different server reporting the same `instance_id` never matches (anti-spoofing).
+ * When `principal` is supplied, matches ONLY the same verified `PrincipalHash` so two
+ * distinct accounts (`human:alice` vs `human:bob`) on the same host receive disjoint
+ * `pairing_id`s with zero credential/session collisions (`specs/multi-user.md`).
  */
 export function findDuplicatePairing(
   registry: InstanceRegistry,
   baseUrl: string,
   instanceId: string,
+  principal?: string | null,
 ): SavedInstance | null {
   const norm = normalizeServerUrl(baseUrl, { requireExplicitScheme: true });
   const target = norm.ok ? norm.value.baseUrl : baseUrl;
+  if (principal !== undefined && principal !== null && principal.trim()) {
+    const targetHash = computePrincipalHash(null, true, principal);
+    return (
+      registry.instances.find(
+        (i) => i.base_url === target && i.instance_id === instanceId && resolvedPrincipalHash(i) === targetHash,
+      ) ?? null
+    );
+  }
   return registry.instances.find((i) => i.base_url === target && i.instance_id === instanceId) ?? null;
+}
+
+/** Find a saved instance matching `(base_url, instance_id, principal_hash)`. */
+export function findPairingByAccount(
+  registry: InstanceRegistry,
+  baseUrl: string,
+  instanceId: string,
+  principal: string,
+): SavedInstance | null {
+  const norm = normalizeServerUrl(baseUrl, { requireExplicitScheme: true });
+  const target = norm.ok ? norm.value.baseUrl : baseUrl;
+  const targetHash = computePrincipalHash(null, true, principal);
+  return (
+    registry.instances.find(
+      (i) => i.base_url === target && i.instance_id === instanceId && resolvedPrincipalHash(i) === targetHash,
+    ) ?? null
+  );
+}
+
+export interface ZoneBSpaceInput {
+  readonly id: string;
+  readonly displayName?: string;
+  readonly display_name?: string;
+  readonly isShared?: boolean;
+  readonly is_shared?: boolean;
+  readonly isPrimary?: boolean;
+  readonly is_primary?: boolean;
+  readonly storeUid?: string;
+  readonly store_uid?: string;
+  readonly pushEnabled?: boolean;
+  readonly push_enabled?: boolean;
+}
+
+export interface ZoneBLinkedWorkbenchInput {
+  readonly id: string;
+  readonly label: string;
+  readonly url: string;
+}
+
+/** Align Zone A `SavedInstance` metadata with Zone B spaces & Linked Workbenches (`specs/multi-user.md`). */
+export function alignInstanceWithZoneB(
+  registry: InstanceRegistry,
+  pairingId: string,
+  opts: {
+    readonly spaces?: readonly ZoneBSpaceInput[];
+    readonly linkedWorkbenches?: readonly ZoneBLinkedWorkbenchInput[];
+  },
+): InstanceRegistry {
+  const key = pairingId.toLowerCase();
+  const inst = registry.instances.find((i) => i.pairing_id === key);
+  if (!inst) return registry;
+
+  const patch: {
+    spaces?: readonly SavedSpaceMeta[];
+    linked_workbenches?: readonly LinkedWorkbenchEntry[];
+  } = {};
+
+  if (opts.spaces !== undefined) {
+    const mapped: SavedSpaceMeta[] = [];
+    const seen = new Set<string>();
+    for (const sp of opts.spaces) {
+      const id = sp.id.trim().toLowerCase();
+      if (!SPACE_ID_RE.test(id) || seen.has(id)) continue;
+      seen.add(id);
+      const disp = (sp.display_name ?? sp.displayName ?? id).trim().slice(0, MAX_ALIAS_LENGTH) || id;
+      const isShared = sp.is_shared ?? sp.isShared ?? (id !== 'default' && id !== 'personal');
+      const isPrimary = sp.is_primary ?? sp.isPrimary;
+      const storeUid = (sp.store_uid ?? sp.storeUid)?.trim();
+      const pushEnabled = sp.push_enabled ?? sp.pushEnabled;
+      mapped.push(
+        Object.freeze({
+          id,
+          display_name: disp,
+          is_shared: Boolean(isShared),
+          ...(isPrimary !== undefined ? { is_primary: isPrimary } : {}),
+          ...(storeUid ? { store_uid: storeUid } : {}),
+          ...(pushEnabled !== undefined ? { push_enabled: pushEnabled } : {}),
+        }),
+      );
+      if (mapped.length >= MAX_SAVED_SPACES) break;
+    }
+    patch.spaces = Object.freeze(mapped);
+  }
+
+  if (opts.linkedWorkbenches !== undefined) {
+    const mapped: LinkedWorkbenchEntry[] = [];
+    const seen = new Set<string>();
+    for (const wb of opts.linkedWorkbenches) {
+      const id = wb.id.trim().toLowerCase();
+      if (!SPACE_ID_RE.test(id) || seen.has(id)) continue;
+      const norm = normalizeServerUrl(wb.url, { requireExplicitScheme: true });
+      if (!norm.ok) continue;
+      seen.add(id);
+      const matched = registry.instances.find((i) => i.base_url === norm.value.baseUrl);
+      mapped.push(
+        Object.freeze({
+          id,
+          label: wb.label.trim().slice(0, MAX_ALIAS_LENGTH) || norm.value.host,
+          url: norm.value.baseUrl,
+          paired_pairing_id: matched ? matched.pairing_id : null,
+        }),
+      );
+      if (mapped.length >= MAX_LINKED_WORKBENCHES) break;
+    }
+    patch.linked_workbenches = Object.freeze(mapped);
+  }
+
+  return updateInstance(registry, key, patch);
+}
+
+/** Refresh `paired_pairing_id` cross-links across all instances' `linked_workbenches`. */
+export function reconcileLinkedWorkbenches(registry: InstanceRegistry): InstanceRegistry {
+  let changed = false;
+  const nextInstances = registry.instances.map((inst) => {
+    if (!inst.linked_workbenches || inst.linked_workbenches.length === 0) return inst;
+    let instChanged = false;
+    const nextLinks = inst.linked_workbenches.map((wb) => {
+      const matched =
+        registry.instances.find(
+          (candidate) =>
+            candidate.base_url === wb.url &&
+            resolvedPrincipalHash(candidate) !== null &&
+            resolvedPrincipalHash(candidate) === resolvedPrincipalHash(inst),
+        ) ?? registry.instances.find((candidate) => candidate.base_url === wb.url);
+      const expectedId = matched ? matched.pairing_id : null;
+      if ((wb.paired_pairing_id ?? null) === expectedId) return wb;
+      instChanged = true;
+      return Object.freeze({ ...wb, paired_pairing_id: expectedId });
+    });
+    if (!instChanged) return inst;
+    changed = true;
+    return Object.freeze({ ...inst, linked_workbenches: Object.freeze(nextLinks) });
+  });
+  return changed
+    ? Object.freeze({ ...registry, instances: Object.freeze(nextInstances) })
+    : registry;
+}
+
+/**
+ * Purge ONLY a revoked shared `storeId` from one `pairing_id`'s cached `spaces` metadata.
+ * Refuses to strip `personal` / `default` and leaves all sibling spaces and sibling
+ * `pairing_id`s completely intact (`specs/multi-user.md`).
+ */
+export function purgeRevokedSpaceFromInstance(
+  registry: InstanceRegistry,
+  pairingId: string,
+  storeIdRaw: string,
+): InstanceRegistry {
+  const key = pairingId.toLowerCase();
+  const storeId = storeIdRaw.trim().toLowerCase();
+  if (!storeId || storeId === 'default' || storeId === 'personal') {
+    return registry;
+  }
+  const inst = registry.instances.find((i) => i.pairing_id === key);
+  if (!inst || !inst.spaces) return registry;
+  const filtered = inst.spaces.filter((sp) => sp.id !== storeId || sp.is_primary === true || !sp.is_shared);
+  if (filtered.length === inst.spaces.length) return registry;
+  return updateInstance(registry, key, { spaces: Object.freeze(filtered) });
 }
 
 export function upsertInstance(

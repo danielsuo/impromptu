@@ -153,7 +153,7 @@ of leaving it buried in a ticket or Markdown:
     `status="blocked"` via `task_update`), and post **one** concise 3-part
     decision packet (1-sentence blocker, 2–3 concrete options with recommended
     default, explicit question and what resumes next) on the discussion thread.
--   Only when `plugins/tasks`'s `task_decide` tool is equipped in the session,
+-   Only when `packages/tasks`'s `task_decide` tool is equipped in the session,
     record structured `body.decision` (`kind`:
     `question | choice | approval | escalation`, `question`, `options`,
     `resume_status`) via `task_decide` alongside `waiting:<target>` — never pass

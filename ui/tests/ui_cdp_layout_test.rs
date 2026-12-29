@@ -1,9 +1,7 @@
-//! Sharded Chrome CDP layout & Channels UI integration tests (`ui:ui_cdp_layout_test`).
+//! Boot shell layout & CDP exit-77 contract tests (`ui:ui_cdp_layout_test`).
 
-#[path = "store_common.rs"]
-mod store_common;
-pub(crate) use store_common::common;
+#[allow(dead_code)]
+mod common;
 
 mod boot_sequence_test;
 mod channels_layout_test;
-mod feed_scroll_test;

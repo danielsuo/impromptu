@@ -4,49 +4,100 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Embedded Impromptu SQLite demo store seeder, in-process UI runtime, C-FFI bridge for mobile shells, and content-hashed UI bundle verifier."
+description = "Content-hashed UI bundle verifier, Tier-1 mobile fallback resolver, C-FFI bridge, and opt-in embedded SQLite demo server."
 autobins = false
 autotests = false
 
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(split_store_sqlite)'] }
+[features]
+default = []
+demo = [
+    "dep:axum",
+    "dep:clap",
+    "dep:impromptu_agents",
+    "dep:impromptu_diff",
+    "dep:impromptu_feedback",
+    "dep:impromptu_flywheel",
+    "dep:impromptu_insights",
+    "dep:impromptu_knowledge",
+    "dep:impromptu_models",
+    "dep:impromptu_services",
+    "dep:impromptu_skills",
+    "dep:impromptu_speech2text",
+    "dep:impromptu_store",
+    "dep:impromptu_store_http",
+    "dep:impromptu_swarm",
+    "dep:impromptu_tape",
+    "dep:impromptu_tasks",
+    "dep:impromptu_telemetry",
+    "dep:impromptu_ui",
+    "dep:impromptu_ui_assets",
+    "dep:impromptu_views",
+    "dep:impromptu_workbench",
+    "dep:reqwest",
+    "dep:rusqlite",
+    "dep:subtle",
+    "dep:tokio",
+]
+
+[lints]
+workspace = true
 
 # Intentionally a standalone Cargo workspace outside root Cargo.toml so
-# core/, imp/, plugins/, and ui/ never depend on mobile/ (mobile-boundary).
+# core/, imp/, packages/, and ui/ never depend on mobile/ (mobile-boundary).
 [workspace]
 resolver = "2"
 
 [workspace.package]
-version = "0.0.1748"
+version = "0.0.2445"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/danielsuo/impromptu"
 
+[workspace.lints.rust]
+rust_2018_idioms = { level = "warn", priority = -1 }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(split_store_sqlite)'] }
+unsafe_op_in_unsafe_fn = "deny"
+unused_lifetimes = "warn"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+await_holding_lock = "warn"
+dbg_macro = "deny"
+lossy_float_literal = "warn"
+rest_pat_in_fully_bound_structs = "warn"
+todo = "deny"
+undocumented_unsafe_blocks = "deny"
+unimplemented = "deny"
+
 [workspace.dependencies]
-impromptu_agents = { path = "../../plugins/agents" }
+impromptu_agents = { path = "../../packages/agents" }
 impromptu_core = { path = "../../core" }
-impromptu_diff = { path = "../../plugins/diff" }
-impromptu_feedback = { path = "../../plugins/feedback" }
-impromptu_flywheel = { path = "../../plugins/flywheel" }
-impromptu_knowledge = { path = "../../plugins/knowledge" }
-impromptu_models = { path = "../../plugins/models" }
-impromptu_services = { path = "../../plugins/services" }
-impromptu_skills = { path = "../../plugins/skills" }
-impromptu_speech2text = { path = "../../plugins/speech2text" }
-impromptu_store = { path = "../../plugins/store" }
-impromptu_swarm = { path = "../../plugins/swarm" }
-impromptu_tape = { path = "../../plugins/tape" }
-impromptu_tasks = { path = "../../plugins/tasks" }
-impromptu_telemetry = { path = "../../plugins/telemetry" }
-impromptu_turn = { path = "../../plugins/turn" }
+impromptu_diff = { path = "../../packages/diff" }
+impromptu_feedback = { path = "../../packages/feedback" }
+impromptu_flywheel = { path = "../../packages/flywheel" }
+impromptu_insights = { path = "../../packages/insights" }
+impromptu_knowledge = { path = "../../packages/knowledge" }
+impromptu_models = { path = "../../packages/models" }
+impromptu_services = { path = "../../packages/services" }
+impromptu_skills = { path = "../../packages/skills" }
+impromptu_speech2text = { path = "../../packages/speech2text" }
+impromptu_store = { path = "../../packages/store" }
+impromptu_store_http = { path = "../../packages/store_http" }
+impromptu_swarm = { path = "../../packages/swarm" }
+impromptu_tape = { path = "../../packages/tape" }
+impromptu_tasks = { path = "../../packages/tasks" }
+impromptu_telemetry = { path = "../../packages/telemetry" }
+impromptu_turn = { path = "../../packages/turn" }
 impromptu_ui = { path = "../../ui" }
 impromptu_ui_assets = { path = "../../ui/embedded_assets" }
-impromptu_views = { path = "../../plugins/views" }
-impromptu_workbench = { path = "../../plugins/workbench" }
+impromptu_views = { path = "../../packages/views" }
+impromptu_workbench = { path = "../../packages/workbench" }
 agent_test_common = { path = "../../imp/tests/common" }
-impromptu_cron = { path = "../../plugins/cron" }
-impromptu_fs = { path = "../../plugins/fs" }
+impromptu_cron = { path = "../../packages/cron" }
+impromptu_fs = { path = "../../packages/fs" }
 
+aes-gcm = "0.10"
 arc-swap = "1"
 async-trait = "0.1"
 axum = "0.8"
@@ -65,10 +116,12 @@ hex = { version = "0.4", features = ["serde"] }
 hkdf = "0.12"
 hmac = "0.12"
 ignore = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 infer = "0.19"
 json5 = "0.4"
 nix = { version = "0.31", features = ["signal", "process", "fs", "user", "term", "poll"] }
 notify = "8"
+p256 = { version = "0.13", default-features = false, features = ["ecdh", "ecdsa", "std"] }
 process-wrap = { version = "9.1.1", features = ["std", "process-group", "kill-on-drop"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 reqwest = { version = "0.13", features = ["json"] }
@@ -99,40 +152,51 @@ crate-type = ["lib", "staticlib"]
 [[bin]]
 name = "imp-mobile-demo"
 path = "src/bin/imp_mobile_demo.rs"
+required-features = ["demo"]
 
 [[test]]
 name = "mobile_demo_test"
 path = "tests/mobile_demo_test.rs"
+required-features = ["demo"]
+
+[[test]]
+name = "mobile_fallback_test"
+path = "tests/mobile_fallback_test.rs"
 
 [dependencies]
-clap.workspace = true
+axum = { workspace = true, optional = true }
+clap = { workspace = true, optional = true }
 ed25519-dalek.workspace = true
 hex.workspace = true
-impromptu_agents.workspace = true
+impromptu_agents = { workspace = true, optional = true }
 impromptu_core.workspace = true
-impromptu_diff.workspace = true
-impromptu_feedback.workspace = true
-impromptu_flywheel.workspace = true
-impromptu_knowledge.workspace = true
-impromptu_models.workspace = true
-impromptu_services.workspace = true
-impromptu_skills.workspace = true
-impromptu_speech2text.workspace = true
-impromptu_store = { workspace = true, features = ["sqlite"] }
-impromptu_swarm = { workspace = true, features = ["store"] }
-impromptu_tape.workspace = true
-impromptu_tasks.workspace = true
-impromptu_telemetry.workspace = true
-impromptu_ui.workspace = true
-impromptu_ui_assets.workspace = true
-impromptu_views.workspace = true
-impromptu_workbench.workspace = true
-rusqlite.workspace = true
+impromptu_diff = { workspace = true, optional = true }
+impromptu_feedback = { workspace = true, optional = true }
+impromptu_flywheel = { workspace = true, optional = true }
+impromptu_insights = { workspace = true, features = ["store"], optional = true }
+impromptu_knowledge = { workspace = true, optional = true }
+impromptu_models = { workspace = true, optional = true }
+impromptu_services = { workspace = true, optional = true }
+impromptu_skills = { workspace = true, optional = true }
+impromptu_speech2text = { workspace = true, optional = true }
+impromptu_store = { workspace = true, features = ["sqlite"], optional = true }
+impromptu_store_http = { workspace = true, optional = true }
+impromptu_swarm = { workspace = true, features = ["store"], optional = true }
+impromptu_tape = { workspace = true, features = ["sqlite"], optional = true }
+impromptu_tasks = { workspace = true, optional = true }
+impromptu_telemetry = { workspace = true, optional = true }
+impromptu_ui = { workspace = true, optional = true }
+impromptu_ui_assets = { workspace = true, optional = true }
+impromptu_views = { workspace = true, optional = true }
+impromptu_workbench = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+rusqlite = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+subtle = { workspace = true, optional = true }
 tempfile.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
 axum.workspace = true

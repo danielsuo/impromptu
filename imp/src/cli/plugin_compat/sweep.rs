@@ -1,11 +1,11 @@
 //! Registry & git-backed compatibility sweep helpers.
 
-use super::super::plugin::plugins_data_dir;
 use super::super::plugin_compat_schema::{CompatCode, CompatFinding, Severity};
 use super::super::plugin_git::{git_checkout_rev, git_clone, PluginSourceKind, TempStageGuard};
 use super::super::plugin_registry::{resolve_entry_source, PluginRegistryEntry};
 use super::check::check_plugin_dir;
 use super::CompatPluginReport;
+use crate::pkg::PkgPaths;
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
@@ -146,11 +146,12 @@ fn fetch_git_entry_stage(
 async fn sweep_git_entry(
     entry: &PluginRegistryEntry,
     url: &str,
+    pkg_paths: &PkgPaths,
     fetch: bool,
     live: bool,
     seen_manifests: &mut BTreeSet<PathBuf>,
 ) -> Option<SweepEntryOutcome> {
-    let cached = plugins_data_dir().join(&entry.name);
+    let cached = pkg_paths.package_dir(&entry.name);
     let mut stage_opt: Option<TempStageGuard> = None;
     let (target_dir, writable) = if fetch {
         match fetch_git_entry_stage(entry, url) {
@@ -209,6 +210,7 @@ async fn sweep_git_entry(
 pub(super) async fn sweep_registry_entry(
     entry: &PluginRegistryEntry,
     registry_dir: Option<&Path>,
+    pkg_paths: &PkgPaths,
     fetch: bool,
     live: bool,
     seen_manifests: &mut BTreeSet<PathBuf>,
@@ -228,7 +230,7 @@ pub(super) async fn sweep_registry_entry(
     };
 
     match src_kind {
-        PluginSourceKind::Local(root_dir) | PluginSourceKind::BundleDir(root_dir) => {
+        PluginSourceKind::Local(root_dir) => {
             let target_dir = match resolve_subdir_confined(&root_dir, entry.subdir.as_deref()) {
                 Ok(d) => d,
                 Err(e) => {
@@ -255,22 +257,8 @@ pub(super) async fn sweep_registry_entry(
             .await;
             Some((rep, patch, true))
         }
-        PluginSourceKind::Git { url, .. } => {
-            sweep_git_entry(entry, &url, fetch, live, seen_manifests).await
-        }
-        PluginSourceKind::BundleArchive(path) => {
-            let (rep, patch) = registry_single_report(
-                entry,
-                CompatCode::RegistrySourceInvalid,
-                Severity::Error,
-                "source",
-                format!(
-                    "registry source '{}' must be a plugin directory or Git repo, not archive {}",
-                    entry.name,
-                    path.display()
-                ),
-            );
-            Some((rep, patch, false))
+        PluginSourceKind::Git { url } => {
+            sweep_git_entry(entry, &url, pkg_paths, fetch, live, seen_manifests).await
         }
     }
 }

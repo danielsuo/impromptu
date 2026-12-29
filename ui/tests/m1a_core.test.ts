@@ -5,12 +5,27 @@
  */
 
 import assert from 'node:assert/strict';
+import { existsSync, readFileSync } from 'node:fs';
+import { registerHooks } from 'node:module';
+import { dirname, extname, resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier.startsWith('.') && !extname(specifier) && context.parentURL?.startsWith('file:')) {
+      const candidate = resolve(dirname(fileURLToPath(context.parentURL)), `${specifier}.ts`);
+      if (existsSync(candidate)) return nextResolve(pathToFileURL(candidate).href, context);
+    }
+    return nextResolve(specifier, context);
+  },
+});
 
 import { attachFloating, computeFloatingPosition, type Placement, type RectLike } from '../core/floating.ts';
 import {
   MISSING_VALUE,
   copyText,
+  escapeApprovalText,
   formatBytes,
   formatCount,
   formatDate,
@@ -24,7 +39,7 @@ import {
   isSafeUrl,
   shareOrCopy,
 } from '../core/format.ts';
-import {
+const {
   APP_EDGE_BACK_MAX_PX,
   OS_EDGE_GUARD_PX,
   createWheelInertiaFilter,
@@ -32,7 +47,7 @@ import {
   projectSnap,
   rubberBand,
   touchActionForRole,
-} from '../core/gesture.ts';
+} = await import('../core/gesture.ts');
 import {
   LOADING_DELAY_MS,
   MOTION_DURATION_MS,
@@ -248,6 +263,65 @@ describe('ui/core/format.ts', () => {
     assert.equal(await copyText('hello'), false);
     assert.equal(await shareOrCopy({ url: 'javascript:alert(1)' }), 'failed');
     assert.equal(await shareOrCopy({}), 'failed');
+  });
+
+  it('escapes control, bidi, invisible format, and Plane-14 tag code points idempotently', () => {
+    const unsafeRanges: readonly [number, number][] = [
+      [0x0000, 0x001f],
+      [0x007f, 0x009f],
+      [0x00ad, 0x00ad],
+      [0x061c, 0x061c],
+      [0x200b, 0x200f],
+      [0x2028, 0x202e],
+      [0x2060, 0x206f],
+      [0xfeff, 0xfeff],
+      [0xe0000, 0xe007f],
+    ];
+    for (const [lo, hi] of unsafeRanges) {
+      for (let cp = lo; cp <= hi; cp++) {
+        const ch = String.fromCodePoint(cp);
+        const want = cp === 9 ? '\\t' : cp === 10 ? '\\n' : cp === 13 ? '\\r' : `\\u{${cp.toString(16).toUpperCase()}}`;
+        const got = escapeApprovalText(ch);
+        assert.equal(got, want, `U+${cp.toString(16).toUpperCase()}`);
+        assert.equal(escapeApprovalText(got), got, `idempotent U+${cp.toString(16).toUpperCase()}`);
+      }
+    }
+
+    // Adjacent code points immediately outside each unsafe range remain untouched.
+    for (const cp of [
+      0x0020, 0x007e, 0x00a0, 0x00ac, 0x00ae, 0x061b, 0x061d,
+      0x200a, 0x2010, 0x2027, 0x202f, 0x205f, 0x2070,
+      0xfefe, 0xff00, 0xdffff, 0xe0080,
+    ]) {
+      const ch = String.fromCodePoint(cp);
+      assert.equal(escapeApprovalText(ch), ch, `preserve U+${cp.toString(16).toUpperCase()}`);
+    }
+
+    const mixed =
+      '\x00a\x07b\tc\nd\re\x7ff\x9fg\u00ADh\u061Ci\u200Bj\u2028k\u202El\u2060m\u2066n\u2069o\uFEFFp\u{E0001}q\u{E007F}   \\\n\\\u202E';
+    const wantMixed =
+      '\\u{0}a\\u{7}b\\tc\\nd\\re\\u{7F}f\\u{9F}g\\u{AD}h\\u{61C}i\\u{200B}j\\u{2028}k\\u{202E}l\\u{2060}m\\u{2066}n\\u{2069}o\\u{FEFF}p\\u{E0001}q\\u{E007F}   \\\\n\\\\u{202E}';
+    assert.equal(escapeApprovalText(mixed), wantMixed);
+    assert.equal(escapeApprovalText(wantMixed), wantMixed);
+
+    for (const preserved of [
+      '',
+      'api.example.com',
+      'a   b',
+      '  a     b  ',
+      '<img src=x onerror=alert(1)>',
+      'C:\\temp\\new\\t\\n\\r\\u{202E}\\u{E0001}',
+      'مرحبا بالعالم',
+      'שלום עולם',
+      '你好世界 こんにちは 안녕하세요',
+      '🚀 ✅ 🎉 😀 👍🏽 🛡️',
+    ]) {
+      assert.equal(escapeApprovalText(preserved), preserved);
+    }
+
+    const src = readFileSync(new URL('../core/format.ts', import.meta.url), 'utf8');
+    assert.equal(/^\s*import\b/m.test(src), false, 'format.ts must stay dependency-free');
+    assert.equal(/\b(?:window|document|HTMLElement)\b/.test(src), false, 'format.ts must avoid DOM globals');
   });
 });
 

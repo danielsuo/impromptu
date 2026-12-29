@@ -1,0 +1,15 @@
+.race-board {
+  display: grid;
+  gap: var(--imp-space-2);
+  padding: var(--imp-space-3);
+  background: var(--imp-surface-2);
+  color: var(--imp-fg);
+  border: var(--imp-border-width) solid var(--imp-border);
+  border-radius: var(--imp-radius-md);
+  font-family: var(--imp-font-sans);
+}
+
+.race-board__meta {
+  color: var(--imp-fg-muted);
+  font-family: var(--imp-font-mono);
+}

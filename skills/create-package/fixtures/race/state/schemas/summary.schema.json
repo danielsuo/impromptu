@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RaceSummary",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "barrier_open",
+    "candidates",
+    "protocol_ref",
+    "scope_id"
+  ],
+  "properties": {
+    "barrier_open": {
+      "type": "boolean"
+    },
+    "candidates": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/CandidateEntry"
+      }
+    },
+    "protocol_ref": {
+      "type": "string"
+    },
+    "scope_id": {
+      "type": "string"
+    },
+    "winner_alias": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "$defs": {
+    "CandidateEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "alias",
+        "passed",
+        "score"
+      ],
+      "properties": {
+        "alias": {
+          "type": "string"
+        },
+        "elapsed_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "passed": {
+          "type": "boolean"
+        },
+        "score": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        }
+      }
+    }
+  }
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hermetic test and drift suite for `ui/skills/views/` helper scripts.
+"""Hermetic test and drift suite for `ui/skills/construct-view/` helper scripts.
 
 Exercises positive and negative fixtures across `imp.view@1` (`ViewSpec`),
 `imp.doc@1` (`UiDocument`), `imp.markdown@1`, `imp.frame@1`, `ViewClass`,
@@ -29,13 +29,12 @@ import unittest
 
 SCRIPT_DIR = pathlib.Path(os.path.abspath(__file__)).parent
 REPO_ROOT = SCRIPT_DIR.parent
-VIEWS_SKILL_DIR = REPO_ROOT / "ui" / "skills" / "views"
+VIEWS_SKILL_DIR = REPO_ROOT / "ui" / "skills" / "construct-view"
 SKILL_MD = VIEWS_SKILL_DIR / "SKILL.md"
 REFS_DIR = VIEWS_SKILL_DIR / "references"
 VALIDATE_PY = VIEWS_SKILL_DIR / "scripts" / "validate_view.py"
 SCAFFOLD_PY = VIEWS_SKILL_DIR / "scripts" / "scaffold_view.py"
 
-SKILL_WARN_LINES = 250
 SKILL_WARN_BYTES = 16_384
 SKILL_DESC_WARN_BYTES = 512
 
@@ -1731,19 +1730,19 @@ class ViewsSkillCliAndParityTests(unittest.TestCase):
     raw = SKILL_MD.read_bytes()
     text = raw.decode("utf-8")
     lines = text.splitlines()
-    self.assertLessEqual(len(lines), SKILL_WARN_LINES)
     self.assertLessEqual(len(raw), SKILL_WARN_BYTES)
     self.assertEqual(lines[0], "---")
     close_idx = lines.index("---", 1)
     fm = "\n".join(lines[1:close_idx]) + "\n"
-    self.assertIn("name: views\n", fm)
+    self.assertIn("name: construct-view\n", fm)
     m_desc = re.search(r"description:\s*>-\n((?:  .+\n)+)", fm)
     self.assertIsNotNone(m_desc)
     desc = " ".join(ln.strip() for ln in m_desc.group(1).splitlines())
     self.assertLessEqual(len(desc.encode("utf-8")), SKILL_DESC_WARN_BYTES)
+    self.assertLess(len(raw), 12_000)
+    self.assertIn("shell -> skeleton -> controls -> live", text)
 
     for ref_name in (
-        "dashboard-design.md",
         "data-modeling.md",
         "grammar-and-lifecycle.md",
     ):

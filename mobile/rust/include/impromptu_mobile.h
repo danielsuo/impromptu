@@ -8,6 +8,15 @@ extern "C" {
 #endif
 
 /*
+ * Resolves the deterministic Three-Tier mobile UI rendering plan
+ * (`tier1_declarative` / `ac_move_timeline_inspector` / `web_host_required_card`
+ * / `tier2_frame` / `tier3_module`) for a `MobileRenderRequest` JSON object.
+ * Returns `{ "ok": true, "plan": ... }` or `{ "ok": false, "error": "..." }`.
+ * Free with `imp_mobile_string_free`.
+ */
+char *imp_mobile_resolve_ui_fallback(const char *request_json);
+
+/*
  * Starts an isolated, 100% offline embedded Impromptu demo server bound to
  * 127.0.0.1:0 over a writable copy of the bundled demo.sqlite Store and the
  * active content-hashed UI bundle directory.

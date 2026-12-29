@@ -1,0 +1,23 @@
+# Race Protocol (`race@1`)
+
+Blinded k-way candidate race protocol over Impromptu `Store` primitives.
+
+## Scopes & Moves
+
+1.  **Open scope (`ac.scope`):** Coordinator publishes `race:summary`
+    (`schema:race.summary@1`) with blinded candidate aliases (`cand_a`, `cand_b`, ...)
+    and `barrier_open = false`.
+2.  **Submit entry (`race:entry`):** Candidate agents write isolated
+    artifacts and run `race_bench_run` (`door = "read"`).
+3.  **Open barrier:** Once all candidates finish or timeout, coordinator
+    updates `race:summary` with `barrier_open = true` and emits `race.barrier.opened`.
+4.  **Judge move (`ac.move:race`):** Authorized human selects a winner via
+    `agent_command:race.select_winner` (`door = "one_way"`) or aborts via
+    `agent_command:race.cancel` (`door = "two_way"`).
+
+## Isolation Invariants
+
+-   Zero direct `Store` bypasses: all UI and judge actions flow through
+    `ac.move` / `agent_command` and `Store` `policy:*`.
+-   Tool slot `race/tool/bench` runs as a separate process with zero `Store`
+    privileges and remains usable standalone if `race/ui` or `race/protocol` is disabled.

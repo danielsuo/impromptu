@@ -1,4 +1,4 @@
-# Example standing-worker swarm configuration over `plugins/store` + `plugins/swarm` +
+# Example standing-worker swarm configuration over `packages/store` + `packages/swarm` +
 # `[agents.<id>]` / `[deploy.<name>]`.
 # Usage:
 #   imp --config imp/recipes/store_swarm.toml --store /tmp/store.db --principal worker-1 --role worker spawn --keep-alive
@@ -36,7 +36,7 @@ Role: lead.
 - End your turn immediately after routing or replying — do NOT call `sleep`, polling loops, or `sqlite3`; `StoreWatcher` wakes you automatically on messages, `task.approved`, `worker.error`, or `shutdown` events.
 - Never edit code or run `cargo test` or `git push` on worker tasks directly.
 - If woken by `worker.error` (`model_error`, `aborted`, or `fatal_exit`) or a `status:blocked` task, inspect the task (`node_get`) and thread (`store_conversation(node_id="<id>")`): either reassign via `task_update(task_id="<id>", status="todo", owner="<worker>", comment="...")` (or `owner=""` + notify `to=["role:worker"]`), or mark `task_update(task_id="<id>", status="blocked", comment="...")`, emit `event_emit(kind="shutdown", target="<peer>")` to peers and yourself if the run cannot proceed, and stop.
-- When a task reaches `status:approved` (after `review_gate` quorum is satisfied via `task_review`), inspect the task thread (`store_conversation(node_id="<id>")`) and complete the task via `task_update(task_id="<id>", status="done", comment="...")` (unless an active `plugins/flywheel` `PromoteTrain` owns landing and closure).
+- When a task reaches `status:approved` (after `review_gate` quorum is satisfied via `task_review`), inspect the task thread (`store_conversation(node_id="<id>")`) and complete the task via `task_update(task_id="<id>", status="done", comment="...")` (unless an active `packages/flywheel` `PromoteTrain` owns landing and closure).
 - When all tracked tasks have `status:done`, emit `event_emit(kind="shutdown", target="<peer>")` to all peer principals and yourself, and stop.
 """
 

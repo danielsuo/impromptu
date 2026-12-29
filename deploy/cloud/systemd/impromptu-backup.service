@@ -1,0 +1,48 @@
+[Unit]
+Description=Impromptu daily verified PostgreSQL 16 backup
+Documentation=https://github.com/danielsuo/impromptu
+Requires=impromptu-imds-guard.service
+Wants=network-online.target
+After=network-online.target impromptu-imds-guard.service postgresql@16-main.service impromptu.service
+
+[Service]
+Type=oneshot
+User=imp
+Group=imp
+WorkingDirectory=/var/lib/impromptu
+Environment=HOME=/var/lib/impromptu
+Environment=PATH=/var/lib/impromptu/slots/current/bin:/usr/lib/postgresql/16/bin:/usr/bin:/bin
+ExecStart=/var/lib/impromptu/slots/current/bin/imp state backup --env-file /var/lib/impromptu/config/postgres.env --pg-bin-dir /usr/lib/postgresql/16/bin --out-dir /var/lib/impromptu/backups --keep 5
+Nice=10
+IOSchedulingClass=idle
+MemoryHigh=128M
+MemoryMax=192M
+OOMScoreAdjust=200
+TimeoutStartSec=900s
+
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/impromptu/backups
+ReadOnlyPaths=/var/lib/impromptu/config /var/lib/impromptu/slots /etc/impromptu
+InaccessiblePaths=-/var/lib/impromptu/postgresql -/var/lib/impromptu/secrets -/var/lib/impromptu/auth -/var/lib/impromptu/provider-homes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=169.254.169.254/32 169.254.170.2/32 168.63.129.16/32 fd00:ec2::254/128
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @swap @reboot @module

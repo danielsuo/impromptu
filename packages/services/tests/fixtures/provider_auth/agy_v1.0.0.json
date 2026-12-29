@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "provider": "agy",
+  "plugin": "acp",
+  "preset": "agy",
+  "binary": "agy",
+  "config_key": "agy_binary_path",
+  "cli_version": "1.2.0",
+  "version_output": "agy version 1.2.0",
+  "provider_home": "agy",
+  "provider_home_env": "XDG_CONFIG_HOME",
+  "cases": [
+    {
+      "id": "agy_loopback_stderr_ansi",
+      "mode": "loopback",
+      "action": "login",
+      "headless": true,
+      "expected_args": ["acp", "--login"],
+      "redirect_host": "localhost",
+      "redirect_path": "/oauth2callback",
+      "state": "AGY_STATE_FIXTURE_0123456789AB",
+      "stdout_lines": [],
+      "stderr_lines": [
+        "\u001b[2m[agy] launching headless OAuth login\u001b[0m",
+        "oauth_token=FIXTURE_SCRUB_AGY_TOK",
+        "Open: \u001b[34mhttps://auth.example.com/o/oauth2/v2/auth?client_id=fixture-agy&response_type=code&redirect_uri=http%3A%2F%2Flocalhost%3A{PORT}%2Foauth2callback&code_challenge=FIXTURE_AGY_PKCE&code_challenge_method=S256&state=AGY_STATE_FIXTURE_0123456789AB\u001b[0m."
+      ],
+      "expected_url": "https://auth.example.com/o/oauth2/v2/auth?client_id=fixture-agy&response_type=code&redirect_uri=http%3A%2F%2Flocalhost%3A{PORT}%2Foauth2callback&code_challenge=FIXTURE_AGY_PKCE&code_challenge_method=S256&state=AGY_STATE_FIXTURE_0123456789AB",
+      "must_scrub": ["FIXTURE_SCRUB_AGY_TOK", "AGY_STATE_FIXTURE_0123456789AB"]
+    },
+    {
+      "id": "agy_error_banner",
+      "mode": "error",
+      "action": "login",
+      "headless": true,
+      "expected_args": ["acp", "--login"],
+      "exit_code": 2,
+      "stdout_lines": [],
+      "stderr_lines": [
+        "Error: unknown flag: --login"
+      ],
+      "expected_output_contains": "unknown flag: --login",
+      "must_scrub": []
+    }
+  ]
+}

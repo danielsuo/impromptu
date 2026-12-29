@@ -1,14 +1,93 @@
 //! Pre-mount validation gate for declarative `ViewSpec` (Tier 2) and sandboxed
 //! `@imp/*` ESM `WidgetSpec` v2 (Tier 3) surfaces.
 
-use impromptu_core::child::ChildProcessGroup;
-use impromptu_services::blocks::is_proto_segment;
-pub use impromptu_services::blocks::{
-    clamp_tainted_manifest, has_proto_key, is_taint_safe_capability, is_valid_ui_capability,
-    CapabilityManifest,
+use crate::config::host_io::ChildProcessGroup;
+pub use impromptu_core::tool::DoorClass;
+pub use impromptu_core::pkg::has_proto_key;
+use impromptu_core::pkg::{is_proto_segment, is_valid_capability_scope};
+use impromptu_core::state::{
+    validate_store_identifier as validate_identifier, StoreRead, MAX_SNAPSHOT_READS,
 };
-use impromptu_store::{validate_identifier, StoreRead};
-pub use impromptu_turn::DoorClass;
+use schemars::JsonSchema;
+
+/// Canonical `ui/SPEC.md` v2.0 `CapabilityManifest` shared by `[[ui.blocks]]`,
+/// `ui/core/doors.ts`, and `ui/src/surface_verify.rs`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CapabilityManifest {
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reads: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tainted: Option<bool>,
+}
+
+/// Validates a canonical `ui/SPEC.md` v2.0 `Capability` string.
+pub fn is_valid_ui_capability(raw: &str) -> bool {
+    if matches!(
+        raw,
+        "ui.read"
+            | "ui.navigate"
+            | "ui.select"
+            | "ui.layout"
+            | "ui.clipboard"
+            | "state.read"
+            | "state.write"
+            | "plugin.action"
+            | "agent.spawn"
+            | "shell"
+    ) {
+        return true;
+    }
+    raw.split_once(':').is_some_and(|(base, scope)| {
+        matches!(base, "state.read" | "state.write" | "plugin.action")
+            && is_valid_capability_scope(scope)
+    })
+}
+
+/// Strict v2.0 taint-survival predicate (`ui/core/doors.ts::isReadOnlyCapability`):
+/// only `ui.read` and `state.read[:<scope>]` survive `surfaceTainted`.
+pub fn is_taint_safe_capability(cap: &str) -> bool {
+    cap == "ui.read"
+        || cap == "state.read"
+        || (cap.starts_with("state.read:") && is_valid_ui_capability(cap))
+}
+
+/// Clamps a [`CapabilityManifest`] to strict read-only when `surface_tainted` or
+/// `manifest.tainted == Some(true)` (`ui/SPEC.md` §§3.5, 5.3).
+pub fn clamp_tainted_manifest(
+    manifest: &CapabilityManifest,
+    surface_tainted: bool,
+) -> CapabilityManifest {
+    let tainted = surface_tainted || manifest.tainted == Some(true);
+    if !tainted {
+        return CapabilityManifest {
+            capabilities: manifest
+                .capabilities
+                .iter()
+                .filter(|c| is_valid_ui_capability(c))
+                .cloned()
+                .collect(),
+            reads: manifest.reads.clone(),
+            writes: manifest.writes.clone(),
+            tainted: manifest.tainted,
+        };
+    }
+    CapabilityManifest {
+        capabilities: manifest
+            .capabilities
+            .iter()
+            .filter(|c| is_taint_safe_capability(c))
+            .cloned()
+            .collect(),
+        reads: manifest.reads.clone(),
+        writes: None,
+        tainted: Some(true),
+    }
+}
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -1040,13 +1119,13 @@ fn validate_store_read(
             );
         }
         StoreRead::Snapshot { reads } => {
-            if reads.len() > impromptu_store::MAX_SNAPSHOT_READS {
+            if reads.len() > MAX_SNAPSHOT_READS {
                 diags.push(VerifyDiagnostic::new(
                     format!("{path}.reads"),
                     "limit_too_large",
                     format!(
                         "StoreRead::Snapshot reads count must be <= {}",
-                        impromptu_store::MAX_SNAPSHOT_READS
+                        MAX_SNAPSHOT_READS
                     ),
                     None,
                 ));
@@ -2265,3 +2344,58 @@ pub fn verify_widget_spec(
 #[cfg(test)]
 #[path = "surface_verify_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod capability_parity_tests {
+    use super::*;
+    use impromptu_services::blocks as sb;
+
+    #[test]
+    fn capability_manifest_and_clamp_match_services_parity() {
+        let caps = [
+            "",
+            "ui.read",
+            "ui.navigate",
+            "ui.select",
+            "ui.layout",
+            "ui.clipboard",
+            "state.read",
+            "state.read:tasks",
+            "state.read:*",
+            "state.read:__proto__",
+            "state.read:",
+            "state.write",
+            "state.write:tasks",
+            "plugin.action",
+            "plugin.action:foo",
+            "agent.spawn",
+            "shell",
+            "bogus.cap",
+        ];
+        for c in caps {
+            assert_eq!(is_valid_ui_capability(c), sb::is_valid_ui_capability(c), "cap={c}");
+            assert_eq!(is_taint_safe_capability(c), sb::is_taint_safe_capability(c), "cap={c}");
+        }
+        for (manifest_tainted, surface_tainted) in [
+            (None, false),
+            (None, true),
+            (Some(false), false),
+            (Some(false), true),
+            (Some(true), false),
+            (Some(true), true),
+        ] {
+            let m = CapabilityManifest {
+                capabilities: caps.iter().map(|s| (*s).to_string()).collect(),
+                reads: Some(vec!["tasks".into()]),
+                writes: Some(vec!["tasks".into()]),
+                tainted: manifest_tainted,
+            };
+            let sm: sb::CapabilityManifest =
+                serde_json::from_value(serde_json::to_value(&m).unwrap()).unwrap();
+            assert_eq!(
+                serde_json::to_value(clamp_tainted_manifest(&m, surface_tainted)).unwrap(),
+                serde_json::to_value(sb::clamp_tainted_manifest(&sm, surface_tainted)).unwrap(),
+            );
+        }
+    }
+}

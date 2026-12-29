@@ -1,0 +1,66 @@
+[Unit]
+Description=Impromptu supervised triad (state, ui, and lead agent)
+Documentation=https://github.com/danielsuo/impromptu
+Requires=impromptu-imds-guard.service
+Wants=network-online.target
+After=network-online.target impromptu-imds-guard.service postgresql@16-main.service
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=imp
+Group=imp
+WorkingDirectory=/var/lib/impromptu
+Environment=HOME=/var/lib/impromptu
+Environment=XDG_CONFIG_HOME=/var/lib/impromptu/config
+Environment=XDG_STATE_HOME=/var/lib/impromptu/run/state
+Environment=IMP_ATTACHMENTS_DIR=/var/lib/impromptu/workspaces/attachments
+Environment=IMP_TOKIO_WORKER_THREADS=2
+Environment=IMP_AGENT_OOM_SCORE_ADJUST=0
+Environment=IMP_CHILD_OOM_SCORE_ADJUST=300
+Environment=NODE_OPTIONS=--max-old-space-size=384
+Environment=PATH=/var/lib/impromptu/cli-bin:/var/lib/impromptu/slots/current/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=-/etc/impromptu/cloud-provider.env
+EnvironmentFile=/var/lib/impromptu/config/postgres.env
+ExecStart=/var/lib/impromptu/slots/current/bin/imp up --supervised --config /var/lib/impromptu/config/config.toml --data-dir /var/lib/impromptu
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=25s
+KillMode=control-group
+
+# 1 GiB RAM budget & OOM priority hierarchy (PG=-500, state=-200, proxy=-100, agent=0, child=+300)
+MemoryHigh=576M
+MemoryMax=704M
+OOMScoreAdjust=-200
+LimitNOFILE=16384
+
+# Sandbox & privilege hardening (specs/cloud.md §2.2)
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/impromptu
+InaccessiblePaths=-/var/lib/impromptu/postgresql
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=169.254.169.254/32 169.254.170.2/32 168.63.129.16/32 fd00:ec2::254/128
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @swap @reboot @module
+
+[Install]
+WantedBy=multi-user.target

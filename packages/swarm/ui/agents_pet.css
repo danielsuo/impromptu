@@ -1,0 +1,194 @@
+@layer widgets {
+  @keyframes swarm-cat-b { 50% { transform: translateY(-1px); } }
+  @keyframes swarm-cat-t { 50% { transform: rotate(6deg); } }
+  @keyframes swarm-cat-k { 94% { transform: scaleY(1); } 97% { transform: scaleY(.15); } }
+  @keyframes swarm-cat-a { 40% { transform: translateY(-1.5px); } }
+  @keyframes swarm-cat-w { 45% { transform: scale(1.06); } }
+  @keyframes swarm-cat-pat-wiggle { 30% { transform: rotate(-6deg); } 65% { transform: rotate(6deg); } }
+  @keyframes swarm-cat-s {
+    from {
+      opacity: 0;
+      transform: translateY(1px);
+    }
+
+    35% { opacity: 1; transform: translateY(-1px); }
+
+    to {
+      opacity: 0;
+      transform: translateY(-2px);
+    }
+  }
+
+  .swarm-agents-pet {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  @scope (.swarm-agents-pet-btn, .swarm-pet-pop-sprite) {
+    :scope {
+      flex: none;
+      inline-size: var(--imp-space-8);
+      block-size: var(--imp-space-8);
+      padding: 0;
+      border: 0;
+      background: none;
+      color: var(--imp-fg-muted);
+    }
+
+    :scope:where(.swarm-pet-pop-sprite) {
+      inline-size: var(--imp-control-xs);
+      block-size: var(--imp-control-xs);
+      min-block-size: var(--imp-control-xs);
+    }
+
+    :scope:hover {
+      background: var(--imp-state-hover);
+    }
+
+    @media (pointer: coarse) {
+      :scope {
+        min-inline-size: var(--imp-touch-min);
+        min-block-size: var(--imp-touch-min);
+      }
+    }
+
+    :scope[data-mood='sleeping'] {
+      color: var(--imp-fg-subtle);
+    }
+
+    :scope[data-mood='working'] {
+      color: var(--imp-ok);
+    }
+
+    :scope[data-tone='warn'] { color: var(--imp-warn); }
+    :scope[data-tone='danger'] { color: var(--imp-danger); }
+    .swarm-agents-pet-wrap {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      pointer-events: none;
+    }
+
+    :scope:dir(rtl) .swarm-cat-cue-layer {
+      transform: scaleX(-1);
+    }
+
+    .swarm-cat-stage {
+      display: inline-grid;
+      inline-size: 1.25rem;
+      block-size: 1.25rem;
+      pointer-events: none;
+      contain: layout style;
+    }
+
+    .swarm-cat-stage-lg {
+      inline-size: 1.375rem;
+      block-size: 1.375rem;
+    }
+
+    .swarm-cat-bob,
+    .swarm-cat-layer {
+      grid-area: 1/1;
+      inline-size: 100%;
+      block-size: 100%;
+    }
+
+    .swarm-cat-bob {
+      display: grid;
+      transform-origin: 50% 55%;
+    }
+
+    .swarm-cat-head {
+      fill: var(--imp-surface-1);
+    }
+
+    .swarm-cat-pose,
+    .swarm-cat-cue,
+    .swarm-cat-eyes-layer {
+      display: none;
+    }
+
+    .swarm-cat-spark-layer {
+      opacity: 0;
+    }
+
+    :scope[data-mood='idle'] .swarm-cat-eyes-layer {
+      display: block;
+    }
+
+    :scope[data-mood='sleeping'] .swarm-cat-pose-sleeping,
+    :scope[data-mood='working'] .swarm-cat-pose-working,
+    :scope[data-mood='attention'] .swarm-cat-pose-attention,
+    :scope[data-glyph='dot'] .swarm-cat-cue-dot,
+    :scope[data-glyph='triangle'] .swarm-cat-cue-triangle {
+      display: inline;
+    }
+
+    .swarm-cat-cue {
+      stroke: var(--imp-surface-1);
+      stroke-width: .85;
+    }
+
+    .swarm-cat-cue-dot {
+      fill: var(--imp-danger);
+    }
+
+    .swarm-cat-cue-triangle {
+      fill: var(--imp-warn);
+    }
+
+    :scope[data-mood='attention'] .swarm-cat-whiskers {
+      transform: translateY(-.5px);
+    }
+
+    /* 120Hz GPU-compositor-only motion on outer HTML/SVG layers (:where keeps specificity below stop rules). */
+    :scope:where([data-quiet='false']) {
+      &:where([data-mood='working']) .swarm-cat-bob {
+        animation: swarm-cat-b 1.8s var(--imp-ease-standard) 3;
+      }
+      &:where([data-mood='working']) .swarm-cat-tail-layer {
+        animation: swarm-cat-t 1.8s var(--imp-ease-standard) 3;
+        transform-origin: 75% 77.5%;
+      }
+      &:where([data-mood='idle']) .swarm-cat-eyes-layer {
+        animation: swarm-cat-k 6s var(--imp-ease-standard);
+        transform-origin: 50% 56.5%;
+      }
+      &:where([data-mood='attention'][data-tone='danger']) .swarm-cat-bob {
+        animation: swarm-cat-a .28s var(--imp-ease-standard) 2;
+      }
+      &:where([data-mood='attention'][data-tone='warn']) .swarm-cat-bob {
+        animation: swarm-cat-w .32s var(--imp-ease-standard);
+      }
+      &:where([data-patted='true']) .swarm-cat-bob {
+        animation: swarm-cat-pat-wiggle .36s var(--imp-ease-standard);
+        transform-origin: 50% 60%;
+      }
+      &:where([data-patted='true']) .swarm-cat-spark-layer {
+        animation: swarm-cat-s .4s var(--imp-ease-standard);
+      }
+    }
+
+    :is(imp-popover:not(:popover-open) :scope, :scope[hidden], :root:is([data-motion='reduce'], [data-motion='reduced']) :scope) :is(.swarm-cat-bob, .swarm-cat-layer) {
+      animation: none;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      :root:not([data-motion='full']) :scope :is(.swarm-cat-bob, .swarm-cat-layer) {
+        animation: none;
+      }
+    }
+
+    @media (forced-colors: active) {
+      :scope {
+        color: ButtonText;
+      }
+      .swarm-cat-cue {
+        fill: Highlight;
+      }
+    }
+  }
+}

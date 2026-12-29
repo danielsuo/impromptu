@@ -2,11 +2,12 @@
 
 use super::super::AgentCli;
 use impromptu_core::Context;
-use impromptu_core::config::{default_config_path, opt_trimmed, state_dir, try_load_config};
+use crate::runtime::{default_config_path, default_state_dir, try_load_config};
+use impromptu_core::pkg::runtime::opt_trimmed;
 use impromptu_core::plugin::{is_store_backend_plugin, Capability, PluginSpec, ToolDecl};
 use impromptu_turn::plugin::ExecPlugins;
 use impromptu_core::rpc::MethodSpec;
-use impromptu_services::plugin_bridge::table_decl_to_spec;
+use impromptu_store::plugin_bridge::table_decl_to_spec;
 use impromptu_services::services::{AgentServices, AgentServicesInitOpts};
 use impromptu_services::{
     build_config_provenance, build_runtime_inspection, check_tool_policy, collect_imp_env_layer,
@@ -141,7 +142,7 @@ pub(super) fn build_cli_config_inspection(
     let defaults = json!({
         "timeout": crate::DEFAULT_COMMAND_TIMEOUT_SECS,
         "verbose": false,
-        "state_dir": state_dir().display().to_string(),
+        "state_dir": default_state_dir().display().to_string(),
         "ui": { "enabled": false },
         "tool_policy": {
             "allow": [],

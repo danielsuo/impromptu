@@ -21,12 +21,16 @@ fn parse_cli(cmd: &str) -> AgentCli {
 #[derive(Clone)]
 struct TestUi(impromptu_ui::Ui);
 
-struct TestUiHandle(impromptu_ui::ServerHandle);
+struct TestUiHandle {
+    tx: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
+}
 
 #[async_trait::async_trait]
 impl impromptu::UiHandle for TestUiHandle {
     async fn shutdown(self: Box<Self>) {
-        self.0.shutdown().await;
+        let _ = self.tx.send(());
+        let _ = self.task.await;
     }
 }
 
@@ -37,30 +41,12 @@ impl impromptu::UiBackend for TestUi {
     }
     async fn run_subcommand(
         &self,
-        store: Option<&Path>,
-        cfg: Option<&Path>,
-        has_br: bool,
-        args: impromptu::UiCliArgs,
+        _store: Option<&Path>,
+        _cfg: Option<&Path>,
+        _has_br: bool,
+        _args: impromptu::UiCliArgs,
     ) -> Result<(), String> {
-        impromptu_ui::register_ui_assets!(impromptu_ui_assets);
-        impromptu_ui::Ui::run_subcommand(
-            store,
-            cfg,
-            has_br,
-            impromptu_ui::UiServeArgs {
-                bind: args.bind,
-                port: args.port,
-                allow_remote: args.allow_remote,
-                no_auth: args.no_auth,
-                auth_token: args.auth_token,
-                stale_secs: args.stale_secs,
-                hot_reload: args.hot_reload,
-                no_hot_reload: args.no_hot_reload,
-                ..Default::default()
-            },
-            Some(self.0.clone()),
-        )
-        .await
+        Err("TestUi::run_subcommand unused in cli_test".into())
     }
     async fn wire(
         &self,
@@ -70,22 +56,50 @@ impl impromptu::UiBackend for TestUi {
         ctx: &mut Context,
     ) -> Result<(bool, Option<Box<dyn impromptu::UiHandle>>), String> {
         impromptu_ui::register_ui_assets!(impromptu_ui_assets);
-        let (bg, srv) = self
-            .0
-            .wire_with_opts(
-                impromptu_ui::UiWireOpts {
-                    ui: opts.ui,
-                    ui_port: opts.ui_port,
-                    store: opts.store,
-                    store_socket: opts.store_socket,
-                    builtin_plugin_roots: opts.builtin_plugin_roots,
-                },
-                resolved_store,
-                idle,
-                ctx,
+        impromptu_ui::register_attached_backend_resolver(impromptu::ctx_attached_backend);
+        let trusted = ctx.trusted();
+        let cfg_p = impromptu_core::pkg::runtime::config_path(&trusted);
+        if let Some(sp) = resolved_store.or(opts.store) {
+            let ui = impromptu_ui::Ui::new(self.0.config.clone())
+                .with_store_host(Arc::new(impromptu_store::tools::DefaultPluginStoreHost));
+            ui.register_agent_ui_context(sp, cfg_p.as_deref(), opts.store_socket, ctx);
+        }
+        let cfg_enabled = impromptu_ui::settings::is_ui_enabled(cfg_p.as_deref()).unwrap_or(false);
+        if !opts.ui && !self.0.is_auto_start() && !cfg_enabled {
+            return Ok((false, None));
+        }
+        let host = impromptu_ui::static_host::StaticUiHost::builder(
+            impromptu_ui::static_host::StaticUiConfig::default(),
+        )
+        .embedded_asset("index.html", "<!doctype html><title>Impromptu</title>")
+        .build()
+        .map_err(|e| e.to_string())?;
+        let port = opts.ui_port.unwrap_or(self.0.config.port);
+        let bind_port = if cfg_enabled && !self.0.is_auto_start() && opts.ui_port.is_none() {
+            impromptu_ui::settings::load_ui_config(cfg_p.as_deref())
+                .ok()
+                .and_then(|c| c.port)
+                .unwrap_or(0)
+        } else {
+            port
+        };
+        let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{bind_port}"))
+            .await
+            .map_err(|e| e.to_string())?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        *impromptu_core::lock_or_recover(&self.0.addr) = Some(addr);
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                host.router().into_make_service_with_connect_info::<std::net::SocketAddr>(),
             )
-            .await?;
-        Ok((bg, srv.map(|h| Box::new(TestUiHandle(h)) as Box<dyn impromptu::UiHandle>)))
+            .with_graceful_shutdown(async move {
+                let _ = rx.await;
+            })
+            .await;
+        });
+        Ok((idle, Some(Box::new(TestUiHandle { tx, task }))))
     }
 }
 
@@ -148,8 +162,12 @@ fn cli_parses_flags_subcommands_schema_and_rejects_legacy() {
     ok("agent store --listen /s.sock", |c| {
         matches!(
             c,
-            EngineCommand::Store { listen: Some(ref p), backend: None, database_url: None, scope: None }
-            if p.to_str() == Some("/s.sock")
+            EngineCommand::Store(ref a)
+                if a.listen.as_deref().and_then(|p| p.to_str()) == Some("/s.sock")
+                    && a.http.is_none()
+                    && a.backend.is_none()
+                    && a.database_url.is_none()
+                    && a.scope.is_none()
         )
     });
     ok(
@@ -157,15 +175,12 @@ fn cli_parses_flags_subcommands_schema_and_rejects_legacy() {
         |c| {
             matches!(
                 c,
-                EngineCommand::Store {
-                    listen: Some(ref p),
-                    backend: Some(ref b),
-                    database_url: Some(ref u),
-                    scope: Some(ref s),
-                } if p.to_str() == Some("/pg.sock")
-                    && b == "postgres"
-                    && u == "postgres://u@localhost/db"
-                    && s == "acme"
+                EngineCommand::Store(ref a)
+                    if a.listen.as_deref().and_then(|p| p.to_str()) == Some("/pg.sock")
+                        && a.http.is_none()
+                        && a.backend.as_deref() == Some("postgres")
+                        && a.database_url.as_deref() == Some("postgres://u@localhost/db")
+                        && a.scope.as_deref() == Some("acme")
             )
         },
     );
@@ -223,7 +238,7 @@ async fn agent_builder_plugins_tools_prompt_and_config_errors() {
             .all(|n| specs.iter().any(|s| s["name"] == *n)));
         assert!(
             !specs.iter().any(|s| s["name"] == "emit_event"),
-            "emit_event must not be registered when plugins/net is not mounted"
+            "emit_event must not be registered when packages/net is not mounted"
         );
         assert!(sys.contains(p) && sys.contains("Workspace extra."));
     }
@@ -241,7 +256,7 @@ async fn agent_builder_plugins_tools_prompt_and_config_errors() {
     .await;
     assert!(
         net_out.lock().unwrap().iter().any(|s| s["name"] == "emit_event"),
-        "emit_event must be registered when plugins/net is mounted"
+        "emit_event must be registered when packages/net is mounted"
     );
 
     assert!(agent_for_cfg(&tmp.path().join("missing.toml"), "spawn -p hi")
@@ -364,7 +379,7 @@ impl Drop for DetachedDaemonReaper {
             let _ = std::fs::remove_file(&pid_path);
             let _ = std::fs::remove_file(&lock_path);
 
-            let ui_disc = std::path::PathBuf::from(format!("{}.ui.json", db.to_string_lossy()));
+            let ui_disc = impromptu_store::resolve_ui_discovery_path(db);
             let ui_lock = std::path::PathBuf::from(format!("{}.lock", ui_disc.to_string_lossy()));
             if let Some(pid) = std::fs::read_to_string(&ui_disc)
                 .ok()
@@ -431,7 +446,7 @@ async fn agent_with_ui_and_cli_ui_subcommand_serve_http() {
     };
     let root = common::http::raw_http(addr, "GET", "/", &[], None).await;
     assert_eq!(root.status, 200);
-    let st = common::http::raw_http(addr, "GET", "/api/state", &[], None).await;
+    let st = common::http::raw_http(addr, "GET", "/readyz", &[], None).await;
     assert_eq!(st.status, 200);
     stop_ui.notify_one();
     tokio::time::timeout(std::time::Duration::from_secs(3), run).await.unwrap().unwrap().unwrap();
@@ -479,8 +494,23 @@ async fn agent_with_ui_and_cli_ui_subcommand_serve_http() {
         .unwrap();
     let bin_root = common::http::raw_http(bound, "GET", "/", &[], None).await;
     assert_eq!(bin_root.status, 200);
+    let bin_cfg = common::http::raw_http(bound, "GET", "/config.json", &[], None).await;
+    assert_eq!(bin_cfg.status, 200, "{}", bin_cfg.body());
+    let bin_cfg_json: serde_json::Value =
+        serde_json::from_str(bin_cfg.body()).expect("parse /config.json");
+    assert_eq!(bin_cfg_json["default_store"], "default");
+    assert_eq!(
+        bin_cfg_json["stores"],
+        serde_json::json!([{ "id": "default", "url": "/stores/default", "proxied": true }])
+    );
+    let bin_hello =
+        common::http::raw_http(bound, "GET", "/stores/default/api/hello", &[], None).await;
+    assert_eq!(bin_hello.status, 200, "{}", bin_hello.body());
+    let bin_auth =
+        common::http::raw_http(bound, "GET", "/stores/default/api/auth/status", &[], None).await;
+    assert_eq!(bin_auth.status, 200, "{}", bin_auth.body());
     let bin_state = common::http::raw_http(bound, "GET", "/api/state", &[], None).await;
-    assert_eq!(bin_state.status, 200);
+    assert_eq!(bin_state.status, 404);
     child.kill_group();
     let _ = child.wait();
 
@@ -520,97 +550,6 @@ async fn agent_with_ui_and_cli_ui_subcommand_serve_http() {
         String::from_utf8_lossy(&fail_rem.stderr)
     );
 
-    async fn poll_ui_boot(addr: SocketAddr, prev: Option<&str>, lbl: &str) -> String {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-        loop {
-            if let Ok(Ok(stream)) = tokio::time::timeout(
-                std::time::Duration::from_millis(400),
-                tokio::net::TcpStream::connect(addr),
-            )
-            .await
-            {
-                let mut br = BufReader::new(stream);
-                if br
-                    .get_mut()
-                    .write_all(b"GET /api/events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-                    .await
-                    .is_ok()
-                {
-                    let mut line = String::new();
-                    for _ in 0..32 {
-                        line.clear();
-                        let Ok(Ok(n)) = tokio::time::timeout(
-                            std::time::Duration::from_millis(400),
-                            br.read_line(&mut line),
-                        )
-                        .await
-                        else {
-                            break;
-                        };
-                        if n == 0 {
-                            break;
-                        }
-                        if let Some(d) = line.strip_prefix("data: ") {
-                            if let Some(id) = serde_json::from_str::<serde_json::Value>(d)
-                                .ok()
-                                .and_then(|v| v["boot_id"].as_str().map(str::to_string))
-                                .filter(|id| prev.is_none_or(|p| p != id))
-                            {
-                                return id;
-                            }
-                        }
-                    }
-                }
-            }
-            assert!(tokio::time::Instant::now() < deadline, "timeout: {lbl}");
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        }
-    }
-
-    std::fs::create_dir_all(&watch_dir).unwrap();
-    let watched = watch_dir.join("watched-imp");
-    let _ = impromptu_store::open_store_path(&watch_db).unwrap();
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    common::copy_executable(&bin, &watched);
-    let watch_guard = common::spawn_group_retry_etxtbsy(
-        || {
-            let mut watch_cmd = Command::new(&watched);
-            watch_cmd
-                .current_dir(&watch_dir)
-                .env("IMP_PLUGIN_BIN_DIR", bin.parent().unwrap())
-                .args([
-                    "--store",
-                    &watch_db.to_string_lossy(),
-                    "ui",
-                    "--bind",
-                    "127.0.0.1",
-                    "--port",
-                    &port.to_string(),
-                    "--hot-reload",
-                ])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            watch_cmd
-        },
-        true,
-    )
-    .unwrap();
-    let orig_pid = watch_guard.id();
-    let watch_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-    let boot1 = poll_ui_boot(watch_addr, None, "initial").await;
-    let (marker, w2) = (watch_dir.join("reloaded.marker"), watch_dir.join("watched-v2"));
-    common::write_executable(
-        &w2,
-        &format!("#!/bin/sh\ntouch \"{}\"\nexec \"{}\" \"$@\"\n", marker.display(), bin.display()),
-    );
-    std::fs::rename(&w2, &watched).unwrap();
-    let boot2 = poll_ui_boot(watch_addr, Some(&boot1), "reload").await;
-    assert!(boot1 != boot2 && marker.exists() && watch_guard.id() == orig_pid);
-    let st = common::http::raw_http(watch_addr, "GET", "/api/state", &[], None).await;
-    assert_eq!(st.status, 200);
-    let st_json: serde_json::Value = serde_json::from_str(st.body()).unwrap();
-    assert_eq!(st_json["hot_reload"], serde_json::json!(true));
 }
 
 #[tokio::test] // allow_core_test
@@ -641,14 +580,7 @@ async fn agent_rejects_non_text_repl_and_exposes_net_router() {
     let st_cat = impromptu_store::open_store_path(&db_cat).unwrap();
     let mut custom = agent_for_cfg(&cfg, &format!("--store {} run -p hi", db_cat.display()))
         .hook(hook_model("ok", |_: &mut Context| {}))
-        .with_ui(TestUi(
-            impromptu_ui::Ui::with_store("").with_auto_start(false).with_model_catalog(|_, _| {
-                Ok(impromptu_ui::UiModelCatalog {
-                    models: vec![serde_json::json!({"id":"oss-1","slug":"oss-1","status":"live","no_limit":true})],
-                    default_model: Some("oss-1".into()),
-                })
-            }),
-        ));
+        .with_ui(TestUi(impromptu_ui::Ui::with_store("").with_auto_start(false)));
     custom.fallback_principal = Some("fb-agent".into());
     custom.bin_name = Some("custom-bin".into());
     custom.print_banner = Some(false);
@@ -761,6 +693,94 @@ async fn ui_enabled_toml_starts_embedded_ui_when_backend_attached_and_fails_when
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn default_detached_ui_peer_serves_static_host_and_is_reused() {
+    use std::net::SocketAddr;
+    use std::process::{Command, Stdio};
+
+    let imp_bin = common::find_imp_binary();
+    let store_bin = common::find_runfile("impromptu-store");
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("store.db");
+    let _reaper = DetachedDaemonReaper::new(&[&db]);
+    let ui_disc = impromptu_store::resolve_ui_discovery_path(&db);
+    let cfg = dir.path().join("cfg.toml");
+    write_file(&cfg, &format!("{}\n[store]\npoll_ms = 50\n", common::oss_plugins_toml(&[])));
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    let spawn_lead = |principal: &str| {
+        let mut cmd = Command::new(&imp_bin);
+        cmd.env("XDG_STATE_HOME", dir.path().join("state"))
+            .env("XDG_CONFIG_HOME", dir.path().join("xdg_cfg"))
+            .env("IMP_STORE_BIN", &store_bin)
+            .env("IMP_PLUGIN_BIN_DIR", store_bin.parent().unwrap())
+            .env_remove("IMP_UI_TOKEN")
+            .env_remove("IMP_UI_AUTH_TOKEN")
+            .args([
+                "--principal",
+                principal,
+                "--role",
+                "lead",
+                "--ui",
+                "--ui-port",
+                &port.to_string(),
+                "--store-listen",
+                "--config",
+                &cfg.to_string_lossy(),
+                "--store",
+                &db.to_string_lossy(),
+                "run",
+                "--keep-alive",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        common::ChildProcessGroup::spawn(cmd, true).unwrap()
+    };
+
+    let mut lead1 = spawn_lead("lead1");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let ui_pid = loop {
+        if ui_disc.is_file() {
+            if let Ok(raw) = std::fs::read(&ui_disc) {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw) {
+                    if let Some(pid) = v["pid"].as_u64() {
+                        if tokio::net::TcpStream::connect(addr).await.is_ok() {
+                            break pid;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "default detached UI peer did not publish discovery file"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    let cfg_r = common::http::raw_http(addr, "GET", "/config.json", &[], None).await;
+    assert_eq!(cfg_r.status, 200, "{}", cfg_r.body());
+    let auth_r =
+        common::http::raw_http(addr, "GET", "/stores/default/api/auth/status", &[], None).await;
+    assert_eq!(auth_r.status, 200, "{}", auth_r.body());
+    assert_eq!(common::http::raw_http(addr, "GET", "/api/state", &[], None).await.status, 404);
+
+    // Second `imp --ui run --keep-alive` reuses the same detached StaticUiHost peer PID.
+    let mut lead2 = spawn_lead("lead2");
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    let desc2: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&ui_disc).unwrap()).unwrap();
+    assert_eq!(desc2["pid"].as_u64(), Some(ui_pid), "expected detached UI peer reuse");
+
+    lead2.kill_group();
+    let _ = lead2.wait();
+    lead1.kill_group();
+    let _ = lead1.wait();
+    let _ = Command::new("kill").args(["-TERM", &ui_pid.to_string()]).status();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 async fn lead_agent_owns_ui_and_single_shared_store_for_ui_and_child_processes() {
     use std::net::SocketAddr;
     use std::process::{Command, Stdio};
@@ -778,6 +798,14 @@ async fn lead_agent_owns_ui_and_single_shared_store_for_ui_and_child_processes()
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
 
+    let stderr_tail = |path: &Path| -> String {
+        let bytes = std::fs::read(path).unwrap_or_default();
+        let start = bytes.len().saturating_sub(8192);
+        String::from_utf8_lossy(&bytes[start..]).into_owned()
+    };
+
+    let lead_stderr_log = dir.path().join("lead.stderr.log");
+    let lead_stderr_file = std::fs::File::create(&lead_stderr_log).unwrap();
     let mut cmd1 = Command::new(&imp_bin);
     cmd1.env("XDG_STATE_HOME", dir.path().join("state"))
         .env("XDG_CONFIG_HOME", dir.path().join("xdg_cfg"))
@@ -801,65 +829,92 @@ async fn lead_agent_owns_ui_and_single_shared_store_for_ui_and_child_processes()
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::from(lead_stderr_file));
     let mut guard = common::ChildProcessGroup::spawn(cmd1, true).unwrap();
-    let (_, _, mut lead_stderr) = guard.take_std_pipes();
     let lead_pid = guard.id();
 
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let lead_start = tokio::time::Instant::now();
+    let lead_deadline = lead_start + std::time::Duration::from_secs(60);
+    let mut last_lead_state = String::from("<not polled>");
     loop {
         if let Ok(Some(st)) = guard.try_wait() {
-            let mut err = String::new();
-            if let Some(mut se) = lead_stderr.take() {
-                use std::io::Read;
-                let _ = se.read_to_string(&mut err);
-            }
-            panic!("lead exited early ({st}): {err}");
+            panic!(
+                "lead exited early ({st}) after {:?}; last_state={last_lead_state}; stderr:\n{}",
+                lead_start.elapsed(),
+                stderr_tail(&lead_stderr_log)
+            );
         }
         if sock.exists() && tokio::net::TcpStream::connect(addr).await.is_ok() {
-            let r = common::http::raw_http(addr, "GET", "/api/state", &[], None).await;
+            let r = common::http::raw_http(addr, "GET", "/readyz", &[], None).await;
             if r.status == 200 {
-                let v: serde_json::Value = serde_json::from_str(r.body()).unwrap_or_default();
-                if v["agents"]
-                    .as_array()
-                    .is_some_and(|a| a.iter().any(|x| x["id"] == "lead" && x["online"] == true))
-                {
-                    break;
+                if let Ok(st) = impromptu_store::open_store_path(&db) {
+                    if actor_get(&st, "lead").ok().flatten().is_some() {
+                        break;
+                    }
                 }
+                last_lead_state = "readyz=200 waiting for actor lead".into();
+            } else {
+                last_lead_state = format!("status={} body={}", r.status, r.body());
             }
+        } else {
+            last_lead_state = format!("sock_exists={}", sock.exists());
         }
         assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for lead + UI + store socket"
+            tokio::time::Instant::now() < lead_deadline,
+            "timed out waiting for lead + UI + store socket after {:?}; last_state={last_lead_state}; stderr:\n{}",
+            lead_start.elapsed(),
+            stderr_tail(&lead_stderr_log)
         );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 
-    let spawn_res = common::http::raw_http(
-        addr,
-        "POST",
-        "/api/workers",
-        &[("Content-Type", "application/json")],
-        Some(r#"{"principal":"worker1","role":"worker"}"#),
-    )
-    .await;
-    assert_eq!(spawn_res.status, 202, "spawn worker1 failed: {}", spawn_res.body());
+    let shared_store = impromptu_store::Store::from_backend(Arc::new(
+        impromptu_store::RpcStoreBackend::connect_unix(
+            &sock,
+            impromptu_store::StoreOpenParams {
+                target: db.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+        )
+        .expect("connect shared store"),
+    ));
+    let spawn_ev = shared_store
+        .emit_event(
+            &impromptu_store::Caller::new("human:owner"),
+            "agent.spawn",
+            "supervisor:lead",
+            Some(serde_json::json!({
+                "principal": "worker1",
+                "role": "worker",
+                "keep_alive": true,
+                "tags": [impromptu_swarm::TAG_USER_CREATED, impromptu_swarm::TAG_STANDING],
+            })),
+        )
+        .expect("emit agent.spawn");
 
+    let worker_start = tokio::time::Instant::now();
+    let worker_deadline = worker_start + std::time::Duration::from_secs(60);
+    let mut last_worker_state = String::from("<not polled>");
     loop {
-        let r = common::http::raw_http(addr, "GET", "/api/state", &[], None).await;
-        if r.status == 200 {
-            let v: serde_json::Value = serde_json::from_str(r.body()).unwrap_or_default();
-            let agents = v["agents"].as_array();
-            let both_up = agents.is_some_and(|arr| {
-                ["lead", "worker1"]
-                    .iter()
-                    .all(|id| arr.iter().any(|x| x["id"] == *id && x["online"] == true))
-            });
-            if both_up {
-                break;
-            }
+        if let Ok(Some(st)) = guard.try_wait() {
+            panic!(
+                "lead exited early ({st}) while waiting for worker1 after {:?}; spawn_ev={spawn_ev:?}; last_state={last_worker_state}; stderr:\n{}",
+                worker_start.elapsed(),
+                stderr_tail(&lead_stderr_log)
+            );
         }
-        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for worker1 online");
+        let lead_up = actor_get(&shared_store, "lead").ok().flatten().is_some();
+        let w1_up = actor_get(&shared_store, "worker1").ok().flatten().is_some();
+        last_worker_state = format!("lead={lead_up} worker1={w1_up}");
+        if lead_up && w1_up {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < worker_deadline,
+            "timed out waiting for worker1 online after {:?}; spawn_ev={spawn_ev:?}; last_state={last_worker_state}; stderr:\n{}",
+            worker_start.elapsed(),
+            stderr_tail(&lead_stderr_log)
+        );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 
@@ -907,6 +962,8 @@ async fn lead_agent_owns_ui_and_single_shared_store_for_ui_and_child_processes()
 
     // While lead is alive, a second independent `imp` process discovers and reuses both shared
     // peers with zero duplicates, and disconnecting/exiting lead2 must NOT stop either peer.
+    let lead2_stderr_log = dir.path().join("lead2.stderr.log");
+    let lead2_stderr_file = std::fs::File::create(&lead2_stderr_log).unwrap();
     let mut cmd2 = Command::new(&imp_bin);
     cmd2.env("XDG_STATE_HOME", dir.path().join("state"))
         .env("XDG_CONFIG_HOME", dir.path().join("xdg_cfg"))
@@ -930,30 +987,36 @@ async fn lead_agent_owns_ui_and_single_shared_store_for_ui_and_child_processes()
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::from(lead2_stderr_file));
     let mut guard2 = common::ChildProcessGroup::spawn(cmd2, true).unwrap();
-    let (_, _, mut lead2_stderr) = guard2.take_std_pipes();
-    let dl2 = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let lead2_start = tokio::time::Instant::now();
+    let dl2 = lead2_start + std::time::Duration::from_secs(30);
+    let mut last_lead2_state = String::from("<not polled>");
     loop {
         if let Ok(Some(st)) = guard2.try_wait() {
-            let mut err = String::new();
-            if let Some(mut se) = lead2_stderr.take() {
-                use std::io::Read;
-                let _ = se.read_to_string(&mut err);
-            }
-            panic!("lead2 exited early ({st}): {err}");
+            panic!(
+                "lead2 exited early ({st}) after {:?}; last_state={last_lead2_state}; stderr:\n{}",
+                lead2_start.elapsed(),
+                stderr_tail(&lead2_stderr_log)
+            );
         }
-        let r = common::http::raw_http(addr, "GET", "/api/state", &[], None).await;
+        let r = common::http::raw_http(addr, "GET", "/readyz", &[], None).await;
         if r.status == 200 {
-            let v: serde_json::Value = serde_json::from_str(r.body()).unwrap_or_default();
-            if v["agents"]
-                .as_array()
-                .is_some_and(|a| a.iter().any(|x| x["id"] == "lead2" && x["online"] == true))
-            {
+            let up = actor_get(&shared_store, "lead2").ok().flatten().is_some();
+            last_lead2_state = format!("readyz=200 lead2={up}");
+            if up {
                 break;
             }
+        } else {
+            last_lead2_state = format!("status={} body={}", r.status, r.body());
         }
-        assert!(tokio::time::Instant::now() < dl2, "lead2 did not register with shared peers");
+        assert!(
+            tokio::time::Instant::now() < dl2,
+            "lead2 did not register with shared peers after {:?}; last_state={last_lead2_state}; lead2 stderr:\n{}\nlead stderr:\n{}",
+            lead2_start.elapsed(),
+            stderr_tail(&lead2_stderr_log),
+            stderr_tail(&lead_stderr_log)
+        );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     let store_pid_after =
@@ -1546,7 +1609,8 @@ kind = "noop"
 #[tokio::test]
 async fn r1_p1_oop_quota_guard_reads_state_switches_model_and_recovers_single_model_503() {
     use impromptu_core::Context;
-    use impromptu_core::plugin::{load_plugins_from_config, resolve_bare_plugin_exe};
+    use impromptu::runtime::plugin_fs::load_plugins_from_config;
+    use impromptu_core::plugin::resolve_bare_plugin_exe;
     use impromptu_turn::plugin::{ActiveModelSlot, ExecPlugins};
     use impromptu_turn::{ChunkSink, ContextTurnExt, Message, Model, ModelReply};
     use impromptu_turn::{run_single_turn_prompt, Turn, TurnRetry};
@@ -1556,7 +1620,7 @@ async fn r1_p1_oop_quota_guard_reads_state_switches_model_and_recovers_single_mo
     let models_manifest = impromptu::default_config::default_oss_plugin_roots()
         .into_iter()
         .find(|p| p.to_string_lossy().contains("models/plugin.toml"))
-        .expect("resolve plugins/models/plugin.toml");
+        .expect("resolve packages/models/plugin.toml");
     let models_bin = resolve_bare_plugin_exe("impromptu-models").expect("resolve impromptu-models");
 
     // 1. Live OOP `impromptu-models` (`quota_guard` with 2 candidates `mock/primary`,
@@ -1576,7 +1640,7 @@ async fn r1_p1_oop_quota_guard_reads_state_switches_model_and_recovers_single_mo
     )
     .unwrap();
     let mut specs = load_plugins_from_config(Some(&cfg_path)).unwrap();
-    impromptu_core::plugin::exec::apply_host_and_config(
+    impromptu_core::plugin::apply_host_and_config(
         &mut specs,
         &impromptu_core::plugin::HostContext {
             config_path: Some(cfg_path.clone()),
@@ -1662,7 +1726,7 @@ async fn r1_p1_oop_quota_guard_reads_state_switches_model_and_recovers_single_mo
     drop(ctx);
     exec.shutdown().await;
     let mut specs_t2 = load_plugins_from_config(Some(&cfg_path)).unwrap();
-    impromptu_core::plugin::exec::apply_host_and_config(
+    impromptu_core::plugin::apply_host_and_config(
         &mut specs_t2,
         &impromptu_core::plugin::HostContext {
             config_path: Some(cfg_path.clone()),
@@ -1753,7 +1817,7 @@ fn r1_p2_imp_inspect_tool_honors_tool_policy_disabled() {
     let fs_manifest = impromptu::default_config::default_oss_plugin_roots()
         .into_iter()
         .find(|p| p.to_string_lossy().contains("fs/plugin.toml"))
-        .expect("resolve plugins/fs/plugin.toml");
+        .expect("resolve packages/fs/plugin.toml");
     let cfg_path = tmp.path().join("tp_off.toml");
     let target_file = tmp.path().join("allowed.txt");
     std::fs::write(

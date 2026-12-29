@@ -317,7 +317,7 @@ async function startTestServer(): Promise<TestServer> {
           };
           state.nodes.set(id, next);
           outNodes.push(next);
-          // Match plugins/store::node_put_event_payload (omits full body -> exercises client hydration!).
+          // Match packages/store::node_put_event_payload (omits full body -> exercises client hydration!).
           pendingEvents.push({ kind: 'node.put', target: `node:${id}`, payload: { id, tags: next.tags, owner: next.owner, version: next.version } });
         } else if (op['TablePut']) {
           const tp = op['TablePut'];
@@ -325,7 +325,7 @@ async function startTestServer(): Promise<TestServer> {
           const row = { columns: tp['values'] as Record<string, unknown>, version: (state.rows.get(pk)?.version ?? 0) + 1 };
           state.rows.set(pk, row);
           outRows.push({ table: String(tp['table']), row });
-          // Match plugins/store::table_event_payload (stringified display_key pk!).
+          // Match packages/store::table_event_payload (stringified display_key pk!).
           pendingEvents.push({ kind: 'table.put', target: `${String(tp['table'])}:${pk}`, payload: { table: String(tp['table']), pk: String(pk), version: row.version } });
         }
       }

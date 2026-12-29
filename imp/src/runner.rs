@@ -135,7 +135,7 @@ fn install_keep_alive_sources(ctx: &mut Context, idle_timeout_ms: Option<u64>) {
     ctx.source(|sink, stop| async move {
         tokio::select! {
             _ = stop.cancelled() => {}
-            _ = impromptu_core::child::wait_shutdown_signal() => {
+            _ = crate::runtime::wait_shutdown_signal() => {
                 sink.push(Event::new("shutdown", json!({"reason": "signal"})).with_priority(100));
             }
         }

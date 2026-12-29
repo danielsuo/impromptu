@@ -464,4 +464,95 @@ describe('inactive-pane containment & pauseable ResizeObserver (unit)', () => {
     assert.equal(FakeRO.instances[0]!.targets.size, 0);
     assert.equal(FakeMO.instances[0]!.active, false);
   });
+
+  it('attachKeyboardScrollAnchor defers onResume sync onto rAF and cancels on re-hide or abort', () => {
+    FakeMO.instances = [];
+    FakeRO.instances = [];
+    const doc = new FakeDoc();
+    const pane = new FakeNode('imp-pane', doc);
+    const sc = new FakeNode('div', doc);
+    let chReads = 0;
+    const ch = 600;
+    Object.defineProperty(sc, 'clientHeight', { get() { chReads++; return ch; } });
+    pane.append(sc);
+    doc.documentElement.append(pane);
+
+    let rafSeq = 0;
+    const rafs = new Map<number, () => void>();
+    const cancelled: number[] = [];
+    const win = new FakeNode('window');
+    Object.assign(win, {
+      innerWidth: 443,
+      innerHeight: 862,
+      document: doc,
+      visualViewport: null,
+      matchMedia: () => ({ matches: true }),
+      getComputedStyle: () => ({ position: 'static', getPropertyValue: () => '' }),
+      requestAnimationFrame: (cb: () => void): number => {
+        const id = ++rafSeq;
+        rafs.set(id, cb);
+        return id;
+      },
+      cancelAnimationFrame: (id: number): void => {
+        cancelled.push(id);
+        rafs.delete(id);
+      },
+    });
+    doc.defaultView = win;
+
+    pane.setAttribute('data-pane-inactive', 'true');
+    const ac = new AbortController();
+    helpers.attachKeyboardScrollAnchor(sc as unknown as HTMLElement, { signal: ac.signal });
+    assert.equal(chReads, 0);
+    assert.equal(rafs.size, 0);
+
+    // 1. Reveal schedules rAF with 0 synchronous clientHeight reads; firing rAF runs sync once.
+    pane.removeAttribute('data-pane-inactive');
+    helpers.syncPaneContainment(pane as unknown as HTMLElement);
+    doc.flushMutations();
+    assert.equal(chReads, 0, 'expected 0 synchronous clientHeight reads during onResume when rAF exists');
+    assert.equal(rafs.size, 1, 'expected 1 queued onResume rAF');
+    assert.equal(FakeRO.instances[0]!.targets.size, 1);
+
+    const [[id1, cb1]] = [...rafs.entries()] as [[number, () => void]];
+    rafs.delete(id1);
+    cb1();
+    assert.ok(chReads > 0, 'expected clientHeight read when onResume rAF fires');
+    assert.equal(rafs.size, 0);
+
+    // 2. Rapid resume -> re-hide before rAF cancels pending rAF and reads 0 layout.
+    pane.setAttribute('data-pane-inactive', 'true');
+    helpers.syncPaneContainment(pane as unknown as HTMLElement);
+    doc.flushMutations();
+    chReads = 0;
+
+    pane.removeAttribute('data-pane-inactive');
+    helpers.syncPaneContainment(pane as unknown as HTMLElement);
+    doc.flushMutations();
+    assert.equal(chReads, 0);
+    assert.equal(rafs.size, 1);
+    const id2 = [...rafs.keys()][0]!;
+
+    pane.setAttribute('data-pane-inactive', 'true');
+    helpers.syncPaneContainment(pane as unknown as HTMLElement);
+    doc.flushMutations();
+    assert.equal(rafs.size, 0, 'expected onHide to cancel queued onResume rAF');
+    assert.ok(cancelled.includes(id2), 'expected cancelAnimationFrame for re-hidden onResume rAF');
+    assert.equal(chReads, 0);
+
+    // 3. Resume -> abort before rAF cancels pending rAF and leaves 0 leaked ROs/rAFs.
+    pane.removeAttribute('data-pane-inactive');
+    helpers.syncPaneContainment(pane as unknown as HTMLElement);
+    doc.flushMutations();
+    assert.equal(chReads, 0);
+    assert.equal(rafs.size, 1);
+    const id3 = [...rafs.keys()][0]!;
+
+    ac.abort();
+    assert.equal(rafs.size, 0, 'expected abort/cleanup to cancel queued onResume rAF');
+    assert.ok(cancelled.includes(id3), 'expected cancelAnimationFrame on abort');
+    assert.equal(chReads, 0);
+    assert.equal(FakeRO.instances[0]!.targets.size, 0);
+    assert.equal(FakeMO.instances[0]!.active, false);
+  });
 });

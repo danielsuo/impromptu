@@ -1,35 +1,132 @@
 //! Pure `clap` CLI surface and non-agent subcommands, isolated from `Agent` runtime loops.
 
 pub mod inspect;
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
 mod inspect_graph;
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http"))]
 pub mod pair;
-pub mod plugin;
-mod plugin_archive;
+pub mod pkg;
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
+mod plugin;
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
 mod plugin_check;
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
 mod plugin_compat;
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
 mod plugin_compat_schema;
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
 mod plugin_git;
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
 pub mod plugin_registry;
-mod plugin_share;
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
 mod plugin_toml;
+#[cfg(all(feature = "pkg-services", feature = "pkg-turn"))]
 pub mod secret;
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http"))]
 pub mod setup;
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http"))]
 pub mod setup_tailscale;
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http"))]
+pub mod setup_wizard;
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
+pub mod state;
 pub mod ui;
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
 pub mod upgrade;
 
 pub use inspect::{InspectArgs, InspectCommand};
-pub use pair::{PairArgs, PairScopeArg, PairSubcommand};
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http"))]
+pub use pair::{PairArgs, PairCliError, PairScopeArg, PairSubcommand, EXIT_OWNER_ALREADY_PAIRED};
+pub use pkg::{ImpInitArgs, PkgCommand, PkgInstallArgs, PkgStatusArgs, PkgUninstallArgs};
+#[cfg(all(feature = "pkg-services", feature = "pkg-turn"))]
 pub use secret::{DoctorArgs, PluginSetupCliArgs, SecretCommand};
-pub use setup::SetupCommand;
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http"))]
+pub use setup::{SetupArgs, SetupCommand};
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
+pub use state::{
+    StateArgs, StateBackupArgs, StateBackupBackend, StateMigrateArgs, StateMirrorArgs,
+    StateSubcommand,
+};
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
+pub use upgrade::UpgradeCommand;
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
+pub use crate::agent_cli::AgentArgs;
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
+pub use crate::store_server::StoreArgs;
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
+pub use crate::supervise::UpArgs;
 pub use ui::UiCommand;
 
 use crate::widgets::UiCliArgs;
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, Subcommand, ValueEnum};
 use impromptu_core::rpc::validate_schema_definition;
 use crate::build_version;
 use serde_json::Value;
 use std::path::PathBuf;
+
+/// Trailing-argument sink for CLI subcommands whose backing package feature is not compiled in,
+/// allowing `imp` to exit cleanly with a structured `[E_MISSING_PROVIDER]` diagnostic.
+#[cfg(not(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+    feature = "pkg-agents",
+    feature = "pkg-turn",
+)))]
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
+pub struct DisabledCommandArgs {
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    pub args: Vec<String>,
+}
+
+#[cfg(not(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+    feature = "pkg-agents",
+    feature = "pkg-turn",
+    feature = "pkg-models",
+)))]
+pub(crate) fn missing_provider_error(command: &str, contract: &str, features: &str) -> String {
+    format!(
+        "[E_MISSING_PROVIDER] `imp {command}` requires a provider for {contract} (not compiled in; enable Cargo feature(s): {features})"
+    )
+}
+
+#[cfg(not(all(
+    feature = "pkg-store",
+    feature = "pkg-store-http",
+    feature = "pkg-postgres-store",
+    feature = "pkg-services",
+    feature = "pkg-swarm",
+    feature = "pkg-agents",
+    feature = "pkg-turn",
+    feature = "pkg-models",
+)))]
+pub(crate) fn emit_missing_provider(
+    command: &str,
+    contract: &str,
+    features: &str,
+    fmt: OutputFormat,
+) -> String {
+    let message = missing_provider_error(command, contract, features);
+    if matches!(fmt, OutputFormat::Json | OutputFormat::Jsonl) {
+        let payload = serde_json::json!({
+            "ok": false,
+            "code": "E_MISSING_PROVIDER",
+            "command": command,
+            "contract": contract,
+            "required_features": features,
+            "message": message,
+        });
+        println!("{payload}");
+    }
+    message
+}
 
 pub fn parse_output_schema(raw: &str) -> Result<Value, String> {
     let trimmed = raw.trim();
@@ -73,7 +170,7 @@ pub struct EngineOpts {
     pub skills: Option<PathBuf>,
     #[arg(long, global = true)]
     pub bashrc: Option<PathBuf>,
-    #[arg(long, global = true, value_name = "PATH")]
+    #[arg(long, value_name = "PATH")]
     pub store: Option<PathBuf>,
     #[arg(long = "stores", global = true, value_name = "ALIAS=PATH")]
     pub stores: Vec<String>,
@@ -148,50 +245,85 @@ pub enum EngineCommand {
     },
     /// Start an interactive terminal REPL session.
     Repl,
-    /// Run the embedded Store `core::rpc` server (Unix socket or stdio; `sqlite` default or `--backend postgres`).
-    Store {
-        /// Unix domain socket path to listen on (serves stdio NDJSON when omitted).
-        #[arg(long)]
-        listen: Option<PathBuf>,
-        /// Store backend to serve: `sqlite` (default) or `postgres`.
-        #[arg(long)]
-        backend: Option<String>,
-        /// PostgreSQL connection URL (`postgres://` or `postgresql://`) when `--backend postgres` is selected (prefer `IMP_POSTGRES_URL` when embedding a password so credentials stay out of `argv`).
-        #[arg(long)]
-        database_url: Option<String>,
-        /// Optional default multi-tenant scope when `--backend postgres` is selected (defaults to `default`).
-        #[arg(long)]
-        scope: Option<String>,
-    },
+    /// Boot and supervise the decoupled local triad (`state`, `ui`, `lead` agent) with zero-config defaults.
+    #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
+    Up(UpArgs),
+    /// Boot and supervise the decoupled local triad (requires `contract:store@1`).
+    #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm")))]
+    Up(DisabledCommandArgs),
+    /// Run the externalized Store server over HTTP/SSE (`--http`), Unix socket (`--listen`), or stdio `core::rpc`, or run `seed`/`mirror`/`migrate`/`backup`.
+    #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
+    State(StateArgs),
+    /// Run the externalized Store server (requires `contract:store@1`).
+    #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm")))]
+    State(DisabledCommandArgs),
+    /// Compatibility alias for `imp state` (embedded Store server).
+    #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
+    Store(StoreArgs),
+    /// Compatibility alias for `imp state` (requires `contract:store@1`).
+    #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm")))]
+    Store(DisabledCommandArgs),
+    /// Run an outbound-only agent peer connected to 1..N HTTP(S) Store servers.
+    #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
+    Agent(AgentArgs),
+    /// Run an outbound-only agent peer (requires `contract:agent_runtime@1`).
+    #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn")))]
+    Agent(DisabledCommandArgs),
     /// Manage or launch the embedded web UI server.
-    Ui(UiCliArgs),
-    /// Install, update, inspect, scaffold, and test external plugins.
-    Plugin {
+    Ui(Box<UiCliArgs>),
+    /// Manage six-slot v2 packages and plugin tooling (`install`, `uninstall`, `validate`, `codegen`, `pack`, `list`, `enable`, `disable`, `verify`, `init`, `status`, `setup`, `test`, `schema`, `check`, `sync-manifest`, `registry`, `compat`).
+    Pkg {
         #[command(subcommand)]
-        command: PluginCommand,
+        command: PkgCommand,
     },
+    /// Install or upgrade a v2 package (permanent top-level alias for `imp pkg install`).
+    Install(PkgInstallArgs),
+    /// Uninstall an installed v2 package (permanent top-level alias for `imp pkg uninstall`).
+    Uninstall(PkgUninstallArgs),
+    /// Initialize user config and SQLite state directories without overwriting existing files.
+    Init(ImpInitArgs),
+    /// Report config and installed package status.
+    Status(PkgStatusArgs),
     /// Inspect live plugins, hooks, tools, MethodSpecs, config provenance, trace, and dry-run calls.
     Inspect(InspectArgs),
-    /// Initialize local config/state or configure optional service (`systemd`/`launchd`) & Tailscale HTTPS.
-    Setup {
-        #[command(subcommand)]
-        command: SetupCommand,
-    },
+    /// Run guided CLI setup + phone QR pairing, or manage `init`, `service`, and `tailscale`.
+    #[cfg(all(feature = "pkg-store", feature = "pkg-store-http"))]
+    Setup(SetupArgs),
+    /// Initialize local config/state (requires `contract:store@1`).
+    #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http")))]
+    Setup(DisabledCommandArgs),
     /// Mint single-use mobile/PWA pairing QR codes & short codes, or list/revoke paired devices.
+    #[cfg(all(feature = "pkg-store", feature = "pkg-store-http"))]
     Pair(PairArgs),
+    /// Mint pairing codes or manage paired devices (requires `contract:store@1`).
+    #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http")))]
+    Pair(DisabledCommandArgs),
     /// Manage plugin and provider secrets (OS keychain or `0600` AEAD vault; TTY or `--stdin` only).
+    #[cfg(all(feature = "pkg-services", feature = "pkg-turn"))]
     Secret {
         #[command(subcommand)]
         command: SecretCommand,
     },
+    /// Manage plugin and provider secrets (requires `contract:agent_runtime@1`).
+    #[cfg(not(all(feature = "pkg-services", feature = "pkg-turn")))]
+    Secret(DisabledCommandArgs),
     /// Check secret-store integrity/permissions and plugin `[setup]` readiness.
+    #[cfg(all(feature = "pkg-services", feature = "pkg-turn"))]
     Doctor(DoctorArgs),
+    /// Check secret-store integrity and plugin readiness (requires `contract:agent_runtime@1`).
+    #[cfg(not(all(feature = "pkg-services", feature = "pkg-turn")))]
+    Doctor(DisabledCommandArgs),
     /// Check, sync, auto-update, or roll back binaries using the `[upgrade]` pipeline.
+    #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
     Upgrade {
         #[command(subcommand)]
         command: UpgradeCommand,
     },
+    /// Check, sync, auto-update, or roll back binaries (requires `contract:store@1`).
+    #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm")))]
+    Upgrade(DisabledCommandArgs),
     /// Run OSS fast-landing flywheel commands (`diff-stat`, `ui-fast`).
+    #[cfg(feature = "pkg-flywheel")]
     #[command(disable_help_flag = true, disable_help_subcommand = true)]
     Flywheel {
         /// Arguments forwarded verbatim to the `flywheel` plugin CLI.
@@ -200,235 +332,7 @@ pub enum EngineCommand {
     },
 }
 
-#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
-pub enum UpgradeCommand {
-    /// Probe the configured `[upgrade]` detector once.
-    Check {
-        /// Print machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Run `Detector -> Updater -> Autoreloader` once from `[upgrade]` in config.toml.
-    Sync {
-        /// Print planned pipeline actions without applying updates or reloading.
-        #[arg(long)]
-        dry_run: bool,
-        /// Apply and reload even if agents are currently working.
-        #[arg(long)]
-        force: bool,
-        /// Print machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Roll back `*.prev` backups in `--bin-dir`.
-    Rollback {
-        /// Binary directory containing `*.prev` backups.
-        #[arg(long)]
-        bin_dir: PathBuf,
-        /// Specific binary names to roll back (defaults to all `*.prev` backups in `--bin-dir`).
-        #[arg(long = "binary")]
-        binaries: Vec<String>,
-        /// Preview rollback without mutating files.
-        #[arg(long)]
-        dry_run: bool,
-        /// Print machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
-pub enum PluginCommand {
-    /// Add a plugin from a Git repo (URL, github:owner/repo, or owner/repo) or local path.
-    Add {
-        /// Git repo (URL, github:owner/repo, owner/repo) or local directory / plugin.toml path.
-        source: String,
-        /// Override the installed plugin name.
-        #[arg(long)]
-        name: Option<String>,
-        /// Skip interactive capability confirmation prompt.
-        #[arg(short = 'y', long)]
-        yes: bool,
-    },
-    /// Remove a plugin from config.toml and the local plugin data directory.
-    Remove {
-        /// Installed or configured plugin name.
-        name: String,
-    },
-    /// Update one or all git-installed plugins and re-validate manifests.
-    Update {
-        /// Plugin name (updates all git-installed plugins when omitted).
-        name: Option<String>,
-    },
-    /// List installed and configured plugins.
-    List {
-        /// Print machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Report `[setup]` readiness (`ready`, `needs_binary`, `outdated`, `needs_auth`, `needs_secret`, `error`).
-    Status {
-        /// Optional plugin ID or path (checks all discovered plugins when omitted).
-        target: Option<String>,
-        /// Print machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Inspect or complete declarative `[setup]` steps (binaries, auth, secrets) for a plugin.
-    Setup(PluginSetupCliArgs),
-    /// Reconcile [plugins.*] git sources in config.toml with the local plugin cache.
-    Sync {
-        /// Skip confirmation prompts for newly cloned plugins.
-        #[arg(short = 'y', long)]
-        yes: bool,
-    },
-    /// Scaffold a minimal working starter plugin (plugin.toml, run.sh, SKILL.md).
-    Init {
-        /// Plugin name (alphanumeric, '-' or '_').
-        name: String,
-        /// Target directory to create (defaults to ./<name>).
-        #[arg(long)]
-        dir: Option<PathBuf>,
-    },
-    /// Run one plugin tool call against an ephemeral temporary Store.
-    Test {
-        /// Installed plugin name or local plugin directory path.
-        target: String,
-        /// Tool name declared in plugin.toml.
-        tool: String,
-        /// JSON object arguments for the tool call.
-        #[arg(default_value = "{}")]
-        args: String,
-    },
-    /// Print the canonical JSON Schema for external plugin manifests and wire messages.
-    Schema,
-    /// Validate plugin.toml manifests, cross-plugin contracts (Agent + Store), and optional live tool schemas.
-    Check {
-        /// Installed plugin name or local plugin directory / plugin.toml path.
-        target: Option<String>,
-        /// Check all workspace (`plugins/`) and configured plugins (default when outside a single plugin dir).
-        #[arg(long)]
-        all: bool,
-        /// Spawn runnable plugin binaries to verify live `tools/list` schema & door parity.
-        #[arg(long)]
-        live: bool,
-        /// Treat contract warnings (dangling `on`, orphan `emits`, orphan/dangling/incomplete state keys) as errors.
-        #[arg(long)]
-        strict: bool,
-        /// Optional entity scope filter (`all`, `agent`, or `store`).
-        #[arg(long, default_value = "all")]
-        scope: String,
-        /// Print machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Enable a plugin or `[[groups]]` group in config.toml with contract impact preflight.
-    Enable {
-        /// Plugin or group name (e.g. `safe_shell`, `wake_router`).
-        name: String,
-        /// Optional entity scope (`agent` or `store`); auto-detected when unambiguous.
-        #[arg(long)]
-        scope: Option<String>,
-        /// Also enable connected required/paired groups in the same scope atomically.
-        #[arg(long = "with-connected", visible_alias = "cascade")]
-        with_connected: bool,
-        /// Apply even when contract preflight reports warnings or broken dependencies.
-        #[arg(short = 'y', long, visible_alias = "force")]
-        yes: bool,
-        /// Print simulated contract impact without writing config.toml.
-        #[arg(long = "dry-run")]
-        dry_run: bool,
-        /// Print machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Disable a plugin or `[[groups]]` group in config.toml with contract impact preflight.
-    Disable {
-        /// Plugin or group name (e.g. `safe_shell`, `wake_router`).
-        name: String,
-        /// Optional entity scope (`agent` or `store`); auto-detected when unambiguous.
-        #[arg(long)]
-        scope: Option<String>,
-        /// Also disable the transitive connected group of dependent plugins in the same scope atomically.
-        #[arg(long = "with-connected", visible_alias = "cascade")]
-        with_connected: bool,
-        /// Apply even when contract preflight reports warnings or broken dependencies.
-        #[arg(short = 'y', long, visible_alias = "force")]
-        yes: bool,
-        /// Print simulated contract impact without writing config.toml.
-        #[arg(long = "dry-run")]
-        dry_run: bool,
-        /// Print machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Synchronize `[[tools]]` parameters and door metadata in plugin.toml from live plugin metadata.
-    SyncManifest {
-        /// Installed plugin name or local plugin directory / plugin.toml path.
-        target: Option<String>,
-        /// Sync all runnable workspace (`plugins/`) and configured plugins.
-        #[arg(long)]
-        all: bool,
-    },
-    /// Package and export shareable plugins, skills, .tmux layouts, themes, widgets, sessions, or sanitized configs.
-    Share {
-        /// Plugin name, local plugin dir, SKILL.md, .tmux layout, .css theme, or widget asset.
-        target: Option<String>,
-        /// Output directory or .tar.gz archive path (defaults to <name>-bundle.tar.gz).
-        #[arg(short = 'o', long)]
-        out: Option<PathBuf>,
-        /// Export a redacted Store session/thread and linked artifacts into the bundle.
-        #[arg(long)]
-        session: Option<String>,
-        /// Store SQLite path for --session export (defaults to [store].path in config.toml).
-        #[arg(long)]
-        store: Option<PathBuf>,
-        /// Include a secret-redacted config.toml snippet in the bundle.
-        #[arg(long)]
-        config_snippet: bool,
-        /// Print machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Manage external plugin repositories in `registry.toml`.
-    Registry {
-        #[command(subcommand)]
-        command: RegistryCommand,
-    },
-    /// Sweep manifests, registry entries, and MethodSpecs against `core::rpc` v1 and emit patches/issues.
-    Compat {
-        /// Installed plugin name or local plugin directory / plugin.toml path.
-        target: Option<String>,
-        /// Check all workspace (`plugins/`) and configured plugins.
-        #[arg(long)]
-        all: bool,
-        /// Check entries listed in a `registry.toml` file (also auto-included by `--all` when present).
-        #[arg(long, value_name = "PATH")]
-        registry: Option<PathBuf>,
-        /// Clone remote Git entries from `registry.toml` into an ephemeral temp dir during sweep.
-        #[arg(long)]
-        fetch: bool,
-        /// Spawn runnable plugin binaries to verify live `tools/list` schema & door parity.
-        #[arg(long)]
-        live: bool,
-        /// Explicit baseline protocol schema JSON path (defaults to `core/tests/rpc_schema_v1.json`).
-        #[arg(long = "baseline-schema")]
-        baseline_schema: Option<PathBuf>,
-        /// Emit deterministic unified-diff auto-fix `.patch` files into this directory (dry-run).
-        #[arg(long = "emit-patch")]
-        emit_patch: Option<PathBuf>,
-        /// Apply deterministic mechanical fixes directly to local `plugin.toml` files (TwoWay local edit only).
-        #[arg(long)]
-        apply: bool,
-        /// Emit structured `.issue.json` and `.issue.md` payloads into this directory (never auto-files externally).
-        #[arg(long = "emit-issues")]
-        emit_issues: Option<PathBuf>,
-        /// Print machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
-    },
-}
-
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum RegistryCommand {
     /// Register or update an external plugin entry in `registry.toml`.
@@ -498,13 +402,8 @@ impl Default for EngineCommand {
     }
 }
 
-#[derive(Parser, Debug, Clone, PartialEq, Eq)]
-#[command(
-    name = "imp",
-    version = build_version(),
-    about = "Impromptu open-source CLI and agent runtime built over core + plugins."
-)]
-pub struct AgentCliWith<C: Subcommand> {
+#[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
+struct AgentCliInner<C: Subcommand> {
     #[command(flatten)]
     pub opts: EngineOpts,
     #[arg(long, global = true)]
@@ -518,6 +417,106 @@ pub struct AgentCliWith<C: Subcommand> {
     #[command(subcommand)]
     pub command: Option<C>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentCliWith<C: Subcommand> {
+    pub opts: EngineOpts,
+    pub model: Option<String>,
+    pub context_tokens: Option<usize>,
+    pub role: Option<String>,
+    pub resume: Option<String>,
+    pub command: Option<C>,
+}
+
+fn non_ui_store_arg() -> clap::Arg {
+    clap::Arg::new("store")
+        .long("store")
+        .global(true)
+        .value_name("PATH")
+        .value_parser(clap::value_parser!(PathBuf))
+}
+
+/// Attaches global `--store <PATH>` to every subcommand except `ui` (which defines repeatable
+/// `--store <ID=URL>` for static Store endpoints) and to `ui`'s own nested subcommands (`state`,
+/// `tools`, `check`, `init-widget`).
+pub fn augment_non_ui_global_store(cmd: clap::Command) -> clap::Command {
+    cmd.mut_subcommands(|sub| {
+        if sub.get_name() == "ui" {
+            sub.mut_subcommands(|nested| nested.arg(non_ui_store_arg()))
+        } else {
+            sub.arg(non_ui_store_arg())
+        }
+    })
+}
+
+/// Copies a subcommand-level `--store <PATH>` into `opts.store` when root `--store` was omitted.
+pub fn apply_subcommand_store(opts: &mut EngineOpts, matches: &clap::ArgMatches) {
+    let mut cur = matches;
+    while let Some((name, sub)) = cur.subcommand() {
+        if name == "ui" {
+            if opts.store.is_none() {
+                if let Ok(ui_args) = <UiCliArgs as clap::FromArgMatches>::from_arg_matches(sub) {
+                    if let Some(path) = ui_args.legacy_store_path() {
+                        opts.store = Some(path.to_path_buf());
+                    }
+                }
+            }
+        } else if let Ok(Some(p)) = sub.try_get_one::<PathBuf>("store") {
+            if opts.store.is_none() {
+                opts.store = Some(p.clone());
+            }
+        }
+        cur = sub;
+    }
+}
+
+impl<C: Subcommand> clap::Args for AgentCliWith<C> {
+    fn augment_args(cmd: clap::Command) -> clap::Command {
+        augment_non_ui_global_store(AgentCliInner::<C>::augment_args(cmd))
+    }
+
+    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
+        augment_non_ui_global_store(AgentCliInner::<C>::augment_args_for_update(cmd))
+    }
+}
+
+impl<C: Subcommand> clap::FromArgMatches for AgentCliWith<C> {
+    fn from_arg_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
+        let mut inner = AgentCliInner::<C>::from_arg_matches(matches)?;
+        apply_subcommand_store(&mut inner.opts, matches);
+        Ok(Self {
+            opts: inner.opts,
+            model: inner.model,
+            context_tokens: inner.context_tokens,
+            role: inner.role,
+            resume: inner.resume,
+            command: inner.command,
+        })
+    }
+
+    fn update_from_arg_matches(&mut self, matches: &clap::ArgMatches) -> Result<(), clap::Error> {
+        *self = Self::from_arg_matches(matches)?;
+        Ok(())
+    }
+}
+
+impl<C: Subcommand> clap::CommandFactory for AgentCliWith<C> {
+    fn command() -> clap::Command {
+        let cmd = clap::Command::new("imp")
+            .version(build_version())
+            .about("Impromptu open-source CLI and agent runtime built over core + plugins.");
+        <Self as clap::Args>::augment_args(cmd)
+    }
+
+    fn command_for_update() -> clap::Command {
+        let cmd = clap::Command::new("imp")
+            .version(build_version())
+            .about("Impromptu open-source CLI and agent runtime built over core + plugins.");
+        <Self as clap::Args>::augment_args_for_update(cmd)
+    }
+}
+
+impl<C: Subcommand> clap::Parser for AgentCliWith<C> {}
 
 pub type AgentCli = AgentCliWith<EngineCommand>;
 
@@ -537,17 +536,31 @@ impl<C: Subcommand> AgentCliWith<C> {
 }
 
 pub fn is_headless(cmd: &EngineCommand, fmt: OutputFormat) -> bool {
+    if fmt != OutputFormat::Text {
+        return true;
+    }
+    #[cfg(feature = "pkg-flywheel")]
+    if matches!(cmd, EngineCommand::Flywheel { .. }) {
+        return true;
+    }
     matches!(
         cmd,
         EngineCommand::Emit { stdio: true, .. }
             | EngineCommand::Serve { .. }
-            | EngineCommand::Store { .. }
+            | EngineCommand::Up(_)
+            | EngineCommand::State(_)
+            | EngineCommand::Store(_)
+            | EngineCommand::Agent(_)
+            | EngineCommand::Pkg { .. }
+            | EngineCommand::Install(_)
+            | EngineCommand::Uninstall(_)
+            | EngineCommand::Init(_)
+            | EngineCommand::Status(_)
             | EngineCommand::Setup { .. }
             | EngineCommand::Pair(_)
             | EngineCommand::Secret { .. }
             | EngineCommand::Doctor(_)
-            | EngineCommand::Flywheel { .. }
-    ) || fmt != OutputFormat::Text
+    )
 }
 
 pub fn is_remote_only_emit(cmd: &EngineCommand) -> bool {
@@ -576,20 +589,63 @@ pub async fn dispatch_cli_command(
     ui: Option<&dyn crate::UiBackend>,
 ) -> Option<Result<(), String>> {
     match cli.command.as_ref()? {
-        EngineCommand::Store { listen, backend, database_url, scope } => Some(
-            crate::builtins::run_store_server_with_opts(crate::builtins::StoreServerCliOpts {
-                listen: listen.as_deref(),
-                backend: backend.as_deref(),
-                database_url: database_url.as_deref(),
-                scope: scope.as_deref(),
-                config_path: cli.opts.config.as_deref(),
-            })
-            .await,
+        #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
+        EngineCommand::Up(args) => Some(
+            match crate::supervise::SuperviseRunner::from_args(
+                args,
+                cli.opts.config.as_deref(),
+                cli.opts.store.as_deref(),
+                cli.opts.output_format,
+            ) {
+                Ok(runner) => runner.run().await,
+                Err(e) => Err(e),
+            },
         ),
-        EngineCommand::Plugin { command } => {
+        #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm")))]
+        EngineCommand::Up(_) => Some(Err(emit_missing_provider(
+            "up",
+            "contract:store@1",
+            "pkg-store, pkg-store-http, pkg-postgres-store, pkg-services, pkg-swarm",
+            cli.opts.output_format,
+        ))),
+        #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
+        EngineCommand::State(args) => {
+            if let Some(ref sub) = args.command {
+                return Some(
+                    crate::state_migrate::run_state_subcommand(sub, args, &cli.opts).await,
+                );
+            }
+            Some(crate::store_server::run_store_server_with_opts(args.as_cli_opts(&cli.opts)).await)
+        }
+        #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm")))]
+        EngineCommand::State(_) => Some(Err(emit_missing_provider(
+            "state",
+            "contract:store@1",
+            "pkg-store, pkg-store-http, pkg-postgres-store, pkg-services, pkg-swarm",
+            cli.opts.output_format,
+        ))),
+        #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
+        EngineCommand::Store(args) => {
+            if let Some(ref sub) = args.command {
+                return Some(match sub {
+                    crate::store_cli::StoreSubcommand::Seed(ref seed) => {
+                        crate::store_cli::run_store_seed_command(seed.as_ref(), args, &cli.opts).await
+                    }
+                });
+            }
+            Some(crate::store_server::run_store_server_with_opts(args.as_cli_opts(&cli.opts)).await)
+        }
+        #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm")))]
+        EngineCommand::Store(_) => Some(Err(emit_missing_provider(
+            "store",
+            "contract:store@1",
+            "pkg-store, pkg-store-http, pkg-postgres-store, pkg-services, pkg-swarm",
+            cli.opts.output_format,
+        ))),
+        EngineCommand::Pkg { command } => {
             let extra_rpc = ui.map(crate::UiBackend::rpc_contract_methods).unwrap_or_default();
             Some(
-                plugin::run_plugin_command(
+                pkg::run_pkg_command(
                     command,
                     cli.opts.config.as_deref(),
                     cli.opts.output_format,
@@ -598,11 +654,49 @@ pub async fn dispatch_cli_command(
                 .await,
             )
         }
+        EngineCommand::Install(args) => {
+            Some(pkg::run_install_command(args, cli.opts.config.as_deref(), cli.opts.output_format).await)
+        }
+        EngineCommand::Uninstall(args) => {
+            Some(pkg::run_uninstall_command(args, cli.opts.config.as_deref(), cli.opts.output_format).await)
+        }
+        EngineCommand::Init(args) => Some(
+            pkg::run_imp_init_command(
+                args,
+                cli.opts.config.as_deref(),
+                cli.opts.store.as_deref(),
+                cli.opts.principal.as_deref(),
+                cli.opts.output_format,
+                ui,
+            )
+            .await,
+        ),
+        EngineCommand::Status(args) => {
+            Some(pkg::run_status_command(args, cli.opts.config.as_deref(), cli.opts.output_format))
+        }
+        #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
+        EngineCommand::Agent(args) => Some(
+            crate::agent_cli::run_agent_cli(args.as_cli_opts(&cli.opts, cli.role.as_deref()))
+                .await,
+        ),
+        #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn")))]
+        EngineCommand::Agent(_) => Some(Err(emit_missing_provider(
+            "agent",
+            "contract:agent_runtime@1",
+            "pkg-agents, pkg-store, pkg-store-http, pkg-postgres-store, pkg-services, pkg-swarm, pkg-turn",
+            cli.opts.output_format,
+        ))),
         EngineCommand::Ui(ui_args) => match ui_args.command.as_ref() {
-            Some(command) => Some(
+            Some(command) => {
+                if ui_args.has_static_flags() {
+                    return Some(Err(
+                        "static imp ui flags cannot be combined with ui subcommands".into(),
+                    ));
+                }
+                Some(
                 match ui::run_ui_command_async(
                     command,
-                    cli.opts.store.as_deref(),
+                    cli.opts.store.as_deref().or_else(|| ui_args.legacy_store_path()),
                     cli.opts.config.as_deref(),
                     cli.opts.output_format,
                 )
@@ -624,12 +718,38 @@ pub async fn dispatch_cli_command(
                         std::process::exit(e.exit_code.max(1));
                     }
                 },
-            ),
+            )
+            }
+            None if ui_args.is_static_mode() => {
+                if cli.opts.store.is_some() || !cli.opts.stores.is_empty() {
+                    return Some(Err(
+                        "root --store / --stores cannot be combined with static imp ui; use ui --store <ID=URL>"
+                            .into(),
+                    ));
+                }
+                let has_br = cli.resume.is_some() || cli.opts.fork.is_some();
+                let plan = match crate::resolve_static_ui_plan(
+                    ui_args,
+                    cli.opts.output_format,
+                    has_br,
+                ) {
+                    Ok(p) => p,
+                    Err(e) => return Some(Err(e)),
+                };
+                match ui {
+                    Some(backend) => Some(backend.run_static_subcommand(plan).await),
+                    None => Some(Err(
+                        "UI backend is not attached; attach a UiBackend via Agent::with_ui(...)"
+                            .to_string(),
+                    )),
+                }
+            }
             None => None,
         },
-        EngineCommand::Setup { command } => Some(
-            setup::run_setup_command(
-                command,
+        #[cfg(all(feature = "pkg-store", feature = "pkg-store-http"))]
+        EngineCommand::Setup(args) => Some(
+            setup::run_setup_args(
+                args,
                 cli.opts.config.as_deref(),
                 cli.opts.store.as_deref(),
                 cli.opts.principal.as_deref(),
@@ -638,32 +758,99 @@ pub async fn dispatch_cli_command(
             )
             .await,
         ),
-        EngineCommand::Pair(args) => Some(pair::run_pair_command(
-            args,
-            cli.opts.config.as_deref(),
-            cli.opts.store.as_deref(),
-            cli.opts.principal.as_deref(),
+        #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http")))]
+        EngineCommand::Setup(_) => Some(Err(emit_missing_provider(
+            "setup",
+            "contract:store@1",
+            "pkg-store, pkg-store-http",
             cli.opts.output_format,
-            ui,
-        )),
+        ))),
+        #[cfg(all(feature = "pkg-store", feature = "pkg-store-http"))]
+        EngineCommand::Pair(args) => Some(
+            match pair::run_pair_command_typed_async(
+                args,
+                cli.opts.config.as_deref(),
+                cli.opts.store.as_deref(),
+                cli.opts.principal.as_deref(),
+                cli.opts.output_format,
+                ui,
+            )
+            .await
+            {
+                Ok(()) => Ok(()),
+                Err(e) if e.exit_code <= 1 && !e.as_json => {
+                    if e.code == "E_PAIR_FAILED" {
+                        Err(e.message)
+                    } else {
+                        Err(format!("[{}] {}", e.code, e.message))
+                    }
+                }
+                Err(e) => {
+                    use std::io::Write;
+                    if e.as_json {
+                        if let Ok(s) = serde_json::to_string_pretty(&e.body) {
+                            println!("{s}");
+                        }
+                    } else {
+                        eprintln!("Error: [{}] {}", e.code, e.message);
+                    }
+                    let _ = std::io::stdout().flush();
+                    let _ = std::io::stderr().flush();
+                    std::process::exit(e.exit_code.max(1));
+                }
+            },
+        ),
+        #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http")))]
+        EngineCommand::Pair(_) => Some(Err(emit_missing_provider(
+            "pair",
+            "contract:store@1",
+            "pkg-store, pkg-store-http",
+            cli.opts.output_format,
+        ))),
+        #[cfg(all(feature = "pkg-services", feature = "pkg-turn"))]
         EngineCommand::Secret { command } => Some(secret::run_secret_command(
             command,
             cli.opts.config.as_deref(),
             cli.opts.output_format,
         )),
+        #[cfg(not(all(feature = "pkg-services", feature = "pkg-turn")))]
+        EngineCommand::Secret(_) => Some(Err(emit_missing_provider(
+            "secret",
+            "contract:agent_runtime@1",
+            "pkg-services, pkg-turn",
+            cli.opts.output_format,
+        ))),
+        #[cfg(all(feature = "pkg-services", feature = "pkg-turn"))]
         EngineCommand::Doctor(args) => Some(secret::run_doctor_command(
             args,
             cli.opts.config.as_deref(),
             cli.opts.output_format,
         )),
+        #[cfg(not(all(feature = "pkg-services", feature = "pkg-turn")))]
+        EngineCommand::Doctor(_) => Some(Err(emit_missing_provider(
+            "doctor",
+            "contract:agent_runtime@1",
+            "pkg-services, pkg-turn",
+            cli.opts.output_format,
+        ))),
+        #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
         EngineCommand::Upgrade { command } => Some(
             upgrade::run_upgrade_command(
                 command,
                 cli.opts.config.as_deref(),
+                cli.opts.store.as_deref(),
                 cli.opts.output_format,
             )
             .await,
         ),
+        #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm")))]
+        EngineCommand::Upgrade(_) => Some(Err(emit_missing_provider(
+            "upgrade",
+            "contract:store@1",
+            "pkg-store, pkg-store-http, pkg-postgres-store, pkg-services, pkg-swarm",
+            cli.opts.output_format,
+        ))),
+        #[cfg(feature = "pkg-flywheel")]
         EngineCommand::Flywheel { args } => Some(
             crate::builtins::run_flywheel_cli(args, cli.opts.output_format == OutputFormat::Json)
                 .await,

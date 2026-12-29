@@ -11,7 +11,8 @@ workspace and compiles strictly against `@imp/theme`, `@imp/core`, and
 - `mobile/tsconfig.json` — strict ES2022 config extending `tsconfig.base.json`.
 - `mobile/src/discovery.ts` — URL normalization, host/TLS/Tailscale
   classification, `/.well-known/impromptu` -> `/api/hello` -> `/readyz`
-  discovery, and `[1, 1]` protocol-skew checks.
+  discovery (including single-hop same-origin `StaticUiHost` `role: "ui"` ->
+  `/stores/<id>` resolution), and `[1, 2]` protocol-skew checks.
 - `mobile/src/pairing.ts` — dual-format `impromptu://pair?v=1&...` and unified
   `https://.../pair#code=...` validation, 8-character Crockford Base32 code
   normalization, mandatory origin-confirmation model, and typed pairing error
@@ -31,12 +32,14 @@ workspace and compiles strictly against `@imp/theme`, `@imp/core`, and
 - `mobile/src/app.ts`, `mobile/src/main.ts`, `mobile/src/zone_a.css` — Light-DOM
   companion shell UI using `@imp/components`, semantic `--imp-*` tokens,
   `env(safe-area-inset-*)`, and `>= 44px` touch targets (zero bespoke demo UI).
-- `mobile/rust/` — standalone Cargo crate (`impromptu_mobile`, staticlib + CLI
-  `imp-mobile-demo`) embedding canonical `impromptu_store` + `impromptu_ui` with
-  in-process plugins, the compact Sudoku `demo.sqlite` seeder, writable
-  `Application Support/demo/store.db` lifecycle + one-tap reset, C-FFI bridge
-  (`include/impromptu_mobile.h`), and fail-closed `ui-bundle-manifest.json`
-  verifier/signer.
+- `mobile/rust/` — standalone Cargo crate (`impromptu_mobile`, zero-plugin
+  production staticlib `default = []` implementing the fail-closed
+  `ui-bundle-manifest.json` verifier/signer, Tier-1 `imp.view@1` fallback
+  resolver, and C-FFI bridge `include/impromptu_mobile.h` per
+  `specs/packages.md` `FB-8`; plus opt-in `--features demo` + CLI
+  `imp-mobile-demo` embedding `impromptu_store` + `impromptu_ui`, the Sudoku
+  `demo.sqlite` seeder, and writable `Application Support/demo/store.db`
+  lifecycle + one-tap reset).
 - `mobile/scripts/build.sh` — compiles `mobile/src/` into gitignored
   `mobile/dist/`.
 - `mobile/scripts/sync_web.sh` — deterministically stages gitignored
@@ -44,7 +47,8 @@ workspace and compiles strictly against `@imp/theme`, `@imp/core`, and
   SHA-256-verified `assets/<sha16>/ui/*`, built-in plugin `dist/` bundles,
   `sync_manifest.json`, and `ui/dist/shell.html`).
 - `mobile/scripts/sync_bundle.sh` — single deterministic sync command packing
-  the full Impromptu Web UI (`ui/` + `plugins/*/ui/{*.css,layouts/*.json,dist/*}`)
+  the full Impromptu Web UI (`ui/` +
+  `packages/*/ui/{*.css,*.view.json,layouts/*.json,views/*.view.json,dist/*}`)
   with `ui-bundle-manifest.json`, syncing `mobile/www/`, and generating +
   verifying the canonical Sudoku `demo.sqlite` into gitignored `bundle/` under
   `mobile/` (optional in-place Ed25519 signing using
@@ -67,12 +71,21 @@ workspace and compiles strictly against `@imp/theme`, `@imp/core`, and
   until `mobile/android/gradlew` lands [planned]).
 - `mobile/tests/` — deterministic unit tests, toolchain/release checks, and
   headless mobile viewport checks.
-- Native iOS host (`mobile/ios/`) consumes `mobile/www/`, `impZoneA`,
+- Native iOS host (`mobile/ios/`) consumes `mobile/www/`, `impZoneA`
+  (including `instance.setPushMode` and exact `pairing_id` deep links),
   `UIBundleManager` (atomic `Application Support/ui-bundles/` hot-reload with 5s
-  boot handshake + instant rollback), and `EmbeddedDemoServer` (serving the full
-  Impromptu Web UI against the seeded `demo.sqlite` over isolated loopback;
-  requires Xcode 27+ / iOS 27+ SDK for builds and TestFlight archives; minimum
-  deployment target iOS 17.5).
+  boot handshake + instant rollback), `BackgroundEngineController` (APNs
+  registration + 30-day relay rotation, silent `content-available` pushes,
+  `BGAppRefreshTask` delta pre-warm, `BGProcessingTask` signed UI-bundle stage
+  checks, per-`pairing_id` App Group delta cache, lock-safe outbox flush via
+  `beginBackgroundTask` + background `URLSession`, and Live Activity APNs
+  push-to-update), the lightweight `ImpromptuNotificationService` extension
+  (`mobile/ios/NotificationService/`, linking only `ImpromptuIOSCore` for RFC
+  9180 HPKE E2EE decryption, BFU fallback, and bounded `wake` delta pulls), and
+  `EmbeddedDemoServer` (serving the full Impromptu Web UI against the seeded
+  `demo.sqlite` over isolated loopback with push/background capabilities
+  withheld; requires Xcode 27+ / iOS 27+ SDK for builds and TestFlight archives;
+  minimum deployment target iOS 17.5).
 
 ## Build, Stage & Test
 
@@ -120,19 +133,24 @@ node --experimental-strip-types --no-warnings mobile/tests/zone_a.test.ts
    **Retry** / **Cancel** card and wipes it on cancel, host/code edit, or
    expiry. If `auth_modes` omits `device_pair`, Zone A blocks pairing
    confirmation and explains how to enable `[ui].device_auth = true`.
-3. **Sessions, SSE & background resume:** after `POST /api/auth/pair/exchange`,
-   native iOS stores the rotating device tokens in Keychain (never in WebView
-   storage) and exchanges the access token at `POST /api/auth/session` for an
-   `HttpOnly; SameSite=Lax` `imp_ui_session` cookie (`; Secure` on HTTPS,
-   `100.64.0.0/10`, `*.ts.net`, and dotted public hosts; omitted only on
-   loopback, RFC 1918 / link-local / IPv6 ULA, `*.local`, `*.localhost`, and
-   unqualified single-label LAN hosts such as `http://macbook:7700`). Because
-   browser `EventSource` cannot send custom `Authorization` headers, Zone B
-   authenticates live SSE (`/api/events` and `/api/agents/events`) with that
-   cookie, resumes `/api/events` with `since_seq` / `Last-Event-ID` (and
-   `/api/agents/sessions/{id}/events` with `after_seq`) after iOS foreground
-   refresh, and closes live SSE streams immediately when the device is revoked
-   in **Settings -> Paired Devices** (or via **Disconnect & Revoke** in iOS).
+3. **Sessions, SSE & background resume:** after `POST /api/auth/pair/exchange`
+   (or `POST /stores/<id>/api/auth/pair/exchange` behind default `StaticUiHost`
+   same-origin store proxying), native iOS stores the rotating device tokens in
+   Keychain (never in WebView storage) and exchanges the access token at
+   `POST <storeMount>/api/auth/session` for an `HttpOnly; SameSite=Lax`
+   `imp_ui_session` cookie (scoped to `Path=<base_path>/stores/<id>/` on
+   `StaticUiHost`; `; Secure` on HTTPS, `100.64.0.0/10`, `*.ts.net`, and dotted
+   public hosts; omitted only on loopback, RFC 1918 / link-local / IPv6 ULA,
+   `*.local`, `*.localhost`, and unqualified single-label LAN hosts such as
+   `http://macbook:7700`). Because browser `EventSource` cannot send custom
+   `Authorization` headers, Zone B authenticates Direct-Store SSE
+   (`/stores/<id>/api/v1/events` or `/api/v1/events`, plus legacy `/api/events`)
+   with that cookie, resumes via `Last-Event-ID` / `since_seq` after iOS
+   foreground refresh, and closes live SSE streams immediately when the device
+   is revoked in **Settings -> Paired Devices** (or via **Disconnect & Revoke**
+   in iOS). Native feedback, outbox flush, and push sync likewise route directly
+   to `<storeMount>/api/v1/{commit,blobs,query,ops/{id}}` and
+   `<storeMount>/api/push/{subscriptions/{id},delta}` on Direct-Store hosts.
 4. **Connected-Mode updates vs. Offline Demo OTA:**
    - **Connected Mode (Zone B)** loads and hot-reloads UI assets directly from
      the paired host via `/api/version`, SSE `frontend_reload`, `/shell.html`,
@@ -146,10 +164,28 @@ node --experimental-strip-types --no-warnings mobile/tests/zone_a.test.ts
      `mobile/scripts/publish_ota_bundle.sh` hosted behind your reverse proxy at
      `<host>/ui-bundle/ui-bundle-manifest.json`), with atomic swap and instant
      rollback to the app-bundled UI.
+5. **Native iOS background updates & push (opt-in):**
+   - Enable `[ui.push].enabled = true` and add your relay base URL (default
+     `https://push.impromptu.suo.is`, overridable in `Config/Local.xcconfig` or
+     `IMP_PUSH_RELAY_URL`) to `[ui.push].allowed_relays` on the host.
+   - Each `pairing_id` stores its own P-256 HPKE keypair, 128-bit `sender_tag`,
+     `relay_token`, `revoke_secret`, and optional relay-sealed Live Activity
+     token in the shared App Group Keychain (`group.is.suo.impromptu`,
+     overridable via `IMP_APP_GROUP_IDENTIFIER`,
+     `AfterFirstUnlockThisDeviceOnly`). **Disconnect & Revoke** cancels the
+     pairing's background `URLSession`, wipes its App Group deltas, outbox,
+     badge count, and Keychain keys, and calls
+     `DELETE /api/push/subscriptions/{device_id}` plus `POST /v1/revoke`.
+   - `mobile/ios/scripts/archive_testflight.sh` and `bootstrap_testflight.sh`
+     manage both `<bundle_id>.LiveActivity` and
+     `<bundle_id>.NotificationService` child Bundle IDs and verify
+     `UIBackgroundModes` (`remote-notification`, `fetch`, `processing`),
+     `BGTaskSchedulerPermittedIdentifiers`, `IMPAppGroupIdentifier`, and
+     `IMPPushRelayURL` parity in the archived `.xcarchive`.
 
 ## iOS TestFlight & Live UI Hot-Reload CI
 
-- **UI-only pushes (`ui/**`, `plugins/*/{ui,assets,plugin.toml}`):**
+- **UI-only pushes (`ui/**`, `packages/*/{ui,assets,plugin.toml}`):**
   `.github/workflows/ui-bundle.yml` builds the exact Impromptu Web UI,
   Ed25519-signs `ui-bundle-manifest.json` with `min_app_version` pinned to the
   latest native iOS release, verifies the pack fail-closed with
@@ -163,7 +199,7 @@ node --experimental-strip-types --no-warnings mobile/tests/zone_a.test.ts
   rollback to the app-bundled UI and one-tap **Pin / Reset to Bundled UI**—no
   TestFlight rebuild required.
 - **Native / Store / server pushes (`mobile/ios/**`, `mobile/rust/**`,
-  `mobile/src/**`, `store/**`, `plugins/store/src/**`, `ui/src/**`):**
+  `mobile/src/**`, `store/**`, `packages/store/src/**`, `ui/src/**`):**
   `.github/workflows/ios.yml` cross-compiles `libimpromptu_mobile.a`, embeds the
   fresh `ui-bundle/` + Sudoku `demo.sqlite`, archives, and uploads to
   TestFlight, while `.github/workflows/ui-bundle.yml` advances `min_app_version`
