@@ -3049,50 +3049,102 @@ mod cancel_tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn cancelling_after_child_exit_aborts_pipe_drain_promptly() {
+        struct HolderCleanup {
+            pid_file: PathBuf,
+            cancel: CancellationToken,
+        }
+        impl Drop for HolderCleanup {
+            fn drop(&mut self) {
+                self.cancel.cancel();
+                if let Some(pid) = fs::read_to_string(&self.pid_file)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .filter(|&p| p > 1)
+                {
+                    let _ = Command::new("kill")
+                        .args(["-9", &pid.to_string()])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
+            }
+        }
+
         let dir = TempDir::new().unwrap();
         let started_marker = dir.path().join("child_exited");
         let pipe_holder = dir.path().join("pipe-holder");
-        // Spawn a detached background subshell that inherits stdout (blocking EOF on the pipe
-        // drain even after the direct child exits) and writes a marker once spawned.
-        // `setsid` moves the grandchild out of the probe's process group only to simulate a
-        // post-exit drain stall; we capture its PID so the test cleans it up deterministically.
+        let child_pid_file = dir.path().join("child.pid");
         let holder_pid_file = dir.path().join("holder.pid");
+        let cancel = CancellationToken::new();
+        // Declared after `dir` (drops before `TempDir` removes `holder.pid`) and before
+        // `spawn_blocking` so any panic or timeout always kills the detached `sleep 30`.
+        let _cleanup = HolderCleanup { pid_file: holder_pid_file.clone(), cancel: cancel.clone() };
+
+        // Spawn a detached background grandchild that inherits stdout/stderr (blocking EOF on
+        // the pipe drain even after the direct child exits). The grandchild publishes its PID
+        // atomically *after* `setsid(2)` completes, and the outer script waits in a bounded
+        // loop for that file before writing `started_marker` and exiting, eliminating the
+        // `setsid(2)` vs `kill_group()` race.
         write_exec(
             &pipe_holder,
-            &format!(
-                "#!/bin/sh\nsetsid sleep 30 &\necho $! > \"{}\"\necho exited > \"{}\"\nexit 0\n",
-                holder_pid_file.display(),
-                started_marker.display()
-            ),
+            "#!/bin/sh\n\
+             set -eu\n\
+             holder_pid=\"$1\"\n\
+             child_pid=\"$2\"\n\
+             marker=\"$3\"\n\
+             echo \"$$\" > \"$child_pid.tmp\" && mv \"$child_pid.tmp\" \"$child_pid\"\n\
+             setsid /bin/sh -c 'echo \"$$\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\" && exec sleep 30' _ \"$holder_pid\" &\n\
+             i=0\n\
+             while [ ! -s \"$holder_pid\" ]; do\n\
+               i=$((i + 1))\n\
+               if [ \"$i\" -ge 300 ]; then\n\
+                 exit 1\n\
+               fi\n\
+               sleep 0.01\n\
+             done\n\
+             echo exited > \"$marker.tmp\" && mv \"$marker.tmp\" \"$marker\"\n\
+             exit 0\n",
         );
 
-        let cancel = CancellationToken::new();
         let cancel_bg = cancel.clone();
         let bin_bg = pipe_holder.clone();
+        let holder_arg = holder_pid_file.to_string_lossy().into_owned();
+        let child_arg = child_pid_file.to_string_lossy().into_owned();
+        let marker_arg = started_marker.to_string_lossy().into_owned();
         let jh = tokio::task::spawn_blocking(move || {
-            run_readonly_probe_with_cancel(
-                &bin_bg,
-                &[],
-                Duration::from_secs(3),
-                Some(&cancel_bg),
-            )
+            let args = [holder_arg.as_str(), child_arg.as_str(), marker_arg.as_str()];
+            run_readonly_probe_with_cancel(&bin_bg, &args, Duration::from_secs(10), Some(&cancel_bg))
         });
 
-        let wait_deadline = Instant::now() + Duration::from_secs(3);
-        let holder_pid = loop {
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        let (child_pid, holder_pid) = loop {
             if started_marker.exists() {
-                if let Some(p) = fs::read_to_string(&holder_pid_file)
+                let child = fs::read_to_string(&child_pid_file)
                     .ok()
                     .and_then(|s| s.trim().parse::<u32>().ok())
-                {
-                    break p;
+                    .filter(|&p| p > 1);
+                let holder = fs::read_to_string(&holder_pid_file)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .filter(|&p| p > 1);
+                if let (Some(c), Some(h)) = (child, holder) {
+                    break (c, h);
                 }
             }
-            assert!(Instant::now() < wait_deadline, "pipe holder script did not run");
+            assert!(!jh.is_finished(), "pipe holder probe finished before publishing detached PID");
+            assert!(Instant::now() < wait_deadline, "pipe holder script did not publish holder.pid");
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
-        // Give the direct child a tick to finish `try_wait` and enter `finish(...)` pipe drain.
-        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Wait until the direct child has exited and been reaped by `try_wait` so the probe is
+        // blocked in `finish(...)` pipe drain before cancellation.
+        while pid_alive(child_pid) {
+            assert!(Instant::now() < wait_deadline, "direct pipe holder child {child_pid} did not exit");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(pid_alive(holder_pid), "detached holder {holder_pid} should still hold pipes open");
+        assert!(!jh.is_finished(), "probe should still be draining pipes before cancel");
 
         let t0 = Instant::now();
         cancel.cancel();
@@ -3103,12 +3155,6 @@ mod cancel_tests {
         assert!(t0.elapsed() < Duration::from_millis(500));
         let err = res.expect_err("expected cancelled error during pipe drain");
         assert!(err.contains("cancelled"), "unexpected err: {err}");
-
-        let _ = Command::new("kill")
-            .args(["-9", &holder_pid.to_string()])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
     }
 
     #[cfg(unix)]
