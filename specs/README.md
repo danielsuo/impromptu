@@ -92,7 +92,7 @@ Backlog items inside roadmap specs use the following priority markers:
 | [`keyboard-shortcuts.md`](keyboard-shortcuts.md) | Keyboard-first Workbench, base/plugin shortcuts, and modular overrides. | 2026-12-23 |
 | [`multi-user.md`](multi-user.md) | Personal and shared Stores, multi-swarm routing, RBAC, and unified UI. | 2026-12-25 |
 | [`multiplayer-and-durable-turns.md`](multiplayer-and-durable-turns.md) | Option B Pure Store multiplayer side-chat, draft return, durable turns, context deltas, upward-cap RBAC/quorum, and widget presence. | 2026-12-27 |
-| [`packages.md`](packages.md) | Five-directory depth-1 star layout, six-slot package.toml and imp-bundle.toml v2 format, slot isolation, imp pkg/install DX, and W0-W5 unbundling. | 2026-12-27 |
+| [`packages.md`](packages.md) | Five-directory depth-1 star layout, six-slot package.toml and imp-bundle.toml format, slot isolation, imp pkg/install DX, and W0-W5 unbundling. | 2026-12-29 |
 | [`self-update-and-hot-reload.md`](self-update-and-hot-reload.md) | Unified update detection, opt-in prompts with defer-to-Settings, single-command supervision, zero-config bootstrap, isolated LKG self-rebuild, and durable-turn pause/stop/restart/rehydrate across UI, packages, and server processes. | 2026-12-27 |
 | [`tailscale.md`](tailscale.md) | Private Tailscale HTTPS setup, Rex UX analysis, and phone onboarding. | 2026-12-22 |
 | [`tasks.md`](tasks.md) | Unified recursive tasks plugin, provenance, nav tab, badge, and DAG. | 2026-12-23 |
@@ -117,7 +117,7 @@ Backlog items inside roadmap specs use the following priority markers:
 | [`brief.md`](brief.md) | Zero-token Brief projection, overlay actions, and narrative contract. | 2026-12-28 |
 | [`canonical-view-state.md`](canonical-view-state.md) | Read-only presents overlays, canonical protocol verbs, and bidirectional lifecycle-edge propagation across views. | 2026-12-29 |
 | [`computer-use.md`](computer-use.md) | Unified OOP computer-use plugin, backends, policy, and takeover UI. | 2026-12-25 |
-| [`cos.md`](cos.md) | Landed Chief of Staff bundle, policy baseline, and remaining WIP. | 2026-12-28 |
+| [`cos.md`](cos.md) | Landed Chief of Staff bundle, policy baseline, and remaining WIP. | 2026-12-29 |
 | [`flywheel-media.md`](flywheel-media.md) | Ingest external news, podcasts, talks, and launches into grounded, manually triaged GitHub issues. | 2026-12-22 |
 | [`flywheel.md`](flywheel.md) | Action-first desktop/mobile Flywheel UX, KPIs, controls, and audits. | 2026-12-24 |
 | [`instant-local-ui.md`](instant-local-ui.md) | End-to-end architecture, principles, hard budgets, Rex transfer matrix, M0–M3 roadmap, and permanent four-tier anti-regression/anti-drift ratchets for a zero-wait, local-feeling Impromptu UI across desktop, remote Tailscale, and mobile. | 2026-12-24 |

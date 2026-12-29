@@ -1,4 +1,4 @@
-//! Pure-Rust v2 package scaffolder (`imp pkg init`, `specs/packages.md` §§5.1, 5.6).
+//! Pure-Rust package scaffolder (`imp pkg init`, `specs/packages.md` §§5.1, 5.6).
 
 use super::codegen::generate_package_types;
 use super::verify::{default_ui_validator, validate_package_dir, ValidateOpts};
@@ -78,7 +78,7 @@ pub fn init_package(opts: &InitOpts) -> Result<InitReport, PkgError> {
          version = \"0.1.0\"\n\
          kind = \"package\"\n\
          namespace = \"{ns}\"\n\
-         description = \"Starter v2 Impromptu package for {name}.\"\n\
+         description = \"Starter Impromptu package for {name}.\"\n\
          license = \"Apache-2.0\"\n\
          min_imp_version = \"0.0.1\"\n"
     );

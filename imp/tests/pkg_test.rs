@@ -857,6 +857,20 @@ fn cli_parses_state_store_pkg_install_uninstall_init_status_and_end_to_end() {
         .output()
         .unwrap();
     assert!(out_init.status.success(), "imp pkg init failed: {}", String::from_utf8_lossy(&out_init.stderr));
+    let init_stdout = String::from_utf8_lossy(&out_init.stdout);
+    assert!(
+        init_stdout.contains("Initialized package 'smoke'") && !init_stdout.contains("v2 package"),
+        "unexpected `imp pkg init` output: {init_stdout}"
+    );
+    let init_manifest = fs::read_to_string(pkg_dir.join("package.toml")).unwrap();
+    assert!(
+        init_manifest.contains("schema_version = 2"),
+        "missing schema_version = 2:\n{init_manifest}"
+    );
+    assert!(
+        init_manifest.contains("description = \"Starter Impromptu package for smoke.\""),
+        "unexpected scaffolded description:\n{init_manifest}"
+    );
 
     let out_val = std::process::Command::new(&imp_bin)
         .args(["--config", cfg_file.to_str().unwrap(), "pkg", "validate", pkg_dir.to_str().unwrap(), "--strict"])
@@ -894,7 +908,7 @@ fn cli_parses_state_store_pkg_install_uninstall_init_status_and_end_to_end() {
         .unwrap();
     assert!(out_ver.status.success(), "imp pkg verify failed: {}", String::from_utf8_lossy(&out_ver.stderr));
 
-    // `imp pkg status <locked-v2-pkg> --json` matches `imp status <locked-v2-pkg> --json`.
+    // `imp pkg status <locked-pkg> --json` matches `imp status <locked-pkg> --json`.
     let out_top_st = std::process::Command::new(&imp_bin)
         .args(["--config", cfg_file.to_str().unwrap(), "status", "smoke", "--json"])
         .output()
@@ -1008,7 +1022,7 @@ async fn v1_imp_bundle_toml_and_legacy_kinds_fail_closed_with_empty_staging() {
     );
     assert_staging_empty();
 
-    // 2. Valid v2 package.toml paired with v1 schema_version or any removed v1 BundleKind.
+    // 2. Valid schema_version = 2 package.toml paired with v1 schema_version or any removed v1 BundleKind.
     let src = tmp.path().join("race_src");
     create_race_fixture(&src, "1.0.0");
     let parsed = parse_package_manifest_str(&fs::read_to_string(src.join("package.toml")).unwrap()).unwrap();
@@ -1154,6 +1168,11 @@ async fn adversarial_cycles_underscore_prefix_legacy_endpoint_and_missing_tier1_
     )
     .unwrap_err();
     assert_eq!(view_err.code, PkgErrorCode::SchemaInvalid);
+    let view_err_msg = view_err.to_string();
+    assert!(
+        view_err_msg.contains("package imp.view@1 specs") && !view_err_msg.contains("v2 imp.view@1"),
+        "unexpected rpc.endpoint error: {view_err_msg}"
+    );
 
     // 4. Control character in archive entry path fails E_PKG_ARCHIVE_UNSAFE.
     let bad_tar_gz = tmp.path().join("bad_ctrl.tar.gz");

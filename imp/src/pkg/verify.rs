@@ -397,12 +397,12 @@ impl UiManifestValidator for ImpUiManifestValidator {
         let obj = spec.as_object().ok_or_else(|| {
             PkgError::at(PkgErrorCode::SchemaInvalid, "view_spec", "view spec must be a JSON object")
         })?;
-        // Reject legacy `rpc.endpoint` in v2 `imp.view@1` specs (FB-5, T-PKG-13).
+        // Reject legacy `rpc.endpoint` in package `imp.view@1` specs (FB-5, T-PKG-13).
         if has_legacy_rpc_endpoint(spec) {
             return Err(PkgError::at(
                 PkgErrorCode::SchemaInvalid,
                 "view_spec.rpc.endpoint",
-                "v2 imp.view@1 specs must use sources.<k>.read instead of legacy rpc.endpoint",
+                "package imp.view@1 specs must use sources.<k>.read instead of legacy rpc.endpoint",
             ));
         }
         let v = obj.get("v").and_then(Value::as_u64);

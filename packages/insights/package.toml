@@ -1,4 +1,4 @@
-# First-party `packages/insights` v2 package (`specs/packages.md` §6.2 #28, §6.4 #5, §7.3 W4.2):
+# First-party `packages/insights` package (`specs/packages.md` §6.2 #28, §6.4 #5, §7.3 W4.2):
 # background `Lightbulb` friction detector, on-demand friction & dream-observation diagnostics,
 # and structured `SKILL.md` hinted-vs-read telemetry + periodic/spare-quota pruning audit.
 schema_version = 2

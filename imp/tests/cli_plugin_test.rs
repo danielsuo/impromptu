@@ -188,6 +188,20 @@ fn cli_parses_pkg_parity_and_rejects_removed_v1_plugin_subcommands() {
     ] {
         assert!(listed.contains(&sub), "missing `{sub}` in `imp pkg --help`:\n{pkg_help_text}");
     }
+    assert!(
+        root_help_text.contains("Install or upgrade a package")
+            && root_help_text.contains("Uninstall an installed package"),
+        "expected plain package wording in `imp --help`:\n{root_help_text}"
+    );
+    for (label, text) in [("imp --help", &root_help_text), ("imp pkg --help", &pkg_help_text)] {
+        assert!(
+            !text.contains("v2 package")
+                && !text.contains("v2 archive")
+                && !text.contains("imp-bundle.toml` v2")
+                && !text.contains("imp-bundle.toml v2"),
+            "{label} must refer to packages without a user-facing v2 qualifier:\n{text}"
+        );
+    }
 
     let pkg_schema = run_imp(tmp.path(), tmp.path(), tmp.path(), &["pkg", "schema"], None);
     assert!(pkg_schema.status.success(), "{}", String::from_utf8_lossy(&pkg_schema.stderr));

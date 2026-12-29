@@ -156,7 +156,7 @@ pub enum PkgCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Validate `--strict`, stamp sealed `imp-bundle.toml` v2, and write a `.tar.gz` archive.
+    /// Validate `--strict`, stamp sealed `imp-bundle.toml`, and write a `.tar.gz` archive.
     Pack {
         /// Package directory (defaults to `.`).
         path: Option<PathBuf>,
@@ -243,7 +243,7 @@ pub enum PkgCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Idempotently scaffold a validated v2 package directory.
+    /// Idempotently scaffold a validated package directory.
     Init {
         /// Package name (`^[a-z][a-z0-9_-]{0,63}$`).
         name: String,
@@ -263,7 +263,7 @@ pub enum PkgCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Report declarative `[setup]` readiness (or installed v2 package status for a locked package).
+    /// Report declarative `[setup]` readiness (or installed package status for a locked package).
     Status(PkgStatusArgs),
     /// Inspect or complete declarative `[setup]` steps (binaries, auth, secrets) for a plugin.
     #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
@@ -737,7 +737,7 @@ pub async fn run_pkg_command(
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?);
             } else {
-                println!("Initialized v2 package '{}' in {}", rep.name, rep.root.display());
+                println!("Initialized package '{}' in {}", rep.name, rep.root.display());
             }
             Ok(())
         }

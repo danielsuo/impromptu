@@ -1,4 +1,4 @@
-//! Deterministic v2 archive packing (`imp pkg pack --reproducible`) and streaming-bounded
+//! Deterministic package archive packing (`imp pkg pack --reproducible`) and streaming-bounded
 //! ustar/gzip extraction (`specs/packages.md` §§3.9, 5.4).
 
 use flate2::read::GzDecoder;
@@ -334,7 +334,7 @@ fn write_staged_file(
     Ok(())
 }
 
-/// Builds a sealed v2 `.tar.gz` package archive from an already-validated package directory.
+/// Builds a sealed `.tar.gz` package archive from an already-validated package directory.
 pub fn write_sealed_archive(
     pkg_dir: &Path,
     manifest: &PackageManifest,

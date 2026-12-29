@@ -82,7 +82,7 @@ pub fn classify_plugin_source(raw: &str) -> Result<PluginSourceKind, String> {
                 let s = resolved.to_string_lossy();
                 if resolved.is_file() && (s.ends_with(".tar.gz") || s.ends_with(".tgz")) {
                     return Err(format!(
-                        "plugin source must be a plugin directory or Git repo, not archive {} (use `imp pkg install` for v2 archives)",
+                        "plugin source must be a plugin directory or Git repo, not archive {} (use `imp pkg install` for package archives)",
                         resolved.display()
                     ));
                 }
@@ -90,7 +90,7 @@ pub fn classify_plugin_source(raw: &str) -> Result<PluginSourceKind, String> {
                     && resolved.file_name().and_then(|s| s.to_str()) == Some("imp-bundle.toml")
                 {
                     return Err(format!(
-                        "plugin source must be a plugin directory or Git repo, not bundle manifest {} (use `imp pkg install` for v2 packages)",
+                        "plugin source must be a plugin directory or Git repo, not bundle manifest {} (use `imp pkg install` for packages)",
                         resolved.display()
                     ));
                 }

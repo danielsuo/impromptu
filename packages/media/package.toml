@@ -1,4 +1,4 @@
-# First-party `packages/media` v2 package (`specs/packages.md` §6.2 #11, §6.4 #4, §7.3 W4.3):
+# First-party `packages/media` package (`specs/packages.md` §6.2 #11, §6.4 #4, §7.3 W4.3):
 # opt-in public-only external media acquisition, Store-backed canonicalization & clustering,
 # two-stage distillation with evidence-quote verification and outbound leak firewall, and
 # human-triaged proposal filing.

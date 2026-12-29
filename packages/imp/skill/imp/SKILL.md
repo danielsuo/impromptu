@@ -6,7 +6,7 @@ tags: [impromptu, supervise, preview, self-update, packages]
 
 # Optional `packages/imp` Lifecycle & Preview Tools
 
-`packages/imp` is an optional, disabled-by-default v2 package exposing typed
+`packages/imp` is an optional, disabled-by-default package exposing typed
 `imp.*` tools governed by the active protocol, `DoorClass`, and RBAC
 (`INV-UPD-11`). Disabling `imp` (or its `tool/control` slot) or uninstalling it
 removes all `imp.*` tools cleanly.

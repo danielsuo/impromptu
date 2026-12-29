@@ -42,7 +42,7 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
         `[agents.<id>]` profiles alongside native `imp` and feeding the shared
         `effective_bucket_key` usage/quota pipeline.
 -   **External `plugin.toml` plugins (`core::plugin`)**: Drop a plugin
-    directory anywhere on disk (for v2 package scaffolding use `imp pkg init`,
+    directory anywhere on disk (for package scaffolding use `imp pkg init`,
     `skills/create-package/SKILL.md`), point to it in `config.toml` under
     `[plugins].paths`, and declare static
     assets (`skills`, `widgets`, `commands`, `objects`, `layouts`, `tables`),

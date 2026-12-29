@@ -349,14 +349,14 @@ pub enum EngineCommand {
     Agent(DisabledCommandArgs),
     /// Manage or launch the embedded web UI server.
     Ui(Box<UiCliArgs>),
-    /// Manage six-slot v2 packages and plugin tooling (`install`, `uninstall`, `validate`, `codegen`, `pack`, `list`, `enable`, `disable`, `verify`, `init`, `status`, `setup`, `test`, `schema`, `check`, `sync-manifest`, `registry`, `compat`).
+    /// Manage six-slot packages and plugin tooling (`install`, `uninstall`, `validate`, `codegen`, `pack`, `list`, `enable`, `disable`, `verify`, `init`, `status`, `setup`, `test`, `schema`, `check`, `sync-manifest`, `registry`, `compat`).
     Pkg {
         #[command(subcommand)]
         command: PkgCommand,
     },
-    /// Install or upgrade a v2 package (permanent top-level alias for `imp pkg install`).
+    /// Install or upgrade a package (permanent top-level alias for `imp pkg install`).
     Install(PkgInstallArgs),
-    /// Uninstall an installed v2 package (permanent top-level alias for `imp pkg uninstall`).
+    /// Uninstall an installed package (permanent top-level alias for `imp pkg uninstall`).
     Uninstall(PkgUninstallArgs),
     /// Initialize user config and SQLite state directories without overwriting existing files.
     Init(ImpInitArgs),

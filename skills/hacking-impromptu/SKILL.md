@@ -24,7 +24,7 @@ UI panes/windows.
 
 For full external host boundary specs, read `specs/app-host-contract.md` and
 `specs/packages.md`. Once you pick a seam and want to build a distributable or
-multi-slot package (`package.toml` v2, `imp pkg`, `imp install`), hand off to
+multi-slot package (`package.toml`, `imp pkg`, `imp install`), hand off to
 `skills/create-package/SKILL.md` (see also `specs/plugin-setup.md` and
 `specs/agent-runtimes.md`). For crate DAG rules and protected-path locks, read
 `ARCHITECTURE.md` and `packages/flywheel/skills/flywheel/SKILL.md`.
@@ -80,7 +80,7 @@ declarative zero-Rust extensions before adding Rust crates:
 | Live Store dashboard / feed / board | `ui_construct` + Tier-2 declarative `ViewSpec` | `POST /api/ui/construct` + `~/.config/impromptu/ui/widgets/` (`ui/skills/construct-view/SKILL.md`) |
 | Custom window / split layout | `.layout.json` / `.json` layout or `ui_construct` | `[windows].paths` or `~/.config/impromptu/ui/layouts/` (`ui/skills/design-ui/SKILL.md`) |
 | Custom interactive pane (zero UI rebuild) | Tier-3 `[[ui.blocks]]` (`imp.frame@1` `<imp-frame>` / `/api/frame`, or 1P `imp.module@1`) | `[panes].paths`, `~/.config/impromptu/ui/{widgets,components}/`, or `plugin.toml` (`window.impFrame` / `@imp/*`) |
-| Stateful daemon / custom model / custom Store table | v2 six-slot `package.toml` (`[slots.protocol]`, `[slots.tool]`, `[slots.state]`) or OOP `plugin.toml` (`core::rpc` v1 + `[setup]`) | `~/.config/impromptu/packages/<name>/` or `packages/<name>/` (`skills/create-package/SKILL.md`, `specs/packages.md`) |
+| Stateful daemon / custom model / custom Store table | Six-slot `package.toml` (`[slots.protocol]`, `[slots.tool]`, `[slots.state]`) or OOP `plugin.toml` (`core::rpc` v1 + `[setup]`) | `~/.config/impromptu/packages/<name>/` or `packages/<name>/` (`skills/create-package/SKILL.md`, `specs/packages.md`) |
 | Peer external coding agent runtime (CLI REPL + session/approval/MCP/quota bridge) | `[[slots.agent]]` (`role = "runtime"`, `default_enabled = false`) or `plugin.toml` declaring `[contracts] agent_runtime = 1` + `[setup]` + internal `[config_schema]` | `~/.config/impromptu/packages/<name>/` or `packages/<name>/` (`specs/agent-runtimes.md`, `skills/create-package/SKILL.md`) |
 
 <!-- mdformat on -->
@@ -112,7 +112,7 @@ declarative zero-Rust extensions before adding Rust crates:
 
 ### B. Add a Custom Pane or OOP Plugin Block (`plugin.toml` + `<imp-frame>`)
 
-1.  Scaffold a new v2 package directory with `imp pkg init <name> --slots ui
+1.  Scaffold a new package directory with `imp pkg init <name> --slots ui
     --ui-tier frame` (see `skills/create-package/SKILL.md` for `package.toml`,
     six-slot composition, `imp pkg codegen`, and the mandatory `tests/` +
     `<dir>/verifiers/verify.sh` layout), or declare `[[ui.blocks]]`
@@ -144,7 +144,7 @@ declarative zero-Rust extensions before adding Rust crates:
 ### C. Register, Set Up, Validate & Share a Package or Plugin
 
 ```bash
-# v2 package workflow (skills/create-package/SKILL.md, specs/packages.md):
+# Package workflow (skills/create-package/SKILL.md, specs/packages.md):
 imp pkg codegen ./my-pkg && imp pkg validate ./my-pkg --strict --live
 ./my-pkg/verifiers/verify.sh
 imp pkg pack ./my-pkg --reproducible -o my-pkg-1.0.0.tar.gz

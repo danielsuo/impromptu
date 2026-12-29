@@ -1,4 +1,4 @@
-# Optional first-party `packages/imp` v2 package (`specs/self-update-and-hot-reload.md` §2.3, INV-UPD-11).
+# Optional first-party `packages/imp` package (`specs/self-update-and-hot-reload.md` §2.3, INV-UPD-11).
 # Disabled by default so hosts and protocols explicitly opt in to agent-callable
 # process inspection, isolated preview sandboxes, and Owner-gated lifecycle tools.
 schema_version = 2

@@ -1,4 +1,4 @@
-# Illustrative v2 test-fixture package (`specs/packages.md` §3.7) — NOT shipped as a default Impromptu package.
+# Illustrative test-fixture package (`specs/packages.md` §3.7) — NOT shipped as a default Impromptu package.
 # Note: fixture markdown files are stored as `*.md.tmpl` (`protocol/PROTOCOL.md.tmpl`,
 # `skill/race/SKILL.md.tmpl`) and strip `.tmpl` -> `.md` on scaffold/materialization.
 schema_version = 2

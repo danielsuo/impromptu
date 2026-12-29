@@ -102,14 +102,14 @@ parameters = { type = "object", required = ["approval_ref", "params_sha256"], ad
 
 [[tools]]
 name = "imp.pkg_install"
-description = "Install or upgrade a v2 package into the host configuration. Strictly Owner-only with verified approval_ref and params_sha256."
+description = "Install or upgrade a package into the host configuration. Strictly Owner-only with verified approval_ref and params_sha256."
 door = "one_way"
 timeout_ms = 120000
 parameters = { type = "object", required = ["source", "approval_ref", "params_sha256"], additionalProperties = false, properties = { source = { type = "string", description = "Package archive or local directory path." }, sha256_pin = { type = "string", description = "Optional 64-char lowercase hex package SHA-256 pin." }, local = { type = "boolean", description = "Install as an unsealed local package directory." }, replace_builtin = { type = "boolean", description = "Explicitly allow replacing a Ring1a built-in package name." }, approval_ref = { type = "string", description = "Verified human Owner approval reference." }, params_sha256 = { type = "string", description = "Canonical SHA-256 hex digest of the action parameters." } } }
 
 [[tools]]
 name = "imp.pkg_uninstall"
-description = "Uninstall a v2 package from the host configuration. Strictly Owner-only with verified approval_ref and params_sha256."
+description = "Uninstall a package from the host configuration. Strictly Owner-only with verified approval_ref and params_sha256."
 door = "one_way"
 timeout_ms = 60000
 parameters = { type = "object", required = ["name", "approval_ref", "params_sha256"], additionalProperties = false, properties = { name = { type = "string", description = "Installed package name to remove." }, if_present = { type = "boolean", description = "Succeed without error if the package is already absent." }, approval_ref = { type = "string", description = "Verified human Owner approval reference." }, params_sha256 = { type = "string", description = "Canonical SHA-256 hex digest of the action parameters." } } }

@@ -85,15 +85,15 @@ Layer 0  [core (Context, Event, Func, Source, emit, Plugin + rpc/config/stack/ch
         blocks, shortcuts, `arch_pages`, and `ViewSpec` validator (`core` only,
         implementing `core::pkg::UiManifestValidator`).
 -   **Layer 2 (`core` / `turn` / `+ store`)**
-    -   `packages/cos/` (`impromptu_cos`, v2 package, `core` only): Opt-in
+    -   `packages/cos/` (`impromptu_cos`, package, `core` only): Opt-in
         Chief of Staff protocol (`protocol:cos@1`, `default_enabled = false`),
         bounded `cos.*` schemas, strict `policy.overlay.json`, and pure
         `cos.toml` parser + reducible-graph dominator validator.
-    -   `packages/insights/` (`impromptu_insights`, v2 package `default = []`
+    -   `packages/insights/` (`impromptu_insights`, package, `default = []`
         with opt-in `store` feature): `Lightbulb` idea proposals, friction
         diagnosis, dream distillation, and skill telemetry/prune-audit
         (`impromptu-insights`, `insights/*` RPCs querying `tape/*`).
-    -   `packages/media/` (`impromptu_media`, v2 package): Opt-in public-only
+    -   `packages/media/` (`impromptu_media`, package): Opt-in public-only
         external media acquisition, Store-backed clustering, two-stage
         distillation, outbound leak firewall, and human-triaged proposal filing
         (`impromptu-media`, `media/*` RPCs and `media_*` tools).

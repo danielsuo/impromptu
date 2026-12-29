@@ -1585,7 +1585,7 @@ fn to_json_value<T: Serialize>(val: &T) -> Result<Value, ImpToolError> {
         .map_err(|e| ImpToolError::new(ImpToolErrorCode::ExecutionFailed, e.to_string()))
 }
 
-/// Host-mediated dispatcher for the optional `packages/imp` v2 package (`INV-UPD-11`).
+/// Host-mediated dispatcher for the optional `packages/imp` package (`INV-UPD-11`).
 ///
 /// Checks package/slot enablement on every call, enforces [`authorize_imp_tool`],
 /// refreshes live primary triad ports from `supervise.sock` before spawning previews,
