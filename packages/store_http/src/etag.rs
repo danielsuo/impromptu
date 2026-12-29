@@ -13,7 +13,7 @@ use std::io::Write;
 
 pub(crate) const PRIVATE_CACHE_CONTROL: &str = "private, no-cache";
 pub(crate) const PRIVATE_VARY: &str =
-    "Accept-Encoding, Authorization, Cookie, x-impromptu-principal";
+    "Accept-Encoding, Authorization, Cookie, x-impromptu-principal, x-impromptu-scope-token";
 pub(crate) const REV_EPOCH_HEADER: &str = "x-imp-rev-epoch";
 /// Minimum raw JSON byte length required before opt-in gzip compression engages.
 pub const GZIP_MIN_BYTES: usize = 1024;

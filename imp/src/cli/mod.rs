@@ -20,6 +20,8 @@ mod plugin_git;
 pub mod plugin_registry;
 #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn"))]
 mod plugin_toml;
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
+pub mod scope;
 #[cfg(all(feature = "pkg-services", feature = "pkg-turn"))]
 pub mod secret;
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http"))]
@@ -38,6 +40,8 @@ pub use inspect::{InspectArgs, InspectCommand};
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http"))]
 pub use pair::{PairArgs, PairCliError, PairScopeArg, PairSubcommand, EXIT_OWNER_ALREADY_PAIRED};
 pub use pkg::{ImpInitArgs, PkgCommand, PkgInstallArgs, PkgStatusArgs, PkgUninstallArgs};
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
+pub use scope::{ScopeArgs, ScopeMintArgs, ScopeSubcommand};
 #[cfg(all(feature = "pkg-services", feature = "pkg-turn"))]
 pub use secret::{DoctorArgs, PluginSetupCliArgs, SecretCommand};
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http"))]
@@ -153,7 +157,7 @@ pub enum OutputFormat {
     Jsonl,
 }
 
-#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Args, Clone, Default, PartialEq, Eq)]
 pub struct EngineOpts {
     #[arg(long, global = true)]
     pub config: Option<PathBuf>,
@@ -176,6 +180,20 @@ pub struct EngineOpts {
     pub stores: Vec<String>,
     #[arg(long, global = true, value_name = "ID")]
     pub principal: Option<String>,
+    #[arg(
+        long = "scope-id",
+        global = true,
+        value_name = "SCOPE_ID",
+        help = "Bind the agent turn's Store handle to a canonical Scope via an HMAC-signed ScopeToken"
+    )]
+    pub scope_id: Option<String>,
+    #[arg(
+        long = "scope-token-env",
+        global = true,
+        value_name = "VAR",
+        help = "Environment variable holding a pre-minted signed st1.* ScopeToken (never pass a raw token)"
+    )]
+    pub scope_token_env: Option<String>,
     #[arg(long, global = true, value_name = "TURN_ID")]
     pub fork: Option<String>,
     #[arg(long = "output-format", global = true, value_enum, default_value_t = OutputFormat::Text)]
@@ -201,6 +219,47 @@ pub struct EngineOpts {
         help = "Host a shared Store Unix socket listener for child processes"
     )]
     pub store_listen: bool,
+}
+
+fn debug_safe_env_var_name(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let mut bytes = trimmed.bytes();
+    let valid = bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if valid {
+        trimmed
+    } else {
+        "<redacted>"
+    }
+}
+
+impl std::fmt::Debug for EngineOpts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineOpts")
+            .field("config", &self.config)
+            .field("stack", &self.stack)
+            .field("timeout", &self.timeout)
+            .field("skills", &self.skills)
+            .field("bashrc", &self.bashrc)
+            .field("store", &self.store)
+            .field("stores", &self.stores)
+            .field("principal", &self.principal)
+            .field("scope_id", &self.scope_id)
+            .field(
+                "scope_token_env",
+                &self.scope_token_env.as_deref().map(debug_safe_env_var_name),
+            )
+            .field("fork", &self.fork)
+            .field("output_format", &self.output_format)
+            .field("output_schema", &self.output_schema)
+            .field("verbose", &self.verbose)
+            .field("ui", &self.ui)
+            .field("ui_port", &self.ui_port)
+            .field("store_listen", &self.store_listen)
+            .finish()
+    }
 }
 
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
@@ -263,6 +322,12 @@ pub enum EngineCommand {
     /// Compatibility alias for `imp state` (requires `contract:store@1`).
     #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm")))]
     Store(DisabledCommandArgs),
+    /// Manage domain-free Store Scopes, monotonic epochs, signed `ScopeToken`s, and opaque `policy:scope:<id>:<pkg>` slices.
+    #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
+    Scope(ScopeArgs),
+    /// Manage Store Scopes (requires `contract:store@1`).
+    #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm")))]
+    Scope(DisabledCommandArgs),
     /// Run an outbound-only agent peer connected to 1..N HTTP(S) Store servers.
     #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
     Agent(AgentArgs),
@@ -550,6 +615,7 @@ pub fn is_headless(cmd: &EngineCommand, fmt: OutputFormat) -> bool {
             | EngineCommand::Up(_)
             | EngineCommand::State(_)
             | EngineCommand::Store(_)
+            | EngineCommand::Scope(_)
             | EngineCommand::Agent(_)
             | EngineCommand::Pkg { .. }
             | EngineCommand::Install(_)
@@ -638,6 +704,15 @@ pub async fn dispatch_cli_command(
         #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm")))]
         EngineCommand::Store(_) => Some(Err(emit_missing_provider(
             "store",
+            "contract:store@1",
+            "pkg-store, pkg-store-http, pkg-postgres-store, pkg-services, pkg-swarm",
+            cli.opts.output_format,
+        ))),
+        #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
+        EngineCommand::Scope(args) => Some(scope::run_scope_command(args, &cli.opts).await),
+        #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm")))]
+        EngineCommand::Scope(_) => Some(Err(emit_missing_provider(
+            "scope",
             "contract:store@1",
             "pkg-store, pkg-store-http, pkg-postgres-store, pkg-services, pkg-swarm",
             cli.opts.output_format,

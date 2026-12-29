@@ -1,22 +1,23 @@
 //! Pure `core::state` HMAC-SHA256 / token framing, `ProtectedWritesRules` predicates + `StateFn`
 //! validator, and fail-closed principal read-visibility fallbacks (`0` `impromptu_store` deps).
 
-use crate::commit_policy::{is_effective_multi_user_state, resolve_caller_auth_state};
+use crate::commit_policy::{
+    is_effective_multi_user_state, node_is_revoked, resolve_caller_auth_state,
+};
 use crate::edges::swarm_protected_writes_rules;
 use impromptu_core::state::{
     entry_from_scope_acl_rule, evaluate_scope_chain, host_protected_writes_rules,
-    is_actor_principal, is_authorized_self_target_caller, is_declarative_policy_node_id,
-    is_effective_multi_user_backend, is_human_principal, is_store_principal,
-    node_has_visibility_marker, normalize_tag, owned_agent_namespace_owner,
+    is_actor_principal, is_agent_principal, is_authorized_self_target_caller,
+    is_declarative_policy_node_id, is_effective_multi_user_backend, is_human_principal,
+    is_store_principal, node_has_visibility_marker, normalize_tag, owned_agent_namespace_owner,
     parse_actor_state_node_id, parse_scope_acl_entry, resolve_store_members_caller_auth,
     sha256_hex_bytes, store_members_is_populated, validate_edge_kind, CommitError, CommitOp,
-    CommitPrivilege, EventsPageQuery, EventsPageResult, Node, NodeTagEntry,
-    PolicyProtectedWritesDoc, PolicyRbacDoc,
-    PolicyRole, Precondition, ProtectedWritesRules, ReadAuthContext, ReadAuthorizerHandle,
-    ScopeOpKind, ScopeSubject, SqlVal, StoreBackend, StoreBackendExt, StoreEvent, StoreRead,
-    StoreReadResult, DEFAULT_AUTH_SCOPE, EDGE_KIND_OWNED_BY, MAX_SCOPE_INHERITANCE_HOPS,
-    OMITTED_ACTOR, PERMISSION_DENIED_PREFIX, POLICY_PROTECTED_WRITES, POLICY_RBAC,
-    STORE_META_NODE_ID,
+    CommitPrivilege, CommitProvenance, EventsPageQuery, EventsPageResult, Node, NodeTagEntry,
+    PolicyProtectedWritesDoc, PolicyRbacDoc, PolicyRole, Precondition, ProtectedWritesRules,
+    ReadAuthContext, ReadAuthorizerHandle, ScopeOpKind, ScopeSubject, SqlVal, StoreBackend,
+    StoreBackendExt, StoreEvent, StoreFileAction, StoreRead, StoreReadResult, DEFAULT_AUTH_SCOPE,
+    DEFAULT_HUMAN_PRINCIPAL, EDGE_KIND_OWNED_BY, MAX_SCOPE_INHERITANCE_HOPS, OMITTED_ACTOR,
+    PERMISSION_DENIED_PREFIX, POLICY_PROTECTED_WRITES, POLICY_RBAC, STORE_META_NODE_ID,
 };
 use impromptu_core::StateFn;
 use serde_json::Value;
@@ -672,6 +673,73 @@ async fn validate_rules_inner(
 
 // ── Fail-closed pure `core::state` principal read-visibility fallback ───────────────────────────
 
+/// Error fragment emitted by `Store::file_action` / `HookedStoreBackend::file_action` before path
+/// validation on scope-bound handles (pinned by `packages/store` and unit tests below).
+const SCOPE_BOUND_FILE_ACTION_ERR: &str = "file_action is unavailable on a scope-bound Store";
+
+/// Zero-I/O check for whether `backend` is an in-process scope-bound `Store` handle.
+///
+/// Unscoped `StoreBackend` implementations reject `""` in `validate_store_relative_path` (or
+/// return unsupported) before touching disk, locks, or the network, whereas a scope-bound `Store`
+/// rejects `file_action` up front. This avoids adding `core/` trait methods or an
+/// `impromptu_store` sibling dependency.
+pub(crate) fn is_scope_bound_backend(backend: &dyn StoreBackend) -> bool {
+    matches!(
+        backend.file_action("", StoreFileAction::Exists),
+        Err(ref err) if err.contains(SCOPE_BOUND_FILE_ACTION_ERR)
+    )
+}
+
+/// Fails closed when a scope-bound `Store` is supplied as the RBAC metadata backend, before any
+/// `store:meta`, `store_members`, `policy:rbac`, or `ReadAuthorizer` read can be blinded or poison
+/// a shared `DeclarativePolicyEngine` cache.
+pub(crate) fn reject_scope_bound_metadata_backend(
+    metadata_backend: &dyn StoreBackend,
+) -> Result<(), String> {
+    if is_scope_bound_backend(metadata_backend) {
+        return Err(format!(
+            "{PERMISSION_DENIED_PREFIX}pure RBAC visibility requires an unscoped metadata \
+             StoreBackend (or a host-injected SwarmStoreHost); a scope-bound Store can hide \
+             default-scoped store:meta, store_members, and policy:rbac"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates `(backend, metadata_backend)` for pure RBAC filtering of a possibly scope-bound
+/// `backend`. Returns `true` when `backend` is scope-bound so callers re-check token liveness
+/// after filtering.
+pub(crate) fn validate_scoped_metadata_pair(
+    backend: &dyn StoreBackend,
+    metadata_backend: &dyn StoreBackend,
+    caller: &str,
+) -> Result<bool, String> {
+    reject_scope_bound_metadata_backend(metadata_backend)?;
+    let backend_scoped = is_scope_bound_backend(backend);
+    if backend_scoped {
+        if let Some(bound) = backend.explicit_caller() {
+            let bound_actor = bound.principal.trim();
+            let want = caller.trim();
+            if bound_actor != want {
+                return Err(format!(
+                    "{PERMISSION_DENIED_PREFIX}scope token actor '{bound_actor}' does not match caller '{want}'"
+                ));
+            }
+        }
+    }
+    if !std::ptr::addr_eq(backend, metadata_backend) {
+        // `backend.sync_meta()` also runs live ScopeToken verification on scope-bound handles.
+        let src_uid = backend.sync_meta()?.store_uid;
+        let meta_uid = metadata_backend.sync_meta()?.store_uid;
+        if src_uid != meta_uid {
+            return Err(format!(
+                "{PERMISSION_DENIED_PREFIX}metadata backend store_uid does not match scoped store"
+            ));
+        }
+    }
+    Ok(backend_scoped)
+}
+
 fn load_active_rbac_doc(backend: &dyn StoreBackend) -> Result<Option<PolicyRbacDoc>, String> {
     let Some(node) = backend.node_get(POLICY_RBAC)?.filter(|n| !n.deleted) else {
         return Ok(None);
@@ -679,6 +747,10 @@ fn load_active_rbac_doc(backend: &dyn StoreBackend) -> Result<Option<PolicyRbacD
     let doc: PolicyRbacDoc = serde_json::from_value(node.body)
         .map_err(|e| format!("invalid '{POLICY_RBAC}' policy document: {e}"))?;
     Ok(doc.enabled.then_some(doc))
+}
+
+fn principal_node_is_revoked(backend: &dyn StoreBackend, principal: &str) -> Result<bool, String> {
+    Ok(backend.node_get(principal)?.as_ref().is_some_and(node_is_revoked))
 }
 
 fn caller_is_active_owner(
@@ -696,24 +768,45 @@ fn caller_is_active_owner(
     }
     let members_pop = store_members_is_populated(backend)?;
     if is_human {
-        if !members_pop {
+        if !members_pop || caller.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
             return Ok((false, false, None));
         }
-        let auth = resolve_store_members_caller_auth(backend, caller)?;
-        let role = match auth.map(|a| a.privilege) {
-            None => return Ok((false, false, None)),
-            Some(CommitPrivilege::Owner) => PolicyRole::Owner,
-            Some(CommitPrivilege::Admin) => PolicyRole::Admin,
-            Some(CommitPrivilege::None) => PolicyRole::Member,
+        let Some(auth) = resolve_store_members_caller_auth(backend, caller)? else {
+            return Ok((false, false, None));
         };
+        // `resolve_store_members_caller_auth` maps revoked, suspended, absent, and guest rows to
+        // `Some((None, UntrustedData))` rather than `None`; fail closed on `UntrustedData`.
+        let role = match auth.provenance.unwrap_or(CommitProvenance::UntrustedData) {
+            CommitProvenance::UntrustedData => return Ok((false, false, None)),
+            CommitProvenance::Directive if auth.privilege == CommitPrivilege::Owner => {
+                PolicyRole::Owner
+            }
+            _ if auth.privilege >= CommitPrivilege::Admin => PolicyRole::Admin,
+            _ => PolicyRole::Member,
+        };
+        if principal_node_is_revoked(backend, caller)? {
+            return Ok((false, false, None));
+        }
         return Ok((true, role == PolicyRole::Owner, Some(role)));
     }
     if let Some(ctrl) = owned_agent_namespace_owner(caller) {
-        if !members_pop {
+        if !members_pop || ctrl.eq_ignore_ascii_case(DEFAULT_HUMAN_PRINCIPAL) {
             return Ok((false, false, None));
         }
-        let active = resolve_store_members_caller_auth(backend, &ctrl)?.is_some();
-        return Ok((active, false, active.then_some(PolicyRole::Agent)));
+        let active = resolve_store_members_caller_auth(backend, &ctrl)?.is_some_and(|a| {
+            a.provenance.unwrap_or(CommitProvenance::UntrustedData)
+                != CommitProvenance::UntrustedData
+        });
+        if !active
+            || principal_node_is_revoked(backend, &ctrl)?
+            || principal_node_is_revoked(backend, caller)?
+        {
+            return Ok((false, false, None));
+        }
+        return Ok((true, false, Some(PolicyRole::Agent)));
+    }
+    if !is_agent_principal(caller) || principal_node_is_revoked(backend, caller)? {
+        return Ok((false, false, None));
     }
     Ok((true, false, Some(PolicyRole::Agent)))
 }
@@ -892,6 +985,10 @@ fn check_rbac_node_read_pure(
 
 /// Fail-closed principal node-visibility evaluator over pure `core::state` (`StoreBackend` +
 /// `ReadAuthorizerHandle` + `PolicyRbacDoc` + `store_members` + `visibility:*` + `scope:*`).
+///
+/// `backend` MUST be an unscoped metadata backend so `default`-scoped `store_members`,
+/// `policy:rbac`, and `scope:*` ACL nodes stay visible and `authorizer` cannot poison a shared
+/// `DeclarativePolicyEngine` cache.
 pub(crate) fn pure_is_node_visible_for_principal(
     backend: &dyn StoreBackend,
     caller: &str,
@@ -899,6 +996,7 @@ pub(crate) fn pure_is_node_visible_for_principal(
     node: &Node,
     authorizer: Option<&ReadAuthorizerHandle>,
 ) -> Result<bool, String> {
+    reject_scope_bound_metadata_backend(backend)?;
     if node.deleted {
         return Ok(false);
     }
@@ -1075,52 +1173,100 @@ fn event_is_visible_pure(
     Ok(true)
 }
 
-/// Fail-closed principal events-page reader over pure `core::state`. Scans forward across
-/// withheld pages while `has_more` holds so hidden/private events never truncate visible ones.
+fn cursor_can_advance(cursor: u64, cur_q: &EventsPageQuery) -> bool {
+    cursor > cur_q.since_seq && cur_q.max_seq.is_none_or(|hi| cursor < hi)
+}
+
+/// Fail-closed principal events-page reader over pure `core::state`. Scans forward (or backward
+/// when `query.descending`) across withheld pages while `has_more` holds so hidden/private events
+/// never truncate visible ones.
+///
+/// Event batches are fetched from `backend` (which may be bound to a `ScopeToken` omitting
+/// `"default"`), while `store:meta`, `store_members`, `policy:rbac`, `scope:*` ACL, and
+/// `authorizer` reads are evaluated strictly against the unscoped `metadata_backend` so RBAC is
+/// never blinded and a shared `DeclarativePolicyEngine` cache is never poisoned.
 pub(crate) fn pure_query_visible_events_page(
     backend: &dyn StoreBackend,
+    metadata_backend: &dyn StoreBackend,
     caller: &str,
     authorizer: Option<&ReadAuthorizerHandle>,
     query: &EventsPageQuery,
 ) -> Result<EventsPageResult, String> {
     let c = caller.trim();
-    let multi_user = is_effective_multi_user_backend(backend)?;
-    let (active, is_owner, role_opt) = caller_is_active_owner(backend, c, multi_user)?;
+    let backend_scoped = validate_scoped_metadata_pair(backend, metadata_backend, c)?;
+    query.validate()?;
+    if query.is_empty_range() {
+        return Ok(EventsPageResult::default());
+    }
+    let multi_user = is_effective_multi_user_backend(metadata_backend)?;
+    let (active, is_owner, role_opt) = caller_is_active_owner(metadata_backend, c, multi_user)?;
     if !active {
-        return Ok(EventsPageResult { events: Vec::new(), next_seq: None, has_more: false });
+        if backend_scoped {
+            let _ = backend.read(StoreRead::HeadSeq)?;
+        }
+        return Ok(EventsPageResult::default());
     }
     let caller_role = role_opt.unwrap_or(PolicyRole::Agent);
-    let rbac = load_active_rbac_doc(backend)?;
-    let cap = query.limit.unwrap_or(200).max(1);
+    let rbac = load_active_rbac_doc(metadata_backend)?;
+    let vis = EventCallerVis {
+        caller: c,
+        multi_user,
+        rbac: rbac.as_ref(),
+        caller_role,
+        is_owner,
+        authorizer,
+    };
+    let cap = query.clamped_limit();
     let mut visible = Vec::new();
     let mut cur_q = query.clone();
-    loop {
+    cur_q.omit_payload_body = false;
+    let page = loop {
         let raw = backend.events_page(&cur_q)?;
-        for ev in raw.events {
-            if event_is_visible_pure(backend, &EventCallerVis { caller: c, multi_user, rbac: rbac.as_ref(), caller_role, is_owner, authorizer }, &ev)? {
+        let mut hit_cap = None;
+        for mut ev in raw.events {
+            if event_is_visible_pure(metadata_backend, &vis, &ev)? {
+                query.project(&mut ev);
                 visible.push(ev);
                 if visible.len() >= cap {
-                    let last = visible.last().map(|e| e.seq);
-                    return Ok(EventsPageResult {
-                        events: visible,
-                        next_seq: last,
-                        has_more: raw.has_more || raw.next_seq.is_some_and(|n| Some(n) != last),
-                    });
+                    let last_seq = visible.last().map(|e| e.seq);
+                    let cursor = if query.descending {
+                        last_seq.and_then(|s| s.checked_sub(1))
+                    } else {
+                        last_seq
+                    };
+                    let can_advance = cursor.is_some_and(|s| cursor_can_advance(s, &cur_q));
+                    let mid_batch_stop = raw.next_seq.is_some_and(|n| Some(n) != cursor);
+                    hit_cap = Some((cursor, (raw.has_more || mid_batch_stop) && can_advance));
+                    break;
                 }
             }
         }
+        if let Some((next_seq, has_more)) = hit_cap {
+            break EventsPageResult { events: visible, next_seq, has_more };
+        }
         let Some(next) = raw.next_seq else {
-            return Ok(EventsPageResult { events: visible, next_seq: None, has_more: false });
+            break EventsPageResult { events: visible, next_seq: None, has_more: false };
         };
-        if !raw.has_more || next <= cur_q.since_seq || !visible.is_empty() {
-            return Ok(EventsPageResult {
+        let can_advance = cursor_can_advance(next, &cur_q);
+        if !raw.has_more || !can_advance || !visible.is_empty() {
+            break EventsPageResult {
                 events: visible,
                 next_seq: Some(next),
-                has_more: raw.has_more,
-            });
+                has_more: raw.has_more && can_advance,
+            };
         }
-        cur_q.since_seq = next;
+        if query.descending {
+            cur_q.max_seq = Some(next);
+        } else {
+            cur_q.since_seq = next;
+        }
+    };
+    if backend_scoped {
+        // Re-verify ScopeToken liveness after filtering against `metadata_backend` so a concurrent
+        // epoch bump or expiry cannot return a post-revocation page.
+        let _ = backend.read(StoreRead::HeadSeq)?;
     }
+    Ok(page)
 }
 
 /// Returns mutable tag prefixes for `backend` (host default + Swarm mutable prefixes).
@@ -1169,6 +1315,367 @@ mod tests {
         assert!(mint_swarm_auth_token(&key, None, "store").is_err());
         assert!(mint_swarm_auth_token(&key, None, "human").is_err());
         assert!(mint_swarm_auth_token(&key, None, "bare").is_err());
+    }
+
+    #[test]
+    fn pure_query_visible_events_page_scoped_store_preserves_rbac_and_policy_cache() {
+        use crate::store_host::{NodeVisibilityReq, SwarmStoreHost};
+        use impromptu_core::state::{
+            Caller, ColSpec, ColType, NodePutReq, TableSpec, STORE_MEMBERS_TABLE, STORE_PRINCIPAL,
+        };
+        use impromptu_store::{in_memory_store, ProtectedWrites, Store};
+        use serde_json::json;
+        use std::sync::Arc;
+
+        struct BareHost;
+        impl SwarmStoreHost for BareHost {}
+
+        const ALICE: &str = "human:alice";
+        const BOB: &str = "human:bob";
+        const ALICE_WORKER: &str = "agent:alice--w1";
+        const BOB_WORKER: &str = "agent:bob--w1";
+        const SECRET: [u8; 32] = [0x5au8; 32];
+
+        let put_req = |id: &str, tags: &[&str], body: Value| NodePutReq {
+            id: Some(id.to_string()),
+            tags: tags.iter().map(|t| (*t).to_string()).collect(),
+            body,
+            expected_version: None,
+        };
+
+        let store = in_memory_store();
+        store.install_hook_plugin(&ProtectedWrites::default()).unwrap();
+        store.set_multi_user(true).unwrap();
+
+        let members_spec = TableSpec {
+            name: STORE_MEMBERS_TABLE.into(),
+            primary_key: "principal".into(),
+            columns: vec![
+                ColSpec::new("principal", ColType::Text),
+                ColSpec::new("role", ColType::Text),
+                ColSpec::new("status", ColType::Text),
+            ],
+            indexes: Vec::new(),
+            versioned: true,
+        };
+        store.backend().ensure_table_spec(&members_spec).unwrap();
+        store
+            .commit_as(
+                &Caller::store(),
+                &[],
+                &[
+                    CommitOp::TablePut {
+                        actor: STORE_PRINCIPAL.into(),
+                        table: STORE_MEMBERS_TABLE.into(),
+                        pk: SqlVal::Text(ALICE.into()),
+                        values: BTreeMap::from([
+                            ("principal".into(), SqlVal::Text(ALICE.into())),
+                            ("role".into(), SqlVal::Text("owner".into())),
+                            ("status".into(), SqlVal::Text("active".into())),
+                        ]),
+                        silent: false,
+                    },
+                    CommitOp::TablePut {
+                        actor: STORE_PRINCIPAL.into(),
+                        table: STORE_MEMBERS_TABLE.into(),
+                        pk: SqlVal::Text(BOB.into()),
+                        values: BTreeMap::from([
+                            ("principal".into(), SqlVal::Text(BOB.into())),
+                            ("role".into(), SqlVal::Text("member".into())),
+                            ("status".into(), SqlVal::Text("active".into())),
+                        ]),
+                        silent: false,
+                    },
+                ],
+            )
+            .unwrap();
+
+        // Seed `policy:rbac` with an owner-only `secret:` rule so cache poisoning is caught
+        // directly by `DeclarativePolicyEngine` (independent of `ProtectedWrites`).
+        store
+            .node_put(
+                &Caller::store(),
+                put_req(
+                    POLICY_RBAC,
+                    &["policy"],
+                    json!({
+                        "enabled": true,
+                        "members_table": STORE_MEMBERS_TABLE,
+                        "node_id_prefix_rules": {
+                            "policy:": { "min_write_role": "owner" },
+                            "policy:scope:": { "min_write_role": "member" },
+                            "secret:": { "min_read_role": "owner", "min_write_role": "owner" }
+                        }
+                    }),
+                ),
+            )
+            .unwrap();
+
+        let alice = Caller::raw(ALICE);
+        let bob = Caller::raw(BOB);
+        let decl_auth = store
+            .declarative_policy_read_authorizer()
+            .expect("declarative policy read authorizer");
+        let auth_handle = ReadAuthorizerHandle::new(Arc::clone(&decl_auth));
+
+        // Sanity: seeded `policy:rbac` rejects a Member write to `secret:`.
+        let pre_err = store
+            .node_put(&bob, put_req("secret:pre", &["note"], json!({"v": 1})))
+            .expect_err("seeded policy:rbac must deny member write to secret:");
+        assert!(pre_err.contains("permission denied"), "{pre_err}");
+
+        store.create_scope(&alice, "proj-a", ALICE).unwrap();
+        store.create_scope(&alice, "proj-b", ALICE).unwrap();
+        let a_pub = store
+            .node_put(
+                &alice,
+                put_req("a-pub", &["note", "scope_id:proj-a"], json!({"msg": "hi"})),
+            )
+            .unwrap();
+        store
+            .node_put(
+                &alice,
+                put_req(
+                    "a-owner-only",
+                    &["note", "scope_id:proj-a", "visibility:owner_only"],
+                    json!({"msg": "top-secret"}),
+                ),
+            )
+            .unwrap();
+        store
+            .node_put(
+                &alice,
+                put_req(
+                    "secret:a-rbac",
+                    &["note", "scope_id:proj-a"],
+                    json!({"msg": "rbac-secret"}),
+                ),
+            )
+            .unwrap();
+        store
+            .node_put(
+                &alice,
+                put_req("b-doc", &["note", "scope_id:proj-b"], json!({"msg": "other"})),
+            )
+            .unwrap();
+
+        let bind_proj_a = |actor: &str| -> Store {
+            let scopes = BTreeSet::from(["proj-a".to_string()]);
+            let tok = store
+                .mint_scope_token(&SECRET, actor, scopes.clone(), scopes, store.now_ms() + 60_000)
+                .unwrap();
+            store
+                .clone()
+                .with_signed_scope_token(&SECRET, tok.as_str())
+                .unwrap()
+        };
+        let alice_a = bind_proj_a(ALICE);
+        let aw1_a = bind_proj_a(ALICE_WORKER);
+        let bob_a = bind_proj_a(BOB);
+        let bw1_a = bind_proj_a(BOB_WORKER);
+        let raw = store.backend().as_ref();
+        let bob_hooked = bob_a.as_hooked_backend();
+        let aw1_hooked = aw1_a.as_hooked_backend();
+
+        assert!(is_scope_bound_backend(&bob_a));
+        assert!(is_scope_bound_backend(bob_hooked.as_ref()));
+        assert!(!is_scope_bound_backend(&store));
+        assert!(!is_scope_bound_backend(raw));
+
+        // 1. Passing a scope-bound handle as metadata_backend (or via default SwarmStoreHost)
+        //    must fail closed BEFORE touching/poisoning the shared DeclarativePolicyEngine cache.
+        decl_auth.invalidate_all();
+        for err in [
+            pure_query_visible_events_page(
+                &bob_a,
+                &bob_a,
+                BOB,
+                Some(&auth_handle),
+                &EventsPageQuery::default(),
+            )
+            .unwrap_err(),
+            pure_query_visible_events_page(
+                bob_hooked.as_ref(),
+                bob_hooked.as_ref(),
+                BOB,
+                Some(&auth_handle),
+                &EventsPageQuery::default(),
+            )
+            .unwrap_err(),
+            BareHost
+                .query_visible_events_page(
+                    bob_hooked.as_ref(),
+                    BOB,
+                    &EventsPageQuery::default(),
+                    Some(&auth_handle),
+                )
+                .unwrap_err(),
+            BareHost
+                .is_node_visible_for_principal(NodeVisibilityReq {
+                    store: bob_hooked.as_ref(),
+                    alias: "default",
+                    caller: BOB,
+                    multi_user: false,
+                    is_human: true,
+                    node: &a_pub,
+                    fallback_authorizer: Some(&auth_handle),
+                })
+                .unwrap_err(),
+        ] {
+            assert!(err.contains("permission denied"), "{err}");
+        }
+        assert!(
+            decl_auth.enforces_rbac(None).is_err(),
+            "rejected scope-bound metadata probe must leave invalidated cache untouched"
+        );
+
+        // 2. Actor mismatch and cross-store metadata_backend mismatch fail closed.
+        let actor_err = pure_query_visible_events_page(
+            &bob_a,
+            raw,
+            ALICE,
+            Some(&auth_handle),
+            &EventsPageQuery::default(),
+        )
+        .unwrap_err();
+        assert!(actor_err.contains("permission denied"), "{actor_err}");
+        let other_store = in_memory_store();
+        let uid_err = pure_query_visible_events_page(
+            &bob_a,
+            other_store.backend().as_ref(),
+            BOB,
+            Some(&auth_handle),
+            &EventsPageQuery::default(),
+        )
+        .unwrap_err();
+        assert!(uid_err.contains("permission denied"), "{uid_err}");
+
+        // 3. Cold/invalidated cache with raw metadata_backend preserves RBAC, hides proj-b and
+        //    owner_only/secret: nodes, and loads (never empties) the shared policy cache.
+        decl_auth.invalidate_all();
+        let aw1_page = pure_query_visible_events_page(
+            aw1_hooked.as_ref(),
+            raw,
+            ALICE_WORKER,
+            Some(&auth_handle),
+            &EventsPageQuery::default(),
+        )
+        .expect("aw1 scoped events page");
+        assert!(aw1_page.events.iter().any(|e| e.target.contains("a-pub")));
+        assert!(aw1_page.events.iter().all(|e| {
+            !e.target.contains("b-doc")
+                && !e.target.contains("a-owner-only")
+                && !e.target.contains("secret:a-rbac")
+        }));
+        assert_eq!(decl_auth.enforces_rbac(None), Ok(true));
+        let post_err = store
+            .node_put(&bob, put_req("secret:post", &["note"], json!({"v": 2})))
+            .expect_err("shared policy cache must not be poisoned after scoped events page");
+        assert!(post_err.contains("permission denied"), "{post_err}");
+
+        // 4. Non-owner human member (both with and without authorizer) is NOT downgraded to
+        //    single-user owner; `omit_payload_body` strips payload body after filtering.
+        for auth in [Some(&auth_handle), None] {
+            decl_auth.invalidate_all();
+            let bob_page = pure_query_visible_events_page(
+                &bob_a,
+                raw,
+                BOB,
+                auth,
+                &EventsPageQuery {
+                    omit_payload_body: true,
+                    ..Default::default()
+                },
+            )
+            .expect("bob scoped events page");
+            assert!(bob_page.events.iter().any(|e| e.target.contains("a-pub")));
+            assert!(bob_page.events.iter().all(|e| {
+                !e.target.contains("b-doc")
+                    && !e.target.contains("a-owner-only")
+                    && !e.target.contains("secret:a-rbac")
+                    && e.payload.get("body").is_none()
+            }));
+        }
+
+        // Descending paging with limit=1 skips withheld `secret:a-rbac` and `a-owner-only` to
+        // reach `a-pub` without stalling.
+        let desc_page = pure_query_visible_events_page(
+            &bob_a,
+            raw,
+            BOB,
+            Some(&auth_handle),
+            &EventsPageQuery {
+                descending: true,
+                limit: Some(1),
+                ..Default::default()
+            },
+        )
+        .expect("bob descending page");
+        assert_eq!(desc_page.events.len(), 1);
+        assert!(desc_page.events[0].target.contains("a-pub"));
+
+        // Owner sees all proj-a events including owner_only and secret:, but never proj-b.
+        let alice_page = pure_query_visible_events_page(
+            &alice_a,
+            raw,
+            ALICE,
+            Some(&auth_handle),
+            &EventsPageQuery::default(),
+        )
+        .expect("alice scoped events page");
+        for want in ["a-pub", "a-owner-only", "secret:a-rbac"] {
+            assert!(
+                alice_page.events.iter().any(|e| e.target.contains(want)),
+                "owner missing {want}"
+            );
+        }
+        assert!(alice_page.events.iter().all(|e| !e.target.contains("b-doc")));
+
+        // 5. Revoking human:bob in `store_members` blocks both bob and agent:bob--w1 (with and
+        //    without an authorizer).
+        store
+            .commit_as(
+                &Caller::store(),
+                &[],
+                &[CommitOp::TablePatch {
+                    table: STORE_MEMBERS_TABLE.into(),
+                    pk: SqlVal::Text(BOB.into()),
+                    fields: BTreeMap::from([("status".into(), SqlVal::Text("revoked".into()))]),
+                    actor: OMITTED_ACTOR.into(),
+                    silent: false,
+                }],
+            )
+            .unwrap();
+        for (scoped, who) in [(&bob_a, BOB), (&bw1_a, BOB_WORKER)] {
+            for auth in [Some(&auth_handle), None] {
+                decl_auth.invalidate_all();
+                let revoked_page = pure_query_visible_events_page(
+                    scoped,
+                    raw,
+                    who,
+                    auth,
+                    &EventsPageQuery::default(),
+                )
+                .expect("revoked caller events page");
+                assert!(
+                    revoked_page.events.is_empty(),
+                    "revoked {who} (auth={}) must see 0 events, got {:?}",
+                    auth.is_some(),
+                    revoked_page.events
+                );
+            }
+        }
+
+        // 6. Bumping proj-a's epoch invalidates the scoped handle.
+        store.bump_scope_epoch(&alice, "proj-a").unwrap();
+        assert!(pure_query_visible_events_page(
+            &alice_a,
+            raw,
+            ALICE,
+            Some(&auth_handle),
+            &EventsPageQuery::default(),
+        )
+        .is_err());
     }
 }
 

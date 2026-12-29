@@ -12,7 +12,9 @@ use impromptu_core::tool::{DoorClass, ToolAuthState, ToolAuthorizer, ToolInvocat
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -136,6 +138,131 @@ pub(crate) fn check_workspace_jail(
             if probe.exists() {
                 canonical_root_check(probe, root)?;
             }
+        }
+    }
+    Ok(())
+}
+
+fn push_path_parts(path: &Path, out: &mut Vec<OsString>) {
+    for comp in path.components() {
+        match comp {
+            Component::RootDir | Component::Prefix(_) | Component::CurDir => {}
+            Component::ParentDir => out.push(OsString::from("..")),
+            Component::Normal(name) => out.push(name.to_os_string()),
+        }
+    }
+}
+
+/// Resolves an absolute path component-by-component from `/`, following each symlink (including
+/// dangling symlinks, up to 16 hops) before popping `..` (clamped at `/`) so symlink-parent
+/// traversals such as `link/../secret` match kernel path resolution.
+fn resolve_path_following_symlinks(path: &Path) -> Result<PathBuf, String> {
+    if !path.is_absolute() {
+        return Err(format!(
+            "cannot resolve non-absolute path '{}'",
+            path.display()
+        ));
+    }
+    let mut initial = Vec::new();
+    push_path_parts(path, &mut initial);
+    let mut pending = VecDeque::from(initial);
+    let mut cur = PathBuf::from("/");
+    let mut hops = 0usize;
+    let mut missing = false;
+
+    while let Some(part) = pending.pop_front() {
+        if part == ".." {
+            // `PathBuf::pop` leaves "/" unchanged, clamping `..` at the filesystem root.
+            cur.pop();
+            missing = false;
+            continue;
+        }
+        cur.push(&part);
+        if missing {
+            continue;
+        }
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                hops += 1;
+                if hops > 16 {
+                    return Err(format!(
+                        "too many symlink hops while resolving '{}'",
+                        path.display()
+                    ));
+                }
+                let target = std::fs::read_link(&cur)
+                    .map_err(|e| format!("cannot read symlink '{}': {e}", cur.display()))?;
+                if target.is_absolute() {
+                    cur = PathBuf::from("/");
+                } else {
+                    cur.pop();
+                }
+                let mut target_parts = Vec::new();
+                push_path_parts(&target, &mut target_parts);
+                for tp in target_parts.into_iter().rev() {
+                    pending.push_front(tp);
+                }
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                missing = true;
+            }
+            Err(e) => {
+                return Err(format!("cannot inspect path '{}': {e}", cur.display()));
+            }
+        }
+    }
+    Ok(cur)
+}
+
+/// Checks that every filesystem-like path candidate (or bare symlink in `base_cwd`) in `cmd`,
+/// resolved relative to canonical `base_cwd`, stays inside at least one canonical directory in
+/// `canon_roots` (or `spill_dir`).
+pub(crate) fn check_command_paths_in_roots(
+    cmd: &str,
+    base_cwd: &Path,
+    canon_roots: &[PathBuf],
+    spill_dir: Option<&Path>,
+) -> Result<(), String> {
+    if canon_roots.is_empty() {
+        return Err("path containment violation: no allowed roots remain".into());
+    }
+    let canon_spill = spill_dir
+        .filter(|sp| sp.is_absolute())
+        .and_then(|sp| resolve_path_following_symlinks(sp).ok());
+    for cand in collect_shell_path_candidates(cmd) {
+        if cand == "-" || cand == "--" || is_benign_device_path(&cand) {
+            continue;
+        }
+        if !looks_like_fs_path(&cand)
+            && !std::fs::symlink_metadata(base_cwd.join(&cand))
+                .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            continue;
+        }
+        let base = expand_candidate_path(&cand)?;
+        let joined = if base.is_absolute() {
+            base
+        } else {
+            base_cwd.join(base)
+        };
+        let canon_resolved = resolve_path_following_symlinks(&joined)?;
+        if canon_spill
+            .as_ref()
+            .is_some_and(|sp| canon_resolved.starts_with(sp))
+        {
+            continue;
+        }
+        if !canon_roots.iter().any(|root| canon_resolved.starts_with(root)) {
+            let roots_desc = canon_roots
+                .iter()
+                .map(|r| r.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "path '{cand}' resolves to '{}' outside allowed roots [{roots_desc}]",
+                canon_resolved.display()
+            ));
         }
     }
     Ok(())

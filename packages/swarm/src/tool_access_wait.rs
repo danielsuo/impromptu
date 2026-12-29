@@ -1,5 +1,5 @@
 //! Task-level `waiting:human:*` propagation, durable ownership ledger (`swarm.waiting.aod.*`),
-//! pulse annotation/deduplication, and verified `tool_access.resolved` wake extraction.
+//! and verified `tool_access.resolved` wake extraction.
 //!
 //! Keeps `impromptu_swarm` decoupled from `impromptu_services` (zero runtime crate edge) while
 //! preserving `packages/swarm` as the sole owner of `waiting:*`, `attention:*`, and [`AwaitsEdge`].
@@ -19,14 +19,14 @@ use crate::waiting::{
     parse_waiting_tags, plan_attention_tag_ops, reconcile_waiting_after_commit_with_meta,
     strip_node_handle,
     wait_tag_to_actor_handle, waiting_human_tags_for_handles, AttentionReason, AwaitsEdge,
-    SetWaitingOnReq, WaitEventCtx, WaitTagDelta, WaitTarget, EDGE_KIND_AWAITS, EVENT_WAIT_OPENED,
+    SetWaitingOnReq, WaitEventCtx, WaitTagDelta, EDGE_KIND_AWAITS, EVENT_WAIT_OPENED,
     MAX_WAIT_REASON_LEN, WAIT_REASON_CLOSED,
 };
 use crate::wake_router_mode::{is_safe_query_value, strip_prefix_ci};
 use impromptu_core::{Event, Output, StateFn};
 use impromptu_core::state::{
     canonical_agent_principal, is_human_principal, is_store_principal, CommitOp, Node, NodeTagEntry,
-    Precondition, StoreEvent, StoreRead, StoreReadResult, MAX_SNAPSHOT_READS, STORE_PRINCIPAL,
+    Precondition, StoreEvent, STORE_PRINCIPAL,
 };
 use impromptu_core::state::{format_state_node_id, StoreAfterCommit, StoreBackend, StoreBackendExt};
 use serde::{Deserialize, Serialize};
@@ -1307,177 +1307,4 @@ pub(crate) async fn extract_tool_access_resolved_wake(
         detail,
         node,
     }))
-}
-
-/// Snapshot index used by `collect_waiting_for_pulse` to annotate `tool_access_request` items
-/// with linked-task context/priority and suppress redundant owned task-mirror rows only when the
-/// underlying inbox approval is already present in the same pulse response.
-#[derive(Debug, Default)]
-pub(crate) struct PulseAodIndex {
-    inbox_links: BTreeMap<String, AodInboxLink>,
-    linked_tasks: BTreeMap<String, (u8, Option<String>)>,
-    task_ledgers: BTreeMap<String, AodTaskLedger>,
-    present_inbox_targets: BTreeSet<(String, String)>,
-}
-
-fn fetch_live_nodes(store: &dyn StoreBackend, ids: &[String]) -> Result<BTreeMap<String, Node>, String> {
-    let mut out = BTreeMap::new();
-    for chunk in ids.chunks(MAX_SNAPSHOT_READS) {
-        let reads = chunk.iter().map(|id| StoreRead::Node { id: id.clone() }).collect();
-        for res in store.read_snapshot(reads)?.results {
-            if let StoreReadResult::Node(Some(n)) = res {
-                if !n.deleted {
-                    out.insert(n.id.clone(), n);
-                }
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn task_priority_and_title(node: &Node) -> (u8, Option<String>) {
-    let prio = node.body.get("priority").and_then(Value::as_u64).unwrap_or(2).min(4) as u8;
-    let title = non_empty_str(&node.body, "title").map(str::to_string);
-    (prio, title)
-}
-
-impl PulseAodIndex {
-    pub(crate) fn load(
-        store: &dyn StoreBackend,
-        nodes: &BTreeMap<String, Node>,
-        candidates: &[(WaitTarget, NodeTagEntry)],
-    ) -> Result<Self, String> {
-        let mut idx = Self::default();
-        let mut link_sid_to_inbox = BTreeMap::new();
-        for (target, entry) in candidates {
-            let Some(node) = nodes.get(&entry.node_id) else {
-                continue;
-            };
-            let tag = target.to_tag();
-            if is_tool_access_request_node(node) && node.has_tag(&tag) {
-                idx.present_inbox_targets.insert((node.id.clone(), tag));
-                if let Some(sid) = aod_inbox_state_node_id(&node.id) {
-                    link_sid_to_inbox.insert(sid, node.id.clone());
-                }
-            }
-        }
-        if link_sid_to_inbox.is_empty() {
-            return Ok(idx);
-        }
-
-        let link_sids: Vec<String> = link_sid_to_inbox.keys().cloned().collect();
-        let link_nodes = fetch_live_nodes(store, &link_sids)?;
-        let mut extra_ids = BTreeSet::new();
-        let mut ledger_sid_to_task = BTreeMap::new();
-        for (sid, inbox_id) in link_sid_to_inbox {
-            let Some(sn) = link_nodes.get(&sid).filter(|n| !n.body.is_null()) else {
-                continue;
-            };
-            let link: AodInboxLink = serde_json::from_value(sn.body.clone())
-                .map_err(|e| format!("corrupt {sid}: {e}"))?;
-            if let Some(task) = nodes.get(&link.task_id) {
-                idx.linked_tasks.insert(link.task_id.clone(), task_priority_and_title(task));
-                if let Some(tsid) = aod_task_state_node_id(&link.task_id) {
-                    extra_ids.insert(tsid.clone());
-                    ledger_sid_to_task.insert(tsid, link.task_id.clone());
-                }
-            } else {
-                extra_ids.insert(link.task_id.clone());
-            }
-            idx.inbox_links.insert(inbox_id, link);
-        }
-        if extra_ids.is_empty() {
-            return Ok(idx);
-        }
-        let extra_list: Vec<String> = extra_ids.into_iter().collect();
-        let extra_nodes = fetch_live_nodes(store, &extra_list)?;
-        for (tsid, task_id) in ledger_sid_to_task {
-            if let Some(sn) = extra_nodes.get(&tsid).filter(|n| !n.body.is_null()) {
-                let ledger: AodTaskLedger = serde_json::from_value(sn.body.clone())
-                    .map_err(|e| format!("corrupt {tsid}: {e}"))?;
-                idx.task_ledgers.insert(task_id, ledger);
-            }
-        }
-        for link in idx.inbox_links.values() {
-            if !idx.linked_tasks.contains_key(&link.task_id) {
-                if let Some(task) = extra_nodes.get(&link.task_id) {
-                    idx.linked_tasks.insert(link.task_id.clone(), task_priority_and_title(task));
-                }
-            }
-        }
-        Ok(idx)
-    }
-
-    pub(crate) fn is_suppressed_task_mirror(&self, node: &Node, tag: &str) -> bool {
-        if !node.has_tag(TAG_TASK) {
-            return false;
-        }
-        let Some(entry) = self.task_ledgers.get(&node.id).and_then(|l| l.get(tag)) else {
-            return false;
-        };
-        entry.owned
-            && entry
-                .inbox_ids
-                .iter()
-                .any(|iid| self.present_inbox_targets.contains(&(iid.clone(), tag.to_string())))
-    }
-
-    pub(crate) fn effective_priority(&self, node: &Node) -> u8 {
-        if let Some(p) = node.body.get("priority").and_then(Value::as_u64) {
-            return p.min(4) as u8;
-        }
-        self.inbox_links
-            .get(&node.id)
-            .and_then(|l| self.linked_tasks.get(&l.task_id))
-            .map_or(2, |(p, _)| *p)
-    }
-
-    pub(crate) fn fallback_label(node: &Node) -> Option<String> {
-        if !is_tool_access_request_node(node) {
-            return None;
-        }
-        let detail = ["scope", "domain", "target", "tool"]
-            .into_iter()
-            .find_map(|k| non_empty_str(&node.body, k))
-            .map(|raw| sanitize_single_line(raw, MAX_WAKE_FIELD_CHARS))
-            .filter(|s| !s.is_empty());
-        Some(match detail {
-            Some(d) => format!("{INBOX_KIND_TOOL_ACCESS_REQUEST} ({d})"),
-            None => format!("{INBOX_KIND_TOOL_ACCESS_REQUEST} ({})", node.id),
-        })
-    }
-
-    pub(crate) fn annotate_item(&self, node: &Node, tag: &str, item: &mut Value) {
-        let Some(meta) = item.get_mut("meta").and_then(Value::as_object_mut) else {
-            return;
-        };
-        if is_tool_access_request_node(node) {
-            meta.insert("inbox_kind".into(), json!(INBOX_KIND_TOOL_ACCESS_REQUEST));
-            for key in ["tool", "action", "scope", "target"] {
-                if let Some(v) = non_empty_str(&node.body, key) {
-                    meta.insert(key.into(), json!(v));
-                }
-            }
-            if let Some(link) = self.inbox_links.get(&node.id) {
-                meta.insert("task_id".into(), json!(link.task_id));
-                if let Some((_, Some(title))) = self.linked_tasks.get(&link.task_id) {
-                    meta.insert("task_title".into(), json!(title));
-                }
-            }
-        } else if node.has_tag(TAG_TASK) {
-            if let Some(entry) = self.task_ledgers.get(&node.id).and_then(|l| l.get(tag)) {
-                let ids: Vec<&str> = entry
-                    .inbox_ids
-                    .iter()
-                    .filter(|iid| {
-                        self.present_inbox_targets.contains(&((*iid).clone(), tag.to_string()))
-                    })
-                    .map(String::as_str)
-                    .collect();
-                if !ids.is_empty() {
-                    meta.insert("pending_tool_access_inbox_ids".into(), json!(ids));
-                }
-            }
-        }
-    }
 }

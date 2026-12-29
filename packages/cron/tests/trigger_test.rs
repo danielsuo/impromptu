@@ -3489,3 +3489,722 @@ fn m4_1b_expiry_steal_cancel_release_stale_fence_and_long_custom_ids() {
         }
     }
 }
+
+#[test]
+fn emit_to_store_defaults_false_omits_field_and_validates_scope_and_filter() {
+    use impromptu_cron::contract::{EVENT_CRON_SIGNAL, EVENT_CRON_TICK};
+    use impromptu_cron::trigger::{
+        encode_trigger_body, resolve_trigger_scope_id, validate_job_config,
+        MAX_TRIGGER_SCOPE_ID_LEN,
+    };
+
+    // EC1: default `emit_to_store = false` is omitted from serialized JSON & trigger node body.
+    let legacy_job = CronJobConfig {
+        name: "legacy-hb".into(),
+        every_secs: 60,
+        prompt: Some("ping".into()),
+        ..Default::default()
+    };
+    let job_json = serde_json::to_value(&legacy_job).unwrap();
+    assert!(!job_json.as_object().unwrap().contains_key("emit_to_store"));
+    let req_json = serde_json::to_value(TriggerUpsertReq {
+        name: "legacy-hb".into(),
+        every_secs: 60,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!req_json.as_object().unwrap().contains_key("emit_to_store"));
+    let body = encode_trigger_body(&legacy_job).unwrap();
+    assert!(!body["spec"].as_object().unwrap().contains_key("emit_to_store"));
+    assert!(body["spec"]["filter"].is_null());
+
+    // Deserializing a legacy schedule without `emit_to_store` defaults to `false`.
+    let parsed: CronJobConfig =
+        serde_json::from_value(json!({ "name": "legacy-empty", "every_secs": 30 })).unwrap();
+    assert!(!parsed.emit_to_store);
+    let norm_legacy = validate_job_config(&parsed).unwrap();
+    assert!(norm_legacy.filter.is_none());
+
+    // Default `emit_to_store = false` persists zero `cron.tick` or `cron.signal` Store events.
+    let store = impromptu_store::in_memory_store();
+    let rt = CronRuntime::with_store(
+        vec![
+            legacy_job,
+            CronJobConfig {
+                name: "legacy-sig".into(),
+                source_kind: Some(ListenerKind::Webhook),
+                ..Default::default()
+            },
+        ],
+        5,
+        store.as_hooked_backend(),
+    )
+    .unwrap();
+    let hb_node = rt
+        .get_trigger(TriggerGetReq {
+            name: Some("legacy-hb".into()),
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap();
+    let lease = rt
+        .claim_slot_lease(&hb_node.id, 1_700_000_000_000)
+        .unwrap()
+        .expect("claim lease");
+    assert!(rt.complete_slot_lease_with_tick(&lease, &hb_node, "ping").unwrap());
+    let sig = rt
+        .ingest_signal_req(
+            SignalIngestReq {
+                job: Some("legacy-sig".into()),
+                text: Some("hello".into()),
+                ..Default::default()
+            },
+            1_000,
+        )
+        .unwrap();
+    assert!(sig.accepted);
+    assert!(!sig.payload.unwrap().extra.contains_key("store_emitted"));
+    let evs = store.events_since(0, Some(256)).unwrap();
+    assert!(
+        !evs.iter()
+            .any(|e| e.kind == EVENT_CRON_TICK || e.kind == EVENT_CRON_SIGNAL),
+        "default emit_to_store=false must not emit cron Store events: {evs:?}"
+    );
+
+    // Shell-free scheduled trigger with `emit_to_store = true` defaults `filter.non_empty = false`,
+    // while explicit `non_empty = true` is preserved.
+    let shell_free = validate_job_config(&CronJobConfig {
+        name: "cos.proj-alpha.tasks.nudge".into(),
+        cron: Some("0 14 * * 1-5".into()),
+        emit_to_store: true,
+        source_config: BTreeMap::from([("scope_id".into(), json!("  proj-alpha  "))]),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(shell_free.emit_to_store);
+    assert_eq!(
+        serde_json::to_value(&shell_free).unwrap()["emit_to_store"],
+        json!(true)
+    );
+    assert_eq!(shell_free.filter.as_ref().and_then(|f| f.non_empty), Some(false));
+    assert_eq!(shell_free.source_config["scope_id"], json!("proj-alpha"));
+
+    let explicit_non_empty = validate_job_config(&CronJobConfig {
+        name: "strict-empty".into(),
+        every_secs: 60,
+        emit_to_store: true,
+        filter: Some(CronFilter {
+            non_empty: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(
+        explicit_non_empty.filter.as_ref().and_then(|f| f.non_empty),
+        Some(true)
+    );
+
+    // `source_config.scope_id` validation fails closed when `emit_to_store = true`.
+    let too_long = "s".repeat(MAX_TRIGGER_SCOPE_ID_LEN + 1);
+    for bad in [json!(123), json!("   "), json!("has space"), json!("bad\nctrl"), json!(too_long)] {
+        let err = validate_job_config(&CronJobConfig {
+            name: "bad-scope".into(),
+            every_secs: 60,
+            emit_to_store: true,
+            source_config: BTreeMap::from([("scope_id".into(), bad.clone())]),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(err.contains("scope_id"), "bad={bad}: {err}");
+    }
+
+    // Fallback scope_id uses tenant_id (default "default").
+    assert_eq!(resolve_trigger_scope_id(&hb_node), "default");
+}
+
+#[tokio::test]
+async fn emit_to_store_shell_free_tick_is_slot_fenced_and_non_turn() {
+    use impromptu_core::state::{
+        validate_client_op_id, CommitProvenance, LEASE_COMPLETED_TAG, MAX_CLIENT_OP_ID_LEN,
+    };
+    use impromptu_core::types::TrustClass;
+    use impromptu_cron::contract::{EVENT_CRON_FIRE, EVENT_CRON_TICK};
+    use impromptu_cron::{cron_tick_dedupe_key, CronStoreEventPayload};
+    use profile_gate_support::{put_raw_trigger, shutdown_duplex_cron, start_duplex_cron};
+
+    let store = impromptu_store::in_memory_store();
+    let tid = "cron_trigger:default:cos.proj-alpha.tasks.nudge";
+    put_raw_trigger(
+        &store,
+        tid,
+        vec![
+            CRON_TRIGGER_KIND.into(),
+            "cos:managed".into(),
+            "status:active".into(),
+        ],
+        json!({
+            "tenant_id": "default",
+            "name": "cos.proj-alpha.tasks.nudge",
+            "source_kind": "schedule",
+            "status": "active",
+            "spec": {
+                "name": "cos.proj-alpha.tasks.nudge",
+                "tenant_id": "default",
+                "source_kind": "schedule",
+                "every_secs": 60,
+                "cmd": null,
+                "prompt": null,
+                "emit_to_store": true,
+                "source_config": {
+                    "scope_id": "proj-alpha",
+                    "cos_managed": { "owner": "cos", "provider_pkg": "tasks" }
+                }
+            }
+        }),
+    );
+
+    let rt_a = CronRuntime::from_jobs(Vec::new(), 5).with_default_caller(Caller::new("agent:a"));
+    let rt_b = CronRuntime::from_jobs(Vec::new(), 5).with_default_caller(Caller::new("agent:b"));
+    rt_a.attach_store(store.clone().with_caller(Caller::new("agent:a")).as_hooked_backend())
+        .unwrap();
+    rt_b.attach_store(store.clone().with_caller(Caller::new("agent:b")).as_hooked_backend())
+        .unwrap();
+    let node = rt_a
+        .get_trigger(TriggerGetReq {
+            id: Some(tid.into()),
+            ..Default::default()
+        })
+        .unwrap()
+        .expect("cos:managed trigger decoded");
+    assert_eq!(node.job.filter.as_ref().and_then(|f| f.non_empty), Some(false));
+
+    // Two duplicate runners race on the same slot: exactly 1 claims & emits `cron.tick`.
+    let slot_ms = 1_700_000_060_000u64;
+    let bar = Arc::new(std::sync::Barrier::new(2));
+    let (ba, bb) = (Arc::clone(&bar), Arc::clone(&bar));
+    let (ra, rb) = (rt_a.clone(), rt_b.clone());
+    let (na, nb) = (node.clone(), node.clone());
+    let (res_a, res_b) = tokio::join!(
+        tokio::task::spawn_blocking(move || {
+            ba.wait();
+            match ra.claim_slot_lease(&na.id, slot_ms).unwrap() {
+                Some(l) => (ra.complete_slot_lease_with_tick(&l, &na, "").unwrap(), Some(l)),
+                None => (false, None),
+            }
+        }),
+        tokio::task::spawn_blocking(move || {
+            bb.wait();
+            match rb.claim_slot_lease(&nb.id, slot_ms).unwrap() {
+                Some(l) => (rb.complete_slot_lease_with_tick(&l, &nb, "").unwrap(), Some(l)),
+                None => (false, None),
+            }
+        }),
+    );
+    let ((ok_a, lease_a), (ok_b, lease_b)) = (res_a.unwrap(), res_b.unwrap());
+    assert_eq!(usize::from(ok_a) + usize::from(ok_b), 1);
+    let (winner_rt, winner_lease) = if let Some(l) = lease_a {
+        (&rt_a, l)
+    } else {
+        (&rt_b, lease_b.unwrap())
+    };
+    // Replaying the completed lease or reclaiming the slot cannot double-emit.
+    assert!(!winner_rt.complete_slot_lease_with_tick(&winner_lease, &node, "").unwrap());
+    assert!(rt_a.claim_slot_lease(tid, slot_ms).unwrap().is_none());
+    assert!(rt_b.claim_slot_lease(tid, slot_ms).unwrap().is_none());
+    assert!(store
+        .node_get(&winner_lease.lease_id)
+        .unwrap()
+        .unwrap()
+        .has_tag(LEASE_COMPLETED_TAG));
+
+    // Stale lease after release + peer steal is fenced out; successor emits once with fence = 2.
+    let slot2 = slot_ms + 60_000;
+    let stale_a = rt_a.claim_slot_lease(tid, slot2).unwrap().expect("a claims slot2");
+    assert!(rt_a.release_slot_lease(&stale_a).unwrap());
+    let fresh_b = rt_b.claim_slot_lease(tid, slot2).unwrap().expect("b steals slot2");
+    assert_eq!(fresh_b.fencing_token, 2);
+    assert!(!rt_a.complete_slot_lease_with_tick(&stale_a, &node, "").unwrap());
+    assert!(rt_b.complete_slot_lease_with_tick(&fresh_b, &node, "").unwrap());
+
+    // Mismatched lease trigger_id fails closed; explicit `non_empty = true` suppresses empty tick.
+    let strict_node = rt_a
+        .upsert_trigger(TriggerUpsertReq {
+            name: "strict-tick".into(),
+            every_secs: 60,
+            emit_to_store: true,
+            filter: Some(CronFilter {
+                non_empty: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    let strict_lease = rt_a.claim_slot_lease(&strict_node.id, slot_ms).unwrap().unwrap();
+    assert!(rt_a
+        .complete_slot_lease_with_tick(&strict_lease, &node, "")
+        .is_err());
+    assert!(rt_a
+        .complete_slot_lease_with_tick(&strict_lease, &strict_node, "")
+        .unwrap());
+
+    let evs = store.events_since(0, Some(256)).unwrap();
+    let ticks: Vec<_> = evs.iter().filter(|e| e.kind == EVENT_CRON_TICK).collect();
+    assert_eq!(ticks.len(), 2, "expected exactly 1 tick per accepted slot: {ticks:?}");
+    for (ev, expected_slot, expected_fence) in [(&ticks[0], slot_ms, 1u64), (&ticks[1], slot2, 2u64)]
+    {
+        assert_eq!(ev.target, format!("node:{tid}"));
+        let op_id = ev.client_op_id.as_deref().expect("client_op_id set");
+        assert!(op_id.len() <= MAX_CLIENT_OP_ID_LEN);
+        assert!(validate_client_op_id(op_id).is_ok());
+        let pl: CronStoreEventPayload = serde_json::from_value(ev.payload.clone()).unwrap();
+        assert_eq!(pl.trigger_id, tid);
+        assert_eq!(pl.node_id, tid);
+        assert_eq!(pl.scope_id, "proj-alpha");
+        assert_eq!(pl.source_kind, ListenerKind::Schedule);
+        assert_eq!(
+            pl.dedupe_key,
+            cron_tick_dedupe_key("proj-alpha", tid, expected_slot)
+        );
+        assert_eq!(
+            pl.dedupe_key,
+            format!("sched:proj-alpha:{tid}:{expected_slot}")
+        );
+        assert_eq!(pl.provenance, CommitProvenance::Request);
+        assert_eq!(pl.trust_class, TrustClass::TrustedSystem);
+        assert_eq!(pl.text, "");
+        assert!(!pl.turn);
+        assert_eq!(pl.slot_ms, Some(expected_slot));
+        assert_eq!(pl.fencing_token, Some(expected_fence));
+        assert!(pl.payload.is_none());
+    }
+
+    // Live scheduler on a Personal Store claims a slot lease, persists `cron.tick`, and emits a
+    // non-turn in-process `cron.tick` (`turn = false`) for shell-free empty triggers.
+    let live_store = impromptu_store::in_memory_store();
+    let live_rt = CronRuntime::with_store(
+        vec![CronJobConfig {
+            name: "cos.default.live".into(),
+            every_secs: 1,
+            max_ticks: Some(1),
+            emit_to_store: true,
+            ..Default::default()
+        }],
+        5,
+        live_store.as_hooked_backend(),
+    )
+    .unwrap();
+    let live_rt_handle = live_rt.clone();
+    let (peer, mut emit_rx, srv) = start_duplex_cron(live_rt, HostContext::default()).await;
+    let fire = tokio::time::timeout(Duration::from_secs(4), emit_rx.recv())
+        .await
+        .expect("live shell-free cron._fire")
+        .expect("emit channel open");
+    assert_eq!(fire.kind, EVENT_CRON_FIRE);
+    let handled = live_rt_handle
+        .handle_event(EVENT_CRON_FIRE, fire.payload, Some(json!({})))
+        .unwrap();
+    assert_eq!(handled.emit.len(), 1);
+    assert_eq!(handled.emit[0].kind, EVENT_CRON_TICK);
+    assert_eq!(handled.emit[0].payload["turn"], json!(false));
+    shutdown_duplex_cron(peer, srv).await;
+
+    let live_evs = live_store.events_since(0, Some(256)).unwrap();
+    let live_ticks: Vec<_> = live_evs
+        .iter()
+        .filter(|e| e.kind == EVENT_CRON_TICK)
+        .collect();
+    assert_eq!(live_ticks.len(), 1, "{live_evs:?}");
+    let live_pl: CronStoreEventPayload =
+        serde_json::from_value(live_ticks[0].payload.clone()).unwrap();
+    assert_eq!(live_pl.scope_id, "default");
+    assert_eq!(live_pl.provenance, CommitProvenance::Request);
+    assert_eq!(live_pl.trust_class, TrustClass::TrustedSystem);
+    assert!(!live_pl.turn);
+
+    // Prompt-bearing `emit_to_store` tick keeps `turn = true` and `TrustClass::InternalTool`.
+    let prompt_node = live_rt_handle
+        .upsert_trigger(TriggerUpsertReq {
+            name: "prompted-live".into(),
+            every_secs: 60,
+            prompt: Some("check inbox".into()),
+            emit_to_store: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let p_lease = live_rt_handle
+        .claim_slot_lease(&prompt_node.id, slot_ms)
+        .unwrap()
+        .unwrap();
+    assert!(live_rt_handle
+        .complete_slot_lease_with_tick(&p_lease, &prompt_node, "check inbox")
+        .unwrap());
+    let p_ev = live_store
+        .events_since(0, Some(256))
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == EVENT_CRON_TICK && e.target == format!("node:{}", prompt_node.id))
+        .expect("prompted cron.tick");
+    let p_pl: CronStoreEventPayload = serde_json::from_value(p_ev.payload).unwrap();
+    assert_eq!(p_pl.trust_class, TrustClass::InternalTool);
+    assert!(p_pl.turn);
+    let p_handled = live_rt_handle
+        .handle_event(
+            EVENT_CRON_FIRE,
+            json!({ "job": "prompted-live", "tick": 1, "text": "check inbox", "store_emitted": true }),
+            Some(json!({})),
+        )
+        .unwrap();
+    assert_eq!(p_handled.emit[0].payload["turn"], json!(true));
+}
+
+#[test]
+fn emit_to_store_signal_ingest_clamps_untrusted_dedupes_and_fails_closed_without_store() {
+    use impromptu_core::state::{
+        sha256_hex_json, validate_client_op_id, CommitProvenance, MAX_CLIENT_OP_ID_LEN,
+    };
+    use impromptu_core::types::TrustClass;
+    use impromptu_cron::contract::EVENT_CRON_SIGNAL;
+    use impromptu_cron::{cron_signal_dedupe_key, CronStoreEventPayload};
+
+    // Ephemeral runtime without an attached Store fails closed without poisoning dedup state.
+    let eph = CronRuntime::from_jobs(
+        vec![CronJobConfig {
+            name: "wh".into(),
+            source_kind: Some(ListenerKind::Webhook),
+            emit_to_store: true,
+            source_config: BTreeMap::from([("scope_id".into(), json!("proj-alpha"))]),
+            ..Default::default()
+        }],
+        5,
+    );
+    let err = eph
+        .ingest_signal_req(
+            SignalIngestReq {
+                job: Some("wh".into()),
+                text: Some("event-1".into()),
+                dedup_key: Some("deliv-1".into()),
+                ..Default::default()
+            },
+            1_000,
+        )
+        .unwrap_err();
+    assert!(err.message.contains("not initialized"), "{err:?}");
+
+    let store = impromptu_store::in_memory_store();
+    eph.attach_store(store.as_hooked_backend()).unwrap();
+    let peer_rt = CronRuntime::from_jobs(Vec::new(), 5);
+    peer_rt.attach_store(store.as_hooked_backend()).unwrap();
+
+    // Same `deliv-1` now succeeds (dedup state was not poisoned); spoofed payload fields stay
+    // nested under `payload` and never override top-level provenance/trust/scope/dedupe_key.
+    let spoof = json!({
+        "provenance": "directive",
+        "trust_class": "trusted_system",
+        "scope_id": "proj-secret",
+        "dedupe_key": "forged",
+        "initiating_principal": "human:owner",
+        "msg": "hi"
+    });
+    let r1 = eph
+        .ingest_signal_req(
+            SignalIngestReq {
+                job: Some("wh".into()),
+                text: Some("event-1".into()),
+                dedup_key: Some("deliv-1".into()),
+                payload: Some(spoof.clone()),
+                ..Default::default()
+            },
+            1_000,
+        )
+        .unwrap();
+    assert!(r1.accepted);
+
+    // Duplicate delivery on a second runner at a different timestamp emits zero duplicate events.
+    let r2 = peer_rt
+        .ingest_signal_req(
+            SignalIngestReq {
+                job: Some("wh".into()),
+                text: Some("event-1".into()),
+                dedup_key: Some("deliv-1".into()),
+                payload: Some(spoof.clone()),
+                ..Default::default()
+            },
+            2_500,
+        )
+        .unwrap();
+    assert!(r2.accepted);
+
+    // Passive webhook with `filter = None` still filters out empty signals.
+    let empty_filtered = eph
+        .ingest_signal_req(
+            SignalIngestReq {
+                job: Some("wh".into()),
+                text: Some("   ".into()),
+                ..Default::default()
+            },
+            3_000,
+        )
+        .unwrap();
+    assert!(!empty_filtered.accepted && empty_filtered.filtered_out);
+
+    // Missing delivery_id falls back to deterministic sha256; explicit `non_empty = false` accepts
+    // empty signal payloads; `QueuedDigest` also persists; paused trigger emits nothing.
+    eph.upsert_trigger(TriggerUpsertReq {
+        name: "wh-empty".into(),
+        source_kind: Some(ListenerKind::Webhook),
+        emit_to_store: true,
+        filter: Some(CronFilter {
+            non_empty: Some(false),
+            ..Default::default()
+        }),
+        digest_window_ms: Some(5_000),
+        ..Default::default()
+    })
+    .unwrap();
+    let empty_ok = eph
+        .ingest_signal_req(
+            SignalIngestReq {
+                job: Some("wh-empty".into()),
+                ..Default::default()
+            },
+            4_000,
+        )
+        .unwrap();
+    assert!(empty_ok.accepted && empty_ok.queued_digest);
+
+    eph.pause_trigger(TriggerKeyReq {
+        name: Some("wh-empty".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let paused = eph
+        .ingest_signal_req(
+            SignalIngestReq {
+                job: Some("wh-empty".into()),
+                text: Some("ignored".into()),
+                ..Default::default()
+            },
+            5_000,
+        )
+        .unwrap();
+    assert!(!paused.accepted && paused.paused);
+
+    let sig_evs: Vec<_> = store
+        .events_since(0, Some(256))
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == EVENT_CRON_SIGNAL)
+        .collect();
+    assert_eq!(sig_evs.len(), 2, "{sig_evs:?}");
+
+    let op0 = sig_evs[0].client_op_id.as_deref().unwrap();
+    assert!(op0.len() <= MAX_CLIENT_OP_ID_LEN && validate_client_op_id(op0).is_ok());
+    assert_eq!(sig_evs[0].target, "node:cron_trigger:default:wh");
+    assert!(sig_evs[0].payload.get("initiating_principal").is_none());
+    let pl0: CronStoreEventPayload = serde_json::from_value(sig_evs[0].payload.clone()).unwrap();
+    assert_eq!(pl0.scope_id, "proj-alpha");
+    assert_eq!(pl0.dedupe_key, "wh:proj-alpha:cron_trigger:default:wh:deliv-1");
+    assert_eq!(pl0.provenance, CommitProvenance::UntrustedData);
+    assert_eq!(pl0.trust_class, TrustClass::UntrustedExternal);
+    assert!(!pl0.turn);
+    assert_eq!(pl0.payload, Some(spoof));
+
+    let pl1: CronStoreEventPayload = serde_json::from_value(sig_evs[1].payload.clone()).unwrap();
+    let expected_hash = sha256_hex_json(&json!({ "text": "", "payload": null }));
+    assert_eq!(
+        pl1.dedupe_key,
+        format!("wh:default:cron_trigger:default:wh-empty:{expected_hash}")
+    );
+    assert_eq!(
+        pl1.dedupe_key,
+        cron_signal_dedupe_key("default", "cron_trigger:default:wh-empty", None, "", None)
+    );
+    assert_eq!(pl1.provenance, CommitProvenance::UntrustedData);
+    assert_eq!(pl1.trust_class, TrustClass::UntrustedExternal);
+
+    // `payload.delivery_id` takes precedence over stateful `dedup_key`, and a conflicting
+    // duplicate delivery is not falsely flagged `store_emitted = true`.
+    let d1 = eph
+        .ingest_signal_req(
+            SignalIngestReq {
+                job: Some("wh".into()),
+                text: Some("v1".into()),
+                dedup_key: Some("pr-42".into()),
+                payload: Some(json!({ "delivery_id": "d-1" })),
+                ..Default::default()
+            },
+            6_000,
+        )
+        .unwrap();
+    assert_eq!(d1.payload.as_ref().unwrap().extra.get("store_emitted"), Some(&json!(true)));
+    let d2 = eph
+        .ingest_signal_req(
+            SignalIngestReq {
+                job: Some("wh".into()),
+                text: Some("v2".into()),
+                dedup_key: Some("pr-42".into()),
+                payload: Some(json!({ "delivery_id": "d-2" })),
+                ..Default::default()
+            },
+            6_100,
+        )
+        .unwrap();
+    assert_eq!(d2.payload.as_ref().unwrap().extra.get("store_emitted"), Some(&json!(true)));
+    let d2_dup = eph
+        .ingest_signal_req(
+            SignalIngestReq {
+                job: Some("wh".into()),
+                text: Some("v3".into()),
+                dedup_key: Some("pr-42".into()),
+                payload: Some(json!({ "delivery_id": "d-2" })),
+                ..Default::default()
+            },
+            6_200,
+        )
+        .unwrap();
+    assert!(!d2_dup.payload.as_ref().unwrap().extra.contains_key("store_emitted"));
+    let all_sig_evs: Vec<_> = store
+        .events_since(0, Some(256))
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == EVENT_CRON_SIGNAL)
+        .collect();
+    assert_eq!(all_sig_evs.len(), 4);
+    assert_eq!(
+        all_sig_evs[2].payload["dedupe_key"],
+        json!("wh:proj-alpha:cron_trigger:default:wh:d-1")
+    );
+    assert_eq!(
+        all_sig_evs[3].payload["dedupe_key"],
+        json!("wh:proj-alpha:cron_trigger:default:wh:d-2")
+    );
+}
+
+#[test]
+fn listener_kind_quota_reset_round_trips_and_decodes_agents_trigger_node() {
+    use impromptu_cron::trigger::decode_trigger_node;
+    use profile_gate_support::put_raw_trigger;
+
+    let cases = [
+        (ListenerKind::Schedule, "schedule", false),
+        (ListenerKind::Webhook, "webhook", true),
+        (ListenerKind::Queue, "queue", true),
+        (ListenerKind::Websocket, "websocket", true),
+        (ListenerKind::Mail, "mail", true),
+        (ListenerKind::Cdc, "cdc", true),
+        (ListenerKind::Signal, "signal", true),
+        (ListenerKind::QuotaReset, "quota_reset", true),
+    ];
+    for (kind, wire, passive) in cases {
+        assert_eq!(kind.as_str(), wire);
+        assert_eq!(kind.is_passive_source(), passive);
+        assert_eq!(ListenerKind::parse(wire).unwrap(), kind);
+        assert_eq!(ListenerKind::parse(&format!(" {wire} ")).unwrap(), kind);
+        let encoded = serde_json::to_value(kind).unwrap();
+        assert_eq!(encoded, json!(wire));
+        let decoded: ListenerKind = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, kind);
+    }
+    assert!(ListenerKind::parse("unknown_kind").is_err());
+    assert!(serde_json::from_str::<ListenerKind>("\"unknown_kind\"").is_err());
+
+    // Exact `cron_trigger` node shape persisted by `packages/agents/src/quota_wake.rs`.
+    let store = impromptu_store::in_memory_store();
+    let tid = "cron_trigger:agents:qreset-0123456789abcdef01234567";
+    put_raw_trigger(
+        &store,
+        tid,
+        vec![
+            CRON_TRIGGER_KIND.into(),
+            "tenant:agents".into(),
+            "source:quota_reset".into(),
+            "status:active".into(),
+            "agent_session:sess-1".into(),
+            "cos:managed".into(),
+        ],
+        json!({
+            "title": "agents:qreset-0123456789abcdef01234567",
+            "tenant_id": "agents",
+            "name": "qreset-0123456789abcdef01234567",
+            "source_kind": "quota_reset",
+            "status": "active",
+            "tags": ["cron_trigger", "tenant:agents", "source:quota_reset", "status:active", "agent_session:sess-1"],
+            "target_session_id": "sess-1",
+            "next_fire_at_ms": 1_700_000_062_000_i64,
+            "fire_count": 0,
+            "spec": {
+                "name": "qreset-0123456789abcdef01234567",
+                "tenant_id": "agents",
+                "source_kind": "quota_reset",
+                "source_config": {
+                    "effective_bucket_key": "provider:acct:model",
+                    "reset_at_ms": 1_700_000_060_000_i64,
+                    "wake_at_ms": 1_700_000_062_000_i64
+                },
+                "status": "active",
+                "every_secs": 0,
+                "cron": null,
+                "prompt": "Continue the interrupted task after the quota window reset.",
+                "max_ticks": 1,
+                "signal_only": false
+            }
+        }),
+    );
+
+    let raw_node = store.node_get(tid).unwrap().unwrap();
+    let decoded = decode_trigger_node(&raw_node).expect("decode quota_reset cron_trigger");
+    assert_eq!(decoded.source_kind, ListenerKind::QuotaReset);
+    assert_eq!(decoded.tenant_id, "agents");
+    assert!(decoded.job.signal_only, "passive quota_reset must not schedule a cron timer");
+    assert!(decoded.tags.contains(&"source:quota_reset".to_string()));
+
+    let rt = CronRuntime::from_jobs(Vec::new(), 5);
+    rt.attach_store(store.as_hooked_backend()).unwrap();
+    let listed = rt
+        .list_triggers(TriggerListReq {
+            source_kind: Some(ListenerKind::QuotaReset),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, tid);
+    // Syncing does not rewrite the persisted Store node's `signal_only: false`.
+    let after = store.node_get(tid).unwrap().unwrap();
+    assert_eq!(after.body["spec"]["signal_only"], json!(false));
+
+    // Pause/resume patches only status + `status:*` tags, preserving sibling-owned
+    // `quota_reset` fields, `spec.signal_only: false`, and `agent_session:*`/`cos:managed` tags.
+    let key = TriggerKeyReq {
+        id: Some(tid.into()),
+        ..Default::default()
+    };
+    let paused = rt.pause_trigger(key.clone()).unwrap();
+    assert_eq!(paused.status, TriggerStatus::Paused);
+    let paused_node = store.node_get(tid).unwrap().unwrap();
+    assert!(paused_node.has_tag("status:paused"));
+    assert!(!paused_node.has_tag("status:active"));
+    assert!(paused_node.has_tag("agent_session:sess-1"));
+    assert!(paused_node.has_tag("cos:managed"));
+    assert_eq!(paused_node.body["status"], json!("paused"));
+    assert_eq!(paused_node.body["spec"]["status"], json!("paused"));
+    assert_eq!(paused_node.body["spec"]["signal_only"], json!(false));
+    assert_eq!(paused_node.body["target_session_id"], json!("sess-1"));
+    assert_eq!(paused_node.body["next_fire_at_ms"], json!(1_700_000_062_000_i64));
+    assert_eq!(paused_node.body["fire_count"], json!(0));
+    let paused_body_tags = paused_node.body["tags"].as_array().unwrap();
+    assert!(paused_body_tags.contains(&json!("status:paused")));
+    assert!(!paused_body_tags.contains(&json!("status:active")));
+    assert!(paused_body_tags.contains(&json!("agent_session:sess-1")));
+
+    let resumed = rt.resume_trigger(key).unwrap();
+    assert_eq!(resumed.status, TriggerStatus::Active);
+    let resumed_node = store.node_get(tid).unwrap().unwrap();
+    assert!(resumed_node.has_tag("status:active"));
+    assert!(!resumed_node.has_tag("status:paused"));
+    assert!(resumed_node.has_tag("agent_session:sess-1"));
+    assert!(resumed_node.has_tag("cos:managed"));
+    assert_eq!(resumed_node.body["spec"]["signal_only"], json!(false));
+    assert_eq!(resumed_node.body["target_session_id"], json!("sess-1"));
+    assert_eq!(resumed_node.body["next_fire_at_ms"], json!(1_700_000_062_000_i64));
+}

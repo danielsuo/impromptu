@@ -1,0 +1,87 @@
+# Opt-in Chief of Staff sidecar for packages/media.
+# Inert when packages/cos is disabled; single-Scope, agent_self only.
+schema_version = 1
+provider = "media"
+
+[[triggers]]
+id = "proposal_cdc"
+title = "Media proposal node updated"
+listener_kind = "cdc"
+event_kinds = ["node.put"]
+subject_key_field = "payload.node_id"
+dedupe_key_template = "media:proposal:{scope}:{node_id}:{seq}"
+coalesce_window_ms = 120000
+max_coalesce_items = 20
+default_trust_class = "untrusted_external"
+default_provenance = "untrusted_data"
+
+[[triggers]]
+id = "weekday_digest"
+title = "Weekday media digest window"
+listener_kind = "schedule"
+event_kinds = ["cron.tick"]
+schedule = "0 14 * * 1-5"
+dedupe_key_template = "media:digest:{scope}:{slot_ms}"
+coalesce_window_ms = 120000
+max_coalesce_items = 20
+default_trust_class = "internal_tool"
+default_provenance = "request"
+
+[[loops]]
+id = "digest_curation"
+title = "Media proposal digest curation"
+description = "Collects newly distilled public media proposals within one Scope, waits for the digest window, and ranks up to five items for human triage."
+cardinality = "singleton_per_scope"
+max_active_runs_per_scope = 1
+default_enabled = false
+entry = "collect"
+start_triggers = ["media.proposal_cdc", "media.weekday_digest"]
+acting_mode = "agent_self"
+max_iterations = 720
+max_iterations_per_burst = 10
+max_iterations_per_24h = 24
+max_steps_per_iter = 8
+min_cooldown_ms = 60000
+max_event_hops = 4
+quiet_streak_pause_after = 3
+inactivity_pause_days = 7
+
+[loops.budget]
+tokens = 80000
+cost_micros = 500000
+steps = 240
+agents = 24
+global_repairs = 8
+ttl_ms = 2592000000
+max_depth = 2
+
+[[loops.steps]]
+id = "collect"
+loop_header = true
+kind = "probe"
+tool = "media_status"
+door = "read"
+timeout_ms = 10000
+allowed_next = ["wait_window", "rank_brief"]
+allow_done = true
+
+[[loops.steps]]
+id = "wait_window"
+kind = "wait"
+matcher_trigger = "media.weekday_digest"
+timeout_ms = 86400000
+on_event = "rank_brief"
+on_timeout = "collect"
+allowed_next = ["rank_brief", "collect"]
+
+[[loops.steps]]
+id = "rank_brief"
+kind = "agent"
+context_mode = "clear"
+max_door = "read"
+allowed_tools = ["media_status", "cos_step_return"]
+stage_target_tool = "media_feedback"
+stage_policy = "always_review"
+timeout_ms = 90000
+allowed_next = ["collect"]
+allow_done = true

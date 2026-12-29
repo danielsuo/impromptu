@@ -44,20 +44,34 @@ pub use model::{
     POLICY_PROTECTED_WRITES, POLICY_RBAC, POLICY_STATE_MACHINE, POLICY_TABLE_RULES,
     POLICY_TAG_RULES,
 };
-pub use scope_rbac::{
-    approval_vote_node_id, check_backend_targeted_read, compute_effective_eligible,
-    eval_scope_access_sync, evaluate_approval_tally, evaluate_scope_chain, parse_scope_acl_entry,
-    ApprovalPolicy, ApprovalRule, ApprovalTallyOutcome, ApprovalVerdict, ApprovalVoteBody,
-    EffectiveScopeEval, ScopeAclEntry, ScopeOpKind, ScopeSubject, MAX_SCOPE_INHERITANCE_HOPS,
-    OPAQUE_PERMISSION_DENIED,
+pub(crate) use scope_rbac::{
+    closed_subscription, execute_scoped_active_nodes_page, execute_scoped_read,
+    filter_scoped_table_result, lookup_scoped_commit_dedupe, prepare_scoped_commit,
+    prepare_scoped_table_query, read_scope_descriptor_with, resolve_deleted_node_scope,
+    spawn_scoped_subscription, stamp_event_payload_scope, stamp_table_event_payload_scope,
+    verify_commit_result_in_scope,
 };
-pub(crate) use tokens::{ct_eq_32, decode_hex_32};
+pub use scope_rbac::{
+    approval_vote_node_id, check_backend_targeted_read, compute_effective_eligible, edge_scope_id,
+    eval_scope_access_sync, evaluate_approval_tally, evaluate_scope_chain, event_scope_id,
+    is_scope_policy_node_id, node_scope_id, parse_scope_acl_entry, parse_scope_descriptor,
+    parse_scope_policy_node_id, scope_descriptor_node_id, scope_policy_node_id,
+    verify_scope_token_live, ApprovalPolicy, ApprovalRule, ApprovalTallyOutcome, ApprovalVerdict,
+    ApprovalVoteBody, EffectiveScopeEval, ScopeAclEntry, ScopeDescriptor, ScopeOpKind,
+    ScopePolicyNodeRef, ScopeReadAuthorizer, ScopeSubject, MAX_SCOPE_INHERITANCE_HOPS,
+    MAX_SCOPE_POLICY_KEY_LEN, OPAQUE_PERMISSION_DENIED, POLICY_SCOPE_PREFIX,
+    SCOPE_READ_AUTHORIZER_NAME,
+};
+pub(crate) use tokens::{ct_eq_32, decode_hex_32, validate_scope_attenuation};
 pub use tokens::{
-    generate_store_secret, hmac_sha256, is_store_secret_env, mint_delegated_tag_token,
-    mint_delegated_tag_token_with_rules, mint_store_auth_token, normalize_auth_scope,
-    read_admin_token_env, read_admin_token_file, socket_admin_token_path,
-    verify_delegated_tag_token, verify_delegated_tag_token_with_rules, verify_store_auth_token,
-    write_admin_token_file,
+    generate_store_secret, hmac_sha256, is_store_secret_env, is_strict_child_scope,
+    mint_child_scope_token, mint_delegated_tag_token, mint_delegated_tag_token_with_rules,
+    mint_scope_token, mint_store_auth_token, normalize_auth_scope, read_admin_token_env,
+    read_admin_token_file, scope_id_tag, socket_admin_token_path, validate_scope_id,
+    verify_delegated_tag_token, verify_delegated_tag_token_with_rules, verify_scope_token,
+    verify_store_auth_token, write_admin_token_file, ScopeError, ScopeToken, ScopeTokenClaims,
+    DEFAULT_SCOPE_ID, INITIAL_SCOPE_EPOCH, MAX_SCOPE_ID_LEN, MAX_SCOPE_TOKEN_ID_LEN,
+    SCOPE_ID_FIELD, SCOPE_ID_TAG_PREFIX, SCOPE_TOKEN_PREFIX,
 };
 
 use crate::backend::{
@@ -617,6 +631,21 @@ impl ProtectedWrites {
                 (multi_user, is_store, is_human, is_privileged, is_admin),
             )
             .await?;
+        let scope_caller = scope_rbac::ScopePolicyCaller {
+            caller,
+            is_store,
+            is_human,
+            is_privileged,
+            provenance: cm.provenance,
+            has_scope_token: cm.scope_token.is_some(),
+        };
+        if let Err(err) =
+            scope_rbac::validate_scope_policy_ops_async(&scope_caller, preconditions, ops, state)
+                .await
+        {
+            crate::hooks::set_validator_error(Some(err.clone()));
+            return Err(err);
+        }
 
         let validators = self.validators.snapshot();
         let vctx = CommitValidateContext {
@@ -687,6 +716,7 @@ impl ProtectedWrites {
         // AddTags/RemoveTags/DeleteNode/PutEdge see consistent ownership and final tags/body.
         let mut staged_nodes: BTreeMap<String, Option<Node>> = BTreeMap::new();
         let mut initial_node_tags: BTreeMap<String, Option<Vec<String>>> = BTreeMap::new();
+        let mut initial_scope_tags: BTreeMap<String, Option<String>> = BTreeMap::new();
         let mut pending_put_edges: BTreeMap<(String, Handle, String), &EdgeSchema> =
             BTreeMap::new();
         let mut staged_owned_by: BTreeMap<String, String> = BTreeMap::new();
@@ -793,6 +823,16 @@ impl ProtectedWrites {
                                 )?;
                             }
                             if let Some(nid) = clean_id {
+                                let prev_scope =
+                                    initial_scope_tags.get(nid).and_then(Option::as_deref);
+                                scope_rbac::check_unscoped_scope_tag_transition(
+                                    nid, prev_scope, &norm_tags, body, None,
+                                )?;
+                                if prev_scope.is_none() {
+                                    if let Some(s) = scope_rbac::extract_scope_tag(&norm_tags)? {
+                                        initial_scope_tags.insert(nid.to_string(), Some(s));
+                                    }
+                                }
                                 if schema_active {
                                     initial_node_tags.entry(nid.to_string()).or_insert(None);
                                 }
@@ -896,6 +936,17 @@ impl ProtectedWrites {
                                 }
                                 norm_tags
                             };
+                            if !initial_scope_tags.contains_key(nid) {
+                                initial_scope_tags.insert(
+                                    nid.to_string(),
+                                    scope_rbac::extract_scope_tag(&cur.tags)?,
+                                );
+                            }
+                            let prev_scope =
+                                initial_scope_tags.get(nid).and_then(Option::as_deref);
+                            scope_rbac::check_unscoped_scope_tag_transition(
+                                nid, prev_scope, &final_tags, body, None,
+                            )?;
                             if schema_active {
                                 initial_node_tags
                                     .entry(nid.to_string())
@@ -950,6 +1001,15 @@ impl ProtectedWrites {
                                 let mut body = serde_json::json!({});
                                 crate::backend::apply_json_merge_patch(&mut body, patch)
                                     .map_err(CommitError::Validation)?;
+                                let prev_scope =
+                                    initial_scope_tags.get(nid).and_then(Option::as_deref);
+                                scope_rbac::check_unscoped_scope_tag_transition(
+                                    nid,
+                                    prev_scope,
+                                    &[],
+                                    &body,
+                                    Some(patch),
+                                )?;
                                 if schema_active {
                                     initial_node_tags.entry(nid.to_string()).or_insert(None);
                                 }
@@ -974,6 +1034,12 @@ impl ProtectedWrites {
                                     "caller '{caller}' cannot modify protected node '{nid}'"
                                 )));
                             }
+                            if !initial_scope_tags.contains_key(nid) {
+                                initial_scope_tags.insert(
+                                    nid.to_string(),
+                                    scope_rbac::extract_scope_tag(&cur.tags)?,
+                                );
+                            }
                             if schema_active {
                                 initial_node_tags
                                     .entry(nid.to_string())
@@ -981,6 +1047,15 @@ impl ProtectedWrites {
                             }
                             crate::backend::apply_json_merge_patch(&mut cur.body, patch)
                                 .map_err(CommitError::Validation)?;
+                            let prev_scope =
+                                initial_scope_tags.get(nid).and_then(Option::as_deref);
+                            scope_rbac::check_unscoped_scope_tag_transition(
+                                nid,
+                                prev_scope,
+                                &cur.tags,
+                                &cur.body,
+                                Some(patch),
+                            )?;
                             cur.version += 1;
                             staged_nodes.insert(nid.to_string(), Some(cur));
                         }
@@ -1056,6 +1131,12 @@ impl ProtectedWrites {
                                 }
                             }
                         }
+                        if !initial_scope_tags.contains_key(nid) {
+                            initial_scope_tags.insert(
+                                nid.to_string(),
+                                scope_rbac::extract_scope_tag(&cur.tags)?,
+                            );
+                        }
                         if schema_active {
                             // Preserve pre-batch tags across `[DeleteNode, PutNode]` on the same
                             // id so a batch cannot smuggle a registered `NodeKind` swap across
@@ -1108,6 +1189,12 @@ impl ProtectedWrites {
                         }
                     }
                     if let Some(mut cur) = existing {
+                        if !initial_scope_tags.contains_key(nid) {
+                            initial_scope_tags.insert(
+                                nid.to_string(),
+                                scope_rbac::extract_scope_tag(&cur.tags)?,
+                            );
+                        }
                         if schema_active {
                             initial_node_tags
                                 .entry(nid.to_string())
@@ -1116,6 +1203,10 @@ impl ProtectedWrites {
                         let mut merged: BTreeSet<String> = cur.tags.into_iter().collect();
                         merged.extend(norm_tags);
                         cur.tags = merged.into_iter().collect();
+                        let prev_scope = initial_scope_tags.get(nid).and_then(Option::as_deref);
+                        scope_rbac::check_unscoped_scope_tag_transition(
+                            nid, prev_scope, &cur.tags, &cur.body, None,
+                        )?;
                         cur.version += 1;
                         staged_nodes.insert(nid.to_string(), Some(cur));
                     }
@@ -1168,12 +1259,22 @@ impl ProtectedWrites {
                         }
                     }
                     if let Some(mut cur) = existing {
+                        if !initial_scope_tags.contains_key(nid) {
+                            initial_scope_tags.insert(
+                                nid.to_string(),
+                                scope_rbac::extract_scope_tag(&cur.tags)?,
+                            );
+                        }
                         if schema_active {
                             initial_node_tags
                                 .entry(nid.to_string())
                                 .or_insert_with(|| Some(cur.tags.clone()));
                         }
                         cur.tags.retain(|t| !norm_tags.contains(t));
+                        let prev_scope = initial_scope_tags.get(nid).and_then(Option::as_deref);
+                        scope_rbac::check_unscoped_scope_tag_transition(
+                            nid, prev_scope, &cur.tags, &cur.body, None,
+                        )?;
                         cur.version += 1;
                         staged_nodes.insert(nid.to_string(), Some(cur));
                     }

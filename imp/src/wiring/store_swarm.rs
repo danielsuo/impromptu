@@ -201,19 +201,40 @@ pub fn wire_store_agent_context(
     let mut merged_wt = role_wt;
     merged_wt.extend(opts.watch_targets.iter().cloned());
     let reg_spec = opts.register_spec.clone();
+    let store_host: Arc<dyn impromptu_swarm::SwarmStoreHost> = if let Some(h) = opts.store_host.clone() {
+        h
+    } else if let Some(h) = ctx.extensions.get::<Arc<dyn impromptu_swarm::SwarmStoreHost>>() {
+        Arc::clone(&h)
+    } else if let Some(raw_scope) = ctx.trusted().get(crate::scope_binding::TRUSTED_SCOPE_ID) {
+        let scope_str = raw_scope.as_str().ok_or_else(|| {
+            "permission denied: trusted scope_id must be a canonical string".to_string()
+        })?;
+        let spec = crate::scope_binding::TurnScopeSpec::for_scope(scope_str)?;
+        let secret = crate::scope_binding::resolve_store_scope_secret(
+            crate::scope_binding::ScopeSecretLookup {
+                store_path: opts.store_override,
+                store_socket: opts.store_socket,
+                ..Default::default()
+            },
+        )?
+        .map_or_else(crate::scope_binding::ScopeSigningSecret::generate_ephemeral, Ok)?;
+        let scoped: Arc<dyn impromptu_swarm::SwarmStoreHost> =
+            crate::swarm_store_host::ScopedSwarmStoreHost::for_spec(spec, secret);
+        ctx.extensions.insert(Arc::clone(&scoped));
+        ctx.extensions.insert(crate::scoped_services_turn_host());
+        scoped
+    } else {
+        crate::swarm_store_host::default_swarm_store_host()
+    };
     if !ctx
         .extensions
         .contains::<Arc<dyn impromptu_services::services::ServicesTurnHost>>()
     {
         ctx.extensions.insert(crate::default_services_turn_host());
     }
-    let store_host = opts
-        .store_host
-        .clone()
-        .or_else(|| Some(crate::swarm_store_host::default_swarm_store_host()));
     let mut w = wire_store_agent_lifecycle(
         ctx,
-        StoreWiringOpts { watch_targets: &merged_wt, store_host, ..opts },
+        StoreWiringOpts { watch_targets: &merged_wt, store_host: Some(store_host), ..opts },
     )?;
     if let Some(r) = opt_trimmed(w.resolved_role.as_deref().or(cli_role)) {
         w.resolved_role = Some(r.clone());
@@ -226,6 +247,9 @@ pub fn wire_store_agent_context(
         ctx.set_trusted("store_path", sp.to_string_lossy().as_ref());
     }
     let store_rbac = impromptu_services::Rbac::from_config_path(cfg_p.as_deref())?;
+    let is_child = is_child_agent_process(&ctx.trusted());
+    #[cfg(feature = "pkg-cos")]
+    let mut cos_reload_targets: Vec<(impromptu_store::Store, String)> = Vec::new();
     for ws in &w.stores {
         let host_st = crate::swarm_store_host::recover_host_swarm_store(&ws.store);
         if host_st.hooks().is_some() {
@@ -234,6 +258,57 @@ pub fn wire_store_agent_context(
             crate::builtins::configure_builtin_store_schemas(&host_st, cfg_p.as_deref())?;
         }
         AgentServices::ensure_store_tables(&host_st)?;
+        #[cfg(feature = "pkg-cos")]
+        if !is_child && host_st.scope_token().is_none() {
+            let actor = if host_st.hooks().is_some() {
+                impromptu_core::state::STORE_PRINCIPAL.to_string()
+            } else {
+                ws.principal
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| host_st.default_caller().principal.clone())
+            };
+            let _ = crate::builtins::sync_cos_for_config(&host_st, cfg_p.as_deref(), &actor)?;
+            cos_reload_targets.push((host_st, actor));
+        }
+    }
+    #[cfg(not(feature = "pkg-cos"))]
+    let _ = is_child;
+    #[cfg(feature = "pkg-cos")]
+    if !cos_reload_targets.is_empty() {
+        let targets = Arc::new(cos_reload_targets);
+        let fallback_cfg = cfg_p.clone();
+        ctx.func(Func::on("imp.cos.config_reload", ["config.reload"], move |inp, _| {
+            let targets = Arc::clone(&targets);
+            let child_call = inp.ctx.as_ref().is_some_and(|c| is_child_agent_process(&c.trusted()));
+            let reload_cfg = inp
+                .ctx
+                .as_ref()
+                .and_then(|c| config_path(&c.trusted()))
+                .or_else(|| fallback_cfg.clone());
+            async move {
+                if child_call {
+                    return Ok(Output::default());
+                }
+                tokio::task::spawn_blocking(move || {
+                    for (st, actor) in targets.iter() {
+                        crate::builtins::ensure_cos_store_schemas_if_enabled(
+                            st,
+                            reload_cfg.as_deref(),
+                        )?;
+                        let _ = crate::builtins::sync_cos_for_config(
+                            st,
+                            reload_cfg.as_deref(),
+                            actor,
+                        )?;
+                    }
+                    Ok::<(), String>(())
+                })
+                .await
+                .map_err(|e| format!("cos config.reload sweep failed: {e}"))??;
+                Ok(Output::default())
+            }
+        }));
     }
     let hint_v = ctx.plugin_state_get("model_hint");
     let hint_m = opt_trimmed(hint_v.as_ref().and_then(|h| h["model"].as_str()));
@@ -243,7 +318,7 @@ pub fn wire_store_agent_context(
         if let (Some(s), Some(m)) = (reg_spec.as_ref(), final_m.as_deref()) {
             for ws in &w.stores {
                 if let Some(p) = ws.principal.as_deref() {
-                    register_agent_spec(ws.store.as_ref(), p, ws.role.as_deref(), s, Some(m))?;
+                    register_agent_spec_for_turn(&ws.store, p, ws.role.as_deref(), s, Some(m))?;
                 }
             }
         }
@@ -270,6 +345,7 @@ pub(crate) fn build_agent_store_spec(
     let mut args = vec!["--principal".into(), principal.into()];
     for (k, v) in [
         ("--store", dp(store_path)),
+        ("--scope-id", o.scope_id.clone()),
         ("--role", role.map(str::to_string)),
         ("--model", cli.model.clone()),
         ("--config", dp(cfg_path)),
@@ -301,6 +377,29 @@ pub(crate) fn build_agent_store_spec(
     }
 }
 
+fn register_agent_spec_for_turn(
+    st: &Arc<dyn impromptu_core::state::StoreBackend>,
+    principal: &str,
+    role: Option<&str>,
+    spec: &StoreAgentSpec,
+    model: Option<&str>,
+) -> Result<(), String> {
+    let host_st = crate::swarm_store_host::recover_host_swarm_store(st);
+    if let Some(tok) = host_st.scope_token() {
+        if tok.write_scopes().len() != 1 {
+            return Ok(());
+        }
+        return match register_agent_spec(st.as_ref(), principal, role, spec, model) {
+            Ok(()) => Ok(()),
+            // An actor node that already lives outside this turn's scope returns the
+            // uniform opaque denial; never swallow epoch revocation or token expiry.
+            Err(e) if e == impromptu_core::state::OPAQUE_PERMISSION_DENIED => Ok(()),
+            Err(e) => Err(e),
+        };
+    }
+    register_agent_spec(st.as_ref(), principal, role, spec, model)
+}
+
 pub(crate) fn register_for_run(
     ctx: &mut Context,
     cli: &AgentCli,
@@ -326,8 +425,8 @@ pub(crate) fn register_for_run(
                     p,
                     is_ka,
                 );
-                register_agent_spec(
-                    st.as_ref(),
+                register_agent_spec_for_turn(
+                    st,
                     p,
                     w.resolved_role.as_deref(),
                     &spec,
@@ -345,8 +444,8 @@ pub(crate) fn register_for_run(
                         p,
                         is_ka,
                     );
-                    register_agent_spec(
-                        ws.store.as_ref(),
+                    register_agent_spec_for_turn(
+                        &ws.store,
                         p,
                         ws.role.as_deref(),
                         &spec,
@@ -452,12 +551,18 @@ fn heartbeat_targets_for_run(
         let bare = strip_agent_prefix(trimmed);
         (!bare.is_empty()).then(|| bare.to_string())
     };
+    let can_heartbeat = |st: &impromptu_store::Store| {
+        st.scope_token().is_none_or(|t| !t.write_scopes().is_empty())
+    };
     if w.stores.is_empty() {
         if w.watcher_bg {
             return Vec::new();
         }
         return match (w.store.as_ref(), clean_agent_principal(w.effective_principal.as_deref())) {
-            (Some(st), Some(p)) => vec![(crate::swarm_store_host::recover_host_swarm_store(st), p)],
+            (Some(st), Some(p)) => {
+                let host = crate::swarm_store_host::recover_host_swarm_store(st);
+                if can_heartbeat(&host) { vec![(host, p)] } else { Vec::new() }
+            }
             _ => Vec::new(),
         };
     }
@@ -465,7 +570,9 @@ fn heartbeat_targets_for_run(
         .iter()
         .filter(|ws| !ws.watcher_bg)
         .filter_map(|ws| {
-            clean_agent_principal(ws.principal.as_deref()).map(|p| (crate::swarm_store_host::recover_host_swarm_store(&ws.store), p))
+            let p = clean_agent_principal(ws.principal.as_deref())?;
+            let host = crate::swarm_store_host::recover_host_swarm_store(&ws.store);
+            can_heartbeat(&host).then_some((host, p))
         })
         .collect()
 }
@@ -654,9 +761,19 @@ pub(crate) fn wire_agent_supervisor(
     let extra_stores =
         w.stores.iter().filter(|ws| !ws.primary).map(|ws| ws.store.clone()).collect();
     let dp = |x: Option<&Path>| x.map(|q| q.display().to_string());
+    let active_scope_id = ctx
+        .extensions
+        .get::<crate::scope_binding::TurnScopeInfo>()
+        .map(|i| i.active_scope_id.clone())
+        .or_else(|| o.scope_id.clone());
+    let is_scope_bound = active_scope_id.is_some()
+        || crate::swarm_store_host::recover_host_swarm_store(st)
+            .scope_token()
+            .is_some();
     let mut child_base_args = Vec::new();
     for (k, v) in [
         ("--store", dp(w.resolved_store_path.as_deref().or(o.store.as_deref()))),
+        ("--scope-id", active_scope_id),
         ("--timeout", o.timeout.map(|t| t.to_string())),
         ("--skills", dp(o.skills.as_deref())),
         ("--bashrc", dp(o.bashrc.as_deref())),
@@ -716,6 +833,12 @@ pub(crate) fn wire_agent_supervisor(
         Some(cp) => apply_spawn_file_config(cp, &mut spawn_cfg, &mut limits)?,
         None => true,
     };
+    if is_scope_bound {
+        // Route scope-bound sub-agents through `inproc://` so `ScopedSwarmStoreHost`
+        // mints strictly attenuated live-epoch child tokens without exposing the
+        // signing secret or letting a `proc://` child re-mint a wider/longer grant.
+        spawn_cfg.default_scheme = impromptu_swarm::INPROC_SCHEME.into();
+    }
     let child_cfg_p = cfg.map(Path::to_path_buf);
     spawn_cfg.inproc_child_authorizer = Some(Arc::new(move |child_ctx, spec| {
         let child_store =
@@ -749,6 +872,40 @@ pub(crate) fn wire_agent_supervisor(
     {
         ctx.install(&hp)?;
     }
+    if is_scope_bound {
+        ctx.func(
+            impromptu_core::Func::on(
+                "scope_spawn_guard",
+                [impromptu_swarm::EVENT_SPAWN_BEFORE],
+                |inp: impromptu_core::Input, _| async move {
+                    let p = &inp.event.payload;
+                    let scheme = p
+                        .get("scheme")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let target_scheme = p
+                        .get("target")
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(|t| t.trim().split_once("://"))
+                        .map(|(s, _)| s.trim());
+                    let ok = scheme
+                        .is_none_or(|s| s.eq_ignore_ascii_case(impromptu_swarm::INPROC_SCHEME))
+                        && target_scheme.is_none_or(|s| {
+                            s.eq_ignore_ascii_case(impromptu_swarm::INPROC_SCHEME)
+                        });
+                    if !ok {
+                        let got = target_scheme.or(scheme).unwrap_or("unknown");
+                        return Err(format!(
+                            "permission denied: scope-bound turn only allows inproc:// sub-agent spawns (got '{got}') so child ScopeTokens stay strictly attenuated; launch HTTP peers with `imp agent --scope-token-env`"
+                        ));
+                    }
+                    Ok(impromptu_core::Output::default())
+                },
+            )
+            .with_priority(i32::MAX),
+        );
+    }
     ctx.install(&spawn)?;
     ctx.extensions.insert(handle.clone());
     let host_st = crate::swarm_store_host::recover_host_swarm_store(st);
@@ -780,9 +937,14 @@ pub(crate) fn wire_agent_supervisor(
     if td_cfg.enabled && wd_explicit != Some(false) {
         wd_cfg.enabled = true;
     }
+    let bridge_store_host = ctx
+        .extensions
+        .get::<Arc<dyn impromptu_swarm::SwarmStoreHost>>()
+        .map(|h| Arc::clone(&*h))
+        .unwrap_or_else(crate::swarm_store_host::default_swarm_store_host);
     let mut bridge = ActorBridge::new(ActorBridgeConfig {
         store: st.clone(),
-        store_host: Some(crate::swarm_store_host::default_swarm_store_host()),
+        store_host: Some(bridge_store_host),
         extra_stores,
         spawn: handle,
         default_model: w.resolved_model.clone().or_else(|| cli.model.clone()),

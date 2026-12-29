@@ -4,7 +4,9 @@ use axum::body::Bytes;
 use clap::Parser;
 use impromptu_ui::asset_pack::embedded_asset_manifest;
 use impromptu_ui::settings::{normalize_base_path, IpCidr};
-use impromptu_ui::static_host::{StaticUiConfig, StaticUiHost, StoreEndpoint};
+use impromptu_ui::static_host::{
+    build_static_shell_html, StaticUiConfig, StaticUiHost, StoreEndpoint,
+};
 use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -56,29 +58,6 @@ fn parse_store_kv(raw: &str) -> Result<(String, String), String> {
         return Err(format!("store ID and URL must be non-empty in '{raw}'"));
     }
     Ok((id.to_string(), url.to_string()))
-}
-
-fn build_shell_html(hash: &str, has_shell_boot: bool, base_path: &str) -> String {
-    let boot_js = if has_shell_boot { "ui/shell_boot.js" } else { "ui/boot.js" };
-    format!(
-        "<!doctype html>\n\
-<html lang=\"en\" data-theme=\"terminal-one-dark\" data-scheme=\"dark\">\n\
-<head>\n\
-  <meta charset=\"utf-8\">\n\
-  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content\">\n\
-  <meta name=\"imp-asset-manifest\" content=\"{hash}\">\n\
-  <meta name=\"imp-static-shell\" content=\"1\">\n\
-  <title>Impromptu</title>\n\
-  <link rel=\"stylesheet\" href=\"{base_path}/assets/{hash}/ui/theme.css\">\n\
-  <link rel=\"stylesheet\" href=\"{base_path}/assets/{hash}/ui/boot.css\">\n\
-  <link rel=\"manifest\" href=\"{base_path}/manifest.webmanifest\">\n\
-</head>\n\
-<body>\n\
-  <div id=\"imp-root\" data-imp-static-ui=\"1\"></div>\n\
-  <script type=\"module\" src=\"{base_path}/assets/{hash}/{boot_js}\"></script>\n\
-</body>\n\
-</html>\n"
-    )
 }
 
 async fn shutdown_signal() {
@@ -144,7 +123,12 @@ async fn main() -> Result<(), String> {
         cfg.proxy_stores.insert(id, parsed);
     }
     let has_shell_boot = (impromptu_ui_assets::lookup_asset)("ui/shell_boot.js").is_some();
-    let shell_html = Bytes::from(build_shell_html(&hash, has_shell_boot, &base_path));
+    let shell_html = Bytes::from(build_static_shell_html(
+        &hash,
+        &manifest.ui_version,
+        has_shell_boot,
+        &base_path,
+    ));
     let mut builder = StaticUiHost::builder(cfg)
         .embedded_asset("index.html", shell_html.clone())
         .embedded_asset("shell.html", shell_html)

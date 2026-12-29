@@ -88,6 +88,12 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
         if (mode === 'err403') return new Response(JSON.stringify({ error: 'forbidden' }), { status: 403 });
         if (mode === 'err409' && p === '/stores/s1/api/v1/commit') return new Response(JSON.stringify({ code: 'E_CAS_CONFLICT', error: 'version mismatch' }), { status: 409 });
 
+        if (p === '/stores/s1/api/v1/table_revs') {
+          const tables = (rawBody as { readonly tables?: readonly string[] })?.tables ?? [];
+          const revs: Record<string, number> = {};
+          for (const t of tables) if (t === 'ui_read_markers') revs[t] = 3;
+          return new Response(JSON.stringify({ revs }), { status: 200 });
+        }
         if (p === '/stores/s1/api/v1/read') {
           assert.equal((rawBody as Record<string, unknown>)['op'], 'read');
           const rd = (rawBody as { readonly read: Record<string, unknown> }).read;
@@ -368,6 +374,12 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
       async fetch(p: string, init?: RequestInit): Promise<Response> {
         const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
         queries.push({ path: p, body });
+        if (p.endsWith('/api/v1/table_revs')) {
+          const tables = Array.isArray(body['tables']) ? body['tables'] as string[] : [];
+          const revs: Record<string, number> = {};
+          for (const t of tables) if (t === 'ui_read_markers') revs[t] = 1;
+          return new Response(JSON.stringify({ revs }), { status: 200 });
+        }
         if (p.endsWith('/api/v1/read')) {
           const rd = body['read'] as Record<string, unknown>;
           if ('Node' in rd) {
@@ -596,6 +608,12 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
       },
       async fetch(p: string, init?: RequestInit): Promise<Response> {
         const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+        if (p.endsWith('/api/v1/table_revs')) {
+          const tables = Array.isArray(body['tables']) ? body['tables'] as string[] : [];
+          const revs: Record<string, number> = {};
+          for (const t of tables) if (t === 'ui_read_markers') revs[t] = 1;
+          return new Response(JSON.stringify({ revs }), { status: 200, headers: mkHdrs('W/"tr:1"', { seq: '28' }) });
+        }
         if (p.endsWith('/api/v1/read')) {
           const rd = body['read'] as Record<string, unknown>;
           if ('Node' in rd) {
@@ -1191,5 +1209,951 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
 
     ac.abort();
     l2.dispose();
+  });
+
+  it('bounds /api/brief and /api/waiting, includes pending inbox decision:v1 nodes + composite ETag, and maps valid BriefDecideItems', async () => {
+    const { isCanonicalDecision } = await import('../../../../ui/components/decision_card.ts');
+    const { parseBriefRoute, resolveBriefCard } = await import('../brief_detail.ts');
+    const { isBriefDecideItemId } = await import('../mention_mask.ts');
+    const calls: Array<{ readonly path: string; readonly body: Record<string, unknown> }> = [];
+    let inboxEtag = 'W/"q:inbox:1"';
+    let inboxSeq = '51';
+    let endlessTasks = false;
+    let overlayBody: Record<string, unknown> = { snoozed: {}, dismissed: {} };
+    let inboxNodes: Array<Record<string, unknown>> = [
+      {
+        id: 'inb-dec-1',
+        owner: 'agent:lead',
+        tags: ['inbox', 'status:pending', 'decision:v1', 'attention:decision'],
+        body: {
+          inbox_kind: 'decision_request',
+          status: 'pending',
+          decision_status: 'open',
+          title: 'Promote lane halted',
+          prompt: 'Promote lane halted',
+          context: 'Two changes are queued waiting on a decision.',
+          requested_by: 'agent:lead',
+          thread_id: 'th-alert-1',
+          target_ref: 'lane:promote',
+          created_at: 900_000,
+          metadata: { source: 'flywheel', since_ms: 850_000, waiting_count: 2 },
+          decision_packet: {
+            headline: 'Promote lane halted — how should we proceed?',
+            context: 'Two changes are queued waiting on a decision.',
+            if_ignored: 'Serving remains on the last known good revision.',
+            evidence: [{ kind: 'error', label: 'lane output', snippet: 'check failed' }],
+            technical_details: 'exit code 1',
+            options: [
+              { id: 'diagnose', label: 'Diagnose first', summary: 'Keep paused.', door: 'two_way' },
+              { id: 'retry', label: 'Retry now', summary: 'Re-run checks.', door: 'two_way' },
+            ],
+            recommended_option_id: 'diagnose',
+            recommendation_rationale: 'Avoids repeating a failing run.',
+          },
+          clarifications: [{ id: 'q-1', question: 'Is it flaky?', asked_by: 'human:alice', asked_at_ms: 910_000 }],
+        },
+        version: 2,
+        updated_at: 920_000,
+      },
+      {
+        id: 'inb-answered',
+        owner: 'agent:lead',
+        tags: ['inbox', 'status:pending', 'decision:v1'],
+        body: {
+          inbox_kind: 'decision_request',
+          status: 'pending',
+          decision_status: 'answered',
+          title: 'Already answered',
+          decision_packet: { headline: 'Already answered', context: 'Done.', options: [] },
+        },
+        version: 3,
+        updated_at: 930_000,
+      },
+      {
+        id: 'inb-snoozed-node',
+        owner: 'agent:lead',
+        tags: ['inbox', 'status:pending', 'decision:v1'],
+        body: {
+          inbox_kind: 'decision_request',
+          status: 'pending',
+          decision_status: 'open',
+          title: 'Snoozed on node',
+          snoozed_until_ms: 1_050_000,
+          decision_packet: { headline: 'Snoozed on node', context: 'Later.', options: [] },
+        },
+        version: 1,
+        updated_at: 940_000,
+      },
+      {
+        id: 'inb-appr-1',
+        owner: 'agent:worker-1',
+        tags: ['inbox', 'status:pending'],
+        body: {
+          inbox_kind: 'tool_access_request',
+          status: 'pending',
+          title: 'Allow network call',
+          reason: 'Fetch release metadata',
+          tool: 'run_shell_command',
+          target: 'example.com',
+          command: 'curl https://example.com',
+          requested_by: 'agent:worker-1',
+          thread_id: 'th-appr-1',
+          created_at: 950_000,
+        },
+        version: 1,
+        updated_at: 950_000,
+      },
+    ];
+    const mkHdrs = (etag: string, seq: string): Record<string, string> => ({
+      'content-type': 'application/json',
+      'cache-control': 'private, no-cache',
+      'x-imp-rev-epoch': 'ep-b',
+      'x-imp-store-uid': 'uid-b',
+      'x-imp-store-schema-version': '12',
+      'x-imp-store-seq': seq,
+      etag,
+    });
+    const dsClient = {
+      baseUrl: '/stores/s1',
+      directStore: { mode: 'direct' as const, storeBaseUrl: '/stores/s1', storeId: 's1', principal: 'human:alice' },
+      async fetch(p: string, init?: RequestInit): Promise<Response> {
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+        calls.push({ path: p, body });
+        if (p.endsWith('/api/v1/read')) {
+          const id = ((body['read'] as Record<string, unknown>)['Node'] as { id: string }).id;
+          const node = id === 'state:human:alice:swarm.brief.default'
+            ? { id, owner: 'human:alice', tags: ['state'], body: overlayBody, version: 1, updated_at: 800_000 }
+            : null;
+          return new Response(JSON.stringify({ result: { Node: node } }), { status: 200, headers: mkHdrs('W/"r:ov:1"', '50') });
+        }
+        if (p.endsWith('/api/v1/query')) {
+          const q = body['query'] as Record<string, unknown>;
+          if (q['tag'] === 'task') {
+            if (endlessTasks) {
+              const cur = typeof q['before_ts'] === 'number' ? q['before_ts'] : 10_000;
+              const items = Array.from({ length: 200 }, (_, i) => ({
+                node: { id: `et-${cur}-${i}`, owner: 'agent:t', tags: ['task', 'status:blocked'], body: { title: `T${i}`, status: 'blocked' }, version: 1, updated_at: cur - i },
+                out_edges: [],
+              }));
+              return new Response(JSON.stringify({ result: { items, exhausted: false, next_before_ts: cur - 200, next_before_id: `et-${cur}-199` } }), { status: 200, headers: mkHdrs(`W/"q:t:${cur}"`, '50') });
+            }
+            return new Response(JSON.stringify({
+              result: {
+                items: [
+                  { node: { id: 't-wait', owner: 'agent:lead', tags: ['task', 'status:needs_decision', 'waiting:human:alice', 'channel:ops'], body: { title: 'Pick retention', description: '30d or 90d', status: 'needs_decision', priority: 1, thread_id: 'th-wait', blocks_count: 3, updated_at_ms: 960_000 }, version: 4, updated_at: 960_000 }, out_edges: [] },
+                  { node: { id: 't-blk', owner: 'agent:lead', tags: ['task', 'status:blocked'], body: { title: 'Blocked deploy', blocked_reason: 'Missing secret', status: 'blocked', priority: 1, updated_at_ms: 970_000 }, version: 2, updated_at: 970_000 }, out_edges: [] },
+                  { node: { id: 't-cancel', owner: 'agent:lead', tags: ['task', 'status:cancelled', 'waiting:human:alice'], body: { title: 'Cancelled', status: 'cancelled' }, version: 1, updated_at: 975_000 }, out_edges: [] },
+                ],
+                exhausted: true,
+              },
+            }), { status: 200, headers: mkHdrs('W/"q:task:1"', '50') });
+          }
+          if (q['tag'] === 'triage:pending') {
+            return new Response(JSON.stringify({
+              result: {
+                items: [
+                  { node: { id: 'b-1', owner: 'agent:fw', tags: ['triage:pending'], body: { status: 'pending', source: 'flywheel', title: 'Flaky check', summary: 'Timed out twice', context: { why_it_matters: 'Slows merges' }, updated_at_ms: 980_000 }, version: 5, updated_at: 980_000 }, out_edges: [] },
+                ],
+                exhausted: true,
+              },
+            }), { status: 200, headers: mkHdrs('W/"q:triage:1"', '50') });
+          }
+          if (q['tag'] === 'inbox') {
+            return new Response(JSON.stringify({
+              result: { items: inboxNodes.map((node) => ({ node, out_edges: [] })), exhausted: true },
+            }), { status: 200, headers: mkHdrs(inboxEtag, inboxSeq) });
+          }
+          if (q['tag'] === 'message') {
+            const cur = typeof q['before_ts'] === 'number' ? q['before_ts'] : 10_000;
+            const items = endlessTasks
+              ? Array.from({ length: 200 }, (_, i) => ({ node: { id: `em-${cur}-${i}`, owner: 'human:alice', tags: ['message'], body: { text: 'hi' }, version: 1, updated_at: cur - i }, out_edges: [] }))
+              : [{ node: { id: 'm-w', owner: 'human:alice', tags: ['message', 'waiting:human:alice'], body: { text: 'ping' }, version: 1, updated_at: 990_000 }, out_edges: [] }];
+            return new Response(JSON.stringify({
+              result: { items, exhausted: !endlessTasks, ...(endlessTasks ? { next_before_ts: cur - 200, next_before_id: `em-${cur}-199` } : {}) },
+            }), { status: 200, headers: mkHdrs(`W/"q:msg:${cur}"`, '50') });
+          }
+        }
+        return new Response(JSON.stringify({ error: `unexpected ${p}` }), { status: 404 });
+      },
+    } as unknown as import('@imp/core/host/client').ImpClient;
+
+    const origNow = Date.now;
+    const g = globalThis as Record<string, unknown>;
+    const hadBoot = Object.hasOwn(g, '__impBootPlugins');
+    const prevBoot = g['__impBootPlugins'];
+    Date.now = () => 1_000_000;
+    try {
+      delete g['__impBootPlugins'];
+      const res1 = await directMod.swarmDirectFetch(dsClient, '/api/brief');
+      assert.equal(res1?.status, 200);
+      const et1 = res1!.headers.get('etag');
+      assert.ok(et1 && et1.startsWith('W/"sw:'));
+      assert.equal(res1!.headers.get('x-imp-store-seq'), '51');
+
+      const taskQ = calls.find((c) => (c.body['query'] as Record<string, unknown> | undefined)?.['tag'] === 'task')!;
+      assert.deepEqual((taskQ.body['query'] as Record<string, unknown>)['exclusion'], {
+        exclude_tags: ['status:done', 'status:archived', 'status:cancelled'],
+      });
+      assert.equal(taskQ.body['max_body_bytes'], 1_048_576);
+      assert.equal('max_body_bytes' in (taskQ.body['query'] as Record<string, unknown>), false);
+
+      const inboxQ = calls.find((c) => (c.body['query'] as Record<string, unknown> | undefined)?.['tag'] === 'inbox');
+      assert.ok(inboxQ, '/api/brief must query pending inbox nodes');
+      assert.deepEqual((inboxQ.body['query'] as Record<string, unknown>)['require_tags'], ['status:pending']);
+      assert.equal(inboxQ.body['max_body_bytes'], 1_048_576);
+
+      const snap = await res1!.json() as import('../brief.ts').BriefSnapshot;
+      assert.equal(snap.store_id, 's1');
+      assert.equal(snap.viewer_principal, 'human:alice');
+      assert.equal(snap.head_seq, 51);
+      assert.equal(snap.snoozed_count, 1);
+      assert.equal(snap.next_expiry_ms, 1_050_000);
+      assert.equal(snap.plugins.swarm, true);
+      assert.equal(snap.plugins.tasks, true);
+      assert.equal(snap.plugins.flywheel, true);
+      assert.equal(snap.decide_count, 5);
+      for (const item of snap.decide) {
+        assert.equal(isBriefDecideItemId(item.id), true, `canonical decide id: ${item.id}`);
+        assert.equal(typeof item.route, 'string');
+        assert.ok(parseBriefRoute(item.route, snap.plugins), `parseable route: ${item.route}`);
+        assert.equal(typeof item.since_ms, 'number');
+        assert.equal(typeof item.age_ms, 'number');
+        assert.equal(typeof item.blocks_count, 'number');
+        assert.ok(item.links && typeof item.links === 'object');
+        assert.ok(item.detail && typeof item.detail === 'object');
+        assert.ok(Array.isArray(item.actions));
+        assert.equal(item.actions.some((a) => a.path.startsWith('/api/inbox/')), false, 'must not emit unwired /api/inbox/* actions');
+        assert.doesNotThrow(() => resolveBriefCard(item));
+      }
+      const decItem = snap.decide.find((d) => d.links.inbox_id === 'inb-dec-1');
+      assert.ok(decItem && isCanonicalDecision(decItem.decision));
+      assert.equal(decItem.decision.decision_id, 'inb-dec-1');
+      assert.equal(decItem.decision.recommended_option_id, 'diagnose');
+      assert.equal(decItem.blocks_count, 2);
+      assert.equal(decItem.since_ms, 850_000);
+      assert.equal(decItem.route, '/?view=chat&thread=th-alert-1');
+      assert.equal(resolveBriefCard(decItem).title, 'Promote lane halted — how should we proceed?');
+
+      const waitItem = snap.decide.find((d) => d.links.task_id === 't-wait')!;
+      assert.equal(waitItem.route, '/?view=tasks&task=t-wait');
+      assert.equal(waitItem.links.channel, 'ops');
+      assert.equal(waitItem.blocks_count, 3);
+      assert.equal(waitItem.reply_target?.path, '/api/reply');
+
+      const triItem = snap.decide.find((d) => d.links.binding_id === 'b-1')!;
+      assert.equal(triItem.route, '/?view=flywheel');
+      assert.equal(resolveBriefCard(triItem).why, 'Slows merges');
+
+      // Inbox ETag change invalidates /api/brief composite ETag.
+      assert.equal((await directMod.swarmDirectFetch(dsClient, '/api/brief', { headers: { 'If-None-Match': et1 } }))?.status, 304);
+      inboxEtag = 'W/"q:inbox:2"';
+      inboxSeq = '52';
+      inboxNodes = inboxNodes.filter((n) => n['id'] !== 'inb-appr-1');
+      const res2 = await directMod.swarmDirectFetch(dsClient, '/api/brief', { headers: { 'If-None-Match': et1 } });
+      assert.equal(res2?.status, 200);
+      assert.notEqual(res2!.headers.get('etag'), et1);
+      assert.equal((await res2!.json() as import('../brief.ts').BriefSnapshot).decide_count, 4);
+
+      // Overlay snooze/dismiss applies to inbox (canonical or raw ID) and triage bindings; __impBootPlugins narrows plugins.
+      overlayBody = {
+        snoozed: { 'decision:inbox:inb-dec-1': { until_ms: 1_020_000 }, 'b-1': { until_ms: 1_030_000 } },
+        dismissed: { 't-blk': { revision: '2' } },
+      };
+      g['__impBootPlugins'] = { enabled: [{ name: 'swarm' }, { name: 'tasks' }], disabled: ['flywheel', 'diff', 'views'] };
+      const res3 = await directMod.swarmDirectFetch(dsClient, '/api/brief');
+      const snap3 = await res3!.json() as import('../brief.ts').BriefSnapshot;
+      assert.deepEqual(snap3.decide.map((d) => d.links.task_id), ['t-wait']);
+      assert.equal(snap3.next_expiry_ms, 1_020_000);
+      assert.deepEqual(snap3.plugins, { swarm: true, tasks: true, flywheel: false, models: false, diff: false, views: false });
+
+      // /api/brief and /api/waiting cap pagination and exclude terminal task statuses.
+      endlessTasks = true;
+      calls.length = 0;
+      const bCap = await directMod.swarmDirectFetch(dsClient, '/api/brief');
+      assert.equal(bCap?.status, 200);
+      const bTaskPages = calls.filter((c) => (c.body['query'] as Record<string, unknown> | undefined)?.['tag'] === 'task');
+      assert.equal(bTaskPages.length, 2, '/api/brief task scan must stop at maxPages=2');
+      calls.length = 0;
+      const wCap = await directMod.swarmDirectFetch(dsClient, '/api/waiting');
+      assert.equal(wCap?.status, 200);
+      const wTaskPages = calls.filter((c) => (c.body['query'] as Record<string, unknown> | undefined)?.['tag'] === 'task');
+      const wMsgPages = calls.filter((c) => (c.body['query'] as Record<string, unknown> | undefined)?.['tag'] === 'message');
+      assert.equal(wTaskPages.length, 2, '/api/waiting task scan must stop at maxPages=2');
+      assert.equal(wMsgPages.length, 2, '/api/waiting message scan must stop at maxPages=2');
+      assert.deepEqual((wTaskPages[0]!.body['query'] as Record<string, unknown>)['exclusion'], {
+        exclude_tags: ['status:done', 'status:archived', 'status:cancelled'],
+      });
+    } finally {
+      Date.now = origNow;
+      if (hadBoot) g['__impBootPlugins'] = prevBoot;
+      else delete g['__impBootPlugins'];
+    }
+  });
+
+  it('reads /api/models/catalog from models table via table_revs (295 SqlVal rows, empty store, revs: null, 401/403/5xx, runtime dedupe)', async () => {
+    const modelRows = Array.from({ length: 295 }, (_, i) => ({
+      columns: {
+        id: { Text: `model-${String(i).padStart(3, '0')}` },
+        display_name: { Text: i === 0 ? 'Alpha Zero' : `Model ${i}` },
+        provider: { Text: i % 2 === 0 ? 'acme' : 'beta' },
+        tier: { Text: i % 3 === 0 ? 'pro' : 'fast' },
+        status: { Text: i === 5 ? 'cooldown' : 'active' },
+        available: { Bool: i !== 5 && i !== 294 },
+        surface: { Text: 'api' },
+        meta: { Json: i === 0 ? { source_plugin: 'models-ext' } : {} },
+      },
+      version: 1,
+    }));
+    const mkCatalogClient = (mode: 'present' | 'empty' | 'null_revs' | 'err401' | 'err403' | 'err503' | 'tq403' | 'tq400') => {
+      const calls: Array<{ readonly path: string; readonly body: Record<string, unknown> }> = [];
+      const client = {
+        baseUrl: '/stores/s1',
+        directStore: { mode: 'direct' as const, storeBaseUrl: '/stores/s1', storeId: 's1', principal: 'human:alice' },
+        async fetch(p: string, init?: RequestInit): Promise<Response> {
+          const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+          calls.push({ path: p, body });
+          if (p.endsWith('/api/v1/table_revs')) {
+            assert.deepEqual(Object.keys(body), ['tables'], 'table_revs must not carry max_body_bytes');
+            if (mode === 'err401') return new Response(JSON.stringify({ error: 'unauth' }), { status: 401 });
+            if (mode === 'err403') return new Response(JSON.stringify({ error: 'forbidden' }), { status: 403 });
+            if (mode === 'err503') return new Response(JSON.stringify({ error: 'down' }), { status: 503 });
+            if (mode === 'empty') return new Response(JSON.stringify({ revs: {} }), { status: 200 });
+            if (mode === 'null_revs' || mode === 'tq400') return new Response(JSON.stringify({ revs: null }), { status: 200 });
+            return new Response(JSON.stringify({ revs: { models: 17 } }), { status: 200 });
+          }
+          if (p.endsWith('/api/v1/read')) {
+            if (mode === 'tq403') return new Response(JSON.stringify({ error: 'table forbidden' }), { status: 403 });
+            if (mode === 'tq400') return new Response(JSON.stringify({ error: 'not registered' }), { status: 400 });
+            return new Response(JSON.stringify({ result: { TableRows: modelRows } }), { status: 200 });
+          }
+          if (p.endsWith('/api/v1/query')) {
+            return new Response(JSON.stringify({
+              result: {
+                items: [{
+                  node: {
+                    id: 'agent_runtime:rt1',
+                    owner: 'agent:agents',
+                    tags: ['agent_runtime'],
+                    body: { runtime_id: 'rt1', plugin_id: 'rt-plugin', models: ['model-000', 'rt-only-model'] },
+                    version: 1,
+                    updated_at: 100,
+                  },
+                  out_edges: [],
+                }],
+                exhausted: true,
+              },
+            }), { status: 200 });
+          }
+          return new Response(JSON.stringify({ error: `unexpected ${p}` }), { status: 404 });
+        },
+      } as unknown as import('@imp/core/host/client').ImpClient;
+      return { client, calls };
+    };
+
+    // 1. 295 SqlVal rows + runtime dedupe (model-000 merged once, rt-only-model appended).
+    const p1 = mkCatalogClient('present');
+    const r1 = await directMod.swarmDirectFetch(p1.client, '/api/models/catalog');
+    assert.equal(r1?.status, 200);
+    const tqCall = p1.calls.find((c) => c.path.endsWith('/api/v1/read'));
+    assert.ok(tqCall);
+    assert.deepEqual(tqCall.body['read'], { TableQuery: { table: 'models', query: { limit: 1000 } } });
+    const j1 = await r1!.json() as { ok: boolean; models: Array<Record<string, unknown>> };
+    assert.equal(j1.ok, true);
+    assert.equal(j1.models.length, 296);
+    const m0 = j1.models.find((m) => m['id'] === 'model-000')!;
+    assert.equal(m0['label'], 'Alpha Zero');
+    assert.equal(m0['provider'], 'acme');
+    assert.equal(m0['tier'], 'pro');
+    assert.equal(m0['status'], 'active');
+    assert.equal(m0['available'], true);
+    assert.equal(m0['source_plugin'], 'models-ext');
+    assert.deepEqual(m0['sources'], ['models-ext', 'rt-plugin']);
+    const m1 = j1.models.find((m) => m['id'] === 'model-001')!;
+    assert.equal(m1['source_plugin'], 'models');
+    const m5 = j1.models.find((m) => m['id'] === 'model-005')!;
+    assert.equal(m5['available'], false);
+    assert.equal(m5['status'], 'cooldown');
+    assert.equal(j1.models.find((m) => m['id'] === 'model-294')?.['available'], false);
+    const rtOnly = j1.models.find((m) => m['id'] === 'rt-only-model')!;
+    assert.equal(rtOnly['source_plugin'], 'rt-plugin');
+
+    // createHttpAgentsApi.getModelCatalog parses all 294 available models (dropping the 2 available: false rows).
+    const agApi = agentCrudMod.createHttpAgentsApi({ client: p1.client, cache: null });
+    const parsedCat = await agApi.getModelCatalog();
+    assert.equal(parsedCat.ok, true);
+    if (parsedCat.ok) {
+      assert.equal(parsedCat.data.models.length, 294);
+      assert.equal(parsedCat.data.models.some((m) => m.id === 'model-005' || m.id === 'model-294'), false);
+    }
+
+    // 2. Empty store (table_revs: { revs: {} }) emits 0 TableQuery calls and keeps agent_runtime fallback.
+    const pEmpty = mkCatalogClient('empty');
+    const rEmpty = await directMod.swarmDirectFetch(pEmpty.client, '/api/models/catalog');
+    assert.equal(rEmpty?.status, 200);
+    assert.equal(pEmpty.calls.some((c) => c.path.endsWith('/api/v1/read')), false, '0 TableQuery when models absent from table_revs');
+    const jEmpty = await rEmpty!.json() as { models: Array<{ id: string }> };
+    assert.deepEqual(jEmpty.models.map((m) => m.id), ['model-000', 'rt-only-model']);
+
+    // 3. revs: null falls through to TableQuery (and 400 on unregistered table keeps runtime fallback).
+    const pNull = mkCatalogClient('null_revs');
+    const rNull = await directMod.swarmDirectFetch(pNull.client, '/api/models/catalog');
+    assert.equal(rNull?.status, 200);
+    assert.equal(pNull.calls.some((c) => c.path.endsWith('/api/v1/read')), true);
+    assert.equal((await rNull!.json() as { models: unknown[] }).models.length, 296);
+
+    const p400 = mkCatalogClient('tq400');
+    const r400 = await directMod.swarmDirectFetch(p400.client, '/api/models/catalog');
+    assert.equal(r400?.status, 200);
+    assert.deepEqual((await r400!.json() as { models: Array<{ id: string }> }).models.map((m) => m.id), ['model-000', 'rt-only-model']);
+
+    // 4. 401/403/5xx on table_revs or TableQuery propagate without masking.
+    for (const [mode, code] of [['err401', 401], ['err403', 403], ['err503', 503], ['tq403', 403]] as const) {
+      const pe = mkCatalogClient(mode);
+      const re = await directMod.swarmDirectFetch(pe.client, '/api/models/catalog');
+      assert.equal(re?.status, code, `${mode} must propagate HTTP ${code}`);
+    }
+  });
+
+  it('resolves /api/agents/<id> via agent: before actor:, passes top-level max_body_bytes, and excludes non-actor tags in queryActors & omnibox', async () => {
+    const auxMod = await import('../swarm_aux.ts');
+    const { queryActors } = await import('../bus.ts');
+    const { createSwarmStoreOmnibox } = await import('../search_tags.ts');
+    const { signal } = await import('../../../../ui/core/reactive.ts');
+    const calls: Array<{ readonly path: string; readonly body: Record<string, unknown> }> = [];
+    const bigPrompt = 'x'.repeat(20_000);
+    const dsClient = {
+      baseUrl: '/stores/s1',
+      directStore: { mode: 'direct' as const, storeBaseUrl: '/stores/s1', storeId: 's1', principal: 'human:alice' },
+      async fetch(p: string, init?: RequestInit): Promise<Response> {
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+        calls.push({ path: p, body });
+        const hasFullCap = typeof body['max_body_bytes'] === 'number' && body['max_body_bytes'] >= 1_048_576;
+        if (p.endsWith('/api/v1/read')) {
+          const rd = body['read'] as Record<string, unknown>;
+          if ('Edges' in rd) return new Response(JSON.stringify({ result: { Edges: [] } }), { status: 200 });
+          const id = (rd['Node'] as { id: string }).id;
+          if (id === 'agent:lead') {
+            const nodeBody = hasFullCap
+              ? { id: 'lead', role: 'lead', model: 'model-001', spec: { role: 'lead', prompt: bigPrompt } }
+              : { body_truncated: true, body_bytes: 20_100 };
+            return new Response(JSON.stringify({
+              result: { Node: { id: 'agent:lead', owner: 'human:alice', tags: ['actor', 'agent', 'role:lead'], body: nodeBody, version: 3, updated_at: 100 } },
+              ...(hasFullCap ? {} : { body_truncated: true }),
+            }), { status: 200 });
+          }
+          if (id === 'actor:legacy') {
+            return new Response(JSON.stringify({
+              result: { Node: { id: 'actor:legacy', owner: 'human:alice', tags: ['actor', 'role:worker'], body: { id: 'legacy', role: 'worker', model: 'model-002' }, version: 1, updated_at: 100 } },
+            }), { status: 200 });
+          }
+          if (id === 'th-big') {
+            const nodeBody = hasFullCap ? { text: bigPrompt, channel: 'main', created_at: 100 } : { body_truncated: true, body_bytes: 20_050 };
+            return new Response(JSON.stringify({
+              result: { Node: { id: 'th-big', owner: 'human:alice', tags: ['message'], body: nodeBody, version: 1, updated_at: 100 } },
+              ...(hasFullCap ? {} : { body_truncated: true }),
+            }), { status: 200 });
+          }
+          return new Response(JSON.stringify({ result: { Node: null } }), { status: 200 });
+        }
+        if (p.endsWith('/api/v1/query')) {
+          if (body['op'] === 'incoming_tree') {
+            const repBody = hasFullCap ? { text: bigPrompt, channel: 'main', created_at: 200 } : { body_truncated: true, body_bytes: 20_050 };
+            return new Response(JSON.stringify({
+              result: {
+                items: [{
+                  edge: { src: 'rep-big', dst: 'node:th-big', kind: 'replies_to', created_at: 200 },
+                  node: { id: 'rep-big', owner: 'human:alice', tags: ['message'], body: repBody, version: 1, updated_at: 200 },
+                }],
+                has_more: false,
+              },
+              ...(hasFullCap ? {} : { body_truncated: true }),
+            }), { status: 200 });
+          }
+          return new Response(JSON.stringify({ result: { items: [], exhausted: true } }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ error: `unexpected ${p}` }), { status: 404 });
+      },
+    } as unknown as import('@imp/core/host/client').ImpClient;
+
+    // 1. /api/agents/lead hits agent:lead directly with top-level max_body_bytes and preserves >16 KiB body.
+    const leadRes = await directMod.swarmDirectFetch(dsClient, '/api/agents/lead');
+    assert.equal(leadRes?.status, 200);
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0]!.body, { op: 'read', read: { Node: { id: 'agent:lead' } }, max_body_bytes: 1_048_576 });
+    const leadJson = await leadRes!.json() as { agent: { id: string; model: string; spec: { prompt: string } } };
+    assert.equal(leadJson.agent.id, 'lead');
+    assert.equal(leadJson.agent.model, 'model-001');
+    assert.equal(leadJson.agent.spec.prompt.length, 20_000);
+
+    // 2. /api/agents/legacy checks agent:legacy first, then falls back to actor:legacy.
+    calls.length = 0;
+    const legRes = await directMod.swarmDirectFetch(dsClient, '/api/agents/legacy');
+    assert.equal(legRes?.status, 200);
+    assert.deepEqual(calls.map((c) => ((c.body['read'] as Record<string, unknown>)['Node'] as { id: string }).id), ['agent:legacy', 'actor:legacy']);
+
+    // 3. v1QueryIncomingTree defaults to top-level max_body_bytes, and thread /api/feed upgrades truncated >16 KiB nodes.
+    calls.length = 0;
+    const ds = { storeId: 's1', storeBaseUrl: '/stores/s1', principal: 'human:alice' };
+    const treeDirect = await auxMod.v1QueryIncomingTree(dsClient, ds, { root_id: 'th-big', edge_kinds: ['replies_to'], limit: 20 });
+    assert.equal(calls[0]!.body['max_body_bytes'], 1_048_576);
+    assert.equal('max_body_bytes' in (calls[0]!.body['query'] as Record<string, unknown>), false);
+    assert.equal((treeDirect.nodes[0]!.body['text'] as string).length, 20_000);
+
+    calls.length = 0;
+    const bigTh = await directMod.swarmDirectFetch(dsClient, '/api/feed?thread_root_id=th-big&limit=20');
+    assert.equal(bigTh?.status, 200);
+    const bigThJson = await bigTh!.json() as { root: { body: { text: string } }; replies: Array<{ body: { text: string } }> };
+    assert.equal(bigThJson.root.body.text.length, 20_000);
+    assert.equal(bigThJson.replies[0]!.body.text.length, 20_000);
+
+    // 4. queryActors excludes ['task', 'goal', 'message'] while keeping agent:lead, human:*, and legacy ['agent'] fixtures.
+    const ac = new AbortController();
+    const rawItems = [
+      { id: 'agent:lead', owner: 'human:alice', tags: ['actor', 'agent', 'role:lead'], body: { role: 'lead' }, version: 1, updated_at: 10 },
+      { id: 'human:alice', owner: 'human:alice', tags: ['actor', 'human'], body: { name: 'alice' }, version: 1, updated_at: 20 },
+      { id: 'legacy-bot', owner: 'human:alice', tags: ['agent'], body: { role: 'worker' }, version: 1, updated_at: 30 },
+      { id: 'task-101', owner: 'agent:lead', tags: ['agent', 'task'], body: { title: 'Topology task', status: 'blocked' }, version: 1, updated_at: 40 },
+      { id: 'goal-102', owner: 'agent:lead', tags: ['agent', 'goal'], body: { title: 'Agent goal' }, version: 1, updated_at: 50 },
+      { id: 'msg-103', owner: 'agent:lead', tags: ['agent', 'message'], body: { text: 'Agent note' }, version: 1, updated_at: 60 },
+    ];
+    const qSig = signal({
+      items: rawItems,
+      completeness: 'complete' as const,
+      totalKnown: rawItems.length,
+      totalExact: rawItems.length,
+      hasMore: false,
+      asOfSeq: 1,
+      nextCursor: null,
+      loadMore: async () => undefined,
+    });
+    const fakeState = { query: () => qSig } as unknown as import('../bus.ts').AnyUiState;
+    const actors = queryActors(fakeState, ac.signal);
+    assert.deepEqual(actors.peek().items.map((n) => n.id), ['agent:lead', 'human:alice', 'legacy-bot']);
+    assert.equal(actors.peek().totalKnown, 3);
+    assert.equal(actors.peek().totalExact, 3);
+
+    // 5. swarm.omnibox.store indexes ['agent', 'task'] as a task, never as an @task-* agent.
+    const emptySig = signal({
+      items: [], completeness: 'complete' as const, totalKnown: 0, totalExact: 0,
+      hasMore: false, asOfSeq: 1, nextCursor: null, loadMore: async () => undefined,
+    });
+    const omniState = {
+      query: (spec: { anyTags?: readonly string[] }) => (spec.anyTags?.includes('task') ? qSig : emptySig),
+    } as unknown as import('../bus.ts').AnyUiState;
+    const omni = createSwarmStoreOmnibox(omniState, { signal: ac.signal, omniboxConfig: { enabled: true } });
+    const omniItems = await omni.query({ trigger: '?', query: '', signal: ac.signal });
+    const taskHit = omniItems.find((it) => it.id === 'swarm.store:task-101');
+    assert.ok(taskHit);
+    assert.equal(taskHit.category, 'Tasks');
+    assert.equal(taskHit.label, 'Topology task');
+    assert.equal(omniItems.find((it) => it.id === 'swarm.store:legacy-bot')?.category, 'Agents');
+    ac.abort();
+  });
+
+  it('task-998: routes POST /api/inbox/{id}/respond for decision:v1 via lazy decision_card commit builder with untruncated read, CAS, ask_question, and fail-closed errors', async () => {
+    const bigTech = 't'.repeat(20_000);
+    const nodes = new Map<string, { id: string; owner: string; tags: string[]; body: Record<string, unknown>; version: number; updated_at: number }>();
+    const seed = (n: { id: string; owner: string; tags: string[]; body: Record<string, unknown>; version: number; updated_at: number }) => {
+      nodes.set(n.id, { ...n, tags: [...n.tags], body: structuredClone(n.body) });
+    };
+    seed({
+      id: 'inb-dec-998',
+      owner: 'agent:lead',
+      tags: ['inbox', 'status:pending', 'attention:decision', 'decision:v1', 'waiting:human:alice', 'channel:ops'],
+      version: 3,
+      updated_at: 10_000,
+      body: {
+        inbox_kind: 'decision_request',
+        status: 'pending',
+        attention_reason: 'decision',
+        blocked_kind: 'decision_request',
+        decision_status: 'open',
+        requested_by: 'agent:lead',
+        title: 'Choose deploy mode',
+        prompt: 'Choose deploy mode',
+        context: 'Blue/green vs rolling.',
+        decision_packet: {
+          headline: 'Choose deploy mode',
+          context: 'Blue/green vs rolling.',
+          technical_details: bigTech,
+          options: [
+            { id: 'bg', label: 'Blue/green deploy', door: 'two_way' },
+            { id: 'roll', label: 'Rolling deploy', door: 'two_way' },
+          ],
+          recommended_option_id: 'bg',
+        },
+      },
+    });
+    seed({
+      id: 'inb-quorum',
+      owner: 'agent:lead',
+      tags: ['inbox', 'status:pending', 'attention:decision', 'decision:v1'],
+      version: 1,
+      updated_at: 10_000,
+      body: {
+        inbox_kind: 'decision_request',
+        status: 'pending',
+        attention_reason: 'decision',
+        decision_status: 'open',
+        command_id: 'cmd-42',
+        decision_packet: { headline: 'Quorum gated', context: 'No direct respond.', options: [{ id: 'a', label: 'A', door: 'two_way' }] },
+      },
+    });
+
+    const readCalls: Array<Record<string, unknown>> = [];
+    const commits: Array<Record<string, unknown>> = [];
+    let seq = 80;
+    const dsClient = {
+      baseUrl: '',
+      instanceId: 'test',
+      directStore: { mode: 'direct' as const, storeId: 's1', storeBaseUrl: '/stores/s1', principal: 'human:alice' },
+      resolveUrl: (p: string) => p,
+      isPluginAssetUrl: () => false,
+      openSse: () => ({ close: () => {}, addEventListener: () => {} }) as unknown as import('@imp/core/host/client').EventSourceLike,
+      fetchBlobObjectUrl: async () => '',
+      async json<T>(p: string, init?: RequestInit): Promise<T> {
+        const r = await this.fetch(p, init);
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json() as Promise<T>;
+      },
+      async fetch(p: string, init?: RequestInit): Promise<Response> {
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+        if (p === '/stores/s1/api/v1/read') {
+          readCalls.push(body);
+          const id = ((body['read'] as Record<string, unknown>)['Node'] as { id: string }).id;
+          const n = nodes.get(id) ?? null;
+          if (!n) return new Response(JSON.stringify({ result: { Node: null } }), { status: 200 });
+          const rawLen = Buffer.byteLength(JSON.stringify(n.body), 'utf8');
+          const cap = typeof body['max_body_bytes'] === 'number' ? body['max_body_bytes'] : 16_384;
+          if (rawLen > cap) {
+            return new Response(JSON.stringify({
+              result: { Node: { ...n, body: { body_truncated: true, body_bytes: rawLen } } },
+              body_truncated: true,
+            }), { status: 200 });
+          }
+          return new Response(JSON.stringify({ result: { Node: structuredClone(n) } }), { status: 200 });
+        }
+        if (p === '/stores/s1/api/v1/commit') {
+          const pre = (body['preconditions'] ?? []) as Array<Record<string, unknown>>;
+          for (const pr of pre) {
+            const nv = pr['NodeVersion'] as { id: string; expected: number } | undefined;
+            if (nv && nodes.get(nv.id)?.version !== nv.expected) {
+              return new Response(JSON.stringify({ ok: false, kind: 'precondition', code: 'E_CAS_CONFLICT', error: 'version mismatch' }), { status: 409 });
+            }
+          }
+          seq += 1;
+          commits.push(body);
+          const ops = (body['ops'] ?? []) as Array<Record<string, unknown>>;
+          for (const op of ops) {
+            const put = op['PutNode'] as { id: string; owner?: string; tags: string[]; body: Record<string, unknown> } | undefined;
+            if (put) {
+              const cur = nodes.get(put.id);
+              nodes.set(put.id, {
+                id: put.id,
+                owner: put.owner ?? cur?.owner ?? 'human:alice',
+                tags: [...put.tags],
+                body: structuredClone(put.body),
+                version: (cur?.version ?? 0) + 1,
+                updated_at: seq * 1000,
+              });
+            }
+          }
+          return new Response(JSON.stringify({ ok: true, head_seq: seq }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ error: `unexpected ${p}` }), { status: 404 });
+      },
+    } as unknown as import('@imp/core/host/client').ImpClient;
+
+    // 1. ask_question preserves >16 KiB technical_details (v1ReadNode with maxBodyBytes=null retries full cap on truncation), keeps status:pending + attention:decision + waiting:human:alice.
+    const askRes = await directMod.swarmDirectFetch(dsClient, '/api/inbox/inb-dec-998/respond', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'ask_question', question: 'Does blue/green double RAM?', expected_version: 3, client_op_id: 'op-ask-1' }),
+    });
+    assert.equal(askRes?.status, 200);
+    const askJson = await askRes!.json() as Record<string, unknown>;
+    assert.equal(askJson['decision_status'], 'clarifying');
+    assert.equal(askJson['status'], 'pending');
+    assert.equal(askJson['head_seq'], 81);
+    const afterAsk = nodes.get('inb-dec-998')!;
+    assert.equal(afterAsk.owner, 'agent:lead');
+    assert.equal(afterAsk.version, 4);
+    assert.ok(afterAsk.tags.includes('status:pending') && afterAsk.tags.includes('attention:decision') && afterAsk.tags.includes('waiting:human:alice'));
+    assert.equal((afterAsk.body['decision_packet'] as Record<string, unknown>)['technical_details'], bigTech);
+    assert.equal(((commits[0]!['ops'] as Array<Record<string, unknown>>)[1]!['EmitEvent'] as { kind: string }).kind, 'decision.clarifying');
+
+    // 2. CAS conflict returns 409 without issuing a commit.
+    const casRes = await directMod.swarmDirectFetch(dsClient, '/api/inbox/inb-dec-998/respond', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'decide', option_id: 'bg', expected_version: 3 }),
+    });
+    assert.equal(casRes?.status, 409);
+    assert.equal(commits.length, 1);
+
+    // 3. clarifying -> answered (option + note): sets status='responded', strips attention:*, preserves owner & >16 KiB technical_details, emits decision.answered + decision.resolved.
+    const decRes = await directMod.swarmDirectFetch(dsClient, '/api/inbox/inb-dec-998/respond', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'decide', option_id: 'bg', note: 'Use staging pool', expected_version: 4, client_op_id: 'op-dec-1' }),
+    });
+    assert.equal(decRes?.status, 200);
+    const decJson = await decRes!.json() as Record<string, unknown>;
+    assert.equal(decJson['decision_status'], 'answered');
+    assert.equal(decJson['status'], 'responded');
+    const afterDec = nodes.get('inb-dec-998')!;
+    assert.equal(afterDec.owner, 'agent:lead');
+    assert.equal(afterDec.body['status'], 'responded');
+    assert.equal(afterDec.body['decision_status'], 'answered');
+    assert.equal(afterDec.body['chosen_option_id'], 'bg');
+    assert.equal(afterDec.body['answer_text'], 'Use staging pool');
+    assert.equal(afterDec.body['answer'], 'Blue/green deploy');
+    assert.equal((afterDec.body['decision_packet'] as Record<string, unknown>)['technical_details'], bigTech);
+    assert.ok(afterDec.tags.includes('status:responded') && afterDec.tags.includes('decision:v1'));
+    assert.equal(afterDec.tags.some((t) => t === 'status:pending' || t.startsWith('attention:')), false);
+    const decOps = commits[1]!['ops'] as Array<Record<string, unknown>>;
+    assert.equal(decOps.length, 3);
+    assert.equal((decOps[1]!['EmitEvent'] as { kind: string }).kind, 'decision.answered');
+    assert.equal((decOps[2]!['EmitEvent'] as { kind: string }).kind, 'decision.resolved');
+    assert.equal(((decOps[2]!['EmitEvent'] as { payload: Record<string, unknown> }).payload)['cancelled'], false);
+
+    // 4. Missing (404), already answered (409), and command_id quorum node (400) fail closed.
+    const missRes = await directMod.swarmDirectFetch(dsClient, '/api/inbox/inb-missing/respond', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'decide', option_id: 'bg' }),
+    });
+    assert.equal(missRes?.status, 404);
+
+    const againRes = await directMod.swarmDirectFetch(dsClient, '/api/inbox/inb-dec-998/respond', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'decide', option_id: 'roll' }),
+    });
+    assert.equal(againRes?.status, 409);
+
+    const qRes = await directMod.swarmDirectFetch(dsClient, '/api/inbox/inb-quorum/respond', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'decide', option_id: 'a' }),
+    });
+    assert.equal(qRes?.status, 400);
+    assert.equal(commits.length, 2);
+    assert.ok(readCalls.length >= 2);
+  });
+
+  it('excludes deferred, externally held, parked, dependency-blocked, and non-viewer in_review tasks from Brief decide_count while preserving genuine human attention and snooze dedup', async () => {
+    const auxMod = await import('../swarm_aux.ts');
+    const NOW = 1_700_000_000_000;
+    const mkTask = (
+      id: string,
+      tags: readonly string[],
+      body: Record<string, unknown>,
+      version = 1,
+    ): import('../swarm_aux.ts').StoreRawNode => ({
+      id,
+      owner: 'agent:tasks',
+      tags: ['task', ...tags],
+      body: { title: `Task ${id}`, status: 'blocked', ...body },
+      version,
+      updated_at: NOW - 10_000,
+      outEdges: [],
+      inEdges: [],
+    });
+    const mkInbox = (
+      id: string,
+      body: Record<string, unknown>,
+      tags: readonly string[] = [],
+      version = 1,
+    ): import('../swarm_aux.ts').StoreRawNode => ({
+      id,
+      owner: 'agent:lead',
+      tags: ['inbox', 'status:pending', 'decision:v1', ...tags],
+      body: {
+        inbox_kind: 'decision_request',
+        status: 'pending',
+        decision_status: 'open',
+        title: `Decision ${id}`,
+        decision_packet: {
+          headline: `Decision ${id}`,
+          context: 'Needs human input',
+          options: [{ id: 'a', label: 'Proceed', door: 'two_way' }],
+        },
+        ...body,
+      },
+      version,
+      updated_at: NOW - 5_000,
+      outEdges: [],
+      inEdges: [],
+    });
+    const extractWaits = (n: import('../swarm_aux.ts').StoreRawNode): Record<string, unknown>[] => {
+      if (Array.isArray(n.body['waiting_on'])) return (n.body['waiting_on'] as unknown[]).filter((x): x is Record<string, unknown> => Boolean(x) && typeof x === 'object');
+      return n.tags.filter((t) => t.startsWith('waiting:')).map((t) => {
+        const raw = t.slice('waiting:'.length);
+        const c = raw.indexOf(':');
+        return { kind: c > 0 ? raw.slice(0, c) : 'human', id: c > 0 ? raw.slice(c + 1) : raw, wait_target: raw };
+      });
+    };
+    const ctx = { storeId: 's1', principal: 'human:alice', headSeq: 100 };
+
+    // 1. Comprehensive task hold / deferral / review / blocked_kind matrix.
+    const tasks: import('../swarm_aux.ts').StoreRawNode[] = [
+      // Excluded: deferred_until_ms > now (even with waiting:human:alice) -> counts in snoozed_count & next_expiry_ms.
+      mkTask('t-def-future', ['status:needs_decision', 'waiting:human:alice'], { status: 'needs_decision', deferred_until_ms: NOW + 60_000 }),
+      // Excluded & deduped: deferred_until_ms > now AND already in overlay snoozedIds -> counts ONCE in snoozed_count.
+      mkTask('t-def-dup-raw', ['status:blocked', 'waiting:human:alice'], { status: 'blocked', blocked_kind: 'owner', deferred_until_ms: NOW + 90_000 }),
+      mkTask('t-def-dup-canon', ['status:needs_decision'], { status: 'needs_decision', deferred_until_ms: NOW + 120_000 }),
+      // Excluded & dismissed: deferred_until_ms > now AND dismissed at current revision -> counts as dismissed, NOT snoozed.
+      mkTask('t-def-dismissed', ['status:needs_decision'], { status: 'needs_decision', deferred_until_ms: NOW + 30_000 }, 3),
+      // Included: deferred_until_ms <= now (boundary == now and past) or invalid (<= 0, NaN, Infinity, non-numeric).
+      mkTask('t-def-eq-now', ['status:needs_decision'], { status: 'needs_decision', deferred_until_ms: NOW }),
+      mkTask('t-def-past', ['status:needs_decision'], { status: 'needs_decision', deferred_until_ms: NOW - 1 }),
+      mkTask('t-def-zero', ['status:needs_decision'], { status: 'needs_decision', deferred_until_ms: 0 }),
+      mkTask('t-def-neg', ['status:needs_decision'], { status: 'needs_decision', deferred_until_ms: -500 }),
+      mkTask('t-def-nan', ['status:needs_decision'], { status: 'needs_decision', deferred_until_ms: Number.NaN }),
+      mkTask('t-def-inf', ['status:needs_decision'], { status: 'needs_decision', deferred_until_ms: Number.POSITIVE_INFINITY }),
+      mkTask('t-def-str', ['status:needs_decision'], { status: 'needs_decision', deferred_until_ms: String(NOW + 500_000) }),
+      // Excluded: external_hold (non-expiring) -> NOT in decide, NOT in snoozed_count, NOT affecting next_expiry_ms.
+      mkTask('t-ext-hold', ['status:blocked'], {
+        status: 'blocked',
+        blocked_kind: 'external',
+        external_hold: { target: 'upstream-release-v2', reason: 'Waiting for upstream release', set_at_ms: NOW - 1000 },
+      }),
+      mkTask('t-ext-hold-plain', ['status:blocked'], {
+        status: 'blocked',
+        external_hold: { target: 'vendor-api', reason: 'Awaiting external rollout' },
+      }),
+      // Excluded: operator-stopped task even with waiting:human:alice.
+      mkTask('t-stopped', ['status:blocked', 'stopped', 'waiting:human:alice'], {
+        status: 'blocked',
+        parked_stage: 'stopped',
+        parked_reason: 'Stopped by operator',
+      }),
+      // Excluded: parked via tag or blocked_kind='parked' (without human wait).
+      mkTask('t-parked-tag', ['status:blocked', 'parked'], { status: 'blocked', blocked_reason: 'Parked for Q3' }),
+      mkTask('t-parked-kind', ['status:blocked'], { status: 'blocked', blocked_kind: 'parked', blocked_reason: 'Sequenced later' }),
+      // Excluded: blocked_kind='dependency' without human wait.
+      mkTask('t-dep-only', ['status:blocked'], { status: 'blocked', blocked_kind: 'dependency', blocked_reason: 'Depends on task-99' }),
+      // Included: blocked_kind='dependency' WITH explicit human wait targeting viewer.
+      mkTask('t-dep-human-wait', ['status:blocked', 'waiting:human:owner'], { status: 'blocked', blocked_kind: 'dependency', blocked_reason: 'Need priority call' }),
+      // Excluded: pool in_review (no human wait, no human reviewer matching viewer).
+      mkTask('t-review-pool', ['status:in_review'], { status: 'in_review', reviewers: ['agent:reviewer-1'] }),
+      // Included: in_review with human wait OR viewer listed in reviewers.
+      mkTask('t-review-human-wait', ['status:in_review', 'waiting:human:alice'], { status: 'in_review' }),
+      mkTask('t-review-role-human', ['status:in_review', 'waiting:role:human'], { status: 'in_review' }),
+      mkTask('t-review-reviewer', ['status:in_review'], { status: 'in_review', reviewers: ['human:alice'] }),
+      // Included: blocked_kind='owner' (genuine owner blocker).
+      mkTask('t-blk-owner', ['status:blocked'], { status: 'blocked', blocked_kind: 'owner', blocked_reason: 'Approve rollout scope' }),
+      // Excluded: blocked_kind='owner' already covered by a linked open inbox decision (avoid double-counting).
+      mkTask('t-blk-owner-linked', ['status:blocked'], { status: 'blocked', blocked_kind: 'owner', blocked_reason: 'See decision card' }),
+      // Included: blocked_kind='external' WITHOUT external_hold and without autonomous wait (genuine external blocker).
+      mkTask('t-blk-ext-real', ['status:blocked'], { status: 'blocked', blocked_kind: 'external', blocked_reason: 'Quota exhausted' }),
+      // Excluded: blocked_kind='external' with autonomous wait (agent handling it).
+      mkTask('t-blk-ext-auto', ['status:blocked', 'waiting:agent:worker-2'], { status: 'blocked', blocked_kind: 'external', blocked_reason: 'Retrying' }),
+      // Excluded: container task (`task:container` or `rollup` object) without viewer wait.
+      mkTask('t-container', ['task:container', 'status:needs_decision'], { status: 'needs_decision', rollup: { total: 3, done: 1 } }),
+      // Excluded: waiting only on another human (not viewer).
+      mkTask('t-other-human', ['status:in_review', 'waiting:human:bob'], { status: 'in_review', reviewers: ['human:bob'] }),
+    ];
+
+    const inbox: import('../swarm_aux.ts').StoreRawNode[] = [
+      mkInbox('inb-linked-1', { task_id: 't-blk-owner-linked' }),
+    ];
+    const overlay: import('../swarm_aux.ts').StoreRawNode = {
+      id: 'state:human:alice:swarm.brief.default',
+      owner: 'human:alice',
+      tags: ['state'],
+      body: {
+        snoozed: {
+          't-def-dup-raw': { until_ms: NOW + 150_000 },
+          'decision:task:t-def-dup-canon': { until_ms: NOW + 200_000 },
+          'other-item': { until_ms: NOW + 180_000 },
+        },
+        dismissed: {
+          't-def-dismissed': { revision: '3' },
+        },
+      },
+      version: 2,
+      updated_at: NOW - 1_000,
+      outEdges: [],
+      inEdges: [],
+    };
+
+    const snz = auxMod.collectActiveSnoozes(overlay, NOW, inbox);
+    const snap = auxMod.buildBriefPayload(tasks, [], inbox, overlay, NOW, snz.ids, snz.nextExpiryMs, extractWaits, ctx);
+
+    const gotIds = snap.decide.map((d) => d.id).sort();
+    const expectedIds = [
+      'blocked:task:t-blk-ext-real',
+      'blocked:task:t-blk-owner',
+      'decision:inbox:inb-linked-1',
+      'decision:task:t-def-eq-now',
+      'decision:task:t-def-inf',
+      'decision:task:t-def-nan',
+      'decision:task:t-def-neg',
+      'decision:task:t-def-past',
+      'decision:task:t-def-str',
+      'decision:task:t-def-zero',
+      'decision:task:t-dep-human-wait',
+      'review:task:t-review-human-wait',
+      'review:task:t-review-reviewer',
+      'review:task:t-review-role-human',
+    ].sort();
+    assert.deepEqual(gotIds, expectedIds);
+    assert.equal(snap.decide_count, snap.decide.length);
+    assert.equal(snap.decide_count, expectedIds.length);
+    // Snoozed: overlay has 3 ('t-def-dup-raw', 'decision:task:t-def-dup-canon', 'other-item')
+    // + 1 newly deferred task ('t-def-future') = 4 total (t-def-dup-raw & t-def-dup-canon deduped,
+    // t-def-dismissed counted as dismissed not snoozed, t-ext-hold NOT counted as snoozed).
+    assert.equal(snap.snoozed_count, 4);
+    assert.equal(snap.dismissed_count, 1);
+    // Earliest future expiry: t-def-future (NOW + 60_000) beats overlay's NOW + 150_000;
+    // t-def-dismissed's NOW + 30_000 is dismissed and ignored.
+    assert.equal(snap.next_expiry_ms, NOW + 60_000);
+
+    // 2. Live-like parity fixture mirroring real store snapshot: 4 genuine human-attention items,
+    // 11 snoozed/deferred items (mix of inbox snoozes + deferred tasks + overlay snoozes), plus
+    // parked, external_hold, dependency-blocked, and pool in_review noise tasks.
+    const liveTasks: import('../swarm_aux.ts').StoreRawNode[] = [
+      mkTask('live-owner-1', ['status:blocked'], { status: 'blocked', blocked_kind: 'owner', blocked_reason: 'Need owner sign-off' }),
+      // 7 deferred tasks (2 overlap with overlay snoozedIds to verify dedup)
+      ...Array.from({ length: 7 }, (_, i) =>
+        mkTask(`live-def-${i}`, ['status:needs_decision', 'waiting:human:alice'], {
+          status: 'needs_decision',
+          deferred_until_ms: NOW + (i + 1) * 60_000,
+        }),
+      ),
+      // Non-attention holds that previously inflated decide_count
+      mkTask('live-ext-1', ['status:blocked'], { status: 'blocked', blocked_kind: 'external', external_hold: { target: 'ext-1', reason: 'External wait' } }),
+      mkTask('live-parked-1', ['status:blocked', 'parked'], { status: 'blocked', blocked_kind: 'parked', blocked_reason: 'Parked' }),
+      mkTask('live-dep-1', ['status:blocked'], { status: 'blocked', blocked_kind: 'dependency', blocked_reason: 'Upstream dep' }),
+      mkTask('live-pool-rev-1', ['status:in_review'], { status: 'in_review', reviewers: ['agent:reviewer-warm-1'] }),
+      mkTask('live-pool-rev-2', ['status:in_review'], { status: 'in_review' }),
+    ];
+    const liveInbox: import('../swarm_aux.ts').StoreRawNode[] = [
+      mkInbox('live-dec-1', {}),
+      mkInbox('live-dec-2', {}),
+      mkInbox('live-dec-3', {}),
+      mkInbox('live-inb-snz-1', { snoozed_until_ms: NOW + 300_000 }),
+      mkInbox('live-inb-snz-2', { snoozed_until_ms: NOW + 400_000 }),
+    ];
+    const liveOverlay: import('../swarm_aux.ts').StoreRawNode = {
+      id: 'state:human:alice:swarm.brief.default',
+      owner: 'human:alice',
+      tags: ['state'],
+      body: {
+        snoozed: {
+          'live-def-0': { until_ms: NOW + 500_000 },
+          'decision:task:live-def-1': { until_ms: NOW + 500_000 },
+          'triage:binding:live-tri-snz-1': { until_ms: NOW + 600_000 },
+          'triage:binding:live-tri-snz-2': { until_ms: NOW + 700_000 },
+        },
+        dismissed: {},
+      },
+      version: 1,
+      updated_at: NOW - 1_000,
+      outEdges: [],
+      inEdges: [],
+    };
+    const liveSnz = auxMod.collectActiveSnoozes(liveOverlay, NOW, liveInbox);
+    const liveSnap = auxMod.buildBriefPayload(liveTasks, [], liveInbox, liveOverlay, NOW, liveSnz.ids, liveSnz.nextExpiryMs, extractWaits, ctx);
+    assert.equal(liveSnap.decide_count, 4);
+    assert.equal(liveSnap.decide.length, 4);
+    assert.equal(liveSnap.snoozed_count, 11);
+    assert.equal(liveSnap.next_expiry_ms, NOW + 60_000);
   });
 });

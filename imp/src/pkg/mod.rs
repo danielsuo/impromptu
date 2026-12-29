@@ -19,9 +19,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub use codegen::{check_package_codegen_freshness, generate_dts_from_schema, generate_package_types};
 pub use installer::{
-    disable_target, enable_target, install_package, list_packages, uninstall_package, InstallOpts,
-    InstallReport, PackageListEntry, PackageListReport, ToggleOpts, ToggleReport, UninstallOpts,
-    UninstallReport,
+    disable_target, disable_target_with_store, enable_target, install_package, list_packages,
+    uninstall_package, InstallOpts, InstallReport, PackageListEntry, PackageListReport, ToggleOpts,
+    ToggleReport, UninstallOpts, UninstallReport,
 };
 #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm"))]
 pub use installer::StorePolicyAndStoreSeeder;

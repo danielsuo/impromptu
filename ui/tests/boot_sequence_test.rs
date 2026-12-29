@@ -10,8 +10,46 @@ async fn boot_shell_html_contract_and_cached_version() {
     let body = root.body();
     assert!(body.contains("id=\"imp-root\""));
     assert!(body.contains(&format!("content=\"{}\"", u.hash)));
-    assert!(body.contains(&format!("/assets/{}/ui/theme.css", u.hash)));
-    assert!(body.contains(&format!("/assets/{}/ui/boot.css", u.hash)));
+    let bundle_href = format!("/assets/{}/ui/bundle.css", u.hash);
+    let extra_href = format!("/assets/{}/ui/components-extra.css", u.hash);
+    let bundle_link =
+        format!("<link rel=\"stylesheet\" href=\"{bundle_href}\" data-imp-ui-bundle=\"1\">");
+    assert!(body.contains(&bundle_link), "missing bundled stylesheet link: {body}");
+    assert!(
+        !body.contains(&extra_href),
+        "cold boot shell must not eagerly link components-extra.css: {body}"
+    );
+    for unbundled in ["ui/theme.css", "ui/boot.css"] {
+        let legacy_link = format!("<link rel=\"stylesheet\" href=\"/assets/{}/{unbundled}\">", u.hash);
+        assert!(
+            !body.contains(&legacy_link),
+            "cold boot shell must not duplicate unbundled {unbundled} link: {body}"
+        );
+    }
+
+    let bundle_css = u.http("GET", &bundle_href, &[], None).await;
+    assert_eq!(bundle_css.status, 200, "GET {bundle_href} failed");
+    assert!(
+        header_value(&bundle_css.headers, "content-type")
+            .unwrap_or("")
+            .contains("text/css"),
+        "headers={}",
+        bundle_css.headers
+    );
+    assert!(
+        !bundle_css.body().trim().is_empty(),
+        "GET {bundle_href} returned empty CSS body"
+    );
+
+    let extra_css = u.http("GET", &extra_href, &[], None).await;
+    assert_eq!(extra_css.status, 200, "GET {extra_href} failed");
+    assert!(
+        header_value(&extra_css.headers, "content-type")
+            .unwrap_or("")
+            .contains("text/css"),
+        "headers={}",
+        extra_css.headers
+    );
 
     let mf = u.http("GET", "/manifest.webmanifest", &[], None).await;
     assert_eq!(mf.status, 200);

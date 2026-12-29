@@ -1730,6 +1730,27 @@ pub fn disable_target(
     set_target_enabled(paths, target, false, opts)
 }
 
+/// Disables `<pkg>` (or `<pkg>/<slot>`) in `config.toml` and, when not a
+/// dry-run, immediately runs [`crate::builtins::sync_cos_for_config`] against
+/// `store` so affected `cos:managed` triggers transition to `status:paused`.
+pub fn disable_target_with_store(
+    paths: &PkgPaths,
+    target: &str,
+    opts: &ToggleOpts,
+    store: &dyn impromptu_core::state::StoreBackend,
+    actor: &str,
+) -> Result<(ToggleReport, crate::builtins::CosSyncSummary), PkgError> {
+    let report = disable_target(paths, target, opts)?;
+    if report.dry_run {
+        return Ok((report, crate::builtins::CosSyncSummary::default()));
+    }
+    let summary =
+        crate::builtins::sync_cos_for_config(store, Some(&paths.config_path), actor).map_err(
+            |msg| PkgError::at(PkgErrorCode::ManifestInvalid, target, msg),
+        )?;
+    Ok((report, summary))
+}
+
 pub fn list_packages(paths: &PkgPaths) -> Result<PackageListReport, PkgError> {
     let lock = read_lockfile(&paths.lockfile_path)?;
     let cfg = read_packages_config(&paths.config_path)?;

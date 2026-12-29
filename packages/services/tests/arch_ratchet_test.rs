@@ -979,7 +979,15 @@ fn g10_ui_plugin_dep_regression_fails_ratchet_without_loc_limits() {
 
     write(
         &dir.path().join("ui/Cargo.toml"),
-        "[package]\nname = \"impromptu_ui\"\nversion = \"0.1.0\"\n[dependencies]\nimpromptu_core = { path = \"../core\" }\nimpromptu_alpha = { path = \"../plugins/alpha\" }\n",
+        "[package]\nname = \"impromptu_ui\"\nversion = \"0.1.0\"\n[dependencies]\nimpromptu_core = { path = \"../core\" }\nimpromptu_ui_assets = { path = \"embedded_assets\", optional = true }\nimpromptu_ui_manifest = { path = \"manifest\" }\n",
+    );
+    let rep_leaf = check(dir.path());
+    assert_eq!(rep_leaf.status, HealthStatus::Pass);
+    assert_eq!(metric(&rep_leaf, "ui_plugin_dep_count"), 0);
+
+    write(
+        &dir.path().join("ui/Cargo.toml"),
+        "[package]\nname = \"impromptu_ui\"\nversion = \"0.1.0\"\n[dependencies]\nimpromptu_core = { path = \"../core\" }\nimpromptu_ui_manifest = { path = \"manifest\" }\nimpromptu_alpha = { path = \"../plugins/alpha\" }\n",
     );
     let rep = check(dir.path());
     assert_eq!(rep.status, HealthStatus::Fail);

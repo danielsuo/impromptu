@@ -2315,7 +2315,10 @@ pub(super) fn check_g10_budgets(root: &Path, counts: &mut BTreeMap<&'static str,
             .into_iter()
             .filter(|d| {
                 d.starts_with("impromptu_")
-                    && !matches!(d.as_str(), "impromptu_core" | "impromptu_ui_assets")
+                    && !matches!(
+                        d.as_str(),
+                        "impromptu_core" | "impromptu_ui_assets" | "impromptu_ui_manifest"
+                    )
             })
             .collect();
         counts.insert("ui_plugin_dep_count", plugin_deps.len() as u64);

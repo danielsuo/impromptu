@@ -16,13 +16,14 @@ pub mod process_extra;
 pub mod remote;
 pub mod runtime;
 pub mod sandbox;
+pub mod scope_policy;
 pub mod shell_guard;
 mod shell_output;
 pub mod spill;
 
 pub use {
     backend::*, contract::*, dry_run::*, policy::*, remote::*, runtime::*, sandbox::*,
-    shell_guard::*, shell_output::*,
+    scope_policy::*, shell_guard::*, shell_output::*,
 };
 pub use loop_breaker::{
     LoopBreaker, LoopBreakerState, PendingCallInfo, LOOP_BREAKER_NAME, STATE_SHELL_LOOP_BREAKER,
@@ -38,7 +39,12 @@ use crate::local_io::{
     is_sensitive_env_var, run_command_pgid, scrub_std_child_env, try_load_config,
     CommandRunOutcome,
 };
+use crate::scope_policy::{
+    apply_tightened_sandbox_hook, evaluate_scope_policy, tighten_sandbox_configs, ScopeEvalRequest,
+};
+use crate::spill::floor_char_boundary;
 use impromptu_core::pkg::runtime::TRUSTED_TIMEOUT_SECS;
+use impromptu_core::state::StoreBackend;
 use impromptu_core::tool::{ContextToolExt, DoorClass, FuncToolExt, ToolAuthorizer};
 use impromptu_core::{Context, Func, Input, Output};
 use serde::Deserialize;
@@ -148,6 +154,7 @@ pub struct Shell {
     pub shell_sandbox: Option<Arc<dyn ShellSandbox>>,
     pub backend: Option<Arc<dyn BashOperations>>,
     pub net_grants: NetGrantResolver,
+    pub scope_policy: ShellScopePolicyResolver,
 }
 
 impl Default for Shell {
@@ -163,6 +170,7 @@ impl Default for Shell {
             shell_sandbox: None,
             backend: None,
             net_grants: NetGrantResolver::default(),
+            scope_policy: ShellScopePolicyResolver::default(),
         }
     }
 }
@@ -178,6 +186,7 @@ impl std::fmt::Debug for Shell {
             .field("workspace_jail", &self.workspace_jail)
             .field("sandbox", &self.sandbox)
             .field("custom_backend", &self.backend.is_some())
+            .field("scope_policy", &self.scope_policy)
             .finish()
     }
 }
@@ -217,7 +226,24 @@ impl Shell {
         self.net_grants = resolver;
         self
     }
-    pub fn would_refuse(&self, command: &str) -> DryRunRefusal {
+    /// Attaches a [`StoreBackend`] used to load `policy:scope:<scope_id>:shell` before execution
+    /// (preserving any configured `scope_id`, which defaults to [`DEFAULT_SCOPE_ID`]).
+    pub fn with_store(mut self, store: impl Into<Arc<dyn StoreBackend>>) -> Self {
+        self.scope_policy = self.scope_policy.set_store(store);
+        self
+    }
+    /// Sets the fallback active `scope_id` for `policy:scope:<scope_id>:shell` lookups when
+    /// `ctx.trusted()["scope_id"]` is absent.
+    pub fn with_scope_id(mut self, scope_id: impl Into<String>) -> Self {
+        self.scope_policy = self.scope_policy.with_scope_id(scope_id);
+        self
+    }
+    /// Replaces the [`ShellScopePolicyResolver`] used at the shell execution boundary.
+    pub fn with_scope_policy_resolver(mut self, resolver: ShellScopePolicyResolver) -> Self {
+        self.scope_policy = resolver;
+        self
+    }
+    fn would_refuse_host(&self, command: &str) -> DryRunRefusal {
         would_refuse_shell_command(
             command,
             self.root_dir.as_deref(),
@@ -227,8 +253,64 @@ impl Shell {
             &self.sandbox,
         )
     }
+    fn scope_dry_run_request(
+        &self,
+        store: Arc<dyn StoreBackend>,
+        scope_id: String,
+        command: &str,
+    ) -> ScopeEvalRequest {
+        let cfg = self.exec_cfg_with_policy(None, None);
+        let jail_root = self
+            .workspace_jail
+            .then_some(self.root_dir.as_deref())
+            .flatten();
+        cfg.scope_eval_request(
+            store,
+            scope_id,
+            command.to_string(),
+            ScopeExecContext {
+                active_policy: None,
+                sandbox: &self.sandbox,
+                ws_cwd: None,
+                effective_jail_root: jail_root,
+                cwd: jail_root,
+            },
+        )
+    }
+    pub fn would_refuse(&self, command: &str) -> DryRunRefusal {
+        let mut refusal = self.would_refuse_host(command);
+        if self.scope_policy.is_configured() {
+            match self.scope_policy.resolve_target(None, None) {
+                Ok(Some((store, scope_id))) => {
+                    let req = self.scope_dry_run_request(store, scope_id, command);
+                    merge_scope_eval_into_refusal(
+                        &mut refusal,
+                        evaluate_scope_policy(&req).map_err(String::from),
+                    );
+                }
+                Ok(None) => {}
+                Err(e) => merge_scope_eval_into_refusal(&mut refusal, Err(e.to_string())),
+            }
+        }
+        refusal
+    }
     pub async fn would_refuse_async(&self, command: &str) -> DryRunRefusal {
-        let mut refusal = self.would_refuse(command);
+        let mut refusal = self.would_refuse_host(command);
+        if self.scope_policy.is_configured() {
+            match self.scope_policy.resolve_target(None, None) {
+                Ok(Some((store, scope_id))) => {
+                    let req = self.scope_dry_run_request(store, scope_id, command);
+                    let res = run_shell_policy_check(POLICY_CHECK_TIMEOUT, move || {
+                        evaluate_scope_policy(&req).map_err(String::from)
+                    })
+                    .await
+                    .and_then(|inner| inner);
+                    merge_scope_eval_into_refusal(&mut refusal, res);
+                }
+                Ok(None) => {}
+                Err(e) => merge_scope_eval_into_refusal(&mut refusal, Err(e.to_string())),
+            }
+        }
         if let Some(backend) = &self.backend {
             let extra = backend.would_refuse(command).await;
             refusal.merge_from(extra);
@@ -324,25 +406,36 @@ impl Shell {
         self.tools_with_policy(None, None)
     }
 
-    pub(crate) fn tools_with_policy(
+    pub(crate) fn exec_cfg_with_policy(
         &self,
         policy: Option<SafeShell>,
         max_timeout_secs: Option<u64>,
-    ) -> Vec<Func> {
+    ) -> ShellExecCfg {
         let sandbox_hook = self
             .shell_sandbox
             .clone()
             .or_else(|| policy.as_ref().and_then(SafeShell::shell_sandbox));
-        let cfg = ShellExecCfg {
+        ShellExecCfg {
             root: self.root_dir.clone(),
             env_passthrough: self.env_passthrough.clone(),
             spill_dir: self.spill_dir.clone(),
+            host_workspace_jail: self.workspace_jail,
+            host_sandbox: (!self.sandbox.is_empty()).then(|| self.sandbox.clone()),
             sandbox_hook,
             attached_policy: policy,
             backend: self.backend.clone(),
             max_timeout_secs,
             net_grants: self.net_grants.clone(),
-        };
+            scope_policy: self.scope_policy.clone(),
+        }
+    }
+
+    pub(crate) fn tools_with_policy(
+        &self,
+        policy: Option<SafeShell>,
+        max_timeout_secs: Option<u64>,
+    ) -> Vec<Func> {
+        let cfg = self.exec_cfg_with_policy(policy, max_timeout_secs);
         let sh = bash_tool_in(cfg.clone());
         let dry = dry_run_tool_in(cfg);
         vec![sh, dry]
@@ -530,15 +623,113 @@ pub(crate) struct SourceSpec {
 }
 
 #[derive(Clone, Default)]
-struct ShellExecCfg {
+pub(crate) struct ShellExecCfg {
     root: Option<PathBuf>,
     env_passthrough: Vec<String>,
     spill_dir: Option<PathBuf>,
+    host_workspace_jail: bool,
+    host_sandbox: Option<SandboxConfig>,
     sandbox_hook: Option<Arc<dyn ShellSandbox>>,
     attached_policy: Option<SafeShell>,
     backend: Option<Arc<dyn BashOperations>>,
     max_timeout_secs: Option<u64>,
     net_grants: NetGrantResolver,
+    scope_policy: ShellScopePolicyResolver,
+}
+
+pub(crate) struct ScopeExecContext<'a> {
+    pub(crate) active_policy: Option<&'a SafeShell>,
+    pub(crate) sandbox: &'a SandboxConfig,
+    pub(crate) ws_cwd: Option<&'a Path>,
+    pub(crate) effective_jail_root: Option<&'a Path>,
+    pub(crate) cwd: Option<&'a Path>,
+}
+
+impl ShellExecCfg {
+    pub(crate) fn scope_eval_request(
+        &self,
+        store: Arc<dyn StoreBackend>,
+        scope_id: String,
+        command: String,
+        ctx: ScopeExecContext<'_>,
+    ) -> ScopeEvalRequest {
+        // Precedence contract: when a `SafeShell` is active, it is the authoritative host policy
+        // (so `ShellRuntime::apply_reload` can override `shell_base`'s jail/sandbox via the
+        // `safe_shell` group config; in-proc callers should derive it with `SafeShell::from_shell`
+        // to carry `Shell` settings forward). Without `SafeShell`, `Shell`'s own `workspace_jail`
+        // and `sandbox` act as the fallback host ceiling.
+        let (workspace_jail, jail_root) = match ctx.active_policy {
+            Some(pol) => (
+                pol.workspace_jail,
+                ctx.effective_jail_root.map(Path::to_path_buf),
+            ),
+            None => (
+                self.host_workspace_jail,
+                self.host_workspace_jail
+                    .then(|| ctx.ws_cwd.or(self.root.as_deref()).map(Path::to_path_buf))
+                    .flatten(),
+            ),
+        };
+        let sandbox = match (ctx.active_policy, &self.host_sandbox) {
+            (None, Some(hs)) => tighten_sandbox_configs(ctx.sandbox, hs),
+            _ => ctx.sandbox.clone(),
+        };
+        ScopeEvalRequest {
+            store,
+            scope_id,
+            command,
+            ceiling: ShellHostCeiling {
+                safe_shell: ctx.active_policy.cloned(),
+                sandbox,
+                workspace_jail,
+                jail_root,
+                spill_dir: self.spill_dir.clone(),
+                max_timeout_secs: self.max_timeout_secs,
+                max_output_bytes: MAX_TOOL_OUTPUT_BYTES,
+            },
+            cwd: ctx.cwd.map(Path::to_path_buf),
+            fallback_root: self.root.clone(),
+            backend: self.backend.clone(),
+        }
+    }
+}
+
+pub(crate) fn resolve_effective_jail_root(
+    active_policy: Option<&SafeShell>,
+    ws_cwd: Option<&Path>,
+    shell_root: Option<&Path>,
+) -> Option<PathBuf> {
+    ws_cwd
+        .filter(|_| active_policy.is_some_and(|p| p.workspace_jail))
+        .or_else(|| active_policy.and_then(SafeShell::check_root_cwd))
+        .or_else(|| {
+            active_policy
+                .is_some_and(|p| p.workspace_jail)
+                .then_some(shell_root)
+                .flatten()
+        })
+        .map(Path::to_path_buf)
+}
+
+fn merge_scope_eval_into_refusal(
+    refusal: &mut DryRunRefusal,
+    res: Result<Option<crate::scope_policy::ApprovedScopeExec>, String>,
+) {
+    match res {
+        Ok(None) => {}
+        Ok(Some(_)) => {
+            if !refusal.checks.iter().any(|c| c == "scope_policy") {
+                refusal.checks.push("scope_policy".into());
+            }
+        }
+        Err(err) => {
+            if !refusal.checks.iter().any(|c| c == "scope_policy") {
+                refusal.checks.push("scope_policy".into());
+            }
+            refusal.refused = true;
+            refusal.reasons.push(err);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -589,6 +780,7 @@ fn ctx_spawn_env(inp: &Input) -> BTreeMap<String, String> {
             || s.contains('\0')
             || k.eq_ignore_ascii_case("IMP_STORE_ADMIN_TOKEN")
             || k.eq_ignore_ascii_case("IMP_STORE_AUTH_TOKEN")
+            || k.eq_ignore_ascii_case("IMP_STORE_SCOPE_TOKEN")
             || is_sensitive_env_var(k)
         {
             continue;
@@ -657,6 +849,7 @@ async fn run_wrapped(
     } else {
         pc.env_remove("IMP_STORE_ADMIN_TOKEN");
         pc.env_remove("IMP_STORE_AUTH_TOKEN");
+        pc.env_remove("IMP_STORE_SCOPE_TOKEN");
     }
     if std::env::var_os("BASH_ENV").is_none_or(|v| v.is_empty()) {
         if let Some(rc) = BASH_ENV.get().filter(|p| p.exists()) {
@@ -791,24 +984,17 @@ async fn run_bash(a: BashArgs, inp: Input, exec_cfg: ShellExecCfg) -> Result<Out
             .and_then(|c| c.extensions.get::<Arc<dyn ShellSandbox>>().map(|h| Arc::clone(&*h)))
     });
     let hook_sandbox = sandbox_hook.as_deref().and_then(ShellSandbox::sandbox_config);
-    let can_lift_hook = sandbox_hook.is_none() || hook_sandbox.is_some();
-    let mut sandbox = hook_sandbox.unwrap_or_else(SandboxConfig::unconfined);
+    let mut can_lift_hook = sandbox_hook.is_none() || hook_sandbox.is_some();
+    let mut sandbox = hook_sandbox.clone().unwrap_or_else(SandboxConfig::unconfined);
     let requested_secs = a.timeout_seconds.unwrap_or_else(|| ctx_timeout(&inp));
-    let secs = exec_cfg
+    let mut secs = exec_cfg
         .max_timeout_secs
         .map_or(requested_secs, |cap| requested_secs.min(cap.max(1)));
+    let mut scope_timeout_cap_id: Option<String> = None;
+    let mut scope_max_output_bytes: Option<usize> = None;
     let cancel = inp.ctx().map(|c| c.cancel.clone());
-    let effective_jail_root = ws_cwd
-        .clone()
-        .filter(|_| active_policy.is_some_and(|p| p.workspace_jail))
-        .or_else(|| active_policy.and_then(SafeShell::check_root_cwd).map(Path::to_path_buf))
-        .or_else(|| {
-            active_policy
-                .is_some_and(|p| p.workspace_jail)
-                .then_some(exec_cfg.root.as_deref())
-                .flatten()
-                .map(Path::to_path_buf)
-        });
+    let effective_jail_root =
+        resolve_effective_jail_root(active_policy, ws_cwd.as_deref(), exec_cfg.root.as_deref());
     let spawn_cwd = ctx_trusted_path(&inp, "spawn_cwd");
     if let (Some(ref sc), Some(ref jr)) = (&spawn_cwd, &effective_jail_root) {
         let (sc_chk, jr_chk) = (sc.clone(), jr.clone());
@@ -828,9 +1014,53 @@ async fn run_bash(a: BashArgs, inp: Input, exec_cfg: ShellExecCfg) -> Result<Out
         })
         .await??;
     }
-    let cwd = spawn_cwd.or(ws_cwd).or(effective_jail_root);
+    let mut cwd = spawn_cwd
+        .or_else(|| ws_cwd.clone())
+        .or_else(|| effective_jail_root.clone());
     let spawn_env = ctx_spawn_env(&inp);
     let command = a.command;
+    // Load and enforce `policy:scope:<scope_id>:shell` directly before `net:<domain>` grants and
+    // spawn so owner updates/epoch revocations take effect immediately and refused commands never
+    // consume a single-use `allow_once` grant.
+    if let Some((store, scope_id)) = exec_cfg.scope_policy.resolve_target(inp.ctx(), None)? {
+        let eval_req = exec_cfg.scope_eval_request(
+            store,
+            scope_id,
+            command.clone(),
+            ScopeExecContext {
+                active_policy,
+                sandbox: &sandbox,
+                ws_cwd: ws_cwd.as_deref(),
+                effective_jail_root: effective_jail_root.as_deref(),
+                cwd: cwd.as_deref(),
+            },
+        );
+        if let Some(approved) = run_shell_policy_check(POLICY_CHECK_TIMEOUT, move || {
+            evaluate_scope_policy(&eval_req)
+        })
+        .await??
+        {
+            let (next_hook, next_can_lift) = apply_tightened_sandbox_hook(
+                sandbox_hook,
+                hook_sandbox.as_ref(),
+                &approved.sandbox,
+            );
+            sandbox_hook = next_hook;
+            can_lift_hook = next_can_lift;
+            sandbox = approved.sandbox;
+            if let Some(cap) = approved.max_timeout_secs {
+                let capped = requested_secs.min(cap.max(1));
+                if approved.timeout_capped_by_scope && capped < secs {
+                    scope_timeout_cap_id = Some(approved.scope_id);
+                }
+                secs = secs.min(capped);
+            }
+            scope_max_output_bytes = approved.max_output_bytes;
+            if let Some(pinned) = approved.pinned_cwd {
+                cwd = Some(pinned);
+            }
+        }
+    }
     // Evaluate live `net:<domain>` grants strictly after all `SafeShell`, backend, and `spawn_cwd`
     // jail checks pass so a refused command never consumes a single-use `allow_once` grant.
     let net_ctx = if sandbox.network_namespace {
@@ -889,10 +1119,16 @@ async fn run_bash(a: BashArgs, inp: Input, exec_cfg: ShellExecCfg) -> Result<Out
         && out.exit_code == 124
         && out.stderr.starts_with("Command timed out after ")
     {
-        out.stderr.push_str(&format!(
-            " (capped from requested {requested_secs}s to fit the {}s shell RPC envelope)",
-            SHELL_TOOL_TIMEOUT_MS / 1_000
-        ));
+        if let Some(scope_id) = scope_timeout_cap_id {
+            out.stderr.push_str(&format!(
+                " (capped from requested {requested_secs}s by scope '{scope_id}' shell policy max_timeout_secs={secs})"
+            ));
+        } else {
+            out.stderr.push_str(&format!(
+                " (capped from requested {requested_secs}s to fit the {}s shell RPC envelope)",
+                SHELL_TOOL_TIMEOUT_MS / 1_000
+            ));
+        }
     }
     let mut net_hint = None;
     if netns_applied && out.exit_code != 0 {
@@ -933,6 +1169,7 @@ async fn run_bash(a: BashArgs, inp: Input, exec_cfg: ShellExecCfg) -> Result<Out
         &out.stderr,
         exec_cfg.spill_dir.as_deref(),
         net_hint.as_deref(),
+        scope_max_output_bytes,
     )))
 }
 fn bash_tool_in(exec_cfg: ShellExecCfg) -> Func {
@@ -961,9 +1198,13 @@ fn dry_run_tool_in(exec_cfg: ShellExecCfg) -> Func {
                 let ctx_policy = inp
                     .ctx()
                     .and_then(|c| c.extensions.get::<SafeShell>().map(|p| (*p).clone()));
-                let mut refusal = match exec_cfg.attached_policy.as_ref().or(ctx_policy.as_ref()) {
-                    Some(pol) => {
-                        let eff = safe_shell_for_workspace(pol, ws_cwd.as_deref());
+                let eff_policy = exec_cfg
+                    .attached_policy
+                    .as_ref()
+                    .or(ctx_policy.as_ref())
+                    .map(|pol| safe_shell_for_workspace(pol, ws_cwd.as_deref()));
+                let mut refusal = match eff_policy.clone() {
+                    Some(eff) => {
                         let cmd_chk = a.command.clone();
                         run_shell_policy_check(POLICY_CHECK_TIMEOUT, move || {
                             eff.would_refuse(&cmd_chk)
@@ -977,6 +1218,49 @@ fn dry_run_tool_in(exec_cfg: ShellExecCfg) -> Func {
                         door: Some(DoorClass::OneWay),
                     },
                 };
+                match exec_cfg.scope_policy.resolve_target(inp.ctx(), None) {
+                    Ok(Some((store, scope_id))) => {
+                        let sandbox_hook = exec_cfg.sandbox_hook.clone().or_else(|| {
+                            inp.ctx().and_then(|c| {
+                                c.extensions
+                                    .get::<Arc<dyn ShellSandbox>>()
+                                    .map(|h| Arc::clone(&*h))
+                            })
+                        });
+                        let sandbox = sandbox_hook
+                            .as_deref()
+                            .and_then(ShellSandbox::sandbox_config)
+                            .unwrap_or_else(SandboxConfig::unconfined);
+                        let effective_jail_root = resolve_effective_jail_root(
+                            eff_policy.as_ref(),
+                            ws_cwd.as_deref(),
+                            exec_cfg.root.as_deref(),
+                        );
+                        let cwd = ctx_trusted_path(&inp, "spawn_cwd")
+                            .or_else(|| ws_cwd.clone())
+                            .or_else(|| effective_jail_root.clone());
+                        let eval_req = exec_cfg.scope_eval_request(
+                            store,
+                            scope_id,
+                            a.command.clone(),
+                            ScopeExecContext {
+                                active_policy: eff_policy.as_ref(),
+                                sandbox: &sandbox,
+                                ws_cwd: ws_cwd.as_deref(),
+                                effective_jail_root: effective_jail_root.as_deref(),
+                                cwd: cwd.as_deref(),
+                            },
+                        );
+                        let res = run_shell_policy_check(POLICY_CHECK_TIMEOUT, move || {
+                            evaluate_scope_policy(&eval_req).map_err(String::from)
+                        })
+                        .await
+                        .and_then(|inner| inner);
+                        merge_scope_eval_into_refusal(&mut refusal, res);
+                    }
+                    Ok(None) => {}
+                    Err(e) => merge_scope_eval_into_refusal(&mut refusal, Err(e.to_string())),
+                }
                 if let Some(backend) = &exec_cfg.backend {
                     refusal.merge_from(backend.would_refuse(&a.command).await);
                 }
@@ -991,6 +1275,7 @@ pub(crate) fn exec_tool_in(
     cfg: ToolConfig,
     scrub_passthrough: Option<Vec<String>>,
     sandbox: SandboxConfig,
+    exec_cfg: ShellExecCfg,
 ) -> Func {
     let params = cfg
         .parameters
@@ -998,24 +1283,83 @@ pub(crate) fn exec_tool_in(
         .unwrap_or_else(|| json!({"type": "OBJECT", "properties": {}}));
     let spec = json!({"name": cfg.name, "description": cfg.description, "parameters": params});
     Func::tool(spec, move |inp| {
-        let (cfg, pass, sb) = (cfg.clone(), scrub_passthrough.clone(), sandbox.clone());
+        let (cfg, pass, mut sb, exec_cfg) = (
+            cfg.clone(),
+            scrub_passthrough.clone(),
+            sandbox.clone(),
+            exec_cfg.clone(),
+        );
         async move {
-            let secs = cfg.timeout_secs.unwrap_or_else(|| ctx_timeout(&inp));
-            let cancel = inp.ctx().map(|c| &c.cancel);
-            let cwd = ctx_trusted_path(&inp, "spawn_cwd")
-                .or_else(|| ctx_trusted_path(&inp, "workspace_cwd"));
+            let mut secs = cfg.timeout_secs.unwrap_or_else(|| ctx_timeout(&inp));
+            let cancel = inp.ctx().map(|c| c.cancel.clone());
+            let ws_cwd = ctx_trusted_path(&inp, "workspace_cwd");
+            let mut cwd = ctx_trusted_path(&inp, "spawn_cwd").or_else(|| ws_cwd.clone());
+            let mut max_output_bytes = None;
+            if let Some((store, scope_id)) = exec_cfg.scope_policy.resolve_target(inp.ctx(), None)?
+            {
+                let ctx_policy = inp
+                    .ctx()
+                    .and_then(|c| c.extensions.get::<SafeShell>().map(|p| (*p).clone()));
+                let eff_policy = exec_cfg
+                    .attached_policy
+                    .as_ref()
+                    .or(ctx_policy.as_ref())
+                    .map(|pol| safe_shell_for_workspace(pol, ws_cwd.as_deref()));
+                let effective_jail_root = resolve_effective_jail_root(
+                    eff_policy.as_ref(),
+                    ws_cwd.as_deref(),
+                    exec_cfg.root.as_deref(),
+                );
+                let mut eval_req = exec_cfg.scope_eval_request(
+                    store,
+                    scope_id,
+                    cfg.cmd.clone(),
+                    ScopeExecContext {
+                        active_policy: eff_policy.as_ref(),
+                        sandbox: &sb,
+                        ws_cwd: ws_cwd.as_deref(),
+                        effective_jail_root: effective_jail_root.as_deref(),
+                        cwd: cwd.as_deref(),
+                    },
+                );
+                // Declarative tools always run locally via `sh_text`.
+                eval_req.backend = None;
+                if let Some(approved) = run_shell_policy_check(POLICY_CHECK_TIMEOUT, move || {
+                    evaluate_scope_policy(&eval_req)
+                })
+                .await??
+                {
+                    sb = approved.sandbox;
+                    if let Some(cap) = approved.max_timeout_secs {
+                        secs = secs.min(cap.max(1));
+                    }
+                    if let Some(pinned) = approved.pinned_cwd {
+                        cwd = Some(pinned);
+                    }
+                    max_output_bytes = approved.max_output_bytes;
+                }
+            }
             let spawn_env = ctx_spawn_env(&inp);
-            sh_text(
+            let res = sh_text(
                 &cfg.cmd,
                 Some(inp.event.payload.to_string().as_bytes()),
                 secs,
-                cancel,
+                cancel.as_ref(),
                 pass.as_deref(),
                 &sb,
                 CmdSpawnCtx { cwd: cwd.as_deref(), env: &spawn_env },
             )
-            .await
-            .map(Output::text)
+            .await;
+            let truncate = |mut text: String| {
+                if let Some(cap) = max_output_bytes {
+                    if text.len() > cap {
+                        let cut = floor_char_boundary(&text, cap);
+                        text.truncate(cut);
+                    }
+                }
+                text
+            };
+            res.map(|out| Output::text(truncate(out))).map_err(truncate)
         }
     })
     .with_door(DoorClass::OneWay)

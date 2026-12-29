@@ -259,16 +259,34 @@ function createMockDirectStore() {
         const q = (rawBody['query'] ?? {}) as Record<string, unknown>;
         if (op === 'tagged_page') {
           const tag = String(q['tag'] ?? '');
+          const requireTags = Array.isArray(q['require_tags']) ? q['require_tags'].map(String) : [];
           const excl = (q['exclusion'] ?? {}) as { exclude_tags?: string[] };
           const excludeSet = new Set(excl.exclude_tags ?? []);
-          const items = [...nodes.values()]
-            .filter((n) => n.tags.includes(tag) && !n.tags.some((t) => excludeSet.has(t)))
+          const limit = typeof q['limit'] === 'number' && Number.isFinite(q['limit'])
+            ? Math.max(1, Math.min(500, Math.trunc(q['limit'])))
+            : 100;
+          const matched = [...nodes.values()]
+            .filter((n) =>
+              n.tags.includes(tag)
+              && requireTags.every((rt) => n.tags.includes(rt))
+              && !n.tags.some((t) => excludeSet.has(t)))
+            .sort((a, b) => (b.updated_at - a.updated_at) || b.id.localeCompare(a.id));
+          const items = matched
+            .slice(0, limit)
             .map((n) => ({
               created_at: n.updated_at,
               node: n,
               out_edges: edges.filter((e) => e.src === n.id),
             }));
-          return jsonRes({ result: { items, exhausted: true } });
+          const exhausted = matched.length <= limit;
+          const last = items.at(-1);
+          return jsonRes({
+            result: {
+              items,
+              exhausted,
+              ...(!exhausted && last ? { next_before_ts: last.created_at, next_before_id: last.node.id } : {}),
+            },
+          });
         }
         if (op === 'incoming_tree') {
           const rootId = String(q['root_id'] ?? '');
@@ -339,13 +357,14 @@ function createMockDirectStore() {
 
         for (const op of ops) {
           if (op['PutNode']) {
-            const pn = op['PutNode'] as { id: string; tags?: string[]; body: Record<string, unknown> };
+            const pn = op['PutNode'] as { id: string; owner?: string; tags?: string[]; body: Record<string, unknown> };
+            const prev = nodes.get(pn.id);
             nodes.set(pn.id, {
               id: pn.id,
-              owner: 'human:user',
+              owner: pn.owner ?? prev?.owner ?? 'human:user',
               tags: [...(pn.tags ?? [])],
               body: { ...pn.body },
-              version: 1,
+              version: (prev?.version ?? 0) + 1,
               updated_at: seq * 1_000,
             });
           } else if (op['PatchNode']) {
@@ -1576,5 +1595,1091 @@ describe('packages/tasks/ui RC S8d: Direct-Store incremental events_page delta m
     });
     assert.equal(afterBoth.status, 304, 'newer ep_delta_v2 delta state was preserved (not clobbered by slow older refresh)');
     assert.equal(mock.calls.events_page.at(-1)!['rev_epoch'], 'ep_delta_v2');
+  });
+});
+
+describe('packages/tasks/ui Direct-Store max_body_bytes projection & body_truncated guards', () => {
+  const DEFAULT_INLINE_CAP = 16 * 1024;
+  const EXPECTED_MAX_BODY_BYTES = 1_048_576;
+
+  function projectNode(node: MockNode, maxBodyBytes: unknown): { node: MockNode; truncated: boolean } {
+    const cap = typeof maxBodyBytes === 'number' && Number.isSafeInteger(maxBodyBytes) && maxBodyBytes >= 0
+      ? maxBodyBytes
+      : DEFAULT_INLINE_CAP;
+    const encodedLen = Buffer.byteLength(JSON.stringify(node.body), 'utf8');
+    if (encodedLen > cap) {
+      return {
+        node: { ...node, tags: [...node.tags], body: { body_truncated: true, body_bytes: encodedLen } },
+        truncated: true,
+      };
+    }
+    return { node: { ...node, tags: [...node.tags], body: { ...node.body } }, truncated: false };
+  }
+
+  function wrapStrictProjection(
+    baseClient: { readonly directStore?: unknown; fetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> },
+    opts: { readonly forceTruncateIds?: ReadonlySet<string> } = {},
+  ) {
+    const recorded: Array<{ readonly path: string; readonly body: Record<string, unknown> }> = [];
+    const applyToNode = (raw: unknown, maxBodyBytes: unknown): { value: unknown; truncated: boolean } => {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { value: raw, truncated: false };
+      const n = raw as MockNode;
+      if (typeof n.id !== 'string' || !n.body || typeof n.body !== 'object') return { value: raw, truncated: false };
+      if (opts.forceTruncateIds?.has(n.id)) {
+        return {
+          value: { ...n, body: { body_truncated: true, body_bytes: EXPECTED_MAX_BODY_BYTES + 4096 } },
+          truncated: true,
+        };
+      }
+      const p = projectNode(n, maxBodyBytes);
+      return { value: p.node, truncated: p.truncated };
+    };
+    const client = {
+      ...(baseClient.directStore !== undefined ? { directStore: baseClient.directStore } : {}),
+      async fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+        const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const u = new URL(urlStr, 'http://imp.local');
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+        recorded.push({ path: u.pathname, body });
+
+        // Mirror store_http deny_unknown_fields on TableRevsRequest and absence of ReadProjectionOpts on EventsPage.
+        if (u.pathname.endsWith('/api/v1/table_revs')) {
+          const unknown = Object.keys(body).filter((k) => k !== 'tables');
+          if (unknown.length > 0) {
+            return new Response(JSON.stringify({ error: `unknown field ${unknown[0]}` }), {
+              status: 400,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          return baseClient.fetch(input, init);
+        }
+        if (u.pathname.endsWith('/api/v1/query') && body['op'] === 'events_page') {
+          if (Object.hasOwn(body, 'max_body_bytes') || (body['query'] && typeof body['query'] === 'object' && Object.hasOwn(body['query'] as object, 'max_body_bytes'))) {
+            return new Response(JSON.stringify({ error: 'unknown field max_body_bytes' }), {
+              status: 400,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          return baseClient.fetch(input, init);
+        }
+        // Guard TaggedPageQuery wire keys against silent serde-default drops (core/src/state/wire.rs).
+        if (u.pathname.endsWith('/api/v1/query') && body['op'] === 'tagged_page') {
+          const allowedTaggedKeys = new Set([
+            'tag', 'require_tags', 'exclusion', 'exclude_out_edge_kinds', 'exclude_out_edge_to_tagged',
+            'before_ts', 'before_id', 'limit', 'include_out_edges', 'include_tag_entries', 'incoming_summary',
+          ]);
+          const q = body['query'];
+          if (q && typeof q === 'object' && !Array.isArray(q)) {
+            const unknown = Object.keys(q).filter((k) => !allowedTaggedKeys.has(k));
+            if (unknown.length > 0) {
+              return new Response(JSON.stringify({ error: `unknown TaggedPageQuery field ${unknown[0]}` }), {
+                status: 400,
+                headers: { 'content-type': 'application/json' },
+              });
+            }
+          }
+        }
+
+        const res = await baseClient.fetch(input, init);
+        if (!res.ok) return res;
+        if (!u.pathname.endsWith('/api/v1/query') && !u.pathname.endsWith('/api/v1/read')) return res;
+
+        const maxBodyBytes = body['max_body_bytes'];
+        const json = await res.json() as Record<string, unknown>;
+        const result = json['result'] as Record<string, unknown> | undefined;
+        let truncated = false;
+        if (result && Array.isArray(result['items'])) {
+          result['items'] = (result['items'] as Array<Record<string, unknown>>).map((it) => {
+            const p = applyToNode(it['node'], maxBodyBytes);
+            truncated = truncated || p.truncated;
+            return { ...it, node: p.value };
+          });
+        } else if (result && result['Snapshot'] && typeof result['Snapshot'] === 'object') {
+          const snap = result['Snapshot'] as { results?: Array<Record<string, unknown>> };
+          if (Array.isArray(snap.results)) {
+            snap.results = snap.results.map((sub) => {
+              if (!Object.hasOwn(sub, 'Node')) return sub;
+              const p = applyToNode(sub['Node'], maxBodyBytes);
+              truncated = truncated || p.truncated;
+              return { ...sub, Node: p.value };
+            });
+          }
+        } else if (result && Object.hasOwn(result, 'Node')) {
+          const p = applyToNode(result['Node'], maxBodyBytes);
+          truncated = truncated || p.truncated;
+          result['Node'] = p.value;
+        }
+        if (truncated) json['body_truncated'] = true;
+        return new Response(JSON.stringify(json), { status: res.status, headers: res.headers });
+      },
+    };
+    return { client, recorded };
+  }
+
+  it('sends top-level max_body_bytes on tagged_page, Snapshot (delta + detail), incoming_tree, and nodeRead, omits it on table_revs/events_page, and preserves >16 KiB tasks', async () => {
+    const mock = createMockDirectStore();
+    const bigDesc = 'd'.repeat(24_000);
+    const bigReply = 'r'.repeat(20_000);
+    mock.nodes.set('task-big', {
+      id: 'task-big',
+      owner: 'agent:worker-a',
+      tags: ['task', 'status:approved', 'priority:1'],
+      body: {
+        id: 'task-big',
+        title: 'Large Task Preserved Title',
+        status: 'approved',
+        priority: 1,
+        owner: 'worker-a',
+        channel: 'general',
+        description: bigDesc,
+        acceptance: ['Keep full body above 16 KiB'],
+        submitted_change: 'rev-4242',
+        discussion_thread_id: 'thr-custom-big',
+      },
+      version: 5,
+      updated_at: 5_000,
+    });
+    mock.nodes.set('msg-big', {
+      id: 'msg-big',
+      owner: 'human:alice',
+      tags: ['message'],
+      body: { author: 'human:alice', body: bigReply },
+      version: 1,
+      updated_at: 5_100,
+    });
+    mock.edges.push({ src: 'msg-big', dst: 'node:thr-custom-big', kind: 'replies_to', created_at: 5_100 });
+
+    const { client, recorded } = wrapStrictProjection(mock.client);
+
+    // 1. List (tagged_page + table_revs)
+    const listRes = await tasksMod.singleFlightTasksGet(client, '/api/tasks?limit=500');
+    assert.equal(listRes.status, 200);
+    assert.ok(listRes.etag?.includes('store_members=3'), 'table_revs succeeded without unknown-field 400');
+    const rawListTasks = (listRes.raw as { tasks: Array<Record<string, unknown>> }).tasks;
+    const rawBig = rawListTasks.find((t) => t['id'] === 'task-big')!;
+    assert.equal(rawBig['title'], 'Large Task Preserved Title');
+    assert.equal(rawBig['status'], 'approved');
+    assert.equal(rawBig['description'], bigDesc);
+    assert.deepEqual(rawBig['acceptance'], ['Keep full body above 16 KiB']);
+    assert.equal(rawBig['submitted_change'], 'rev-4242');
+    assert.equal(rawBig['body_truncated'], undefined);
+    const parsedBig = tasksMod.parseTasksListResponse(listRes.raw)!.tasks.find((t) => t.id === 'task-big')!;
+    assert.equal(parsedBig.title, 'Large Task Preserved Title');
+    assert.equal(parsedBig.description, bigDesc);
+    assert.deepEqual(parsedBig.acceptance, ['Keep full body above 16 KiB']);
+    assert.equal(parsedBig.change?.submitted_change, 'rev-4242');
+
+    // 2. Detail (Snapshot + incoming_tree)
+    const detail = await tasksMod.requestTaskDetail(client, 'task-big');
+    assert.equal(detail.parsed.task.title, 'Large Task Preserved Title');
+    assert.equal(detail.parsed.task.description, bigDesc);
+    assert.equal(detail.parsed.task.change?.submitted_change, 'rev-4242');
+    assert.equal(detail.parsed.thread.length, 1);
+    assert.equal(detail.parsed.thread[0]?.body, bigReply);
+
+    // 3. Reply without explicit thread_id (nodeRead) preserves existing discussion_thread_id on >16 KiB task.
+    const replyRes = await tasksMod.postTaskJson(client, 'PATCH', '/api/tasks/task-big', {
+      expected_version: 5,
+      reply: 'Follow-up on existing thread.',
+    });
+    assert.equal(replyRes['discussion_thread_id'], 'thr-custom-big');
+    assert.equal(mock.nodes.get('task-big')?.body['discussion_thread_id'], 'thr-custom-big');
+
+    // 4. Pipeline keeps >16 KiB title and leaves lane_health null (no fabricated metrics).
+    const pipeRes = await tasksMod.singleFlightTasksGet(client, '/api/tasks/pipeline?window=24h');
+    const pipeRaw = pipeRes.raw as { items: Array<Record<string, unknown>>; lane_health: Record<string, unknown> };
+    assert.equal(pipeRaw.items.find((i) => i['task_id'] === 'task-big')?.['title'], 'Large Task Preserved Title');
+    assert.deepEqual(pipeRaw.lane_health, {
+      circuit_breaker: null,
+      submit_lane: null,
+      promote_lane: null,
+      merge_train: null,
+    });
+
+    // Verify request shapes on every recorded endpoint.
+    const taggedReqs = recorded.filter((r) => r.path.endsWith('/api/v1/query') && r.body['op'] === 'tagged_page');
+    const treeReqs = recorded.filter((r) => r.path.endsWith('/api/v1/query') && r.body['op'] === 'incoming_tree');
+    const tableRevReqs = recorded.filter((r) => r.path.endsWith('/api/v1/table_revs'));
+    const snapReqs = recorded.filter((r) => r.path.endsWith('/api/v1/read') && Boolean((r.body['read'] as Record<string, unknown>)?.['Snapshot']));
+    const nodeReqs = recorded.filter((r) => r.path.endsWith('/api/v1/read') && Boolean((r.body['read'] as Record<string, unknown>)?.['Node']));
+    assert.ok(taggedReqs.length >= 1 && treeReqs.length === 1 && tableRevReqs.length >= 1 && snapReqs.length === 1 && nodeReqs.length === 1);
+    for (const r of [...taggedReqs, ...treeReqs]) {
+      assert.equal(r.body['max_body_bytes'], EXPECTED_MAX_BODY_BYTES);
+      assert.equal(Object.hasOwn(r.body['query'] as object, 'max_body_bytes'), false, 'max_body_bytes must be top-level, not inside query');
+    }
+    for (const r of [...snapReqs, ...nodeReqs]) {
+      assert.equal(r.body['max_body_bytes'], EXPECTED_MAX_BODY_BYTES);
+      assert.equal(Object.hasOwn(r.body['read'] as object, 'max_body_bytes'), false, 'max_body_bytes must be top-level, not inside read');
+    }
+    for (const r of tableRevReqs) {
+      assert.deepEqual(Object.keys(r.body), ['tables']);
+    }
+
+    // 5. Delta events_page omits max_body_bytes, while delta backfill Snapshot includes it and preserves >16 KiB task.
+    const dMock = createDeltaMockDirectStore();
+    const dWrap = wrapStrictProjection(dMock.client);
+    const dr1 = await tasksMod.singleFlightTasksGet(dWrap.client, '/api/tasks?limit=500');
+    const taggedBefore = dMock.calls.tagged_page.length;
+    dMock.upsertTaskNode(
+      {
+        id: 'task-delta-big',
+        owner: 'agent:w1',
+        tags: ['task', 'status:done', 'priority:1'],
+        body: {
+          id: 'task-delta-big',
+          title: 'Delta Backfill Large Task',
+          status: 'done',
+          priority: 1,
+          description: bigDesc,
+          submitted_change: 'rev-9001',
+        },
+        version: 1,
+        updated_at: 21_000,
+      },
+      { bodyOmitted: true },
+    );
+    const dr2 = await tasksMod.singleFlightTasksGet(dWrap.client, '/api/tasks?limit=500', { etag: dr1.etag, cachedRaw: dr1.raw });
+    assert.equal(dMock.calls.tagged_page.length, taggedBefore, 'events_page did not 400 and fall back to tagged_page');
+    const deltaBig = tasksMod.parseTasksListResponse(dr2.raw)!.tasks.find((t) => t.id === 'task-delta-big')!;
+    assert.equal(deltaBig.title, 'Delta Backfill Large Task');
+    assert.equal(deltaBig.description, bigDesc);
+    assert.equal(deltaBig.change?.submitted_change, 'rev-9001');
+    const evReqs = dWrap.recorded.filter((r) => r.path.endsWith('/api/v1/query') && r.body['op'] === 'events_page');
+    const dSnapReqs = dWrap.recorded.filter((r) => r.path.endsWith('/api/v1/read') && Boolean((r.body['read'] as Record<string, unknown>)?.['Snapshot']));
+    assert.ok(evReqs.length >= 1 && dSnapReqs.length >= 1);
+    for (const r of evReqs) {
+      assert.equal(Object.hasOwn(r.body, 'max_body_bytes'), false);
+      assert.equal(Object.hasOwn(r.body['query'] as object, 'max_body_bytes'), false);
+    }
+    for (const r of dSnapReqs) {
+      assert.equal(r.body['max_body_bytes'], EXPECTED_MAX_BODY_BYTES);
+    }
+  });
+
+  it('surfaces oversized body_truncated tasks cleanly and fails closed before writing truncated state', async () => {
+    const mock = createMockDirectStore();
+    mock.nodes.set('task-huge', {
+      id: 'task-huge',
+      owner: 'agent:worker-a',
+      tags: ['task', 'status:in_review', 'priority:0'],
+      body: {
+        id: 'task-huge',
+        title: 'Original Huge Title',
+        status: 'in_review',
+        priority: 0,
+        description: 'Original huge body',
+        discussion_thread_id: 'thr-existing-huge',
+      },
+      version: 7,
+      updated_at: 7_000,
+    });
+    const { client } = wrapStrictProjection(mock.client, { forceTruncateIds: new Set(['task-huge']) });
+
+    // Oversized node (> max_body_bytes) is never rendered as a blank task: keeps tag status/priority and explicit truncation notice.
+    const listRes = await tasksMod.singleFlightTasksGet(client, '/api/tasks?limit=500');
+    const rawHuge = (listRes.raw as { tasks: Array<Record<string, unknown>> }).tasks.find((t) => t['id'] === 'task-huge')!;
+    assert.equal(rawHuge['body_truncated'], true);
+    const parsedHuge = tasksMod.parseTasksListResponse(listRes.raw)!.tasks.find((t) => t.id === 'task-huge')!;
+    assert.equal(parsedHuge.status, 'in_review');
+    assert.equal(parsedHuge.priority, 0);
+    assert.match(parsedHuge.title, /task-huge.*truncated/i);
+    assert.match(parsedHuge.description ?? '', /truncated/i);
+
+    const commitsBefore = mock.committedRequests.length;
+
+    // 1. Reply read-modify-write (nodeRead) must fail closed when node.body.body_truncated === true instead of clobbering discussion_thread_id.
+    await assert.rejects(
+      () => tasksMod.postTaskJson(client, 'PATCH', '/api/tasks/task-huge', {
+        expected_version: 7,
+        reply: 'Should not clobber thread.',
+      }),
+      (err: unknown) => err instanceof tasksMod.TaskApiError && err.status === 409 && err.code === 'E_BODY_TRUNCATED',
+    );
+    assert.equal(mock.nodes.get('task-huge')?.body['discussion_thread_id'], 'thr-existing-huge');
+    assert.equal(mock.nodes.get('task-huge')?.body['title'], 'Original Huge Title');
+
+    // 2. PATCH / POST / inbox payloads carrying body_truncated: true must fail closed before committing.
+    await assert.rejects(
+      () => tasksMod.postTaskJson(client, 'PATCH', '/api/tasks/task-huge', {
+        ...rawHuge,
+        expected_version: 7,
+        status: 'approved',
+      }),
+      (err: unknown) => err instanceof tasksMod.TaskApiError && err.status === 409 && err.code === 'E_BODY_TRUNCATED',
+    );
+    await assert.rejects(
+      () => tasksMod.postTaskJson(client, 'POST', '/api/tasks', {
+        id: 'task-huge',
+        body_truncated: true,
+        body_bytes: EXPECTED_MAX_BODY_BYTES + 4096,
+      }),
+      (err: unknown) => err instanceof tasksMod.TaskApiError && err.status === 409 && err.code === 'E_BODY_TRUNCATED',
+    );
+    await assert.rejects(
+      () => tasksMod.postTaskJson(client, 'POST', '/api/inbox/inbox-1/approve', {
+        body_truncated: true,
+        body_bytes: 99_999,
+      }),
+      (err: unknown) => err instanceof tasksMod.TaskApiError && err.status === 409 && err.code === 'E_BODY_TRUNCATED',
+    );
+
+    assert.equal(mock.committedRequests.length, commitsBefore, 'zero commits issued for truncated writes');
+    assert.equal(mock.nodes.get('task-huge')?.body['body_truncated'], undefined);
+    assert.equal(mock.nodes.get('inbox-1')?.body['body_truncated'], undefined);
+
+    // 3. Delta node.put carrying inline body_truncated: true backfills via Snapshot with max_body_bytes.
+    const dMock = createDeltaMockDirectStore();
+    const dWrap = wrapStrictProjection(dMock.client);
+    const dr1 = await tasksMod.singleFlightTasksGet(dWrap.client, '/api/tasks?limit=500');
+    const readsBefore = dMock.calls.read.length;
+    const restoredDesc = 'z'.repeat(20_000);
+    dMock.nodes.set('task-c1', {
+      ...dMock.nodes.get('task-c1')!,
+      version: 3,
+      updated_at: 25_000,
+      body: { id: 'task-c1', title: 'Restored After Truncated Delta', status: 'in_progress', priority: 1, description: restoredDesc },
+    });
+    dMock.emitEvent('node.put', 'task-c1', {
+      id: 'task-c1',
+      tags: ['task', 'status:in_progress', 'priority:1'],
+      owner: 'agent:w1',
+      version: 3,
+      body: { body_truncated: true, body_bytes: 20_100 },
+    });
+    const dr2 = await tasksMod.singleFlightTasksGet(dWrap.client, '/api/tasks?limit=500', { etag: dr1.etag, cachedRaw: dr1.raw });
+    assert.ok(dMock.calls.read.length > readsBefore, 'inline body_truncated delta triggered Snapshot backfill');
+    const c1 = tasksMod.parseTasksListResponse(dr2.raw)!.tasks.find((t) => t.id === 'task-c1')!;
+    assert.equal(c1.title, 'Restored After Truncated Delta');
+    assert.equal(c1.description, restoredDesc);
+  });
+
+  it('task-998: fetches linked decision:v1 via /api/v1/query and commits canonical decide/ask_question without breaking non-decision inbox items', async () => {
+    const modelMod = await import('../tasks_model.ts');
+    const mock = createMockDirectStore();
+    const bigTech = 'k'.repeat(20_000);
+    mock.nodes.set('inb-task-dec-1', {
+      id: 'inb-task-dec-1',
+      owner: 'agent:lead',
+      tags: ['inbox', 'status:pending', 'attention:decision', 'decision:v1', 'waiting:human:reviewer-1'],
+      body: {
+        inbox_kind: 'decision_request',
+        status: 'pending',
+        attention_reason: 'decision',
+        blocked_kind: 'decision_request',
+        decision_status: 'open',
+        requested_by: 'agent:lead',
+        target_ref: 'node:task-blocked',
+        title: 'Choose migration path',
+        prompt: 'Choose migration path',
+        context: 'Online backfill vs maintenance window.',
+        decision_packet: {
+          headline: 'Choose migration path',
+          context: 'Online backfill vs maintenance window.',
+          technical_details: bigTech,
+          options: [
+            { id: 'online', label: 'Online dual-write backfill', door: 'two_way' },
+            { id: 'window', label: 'Maintenance window cutover', door: 'one_way' },
+          ],
+          recommended_option_id: 'online',
+        },
+      },
+      version: 5,
+      updated_at: 8_000,
+    });
+    mock.nodes.set('inb-task-quorum', {
+      id: 'inb-task-quorum',
+      owner: 'agent:lead',
+      tags: ['inbox', 'status:pending', 'attention:decision', 'decision:v1'],
+      body: {
+        inbox_kind: 'decision_request',
+        status: 'pending',
+        attention_reason: 'decision',
+        decision_status: 'open',
+        approval_policy: { rule: 'quorum', quorum_count: 2 },
+        decision_packet: {
+          headline: 'Quorum policy item',
+          context: 'Must fail closed.',
+          options: [{ id: 'yes', label: 'Yes', door: 'one_way' }],
+        },
+      },
+      version: 1,
+      updated_at: 8_100,
+    });
+    // Seed >100 newer responded inbox nodes so only canonical server-side `require_tags: ['status:pending']`
+    // (not a silently ignored `required_tags` + client-side filter) surfaces the older pending decision under limit=100.
+    for (let i = 0; i < 120; i += 1) {
+      const id = `inb-hist-${String(i).padStart(3, '0')}`;
+      mock.nodes.set(id, {
+        id,
+        owner: 'agent:lead',
+        tags: ['inbox', 'status:responded', 'decision:v1'],
+        body: {
+          inbox_kind: 'decision_request',
+          status: 'responded',
+          decision_status: 'answered',
+          target_ref: 'node:task-other',
+          decision_packet: { headline: `Old ${i}`, context: 'Done.', options: [] },
+        },
+        version: 2,
+        updated_at: 50_000 + i,
+      });
+    }
+    const { client, recorded } = wrapStrictProjection(mock.client);
+    const ac = new AbortController();
+
+    // 1. fetchTaskCanonicalDecision uses Direct-Store /api/v1/query with canonical require_tags (0 calls to /api/inbox)
+    // and still returns the pending canonical decision + version despite >100 newer responded inbox nodes.
+    const hit = await modelMod.fetchTaskCanonicalDecision(client, 'task-blocked', '', 'default', ac.signal);
+    assert.ok(hit);
+    assert.equal(hit.data.decision_id, 'inb-task-dec-1');
+    assert.equal(hit.data.decision_status, 'open');
+    assert.equal(hit.data.technical_details, bigTech);
+    assert.equal(hit.version, 5);
+    assert.ok(mock.requestedPaths.every((p) => p.startsWith('/api/v1/')));
+    const inboxQueryReq = recorded.find((r) => r.path.endsWith('/api/v1/query') && r.body['op'] === 'tagged_page');
+    assert.ok(inboxQueryReq);
+    const inboxQuery = inboxQueryReq.body['query'] as Record<string, unknown>;
+    assert.equal(inboxQuery['tag'], 'inbox');
+    assert.deepEqual(inboxQuery['require_tags'], ['status:pending']);
+    assert.equal(Object.hasOwn(inboxQuery, 'required_tags'), false);
+
+    // 2. ask_question commits canonical clarifying state + decision.clarifying event and preserves >16 KiB technical_details.
+    const askRes = await tasksMod.postTaskJson(client, 'POST', '/api/inbox/inb-task-dec-1/respond', {
+      action: 'ask_question',
+      question: 'Will dual-write increase latency?',
+      expected_version: 5,
+    });
+    assert.equal(askRes['decision_status'], 'clarifying');
+    assert.equal(askRes['status'], 'pending');
+    const afterAsk = mock.nodes.get('inb-task-dec-1')!;
+    assert.equal(afterAsk.owner, 'agent:lead');
+    assert.equal(afterAsk.body['status'], 'pending');
+    assert.equal(afterAsk.body['decision_status'], 'clarifying');
+    assert.ok(afterAsk.tags.includes('status:pending') && afterAsk.tags.includes('attention:decision') && afterAsk.tags.includes('waiting:human:reviewer-1'));
+    assert.equal((afterAsk.body['decision_packet'] as Record<string, unknown>)['technical_details'], bigTech);
+    const askCommitOps = mock.committedRequests.at(-1)!.ops as Array<Record<string, unknown>>;
+    assert.equal((askCommitOps[1]!['EmitEvent'] as { kind: string }).kind, 'decision.clarifying');
+
+    // 3. Re-fetching linked decision sees clarifying state and updated version.
+    const hitClar = await modelMod.fetchTaskCanonicalDecision(client, 'task-blocked', 'inb-task-dec-1', 'default', ac.signal);
+    assert.equal(hitClar?.data.decision_status, 'clarifying');
+    assert.equal(hitClar?.data.clarifications.length, 1);
+    assert.equal(hitClar?.version, 6);
+
+    // 4. Stale expected_version -> 409; missing node -> 404; quorum policy -> 400.
+    await assert.rejects(
+      () => tasksMod.postTaskJson(client, 'POST', '/api/inbox/inb-task-dec-1/respond', {
+        action: 'decide',
+        option_id: 'online',
+        expected_version: 5,
+      }),
+      (err: unknown) => err instanceof tasksMod.TaskApiError && err.status === 409,
+    );
+    await assert.rejects(
+      () => tasksMod.postTaskJson(client, 'POST', '/api/inbox/inb-does-not-exist/respond', {
+        action: 'decide',
+        option_id: 'online',
+      }),
+      (err: unknown) => err instanceof tasksMod.TaskApiError && err.status === 404,
+    );
+    await assert.rejects(
+      () => tasksMod.postTaskJson(client, 'POST', '/api/inbox/inb-task-quorum/respond', {
+        action: 'decide',
+        option_id: 'yes',
+      }),
+      (err: unknown) => err instanceof tasksMod.TaskApiError && err.status === 400,
+    );
+
+    // 4b. Truncated (>1 MiB) decision:v1 node fails closed with 409 E_BODY_TRUNCATED even when `action` is omitted
+    // (must never fall through to the legacy PatchNode path).
+    const { client: truncClient } = wrapStrictProjection(mock.client, {
+      forceTruncateIds: new Set(['inb-task-dec-1']),
+    });
+    const commitsBeforeTrunc = mock.committedRequests.length;
+    await assert.rejects(
+      () => tasksMod.postTaskJson(truncClient, 'POST', '/api/inbox/inb-task-dec-1/respond', {
+        option_id: 'online',
+        expected_version: 6,
+      }),
+      (err: unknown) => err instanceof tasksMod.TaskApiError && err.status === 409 && err.code === 'E_BODY_TRUNCATED',
+    );
+    assert.equal(mock.committedRequests.length, commitsBeforeTrunc);
+    assert.equal(mock.nodes.get('inb-task-dec-1')?.body['status'], 'pending');
+
+    // 5. clarifying -> answered (other_direction): sets status='responded', strips attention:*, clears chosen_option_id, emits decision.answered + decision.resolved.
+    const decRes = await tasksMod.postTaskJson(client, 'POST', '/api/inbox/inb-task-dec-1/respond', {
+      action: 'decide',
+      other_direction: 'Pause migration until Q2',
+      expected_version: 6,
+    });
+    assert.equal(decRes['decision_status'], 'answered');
+    assert.equal(decRes['status'], 'responded');
+    const afterDec = mock.nodes.get('inb-task-dec-1')!;
+    assert.equal(afterDec.owner, 'agent:lead');
+    assert.equal(afterDec.body['status'], 'responded');
+    assert.equal(afterDec.body['decision_status'], 'answered');
+    assert.equal(Object.hasOwn(afterDec.body, 'chosen_option_id'), false);
+    assert.equal(afterDec.body['answer_text'], 'Pause migration until Q2');
+    assert.equal(afterDec.body['answer'], 'Pause migration until Q2');
+    assert.equal((afterDec.body['decision_packet'] as Record<string, unknown>)['technical_details'], bigTech);
+    assert.ok(afterDec.tags.includes('status:responded') && afterDec.tags.includes('decision:v1'));
+    assert.equal(afterDec.tags.some((t) => t === 'status:pending' || t.startsWith('attention:')), false);
+    const decCommitOps = mock.committedRequests.at(-1)!.ops as Array<Record<string, unknown>>;
+    assert.equal(decCommitOps.length, 3);
+    assert.equal((decCommitOps[1]!['EmitEvent'] as { kind: string }).kind, 'decision.answered');
+    assert.equal((decCommitOps[2]!['EmitEvent'] as { kind: string }).kind, 'decision.resolved');
+    assert.equal(((decCommitOps[2]!['EmitEvent'] as { payload: Record<string, unknown> }).payload)['cancelled'], false);
+
+    // After answering, fetchTaskCanonicalDecision returns null (no longer pending).
+    const hitAfter = await modelMod.fetchTaskCanonicalDecision(client, 'task-blocked', 'inb-task-dec-1', 'default', ac.signal);
+    assert.equal(hitAfter, null);
+
+    // 6. Non-decision:v1 inbox items (e.g. tool_access_request) remain on the existing PatchNode path.
+    await tasksMod.postTaskJson(client, 'POST', '/api/inbox/inbox-1/approve', { expected_version: 1 });
+    assert.equal(mock.nodes.get('inbox-1')?.body['status'], 'approved');
+  });
+
+  it('includes in-window landed rows in direct-store Tasks Pipeline with accurate window/filter/ETag semantics', async () => {
+    const pipelineMod = await import('../tasks_pipeline.ts');
+    const mock = createMockDirectStore();
+    mock.nodes.clear();
+    mock.edges.length = 0;
+
+    const fixedNow = 1_800_000_000_000;
+    const origDateNow = Date.now;
+    Date.now = () => fixedNow;
+    try {
+      const H = 3_600_000;
+      const D = 86_400_000;
+
+      // Active task with pending_change.
+      mock.nodes.set('task-active', {
+        id: 'task-active',
+        owner: 'agent:worker-a',
+        tags: ['task', 'status:in_review', 'priority:1'],
+        body: {
+          id: 'task-active',
+          title: 'Active in-review task',
+          status: 'in_review',
+          priority: 1,
+          owner: 'worker-a',
+          channel: 'imp::flywheel',
+          pending_change: 'rev-1001',
+        },
+        version: 2,
+        updated_at: fixedNow - 10 * 60_000,
+      });
+
+      // Landed 30m ago via promoted_at_ms (takes precedence over stale updated_at).
+      mock.nodes.set('task-landed-30m', {
+        id: 'task-landed-30m',
+        owner: 'agent:worker-a',
+        tags: ['task', 'status:done', 'priority:1', 'oss'],
+        body: {
+          id: 'task-landed-30m',
+          title: 'Recently promoted task',
+          status: 'done',
+          priority: 1,
+          owner: 'worker-a',
+          channel: 'imp::flywheel',
+          promoted_at_ms: fixedNow - 30 * 60_000,
+          submitted_change: 'rev-2001',
+        },
+        version: 3,
+        updated_at: fixedNow - 3 * D,
+      });
+
+      // Landed exactly on the 6h boundary (completedAt === nowMs - 6h) via completed_at_ms.
+      mock.nodes.set('task-landed-6h-edge', {
+        id: 'task-landed-6h-edge',
+        owner: 'agent:worker-b',
+        tags: ['task', 'status:done', 'priority:2'],
+        body: {
+          id: 'task-landed-6h-edge',
+          title: 'Exact 6h boundary task',
+          status: 'done',
+          priority: 2,
+          owner: 'worker-b',
+          channel: 'general',
+          completed_at_ms: fixedNow - 6 * H,
+          submitted_change: 'rev-2002',
+        },
+        version: 2,
+        updated_at: fixedNow - 2 * D,
+      });
+
+      // Landed 12h ago via updated_at fallback (outside 6h, inside 24h / landedToday).
+      mock.nodes.set('task-landed-12h', {
+        id: 'task-landed-12h',
+        owner: 'agent:worker-a',
+        tags: ['task', 'status:done', 'priority:2'],
+        body: {
+          id: 'task-landed-12h',
+          title: '12h fallback updated_at task',
+          status: 'done',
+          priority: 2,
+          owner: 'worker-a',
+          channel: 'imp::flywheel',
+          submitted_change: 'rev-2003',
+        },
+        version: 2,
+        updated_at: fixedNow - 12 * H,
+      });
+
+      // Landed 3d ago (outside 24h, inside 4d and 7d).
+      mock.nodes.set('task-landed-3d', {
+        id: 'task-landed-3d',
+        owner: 'agent:worker-b',
+        tags: ['task', 'status:done', 'priority:3'],
+        body: {
+          id: 'task-landed-3d',
+          title: '3d landed task',
+          status: 'done',
+          priority: 3,
+          owner: 'worker-b',
+          channel: 'general',
+          completed_at_ms: fixedNow - 3 * D,
+        },
+        version: 2,
+        updated_at: fixedNow - 3 * D,
+      });
+
+      // Landed 6d ago (outside 4d, inside 7d).
+      mock.nodes.set('task-landed-6d', {
+        id: 'task-landed-6d',
+        owner: 'agent:worker-a',
+        tags: ['task', 'status:done', 'priority:3'],
+        body: {
+          id: 'task-landed-6d',
+          title: '6d landed task',
+          status: 'done',
+          priority: 3,
+          owner: 'worker-a',
+          channel: 'imp::flywheel',
+          completed_at_ms: fixedNow - 6 * D,
+        },
+        version: 2,
+        updated_at: fixedNow - 6 * D,
+      });
+
+      // Landed 10d ago (outside all windows).
+      mock.nodes.set('task-landed-10d', {
+        id: 'task-landed-10d',
+        owner: 'agent:worker-a',
+        tags: ['task', 'status:done', 'priority:4'],
+        body: {
+          id: 'task-landed-10d',
+          title: '10d old task',
+          status: 'done',
+          priority: 4,
+          owner: 'worker-a',
+          channel: 'imp::flywheel',
+          completed_at_ms: fixedNow - 10 * D,
+        },
+        version: 2,
+        updated_at: fixedNow - 10 * D,
+      });
+
+      const checkWindow = async (win: '6h' | '24h' | '4d' | '7d', expectedIds: string[]) => {
+        const res = await tasksMod.singleFlightTasksGet(mock.client, `${tasksMod.TASKS_PIPELINE_PATH}?window=${win}`);
+        const raw = res.raw as Record<string, unknown>;
+        const stages = raw['stages'] as Array<Record<string, unknown>>;
+        const landedStage = stages.find((s) => s['id'] === 'landed');
+        const rawItems = raw['items'] as Array<Record<string, unknown>>;
+        const landedItems = rawItems.filter((i) => i['stage'] === 'landed');
+        const summary = raw['summary'] as Record<string, unknown>;
+
+        assert.equal(landedStage?.['count'], expectedIds.length, `window=${win} stages.landed`);
+        assert.equal(summary['landed_in_window'], expectedIds.length, `window=${win} summary.landed_in_window`);
+        assert.equal(summary['landed_today'], 3, `window=${win} landed_today stays 24h count`);
+        assert.equal(summary['landed_last_1h'], 1, `window=${win} landed_last_1h`);
+        assert.deepEqual(
+          landedItems.map((i) => i['task_id']).sort(),
+          [...expectedIds].sort(),
+          `window=${win} landed item IDs`,
+        );
+
+        // Verify tasks_pipeline.ts parser + projection parity (filter pill count === funnel count).
+        const parsed = pipelineMod.parseTasksPipelineResponse(raw);
+        assert.ok(parsed);
+        const proj = pipelineMod.projectPipelineItems(parsed, { stage: '', q: '' });
+        assert.equal(proj.tabs.find((t) => t.id === 'landed')?.count, expectedIds.length, `window=${win} Landed pill`);
+        return { res, raw, rawItems };
+      };
+
+      const w6 = await checkWindow('6h', ['task-landed-30m', 'task-landed-6h-edge']);
+      const w24 = await checkWindow('24h', ['task-landed-30m', 'task-landed-6h-edge', 'task-landed-12h']);
+      await checkWindow('4d', ['task-landed-30m', 'task-landed-6h-edge', 'task-landed-12h', 'task-landed-3d']);
+      await checkWindow('7d', ['task-landed-30m', 'task-landed-6h-edge', 'task-landed-12h', 'task-landed-3d', 'task-landed-6d']);
+
+      // ETag must include window so switching 6h <-> 24h never hits a stale 304.
+      assert.notEqual(w6.res.etag, w24.res.etag);
+      const switched = await tasksMod.singleFlightTasksGet(mock.client, `${tasksMod.TASKS_PIPELINE_PATH}?window=24h`, {
+        etag: w6.res.etag,
+        cachedRaw: w6.res.raw,
+      });
+      assert.equal(switched.notModified, false);
+      assert.equal((switched.raw as { summary: Record<string, unknown> }).summary['landed_in_window'], 3);
+
+      // Verify landed row fields & active row change_ref.
+      const promotedItem = w24.rawItems.find((i) => i['task_id'] === 'task-landed-30m')!;
+      assert.equal(promotedItem['stage'], 'landed');
+      assert.equal(promotedItem['stage_entered_ms'], fixedNow - 30 * 60_000);
+      assert.equal(promotedItem['landed_ms'], fixedNow - 30 * 60_000);
+      assert.equal(promotedItem['needs_action'], false);
+      assert.equal(promotedItem['waiting_reason'], null);
+      assert.equal(promotedItem['change_ref'], 'rev-2001');
+      assert.equal(promotedItem['source'], 'imp::flywheel');
+      assert.equal(promotedItem['executor'], 'worker-a');
+
+      const activeItem = w24.rawItems.find((i) => i['task_id'] === 'task-active')!;
+      assert.equal(activeItem['change_ref'], 'rev-1001');
+      assert.deepEqual(
+        w24.rawItems.map((i) => i['task_id']),
+        ['task-active', 'task-landed-30m', 'task-landed-6h-edge', 'task-landed-12h'],
+        'active items sort ahead of landed rows, with landed rows newest-first',
+      );
+
+      // Source and executor query params filter both counts and items (including landed rows).
+      const srcFiltered = await tasksMod.singleFlightTasksGet(
+        mock.client,
+        `${tasksMod.TASKS_PIPELINE_PATH}?window=24h&source=general`,
+      );
+      const srcRaw = srcFiltered.raw as {
+        summary: Record<string, unknown>;
+        items: Array<Record<string, unknown>>;
+      };
+      assert.equal(srcRaw.summary['landed_in_window'], 1);
+      assert.deepEqual(srcRaw.items.map((i) => i['task_id']), ['task-landed-6h-edge']);
+
+      const execFiltered = await tasksMod.singleFlightTasksGet(
+        mock.client,
+        `${tasksMod.TASKS_PIPELINE_PATH}?window=24h&executor=worker-b`,
+      );
+      const execRaw = execFiltered.raw as {
+        summary: Record<string, unknown>;
+        items: Array<Record<string, unknown>>;
+      };
+      assert.equal(execRaw.summary['landed_in_window'], 1);
+      assert.deepEqual(execRaw.items.map((i) => i['task_id']), ['task-landed-6h-edge']);
+      assert.notEqual(srcFiltered.etag, w24.res.etag);
+      assert.notEqual(execFiltered.etag, w24.res.etag);
+    } finally {
+      Date.now = origDateNow;
+    }
+  });
+
+  it('hydrates linked task neighbors missing from the newest-500 page with <=64 Snapshot chunking, 0 extra RPC when warm, and clean Deleted/Unavailable handling', async () => {
+    const mock = createMockDirectStore();
+    mock.nodes.clear();
+    mock.edges.length = 0;
+
+    // 1. Warm store: target + all neighbors already within newest-500 -> exactly 1 /api/v1/read (0 extra hydration calls).
+    mock.nodes.set('task-warm-dep', {
+      id: 'task-warm-dep',
+      owner: 'human:alice',
+      tags: ['task', 'status:done', 'priority:1'],
+      body: { id: 'task-warm-dep', title: 'Warm Prereq', status: 'done', priority: 1 },
+      version: 1,
+      updated_at: 2_000_000,
+    });
+    mock.nodes.set('task-warm-target', {
+      id: 'task-warm-target',
+      owner: 'human:alice',
+      tags: ['task', 'status:in_progress', 'priority:1'],
+      body: { id: 'task-warm-target', title: 'Warm Target', status: 'in_progress', priority: 1, depends_on: ['task-warm-dep'] },
+      version: 1,
+      updated_at: 2_000_010,
+    });
+    mock.edges.push({ src: 'task-warm-target', dst: 'node:task-warm-dep', kind: 'depends_on', created_at: 2_000_010 });
+
+    const { client: warmClient, recorded: warmRecorded } = wrapStrictProjection(mock.client);
+    const warmDetail = await tasksMod.requestTaskDetail(warmClient, 'task-warm-target');
+    assert.equal(warmDetail.parsed.task.prerequisites.length, 1);
+    assert.equal(warmDetail.parsed.task.prerequisites[0]?.exists, true);
+    assert.equal(warmDetail.parsed.task.prerequisites[0]?.title, 'Warm Prereq');
+    const warmReads = warmRecorded.filter((r) => r.path.endsWith('/api/v1/read'));
+    assert.equal(warmReads.length, 1, '0 extra /api/v1/read calls when all neighbors are already in taskPage');
+
+    // 2. Large store (>500 newer tasks push older linked neighbors off the newest-500 tagged_page).
+    mock.nodes.clear();
+    mock.edges.length = 0;
+
+    for (let i = 0; i < 510; i += 1) {
+      mock.nodes.set(`task-new-${i}`, {
+        id: `task-new-${i}`,
+        owner: 'agent:w1',
+        tags: ['task', 'status:todo', 'priority:2'],
+        body: { id: `task-new-${i}`, title: `New Task ${i}`, status: 'todo', priority: 2 },
+        version: 1,
+        updated_at: 10_000_000 + i,
+      });
+    }
+
+    const bigNeighborDesc = 'N'.repeat(24_000);
+    // Older target + parent + child + relates_to + 40 deps + 30 unblocks (>64 total missing -> requires chunking).
+    mock.nodes.set('task-old-parent', {
+      id: 'task-old-parent',
+      owner: 'human:alice',
+      tags: ['task', 'status:in_progress', 'priority:0'],
+      body: { id: 'task-old-parent', title: 'Old Parent Epic', status: 'in_progress', priority: 0 },
+      version: 2,
+      updated_at: 100,
+    });
+    mock.nodes.set('task-old-child', {
+      id: 'task-old-child',
+      owner: 'agent:w1',
+      tags: ['task', 'status:todo', 'priority:2'],
+      body: { id: 'task-old-child', title: 'Old Subtask Child', status: 'todo', priority: 2 },
+      version: 1,
+      updated_at: 101,
+    });
+    mock.nodes.set('task-old-rel', {
+      id: 'task-old-rel',
+      owner: 'agent:w1',
+      tags: ['task', 'status:in_review', 'priority:1'],
+      body: { id: 'task-old-rel', title: 'Old Related Task', status: 'in_review', priority: 1, description: bigNeighborDesc },
+      version: 1,
+      updated_at: 102,
+    });
+    mock.nodes.set('task-old-target', {
+      id: 'task-old-target',
+      owner: 'agent:w1',
+      tags: ['task', 'status:in_progress', 'priority:1'],
+      body: {
+        id: 'task-old-target',
+        title: 'Older Target Task',
+        status: 'in_progress',
+        priority: 1,
+        depends_on: ['task-old-body-dep', 'node:task-missing-404', 'task-deleted-tomb', 'doc-non-task'],
+      },
+      version: 3,
+      updated_at: 150,
+    });
+    mock.nodes.set('task-old-body-dep', {
+      id: 'task-old-body-dep',
+      owner: 'agent:w1',
+      tags: ['task', 'status:done', 'priority:1'],
+      body: { id: 'task-old-body-dep', title: 'Old Body Dep (>16KiB)', status: 'done', priority: 1, description: bigNeighborDesc },
+      version: 2,
+      updated_at: 103,
+    });
+    mock.nodes.set('task-deleted-tomb', {
+      id: 'task-deleted-tomb',
+      owner: 'agent:w1',
+      tags: ['task', 'status:todo', 'priority:2'],
+      body: { id: 'task-deleted-tomb', title: 'Deleted Tombstone', status: 'todo', priority: 2 },
+      version: 2,
+      updated_at: 104,
+      deleted: true,
+    } as MockNode & { deleted: boolean });
+    mock.nodes.set('doc-non-task', {
+      id: 'doc-non-task',
+      owner: 'human:alice',
+      tags: ['doc'],
+      body: { id: 'doc-non-task', title: 'Design Doc (not a task)' },
+      version: 1,
+      updated_at: 105,
+    });
+
+    mock.edges.push(
+      { src: 'task-old-target', dst: 'node:task-old-parent', kind: 'subtask_of', created_at: 151 },
+      { src: 'task-old-child', dst: 'node:task-old-target', kind: 'subtask_of', created_at: 152 },
+      { src: 'task-old-target', dst: 'node:task-old-rel', kind: 'relates_to', created_at: 153 },
+      // Non-node actor/message handles and incoming relates_to must be skipped during hydration.
+      { src: 'task-old-target', dst: 'agent:worker-1', kind: 'assigned_to', created_at: 154 },
+      { src: 'human:reviewer-1', dst: 'node:task-old-target', kind: 'approves', created_at: 155 },
+      { src: 'task-old-target', dst: 'node:msg-origin-1', kind: 'derived_from', created_at: 156 },
+      { src: 'task-old-in-rel', dst: 'node:task-old-target', kind: 'relates_to', created_at: 157 },
+    );
+
+    for (let i = 0; i < 40; i += 1) {
+      const id = `task-old-dep-${i}`;
+      mock.nodes.set(id, {
+        id,
+        owner: 'agent:w1',
+        tags: ['task', 'status:done', 'priority:2'],
+        body: { id, title: `Old Dep ${i}`, status: 'done', priority: 2 },
+        version: 1,
+        updated_at: 200 + i,
+      });
+      mock.edges.push({ src: 'task-old-target', dst: `node:${id}`, kind: 'depends_on', created_at: 200 + i });
+    }
+    for (let i = 0; i < 30; i += 1) {
+      const id = `task-old-unb-${i}`;
+      mock.nodes.set(id, {
+        id,
+        owner: 'agent:w1',
+        tags: ['task', 'status:todo', 'priority:2'],
+        body: { id, title: `Old Unblocks ${i}`, status: 'todo', priority: 2 },
+        version: 1,
+        updated_at: 300 + i,
+      });
+      mock.edges.push({ src: id, dst: 'node:task-old-target', kind: 'depends_on', created_at: 300 + i });
+    }
+
+    // Wrap client to enforce MAX_SNAPSHOT_READS = 64 server-side and record reads.
+    const { client: strictClient, recorded: largeRecorded } = wrapStrictProjection(mock.client);
+    const guardClient = {
+      ...strictClient,
+      async fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+        if (typeof init?.body === 'string') {
+          const parsed = JSON.parse(init.body) as Record<string, unknown>;
+          const reads = ((parsed['read'] as Record<string, unknown> | undefined)?.['Snapshot'] as { reads?: unknown[] } | undefined)?.reads;
+          if (Array.isArray(reads) && reads.length > 64) {
+            return new Response(JSON.stringify({ error: `snapshot read count ${reads.length} exceeds maximum 64` }), { status: 400 });
+          }
+        }
+        return strictClient.fetch(input, init);
+      },
+    };
+
+    const detail = await tasksMod.requestTaskDetail(guardClient, 'task-old-target');
+    assert.equal(detail.parsed.task.id, 'task-old-target');
+    assert.equal(detail.parsed.task.parent_id, 'task-old-parent');
+    assert.equal(detail.parsed.task.parent_title, 'Old Parent Epic');
+    assert.equal(detail.parsed.ancestors.length, 1);
+    assert.equal(detail.parsed.ancestors[0]?.title, 'Old Parent Epic');
+    assert.equal(detail.parsed.children.length, 1);
+    assert.equal(detail.parsed.children[0]?.id, 'task-old-child');
+    assert.equal(detail.parsed.children[0]?.title, 'Old Subtask Child');
+
+    // Hydrated >16 KiB body dep + 40 edge deps.
+    const bodyDep = detail.parsed.task.prerequisites.find((p) => p.id === 'task-old-body-dep');
+    assert.equal(bodyDep?.exists, true);
+    assert.equal(bodyDep?.deleted, false);
+    assert.equal(bodyDep?.title, 'Old Body Dep (>16KiB)');
+    assert.equal(bodyDep?.resolved, true);
+    assert.equal(detail.parsed.task.prerequisites.find((p) => p.id === 'task-old-dep-39')?.title, 'Old Dep 39');
+    assert.equal(detail.parsed.task.prerequisites.find((p) => p.id === 'task-old-dep-39')?.exists, true);
+
+    // Hydrated 30 unblocks from incoming depends_on edges.
+    assert.equal(detail.parsed.unblocks.length, 30);
+    assert.equal(detail.parsed.unblocks.find((u) => u.id === 'task-old-unb-29')?.exists, true);
+    assert.equal(detail.parsed.unblocks.find((u) => u.id === 'task-old-unb-29')?.title, 'Old Unblocks 29');
+
+    // Hydrated relates_to -> related entry with >16 KiB title intact.
+    assert.deepEqual(detail.parsed.relates_to, ['task-old-rel']);
+    assert.equal(detail.parsed.related.length, 1);
+    assert.equal(detail.parsed.related[0]?.exists, true);
+    assert.equal(detail.parsed.related[0]?.title, 'Old Related Task');
+
+    // Truly missing, deleted tombstone, and non-task nodes surface cleanly without throwing.
+    const missingDep = detail.parsed.task.prerequisites.find((p) => p.id === 'task-missing-404');
+    assert.equal(missingDep?.exists, false);
+    assert.equal(missingDep?.deleted, false);
+
+    const deletedDep = detail.parsed.task.prerequisites.find((p) => p.id === 'task-deleted-tomb');
+    assert.equal(deletedDep?.exists, false);
+    assert.equal(deletedDep?.deleted, true);
+
+    const nonTaskDep = detail.parsed.task.prerequisites.find((p) => p.id === 'doc-non-task');
+    assert.equal(nonTaskDep?.exists, false);
+    assert.equal(nonTaskDep?.deleted, false);
+
+    // Verify chunking strictly respected <= 64 reads per Snapshot, sent max_body_bytes, and skipped non-task actor/origin edges.
+    const snapReads = largeRecorded.filter(
+      (r) => r.path.endsWith('/api/v1/read') && Boolean((r.body['read'] as Record<string, unknown>)?.['Snapshot']),
+    );
+    assert.ok(snapReads.length >= 3, `expected initial read + >=2 hydration chunks, got ${snapReads.length}`);
+    const hydratedIds: string[] = [];
+    for (const r of snapReads.slice(1)) {
+      const reads = ((r.body['read'] as Record<string, unknown>)['Snapshot'] as { reads: Array<Record<string, unknown>> }).reads;
+      assert.ok(reads.length > 0 && reads.length <= 64, `chunk size ${reads.length} must be in 1..=64`);
+      assert.equal(r.body['max_body_bytes'], EXPECTED_MAX_BODY_BYTES);
+      for (const item of reads) {
+        hydratedIds.push(String((item['Node'] as Record<string, unknown>)['id']));
+      }
+    }
+    assert.equal(hydratedIds.includes('agent:worker-1'), false);
+    assert.equal(hydratedIds.includes('human:reviewer-1'), false);
+    assert.equal(hydratedIds.includes('msg-origin-1'), false);
+    assert.equal(hydratedIds.includes('task-old-in-rel'), false);
+
+    // 3. Batch failure fallback: when a hydration Snapshot fails, detail still resolves cleanly with Unavailable stubs.
+    const failingHydrateClient = {
+      ...strictClient,
+      async fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+        const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (urlStr.includes('/api/v1/read') && typeof init?.body === 'string') {
+          const parsed = JSON.parse(init.body) as Record<string, unknown>;
+          const reads = ((parsed['read'] as Record<string, unknown> | undefined)?.['Snapshot'] as { reads?: Array<Record<string, unknown>> } | undefined)?.reads;
+          // Fail only neighbor hydration batches (which have only Node reads and no Edges reads).
+          if (Array.isArray(reads) && reads.length > 0 && reads.every((x) => Boolean(x['Node']))) {
+            return new Response(JSON.stringify({ error: 'simulated hydration batch failure' }), { status: 500 });
+          }
+        }
+        return strictClient.fetch(input, init);
+      },
+    };
+    const degraded = await tasksMod.requestTaskDetail(failingHydrateClient, 'task-old-target');
+    assert.equal(degraded.parsed.task.id, 'task-old-target');
+    assert.equal(degraded.etag, null, 'degraded hydration must not emit a reusable ETag');
+    const degradedDep = degraded.parsed.task.prerequisites.find((p) => p.id === 'task-old-dep-0');
+    assert.equal(degradedDep?.exists, false);
+    assert.equal(degradedDep?.deleted, false);
+    assert.equal(degraded.parsed.unblocks.length, 30);
+    assert.equal(degraded.parsed.unblocks[0]?.exists, false);
+
+    // 4. Subsequent healthy fetch after degraded hydration returns 200 (not stale 304) and 401/abort propagate.
+    const recovered = await tasksMod.requestTaskDetail(guardClient, 'task-old-target', undefined, undefined, {
+      etag: degraded.etag,
+      cachedRaw: degraded.raw,
+    });
+    assert.equal(recovered.notModified, false);
+    assert.equal(recovered.parsed.task.prerequisites.find((p) => p.id === 'task-old-dep-0')?.title, 'Old Dep 0');
+
+    const unauthHydrateClient = {
+      ...strictClient,
+      async fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+        const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (urlStr.includes('/api/v1/read') && typeof init?.body === 'string') {
+          const parsed = JSON.parse(init.body) as Record<string, unknown>;
+          const reads = ((parsed['read'] as Record<string, unknown> | undefined)?.['Snapshot'] as { reads?: Array<Record<string, unknown>> } | undefined)?.reads;
+          if (Array.isArray(reads) && reads.length > 0 && reads.every((x) => Boolean(x['Node']))) {
+            return new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 });
+          }
+        }
+        return strictClient.fetch(input, init);
+      },
+    };
+    await assert.rejects(
+      () => tasksMod.requestTaskDetail(unauthHydrateClient, 'task-old-target'),
+      (err: unknown) => err instanceof tasksMod.TaskApiError && err.status === 401,
+    );
+
+    const abortAc = new AbortController();
+    const abortHydrateClient = {
+      ...strictClient,
+      async fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+        const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (urlStr.includes('/api/v1/read') && typeof init?.body === 'string') {
+          const parsed = JSON.parse(init.body) as Record<string, unknown>;
+          const reads = ((parsed['read'] as Record<string, unknown> | undefined)?.['Snapshot'] as { reads?: Array<Record<string, unknown>> } | undefined)?.reads;
+          if (Array.isArray(reads) && reads.length > 0 && reads.every((x) => Boolean(x['Node']))) {
+            abortAc.abort();
+            throw new DOMException('Aborted', 'AbortError');
+          }
+        }
+        return strictClient.fetch(input, init);
+      },
+    };
+    await assert.rejects(
+      () => tasksMod.requestTaskDetail(abortHydrateClient, 'task-old-target', undefined, abortAc.signal),
+      (err: unknown) => err instanceof tasksMod.TaskApiError && err.aborted === true,
+    );
+
+    // 5. Huge container fan-out is capped at 192 hydrated neighbors (3 chunks of 64).
+    for (let i = 0; i < 160; i += 1) {
+      const id = `task-old-cap-${i}`;
+      mock.edges.push({ src: 'task-old-target', dst: `node:${id}`, kind: 'depends_on', created_at: 400 + i });
+    }
+    const { client: capClient, recorded: capRecorded } = wrapStrictProjection(mock.client);
+    await tasksMod.requestTaskDetail(capClient, 'task-old-target');
+    const capHydrateReads = capRecorded
+      .filter((r) => r.path.endsWith('/api/v1/read') && Boolean((r.body['read'] as Record<string, unknown>)?.['Snapshot']))
+      .slice(1)
+      .map((r) => ((r.body['read'] as Record<string, unknown>)['Snapshot'] as { reads: unknown[] }).reads.length);
+    assert.deepEqual(capHydrateReads, [64, 64, 64]);
   });
 });

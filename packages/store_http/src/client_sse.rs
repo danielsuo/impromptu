@@ -618,6 +618,9 @@ async fn run_single_sse_pass(
             PROTOCOL_VERSION_HEADER,
             HeaderValue::from(inner.config.protocol_version),
         );
+    if let Some(ref st_hdr) = inner.scope_token_header {
+        req = req.header(crate::scopes::SCOPE_TOKEN_HEADER, st_hdr.clone());
+    }
     if let Some(seq) = cursor.last_event_id {
         req = req.header(LAST_EVENT_ID_HEADER, HeaderValue::from(seq));
     }

@@ -5,10 +5,9 @@ description = "Unified recursive tasks graph, fail-closed task_dag containment/d
 cmd = ["impromptu-tasks"]
 handshake = true
 handshake_timeout_ms = 15000
-consumes = ["store.commit.before", "store.commit.after", "cron.tick", "pulse.collect.tasks"]
+consumes = ["store.commit.before", "store.commit.after", "cron.tick"]
 emits = [
     "trace.task_nudge",
-    "pulse.collected",
 ]
 lifecycle_emits = [
     "task.created",
@@ -26,7 +25,6 @@ lifecycle_emits = [
     "review.defect_recorded",
     "review.shift_left",
     "message",
-    "pulse.signal",
 ]
 isolated_edge_kinds = ["derived_from"]
 owns_edges = [
@@ -69,8 +67,6 @@ emit_allow = [
     "review.shift_left",
     "message",
     "trace.task_nudge",
-    "pulse.signal",
-    "pulse.collected",
 ]
 allow_in_subagent = true
 
@@ -204,7 +200,7 @@ default_enabled = true
 description = "Fail-closed subtask_of/depends_on cycle, cross-axis deadlock, premature-start, and container-spoof vetoes plus single-commit batched ancestor rollups."
 requires = ["store"]
 on = ["store.commit.before", "store.commit.after"]
-lifecycle_emits = ["task.unblocked", "task.reopened", "task.done", "task.needs_decision", "task.decided", "pulse.signal"]
+lifecycle_emits = ["task.unblocked", "task.reopened", "task.done", "task.needs_decision", "task.decided"]
 state_reads = ["node:*", "nodes?*", "edges?*"]
 
 [[groups.callbacks]]
@@ -237,7 +233,7 @@ default_enabled = true
 description = "Periodic bottom-up clustering sweep over standalone tasks on cron.tick."
 requires = ["store"]
 on = ["cron.tick"]
-lifecycle_emits = ["task.grouped", "task.proposal_created", "pulse.signal"]
+lifecycle_emits = ["task.grouped", "task.proposal_created"]
 state_reads = ["node:*", "nodes?*", "edges?*"]
 
 [[groups.callbacks]]
@@ -262,11 +258,10 @@ name = "task_freshness"
 scope = "store"
 kind = "policy"
 default_enabled = false
-description = "Optional bounded trace.task_nudge fallback on cron.tick when pulse is absent."
+description = "Optional bounded trace.task_nudge sweep on cron.tick."
 requires = ["store"]
 on = ["cron.tick"]
 emits = ["trace.task_nudge"]
-lifecycle_emits = ["pulse.signal"]
 state_reads = ["node:*", "nodes?*", "edges?*"]
 
 [[groups.callbacks]]
@@ -280,7 +275,7 @@ additionalProperties = false
 "x-section" = "plugins.task_freshness"
 "x-category" = "plugins"
 "x-title" = "Task Freshness"
-"x-description" = "Optional bounded trace.task_nudge fallback on cron.tick when pulse is absent."
+"x-description" = "Optional bounded trace.task_nudge sweep on cron.tick."
 "x-order" = 49
 "x-reload" = "hot"
 
@@ -288,20 +283,6 @@ additionalProperties = false
 stale_after_ms = { type = "integer", minimum = 60000, default = 3600000, title = "Stale threshold (ms)", description = "Age before an active task triggers a bounded freshness nudge.", "x-reload" = "hot" }
 cooldown_ms = { type = "integer", minimum = 60000, default = 3600000, title = "Nudge cooldown (ms)", description = "Minimum interval between nudges for the same task.", "x-reload" = "hot" }
 max_nudges_per_sweep = { type = "integer", minimum = 1, maximum = 50, default = 5, title = "Max nudges per sweep", description = "Maximum trace.task_nudge events emitted per cron.tick.", "x-reload" = "hot" }
-
-[[groups]]
-name = "task_pulse"
-scope = "agent"
-kind = "capability"
-default_enabled = false
-description = "Optional Vim-style pulse.collect.tasks contributor for plugins/pulse."
-on = ["pulse.collect.tasks"]
-emits = ["pulse.collected"]
-
-[[groups.callbacks]]
-pattern = "pulse.collect.tasks"
-mode = "blocking"
-state = "none"
 
 [[tools]]
 name = "task_create"

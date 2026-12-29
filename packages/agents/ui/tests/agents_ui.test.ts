@@ -1944,6 +1944,118 @@ describe('packages/agents/ui behavioral model & transport', () => {
         assert.equal(rOv.querySelector('[data-testid="runtime-setup-banner"]')?.getAttribute('data-tone'), 'ok', 'SWR settlement preserves active optimistic overlay');
         mOv.ac.abort();
       }
+
+      // 6. WidgetRegistry mount with workbench-projected params ({ view, store, selfId, ... }),
+      //    abort/unmount + remount cleanly, and zero-400 empty direct-store table_revs probe.
+      {
+        const { createWidgetRegistry } = await import('@imp/core/widgets');
+        const entryMod = await import('../index.ts');
+        const storeCalls: Array<{ readonly path: string; readonly body: unknown }> = [];
+        const emptyDirectClient = {
+          baseUrl: '',
+          instanceId: 'empty-ds',
+          resolveUrl: (p: string) => p,
+          isPluginAssetUrl: () => false,
+          openSse: (p: string) => ({ url: p, close: () => {}, addEventListener: () => {}, removeEventListener: () => {} } as unknown as import('@imp/core/host/client').EventSourceLike),
+          fetchBlobObjectUrl: async () => '',
+          async json<T>(p: string, init?: RequestInit): Promise<T> {
+            return (await this.fetch(p, init)).json() as Promise<T>;
+          },
+          async fetch(p: string, init?: RequestInit): Promise<Response> {
+            const rawBody = typeof init?.body === 'string' ? JSON.parse(init.body) as unknown : null;
+            storeCalls.push({ path: p, body: rawBody });
+            if (p === '/config.json') {
+              return new Response(JSON.stringify({ stores: [{ id: 'default', url: '/stores/default' }], activeStoreId: 'default' }), { status: 200 });
+            }
+            if (p === '/stores/default/api/v1/table_revs') {
+              return new Response(JSON.stringify({ revs: {} }), { status: 200 });
+            }
+            if (p === '/stores/default/api/v1/query') {
+              return new Response(JSON.stringify({ result: { items: [], exhausted: true } }), { status: 200 });
+            }
+            if (p === '/stores/default/api/v1/read') {
+              return new Response(JSON.stringify({ ok: false, code: 'E_BAD_REQUEST', error: 'unknown table' }), { status: 400 });
+            }
+            throw new Error(`unexpected request: ${p}`);
+          },
+        } as unknown as import('@imp/core/host/client').ImpClient;
+
+        const directTransport = panelMod.createDirectAgentsTransport(emptyDirectClient, {
+          storeId: 'default',
+          storeBaseUrl: '/stores/default',
+          principal: 'human:owner',
+        });
+        const [rts, setup, sessions, quota] = await Promise.all([
+          directTransport.fetchRuntimes(),
+          directTransport.fetchPluginsSetup(),
+          directTransport.fetchSessions(),
+          directTransport.fetchQuota(),
+        ]);
+        assert.deepEqual(rts.runtimes, []);
+        assert.deepEqual(setup.plugins, []);
+        assert.deepEqual(sessions.sessions, []);
+        assert.deepEqual(quota.buckets, []);
+        assert.equal(
+          storeCalls.filter((c) => c.path.endsWith('/api/v1/read')).length,
+          0,
+          'unregistered tables absent from table_revs emit 0 TableQuery reads (0 HTTP 400s)',
+        );
+        assert.equal(
+          storeCalls.filter((c) => c.path.endsWith('/api/v1/commit')).length,
+          0,
+          'read-only open emits 0 store writes',
+        );
+        assert.ok(
+          storeCalls.some((c) => c.path === '/stores/default/api/v1/table_revs'),
+          'direct transport probes table_revs before querying optional plugin tables',
+        );
+
+        const syncSig = reactive.signal({ phase: 'live', state: 'live', storeId: 'default', authRequired: false });
+        const themeSig = reactive.signal({ id: 'default', scheme: 'light', contrast: 'normal', density: 1, textScale: 1, motionScale: 1, reducedMotion: false, forcedColors: false });
+        const reg = createWidgetRegistry({ state: { sync: syncSig } as never, theme: themeSig as never });
+        entryMod.registerWidgets(reg, {
+          client: emptyDirectClient,
+          directStore: { mode: 'direct', storeId: 'default', storeBaseUrl: '/stores/default' },
+          offlineCache: null,
+          getStoreId: () => 'default',
+          getViewerUserName: () => 'human:owner',
+        });
+
+        const doc = new FakeDoc();
+        const rReg = doc.createElement('div');
+        doc.body.appendChild(rReg);
+
+        const ac1 = new AbortController();
+        aborts.push(ac1);
+        const mounted = await reg.mount({
+          kind: entryMod.AGENTS_RUNTIMES_VIEW_ID,
+          paneId: 'slot:agents.runtimes',
+          root: rReg as unknown as HTMLElement,
+          signal: ac1.signal,
+          params: { view: 'runtimes', store: 'default', selfId: 'human:owner', session: '', runtime: '' },
+        });
+        assert.equal(rReg.children.length, 1, 'agents.runtimes mounts imp-agents-view with host-projected params');
+        assert.equal(rReg.querySelectorAll('[data-testid="agents-runtime-card"]').length, 1, 'mounted view renders agents-runtime-card');
+        mounted.setParams({ view: 'runtimes', store: 'default', selfId: 'human:owner', runtime: 'codex', q: '' });
+
+        ac1.abort();
+        assert.equal(rReg.children.length, 0, 'abort unmounts view cleanly');
+
+        const ac2 = new AbortController();
+        aborts.push(ac2);
+        const remounted = await reg.mount({
+          kind: entryMod.AGENTS_RUNTIMES_VIEW_ID,
+          paneId: 'slot:agents.runtimes',
+          root: rReg as unknown as HTMLElement,
+          signal: ac2.signal,
+          params: { view: 'runtimes', session: 'sess-1', runtime: 'codex', selfId: 'human:owner' },
+        });
+        assert.equal(rReg.children.length, 1, 'remount produces exactly one imp-agents-view');
+        assert.equal(rReg.querySelectorAll('[data-testid="agents-runtime-card"]').length, 1, 'remounted view renders agents-runtime-card');
+        remounted.unmount();
+        assert.equal(rReg.children.length, 0, 'explicit unmount cleans root');
+        ac2.abort();
+      }
     } finally {
       for (const a of aborts) if (!a.signal.aborted) a.abort();
       if (prevGlobalCache === undefined) delete (globalThis as Record<symbol, unknown>)[CACHE_SYM];

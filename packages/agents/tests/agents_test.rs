@@ -4611,3 +4611,348 @@ fn core_agent_wire_single_type_parity() {
         "uev-aa20c6c08d44eccd7e230108"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_turn_waits_for_in_flight_finish_pending_and_deferred_resolve_failure() {
+    use std::sync::mpsc;
+
+    let backend = InterceptingBackend::new();
+    let store = Arc::new(Store::from_backend(backend.clone()));
+    store
+        .register_graph_schemas(register_agent_graph_schemas)
+        .unwrap();
+    let coord = AgentCoordinator::new(store.clone(), Caller::agent("agents").unwrap()).unwrap();
+    let rt = Arc::new(MockAgentRuntime::full_caps("alpha"));
+    coord.register_runtime(rt.clone()).unwrap();
+
+    // Case 1: Pause `mark_terminal` on the inbox cancel commit with a short-lived timeout so
+    // `PendingInteraction::wait` deterministically enters `finish_pending_async` (setting
+    // `e.resolving = true` before `cancel_turn` runs `drain_session`), then invoke `cancel_turn`.
+    // `cancel_turn` must not return until the in-flight `finish_pending_async` commits and removes
+    // the entry (`pending_count() == 0` and persisted `status:expired` with zero `attention:*`).
+    let sess_fp = coord
+        .create_session(CreateSessionRequest::new("alpha", "/tmp/ws-cancel-fp-race"))
+        .await
+        .unwrap();
+    let sid_fp = sess_fp.session_id.clone();
+    rt.plan_turn(
+        "t-cancel-fp-race",
+        TurnBehavior::HoldInteraction {
+            interaction: InteractionRequest {
+                interaction_id: "ix-cancel-fp-race".into(),
+                title: "Confirm deploy".into(),
+                timeout_ms: Some(25),
+                payload: InteractionPayload::Permission {
+                    tool_name: "deploy_prod".into(),
+                    door: DoorClass::OneWay,
+                    scope: Some("prod".into()),
+                    input_preview: json!({}),
+                    reason: None,
+                },
+            },
+        },
+    );
+    let (fp_entered_tx, fp_entered_rx) = mpsc::channel::<()>();
+    let (fp_release_tx, fp_release_rx) = mpsc::channel::<()>();
+    let fp_entered_tx = Mutex::new(Some(fp_entered_tx));
+    let fp_release_rx = Mutex::new(fp_release_rx);
+    let fp_inbox_id = format!("inbox-{sid_fp}-ix-cancel-fp-race");
+    let target_fp_inbox_id = fp_inbox_id.clone();
+    backend.set_before_commit(Some(Arc::new(move |_inner, _pre, ops| {
+        let is_expire_commit = ops.iter().any(|op| {
+            matches!(
+                op,
+                CommitOp::PutNode { id: Some(id), body, .. }
+                    if id == &target_fp_inbox_id
+                        && body.get("status").and_then(|v| v.as_str()) == Some("expired")
+            )
+        });
+        if is_expire_commit {
+            if let Some(tx) = fp_entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+                let _ = fp_release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5));
+            }
+        }
+        None
+    })));
+    let handle_fp = coord
+        .start_turn(&sid_fp, TurnInput::new("t-cancel-fp-race", "deploy"))
+        .await
+        .unwrap();
+    tokio::task::spawn_blocking(move || {
+        fp_entered_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("finish_pending_async did not enter mark_terminal");
+    })
+    .await
+    .unwrap();
+
+    // `finish_pending_async` now holds `e.resolving = true` while paused inside `mark_terminal`.
+    // Running `cancel_turn` now exercises the exact `drain_session` (`e.resolving == true` ->
+    // `deferred_finish`) + `wait_for_session_drained` path.
+    let coord_for_fp_cancel = coord.clone();
+    let sid_fp_for_cancel = sid_fp.clone();
+    let mut fp_cancel_task = tokio::spawn(async move {
+        coord_for_fp_cancel
+            .cancel_turn(&sid_fp_for_cancel, CancelReason::UserRequested)
+            .await
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(60), &mut fp_cancel_task)
+            .await
+            .is_err(),
+        "cancel_turn returned before in-flight finish_pending_async completed"
+    );
+    assert_eq!(coord.inbox_broker().pending_count(), 1);
+    assert_eq!(
+        store.node_get(&fp_inbox_id).unwrap().unwrap().body["status"],
+        "pending"
+    );
+
+    fp_release_tx.send(()).unwrap();
+    let after_fp_cancel = tokio::time::timeout(Duration::from_secs(3), fp_cancel_task)
+        .await
+        .expect("cancel_turn hung after releasing finish_pending_async")
+        .unwrap()
+        .unwrap();
+    backend.set_before_commit(None);
+
+    assert_eq!(after_fp_cancel.status, SessionStatus::Interrupted);
+    assert_eq!(coord.inbox_broker().pending_count(), 0);
+    let dismissed_fp = store.node_get(&fp_inbox_id).unwrap().unwrap();
+    assert_eq!(dismissed_fp.body["status"], "expired");
+    assert!(dismissed_fp.has_tag("status:expired"));
+    assert!(!dismissed_fp.tags.iter().any(|t| t.starts_with("attention:")));
+    assert_eq!(
+        handle_fp.wait().await.unwrap().status,
+        TurnCompletionStatus::Interrupted
+    );
+
+    // Case 2: Pause `mark_terminal` on the inbox cancel commit triggered by `cancel_turn` itself
+    // (whether claimed by `finish_pending_async` via `t.cancel.cancel()` or by `drain_session`).
+    // `cancel_turn` must not return until `pending_count() == 0` and `status:cancelled` is persisted.
+    let sess = coord
+        .create_session(CreateSessionRequest::new("alpha", "/tmp/ws-cancel-race"))
+        .await
+        .unwrap();
+    let sid = sess.session_id.clone();
+    rt.plan_turn(
+        "t-cancel-race",
+        TurnBehavior::HoldInteraction {
+            interaction: InteractionRequest {
+                interaction_id: "ix-cancel-race".into(),
+                title: "Confirm deploy".into(),
+                timeout_ms: Some(60_000),
+                payload: InteractionPayload::Permission {
+                    tool_name: "deploy_prod".into(),
+                    door: DoorClass::OneWay,
+                    scope: Some("prod".into()),
+                    input_preview: json!({}),
+                    reason: None,
+                },
+            },
+        },
+    );
+    let handle = coord
+        .start_turn(&sid, TurnInput::new("t-cancel-race", "deploy"))
+        .await
+        .unwrap();
+    let pending = wait_until_pending(&coord, &sid).await;
+    let inbox_id = pending.inbox_node_id.clone();
+
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let entered_tx = Mutex::new(Some(entered_tx));
+    let release_rx = Mutex::new(release_rx);
+    let target_inbox_id = inbox_id.clone();
+    backend.set_before_commit(Some(Arc::new(move |_inner, _pre, ops| {
+        let is_cancel_commit = ops.iter().any(|op| {
+            matches!(
+                op,
+                CommitOp::PutNode { id: Some(id), body, .. }
+                    if id == &target_inbox_id && body.get("status").and_then(|v| v.as_str()) == Some("cancelled")
+            )
+        });
+        if is_cancel_commit {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5));
+            }
+        }
+        None
+    })));
+
+    let coord_for_cancel = coord.clone();
+    let sid_for_cancel = sid.clone();
+    let mut cancel_task = tokio::spawn(async move {
+        coord_for_cancel
+            .cancel_turn(&sid_for_cancel, CancelReason::UserRequested)
+            .await
+    });
+
+    tokio::task::spawn_blocking(move || {
+        entered_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("cancel mark_terminal commit did not start");
+    })
+    .await
+    .unwrap();
+
+    // While `mark_terminal` is paused, `cancel_turn` must still be waiting (must NOT return early
+    // with `pending_count() == 1` and `status == "pending"`).
+    assert!(
+        tokio::time::timeout(Duration::from_millis(60), &mut cancel_task)
+            .await
+            .is_err(),
+        "cancel_turn returned before in-flight mark_terminal completed"
+    );
+    assert_eq!(coord.inbox_broker().pending_count(), 1);
+    assert_eq!(
+        store.node_get(&inbox_id).unwrap().unwrap().body["status"],
+        "pending"
+    );
+
+    release_tx.send(()).unwrap();
+    let after_cancel = tokio::time::timeout(Duration::from_secs(3), cancel_task)
+        .await
+        .expect("cancel_turn hung after releasing mark_terminal")
+        .unwrap()
+        .unwrap();
+    backend.set_before_commit(None);
+
+    assert_eq!(after_cancel.status, SessionStatus::Interrupted);
+    assert_eq!(coord.inbox_broker().pending_count(), 0);
+    let dismissed = store.node_get(&inbox_id).unwrap().unwrap();
+    assert_eq!(dismissed.body["status"], "cancelled");
+    assert!(dismissed.has_tag("status:cancelled"));
+    assert!(!dismissed.tags.iter().any(|t| t.starts_with("attention:")));
+    assert_eq!(
+        handle.wait().await.unwrap().status,
+        TurnCompletionStatus::Interrupted
+    );
+
+    // Case 3: Concurrent `resolve_as` fails while `cancel_turn` runs -> `drain_session` attaches
+    // `deferred_finish`, `resolve_as` executes the deferred cancel teardown, and `cancel_turn`
+    // waits cleanly without deadlock and observes `pending_count() == 0` + `status:cancelled`.
+    let sess2 = coord
+        .create_session(CreateSessionRequest::new("alpha", "/tmp/ws-cancel-resolve-err"))
+        .await
+        .unwrap();
+    let sid2 = sess2.session_id.clone();
+    rt.plan_turn(
+        "t-cancel-res-err",
+        TurnBehavior::HoldInteraction {
+            interaction: InteractionRequest {
+                interaction_id: "ix-cancel-res-err".into(),
+                title: "Approve edit".into(),
+                timeout_ms: Some(60_000),
+                payload: InteractionPayload::Permission {
+                    tool_name: "edit_file".into(),
+                    door: DoorClass::TwoWay,
+                    scope: Some("src".into()),
+                    input_preview: json!({}),
+                    reason: None,
+                },
+            },
+        },
+    );
+    let handle2 = coord
+        .start_turn(&sid2, TurnInput::new("t-cancel-res-err", "edit"))
+        .await
+        .unwrap();
+    let pending2 = wait_until_pending(&coord, &sid2).await;
+    let inbox_id2 = pending2.inbox_node_id.clone();
+
+    let (res_entered_tx, res_entered_rx) = mpsc::channel::<()>();
+    let (res_release_tx, res_release_rx) = mpsc::channel::<()>();
+    let res_entered_tx = Mutex::new(Some(res_entered_tx));
+    let res_release_rx = Mutex::new(res_release_rx);
+    let target_inbox_id2 = inbox_id2.clone();
+    backend.set_before_commit(Some(Arc::new(move |_inner, _pre, ops| {
+        let is_resolve_commit = ops.iter().any(|op| {
+            matches!(
+                op,
+                CommitOp::PutNode { id: Some(id), body, .. }
+                    if id == &target_inbox_id2 && body.get("status").and_then(|v| v.as_str()) == Some("resolved")
+            )
+        });
+        if is_resolve_commit {
+            if let Some(tx) = res_entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+                let _ = res_release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5));
+            }
+            return Some(Err(impromptu_core::state::CommitError::PermissionDenied(
+                "unauthorized caller".into(),
+            )));
+        }
+        None
+    })));
+
+    let broker_for_resolve = coord.inbox_broker().clone();
+    let resolve_task = tokio::task::spawn_blocking(move || {
+        broker_for_resolve.resolve_as(
+            &Caller::agent("untrusted").unwrap(),
+            "ix-cancel-res-err",
+            InteractionDecision::allow_once("ix-cancel-res-err"),
+        )
+    });
+
+    tokio::task::spawn_blocking(move || {
+        res_entered_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("resolve_as did not enter mark_terminal");
+    })
+    .await
+    .unwrap();
+
+    let coord_for_cancel2 = coord.clone();
+    let sid2_for_cancel = sid2.clone();
+    let mut cancel_task2 = tokio::spawn(async move {
+        coord_for_cancel2
+            .cancel_turn(&sid2_for_cancel, CancelReason::UserRequested)
+            .await
+    });
+
+    // `cancel_turn` must wait while the failing `resolve_as` still owns `resolving == true`.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(60), &mut cancel_task2)
+            .await
+            .is_err(),
+        "cancel_turn returned before failing resolve_as completed deferred_finish"
+    );
+
+    res_release_tx.send(()).unwrap();
+    let resolve_err = tokio::time::timeout(Duration::from_secs(3), resolve_task)
+        .await
+        .expect("resolve_as hung")
+        .unwrap()
+        .expect_err("injected PermissionDenied must fail resolve_as");
+    assert!(resolve_err.contains("unauthorized caller"), "{resolve_err}");
+
+    let after_cancel2 = tokio::time::timeout(Duration::from_secs(3), cancel_task2)
+        .await
+        .expect("cancel_turn hung after resolve_as deferred_finish")
+        .unwrap()
+        .unwrap();
+    backend.set_before_commit(None);
+
+    assert_eq!(after_cancel2.status, SessionStatus::Interrupted);
+    assert_eq!(coord.inbox_broker().pending_count(), 0);
+    let dismissed2 = store.node_get(&inbox_id2).unwrap().unwrap();
+    assert_eq!(dismissed2.body["status"], "cancelled");
+    assert!(dismissed2.has_tag("status:cancelled"));
+    assert!(!dismissed2.tags.iter().any(|t| t.starts_with("attention:")));
+    assert_eq!(
+        handle2.wait().await.unwrap().status,
+        TurnCompletionStatus::Interrupted
+    );
+}

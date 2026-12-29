@@ -24,7 +24,17 @@ use crate::orm::{
     TableSchema, TableSpec, TypedEdge, TypedEdgeRecord, TypedNode, VersionedNode, VersionedRow,
 };
 use crate::pipeline::{CommitNormalizer, CommitValidator};
-use crate::policy::{validate_node_with_builtin_state, ProtectedWrites, PROTECTED_WRITES_PLUGIN};
+use crate::policy::{
+    closed_subscription, execute_scoped_active_nodes_page, execute_scoped_read,
+    filter_scoped_table_result, lookup_scoped_commit_dedupe, mint_child_scope_token,
+    mint_scope_token, parse_scope_descriptor, prepare_scoped_commit, prepare_scoped_table_query,
+    read_scope_descriptor_with, resolve_deleted_node_scope, scope_descriptor_node_id, scope_id_tag,
+    scope_policy_node_id, spawn_scoped_subscription, validate_node_with_builtin_state,
+    validate_scope_attenuation, validate_scope_id, verify_commit_result_in_scope,
+    verify_scope_token, verify_scope_token_live, ProtectedWrites, ScopeDescriptor, ScopeError,
+    ScopeReadAuthorizer, ScopeToken, ScopeTokenClaims, INITIAL_SCOPE_EPOCH,
+    PERMISSION_DENIED_PREFIX, PROTECTED_WRITES_PLUGIN, SCOPE_ID_FIELD,
+};
 use crate::pubsub::PublishHub;
 use crate::scratch::{ScratchCommitRequest, ScratchCommitResponse};
 use crate::tools::{StoreRouter, StoreSlot};
@@ -71,6 +81,7 @@ pub struct Store {
     plugin_opts: StorePluginOpts,
     sibling_name: Option<String>,
     default_commit_meta: Option<CommitMeta>,
+    scope_token: Option<ScopeToken>,
 }
 impl std::fmt::Debug for Store {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -159,6 +170,7 @@ impl Store {
             plugin_opts: StorePluginOpts::default(),
             sibling_name: None,
             default_commit_meta: None,
+            scope_token: None,
         }
     }
     /// Wraps `backend` with zero local hook engine (sync commits hit `backend.commit` directly).
@@ -173,6 +185,7 @@ impl Store {
             plugin_opts: StorePluginOpts::default(),
             sibling_name: None,
             default_commit_meta: None,
+            scope_token: None,
         }
     }
     pub fn with_hooks(mut self, hooks: Arc<StoreHooks>) -> Self {
@@ -428,7 +441,12 @@ impl Store {
     }
     pub fn scoped_state_fn(&self, actor_id: &str) -> StateFn {
         let actor = canonical_caller_principal(actor_id).unwrap_or_else(|_| actor_id.trim().to_string());
-        store_read_state_fn(Arc::clone(&self.backend), &actor)
+        let be = if self.scope_token.is_some() {
+            self.as_hooked_backend()
+        } else {
+            Arc::clone(&self.backend)
+        };
+        store_read_state_fn(be, &actor)
     }
     pub fn scoped_state_put_fn(&self, actor_id: &str) -> StatePutFn {
         let actor = canonical_caller_principal(actor_id).unwrap_or_else(|_| actor_id.trim().to_string());
@@ -453,6 +471,9 @@ impl Store {
         self.plugin_opts.watcher = Some(cfg);
         self
     }
+    /// Returns the raw underlying [`StoreBackend`], bypassing [`StoreHooks`],
+    /// [`ProtectedWrites`], and any bound [`ScopeToken`]. Use [`Self::as_hooked_backend`] when
+    /// callers must stay subject to hooks, policy, and scope-token enforcement.
     pub fn backend(&self) -> &Arc<dyn StoreBackend> {
         &self.backend
     }
@@ -472,6 +493,11 @@ impl Store {
         known_tables: &[TableSpec],
         req: &ScratchCommitRequest,
     ) -> Result<ScratchCommitResponse, String> {
+        if self.scope_token.is_some() {
+            return Err(format!(
+                "{PERMISSION_DENIED_PREFIX}simulate_scratch is unavailable on a scope-bound Store"
+            ));
+        }
         self.backend.simulate_scratch(known_tables, req)
     }
     pub fn simulate_scratch_empty(
@@ -486,6 +512,11 @@ impl Store {
         &self,
         req: crate::export::StoreExportRequest,
     ) -> Result<crate::export::StoreExportResult, String> {
+        if self.scope_token.is_some() {
+            return Err(format!(
+                "{PERMISSION_DENIED_PREFIX}export is unavailable on a scope-bound Store"
+            ));
+        }
         self.backend.export(req)
     }
     pub fn path(&self) -> Option<&Path> {
@@ -495,6 +526,11 @@ impl Store {
     /// directory, separate connection/WAL), or `Ok(None)` when the backend shares a single
     /// distributed or noop namespace.
     pub fn open_sibling(&self, filename: &str) -> Result<Option<Store>, String> {
+        if self.scope_token.is_some() {
+            return Err(format!(
+                "{PERMISSION_DENIED_PREFIX}open_sibling is unavailable on a scope-bound Store"
+            ));
+        }
         let clean = crate::backend::validate_sibling_filename(filename, None)?;
         if self.sibling_name.as_deref() == Some(clean.as_str()) {
             return Ok(Some(self.clone()));
@@ -512,6 +548,268 @@ impl Store {
         self.default_caller = c;
         self.explicit_caller = true;
         self
+    }
+    fn backend_store_uid(&self) -> Result<String, ScopeError> {
+        match self.backend.read(StoreRead::SyncMeta) {
+            Ok(StoreReadResult::SyncMeta(m)) => Ok(m.store_uid),
+            Ok(other) => Err(ScopeError::Backend(format!(
+                "unexpected SyncMeta result: {other:?}"
+            ))),
+            Err(e) => Err(ScopeError::Backend(e)),
+        }
+    }
+    /// Returns the verified [`ScopeToken`] bound to this [`Store`] handle, if any.
+    pub fn scope_token(&self) -> Option<&ScopeToken> {
+        self.scope_token.as_ref()
+    }
+    /// Verifies a signed `st1.<b64url>.<hex_mac>` [`ScopeToken`] against `secret`, this Store's
+    /// `store_uid`, the backend clock, and live per-scope epochs, returning a scope-bound handle.
+    ///
+    /// Re-binding an already scope-bound handle only accepts the identical token or a strictly
+    /// attenuated child token preserving all ancestor scope epochs.
+    pub fn with_signed_scope_token(
+        mut self,
+        secret: &[u8; 32],
+        raw_token: &str,
+    ) -> Result<Self, ScopeError> {
+        let store_uid = self.backend_store_uid()?;
+        let token = verify_scope_token(secret, &store_uid, raw_token, self.backend.now_ms())?;
+        if let Some(ref existing) = self.scope_token {
+            if existing != &token {
+                verify_scope_token_live(self.backend.as_ref(), existing)?;
+                let required_epochs =
+                    validate_scope_attenuation(existing.claims(), token.claims())?;
+                for (scope, min_ep) in required_epochs {
+                    if token.epoch_for(&scope).is_none_or(|ep| ep < min_ep) {
+                        return Err(ScopeError::AttenuationViolation(format!(
+                            "re-bound token must retain ancestor epoch >= {min_ep} for '{scope}'"
+                        )));
+                    }
+                }
+            }
+        }
+        verify_scope_token_live(self.backend.as_ref(), &token)?;
+        self.default_caller = Caller::raw(token.actor().to_string());
+        self.explicit_caller = true;
+        self.scope_token = Some(token);
+        Ok(self)
+    }
+    /// Re-verifies `token` against `secret`, this Store's `store_uid`, the backend clock, and live
+    /// per-scope epochs, returning a scope-bound handle.
+    pub fn with_scope_token(
+        self,
+        secret: &[u8; 32],
+        token: &ScopeToken,
+    ) -> Result<Self, ScopeError> {
+        let store_uid = self.backend_store_uid()?;
+        if token.store_uid() != store_uid {
+            return Err(ScopeError::StoreUidMismatch {
+                expected: store_uid,
+                got: token.store_uid().to_string(),
+            });
+        }
+        self.with_signed_scope_token(secret, token.as_str())
+    }
+    /// Returns a composable [`ScopeReadAuthorizer`] for this handle's bound [`ScopeToken`], if any.
+    pub fn scope_read_authorizer(&self) -> Option<ScopeReadAuthorizer> {
+        self.scope_token.as_ref().map(|token| {
+            let weak = Arc::downgrade(&self.backend);
+            ScopeReadAuthorizer::new(token.clone()).with_clock(Arc::new(move || {
+                weak.upgrade().map_or_else(epoch_now_ms, |b| b.now_ms())
+            }))
+        })
+    }
+    /// Mints a signed [`ScopeToken`] bound to this Store's `store_uid` and current live per-scope
+    /// epochs. When called on an already scope-bound handle, enforces strict child attenuation
+    /// against the bound token via [`mint_child_scope_token`].
+    pub fn mint_scope_token(
+        &self,
+        secret: &[u8; 32],
+        actor: &str,
+        read_scopes: std::collections::BTreeSet<String>,
+        write_scopes: std::collections::BTreeSet<String>,
+        expires_at_ms: i64,
+    ) -> Result<ScopeToken, ScopeError> {
+        if let Some(ref parent) = self.scope_token {
+            verify_scope_token_live(self.backend.as_ref(), parent)?;
+        }
+        let store_uid = self.backend_store_uid()?;
+        let token_id = crate::backend::generate_store_uid().map_err(ScopeError::Backend)?;
+        for scope in read_scopes.iter().chain(write_scopes.iter()) {
+            validate_scope_id(scope)?;
+        }
+        let mut claims = ScopeTokenClaims {
+            store_uid,
+            token_id,
+            actor: actor.to_string(),
+            read_scopes,
+            write_scopes,
+            epochs: BTreeMap::new(),
+            expires_at_ms,
+        };
+        if let Some(ref parent) = self.scope_token {
+            validate_scope_attenuation(parent.claims(), &claims)?;
+        }
+        let read: &crate::pipeline::StoreReadFn<'_> = &|r| self.backend.read(r);
+        for scope in claims.read_scopes.iter().chain(claims.write_scopes.iter()) {
+            if !claims.epochs.contains_key(scope) {
+                let ep = read_scope_descriptor_with(read, scope)?
+                    .map_or(INITIAL_SCOPE_EPOCH, |(d, _)| d.epoch);
+                claims.epochs.insert(scope.clone(), ep);
+            }
+        }
+        match &self.scope_token {
+            Some(parent) => {
+                mint_child_scope_token(secret, parent, &claims, self.backend.now_ms())
+            }
+            None => mint_scope_token(secret, &claims),
+        }
+    }
+    /// Creates an owner-protected [`ScopeDescriptor`] at `policy:scope:<scope_id>` starting at
+    /// [`INITIAL_SCOPE_EPOCH`] (`1`) using a create-if-absent CAS precondition.
+    pub fn create_scope(
+        &self,
+        caller: &Caller,
+        scope_id: &str,
+        owner: &str,
+    ) -> Result<ScopeDescriptor, CommitError> {
+        let clean = validate_scope_id(scope_id)?;
+        let nid = scope_descriptor_node_id(clean)?;
+        let stag = scope_id_tag(clean)?;
+        let desc = ScopeDescriptor {
+            scope_id: clean.to_string(),
+            epoch: INITIAL_SCOPE_EPOCH,
+            owner: owner.to_string(),
+        };
+        let body = serde_json::to_value(&desc)
+            .map_err(|e| CommitError::Validation(format!("encode scope descriptor: {e}")))?;
+        let desc = parse_scope_descriptor(clean, &body)?;
+        self.commit_as(
+            caller,
+            &[Precondition::NodeVersion {
+                id: nid.clone(),
+                expected: 0,
+            }],
+            &[CommitOp::PutNode {
+                id: Some(nid),
+                tags: vec!["policy".to_string(), stag],
+                owner: OMITTED_ACTOR.to_string(),
+                body,
+            }],
+        )?;
+        Ok(desc)
+    }
+    /// Reads the [`ScopeDescriptor`] for `scope_id` (returning `Ok(None)` when absent or outside
+    /// this handle's `read_scopes`, and failing closed on expired/revoked tokens).
+    pub fn get_scope(&self, scope_id: &str) -> Result<Option<ScopeDescriptor>, ScopeError> {
+        if let Some(ref token) = self.scope_token {
+            verify_scope_token_live(self.backend.as_ref(), token)?;
+        }
+        let read: &crate::pipeline::StoreReadFn<'_> = &|r| self.read(r);
+        Ok(read_scope_descriptor_with(read, scope_id)?.map(|(d, _)| d))
+    }
+    /// Atomically increments `scope_id`'s monotonic `epoch` (owner-only), immediately invalidating
+    /// every [`ScopeToken`] minted at the prior epoch.
+    pub fn bump_scope_epoch(
+        &self,
+        caller: &Caller,
+        scope_id: &str,
+    ) -> Result<ScopeDescriptor, CommitError> {
+        let clean = validate_scope_id(scope_id)?;
+        if let Some(ref token) = self.scope_token {
+            verify_scope_token_live(self.backend.as_ref(), token)?;
+            if !token.can_write(clean) {
+                return if token.can_read(clean) {
+                    Err(ScopeError::WriteDenied {
+                        scope_id: clean.to_string(),
+                    }
+                    .into())
+                } else {
+                    Err(ScopeError::Unavailable.into())
+                };
+            }
+        }
+        let read: &crate::pipeline::StoreReadFn<'_> = &|r| self.backend.read(r);
+        let Some((cur, ver)) = read_scope_descriptor_with(read, clean)? else {
+            return Err(CommitError::Validation(format!(
+                "scope '{clean}' does not exist"
+            )));
+        };
+        let next_epoch = cur.epoch.checked_add(1).ok_or_else(|| {
+            CommitError::Validation(format!("scope '{clean}' epoch overflow"))
+        })?;
+        let next = ScopeDescriptor {
+            scope_id: cur.scope_id,
+            epoch: next_epoch,
+            owner: cur.owner,
+        };
+        let body = serde_json::to_value(&next)
+            .map_err(|e| CommitError::Validation(format!("encode scope descriptor: {e}")))?;
+        let nid = scope_descriptor_node_id(clean)?;
+        let stag = scope_id_tag(clean)?;
+        self.commit_as(
+            caller,
+            &[Precondition::NodeVersion {
+                id: nid.clone(),
+                expected: ver,
+            }],
+            &[CommitOp::PutNode {
+                id: Some(nid),
+                tags: vec!["policy".to_string(), stag],
+                owner: OMITTED_ACTOR.to_string(),
+                body,
+            }],
+        )?;
+        Ok(next)
+    }
+    /// Stores an opaque, owner-protected package policy JSON node at
+    /// `policy:scope:<scope_id>:<key>` without parsing domain policy fields.
+    pub fn put_scope_policy(
+        &self,
+        caller: &Caller,
+        scope_id: &str,
+        key: &str,
+        body: Value,
+    ) -> Result<Node, CommitError> {
+        let nid = scope_policy_node_id(scope_id, key)?;
+        let stag = scope_id_tag(scope_id)?;
+        let res = self.commit_as(
+            caller,
+            &[],
+            &[CommitOp::PutNode {
+                id: Some(nid),
+                tags: vec!["policy".to_string(), stag],
+                owner: OMITTED_ACTOR.to_string(),
+                body,
+            }],
+        )?;
+        first_of(res.nodes, "node").map_err(CommitError::Backend)
+    }
+    /// Reads an opaque package policy node at `policy:scope:<scope_id>:<key>`.
+    pub fn get_scope_policy(&self, scope_id: &str, key: &str) -> Result<Option<Node>, String> {
+        let nid = scope_policy_node_id(scope_id, key).map_err(|e| e.to_string())?;
+        self.node_get(&nid)
+    }
+    /// Deletes an owner-protected package policy node at `policy:scope:<scope_id>:<key>`.
+    pub fn delete_scope_policy(
+        &self,
+        caller: &Caller,
+        scope_id: &str,
+        key: &str,
+    ) -> Result<bool, CommitError> {
+        let nid = scope_policy_node_id(scope_id, key)?;
+        let res = self.commit_as(
+            caller,
+            &[],
+            &[CommitOp::DeleteNode {
+                id: nid,
+                actor: OMITTED_ACTOR.to_string(),
+            }],
+        )?;
+        Ok(res
+            .events
+            .iter()
+            .any(|e| e.kind == crate::backend::StoreEventKind::NodeDeleted.as_str()))
     }
     pub fn with_protected_writes(mut self, mut policy: ProtectedWrites) -> Self {
         if let Some(ref existing) = self.hooks {
@@ -737,6 +1035,15 @@ impl Store {
             crate::backend::validate_client_op_id(client_op_id).map_err(CommitError::Validation)?;
         let stamped = stamp_ops_for_caller(&caller_canon, ops);
         let req_hash = crate::backend::compute_commit_request_hash(pre, &stamped, None);
+        if let Some(ref token) = self.scope_token {
+            return lookup_scoped_commit_dedupe(
+                self.backend.as_ref(),
+                token,
+                &caller_canon,
+                &op_id,
+                &req_hash,
+            );
+        }
         self.backend.lookup_commit_dedupe(&caller_canon, &op_id, &req_hash)
     }
     fn commit_direct(
@@ -747,6 +1054,24 @@ impl Store {
         meta: &CommitMeta,
     ) -> Result<CommitResult, CommitError> {
         if self.backend.is_remote_rpc() {
+            if let Some(ref token) = self.scope_token {
+                let (scoped_ops, extra_pre) = prepare_scoped_commit(
+                    self.backend.as_ref(),
+                    token,
+                    &caller.principal,
+                    pre,
+                    ops,
+                    meta.provenance,
+                )?;
+                let mut merged_pre = pre.to_vec();
+                crate::backend::extend_unique(&mut merged_pre, extra_pre);
+                return self.backend.commit_with_meta(
+                    &caller.principal,
+                    &merged_pre,
+                    &scoped_ops,
+                    meta,
+                );
+            }
             return self.backend.commit_with_meta(&caller.principal, pre, ops, meta);
         }
         let (caller_canon, stamped) = crate::backend::prepare_commit_caller_and_ops(
@@ -760,6 +1085,23 @@ impl Store {
         } else {
             None
         };
+        let (stamped, merged_pre_buf) = match &self.scope_token {
+            Some(token) => {
+                let (scoped_ops, extra_pre) = prepare_scoped_commit(
+                    self.backend.as_ref(),
+                    token,
+                    &caller_canon,
+                    pre,
+                    &stamped,
+                    meta.provenance,
+                )?;
+                let mut merged = pre.to_vec();
+                crate::backend::extend_unique(&mut merged, extra_pre);
+                (scoped_ops, Some(merged))
+            }
+            None => (stamped, None),
+        };
+        let eff_pre = merged_pre_buf.as_deref().unwrap_or(pre);
         let finalized: Vec<CommitOp> = stamped
             .into_iter()
             .map(|op| match op {
@@ -772,15 +1114,21 @@ impl Store {
             })
             .collect();
         if meta.client_op_id.is_some() {
-            if let Some(h) = pre_owner_hash {
+            let res = if let Some(h) = pre_owner_hash {
                 let mut m = meta.clone();
                 m.request_hash = Some(h);
-                self.backend.commit_with_meta(&caller_canon, pre, &finalized, &m)
+                self.backend.commit_with_meta(&caller_canon, eff_pre, &finalized, &m)?
             } else {
-                self.backend.commit_with_meta(&caller_canon, pre, &finalized, meta)
+                self.backend.commit_with_meta(&caller_canon, eff_pre, &finalized, meta)?
+            };
+            if res.deduped {
+                if let Some(ref token) = self.scope_token {
+                    verify_commit_result_in_scope(self.backend.as_ref(), token, &res)?;
+                }
             }
+            Ok(res)
         } else {
-            self.backend.commit_as_caller(&caller_canon, pre, &finalized, &meta.delegated_tags)
+            self.backend.commit_as_caller(&caller_canon, eff_pre, &finalized, &meta.delegated_tags)
         }
     }
     /// Primary asynchronous commit entry point (executes `store.commit.before`, atomic
@@ -832,6 +1180,9 @@ impl Store {
             Some(hooks) => {
                 let mut meta = current_commit_meta();
                 meta.apply_commit_meta(commit_meta);
+                if self.scope_token.is_some() {
+                    meta.scope_token = self.scope_token.clone();
+                }
                 hooks.commit_async(&self.backend, caller, preconditions, ops, meta).await
             }
             None => self.commit_direct(caller, preconditions, ops, &commit_meta),
@@ -883,7 +1234,14 @@ impl Store {
     ) -> Result<CommitResult, CommitError> {
         let meta = self.merge_default_meta(meta);
         match &self.hooks {
-            Some(hooks) => hooks.commit_sync(&self.backend, caller, preconditions, ops, meta),
+            Some(hooks) => hooks.commit_sync(
+                &self.backend,
+                caller,
+                preconditions,
+                ops,
+                meta,
+                self.scope_token.clone(),
+            ),
             None => self.commit_direct(caller, preconditions, ops, &meta),
         }
     }
@@ -906,12 +1264,33 @@ impl Store {
         self.commit_as(&caller, p, o)
     }
     pub fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
-        self.backend.read(req)
+        match &self.scope_token {
+            Some(token) => execute_scoped_read(self.backend.as_ref(), token, req),
+            None => self.backend.read(req),
+        }
     }
     pub fn subscribe(&self, hs: &[Handle]) -> Result<StoreSubscription, String> {
+        if let Some(ref token) = self.scope_token {
+            return spawn_scoped_subscription(
+                &self.backend,
+                token,
+                Some(hs),
+                None,
+                self.hooks.as_ref().map(|h| h.runtime_handle()),
+            );
+        }
         Ok(self.backend.subscribe(hs))
     }
     pub fn subscribe_all(&self) -> Result<StoreSubscription, String> {
+        if let Some(ref token) = self.scope_token {
+            return spawn_scoped_subscription(
+                &self.backend,
+                token,
+                None,
+                None,
+                self.hooks.as_ref().map(|h| h.runtime_handle()),
+            );
+        }
         Ok(self.backend.subscribe_all())
     }
     /// Subscribes with a validated server-side [`crate::pubsub::WatchFilter`] (prefix/tag
@@ -927,6 +1306,15 @@ impl Store {
                 Some(h) => self.subscribe(h),
                 None => self.subscribe_all(),
             };
+        }
+        if let Some(ref token) = self.scope_token {
+            return spawn_scoped_subscription(
+                &self.backend,
+                token,
+                hs,
+                Some(norm),
+                self.hooks.as_ref().map(|h| h.runtime_handle()),
+            );
         }
         Ok(self.backend.subscribe_filtered(hs, &norm))
     }
@@ -969,6 +1357,10 @@ impl Store {
     rd_fn!(Events, events_since(since_seq: u64, limit: Option<usize>) -> Vec<StoreEvent> => StoreRead::EventsSince { since_seq, limit });
     rd_fn!(Events, events_query(query: EventQuery) -> Vec<StoreEvent> => StoreRead::EventsQuery { query });
     pub fn events_page(&self, req: &EventsPageQuery) -> Result<EventsPageResult, String> {
+        if let Some(ref token) = self.scope_token {
+            verify_scope_token_live(self.backend.as_ref(), token).map_err(|e| e.to_string())?;
+            return crate::backend::default_query_events_page(self, req);
+        }
         self.backend.query_events_page(req)
     }
     rd_fn!(HeadSeq, head_seq() -> u64 => StoreRead::HeadSeq);
@@ -995,6 +1387,14 @@ impl Store {
         after_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<Node>, String> {
+        if let Some(ref token) = self.scope_token {
+            return execute_scoped_active_nodes_page(
+                self.backend.as_ref(),
+                token,
+                after_id,
+                limit,
+            );
+        }
         self.backend.active_nodes_page(after_id, limit)
     }
 
@@ -1092,12 +1492,20 @@ impl Store {
     }
 
     pub fn query_tagged_page(&self, req: &TaggedPageQuery) -> Result<TaggedPageResult, String> {
+        if let Some(ref token) = self.scope_token {
+            verify_scope_token_live(self.backend.as_ref(), token).map_err(|e| e.to_string())?;
+            return crate::backend::default_query_tagged_page(self, req);
+        }
         self.backend.query_tagged_page(req)
     }
     pub fn query_incoming_tree(
         &self,
         req: &IncomingTreeQuery,
     ) -> Result<IncomingTreeResult, String> {
+        if let Some(ref token) = self.scope_token {
+            verify_scope_token_live(self.backend.as_ref(), token).map_err(|e| e.to_string())?;
+            return crate::backend::default_query_incoming_tree(self, req);
+        }
         self.backend.query_incoming_tree(req)
     }
     /// Applies an RFC 7396 JSON Merge Patch to `id`'s body with optional `NodeVersion` CAS
@@ -1177,6 +1585,11 @@ impl Store {
     /// Atomically prunes `events` with `seq <= min(through_seq, head_seq)` and advances
     /// `events_floor_seq` in the same transaction.
     pub fn prune_events_through(&self, through_seq: u64) -> Result<u64, String> {
+        if self.scope_token.is_some() {
+            return Err(format!(
+                "{PERMISSION_DENIED_PREFIX}prune_events_through is unavailable on a scope-bound Store"
+            ));
+        }
         self.backend.prune_events_through(through_seq)
     }
     pub fn node_put(&self, c: &Caller, r: NodePutReq) -> Result<Node, String> {
@@ -1560,6 +1973,11 @@ impl Store {
     }
     /// Drops a non-core table (if it exists) without emitting store events.
     pub fn drop_table(&self, table: &str) -> Result<bool, String> {
+        if self.scope_token.is_some() {
+            return Err(format!(
+                "{PERMISSION_DENIED_PREFIX}drop_table is unavailable on a scope-bound Store"
+            ));
+        }
         self.backend.drop_table(table)
     }
     pub fn table_get<R: StoreRecord>(&self, pk: impl Into<SqlVal>) -> Result<Option<R>, String> {
@@ -1589,19 +2007,68 @@ impl Store {
             rd!(self, StoreRead::TableQuery { table: R::SCHEMA.name.into(), query }, TableRows)?;
         rows.iter().map(decode_versioned::<R>).collect()
     }
+    fn try_read_table_scoped(
+        &self,
+        schema: &TableSchema,
+        mut req: StoreRead,
+    ) -> Result<Option<StoreReadResult>, String> {
+        let Some(ref token) = self.scope_token else {
+            return self.backend.try_read_table(schema, req);
+        };
+        verify_scope_token_live(self.backend.as_ref(), token).map_err(|e| e.to_string())?;
+        let scope_col_ty = schema
+            .columns
+            .iter()
+            .find(|c| c.name == SCOPE_ID_FIELD)
+            .map(|c| c.ty);
+        let limit = match &mut req {
+            StoreRead::TableQuery { query, .. } => {
+                let Some(want) = prepare_scoped_table_query(token, query, scope_col_ty) else {
+                    return Ok(Some(StoreReadResult::TableRows(Vec::new())));
+                };
+                Some(want)
+            }
+            _ => None,
+        };
+        Ok(self
+            .backend
+            .try_read_table(schema, req)?
+            .map(|res| filter_scoped_table_result(token, res, limit)))
+    }
+
     /// Non-DDL read against an owned [`TableSpec`] (returns `Ok(None)` if the table does not
     /// exist on the backend yet, without creating or registering it).
     pub fn try_read_table_spec(
         &self,
         spec: &TableSpec,
-        req: StoreRead,
+        mut req: StoreRead,
     ) -> Result<Option<StoreReadResult>, String> {
-        self.backend.try_read_table_spec(spec, req)
+        let Some(ref token) = self.scope_token else {
+            return self.backend.try_read_table_spec(spec, req);
+        };
+        verify_scope_token_live(self.backend.as_ref(), token).map_err(|e| e.to_string())?;
+        let scope_col_ty = spec.find_col(SCOPE_ID_FIELD).map(|c| c.ty);
+        let limit = match &mut req {
+            StoreRead::TableQuery { query, .. } => {
+                let Some(want) = prepare_scoped_table_query(token, query, scope_col_ty) else {
+                    return Ok(Some(StoreReadResult::TableRows(Vec::new())));
+                };
+                Some(want)
+            }
+            _ => None,
+        };
+        Ok(self
+            .backend
+            .try_read_table_spec(spec, req)?
+            .map(|res| filter_scoped_table_result(token, res, limit)))
     }
 
     /// Non-DDL, zero-row-scan read of monotonic mutation revisions for up to
     /// [`crate::MAX_SNAPSHOT_READS`] dynamic ORM tables (`Ok(None)` when unsupported).
     pub fn table_revs(&self, tables: &[String]) -> Result<Option<BTreeMap<String, u64>>, String> {
+        if let Some(ref token) = self.scope_token {
+            verify_scope_token_live(self.backend.as_ref(), token).map_err(|e| e.to_string())?;
+        }
         self.backend.table_revs(tables)
     }
 
@@ -1616,7 +2083,7 @@ impl Store {
         pk: impl Into<SqlVal>,
     ) -> Result<Option<VersionedRow<R>>, String> {
         let req = StoreRead::TableGet { table: R::SCHEMA.name.into(), pk: pk.into() };
-        match self.backend.try_read_table(&R::SCHEMA, req)? {
+        match self.try_read_table_scoped(&R::SCHEMA, req)? {
             Some(StoreReadResult::TableRow(row)) => {
                 row.map(|r| decode_versioned::<R>(&r)).transpose()
             }
@@ -1632,7 +2099,7 @@ impl Store {
         query: TableQuery,
     ) -> Result<Vec<VersionedRow<R>>, String> {
         let req = StoreRead::TableQuery { table: R::SCHEMA.name.into(), query };
-        match self.backend.try_read_table(&R::SCHEMA, req)? {
+        match self.try_read_table_scoped(&R::SCHEMA, req)? {
             Some(StoreReadResult::TableRows(rows)) => {
                 rows.iter().map(decode_versioned::<R>).collect()
             }
@@ -1655,6 +2122,11 @@ impl Store {
     /// Executes a domain-free file action (`Write`/`Read`/`Delete`/`Exists`) on a validated
     /// store-relative path inside the backend's state directory.
     pub fn file_action(&self, path: &str, action: StoreFileAction) -> Result<StoreFileResult, String> {
+        if self.scope_token.is_some() {
+            return Err(format!(
+                "{PERMISSION_DENIED_PREFIX}file_action is unavailable on a scope-bound Store"
+            ));
+        }
         impromptu_core::state::StoreBackendExt::checked_file_action(
             self.backend.as_ref(),
             path,
@@ -1861,7 +2333,7 @@ impl Store {
         table: &str,
         pk: impl Into<SqlVal>,
     ) -> Result<Option<RowData>, String> {
-        match self.backend.read(StoreRead::TableGet { table: table.into(), pk: pk.into() }) {
+        match self.read(StoreRead::TableGet { table: table.into(), pk: pk.into() }) {
             Ok(StoreReadResult::TableRow(r)) => Ok(r),
             Ok(_) => Err("unexpected result".into()),
             Err(e) if is_unregistered_table_err(&e) => Ok(None),
@@ -1869,7 +2341,7 @@ impl Store {
         }
     }
     pub fn raw_table_query(&self, table: &str, query: TableQuery) -> Result<Vec<RowData>, String> {
-        match self.backend.read(StoreRead::TableQuery { table: table.into(), query }) {
+        match self.read(StoreRead::TableQuery { table: table.into(), query }) {
             Ok(StoreReadResult::TableRows(rs)) => Ok(rs),
             Ok(_) => Err("unexpected result".into()),
             Err(e) if is_unregistered_table_err(&e) => Ok(Vec::new()),
@@ -2457,6 +2929,15 @@ impl StoreBackend for Store {
         client_op_id: &str,
         request_hash: &str,
     ) -> Result<Option<CommitResult>, CommitError> {
+        if let Some(ref token) = self.scope_token {
+            return lookup_scoped_commit_dedupe(
+                self.backend.as_ref(),
+                token,
+                caller,
+                client_op_id,
+                request_hash,
+            );
+        }
         self.backend.lookup_commit_dedupe(caller, client_op_id, request_hash)
     }
 
@@ -2508,7 +2989,7 @@ impl StoreBackend for Store {
     }
 
     fn prune_events_through(&self, through_seq: u64) -> Result<u64, String> {
-        self.backend.prune_events_through(through_seq)
+        Store::prune_events_through(self, through_seq)
     }
 
     fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
@@ -2516,19 +2997,19 @@ impl StoreBackend for Store {
     }
 
     fn active_nodes_page(&self, after_id: Option<&str>, limit: usize) -> Result<Vec<Node>, String> {
-        self.backend.active_nodes_page(after_id, limit)
+        Store::active_nodes_page(self, after_id, limit)
     }
 
     fn query_tagged_page(&self, req: &TaggedPageQuery) -> Result<TaggedPageResult, String> {
-        self.backend.query_tagged_page(req)
+        Store::query_tagged_page(self, req)
     }
 
     fn query_incoming_tree(&self, req: &IncomingTreeQuery) -> Result<IncomingTreeResult, String> {
-        self.backend.query_incoming_tree(req)
+        Store::query_incoming_tree(self, req)
     }
 
     fn query_events_page(&self, req: &EventsPageQuery) -> Result<EventsPageResult, String> {
-        self.backend.query_events_page(req)
+        Store::events_page(self, req)
     }
 
     fn try_read_table(
@@ -2536,7 +3017,7 @@ impl StoreBackend for Store {
         schema: &TableSchema,
         req: StoreRead,
     ) -> Result<Option<StoreReadResult>, String> {
-        self.backend.try_read_table(schema, req)
+        self.try_read_table_scoped(schema, req)
     }
 
     fn try_read_table_spec(
@@ -2544,19 +3025,19 @@ impl StoreBackend for Store {
         spec: &TableSpec,
         req: StoreRead,
     ) -> Result<Option<StoreReadResult>, String> {
-        self.backend.try_read_table_spec(spec, req)
+        Store::try_read_table_spec(self, spec, req)
     }
 
     fn table_revs(&self, tables: &[String]) -> Result<Option<BTreeMap<String, u64>>, String> {
-        self.backend.table_revs(tables)
+        Store::table_revs(self, tables)
     }
 
     fn subscribe(&self, handles: &[Handle]) -> StoreSubscription {
-        self.backend.subscribe(handles)
+        Store::subscribe(self, handles).unwrap_or_else(|_| closed_subscription())
     }
 
     fn subscribe_all(&self) -> StoreSubscription {
-        self.backend.subscribe_all()
+        Store::subscribe_all(self).unwrap_or_else(|_| closed_subscription())
     }
 
     fn subscribe_filtered(
@@ -2564,11 +3045,26 @@ impl StoreBackend for Store {
         handles: Option<&[Handle]>,
         filter: &crate::pubsub::WatchFilter,
     ) -> StoreSubscription {
-        self.backend.subscribe_filtered(handles, filter)
+        if self.scope_token.is_none() {
+            return self.backend.subscribe_filtered(handles, filter);
+        }
+        Store::subscribe_filtered(self, handles, filter).unwrap_or_else(|_| closed_subscription())
     }
 
     fn deleted_node_tags(&self, id: &str) -> Option<Vec<String>> {
-        self.backend.deleted_node_tags(id)
+        let Some(ref token) = self.scope_token else {
+            return self.backend.deleted_node_tags(id);
+        };
+        verify_scope_token_live(self.backend.as_ref(), token).ok()?;
+        if let Some(parsed) = crate::policy::parse_scope_policy_node_id(id) {
+            let r = parsed.ok()?;
+            if !token.can_read(r.scope_id()) {
+                return None;
+            }
+        }
+        let tags = self.backend.deleted_node_tags(id)?;
+        let eff = resolve_deleted_node_scope(id, &tags).ok()?;
+        token.can_read(&eff).then_some(tags)
     }
 
     fn isolate_edge_kind(&self, kind: &str) {
@@ -2617,7 +3113,7 @@ impl StoreBackend for Store {
         known_tables: &[TableSpec],
         req: &ScratchCommitRequest,
     ) -> Result<ScratchCommitResponse, String> {
-        self.backend.simulate_scratch(known_tables, req)
+        Store::simulate_scratch(self, known_tables, req)
     }
 
     fn simulate_scratch_empty(
@@ -2644,7 +3140,7 @@ impl StoreBackend for Store {
         &self,
         req: crate::export::StoreExportRequest,
     ) -> Result<crate::export::StoreExportResult, String> {
-        self.backend.export(req)
+        Store::export(self, req)
     }
 
     fn cancel_reconnect(&self) {

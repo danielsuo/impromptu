@@ -40,6 +40,7 @@ import {
   acquireSwarmBus,
   branchReturns,
   lazyQueryNodes,
+  hasNonActorTag,
   queryActors,
   queryNodes,
   retainAckedSend,
@@ -1341,7 +1342,7 @@ const clipOneLine = (raw: string, max: number): string => {
 };
 const joinDot = (...parts: string[]): string => parts.filter(Boolean).join(' \u00b7 ');
 function readAgentOmni(node: NodeRecord, tags: readonly string[], body: Record<string, unknown> | null, withMeta: boolean) {
-  if (!tags.includes('agent') || tags.includes('human') || node.id.startsWith('human:')) return null;
+  if (!tags.includes('agent') || tags.includes('human') || node.id.startsWith('human:') || hasNonActorTag(tags)) return null;
   const name = stripAgentPrincipal(node.id || strOf(body, 'name'));
   if (!name) return null;
   const role = strOf(body, 'role') || strOf(recOf(body?.['spec']), 'role') || tags.find((t) => t.startsWith('role:'))?.slice(5) || '';
@@ -1410,7 +1411,7 @@ export function createSwarmStoreOmnibox(
       kind,
       item: { id, ...rest, updatedMs, onSelect: () => { opts.navigate?.(target); } },
     });
-    if (tags.includes('agent') && !tags.includes('human') && !node.id.startsWith('human:')) {
+    if (tags.includes('agent') && !tags.includes('human') && !node.id.startsWith('human:') && !hasNonActorTag(tags)) {
       const ag = readAgentOmni(node, tags, body, false);
       return ag ? mk('agent', { ...ag.fields, scoreBoost: ag.live ? 40 : 15 }, ag.target) : null;
     }

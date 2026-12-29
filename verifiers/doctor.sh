@@ -2571,6 +2571,16 @@ if not ui_only:
 # Shared constants/lists referenced by both #10 (UI) and #11-#14 (kept outside
 # `@doctor-section:ui-*` markers so DOCTOR_RUN_UI=0 skips UI checks cleanly).
 plugin_ui_dirs = sorted(p for p in plugins_dir.glob("*/ui") if p.is_dir()) if (run_ui and plugins_dir.is_dir()) else []
+def _is_codegen_only_pkg_ui(pui: Path) -> bool:
+    """True only for a v2 package `ui/` holding solely `imp pkg codegen`'s `types.gen.d.ts`."""
+    dts = pui / "types.gen.d.ts"
+    return (
+        (pui.parent / "package.toml").is_file()
+        and not (pui.parent / "plugin.toml").is_file()
+        and dts.is_file()
+        and not dts.is_symlink()
+        and [e.name for e in pui.iterdir()] == ["types.gen.d.ts"]
+    )
 _mobile_guard_tops = (core_dir, imp_dir, plugins_dir, ui_dir)
 _mobile_guard_fe_files: list[tuple[Path, str]] = []
 FORBIDDEN_NPM_FILES = frozenset({
@@ -5010,7 +5020,7 @@ else:
         if sdir.is_dir() and f"ui/{sub}/" not in fmap_txt:
             add_finding("feature-map-sync", "packages/flywheel/skills/flywheel/references/ui-feature-map.md", f"missing inventory coverage for `ui/{sub}/`")
     for plug_ui in sorted(plugins_dir.glob("*/ui")):
-        if plug_ui.is_dir():
+        if plug_ui.is_dir() and not _is_codegen_only_pkg_ui(plug_ui):
             plug_ui_rel = plug_ui.relative_to(root).as_posix() + "/"
             if plug_ui_rel not in fmap_txt:
                 add_finding("feature-map-sync", "packages/flywheel/skills/flywheel/references/ui-feature-map.md", f"missing plugin UI coverage for `{plug_ui_rel}`")
@@ -6512,6 +6522,8 @@ if core_sub_dir.is_dir():
             if not tp.is_file():
                 add_finding("ui-cdp-coverage-and-guard", f"ui/tests/{tname}", f"mapped CDP test for `ui/core/{mod}` does not exist")
 for pui in plugin_ui_dirs:
+    if _is_codegen_only_pkg_ui(pui):
+        continue
     cdp_suites = sorted((pui / "tests").glob("*_cdp.test.ts")) if (pui / "tests").is_dir() else []
     if not cdp_suites:
         add_finding("ui-cdp-coverage-and-guard", pui.relative_to(root).as_posix(), f"plugin UI `{pui.relative_to(root).as_posix()}` has no `tests/*_cdp.test.ts` headless Chrome suite")
@@ -8258,8 +8270,9 @@ if not ui_only:
         "IMP_AGENT_ID", "IMP_CONFIG_PATH", "IMP_DIE_WITH_PARENT",
         "IMP_FS_HOT_RELOAD", "IMP_FS_WATCH_PATHS", "IMP_HEADLESS", "IMP_PARENT_AGENT_ID",
         "IMP_PRINCIPAL", "IMP_REPO_ROOT", "IMP_SESSION_ID", "IMP_SPAWN_DEPTH", "IMP_STATE_DIR",
-        "IMP_STORE_ADMIN_TOKEN", "IMP_STORE_AUTH_TOKEN", "IMP_STORE_PATH", "IMP_STORE_SOCKET",
-        "IMP_STORE_TARGET", "IMP_TAPE_MODEL", "IMP_UI_ASSETS_ROOT", "IMP_UI_AUTH_TOKEN",
+        "IMP_STORE_ADMIN_TOKEN", "IMP_STORE_AUTH_TOKEN", "IMP_STORE_PATH", "IMP_STORE_SCOPE_TOKEN",
+        "IMP_STORE_SOCKET", "IMP_STORE_TARGET", "IMP_TAPE_MODEL", "IMP_UI_ASSETS_ROOT",
+        "IMP_UI_AUTH_TOKEN",
     })
     env_var_crates: dict[str, set[str]] = {}
     crate_scan_dirs = [
@@ -10105,6 +10118,7 @@ if not ui_only:
         r"^push-relay/README\.md$",
         r"^deploy/cloud/(?:README|gcp/cloudshell-tutorial)\.md$",
         r"^packages/[a-z0-9_-]+/(?:README|SPEC)\.md$",
+        r"^packages/[a-z0-9_-]+/protocol/PROTOCOL\.md$",
         r"^packages/[a-z0-9_-]+/ui/README\.md$",
         r"^ui/(?:components|core|theme|gallery|embedded_assets)/README\.md$",
         r"^imp/tests/common/README\.md$",
@@ -10410,10 +10424,11 @@ if not ui_only:
     # +1 audited pure-Rust image crate (png/jpeg/gif/webp, zero C FFI) for bounded blob thumbnails.
     # +2 audited async WebSocket crates (tokio-tungstenite, futures-util) for packages/computer CDP.
     # +2 audited pure-Rust RustCrypto crates (aes-gcm, p256) for RFC 8291/8292 Web Push & RFC 9180 HPKE.
-    MAX_WORKSPACE_EXTERNAL_CRATES = 51
+    # +1 audited pure-Rust chrono-tz crate (IANA timezone DB, zero C FFI) for packages/cron DST-safe schedules.
+    MAX_WORKSPACE_EXTERNAL_CRATES = 52
     AUDITED_WORKSPACE_EXTERNAL_CRATES = frozenset({
         "aes-gcm", "arc-swap", "async-trait", "axum", "base64", "boa_engine",
-        "chacha20poly1305", "chrono", "clap", "dirs", "flate2", "futures-util",
+        "chacha20poly1305", "chrono", "chrono-tz", "clap", "dirs", "flate2", "futures-util",
         "globset", "grep-matcher", "grep-regex", "grep-searcher", "hex", "hkdf",
         "hmac", "ignore", "image", "infer", "json5", "nix", "notify", "p256",
         "process-wrap", "pulldown-cmark", "reqwest", "rusqlite", "rustls",
@@ -17280,7 +17295,7 @@ if not ui_only:
 # 14c: boundary-waiting-tag-literal & test-current-exe-parent-lookup
 # (shift-left OSS/Cargo-1.101 guards; full mode, hard-fail under STRICT_ARCH=0).
 # - boundary-waiting-tag-literal mirrors
-#   packages/swarm/tests/waiting_test.rs::pulse_collect_waiting_hook_and_manifest_contract_cleanliness
+#   packages/swarm/tests/waiting_test.rs::waiting_manifest_contract_cleanliness
 #   (which hermetic build sandboxes skip when sibling plugin trees are absent).
 # - test-current-exe-parent-lookup rejects 2-level current_exe() parent lookups
 #   in OSS Rust tests unless backed by a same-crate Cargo.toml [[bin]]

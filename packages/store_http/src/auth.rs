@@ -12,6 +12,10 @@ pub use crate::invites::{ensure_auth_dir_and_instance_id, validate_auth_dir_outs
 use crate::scoped_tokens::{
     check_store_uid_header, node_has_revocation_tag, read_live_node, TokenAccessMode,
 };
+use crate::scopes::{
+    extract_scope_token_header, is_scope_bound_route_allowed, scope_token_auth_ceiling,
+    scope_token_viewer_tag,
+};
 use crate::server::{run_blocking, AppState};
 use crate::tailscale::TailscaleUnixPeerCred;
 use async_trait::async_trait;
@@ -32,7 +36,8 @@ use impromptu_store::policy::{
     is_multi_user_meta_body, owned_agent_namespace_owner, STORE_META_NODE_ID,
 };
 use impromptu_store::{
-    generate_store_secret, verify_store_auth_token, ClockFn, ReadAuthorizer, StoreSessionAuth,
+    generate_store_secret, verify_store_auth_token, ClockFn, ReadAuthContext, ReadAuthorizer, Store,
+    StoreSessionAuth, SCOPE_TOKEN_PREFIX,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -60,7 +65,7 @@ pub const PRINCIPAL_HEADER: &str = "x-impromptu-principal";
 const BEARER_DIGEST_DOMAIN: &[u8] = b"imp-store-http-bearer-v1\0";
 const SESSION_DIGEST_DOMAIN: &[u8] = b"imp-store-http-session-v1\0";
 const CORS_ALLOW_METHODS: &str = "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS";
-const CORS_ALLOW_HEADERS: &str = "authorization, content-type, accept, cache-control, last-event-id, idempotency-key, if-none-match, x-impromptu-principal, x-imp-protocol-version, x-imp-turn-token, x-imp-store-uid, x-imp-directive-token";
+const CORS_ALLOW_HEADERS: &str = "authorization, content-type, accept, cache-control, last-event-id, idempotency-key, if-none-match, x-impromptu-principal, x-impromptu-scope-token, x-imp-protocol-version, x-imp-turn-token, x-imp-store-uid, x-imp-directive-token";
 const CORS_EXPOSE_HEADERS: &str = "etag, x-imp-protocol-version, x-imp-rev-epoch, x-imp-store-uid, x-imp-store-schema-version, x-imp-store-floor-seq, x-imp-store-seq, retry-after";
 const CORS_MAX_AGE: &str = "600";
 
@@ -291,6 +296,9 @@ pub struct AuthenticatedIdentity {
     pub(crate) is_scoped_token: bool,
     /// Optional explicit access mode (`ro` / `rw`) from a scoped token.
     pub(crate) token_mode: Option<TokenAccessMode>,
+    /// True when authenticated solely by a signed `st1.*` `ScopeToken` (no
+    /// underlying `AuthBackend` session to poll on SSE).
+    pub(crate) from_scope_token_only: bool,
 }
 
 impl AuthenticatedIdentity {
@@ -310,6 +318,7 @@ impl AuthenticatedIdentity {
             pinned_store_uid: None,
             is_scoped_token: false,
             token_mode: None,
+            from_scope_token_only: false,
         }
     }
 
@@ -727,6 +736,7 @@ impl AuthBackend for DigestTokenAuthBackend {
             pinned_store_uid: None,
             is_scoped_token: false,
             token_mode: None,
+            from_scope_token_only: false,
         })
     }
 
@@ -761,6 +771,10 @@ impl AuthBackend for DigestTokenAuthBackend {
 pub(crate) struct AuthContext {
     pub(crate) identity: AuthenticatedIdentity,
     pub(crate) session: StoreSessionAuth,
+    /// Scope-bound [`Store`] handle produced by
+    /// [`Store::with_signed_scope_token`] when the request presented a signed
+    /// `st1.*` `ScopeToken`. `None` for unscoped requests.
+    pub(crate) scoped_store: Option<Store>,
 }
 
 impl AuthContext {
@@ -775,10 +789,34 @@ impl AuthContext {
     }
 
     pub(crate) fn require_owner(&self) -> Result<(), ApiError> {
-        if !self.identity.scope.is_owner() || !self.identity.principal.is_human() {
+        if self.scoped_store.is_some()
+            || !self.identity.scope.is_owner()
+            || !self.identity.principal.is_human()
+        {
             return Err(ApiError::forbidden());
         }
         Ok(())
+    }
+
+    pub(crate) fn require_unscoped(&self) -> Result<(), ApiError> {
+        if self.scoped_store.is_some() {
+            return Err(ApiError::forbidden_reason(
+                "route is unavailable with a scope token",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn store<'a>(&'a self, state: &'a AppState) -> &'a Store {
+        self.scoped_store.as_ref().unwrap_or(&state.store)
+    }
+
+    pub(crate) fn read_auth_ctx(&self) -> ReadAuthContext {
+        ReadAuthContext {
+            principal: self.identity.principal.as_str().to_string(),
+            is_human: self.identity.principal.is_human(),
+            multi_user: self.session.server().is_multi_user(),
+        }
     }
 }
 
@@ -1002,6 +1040,7 @@ fn has_query_token(query: Option<&str>) -> bool {
         key.eq_ignore_ascii_case("token")
             || key.eq_ignore_ascii_case("access_token")
             || key.eq_ignore_ascii_case("auth_token")
+            || key.eq_ignore_ascii_case("scope_token")
     })
 }
 
@@ -2025,6 +2064,35 @@ fn authenticate_proxy_header(
     Ok(identity)
 }
 
+async fn bind_scope_token_async(
+    state: &AppState,
+    raw_token: Zeroizing<String>,
+) -> Result<Store, ApiError> {
+    let store = state.store.clone();
+    let secret = Arc::clone(&state.scope_token_secret);
+    run_blocking(move || {
+        store
+            .with_signed_scope_token(&secret, raw_token.as_str())
+            .map_err(ApiError::from_scope_token_auth_error)
+    })
+    .await
+}
+
+fn identity_from_scope_token(scoped: &Store) -> Result<AuthenticatedIdentity, ApiError> {
+    let token = scoped.scope_token().ok_or_else(ApiError::internal)?;
+    let principal = Principal::parse(token.actor()).map_err(|_| ApiError::forbidden())?;
+    let mut id = AuthenticatedIdentity::new(
+        principal,
+        scope_token_auth_ceiling(token),
+        AuthTransport::Bearer,
+    );
+    id.expires_at_ms = Some(token.expires_at_ms());
+    id.pinned_store_uid = Some(token.store_uid().to_string());
+    id.from_scope_token_only = true;
+    append_viewer_acl_tag(&mut id, scope_token_viewer_tag(token));
+    Ok(id)
+}
+
 /// Fail-closed authentication, principal-binding, CSRF, and protocol-version
 /// middleware applied to every `/api/v1/*` and authenticated `/api/auth/*` route.
 pub(crate) async fn auth_middleware(
@@ -2051,6 +2119,11 @@ pub(crate) async fn auth_middleware(
         || has_named_cookie(req.headers(), HOST_DEVICE_COOKIE_NAME)
         || has_named_cookie(req.headers(), DEVICE_COOKIE_NAME);
 
+    let header_scope_token = match extract_scope_token_header(req.headers()) {
+        Ok(tok) => tok,
+        Err(e) => return e.into_response(),
+    };
+    let mut scoped_store: Option<Store> = None;
     let mut via_proxy_principal_hdr = false;
     let mut claimed_ts_cookies: Option<crate::device_auth::WebCookieBundle> = None;
     let mut identity = if has_explicit_cred {
@@ -2058,15 +2131,36 @@ pub(crate) async fn auth_middleware(
             Ok(c) => c,
             Err(e) => return e.into_response(),
         };
-        let expected_transport = credential.transport();
-        let id = match state.auth_backend.authenticate(&credential).await {
-            Ok(id) => id,
-            Err(e) => return e.into_api_error().into_response(),
-        };
-        if id.transport != expected_transport {
-            return ApiError::unauthorized("credential transport mismatch").into_response();
+        if matches!(&credential, AuthCredential::Bearer(tok) if tok.starts_with(SCOPE_TOKEN_PREFIX))
+        {
+            if let Some(ref hdr_tok) = header_scope_token {
+                if !ct_eq(credential.secret().as_bytes(), hdr_tok.as_bytes()) {
+                    return ApiError::forbidden_reason("conflicting scope tokens in headers")
+                        .into_response();
+                }
+            }
+            let raw = Zeroizing::new(credential.secret().to_string());
+            let bound = match bind_scope_token_async(&state, raw).await {
+                Ok(s) => s,
+                Err(e) => return e.into_response(),
+            };
+            let id = match identity_from_scope_token(&bound) {
+                Ok(id) => id,
+                Err(e) => return e.into_response(),
+            };
+            scoped_store = Some(bound);
+            id
+        } else {
+            let expected_transport = credential.transport();
+            let id = match state.auth_backend.authenticate(&credential).await {
+                Ok(id) => id,
+                Err(e) => return e.into_api_error().into_response(),
+            };
+            if id.transport != expected_transport {
+                return ApiError::unauthorized("credential transport mismatch").into_response();
+            }
+            id
         }
-        id
     } else if let Some(peer_cred) = req
         .extensions()
         .get::<ConnectInfo<TailscaleUnixPeerCred>>()
@@ -2111,6 +2205,17 @@ pub(crate) async fn auth_middleware(
             via_proxy_principal_hdr = true;
         }
         id
+    } else if let Some(ref hdr_tok) = header_scope_token {
+        let bound = match bind_scope_token_async(&state, hdr_tok.clone()).await {
+            Ok(s) => s,
+            Err(e) => return e.into_response(),
+        };
+        let id = match identity_from_scope_token(&bound) {
+            Ok(id) => id,
+            Err(e) => return e.into_response(),
+        };
+        scoped_store = Some(bound);
+        id
     } else {
         return ApiError::unauthorized("authentication required").into_response();
     };
@@ -2141,17 +2246,47 @@ pub(crate) async fn auth_middleware(
     }
 
     let store_clone = state.store.clone();
+    let scope_secret = Arc::clone(&state.scope_token_secret);
     let server_mu = state.server_auth.is_multi_user();
     let mut id_for_mu = identity.clone();
-    let pinned_uid = identity.pinned_store_uid.clone();
+    let mut bound_for_mu = scoped_store;
+    let pending_scope_hdr = if bound_for_mu.is_none() {
+        header_scope_token
+    } else {
+        None
+    };
     let headers_for_uid = req.headers().clone();
     let effective_mu = match run_blocking(move || {
+        if let Some(hdr_tok) = pending_scope_hdr {
+            let bound = store_clone
+                .clone()
+                .with_signed_scope_token(&scope_secret, hdr_tok.as_str())
+                .map_err(ApiError::from_scope_token_auth_error)?;
+            let tok = bound.scope_token().ok_or_else(ApiError::internal)?;
+            if tok.actor() != id_for_mu.principal.as_str() {
+                return Err(ApiError::forbidden_reason("scope token actor mismatch"));
+            }
+            if let Some(ref pinned) = id_for_mu.pinned_store_uid {
+                if !ct_eq(pinned.as_bytes(), tok.store_uid().as_bytes()) {
+                    return Err(ApiError::forbidden_reason("store_uid mismatch"));
+                }
+            }
+            id_for_mu.pinned_store_uid = Some(tok.store_uid().to_string());
+            id_for_mu.scope = min_auth_scope(id_for_mu.scope, scope_token_auth_ceiling(tok));
+            id_for_mu.expires_at_ms = Some(
+                id_for_mu
+                    .expires_at_ms
+                    .map_or(tok.expires_at_ms(), |e| e.min(tok.expires_at_ms())),
+            );
+            append_viewer_acl_tag(&mut id_for_mu, scope_token_viewer_tag(tok));
+            bound_for_mu = Some(bound);
+        }
         let live_uid = store_clone
             .sync_meta()
             .map_err(|_| ApiError::internal())?
             .store_uid;
         check_store_uid_header(&headers_for_uid, &live_uid)?;
-        if let Some(ref pinned) = pinned_uid {
+        if let Some(ref pinned) = id_for_mu.pinned_store_uid {
             if !ct_eq(pinned.as_bytes(), live_uid.as_bytes()) {
                 return Err(ApiError::forbidden_reason("store_uid mismatch"));
             }
@@ -2161,16 +2296,32 @@ pub(crate) async fn auth_middleware(
             server_mu,
             &mut id_for_mu,
         )?;
-        Ok((mu, id_for_mu))
+        if let Some(ref bound) = bound_for_mu {
+            let tok = bound.scope_token().ok_or_else(ApiError::internal)?;
+            id_for_mu.scope = min_auth_scope(id_for_mu.scope, scope_token_auth_ceiling(tok));
+            if let Some(reason) =
+                principal_node_revoked_reason(store_clone.backend().as_ref(), &id_for_mu.principal)?
+            {
+                return Err(ApiError::forbidden_reason(reason));
+            }
+        }
+        Ok((mu, id_for_mu, bound_for_mu))
     })
     .await
     {
-        Ok((mu, updated)) => {
+        Ok((mu, updated, bound)) => {
             identity = updated;
+            scoped_store = bound;
             mu
         }
         Err(e) => return e.into_response(),
     };
+
+    let is_scope_bound = scoped_store.is_some();
+    if is_scope_bound && !is_scope_bound_route_allowed(req.method(), req.uri().path()) {
+        return ApiError::forbidden_reason("route is unavailable with a scope token")
+            .into_response();
+    }
 
     if let (true, Some(device_id), Some(dev_store)) = (
         identity.from_device_auth,
@@ -2194,10 +2345,15 @@ pub(crate) async fn auth_middleware(
         Err(_) => return ApiError::forbidden().into_response(),
     };
 
-    req.extensions_mut()
-        .insert(AuthContext { identity, session });
+    req.extensions_mut().insert(AuthContext {
+        identity,
+        session,
+        scoped_store,
+    });
     let mut resp = next.run(req).await;
-    if let Some(bundle) = claimed_ts_cookies.filter(|_| resp.status().is_success()) {
+    if let Some(bundle) =
+        claimed_ts_cookies.filter(|_| !is_scope_bound && resp.status().is_success())
+    {
         resp.headers_mut().insert(
             header::REFERRER_POLICY,
             HeaderValue::from_static("no-referrer"),

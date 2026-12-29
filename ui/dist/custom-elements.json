@@ -2778,6 +2778,14 @@
         },
         {
           "kind": "js",
+          "name": "buildCanonicalDecisionRespondCommit",
+          "declaration": {
+            "name": "buildCanonicalDecisionRespondCommit",
+            "module": "ui/components/decision_card.js"
+          }
+        },
+        {
+          "kind": "js",
           "name": "buildDecisionSnoozePresets",
           "declaration": {
             "name": "buildDecisionSnoozePresets",
@@ -2818,6 +2826,14 @@
         },
         {
           "kind": "js",
+          "name": "isCanonicalDecisionStoreNode",
+          "declaration": {
+            "name": "isCanonicalDecisionStoreNode",
+            "module": "ui/components/decision_card.js"
+          }
+        },
+        {
+          "kind": "js",
           "name": "isDuplicateDecisionText",
           "declaration": {
             "name": "isDuplicateDecisionText",
@@ -2829,6 +2845,14 @@
           "name": "normalizeDecisionText",
           "declaration": {
             "name": "normalizeDecisionText",
+            "module": "ui/components/decision_card.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "parseCanonicalDecisionRespondPath",
+          "declaration": {
+            "name": "parseCanonicalDecisionRespondPath",
             "module": "ui/components/decision_card.js"
           }
         },

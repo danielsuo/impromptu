@@ -34,7 +34,7 @@ state = "none"
 
 [capabilities]
 allow = ["events.blocking", "events.observe", "events.emit", "tools", "tables", "graph.read", "graph.write"]
-emit_allow = ["cron._fire"]
+emit_allow = ["cron._fire", "cron.tick", "cron.signal"]
 read_tables = ["store_members"]
 
 [[groups]]
@@ -79,7 +79,7 @@ default = ""
 
 [tools.parameters.properties.source_kind]
 type = ["string", "null"]
-enum = ["schedule", "webhook", "queue", "websocket", "mail", "cdc", "signal"]
+enum = ["schedule", "webhook", "queue", "websocket", "mail", "cdc", "signal", "quota_reset"]
 
 [tools.parameters.properties.source_config]
 type = "object"
@@ -98,6 +98,22 @@ default = 0
 
 [tools.parameters.properties.cron]
 type = ["string", "null"]
+
+[tools.parameters.properties.tz]
+type = ["string", "null"]
+
+[tools.parameters.properties.quiet_hours]
+type = ["object", "null"]
+required = ["start", "end"]
+additionalProperties = false
+
+[tools.parameters.properties.quiet_hours.properties]
+
+[tools.parameters.properties.quiet_hours.properties.start]
+type = "string"
+
+[tools.parameters.properties.quiet_hours.properties.end]
+type = "string"
 
 [tools.parameters.properties.prompt]
 type = ["string", "null"]
@@ -200,6 +216,9 @@ minimum = 1
 [tools.parameters.properties.auto_title]
 type = "boolean"
 default = false
+
+[tools.parameters.properties.emit_to_store]
+type = "boolean"
 
 [tools.parameters.properties.expected_version]
 type = ["integer", "null"]
@@ -332,7 +351,7 @@ type = ["string", "null"]
 
 [tools.parameters.properties.source_kind]
 type = ["string", "null"]
-enum = ["schedule", "webhook", "queue", "websocket", "mail", "cdc", "signal"]
+enum = ["schedule", "webhook", "queue", "websocket", "mail", "cdc", "signal", "quota_reset"]
 
 [tools.parameters.properties.status]
 type = ["string", "null"]

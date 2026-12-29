@@ -46,7 +46,11 @@ const SENSITIVE_ENV_SUFFIXES: &[&str] = &[
     "_BEARER",
 ];
 const SENSITIVE_ENV_PREFIXES: &[&str] = &["OPENAI_", "ANTHROPIC_", "GEMINI_", "AWS_", "CREDENTIAL"];
-const NON_PASSTHROUGH_ENV_EXACT: &[&str] = &["IMP_STORE_ADMIN_TOKEN", "IMP_STORE_AUTH_TOKEN"];
+const NON_PASSTHROUGH_ENV_EXACT: &[&str] = &[
+    "IMP_STORE_ADMIN_TOKEN",
+    "IMP_STORE_AUTH_TOKEN",
+    "IMP_STORE_SCOPE_TOKEN",
+];
 
 pub(crate) fn env_or_process(env: &BTreeMap<String, String>, key: &str) -> Option<String> {
     env.get(key).cloned().or_else(|| std::env::var(key).ok())
@@ -1016,8 +1020,17 @@ mod tests {
     #[test]
     fn shell_w4_env_scrub_non_passthrough_and_wildcards() {
         let all = vec!["*".to_string()];
+        let imp_glob = vec!["IMP_*".to_string()];
+        let explicit = vec!["IMP_STORE_SCOPE_TOKEN".to_string()];
         assert!(should_scrub_env_var("IMP_STORE_ADMIN_TOKEN", &all));
         assert!(should_scrub_env_var("IMP_STORE_AUTH_TOKEN", &all));
+        for pass in [&all, &imp_glob, &explicit] {
+            assert!(should_scrub_env_var("IMP_STORE_SCOPE_TOKEN", pass));
+            assert!(should_scrub_env_var("imp_store_scope_token", pass));
+        }
+        assert!(should_scrub_env_var("IMP_STORE_ADMIN_TOKEN", &imp_glob));
+        assert!(should_scrub_env_var("IMP_STORE_AUTH_TOKEN", &imp_glob));
+        assert!(!should_scrub_env_var("IMP_CUSTOM_TOKEN", &imp_glob));
         assert!(!should_scrub_env_var("OPENAI_API_KEY", &all));
         assert!(should_scrub_env_var("OPENAI_API_KEY", &[]));
         assert!(!should_scrub_env_var("OPENAI_API_KEY", &["OPENAI_*".to_string()]));

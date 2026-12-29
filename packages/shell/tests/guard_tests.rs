@@ -98,6 +98,10 @@ async fn shell_tools_scrubs_child_env_and_honors_passthrough_and_kill_guards() {
             "GEMINI_SHELL_TEST",
             "AWS_SHELL_TEST",
             "CUSTOM_ALLOW_KEY",
+            "IMP_TEST_ALLOW_TOKEN",
+            "IMP_STORE_ADMIN_TOKEN",
+            "IMP_STORE_AUTH_TOKEN",
+            "IMP_STORE_SCOPE_TOKEN",
             "SHELL_TEST_SAFE_VAR",
         ]);
         std::env::set_var("SHELL_TEST_API_KEY", "secret-api-key-val");
@@ -110,6 +114,10 @@ async fn shell_tools_scrubs_child_env_and_honors_passthrough_and_kill_guards() {
         std::env::set_var("GEMINI_SHELL_TEST", "gemini-test");
         std::env::set_var("AWS_SHELL_TEST", "aws-test");
         std::env::set_var("CUSTOM_ALLOW_KEY", "allowed-via-passthrough");
+        std::env::set_var("IMP_TEST_ALLOW_TOKEN", "allowed-imp-glob-val");
+        std::env::set_var("IMP_STORE_ADMIN_TOKEN", "never-leak-admin-val");
+        std::env::set_var("IMP_STORE_AUTH_TOKEN", "never-leak-auth-val");
+        std::env::set_var("IMP_STORE_SCOPE_TOKEN", "never-leak-scope-val");
         std::env::set_var("SHELL_TEST_SAFE_VAR", "safe-toolchain-val");
         (g, r)
     };
@@ -134,6 +142,10 @@ async fn shell_tools_scrubs_child_env_and_honors_passthrough_and_kill_guards() {
             "gemini-test",
             "aws-test",
             "allowed-via-passthrough",
+            "allowed-imp-glob-val",
+            "never-leak-admin-val",
+            "never-leak-auth-val",
+            "never-leak-scope-val",
         ],
     );
 
@@ -147,14 +159,47 @@ async fn shell_tools_scrubs_child_env_and_honors_passthrough_and_kill_guards() {
     has(
         &pass_out,
         &["CUSTOM_ALLOW_KEY=allowed-via-passthrough"],
-        &["sk-openai-test", "secret-token-val"],
+        &[
+            "sk-openai-test",
+            "secret-token-val",
+            "never-leak-admin-val",
+            "never-leak-auth-val",
+            "never-leak-scope-val",
+        ],
     );
+
+    // Wildcard and explicit passthrough must never leak store auth or scope tokens.
+    for (pattern, expected) in [
+        ("*", "CUSTOM_ALLOW_KEY=allowed-via-passthrough"),
+        ("IMP_*", "IMP_TEST_ALLOW_TOKEN=allowed-imp-glob-val"),
+        ("IMP_STORE_SCOPE_TOKEN", "SHELL_TEST_SAFE_VAR=safe-toolchain-val"),
+    ] {
+        let sh_wild = tb(
+            &Shell::default().with_env_passthrough([pattern]).tools(),
+            "run_shell_command",
+        );
+        let wild_out = ok(&sh_wild, json!({"command": "env"})).await;
+        has(
+            &wild_out,
+            &[expected],
+            &[
+                "IMP_STORE_ADMIN_TOKEN=",
+                "IMP_STORE_AUTH_TOKEN=",
+                "IMP_STORE_SCOPE_TOKEN=",
+                "never-leak-admin-val",
+                "never-leak-auth-val",
+                "never-leak-scope-val",
+            ],
+        );
+    }
 
     let tmp = tempfile::tempdir().unwrap();
     let cfg_p = tmp.path().join("tools.toml");
     std::fs::write(
         &cfg_p,
-        "[tools]\nenv_passthrough = [\"CUSTOM_ALLOW_KEY\"]\n",
+        "[tools]\nenv_passthrough = [\"CUSTOM_ALLOW_KEY\"]\n\
+         [[tools.tools]]\nname = \"inline_store_env\"\ndescription = \"inline\"\n\
+         cmd = \"printf 'INLINE=%s|%s|%s|%s' \\\"${CUSTOM_ALLOW_KEY:-}\\\" \\\"${IMP_STORE_ADMIN_TOKEN:-}\\\" \\\"${IMP_STORE_AUTH_TOKEN:-}\\\" \\\"${IMP_STORE_SCOPE_TOKEN:-}\\\"\"\n",
     )
     .unwrap();
     let rt = ShellRuntime::from_env_and_config(Some(&cfg_p), false);
@@ -169,6 +214,17 @@ async fn shell_tools_scrubs_child_env_and_honors_passthrough_and_kill_guards() {
     )
     .await;
     has(&out, &["allowed-via-passthrough"], &["sk-openai-test"]);
+    // Inline tools run with `scrub_passthrough = None` and must still drop all 3 store tokens.
+    let inline_out = ctx_shell_ok(&mut ctx, "inline_store_env", json!({})).await;
+    has(
+        &inline_out,
+        &["INLINE=allowed-via-passthrough|||"],
+        &[
+            "never-leak-admin-val",
+            "never-leak-auth-val",
+            "never-leak-scope-val",
+        ],
+    );
 
     let mut ctx_kill = safe_shell_ctx(&Shell::default().with_protected_pids([99998]));
     let self_pid = std::process::id();
@@ -220,4 +276,269 @@ fn shell_segment_wrapper_and_kill_guard_helpers() {
     assert!(guard_kill_command("kill -9 77665", &protected).is_err());
     assert!(guard_kill_command("kill -9 999991", &protected).is_ok());
     assert!(guard_kill_command("echo pkill -f ok", &protected).is_ok());
+}
+
+#[test]
+fn safe_shell_blocks_ansi_c_quoting_and_wrapper_bypasses() {
+    use impromptu_shell::SafeShell;
+
+    let allow_true_cargo = SafeShell::default().with_allow_prefixes(["true", "cargo"]);
+    let deny_echo_rm = SafeShell::default().with_deny_prefixes(["echo", "rm"]);
+
+    for evil in [
+        // ANSI-C `$'...'` quoting bypasses (including `\\'`, `$$` parity, `\$`, `\c`, and `$(...)`).
+        r"true $'a\''; echo pwned; true \'",
+        r"FOO=$'a\' cargo ' BAR=a\' echo pwned",
+        r"true $'a\\'; echo pwned",
+        r"true $'a\\'; echo pwned; true '",
+        r"true $'\c'; echo pwned",
+        r"true $'\c\\'; echo pwned",
+        r"true $$'a\'; echo pwned; true # '",
+        r"true $$$'a\''; echo pwned; true \'",
+        r"true \$'a\'; echo pwned; true # '",
+        r"true $(true $'a\''); echo pwned; true \'",
+        r"true $(true $'a\')'); echo pwned",
+        r#"true "$'$(rm -rf /)'""#,
+        r#"true $"$(rm -rf /)""#,
+        // Encoded command names via ANSI-C escapes, NUL truncation, and locale `$"..."`.
+        r"$'\x72\x6d' -rf /tmp/x",
+        r"$'\162\155' -rf /tmp/x",
+        r"$'\562\555' -rf /tmp/x",
+        r"$'\u0072\U0000006d' -rf /tmp/x",
+        r"$'rm\x00ignored' -rf /tmp/x",
+        r#"$"rm" -rf /tmp/x"#,
+        r"rm&>out",
+        // Unclosed ANSI-C and POSIX quotes fail closed for both allow and deny policies.
+        r"true $'abc",
+        r"true $'a\'",
+        r"true $'a\\\'",
+        r"true $'\c\'",
+        r"true 'a\''",
+        // Hardened wrapper-parser parity (migrated off `strip_cmd_wrappers`).
+        r#"FOO="a cargo b" echo pwned"#,
+        r#"FOO="$(true " cargo ")" rm -rf /tmp/x"#,
+        r"FOO=$(true a b) rm -rf /tmp/x",
+        r"env -S'echo\_pwned'",
+        r"env -iS'rm\_-rf\_/tmp/x'",
+        r"env --split=rm",
+        r"env $'-\x53rm'",
+        r"$'\x65nv' -S'rm'",
+        r"env --argv0=cargo rm",
+        // Minor deny-only wrapper edge cases.
+        "time FOO=1 rm",
+        "time -p FOO=1 rm",
+        "time -- FOO=1 rm",
+        "time -p -- FOO=1 rm",
+        "time ! FOO=1 rm",
+        "time time FOO=1 rm",
+        "time >out FOO=1 rm",
+        "env -u >out FOO rm",
+        "env -u > out FOO rm",
+        "env -u >out 2>err FOO rm",
+        "env -u FOO> out rm",
+        "env -u> out FOO> out2 rm",
+        "env -u >a> out FOO rm",
+        "sudo -u >out root rm",
+        "sudo -nu root rm",
+        "exec -la fake rm",
+        "timeout 5> out rm",
+        "timeout 5> out 1 rm",
+        "timeout -- 5> out rm",
+        "timeout -- 5> out 1 rm",
+        "timeout 5s> out rm",
+        "timeout .5> out rm",
+        "timeout '5'> out rm",
+        "timeout 5&> out rm",
+        "timeout 5s&> out rm",
+        "timeout -- 5s> out rm",
+        "timeout inf rm",
+        "timeout +1 rm",
+        "timeout -vk 1 2 rm",
+        "timeout -vk1 2 rm",
+        "timeout -vs TERM 2 rm",
+        "timeout -vsTERM 2 rm",
+        "timeout -fk 1 2 rm",
+        "timeout -vpk 1 2 rm",
+        "timeout -vk >out 1 >err 2 rm",
+        "timeout --kill 1 2 rm",
+        "timeout --sig TERM 2 rm",
+        "/usr/bin/time -vo /tmp/x rm",
+        "env -C/outside rm",
+        // Command/process substitutions with inner quotes must not mask trailing redirections.
+        r#"FOO="$(true '"')"> true echo pwned"#,
+        r#"FOO="`true '"'`"> true echo pwned"#,
+        r#"FOO="$(true '"')"> out rm -rf /tmp/x"#,
+        r#"FOO="`true '"'`"> out rm -rf /tmp/x"#,
+        r#"FOO="$(true '"')"< /dev/null echo pwned"#,
+        r#"FOO="`true '"'`"< /dev/null echo pwned"#,
+        "FOO=<(true a b) echo pwned",
+        "FOO=1<(true a b) echo pwned",
+        "FOO=1>(true a b) echo pwned",
+        "FOO=<(true a b)> out rm -rf /tmp/x",
+        "env -u <(true a b) rm",
+        // Compound bash array-assignment prefixes and subscripted assignments.
+        "FOO=(a cargo b) echo pwned",
+        "FOO+=(a cargo b) echo pwned",
+        "FOO=([0]=a cargo) echo pwned",
+        "FOO=(a cargo b)< /dev/null echo pwned",
+        r#"FOO=(a "$(true '"')")> true echo pwned"#,
+        "FOO=(a\ncargo\nb) echo pwned",
+        "FOO=(a # )\ncargo) echo pwned",
+        "time FOO=(a cargo b) echo pwned",
+        "FOO[0]=a echo pwned",
+        "FOO[0]=(a cargo b) echo pwned",
+        // `time` and `!` keywords with immediately attached redirections, plus `time (rm)`.
+        "time>out FOO=1 rm",
+        "time</dev/null FOO=1 echo pwned",
+        "time< /dev/null FOO=1 echo pwned",
+        "time -p</dev/null FOO=1 echo pwned",
+        "time --</dev/null FOO=1 echo pwned",
+        "time !</dev/null FOO=1 echo pwned",
+        "time !< /dev/null FOO=1 echo pwned",
+        "time (rm)",
+        // Line continuations splitting `$'`, `$(`, `$"`, `$$`, `<(`, keywords, or assignments.
+        "true $\\\n'a\\''; echo pwned; true \\'",
+        "true $\\\n\\\n'a\\''; echo pwned; true \\'",
+        "true $\\\n(echo pwned)",
+        "true \"$\\\n(echo pwned)\"",
+        "true $\\\n$'a\\'; echo pwned; true # '",
+        "$\\\n\"rm\" -rf /tmp/x",
+        "true <\\\n(rm -rf /tmp/x)",
+        "true # foo\\\necho pwned",
+        "true a\\\\\necho pwned",
+        "ti\\\nme FOO=1 rm",
+        "FO\\\nO=1 rm",
+        "true `true $\\\n'a\\''; echo pwned; true \\'`",
+        // Abbreviated `nice` GNU long options.
+        "nice --adj 5 rm",
+        "nice --a 5 rm",
+    ] {
+        assert!(
+            allow_true_cargo.would_refuse(evil).refused,
+            "SafeShell allow_prefixes must block: {evil}"
+        );
+        assert!(
+            deny_echo_rm.would_refuse(evil).refused,
+            "SafeShell deny_prefixes must block: {evil}"
+        );
+    }
+
+    // Allowlist-specific hardening (hijack env vars, path-qualified/bare wrappers, cargo/evil).
+    for evil in [
+        "PATH=/tmp/evil cargo test",
+        "time PATH=/tmp/evil cargo test",
+        r"env $'\x50ATH=/tmp/evil' cargo test",
+        r#"env "LD_PRELOAD=/tmp/x.so" cargo test"#,
+        "./env cargo test",
+        "/tmp/evil/timeout 5 cargo test",
+        "env",
+        "env FOO=1",
+        "time FOO=1",
+        "timeout 5",
+        "FOO=1>./out",
+        r#"FOO="$(true '"')">./out"#,
+        r#"FOO="`true '"'`">./out"#,
+        "FOO=(a b)>./out",
+        "PATH=(/tmp/evil) cargo test",
+        "FOO[0]=a cargo test",
+        "cargo/evil",
+    ] {
+        assert!(
+            allow_true_cargo.would_refuse(evil).refused,
+            "SafeShell allow_prefixes must block: {evil}"
+        );
+    }
+    assert!(
+        SafeShell::default()
+            .with_deny_prefixes(["env"])
+            .would_refuse("env")
+            .refused
+    );
+
+    // Valid POSIX single quotes, ANSI-C strings, and benign wrapper forms remain allowed.
+    let allow_echo_cargo = SafeShell::default()
+        .with_allow_prefixes(["echo", "cargo", "cat /work/proj"])
+        .with_deny_prefixes(["rm"]);
+    for good in [
+        r"echo $'hello\nworld'",
+        r"echo $'a\''",
+        r"echo $'a\\'",
+        r"echo $'a\\\''",
+        r"echo $'$(rm -rf /)'",
+        r"echo 'a\'",
+        r"echo 'a'\''b'",
+        r"echo $$'a\'",
+        r"echo $$$'a\''",
+        r"echo \$'a\'",
+        r#"echo "$'a\''""#,
+        r"echo $(echo $'a\')')",
+        r"FOO=$'a\'b' cargo test",
+        "FOO=1",
+        "time FOO=1 cargo test",
+        "time -p FOO=1 cargo test",
+        "timeout -vk 1 2 cargo test",
+        "timeout -vk1 2 cargo test",
+        "timeout --kill-after=1 2 cargo test",
+        "env -uSOME_VAR cargo test",
+        "cat /work/proj/file.txt",
+        "FOO=(a b)",
+        "FOO=(a b) cargo test",
+        "echo $'a\\\nb'",
+        "echo $\\\n$'a\\'",
+        "nice -n 5 cargo test",
+        "nice -n5 cargo test",
+        "nice -10 cargo test",
+        "nice -+5 cargo test",
+        "nice --5 cargo test",
+        "nice --adjustment=5 cargo test",
+    ] {
+        let res = allow_echo_cargo.would_refuse(good);
+        assert!(!res.refused, "expected '{good}' allowed, got: {:?}", res.reasons);
+    }
+
+    // Credential guard and workspace jail decode ANSI-C quotes, stay UTF-8-safe, and check `-C`.
+    let tmp = temp_tree(&[(".env", b"SECRET=1\n"), ("ok.txt", b"ok\n")]);
+    let root = tmp.path();
+    let jailed = SafeShell::in_dir(root).with_workspace_jail(true);
+    for evil in [
+        r"cat $'.env'",
+        r"cat $'\x2eenv'",
+        r"cat $'\056env'",
+        r"cat $'\u002eenv'",
+        r"cat $'.env\x00.example'",
+        r#"cat $".env""#,
+        r#"bash -c "cat $'\x2eenv'""#,
+        r"true $'a\''; cat .env; true \'",
+        r"cat $'/etc/passwd'",
+        r"cat $'\x2fetc/passwd'",
+        "env -C/outside pwd",
+        "env -iC/outside pwd",
+        "env -ivC/outside pwd",
+        "env -C.. pwd",
+        "env -C../outside pwd",
+        r"env -C$'\x2foutside' pwd",
+        r"env $'-C/outside' pwd",
+        "env --chdir=/outside pwd",
+        "env -C.ssh ls",
+        r#"bash -c "env -C/outside pwd""#,
+        r#"bash -c "env $'-C/outside' pwd""#,
+        "cat $\\\n'.env'",
+        "cat $\\\n'\\x2eenv'",
+        "env -C\\\n/outside pwd",
+    ] {
+        assert!(
+            jailed.would_refuse(evil).refused,
+            "jailed SafeShell must block: {evil}"
+        );
+    }
+    for good in [
+        "echo ${x:-café}",
+        r"echo $'hello\nworld'",
+        "env -C. pwd",
+        &format!("env -C{} pwd", root.display()),
+        "env -uC/outside pwd",
+    ] {
+        let res = jailed.would_refuse(good);
+        assert!(!res.refused, "expected '{good}' allowed, got: {:?}", res.reasons);
+    }
 }

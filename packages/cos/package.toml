@@ -1,0 +1,59 @@
+# First-party opt-in `packages/cos` v2 package (`specs/cos.md`).
+# Disabled by default; `[slots.protocol].coordinator` stays omitted because the
+# loop dispatcher receives an injected `StoreBackend` in-process when enabled.
+schema_version = 2
+name = "cos"
+version = "0.1.0"
+kind = "package"
+namespace = "cos"
+description = "Opt-in Chief of Staff protocol: cross-package event triggers, structured durable loops, commitments, and staged drafts."
+license = "Apache-2.0"
+min_imp_version = "0.0.1"
+default_enabled = false
+
+[provides]
+items = [
+  "protocol:cos@1",
+  "schema:cos.loop_def@1",
+  "schema:cos.trigger_def@1",
+  "schema:cos.loop_run@1",
+  "schema:cos.commitment@1",
+  "schema:cos.draft@1",
+  "schema:cos.event@1",
+]
+
+[[requires.entries]]
+target = "contract:store@1"
+optional = false
+for_slots = ["protocol"]
+
+[slots.ui]
+manifest = "ui/plugin.toml"
+protocol_refs = ["cos@1"]
+types_out = "ui/types.gen.d.ts"
+default_enabled = true
+requires_tier1_fallback = true
+
+[slots.protocol]
+instructions = "protocol/PROTOCOL.md"
+policy_overlay = "protocol/policy.overlay.json"
+owns_commands = ["cos.*"]
+protocol_version = 1
+default_enabled = true
+
+[[slots.state]]
+id = "schemas"
+schemas = [
+  "state/schemas/loop_def.schema.json",
+  "state/schemas/trigger_def.schema.json",
+  "state/schemas/loop_run.schema.json",
+  "state/schemas/commitment.schema.json",
+  "state/schemas/draft.schema.json",
+  "state/schemas/event.schema.json",
+]
+default_enabled = true
+
+[[slots.skill]]
+id = "cos"
+path = "skill/cos/SKILL.md"
+default_enabled = true

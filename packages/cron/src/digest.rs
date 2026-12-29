@@ -141,6 +141,18 @@ impl DigestBuffer {
         self.accept_direct_scoped("default", job, dedup_key, text)
     }
 
+    pub fn would_accept_direct_scoped(
+        &self,
+        tenant_id: &str,
+        job: &str,
+        dedup_key: &str,
+        text: &str,
+    ) -> bool {
+        let composite = format!("{tenant_id}\0{job}\0{dedup_key}");
+        let fp = fnv1a64(text.trim().as_bytes());
+        self.direct_fingerprints.get(&composite) != Some(&fp)
+    }
+
     pub fn accept_direct_scoped(
         &mut self,
         tenant_id: &str,

@@ -1,0 +1,820 @@
+// Fail-closed headless Chrome CDP suite for packages/cos/ui (5-band CoS Cockpit,
+// shared Listening pill, Scope filtering, policy:scope:<id>:cos pause indicator,
+// draft Approve/Edit/Reject + <imp-confirm-gate> + expected_payload_sha256,
+// ProofReceipt + UndoHint, 409 rollback, empty/offline states, light + dark + RTL).
+
+import assert from 'node:assert/strict';
+import { type ChildProcess, spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { type Server, createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { dirname, extname, join, resolve } from 'node:path';
+import { after, before, describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+import { type CdpClient, connectCdp, findChromeBin, pressKey, resolveTmpParent } from '../../../../ui/tests/craft_tier_a.ts';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = resolve(HERE, '../../../..');
+const REQUIRE_CDP = process.env['IMP_REQUIRE_CDP'] === '1';
+const CHROME = findChromeBin();
+const SHOT_DIR = process.env['COS_CDP_SHOT_DIR']?.trim() || '';
+
+const NOW = 1_700_000_000_000;
+const SHA_1 = '1'.repeat(64);
+const SHA_2 = '2'.repeat(64);
+const SHA_3 = '3'.repeat(64);
+
+const MIME: Record<string, string> = {
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.html': 'text/html; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+};
+
+const COMP_CSS = [
+  'badge', 'button', 'callout', 'chip', 'confirm_gate', 'dialog',
+  'icon', 'scroll', 'section', 'state_card', 'textarea', 'toast',
+];
+
+function buildHtml(): string {
+  const links = COMP_CSS.map((c) => `<link rel="stylesheet" href="/ui/components/${c}.css">`).join('\n');
+  return `<!doctype html>
+<html lang="en" data-theme="default" style="color-scheme: light;">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CoS Cockpit CDP</title>
+  <link rel="stylesheet" href="/ui/theme/index.css">
+  ${links}
+  <link rel="stylesheet" href="/cos/cos.css">
+  <style>
+    html, body, #app { margin: 0; inline-size: 100%; block-size: 100%; }
+  </style>
+  <script type="importmap">
+  {
+    "imports": {
+      "@imp/theme": "/ui/theme/index.js",
+      "@imp/core/": "/ui/core/",
+      "@imp/components/": "/ui/components/"
+    }
+  }
+  </script>
+</head>
+<body>
+  <div id="app"></div>
+  <script type="module">
+    import { mountCosCockpit } from '/cos/cos_cockpit.js';
+    window.__errors = [];
+    window.addEventListener('error', (e) => window.__errors.push(String(e.message || e)));
+    window.addEventListener('unhandledrejection', (e) => window.__errors.push(String(e.reason || e)));
+    window.__mount = (opts = {}) => {
+      if (window.__handle) window.__handle.dispose();
+      const ac = new AbortController();
+      window.__handle = mountCosCockpit(document.getElementById('app'), { signal: ac.signal }, {
+        viewerPrincipal: 'human:carol',
+        now: () => ${NOW},
+        confirmGuardMs: 0,
+        ...opts,
+      });
+      return window.__handle;
+    };
+    window.__mount();
+  </script>
+</body>
+</html>`;
+}
+
+function resolveStatic(urlPath: string): string | null {
+  if (urlPath.includes('..')) return null;
+  if (urlPath.startsWith('/cos/')) {
+    const rel = urlPath.slice('/cos/'.length);
+    return rel.endsWith('.js')
+      ? resolve(REPO_ROOT, 'packages/cos/ui/dist', rel)
+      : resolve(REPO_ROOT, 'packages/cos/ui', rel);
+  }
+  if (urlPath.startsWith('/ui/components/')) {
+    const rel = urlPath.slice('/ui/components/'.length);
+    return rel.endsWith('.js')
+      ? resolve(REPO_ROOT, 'ui/components/dist', rel)
+      : resolve(REPO_ROOT, 'ui/components', rel);
+  }
+  if (urlPath.startsWith('/ui/core/')) {
+    const rel = urlPath.slice('/ui/core/'.length);
+    const parts = rel.split('/');
+    if (parts.length === 2) {
+      return resolve(REPO_ROOT, 'ui/core', parts[0]!, 'dist', parts[1]!);
+    }
+    return resolve(REPO_ROOT, 'ui/core/dist', rel);
+  }
+  if (urlPath.startsWith('/ui/theme/')) {
+    const rel = urlPath.slice('/ui/theme/'.length);
+    return rel.endsWith('.js')
+      ? resolve(REPO_ROOT, 'ui/theme/dist', rel)
+      : resolve(REPO_ROOT, 'ui/theme', rel);
+  }
+  return null;
+}
+
+interface MockNode {
+  id: string;
+  tags: string[];
+  owner: string;
+  version: number;
+  updated_at: number;
+  body: Record<string, unknown>;
+}
+
+function makeFixtureNodes(): MockNode[] {
+  return [
+    {
+      id: 'inbox:1',
+      tags: ['inbox', 'status:pending', 'scope_id:proj-alpha'],
+      owner: 'agent:cos',
+      version: 1,
+      updated_at: NOW - 10,
+      body: {
+        scope_id: 'proj-alpha',
+        attention_reason: 'decision',
+        preview_summary: 'Reply to issue 412',
+        draft_id: 'cos:draft:proj-alpha:d-1',
+        approver_principal: 'human:carol',
+        target_tool: 'github_issue_comment',
+        on_edit: 'draft_reply',
+      },
+    },
+    {
+      id: 'inbox:2',
+      tags: ['inbox', 'status:pending', 'scope_id:team-core'],
+      owner: 'agent:cos',
+      version: 1,
+      updated_at: NOW - 20,
+      body: {
+        scope_id: 'team-core',
+        attention_reason: 'triage',
+        title: 'Cycle-time p90 up 2x (2 consecutive runs)',
+        target_tool: 'flywheel.friction_and_stall_watch',
+      },
+    },
+    {
+      id: 'cos:draft:proj-alpha:d-1',
+      tags: ['cos.draft', 'scope_id:proj-alpha'],
+      owner: 'agent:cos',
+      version: 2,
+      updated_at: NOW,
+      body: {
+        scope_id: 'proj-alpha',
+        loop_run_id: 'cos:run:proj-alpha:1',
+        target_tool: 'github_issue_comment',
+        stage_policy: 'always_review',
+        approver_principal: 'human:carol',
+        payload_sha256: SHA_1,
+        preview_summary: 'Reply to issue 412 (unanswered 25h)',
+        payload: { repo: 'acme/impromptu', issue_number: 412, body: 'Thanks! Looking into this \u202Enow.' },
+        hwm_trust_class: 'untrusted_external',
+        created_at_ms: NOW - 100,
+      },
+    },
+    {
+      id: 'cos:draft:proj-alpha:d-2',
+      tags: ['cos.draft', 'scope_id:proj-alpha'],
+      owner: 'agent:cos',
+      version: 1,
+      updated_at: NOW - 200,
+      body: {
+        scope_id: 'proj-alpha',
+        loop_run_id: 'cos:run:proj-alpha:2',
+        target_tool: 'github_issue_comment',
+        stage_policy: 'always_review',
+        approver_principal: 'human:carol',
+        payload_sha256: SHA_2,
+        preview_summary: 'Follow up on issue 419',
+        payload: { issue_number: 419, body: 'Can you share a minimal repro?' },
+        hwm_trust_class: 'model_generated',
+        created_at_ms: NOW - 200,
+      },
+    },
+    {
+      id: 'cos:draft:proj-alpha:d-3',
+      tags: ['cos.draft', 'scope_id:proj-alpha'],
+      owner: 'agent:cos',
+      version: 1,
+      updated_at: NOW - 300,
+      body: {
+        scope_id: 'proj-alpha',
+        loop_run_id: 'cos:run:proj-alpha:2',
+        target_tool: 'github_issue_comment',
+        stage_policy: 'always_review',
+        approver_principal: 'human:carol',
+        payload_sha256: SHA_3,
+        preview_summary: 'Nudge stale PR 88',
+        payload: { pr: 88, body: 'Friendly ping on review.' },
+        hwm_trust_class: 'internal_tool',
+        created_at_ms: NOW - 300,
+      },
+    },
+    {
+      id: 'cos:commit:proj-alpha:c-1',
+      tags: ['cos.commitment', 'scope_id:proj-alpha'],
+      owner: 'human:carol',
+      version: 1,
+      updated_at: NOW,
+      body: {
+        scope_id: 'proj-alpha',
+        title: 'Reply to scoped-state design comment',
+        owner_principal: 'human:carol',
+        counterparty: 'human:alice',
+        due_at_ms: NOW - 7_200_000,
+        hwm_trust_class: 'verified_human',
+      },
+    },
+    {
+      id: 'cos:commit:personal:c-2',
+      tags: ['cos.commitment', 'scope_id:personal'],
+      owner: 'human:alice',
+      version: 1,
+      updated_at: NOW,
+      body: {
+        scope_id: 'personal',
+        title: 'Renew domain registration',
+        owner_principal: 'human:alice',
+        counterparty: 'human:carol',
+        due_at_ms: NOW + 61 * 86_400_000,
+        hwm_trust_class: 'verified_human',
+      },
+    },
+    {
+      id: 'cos:run:proj-alpha:1',
+      tags: ['cos.loop_run', 'status:paused_human', 'scope_id:proj-alpha'],
+      owner: 'agent:cos',
+      version: 10,
+      updated_at: NOW,
+      body: {
+        scope_id: 'proj-alpha',
+        loop_def_id: 'cos:loop_def:github:issue_followup',
+        current_step: 'draft_reply',
+        iteration: 2,
+        budget: { tokens: 36400, steps: 45 },
+        subject_key: 'acme/impromptu#412',
+        hwm_trust_class: 'untrusted_external',
+        updated_at_ms: NOW,
+      },
+    },
+    {
+      id: 'cos:run:proj-alpha:2',
+      tags: ['cos.loop_run', 'status:sleeping', 'scope_id:proj-alpha'],
+      owner: 'agent:cos',
+      version: 4,
+      updated_at: NOW - 50,
+      body: {
+        scope_id: 'proj-alpha',
+        loop_def_id: 'cos:loop_def:github:issue_followup',
+        current_step: 'check',
+        iteration: 1,
+        budget: { tokens: 40000, steps: 48 },
+        subject_key: 'acme/impromptu#419',
+        hwm_trust_class: 'internal_tool',
+        updated_at_ms: NOW - 50,
+      },
+    },
+    {
+      id: 'cos:trigger_def:github:issue_activity',
+      tags: ['cos.trigger_def', 'status:available', 'scope_id:proj-alpha'],
+      owner: 'agent:cos',
+      version: 1,
+      updated_at: NOW,
+      body: {
+        id: 'issue_activity',
+        title: 'GitHub issue or comment synced',
+        provider_pkg: 'github',
+        provider_ring: 'ring1a',
+        provider_sha256: SHA_1,
+        listener_kind: 'signal',
+        coalesce_window_ms: 120_000,
+      },
+    },
+    {
+      id: 'cos:trigger_def:media:weekday_digest',
+      tags: ['cos.trigger_def', 'status:available', 'scope_id:personal'],
+      owner: 'agent:cos',
+      version: 1,
+      updated_at: NOW,
+      body: {
+        id: 'weekday_digest',
+        title: 'Weekday media digest window',
+        provider_pkg: 'media',
+        provider_ring: 'ring1a',
+        provider_sha256: SHA_2,
+        listener_kind: 'schedule',
+        schedule: '0 14 * * 1-5',
+      },
+    },
+    {
+      id: 'cos:trigger_def:flywheel:health',
+      tags: ['cos.trigger_def', 'status:available', 'scope_id:team-core'],
+      owner: 'agent:cos',
+      version: 1,
+      updated_at: NOW,
+      body: {
+        id: 'health_and_control',
+        title: 'Flywheel health snapshot',
+        provider_pkg: 'flywheel',
+        provider_ring: 'ring1a',
+        provider_sha256: SHA_3,
+        listener_kind: 'signal',
+        coalesce_window_ms: 120_000,
+      },
+    },
+    {
+      id: 'cos:loop_def:github:issue_followup',
+      tags: ['cos.loop_def', 'status:available', 'scope_id:proj-alpha'],
+      owner: 'agent:cos',
+      version: 1,
+      updated_at: NOW,
+      body: {
+        id: 'issue_followup',
+        title: 'Issue follow-up',
+        provider_pkg: 'github',
+        provider_ring: 'ring1a',
+        provider_sha256: SHA_1,
+        max_iterations: 6,
+        min_cooldown_ms: 60_000,
+        steps: [{ id: 'check' }, { id: 'wait_reply' }, { id: 'draft_reply' }, { id: 'send_approved' }],
+      },
+    },
+    {
+      id: 'cos:binding:proj-alpha:1',
+      tags: ['cos.loop_binding', 'scope_id:proj-alpha'],
+      owner: 'human:carol',
+      version: 1,
+      updated_at: NOW,
+      body: {
+        scope_id: 'proj-alpha',
+        loop_def_id: 'cos:loop_def:github:issue_followup',
+        enabled: true,
+      },
+    },
+    {
+      id: 'kn-cos-pref-1',
+      tags: ['artifact', 'kb:proposed', 'cos:preference_proposal', 'status:proposed', 'scope_id:proj-alpha'],
+      owner: 'human:alice',
+      version: 1,
+      updated_at: NOW,
+      body: {
+        scope_id: 'proj-alpha',
+        title: 'Proposed preference: Quiet repeated alerts (nudge)',
+        category: 'nudge',
+        origin: 'open_channel',
+        evidence_count: 2,
+        owner_principal: 'human:carol',
+        proposal_sha256: SHA_1,
+      },
+    },
+  ];
+}
+
+describe('packages/cos/ui headless Chrome CDP', { skip: !CHROME && !REQUIRE_CDP }, () => {
+  let server: Server;
+  let baseUrl = '';
+  let chrome: ChildProcess;
+  let cdp: CdpClient;
+  let tmpDir = '';
+  let nodes: MockNode[] = [];
+  let policies = new Map<string, MockNode>();
+  let seq = 100;
+  let failNextConflict = false;
+  let controlCalls: Array<Record<string, unknown>> = [];
+
+  const resetMock = () => {
+    nodes = makeFixtureNodes();
+    policies = new Map([
+      [
+        'policy:scope:team-core:cos',
+        {
+          id: 'policy:scope:team-core:cos',
+          tags: ['policy', 'scope_id:team-core'],
+          owner: 'human:carol',
+          version: 3,
+          updated_at: NOW,
+          body: { paused: true, pause_reason: 'incident freeze' },
+        },
+      ],
+    ]);
+    seq = 100;
+    failNextConflict = false;
+    controlCalls = [];
+  };
+
+  async function evalJs<T>(expression: string): Promise<T> {
+    const res = await cdp.send('Runtime.evaluate', {
+      expression,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    const exc = res['exceptionDetails'];
+    if (exc) throw new Error(`CDP eval error: ${JSON.stringify(exc)}`);
+    return (res['result'] as { value: T }).value;
+  }
+
+  async function waitFor(expr: string, timeoutMs = 6000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (await evalJs<boolean>(expr)) return;
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    throw new Error(`Timed out waiting for: ${expr}`);
+  }
+
+  async function clickSelector(sel: string): Promise<void> {
+    const pt = await evalJs<{ x: number; y: number; hit: string; inside: boolean } | null>(`(() => {
+      const el = document.querySelector(${JSON.stringify(sel)});
+      if (!el) return null;
+      el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return null;
+      const x = r.left + r.width / 2;
+      const y = r.top + r.height / 2;
+      const top = document.elementFromPoint(x, y);
+      return { x, y, hit: top ? top.tagName + '.' + top.className : 'null', inside: Boolean(top && el.contains(top)) };
+    })()`);
+    assert.ok(pt, `element not visible for click: ${sel}`);
+    assert.ok(pt.inside, `element ${sel} occluded at (${pt.x},${pt.y}) by ${pt.hit}`);
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: pt.x, y: pt.y });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
+  }
+
+  async function maybeShot(name: string): Promise<void> {
+    if (!SHOT_DIR) return;
+    mkdirSync(SHOT_DIR, { recursive: true });
+    const res = await cdp.send('Page.captureScreenshot', { format: 'png' });
+    writeFileSync(join(SHOT_DIR, `${name}.png`), Buffer.from(String(res['data']), 'base64'));
+  }
+
+  before(async () => {
+    if (!CHROME) throw new Error('IMP_REQUIRE_CDP=1 but no Chrome binary found');
+    resetMock();
+    server = createServer((req, res) => {
+      const url = (req.url ?? '/').split('?')[0]!;
+      if (req.method === 'GET' && url === '/') {
+        res.writeHead(200, { 'content-type': MIME['.html'] });
+        res.end(buildHtml());
+        return;
+      }
+      if (req.method === 'GET') {
+        const fp = resolveStatic(url);
+        if (fp && existsSync(fp)) {
+          res.writeHead(200, { 'content-type': MIME[extname(fp)] ?? 'application/octet-stream' });
+          res.end(readFileSync(fp));
+          return;
+        }
+        res.writeHead(404);
+        res.end('not found');
+        return;
+      }
+      if (req.method === 'POST') {
+        let raw = '';
+        req.on('data', (c) => { raw += String(c); });
+        req.on('end', () => {
+          const body = JSON.parse(raw || '{}') as Record<string, unknown>;
+          res.setHeader('content-type', 'application/json');
+          if (url === '/api/v1/query') {
+            const q = body['query'] as { tag: string; require_tags?: string[] };
+            const want = [q.tag, ...(q.require_tags ?? [])];
+            const items = nodes.filter((n) => want.every((t) => n.tags.includes(t))).map((node) => ({ node }));
+            res.writeHead(200);
+            res.end(JSON.stringify({ head_seq: seq, result: { items, exhausted: true } }));
+            return;
+          }
+          if (url === '/api/v1/read') {
+            const id = (body['read'] as { Node: { id: string } }).Node.id;
+            res.writeHead(200);
+            res.end(JSON.stringify({ head_seq: seq, result: { Node: policies.get(id) ?? null } }));
+            return;
+          }
+          if (url === '/api/v1/commit') {
+            const ops = Array.isArray(body['ops']) ? (body['ops'] as Array<Record<string, unknown>>) : [];
+            const cmdOp = ops.find((o) => {
+              const pn = o['PutNode'] as { tags?: string[]; node?: { tags?: string[] } } | undefined;
+              const tags = pn?.tags ?? pn?.node?.tags ?? [];
+              return tags.includes('agent_command');
+            });
+            const pn = (cmdOp?.['PutNode'] ?? {}) as {
+              body?: Record<string, unknown>;
+              tags?: string[];
+              node?: { body?: Record<string, unknown>; tags?: string[] };
+            };
+            const cmdBody = pn.body ?? pn.node?.body ?? {};
+            const cmdTags = pn.tags ?? pn.node?.tags ?? [];
+            const params = (cmdBody['params'] ?? {}) as Record<string, unknown>;
+            controlCalls.push({
+              ...params,
+              __op: cmdBody['op'],
+              __door: cmdBody['door'],
+              __approval: cmdBody['approval'] ?? null,
+              __tags: cmdTags,
+            });
+            if (failNextConflict) {
+              failNextConflict = false;
+              res.writeHead(409);
+              res.end(JSON.stringify({ error: 'stale version' }));
+              return;
+            }
+            seq += 1;
+            const action = String(params['action']);
+            const runId = String(params['run_id'] ?? 'cos:run:proj-alpha:1');
+            const draftId = typeof params['draft_id'] === 'string' ? params['draft_id'] : '';
+            if (draftId && (action === 'approve_draft' || action === 'reject_draft' || action === 'edit_draft')) {
+              const d = nodes.find((n) => n.id === draftId);
+              if (d) d.body['approval_decision'] = action.replace('_draft', 'ed');
+              const ib = nodes.find((n) => n.body['draft_id'] === draftId);
+              if (ib) ib.tags = ib.tags.map((t) => (t === 'status:pending' ? 'status:resolved' : t));
+            }
+            if (action === 'pause_run' || action === 'resume_run' || action === 'kick_run') {
+              const r = nodes.find((n) => n.id === runId);
+              const next = action === 'pause_run' ? 'paused' : 'ready';
+              if (r) r.tags = r.tags.map((t) => (t.startsWith('status:') ? `status:${next}` : t));
+            }
+            res.writeHead(200);
+            res.end(JSON.stringify({ ok: true, head_seq: seq }));
+            return;
+          }
+          res.writeHead(404);
+          res.end('{}');
+        });
+        return;
+      }
+      res.writeHead(405);
+      res.end();
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+    tmpDir = mkdtempSync(join(resolveTmpParent(), 'cos-cdp-'));
+    chrome = spawn(
+      CHROME,
+      [
+        '--headless=new',
+        '--no-sandbox',
+        '--disable-gpu',
+        '--disable-dev-shm-usage',
+        '--remote-debugging-port=0',
+        `--user-data-dir=${tmpDir}`,
+        'about:blank',
+      ],
+      { stdio: ['ignore', 'ignore', 'pipe'] },
+    );
+    const wsUrl = await new Promise<string>((res, rej) => {
+      let buf = '';
+      const timer = setTimeout(() => rej(new Error(`Chrome startup timeout: ${buf}`)), 15_000);
+      chrome.stderr?.on('data', (d) => {
+        buf += String(d);
+        const m = /DevTools listening on (ws:\/\/\S+)/.exec(buf);
+        if (m) {
+          clearTimeout(timer);
+          res(m[1]!);
+        }
+      });
+      chrome.on('exit', (code) => {
+        clearTimeout(timer);
+        rej(new Error(`Chrome exited ${code}: ${buf}`));
+      });
+    });
+    const browser = await connectCdp(wsUrl);
+    const created = await browser.send('Target.createTarget', { url: 'about:blank' });
+    const targetId = String(created['targetId']);
+    const pageWs = wsUrl.replace(/\/devtools\/browser\/.*$/, `/devtools/page/${targetId}`);
+    browser.close();
+    cdp = await connectCdp(pageWs);
+    await cdp.send('Page.enable');
+    await cdp.send('Runtime.enable');
+  });
+
+  after(async () => {
+    try { cdp?.close(); } catch { /* noop */ }
+    if (chrome && chrome.exitCode === null) {
+      await new Promise<void>((res) => {
+        const t = setTimeout(res, 2000);
+        chrome.once('exit', () => { clearTimeout(t); res(); });
+        try { chrome.kill('SIGKILL'); } catch { clearTimeout(t); res(); }
+      });
+    }
+    try { server?.close(); } catch { /* noop */ }
+    if (tmpDir) rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  it('renders 5 bands, Listening pill, themes, mobile/desktop/RTL, and executes draft + undo flows', async () => {
+    resetMock();
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 1440, height: 900, deviceScaleFactor: 1, mobile: false,
+    });
+    await cdp.send('Page.navigate', { url: baseUrl });
+    await waitFor(`document.querySelectorAll('[data-draft-id]').length === 3`);
+
+    const summary = await evalJs<{
+      bands: string[];
+      pillState: string | null;
+      pillText: string;
+      scopeBarHidden: boolean;
+      pausedPolicy: string | null;
+      routinesOpen: boolean;
+      overflow: boolean;
+      maxBadgeH: number;
+      minFontPx: number;
+      hasKanban: boolean;
+      payloadEscaped: boolean;
+      errors: string[];
+    }>(`(() => {
+      const bands = Array.from(document.querySelectorAll('[data-cos-band]')).map((e) => e.dataset.cosBand);
+      const pill = document.querySelector('[data-part="header-listening-pill"]');
+      const badges = Array.from(document.querySelectorAll('.cos-root imp-badge'));
+      const maxBadgeH = Math.max(0, ...badges.map((b) => b.getBoundingClientRect().height));
+      let minFontPx = 999;
+      for (const el of document.querySelectorAll('.cos-root *')) {
+        if (!el.textContent?.trim() || el.children.length > 0) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) continue;
+        minFontPx = Math.min(minFontPx, parseFloat(getComputedStyle(el).fontSize));
+      }
+      const root = document.querySelector('.cos-root');
+      const payload = document.querySelector('[data-draft-id="cos:draft:proj-alpha:d-1"] [data-part="draft-payload"]')?.textContent ?? '';
+      return {
+        bands,
+        pillState: pill?.getAttribute('data-listening-state') ?? null,
+        pillText: pill?.textContent?.trim() ?? '',
+        scopeBarHidden: document.querySelector('[data-part="scope-bar"]')?.hidden ?? true,
+        pausedPolicy: document.querySelector('[data-scope-policy="team-core"]')?.getAttribute('data-paused') ?? null,
+        routinesOpen: document.querySelector('[data-cos-band="routines"]')?.hasAttribute('open') ?? true,
+        overflow: document.documentElement.scrollWidth > window.innerWidth || (root ? root.scrollWidth > root.clientWidth + 1 : false),
+        maxBadgeH,
+        minFontPx,
+        hasKanban: /kanban|in_progress|in_review/i.test(root?.textContent ?? ''),
+        payloadEscaped: !payload.includes('\\u202E') && payload.includes('Thanks!'),
+        errors: window.__errors,
+      };
+    })()`);
+
+    assert.deepEqual(summary.errors, []);
+    assert.deepEqual(summary.bands, ['attention', 'drafts', 'commitments', 'loops', 'routines']);
+    assert.equal(summary.pillState, 'listening');
+    assert.equal(summary.pillText, 'Listening · 2/3');
+    assert.equal(summary.scopeBarHidden, false);
+    assert.equal(summary.pausedPolicy, 'true');
+    assert.equal(summary.routinesOpen, false);
+    assert.equal(summary.overflow, false);
+    assert.ok(summary.maxBadgeH <= 24.5, `badge height ${summary.maxBadgeH}px > 24px`);
+    assert.ok(summary.minFontPx >= 11, `font size ${summary.minFontPx}px < 11px`);
+    assert.equal(summary.hasKanban, false);
+    assert.equal(summary.payloadEscaped, true);
+
+    await maybeShot('desktop-light-1440x900');
+
+    // Dark theme (terminal-one-dark) + expand Routines band.
+    await evalJs(`(() => {
+      document.documentElement.dataset.theme = 'terminal-one-dark';
+      document.documentElement.style.colorScheme = 'dark';
+    })()`);
+    await clickSelector('[data-cos-band="routines"] [data-part="trigger"]');
+    await waitFor(`document.querySelector('[data-cos-band="routines"]')?.hasAttribute('open') === true`);
+    await new Promise((r) => setTimeout(r, 250));
+    await maybeShot('desktop-dark-1440x900');
+
+    // Mobile 443x862 + RTL overflow check.
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 443, height: 862, deviceScaleFactor: 1, mobile: true,
+    });
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(
+      await evalJs<boolean>(`document.documentElement.scrollWidth <= window.innerWidth`),
+      true,
+      'no horizontal overflow at 443x862',
+    );
+    await maybeShot('mobile-dark-443x862');
+    await evalJs(`document.documentElement.dir = 'rtl'`);
+    assert.equal(
+      await evalJs<boolean>(`document.documentElement.scrollWidth <= window.innerWidth`),
+      true,
+      'no horizontal overflow in RTL at 443x862',
+    );
+    await evalJs(`(() => {
+      document.documentElement.dir = 'ltr';
+      document.documentElement.dataset.theme = 'default';
+      document.documentElement.style.colorScheme = 'light';
+    })()`);
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 1440, height: 900, deviceScaleFactor: 1, mobile: false,
+    });
+
+    // Scope chip filter -> paused team-core flips Listening pill to paused, then back to All.
+    await clickSelector('imp-chip[data-scope="team-core"] button, imp-chip[data-scope="team-core"]');
+    await waitFor(`document.querySelector('[data-part="header-listening-pill"]')?.getAttribute('data-listening-state') === 'paused'`);
+    await clickSelector('imp-chip[data-scope="all"] button, imp-chip[data-scope="all"]');
+    await waitFor(`document.querySelectorAll('[data-draft-id]').length === 3`);
+
+    // Edit prompt symmetric roundtrip: open -> 2nd tap close -> open -> Escape close -> open -> submit.
+    const editBtn = '[data-draft-id="cos:draft:proj-alpha:d-2"] imp-button[data-action="edit-toggle"]';
+    await clickSelector(editBtn);
+    await waitFor(`document.querySelector('[data-draft-id="cos:draft:proj-alpha:d-2"] [data-part="draft-prompt"]')?.dataset.mode === 'edit'`);
+    await clickSelector(editBtn);
+    await waitFor(`!document.querySelector('[data-draft-id="cos:draft:proj-alpha:d-2"] [data-part="draft-prompt"]')`);
+    await clickSelector(editBtn);
+    await waitFor(`Boolean(document.querySelector('[data-draft-id="cos:draft:proj-alpha:d-2"] [data-part="draft-prompt"]'))`);
+    await pressKey(cdp, 'Escape', 'Escape', 27);
+    await waitFor(`!document.querySelector('[data-draft-id="cos:draft:proj-alpha:d-2"] [data-part="draft-prompt"]')`);
+    await clickSelector(editBtn);
+    await waitFor(`Boolean(document.querySelector('[data-draft-id="cos:draft:proj-alpha:d-2"] imp-textarea'))`);
+    await evalJs(`(() => {
+      const ta = document.querySelector('[data-draft-id="cos:draft:proj-alpha:d-2"] imp-textarea');
+      ta.value = 'Ask for OS version too';
+      ta.dispatchEvent(new CustomEvent('imp-input', { bubbles: true }));
+    })()`);
+    await clickSelector('[data-draft-id="cos:draft:proj-alpha:d-2"] imp-button[data-action="submit-edit"]');
+    await waitFor(`document.querySelector('[data-part="proof-receipt"]')?.dataset.storeSeq === '101'`);
+    assert.equal(controlCalls[0]!['action'], 'edit_draft');
+    assert.equal(controlCalls[0]!['scope_id'], 'proj-alpha');
+    assert.ok((controlCalls[0]!['__tags'] as string[]).includes('scope_id:proj-alpha'));
+    assert.equal(controlCalls[0]!['expected_payload_sha256'], SHA_2);
+    assert.equal(controlCalls[0]!['reason'], 'Ask for OS version too');
+
+    // Reject with 409 conflict rolls back draft and preserves prompt, then retry succeeds.
+    failNextConflict = true;
+    await clickSelector('[data-draft-id="cos:draft:proj-alpha:d-3"] imp-button[data-action="reject-toggle"]');
+    await waitFor(`Boolean(document.querySelector('[data-draft-id="cos:draft:proj-alpha:d-3"] imp-button[data-action="submit-reject"]'))`);
+    await clickSelector('[data-draft-id="cos:draft:proj-alpha:d-3"] imp-button[data-action="submit-reject"]');
+    await waitFor(`Boolean(document.querySelector('[data-part="action-error"]'))`);
+    assert.equal(
+      await evalJs<boolean>(`Boolean(document.querySelector('[data-draft-id="cos:draft:proj-alpha:d-3"]'))`),
+      true,
+      'draft restored after 409 rollback',
+    );
+    await clickSelector('[data-draft-id="cos:draft:proj-alpha:d-3"] imp-button[data-action="submit-reject"]');
+    await waitFor(`document.querySelector('[data-part="proof-receipt"]')?.dataset.storeSeq === '102'`);
+    assert.equal(controlCalls[2]!['action'], 'reject_draft');
+    assert.equal(controlCalls[2]!['expected_payload_sha256'], SHA_3);
+
+    // Approve via real <imp-confirm-gate> -> ProofReceipt -> click UndoHint.
+    await clickSelector('[data-draft-id="cos:draft:proj-alpha:d-1"] imp-button[data-action="approve-draft"]');
+    await waitFor(`Boolean(document.querySelector('imp-confirm-gate button[data-part="confirm"]'))`);
+    await clickSelector('imp-confirm-gate button[data-part="confirm"]');
+    await waitFor(`document.querySelector('[data-part="proof-receipt"]')?.dataset.storeSeq === '103'`);
+    assert.equal(controlCalls[3]!['action'], 'approve_draft');
+    assert.equal(controlCalls[3]!['__op'], 'cos.control');
+    assert.equal(controlCalls[3]!['__door'], 'one_way');
+    assert.equal(
+      (controlCalls[3]!['__approval'] as { approved_by?: string } | null)?.approved_by,
+      'human:carol',
+    );
+    assert.equal(controlCalls[3]!['expected_payload_sha256'], SHA_1);
+    assert.equal(controlCalls[3]!['scope_id'], 'proj-alpha');
+    assert.ok((controlCalls[3]!['__tags'] as string[]).includes('scope_id:proj-alpha'));
+    assert.equal(controlCalls[3]!['provenance'], 'directive');
+
+    await clickSelector('[data-part="proof-receipt"] imp-button[data-action="undo-receipt"]');
+    await waitFor(`document.querySelector('[data-part="proof-receipt"]')?.dataset.storeSeq === '104'`);
+    assert.equal(controlCalls[4]!['action'], 'pause_run');
+    assert.equal(controlCalls[4]!['scope_id'], 'proj-alpha');
+    assert.ok((controlCalls[4]!['__tags'] as string[]).includes('scope_id:proj-alpha'));
+    assert.equal(
+      await evalJs<string | null>(`document.querySelector('[data-run-id="cos:run:proj-alpha:1"]')?.dataset.status ?? null`),
+      'paused',
+    );
+
+    // Run-row resume and cancel buttons also forward scope_id + scope_id:<id> tag.
+    await clickSelector('[data-run-id="cos:run:proj-alpha:1"] imp-button[data-action="resume-run"]');
+    await waitFor(`document.querySelector('[data-part="proof-receipt"]')?.dataset.storeSeq === '105'`);
+    assert.equal(controlCalls[5]!['action'], 'resume_run');
+    assert.equal(controlCalls[5]!['scope_id'], 'proj-alpha');
+    assert.ok((controlCalls[5]!['__tags'] as string[]).includes('scope_id:proj-alpha'));
+
+    await clickSelector('[data-run-id="cos:run:proj-alpha:1"] imp-button[data-action="cancel-run"]');
+    await waitFor(`Boolean(document.querySelector('imp-confirm-gate button[data-part="confirm"]'))`);
+    await clickSelector('imp-confirm-gate button[data-part="confirm"]');
+    await waitFor(`document.querySelector('[data-part="proof-receipt"]')?.dataset.storeSeq === '106'`);
+    assert.equal(controlCalls[6]!['action'], 'cancel_run');
+    assert.equal(controlCalls[6]!['scope_id'], 'proj-alpha');
+    assert.ok((controlCalls[6]!['__tags'] as string[]).includes('scope_id:proj-alpha'));
+
+    // Offline state keeps snapshot and flips Listening pill to offline.
+    await evalJs(`window.__handle.setOffline(true)`);
+    await waitFor(`document.querySelector('[data-part="header-listening-pill"]')?.getAttribute('data-listening-state') === 'offline'`);
+    assert.equal(
+      await evalJs<boolean>(`Boolean(document.querySelector('[data-part="offline-banner"]'))`),
+      true,
+    );
+
+    // Empty state + N == 0/1 zero-chrome scope bar.
+    nodes = [];
+    policies.clear();
+    await evalJs(`window.__mount()`);
+    await waitFor(`Boolean(document.querySelector('[data-part="empty-state"]'))`);
+    assert.equal(
+      await evalJs<boolean>(`document.querySelector('[data-part="scope-bar"]')?.hidden === true`),
+      true,
+    );
+    assert.equal(
+      await evalJs<string | null>(`document.querySelector('[data-part="header-listening-pill"]')?.getAttribute('data-listening-state') ?? null`),
+      'idle',
+    );
+    assert.deepEqual(await evalJs<string[]>(`window.__errors`), []);
+  });
+});

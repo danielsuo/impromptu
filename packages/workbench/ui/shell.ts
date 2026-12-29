@@ -9288,21 +9288,37 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   const extraProviders = signal<readonly OmniboxProvider[]>([]);
   const explicitMentions = signal<boolean>(options.initialMentions !== undefined);
   const manifestAttachmentSources = signal<readonly OmniboxAttachmentSource[]>(Object.freeze([]));
+  const storeAttachmentSources = signal<readonly OmniboxAttachmentSource[]>(Object.freeze([]));
   const pluginAttachmentSources = signal<readonly OmniboxAttachmentSource[]>(Object.freeze([]));
   const attachmentSources = computed(() =>
-    mergeAttachmentSources(manifestAttachmentSources.value, pluginAttachmentSources.value, disabledPlugins.value),
+    mergeAttachmentSources(
+      storeAttachmentSources.value.length > 0
+        ? [...manifestAttachmentSources.value, ...storeAttachmentSources.value]
+        : manifestAttachmentSources.value,
+      pluginAttachmentSources.value,
+      disabledPlugins.value,
+    ),
   );
   let attSourcesSeq = 0;
-  const canFetchAttachmentSources =
-    options.loadPlugins !== false || typeof options.backend?.fetchAttachmentSources === 'function';
+  const hasCustomFetchAttachmentSources = typeof options.backend?.fetchAttachmentSources === 'function';
+  const canFetchAttachmentSources = options.loadPlugins !== false || hasCustomFetchAttachmentSources;
   const refreshAttachmentSources = async (): Promise<void> => {
     if (!canFetchAttachmentSources || ac.signal.aborted) return;
     const seq = ++attSourcesSeq;
     try {
+      if (directStoreReady) await directStoreReady.catch(() => null);
+      if (ac.signal.aborted || seq !== attSourcesSeq) return;
+      const isDirectStoreSources = dsActive && !hasCustomFetchAttachmentSources;
       const next = await backend.fetchAttachmentSources();
       if (ac.signal.aborted || seq !== attSourcesSeq) return;
+      if (isDirectStoreSources) {
+        // Direct-store reads only dynamic `attachment_source` nodes; keep manifest-declared
+        // sources (e.g. `fs:files` from /api/mvp/plugins) intact and never un-disable plugins.
+        storeAttachmentSources.value = Object.freeze([...next]);
+        return;
+      }
       let nextDisabled: readonly string[] | null = null;
-      if (pluginAttachmentSources.peek().length > 0 && options.loadPlugins !== false && !options.backend?.fetchAttachmentSources) {
+      if (pluginAttachmentSources.peek().length > 0 && options.loadPlugins !== false && !hasCustomFetchAttachmentSources) {
         const manifest = await backend.fetchPluginManifest();
         if (ac.signal.aborted || seq !== attSourcesSeq) return;
         if (manifest.attachmentSources !== undefined) {
@@ -11445,6 +11461,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
                 const isStatusPulse = op.kind === 'emit_event' && op.eventKind === 'plugin.status';
                 invalidateProvidersCacheRef?.(!isStatusPulse);
                 if (!isStatusPulse) void refreshAttachmentSources();
+                if (!isStatusPulse) manifestDirty = true;
                 refreshSettingsVersionsRef?.();
                 catalogTouched = true;
               } else if (op.kind === 'emit_event' && UPDATE_SSE_SET.has(op.eventKind)) {

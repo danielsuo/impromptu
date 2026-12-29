@@ -19,7 +19,6 @@ pub const TASKS_PLUGIN_TOML: &str = include_str!("../plugin.toml");
 pub const TASK_DAG_NAME: &str = "task_dag";
 pub const TASK_ORGANIZE_NAME: &str = "task_organize";
 pub const TASK_FRESHNESS_NAME: &str = "task_freshness";
-pub const TASK_PULSE_NAME: &str = "task_pulse";
 
 pub const TAG_TASK: &str = "task";
 pub const TAG_TASK_CONTAINER: &str = "task:container";
@@ -105,9 +104,6 @@ pub const EVENT_TASK_PROPOSAL_CREATED: &str = "task.proposal_created";
 pub const EVENT_TASK_FORCE_OVERRIDE: &str = "task.force_override";
 pub const EVENT_TRACE_TASK_NUDGE: &str = "trace.task_nudge";
 pub const EVENT_CRON_TICK: &str = "cron.tick";
-pub const PULSE_COLLECT_TASKS: &str = "pulse.collect.tasks";
-pub const EVENT_PULSE_SIGNAL: &str = "pulse.signal";
-pub const EVENT_PULSE_COLLECTED: &str = "pulse.collected";
 
 const RESERVED_ID_PREFIXES: &[&str] = &["agent:", "human:", "state:", "channel:", "tool:"];
 

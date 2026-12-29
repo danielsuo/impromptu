@@ -26,6 +26,7 @@ import {
   createNudgeBtn,
   createRouteLink,
   createTaskPrincipalNode,
+  fetchPendingInboxNodesDirect,
   formatBlockedByTasks,
   formatRelativeAge,
   hasTaskBlockMarkdown,
@@ -1361,7 +1362,7 @@ const isObjRec = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
 const trimOpt = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
 
-/** Fetches the linked open/clarifying canonical Decision packet for a task from `/api/inbox`. */
+/** Fetches the linked open/clarifying canonical Decision packet for a task via Direct-Store `/api/v1/query` or legacy `/api/inbox`. */
 export async function fetchTaskCanonicalDecision(
   client: Pick<ImpClient, 'fetch'>,
   taskId: string,
@@ -1369,20 +1370,35 @@ export async function fetchTaskCanonicalDecision(
   storeId: string | undefined,
   signal: AbortSignal,
 ): Promise<WorkCanonInboxHit | null | undefined> {
-  const r = await client.fetch(buildTasksMutationUrl('/api/inbox?status=pending&limit=100', storeId), { signal });
-  if (!r.ok) return undefined;
-  const body: unknown = await r.json();
-  if (!isObjRec(body) || !Array.isArray(body['items'])) return undefined;
+  const directNodes = await fetchPendingInboxNodesDirect(client, storeId, signal);
+  let items: readonly unknown[];
+  if (directNodes !== null) {
+    items = directNodes.map((n) => ({
+      ...n.body,
+      id: n.id,
+      node_version: n.version,
+    }));
+  } else {
+    const r = await client.fetch(buildTasksMutationUrl('/api/inbox?status=pending&limit=100', storeId), { signal });
+    if (!r.ok) return undefined;
+    const body: unknown = await r.json();
+    if (!isObjRec(body) || !Array.isArray(body['items'])) return undefined;
+    items = body['items'];
+  }
   let hit: WorkCanonInboxHit | null = null;
-  for (const it of body['items']) {
+  for (const it of items) {
     if (!isObjRec(it) || !isObjRec(it['decision_packet'])) continue;
     const id = trimOpt(it['id']), tr = trimOpt(it['target_ref']);
     if (!((inboxId && id === inboxId) || tr === taskId || tr === `node:${taskId}`)) continue;
+    const st = trimOpt(it['status']).toLowerCase();
+    if (st && st !== 'pending') continue;
+    const ds = trimOpt(it['decision_status']).toLowerCase();
+    if (ds !== 'open' && ds !== 'clarifying') continue;
     const pkt = it['decision_packet'];
     const cand = {
       ...pkt,
       decision_id: id,
-      decision_status: it['decision_status'],
+      decision_status: ds,
       evidence: Array.isArray(pkt['evidence']) ? pkt['evidence'] : [],
       clarifications: Array.isArray(it['clarifications']) ? it['clarifications'] : [],
       ...(typeof it['snoozed_until_ms'] === 'number' ? { snoozed_until_ms: it['snoozed_until_ms'] } : {}),

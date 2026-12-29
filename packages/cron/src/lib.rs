@@ -11,7 +11,7 @@ mod runner;
 pub mod schedule;
 pub mod trigger;
 
-pub use contract::{CronJobConfig, CronState, CronTickPayload};
+pub use contract::{CronJobConfig, CronState, CronStoreEventPayload, CronTickPayload, QuietHours};
 pub use presence::{
     auto_title, effective_interval_secs, generate_cheap_title, is_presence_signal,
     AutoTitleRequest, AutoTitleResult, AutoTitleSource, PresenceState,
@@ -29,10 +29,11 @@ use crate::filter::evaluate_filter;
 use crate::presence::presence_streak_key;
 use crate::runner::run_job_tasks;
 use crate::trigger::{
-    job_from_upsert_req, normalize_tenant_id, open_store_from_hello,
-    register_trigger_rpcs_and_tools, validate_jobs, validate_trigger_name, CronTriggerNode,
-    EphemeralTriggerStore, SignalIngestReq, SignalIngestRes, TriggerDeleteReq, TriggerDeleteRes,
-    TriggerGetReq, TriggerKeyReq, TriggerListReq, TriggerScopeKey, TriggerStatus, TriggerTarget,
+    effective_source_kind, is_shell_free_job, job_from_upsert_req, normalize_tenant_id,
+    open_store_from_hello, register_trigger_rpcs_and_tools, resolve_trigger_scope_id,
+    validate_jobs, validate_trigger_name, CronTriggerNode, EphemeralTriggerStore, ListenerKind,
+    SignalIngestReq, SignalIngestRes, TriggerDeleteReq, TriggerDeleteRes, TriggerGetReq,
+    TriggerKeyReq, TriggerListReq, TriggerScopeKey, TriggerStatus, TriggerTarget,
     TriggerUpsertReq, DEFAULT_TENANT_ID,
 };
 use impromptu_core::pkg::runtime::{
@@ -48,15 +49,16 @@ use impromptu_core::state::{
     is_remote_backend_origin, is_remote_origin_target, is_valid_store_uid, parse_lease_node_id,
     redact_store_uri, redact_uri_passwords_in_text, resolve_client_only, sha256_hex_json,
     try_resolve_store_profile_backend, validate_client_op_id, verify_pinned_store_uid_backend,
-    BridgeStoreBackend, Caller, CommitError, CommitMeta, CommitOp, LeaseGraphNode, PluginStoreHost,
-    Precondition, PrimaryStoreConfigMeta, ResolvedTurnChoice, StoreAccessKind, StoreAccessMode,
-    StoreBackend, StoreBackendExt, StoreProfile, StoreTarget, TurnRouteRequest,
-    LEASE_COMPLETED_TAG, LEASE_NODE_KIND, MAX_CLIENT_OP_ID_LEN, OMITTED_ACTOR,
+    BridgeStoreBackend, Caller, CommitError, CommitMeta, CommitOp, CommitProvenance,
+    LeaseGraphNode, PluginStoreHost, Precondition, PrimaryStoreConfigMeta, ResolvedTurnChoice,
+    StoreAccessKind, StoreAccessMode, StoreBackend, StoreBackendExt, StoreProfile, StoreTarget,
+    TurnRouteRequest, LEASE_COMPLETED_TAG, LEASE_NODE_KIND, MAX_CLIENT_OP_ID_LEN, OMITTED_ACTOR,
     PERMISSION_DENIED_PREFIX, STORE_BACKEND_ENV_TARGET, TRUSTED_TURN_STORE,
 };
 use impromptu_core::tool::{
     classify_turn_store_trust, parse_null_default, ContextToolExt, DoorClass, TurnStoreTrust,
 };
+use impromptu_core::types::TrustClass;
 use impromptu_core::Input;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -73,6 +75,9 @@ use tokio::sync::{mpsc, Notify};
 const BRIDGE_CALLER_PRINCIPAL: &str = "agent:plugin.cron";
 const DEFAULT_PRIMARY_ALIAS: &str = "primary";
 const STORE_BRIDGE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_SIGNAL_DELIVERY_ID_LEN: usize = 256;
+const EVENT_CLIENT_OP_DIGEST_HEX_LEN: usize = 48;
+pub(crate) const EXTRA_STORE_EMITTED: &str = "store_emitted";
 const STORE_NOT_CONFIGURED_MSG: &str = "Store is not configured";
 
 fn resolve_cron_config_path(explicit: Option<&Path>) -> Option<PathBuf> {
@@ -259,6 +264,163 @@ pub fn cron_slot_client_op_id(trigger_id: &str, slot_ms: u64, fencing_token: u64
     }
     let digest = sha256_hex_json(&Value::String(trigger_id.to_string()));
     format!("cron-sha256:{digest}:{slot_ms}{suffix}")
+}
+
+/// Builds the deterministic `sched:{scope_id}:{trigger_id}:{slot_ms}` dedupe key for a persisted
+/// `cron.tick` Store event.
+pub fn cron_tick_dedupe_key(scope_id: &str, trigger_id: &str, slot_ms: u64) -> String {
+    format!("sched:{scope_id}:{trigger_id}:{slot_ms}")
+}
+
+fn signal_delivery_token(
+    delivery_id: Option<&str>,
+    text: &str,
+    payload: Option<&Value>,
+) -> String {
+    match opt_trimmed(delivery_id) {
+        Some(id)
+            if id.len() <= MAX_SIGNAL_DELIVERY_ID_LEN
+                && !id.chars().any(|c| c.is_control() || c.is_whitespace()) =>
+        {
+            id
+        }
+        Some(id) => sha256_hex_json(&Value::String(id)),
+        None => sha256_hex_json(&json!({ "text": text, "payload": payload })),
+    }
+}
+
+/// Builds the deterministic `wh:{scope_id}:{trigger_id}:{delivery_id_or_sha256}` dedupe key for a
+/// persisted `cron.signal` Store event.
+pub fn cron_signal_dedupe_key(
+    scope_id: &str,
+    trigger_id: &str,
+    delivery_id: Option<&str>,
+    text: &str,
+    payload: Option<&Value>,
+) -> String {
+    let token = signal_delivery_token(delivery_id, text, payload);
+    format!("wh:{scope_id}:{trigger_id}:{token}")
+}
+
+/// Builds a bounded `client_op_id` (`<= 128` B) from structured event identity parts so
+/// delimiter characters (e.g. `:` inside `scope_id` or `trigger_id`) cannot collide.
+fn cron_event_client_op_id(kind_tag: &str, key_parts: &Value) -> String {
+    let digest = sha256_hex_json(key_parts);
+    format!("cron:{kind_tag}:{}", &digest[..EVENT_CLIENT_OP_DIGEST_HEX_LEN])
+}
+
+fn cron_event_commit_meta(
+    client_op_id: String,
+    provenance: CommitProvenance,
+    bridged: bool,
+) -> CommitMeta {
+    // `BridgeStoreBackend::send_commit` rejects privileged `CommitMeta` fields (including
+    // `provenance`); bridged commits send only `client_op_id` while keeping typed `provenance`
+    // and `trust_class` inside the `CronStoreEventPayload` envelope.
+    CommitMeta {
+        client_op_id: Some(client_op_id),
+        provenance: (!bridged).then_some(provenance),
+        ..Default::default()
+    }
+}
+
+fn evaluate_job_filter(job: &CronJobConfig, text: &str, payload: Option<&Value>) -> bool {
+    if job.emit_to_store
+        && effective_source_kind(job) == ListenerKind::Schedule
+        && !job.signal_only
+        && is_shell_free_job(job)
+        && job.filter.as_ref().is_none_or(|f| f.non_empty.is_none())
+    {
+        let mut effective = job.filter.clone().unwrap_or_default();
+        effective.non_empty = Some(false);
+        return evaluate_filter(Some(&effective), text, payload);
+    }
+    evaluate_filter(job.filter.as_ref(), text, payload)
+}
+
+fn build_tick_store_event(
+    node: &CronTriggerNode,
+    lease: &CronSlotLease,
+    text: &str,
+    occurred_at_ms: i64,
+) -> Result<(CommitOp, String, CommitProvenance), String> {
+    let scope_id = resolve_trigger_scope_id(node);
+    let dedupe_key = cron_tick_dedupe_key(&scope_id, &node.id, lease.slot_ms);
+    let client_op_id = cron_event_client_op_id("tick", &json!([scope_id, node.id, lease.slot_ms]));
+    let shell_free_empty = is_shell_free_job(&node.job) && text.trim().is_empty();
+    let provenance = CommitProvenance::Request;
+    let trust_class = if shell_free_empty {
+        TrustClass::TrustedSystem
+    } else {
+        TrustClass::InternalTool
+    };
+    let envelope = CronStoreEventPayload {
+        trigger_id: node.id.clone(),
+        node_id: node.id.clone(),
+        job: node.name.clone(),
+        tenant_id: node.tenant_id.clone(),
+        scope_id,
+        source_kind: node.source_kind,
+        dedupe_key,
+        provenance,
+        trust_class,
+        text: text.to_string(),
+        turn: !shell_free_empty,
+        occurred_at_ms,
+        slot_ms: Some(lease.slot_ms),
+        fencing_token: Some(lease.fencing_token),
+        payload: None,
+    };
+    let payload = serde_json::to_value(envelope)
+        .map_err(|e| format!("encode {EVENT_CRON_TICK} store event: {e}"))?;
+    let op = CommitOp::EmitEvent {
+        kind: EVENT_CRON_TICK.into(),
+        actor: OMITTED_ACTOR.into(),
+        target: format!("node:{}", node.id),
+        payload,
+    };
+    Ok((op, client_op_id, provenance))
+}
+
+fn build_signal_store_event(
+    node: &CronTriggerNode,
+    text: &str,
+    raw_payload: Option<&Value>,
+    delivery_id: Option<&str>,
+    now_ms: u64,
+) -> Result<(CommitOp, String, CommitProvenance), String> {
+    let scope_id = resolve_trigger_scope_id(node);
+    let token = signal_delivery_token(delivery_id, text, raw_payload);
+    let dedupe_key = format!("wh:{scope_id}:{}:{token}", node.id);
+    let client_op_id = cron_event_client_op_id("sig", &json!([scope_id, node.id, token]));
+    // Never trust inbound signal/webhook bodies for provenance or trust class.
+    let provenance = CommitProvenance::UntrustedData;
+    let envelope = CronStoreEventPayload {
+        trigger_id: node.id.clone(),
+        node_id: node.id.clone(),
+        job: node.name.clone(),
+        tenant_id: node.tenant_id.clone(),
+        scope_id,
+        source_kind: node.source_kind,
+        dedupe_key,
+        provenance,
+        trust_class: TrustClass::UntrustedExternal,
+        text: text.to_string(),
+        turn: false,
+        occurred_at_ms: i64::try_from(now_ms).unwrap_or(i64::MAX),
+        slot_ms: None,
+        fencing_token: None,
+        payload: raw_payload.cloned(),
+    };
+    let payload = serde_json::to_value(envelope)
+        .map_err(|e| format!("encode {EVENT_CRON_SIGNAL} store event: {e}"))?;
+    let op = CommitOp::EmitEvent {
+        kind: EVENT_CRON_SIGNAL.into(),
+        actor: OMITTED_ACTOR.into(),
+        target: format!("node:{}", node.id),
+        payload,
+    };
+    Ok((op, client_op_id, provenance))
 }
 
 #[derive(Default, Deserialize)]
@@ -1046,7 +1208,9 @@ impl CronRuntime {
         }
     }
 
-    fn require_lease_store(&self) -> Result<(Arc<dyn StoreBackend>, Caller), String> {
+    fn require_lease_store_with_meta(
+        &self,
+    ) -> Result<(Arc<dyn StoreBackend>, Caller, PrimaryStoreMeta), String> {
         self.ensure_primary_initialized()?;
         let slot = self.current_store_slot();
         if slot.meta.bridged && !slot.meta.bridge_can_write {
@@ -1059,7 +1223,24 @@ impl CronRuntime {
             .store
             .ok_or_else(|| "cron store is not initialized".to_string())?;
         let caller = self.lease_caller(&slot.meta);
+        Ok((store, caller, slot.meta))
+    }
+
+    fn require_lease_store(&self) -> Result<(Arc<dyn StoreBackend>, Caller), String> {
+        let (store, caller, _) = self.require_lease_store_with_meta()?;
         Ok((store, caller))
+    }
+
+    fn require_event_store(
+        &self,
+    ) -> Result<(Arc<dyn StoreBackend>, Caller, PrimaryStoreMeta), String> {
+        let (store, caller, meta) = self.require_lease_store_with_meta()?;
+        if meta.read_only {
+            return Err(format!(
+                "{PERMISSION_DENIED_PREFIX}cron primary store is read-only"
+            ));
+        }
+        Ok((store, caller, meta))
     }
 
     fn verify_claimed_lease(
@@ -1244,7 +1425,43 @@ impl CronRuntime {
     /// Atomically marks a held slot lease terminal (`status:completed`) under CAS on its version
     /// before emitting output. Returns `Ok(false)` when expired or fenced out by a successor.
     pub fn complete_slot_lease(&self, lease: &CronSlotLease) -> Result<bool, String> {
-        let (store, caller) = self.require_lease_store()?;
+        self.complete_slot_lease_inner(lease, None)
+    }
+
+    /// Atomically completes a held slot lease and, when `node.job.emit_to_store` is `true` and the
+    /// tick passes the trigger's filter/dedup gate, persists a typed `cron.tick`
+    /// [`CommitOp::EmitEvent`] in the same CAS-fenced commit.
+    ///
+    /// Returns `Ok(false)` when the lease is expired, fenced out by a successor, or already
+    /// committed under the same deterministic `client_op_id`.
+    pub fn complete_slot_lease_with_tick(
+        &self,
+        lease: &CronSlotLease,
+        node: &CronTriggerNode,
+        text: &str,
+    ) -> Result<bool, String> {
+        if lease.trigger_id != node.id {
+            return Err(format!(
+                "slot lease '{}' belongs to trigger '{}', expected '{}'",
+                lease.lease_id, lease.trigger_id, node.id
+            ));
+        }
+        if !node.job.emit_to_store {
+            return self.complete_slot_lease_inner(lease, None);
+        }
+        self.complete_slot_lease_inner(lease, Some((node, text)))
+    }
+
+    fn complete_slot_lease_inner(
+        &self,
+        lease: &CronSlotLease,
+        tick: Option<(&CronTriggerNode, &str)>,
+    ) -> Result<bool, String> {
+        let (store, caller, store_meta) = if tick.is_some() {
+            self.require_event_store()?
+        } else {
+            self.require_lease_store_with_meta()?
+        };
         if caller.principal != lease.holder_principal || self.boot_id != lease.holder_boot_id {
             return Ok(false);
         }
@@ -1252,33 +1469,49 @@ impl CronRuntime {
         if now_ms >= lease.expires_at_ms {
             return Ok(false);
         }
-        let res = store.commit_as(
-            &caller,
-            &[Precondition::NodeVersion {
+        let pre = [Precondition::NodeVersion {
+            id: lease.lease_id.clone(),
+            expected: lease.version,
+        }];
+        let mut ops = vec![
+            CommitOp::PatchNode {
                 id: lease.lease_id.clone(),
-                expected: lease.version,
-            }],
-            &[
-                CommitOp::PatchNode {
-                    id: lease.lease_id.clone(),
-                    patch: json!({
-                        "holder_boot_id": "",
-                        "expires_at_ms": 0,
-                        "fencing_token": lease.fencing_token,
-                        "completed_at_ms": now_ms,
-                    }),
-                    actor: OMITTED_ACTOR.into(),
-                },
-                CommitOp::AddTags {
-                    id: lease.lease_id.clone(),
-                    tags: vec![LEASE_COMPLETED_TAG.into()],
-                    actor: OMITTED_ACTOR.into(),
-                },
-            ],
-        );
+                patch: json!({
+                    "holder_boot_id": "",
+                    "expires_at_ms": 0,
+                    "fencing_token": lease.fencing_token,
+                    "completed_at_ms": now_ms,
+                }),
+                actor: OMITTED_ACTOR.into(),
+            },
+            CommitOp::AddTags {
+                id: lease.lease_id.clone(),
+                tags: vec![LEASE_COMPLETED_TAG.into()],
+                actor: OMITTED_ACTOR.into(),
+            },
+        ];
+        let commit_meta = match tick {
+            Some((node, text)) if self.would_accept_output(node, text, None, None) => {
+                let (emit_op, client_op_id, provenance) =
+                    build_tick_store_event(node, lease, text, now_ms)?;
+                ops.push(emit_op);
+                Some(cron_event_commit_meta(
+                    client_op_id,
+                    provenance,
+                    store_meta.bridged,
+                ))
+            }
+            _ => None,
+        };
+        let res = match commit_meta {
+            Some(ref meta) => store.commit_with_meta(&caller.principal, &pre, &ops, meta),
+            None => store.commit_as(&caller, &pre, &ops),
+        };
         match res {
-            Ok(_) => Ok(true),
-            Err(CommitError::PreconditionFailed(_)) => Ok(false),
+            Ok(cr) => Ok(!cr.deduped),
+            Err(CommitError::PreconditionFailed(_) | CommitError::IdempotencyConflict(_)) => {
+                Ok(false)
+            }
             Err(CommitError::PermissionDenied(msg)) => {
                 if Self::is_lease_fenced(store.as_ref(), lease)? {
                     Ok(false)
@@ -1287,6 +1520,45 @@ impl CronRuntime {
                 }
             }
             Err(err) => Err(err.to_string()),
+        }
+    }
+
+    /// Persists an accepted inbound `cron/signal_ingest` event as `cron.signal` via
+    /// [`CommitOp::EmitEvent`] with `CommitProvenance::UntrustedData`. Returns `Ok(true)` when a
+    /// new event was committed and `Ok(false)` when deduplicated by `client_op_id`.
+    fn emit_signal_to_store(
+        &self,
+        node: &CronTriggerNode,
+        text: &str,
+        raw_payload: Option<&Value>,
+        delivery_id: Option<&str>,
+        now_ms: u64,
+    ) -> Result<bool, RpcError> {
+        let (store, caller, store_meta) = self.require_event_store().map_err(|err| {
+            let code = if err.starts_with(PERMISSION_DENIED_PREFIX) {
+                RpcErrorCode::Forbidden
+            } else {
+                RpcErrorCode::InternalError
+            };
+            RpcError::new(code, redact_uri_passwords_in_text(&err))
+        })?;
+        let (emit_op, client_op_id, provenance) =
+            build_signal_store_event(node, text, raw_payload, delivery_id, now_ms)
+                .map_err(|err| RpcError::new(RpcErrorCode::InternalError, err))?;
+        let meta = cron_event_commit_meta(client_op_id, provenance, store_meta.bridged);
+        match store.commit_with_meta(&caller.principal, &[], &[emit_op], &meta) {
+            Ok(cr) => Ok(!cr.deduped),
+            Err(CommitError::IdempotencyConflict(_)) => Ok(false),
+            Err(err @ (CommitError::PermissionDenied(_) | CommitError::Vetoed { .. })) => Err(
+                RpcError::new(
+                    RpcErrorCode::Forbidden,
+                    redact_uri_passwords_in_text(&err.to_string()),
+                ),
+            ),
+            Err(err) => Err(RpcError::new(
+                RpcErrorCode::InternalError,
+                redact_uri_passwords_in_text(&err.to_string()),
+            )),
         }
     }
 
@@ -1886,6 +2158,40 @@ impl CronRuntime {
         *entry
     }
 
+    fn would_accept_output(
+        &self,
+        node: &CronTriggerNode,
+        text: &str,
+        payload: Option<&Value>,
+        explicit_dedup_key: Option<&str>,
+    ) -> bool {
+        if node.status == TriggerStatus::Paused {
+            return false;
+        }
+        let job = &node.job;
+        if !evaluate_job_filter(job, text, payload) {
+            return false;
+        }
+        if job.digest_window_ms.unwrap_or(0) > 0 {
+            return true;
+        }
+        if job.dedup_key.is_some() || explicit_dedup_key.is_some() {
+            let dkey = explicit_dedup_key
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    resolve_dedup_key(job.dedup_key.as_deref(), &job.name, text, payload)
+                });
+            return self
+                .digest
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .would_accept_direct_scoped(&node.tenant_id, &job.name, &dkey, text);
+        }
+        true
+    }
+
     fn route_output(
         &self,
         node: &CronTriggerNode,
@@ -1898,7 +2204,7 @@ impl CronRuntime {
             return RouteOutcome::Paused;
         }
         let job = &node.job;
-        if !evaluate_filter(job.filter.as_ref(), text, payload) {
+        if !evaluate_job_filter(job, text, payload) {
             return RouteOutcome::FilteredOut;
         }
         let dkey = explicit_dedup_key
@@ -2054,6 +2360,20 @@ impl CronRuntime {
                 .and_then(|v| v.get("dedup_key"))
                 .and_then(Value::as_str)
         });
+        let mut store_persisted = false;
+        if node.job.emit_to_store
+            && self.would_accept_output(&node, &text, payload_ref, explicit_key)
+        {
+            // Prefer an explicit per-delivery `payload.delivery_id` over `dedup_key` so
+            // updated-text deliveries sharing a stateful `dedup_key` persist distinctly.
+            let delivery_id = payload_ref
+                .and_then(|v| v.get("delivery_id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| explicit_key.filter(|s| !s.trim().is_empty()));
+            store_persisted =
+                self.emit_signal_to_store(&node, &text, payload_ref, delivery_id, now_ms)?;
+        }
         let outcome = self.route_output(&node, &text, payload_ref, now_ms, explicit_key);
         let res = match outcome {
             RouteOutcome::Paused => SignalIngestRes {
@@ -2083,15 +2403,20 @@ impl CronRuntime {
                 trigger_id: node.id,
                 payload: None,
             },
-            RouteOutcome::Emit(p) => SignalIngestRes {
-                accepted: true,
-                filtered_out: false,
-                paused: false,
-                queued_digest: false,
-                tenant_id: node.tenant_id,
-                trigger_id: node.id,
-                payload: Some(p),
-            },
+            RouteOutcome::Emit(mut p) => {
+                if store_persisted {
+                    p.extra.insert(EXTRA_STORE_EMITTED.into(), json!(true));
+                }
+                SignalIngestRes {
+                    accepted: true,
+                    filtered_out: false,
+                    paused: false,
+                    queued_digest: false,
+                    tenant_id: node.tenant_id,
+                    trigger_id: node.id,
+                    payload: Some(p),
+                }
+            }
         };
         Ok(res)
     }
@@ -2207,7 +2532,18 @@ impl CronRuntime {
                         format!("invalid {EVENT_CRON_FIRE} payload: {e}"),
                     )
                 })?;
-                tick.turn = true;
+                // Shell-free/empty `emit_to_store` ticks stay non-turn so they produce zero LLM
+                // turns when consumed purely via the Store event log. Non-empty signals
+                // (including JSON payloads stringified into `text`) intentionally keep legacy
+                // in-process `turn = true` waking while their persisted `cron.signal` Store
+                // event records `turn = false`.
+                let store_emitted_empty = tick.text.trim().is_empty()
+                    && tick
+                        .extra
+                        .get(EXTRA_STORE_EMITTED)
+                        .and_then(Value::as_bool)
+                        == Some(true);
+                tick.turn = !store_emitted_empty;
                 let mut cs = match plugin_state.get(CronState::KEY) {
                     Some(raw) => serde_json::from_value::<CronState>(raw.clone()).map_err(|e| {
                         RpcError::new(
@@ -2482,7 +2818,15 @@ pub fn plugin_builder(runtime: CronRuntime) -> PluginBuilder {
             let rt = Arc::clone(&rt_obs);
             async move {
                 if ev.kind == EVENT_CRON_SIGNAL {
-                    if let Some(payload) = rt.ingest_signal(ev.payload, epoch_now_ms())? {
+                    let rt_sig = Arc::clone(&rt);
+                    let payload = tokio::task::spawn_blocking(move || {
+                        rt_sig.ingest_signal(ev.payload, epoch_now_ms())
+                    })
+                    .await
+                    .map_err(|e| {
+                        RpcError::new(RpcErrorCode::InternalError, format!("cron worker join: {e}"))
+                    })??;
+                    if let Some(payload) = payload {
                         let _ = rt.direct_tx.send(payload);
                     }
                 }

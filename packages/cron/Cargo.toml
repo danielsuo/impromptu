@@ -28,6 +28,8 @@ name = "cron_host_bin"
 path = "tests/cron_host_bin.rs"
 
 [dependencies]
+chrono.workspace = true
+chrono-tz.workspace = true
 impromptu_core.workspace = true
 nix.workspace = true
 process-wrap.workspace = true

@@ -660,7 +660,7 @@ pub async fn run_pkg_command(
         PkgCommand::Disable { target, scope, with_connected, yes, force, dry_run, json } => {
             let as_json = *json || fmt == OutputFormat::Json;
             if let Some(scope) = scope.as_deref() {
-                return run_scoped_group_toggle(
+                run_scoped_group_toggle(
                     ScopedToggleArgs {
                         target,
                         enabled: false,
@@ -672,7 +672,11 @@ pub async fn run_pkg_command(
                     },
                     cfg,
                     fmt,
-                );
+                )?;
+                if !*dry_run {
+                    crate::builtins::sweep_cos_on_configured_store_if_present(cfg).await?;
+                }
+                return Ok(());
             }
             let rep = crate::pkg::disable_target(
                 &paths,
@@ -680,6 +684,9 @@ pub async fn run_pkg_command(
                 &ToggleOpts { cascade: *with_connected, force: *force, dry_run: *dry_run },
             )
             .map_err(|e| e.to_string())?;
+            if !rep.dry_run {
+                crate::builtins::sweep_cos_on_configured_store_if_present(cfg).await?;
+            }
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?);
             } else {
@@ -914,6 +921,9 @@ pub async fn run_uninstall_command(
     )
     .await
     .map_err(|e| e.to_string())?;
+    if !args.dry_run && !rep.already_absent {
+        crate::builtins::sweep_cos_on_configured_store_if_present(cfg).await?;
+    }
     if as_json {
         println!("{}", serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?);
     } else if rep.already_absent {

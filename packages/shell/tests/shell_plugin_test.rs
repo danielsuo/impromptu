@@ -869,6 +869,7 @@ async fn shell_plugin_isolates_concurrent_trusted_cwd_env_and_rejects_untrusted_
             "IMP_PRINCIPAL": "w-a",
             "IMP_STORE_ADMIN_TOKEN": "leak-admin",
             "IMP_STORE_AUTH_TOKEN": "leak-auth",
+            "IMP_STORE_SCOPE_TOKEN": "leak-scope",
             "OPENAI_API_KEY": "leak-key",
         }),
     );
@@ -886,7 +887,7 @@ async fn shell_plugin_isolates_concurrent_trusted_cwd_env_and_rejects_untrusted_
         }),
     );
 
-    let cmd_a = "sleep 0.1; printf 'from-a' > marker.txt; pwd -P; printf 'ENV=%s|%s|%s|%s|%s|%s\\n' \"$IMP_TASK_ID\" \"$IMP_TIER\" \"$IMP_PRINCIPAL\" \"${IMP_STORE_ADMIN_TOKEN:-}\" \"${IMP_STORE_AUTH_TOKEN:-}\" \"${OPENAI_API_KEY:-}\"";
+    let cmd_a = "sleep 0.1; printf 'from-a' > marker.txt; pwd -P; printf 'ENV=%s|%s|%s|%s|%s|%s|%s\\n' \"$IMP_TASK_ID\" \"$IMP_TIER\" \"$IMP_PRINCIPAL\" \"${IMP_STORE_ADMIN_TOKEN:-}\" \"${IMP_STORE_AUTH_TOKEN:-}\" \"${IMP_STORE_SCOPE_TOKEN:-}\" \"${OPENAI_API_KEY:-}\"";
     let cmd_b = "printf 'from-b' > marker.txt; sleep 0.1; pwd -P; printf 'ENV=%s|%s|%s\\n' \"$IMP_TASK_ID\" \"$IMP_TIER\" \"$IMP_PRINCIPAL\"";
     let (res_a, res_b) = tokio::join!(
         call(&mut ctx_a, "run_shell_command", json!({"command": cmd_a})),
@@ -900,7 +901,7 @@ async fn shell_plugin_isolates_concurrent_trusted_cwd_env_and_rejects_untrusted_
         "ctx_a must run in ws_a ({}), got:\n{out_a}",
         ws_a_canon.display()
     );
-    assert!(out_a.contains("ENV=task-a|dev|w-a|||"), "ctx_a env mismatch/leak:\n{out_a}");
+    assert!(out_a.contains("ENV=task-a|dev|w-a||||"), "ctx_a env mismatch/leak:\n{out_a}");
     assert!(
         out_b.lines().any(|l| l.trim() == ws_b_canon.to_string_lossy()),
         "ctx_b must run in ws_b ({}), got:\n{out_b}",

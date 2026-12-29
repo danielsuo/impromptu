@@ -1,0 +1,84 @@
+# Opt-in Chief of Staff sidecar for packages/github.
+# Inert when packages/cos is disabled; single-Scope, agent_self only.
+schema_version = 1
+provider = "github"
+
+[[triggers]]
+id = "issue_activity"
+title = "GitHub issue or comment synced"
+listener_kind = "signal"
+event_kinds = ["github.issue.synced", "github.comment.synced"]
+subject_key_field = "payload.issue_key"
+dedupe_key_template = "github:{repo}:{issue_number}:{event_id}"
+coalesce_window_ms = 120000
+max_coalesce_items = 20
+default_trust_class = "untrusted_external"
+default_provenance = "untrusted_data"
+urgent_when_json = { "payload.labels_contains" = "p0" }
+
+[[loops]]
+id = "issue_followup"
+title = "Issue triage and unanswered-question follow-up"
+description = "Watches synced issues for open maintainer questions, waits 24h for a reply, and stages a draft response for explicit human approval."
+cardinality = "per_subject_key"
+max_active_runs_per_scope = 32
+default_enabled = false
+entry = "check"
+start_triggers = ["github.issue_activity"]
+acting_mode = "agent_self"
+max_iterations = 6
+max_steps_per_iter = 8
+min_cooldown_ms = 60000
+max_event_hops = 4
+quiet_streak_pause_after = 3
+inactivity_pause_days = 7
+
+[loops.budget]
+tokens = 40000
+cost_micros = 250000
+steps = 48
+agents = 6
+global_repairs = 4
+ttl_ms = 604800000
+max_depth = 2
+
+[[loops.steps]]
+id = "check"
+loop_header = true
+kind = "probe"
+tool = "github_issue_get"
+door = "read"
+timeout_ms = 10000
+allowed_next = ["wait_reply", "draft_reply"]
+allow_done = true
+
+[[loops.steps]]
+id = "wait_reply"
+kind = "wait"
+matcher_trigger = "github.issue_activity"
+timeout_ms = 86400000
+on_event = "check"
+on_timeout = "draft_reply"
+allowed_next = ["check", "draft_reply"]
+
+[[loops.steps]]
+id = "draft_reply"
+kind = "agent"
+context_mode = "clear"
+max_door = "read"
+allowed_tools = ["github_issue_get", "github_issue_list", "cos_step_return"]
+stage_target_tool = "github_issue_comment"
+stage_policy = "always_review"
+timeout_ms = 90000
+allowed_next = ["send_approved", "check"]
+allow_done = true
+
+[[loops.steps]]
+id = "send_approved"
+kind = "actuate_draft"
+requires_human_approval = true
+target_tool = "github_issue_comment"
+execution_door = "one_way"
+timeout_ms = 30000
+allowed_next = ["check"]
+allow_done = true

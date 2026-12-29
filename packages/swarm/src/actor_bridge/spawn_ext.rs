@@ -1710,7 +1710,7 @@ fn rebind_inproc_child_store(
     let shared_tools = crate::store_host::SharedTurnStoreResolver(Arc::clone(&child_tools));
     register_agent_tools(&mut fresh_ctx, &shared_tools);
     register_swarm_domain_tools(&mut fresh_ctx, &shared_tools);
-    let should_rebind = |f: &Func| f.is_tool() || f.name == crate::PULSE_COLLECT_WAITING;
+    let should_rebind = |f: &Func| f.is_tool();
     let fresh_map: HashMap<String, Func> = fresh_ctx
         .funcs
         .into_iter()

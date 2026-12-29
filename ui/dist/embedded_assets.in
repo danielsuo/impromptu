@@ -58,6 +58,7 @@
     EmbeddedUiAsset { path: "ui/components/kpi.js", bytes: include_bytes!("../components/dist/kpi.js") },
     EmbeddedUiAsset { path: "ui/components/list.css", bytes: include_bytes!("../components/list.css") },
     EmbeddedUiAsset { path: "ui/components/list.js", bytes: include_bytes!("../components/dist/list.js") },
+    EmbeddedUiAsset { path: "ui/components/listening_pill.js", bytes: include_bytes!("../components/dist/listening_pill.js") },
     EmbeddedUiAsset { path: "ui/components/markdown.css", bytes: include_bytes!("../components/markdown.css") },
     EmbeddedUiAsset { path: "ui/components/markdown.js", bytes: include_bytes!("../components/dist/markdown.js") },
     EmbeddedUiAsset { path: "ui/components/menu.css", bytes: include_bytes!("../components/menu.css") },

@@ -541,7 +541,11 @@ pub(crate) fn apply_table_put(
         .map_err(CommitError::Backend)?
         .ok_or_else(|| CommitError::Backend(format!("missing row after table_put on '{}'", spec.name)))?;
     if !silent {
-        let pl = table_event_payload(&spec.name, &pk, row.version, None);
+        let mut pl = table_event_payload(&spec.name, &pk, row.version, None);
+        crate::policy::stamp_table_event_payload_scope(
+            &mut pl,
+            row.columns.get(crate::policy::SCOPE_ID_FIELD),
+        );
         let target = table_event_target(&spec.name, &pk);
         push_ev(
             tx,
@@ -613,7 +617,11 @@ pub(crate) fn apply_table_patch(
         .map_err(CommitError::Backend)?
         .ok_or_else(|| CommitError::Backend(format!("missing row after table_patch on '{}'", spec.name)))?;
     if !silent {
-        let pl = table_event_payload(&spec.name, &pk, row.version, Some(&patched_names));
+        let mut pl = table_event_payload(&spec.name, &pk, row.version, Some(&patched_names));
+        crate::policy::stamp_table_event_payload_scope(
+            &mut pl,
+            row.columns.get(crate::policy::SCOPE_ID_FIELD),
+        );
         let target = table_event_target(&spec.name, &pk);
         push_ev(
             tx,

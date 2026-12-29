@@ -50,6 +50,10 @@ use crate::scoped_tokens::{
     handle_refresh_scoped_token, handle_revoke_member, handle_revoke_scoped_token,
     ScopedTokenConfig, ScopedTokenStore,
 };
+use crate::scopes::{
+    handle_attenuate_scope_token, handle_bump_scope_epoch, handle_create_scope, handle_get_scope,
+    handle_mint_scope_token,
+};
 use crate::sse::{handle_events, SseHub};
 use crate::tailscale::{
     handle_get_remote_access, TailscaleServeUnixListener, TailscaleUnixPeerCred,
@@ -75,6 +79,7 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
 
 #[derive(Clone)]
 pub(crate) struct AppState {
@@ -88,6 +93,7 @@ pub(crate) struct AppState {
     pub(crate) bound_port: Arc<AtomicU16>,
     pub(crate) op_renew_handler: Option<Arc<dyn OpRenewHandler>>,
     pub(crate) exchange_secret: [u8; 32],
+    pub(crate) scope_token_secret: Arc<Zeroizing<[u8; 32]>>,
     pub(crate) config: Arc<StoreHttpConfig>,
     pub(crate) role: ServerRole,
     pub(crate) display_name: Option<String>,
@@ -133,6 +139,7 @@ pub struct StoreHttpServerBuilder {
     tailscale_bin: Option<PathBuf>,
     op_renew_handler: Option<Arc<dyn OpRenewHandler>>,
     exchange_secret: Option<[u8; 32]>,
+    scope_token_secret: Option<Zeroizing<[u8; 32]>>,
     push_vapid_override: Option<VapidKeyPair>,
     allow_loopback_http_push: bool,
     config: StoreHttpConfig,
@@ -164,6 +171,7 @@ impl StoreHttpServerBuilder {
             tailscale_bin: None,
             op_renew_handler: None,
             exchange_secret: None,
+            scope_token_secret: None,
             push_vapid_override: None,
             allow_loopback_http_push: false,
             config: StoreHttpConfig::default(),
@@ -385,6 +393,15 @@ impl StoreHttpServerBuilder {
         self
     }
 
+    /// Configures the 32-byte HMAC-SHA256 secret used to mint and verify signed
+    /// `st1.*` [`impromptu_store::ScopeToken`]s (defaults to
+    /// `server_auth.secret()` when armed, or a fresh ephemeral secret from
+    /// [`generate_store_secret`]). Never exposed via any getter or HTTP route.
+    pub fn scope_token_secret(mut self, secret: [u8; 32]) -> Self {
+        self.scope_token_secret = Some(Zeroizing::new(secret));
+        self
+    }
+
     pub fn rev_epoch(mut self, rev_epoch: impl Into<String>) -> Self {
         self.rev_epoch = Some(rev_epoch.into());
         self
@@ -552,6 +569,13 @@ impl StoreHttpServerBuilder {
             Some(s) => s,
             None => generate_store_secret()?,
         };
+        let scope_token_secret = Arc::new(match self.scope_token_secret {
+            Some(s) => s,
+            None => match self.server_auth.secret() {
+                Some(s) => Zeroizing::new(*s),
+                None => Zeroizing::new(generate_store_secret()?),
+            },
+        });
         let push = PushRuntime::new(
             config.push.clone(),
             self.allow_loopback_http_push,
@@ -569,6 +593,7 @@ impl StoreHttpServerBuilder {
             bound_port: Arc::new(AtomicU16::new(0)),
             op_renew_handler: self.op_renew_handler,
             exchange_secret,
+            scope_token_secret,
             config: Arc::new(config),
             role: self.role,
             display_name: self.display_name,
@@ -713,6 +738,17 @@ impl StoreHttpServer {
                 post(handle_create_invite).get(handle_list_invites),
             )
             .route("/api/v1/invites/{invite_id}", delete(handle_revoke_invite))
+            .route("/api/v1/scopes", post(handle_create_scope))
+            .route("/api/v1/scopes/{scope_id}", get(handle_get_scope))
+            .route(
+                "/api/v1/scopes/{scope_id}/epoch",
+                post(handle_bump_scope_epoch),
+            )
+            .route("/api/v1/scope-tokens", post(handle_mint_scope_token))
+            .route(
+                "/api/v1/scope-tokens/attenuate",
+                post(handle_attenuate_scope_token),
+            )
             .route("/api/v1/commit", post(handle_commit))
             .route("/api/v1/read", post(handle_read))
             .route("/api/v1/table_revs", post(handle_table_revs))

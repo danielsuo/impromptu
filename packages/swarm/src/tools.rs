@@ -27,11 +27,8 @@ use crate::edges::{
 };
 use crate::migrate::{migrate_store_graph, StoreMigrateReq};
 use crate::reactions::{apply_reaction, ReactReq};
-use crate::waiting::{
-    collect_waiting_for_pulse, set_waiting_on, waiting_pulse_store_hint, SetWaitingOnReq,
-    PULSE_COLLECT_WAITING,
-};
-use impromptu_core::{Context, Func, Input, Output};
+use crate::waiting::{set_waiting_on, SetWaitingOnReq};
+use impromptu_core::{Context, Func, Input};
 use crate::store_config::{
     resolve_default_store_db_path, SwarmStoreAttachment, SwarmStoreConfig,
 };
@@ -57,42 +54,6 @@ use impromptu_core::tool::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
-
-/// Registers the optional, non-tool read-only `pulse.collect.waiting` pull contributor `Func`
-/// (zero dependency on any `pulse` crate; keeps `SWARM_DOMAIN_TOOL_NAMES` and `ContractGraph` clean).
-pub fn register_waiting_pulse_collector<R: IntoTurnStoreResolver + ?Sized>(
-    ctx: &mut Context,
-    tools: &R,
-) {
-    if ctx.funcs.iter().any(|f| f.name == PULSE_COLLECT_WAITING) {
-        return;
-    }
-    let reg = tools.to_turn_store_resolver();
-    let func = Func::on(PULSE_COLLECT_WAITING, [] as [&str; 0], move |inp: Input, _state| {
-        let reg = Arc::clone(&reg);
-        async move {
-            let trusted = inp.ctx().map(|c| c.trusted().clone());
-            let payload = inp.event.payload;
-            let store_hint = waiting_pulse_store_hint(&payload)?;
-            let store = reg
-                .resolve_turn_store(
-                    store_hint.as_deref(),
-                    trusted.as_deref(),
-                    StoreAccessKind::Read,
-                )?
-                .backend;
-            let value = tokio::task::spawn_blocking(move || {
-                collect_waiting_for_pulse(store.as_ref(), &payload)
-            })
-            .await
-            .map_err(|e| format!("{PULSE_COLLECT_WAITING}: {e}"))??;
-            Ok(Output { value, ..Output::default() })
-        }
-    })
-    .with_meta_field("plugin", json!("actor_bridge"))
-    .with_door(DoorClass::Read);
-    ctx.func(func);
-}
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -736,7 +697,6 @@ pub fn register_swarm_domain_tools<R: IntoTurnStoreResolver + ?Sized>(
             }
         }
     }
-    register_waiting_pulse_collector(ctx, &crate::store_host::SharedTurnStoreResolver(Arc::clone(tools)));
 }
 
 #[derive(Debug, Clone, Default)]

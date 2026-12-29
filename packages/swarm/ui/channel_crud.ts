@@ -936,6 +936,14 @@ import {
   type SwarmDirectStoreConfig,
   type SwarmResolvedDirectStore,
   DS_ENC,
+  SWARM_BRIEF_ACTIONS_PATH,
+  SWARM_NODES_PREFIX,
+  SWARM_REPLY_PATH,
+  TERMINAL_TASK_TAGS,
+  V1_MAX_BODY_BYTES,
+  buildBriefPayload,
+  buildModelCatalog,
+  collectActiveSnoozes,
   deriveSwarmCompositeMeta,
   dispatchSwarmDirectCommand,
   dsIsRec,
@@ -1204,91 +1212,6 @@ function buildChannelFeedPayload(
   };
 }
 
-function collectActiveSnoozes(
-  overlayNode: StoreRawNode | null,
-  now: number,
-): { readonly ids: string[]; readonly nextExpiryMs: number | null } {
-  const snoozed = dsIsRec(overlayNode?.body['snoozed']) ? overlayNode!.body['snoozed'] as Record<string, unknown> : {};
-  const ids: string[] = [];
-  let nextExpiryMs: number | null = null;
-  for (const [id, raw] of Object.entries(snoozed)) {
-    if (!dsIsRec(raw)) continue;
-    const until = dsNumOf(raw['until_ms'], 0);
-    if (until > now) {
-      ids.push(id);
-      if (nextExpiryMs === null || until < nextExpiryMs) nextExpiryMs = until;
-    }
-  }
-  ids.sort();
-  return { ids, nextExpiryMs };
-}
-
-function buildBriefPayload(
-  tasks: readonly StoreRawNode[],
-  bindings: readonly StoreRawNode[],
-  overlayNode: StoreRawNode | null,
-  now: number,
-  snoozedIds: readonly string[],
-  nextExpiryMs: number | null,
-): Record<string, unknown> {
-  const dismissed = dsIsRec(overlayNode?.body['dismissed']) ? overlayNode!.body['dismissed'] as Record<string, unknown> : {};
-  const snoozedSet = new Set(snoozedIds);
-  const decide: Record<string, unknown>[] = [];
-  for (const tn of tasks) {
-    const status = dsStrOf(tn.body['status'], 'todo');
-    if (status === 'done' || status === 'archived') continue;
-    const rev = String(tn.version);
-    const dis = dsIsRec(dismissed[tn.id]) ? dismissed[tn.id] as Record<string, unknown> : null;
-    if (dis && dsStrOf(dis['revision']) === rev) continue;
-    if (snoozedSet.has(tn.id)) continue;
-    const waits = extractWaitingOnFromNode(tn);
-    const needsHuman = waits.some((w) => w['kind'] === 'human') || status === 'blocked' || status === 'in_review';
-    if (!needsHuman) continue;
-    const kind = status === 'in_review' ? 'review' : status === 'blocked' ? 'blocked' : 'decision';
-    decide.push({
-      id: tn.id,
-      kind,
-      source: 'tasks',
-      priority: dsNumOf(tn.body['priority'], 2),
-      title: dsStrOf(tn.body['title'], tn.id),
-      summary: dsStrOf(tn.body['description']),
-      revision: rev,
-      updated_at_ms: dsNumOf(tn.body['updated_at_ms'], tn.updated_at),
-      actions: [],
-      route: { kind: 'reply', path: `/api/nodes/${encodeURIComponent(tn.id)}/reply`, node_id: tn.id, label: 'Reply' },
-    });
-  }
-  for (const bn of bindings) {
-    const st = dsStrOf(bn.body['status'], 'pending');
-    if (st !== 'pending') continue;
-    const rev = dsStrOf(bn.body['revision'], String(bn.version));
-    const dis = dsIsRec(dismissed[bn.id]) ? dismissed[bn.id] as Record<string, unknown> : null;
-    if (dis && dsStrOf(dis['revision']) === rev) continue;
-    decide.push({
-      id: bn.id,
-      kind: 'triage',
-      source: dsStrOf(bn.body['source'], dsStrOf(bn.body['source_plugin'], 'triage')),
-      priority: dsNumOf(bn.body['priority'], 2),
-      title: dsStrOf(bn.body['title'], bn.id),
-      summary: dsStrOf(bn.body['summary'], dsStrOf(bn.body['headline'])),
-      revision: rev,
-      updated_at_ms: dsNumOf(bn.body['updated_at_ms'], bn.updated_at),
-      actions: [],
-    });
-  }
-  return {
-    ok: true,
-    schema_version: 1,
-    decide_count: decide.length,
-    decide_truncated: false,
-    now_ms: now,
-    head_seq: 0,
-    next_expiry_ms: nextExpiryMs,
-    plugins: {},
-    decide,
-  };
-}
-
 function readScopeScopeKeyForTarget(path: string, targetId: string): string {
   if (path.startsWith('/api/channels/')) return !targetId || targetId === 'main' ? 'main' : `channel:${targetId}`;
   return `thread:${targetId}`;
@@ -1393,7 +1316,7 @@ export async function swarmDirectFetch(
       const beforeId = hasCursor ? (parsedUrl.searchParams.get('before_id')?.trim() || undefined) : undefined;
       const threadRootId = parsedUrl.searchParams.get('thread_root_id')?.trim() ?? '';
       if (threadRootId) {
-        const startRes = await v1ReadNode(client, ds, threadRootId, sig, fx);
+        const startRes = await v1ReadNode(client, ds, threadRootId, sig, fx, null);
         if (!startRes.resp.ok) return jsonResp(startRes.resp.status, startRes.data);
         if (!startRes.node) return jsonResp(404, { ok: false, error: 'Thread root not found' });
         let rootNode = startRes.node;
@@ -1408,7 +1331,7 @@ export async function swarmDirectFetch(
             || dsStrOf(rootNode.body['thread_id']).trim();
           if (!parentId || seen.has(parentId)) break;
           seen.add(parentId);
-          const pRes = await v1ReadNode(client, ds, parentId, sig, fx);
+          const pRes = await v1ReadNode(client, ds, parentId, sig, fx, null);
           if (!pRes.resp.ok) return jsonResp(pRes.resp.status, pRes.data);
           walkResps.push([pRes.resp]);
           if (!pRes.node) break;
@@ -1421,7 +1344,7 @@ export async function swarmDirectFetch(
           limit,
           ...(beforeTs !== undefined ? { before_ts: beforeTs } : {}),
           ...(beforeId ? { before_id: beforeId } : {}),
-        }, sig, fx);
+        }, sig, fx, null);
         if (!treeRes.resp.ok) return jsonResp(treeRes.resp.status, treeRes.data);
         const meta = await deriveSwarmCompositeMeta('feed:thread', {
           root: rootNode.id, req: threadRootId, limit,
@@ -1486,8 +1409,8 @@ export async function swarmDirectFetch(
         mRes.nextBeforeTs, mRes.nextBeforeId, rmRes?.rows ?? [], wRes?.nodes ?? [], principal, !hasCursor,
       ));
     }
-    if (path.startsWith('/api/nodes/') && path.endsWith('/body')) {
-      const id = decodeURIComponent(path.slice('/api/nodes/'.length, -'/body'.length));
+    if (path.startsWith(SWARM_NODES_PREFIX) && path.endsWith('/body')) {
+      const id = decodeURIComponent(path.slice(SWARM_NODES_PREFIX.length, -'/body'.length));
       const rd = await v1ReadNode(client, ds, id, sig, fx);
       if (!rd.resp.ok) return jsonResp(rd.resp.status, rd.data);
       if (!rd.node) return jsonResp(404, { error: `Node '${id}' not found` });
@@ -1502,8 +1425,8 @@ export async function swarmDirectFetch(
     }
     if (path === '/api/waiting') {
       const [tRes, mRes] = await Promise.all([
-        v1QueryNodes(client, ds, ['task'], sig, 200, fx),
-        v1QueryNodes(client, ds, ['message'], sig, 200, fx),
+        v1QueryNodes(client, ds, ['task'], sig, 200, fx, { maxPages: 2, exclusion: { exclude_tags: [...TERMINAL_TASK_TAGS] } }),
+        v1QueryNodes(client, ds, ['message'], sig, 200, fx, { maxPages: 2, exclusion: { exclude_tags: ['superseded', 'deleted'] } }),
       ]);
       for (const r of [tRes, mRes]) if (!r.resp.ok) return jsonResp(r.resp.status, r.data);
       const items: Record<string, unknown>[] = [];
@@ -1514,16 +1437,22 @@ export async function swarmDirectFetch(
       return jsonResp(200, { ok: true, store_id: ds.storeId, items });
     }
     if (path === '/api/brief') {
-      const [tRes, bRes, ovRes] = await Promise.all([
-        v1QueryNodes(client, ds, ['task'], sig, 200, fx),
-        v1QueryNodes(client, ds, ['triage:pending'], sig, 200, fx),
+      const [tRes, bRes, iRes, ovRes] = await Promise.all([
+        v1QueryNodes(client, ds, ['task'], sig, 200, fx, { maxPages: 2, exclusion: { exclude_tags: [...TERMINAL_TASK_TAGS] } }),
+        v1QueryNodes(client, ds, ['triage:pending'], sig, 200, fx, { maxPages: 2 }),
+        v1QueryNodes(client, ds, ['inbox', 'status:pending'], sig, 200, fx, { maxPages: 2 }),
         v1ReadNode(client, ds, `state:${principal}:swarm.brief.default`, sig, fx),
       ]);
-      for (const r of [tRes, bRes, ovRes]) if (!r.resp.ok) return jsonResp(r.resp.status, r.data);
+      for (const r of [tRes, bRes, iRes, ovRes]) if (!r.resp.ok) return jsonResp(r.resp.status, r.data);
       const now = Date.now();
-      const snz = collectActiveSnoozes(ovRes.node, now);
-      const meta = await deriveSwarmCompositeMeta('brief', { principal, snoozed: snz.ids }, ds.storeId, [tRes.resps, bRes.resps, [ovRes.resp]]);
-      return respondWithCompositeEtag(inm, meta, () => buildBriefPayload(tRes.nodes, bRes.nodes, ovRes.node, now, snz.ids, snz.nextExpiryMs));
+      const snz = collectActiveSnoozes(ovRes.node, now, iRes.nodes);
+      const meta = await deriveSwarmCompositeMeta('brief', { principal, snoozed: snz.ids }, ds.storeId, [tRes.resps, bRes.resps, iRes.resps, [ovRes.resp]]);
+      const headSeq = Number(meta.headers['x-imp-store-seq'] ?? '0') || 0;
+      const truncated = !tRes.exhausted || !bRes.exhausted || !iRes.exhausted;
+      return respondWithCompositeEtag(inm, meta, () => buildBriefPayload(
+        tRes.nodes, bRes.nodes, iRes.nodes, ovRes.node, now, snz.ids, snz.nextExpiryMs,
+        extractWaitingOnFromNode, { storeId: ds.storeId, principal, headSeq, truncated },
+      ));
     }
     if (path === '/api/agents') {
       const [aRes, rRes] = await Promise.all([
@@ -1539,8 +1468,12 @@ export async function swarmDirectFetch(
     }
     if (path.startsWith('/api/agents/')) {
       const id = decodeURIComponent(path.slice('/api/agents/'.length).split('/')[0] ?? '');
-      const rd = await v1ReadNode(client, ds, id.includes(':') ? id : `actor:${id}`, sig, fx);
+      let rd = await v1ReadNode(client, ds, id.includes(':') ? id : `agent:${id}`, sig, fx);
       if (!rd.resp.ok) return jsonResp(rd.resp.status, rd.data);
+      if (!rd.node && !id.includes(':')) {
+        rd = await v1ReadNode(client, ds, `actor:${id}`, sig, fx);
+        if (!rd.resp.ok) return jsonResp(rd.resp.status, rd.data);
+      }
       if (!rd.node) return jsonResp(404, { error: `Agent '${id}' not found` });
       return jsonResp(200, { ok: true, agent: mapActorToAgentRecord(rd.node) });
     }
@@ -1562,15 +1495,15 @@ export async function swarmDirectFetch(
       }));
     }
     if (path === '/api/models/catalog') {
-      const rRes = await v1QueryNodes(client, ds, ['agent_runtime'], sig, 200, fx);
-      if (!rRes.resp.ok) return jsonResp(rRes.resp.status, rRes.data);
-      const models: Record<string, unknown>[] = [];
-      for (const n of rRes.nodes) {
-        for (const m of dsStrArr(n.body['models'])) {
-          models.push({ id: m, label: m, source_plugin: dsStrOf(n.body['plugin_id'], 'agents'), available: true });
-        }
+      const [mRes, rRes] = await Promise.all([
+        v1TableQuery(client, ds, 'models', sig, 1000, fx),
+        v1QueryNodes(client, ds, ['agent_runtime'], sig, 200, fx),
+      ]);
+      if (!mRes.resp.ok && mRes.resp.status !== 400 && mRes.resp.status !== 404) {
+        return jsonResp(mRes.resp.status, mRes.data);
       }
-      return jsonResp(200, { ok: true, models });
+      if (!rRes.resp.ok) return jsonResp(rRes.resp.status, rRes.data);
+      return jsonResp(200, { ok: true, models: buildModelCatalog(mRes.rows, rRes.nodes) });
     }
     if (path.startsWith('/api/ops/')) {
       const opId = decodeURIComponent(path.slice('/api/ops/'.length));
@@ -1581,7 +1514,7 @@ export async function swarmDirectFetch(
   }
 
   if (path === '/api/read' && method === 'POST') {
-    const { resp, data } = await v1Post(client, ds, 'read', { op: 'read', read: body }, sig, fx);
+    const { resp, data } = await v1Post(client, ds, 'read', { op: 'read', read: body, max_body_bytes: V1_MAX_BODY_BYTES }, sig, fx);
     if (!resp.ok) return jsonResp(resp.status, data);
     return jsonResp(200, dsIsRec(data['result']) ? data['result'] : {});
   }
@@ -1654,8 +1587,8 @@ export async function swarmDirectFetch(
     return jsonResp(200, { ok: true, seq: headSeq, head_seq: headSeq, previous_id: cid, renamed: false, changed: true, channel: mapUserChannelRecord({ ...rd.node, body: nextBody, version: rd.node.version + 1 }) });
   }
 
-  if ((path === '/api/reply' || (path.startsWith('/api/nodes/') && path.endsWith('/reply'))) && method === 'POST') {
-    const nodeTarget = path.startsWith('/api/nodes/') ? decodeURIComponent(path.slice('/api/nodes/'.length, -'/reply'.length)) : '';
+  if ((path === SWARM_REPLY_PATH || (path.startsWith(SWARM_NODES_PREFIX) && path.endsWith('/reply'))) && method === 'POST') {
+    const nodeTarget = path.startsWith(SWARM_NODES_PREFIX) ? decodeURIComponent(path.slice(SWARM_NODES_PREFIX.length, -'/reply'.length)) : '';
     const replyTo = dsStrOf(body['node_id'], nodeTarget).trim();
     let threadId = dsStrOf(body['thread_id']).trim();
     if (!threadId && replyTo) {
@@ -1688,8 +1621,8 @@ export async function swarmDirectFetch(
     return jsonResp(200, { ok: true, id: meta.msgId, seq: headSeq, head_seq: headSeq, deduped: data['deduped'] === true });
   }
 
-  if (path.startsWith('/api/nodes/') && path.endsWith('/read') && method === 'POST') {
-    const nid = decodeURIComponent(path.slice('/api/nodes/'.length, -'/read'.length));
+  if (path.startsWith(SWARM_NODES_PREFIX) && path.endsWith('/read') && method === 'POST') {
+    const nid = decodeURIComponent(path.slice(SWARM_NODES_PREFIX.length, -'/read'.length));
     const scopeKey = readScopeScopeKeyForTarget(path, nid);
     const seqVal = dsNumOf(body['seq'], dsNumOf(body['last_read_seq'], 0));
     const { resp, data } = await putMonotonicReadMarker(client, ds, principal, scopeKey, seqVal, clientOpId, sig);
@@ -1698,8 +1631,8 @@ export async function swarmDirectFetch(
     return jsonResp(200, { ok: true, seq: headSeq, head_seq: headSeq });
   }
 
-  if (path.startsWith('/api/nodes/') && path.endsWith('/waiting') && method === 'POST') {
-    const nid = decodeURIComponent(path.slice('/api/nodes/'.length, -'/waiting'.length));
+  if (path.startsWith(SWARM_NODES_PREFIX) && path.endsWith('/waiting') && method === 'POST') {
+    const nid = decodeURIComponent(path.slice(SWARM_NODES_PREFIX.length, -'/waiting'.length));
     const rd = await v1ReadNode(client, ds, nid, sig);
     if (!rd.resp.ok) return jsonResp(rd.resp.status, rd.data);
     if (!rd.node) return jsonResp(404, { error: `Node '${nid}' not found` });
@@ -1717,7 +1650,7 @@ export async function swarmDirectFetch(
     return jsonResp(200, { ok: true, version: rd.node.version + 1, changed: nextWaits.length !== prevWaits.length, waiting_on: nextWaits });
   }
 
-  if (path === '/api/brief/actions' && method === 'POST') {
+  if (path === SWARM_BRIEF_ACTIONS_PATH && method === 'POST') {
     const action = dsStrOf(body['action']).trim();
     const itemId = dsStrOf(body['item_id']).trim();
     if (action === 'dismiss' || action === 'undismiss' || action === 'snooze' || action === 'unsnooze') {
@@ -1756,6 +1689,33 @@ export async function swarmDirectFetch(
       client_op_id: clientOpId,
     }, sig);
     return resp.ok ? jsonResp(200, { ok: true, head_seq: dsNumOf(data['head_seq'], 0) }) : jsonResp(resp.status, data);
+  }
+
+  if (method === 'POST') {
+    const pathSegs = path.replace(/\/+$/, '').split('/').filter(Boolean);
+    if (pathSegs.length === 4 && pathSegs[0] === 'api' && pathSegs[1] === 'inbox' && pathSegs[3] === 'respond') {
+      const dcMod = await import('@imp/components/decision_card.js');
+      const inboxId = dcMod.parseCanonicalDecisionRespondPath(path);
+      if (!inboxId) return jsonResp(400, { ok: false, code: 'E_VALIDATION', error: 'Invalid decision inbox path' });
+      const rd = await v1ReadNode(client, ds, inboxId, sig, fx, null);
+      if (!rd.resp.ok) return jsonResp(rd.resp.status, rd.data);
+      const built = dcMod.buildCanonicalDecisionRespondCommit(rd.node, body, principal, meta.tsMs);
+      if (!built.ok) return jsonResp(built.status, { ok: false, code: built.code, error: built.error });
+      if (!built.changed) return jsonResp(200, built.responseBody);
+      const { resp, data } = await v1Post(client, ds, 'commit', {
+        preconditions: built.preconditions,
+        ops: built.ops,
+        client_op_id: clientOpId,
+      }, sig, fx);
+      if (!resp.ok) return jsonResp(resp.status, data);
+      const headSeq = dsNumOf(data['head_seq'], 0);
+      return jsonResp(200, {
+        ...built.responseBody,
+        seq: headSeq,
+        head_seq: headSeq,
+        deduped: data['deduped'] === true,
+      });
+    }
   }
 
   if (path.startsWith('/api/agents') || path.startsWith('/api/roles/pools')) {

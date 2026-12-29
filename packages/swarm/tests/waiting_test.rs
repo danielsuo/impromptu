@@ -1859,134 +1859,21 @@ fn oop_rpc_swarm_validates_and_persists_services_waits_across_sqlite_restart() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pulse_collect_waiting_hook_and_manifest_contract_cleanliness() {
+async fn waiting_manifest_contract_cleanliness() {
     use impromptu_core::plugin::parse_plugin_manifest_str;
+    use impromptu_core::tool::FuncToolExt;
     use impromptu_services::contracts::{ContractGraph, EntityScope};
-    use impromptu_swarm::{PULSE_COLLECT_WAITING, PULSE_SOURCE_WAITING, SWARM_DOMAIN_TOOL_NAMES};
-    use impromptu_core::tool::{DoorClass, FuncToolExt};
+    use impromptu_swarm::SWARM_DOMAIN_TOOL_NAMES;
     use std::path::Path;
 
     let st = setup_full_swarm_store(Vec::new());
-    st.node_put(
-        &agent("worker1"),
-        NodePutReq {
-            id: Some("t-p0".into()),
-            tags: vec!["task".into(), "waiting:human:owner".into(), "waiting:external:ci".into()],
-            body: json!({ "title": "Approve rollback", "summary": "Urgent", "priority": 0 }),
-            expected_version: None,
-        },
-    )
-    .unwrap();
-    st.node_put(
-        &agent("worker1"),
-        NodePutReq {
-            id: Some("t-p2".into()),
-            tags: vec!["task".into(), "waiting:human:alice".into(), "waiting:agent:rev1".into()],
-            body: json!({ "title": "Pick copy", "priority": 2 }),
-            expected_version: None,
-        },
-    )
-    .unwrap();
-    // Terminal node with stale wait seeded directly on backend must be skipped.
-    st.backend()
-        .commit(
-            &[],
-            &[impromptu_store::CommitOp::PutNode {
-                id: Some("t-done".into()),
-                tags: vec!["task".into(), "status:done".into(), "waiting:human:owner".into()],
-                owner: "agent:worker1".into(),
-                body: json!({ "title": "Already done", "status": "done", "priority": 0 }),
-            }],
-        )
-        .unwrap();
-
     let mut ctx = Context::new();
     let router = StoreRouter::new(st.clone(), agent("cos"));
     register_swarm_domain_tools(&mut ctx, &router);
     assert_eq!(ctx.funcs.iter().filter(|f| f.is_tool()).count(), SWARM_DOMAIN_TOOL_NAMES.len());
+    assert_eq!(ctx.funcs.len(), SWARM_DOMAIN_TOOL_NAMES.len());
     let cg = ContractGraph::from_context(&ctx, EntityScope::Agent).check();
     assert!(cg.is_clean(), "ContractGraph must stay clean: {:#?}", cg.findings);
-
-    let collector = ctx
-        .funcs
-        .iter()
-        .find(|f| f.name == PULSE_COLLECT_WAITING)
-        .expect("pulse.collect.waiting registered")
-        .clone();
-    assert!(!collector.is_tool());
-    assert!(collector.on.is_empty());
-    assert_eq!(collector.door(), DoorClass::Read);
-
-    let out = collector
-        .invoke(
-            Input::new(
-                PULSE_COLLECT_WAITING,
-                Event::new(PULSE_COLLECT_WAITING, json!({ "since_ms": 0 })),
-                1,
-            ),
-            None,
-        )
-        .await
-        .unwrap();
-    let items = out.value["items"].as_array().expect("items array");
-    assert_eq!(items.len(), 2, "expected only open non-terminal human waits: {items:?}");
-    let p0 = items.iter().find(|i| i["dedup_key"] == "wait:t-p0:human:owner").unwrap();
-    assert_eq!(p0["source"], PULSE_SOURCE_WAITING);
-    assert_eq!(p0["tier"], "urgent");
-    assert_eq!(p0["meta"]["requester"], "agent:worker1");
-    let p2 = items.iter().find(|i| i["dedup_key"] == "wait:t-p2:human:alice").unwrap();
-    assert_eq!(p2["tier"], "digest");
-    let max_ts = p0["timestamp_ms"].as_u64().unwrap().max(p2["timestamp_ms"].as_u64().unwrap());
-    assert_eq!(out.value["cursor"], json!(max_ts.to_string()));
-
-    // `since_ms` filter, explicit non-external target, external target skip, and strict config.
-    let future = collector
-        .invoke(
-            Input::new(
-                PULSE_COLLECT_WAITING,
-                Event::new(PULSE_COLLECT_WAITING, json!({ "since_ms": max_ts + 1 })),
-                2,
-            ),
-            None,
-        )
-        .await
-        .unwrap();
-    assert!(future.value["items"].as_array().unwrap().is_empty());
-    let agent_only = collector
-        .invoke(
-            Input::new(
-                PULSE_COLLECT_WAITING,
-                Event::new(PULSE_COLLECT_WAITING, json!({ "config": { "target": "agent:rev1" } })),
-                3,
-            ),
-            None,
-        )
-        .await
-        .unwrap();
-    assert_eq!(agent_only.value["items"].as_array().unwrap().len(), 1);
-    let ext_only = collector
-        .invoke(
-            Input::new(
-                PULSE_COLLECT_WAITING,
-                Event::new(PULSE_COLLECT_WAITING, json!({ "config": { "target": "external:ci" } })),
-                4,
-            ),
-            None,
-        )
-        .await
-        .unwrap();
-    assert!(ext_only.value["items"].as_array().unwrap().is_empty());
-    assert!(collector
-        .invoke(
-            Input::new(
-                PULSE_COLLECT_WAITING,
-                Event::new(PULSE_COLLECT_WAITING, json!({ "config": { "bogus": true } })),
-                5
-            ),
-            None
-        )
-        .await
-        .is_err());
 
     // `packages/swarm/plugin.toml` declares sole `waiting:` ownership and `wait.*` lifecycle emits.
     let raw = read_swarm_plugin_toml();

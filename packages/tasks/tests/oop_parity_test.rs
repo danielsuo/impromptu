@@ -11,7 +11,7 @@ use impromptu_core::plugin::{
 use impromptu_core::rpc::{
     MethodSpec, RpcError, RpcErrorCode, RpcPeer, RpcRegistry, RPC_METHODS_METHOD,
 };
-use impromptu_core::state::{Caller, CommitOp, NodePutReq, Precondition, StoreBackend};
+use impromptu_core::state::{Caller, CommitOp, NodePutReq, StoreBackend};
 use impromptu_tasks::{
     evaluate_badge, find_tasks_bin, plugin_builder, run_plugin_io_with_env_and_host,
     tasks_plugin_methods, BadgePreset, TaskBadgeConfig, TaskCreateReq, TaskDag, TaskEngine,
@@ -150,15 +150,11 @@ fn tasks_plugin_toml_matches_builder_tools_callbacks_and_schemas() {
 
     assert_eq!(spec.name, PLUGIN_NAME);
     assert_eq!(spec.rpc_version, RPC_VERSION);
-    assert_eq!(spec.groups.len(), 5);
+    assert_eq!(spec.groups.len(), 4);
     assert!(spec
         .groups
         .iter()
         .any(|g| g.name == PLUGIN_NAME && g.scope.as_deref() == Some("agent")));
-    assert!(spec
-        .groups
-        .iter()
-        .any(|g| g.name == "task_pulse" && g.scope.as_deref() == Some("agent")));
     for store_grp in [TASK_DAG_NAME, TASK_ORGANIZE_NAME, TASK_FRESHNESS_NAME] {
         assert!(
             spec.groups
@@ -231,7 +227,7 @@ fn tasks_plugin_toml_matches_builder_tools_callbacks_and_schemas() {
     assert!(cb_patterns.contains(EVENT_STORE_COMMIT_BEFORE));
     assert!(cb_patterns.contains(EVENT_STORE_COMMIT_AFTER));
     assert!(cb_patterns.contains(EVENT_CRON_TICK));
-    assert!(cb_patterns.contains("pulse.collect.tasks"));
+    assert_eq!(cb_patterns.len(), 3);
 }
 
 fn host_registry_with_state(state: BTreeMap<String, Value>) -> RpcRegistry {
@@ -896,243 +892,10 @@ async fn store_alias_and_config_store_id_and_per_launch_env_routing() {
         .await;
     assert!(bad.is_err());
 
-    // Verify `task_pulse` is gated off by default (`default_enabled = false`), then reload with `task_pulse`.
-    let default_cbs = hello["events"]
-        .as_array()
-        .map(|a| a.iter().filter_map(|v| v["pattern"].as_str()).collect::<Vec<_>>())
-        .unwrap_or_default();
-    assert!(!default_cbs.contains(&"pulse.collect.tasks"));
-    let disabled_pulse: Value = peer
-        .call(
-            METHOD_EVENT_HANDLE,
-            json!({
-                "kind": "pulse.collect.tasks",
-                "payload": { "since_ms": 0 },
-                "seq": 98
-            }),
-            timeout,
-            None,
-        )
-        .await
-        .expect("event/handle disabled pulse.collect.tasks");
-    assert!(disabled_pulse
-        .get("emit")
-        .and_then(Value::as_array)
-        .is_none_or(|a| a.is_empty()));
-
-    let reload_pulse: Value = peer
-        .call(
-            METHOD_CONFIG_RELOAD,
-            json!({
-                "config": {
-                    "expose_task_crud": true,
-                    "store_id": "cos"
-                },
-                "group_configs": {
-                    "tasks": { "enabled": true },
-                    "task_pulse": { "enabled": true }
-                }
-            }),
-            timeout,
-            None,
-        )
-        .await
-        .expect("config/reload enable task_pulse");
-    let enabled_cbs = reload_pulse["events"]
-        .as_array()
-        .map(|a| a.iter().filter_map(|v| v["pattern"].as_str()).collect::<Vec<_>>())
-        .unwrap_or_default();
-    assert!(enabled_cbs.contains(&"pulse.collect.tasks"));
-
-    // Verify OOP `pulse.collect.tasks` blocking callback emits `pulse.collected`.
-    let pulse_res: Value = peer
-        .call(
-            METHOD_EVENT_HANDLE,
-            json!({
-                "kind": "pulse.collect.tasks",
-                "payload": { "since_ms": 0 },
-                "seq": 99
-            }),
-            timeout,
-            None,
-        )
-        .await
-        .expect("event/handle pulse.collect.tasks");
-    let emitted = pulse_res["emit"].as_array().expect("emit array");
-    assert_eq!(emitted.len(), 1);
-    assert_eq!(emitted[0]["kind"], "pulse.collected");
-    assert!(emitted[0]["payload"]["items"].is_array());
-
     peer.notify(METHOD_PLUGIN_SHUTDOWN, Value::Null)
         .await
         .unwrap();
     server.abort();
-}
-
-#[test]
-fn pulse_collect_caps_256_prioritizes_urgent_skips_container_rollup_and_rotates_dedup() {
-    use impromptu_tasks::{
-        collect_tasks_for_pulse, decision_pulse_signal_for_node, DecisionKind, TaskCreateReq,
-        TaskDecideAction, TaskDecideReq, TaskEngine, TaskStatus,
-    };
-
-    let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(open_store_path(dir.path().join("pulse.db")).unwrap());
-    let eng = TaskEngine::new(store.clone());
-    let human = Caller::human("alice").unwrap();
-    let agent = Caller::agent("worker-1").unwrap();
-
-    // Create 260 stale active (`in_progress`) tasks (digest) + 1 container with a child that needs_decision (P0 urgent).
-    for i in 0..260 {
-        eng.create(
-            &agent,
-            TaskCreateReq {
-                id: Some(format!("stale-{i}")),
-                title: format!("Stale leaf {i} {}", "x".repeat(120)),
-                summary: Some("s".repeat(1000)),
-                status: Some(TaskStatus::InProgress),
-                priority: Some(2),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    }
-    eng.create(
-        &agent,
-        TaskCreateReq {
-            id: Some("parent-c".into()),
-            title: "Parent Container".into(),
-            priority: Some(1),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    eng.create(
-        &agent,
-        TaskCreateReq {
-            id: Some("urgent-leaf".into()),
-            title: "Urgent Leaf".into(),
-            parent_id: Some("parent-c".into()),
-            priority: Some(0),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    eng.decide(
-        &agent,
-        TaskDecideReq {
-            store: None,
-            task_id: "urgent-leaf".into(),
-            action: TaskDecideAction::Open,
-            decision_id: Some("d1".into()),
-            kind: Some(DecisionKind::Approval),
-            question: Some("Ship urgent leaf?".into()),
-            options: vec![],
-            answer: None,
-            resume_status: None,
-            inbox_id: None,
-            expected_version: None,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-
-    // Simulate TaskDagApplier container rollup on `parent-c`: container has `task_container` +
-    // `status:needs_decision` without its own `decision` object, so it must NOT emit a duplicate
-    // decision pulse signal.
-    let mut parent_node = store.node_get("parent-c").unwrap().unwrap();
-    let mut p_tags = parent_node.tags.clone();
-    p_tags.retain(|t| !t.starts_with("status:"));
-    p_tags.push(impromptu_tasks::TAG_TASK_CONTAINER.into());
-    p_tags.push("status:needs_decision".into());
-    let mut p_body = parent_node.body.clone();
-    p_body["rollup"] = json!({ "total": 1, "needs_decision": 1 });
-    store
-        .commit(
-            &[Precondition::NodeVersion {
-                id: "parent-c".into(),
-                expected: parent_node.version,
-            }],
-            &[CommitOp::PutNode {
-                id: Some("parent-c".into()),
-                tags: p_tags,
-                owner: parent_node.owner.clone(),
-                body: p_body,
-            }],
-        )
-        .unwrap();
-    parent_node = store.node_get("parent-c").unwrap().unwrap();
-    assert_eq!(
-        impromptu_tasks::status_of_node(&parent_node),
-        TaskStatus::NeedsDecision
-    );
-    assert!(decision_pulse_signal_for_node(&parent_node, 10_000).is_none());
-
-    // Pull collect caps at 256 items, preserves urgent P0 item, bounds title length, and honors since_ms.
-    let far_future_now = 10_000_000_000_000i64;
-    let collected = collect_tasks_for_pulse(
-        &*store,
-        &json!({ "since_ms": 0, "config": { "now_ms": far_future_now, "stale_after_ms": 1 } }),
-        far_future_now,
-    )
-    .unwrap();
-    let items = collected["items"].as_array().unwrap();
-    assert_eq!(items.len(), 256);
-    assert!(collected["cursor"].is_null());
-    let urgent_items: Vec<&Value> = items
-        .iter()
-        .filter(|it| it["meta"]["task_id"] == "urgent-leaf")
-        .collect();
-    assert_eq!(urgent_items.len(), 1);
-    assert_eq!(urgent_items[0]["tier"], "urgent");
-    assert!(!items.iter().any(|it| it["meta"]["task_id"] == "parent-c"));
-    for it in items {
-        assert!(it["title"].as_str().unwrap().chars().count() <= 512);
-    }
-
-    // Resolving d1 and opening d2 on the same task produces a distinct dedup_key.
-    let d1_key = urgent_items[0]["dedup_key"].as_str().unwrap().to_string();
-    eng.decide(
-        &human,
-        TaskDecideReq {
-            store: None,
-            task_id: "urgent-leaf".into(),
-            action: TaskDecideAction::Resolve,
-            kind: None,
-            question: None,
-            options: vec![],
-            decision_id: None,
-            answer: Some("approved".into()),
-            resume_status: Some(TaskStatus::InProgress),
-            inbox_id: None,
-            expected_version: None,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    eng.decide(
-        &agent,
-        TaskDecideReq {
-            store: None,
-            task_id: "urgent-leaf".into(),
-            action: TaskDecideAction::Open,
-            decision_id: Some("d1".into()),
-            kind: Some(DecisionKind::Approval),
-            question: Some("Second decision?".into()),
-            options: vec![],
-            answer: None,
-            resume_status: None,
-            inbox_id: None,
-            expected_version: None,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let leaf2 = store.node_get("urgent-leaf").unwrap().unwrap();
-    let sig2 = decision_pulse_signal_for_node(&leaf2, far_future_now).unwrap();
-    let d2_key = sig2.payload["dedup_key"].as_str().unwrap();
-    assert_ne!(d1_key, d2_key);
-    assert!(d2_key.ends_with(":h1"));
 }
 
 #[cfg(unix)]
@@ -1743,34 +1506,6 @@ async fn tasks_turn_store_scope_contract_matrix_and_token_isolation() {
     .expect("sqlite team-a mode=ro read");
     assert_eq!(sq_ro.lock().unwrap().as_slice(), &[true], "sqlite ro read sets read_only");
 
-    // In-proc PULSE_COLLECT_TASKS rejects non-string /config/store.
-    {
-        use impromptu_core::{Context, Event, Input, Plugin};
-        use impromptu_tasks::{Tasks, PULSE_COLLECT_TASKS};
-        let mut ctx = Context::new();
-        Tasks::with_store(
-            Arc::new(impromptu_store::in_memory_store()),
-            Caller::new("agent:lead"),
-            TasksConfig::default(),
-        )
-        .with_pulse(true)
-        .register(&mut ctx)
-        .unwrap();
-        let pulse_fn = ctx.funcs.iter().find(|f| f.name == PULSE_COLLECT_TASKS).unwrap().clone();
-        let err = pulse_fn
-            .invoke(
-                Input::new(
-                    PULSE_COLLECT_TASKS,
-                    Event::new(PULSE_COLLECT_TASKS, json!({ "config": { "store": 123 } })),
-                    1,
-                ),
-                None,
-            )
-            .await
-            .expect_err("non-string /config/store must fail closed");
-        assert!(err.contains("config.store"), "{err}");
-    }
-
     let _ = peer.notify(METHOD_PLUGIN_SHUTDOWN, json!({})).await;
     peer.close();
     let _ = pg_peer.notify(METHOD_PLUGIN_SHUTDOWN, json!({})).await;
@@ -1785,15 +1520,11 @@ async fn tasks_turn_store_scope_contract_matrix_and_token_isolation() {
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn tasks_oop_pulse_routes_via_trusted_turn_store_and_host_rpc_enforces_ro_uid() {
-    use impromptu_core::plugin::lifecycle::EventEnvelope;
-    use impromptu_core::tool::trust::TRUSTED_TURN_STORE_KEY as TRUSTED_TURN_STORE;
-    use impromptu_store::tools::TurnStoreScope;
+async fn tasks_oop_host_rpc_enforces_ro_uid() {
     use impromptu_store::{
-        build_store_registry_with_auth, mint_store_auth_token, StoreServerAuth,
+        build_store_registry_with_auth, StoreServerAuth,
         STORE_ADMIN_TOKEN_ENV, STORE_AUTH_TOKEN_ENV, STORE_SOCKET_BACKEND_ENV,
     };
-    use impromptu_tasks::{EVENT_PULSE_COLLECTED, PULSE_COLLECT_TASKS};
     use std::path::Path;
 
     fn norm_key(raw: &str) -> String {
@@ -1880,7 +1611,6 @@ async fn tasks_oop_pulse_routes_via_trusted_turn_store_and_host_rpc_enforces_ro_
                 "rpc_version": RPC_VERSION,
                 "agent_id": "agent:alice-personal",
                 "config": { "expose_task_crud": true },
-                "group_configs": { "task_pulse": { "enabled": true, "config": {} } },
                 "host": HostContext {
                     principal: Some("agent:alice-personal".into()),
                     store_target: store_target.map(str::to_string),
@@ -1896,201 +1626,12 @@ async fn tasks_oop_pulse_routes_via_trusted_turn_store_and_host_rpc_enforces_ro_
         (child, peer)
     }
 
-    async fn call_pulse(
-        peer: &RpcPeer,
-        payload: Value,
-        trusted: BTreeMap<String, Value>,
-    ) -> Result<Value, String> {
-        let env = EventEnvelope {
-            kind: PULSE_COLLECT_TASKS.into(),
-            turn: 1,
-            payload,
-            trusted,
-            ..Default::default()
-        };
-        peer.call(
-            METHOD_EVENT_HANDLE,
-            serde_json::to_value(env).unwrap(),
-            Some(Duration::from_secs(5)),
-            None,
-        )
-        .await
-        .map_err(|e| e.message)
-    }
-
-    let pulse_task_ids = |res: &Value| -> Vec<String> {
-        let emit = res["emit"].as_array().unwrap();
-        assert_eq!(emit.len(), 1, "{res}");
-        assert_eq!(emit[0]["kind"], EVENT_PULSE_COLLECTED);
-        emit[0]["payload"]["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|it| it["meta"]["task_id"].as_str().unwrap().to_string())
-            .collect()
-    };
-
     let tmp = TempDir::new().unwrap();
     let p_be: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
     let t_be: Arc<dyn StoreBackend> = Arc::new(MemoryBackend::new());
     let p_store = Arc::new(Store::from_backend_unhooked(Arc::clone(&p_be)));
-    let t_store = Arc::new(Store::from_backend_unhooked(Arc::clone(&t_be)));
-    let owner = Caller::new("human:owner");
-    TaskEngine::new(p_store.clone())
-        .create(
-            &owner,
-            TaskCreateReq {
-                id: Some("p-dec".into()),
-                title: "Personal decision".into(),
-                status: Some(TaskStatus::NeedsDecision),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    TaskEngine::new(t_store.clone())
-        .create(
-            &owner,
-            TaskCreateReq {
-                id: Some("t-dec".into()),
-                title: "Team decision".into(),
-                status: Some(TaskStatus::NeedsDecision),
-                ..Default::default()
-            },
-        )
-        .unwrap();
 
-    // 1. OOP PULSE_COLLECT_TASKS via EventEnvelope.trusted["turn_store"].
-    let p_sock = tmp.path().join("p.sock");
-    let t_sock = tmp.path().join("t.sock");
-    let p_sec = [0x71u8; 32];
-    let t_sec = [0x72u8; 32];
-    let p_tok = mint_store_auth_token(&p_sec, None, "agent:alice-personal").unwrap();
-    let t_tok = mint_store_auth_token(&t_sec, None, "agent:alice--lead").unwrap();
-    let p_srv = spawn_server(
-        &p_sock,
-        Arc::new(SharedMemoryOpener(Arc::clone(&p_be))),
-        StoreServerAuth::with_secret(p_sec, None).with_primary_target("memory"),
-    )
-    .await;
-    let t_srv = spawn_server(
-        &t_sock,
-        Arc::new(SharedMemoryOpener(Arc::clone(&t_be))),
-        StoreServerAuth::with_secret(t_sec, None).with_primary_target("memory"),
-    )
-    .await;
-
-    let (mut child, peer) = spawn_tasks(&p_sock, Some(&p_tok), Some("memory"), None).await;
-    let stores = json!({
-        "personal": {
-            "path": "memory",
-            "principal": "agent:alice-personal",
-            "primary": true,
-            "mode": "rw",
-        },
-        "team-a": {
-            "path": "memory",
-            "socket": t_sock.to_string_lossy(),
-            "auth_token": t_tok,
-            "principal": "agent:alice--lead",
-            "primary": false,
-            "mode": "ro",
-            "remote": true,
-        },
-    });
-    let team_trusted = BTreeMap::from([
-        ("principal".into(), json!("agent:alice-personal")),
-        ("stores".into(), stores.clone()),
-        (
-            TRUSTED_TURN_STORE.into(),
-            serde_json::to_value(TurnStoreScope {
-                origin_alias: "team-a".into(),
-                origin_profile: "shared".into(),
-                origin_remote: true,
-                allowed_read: vec!["team-a".into()],
-                allowed_write: vec![],
-                ..Default::default()
-            })
-            .unwrap(),
-        ),
-    ]);
-    let personal_trusted = BTreeMap::from([
-        ("principal".into(), json!("agent:alice-personal")),
-        ("stores".into(), stores),
-        (
-            TRUSTED_TURN_STORE.into(),
-            serde_json::to_value(TurnStoreScope {
-                origin_alias: "personal".into(),
-                origin_profile: "personal".into(),
-                allowed_read: vec!["personal".into(), "team-a".into()],
-                allowed_write: vec!["personal".into()],
-                ..Default::default()
-            })
-            .unwrap(),
-        ),
-    ]);
-
-    let absent = call_pulse(&peer, json!({}), BTreeMap::new()).await.expect("absent primary pulse");
-    assert_eq!(pulse_task_ids(&absent), vec!["p-dec"]);
-    let team_res = call_pulse(&peer, json!({}), team_trusted.clone()).await.expect("team-a pulse");
-    assert_eq!(pulse_task_ids(&team_res), vec!["t-dec"]);
-    let cross_res = call_pulse(&peer, json!({ "config": { "store": "team-a" } }), personal_trusted)
-        .await
-        .expect("personal -> team-a pulse");
-    assert_eq!(pulse_task_ids(&cross_res), vec!["t-dec"]);
-    let deny = call_pulse(&peer, json!({ "config": { "store": "personal" } }), team_trusted.clone())
-        .await
-        .expect_err("team-a -> personal pulse denied");
-    assert!(deny.contains("permission denied"), "{deny}");
-    for bad_store in [json!(123), json!(true), json!(["team-a"]), json!({})] {
-        let err = call_pulse(&peer, json!({ "config": { "store": bad_store } }), BTreeMap::new())
-            .await
-            .expect_err("non-string /config/store denied");
-        assert!(err.contains("config.store"), "{err}");
-    }
-    for bad_scope in [
-        json!("postgres://u:s3cr3t_pw@h/db"),
-        json!({}),
-        json!({ "origin_alias": "team-a", "allowed_read": 9 }),
-    ] {
-        let err = call_pulse(
-            &peer,
-            json!({}),
-            BTreeMap::from([(TRUSTED_TURN_STORE.into(), bad_scope)]),
-        )
-        .await
-        .expect_err("malformed turn_store denied");
-        assert!(err.contains("permission denied") && !err.contains("s3cr3t_pw"), "{err}");
-    }
-    let _ = peer.notify(METHOD_PLUGIN_SHUTDOWN, json!({})).await;
-    peer.close();
-    let _ = child.wait().await;
-
-    // Unconfigured primary without turn_store/store_hint still returns empty EventHandleResult.
-    let (mut empty_child, empty_peer) = spawn_tasks(&p_sock, None, None, None).await;
-    let empty_res = call_pulse(&empty_peer, json!({}), BTreeMap::new()).await.expect("empty pulse");
-    assert!(empty_res["emit"].as_array().is_none_or(Vec::is_empty), "{empty_res}");
-    let empty_stamped = call_pulse(
-        &empty_peer,
-        json!({}),
-        BTreeMap::from([(
-            TRUSTED_TURN_STORE.into(),
-            serde_json::to_value(TurnStoreScope {
-                origin_alias: "default".into(),
-                origin_profile: "personal".into(),
-                allowed_read: vec!["default".into()],
-                ..Default::default()
-            })
-            .unwrap(),
-        )]),
-    )
-    .await
-    .expect_err("stamped pulse without primary target fails closed");
-    assert!(empty_stamped.contains("permission denied"), "{empty_stamped}");
-    let _ = empty_peer.notify(METHOD_PLUGIN_SHUTDOWN, json!({})).await;
-    empty_peer.close();
-    let _ = empty_child.wait().await;
-
-    // 2. Host-RPC tasks/migrate enforces mode = "ro" and pinned store_uid on effective == None
+    // Host-RPC tasks/migrate enforces mode = "ro" and pinned store_uid on effective == None
     //    and direct paths (incl. symlink) matching [[stores]].
     let p_db = tmp.path().join("p.db");
     let ro_db = tmp.path().join("ro.db");
@@ -2174,8 +1715,6 @@ async fn tasks_oop_pulse_routes_via_trusted_turn_store_and_host_rpc_enforces_ro_
     h_peer.close();
     let _ = h_child.wait().await;
 
-    p_srv.abort();
-    t_srv.abort();
     r_srv.abort();
 }
 
@@ -2330,8 +1869,8 @@ async fn standalone_oop_binary_store_bridge_parity_and_fail_closed() {
     };
     use impromptu_store::{exec_store_bridge_rpc, in_memory_store};
     use impromptu_tasks::{
-        create_task_in_store, register_tasks_graph_schemas, EVENT_PULSE_COLLECTED,
-        PULSE_COLLECT_TASKS, TASKS_DAG_EPOCH_NODE_ID, TASKS_SEQ_NODE_ID,
+        create_task_in_store, register_tasks_graph_schemas, TASKS_DAG_EPOCH_NODE_ID,
+        TASKS_SEQ_NODE_ID,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2438,7 +1977,6 @@ async fn standalone_oop_binary_store_bridge_parity_and_fail_closed() {
             "config": { "expose_task_crud": true },
             "group_configs": {
                 "tasks": { "enabled": true, "config": { "expose_task_crud": true } },
-                "task_pulse": { "enabled": true },
                 "task_freshness": { "enabled": true },
                 "task_organize": { "enabled": true },
             },
@@ -2489,7 +2027,7 @@ async fn standalone_oop_binary_store_bridge_parity_and_fail_closed() {
     assert!(ro_err.message.contains("mode=ro"), "{}", ro_err.message);
 
     // 3. Switch to rw + non-primary attachment; verify unstaffed CRUD, DAG link, readiness,
-    //    cross-owner update preserving human:alice owner, pulse.collect.tasks, and cron.tick.
+    //    cross-owner update preserving human:alice owner and cron.tick.
     let other_db = tmp.path().join("other.db");
     std::fs::write(
         &cfg_path,
@@ -2571,21 +2109,6 @@ async fn standalone_oop_binary_store_bridge_parity_and_fail_closed() {
             .unwrap_or_else(|e| panic!("{name} over bridge failed: {e}"));
     }
 
-    let pulse_res: Value = peer
-        .call(
-            METHOD_EVENT_HANDLE,
-            json!({ "kind": PULSE_COLLECT_TASKS, "payload": {}, "turn": 7 }),
-            timeout,
-            None,
-        )
-        .await
-        .expect("pulse.collect.tasks over bridge");
-    assert!(
-        pulse_res["emit"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|e| e["kind"] == EVENT_PULSE_COLLECTED)),
-        "{pulse_res}"
-    );
     let _: Value = peer
         .call(
             METHOD_EVENT_HANDLE,

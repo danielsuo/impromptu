@@ -200,6 +200,7 @@ pub(crate) fn format_shell_output(
     stderr: &str,
     spill_dir: Option<&Path>,
     footer: Option<&str>,
+    max_output_bytes: Option<usize>,
 ) -> String {
     let full = format!("exit_code: {code}\nstdout:\n{stdout}\nstderr:\n{stderr}");
     let footer = footer.map(str::trim).filter(|s| !s.is_empty());
@@ -207,7 +208,10 @@ pub(crate) fn format_shell_output(
         Some(f) => (f.len() + 2, f.lines().count() + 1),
         None => (0, 0),
     };
-    let max_bytes = MAX_TOOL_OUTPUT_BYTES.saturating_sub(reserve_bytes);
+    let byte_cap = max_output_bytes.map_or(MAX_TOOL_OUTPUT_BYTES, |cap| {
+        MAX_TOOL_OUTPUT_BYTES.min(cap)
+    });
+    let max_bytes = byte_cap.saturating_sub(reserve_bytes);
     let max_lines = MAX_TOOL_OUTPUT_LINES.saturating_sub(reserve_lines);
     let lines = line_spans(&full);
     let mut rendered = if full.len() <= max_bytes && lines.len() <= max_lines {
@@ -240,6 +244,10 @@ pub(crate) fn format_shell_output(
         }
         rendered.push_str(f);
         rendered.push('\n');
+    }
+    if max_output_bytes.is_some() && rendered.len() > byte_cap {
+        let cut = floor_char_boundary(&rendered, byte_cap);
+        rendered.truncate(cut);
     }
     rendered
 }

@@ -1,0 +1,76 @@
+# Opt-in Chief of Staff sidecar for packages/flywheel.
+# Inert when packages/cos is disabled; single-Scope, agent_self only.
+schema_version = 1
+provider = "flywheel"
+
+[[triggers]]
+id = "health_and_control"
+title = "Flywheel health snapshot or control trace"
+listener_kind = "signal"
+event_kinds = ["trace.flywheel_health", "trace.flywheel_control"]
+subject_key_field = "payload.suite_id"
+dedupe_key_template = "flywheel:{scope}:{event_kind}:{seq}"
+coalesce_window_ms = 120000
+max_coalesce_items = 20
+default_trust_class = "internal_tool"
+default_provenance = "request"
+urgent_when_json = { "payload.severity" = "critical" }
+
+[[loops]]
+id = "friction_and_stall_watch"
+title = "Flywheel friction and stall watch"
+description = "Scans Flywheel health snapshots within one Scope and proposes up to three reversible human-reviewed interventions without duplicating mechanical lanes."
+cardinality = "singleton_per_scope"
+max_active_runs_per_scope = 1
+default_enabled = false
+entry = "scan_snapshots"
+start_triggers = ["flywheel.health_and_control"]
+acting_mode = "agent_self"
+max_iterations = 720
+max_iterations_per_burst = 10
+max_iterations_per_24h = 24
+max_steps_per_iter = 8
+min_cooldown_ms = 60000
+max_event_hops = 4
+quiet_streak_pause_after = 3
+inactivity_pause_days = 7
+
+[loops.budget]
+tokens = 60000
+cost_micros = 400000
+steps = 240
+agents = 24
+global_repairs = 8
+ttl_ms = 2592000000
+max_depth = 2
+
+[[loops.steps]]
+id = "scan_snapshots"
+loop_header = true
+kind = "probe"
+tool = "flywheel_health_status"
+door = "read"
+timeout_ms = 10000
+allowed_next = ["propose", "wait_next"]
+allow_done = true
+
+[[loops.steps]]
+id = "propose"
+kind = "agent"
+context_mode = "clear"
+max_door = "read"
+allowed_tools = ["flywheel_health_status", "cos_step_return"]
+stage_target_tool = "flywheel_health_run"
+stage_policy = "always_review"
+timeout_ms = 90000
+allowed_next = ["wait_next", "scan_snapshots"]
+allow_done = true
+
+[[loops.steps]]
+id = "wait_next"
+kind = "wait"
+matcher_trigger = "flywheel.health_and_control"
+timeout_ms = 3600000
+on_event = "scan_snapshots"
+on_timeout = "scan_snapshots"
+allowed_next = ["scan_snapshots"]

@@ -19,6 +19,10 @@ path = "tests/github_test.rs"
 name = "rpc_contract_test"
 path = "tests/rpc_contract_test.rs"
 
+[[test]]
+name = "scope_policy_test"
+path = "tests/scope_policy_test.rs"
+
 [dependencies]
 impromptu_core.workspace = true
 reqwest.workspace = true

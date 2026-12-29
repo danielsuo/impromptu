@@ -144,6 +144,7 @@ const VIEW_META: Readonly<Record<string, keyof BriefPlugins>> = Object.freeze({
 });
 
 export function parseBriefRoute(route: string, plugins?: BriefPlugins): BriefRouteTarget | null {
+  if (!isStr(route)) return null;
   const raw = route.trim();
   if (!raw.startsWith('/?') || /[\r\n\\]/.test(raw)) return null;
   const sp = new URLSearchParams(raw.slice(2));
@@ -182,7 +183,7 @@ export function buildBriefReplyRequest(
       ...(sendSv ? { source_view: sv } : {}), ...(to.length ? { to } : {}), ...(atts.length ? { attachments: atts } : {}),
     },
   });
-  const rt = item.reply_target, lk = item.links;
+  const rt = item.reply_target, lk = item.links ?? {};
   if (rt && safeApi(rt.path)) {
     const m = rt.method.toUpperCase();
     if (rt.path === '/api/reply') return mkRep(true, rt.thread_id, rt.node_id, rt.channel, !!rt.source_view, m);
@@ -327,7 +328,7 @@ const TRIAGE_CTX: readonly (readonly [string, string])[] = [
   ['scope_label', 'Scope'], ['detail', 'Details'], ['accept_hint', 'If accepted'], ['reject_hint', 'If rejected'],
 ];
 const CODE = new Set(['command', 'target', 'change_ref', 'fingerprint', 'suite_id']);
-const str = (v: unknown): string => typeof v === 'string' ? v : '';
+const str = (v: unknown): string => isStr(v) ? v : '';
 const tstr = (r: Readonly<Record<string, unknown>> | null | undefined, k: string): string => r ? str(r[k]).trim() : '';
 const normCmp = normalizeDecisionText;
 const sameOrSub = (cand: string, shown: string): boolean => isDuplicateDecisionText(cand, shown, false);
@@ -363,7 +364,7 @@ export function resolveBriefCard(d: BriefDecideItem): ResolvedBriefCard {
   const km = KIND_META[d.kind] ?? KIND_META.decision;
   const kindLabel = cc(tstr(c, 'kind_label') || tstr(tctx, 'kind_label') || (d.kind === 'blocked' && !blocksLanding ? 'Health check' : km.label)) || km.label;
   const kindTone: BadgeTone = d.kind === 'blocked' ? (blocksLanding ? 'danger' : 'warn') : km.tone;
-  const ch = d.links.channel?.trim().replace(/^#/, '') ?? '';
+  const ch = str(d.links?.channel).trim().replace(/^#/, '');
   const sourceLabel = cc(tstr(c, 'source_label') || tstr(tctx, 'source_label') || (ch ? `#${ch}` : (SRC_LABELS[d.source] ?? d.source.trim())));
   const requestedBy = cc(tstr(c, 'requested_by') || tstr(dinb, 'requester') || tstr(dinb, 'author'));
   const title = (isCanonicalDecision(d.decision) && d.decision.headline.trim()) || cc(d.title) || d.id;
@@ -422,7 +423,7 @@ const isOptAct = (a: BriefAction): boolean => a.id.startsWith('option:');
 
 const resolveItem = (s: BriefSnapshot, id: string): BriefDecideItem | null => s.decide.find((x) => x.id === id) ?? null;
 const detailKey = (d: BriefDecideItem): string =>
-  JSON.stringify([d.id, d.revision, d.card, d.decision, ...(d.kind === 'triage' ? [d.title, d.summary, d.detail['context']] : [])]);
+  JSON.stringify([d.id, d.revision, d.card, d.decision, ...(d.kind === 'triage' ? [d.title, d.summary, d.detail?.['context']] : [])]);
 
 export function resolveDetailKey(s: BriefSnapshot, id: string): string {
   const d = resolveItem(s, id);
@@ -472,7 +473,7 @@ function addTriageCtx(doc: Document, dl: HTMLElement, c: Readonly<Record<string,
 
 /** True for non-decision task items delegated directly to the canonical Tasks WorkDrawer. */
 export function isBriefTaskOnlyItem(d: BriefDecideItem): boolean {
-  const tid = d.links.task_id?.trim() ?? '';
+  const tid = str(d.links?.task_id).trim();
   return !isCanonicalDecision(d.decision) && (d.kind === 'blocked' || d.kind === 'review')
     && (d.source === 'tasks' || d.id.startsWith(`${d.kind}:task:`))
     && !tid.includes('..') && /^[a-z0-9][\w.:@/-]{0,191}$/i.test(tid);
@@ -480,10 +481,10 @@ export function isBriefTaskOnlyItem(d: BriefDecideItem): boolean {
 
 export function buildDecideDl(doc: Document, d: BriefDecideItem): HTMLDListElement {
   const dl = mkEl<HTMLDListElement>(doc, 'dl', 'sb-dl'), det = d.detail;
-  if (isBriefTaskOnlyItem(d) || isCanonicalDecision(d.decision)) return dl;
+  if (!isRec(det) || isBriefTaskOnlyItem(d) || isCanonicalDecision(d.decision)) return dl;
   if (isRec(det['inbox'])) addRec(doc, dl, det['inbox'], new Set(['id', 'version']));
   if (d.kind === 'triage' && isRec(det['context'])) addTriageCtx(doc, dl, det['context'], d.summary);
-  if (isRec(det) && (d.kind === 'approval' || d.kind === 'triage' || !d.links.task_id)) addRec(doc, dl, det, d.kind === 'triage' ? TRIAGE_SKIP : SKIP);
+  if (d.kind === 'approval' || d.kind === 'triage' || !d.links?.task_id) addRec(doc, dl, det, d.kind === 'triage' ? TRIAGE_SKIP : SKIP);
   return dl;
 }
 
@@ -918,14 +919,14 @@ function mountDetail(root: HTMLElement, ctx: WidgetContext, ctl: BriefController
       syncActStates(d, rc, nowMs);
     }
 
-    const tid = d.links.thread_id?.trim() ?? '', latest = str(d.detail['latest_message']).trim();
+    const lk = d.links ?? {}, tid = str(lk.thread_id).trim(), latest = str(d.detail?.['latest_message']).trim();
     if (tid) untrack(() => loadTh(tid, sid, d.revision));
     const msgs = tid && th?.key === `${sid}\0${tid}` && th.msgs.length
       ? th.msgs
       : (latest ? [{ id: 'latest', author: rc.requestedBy || rc.sourceLabel || d.source, body: latest, atMs: d.since_ms }] : []);
     thSec.hidden = !msgs.length;
-    const waitSet = new Set(d.links.message_ids ?? []);
-    const nk = `${rc.isApproval ? 'A' : 'M'}\0${d.links.message_ids?.join(',') ?? ''}\0${msgs.map((m) => `${m.id}:${m.atMs}:${m.body}`).join('\0')}`;
+    const mids = lk.message_ids ?? [], waitSet = new Set(mids);
+    const nk = `${rc.isApproval ? 'A' : 'M'}\0${mids.join(',')}\0${msgs.map((m) => `${m.id}:${m.atMs}:${m.body}`).join('\0')}`;
     if (nk !== mKey) {
       mKey = nk;
       thMsgs.replaceChildren(...msgs.map((m) => {

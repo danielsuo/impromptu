@@ -23,6 +23,10 @@ use crate::scoped_tokens::{
     single_header_str, sync_revoked_members_after_commit, TokenStoreCtx, DIRECTIVE_TOKEN_HEADER,
     EFFECTIVE_PROVENANCE_HEADER,
 };
+use crate::scopes::{
+    check_scoped_store_live, event_touches_scope_descriptor, map_scoped_commit_err,
+    map_scoped_store_err, ScopedReadCtx,
+};
 use crate::server::{run_blocking, AppState};
 use async_trait::async_trait;
 use axum::extract::rejection::JsonRejection;
@@ -507,11 +511,21 @@ async fn execute_table_revs_http(
     let req_hash = sha256_hex_json(&json!({ "tables": &tables }));
     let policy = auth.session.read_policy();
     let store = state.store.clone();
+    let scoped_store = auth.scoped_store.clone();
     let sse_hub = Arc::clone(&state.sse_hub);
     let (meta, revs, acl_epoch, caught_up) = run_blocking(move || {
+        if let Some(ref scoped) = scoped_store {
+            check_scoped_store_live(scoped)?;
+        }
         let revs = policy
             .execute_table_revs(store.backend().as_ref(), &tables)
             .map_err(ApiError::from_rpc_error)?;
+        let revs = match scoped_store {
+            Some(ref scoped) => scoped
+                .table_revs(&tables)
+                .map_err(|e| map_scoped_store_err(scoped, e))?,
+            None => revs,
+        };
         let meta = store.sync_meta().map_err(|_| ApiError::internal())?;
         let (caught_up, acl_epoch) = sse_hub.is_rev_caught_up(&meta);
         Ok((meta, revs, acl_epoch, caught_up))
@@ -597,23 +611,51 @@ pub(crate) async fn handle_read(
             let table_list: Vec<String> = tables.into_iter().collect();
             let policy = auth.session.read_policy();
             let store = state.store.clone();
+            let scoped_store = auth.scoped_store.clone();
+            let read_auth_ctx = auth.read_auth_ctx();
             let sse_hub = Arc::clone(&state.sse_hub);
             let viewer = compute_viewer_tag(&auth.identity);
             let rev_epoch = state.rev_epoch.clone();
             let inm_headers = headers.clone();
             let outcome = run_blocking(move || {
                 let backend = store.backend().as_ref();
+                if let Some(ref scoped) = scoped_store {
+                    check_scoped_store_live(scoped)?;
+                    let matches_spec = matches!(
+                        &read,
+                        StoreRead::TableGet { table, .. } | StoreRead::TableQuery { table, .. }
+                            if table == &spec.name
+                    );
+                    if !matches_spec {
+                        return Err(ApiError::bad_request(
+                            "try_read_table requires a table_get or table_query matching spec.name",
+                        ));
+                    }
+                }
                 let revs = policy
                     .execute_table_revs(backend, &table_list)
                     .map_err(ApiError::from_rpc_error)?;
                 let meta = store.sync_meta().map_err(|_| ApiError::internal())?;
                 let (caught_up, acl_epoch) = sse_hub.is_rev_caught_up(&meta);
+                let run_try_read = |req_read: StoreRead| match scoped_store.as_ref() {
+                    Some(scoped) => ScopedReadCtx {
+                        scoped,
+                        raw_backend: backend,
+                        policy: &policy,
+                        authz: authz.as_ref(),
+                        auth_ctx: &read_auth_ctx,
+                    }
+                    .execute_try_read_table(&spec, req_read),
+                    None => policy
+                        .execute_try_read_table(backend, &spec, req_read)
+                        .map_err(ApiError::from_rpc_error),
+                };
                 if let Some(map) = revs
                     .as_ref()
                     .filter(|_| !has_after_cursor && nodes.is_empty())
                 {
                     let rev_tag = encode_table_revs(map);
-                    let scope = if caught_up {
+                    let scope = if caught_up && scoped_store.is_none() {
                         RevScope {
                             domain_rev: map.values().copied().max().unwrap_or(0),
                             source: RevSource::Table,
@@ -641,16 +683,15 @@ pub(crate) async fn handle_read(
                         ],
                     );
                     if if_none_match_matches(&inm_headers, &etag) {
+                        if let Some(ref scoped) = scoped_store {
+                            check_scoped_store_live(scoped)?;
+                        }
                         return Ok((meta, Some(etag), None));
                     }
-                    let res = policy
-                        .execute_try_read_table(backend, &spec, read)
-                        .map_err(ApiError::from_rpc_error)?;
+                    let res = run_try_read(read)?;
                     Ok((meta, Some(etag), Some(res)))
                 } else {
-                    let res = policy
-                        .execute_try_read_table(backend, &spec, read)
-                        .map_err(ApiError::from_rpc_error)?;
+                    let res = run_try_read(read)?;
                     Ok((meta, None, Some(res)))
                 }
             })
@@ -692,12 +733,17 @@ pub(crate) async fn handle_read(
             let table_list: Vec<String> = tables.into_iter().collect();
             let policy = auth.session.read_policy();
             let store = state.store.clone();
+            let scoped_store = auth.scoped_store.clone();
+            let read_auth_ctx = auth.read_auth_ctx();
             let sse_hub = Arc::clone(&state.sse_hub);
             let viewer = compute_viewer_tag(&auth.identity);
             let rev_epoch = state.rev_epoch.clone();
             let inm_headers = headers.clone();
             let outcome = run_blocking(move || {
                 let backend = store.backend().as_ref();
+                if let Some(ref scoped) = scoped_store {
+                    check_scoped_store_live(scoped)?;
+                }
                 let table_revs_map = if table_list.is_empty() {
                     Some(BTreeMap::new())
                 } else {
@@ -710,7 +756,20 @@ pub(crate) async fn handle_read(
                     .as_ref()
                     .filter(|_| !has_after_cursor)
                     .map(|map| {
-                        let (scope, acl_epoch) = sse_hub.read_scope(&read, map, &meta);
+                        let (scope, acl_epoch) = if scoped_store.is_some() {
+                            // Avoid leaking per-node/per-tag domain revisions
+                            // for out-of-scope targets in weak ETags.
+                            (
+                                RevScope {
+                                    domain_rev: meta.head_seq,
+                                    source: RevSource::HeadFallback,
+                                    uses_events_floor: true,
+                                },
+                                sse_hub.acl_epoch(),
+                            )
+                        } else {
+                            sse_hub.read_scope(&read, map, &meta)
+                        };
                         let rev_tag = encode_table_revs(map);
                         build_scoped_etag(
                             "read",
@@ -727,17 +786,30 @@ pub(crate) async fn handle_read(
                             ],
                         )
                     });
+                let scoped_ctx = scoped_store.as_ref().map(|scoped| ScopedReadCtx {
+                    scoped,
+                    raw_backend: backend,
+                    policy: &policy,
+                    authz: authz.as_ref(),
+                    auth_ctx: &read_auth_ctx,
+                });
                 if let Some(ref tag) = etag {
                     if if_none_match_matches(&inm_headers, tag) {
                         // Guard single-node reads against forged ETags on
                         // restricted nodes before returning 304.
-                        verify_nodes_visible(&policy, backend, &nodes)?;
+                        match scoped_ctx.as_ref() {
+                            Some(ctx) => ctx.verify_nodes_visible(&nodes)?,
+                            None => verify_nodes_visible(&policy, backend, &nodes)?,
+                        }
                         return Ok((meta, Some(tag.clone()), None));
                     }
                 }
-                let mut res = policy
-                    .execute_read(backend, read)
-                    .map_err(ApiError::from_rpc_error)?;
+                let mut res = match scoped_ctx.as_ref() {
+                    Some(ctx) => ctx.execute_read(&read, &table_list)?,
+                    None => policy
+                        .execute_read(backend, read)
+                        .map_err(ApiError::from_rpc_error)?,
+                };
                 let truncated = apply_read_projection(&mut res, &opts);
                 Ok((meta, etag, Some((res, truncated))))
             })
@@ -862,6 +934,8 @@ pub(crate) async fn handle_query(
     let req_hash = sha256_hex_json(&serde_json::to_value(&req).map_err(|_| ApiError::internal())?);
     let policy = auth.session.read_policy();
     let store = state.store.clone();
+    let scoped_store = auth.scoped_store.clone();
+    let read_auth_ctx = auth.read_auth_ctx();
     let sse_hub = Arc::clone(&state.sse_hub);
     let viewer = compute_viewer_tag(&auth.identity);
     let rev_epoch = state.rev_epoch.clone();
@@ -869,15 +943,33 @@ pub(crate) async fn handle_query(
 
     let (meta, etag, body) = run_blocking(move || {
         let backend = store.backend().as_ref();
+        if let Some(ref scoped) = scoped_store {
+            check_scoped_store_live(scoped)?;
+        }
         let meta = store.sync_meta().map_err(|_| ApiError::internal())?;
-        let tree_key = match &req {
-            QueryRequest::IncomingTree { .. } => Some(format!("it:{viewer}:{req_hash}")),
-            QueryRequest::TaggedPage { query, .. } if query.incoming_summary.is_some() => {
-                Some(format!("tp:{viewer}:{req_hash}"))
+        let tree_key = if scoped_store.is_some() {
+            None
+        } else {
+            match &req {
+                QueryRequest::IncomingTree { .. } => Some(format!("it:{viewer}:{req_hash}")),
+                QueryRequest::TaggedPage { query, .. } if query.incoming_summary.is_some() => {
+                    Some(format!("tp:{viewer}:{req_hash}"))
+                }
+                _ => None,
             }
-            _ => None,
         };
-        let (pre_scope, pre_acl_epoch) = sse_hub.query_scope(&req, tree_key.as_deref(), &meta);
+        let (pre_scope, pre_acl_epoch) = if scoped_store.is_some() {
+            (
+                RevScope {
+                    domain_rev: meta.head_seq,
+                    source: RevSource::HeadFallback,
+                    uses_events_floor: true,
+                },
+                sse_hub.acl_epoch(),
+            )
+        } else {
+            sse_hub.query_scope(&req, tree_key.as_deref(), &meta)
+        };
         let pre_etag = build_scoped_etag(
             "query",
             &rev_epoch,
@@ -891,9 +983,25 @@ pub(crate) async fn handle_query(
                 ("req", &req_hash),
             ],
         );
+        let scoped_ctx = scoped_store.as_ref().map(|scoped| ScopedReadCtx {
+            scoped,
+            raw_backend: backend,
+            policy: &policy,
+            authz: authz.as_ref(),
+            auth_ctx: &read_auth_ctx,
+        });
         if if_none_match_matches(&inm_headers, &pre_etag) {
             if let QueryRequest::IncomingTree { ref query, .. } = req {
-                verify_nodes_visible(&policy, backend, std::slice::from_ref(&query.root_id))?;
+                match scoped_ctx.as_ref() {
+                    Some(ctx) => ctx.verify_nodes_visible(std::slice::from_ref(&query.root_id))?,
+                    None => verify_nodes_visible(
+                        &policy,
+                        backend,
+                        std::slice::from_ref(&query.root_id),
+                    )?,
+                }
+            } else if let Some(ref scoped) = scoped_store {
+                check_scoped_store_live(scoped)?;
             }
             return Ok((meta, pre_etag, None));
         }
@@ -902,19 +1010,24 @@ pub(crate) async fn handle_query(
         let mut observed_tree: Option<(Vec<String>, bool)> = None;
         let result_val = match &req {
             QueryRequest::TaggedPage { query, opts } => {
-                let mut page = policy
-                    .execute_tagged_page(backend, query)
-                    .map_err(ApiError::from_rpc_error)?;
-                if let Some(ref spec) = query.incoming_summary {
-                    let roots: Vec<String> =
-                        page.items.iter().map(|it| it.node.id.clone()).collect();
-                    observed_tree = collect_incoming_descendant_ids(
-                        backend,
-                        &roots,
-                        &spec.edge_kinds,
-                        max_members,
-                    )
-                    .ok();
+                let mut page = match scoped_ctx.as_ref() {
+                    Some(ctx) => ctx.execute_tagged_page(query)?,
+                    None => policy
+                        .execute_tagged_page(backend, query)
+                        .map_err(ApiError::from_rpc_error)?,
+                };
+                if scoped_ctx.is_none() {
+                    if let Some(ref spec) = query.incoming_summary {
+                        let roots: Vec<String> =
+                            page.items.iter().map(|it| it.node.id.clone()).collect();
+                        observed_tree = collect_incoming_descendant_ids(
+                            backend,
+                            &roots,
+                            &spec.edge_kinds,
+                            max_members,
+                        )
+                        .ok();
+                    }
                 }
                 for item in &mut page.items {
                     truncated |= project_node_body(&mut item.node, opts);
@@ -922,16 +1035,21 @@ pub(crate) async fn handle_query(
                 serde_json::to_value(page).map_err(|_| ApiError::internal())?
             }
             QueryRequest::IncomingTree { query, opts } => {
-                let mut tree = policy
-                    .execute_incoming_tree(backend, query)
-                    .map_err(ApiError::from_rpc_error)?;
-                observed_tree = collect_incoming_descendant_ids(
-                    backend,
-                    std::slice::from_ref(&query.root_id),
-                    &query.edge_kinds,
-                    max_members,
-                )
-                .ok();
+                let mut tree = match scoped_ctx.as_ref() {
+                    Some(ctx) => ctx.execute_incoming_tree(query)?,
+                    None => policy
+                        .execute_incoming_tree(backend, query)
+                        .map_err(ApiError::from_rpc_error)?,
+                };
+                if scoped_ctx.is_none() {
+                    observed_tree = collect_incoming_descendant_ids(
+                        backend,
+                        std::slice::from_ref(&query.root_id),
+                        &query.edge_kinds,
+                        max_members,
+                    )
+                    .ok();
+                }
                 for item in &mut tree.items {
                     truncated |= project_node_body(&mut item.node, opts);
                 }
@@ -942,13 +1060,13 @@ pub(crate) async fn handle_query(
                 limit,
                 opts,
             } => {
-                let mut nodes = policy
-                    .execute_active_nodes_page(
-                        backend,
-                        after_id.as_deref(),
-                        limit.unwrap_or(DEFAULT_READ_LIMIT),
-                    )
-                    .map_err(ApiError::from_rpc_error)?;
+                let lim = limit.unwrap_or(DEFAULT_READ_LIMIT);
+                let mut nodes = match scoped_ctx.as_ref() {
+                    Some(ctx) => ctx.execute_active_nodes_page(after_id.as_deref(), lim)?,
+                    None => policy
+                        .execute_active_nodes_page(backend, after_id.as_deref(), lim)
+                        .map_err(ApiError::from_rpc_error)?,
+                };
                 for n in &mut nodes {
                     truncated |= project_node_body(n, opts);
                 }
@@ -1210,23 +1328,32 @@ async fn execute_authorized_commit_with_directive(
     }
     let effective_provenance = meta.provenance;
 
-    let result = if state.store.hooks().is_some() {
-        state
-            .store
+    let target_store = auth.store(state).clone();
+    let result = if target_store.hooks().is_some() {
+        match target_store
             .commit_async_with_meta(&caller, &req.preconditions, &req.ops, meta)
             .await
-            .map_err(ApiError::from_commit_error)?
+        {
+            Ok(res) => res,
+            Err(err) if target_store.scope_token().is_some() => {
+                return run_blocking(move || Err(map_scoped_commit_err(&target_store, err))).await;
+            }
+            Err(err) => return Err(ApiError::from_commit_error(err)),
+        }
     } else {
-        let store = state.store.clone();
         let pre = req.preconditions;
         let ops = req.ops;
         run_blocking(move || {
-            store
+            target_store
                 .commit_with_meta(&caller, &pre, &ops, meta)
-                .map_err(ApiError::from_commit_error)
+                .map_err(|err| map_scoped_commit_err(&target_store, err))
         })
         .await?
     };
+
+    if result.events.iter().any(event_touches_scope_descriptor) {
+        state.sse_hub.notify_scope_epoch_change();
+    }
 
     let st_for_rev = state.clone();
     let events_for_rev = result.events.clone();
@@ -1322,10 +1449,13 @@ pub(crate) async fn handle_op_status(
     let backend = Arc::clone(state.store.backend());
     if let Some(raw_hash) = query.expected_request_hash {
         let req_hash = validate_request_hash(&raw_hash).map_err(ApiError::bad_request)?;
-        let commit = run_blocking(move || {
-            backend
+        let scoped_store = auth.scoped_store.clone();
+        let commit = run_blocking(move || match scoped_store {
+            Some(scoped) => StoreBackend::lookup_commit_dedupe(&scoped, &caller, &op_id, &req_hash)
+                .map_err(|e| map_scoped_commit_err(&scoped, e)),
+            None => backend
                 .lookup_commit_dedupe(&caller, &op_id, &req_hash)
-                .map_err(ApiError::from_commit_error)
+                .map_err(ApiError::from_commit_error),
         })
         .await?;
         return match commit {
@@ -1333,6 +1463,7 @@ pub(crate) async fn handle_op_status(
             None => Err(ApiError::not_found("operation not found")),
         };
     }
+    auth.require_unscoped()?;
     let boot_id = match query.boot_id {
         Some(b) => validate_boot_id(&b).map_err(ApiError::bad_request)?,
         None => state.boot_id.clone(),
@@ -1485,8 +1616,12 @@ pub(crate) async fn handle_tables_ensure(
     }
     let policy = auth.session.read_policy();
     let backend = Arc::clone(state.store.backend());
+    let scoped_store = auth.scoped_store.clone();
     let count = req.tables.len();
     run_blocking(move || {
+        if let Some(ref scoped) = scoped_store {
+            check_scoped_store_live(scoped)?;
+        }
         for spec in &req.tables {
             if is_builtin_store_table(&spec.name) {
                 return Err(ApiError::forbidden());
@@ -1496,9 +1631,14 @@ pub(crate) async fn handle_tables_ensure(
                 .map_err(ApiError::from_rpc_error)?;
         }
         for spec in &req.tables {
-            backend
-                .ensure_table_spec(spec)
-                .map_err(ApiError::bad_request)?;
+            match scoped_store.as_ref() {
+                Some(scoped) => scoped
+                    .ensure_table_spec(spec)
+                    .map_err(|e| map_scoped_store_err(scoped, e))?,
+                None => backend
+                    .ensure_table_spec(spec)
+                    .map_err(ApiError::bad_request)?,
+            }
         }
         Ok(())
     })
@@ -1526,6 +1666,7 @@ pub(crate) async fn handle_scratch(
     Extension(auth): Extension<AuthContext>,
     payload: Result<Json<ScratchRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
+    auth.require_unscoped()?;
     let body = extract_json(payload)?;
     let policy = auth.session.read_policy();
     let raw_backend = Arc::clone(state.store.backend());

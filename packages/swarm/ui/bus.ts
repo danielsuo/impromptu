@@ -483,10 +483,33 @@ export const ACTOR_OMIT_BODY: readonly string[] = Object.freeze([
 ]);
 /** Shared row cap for the deduplicated `actor`/`agent` node query. */
 export const ACTOR_QUERY_LIMIT = 200;
+/** Non-actor domain tags excluded from projected `actor`/`agent` queries. */
+export const ACTOR_EXCLUDE_TAGS: readonly string[] = Object.freeze(['task', 'goal', 'message']);
+export const hasNonActorTag = (tags: readonly string[]): boolean =>
+  tags.includes('task') || tags.includes('goal') || tags.includes('message');
+
+const filteredActorQueries = new WeakMap<ReadonlySignal<QueryResult<NodeRecord>>, ReadonlySignal<QueryResult<NodeRecord>>>();
 
 /** Subscribes to the single shared, bounded, spec-projected `actor`/`agent` node query. */
 export function queryActors(state: AnyUiState, sig: AbortSignal): ReadonlySignal<QueryResult<NodeRecord>> {
-  return queryNodes(state, undefined, sig, ['actor', 'agent'], { limit: ACTOR_QUERY_LIMIT, omitBody: ACTOR_OMIT_BODY });
+  const raw = queryNodes(state, undefined, sig, ['actor', 'agent'], { limit: ACTOR_QUERY_LIMIT, omitBody: ACTOR_OMIT_BODY });
+  let out = filteredActorQueries.get(raw);
+  if (!out) {
+    out = computed(() => {
+      const r = raw.value;
+      if (!r.items.some((n) => Array.isArray(n.tags) && hasNonActorTag(n.tags))) return r;
+      const items = r.items.filter((n) => !Array.isArray(n.tags) || !hasNonActorTag(n.tags));
+      const drop = r.items.length - items.length;
+      return {
+        ...r,
+        items,
+        ...(typeof r.totalKnown === 'number' ? { totalKnown: Math.max(items.length, r.totalKnown - drop) } : {}),
+        ...(typeof r.totalExact === 'number' ? { totalExact: Math.max(items.length, r.totalExact - drop) } : {}),
+      };
+    });
+    filteredActorQueries.set(raw, out);
+  }
+  return out;
 }
 
 /** Subscribes to a Store table query (capability-safe, refreshable with `refreshSwarmQueries`). */

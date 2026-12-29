@@ -8,7 +8,7 @@ import { parseOptionalSourceView } from '@imp/components/omnibox_search';
 import { isPlainObject, unref, type CallActionRequest, type UiState } from '@imp/core/mount';
 import { type ReadonlySignal, effect, signal } from '@imp/core/reactive';
 import type { CommitBadge, OutboxEntry } from '@imp/core/state';
-import { type ViewsOpListener, execViewsOp, filterAcyclicDeps, getObMaps, isOfflineNow, opListeners, resolveViewsOutbox } from './views_dom.js';
+import { type ViewsOpListener, execViewsOp, filterAcyclicDeps, filterCacheableRendered, getObMaps, isOfflineNow, isRenderEntryCacheable, opListeners, resolveViewsOutbox } from './views_dom.js';
 import {
   ACTION_VIEWS_OP,
   ERR_OFFLINE,
@@ -109,9 +109,7 @@ import {
   type ViewsStoreDeltaEvent,
   type ViewsWidgetHost,
   createDirectViewsBackend,
-  filterCacheableRendered,
   isDirectStoreMode,
-  isRenderEntryCacheable,
 } from './views_types.js';
 
 const OFFLINE_CACHE_KEY = Symbol.for('imp.offlineCache.v1');

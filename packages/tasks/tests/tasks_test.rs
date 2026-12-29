@@ -1082,7 +1082,6 @@ async fn task_freshness_emits_bounded_nudges_and_respects_cooldown() {
             && flags.dag_enabled
             && flags.organize_enabled
             && !flags.freshness_enabled
-            && !flags.pulse_enabled
     );
     // Single-owner M3 default: `expose_task_crud == true` exposes all 10 canonical `task_*` tools;
     // explicit `expose_task_crud = false` gates the 5 CRUD/review tools when bridged to an external board.
@@ -1090,7 +1089,7 @@ async fn task_freshness_emits_bounded_nudges_and_respects_cooldown() {
     let mut default_ctx = impromptu_core::Context::new();
     default_ctx.install(&default_plugin).unwrap();
     assert_eq!(default_ctx.funcs.iter().filter(|f| f.is_tool()).count(), 10);
-    assert!(!default_ctx.funcs.iter().any(|f| f.name == "pulse.collect.tasks"));
+    assert_eq!(default_ctx.funcs.len(), 10);
     assert!(default_ctx.funcs.iter().any(|f| f.name == "task_create"));
     assert!(default_ctx.funcs.iter().any(|f| f.name == "task_update"));
     assert!(default_ctx.funcs.iter().any(|f| f.name == "task_review"));
@@ -1099,18 +1098,17 @@ async fn task_freshness_emits_bounded_nudges_and_respects_cooldown() {
         Arc::new(store),
         human,
         TasksConfig { expose_task_crud: false, ..Default::default() },
-    )
-    .with_pulse(true);
+    );
     let mut gated_ctx = impromptu_core::Context::new();
     gated_ctx.install(&gated_plugin).unwrap();
     assert_eq!(gated_ctx.funcs.iter().filter(|f| f.is_tool()).count(), 5);
+    assert_eq!(gated_ctx.funcs.len(), 5);
     assert!(
         !gated_ctx
             .funcs
             .iter()
             .any(|f| matches!(f.name.as_str(), "task_create" | "task_update" | "task_review"))
     );
-    assert!(gated_ctx.funcs.iter().any(|f| f.name == "pulse.collect.tasks" && !f.is_tool()));
     let _ = (
         EVENT_TASK_UNBLOCKED,
         EVENT_TASK_DONE,
@@ -1792,57 +1790,9 @@ fn r1_regression_organize_proposal_id_collision_and_empty_accept_and_legacy_cl_a
 }
 
 #[tokio::test]
-async fn task_pulse_collect_and_signal_cooperation_zero_pulse_dep() {
+async fn task_freshness_sweep_emits_only_trace_task_nudge() {
     let (eng, store, _backend, _hooks) = open_engine_with_hooks();
     let human = Caller::human("alice").unwrap();
-    let cfg = TasksConfig::default();
-
-    // P0 needs_decision task -> tier "urgent", P1 needs_decision -> tier "digest", stale active -> "digest".
-    eng.create(&human, TaskCreateReq {
-        id: Some("p0-dec".into()),
-        title: "P0 Decision".into(),
-        priority: Some(0),
-        status: Some(TaskStatus::InProgress),
-        ..Default::default()
-    }).unwrap();
-    let p0_open = eng.decide(&human, TaskDecideReq {
-        store: None,
-        task_id: "p0-dec".into(),
-        action: TaskDecideAction::Open,
-        kind: Some(DecisionKind::Approval),
-        question: Some("Approve prod deploy?".into()),
-        options: vec!["yes".into(), "no".into()],
-        decision_id: None,
-        answer: None,
-        resume_status: Some(TaskStatus::InProgress),
-        inbox_id: None,
-        expected_version: None,
-        ..Default::default()
-    }).unwrap();
-    let p0_dec_id = p0_open.task.decision.as_ref().unwrap().id.clone();
-
-    std::thread::sleep(std::time::Duration::from_millis(2));
-    eng.create(&human, TaskCreateReq {
-        id: Some("p1-dec".into()),
-        title: "P1 Decision".into(),
-        priority: Some(1),
-        ..Default::default()
-    }).unwrap();
-    let p1_open = eng.decide(&human, TaskDecideReq {
-        store: None,
-        task_id: "p1-dec".into(),
-        action: TaskDecideAction::Open,
-        kind: Some(DecisionKind::Choice),
-        question: Some("Pick cache?".into()),
-        options: vec![],
-        decision_id: None,
-        answer: None,
-        resume_status: Some(TaskStatus::Todo),
-        inbox_id: None,
-        expected_version: None,
-        ..Default::default()
-    }).unwrap();
-    let p1_dec = p1_open.task.decision.as_ref().unwrap().clone();
     let stale_t = eng.create(&human, TaskCreateReq {
         id: Some("stale-t".into()),
         title: "Stale active task".into(),
@@ -1850,62 +1800,6 @@ async fn task_pulse_collect_and_signal_cooperation_zero_pulse_dep() {
         ..Default::default()
     }).unwrap();
 
-    // Invoke registered `pulse.collect.tasks` Func directly through Context.
-    let plugin = Tasks::with_store(Arc::new(store.clone()), human.clone(), cfg.clone()).with_pulse(true);
-    let mut ctx = Context::new();
-    ctx.install(&plugin).unwrap();
-    let collect_fn = ctx.funcs.iter().find(|f| f.name == "pulse.collect.tasks").expect("pulse.collect.tasks");
-    let out = collect_fn.invoke(
-        Input::new("pulse", Event::new("pulse.collect.tasks", json!({
-            "since_ms": 0,
-            "config": {
-                "stale_after_ms": 1,
-                "now_ms": stale_t.task.updated_at + 10_000
-            }
-        })), 1),
-        None,
-    ).await.unwrap();
-    let items = out.value["items"].as_array().unwrap();
-    assert_eq!(items.len(), 3, "expected p0-dec + p1-dec + stale-t: {items:?}");
-    let p0_item = items
-        .iter()
-        .find(|i| {
-            i["dedup_key"]
-                .as_str()
-                .is_some_and(|k| k.starts_with(&format!("decision:p0-dec:{p0_dec_id}:")))
-        })
-        .unwrap();
-    assert_eq!(p0_item["tier"], "urgent");
-    assert_eq!(p0_item["url"], "/?view=tasks&task=p0-dec");
-    let p1_item = items
-        .iter()
-        .find(|i| {
-            i["dedup_key"]
-                .as_str()
-                .is_some_and(|k| k.starts_with(&format!("decision:p1-dec:{}:", p1_dec.id)))
-        })
-        .unwrap();
-    assert_eq!(p1_item["tier"], "digest");
-    let stale_item = items.iter().find(|i| i["dedup_key"] == "stale:stale-t").unwrap();
-    assert_eq!(stale_item["tier"], "digest");
-
-    // Verify `since_ms` watermark filtering suppresses older items.
-    let out_since = collect_fn.invoke(
-        Input::new("pulse", Event::new("pulse.collect.tasks", json!({
-            "since_ms": p1_dec.requested_at_ms,
-            "config": { "stale_after_ms": 1_000_000_000 }
-        })), 2),
-        None,
-    ).await.unwrap();
-    let since_items = out_since.value["items"].as_array().unwrap();
-    assert!(since_items.iter().all(|i| i["timestamp_ms"].as_i64().unwrap() >= p1_dec.requested_at_ms));
-    assert!(!since_items.iter().any(|i| {
-        i["dedup_key"]
-            .as_str()
-            .is_some_and(|k| k.starts_with(&format!("decision:p0-dec:{p0_dec_id}:")))
-    }));
-
-    // Verify TaskFreshness sweep emits `pulse.signal` alongside `trace.task_nudge`.
     let fr = TaskFreshness::new(TaskFreshnessConfig {
         enabled: true,
         stale_after_ms: 100,
@@ -1913,8 +1807,9 @@ async fn task_pulse_collect_and_signal_cooperation_zero_pulse_dep() {
         max_nudges_per_sweep: 2,
     }, Some(Arc::new(store.clone())));
     let evs = fr.sweep_with_now(&store, stale_t.task.updated_at + 500).unwrap();
-    assert!(evs.iter().any(|e| e.kind == EVENT_TRACE_TASK_NUDGE));
-    assert!(evs.iter().any(|e| e.kind == "pulse.signal" && e.payload["source"] == "tasks" && e.payload["dedup_key"] == "stale:stale-t"));
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].kind, EVENT_TRACE_TASK_NUDGE);
+    assert_eq!(evs[0].payload["task_id"], "stale-t");
 }
 
 #[tokio::test]

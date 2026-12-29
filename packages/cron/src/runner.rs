@@ -2,9 +2,11 @@
 
 use crate::contract::EVENT_CRON_FIRE;
 use crate::presence::{effective_interval_secs, DEFAULT_STALE_PRESENCE_MS};
-use crate::schedule::CronExpr;
+use crate::schedule::{resolve_tz, CronExpr};
 use crate::trigger::{is_cron_trigger_store_event, CronTriggerNode, TriggerScopeKey};
-use crate::{epoch_now_ms, CronRuntime, CronSlotLease, CronTickPayload, RouteOutcome};
+use crate::{
+    epoch_now_ms, CronRuntime, CronSlotLease, CronTickPayload, RouteOutcome, EXTRA_STORE_EMITTED,
+};
 use impromptu_core::plugin::PluginEmitter;
 use impromptu_core::state::{redact_uri_passwords_in_text, StoreBackendExt, StoreProfile};
 use impromptu_core::Event;
@@ -263,7 +265,15 @@ async fn fire_trigger_once(
         return true;
     }
 
-    let held_lease = if external && !profile.is_personal() {
+    if node.job.emit_to_store && !external {
+        eprintln!(
+            "[cron] warning: skipping emit_to_store trigger '{}:{}' because no Store is attached",
+            node.tenant_id, node.name
+        );
+        return true;
+    }
+
+    let held_lease = if external && (!profile.is_personal() || node.job.emit_to_store) {
         let rt_claim = Arc::clone(rt);
         let trigger_id = node.id.clone();
         let stop_after = stop.clone();
@@ -326,12 +336,21 @@ async fn fire_trigger_once(
         let rt_done = Arc::clone(rt);
         let stop_done = stop.clone();
         let lease_for_done = lease.clone();
+        let tick_for_done = node
+            .job
+            .emit_to_store
+            .then(|| (node.clone(), text.clone()));
         let done_task = tokio::task::spawn_blocking(move || {
             if stop_done.is_cancelled() {
                 let _ = rt_done.release_slot_lease(&lease_for_done);
                 return Ok(false);
             }
-            rt_done.complete_slot_lease(&lease_for_done)
+            match tick_for_done {
+                Some((ref n, ref t)) => {
+                    rt_done.complete_slot_lease_with_tick(&lease_for_done, n, t)
+                }
+                None => rt_done.complete_slot_lease(&lease_for_done),
+            }
         });
         let completed = tokio::select! {
             biased;
@@ -361,7 +380,14 @@ async fn fire_trigger_once(
         }
     }
 
-    if let RouteOutcome::Emit(payload) = rt.route_output(node, &text, None, epoch_now_ms(), None) {
+    if let RouteOutcome::Emit(mut payload) =
+        rt.route_output(node, &text, None, epoch_now_ms(), None)
+    {
+        if node.job.emit_to_store {
+            payload
+                .extra
+                .insert(EXTRA_STORE_EMITTED.into(), serde_json::Value::Bool(true));
+        }
         if !stop.is_cancelled() {
             let _ = emitter.emit(fire_event(payload).into()).await;
         }
@@ -562,11 +588,32 @@ async fn run_single_trigger_task(
     let secs = rt_j.timeout_secs;
     let mut n = 0u64;
     let mut last_fire_ms = epoch_now_ms();
+    let tz = match resolve_tz(j.tz.as_deref()) {
+        Ok(tz) => tz,
+        Err(err) => {
+            eprintln!(
+                "[cron] warning: skipping trigger '{}:{}': {err}",
+                node.tenant_id, node.name
+            );
+            return;
+        }
+    };
+    let quiet_hours = match j.quiet_hours.as_ref().map(|q| q.parse()).transpose() {
+        Ok(qh) => qh,
+        Err(err) => {
+            eprintln!(
+                "[cron] warning: skipping trigger '{}:{}': {err}",
+                node.tenant_id, node.name
+            );
+            return;
+        }
+    };
+    let effective_quiet = if j.urgent { None } else { quiet_hours.as_ref() };
     let cron_expr = j.cron.as_deref().and_then(|s| CronExpr::parse(s).ok());
     if let Some(expr) = cron_expr {
         loop {
             let now_secs = (epoch_now_ms() / 1000) as i64;
-            let Some(next_secs) = expr.next_fire_after(now_secs) else {
+            let Some(next_secs) = expr.next_fire_after_in_tz(now_secs, tz, effective_quiet) else {
                 break;
             };
             let delay_secs = (next_secs - now_secs).max(1) as u64;
@@ -578,9 +625,15 @@ async fn run_single_trigger_task(
                 break;
             }
             let now_ms = epoch_now_ms();
+            let woke_secs = (now_ms / 1000) as i64;
+            if woke_secs < next_secs
+                || effective_quiet.is_some_and(|q| q.contains_epoch_secs(woke_secs, tz))
+            {
+                continue;
+            }
             if j.presence_aware && !j.urgent {
                 let cron_base_secs = expr
-                    .next_fire_after(next_secs)
+                    .next_fire_after_in_tz(next_secs, tz, effective_quiet)
                     .map(|after| (after - next_secs).max(1) as u64)
                     .unwrap_or(delay_secs);
                 let pstate = rt_j.presence_state();
@@ -630,6 +683,22 @@ async fn run_single_trigger_task(
                 }
             }
             let fire_ms = epoch_now_ms();
+            if let Some(q) = effective_quiet {
+                let fire_secs = (fire_ms / 1000) as i64;
+                if q.contains_epoch_secs(fire_secs, tz) {
+                    let Some(resume_secs) = q.next_allowed_epoch_secs(fire_secs, tz) else {
+                        break;
+                    };
+                    let resume_ms = u64::try_from(resume_secs.max(0))
+                        .unwrap_or(0)
+                        .saturating_mul(1000);
+                    let wait_ms = resume_ms.saturating_sub(fire_ms).max(1);
+                    tokio::select! {
+                        _ = stop.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => continue,
+                    }
+                }
+            }
             let slot_clock_ms = rt_j
                 .current_store()
                 .and_then(|s| u64::try_from(s.now_ms()).ok())

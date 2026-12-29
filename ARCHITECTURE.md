@@ -4,6 +4,23 @@ Architectural reference for humans and coding agents working in Impromptu:
 layered crate dependencies, frozen kernel boundaries, extension seams, and
 the "If You Touch X -> Update Y" sync matrix.
 
+Impromptu's top-level model is strictly three concepts (**Actors · Scoped State
+· Protocols**; see `specs/scoped-state.md`):
+
+-   **Actors** — humans (via the UI) and agents (priority event queues) acting
+    with explicit `human:<id>` / `agent:<id>` identity and capabilities.
+-   **Scoped State** — domain-free state in `packages/store/` (and transported
+    over HTTP/SSE by `packages/store_http/`) bounded strictly above `core/` by
+    four primitives: `scope_id` envelopes (default `default`), HMAC-signed
+    `ScopeToken`s (`st1.*`, `read_scopes`/`write_scopes` + strict child
+    attenuation), monotonic per-Scope `epoch` counters for instant revocation,
+    and owner-protected `policy:*` nodes.
+-   **Protocols** — self-contained packages under `packages/` operating through
+    scoped Store handles. The Store encodes zero domain policy states; each
+    package stores its own opaque, owner-only-writable slice at
+    `policy:scope:<scope_id>:<pkg>` and enforces it fail-closed at its own
+    actuator boundary, intersected with the host ceiling.
+
 ## 1. Acyclic Crate DAG & Kernel Boundaries (`imp = core + plugins`)
 
 Impromptu is organized as a Kahn-verified acyclic bottom-up DAG from pure
@@ -60,6 +77,10 @@ Layer 0  [core (Context, Event, Func, Source, emit, Plugin + rpc/config/stack/ch
         blocks, shortcuts, `arch_pages`, and `ViewSpec` validator (`core` only,
         implementing `core::pkg::UiManifestValidator`).
 -   **Layer 2 (`core` / `turn` / `+ store`)**
+    -   `packages/cos/` (`impromptu_cos`, v2 package, `core` only): Opt-in
+        Chief of Staff protocol (`protocol:cos@1`, `default_enabled = false`),
+        bounded `cos.*` schemas, strict `policy.overlay.json`, and pure
+        `cos.toml` parser + reducible-graph dominator validator.
     -   `packages/insights/` (`impromptu_insights`, v2 package `default = []`
         with opt-in `store` feature): `Lightbulb` idea proposals, friction
         diagnosis, dream distillation, and skill telemetry/prune-audit
@@ -99,7 +120,9 @@ Layer 0  [core (Context, Event, Func, Source, emit, Plugin + rpc/config/stack/ch
     -   `packages/store/` (`impromptu_store`, `default = []` zero-SQLite leaf
         with opt-in `sqlite` feature): Tag-native `Node`/`Edge`/`StoreEvent`
         graph, CAS, typed ORM (`store_table!`), `StoreRouter`, `StoreWatcher`,
-        and `ProtectedWrites`.
+        `ProtectedWrites`, and the domain-free Scoped State primitive
+        (`scope_id`, `ScopeToken`, monotonic `epoch`, and owner-protected
+        `policy:scope:*` nodes).
     -   `packages/workbench/` (`impromptu_workbench`): Canonical Workbench shell
         plugin (`/`), Omnibox, sparse Settings, and embedded shell UI assets.
     -   `packages/workspace/` (`impromptu_workspace`): Isolated workspace
@@ -161,10 +184,12 @@ Layer 0  [core (Context, Event, Func, Source, emit, Plugin + rpc/config/stack/ch
         prefix-stable `Skills` sync (`turn.start` coalesced deltas), and
         `SkillGuards`.
     -   `packages/store_http/` (`impromptu_store_http`): Opt-in external-only,
-        domain-free versioned HTTP/SSE Store server (`StoreHttpServer`,
-        `AuthBackend`, `ProjectionRegistry`, 6-part weak `ETag`s, fenced leases,
-        content-addressed blobs, and bounded ACL-filtered `SseEventRing`) over
-        `impromptu_core` and `impromptu_store` with zero SQLite or domain deps.
+        domain-free versioned HTTP/SSE Store server and outbound client
+        (`StoreHttpServer`, `HttpStoreBackend`, `AuthBackend`, signed
+        `ScopeToken` HTTP/SSE transport and owner Scope control endpoints,
+        6-part weak `ETag`s, fenced leases, content-addressed blobs, and
+        bounded ACL-filtered `SseEventRing`) over `impromptu_core` and
+        `impromptu_store` with zero SQLite or domain deps.
     -   `packages/swarm/` (`impromptu_swarm`, `default = []` store-free `Spawn`
         +
         opt-in `store` feature): Agent spawning, `ActorBridge`, and Store-scope

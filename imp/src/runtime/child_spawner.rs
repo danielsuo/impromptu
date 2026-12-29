@@ -848,7 +848,11 @@ const SENSITIVE_ENV_SUFFIXES: &[&str] = &[
 ];
 const SENSITIVE_ENV_PREFIXES: &[&str] =
     &["OPENAI_", "ANTHROPIC_", "GEMINI_", "AWS_", "CREDENTIAL"];
-const NON_PASSTHROUGH_ENV_EXACT: &[&str] = &["IMP_STORE_ADMIN_TOKEN", "IMP_STORE_AUTH_TOKEN"];
+const NON_PASSTHROUGH_ENV_EXACT: &[&str] = &[
+    "IMP_STORE_ADMIN_TOKEN",
+    "IMP_STORE_AUTH_TOKEN",
+    "IMP_STORE_SCOPE_TOKEN",
+];
 
 /// Returns `true` when an environment variable name matches sensitive credential/provider
 /// patterns.

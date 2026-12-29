@@ -78,7 +78,8 @@ kept synchronized with disk via `verifiers/doctor.sh` (`#10f`, `#11i`).
     `@imp/components-extra`), `ui/components/error_boundary.ts`
     (`<imp-error-boundary>`), `ui/components/confirm_gate.ts`
     (`<imp-confirm-gate>`), `ui/components/kpi.ts` (`<imp-kpi>`),
-    `ui/components/list.ts` (`<imp-list>`), `ui/components/row.ts`
+    `ui/components/list.ts` (`<imp-list>`), `ui/components/listening_pill.ts`,
+    `ui/components/row.ts`
     (`<imp-row>`), `ui/components/row_helpers.ts`, `ui/components/table.ts`
     (`<imp-table>`), `ui/components/meter.ts` (`<imp-meter>`),
     `ui/components/progress.ts` (`<imp-progress>`), `ui/components/spinner.ts`
@@ -220,6 +221,11 @@ kept synchronized with disk via `verifiers/doctor.sh` (`#10f`, `#11i`).
     `/api/usage/series?slots_only=1`), docked slot detail side pane
     (`models.quota_detail`, standalone drawer fallback), `/model` omnibox, and
     topbar `quota` status slot.
+-   `packages/cos/ui/` (`plugin.toml`, `cos.view.json`, `index.ts`,
+    `cos_model.ts`, `cos_api.ts`, `cos_cockpit.ts`, `cos.css`,
+    `types.gen.d.ts`) — Opt-in Chief of Staff 5-band direct-Store cockpit
+    (`cos.cockpit`, Tier-1 `imp.view@1` fallback + lazy `imp.module@1`),
+    consuming shared `ui/components/listening_pill.ts` and `cos/control`.
 -   `packages/speech2text/ui/` (`index.ts`, `dictation.ts`, `speech2text.css`) —
     Shared streaming voice dictation controller, mic toggle (Omnibox and
     registered dictation targets such as Feedback), and `/api/transcribe`

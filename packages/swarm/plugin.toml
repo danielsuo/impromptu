@@ -539,7 +539,7 @@ stable_uptime_secs = { type = "integer", minimum = 1, default = 60, description 
 name = "actor_bridge"
 scope = "agent"
 kind = "adapter"
-description = "Store <-> Spawn adapter synchronizing Actor nodes, waking actors, routing human://, and exposing swarm domain tools (including set_waiting_on) plus the optional read-only pulse.collect.waiting pull Func."
+description = "Store <-> Spawn adapter synchronizing Actor nodes, waking actors, routing human://, and exposing swarm domain tools (including set_waiting_on)."
 requires = ["spawn", "store://"]
 emit_schemes = ["human"]
 on = ["spawn.before", "spawn.started", "spawn.exited", "spawn.reloaded", "store.event"]

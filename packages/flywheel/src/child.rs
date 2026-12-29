@@ -357,6 +357,51 @@ pub(crate) enum SiblingPluginGuard {
     Child(ChildProcessGroup),
 }
 
+/// Maps a Cargo test executable directory back to its `<profile>` artifact directory for both
+/// the legacy `<profile>/deps` layout and the `<profile>/build/<pkg>/<hash>/out` layout.
+fn cargo_profile_dir(exe_dir: &std::path::Path) -> Option<&std::path::Path> {
+    if exe_dir.file_name().is_some_and(|n| n == "deps") {
+        return exe_dir.parent();
+    }
+    if exe_dir.file_name().is_some_and(|n| n == "out") {
+        return exe_dir
+            .parent()
+            .and_then(std::path::Path::parent)
+            .and_then(std::path::Path::parent)
+            .filter(|d| d.file_name().is_some_and(|n| n == "build"))
+            .and_then(std::path::Path::parent);
+    }
+    None
+}
+
+fn resolve_sibling_plugin_bin_near_exe(
+    exe_dir: &std::path::Path,
+    plugin_name: &str,
+    bin_name: &str,
+) -> Option<std::path::PathBuf> {
+    let profile_dir = cargo_profile_dir(exe_dir);
+    let plugins_sub = exe_dir.join("plugins");
+    let sibling_dir = exe_dir.parent().map(|p| p.join(plugin_name));
+    let pkg_root = exe_dir.parent().and_then(std::path::Path::parent);
+    let pkg_dir = pkg_root.map(|r| r.join("packages").join(plugin_name));
+    for dir in [
+        Some(exe_dir),
+        profile_dir,
+        Some(plugins_sub.as_path()),
+        sibling_dir.as_deref(),
+        pkg_dir.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let cand = dir.join(bin_name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
 /// Resolves a sibling OOP plugin binary (`impromptu-tape`, `impromptu-github`) from the running
 /// executable's directory, `plugins/` subdirectory, runfiles/Cargo sibling layout, or `PATH`.
 pub(crate) fn resolve_sibling_plugin_bin(
@@ -368,32 +413,13 @@ pub(crate) fn resolve_sibling_plugin_bin(
         let cand = dir.join(bin_name);
         cand.is_file().then_some(cand)
     };
-    if let Ok(cur) = std::env::current_exe() {
-        if let Some(exe_dir) = cur.parent() {
-            let deps_parent = exe_dir
-                .file_name()
-                .is_some_and(|n| n == "deps")
-                .then(|| exe_dir.parent())
-                .flatten();
-            let plugins_sub = exe_dir.join("plugins");
-            let sibling_dir = exe_dir.parent().map(|p| p.join(plugin_name));
-            let pkg_root = exe_dir.parent().and_then(Path::parent);
-            let pkg_dir = pkg_root.map(|r| r.join("packages").join(plugin_name));
-            for dir in [
-                Some(exe_dir),
-                deps_parent,
-                Some(plugins_sub.as_path()),
-                sibling_dir.as_deref(),
-                pkg_dir.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                if let Some(p) = check(dir) {
-                    return Some(p);
-                }
-            }
-        }
+    if let Some(p) = std::env::current_exe()
+        .ok()
+        .as_deref()
+        .and_then(Path::parent)
+        .and_then(|exe_dir| resolve_sibling_plugin_bin_near_exe(exe_dir, plugin_name, bin_name))
+    {
+        return Some(p);
     }
     if let Some(srcdir) = std::env::var_os("TEST_SRCDIR").filter(|v| !v.is_empty()) {
         let base = match std::env::var_os("TEST_WORKSPACE").filter(|v| !v.is_empty()) {
@@ -554,6 +580,42 @@ pub(crate) async fn shutdown_sibling_plugin_rpc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_sibling_plugin_bin_handles_legacy_and_v2_cargo_test_layouts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("target").join("debug");
+        let deps_dir = profile.join("deps");
+        let v2_out = profile.join("build").join("impromptu_flywheel").join("0123abcd").join("out");
+        let unrelated_out = profile.join("other").join("pkg").join("0123abcd").join("out");
+        let shallow_out = profile.join("build").join("out");
+        for dir in [&deps_dir, &v2_out, &unrelated_out, &shallow_out] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let bin = profile.join("impromptu-tape");
+        std::fs::write(&bin, b"").unwrap();
+
+        assert_eq!(
+            resolve_sibling_plugin_bin_near_exe(&deps_dir, "tape", "impromptu-tape"),
+            Some(bin.clone())
+        );
+        assert_eq!(
+            resolve_sibling_plugin_bin_near_exe(&v2_out, "tape", "impromptu-tape"),
+            Some(bin)
+        );
+        assert_eq!(
+            resolve_sibling_plugin_bin_near_exe(&unrelated_out, "tape", "impromptu-tape"),
+            None
+        );
+        assert_eq!(
+            resolve_sibling_plugin_bin_near_exe(&shallow_out, "tape", "impromptu-tape"),
+            None
+        );
+        assert_eq!(
+            resolve_sibling_plugin_bin_near_exe(&v2_out, "media", "impromptu-media"),
+            None
+        );
+    }
 
     #[test]
     fn should_scrub_env_var_matches_sensitive_denylist() {

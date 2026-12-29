@@ -34,9 +34,10 @@ pub use fs_io::{
 };
 pub use inbox_binder::{
     format_channel_topic, format_events_sse_path, is_valid_channel_id, is_valid_protocol_namespace,
-    store_event_to_protocol_event, validate_protocol_actions, BindOptions, BoundProtocol,
-    EpochPromptPrefix, InboxBinder, InboxDelivery, RejectedAction, RouteOutcome, ScopedAction,
-    SubscriptionTopic, MAX_CHANNEL_ID_LEN, MAX_DIRECT_INBOX_FANOUT, MAX_TOPIC_LEN,
+    store_event_to_protocol_event, validate_protocol_actions, ActionDispatchReport, BindOptions,
+    BoundProtocol, EpochPromptPrefix, InboxBinder, InboxDelivery, ProtocolActionDispatcher,
+    RejectedAction, RouteOutcome, ScopedAction, SubscriptionTopic, MAX_CHANNEL_ID_LEN,
+    MAX_DIRECT_INBOX_FANOUT, MAX_TOPIC_LEN,
 };
 pub use markdown_protocol::{MarkdownProtocol, PROTOCOL_SNAPSHOT_ID_PREFIX};
 pub use watch::{

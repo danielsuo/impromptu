@@ -1,7 +1,7 @@
 # Components: Data, Content & Feedback
 
 Judgment guide for the **18** data-display, content, and state-feedback
-`<imp-*>` components plus **3** companion helper modules in `ui/components/`.
+`<imp-*>` components plus **4** companion helper modules in `ui/components/`.
 For exact attributes, properties, slots, events, and WebMCP commands, read
 `ui/dist/llms.txt` and `ui/dist/custom-elements.json` — never copy raw schemas
 here. Pair with [data-types.md](../data-types.md) and
@@ -49,13 +49,14 @@ here. Pair with [data-types.md](../data-types.md) and
 | `<imp-skeleton>` | Zero-CLS `120ms`-delayed (`LOADING_DELAY_MS`) phase-synced loading placeholder | Warm reloads when cached LKG data exists (keep LKG visible!) | Match exact rendered row/card height (`CLS <= 0.01`). Never leave stuck after settle, and hide immediately when an error arrives. |
 | `<imp-spinner>` | `120ms`-delayed calm inline activity indicator (PTR, compact busy cue) | Full-page or region initial loading (`<imp-skeleton>`); shifting inline text | Reserve a fixed slot so toggling causes `0px` layout shift. Diff-guard across SSE ticks so idle refreshes do not restart the indicator. |
 
-## 3. Companion Helper Modules (3)
+## 3. Companion Helper Modules (4)
 
 | Helper Module | Key Exports | Canonical Role & Pitfalls |
 | --- | --- | --- |
 | `row_helpers.ts` | `attachRowDisclosure`, `createDisclosureBody`, `createDisclosureState`, `reconcileDisclosureChildren`, `hasActiveTextSelection` | Wires non-interactive `<imp-row data-disclosure>` with non-overlapping sibling controls: column-1 toggle button (`aria-expanded`, `aria-controls`), `isSafeUrl`-gated open link, and `role="region"` panel (both `>= 44px` on coarse pointers). Preserves expanded keys across SSE ticks. Use `hasActiveTextSelection` before tap-to-open navigation. |
 | `message_helpers.ts` | `displayMessageAuthor`, `syncMessageAuthor`, `selectMessageBody`, `attachMessageSelectScope`, `isUnoccupiedSurface`, `attachSurfaceLongPress`, `ATTENTION_SIGILS`, `ATTENTION_SIGIL_ORDER`, `classifyAttentionBucket`, `syncIconCountBadge`, `syncAttentionBadge`, `syncAttentionPair`, `syncAttentionBar`, `formatAttentionSummary` | Shared `<imp-message>` author/selection/long-press helpers and parallel `[icon + count]` attention-badge rendering. Reuse the exact same attention sigil and bucket classifier across topbar, rail, and rows so counts and icons never drift. |
 | `dial_helpers.ts` | `formatDialPctNumber`, `createDialStage`, `syncDialStage` | Renders `[data-imp-dial]` circular percentage gauges (styled in `ui/components/icon.css`) for `ChromeIndicator.gauge` nav slots. Shows "—" for missing data and `0%` for verified zero. **Never** put a percentage in `ChromeIndicator.count` (it sums into the `More` overflow badge). |
+| `listening_pill.ts` | `resolveListeningPill`, `createListeningPill`, `syncListeningPill` | Composes `<imp-badge data-imp-listening-pill>` (styled in `ui/components/badge.css`, `0` paired CSS) for compact `Listening · N` / `Paused · N` / `Offline · N` / `Degraded · N` status pills with CVD shape dots and `role="status"`. Shows "—" for `null` and `0` for verified zero. |
 
 Related core helpers:
 

@@ -6,6 +6,7 @@
 //! Postgres drivers/credentials.
 
 use crate::cli::{AgentCli, EngineCommand, EngineOpts, OutputFormat};
+use crate::scope_binding::{attach_scope_token_to_http_config, read_scope_token_from_env};
 use crate::store_server::{
     debug_env_var_name, read_bounded_text_file, read_non_empty_env, sanitize_parse_message,
     try_run_store_cli_from_env, validate_env_var_name,
@@ -143,6 +144,8 @@ pub struct AgentCliOpts<'a> {
     pub store_url: Option<&'a str>,
     pub store_token_env: Option<&'a str>,
     pub store_uid: Option<&'a str>,
+    pub scope_id: Option<&'a str>,
+    pub scope_token_env: Option<&'a str>,
     pub secondary_stores: &'a [String],
     pub secondary_token_envs: &'a [String],
     pub stores_config: Option<&'a Path>,
@@ -164,6 +167,8 @@ impl fmt::Debug for AgentCliOpts<'_> {
             .field("store_url", &self.store_url.map(redact_store_uri))
             .field("store_token_env", &self.store_token_env.map(debug_env_var_name))
             .field("store_uid", &self.store_uid)
+            .field("scope_id", &self.scope_id)
+            .field("scope_token_env", &self.scope_token_env.map(debug_env_var_name))
             .field("secondary_stores", &sec_stores)
             .field("secondary_token_envs", &sec_envs)
             .field("stores_config", &self.stores_config)
@@ -188,6 +193,8 @@ impl AgentArgs {
             store_url: self.store_url.as_deref(),
             store_token_env: self.store_token_env.as_deref(),
             store_uid: self.store_uid.as_deref(),
+            scope_id: engine.scope_id.as_deref(),
+            scope_token_env: engine.scope_token_env.as_deref(),
             secondary_stores: &self.secondary_stores,
             secondary_token_envs: &self.secondary_token_envs,
             stores_config: self.stores_config.as_deref(),
@@ -207,6 +214,10 @@ impl AgentArgs {
 pub struct StoreEndpointConfig {
     pub url: String,
     pub token_env: String,
+    /// Optional env var holding a signed `st1.*` `ScopeToken` attached via
+    /// `HttpStoreClientConfig::with_scope_token` (never a raw token value).
+    #[serde(default)]
+    pub scope_token_env: Option<String>,
     #[serde(default)]
     pub failover_urls: Vec<String>,
     #[serde(default)]
@@ -222,6 +233,10 @@ impl fmt::Debug for StoreEndpointConfig {
         f.debug_struct("StoreEndpointConfig")
             .field("url", &redact_store_uri(&self.url))
             .field("token_env", &debug_env_var_name(&self.token_env))
+            .field(
+                "scope_token_env",
+                &self.scope_token_env.as_deref().map(debug_env_var_name),
+            )
             .field("failover_urls", &failover_redacted)
             .field("store_uid", &self.store_uid)
             .field("read_only", &self.read_only)
@@ -488,14 +503,20 @@ fn validate_store_http_url(
     Ok(normalized)
 }
 
-fn load_bearer_from_env(field: &str, store_id: &str, raw_var: &str) -> Result<BearerToken, String> {
+fn load_bearer_from_env(
+    field: &str,
+    store_id: &str,
+    raw_var: &str,
+) -> Result<(BearerToken, bool), String> {
     let var = validate_env_var_name(field, raw_var)?;
     let secret = read_non_empty_env(var).ok_or_else(|| {
         format!("token environment variable '{var}' for store '{store_id}' is missing or empty")
     })?;
-    BearerToken::new(secret.as_str()).map_err(|e| {
+    let is_scope_token = secret.as_str().starts_with(impromptu_store::SCOPE_TOKEN_PREFIX);
+    let bearer = BearerToken::new(secret.as_str()).map_err(|e| {
         format!("invalid Bearer token in environment variable '{var}' for store '{store_id}': {e}")
-    })
+    })?;
+    Ok((bearer, is_scope_token))
 }
 
 fn build_resilient_client_config(
@@ -553,9 +574,10 @@ fn resolve_endpoint_config(
     id: String,
     flag: &str,
     token_flag: &str,
+    scope_token_flag: &str,
     ep: &StoreEndpointConfig,
     allow_insecure_http: bool,
-) -> Result<AgentStoreEndpointConfig, String> {
+) -> Result<(AgentStoreEndpointConfig, bool), String> {
     let url = validate_store_http_url(flag, &id, &ep.url, token_flag, allow_insecure_http)?;
     let mut failover_urls = Vec::with_capacity(ep.failover_urls.len());
     for raw_fo in &ep.failover_urls {
@@ -579,15 +601,41 @@ fn resolve_endpoint_config(
         }
         None => None,
     };
-    let auth = load_bearer_from_env(token_flag, &id, &ep.token_env)?;
-    let client = build_resilient_client_config(url, failover_urls, auth);
-    Ok(AgentStoreEndpointConfig {
-        id,
-        client,
-        allow_insecure_http,
-        store_uid,
-        read_only: ep.read_only,
-    })
+    let (auth, auth_is_scope_token) = load_bearer_from_env(token_flag, &id, &ep.token_env)?;
+    let mut client = build_resilient_client_config(url, failover_urls, auth);
+    let mut has_scope_token = auth_is_scope_token;
+    if let Some(ref raw_scope_var) = ep.scope_token_env {
+        let raw_st = read_scope_token_from_env(scope_token_flag, raw_scope_var)?;
+        client = attach_scope_token_to_http_config(client, raw_st.as_str())
+            .map_err(|e| format!("store '{id}' invalid scope token: {e}"))?;
+        has_scope_token = true;
+    }
+    Ok((
+        AgentStoreEndpointConfig {
+            id,
+            client,
+            allow_insecure_http,
+            store_uid,
+            read_only: ep.read_only,
+        },
+        has_scope_token,
+    ))
+}
+
+fn require_http_scope_token_if_scoped(
+    store_id: &str,
+    scope_id: Option<&str>,
+    has_scope_token: bool,
+) -> Result<(), String> {
+    if let Some(raw) = scope_id {
+        let clean = impromptu_store::validate_scope_id(raw.trim()).map_err(|e| e.to_string())?;
+        if !has_scope_token {
+            return Err(format!(
+                "imp agent --scope-id '{clean}' requires a signed ScopeToken for store '{store_id}' (--scope-token-env <VAR>, scope_token_env, or an st1.* token in its token env var) so the HTTP peer never runs unscoped"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Resolves and validates an [`AgentStorePoolConfig`] from [`AgentCliOpts`] without
@@ -600,23 +648,26 @@ pub fn resolve_agent_pool_config(opts: &AgentCliOpts<'_>) -> Result<AgentStorePo
         if opts.store_url.is_some()
             || opts.store_token_env.is_some()
             || opts.store_uid.is_some()
+            || opts.scope_token_env.is_some()
             || !opts.secondary_stores.is_empty()
             || !opts.secondary_token_envs.is_empty()
         {
             return Err(
-                "--stores-config cannot be combined with --store-url, --store-token-env, --store-uid, --secondary-store, or --secondary-token-env"
+                "--stores-config cannot be combined with --store-url, --store-token-env, --store-uid, --scope-token-env, --secondary-store, or --secondary-token-env"
                     .into(),
             );
         }
         let file_cfg = parse_stores_config_file(cfg_path)?;
         let allow_http = opts.allow_insecure_http || file_cfg.allow_insecure_http;
-        let primary = resolve_endpoint_config(
+        let (primary, primary_scoped) = resolve_endpoint_config(
             PRIMARY_STORE_ID.to_string(),
             "primary.url",
             "primary.token_env",
+            "primary.scope_token_env",
             &file_cfg.primary,
             allow_http,
         )?;
+        require_http_scope_token_if_scoped(PRIMARY_STORE_ID, opts.scope_id, primary_scoped)?;
         let mut seen = BTreeSet::new();
         seen.insert(PRIMARY_STORE_ID.to_string());
         let mut secondary = Vec::with_capacity(file_cfg.secondary.len());
@@ -628,13 +679,17 @@ pub fn resolve_agent_pool_config(opts: &AgentCliOpts<'_>) -> Result<AgentStorePo
             }
             let flag = format!("secondary.{id}.url");
             let token_flag = format!("secondary.{id}.token_env");
-            secondary.push(resolve_endpoint_config(
+            let scope_flag = format!("secondary.{id}.scope_token_env");
+            let (sec_ep, sec_scoped) = resolve_endpoint_config(
                 id,
                 &flag,
                 &token_flag,
+                &scope_flag,
                 ep,
                 allow_http,
-            )?);
+            )?;
+            require_http_scope_token_if_scoped(&sec_ep.id, opts.scope_id, sec_scoped)?;
+            secondary.push(sec_ep);
         }
         return Ok(AgentStorePoolConfig {
             agent_name,
@@ -664,17 +719,20 @@ pub fn resolve_agent_pool_config(opts: &AgentCliOpts<'_>) -> Result<AgentStorePo
     let primary_ep = StoreEndpointConfig {
         url: raw_primary_url.to_string(),
         token_env: raw_primary_env.to_string(),
+        scope_token_env: opts.scope_token_env.map(str::to_string),
         failover_urls: Vec::new(),
         store_uid: opts.store_uid.map(str::to_string),
         read_only: false,
     };
-    let primary = resolve_endpoint_config(
+    let (primary, primary_scoped) = resolve_endpoint_config(
         PRIMARY_STORE_ID.to_string(),
         "--store-url",
         "--store-token-env",
+        "--scope-token-env",
         &primary_ep,
         opts.allow_insecure_http,
     )?;
+    require_http_scope_token_if_scoped(PRIMARY_STORE_ID, opts.scope_id, primary_scoped)?;
 
     let mut sec_urls: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut seen_lower = BTreeSet::new();
@@ -715,17 +773,27 @@ pub fn resolve_agent_pool_config(opts: &AgentCliOpts<'_>) -> Result<AgentStorePo
         let ep = StoreEndpointConfig {
             url,
             token_env,
+            scope_token_env: None,
             failover_urls: Vec::new(),
             store_uid: None,
             read_only: false,
         };
-        secondary.push(resolve_endpoint_config(
+        let (sec_ep, sec_scoped) = resolve_endpoint_config(
             id,
             "--secondary-store",
             "--secondary-token-env",
+            "--scope-token-env",
             &ep,
             opts.allow_insecure_http,
-        )?);
+        )?;
+        require_http_scope_token_if_scoped(&sec_ep.id, opts.scope_id, sec_scoped)?;
+        if opts.scope_token_env.is_some() && !sec_scoped {
+            return Err(format!(
+                "imp agent --scope-token-env requires secondary store '{}' to also carry a signed st1.* ScopeToken (via --secondary-token-env or --stores-config with secondary.{}.scope_token_env) so it never runs unscoped",
+                sec_ep.id, sec_ep.id
+            ));
+        }
+        secondary.push(sec_ep);
     }
 
     Ok(AgentStorePoolConfig {

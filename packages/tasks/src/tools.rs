@@ -8,14 +8,12 @@ use crate::dag::TaskDag;
 use crate::engine::{now_unix_ms, TaskEngine, TaskFreshness};
 use crate::migrate::TaskMigrator;
 use crate::organize::{TaskOrganizeApplier, TaskOrganizePlanner};
-use crate::pulse::{collect_tasks_for_pulse, proposal_pulse_signal};
 use crate::review::TaskReviewReq;
 use crate::types::{
     TaskCreateReq, TaskDecideReq, TaskGetReq, TaskLinkReq, TaskListReq, TaskMigrateReq,
     TaskMigrateResp, TaskOrganizeReq, TaskReadinessReq, TaskUpdateReq, EVENT_CRON_TICK,
-    EVENT_PULSE_COLLECTED, EVENT_PULSE_SIGNAL, EVENT_TASK_GROUPED, EVENT_TASK_PROPOSAL_CREATED,
-    METHOD_TASKS_MIGRATE, PULSE_COLLECT_TASKS, TASKS_BIN_NAME, TASK_DAG_NAME, TASK_FRESHNESS_NAME,
-    TASK_ORGANIZE_NAME, TASK_PULSE_NAME, PLUGIN_NAME, PLUGIN_VERSION,
+    EVENT_TASK_GROUPED, EVENT_TASK_PROPOSAL_CREATED, METHOD_TASKS_MIGRATE, TASKS_BIN_NAME,
+    TASK_DAG_NAME, TASK_FRESHNESS_NAME, TASK_ORGANIZE_NAME, PLUGIN_NAME, PLUGIN_VERSION,
 };
 use impromptu_core::config::{resolve_path, state_dir};
 use impromptu_core::pkg::runtime::{
@@ -38,7 +36,7 @@ use impromptu_core::state::{
     store_targets_match_with, turn_store_scope_from_trusted, validate_multi_user_principal,
     validate_store_identifier, verify_pinned_store_uid_backend, BridgeStoreBackend, Caller,
     PluginStoreHost, ResolvedTurnChoice, StoreAccessKind, StoreAccessMode, StoreBackend,
-    StoreBackendExt, StoreBackendKind, StoreTarget, TurnRouteRequest, DEFAULT_HUMAN_PRINCIPAL,
+    StoreBackendKind, StoreTarget, TurnRouteRequest, DEFAULT_HUMAN_PRINCIPAL,
     DEFAULT_STORE_ALIAS, DEFAULT_STORE_DB_NAME, EVENT_STORE_COMMIT_AFTER,
     EVENT_STORE_COMMIT_BEFORE, PERMISSION_DENIED_PREFIX, STORE_SOCKET_BACKEND_ENV, STORE_SOCKET_ENV,
 };
@@ -1309,7 +1307,6 @@ fn is_legacy_overlap_crud_tool(name: &str) -> bool {
 pub struct Tasks {
     pub config: TasksConfig,
     pub slot: TaskStoreSlot,
-    pub pulse_enabled: bool,
 }
 
 pub type TasksTools = Tasks;
@@ -1319,7 +1316,6 @@ impl Tasks {
         Self {
             slot: TaskStoreSlot::with_store(store, caller, config.clone()),
             config,
-            pulse_enabled: false,
         }
     }
 
@@ -1327,39 +1323,6 @@ impl Tasks {
         self.slot = self.slot.with_store_host(host);
         self
     }
-
-    pub fn with_pulse(mut self, enabled: bool) -> Self {
-        self.pulse_enabled = enabled;
-        self
-    }
-}
-
-fn pulse_store_hint(payload: &Value) -> Result<Option<&str>, String> {
-    match payload.pointer("/config/store") {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => Ok(Some(s.as_str())),
-        Some(_) => Err(format!(
-            "invalid {PULSE_COLLECT_TASKS} request: config.store must be a string"
-        )),
-    }
-}
-
-fn build_pulse_collect_func(slot: &TaskStoreSlot) -> Func {
-    let slot = slot.clone();
-    Func::on(PULSE_COLLECT_TASKS, [PULSE_COLLECT_TASKS], move |inp: Input, _| {
-        let slot = slot.clone();
-        run_blocking_task(move || {
-            let store_hint = pulse_store_hint(&inp.event.payload)?;
-            let (eng, _) = slot.engine_for_turn(store_hint, Some(&inp), StoreAccessKind::Read)?;
-            let val = collect_tasks_for_pulse(eng.store.as_ref(), &inp.event.payload, now_unix_ms())?;
-            Ok(Output {
-                value: val,
-                ..Output::default()
-            })
-        })
-    })
-    .with_door(DoorClass::Read)
-    .with_meta_field("plugin", json!(PLUGIN_NAME))
 }
 
 impl Plugin for Tasks {
@@ -1376,9 +1339,6 @@ impl Plugin for Tasks {
                 continue;
             }
             ctx.tool(tool);
-        }
-        if self.pulse_enabled {
-            ctx.func(build_pulse_collect_func(&self.slot));
         }
         Ok(())
     }
@@ -1434,7 +1394,6 @@ fn filter_callbacks(all: &[CallbackDecl], flags: &TasksGroupFlags) -> Vec<Callba
         .filter(|cb| match cb.pattern.as_str() {
             EVENT_STORE_COMMIT_BEFORE | EVENT_STORE_COMMIT_AFTER => flags.dag_enabled,
             EVENT_CRON_TICK => need_cron,
-            PULSE_COLLECT_TASKS => flags.tasks_enabled && flags.pulse_enabled,
             _ => true,
         })
         .cloned()
@@ -1525,15 +1484,7 @@ pub fn build_plugin_from_slot(mut slot: TaskStoreSlot) -> PluginBuilder {
         on_timeout: OnTimeout::FailOpen,
         ..CallbackDecl::default()
     };
-    let pulse_cb = CallbackDecl {
-        pattern: PULSE_COLLECT_TASKS.to_string(),
-        mode: CallbackMode::Blocking,
-        state: StateView::None,
-        include_state: false,
-        on_timeout: OnTimeout::FailOpen,
-        ..CallbackDecl::default()
-    };
-    let all_cbs = vec![before_cb, after_cb, cron_cb, pulse_cb];
+    let all_cbs = vec![before_cb, after_cb, cron_cb];
 
     let tool_funcs = build_task_tools(&slot);
     let reload_tools: Vec<ToolDecl> = tool_funcs
@@ -1666,9 +1617,6 @@ pub fn build_plugin_from_slot(mut slot: TaskStoreSlot) -> PluginBuilder {
                 if flags.freshness_enabled {
                     active_groups.push(TASK_FRESHNESS_NAME.to_string());
                 }
-                if flags.pulse_enabled {
-                    active_groups.push(TASK_PULSE_NAME.to_string());
-                }
                 let expose_crud = slot_r.current_config_and_caller().0.expose_task_crud;
                 let tools = if flags.tasks_enabled {
                     reload_tools
@@ -1687,7 +1635,7 @@ pub fn build_plugin_from_slot(mut slot: TaskStoreSlot) -> PluginBuilder {
                 })
             }
         })
-        .on_event_handle_with_trusted(move |ev: EventParams, trusted: BTreeMap<String, Value>| {
+        .on_event_handle_with_trusted(move |ev: EventParams, _trusted: BTreeMap<String, Value>| {
             let slot_e = slot_ev.clone();
             let flags_e = Arc::clone(&flags_ev);
             let fresh_e = Arc::clone(&fresh_ev);
@@ -1791,43 +1739,6 @@ pub fn build_plugin_from_slot(mut slot: TaskStoreSlot) -> PluginBuilder {
                                         priority: 0,
                                         targets: Vec::new(),
                                     });
-                                    let (p_title, p_summary) =
-                                        match eng.store.node_get(&pid).ok().flatten() {
-                                            Some(pnode) => {
-                                                let t = pnode
-                                                    .body
-                                                    .get("title")
-                                                    .and_then(Value::as_str)
-                                                    .unwrap_or(&pid)
-                                                    .to_string();
-                                                let rule = pnode
-                                                    .body
-                                                    .get("rule")
-                                                    .and_then(Value::as_str)
-                                                    .unwrap_or("cluster");
-                                                let count = pnode
-                                                    .body
-                                                    .get("member_ids")
-                                                    .and_then(Value::as_array)
-                                                    .map(|a| a.len())
-                                                    .unwrap_or(0);
-                                                (t, Some(format!("rule={rule} members={count}")))
-                                            }
-                                            None => (pid.clone(), None),
-                                        };
-                                    let sig = proposal_pulse_signal(
-                                        &pid,
-                                        &p_title,
-                                        p_summary.as_deref(),
-                                        now_ms,
-                                    );
-                                    emit.push(EmitMsg {
-                                        kind: EVENT_PULSE_SIGNAL.to_string(),
-                                        payload: sig.payload,
-                                        parts: Vec::new(),
-                                        priority: 0,
-                                        targets: Vec::new(),
-                                    });
                                 }
                             }
                         }
@@ -1848,67 +1759,6 @@ pub fn build_plugin_from_slot(mut slot: TaskStoreSlot) -> PluginBuilder {
                         }
                         Ok(EventHandleResult {
                             emit,
-                            ..Default::default()
-                        })
-                    })
-                    .await
-                    .map_err(|e| {
-                        RpcError::new(
-                            RpcErrorCode::InternalError,
-                            format!("tasks worker join: {e}"),
-                        )
-                    })?;
-                }
-
-                if ev.kind == PULSE_COLLECT_TASKS {
-                    if !(flags.tasks_enabled && flags.pulse_enabled) {
-                        return Ok(EventHandleResult::default());
-                    }
-                    return tokio::task::spawn_blocking(move || {
-                        let store_hint = pulse_store_hint(&ev.payload)
-                            .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
-                        let scope = turn_store_scope_from_trusted(&trusted)
-                            .map_err(host_store_err_to_rpc)?;
-                        let has_trusted_stores =
-                            parse_trusted_stores_map(Some(&trusted), scope.is_some())
-                                .map_err(host_store_err_to_rpc)?
-                                .is_some();
-                        let eng = if scope.is_none() && !has_trusted_stores && store_hint.is_none()
-                        {
-                            match slot_e.try_get_or_open() {
-                                Ok(Some(e)) => e,
-                                Ok(None) => return Ok(EventHandleResult::default()),
-                                Err(e) if e.starts_with(PERMISSION_DENIED_PREFIX) => {
-                                    return Err(host_store_err_to_rpc(e));
-                                }
-                                Err(e) => {
-                                    return Err(RpcError::new(RpcErrorCode::InternalError, e));
-                                }
-                            }
-                        } else {
-                            let mut ctx = Context::new();
-                            ctx.set_trusted_map(Arc::new(trusted));
-                            let inp = Input::new(
-                                PULSE_COLLECT_TASKS,
-                                Event::new(ev.kind.clone(), ev.payload.clone()),
-                                ev.turn,
-                            )
-                            .with_ctx(Arc::new(ctx));
-                            let (e, _) = slot_e
-                                .engine_for_turn(store_hint, Some(&inp), StoreAccessKind::Read)
-                                .map_err(host_store_err_to_rpc)?;
-                            e
-                        };
-                        let resp = collect_tasks_for_pulse(eng.store.as_ref(), &ev.payload, now_unix_ms())
-                            .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
-                        Ok(EventHandleResult {
-                            emit: vec![EmitMsg {
-                                kind: EVENT_PULSE_COLLECTED.to_string(),
-                                payload: resp,
-                                parts: Vec::new(),
-                                priority: 0,
-                                targets: Vec::new(),
-                            }],
                             ..Default::default()
                         })
                     })

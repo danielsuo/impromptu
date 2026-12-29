@@ -1,0 +1,91 @@
+# Opt-in Chief of Staff sidecar for packages/tasks.
+# Inert when packages/cos is disabled; single-Scope, agent_self only.
+schema_version = 1
+provider = "tasks"
+
+[[triggers]]
+id = "wait_and_nudge"
+title = "Task wait, freshness nudge, quota clear, or SLA timer"
+listener_kind = "signal"
+event_kinds = [
+  "wait.opened",
+  "wait.resolved",
+  "trace.task_nudge",
+  "quota.cleared",
+  "cos.timer.due",
+]
+subject_key_field = "payload.task_id"
+dedupe_key_template = "tasks:{scope}:{event_kind}:{seq}"
+coalesce_window_ms = 120000
+max_coalesce_items = 20
+default_trust_class = "internal_tool"
+default_provenance = "request"
+
+[[loops]]
+id = "commitment_and_wait_nudge"
+title = "Commitment and stalled-wait nudge"
+description = "Classifies stalled waits versus normal queue waits within one Scope and stages propose-first follow-ups for explicit human approval."
+cardinality = "singleton_per_scope"
+max_active_runs_per_scope = 1
+default_enabled = false
+entry = "classify"
+start_triggers = ["tasks.wait_and_nudge"]
+acting_mode = "agent_self"
+max_iterations = 720
+max_iterations_per_burst = 10
+max_iterations_per_24h = 24
+max_steps_per_iter = 8
+min_cooldown_ms = 1800000
+max_event_hops = 4
+quiet_streak_pause_after = 3
+inactivity_pause_days = 7
+
+[loops.budget]
+tokens = 60000
+cost_micros = 400000
+steps = 240
+agents = 24
+global_repairs = 8
+ttl_ms = 2592000000
+max_depth = 2
+
+[[loops.steps]]
+id = "classify"
+loop_header = true
+kind = "probe"
+tool = "task_readiness"
+door = "read"
+timeout_ms = 10000
+allowed_next = ["stage_nudge", "wait_delta"]
+allow_done = true
+
+[[loops.steps]]
+id = "stage_nudge"
+kind = "agent"
+context_mode = "clear"
+max_door = "read"
+allowed_tools = ["task_list", "task_get", "task_readiness", "cos_step_return"]
+stage_target_tool = "task_create"
+stage_policy = "always_review"
+timeout_ms = 90000
+allowed_next = ["apply_nudge", "wait_delta", "classify"]
+allow_done = true
+
+[[loops.steps]]
+id = "apply_nudge"
+kind = "actuate_draft"
+requires_human_approval = true
+target_tool = "task_create"
+execution_door = "one_way"
+timeout_ms = 30000
+allowed_next = ["wait_delta", "classify"]
+allow_done = true
+
+[[loops.steps]]
+id = "wait_delta"
+kind = "wait"
+matcher_trigger = "tasks.wait_and_nudge"
+timeout_ms = 3600000
+on_event = "classify"
+on_timeout = "classify"
+allowed_next = ["classify"]

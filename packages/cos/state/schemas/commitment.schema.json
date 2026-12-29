@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CosCommitment",
+  "description": "Tracked open promise or follow-up (cos.commitment, schema:cos.commitment@1).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "created_at_ms",
+    "hwm_trust_class",
+    "owner_principal",
+    "scope_id",
+    "title",
+    "updated_at_ms"
+  ],
+  "properties": {
+    "counterparty": {
+      "type": ["string", "null"]
+    },
+    "created_at_ms": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "due_at_ms": {
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "hwm_trust_class": {
+      "type": "string",
+      "enum": [
+        "trusted_system",
+        "verified_human",
+        "internal_tool",
+        "model_generated",
+        "untrusted_external"
+      ]
+    },
+    "loop_run_id": {
+      "type": ["string", "null"]
+    },
+    "owner_principal": {
+      "type": "string"
+    },
+    "resolved_at_ms": {
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "scope_id": {
+      "type": "string"
+    },
+    "snoozed_until_ms": {
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "source_ref": {
+      "type": ["string", "null"]
+    },
+    "summary": {
+      "type": ["string", "null"]
+    },
+    "title": {
+      "type": "string"
+    },
+    "updated_at_ms": {
+      "type": "integer",
+      "minimum": 0
+    }
+  }
+}

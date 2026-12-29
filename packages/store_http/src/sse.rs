@@ -5,6 +5,10 @@ use crate::auth::AuthContext;
 use crate::config::{ApiError, DISCOVERY_PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER};
 use crate::handlers::QueryRequest;
 use crate::rev_index::{write_rev_checkpoint_atomic, RevIndex, RevScope};
+use crate::scopes::{
+    check_scoped_store_live, event_touches_scope_descriptor, retain_events_in_scope,
+    MAX_SCOPE_EXPIRY_SLEEP_MS,
+};
 use crate::server::{run_blocking, AppState};
 use axum::extract::{Extension, RawQuery, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue};
@@ -265,6 +269,7 @@ pub(crate) struct SseHub {
     checkpoint_flush_lock: Mutex<()>,
     catchup_gate: AsyncMutex<()>,
     gen_tx: watch::Sender<u64>,
+    scope_epoch_tx: watch::Sender<u64>,
     acl_epoch: AtomicU64,
     acl_floor_seq: AtomicU64,
     seen_acl_event_seqs: Mutex<BTreeSet<u64>>,
@@ -295,6 +300,7 @@ impl SseHub {
         rev_index: RevIndex,
     ) -> Self {
         let (gen_tx, _) = watch::channel(0u64);
+        let (scope_epoch_tx, _) = watch::channel(0u64);
         let mut seen = BTreeSet::new();
         for seq in seen_acl_seqs {
             if seq > 0 {
@@ -310,6 +316,7 @@ impl SseHub {
             checkpoint_flush_lock: Mutex::new(()),
             catchup_gate: AsyncMutex::new(()),
             gen_tx,
+            scope_epoch_tx,
             acl_epoch: AtomicU64::new(acl_epoch.max(1)),
             acl_floor_seq: AtomicU64::new(acl_floor_seq),
             seen_acl_event_seqs: Mutex::new(seen),
@@ -432,6 +439,16 @@ impl SseHub {
         self.gen_tx.subscribe()
     }
 
+    pub(crate) fn subscribe_scope_epoch(&self) -> watch::Receiver<u64> {
+        self.scope_epoch_tx.subscribe()
+    }
+
+    /// Wakes all open `ScopeToken`-bound SSE streams to immediately re-verify
+    /// live per-scope epochs and tear down if revoked.
+    pub(crate) fn notify_scope_epoch_change(&self) {
+        self.scope_epoch_tx.send_modify(|g| *g = g.wrapping_add(1));
+    }
+
     fn bump_gen(&self) {
         self.gen_tx.send_modify(|g| *g = g.saturating_add(1));
     }
@@ -545,6 +562,12 @@ impl SseHub {
             }
             skipped
         };
+        let scope_desc_changed = seq_reset
+            || rev_skipped
+            || drained.events.iter().any(event_touches_scope_descriptor);
+        if scope_desc_changed {
+            self.notify_scope_epoch_change();
+        }
         if rev_skipped && bumped {
             self.bump_gen();
         }
@@ -1061,6 +1084,32 @@ struct SubscriberCursor {
     expected_schema: u64,
     acl_epoch: u64,
     cache: HashMap<String, bool>,
+    scoped_store: Option<Store>,
+    scope_epoch_rx: Option<watch::Receiver<u64>>,
+}
+
+async fn is_scoped_store_live_async(scoped: Option<&Store>) -> bool {
+    let Some(store) = scoped.cloned() else {
+        return true;
+    };
+    run_blocking(move || check_scoped_store_live(&store))
+        .await
+        .is_ok()
+}
+
+fn scope_expiry_sleep_dur(scoped: Option<&Store>) -> Option<Duration> {
+    let store = scoped?;
+    let token = store.scope_token()?;
+    let rem_ms = token
+        .expires_at_ms()
+        .saturating_sub(store.backend().now_ms());
+    if rem_ms <= 0 {
+        Some(Duration::ZERO)
+    } else {
+        Some(Duration::from_millis(
+            rem_ms.min(MAX_SCOPE_EXPIRY_SLEEP_MS) as u64,
+        ))
+    }
 }
 
 async fn drain_subscriber_once(
@@ -1074,6 +1123,9 @@ async fn drain_subscriber_once(
 ) -> bool {
     let max_gap = state.sse_hub.max_gap;
     loop {
+        if !is_scoped_store_live_async(sub.scoped_store.as_ref()).await {
+            return false;
+        }
         let cur_acl = state.sse_hub.acl_epoch();
         if cur_acl != sub.acl_epoch {
             sub.cache.clear();
@@ -1084,6 +1136,9 @@ async fn drain_subscriber_once(
             else {
                 return false;
             };
+            if !is_scoped_store_live_async(sub.scoped_store.as_ref()).await {
+                return false;
+            }
             sub.acl_epoch = state.sse_hub.acl_epoch();
             let req_since = sub.cursor;
             sub.cursor = meta.head_seq;
@@ -1243,9 +1298,13 @@ async fn drain_subscriber_once(
         let hs = handles.to_vec();
         let tps = topics.to_vec();
         let flt = filter.cloned();
+        let scoped_for_batch = sub.scoped_store.clone();
         let mut cache = std::mem::take(&mut sub.cache);
         let filtered = run_blocking(move || {
-            let res = filter_watch_batch(
+            if let Some(ref scoped) = scoped_for_batch {
+                check_scoped_store_live(scoped)?;
+            }
+            let mut res = filter_watch_batch(
                 &pol,
                 backend.as_ref(),
                 batch,
@@ -1255,17 +1314,26 @@ async fn drain_subscriber_once(
                 &mut cache,
             )
             .map_err(ApiError::from_rpc_error)?;
+            if let Some(ref scoped) = scoped_for_batch {
+                match &mut res {
+                    FilteredBatch::AclChanged => check_scoped_store_live(scoped)?,
+                    FilteredBatch::Events(visible) => retain_events_in_scope(scoped, visible)?,
+                }
+            }
             Ok((res, cache))
         })
         .await;
         let Ok((outcome, next_cache)) = filtered else {
-            // Fail closed on ReadAuthorizer or backend error: drop stream
-            // without framing any unverified event.
+            // Fail closed on ReadAuthorizer, ScopeToken revocation/expiry, or
+            // backend error: drop stream without framing any unverified event.
             return false;
         };
         sub.cache = next_cache;
         match outcome {
             FilteredBatch::AclChanged => {
+                if !is_scoped_store_live_async(sub.scoped_store.as_ref()).await {
+                    return false;
+                }
                 let req_since = sub.cursor;
                 sub.cursor = meta.head_seq;
                 sub.expected_uid = meta.store_uid.clone();
@@ -1283,6 +1351,24 @@ async fn drain_subscriber_once(
             }
             FilteredBatch::Events(visible) => {
                 for ev in &visible {
+                    if let Some(ref scoped) = sub.scoped_store {
+                        let expired = scoped
+                            .scope_token()
+                            .is_some_and(|t| t.is_expired(scoped.backend().now_ms()));
+                        if expired {
+                            return false;
+                        }
+                        let epoch_changed = sub.scope_epoch_rx.as_mut().is_some_and(|rx| {
+                            let changed = rx.has_changed().unwrap_or(true);
+                            if changed {
+                                let _ = *rx.borrow_and_update();
+                            }
+                            changed
+                        });
+                        if epoch_changed && !is_scoped_store_live_async(Some(scoped)).await {
+                            return false;
+                        }
+                    }
                     if !send_sse(tx, Some(ev.seq), "store_event", ev).await {
                         return false;
                     }
@@ -1318,20 +1404,38 @@ pub(crate) async fn handle_events(
     let initial_acl_epoch = state.sse_hub.acl_epoch();
     let _ = *gen_rx.borrow_and_update();
 
-    let revoke_token = state.auth_backend.revocation_token(&auth.identity);
+    let revoke_token = if auth.identity.from_scope_token_only {
+        None
+    } else {
+        state.auth_backend.revocation_token(&auth.identity)
+    };
     if revoke_token
         .as_ref()
         .is_some_and(CancellationToken::is_cancelled)
     {
         return Err(ApiError::unauthorized("credential revoked"));
     }
+    let mut scope_epoch_rx = auth
+        .scoped_store
+        .as_ref()
+        .map(|_| state.sse_hub.subscribe_scope_epoch());
+    if let Some(ref mut rx) = scope_epoch_rx {
+        let _ = *rx.borrow_and_update();
+    }
+    if let Some(scoped) = auth.scoped_store.clone() {
+        run_blocking(move || check_scoped_store_live(&scoped)).await?;
+    }
     let policy = auth.session.read_policy();
     let identity = auth.identity;
+    let scoped_store = auth.scoped_store;
     let heartbeat_dur = Duration::from_millis(state.config.sse_heartbeat_ms);
     let revoke_poll_dur = Duration::from_millis(state.config.sse_revocation_poll_ms);
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(SSE_CHANNEL_CAPACITY);
 
     tokio::spawn(async move {
+        if !is_scoped_store_live_async(scoped_store.as_ref()).await {
+            return;
+        }
         // `hello` intentionally omits `id:` so a disconnect mid-replay never
         // advances the client's `Last-Event-ID` past undelivered events.
         let hello = json!({
@@ -1355,6 +1459,8 @@ pub(crate) async fn handle_events(
                 .unwrap_or(initial_meta.schema_version),
             acl_epoch: initial_acl_epoch,
             cache: HashMap::new(),
+            scoped_store,
+            scope_epoch_rx,
         };
 
         if !drain_subscriber_once(
@@ -1381,6 +1487,10 @@ pub(crate) async fn handle_events(
         revoke_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
+            let expiry_sleep = scope_expiry_sleep_dur(sub.scoped_store.as_ref());
+            if expiry_sleep == Some(Duration::ZERO) {
+                break;
+            }
             tokio::select! {
                 biased;
                 () = state.shutdown.cancelled() => break,
@@ -1391,18 +1501,55 @@ pub(crate) async fn handle_events(
                         None => std::future::pending().await,
                     }
                 } => break,
+                () = async {
+                    match expiry_sleep {
+                        Some(dur) => tokio::time::sleep(dur).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if !is_scoped_store_live_async(sub.scoped_store.as_ref()).await {
+                        break;
+                    }
+                }
+                epoch_res = async {
+                    match sub.scope_epoch_rx.as_mut() {
+                        Some(rx) => rx.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if epoch_res.is_err()
+                        || !is_scoped_store_live_async(sub.scoped_store.as_ref()).await
+                    {
+                        break;
+                    }
+                }
                 _ = revoke_poll.tick() => {
                     if identity.is_expired_at(state.store.backend().now_ms()) {
                         break;
                     }
-                    match state.auth_backend.is_active(&identity).await {
-                        Ok(true) => {}
-                        Ok(false) | Err(_) => break,
+                    if !is_scoped_store_live_async(sub.scoped_store.as_ref()).await {
+                        break;
+                    }
+                    if !identity.from_scope_token_only {
+                        match state.auth_backend.is_active(&identity).await {
+                            Ok(true) => {}
+                            Ok(false) | Err(_) => break,
+                        }
                     }
                     let backend = Arc::clone(state.store.backend());
                     let server_mu = state.server_auth.is_multi_user();
                     let id_check = identity.clone();
+                    let check_node_rev = sub.scoped_store.is_some();
                     let member_active = run_blocking(move || {
+                        if check_node_rev
+                            && crate::auth::principal_node_revoked_reason(
+                                backend.as_ref(),
+                                &id_check.principal,
+                            )?
+                            .is_some()
+                        {
+                            return Ok(false);
+                        }
                         crate::auth::is_store_member_active_for_identity(
                             backend.as_ref(),
                             server_mu,
@@ -1435,6 +1582,9 @@ pub(crate) async fn handle_events(
                     }
                 }
                 _ = heartbeat.tick() => {
+                    if !is_scoped_store_live_async(sub.scoped_store.as_ref()).await {
+                        break;
+                    }
                     if !send_sse(&tx, Some(sub.cursor), "heartbeat", &json!({ "head_seq": sub.cursor })).await {
                         break;
                     }

@@ -7,8 +7,8 @@ use crate::contract::{
 };
 use crate::{
     exec_tool_in, load_dropin_tools, pump_lines, LoopBreaker, LoopBreakerState, NetGrantResolver,
-    SafeShell, SandboxConfig, Shell, SourceSpec, ToolConfig, ToolsCfg, LOOP_BREAKER_NAME,
-    SAFE_SHELL_NAME, STATE_SHELL_LOOP_BREAKER,
+    SafeShell, SandboxConfig, Shell, ShellScopePolicyResolver, SourceSpec, ToolConfig, ToolsCfg,
+    LOOP_BREAKER_NAME, SAFE_SHELL_NAME, STATE_SHELL_LOOP_BREAKER,
 };
 use crate::local_io::{
     apply_host_config, env_or_process, find_builtin_plugin_bin, find_builtin_plugin_dir,
@@ -232,6 +232,8 @@ fn build_shell_tools(
         seen.insert(f.name.clone());
         tools.insert(f.name.clone(), f);
     }
+    let base_exec_cfg = shell_tools
+        .exec_cfg_with_policy(safe_shell.cloned(), Some(crate::MAX_OOP_COMMAND_TIMEOUT_SECS));
     let mut dynamic_decls = Vec::new();
     for (tc, pass) in inline_tools
         .iter()
@@ -245,7 +247,7 @@ fn build_shell_tools(
         )
     {
         if seen.insert(tc.name.clone()) {
-            let func = exec_tool_in(tc, pass, active_sandbox.clone());
+            let func = exec_tool_in(tc, pass, active_sandbox.clone(), base_exec_cfg.clone());
             if FuncToolExt::is_tool(&func) {
                 dynamic_decls.push(tool_decl_from_func(&func, None));
             }
@@ -409,6 +411,20 @@ impl ShellRuntime {
         })
     }
 
+    /// Attaches a [`ShellScopePolicyResolver`] to this runtime and rebuilds its registered tools.
+    pub fn with_scope_policy_resolver(mut self, resolver: ShellScopePolicyResolver) -> Self {
+        self.shell_base.scope_policy = resolver;
+        let (tools, dynamic_decls) = build_shell_tools(
+            &self.shell_base,
+            &self.inline_tools,
+            &self.dropin_tools,
+            self.safe_shell.as_ref(),
+        );
+        self.tools = tools;
+        self.dynamic_decls = dynamic_decls;
+        self
+    }
+
     pub fn apply_reload(
         &mut self,
         groups: &BTreeMap<String, GroupConfigEntry>,
@@ -512,6 +528,15 @@ impl ShellRuntime {
                         .check_tool_call(&tc)
                         .map_err(|e| RpcError::new(RpcErrorCode::Forbidden, e))?;
                 }
+                if self.shell_base.scope_policy.is_configured() || has_trusted_scope_id(trusted) {
+                    check_runtime_scope_tool_call(
+                        &self.shell_base,
+                        self.safe_shell.as_ref(),
+                        &tc,
+                        trusted,
+                    )
+                    .map_err(|e| RpcError::new(RpcErrorCode::Forbidden, e))?;
+                }
                 Ok(self.record_tool_call(&tc, trusted))
             }
             EVENT_TOOL_DONE => {
@@ -565,6 +590,68 @@ fn trusted_path<'a>(trusted: &'a BTreeMap<String, Value>, key: &str) -> Option<&
 
 fn trusted_workspace_cwd(trusted: &BTreeMap<String, Value>) -> Option<&Path> {
     trusted_path(trusted, "workspace_cwd")
+}
+
+fn has_trusted_scope_id(trusted: &BTreeMap<String, Value>) -> bool {
+    trusted
+        .get(crate::TRUSTED_SCOPE_ID)
+        .is_some_and(|v| !v.is_null())
+}
+
+fn check_runtime_scope_tool_call(
+    shell_base: &Shell,
+    safe_shell: Option<&SafeShell>,
+    tc: &ToolCall,
+    trusted: &BTreeMap<String, Value>,
+) -> Result<(), String> {
+    if tc.name != TOOL_RUN_SHELL_COMMAND {
+        return Ok(());
+    }
+    let Some(cmd) = tc
+        .args
+        .get("command")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return Ok(());
+    };
+    let Some((store, scope_id)) = shell_base
+        .scope_policy
+        .resolve_target(None, Some(trusted))?
+    else {
+        return Ok(());
+    };
+    let ws_cwd = trusted_workspace_cwd(trusted);
+    let eff_policy = safe_shell.map(|p| crate::safe_shell_for_workspace(p, ws_cwd));
+    let exec_cfg = shell_base
+        .exec_cfg_with_policy(eff_policy.clone(), Some(crate::MAX_OOP_COMMAND_TIMEOUT_SECS));
+    let sandbox = exec_cfg
+        .sandbox_hook
+        .as_deref()
+        .and_then(crate::ShellSandbox::sandbox_config)
+        .unwrap_or_else(SandboxConfig::unconfined);
+    let effective_jail_root = crate::resolve_effective_jail_root(
+        eff_policy.as_ref(),
+        ws_cwd,
+        shell_base.root_dir.as_deref(),
+    );
+    let cwd = trusted_path(trusted, "spawn_cwd")
+        .or(ws_cwd)
+        .or(effective_jail_root.as_deref());
+    let eval_req = exec_cfg.scope_eval_request(
+        store,
+        scope_id,
+        cmd.to_string(),
+        crate::ScopeExecContext {
+            active_policy: eff_policy.as_ref(),
+            sandbox: &sandbox,
+            ws_cwd,
+            effective_jail_root: effective_jail_root.as_deref(),
+            cwd,
+        },
+    );
+    crate::scope_policy::evaluate_scope_policy(&eval_req)?;
+    Ok(())
 }
 
 fn spawn_cfg_source(idx: usize, s: &SourceSpec, slot: &PluginPeerSlot) {
@@ -784,24 +871,41 @@ fn plugin_builder_with_opts(
                     // Snapshot `SafeShell` and drop `rt_ev` BEFORE running blocking filesystem
                     // checks so `step.start`/`tool.done`/`turn.done` and concurrent `tool.call`
                     // hooks never serialize behind a stalled mount.
-                    let policy = {
+                    let trusted_has_scope = has_trusted_scope_id(&trusted);
+                    let (policy, scoped_shell) = {
                         let g = lock_or_recover(&rt_ev);
-                        g.as_ref().ok_or_else(before_hello)?.safe_shell.clone()
+                        let rt = g.as_ref().ok_or_else(before_hello)?;
+                        let scoped = (rt.shell_base.scope_policy.is_configured()
+                            || trusted_has_scope)
+                            .then(|| rt.shell_base.clone());
+                        (rt.safe_shell.clone(), scoped)
                     };
-                    if tc.name == TOOL_RUN_SHELL_COMMAND {
-                        if let Some(policy) = policy {
-                            let eff = crate::safe_shell_for_workspace(
-                                &policy,
-                                trusted_workspace_cwd(&trusted),
-                            );
-                            let tc_chk = tc.clone();
-                            crate::run_shell_policy_check(guard_timeout, move || {
-                                guard_check(&eff, &tc_chk)
-                            })
-                            .await
-                            .map_err(|e| RpcError::new(RpcErrorCode::Forbidden, e))?
-                            .map_err(|e| RpcError::new(RpcErrorCode::Forbidden, e))?;
-                        }
+                    if tc.name == TOOL_RUN_SHELL_COMMAND
+                        && (policy.is_some() || scoped_shell.is_some())
+                    {
+                        let tc_chk = tc.clone();
+                        let trusted_chk = trusted.clone();
+                        crate::run_shell_policy_check(guard_timeout, move || {
+                            if let Some(ref pol) = policy {
+                                let eff = crate::safe_shell_for_workspace(
+                                    pol,
+                                    trusted_workspace_cwd(&trusted_chk),
+                                );
+                                guard_check(&eff, &tc_chk)?;
+                            }
+                            if let Some(ref shell_base) = scoped_shell {
+                                check_runtime_scope_tool_call(
+                                    shell_base,
+                                    policy.as_ref(),
+                                    &tc_chk,
+                                    &trusted_chk,
+                                )?;
+                            }
+                            Ok::<(), String>(())
+                        })
+                        .await
+                        .map_err(|e| RpcError::new(RpcErrorCode::Forbidden, e))?
+                        .map_err(|e| RpcError::new(RpcErrorCode::Forbidden, e))?;
                     }
                     let mut g = lock_or_recover(&rt_ev);
                     let r = g.as_mut().ok_or_else(before_hello)?;

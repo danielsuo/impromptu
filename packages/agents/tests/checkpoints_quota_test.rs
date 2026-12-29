@@ -1708,3 +1708,77 @@ async fn sync_runtimes_defers_unregistered_peer_profiles_without_dropping_health
     drop(peer);
     srv.await.unwrap().unwrap();
 }
+
+#[test]
+fn quota_reset_source_kind_enum_round_trips_and_matches_persisted_cron_trigger() {
+    use impromptu_agents::{
+        is_quota_reset_trigger, CronTriggerRecord, CronTriggerSourceKind, QUOTA_RESET_SOURCE_KIND,
+    };
+    use impromptu_core::state::Node;
+
+    let cases = [
+        (CronTriggerSourceKind::Schedule, "schedule"),
+        (CronTriggerSourceKind::Webhook, "webhook"),
+        (CronTriggerSourceKind::Queue, "queue"),
+        (CronTriggerSourceKind::Websocket, "websocket"),
+        (CronTriggerSourceKind::Mail, "mail"),
+        (CronTriggerSourceKind::Cdc, "cdc"),
+        (CronTriggerSourceKind::Signal, "signal"),
+        (CronTriggerSourceKind::QuotaReset, "quota_reset"),
+    ];
+    for (kind, wire) in cases {
+        assert_eq!(kind.as_str(), wire);
+        assert_eq!(CronTriggerSourceKind::parse(wire).unwrap(), kind);
+        assert_eq!(CronTriggerSourceKind::parse(&format!(" {wire} ")).unwrap(), kind);
+        let encoded = serde_json::to_value(kind).unwrap();
+        assert_eq!(encoded, json!(wire));
+        let decoded: CronTriggerSourceKind = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, kind);
+    }
+    assert_eq!(QUOTA_RESET_SOURCE_KIND, CronTriggerSourceKind::QuotaReset.as_str());
+    assert_eq!(QUOTA_RESET_SOURCE_KIND, "quota_reset");
+    assert!(CronTriggerSourceKind::parse("unknown_kind").is_err());
+    assert!(serde_json::from_str::<CronTriggerSourceKind>("\"unknown_kind\"").is_err());
+
+    let store = in_memory_store();
+    store.register_graph_schemas(register_agent_graph_schemas).unwrap();
+    let caller = Caller::new("agent:coordinator");
+    let scheduled = schedule_quota_reset_wake(
+        &store,
+        &caller,
+        &QuotaAutoResumePolicy::default(),
+        ScheduleQuotaWakeInput {
+            session_id: "sess-qr-1",
+            agent_id: "agent-1",
+            runtime_id: "rt-1",
+            signal: QuotaResetSignal {
+                effective_bucket_key: "provider:acct:model".into(),
+                constraint_id: Some("rpm".into()),
+                reset_at_ms: 1_700_000_060_000,
+            },
+            prompt_override: None,
+            now_ms: 1_700_000_000_000,
+        },
+    )
+    .unwrap()
+    .expect("scheduled quota_reset wake");
+
+    let node = store
+        .node_get(&scheduled.trigger_id)
+        .unwrap()
+        .expect("persisted cron_trigger node");
+    assert!(node.has_tag("source:quota_reset"), "tags={:?}", node.tags);
+    assert_eq!(node.body["source_kind"], "quota_reset");
+    assert_eq!(node.body["spec"]["source_kind"], "quota_reset");
+    // Kept false so `tick_due_cron_triggers` continues to pick up due one-shot quota wakes.
+    assert_eq!(node.body["spec"]["signal_only"], false);
+
+    let rec = CronTriggerRecord::from_node(&node).unwrap();
+    assert_eq!(rec.source_kind, CronTriggerSourceKind::QuotaReset);
+    assert!(is_quota_reset_trigger(&rec));
+
+    let mut bad_node: Node = node;
+    bad_node.body["source_kind"] = json!("bogus_source");
+    bad_node.body["spec"]["source_kind"] = json!("bogus_source");
+    assert!(CronTriggerRecord::from_node(&bad_node).is_err());
+}

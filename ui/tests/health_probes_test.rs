@@ -3,7 +3,7 @@
 
 use agent_test_common::http::raw_http;
 use axum::body::Bytes;
-use impromptu_ui::asset_pack::embedded_asset_manifest;
+use impromptu_ui::asset_pack::{embedded_asset_manifest, substitute_sw_placeholders};
 use impromptu_ui::settings::{normalize_base_path, IpCidr};
 use impromptu_ui::static_host::{StaticUiConfig, StaticUiHost};
 use impromptu_ui::validate_auth_dir_outside_stores;
@@ -192,7 +192,38 @@ async fn impromptu_ui_binary_serves_probes_subpath_cem_and_exits_on_sigterm() {
 
     let sw = raw_http(addr, "GET", "/imp/sw.js", &[], None).await;
     assert_eq!(sw.status, 200);
-    assert_eq!(sw.bytes.as_slice(), impromptu_ui_assets::SW_JS);
+    let expected_sw = substitute_sw_placeholders(
+        impromptu_ui_assets::SW_JS,
+        &mf.ui_version,
+        &mf.asset_manifest_hash,
+        "",
+        "/imp",
+        false,
+    )
+    .expect("embedded SW_JS must contain placeholders");
+    let sw_body = std::str::from_utf8(&sw.bytes).expect("/imp/sw.js must be valid UTF-8");
+    for ph in [
+        "__IMP_UI_VERSION__",
+        "__IMP_ASSET_MANIFEST_HASH__",
+        "__IMP_INSTANCE_ID__",
+        "__IMP_BASE_PATH__",
+        "__IMP_HOT_RELOAD__",
+    ] {
+        assert!(!sw_body.contains(ph), "/imp/sw.js left unsubstituted placeholder {ph}");
+    }
+    if sw.bytes.as_slice() != expected_sw.as_slice() {
+        let first_diff = sw
+            .bytes
+            .iter()
+            .zip(expected_sw.iter())
+            .position(|(a, b)| a != b)
+            .unwrap_or_else(|| sw.bytes.len().min(expected_sw.len()));
+        panic!(
+            "/imp/sw.js mismatch: got {}B, expected {}B, first diff at byte {first_diff}",
+            sw.bytes.len(),
+            expected_sw.len()
+        );
+    }
 
     let root = raw_http(addr, "GET", "/imp/", &[], None).await;
     assert_eq!(root.status, 200);

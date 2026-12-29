@@ -23,8 +23,9 @@ import type { WidgetContext, WidgetManifest, WidgetRegistry } from '@imp/core/wi
 import { defineButton } from '@imp/components/button';
 import type { ImpButton } from '@imp/components/button';
 import {
-  defineDecisionCard, isCanonicalDecision, isDuplicateDecisionText,
-  normalizeDecisionText, renderDecisionPacket,
+  buildCanonicalDecisionRespondCommit, defineDecisionCard, isCanonicalDecision,
+  isCanonicalDecisionStoreNode, isDuplicateDecisionText, normalizeDecisionText,
+  parseCanonicalDecisionRespondPath, renderDecisionPacket,
 } from '@imp/components/decision_card';
 import type {
   CanonicalDecisionData, DecisionMenuLike, DecisionPacketRow,
@@ -7759,6 +7760,7 @@ interface StoreRawNode {
   readonly body: Record<string, unknown>;
   readonly version: number;
   readonly updated_at: number;
+  readonly deleted?: boolean;
   readonly outEdges: readonly StoreRawEdge[];
   readonly inEdges: readonly StoreRawEdge[];
 }
@@ -7768,9 +7770,32 @@ const directStoreStaticConfigPromises = new WeakMap<object, Promise<Readonly<Rec
 const directStoreResolvedStaticClients = new WeakMap<object, ResolvedDirectStoreConfig | null>();
 const directStoreOpMeta = new Map<string, { readonly ts: number; readonly taskId: string }>();
 const STORE_API_V1_PREFIX: string = ['', 'api', 'v1'].join('/');
+const DIRECT_STORE_MAX_BODY_BYTES = 1_048_576;
+const DIRECT_STORE_MAX_SNAPSHOT_READS = 64;
+const DIRECT_STORE_DETAIL_HYDRATE_MAX = 192;
+const DIRECT_STORE_NON_NODE_HANDLE_RE = /^(?:agent|human|role|external|table|event|channel|store):/i;
+const DIRECT_STORE_DETAIL_NEIGHBOR_EDGES = new Set(['depends_on', 'blocks', 'subtask_of', 'child_of', 'step_of', 'relates_to']);
 const TASK_INTERNAL_STATUS_TAG_RE = /^status:/i;
 const TASK_INTERNAL_PRIO_TAG_RE = /^priority:/i;
 const TASK_WAITING_TAG_RE = /^waiting:([^:]+):(.+)$/i;
+
+function isTruncatedNodeBody(body: unknown): body is Record<string, unknown> {
+  return isObj(body) && body['body_truncated'] === true;
+}
+
+function truncatedBodyBytesLabel(body: Record<string, unknown>): string {
+  const bytes = fin(body['body_bytes']);
+  return bytes !== null && bytes >= 0 ? ` (${Math.trunc(bytes)} bytes)` : '';
+}
+
+function assertNotTruncatedBody(body: unknown, nodeId: string): void {
+  if (!isTruncatedNodeBody(body)) return;
+  const label = nodeId ? `node '${nodeId}'` : 'node';
+  throw new TaskApiError(
+    `Refusing to write ${label}: body was truncated${truncatedBodyBytesLabel(body)} by the direct-store read limit (${DIRECT_STORE_MAX_BODY_BYTES} bytes).`,
+    { status: 409, code: 'E_BODY_TRUNCATED' },
+  );
+}
 
 /** Configures explicit Direct-Store mode (`v1` 6-primitive endpoints) for a `client` or `host` object. */
 export function configureTasksDirectStore(target: object, config: boolean | TasksDirectStoreConfig): void {
@@ -7838,6 +7863,25 @@ export async function resolveTasksDirectStoreActive(
   signal?: AbortSignal,
 ): Promise<ResolvedDirectStoreConfig | null> {
   return resolveTasksDirectStoreConfig(client, override, storeId, undefined, signal);
+}
+
+/** Reads pending `inbox` nodes via Direct-Store `/api/v1/query` (`['inbox', 'status:pending']`) when active, or `null` in legacy mode. */
+export async function fetchPendingInboxNodesDirect(
+  client: TasksFetchClient,
+  storeId: string | undefined,
+  signal?: AbortSignal,
+): Promise<readonly { readonly id: string; readonly version: number; readonly tags: readonly string[]; readonly body: Readonly<Record<string, unknown>> }[] | null> {
+  const cfg = await resolveTasksDirectStoreActive(client, undefined, storeId, signal);
+  if (!cfg) return null;
+  const page = await fetchStoreTaggedNodes(client, cfg, 'inbox', {
+    limit: 100,
+    includeOutEdges: false,
+    requiredTags: ['status:pending'],
+    signal,
+  });
+  return page.nodes
+    .filter((n) => n.tags.some((t) => t.trim().toLowerCase() === 'status:pending'))
+    .map((n) => ({ id: n.id, version: n.version, tags: n.tags, body: n.body }));
 }
 
 async function probeStaticShellConfig(
@@ -8057,6 +8101,7 @@ function parseStoreRawNode(rawItem: unknown): StoreRawNode | null {
     body: isObj(nodeRaw['body']) ? nodeRaw['body'] : {},
     version: fin(nodeRaw['version']) ?? 1,
     updated_at: fin(nodeRaw['updated_at']) ?? 0,
+    ...(nodeRaw['deleted'] === true ? { deleted: true } : {}),
     outEdges: parseRawEdgeList(rawItem['out_edges']),
     inEdges: parseRawEdgeList(rawItem['in_edges']),
   };
@@ -8202,10 +8247,19 @@ function buildTaskGraphIndex(nodes: readonly StoreRawNode[]): TaskGraphIndex {
   };
 }
 
-function taskRefEntry(id: string, idx: TaskGraphIndex): Record<string, unknown> {
+function taskRefEntry(id: string, idx: TaskGraphIndex, deletedIds?: ReadonlySet<string>): Record<string, unknown> {
   const n = idx.nodes.get(id);
-  const st = n ? extractTaskStatusFromNode(n) : null;
-  return { id, exists: Boolean(n), title: n ? (asStr(n.body['title']).trim() || n.id) : id, status: st, resolved: st === 'done' };
+  const isLiveTask = Boolean(n && n.deleted !== true && hasTagLc(n.tags, 'task'));
+  const isDeleted = Boolean(n?.deleted === true || deletedIds?.has(id));
+  const st = isLiveTask && n ? extractTaskStatusFromNode(n) : null;
+  return {
+    id,
+    exists: isLiveTask,
+    deleted: isDeleted,
+    title: isLiveTask && n ? (asStr(n.body['title']).trim() || n.id) : null,
+    status: st,
+    resolved: st === 'done',
+  };
 }
 
 function computeClientTaskRollup(node: StoreRawNode, idx: TaskGraphIndex, childrenIds: readonly string[]): Record<string, unknown> | null {
@@ -8249,7 +8303,11 @@ function computeClientTaskRollup(node: StoreRawNode, idx: TaskGraphIndex, childr
   return { direct_counts, leaf_counts, leaf_done, leaf_total, active_leaves, live: active_leaves > 0, own_decision: Boolean(node.body['decision']), descendant_decisions, frontier };
 }
 
-function storeNodeToTaskJson(node: StoreRawNode, idx: TaskGraphIndex): Record<string, unknown> {
+function storeNodeToTaskJson(
+  node: StoreRawNode,
+  idx: TaskGraphIndex,
+  deletedIds?: ReadonlySet<string>,
+): Record<string, unknown> {
   const b = node.body;
   const status = extractTaskStatusFromNode(node);
   const priority = extractTaskPriorityFromNode(node);
@@ -8262,7 +8320,7 @@ function storeNodeToTaskJson(node: StoreRawNode, idx: TaskGraphIndex): Record<st
   const unblocksIds = idx.unblocksByTask.get(node.id) ?? [];
   const derivedFrom = idx.derivedFromByTask.get(node.id) ?? [...asStrList(b['derived_from'])];
   const relatesToIds = idx.relatesToByTask.get(node.id) ?? [];
-  const prerequisites = dependsOn.map((d) => taskRefEntry(d, idx));
+  const prerequisites = dependsOn.map((d) => taskRefEntry(d, idx, deletedIds));
   const ownerEdge = node.outEdges.find((e) => e.kind === 'assigned_to')?.dst ?? '';
   const owner = asStr(b['owner']).trim() || ownerEdge || (node.owner ? node.owner : '');
   const waitingOn = extractWaitingFromNode(node);
@@ -8280,13 +8338,28 @@ function storeNodeToTaskJson(node: StoreRawNode, idx: TaskGraphIndex): Record<st
       : null
   );
   const publicTags = node.tags.filter((t) => !TASK_INTERNAL_STATUS_TAG_RE.test(t) && !TASK_INTERNAL_PRIO_TAG_RE.test(t));
+  const truncated = isTruncatedNodeBody(b);
+  const truncBytes = truncated ? truncatedBodyBytesLabel(b) : '';
+  const truncNotice = truncated
+    ? `Task body truncated${truncBytes}; exceeds the ${DIRECT_STORE_MAX_BODY_BYTES}-byte direct-store read limit.`
+    : null;
+  const pendingChange = asRefString(b['pending_change']);
+  const submittedChange = asRefString(b['submitted_change']);
+  const change = isObj(b['change'])
+    ? b['change']
+    : (pendingChange || submittedChange
+      ? {
+          ...(pendingChange ? { pending_change: pendingChange } : {}),
+          ...(submittedChange ? { submitted_change: submittedChange } : {}),
+        }
+      : null);
 
   return {
     ...b,
     id: node.id,
-    title: asStr(b['title']).trim() || node.id,
-    summary: asStr(b['summary']).trim() || null,
-    description: asStr(b['description']).trim() || null,
+    title: asStr(b['title']).trim() || (truncated ? `${node.id} (body truncated)` : node.id),
+    summary: asStr(b['summary']).trim() || truncNotice,
+    description: asStr(b['description']).trim() || truncNotice,
     status,
     priority,
     owner: owner || null,
@@ -8313,6 +8386,7 @@ function storeNodeToTaskJson(node: StoreRawNode, idx: TaskGraphIndex): Record<st
       relates_to: relatesToIds,
     },
     ...(review ? { review } : {}),
+    ...(change ? { change } : {}),
   };
 }
 
@@ -8401,6 +8475,7 @@ async function fetchStoreTaggedNodes(
   opts: {
     readonly limit?: number;
     readonly includeOutEdges?: boolean;
+    readonly requiredTags?: readonly string[];
     readonly beforeTs?: number | null;
     readonly beforeId?: string | null;
     readonly fetch?: ((path: string, init?: RequestInit) => Promise<Response>) | undefined;
@@ -8410,6 +8485,7 @@ async function fetchStoreTaggedNodes(
 ): Promise<StoreTaggedPageResult> {
   const queryObj: Record<string, unknown> = {
     tag,
+    ...(opts.requiredTags && opts.requiredTags.length > 0 ? { require_tags: opts.requiredTags } : {}),
     exclusion: { exclude_tags: ['superseded'] },
     include_out_edges: opts.includeOutEdges ?? true,
     include_tag_entries: true,
@@ -8421,7 +8497,7 @@ async function fetchStoreTaggedNodes(
     client,
     cfg,
     'query',
-    { op: 'tagged_page', query: queryObj },
+    { op: 'tagged_page', query: queryObj, max_body_bytes: DIRECT_STORE_MAX_BODY_BYTES },
     opts,
   );
   const result = isObj(data['result']) ? data['result'] : data;
@@ -8769,7 +8845,7 @@ async function tryApplyTasksDirectDelta(
       if (!cur && !c.t && !c.p && !c.i && !bf.has(id)) continue;
       rq = Math.max(rq, seq);
       if (!c.t && !c.p && !c.i) { putMaps(id, null, NONE); bf.delete(id); continue; }
-      if (k === 'node.put' ? (pl['body_omitted'] === true || !isObj(pl['body']) || (c.t && Boolean(cur) && !tk.has(id))) : (!cur || bf.has(id) || (c.t && !tk.has(id)))) {
+      if (k === 'node.put' ? (pl['body_omitted'] === true || !isObj(pl['body']) || isTruncatedNodeBody(pl['body']) || (c.t && Boolean(cur) && !tk.has(id))) : (!cur || bf.has(id) || (c.t && !tk.has(id)))) {
         bf.set(id, (bf.get(id) ?? false) || c.t);
         if (!c.t) delTask(id);
         if (!c.p) pr.delete(id);
@@ -8808,7 +8884,13 @@ async function tryApplyTasksDirectDelta(
       if (needOut) reads.push({ Edges: { src: id } });
       b.push([id, ns, es]);
     }
-    const { data } = await storeApiPost(client, cfg, 'read', { op: 'read', read: { Snapshot: { reads } } }, po);
+    const { data } = await storeApiPost(
+      client,
+      cfg,
+      'read',
+      { op: 'read', read: { Snapshot: { reads } }, max_body_bytes: DIRECT_STORE_MAX_BODY_BYTES },
+      po,
+    );
     const snap = extractSnap(data), res = snap && Array.isArray(snap['results']) ? snap['results'] : null;
     if (!res) return null;
     for (const [id, ns, es] of b) {
@@ -8992,6 +9074,7 @@ async function buildTaskDetailResponseFromStore(
             ],
           },
         },
+        max_body_bytes: DIRECT_STORE_MAX_BODY_BYTES,
       },
       opts,
     ),
@@ -9012,9 +9095,80 @@ async function buildTaskDetailResponseFromStore(
     throw new TaskApiError(`Task '${taskId}' not found`, { status: 404, code: 'E_NOT_FOUND' });
   }
 
-  const mergedNodes = [...taskPage.nodes.filter((n) => n.id !== taskId), parsedTarget];
+  const baseNodes = taskPage.nodes.filter((n) => n.id !== taskId);
+  const presentIds = new Set<string>([taskId]);
+  for (const n of baseNodes) presentIds.add(n.id);
+
+  // Collect linked task IDs absent from the newest-500 page and hydrate in bounded Snapshot batches.
+  const missingIds: string[] = [];
+  const seenMissing = new Set<string>();
+  const maybeQueueMissing = (raw: string): void => {
+    const id = stripNodePrefix(raw);
+    if (!id || DIRECT_STORE_NON_NODE_HANDLE_RE.test(id) || presentIds.has(id) || seenMissing.has(id)) return;
+    seenMissing.add(id);
+    missingIds.push(id);
+  };
+  maybeQueueMissing(asStr(parsedTarget.body['parent_id']));
+  for (const d of asStrList(parsedTarget.body['depends_on'])) maybeQueueMissing(d);
+  for (const e of parsedTarget.outEdges) {
+    if (DIRECT_STORE_DETAIL_NEIGHBOR_EDGES.has(e.kind.toLowerCase())) maybeQueueMissing(e.dst);
+  }
+  for (const e of parsedTarget.inEdges) {
+    const k = e.kind.toLowerCase();
+    if (k !== 'relates_to' && DIRECT_STORE_DETAIL_NEIGHBOR_EDGES.has(k)) maybeQueueMissing(e.src);
+  }
+
+  const hydratedNodes: StoreRawNode[] = [];
+  const deletedNeighborIds = new Set<string>();
+  let hydrateSeq: number | null = null;
+  let maxHydratedUpdated = 0;
+  let hydrateDegraded = false;
+  const toHydrate = missingIds.slice(0, DIRECT_STORE_DETAIL_HYDRATE_MAX);
+  for (let i = 0; i < toHydrate.length; i += DIRECT_STORE_MAX_SNAPSHOT_READS) {
+    const chunk = toHydrate.slice(i, i + DIRECT_STORE_MAX_SNAPSHOT_READS);
+    try {
+      const { data: hData, res: hRes } = await storeApiPost(
+        client,
+        cfg,
+        'read',
+        {
+          op: 'read',
+          read: { Snapshot: { reads: chunk.map((id) => ({ Node: { id } })) } },
+          max_body_bytes: DIRECT_STORE_MAX_BODY_BYTES,
+        },
+        opts,
+      );
+      const hSnap = extractSnap(hData);
+      hydrateSeq = maxSeqOrNull(hydrateSeq, parseServerSeq(hRes, null), safeSeq(hSnap?.['seq']));
+      const hResults = hSnap && Array.isArray(hSnap['results']) ? hSnap['results'] : [];
+      for (let j = 0; j < chunk.length; j += 1) {
+        const hit = isObj(hResults[j]) && isObj(hResults[j]!['Node']) ? hResults[j]!['Node'] : null;
+        if (!hit) continue;
+        if (hit['deleted'] === true) {
+          deletedNeighborIds.add(chunk[j]!);
+          continue;
+        }
+        const parsed = parseStoreRawNode({ node: hit });
+        if (!parsed) continue;
+        if (parsed.deleted === true) {
+          deletedNeighborIds.add(parsed.id);
+          continue;
+        }
+        if (hasTagLc(parsed.tags, 'task')) {
+          hydratedNodes.push(parsed);
+          maxHydratedUpdated = Math.max(maxHydratedUpdated, parsed.updated_at);
+        }
+      }
+    } catch (err) {
+      if (err instanceof TaskApiError && (err.status === 401 || err.aborted)) throw err;
+      // Preserve graceful Unavailable stubs if a hydration batch fails without poisoning ETag/304.
+      hydrateDegraded = true;
+    }
+  }
+
+  const mergedNodes = [...baseNodes, ...hydratedNodes, parsedTarget];
   const idx = buildTaskGraphIndex(mergedNodes);
-  const taskJson = storeNodeToTaskJson(parsedTarget, idx);
+  const taskJson = storeNodeToTaskJson(parsedTarget, idx, deletedNeighborIds);
 
   const threadId = asStr(taskJson['discussion_thread_id'] ?? taskJson['thread_id']).trim();
   const threadMessages: Record<string, unknown>[] = [];
@@ -9034,6 +9188,7 @@ async function buildTaskDetailResponseFromStore(
             exclusion: { exclude_tags: ['superseded'] },
             limit: 100,
           },
+          max_body_bytes: DIRECT_STORE_MAX_BODY_BYTES,
         },
         opts,
       );
@@ -9072,16 +9227,18 @@ async function buildTaskDetailResponseFromStore(
   }
   const children = (idx.childrenByParent.get(taskId) ?? [])
     .map((cid) => idx.nodes.get(cid))
-    .filter((n): n is StoreRawNode => Boolean(n))
-    .map((n) => storeNodeToTaskJson(n, idx));
-  const unblocks = (idx.unblocksByTask.get(taskId) ?? []).map((u) => taskRefEntry(u, idx));
+    .filter((n): n is StoreRawNode => Boolean(n && n.deleted !== true && hasTagLc(n.tags, 'task')))
+    .map((n) => storeNodeToTaskJson(n, idx, deletedNeighborIds));
+  const relatesTo = idx.relatesToByTask.get(taskId) ?? [];
+  const related = relatesTo.map((r) => taskRefEntry(r, idx, deletedNeighborIds));
+  const unblocks = (idx.unblocksByTask.get(taskId) ?? []).map((u) => taskRefEntry(u, idx, deletedNeighborIds));
 
   const snapSeq = safeSeq(snap?.['seq']);
-  const serverSeq = maxSeqOrNull(parseServerSeq(readRes, null), snapSeq, taskPage.seq, treeSeq);
+  const serverSeq = maxSeqOrNull(parseServerSeq(readRes, null), snapSeq, taskPage.seq, hydrateSeq, treeSeq);
   const maxEdgeTs = [...parsedTarget.inEdges, ...parsedTarget.outEdges].reduce((mx, e) => Math.max(mx, e.created_at), 0);
-  const fallbackTs = Math.max(parsedTarget.updated_at, taskPage.maxUpdated, maxThreadUpdated, maxEdgeTs);
-  const etag = buildDirectEtag(`task:${taskId}`, cfg.storeId, serverSeq, fallbackTs);
-  const hit304 = maybe304(opts, etag, serverSeq);
+  const fallbackTs = Math.max(parsedTarget.updated_at, taskPage.maxUpdated, maxHydratedUpdated, maxThreadUpdated, maxEdgeTs);
+  const etag = hydrateDegraded ? null : buildDirectEtag(`task:${taskId}`, cfg.storeId, serverSeq, fallbackTs);
+  const hit304 = etag ? maybe304(opts, etag, serverSeq) : null;
   if (hit304) return hit304;
 
   const reviewHistory = parsedTarget.inEdges
@@ -9103,8 +9260,8 @@ async function buildTaskDetailResponseFromStore(
     prerequisites: taskJson['prerequisites'] as JsonValue,
     children: children as unknown as JsonValue,
     ancestors: ancestors as unknown as JsonValue,
-    relates_to: (idx.relatesToByTask.get(taskId) ?? []) as unknown as JsonValue,
-    related: [] as unknown as JsonValue,
+    relates_to: relatesTo as unknown as JsonValue,
+    related: related as unknown as JsonValue,
     unblocks: unblocks as unknown as JsonValue,
     review_history: reviewHistory as unknown as JsonValue,
     thread_id: (threadId || null) as JsonValue,
@@ -9153,16 +9310,36 @@ async function buildTasksPipelineFromStore(
   parsedUrl: URL,
   opts: TasksJsonGetOptions,
 ): Promise<TasksJsonGetResult> {
+  const win = normalizePipelineWindow(parsedUrl.searchParams.get('window'));
+  const rawSource = (parsedUrl.searchParams.get('source') ?? '').trim();
+  const rawExecutor = (parsedUrl.searchParams.get('executor') ?? '').trim();
+  const sourceFilter = rawSource && rawSource.toLowerCase() !== 'all' ? rawSource.toLowerCase() : '';
+  const executorFilter = rawExecutor && rawExecutor.toLowerCase() !== 'all' ? rawExecutor.toLowerCase() : '';
+
   const taskRes = await fetchStoreTaggedNodes(client, cfg, 'task', { limit: 500, includeOutEdges: true, ...subFetchOpts(opts) });
   const serverSeq = taskRes.seq;
-  const etag = buildDirectEtag('pipeline', cfg.storeId, serverSeq, taskRes.maxUpdated);
+  const queryTag = `w=${win}${sourceFilter ? `&s=${encodeURIComponent(sourceFilter)}` : ''}${executorFilter ? `&e=${encodeURIComponent(executorFilter)}` : ''}`;
+  const etag = buildDirectEtag('pipeline', cfg.storeId, serverSeq, taskRes.maxUpdated, queryTag);
   const hit304 = maybe304(opts, etag, serverSeq);
   if (hit304) return hit304;
-  const win = normalizePipelineWindow(parsedUrl.searchParams.get('window'));
   const nowMs = Date.now();
   const winMs = win === '6h' ? 6 * 3_600_000 : win === '4d' ? 4 * 86_400_000 : win === '7d' ? 7 * 86_400_000 : 24 * 3_600_000;
   const idx = buildTaskGraphIndex(taskRes.nodes);
   const tasks = taskRes.nodes.map((n) => storeNodeToTaskJson(n, idx));
+
+  const resolveDoneCompletedAtMs = (t: Record<string, unknown>, updated: number): number => {
+    for (const k of ['landed_at_ms', 'promoted_at_ms', 'completed_at_ms'] as const) {
+      const v = fin(t[k]);
+      if (v !== null && v > 0) return v;
+    }
+    return updated;
+  };
+  const resolveChangeRef = (t: Record<string, unknown>, preferSubmitted: boolean): string | null => {
+    const ch = isObj(t['change']) ? t['change'] : null;
+    const sub = asRefString(t['submitted_change']) ?? asRefString(ch?.['submitted_change']);
+    const pend = asRefString(t['pending_change']) ?? asRefString(ch?.['pending_change']);
+    return preferSubmitted ? (sub ?? pend) : (pend ?? sub);
+  };
 
   let queued = 0, ready = 0, dagWaiting = 0, attentionBlocked = 0, working = 0, inReview = 0, approved = 0;
   let landed = 0, landedToday = 0, landedLast1h = 0;
@@ -9170,12 +9347,42 @@ async function buildTasksPipelineFromStore(
   for (const t of tasks) {
     const st = asStr(t['status']).toLowerCase();
     const updated = asFiniteNumber(t['updated_at'], 0);
+    const sourceVal = asStr(t['channel']) || 'direct';
+    const executorVal = asStr(t['owner']) || 'unassigned';
+    if (sourceFilter && sourceVal.toLowerCase() !== sourceFilter) continue;
+    if (executorFilter && executorVal.toLowerCase() !== executorFilter) continue;
     const hasUnresolved = Array.isArray(t['prerequisites']) && (t['prerequisites'] as unknown[]).some((p) => isObj(p) && p['resolved'] === false);
     if (st === 'done') {
-      const completedAt = typeof t['completed_at_ms'] === 'number' ? t['completed_at_ms'] : updated;
-      if (completedAt >= nowMs - winMs) landed += 1;
+      const completedAt = resolveDoneCompletedAtMs(t, updated);
+      const inWindow = completedAt >= nowMs - winMs;
+      if (inWindow) landed += 1;
       if (completedAt >= nowMs - 86_400_000) landedToday += 1;
       if (completedAt >= nowMs - 3_600_000) landedLast1h += 1;
+      if (!inWindow) continue;
+      items.push({
+        task_id: t['id'],
+        title: t['title'],
+        status: st,
+        stage: 'landed',
+        priority: t['priority'],
+        owner: t['owner'] ?? null,
+        channel: t['channel'] ?? null,
+        source: sourceVal,
+        executor: executorVal,
+        stage_entered_ms: completedAt,
+        landed_ms: completedAt,
+        age_ms: Math.max(0, nowMs - completedAt),
+        updated_at: updated,
+        waiting_reason: null,
+        needs_action: false,
+        dispatch_parked: false,
+        conflict_peeled: false,
+        blocks_count: typeof t['unblocks_count'] === 'number' ? t['unblocks_count'] : 0,
+        change_ref: resolveChangeRef(t, true),
+        blocker_category: null,
+        blocker_summary: null,
+        tags: Array.isArray(t['tags']) ? t['tags'] : [],
+      });
       continue;
     }
     if (st === 'archived' || st === 'cancelled') continue;
@@ -9197,6 +9404,7 @@ async function buildTasksPipelineFromStore(
       attentionBlocked += 1;
       stageId = 'queued';
     }
+    const stageEntered = fin(t['stage_entered_ms']) ?? updated;
     items.push({
       task_id: t['id'],
       title: t['title'],
@@ -9205,21 +9413,36 @@ async function buildTasksPipelineFromStore(
       priority: t['priority'],
       owner: t['owner'] ?? null,
       channel: t['channel'] ?? null,
-      source: asStr(t['channel']) || 'direct',
-      executor: asStr(t['owner']) || 'unassigned',
-      stage_entered_ms: t['stage_entered_ms'] ?? updated,
+      source: sourceVal,
+      executor: executorVal,
+      stage_entered_ms: stageEntered,
+      age_ms: Math.max(0, nowMs - stageEntered),
       updated_at: updated,
       waiting_reason: st === 'blocked' ? (t['blocked_reason'] ?? 'blocked') : null,
       needs_action: st === 'blocked' || st === 'needs_decision' || st === 'in_review',
       dispatch_parked: t['circuit_open'] === true || (Array.isArray(t['tags']) && t['tags'].includes('circuit-open')),
       conflict_peeled: false,
       blocks_count: typeof t['unblocks_count'] === 'number' ? t['unblocks_count'] : 0,
-      change_ref: null,
+      change_ref: resolveChangeRef(t, false),
       blocker_category: null,
       blocker_summary: t['blocked_reason'] ?? null,
       tags: Array.isArray(t['tags']) ? t['tags'] : [],
     });
   }
+
+  // Keep active items ahead of landed rows (newest landed first) so default All view stays action-first.
+  items.sort((a, b) => {
+    const aLanded = a['stage'] === 'landed';
+    const bLanded = b['stage'] === 'landed';
+    if (aLanded !== bLanded) return aLanded ? 1 : -1;
+    if (aLanded && bLanded) {
+      return asFiniteNumber(b['stage_entered_ms'], 0) - asFiniteNumber(a['stage_entered_ms'], 0)
+        || asStr(a['task_id']).localeCompare(asStr(b['task_id']));
+    }
+    return asFiniteNumber(a['priority'], 2) - asFiniteNumber(b['priority'], 2)
+      || asFiniteNumber(a['stage_entered_ms'], 0) - asFiniteNumber(b['stage_entered_ms'], 0)
+      || asStr(a['task_id']).localeCompare(asStr(b['task_id']));
+  });
 
   const raw = {
     window: win,
@@ -9344,6 +9567,8 @@ async function executeTasksDirectStoreMutation(
 ): Promise<Record<string, unknown>> {
   const parsedUrl = new URL(buildTasksMutationUrl(path, cfg.storeId), 'http://imp.local');
   const pathname = parsedUrl.pathname;
+  assertNotTruncatedBody(payload, asStr(payload['id']).trim() || pathname);
+  if (isObj(payload['body'])) assertNotTruncatedBody(payload['body'], asStr(payload['id']).trim() || pathname);
   const clientOpId = typeof payload['client_op_id'] === 'string' && payload['client_op_id'].trim()
     ? payload['client_op_id'].trim()
     : mintClientOpId();
@@ -9363,6 +9588,11 @@ async function executeTasksDirectStoreMutation(
     txOps: readonly unknown[],
     sig?: AbortSignal,
   ): Promise<{ readonly data: Record<string, unknown>; readonly headSeq: number }> => {
+    for (const op of txOps) {
+      if (!isObj(op)) continue;
+      if (isObj(op['PutNode'])) assertNotTruncatedBody(op['PutNode']['body'], asStr(op['PutNode']['id']).trim());
+      if (isObj(op['PatchNode'])) assertNotTruncatedBody(op['PatchNode']['patch'], asStr(op['PatchNode']['id']).trim());
+    }
     const { data } = await storeApiPost(client, cfg, 'commit', { client_op_id: opId, preconditions: pre, ops: txOps }, { signal: sig });
     if (data['ok'] === false) {
       const kind = asStr(data['kind']).toLowerCase();
@@ -9676,21 +9906,23 @@ async function executeTasksDirectStoreMutation(
       const replyText = asStr(payload['reply']).trim();
       let resolvedThreadId = asStr(payload['discussion_thread_id'] ?? payload['thread_id']).trim();
       if (replyText && !resolvedThreadId) {
+        let existingBody: Record<string, unknown> | null = null;
         try {
           const { data: nodeRead } = await storeApiPost(
             client,
             cfg,
             'read',
-            { op: 'read', read: { Node: { id: taskId } } },
+            { op: 'read', read: { Node: { id: taskId } }, max_body_bytes: DIRECT_STORE_MAX_BODY_BYTES },
             { signal },
           );
           const nr = isObj(nodeRead['result']) ? nodeRead['result'] : nodeRead;
           const nd = isObj(nr['Node']) ? nr['Node'] : null;
-          const nb = nd && isObj(nd['body']) ? nd['body'] : null;
-          resolvedThreadId = nb ? asStr(nb['discussion_thread_id'] ?? nb['thread_id']).trim() : '';
+          existingBody = nd && isObj(nd['body']) ? nd['body'] : null;
         } catch {
           // Best-effort existing thread lookup.
         }
+        assertNotTruncatedBody(existingBody, taskId);
+        resolvedThreadId = existingBody ? asStr(existingBody['discussion_thread_id'] ?? existingBody['thread_id']).trim() : '';
       }
       if (replyText) {
         const threadId = resolvedThreadId || `thr-${taskId}`;
@@ -9713,6 +9945,35 @@ async function executeTasksDirectStoreMutation(
       if (addTags.length > 0) ops.push({ AddTags: { id: taskId, tags: [...new Set(addTags)] } });
     }
   } else if (pathname.startsWith('/api/inbox/') || pathname.startsWith('/api/flywheel/triage/')) {
+    const decisionRespondId = parseCanonicalDecisionRespondPath(pathname);
+    if (decisionRespondId) {
+      const readRes = await storeApiPost(
+        client,
+        cfg,
+        'read',
+        { op: 'read', read: { Node: { id: decisionRespondId } }, max_body_bytes: DIRECT_STORE_MAX_BODY_BYTES },
+        { signal },
+      );
+      const nr = isObj(readRes.data['result']) ? readRes.data['result'] : readRes.data;
+      const rawNode = isObj(nr['Node']) ? parseStoreRawNode(nr['Node']) : null;
+      if (rawNode) assertNotTruncatedBody(rawNode.body, decisionRespondId);
+      const actionKey = asStr(payload['action']).trim().toLowerCase();
+      const isDecisionPayload = actionKey === 'decide' || actionKey === 'ask_question';
+      if (rawNode && (isCanonicalDecisionStoreNode(rawNode) || (isDecisionPayload && isObj(rawNode.body['decision_packet'])))) {
+        const built = buildCanonicalDecisionRespondCommit(rawNode, payload, actorHandle, opTs);
+        if (!built.ok) {
+          throw new TaskApiError(built.error, { status: built.status, code: built.code });
+        }
+        if (!built.changed) {
+          return { ...built.responseBody, seq: 0 };
+        }
+        const { data, headSeq } = await postCommit(clientOpId, built.preconditions, built.ops, signal);
+        return { ...built.responseBody, ...data, seq: headSeq };
+      }
+      if (!rawNode && isDecisionPayload) {
+        throw new TaskApiError(`Decision inbox item '${decisionRespondId}' not found`, { status: 404, code: 'E_NOT_FOUND' });
+      }
+    }
     const segs = pathname.split('/').filter(Boolean);
     const isTriage = segs[2] === 'triage';
     const targetId = decodeURIComponent(isTriage ? (segs[3] ?? '') : (segs[2] ?? ''));
@@ -10900,7 +11161,7 @@ async function mapTaskFailure(
     let serverVersion = err.serverVersion;
     if (!serverNode && opts.taskId) {
       const cur = await requestTaskDetail(opts.client, opts.taskId, opts.storeId, opts.signal).catch(() => null);
-      if (cur) {
+      if (cur && !(isObj(cur.raw) && isTruncatedNodeBody(cur.raw['task']))) {
         serverNode = taskRowToNodeRecord(cur.parsed.task);
         serverVersion = serverNode.version;
       }

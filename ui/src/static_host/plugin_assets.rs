@@ -7,10 +7,11 @@ use crate::asset_pack::{
     compute_asset_manifest_hash, is_racy_mtime, is_sha16, map_logical_ui_path_to_disk,
     parse_strict_prefixed_path, read_confined_file_checked, stat_confined_file, strict_asset_mime,
     AssetManifest, AssetManifestEntry, EmbeddedPluginAssetPack, MvpPluginOmniboxManifest,
-    MAX_UI_ASSET_BYTES,
+    UiCssBundleKind, MAX_UI_ASSET_BYTES, UI_CSS_BUNDLE_LOGICAL,
 };
 use crate::config::host_io::plugin_spec_from_manifest_toml;
 use crate::settings::prefix_base_path;
+use crate::surface_verify::is_taint_safe_capability;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
@@ -18,12 +19,28 @@ use axum::response::Response;
 use impromptu_core::lock_or_recover;
 use impromptu_core::pkg::runtime::parse_toml_str;
 use impromptu_core::pkg::{
-    has_proto_key, is_forbidden_sandboxed_capability, is_proto_segment, is_valid_block_kind,
-    is_valid_capability_scope, is_wildcard_scope, plugin_block_prefix, validate_ui_write_scope,
-    TrustRing, PARADIGM_FRAME_V1, PARADIGM_MCP_APP, PARADIGM_MODULE_V1,
+    has_proto_key, is_forbidden_sandboxed_capability, is_proto_segment, is_valid_capability_scope,
+    is_wildcard_scope, plugin_block_prefix, validate_ui_write_scope, TrustRing, PARADIGM_FRAME_V1,
+    PARADIGM_MCP_APP, PARADIGM_MODULE_V1,
 };
 use impromptu_core::plugin::{is_spec_enabled_in_config, is_valid_plugin_ident, PluginPolicyConfig};
 use impromptu_core::redact::redact_secrets;
+use impromptu_ui_manifest::arch_pages::{
+    contracts_declare_ui_shell, is_valid_page_id, parse_plugin_pages_isolated_with_role,
+    validate_aux_spec_ref_path, MvpPageAuxParadigm, MvpPageMode, MvpPluginPageDecl,
+    UiPageOwnerRole, SHELL_RESERVED_PAGE_IDS,
+};
+use impromptu_ui_manifest::blocks::{
+    parse_ui_blocks_toml, BlockKindDecl, TrustRing as ManifestTrustRing,
+};
+use impromptu_ui_manifest::shortcuts::{
+    extract_ui_command_doors, find_sacred_platform, is_bare_single_stroke_chord,
+    parse_canonical_chord, parse_plugin_shortcuts_isolated, parse_when, plugin_owns_prefix,
+    plugin_precedence_key, resolve_plugin_shortcut_sets, validate_owned_command_id,
+    validate_shortcut_args, validate_when_namespace, when_entails_own_scope, MvpPluginShortcutDecl,
+    PluginShortcutSet, ShortcutDoor, ShortcutPlatform, MAX_SHORTCUTS_PER_PLUGIN,
+};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::ErrorKind;
@@ -57,18 +74,28 @@ pub(super) struct ValidatedMvpPlugins {
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct EmbeddedRing1PackMeta {
+    pub(super) ui_shell: bool,
+    pub(super) frame_only: bool,
+    pub(super) toml_sha256: Option<String>,
     pub(super) entry_rel: Option<String>,
     pub(super) boot_rel: Option<String>,
+    pub(super) layout_rel: Option<String>,
     pub(super) style_rels: Option<Vec<String>>,
     pub(super) omnibox: MvpPluginOmniboxManifest,
     pub(super) capabilities: Vec<String>,
     pub(super) grants_microphone: bool,
-    pub(super) blocks: Vec<serde_json::Value>,
+    pub(super) blocks: Vec<BlockKindDecl>,
+    pub(super) layouts: Vec<MvpPluginLayoutDecl>,
+    pub(super) pages: Vec<MvpPluginPageDecl>,
+    pub(super) shortcuts: Vec<MvpPluginShortcutDecl>,
+    pub(super) attachment_sources: Vec<AttachmentSourceDescriptor>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct EmbeddedPackState {
     pub(super) metas: BTreeMap<(String, String), EmbeddedRing1PackMeta>,
+    pub(super) manifest_only_attachment_sources: BTreeMap<String, Vec<AttachmentSourceDescriptor>>,
+    pub(super) manifest_only_toml_sha256: BTreeMap<String, String>,
     pub(super) disabled: BTreeSet<String>,
 }
 
@@ -115,18 +142,536 @@ fn parse_string_vec(
         .collect()
 }
 
-fn parse_ring1_pack_meta(
+const MAX_ICON_LEN: usize = 32;
+const MAX_SOURCE_ATTACHMENT_BYTES: usize = 2 * 1024 * 1024;
+const DEFAULT_SOURCE_ICON: &str = "file";
+const DEFAULT_SOURCE_ORDER: i32 = 100;
+const MAX_SOURCE_ID_LEN: usize = 64;
+const MAX_SOURCE_LABEL_LEN: usize = 80;
+const MAX_SOURCE_DESC_LEN: usize = 240;
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_source_order() -> i32 {
+    DEFAULT_SOURCE_ORDER
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct MvpPluginLayoutDecl {
+    pub(super) id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) args: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) requires_plugin: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) icon: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct AttachmentSourceDescriptor {
+    pub(super) key: String,
+    pub(super) plugin: String,
+    pub(super) id: String,
+    pub(super) label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) description: Option<String>,
+    pub(super) icon: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) group: Option<String>,
+    pub(super) browse: bool,
+    pub(super) upload: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) accept: Option<String>,
+    pub(super) max_bytes: usize,
+    pub(super) order: i32,
+}
+
+#[derive(Default, Deserialize)]
+struct TomlPluginLayout {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    args: Option<serde_json::Value>,
+    #[serde(default)]
+    requires_plugin: Option<String>,
+    #[serde(default)]
+    icon: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TomlAttachmentSource {
+    id: String,
+    label: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    icon: Option<String>,
+    #[serde(default)]
+    group: Option<String>,
+    #[serde(default = "default_true")]
+    browse: bool,
+    #[serde(default)]
+    upload: bool,
+    #[serde(default)]
+    accept: Option<String>,
+    #[serde(default)]
+    max_bytes: Option<usize>,
+    #[serde(default = "default_source_order")]
+    order: i32,
+}
+
+fn clean_opt_str(raw: Option<String>) -> Option<String> {
+    raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn is_valid_icon_slug(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    matches!(b.first(), Some(b'a'..=b'z'))
+        && b.len() <= MAX_ICON_LEN
+        && b[1..].iter().all(|c| matches!(c, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+}
+
+fn is_valid_source_ident(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    !b.is_empty()
+        && b.len() <= MAX_SOURCE_ID_LEN
+        && b[0].is_ascii_alphanumeric()
+        && b.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+}
+
+fn is_read_only_aux_capability(cap: &str, deny_wildcard: bool) -> bool {
+    if deny_wildcard && (cap.ends_with(":*") || is_wildcard_scope(cap)) {
+        return false;
+    }
+    is_taint_safe_capability(cap)
+}
+
+fn emit_manifest_warnings(warnings: Vec<String>) {
+    for w in warnings {
+        eprintln!("{}", redact_secrets(&w));
+    }
+}
+
+fn parse_layouts(
+    plugin: &str,
+    doc: &serde_json::Value,
+    ui: Option<&serde_json::Map<String, serde_json::Value>>,
+    warnings: &mut Vec<String>,
+) -> Vec<MvpPluginLayoutDecl> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (section, val) in [
+        ("[[layouts]]", doc.get("layouts")),
+        ("[[ui.layouts]]", ui.and_then(|u| u.get("layouts"))),
+    ] {
+        let Some(v) = val.filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let Some(items) = v.as_array() else {
+            warnings.push(format!(
+                "[impromptu-ui] warning: plugin '{plugin}' {section} in plugin.toml ignored: must be an array of tables"
+            ));
+            continue;
+        };
+        for (idx, raw_item) in items.iter().enumerate() {
+            let item = match serde_json::from_value::<TomlPluginLayout>(raw_item.clone()) {
+                Ok(it) => it,
+                Err(err) => {
+                    warnings.push(format!(
+                        "[impromptu-ui] warning: plugin '{plugin}' invalid {section}[{idx}] in plugin.toml ignored: {err}"
+                    ));
+                    continue;
+                }
+            };
+            let Some(id) = clean_opt_str(item.id).or_else(|| clean_opt_str(item.name)) else {
+                warnings.push(format!(
+                    "[impromptu-ui] warning: plugin '{plugin}' invalid {section}[{idx}] in plugin.toml ignored: missing non-empty id"
+                ));
+                continue;
+            };
+            if !seen.insert(id.to_ascii_lowercase()) {
+                warnings.push(format!(
+                    "[impromptu-ui] warning: plugin '{plugin}' duplicate {section} id '{id}' in plugin.toml ignored"
+                ));
+                continue;
+            }
+            let args = match item.args {
+                Some(v) if v.is_object() && !has_proto_key(&v, 0) => Some(v),
+                Some(_) => {
+                    warnings.push(format!(
+                        "[impromptu-ui] warning: plugin '{plugin}' {section} '{id}' args ignored: must be a plain object without prototype keys"
+                    ));
+                    None
+                }
+                None => None,
+            };
+            out.push(MvpPluginLayoutDecl {
+                id,
+                title: clean_opt_str(item.title),
+                description: clean_opt_str(item.description),
+                command: clean_opt_str(item.command),
+                args,
+                requires_plugin: clean_opt_str(item.requires_plugin),
+                icon: clean_opt_str(item.icon),
+            });
+        }
+    }
+    out
+}
+
+fn parse_attachment_sources(
+    plugin: &str,
+    ui: &serde_json::Map<String, serde_json::Value>,
+    warnings: &mut Vec<String>,
+) -> Vec<AttachmentSourceDescriptor> {
+    let Some(val) = ui.get("attachment_sources").filter(|v| !v.is_null()) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.as_array() else {
+        warnings.push(format!(
+            "[impromptu-ui] warning: plugin '{plugin}' [[ui.attachment_sources]] in plugin.toml ignored: must be an array of tables"
+        ));
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    let mut seen = BTreeSet::new();
+    for (idx, item) in arr.iter().enumerate() {
+        let mut warn = |reason: &str| {
+            warnings.push(format!(
+                "[impromptu-ui] warning: plugin '{plugin}' invalid [[ui.attachment_sources]][{idx}] in plugin.toml ignored: {reason}"
+            ));
+        };
+        let raw = match serde_json::from_value::<TomlAttachmentSource>(item.clone()) {
+            Ok(r) => r,
+            Err(err) => {
+                warn(&err.to_string());
+                continue;
+            }
+        };
+        let id = raw.id.trim().to_string();
+        if !is_valid_source_ident(&id) {
+            warn("invalid id");
+            continue;
+        }
+        if !seen.insert(id.to_ascii_lowercase()) {
+            warn(&format!("duplicate id '{id}'"));
+            continue;
+        }
+        let label = raw.label.trim().to_string();
+        if label.is_empty() || label.chars().count() > MAX_SOURCE_LABEL_LEN {
+            warn("label must be non-empty and within length limit");
+            continue;
+        }
+        let description = clean_opt_str(raw.description);
+        if description.as_ref().is_some_and(|d| d.chars().count() > MAX_SOURCE_DESC_LEN) {
+            warn("description exceeds length limit");
+            continue;
+        }
+        if !raw.browse && !raw.upload {
+            warn("at least one of browse or upload must be true");
+            continue;
+        }
+        let icon = match clean_opt_str(raw.icon) {
+            Some(ic) if is_valid_icon_slug(&ic) => ic,
+            Some(_) => {
+                warn("invalid icon slug");
+                continue;
+            }
+            None => DEFAULT_SOURCE_ICON.to_string(),
+        };
+        let group = match clean_opt_str(raw.group) {
+            Some(g) if is_valid_plugin_ident(&g) => Some(g),
+            Some(_) => {
+                warn("invalid group identifier");
+                continue;
+            }
+            None => None,
+        };
+        let max_bytes = match raw.max_bytes {
+            Some(0) => {
+                warn("max_bytes must be positive");
+                continue;
+            }
+            Some(n) => n.min(MAX_SOURCE_ATTACHMENT_BYTES),
+            None => MAX_SOURCE_ATTACHMENT_BYTES,
+        };
+        let accept = clean_opt_str(raw.accept);
+        out.push(AttachmentSourceDescriptor {
+            key: format!("{plugin}:{id}"),
+            plugin: plugin.to_string(),
+            id,
+            label,
+            description,
+            icon,
+            group,
+            browse: raw.browse,
+            upload: raw.upload,
+            accept,
+            max_bytes,
+            order: raw.order,
+        });
+    }
+    out
+}
+
+fn stamp_first_party_page_aux_provenance(
+    pages: &mut [MvpPluginPageDecl],
+    blocks: &[BlockKindDecl],
+) {
+    for page in pages.iter_mut() {
+        let fallback_block = page.widget.as_deref();
+        page.aux_views.retain_mut(|aux| {
+            let eff_tainted = aux.tainted;
+            if eff_tainted && aux.paradigm == MvpPageAuxParadigm::ImpModuleV1 {
+                return false;
+            }
+            let mut caps = BTreeSet::new();
+            caps.insert("ui.read".to_string());
+            let blk = aux
+                .block
+                .as_deref()
+                .or(fallback_block)
+                .and_then(|kind| blocks.iter().find(|b| b.kind == kind));
+            let source_caps = match blk {
+                Some(b) => b.capabilities.capabilities.as_slice(),
+                None => aux.capabilities.as_slice(),
+            };
+            for c in source_caps {
+                if is_read_only_aux_capability(c, eff_tainted) {
+                    caps.insert(c.clone());
+                }
+            }
+            aux.capabilities = caps.into_iter().collect();
+            true
+        });
+    }
+}
+
+fn bind_pages_to_files(
+    plugin: &str,
+    pages: &[MvpPluginPageDecl],
+    pbase: &str,
+    has_entry: bool,
+    files: &[String],
+    warnings: &mut Vec<String>,
+) -> Vec<MvpPluginPageDecl> {
+    let has_file = |rel: &str| files.binary_search_by(|f| f.as_str().cmp(rel)).is_ok();
+    let mut out = Vec::with_capacity(pages.len());
+    for page in pages {
+        let mut bound = page.clone();
+        match bound.mode {
+            MvpPageMode::Module => {
+                if !has_entry {
+                    warnings.push(format!(
+                        "[impromptu-ui] warning: plugin '{plugin}' [[ui.pages]] id '{}' ignored: mode = \"module\" requires a main-frame JS entry",
+                        bound.id
+                    ));
+                    continue;
+                }
+            }
+            MvpPageMode::Frame => {
+                let Some(fe) = bound.frame_entry.take() else {
+                    continue;
+                };
+                if !has_file(&fe) {
+                    warnings.push(format!(
+                        "[impromptu-ui] warning: plugin '{plugin}' [[ui.pages]] id '{}' ignored: frame_entry '{fe}' missing from verified asset tree",
+                        bound.id
+                    ));
+                    continue;
+                }
+                bound.frame_url = Some(format!("{pbase}/{fe}"));
+                if let Some(dfe) = bound.detail_frame_entry.take() {
+                    if !has_file(&dfe) {
+                        warnings.push(format!(
+                            "[impromptu-ui] warning: plugin '{plugin}' [[ui.pages]] id '{}' ignored: detail_frame_entry '{dfe}' missing from verified asset tree",
+                            bound.id
+                        ));
+                        continue;
+                    }
+                    bound.detail_frame_url = Some(format!("{pbase}/{dfe}"));
+                }
+            }
+        }
+        let page_id = bound.id.clone();
+        bound.aux_views.retain_mut(|aux| match aux.paradigm {
+            MvpPageAuxParadigm::ImpModuleV1 => {
+                if !has_entry {
+                    warnings.push(format!(
+                        "[impromptu-ui] warning: plugin '{plugin}' [[ui.pages]] id '{page_id}' aux_views '{}' ignored: imp.module@1 requires a main-frame JS entry",
+                        aux.id
+                    ));
+                    return false;
+                }
+                true
+            }
+            MvpPageAuxParadigm::ImpViewV1 | MvpPageAuxParadigm::ImpDocV1 => {
+                let Some(sr) = aux.spec_ref.as_deref() else {
+                    return false;
+                };
+                let key = if has_file(sr) {
+                    Some(sr)
+                } else {
+                    sr.strip_prefix("assets/").filter(|k| has_file(k))
+                };
+                let Some(k) = key else {
+                    warnings.push(format!(
+                        "[impromptu-ui] warning: plugin '{plugin}' [[ui.pages]] id '{page_id}' aux_views '{}' ignored: spec_ref '{sr}' missing from verified asset tree",
+                        aux.id
+                    ));
+                    return false;
+                };
+                aux.spec_url = Some(format!("{pbase}/{k}"));
+                true
+            }
+        });
+        out.push(bound);
+    }
+    out
+}
+
+fn resolve_page_collisions(
+    entries: &mut [(String, bool, Vec<MvpPluginPageDecl>)],
+    warnings: &mut Vec<String>,
+) {
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by(|&a, &b| {
+        plugin_precedence_key(&entries[a].0, true, entries[a].1)
+            .cmp(&plugin_precedence_key(&entries[b].0, true, entries[b].1))
+    });
+
+    let mut claimed_ids: HashMap<String, String> = HashMap::new();
+    for &idx in &order {
+        let plugin = entries[idx].0.clone();
+        entries[idx].2.retain(|pg| {
+            if let Some(winner) = claimed_ids.get(&pg.id) {
+                warnings.push(format!(
+                    "[impromptu-ui] warning: plugin '{plugin}' duplicate [[ui.pages]] id '{}' ignored (owned by '{winner}')",
+                    pg.id
+                ));
+                false
+            } else {
+                claimed_ids.insert(pg.id.clone(), plugin.clone());
+                true
+            }
+        });
+    }
+    for &idx in &order {
+        let plugin = entries[idx].0.clone();
+        for pg in &mut entries[idx].2 {
+            let page_id = pg.id.clone();
+            pg.aliases.retain(|al| {
+                if let Some(winner) = claimed_ids.get(&al.id) {
+                    warnings.push(format!(
+                        "[impromptu-ui] warning: plugin '{plugin}' duplicate [[ui.pages]] alias '{}' on page '{page_id}' ignored (owned by '{winner}')",
+                        al.id
+                    ));
+                    false
+                } else {
+                    claimed_ids.insert(al.id.clone(), plugin.clone());
+                    true
+                }
+            });
+        }
+    }
+    let mut claimed_slashes: HashMap<String, String> = HashMap::new();
+    for &idx in &order {
+        let plugin = entries[idx].0.clone();
+        for pg in &mut entries[idx].2 {
+            if let Some(ref sl) = pg.slash {
+                if let Some(winner) = claimed_slashes.get(sl) {
+                    warnings.push(format!(
+                        "[impromptu-ui] warning: plugin '{plugin}' duplicate [[ui.pages]] slash '{sl}' on page '{}' ignored (owned by '{winner}')",
+                        pg.id
+                    ));
+                    pg.slash = None;
+                    pg.slash_arg_param = None;
+                } else {
+                    claimed_slashes.insert(sl.clone(), plugin.clone());
+                }
+            }
+        }
+    }
+    for &idx in &order {
+        let plugin = entries[idx].0.clone();
+        for pg in &mut entries[idx].2 {
+            let page_id = pg.id.clone();
+            for al in &mut pg.aliases {
+                if let Some(ref sl) = al.slash {
+                    if let Some(winner) = claimed_slashes.get(sl) {
+                        warnings.push(format!(
+                            "[impromptu-ui] warning: plugin '{plugin}' duplicate [[ui.pages]] slash '{sl}' on page '{page_id}' alias '{}' ignored (owned by '{winner}')",
+                            al.id
+                        ));
+                        al.slash = None;
+                        al.slash_arg_param = None;
+                    } else {
+                        claimed_slashes.insert(sl.clone(), plugin.clone());
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn parse_ring1_pack_meta<V>(
     name: &str,
     raw_toml: &str,
-    files: &BTreeMap<String, Bytes>,
+    files: &BTreeMap<String, V>,
 ) -> Result<EmbeddedRing1PackMeta, String> {
     let doc: serde_json::Value = parse_toml_str(raw_toml)
         .map_err(|e| format!("plugin '{name}' invalid plugin.toml: {}", redact_secrets(&e)))?;
-    let mut meta = EmbeddedRing1PackMeta::default();
-    if let Some(ui_val) = doc.get("ui").filter(|v| !v.is_null()) {
-        let ui = ui_val
-            .as_object()
-            .ok_or_else(|| format!("plugin '{name}' [ui] must be a table"))?;
+    let declared_name = doc
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("plugin '{name}' plugin.toml missing string 'name'"))?;
+    if declared_name != name {
+        return Err(format!(
+            "plugin '{name}' plugin.toml declares mismatched name '{declared_name}'"
+        ));
+    }
+    let contracts: BTreeMap<String, u32> = match doc.get("contracts").filter(|v| !v.is_null()) {
+        None => BTreeMap::new(),
+        Some(val) => serde_json::from_value(val.clone()).map_err(|e| {
+            format!("plugin '{name}' invalid [contracts] in plugin.toml: {}", redact_secrets(&e.to_string()))
+        })?,
+    };
+    let ui_shell = contracts_declare_ui_shell(&contracts);
+    let mut meta = EmbeddedRing1PackMeta {
+        ui_shell,
+        toml_sha256: Some(hex::encode(Sha256::digest(raw_toml.as_bytes()))),
+        ..Default::default()
+    };
+    let ui_opt = match doc.get("ui").filter(|v| !v.is_null()) {
+        None => None,
+        Some(ui_val) => Some(
+            ui_val
+                .as_object()
+                .ok_or_else(|| format!("plugin '{name}' [ui] must be a table"))?,
+        ),
+    };
+    let mut warnings = Vec::new();
+    meta.layouts = parse_layouts(name, &doc, ui_opt, &mut warnings);
+    if let Some(ui) = ui_opt {
         for (field, slot) in [("entry", &mut meta.entry_rel), ("boot", &mut meta.boot_rel)] {
             if let Some(val) = ui.get(field).filter(|v| !v.is_null()) {
                 let raw = val
@@ -139,6 +684,17 @@ fn parse_ring1_pack_meta(
                     })?;
                 *slot = Some(rel);
             }
+        }
+        if let Some(val) = ui.get("layout").filter(|v| !v.is_null()) {
+            let raw = val
+                .as_str()
+                .ok_or_else(|| format!("plugin '{name}' [ui].layout must be a string"))?;
+            let rel = clean_pack_rel_path(raw)
+                .filter(|r| r.ends_with(".json") && files.contains_key(r))
+                .ok_or_else(|| {
+                    format!("plugin '{name}' [ui].layout '{raw}' missing or not a confined JSON asset")
+                })?;
+            meta.layout_rel = Some(rel);
         }
         if ui.get("styles").is_some_and(|v| !v.is_null()) {
             let raw_styles = parse_string_vec(ui, "styles", &format!("plugin '{name}' [ui]"))?;
@@ -185,71 +741,99 @@ fn parse_ring1_pack_meta(
                 first_party_capabilities_grant_microphone(TrustRing::Ring1a, &caps);
             meta.capabilities = caps;
         }
-        if let Some(blocks_val) = ui.get("blocks").filter(|v| !v.is_null()) {
-            let arr = blocks_val
-                .as_array()
-                .ok_or_else(|| format!("plugin '{name}' [[ui.blocks]] must be an array"))?;
-            let kind_prefix = format!("{}.", plugin_block_prefix(name));
-            let mut seen_kinds = BTreeSet::new();
+        let mut rep_has_module = false;
+        let mut rep_has_frame = false;
+        if ui.get("blocks").is_some_and(|v| !v.is_null())
+            || ui.get("widgets").is_some_and(|v| !v.is_null())
+        {
+            let blocks = parse_ui_blocks_toml(name, raw_toml, ManifestTrustRing::Ring1a).map_err(
+                |errs| {
+                    let detail = errs
+                        .into_iter()
+                        .map(|e| format!("{}: {}", e.path, e.message))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    format!(
+                        "plugin '{name}' invalid [[ui.blocks]]: {}",
+                        redact_secrets(&detail)
+                    )
+                },
+            )?;
             let mut module_entry_fallback: Option<String> = None;
-            for b in arr {
-                let bobj = b
-                    .as_object()
-                    .ok_or_else(|| format!("plugin '{name}' [[ui.blocks]] entry must be a table"))?;
-                let kind = bobj
-                    .get("kind")
-                    .and_then(|v| v.as_str())
-                    .filter(|k| is_valid_block_kind(k) && k.starts_with(&kind_prefix))
-                    .ok_or_else(|| format!("plugin '{name}' [[ui.blocks]] has invalid kind"))?;
-                if !seen_kinds.insert(kind.to_string()) {
-                    continue;
-                }
-                let mut reps_out = Vec::new();
-                if let Some(reps) = bobj.get("representations").and_then(|v| v.as_array()) {
-                    for r in reps {
-                        let robj = r.as_object().ok_or_else(|| {
-                            format!("plugin '{name}' block '{kind}' representation must be a table")
-                        })?;
-                        let paradigm = robj.get("paradigm").and_then(|v| v.as_str()).ok_or_else(|| {
-                            format!("plugin '{name}' block '{kind}' representation missing paradigm")
-                        })?;
-                        let mut rep_map = serde_json::Map::from_iter([
-                            ("paradigm".into(), serde_json::json!(paradigm)),
-                        ]);
-                        if let Some(entry_raw) = robj.get("entry").and_then(|v| v.as_str()) {
-                            if let Some(rel) = clean_pack_rel_path(entry_raw) {
-                                if paradigm == PARADIGM_MODULE_V1
-                                    && module_entry_fallback.is_none()
-                                    && (rel.ends_with(".js") || rel.ends_with(".mjs"))
-                                    && files.contains_key(&rel)
+            for b in &blocks {
+                for r in &b.representations {
+                    match r.paradigm.as_str() {
+                        PARADIGM_MODULE_V1 => {
+                            rep_has_module = true;
+                            if module_entry_fallback.is_none() {
+                                if let Some(rel) = r
+                                    .entry
+                                    .as_deref()
+                                    .and_then(clean_pack_rel_path)
+                                    .filter(|rel| {
+                                        (rel.ends_with(".js") || rel.ends_with(".mjs"))
+                                            && files.contains_key(rel)
+                                    })
                                 {
-                                    module_entry_fallback = Some(rel.clone());
+                                    module_entry_fallback = Some(rel);
                                 }
-                                rep_map.insert("entry".into(), serde_json::json!(rel));
                             }
                         }
-                        reps_out.push(serde_json::Value::Object(rep_map));
+                        PARADIGM_FRAME_V1 => rep_has_frame = true,
+                        _ => {}
                     }
                 }
-                let mut out_block = serde_json::Map::from_iter([
-                    ("kind".into(), serde_json::json!(kind)),
-                    ("representations".into(), serde_json::json!(reps_out)),
-                ]);
-                for k in ["title", "description", "icon", "cardinality"] {
-                    if let Some(s) = bobj.get(k).and_then(|v| v.as_str()) {
-                        out_block.insert(k.into(), serde_json::json!(s));
-                    }
-                }
-                if let Some(caps) = bobj.get("capabilities").filter(|v| v.is_object()) {
-                    out_block.insert("capabilities".into(), caps.clone());
-                }
-                meta.blocks.push(serde_json::Value::Object(out_block));
             }
             if meta.entry_rel.is_none() {
                 meta.entry_rel = module_entry_fallback;
             }
+            meta.blocks = blocks;
         }
+        if let Some(pages_val) = ui.get("pages").filter(|v| !v.is_null()) {
+            match pages_val.as_array() {
+                Some(raw_pages) => {
+                    let mut pages = parse_plugin_pages_isolated_with_role(
+                        name,
+                        "plugin.toml",
+                        UiPageOwnerRole::from_ui_shell(meta.ui_shell),
+                        raw_pages.clone(),
+                        &mut warnings,
+                    );
+                    stamp_first_party_page_aux_provenance(&mut pages, &meta.blocks);
+                    meta.pages = pages;
+                }
+                None => warnings.push(format!(
+                    "[impromptu-ui] warning: plugin '{name}' [[ui.pages]] in plugin.toml ignored: must be an array of tables"
+                )),
+            }
+        }
+        // Frame-only first-party packs (no `imp.module@1` blocks or `mode = "module"` pages, e.g.
+        // `[ui].entry` pointing to a frame script rather than `ui/dist/index.js`) load scripts and
+        // stylesheets lazily inside `<imp-frame>`, never into the top-level shell.
+        let has_module_page = meta.pages.iter().any(|p| p.mode == MvpPageMode::Module);
+        let has_frame_page = meta.pages.iter().any(|p| p.mode == MvpPageMode::Frame);
+        if !rep_has_module
+            && !has_module_page
+            && (rep_has_frame || has_frame_page)
+            && meta.entry_rel.as_deref() != Some("ui/dist/index.js")
+        {
+            meta.frame_only = true;
+            meta.entry_rel = None;
+            if meta.boot_rel.is_none() {
+                meta.style_rels = Some(Vec::new());
+            }
+        }
+        let command_doors = extract_ui_command_doors(ui.get("commands"));
+        meta.shortcuts = parse_plugin_shortcuts_isolated(
+            name,
+            "plugin.toml",
+            ui.get("shortcuts").filter(|v| !v.is_null()).cloned(),
+            &command_doors,
+            &mut warnings,
+        );
+        meta.attachment_sources = parse_attachment_sources(name, ui, &mut warnings);
     }
+    emit_manifest_warnings(warnings);
     Ok(meta)
 }
 
@@ -332,6 +916,18 @@ pub(super) fn ingest_embedded_plugin_packs(
             continue;
         }
         if files.is_empty() {
+            if let Some(toml_txt) = raw_toml {
+                let meta = parse_ring1_pack_meta(name, toml_txt, &files)
+                    .map_err(StaticUiHostError::InvalidAsset)?;
+                if !meta.attachment_sources.is_empty() {
+                    if let Some(sha) = meta.toml_sha256 {
+                        state.manifest_only_toml_sha256.insert(name.to_string(), sha);
+                    }
+                    state
+                        .manifest_only_attachment_sources
+                        .insert(name.to_string(), meta.attachment_sources);
+                }
+            }
             continue;
         }
         let sha16 = compute_pack_tree_sha16(&files);
@@ -533,6 +1129,213 @@ fn is_disallowed_sandboxed_capability(cap: &str) -> bool {
         || cap == UI_CAPABILITY_MICROPHONE
 }
 
+fn validate_page_urls_and_aux_views(
+    pobj: &serde_json::Map<String, serde_json::Value>,
+    pfx: &str,
+    ctx: &str,
+    sandboxed: bool,
+) -> Result<(), String> {
+    for url_key in ["frameUrl", "detailFrameUrl"] {
+        if let Some(val) = pobj.get(url_key).filter(|v| !v.is_null()) {
+            let s = val
+                .as_str()
+                .ok_or_else(|| format!("{ctx} page.{url_key} must be a string"))?;
+            validate_confined_plugin_url(s, pfx, &format!("{ctx} page.{url_key}"))?;
+        }
+    }
+    let Some(aux_val) = pobj.get("auxViews").filter(|v| !v.is_null()) else {
+        return Ok(());
+    };
+    let aux_arr = aux_val
+        .as_array()
+        .ok_or_else(|| format!("{ctx} page.auxViews must be an array"))?;
+    for aux in aux_arr {
+        let aobj = aux
+            .as_object()
+            .ok_or_else(|| format!("{ctx} page.auxViews entry must be a JSON object"))?;
+        let has_spec = aobj.get("specRef").is_some_and(|v| !v.is_null())
+            || aobj.get("specUrl").is_some_and(|v| !v.is_null());
+        if let Some(p_val) = aobj.get("paradigm").filter(|v| !v.is_null()) {
+            let paradigm = p_val
+                .as_str()
+                .ok_or_else(|| format!("{ctx} page.auxViews.paradigm must be a string"))?;
+            if sandboxed
+                && paradigm != MvpPageAuxParadigm::ImpViewV1.as_str()
+                && paradigm != MvpPageAuxParadigm::ImpDocV1.as_str()
+            {
+                return Err(format!(
+                    "{ctx} page.auxViews cannot declare paradigm '{paradigm}'"
+                ));
+            }
+        } else if sandboxed && !has_spec && aobj.get("block").is_some_and(|v| !v.is_null()) {
+            return Err(format!(
+                "{ctx} page.auxViews cannot implicitly use paradigm '{PARADIGM_MODULE_V1}'"
+            ));
+        }
+        if let Some(sr_val) = aobj.get("specRef").filter(|v| !v.is_null()) {
+            let sr = sr_val
+                .as_str()
+                .ok_or_else(|| format!("{ctx} page.auxViews.specRef must be a string"))?;
+            validate_aux_spec_ref_path(sr, "page.auxViews.specRef")
+                .map_err(|e| format!("{ctx} {e}"))?;
+        }
+        if let Some(su_val) = aobj.get("specUrl").filter(|v| !v.is_null()) {
+            let su = su_val
+                .as_str()
+                .ok_or_else(|| format!("{ctx} page.auxViews.specUrl must be a string"))?;
+            validate_confined_plugin_url(su, pfx, &format!("{ctx} page.auxViews.specUrl"))?;
+        }
+        if sandboxed {
+            if let Some(caps_val) = aobj.get("capabilities").filter(|v| !v.is_null()) {
+                let caps = caps_val
+                    .as_array()
+                    .ok_or_else(|| format!("{ctx} page.auxViews.capabilities must be an array"))?;
+                for c in caps {
+                    let cs = c.as_str().ok_or_else(|| {
+                        format!("{ctx} page.auxViews.capabilities items must be strings")
+                    })?;
+                    if is_disallowed_sandboxed_capability(cs)
+                        || !is_read_only_aux_capability(cs, true)
+                    {
+                        return Err(format!(
+                            "{ctx} page.auxViews cannot claim capability '{cs}'"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_sandboxed_when_expr(
+    name: &str,
+    cmd: &str,
+    field: &str,
+    raw: &str,
+    own_pages: &BTreeSet<String>,
+    own_blocks: &BTreeSet<String>,
+) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "sandboxed package '{name}' shortcut '{cmd}' must provide non-empty '{field}'"
+        ));
+    }
+    let ast = parse_when(trimmed).map_err(|e| {
+        format!("sandboxed package '{name}' shortcut '{cmd}' invalid '{field}': {e}")
+    })?;
+    validate_when_namespace(name, &ast).map_err(|e| {
+        format!("sandboxed package '{name}' shortcut '{cmd}' invalid '{field}': {e}")
+    })?;
+    if !when_entails_own_scope(trimmed, own_pages, own_blocks) {
+        return Err(format!(
+            "sandboxed package '{name}' shortcut '{cmd}' must scope '{field}' to an owned view.id or pane.kind"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_sandboxed_shortcuts(
+    name: &str,
+    arr: &[serde_json::Value],
+    own_pages: &BTreeSet<String>,
+    own_blocks: &BTreeSet<String>,
+) -> Result<(), String> {
+    if arr.len() > MAX_SHORTCUTS_PER_PLUGIN {
+        return Err(format!(
+            "sandboxed package '{name}' declares {} shortcuts (max {MAX_SHORTCUTS_PER_PLUGIN})",
+            arr.len()
+        ));
+    }
+    for sc in arr {
+        let scobj = sc.as_object().ok_or("shortcut entry must be a JSON object")?;
+        let cmd = scobj
+            .get("command")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("sandboxed package '{name}' shortcut missing command"))?;
+        validate_owned_command_id(name, cmd).map_err(|(_, msg)| {
+            format!("sandboxed package '{name}' shortcut {msg}")
+        })?;
+        let raw_chord = scobj
+            .get("chord")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("sandboxed package '{name}' shortcut '{cmd}' missing string chord"))?;
+        let when = scobj
+            .get("when")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("sandboxed package '{name}' shortcut '{cmd}' missing string when"))?;
+        validate_sandboxed_when_expr(name, cmd, "when", when, own_pages, own_blocks)?;
+        let eff_when = match scobj.get("effectiveWhen").filter(|v| !v.is_null()) {
+            None => None,
+            Some(val) => {
+                let s = val.as_str().ok_or_else(|| {
+                    format!(
+                        "sandboxed package '{name}' shortcut '{cmd}' effectiveWhen must be a string"
+                    )
+                })?;
+                validate_sandboxed_when_expr(
+                    name,
+                    cmd,
+                    "effectiveWhen",
+                    s,
+                    own_pages,
+                    own_blocks,
+                )?;
+                Some(s.trim())
+            }
+        };
+        let door = match scobj.get("door").filter(|v| !v.is_null()) {
+            None => None,
+            Some(val) => {
+                let s = val.as_str().ok_or_else(|| {
+                    format!("sandboxed package '{name}' shortcut '{cmd}' door must be a string")
+                })?;
+                Some(ShortcutDoor::parse(s).ok_or_else(|| {
+                    format!("sandboxed package '{name}' shortcut '{cmd}' has invalid door '{s}'")
+                })?)
+            }
+        };
+        let platform = match scobj.get("platform").filter(|v| !v.is_null()) {
+            None => ShortcutPlatform::All,
+            Some(val) => serde_json::from_value::<ShortcutPlatform>(val.clone()).map_err(|_| {
+                format!("sandboxed package '{name}' shortcut '{cmd}' has invalid platform")
+            })?,
+        };
+        if let Some(args_val) = scobj.get("args").filter(|v| !v.is_null()) {
+            validate_shortcut_args(args_val).map_err(|e| {
+                format!("sandboxed package '{name}' shortcut '{cmd}' invalid args: {e}")
+            })?;
+        }
+        if !raw_chord.is_empty() {
+            let canon = parse_canonical_chord(raw_chord).map_err(|e| {
+                format!("sandboxed package '{name}' shortcut '{cmd}' invalid chord: {e}")
+            })?;
+            let resolved_when = eff_when.unwrap_or_else(|| when.trim());
+            for check_when in [when.trim(), resolved_when] {
+                if let Some(sp) = find_sacred_platform(&canon, check_when, platform.platforms())
+                    .map_err(|e| {
+                        format!(
+                            "sandboxed package '{name}' shortcut '{cmd}' invalid chord/when: {e}"
+                        )
+                    })?
+                {
+                    return Err(format!(
+                        "sandboxed package '{name}' shortcut '{cmd}' chord '{canon}' is sacred on {}",
+                        sp.as_str()
+                    ));
+                }
+            }
+            if is_bare_single_stroke_chord(&canon) && door == Some(ShortcutDoor::OneWay) {
+                return Err(format!(
+                    "sandboxed package '{name}' shortcut '{cmd}' cannot bind bare chord '{canon}' to one-way command"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn validate_mvp_plugins_manifest(
     raw: &[u8],
     embedded_ring1: &BTreeSet<(String, String)>,
@@ -566,6 +1369,46 @@ pub(super) fn validate_mvp_plugins_manifest(
                 return Err("forbidden disabled plugin name".into());
             }
             out.disabled.insert(s.to_string());
+        }
+    }
+
+    let mut first_party_page_ids: BTreeSet<String> = BTreeSet::new();
+    let mut sandboxed_page_owners: BTreeMap<String, String> = BTreeMap::new();
+    for entry in enabled_arr {
+        let Some(obj) = entry.as_object() else { continue };
+        let is_fp = obj.get("trust").and_then(|v| v.as_str()) == Some("first-party")
+            || obj
+                .get("ring")
+                .and_then(|v| v.as_str())
+                .and_then(|r| parse_trust_ring_str(r).ok())
+                .is_some_and(TrustRing::is_first_party_plugin);
+        let Some(pages) = obj.get("pages").and_then(|v| v.as_array()) else { continue };
+        if is_fp {
+            for p in pages {
+                if let Some(id) = p.get("id").and_then(|v| v.as_str()) {
+                    first_party_page_ids.insert(id.to_string());
+                }
+                if let Some(aliases) = p.get("aliases").and_then(|v| v.as_array()) {
+                    for al in aliases {
+                        if let Some(aid) = al.get("id").and_then(|v| v.as_str()) {
+                            first_party_page_ids.insert(aid.to_string());
+                        }
+                    }
+                }
+            }
+        } else if let Some(owner) = obj.get("name").and_then(|v| v.as_str()) {
+            for p in pages {
+                if let Some(id) = p.get("id").and_then(|v| v.as_str()) {
+                    sandboxed_page_owners
+                        .entry(id.to_string())
+                        .and_modify(|cur| {
+                            if owner < cur.as_str() {
+                                *cur = owner.to_string();
+                            }
+                        })
+                        .or_insert_with(|| owner.to_string());
+                }
+            }
         }
     }
 
@@ -644,6 +1487,18 @@ pub(super) fn validate_mvp_plugins_manifest(
                         validate_confined_plugin_url(s, &pfx, &format!("plugin '{name}'.styleUrls"))?;
                     }
                 }
+                if let Some(pages) = obj.get("pages").filter(|v| !v.is_null()) {
+                    let arr = pages
+                        .as_array()
+                        .ok_or_else(|| format!("plugin '{name}'.pages must be an array"))?;
+                    let ctx = format!("plugin '{name}'");
+                    for p in arr {
+                        let pobj = p
+                            .as_object()
+                            .ok_or_else(|| format!("{ctx} page entry must be a JSON object"))?;
+                        validate_page_urls_and_aux_views(pobj, &pfx, &ctx, false)?;
+                    }
+                }
             }
         } else {
             if trust != "sandboxed" {
@@ -688,25 +1543,66 @@ pub(super) fn validate_mvp_plugins_manifest(
                     ));
                 }
             }
+            let mut own_page_ids: BTreeSet<String> = BTreeSet::new();
             if let Some(pages) = obj.get("pages").filter(|v| !v.is_null()) {
                 let arr = pages.as_array().ok_or("pages must be an array")?;
+                let pfx = prefix_base_path(base_path, &format!("/plugin-assets/{name}/{sha16}/"));
+                let ctx = format!("sandboxed package '{name}'");
                 for p in arr {
                     let pobj = p.as_object().ok_or("page entry must be a JSON object")?;
                     let mode = pobj
                         .get("mode")
                         .and_then(|v| v.as_str())
-                        .ok_or_else(|| format!("sandboxed package '{name}' page missing string mode"))?;
+                        .ok_or_else(|| format!("{ctx} page missing string mode"))?;
                     if mode != "frame" {
-                        return Err(format!(
-                            "sandboxed package '{name}' cannot publish mode='{mode}' pages"
-                        ));
+                        return Err(format!("{ctx} cannot publish mode='{mode}' pages"));
                     }
                     if tainted || ring == TrustRing::Ring3b {
                         return Err(format!(
                             "tainted/ring3b package '{name}' cannot publish mode='frame' pages"
                         ));
                     }
+                    if let Some(id_val) = pobj.get("id").filter(|v| !v.is_null()) {
+                        let id = id_val
+                            .as_str()
+                            .ok_or_else(|| format!("{ctx} page.id must be a string"))?;
+                        if !is_valid_page_id(id)
+                            || is_proto_segment(id)
+                            || SHELL_RESERVED_PAGE_IDS.contains(&id)
+                            || first_party_page_ids.contains(id)
+                        {
+                            return Err(format!(
+                                "{ctx} cannot claim reserved, invalid, or first-party page id '{id}'"
+                            ));
+                        }
+                        if sandboxed_page_owners.get(id).is_some_and(|owner| owner == name) {
+                            own_page_ids.insert(id.to_string());
+                        }
+                    }
+                    validate_page_urls_and_aux_views(pobj, &pfx, &ctx, true)?;
                 }
+            }
+            if let Some(shortcuts) = obj.get("shortcuts").filter(|v| !v.is_null()) {
+                let arr = shortcuts.as_array().ok_or("shortcuts must be an array")?;
+                if !arr.is_empty() && (tainted || ring == TrustRing::Ring3b) {
+                    return Err(format!(
+                        "tainted/ring3b package '{name}' cannot publish shortcuts"
+                    ));
+                }
+                let kind_prefix = format!("{}.", plugin_block_prefix(name));
+                let mut own_block_kinds: BTreeSet<String> = BTreeSet::new();
+                if let Some(bs) = obj.get("blocks").and_then(|v| v.as_array()) {
+                    for b in bs {
+                        if let Some(kind) = b
+                            .get("kind")
+                            .and_then(|v| v.as_str())
+                            .filter(|k| k.starts_with(&kind_prefix) && k.len() > kind_prefix.len())
+                        {
+                            own_block_kinds.insert(kind.to_string());
+                        }
+                    }
+                }
+                validate_sandboxed_shortcuts(name, arr, &own_page_ids, &own_block_kinds)?;
             }
             if let Some(blocks) = obj.get("blocks").filter(|v| !v.is_null()) {
                 let arr = blocks.as_array().ok_or("blocks must be an array")?;
@@ -787,67 +1683,244 @@ pub(super) fn validate_mvp_plugins_manifest(
     Ok(out)
 }
 
-fn render_mvp_plugins_json(
-    ui_version: &str,
-    hash: &str,
-    base_path: &str,
+struct RenderMvpPluginsCtx<'a> {
+    ui_version: &'a str,
+    hash: &'a str,
+    base_path: &'a str,
     ui_assets: Vec<String>,
+    extra_attachment_sources: &'a BTreeMap<String, Vec<AttachmentSourceDescriptor>>,
+    disabled_set: &'a BTreeSet<String>,
+    rejected_set: &'a BTreeSet<String>,
+    feedback_channel: Option<&'a str>,
+    user_name: Option<&'a str>,
+}
+
+fn render_mvp_plugins_json(
+    ctx: RenderMvpPluginsCtx<'_>,
     plugins: impl IntoIterator<Item = (String, String, Vec<String>, Option<EmbeddedRing1PackMeta>)>,
-    disabled_set: &BTreeSet<String>,
 ) -> Bytes {
+    let RenderMvpPluginsCtx {
+        ui_version,
+        hash,
+        base_path,
+        ui_assets,
+        extra_attachment_sources,
+        disabled_set,
+        rejected_set,
+        feedback_channel,
+        user_name,
+    } = ctx;
+    let is_inactive = |plugin: &str| disabled_set.contains(plugin) || rejected_set.contains(plugin);
+    let is_inactive_command = |cmd: &str| {
+        cmd.split_once('.').is_some_and(|(prefix, _)| {
+            disabled_set
+                .iter()
+                .chain(rejected_set.iter())
+                .any(|plugin| plugin_owns_prefix(plugin, prefix))
+        })
+    };
     let default_omnibox = MvpPluginOmniboxManifest::default();
-    let enabled: Vec<serde_json::Value> = plugins
-        .into_iter()
-        .map(|(name, sha16, mut files, meta)| {
-            files.sort();
-            let pbase = prefix_base_path(base_path, &format!("/plugin-assets/{name}/{sha16}"));
-            let find =
-                |sfx: &str| files.iter().find(|f| f.as_str() == sfx).map(|f| format!("{pbase}/{f}"));
-            let style_urls: Vec<String> = match meta.as_ref().and_then(|m| m.style_rels.as_ref()) {
-                Some(styles) => styles.iter().filter_map(|s| find(s)).collect(),
-                None => files
-                    .iter()
-                    .filter(|f| f.ends_with(".css"))
-                    .map(|f| format!("{pbase}/{f}"))
-                    .collect(),
-            };
-            let omnibox = meta.as_ref().map_or(&default_omnibox, |m| &m.omnibox);
-            let blocks =
-                meta.as_ref().map_or_else(|| serde_json::json!([]), |m| serde_json::json!(m.blocks));
-            let mut obj = serde_json::Map::from_iter([
-                ("name".into(), serde_json::json!(name)),
-                ("sha16".into(), serde_json::json!(sha16)),
-                ("trust".into(), serde_json::json!("first-party")),
-                ("ring".into(), serde_json::json!("ring1a")),
-                ("styleUrls".into(), serde_json::json!(style_urls)),
-                (
-                    "assetUrls".into(),
-                    serde_json::json!(files.iter().map(|f| format!("{pbase}/{f}")).collect::<Vec<_>>()),
-                ),
-                ("omnibox".into(), serde_json::json!(omnibox)),
-                ("blocks".into(), blocks),
-            ]);
-            if let Some(u) = meta
-                .as_ref()
+    struct PreparedPlugin {
+        name: String,
+        sha16: String,
+        files: Vec<String>,
+        pbase: String,
+        meta: Option<EmbeddedRing1PackMeta>,
+        entry_url: Option<String>,
+        boot_url: Option<String>,
+        layout_url: Option<String>,
+    }
+
+    let mut prepared: Vec<PreparedPlugin> = Vec::new();
+    for (name, sha16, mut files, meta) in plugins {
+        if is_inactive(&name) {
+            continue;
+        }
+        files.sort();
+        let pbase = prefix_base_path(base_path, &format!("/plugin-assets/{name}/{sha16}"));
+        let find =
+            |sfx: &str| files.iter().find(|f| f.as_str() == sfx).map(|f| format!("{pbase}/{f}"));
+        let entry_url = if meta.as_ref().is_some_and(|m| m.frame_only) {
+            None
+        } else {
+            meta.as_ref()
                 .and_then(|m| m.entry_rel.as_deref())
                 .and_then(find)
                 .or_else(|| find("ui/dist/index.js"))
                 .or_else(|| find("ui/entry.js"))
                 .or_else(|| find("ui/mod.js"))
+        };
+        let boot_url = meta
+            .as_ref()
+            .and_then(|m| m.boot_rel.as_deref())
+            .and_then(find)
+            .or_else(|| find("ui/dist/boot.js"))
+            .or_else(|| find("ui/boot.js"));
+        let layout_url = meta
+            .as_ref()
+            .and_then(|m| m.layout_rel.as_deref())
+            .and_then(find)
+            .or_else(|| find("ui/layouts/default.layout.json"));
+        prepared.push(PreparedPlugin {
+            name,
+            sha16,
+            files,
+            pbase,
+            meta,
+            entry_url,
+            boot_url,
+            layout_url,
+        });
+    }
+
+    let mut warnings = Vec::new();
+    let mut page_sets: Vec<(String, bool, Vec<MvpPluginPageDecl>)> = prepared
+        .iter()
+        .map(|p| {
+            let ui_shell = p.meta.as_ref().is_some_and(|m| m.ui_shell);
+            let pages = p.meta.as_ref().map_or_else(Vec::new, |m| {
+                bind_pages_to_files(
+                    &p.name,
+                    &m.pages,
+                    &p.pbase,
+                    p.entry_url.is_some(),
+                    &p.files,
+                    &mut warnings,
+                )
+            });
+            (p.name.clone(), ui_shell, pages)
+        })
+        .collect();
+    resolve_page_collisions(&mut page_sets, &mut warnings);
+
+    let mut shortcut_sets: Vec<PluginShortcutSet> = prepared
+        .iter()
+        .map(|p| PluginShortcutSet {
+            plugin: p.name.clone(),
+            first_party: true,
+            ui_shell: p.meta.as_ref().is_some_and(|m| m.ui_shell),
+            shortcuts: p.meta.as_ref().map_or_else(Vec::new, |m| m.shortcuts.clone()),
+        })
+        .collect();
+    for diag in resolve_plugin_shortcut_sets(&mut shortcut_sets) {
+        let loser = diag.plugin.as_deref().unwrap_or("");
+        let chord = diag.chord.as_deref().unwrap_or("");
+        let cmd = diag.command.as_deref().unwrap_or("");
+        let winner = diag.existing_plugin.as_deref().unwrap_or("");
+        warnings.push(format!(
+            "[impromptu-ui] warning: plugin '{loser}' [[ui.shortcuts]] chord '{chord}' for '{cmd}' ignored (owned by '{winner}'): {}",
+            diag.code.as_str()
+        ));
+    }
+    emit_manifest_warnings(warnings);
+
+    let mut att_by_key: BTreeMap<String, AttachmentSourceDescriptor> = BTreeMap::new();
+    for p in &prepared {
+        if let Some(meta) = p.meta.as_ref() {
+            for src in &meta.attachment_sources {
+                if !is_inactive(&src.plugin)
+                    && src.group.as_deref().is_none_or(|g| !is_inactive(g))
+                {
+                    att_by_key.entry(src.key.clone()).or_insert_with(|| src.clone());
+                }
+            }
+        }
+    }
+    for (plugin, sources) in extra_attachment_sources {
+        if is_inactive(plugin) {
+            continue;
+        }
+        for src in sources {
+            if !is_inactive(&src.plugin) && src.group.as_deref().is_none_or(|g| !is_inactive(g)) {
+                att_by_key.entry(src.key.clone()).or_insert_with(|| src.clone());
+            }
+        }
+    }
+    let mut attachment_sources: Vec<AttachmentSourceDescriptor> = att_by_key.into_values().collect();
+    attachment_sources.sort_by(|a, b| {
+        a.order
+            .cmp(&b.order)
+            .then_with(|| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()))
+            .then_with(|| a.plugin.cmp(&b.plugin))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let enabled: Vec<serde_json::Value> = prepared
+        .into_iter()
+        .zip(page_sets)
+        .zip(shortcut_sets)
+        .map(|((p, (_, _, pages)), sc_set)| {
+            let shortcuts = sc_set.shortcuts;
+            let find = |sfx: &str| {
+                p.files
+                    .iter()
+                    .find(|f| f.as_str() == sfx)
+                    .map(|f| format!("{}/{f}", p.pbase))
+            };
+            let style_urls: Vec<String> = match p.meta.as_ref().and_then(|m| m.style_rels.as_ref())
             {
+                Some(styles) => styles.iter().filter_map(|s| find(s)).collect(),
+                None => p
+                    .files
+                    .iter()
+                    .filter(|f| f.ends_with(".css"))
+                    .map(|f| format!("{}/{f}", p.pbase))
+                    .collect(),
+            };
+            let omnibox = p.meta.as_ref().map_or(&default_omnibox, |m| &m.omnibox);
+            let blocks = p
+                .meta
+                .as_ref()
+                .map_or_else(|| serde_json::json!([]), |m| serde_json::json!(m.blocks));
+            let mut obj = serde_json::Map::from_iter([
+                ("name".into(), serde_json::json!(p.name)),
+                ("sha16".into(), serde_json::json!(p.sha16)),
+                ("trust".into(), serde_json::json!("first-party")),
+                ("ring".into(), serde_json::json!("ring1a")),
+                ("styleUrls".into(), serde_json::json!(style_urls)),
+                (
+                    "assetUrls".into(),
+                    serde_json::json!(p
+                        .files
+                        .iter()
+                        .map(|f| format!("{}/{f}", p.pbase))
+                        .collect::<Vec<_>>()),
+                ),
+                ("omnibox".into(), serde_json::json!(omnibox)),
+                ("blocks".into(), blocks),
+            ]);
+            if let Some(u) = p.entry_url {
                 obj.insert("entryUrl".into(), serde_json::json!(u));
             }
-            if let Some(u) = meta
-                .as_ref()
-                .and_then(|m| m.boot_rel.as_deref())
-                .and_then(find)
-                .or_else(|| find("ui/dist/boot.js"))
-                .or_else(|| find("ui/boot.js"))
-            {
+            if let Some(u) = p.boot_url {
                 obj.insert("bootUrl".into(), serde_json::json!(u));
             }
-            if let Some(caps) =
-                meta.as_ref().map(|m| m.capabilities.as_slice()).filter(|c| !c.is_empty())
+            if let Some(u) = p.layout_url {
+                obj.insert("layoutUrl".into(), serde_json::json!(u));
+            }
+            if let Some(layouts) = p.meta.as_ref().map(|m| m.layouts.as_slice()).filter(|l| !l.is_empty()) {
+                let active_layouts: Vec<&MvpPluginLayoutDecl> = layouts
+                    .iter()
+                    .filter(|l| {
+                        l.requires_plugin.as_deref().is_none_or(|req| !is_inactive(req))
+                            && l.command.as_deref().is_none_or(|cmd| !is_inactive_command(cmd))
+                    })
+                    .collect();
+                if !active_layouts.is_empty() {
+                    obj.insert("layouts".into(), serde_json::json!(active_layouts));
+                }
+            }
+            if !pages.is_empty() {
+                obj.insert("pages".into(), serde_json::json!(pages));
+            }
+            if !shortcuts.is_empty() {
+                obj.insert("shortcuts".into(), serde_json::json!(shortcuts));
+            }
+            if let Some(caps) = p
+                .meta
+                .as_ref()
+                .map(|m| m.capabilities.as_slice())
+                .filter(|c| !c.is_empty())
             {
                 obj.insert("capabilities".into(), serde_json::json!(caps));
             }
@@ -855,20 +1928,26 @@ fn render_mvp_plugins_json(
         })
         .collect();
     let disabled: Vec<&str> = disabled_set.iter().map(String::as_str).collect();
-    Bytes::from(
-        serde_json::json!({
-            "enabled": enabled,
-            "disabled": disabled,
-            "attachmentSources": [],
-            "ui_version": ui_version,
-            "asset_manifest_hash": hash,
-            "shell_url": prefix_base_path(base_path, "/shell.html"),
-            "ui_assets": ui_assets,
-            "auth_required": false,
-            "feedback_destination": false
-        })
-        .to_string(),
-    )
+    let mut payload = serde_json::json!({
+        "enabled": enabled,
+        "disabled": disabled,
+        "attachmentSources": attachment_sources,
+        "ui_version": ui_version,
+        "asset_manifest_hash": hash,
+        "shell_url": prefix_base_path(base_path, "/shell.html"),
+        "ui_assets": ui_assets,
+        "auth_required": false,
+        "feedback_destination": feedback_channel.is_some()
+    });
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(ch) = feedback_channel {
+            obj.insert("feedback_channel".into(), serde_json::json!(ch));
+        }
+        if let Some(un) = user_name {
+            obj.insert("user_name".into(), serde_json::json!(un));
+        }
+    }
+    Bytes::from(payload.to_string())
 }
 
 pub(super) fn build_mvp_plugins_json(
@@ -877,6 +1956,8 @@ pub(super) fn build_mvp_plugins_json(
     base_path: &str,
     embedded: &HashMap<String, (Bytes, HeaderValue)>,
     pack_state: &EmbeddedPackState,
+    feedback_channel: Option<&str>,
+    user_name: Option<&str>,
 ) -> Bytes {
     let (mut plugins, mut ui_assets, apfx) = (
         BTreeMap::<(String, String), Vec<String>>::new(),
@@ -904,13 +1985,20 @@ pub(super) fn build_mvp_plugins_json(
         let meta = pack_state.metas.get(&(name.clone(), sha16.clone())).cloned();
         (name, sha16, files, meta)
     });
+    let no_rejected = BTreeSet::new();
     render_mvp_plugins_json(
-        ui_version,
-        hash,
-        base_path,
-        ui_assets.into_iter().collect(),
+        RenderMvpPluginsCtx {
+            ui_version,
+            hash,
+            base_path,
+            ui_assets: ui_assets.into_iter().collect(),
+            extra_attachment_sources: &pack_state.manifest_only_attachment_sources,
+            disabled_set: &pack_state.disabled,
+            rejected_set: &no_rejected,
+            feedback_channel,
+            user_name,
+        },
         items,
-        &pack_state.disabled,
     )
 }
 
@@ -1087,6 +2175,7 @@ pub(super) struct OverlaidPluginPack {
     base_sha16: String,
     all_files: BTreeSet<String>,
     disk_files: HashMap<String, OverlayFileRef>,
+    overlaid_meta: Option<EmbeddedRing1PackMeta>,
 }
 
 pub(super) struct OverlaySnapshot {
@@ -1147,6 +2236,8 @@ pub(super) struct OverlayState {
     base_ui_version: String,
     base_manifest_hash: String,
     default_store: Option<String>,
+    feedback_channel: Option<String>,
+    user_name: Option<String>,
     pack_state: EmbeddedPackState,
     base_ui_assets: BTreeMap<String, AssetManifestEntry>,
     base_packs: BTreeMap<(String, String), BTreeMap<String, (String, usize)>>,
@@ -1202,16 +2293,29 @@ pub(super) fn validate_overlay_config(
     Ok(ValidatedOverlayConfig { root, plugin_subdirs })
 }
 
+pub(super) struct OverlayBaseMeta<'a> {
+    pub(super) ui_version: &'a str,
+    pub(super) manifest_hash: &'a str,
+    pub(super) default_store: Option<String>,
+    pub(super) feedback_channel: Option<String>,
+    pub(super) user_name: Option<String>,
+}
+
 impl OverlayState {
     pub(super) fn new(
         cfg: ValidatedOverlayConfig,
-        base_ui_version: &str,
-        base_manifest_hash: &str,
-        default_store: Option<String>,
+        meta: OverlayBaseMeta<'_>,
         pack_state: &EmbeddedPackState,
         manifest_assets: &BTreeMap<String, AssetManifestEntry>,
         embedded: &HashMap<String, (Bytes, HeaderValue)>,
     ) -> Self {
+        let OverlayBaseMeta {
+            ui_version: base_ui_version,
+            manifest_hash: base_manifest_hash,
+            default_store,
+            feedback_channel,
+            user_name,
+        } = meta;
         // Seed `base_ui_assets` with both `manifest.assets` and every embedded
         // `assets/{base_manifest_hash}/*` file (including frame-excluded assets such as
         // `ui/shell_boot.js`, `ui/shell/*`, `ui/core/host/*`, `ui/core/sw.js`, and ESM chunks)
@@ -1283,6 +2387,8 @@ impl OverlayState {
             base_ui_version: base_ui_version.to_string(),
             base_manifest_hash: base_manifest_hash.to_string(),
             default_store,
+            feedback_channel,
+            user_name,
             pack_state: pack_state.clone(),
             base_ui_assets,
             base_packs,
@@ -1529,19 +2635,20 @@ fn compute_pack_digest_sha16(files: &BTreeMap<String, (String, usize)>) -> Strin
 }
 
 fn build_overlay_mvp_plugins_json(
-    state: &HostState,
+    base_path: &str,
     ov_state: &OverlayState,
-    ui_version: &str,
-    hash: &str,
     manifest: &AssetManifest,
     overlaid: &HashMap<String, OverlaidPluginPack>,
+    overlaid_manifest_att: &BTreeMap<String, Vec<AttachmentSourceDescriptor>>,
     rejected: &BTreeSet<String>,
 ) -> (Bytes, HeaderValue) {
+    let hash = manifest.asset_manifest_hash.as_str();
+    let ui_version = manifest.ui_version.as_str();
     let mut ui_assets: Vec<String> = manifest
         .assets
         .keys()
         .filter(|k| strict_asset_mime(k).is_some())
-        .map(|k| prefix_base_path(&state.base_path, &format!("/assets/{hash}/{k}")))
+        .map(|k| prefix_base_path(base_path, &format!("/assets/{hash}/{k}")))
         .collect();
     ui_assets.sort();
 
@@ -1551,26 +2658,44 @@ fn build_overlay_mvp_plugins_json(
         if rejected.contains(name) || ov_state.pack_state.disabled.contains(name) {
             continue;
         }
-        let meta = ov_state.pack_state.metas.get(&(name.clone(), base_sha.clone())).cloned();
+        let base_meta = ov_state.pack_state.metas.get(&(name.clone(), base_sha.clone())).cloned();
         if let Some(pack) = overlaid.get(name).filter(|p| p.base_sha16 == *base_sha) {
+            let meta = pack.overlaid_meta.clone().or(base_meta);
             plugins.insert(
                 (name.clone(), pack.sha16.clone()),
                 (pack.all_files.iter().cloned().collect(), meta),
             );
         } else {
-            plugins.insert((name.clone(), base_sha.clone()), (base_files.keys().cloned().collect(), meta));
+            plugins.insert(
+                (name.clone(), base_sha.clone()),
+                (base_files.keys().cloned().collect(), base_meta),
+            );
         }
+    }
+    let mut manifest_att = BTreeMap::new();
+    for (plugin, sources) in &ov_state.pack_state.manifest_only_attachment_sources {
+        if rejected.contains(plugin) || ov_state.pack_state.disabled.contains(plugin) {
+            continue;
+        }
+        let eff = overlaid_manifest_att.get(plugin).unwrap_or(sources);
+        manifest_att.insert(plugin.clone(), eff.clone());
     }
     let items = plugins
         .into_iter()
         .map(|((name, sha16), (files, meta))| (name, sha16, files, meta));
     let raw = render_mvp_plugins_json(
-        ui_version,
-        hash,
-        &state.base_path,
-        ui_assets,
+        RenderMvpPluginsCtx {
+            ui_version,
+            hash,
+            base_path,
+            ui_assets,
+            extra_attachment_sources: &manifest_att,
+            disabled_set: &ov_state.pack_state.disabled,
+            rejected_set: rejected,
+            feedback_channel: ov_state.feedback_channel.as_deref(),
+            user_name: ov_state.user_name.as_deref(),
+        },
         items,
-        &ov_state.pack_state.disabled,
     );
     let etag = weak_etag(&raw).unwrap_or_else(|| HeaderValue::from_static("W/\"0\""));
     (raw, etag)
@@ -1684,16 +2809,18 @@ fn refresh_overlay_sync(state: &HostState, ov: &OverlayState) -> Option<Arc<Over
                 &state.base_path,
                 &state.stores,
                 ov.default_store.as_deref(),
+                ov.feedback_channel.as_deref(),
             );
-            let rejected_plugins: BTreeSet<String> =
+            let mut rejected_plugins: BTreeSet<String> =
                 ov.base_packs.keys().map(|(n, _)| n.clone()).collect();
+            rejected_plugins
+                .extend(ov.pack_state.manifest_only_attachment_sources.keys().cloned());
             let mvp_plugins_json = build_overlay_mvp_plugins_json(
-                state,
+                &state.base_path,
                 ov,
-                &ver,
-                &empty_hash,
                 &mf,
                 &HashMap::new(),
+                &BTreeMap::new(),
                 &rejected_plugins,
             );
             let snap = Arc::new(OverlaySnapshot {
@@ -1855,6 +2982,62 @@ fn refresh_overlay_sync(state: &HostState, ov: &OverlayState) -> Option<Arc<Over
                     }
                 }
 
+                // Also probe direct disk-staged CSS bundle overrides (`ui/{dist/,}bundle.css` and
+                // `ui/{dist/,}components-extra.css`) so pre-bundled overlays stay discoverable,
+                // hashed into `ui_version`, and fail closed on symlinks.
+                let extra_css_logical = format!("ui/{}", UiCssBundleKind::Extra.file_name());
+                let extra_css_file = UiCssBundleKind::Extra.file_name();
+                for (logical, candidates) in [
+                    (
+                        UI_CSS_BUNDLE_LOGICAL,
+                        [&["bundle.css"][..], &["dist", "bundle.css"][..]],
+                    ),
+                    (
+                        extra_css_logical.as_str(),
+                        [&[extra_css_file][..], &["dist", extra_css_file][..]],
+                    ),
+                ] {
+                    let mut hit: Option<FileProbe> = None;
+                    for cand in candidates {
+                        let segs: Vec<String> = cand.iter().map(|s| (*s).to_string()).collect();
+                        match probe_confined_file(&mut cache, &ui_dir, &segs, MAX_UI_ASSET_BYTES) {
+                            FileProbe::Absent => continue,
+                            other => {
+                                hit = Some(other);
+                                break;
+                            }
+                        }
+                    }
+                    match hit {
+                        None | Some(FileProbe::Absent) => {}
+                        Some(FileProbe::Rejected) => {
+                            mf_assets.remove(logical);
+                            rejected_ui_keys.insert(logical.to_string());
+                            manifest_mutated = true;
+                            differs = true;
+                            content_h.update(format!("u-rej:{logical}\n").as_bytes());
+                            ver_h.update(format!("u-rej:{logical}\n").as_bytes());
+                        }
+                        Some(FileProbe::Present { file, len }) => {
+                            content_h
+                                .update(format!("u:{logical}:{}:{len}\n", file.sha256).as_bytes());
+                            let entry = AssetManifestEntry {
+                                sha16: file.sha256[..16].to_string(),
+                                sha256: file.sha256.clone(),
+                                bytes: len,
+                                gzip_bytes: len,
+                                mime: "text/css; charset=utf-8".into(),
+                            };
+                            if mf_assets.get(logical).map(|e| &e.sha256) != Some(&entry.sha256) {
+                                mf_assets.insert(logical.to_string(), entry);
+                                manifest_mutated = true;
+                                differs = true;
+                            }
+                            ui_files.insert(logical.to_string(), file);
+                        }
+                    }
+                }
+
                 let doc_specs: &[(&str, &[&[&str]], u64)] = &[
                     ("index.html", &[&["index.html"]], MAX_UI_ASSET_BYTES),
                     ("shell.html", &[&["shell.html"]], MAX_UI_ASSET_BYTES),
@@ -1937,6 +3120,8 @@ fn refresh_overlay_sync(state: &HostState, ov: &OverlayState) -> Option<Arc<Over
                 for (name, _) in ov.base_packs.keys() {
                     rejected_plugins.insert(name.clone());
                 }
+                rejected_plugins
+                    .extend(ov.pack_state.manifest_only_attachment_sources.keys().cloned());
                 continue;
             }
         };
@@ -1964,12 +3149,12 @@ fn refresh_overlay_sync(state: &HostState, ov: &OverlayState) -> Option<Arc<Over
                     rejected_plugins.insert(name);
                 }
                 ConfinedDir::Present(pdir) => {
-                    let mut has_asset_dir = false;
+                    let mut has_overlay_content = false;
                     let mut bad = false;
                     for asub in ["ui", "assets"] {
                         match std::fs::symlink_metadata(pdir.join(asub)) {
                             Ok(m) if !m.file_type().is_symlink() && m.is_dir() => {
-                                has_asset_dir = true;
+                                has_overlay_content = true;
                             }
                             Err(e) if e.kind() == ErrorKind::NotFound => {}
                             _ => {
@@ -1978,9 +3163,23 @@ fn refresh_overlay_sync(state: &HostState, ov: &OverlayState) -> Option<Arc<Over
                             }
                         }
                     }
+                    let is_known_manifest_plugin = ov.base_packs.keys().any(|(n, _)| n == &name)
+                        || (ov.pack_state.manifest_only_attachment_sources.contains_key(&name)
+                            && !ov.pack_state.disabled.contains(&name));
+                    if !bad && is_known_manifest_plugin {
+                        match std::fs::symlink_metadata(pdir.join("plugin.toml")) {
+                            Ok(m) if !m.file_type().is_symlink() && m.is_file() => {
+                                has_overlay_content = true;
+                            }
+                            Err(e) if e.kind() == ErrorKind::NotFound => {}
+                            _ => {
+                                bad = true;
+                            }
+                        }
+                    }
                     if bad {
                         rejected_plugins.insert(name);
-                    } else if has_asset_dir {
+                    } else if has_overlay_content {
                         plugin_dirs.insert(name, pdir);
                     }
                 }
@@ -1988,9 +3187,13 @@ fn refresh_overlay_sync(state: &HostState, ov: &OverlayState) -> Option<Arc<Over
         }
     }
 
+    let mut overlaid_manifest_att: BTreeMap<String, Vec<AttachmentSourceDescriptor>> =
+        BTreeMap::new();
     let mut overlaid_plugins = HashMap::new();
     let mut all_plugin_names: BTreeSet<String> =
         ov.base_packs.keys().map(|(n, _)| n.clone()).collect();
+    all_plugin_names
+        .extend(ov.pack_state.manifest_only_attachment_sources.keys().cloned());
     all_plugin_names.extend(plugin_dirs.keys().cloned());
     all_plugin_names.extend(rejected_plugins.iter().cloned());
 
@@ -2024,6 +3227,59 @@ fn refresh_overlay_sync(state: &HostState, ov: &OverlayState) -> Option<Arc<Over
                     }
                 }
             }
+            let primary_base = ov
+                .base_packs
+                .iter()
+                .filter(|((n, _), _)| n == &name)
+                .max_by_key(|((n, s), _)| ov.pack_state.metas.contains_key(&(n.clone(), s.clone())));
+            let is_manifest_only = primary_base.is_none()
+                && ov.pack_state.manifest_only_attachment_sources.contains_key(&name)
+                && !ov.pack_state.disabled.contains(&name);
+            let base_toml_sha = if let Some(((_, base_sha), _)) = primary_base {
+                ov.pack_state
+                    .metas
+                    .get(&(name.clone(), base_sha.clone()))
+                    .and_then(|m| m.toml_sha256.as_deref())
+            } else if is_manifest_only {
+                ov.pack_state.manifest_only_toml_sha256.get(&name).map(String::as_str)
+            } else {
+                None
+            };
+            let mut overlaid_toml_sha: Option<String> = None;
+            let mut overlaid_toml_raw: Option<String> = None;
+            if !bad && (primary_base.is_some() || is_manifest_only) {
+                let toml_segs = vec!["plugin.toml".to_string()];
+                match probe_confined_file(&mut cache, pdir, &toml_segs, MAX_DOC_BYTES) {
+                    FileProbe::Absent => {}
+                    FileProbe::Rejected => {
+                        bad = true;
+                    }
+                    FileProbe::Present { file, len } => {
+                        content_h
+                            .update(format!("pt:{name}:{}:{len}\n", file.sha256).as_bytes());
+                        if base_toml_sha != Some(file.sha256.as_str()) {
+                            match read_confined_file_checked(pdir, &["plugin.toml"], MAX_DOC_BYTES) {
+                                Ok(Some(bytes))
+                                    if hex::encode(Sha256::digest(&bytes)) == file.sha256 =>
+                                {
+                                    match String::from_utf8(bytes) {
+                                        Ok(txt) => {
+                                            overlaid_toml_sha = Some(file.sha256);
+                                            overlaid_toml_raw = Some(txt);
+                                        }
+                                        Err(_) => {
+                                            bad = true;
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    bad = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if bad {
                 rejected_plugins.insert(name.clone());
                 differs = true;
@@ -2032,11 +3288,6 @@ fn refresh_overlay_sync(state: &HostState, ov: &OverlayState) -> Option<Arc<Over
                 content_h.update(tag.as_bytes());
                 continue;
             }
-            let primary_base = ov
-                .base_packs
-                .iter()
-                .filter(|((n, _), _)| n == &name)
-                .max_by_key(|((n, s), _)| ov.pack_state.metas.contains_key(&(n.clone(), s.clone())));
             if let Some(((_, base_sha), base_files)) = primary_base {
                 let mut merged = base_files.clone();
                 let mut disk_files = HashMap::new();
@@ -2045,12 +3296,33 @@ fn refresh_overlay_sync(state: &HostState, ov: &OverlayState) -> Option<Arc<Over
                     merged.insert(rel.clone(), (fref.sha256.clone(), len));
                     disk_files.insert(rel, fref);
                 }
+                let overlaid_meta = match overlaid_toml_raw.as_deref() {
+                    Some(raw_toml) => match parse_ring1_pack_meta(&name, raw_toml, &merged) {
+                        Ok(m) => Some(m),
+                        Err(err) => {
+                            eprintln!(
+                                "[impromptu-ui] warning: rejecting overlaid plugin '{name}': {}",
+                                redact_secrets(&err)
+                            );
+                            rejected_plugins.insert(name.clone());
+                            differs = true;
+                            let tag = format!("p-rej:{name}\n");
+                            ver_h.update(tag.as_bytes());
+                            content_h.update(tag.as_bytes());
+                            continue;
+                        }
+                    },
+                    None => None,
+                };
                 let sha16 = compute_pack_digest_sha16(&merged);
-                if sha16 != *base_sha {
+                if sha16 != *base_sha || overlaid_toml_sha.is_some() {
                     differs = true;
                 }
                 ver_h.update(format!("p:{name}:{sha16}\n").as_bytes());
-                if !disk_files.is_empty() {
+                if let Some(tsha) = overlaid_toml_sha {
+                    ver_h.update(format!("pt:{name}:{tsha}\n").as_bytes());
+                }
+                if !disk_files.is_empty() || overlaid_meta.is_some() {
                     overlaid_plugins.insert(
                         name,
                         OverlaidPluginPack {
@@ -2058,8 +3330,33 @@ fn refresh_overlay_sync(state: &HostState, ov: &OverlayState) -> Option<Arc<Over
                             base_sha16: base_sha.clone(),
                             all_files: merged.into_keys().collect(),
                             disk_files,
+                            overlaid_meta,
                         },
                     );
+                }
+            } else if is_manifest_only {
+                if let Some(raw_toml) = overlaid_toml_raw.as_deref() {
+                    let empty_files: BTreeMap<String, ()> = BTreeMap::new();
+                    match parse_ring1_pack_meta(&name, raw_toml, &empty_files) {
+                        Ok(m) => {
+                            differs = true;
+                            if let Some(tsha) = overlaid_toml_sha {
+                                ver_h.update(format!("pt:{name}:{tsha}\n").as_bytes());
+                            }
+                            overlaid_manifest_att.insert(name, m.attachment_sources);
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "[impromptu-ui] warning: rejecting overlaid plugin '{name}': {}",
+                                redact_secrets(&err)
+                            );
+                            rejected_plugins.insert(name.clone());
+                            differs = true;
+                            let tag = format!("p-rej:{name}\n");
+                            ver_h.update(tag.as_bytes());
+                            content_h.update(tag.as_bytes());
+                        }
+                    }
                 }
             } else if !found.is_empty() {
                 let digest_map: BTreeMap<String, (String, usize)> = found
@@ -2138,14 +3435,14 @@ fn refresh_overlay_sync(state: &HostState, ov: &OverlayState) -> Option<Arc<Over
         &state.base_path,
         &state.stores,
         ov.default_store.as_deref(),
+        ov.feedback_channel.as_deref(),
     );
     let mvp_plugins_json = build_overlay_mvp_plugins_json(
-        state,
+        &state.base_path,
         ov,
-        &eff_ui_version,
-        &eff_hash,
         &manifest,
         &overlaid_plugins,
+        &overlaid_manifest_att,
         &rejected_plugins,
     );
     let snap = Arc::new(OverlaySnapshot {

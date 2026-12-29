@@ -951,7 +951,11 @@ pub(crate) mod local_io {
     ];
     const SENSITIVE_ENV_PREFIXES: &[&str] =
         &["OPENAI_", "ANTHROPIC_", "GEMINI_", "AWS_", "CREDENTIAL"];
-    const NON_PASSTHROUGH_ENV_EXACT: &[&str] = &["IMP_STORE_ADMIN_TOKEN", "IMP_STORE_AUTH_TOKEN"];
+    const NON_PASSTHROUGH_ENV_EXACT: &[&str] = &[
+        "IMP_STORE_ADMIN_TOKEN",
+        "IMP_STORE_AUTH_TOKEN",
+        "IMP_STORE_SCOPE_TOKEN",
+    ];
 
     pub(crate) fn should_scrub_env_var(name: &str) -> bool {
         let u = name.trim().to_ascii_uppercase();
@@ -1096,9 +1100,12 @@ pub(crate) mod local_io {
                 "MY_CREDENTIAL_PATH",
                 "IMP_STORE_ADMIN_TOKEN",
                 "imp_store_auth_token",
+                "IMP_STORE_SCOPE_TOKEN",
+                "imp_store_scope_token",
             ] {
                 assert!(should_scrub_env_var(key), "expected scrub for {key}");
             }
+            assert!(NON_PASSTHROUGH_ENV_EXACT.contains(&"IMP_STORE_SCOPE_TOKEN"));
             for key in ["", "   ", "PATH", "HOME", "IMP_CONFIG_PATH", "IMP_STATE_DIR", "KEYRING"] {
                 assert!(!should_scrub_env_var(key), "unexpected scrub for {key}");
             }

@@ -8,7 +8,10 @@ use impromptu_core::state::{
     NodeQuery, Precondition, SqlVal, StoreEvent, StoreRead, StoreReadResult,
     DEFAULT_HUMAN_PRINCIPAL,
 };
-use crate::store_rules::{pure_is_node_visible_for_principal, pure_query_visible_events_page};
+use crate::store_rules::{
+    pure_is_node_visible_for_principal, pure_query_visible_events_page,
+    validate_scoped_metadata_pair,
+};
 use impromptu_core::state::{
     store_members_is_populated, Caller, ColSpec, ColType, EventsPageQuery, ReadAuthorizerHandle,
     StoreBackend, StoreBackendExt, StoreRecord, TableSpec, PERMISSION_DENIED_PREFIX,
@@ -562,13 +565,31 @@ pub struct SideChatDigest {
 ///
 /// Watermark advancement is intentionally NOT performed here; callers MUST invoke
 /// [`advance_agent_chat_watermark`] only after `turn.done` succeeds.
+///
+/// Fails closed if `store` is an in-process scope-bound `Store` (which can hide `default`-scoped
+/// `store:meta`, `store_members`, and `policy:rbac`); pass the unscoped raw backend to
+/// [`build_human_side_chat_digest_with_metadata`] instead.
 pub fn build_human_side_chat_digest(
     store: &dyn StoreBackend,
+    req: &BuildDigestReq,
+) -> Result<SideChatDigest, String> {
+    build_human_side_chat_digest_with_metadata(store, store, None, req)
+}
+
+/// Builds a bounded, ACL-filtered, XML-escaped `<human_side_chat_digest>` block reading events,
+/// messages, and watermarks from `store` (which may be bound to a `ScopeToken` omitting
+/// `"default"`) while evaluating `store:meta`, `store_members`, `policy:rbac`, author roles, and
+/// `authorizer` strictly against the unscoped `metadata_backend`.
+pub fn build_human_side_chat_digest_with_metadata(
+    store: &dyn StoreBackend,
+    metadata_backend: &dyn StoreBackend,
+    authorizer: Option<&ReadAuthorizerHandle>,
     req: &BuildDigestReq,
 ) -> Result<SideChatDigest, String> {
     let agent = req.agent_principal.trim().to_string();
     let scope = req.scope_id.trim().to_string();
     let pk = watermark_pk(&agent, &scope)?;
+    let store_scoped = validate_scoped_metadata_pair(store, metadata_backend, &agent)?;
     let max_messages = req.max_messages.unwrap_or(MAX_DIGEST_MESSAGES).clamp(1, MAX_DIGEST_MESSAGES);
     let max_bytes = req.max_bytes.unwrap_or(MAX_DIGEST_BYTES).clamp(128, MAX_DIGEST_BYTES);
     let lookback_ms = req.lookback_ms.unwrap_or(DEFAULT_FIRST_JOIN_LOOKBACK_MS).max(0);
@@ -589,8 +610,8 @@ pub fn build_human_side_chat_digest(
         ));
     }
 
-    let multi_user = store.is_multi_user()? || store_members_is_populated(store)?;
-    let read_authz: Option<&ReadAuthorizerHandle> = None;
+    let multi_user =
+        metadata_backend.is_multi_user()? || store_members_is_populated(metadata_backend)?;
 
     let sync_meta = store.sync_meta()?;
     let events_floor = sync_meta.events_floor_seq;
@@ -602,8 +623,9 @@ pub fn build_human_side_chat_digest(
     loop {
         let page = pure_query_visible_events_page(
             store,
+            metadata_backend,
             &agent,
-            read_authz,
+            authorizer,
             &EventsPageQuery {
                 since_seq: cursor_seq,
                 max_seq: Some(req.wake_seq),
@@ -688,13 +710,14 @@ pub fn build_human_side_chat_digest(
         if !node_matches_scope(store, &node, &scope) {
             continue;
         }
-        // Strictly filter through the agent's authenticated Store `ReadAuthorizer` session.
+        // Strictly filter through the agent's authenticated Store `ReadAuthorizer` session
+        // against the unscoped metadata backend.
         let visible = pure_is_node_visible_for_principal(
-            store,
+            metadata_backend,
             &agent,
             multi_user,
             &node,
-            read_authz,
+            authorizer,
         )
         .unwrap_or(false);
         if !visible {
@@ -707,6 +730,9 @@ pub fn build_human_side_chat_digest(
     matched.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
     let unread_total = matched.len();
     if unread_total == 0 {
+        if store_scoped {
+            let _ = store.read(StoreRead::HeadSeq)?;
+        }
         return Ok(empty_digest(
             scope,
             req.waking_provenance,
@@ -717,15 +743,20 @@ pub fn build_human_side_chat_digest(
     }
 
     let mut role_cache: BTreeMap<String, DigestMemberRole> = BTreeMap::new();
-    let multi_user = store.is_multi_user()?;
-    let members_populated = store_members_is_populated(store)?;
+    let multi_user = metadata_backend.is_multi_user()?;
+    let members_populated = store_members_is_populated(metadata_backend)?;
 
     let mut resolved_entries = Vec::with_capacity(matched.len());
     for (seq, ts, id, actor, node) in matched {
         let role = if let Some(&cached) = role_cache.get(&actor) {
             cached
         } else {
-            let r = resolve_digest_member_role(store, &actor, multi_user, members_populated)?;
+            let r = resolve_digest_member_role(
+                metadata_backend,
+                &actor,
+                multi_user,
+                members_populated,
+            )?;
             role_cache.insert(actor.clone(), r);
             r
         };
@@ -751,6 +782,9 @@ pub fn build_human_side_chat_digest(
         None => req.waking_provenance,
     };
     let last_digest_msg_id = kept.last().map(|e| e.id.clone());
+    if store_scoped {
+        let _ = store.read(StoreRead::HeadSeq)?;
+    }
 
     Ok(SideChatDigest {
         scope_id: scope,

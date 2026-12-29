@@ -292,7 +292,8 @@ and
     events, declared `plugin.toml` `[[groups]]` contracts checked by
     `ContractGraph` (`packages/services/src/contracts/`), and optional open-ended
     hook conventions paired with a single typed contract (such as
-    `packages/tasks/src/pulse.rs` declared in `packages/tasks/plugin.toml`).
+    `packages/tasks/src/engine/freshness.rs` declared in
+    `packages/tasks/plugin.toml`).
 -   **Accidental hidden coupling (reject and root out):** Two or more plugins or
     layers agreeing on an unchecked string literal, tag prefix, JSON `body` key,
     private `StateFn` key, edge kind, event topic, error-message wording, TOML

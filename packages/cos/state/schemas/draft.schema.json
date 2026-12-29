@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CosDraft",
+  "description": "Staged outbound action awaiting human approval (cos.draft, schema:cos.draft@1).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "approver_principal",
+    "created_at_ms",
+    "execution_door",
+    "hwm_trust_class",
+    "loop_run_id",
+    "payload",
+    "payload_sha256",
+    "preview_summary",
+    "scope_id",
+    "stage_policy",
+    "target_tool"
+  ],
+  "properties": {
+    "approval_decision": {
+      "anyOf": [
+        {
+          "type": "string",
+          "enum": ["approved", "rejected", "edited", "expired"]
+        },
+        { "type": "null" }
+      ]
+    },
+    "approved_by": {
+      "type": ["string", "null"]
+    },
+    "approved_digest": {
+      "type": ["string", "null"]
+    },
+    "approver_principal": {
+      "type": "string"
+    },
+    "client_op_id": {
+      "type": ["string", "null"]
+    },
+    "created_at_ms": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "execution_door": {
+      "type": "string",
+      "const": "one_way"
+    },
+    "expires_at_ms": {
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "hwm_trust_class": {
+      "type": "string",
+      "enum": [
+        "trusted_system",
+        "verified_human",
+        "internal_tool",
+        "model_generated",
+        "untrusted_external"
+      ]
+    },
+    "loop_run_id": {
+      "type": "string"
+    },
+    "payload": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "payload_sha256": {
+      "type": "string"
+    },
+    "preview_summary": {
+      "type": "string"
+    },
+    "scope_id": {
+      "type": "string"
+    },
+    "snoozed_until_ms": {
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "stage_policy": {
+      "type": "string",
+      "enum": ["always_review", "auto_schema_bounded"]
+    },
+    "target_tool": {
+      "type": "string"
+    }
+  }
+}

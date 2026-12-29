@@ -20,7 +20,7 @@ use crate::review_gate::{STATUS_APPROVED_NAME, STATUS_IN_REVIEW_NAME};
 use crate::store_util::{parse_after_event, read_edges, read_node, read_state_typed, statuses_of};
 use crate::tool_access_wait::{
     build_explicit_wait_claim_op, is_tool_access_request_node, tool_access_event_inbox_id,
-    PulseAodIndex, EVENT_TOOL_ACCESS_REQUESTED, EVENT_TOOL_ACCESS_RESOLVED,
+    EVENT_TOOL_ACCESS_REQUESTED, EVENT_TOOL_ACCESS_RESOLVED,
 };
 use impromptu_core::{Event, StateFn};
 use impromptu_core::state::node_tag_entries_backend;
@@ -71,14 +71,7 @@ pub const MAX_WAIT_REASON_LEN: usize = 256;
 /// Terminal statuses that automatically clear leftover `waiting:*` tags with `reason = "closed"`.
 pub const TERMINAL_WAIT_STATUSES: &[&str] = &["done", "archived", "closed", "cancelled"];
 
-/// Source identifier exposed for optional `pulse.collect.waiting` pull consumers.
-pub const PULSE_SOURCE_WAITING: &str = "waiting";
-/// Non-tool read-only pull contributor `Func` name for optional `pulse` consumers.
-pub const PULSE_COLLECT_WAITING: &str = "pulse.collect.waiting";
-const MAX_PULSE_WAITING_ITEMS: usize = 256;
-const MAX_PULSE_TITLE_CHARS: usize = 512;
-const MAX_PULSE_SUMMARY_CHARS: usize = 4_096;
-const PULSE_TAG_ENTRY_LIMIT: usize = 5_000;
+const WAITING_TAG_ENTRY_LIMIT: usize = 5_000;
 
 /// Additional terminal statuses for `inbox` / `digest` human-request nodes.
 const TERMINAL_INBOX_STATUSES: &[&str] = &[
@@ -3989,195 +3982,6 @@ pub async fn reconcile_waiting_after_commit_with_meta(
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WaitingPulseConfig {
-    #[serde(default)]
-    store: Option<String>,
-    #[serde(default)]
-    target: Option<String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct WaitingPulseRequest {
-    #[serde(default)]
-    since_ms: Option<u64>,
-    #[serde(default)]
-    config: Option<WaitingPulseConfig>,
-}
-
-fn parse_waiting_pulse_request(raw: &Value) -> Result<WaitingPulseRequest, String> {
-    if raw.is_null() {
-        return Ok(WaitingPulseRequest::default());
-    }
-    serde_json::from_value(raw.clone())
-        .map_err(|e| format!("invalid {PULSE_COLLECT_WAITING} request: {e}"))
-}
-
-pub(crate) fn waiting_pulse_store_hint(raw: &Value) -> Result<Option<String>, String> {
-    Ok(parse_waiting_pulse_request(raw)?.config.and_then(|c| c.store))
-}
-
-fn truncate_pulse_chars(raw: &str, max_chars: usize) -> String {
-    let trimmed = raw.trim();
-    if trimmed.chars().count() <= max_chars {
-        return trimmed.to_string();
-    }
-    let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
-    out.push('…');
-    out
-}
-
-fn sanitize_pulse_dedup_key(raw: &str) -> String {
-    let cleaned: String = raw.trim().chars().filter(|c| !c.is_control()).take(256).collect();
-    if cleaned.is_empty() {
-        PULSE_SOURCE_WAITING.to_string()
-    } else {
-        cleaned
-    }
-}
-
-/// Optional pull contributor handler for [`PULSE_COLLECT_WAITING`] (zero `pulse` crate dep).
-///
-/// Returns open `waiting:human:<id>` waits (or a single configured non-external `target`)
-/// across non-terminal active nodes in the `{ items, cursor }` `CollectResponse` shape,
-/// skipping `waiting:external:*` waits and marking P0 human waits `urgent` (else `digest`).
-pub fn collect_waiting_for_pulse(store: &dyn StoreBackend, req: &Value) -> Result<Value, String> {
-    let parsed = parse_waiting_pulse_request(req)?;
-    let since_ms = parsed.since_ms.unwrap_or(0);
-    let target_filter = match parsed.config.and_then(|c| c.target) {
-        Some(raw) => Some(WaitTarget::parse(&raw)?),
-        None => None,
-    };
-    if target_filter.as_ref().is_some_and(|t| t.kind() == WaitTargetKind::External) {
-        return Ok(json!({ "items": [], "cursor": Value::Null }));
-    }
-
-    let summaries = list_tag_summaries_backend(store, Some(WAITING_TAG_PREFIX))?;
-    let mut candidates: Vec<(WaitTarget, NodeTagEntry)> = Vec::new();
-    let mut node_ids = BTreeSet::new();
-    for sum in summaries {
-        let Ok(target) = WaitTarget::from_tag(&sum.name) else {
-            continue;
-        };
-        if target.kind() == WaitTargetKind::External {
-            continue;
-        }
-        let wanted = match &target_filter {
-            Some(f) => &target == f,
-            None => target.kind() == WaitTargetKind::Human,
-        };
-        if !wanted {
-            continue;
-        }
-        for entry in node_tag_entries_backend(store, None, Some(&sum.name), Some(PULSE_TAG_ENTRY_LIMIT))? {
-            if entry.created_at.max(0) as u64 >= since_ms {
-                node_ids.insert(entry.node_id.clone());
-                candidates.push((target.clone(), entry));
-            }
-        }
-    }
-
-    let id_list: Vec<String> = node_ids.into_iter().collect();
-    let mut nodes: BTreeMap<String, Node> = BTreeMap::new();
-    for chunk in id_list.chunks(MAX_SNAPSHOT_READS) {
-        let reads = chunk.iter().map(|id| StoreRead::Node { id: id.clone() }).collect();
-        for res in store.read_snapshot(reads)?.results {
-            if let StoreReadResult::Node(Some(n)) = res {
-                if !n.deleted && !node_should_clear_waits(&n.tags, &n.body) {
-                    nodes.insert(n.id.clone(), n);
-                }
-            }
-        }
-    }
-
-    let aod_idx = PulseAodIndex::load(store, &nodes, &candidates)?;
-    let mut seen_keys = BTreeSet::new();
-    let mut items: Vec<(u8, u64, String, Value)> = Vec::new();
-    let mut suppressed_max_ts: Option<u64> = None;
-    for (target, entry) in candidates {
-        let Some(node) = nodes.get(&entry.node_id) else {
-            continue;
-        };
-        let tag = target.to_tag();
-        if !node.has_tag(&tag) {
-            continue;
-        }
-        let ts_ms = entry.created_at.max(0) as u64;
-        if aod_idx.is_suppressed_task_mirror(node, &tag) {
-            suppressed_max_ts = Some(suppressed_max_ts.map_or(ts_ms, |prev| prev.max(ts_ms)));
-            continue;
-        }
-        let dkey = sanitize_pulse_dedup_key(&format!("wait:{}:{target}", node.id));
-        if !seen_keys.insert(dkey.clone()) {
-            continue;
-        }
-        let prio = aod_idx.effective_priority(node);
-        let (tier, tier_rank) = if target.kind() == WaitTargetKind::Human && prio == 0 {
-            ("urgent", 0u8)
-        } else {
-            ("digest", 1u8)
-        };
-        let aod_label;
-        let label = if let Some(found) = ["title", "prompt", "summary", "body", "text"]
-            .into_iter()
-            .find_map(|k| non_empty_str(&node.body, k))
-        {
-            found
-        } else if let Some(fallback) = PulseAodIndex::fallback_label(node) {
-            aod_label = fallback;
-            aod_label.as_str()
-        } else {
-            node.id.as_str()
-        };
-        let requester = (!entry.source.trim().is_empty() && !is_store_principal(&entry.source))
-            .then(|| entry.source.trim().to_string())
-            .or_else(|| node_wait_requester(node));
-        let mut item = json!({
-            "source": PULSE_SOURCE_WAITING,
-            "dedup_key": dkey,
-            "title": truncate_pulse_chars(&format!("Waiting on {target}: {label}"), MAX_PULSE_TITLE_CHARS),
-            "tier": tier,
-            "timestamp_ms": ts_ms,
-            "meta": {
-                "kind": PULSE_SOURCE_WAITING,
-                "node_id": node.id,
-                "wait_target": target,
-                "target_kind": target.kind(),
-                "target_id": target.id(),
-                "priority": prio,
-                "requester": requester,
-            },
-        });
-        aod_idx.annotate_item(node, &tag, &mut item);
-        if let Some(summary) =
-            ["prompt", "summary", "reason"].into_iter().find_map(|k| non_empty_str(&node.body, k))
-        {
-            item["summary"] = json!(truncate_pulse_chars(summary, MAX_PULSE_SUMMARY_CHARS));
-        }
-        items.push((tier_rank, ts_ms, dkey, item));
-    }
-
-    items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
-    let truncated = items.len() > MAX_PULSE_WAITING_ITEMS;
-    if truncated {
-        items.truncate(MAX_PULSE_WAITING_ITEMS);
-    }
-    items.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
-    let mut cursor_ts = items.iter().map(|(_, ts, _, _)| *ts).max();
-    if !truncated {
-        if let Some(sup_ts) = suppressed_max_ts {
-            cursor_ts = Some(cursor_ts.map_or(sup_ts, |cur| cur.max(sup_ts)));
-        }
-    }
-    let cursor = cursor_ts.map(|ts| ts.to_string());
-    let out_items: Vec<Value> = items.into_iter().map(|(_, _, _, v)| v).collect();
-    Ok(json!({
-        "items": out_items,
-        "cursor": cursor,
-    }))
-}
-
 const MAX_ACTIVE_WAIT_NODES: usize = 1_024;
 const MAX_WAIT_ROOT_HOPS: usize = 8;
 const TERMINAL_WORK_WAIT_STATUSES: &[&str] = &[
@@ -4416,7 +4220,7 @@ pub fn list_active_waits(store: &dyn StoreBackend) -> Result<ActiveWaitsSnapshot
         if WaitTarget::from_tag(&sum.name).is_err() {
             continue;
         }
-        for entry in node_tag_entries_backend(store, None, Some(&sum.name), Some(PULSE_TAG_ENTRY_LIMIT))? {
+        for entry in node_tag_entries_backend(store, None, Some(&sum.name), Some(WAITING_TAG_ENTRY_LIMIT))? {
             if node_ids.len() < MAX_ACTIVE_WAIT_NODES || node_ids.contains(&entry.node_id) {
                 node_ids.insert(entry.node_id.clone());
                 entries.push(entry);

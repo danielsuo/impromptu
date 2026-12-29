@@ -340,6 +340,21 @@ pub fn build_oss_policy_bundle() -> PolicyDocBundle {
             ..Default::default()
         },
     );
+    // Per-Scope descriptors and opaque package policy slices (`policy:scope:<id>[:<pkg>]`)
+    // allow active human `Member`+ scope owners once `ScopeDescriptor.owner` (or nearest
+    // ancestor owner) matches the caller; top-level creation remains store-owner-only and
+    // agents are always denied writes.
+    node_id_prefix_rules.insert(
+        "policy:scope:".to_string(),
+        RbacNodeRule {
+            min_write_role: Some(PolicyRole::Member),
+            write_party: Some(PartyThresholds {
+                human: PolicyRole::Member,
+                agent: None,
+            }),
+            ..Default::default()
+        },
+    );
     for pid in ALL_POLICY_NODE_IDS.into_iter().chain([
         "policy:elevations",
         "policy:trusted_owners:",
@@ -1133,8 +1148,20 @@ pub fn build_oss_policy_bundle() -> PolicyDocBundle {
             },
             NodePolicyRule {
                 selector: NodeSelector {
+                    id_prefixes: svec(&["policy:scope:"]),
+                    ..Default::default()
+                },
+                reject_provenance: vec![PolicyProvenance::UntrustedData],
+                role_gated_tags: BTreeMap::from([
+                    ("kind:policy".to_string(), PolicyRole::Owner),
+                    ("policy".to_string(), PolicyRole::Member),
+                ]),
+                ..Default::default()
+            },
+            NodePolicyRule {
+                selector: NodeSelector {
                     id_prefixes: svec(&["policy:"]),
-                    exclude_id_prefixes: svec(&["policy:store.settings"]),
+                    exclude_id_prefixes: svec(&["policy:store.settings", "policy:scope:"]),
                     ..Default::default()
                 },
                 role_gated_tags: BTreeMap::from([

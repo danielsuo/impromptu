@@ -35,6 +35,10 @@ path = "tests/process_extra_test.rs"
 name = "net_grants_test"
 path = "tests/net_grants_test.rs"
 
+[[test]]
+name = "scope_policy_test"
+path = "tests/scope_policy_test.rs"
+
 [dependencies]
 async-trait.workspace = true
 dirs.workspace = true

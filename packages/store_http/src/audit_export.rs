@@ -1000,7 +1000,11 @@ mod tests {
         let session =
             StoreSessionAuth::for_principal(StoreServerAuth::default(), "human:owner1")
                 .expect("session");
-        AuthContext { identity, session }
+        AuthContext {
+            identity,
+            session,
+            scoped_store: None,
+        }
     }
 
     #[test]

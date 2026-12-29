@@ -64,6 +64,10 @@ name = "scoped_tokens_and_invites_test"
 path = "tests/scoped_tokens_and_invites_test.rs"
 
 [[test]]
+name = "scoped_state_http_test"
+path = "tests/scoped_state_http_test.rs"
+
+[[test]]
 name = "audit_export_test"
 path = "tests/audit_export_test.rs"
 

@@ -17,6 +17,7 @@ default = [
     "pkg-codex",
     "pkg-compaction",
     "pkg-computer",
+    "pkg-cos",
     "pkg-cron",
     "pkg-diff",
     "pkg-feedback",
@@ -52,6 +53,7 @@ pkg-codemode = ["dep:impromptu_codemode"]
 pkg-codex = ["dep:impromptu_codex"]
 pkg-compaction = ["dep:impromptu_compaction"]
 pkg-computer = ["dep:impromptu_computer"]
+pkg-cos = ["dep:impromptu_cos"]
 pkg-cron = ["dep:impromptu_cron"]
 pkg-diff = ["dep:impromptu_diff"]
 pkg-feedback = ["dep:impromptu_feedback"]
@@ -115,6 +117,16 @@ path = "tests/cli_pair_test.rs"
 required-features = ["default"]
 
 [[test]]
+name = "cos_sweep_test"
+path = "tests/cos_sweep_test.rs"
+required-features = ["default"]
+
+[[test]]
+name = "cos_loop_e2e_test"
+path = "tests/cos_loop_e2e_test.rs"
+required-features = ["default"]
+
+[[test]]
 name = "headless_io_test"
 path = "tests/headless_test.rs"
 required-features = ["default"]
@@ -172,6 +184,11 @@ required-features = ["default"]
 [[test]]
 name = "store_seed_e2e_test"
 path = "tests/store_seed_e2e_test.rs"
+required-features = ["default"]
+
+[[test]]
+name = "scoped_state_runner_test"
+path = "tests/scoped_state_runner_test.rs"
 required-features = ["default"]
 
 [[test]]
@@ -253,6 +270,7 @@ impromptu_codex = { workspace = true, optional = true }
 impromptu_compaction = { workspace = true, optional = true }
 impromptu_computer = { path = "../packages/computer", optional = true }
 impromptu_core.workspace = true
+impromptu_cos = { workspace = true, optional = true }
 impromptu_cron = { workspace = true, optional = true }
 impromptu_diff = { path = "../packages/diff", optional = true }
 impromptu_feedback = { workspace = true, optional = true }

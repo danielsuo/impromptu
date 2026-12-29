@@ -2360,4 +2360,308 @@ describe('packages/swarm/ui Brief (task-417)', () => {
     })) as unknown as DlNode;
     assert.ok(appDl.children.length >= 4, 'approval detail <dl> preserved');
   });
+
+  it('16. renders direct-store Brief payloads (blocked/waiting tasks, triage, decision:v1 inbox, empty state) and guards missing links/detail/route', async () => {
+    const brief = await import('../brief.ts');
+    const detail = await import('../brief_detail.ts');
+    const dc = await import('../../../../ui/components/decision_card.ts');
+
+    // Defensive guards on malformed/legacy cached items with missing links/detail or non-string route.
+    assert.equal(brief.parseBriefRoute(undefined as unknown as string), null);
+    assert.equal(brief.parseBriefRoute({ kind: 'reply', path: '/api/reply' } as unknown as string), null);
+    const sparse = {
+      id: 'triage:legacy', revision: '1', kind: 'triage', source: 'flywheel',
+      priority: 2, title: 'Sparse item', summary: 'No links or detail', actions: [],
+    } as unknown as import('../brief.ts').BriefDecideItem;
+    assert.equal(detail.resolveBriefCard(sparse).title, 'Sparse item');
+    assert.equal(detail.isBriefTaskOnlyItem(sparse), false);
+    assert.equal(typeof detail.resolveDetailKey(sampleBrief({ decide: [sparse] }) as never, 'triage:legacy'), 'string');
+    assert.equal(brief.buildBriefReplyRequest(sparse, 'Ping').path, '/api/reply');
+
+    // Minimal DOM shim supporting createSwarmBriefFactory & createSwarmBriefDetailFactory.
+    class DomNode {
+      nodeType: number;
+      nodeValue: string | null = null;
+      parentNode: DomEl | null = null;
+      constructor(t: number) { this.nodeType = t; }
+      get parentElement(): DomEl | null { return this.parentNode; }
+      remove(): void {
+        if (!this.parentNode) return;
+        const i = this.parentNode.childNodes.indexOf(this);
+        if (i >= 0) this.parentNode.childNodes.splice(i, 1);
+        this.parentNode = null;
+      }
+    }
+    class DomEl extends DomNode {
+      tagName: string;
+      ownerDocument: Document;
+      id = '';
+      className = '';
+      dataset: Record<string, string> = {};
+      attrs = new Map<string, string>();
+      styleMap = new Map<string, string>();
+      style = {
+        cssText: '',
+        transform: '',
+        getPropertyValue: (k: string) => this.styleMap.get(k) ?? '',
+        setProperty: (k: string, v: string) => { this.styleMap.set(k, v); },
+        removeProperty: (k: string) => { this.styleMap.delete(k); },
+      };
+      childNodes: DomNode[] = [];
+      hidden = false;
+      disabled = false;
+      open = false;
+      isConnected = true;
+      clientWidth = 0;
+      clientHeight = 0;
+      scrollTop = 0;
+      title = '';
+      description = '';
+      kind = '';
+      icon = '';
+      name = '';
+      size = '';
+      tone = '';
+      variant = '';
+      type = '';
+      value = '';
+      placeholder = '';
+      src = '';
+      href = '';
+      target = '';
+      rel = '';
+      placement = '';
+      trigger = '';
+      anchor: unknown = null;
+      items: unknown[] = [];
+      iconOnly = false;
+      onRefresh: unknown = null;
+      et = new EventTarget();
+      constructor(tag: string, doc: Document) {
+        super(1);
+        this.tagName = tag.toUpperCase();
+        this.ownerDocument = doc;
+      }
+      get children(): DomEl[] { return this.childNodes.filter((n): n is DomEl => n.nodeType === 1); }
+      get firstChild(): DomNode | null { return this.childNodes[0] ?? null; }
+      get lastElementChild(): DomEl | null { const cs = this.children; return cs[cs.length - 1] ?? null; }
+      get textContent(): string {
+        return this.childNodes.map((n) => (n.nodeType === 3 ? (n.nodeValue ?? '') : (n as DomEl).textContent)).join('');
+      }
+      set textContent(v: string) {
+        for (const c of this.childNodes) c.parentNode = null;
+        this.childNodes = [];
+        if (v) { const t = new DomNode(3); t.nodeValue = v; t.parentNode = this; this.childNodes.push(t); }
+      }
+      setAttribute(k: string, v: string): void { this.attrs.set(k, String(v)); }
+      getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
+      hasAttribute(k: string): boolean { return this.attrs.has(k); }
+      removeAttribute(k: string): void { this.attrs.delete(k); }
+      appendChild<T extends DomNode>(c: T): T { c.remove(); c.parentNode = this; this.childNodes.push(c); return c; }
+      append(...cs: Array<DomNode | string>): void {
+        for (const c of cs) {
+          if (typeof c === 'string') { const t = new DomNode(3); t.nodeValue = c; this.appendChild(t); }
+          else this.appendChild(c);
+        }
+      }
+      insertBefore<T extends DomNode>(c: T, ref: DomNode | null): T {
+        c.remove();
+        c.parentNode = this;
+        const i = ref ? this.childNodes.indexOf(ref) : -1;
+        if (i >= 0) this.childNodes.splice(i, 0, c);
+        else this.childNodes.push(c);
+        return c;
+      }
+      replaceChildren(...cs: Array<DomNode | string>): void {
+        for (const c of this.childNodes) c.parentNode = null;
+        this.childNodes = [];
+        this.append(...cs);
+      }
+      contains(other: unknown): boolean {
+        let cur = other as DomNode | null;
+        while (cur) { if (cur === this) return true; cur = cur.parentNode; }
+        return false;
+      }
+      closest(): null { return null; }
+      querySelector(): null { return null; }
+      querySelectorAll(): DomEl[] { return []; }
+      focus(): void {}
+      blur(): void {}
+      show(a: unknown): void { this.open = true; this.anchor = a; }
+      hide(): void { this.open = false; }
+      addEventListener(t: string, fn: EventListenerOrEventListenerObject, o?: AddEventListenerOptions): void { this.et.addEventListener(t, fn, o); }
+      removeEventListener(t: string, fn: EventListenerOrEventListenerObject): void { this.et.removeEventListener(t, fn); }
+      dispatchEvent(ev: Event): boolean { return this.et.dispatchEvent(ev); }
+    }
+    const mkDomDoc = () => {
+      const et = new EventTarget();
+      const doc = {
+        defaultView: null,
+        activeElement: null,
+        adoptedStyleSheets: [],
+        createElement: (tag: string) => new DomEl(tag, doc),
+        createTextNode: (v: string) => { const t = new DomNode(3); t.nodeValue = v; return t; },
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener: et.addEventListener.bind(et),
+        removeEventListener: et.removeEventListener.bind(et),
+        dispatchEvent: et.dispatchEvent.bind(et),
+      } as unknown as Document;
+      const body = new DomEl('body', doc);
+      const head = new DomEl('head', doc);
+      (doc as unknown as Record<string, unknown>)['body'] = body;
+      (doc as unknown as Record<string, unknown>)['head'] = head;
+      return doc;
+    };
+    const findAll = (root: DomEl, pred: (e: DomEl) => boolean): DomEl[] => {
+      const out: DomEl[] = [];
+      const walk = (e: DomEl): void => { if (pred(e)) out.push(e); for (const c of e.children) walk(c); };
+      walk(root);
+      return out;
+    };
+    const findPart = (root: DomEl, part: string): DomEl | undefined => findAll(root, (e) => e.dataset['part'] === part)[0];
+
+    const doc = mkDomDoc();
+    assert.equal((detail.buildDecideDl(doc, sparse) as unknown as DomEl).children.length, 0);
+
+    let mode: 'populated' | 'empty' = 'populated';
+    const seenQueries: Array<Record<string, unknown>> = [];
+    const dsClient = {
+      baseUrl: '/stores/s1',
+      directStore: { mode: 'direct' as const, storeBaseUrl: '/stores/s1', storeId: 's1', principal: 'human:owner' },
+      async fetch(p: string, init?: RequestInit): Promise<Response> {
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+        if (p.endsWith('/api/v1/read')) return jsonRes(200, { result: { Node: null } });
+        if (p.endsWith('/api/v1/query')) {
+          const q = body['query'] as Record<string, unknown>;
+          seenQueries.push(body);
+          if (mode === 'empty') return jsonRes(200, { result: { items: [], exhausted: true } });
+          if (q['tag'] === 'task') {
+            return jsonRes(200, {
+              result: {
+                items: [
+                  { node: { id: 'task-w', owner: 'agent:lead', tags: ['task', 'waiting:human:owner'], body: { title: 'Confirm rollout', description: 'Ready for sign-off', status: 'in_progress', priority: 1, thread_id: 'th-w', updated_at_ms: NOW - 60_000 }, version: 1, updated_at: NOW - 60_000 }, out_edges: [] },
+                  { node: { id: 'task-b', owner: 'agent:lead', tags: ['task', 'status:blocked'], body: { title: 'Unblock build', blocked_reason: 'Missing token', status: 'blocked', priority: 1, updated_at_ms: NOW - 120_000 }, version: 1, updated_at: NOW - 120_000 }, out_edges: [] },
+                ],
+                exhausted: true,
+              },
+            });
+          }
+          if (q['tag'] === 'triage:pending') {
+            return jsonRes(200, {
+              result: {
+                items: [
+                  { node: { id: 'bind-1', owner: 'agent:fw', tags: ['triage:pending'], body: { status: 'pending', source: 'flywheel', title: 'Review flaky suite', summary: 'Failed once', updated_at_ms: NOW - 180_000 }, version: 1, updated_at: NOW - 180_000 }, out_edges: [] },
+                ],
+                exhausted: true,
+              },
+            });
+          }
+          if (q['tag'] === 'inbox') {
+            return jsonRes(200, {
+              result: {
+                items: [{
+                  node: {
+                    id: 'inb-1',
+                    owner: 'agent:lead',
+                    tags: ['inbox', 'status:pending', 'decision:v1'],
+                    body: {
+                      inbox_kind: 'decision_request',
+                      status: 'pending',
+                      decision_status: 'open',
+                      requested_by: 'agent:lead',
+                      thread_id: 'th-inb-1',
+                      created_at: NOW - 30_000,
+                      decision_packet: {
+                        headline: 'Choose rollout window',
+                        context: 'Pick morning or evening.',
+                        options: [{ id: 'am', label: 'Morning', summary: 'Low traffic.', door: 'two_way' }],
+                        recommended_option_id: 'am',
+                      },
+                    },
+                    version: 2,
+                    updated_at: NOW - 30_000,
+                  },
+                  out_edges: [],
+                }],
+                exhausted: true,
+              },
+            });
+          }
+        }
+        return jsonRes(404, { error: `unexpected ${p}` });
+      },
+    };
+
+    const ac = new AbortController();
+    const root = new DomEl('div', doc);
+    const detailRoot = new DomEl('div', doc);
+    const paramSubs = new Set<(v: Record<string, unknown>) => void>();
+    const paramsObj = {
+      value: { view: 'brief', item: '' } as Record<string, unknown>,
+      subscribe: (fn: (v: Record<string, unknown>) => void) => { paramSubs.add(fn); return () => { paramSubs.delete(fn); }; },
+    };
+    const ctx = {
+      signal: ac.signal,
+      params: paramsObj,
+      state: { sync: signal({ storeId: 's1', phase: 'live', storeEpoch: 1 }) },
+      dispatch: async () => ({ ok: true }),
+    } as unknown as import('@imp/core/widgets.js').WidgetContext;
+
+    const origErr = console.error;
+    const errors: unknown[] = [];
+    console.error = (...args: unknown[]) => { errors.push(args); };
+    try {
+      brief.createSwarmBriefFactory({ client: dsClient, cache: null, now: () => NOW, notify: () => {} })(root as unknown as HTMLElement, ctx);
+      await detail.createSwarmBriefDetailFactory({ client: dsClient, cache: null, now: () => NOW, notify: () => {} })(detailRoot as unknown as HTMLElement, ctx);
+      const ctl = brief.getBriefController(doc)!;
+      for (let i = 0; i < 40 && !ctl.projected.peek() && !ctl.error.peek(); i++) await new Promise((r) => setTimeout(r, 5));
+
+      assert.equal(errors.length, 0, `unexpected render errors: ${String(errors[0])}`);
+      assert.equal(ctl.error.peek(), '');
+      const snap = ctl.projected.peek()!;
+      assert.ok(snap);
+      assert.equal(snap.decide_count, 4);
+      const taskQ = seenQueries.find((b) => (b['query'] as Record<string, unknown>)['tag'] === 'task')!;
+      assert.deepEqual((taskQ['query'] as Record<string, unknown>)['exclusion'], {
+        exclude_tags: ['status:done', 'status:archived', 'status:cancelled'],
+      });
+
+      const wrap = root.children[0]!;
+      assert.equal(wrap.dataset['loadState'], 'content');
+      assert.equal(findPart(root, 'waiting-section')?.hidden, false);
+      assert.equal(findPart(root, 'attention-section')?.hidden, false);
+      assert.equal(findPart(root, 'zero-state')?.hidden, true);
+      const cards = findAll(root, (e) => e.tagName === 'IMP-DECISION-CARD');
+      assert.equal(cards.length, 4);
+      const canonCard = cards.find((c) => c.dataset['canonical'] === 'true');
+      assert.ok(canonCard, 'decision:v1 inbox item renders canonical decision card');
+      assert.ok(canonCard.textContent.includes('Choose rollout window'));
+      assert.equal(dc.isCanonicalDecision(snap.decide.find((d) => d.links.inbox_id === 'inb-1')?.decision), true);
+      assert.deepEqual(brief.parseBriefRoute('/?view=tasks&task=task-w', snap.plugins)?.view, 'tasks');
+      assert.deepEqual(brief.parseBriefRoute('/?view=chat&thread=th-inb-1', snap.plugins)?.view, 'chat');
+      assert.deepEqual(brief.parseBriefRoute('/?view=flywheel', snap.plugins)?.view, 'flywheel');
+
+      // Select canonical inbox item in brief_detail without throwing.
+      paramsObj.value = { view: 'brief', item: 'decision:inbox:inb-1' };
+      for (const fn of paramSubs) fn(paramsObj.value);
+      assert.equal(findPart(detailRoot, 'detail-body')?.hidden, false);
+      assert.equal(findPart(detailRoot, 'detail-title')?.textContent, 'Choose rollout window');
+
+      // Empty decide: [] renders the clean zero-state card (never blank).
+      mode = 'empty';
+      await ctl.refresh({ invalidate: true });
+      assert.equal(wrap.dataset['loadState'], 'empty');
+      assert.equal(findPart(root, 'waiting-section')?.hidden, true);
+      assert.equal(findPart(root, 'attention-section')?.hidden, true);
+      const zero = findPart(root, 'zero-state')!;
+      assert.equal(zero.hidden, false);
+      assert.equal(zero.title, 'Nothing needs you');
+      assert.equal(zero.description, 'All decisions and approvals are clear.');
+      assert.equal(errors.length, 0);
+    } finally {
+      console.error = origErr;
+      ac.abort();
+    }
+  });
 });

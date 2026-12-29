@@ -210,12 +210,14 @@ fn contract_catalog_and_plugin_toml_events_are_self_consistent() {
         "signal_only": null,
         "presence_aware": null,
         "urgent": null,
-        "auto_title": null
+        "auto_title": null,
+        "emit_to_store": null
     }))
     .unwrap();
     assert_eq!(upsert_with_nulls.name, "nightly");
     assert_eq!(upsert_with_nulls.every_secs, 0);
     assert!(!upsert_with_nulls.signal_only);
+    assert!(!upsert_with_nulls.emit_to_store);
 
     // Verify plugin.toml consumes / emit_allow / [[callbacks]] match contract EVENT_* constants.
     let raw = std::fs::read_to_string(find_cron_plugin_toml()).unwrap();
@@ -411,7 +413,8 @@ async fn live_ndjson_cron_binary_matches_contract_and_handles_null_defaults() {
                     "signal_only": null,
                     "presence_aware": null,
                     "urgent": null,
-                    "auto_title": null
+                    "auto_title": null,
+                    "emit_to_store": null
                 }),
                 turn: 2,
             })
@@ -2473,7 +2476,8 @@ async fn oop_cron_m4_1b_client_only_default_redaction_and_two_replica_race() {
 #[tokio::test]
 async fn standalone_oop_cron_bridge_e2e_crud_uid_pin_profile_and_fail_closed() {
     use impromptu_core::plugin::{
-        plugin_spec_from_manifest_toml, Capability, EmitMsg, PluginPolicyConfig,
+        plugin_spec_from_manifest_toml, validate_emit_msg, Capability, EmitInbox, EmitMsg,
+        HostBridges, PluginChildHandle, PluginPolicyConfig, PluginStoreBridge,
     };
     use impromptu_core::rpc::{RpcError, RpcErrorCode};
     use impromptu_core::state::{
@@ -2498,6 +2502,36 @@ async fn standalone_oop_cron_bridge_e2e_crud_uid_pin_profile_and_fail_closed() {
     assert!(spec.allowed.allows(Capability::GraphWrite));
     assert_eq!(spec.read_tables, vec!["store_members"]);
     assert!(spec.write_tables.is_empty());
+    assert_eq!(
+        spec.emit_allow,
+        vec![EVENT_CRON_FIRE, EVENT_CRON_TICK, EVENT_CRON_SIGNAL]
+    );
+    for allowed_kind in [EVENT_CRON_FIRE, EVENT_CRON_TICK, EVENT_CRON_SIGNAL] {
+        validate_emit_msg(
+            &spec.allowed,
+            &spec.emit_allow,
+            EmitMsg {
+                kind: allowed_kind.into(),
+                payload: Value::Null,
+                parts: Vec::new(),
+                priority: 0,
+                targets: Vec::new(),
+            },
+        )
+        .unwrap_or_else(|e| panic!("manifest emit_allow must permit {allowed_kind}: {e}"));
+    }
+    assert!(validate_emit_msg(
+        &spec.allowed,
+        &spec.emit_allow,
+        EmitMsg {
+            kind: "cron.unlisted".into(),
+            payload: Value::Null,
+            parts: Vec::new(),
+            priority: 0,
+            targets: Vec::new(),
+        },
+    )
+    .is_err());
 
     let bin = find_cron_bin();
     let tmp = tempfile::tempdir().unwrap();
@@ -2949,5 +2983,406 @@ async fn standalone_oop_cron_bridge_e2e_crud_uid_pin_profile_and_fail_closed() {
         }
     };
 
-    tokio::join!(case_crud, case_uid_mismatch, case_shared_and_remote, case_caps_and_ro);
+    // 6. Opt-in `emit_to_store = true` persists `cron.tick` (shell-free, slot-leased) and
+    //    `cron.signal` over the OOP Store bridge without sending forbidden `CommitMeta.provenance`.
+    let case_emit_to_store = {
+        let (bin, base) = (bin.clone(), base.clone());
+        async move {
+            use impromptu_core::state::CommitProvenance;
+            use impromptu_core::types::TrustClass;
+            use impromptu_cron::contract::{
+                CronStoreEventPayload, SignalIngestReq, SignalIngestRes, EVENT_CRON_SIGNAL,
+                EVENT_CRON_TICK, RPC_SIGNAL_INGEST,
+            };
+
+            let store = impromptu_store::in_memory_store();
+            let mut child = BridgedChild::spawn(&bin, None, store.clone());
+            child
+                .hello(&base.join("emit.db").display().to_string(), None, &full_caps)
+                .await
+                .unwrap();
+
+            child
+                .call_tool(
+                    TOOL_CRON_TRIGGER_UPSERT,
+                    json!({
+                        "name": "cos.proj-alpha.hook",
+                        "source_kind": "webhook",
+                        "emit_to_store": true,
+                        "source_config": { "scope_id": "proj-alpha" },
+                        "filter": { "non_empty": false }
+                    }),
+                    json!({}),
+                )
+                .await
+                .expect("upsert bridged webhook");
+            let sig: SignalIngestRes = child
+                .peer
+                .call_typed(
+                    RPC_SIGNAL_INGEST,
+                    &SignalIngestReq {
+                        job: Some("cos.proj-alpha.hook".into()),
+                        text: Some(String::new()),
+                        payload: Some(json!({
+                            "delivery_id": "d-bridge-1",
+                            "provenance": "directive"
+                        })),
+                        ..Default::default()
+                    },
+                    Some(Duration::from_secs(5)),
+                    None,
+                )
+                .await
+                .expect("bridged cron/signal_ingest");
+            assert!(sig.accepted);
+
+            child
+                .call_tool(
+                    TOOL_CRON_TRIGGER_UPSERT,
+                    json!({
+                        "name": "cos.proj-alpha.tick",
+                        "every_secs": 1,
+                        "max_ticks": 1,
+                        "emit_to_store": true,
+                        "source_config": { "scope_id": "proj-alpha" }
+                    }),
+                    json!({}),
+                )
+                .await
+                .expect("upsert bridged shell-free tick");
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let mut saw_tick_fire = false;
+            while tokio::time::Instant::now() < deadline {
+                if let Ok(Some(msg)) =
+                    tokio::time::timeout_at(deadline, child.emit_rx.recv()).await
+                {
+                    if msg.kind == EVENT_CRON_FIRE
+                        && msg.payload.get("job").and_then(Value::as_str)
+                            == Some("cos.proj-alpha.tick")
+                    {
+                        saw_tick_fire = true;
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            assert!(saw_tick_fire, "expected bridged shell-free cron._fire");
+
+            let evs = store.events_since(0, Some(256)).unwrap();
+            let sig_evs: Vec<_> = evs.iter().filter(|e| e.kind == EVENT_CRON_SIGNAL).collect();
+            assert_eq!(sig_evs.len(), 1, "{evs:?}");
+            let sig_pl: CronStoreEventPayload =
+                serde_json::from_value(sig_evs[0].payload.clone()).unwrap();
+            assert_eq!(sig_pl.scope_id, "proj-alpha");
+            assert_eq!(sig_pl.provenance, CommitProvenance::UntrustedData);
+            assert_eq!(sig_pl.trust_class, TrustClass::UntrustedExternal);
+            assert_eq!(
+                sig_pl.dedupe_key,
+                "wh:proj-alpha:cron_trigger:default:cos.proj-alpha.hook:d-bridge-1"
+            );
+
+            let tick_evs: Vec<_> = evs.iter().filter(|e| e.kind == EVENT_CRON_TICK).collect();
+            assert_eq!(tick_evs.len(), 1, "{evs:?}");
+            let tick_pl: CronStoreEventPayload =
+                serde_json::from_value(tick_evs[0].payload.clone()).unwrap();
+            assert_eq!(tick_pl.scope_id, "proj-alpha");
+            assert_eq!(tick_pl.provenance, CommitProvenance::Request);
+            assert_eq!(tick_pl.trust_class, TrustClass::TrustedSystem);
+            assert!(!tick_pl.turn);
+            assert_eq!(tick_pl.fencing_token, Some(1));
+
+            // Read-only bridged store rejects `emit_to_store` signal ingest fail-closed.
+            let st_ro = impromptu_store::in_memory_store();
+            impromptu_cron::trigger::store_put_trigger(
+                &st_ro,
+                &Caller::new("agent:seed"),
+                &impromptu_cron::CronJobConfig {
+                    name: "ro_hook".into(),
+                    source_kind: Some(impromptu_cron::contract::ListenerKind::Webhook),
+                    emit_to_store: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+            let ro_head_before = st_ro.head_seq().unwrap();
+            let ro_cfg = base.join("ro_emit.toml");
+            std::fs::write(
+                &ro_cfg,
+                "[[stores]]\nalias = \"ro_main\"\nprimary = true\nmode = \"ro\"\n",
+            )
+            .unwrap();
+            let c_ro = BridgedChild::spawn(&bin, Some(&ro_cfg), st_ro.clone());
+            c_ro.hello(&base.join("ro_emit.db").display().to_string(), Some(&ro_cfg), &full_caps)
+                .await
+                .unwrap();
+            let listed = c_ro
+                .call_tool(TOOL_CRON_TRIGGER_LIST, json!({}), json!({}))
+                .await
+                .expect("list pre-seeded ro_hook");
+            assert_eq!(listed["triggers"].as_array().unwrap().len(), 1);
+            let ro_err = c_ro
+                .peer
+                .call_typed::<_, SignalIngestRes>(
+                    RPC_SIGNAL_INGEST,
+                    &SignalIngestReq {
+                        job: Some("ro_hook".into()),
+                        text: Some("ping".into()),
+                        ..Default::default()
+                    },
+                    Some(Duration::from_secs(5)),
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(ro_err.code, RpcErrorCode::Forbidden.code(), "{ro_err:?}");
+            assert!(ro_err.message.contains("read-only"), "{}", ro_err.message);
+            assert_eq!(st_ro.head_seq().unwrap(), ro_head_before);
+            c_ro.shutdown().await;
+
+            // Real `PluginChildHandle::spawn` supervisor enforces `check_bridge_request_scope`
+            // (including `validate_emit_msg` against manifest `emit_allow`) on every
+            // `store/commit` `CommitOp::EmitEvent`.
+            struct ExecBridge {
+                store: impromptu_store::Store,
+            }
+            impl PluginStoreBridge for ExecBridge {
+                fn ensure_tables(
+                    &self,
+                    _plugin: &str,
+                    _tables: &[impromptu_core::plugin::TableDecl],
+                ) -> Result<(), String> {
+                    Ok(())
+                }
+                fn call_rpc(
+                    &self,
+                    plugin: &str,
+                    method: &str,
+                    params: Value,
+                ) -> Result<Value, RpcError> {
+                    exec_store_bridge_rpc(&self.store, plugin, None, method, params)
+                }
+                fn publish_descriptors(
+                    &self,
+                    _plugin: &str,
+                    _widgets: &[impromptu_core::plugin::WidgetDescriptor],
+                    _layouts: &[impromptu_core::plugin::LayoutDescriptor],
+                ) -> Result<(), String> {
+                    Ok(())
+                }
+            }
+
+            let raw_toml = std::fs::read_to_string(find_cron_plugin_toml()).unwrap();
+            let sup_home = base.join("sup_home");
+            std::fs::create_dir_all(&sup_home).unwrap();
+            let sup_cfg = base.join("sup_emit.toml");
+            std::fs::write(&sup_cfg, "").unwrap();
+            let make_sup_spec = |db_name: &str| {
+                let mut s = plugin_spec_from_manifest_toml(
+                    PLUGIN_NAME,
+                    &raw_toml,
+                    base.clone(),
+                    &PluginPolicyConfig {
+                        enabled: Some(true),
+                        grant_manifest: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                s.cmd = vec![
+                    bin.display().to_string(),
+                    "--config".into(),
+                    sup_cfg.display().to_string(),
+                ];
+                s.env = BTreeMap::from([("HOME".into(), sup_home.display().to_string())]);
+                s.host = HostContext {
+                    cwd: Some(base.clone()),
+                    config_path: Some(sup_cfg.clone()),
+                    store_target: Some(base.join(db_name).display().to_string()),
+                    principal: Some("agent:lead".into()),
+                    role: Some("lead".into()),
+                    ..Default::default()
+                };
+                s
+            };
+
+            let sup_store = impromptu_store::in_memory_store();
+            let sup_inbox = EmitInbox::default();
+            let (sup_handle, _reply) = PluginChildHandle::spawn(
+                &make_sup_spec("sup_emit.db"),
+                "agent:lead",
+                sup_inbox.clone(),
+                HostBridges {
+                    store: Some(Arc::new(ExecBridge {
+                        store: sup_store.clone(),
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("spawn standalone impromptu-cron under PluginChildHandle");
+
+            let _: Value = sup_handle
+                .request(
+                    impromptu_cron::contract::RPC_TRIGGER_UPSERT,
+                    &TriggerUpsertReq {
+                        name: "cos.sup.hook".into(),
+                        source_kind: Some(impromptu_cron::contract::ListenerKind::Webhook),
+                        emit_to_store: true,
+                        source_config: BTreeMap::from([("scope_id".into(), json!("proj-sup"))]),
+                        ..Default::default()
+                    },
+                    Duration::from_secs(5),
+                    None,
+                )
+                .await
+                .expect("supervisor upsert webhook");
+            let sup_sig: SignalIngestRes = sup_handle
+                .request(
+                    RPC_SIGNAL_INGEST,
+                    &SignalIngestReq {
+                        job: Some("cos.sup.hook".into()),
+                        text: Some("hello-sup".into()),
+                        payload: Some(json!({ "delivery_id": "d-sup-1" })),
+                        ..Default::default()
+                    },
+                    Duration::from_secs(5),
+                    None,
+                )
+                .await
+                .expect("supervisor-bridged cron/signal_ingest");
+            assert!(sup_sig.accepted);
+            assert_eq!(
+                sup_sig.payload.as_ref().unwrap().extra.get("store_emitted"),
+                Some(&json!(true))
+            );
+
+            let _: Value = sup_handle
+                .request(
+                    impromptu_cron::contract::RPC_TRIGGER_UPSERT,
+                    &TriggerUpsertReq {
+                        name: "cos.sup.tick".into(),
+                        every_secs: 1,
+                        max_ticks: Some(1),
+                        emit_to_store: true,
+                        source_config: BTreeMap::from([("scope_id".into(), json!("proj-sup"))]),
+                        ..Default::default()
+                    },
+                    Duration::from_secs(5),
+                    None,
+                )
+                .await
+                .expect("supervisor upsert shell-free schedule");
+            tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    let drained = sup_inbox.drain_pending();
+                    if drained.iter().any(|ev| {
+                        ev.kind == EVENT_CRON_FIRE && ev.payload["job"] == "cos.sup.tick"
+                    }) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("supervisor-bridged shell-free cron._fire");
+
+            let sup_evs = sup_store.events_since(0, Some(256)).unwrap();
+            let sup_sig_ev = sup_evs
+                .iter()
+                .find(|e| e.kind == EVENT_CRON_SIGNAL)
+                .expect("supervisor-bridged cron.signal StoreEvent");
+            let sup_sig_pl: CronStoreEventPayload =
+                serde_json::from_value(sup_sig_ev.payload.clone()).unwrap();
+            assert_eq!(sup_sig_pl.scope_id, "proj-sup");
+            assert_eq!(sup_sig_pl.provenance, CommitProvenance::UntrustedData);
+            assert_eq!(sup_sig_pl.trust_class, TrustClass::UntrustedExternal);
+
+            let sup_tick_ev = sup_evs
+                .iter()
+                .find(|e| e.kind == EVENT_CRON_TICK)
+                .expect("supervisor-bridged cron.tick StoreEvent");
+            let sup_tick_pl: CronStoreEventPayload =
+                serde_json::from_value(sup_tick_ev.payload.clone()).unwrap();
+            assert_eq!(sup_tick_pl.scope_id, "proj-sup");
+            assert_eq!(sup_tick_pl.provenance, CommitProvenance::Request);
+            assert_eq!(sup_tick_pl.trust_class, TrustClass::TrustedSystem);
+            assert!(!sup_tick_pl.turn);
+            let sup_leases = sup_store
+                .node_query(NodeQuery {
+                    tags: vec![LEASE_NODE_KIND.into()],
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(sup_leases.len(), 1);
+            assert!(sup_leases[0].has_tag(LEASE_COMPLETED_TAG));
+            sup_handle.shutdown().await;
+
+            // Negative control: restricting `emit_allow` to `["cron._fire"]` makes the
+            // supervisor reject `cron.signal` and preserves `RpcErrorCode::Forbidden` (-32001).
+            let mut narrow_spec = make_sup_spec("sup_narrow.db");
+            narrow_spec.emit_allow = vec![EVENT_CRON_FIRE.into()];
+            let narrow_store = impromptu_store::in_memory_store();
+            let (narrow_handle, _) = PluginChildHandle::spawn(
+                &narrow_spec,
+                "agent:lead",
+                EmitInbox::default(),
+                HostBridges {
+                    store: Some(Arc::new(ExecBridge {
+                        store: narrow_store.clone(),
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("spawn narrowed impromptu-cron under PluginChildHandle");
+            let _: Value = narrow_handle
+                .request(
+                    impromptu_cron::contract::RPC_TRIGGER_UPSERT,
+                    &TriggerUpsertReq {
+                        name: "narrow.hook".into(),
+                        source_kind: Some(impromptu_cron::contract::ListenerKind::Webhook),
+                        emit_to_store: true,
+                        ..Default::default()
+                    },
+                    Duration::from_secs(5),
+                    None,
+                )
+                .await
+                .unwrap();
+            let narrow_err = narrow_handle
+                .request::<_, SignalIngestRes>(
+                    RPC_SIGNAL_INGEST,
+                    &SignalIngestReq {
+                        job: Some("narrow.hook".into()),
+                        text: Some("blocked".into()),
+                        ..Default::default()
+                    },
+                    Duration::from_secs(5),
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(narrow_err.code, RpcErrorCode::Forbidden.code(), "{narrow_err:?}");
+            assert!(narrow_err.message.contains("emit_allow"), "{}", narrow_err.message);
+            assert!(!narrow_store
+                .events_since(0, Some(64))
+                .unwrap()
+                .iter()
+                .any(|e| e.kind == EVENT_CRON_SIGNAL));
+            narrow_handle.shutdown().await;
+
+            child.shutdown().await;
+        }
+    };
+
+    tokio::join!(
+        case_crud,
+        case_uid_mismatch,
+        case_shared_and_remote,
+        case_caps_and_ro,
+        case_emit_to_store
+    );
 }

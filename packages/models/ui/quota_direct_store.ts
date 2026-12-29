@@ -20,6 +20,7 @@ export interface ModelsClientLike {
 const STORE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const BAD_URL_RE = /[\x00-\x1f\x7f]|^(?:javascript|data|vbscript):|\/\/[^/@]*@/i;
 const STORE_V1 = '/api' + '/v1';
+const MODEL_CATALOG_LIMIT = 2000;
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const asStr = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
 const isSafeInt = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
@@ -127,7 +128,41 @@ const decodeRow = (raw: unknown): Record<string, unknown> | null => {
   return out;
 };
 
-async function storeRead(
+function tableReadTarget(read: unknown): { readonly table: string; readonly empty: Record<string, unknown> } | null {
+  if (!isObj(read)) return null;
+  if (isObj(read['TableQuery'])) {
+    const table = asStr(read['TableQuery']['table']);
+    return table ? { table, empty: { TableRows: [] } } : null;
+  }
+  if (isObj(read['TableGet'])) {
+    const table = asStr(read['TableGet']['table']);
+    return table ? { table, empty: { TableRow: null } } : null;
+  }
+  return null;
+}
+
+function hasTableRev(revs: Record<string, unknown>, table: string): boolean {
+  return Object.hasOwn(revs, table) && revs[table] !== null && revs[table] !== undefined;
+}
+
+async function probeTableRevs(
+  client: ModelsClientLike,
+  storeBase: string,
+  tables: readonly string[],
+  signal?: AbortSignal,
+): Promise<Record<string, unknown> | null> {
+  const raw = await client.json<unknown>(`${storeBase}${STORE_V1}/table_revs`, {
+    method: 'POST',
+    cache: 'no-store',
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify({ tables }),
+    ...(signal ? { signal } : {}),
+  });
+  if (!isObj(raw) || raw['revs'] === null) return null;
+  return isObj(raw['revs']) ? raw['revs'] : null;
+}
+
+async function postStoreRead(
   client: ModelsClientLike,
   storeBase: string,
   read: unknown,
@@ -145,6 +180,72 @@ async function storeRead(
   const snap = isObj(result['Snapshot']) ? result['Snapshot'] : null;
   const headSeq = snap && isSafeInt(snap['seq']) ? snap['seq'] : 0;
   return { result, headSeq };
+}
+
+async function storeRead(
+  client: ModelsClientLike,
+  storeBase: string,
+  read: unknown,
+  signal?: AbortSignal,
+): Promise<{ readonly result: Record<string, unknown>; readonly headSeq: number }> {
+  const snapReads = isObj(read) && isObj(read['Snapshot']) && Array.isArray(read['Snapshot']['reads'])
+    ? read['Snapshot']['reads']
+    : null;
+  if (snapReads) {
+    const tables: string[] = [];
+    const seen = new Set<string>();
+    for (const sub of snapReads) {
+      const target = tableReadTarget(sub);
+      if (target && !seen.has(target.table)) {
+        seen.add(target.table);
+        tables.push(target.table);
+      }
+    }
+    if (tables.length === 0) return postStoreRead(client, storeBase, read, signal);
+    const revs = await probeTableRevs(client, storeBase, tables, signal);
+    if (revs === null) return postStoreRead(client, storeBase, read, signal);
+    const keptReads: unknown[] = [];
+    const slots: Array<{ readonly keptIdx: number } | { readonly empty: Record<string, unknown> }> = [];
+    for (const sub of snapReads) {
+      const target = tableReadTarget(sub);
+      if (target && !hasTableRev(revs, target.table)) {
+        slots.push({ empty: target.empty });
+      } else {
+        slots.push({ keptIdx: keptReads.length });
+        keptReads.push(sub);
+      }
+    }
+    if (keptReads.length === 0) {
+      return {
+        headSeq: 0,
+        result: {
+          Snapshot: {
+            seq: 0,
+            results: slots.map((s) => ('empty' in s ? s.empty : {})),
+          },
+        },
+      };
+    }
+    if (keptReads.length === snapReads.length) {
+      return postStoreRead(client, storeBase, read, signal);
+    }
+    const out = await postStoreRead(client, storeBase, { Snapshot: { reads: keptReads } }, signal);
+    const outSnap = isObj(out.result['Snapshot']) ? out.result['Snapshot'] : {};
+    const outRes = Array.isArray(outSnap['results']) ? outSnap['results'] : [];
+    const aligned = slots.map((s) => ('empty' in s ? s.empty : outRes[s.keptIdx]));
+    return {
+      headSeq: out.headSeq,
+      result: { Snapshot: { ...outSnap, results: aligned } },
+    };
+  }
+  const single = tableReadTarget(read);
+  if (single) {
+    const revs = await probeTableRevs(client, storeBase, [single.table], signal);
+    if (revs !== null && !hasTableRev(revs, single.table)) {
+      return { result: single.empty, headSeq: 0 };
+    }
+  }
+  return postStoreRead(client, storeBase, read, signal);
 }
 
 const WINDOW_MS: Record<string, number> = {
@@ -237,9 +338,9 @@ export async function getModelsViaDirectStore(
         {
           Snapshot: {
             reads: [
-              { TableQuery: { table: 'models', query: { filters: [], order_by: [], limit: 200 } } },
+              { TableQuery: { table: 'models', query: { filters: [], order_by: [], limit: MODEL_CATALOG_LIMIT } } },
               { Node: { id: 'policy:store.settings' } },
-              { Nodes: { tags: ['model_catalog'], limit: 200 } },
+              { Nodes: { tags: ['model_catalog'], limit: MODEL_CATALOG_LIMIT } },
             ],
           },
         },
@@ -255,7 +356,7 @@ export async function getModelsViaDirectStore(
           Snapshot: {
             reads: [
               { Node: { id: 'policy:store.settings' } },
-              { Nodes: { tags: ['model_catalog'], limit: 200 } },
+              { Nodes: { tags: ['model_catalog'], limit: MODEL_CATALOG_LIMIT } },
             ],
           },
         },

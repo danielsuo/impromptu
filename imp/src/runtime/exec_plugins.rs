@@ -106,6 +106,10 @@ fn apply_exec_config(mut inner: CoreExecPlugins, config: &ExecPluginsConfig) -> 
     inner
 }
 
+/// Optional synchronous host callback invoked before dispatching `config/reload`
+/// to mounted plugins (executed on a blocking worker thread).
+pub type ConfigReloadHook = Arc<dyn Fn(Option<&Path>) -> Result<(), String> + Send + Sync>;
+
 /// Concrete host slot runner implementing [`ExecPlugins`] and [`RuntimeExecPlugins`].
 ///
 /// Captures each slot's [`PluginChildHandle`] during `prepare` (before `register_onto`
@@ -124,6 +128,7 @@ pub struct HostExecPlugins {
     cached_tables: Mutex<Option<PluginTables>>,
     cached_ui: Mutex<Option<UiDescriptorPair>>,
     cached_has_bg_sources: Mutex<Option<bool>>,
+    on_config_reload: Option<ConfigReloadHook>,
 }
 
 impl HostExecPlugins {
@@ -172,6 +177,7 @@ impl HostExecPlugins {
             cached_tables: Mutex::new(None),
             cached_ui: Mutex::new(None),
             cached_has_bg_sources: Mutex::new(None),
+            on_config_reload: None,
         })
     }
 
@@ -244,6 +250,11 @@ impl HostExecPlugins {
 
     pub fn with_reload_handle(mut self, handle: PluginReloadHandle) -> Self {
         self.inner = self.inner.with_reload_handle(handle);
+        self
+    }
+
+    pub fn with_on_config_reload(mut self, hook: ConfigReloadHook) -> Self {
+        self.on_config_reload = Some(hook);
         self
     }
 
@@ -519,7 +530,14 @@ impl RuntimeExecPlugins for HostExecPlugins {
         let effective_cfg = cfg_path.or(self.config.config_path.as_deref());
         let timeout = self.reload_timeout();
         let handle = self.inner.reload_handle();
+        let hook = self.on_config_reload.clone();
+        let hook_cfg = effective_cfg.map(Path::to_path_buf);
         Box::pin(async move {
+            if let Some(cb) = hook {
+                tokio::task::spawn_blocking(move || cb(hook_cfg.as_deref()))
+                    .await
+                    .map_err(|e| format!("config reload hook task failed: {e}"))??;
+            }
             handle
                 .reload_from_config(effective_cfg, plugin_configs, group_overrides, timeout)
                 .await

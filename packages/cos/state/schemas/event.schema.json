@@ -1,0 +1,131 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CosTriggerEnvelope",
+  "description": "Normalized CoS trigger envelope over StoreEvent (schema:cos.event@1).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "actor",
+    "causation",
+    "dedupe_key",
+    "event_kind",
+    "ifc_label",
+    "occurred_at_ms",
+    "payload",
+    "provenance",
+    "scope_id",
+    "store_seq",
+    "tier",
+    "trigger_id"
+  ],
+  "properties": {
+    "actor": {
+      "type": "string"
+    },
+    "causation": {
+      "$ref": "#/$defs/CausationMeta"
+    },
+    "dedupe_key": {
+      "type": "string"
+    },
+    "event_kind": {
+      "type": "string"
+    },
+    "ifc_label": {
+      "$ref": "#/$defs/IfcLabel"
+    },
+    "initiating_principal": {
+      "type": ["string", "null"]
+    },
+    "occurred_at_ms": {
+      "type": "integer"
+    },
+    "payload": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "payload_ref": {
+      "type": ["string", "null"]
+    },
+    "provenance": {
+      "type": "string",
+      "enum": ["untrusted_data", "request", "directive"]
+    },
+    "scope_id": {
+      "type": "string"
+    },
+    "store_seq": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "subject_key": {
+      "type": ["string", "null"]
+    },
+    "tier": {
+      "type": "string",
+      "enum": ["silent", "digest", "urgent"]
+    },
+    "trigger_id": {
+      "type": "string"
+    }
+  },
+  "$defs": {
+    "CausationMeta": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["hop_count", "root_event_seq", "visited_loops"],
+      "properties": {
+        "hop_count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4
+        },
+        "origin_loop_run_id": {
+          "type": ["string", "null"]
+        },
+        "root_event_seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "visited_loops": {
+          "type": "array",
+          "maxItems": 4,
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "IfcLabel": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["audience", "compartments", "trust_class"],
+      "properties": {
+        "audience": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "string"
+          }
+        },
+        "compartments": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "string"
+          }
+        },
+        "trust_class": {
+          "type": "string",
+          "enum": [
+            "trusted_system",
+            "verified_human",
+            "internal_tool",
+            "model_generated",
+            "untrusted_external"
+          ]
+        }
+      }
+    }
+  }
+}

@@ -1312,6 +1312,7 @@ impl AgentCoordinator {
                 Ok(())
             })
             .await?;
+            self.inner.inbox.wait_for_session_drained(&sid).await;
         }
         if popped.is_some() && rt.descriptor().capabilities.cancel {
             let _ = rt.cancel_turn(&rsid, reason).await;
@@ -2093,7 +2094,7 @@ impl AgentCoordinator {
         let (rec, mut out_ckpt) = {
             let done_sid = sid.to_string();
             let done_tid = turn_id.clone();
-            self.store_op(move |c| {
+            let res = self.store_op(move |c| {
                 let _ = c
                     .inner
                     .inbox
@@ -2145,7 +2146,9 @@ impl AgentCoordinator {
                 })?;
                 Ok((rec, out_ckpt))
             })
-            .await?
+            .await?;
+            self.inner.inbox.wait_for_session_drained(sid).await;
+            res
         };
         let ures = usage.as_ref().map_or(Ok(()), |rep| {
             self.inner
@@ -2440,6 +2443,7 @@ impl AgentCoordinator {
                 Ok(())
             })
             .await;
+        self.inner.inbox.wait_for_session_drained(sid).await;
     }
 
     async fn mark_open_failed_async(&self, sid: &str, err: &str) {

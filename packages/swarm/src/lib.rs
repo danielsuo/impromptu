@@ -221,7 +221,8 @@ pub use channel_policy::{
 };
 #[cfg(feature = "store")]
 pub use chat_digest::{
-    advance_agent_chat_watermark, build_human_side_chat_digest, ensure_agent_chat_watermarks_table,
+    advance_agent_chat_watermark, build_human_side_chat_digest,
+    build_human_side_chat_digest_with_metadata, ensure_agent_chat_watermarks_table,
     escape_xml, is_people_only_message, is_people_only_tag, is_people_only_value,
     node_message_audience, normalize_audience_tags, validate_message_audience_before_commit_async,
     validate_people_only_handles, validate_people_only_to_value, validate_watermark_pk_parts,
@@ -522,7 +523,7 @@ pub use store_host::{
 #[cfg(feature = "store")]
 pub use tools::{
     attach_oop_swarm_domain_tools, attach_oop_swarm_domain_tools_with_host,
-    register_swarm_domain_tools, register_waiting_pulse_collector,
+    register_swarm_domain_tools,
     swarm_domain_tool_door, MergeTagsToolArgs, NodeMergeToolArgs, SimilarTagsToolArgs,
     SWARM_DOMAIN_TOOL_NAMES,
 };
@@ -530,7 +531,7 @@ pub use tools::{
 pub use waiting::{
     apply_diff_wait_event, classify_human_attention, classify_human_attention_for,
     collect_wait_targets,
-    collect_waiting_for_pulse, collect_waiting_tags, infer_default_human_attention,
+    collect_waiting_tags, infer_default_human_attention,
     is_attention_tag, is_human_wait_tag, is_human_wait_tag_for, is_terminal_wait_status,
     is_waiting_tag, list_active_waits, load_waiting_tag_sources, node_is_stalled,
     node_should_clear_waits, node_supports_awaits_edge, node_wait_requester, parse_waiting_tags,
@@ -548,7 +549,7 @@ pub use waiting::{
     EVENT_DIFF_COMMENT_DISPATCHED, EVENT_DIFF_COMMENT_PUBLISHED, EVENT_DIFF_COMMENT_REOPENED,
     EVENT_DIFF_COMMENT_REPLIED, EVENT_DIFF_COMMENT_RESOLVED, EVENT_DIFF_REVIEW_SYNCED,
     EVENT_WAIT_OPENED, EVENT_WAIT_RESOLVED,
-    MAX_WAIT_REASON_LEN, MAX_WAIT_TARGETS_PER_NODE, PULSE_COLLECT_WAITING, PULSE_SOURCE_WAITING,
+    MAX_WAIT_REASON_LEN, MAX_WAIT_TARGETS_PER_NODE,
     TERMINAL_WAIT_STATUSES, WAITING_TAG_PREFIX, WAIT_REASON_CHANGES_REQUESTED,
     WAIT_REASON_CLEARED, WAIT_REASON_CLOSED, WAIT_REASON_DECIDED, WAIT_REASON_REPLACED,
     WAIT_REASON_REPLIED, WAIT_REASON_REVIEWED, WAIT_REASON_REVIEW_REQUESTED,

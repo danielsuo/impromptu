@@ -715,12 +715,17 @@ async fn t28_spawn_workspace_decoupled_default_explicit_cwd_git_worktree_reload_
     // 2d. Explicit `workspace` provisions a real git worktree, preserves it across `reload()`,
     //     `stop()`, and `start()`, and never auto-merges or auto-deletes until explicit calls.
     let wt_log = tmp.path().join("wt_pwd.log");
+    // Keep the readiness marker outside the git worktree and commit only once so `reload()`
+    // re-running `child_cmd` cannot race `tool_stop()` and leave untracked files or index locks.
+    let wt_ready = tmp.path().join("wt.ready");
     let child_cmd = if use_git {
         format!(
-            "pwd >> '{}' && printf 'from-child\\n' > feature.txt && \
-             git add feature.txt && (git diff --cached --quiet || git commit -m 'child feat') && \
-             printf 'ok\\n' > .ready && sleep 15",
-            wt_log.display()
+            "pwd >> '{}' && if [ ! -f feature.txt ]; then \
+             printf 'from-child\\n' > feature.txt && \
+             git add feature.txt && (git diff --cached --quiet || git commit -m 'child feat'); \
+             fi && printf 'ok\\n' > '{}' && sleep 15",
+            wt_log.display(),
+            wt_ready.display()
         )
     } else {
         format!("pwd >> '{}' && printf 'from-child\\n' > feature.txt && sleep 15", wt_log.display())
@@ -745,11 +750,8 @@ async fn t28_spawn_workspace_decoupled_default_explicit_cwd_git_worktree_reload_
     assert_eq!(wt_reply["workspace_uri"], format!("workspace://{ws_backend}/feat-wt"));
     assert_eq!(wt_reply["workspace_backend"], ws_backend);
     let wt_path = std::path::PathBuf::from(wt_reply["cwd"].as_str().unwrap());
-    let marker = if use_git { wt_path.join(".ready") } else { wt_path.join("feature.txt") };
+    let marker = if use_git { wt_ready } else { wt_path.join("feature.txt") };
     assert!(wait_until(Duration::from_secs(3), || marker.is_file()).await);
-    if use_git {
-        let _ = std::fs::remove_file(wt_path.join(".ready"));
-    }
 
     let rep = h
         .reload(AgentReloadArgs {

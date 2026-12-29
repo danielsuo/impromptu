@@ -1,0 +1,175 @@
+{
+  "v": 1,
+  "id": "cos-cockpit-tier1",
+  "title": "Chief of Staff",
+  "layout": "stack",
+  "params": {
+    "scope": { "type": "string", "default": "", "url": true }
+  },
+  "capabilities": ["ui.read", "state.read:cos"],
+  "sources": {
+    "attention": {
+      "capability": "state.read:cos",
+      "read": {
+        "Nodes": {
+          "tags": ["inbox", "status:pending"],
+          "limit": 50
+        }
+      },
+      "sort": { "path": "updated_at", "dir": "desc" }
+    },
+    "drafts": {
+      "capability": "state.read:cos",
+      "read": {
+        "Nodes": {
+          "tags": ["cos.draft"],
+          "limit": 50
+        }
+      },
+      "sort": { "path": "body.created_at_ms", "dir": "desc" }
+    },
+    "commitments": {
+      "capability": "state.read:cos",
+      "read": {
+        "Nodes": {
+          "tags": ["cos.commitment"],
+          "limit": 50
+        }
+      },
+      "sort": { "path": "body.due_at_ms", "dir": "asc" }
+    },
+    "loops": {
+      "capability": "state.read:cos",
+      "read": {
+        "Nodes": {
+          "tags": ["cos.loop_run"],
+          "exclude_tags": ["status:done"],
+          "limit": 50
+        }
+      },
+      "sort": { "path": "body.updated_at_ms", "dir": "desc" }
+    },
+    "triggers": {
+      "capability": "state.read:cos",
+      "read": {
+        "Nodes": {
+          "tags": ["cos.trigger_def"],
+          "limit": 50
+        }
+      },
+      "sort": { "path": "body.title", "dir": "asc" }
+    },
+    "routines": {
+      "capability": "state.read:cos",
+      "read": {
+        "Nodes": {
+          "tags": ["cos.loop_def"],
+          "limit": 50
+        }
+      },
+      "sort": { "path": "body.title", "dir": "asc" }
+    }
+  },
+  "atoms": [
+    {
+      "kind": "section",
+      "id": "band_attention",
+      "title": "Attention & Brief",
+      "open": true,
+      "atoms": [
+        {
+          "kind": "list",
+          "id": "attention_list",
+          "source": "attention",
+          "row_key": "id",
+          "primary": "body.preview_summary",
+          "secondary": "body.scope_id",
+          "badge": "body.attention_reason",
+          "empty_label": "Nothing needs your attention right now."
+        }
+      ]
+    },
+    {
+      "kind": "section",
+      "id": "band_drafts",
+      "title": "Staged Drafts & Approvals",
+      "open": true,
+      "atoms": [
+        {
+          "kind": "list",
+          "id": "drafts_list",
+          "source": "drafts",
+          "row_key": "id",
+          "primary": "body.preview_summary",
+          "secondary": "body.target_tool",
+          "badge": "body.hwm_trust_class",
+          "empty_label": "No staged drafts awaiting approval."
+        }
+      ]
+    },
+    {
+      "kind": "section",
+      "id": "band_commitments",
+      "title": "Commitments & Follow-ups",
+      "open": true,
+      "atoms": [
+        {
+          "kind": "list",
+          "id": "commitments_list",
+          "source": "commitments",
+          "row_key": "id",
+          "primary": "body.title",
+          "secondary": "body.counterparty",
+          "badge": "body.scope_id",
+          "empty_label": "No open commitments."
+        }
+      ]
+    },
+    {
+      "kind": "section",
+      "id": "band_loops",
+      "title": "Active Loops & Listening Triggers",
+      "open": true,
+      "atoms": [
+        {
+          "kind": "list",
+          "id": "loops_list",
+          "source": "loops",
+          "row_key": "id",
+          "primary": "body.loop_def_id",
+          "secondary": "body.current_step",
+          "badge": "body.scope_id",
+          "empty_label": "No active loops running."
+        },
+        {
+          "kind": "list",
+          "id": "triggers_list",
+          "source": "triggers",
+          "row_key": "id",
+          "primary": "body.title",
+          "secondary": "body.provider_pkg",
+          "badge": "body.listener_kind",
+          "empty_label": "No listening triggers registered."
+        }
+      ]
+    },
+    {
+      "kind": "section",
+      "id": "band_routines",
+      "title": "Routines & Cadence",
+      "open": false,
+      "atoms": [
+        {
+          "kind": "list",
+          "id": "routines_list",
+          "source": "routines",
+          "row_key": "id",
+          "primary": "body.title",
+          "secondary": "body.provider_pkg",
+          "badge": "body.provider_ring",
+          "empty_label": "No routines registered."
+        }
+      ]
+    }
+  ]
+}

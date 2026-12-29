@@ -104,6 +104,7 @@ pub(crate) struct CommitCallMeta {
     pub caller_auth: Option<CommitCallerAuth>,
     pub server_now_ms: Option<i64>,
     pub validator_error: Option<Arc<Mutex<Option<CommitError>>>>,
+    pub scope_token: Option<crate::policy::ScopeToken>,
     pub(self) lease_fence: Option<LeaseFenceGuard>,
 }
 
@@ -540,6 +541,10 @@ impl StoreHooks {
         &self.store_id
     }
 
+    pub(crate) fn runtime_handle(&self) -> &tokio::runtime::Handle {
+        &self.runtime.handle
+    }
+
     pub fn policy_engine(&self) -> Arc<DeclarativePolicyEngine> {
         Arc::clone(&self.policy_engine)
     }
@@ -916,6 +921,18 @@ impl StoreHooks {
                 Some(self.commit_gate.lock().await)
             };
 
+            if let Some(ref token) = meta.scope_token {
+                let caller_trim = dedupe_caller.trim();
+                if caller_trim != token.actor() {
+                    return Err(crate::policy::ScopeError::ActorMismatch {
+                        token_actor: token.actor().to_string(),
+                        caller: caller_trim.to_string(),
+                    }
+                    .into());
+                }
+                crate::policy::verify_scope_token_live(backend.as_ref(), token)?;
+            }
+
             if let Some(ref dm) = dedupe_meta {
                 if let (Some(op_id), Some(req_hash)) =
                     (dm.client_op_id.as_deref(), dm.request_hash.as_deref())
@@ -923,6 +940,13 @@ impl StoreHooks {
                     if let Some(cached) =
                         backend.lookup_commit_dedupe(&dedupe_caller, op_id, req_hash)?
                     {
+                        if let Some(ref token) = meta.scope_token {
+                            crate::policy::verify_commit_result_in_scope(
+                                backend.as_ref(),
+                                token,
+                                &cached,
+                            )?;
+                        }
                         return Ok(cached);
                     }
                 }
@@ -965,6 +989,24 @@ impl StoreHooks {
                     attempt_ops = Some(ops_buf);
                     attempt_state = Some(state);
                 }
+                let mut scope_pre = Vec::new();
+                if let Some(ref token) = meta.scope_token {
+                    let base_ops = attempt_ops.as_deref().unwrap_or(&stamped);
+                    let eff_prov = attempt_state
+                        .as_ref()
+                        .and_then(|s| s.auth.eff_prov)
+                        .or(meta.provenance);
+                    let (scoped_ops, extra_pre) = crate::policy::prepare_scoped_commit(
+                        backend.as_ref(),
+                        token,
+                        &dedupe_caller,
+                        preconditions,
+                        base_ops,
+                        eff_prov,
+                    )?;
+                    attempt_ops = Some(scoped_ops);
+                    scope_pre = extra_pre;
+                }
                 let eff_ops = attempt_ops.as_deref().unwrap_or(&stamped);
                 let step1 = self
                     .run_before_hooks(
@@ -991,8 +1033,12 @@ impl StoreHooks {
                 )?;
                 let non_create_patch_ids =
                     collect_non_create_patch_ids(preconditions, &merged_ops, &step1.known_nodes)?;
+                let mut recorded_pre = step1.recorded_pre;
+                if !scope_pre.is_empty() {
+                    recorded_pre.extend(scope_pre);
+                }
                 let merged_pre =
-                    merge_preconditions(preconditions, step1.recorded_pre, &non_create_patch_ids);
+                    merge_preconditions(preconditions, recorded_pre, &non_create_patch_ids);
                 let commit_res = commit_backend_fenced(
                     self.after_loop.as_deref(),
                     backend.as_ref(),
@@ -1092,9 +1138,13 @@ impl StoreHooks {
         preconditions: &[Precondition],
         ops: &[CommitOp],
         commit_meta: crate::backend::CommitMeta,
+        scope_token: Option<crate::policy::ScopeToken>,
     ) -> Result<CommitResult, CommitError> {
         let mut meta = current_commit_meta();
         meta.apply_commit_meta(commit_meta);
+        if scope_token.is_some() {
+            meta.scope_token = scope_token;
+        }
         if meta.in_before {
             return Err(CommitError::Validation(
                 "recursive Store::commit inside store.commit.before is forbidden; return Output.state_patch"
@@ -1563,6 +1613,7 @@ impl BeforeAttemptState {
             caller_auth: auth.caller_auth.clone(),
             server_now_ms: Some(server_now_ms),
             validator_error: None,
+            scope_token: meta.scope_token.clone(),
             lease_fence: None,
         };
         Ok(Self { recorder, server_now_ms, auth, call_meta })

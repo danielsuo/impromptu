@@ -50,6 +50,8 @@ pub(crate) struct AgentContextInitOpts<'a> {
     pub(crate) init_plugin_state: BTreeMap<String, Value>,
     pub(crate) input_handler: Option<impromptu_services::InputHandler>,
     pub(crate) event_router: &'a Arc<EventRouter>,
+    pub(crate) turn_scope: Option<crate::scope_binding::TurnScopeSpec>,
+    pub(crate) scope_secret: Option<crate::scope_binding::ScopeSigningSecret>,
 }
 
 pub(crate) struct BootstrapBuildOpts<'a> {
@@ -90,6 +92,8 @@ pub(crate) fn init_agent_context(
         init_plugin_state,
         input_handler,
         event_router,
+        turn_scope,
+        scope_secret,
     } = opts;
     let o = &cli.opts;
     let is_ka = matches!(cmd, EngineCommand::Run { keep_alive: true, .. });
@@ -163,6 +167,68 @@ pub(crate) fn init_agent_context(
     if sw_opts.store_socket.is_none() {
         sw_opts.store_socket = services.store_socket.as_deref();
     }
+    let scope_requested =
+        turn_scope.is_some() || o.scope_id.is_some() || o.scope_token_env.is_some();
+    if scope_requested {
+        let store_path_hint = o.store.as_deref().or(services.store_path.as_deref());
+        let lookup = crate::scope_binding::ScopeSecretLookup {
+            store_path: store_path_hint,
+            store_socket: sw_opts.store_socket,
+            ..Default::default()
+        };
+        let resolved_secret = match scope_secret {
+            Some(s) => Some(s),
+            None => crate::scope_binding::resolve_store_scope_secret(lookup)?,
+        };
+        let cli_scope = o
+            .scope_id
+            .as_deref()
+            .map(|s| impromptu_store::validate_scope_id(s.trim()).map(str::to_string))
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        let scoped_host: Arc<dyn impromptu_swarm::SwarmStoreHost> =
+            if let Some(ref token_var) = o.scope_token_env {
+                if turn_scope.is_some() {
+                    return Err(
+                        "cannot combine --scope-token-env with an explicit Agent::with_turn_scope"
+                            .into(),
+                    );
+                }
+                let raw_tok = crate::scope_binding::read_scope_token_from_env(
+                    "--scope-token-env",
+                    token_var,
+                )?;
+                let secret = resolved_secret.ok_or_else(|| {
+                    format!(
+                        "--scope-token-env requires a Store signing secret (set {} or provide a 0600 .token sidecar) to verify in-process tokens",
+                        impromptu_store::STORE_ADMIN_TOKEN_ENV
+                    )
+                })?;
+                crate::swarm_store_host::ScopedSwarmStoreHost::for_signed_token(
+                    raw_tok, cli_scope, secret,
+                )
+            } else {
+                let spec = match (turn_scope, cli_scope) {
+                    (Some(ts), Some(cs)) if ts.scope_id != cs => {
+                        return Err(format!(
+                            "conflicting turn scope_id '{}' vs --scope-id '{cs}'",
+                            ts.scope_id
+                        ));
+                    }
+                    (Some(ts), _) => ts,
+                    (None, Some(cs)) => crate::scope_binding::TurnScopeSpec::for_scope(&cs)?,
+                    (None, None) => return Err("missing turn scope_id".into()),
+                };
+                let secret = match resolved_secret {
+                    Some(s) => s,
+                    None => crate::scope_binding::ScopeSigningSecret::generate_ephemeral()?,
+                };
+                crate::swarm_store_host::ScopedSwarmStoreHost::for_spec(spec, secret)
+            };
+        ctx.extensions.insert(Arc::clone(&scoped_host));
+        ctx.extensions.insert(crate::scoped_services_turn_host());
+        sw_opts.store_host = Some(scoped_host);
+    }
     let w = wire_store_agent_context(
         &mut ctx,
         cfg,
@@ -171,6 +237,12 @@ pub(crate) fn init_agent_context(
         o.principal.as_deref(),
         sw_opts,
     )?;
+    if scope_requested && w.store.is_none() {
+        return Err(
+            "--scope-id / --scope-token-env requires an attached Store (pass --store or configure [store])"
+                .into(),
+        );
+    }
     let seq = NEXT_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
     let sess = format!("{bin}-{}-{seq}", std::process::id());
     let headless = is_headless(cmd, o.output_format);

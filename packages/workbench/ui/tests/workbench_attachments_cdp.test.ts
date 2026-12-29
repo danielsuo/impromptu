@@ -436,6 +436,7 @@ describe('packages/workbench/ui — omnibox attachment paperclip & source picker
   let baseUrl = '';
   let chrome: ChildProcess;
   let cdp: CdpSession;
+  let cdpHttpOrigin = '';
   let tmpDir = '';
   let activeSources: SourceDescriptor[] = [];
   let disabledPlugins: string[] = [];
@@ -999,6 +1000,7 @@ describe('packages/workbench/ui — omnibox attachment paperclip & source picker
     const browserCdp = await openCdp(wsUrl);
     const { targetId } = (await browserCdp.send('Target.createTarget', { url: 'about:blank' })) as { targetId: string };
     const origin = new URL(wsUrl).origin.replace('ws://', 'http://');
+    cdpHttpOrigin = origin;
     const targets = (await (await fetch(`${origin}/json/list`)).json()) as Array<{ id: string; webSocketDebuggerUrl: string }>;
     const pageTarget = targets.find((t) => t.id === targetId);
     assert.ok(pageTarget?.webSocketDebuggerUrl, 'page target WS URL');
@@ -3336,5 +3338,503 @@ describe('packages/workbench/ui — omnibox attachment paperclip & source picker
 
     assert.deepEqual(diffResidue(baseEsc, await captureResidue(cdp, undefined, undefined, '#workbench-omnibox [data-part="attach"]')), [], 'post-dialog zero residue');
     assert.deepEqual(pageErrors, [], `unexpected page errors: ${pageErrors.join('; ')}`);
+  });
+
+  it('10. direct-store StaticUiHost: preserves manifest fs:files across busy-boot/resync, merges dynamic Store nodes, honors plugin disable, and hides on empty manifest', async () => {
+    assert.ok(CHROME, 'Chrome binary required');
+    // Dedicated minimal StaticUiHost Direct-Store server so live SSE/SyncEngine + /api/mvp/plugins
+    // + /stores/main/api/v1/{read,events} exercise the exact production StaticUiHost code path.
+    let dsManifestSources: SourceDescriptor[] = [FS_SOURCE];
+    let dsDisabledPlugins: string[] = [];
+    let dsStoreNodes: Array<Record<string, unknown>> = [];
+    let dsHeadSeq = 10;
+    let dsFailAttachmentRead = false;
+    let dsHoldAttachmentReads = false;
+    const dsHeldAttachmentReads: Array<() => void> = [];
+    let dsAttachmentReadCount = 0;
+    let dsManifestFetchCount = 0;
+    let dsSseConnectCount = 0;
+    const dsSseClients = new Set<ServerResponse>();
+    const dsErrors: string[] = [];
+
+    const buildDsHtml = (initial: readonly SourceDescriptor[], disabled: readonly string[]): string => {
+      const compCss = readdirSync(resolve(REPO_ROOT, 'ui/components'))
+        .filter((f) => f.endsWith('.css') && f !== 'canvas_annotator.css')
+        .sort()
+        .map((f) => `  <link rel="stylesheet" href="/repo/ui/components/${f}">`)
+        .join('\n');
+      const wbCss = readdirSync(resolve(REPO_ROOT, 'packages/workbench/ui'))
+        .filter((f) => f.endsWith('.css'))
+        .sort()
+        .map((f) => `  <link rel="stylesheet" href="/repo/packages/workbench/ui/${f}">`)
+        .join('\n');
+      const inlineMf = JSON.stringify({
+        enabled: [],
+        disabled,
+        attachmentSources: initial,
+      }).replace(/</g, '\\u003c');
+      return `<!doctype html>
+<html lang="en" data-theme="default" data-mode="dark" data-motion="reduce">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="imp-static-shell" content="1">
+  <title>Direct-Store Attachments Parity CDP</title>
+  <link rel="stylesheet" href="/repo/ui/dist/theme.css">
+  <link rel="stylesheet" href="/repo/ui/dist/boot.css">
+${compCss}
+${wbCss}
+  <script type="importmap">
+  {
+    "imports": {
+      "@imp/theme": "/assets/ui/theme/index.js",
+      "@imp/core/": "/assets/ui/core/",
+      "@imp/components/": "/assets/ui/components/"
+    }
+  }
+  </script>
+  <script type="application/json" id="imp-mvp-plugins">${inlineMf}</script>
+</head>
+<body>
+  <div id="app"></div>
+  <script type="module">
+    import { mountWorkbench, createMemoryUrlDriver } from '/repo/packages/workbench/ui/dist/index.js';
+    window.__wb = mountWorkbench(document.getElementById('app'), {
+      url: createMemoryUrlDriver(),
+      initialPages: [{
+        id: 'chat',
+        plugin: 'swarm',
+        title: 'Chat',
+        icon: 'message-circle',
+        nav: 'primary',
+        navOrder: 10,
+        defaultPriority: 10,
+        layout: 'split',
+        widget: 'swarm.feed',
+        detailWidget: 'swarm.thread',
+        detailParam: 'thread',
+        params: ['channel', 'thread'],
+        scopeParam: 'channel',
+      }],
+      initialPlugins: [{
+        plugin: 'swarm',
+        composer: {
+          commandId: 'swarm.message.send',
+          targetPageId: 'chat',
+          detailParam: 'thread',
+          supportsAttachments: true,
+        },
+        commands: [{
+          id: 'swarm.message.send',
+          title: 'Send',
+          description: 'Send a message.',
+          category: 'Chat',
+          door: 'two-way',
+          capabilities: [],
+          expose: { omnibox: false },
+          run: () => ({ ok: true }),
+        }],
+      }],
+    });
+  </script>
+</body>
+</html>`;
+    };
+
+    const dsServer = createServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      const p = url.pathname;
+      if (p === '/') {
+        const html = Buffer.from(buildDsHtml(dsManifestSources, dsDisabledPlugins));
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'content-length': String(html.length) });
+        res.end(html);
+        return;
+      }
+      if (p.startsWith('/assets/ui/')) {
+        const rel = decodeURIComponent(p.slice('/assets/'.length));
+        const slash = rel.lastIndexOf('/');
+        const abs = slash > 0 ? resolve(REPO_ROOT, rel.slice(0, slash), 'dist', rel.slice(slash + 1)) : '';
+        if (!abs || !abs.startsWith(REPO_ROOT + '/') || !existsSync(abs)) {
+          res.writeHead(404); res.end('not found'); return;
+        }
+        res.writeHead(200, { 'content-type': MIME[extname(abs)] ?? 'application/octet-stream' });
+        res.end(readFileSync(abs));
+        return;
+      }
+      if (p.startsWith('/repo/')) {
+        const rel = decodeURIComponent(p.slice('/repo/'.length));
+        const abs = resolve(REPO_ROOT, rel);
+        if (!abs.startsWith(REPO_ROOT + '/') || !existsSync(abs)) {
+          res.writeHead(404); res.end('not found'); return;
+        }
+        res.writeHead(200, { 'content-type': MIME[extname(abs)] ?? 'application/octet-stream' });
+        res.end(readFileSync(abs));
+        return;
+      }
+      if (p === '/config.json') {
+        sendJson(res, 200, { stores: [{ id: 'main', url: '/stores/main', label: 'Primary' }], default_store: 'main' });
+        return;
+      }
+      if (p === '/api/mvp/plugins') {
+        dsManifestFetchCount += 1;
+        sendJson(res, 200, { enabled: [], disabled: dsDisabledPlugins, attachmentSources: dsManifestSources });
+        return;
+      }
+      if (p === '/stores/main/api/hello' || p === '/api/hello') {
+        sendJson(res, 200, { store_uid: 'ds-att-uid', schema_version: 1, head_seq: dsHeadSeq, events_floor_seq: 0 });
+        return;
+      }
+      if (p === '/stores/main/api/v1/events') {
+        dsSseConnectCount += 1;
+        res.writeHead(200, {
+          'content-type': 'text/event-stream',
+          'cache-control': 'no-cache',
+          connection: 'keep-alive',
+        });
+        // Simulate busy-boot ONLY on the first SSE connection: hello reports bootHelloSeq, then
+        // immediate gap/resync reports head_seq = bootHelloSeq + 2 (matching live busy-Store
+        // !isBootCatchup where ev.headSeq !== bootHelloSeq). On reconnect, emit matching head_seq
+        // so SyncEngine settles in steady live mode.
+        const helloSeq = dsHeadSeq;
+        res.write(`event: hello\ndata: ${JSON.stringify({
+          store_uid: 'ds-att-uid',
+          schema_version: 1,
+          head_seq: helloSeq,
+          events_floor_seq: 0,
+        })}\n\n`);
+        if (dsSseConnectCount === 1) {
+          dsHeadSeq = helloSeq + 2;
+          res.write(`event: resync\ndata: ${JSON.stringify({
+            store_uid: 'ds-att-uid',
+            schema_version: 1,
+            head_seq: dsHeadSeq,
+            reason: 'gap_exceeded',
+          })}\n\n`);
+        }
+        dsSseClients.add(res);
+        req.on('close', () => dsSseClients.delete(res));
+        return;
+      }
+      if (p === '/stores/main/api/v1/events_page' && req.method === 'GET') {
+        sendJson(res, 200, { events: [], head_seq: dsHeadSeq, has_more: false });
+        return;
+      }
+      if (p === '/stores/main/api/v1/table_revs' && req.method === 'POST') {
+        res.writeHead(200, {
+          'content-type': 'application/json',
+          'x-imp-store-seq': String(dsHeadSeq),
+        });
+        res.end(JSON.stringify({ revs: {} }));
+        return;
+      }
+      if (p === '/stores/main/api/v1/query' && req.method === 'POST') {
+        res.writeHead(200, {
+          'content-type': 'application/json',
+          'x-imp-store-seq': String(dsHeadSeq),
+        });
+        res.end(JSON.stringify({ result: { items: [], nodes: [], has_more: false, next_cursor: null } }));
+        return;
+      }
+      if (p === '/stores/main/api/v1/read' && req.method === 'POST') {
+        const rawBody = await readBody(req);
+        const parsed = JSON.parse(rawBody.toString('utf8') || '{}') as Record<string, unknown>;
+        const readObj = (parsed['read'] && typeof parsed['read'] === 'object'
+          ? (parsed['read'] as Record<string, unknown>)
+          : parsed);
+        const nodesReq = readObj['Nodes'] as { tags?: string[] } | undefined;
+        if (nodesReq && Array.isArray(nodesReq.tags) && nodesReq.tags.includes('attachment_source')) {
+          dsAttachmentReadCount += 1;
+          if (dsHoldAttachmentReads) {
+            await new Promise<void>((r) => dsHeldAttachmentReads.push(r));
+          }
+          if (dsFailAttachmentRead) {
+            res.writeHead(503, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ error: 'temporary store failure' }));
+            return;
+          }
+          res.writeHead(200, {
+            'content-type': 'application/json',
+            'x-imp-store-seq': String(dsHeadSeq),
+          });
+          res.end(JSON.stringify({ result: { Nodes: dsStoreNodes } }));
+          return;
+        }
+        if (readObj['Snapshot'] && typeof readObj['Snapshot'] === 'object') {
+          const reads = ((readObj['Snapshot'] as { reads?: unknown[] }).reads ?? []);
+          const results = reads.map((r) => {
+            if (r && typeof r === 'object' && 'Nodes' in r) return { Nodes: [] };
+            if (r && typeof r === 'object' && 'Edges' in r) return { Edges: [] };
+            if (r && typeof r === 'object' && 'Node' in r) return { Node: null };
+            return { Nodes: [] };
+          });
+          res.writeHead(200, {
+            'content-type': 'application/json',
+            'x-imp-store-seq': String(dsHeadSeq),
+          });
+          res.end(JSON.stringify({ result: { Snapshot: { results } } }));
+          return;
+        }
+        res.writeHead(200, {
+          'content-type': 'application/json',
+          'x-imp-store-seq': String(dsHeadSeq),
+        });
+        res.end(JSON.stringify({ result: { Nodes: [], Node: null, Edges: [] } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end('not found');
+    });
+
+    await new Promise<void>((r) => dsServer.listen(0, '127.0.0.1', () => r()));
+    const dsPort = (dsServer.address() as AddressInfo).port;
+    const dsOrigin = `http://127.0.0.1:${dsPort}`;
+    const dsSendSse = (event: string, data: unknown): void => {
+      const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+      for (const c of dsSseClients) c.write(frame);
+    };
+
+    // Open a dedicated CDP target against dsServer so the main test tab stays untouched.
+    const created = await cdp.send('Target.createTarget', { url: 'about:blank' });
+    const targetId = String(created['targetId']);
+    const listResp = await fetch(`${cdpHttpOrigin}/json/list`);
+    const targets = (await listResp.json()) as Array<{ id: string; webSocketDebuggerUrl?: string }>;
+    const targetWs = targets.find((t) => t.id === targetId)?.webSocketDebuggerUrl;
+    assert.ok(targetWs, 'expected dedicated CDP target websocket');
+    const dsCdp = await openCdp(targetWs);
+    await dsCdp.send('Page.enable');
+    await dsCdp.send('Runtime.enable');
+    dsCdp.on('Runtime.exceptionThrown', (p) => {
+      dsErrors.push(JSON.stringify(p['exceptionDetails'] ?? p));
+    });
+
+    const dsEval = async (expression: string): Promise<unknown> => {
+      const res = await dsCdp.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+      if (res['exceptionDetails']) throw new Error(`DS eval failed: ${JSON.stringify(res['exceptionDetails'])}`);
+      return (res['result'] as { value?: unknown } | undefined)?.value;
+    };
+    const dsWaitFor = async (expr: string, label: string, timeoutMs = 8000): Promise<void> => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (await dsEval(`Boolean(${expr})`)) return;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const diag = await dsEval(`({
+        wb: Boolean(window.__wb),
+        hidden: document.querySelector('[data-part="attach"]')?.hidden ?? null,
+        sources: window.__wb?.attachmentSources?.value ?? null,
+        href: location.href,
+      })`);
+      throw new Error(`Timed out waiting for ${label}: ${JSON.stringify({ diag, dsErrors, dsManifestFetchCount, dsAttachmentReadCount, sseCount: dsSseClients.size })}`);
+    };
+
+    let dsStep = 'init';
+    try {
+      // (a) Busy-boot (headSeq !== bootHelloSeq) + explicit SSE resync with 0 Store attachment_source nodes:
+      // fs:files from inline manifest MUST survive and attachBtn.hidden MUST stay false.
+      dsStep = 'nav-a';
+      await dsCdp.send('Page.navigate', { url: `${dsOrigin}/` });
+      dsStep = 'mount-a';
+      await dsWaitFor('Boolean(window.__wb && document.querySelector(\'[data-part="attach"]\'))', 'DS shell mounted');
+      dsStep = 'busy-boot-read';
+      await waitUntil(() => dsAttachmentReadCount >= 1, 'busy-boot triggered direct-store attachment_source read');
+      await new Promise((r) => setTimeout(r, 120));
+      assert.equal(await dsEval('document.querySelector(\'[data-part="attach"]\').hidden'), false, 'paperclip must stay visible after busy-boot direct-store resync with 0 Store nodes');
+      const afterBusyBoot = (await dsEval('window.__wb.attachmentSources.value')) as Array<Record<string, unknown>>;
+      assert.deepEqual(afterBusyBoot.map((s) => s['key']), ['fs:files']);
+      assert.equal(afterBusyBoot[0]!['upload'], true, 'full manifest descriptor (upload:true) preserved');
+      assert.equal(afterBusyBoot[0]!['description'], FS_SOURCE.description, 'full manifest description preserved');
+
+      // Explicit subsequent SSE resync with 0 Store nodes keeps fs:files visible without extra /api/mvp/plugins fetch.
+      dsStep = 'resync-a2';
+      const mfBeforeResync = dsManifestFetchCount;
+      const readsBeforeResync = dsAttachmentReadCount;
+      dsHeadSeq += 5;
+      dsSendSse('resync', { store_uid: 'ds-att-uid', schema_version: 1, head_seq: dsHeadSeq, reason: 'gap_exceeded' });
+      await waitUntil(() => dsAttachmentReadCount > readsBeforeResync, 'subsequent SSE resync queried direct-store');
+      await new Promise((r) => setTimeout(r, 100));
+      assert.equal(await dsEval('document.querySelector(\'[data-part="attach"]\').hidden'), false, 'paperclip must stay visible after subsequent SSE resync');
+      assert.equal(dsManifestFetchCount, mfBeforeResync, 'normal headSeq resync must not re-fetch /api/mvp/plugins');
+
+      // (b) Dynamic Store attachment_source node added -> merged alongside fs:files without duplication;
+      // overlapping fs:files Store node preserves manifest full descriptor fields; deleting Store node removes it cleanly.
+      dsStep = 'merge-b';
+      dsStoreNodes = [
+        {
+          id: 'att-src:notes:snippets',
+          tags: ['attachment_source'],
+          body: {
+            plugin: 'notes',
+            id: 'snippets',
+            label: 'Snippets',
+            description: 'Reusable snippets',
+            icon: 'code',
+            group: 'notes',
+            browse: true,
+            upload: false,
+            order: 20,
+          },
+        },
+        {
+          id: 'att-src:fs:files',
+          tags: ['attachment_source'],
+          body: { plugin: 'fs', id: 'files', label: 'Files (Store minimal)' },
+        },
+      ];
+      await dsEval('window.__wb.refreshAttachmentSources()');
+      await dsWaitFor('window.__wb.attachmentSources.value.length === 2', 'merged manifest fs:files + Store notes:snippets');
+      const merged = (await dsEval('window.__wb.attachmentSources.value')) as Array<Record<string, unknown>>;
+      assert.deepEqual(merged.map((s) => s['key']), ['fs:files', 'notes:snippets'], 'deduped without duplicating fs:files');
+      assert.equal(merged[0]!['upload'], true, 'manifest fs:files descriptor fields preserved when Store shares key');
+      assert.equal(merged[0]!['description'], FS_SOURCE.description, 'manifest fs:files description preserved when Store shares key');
+      assert.equal(merged[1]!['icon'], 'code', 'Store node icon preserved');
+      assert.equal(merged[1]!['description'], 'Reusable snippets', 'Store node description preserved');
+
+      // Transient error on fetchAttachmentSourcesDirect preserves last-known sources (both manifest & Store).
+      dsStep = 'err-b';
+      dsFailAttachmentRead = true;
+      await dsEval('window.__wb.refreshAttachmentSources()');
+      await new Promise((r) => setTimeout(r, 80));
+      const afterError = (await dsEval('window.__wb.attachmentSources.value')) as Array<Record<string, unknown>>;
+      assert.deepEqual(afterError.map((s) => s['key']), ['fs:files', 'notes:snippets'], 'transient error preserves last-known sources');
+      dsFailAttachmentRead = false;
+
+      // Deleting the Store attachment_source node removes notes:snippets while manifest fs:files stays visible.
+      dsStep = 'delete-b';
+      dsStoreNodes = [];
+      await dsEval('window.__wb.refreshAttachmentSources()');
+      await dsWaitFor('window.__wb.attachmentSources.value.length === 1', 'deleted Store node removed while fs:files stays');
+      assert.deepEqual(
+        await dsEval('window.__wb.attachmentSources.value.map((s) => s.key)'),
+        ['fs:files'],
+      );
+      assert.equal(await dsEval('document.querySelector(\'[data-part="attach"]\').hidden'), false);
+
+      // (c) Disabling `fs` in /api/mvp/plugins hides fs:files and subsequent direct-store resync does NOT un-disable `fs`.
+      dsStep = 'disable-c';
+      dsStoreNodes = [
+        { id: 'att-src:fs:files', tags: ['attachment_source'], body: { plugin: 'fs', id: 'files', label: 'Files' } },
+      ];
+      dsManifestSources = [FS_SOURCE];
+      dsDisabledPlugins = ['fs'];
+      dsHeadSeq += 1;
+      dsSendSse('store_event', {
+        store_id: 'main',
+        seq: dsHeadSeq,
+        kind: 'plugin.group_toggled',
+        actor: 'system',
+        target: 'plugin:fs',
+        payload: { group: 'fs', enabled: false },
+        created_at: Date.now(),
+      });
+      await dsWaitFor(
+        'document.querySelector(\'[data-part="attach"]\').hidden === true && window.__wb.attachmentSources.value.length === 0',
+        'disabling fs via plugin event hides paperclip',
+      );
+      // Fire another resync while Store still has fs:files node -> disabled fs MUST NOT be resurrected!
+      dsStep = 'resync-while-disabled-c';
+      const readsBeforeDisabledResync = dsAttachmentReadCount;
+      dsHeadSeq += 2;
+      dsSendSse('resync', { store_uid: 'ds-att-uid', schema_version: 1, head_seq: dsHeadSeq, reason: 'gap_exceeded' });
+      await waitUntil(() => dsAttachmentReadCount > readsBeforeDisabledResync, 'resync while fs disabled');
+      await new Promise((r) => setTimeout(r, 100));
+      assert.equal(await dsEval('document.querySelector(\'[data-part="attach"]\').hidden'), true, 'resync must NOT resurrect disabled fs plugin');
+      assert.deepEqual(await dsEval('window.__wb.attachmentSources.value'), []);
+
+      // Re-enable fs via plugin event -> manifest refresh un-disables fs and paperclip returns.
+      dsStep = 'reenable-c';
+      dsDisabledPlugins = [];
+      dsManifestSources = [FS_SOURCE];
+      dsStoreNodes = [];
+      dsHeadSeq += 1;
+      dsSendSse('store_event', {
+        store_id: 'main',
+        seq: dsHeadSeq,
+        kind: 'plugin.group_toggled',
+        actor: 'system',
+        target: 'plugin:fs',
+        payload: { group: 'fs', enabled: true },
+        created_at: Date.now(),
+      });
+      await dsWaitFor('document.querySelector(\'[data-part="attach"]\').hidden === false', 're-enabling fs restores paperclip');
+
+      // Out-of-order / stale response cancellation: hold an older refreshAttachmentSources(), run a newer one,
+      // then release the older response -> newer state wins.
+      dsStep = 'stale-seq';
+      dsHoldAttachmentReads = true;
+      dsStoreNodes = [{ id: 'att-src:stale:one', tags: ['attachment_source'], body: { plugin: 'stale', id: 'one', label: 'Stale' } }];
+      const staleRefreshP = dsEval('window.__wb.refreshAttachmentSources()');
+      await waitUntil(() => dsHeldAttachmentReads.length === 1, 'stale refresh held');
+      dsHoldAttachmentReads = false;
+      dsStoreNodes = [{ id: 'att-src:fresh:two', tags: ['attachment_source'], body: { plugin: 'fresh', id: 'two', label: 'Fresh' } }];
+      await dsEval('window.__wb.refreshAttachmentSources()');
+      await dsWaitFor('window.__wb.attachmentSources.value.some((s) => s.key === "fresh:two")', 'fresh refresh applied');
+      dsHeldAttachmentReads.shift()!();
+      await staleRefreshP;
+      await new Promise((r) => setTimeout(r, 50));
+      assert.deepEqual(
+        await dsEval('window.__wb.attachmentSources.value.map((s) => s.key)'),
+        ['fs:files', 'fresh:two'],
+        'stale refreshAttachmentSources response must not overwrite newer result',
+      );
+
+      // (d) OSS / empty-manifest (attachmentSources: []) + 0 Store nodes keeps attachBtn.hidden === true.
+      dsStep = 'empty-d';
+      dsManifestSources = [];
+      dsDisabledPlugins = [];
+      dsStoreNodes = [];
+      await dsCdp.send('Page.navigate', { url: `${dsOrigin}/?empty=1` });
+      await dsWaitFor('location.search === "?empty=1" && Boolean(window.__wb && document.querySelector(\'[data-part="attach"]\'))', 'empty-manifest DS shell mounted');
+      await new Promise((r) => setTimeout(r, 120));
+      assert.equal(await dsEval('document.querySelector(\'[data-part="attach"]\').hidden'), true, 'empty manifest + 0 Store nodes keeps paperclip hidden');
+      assert.deepEqual(await dsEval('window.__wb.attachmentSources.value'), []);
+
+      // (e) Custom options.backend.fetchAttachmentSources override in Direct-Store mode still takes precedence.
+      dsStep = 'override-e';
+      const overrideRes = (await dsEval(`(async () => {
+        const { mountWorkbench, createMemoryUrlDriver } = await import('/repo/packages/workbench/ui/dist/index.js');
+        const host = document.createElement('div');
+        document.body.appendChild(host);
+        let overrideCalls = 0;
+        const customSrc = {
+          key: 'custom:pick',
+          plugin: 'custom',
+          id: 'pick',
+          label: 'Custom Pick',
+          icon: 'plus',
+          browse: true,
+          upload: false,
+          maxBytes: 1024,
+          order: 5,
+        };
+        const wb2 = mountWorkbench(host, {
+          url: createMemoryUrlDriver(),
+          connectEvents: false,
+          loadPlugins: false,
+          backend: {
+            fetchAttachmentSources: async () => {
+              overrideCalls += 1;
+              return [customSrc];
+            },
+          },
+        });
+        await wb2.refreshAttachmentSources();
+        const keys = wb2.attachmentSources.value.map((s) => s.key);
+        wb2.destroy();
+        host.remove();
+        return { overrideCalls, keys };
+      })()`)) as { overrideCalls: number; keys: string[] };
+      assert.ok(overrideRes.overrideCalls >= 1, 'custom backend.fetchAttachmentSources invoked');
+      assert.deepEqual(overrideRes.keys, ['custom:pick'], 'custom override populates attachmentSources');
+
+      assert.deepEqual(dsErrors, [], `unexpected DS page errors: ${dsErrors.join('; ')}`);
+    } catch (err) {
+      throw new Error(`[step=${dsStep}] ${err instanceof Error ? err.message : String(err)} [diag: reads=${dsAttachmentReadCount}, mf=${dsManifestFetchCount}, sseConnects=${dsSseConnectCount}, sse=${dsSseClients.size}, dsErrors=${JSON.stringify(dsErrors)}]`);
+    } finally {
+      while (dsHeldAttachmentReads.length > 0) dsHeldAttachmentReads.shift()!();
+      dsCdp.close();
+      await cdp.send('Target.closeTarget', { targetId }).catch(() => {});
+      for (const c of dsSseClients) c.end();
+      await new Promise<void>((r) => dsServer.close(() => r()));
+    }
   });
 });

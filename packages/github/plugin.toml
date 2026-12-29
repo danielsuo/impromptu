@@ -56,6 +56,7 @@ bot_login = { type = ["string", "null"], minLength = 1, title = "Bot login", des
 max_pages_per_poll = { type = "integer", minimum = 1, maximum = 50, default = 5, title = "Max pages per poll", description = "Maximum pagination pages followed per repo per poll cycle.", "x-reload" = "hot" }
 blocked_hosts = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Extra blocked hosts", description = "Additional private/internal host suffixes blocked when public_safe is true.", "x-reload" = "hot", "x-advanced" = true }
 blocked_patterns = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Extra blocked patterns", description = "Additional case-insensitive substrings blocked when public_safe is true.", "x-reload" = "hot", "x-advanced" = true }
+policy = { type = ["object", "null"], title = "Host policy ceiling", description = "Optional host-level GitHub repository, action, and approval policy ceiling; per-Scope policies may only tighten it.", "x-reload" = "hot", "x-advanced" = true }
 repos = { type = "array", items = { type = "object" }, default = [], title = "Repositories", description = "Configured GitHub repositories (owner/repo) to poll and target by default.", "x-reload" = "restart" }
 
 [[config_schema."x-sections"]]

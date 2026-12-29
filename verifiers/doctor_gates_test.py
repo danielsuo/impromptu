@@ -1102,6 +1102,7 @@ class DoctorGatesTest(unittest.TestCase):
         for c in (
             "aes-gcm",
             "chacha20poly1305",
+            "chrono-tz",
             "futures-util",
             "hkdf",
             "hmac",
@@ -1114,7 +1115,7 @@ class DoctorGatesTest(unittest.TestCase):
     )
     _write(self.ws / "Cargo.toml", orig_cargo + extra)
     res = self._run_doctor()
-    self._assert_fail(res, "exceeds ceiling 51")
+    self._assert_fail(res, "exceeds ceiling 52")
     self._assert_fail(res, "unaudited external crate(s)")
 
     _write(

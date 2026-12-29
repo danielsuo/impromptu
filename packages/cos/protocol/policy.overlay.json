@@ -1,0 +1,175 @@
+{
+  "policy:graph_schema": {
+    "nodes": [
+      {
+        "kind": "cos.loop_def",
+        "id_prefix": "cos:loop_def:",
+        "id_regex": "^cos:loop_def:\\S+$"
+      },
+      {
+        "kind": "cos.trigger_def",
+        "id_prefix": "cos:trigger_def:",
+        "id_regex": "^cos:trigger_def:\\S+$"
+      },
+      {
+        "kind": "cos.loop_binding",
+        "id_prefix": "cos:binding:",
+        "id_regex": "^cos:binding:\\S+$"
+      },
+      {
+        "kind": "cos.loop_run",
+        "id_prefix": "cos:run:",
+        "id_regex": "^cos:run:\\S+$"
+      },
+      {
+        "kind": "cos.commitment",
+        "id_prefix": "cos:commit:",
+        "id_regex": "^cos:commit:\\S+$"
+      },
+      {
+        "kind": "cos.draft",
+        "id_prefix": "cos:draft:",
+        "id_regex": "^cos:draft:\\S+$"
+      }
+    ],
+    "edges": [
+      {
+        "kind": "cos.binds_loop",
+        "from_kinds": ["cos.loop_binding"],
+        "to_kinds": ["cos.loop_def"]
+      },
+      {
+        "kind": "cos.uses_trigger",
+        "from_kinds": ["cos.loop_def", "cos.loop_binding"],
+        "to_kinds": ["cos.trigger_def"]
+      },
+      {
+        "kind": "cos.owns_trigger",
+        "from_kinds": ["cos.loop_binding"],
+        "to_kinds": ["cron_trigger"]
+      },
+      {
+        "kind": "cos.tracks_commitment",
+        "from_kinds": ["cos.loop_run"],
+        "to_kinds": ["cos.commitment"]
+      },
+      {
+        "kind": "cos.staged_draft",
+        "from_kinds": ["cos.loop_run"],
+        "to_kinds": ["cos.draft"]
+      },
+      {
+        "kind": "cos.instance_of",
+        "from_kinds": ["cos.loop_run"],
+        "to_kinds": ["cos.loop_binding", "cos.loop_def"]
+      }
+    ]
+  },
+  "policy:rbac": {
+    "node_kind_rules": {
+      "cos.draft": {
+        "sender_and_assignee_only": true,
+        "assignee_field": "approver_principal"
+      }
+    },
+    "node_id_prefix_rules": {
+      "cos:draft:": {
+        "sender_and_assignee_only": true,
+        "assignee_field": "approver_principal"
+      }
+    }
+  },
+  "policy:node_rules": {
+    "rules": [
+      {
+        "selector": {
+          "kinds": ["cos.loop_def", "cos.trigger_def", "cos.loop_binding"]
+        },
+        "reject_provenance": ["untrusted_data"],
+        "human_only_fields": [
+          "approved_by",
+          "approved_sha256",
+          "enabled",
+          "stage_policy"
+        ],
+        "forbid_proto_keys": true,
+        "max_body_bytes": 65536
+      },
+      {
+        "selector": {
+          "kinds": ["cos.loop_run"]
+        },
+        "monotonic_max_fields": [
+          "epoch",
+          "step_seq",
+          "iteration",
+          "last_fencing_token"
+        ],
+        "monotonic_min_enum": {
+          "hwm_trust_class": [
+            "trusted_system",
+            "verified_human",
+            "internal_tool",
+            "model_generated",
+            "untrusted_external"
+          ]
+        },
+        "immutable_fields_for_non_human": [
+          "scope_id",
+          "loop_def_id",
+          "approved_sha256",
+          "acting_mode"
+        ],
+        "forbid_proto_keys": true,
+        "max_body_bytes": 65536
+      },
+      {
+        "selector": {
+          "kinds": ["cos.commitment"]
+        },
+        "reject_provenance": ["untrusted_data"],
+        "immutable_fields_for_non_human": ["scope_id"],
+        "forbid_proto_keys": true,
+        "max_body_bytes": 65536
+      },
+      {
+        "selector": {
+          "kinds": ["cos.draft"]
+        },
+        "reject_provenance": ["untrusted_data"],
+        "human_only_fields": [
+          "approved_by",
+          "approved_digest",
+          "approval_decision"
+        ],
+        "immutable_fields_for_non_human": [
+          "scope_id",
+          "payload_sha256",
+          "target_tool",
+          "approver_principal"
+        ],
+        "forbid_proto_keys": true,
+        "max_body_bytes": 65536
+      }
+    ]
+  },
+  "policy:state_machine": {
+    "machines": [
+      {
+        "kind": "cos.loop_run",
+        "tag_prefix": "status:",
+        "single_value": true,
+        "allowed_values": [
+          "ready",
+          "running",
+          "sleeping",
+          "waiting_event",
+          "paused_human",
+          "paused",
+          "circuit_open",
+          "done"
+        ]
+      }
+    ]
+  }
+}

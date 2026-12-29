@@ -15,8 +15,9 @@ use impromptu_store::{
     TableSpec, STORE_PRINCIPAL,
 };
 use impromptu_swarm::chat_digest::{
-    advance_agent_chat_watermark, build_human_side_chat_digest, ensure_agent_chat_watermarks_table,
-    watermark_pk, BuildDigestReq, DigestMemberRole, DigestProvenance, TABLE_AGENT_CHAT_WATERMARKS,
+    advance_agent_chat_watermark, build_human_side_chat_digest,
+    build_human_side_chat_digest_with_metadata, ensure_agent_chat_watermarks_table, watermark_pk,
+    BuildDigestReq, DigestMemberRole, DigestProvenance, TABLE_AGENT_CHAT_WATERMARKS,
     TAG_AUDIENCE_AGENT, TAG_AUDIENCE_PEOPLE,
 };
 use impromptu_swarm::edges::{channel_create, channel_subscribe, ChannelCreateReq, ChannelSubReq};
@@ -1546,4 +1547,168 @@ fn inv_mp_02_digest_single_user_and_empty_roster_multi_user_parity() {
     }
 
     assert!(failures.is_empty(), "EC4 failures:\n{}", failures.join("\n"));
+}
+
+#[test]
+fn scoped_store_side_chat_digest_requires_raw_metadata_and_preserves_rbac() {
+    use impromptu_core::state::{
+        ReadAuthorizerHandle, DEFAULT_HUMAN_PRINCIPAL, OMITTED_ACTOR, POLICY_RBAC,
+    };
+    use std::collections::BTreeSet;
+
+    const SECRET: [u8; 32] = [0x3cu8; 32];
+    let st = in_memory_store();
+    st.install_hook_plugin(&ProtectedWrites::default()).unwrap();
+    let post_scoped = |id: &str, author: &str, extra_tags: &[&str]| {
+        let mut tags = vec!["message", TAG_AUDIENCE_PEOPLE, "channel:eng"];
+        tags.extend_from_slice(extra_tags);
+        raw_put_node(
+            &st,
+            author,
+            id,
+            &tags,
+            json!({
+                "channel": "eng",
+                "audience": "people",
+                "body": format!("msg {id}"),
+            }),
+        );
+    };
+    // Pre-seed before `set_multi_user(true)` because multi-user commits reject `human:owner`.
+    post_scoped("msg-default-owner", DEFAULT_HUMAN_PRINCIPAL, &["scope_id:proj-a"]);
+    st.set_multi_user(true).unwrap();
+    seed_store_members(
+        &st,
+        &[
+            ("human:alice", "owner", "active"),
+            ("human:bob", "member", "active"),
+            ("human:rev", "owner", "revoked"),
+        ],
+    );
+    st.node_put(
+        &Caller::store(),
+        NodePutReq {
+            id: Some(POLICY_RBAC.into()),
+            tags: vec!["policy".into()],
+            body: json!({
+                "enabled": true,
+                "members_table": "store_members",
+                "node_id_prefix_rules": {
+                    "secret:": { "min_read_role": "owner", "min_write_role": "owner" }
+                }
+            }),
+            expected_version: None,
+        },
+    )
+    .unwrap();
+
+    let alice = Caller::raw("human:alice");
+    let bob = Caller::raw("human:bob");
+    st.create_scope(&alice, "proj-a", "human:alice").unwrap();
+    st.create_scope(&alice, "proj-b", "human:alice").unwrap();
+
+    post_scoped("msg-alice", "human:alice", &["scope_id:proj-a"]);
+    post_scoped("msg-rev", "human:rev", &["scope_id:proj-a"]);
+    post_scoped(
+        "msg-owner-only",
+        "human:alice",
+        &["scope_id:proj-a", "visibility:owner_only"],
+    );
+    post_scoped("secret:msg-rbac", "human:alice", &["scope_id:proj-a"]);
+    post_scoped("msg-proj-b", "human:alice", &["scope_id:proj-b"]);
+    let wake_seq = st.head_seq().unwrap();
+
+    let bind_proj_a = |actor: &str| -> Store {
+        let scopes = BTreeSet::from(["proj-a".to_string()]);
+        let tok = st
+            .mint_scope_token(&SECRET, actor, scopes.clone(), scopes, st.now_ms() + 60_000)
+            .unwrap();
+        st.clone()
+            .with_signed_scope_token(&SECRET, tok.as_str())
+            .unwrap()
+    };
+    let aw1_a = bind_proj_a("agent:alice--w1");
+    let bw1_a = bind_proj_a("agent:bob--w1");
+    let raw = st.backend().as_ref();
+
+    let req_for = |agent_principal: &str| BuildDigestReq {
+        agent_principal: agent_principal.into(),
+        scope_id: "channel:eng".into(),
+        wake_seq,
+        waking_provenance: DigestProvenance::Directive,
+        now_ms: None,
+        lookback_ms: None,
+        max_messages: None,
+        max_bytes: None,
+    };
+
+    // Single-backend entrypoint must fail closed on a scope-bound Store.
+    let err = build_human_side_chat_digest(&aw1_a, &req_for("agent:alice--w1")).unwrap_err();
+    assert!(err.contains("permission denied"), "{err}");
+
+    let decl_auth = st
+        .declarative_policy_read_authorizer()
+        .expect("declarative policy read authorizer");
+    let auth_handle = ReadAuthorizerHandle::new(Arc::clone(&decl_auth));
+    decl_auth.invalidate_all();
+
+    let digest = build_human_side_chat_digest_with_metadata(
+        &aw1_a,
+        raw,
+        Some(&auth_handle),
+        &req_for("agent:alice--w1"),
+    )
+    .expect("scoped digest with raw metadata");
+    let got: Vec<(&str, DigestMemberRole)> = digest
+        .entries
+        .iter()
+        .map(|e| (e.id.as_str(), e.role))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("msg-default-owner", DigestMemberRole::Unknown),
+            ("msg-alice", DigestMemberRole::Owner),
+            ("msg-rev", DigestMemberRole::Revoked),
+        ]
+    );
+    assert!(digest.has_untrusted_context);
+    assert_eq!(digest.clamped_turn_provenance, DigestProvenance::UntrustedData);
+    assert_eq!(decl_auth.enforces_rbac(None), Ok(true));
+    let write_err = st
+        .node_put(
+            &bob,
+            NodePutReq {
+                id: Some("secret:probe".into()),
+                tags: vec!["note".into()],
+                body: json!({"v": 1}),
+                expected_version: None,
+            },
+        )
+        .expect_err("shared policy cache must remain intact after scoped digest");
+    assert!(write_err.contains("permission denied"), "{write_err}");
+
+    // Revoking human:bob in store_members hides all digest entries from agent:bob--w1 even with
+    // `authorizer = None`.
+    st.commit_as(
+        &Caller::store(),
+        &[],
+        &[CommitOp::TablePatch {
+            table: "store_members".into(),
+            pk: SqlVal::Text("human:bob".into()),
+            fields: BTreeMap::from([("status".into(), SqlVal::Text("revoked".into()))]),
+            actor: OMITTED_ACTOR.into(),
+            silent: false,
+        }],
+    )
+    .unwrap();
+    let revoked = build_human_side_chat_digest_with_metadata(
+        &bw1_a,
+        raw,
+        None,
+        &req_for("agent:bob--w1"),
+    )
+    .expect("revoked controller digest");
+    assert!(revoked.entries.is_empty(), "got {:?}", revoked.entries);
+    assert_eq!(revoked.unread_total, 0);
 }

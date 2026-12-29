@@ -766,7 +766,7 @@ pub trait SwarmStoreHost: Send + Sync {
         query: &EventsPageQuery,
         authorizer: Option<&ReadAuthorizerHandle>,
     ) -> Result<EventsPageResult, String> {
-        pure_query_visible_events_page(store, caller, authorizer, query)
+        pure_query_visible_events_page(store, store, caller, authorizer, query)
     }
 
     fn is_node_visible_for_principal(&self, req: NodeVisibilityReq<'_>) -> Result<bool, String> {

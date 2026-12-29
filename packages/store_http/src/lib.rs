@@ -27,6 +27,7 @@ mod query_sync;
 mod relay;
 mod rev_index;
 mod scoped_tokens;
+mod scopes;
 mod server;
 mod sse;
 mod tailscale;
@@ -128,6 +129,11 @@ pub use scoped_tokens::{
     DEFAULT_SCOPED_REFRESH_TTL_SECS, DIRECTIVE_TOKEN_HEADER, EFFECTIVE_PROVENANCE_HEADER,
     MAX_DIRECTIVE_TOKEN_TTL_SECS, MAX_SCOPED_ACCESS_TTL_SECS, SCOPED_TOKENS_DB_FILENAME,
     STORE_UID_HEADER,
+};
+pub use scopes::{
+    redact_scope_tokens_in_text, AttenuateScopeTokenRequest, CreateScopeRequest,
+    MintScopeTokenRequest, ScopeDescriptorResponse, ScopeTokenResponse, MAX_SCOPE_TOKEN_SCOPES,
+    MAX_SCOPE_TOKEN_TTL_MS, SCOPED_STATE_CAPABILITY, SCOPE_TOKEN_HEADER,
 };
 pub use server::{StoreHttpHandle, StoreHttpServer, StoreHttpServerBuilder, StoreHttpUnixHandle};
 pub use sse::{classify_resync_reason, parse_last_event_id, ResyncReason, RingSlice, SseEventRing};

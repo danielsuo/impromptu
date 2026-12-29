@@ -80,6 +80,10 @@ path = "tests/declarative_policy_test.rs"
 name = "scope_rbac_test"
 path = "tests/scope_rbac_test.rs"
 
+[[test]]
+name = "scoped_state_test"
+path = "tests/scoped_state_test.rs"
+
 [dependencies]
 base64.workspace = true
 clap = { workspace = true, optional = true }

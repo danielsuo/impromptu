@@ -18,6 +18,18 @@ mod repl;
 #[cfg(all(feature = "pkg-services", feature = "pkg-turn"))]
 mod runner;
 pub mod runtime;
+#[cfg(feature = "pkg-store")]
+pub mod scope_binding;
+#[cfg(feature = "pkg-store")]
+pub use scope_binding::{
+    mint_attenuated_child_token, normalize_scope_actor, project_context_scope,
+    read_scope_token_from_env, redact_scope_error, resolve_store_scope_secret,
+    validate_scope_ttl_ms, ChildScopeRequest, ScopeSecretLookup, ScopeSigningSecret,
+    TurnScopeInfo, TurnScopeSession, TurnScopeSpec, DEFAULT_TURN_SCOPE_TTL_SECS,
+    MAX_TURN_SCOPE_COUNT, MAX_TURN_SCOPE_TTL_SECS, STORE_SCOPE_TOKEN_ENV, TRUSTED_SCOPE_ID,
+};
+#[cfg(all(feature = "pkg-store", feature = "pkg-store-http"))]
+pub use scope_binding::{attach_scope_token_to_http_config, attenuate_scope_token_http};
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
 pub mod state_migrate;
 #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
@@ -33,7 +45,7 @@ pub mod swarm_store_host;
 #[cfg(all(feature = "pkg-store", feature = "pkg-swarm"))]
 pub use swarm_store_host::{
     configure_host_swarm_store, default_swarm_store_host, recover_host_swarm_store, wrap_host_swarm_store,
-    DefaultSwarmStoreHost, HookedSwarmStore,
+    DefaultSwarmStoreHost, HookedSwarmStore, ScopedSwarmStoreHost,
 };
 pub mod ui_static;
 pub mod widgets;
@@ -59,9 +71,11 @@ pub async fn try_run_subsystem_cli_from_env() -> Option<Result<(), String>> {
     }
 }
 pub use builtins::{
-    oss_builtin_entries, register_oss_builtins, register_self_store_daemon,
-    OSS_BUILTIN_PLUGIN_NAMES,
+    oss_builtin_entries, register_oss_builtins, register_self_store_daemon, sync_cos_for_config,
+    CosSyncSummary, OSS_BUILTIN_PLUGIN_NAMES,
 };
+#[cfg(feature = "pkg-cos")]
+pub use builtins::{bind_cos_protocol_if_enabled, BoundCosProtocol};
 #[cfg(feature = "pkg-store")]
 pub use builtins::{
     builtin_strict_graph_schema_registry, configure_builtin_store_schemas,
@@ -222,7 +236,9 @@ mod services_host {
         DefaultServicesStoreHost::new()
     }
 
-    struct DefaultServicesTurnHost;
+    struct DefaultServicesTurnHost {
+        deny_unscoped_alias_open: bool,
+    }
 
     impl ServicesTurnHost for DefaultServicesTurnHost {
         fn attached_backend(&self, ctx: &Context) -> Option<AttachedBackend> {
@@ -262,6 +278,11 @@ mod services_host {
             fallback_caller: &Caller,
             cfg_path: Option<&Path>,
         ) -> Result<Arc<dyn StoreBackend>, String> {
+            if self.deny_unscoped_alias_open {
+                return Err(format!(
+                    "permission denied: scope-bound turn cannot open unscoped store alias '{alias}'"
+                ));
+            }
             let raw_target = entry.path.as_deref().ok_or_else(|| {
                 format!("permission denied: store '{alias}' has no configured target path")
             })?;
@@ -295,7 +316,11 @@ mod services_host {
     }
 
     pub fn default_services_turn_host() -> Arc<dyn ServicesTurnHost> {
-        Arc::new(DefaultServicesTurnHost)
+        Arc::new(DefaultServicesTurnHost { deny_unscoped_alias_open: false })
+    }
+
+    pub fn scoped_services_turn_host() -> Arc<dyn ServicesTurnHost> {
+        Arc::new(DefaultServicesTurnHost { deny_unscoped_alias_open: true })
     }
 
     struct StoreBridgeRpcHost(Store);
@@ -338,7 +363,7 @@ mod services_host {
 #[cfg(all(feature = "pkg-store", feature = "pkg-services"))]
 pub use services_host::{
     default_plugin_bridge_rpc_host, default_services_store_host, default_services_turn_host,
-    DefaultServicesStoreHost,
+    scoped_services_turn_host, DefaultServicesStoreHost,
 };
 #[cfg(feature = "pkg-swarm")]
 pub use impromptu_swarm::{
@@ -491,6 +516,10 @@ pub struct Agent {
     pub(crate) remote_transport: Option<Arc<dyn impromptu_swarm::RemoteTransport>>,
     #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
     plugins: Vec<PluginHook>,
+    #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
+    turn_scope: Option<TurnScopeSpec>,
+    #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
+    scope_secret: Option<ScopeSigningSecret>,
 }
 
 impl Agent {
@@ -508,6 +537,16 @@ impl Agent {
     pub fn with_detached_ui<U: UiBackend + 'static>(mut self, ui: U) -> Self {
         self.ui = Some(Box::new(ui));
         self.ui_detached = true;
+        self
+    }
+    #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
+    pub fn with_turn_scope(mut self, spec: TurnScopeSpec) -> Self {
+        self.turn_scope = Some(spec);
+        self
+    }
+    #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
+    pub fn with_scope_secret(mut self, secret: ScopeSigningSecret) -> Self {
+        self.scope_secret = Some(secret);
         self
     }
     #[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
@@ -614,6 +653,7 @@ impl Agent {
             cmd,
             EngineCommand::State(_)
                 | EngineCommand::Store(_)
+                | EngineCommand::Scope(_)
                 | EngineCommand::Agent(_)
                 | EngineCommand::Pkg { .. }
                 | EngineCommand::Install(_)
@@ -702,6 +742,8 @@ impl Agent {
                 init_plugin_state: self.init_plugin_state,
                 input_handler: self.input_handler,
                 event_router: &self.event_router,
+                turn_scope: self.turn_scope,
+                scope_secret: self.scope_secret,
             })?;
         let headless = is_headless(&cmd, cli.opts.output_format);
         let idle = !cli::is_remote_only_emit(&cmd)
@@ -718,7 +760,51 @@ impl Agent {
         // before `wire_ui` so the embedded UI settings endpoint binds `RuntimeExecPlugins` and
         // receives live `config/reload` slots + bootstrap plugin overrides once
         // `wire_plugins_and_models` prepares OOP plugins (keeping `PluginReloadHandle` intact).
-        preregister_runtime_exec_reload(&mut ctx, bin)?;
+        let reload_hook: Option<runtime::exec_plugins::ConfigReloadHook> = {
+            #[cfg(feature = "pkg-cos")]
+            {
+                use impromptu_core::tool::ContextToolExt as _;
+                let is_scope_bound = w
+                    .store
+                    .as_ref()
+                    .is_some_and(|s| swarm_store_host::recover_host_swarm_store(s).scope_token().is_some());
+                if !runtime::is_child_agent_process(&ctx.trusted()) && !is_scope_bound && !w.stores.is_empty() {
+                    let targets: Vec<(impromptu_store::Store, String)> = w
+                        .stores
+                        .iter()
+                        .map(|ws| {
+                            let host_st = swarm_store_host::recover_host_swarm_store(&ws.store);
+                            let actor = if host_st.hooks().is_some() {
+                                impromptu_core::state::STORE_PRINCIPAL.to_string()
+                            } else {
+                                ws.principal
+                                    .clone()
+                                    .or_else(|| w.effective_principal.clone())
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or_else(|| host_st.default_caller().principal.clone())
+                            };
+                            (host_st, actor)
+                        })
+                        .collect();
+                    let fallback_cfg = cfg.map(Path::to_path_buf);
+                    Some(Arc::new(move |reload_cfg: Option<&Path>| {
+                        let eff = reload_cfg.or(fallback_cfg.as_deref());
+                        for (host_st, actor) in &targets {
+                            builtins::ensure_cos_store_schemas_if_enabled(host_st, eff)?;
+                            let _ = builtins::sync_cos_for_config(host_st, eff, actor)?;
+                        }
+                        Ok(())
+                    }) as runtime::exec_plugins::ConfigReloadHook)
+                } else {
+                    None
+                }
+            }
+            #[cfg(not(feature = "pkg-cos"))]
+            {
+                None
+            }
+        };
+        preregister_runtime_exec_reload_with_hook(&mut ctx, bin, reload_hook)?;
         let (has_ui_bg, ui_srv) = widgets::wire_ui(
             ui_preset.as_deref(),
             ui_detached,
@@ -861,6 +947,24 @@ pub async fn execute_engine_command(
             opts.output_format,
         ));
     }
+    #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm"))]
+    if let EngineCommand::Scope(args) = cmd {
+        let engine = EngineOpts {
+            config: opts.cfg_path.map(Path::to_path_buf),
+            output_format: opts.output_format,
+            ..EngineOpts::default()
+        };
+        return cli::scope::run_scope_command(&args, &engine).await;
+    }
+    #[cfg(not(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm")))]
+    if matches!(cmd, EngineCommand::Scope(_)) {
+        return Err(cli::emit_missing_provider(
+            "scope",
+            "contract:store@1",
+            "pkg-store, pkg-store-http, pkg-postgres-store, pkg-services, pkg-swarm",
+            opts.output_format,
+        ));
+    }
     #[cfg(all(feature = "pkg-store", feature = "pkg-store-http", feature = "pkg-postgres-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-agents", feature = "pkg-turn"))]
     if let EngineCommand::Agent(args) = cmd {
         let engine = EngineOpts { output_format: opts.output_format, ..EngineOpts::default() };
@@ -922,10 +1026,19 @@ pub async fn execute_engine_command(
 /// Pre-registers a late-bound reload/shutdown [`RuntimeExecPlugins`] facade sharing `ctx`'s
 /// [`impromptu_core::plugin::PluginReloadHandle`] (`mounted_slots()` remains empty until `W4.1b`
 /// mounts OOP slots directly through [`runtime::HostExecPlugins`]).
-#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
+#[cfg(all(test, feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
 pub(crate) fn preregister_runtime_exec_reload(
     ctx: &mut Context,
     bin: &str,
+) -> Result<(), String> {
+    preregister_runtime_exec_reload_with_hook(ctx, bin, None)
+}
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-services", feature = "pkg-swarm", feature = "pkg-turn", feature = "pkg-models"))]
+pub(crate) fn preregister_runtime_exec_reload_with_hook(
+    ctx: &mut Context,
+    bin: &str,
+    on_config_reload: Option<runtime::exec_plugins::ConfigReloadHook>,
 ) -> Result<(), String> {
     let shared_reload = impromptu_core::plugin::PluginReloadHandle::default();
     let exec_cfg = if bin.trim().is_empty() {
@@ -933,14 +1046,16 @@ pub(crate) fn preregister_runtime_exec_reload(
     } else {
         ExecPluginsConfig { agent_id: bin.to_string(), ..ExecPluginsConfig::default() }
     };
-    let shared_runtime_exec: Arc<dyn RuntimeExecPlugins> = Arc::new(
-        runtime::HostExecPlugins::from_mounted(
-            Vec::new(),
-            exec_cfg,
-            Arc::new(DefaultRuntimeBridge),
-        )?
-        .with_reload_handle(shared_reload.clone()),
-    );
+    let mut host_exec = runtime::HostExecPlugins::from_mounted(
+        Vec::new(),
+        exec_cfg,
+        Arc::new(DefaultRuntimeBridge),
+    )?
+    .with_reload_handle(shared_reload.clone());
+    if let Some(hook) = on_config_reload {
+        host_exec = host_exec.with_on_config_reload(hook);
+    }
+    let shared_runtime_exec: Arc<dyn RuntimeExecPlugins> = Arc::new(host_exec);
     ctx.extensions.insert(shared_reload);
     ctx.extensions.insert(shared_runtime_exec);
     Ok(())

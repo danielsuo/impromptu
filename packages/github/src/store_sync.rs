@@ -561,6 +561,18 @@ pub fn query_store_issues(
     labels: &[String],
     limit: usize,
 ) -> Result<Vec<Value>, String> {
+    query_store_issues_filtered(store, slug, state, labels, limit, Vec::new(), Vec::new())
+}
+
+pub(crate) fn query_store_issues_filtered(
+    store: &dyn StoreBackend,
+    slug: Option<&RepoSlug>,
+    state: Option<&str>,
+    labels: &[String],
+    limit: usize,
+    any_repo_tags: Vec<String>,
+    exclude_repo_tags: Vec<String>,
+) -> Result<Vec<Value>, String> {
     let mut filter_tags = vec![KIND_GITHUB_ISSUE.to_string()];
     if let Some(s) = slug {
         filter_tags.push(format!(
@@ -577,11 +589,22 @@ pub fn query_store_issues(
             filter_tags.push(tag);
         }
     }
+    // Tag pushdown is a best-effort limit-preservation hint; callers still enforce exact
+    // canonical `RepoSlug` post-filtering on every returned issue body.
+    let any_tags = normalize_tags(any_repo_tags).unwrap_or_default();
+    let exclude_tags = exclude_repo_tags
+        .into_iter()
+        .filter(|tag| {
+            normalize_tags(vec![tag.clone()])
+                .ok()
+                .is_some_and(|norm| norm.len() == 1 && norm[0] == *tag)
+        })
+        .collect();
     let nodes = store.node_query(NodeQuery {
         owner: None,
         tags: filter_tags,
-        any_tags: Vec::new(),
-        exclude_tags: Vec::new(),
+        any_tags,
+        exclude_tags,
         limit: Some(limit.clamp(1, 500)),
     })?;
     Ok(nodes.into_iter().map(|n| n.body).collect())

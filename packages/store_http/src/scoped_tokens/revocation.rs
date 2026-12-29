@@ -980,6 +980,7 @@ mod tests {
             ),
             session: StoreSessionAuth::for_principal(StoreServerAuth::default(), "human:founder")
                 .unwrap(),
+            scoped_store: None,
         };
         assert_eq!(store.revoke_token_and_children(&pair.token_id, &actor).unwrap(), 1);
         {

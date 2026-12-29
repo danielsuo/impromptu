@@ -6,7 +6,8 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use impromptu_core::rpc::{RpcError, RpcErrorCode};
 use impromptu_core::state::{CommitError, MAX_STORE_FILE_ACTION_BYTES};
-use impromptu_store::redact_uri_passwords_in_text;
+use crate::scopes::{redact_scope_tokens_in_text, SCOPED_STATE_CAPABILITY};
+use impromptu_store::{redact_uri_passwords_in_text, ScopeError};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{json, Value};
 use std::fmt;
@@ -58,6 +59,7 @@ pub(crate) const BASE_DISCOVERY_CAPABILITIES: &[&str] = &[
     "store.http_v1",
     "store.events_page_v1",
     "store.incoming_trees_v1",
+    SCOPED_STATE_CAPABILITY,
     "ops.dedupe_v1",
     "blobs.v1",
     "auth.exchange_v1",
@@ -1148,6 +1150,8 @@ pub enum ErrorCode {
     Unauthorized,
     #[serde(rename = "E_PERMISSION_DENIED")]
     PermissionDenied,
+    #[serde(rename = "E_EPOCH_REVOKED")]
+    EpochRevoked,
     #[serde(rename = "E_VETOED")]
     Vetoed,
     #[serde(rename = "E_PRECONDITION_FAILED")]
@@ -1200,12 +1204,16 @@ pub(crate) struct ApiError {
     pub(crate) www_authenticate: bool,
 }
 
+fn redact_api_error_text(raw: &str) -> String {
+    redact_scope_tokens_in_text(&redact_uri_passwords_in_text(raw))
+}
+
 impl ApiError {
     pub(crate) fn new(status: StatusCode, code: ErrorCode, message: impl Into<String>) -> Self {
         Self {
             status,
             code,
-            message: message.into(),
+            message: redact_api_error_text(&message.into()),
             veto_func: None,
             www_authenticate: false,
         }
@@ -1215,7 +1223,7 @@ impl ApiError {
         Self {
             status: StatusCode::UNAUTHORIZED,
             code: ErrorCode::Unauthorized,
-            message: message.into(),
+            message: redact_api_error_text(&message.into()),
             veto_func: None,
             www_authenticate: true,
         }
@@ -1351,8 +1359,8 @@ impl ApiError {
             CommitError::Vetoed { func, reason } => Self {
                 status: StatusCode::FORBIDDEN,
                 code: ErrorCode::Vetoed,
-                message: format!("commit vetoed by '{func}': {reason}"),
-                veto_func: Some(func),
+                message: redact_api_error_text(&format!("commit vetoed by '{func}': {reason}")),
+                veto_func: Some(redact_api_error_text(&func)),
                 www_authenticate: false,
             },
             CommitError::Validation(msg) => Self::bad_request(msg),
@@ -1362,6 +1370,52 @@ impl ApiError {
                 format!("commit hook depth {depth} exceeded maximum {max}"),
             ),
             CommitError::Backend(_) => Self::internal(),
+        }
+    }
+
+    /// Maps a [`ScopeError`] to a sanitized HTTP error without echoing raw
+    /// `st1.*` tokens, signing secrets, or cross-scope existence details.
+    pub(crate) fn from_scope_error(err: ScopeError) -> Self {
+        match err {
+            ScopeError::MalformedToken(_) => Self::unauthorized("malformed scope token"),
+            ScopeError::InvalidSignature => Self::unauthorized("invalid scope token signature"),
+            ScopeError::Expired { .. } => Self::unauthorized("scope token expired"),
+            ScopeError::EpochRevoked { .. } => Self::new(
+                StatusCode::FORBIDDEN,
+                ErrorCode::EpochRevoked,
+                "scope token epoch revoked",
+            ),
+            ScopeError::StoreUidMismatch { .. } => Self::forbidden_reason("store_uid mismatch"),
+            ScopeError::ActorMismatch { .. } => {
+                Self::forbidden_reason("scope token actor mismatch")
+            }
+            ScopeError::AttenuationViolation(_) => {
+                Self::forbidden_reason("scope token attenuation violation")
+            }
+            ScopeError::EpochRegression { .. } => {
+                Self::forbidden_reason("scope epoch regression denied")
+            }
+            ScopeError::WriteDenied { .. }
+            | ScopeError::ScopeEscape(_)
+            | ScopeError::OwnerRequired(_)
+            | ScopeError::Unavailable => Self::forbidden(),
+            ScopeError::InvalidScopeId(_)
+            | ScopeError::InvalidClaims(_)
+            | ScopeError::AmbiguousWriteScope
+            | ScopeError::InvalidDescriptor(_) => Self::bad_request(err.to_string()),
+            ScopeError::Backend(_) => Self::internal(),
+        }
+    }
+
+    /// Maps a [`ScopeError`] raised while authenticating/binding a presented
+    /// `ScopeToken`, keeping invalid token claims strictly `401`/`403`.
+    pub(crate) fn from_scope_token_auth_error(err: ScopeError) -> Self {
+        match err {
+            ScopeError::InvalidScopeId(_) | ScopeError::InvalidClaims(_) => {
+                Self::unauthorized("invalid scope token")
+            }
+            ScopeError::InvalidDescriptor(_) => Self::forbidden(),
+            other => Self::from_scope_error(other),
         }
     }
 
@@ -1389,10 +1443,10 @@ impl IntoResponse for ApiError {
         let mut body = json!({
             "ok": false,
             "code": self.code,
-            "error": redact_uri_passwords_in_text(&self.message),
+            "error": redact_api_error_text(&self.message),
         });
         if let Some(func) = self.veto_func {
-            body["func"] = Value::String(redact_uri_passwords_in_text(&func));
+            body["func"] = Value::String(redact_api_error_text(&func));
         }
         let mut resp = (self.status, Json(body)).into_response();
         let headers = resp.headers_mut();

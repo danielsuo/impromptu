@@ -865,33 +865,6 @@ async fn demo_auth_and_overlay_mw(
     next.run(req).await
 }
 
-fn build_demo_shell_html(hash: &str) -> String {
-    let boot_js = if impromptu_ui_assets::lookup_asset("ui/shell_boot.js").is_some() {
-        "ui/shell_boot.js"
-    } else {
-        "ui/boot.js"
-    };
-    format!(
-        "<!doctype html>\n\
-<html lang=\"en\" data-theme=\"terminal-one-dark\" data-scheme=\"dark\">\n\
-<head>\n\
-  <meta charset=\"utf-8\">\n\
-  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content\">\n\
-  <meta name=\"imp-asset-manifest\" content=\"{hash}\">\n\
-  <meta name=\"imp-static-shell\" content=\"1\">\n\
-  <title>Impromptu</title>\n\
-  <link rel=\"stylesheet\" href=\"/assets/{hash}/ui/theme.css\">\n\
-  <link rel=\"stylesheet\" href=\"/assets/{hash}/ui/boot.css\">\n\
-  <link rel=\"manifest\" href=\"/manifest.webmanifest\">\n\
-</head>\n\
-<body>\n\
-  <div id=\"imp-root\" data-imp-static-ui=\"1\"></div>\n\
-  <script type=\"module\" src=\"/assets/{hash}/{boot_js}\"></script>\n\
-</body>\n\
-</html>\n"
-    )
-}
-
 struct DemoServerHandle {
     ui_shutdown: tokio::sync::oneshot::Sender<()>,
     ui_task: tokio::task::JoinHandle<()>,
@@ -982,7 +955,13 @@ impl EmbeddedDemoServer {
             ..StaticUiConfig::default()
         };
         ui_cfg.proxy_stores.insert("default".into(), store_url);
-        let shell = Bytes::from(build_demo_shell_html(&hash));
+        let has_shell_boot = impromptu_ui_assets::lookup_asset("ui/shell_boot.js").is_some();
+        let shell = Bytes::from(impromptu_ui::static_host::build_static_shell_html(
+            &hash,
+            &manifest.ui_version,
+            has_shell_boot,
+            "",
+        ));
         let mut builder = StaticUiHost::builder(ui_cfg)
             .embedded_asset("index.html", shell.clone())
             .embedded_asset("shell.html", shell)

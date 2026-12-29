@@ -78,6 +78,7 @@ flate2.workspace = true
 hex.workspace = true
 impromptu_core.workspace = true
 impromptu_ui_assets = { workspace = true, optional = true }
+impromptu_ui_manifest.workspace = true
 nix.workspace = true
 reqwest.workspace = true
 schemars.workspace = true

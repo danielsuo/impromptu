@@ -106,10 +106,29 @@ fi
 
 umask 077
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/impromptu-asc.XXXXXX")"
+DEV_CERT_SNAPSHOT_FILE=""
+CLEANUP_DONE=0
 cleanup() {
-  rm -rf "${WORK_DIR}"
+  local exit_code=$?
+  if [[ "${CLEANUP_DONE:-0}" == "1" ]]; then
+    exit "${exit_code}"
+  fi
+  CLEANUP_DONE=1
+  trap - EXIT INT TERM
+  set +e
+  if [[ -n "${DEV_CERT_SNAPSHOT_FILE:-}" && -s "${DEV_CERT_SNAPSHOT_FILE}" ]]; then
+    if ! revoke_ephemeral_dev_certs; then
+      echo "[testflight] warning: ephemeral Development certificate cleanup failed; continuing exit." >&2
+    fi
+  fi
+  if [[ -n "${WORK_DIR:-}" ]]; then
+    rm -rf "${WORK_DIR}"
+  fi
+  exit "${exit_code}"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 KEY_FILE="${WORK_DIR}/AuthKey_${KEY_ID}.p8"
 if [[ -n "${ASC_API_KEY_PATH:-}" ]]; then
@@ -366,23 +385,45 @@ if [[ -s "${REPO_ROOT}/mobile/bundle/demo.sqlite" && -s "${REPO_ROOT}/mobile/bun
   BUILD_SETTINGS+=("IMP_SKIP_BUNDLE_SYNC=1")
 fi
 
-# Idempotently verify or register an embedded extension child Bundle ID in App Store Connect
-# before `xcodebuild archive` so headless automatic signing (`-allowProvisioningUpdates`) can
-# mint its distribution provisioning profile on the first TestFlight upload.
+# Shared App Store Connect API helper (ES256 JWT signed via openssl, zero pip deps).
+# Used to pre-register embedded extension child Bundle IDs and, on ephemeral GitHub
+# Actions runners (GITHUB_ACTIONS=true), to snapshot and revoke strictly the
+# newly-minted local 'Apple Development: Created via API' certificate(s) on EXIT.
 # Zero secrets or tokens touch argv or logs.
-ensure_extension_bundle_id() {
-  local ext_bundle_id="$1"
-  local ext_name="$2"
-  local ext_label="$3"
-  local cap_hint="$4"
-  [[ "${IMP_SKIP_ASC_BUNDLE_ID_PREFLIGHT:-0}" != "1" ]] || return 0
-  command -v openssl >/dev/null 2>&1 || return 0
-  grep -qE '^-----BEGIN (EC )?PRIVATE KEY-----' "${KEY_FILE}" || return 0
-  python3 - "${KEY_FILE}" "${KEY_ID}" "${ISSUER_ID}" "${ext_bundle_id}" "${ext_name}" "${ext_label}" "${cap_hint}" <<'PY'
-import base64, json, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
+asc_api_ready() {
+  [[ -n "${KEY_ID:-}" && -n "${ISSUER_ID:-}" && -s "${KEY_FILE:-}" ]] || return 1
+  command -v openssl >/dev/null 2>&1 || return 1
+  grep -qE '^-----BEGIN (EC )?PRIVATE KEY-----' "${KEY_FILE}" || return 1
+}
 
-key_file, key_id, issuer_id, ext_bundle_id, EXT_NAME, EXT_LABEL, CAP_HINT = sys.argv[1:8]
-API_BASE = "https://api.appstoreconnect.apple.com/v1"
+should_manage_ephemeral_dev_certs() {
+  [[ "${GITHUB_ACTIONS:-}" == "true" ]] || return 1
+  command -v security >/dev/null 2>&1 || return 1
+  asc_api_ready
+}
+
+run_asc_helper() {
+  local mode="$1"
+  shift
+  python3 - "${mode}" "${KEY_FILE}" "${KEY_ID}" "${ISSUER_ID}" ${1+"$@"} <<'PY'
+import base64, json, os, pathlib, re, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
+
+mode, key_file, key_id, issuer_id = sys.argv[1:5]
+mode_args = sys.argv[5:]
+API_HOST = "api.appstoreconnect.apple.com"
+API_BASE = f"https://{API_HOST}/v1"
+DEV_CERTS_PATH = "/certificates?filter%5BcertificateType%5D=DEVELOPMENT&limit=200"
+ALLOWED_DEV_CERT_TYPES = frozenset({"DEVELOPMENT", "IOS_DEVELOPMENT"})
+MAX_CERT_PAGES = 20
+CERT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+HEX_RE = re.compile(r"^[0-9a-f]+$")
+PEM_CERT_RE = re.compile(r"-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----")
+SUBJECT_CN_SLASH_RE = re.compile(r"/CN\s*=\s*([^/]+)")
+SUBJECT_CN_COMMA_RE = re.compile(r"(?:^|,\s*)CN\s*=\s*([^,]+)")
+
+
+class AscCertError(RuntimeError):
+    """Sanitized, secret-free error safe to include in warning logs."""
 
 
 def b64url(raw):
@@ -431,6 +472,7 @@ def sign_asc_jwt():
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         check=False,
+        timeout=30,
     )
     if proc.returncode != 0 or not proc.stdout or proc.stdout[0] != 0x30:
         raise RuntimeError("openssl ES256 sign failed")
@@ -463,21 +505,16 @@ def asc_call(token, method, path, body=None):
         return err.code, parsed
 
 
-def lookup_id(token):
-    quoted = urllib.parse.quote(ext_bundle_id, safe="")
-    status, doc = asc_call(token, "GET", f"/bundleIds?filter%5Bidentifier%5D={quoted}&limit=200")
-    if status != 200:
-        return status, "", doc
-    for item in doc.get("data") or []:
-        attrs = item.get("attributes") or {}
-        if attrs.get("identifier") == ext_bundle_id and attrs.get("platform") in ("IOS", "UNIVERSAL", None):
-            return 200, str(item.get("id") or ""), doc
-    return 200, "", doc
-
-
 def err_summary(doc):
+    if not isinstance(doc, dict):
+        return "no error detail"
+    errors = doc.get("errors")
+    if not isinstance(errors, list):
+        return "no error detail"
     parts = []
-    for err in doc.get("errors") or []:
+    for err in errors:
+        if not isinstance(err, dict):
+            continue
         title = str(err.get("title") or "").strip()
         detail = str(err.get("detail") or "").strip()
         text = ": ".join(x for x in (title, detail) if x)
@@ -486,52 +523,361 @@ def err_summary(doc):
     return "; ".join(parts) or "no error detail"
 
 
-try:
-    jwt_token = sign_asc_jwt()
-    status, existing_id, doc = lookup_id(jwt_token)
-    if status == 200 and existing_id:
-        print(f"[testflight] Verified {EXT_LABEL} Bundle ID: {ext_bundle_id} (id={existing_id})")
-        raise SystemExit(0)
-    if status == 200:
-        create_status, create_doc = asc_call(
-            jwt_token,
-            "POST",
-            "/bundleIds",
-            {
-                "data": {
-                    "type": "bundleIds",
-                    "attributes": {"identifier": ext_bundle_id, "name": EXT_NAME, "platform": "IOS"},
-                }
-            },
+def cmd_ensure_bundle_id(ext_bundle_id, ext_name, ext_label, cap_hint):
+    def lookup_id(token):
+        quoted = urllib.parse.quote(ext_bundle_id, safe="")
+        status, doc = asc_call(token, "GET", f"/bundleIds?filter%5Bidentifier%5D={quoted}&limit=200")
+        if status != 200:
+            return status, "", doc
+        for item in doc.get("data") or []:
+            attrs = item.get("attributes") or {}
+            if attrs.get("identifier") == ext_bundle_id and attrs.get("platform") in ("IOS", "UNIVERSAL", None):
+                return 200, str(item.get("id") or ""), doc
+        return 200, "", doc
+
+    try:
+        jwt_token = sign_asc_jwt()
+        status, existing_id, doc = lookup_id(jwt_token)
+        if status == 200 and existing_id:
+            print(f"[testflight] Verified {ext_label} Bundle ID: {ext_bundle_id} (id={existing_id})")
+            return
+        if status == 200:
+            create_status, create_doc = asc_call(
+                jwt_token,
+                "POST",
+                "/bundleIds",
+                {
+                    "data": {
+                        "type": "bundleIds",
+                        "attributes": {"identifier": ext_bundle_id, "name": ext_name, "platform": "IOS"},
+                    }
+                },
+            )
+            if create_status in (200, 201):
+                created_id = str((create_doc.get("data") or {}).get("id") or "")
+                print(f"[testflight] Registered {ext_label} Bundle ID: {ext_bundle_id} (id={created_id})")
+                return
+            if create_status == 409:
+                _, raced_id, _ = lookup_id(jwt_token)
+                if raced_id:
+                    print(f"[testflight] Verified {ext_label} Bundle ID: {ext_bundle_id} (id={raced_id})")
+                    return
+            status, doc = create_status, create_doc
+        print(
+            f"[testflight] warning: could not pre-register {ext_bundle_id} via App Store Connect API "
+            f"(HTTP {status}: {err_summary(doc)}); proceeding with xcodebuild -allowProvisioningUpdates. "
+            f"If extension signing fails, register iOS App ID '{ext_bundle_id}' once at "
+            f"https://developer.apple.com/account/resources/identifiers/list ({cap_hint}).",
+            file=sys.stderr,
         )
-        if create_status in (200, 201):
-            created_id = str((create_doc.get("data") or {}).get("id") or "")
-            print(f"[testflight] Registered {EXT_LABEL} Bundle ID: {ext_bundle_id} (id={created_id})")
-            raise SystemExit(0)
-        if create_status == 409:
-            _, raced_id, _ = lookup_id(jwt_token)
-            if raced_id:
-                print(f"[testflight] Verified {EXT_LABEL} Bundle ID: {ext_bundle_id} (id={raced_id})")
-                raise SystemExit(0)
-        status, doc = create_status, create_doc
-    print(
-        f"[testflight] warning: could not pre-register {ext_bundle_id} via App Store Connect API "
-        f"(HTTP {status}: {err_summary(doc)}); proceeding with xcodebuild -allowProvisioningUpdates. "
-        f"If extension signing fails, register iOS App ID '{ext_bundle_id}' once at "
-        f"https://developer.apple.com/account/resources/identifiers/list ({CAP_HINT}).",
-        file=sys.stderr,
+    except Exception as exc:  # Non-fatal: let xcodebuild -allowProvisioningUpdates remain authoritative.
+        print(
+            f"[testflight] warning: {ext_label} Bundle ID preflight skipped ({exc.__class__.__name__}); "
+            "proceeding with xcodebuild -allowProvisioningUpdates.",
+            file=sys.stderr,
+        )
+
+
+def normalize_serial(raw):
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip().lower()
+    if not HEX_RE.fullmatch(cleaned):
+        return None
+    # Reject empty/all-zero serials so malformed values can never collide.
+    return cleaned.lstrip("0") or None
+
+
+def is_api_dev_subject(subject_line):
+    if not isinstance(subject_line, str):
+        return False
+    text = subject_line.strip()
+    if text.startswith("subject="):
+        text = text[len("subject="):].strip()
+    # LibreSSL prints slash-delimited subjects ('/UID=.../CN=...'); OpenSSL prints comma-delimited.
+    cn_re = SUBJECT_CN_SLASH_RE if text.startswith("/") else SUBJECT_CN_COMMA_RE
+    cns = [m.group(1).strip() for m in cn_re.finditer(text)]
+    return bool(cns) and all(
+        (cn.startswith("Apple Development:") or cn.startswith("Apple Development "))
+        and "Created via API" in cn
+        for cn in cns
     )
-except Exception as exc:  # Non-fatal: let xcodebuild -allowProvisioningUpdates remain authoritative.
-    print(
-        f"[testflight] warning: {EXT_LABEL} Bundle ID preflight skipped ({exc.__class__.__name__}); "
-        "proceeding with xcodebuild -allowProvisioningUpdates.",
-        file=sys.stderr,
+
+
+def parse_openssl_serial_subject(output):
+    serial = None
+    subject = None
+    for line in output.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("serial="):
+            serial = normalize_serial(stripped[len("serial="):])
+        elif stripped.startswith("subject="):
+            subject = stripped
+    return serial, subject
+
+
+def read_local_api_dev_serials():
+    proc = subprocess.run(
+        ["security", "find-certificate", "-a", "-Z", "-p"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+        timeout=30,
     )
+    if proc.returncode != 0:
+        raise AscCertError(f"security find-certificate exited {proc.returncode}")
+    text = proc.stdout.decode("utf-8", errors="replace")
+    serials = set()
+    for pem in PEM_CERT_RE.findall(text):
+        x509 = subprocess.run(
+            ["openssl", "x509", "-noout", "-serial", "-subject"],
+            input=pem.encode("ascii", errors="ignore") + b"\n",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+            timeout=15,
+        )
+        if x509.returncode != 0:
+            continue
+        serial, subject = parse_openssl_serial_subject(
+            x509.stdout.decode("utf-8", errors="replace")
+        )
+        if serial and is_api_dev_subject(subject):
+            serials.add(serial)
+    return serials
+
+
+def next_cert_page_path(doc):
+    links = doc.get("links")
+    if links is None:
+        return None
+    if not isinstance(links, dict):
+        raise AscCertError("malformed certificates links object")
+    next_url = links.get("next")
+    if not next_url:
+        return None
+    if not isinstance(next_url, str) or not next_url.startswith(f"{API_BASE}/certificates?"):
+        raise AscCertError("unexpected certificates pagination link")
+    parsed = urllib.parse.urlsplit(next_url)
+    if (
+        parsed.scheme != "https"
+        or parsed.netloc != API_HOST
+        or parsed.path != "/v1/certificates"
+        or parsed.fragment
+        or not parsed.query
+    ):
+        raise AscCertError("unexpected certificates pagination link")
+    return f"/certificates?{parsed.query}"
+
+
+def list_dev_certs(token):
+    certs = []
+    path = DEV_CERTS_PATH
+    seen_paths = set()
+    for _ in range(MAX_CERT_PAGES):
+        if path in seen_paths:
+            raise AscCertError("cyclic certificates pagination link")
+        seen_paths.add(path)
+        status, doc = asc_call(token, "GET", path)
+        if status != 200 or not isinstance(doc, dict):
+            raise AscCertError(f"HTTP {status}: {err_summary(doc)}")
+        data = doc.get("data")
+        if not isinstance(data, list):
+            raise AscCertError("malformed certificates response: missing data list")
+        for item in data:
+            if not isinstance(item, dict):
+                raise AscCertError("malformed certificate entry")
+            certs.append(item)
+        path = next_cert_page_path(doc)
+        if path is None:
+            return certs
+    raise AscCertError("certificates pagination exceeded page limit")
+
+
+def select_ephemeral_certs_to_revoke(pre_ids, local_serials, certs, pre_local_serials=()):
+    pre_id_set = {cid for cid in pre_ids if isinstance(cid, str) and cid}
+    pre_serial_set = {s for s in (normalize_serial(x) for x in pre_local_serials) if s}
+    candidate_serials = {
+        s for s in (normalize_serial(x) for x in local_serials) if s
+    } - pre_serial_set
+    if not candidate_serials:
+        return []
+    selected = []
+    seen_ids = set()
+    for item in certs:
+        if not isinstance(item, dict):
+            continue
+        item_type = item.get("type")
+        if item_type is not None and item_type != "certificates":
+            continue
+        cert_id = item.get("id")
+        if not isinstance(cert_id, str) or not CERT_ID_RE.fullmatch(cert_id):
+            continue
+        if cert_id in pre_id_set or cert_id in seen_ids:
+            continue
+        attrs = item.get("attributes")
+        if not isinstance(attrs, dict):
+            continue
+        cert_type = attrs.get("certificateType")
+        if cert_type not in ALLOWED_DEV_CERT_TYPES:
+            continue
+        serial = normalize_serial(attrs.get("serialNumber"))
+        if not serial or serial not in candidate_serials:
+            continue
+        seen_ids.add(cert_id)
+        selected.append((cert_id, serial, cert_type))
+    return selected
+
+
+def cmd_snapshot_dev_certs(snapshot_file):
+    try:
+        pre_local_serials = read_local_api_dev_serials()
+        jwt_token = sign_asc_jwt()
+        certs = list_dev_certs(jwt_token)
+        pre_ids = set()
+        for item in certs:
+            cert_id = item.get("id")
+            if not isinstance(cert_id, str) or not cert_id:
+                raise AscCertError("malformed certificate entry: missing id")
+            pre_ids.add(cert_id)
+        snap_path = pathlib.Path(snapshot_file)
+        tmp_path = snap_path.with_name(f"{snap_path.name}.tmp")
+        payload = {
+            "version": 1,
+            "ids": sorted(pre_ids),
+            "local_serials": sorted(pre_local_serials),
+        }
+        tmp_path.write_text(json.dumps(payload, separators=(",", ":")) + "\n", encoding="utf-8")
+        os.replace(tmp_path, snap_path)
+        print(
+            f"[testflight] Snapshotted {len(pre_ids)} existing DEVELOPMENT certificate(s) "
+            "for ephemeral CI cleanup."
+        )
+    except AscCertError as exc:
+        print(
+            f"[testflight] warning: could not snapshot DEVELOPMENT certificates ({exc}); "
+            "skipping ephemeral certificate cleanup.",
+            file=sys.stderr,
+        )
+    except Exception as exc:
+        print(
+            f"[testflight] warning: could not snapshot DEVELOPMENT certificates "
+            f"({exc.__class__.__name__}); skipping ephemeral certificate cleanup.",
+            file=sys.stderr,
+        )
+
+
+def cmd_revoke_ephemeral_dev_certs(snapshot_file):
+    try:
+        snap = json.loads(pathlib.Path(snapshot_file).read_text(encoding="utf-8"))
+        if (
+            not isinstance(snap, dict)
+            or snap.get("version") != 1
+            or not isinstance(snap.get("ids"), list)
+            or not all(isinstance(x, str) and x for x in snap["ids"])
+            or not isinstance(snap.get("local_serials"), list)
+            or not all(isinstance(x, str) for x in snap["local_serials"])
+        ):
+            raise AscCertError("invalid pre-archive certificate snapshot")
+        pre_ids = snap["ids"]
+        pre_local_serials = {
+            s for s in (normalize_serial(x) for x in snap["local_serials"]) if s
+        }
+        local_serials = read_local_api_dev_serials()
+        if not (local_serials - pre_local_serials):
+            print("[testflight] No newly minted ephemeral Development certificate to revoke.")
+            return
+        jwt_token = sign_asc_jwt()
+        certs = list_dev_certs(jwt_token)
+        targets = select_ephemeral_certs_to_revoke(
+            pre_ids, local_serials, certs, pre_local_serials
+        )
+        if not targets:
+            print("[testflight] No newly minted ephemeral Development certificate to revoke.")
+            return
+        for cert_id, serial, cert_type in targets:
+            quoted_id = urllib.parse.quote(cert_id, safe="")
+            try:
+                del_status, del_doc = asc_call(jwt_token, "DELETE", f"/certificates/{quoted_id}")
+            except Exception as exc:
+                print(
+                    f"[testflight] warning: could not revoke ephemeral {cert_type} certificate "
+                    f"(id={cert_id}, serial={serial}, {exc.__class__.__name__}).",
+                    file=sys.stderr,
+                )
+                continue
+            if del_status in (200, 204):
+                print(
+                    f"[testflight] Revoked ephemeral {cert_type} certificate "
+                    f"(id={cert_id}, serial={serial})."
+                )
+            elif del_status == 404:
+                print(
+                    f"[testflight] Ephemeral {cert_type} certificate already absent "
+                    f"(id={cert_id}, serial={serial})."
+                )
+            else:
+                print(
+                    f"[testflight] warning: could not revoke ephemeral {cert_type} certificate "
+                    f"(id={cert_id}, serial={serial}, HTTP {del_status}: {err_summary(del_doc)}).",
+                    file=sys.stderr,
+                )
+    except AscCertError as exc:
+        print(
+            f"[testflight] warning: ephemeral Development certificate cleanup skipped ({exc}).",
+            file=sys.stderr,
+        )
+    except Exception as exc:
+        print(
+            f"[testflight] warning: ephemeral Development certificate cleanup skipped "
+            f"({exc.__class__.__name__}).",
+            file=sys.stderr,
+        )
+
+
+if mode == "ensure-bundle-id":
+    cmd_ensure_bundle_id(*mode_args[:4])
+elif mode == "snapshot-dev-certs":
+    cmd_snapshot_dev_certs(mode_args[0])
+elif mode == "revoke-ephemeral-dev-certs":
+    cmd_revoke_ephemeral_dev_certs(mode_args[0])
+else:
+    raise SystemExit(f"error: unknown ASC helper mode: {mode}")
 PY
+}
+
+# Idempotently verify or register an embedded extension child Bundle ID in App Store Connect
+# before `xcodebuild archive` so headless automatic signing (`-allowProvisioningUpdates`) can
+# mint its distribution provisioning profile on the first TestFlight upload.
+ensure_extension_bundle_id() {
+  local ext_bundle_id="$1"
+  local ext_name="$2"
+  local ext_label="$3"
+  local cap_hint="$4"
+  [[ "${IMP_SKIP_ASC_BUNDLE_ID_PREFLIGHT:-0}" != "1" ]] || return 0
+  asc_api_ready || return 0
+  run_asc_helper ensure-bundle-id "${ext_bundle_id}" "${ext_name}" "${ext_label}" "${cap_hint}"
+}
+
+snapshot_ephemeral_dev_certs() {
+  should_manage_ephemeral_dev_certs || return 0
+  local snap_path="${WORK_DIR}/pre_dev_certs.json"
+  if ! run_asc_helper snapshot-dev-certs "${snap_path}"; then
+    echo "[testflight] warning: DEVELOPMENT certificate snapshot failed; skipping ephemeral certificate cleanup." >&2
+  elif [[ -s "${snap_path}" ]]; then
+    DEV_CERT_SNAPSHOT_FILE="${snap_path}"
+  fi
+}
+
+revoke_ephemeral_dev_certs() {
+  [[ -n "${DEV_CERT_SNAPSHOT_FILE:-}" && -s "${DEV_CERT_SNAPSHOT_FILE}" ]] || return 0
+  should_manage_ephemeral_dev_certs || return 0
+  run_asc_helper revoke-ephemeral-dev-certs "${DEV_CERT_SNAPSHOT_FILE}"
 }
 
 ensure_extension_bundle_id "${LIVE_ACTIVITY_BUNDLE_ID}" "Impromptu Live Activity" "Live Activity" "zero extra capabilities needed"
 ensure_extension_bundle_id "${NSE_BUNDLE_ID}" "Impromptu Notification Service" "Notification Service" "enable App Groups with ${EFFECTIVE_APP_GROUP_ID}"
+snapshot_ephemeral_dev_certs
 
 mkdir -p "${OUTPUT_DIR}"
 rm -rf "${ARCHIVE_PATH}" "${EXPORT_PATH}"

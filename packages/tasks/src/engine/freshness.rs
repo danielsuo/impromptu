@@ -3,7 +3,6 @@
 use super::now_unix_ms;
 use crate::badge::load_active_tasks;
 use crate::config::TaskFreshnessConfig;
-use crate::pulse::stale_pulse_signal_for_node;
 use crate::types::{
     is_container_node, status_of_node, EVENT_CRON_TICK, EVENT_TRACE_TASK_NUDGE,
     TASK_FRESHNESS_NAME,
@@ -69,7 +68,6 @@ impl TaskFreshness {
                     "age_ms": age_ms,
                 }),
             ));
-            events.push(stale_pulse_signal_for_node(&n, age_ms, now_ms));
             nudged += 1;
             if nudged >= self.config.max_nudges_per_sweep {
                 break;
@@ -108,7 +106,7 @@ impl Plugin for TaskFreshness {
                     Ok(out)
                 }
             }),
-            "Optional bounded trace.task_nudge fallback on cron.tick when pulse is absent.",
+            "Optional bounded trace.task_nudge sweep on cron.tick.",
             &[EVENT_TRACE_TASK_NUDGE],
             &["node:*", "nodes?*", "edges?*"],
             &[],

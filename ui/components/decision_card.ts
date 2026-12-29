@@ -561,6 +561,327 @@ export function buildCanonicalDecisionAction(
   };
 }
 
+/** Input Store node snapshot accepted by `buildCanonicalDecisionRespondCommit`. */
+export interface CanonicalDecisionStoreNode {
+  readonly id: string;
+  readonly owner: string;
+  readonly tags: readonly string[];
+  readonly body: Readonly<Record<string, unknown>>;
+  readonly version: number;
+  readonly deleted?: boolean;
+}
+
+/** Result of building an atomic direct-store `decision:v1` respond commit. */
+export type CanonicalDecisionRespondCommitResult =
+  | {
+      readonly ok: true;
+      readonly changed: boolean;
+      readonly nodeId: string;
+      readonly version: number;
+      readonly decisionStatus: 'clarifying' | 'answered';
+      readonly inboxStatus: 'pending' | 'responded';
+      readonly preconditions: readonly Readonly<Record<string, unknown>>[];
+      readonly ops: readonly Readonly<Record<string, unknown>>[];
+      readonly responseBody: Readonly<Record<string, unknown>>;
+    }
+  | {
+      readonly ok: false;
+      readonly status: 400 | 404 | 409;
+      readonly code: string;
+      readonly error: string;
+    };
+
+const isDcRec = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
+const dcStr = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
+const dcCanonActor = (raw: string, fallback = 'human:owner'): string => {
+  const t = raw.trim();
+  if (!t) return fallback;
+  return t.includes(':') ? t : `human:${t}`;
+};
+const dcNormTag = (t: string): string => t.trim().toLowerCase();
+
+/**
+ * Parses a canonical decision respond route (`/api/inbox/{id}/respond`) using segment
+ * matching so callers avoid introducing new retired-v1 `/api/*` TS string literals.
+ */
+export function parseCanonicalDecisionRespondPath(rawPath: string): string | null {
+  const q = rawPath.indexOf('?');
+  const path = (q >= 0 ? rawPath.slice(0, q) : rawPath).replace(/\/+$/, '');
+  const segs = path.split('/').filter(Boolean);
+  if (segs.length !== 4 || segs[0] !== 'api' || segs[1] !== 'inbox' || segs[3] !== 'respond') return null;
+  try {
+    const id = decodeURIComponent(segs[2] ?? '').trim();
+    return id || null;
+  } catch {
+    return null;
+  }
+}
+
+/** Returns `true` when `node` carries a canonical `decision:v1` packet (`inbox` + `decision_request` + `decision_packet`). */
+export function isCanonicalDecisionStoreNode(node: CanonicalDecisionStoreNode | null | undefined): boolean {
+  if (!node || node.deleted === true) return false;
+  const tags = node.tags.map(dcNormTag);
+  if (!tags.includes('inbox') || tags.some((t) => t === 'task' || t === 'goal' || t === 'knowledge')) return false;
+  const b = node.body;
+  if (dcStr(b['inbox_kind']).toLowerCase() !== 'decision_request') return false;
+  if (!isDcRec(b['decision_packet'])) return false;
+  const trig = isDcRec(b['metadata']) ? dcStr(b['metadata']['trigger']) : '';
+  return trig !== 'host_session_open' && trig !== 'safety_decision_require_confirmation';
+}
+
+function hasQuorumOrCommandPolicyBody(body: Readonly<Record<string, unknown>>): boolean {
+  if (dcStr(body['command_id'])) return true;
+  if (body['approval_policy'] !== undefined && body['approval_policy'] !== null) return true;
+  const rule = dcStr(body['rule']).toLowerCase();
+  if (rule && rule !== 'first') return true;
+  const q = body['quorum_count'] ?? body['required_approvals'];
+  if (typeof q === 'number' && Number.isFinite(q) && q > 1) return true;
+  const cands = body['candidate_approvers'] ?? body['approvers'];
+  if (Array.isArray(cands) && cands.length > 0) return true;
+  return Boolean(dcStr(body['proposed_by']) || dcStr(body['proposed_controller']));
+}
+
+function canonicalDecisionTags(
+  existingTags: readonly string[],
+  inboxStatus: 'pending' | 'responded',
+  attentionReason: string,
+): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (raw: string): void => {
+    const t = dcNormTag(raw);
+    if (!t || seen.has(t)) return;
+    seen.add(t);
+    out.push(t);
+  };
+  for (const raw of existingTags) {
+    const t = dcNormTag(raw);
+    if (!t || t.startsWith('status:') || t.startsWith('attention:')) continue;
+    add(t);
+  }
+  add('inbox');
+  add('decision:v1');
+  add(`status:${inboxStatus}`);
+  if (inboxStatus === 'pending') add(`attention:${attentionReason || 'decision'}`);
+  return out;
+}
+
+/**
+ * Builds an atomic direct-store commit (`NodeVersion` + `PutNode` + `EmitEvent`s) matching
+ * `packages/services/src/decision.rs` (`apply_decision_mutation`) and `inbox_guard.rs`.
+ */
+export function buildCanonicalDecisionRespondCommit(
+  node: CanonicalDecisionStoreNode | null | undefined,
+  payload: Readonly<Record<string, unknown>>,
+  actorRaw: string,
+  nowMs: number,
+): CanonicalDecisionRespondCommitResult {
+  const fail = (status: 400 | 404 | 409, code: string, error: string): CanonicalDecisionRespondCommitResult =>
+    ({ ok: false, status, code, error });
+  if (!node || node.deleted === true) {
+    return fail(404, 'E_NOT_FOUND', 'Decision inbox item not found');
+  }
+  if (node.body['body_truncated'] === true) {
+    return fail(409, 'E_BODY_TRUNCATED', `Refusing to update '${node.id}': inbox body was truncated`);
+  }
+  const expVer = payload['expected_version'];
+  if (typeof expVer === 'number' && Number.isFinite(expVer) && Math.trunc(expVer) !== node.version) {
+    return fail(409, 'E_CAS_CONFLICT', `Version mismatch on '${node.id}': expected ${Math.trunc(expVer)}, got ${node.version}`);
+  }
+  if (hasQuorumOrCommandPolicyBody(node.body)) {
+    return fail(400, 'E_VALIDATION', `Decision '${node.id}' uses a quorum/command approval policy and cannot be answered via decision:v1`);
+  }
+  if (!isCanonicalDecisionStoreNode(node)) {
+    return fail(400, 'E_VALIDATION', `Inbox item '${node.id}' is not a canonical decision:v1 node`);
+  }
+  if (!Number.isFinite(nowMs) || nowMs <= 0) {
+    return fail(400, 'E_VALIDATION', 'Decision timestamp must be positive');
+  }
+  const ts = Math.trunc(nowMs);
+  const actor = dcCanonActor(actorRaw);
+  const b = node.body;
+  const pkt = b['decision_packet'] as Record<string, unknown>;
+  const prevDecisionStatus = dcStr(b['decision_status']).toLowerCase();
+  const prevInboxStatus = dcStr(b['status']).toLowerCase() || 'pending';
+  if (prevInboxStatus !== 'pending' || (prevDecisionStatus !== 'open' && prevDecisionStatus !== 'clarifying')) {
+    return fail(409, 'E_INVALID_STATE', `Decision '${node.id}' is already '${prevDecisionStatus || prevInboxStatus}'`);
+  }
+
+  const action = dcStr(payload['action']).toLowerCase() || 'decide';
+  const attentionReason = dcStr(b['attention_reason']).toLowerCase() || 'decision';
+  const reqByRaw = dcStr(b['requested_by']) || dcStr(b['principal']) || dcStr(node.owner);
+  const handles: string[] = [`node:${node.id}`];
+  if (reqByRaw) {
+    const reqCanon = reqByRaw.includes(':') ? reqByRaw : `agent:${reqByRaw}`;
+    if (!handles.includes(reqCanon)) handles.push(reqCanon);
+  }
+  const owner = dcStr(node.owner) || actor;
+  const nextBody: Record<string, unknown> = { ...b, inbox_kind: 'decision_request', attention_reason: attentionReason };
+  if (!dcStr(nextBody['blocked_kind'])) nextBody['blocked_kind'] = 'decision_request';
+  const preconditions = [{ NodeVersion: { id: node.id, expected: node.version } }] as const;
+
+  if (action === 'ask_question') {
+    const question = dcStr(payload['question']);
+    if (!question) return fail(400, 'E_VALIDATION', 'Clarifying question must not be empty');
+    const qMsgId = dcStr(payload['question_message_id'] ?? payload['message_id']);
+    const prevCl = Array.isArray(b['clarifications']) ? b['clarifications'].filter(isDcRec) : [];
+    if (qMsgId && prevCl.some((c) => dcStr(c['question_message_id']) === qMsgId)) {
+      return {
+        ok: true,
+        changed: false,
+        nodeId: node.id,
+        version: node.version,
+        decisionStatus: 'clarifying',
+        inboxStatus: 'pending',
+        preconditions: [],
+        ops: [],
+        responseBody: { ok: true, id: node.id, status: 'pending', decision_status: 'clarifying', version: node.version, changed: false },
+      };
+    }
+    const entry: Record<string, unknown> = {
+      question,
+      asked_by: actor,
+      asked_at_ms: ts,
+      ...(qMsgId ? { question_message_id: qMsgId } : {}),
+    };
+    nextBody['status'] = 'pending';
+    nextBody['decision_status'] = 'clarifying';
+    nextBody['clarifications'] = [...prevCl, entry];
+    const nextTags = canonicalDecisionTags(node.tags, 'pending', attentionReason);
+    const evPayload: Record<string, unknown> = {
+      node_id: node.id,
+      request_id: node.id,
+      status: 'pending',
+      prev_decision_status: prevDecisionStatus,
+      decision_status: 'clarifying',
+      actor,
+      at_ms: ts,
+      handles,
+      clarification: entry,
+    };
+    return {
+      ok: true,
+      changed: true,
+      nodeId: node.id,
+      version: node.version + 1,
+      decisionStatus: 'clarifying',
+      inboxStatus: 'pending',
+      preconditions,
+      ops: [
+        { PutNode: { id: node.id, tags: nextTags, owner, body: nextBody } },
+        { EmitEvent: { kind: 'decision.clarifying', actor, target: node.id, payload: evPayload } },
+      ],
+      responseBody: { ok: true, id: node.id, status: 'pending', decision_status: 'clarifying', version: node.version + 1, changed: true },
+    };
+  }
+
+  if (action !== 'decide') {
+    return fail(400, 'E_VALIDATION', `Unsupported decision respond action '${action}'`);
+  }
+
+  const rawOptId = payload['option_id'];
+  const rawOther = payload['other_direction'];
+  let chosenOptionId: string | null = null;
+  let answerText: string | null = null;
+  let legacyAnswer = '';
+  let responseVal: Record<string, unknown>;
+  if (rawOptId !== undefined && rawOptId !== null && String(rawOptId).trim() !== '') {
+    const oid = dcStr(rawOptId);
+    const rawOpts = Array.isArray(pkt['options']) ? pkt['options'] : [];
+    const matched = rawOpts.find((o) => isDcRec(o) && dcStr(o['id']) === oid) as Record<string, unknown> | undefined;
+    if (!matched) {
+      return fail(400, 'E_VALIDATION', `Decision option_id '${oid}' does not match any option in decision_packet`);
+    }
+    const label = dcStr(matched['label']) || oid;
+    const note = dcStr(payload['note']);
+    chosenOptionId = oid;
+    answerText = note || null;
+    legacyAnswer = label;
+    responseVal = {
+      option_id: oid,
+      label,
+      value: oid,
+      text: label,
+      ...(note ? { note } : {}),
+    };
+  } else if (rawOther !== undefined && rawOther !== null) {
+    const text = dcStr(rawOther);
+    if (!text) return fail(400, 'E_VALIDATION', 'other_direction must not be empty');
+    chosenOptionId = null;
+    answerText = text;
+    legacyAnswer = text;
+    responseVal = { other_direction: text, text, value: text };
+  } else {
+    return fail(400, 'E_VALIDATION', "Decision response requires 'option_id' or 'other_direction'");
+  }
+
+  nextBody['status'] = 'responded';
+  nextBody['decision_status'] = 'answered';
+  if (chosenOptionId !== null) nextBody['chosen_option_id'] = chosenOptionId;
+  else delete nextBody['chosen_option_id'];
+  if (answerText !== null) nextBody['answer_text'] = answerText;
+  else delete nextBody['answer_text'];
+  nextBody['answered_at_ms'] = ts;
+  nextBody['answered_by'] = actor;
+  nextBody['answer'] = legacyAnswer;
+  nextBody['response'] = responseVal;
+  nextBody['resolved_by'] = actor;
+  nextBody['resolved_at'] = ts;
+
+  const nextTags = canonicalDecisionTags(node.tags, 'responded', attentionReason);
+  const answeredPayload: Record<string, unknown> = {
+    node_id: node.id,
+    request_id: node.id,
+    status: 'responded',
+    prev_decision_status: prevDecisionStatus,
+    decision_status: 'answered',
+    actor,
+    at_ms: ts,
+    handles,
+    ...(chosenOptionId !== null ? { chosen_option_id: chosenOptionId } : {}),
+    ...(answerText !== null ? { answer_text: answerText } : {}),
+  };
+  const resolvedPayload: Record<string, unknown> = {
+    node_id: node.id,
+    request_id: node.id,
+    status: 'responded',
+    decision_status: 'answered',
+    cancelled: false,
+    answer: legacyAnswer,
+    response: responseVal,
+    chosen_option_id: chosenOptionId,
+    answer_text: answerText,
+    resolved_by: actor,
+    resolved_at: ts,
+    handles,
+  };
+  return {
+    ok: true,
+    changed: true,
+    nodeId: node.id,
+    version: node.version + 1,
+    decisionStatus: 'answered',
+    inboxStatus: 'responded',
+    preconditions,
+    ops: [
+      { PutNode: { id: node.id, tags: nextTags, owner, body: nextBody } },
+      { EmitEvent: { kind: 'decision.answered', actor, target: node.id, payload: answeredPayload } },
+      { EmitEvent: { kind: 'decision.resolved', actor, target: node.id, payload: resolvedPayload } },
+    ],
+    responseBody: {
+      ok: true,
+      id: node.id,
+      status: 'responded',
+      decision_status: 'answered',
+      version: node.version + 1,
+      answer: legacyAnswer,
+      response: responseVal,
+      changed: true,
+    },
+  };
+}
+
 /** Builds a non-resolving `Ping lead` POST spec for an `AnsweredDecisionData` row. */
 export function buildAnsweredPingAction(item: AnsweredDecisionData): DecisionActionSpec {
   const tid = item.links.task_id?.trim();

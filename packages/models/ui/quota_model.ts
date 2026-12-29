@@ -11706,6 +11706,11 @@ export function resolveModelsPrefetchTarget(
   };
 }
 
+function isModelsDirectStoreCandidate(): boolean {
+  return Boolean((globalThis as Record<string, unknown>)['__impDirectStoreConfig'])
+    || (typeof document !== 'undefined' && Boolean(document.querySelector?.('meta[name="imp-static-shell"][content="1"]')));
+}
+
 async function fetchJsonChecked(
   client: ImpClient,
   url: string,
@@ -11714,9 +11719,7 @@ async function fetchJsonChecked(
   doFetch?: ModelsFetchFn,
 ): Promise<Record<string, unknown>> {
   let data: unknown;
-  const gCfg = (globalThis as Record<string, unknown>)['__impDirectStoreConfig'];
-  const isStatic = typeof document !== 'undefined' && Boolean(document.querySelector?.('meta[name="imp-static-shell"][content="1"]'));
-  if (gCfg || isStatic) {
+  if (isModelsDirectStoreCandidate()) {
     const ds = await import('./quota_direct_store.js');
     const cfg = await ds.resolveModelsDirectStore(client, init.signal ?? undefined);
     if (cfg) {
@@ -12137,10 +12140,7 @@ export function createHttpQuotaTransport(opts: HttpQuotaTransportOptions = {}): 
       const { cl, scope, cache } = resolveCtx();
       const url = withStoreQuery('/api/models/refresh', {}, scope.storeId);
       try {
-        if (
-          (globalThis as Record<string, unknown>)['__impDirectStoreConfig']
-          || (typeof document !== 'undefined' && Boolean(document.querySelector?.('meta[name="imp-static-shell"][content="1"]')))
-        ) {
+        if (isModelsDirectStoreCandidate()) {
           const ds = await import('./quota_direct_store.js');
           const cfg = await ds.resolveModelsDirectStore(cl, sig);
           if (cfg) {
@@ -13612,11 +13612,17 @@ function createStateFeed(
   const qSamples = http ? () => null : safeQueryTable(state, 'quota_snapshots', lifeSignal, newestTs);
   // HTTP mode reads enriched quota/catalog/series endpoints and skips the 2000-row Store usage_events read.
   const qUsage = http ? () => null : safeQueryTable(state, 'usage_events', lifeSignal, newestTs);
-  const qAgents = safeQueryTable(state, 'agents', lifeSignal);
+  // HTTP and direct-store modes load actors via qAgentNodes and routing via getRouting/HTTP default,
+  // avoiding reads of unregistered `agents`/`config` tables while keeping Store-only mode intact.
+  const skipAuxTables = Boolean(http) || isModelsDirectStoreCandidate();
+  const qAgents = skipAuxTables ? () => null : safeQueryTable(state, 'agents', lifeSignal);
   let qAgentNodes: () => QueryResult | null = () => null;
   if (state.query) {
     try {
-      const sig = state.query({ kind: 'nodes', anyTags: ['agent', 'actor'] }, { signal: lifeSignal });
+      const sig = state.query(
+        { kind: 'nodes', anyTags: ['agent', 'actor'], excludeTags: ['task', 'goal', 'message', 'human'] },
+        { signal: lifeSignal },
+      );
       qAgentNodes = () => {
         try {
           return sig.value;
@@ -13629,7 +13635,7 @@ function createStateFeed(
     }
   }
   let readConfig: () => JsonObject | undefined = () => undefined;
-  if (state.row) {
+  if (!skipAuxTables && state.row) {
     try {
       const cfgSig = state.row('config', 'models', { signal: lifeSignal });
       readConfig = () => {
@@ -13786,10 +13792,17 @@ function createStateFeed(
         if (rid) seenAgentIds.add(rid.replace(/^agent:/, ''));
       }
       for (const rawNode of anRes.items) {
+        if (rawNode['deleted'] === true) continue;
         const rawId = typeof rawNode['id'] === 'string' ? rawNode['id'] : '';
         if (rawId.startsWith('human:')) continue;
         const tags = Array.isArray(rawNode['tags']) ? rawNode['tags'] : undefined;
-        if (tags?.includes('human')) continue;
+        if (
+          tags?.includes('human')
+          || tags?.includes('task')
+          || tags?.includes('goal')
+          || tags?.includes('message')
+        ) continue;
+        if (!rawId.startsWith('agent:') && !tags?.includes('actor')) continue;
         const cleanId = rawId.replace(/^agent:/, '');
         if (!cleanId || seenAgentIds.has(cleanId)) continue;
         const body = isRecord(rawNode['body']) ? (rawNode['body'] as JsonObject) : rawNode;
@@ -14891,10 +14904,7 @@ export function registerWorkbenchPlugin(wb: ModelsWorkbenchHost): () => void {
       const storeId = resolveWbStoreId();
       try {
         let json: unknown;
-        if (
-          (globalThis as Record<string, unknown>)['__impDirectStoreConfig']
-          || (typeof document !== 'undefined' && Boolean(document.querySelector?.('meta[name="imp-static-shell"][content="1"]')))
-        ) {
+        if (isModelsDirectStoreCandidate()) {
           const ds = await import('./quota_direct_store.js');
           const cfg = await ds.resolveModelsDirectStore(client, ac.signal);
           json = cfg
@@ -15617,10 +15627,8 @@ export function _registerModelsWidgets(registry: WidgetRegistry, opts: RegisterM
                   signal: pCtx.signal, request: pCtx.fetch, onPromote: () => pfConsume(t.url),
                 });
               } else {
-                const gCfg = (globalThis as Record<string, unknown>)['__impDirectStoreConfig'];
-                const isStatic = typeof document !== 'undefined' && Boolean(document.querySelector?.('meta[name="imp-static-shell"][content="1"]'));
                 let handledDirect = false;
-                if ((gCfg || isStatic) && opts?.client) {
+                if (isModelsDirectStoreCandidate() && opts?.client) {
                   const ds = await import('./quota_direct_store.js');
                   const dsCfg = await ds.resolveModelsDirectStore(opts.client, pCtx.signal);
                   if (dsCfg) {

@@ -114,9 +114,9 @@ Backlog items inside roadmap specs use the following priority markers:
 | [`agent-runtimes.md`](agent-runtimes.md) | Peer agent runtimes, agent_runtime = 1 wire seam, plugin-vs-agent composition, and unified usage/quota. | 2026-12-23 |
 | [`agent-types.md`](agent-types.md) | Open-ended agent types, deployment bindings, and Chief of Staff RFC. | 2026-12-22 |
 | [`architecture-roadmap.md`](architecture-roadmap.md) | Approved runtime architecture queue and human-gated harness backlog. | 2026-12-22 |
-| [`brief.md`](brief.md) | Zero-token Brief projection, overlay actions, and narrative contract. | 2026-12-25 |
+| [`brief.md`](brief.md) | Zero-token Brief projection, overlay actions, and narrative contract. | 2026-12-28 |
 | [`computer-use.md`](computer-use.md) | Unified OOP computer-use plugin, backends, policy, and takeover UI. | 2026-12-25 |
-| [`cos.md`](cos.md) | Landed Chief of Staff bundle, policy baseline, and remaining WIP. | 2026-12-22 |
+| [`cos.md`](cos.md) | Landed Chief of Staff bundle, policy baseline, and remaining WIP. | 2026-12-28 |
 | [`flywheel-media.md`](flywheel-media.md) | Ingest external news, podcasts, talks, and launches into grounded, manually triaged GitHub issues. | 2026-12-22 |
 | [`flywheel.md`](flywheel.md) | Action-first desktop/mobile Flywheel UX, KPIs, controls, and audits. | 2026-12-24 |
 | [`instant-local-ui.md`](instant-local-ui.md) | End-to-end architecture, principles, hard budgets, Rex transfer matrix, M0–M3 roadmap, and permanent four-tier anti-regression/anti-drift ratchets for a zero-wait, local-feeling Impromptu UI across desktop, remote Tailscale, and mobile. | 2026-12-24 |
@@ -124,6 +124,7 @@ Backlog items inside roadmap specs use the following priority markers:
 | [`model-usage-quota.md`](model-usage-quota.md) | Canonical capability-based usage events, compositional quota constraints, and materialized rollups. | 2026-12-22 |
 | [`offline.md`](offline.md) | Read-through UI cache and durable causal offline write queue. | 2026-12-21 |
 | [`plugin-setup.md`](plugin-setup.md) | Declarative plugin.toml [setup], DoorClass::OneWay install recipes, keychain/vault secrets, and readiness UX. | 2026-12-23 |
+| [`scoped-state.md`](scoped-state.md) | Minimal domain-free Store Scope primitive, ScopeToken HTTP/SSE transport, and per-package policy contract. | 2026-12-29 |
 | [`service-topology.md`](service-topology.md) | Single-binary imp {store, agent, ui}, pure 6-primitive Store (Option B), data-driven schemas/ACLs, and client-side views. | 2026-12-27 |
 | [`ui-roadmap.md`](ui-roadmap.md) | Phased M0–M9 execution backlog for the domain-free UI engine. | 2026-12-22 |
 

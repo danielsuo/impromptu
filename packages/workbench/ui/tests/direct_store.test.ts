@@ -1001,4 +1001,568 @@ describe('workbench Direct-Store adapter (Option B)', () => {
     assert.equal(archHit.headers.get('x-imp-read-cache'), 'l2');
     assert.equal(seenReqs.length, 0);
   });
+
+  it('guards TableQuery/TableGet via /api/v1/table_revs per storeId with coalescing, TTL/SSE re-probe, revs:null fallthrough, and error propagation', async () => {
+    const revCalls: Array<{ store: string; tables: string[] }> = [];
+    const readCalls: Array<{ store: string; body: Record<string, unknown> }> = [];
+    const listenersByUrl = new Map<string, Map<string, Array<(ev: Event) => void>>>();
+    const presentByStore: Record<string, Set<string>> = {
+      main: new Set<string>(),
+      aux: new Set<string>(['agents']),
+    };
+    let mode: 'normal' | 'null_revs' | 'err_401' | 'err_403' | 'err_500' = 'normal';
+    let releaseProbe: (() => void) | null = null;
+    let holdFirstProbe = false;
+    let nowMs = 1_000_000;
+
+    const client = createImpClient({
+      fetch: async (input, init) => {
+        const u = String(input);
+        const store = u.includes('/stores/aux/') ? 'aux' : 'main';
+        const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+        if (u.endsWith('/api/v1/table_revs')) {
+          const tables = Array.isArray(body['tables']) ? (body['tables'] as string[]) : [];
+          revCalls.push({ store, tables });
+          if (holdFirstProbe) {
+            holdFirstProbe = false;
+            await new Promise<void>((resolve) => { releaseProbe = resolve; });
+          }
+          if (mode === 'err_401') return jsonRes({ error: 'unauthorized' }, 401);
+          if (mode === 'err_403') return jsonRes({ error: 'forbidden', code: 'E_FORBIDDEN' }, 403);
+          if (mode === 'err_500') return jsonRes({ error: 'backend boom' }, 500);
+          if (mode === 'null_revs') return jsonRes({ revs: null }, 200, { 'x-imp-store-seq': '12' });
+          const revs: Record<string, number> = {};
+          for (const t of tables) {
+            if (presentByStore[store]?.has(t)) revs[t] = 3;
+          }
+          return jsonRes({ revs }, 200, {
+            'x-imp-store-seq': '12',
+            'x-imp-store-uid': `uid-${store}`,
+            'x-imp-store-schema-version': '9',
+          });
+        }
+        if (u.endsWith('/api/v1/read')) {
+          readCalls.push({ store, body });
+          const rd = body['read'] as Record<string, Record<string, unknown>>;
+          if (rd['TableQuery']) {
+            const tbl = String(rd['TableQuery']['table']);
+            if (mode === 'normal' && !presentByStore[store]?.has(tbl)) {
+              return jsonRes({ error: `table '${tbl}' is not registered; call ensure_table first`, code: 'E_VALIDATION' }, 400);
+            }
+            return jsonRes(
+              { result: { TableRows: [{ columns: { id: { Text: `${store}-${tbl}-1` } }, version: 1 }] } },
+              200,
+              { 'x-imp-store-seq': '20' },
+            );
+          }
+          if (rd['TableGet']) {
+            const tbl = String(rd['TableGet']['table']);
+            if (mode === 'normal' && !presentByStore[store]?.has(tbl)) {
+              return jsonRes({ error: `table '${tbl}' is not registered; call ensure_table first`, code: 'E_VALIDATION' }, 400);
+            }
+            return jsonRes(
+              { result: { TableRow: { columns: { id: { Text: `${store}-${tbl}-pk` } }, version: 2 } } },
+              200,
+              { 'x-imp-store-seq': '21' },
+            );
+          }
+        }
+        return jsonRes({ error: `unexpected ${u}` }, 500);
+      },
+      createEventSource: (url) => {
+        const map = new Map<string, Array<(ev: Event) => void>>();
+        listenersByUrl.set(url, map);
+        return {
+          onopen: null,
+          onerror: null,
+          onmessage: null,
+          addEventListener(type: string, fn: EventListenerOrEventListenerObject) {
+            const arr = map.get(type) ?? [];
+            arr.push(typeof fn === 'function' ? fn : (e) => fn.handleEvent(e));
+            map.set(type, arr);
+          },
+          removeEventListener() {},
+          close() {},
+        };
+      },
+    });
+    const binding = bindDirectStoreConfig(client, {
+      stores: [
+        { id: 'main', url: '/stores/main' },
+        { id: 'aux', url: '/stores/aux' },
+      ],
+      activeStoreId: 'main',
+    });
+
+    const tr = createDirectStoreSyncTransport({ client, binding, now: () => nowMs });
+    const ac = new AbortController();
+
+    // 1. Concurrent reads for absent 'agents' on 'main' coalesce into 1 table_revs probe and 0 TableQuery calls.
+    holdFirstProbe = true;
+    const p1 = tr.read('main', { kind: 'table', table: 'agents' }, ac.signal);
+    const p2 = tr.read('main', { kind: 'table_get', table: 'agents', pk: 'a1' }, ac.signal);
+    await new Promise((r) => setTimeout(r, 5));
+    releaseProbe?.();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.deepEqual(r1.items, []);
+    assert.equal(r1.totalExact, 0);
+    assert.deepEqual(r2.items, []);
+    assert.equal(r2.totalExact, 0);
+    assert.equal(readCalls.length, 0, 'absent table must issue 0 TableQuery/TableGet calls');
+    assert.equal(revCalls.filter((c) => c.store === 'main' && c.tables.includes('agents')).length, 1, 'concurrent probes must coalesce');
+
+    // Absent 'config' on 'main' also returns empty rows with 0 TableQuery calls.
+    const rCfg = await tr.read('main', { kind: 'table', table: 'config' }, ac.signal);
+    assert.deepEqual(rCfg.items, []);
+    assert.equal(readCalls.length, 0);
+
+    // 2. Multi-store isolation: 'agents' present on 'aux' still reads from 'aux' while cached absent on 'main'.
+    const rAux = await tr.read('aux', { kind: 'table', table: 'agents' }, ac.signal);
+    assert.equal(rAux.items.length, 1);
+    assert.equal(rAux.items[0]?.fields['id'], 'aux-agents-1');
+    assert.equal(readCalls.length, 1);
+
+    // 3. Within TTL, absent 'agents' on 'main' serves empty without re-probing.
+    const revCountBefore = revCalls.length;
+    const rCachedAbsent = await tr.read('main', { kind: 'table', table: 'agents' }, ac.signal);
+    assert.deepEqual(rCachedAbsent.items, []);
+    assert.equal(revCalls.length, revCountBefore);
+
+    // 4. After >5s TTL, newly registered 'agents' on 'main' is discovered and queried.
+    presentByStore['main']!.add('agents');
+    nowMs += 5_500;
+    const rNowPresent = await tr.read('main', { kind: 'table', table: 'agents' }, ac.signal);
+    assert.equal(rNowPresent.items.length, 1);
+    assert.equal(rNowPresent.items[0]?.fields['id'], 'main-agents-1');
+
+    // 5. SSE invalidation: absent 'config' & 'models' invalidate immediately on resync & table.* events before TTL expires.
+    const sseAc = new AbortController();
+    tr.connect({ storeId: 'main', sinceSeq: 0, storeUid: '', schemaVersion: 9 }, () => {}, sseAc.signal);
+    const rCfgStillAbsent = await tr.read('main', { kind: 'table', table: 'config' }, ac.signal);
+    const rModelsAbsent = await tr.read('main', { kind: 'table', table: 'models' }, ac.signal);
+    assert.deepEqual(rCfgStillAbsent.items, []);
+    assert.deepEqual(rModelsAbsent.items, []);
+    const mainEntry = [...listenersByUrl.entries()].find(([u]) => u.startsWith('/stores/main/api/v1/events'));
+    assert.ok(mainEntry, 'expected SSE subscription for main store');
+    presentByStore['main']!.add('config');
+    for (const fn of mainEntry[1].get('resync') ?? []) {
+      fn({ data: JSON.stringify({ reason: 'gap_exceeded', head_seq: 30, store_uid: 'uid-main', schema_version: 9, events_floor_seq: 1 }) } as unknown as Event);
+    }
+    const rCfgAfterResync = await tr.read('main', { kind: 'table', table: 'config' }, ac.signal);
+    assert.equal(rCfgAfterResync.items.length, 1);
+    assert.equal(rCfgAfterResync.items[0]?.fields['id'], 'main-config-1');
+
+    // Re-cache 'models' as absent, then emit table.put for 'models' and confirm immediate pickup without advancing clock.
+    assert.deepEqual((await tr.read('main', { kind: 'table', table: 'models' }, ac.signal)).items, []);
+    presentByStore['main']!.add('models');
+    for (const fn of mainEntry[1].get('store_event') ?? []) {
+      fn({ data: JSON.stringify({ seq: 31, kind: 'table.put', target: 'table:models:m1', payload: { table: 'models' }, created_at: 1000 }) } as unknown as Event);
+    }
+    const rModelsAfterEvent = await tr.read('main', { kind: 'table', table: 'models' }, ac.signal);
+    assert.equal(rModelsAfterEvent.items.length, 1);
+    assert.equal(rModelsAfterEvent.items[0]?.fields['id'], 'main-models-1');
+    sseAc.abort();
+
+    // 5b. AbortError propagates and never poisons absent cache.
+    const abortAc = new AbortController();
+    abortAc.abort(new DOMException('Aborted', 'AbortError'));
+    await assert.rejects(() => tr.read('main', { kind: 'table', table: 'unprobed_tbl' }, abortAc.signal), (e: unknown) => (e as Error)?.name === 'AbortError');
+    presentByStore['main']!.add('unprobed_tbl');
+    const rAfterAbort = await tr.read('main', { kind: 'table', table: 'unprobed_tbl' }, ac.signal);
+    assert.equal(rAfterAbort.items.length, 1);
+
+    // 5c. Nested snapshot of absent tables short-circuits with 0 /api/v1/read calls.
+    const readsBeforeSnap = readCalls.length;
+    const rSnapAbsent = await tr.read('main', {
+      kind: 'snapshot',
+      reads: [
+        { kind: 'table', table: 'ghost_a' },
+        { kind: 'snapshot', reads: [{ kind: 'table_get', table: 'ghost_b', pk: 'k1' }] },
+      ],
+    }, ac.signal);
+    assert.equal(readCalls.length, readsBeforeSnap);
+    assert.equal(rSnapAbsent.results[0]?.kind, 'table');
+    if (rSnapAbsent.results[0]?.kind === 'table') assert.deepEqual(rSnapAbsent.results[0].items, []);
+    assert.equal(rSnapAbsent.results[1]?.kind, 'snapshot');
+    if (rSnapAbsent.results[1]?.kind === 'snapshot' && rSnapAbsent.results[1].results[0]?.kind === 'table') {
+      assert.deepEqual(rSnapAbsent.results[1].results[0].items, []);
+    }
+
+    // 6. revs === null falls through directly to TableQuery.
+    const trNull = createDirectStoreSyncTransport({ client, binding, now: () => nowMs });
+    mode = 'null_revs';
+    const rFallback = await trNull.read('main', { kind: 'table', table: 'legacy_tbl' }, ac.signal);
+    assert.equal(rFallback.items.length, 1);
+    assert.equal(rFallback.items[0]?.fields['id'], 'main-legacy_tbl-1');
+
+    // 7. 401/403/500 reject and are never cached as absent.
+    const trErr = createDirectStoreSyncTransport({ client, binding, now: () => nowMs });
+    mode = 'err_401';
+    await assert.rejects(() => trErr.read('main', { kind: 'table', table: 'secret_tbl' }, ac.signal), (e: unknown) => (e as { status?: number }).status === 401);
+    mode = 'err_403';
+    await assert.rejects(() => trErr.read('main', { kind: 'table', table: 'secret_tbl' }, ac.signal), (e: unknown) => (e as { status?: number }).status === 403);
+    mode = 'err_500';
+    await assert.rejects(() => trErr.read('main', { kind: 'table', table: 'secret_tbl' }, ac.signal), (e: unknown) => (e as { status?: number }).status === 500);
+    // Subsequent healthy probe is not poisoned by prior errors.
+    mode = 'normal';
+    presentByStore['main']!.add('secret_tbl');
+    const rRecovered = await trErr.read('main', { kind: 'table', table: 'secret_tbl' }, ac.signal);
+    assert.equal(rRecovered.items.length, 1);
+    assert.equal(rRecovered.items[0]?.fields['id'], 'main-secret_tbl-1');
+  });
+
+  it('passes max_body_bytes on node/nodes/snapshot transport reads and strips omitBody dotted paths without mutating unrelated keys', async () => {
+    const readPayloads: Array<Record<string, unknown>> = [];
+    const bigPrompt = 'x'.repeat(20_000);
+    const client = createImpClient({
+      fetch: async (input, init) => {
+        const u = String(input);
+        const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+        if (u.endsWith('/api/v1/read')) {
+          readPayloads.push(body);
+          const rd = body['read'] as Record<string, unknown>;
+          const maxBytes = typeof body['max_body_bytes'] === 'number' ? body['max_body_bytes'] : 16_384;
+          const makeBody = () => {
+            const full = {
+              role: 'pm',
+              keep_alive: true,
+              spec: {
+                role: 'pm',
+                model: 'gemini-2.5-pro',
+                prompt: bigPrompt,
+                system_prompt: 'secret-sys',
+                nested: { drop_me: 'gone', keep_me: 'stay' },
+              },
+              other: { intact: 42 },
+            };
+            const bytes = JSON.stringify(full).length;
+            return bytes > maxBytes ? { body_truncated: true, body_bytes: bytes } : full;
+          };
+          if (rd['Node']) {
+            return jsonRes({
+              result: {
+                Node: { id: 'agent:pm-large', tags: ['actor', 'agent'], owner: 'host', body: makeBody(), version: 4, updated_at: 1000 },
+              },
+            }, 200, { 'x-imp-store-seq': '30' });
+          }
+          if (rd['Nodes']) {
+            return jsonRes({
+              result: {
+                Nodes: [
+                  { id: 'agent:pm-large', tags: ['actor', 'agent'], owner: 'host', body: makeBody(), version: 4, updated_at: 1000 },
+                ],
+              },
+            }, 200, { 'x-imp-store-seq': '31' });
+          }
+          if (rd['Snapshot']) {
+            return jsonRes({
+              result: {
+                Snapshot: {
+                  seq: 32,
+                  results: [
+                    { Node: { id: 'agent:pm-large', tags: ['actor', 'agent'], owner: 'host', body: makeBody(), version: 4, updated_at: 1000 } },
+                  ],
+                },
+              },
+            }, 200, { 'x-imp-store-seq': '32' });
+          }
+        }
+        return jsonRes({ error: 'unexpected' }, 500);
+      },
+    });
+    const binding = bindDirectStoreConfig(client, { stores: [{ id: 'main', url: 'http://127.0.0.1:7710' }], activeStoreId: 'main' });
+    const tr = createDirectStoreSyncTransport({ client, binding });
+    const sig = new AbortController().signal;
+
+    // 1. Single node read >16 KiB receives full body (not {body_truncated: true}).
+    const single = await tr.read('main', { kind: 'node', id: 'agent:pm-large' }, sig);
+    assert.equal(typeof readPayloads[0]?.['max_body_bytes'], 'number');
+    assert.ok((readPayloads[0]!['max_body_bytes'] as number) >= 1_048_576);
+    assert.equal(single.node?.body['body_truncated'], undefined);
+    assert.equal((single.node?.body['spec'] as Record<string, unknown>)['prompt'], bigPrompt);
+
+    // 2. Nodes query sends max_body_bytes and strips omitBody dotted paths while preserving unrelated keys.
+    const list = await tr.read('main', {
+      kind: 'nodes',
+      anyTags: ['actor', 'agent'],
+      omitBody: ['spec.prompt', 'spec.system_prompt', 'spec.nested.drop_me', 'missing.path'],
+    }, sig);
+    assert.equal(typeof readPayloads[1]?.['max_body_bytes'], 'number');
+    assert.ok((readPayloads[1]!['max_body_bytes'] as number) >= 1_048_576);
+    assert.equal(list.items.length, 1);
+    const body = list.items[0]!.body;
+    assert.equal(body['body_truncated'], undefined);
+    assert.equal(body['role'], 'pm');
+    assert.equal(body['keep_alive'], true);
+    assert.deepEqual(body['other'], { intact: 42 });
+    const spec = body['spec'] as Record<string, unknown>;
+    assert.equal(spec['role'], 'pm');
+    assert.equal(spec['model'], 'gemini-2.5-pro');
+    assert.equal('prompt' in spec, false);
+    assert.equal('system_prompt' in spec, false);
+    assert.deepEqual(spec['nested'], { keep_me: 'stay' });
+
+    // 3. Snapshot read containing node sub-read also sends max_body_bytes.
+    const snap = await tr.read('main', { kind: 'snapshot', reads: [{ kind: 'node', id: 'agent:pm-large' }] }, sig);
+    assert.ok((readPayloads[2]!['max_body_bytes'] as number) >= 1_048_576);
+    assert.equal(snap.results[0]?.kind, 'node');
+    if (snap.results[0]?.kind === 'node') {
+      assert.equal(snap.results[0].node?.body['body_truncated'], undefined);
+    }
+  });
+
+  it('submitFeedbackDirect commits registered message-kind node with channel resolution, canonical attachments, relates_to edge, EmitEvent, and error propagation', async () => {
+    const { submitFeedbackDirect } = await import('../direct_store.ts');
+    const sha = 'b'.repeat(64);
+    const commits: Array<Record<string, unknown>> = [];
+    const blobCalls: Array<{ url: string; ct: string | null }> = [];
+    let policyChannel: string | null = null;
+    let failBlob = false;
+
+    const client = createImpClient({
+      baseUrl: '/imp',
+      fetch: async (input, init) => {
+        const u = String(input);
+        if (u.endsWith('/api/v1/blobs')) {
+          const hdrs = new Headers(init?.headers);
+          blobCalls.push({ url: u, ct: hdrs.get('content-type') });
+          if (failBlob) return jsonRes({ error: 'blob store full' }, 507);
+          return jsonRes({ id: sha, sha256: sha, mime_type: 'image/png', size_bytes: 68, created: true }, 201);
+        }
+        if (u.endsWith('/api/v1/read')) {
+          const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+          const rd = body['read'] as Record<string, Record<string, unknown>>;
+          if (rd['Node']?.['id'] === 'policy:store.settings') {
+            return jsonRes({
+              result: {
+                Node: policyChannel
+                  ? { id: 'policy:store.settings', tags: ['policy'], body: { 'ui.feedback.channel': policyChannel }, version: 1, updated_at: 100 }
+                  : null,
+              },
+            });
+          }
+        }
+        if (u.endsWith('/api/v1/commit')) {
+          const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+          commits.push(body);
+          return jsonRes({ head_seq: 99, nodes: [] }, 200);
+        }
+        return jsonRes({ error: `unexpected ${u}` }, 500);
+      },
+    });
+    const binding = bindDirectStoreConfig(
+      client,
+      { stores: [{ id: 'main', url: '/stores/main' }], activeStoreId: 'main' },
+      { basePath: '/imp' },
+    );
+
+    // 1x1 transparent PNG base64
+    const png1x1 = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+
+    // Case A: Image attachment + channel from __impBootPlugins.feedback_channel.
+    const g = globalThis as Record<string, unknown>;
+    const prevBoot = g['__impBootPlugins'];
+    g['__impBootPlugins'] = { enabled: [], disabled: [], feedback_channel: 'custom-fb' };
+    try {
+      const res = await submitFeedbackDirect(client, binding, {
+        title: 'Quota 400 on load',
+        body: 'Details here',
+        images: [{ name: 'shot.png', data_url: png1x1, width: 1, height: 1 }],
+        clientOpId: 'fb-op-1',
+        context: { url: 'http://localhost/?view=quota', viewport: { width: 1440, height: 900 } },
+      });
+      assert.equal(res.ok, true);
+      if (res.ok) assert.equal(res.id, 'fb:fb-op-1');
+    } finally {
+      if (prevBoot === undefined) delete g['__impBootPlugins'];
+      else g['__impBootPlugins'] = prevBoot;
+    }
+
+    assert.equal(blobCalls.length, 1);
+    assert.equal(commits.length, 1);
+    const opsA = commits[0]!['ops'] as Array<Record<string, Record<string, unknown>>>;
+    const putA = opsA[0]!['PutNode']!;
+    const tagsA = putA['tags'] as string[];
+    assert.ok(tagsA.includes('message'), 'must carry registered message kind tag');
+    assert.ok(tagsA.includes('feedback'));
+    assert.ok(tagsA.includes('status:open'));
+    assert.ok(tagsA.includes('has-attachments'));
+    assert.ok(tagsA.includes('channel:custom-fb'));
+
+    const bodyA = putA['body'] as Record<string, unknown>;
+    assert.equal(bodyA['title'], 'Quota 400 on load');
+    assert.equal(bodyA['body'], 'Details here');
+    assert.equal(bodyA['status'], 'open');
+    assert.equal(bodyA['channel'], 'custom-fb');
+    assert.equal(bodyA['client_op_id'], 'fb-op-1');
+    assert.equal(typeof bodyA['text'], 'string');
+    assert.ok((bodyA['text'] as string).includes('**Feedback: Quota 400 on load**'));
+    assert.ok((bodyA['text'] as string).includes('Details here'));
+    assert.equal(typeof bodyA['created_at'], 'number');
+    assert.equal(typeof bodyA['created_ms'], 'number');
+    assert.equal(typeof bodyA['updated_ms'], 'number');
+    const attsA = bodyA['attachments'] as Array<Record<string, unknown>>;
+    assert.equal(attsA.length, 1);
+    assert.equal(attsA[0]!['blob_id'], sha);
+    assert.equal(attsA[0]!['sha256'], sha);
+    assert.equal(attsA[0]!['filename'], 'shot.png');
+    assert.equal(attsA[0]!['mime_type'], 'image/png');
+    assert.equal(attsA[0]!['size_bytes'], 68);
+    assert.equal(attsA[0]!['url'], `/imp/stores/main/api/v1/blobs/${sha}`);
+    assert.equal(attsA[0]!['width'], 1);
+    assert.equal(attsA[0]!['height'], 1);
+
+    const edgeA = opsA.find((o) => 'PutEdge' in o)?.['PutEdge'];
+    assert.deepEqual(edgeA, { src: 'fb:fb-op-1', dst: `node:blob:${sha}`, kind: 'relates_to' });
+    const emitA = opsA.find((o) => 'EmitEvent' in o)?.['EmitEvent'];
+    assert.equal(emitA?.['kind'], 'message');
+    assert.equal(emitA?.['target'], 'fb:fb-op-1');
+
+    // Case B: Text-only feedback falls back to policy:store.settings ui.feedback.channel, then 'main'.
+    policyChannel = 'ops-triage';
+    const resB = await submitFeedbackDirect(client, binding, {
+      title: 'Text only',
+      body: '',
+      images: [],
+      clientOpId: 'fb-op-2',
+      context: null,
+    });
+    assert.equal(resB.ok, true);
+    const opsB = commits[1]!['ops'] as Array<Record<string, Record<string, unknown>>>;
+    const tagsB = opsB[0]!['PutNode']!['tags'] as string[];
+    assert.ok(tagsB.includes('message'));
+    assert.ok(tagsB.includes('feedback'));
+    assert.ok(tagsB.includes('status:open'));
+    assert.ok(tagsB.includes('channel:ops-triage'));
+    assert.equal(tagsB.includes('has-attachments'), false);
+
+    // Case C: No boot channel, no binding channel, no policy channel -> defaults to 'main'.
+    policyChannel = null;
+    const resC = await submitFeedbackDirect(client, binding, {
+      title: 'Default channel',
+      body: 'hi',
+      images: [],
+      clientOpId: 'fb-op-3',
+      context: null,
+    });
+    assert.equal(resC.ok, true);
+    const opsC = commits[2]!['ops'] as Array<Record<string, Record<string, unknown>>>;
+    const tagsC = opsC[0]!['PutNode']!['tags'] as string[];
+    assert.ok(tagsC.includes('channel:main'));
+
+    // Case C2: Retry with same clientOpId after a tick sends byte-identical timestamps/payload.
+    await new Promise((r) => setTimeout(r, 5));
+    const resCRetry = await submitFeedbackDirect(client, binding, {
+      title: 'Default channel',
+      body: 'hi',
+      images: [],
+      clientOpId: 'fb-op-3',
+      context: null,
+    });
+    assert.equal(resCRetry.ok, true);
+    assert.equal(JSON.stringify(commits[3]), JSON.stringify(commits[2]));
+
+    // Case C3: binding.feedbackChannel (including namespaced channel) resolves without policy read.
+    const boundWithCh = bindDirectStoreConfig(
+      client,
+      { stores: [{ id: 'main', url: '/stores/main' }], activeStoreId: 'main', feedbackChannel: 'imp::triage' },
+      { basePath: '/imp' },
+    );
+    const resCh = await submitFeedbackDirect(client, boundWithCh, {
+      title: 'Bound channel',
+      body: 'ok',
+      images: [],
+      clientOpId: 'fb-op-3b',
+      context: null,
+    });
+    assert.equal(resCh.ok, true);
+    const opsCh = commits[4]!['ops'] as Array<Record<string, Record<string, unknown>>>;
+    assert.ok((opsCh[0]!['PutNode']!['tags'] as string[]).includes('channel:imp::triage'));
+
+    // Case D: uploadBlobDirect failure propagates rather than being silently dropped.
+    failBlob = true;
+    await assert.rejects(
+      () => submitFeedbackDirect(client, binding, {
+        title: 'Should fail blob',
+        body: '',
+        images: [{ name: 'bad.png', data_url: png1x1 }],
+        clientOpId: 'fb-op-4',
+        context: null,
+      }),
+      (e: unknown) => (e as { status?: number }).status === 507,
+    );
+  });
+
+  it('fetchAttachmentSourcesDirect preserves full descriptor fields (description, icon, group, browse, upload, accept, maxBytes, order)', async () => {
+    const { fetchAttachmentSourcesDirect } = await import('../direct_store.ts');
+    let nodesResponse: unknown[] = [
+      {
+        id: 'att-src:notes:snippets',
+        tags: ['attachment_source'],
+        body: {
+          plugin: 'notes',
+          id: 'snippets',
+          label: 'Snippets',
+          description: 'Reusable snippets',
+          icon: 'code',
+          group: 'notes',
+          browse: true,
+          upload: false,
+          accept: 'text/plain',
+          maxBytes: 65536,
+          order: 20,
+        },
+      },
+      {
+        id: 'att-src:deleted',
+        tags: ['attachment_source'],
+        deleted: true,
+        body: { plugin: 'gone', id: 'x', label: 'Gone' },
+      },
+      {
+        id: 'att-src:minimal',
+        tags: ['attachment_source'],
+        body: { plugin: 'docs', id: 'wiki' },
+      },
+    ];
+    const client = createImpClient({
+      fetch: async (input) => {
+        const u = String(input);
+        if (u.endsWith('/api/v1/read')) {
+          return jsonRes({ result: { Nodes: nodesResponse } }, 200, { 'x-imp-store-seq': '10' });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+    const binding = bindDirectStoreConfig(
+      client,
+      { stores: [{ id: 'main', url: '/stores/main' }], activeStoreId: 'main' },
+      { basePath: '/imp' },
+    );
+
+    const sources = await fetchAttachmentSourcesDirect(client, binding);
+    assert.equal(sources.length, 2);
+    assert.deepEqual(sources[0], {
+      plugin: 'notes',
+      id: 'snippets',
+      label: 'Snippets',
+      description: 'Reusable snippets',
+      icon: 'code',
+      group: 'notes',
+      browse: true,
+      upload: false,
+      accept: 'text/plain',
+      maxBytes: 65536,
+      order: 20,
+    });
+    assert.deepEqual(sources[1], {
+      plugin: 'docs',
+      id: 'wiki',
+      label: 'docs:wiki',
+    });
+
+    // Empty Store returns [] cleanly.
+    nodesResponse = [];
+    assert.deepEqual(await fetchAttachmentSourcesDirect(client, binding), []);
+  });
 });

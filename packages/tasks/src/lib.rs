@@ -13,7 +13,6 @@ pub mod engine;
 pub mod migrate;
 pub mod organize;
 pub mod projection;
-pub mod pulse;
 pub mod query;
 pub mod review;
 pub mod schema;
@@ -45,10 +44,6 @@ pub use blocker::{
     resolve_blocker_for_node, resolve_blocker_for_view, resolve_task_blocker,
     strip_raw_blocker_errors, summarize_error_line, BlockerCategory, BlockerDepRef, BlockerInput,
     BlockerWaitRef, TaskBlocker, MAX_BLOCKER_DETAIL_CHARS, MAX_BLOCKER_SUMMARY_CHARS,
-};
-pub use pulse::{
-    build_pulse_signal_event, collect_tasks_for_pulse, decision_pulse_signal_for_node,
-    proposal_pulse_signal, stale_pulse_signal_for_node, DEFAULT_PULSE_STALE_AFTER_MS,
 };
 pub use config::{
     resolve_group_flags, BadgePreset, BadgeScope, BadgeTone, TaskBadgeConfig, TaskDefaultTab,
@@ -135,10 +130,9 @@ pub use types::{
     EVENT_TASK_FORCE_OVERRIDE, EVENT_TASK_GROUPED, EVENT_TASK_NEEDS_DECISION,
     EVENT_TASK_PROPOSAL_CREATED,
     EVENT_TASK_REOPENED, EVENT_TASK_REVIEWED, EVENT_TASK_UNBLOCKED, EVENT_TASK_UPDATED,
-    EVENT_TRACE_TASK_NUDGE,
-    EVENT_PULSE_COLLECTED, EVENT_PULSE_SIGNAL, METHOD_TASKS_MIGRATE, PULSE_COLLECT_TASKS,
+    EVENT_TRACE_TASK_NUDGE, METHOD_TASKS_MIGRATE,
     TASKS_BIN_NAME, TASKS_DAG_EPOCH_NODE_ID, TASKS_MIGRATION_V1_NODE_ID, TASKS_PLUGIN_TOML,
-    TASKS_SEQ_NODE_ID, TASK_DAG_NAME, TASK_FRESHNESS_NAME, TASK_ORGANIZE_NAME, TASK_PULSE_NAME,
+    TASKS_SEQ_NODE_ID, TASK_DAG_NAME, TASK_FRESHNESS_NAME, TASK_ORGANIZE_NAME,
     MAX_ACTIVE_FORM_CHARS, MAX_DECISION_HISTORY,
     MAX_FRONTIER_ITEMS, MAX_TASK_DEPTH, MAX_TASK_STEPS, MAX_TASK_STEP_CHARS,
     MAX_TASK_SUMMARY_CHARS, MAX_TASK_TITLE_CHARS, MAX_GROUPING_EXCLUSIONS, MAX_NODE_ID_BYTES,

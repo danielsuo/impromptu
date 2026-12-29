@@ -89,7 +89,7 @@ fn cron_tool_specs() -> Vec<McpToolSpec> {
                     "tenant_id": { "type": ["string", "null"], "maxLength": 64 },
                     "source_kind": {
                         "type": ["string", "null"],
-                        "enum": ["schedule", "webhook", "queue", "websocket", "mail", "cdc", "signal", null]
+                        "enum": ["schedule", "webhook", "queue", "websocket", "mail", "cdc", "signal", "quota_reset", null]
                     },
                     "source_config": { "type": "object" },
                     "status": { "type": ["string", "null"], "enum": ["active", "paused", null] },
@@ -110,10 +110,15 @@ fn cron_tool_specs() -> Vec<McpToolSpec> {
                     .get("signal_only")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let source_kind = opt_non_empty_str(args.get("source_kind")).unwrap_or_else(|| {
-                    if signal_only { "signal" } else { "schedule" }.into()
-                });
-                let passive = !matches!(source_kind.as_str(), "schedule" | "signal");
+                let source_kind = match opt_non_empty_str(args.get("source_kind")) {
+                    Some(raw) => CronTriggerSourceKind::parse(&raw)?,
+                    None if signal_only => CronTriggerSourceKind::Signal,
+                    None => CronTriggerSourceKind::Schedule,
+                };
+                let passive = !matches!(
+                    source_kind,
+                    CronTriggerSourceKind::Schedule | CronTriggerSourceKind::Signal
+                );
                 if signal_only && (every_secs > 0 || cron.is_some()) {
                     return Err("signal_only=true conflicts with every_secs or cron".into());
                 }

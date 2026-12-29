@@ -11,8 +11,10 @@ use impromptu_core::pkg::{
 };
 use impromptu_core::protocol::{topic_matches_subscription, Action, Binding, Event, Protocol};
 use impromptu_core::state::wire::{CommitOp, StoreEvent};
+use impromptu_core::state::StoreBackend;
 use impromptu_core::tool::ToolSpec;
 use impromptu_core::types::AgentId;
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
@@ -484,6 +486,54 @@ impl InboxDelivery {
     }
 }
 
+/// Host-supplied sink executing non-commit [`Action::Spawn`], [`Action::Cancel`],
+/// and optional [`Action::Schedule`] items returned by a bound [`Protocol`].
+///
+/// Kept package-agnostic so `imp/src/runtime/` remains free of `packages/*`
+/// crate imports (`INV-PKG-03`).
+pub trait ProtocolActionDispatcher: Send + Sync {
+    /// Dispatches a validated `Action::Spawn` request for `namespace`.
+    fn dispatch_spawn(
+        &self,
+        namespace: &str,
+        actor: &str,
+        scope_id: &str,
+        spec: &Value,
+    ) -> Result<(), String>;
+
+    /// Dispatches a validated `Action::Cancel` request for `namespace`.
+    fn dispatch_cancel(
+        &self,
+        namespace: &str,
+        actor: &str,
+        target: &str,
+        reason: &str,
+    ) -> Result<(), String>;
+
+    /// Optionally observes a validated `Action::Schedule` (protocols that
+    /// persist timers directly in their own Store tables may leave this a no-op).
+    fn dispatch_schedule(
+        &self,
+        _namespace: &str,
+        _timer_id: &str,
+        _at_ms: i64,
+        _topic: &str,
+        _payload: &Value,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Summary of dispatching validated [`ScopedAction`]s through a
+/// [`ProtocolActionDispatcher`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ActionDispatchReport {
+    pub commit_ops: Vec<CommitOp>,
+    pub spawned: usize,
+    pub cancelled: usize,
+    pub scheduled: usize,
+}
+
 /// Result of routing one fabric [`Event`] through an [`InboxBinder`].
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RouteOutcome {
@@ -693,11 +743,31 @@ struct MatchedCandidate {
 pub struct InboxBinder {
     entries: Vec<BoundEntry>,
     cursors: Mutex<CursorState>,
+    store: Option<Arc<dyn StoreBackend>>,
 }
 
 impl InboxBinder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates an [`InboxBinder`] carrying a host-injected [`StoreBackend`] for
+    /// in-process protocols registered via [`Self::bind_with_store`].
+    pub fn with_store(store: Arc<dyn StoreBackend>) -> Self {
+        Self {
+            store: Some(store),
+            ..Self::default()
+        }
+    }
+
+    /// Attaches or replaces the host-injected [`StoreBackend`].
+    pub fn set_store(&mut self, store: Arc<dyn StoreBackend>) {
+        self.store = Some(store);
+    }
+
+    /// Returns the host-injected [`StoreBackend`], if configured.
+    pub fn store(&self) -> Option<&Arc<dyn StoreBackend>> {
+        self.store.as_ref()
     }
 
     fn prepare_bind(&self, opts: &BindOptions) -> Result<BTreeSet<SubscriptionTopic>, String> {
@@ -785,6 +855,56 @@ impl InboxBinder {
             .await
             .map_err(|err| format!("protocol '{}' bind task failed: {err}", opts.namespace))?;
         self.finish_bind(opts, channels, binding, protocol)
+    }
+
+    /// Constructs and binds an in-process [`Protocol`] by injecting this
+    /// binder's configured `Arc<dyn StoreBackend>` (`specs/packages.md`).
+    pub fn bind_with_store<F>(
+        &mut self,
+        opts: BindOptions,
+        factory: F,
+    ) -> Result<BoundProtocol, String>
+    where
+        F: FnOnce(Arc<dyn StoreBackend>) -> Result<Arc<dyn Protocol>, String>,
+    {
+        let store = self
+            .store
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| {
+                format!(
+                    "cannot bind store-backed protocol '{}': InboxBinder has no injected StoreBackend",
+                    opts.namespace
+                )
+            })?;
+        let _ = self.prepare_bind(&opts)?;
+        let protocol = factory(store)?;
+        self.bind(opts, protocol)
+    }
+
+    /// Async counterpart to [`Self::bind_with_store`], running `protocol.bind()`
+    /// on `tokio::task::spawn_blocking`.
+    pub async fn bind_with_store_async<F>(
+        &mut self,
+        opts: BindOptions,
+        factory: F,
+    ) -> Result<BoundProtocol, String>
+    where
+        F: FnOnce(Arc<dyn StoreBackend>) -> Result<Arc<dyn Protocol>, String>,
+    {
+        let store = self
+            .store
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| {
+                format!(
+                    "cannot bind store-backed protocol '{}': InboxBinder has no injected StoreBackend",
+                    opts.namespace
+                )
+            })?;
+        let _ = self.prepare_bind(&opts)?;
+        let protocol = factory(store)?;
+        self.bind_async(opts, protocol).await
     }
 
     /// Loads a `PROTOCOL.md` file into [`MarkdownProtocol`] and binds it under `opts`.
@@ -1134,5 +1254,99 @@ impl InboxBinder {
         }
         self.advance_cursors(&candidates, event);
         Ok(outcome)
+    }
+
+    /// Partitions validated [`ScopedAction`]s into `CommitOp::EmitEvent`s
+    /// (`Send`/`Emit`) and dispatches `Spawn`, `Cancel`, and `Schedule` to
+    /// `dispatcher`.
+    pub fn dispatch_actions(
+        &self,
+        actions: &[ScopedAction],
+        dispatcher: &dyn ProtocolActionDispatcher,
+    ) -> Result<ActionDispatchReport, String> {
+        let mut report = ActionDispatchReport::default();
+        for scoped in actions {
+            if let Some(op) = scoped.to_commit_op() {
+                report.commit_ops.push(op);
+                continue;
+            }
+            match &scoped.action {
+                Action::Spawn { scope_id, spec } => {
+                    dispatcher.dispatch_spawn(
+                        &scoped.namespace,
+                        &scoped.actor,
+                        scope_id,
+                        spec,
+                    )?;
+                    report.spawned += 1;
+                }
+                Action::Cancel { target, reason } => {
+                    dispatcher.dispatch_cancel(
+                        &scoped.namespace,
+                        &scoped.actor,
+                        target,
+                        reason,
+                    )?;
+                    report.cancelled += 1;
+                }
+                Action::Schedule {
+                    timer_id,
+                    at_ms,
+                    topic,
+                    payload,
+                } => {
+                    dispatcher.dispatch_schedule(
+                        &scoped.namespace,
+                        timer_id,
+                        *at_ms,
+                        topic,
+                        payload,
+                    )?;
+                    report.scheduled += 1;
+                }
+                Action::Send { .. } | Action::Emit { .. } => {
+                    return Err(format!(
+                        "validated Send/Emit action for '{}' missing target_topic",
+                        scoped.namespace
+                    ));
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    /// Synchronously routes `event` and dispatches resulting `Spawn`/`Cancel`/
+    /// `Schedule` actions before advancing cursors (so failed dispatches remain
+    /// retryable).
+    pub fn route_and_dispatch(
+        &self,
+        event: &Event,
+        dispatcher: &dyn ProtocolActionDispatcher,
+    ) -> Result<(RouteOutcome, ActionDispatchReport), String> {
+        let (candidates, skipped_stale) = self.select_candidates(event)?;
+        let mut outcome = RouteOutcome {
+            skipped_stale,
+            ..Default::default()
+        };
+        for cand in &candidates {
+            let raw_actions = cand.protocol.on(event);
+            Self::record_candidate_result(&mut outcome, cand, event, raw_actions);
+        }
+        let report = self.dispatch_actions(&outcome.actions, dispatcher)?;
+        self.advance_cursors(&candidates, event);
+        Ok((outcome, report))
+    }
+
+    /// Async counterpart to [`Self::route_and_dispatch`], advancing cursors
+    /// only after `dispatcher` succeeds.
+    pub async fn route_and_dispatch_async(
+        &self,
+        event: &Event,
+        dispatcher: &dyn ProtocolActionDispatcher,
+    ) -> Result<(RouteOutcome, ActionDispatchReport), String> {
+        let (candidates, outcome) = self.route_event_async_uncommitted(event).await?;
+        let report = self.dispatch_actions(&outcome.actions, dispatcher)?;
+        self.advance_cursors(&candidates, event);
+        Ok((outcome, report))
     }
 }

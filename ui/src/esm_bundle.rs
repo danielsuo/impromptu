@@ -1467,10 +1467,11 @@ pub fn resolve_ui_specifier(from_logical: &str, spec: &str) -> Option<String> {
     None
 }
 
-/// Inline preamble attached to `chunk-components-extra-*.js` when `ui/components-extra.css`
-/// is present so dynamic imports attach the companion stylesheet right after `ui/bundle.css`
-/// (preserving `@layer` cascade order and remaining a no-op when unbundled or SSR-linked).
-const EXTRA_CSS_PREAMBLE: &str = "if(typeof document!=='undefined'&&!document.querySelector('link[data-imp-ui-extra-bundle]')){const b=document.querySelector('link[data-imp-ui-bundle]');if(b&&b.parentNode&&b.href){const l=document.createElement('link');l.rel='stylesheet';l.href=new URL('components-extra.css',b.href).href;l.setAttribute('data-imp-ui-extra-bundle','1');b.parentNode.insertBefore(l,b.nextSibling);}}";
+/// Inline preamble attached to `chunk-components-extra-*.js` (and `ui/components/*` modules in
+/// `EXTRA_UI_JS` served directly by `StaticUiHost`) when `ui/components-extra.css` is present so
+/// dynamic imports attach the companion stylesheet right after `ui/bundle.css` (preserving
+/// `@layer` cascade order and remaining a no-op when unbundled or SSR-linked).
+pub(crate) const EXTRA_CSS_PREAMBLE: &str = "if(typeof document!=='undefined'&&!document.querySelector('link[data-imp-ui-extra-bundle]')){const b=document.querySelector('link[data-imp-ui-bundle]');if(b&&b.parentNode&&b.href){const l=document.createElement('link');l.rel='stylesheet';l.href=new URL('components-extra.css',b.href).href;l.setAttribute('data-imp-ui-extra-bundle','1');b.parentNode.insertBefore(l,b.nextSibling);}}";
 
 /// Returns true when `logical_path` matches a synthetic packed UI ESM chunk path.
 pub fn is_ui_esm_chunk_path(logical_path: &str) -> bool {

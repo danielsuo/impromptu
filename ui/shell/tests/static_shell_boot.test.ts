@@ -33,7 +33,7 @@ registerHooks({
 const { createImpClient } = await import('../../core/host/client.ts');
 const { bootAutoStoreShell, getStaticShellContext, mountDirectStoreShell, setStaticShellContext } = await import('../direct_store_boot.ts');
 const { parseStoreConfigJson } = await import('../store_http_client.ts');
-const { tryBootStaticDirectStore } = await import('../shell_boot.ts');
+const { bootStaticShell, tryBootStaticDirectStore } = await import('../shell_boot.ts');
 
 const FORBIDDEN_LEGACY_ROUTES = [
   '/api/nodes',
@@ -541,5 +541,994 @@ describe('W1b StaticUiHost Direct-Store /config.json & base_path boot', () => {
       fetch: ((u: RequestInfo | URL) => fetch(typeof u === 'string' && u.startsWith('/') ? `${srv.url}${u}` : u)) as typeof fetch,
     });
     assert.equal(cfg404, false);
+  });
+});
+
+describe('shell_boot full Workbench direct-store boot & edge cases', () => {
+  function makeBootHarness(opts: {
+    readonly metas?: Readonly<Record<string, string>>;
+    readonly rootDataset?: Readonly<Record<string, string>>;
+    readonly origin: string;
+    readonly online?: boolean;
+    readonly localStorage?: Storage;
+    readonly sessionStorage?: Storage;
+    readonly nativeWarm?: boolean;
+  }) {
+    const metas = opts.metas ?? {};
+    const appendedLinks: Array<{ rel: string; href: string; dataset: Record<string, string> }> = [];
+    const replacedUrls: string[] = [];
+    const nativeStates: unknown[] = [];
+
+    class BootEl {
+      tagName: string;
+      dataset: Record<string, string> = {};
+      style: Record<string, string> = {};
+      children: BootEl[] = [];
+      attrs = new Map<string, string>();
+      listeners = new Map<string, Array<(ev: unknown) => void>>();
+      textContent = '';
+      value = '';
+      type = '';
+      rel = '';
+      href = '';
+      placeholder = '';
+      autocomplete = '';
+      hidden = false;
+      sheet: { cssRules: unknown[] } | null = null;
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      ownerDocument: BootDoc;
+      constructor(tag: string, doc: BootDoc) {
+        this.tagName = tag.toUpperCase();
+        this.ownerDocument = doc;
+      }
+      setAttribute(k: string, v: string) { this.attrs.set(k, v); }
+      getAttribute(k: string) { return this.attrs.get(k) ?? null; }
+      appendChild(c: BootEl) {
+        this.children.push(c);
+        if (this.tagName === 'HEAD' && c.tagName === 'LINK') {
+          appendedLinks.push({ rel: c.rel, href: c.href, dataset: c.dataset });
+          c.sheet = { cssRules: [{}] };
+          queueMicrotask(() => c.onload?.());
+        }
+        return c;
+      }
+      append(...cs: BootEl[]) { this.children.push(...cs); }
+      replaceChildren(...cs: BootEl[]) { this.children = [...cs]; }
+      remove() {}
+      addEventListener(type: string, fn: (ev: unknown) => void) {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      }
+      dispatchEvent(type: string, extra: Record<string, unknown> = {}) {
+        const ev = { type, preventDefault() {}, ...extra };
+        for (const fn of this.listeners.get(type) ?? []) fn(ev);
+      }
+      findAll(pred: (el: BootEl) => boolean): BootEl[] {
+        const out: BootEl[] = [];
+        const walk = (el: BootEl) => {
+          if (pred(el)) out.push(el);
+          for (const c of el.children) walk(c);
+        };
+        walk(this);
+        return out;
+      }
+      findOne(pred: (el: BootEl) => boolean): BootEl | null { return this.findAll(pred)[0] ?? null; }
+    }
+
+    class BootDoc {
+      root: BootEl;
+      head: BootEl;
+      readyState = 'complete';
+      constructor() {
+        this.root = new BootEl('div', this);
+        this.head = new BootEl('head', this);
+        if (opts.rootDataset) Object.assign(this.root.dataset, opts.rootDataset);
+      }
+      createElement(tag: string) { return new BootEl(tag, this); }
+      getElementById(id: string) { return id === 'imp-root' ? this.root : null; }
+      querySelector(sel: string) {
+        const m = /^meta\[name="([^"]+)"\]$/.exec(sel);
+        if (m) {
+          const val = metas[m[1]!];
+          return val !== undefined ? { getAttribute: () => val } : null;
+        }
+        return null;
+      }
+    }
+
+    const doc = new BootDoc();
+    const win: Record<string, unknown> = {};
+    win['top'] = win;
+    if (opts.nativeWarm) {
+      win['ImpHost'] = {
+        bridgeVersion: 1,
+        capabilities: { has: (k: string) => k === 'offline.shell_warm_v1' },
+        offline: { reportShellState: (s: unknown) => { nativeStates.push(s); } },
+      };
+    }
+    const loc = {
+      origin: opts.origin,
+      replace: (u: string) => { replacedUrls.push(u); },
+      reload: () => { replacedUrls.push('__reload__'); },
+    };
+    const nav = { onLine: opts.online !== false };
+    return {
+      doc,
+      root: doc.root,
+      win,
+      loc,
+      nav,
+      appendedLinks,
+      replacedUrls,
+      nativeStates,
+      localStorage: opts.localStorage ?? makeFakeStorage().storage,
+      sessionStorage: opts.sessionStorage ?? makeFakeStorage().storage,
+    };
+  }
+
+  afterEach(() => {
+    delete (globalThis as Record<string, unknown>)['__impDirectStoreConfig'];
+  });
+
+  it('(d) isStaticUi + stores[] + workbench bootUrl boots full Workbench with direct-store context, no [data-imp-direct-shell], and StaticUiHost-local endpoints intact', async () => {
+    const hMain = makeStoreHandler('main', 'Main');
+    const wbHash = '1111222233334444';
+    const wbBootUrl = `/imp/plugin-assets/workbench/${wbHash}/ui/dist/boot.js`;
+    const wbCssUrl = `/imp/plugin-assets/workbench/${wbHash}/ui/dist/bundle.css`;
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let releaseBarrier: (() => void) | null = null;
+    let barrierTimer: ReturnType<typeof setTimeout> | null = null;
+    let barrier: Promise<void> | null = null;
+    const srv = await startServer(async (req, res, body, log) => {
+      if (log.pathname === '/imp/config.json' || log.pathname === '/imp/api/mvp/plugins') {
+        inFlight += 1;
+        if (inFlight > maxInFlight) maxInFlight = inFlight;
+        if (!barrier) {
+          barrier = new Promise<void>((resolveBarrier) => {
+            releaseBarrier = () => {
+              if (barrierTimer !== null) {
+                clearTimeout(barrierTimer);
+                barrierTimer = null;
+              }
+              barrier = null;
+              releaseBarrier = null;
+              resolveBarrier();
+            };
+            barrierTimer = setTimeout(() => releaseBarrier?.(), 1_000);
+          });
+        }
+        const waitBarrier = barrier;
+        if (inFlight >= 2) releaseBarrier?.();
+        await waitBarrier;
+        inFlight -= 1;
+      }
+      if (log.pathname === '/imp/config.json') {
+        return sendJson(res, 200, {
+          base_path: '/imp',
+          default_store: 'main',
+          stores: [{ id: 'main', url: '/imp/stores/main', proxied: true, label: 'Main' }],
+        });
+      }
+      if (log.pathname === '/imp/api/mvp/plugins') {
+        return sendJson(res, 200, {
+          ui_version: 'v-static-1',
+          asset_manifest_hash: 'aaaa1111bbbb2222',
+          enabled: [
+            {
+              name: 'workbench',
+              bootUrl: wbBootUrl,
+              styleBundleUrl: wbCssUrl,
+            },
+          ],
+          disabled: [],
+        });
+      }
+      if (log.pathname === '/imp/api/version') {
+        return sendJson(res, 200, { ui_version: 'v-static-1', asset_manifest_hash: 'aaaa1111bbbb2222' });
+      }
+      if (log.pathname === '/imp/api/frame') {
+        return sendJson(res, 200, { cap: 'cap-1' });
+      }
+      if (log.pathname.startsWith('/imp/stores/main/')) {
+        return hMain(req, res, body, log, log.pathname.slice('/imp/stores/main'.length));
+      }
+      sendJson(res, 404, { error: `unexpected ${log.pathname}` });
+    });
+
+    const h = makeBootHarness({
+      origin: srv.url,
+      metas: {
+        'imp-static-shell': '1',
+        'imp-base-path': '/imp',
+        'imp-asset-manifest': 'aaaa1111bbbb2222',
+        // Omit imp-ui-build-id (as in standalone impromptu_ui.rs shell) to verify manifestMatchesShell compatibility.
+      },
+    });
+    const hostFetch: typeof fetch = (input, init) => {
+      const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      return fetch(raw.startsWith('/') ? `${srv.url}${raw}` : raw, init);
+    };
+
+    const importedUrls: string[] = [];
+    let ctxAtImport: ReturnType<typeof getStaticShellContext> = null;
+    let directCfgAtImport: unknown = undefined;
+    let bootPluginsAtImport: unknown = undefined;
+    let disposeDirect: (() => void) | null = null;
+    try {
+      await bootStaticShell({
+        doc: h.doc as unknown as Document,
+        win: h.win,
+        loc: h.loc,
+        nav: h.nav,
+        localStorage: h.localStorage,
+        sessionStorage: h.sessionStorage,
+        fetch: hostFetch,
+        onDirectBooted: (fn) => { disposeDirect = fn; },
+        importModule: async (url: string) => {
+          importedUrls.push(url);
+          ctxAtImport = getStaticShellContext();
+          directCfgAtImport = (globalThis as Record<string, unknown>)['__impDirectStoreConfig'];
+          bootPluginsAtImport = h.win['__impBootPlugins'];
+        },
+      });
+
+      assert.deepEqual(importedUrls, [wbBootUrl]);
+      assert.ok(ctxAtImport, 'StaticShellContext must be populated before import(bootUrl)');
+      assert.equal(ctxAtImport!.activeStoreId, 'main');
+      assert.equal(ctxAtImport!.basePath, '/imp');
+      assert.equal(ctxAtImport!.storeBaseUrl, '/imp/stores/main');
+      assert.ok(getStaticShellContext(), 'StaticShellContext must remain live after boot (not wiped by res.close())');
+      assert.ok(bootPluginsAtImport && typeof bootPluginsAtImport === 'object', '__impBootPlugins must be set before import(bootUrl)');
+      assert.equal(h.appendedLinks.some((l) => l.href === wbCssUrl), true, 'workbench CSS must be loaded before import');
+      assert.equal(h.root.findOne((el) => el.dataset['impDirectShell'] === '1'), null, 'must NOT mount barebones mountDirectStoreShell when Workbench bootUrl exists');
+      assert.equal(h.replacedUrls.length, 0);
+
+      // Verify __impDirectStoreConfig has normalized /stores/<id> URLs (compatible with workbench direct_store.ts without double-prefixing).
+      const dsCfg = directCfgAtImport as { stores?: Array<{ id?: string; url?: string }>; activeStoreId?: string } | undefined;
+      assert.ok(dsCfg && Array.isArray(dsCfg.stores), '__impDirectStoreConfig must be populated before import(bootUrl)');
+      assert.equal(dsCfg.activeStoreId, 'main');
+      assert.deepEqual(dsCfg.stores, [{ id: 'main', url: '/stores/main', label: 'Main' }]);
+
+      // Verify parallel probe (/config.json + /api/mvp/plugins), no duplicate fetches, and zero premature SSE streams.
+      assert.equal(maxInFlight, 2, '/config.json and /api/mvp/plugins must run in parallel when isStaticUi');
+      assert.equal(srv.logs.filter((l) => l.pathname === '/imp/config.json').length, 1);
+      assert.equal(srv.logs.filter((l) => l.pathname === '/imp/api/mvp/plugins').length, 1);
+      assert.equal(srv.logs.filter((l) => l.pathname.endsWith('/api/v1/events')).length, 0);
+
+      // Verify wrapDirectStoreClient keeps StaticUiHost-local endpoints on StaticUiHost while routing /api/v1/* to the active store.
+      const pluginClient = createImpClient({ baseUrl: '/imp', readCoalescer: false, fetch: hostFetch });
+      assert.equal(pluginClient.resolveUrl('/api/mvp/plugins'), '/imp/api/mvp/plugins');
+      assert.equal(pluginClient.resolveUrl('/api/version'), '/imp/api/version');
+      assert.equal(pluginClient.resolveUrl('/api/frame'), '/imp/api/frame');
+      assert.equal(pluginClient.resolveUrl(`/plugin-assets/workbench/${wbHash}/ui/dist/boot.js`), `/imp/plugin-assets/workbench/${wbHash}/ui/dist/boot.js`);
+      assert.equal(pluginClient.resolveUrl('/api/v1/query'), '/imp/stores/main/api/v1/query');
+      const verRes = await pluginClient.json<{ ui_version: string }>('/api/version');
+      assert.equal(verRes.ui_version, 'v-static-1');
+      const frameRes = await pluginClient.json<{ cap: string }>('/api/frame');
+      assert.equal(frameRes.cap, 'cap-1');
+      const queryRes = await pluginClient.json<{ result: { items: unknown[] } }>('/api/v1/query', {
+        method: 'POST',
+        body: JSON.stringify({ op: 'tagged_page', query: { tag: 'task', limit: 10 } }),
+      });
+      assert.equal(queryRes.result.items.length, 1);
+    } finally {
+      disposeDirect?.();
+    }
+
+    // Also verify data-imp-static-ui="1" + explicit imp-ui-build-id + imp-asset-manifest boots full Workbench cleanly.
+    const hAttr = makeBootHarness({
+      origin: srv.url,
+      rootDataset: { impStaticUi: '1' },
+      metas: {
+        'imp-base-path': '/imp',
+        'imp-ui-build-id': 'v-static-1',
+        'imp-asset-manifest': 'aaaa1111bbbb2222',
+      },
+    });
+    const attrImported: string[] = [];
+    let disposeAttr: (() => void) | null = null;
+    try {
+      await bootStaticShell({
+        doc: hAttr.doc as unknown as Document,
+        win: hAttr.win,
+        loc: hAttr.loc,
+        nav: hAttr.nav,
+        localStorage: hAttr.localStorage,
+        sessionStorage: hAttr.sessionStorage,
+        fetch: hostFetch,
+        onDirectBooted: (fn) => { disposeAttr = fn; },
+        importModule: async (url: string) => { attrImported.push(url); },
+      });
+      assert.deepEqual(attrImported, [wbBootUrl]);
+      assert.equal(getStaticShellContext()?.activeStoreId, 'main');
+      assert.equal(hAttr.root.findOne((el) => el.dataset['impDirectShell'] === '1'), null);
+    } finally {
+      disposeAttr?.();
+    }
+  });
+
+  it('(e) store-only host (/api/mvp/plugins 404 or 200 without bootUrl) mounts mountDirectStoreShell reusing booted handle & preserves /pair banner', async () => {
+    for (const mode of ['404', 'empty-200'] as const) {
+      const authFail = { value: true };
+      const hMain = makeStoreHandler('main', 'Main', authFail);
+      const srv = await startServer(async (req, res, body, log) => {
+        if (log.pathname === '/imp/config.json') {
+          return sendJson(res, 200, {
+            base_path: '/imp',
+            stores: [{ id: 'main', url: '/imp/stores/main', proxied: true }],
+          });
+        }
+        if (log.pathname === '/imp/api/mvp/plugins') {
+          if (mode === '404') return sendJson(res, 404, { error: 'not found' });
+          return sendJson(res, 200, {
+            ui_version: 'v-static-1',
+            asset_manifest_hash: 'aaaa1111bbbb2222',
+            enabled: [],
+            disabled: [],
+          });
+        }
+        if (log.pathname.startsWith('/imp/stores/main/')) {
+          return hMain(req, res, body, log, log.pathname.slice('/imp/stores/main'.length));
+        }
+        sendJson(res, 404, {});
+      });
+
+      const h = makeBootHarness({
+        origin: srv.url,
+        metas: {
+          'imp-static-shell': '1',
+          'imp-base-path': '/imp',
+          'imp-ui-build-id': 'v-static-1',
+          'imp-asset-manifest': 'aaaa1111bbbb2222',
+        },
+      });
+      const hostFetch: typeof fetch = (input, init) => {
+        const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        return fetch(raw.startsWith('/') ? `${srv.url}${raw}` : raw, init);
+      };
+      let disposeDirect: (() => void) | null = null;
+      try {
+        await bootStaticShell({
+          doc: h.doc as unknown as Document,
+          win: h.win,
+          loc: h.loc,
+          nav: h.nav,
+          localStorage: h.localStorage,
+          sessionStorage: h.sessionStorage,
+          fetch: hostFetch,
+          loadDirectBoot: () => import('../direct_store_boot.ts') as unknown as Promise<typeof import('../direct_store_boot.js')>,
+          onDirectBooted: (fn) => { disposeDirect = fn; },
+          importModule: async () => { throw new Error('should not import workbench'); },
+        });
+
+        assert.ok(h.root.findOne((el) => el.dataset['impDirectShell'] === '1'), `expected mountDirectStoreShell for ${mode}`);
+        await waitFor(() => {
+          const authBox = h.root.findOne((el) => el.dataset['impAuthRequired'] === '1');
+          return Boolean(authBox && !authBox.hidden);
+        }, `auth banner shown for ${mode}`);
+        const pairLink = h.root.findOne((el) => el.dataset['impPairLink'] === '1');
+        assert.equal(pairLink?.getAttribute('href'), '/imp/pair');
+        // Booted handle reused: /config.json fetched exactly once.
+        assert.equal(srv.logs.filter((l) => l.pathname === '/imp/config.json').length, 1);
+      } finally {
+        disposeDirect?.();
+      }
+    }
+  });
+
+  it('(f) import(bootUrl) failure renders failCard(import_failed) + logs console.error instead of hiding behind mountDirectStoreShell', async () => {
+    const wbBootUrl = '/plugin-assets/workbench/1111222233334444/ui/dist/boot.js';
+    const srv = await startServer((_req, res, _body, log) => {
+      if (log.pathname === '/config.json') {
+        return sendJson(res, 200, { stores: [{ id: 'main', url: '/stores/main', proxied: true }] });
+      }
+      if (log.pathname === '/api/mvp/plugins') {
+        return sendJson(res, 200, {
+          ui_version: 'v1',
+          asset_manifest_hash: 'h1',
+          enabled: [{ name: 'workbench', bootUrl: wbBootUrl }],
+        });
+      }
+      sendJson(res, 404, {});
+    });
+
+    const h = makeBootHarness({
+      origin: srv.url,
+      metas: { 'imp-static-shell': '1', 'imp-ui-build-id': 'v1', 'imp-asset-manifest': 'h1' },
+    });
+    const hostFetch: typeof fetch = (input, init) => {
+      const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      return fetch(raw.startsWith('/') ? `${srv.url}${raw}` : raw, init);
+    };
+    const logged: unknown[][] = [];
+    const origErr = console.error;
+    console.error = (...args: unknown[]) => { logged.push(args); };
+    let disposeDirect: (() => void) | null = null;
+    try {
+      await bootStaticShell({
+        doc: h.doc as unknown as Document,
+        win: h.win,
+        loc: h.loc,
+        nav: h.nav,
+        localStorage: h.localStorage,
+        sessionStorage: h.sessionStorage,
+        fetch: hostFetch,
+        loadDirectBoot: () => import('../direct_store_boot.ts') as unknown as Promise<typeof import('../direct_store_boot.js')>,
+        onDirectBooted: (fn) => { disposeDirect = fn; },
+        importModule: async () => { throw new Error('boom-import'); },
+      });
+      const failBox = h.root.findOne((el) => el.dataset['impOfflineShell'] === '1');
+      assert.ok(failBox, 'expected failCard on import failure');
+      assert.equal(failBox!.dataset['impOfflineReason'], 'import_failed');
+      assert.equal(h.root.findOne((el) => el.dataset['impDirectShell'] === '1'), null);
+      assert.equal(logged.length >= 1, true, 'expected console.error log on import_failed');
+      assert.equal(getStaticShellContext(), null, 'import_failed must dispose StaticShellContext');
+      assert.equal((globalThis as Record<string, unknown>)['__impDirectStoreConfig'], undefined, 'import_failed must clear __impDirectStoreConfig');
+    } finally {
+      console.error = origErr;
+      disposeDirect?.();
+    }
+  });
+
+  it('(g) isStaticUi + /api/mvp/plugins 401/403 or version mismatch renders failCard / reloads without leaking context or falling back to debug shell', async () => {
+    for (const status of [401, 403] as const) {
+      const srv = await startServer((_req, res, _body, log) => {
+        if (log.pathname === '/imp/config.json') {
+          return sendJson(res, 200, { base_path: '/imp', stores: [{ id: 'main', url: '/imp/stores/main', proxied: true }] });
+        }
+        if (log.pathname === '/imp/api/mvp/plugins') {
+          return sendJson(res, status, { error: 'forbidden' });
+        }
+        sendJson(res, 404, {});
+      });
+
+      const h = makeBootHarness({
+        origin: srv.url,
+        metas: { 'imp-static-shell': '1', 'imp-base-path': '/imp' },
+      });
+      const hostFetch: typeof fetch = (input, init) => {
+        const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        return fetch(raw.startsWith('/') ? `${srv.url}${raw}` : raw, init);
+      };
+      let disposeDirect: (() => void) | null = null;
+      try {
+        await bootStaticShell({
+          doc: h.doc as unknown as Document,
+          win: h.win,
+          loc: h.loc,
+          nav: h.nav,
+          localStorage: h.localStorage,
+          sessionStorage: h.sessionStorage,
+          fetch: hostFetch,
+          loadDirectBoot: () => import('../direct_store_boot.ts') as unknown as Promise<typeof import('../direct_store_boot.js')>,
+          onDirectBooted: (fn) => { disposeDirect = fn; },
+          importModule: async () => { throw new Error('should not import'); },
+        });
+        assert.equal(h.replacedUrls.length, 0, `must NOT loop location.replace on isStaticUi HTTP ${status}`);
+        const failBox = h.root.findOne((el) => el.dataset['impOfflineShell'] === '1');
+        assert.ok(failBox, `expected failCard on isStaticUi HTTP ${status}`);
+        assert.equal(failBox!.dataset['impOfflineReason'], status === 403 ? 'manifest_forbidden' : 'no_session');
+        assert.equal(h.root.findOne((el) => el.dataset['impDirectShell'] === '1'), null);
+        await new Promise((r) => setTimeout(r, 0));
+        assert.equal(getStaticShellContext(), null, 'cancelled direct-store init must not leak StaticShellContext');
+        assert.equal((globalThis as Record<string, unknown>)['__impDirectStoreConfig'], undefined, 'cancelled direct-store init must not leak __impDirectStoreConfig');
+      } finally {
+        disposeDirect?.();
+      }
+    }
+
+    // Repeated version mismatch (reload guard already tripped) renders version_mismatch failCard rather than debug shell.
+    const srvMm = await startServer((_req, res, _body, log) => {
+      if (log.pathname === '/imp/config.json') {
+        return sendJson(res, 200, { base_path: '/imp', stores: [{ id: 'main', url: '/imp/stores/main', proxied: true }] });
+      }
+      if (log.pathname === '/imp/api/mvp/plugins') {
+        return sendJson(res, 200, {
+          ui_version: 'v-new',
+          asset_manifest_hash: 'h-new',
+          enabled: [{ name: 'workbench', bootUrl: '/imp/plugin-assets/workbench/1111222233334444/ui/dist/boot.js' }],
+        });
+      }
+      sendJson(res, 404, {});
+    });
+    const ssMm = makeFakeStorage();
+    ssMm.storage.setItem('imp.wb.v2:default:shellReload', 'v-new');
+    const hMm = makeBootHarness({
+      origin: srvMm.url,
+      sessionStorage: ssMm.storage,
+      metas: {
+        'imp-static-shell': '1',
+        'imp-base-path': '/imp',
+        'imp-ui-build-id': 'v-old',
+        'imp-asset-manifest': 'h-old',
+      },
+    });
+    await bootStaticShell({
+      doc: hMm.doc as unknown as Document,
+      win: hMm.win,
+      loc: hMm.loc,
+      nav: hMm.nav,
+      localStorage: hMm.localStorage,
+      sessionStorage: hMm.sessionStorage,
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+        const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        return fetch(raw.startsWith('/') ? `${srvMm.url}${raw}` : raw, init);
+      }) as typeof fetch,
+      loadDirectBoot: () => import('../direct_store_boot.ts') as unknown as Promise<typeof import('../direct_store_boot.js')>,
+      importModule: async () => { throw new Error('should not import mismatched bootUrl'); },
+    });
+    assert.equal(hMm.replacedUrls.length, 0);
+    assert.equal(hMm.root.findOne((el) => el.dataset['impDirectShell'] === '1'), null);
+    assert.equal(hMm.root.findOne((el) => el.dataset['impOfflineShell'] === '1')?.dataset['impOfflineReason'], 'version_mismatch');
+    assert.equal(getStaticShellContext(), null);
+  });
+
+  it('(h) legacy /shell.html (imp-instance-id + stores:[]), offline, and native-warm keep existing behavior', async () => {
+    // 1. Legacy instance-bound /shell.html with {"stores":[]} boots Workbench normally and does not populate StaticShellContext.
+    const wbBootUrl = '/plugin-assets/workbench/1111222233334444/ui/dist/boot.js';
+    const srv = await startServer((_req, res, _body, log) => {
+      if (log.pathname === '/config.json') return sendJson(res, 200, { stores: [] });
+      if (log.pathname === '/api/mvp/plugins') {
+        return sendJson(res, 200, {
+          ui_version: 'v-leg',
+          asset_manifest_hash: 'h-leg',
+          enabled: [{ name: 'workbench', bootUrl: wbBootUrl }],
+        });
+      }
+      sendJson(res, 404, {});
+    });
+    const hostFetch: typeof fetch = (input, init) => {
+      const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      return fetch(raw.startsWith('/') ? `${srv.url}${raw}` : raw, init);
+    };
+    const hLeg = makeBootHarness({
+      origin: srv.url,
+      metas: {
+        'imp-static-shell': '1',
+        'imp-instance-id': 'inst-7700',
+        'imp-ui-build-id': 'v-leg',
+        'imp-asset-manifest': 'h-leg',
+      },
+    });
+    const importedLeg: string[] = [];
+    await bootStaticShell({
+      doc: hLeg.doc as unknown as Document,
+      win: hLeg.win,
+      loc: hLeg.loc,
+      nav: hLeg.nav,
+      localStorage: hLeg.localStorage,
+      sessionStorage: hLeg.sessionStorage,
+      fetch: hostFetch,
+      importModule: async (u: string) => { importedLeg.push(u); },
+    });
+    assert.deepEqual(importedLeg, [wbBootUrl]);
+    assert.equal(getStaticShellContext(), null);
+    assert.equal((globalThis as Record<string, unknown>)['__impDirectStoreConfig'], undefined);
+
+    // 2. Offline + native-warm with cached session bootUrl imports directly without network fetch.
+    const lsOff = makeFakeStorage();
+    lsOff.storage.setItem('imp.wb.v2:inst-warm:session', JSON.stringify({
+      uiVersion: 'v-warm',
+      bootUrl: wbBootUrl,
+    }));
+    const hWarm = makeBootHarness({
+      origin: srv.url,
+      online: false,
+      nativeWarm: true,
+      localStorage: lsOff.storage,
+      metas: {
+        'imp-static-shell': '1',
+        'imp-instance-id': 'inst-warm',
+        'imp-ui-build-id': 'v-warm',
+        'imp-asset-manifest': 'h-warm',
+      },
+    });
+    const importedWarm: string[] = [];
+    let fetchHits = 0;
+    await bootStaticShell({
+      doc: hWarm.doc as unknown as Document,
+      win: hWarm.win,
+      loc: hWarm.loc,
+      nav: hWarm.nav,
+      localStorage: hWarm.localStorage,
+      sessionStorage: hWarm.sessionStorage,
+      fetch: (async () => { fetchHits += 1; throw new Error('offline'); }) as unknown as typeof fetch,
+      importModule: async (u: string) => { importedWarm.push(u); },
+    });
+    assert.deepEqual(importedWarm, [wbBootUrl]);
+    assert.equal(fetchHits, 0);
+
+    // 3. Offline without cached session shows failCard(no_session) and reports native shell failure.
+    const hOff = makeBootHarness({
+      origin: srv.url,
+      online: false,
+      nativeWarm: true,
+      metas: {
+        'imp-static-shell': '1',
+        'imp-instance-id': 'inst-warm',
+        'imp-ui-build-id': 'v-warm',
+        'imp-asset-manifest': 'h-warm',
+      },
+    });
+    await bootStaticShell({
+      doc: hOff.doc as unknown as Document,
+      win: hOff.win,
+      loc: hOff.loc,
+      nav: hOff.nav,
+      localStorage: hOff.localStorage,
+      sessionStorage: hOff.sessionStorage,
+      fetch: (async () => { throw new Error('offline'); }) as unknown as typeof fetch,
+      importModule: async () => { throw new Error('should not import'); },
+    });
+    const failBox = hOff.root.findOne((el) => el.dataset['impOfflineShell'] === '1');
+    assert.equal(failBox?.dataset['impOfflineReason'], 'no_session');
+    assert.deepEqual(hOff.nativeStates, [{ status: 'failed', reason: 'no_session', uiVersion: 'v-warm' }]);
+  });
+
+  it('(i) blocked Web Storage getters (SecurityError) do not reject bootStaticShell', async () => {
+    const wbBootUrl = '/plugin-assets/workbench/1111222233334444/ui/dist/boot.js';
+
+    // 1. Global localStorage and/or sessionStorage throwing SecurityError must not reject bootStaticShell.
+    const prevLs = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    const prevSs = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+    const throwBlocked = (): never => {
+      throw new DOMException('blocked', 'SecurityError');
+    };
+    const restoreProp = (key: string, desc: PropertyDescriptor | undefined): void => {
+      if (desc) Object.defineProperty(globalThis, key, desc);
+      else delete (globalThis as Record<string, unknown>)[key];
+    };
+    try {
+      for (const mode of ['both', 'session-only'] as const) {
+        if (mode === 'both') {
+          Object.defineProperty(globalThis, 'localStorage', { configurable: true, get: throwBlocked });
+        } else {
+          Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: makeFakeStorage().storage });
+        }
+        Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, get: throwBlocked });
+
+        // Online boot succeeds without touching rejected storage outside try/catch.
+        const hOk = makeBootHarness({
+          origin: 'http://127.0.0.1:1',
+          metas: { 'imp-static-shell': '1', 'imp-ui-build-id': 'v1', 'imp-asset-manifest': 'h1' },
+        });
+        const imported: string[] = [];
+        await bootStaticShell({
+          doc: hOk.doc as unknown as Document,
+          win: hOk.win,
+          loc: hOk.loc,
+          nav: hOk.nav,
+          fetch: (async (input: RequestInfo | URL) => {
+            const raw = String(input);
+            if (raw.endsWith('/config.json')) {
+              return new Response(JSON.stringify({ stores: [] }), { status: 200 });
+            }
+            return new Response(JSON.stringify({
+              ui_version: 'v1',
+              asset_manifest_hash: 'h1',
+              enabled: [{ name: 'workbench', bootUrl: wbBootUrl }],
+            }), { status: 200 });
+          }) as typeof fetch,
+          importModule: async (u: string) => { imported.push(u); },
+        });
+        assert.deepEqual(imported, [wbBootUrl], `expected clean boot when storage blocked (${mode})`);
+
+        // Version mismatch path also swallows sessionStorage SecurityError cleanly.
+        const hMm = makeBootHarness({
+          origin: 'http://127.0.0.1:1',
+          metas: { 'imp-static-shell': '1', 'imp-ui-build-id': 'v1', 'imp-asset-manifest': 'h1' },
+        });
+        await bootStaticShell({
+          doc: hMm.doc as unknown as Document,
+          win: hMm.win,
+          loc: hMm.loc,
+          nav: hMm.nav,
+          fetch: (async (input: RequestInfo | URL) => {
+            const raw = String(input);
+            if (raw.endsWith('/config.json')) {
+              return new Response(JSON.stringify({ stores: [] }), { status: 200 });
+            }
+            return new Response(JSON.stringify({
+              ui_version: 'v2',
+              asset_manifest_hash: 'h2',
+              enabled: [{ name: 'workbench', bootUrl: wbBootUrl }],
+            }), { status: 200 });
+          }) as typeof fetch,
+          importModule: async () => { throw new Error('should not import mismatched'); },
+        });
+        assert.deepEqual(hMm.replacedUrls, ['/'], `expected mismatch reload without throwing (${mode})`);
+
+        // Offline native-warm path renders failCard and reports native shell failure instead of rejecting.
+        const hFail = makeBootHarness({
+          origin: 'http://127.0.0.1:1',
+          online: false,
+          nativeWarm: true,
+          metas: { 'imp-static-shell': '1', 'imp-instance-id': 'inst-warm', 'imp-ui-build-id': 'v1' },
+        });
+        await bootStaticShell({
+          doc: hFail.doc as unknown as Document,
+          win: hFail.win,
+          loc: hFail.loc,
+          nav: hFail.nav,
+          fetch: (async () => { throw new Error('offline'); }) as unknown as typeof fetch,
+          importModule: async () => { throw new Error('should not import'); },
+        });
+        assert.equal(hFail.root.findOne((el) => el.dataset['impOfflineShell'] === '1')?.dataset['impOfflineReason'], 'no_session');
+        assert.deepEqual(hFail.nativeStates, [{ status: 'failed', reason: 'no_session', uiVersion: 'v1' }]);
+      }
+    } finally {
+      restoreProp('localStorage', prevLs);
+      restoreProp('sessionStorage', prevSs);
+    }
+
+  });
+
+  it('(j) stalled HTTP 200 /api/mvp/plugins body keeps the 3s AbortController timer armed through r.json()', async () => {
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    let nextTimerId = 1;
+    const armed3s = new Map<number, () => void>();
+    const cleared3s = new Set<number>();
+    let manifestTimerId: number | null = null;
+    let enteredJson = false;
+    let jsonAborted = false;
+    let manifestTimerClearedBeforeJson = false;
+    globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+      if (ms === 3_000) {
+        const id = nextTimerId++;
+        armed3s.set(id, () => fn(...args));
+        return id as unknown as ReturnType<typeof setTimeout>;
+      }
+      return origSetTimeout(fn, ms, ...args);
+    }) as typeof setTimeout;
+    globalThis.clearTimeout = ((id?: ReturnType<typeof setTimeout>) => {
+      if (typeof id === 'number' && armed3s.has(id)) {
+        cleared3s.add(id);
+        armed3s.delete(id);
+        return;
+      }
+      origClearTimeout(id);
+    }) as typeof clearTimeout;
+    try {
+      const hStall = makeBootHarness({
+        origin: 'http://127.0.0.1:1',
+        metas: { 'imp-static-shell': '1', 'imp-ui-build-id': 'v1', 'imp-asset-manifest': 'h1' },
+      });
+      await bootStaticShell({
+        doc: hStall.doc as unknown as Document,
+        win: hStall.win,
+        loc: hStall.loc,
+        nav: hStall.nav,
+        localStorage: hStall.localStorage,
+        sessionStorage: hStall.sessionStorage,
+        fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+          const raw = String(input);
+          if (raw.endsWith('/config.json')) {
+            return new Response(JSON.stringify({ stores: [] }), { status: 200 });
+          }
+          // Record the most recently armed 3s timer (created right before fetching /api/mvp/plugins).
+          manifestTimerId = nextTimerId - 1;
+          const sig = init?.signal;
+          return {
+            ok: true,
+            status: 200,
+            json: () => new Promise((_resolve, reject) => {
+              enteredJson = true;
+              manifestTimerClearedBeforeJson = manifestTimerId !== null && cleared3s.has(manifestTimerId);
+              if (sig) {
+                sig.addEventListener('abort', () => {
+                  jsonAborted = true;
+                  reject(new DOMException('aborted', 'AbortError'));
+                }, { once: true });
+              }
+              const fire = manifestTimerId !== null ? armed3s.get(manifestTimerId) : undefined;
+              if (fire) {
+                queueMicrotask(fire);
+              } else {
+                // Fail fast instead of hanging when the timeout was prematurely cleared.
+                queueMicrotask(() => reject(new Error('timer-disarmed')));
+              }
+            }),
+          } as unknown as Response;
+        }) as typeof fetch,
+        importModule: async () => { throw new Error('should not import'); },
+      });
+      assert.equal(enteredJson, true);
+      assert.equal(manifestTimerClearedBeforeJson, false, '3s manifest timeout must stay armed while awaiting r.json()');
+      assert.equal(jsonAborted, true, 'stalled r.json() must abort when the 3s timer fires');
+      assert.equal(manifestTimerId !== null && cleared3s.has(manifestTimerId), true, 'finally must clear manifest timer');
+      assert.equal(hStall.root.findOne((el) => el.dataset['impOfflineShell'] === '1')?.dataset['impOfflineReason'], 'no_session');
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+    }
+
+  });
+
+  it('(k) injected opts.win without ImpHost stays isolated and absolute baseUrl preserves store origin', async () => {
+    const restoreProp = (key: string, desc: PropertyDescriptor | undefined): void => {
+      if (desc) Object.defineProperty(globalThis, key, desc);
+      else delete (globalThis as Record<string, unknown>)[key];
+    };
+    // 1. Injected opts.win omitting ImpHost must NOT fall back to global window.ImpHost.
+    const prevWin = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    const globalNativeCalls: unknown[] = [];
+    const fakeGlobalWin: Record<string, unknown> = {
+      ImpHost: {
+        bridgeVersion: 1,
+        capabilities: { has: (k: string) => k === 'offline.shell_warm_v1' },
+        offline: { reportShellState: (s: unknown) => { globalNativeCalls.push(s); } },
+      },
+    };
+    fakeGlobalWin['top'] = fakeGlobalWin;
+    try {
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: fakeGlobalWin });
+      const hNoHost = makeBootHarness({
+        origin: 'http://127.0.0.1:1',
+        online: false,
+        nativeWarm: false,
+        metas: { 'imp-static-shell': '1', 'imp-instance-id': 'inst-1', 'imp-ui-build-id': 'v1' },
+      });
+      await bootStaticShell({
+        doc: hNoHost.doc as unknown as Document,
+        win: hNoHost.win,
+        loc: hNoHost.loc,
+        nav: hNoHost.nav,
+        localStorage: hNoHost.localStorage,
+        sessionStorage: hNoHost.sessionStorage,
+        fetch: (async () => { throw new Error('offline'); }) as unknown as typeof fetch,
+        importModule: async () => { throw new Error('should not import'); },
+      });
+      assert.deepEqual(globalNativeCalls, [], 'opts.win without ImpHost must not report to global window.ImpHost');
+    } finally {
+      restoreProp('window', prevWin);
+    }
+
+    // 2. Absolute http(s):// baseUrl with empty res.basePath must not strip origin from stores[].url.
+    const absOrigin = 'https://ui.example.test';
+    let disposeAbs: (() => void) | null = null;
+    try {
+      const ok = await tryBootStaticDirectStore({
+        root: null,
+        baseUrl: absOrigin,
+        fetch: (async () => new Response(JSON.stringify({
+          stores: [{ id: 'main', url: `${absOrigin}/stores/main`, label: 'Main' }],
+        }), { status: 200 })) as typeof fetch,
+        onBooted: (fn) => { disposeAbs = fn; },
+      });
+      assert.equal(ok, true);
+      const seeded = (globalThis as Record<string, unknown>)['__impDirectStoreConfig'] as {
+        stores?: Array<{ id: string; url: string; label?: string }>;
+      } | undefined;
+      assert.deepEqual(seeded?.stores, [{ id: 'main', url: `${absOrigin}/stores/main`, label: 'Main' }]);
+    } finally {
+      disposeAbs?.();
+    }
+  });
+
+  it('(l) forwards feedback_channel onto __impDirectStoreConfig and survives delete window.__impBootPlugins', async () => {
+    const wbHash = 'bbbb2222cccc3333';
+    const wbBootUrl = `/plugin-assets/workbench/${wbHash}/ui/dist/boot.js`;
+
+    // 1. feedback_channel on /config.json is forwarded onto __impDirectStoreConfig.feedbackChannel
+    //    and remains available after Workbench mount deletes window.__impBootPlugins.
+    let disposeCfg: (() => void) | null = null;
+    try {
+      const h = makeBootHarness({
+        origin: 'http://127.0.0.1:1',
+        metas: {
+          'imp-static-shell': '1',
+          'imp-ui-build-id': 'v-fb-1',
+          'imp-asset-manifest': 'aaaa1111bbbb2222',
+        },
+      });
+      let cfgAtImport: Record<string, unknown> | undefined;
+      await bootStaticShell({
+        doc: h.doc as unknown as Document,
+        win: h.win,
+        loc: h.loc,
+        nav: h.nav,
+        localStorage: h.localStorage,
+        sessionStorage: h.sessionStorage,
+        onDirectBooted: (fn) => { disposeCfg = fn; },
+        fetch: (async (input: RequestInfo | URL) => {
+          const raw = String(input);
+          if (raw.endsWith('/config.json')) {
+            return new Response(JSON.stringify({
+              default_store: 'main',
+              feedback_channel: '  ops::feedback  ',
+              stores: [{ id: 'main', url: '/stores/main', proxied: true }],
+            }), { status: 200, headers: { 'content-type': 'application/json' } });
+          }
+          if (raw.endsWith('/api/mvp/plugins')) {
+            return new Response(JSON.stringify({
+              ui_version: 'v-fb-1',
+              asset_manifest_hash: 'aaaa1111bbbb2222',
+              feedback_destination: true,
+              enabled: [{ name: 'workbench', bootUrl: wbBootUrl }],
+              disabled: [],
+            }), { status: 200, headers: { 'content-type': 'application/json' } });
+          }
+          return new Response('{}', { status: 404 });
+        }) as typeof fetch,
+        importModule: async () => {
+          // Simulate packages/workbench/ui/shell.ts deleting window.__impBootPlugins at mount.
+          delete h.win['__impBootPlugins'];
+          cfgAtImport = (globalThis as Record<string, unknown>)['__impDirectStoreConfig'] as Record<string, unknown> | undefined;
+        },
+      });
+      assert.equal(h.win['__impBootPlugins'], undefined);
+      assert.equal(cfgAtImport?.['feedbackChannel'], 'ops::feedback');
+      assert.equal(
+        ((globalThis as Record<string, unknown>)['__impDirectStoreConfig'] as Record<string, unknown> | undefined)?.['feedbackChannel'],
+        'ops::feedback',
+      );
+      disposeCfg?.();
+      disposeCfg = null;
+      assert.equal(
+        (globalThis as Record<string, unknown>)['__impDirectStoreConfig'],
+        undefined,
+        'dispose() must still match seededCfg identity and clear __impDirectStoreConfig',
+      );
+    } finally {
+      disposeCfg?.();
+    }
+
+    // 2. Fallback to mf.feedback_channel when /config.json omits it, while ignoring invalid/control chars.
+    let disposeMf: (() => void) | null = null;
+    try {
+      const h2 = makeBootHarness({
+        origin: 'http://127.0.0.1:1',
+        metas: {
+          'imp-static-shell': '1',
+          'imp-ui-build-id': 'v-fb-2',
+          'imp-asset-manifest': 'aaaa1111bbbb2222',
+        },
+      });
+      let cfgAtImport2: Record<string, unknown> | undefined;
+      await bootStaticShell({
+        doc: h2.doc as unknown as Document,
+        win: h2.win,
+        loc: h2.loc,
+        nav: h2.nav,
+        localStorage: h2.localStorage,
+        sessionStorage: h2.sessionStorage,
+        onDirectBooted: (fn) => { disposeMf = fn; },
+        fetch: (async (input: RequestInfo | URL) => {
+          const raw = String(input);
+          if (raw.endsWith('/config.json')) {
+            return new Response(JSON.stringify({
+              default_store: 'main',
+              feedback_channel: 'bad\nchannel',
+              stores: [{ id: 'main', url: '/stores/main', proxied: true }],
+            }), { status: 200, headers: { 'content-type': 'application/json' } });
+          }
+          if (raw.endsWith('/api/mvp/plugins')) {
+            return new Response(JSON.stringify({
+              ui_version: 'v-fb-2',
+              asset_manifest_hash: 'aaaa1111bbbb2222',
+              feedback_destination: true,
+              feedback_channel: 'imp::flywheel',
+              enabled: [{ name: 'workbench', bootUrl: wbBootUrl }],
+              disabled: [],
+            }), { status: 200, headers: { 'content-type': 'application/json' } });
+          }
+          return new Response('{}', { status: 404 });
+        }) as typeof fetch,
+        importModule: async () => {
+          delete h2.win['__impBootPlugins'];
+          cfgAtImport2 = (globalThis as Record<string, unknown>)['__impDirectStoreConfig'] as Record<string, unknown> | undefined;
+        },
+      });
+      assert.equal(cfgAtImport2?.['feedbackChannel'], 'imp::flywheel');
+      disposeMf?.();
+      disposeMf = null;
+      assert.equal((globalThis as Record<string, unknown>)['__impDirectStoreConfig'], undefined);
+    } finally {
+      disposeMf?.();
+    }
   });
 });

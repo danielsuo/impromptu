@@ -2,28 +2,28 @@
 title: Chief of Staff Agent (cos)
 status: active
 summary: Landed Chief of Staff bundle, policy baseline, and remaining WIP.
-updated: 2026-12-22
+updated: 2026-12-28
 ---
 
 # Chief of Staff (`cos`)
 
-Living specification for `cos`, Impromptu's opt-in Chief of Staff agent layered
-onto a general-purpose `imp` via `agents/cos/AGENT.md`. `cos` acts as a quiet
-coordinator and triage partner: it synthesizes active work and commitments,
-surfaces concise delta-only briefs, spots real stalls and workflow friction,
-stages drafts and delegated work, and protects the user's attention.
+Living specification for `cos`, Impromptu's opt-in Chief of Staff agent bundle
+(`agents/cos/AGENT.md`) and v2 six-slot protocol package (`packages/cos/`,
+`protocol:cos@1`, `default_enabled = false`). `cos` acts as a quiet coordinator
+and executive attention partner: it synthesizes active work and commitments,
+surfaces concise delta-only briefs, runs bounded event-driven loops, stages
+drafts for human approval, and protects the user's attention.
 
-Status: **Active (partially landed, work in progress).** This spec uses
+Status: **Active (phase `C0` landed; `C1`–`C4` in progress).** This spec uses
 `status: active` ("Approved and currently in progress" in
-[`README.md`](README.md); see [`agent-docs.md`](agent-docs.md) §3) because the
-minimal `agents/cos/AGENT.md` bundle, opt-in `[agents.cos]` registration, and
-fail-closed read-only policy baseline have landed on disk, while standing
-deployment, scoped reversible grants, background pulse wiring and calibration,
-structured preference learning, hardened one-way confirmation gates, and
-private-state isolation remain in progress.
+[`README.md`](README.md); see [`agent-docs.md`](agent-docs.md) §3). `cos` adds
+zero `core/` LOC, zero sibling crate dependencies (`l2_sibling_dep_edges = 0`),
+and zero new top-level ontology concepts outside **Actors**, **Scoped State**,
+and **Protocols**.
 
-Pair with `agents/cos/AGENT.md`, [`agent-types.md`](agent-types.md),
-`plugins/pulse/README.md`, [`swarm-and-pm.md`](swarm-and-pm.md),
+Pair with `agents/cos/AGENT.md`, `packages/cos/protocol/PROTOCOL.md`,
+[`agent-types.md`](agent-types.md), [`brief.md`](brief.md),
+[`packages.md`](packages.md), [`swarm-and-pm.md`](swarm-and-pm.md),
 [`tasks.md`](tasks.md), [`tool-access.md`](tool-access.md), and
 [`agent-docs.md`](agent-docs.md).
 
@@ -32,14 +32,10 @@ Pair with `agents/cos/AGENT.md`, [`agent-types.md`](agent-types.md),
 Whereas `lead` executes and dispatches incoming requests right away, `cos` stays
 in the coordinator seat: it looks across active work, filters down to what
 changed or needs a human decision, proposes bounded fixes, and delegates code
-edits or deep investigations instead of running them inline. It starts lean and
-evolves from real use rather than imposing rigid rituals or templates upfront.
-
-This spec tracks **only** the `cos` baseline, remaining gaps, and open
-decisions. It does not duplicate the generic `[agents.<id>]` / `[deploy.<name>]`
-mechanism, bundle flattening, `extends`, or nested sub-agent attenuation rules
-owned by [`agent-types.md`](agent-types.md), nor the runtime prompt prose in
-`agents/cos/AGENT.md`.
+edits or deep investigations instead of running them inline. Unlike
+`packages/tasks` (an acyclic project execution DAG), `packages/cos` tracks human
+attention, recurring or episodic reducible loops, listening triggers, open
+commitments, and staged drafts.
 
 <!-- disableFinding(LINE_OVER_80) -->
 
@@ -48,282 +44,127 @@ owned by [`agent-types.md`](agent-types.md), nor the runtime prompt prose in
 | Concern | Canonical home |
 |---|---|
 | Runtime identity, mandate, optional capabilities, and 4-part operating loop | `agents/cos/AGENT.md` |
-| Generic `[agents.<id>]` / `[deploy.<name>]` schema, bundle resolution, `extends`, trust domains, dual-Store topology, and original `cos` M1 RFC (§6–§8) | [`agent-types.md`](agent-types.md) |
-| Zero-LLM `Pulse` pull/push wire protocol and proactive pulse backlog *(no standalone pulse spec exists yet)* | `plugins/pulse/README.md`, [`swarm-and-pm.md`](swarm-and-pm.md) |
-| Unified recursive `task` model, provenance, and proposed `waiting:<target>` / `pulse.collect.{tasks,waiting}` contracts | [`tasks.md`](tasks.md) |
+| Opt-in v2 protocol package, `cos.*` schemas, strict policy overlay, and `cos.toml` validator | `packages/cos/` (`package.toml`, `protocol/PROTOCOL.md`, `protocol/policy.overlay.json`, `state/schemas/*.schema.json`, `skill/cos/SKILL.md`) |
+| Generic `[agents.<id>]` / `[deploy.<name>]` schema, bundle resolution, `extends`, and trust domains | [`agent-types.md`](agent-types.md) |
+| Brief front-page projection contract and post-W5 status | [`brief.md`](brief.md) |
+| Six-slot `package.toml` v2 manifest, trust rings, and strict overlay rules | [`packages.md`](packages.md) |
+| Unified recursive `task` model, provenance, and `waiting:<target>` contracts | [`tasks.md`](tasks.md) |
 | `DoorClass` risk tiers, non-delegable Tier 3 ceiling, and dynamic Access-on-Demand | [`tool-access.md`](tool-access.md) |
 | `AGENT.md` doc tier, memory hydration profiles, and provisional 30-day TTL policy | [`agent-docs.md`](agent-docs.md) |
-| Demo isolation, scrubbed `Store` snapshots, and continuous maintenance loop | [`flywheel.md`](flywheel.md) |
+| Demo isolation, scrubbed `Store` snapshots, and continuous maintenance lanes | [`flywheel.md`](flywheel.md) |
 
 <!-- mdformat on -->
 
 <!-- enableFinding(LINE_OVER_80) -->
 
-**Evolution since the initial RFC:** Two shipped choices intentionally differ
-from the earlier sketch in [`agent-types.md`](agent-types.md) §3.3 and §7.1:
+**Evolution since the initial RFC:**
 
-1.  `agents/cos/` landed as a single `AGENT.md` file (no `config.toml`,
-    `prompt.md`, `skills/`, `plugins/`, `ui/`, or nested `agents/` yet) so
-    behavior can be calibrated before adding bundle scaffolding.
-2.  Signal aggregation started as the shared, standalone `plugins/pulse/` crate
-    (`impromptu_pulse`) rather than a bundle-local
-    `agents/cos/plugins/cos_pulse/` plugin.
+1.  `agents/cos/` remains a single `AGENT.md` file (no bundled `config.toml` or
+    default-on `[deploy.cos]`).
+2.  The standalone `impromptu_pulse` crate was removed (and the former
+    `PULSE_COLLECT_REVIEW_DEFECTS` contributor is gone). Signal aggregation is
+    replaced by emitted `StoreEvent` triggers observed by `packages/cos`
+    (retiring legacy orphaned pulse pull shims in `C1`).
+3.  OSS crates moved from `plugins/*` to `packages/*` in W5, and `ui/` was
+    reduced to a bare host shell (removing `ui/src/api_agents.rs` and
+    `ui/src/brief_rpc.rs`; see [`brief.md`](brief.md)).
 
-## 2. Landed (Current Baseline)
+## 2. Landed (Current Baseline, Post-`C0`)
 
 Every item below reflects verified in-repo files and separates shipped seams
-from what is still absent.
+from what remains in `C1`–`C4`.
 
 <!-- disableFinding(LINE_OVER_80) -->
 
 <!-- mdformat off(reason: standard GFM table rendering) -->
 
-| Area | Landed in-repo | Still missing for full `cos` |
+| Area | Landed in-repo | Still missing (`C1`–`C4`) |
 |---|---|---|
-| **Bundle** | `agents/cos/AGENT.md` (YAML frontmatter `name: cos`, `description`, `tags`; 4-part operating loop covering pulse & triage, workflow friction, trust/doors/delegation, and learning from corrections). No single connector is required; absent plugins are skipped gracefully. | No `agents/cos/config.toml`, `README.md`, `skills/`, `plugins/`, `ui/`, nested `agents/`, or bundle-local tests. No `verifiers/doctor.sh` check yet for `agents/*` import isolation or `AGENT.md` schema/size budgets. |
-| **Opt-in config, loading & UI** | `imp/recipes/store_swarm.toml` declares `[agents.cos]` (`bundle = "../../agents/cos"`, `trust_domain = "personal"`, `description = "Standing Chief of Staff"`). `plugins/swarm/src/agent_bundle.rs` (`strip_yaml_frontmatter`, `read_agent_prompt_file`, `BundleResolveOptions::with_default_operator_overlay`) and `plugins/swarm/src/agent_types.rs` (`AgentTypeId`, `AgentCatalog`, `DeployConfig`, `DeployStoreBinding`) load `AGENT.md` with YAML frontmatter stripped and support `<config_dir>/agents` operator overlays (wired via `imp/src/wiring/store_swarm.rs`, tested in `plugins/swarm/tests/agent_types_test.rs` and `imp/src/wiring/tests.rs`). `ui/src/api_agents.rs` exposes root-visible `agent_types` (via `collect_registered_agent_types`), and `plugins/swarm/ui/agent_crud.ts` populates the Agents Create/Edit modal dynamically. `plugins/swarm/src/fast_track.rs` excludes `AGENT.md` and `agents/` from review fast-track. | No `[deploy.cos]` entry in `imp/recipes/store_swarm.toml` (no standing instance starts by default). `DeployStoreBinding` validates `[deploy.<name>.stores.<alias>]` (including `mirror_children`), but runtime wiring does not yet enforce `mirror_children` or `[trust_domains]`. Legacy `[roles.*]` / `[swarm.pools.*]` shim remains pending removal ([`agent-types.md`](agent-types.md) §2.3). |
-| **Policy & authority (`plugins/services/`, `plugins/swarm/`)** | `RoleToolPolicyConfig::fail_closed_default` (`plugins/services/src/policy/config.rs`) and `ToolPolicy::resolve_for_role` (`plugins/services/src/policy/mod.rs`) give `cos` a fail-closed read-only ceiling even when `apply_role_defaults` is `false`: `max_door = "read"`, `deny = ["run_shell_command"]`, `require_one_way_confirmation = true`. `imp/src/wiring.rs` attaches `get_input.into_door_confirm()` when `require_one_way_confirmation` is set and registers `request_tool_access` (`plugins/services/src/tool_access_aod.rs`); `plugins/services/src/inbox.rs` defines `BLOCKED_KIND_ONE_WAY_GATE`. `can_self_serve` (`plugins/services/src/elevations.rs`) defaults to `false` for `cos`. `SupervisorConfig` (`plugins/swarm/src/spawn/types.rs`) defaults to all-disabled (`dispatch_tasks`, `watchdog`, `can_spawn`, `control_handle`), and `resolve_node_watch_enabled` (`plugins/swarm/src/task_dag.rs`) defaults to `false`. | No checked-in scoped reversible `[tool_policy]` preset for a standing `cos`. No structural confirmation gate on `TwoWay` schedule/dispatch tools, no async staged-draft approval workflow, and no two-phase outbound send audit log (§3.4). |
-| **`plugins/pulse/`** | Standalone, zero-LLM `Pulse` crate (`plugins/pulse/src/{lib,contract,engine,state}.rs`): dynamic `pulse.collect.<source>` pull discovery (non-`read` tool doors rejected; per-source error/timeout/duplicate isolation), `pulse.signal` push, `pulse.collected` OOP callback capture, `PulseTier::{Silent, Digest, Urgent}`, `(source, dedup_key)` dedup (with `digest -> urgent` escalation), silent-by-default `pulse.urgent` (priority `1`) and `pulse.digest` (priority `0`) with no automatic LLM turn, opt-in `pulse.tick` (`PulseConfig::enabled = false`, `DEFAULT_INTERVAL_MS` = 15 min, `DEFAULT_SOURCE_TIMEOUT_MS` = 5 s, `min_tier = Digest`), optional CAS-guarded `Store` persistence via `Pulse::with_store` (`pulse:state` node, `pulse_state` tag; in-memory by default), and four tools: `pulse_sources` (`read`), `pulse_check` (`read`), `pulse_run` (`two_way`), `pulse_dismiss` (`two_way`: dismiss, snooze, or `clear`). | No `plugin.toml`, no OOP `impromptu-pulse` binary, and **not** registered in `OSS_BUILTIN_PLUGIN_NAMES` (`imp/src/builtins.rs`), so stock `imp` sessions do not equip `pulse_*` tools yet. No subscriber wiring `pulse.{urgent,digest}` to `cos` wakes or `pulse`-tagged threads, no open-flag caps or thread reconciliation, and no reaction log or category-level backoff. |
-| **`plugins/knowledge/` (& `plugins/skills/`)** | Versioned `Store` artifacts (`knowledge_read`/`knowledge_search` `read`; `knowledge_create`/`knowledge_update` `two_way` with CAS `expected_version`, last 20 revisions retained) and hybrid search. Standing `cos` (and `fork_of:*` forks) defaults to `HydrationProfile::Default` (`8192`-byte `KB_BUDGET_DEFAULT_BYTES`) and keeps full prose decision projection (`plugins/skills/src/store_decisions.rs`); it can opt into `hydration_profile = "coordinator"` and/or `kb_budget_bytes = 16384` (`plugins/knowledge/plugin.toml`, `plugins/knowledge/src/memory.rs`). Non-fork `ephemeral` agents default to `PullOnly`. Supports `provenance:owner-approved:`, `permanent` / `status:permanent`, 30-day `DEFAULT_PROVISIONAL_TTL_MS` (`expires_at_ms` / `clear_expires_at`) on provisional `decision` and `kb:lessons` items, and `visibility:owner_only` (`plugins/knowledge/src/index.rs`). | No `preference` artifact `kind` and no typed `provenance:inferred` enforcement. No explicit `[plugins.knowledge].store` config key (`store_alias` in `plugins/knowledge/src/lib.rs` is parsed only from the resolved store target — `host.store_target`, `IMP_STORE_TARGET`, or `IMP_STORE_PATH` — for tenancy lookup). `visibility:owner_only` is enforced in `knowledge` tools/hydration and `skills` decision projection, not on raw `Store` RPC reads. |
-| **`plugins/cron/`** | `CronExpr` 5-field UTC evaluator (`schedule.rs`), `CronFilter` (`filter.rs`), `DigestConfig` (`digest.rs`), `PresenceState` (`presence.rs`), `cron.signal` / `cron._fire` / `cron.tick`, and Store-backed tools (`plugins/cron/plugin.toml`): `cron_trigger_{get,list}` (`read`), `cron_trigger_{upsert,pause,resume}` (`two_way`), `cron_trigger_delete` (`one_way`). | UTC-only (no IANA `timezone` or `quiet_hours`), no `non_overlapping` lease, no `paced` mode or `quiet_streak` backoff, no `inactivity_pause_days`, no shell-free `probe_rpc` (`runner.rs` executes `cmd` via `bash -c`), and no explicit `[plugins.cron].store` alias (`open_store_from_hello` attaches one Store). |
-| **`plugins/swarm/` & `plugins/tasks/`** | `AttentionCap` (`attention_cap.rs`), `SpareQuota` (`spare_quota.rs`), and one non-tool `pulse` pull contributor: `PULSE_COLLECT_REVIEW_DEFECTS` (`pulse.collect.review_defects`, `plugins/swarm/src/tools.rs`) for repeat review-defect shift-left signals. Swarm domain tools: `store_conversation`, `node_readiness`, `store_branch_lineage`, `tags_similar` (`read`); `store_reply`, `store_fork`, `task_create`, `task_update`, `task_review`, `goal_upsert`, `channel_{subscribe,unsubscribe}`, `store_react`, `tags_merge`, `node_merge` (`two_way`). `plugins/tasks/` is linked in `OSS_BUILTIN_PLUGIN_NAMES` with `task_readiness` (`read`), `task_link`/`task_decide`/`task_organize` (`two_way`), and the optional `task_freshness` `trace.task_nudge` fallback on `cron.tick` when `pulse` is absent (`plugins/tasks/plugin.toml`). | No `WaitTarget` / `set_waiting_on` (`waiting:<target>`), no `pulse.collect.tasks`, and no `pulse.collect.waiting` yet (tracked in [`tasks.md`](tasks.md)). No deterministic stage-by-stage cycle-time extractor or `work-hygiene` sweep plugin. |
+| **`packages/cos/` (`C0`)** | Opt-in v2 package (`namespace = "cos"`, `default_enabled = false`, `impromptu_core` only in `[dependencies]`, `0` sibling crate deps): `package.toml`, `protocol/PROTOCOL.md`, `protocol/policy.overlay.json`, 6 bounded `state/schemas/*.schema.json` (`loop_def`, `trigger_def`, `loop_run`, `commitment`, `draft`, `event`) plus generated `ui/types.gen.d.ts`, `skill/cos/SKILL.md`, `verifiers/verify.sh`, and pure `cos.toml` parser + reducible-graph dominator validator (`src/{lib,manifest,graph}.rs`). | Catalog reconciler, `cos_*` runtime tables, and `CosTriggerEnvelope` ingress (`C1`); `CosProtocol` coordinator & single multiplexed pump (`C2`); `[slots.ui]` Tier-1 `cos.view.json` + interactive cockpit (`C3`); dynamic `contract:cos_contributor@1` RPC (`C4`). |
+| **Policy overlay & Inbox (`C0`)** | `packages/cos/protocol/policy.overlay.json` passes `apply_bundle_overlay_strict` (`packages/store/src/policy/model.rs`): pins all 6 dotted `cos.*` node kinds with `id_prefix` + `id_regex` (including `cos.draft` -> `cos:draft:`), 6 dotted `cos.*` edge kinds, `node_kind_rules["cos.draft"]` and `node_id_prefix_rules["cos:draft:"]` (`sender_and_assignee_only: true`, `assignee_field: "approver_principal"`), `reject_provenance: ["untrusted_data"]` on `cos.{loop_def,trigger_def,loop_binding,commitment,draft}`, `human_only_fields`, `immutable_fields_for_non_human`, `monotonic_max_fields` and non-regressing `monotonic_min_enum` on `cos.loop_run.hwm_trust_class`, and the 8-state `cos.loop_run` `status:` machine. `packages/services/src/inbox.rs` registers `"cos.draft"` and `"cos.loop_run"` in `INBOX_SUBJECT_NODE_KINDS`. | Wiring `PauseForHuman` -> `cos.draft` + `inbox` -> `agent_command` + `verify_one_way_approval` (`packages/store/src/command_approval.rs`) in `C2`; Store-enforced per-Scope `paused`, `ScopeBudget`, and `IfcLabel` / `ac.reclassify` integration in `C3`. |
+| **Bundle & opt-in loading** | `agents/cos/AGENT.md` (4-part operating loop). `imp/recipes/store_swarm.toml` declares `[agents.cos]` (`bundle = "../../agents/cos"`, `trust_domain = "personal"`). `packages/swarm/src/{agent_bundle,agent_types}.rs` load `AGENT.md` and operator overlays (wired in `imp/src/wiring/store_swarm.rs`, tested in `packages/swarm/tests/agent_types_test.rs` and `imp/src/wiring/tests.rs`). `packages/swarm/src/actors.rs` provides `collect_registered_agent_types`, `packages/swarm/ui/agent_crud.ts` populates the Agents modal, and `packages/swarm/src/fast_track.rs` excludes `AGENT.md` and `agents/` from review fast-track. | No `[deploy.cos]` entry in `imp/recipes/store_swarm.toml` (no standing instance starts by default). Runtime wiring does not yet enforce `mirror_children` or `[trust_domains]`. |
+| **Policy & authority (`packages/services/`, `packages/swarm/`)** | `RoleToolPolicyConfig::fail_closed_default` (`packages/services/src/policy/config.rs`) and `ToolPolicy::resolve_for_role` (`packages/services/src/policy/mod.rs`) give `cos` a fail-closed read-only ceiling (`max_door = "read"`, `deny = ["run_shell_command"]`, `require_one_way_confirmation = true`). `packages/services/src/tool_access_aod.rs` provides `request_tool_access`, `can_self_serve` (`packages/services/src/elevations.rs`) defaults to `false`, and `SupervisorConfig` (`packages/swarm/src/spawn/types.rs`) defaults to all-disabled. | Checked-in scoped reversible `[agents.cos.tool_policy]` preset for a standing `cos`; runtime `OnBehalfOf` approval broker and `auto_schema_bounded` enforcement (`C2`–`C3`). |
+| **`packages/knowledge/`** | Versioned `Store` artifacts with CAS revisions, `KB_BUDGET_DEFAULT_BYTES` (`8192`, `packages/knowledge/src/memory.rs`), `provenance:owner-approved:`, `permanent`, 30-day provisional TTL, and `visibility:owner_only` (`packages/knowledge/src/index.rs`). | `cos_reactions` suppression log and `kb:proposed` -> human `endorse` preference learning (`C3`). |
+| **`packages/cron/`** | 5-field UTC evaluator (`schedule.rs`), `CronFilter` (`filter.rs`), `DigestConfig` (`digest.rs`), 7-variant `ListenerKind` (`contract.rs`), fenced `CronSlotLease` (`lease:cron:<trigger_id>:<slot_ms>`, `packages/cron/src/lib.rs`), and `cmd` suppression on non-personal Stores (`packages/cron/src/runner.rs`). | Opt-in `emit_to_store: bool` (`CommitOp::EmitEvent` for `cron.tick` and `cron/signal_ingest`) and `quota_reset` `source_kind` alignment (`C1`); IANA `timezone` and `quiet_hours` (`C4`). `cmd` still executes via `bash -c` on `StoreProfile::Personal`. |
+| **`packages/swarm/` & `packages/tasks/`** | `AttentionCap` (`packages/swarm/src/attention_cap.rs`), `SpareQuota` (`packages/swarm/src/spare_quota.rs`), durable `waiting:*` and `wait.{opened,resolved}` (`packages/swarm/src/waiting.rs`), `/?view=brief` UI (`packages/swarm/ui/brief.ts`), and retired-overlay validator (`packages/swarm/src/brief_policy.rs`). `packages/tasks/plugin.toml` exposes `task_freshness` (`trace.task_nudge`). | Opt-in contributor `cos.toml` sidecars in `packages/{tasks,flywheel,github,media}` (`C2`); direct-Store cockpit / `brief` unification and shared `Listening` pill in `ui/components/` (`C3`). |
 
 <!-- mdformat on -->
 
 <!-- enableFinding(LINE_OVER_80) -->
 
-### 2.1 Current Policy Semantics & Sharp Edges
+### 2.1 `cos.toml` & Reducible-Graph Contract (`C0`)
 
-Out of the box, `agents/cos/` omits `[tool_policy]`, so `cos` is immediately
-safe for one-off read-only CLI sweeps (`--role cos`). Because `store_reply`,
-`knowledge_{create,update}`, `task_{create,update}`, `goal_upsert`,
-`cron_trigger_{upsert,pause,resume}`, and `pulse_{run,dismiss}` are all
-`DoorClass::TwoWay`, a default `cos` session cannot reply in `Store` threads,
-save notes, mutate tasks, or change schedules until an operator explicitly
-grants reversible tools (or approves a temporary `request_tool_access` call).
+Because `PackageManifest` enforces `#[serde(deny_unknown_fields)]`, contributing
+packages do not add a `[cos]` key to `package.toml`. Instead, they place a
+regular, non-symlink `cos.toml` sidecar (`schema_version = 1`, `<= 64 KiB`)
+beside `package.toml` (or `plugin.toml`) and optionally declare
+`[[requires.entries]]` with `target = "protocol:cos@1"` and `optional = true`.
+`packages/cos` validates every sidecar strictly at the boundary:
 
-Three verified behaviors govern granting tools to `cos` today:
+-   **Trust rings (server-assigned, never self-asserted):** `Ring1a`/`Ring1b`
+    map to `available`; `Ring2`/`Ring3a` map to `pending_approval`; `Ring3b` and
+    symlinked `cos.toml` files fail closed with `E_TAINT_BLOCKED`; `Ring0` is
+    rejected. Self-asserted `ring`/`trust`/`provider_ring` keys and all unknown
+    fields fail via `#[serde(deny_unknown_fields)]`.
+-   **Bounded reducible graph:** `1..=16` steps, unique
+    `^[a-z][a-z0-9_]{0,31}$` IDs, every step reachable from `entry`, no dead-end
+    steps, and at least one `allow_done = true` step (or `singleton_per_scope`
+    with a `wait` step or `min_cooldown_ms >= 60_000`). Iterative dominator +
+    deterministic DFS analysis requires every back-edge `u -> v` to target a
+    `loop_header = true` step `v` that strictly dominates `u` (`v != u`),
+    rejecting self-loops, non-header back-edges, and multi-entry irreducible
+    cycles. Natural-loop nesting depth is capped at `2`.
+-   **Bounds & safety:** `default_enabled = false`, `acting_mode =
+    "agent_self"`, `max_iterations` in `1..=1000` (standing loops also bound
+    `max_iterations_per_burst` in `1..=100` and `max_iterations_per_24h` in
+    `1..=1440`), `min_cooldown_ms >= 10_000`, `max_event_hops` in `1..=4`,
+    `max_coalesce_items` in `1..=256`, and non-negative `LoopBudget` converted
+    to `ScopeBudget` via `started_at_ms + ttl_ms`. Triggers default to
+    `untrusted_data` / `untrusted_external` and cannot default to `directive`.
+    `probe` (`door = "read"`) and `agent` (`max_door = "read"`,
+    `context_mode = "clear"`) stay read-only; `actuate_draft` cannot be `entry`
+    and forces `requires_human_approval = true` and
+    `execution_door = "one_way"`.
+-   **No fourth cron parser:** `schedule` strings on `listener_kind =
+    "schedule"` triggers stay opaque in `packages/cos` and are validated by
+    `packages/cron` at binding time.
+
+### 2.2 Policy Semantics & Sharp Edges
 
 1.  **Deployments cannot widen the fail-closed default:**
     `[deploy.cos.config.tool_policy]` is strictly narrowing-only
-    (`plugins/swarm/src/agent_bundle.rs`, tested in
-    `plugins/swarm/tests/agent_types_test.rs`). Setting `max_door = "two_way"`
-    under `[deploy.cos.config.tool_policy]` while `[agents.cos]` has no explicit
-    `tool_policy` fails closed with a `cannot widen` error. Grants must live on
-    the agent type (`[agents.cos.tool_policy]`,
-    `[agents.cos.config.tool_policy]`, or a bundle/overlay `config.toml`
-    `[tool_policy]`); `[deploy.cos.config.tool_policy]` may only narrow them.
-2.  **An explicit custom `[tool_policy]` replaces the fallback instead of
-    merging it:** In `ToolPolicy::resolve_for_role`
-    (`plugins/services/src/policy/mod.rs`), any explicit `RoleToolPolicyConfig`
-    on a non-standard agent type goes straight to `ToolPolicy::from_role_config`
-    rather than merging with `fail_closed_default()`. Because
-    `ToolPolicy::default()` sets `max_door: None`, `deny: []`, and
-    `require_one_way_confirmation: false`, every explicit
-    `[agents.cos.tool_policy]` **must** restate `max_door`, `deny`, and
-    `require_one_way_confirmation = true` (and `IMP_TOOL_POLICY_*` env vars
-    still clamp downward via `from_role_and_env`).
-3.  **`cron_trigger_upsert` carries a shell-execution field:**
-    `cron_trigger_upsert` is `door = "two_way"` (`plugins/cron/plugin.toml`) and
-    accepts an optional `cmd` string executed via `bash -c`
-    (`plugins/cron/src/runner.rs`). Denying `run_shell_command` alone does not
-    block shell commands if `cron_trigger_upsert` is granted unrestricted.
+    (`packages/swarm/src/agent_bundle.rs`). Grants must live on
+    `[agents.cos.tool_policy]`, never widened on `[deploy.cos]`.
+2.  **Explicit custom `[tool_policy]` replaces `fail_closed_default()`:** In
+    `ToolPolicy::resolve_for_role` (`packages/services/src/policy/mod.rs`), an
+    explicit custom role table replaces rather than merges the fallback, so any
+    `[agents.cos.tool_policy]` must restate `max_door`, `deny`, and
+    `require_one_way_confirmation = true`.
+3.  **`two_way` outbound & shell sharp edges:** `cron_trigger_upsert` is
+    `door = "two_way"` and still runs `cmd` via `bash -c` on
+    `StoreProfile::Personal` (`packages/cron/src/runner.rs`). Likewise,
+    `github_issue_comment` is `door = "two_way"`
+    (`packages/github/plugin.toml`), so `cos` cannot rely on `DoorClass` alone:
+    `actuate_draft` upgrades staged outbound actions to
+    `execution_door = "one_way"` behind `always_review` human approval, and
+    `cos:managed` triggers carry `cmd = None` and `prompt = None`.
 
-## 3. Work in Progress / Remaining Slices
+## 3. Phased Roadmap (`C0`–`C4`)
 
-Items below are **unshipped** (or enforced only by prompt guidance in
-`agents/cos/AGENT.md` today). Priority markers follow [`README.md`](README.md).
-
-### 3.1 Standing Deployment & Scoped Reversible Grants (`[P0]`)
-
--   **Opt-in standing `[deploy.cos]`:** Keep `cos` off by default in starter
-    configs until calibrated, and document/ship a clean opt-in standing
-    deployment (`lifecycle = "standing"`, `max_concurrent = 1`,
-    `target = "proc://"`, `workspace = "none"`) with `plugins.fs` and
-    `plugins.shell` disabled and `SupervisorConfig` left off on `main` (so
-    `lead` keeps owning `TaskDispatcher` and watchdog duties).
--   **Graduated, reversible grant profiles** (declared on
-    `[agents.cos.tool_policy]` or a future `agents/cos/config.toml`, never
-    widened in `[deploy.cos.config.tool_policy]`):
-    -   *Read-only (landed default):* no `[tool_policy]`; CLI sweeps only.
-    -   *Interactive coordinator (recommended first standing step):*
-        `max_door = "two_way"`, `require_one_way_confirmation = true`, scoped
-        `allow` (or explicit `deny`) permitting read tools plus `store_reply`,
-        `knowledge_{create,update}`, and `pulse_{run,dismiss}` (once wired),
-        while denying `run_shell_command`, `edit_file`, `node_delete`,
-        `edge_delete`, `task_review`, `cron_trigger_upsert`, and raw destructive
-        or unrequested write tools. Optionally set
-        `hydration_profile = "coordinator"` and `kb_budget_bytes = 16384`.
-    -   *Opt-in delegation & scheduling:* add `task_create` / `task_update` /
-        `goal_upsert` (and guarded schedule controls once `cron_trigger_upsert`
-        is separated from `bash -c` `cmd` execution) only after interactive
-        briefs earn trust.
--   **Bundle-isolation & doc-budget gate:** Add the `verifiers/doctor.sh` checks
-    proposed in [`agent-types.md`](agent-types.md) §3.3 (`M1.1`) and
-    [`agent-docs.md`](agent-docs.md) §5 forbidding `core/`, `imp/`, `plugins/`,
-    and `ui/` from importing `agents/*`, blocking cross-bundle imports, and
-    validating `agents/*/AGENT.md` frontmatter and size budgets.
-
-### 3.2 Delta Briefs & Background Pulse Calibration (`[P0]`–`[P1]`)
-
-Today, delta-only briefs, stall-vs-wait classification, and silence on empty
-checks are prompt instructions in `agents/cos/AGENT.md` §1–§2 plus the unwired
-`plugins/pulse/` engine. Remaining work:
-
--   **Equip `plugins/pulse/` in runtime sessions (`[P0]`):** Add `plugin.toml`
-    and an OOP `impromptu-pulse` binary and/or built-in `imp/` wiring (editing
-    `imp/` requires explicit owner sign-off, `IMPROMPTU_OWNER_APPROVED_CORE=1`),
-    and attach durable persistence via `Pulse::with_store` so cursors, seen
-    keys, and dismissals survive restarts.
--   **Wire contributors & wait-aware stall detection (`[P1]`):** Pair the landed
-    `pulse.collect.review_defects` contributor with `pulse.collect.tasks` and
-    `pulse.collect.waiting` once `plugins/swarm/`'s `WaitTarget` /
-    `set_waiting_on` (`waiting:<target>`) contract lands
-    ([`tasks.md`](tasks.md)), so normal waits for review, CI, or a human
-    decision are surfaced as waiting rather than nagged as stalls.
--   **Bridge signals to `cos` with strict silence-by-default (`[P1]`):**
-    Subscribe to non-empty `pulse.urgent` and `pulse.digest` events to wake
-    `cos` only when items clear filtering, deduplication, and suppression (zero
-    LLM turns and zero "all clear" posts on clean runs). Deliver proactive items
-    to `pulse`-tagged threads rather than replying unprompted inside active
-    human conversations, and enforce server-side per-run/open-flag caps,
-    cooldowns, and thread reconciliation (mapping onto the T0/T1/T2 tiers in
-    [`agent-types.md`](agent-types.md) §7.1 & §7.3 and the editorial-gating
-    notes in [`swarm-and-pm.md`](swarm-and-pm.md)).
--   **`plugins/cron/` ritual-scheduling primitives (`[P1]`, `M0.5`):** Add IANA
-    `timezone` (with DST-safe dedup), `quiet_hours` (holding batched digests
-    while keeping urgent blockers exempt), `non_overlapping` scan leases,
-    `paced` mode with `quiet_streak` backoff, `inactivity_pause_days` (resuming
-    with one fresh capped scan rather than dumping a backlog), a shell-free
-    `probe_rpc` pre-filter, and an explicit `store` alias.
--   **Calibrate thresholds & workflow-friction metrics (`[P1]`, `M1.3`):** Tune
-    interactive briefs first (decisions waiting -> true stalls -> notable
-    deltas), then add a deterministic, zero-LLM stage-by-stage cycle-time and
-    active-work hygiene extractor (with persisted in-place watermarks, never
-    appending routine sweep logs to `knowledge`) feeding at most 1–3
-    evidence-backed, previewable, reversible proposals per audit (optionally
-    paced via `SpareQuota`; see [`agent-types.md`](agent-types.md) §7.2).
-
-### 3.3 Explicit vs. Inferred Preference Rules (`[P1]`)
-
-`agents/cos/AGENT.md` §4 instructs `cos` to record compact, reusable rules and
-keep explicit user directives separate from inferred preferences. Today,
-`plugins/knowledge/` provides `provenance:owner-approved:`, `permanent`, and the
-30-day `DEFAULT_PROVISIONAL_TTL_MS` on provisional `decision` and `kb:lessons`
-items ([`agent-docs.md`](agent-docs.md) §4 & §6.5), and `pulse_dismiss` stores
-per-`(source, dedup_key)` dismiss/snooze suppressions. Still unshipped:
-
--   **Typed explicit vs. inferred separation:** Enforce a clear contract
-    distinguishing owner-confirmed rules (`provenance:owner-approved:<ref>`,
-    exempt from default expiry, only settable from verified owner actions) from
-    agent-inferred rules (e.g., `provenance:inferred`, bounded by expiry or
-    explicit review, and never able to mute critical safety or outage alerts).
--   **Append-only reaction log & bounded feedback delta:** Record owner
-    reactions (`acted`, `edited_draft` diffs, `snoozed`, `dismissed`,
-    `not_useful` with optional reason, and explicit "always/never" replies) and
-    feed a bounded, fenced FIFO delta into the next scan before inspecting new
-    work ([`agent-types.md`](agent-types.md) §7.4).
--   **Deterministic suppression backoff:** Move repeat-dismissal handling out of
-    prompt memory alone — suppress a dismissed fingerprint unless underlying
-    facts materially worsen (stating what changed), and after repeated
-    dismissals in one category, quiet that category and offer once to mute it.
--   **Inspect, promote, and revert:** Give the owner a simple one-step path to
-    inspect, edit, promote (inferred -> explicit), or revert either rule class
-    (reusing `knowledge_update` revision history and `pulse_dismiss` `clear`).
-
-### 3.4 One-Way Confirmation Gates (`[P0]`–`[P1]`)
-
-`DoorClass::OneWay` enforcement, `require_one_way_confirmation`,
-`get_input.into_door_confirm()`, `request_tool_access`,
-`BLOCKED_KIND_ONE_WAY_GATE`, and `fast_track.rs` review protection for `agents/`
-and `AGENT.md` already exist. Closing the gap between `agents/cos/AGENT.md` §3
-and structural enforcement requires:
-
--   **Closing the `TwoWay` confirmation gap:** Several actions `cos` must
-    confirm before taking are classified `DoorClass::TwoWay` today: creating or
-    altering schedules (`cron_trigger_{upsert,pause,resume}`), dispatching
-    `task_create` / `task_update` without being asked, and posting proactive
-    nudges. Keep `cron_trigger_upsert` denied (or split/gate `cmd`-bearing
-    triggers as `OneWay`) and gate autonomous schedule/dispatch changes through
-    explicit policy or staged proposals rather than relying on prompt rules.
--   **Fail-safe explicit `[tool_policy]` defaults:** Decide and enforce whether
-    custom agent types declaring an explicit `[tool_policy]` keep
-    `require_one_way_confirmation = true` (and/or require explicit `max_door`
-    and `deny`) instead of silently inheriting `ToolPolicy::default()`'s `false`
-    / `None` / `[]` (§2.1, §5).
--   **Self-modification protection:** Structurally prevent `cos` from altering
-    its own `AGENT.md`, `config.toml`, operator overlay, skills, or pinned
-    policies without explicit owner approval, aligned with the non-delegable
-    Tier 3 ceiling in [`tool-access.md`](tool-access.md) §2 and
-    `core::stack::enforce_stack_mutation_policy` for any proposed `exec` or
-    `cmd` addition.
--   **Async payload previews & crash-safe outbound sends:** Before attaching
-    external connectors (email, chat, calendar, submit/merge/deploy), surface
-    exact-payload staged drafts for async human approval (instead of blocking
-    only on synchronous `get_input`) and add a two-phase
-    `PENDING -> SENT | UNKNOWN_OUTCOME` audit log retaining dedup keys across
-    timeouts so retries never double-send ([`agent-types.md`](agent-types.md)
-    §7.3).
-
-### 3.5 Private-State Isolation & Dual-Store Hardening (`[P1]`)
-
-Until the hardening in [`agent-types.md`](agent-types.md) §5.3, §6, and `M0.3`
-lands, a standing `cos` attached to the shared `main` Store should handle only
-board-visible work context — not sensitive personal notes or private external
-feeds. Verified gaps remaining on disk:
-
--   **Dual-Store runtime wiring:** `DeployStoreBinding` parses
-    `[deploy.<name>.stores.<alias>]` and `mirror_children`, but
-    `imp/src/wiring/store_swarm.rs` still forwards every non-primary store into
-    `extra_stores`, and `plugins/swarm/src/actor_bridge/spawn_ext.rs` still
-    upserts spawned actors into all `extra_stores`. Add explicit `store` alias
-    selection in `plugins/knowledge/` and `plugins/cron/` so private notes,
-    watermarks, and triggers default to a separate-directory `0700` `cos` Store
-    (separate socket and HMAC secret).
--   **Process & trust-domain isolation:** `spawn_process_group`
-    (`plugins/swarm/src/process.rs`) still strips only `SCRUBBED_PARENT_ENV` and
-    `SCRUBBED_FORK_ENV` rather than using `env_clear()` plus an explicit
-    `env_passthrough` allowlist, and `[trust_domains]` delegation-lattice checks
-    are not yet wired in `plugins/swarm/` or `imp/`.
--   **`Store` RPC read isolation:** In `plugins/store/src/rpc_server.rs`,
-    `METHOD_STORE_READ`, `METHOD_STORE_TRY_READ_TABLE`, and `handle_watch` do
-    not consult `StoreSessionAuth` or filter by caller/tag (leaving
-    `visibility:owner_only` unenforced on raw RPC reads),
-    `METHOD_STORE_OPEN_SIBLING` still permits opening existing regular sibling
-    files in the primary Store's parent directory (blocking unauthenticated or
-    read-only creation of new files, not opens of existing ones), and
-    caveat-bearing v2 HMAC tokens (`read_tags_deny`, `ro`/`rw`, expiry) do not
-    exist yet.
-
-### 3.6 Optional Surfaces & External Connectors (`[P2]`, Deferred)
-
--   **Curated `cos` UI surface (`M1.4`):** Deliver briefs and proposals in
-    existing `Store` threads and `knowledge` docs first; add a verified Tier-2
-    `ViewSpec` (e.g., `pulse.view.json`) only after dogfooding shows what earns
-    permanent screen space ([`agent-types.md`](agent-types.md) §3.5).
--   **Private nested sub-agents:** Add narrow helpers such as
-    `cos/workflow-auditor` only once `M0.3` isolation and deterministic metrics
-    justify them.
--   **External connectors:** Attach mail, chat, calendar, docs, and
-    issue-tracker OOP/MCP plugins strictly in downstream
-    (`<vendor>/agents/cos/`) or operator (`~/.config/impromptu/agents/cos/`)
-    overlays, keeping OSS `agents/cos/` vendor-neutral.
-
-### 3.7 Remaining Slice Summary
+Every phase keeps `core/` at `0` LOC, `l2_sibling_dep_edges = 0`, and
+`oss_cross_plugin_ts_imports = 0`.
 
 <!-- disableFinding(LINE_OVER_80) -->
 
 <!-- mdformat off(reason: standard GFM table rendering) -->
 
-| Slice | Priority | Primary paths | Deliverable & exit oracle |
+| Phase | Status | Primary paths | Deliverable & exit gate |
 |---|---|---|---|
-| **C1 — Standing opt-in & grant profile** | `[P0]` | `agents/cos/`, operator config, `verifiers/doctor.sh` | Opt-in `[deploy.cos]` + explicit scoped reversible `[agents.cos.tool_policy]` (restating `max_door`, `deny`, `require_one_way_confirmation = true`, excluding `cron_trigger_upsert` `cmd`); `doctor.sh` `agents/*` isolation and `AGENT.md` check. |
-| **C2 — `pulse` runtime wiring** | `[P0]` | `plugins/pulse/`, `imp/` *(owner sign-off if built-in)* | `plugin.toml` + OOP binary and/or built-in wiring with `Pulse::with_store`; integration test shows `cos` calls `pulse_{sources,check,run,dismiss}` and persists `pulse:state` across restart. |
-| **C3 — `cron` ritual primitives (`M0.5`)** | `[P1]` | `plugins/cron/` | IANA `timezone`, `quiet_hours`, `non_overlapping` lease, `paced` + `quiet_streak`, `inactivity_pause_days`, shell-free `probe_rpc`, explicit `store` alias; deterministic fake-clock tests (DST, 7-day pause/resume). |
-| **C4 — Pulse delivery, calibration & metrics (`M1.2`–`M1.3`)** | `[P1]` | `plugins/{pulse,swarm,tasks}/`, `agents/cos/` | `pulse.{urgent,digest}` -> `cos` wake and `pulse`-tagged thread delivery (0 posts on empty runs), `pulse.collect.{tasks,waiting}` (per [`tasks.md`](tasks.md)), open-flag caps/reconciliation, and deterministic cycle-time/hygiene metrics (`<= 3` proposals). |
-| **C5 — Preferences & suppression loop** | `[P1]` | `plugins/{knowledge,pulse}/` | Typed explicit (`provenance:owner-approved:`) vs. inferred rules, append-only reaction log + bounded FIFO delta, deterministic fingerprint/category backoff (safety/outage alerts unmutable by inferred rules), and one-step revert. |
-| **C6 — One-way gates & dual-Store hardening (`M0.3`)** | `[P0]`–`[P1]` | `plugins/{services,store,swarm,knowledge}/`, `imp/` *(owner sign-off)* | Gate `cmd`-bearing `cron_trigger_upsert` and custom `[tool_policy]` confirmation defaults; async draft approval + two-phase outbound audit log; `mirror_children`, `env_clear()`, `[trust_domains]`, and `Store` RPC read/sibling/token-v2 hardening. |
-| **C7 — Curated UI & overlays (`M1.4`+)** | `[P2]` | `agents/cos/ui/`, `ui/`, external overlays | Post-dogfood Tier-2 `pulse.view.json` and opt-in external comms/calendar/tracker connectors in downstream or operator overlays. |
+| **`C0` — Skeleton, Schemas & Policy Overlay** | Landed | `packages/cos/`, `packages/services/src/inbox.rs`, `specs/{cos,brief}.md` | v2 `packages/cos` package, 6 bounded schemas + `ui/types.gen.d.ts`, `protocol/policy.overlay.json`, `protocol/PROTOCOL.md`, `skill/cos/SKILL.md`, pure `cos.toml` parser + reducible-graph validator, and `INBOX_SUBJECT_NODE_KINDS` entries. |
+| **`C1` — Unified Event Bus & Catalog Reconciler** | In progress | `packages/{cos,cron,agents,tasks,swarm}/`, `imp/src/` | Opt-in `emit_to_store: bool` on `packages/cron`, `quota_reset` `source_kind` alignment, retirement of orphaned legacy pulse pull shims, `cos_{timers,dedupe,coalesce,watermarks}`, `CosTriggerEnvelope`, `cos.toml` catalog reconciler, and disable/startup pause sweep for `cos:managed` triggers. |
+| **`C2` — Structured Loop Engine & 4 OSS Loops** | Planned | `packages/cos/`, `imp/src/runtime/inbox_binder.rs`, `packages/{tasks,flywheel,github,media}/cos.toml` | `CosProtocol` + single multiplexed pump (`lease:cos:*`, `ScopeBudget`, `LoopTransition::{Goto, WaitForEvent, PauseForHuman, Done}`, `Scope.paused` CAS, `circuit_open`, `silent: true` quiet ticks), 2-phase `client_op_id` `actuate_draft` via `verify_one_way_approval`, and 4 opt-in OSS `cos.toml` sidecars. |
+| **`C3` — CoS Cockpit UI & Store-Side Scope/IFC** | Planned | `packages/cos/ui/`, `ui/components/`, `packages/store/src/policy/`, `packages/swarm/ui/brief.ts` | Tier-1 `ui/cos.view.json` + interactive 5-band direct-Store cockpit (unifying with `/?view=brief` when enabled), shared `Listening` pill, Store-enforced per-Scope `paused`/`ScopeBudget`/`IfcLabel`/`ac.reclassify`, `OnBehalfOf` broker, and `cos_reactions` -> `kb:proposed` preference learning. |
+| **`C4` — Downstream Overlays, 3P `cos_contributor` & IANA TZ** | Planned | `packages/{cos,cron}/`, downstream overlays | Opt-in downstream connector `cos.toml` overlays, dynamic `contract:cos_contributor@1` RPC discovery, `Ring2`/`Ring3a` `approved_sha256` diff UI, and IANA timezone + `quiet_hours` in `packages/cron`. |
 
 <!-- mdformat on -->
 
@@ -331,78 +172,42 @@ feeds. Verified gaps remaining on disk:
 
 ## 4. Must-Handle Edge Cases
 
--   **Partial explicit `[tool_policy]`:** Granting `cos` a single field such as
-    `max_door = "two_way"` without restating `deny` and
-    `require_one_way_confirmation = true` drops `fail_closed_default()`'s
-    `run_shell_command` denial and confirmation flag today (§2.1).
--   **Deployment-layer widening:** Putting `max_door = "two_way"` only in
-    `[deploy.cos.config.tool_policy]` fails resolution against the minimal
-    bundle's implicit `read` ceiling; grants must sit on the agent type.
--   **Indirect shell via `cron_trigger_upsert`:** A `two_way` policy denying
-    `run_shell_command` must also deny (or structurally strip `cmd` from)
-    `cron_trigger_upsert` while `plugins/cron/src/runner.rs` runs `bash -c`.
--   **Shared-Store privacy & snapshots:** Until `M0.3` and dual-Store wiring
-    land, `visibility:owner_only` notes in `main` remain readable over raw
-    `store/read` / `store/watch` and must not be treated as isolated from
-    lower-trust workers or `main` snapshots.
--   **Prompt injection, self-loops & human precedence:** All messages, tasks,
-    diffs, and external feeds are untrusted data; `cos` must ignore its own
-    prior posts/commits, never overwrite human-edited goals/priorities or
-    unarchive closed items, and never mutate its own prompt, config, or skills
-    without explicit owner approval.
--   **Quiet waits, dismissals & return from absence:** Normal waits (review, CI,
-    human decision) must not trigger stall nags; dismissed nudges resurface only
-    when asked or when facts materially worsen (stating the delta); inferred
-    rules never silence critical safety/outage alerts; returning after
-    inactivity emits at most one fresh, capped brief rather than a backlog dump.
+-   **Infinite `goto` & ping-pong storms:** Reducible-graph check blocks
+    irreducible/non-header/self-loop back-edges; runtime clamps back-edge delay
+    to `min_cooldown_ms >= 10_000`, increments monotonic `iteration`, caps
+    `hop_count <= 4`, drops `visited_loops` cycles, and debits `ScopeBudget`.
+-   **Duplicate trigger storms & crashes:** `cos_dedupe` + `client_op_id`
+    `op_dedupe`, windowed coalescing, and fenced `lease:cos:run:*` prevent
+    double execution; `actuate_draft` timeouts stay `Unknown` -> `circuit_open`
+    (never auto-retried). Returning after inactivity emits at most one fresh,
+    capped catch-up run rather than a backlog dump.
+-   **Untrusted payloads & draft bypass:** External payloads stay
+    `UntrustedData` / `UntrustedExternal`; `cos.draft` enforces `cos:draft:`
+    `id_prefix` + `id_regex`, `node_kind_rules` + `node_id_prefix_rules`
+    `sender_and_assignee_only`, and `reject_provenance: ["untrusted_data"]`;
+    `cos.loop_run.hwm_trust_class` cannot regress.
+-   **Cross-Scope bleed & unattended OBO:** Each `cos.loop_run` stays pinned to
+    one immutable `scope_id`; unattended loops run strictly as `agent_self`
+    (never shared personal logins or silent fallback to human OAuth).
+-   **Offline disable & sidecar drift:** `cos:managed` triggers carry no `cmd`
+    or `prompt` and pause on startup sweep when `cos` or the contributor is
+    disabled; `Ring2`/`Ring3a` SHA-256 changes pause bindings to
+    `pending_approval`.
+-   **Quiet waits & safety alerts:** Normal waits do not trigger stall nags;
+    inferred preferences never silence critical safety or outage alerts.
 
-## 5. Open Questions (`Requires human thinking`)
+## 5. Non-Goals
 
-1.  **Initial standing deployment posture:** Start dogfooding an opt-in standing
-    `@cos` on the shared `main` Store with board-visible context only (read +
-    `store_reply` + `knowledge_{create,update}`, no scheduled ticks until
-    asked), or wait for dual-Store `M0.3` hardening before deploying a standing
-    instance?
-2.  **`AGENT.md`-only vs. bundled `agents/cos/config.toml`:** Keep `agents/cos/`
-    strictly `AGENT.md`-only so each operator sets `[agents.cos.tool_policy]`,
-    or ship a default `agents/cos/config.toml`? Note that once a bundle declares
-    `[tool_policy]`, upper overlays and inline `[agents.cos]` / `[deploy.cos]`
-    layers can only narrow it monotonically.
-3.  **Default delegation posture:** Stay strictly *propose-first* for all
-    `task_create` dispatches and stalled-task nudges during initial calibration
-    (recommended), or allow autonomous `todo` creation and cooldown-gated
-    checkpoints once standing (see [`agent-types.md`](agent-types.md) §9.3)?
-4.  **`plugins/pulse/` wiring & ownership:** Wire shared `plugins/pulse/` as an
-    OOP binary or an `imp` built-in (requires protected `imp/` sign-off), and
-    extend `plugins/pulse/` directly for flag caps, thread reconciliation, and
-    reaction logs vs. keeping `plugins/pulse/` minimal and placing those in a
-    thin `cos`-local plugin?
-5.  **Default background cadence & delivery target:** Once interactive briefs
-    are calibrated, start with opt-in scheduled rituals (e.g., weekday morning
-    brief + periodic deterministic hygiene sweep) or continuous `paced`
-    scanning, and deliver into a dedicated channel or `pulse`-tagged threads in
-    `main` (see [`agent-types.md`](agent-types.md) §9.2)?
-6.  **Preference schema & expiry:** Store inferred preferences as existing
-    `kind = "decision"` items tagged `provenance:inferred` (inheriting the
-    30-day `expires_at_ms` TTL until promoted to `provenance:owner-approved:`),
-    or introduce a dedicated `preference` kind with custom retention and
-    category-mute thresholds?
-7.  **Custom `[tool_policy]` defaults & `cron` `cmd` gating:** Should
-    `ToolPolicy::resolve_for_role` keep applying explicit custom `[tool_policy]`
-    tables verbatim, or default `require_one_way_confirmation = true` (and/or
-    reject omitted `max_door`)? And should `cron_trigger_upsert` with `cmd` be
-    split into a `OneWay` tool or disallowed when `run_shell_command` is denied?
-
-## 6. Non-Goals
-
--   Modifying `core/`, `imp/`, `plugins/`, `ui/`, or `agents/cos/AGENT.md` in
-    this documentation slice.
--   Duplicating generic `[agents.<id>]` / `[deploy.<name>]` rules from
-    [`agent-types.md`](agent-types.md) or prompt prose from
-    `agents/cos/AGENT.md`.
--   Autonomous outbound email, chat, calendar, or submit/merge/deploy writes
-    without explicit human confirmation.
--   Building a bespoke `cos` dashboard or a separate compiled `imp-cos` binary
-    before the interactive and scheduled daily loop proves value.
--   Multi-user shared `cos` (see [`swarm-and-pm.md`](swarm-and-pm.md) for the
-    multi-human collaboration backlog).
+-   No `core/` edits (no new `package.toml` slot, no `cos` symbols in `core/`,
+    no changes to `StoreEvent` or frozen Store primitives).
+-   No Turing-complete YAML/TOML/JSON workflow DSL, expression evaluator, or
+    regex engine inside `cos.toml`.
+-   No fourth 5-field cron parser and no second event broker or webhook daemon.
+-   No replacing `packages/flywheel`'s mechanical lanes or `packages/tasks`'s
+    Kanban DAG.
+-   No autonomous outbound email, chat, calendar edit, public comment, merge,
+    submit, or deploy without explicit human confirmation, and no shared
+    personal logins.
+-   No separate `imp-cos` daemon binary or default-on standing `[deploy.cos]`.
+-   No vendor-internal identifiers, hosts, or connectors in OSS `packages/cos`
+    or the `cos.toml` schema.

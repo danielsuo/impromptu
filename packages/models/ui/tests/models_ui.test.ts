@@ -6046,6 +6046,122 @@ describe('Instant Loads S5c: zero HTTP usage_events, single-flight GETs, peekPag
     sac.abort();
   });
 
+  it('skips agents/config table reads in HTTP and direct-store mode and filters non-actor nodes from qAgentNodes', async () => {
+    const client = mkClient(async (url) => {
+      if (url.startsWith('/api/quota/summary')) {
+        return { ok: true, default_model: 'alpha:m1', quota_profiles: [mkPool('alpha:p1', 'HTTP Pool')] };
+      }
+      if (url.startsWith('/api/models/catalog')) {
+        return { default_model: 'alpha:m1', models: [{ id: 'alpha:m1', provider: 'alpha', bucket_keys: ['alpha:p1'], available: true }] };
+      }
+      return { ok: true };
+    });
+    const nodeItems: Record<string, unknown>[] = [
+      { id: 'agent:lead', tags: ['actor', 'agent'], body: { model: 'alpha:m1', status: 'working' } },
+      { id: 'agent:legacy', tags: ['agent'], body: { model: 'alpha:m1', status: 'idle' } },
+      { id: 'worker-actor', tags: ['actor'], body: { model: 'alpha:m1', status: 'working' } },
+      { id: 'task-42', tags: ['agent', 'task'], body: { model: 'alpha:m1', status: 'working' } },
+      { id: 'goal-7', tags: ['actor', 'goal'], body: { model: 'alpha:m1', status: 'working' } },
+      { id: 'msg-9', tags: ['agent', 'message'], body: { model: 'alpha:m1', status: 'working' } },
+      { id: 'note-1', tags: ['agent'], body: { model: 'alpha:m1', status: 'working' } },
+      { id: 'human:alice', tags: ['actor', 'human'], body: { model: 'alpha:m1', status: 'working' } },
+      { id: 'agent:gone', tags: ['actor', 'agent'], deleted: true, body: { model: 'alpha:m1', status: 'working' } },
+    ];
+    const httpEnv = mkState();
+    const rowCalls: Array<[string, string]> = [];
+    const nodeQueries: Array<Record<string, unknown>> = [];
+    const httpState = {
+      ...httpEnv.state,
+      query: (spec: Record<string, unknown>) => {
+        nodeQueries.push(spec);
+        return signal({ items: nodeItems, completeness: 'complete' as const });
+      },
+      row: (table: string, pk: string) => {
+        rowCalls.push([table, pk]);
+        return signal(undefined);
+      },
+    };
+    const ac = new AbortController();
+    const reg = createWidgetRegistry({ state: httpState as never, theme: mkTheme(), allowFirstParty: true });
+    registerModelsWidgets(reg, {
+      now: () => NOW,
+      tickMs: 0,
+      signal: ac.signal,
+      client,
+      offlineCache: null,
+      getRouting: () => ({ default: 'alpha:m1', fallbacks: [] }),
+    });
+    const viewH = mkHost();
+    const mv = await reg.mount({ kind: 'models.quota', paneId: 'p-no-agents-tbl', root: viewH.root, signal: ac.signal });
+    await flush();
+
+    assert.deepEqual(httpEnv.queries.map((q) => q.table), [], 'HTTP mode must not query agents or other Store tables');
+    assert.deepEqual(rowCalls, [], 'HTTP mode must not read config row');
+    assert.equal(nodeQueries.length, 1);
+    assert.deepEqual(nodeQueries[0]?.['excludeTags'], ['task', 'goal', 'message', 'human']);
+    assert.equal(viewH.snap.models[0]?.activeAgents, 2, 'only agent:lead and worker-actor are active');
+    assert.equal(viewH.snap.models[0]?.assignedAgents, 3, 'only agent:lead, agent:legacy, and worker-actor are assigned');
+    mv.unmount();
+    ac.abort();
+
+    // Non-HTTP Store-only mode still reads seeded agents table & config row when not in direct-store mode.
+    const storeEnv = mkState({
+      tables: {
+        quota_profiles: [mkPool('alpha:p1', 'Store Pool')],
+        models: [{ id: 'alpha:m1', provider: 'alpha', bucket_keys: ['alpha:p1'], available: true }],
+        agents: [{ id: 'w-table', model: 'alpha:m1', status: 'working' }],
+      },
+    });
+    const storeRowCalls: Array<[string, string]> = [];
+    const storeState = {
+      ...storeEnv.state,
+      row: (table: string, pk: string) => {
+        storeRowCalls.push([table, pk]);
+        return signal(table === 'config' ? { default: 'alpha:m1' } : undefined);
+      },
+    };
+    const sac = new AbortController();
+    const sreg = createWidgetRegistry({ state: storeState as never, theme: mkTheme(), allowFirstParty: true });
+    registerModelsWidgets(sreg, { now: () => NOW, tickMs: 0, signal: sac.signal });
+    const sView = mkHost();
+    const smv = await sreg.mount({ kind: 'models.quota', paneId: 'p-store-agents-tbl', root: sView.root, signal: sac.signal });
+    await flush();
+    assert.ok(storeEnv.queries.some((q) => q.table === 'agents'));
+    assert.deepEqual(storeRowCalls, [['config', 'models']]);
+    assert.equal(sView.snap.models[0]?.activeAgents, 1);
+    assert.equal(sView.snap.defaultModel, 'alpha:m1');
+    smv.unmount();
+    sac.abort();
+
+    // Direct-store mode (even without an HTTP client) skips unregistered agents/config reads.
+    const dsEnv = mkState();
+    const dsRowCalls: Array<[string, string]> = [];
+    const dsState = {
+      ...dsEnv.state,
+      row: (table: string, pk: string) => {
+        dsRowCalls.push([table, pk]);
+        return signal(undefined);
+      },
+    };
+    (globalThis as Record<string, unknown>)['__impDirectStoreConfig'] = {
+      stores: [{ id: 'default', url: '/stores/default' }],
+    };
+    try {
+      const dac = new AbortController();
+      const dreg = createWidgetRegistry({ state: dsState as never, theme: mkTheme(), allowFirstParty: true });
+      registerModelsWidgets(dreg, { now: () => NOW, tickMs: 0, signal: dac.signal });
+      const dView = mkHost();
+      const dmv = await dreg.mount({ kind: 'models.quota', paneId: 'p-ds-no-agents', root: dView.root, signal: dac.signal });
+      await flush();
+      assert.equal(dsEnv.queries.some((q) => q.table === 'agents' || q.table === 'config'), false);
+      assert.deepEqual(dsRowCalls, []);
+      dmv.unmount();
+      dac.abort();
+    } finally {
+      delete (globalThis as Record<string, unknown>)['__impDirectStoreConfig'];
+    }
+  });
+
   it('coalesces concurrent transport GETs with ref-counted abort safety and bypasses stale in-flight on POST /api/models/refresh', async () => {
     const reqs: Array<{ url: string; method: string; signal: AbortSignal | undefined; d: ReturnType<typeof mkDeferred<unknown>> }> = [];
     const client = mkClient((url, init) => {

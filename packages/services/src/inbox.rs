@@ -67,6 +67,8 @@ pub const INBOX_SUBJECT_NODE_KINDS: &[&str] = &[
     "branch",
     "request",
     "plugin",
+    "cos.draft",
+    "cos.loop_run",
 ];
 
 const DEFAULT_INBOX_CATCHUP_INTERVAL: Duration = Duration::from_millis(500);

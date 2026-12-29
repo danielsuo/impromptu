@@ -114,7 +114,7 @@ await reg.mount({
   paneId: 'pane:runtimes',
   root: document.getElementById('app'),
   signal: ac.signal,
-  params: {},
+  params: { view: 'runtimes', store: 'default', selfId: 'human:owner' },
   manifest: agentsPlugin.AGENTS_RUNTIMES_CAPABILITIES,
 });
 window.__agentsMounted = true;

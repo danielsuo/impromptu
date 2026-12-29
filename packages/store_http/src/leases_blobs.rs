@@ -172,11 +172,17 @@ async fn read_visible_node(
 ) -> Result<Option<Node>, ApiError> {
     let policy = auth.session.read_policy();
     let backend = Arc::clone(state.store.backend());
+    let scoped_store = auth.scoped_store.clone();
     run_blocking(move || {
-        match backend
-            .read(StoreRead::Node { id })
-            .map_err(ApiError::bad_request)?
-        {
+        let read_res = match scoped_store.as_ref() {
+            Some(scoped) => scoped
+                .read(StoreRead::Node { id })
+                .map_err(|e| crate::scopes::map_scoped_store_err(scoped, e))?,
+            None => backend
+                .read(StoreRead::Node { id })
+                .map_err(ApiError::bad_request)?,
+        };
+        match read_res {
             StoreReadResult::Node(Some(node)) if !node.deleted => {
                 let visible = policy
                     .is_node_visible_for_backend(backend.as_ref(), &node)

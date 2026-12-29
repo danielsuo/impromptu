@@ -2704,7 +2704,8 @@ fn apply_op(
             };
             sync_node_tag_index_tx(tx, &n.id, &n.tags, event_actor, now)
                 .map_err(csq("sync node_tag_index"))?;
-            let pl = node_put_event_payload(&n.id, &n.tags, &n.owner, n.version, &n.body);
+            let mut pl = node_put_event_payload(&n.id, &n.tags, &n.owner, n.version, &n.body);
+            crate::policy::stamp_event_payload_scope(&mut pl, &n.id, &n.tags);
             stamp(NodePut.as_str(), event_actor, &n.id, &pl, r)?;
             r.nodes.push(n);
         }
@@ -2776,7 +2777,8 @@ fn apply_op(
             } else {
                 raw_actor
             };
-            let pl = node_put_event_payload(&n.id, &n.tags, &n.owner, n.version, &n.body);
+            let mut pl = node_put_event_payload(&n.id, &n.tags, &n.owner, n.version, &n.body);
+            crate::policy::stamp_event_payload_scope(&mut pl, &n.id, &n.tags);
             stamp(NodePut.as_str(), event_actor, &n.id, &pl, r)?;
             r.nodes.push(n);
         }
@@ -2799,7 +2801,8 @@ fn apply_op(
                 })?;
                 tx.execute("DELETE FROM node_tag_index WHERE node_id=?1", params![id])
                     .map_err(csq("del node_tag_index"))?;
-                let pl = node_deleted_payload(id, None, &tags, &owner, &body);
+                let mut pl = node_deleted_payload(id, None, &tags, &owner, &body);
+                crate::policy::stamp_event_payload_scope(&mut pl, id, &tags);
                 stamp(NodeDeleted.as_str(), actor.trim(), id, &pl, r)?;
             }
         }
@@ -2847,7 +2850,8 @@ fn apply_op(
                     }
                 }
                 let node = Node { tags: merged, version: next_ver, updated_at: now, ..cur };
-                let pl = node_tags_event_payload(&node.id, &added, &node.tags, node.version);
+                let mut pl = node_tags_event_payload(&node.id, &added, &node.tags, node.version);
+                crate::policy::stamp_event_payload_scope(&mut pl, &node.id, &node.tags);
                 stamp(NodeTagsAdded.as_str(), actor, &node.id, &pl, r)?;
                 r.nodes.push(node);
             }
@@ -2895,7 +2899,8 @@ fn apply_op(
                     }
                 }
                 let node = Node { tags: kept, version: next_ver, updated_at: now, ..cur };
-                let pl = node_tags_event_payload(&node.id, &removed, &node.tags, node.version);
+                let mut pl = node_tags_event_payload(&node.id, &removed, &node.tags, node.version);
+                crate::policy::stamp_event_payload_scope(&mut pl, &node.id, &node.tags);
                 stamp(NodeTagsRemoved.as_str(), actor, &node.id, &pl, r)?;
                 r.nodes.push(node);
             }
@@ -2915,7 +2920,18 @@ fn apply_op(
                     row_to_edge,
                 )
                 .map_err(csq("get edge"))?;
-            let pl = edge_event_payload(&e.src, &e.dst, &e.kind);
+            let mut pl = edge_event_payload(&e.src, &e.dst, &e.kind);
+            let raw_src_tags: Option<String> = tx
+                .query_row("SELECT tags FROM nodes WHERE id=?1", params![&e.src], |row| row.get(0))
+                .optional()
+                .map_err(csq("get edge src tags"))?;
+            let src_tags: Vec<String> = match raw_src_tags {
+                Some(rt) => serde_json::from_str(&rt).map_err(|err| {
+                    CommitError::Backend(format!("decode edge src '{}' tags: {err}", e.src))
+                })?,
+                None => Vec::new(),
+            };
+            crate::policy::stamp_event_payload_scope(&mut pl, &e.src, &src_tags);
             stamp(EdgePut.as_str(), actor.trim(), &d, &pl, r)?;
             r.edges.push(e);
         }
@@ -2930,7 +2946,18 @@ fn apply_op(
                 .map_err(csq("del edge"))?
                 > 0
             {
-                let pl = edge_event_payload(s, &d, &k);
+                let mut pl = edge_event_payload(s, &d, &k);
+                let raw_src_tags: Option<String> = tx
+                    .query_row("SELECT tags FROM nodes WHERE id=?1", params![s], |row| row.get(0))
+                    .optional()
+                    .map_err(csq("get edge src tags"))?;
+                let src_tags: Vec<String> = match raw_src_tags {
+                    Some(rt) => serde_json::from_str(&rt).map_err(|err| {
+                        CommitError::Backend(format!("decode edge src '{s}' tags: {err}"))
+                    })?,
+                    None => Vec::new(),
+                };
+                crate::policy::stamp_event_payload_scope(&mut pl, s, &src_tags);
                 stamp(EdgeDeleted.as_str(), actor.trim(), &d, &pl, r)?;
             }
         }
@@ -2954,11 +2981,34 @@ fn apply_op(
             let spec = resolve_existing_noncore_table_spec(tx, tables, table, &mut introspected)?;
             let pk = spec.validate_pk(pk.clone()).map_err(CommitError::Validation)?;
             let sv = sql_val_to_sv(&pk).map_err(CommitError::Validation)?;
+            let deleted_scope = if !silent
+                && spec
+                    .find_col(crate::policy::SCOPE_ID_FIELD)
+                    .is_some_and(|c| c.ty == crate::orm::ColType::Text)
+            {
+                let scope_sql = format!(
+                    "SELECT {} FROM {} WHERE {}=?1",
+                    crate::policy::SCOPE_ID_FIELD,
+                    spec.name,
+                    spec.primary_key
+                );
+                match tx
+                    .query_row(&scope_sql, params![&sv], |row| row.get::<_, Sv>(0))
+                    .optional()
+                    .map_err(csq("get table_delete scope_id"))?
+                {
+                    Some(Sv::Text(s)) => Some(crate::orm::SqlVal::Text(s)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             let sql = format!("DELETE FROM {} WHERE {}=?1", spec.name, spec.primary_key);
             if tx.execute(&sql, params![sv]).map_err(csq("table_delete"))? > 0 {
                 r.deleted_rows.push(DeletedRowRef { table: spec.name.clone(), pk: pk.clone() });
                 if !silent {
-                    let pl = table_event_payload(&spec.name, &pk, None, None);
+                    let mut pl = table_event_payload(&spec.name, &pk, None, None);
+                    crate::policy::stamp_table_event_payload_scope(&mut pl, deleted_scope.as_ref());
                     let target = table_event_target(&spec.name, &pk);
                     stamp(TableDeleted.as_str(), actor.trim(), &target, &pl, r)?;
                 }

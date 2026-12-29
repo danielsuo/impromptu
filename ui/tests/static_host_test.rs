@@ -8,9 +8,9 @@ use axum::routing::{any, get};
 use axum::Router;
 use impromptu_ui::settings::IpCidr;
 use impromptu_ui::static_host::{
-    FrameRateLimitConfig, StaticUiConfig, StaticUiHost, StaticUiHostError, StoreEndpoint,
-    FRAME_NONCE_PLACEHOLDER, MAX_FRAME_HTML_BYTES, STATIC_UI_MIN_PROTOCOL_VERSION,
-    STATIC_UI_PROTOCOL_VERSION,
+    build_static_shell_html, FrameRateLimitConfig, StaticUiConfig, StaticUiHost,
+    StaticUiHostError, StoreEndpoint, FRAME_NONCE_PLACEHOLDER, MAX_FRAME_HTML_BYTES,
+    STATIC_UI_MIN_PROTOCOL_VERSION, STATIC_UI_PROTOCOL_VERSION,
 };
 use reqwest::redirect::Policy;
 use reqwest::{Client, Url};
@@ -2809,6 +2809,1123 @@ async fn static_host_overlay_rewrites_shell_meta_preserves_frame_excluded_and_40
             client.get(format!("{origin}{path}")).send().await.unwrap().status(),
             StatusCode::NOT_FOUND,
             "expected strict 404 for symlinked {path}"
+        );
+    }
+}
+
+fn sha256_csp_hash(content: &str) -> String {
+    impromptu_ui::asset_pack::csp_sha256_source(content)
+}
+
+fn extract_importmap_json(html: &str) -> Option<&str> {
+    let start_tag = "<script type=\"importmap\">";
+    let start = html.find(start_tag)? + start_tag.len();
+    let end = html[start..].find("</script>")? + start;
+    Some(&html[start..end])
+}
+
+fn sample_sw_js() -> &'static [u8] {
+    b"const e=s=>s.startsWith('__IMP'+'_')&&s.endsWith('__')?'':s;\n\
+export const SW_BUILD_VERSION = e('__IMP_UI_VERSION__'), SW_ASSET_MANIFEST_HASH = e('__IMP_ASSET_MANIFEST_HASH__');\n\
+const cfg = { instanceId: e('__IMP_INSTANCE_ID__'), basePath: e('__IMP_BASE_PATH__'), hotReload: e('__IMP_HOT_RELOAD__') === '1' };\n"
+}
+
+fn seed_ui_css_assets(
+    mut builder: impromptu_ui::static_host::StaticUiHostBuilder,
+    hash: &str,
+) -> impromptu_ui::static_host::StaticUiHostBuilder {
+    let entries: &[(&str, &[u8])] = &[
+        ("ui/theme.css", b":root { --imp-surface-1: #282c34; }\n"),
+        ("ui/theme/themes/warm-paper.css", b"[data-theme='warm-paper'] { --imp-bg: #f7f3ed; }\n"),
+        ("ui/theme/themes/terminal.css", b"[data-theme='terminal'] { --imp-bg: #0c1110; }\n"),
+        ("ui/theme/themes/terminal-one-dark.css", b"[data-theme='terminal-one-dark'] { --imp-bg: #282c34; }\n"),
+        ("ui/boot.css", b"body { margin: 0; }\n"),
+        ("ui/components/button.css", b".imp-btn { display: inline-flex; }\n"),
+        ("ui/components/callout.css", b".imp-callout { padding: 8px; }\n"),
+        ("ui/components/canvas_annotator.css", b".imp-annotator-lazy { display: block; }\n"),
+        ("ui/theme/index.js", b"export const theme = 'ok';\n"),
+        ("ui/shell_boot.js", b"export const boot = true;\n"),
+    ];
+    for &(rel, bytes) in entries {
+        builder = builder
+            .embedded_asset(format!("assets/{hash}/{rel}"), Bytes::from_static(bytes))
+            .embedded_asset(format!("assets/{rel}"), Bytes::from_static(bytes));
+    }
+    builder
+}
+
+#[tokio::test]
+async fn static_shell_enrichment_serves_importmap_csp_bundles_sw_and_full_manifest() {
+    let hash = "7952e520bfe03d24".to_string();
+    let ver = "7952e520bfe03d24".to_string();
+    let extra_hash = "'sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='";
+
+    // Minimal legacy 714B-style static shell (mirrors protected `imp/src/ui_bridge.rs`) +
+    // exact 96-byte iconless manifest stub + placeholder-bearing `sw.js`.
+    let legacy_shell = format!(
+        "<!doctype html>\n\
+<html lang=\"en\" data-theme=\"terminal-one-dark\" data-scheme=\"dark\">\n\
+<head>\n\
+  <meta charset=\"utf-8\">\n\
+  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content\">\n\
+  <meta name=\"imp-asset-manifest\" content=\"{hash}\">\n\
+  <meta name=\"imp-static-shell\" content=\"1\">\n\
+  <title>Impromptu</title>\n\
+  <link rel=\"stylesheet\" href=\"/assets/{hash}/ui/theme.css\">\n\
+  <link rel=\"stylesheet\" href=\"/assets/{hash}/ui/boot.css\">\n\
+  <link rel=\"manifest\" href=\"/manifest.webmanifest\">\n\
+</head>\n\
+<body>\n\
+  <div id=\"imp-root\" data-imp-static-ui=\"1\"></div>\n\
+  <script type=\"module\" src=\"/assets/{hash}/ui/shell_boot.js\"></script>\n\
+</body>\n\
+</html>\n"
+    );
+    let legacy_stub_manifest =
+        br#"{"name":"Impromptu","short_name":"Impromptu","start_url":"/","display":"standalone","scope":"/"}"#;
+
+    let builder = StaticUiHost::builder(StaticUiConfig {
+        base_path: "/imp".into(),
+        ui_version: ver.clone(),
+        asset_manifest_hash: hash.clone(),
+        allowed_store_origins: vec!["https://store.example.com".into()],
+        shell_script_hashes: vec![extra_hash.into()],
+        ..StaticUiConfig::default()
+    })
+    .embedded_asset("index.html", Bytes::from(legacy_shell.clone()))
+    .embedded_asset("shell.html", Bytes::from(legacy_shell))
+    .embedded_asset("sw.js", Bytes::from_static(sample_sw_js()))
+    .embedded_asset("manifest.webmanifest", Bytes::from_static(legacy_stub_manifest));
+    let host = seed_ui_css_assets(builder, &hash).build().expect("build host");
+    let srv = spawn_router(host.router()).await;
+    let client = http_client();
+
+    for path in ["/imp/", "/imp/index.html", "/imp/shell.html", "/imp/tasks"] {
+        let resp = client.get(format!("http://{}{path}", srv.addr)).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        let csp = resp.headers()["content-security-policy"].to_str().unwrap().to_string();
+        let etag = resp.headers()["etag"].to_str().unwrap().to_string();
+        assert!(csp.contains(extra_hash), "must preserve configured shell_script_hashes: {csp}");
+        assert!(
+            csp.contains("connect-src 'self' https://store.example.com;"),
+            "must preserve allowed_store_origins: {csp}"
+        );
+        assert!(!csp.contains("unsafe-inline") && !csp.contains("unsafe-eval"), "{csp}");
+
+        let body = resp.text().await.unwrap();
+        assert!(body.contains("data-imp-static-ui=\"1\""), "{path}: {body}");
+        assert!(!body.contains("imp-instance-id"), "{path} must not emit imp-instance-id: {body}");
+        assert!(body.contains("<meta name=\"imp-base-path\" content=\"/imp\">"), "{body}");
+        assert!(
+            body.contains(&format!("<meta name=\"imp-ui-build-id\" content=\"{ver}\">")),
+            "{body}"
+        );
+        assert!(
+            body.contains(&format!("<meta name=\"imp-asset-manifest\" content=\"{hash}\">")),
+            "{body}"
+        );
+        assert!(body.contains("/imp/icon-192.png"), "missing PWA icon link: {body}");
+        assert!(body.contains("name=\"theme-color\""), "missing theme-color meta: {body}");
+        assert!(
+            body.contains(&format!(
+                "<link rel=\"stylesheet\" href=\"/imp/assets/{hash}/ui/bundle.css\" data-imp-ui-bundle=\"1\">"
+            )),
+            "missing data-imp-ui-bundle link: {body}"
+        );
+        assert_eq!(body.matches("<script type=\"importmap\">").count(), 1, "{body}");
+        let im_json = extract_importmap_json(&body).expect("importmap script");
+        let im_val: Value = serde_json::from_str(im_json).expect("valid importmap JSON");
+        assert_eq!(
+            im_val["imports"]["@imp/theme"],
+            format!("/imp/assets/{hash}/ui/theme/index.js")
+        );
+        assert_eq!(im_val["imports"]["@imp/core/"], format!("/imp/assets/{hash}/ui/core/"));
+        assert_eq!(
+            im_val["imports"]["@imp/components/"],
+            format!("/imp/assets/{hash}/ui/components/")
+        );
+        let expected_im_hash = sha256_csp_hash(im_json);
+        assert!(
+            csp.contains(&expected_im_hash),
+            "CSP missing exact importmap hash {expected_im_hash}: {csp}"
+        );
+
+        // ETag / 304 must match the enriched bytes (not the raw 714B HTML).
+        let r304 = client
+            .get(format!("http://{}{path}", srv.addr))
+            .header("if-none-match", &etag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r304.status(), StatusCode::NOT_MODIFIED, "{path}");
+        assert_eq!(r304.headers()["etag"], etag.as_str());
+        assert!(
+            r304.headers()["content-security-policy"]
+                .to_str()
+                .unwrap()
+                .contains(&expected_im_hash)
+        );
+        assert!(r304.bytes().await.unwrap().is_empty());
+    }
+
+    // Both synthesized CSS bundles must serve 200 with immutable Sandboxed CORS/MIME headers + 304.
+    for (rel, must_contain, must_omit) in [
+        ("ui/bundle.css", ".imp-btn", ".imp-callout"),
+        ("ui/components-extra.css", ".imp-callout", ".imp-annotator-lazy"),
+    ] {
+        let url = format!("http://{}/imp/assets/{hash}/{rel}", srv.addr);
+        let r = client.get(&url).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{rel}");
+        assert_eq!(r.headers()["content-type"], "text/css; charset=utf-8");
+        assert_eq!(r.headers()["cache-control"], "public, max-age=31536000, immutable");
+        assert_eq!(r.headers()["content-security-policy"], "default-src 'none'; sandbox");
+        assert_eq!(r.headers()["access-control-allow-origin"], "*");
+        assert_eq!(r.headers()["cross-origin-resource-policy"], "cross-origin");
+        let etag = r.headers()["etag"].to_str().unwrap().to_string();
+        let css = r.text().await.unwrap();
+        assert!(css.contains(must_contain), "{rel} missing {must_contain}: {css}");
+        assert!(!css.contains(must_omit), "{rel} unexpectedly included {must_omit}: {css}");
+        assert!(!css.contains(".imp-annotator-lazy"), "{rel} leaked lazy CSS: {css}");
+        let r304 = client.get(&url).header("if-none-match", &etag).send().await.unwrap();
+        assert_eq!(r304.status(), StatusCode::NOT_MODIFIED, "{rel}");
+        let opt = client.request(Method::OPTIONS, &url).send().await.unwrap();
+        assert_eq!(opt.status(), StatusCode::NO_CONTENT, "OPTIONS {rel}");
+    }
+    // Wrong manifest hash must 404.
+    let stale_bundle = client
+        .get(format!("http://{}/imp/assets/0000000000000000/ui/bundle.css", srv.addr))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_bundle.status(), StatusCode::NOT_FOUND);
+
+    // `/sw.js` must substitute all `__IMP_*__` placeholders and compute ETag/304 on substituted bytes.
+    let sw_url = format!("http://{}/imp/sw.js", srv.addr);
+    let sw_resp = client.get(&sw_url).send().await.unwrap();
+    assert_eq!(sw_resp.status(), StatusCode::OK);
+    assert_eq!(sw_resp.headers()["service-worker-allowed"], "/imp/");
+    let sw_etag = sw_resp.headers()["etag"].to_str().unwrap().to_string();
+    let sw_body = sw_resp.text().await.unwrap();
+    for placeholder in [
+        "__IMP_UI_VERSION__",
+        "__IMP_ASSET_MANIFEST_HASH__",
+        "__IMP_INSTANCE_ID__",
+        "__IMP_BASE_PATH__",
+        "__IMP_HOT_RELOAD__",
+    ] {
+        assert!(!sw_body.contains(placeholder), "unsubstituted {placeholder} in /sw.js");
+    }
+    assert!(sw_body.contains(&format!("'{ver}'")), "missing ui_version in /sw.js");
+    assert!(sw_body.contains(&format!("'{hash}'")), "missing asset_manifest_hash in /sw.js");
+    assert!(sw_body.contains("'/imp'"), "missing base_path in /sw.js");
+    let sw_304 = client.get(&sw_url).header("if-none-match", &sw_etag).send().await.unwrap();
+    assert_eq!(sw_304.status(), StatusCode::NOT_MODIFIED);
+
+    // Exact 96-byte iconless stub manifest upgrades to full DEFAULT_MANIFEST_BYTES with base_path rewriting.
+    let mf_resp = client
+        .get(format!("http://{}/imp/manifest.webmanifest", srv.addr))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mf_resp.status(), StatusCode::OK);
+    let mf_json: Value = mf_resp.json().await.unwrap();
+    assert_eq!(mf_json["start_url"], "/imp/");
+    assert_eq!(mf_json["scope"], "/imp/");
+    let icons = mf_json["icons"].as_array().expect("upgraded manifest must include icons[]");
+    assert!(icons.len() >= 4, "expected full icon set: {mf_json}");
+    assert!(icons.iter().all(|i| i["src"].as_str().is_some_and(|s| s.starts_with("/imp/"))));
+}
+
+#[tokio::test]
+async fn static_shell_respects_custom_html_unsafe_css_fallback_and_dist_shell_html() {
+    let hash = "1122334455667788";
+    // 1. Unsafe CSS (`@import` / relative `url(...)`) must cause bundle.css & components-extra.css to 404
+    //    and prevent emitting `data-imp-ui-bundle="1"` in enriched shell HTML.
+    let legacy_shell = format!(
+        "<!doctype html><html><head>\
+         <meta name=\"imp-asset-manifest\" content=\"{hash}\">\
+         <meta name=\"imp-static-shell\" content=\"1\">\
+         <link rel=\"stylesheet\" href=\"/assets/{hash}/ui/theme.css\">\
+         <link rel=\"stylesheet\" href=\"/assets/{hash}/ui/boot.css\">\
+         </head><body><div id=\"imp-root\" data-imp-static-ui=\"1\"></div>\
+         <script type=\"module\" src=\"/assets/{hash}/ui/shell_boot.js\"></script></body></html>"
+    );
+    let host_unsafe = StaticUiHost::builder(StaticUiConfig {
+        ui_version: "ver-unsafe".into(),
+        asset_manifest_hash: hash.into(),
+        ..StaticUiConfig::default()
+    })
+    .embedded_asset("index.html", Bytes::from(legacy_shell))
+    .embedded_asset(
+        format!("assets/{hash}/ui/theme.css"),
+        Bytes::from_static(b"@import url('./other.css'); :root{}\n"),
+    )
+    .embedded_asset(
+        format!("assets/{hash}/ui/boot.css"),
+        Bytes::from_static(b"body{margin:0}\n"),
+    )
+    .embedded_asset(
+        format!("assets/{hash}/ui/components/callout.css"),
+        Bytes::from_static(b".c{background:url('./bg.png')}\n"),
+    )
+    .build()
+    .expect("build unsafe css host");
+    let srv_unsafe = spawn_router(host_unsafe.router()).await;
+    let client = http_client();
+
+    let idx = client.get(format!("http://{}/", srv_unsafe.addr)).send().await.unwrap();
+    assert_eq!(idx.status(), StatusCode::OK);
+    let idx_html = idx.text().await.unwrap();
+    assert!(!idx_html.contains("data-imp-ui-bundle=\"1\""), "must not link broken bundle: {idx_html}");
+    assert!(idx_html.contains(&format!("/assets/{hash}/ui/theme.css")), "{idx_html}");
+    assert!(extract_importmap_json(&idx_html).is_some(), "{idx_html}");
+    assert_eq!(
+        client
+            .get(format!("http://{}/assets/{hash}/ui/bundle.css", srv_unsafe.addr))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        client
+            .get(format!("http://{}/assets/{hash}/ui/components-extra.css", srv_unsafe.addr))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // 2. Non-static-shell HTML with an untrusted inline `<script>` must NEVER be modified or auto-hashed.
+    let untrusted_html = "<!doctype html><html><head><title>Custom</title></head><body><script>alert(1)</script></body></html>";
+    // 3. Pre-built `ui/dist/shell.html`-style document already carrying `<script type="importmap">` must not be double-injected.
+    let prebuilt_importmap = format!(
+        "{{\"imports\":{{\"@imp/theme\":\"./assets/{hash}/ui/theme/index.js\",\"@imp/core/\":\"./assets/{hash}/ui/core/\",\"@imp/components/\":\"./assets/{hash}/ui/components/\"}}}}"
+    );
+    let dist_shell_fixture = format!(
+        "<!doctype html><html lang=\"en\"><head>\
+         <meta charset=\"utf-8\">\
+         <meta name=\"imp-asset-manifest\" content=\"{hash}\">\
+         <meta name=\"imp-static-shell\" content=\"1\">\
+         <script type=\"importmap\">{prebuilt_importmap}</script>\
+         <link rel=\"stylesheet\" href=\"./assets/{hash}/ui/bundle.css\" data-imp-ui-bundle=\"1\">\
+         </head><body><div id=\"imp-root\" data-imp-shell=\"mvp\"></div></body></html>"
+    );
+    let host_custom = seed_ui_css_assets(
+        StaticUiHost::builder(StaticUiConfig {
+            ui_version: "ver-custom".into(),
+            asset_manifest_hash: hash.into(),
+            ..StaticUiConfig::default()
+        })
+        .embedded_asset("index.html", untrusted_html)
+        .embedded_asset("shell.html", Bytes::from(dist_shell_fixture.clone())),
+        hash,
+    )
+    .build()
+    .expect("build custom host");
+    let srv_custom = spawn_router(host_custom.router()).await;
+
+    let r_custom = client.get(format!("http://{}/", srv_custom.addr)).send().await.unwrap();
+    assert_eq!(r_custom.status(), StatusCode::OK);
+    let csp_custom = r_custom.headers()["content-security-policy"].to_str().unwrap().to_string();
+    assert!(!csp_custom.contains(&sha256_csp_hash("alert(1)")), "must not hash untrusted script");
+    assert_eq!(r_custom.text().await.unwrap(), untrusted_html);
+
+    let r_dist = client.get(format!("http://{}/shell.html", srv_custom.addr)).send().await.unwrap();
+    assert_eq!(r_dist.status(), StatusCode::OK);
+    let dist_csp = r_dist.headers()["content-security-policy"].to_str().unwrap().to_string();
+    let dist_html = r_dist.text().await.unwrap();
+    assert_eq!(
+        dist_html.matches("<script type=\"importmap\">").count(),
+        1,
+        "must not double-inject importmap into prebuilt shell.html"
+    );
+    assert_eq!(dist_html, dist_shell_fixture);
+    assert!(
+        dist_csp.contains(&sha256_csp_hash(&prebuilt_importmap)),
+        "canonical relative importmap in dist shell.html must match CSP hash: {dist_csp}"
+    );
+
+    // 4. `build_static_shell_html` + disk `ui_dir` CSS bundling + placeholder-free custom `sw.js` & custom manifest.
+    let ui_dir = tempfile::tempdir().unwrap();
+    let dh = "abcdef0123456789";
+    std::fs::create_dir_all(ui_dir.path().join("dist")).unwrap();
+    std::fs::create_dir_all(ui_dir.path().join("components")).unwrap();
+    let theme_bytes = b":root { --imp-disk: 1; }\n";
+    let callout_bytes = b".imp-disk-callout { opacity: 1; }\n";
+    std::fs::write(ui_dir.path().join("dist/theme.css"), theme_bytes).unwrap();
+    std::fs::write(ui_dir.path().join("components/callout.css"), callout_bytes).unwrap();
+    let disk_mf = serde_json::json!({
+        "schema_version": 1,
+        "asset_manifest_hash": dh,
+        "ui_version": dh,
+        "theme_bootstrap": "",
+        "assets": {
+            "ui/theme.css": {
+                "sha256": "0".repeat(64), "sha16": "0".repeat(16),
+                "bytes": theme_bytes.len(), "gzip_bytes": theme_bytes.len(),
+                "mime": "text/css; charset=utf-8"
+            },
+            "ui/components/callout.css": {
+                "sha256": "1".repeat(64), "sha16": "1".repeat(16),
+                "bytes": callout_bytes.len(), "gzip_bytes": callout_bytes.len(),
+                "mime": "text/css; charset=utf-8"
+            }
+        }
+    });
+    std::fs::write(ui_dir.path().join("dist/asset_manifest.json"), disk_mf.to_string()).unwrap();
+    let custom_sw = "self.addEventListener('fetch', () => {});\n";
+    let custom_mf = "{\"name\":\"Impromptu\"}";
+    let canon_shell =
+        impromptu_ui::static_host::build_static_shell_html(dh, dh, true, "");
+    let host_disk = StaticUiHost::builder(StaticUiConfig {
+        ui_dir: Some(ui_dir.path().to_path_buf()),
+        ui_version: dh.into(),
+        asset_manifest_hash: dh.into(),
+        ..StaticUiConfig::default()
+    })
+    .embedded_asset("index.html", Bytes::from(canon_shell))
+    .embedded_asset("sw.js", custom_sw)
+    .embedded_asset("manifest.webmanifest", custom_mf)
+    .build()
+    .expect("build disk host");
+    let srv_disk = spawn_router(host_disk.router()).await;
+
+    let r_disk_idx = client.get(format!("http://{}/", srv_disk.addr)).send().await.unwrap();
+    assert_eq!(r_disk_idx.status(), StatusCode::OK);
+    let disk_csp = r_disk_idx.headers()["content-security-policy"].to_str().unwrap().to_string();
+    let disk_html = r_disk_idx.text().await.unwrap();
+    assert!(disk_html.contains("data-imp-ui-bundle=\"1\""), "{disk_html}");
+    assert!(disk_html.contains("data-imp-static-ui=\"1\""), "{disk_html}");
+    assert!(!disk_html.contains("imp-instance-id"), "{disk_html}");
+    let disk_im = extract_importmap_json(&disk_html).expect("disk importmap");
+    assert!(disk_csp.contains(&sha256_csp_hash(disk_im)), "{disk_csp}");
+
+    let r_disk_bundle = client
+        .get(format!("http://{}/assets/{dh}/ui/bundle.css", srv_disk.addr))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_disk_bundle.status(), StatusCode::OK);
+    assert!(r_disk_bundle.text().await.unwrap().contains("--imp-disk:1"));
+
+    let r_disk_extra = client
+        .get(format!("http://{}/assets/{dh}/ui/components-extra.css", srv_disk.addr))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_disk_extra.status(), StatusCode::OK);
+    assert!(r_disk_extra.text().await.unwrap().contains(".imp-disk-callout"));
+
+    // Placeholder-free custom sw.js and non-stub custom manifest remain byte-for-byte intact.
+    assert_eq!(
+        client.get(format!("http://{}/sw.js", srv_disk.addr)).send().await.unwrap().text().await.unwrap(),
+        custom_sw
+    );
+    assert_eq!(
+        client
+            .get(format!("http://{}/manifest.webmanifest", srv_disk.addr))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+        custom_mf
+    );
+
+    // Non-canonical importmap inside a static shell must NOT be auto-hashed into CSP.
+    let rogue_im = "{\"imports\":{\"@imp/theme\":\"https://evil.example/x.js\"}}";
+    let rogue_shell = format!(
+        "<!doctype html><html><head><meta name=\"imp-static-shell\" content=\"1\">\
+         <script type=\"importmap\">{rogue_im}</script></head><body></body></html>"
+    );
+    let host_rogue = StaticUiHost::builder(StaticUiConfig {
+        ui_version: "v1".into(),
+        asset_manifest_hash: dh.into(),
+        ..StaticUiConfig::default()
+    })
+    .embedded_asset("index.html", Bytes::from(rogue_shell))
+    .build()
+    .expect("build rogue host");
+    let srv_rogue = spawn_router(host_rogue.router()).await;
+    let r_rogue = client.get(format!("http://{}/", srv_rogue.addr)).send().await.unwrap();
+    let rogue_csp = r_rogue.headers()["content-security-policy"].to_str().unwrap().to_string();
+    assert!(!rogue_csp.contains(&sha256_csp_hash(rogue_im)), "must never hash rogue importmap: {rogue_csp}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn static_shell_overlay_updates_importmap_csp_etag_bundles_and_sw() {
+    let tmp = tempfile::tempdir().unwrap();
+    let overlay_link = tmp.path().join("ui-assets");
+    let atomic_swap = |target: &std::path::Path| {
+        let stage = tmp.path().join("ui-assets.next");
+        let _ = std::fs::remove_file(&stage);
+        std::os::unix::fs::symlink(target, &stage).unwrap();
+        std::fs::rename(&stage, &overlay_link).unwrap();
+    };
+
+    let base_hash = "7952e520bfe03d24".to_string();
+    let base_ver = "basever000000001".to_string();
+    let shell_html = format!(
+        "<!doctype html>\n\
+<html lang=\"en\" data-theme=\"terminal-one-dark\" data-scheme=\"dark\">\n\
+<head>\n\
+  <meta charset=\"utf-8\">\n\
+  <meta name=\"imp-asset-manifest\" content=\"{base_hash}\">\n\
+  <meta name=\"imp-static-shell\" content=\"1\">\n\
+  <title>Impromptu</title>\n\
+  <link rel=\"stylesheet\" href=\"/assets/{base_hash}/ui/theme.css\">\n\
+  <link rel=\"stylesheet\" href=\"/assets/{base_hash}/ui/boot.css\">\n\
+</head>\n\
+<body>\n\
+  <div id=\"imp-root\" data-imp-static-ui=\"1\"></div>\n\
+  <script type=\"module\" src=\"/assets/{base_hash}/ui/shell_boot.js\"></script>\n\
+</body>\n\
+</html>\n"
+    );
+
+    let builder = StaticUiHost::builder(StaticUiConfig {
+        ui_version: base_ver.clone(),
+        asset_manifest_hash: base_hash.clone(),
+        ui_assets_root: Some(overlay_link.clone()),
+        ..StaticUiConfig::default()
+    })
+    .embedded_asset("index.html", Bytes::from(shell_html.clone()))
+    .embedded_asset("shell.html", Bytes::from(shell_html))
+    .embedded_asset("sw.js", Bytes::from_static(sample_sw_js()));
+    let host = seed_ui_css_assets(builder, &base_hash).build().expect("build overlay host");
+    let srv = spawn_router(host.router()).await;
+    let client = http_client();
+    let origin = format!("http://{}", srv.addr);
+
+    // Baseline request before overlay exists.
+    let base_resp = client.get(format!("{origin}/")).send().await.unwrap();
+    assert_eq!(base_resp.status(), StatusCode::OK);
+    let base_etag = base_resp.headers()["etag"].to_str().unwrap().to_string();
+    let base_csp = base_resp.headers()["content-security-policy"].to_str().unwrap().to_string();
+    let base_body = base_resp.text().await.unwrap();
+    let base_im = extract_importmap_json(&base_body).expect("base importmap");
+    assert!(base_csp.contains(&sha256_csp_hash(base_im)));
+
+    // Stage an overlay modifying `ui/dist/theme.css` + `ui/components/callout.css`.
+    let rel1 = tmp.path().join("rel1");
+    std::fs::create_dir_all(rel1.join("ui/dist")).unwrap();
+    std::fs::create_dir_all(rel1.join("ui/components")).unwrap();
+    std::fs::write(rel1.join("ui/dist/theme.css"), ":root { --imp-overlay-marker: 1; }\n").unwrap();
+    std::fs::write(rel1.join("ui/components/callout.css"), ".imp-callout-overlay { color: cyan; }\n")
+        .unwrap();
+    atomic_swap(&rel1);
+
+    let ver_json: Value =
+        client.get(format!("{origin}/api/version")).send().await.unwrap().json().await.unwrap();
+    let eff_hash = ver_json["asset_manifest_hash"].as_str().unwrap().to_string();
+    let eff_ver = ver_json["ui_version"].as_str().unwrap().to_string();
+    assert_ne!(eff_hash, base_hash);
+    assert_ne!(eff_ver, base_ver);
+
+    // Stale baseline ETag must NOT return 304; response must carry rewritten importmap + matching CSP hash.
+    let ov_resp = client
+        .get(format!("{origin}/"))
+        .header("if-none-match", &base_etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ov_resp.status(), StatusCode::OK);
+    let ov_etag = ov_resp.headers()["etag"].to_str().unwrap().to_string();
+    assert_ne!(ov_etag, base_etag);
+    let ov_csp = ov_resp.headers()["content-security-policy"].to_str().unwrap().to_string();
+    let ov_body = ov_resp.text().await.unwrap();
+    let ov_im = extract_importmap_json(&ov_body).expect("overlay importmap");
+    assert!(ov_im.contains(&format!("/assets/{eff_hash}/ui/core/")), "{ov_im}");
+    assert!(!ov_im.contains(&base_hash), "stale base hash in overlay importmap: {ov_im}");
+    let ov_im_hash = sha256_csp_hash(ov_im);
+    assert!(ov_csp.contains(&ov_im_hash), "overlay CSP missing {ov_im_hash}: {ov_csp}");
+    assert!(!ov_csp.contains(&sha256_csp_hash(base_im)), "stale CSP hash left in {ov_csp}");
+
+    // Matching overlay ETag returns 304.
+    let ov_304 = client
+        .get(format!("{origin}/"))
+        .header("if-none-match", &ov_etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ov_304.status(), StatusCode::NOT_MODIFIED);
+
+    // Overlay synthesized `ui/bundle.css` and `ui/components-extra.css` reflect overlaid CSS bytes under `eff_hash`.
+    let ov_bundle = client
+        .get(format!("{origin}/assets/{eff_hash}/ui/bundle.css"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ov_bundle.status(), StatusCode::OK);
+    let ov_bundle_css = ov_bundle.text().await.unwrap();
+    assert!(ov_bundle_css.contains("--imp-overlay-marker:1"), "{ov_bundle_css}");
+
+    let ov_extra = client
+        .get(format!("{origin}/assets/{eff_hash}/ui/components-extra.css"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ov_extra.status(), StatusCode::OK);
+    let ov_extra_css = ov_extra.text().await.unwrap();
+    assert!(ov_extra_css.contains(".imp-callout-overlay"), "{ov_extra_css}");
+
+    // Overlay `/sw.js` substitutes active `eff_ver` and `eff_hash`.
+    let ov_sw = client.get(format!("{origin}/sw.js")).send().await.unwrap();
+    assert_eq!(ov_sw.status(), StatusCode::OK);
+    let ov_sw_body = ov_sw.text().await.unwrap();
+    assert!(ov_sw_body.contains(&format!("'{eff_ver}'")), "missing eff_ver in overlay sw.js");
+    assert!(ov_sw_body.contains(&format!("'{eff_hash}'")), "missing eff_hash in overlay sw.js");
+    assert!(!ov_sw_body.contains("__IMP_"), "unsubstituted placeholder in overlay sw.js");
+}
+
+fn expected_weak_etag(bytes: &[u8]) -> String {
+    let csp = sha256_csp_hash(std::str::from_utf8(bytes).expect("utf8 test asset"));
+    let b64 = csp
+        .strip_prefix("'sha256-")
+        .and_then(|s| s.strip_suffix('\''))
+        .expect("csp sha256 source");
+    let val = |c: u8| -> u8 {
+        match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => panic!("unexpected base64 byte {c}"),
+        }
+    };
+    let mut raw = Vec::with_capacity(32);
+    for chunk in b64.as_bytes().as_chunks::<4>().0 {
+        let a = val(chunk[0]);
+        let b = val(chunk[1]);
+        raw.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2]);
+            raw.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3]);
+                raw.push((c << 6) | d);
+            }
+        }
+    }
+    let mut hex_out = String::with_capacity(raw.len() * 2 + 4);
+    hex_out.push_str("W/\"");
+    for byte in raw {
+        use std::fmt::Write as _;
+        let _ = write!(hex_out, "{byte:02x}");
+    }
+    hex_out.push('"');
+    hex_out
+}
+
+#[tokio::test]
+async fn static_host_extra_ui_js_lazily_attaches_components_extra_css_preamble() {
+    let hash = "7952e520bfe03d24".to_string();
+    let ver = "7952e520bfe03d24".to_string();
+    let raw_tabs = b"import { ImpElement } from './element.js';\nexport const IMP_TABS_TAG = 'imp-tabs';\n";
+    let raw_decision = b"export const IMP_DECISION_CARD_TAG = 'imp-decision-card';\n";
+    let raw_already = b"if(typeof document!=='undefined'&&!document.querySelector('link[data-imp-ui-extra-bundle]')){}\nexport const IMP_MENU_TAG = 'imp-menu';\n";
+    let raw_core_non_extra = b"export const reactive = true;\n";
+    let raw_shell_boot = b"export const boot = true;\n";
+    let shell_html = build_static_shell_html(&hash, &ver, true, "/imp");
+
+    let builder = StaticUiHost::builder(StaticUiConfig {
+        base_path: "/imp".into(),
+        ui_version: ver.clone(),
+        asset_manifest_hash: hash.clone(),
+        ..StaticUiConfig::default()
+    })
+    .embedded_asset("index.html", Bytes::from(shell_html.clone()))
+    .embedded_asset("shell.html", Bytes::from(shell_html))
+    .embedded_asset(format!("assets/{hash}/ui/components/tabs.js"), Bytes::from_static(raw_tabs))
+    .embedded_asset("assets/ui/components/tabs.js", Bytes::from_static(raw_tabs))
+    .embedded_asset(
+        format!("assets/{hash}/ui/components/decision_card.js"),
+        Bytes::from_static(raw_decision),
+    )
+    .embedded_asset("assets/ui/components/decision_card.js", Bytes::from_static(raw_decision))
+    .embedded_asset(
+        format!("assets/{hash}/ui/components/menu.js"),
+        Bytes::from_static(raw_already),
+    )
+    .embedded_asset(
+        format!("assets/{hash}/ui/core/reactive.js"),
+        Bytes::from_static(raw_core_non_extra),
+    )
+    .embedded_asset(
+        format!("assets/{hash}/ui/shell_boot.js"),
+        Bytes::from_static(raw_shell_boot),
+    );
+    let host = seed_ui_css_assets(builder, &hash).build().expect("build host");
+    let srv = spawn_router(host.router()).await;
+    let client = http_client();
+    let origin = format!("http://{}", srv.addr);
+
+    // 1. Cold `/` and `/shell.html` still omit `components-extra.css`.
+    for path in ["/imp/", "/imp/shell.html"] {
+        let resp = client.get(format!("{origin}{path}")).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        let html = resp.text().await.unwrap();
+        assert!(
+            html.contains(&format!(
+                "<link rel=\"stylesheet\" href=\"/imp/assets/{hash}/ui/bundle.css\" data-imp-ui-bundle=\"1\">"
+            )),
+            "{path}: {html}"
+        );
+        assert!(!html.contains("components-extra.css"), "{path} must not eagerly link extra CSS: {html}");
+        assert!(!html.contains("data-imp-ui-extra-bundle"), "{path}: {html}");
+    }
+
+    // 2. Embedded EXTRA_UI_JS modules (`tabs.js`, `decision_card.js`) prepend the preamble once,
+    //    with matching ETag, 304, Content-Length, HEAD, and relative URL resolution under `--base-path`.
+    for (rel, raw_bytes) in [
+        ("ui/components/tabs.js", raw_tabs.as_slice()),
+        ("ui/components/decision_card.js", raw_decision.as_slice()),
+    ] {
+        let url = format!("{origin}/imp/assets/{hash}/{rel}");
+        let r = client.get(&url).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{rel}");
+        assert_eq!(r.headers()["content-type"], "text/javascript; charset=utf-8");
+        assert_eq!(r.headers()["cache-control"], "public, max-age=31536000, immutable");
+        let etag = r.headers()["etag"].to_str().unwrap().to_string();
+        let cl: usize = r.headers()["content-length"].to_str().unwrap().parse().unwrap();
+        let body_bytes = r.bytes().await.unwrap();
+        assert_eq!(body_bytes.len(), cl, "{rel} Content-Length must match exact served bytes");
+        let expected_etag = expected_weak_etag(&body_bytes);
+        assert_eq!(etag, expected_etag, "{rel} ETag must hash transformed bytes");
+        let raw_etag = expected_weak_etag(raw_bytes);
+        assert_ne!(etag, raw_etag, "{rel} ETag must not be pre-preamble hash");
+
+        let body = std::str::from_utf8(&body_bytes).unwrap();
+        assert_eq!(
+            body.matches("data-imp-ui-extra-bundle").count(),
+            2,
+            "{rel} should contain preamble querySelector + setAttribute exactly once: {body}"
+        );
+        assert!(body.contains("new URL('components-extra.css',b.href).href"), "{rel}: {body}");
+        assert!(body.contains("b.parentNode.insertBefore(l,b.nextSibling)"), "{rel}: {body}");
+        assert!(body.ends_with(std::str::from_utf8(raw_bytes).unwrap()), "{rel}: {body}");
+
+        // Stale pre-preamble ETag must NOT return 304; transformed ETag MUST return 304.
+        let r_stale = client.get(&url).header("if-none-match", &raw_etag).send().await.unwrap();
+        assert_eq!(r_stale.status(), StatusCode::OK, "{rel} stale pre-preamble ETag");
+        let r_304 = client.get(&url).header("if-none-match", &etag).send().await.unwrap();
+        assert_eq!(r_304.status(), StatusCode::NOT_MODIFIED, "{rel} 304");
+        assert_eq!(r_304.headers()["etag"], etag.as_str());
+        assert!(r_304.bytes().await.unwrap().is_empty());
+
+        // HEAD returns empty body with matching ETag and Content-Length.
+        let r_head = client.head(&url).send().await.unwrap();
+        assert_eq!(r_head.status(), StatusCode::OK, "HEAD {rel}");
+        assert_eq!(r_head.headers()["etag"], etag.as_str(), "HEAD {rel} ETag");
+        assert_eq!(
+            r_head.headers().get("content-length").and_then(|v| v.to_str().ok()),
+            Some(cl.to_string().as_str()),
+            "HEAD {rel} Content-Length"
+        );
+        assert!(r_head.bytes().await.unwrap().is_empty());
+
+        // Under `--base-path /imp`, `new URL('components-extra.css', b.href)` resolves cleanly.
+        let bundle_href = reqwest::Url::parse(&format!("{origin}/imp/assets/{hash}/ui/bundle.css")).unwrap();
+        let resolved_extra = bundle_href.join("components-extra.css").unwrap();
+        assert_eq!(resolved_extra.path(), format!("/imp/assets/{hash}/ui/components-extra.css"));
+        let r_css = client.get(resolved_extra).send().await.unwrap();
+        assert_eq!(r_css.status(), StatusCode::OK);
+    }
+
+    // 3. Idempotency: module already containing `data-imp-ui-extra-bundle` is NOT double-prepended.
+    let menu_url = format!("{origin}/imp/assets/{hash}/ui/components/menu.js");
+    let r_menu = client.get(&menu_url).send().await.unwrap();
+    assert_eq!(r_menu.status(), StatusCode::OK);
+    let menu_etag = r_menu.headers()["etag"].to_str().unwrap().to_string();
+    let menu_bytes = r_menu.bytes().await.unwrap();
+    assert_eq!(menu_bytes.as_ref(), raw_already.as_slice());
+    assert_eq!(menu_etag, expected_weak_etag(raw_already));
+
+    // 4. Non-EXTRA_UI_JS modules (`ui/core/reactive.js`, `ui/shell_boot.js`) stay byte-for-byte untouched.
+    for (rel, raw_bytes) in [
+        ("ui/core/reactive.js", raw_core_non_extra.as_slice()),
+        ("ui/shell_boot.js", raw_shell_boot.as_slice()),
+    ] {
+        let url = format!("{origin}/imp/assets/{hash}/{rel}");
+        let r = client.get(&url).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{rel}");
+        let body = r.bytes().await.unwrap();
+        assert_eq!(body.as_ref(), raw_bytes, "{rel} must remain untouched");
+        assert!(!std::str::from_utf8(&body).unwrap().contains("data-imp-ui-extra-bundle"));
+    }
+
+    // 5. Unbundled host (`ui_css_bundled == false`, e.g. unsafe CSS) omits the preamble completely.
+    let host_unbundled = StaticUiHost::builder(StaticUiConfig {
+        ui_version: "ver-unbundled".into(),
+        asset_manifest_hash: hash.clone(),
+        ..StaticUiConfig::default()
+    })
+    .embedded_asset("index.html", Bytes::from(build_static_shell_html(&hash, "ver-unbundled", true, "")))
+    .embedded_asset(
+        format!("assets/{hash}/ui/theme.css"),
+        Bytes::from_static(b"@import url('./x.css'); :root{}\n"),
+    )
+    .embedded_asset(format!("assets/{hash}/ui/boot.css"), Bytes::from_static(b"body{}\n"))
+    .embedded_asset(format!("assets/{hash}/ui/components/tabs.js"), Bytes::from_static(raw_tabs))
+    .build()
+    .expect("build unbundled host");
+    let srv_unb = spawn_router(host_unbundled.router()).await;
+    let r_unb = client
+        .get(format!("http://{}/assets/{hash}/ui/components/tabs.js", srv_unb.addr))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_unb.status(), StatusCode::OK);
+    let unb_etag = r_unb.headers()["etag"].to_str().unwrap().to_string();
+    let unb_bytes = r_unb.bytes().await.unwrap();
+    assert_eq!(unb_bytes.as_ref(), raw_tabs.as_slice());
+    assert_eq!(unb_etag, expected_weak_etag(raw_tabs));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn static_host_overlay_extra_ui_js_preamble_under_base_path_and_unbundled_fallback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let overlay_link = tmp.path().join("ui-assets");
+    let atomic_swap = |target: &std::path::Path| {
+        let stage = tmp.path().join("ui-assets.next");
+        let _ = std::fs::remove_file(&stage);
+        std::os::unix::fs::symlink(target, &stage).unwrap();
+        std::fs::rename(&stage, &overlay_link).unwrap();
+    };
+
+    let base_hash = "7952e520bfe03d24".to_string();
+    let base_ver = "basever000000001".to_string();
+    let shell_html = build_static_shell_html(&base_hash, &base_ver, true, "/imp");
+    let builder = StaticUiHost::builder(StaticUiConfig {
+        base_path: "/imp".into(),
+        ui_version: base_ver.clone(),
+        asset_manifest_hash: base_hash.clone(),
+        ui_assets_root: Some(overlay_link.clone()),
+        ..StaticUiConfig::default()
+    })
+    .embedded_asset("index.html", Bytes::from(shell_html.clone()))
+    .embedded_asset("shell.html", Bytes::from(shell_html))
+    .embedded_asset(
+        format!("assets/{base_hash}/ui/components/tabs.js"),
+        Bytes::from_static(b"export const tabs = 'base';\n"),
+    )
+    .embedded_asset(
+        format!("assets/{base_hash}/ui/core/reactive.js"),
+        Bytes::from_static(b"export const core = 'base';\n"),
+    );
+    let host = seed_ui_css_assets(builder, &base_hash).build().expect("build overlay host");
+    let srv = spawn_router(host.router()).await;
+    let client = http_client();
+    let origin = format!("http://{}", srv.addr);
+
+    // Stage an overlay overriding `ui/components/dist/tabs.js` + `ui/components/callout.css`.
+    let rel1 = tmp.path().join("rel1");
+    std::fs::create_dir_all(rel1.join("ui/components/dist")).unwrap();
+    let overlay_tabs = b"export const tabs = 'overlay-v1';\n";
+    std::fs::write(rel1.join("ui/components/dist/tabs.js"), overlay_tabs).unwrap();
+    std::fs::write(rel1.join("ui/components/callout.css"), ".imp-callout-ov { color: lime; }\n")
+        .unwrap();
+    atomic_swap(&rel1);
+
+    let ver_json: Value = client
+        .get(format!("{origin}/imp/api/version"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let eff_hash = ver_json["asset_manifest_hash"].as_str().unwrap().to_string();
+    assert_ne!(eff_hash, base_hash);
+
+    // Overlaid `tabs.js` gets the preamble + consistent ETag/304/HEAD/Content-Length.
+    let tabs_url = format!("{origin}/imp/assets/{eff_hash}/ui/components/tabs.js");
+    let r = client.get(&tabs_url).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let etag = r.headers()["etag"].to_str().unwrap().to_string();
+    let cl: usize = r.headers()["content-length"].to_str().unwrap().parse().unwrap();
+    let body_bytes = r.bytes().await.unwrap();
+    assert_eq!(body_bytes.len(), cl);
+    assert_eq!(etag, expected_weak_etag(&body_bytes));
+    let body = std::str::from_utf8(&body_bytes).unwrap();
+    assert!(body.contains("data-imp-ui-extra-bundle"), "overlay tabs.js missing preamble: {body}");
+    assert!(body.ends_with("export const tabs = 'overlay-v1';\n"), "{body}");
+
+    let r_304 = client.get(&tabs_url).header("if-none-match", &etag).send().await.unwrap();
+    assert_eq!(r_304.status(), StatusCode::NOT_MODIFIED);
+    let r_head = client.head(&tabs_url).send().await.unwrap();
+    assert_eq!(r_head.status(), StatusCode::OK);
+    assert_eq!(r_head.headers()["etag"], etag.as_str());
+    assert_eq!(
+        r_head.headers().get("content-length").and_then(|v| v.to_str().ok()),
+        Some(cl.to_string().as_str())
+    );
+
+    // Non-extra core asset remains untouched under overlay.
+    let r_core = client
+        .get(format!("{origin}/imp/assets/{eff_hash}/ui/core/reactive.js"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_core.status(), StatusCode::OK);
+    assert_eq!(r_core.bytes().await.unwrap().as_ref(), b"export const core = 'base';\n");
+
+    // Swap to an overlay with unsafe CSS so `ui_css_bundled == false` -> preamble omitted on `tabs.js`.
+    let rel2 = tmp.path().join("rel2");
+    std::fs::create_dir_all(rel2.join("ui/components/dist")).unwrap();
+    std::fs::create_dir_all(rel2.join("ui/dist")).unwrap();
+    std::fs::write(rel2.join("ui/components/dist/tabs.js"), b"export const tabs = 'overlay-v2';\n")
+        .unwrap();
+    std::fs::write(rel2.join("ui/dist/theme.css"), "@import url('./bad.css'); :root{}\n").unwrap();
+    atomic_swap(&rel2);
+
+    let ver2: Value = client
+        .get(format!("{origin}/imp/api/version"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let eff_hash2 = ver2["asset_manifest_hash"].as_str().unwrap().to_string();
+    let r2 = client
+        .get(format!("{origin}/imp/assets/{eff_hash2}/ui/components/tabs.js"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    assert_eq!(r2.bytes().await.unwrap().as_ref(), b"export const tabs = 'overlay-v2';\n");
+
+    // Swap to an overlay that supplies explicit `ui/bundle.css` + `ui/components-extra.css`
+    // (alongside unsafe theme.css so synthesis is skipped) -> preamble re-enables and links resolve.
+    let rel3 = tmp.path().join("rel3");
+    std::fs::create_dir_all(rel3.join("ui/components/dist")).unwrap();
+    std::fs::create_dir_all(rel3.join("ui/dist")).unwrap();
+    std::fs::write(rel3.join("ui/components/dist/tabs.js"), b"export const tabs = 'overlay-v3';\n")
+        .unwrap();
+    std::fs::write(rel3.join("ui/dist/theme.css"), "@import url('./bad.css'); :root{}\n").unwrap();
+    std::fs::write(rel3.join("ui/bundle.css"), ":root{--imp-explicit-bundle:1}\n").unwrap();
+    std::fs::write(rel3.join("ui/components-extra.css"), "imp-tabs{display:block}\n").unwrap();
+    atomic_swap(&rel3);
+
+    let ver3: Value = client
+        .get(format!("{origin}/imp/api/version"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let eff_hash3 = ver3["asset_manifest_hash"].as_str().unwrap().to_string();
+    assert_ne!(eff_hash3, eff_hash2);
+    let r3 = client
+        .get(format!("{origin}/imp/assets/{eff_hash3}/ui/components/tabs.js"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), StatusCode::OK);
+    let b3 = r3.text().await.unwrap();
+    assert_eq!(b3.matches("data-imp-ui-extra-bundle").count(), 2, "{b3}");
+    assert!(b3.ends_with("export const tabs = 'overlay-v3';\n"), "{b3}");
+    let r3_extra = client
+        .get(format!("{origin}/imp/assets/{eff_hash3}/ui/components-extra.css"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3_extra.status(), StatusCode::OK);
+    assert_eq!(r3_extra.text().await.unwrap(), "imp-tabs{display:block}\n");
+
+    // Also verify all `EXTRA_UI_JS` entries and all 25 `EXTRA_UI_CSS` entries: every
+    // `EXTRA_UI_CSS` has a companion `ui/components/*.js` in `EXTRA_UI_JS`, every
+    // `ui/components/*` entry in `EXTRA_UI_JS` receives the preamble exactly once, and pure
+    // `ui/core/*` helpers (e.g. `ui/core/commands.js` loaded on direct-store cold `/`) plus
+    // `LAZY_UI_JS` / shell boot stay untouched.
+    for css in impromptu_ui::asset_pack::EXTRA_UI_CSS {
+        let companion = format!("{}.js", css.strip_suffix(".css").unwrap());
+        assert!(
+            companion.starts_with("ui/components/")
+                && impromptu_ui::asset_pack::EXTRA_UI_JS.contains(&companion.as_str()),
+            "EXTRA_UI_CSS '{css}' missing companion '{companion}' in EXTRA_UI_JS"
+        );
+    }
+    let emb_hash = "abcdef0123456789";
+    let mut full = StaticUiHost::builder(StaticUiConfig {
+        ui_version: emb_hash.into(),
+        asset_manifest_hash: emb_hash.into(),
+        ..StaticUiConfig::default()
+    })
+    .embedded_asset(
+        "index.html",
+        Bytes::from(build_static_shell_html(emb_hash, emb_hash, true, "")),
+    );
+    full = seed_ui_css_assets(full, emb_hash);
+    for &js in impromptu_ui::asset_pack::EXTRA_UI_JS {
+        full = full.embedded_asset(
+            format!("assets/{emb_hash}/{js}"),
+            Bytes::from(format!("export const k = '{js}';\n")),
+        );
+    }
+    for &lazy in impromptu_ui::asset_pack::LAZY_UI_JS {
+        full = full.embedded_asset(
+            format!("assets/{emb_hash}/{lazy}"),
+            Bytes::from(format!("export const lazy = '{lazy}';\n")),
+        );
+    }
+    let srv_full = spawn_router(full.build().expect("build full host").router()).await;
+    for &js in impromptu_ui::asset_pack::EXTRA_UI_JS {
+        let r = client
+            .get(format!("http://{}/assets/{emb_hash}/{js}", srv_full.addr))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{js}");
+        let txt = r.text().await.unwrap();
+        if js.starts_with("ui/components/") {
+            assert_eq!(txt.matches("data-imp-ui-extra-bundle").count(), 2, "{js}: {txt}");
+        } else {
+            assert!(
+                !txt.contains("data-imp-ui-extra-bundle"),
+                "pure core helper {js} must not pull components-extra.css: {txt}"
+            );
+        }
+    }
+    for &lazy in impromptu_ui::asset_pack::LAZY_UI_JS {
+        let r = client
+            .get(format!("http://{}/assets/{emb_hash}/{lazy}", srv_full.addr))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{lazy}");
+        let txt = r.text().await.unwrap();
+        assert!(!txt.contains("data-imp-ui-extra-bundle"), "{lazy} must remain untouched: {txt}");
+    }
+}
+
+#[tokio::test]
+async fn static_host_feedback_channel_and_user_name_embedded_overlay_and_validation() {
+    let client = http_client();
+
+    // 1. Default config: feedback_destination=false, feedback_channel omitted on both
+    //    /api/mvp/plugins and /config.json, and user_name omitted (null/None) + viewer omitted.
+    let def_host = StaticUiHost::builder(StaticUiConfig::default()).build().expect("default host");
+    let def_srv = spawn_router(def_host.router()).await;
+    let def_mvp: Value = client
+        .get(format!("http://{}/api/mvp/plugins", def_srv.addr))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(def_mvp["feedback_destination"], false, "{def_mvp}");
+    assert_eq!(def_mvp.get("feedback_channel"), None, "{def_mvp}");
+    assert!(def_mvp["user_name"].is_null(), "{def_mvp}");
+    assert_eq!(def_mvp.get("user_name"), None, "{def_mvp}");
+    assert_eq!(def_mvp.get("viewer"), None, "{def_mvp}");
+    let def_cfg: Value = client
+        .get(format!("http://{}/config.json", def_srv.addr))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(def_cfg.get("feedback_channel"), None, "{def_cfg}");
+
+    // 2. Configured feedback_channel + safe SingleUser user_name on embedded host AND
+    //    IMP_UI_ASSETS_ROOT overlay (both valid present overlay and rejected root).
+    let tmp = tempfile::tempdir().unwrap();
+    let overlay_root = tmp.path().join("overlay");
+    std::fs::create_dir_all(overlay_root.join("packages")).unwrap();
+    let rejected_root = tmp.path().join("overlay_not_a_dir");
+    std::fs::write(&rejected_root, b"not a directory").unwrap();
+
+    for (label, ui_assets_root) in [
+        ("embedded", None),
+        ("overlay", Some(overlay_root.clone())),
+        ("rejected_overlay", Some(rejected_root)),
+    ] {
+        let host = StaticUiHost::builder(StaticUiConfig {
+            ui_assets_root,
+            feedback_channel: Some("  ops::feedback  ".into()),
+            user_name: Some("human:Alice.Smith@example.test".into()),
+            ..StaticUiConfig::default()
+        })
+        .build()
+        .expect(label);
+        let srv = spawn_router(host.router()).await;
+        let mvp: Value = client
+            .get(format!("http://{}/api/mvp/plugins", srv.addr))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(mvp["feedback_destination"], true, "{label}: {mvp}");
+        assert_eq!(mvp["feedback_channel"], "ops::feedback", "{label}: {mvp}");
+        assert_eq!(mvp["user_name"], "alice.smith", "{label}: {mvp}");
+        assert_eq!(mvp.get("viewer"), None, "{label}: {mvp}");
+        let cfg: Value = client
+            .get(format!("http://{}/config.json", srv.addr))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cfg["feedback_channel"], "ops::feedback", "{label}: {cfg}");
+        let hello: Value = client
+            .get(format!("http://{}/api/hello", srv.addr))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(hello.get("feedback_channel"), None, "{label}: {hello}");
+    }
+
+    // 3. `imp::flywheel` and plain channels pass; empty, control chars, uppercase, and paths reject.
+    for good in ["main", "imp::flywheel", "ops::feedback", "team_1-2"] {
+        StaticUiHost::builder(StaticUiConfig {
+            feedback_channel: Some(good.into()),
+            ..StaticUiConfig::default()
+        })
+        .build()
+        .unwrap_or_else(|e| panic!("expected valid feedback_channel '{good}': {e}"));
+    }
+    for bad in ["", "   ", "imp::flywheel\n", "a\0b", "IMP::Flywheel", "../etc", "a::b::c", "#main"] {
+        assert!(
+            matches!(
+                StaticUiHost::builder(StaticUiConfig {
+                    feedback_channel: Some(bad.into()),
+                    ..StaticUiConfig::default()
+                })
+                .build(),
+                Err(StaticUiHostError::InvalidConfig(_))
+            ),
+            "expected invalid feedback_channel {bad:?} to fail closed"
+        );
+    }
+    for bad_user in ["", "   ", "owner", "human", "agent:lead", "/etc/passwd", "alice\nbob"] {
+        assert!(
+            matches!(
+                StaticUiHost::builder(StaticUiConfig {
+                    user_name: Some(bad_user.into()),
+                    ..StaticUiConfig::default()
+                })
+                .build(),
+                Err(StaticUiHostError::InvalidConfig(_))
+            ),
+            "expected unsafe user_name {bad_user:?} to fail closed"
         );
     }
 }

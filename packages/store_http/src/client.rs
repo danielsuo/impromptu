@@ -122,6 +122,19 @@ impl BearerToken {
         hv.set_sensitive(true);
         Ok(hv)
     }
+
+    fn to_sensitive_scope_header(&self) -> Result<HeaderValue, HttpStoreError> {
+        if !self.0.starts_with(impromptu_store::SCOPE_TOKEN_PREFIX) {
+            return Err(HttpStoreError::Config(
+                "scope token must carry the 'st1.' prefix".into(),
+            ));
+        }
+        let mut hv = HeaderValue::from_str(self.0.as_str()).map_err(|_| {
+            HttpStoreError::Config("scope token contains invalid HTTP header characters".into())
+        })?;
+        hv.set_sensitive(true);
+        Ok(hv)
+    }
 }
 
 impl fmt::Debug for BearerToken {
@@ -140,11 +153,12 @@ impl Eq for BearerToken {}
 
 fn redact_client_text(raw: &str, token: &str) -> String {
     let scrubbed = redact_uri_passwords_in_text(raw);
-    if token.is_empty() {
+    let scrubbed = if token.is_empty() {
         scrubbed
     } else {
         scrubbed.replace(token, REDACTED_TOKEN)
-    }
+    };
+    crate::scopes::redact_scope_tokens_in_text(&scrubbed)
 }
 
 /// Configuration for an outbound-only [`HttpStoreBackend`].
@@ -157,6 +171,11 @@ pub struct HttpStoreClientConfig {
     pub failover_urls: Vec<String>,
     /// Zeroized Bearer token (always redacted in `Debug` and errors).
     pub auth: BearerToken,
+    /// Optional zeroized signed `st1.*` `ScopeToken` sent in
+    /// `x-impromptu-scope-token` on every authenticated HTTP request and SSE
+    /// subscription (always redacted in `Debug` and errors). Callers may also
+    /// pass a signed `st1.*` token directly as `auth`.
+    pub scope_token: Option<BearerToken>,
     /// Protocol major version sent in `x-imp-protocol-version` and negotiated
     /// against `/api/hello`.
     pub protocol_version: u32,
@@ -187,6 +206,7 @@ impl HttpStoreClientConfig {
             base_url: base_url.into(),
             failover_urls: Vec::new(),
             auth,
+            scope_token: None,
             protocol_version: DISCOVERY_PROTOCOL_VERSION,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
@@ -196,6 +216,14 @@ impl HttpStoreClientConfig {
             auto_client_op_id: false,
             backoff: ReconnectBackoff::default(),
         }
+    }
+
+    /// Attaches a signed `st1.*` `ScopeToken` carried in
+    /// `x-impromptu-scope-token` on all authenticated HTTP requests and SSE
+    /// subscriptions.
+    pub fn with_scope_token(mut self, scope_token: BearerToken) -> Self {
+        self.scope_token = Some(scope_token);
+        self
     }
 
     /// Validates and normalizes all fields, returning a canonical copy.
@@ -246,11 +274,22 @@ impl HttpStoreClientConfig {
                 "max_read_body_bytes must be in 1..={MAX_STORE_FILE_ACTION_BYTES}"
             )));
         }
+        if let Some(ref st) = self.scope_token {
+            st.to_sensitive_scope_header()?;
+            if self.auth.as_str().starts_with(impromptu_store::SCOPE_TOKEN_PREFIX)
+                && &self.auth != st
+            {
+                return Err(HttpStoreError::Config(
+                    "auth and scope_token must not carry conflicting st1. tokens".into(),
+                ));
+            }
+        }
         self.backoff.validate()?;
         Ok(Self {
             base_url,
             failover_urls,
             auth: self.auth.clone(),
+            scope_token: self.scope_token.clone(),
             protocol_version: self.protocol_version,
             connect_timeout: self.connect_timeout,
             request_timeout: self.request_timeout,
@@ -275,6 +314,7 @@ impl fmt::Debug for HttpStoreClientConfig {
             .field("base_url", &redact_client_text(&self.base_url, tok))
             .field("failover_urls", &redacted_failovers)
             .field("auth", &self.auth)
+            .field("scope_token", &self.scope_token)
             .field("protocol_version", &self.protocol_version)
             .field("connect_timeout", &self.connect_timeout)
             .field("request_timeout", &self.request_timeout)
@@ -519,6 +559,7 @@ pub(crate) struct ClientInner {
     active_endpoint: AtomicUsize,
     pub(crate) http: Client,
     pub(crate) auth_header: HeaderValue,
+    pub(crate) scope_token_header: Option<HeaderValue>,
     pub(crate) rt_handle: RtHandle,
     pub(crate) stop: CancellationToken,
     pub(crate) reconnect_stop: CancellationToken,
@@ -533,7 +574,11 @@ pub(crate) struct ClientInner {
 
 impl ClientInner {
     pub(crate) fn redact(&self, raw: &str) -> String {
-        redact_client_text(raw, self.config.auth.as_str())
+        let scrubbed = redact_client_text(raw, self.config.auth.as_str());
+        match self.config.scope_token.as_ref() {
+            Some(st) => redact_client_text(&scrubbed, st.as_str()),
+            None => scrubbed,
+        }
     }
 
     pub(crate) fn active_endpoint(&self) -> usize {
@@ -631,7 +676,8 @@ impl ClientInner {
                 let reason = msg.strip_prefix(&prefix).unwrap_or(&msg).to_string();
                 HttpStoreError::Vetoed { func, reason }
             }
-            (StatusCode::FORBIDDEN, _) | (_, Some(ErrorCode::PermissionDenied)) => {
+            (StatusCode::FORBIDDEN, _)
+            | (_, Some(ErrorCode::PermissionDenied | ErrorCode::EpochRevoked)) => {
                 HttpStoreError::Forbidden(msg)
             }
             (_, Some(ErrorCode::IdempotencyMismatch)) => HttpStoreError::IdempotencyConflict(msg),
@@ -706,6 +752,9 @@ impl ClientInner {
             );
         if spec.authenticated {
             req = req.header(header::AUTHORIZATION, self.auth_header.clone());
+            if let Some(ref st_hdr) = self.scope_token_header {
+                req = req.header(crate::scopes::SCOPE_TOKEN_HEADER, st_hdr.clone());
+            }
             if let Some(uid) = self.config.auth.pinned_store_uid() {
                 if let Ok(hv) = HeaderValue::from_str(uid) {
                     req = req.header(STORE_UID_HEADER, hv);
@@ -1143,6 +1192,11 @@ impl HttpStoreBackend {
     pub fn new(config: HttpStoreClientConfig) -> Result<Self, HttpStoreError> {
         let config = config.validated()?;
         let auth_header = config.auth.to_sensitive_header()?;
+        let scope_token_header = config
+            .scope_token
+            .as_ref()
+            .map(BearerToken::to_sensitive_scope_header)
+            .transpose()?;
         let http = Client::builder()
             .no_proxy()
             .redirect(RedirectPolicy::none())
@@ -1209,6 +1263,7 @@ impl HttpStoreBackend {
             active_endpoint: AtomicUsize::new(0),
             http,
             auth_header,
+            scope_token_header,
             rt_handle,
             stop,
             reconnect_stop,
@@ -1996,6 +2051,13 @@ mod tests {
         };
         assert!(!format!("{token:?}").contains(secret));
         assert!(format!("{token:?}").contains(REDACTED_TOKEN));
+
+        // Exact token replacement runs before generic `st1.*` scrubbing so a
+        // non-`st1.` token containing a delimited `st1.*` substring never
+        // leaves its prefix behind.
+        let mixed = "prefix_secret:st1.payload.mac";
+        let mixed_out = redact_client_text(&format!("err={mixed}"), mixed);
+        assert_eq!(mixed_out, format!("err={REDACTED_TOKEN}"));
 
         // Even an unvalidated config with userinfo and token in URL is redacted.
         let mut raw_cfg = HttpStoreClientConfig::new(

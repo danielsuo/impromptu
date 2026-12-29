@@ -374,6 +374,7 @@ pub(super) fn build_discovery_json(
     base_path: &str,
     stores: &[super::StoreEndpoint],
     default_store: Option<&str>,
+    feedback_channel: Option<&str>,
 ) -> (Bytes, Bytes) {
     let hello = Bytes::from(
         serde_json::json!({
@@ -388,19 +389,22 @@ pub(super) fn build_discovery_json(
         })
         .to_string(),
     );
-    let config = Bytes::from(
-        serde_json::json!({
-            "service": "impromptu",
-            "role": "ui",
-            "protocol_version": super::STATIC_UI_PROTOCOL_VERSION,
-            "min_protocol_version": super::STATIC_UI_MIN_PROTOCOL_VERSION,
-            "ui_version": ui_version,
-            "asset_manifest_hash": asset_manifest_hash,
-            "base_path": base_path,
-            "default_store": default_store,
-            "stores": stores,
-        })
-        .to_string(),
-    );
+    let mut config_val = serde_json::json!({
+        "service": "impromptu",
+        "role": "ui",
+        "protocol_version": super::STATIC_UI_PROTOCOL_VERSION,
+        "min_protocol_version": super::STATIC_UI_MIN_PROTOCOL_VERSION,
+        "ui_version": ui_version,
+        "asset_manifest_hash": asset_manifest_hash,
+        "base_path": base_path,
+        "default_store": default_store,
+        "stores": stores,
+    });
+    if let Some(ch) = feedback_channel {
+        if let Some(obj) = config_val.as_object_mut() {
+            obj.insert("feedback_channel".into(), serde_json::json!(ch));
+        }
+    }
+    let config = Bytes::from(config_val.to_string());
     (hello, config)
 }

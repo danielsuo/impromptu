@@ -13,7 +13,7 @@ true`, and blocking callbacks on `turn.start` and `cron._fire` with
 `prompt`, `cmd`, `max_ticks`, `filter`, `dedup_key`, `digest_window_ms`,
 `max_digest_items`, `max_digest_bytes`, `signal_only`, `presence_aware`,
 `urgent`, `idle_backoff_multiplier`, `max_idle_backoff_secs`,
-`stale_presence_ms`, `auto_title`) from `IMP_CONFIG_PATH`
+`stale_presence_ms`, `auto_title`, `emit_to_store`) from `IMP_CONFIG_PATH`
 (or `--config <path>`) via `impromptu_core::pkg::runtime`:
 
 -   Background tasks drive `every_secs` intervals and 5-field `cron`
@@ -33,7 +33,8 @@ true`, and blocking callbacks on `turn.start` and `cron._fire` with
 -   Store-backed runtime trigger nodes (`src/trigger.rs`,
     `kind = "cron_trigger"`, `id = "cron_trigger:<tenant_id>:<name>"`) and
     per-tenant `Source` listeners (`schedule`, `webhook`, `queue`,
-    `websocket`, `mail`, `cdc`, `signal`) persisted in `impromptu_store::Store`
+    `websocket`, `mail`, `cdc`, `signal`, `quota_reset`) persisted in
+    `impromptu_store::Store`
     and reconciled live via `Store::subscribe_all` + `Notify` (`src/runner.rs`)
     so schedule, filter, digest, and pause/resume updates take effect without
     restarting `impromptu-cron`.

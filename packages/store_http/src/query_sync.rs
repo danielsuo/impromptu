@@ -13,6 +13,9 @@ use crate::handlers::{
     QueryRequest, ReadProjectionOpts, DEFAULT_TREE_MAX_NODES, MAX_TREE_MAX_NODES,
 };
 use crate::rev_index::{collect_incoming_descendant_ids, RevScope, RevSource};
+use crate::scopes::{
+    check_scoped_store_live, map_scoped_store_err, retain_events_in_scope, ScopedReadCtx,
+};
 use crate::server::{run_blocking, AppState};
 use crate::sse::{classify_resync_reason, ResyncReason, SseHub};
 use axum::http::{HeaderMap, StatusCode};
@@ -23,7 +26,7 @@ use impromptu_core::state::{
     StoreBackend, StoreEvent, StoreRead, StoreReadResult, StoreSyncMeta, TagExclusion,
     MAX_EVENT_QUERY_KINDS,
 };
-use impromptu_store::SessionReadPolicy;
+use impromptu_store::{SessionReadPolicy, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -419,6 +422,7 @@ struct EventsPageScanConfig<'a> {
     limit: usize,
     max_bytes: usize,
     max_scan_events: usize,
+    scoped_store: Option<&'a Store>,
 }
 
 fn scan_events_page_window(
@@ -521,6 +525,9 @@ fn scan_events_page_window(
             }
         }
         if !acl_seqs.is_empty() {
+            if let Some(scoped) = cfg.scoped_store {
+                check_scoped_store_live(scoped)?;
+            }
             sse_hub.record_acl_events(&acl_seqs);
             return Ok(EventsPageScanOutcome {
                 meta: meta.clone(),
@@ -537,9 +544,12 @@ fn scan_events_page_window(
             .iter()
             .map(|ev| query.kinds.is_empty() || query.kinds.iter().any(|k| k == &ev.kind))
             .collect();
-        let visible = policy
+        let mut visible = policy
             .filter_watch_events(backend, raw_events, &matched, &mut cache)
             .map_err(ApiError::from_rpc_error)?;
+        if let Some(scoped) = cfg.scoped_store {
+            retain_events_in_scope(scoped, &mut visible)?;
+        }
 
         let mut stopped_mid_chunk = false;
         let visible_len = visible.len();
@@ -620,6 +630,7 @@ pub(crate) async fn handle_events_page(
         sha256_hex_json(&serde_json::to_value(&req).map_err(|_| ApiError::internal())?);
     let policy = auth.session.read_policy();
     let store = state.store.clone();
+    let scoped_store = auth.scoped_store.clone();
     let sse_hub = Arc::clone(&state.sse_hub);
     let viewer = compute_viewer_tag(&auth.identity);
     let rev_epoch = state.rev_epoch.clone();
@@ -628,6 +639,9 @@ pub(crate) async fn handle_events_page(
 
     let (meta, etag, raw_bytes) = run_blocking(move || {
         let backend = store.backend().as_ref();
+        if let Some(ref scoped) = scoped_store {
+            check_scoped_store_live(scoped)?;
+        }
         let meta = store.sync_meta().map_err(|_| ApiError::internal())?;
         let (pre_scope, pre_acl_epoch) = sse_hub.query_scope(&req, None, &meta);
         let pre_etag = build_scoped_etag(
@@ -688,6 +702,7 @@ pub(crate) async fn handle_events_page(
                 limit,
                 max_bytes,
                 max_scan_events: MAX_EVENTS_PAGE_SCAN_EVENTS,
+                scoped_store: scoped_store.as_ref(),
             },
         )?;
         if let Some(reason) = scan.resync_reason {
@@ -800,6 +815,7 @@ struct RootPlan {
 fn lookup_root_visibility(
     policy: &SessionReadPolicy,
     backend: &dyn StoreBackend,
+    scoped_store: Option<&Store>,
     root_ids: &[String],
 ) -> Result<Vec<bool>, ApiError> {
     if root_ids.is_empty() {
@@ -809,15 +825,17 @@ fn lookup_root_visibility(
         .iter()
         .map(|id| StoreRead::Node { id: id.clone() })
         .collect();
+    let run_read = |req: StoreRead| match scoped_store {
+        Some(scoped) => scoped.read(req).map_err(|e| map_scoped_store_err(scoped, e)),
+        None => backend.read(req).map_err(ApiError::bad_request),
+    };
     let results = if reads.len() == 1 {
-        vec![backend
-            .read(reads.into_iter().next().expect("single read"))
-            .map_err(ApiError::bad_request)?]
+        let Some(single) = reads.into_iter().next() else {
+            return Err(ApiError::internal());
+        };
+        vec![run_read(single)?]
     } else {
-        match backend
-            .read(StoreRead::Snapshot { reads })
-            .map_err(ApiError::bad_request)?
-        {
+        match run_read(StoreRead::Snapshot { reads })? {
             StoreReadResult::Snapshot(s) => s.results,
             _ => return Err(ApiError::internal()),
         }
@@ -1016,6 +1034,8 @@ pub(crate) async fn handle_incoming_trees(
         sha256_hex_json(&serde_json::to_value(&req).map_err(|_| ApiError::internal())?);
     let policy = auth.session.read_policy();
     let store = state.store.clone();
+    let scoped_store = auth.scoped_store.clone();
+    let read_auth_ctx = auth.read_auth_ctx();
     let sse_hub = Arc::clone(&state.sse_hub);
     let viewer = compute_viewer_tag(&auth.identity);
     let rev_epoch = state.rev_epoch.clone();
@@ -1023,8 +1043,12 @@ pub(crate) async fn handle_incoming_trees(
 
     let (meta, etag, raw_bytes) = run_blocking(move || {
         let backend = store.backend().as_ref();
+        if let Some(ref scoped) = scoped_store {
+            check_scoped_store_live(scoped)?;
+        }
         let meta = store.sync_meta().map_err(|_| ApiError::internal())?;
-        let vis_flags = lookup_root_visibility(&policy, backend, &query.root_ids)?;
+        let vis_flags =
+            lookup_root_visibility(&policy, backend, scoped_store.as_ref(), &query.root_ids)?;
         let vis_mask: String = vis_flags
             .iter()
             .map(|&v| if v { '1' } else { '0' })
@@ -1060,8 +1084,23 @@ pub(crate) async fn handle_incoming_trees(
             });
         }
 
-        let (pre_batch_scope, pre_acl_epoch, stable_acl) =
-            compute_batch_scope(&sse_hub, &plans, &meta);
+        let scoped_ctx = scoped_store.as_ref().map(|scoped| ScopedReadCtx {
+            scoped,
+            raw_backend: backend,
+            policy: &policy,
+            authz: authz.as_ref(),
+            auth_ctx: &read_auth_ctx,
+        });
+        let head_fallback = RevScope {
+            domain_rev: meta.head_seq,
+            source: RevSource::HeadFallback,
+            uses_events_floor: true,
+        };
+        let (pre_batch_scope, pre_acl_epoch, stable_acl) = if scoped_ctx.is_some() {
+            (head_fallback, sse_hub.acl_epoch(), true)
+        } else {
+            compute_batch_scope(&sse_hub, &plans, &meta)
+        };
         let pre_batch_etag = build_scoped_etag(
             "query",
             &rev_epoch,
@@ -1111,8 +1150,11 @@ pub(crate) async fn handle_incoming_trees(
                 continue;
             }
 
-            let (root_pre_scope, root_pre_acl) =
-                sse_hub.query_scope(&plan.single_req, Some(&plan.single_tree_key), &meta);
+            let (root_pre_scope, root_pre_acl) = if scoped_ctx.is_some() {
+                (head_fallback, sse_hub.acl_epoch())
+            } else {
+                sse_hub.query_scope(&plan.single_req, Some(&plan.single_tree_key), &meta)
+            };
             let root_pre_etag = build_scoped_etag(
                 "query",
                 &rev_epoch,
@@ -1127,23 +1169,39 @@ pub(crate) async fn handle_incoming_trees(
                 ],
             );
 
-            let mut tree = match policy.execute_incoming_tree(backend, &plan.single_query) {
-                Ok(t) => t,
-                Err(e) if RpcErrorCode::from_code(e.code) == Some(RpcErrorCode::Forbidden) => {
-                    actual_vis_flags[idx] = false;
-                    est_bytes = est_bytes.saturating_add(plan.root_id.len() + 3);
-                    missing.push((idx, plan.root_id.clone()));
-                    continue;
-                }
-                Err(e) => return Err(ApiError::from_rpc_error(e)),
+            let mut tree = match scoped_ctx.as_ref() {
+                Some(ctx) => match ctx.execute_incoming_tree(&plan.single_query) {
+                    Ok(t) => t,
+                    Err(e) if e.code == crate::config::ErrorCode::PermissionDenied => {
+                        actual_vis_flags[idx] = false;
+                        est_bytes = est_bytes.saturating_add(plan.root_id.len() + 3);
+                        missing.push((idx, plan.root_id.clone()));
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                },
+                None => match policy.execute_incoming_tree(backend, &plan.single_query) {
+                    Ok(t) => t,
+                    Err(e) if RpcErrorCode::from_code(e.code) == Some(RpcErrorCode::Forbidden) => {
+                        actual_vis_flags[idx] = false;
+                        est_bytes = est_bytes.saturating_add(plan.root_id.len() + 3);
+                        missing.push((idx, plan.root_id.clone()));
+                        continue;
+                    }
+                    Err(e) => return Err(ApiError::from_rpc_error(e)),
+                },
             };
-            let observed = collect_incoming_descendant_ids(
-                backend,
-                std::slice::from_ref(&plan.single_query.root_id),
-                &plan.single_query.edge_kinds,
-                max_members,
-            )
-            .ok();
+            let observed = if scoped_ctx.is_some() {
+                None
+            } else {
+                collect_incoming_descendant_ids(
+                    backend,
+                    std::slice::from_ref(&plan.single_query.root_id),
+                    &plan.single_query.edge_kinds,
+                    max_members,
+                )
+                .ok()
+            };
 
             let mut body_truncated = false;
             for item in &mut tree.items {
@@ -1151,7 +1209,7 @@ pub(crate) async fn handle_incoming_trees(
             }
 
             let mut root_final_etag = root_pre_etag;
-            let same_meta = store.sync_meta().ok().as_ref() == Some(&meta);
+            let same_meta = scoped_ctx.is_none() && store.sync_meta().ok().as_ref() == Some(&meta);
             if same_meta {
                 match observed {
                     Some((members, complete)) => {
@@ -1225,7 +1283,11 @@ pub(crate) async fn handle_incoming_trees(
                 .iter()
                 .map(|&v| if v { '1' } else { '0' })
                 .collect();
-            let (post_scope, post_acl, _) = compute_batch_scope(&sse_hub, &plans, &meta);
+            let (post_scope, post_acl, _) = if scoped_ctx.is_some() {
+                (head_fallback, sse_hub.acl_epoch(), true)
+            } else {
+                compute_batch_scope(&sse_hub, &plans, &meta)
+            };
             final_batch_etag = build_scoped_etag(
                 "query",
                 &rev_epoch,
@@ -1338,6 +1400,7 @@ mod tests {
                 limit: 50,
                 max_bytes: DEFAULT_QUERY_SYNC_MAX_BYTES,
                 max_scan_events: 4,
+                scoped_store: None,
             },
         )
         .unwrap();
@@ -1361,6 +1424,7 @@ mod tests {
                 limit: 50,
                 max_bytes: DEFAULT_QUERY_SYNC_MAX_BYTES,
                 max_scan_events: 4,
+                scoped_store: None,
             },
         )
         .unwrap();

@@ -1554,6 +1554,8 @@ pub fn configure_builtin_store_schemas(
         return Ok(mode);
     }
     store.register_graph_schemas(register_builtin_graph_schemas)?;
+    #[cfg(feature = "pkg-cos")]
+    ensure_cos_store_schemas_if_enabled(store, cfg_path)?;
     let strict = mode.is_strict();
     store.set_enforce_registered_schemas(true)?;
     store.set_require_non_empty_edge_kinds(true)?;
@@ -1663,7 +1665,20 @@ fn configure_sqlite_rpc_store_schemas(
     if !store.hooks().is_some_and(|h| h.has_schema_registry()) {
         return Ok(());
     }
-    let src = builtin_strict_graph_schema_registry()?;
+    let src = {
+        #[cfg(feature = "pkg-cos")]
+        {
+            let mut reg = builtin_strict_graph_schema_registry()?;
+            if is_cos_enabled_for_config(cfg_path)? {
+                register_cos_graph_schemas(&mut reg)?;
+            }
+            reg
+        }
+        #[cfg(not(feature = "pkg-cos"))]
+        {
+            builtin_strict_graph_schema_registry()?
+        }
+    };
     copy_schema_registry_to_split_sqlite(store, &src)?;
     let strict = mode.is_strict();
     store.set_enforce_registered_schemas(true)?;
@@ -2469,4 +2484,337 @@ pub async fn run_agent_cli_with(
         BuiltinsAgentCommandRunner::new(opts.output_format, Some(commands), after_commit),
     )));
     crate::agent_cli::run_agent_cli_with_runner(opts, Some(runner)).await
+}
+
+/// Summary returned by [`sync_cos_for_config`] after reconciling the opt-in
+/// `packages/cos` catalog (when enabled) and sweeping `cos:managed` triggers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CosSyncSummary {
+    pub cos_enabled: bool,
+    pub paused_triggers: Vec<String>,
+    pub paused_timers: usize,
+    pub upserted_loops: usize,
+    pub upserted_triggers: usize,
+    pub retired_loops: usize,
+    pub retired_triggers: usize,
+    pub disabled_loops: usize,
+    pub disabled_triggers: usize,
+    pub drifted_bindings: usize,
+    pub paused_runs: usize,
+    pub writes_performed: usize,
+    pub diagnostics: Vec<String>,
+}
+
+#[cfg(feature = "pkg-cos")]
+struct CosConfigState {
+    paths: crate::pkg::PkgPaths,
+    pkg_cfg: crate::pkg::PackagesConfigSection,
+    disabled_plugins: std::collections::BTreeSet<String>,
+    cos_enabled: bool,
+}
+
+#[cfg(feature = "pkg-cos")]
+fn load_cos_config_state(cfg_path: Option<&Path>) -> Result<CosConfigState, String> {
+    let paths = match cfg_path {
+        Some(p) => crate::pkg::PkgPaths::resolve(Some(p)),
+        None => {
+            let resolved = resolve_config_path(None);
+            crate::pkg::PkgPaths::resolve(resolved.as_deref())
+        }
+    };
+    let pkg_cfg =
+        crate::pkg::read_packages_config(&paths.config_path).map_err(|e| e.to_string())?;
+    let root_val: Option<serde_json::Value> = if paths.config_path.is_file() {
+        Some(crate::runtime::try_load_config(&paths.config_path)?)
+    } else {
+        None
+    };
+    let root_obj = root_val.as_ref().and_then(serde_json::Value::as_object);
+    let mut disabled_plugins =
+        crate::runtime::plugin_fs::collect_disabled_group_names(root_obj, "agent");
+    disabled_plugins.extend(crate::runtime::plugin_fs::collect_disabled_group_names(
+        root_obj, "store",
+    ));
+    // `packages/cos` is strictly opt-in (`default_enabled = false`).
+    let cos_entry = pkg_cfg.packages.get(impromptu_cos::COS_NAMESPACE);
+    let cos_pkg_on = cos_entry.and_then(|e| e.enabled) == Some(true);
+    let cos_proto_on = cos_entry
+        .and_then(|e| e.slots.get("protocol").copied())
+        .unwrap_or(true);
+    let cos_enabled =
+        cos_pkg_on && cos_proto_on && !disabled_plugins.contains(impromptu_cos::COS_NAMESPACE);
+    Ok(CosConfigState { paths, pkg_cfg, disabled_plugins, cos_enabled })
+}
+
+/// Returns whether opt-in `packages/cos` (and its `protocol` slot) is enabled
+/// in `cfg_path` (defaults to `false` when omitted or absent).
+#[cfg(feature = "pkg-cos")]
+pub fn is_cos_enabled_for_config(cfg_path: Option<&Path>) -> Result<bool, String> {
+    Ok(load_cos_config_state(cfg_path)?.cos_enabled)
+}
+
+#[cfg(all(feature = "pkg-store", feature = "pkg-cos"))]
+fn register_cos_graph_schemas(
+    reg: &mut impromptu_store::GraphSchemaRegistry,
+) -> Result<(), String> {
+    let (nodes, edges) = impromptu_cos::cos_graph_schemas()?;
+    for schema in nodes {
+        if reg.node_schema(schema.kind.as_str()).is_none_or(|cur| cur != &schema) {
+            reg.register_node(schema)?;
+        }
+    }
+    for schema in edges {
+        if reg.edge_schema(schema.kind.as_str()).is_none_or(|cur| cur != &schema) {
+            reg.register_edge(schema)?;
+        }
+    }
+    Ok(())
+}
+
+/// Registers `cos.*` node and edge schemas on `store` only when `packages/cos`
+/// is explicitly enabled in `cfg_path`, keeping [`register_builtin_graph_schemas`]
+/// unchanged when `cos` is disabled.
+#[cfg(all(feature = "pkg-store", feature = "pkg-cos"))]
+pub(crate) fn ensure_cos_store_schemas_if_enabled(
+    store: &impromptu_store::Store,
+    cfg_path: Option<&Path>,
+) -> Result<(), String> {
+    if store.hooks().is_some_and(|h| h.has_schema_registry())
+        && is_cos_enabled_for_config(cfg_path)?
+    {
+        store.register_graph_schemas(register_cos_graph_schemas)?;
+    }
+    Ok(())
+}
+
+/// Result of binding opt-in `packages/cos` into an [`InboxBinder`].
+#[cfg(feature = "pkg-cos")]
+pub struct BoundCosProtocol {
+    pub bound: crate::runtime::BoundProtocol,
+    pub protocol: std::sync::Arc<impromptu_cos::CosProtocol>,
+}
+
+/// Binds [`impromptu_cos::CosProtocol`] into `binder` (injecting `store` via
+/// [`crate::runtime::InboxBinder::bind_with_store`]) strictly when opt-in
+/// `packages/cos` and its `protocol` slot are enabled in `cfg_path`.
+///
+/// Returns `Ok(None)` with zero DDL and zero Store writes when disabled
+/// (`default_enabled = false`).
+#[cfg(feature = "pkg-cos")]
+pub fn bind_cos_protocol_if_enabled(
+    binder: &mut crate::runtime::InboxBinder,
+    store: std::sync::Arc<dyn impromptu_core::state::StoreBackend>,
+    cfg_path: Option<&Path>,
+    config: impromptu_cos::CosProtocolConfig,
+) -> Result<Option<BoundCosProtocol>, String> {
+    if !is_cos_enabled_for_config(cfg_path)? {
+        return Ok(None);
+    }
+    binder.set_store(store);
+    let opts = crate::runtime::BindOptions::new(
+        impromptu_cos::COS_NAMESPACE,
+        impromptu_core::pkg::TrustRing::Ring1a,
+    )
+    .with_coordinator(true)
+    .with_emit_allow(vec!["cos.*".to_string(), "inbox:cos:*".to_string()]);
+    let mut created: Option<std::sync::Arc<impromptu_cos::CosProtocol>> = None;
+    let bound = binder.bind_with_store(opts, |injected_store| {
+        let proto =
+            impromptu_cos::CosProtocol::new(injected_store, config).map_err(|e| e.to_string())?;
+        #[cfg(feature = "pkg-store")]
+        let proto = proto.with_approval_verifier(std::sync::Arc::new(
+            impromptu_store::command_approval::StoreOneWayApprovalVerifier,
+        ));
+        let proto = std::sync::Arc::new(proto);
+        proto.engine().ensure_tables().map_err(|e| e.to_string())?;
+        created = Some(std::sync::Arc::clone(&proto));
+        Ok(proto as std::sync::Arc<dyn impromptu_core::protocol::Protocol>)
+    })?;
+    let protocol = created.ok_or_else(|| "CosProtocol factory did not produce instance".to_string())?;
+    Ok(Some(BoundCosProtocol { bound, protocol }))
+}
+
+/// Reconciles `packages/cos` `cos.toml` sidecars (when `cos` is enabled) and
+/// atomically pauses any `cos:managed` triggers (and armed `cos_timers` rows)
+/// owned by disabled/invalid/uninstalled packages or when `cos` is disabled.
+///
+/// When `cos` is disabled and no `cos:managed` triggers or armed `cos_timers`
+/// exist, performs zero DDL and zero Store writes.
+pub fn sync_cos_for_config(
+    store: &dyn impromptu_core::state::StoreBackend,
+    cfg_path: Option<&Path>,
+    actor: &str,
+) -> Result<CosSyncSummary, String> {
+    #[cfg(feature = "pkg-cos")]
+    {
+        use impromptu_core::pkg::{parse_package_manifest_str, TrustRing, PACKAGE_MANIFEST_FILE};
+        let state = load_cos_config_state(cfg_path)?;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+        if !state.cos_enabled {
+            let sweep = impromptu_cos::sweep_managed_triggers(
+                store,
+                actor,
+                &impromptu_cos::CosSweepState::cos_disabled(),
+                now_ms,
+            )
+            .map_err(|e| e.to_string())?;
+            return Ok(CosSyncSummary {
+                cos_enabled: false,
+                paused_triggers: sweep.paused_triggers,
+                paused_timers: sweep.paused_timers,
+                writes_performed: sweep.writes_performed,
+                ..CosSyncSummary::default()
+            });
+        }
+
+        let lock =
+            crate::pkg::read_lockfile(&state.paths.lockfile_path).map_err(|e| e.to_string())?;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut contributors = Vec::new();
+        for locked in &lock.package {
+            if locked.name == impromptu_cos::COS_NAMESPACE {
+                continue;
+            }
+            seen.insert(locked.name.clone());
+            let pkg_dir = state.paths.package_dir(&locked.name);
+            let default_enabled = std::fs::read_to_string(pkg_dir.join(PACKAGE_MANIFEST_FILE))
+                .ok()
+                .and_then(|raw| parse_package_manifest_str(&raw).ok())
+                .and_then(|m| m.default_enabled)
+                .unwrap_or(true);
+            let enabled = state
+                .pkg_cfg
+                .packages
+                .get(&locked.name)
+                .and_then(|c| c.enabled)
+                .unwrap_or(default_enabled)
+                && !state.disabled_plugins.contains(&locked.name);
+            let sidecar = pkg_dir.join(impromptu_cos::COS_MANIFEST_FILE);
+            let verification_error = if enabled
+                && locked.ring != TrustRing::Ring3b
+                && std::fs::symlink_metadata(&sidecar).is_ok()
+            {
+                crate::pkg::verify_installed_package(&state.paths, &locked.name)
+                    .err()
+                    .map(|e| e.to_string())
+            } else {
+                None
+            };
+            contributors.push(impromptu_cos::ContributorSource {
+                name: locked.name.clone(),
+                version: locked.version.clone(),
+                ring: locked.ring,
+                pkg_dir: Some(pkg_dir),
+                enabled,
+                expected_cos_sha256: None,
+                verification_error,
+            });
+        }
+
+        let mut builtin_names: std::collections::BTreeSet<String> =
+            OSS_BUILTIN_PLUGIN_NAMES.iter().map(|s| (*s).to_string()).collect();
+        for entry in impromptu_core::plugin::inproc::registered_builtin_plugins() {
+            builtin_names.insert(entry.name.to_string());
+        }
+        for name in builtin_names {
+            if name == impromptu_cos::COS_NAMESPACE || !seen.insert(name.clone()) {
+                continue;
+            }
+            let enabled = state
+                .pkg_cfg
+                .packages
+                .get(&name)
+                .and_then(|c| c.enabled)
+                .unwrap_or(true)
+                && !state.disabled_plugins.contains(&name);
+            contributors.push(impromptu_cos::ContributorSource {
+                name,
+                version: "builtin".to_string(),
+                ring: TrustRing::Ring1a,
+                pkg_dir: None,
+                enabled,
+                expected_cos_sha256: None,
+                verification_error: None,
+            });
+        }
+
+        let rep =
+            impromptu_cos::reconcile_catalog(store, actor, true, &contributors, now_ms)
+                .map_err(|e| e.to_string())?;
+        Ok(CosSyncSummary {
+            cos_enabled: true,
+            paused_triggers: rep.sweep.paused_triggers,
+            paused_timers: rep.sweep.paused_timers,
+            upserted_loops: rep.upserted_loops,
+            upserted_triggers: rep.upserted_triggers,
+            retired_loops: rep.retired_loops,
+            retired_triggers: rep.retired_triggers,
+            disabled_loops: rep.disabled_loops,
+            disabled_triggers: rep.disabled_triggers,
+            drifted_bindings: rep.drifted_bindings,
+            paused_runs: rep.paused_runs,
+            writes_performed: rep.writes_performed,
+            diagnostics: rep
+                .diagnostics
+                .into_iter()
+                .map(|d| format!("{}: {}", d.provider_pkg, d.error))
+                .collect(),
+        })
+    }
+    #[cfg(not(feature = "pkg-cos"))]
+    {
+        let _ = (store, cfg_path, actor);
+        Ok(CosSyncSummary::default())
+    }
+}
+
+/// Runs [`sync_cos_for_config`] after `imp pkg disable` when `cfg_path`
+/// explicitly points at an existing SQLite Store file (no-op when unconfigured
+/// or absent so offline/storeless package toggles stay instant).
+pub(crate) async fn sweep_cos_on_configured_store_if_present(
+    cfg_path: Option<&Path>,
+) -> Result<(), String> {
+    #[cfg(all(feature = "pkg-cos", feature = "pkg-store"))]
+    {
+        let cfg_owned = cfg_path.map(Path::to_path_buf);
+        tokio::task::spawn_blocking(move || {
+            let resolved_cfg = resolve_config_path(cfg_owned.as_deref());
+            let Some(cfg_existing) = resolved_cfg.as_deref().filter(|p| p.is_file()) else {
+                return Ok(());
+            };
+            let store_cfg = impromptu_store::StoreConfig::load_from_path(Some(cfg_existing))?;
+            let Some(path) = store_cfg
+                .path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .filter(|p| p.is_file())
+            else {
+                return Ok(());
+            };
+            let sock = std::env::var(impromptu_store::STORE_SOCKET_ENV)
+                .ok()
+                .and_then(|s| impromptu_core::pkg::runtime::opt_trimmed(Some(&s)))
+                .map(PathBuf::from);
+            let opener =
+                impromptu_store::RpcStoreOpener::from_core_config(store_cfg.to_core_config())
+                    .with_config_path(Some(cfg_existing))
+                    .with_optional_store_socket(sock.as_deref());
+            use impromptu_store::StoreOpener;
+            let store = opener.open(&impromptu_store::StoreTarget::Sqlite(path))?;
+            let actor = store.default_caller().principal.clone();
+            let _ = sync_cos_for_config(&store, Some(cfg_existing), &actor)?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("cos disable sweep task failed: {e}"))?
+    }
+    #[cfg(not(all(feature = "pkg-cos", feature = "pkg-store")))]
+    {
+        let _ = cfg_path;
+        Ok(())
+    }
 }

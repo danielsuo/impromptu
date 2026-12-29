@@ -6,13 +6,14 @@ use crate::contract::{
     TOOL_CRON_TRIGGER_PAUSE, TOOL_CRON_TRIGGER_RESUME, TOOL_CRON_TRIGGER_UPSERT,
 };
 pub use crate::contract::{
-    CronJobConfig, CronTriggerNode, ListenerKind, SignalIngestReq, SignalIngestRes,
+    CronJobConfig, CronTriggerNode, ListenerKind, QuietHours, SignalIngestReq, SignalIngestRes,
     TriggerDeleteReq, TriggerDeleteRes, TriggerGetReq, TriggerKeyReq, TriggerListReq,
     TriggerListRes, TriggerScopeKey, TriggerStatus, TriggerUpsertReq, RPC_SIGNAL_INGEST,
     RPC_TRIGGER_DELETE, RPC_TRIGGER_GET, RPC_TRIGGER_LIST, RPC_TRIGGER_PAUSE, RPC_TRIGGER_RESUME,
     RPC_TRIGGER_UPSERT,
 };
-use crate::schedule::CronExpr;
+use crate::filter::CronFilter;
+use crate::schedule::{parse_iana_tz, CronExpr};
 use crate::{epoch_now_ms, CronRuntime};
 use impromptu_core::pkg::runtime::opt_trimmed;
 use impromptu_core::plugin::{
@@ -20,9 +21,9 @@ use impromptu_core::plugin::{
 };
 use impromptu_core::rpc::{RpcError, RpcErrorCode};
 use impromptu_core::state::{
-    cas_conflict, redact_store_uri, redact_uri_passwords_in_text, Caller, Node, NodePutReq,
-    NodeQuery, PluginStoreHost, StoreBackend, StoreBackendExt, StoreEvent, StoreEventKind,
-    StoreTarget, STORE_BACKEND_ENV_TARGET,
+    cas_conflict, redact_store_uri, redact_uri_passwords_in_text, Caller, CommitOp, Node,
+    NodePutReq, NodeQuery, PluginStoreHost, Precondition, StoreBackend, StoreBackendExt,
+    StoreEvent, StoreEventKind, StoreTarget, OMITTED_ACTOR, STORE_BACKEND_ENV_TARGET,
 };
 use impromptu_core::tool::{
     tool_decl_from_func, ContextToolExt, DoorClass, FuncToolExt, OutputTurnExt,
@@ -37,6 +38,8 @@ pub const CRON_TRIGGER_KIND: &str = "cron_trigger";
 pub const DEFAULT_TENANT_ID: &str = "default";
 pub const CRON_TRIGGER_TAG_ROOT: &str = "cron_trigger";
 pub const CRON_TRIGGER_ID_PREFIX: &str = "cron_trigger:";
+pub const SOURCE_CONFIG_SCOPE_ID_KEY: &str = "scope_id";
+pub const MAX_TRIGGER_SCOPE_ID_LEN: usize = 128;
 
 pub fn normalize_tenant_id(raw: Option<&str>) -> Result<String, String> {
     let Some(trimmed) = opt_trimmed(raw) else {
@@ -106,6 +109,45 @@ pub fn effective_status(job: &CronJobConfig) -> TriggerStatus {
     job.status.unwrap_or(TriggerStatus::Active)
 }
 
+/// Returns `true` when a job carries neither a shell `cmd` nor a non-empty `prompt`.
+pub fn is_shell_free_job(job: &CronJobConfig) -> bool {
+    job.cmd.is_none() && job.prompt.as_deref().is_none_or(|p| p.trim().is_empty())
+}
+
+/// Validates a non-empty, bounded `source_config.scope_id` identifier.
+pub fn validate_trigger_scope_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("invalid source_config.scope_id: must be a non-empty string".into());
+    }
+    if trimmed.len() > MAX_TRIGGER_SCOPE_ID_LEN {
+        return Err(format!(
+            "invalid source_config.scope_id '{trimmed}': exceeds {MAX_TRIGGER_SCOPE_ID_LEN} bytes"
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(format!(
+            "invalid source_config.scope_id '{trimmed}': must not contain whitespace or control characters"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Resolves the canonical `scope_id` emitted on Store-backed cron events from
+/// `source_config.scope_id`, falling back to `node.tenant_id` (default `"default"`).
+pub fn resolve_trigger_scope_id(node: &CronTriggerNode) -> String {
+    node.job
+        .source_config
+        .get(SOURCE_CONFIG_SCOPE_ID_KEY)
+        .and_then(Value::as_str)
+        .and_then(|s| opt_trimmed(Some(s)))
+        .or_else(|| opt_trimmed(Some(&node.tenant_id)))
+        .unwrap_or_else(|| DEFAULT_TENANT_ID.to_string())
+}
+
 pub fn validate_job_config(j: &CronJobConfig) -> Result<CronJobConfig, String> {
     let name = validate_trigger_name(&j.name)?;
     let tenant_id = normalize_tenant_id(j.tenant_id.as_deref())?;
@@ -165,11 +207,58 @@ pub fn validate_job_config(j: &CronJobConfig) -> Result<CronJobConfig, String> {
         ));
     }
 
+    let normalized_tz = match j.tz.as_deref() {
+        Some(raw_tz) => Some(
+            parse_iana_tz(raw_tz)
+                .map_err(|e| format!("invalid [cron] job '{name}': {e}"))?
+                .name()
+                .to_string(),
+        ),
+        None => None,
+    };
+    let normalized_quiet_hours = match j.quiet_hours.as_ref() {
+        Some(qh) => Some(
+            qh.parse()
+                .map_err(|e| format!("invalid [cron] job '{name}': {e}"))?
+                .to_config(),
+        ),
+        None => None,
+    };
+
     let mut normalized = j.clone();
     normalized.name = name;
     normalized.tenant_id = Some(tenant_id);
     normalized.source_kind = Some(source_kind);
     normalized.status = Some(status);
+    normalized.tz = normalized_tz;
+    normalized.quiet_hours = normalized_quiet_hours;
+    if normalized.emit_to_store {
+        if let Some(raw_scope) = normalized.source_config.get(SOURCE_CONFIG_SCOPE_ID_KEY) {
+            if !raw_scope.is_null() {
+                let s = raw_scope.as_str().ok_or_else(|| {
+                    format!(
+                        "invalid [cron] job '{}': source_config.scope_id must be a string",
+                        normalized.name
+                    )
+                })?;
+                let clean = validate_trigger_scope_id(s)
+                    .map_err(|e| format!("invalid [cron] job '{}': {e}", normalized.name))?;
+                normalized
+                    .source_config
+                    .insert(SOURCE_CONFIG_SCOPE_ID_KEY.to_string(), Value::String(clean));
+            }
+        }
+        // Shell-free scheduled triggers (e.g. `cos:managed` with `cmd = None, prompt = None`)
+        // produce empty text on every tick; default `filter.non_empty = false` unless the caller
+        // explicitly opted into `non_empty = true`.
+        if source_kind == ListenerKind::Schedule
+            && !normalized.signal_only
+            && is_shell_free_job(&normalized)
+        {
+            let filter = normalized.filter.get_or_insert_with(CronFilter::default);
+            filter.non_empty.get_or_insert(false);
+        }
+    }
     if source_kind.is_passive_source() && normalized.every_secs == 0 && normalized.cron.is_none() {
         normalized.signal_only = true;
     }
@@ -205,6 +294,8 @@ pub fn job_from_upsert_req(req: TriggerUpsertReq) -> Result<CronJobConfig, Strin
         status: req.status,
         every_secs: req.every_secs,
         cron: req.cron,
+        tz: req.tz,
+        quiet_hours: req.quiet_hours,
         prompt: req.prompt,
         cmd: req.cmd,
         max_ticks: req.max_ticks,
@@ -220,6 +311,7 @@ pub fn job_from_upsert_req(req: TriggerUpsertReq) -> Result<CronJobConfig, Strin
         max_idle_backoff_secs: req.max_idle_backoff_secs,
         stale_presence_ms: req.stale_presence_ms,
         auto_title: req.auto_title,
+        emit_to_store: req.emit_to_store,
     };
     validate_job_config(&raw)
 }
@@ -400,10 +492,79 @@ pub fn store_set_trigger_status(
         .node_get(&id)?
         .filter(|n| !n.deleted)
         .ok_or_else(|| format!("cron trigger '{id}' not found"))?;
-    let mut decoded = decode_trigger_node(&existing)?;
-    decoded.job.status = Some(status);
-    let expected = key.expected_version.or(Some(existing.version));
-    store_put_trigger(store, caller, &decoded.job, expected)
+    let decoded = decode_trigger_node(&existing)?;
+    let expected = key.expected_version.unwrap_or(existing.version);
+    let new_status_tag = format!("status:{}", status.as_str());
+
+    // Patch only status fields and `status:*` tags in place so sibling-owned fields
+    // (e.g. `agents` `quota_reset` metadata, `spec.signal_only: false`) and tags
+    // (e.g. `agent_session:*`, `cos:managed`) survive pause/resume.
+    let mut patch = serde_json::Map::new();
+    patch.insert("status".into(), Value::String(status.as_str().into()));
+    if existing.body.get("spec").is_some_and(Value::is_object) {
+        patch.insert("spec".into(), json!({ "status": status.as_str() }));
+    }
+    if let Some(arr) = existing.body.get("tags").and_then(Value::as_array) {
+        let mut next_tags: Vec<Value> = arr
+            .iter()
+            .filter(|v| !v.as_str().is_some_and(|t| t.starts_with("status:")))
+            .cloned()
+            .collect();
+        next_tags.push(Value::String(new_status_tag.clone()));
+        patch.insert("tags".into(), Value::Array(next_tags));
+    }
+
+    let mut ops = vec![CommitOp::PatchNode {
+        id: id.clone(),
+        patch: Value::Object(patch),
+        actor: OMITTED_ACTOR.into(),
+    }];
+    if existing.tags.iter().any(|t| t.starts_with("status:")) {
+        let stale: Vec<String> = existing
+            .tags
+            .iter()
+            .filter(|t| t.starts_with("status:") && t.as_str() != new_status_tag)
+            .cloned()
+            .collect();
+        if !stale.is_empty() {
+            ops.push(CommitOp::RemoveTags {
+                id: id.clone(),
+                tags: stale,
+                actor: OMITTED_ACTOR.into(),
+            });
+        }
+        if !existing.tags.iter().any(|t| t == &new_status_tag) {
+            ops.push(CommitOp::AddTags {
+                id: id.clone(),
+                tags: vec![new_status_tag],
+                actor: OMITTED_ACTOR.into(),
+            });
+        }
+    }
+
+    let effective_caller = if caller.principal.trim().is_empty() {
+        Caller::new(&decoded.tenant_id)
+    } else {
+        caller.clone()
+    };
+    let res = store
+        .commit_as(
+            &effective_caller,
+            &[Precondition::NodeVersion {
+                id: id.clone(),
+                expected,
+            }],
+            &ops,
+        )
+        .map_err(String::from)?;
+    let updated = match res.nodes.into_iter().last() {
+        Some(n) if n.id == id => n,
+        _ => store
+            .node_get(&id)?
+            .filter(|n| !n.deleted)
+            .ok_or_else(|| format!("cron trigger '{id}' missing after status update"))?,
+    };
+    decode_trigger_node(&updated)
 }
 
 pub fn store_delete_trigger(
@@ -799,7 +960,13 @@ pub fn register_trigger_rpcs_and_tools(
         })
         .rpc_method(RPC_SIGNAL_INGEST, move |req: SignalIngestReq| {
             let rt = Arc::clone(&rt_sig_rpc);
-            async move { rt.enqueue_signal_req(req, epoch_now_ms()) }
+            async move {
+                tokio::task::spawn_blocking(move || rt.enqueue_signal_req(req, epoch_now_ms()))
+                    .await
+                    .map_err(|e| {
+                        RpcError::new(RpcErrorCode::InternalError, format!("cron worker join: {e}"))
+                    })?
+            }
         });
     let tool_funcs = [
         Func::tool_typed_null_safe_with_door(

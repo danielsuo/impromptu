@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Notify};
 use tokio_util::sync::CancellationToken;
 
 pub const INBOX_NODE_KIND: &str = "inbox";
@@ -127,6 +127,53 @@ pub struct InboxBroker {
     store: Arc<dyn StoreBackend>,
     caller: Caller,
     state: Arc<Mutex<BrokerState>>,
+    drain_notify: Arc<Notify>,
+}
+
+/// Panic-safe guard ensuring an interaction with `resolving == true` never stays stuck in
+/// `BrokerState::pending` if `mark_terminal` unwinds; notifies any `wait_for_session_drained`
+/// waiters when the in-flight resolution finishes or aborts.
+struct ResolvingGuard {
+    state: Arc<Mutex<BrokerState>>,
+    drain_notify: Arc<Notify>,
+    interaction_id: String,
+    active: bool,
+}
+
+impl ResolvingGuard {
+    fn new(
+        state: &Arc<Mutex<BrokerState>>,
+        drain_notify: &Arc<Notify>,
+        interaction_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            state: Arc::clone(state),
+            drain_notify: Arc::clone(drain_notify),
+            interaction_id: interaction_id.into(),
+            active: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for ResolvingGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let mut g = lock_or_recover(&self.state);
+            if let Some(e) = g.pending.get_mut(&self.interaction_id) {
+                if e.deferred_finish.is_some() {
+                    g.pending.remove(&self.interaction_id);
+                } else {
+                    e.resolving = false;
+                }
+            }
+            drop(g);
+            self.drain_notify.notify_waiters();
+        }
+    }
 }
 
 pub struct PendingInteraction {
@@ -152,6 +199,7 @@ impl InboxBroker {
             store,
             caller,
             state: Arc::new(Mutex::new(s)),
+            drain_notify: Arc::new(Notify::new()),
         }
     }
     pub fn set_default_timeout_ms(&self, ms: u64) {
@@ -425,6 +473,7 @@ impl InboxBroker {
             e.resolving = true;
             e.info.clone()
         };
+        let mut guard = ResolvingGuard::new(&self.state, &self.drain_notify, iid);
         if let Err(err) = self.mark_terminal(caller, &info.inbox_node_id, &d, false) {
             let deferred = {
                 let mut g = lock_or_recover(&self.state);
@@ -447,11 +496,15 @@ impl InboxBroker {
                     .pending
                     .remove(iid)
                     .and_then(|mut e| e.tx.take());
+                guard.disarm();
+                self.drain_notify.notify_waiters();
                 if let Some(tx) = tx {
                     let _ = tx.send(pending_finish);
                 }
                 return Err(err);
             }
+            guard.disarm();
+            self.drain_notify.notify_waiters();
             // Re-check after clearing `resolving` so an external terminal commit whose
             // subscription wakeup saw `resolving == true` is never missed by the waiter.
             if let Some(ed) = self.read_external_decision(&info) {
@@ -464,6 +517,7 @@ impl InboxBroker {
                     }
                 };
                 if let Some(tx) = ext_tx {
+                    self.drain_notify.notify_waiters();
                     let _ = tx.send(ed);
                 }
             }
@@ -492,6 +546,8 @@ impl InboxBroker {
             }
             entry.as_mut().and_then(|e| e.tx.take())
         };
+        guard.disarm();
+        self.drain_notify.notify_waiters();
         if let Some(tx) = tx {
             let _ = tx.send(d);
         }
@@ -510,13 +566,48 @@ impl InboxBroker {
         self.drain_session(sid, reason, true)
     }
 
+    /// Awaits completion of any in-flight `resolving` interactions for `sid` (for example a
+    /// `finish_pending_async` or `resolve_as` commit still finishing when `drain_session` ran).
+    ///
+    /// Waits strictly on the entries that were already `resolving` for `sid` when called, so a
+    /// concurrent future interaction on another turn can never starve this waiter.
+    pub(crate) async fn wait_for_session_drained(&self, sid: &str) {
+        let tracked: Vec<String> = {
+            let g = lock_or_recover(&self.state);
+            g.pending
+                .values()
+                .filter(|e| e.info.session_id == sid && e.resolving)
+                .map(|e| e.info.interaction_id.clone())
+                .collect()
+        };
+        if tracked.is_empty() {
+            return;
+        }
+        loop {
+            let notified = self.drain_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let still_resolving = {
+                let g = lock_or_recover(&self.state);
+                tracked
+                    .iter()
+                    .any(|iid| g.pending.get(iid).is_some_and(|e| e.resolving))
+            };
+            if !still_resolving {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     fn drain_session(
         &self,
         sid: &str,
         reason: &str,
         clear_always_allow: bool,
     ) -> Result<usize, String> {
-        let mut to_commit: Vec<(PendingInteractionInfo, InteractionDecision)> = Vec::new();
+        let mut to_commit: Vec<(PendingInteractionInfo, InteractionDecision, ResolvingGuard)> =
+            Vec::new();
         let mut immediate_notify: Vec<(oneshot::Sender<InteractionDecision>, InteractionDecision)> =
             Vec::new();
         let mut n = 0usize;
@@ -543,7 +634,9 @@ impl InboxBroker {
                     }
                 } else {
                     e.resolving = true;
-                    to_commit.push((e.info.clone(), d));
+                    let guard =
+                        ResolvingGuard::new(&self.state, &self.drain_notify, &e.info.interaction_id);
+                    to_commit.push((e.info.clone(), d, guard));
                 }
             }
         }
@@ -551,7 +644,7 @@ impl InboxBroker {
             let _ = tx.send(d);
         }
         let mut first_err: Option<String> = None;
-        for (info, d) in to_commit {
+        for (info, d, mut guard) in to_commit {
             if let Err(err) = self.mark_terminal(&self.caller, &info.inbox_node_id, &d, true) {
                 if first_err.is_none() {
                     first_err = Some(err);
@@ -561,6 +654,8 @@ impl InboxBroker {
                 .pending
                 .remove(&info.interaction_id)
                 .and_then(|mut e| e.tx.take());
+            guard.disarm();
+            self.drain_notify.notify_waiters();
             if let Some(tx) = tx {
                 let _ = tx.send(d);
             }
@@ -595,11 +690,15 @@ impl InboxBroker {
         info: &PendingInteractionInfo,
         d: &InteractionDecision,
     ) -> bool {
+        let mut guard = ResolvingGuard::new(&self.state, &self.drain_notify, &info.interaction_id);
         let _ = self.mark_terminal(&self.caller, &info.inbox_node_id, d, true);
-        lock_or_recover(&self.state)
+        let removed = lock_or_recover(&self.state)
             .pending
             .remove(&info.interaction_id)
-            .is_some()
+            .is_some();
+        guard.disarm();
+        self.drain_notify.notify_waiters();
+        removed
     }
 
     fn finish_pending(&self, info: &PendingInteractionInfo, d: &InteractionDecision) -> bool {
@@ -623,7 +722,11 @@ impl InboxBroker {
         let d = d.clone();
         match tokio::task::spawn_blocking(move || broker.complete_finish_pending(&info, &d)).await {
             Ok(done) => done,
-            Err(_) => lock_or_recover(&self.state).pending.remove(&iid).is_some(),
+            Err(_) => {
+                let removed = lock_or_recover(&self.state).pending.remove(&iid).is_some();
+                self.drain_notify.notify_waiters();
+                removed
+            }
         }
     }
 
@@ -668,14 +771,20 @@ impl InboxBroker {
 
     fn external_decision(&self, info: &PendingInteractionInfo) -> Option<InteractionDecision> {
         let d = self.read_external_decision(info)?;
-        let mut g = lock_or_recover(&self.state);
-        if g.pending
-            .get(&info.interaction_id)
-            .is_some_and(|e| e.resolving)
-        {
-            return None;
+        let removed = {
+            let mut g = lock_or_recover(&self.state);
+            if g.pending
+                .get(&info.interaction_id)
+                .is_some_and(|e| e.resolving)
+            {
+                return None;
+            }
+            g.pending.remove(&info.interaction_id).map(|_| d)
+        };
+        if removed.is_some() {
+            self.drain_notify.notify_waiters();
         }
-        g.pending.remove(&info.interaction_id).map(|_| d)
+        removed
     }
 
     fn mark_terminal(
@@ -842,13 +951,11 @@ impl Drop for PendingInteraction {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 if self.broker.claim_finish_pending(&self.info, &d) {
                     let broker = self.broker.clone();
-                    let inbox_node_id = self.info.inbox_node_id.clone();
-                    let iid = self.info.interaction_id.clone();
+                    let info = self.info.clone();
                     // Keep `e.resolving = true` until `mark_terminal` returns, then clear from
                     // `pending` off the Tokio worker so `BridgeStoreBackend::block_on` never panics.
                     handle.spawn_blocking(move || {
-                        let _ = broker.mark_terminal(&broker.caller, &inbox_node_id, &d, true);
-                        lock_or_recover(&broker.state).pending.remove(&iid);
+                        broker.complete_finish_pending(&info, &d);
                     });
                 }
                 return;
@@ -1018,5 +1125,128 @@ mod tests {
         }
         drop(pending);
         assert!(broker.pending_for_session("asess-ext-guard").is_empty());
+    }
+
+    #[tokio::test]
+    async fn wait_for_session_drained_wakes_if_mark_terminal_panics() {
+        use impromptu_core::state::{
+            CommitError, CommitMeta, CommitOp, CommitResult, Precondition, StoreRead,
+            StoreReadResult, StoreSubscription, TableSchema, TableSpec,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct PanickingCommitBackend {
+            inner: Arc<impromptu_store::MemoryBackend>,
+            panic_on_cancel: AtomicBool,
+        }
+
+        impl StoreBackend for PanickingCommitBackend {
+            fn ensure_table(&self, schema: &TableSchema) -> Result<(), String> {
+                self.inner.ensure_table(schema)
+            }
+            fn ensure_table_spec(&self, spec: &TableSpec) -> Result<(), String> {
+                self.inner.ensure_table_spec(spec)
+            }
+            fn commit(
+                &self,
+                preconditions: &[Precondition],
+                ops: &[CommitOp],
+            ) -> Result<CommitResult, CommitError> {
+                self.inner.commit(preconditions, ops)
+            }
+            fn commit_with_meta(
+                &self,
+                caller: &str,
+                preconditions: &[Precondition],
+                ops: &[CommitOp],
+                meta: &CommitMeta,
+            ) -> Result<CommitResult, CommitError> {
+                if self.panic_on_cancel.load(Ordering::SeqCst)
+                    && ops.iter().any(|op| {
+                        matches!(
+                            op,
+                            CommitOp::PutNode { body, .. }
+                                if body.get("status").and_then(Value::as_str) == Some("cancelled")
+                        )
+                    })
+                {
+                    panic!("injected mark_terminal panic");
+                }
+                self.inner
+                    .commit_with_meta(caller, preconditions, ops, meta)
+            }
+            fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
+                self.inner.read(req)
+            }
+            fn subscribe(&self, handles: &[Handle]) -> StoreSubscription {
+                self.inner.subscribe(handles)
+            }
+            fn subscribe_all(&self) -> StoreSubscription {
+                self.inner.subscribe_all()
+            }
+        }
+
+        let backend = Arc::new(PanickingCommitBackend {
+            inner: Arc::new(impromptu_store::MemoryBackend::new()),
+            panic_on_cancel: AtomicBool::new(false),
+        });
+        let caller = Caller::agent("agents").unwrap();
+        let broker = InboxBroker::new(backend.clone(), caller, 5_000);
+        let sid = "asess-panic-guard";
+        let req = InteractionRequest {
+            interaction_id: "ix-panic-guard".into(),
+            title: "Confirm action".into(),
+            payload: InteractionPayload::Permission {
+                tool_name: "edit_file".into(),
+                door: DoorClass::TwoWay,
+                scope: None,
+                input_preview: json!({}),
+                reason: None,
+            },
+            timeout_ms: None,
+        };
+        let cancel = CancellationToken::new();
+        let pending = broker
+            .open(
+                InteractionContext {
+                    session_id: sid.into(),
+                    agent_id: "alpha".into(),
+                    runtime_id: "alpha".into(),
+                    turn_id: None,
+                },
+                req,
+                cancel.clone(),
+            )
+            .unwrap();
+        let info = pending.info().clone();
+
+        backend.panic_on_cancel.store(true, Ordering::SeqCst);
+        let d = InteractionDecision::cancelled(&info.interaction_id, "session_cancelled");
+        assert!(broker.claim_finish_pending(&info, &d));
+        assert_eq!(
+            broker
+                .cancel_pending_for_session(sid, "session_cancelled")
+                .unwrap(),
+            1
+        );
+
+        let broker_wait = broker.clone();
+        let waiter = tokio::spawn(async move {
+            broker_wait.wait_for_session_drained(sid).await;
+        });
+
+        let broker_panic = broker.clone();
+        let panic_res = tokio::task::spawn_blocking(move || {
+            broker_panic.complete_finish_pending(&info, &d)
+        })
+        .await;
+        assert!(panic_res.is_err(), "expected injected panic JoinError");
+
+        tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("wait_for_session_drained must wake when mark_terminal panics")
+            .unwrap();
+        assert_eq!(broker.pending_count(), 0);
+        drop(pending);
     }
 }

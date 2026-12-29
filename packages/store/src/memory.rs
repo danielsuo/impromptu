@@ -625,13 +625,14 @@ impl MemoryState {
                 };
                 self.sync_node_tags(&node.id, &node.tags, &event_actor, now);
                 self.nodes.insert(id, node.clone());
-                let pl = node_put_event_payload(
+                let mut pl = node_put_event_payload(
                     &node.id,
                     &node.tags,
                     &node.owner,
                     node.version,
                     &node.body,
                 );
+                crate::policy::stamp_event_payload_scope(&mut pl, &node.id, &node.tags);
                 self.push_event(r, NodePut.as_str(), &event_actor, &node.id, pl, now);
                 r.nodes.push(node);
             }
@@ -681,13 +682,14 @@ impl MemoryState {
                 } else {
                     raw_actor.to_string()
                 };
-                let pl = node_put_event_payload(
+                let mut pl = node_put_event_payload(
                     &node.id,
                     &node.tags,
                     &node.owner,
                     node.version,
                     &node.body,
                 );
+                crate::policy::stamp_event_payload_scope(&mut pl, &node.id, &node.tags);
                 self.push_event(r, NodePut.as_str(), &event_actor, &node.id, pl, now);
                 r.nodes.push(node);
             }
@@ -701,7 +703,9 @@ impl MemoryState {
                         n.deleted = true;
                         n.version += 1;
                         n.updated_at = now;
-                        node_deleted_payload(&id, None, &n.tags, &n.owner, &n.body)
+                        let mut pl = node_deleted_payload(&id, None, &n.tags, &n.owner, &n.body);
+                        crate::policy::stamp_event_payload_scope(&mut pl, &id, &n.tags);
+                        pl
                     });
                 if let Some(pl) = payload {
                     self.purge_node_tags(&id);
@@ -741,12 +745,13 @@ impl MemoryState {
                         self.node_tag_index
                             .insert((t.clone(), node.id.clone()), (actor.to_string(), now));
                     }
-                    let pl = node_tags_event_payload(
+                    let mut pl = node_tags_event_payload(
                         &node.id,
                         &added,
                         &node.tags,
                         node.version,
                     );
+                    crate::policy::stamp_event_payload_scope(&mut pl, &node.id, &node.tags);
                     self.nodes.insert(id, node.clone());
                     self.push_event(r, NodeTagsAdded.as_str(), actor, &node.id, pl, now);
                     r.nodes.push(node);
@@ -783,12 +788,13 @@ impl MemoryState {
                     for t in &removed {
                         self.node_tag_index.remove(&(t.clone(), node.id.clone()));
                     }
-                    let pl = node_tags_event_payload(
+                    let mut pl = node_tags_event_payload(
                         &node.id,
                         &removed,
                         &node.tags,
                         node.version,
                     );
+                    crate::policy::stamp_event_payload_scope(&mut pl, &node.id, &node.tags);
                     self.nodes.insert(id, node.clone());
                     self.push_event(r, NodeTagsRemoved.as_str(), actor, &node.id, pl, now);
                     r.nodes.push(node);
@@ -799,7 +805,12 @@ impl MemoryState {
                 let k = validate_edge_kind(kind.as_deref()).map_err(CommitError::Validation)?;
                 let edge = Edge { src: s.clone(), dst: d.clone(), kind: k.clone(), created_at: now };
                 self.edges.insert((s, d.clone(), k), edge.clone());
-                let pl = edge_event_payload(&edge.src, &edge.dst, &edge.kind);
+                let mut pl = edge_event_payload(&edge.src, &edge.dst, &edge.kind);
+                let src_tags = self
+                    .nodes
+                    .get(&edge.src)
+                    .map_or(&[][..], |n| n.tags.as_slice());
+                crate::policy::stamp_event_payload_scope(&mut pl, &edge.src, src_tags);
                 self.push_event(r, EdgePut.as_str(), actor.trim(), &d, pl, now);
                 r.edges.push(edge);
             }
@@ -807,7 +818,9 @@ impl MemoryState {
                 let (s, d) = (src.trim().to_string(), dst.as_str());
                 let k = validate_edge_kind(kind.as_deref()).map_err(CommitError::Validation)?;
                 if self.edges.remove(&(s.clone(), d.clone(), k.clone())).is_some() {
-                    let pl = edge_event_payload(&s, &d, &k);
+                    let mut pl = edge_event_payload(&s, &d, &k);
+                    let src_tags = self.nodes.get(&s).map_or(&[][..], |n| n.tags.as_slice());
+                    crate::policy::stamp_event_payload_scope(&mut pl, &s, src_tags);
                     self.push_event(r, EdgeDeleted.as_str(), actor.trim(), &d, pl, now);
                 }
             }
@@ -851,12 +864,16 @@ impl MemoryState {
                     })?;
                     let pk = tbl.spec.validate_pk(pk.clone()).map_err(CommitError::Validation)?;
                     let key = MemKey::from_pk(&pk, table).map_err(CommitError::Validation)?;
-                    tbl.rows.remove(&key).map(|_| pk)
+                    tbl.rows.remove(&key).map(|row| (pk, row))
                 };
-                if let Some(pk) = deleted {
+                if let Some((pk, row)) = deleted {
                     r.deleted_rows.push(DeletedRowRef { table: table.clone(), pk: pk.clone() });
                     if !silent {
-                        let pl = table_event_payload(table, &pk, None, None);
+                        let mut pl = table_event_payload(table, &pk, None, None);
+                        crate::policy::stamp_table_event_payload_scope(
+                            &mut pl,
+                            row.columns.get(crate::policy::SCOPE_ID_FIELD),
+                        );
                         let tgt = table_event_target(table, &pk);
                         self.push_event(r, TableDeleted.as_str(), actor.trim(), &tgt, pl, now);
                     }
@@ -917,7 +934,11 @@ fn apply_mem_table_put(
     let row = RowData { columns, version, updated_at };
     tbl.check_unique(&key, &row)?;
     tbl.rows.insert(key, row.clone());
-    let pl = table_event_payload(&spec.name, &pk, row.version, None);
+    let mut pl = table_event_payload(&spec.name, &pk, row.version, None);
+    crate::policy::stamp_table_event_payload_scope(
+        &mut pl,
+        row.columns.get(crate::policy::SCOPE_ID_FIELD),
+    );
     let tgt = table_event_target(&spec.name, &pk);
     Ok((row, pl, tgt))
 }
@@ -964,7 +985,11 @@ fn apply_mem_table_patch(
     }
     tbl.check_unique(&key, &row)?;
     tbl.rows.insert(key, row.clone());
-    let pl = table_event_payload(&spec.name, &pk, row.version, Some(&patched_names));
+    let mut pl = table_event_payload(&spec.name, &pk, row.version, Some(&patched_names));
+    crate::policy::stamp_table_event_payload_scope(
+        &mut pl,
+        row.columns.get(crate::policy::SCOPE_ID_FIELD),
+    );
     let tgt = table_event_target(&spec.name, &pk);
     Ok((row, pl, tgt))
 }

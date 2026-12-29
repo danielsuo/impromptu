@@ -1177,6 +1177,7 @@ export type ViewsNavHost = NavHost;
 
 export interface ViewsDirectStoreOptions {
   readonly directStore?: boolean;
+  readonly directStoreUrl?: string;
   readonly transport?: SyncTransport;
   readonly frameBridge?: FrameHostBridge;
   readonly getViewerUserName?: () => string;
@@ -1230,18 +1231,14 @@ const isRec = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof
 const isArr = Array.isArray;
 const strOf = (v: unknown): string => (typeof v === 'string' ? v : '');
 const numOf = (v: unknown, fb = 0): number => (typeof v === 'number' && Number.isFinite(v) ? v : fb);
+const strArr = (v: unknown): string[] => (isArr(v) ? v.filter((x): x is string => typeof x === 'string') : []);
+const defErr: ViewsDirectErrorFactory = (code, msg, status) => Object.assign(new Error(msg), { code, status });
 
-const CACHEABLE_SOURCES = new Set<string>(['nodes', 'table', 'edges', 'markdown']);
-const nonCacheableRenders = new WeakSet<object>();
+export const CACHEABLE_SOURCES = new Set<string>(['nodes', 'table', 'edges', 'markdown']);
+export const nonCacheableRenders = new WeakSet<object>();
 
 const hasSpecRpc = (spec: unknown): boolean =>
   isRec(spec) && isRec(spec['sources']) && Object.values(spec['sources']).some((s) => isRec(s) && isRec(s['rpc']));
-
-const keySeg = (k: string, pfx: string): string => {
-  if (!k.startsWith(pfx)) return '';
-  const i = k.indexOf(':', pfx.length);
-  return i > pfx.length ? k.slice(pfx.length, i) : '';
-};
 
 export function isClassRenderCacheable(c: ViewClassBody | undefined): boolean {
   if (!c) return true;
@@ -1250,52 +1247,32 @@ export function isClassRenderCacheable(c: ViewClassBody | undefined): boolean {
   return sr === undefined || (isArr(sr) && sr.every((s) => isRec(s) && typeof s['kind'] === 'string' && CACHEABLE_SOURCES.has(s['kind'])));
 }
 
-export function isRenderEntryCacheable(
-  key: string,
-  res: unknown,
-  classes: readonly ViewClassRecord[],
-  instances: readonly ViewInstanceRecord[],
-  details: Readonly<Record<string, ViewClassGetResp>>,
-  req?: ViewRenderReq,
-): boolean {
-  if (!isRec(res) || nonCacheableRenders.has(res)) return false;
-  if (res['paradigm'] === 'imp.frame@1' || res['tainted'] === true || res['frozen'] === true) return false;
-  const doc = isRec(res['ui_document']) ? res['ui_document'] : null;
-  if (doc) {
-    if (isRec(doc['capabilities']) && doc['capabilities']['tainted'] === true) return false;
-    if (doc['queries'] !== undefined) {
-      if (!isRec(doc['queries'])) return false;
-      for (const q of Object.values(doc['queries'])) {
-        if (!isRec(q) || typeof q['kind'] !== 'string' || !CACHEABLE_SOURCES.has(q['kind'])) return false;
-      }
-    }
-  }
-  const iid = req?.instance_id || keySeg(key, 'i:');
-  const inst = iid ? instances.find((r) => r.instance.id === iid)?.instance : undefined;
-  if (inst?.detached_snapshot) return false;
-  const cid = req?.class_id || inst?.class_id || keySeg(key, 'c:');
-  const cr = cid ? classes.find((r) => r.class.id === cid || r.class.slug === cid) : undefined;
-  const dr = cid ? details[cid]?.record : undefined;
-  if (cr && dr) {
-    if (dr.node_version > cr.node_version) return isClassRenderCacheable(dr.class);
-    if (cr.node_version > dr.node_version) return isClassRenderCacheable(cr.class);
-    return isClassRenderCacheable(cr.class) && isClassRenderCacheable(dr.class);
-  }
-  return isClassRenderCacheable(cr?.class ?? dr?.class);
-}
+const DS_ID = /^[a-z0-9][a-z0-9_-]{0,31}$/, DS_REL = /^(?:\/[A-Za-z0-9._-]+)*\/stores\/[a-z0-9][a-z0-9_-]{0,31}$/, DS_BASE = /\/stores\/[^/?#]+$/;
+const dsUrl = (v: unknown): string => {
+  const u = strOf(v).trim().replace(/\/+$/, '');
+  if (!u || /[\x00-\x1f\x7f]|\/\/[^/@]*@/.test(u)) return '';
+  if (DS_REL.test(u)) return /(?:^|\/)\.\.?(?:\/|$)|%2e/i.test(u) ? '' : u;
+  if (/^https?:\/\//i.test(u)) { try { return new URL(u).hostname ? u : ''; } catch { /* bad url */ } }
+  return '';
+};
+export const hasStaticShellMeta = (): boolean =>
+  typeof document !== 'undefined' && typeof document.querySelector === 'function' && Boolean(document.querySelector('meta[name="imp-static-shell"][content="1"]'));
 
-export function filterCacheableRendered(
-  rendered: Readonly<Record<string, ViewRenderResp>>,
-  classes: readonly ViewClassRecord[],
-  instances: readonly ViewInstanceRecord[],
-  details: Readonly<Record<string, ViewClassGetResp>>,
-): Record<string, ViewRenderResp> {
-  const out: Record<string, ViewRenderResp> = {};
-  for (const [k, v] of Object.entries(rendered)) {
-    if (isRenderEntryCacheable(k, v, classes, instances, details)) out[k] = v;
+export function parseDirectStoreCfg(raw: unknown): { readonly s: readonly { readonly id: string; readonly url: string; readonly label?: string }[]; readonly a?: string } | null {
+  if (!isRec(raw) || !isArr(raw['stores'])) return null;
+  const seen = new Set<string>(), s: { readonly id: string; readonly url: string; readonly label?: string }[] = [];
+  for (const it of raw['stores']) {
+    if (!isRec(it)) return null;
+    const id = strOf(it['id']).trim(), url = DS_ID.test(id) ? dsUrl(it['url']) : '', label = strOf(it['label']).trim();
+    if (!url || seen.has(id)) return null;
+    seen.add(id);
+    s.push(label ? { id, url, label } : { id, url });
   }
-  return out;
+  if (!s.length) return null;
+  const a = [raw['activeStoreId'], raw['active_store_id'], raw['default_store']].map((v) => strOf(v).trim()).find((c) => seen.has(c));
+  return a ? { s, a } : { s };
 }
+export const readDirectStoreCfg = () => parseDirectStoreCfg((globalThis as Record<string, unknown>)['__impDirectStoreConfig']);
 
 export function resolveDirectTransport(opts?: ViewsDirectStoreOptions): DirectTransportShape | null {
   const tr = (opts?.transport ?? opts?.frameBridge?.transport) as DirectTransportShape | undefined;
@@ -1305,16 +1282,26 @@ export function resolveDirectTransport(opts?: ViewsDirectStoreOptions): DirectTr
 export function isDirectStoreMode(client: ViewsHttpClient, opts?: ViewsDirectStoreOptions): boolean {
   if (opts?.directStore !== undefined) return opts.directStore;
   const tr = resolveDirectTransport(opts);
-  if (tr && tr.mode !== 'legacy' && ('pool' in tr || typeof tr.query === 'function')) return true;
-  const base = (client.baseUrl ?? '').replace(/\/+$/, '');
-  return /\/stores\/[^/?#]+$/.test(base);
+  if (tr?.mode === 'legacy') return false;
+  if ((tr && ('pool' in tr || typeof tr.query === 'function')) || dsUrl(opts?.directStoreUrl)) return true;
+  return DS_BASE.test((client.baseUrl ?? '').replace(/\/+$/, ''))
+    || (client as ViewsHttpClient & { readonly directStore?: unknown }).directStore === true
+    || Boolean(readDirectStoreCfg()) || hasStaticShellMeta();
 }
 
 const V1_PFX = '/api' + '/v1/';
-const v1Path = (client: ViewsHttpClient, sid: string, seg: string): string => {
-  const base = (client.baseUrl ?? '').replace(/\/+$/, '');
-  const p = `${V1_PFX}${seg}`;
-  return sid && sid !== 'default' && !/\/stores\/[^/?#]+$/.test(base) ? `/stores/${enc(sid)}${p}` : p;
+export const v1Path = (client: ViewsHttpClient, sid: string, seg: string, host?: ViewsDirectStoreOptions): string => {
+  const base = (client.baseUrl ?? '').replace(/\/+$/, ''), p = `${V1_PFX}${seg}`, w = (sid || '').trim();
+  if (DS_BASE.test(base)) return p;
+  const strip = (u: string): string => (u === base ? '' : base.startsWith('/') && u.startsWith(`${base}/`) ? u.slice(base.length) : u) + p;
+  const exp = dsUrl(host?.directStoreUrl);
+  if (exp) return strip(exp);
+  const cfg = readDirectStoreCfg();
+  if (cfg) {
+    const e = cfg.s.find((x) => x.id === w) ?? (!w || w === 'default' ? (cfg.s.find((x) => x.id === cfg.a) ?? cfg.s[0]) : undefined);
+    return e ? strip(e.url) : `/stores/${enc(w)}${p}`;
+  }
+  return hasStaticShellMeta() ? `/stores/${enc(w || 'default')}${p}` : w && w !== 'default' ? `/stores/${enc(w)}${p}` : p;
 };
 
 const normV1Err = (err: unknown, mkErr: ViewsDirectErrorFactory): Error => {
@@ -1373,7 +1360,7 @@ const mkNode = (raw: unknown): NodeRecord | null => {
   if (raw['deleted'] === true) return null;
   return {
     id: raw['id'],
-    tags: isArr(raw['tags']) ? raw['tags'].filter((t): t is string => typeof t === 'string') : [],
+    tags: strArr(raw['tags']),
     owner: strOf(raw['owner']),
     body: raw['body'] as JsonObject,
     version: numOf(raw['version']),
@@ -1453,9 +1440,7 @@ function compileViewSpecClient(
     const rd = src['read'];
     if (isRec(rd['Nodes'])) {
       const nd = rd['Nodes'];
-      const tags = isArr(nd['tags']) ? nd['tags'].filter((x): x is string => typeof x === 'string') : [];
-      const anyTags = isArr(nd['any_tags']) ? nd['any_tags'].filter((x): x is string => typeof x === 'string') : [];
-      const excludeTags = isArr(nd['exclude_tags']) ? nd['exclude_tags'].filter((x): x is string => typeof x === 'string') : [];
+      const tags = strArr(nd['tags']), anyTags = strArr(nd['any_tags']), excludeTags = strArr(nd['exclude_tags']);
       for (const t of [...tags, ...anyTags]) { reads.push(t); caps.add(`state.read:${t}`); }
       queries[name] = {
         kind: 'nodes',
@@ -1551,56 +1536,13 @@ export interface DirectViewsOpContext {
   readonly mkErr: ViewsDirectErrorFactory;
 }
 
-export async function probeDirectOp(
-  client: ViewsHttpClient,
-  sid: string,
-  opId: string,
-  sig: AbortSignal,
-  host?: ViewsDirectStoreOptions,
-): Promise<OpProbeResult | null> {
-  const tr = resolveDirectTransport(host);
-  if (tr?.probeOp) {
-    return tr.probeOp(sid, opId, sig).catch(() => null);
-  }
-  try {
-    const r = await client.fetch(v1Path(client, sid, `ops/${enc(opId)}`), { signal: sig });
-    if (r.status === 404) return { status: 'not_found', committed: false };
-    const raw = await r.json().catch(() => null);
-    if (r.status === 409 && isRec(raw) && raw['code'] === 'E_OP_UNKNOWN') {
-      return { status: 'unknown', committed: false, code: 'E_OP_UNKNOWN', ...(typeof raw['error'] === 'string' && { error: raw['error'] }) };
-    }
-    if (!r.ok || !isRec(raw)) return null;
-    const rec = isRec(raw['record']) ? raw['record'] : raw;
-    const st = rec['status'] === 'pending' || rec['status'] === 'committed' || rec['status'] === 'rejected' ? rec['status'] : 'unknown';
-    return {
-      status: st,
-      committed: st === 'committed',
-      ...(typeof rec['seq'] === 'number' && { headSeq: rec['seq'] }),
-      ...(typeof rec['head_seq'] === 'number' && { headSeq: rec['head_seq'] }),
-      ...(typeof rec['boot_id'] === 'string' && { bootId: rec['boot_id'] }),
-      ...(typeof rec['code'] === 'string' && { code: rec['code'] }),
-      ...(typeof rec['error'] === 'string' && { error: rec['error'] }),
-      ...(rec['outcome'] !== undefined && { outcome: rec['outcome'] as JsonValue }),
-    };
-  } catch {
-    return null;
-  }
-}
-
-export function extractDirectCreatedInstId(raw: unknown): string {
-  if (!isRec(raw)) return '';
-  if (isArr(raw['nodes'])) {
-    for (const n of raw['nodes']) {
-      if (isRec(n) && typeof n['id'] === 'string' && n['id'].startsWith('vi_')) return n['id'];
-    }
-  }
-  const i = isRec(raw['instance'])
-    ? raw['instance']
-    : isRec(raw['record']) && isRec(raw['record']['instance'])
-      ? raw['record']['instance']
-      : null;
-  return typeof i?.['id'] === 'string' ? i['id'] : (typeof raw['instance_id'] === 'string' ? raw['instance_id'] : '');
-}
+const v1Post = <T>(c: ViewsHttpClient, sid: string, seg: string, body: unknown, sig: AbortSignal, host?: ViewsDirectStoreOptions, opId?: string): Promise<T> =>
+  c.json<T>(v1Path(c, sid, seg, host), {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...(opId && { 'Idempotency-Key': opId }) },
+    body: JSON.stringify(body),
+    signal: sig,
+  });
 
 async function v1ReadRaw(
   client: ViewsHttpClient,
@@ -1608,7 +1550,7 @@ async function v1ReadRaw(
   read: unknown,
   sig: AbortSignal,
   host?: ViewsDirectStoreOptions,
-  mkErr: ViewsDirectErrorFactory = (code, msg, status) => Object.assign(new Error(msg), { code, status }),
+  mkErr: ViewsDirectErrorFactory = defErr,
 ): Promise<Record<string, unknown>> {
   const tr = resolveDirectTransport(host);
   const dsClient = tr?.client?.(sid);
@@ -1630,9 +1572,9 @@ async function v1ReadRaw(
         const nd = read['Nodes'];
         const res = await tr.read(sid, {
           kind: 'nodes',
-          ...(isArr(nd['tags']) && { tags: nd['tags'].filter((t): t is string => typeof t === 'string') }),
-          ...(isArr(nd['any_tags']) && { anyTags: nd['any_tags'].filter((t): t is string => typeof t === 'string') }),
-          ...(isArr(nd['exclude_tags']) && { excludeTags: nd['exclude_tags'].filter((t): t is string => typeof t === 'string') }),
+          ...(isArr(nd['tags']) && { tags: strArr(nd['tags']) }),
+          ...(isArr(nd['any_tags']) && { anyTags: strArr(nd['any_tags']) }),
+          ...(isArr(nd['exclude_tags']) && { excludeTags: strArr(nd['exclude_tags']) }),
           ...(typeof nd['limit'] === 'number' && { limit: nd['limit'] }),
         }, sig);
         return { Nodes: res.kind === 'nodes' ? res.items : [] };
@@ -1654,12 +1596,7 @@ async function v1ReadRaw(
     }
   }
   try {
-    const env = await client.json<{ readonly result?: unknown }>(v1Path(client, sid, 'read'), {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ op: 'read', read }),
-      signal: sig,
-    });
+    const env = await v1Post<{ readonly result?: unknown }>(client, sid, 'read', { op: 'read', read }, sig, host);
     return isRec(env?.result) ? env.result : {};
   } catch (e) {
     throw normV1Err(e, mkErr);
@@ -1672,7 +1609,7 @@ async function v1QueryTaggedRaw(
   query: Record<string, unknown>,
   sig: AbortSignal,
   host?: ViewsDirectStoreOptions,
-  mkErr: ViewsDirectErrorFactory = (code, msg, status) => Object.assign(new Error(msg), { code, status }),
+  mkErr: ViewsDirectErrorFactory = defErr,
 ): Promise<{ readonly items: readonly { readonly node: NodeRecord; readonly out_edges: readonly Record<string, unknown>[] }[]; readonly exhausted: boolean }> {
   const tr = resolveDirectTransport(host);
   const dsClient = tr?.client?.(sid);
@@ -1712,12 +1649,7 @@ async function v1QueryTaggedRaw(
     return { items: list.flatMap((x) => { const n = mkNode(x); return n ? [{ node: n, out_edges: [] }] : []; }), exhausted: list.length < lim };
   }
   try {
-    const env = await client.json<unknown>(v1Path(client, sid, 'query'), {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ op: 'tagged_page', query }),
-      signal: sig,
-    });
+    const env = await v1Post<unknown>(client, sid, 'query', { op: 'tagged_page', query }, sig, host);
     return parseItems(env);
   } catch (e) {
     throw normV1Err(e, mkErr);
@@ -1732,7 +1664,7 @@ async function v1CommitRaw(
   ops: readonly CommitOp[],
   sig: AbortSignal,
   host?: ViewsDirectStoreOptions,
-  mkErr: ViewsDirectErrorFactory = (code, msg, status) => Object.assign(new Error(msg), { code, status }),
+  mkErr: ViewsDirectErrorFactory = defErr,
 ): Promise<Record<string, unknown>> {
   const tr = resolveDirectTransport(host);
   const dsClient = tr?.client?.(sid);
@@ -1755,12 +1687,7 @@ async function v1CommitRaw(
     return { head_seq: r.headSeq, client_op_id: opId, deduped: Boolean(r.deduplicated) };
   }
   try {
-    const res = await client.json<Record<string, unknown>>(v1Path(client, sid, 'commit'), {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'Idempotency-Key': opId },
-      body: JSON.stringify({ client_op_id: opId, preconditions, ops }),
-      signal: sig,
-    });
+    const res = await v1Post<Record<string, unknown>>(client, sid, 'commit', { client_op_id: opId, preconditions, ops }, sig, host, opId);
     return isRec(res) ? res : {};
   } catch (e) {
     throw normV1Err(e, mkErr);

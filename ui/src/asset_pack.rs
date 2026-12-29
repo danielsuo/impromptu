@@ -80,6 +80,7 @@ pub const EXTRA_UI_JS: &[&str] = &[
     "ui/components/frame_helpers.js",
     "ui/components/grid.js",
     "ui/components/kpi.js",
+    "ui/components/listening_pill.js",
     "ui/components/menu.js",
     "ui/components/meter.js",
     "ui/components/plot.js",
@@ -103,6 +104,190 @@ pub const EXTRA_UI_JS: &[&str] = &[
     "ui/core/transports/memory.js",
     "ui/core/webmcp/browser.js",
 ];
+
+/// Logical path of the synthesized eager shell UI stylesheet bundle under `/assets/<hash>/`.
+pub const UI_CSS_BUNDLE_LOGICAL: &str = "ui/bundle.css";
+
+const SW_VERSION_PLACEHOLDER: &str = "__IMP_UI_VERSION__";
+const SW_MANIFEST_PLACEHOLDER: &str = "__IMP_ASSET_MANIFEST_HASH__";
+const SW_INSTANCE_ID_PLACEHOLDER: &str = "__IMP_INSTANCE_ID__";
+const SW_BASE_PATH_PLACEHOLDER: &str = "__IMP_BASE_PATH__";
+const SW_HOT_RELOAD_PLACEHOLDER: &str = "__IMP_HOT_RELOAD__";
+
+/// Partition selector for domain-free UI stylesheet bundling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiCssBundleKind {
+    /// Core theme + boot + eager shell component stylesheets (`ui/bundle.css`).
+    Shell,
+    /// Secondary component stylesheets deferred off the cold shell (`ui/components-extra.css`).
+    Extra,
+    /// All non-lazy UI stylesheets (`theme` + `boot` + non-lazy components) for unbundled fallback.
+    NonLazy,
+}
+
+impl UiCssBundleKind {
+    pub fn file_name(self) -> &'static str {
+        match self {
+            Self::Shell | Self::NonLazy => "bundle.css",
+            Self::Extra => "components-extra.css",
+        }
+    }
+}
+
+/// Computes a CSP v3 `'sha256-<base64>'` source expression over exact inline script/style bytes.
+pub fn csp_sha256_source(content: &str) -> String {
+    let digest = Sha256::digest(content.as_bytes());
+    format!(
+        "'sha256-{}'",
+        base64::engine::general_purpose::STANDARD.encode(digest)
+    )
+}
+
+/// Builds the canonical `@imp/*` ES module importmap JSON (with `<` escaped as `\u003c`).
+pub fn build_importmap_json(base_path: &str, hash: &str) -> Result<String, String> {
+    let mut imports = BTreeMap::new();
+    imports.insert(
+        "@imp/theme".to_string(),
+        format!("{base_path}/assets/{hash}/ui/theme/index.js"),
+    );
+    imports.insert(
+        "@imp/core/".to_string(),
+        format!("{base_path}/assets/{hash}/ui/core/"),
+    );
+    imports.insert(
+        "@imp/components/".to_string(),
+        format!("{base_path}/assets/{hash}/ui/components/"),
+    );
+    serde_json::to_string(&serde_json::json!({ "imports": imports }))
+        .map(|s| s.replace('<', "\\u003c"))
+        .map_err(|e| format!("serialize importmap: {e}"))
+}
+
+/// Returns `true` when `bytes` is UTF-8 CSS free of `@import`, `@namespace`, and relative `url(...)`
+/// references (only `data:` and `#fragment` URLs are allowed) so bundling under `ui/bundle.css`
+/// preserves asset URL resolution and cascade semantics.
+pub fn css_chunk_is_bundle_safe(bytes: &[u8]) -> bool {
+    let Ok(txt) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let lower = txt.to_ascii_lowercase();
+    if lower.contains("@import") || lower.contains("@namespace") {
+        return false;
+    }
+    let mut rest = lower.as_str();
+    while let Some(idx) = rest.find("url(") {
+        let after = rest[idx + 4..].trim_start();
+        let unquoted = after
+            .strip_prefix('"')
+            .or_else(|| after.strip_prefix('\''))
+            .unwrap_or(after)
+            .trim_start();
+        if !(unquoted.starts_with("data:") || unquoted.starts_with('#')) {
+            return false;
+        }
+        rest = &rest[idx + 4..];
+    }
+    true
+}
+
+/// Returns cascade-ordered logical `ui/*.css` keys for the given [`UiCssBundleKind`].
+pub fn ordered_ui_css_keys(manifest: &AssetManifest, kind: UiCssBundleKind) -> Vec<&str> {
+    let mut keys: Vec<&str> = Vec::with_capacity(manifest.assets.len());
+    if !manifest.assets.contains_key("ui/theme.css") {
+        return keys;
+    }
+    if kind != UiCssBundleKind::Extra {
+        keys.push("ui/theme.css");
+        for extra in [
+            "ui/theme/themes/warm-paper.css",
+            "ui/theme/themes/terminal.css",
+            "ui/theme/themes/terminal-one-dark.css",
+            "ui/boot.css",
+        ] {
+            if manifest.assets.contains_key(extra) {
+                keys.push(extra);
+            }
+        }
+    }
+    for key in manifest.assets.keys() {
+        if !(key.starts_with("ui/components/") && key.ends_with(".css")) {
+            continue;
+        }
+        let k = key.as_str();
+        let include = match kind {
+            UiCssBundleKind::Shell => !LAZY_UI_CSS.contains(&k) && !EXTRA_UI_CSS.contains(&k),
+            UiCssBundleKind::Extra => EXTRA_UI_CSS.contains(&k),
+            UiCssBundleKind::NonLazy => !LAZY_UI_CSS.contains(&k),
+        };
+        if include {
+            keys.push(k);
+        }
+    }
+    keys
+}
+
+/// Escapes `s` for safe embedding inside a single-quoted JavaScript string literal.
+fn escape_js_single_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '<' => out.push_str("\\u003c"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Substitutes `__IMP_*__` placeholders in `/sw.js` bytes; returns `None` when no placeholders exist
+/// (or when input is not UTF-8) so placeholder-free custom `sw.js` files remain byte-for-byte untouched.
+pub fn substitute_sw_placeholders(
+    bytes: &[u8],
+    ui_version: &str,
+    asset_manifest_hash: &str,
+    instance_id: &str,
+    base_path: &str,
+    hot_reload: bool,
+) -> Option<Vec<u8>> {
+    let txt = std::str::from_utf8(bytes).ok()?;
+    if !(txt.contains(SW_MANIFEST_PLACEHOLDER)
+        || txt.contains(SW_VERSION_PLACEHOLDER)
+        || txt.contains(SW_INSTANCE_ID_PLACEHOLDER)
+        || txt.contains(SW_BASE_PATH_PLACEHOLDER)
+        || txt.contains(SW_HOT_RELOAD_PLACEHOLDER))
+    {
+        return None;
+    }
+    let ver = if ui_version.is_empty() {
+        asset_manifest_hash
+    } else {
+        ui_version
+    };
+    let replaced = txt
+        .replace(
+            SW_MANIFEST_PLACEHOLDER,
+            &escape_js_single_quoted(asset_manifest_hash),
+        )
+        .replace(SW_VERSION_PLACEHOLDER, &escape_js_single_quoted(ver))
+        .replace(
+            SW_INSTANCE_ID_PLACEHOLDER,
+            &escape_js_single_quoted(instance_id),
+        )
+        .replace(
+            SW_BASE_PATH_PLACEHOLDER,
+            &escape_js_single_quoted(base_path),
+        )
+        .replace(
+            SW_HOT_RELOAD_PLACEHOLDER,
+            if hot_reload { "1" } else { "" },
+        );
+    Some(replaced.into_bytes())
+}
 
 pub(crate) const SANDBOX_ASSET_CSP: &str = "default-src 'none'; sandbox";
 
@@ -1024,6 +1209,37 @@ mod tests {
         }
         for k in LAZY_UI_CSS.iter().chain(LAZY_UI_JS.iter()) {
             assert!(m.assets.contains_key(*k), "missing lazy asset {k}");
+        }
+        // Verify embedded `SW_JS` substitutes every `__IMP_*__` placeholder cleanly and embedded CSS is bundle-safe.
+        let sw = substitute_sw_placeholders(
+            embedded_ui_assets_bundle().sw_js,
+            &m.ui_version,
+            &m.asset_manifest_hash,
+            "",
+            "/sub",
+            false,
+        )
+        .expect("embedded SW_JS must carry placeholders");
+        let sw_txt = std::str::from_utf8(&sw).expect("utf8 sw.js");
+        for ph in [
+            SW_VERSION_PLACEHOLDER,
+            SW_MANIFEST_PLACEHOLDER,
+            SW_INSTANCE_ID_PLACEHOLDER,
+            SW_BASE_PATH_PLACEHOLDER,
+            SW_HOT_RELOAD_PLACEHOLDER,
+        ] {
+            assert!(!sw_txt.contains(ph), "unsubstituted {ph} in embedded sw.js");
+        }
+        assert!(
+            !sw_txt.contains("'__IMP_"),
+            "unexpected remaining '__IMP_*__' placeholder in embedded sw.js"
+        );
+        let shell_keys = ordered_ui_css_keys(m, UiCssBundleKind::Shell);
+        let extra_keys = ordered_ui_css_keys(m, UiCssBundleKind::Extra);
+        assert!(!shell_keys.is_empty() && extra_keys.len() == EXTRA_UI_CSS.len());
+        for key in shell_keys.iter().chain(extra_keys.iter()) {
+            let bytes = (embedded_ui_assets_bundle().lookup_asset)(key).expect("lookup css");
+            assert!(css_chunk_is_bundle_safe(bytes), "{key} must be bundle-safe");
         }
     }
 

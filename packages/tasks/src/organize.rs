@@ -6,7 +6,6 @@ use crate::badge::{edge_list_kind_or_bounded, load_active_tasks, load_nodes_by_t
 use crate::config::{TaskOrganizeConfig, OrganizeMode};
 use crate::dag::format_commit_err;
 use crate::engine::now_unix_ms;
-use crate::pulse::proposal_pulse_signal;
 use crate::types::{
     build_dag_epoch_bump, build_seq_put_op, clean_single_line, has_tag, is_container_node,
     read_dag_epoch_state, read_seq_state, strip_managed_caller_tags, TaskGrouping,
@@ -812,14 +811,13 @@ impl Plugin for TaskOrganize {
                             EVENT_TASK_PROPOSAL_CREATED,
                             json!({ "proposal_id": pid }),
                         ));
-                        out = out.with_emit(proposal_pulse_signal(&pid, &pid, None, now_ms));
                     }
                     Ok(out)
                 }
             }),
             "Periodic bottom-up clustering sweep over standalone tasks on cron.tick.",
             &[],
-            &[EVENT_TASK_GROUPED, EVENT_TASK_PROPOSAL_CREATED, crate::types::EVENT_PULSE_SIGNAL],
+            &[EVENT_TASK_GROUPED, EVENT_TASK_PROPOSAL_CREATED],
             &["node:*", "nodes?*", "edges?*"],
             &[],
             &["store"],

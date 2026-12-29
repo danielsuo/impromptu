@@ -20,8 +20,8 @@ use super::scope_rbac::{
     check_edge_controller_conflict_async, check_forbid_dst_prefixes, check_forbid_proto_keys,
     check_forbidden_regex_on_body, check_node_party_prior_and_next,
     check_prior_node_visible_for_write, eval_scope_access_async, extract_lock_paths,
-    is_lock_active, json_number_ge, node_matches_selector, opaque_deny,
-    validate_commit_preconditions_opaque, ScopeOpKind, ScopeSubject,
+    is_delegated_scope_policy_write_async, is_lock_active, json_number_ge, node_matches_selector,
+    opaque_deny, validate_commit_preconditions_opaque, NodePartyMode, ScopeOpKind, ScopeSubject,
 };
 use super::validate_node_with_builtin_state;
 use crate::backend::{
@@ -124,7 +124,14 @@ impl<'a> CommitEvalContext<'a> {
                         self.check_node_rbac(rbac, Some(nid), &prev.tags, &prev.body, true)
                             .await?;
                     } else {
-                        self.check_node_id_prefix_rbac(rbac, nid, &json!({}))?;
+                        let delegated = is_delegated_scope_policy_write_async(
+                            rbac,
+                            self.scope_subject(),
+                            nid,
+                            self.sf,
+                        )
+                        .await?;
+                        self.check_node_id_prefix_rbac(rbac, nid, &json!({}), delegated)?;
                     }
                 }
                 CommitOp::AddTags { id, .. } | CommitOp::RemoveTags { id, .. } => {
@@ -247,6 +254,19 @@ impl<'a> CommitEvalContext<'a> {
             check_prior_node_visible_for_write(&self.subj.principal, self.subj.role, prev)?;
         }
         let s_subj = self.scope_subject();
+        let delegate_scope_policy = match (is_write, nid) {
+            (true, Some(id)) => {
+                is_delegated_scope_policy_write_async(rbac, s_subj, id, self.sf).await?
+            }
+            _ => false,
+        };
+        let party_mode = if !is_write {
+            NodePartyMode::Read
+        } else if delegate_scope_policy {
+            NodePartyMode::WriteDelegatedScopePolicy
+        } else {
+            NodePartyMode::Write
+        };
         check_node_party_prior_and_next(
             rbac,
             s_subj,
@@ -254,10 +274,10 @@ impl<'a> CommitEvalContext<'a> {
             tags,
             body,
             prev_opt,
-            is_write,
+            party_mode,
         )?;
         if let Some(id) = nid {
-            self.check_node_id_prefix_rbac(rbac, id, body)?;
+            self.check_node_id_prefix_rbac(rbac, id, body, delegate_scope_policy)?;
             if let Some(acl_pfx) = rbac.scope_acl_node_prefix.as_deref() {
                 if let Some(scope_id) = id.strip_prefix(acl_pfx) {
                     let party_ok = rbac
@@ -297,6 +317,9 @@ impl<'a> CommitEvalContext<'a> {
             }
         }
         for (kind, rule) in &rbac.node_kind_rules {
+            if delegate_scope_policy && kind == "policy" {
+                continue;
+            }
             if tags.iter().any(|t| t == kind) {
                 let min_role = if is_write {
                     rule.min_write_role
@@ -342,8 +365,12 @@ impl<'a> CommitEvalContext<'a> {
         rbac: &PolicyRbacDoc,
         nid: &str,
         body: &Value,
+        delegate_scope_policy: bool,
     ) -> Result<(), CommitError> {
         for (pfx, rule) in &rbac.node_id_prefix_rules {
+            if delegate_scope_policy && pfx == "policy:" {
+                continue;
+            }
             if nid.starts_with(pfx.as_str()) {
                 if let Some(req) = rule.min_write_role {
                     let elev_ok = rule

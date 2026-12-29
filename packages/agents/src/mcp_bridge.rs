@@ -1756,13 +1756,60 @@ impl CronTriggerStatus {
     }
 }
 
+/// Canonical `cron_trigger` `source_kind` aligned with `packages/cron`'s `ListenerKind` wire enum
+/// (kept local so `packages/agents` maintains zero sibling crate dependency on `impromptu_cron`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CronTriggerSourceKind {
+    #[default]
+    Schedule,
+    Webhook,
+    Queue,
+    Websocket,
+    Mail,
+    Cdc,
+    Signal,
+    QuotaReset,
+}
+
+impl CronTriggerSourceKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Schedule => "schedule",
+            Self::Webhook => "webhook",
+            Self::Queue => "queue",
+            Self::Websocket => "websocket",
+            Self::Mail => "mail",
+            Self::Cdc => "cdc",
+            Self::Signal => "signal",
+            Self::QuotaReset => "quota_reset",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim() {
+            "schedule" => Ok(Self::Schedule),
+            "webhook" => Ok(Self::Webhook),
+            "queue" => Ok(Self::Queue),
+            "websocket" => Ok(Self::Websocket),
+            "mail" => Ok(Self::Mail),
+            "cdc" => Ok(Self::Cdc),
+            "signal" => Ok(Self::Signal),
+            "quota_reset" => Ok(Self::QuotaReset),
+            other => Err(format!(
+                "invalid cron trigger source_kind '{other}' (expected one of schedule, webhook, queue, websocket, mail, cdc, signal, quota_reset)"
+            )),
+        }
+    }
+}
+
 /// Durable Store-backed cron trigger record compatible with `packages/cron`'s `cron_trigger` nodes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CronTriggerRecord {
     pub id: String,
     pub tenant_id: String,
     pub name: String,
-    pub source_kind: String,
+    pub source_kind: CronTriggerSourceKind,
     pub status: CronTriggerStatus,
     pub every_secs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1798,7 +1845,7 @@ impl CronTriggerRecord {
         let mut tags = vec![
             NODE_KIND_CRON_TRIGGER.into(),
             format!("tenant:{}", self.tenant_id),
-            format!("source:{}", self.source_kind),
+            format!("source:{}", self.source_kind.as_str()),
             format!("status:{}", self.status.as_str()),
         ];
         if let Some(sid) = &self.target_session_id {
@@ -1867,13 +1914,16 @@ impl CronTriggerRecord {
             .get("signal_only")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let source_kind = node
+        let source_kind = match node
             .body
             .get("source_kind")
             .or_else(|| spec.get("source_kind"))
             .and_then(Value::as_str)
-            .unwrap_or(if signal_only { "signal" } else { "schedule" })
-            .to_string();
+        {
+            Some(raw) => CronTriggerSourceKind::parse(raw)?,
+            None if signal_only => CronTriggerSourceKind::Signal,
+            None => CronTriggerSourceKind::Schedule,
+        };
         let every_secs = spec.get("every_secs").and_then(Value::as_u64).unwrap_or(0);
         let cron = opt_non_empty_str(spec.get("cron"));
         let prompt = opt_non_empty_str(spec.get("prompt"));

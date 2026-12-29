@@ -4,12 +4,16 @@
 //! allowlisted `/stores/{store_id}/*` HTTP/SSE pass-through proxy.
 
 use crate::asset_pack::{
-    build_v2_static_shell_csp, is_racy_mtime, is_sha16, parse_strict_prefixed_path,
-    read_confined_file_checked, stamp_public_cors_headers, stat_confined_file, strict_asset_mime,
-    try_embedded_ui_assets_bundle, AssetManifest, CspNonce, EmbeddedPluginAssetPack, FileMetaStamp,
-    MAX_UI_ASSET_BYTES, MIN_CLIENT_SCHEMA_VERSION, SANDBOX_ASSET_CSP, UI_ASSETS_ROOT_ENV,
+    build_importmap_json, build_v2_static_shell_csp, csp_sha256_source, css_chunk_is_bundle_safe,
+    is_racy_mtime, is_sha16, map_logical_ui_path_to_disk, minify_css_bundle, ordered_ui_css_keys,
+    parse_strict_prefixed_path, read_confined_file_checked, stamp_public_cors_headers,
+    stat_confined_file, strict_asset_mime, substitute_sw_placeholders,
+    try_embedded_ui_assets_bundle, AssetManifest, CspNonce, EmbeddedPluginAssetPack,
+    FileMetaStamp, UiCssBundleKind, EXTRA_UI_JS, MAX_UI_ASSET_BYTES, MIN_CLIENT_SCHEMA_VERSION,
+    SANDBOX_ASSET_CSP, UI_ASSETS_ROOT_ENV, UI_CSS_BUNDLE_LOGICAL,
 };
 use crate::auth::TrustedProxy;
+use crate::esm_bundle::EXTRA_CSS_PREAMBLE;
 use crate::frame::{
     build_static_asset_manifest, cap_asset_options_response, escape_html,
     finalize_static_frame_scoped_src_url, frame_err, is_cap_scoped_asset_path,
@@ -65,6 +69,84 @@ const PERMISSIONS_POLICY_MIC_SELF: &str = "camera=(), microphone=(self), geoloca
 const PERM_HDR: HeaderName = HeaderName::from_static("permissions-policy");
 const CORP_HDR: HeaderName = HeaderName::from_static("cross-origin-resource-policy");
 const DEFAULT_MANIFEST_BYTES: &[u8] = include_bytes!("../static/manifest.webmanifest");
+/// Exact legacy 96-byte iconless manifest stub previously embedded by host wrappers; upgraded to
+/// [`DEFAULT_MANIFEST_BYTES`] while preserving any other custom manifest verbatim.
+const LEGACY_ICONLESS_MANIFEST_STUB: &[u8] =
+    br#"{"name":"Impromptu","short_name":"Impromptu","start_url":"/","display":"standalone","scope":"/"}"#;
+
+fn render_canonical_static_shell(
+    base_path: &str,
+    hash: &str,
+    ui_version: &str,
+    has_shell_boot: bool,
+    importmap_json: &str,
+    css_links: &str,
+) -> String {
+    let boot_js = if has_shell_boot { "ui/shell_boot.js" } else { "ui/boot.js" };
+    let esc_base = escape_html(base_path);
+    let esc_hash = escape_html(hash);
+    let esc_ver = escape_html(ui_version);
+    let logo_v = LogoColors::default().cache_key();
+    let manifest_href = prefix_base_path(base_path, "/manifest.webmanifest");
+    format!(
+        "<!doctype html>\n\
+<html lang=\"en\" dir=\"ltr\" data-theme=\"terminal-one-dark\" data-scheme=\"dark\">\n\
+<head>\n\
+  <meta charset=\"utf-8\">\n\
+  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content\">\n\
+  <meta name=\"color-scheme\" content=\"dark\">\n\
+  <meta name=\"theme-color\" content=\"#282c34\">\n\
+  <meta name=\"imp-asset-manifest\" content=\"{esc_hash}\">\n\
+  <meta name=\"imp-ui-build-id\" content=\"{esc_ver}\">\n\
+  <meta name=\"imp-base-path\" content=\"{esc_base}\">\n\
+  <meta name=\"imp-static-shell\" content=\"1\">\n\
+  <title>Impromptu</title>\n\
+  <script type=\"importmap\">{importmap_json}</script>\n\
+{css_links}\
+  <link rel=\"manifest\" href=\"{manifest_href}\" crossorigin=\"use-credentials\">\n\
+  <link rel=\"icon\" href=\"{esc_base}/icon-192.png?v={logo_v}\" type=\"image/png\" sizes=\"192x192\">\n\
+  <link rel=\"icon\" href=\"{esc_base}/icon-512.png?v={logo_v}\" type=\"image/png\" sizes=\"512x512\">\n\
+  <link rel=\"icon\" href=\"{esc_base}/favicon.svg?v={logo_v}\" type=\"image/svg+xml\" sizes=\"any\">\n\
+  <link rel=\"apple-touch-icon\" href=\"{esc_base}/apple-touch-icon.png?v={logo_v}\" sizes=\"180x180\">\n\
+  <meta name=\"mobile-web-app-capable\" content=\"yes\">\n\
+  <meta name=\"apple-mobile-web-app-capable\" content=\"yes\">\n\
+  <meta name=\"apple-mobile-web-app-status-bar-style\" content=\"black-translucent\">\n\
+  <meta name=\"apple-mobile-web-app-title\" content=\"Impromptu\">\n\
+</head>\n\
+<body>\n\
+  <div id=\"imp-root\" data-imp-static-ui=\"1\"></div>\n\
+  <script type=\"module\" src=\"{esc_base}/assets/{esc_hash}/{boot_js}\"></script>\n\
+</body>\n\
+</html>\n"
+    )
+}
+
+/// Renders the canonical static PWA shell HTML for [`StaticUiHost`] frontends and mobile runtimes.
+pub fn build_static_shell_html(
+    hash: &str,
+    ui_version: &str,
+    has_shell_boot: bool,
+    base_path: &str,
+) -> String {
+    let importmap_json = build_importmap_json(base_path, hash).unwrap_or_else(|_| {
+        format!(
+            "{{\"imports\":{{\"@imp/theme\":\"{base_path}/assets/{hash}/ui/theme/index.js\",\"@imp/core/\":\"{base_path}/assets/{hash}/ui/core/\",\"@imp/components/\":\"{base_path}/assets/{hash}/ui/components/\"}}}}"
+        )
+    });
+    let esc_base = escape_html(base_path);
+    let esc_hash = escape_html(hash);
+    let css_links = format!(
+        "  <link rel=\"stylesheet\" href=\"{esc_base}/assets/{esc_hash}/{UI_CSS_BUNDLE_LOGICAL}\" data-imp-ui-bundle=\"1\">\n"
+    );
+    render_canonical_static_shell(
+        base_path,
+        hash,
+        ui_version,
+        has_shell_boot,
+        &importmap_json,
+        &css_links,
+    )
+}
 const DEFAULT_FRAME_HTML: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Impromptu Frame\
 </title></head><body><div id=\"imp-frame-root\" data-imp-frame=\"1\"></div>\
@@ -101,6 +183,10 @@ pub struct StaticUiConfig {
     pub ui_version: String, pub asset_manifest_hash: String,
     pub max_proxy_body_bytes: usize, pub proxy_connect_timeout: Duration,
     pub trusted_proxies: Vec<IpCidr>, pub frame_rate_limit: FrameRateLimitConfig,
+    /// Optional validated non-secret chat channel for in-app UI feedback (`[ui.feedback].channel`).
+    pub feedback_channel: Option<String>,
+    /// Optional sanitized SingleUser owner display name exposed on `/api/mvp/plugins` (`None` on `MultiUser`).
+    pub user_name: Option<String>,
 }
 impl Default for StaticUiConfig {
     fn default() -> Self {
@@ -112,8 +198,71 @@ impl Default for StaticUiConfig {
             ui_version: env!("CARGO_PKG_VERSION").into(), asset_manifest_hash: "none".into(),
             max_proxy_body_bytes: DEFAULT_MAX_PROXY_BODY_BYTES, proxy_connect_timeout: Duration::from_secs(10),
             trusted_proxies: Vec::new(), frame_rate_limit: FrameRateLimitConfig::default(),
+            feedback_channel: None, user_name: None,
         }
     }
+}
+
+/// Validates and trims an optional non-secret feedback channel name (`[a-z0-9][a-z0-9_-]*` with at
+/// most one `::` separator, `1..=64` bytes; e.g. `main`, `imp::flywheel`, `ops::feedback`).
+pub fn validate_static_feedback_channel(raw: &str) -> Result<String, String> {
+    if raw.chars().any(char::is_control) {
+        return Err("feedback_channel must not contain control characters".into());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("feedback_channel must not be empty".into());
+    }
+    if trimmed.len() > 64 {
+        return Err("feedback_channel must be at most 64 bytes".into());
+    }
+    let is_seg = |s: &str| {
+        let mut bs = s.bytes();
+        bs.next().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            && bs.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    };
+    let valid = match trimmed.split_once("::") {
+        Some((lhs, rhs)) => is_seg(lhs) && is_seg(rhs),
+        None => is_seg(trimmed),
+    };
+    if !valid {
+        return Err(format!(
+            "feedback_channel '{trimmed}' must match [a-z0-9][a-z0-9_-]*(::[a-z0-9][a-z0-9_-]*)?"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Sanitizes an optional human display name for `StaticUiHost` `/api/mvp/plugins`.
+/// Strips `human:` prefixes and `@domain` suffixes, rejects non-human principal prefixes and
+/// generic placeholders (`human`, `owner`, `local`, `user`, `you`), and restricts characters to
+/// `[A-Za-z0-9._-]` (lowercased, `<= 64` bytes) so filesystem paths or secrets are never surfaced.
+pub fn sanitize_static_user_name(raw: &str) -> Option<String> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains('\\') {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for forbidden in ["agent:", "role:", "system:", "store:", "node:"] {
+        if lower.starts_with(forbidden) {
+            return None;
+        }
+    }
+    let without_prefix =
+        lower.strip_prefix("human:").unwrap_or(&lower).trim().trim_start_matches('@');
+    let local_part = without_prefix.split('@').next().unwrap_or("");
+    let clean: String = local_part
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .take(64)
+        .collect();
+    if clean.is_empty() || matches!(clean.as_str(), "human" | "owner" | "local" | "user" | "you") {
+        return None;
+    }
+    Some(clean)
 }
 
 /// Validation or construction error returned by [`StaticUiHostBuilder::build`].
@@ -155,6 +304,20 @@ impl StaticUiHostBuilder {
     pub fn build(self) -> Result<StaticUiHost, StaticUiHostError> {
         let cfg = self.config;
         let base_path = normalize_static_base_path(&cfg.base_path).map_err(StaticUiHostError::InvalidConfig)?;
+        let feedback_channel = cfg
+            .feedback_channel
+            .as_deref()
+            .map(validate_static_feedback_channel)
+            .transpose()
+            .map_err(StaticUiHostError::InvalidConfig)?;
+        let user_name = match cfg.user_name.as_deref() {
+            Some(raw) => Some(sanitize_static_user_name(raw).ok_or_else(|| {
+                StaticUiHostError::InvalidConfig(
+                    "user_name must be a safe non-generic human handle without paths or control characters".into(),
+                )
+            })?),
+            None => None,
+        };
         let meta_ok = |s: &str| (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
         if !meta_ok(&cfg.ui_version) || !meta_ok(&cfg.asset_manifest_hash) { return Err(StaticUiHostError::InvalidConfig("bad ui_version or manifest hash".into())); }
         if cfg.max_proxy_body_bytes == 0 || cfg.proxy_connect_timeout.is_zero() { return Err(StaticUiHostError::InvalidConfig("proxy limit/timeout must be > 0".into())); }
@@ -172,7 +335,8 @@ impl StaticUiHostBuilder {
         let overlay_cfg = cfg.ui_assets_root.map(|root| plugin_assets::validate_overlay_config(root, cfg.ui_assets_plugin_subdirs)).transpose()?;
         let stores = proxy::validate_stores(cfg.default_stores, &cfg.proxy_stores, &base_path)?;
         proxy::validate_default_store(cfg.default_store.as_deref(), &stores)?;
-        let (shell_csp, pair_csp_connect) = build_csp_policies(&cfg.shell_script_hashes, &cfg.allowed_store_origins, &stores, cfg.allow_any_https_store)?;
+        let (shell_csp, pair_csp_connect, shell_csp_connect) = build_csp_policies(&cfg.shell_script_hashes, &cfg.allowed_store_origins, &stores, cfg.allow_any_https_store)?;
+        let shell_script_hashes = cfg.shell_script_hashes;
         let mut embedded = HashMap::with_capacity(self.embedded.len());
         for (raw, bytes) in self.embedded {
             let s = raw.strip_prefix('/').unwrap_or(&raw);
@@ -188,19 +352,53 @@ impl StaticUiHostBuilder {
         let manifest = build_static_asset_manifest(&cfg.ui_version, &cfg.asset_manifest_hash, [&disk_mf, &emb_mf], embedded.iter().map(|(k, (b, _))| (k.as_str(), b.as_ref())));
         let boot_id = next_static_boot_id();
         let probe_json = build_probe_json(&boot_id, &cfg.ui_version);
-        let (hello_json, config_json) = proxy::build_discovery_json(&cfg.ui_version, &cfg.asset_manifest_hash, &base_path, &stores, cfg.default_store.as_deref());
+        let (hello_json, config_json) = proxy::build_discovery_json(
+            &cfg.ui_version,
+            &cfg.asset_manifest_hash,
+            &base_path,
+            &stores,
+            cfg.default_store.as_deref(),
+            feedback_channel.as_deref(),
+        );
         let version_json = build_version_json(&cfg.ui_version, &cfg.asset_manifest_hash);
-        let mvp_raw = embedded.get("mvp_plugins.json").map(|(b, _)| b.clone()).unwrap_or_else(|| plugin_assets::build_mvp_plugins_json(&cfg.ui_version, &cfg.asset_manifest_hash, &base_path, &embedded, &pack_state));
+        let mvp_raw = embedded.get("mvp_plugins.json").map(|(b, _)| b.clone()).unwrap_or_else(|| {
+            plugin_assets::build_mvp_plugins_json(
+                &cfg.ui_version,
+                &cfg.asset_manifest_hash,
+                &base_path,
+                &embedded,
+                &pack_state,
+                feedback_channel.as_deref(),
+                user_name.as_deref(),
+            )
+        });
         let embedded_plugins = plugin_assets::collect_embedded_plugins(&embedded, &base_path, &pack_state).map_err(StaticUiHostError::InvalidAsset)?;
-        let overlay = overlay_cfg.map(|oc| plugin_assets::OverlayState::new(oc, &cfg.ui_version, &cfg.asset_manifest_hash, cfg.default_store.clone(), &pack_state, &manifest.assets, &embedded));
+        let overlay = overlay_cfg.map(|oc| {
+            plugin_assets::OverlayState::new(
+                oc,
+                plugin_assets::OverlayBaseMeta {
+                    ui_version: &cfg.ui_version,
+                    manifest_hash: &cfg.asset_manifest_hash,
+                    default_store: cfg.default_store.clone(),
+                    feedback_channel: feedback_channel.clone(),
+                    user_name: user_name.clone(),
+                },
+                &pack_state,
+                &manifest.assets,
+                &embedded,
+            )
+        });
         let mvp_etag = weak_etag(&mvp_raw).ok_or_else(|| StaticUiHostError::InvalidConfig("bad mvp etag".into()))?;
         let proxy_client = (!cfg.proxy_stores.is_empty()).then(|| Client::builder().redirect(Policy::none()).no_proxy().connect_timeout(cfg.proxy_connect_timeout).build().map_err(|e| StaticUiHostError::HttpClient(e.to_string()))).transpose()?;
         Ok(StaticUiHost { state: Arc::new(HostState {
-            base_path, ui_dir, overlay, boot_id, probe_json, embedded, embedded_plugins, shell_csp, pair_csp_connect, stores, default_store: cfg.default_store, hello_json, config_json, version_json,
+            base_path, ui_dir, overlay, boot_id, probe_json, embedded, embedded_plugins,
+            shell_csp, shell_csp_connect, shell_script_hashes, pair_csp_connect,
+            stores, default_store: cfg.default_store, hello_json, config_json, version_json,
             mvp_plugins_json: (mvp_raw, mvp_etag), manifest, frames: FrameRegistry::default(),
             proxy_stores: cfg.proxy_stores, proxy_client, max_proxy_body_bytes: cfg.max_proxy_body_bytes,
             trusted_proxies: cfg.trusted_proxies, frame_limiter: Mutex::new(rate_limit::FrameRateLimiter::new(cfg.frame_rate_limit)),
             disk_etags: Mutex::new(DiskEtagCache::default()),
+            css_bundle_cache: Mutex::new(None),
         }) })
     }
 }
@@ -256,16 +454,27 @@ impl DiskEtagCache {
     }
 }
 
+#[derive(Clone)]
+struct CachedCssBundles {
+    manifest_hash: String,
+    shell: Option<(Bytes, HeaderValue)>,
+    extra: Option<(Bytes, HeaderValue)>,
+    /// `true` when `shell` is present and `ui/components-extra.css` will also return 200.
+    both_ready: bool,
+}
+
 pub(super) struct HostState {
     base_path: String, ui_dir: Option<PathBuf>, overlay: Option<plugin_assets::OverlayState>,
     boot_id: String, probe_json: Bytes, embedded: HashMap<String, (Bytes, HeaderValue)>,
     embedded_plugins: plugin_assets::EmbeddedPlugins,
-    shell_csp: HeaderValue, pair_csp_connect: String, stores: Vec<StoreEndpoint>, default_store: Option<String>,
+    shell_csp: HeaderValue, shell_csp_connect: String, shell_script_hashes: Vec<String>,
+    pair_csp_connect: String, stores: Vec<StoreEndpoint>, default_store: Option<String>,
     hello_json: Bytes, config_json: Bytes, version_json: Bytes, mvp_plugins_json: (Bytes, HeaderValue),
     manifest: AssetManifest, frames: FrameRegistry,
     proxy_stores: BTreeMap<String, Url>, proxy_client: Option<Client>,
     max_proxy_body_bytes: usize, trusted_proxies: Vec<IpCidr>,
     frame_limiter: Mutex<rate_limit::FrameRateLimiter>, disk_etags: Mutex<DiskEtagCache>,
+    css_bundle_cache: Mutex<Option<CachedCssBundles>>,
 }
 
 #[derive(Clone, Copy)]
@@ -334,7 +543,9 @@ async fn load_asset(state: &Arc<HostState>, rel: &str, segs: Vec<String>, cap: u
 
 async fn load_asset_with_overlay(state: &Arc<HostState>, ov: Option<&plugin_assets::OverlaySnapshot>, rel: &str, segs: Vec<String>, cap: u64, cond: Option<&HeaderMap>) -> Result<Lookup, StatusCode> {
     if let Some(ov) = ov {
-        return plugin_assets::load_overlay_asset(state, ov, rel, &segs, cap, cond).await;
+        let hit = plugin_assets::load_overlay_asset(state, ov, rel, &segs, cap, cond).await?;
+        if !matches!(hit, Lookup::Absent) { return Ok(hit); }
+        return try_load_synthesized_ui_css_bundle(state, Some(ov), &segs, cond).await;
     }
     let embedded_plugin_asset = segs.len() >= 4 && segs[0] == "plugin-assets" && {
         let key = (segs[1].clone(), segs[2].clone());
@@ -344,12 +555,141 @@ async fn load_asset_with_overlay(state: &Arc<HostState>, ov: Option<&plugin_asse
     };
     if !embedded_plugin_asset {
         if let Some(root) = state.ui_dir.clone() {
-            let (st, rc, hdrs) = (Arc::clone(state), rel.to_string(), cond.cloned());
-            let res = tokio::task::spawn_blocking(move || load_disk(&st, &root, &rc, &segs, cap, hdrs.as_ref())).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+            let (st, rc, segs_c, hdrs) = (Arc::clone(state), rel.to_string(), segs.clone(), cond.cloned());
+            let res = tokio::task::spawn_blocking(move || load_disk(&st, &root, &rc, &segs_c, cap, hdrs.as_ref())).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
             if !matches!(res, Lookup::Absent) { return Ok(res); }
         }
     }
-    Ok(lookup_embedded(state, rel, cond))
+    let emb = lookup_embedded(state, rel, cond);
+    if !matches!(emb, Lookup::Absent) { return Ok(emb); }
+    try_load_synthesized_ui_css_bundle(state, None, &segs, cond).await
+}
+
+fn parse_ui_css_bundle_request(segs: &[String], active_hash: &str) -> Option<UiCssBundleKind> {
+    match segs {
+        [a, h, u, f] if a == "assets" && h == active_hash && u == "ui" => match f.as_str() {
+            "bundle.css" => Some(UiCssBundleKind::Shell),
+            "components-extra.css" => Some(UiCssBundleKind::Extra),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+async fn load_raw_ui_asset_bytes(
+    state: &Arc<HostState>,
+    ov: Option<&plugin_assets::OverlaySnapshot>,
+    active_hash: &str,
+    logical_key: &str,
+) -> Result<Option<Bytes>, StatusCode> {
+    let mut segs = Vec::with_capacity(4);
+    segs.push("assets".to_string());
+    segs.push(active_hash.to_string());
+    segs.extend(logical_key.split('/').map(str::to_string));
+    let rel = segs.join("/");
+    if let Some(ov_snap) = ov {
+        return match plugin_assets::load_overlay_asset(state, ov_snap, &rel, &segs, MAX_UI_ASSET_BYTES, None).await? {
+            Lookup::Found(b, _) => Ok(Some(b)),
+            _ => Ok(None),
+        };
+    }
+    if let Some(root) = state.ui_dir.clone() {
+        let logical = logical_key.to_string();
+        let segs_c = segs.clone();
+        let disk = tokio::task::spawn_blocking(move || -> Result<Option<Bytes>, StatusCode> {
+            let refs: Vec<&str> = segs_c.iter().map(String::as_str).collect();
+            if let Some(data) = read_confined_file_checked(&root, &refs, MAX_UI_ASSET_BYTES).map_err(|_| StatusCode::FORBIDDEN)? {
+                return Ok(Some(Bytes::from(data)));
+            }
+            for cand in map_logical_ui_path_to_disk(&logical) {
+                let crefs: Vec<&str> = cand.iter().map(String::as_str).collect();
+                if let Some(data) = read_confined_file_checked(&root, &crefs, MAX_UI_ASSET_BYTES).map_err(|_| StatusCode::FORBIDDEN)? {
+                    return Ok(Some(Bytes::from(data)));
+                }
+            }
+            Ok(None)
+        }).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+        if disk.is_some() { return Ok(disk); }
+    }
+    if let Some((b, _)) = state.embedded.get(&rel).or_else(|| state.embedded.get(&format!("assets/{logical_key}"))) {
+        return Ok(Some(b.clone()));
+    }
+    Ok(None)
+}
+
+async fn resolve_synthesized_css_bundles(
+    state: &Arc<HostState>,
+    ov: Option<&plugin_assets::OverlaySnapshot>,
+) -> Result<CachedCssBundles, StatusCode> {
+    let active_mf = ov.map_or(&state.manifest, |o| &o.manifest);
+    let active_hash = active_mf.asset_manifest_hash.as_str();
+    let cacheable = state.ui_dir.is_none();
+    if cacheable {
+        if let Some(hit) = lock_or_recover(&state.css_bundle_cache).as_ref().filter(|c| c.manifest_hash == active_hash).cloned() {
+            return Ok(hit);
+        }
+    }
+    let build_one = |kind: UiCssBundleKind, entries: &[(String, Bytes)]| -> Option<(Bytes, HeaderValue)> {
+        if entries.is_empty() { return None; }
+        let sheets: Vec<(&str, &[u8])> = entries.iter().map(|(k, b)| (k.strip_prefix("ui/").unwrap_or(k.as_str()), b.as_ref())).collect();
+        let (raw, _map) = minify_css_bundle(kind.file_name(), &sheets);
+        if (raw.len() as u64) > MAX_UI_ASSET_BYTES { return None; }
+        let etag = weak_etag(&raw)?;
+        Some((Bytes::from(raw), etag))
+    };
+
+    let extra_keys: Vec<String> = ordered_ui_css_keys(active_mf, UiCssBundleKind::Extra).into_iter().map(str::to_string).collect();
+    let mut extra_safe = true;
+    let mut extra_entries = Vec::with_capacity(extra_keys.len());
+    for key in &extra_keys {
+        match load_raw_ui_asset_bytes(state, ov, active_hash, key).await {
+            Ok(Some(b)) if css_chunk_is_bundle_safe(&b) => extra_entries.push((key.clone(), b)),
+            _ => { extra_safe = false; break; }
+        }
+    }
+    let extra = if extra_safe { build_one(UiCssBundleKind::Extra, &extra_entries) } else { None };
+
+    let shell_keys: Vec<String> = ordered_ui_css_keys(active_mf, UiCssBundleKind::Shell).into_iter().map(str::to_string).collect();
+    let mut shell_safe = extra_safe && !shell_keys.is_empty();
+    let mut shell_entries = Vec::with_capacity(shell_keys.len());
+    if shell_safe {
+        for key in &shell_keys {
+            match load_raw_ui_asset_bytes(state, ov, active_hash, key).await {
+                Ok(Some(b)) if css_chunk_is_bundle_safe(&b) => shell_entries.push((key.clone(), b)),
+                _ => { shell_safe = false; break; }
+            }
+        }
+    }
+    let shell = if shell_safe { build_one(UiCssBundleKind::Shell, &shell_entries) } else { None };
+    let both_ready = shell.is_some() && extra.is_some();
+    let built = CachedCssBundles { manifest_hash: active_hash.to_string(), shell, extra, both_ready };
+    if cacheable {
+        *lock_or_recover(&state.css_bundle_cache) = Some(built.clone());
+    }
+    Ok(built)
+}
+
+async fn try_load_synthesized_ui_css_bundle(
+    state: &Arc<HostState>,
+    ov: Option<&plugin_assets::OverlaySnapshot>,
+    segs: &[String],
+    cond: Option<&HeaderMap>,
+) -> Result<Lookup, StatusCode> {
+    let active_mf = ov.map_or(&state.manifest, |o| &o.manifest);
+    let Some(kind) = parse_ui_css_bundle_request(segs, &active_mf.asset_manifest_hash) else {
+        return Ok(Lookup::Absent);
+    };
+    let bundles = resolve_synthesized_css_bundles(state, ov).await?;
+    let hit = match kind {
+        UiCssBundleKind::Shell | UiCssBundleKind::NonLazy => bundles.shell,
+        UiCssBundleKind::Extra => bundles.extra,
+    };
+    let Some((bytes, etag)) = hit else { return Ok(Lookup::Absent) };
+    if cond.is_some_and(|h| etag.to_str().is_ok_and(|s| if_none_match_weak(h, s))) {
+        Ok(Lookup::NotModified(etag))
+    } else {
+        Ok(Lookup::Found(bytes, etag))
+    }
 }
 
 pub(super) fn lookup_embedded(state: &HostState, rel: &str, cond: Option<&HeaderMap>) -> Lookup {
@@ -376,6 +716,7 @@ fn load_disk(state: &HostState, root: &Path, rel: &str, segs: &[String], cap: u6
 }
 
 fn serve_bytes_cached(method: &Method, headers: &HeaderMap, bytes: Bytes, mime: &'static str, cc: &'static str, etag: Option<HeaderValue>) -> Result<Response, StatusCode> {
+    let len = bytes.len();
     let etag = match etag { Some(e) => e, None => weak_etag(&bytes).ok_or(StatusCode::INTERNAL_SERVER_ERROR)? };
     let (status, body) = if etag.to_str().is_ok_and(|s| if_none_match_weak(headers, s)) { (StatusCode::NOT_MODIFIED, Body::empty()) }
         else if *method == Method::HEAD { (StatusCode::OK, Body::empty()) } else { (StatusCode::OK, Body::from(bytes)) };
@@ -383,7 +724,14 @@ fn serve_bytes_cached(method: &Method, headers: &HeaderMap, bytes: Bytes, mime: 
     let h = resp.headers_mut();
     h.insert(header::ETAG, etag); h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cc));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")); h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
-    if status == StatusCode::OK { h.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime)); }
+    if status == StatusCode::OK {
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+        if *method == Method::HEAD {
+            if let Ok(cl) = HeaderValue::from_str(&len.to_string()) {
+                h.insert(header::CONTENT_LENGTH, cl);
+            }
+        }
+    }
     Ok(resp)
 }
 
@@ -392,17 +740,301 @@ async fn handle_asset(State(state): State<Arc<HostState>>, method: Method, Origi
     serve_resolved_asset(&state, &method, &headers, rel_path, resolve_asset_route(rel_path)?).await
 }
 
+fn is_static_shell_html(txt: &str) -> bool {
+    txt.contains("name=\"imp-static-shell\"")
+        || txt.contains("name='imp-static-shell'")
+        || txt.contains("data-imp-static-ui=\"1\"")
+        || txt.contains("data-imp-static-ui='1'")
+}
+
+fn is_legacy_manifest_stub(raw: &[u8]) -> bool {
+    raw == LEGACY_ICONLESS_MANIFEST_STUB
+}
+
+fn extract_inline_importmap_body(html: &str) -> Option<&str> {
+    for tag in ["<script type=\"importmap\">", "<script type='importmap'>"] {
+        if let Some(idx) = html.find(tag) {
+            let start = idx + tag.len();
+            let end = html[start..].find("</script>")? + start;
+            return Some(&html[start..end]);
+        }
+    }
+    None
+}
+
+fn build_shell_csp_with_extra_hashes(state: &HostState, extra_hashes: &[String]) -> HeaderValue {
+    if extra_hashes.is_empty() {
+        return state.shell_csp.clone();
+    }
+    let mut hashes = Vec::with_capacity(state.shell_script_hashes.len() + extra_hashes.len());
+    hashes.extend(state.shell_script_hashes.iter().cloned());
+    for h in extra_hashes {
+        if !hashes.contains(h) {
+            hashes.push(h.clone());
+        }
+    }
+    let csp = build_v2_static_shell_csp(&hashes, &[]).replacen("connect-src 'self'", &state.shell_csp_connect, 1);
+    HeaderValue::from_str(&csp).unwrap_or_else(|_| state.shell_csp.clone())
+}
+
+fn canonical_importmap_matches(im: &str, base_path: &str, hash: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(im) else {
+        return false;
+    };
+    let Some(obj) = val.as_object() else { return false };
+    if obj.len() != 1 {
+        return false;
+    }
+    let Some(imports) = obj.get("imports").and_then(|v| v.as_object()) else {
+        return false;
+    };
+    if imports.len() != 3 {
+        return false;
+    }
+    for pfx in [base_path, "."] {
+        let theme = format!("{pfx}/assets/{hash}/ui/theme/index.js");
+        let core = format!("{pfx}/assets/{hash}/ui/core/");
+        let comps = format!("{pfx}/assets/{hash}/ui/components/");
+        if imports.get("@imp/theme").and_then(|v| v.as_str()) == Some(theme.as_str())
+            && imports.get("@imp/core/").and_then(|v| v.as_str()) == Some(core.as_str())
+            && imports.get("@imp/components/").and_then(|v| v.as_str()) == Some(comps.as_str())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn canonical_importmap_hashes_in_html(
+    html: &str,
+    base_path: &str,
+    active_mf: &AssetManifest,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let hash = &active_mf.asset_manifest_hash;
+    if !active_mf.theme_bootstrap.is_empty()
+        && html.contains(&format!("<script>{}</script>", active_mf.theme_bootstrap))
+    {
+        out.push(csp_sha256_source(&active_mf.theme_bootstrap));
+    }
+    if let Some(im) = extract_inline_importmap_body(html) {
+        if canonical_importmap_matches(im, base_path, hash) {
+            out.push(csp_sha256_source(im));
+        }
+    }
+    out
+}
+
+fn enrich_static_shell_html(
+    raw: Bytes,
+    base_path: &str,
+    active_mf: &AssetManifest,
+    ui_css_bundled: bool,
+) -> (Bytes, Vec<String>) {
+    let Ok(txt) = std::str::from_utf8(&raw) else {
+        return (raw, Vec::new());
+    };
+    if !is_static_shell_html(txt) {
+        return (raw, Vec::new());
+    }
+    if txt.contains("<script type=\"importmap\">") || txt.contains("<script type='importmap'>") {
+        let hash = active_mf.asset_manifest_hash.as_str();
+        let mut out_txt = txt.to_string();
+        if out_txt.contains("data-imp-ui-bundle=\"1\"") && !ui_css_bundled {
+            for pfx in [base_path, "."] {
+                let bundle_tag = format!(
+                    "<link rel=\"stylesheet\" href=\"{pfx}/assets/{hash}/{UI_CSS_BUNDLE_LOGICAL}\" data-imp-ui-bundle=\"1\">"
+                );
+                if out_txt.contains(&bundle_tag) {
+                    let mut fallback_links = String::new();
+                    let keys = ordered_ui_css_keys(active_mf, UiCssBundleKind::NonLazy);
+                    if keys.is_empty() {
+                        fallback_links.push_str(&format!(
+                            "<link rel=\"stylesheet\" href=\"{pfx}/assets/{hash}/ui/theme.css\">\n  \
+                             <link rel=\"stylesheet\" href=\"{pfx}/assets/{hash}/ui/boot.css\">"
+                        ));
+                    } else {
+                        for (idx, key) in keys.into_iter().enumerate() {
+                            if idx > 0 { fallback_links.push_str("\n  "); }
+                            fallback_links.push_str(&format!(
+                                "<link rel=\"stylesheet\" href=\"{pfx}/assets/{hash}/{key}\">"
+                            ));
+                        }
+                    }
+                    out_txt = out_txt.replacen(&bundle_tag, &fallback_links, 1);
+                    break;
+                }
+            }
+        }
+        let hashes = canonical_importmap_hashes_in_html(&out_txt, base_path, active_mf);
+        return if out_txt == txt { (raw, hashes) } else { (Bytes::from(out_txt), hashes) };
+    }
+    let hash = active_mf.asset_manifest_hash.as_str();
+    let ver = active_mf.ui_version.as_str();
+    let Ok(importmap_json) = build_importmap_json(base_path, hash) else {
+        return (raw, Vec::new());
+    };
+    if !(txt.contains("</head>") || txt.to_ascii_lowercase().contains("</head>")) {
+        return (raw, Vec::new());
+    }
+    let has_shell_boot = txt.contains("ui/shell_boot.js") || !txt.contains("ui/boot.js");
+    let esc_base = escape_html(base_path);
+    let esc_hash = escape_html(hash);
+    let mut css_links = String::new();
+    if ui_css_bundled {
+        css_links.push_str(&format!(
+            "  <link rel=\"stylesheet\" href=\"{esc_base}/assets/{esc_hash}/{UI_CSS_BUNDLE_LOGICAL}\" data-imp-ui-bundle=\"1\">\n"
+        ));
+    } else {
+        let keys = ordered_ui_css_keys(active_mf, UiCssBundleKind::NonLazy);
+        if keys.is_empty() {
+            css_links.push_str(&format!(
+                "  <link rel=\"stylesheet\" href=\"{esc_base}/assets/{esc_hash}/ui/theme.css\">\n\
+  <link rel=\"stylesheet\" href=\"{esc_base}/assets/{esc_hash}/ui/boot.css\">\n"
+            ));
+        } else {
+            for key in keys {
+                css_links.push_str(&format!(
+                    "  <link rel=\"stylesheet\" href=\"{esc_base}/assets/{esc_hash}/{key}\">\n"
+                ));
+            }
+        }
+    }
+    let enriched = render_canonical_static_shell(
+        base_path,
+        hash,
+        ver,
+        has_shell_boot,
+        &importmap_json,
+        &css_links,
+    );
+    (Bytes::from(enriched), vec![csp_sha256_source(&importmap_json)])
+}
+
+fn is_extra_ui_js_asset(rel: &str) -> bool {
+    let Some(rest) = rel.strip_prefix("assets/") else {
+        return false;
+    };
+    let logical = rest
+        .split_once('/')
+        .filter(|(h, _)| is_sha16(h))
+        .map_or(rest, |(_, r)| r);
+    // Only `ui/components/*` entries in `EXTRA_UI_JS` render `EXTRA_UI_CSS` components;
+    // pure `ui/core/*` helpers (such as `ui/core/commands.js`, imported during direct-store
+    // boot on cold `/`) carry no stylesheet dependency and must not trigger `components-extra.css`.
+    logical.starts_with("ui/components/") && EXTRA_UI_JS.contains(&logical)
+}
+
+fn prepend_extra_css_preamble(raw: Bytes) -> (Bytes, bool) {
+    let Ok(txt) = std::str::from_utf8(&raw) else {
+        return (raw, false);
+    };
+    if txt.contains("data-imp-ui-extra-bundle") || txt.contains(EXTRA_CSS_PREAMBLE) {
+        return (raw, false);
+    }
+    let mut out = Vec::with_capacity(EXTRA_CSS_PREAMBLE.len() + 1 + raw.len());
+    out.extend_from_slice(EXTRA_CSS_PREAMBLE.as_bytes());
+    out.push(b'\n');
+    out.extend_from_slice(&raw);
+    if (out.len() as u64) > MAX_UI_ASSET_BYTES {
+        return (raw, false);
+    }
+    (Bytes::from(out), true)
+}
+
+async fn is_ui_css_bundled(
+    state: &Arc<HostState>,
+    ov: Option<&plugin_assets::OverlaySnapshot>,
+) -> Result<bool, StatusCode> {
+    if resolve_synthesized_css_bundles(state, ov).await?.both_ready {
+        return Ok(true);
+    }
+    let active_mf = ov.map_or(&state.manifest, |o| &o.manifest);
+    let active_hash = active_mf.asset_manifest_hash.as_str();
+    let has_bundle = load_raw_ui_asset_bytes(state, ov, active_hash, UI_CSS_BUNDLE_LOGICAL)
+        .await?
+        .is_some();
+    if !has_bundle {
+        return Ok(false);
+    }
+    Ok(load_raw_ui_asset_bytes(
+        state,
+        ov,
+        active_hash,
+        &format!("ui/{}", UiCssBundleKind::Extra.file_name()),
+    )
+    .await?
+    .is_some())
+}
+
 async fn serve_resolved_asset(state: &Arc<HostState>, method: &Method, headers: &HeaderMap, rel_path: &str, r: AssetRoute) -> Result<Response, StatusCode> {
     let (rel, segs, mime, cc, kind) = (r.rel, r.segs, r.mime, r.cc, r.kind);
     let ov = plugin_assets::refresh_overlay(state).await;
     if segs.first().map(String::as_str) == Some("plugin-assets") {
         plugin_assets::authorize_plugin_asset_segs(state, ov.as_deref(), &segs, false).await?;
     }
-    let cond = (rel != "manifest.webmanifest" || state.base_path.is_empty()).then_some(headers);
+    let active_mf = ov.as_deref().map_or(&state.manifest, |o| &o.manifest);
+    let is_extra_js = is_extra_ui_js_asset(&rel);
+    let transforms_body = matches!(kind, AssetKind::Shell)
+        || rel == "sw.js"
+        || rel == "manifest.webmanifest"
+        || is_extra_js;
+    let cond = (!transforms_body).then_some(headers);
+    let mut shell_extra_hashes: Vec<String> = Vec::new();
     let mut resp = match load_asset_with_overlay(state, ov.as_deref(), &rel, segs, MAX_UI_ASSET_BYTES, cond).await? {
         Lookup::NotModified(e) => serve_bytes_cached(method, headers, Bytes::new(), mime, cc, Some(e))?,
-        Lookup::Found(b, _) if rel == "manifest.webmanifest" && !state.base_path.is_empty() => {
-            serve_bytes_cached(method, headers, rewrite_manifest_base(b, &state.base_path), mime, cc, None)?
+        Lookup::Found(b, e) if matches!(kind, AssetKind::Shell) => {
+            let needs_bundle_check = std::str::from_utf8(&b).ok().is_some_and(|txt| {
+                is_static_shell_html(txt)
+                    && ((!txt.contains("<script type=\"importmap\">")
+                        && !txt.contains("<script type='importmap'>"))
+                        || txt.contains("data-imp-ui-bundle=\"1\""))
+            });
+            let ui_css_bundled = if needs_bundle_check {
+                is_ui_css_bundled(state, ov.as_deref()).await?
+            } else {
+                false
+            };
+            let raw_ptr = b.as_ptr();
+            let raw_len = b.len();
+            let (out_bytes, extra_hashes) = enrich_static_shell_html(b, &state.base_path, active_mf, ui_css_bundled);
+            shell_extra_hashes = extra_hashes;
+            let reuse_etag = (out_bytes.as_ptr() == raw_ptr && out_bytes.len() == raw_len).then_some(e);
+            serve_bytes_cached(method, headers, out_bytes, mime, cc, reuse_etag)?
+        }
+        Lookup::Found(b, e) if rel == "sw.js" => {
+            if let Some(substituted) = substitute_sw_placeholders(
+                &b,
+                &active_mf.ui_version,
+                &active_mf.asset_manifest_hash,
+                "",
+                &state.base_path,
+                false,
+            ) {
+                serve_bytes_cached(method, headers, Bytes::from(substituted), mime, cc, None)?
+            } else {
+                serve_bytes_cached(method, headers, b, mime, cc, Some(e))?
+            }
+        }
+        Lookup::Found(b, e) if rel == "manifest.webmanifest" => {
+            let upgraded = is_legacy_manifest_stub(&b);
+            let source = if upgraded { Bytes::from_static(DEFAULT_MANIFEST_BYTES) } else { b };
+            if !state.base_path.is_empty() {
+                serve_bytes_cached(method, headers, rewrite_manifest_base(source, &state.base_path), mime, cc, None)?
+            } else if upgraded {
+                serve_bytes_cached(method, headers, source, mime, cc, None)?
+            } else {
+                serve_bytes_cached(method, headers, source, mime, cc, Some(e))?
+            }
+        }
+        Lookup::Found(b, e) if is_extra_js => {
+            if is_ui_css_bundled(state, ov.as_deref()).await? {
+                let (out_bytes, changed) = prepend_extra_css_preamble(b);
+                let reuse_etag = (!changed).then_some(e);
+                serve_bytes_cached(method, headers, out_bytes, mime, cc, reuse_etag)?
+            } else {
+                serve_bytes_cached(method, headers, b, mime, cc, Some(e))?
+            }
         }
         Lookup::Found(b, e) => serve_bytes_cached(method, headers, b, mime, cc, Some(e))?,
         Lookup::Absent if rel == "manifest.webmanifest" => {
@@ -419,7 +1051,12 @@ async fn serve_resolved_asset(state: &Arc<HostState>, method: &Method, headers: 
     if rel == "sw.js" { if let Ok(v) = HeaderValue::from_str(&format!("{}/", state.base_path)) { h.insert("service-worker-allowed", v); } }
     else if rel == "manifest.webmanifest" { h.insert(header::VARY, HeaderValue::from_static("Cookie, Sec-CH-Prefers-Color-Scheme")); }
     match kind {
-        AssetKind::Shell => { h.insert(header::CONTENT_SECURITY_POLICY, state.shell_csp.clone()); h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY")); h.insert(PERM_HDR, HeaderValue::from_static(shell_pp)); }
+        AssetKind::Shell => {
+            let csp = build_shell_csp_with_extra_hashes(state, &shell_extra_hashes);
+            h.insert(header::CONTENT_SECURITY_POLICY, csp);
+            h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+            h.insert(PERM_HDR, HeaderValue::from_static(shell_pp));
+        }
         AssetKind::Sandboxed => {
             h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(SANDBOX_ASSET_CSP));
             if rel_path.starts_with("/assets/") && !is_frame_excluded_asset(&rel) { stamp_public_cors_headers(h); } else { h.insert(CORP_HDR, HeaderValue::from_static("same-origin")); }
@@ -624,7 +1261,7 @@ fn normalize_static_base_path(raw: &str) -> Result<String, String> {
     if t.is_empty() || t == "/" { Ok(String::new()) } else { normalize_base_path(&if t.starts_with('/') { t.to_string() } else { format!("/{t}") }) }
 }
 
-fn build_csp_policies(hashes: &[String], raw_origins: &[String], stores: &[StoreEndpoint], any_https: bool) -> Result<(HeaderValue, String), StaticUiHostError> {
+fn build_csp_policies(hashes: &[String], raw_origins: &[String], stores: &[StoreEndpoint], any_https: bool) -> Result<(HeaderValue, String, String), StaticUiHostError> {
     for h in hashes {
         if h.strip_prefix("'sha256-").and_then(|s| s.strip_suffix('\'')).and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok()).is_none_or(|d| d.len() != 32) {
             return Err(StaticUiHostError::InvalidConfig(format!("bad CSP sha256 hash '{h}'")));
@@ -643,7 +1280,7 @@ fn build_csp_policies(hashes: &[String], raw_origins: &[String], stores: &[Store
     }
     if any_https { connect.push_str(" https:"); pair_extra.push_str(" https:"); }
     let csp = build_v2_static_shell_csp(hashes, &[]).replacen("connect-src 'self'", &connect, 1);
-    Ok((HeaderValue::from_str(&csp).map_err(|e| StaticUiHostError::InvalidConfig(e.to_string()))?, pair_extra))
+    Ok((HeaderValue::from_str(&csp).map_err(|e| StaticUiHostError::InvalidConfig(e.to_string()))?, pair_extra, connect))
 }
 
 fn rewrite_manifest_base(raw: Bytes, base_path: &str) -> Bytes {

@@ -35,7 +35,7 @@ import {
 } from '@imp/core/mount';
 import { getDefaultImpClient } from '@imp/core/host/client';
 import { effect, untrack } from '@imp/core/reactive';
-import { type CommitBadge, type OutboxActionExecutor, type OutboxEntry, type TransportCommitResult, collectParkedOpIds } from '@imp/core/state';
+import { type CommitBadge, type OpProbeResult, type OutboxActionExecutor, type OutboxEntry, type TransportCommitResult, collectParkedOpIds } from '@imp/core/state';
 import type { ViewsHub } from './views_api.js';
 import type { ViewClassRecord, ViewsDegradedStore } from './views_types.js';
 import {
@@ -43,11 +43,98 @@ import {
   isProjectedPageInstance, isViewConflictError, parseViewsOp, viewErrorStatus, viewsTempId,
 } from './views_model.js';
 import {
-  type JsonValue, type PageNavMode, type ViewInstanceCreateReq, type ViewInstanceDeleteReq,
-  type ViewInstanceMoveReq, type ViewInstanceRecord, type ViewsHttpClient, type ViewsOpKind,
+  type JsonValue, type PageNavMode, type ViewClassGetResp, type ViewInstanceCreateReq, type ViewInstanceDeleteReq,
+  type ViewInstanceMoveReq, type ViewInstanceRecord, type ViewRenderReq, type ViewRenderResp, type ViewsDirectStoreOptions, type ViewsHttpClient, type ViewsOpKind,
   type ViewsOutboxState, type ViewsWidgetHost,
-  execDirectViewsOp, extractDirectCreatedInstId, isDirectStoreMode, probeDirectOp,
+  CACHEABLE_SOURCES, execDirectViewsOp, isClassRenderCacheable, isDirectStoreMode, nonCacheableRenders, resolveDirectTransport, v1Path,
 } from './views_types.js';
+
+export async function probeDirectOp(
+  client: ViewsHttpClient,
+  sid: string,
+  opId: string,
+  sig: AbortSignal,
+  host?: ViewsDirectStoreOptions,
+): Promise<OpProbeResult | null> {
+  const tr = resolveDirectTransport(host);
+  if (tr?.probeOp) return tr.probeOp(sid, opId, sig).catch(() => null);
+  try {
+    const r = await client.fetch(v1Path(client, sid, `ops/${encodeURIComponent(opId)}`, host), { signal: sig });
+    if (r.status === 404) return { status: 'not_found', committed: false };
+    const raw = await r.json().catch(() => null);
+    if (r.status === 409 && isPlainObject(raw) && raw['code'] === 'E_OP_UNKNOWN') {
+      return { status: 'unknown', committed: false, code: 'E_OP_UNKNOWN', ...(typeof raw['error'] === 'string' && { error: raw['error'] }) };
+    }
+    if (!r.ok || !isPlainObject(raw)) return null;
+    const rec = isPlainObject(raw['record']) ? raw['record'] : raw;
+    const st = rec['status'] === 'pending' || rec['status'] === 'committed' || rec['status'] === 'rejected' ? rec['status'] : 'unknown';
+    return {
+      status: st,
+      committed: st === 'committed',
+      ...(typeof rec['seq'] === 'number' && { headSeq: rec['seq'] }),
+      ...(typeof rec['head_seq'] === 'number' && { headSeq: rec['head_seq'] }),
+      ...(typeof rec['boot_id'] === 'string' && { bootId: rec['boot_id'] }),
+      ...(typeof rec['code'] === 'string' && { code: rec['code'] }),
+      ...(typeof rec['error'] === 'string' && { error: rec['error'] }),
+      ...(rec['outcome'] !== undefined && { outcome: rec['outcome'] as JsonValue }),
+    };
+  } catch {
+    return null;
+  }
+}
+
+const keySeg = (k: string, pfx: string): string => {
+  if (!k.startsWith(pfx)) return '';
+  const i = k.indexOf(':', pfx.length);
+  return i > pfx.length ? k.slice(pfx.length, i) : '';
+};
+
+export function isRenderEntryCacheable(
+  key: string,
+  res: unknown,
+  classes: readonly ViewClassRecord[],
+  instances: readonly ViewInstanceRecord[],
+  details: Readonly<Record<string, ViewClassGetResp>>,
+  req?: ViewRenderReq,
+): boolean {
+  if (!isPlainObject(res) || nonCacheableRenders.has(res)) return false;
+  if (res['paradigm'] === 'imp.frame@1' || res['tainted'] === true || res['frozen'] === true) return false;
+  const doc = isPlainObject(res['ui_document']) ? res['ui_document'] : null;
+  if (doc) {
+    if (isPlainObject(doc['capabilities']) && doc['capabilities']['tainted'] === true) return false;
+    if (doc['queries'] !== undefined) {
+      if (!isPlainObject(doc['queries'])) return false;
+      for (const q of Object.values(doc['queries'])) {
+        if (!isPlainObject(q) || typeof q['kind'] !== 'string' || !CACHEABLE_SOURCES.has(q['kind'])) return false;
+      }
+    }
+  }
+  const iid = req?.instance_id || keySeg(key, 'i:');
+  const inst = iid ? instances.find((r) => r.instance.id === iid)?.instance : undefined;
+  if (inst?.detached_snapshot) return false;
+  const cid = req?.class_id || inst?.class_id || keySeg(key, 'c:');
+  const cr = cid ? classes.find((r) => r.class.id === cid || r.class.slug === cid) : undefined;
+  const dr = cid ? details[cid]?.record : undefined;
+  if (cr && dr) {
+    if (dr.node_version > cr.node_version) return isClassRenderCacheable(dr.class);
+    if (cr.node_version > dr.node_version) return isClassRenderCacheable(cr.class);
+    return isClassRenderCacheable(cr.class) && isClassRenderCacheable(dr.class);
+  }
+  return isClassRenderCacheable(cr?.class ?? dr?.class);
+}
+
+export function filterCacheableRendered(
+  rendered: Readonly<Record<string, ViewRenderResp>>,
+  classes: readonly ViewClassRecord[],
+  instances: readonly ViewInstanceRecord[],
+  details: Readonly<Record<string, ViewClassGetResp>>,
+): Record<string, ViewRenderResp> {
+  const out: Record<string, ViewRenderResp> = {};
+  for (const [k, v] of Object.entries(rendered)) {
+    if (isRenderEntryCacheable(k, v, classes, instances, details)) out[k] = v;
+  }
+  return out;
+}
 
 let defined = false;
 
@@ -360,6 +447,11 @@ const viewsOpPath = (op: ViewsOpKind, id: string): string => {
 };
 const extractCreatedInstId = (raw: unknown): string => {
   if (!isPlainObject(raw)) return '';
+  if (Array.isArray(raw['nodes'])) {
+    for (const n of raw['nodes']) {
+      if (isPlainObject(n) && typeof n['id'] === 'string' && n['id'].startsWith('vi_')) return n['id'];
+    }
+  }
   const i = isPlainObject(raw['instance']) ? raw['instance'] : isPlainObject(raw['record']) && isPlainObject(raw['record']['instance']) ? raw['record']['instance'] : null;
   return typeof i?.['id'] === 'string' ? i['id'] : (typeof raw['instance_id'] === 'string' ? raw['instance_id'] : '');
 };
@@ -369,7 +461,7 @@ async function resolveChainedId(client: ViewsHttpClient, sid: string, id: string
   if (hit || !op || !id.startsWith('vi_pending_')) return hit ?? id;
   if (isDirectStoreMode(client, host)) {
     const probed = await probeDirectOp(client, sid, op, sig, host);
-    const real = probed?.outcome ? extractDirectCreatedInstId(probed.outcome) : '';
+    const real = probed?.outcome ? extractCreatedInstId(probed.outcome) : '';
     if (real) { m.set(id, real); return real; }
     return id;
   }

@@ -1,6 +1,6 @@
 //! Behavioral and integration tests for `tool_access` task-level `waiting:human:*`
 //! propagation, durable `swarm.waiting.aod.*` ownership ledgers, `WakeRouter`
-//! async resume and spoof guards, pulse/watchdog handling, `TaskDispatcher`
+//! async resume and spoof guards, watchdog handling, `TaskDispatcher`
 //! same-principal pause/resume, and worker network-escalation prompt guidance.
 
 mod support;
@@ -25,7 +25,7 @@ use impromptu_store::{
 };
 use impromptu_swarm::store_util::sanitize_state_segment;
 use impromptu_swarm::{
-    actor_upsert, classify_human_attention, collect_waiting_for_pulse, collect_waiting_tags,
+    actor_upsert, classify_human_attention, collect_waiting_tags,
     list_active_waits, set_waiting_on, set_working_on, status_of,
     ActorBridge, ActorBridgeConfig, ActorUpsertReq, AttentionCap, AttentionReason,
     CapacityWatchdogConfig, DispatchLedger, NudgeKind, RoleSlotState, RunOutcome, SetWaitingOnReq,
@@ -1351,14 +1351,14 @@ async fn async_pending_approval_resume_wakes_only_requester_and_rejects_spoofs()
 }
 
 #[test]
-fn pulse_dedups_owned_mirror_without_hiding_waits_and_watchdog_honors_human_wait() {
+fn watchdog_honors_human_wait_on_tool_access_request() {
     let st = setup_swarm_store(Vec::new(), 0);
     register_human(&st, "owner");
     register_agent(&st, "lead", &["lead"]);
     register_agent(&st, "worker1", &["worker"]);
     register_agent(&st, "worker2", &["worker"]);
 
-    // P0 task with owned AoD wait: pulse emits 1 urgent annotated inbox item (no duplicate task row).
+    // P0 task with owned AoD wait.
     create_task(&st, "task-p0", "Urgent release fix", TaskStatus::InProgress, 0);
     set_working_on(&st, &agent("worker1"), Some("task-p0")).unwrap();
     let aod_p0 = mk_net_aod(
@@ -1369,7 +1369,7 @@ fn pulse_dedups_owned_mirror_without_hiding_waits_and_watchdog_honors_human_wait
         "fetch crate",
     );
 
-    // P2 task with pre-existing explicit wait (`owned = false`): pulse keeps BOTH rows visible.
+    // P2 task with pre-existing explicit wait (`owned = false`).
     create_task(&st, "task-exp", "Needs decision too", TaskStatus::InProgress, 2);
     set_waiting_on(
         &st,
@@ -1382,29 +1382,13 @@ fn pulse_dedups_owned_mirror_without_hiding_waits_and_watchdog_honors_human_wait
     )
     .unwrap();
     set_working_on(&st, &agent("worker2"), Some("task-exp")).unwrap();
-    let aod_exp = mk_net_aod(
+    let _aod_exp = mk_net_aod(
         &st,
         "worker2",
         "docs.example.com",
         vec!["role:human".into(), "agent:worker2".into()],
         "read docs",
     );
-
-    let pulse = collect_waiting_for_pulse(&st, &json!({})).unwrap();
-    let items = pulse["items"].as_array().unwrap();
-    let ids: BTreeSet<&str> =
-        items.iter().map(|i| i["meta"]["node_id"].as_str().unwrap()).collect();
-    assert_eq!(ids, BTreeSet::from([aod_p0.as_str(), aod_exp.as_str(), "task-exp"]));
-    let p0_item = items.iter().find(|i| i["meta"]["node_id"] == aod_p0).unwrap();
-    assert_eq!(p0_item["tier"], "urgent");
-    assert_eq!(p0_item["meta"]["priority"], 0);
-    assert_eq!(p0_item["meta"]["inbox_kind"], INBOX_KIND_TOOL_ACCESS_REQUEST);
-    assert_eq!(p0_item["meta"]["task_id"], "task-p0");
-    assert_eq!(p0_item["meta"]["task_title"], "Urgent release fix");
-    assert_eq!(p0_item["meta"]["scope"], "net:pkg.example.com");
-    assert!(p0_item["title"].as_str().unwrap().contains("tool_access_request (net:pkg.example.com)"));
-    let exp_task_item = items.iter().find(|i| i["meta"]["node_id"] == "task-exp").unwrap();
-    assert_eq!(exp_task_item["meta"]["pending_tool_access_inbox_ids"], json!([aod_exp]));
 
     // Watchdog skips stall nudges (checkpoint & escalate) and never retires workers while their
     // `in_progress` task carries `waiting:human:*`, then resumes nudging once the AoD resolves.

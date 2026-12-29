@@ -3261,13 +3261,13 @@ describe('packages/views/ui — manifest, budgets, purity, domain model, and off
   });
 
   it('23. Option B Direct-Store mode emits 0 /api/views/* or /api/ops/* calls across catalog, instances, outbox probe, frame minting, and 401/403/409 errors', async () => {
-    const [clientMod, stateMod, frameMod, dsMod, shcMod, typesMod] = await Promise.all([
+    const [clientMod, stateMod, frameMod, dsMod, shcMod, domMod] = await Promise.all([
       import('@imp/core/host/client'),
       import('@imp/core/state'),
       import('@imp/components/frame'),
       import('../../../../ui/shell/direct_store_transport.ts'),
       import('../../../../ui/shell/store_http_client.ts'),
-      import('../views_types.ts'),
+      import('../views_dom.ts'),
     ]);
     type StoredNode = { id: string; tags: string[]; owner: string; body: Record<string, unknown>; version: number; updated_at: number };
     const nodes = new Map<string, StoredNode>();
@@ -3568,7 +3568,7 @@ describe('packages/views/ui — manifest, budgets, purity, domain model, and off
       assert.equal(nodes.get(createdId)?.version, 3);
       assert.equal(nodes.get(createdId)?.body['title_override'], 'Probed');
       // Also verify probeDirectOp client.fetch fallback unwraps { record } envelope.
-      const fallbackProbed = await typesMod.probeDirectOp(client, 'default', 'op_create_1', ac.signal);
+      const fallbackProbed = await domMod.probeDirectOp(client, 'default', 'op_create_1', ac.signal);
       assert.equal(fallbackProbed?.committed, true);
       assert.equal(fallbackProbed?.headSeq, 6);
       assert.ok(fallbackProbed?.outcome);
@@ -4505,5 +4505,260 @@ describe('packages/views/ui — manifest, budgets, purity, domain model, and off
       'pinned v1 refreshed',
     );
     surfPin.dispose();
+  });
+
+  it('26. StaticUiHost direct-store detection and v1Path /stores/default routing (with config, meta fallback, base-path, overrides, and fakeDoc safety)', async () => {
+    const [typesMod, dashMod, domMod, reactiveMod] = await Promise.all([
+      import('../views_types.ts'),
+      import('../views_dashboard.ts'),
+      import('../views_dom.ts'),
+      import('@imp/core/reactive'),
+    ]);
+    const g = globalThis as Record<string, unknown>;
+    const prevCfg = g['__impDirectStoreConfig'];
+    const hadCfg = Object.prototype.hasOwnProperty.call(g, '__impDirectStoreConfig');
+    const prevDoc = g['document'];
+    const hadDoc = Object.prototype.hasOwnProperty.call(g, 'document');
+    const restoreGlobals = () => {
+      if (hadCfg) g['__impDirectStoreConfig'] = prevCfg;
+      else delete g['__impDirectStoreConfig'];
+      if (hadDoc) g['document'] = prevDoc;
+      else delete g['document'];
+    };
+
+    const mkStubClient = (baseUrl: string, onReq?: (method: string, url: string, body?: unknown) => unknown) => {
+      const seen: Array<{ method: string; url: string; body?: unknown }> = [];
+      const resolveUrl = (p: string) => (/^https?:\/\//i.test(p) ? p : `${baseUrl.replace(/\/+$/, '')}${p.startsWith('/') ? p : `/${p}`}`);
+      const client: ViewsHttpClient = {
+        baseUrl,
+        resolveUrl,
+        fetch: async (url: string, init?: RequestInit) => {
+          const method = init?.method ?? 'GET';
+          const parsedBody = typeof init?.body === 'string' && init.body ? JSON.parse(init.body) : undefined;
+          seen.push({ method, url, ...(parsedBody !== undefined && { body: parsedBody }) });
+          const out = onReq ? onReq(method, url, parsedBody) : { record: { status: 'committed', seq: 7, outcome: { nodes: [{ id: 'vi_real_1' }] } } };
+          return { ok: true, status: 200, json: async () => out } as unknown as Response;
+        },
+        json: async <T>(url: string, init?: RequestInit): Promise<T> => {
+          const method = init?.method ?? 'GET';
+          const parsedBody = typeof init?.body === 'string' && init.body ? JSON.parse(init.body) : undefined;
+          seen.push({ method, url, ...(parsedBody !== undefined && { body: parsedBody }) });
+          if (onReq) return onReq(method, url, parsedBody) as T;
+          return {} as T;
+        },
+      };
+      return { client, seen };
+    };
+
+    const ac = new AbortController();
+    const clsRec = mkClass({ id: 'vc_demo', slug: 'demo', title: 'Demo View' });
+    const instRec = mkInstance('vi_demo', { order: 0 }, { class_id: 'vc_demo' }, 1);
+    const makeStoreResponder = () => (_method: string, url: string, body?: unknown) => {
+      if (url.endsWith('/api/v1/query')) {
+        const tag = ((body as Record<string, Record<string, unknown>> | undefined)?.['query']?.['tag'] ?? '') as string;
+        if (tag === 'view_class') {
+          return { result: { items: [{ node: { id: 'vc_demo', tags: ['view_class', 'view:slug:demo', 'status:active'], owner: 'human:owner', body: clsRec.class, version: 1, updated_at: 1000 }, out_edges: [] }], exhausted: true } };
+        }
+        if (tag === 'view_instance') {
+          return { result: { items: [{ node: { id: 'vi_demo', tags: ['view_instance', 'view:class:vc_demo', 'status:active'], owner: 'human:owner', body: instRec.instance, version: 1, updated_at: 1000 }, out_edges: [] }], exhausted: true } };
+        }
+        return { result: { items: [], exhausted: true } };
+      }
+      if (url.endsWith('/api/v1/read')) {
+        const rd = (body as Record<string, Record<string, Record<string, unknown>>> | undefined)?.['read'];
+        if (rd?.['Node']?.['id'] === 'vc_demo') {
+          return { result: { Node: { id: 'vc_demo', tags: ['view_class', 'view:slug:demo', 'status:active'], owner: 'human:owner', body: clsRec.class, version: 1, updated_at: 1000 } } };
+        }
+        if (rd?.['Node']?.['id'] === 'vi_demo') {
+          return { result: { Node: { id: 'vi_demo', tags: ['view_instance', 'view:class:vc_demo', 'status:active'], owner: 'human:owner', body: instRec.instance, version: 1, updated_at: 1000 } } };
+        }
+        return { result: { Nodes: [] } };
+      }
+      if (url.endsWith('/api/v1/commit')) {
+        return { head_seq: 11, client_op_id: (body as Record<string, unknown> | undefined)?.['client_op_id'], nodes: [{ id: 'vi_demo', tags: ['view_instance', 'status:active'], owner: 'human:owner', body: instRec.instance, version: 2, updated_at: 2000 }] };
+      }
+      if (url.includes('/api/v1/ops/')) {
+        return { record: { status: 'committed', seq: 12, outcome: { nodes: [{ id: 'vi_probed' }] } } };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    try {
+      // (1) StaticUiHost: client.baseUrl === "", sid === "default", __impDirectStoreConfig present.
+      delete g['document'];
+      g['__impDirectStoreConfig'] = {
+        stores: [{ id: 'default', url: '/stores/default' }],
+        default_store: 'default',
+      };
+      const s1 = mkStubClient('', makeStoreResponder());
+      assert.equal(typesMod.isDirectStoreMode(s1.client), true);
+      const api1 = api.createViewsApi(s1.client, () => 'default', () => false);
+      const [clsList, instList, det] = await Promise.all([
+        api1.listClasses({ includeTrashed: true, limit: 200 }, ac.signal),
+        api1.listInstances({ limit: 200 }, ac.signal),
+        api1.getClass('vc_demo', { includeRevisions: true }, ac.signal),
+      ]);
+      assert.deepEqual(clsList.classes.map((c) => c.class.slug), ['demo']);
+      assert.deepEqual(instList.instances.map((i) => i.instance.id), ['vi_demo']);
+      assert.equal(det.record.class.id, 'vc_demo');
+      await api1.saveClass({ slug: 'new-v', title: 'New V', spec: { content: '# hi' } }, ac.signal, 'op_save_1');
+      const probed = await domMod.probeDirectOp(s1.client, 'default', 'op_save_1', ac.signal);
+      assert.equal(probed?.committed, true);
+      // Outbox execViewsOp in views_dom.ts also routes through /stores/default/api/v1/* with 0 legacy calls.
+      const domRes = await domMod.execViewsOp(
+        { client: s1.client },
+        {
+          clientOpId: 'op_dom_move_1',
+          storeId: 'default',
+          action: {
+            kind: 'views.op',
+            payload: { op: 'inst.move', targetId: 'vi_demo', body: { instance_id: 'vi_demo', expected_version: 1, order: 2 } },
+          },
+          dependsOn: [],
+          status: 'queued',
+          attempts: 0,
+          createdAt: 1000,
+          updatedAt: 1000,
+        } as unknown as Parameters<typeof domMod.execViewsOp>[1],
+        { storeId: 'default', signal: ac.signal, transport: null as never },
+      );
+      assert.equal(domRes.ok, true);
+      assert.ok(s1.seen.some((r) => r.url === '/stores/default/api/v1/query'));
+      assert.ok(s1.seen.some((r) => r.url === '/stores/default/api/v1/read'));
+      assert.ok(s1.seen.some((r) => r.url === '/stores/default/api/v1/commit'));
+      assert.ok(s1.seen.some((r) => r.url === '/stores/default/api/v1/ops/op_save_1'));
+      assert.deepEqual(
+        s1.seen.filter((r) => r.url.startsWith('/api/views') || r.url.startsWith('/api/v1') || r.url.startsWith('/api/ops')),
+        [],
+        'StaticUiHost must emit 0 /api/views/*, /api/ops/*, or bare /api/v1/* calls',
+      );
+
+      // (2a) imp-static-shell=1 meta fallback without __impDirectStoreConfig.
+      delete g['__impDirectStoreConfig'];
+      g['document'] = {
+        querySelector: (sel: string) => (sel === 'meta[name="imp-static-shell"][content="1"]' ? {} : null),
+      };
+      const sMeta = mkStubClient('', makeStoreResponder());
+      assert.equal(typesMod.isDirectStoreMode(sMeta.client), true);
+      const apiMeta = api.createViewsApi(sMeta.client, () => 'default', () => false);
+      await apiMeta.listClasses({ limit: 10 }, ac.signal);
+      assert.deepEqual(sMeta.seen.map((r) => r.url), ['/stores/default/api/v1/query']);
+
+      // (2b) --base-path (/imp) with entry.url "/imp/stores/default" avoids double-prefixing client.baseUrl "/imp".
+      g['__impDirectStoreConfig'] = {
+        stores: [
+          { id: 'default', url: '/imp/stores/default' },
+          { id: 'team', url: '/imp/stores/team' },
+        ],
+        default_store: 'default',
+      };
+      const sBp = mkStubClient('/imp', makeStoreResponder());
+      assert.equal(typesMod.isDirectStoreMode(sBp.client), true);
+      const apiBpDef = api.createViewsApi(sBp.client, () => 'default', () => false);
+      const apiBpTeam = api.createViewsApi(sBp.client, () => 'team', () => false);
+      await apiBpDef.listClasses({ limit: 10 }, ac.signal);
+      await apiBpTeam.listClasses({ limit: 10 }, ac.signal);
+      assert.deepEqual(sBp.seen.map((r) => r.url), ['/stores/default/api/v1/query', '/stores/team/api/v1/query']);
+      assert.equal(sBp.client.resolveUrl(sBp.seen[0]!.url), '/imp/stores/default/api/v1/query');
+      assert.equal(sBp.client.resolveUrl(sBp.seen[1]!.url), '/imp/stores/team/api/v1/query');
+
+      // When client.baseUrl === "" and entry.url has --base-path "/imp/stores/default", preserve "/imp/stores/default".
+      const sBpEmptyBase = mkStubClient('', makeStoreResponder());
+      await api.createViewsApi(sBpEmptyBase.client, () => 'default', () => false).listClasses({ limit: 10 }, ac.signal);
+      assert.deepEqual(sBpEmptyBase.seen.map((r) => r.url), ['/imp/stores/default/api/v1/query']);
+
+      // (2c) Secondary store sid: "team" with baseUrl === "" and entry.url "/stores/team".
+      g['__impDirectStoreConfig'] = {
+        stores: [
+          { id: 'default', url: '/stores/default' },
+          { id: 'team', url: '/stores/team' },
+        ],
+        default_store: 'default',
+      };
+      const sTeam = mkStubClient('', makeStoreResponder());
+      await api.createViewsApi(sTeam.client, () => 'team', () => false).listClasses({ limit: 10 }, ac.signal);
+      assert.deepEqual(sTeam.seen.map((r) => r.url), ['/stores/team/api/v1/query']);
+
+      // (2d) client.baseUrl already ending in /stores/default -> no double /stores/default prefix.
+      const sAlready = mkStubClient('http://127.0.0.1:7700/stores/default', makeStoreResponder());
+      assert.equal(typesMod.isDirectStoreMode(sAlready.client), true);
+      await api.createViewsApi(sAlready.client, () => 'default', () => false).listClasses({ limit: 10 }, ac.signal);
+      assert.deepEqual(sAlready.seen.map((r) => r.url), ['/api/v1/query']);
+      assert.equal(sAlready.client.resolveUrl(sAlready.seen[0]!.url), 'http://127.0.0.1:7700/stores/default/api/v1/query');
+
+      // (2e) Explicit directStore: false and tr.mode === 'legacy' override __impDirectStoreConfig & meta tag.
+      const sLegacy = mkStubClient('', (_m, url) => {
+        if (url.startsWith('/api/views/classes')) return { classes: [], truncated: false };
+        throw new Error(`Expected legacy URL, got ${url}`);
+      });
+      assert.equal(typesMod.isDirectStoreMode(sLegacy.client, { directStore: false }), false);
+      await api.createViewsApi(sLegacy.client, () => 'default', () => false, { directStore: false }).listClasses({ limit: 10 }, ac.signal);
+      assert.equal(sLegacy.seen[0]?.url, '/api/views/classes?limit=10');
+      const legacyTr = { mode: 'legacy', read: async () => ({ kind: 'node', node: null }), commit: async () => ({ ok: true, headSeq: 1 }), connect() {} } as unknown as NonNullable<ViewsWidgetHost['transport']>;
+      assert.equal(typesMod.isDirectStoreMode(sLegacy.client, { transport: legacyTr }), false);
+
+      // (2f) Minimal fakeDoc lacking querySelector + malformed __impDirectStoreConfig values are safely ignored.
+      g['document'] = { visibilityState: 'visible', defaultView: null, addEventListener() {}, removeEventListener() {} };
+      for (const badCfg of [
+        null,
+        'not-an-object',
+        { stores: 'not-an-array' },
+        { stores: [] },
+        { stores: [{ id: 'default', url: '' }] },
+        { stores: [{ id: 'default', url: 'javascript:alert(1)' }] },
+        { stores: [{ id: 'default', url: 'data:text/html,boom' }] },
+        { stores: [{ id: 'default', url: 'ftp://evil.example/stores/default' }] },
+        { stores: [{ id: 'default', url: '//evil.example/stores/default' }] },
+        { stores: [{ id: 'default', url: '/imp/../stores/default' }] },
+        { stores: [{ id: '../bad', url: '/stores/default' }] },
+      ]) {
+        g['__impDirectStoreConfig'] = badCfg;
+        const sBad = mkStubClient('');
+        assert.equal(typesMod.isDirectStoreMode(sBad.client), false, `malformed config must be ignored: ${JSON.stringify(badCfg)}`);
+      }
+      // views_dashboard.ts discoverViewSpaces also rejects malformed __impDirectStoreConfig and handles minimal fakeDoc.
+      g['__impDirectStoreConfig'] = { stores: [{ id: 'default', url: 'javascript:alert(1)' }] };
+      const badSpaces = await dashMod.discoverViewSpaces({ client: mkStubClient('').client });
+      assert.deepEqual(badSpaces, []);
+
+      // (3) Standalone store_http direct-URL parity (no __impDirectStoreConfig, no meta): bare /api/v1/* preserved.
+      delete g['__impDirectStoreConfig'];
+      const sStandalone = mkStubClient('http://127.0.0.1:49999', makeStoreResponder());
+      assert.equal(typesMod.isDirectStoreMode(sStandalone.client), false);
+      assert.equal(typesMod.isDirectStoreMode(sStandalone.client, { directStore: true }), true);
+      await api.createViewsApi(sStandalone.client, () => 'default', () => false, { directStore: true }).listClasses({ limit: 10 }, ac.signal);
+      assert.deepEqual(sStandalone.seen.map((r) => r.url), ['/api/v1/query']);
+
+      // Multi-space dashboard parity: maybeFetchMultiSpaceViewsFromApi uses configured store URLs cleanly.
+      g['__impDirectStoreConfig'] = {
+        stores: [
+          { id: 'default', url: '/stores/default' },
+          { id: 'team', url: '/stores/team' },
+        ],
+        default_store: 'default',
+      };
+      const sMulti = mkStubClient('', makeStoreResponder());
+      const multiState = {
+        sync: reactiveMod.signal({ phase: 'live' as const, storeId: 'default', lastSeq: 1, pendingCount: 0, conflictCount: 0, unknownCount: 0 }),
+        spaces: reactiveMod.signal([]),
+        auth: reactiveMod.signal({ principal: 'human:owner' }),
+      } as unknown as UiState;
+      const multiRes = await dashMod.maybeFetchMultiSpaceViewsFromApi({
+        doc: { defaultView: { location: { search: '' } } } as unknown as Document,
+        state: multiState,
+        client: sMulti.client,
+        isOffline: () => false,
+        force: true,
+        signal: ac.signal,
+      });
+      assert.ok(multiRes);
+      assert.equal(multiRes.classes.length, 2);
+      assert.ok(sMulti.seen.some((r) => r.url === '/stores/default/api/v1/query'));
+      assert.ok(sMulti.seen.some((r) => r.url === '/stores/team/api/v1/query'));
+      assert.deepEqual(sMulti.seen.filter((r) => r.url.startsWith('/api/views') || r.url.startsWith('/api/v1')), []);
+    } finally {
+      ac.abort();
+      restoreGlobals();
+    }
   });
 });

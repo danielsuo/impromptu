@@ -65,12 +65,26 @@ export interface StaticStoreConfigEntry {
 export interface StaticHostConfig {
   readonly stores: readonly StaticStoreConfigEntry[];
   readonly activeStoreId?: string;
+  readonly feedbackChannel?: string;
 }
 
 export interface DirectStoreBinding {
   readonly config: StaticHostConfig;
   readonly basePath: string;
   readonly activeStoreId: string;
+  /**
+   * Optional default channel for `submitFeedbackDirect`. Resolution order:
+   * explicit `req.channel`, `globalThis.__impBootPlugins.feedback_channel`
+   * (or inline `#imp-mvp-plugins`), `binding.feedbackChannel`,
+   * `config.feedbackChannel`, `policy:store.settings["ui.feedback.channel"]`,
+   * then `'main'`. Note: `shell.ts` deletes `window.__impBootPlugins` after
+   * reading the inline manifest at mount, so a stateless UI host follow-up
+   * should expose `feedback_channel` in `/config.json` (forwarded via
+   * `__impDirectStoreConfig`), `#imp-mvp-plugins`, or `policy:store.settings`
+   * (or pass `feedbackChannel` through `shell.ts` when exposing it in the
+   * plugin manifest endpoint).
+   */
+  readonly feedbackChannel?: string | undefined;
   readonly authForStore?: ((store: StaticStoreConfigEntry) => DirectStoreAuth | undefined) | undefined;
   readonly onAuthRequired?: ((storeId: string) => void) | undefined;
 }
@@ -81,6 +95,7 @@ export type DirectStoreInput =
       readonly config?: StaticHostConfig | null;
       readonly basePath?: string;
       readonly activeStoreId?: string;
+      readonly feedbackChannel?: string;
       readonly probe?: boolean;
       readonly authForStore?: ((store: StaticStoreConfigEntry) => DirectStoreAuth | undefined) | undefined;
       readonly onAuthRequired?: ((storeId: string) => void) | undefined;
@@ -88,6 +103,23 @@ export type DirectStoreInput =
 
 const STORE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const BAD_URL_RE = /[\x00-\x1f\x7f]|^(?:javascript|data|vbscript):|\/\/[^/@]*@/i;
+const FEEDBACK_CHANNEL_RE = /^[a-z0-9][a-z0-9_-]*(?:::[a-z0-9][a-z0-9_-]*)?$/;
+const MAX_FEEDBACK_CHANNEL_LEN = 64;
+const BLOB_SHA256_RE = /^[0-9a-f]{64}$/i;
+const SAFE_IMAGE_FILENAME_RE = /^(?!\.)(?!.*\.\.)[A-Za-z0-9._-]{1,64}$/;
+const SAFE_IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif)$/i;
+const TRANSPORT_NODE_MAX_BODY_BYTES = 1_048_576;
+const TABLE_ABSENT_TTL_MS = 5_000;
+const FEEDBACK_OP_MEMO_MAX = 64;
+const feedbackOpCreatedMs = new Map<string, number>();
+
+const normalizeFeedbackChannel = (raw: unknown): string | undefined => {
+  if (typeof raw !== 'string') return undefined;
+  if (/[\x00-\x1f\x7f]/.test(raw)) return undefined;
+  const clean = raw.trim().toLowerCase();
+  if (!clean || clean.length > MAX_FEEDBACK_CHANNEL_LEN || !FEEDBACK_CHANNEL_RE.test(clean)) return undefined;
+  return clean;
+};
 export const STORE_V1 = '/api' + '/v1';
 const GLOBAL_CFG_KEY = '__impDirectStoreConfig';
 const CLIENT_MAP = new WeakMap<object, DirectStoreBinding>();
@@ -133,7 +165,12 @@ export function parseStoreConfigJson(raw: unknown): StaticHostConfig | null {
   if (!stores.length) return null;
   const rawActive = asTrim(raw['activeStoreId']) || asTrim(raw['default_store']);
   const activeStoreId = rawActive && seen.has(rawActive) ? rawActive : undefined;
-  return { stores, ...(activeStoreId ? { activeStoreId } : {}) };
+  const feedbackChannel = normalizeFeedbackChannel(raw['feedbackChannel'] ?? raw['feedback_channel']);
+  return {
+    stores,
+    ...(activeStoreId ? { activeStoreId } : {}),
+    ...(feedbackChannel ? { feedbackChannel } : {}),
+  };
 }
 
 interface StoreConfigProbeResult {
@@ -196,6 +233,7 @@ export function bindDirectStoreConfig(
   opts?: {
     readonly basePath?: string;
     readonly activeStoreId?: string;
+    readonly feedbackChannel?: string;
     readonly authForStore?: ((store: StaticStoreConfigEntry) => DirectStoreAuth | undefined) | undefined;
     readonly onAuthRequired?: ((storeId: string) => void) | undefined;
   },
@@ -204,10 +242,12 @@ export function bindDirectStoreConfig(
     (opts?.activeStoreId && config.stores.some((s) => s.id === opts.activeStoreId)
       ? opts.activeStoreId
       : config.activeStoreId) ?? config.stores[0]!.id;
+  const feedbackChannel = normalizeFeedbackChannel(opts?.feedbackChannel) ?? normalizeFeedbackChannel(config.feedbackChannel);
   const binding: DirectStoreBinding = {
     config,
     basePath: (opts?.basePath ?? '').replace(/\/+$/, ''),
     activeStoreId,
+    ...(feedbackChannel ? { feedbackChannel } : {}),
     ...(opts?.authForStore ? { authForStore: opts.authForStore } : {}),
     ...(opts?.onAuthRequired ? { onAuthRequired: opts.onAuthRequired } : {}),
   };
@@ -230,7 +270,14 @@ export function getDirectStoreBinding(key: object | null | undefined): DirectSto
   if (globalCfg && key) {
     return bindDirectStoreConfig(key, globalCfg);
   }
-  return globalCfg ? { config: globalCfg, basePath: '', activeStoreId: globalCfg.activeStoreId ?? globalCfg.stores[0]!.id } : null;
+  return globalCfg
+    ? {
+        config: globalCfg,
+        basePath: '',
+        activeStoreId: globalCfg.activeStoreId ?? globalCfg.stores[0]!.id,
+        ...(globalCfg.feedbackChannel ? { feedbackChannel: globalCfg.feedbackChannel } : {}),
+      }
+    : null;
 }
 
 export async function resolveDirectStoreBinding(
@@ -251,6 +298,7 @@ export async function resolveDirectStoreBinding(
       ? bindDirectStoreConfig(client, parsed, {
           basePath: input.basePath ?? client.baseUrl,
           ...(input.activeStoreId ? { activeStoreId: input.activeStoreId } : {}),
+          ...(input.feedbackChannel ? { feedbackChannel: input.feedbackChannel } : {}),
           ...(input.authForStore ? { authForStore: input.authForStore } : {}),
           ...(input.onAuthRequired ? { onAuthRequired: input.onAuthRequired } : {}),
         })
@@ -260,6 +308,7 @@ export async function resolveDirectStoreBinding(
   if (globalCfg) {
     return bindDirectStoreConfig(client, globalCfg, {
       basePath: (isObj(input) && typeof input['basePath'] === 'string' ? input['basePath'] : undefined) ?? client.baseUrl,
+      ...(isObj(input) && typeof input['feedbackChannel'] === 'string' ? { feedbackChannel: input['feedbackChannel'] } : {}),
       ...(isObj(input) && typeof input['authForStore'] === 'function' ? { authForStore: input['authForStore'] as DirectStoreBinding['authForStore'] } : {}),
       ...(isObj(input) && typeof input['onAuthRequired'] === 'function' ? { onAuthRequired: input['onAuthRequired'] as DirectStoreBinding['onAuthRequired'] } : {}),
     });
@@ -280,6 +329,7 @@ export async function resolveDirectStoreBinding(
       return bindDirectStoreConfig(client, config, {
         basePath,
         ...(typeof input['activeStoreId'] === 'string' ? { activeStoreId: input['activeStoreId'] } : {}),
+        ...(typeof input['feedbackChannel'] === 'string' ? { feedbackChannel: input['feedbackChannel'] } : {}),
         ...(typeof input['authForStore'] === 'function' ? { authForStore: input['authForStore'] as DirectStoreBinding['authForStore'] } : {}),
         ...(typeof input['onAuthRequired'] === 'function' ? { onAuthRequired: input['onAuthRequired'] as DirectStoreBinding['onAuthRequired'] } : {}),
       });
@@ -386,6 +436,36 @@ export async function directStoreRead<T = unknown>(
     headers: resp.headers,
     ...(obj['body_truncated'] === true ? { bodyTruncated: true } : {}),
   };
+}
+
+export async function directStoreTableRevs(
+  client: ImpClient,
+  binding: DirectStoreBinding,
+  tables: readonly string[],
+  opts?: { readonly storeId?: string; readonly signal?: AbortSignal },
+): Promise<{ readonly revs: Readonly<Record<string, number>> | null; readonly asOfSeq: number; readonly headers: Headers }> {
+  const resp = await storeFetch(client, binding, opts?.storeId, `${STORE_V1}/table_revs`, {
+    method: 'POST',
+    cache: 'no-store',
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify({ tables }),
+    ...(opts?.signal ? { signal: opts.signal } : {}),
+  });
+  const body: unknown = await resp.json().catch(() => null);
+  if (!resp.ok) {
+    const msg = isObj(body) && asTrim(body['error']) ? asTrim(body['error']) : `Store table_revs failed (${resp.status})`;
+    const code = isObj(body) && asTrim(body['code']) ? asTrim(body['code']) : undefined;
+    throw Object.assign(new Error(msg), { status: resp.status, ...(code ? { code } : {}) });
+  }
+  const rawRevs = isObj(body) ? body['revs'] : null;
+  let revs: Record<string, number> | null = null;
+  if (isObj(rawRevs)) {
+    revs = {};
+    for (const [k, v] of Object.entries(rawRevs)) {
+      if (isSafeInt(v)) revs[k] = v;
+    }
+  }
+  return { revs, asOfSeq: parseStoreSeqHeader(resp.headers), headers: resp.headers };
 }
 
 export async function directStoreQuery<T = unknown>(
@@ -801,6 +881,53 @@ const encodeTransportRead = (q: TransportReadQuery): unknown => {
   };
 };
 
+const isForbiddenPathSegment = (seg: string): boolean =>
+  !seg || seg === '__proto__' || seg === 'constructor' || seg === 'prototype';
+
+const omitDottedPath = (obj: JsonObject, segs: readonly string[], idx: number): JsonObject => {
+  const seg = segs[idx]!;
+  if (isForbiddenPathSegment(seg) || !Object.prototype.hasOwnProperty.call(obj, seg)) return obj;
+  if (idx === segs.length - 1) {
+    const next: Record<string, JsonValue> = {};
+    for (const [k, v] of Object.entries(obj)) {
+      if (k !== seg) next[k] = v as JsonValue;
+    }
+    return next;
+  }
+  const child = obj[seg];
+  if (!isObj(child)) return obj;
+  const pruned = omitDottedPath(child as JsonObject, segs, idx + 1);
+  if (pruned === child) return obj;
+  return { ...obj, [seg]: pruned };
+};
+
+const stripNodeOmitBody = (node: NodeRecord, omitPaths: readonly (readonly string[])[]): NodeRecord => {
+  let body = node.body;
+  for (const segs of omitPaths) {
+    body = omitDottedPath(body, segs, 0);
+  }
+  return body === node.body ? node : { ...node, body };
+};
+
+const parseOmitBodyPaths = (omitBody?: readonly string[]): readonly (readonly string[])[] => {
+  if (!omitBody?.length) return [];
+  const out: string[][] = [];
+  for (const raw of omitBody) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const segs = trimmed.split('.');
+    if (segs.some(isForbiddenPathSegment)) continue;
+    out.push(segs);
+  }
+  return out;
+};
+
+const queryNeedsNodeBodyBudget = (q: TransportReadQuery): boolean =>
+  q.kind === 'node'
+  || q.kind === 'nodes'
+  || (q.kind === 'snapshot' && q.reads.some(queryNeedsNodeBodyBudget));
+
 const decodeTransportRead = (
   q: TransportReadQuery,
   raw: unknown,
@@ -819,7 +946,9 @@ const decodeTransportRead = (
     return { kind: 'node', ...base, node };
   }
   if (q.kind === 'nodes') {
-    const list = (Array.isArray(d['Nodes']) ? d['Nodes'] : []).map(toNodeRecord).filter((n): n is NodeRecord => n !== null);
+    const omitPaths = parseOmitBodyPaths(q.omitBody);
+    const rawList = (Array.isArray(d['Nodes']) ? d['Nodes'] : []).map(toNodeRecord).filter((n): n is NodeRecord => n !== null);
+    const list = omitPaths.length ? rawList.map((n) => stripNodeOmitBody(n, omitPaths)) : rawList;
     const off = q.cursor && /^\d+$/.test(q.cursor) ? Number(q.cursor) : 0;
     const lim = q.limit;
     const sliced = list.slice(off);
@@ -914,16 +1043,72 @@ const wireOpToRust = (op: CommitOp): unknown => {
   return op;
 };
 
+interface TablePresenceOutcome {
+  readonly present: boolean;
+  readonly asOfSeq: number;
+  readonly headers: Headers;
+}
+
+interface InflightTableProbe {
+  readonly ac: AbortController;
+  waiters: number;
+  readonly promise: Promise<TablePresenceOutcome>;
+}
+
+interface StoreTablePresenceBucket {
+  readonly present: Set<string>;
+  readonly absent: Map<string, { readonly expiresAt: number; readonly asOfSeq: number; readonly headers: Headers }>;
+  readonly inflight: Map<string, InflightTableProbe>;
+  unsupported: boolean;
+  gen: number;
+  storeUid: string;
+  revEpoch: string;
+  schemaVersion: number;
+}
+
+const eventTableHint = (target: string, payload: Record<string, unknown>): string => {
+  const fromPayload = asTrim(payload['table']);
+  if (fromPayload) return fromPayload;
+  const clean = target.trim().replace(/^table:/, '');
+  const sep = clean.indexOf(':');
+  return (sep >= 0 ? clean.slice(0, sep) : clean).trim();
+};
+
+const awaitWithAbort = <T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+  onCallerAbort: () => void,
+): Promise<T> => {
+  if (signal.aborted) {
+    promise.catch(() => {});
+    onCallerAbort();
+    return Promise.reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      onCallerAbort();
+      reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (v) => { signal.removeEventListener('abort', onAbort); resolve(v); },
+      (e) => { signal.removeEventListener('abort', onAbort); reject(e); },
+    );
+  });
+};
+
 /** Direct-Store `StoreTransport` over Store HTTP v1 primitives. */
 export function createDirectStoreSyncTransport(opts: {
   readonly client: ImpClient;
   readonly binding: DirectStoreBinding;
   readonly signal?: AbortSignal;
+  readonly now?: () => number;
   readonly onAuthRequired?: () => void;
   readonly onConnectionState?: (state: ConnectionState) => void;
   readonly onStoreEvent?: (storeId: string, event: StoreEventLike) => void;
 }): StoreTransport {
   const { client, binding } = opts;
+  const now = opts.now ?? Date.now;
   const tabId = mintClientOpId();
   let paused = false;
   let authPaused = false;
@@ -931,6 +1116,105 @@ export function createDirectStoreSyncTransport(opts: {
   const streamAcs = new Set<AbortController>();
   let lastCursors: readonly SyncCursor[] = [];
   let lastHandler: ((ev: InboundSyncEvent) => void) | null = null;
+  const tableBuckets = new Map<string, StoreTablePresenceBucket>();
+
+  const canonicalStoreId = (storeId?: string): string => resolveStoreEntry(binding, storeId).entry.id;
+
+  const getTableBucket = (storeId?: string): StoreTablePresenceBucket => {
+    const sid = canonicalStoreId(storeId);
+    let b = tableBuckets.get(sid);
+    if (!b) {
+      b = { present: new Set(), absent: new Map(), inflight: new Map(), unsupported: false, gen: 0, storeUid: '', revEpoch: '', schemaVersion: 0 };
+      tableBuckets.set(sid, b);
+    }
+    return b;
+  };
+
+  const invalidateStoreTables = (storeId: string, resetPresent: boolean, onlyTable?: string): void => {
+    const sid = canonicalStoreId(storeId);
+    const b = tableBuckets.get(sid);
+    if (!b) return;
+    b.gen++;
+    if (onlyTable) {
+      b.absent.delete(onlyTable);
+      b.inflight.delete(onlyTable);
+      if (resetPresent) b.present.delete(onlyTable);
+      return;
+    }
+    b.absent.clear();
+    b.inflight.clear();
+    if (resetPresent) {
+      b.present.clear();
+      b.unsupported = false;
+    }
+  };
+
+  const probeTablePresence = async (
+    storeId: string,
+    rawTable: string,
+    signal: AbortSignal,
+  ): Promise<TablePresenceOutcome> => {
+    const table = rawTable.trim();
+    if (!table) return { present: true, asOfSeq: 0, headers: new Headers() };
+    const sid = canonicalStoreId(storeId);
+    const b = getTableBucket(sid);
+    if (b.unsupported || b.present.has(table)) {
+      return { present: true, asOfSeq: 0, headers: new Headers() };
+    }
+    if (signal.aborted) {
+      throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+    }
+    const cachedAbsent = b.absent.get(table);
+    const ts = now();
+    if (cachedAbsent) {
+      if (ts < cachedAbsent.expiresAt) {
+        return { present: false, asOfSeq: cachedAbsent.asOfSeq, headers: cachedAbsent.headers };
+      }
+      b.absent.delete(table);
+    }
+    let flight = b.inflight.get(table);
+    if (flight) {
+      flight.waiters++;
+    } else {
+      const ac = new AbortController();
+      const gen0 = b.gen;
+      const cur: InflightTableProbe = {
+        ac,
+        waiters: 1,
+        promise: directStoreTableRevs(client, binding, [table], { storeId: sid, signal: ac.signal })
+          .then(({ revs, asOfSeq, headers }) => {
+            if (revs === null) {
+              if (b.gen === gen0) b.unsupported = true;
+              return { present: true, asOfSeq, headers };
+            }
+            const exists = Object.prototype.hasOwnProperty.call(revs, table);
+            if (exists) {
+              b.absent.delete(table);
+              if (b.gen === gen0) b.present.add(table);
+            } else if (b.gen === gen0 && !b.present.has(table)) {
+              b.absent.set(table, { expiresAt: now() + TABLE_ABSENT_TTL_MS, asOfSeq, headers });
+            }
+            return { present: exists, asOfSeq, headers };
+          })
+          .finally(() => {
+            if (b.inflight.get(table) === cur) b.inflight.delete(table);
+          }),
+      };
+      flight = cur;
+      b.inflight.set(table, cur);
+    }
+    const active = flight;
+    let released = false;
+    return awaitWithAbort(active.promise, signal, () => {
+      if (released) return;
+      released = true;
+      active.waiters--;
+      if (active.waiters <= 0) {
+        if (b.inflight.get(table) === active) b.inflight.delete(table);
+        active.ac.abort(signal.reason);
+      }
+    });
+  };
 
   const stopStreams = (): void => {
     for (const ac of streamAcs) ac.abort();
@@ -965,13 +1249,25 @@ export function createDirectStoreSyncTransport(opts: {
       try {
         const p: unknown = JSON.parse((ev as MessageEvent<string>).data);
         if (isObj(p) && isSafeInt(p['head_seq'])) {
+          const storeUid = asStr(p['store_uid']);
           const revEpoch = asTrim(p['rev_epoch']);
+          const schemaVersion = isSafeInt(p['schema_version']) ? p['schema_version'] : 0;
+          const tb = getTableBucket(sid);
+          const resetPresent = Boolean(
+            (tb.storeUid && storeUid && tb.storeUid !== storeUid)
+            || (tb.revEpoch && revEpoch && tb.revEpoch !== revEpoch)
+            || (tb.schemaVersion && schemaVersion && tb.schemaVersion !== schemaVersion),
+          );
+          if (storeUid) tb.storeUid = storeUid;
+          if (revEpoch) tb.revEpoch = revEpoch;
+          if (schemaVersion) tb.schemaVersion = schemaVersion;
+          invalidateStoreTables(sid, resetPresent);
           onEvent({
             kind: 'hello',
             storeId: sid,
             headSeq: p['head_seq'],
-            storeUid: asStr(p['store_uid']),
-            schemaVersion: isSafeInt(p['schema_version']) ? p['schema_version'] : 0,
+            storeUid,
+            schemaVersion,
             eventsFloorSeq: isSafeInt(p['events_floor_seq']) ? p['events_floor_seq'] : 0,
             ...(revEpoch ? { revEpoch } : {}),
           });
@@ -982,14 +1278,28 @@ export function createDirectStoreSyncTransport(opts: {
       try {
         const p: unknown = JSON.parse((ev as MessageEvent<string>).data);
         if (isObj(p)) {
+          const storeUid = asStr(p['store_uid']);
           const revEpoch = asTrim(p['rev_epoch']);
+          const schemaVersion = isSafeInt(p['schema_version']) ? p['schema_version'] : 0;
+          const tb = getTableBucket(sid);
+          const reason = (asTrim(p['reason']) || 'gap_exceeded') as ResyncReason;
+          const resetPresent = reason === 'store_changed' || reason === 'schema_changed'
+            || Boolean(
+              (tb.storeUid && storeUid && tb.storeUid !== storeUid)
+              || (tb.revEpoch && revEpoch && tb.revEpoch !== revEpoch)
+              || (tb.schemaVersion && schemaVersion && tb.schemaVersion !== schemaVersion),
+            );
+          if (storeUid) tb.storeUid = storeUid;
+          if (revEpoch) tb.revEpoch = revEpoch;
+          if (schemaVersion) tb.schemaVersion = schemaVersion;
+          invalidateStoreTables(sid, resetPresent);
           onEvent({
             kind: 'resync',
             storeId: sid,
-            reason: (asTrim(p['reason']) || 'gap_exceeded') as ResyncReason,
+            reason,
             headSeq: isSafeInt(p['head_seq']) ? p['head_seq'] : 0,
-            storeUid: asStr(p['store_uid']),
-            schemaVersion: isSafeInt(p['schema_version']) ? p['schema_version'] : 0,
+            storeUid,
+            schemaVersion,
             eventsFloorSeq: isSafeInt(p['events_floor_seq']) ? p['events_floor_seq'] : 0,
             ...(revEpoch ? { revEpoch } : {}),
           });
@@ -1003,6 +1313,20 @@ export function createDirectStoreSyncTransport(opts: {
         const kind = asStr(p['kind']);
         const target = asStr(p['target']);
         const payload = isObj(p['payload']) ? p['payload'] : {};
+        if (kind.startsWith('table.')) {
+          const tbl = eventTableHint(target, payload);
+          if (tbl) {
+            const tb = getTableBucket(sid);
+            tb.gen++;
+            tb.absent.delete(tbl);
+            tb.inflight.delete(tbl);
+            if (kind === 'table.put' || kind === 'table.patch' || kind === 'table.ensure' || kind === 'table.registered') {
+              tb.present.add(tbl);
+            }
+          } else {
+            invalidateStoreTables(sid, false);
+          }
+        }
         const createdAt = typeof p['created_at'] === 'number' ? p['created_at'] : 0;
         const actor = asTrim(p['actor']);
         opts.onStoreEvent?.(sid, {
@@ -1084,11 +1408,90 @@ export function createDirectStoreSyncTransport(opts: {
       authPaused = false;
       if (!paused && !closed && lastHandler) connectMany(lastCursors, lastHandler, opts.signal ?? new AbortController().signal);
     },
-    close() { closed = true; stopStreams(); },
+    close() { closed = true; stopStreams(); tableBuckets.clear(); },
     async read<Q extends TransportReadQuery>(storeId: string, query: Q, signal: AbortSignal): Promise<ReadResultFor<Q>> {
+      if (query.kind === 'table' || query.kind === 'table_get') {
+        const probed = await probeTablePresence(storeId, query.table, signal);
+        if (!probed.present) {
+          const empty = query.kind === 'table' ? { TableRows: [] } : { TableRow: null };
+          return decodeTransportRead(query, empty, probed.asOfSeq, probed.headers) as ReadResultFor<Q>;
+        }
+      } else if (query.kind === 'snapshot') {
+        const subTables = new Set<string>();
+        const collectTables = (sub: TransportReadQuery): void => {
+          if (sub.kind === 'table' || sub.kind === 'table_get') subTables.add(sub.table);
+          else if (sub.kind === 'snapshot') sub.reads.forEach(collectTables);
+        };
+        query.reads.forEach(collectTables);
+        if (subTables.size > 0) {
+          const tblList = [...subTables];
+          const probeResults = await Promise.all(tblList.map((tbl) => probeTablePresence(storeId, tbl, signal)));
+          const absent = new Set<string>();
+          let probeSeq = 0;
+          let probeHdrs = new Headers();
+          tblList.forEach((tbl, i) => {
+            const p = probeResults[i]!;
+            if (!p.present) absent.add(tbl);
+            if (p.asOfSeq > probeSeq) probeSeq = p.asOfSeq;
+            if (p.headers.get('x-imp-store-uid')) probeHdrs = p.headers;
+          });
+          if (absent.size > 0) {
+            const pruneRead = (sub: TransportReadQuery): TransportReadQuery | null => {
+              if ((sub.kind === 'table' || sub.kind === 'table_get') && absent.has(sub.table)) return null;
+              if (sub.kind !== 'snapshot') return sub;
+              const kept = sub.reads.map(pruneRead).filter((r): r is TransportReadQuery => r !== null);
+              return kept.length ? { kind: 'snapshot', reads: kept } : null;
+            };
+            const synthRead = (sub: TransportReadQuery, raw: unknown, seq: number): unknown => {
+              if (sub.kind === 'table') return absent.has(sub.table) ? { TableRows: [] } : raw;
+              if (sub.kind === 'table_get') return absent.has(sub.table) ? { TableRow: null } : raw;
+              if (sub.kind !== 'snapshot') return raw;
+              const rawSnap = isObj(raw) && isObj(raw['Snapshot']) ? raw['Snapshot'] : {};
+              const liveResults = Array.isArray(rawSnap['results']) ? rawSnap['results'] : [];
+              const snapSeq = isSafeInt(rawSnap['seq']) ? rawSnap['seq'] : seq;
+              let j = 0;
+              const results = sub.reads.map((child) =>
+                pruneRead(child) === null ? synthRead(child, undefined, snapSeq) : synthRead(child, liveResults[j++], snapSeq),
+              );
+              return { Snapshot: { ...rawSnap, seq: snapSeq, results } };
+            };
+            const pruned = pruneRead(query);
+            if (!pruned) {
+              return decodeTransportRead(query, synthRead(query, undefined, probeSeq), probeSeq, probeHdrs) as ReadResultFor<Q>;
+            }
+            const { result, asOfSeq, headers } = await directStoreRead<Record<string, unknown>>(
+              client,
+              binding,
+              encodeTransportRead(pruned),
+              {
+                storeId,
+                signal,
+                ...(queryNeedsNodeBodyBudget(pruned) ? { max_body_bytes: TRANSPORT_NODE_MAX_BODY_BYTES } : {}),
+              },
+            );
+            return decodeTransportRead(query, synthRead(query, result, asOfSeq), asOfSeq, headers) as ReadResultFor<Q>;
+          }
+        }
+      }
       const encoded = encodeTransportRead(query);
-      const { result, asOfSeq, headers } = await directStoreRead(client, binding, encoded, { storeId, signal });
-      return decodeTransportRead(query, result, asOfSeq, headers) as ReadResultFor<Q>;
+      try {
+        const { result, asOfSeq, headers } = await directStoreRead(client, binding, encoded, {
+          storeId,
+          signal,
+          ...(queryNeedsNodeBodyBudget(query) ? { max_body_bytes: TRANSPORT_NODE_MAX_BODY_BYTES } : {}),
+        });
+        return decodeTransportRead(query, result, asOfSeq, headers) as ReadResultFor<Q>;
+      } catch (err) {
+        if (
+          (query.kind === 'table' || query.kind === 'table_get')
+          && isObj(err)
+          && err['status'] === 400
+          && /not registered/i.test(asStr(err['message']))
+        ) {
+          invalidateStoreTables(storeId, true, query.table.trim());
+        }
+        throw err;
+      }
     },
     async commit(req: TransportCommitRequest, signal: AbortSignal): Promise<TransportCommitResult> {
       const res = await directStoreCommit(client, binding, {
@@ -1384,6 +1787,148 @@ export async function uploadBlobDirect(
   };
 }
 
+const canonicalFeedbackImageMime = (raw: string): 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif' => {
+  const essence = raw.split(';')[0]?.trim().toLowerCase() ?? '';
+  if (essence === 'image/jpeg' || essence === 'image/jpg') return 'image/jpeg';
+  if (essence === 'image/webp') return 'image/webp';
+  if (essence === 'image/gif') return 'image/gif';
+  return 'image/png';
+};
+
+const sanitizeFeedbackFilename = (raw: string | undefined, idx: number, mime: string): string => {
+  const trimmed = asTrim(raw);
+  if (trimmed && SAFE_IMAGE_FILENAME_RE.test(trimmed) && SAFE_IMAGE_EXT_RE.test(trimmed)) {
+    return trimmed;
+  }
+  const ext = mime === 'image/jpeg' ? 'jpg' : mime === 'image/webp' ? 'webp' : mime === 'image/gif' ? 'gif' : 'png';
+  const base = trimmed.split(/[/\\]/).pop()?.split('.')[0] ?? '';
+  const cleaned = base.slice(0, 32).replace(/[^A-Za-z0-9_-]/g, '_').replace(/^_+|_+$/g, '');
+  const stem = cleaned || 'screenshot';
+  return `${stem}-${String(idx + 1).padStart(2, '0')}.${ext}`;
+};
+
+const formatDirectFeedbackText = (title: string, body: string, context: Record<string, unknown>): string => {
+  let out = `**Feedback: ${title}**`;
+  const bt = body.trim();
+  if (bt) out += `\n\n${bt}`;
+  const parts: string[] = [];
+  const str = (m: Record<string, unknown>, k: string): string => asStr(m[k]);
+  const pane = isObj(context['pane']) ? context['pane'] : null;
+  if (pane) {
+    const pid = str(pane, 'pane_id') || str(pane, 'id');
+    if (pid) parts.push(`pane=${pid}`);
+    if (str(pane, 'widget')) parts.push(`widget=${str(pane, 'widget')}`);
+    if (str(pane, 'title')) parts.push(`pane_title=${str(pane, 'title')}`);
+    if (str(pane, 'plugin_id')) parts.push(`plugin=${str(pane, 'plugin_id')}`);
+  }
+  if (str(context, 'url')) parts.push(`url=${str(context, 'url')}`);
+  if (str(context, 'store_id')) parts.push(`store=${str(context, 'store_id')}`);
+  const win = str(context, 'window') || (pane ? str(pane, 'window') || str(pane, 'window_id') : '');
+  if (win) parts.push(`window=${win}`);
+  if (str(context, 'viewport')) {
+    parts.push(`viewport=${str(context, 'viewport')}`);
+  } else if (isObj(context['viewport'])) {
+    const vp = context['viewport'];
+    if (typeof vp['width'] === 'number' && Number.isFinite(vp['width']) && typeof vp['height'] === 'number' && Number.isFinite(vp['height'])) {
+      parts.push(`viewport=${Math.trunc(vp['width'])}x${Math.trunc(vp['height'])}`);
+    }
+  }
+  if (str(context, 'thread_id')) parts.push(`thread=${str(context, 'thread_id')}`);
+  if (Array.isArray(context['errors']) && context['errors'].length > 0) {
+    parts.push(`console_errors=${context['errors'].length}`);
+  }
+  if (parts.length > 0) out += `\n\n_Context:_ ${parts.join(' · ')}`;
+  return out;
+};
+
+const readBootFeedbackChannel = (): string | undefined => {
+  const g = globalThis as Record<string, unknown>;
+  const boot = g['__impBootPlugins'];
+  if (isObj(boot)) {
+    const ch = normalizeFeedbackChannel(boot['feedback_channel'] ?? boot['feedbackChannel']);
+    if (ch) return ch;
+  }
+  if (typeof document !== 'undefined') {
+    const el = document.getElementById?.('imp-mvp-plugins');
+    if (el && el.tagName === 'SCRIPT') {
+      const raw = el.textContent?.trim() ?? '';
+      if (raw) {
+        try {
+          const parsed: unknown = JSON.parse(raw);
+          if (isObj(parsed)) {
+            const ch = normalizeFeedbackChannel(parsed['feedback_channel'] ?? parsed['feedbackChannel']);
+            if (ch) return ch;
+          }
+        } catch { /* ignore */ }
+      }
+    }
+  }
+  return undefined;
+};
+
+const extractPolicyFeedbackChannel = (body: Record<string, unknown>): string | undefined => {
+  const direct = normalizeFeedbackChannel(body['ui.feedback.channel'] ?? body['feedback_channel']);
+  if (direct) return direct;
+  const ui = isObj(body['ui']) ? body['ui'] : null;
+  const fb = ui && isObj(ui['feedback']) ? ui['feedback'] : null;
+  return fb ? normalizeFeedbackChannel(fb['channel']) : undefined;
+};
+
+const resolveFeedbackChannelDirect = async (
+  client: ImpClient,
+  binding: DirectStoreBinding,
+  explicitChannel: string | undefined,
+  storeId: string | undefined,
+  signal: AbortSignal | undefined,
+): Promise<string> => {
+  const immediate =
+    normalizeFeedbackChannel(explicitChannel)
+    ?? readBootFeedbackChannel()
+    ?? normalizeFeedbackChannel(binding.feedbackChannel)
+    ?? normalizeFeedbackChannel(binding.config.feedbackChannel);
+  if (immediate) return immediate;
+  try {
+    const { result } = await directStoreRead<Record<string, unknown>>(
+      client,
+      binding,
+      { Node: { id: 'policy:store.settings' } },
+      { max_body_bytes: TRANSPORT_NODE_MAX_BODY_BYTES, ...(storeId ? { storeId } : {}), ...(signal ? { signal } : {}) },
+    );
+    const node = isObj(result) && isObj(result['Node']) ? result['Node'] : null;
+    if (node && node['deleted'] !== true && isObj(node['body'])) {
+      const fromPolicy = extractPolicyFeedbackChannel(node['body']);
+      if (fromPolicy) return fromPolicy;
+    }
+  } catch (err) {
+    if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) throw err;
+  }
+  return 'main';
+};
+
+const memoFeedbackTimestampMs = (memoKey: string): number => {
+  const hit = feedbackOpCreatedMs.get(memoKey);
+  if (hit !== undefined) return hit;
+  const ts = Date.now();
+  feedbackOpCreatedMs.set(memoKey, ts);
+  while (feedbackOpCreatedMs.size > FEEDBACK_OP_MEMO_MAX) {
+    const oldest = feedbackOpCreatedMs.keys().next().value as string | undefined;
+    if (oldest === undefined) break;
+    feedbackOpCreatedMs.delete(oldest);
+  }
+  return ts;
+};
+
+export interface DirectFeedbackAttachment {
+  readonly blob_id: string;
+  readonly sha256: string;
+  readonly filename: string;
+  readonly mime_type: string;
+  readonly size_bytes: number;
+  readonly url: string;
+  readonly width?: number;
+  readonly height?: number;
+}
+
 export async function submitFeedbackDirect(
   client: ImpClient,
   binding: DirectStoreBinding,
@@ -1393,39 +1938,85 @@ export async function submitFeedbackDirect(
     readonly images: readonly { readonly name?: string; readonly data_url?: string; readonly dataUrl?: string; readonly width?: number; readonly height?: number }[];
     readonly clientOpId: string;
     readonly context: unknown;
+    readonly channel?: string;
   },
   storeId?: string,
   signal?: AbortSignal,
 ): Promise<{ readonly ok: true; readonly id: string; readonly seq?: number; readonly deduped?: boolean } | { readonly ok: false; readonly retryable: boolean; readonly status: number; readonly message: string; readonly code?: string; readonly retryAfterMs?: number }> {
-  const uploaded: { readonly sha256: string; readonly mime_type: string; readonly width?: number; readonly height?: number }[] = [];
+  const { entry, renderBase } = resolveStoreEntry(binding, storeId);
+  const uploaded: DirectFeedbackAttachment[] = [];
+  const seenBlobs = new Set<string>();
   for (const img of req.images) {
     const rawUrl = img.data_url ?? img.dataUrl ?? '';
-    const m = /^data:([^;]+);base64,(.+)$/.exec(rawUrl);
+    const m = /^data:([^;]+);base64,([\s\S]+)$/.exec(rawUrl.trim());
     if (!m) continue;
-    const mime = m[1]!;
-    const binStr = typeof atob === 'function' ? atob(m[2]!) : '';
+    const declaredMime = m[1]!;
+    const b64 = m[2]!.replace(/\s+/g, '');
+    const binStr = typeof atob === 'function' ? atob(b64) : '';
     const bytes = new Uint8Array(binStr.length);
     for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
-    const meta = await uploadBlobDirect(client, binding, bytes, { contentType: mime, ...(storeId ? { storeId } : {}), ...(signal ? { signal } : {}) });
+    const meta = await uploadBlobDirect(client, binding, bytes, {
+      contentType: declaredMime,
+      ...(storeId ? { storeId } : {}),
+      ...(signal ? { signal } : {}),
+    });
+    const rawBlobId = (meta.sha256 || meta.id).trim();
+    if (!BLOB_SHA256_RE.test(rawBlobId)) {
+      throw Object.assign(new Error(`Invalid blob_id returned by store: ${rawBlobId}`), {
+        status: 502,
+        code: 'E_INVALID_BLOB_ID',
+      });
+    }
+    const blobId = rawBlobId.toLowerCase();
+    if (seenBlobs.has(blobId)) continue;
+    seenBlobs.add(blobId);
+    const mimeType = canonicalFeedbackImageMime(meta.mime_type || declaredMime);
+    const filename = sanitizeFeedbackFilename(img.name, uploaded.length, mimeType);
+    const sizeBytes = meta.size_bytes > 0 ? meta.size_bytes : bytes.byteLength;
+    const width = typeof img.width === 'number' && Number.isFinite(img.width) && img.width > 0 ? Math.trunc(img.width) : undefined;
+    const height = typeof img.height === 'number' && Number.isFinite(img.height) && img.height > 0 ? Math.trunc(img.height) : undefined;
     uploaded.push({
-      sha256: meta.sha256,
-      mime_type: meta.mime_type,
-      ...(img.width !== undefined ? { width: img.width } : {}),
-      ...(img.height !== undefined ? { height: img.height } : {}),
+      blob_id: blobId,
+      sha256: blobId,
+      filename,
+      mime_type: mimeType,
+      size_bytes: sizeBytes,
+      url: `${renderBase}${STORE_V1}/blobs/${blobId}`,
+      ...(width !== undefined ? { width } : {}),
+      ...(height !== undefined ? { height } : {}),
     });
   }
+  const channel = await resolveFeedbackChannelDirect(client, binding, req.channel, storeId, signal);
+  const title = req.title.trim();
+  const body = req.body.trim();
+  const context: Record<string, unknown> = isObj(req.context) ? req.context : {};
+  const text = formatDirectFeedbackText(title, body, context);
+  const nowMs = memoFeedbackTimestampMs(`${entry.id}\0${req.clientOpId}`);
   const fbId = `fb:${req.clientOpId}`;
+  const tags: string[] = [
+    'message',
+    'feedback',
+    'status:open',
+    ...(uploaded.length > 0 ? ['has-attachments'] : []),
+    `channel:${channel}`,
+  ];
   const ops: unknown[] = [
     {
       PutNode: {
         id: fbId,
-        tags: ['feedback', 'status:open'],
+        tags,
         body: {
-          title: req.title,
-          body: req.body,
-          attachments: uploaded,
+          title,
+          body,
+          text,
+          status: 'open',
+          channel,
+          created_at: nowMs,
+          created_ms: nowMs,
+          updated_ms: nowMs,
           client_op_id: req.clientOpId,
-          ...(req.context !== null ? { context: req.context } : {}),
+          context,
+          attachments: uploaded,
         },
       },
     },
@@ -1433,6 +2024,18 @@ export async function submitFeedbackDirect(
   for (const att of uploaded) {
     ops.push({ PutEdge: { src: fbId, dst: toNodeHandle(`blob:${att.sha256}`), kind: 'relates_to' } });
   }
+  ops.push({
+    EmitEvent: {
+      kind: 'message',
+      target: fbId,
+      payload: {
+        tags,
+        message_id: fbId,
+        body: text,
+        channel,
+      },
+    },
+  });
   const res = await directStoreCommit(client, binding, {
     preconditions: [{ NodeVersion: { id: fbId, expected: 0 } }],
     ops,
@@ -1764,7 +2367,7 @@ export async function fetchAttachmentSourcesDirect(
   client: ImpClient,
   binding: DirectStoreBinding,
   opts?: { readonly storeId?: string; readonly signal?: AbortSignal },
-): Promise<readonly { readonly plugin: string; readonly id: string; readonly label: string }[]> {
+): Promise<readonly Record<string, unknown>[]> {
   const { result } = await directStoreRead<Record<string, unknown>>(
     client,
     binding,
@@ -1772,14 +2375,14 @@ export async function fetchAttachmentSourcesDirect(
     opts,
   );
   const rawNodes = Array.isArray(result['Nodes']) ? result['Nodes'] : [];
-  const out: { readonly plugin: string; readonly id: string; readonly label: string }[] = [];
+  const out: Record<string, unknown>[] = [];
   for (const n of rawNodes) {
     if (!isObj(n) || n['deleted'] === true || !isObj(n['body'])) continue;
     const b = n['body'];
     const plugin = asTrim(b['plugin']);
     const id = asTrim(b['id']);
     if (!plugin || !id) continue;
-    out.push({ plugin, id, label: asTrim(b['label']) || `${plugin}:${id}` });
+    out.push({ ...b, plugin, id, label: asTrim(b['label']) || `${plugin}:${id}` });
   }
   return out;
 }

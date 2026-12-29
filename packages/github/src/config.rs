@@ -1,5 +1,6 @@
 //! Strict typed configuration and credential resolution for `packages/github`.
 
+use crate::scope_policy::GithubHostCeiling;
 use impromptu_core::err_if;
 use impromptu_core::pkg::runtime::{ConfigFormat, lookup_config_value, parse_config_str};
 use impromptu_core::plugin::PLUGIN_POLICY_KEYS;
@@ -295,6 +296,8 @@ pub struct GithubPluginConfig {
     pub max_pages_per_poll: usize,
     pub blocked_hosts: Vec<String>,
     pub blocked_patterns: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<GithubHostCeiling>,
     pub repos: Vec<GithubRepoConfig>,
 }
 
@@ -318,6 +321,7 @@ impl Default for GithubPluginConfig {
             max_pages_per_poll: DEFAULT_MAX_PAGES_PER_POLL,
             blocked_hosts: Vec::new(),
             blocked_patterns: Vec::new(),
+            policy: None,
             repos: Vec::new(),
         }
     }
@@ -402,6 +406,12 @@ impl GithubPluginConfig {
         let cfg: Self = if v.is_null() {
             Self::default()
         } else {
+            if let Some(policy) = v.get("policy") {
+                err_if(
+                    !policy.is_null() && !policy.is_object(),
+                    "invalid [plugins.github] config: policy must be a JSON object or null",
+                )?;
+            }
             serde_json::from_value(v.clone())
                 .map_err(|e| format!("invalid [plugins.github] config: {e}"))?
         };
@@ -474,6 +484,9 @@ impl GithubPluginConfig {
         let _ = validate_non_empty_list("allowed_issue_labels", &self.allowed_issue_labels)?;
         let _ = validate_non_empty_list("blocked_hosts", &self.blocked_hosts)?;
         let _ = validate_non_empty_list("blocked_patterns", &self.blocked_patterns)?;
+        if let Some(ref policy) = self.policy {
+            policy.validate().map_err(|e| e.to_string())?;
+        }
         let mut seen = BTreeSet::new();
         for entry in &self.repos {
             let slug = RepoSlug::parse(&entry.repo)?;

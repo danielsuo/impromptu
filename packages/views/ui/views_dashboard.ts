@@ -15,18 +15,21 @@ import type { WidgetContext } from '@imp/core/widgets';
 import type { ImpClient } from '@imp/core/host/client';
 import { ViewsApiError, type ViewsApi, type ViewsHub, acquireViewsHub, createViewsApi, isOfflineNow } from './views_api.js';
 import { awaitViewsOp } from './views_dom.js';
-import type {
-  PageNavMode,
-  ViewClassListResp,
-  ViewClassRecord,
-  ViewInstanceListResp,
-  ViewInstanceMoveReq,
-  ViewInstanceRecord,
-  ViewSpaceItemMeta,
-  ViewSurface,
-  ViewportTier,
-  ViewsDegradedStore,
-  ViewsWidgetHost,
+import {
+  hasStaticShellMeta,
+  parseDirectStoreCfg,
+  readDirectStoreCfg,
+  type PageNavMode,
+  type ViewClassListResp,
+  type ViewClassRecord,
+  type ViewInstanceListResp,
+  type ViewInstanceMoveReq,
+  type ViewInstanceRecord,
+  type ViewSpaceItemMeta,
+  type ViewSurface,
+  type ViewportTier,
+  type ViewsDegradedStore,
+  type ViewsWidgetHost,
 } from './views_types.js';
 import { addDashboardInstance, openMoveInstanceDialog } from './views_dialogs.js';
 import {
@@ -681,17 +684,16 @@ export async function discoverViewSpaces(opts: {
   readonly signal?: AbortSignal;
 }): Promise<readonly ViewSpaceDescriptor[]> {
   if (Array.isArray(opts.stateSpaces) && opts.stateSpaces.length > 0) return classifyViewSpaces(opts.stateSpaces);
-  const gCfg = (globalThis as Record<string, unknown>)['__impDirectStoreConfig'];
-  if (isRecObj(gCfg) && Array.isArray(gCfg['stores'])) return classifyViewSpaces(gCfg['stores']);
+  const gCfg = readDirectStoreCfg();
+  if (gCfg) return classifyViewSpaces(gCfg.s);
   if (!opts.client) return [];
-  const hasStatic = Boolean(opts.client.directStore)
-    || (typeof document !== 'undefined' && Boolean(document.querySelector?.('meta[name="imp-static-shell"][content="1"]')));
+  const hasStatic = Boolean(opts.client.directStore) || hasStaticShellMeta();
   if (!hasStatic) return [];
   try {
     const resp = await opts.client.fetch('/config.json', { cache: 'no-store', credentials: 'same-origin', ...(opts.signal ? { signal: opts.signal } : {}) });
     if (!resp.ok) return [];
-    const raw: unknown = await resp.json().catch(() => null);
-    if (isRecObj(raw) && Array.isArray(raw['stores'])) return classifyViewSpaces(raw['stores']);
+    const parsed = parseDirectStoreCfg(await resp.json().catch(() => null));
+    if (parsed) return classifyViewSpaces(parsed.s);
   } catch { /* ignore */ }
   return [];
 }

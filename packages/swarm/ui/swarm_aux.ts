@@ -8,6 +8,8 @@ import type { QueryResult } from '@imp/core/mount.js';
 import { type ReadonlySignal, effect, signal, untrack } from '@imp/core/reactive.js';
 import type { NodeRecord, SyncTransport, TransportCommitResult } from '@imp/core/state.js';
 export { sha256HexCanonicalJson };
+import type { CanonicalDecisionData, CanonicalDecisionOption } from '@imp/components/decision_card.js';
+import type { BriefAction, BriefDecideItem, BriefDecideKind, BriefLinks, BriefPlugins, BriefReplyTarget, BriefSnapshot } from './brief.js';
 import { STATE_BADGE_TONE, getAgentsPetMoodSignal } from './agents_pet.js';
 import { type AnyUiState, acquireSwarmBus } from './bus.js';
 import {
@@ -414,7 +416,7 @@ function v1HasAfterCursor(read: unknown): boolean {
 }
 
 /**
- * Cache-only direct-store fetch wrapper: rejects non-POST /api/v1/{read,query} and
+ * Cache-only direct-store fetch wrapper: rejects non-POST /api/v1/{read,query,table_revs} and
  * non-cacheable requests with 504 (0 outbound calls), then delegates directly to
  * `rcRequest` with `cache: 'only-if-cached'` so ReadCache enforces fences, ACL blocks,
  * and 0-network 504 misses.
@@ -433,7 +435,7 @@ export async function v1CacheOnlyFetch(
   const sfx = `${V1_PREFIX}/`, idx = p.lastIndexOf(sfx);
   if (idx < 0) return miss();
   const ep = p.slice(idx + sfx.length);
-  if (ep !== 'read' && ep !== 'query') return miss();
+  if (ep !== 'read' && ep !== 'query' && ep !== 'table_revs') return miss();
   let parsed: unknown;
   try { parsed = JSON.parse(init.body); } catch { return miss(); }
   if (!dsIsRec(parsed)) return miss();
@@ -584,17 +586,31 @@ function parseRawNode(rawItem: unknown): StoreRawNode | null {
   };
 }
 
+/** Default inline node-body cap sent to `/api/v1/{read,query}` so >16 KiB nodes are not truncated. */
+export const V1_MAX_BODY_BYTES = 1_048_576;
+const V1_MAX_TABLE_LIMIT = 5_000;
+const isNodeTrunc = (n: StoreRawNode | null): boolean => n?.body['body_truncated'] === true;
+
 export async function v1ReadNode(
   client: Pick<ImpClient, 'fetch'> & { readonly baseUrl?: string },
   ds: SwarmResolvedDirectStore,
   id: string,
   signal?: AbortSignal,
   fx?: (u: string, i?: RequestInit) => Promise<Response>,
+  maxBodyBytes: number | null = V1_MAX_BODY_BYTES,
 ): Promise<{ readonly resp: Response; readonly node: StoreRawNode | null; readonly data: Record<string, unknown> }> {
-  const { resp, data } = await v1Post(client, ds, 'read', { op: 'read', read: { Node: { id } } }, signal, fx);
+  const { resp, data } = await v1Post(client, ds, 'read', {
+    op: 'read',
+    read: { Node: { id } },
+    ...(maxBodyBytes !== null ? { max_body_bytes: maxBodyBytes } : {}),
+  }, signal, fx);
   if (!resp.ok) return { resp, node: null, data };
   const result = dsIsRec(data['result']) ? data['result'] : {};
   const node = dsIsRec(result['Node']) ? parseRawNode(result['Node']) : null;
+  if (maxBodyBytes === null && (data['body_truncated'] === true || isNodeTrunc(node))) {
+    const full = await v1ReadNode(client, ds, id, signal, fx, V1_MAX_BODY_BYTES);
+    if (full.resp.ok) return full;
+  }
   return { resp, node, data };
 }
 
@@ -629,6 +645,7 @@ export interface V1QueryNodesOptions {
   readonly beforeTs?: number;
   readonly beforeId?: string;
   readonly incomingSummary?: Record<string, unknown>;
+  readonly maxBodyBytes?: number | null;
 }
 
 export async function v1QueryNodes(
@@ -666,6 +683,7 @@ export async function v1QueryNodes(
   let exhausted = true;
   let nextBeforeTs: number | undefined;
   let nextBeforeId: string | undefined;
+  const maxBodyBytes = opts?.maxBodyBytes === undefined ? V1_MAX_BODY_BYTES : opts.maxBodyBytes;
   for (let p = 0; p < maxPages; p++) {
     const { resp, data } = await v1Post(client, ds, 'query', {
       op: 'tagged_page',
@@ -680,6 +698,7 @@ export async function v1QueryNodes(
         ...(beforeTs !== undefined ? { before_ts: beforeTs } : {}),
         ...(beforeId ? { before_id: beforeId } : {}),
       },
+      ...(maxBodyBytes !== null ? { max_body_bytes: maxBodyBytes } : {}),
     }, signal, fx);
     lastResp = resp;
     lastData = data;
@@ -723,6 +742,7 @@ export async function v1QueryIncomingTree(
   query: Record<string, unknown>,
   signal?: AbortSignal,
   fx?: (u: string, i?: RequestInit) => Promise<Response>,
+  maxBodyBytes: number | null = V1_MAX_BODY_BYTES,
 ): Promise<{
   readonly resp: Response;
   readonly nodes: readonly StoreRawNode[];
@@ -732,7 +752,11 @@ export async function v1QueryIncomingTree(
   readonly nextBeforeId?: string;
   readonly data: Record<string, unknown>;
 }> {
-  const { resp, data } = await v1Post(client, ds, 'query', { op: 'incoming_tree', query }, signal, fx);
+  const { resp, data } = await v1Post(client, ds, 'query', {
+    op: 'incoming_tree',
+    query,
+    ...(maxBodyBytes !== null ? { max_body_bytes: maxBodyBytes } : {}),
+  }, signal, fx);
   if (!resp.ok) return { resp, nodes: [], edges: [], hasMore: false, data };
   const result = dsIsRec(data['result']) ? data['result'] : {};
   const items = Array.isArray(result['items']) ? result['items'] : [];
@@ -748,6 +772,10 @@ export async function v1QueryIncomingTree(
     }
     const n = parseRawNode(raw['node'] ? { node: raw['node'], ...(edgeTs ? { created_at: edgeTs } : {}) } : raw);
     if (n) nodes.push(n);
+  }
+  if (maxBodyBytes === null && (data['body_truncated'] === true || nodes.some(isNodeTrunc))) {
+    const full = await v1QueryIncomingTree(client, ds, query, signal, fx, V1_MAX_BODY_BYTES);
+    if (full.resp.ok) return full;
   }
   const nextBeforeTs = typeof result['next_before_ts'] === 'number' && Number.isFinite(result['next_before_ts']) ? result['next_before_ts'] : undefined;
   const nextBeforeId = dsStrOf(result['next_before_id']).trim() || undefined;
@@ -782,7 +810,15 @@ export async function v1TableQuery(
   limit = 200,
   fx?: (u: string, i?: RequestInit) => Promise<Response>,
 ): Promise<{ readonly resp: Response; readonly rows: readonly Record<string, unknown>[]; readonly rowVersions: readonly (number | undefined)[]; readonly data: Record<string, unknown> }> {
-  const clamped = Math.max(1, Math.min(200, Math.trunc(limit)));
+  const rev = await v1Post(client, ds, 'table_revs', { tables: [table] }, signal, fx);
+  if (!rev.resp.ok) {
+    if (rev.resp.status === 401 || rev.resp.status === 403 || rev.resp.status >= 500) {
+      return { resp: rev.resp, rows: [], rowVersions: [], data: rev.data };
+    }
+  } else if (dsIsRec(rev.data['revs']) && !Object.hasOwn(rev.data['revs'], table)) {
+    return { resp: rev.resp, rows: [], rowVersions: [], data: rev.data };
+  }
+  const clamped = Math.max(1, Math.min(V1_MAX_TABLE_LIMIT, Math.trunc(limit)));
   const { resp, data } = await v1Post(client, ds, 'read', {
     op: 'read',
     read: { TableQuery: { table, query: { limit: clamped } } },
@@ -1022,3 +1058,493 @@ export async function probeSwarmDirectOp(
   return { committed: false, status: st === 'unknown' ? 'unknown' : 'pending', httpStatus: resp.status, ...(code ? { code } : {}) };
 }
 
+export const TERMINAL_TASK_TAGS: readonly string[] = Object.freeze(['status:done', 'status:archived', 'status:cancelled']);
+export const SWARM_REPLY_PATH = '/api/reply';
+export const SWARM_NODES_PREFIX = '/api/nodes/';
+export const SWARM_BRIEF_ACTIONS_PATH = '/api/brief/actions';
+const TERMINAL_TASK_STATUS = new Set(['done', 'archived', 'cancelled']);
+const APPROVAL_INBOX_KINDS = new Set(['tool_access_request', 'approval_request', 'agent_permission', 'elevation_request', 'confirm_request']);
+const OPEN_DECISION_STATUS = new Set(['', 'open', 'clarifying']);
+const BRIEF_PLUGIN_KEYS = ['swarm', 'tasks', 'flywheel', 'models', 'diff', 'views'] as const;
+
+function readBriefPlugins(): BriefPlugins {
+  let raw: unknown = (globalThis as Record<string, unknown>)['__impBootPlugins'];
+  if (raw === undefined && typeof document !== 'undefined') {
+    try {
+      const el = document.getElementById?.('imp-mvp-plugins');
+      const txt = el?.tagName === 'SCRIPT' ? el.textContent?.trim() : '';
+      if (txt) raw = JSON.parse(txt);
+    } catch { /* ignore */ }
+  }
+  if (dsIsRec(raw)) {
+    const en = Array.isArray(raw['enabled'])
+      ? new Set(raw['enabled'].map((e) => (typeof e === 'string' ? e : dsIsRec(e) ? dsStrOf(e['name'], dsStrOf(e['id'])) : '').trim()).filter(Boolean))
+      : null;
+    const dis = new Set(dsStrArr(raw['disabled']).map((s) => s.trim()).filter(Boolean));
+    if (en || dis.size) {
+      const has = (k: string): boolean => !dis.has(k) && (en ? en.has(k) : true);
+      return { swarm: has('swarm'), tasks: has('tasks'), flywheel: has('flywheel'), models: has('models'), diff: has('diff'), views: has('views') };
+    }
+    if (BRIEF_PLUGIN_KEYS.some((k) => typeof raw[k] === 'boolean')) {
+      const b = (k: string): boolean => raw[k] === true;
+      return { swarm: b('swarm'), tasks: b('tasks'), flywheel: b('flywheel'), models: b('models'), diff: b('diff'), views: b('views') };
+    }
+  }
+  return { swarm: true, tasks: true, flywheel: true, models: true, diff: true, views: true };
+}
+
+function inboxSnoozeUntil(n: StoreRawNode): number {
+  const b = n.body;
+  const pkt = dsIsRec(b['decision_packet']) ? b['decision_packet'] : null;
+  return Math.max(dsNumOf(b['snoozed_until_ms'], 0), dsNumOf(pkt?.['snoozed_until_ms'], 0));
+}
+
+function isOpenInboxNode(n: StoreRawNode): boolean {
+  const b = n.body;
+  if (dsStrOf(b['status'], 'pending') !== 'pending' || b['resolved'] === true) return false;
+  if (n.tags.includes('status:resolved') || n.tags.includes('status:cancelled') || n.tags.includes('status:archived')) return false;
+  return OPEN_DECISION_STATUS.has(dsStrOf(b['decision_status']).trim().toLowerCase());
+}
+
+export function collectActiveSnoozes(
+  overlayNode: StoreRawNode | null,
+  now: number,
+  inboxNodes: readonly StoreRawNode[] = [],
+): { readonly ids: string[]; readonly nextExpiryMs: number | null } {
+  const snoozed = dsIsRec(overlayNode?.body['snoozed']) ? overlayNode.body['snoozed'] : {};
+  const set = new Set<string>();
+  let nextExpiryMs: number | null = null;
+  const add = (id: string, until: number): void => {
+    if (until <= now) return;
+    set.add(id);
+    if (nextExpiryMs === null || until < nextExpiryMs) nextExpiryMs = until;
+  };
+  for (const [id, raw] of Object.entries(snoozed)) {
+    if (dsIsRec(raw)) add(id, dsNumOf(raw['until_ms'], 0));
+  }
+  for (const n of inboxNodes) {
+    if (isOpenInboxNode(n)) add(n.id, inboxSnoozeUntil(n));
+  }
+  return { ids: [...set].sort(), nextExpiryMs };
+}
+
+function parseCanonicalDecision(n: StoreRawNode): CanonicalDecisionData | undefined {
+  const b = n.body, pkt = dsIsRec(b['decision_packet']) ? b['decision_packet'] : null;
+  if (!pkt) return undefined;
+  const headline = dsStrOf(pkt['headline'], dsStrOf(pkt['question'], dsStrOf(b['title'], dsStrOf(b['prompt'])))).trim();
+  if (!headline) return undefined;
+  const ds = dsStrOf(b['decision_status'], 'open').trim().toLowerCase() === 'clarifying' ? 'clarifying' : 'open';
+  const rawOpts = Array.isArray(pkt['options']) ? pkt['options'] : [];
+  const options: CanonicalDecisionOption[] = [];
+  for (let i = 0; i < rawOpts.length; i++) {
+    const o = rawOpts[i];
+    if (typeof o === 'string' && o.trim()) { options.push({ id: `opt-${i}`, label: o.trim(), door: 'two_way' }); continue; }
+    if (!dsIsRec(o)) continue;
+    const label = dsStrOf(o['label']).trim(), id = dsStrOf(o['id'], `opt-${i}`).trim();
+    if (!label || !id) continue;
+    const sum = dsStrOf(o['summary']).trim(), tr = dsStrOf(o['tradeoff']).trim(), nx = dsStrOf(o['what_happens_next']).trim();
+    options.push({
+      id,
+      label,
+      ...(sum ? { summary: sum } : {}),
+      ...(tr ? { tradeoff: tr } : {}),
+      ...(nx ? { what_happens_next: nx } : {}),
+      door: o['door'] === 'one_way' ? 'one_way' : 'two_way',
+    });
+  }
+  const ev = Array.isArray(pkt['evidence']) ? pkt['evidence'].filter(dsIsRec) as unknown as CanonicalDecisionData['evidence'] : [];
+  const clRaw = Array.isArray(b['clarifications']) ? b['clarifications'] : (Array.isArray(pkt['clarifications']) ? pkt['clarifications'] : []);
+  const clarifications = clRaw.filter(dsIsRec) as unknown as CanonicalDecisionData['clarifications'];
+  const ifIgn = dsStrOf(pkt['if_ignored']).trim();
+  const tech = dsStrOf(pkt['technical_details']).trim();
+  const recId = dsStrOf(pkt['recommended_option_id']).trim();
+  const recRat = dsStrOf(pkt['recommendation_rationale']).trim();
+  const snz = inboxSnoozeUntil(n);
+  return {
+    decision_id: n.id,
+    decision_status: ds,
+    headline,
+    context: dsStrOf(pkt['context'], dsStrOf(pkt['why_blocked'], dsStrOf(b['context']))).trim(),
+    ...(ifIgn ? { if_ignored: ifIgn } : {}),
+    evidence: ev,
+    ...(tech ? { technical_details: tech } : {}),
+    options,
+    ...(recId ? { recommended_option_id: recId } : {}),
+    ...(recRat ? { recommendation_rationale: recRat } : {}),
+    clarifications,
+    ...(snz > 0 ? { snoozed_until_ms: snz } : {}),
+  };
+}
+
+const briefChOf = (n: StoreRawNode): string => {
+  const b = dsStrOf(n.body['channel']).trim();
+  if (b) return b;
+  const t = n.tags.find((x) => x.startsWith('channel:') && x.length > 8);
+  return t ? t.slice(8) : '';
+};
+const safeRoute = (raw: string, fb: string): string => (raw.startsWith('/?') && !/[\r\n\\]/.test(raw) ? raw : fb);
+const mkSnoozeAct = (itemId: string): BriefAction => ({
+  id: 'snooze', label: 'Snooze', door: 'two_way', method: 'POST',
+  path: SWARM_BRIEF_ACTIONS_PATH, body: { action: 'snooze', item_id: itemId }, requires_input: true,
+});
+const mkOpenAct = (route: string, label = 'Open'): BriefAction => ({
+  id: 'open', label, door: 'read', method: 'GET', path: route,
+});
+
+function parseDeferredUntilMs(body: Record<string, unknown>): number | null {
+  const raw = body['deferred_until_ms'];
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : null;
+}
+
+function hasExternalHold(body: Record<string, unknown>): boolean {
+  const raw = body['external_hold'];
+  if (!dsIsRec(raw)) return false;
+  const target = dsStrOf(raw['target']).trim();
+  const reason = dsStrOf(raw['reason']).trim();
+  if (!target || !reason) return false;
+  const setAt = raw['set_at_ms'];
+  if (setAt !== undefined && setAt !== null && (typeof setAt !== 'number' || !Number.isFinite(setAt) || setAt <= 0)) return false;
+  return true;
+}
+
+function isStoppedTask(n: StoreRawNode, status: string, blockedKind: string): boolean {
+  const b = n.body;
+  const tagsLc = n.tags.map((t) => t.toLowerCase());
+  if (status === 'stopped' || blockedKind === 'stopped' || b['stopped'] === true) return true;
+  if (tagsLc.includes('stopped') || tagsLc.includes('user-stopped')) return true;
+  const pStage = dsStrOf(b['parked_stage']).trim().toLowerCase();
+  if (pStage === 'stopped') return true;
+  const pReason = dsStrOf(b['parked_reason']).trim().toLowerCase();
+  if (pReason === 'stopped' || pReason.startsWith('stopped by ') || pReason.startsWith('operator stopped')) return true;
+  return false;
+}
+
+function isParkedTask(n: StoreRawNode, blockedKind: string): boolean {
+  return blockedKind === 'parked'
+    || n.body['parked'] === true
+    || n.tags.some((t) => t.toLowerCase() === 'parked');
+}
+
+function isTaskDeferred(body: Record<string, unknown>, now: number): number | null {
+  const until = parseDeferredUntilMs(body);
+  if (until === null || until <= now) return null;
+  const defAtRaw = body['deferred_at_ms'];
+  const defAt = typeof defAtRaw === 'number' && Number.isFinite(defAtRaw) && defAtRaw > 0 ? defAtRaw : null;
+  if (defAt !== null) {
+    for (const k of ['last_peeled_ms', 'last_failure_ms', 'circuit_opened_at_ms']) {
+      const v = body[k];
+      if (typeof v === 'number' && Number.isFinite(v) && v > defAt) return null;
+    }
+  }
+  return until;
+}
+
+function isTaskContainerNode(n: StoreRawNode): boolean {
+  return n.tags.some((t) => t.toLowerCase() === 'task:container') || (n.body['rollup'] !== undefined && n.body['rollup'] !== null);
+}
+
+function buildViewerHandles(principal: string): ReadonlySet<string> {
+  const out = new Set<string>(['owner', 'human']);
+  const lc = principal.trim().replace(/^@+/, '').toLowerCase();
+  if (!lc) return out;
+  if (lc.startsWith('human:')) {
+    const bare = lc.slice('human:'.length).trim();
+    if (bare && !bare.includes(':')) out.add(bare);
+  } else if (!lc.includes(':')) {
+    out.add(lc);
+  }
+  return out;
+}
+
+function matchesViewerPrincipal(raw: string, handles: ReadonlySet<string>): boolean {
+  const lc = raw.trim().replace(/^@+/, '').toLowerCase();
+  if (!lc) return false;
+  if (lc === 'role:human') return true;
+  const bare = lc.startsWith('human:') ? lc.slice('human:'.length).trim() : (lc.includes(':') ? '' : lc);
+  return bare.length > 0 && !bare.includes(':') && handles.has(bare);
+}
+
+function hasOpenEmbeddedDecision(body: Record<string, unknown>): boolean {
+  const dec = body['decision'];
+  if (!dsIsRec(dec)) return false;
+  const st = dsStrOf(dec['status'], dsStrOf(dec['decision_status'])).trim().toLowerCase();
+  return st === '' || st === 'open' || st === 'clarifying';
+}
+
+export function buildBriefPayload(
+  tasks: readonly StoreRawNode[],
+  bindings: readonly StoreRawNode[],
+  inbox: readonly StoreRawNode[],
+  overlayNode: StoreRawNode | null,
+  now: number,
+  snoozedIds: readonly string[],
+  nextExpiryMs: number | null,
+  extractWaits: (n: StoreRawNode) => readonly Record<string, unknown>[],
+  ctx: { readonly storeId: string; readonly principal: string; readonly headSeq: number; readonly truncated?: boolean },
+): BriefSnapshot {
+  const dismissed = dsIsRec(overlayNode?.body['dismissed']) ? overlayNode.body['dismissed'] : {};
+  const snoozedSet = new Set(snoozedIds);
+  let dismissedCount = 0;
+  let extraSnoozedCount = 0;
+  let minExpiryMs: number | null = typeof nextExpiryMs === 'number' && Number.isFinite(nextExpiryMs) && nextExpiryMs > now
+    ? nextExpiryMs
+    : null;
+  const foldExpiry = (until: number): void => {
+    if (Number.isFinite(until) && until > now && (minExpiryMs === null || until < minExpiryMs)) minExpiryMs = until;
+  };
+  const isDismissed = (itemId: string, rawId: string, rev: string): boolean => {
+    for (const k of [itemId, rawId]) {
+      const dis = dsIsRec(dismissed[k]) ? dismissed[k] : null;
+      if (dis && dsStrOf(dis['revision']) === rev) { dismissedCount += 1; return true; }
+    }
+    return false;
+  };
+  const isSnoozedInSet = (itemId: string, rawId: string): boolean => snoozedSet.has(itemId) || snoozedSet.has(rawId);
+  const isHidden = (itemId: string, rawId: string, rev: string): boolean =>
+    isDismissed(itemId, rawId, rev) || isSnoozedInSet(itemId, rawId);
+  const viewerHandles = buildViewerHandles(ctx.principal);
+  const coveredDecisionTasks = new Set<string>();
+  const decide: BriefDecideItem[] = [];
+  for (const n of inbox) {
+    if (!isOpenInboxNode(n)) continue;
+    const b = n.body, meta = dsIsRec(b['metadata']) ? b['metadata'] : null;
+    const ik = dsStrOf(b['inbox_kind'], n.tags.find((t) => t.startsWith('inbox_kind:'))?.slice(11) ?? '').trim().toLowerCase();
+    const kind: BriefDecideKind = APPROVAL_INBOX_KINDS.has(ik) ? 'approval' : 'decision';
+    const itemId = `${kind}:inbox:${n.id}`, rev = String(n.version);
+    const tid = dsStrOf(b['thread_id']).trim();
+    const targetRef = dsStrOf(b['target_ref']).trim();
+    const taskId = dsStrOf(b['task_id']).trim() || (targetRef.startsWith('task-') ? targetRef : '');
+    if (isHidden(itemId, n.id, rev)) continue;
+    if (kind === 'decision' && taskId) coveredDecisionTasks.add(taskId);
+    const dec = parseCanonicalDecision(n);
+    const ch = briefChOf(n);
+    const src = dsStrOf(meta?.['source'], dsStrOf(b['source'], 'inbox')).trim() || 'inbox';
+    const route = safeRoute(
+      dsStrOf(b['route']).trim(),
+      tid ? `/?view=chat&thread=${encodeURIComponent(tid)}`
+        : taskId ? `/?view=tasks&task=${encodeURIComponent(taskId)}`
+          : src === 'flywheel' ? '/?view=flywheel' : `/?view=brief&item=${encodeURIComponent(itemId)}`,
+    );
+    const since = Math.max(0, dsNumOf(meta?.['since_ms'], dsNumOf(b['created_at'], dsNumOf(b['updated_at_ms'], n.updated_at))));
+    const blocks = Math.max(0, Math.trunc(dsNumOf(b['blocks_count'], dsNumOf(meta?.['waiting_count'], 0))));
+    const reqBy = dsStrOf(b['requested_by'], dsStrOf(b['requester'], dsStrOf(b['principal'], n.owner))).trim();
+    const links: BriefLinks = {
+      inbox_id: n.id,
+      node_id: n.id,
+      ...(tid ? { thread_id: tid } : {}),
+      ...(taskId ? { task_id: taskId } : {}),
+      ...(ch ? { channel: ch } : {}),
+    };
+    const inbDetail: Record<string, unknown> = { id: n.id, version: n.version, ...(reqBy ? { requester: reqBy } : {}) };
+    for (const k of ['tool', 'action', 'target', 'command', 'reason', 'prompt', 'question', 'inbox_kind']) {
+      if (b[k] !== undefined && b[k] !== null && b[k] !== '') inbDetail[k] = b[k];
+    }
+    const opts = dec ? dec.options.map((o) => o.label) : dsStrArr(b['options']);
+    const defOpt = dec?.recommended_option_id ? dec.options.find((o) => o.id === dec.recommended_option_id)?.label : undefined;
+    const replyTarget: BriefReplyTarget | undefined = tid
+      ? { method: 'POST', path: SWARM_REPLY_PATH, field: 'body', thread_id: tid, node_id: n.id, ...(ch ? { channel: ch } : {}), source_view: 'brief' }
+      : undefined;
+    decide.push({
+      id: itemId,
+      revision: rev,
+      kind,
+      source: src,
+      priority: dsNumOf(b['priority'], kind === 'approval' ? 0 : 1),
+      blocks_count: blocks,
+      since_ms: since,
+      age_ms: since > 0 ? Math.max(0, now - since) : 0,
+      title: dec?.headline || dsStrOf(b['title'], dsStrOf(b['prompt'], n.id)),
+      summary: dec?.context || dsStrOf(b['reason'], dsStrOf(b['context'], dsStrOf(b['summary']))),
+      ...(opts.length ? { options: opts } : {}),
+      ...(defOpt ? { default_option: defOpt } : {}),
+      route,
+      links,
+      ...(replyTarget ? { reply_target: replyTarget } : {}),
+      actions: [mkOpenAct(route), mkSnoozeAct(itemId)],
+      detail: { inbox: inbDetail, ...(meta ? { metadata: meta } : {}) },
+      ...(dec ? { decision: dec } : {}),
+    });
+  }
+  for (const tn of tasks) {
+    const b = tn.body;
+    const status = dsStrOf(b['status'], tn.tags.find((t) => t.startsWith('status:'))?.slice(7) ?? 'todo').trim().toLowerCase();
+    if (
+      TERMINAL_TASK_STATUS.has(status)
+      || TERMINAL_TASK_TAGS.some((t) => tn.tags.includes(t))
+      || tn.tags.some((t) => t.toLowerCase() === 'superseded')
+    ) continue;
+    const waits = extractWaits(tn);
+    const viewerWaits: Record<string, unknown>[] = [];
+    let hasOtherHumanWait = false;
+    let hasAutoWait = false;
+    for (const w of waits) {
+      const target = dsStrOf(w['wait_target']).trim();
+      const wk = dsStrOf(w['kind']).trim().toLowerCase();
+      if (target === 'role:human' || (wk === 'human' && matchesViewerPrincipal(target || dsStrOf(w['id']), viewerHandles))) {
+        viewerWaits.push(w);
+      } else if (wk === 'human') {
+        hasOtherHumanWait = true;
+      } else if (wk === 'agent' || wk === 'role') {
+        hasAutoWait = true;
+      }
+    }
+    const hasViewerWait = viewerWaits.length > 0;
+    const otherHumanOnly = hasOtherHumanWait && !hasViewerWait;
+    const isContainer = isTaskContainerNode(tn);
+    const blockedKind = dsStrOf(b['blocked_kind']).trim().toLowerCase();
+    if (isStoppedTask(tn, status, blockedKind)) continue;
+    const openEmbeddedDec = hasOpenEmbeddedDecision(b);
+    const viewerReviewer = dsStrArr(b['reviewers']).some((r) => matchesViewerPrincipal(r, viewerHandles))
+      || tn.outEdges.some((e) => e.kind === 'review_by' && matchesViewerPrincipal(e.dst.replace(/^node:/, ''), viewerHandles));
+    const isReview = !isContainer && status === 'in_review' && !openEmbeddedDec && !otherHumanOnly && (hasViewerWait || viewerReviewer);
+    const isNeedsDecision = !otherHumanOnly && (openEmbeddedDec || (!isContainer && status === 'needs_decision'));
+    const isDecision = hasViewerWait || (isNeedsDecision && !hasAutoWait);
+    const parked = isParkedTask(tn, blockedKind);
+    const extHold = hasExternalHold(b);
+    const isOwnerBlocked = !isContainer && status === 'blocked' && blockedKind === 'owner' && !hasAutoWait && !otherHumanOnly;
+    const isExternalBlocked = !isContainer && status === 'blocked' && blockedKind === 'external' && !extHold && !hasAutoWait && !otherHumanOnly;
+    const isPlainBlocked = !isContainer && status === 'blocked' && !blockedKind && !extHold && !parked && !hasAutoWait && !otherHumanOnly;
+
+    let kind: BriefDecideKind | null = null;
+    if (isReview) {
+      kind = 'review';
+    } else if (isDecision) {
+      kind = 'decision';
+    } else if (!parked && !extHold && (isOwnerBlocked || isExternalBlocked || isPlainBlocked)) {
+      kind = 'blocked';
+    }
+    if (!kind) continue;
+    if (coveredDecisionTasks.has(tn.id) && (kind === 'decision' || isOwnerBlocked)) continue;
+
+    const itemId = `${kind}:task:${tn.id}`, rev = String(tn.version);
+    if (isDismissed(itemId, tn.id, rev)) continue;
+
+    const deferredUntil = isTaskDeferred(b, now);
+    const alreadySnoozed = isSnoozedInSet(itemId, tn.id);
+    if (deferredUntil !== null) {
+      foldExpiry(deferredUntil);
+      if (!alreadySnoozed) extraSnoozedCount += 1;
+      continue;
+    }
+    if (alreadySnoozed) continue;
+
+    const tid = dsStrOf(b['thread_id']).trim(), ch = briefChOf(tn);
+    const route = `/?view=tasks&task=${encodeURIComponent(tn.id)}`;
+    const since = Math.max(0, dsNumOf(b['updated_at_ms'], dsNumOf(b['updated_at'], tn.updated_at)));
+    const blocks = Math.max(0, Math.trunc(dsNumOf(b['blocks_count'], dsNumOf(b['unblocks_count'], 0))));
+    const remove = viewerWaits.map((w) => dsStrOf(w['wait_target']).trim()).filter(Boolean);
+    const nodeBase = `${SWARM_NODES_PREFIX}${encodeURIComponent(tn.id)}`;
+    const actions: BriefAction[] = [
+      ...(kind === 'decision' ? [{ id: 'reply', label: 'Reply', door: 'two_way' as const, method: 'POST', path: SWARM_REPLY_PATH, requires_input: true, primary: true }] : [mkOpenAct(route, 'Open task')]),
+      ...(remove.length ? [{ id: 'clear_wait', label: 'Clear wait', door: 'two_way' as const, method: 'POST', path: `${nodeBase}/waiting`, body: { remove } }] : []),
+      mkSnoozeAct(itemId),
+    ];
+    const replyTarget: BriefReplyTarget = tid
+      ? { method: 'POST', path: SWARM_REPLY_PATH, field: 'body', thread_id: tid, node_id: tn.id, ...(ch ? { channel: ch } : {}), source_view: 'brief' }
+      : { method: 'POST', path: `${nodeBase}/reply`, field: 'body', node_id: tn.id, ...(ch ? { channel: ch } : {}), source_view: 'brief' };
+    const blockedReason = dsStrOf(b['blocked_reason']).trim();
+    decide.push({
+      id: itemId,
+      revision: rev,
+      kind,
+      source: 'tasks',
+      priority: dsNumOf(b['priority'], 2),
+      blocks_count: blocks,
+      since_ms: since,
+      age_ms: since > 0 ? Math.max(0, now - since) : 0,
+      title: dsStrOf(b['title'], tn.id),
+      summary: blockedReason || dsStrOf(b['summary'], dsStrOf(b['description'])),
+      route,
+      links: { task_id: tn.id, node_id: tn.id, ...(tid ? { thread_id: tid } : {}), ...(ch ? { channel: ch } : {}) },
+      reply_target: replyTarget,
+      actions,
+      detail: { status, ...(blockedReason ? { blocked_reason: blockedReason } : {}), ...(since ? { updated_at_ms: since } : {}) },
+    });
+  }
+  for (const bn of bindings) {
+    const b = bn.body;
+    if (dsStrOf(b['status'], 'pending') !== 'pending') continue;
+    const itemId = `triage:binding:${bn.id}`, rev = dsStrOf(b['revision'], String(bn.version));
+    if (isHidden(itemId, bn.id, rev)) continue;
+    const src = dsStrOf(b['source'], dsStrOf(b['source_plugin'], 'triage')).trim() || 'triage';
+    const tid = dsStrOf(b['thread_id']).trim(), ch = briefChOf(bn);
+    const route = safeRoute(dsStrOf(b['route']).trim(), src === 'flywheel' ? '/?view=flywheel' : (tid ? `/?view=chat&thread=${encodeURIComponent(tid)}` : '/?view=flywheel'));
+    const since = Math.max(0, dsNumOf(b['updated_at_ms'], dsNumOf(b['created_at'], bn.updated_at)));
+    decide.push({
+      id: itemId,
+      revision: rev,
+      kind: 'triage',
+      source: src,
+      priority: dsNumOf(b['priority'], 2),
+      blocks_count: Math.max(0, Math.trunc(dsNumOf(b['blocks_count'], 0))),
+      since_ms: since,
+      age_ms: since > 0 ? Math.max(0, now - since) : 0,
+      title: dsStrOf(b['title'], bn.id),
+      summary: dsStrOf(b['summary'], dsStrOf(b['headline'])),
+      route,
+      links: { binding_id: bn.id, node_id: bn.id, ...(tid ? { thread_id: tid } : {}), ...(ch ? { channel: ch } : {}) },
+      actions: [mkOpenAct(route), mkSnoozeAct(itemId)],
+      detail: { ...(dsIsRec(b['context']) ? { context: b['context'] } : {}), ...(dsStrOf(b['external_url']) ? { external_url: b['external_url'] } : {}) },
+    });
+  }
+  return {
+    ok: true,
+    schema_version: 1,
+    store_id: ctx.storeId,
+    viewer_principal: ctx.principal,
+    now_ms: now,
+    head_seq: ctx.headSeq,
+    ...(overlayNode ? { state_version: overlayNode.version } : {}),
+    plugins: readBriefPlugins(),
+    decide_count: decide.length,
+    decide_truncated: Boolean(ctx.truncated),
+    snoozed_count: snoozedSet.size + extraSnoozedCount,
+    dismissed_count: dismissedCount,
+    next_expiry_ms: minExpiryMs,
+    decide,
+  };
+}
+
+export function buildModelCatalog(
+  rows: readonly Record<string, unknown>[],
+  runtimes: readonly StoreRawNode[],
+): Record<string, unknown>[] {
+  const byId = new Map<string, Record<string, unknown>>();
+  for (const r of rows) {
+    const id = dsStrOf(r['id']).trim();
+    if (!id) continue;
+    const meta = dsIsRec(r['meta']) ? r['meta'] : null;
+    const label = dsStrOf(r['display_name']).trim() || dsStrOf(r['label']).trim() || id;
+    const provider = dsStrOf(r['provider']).trim();
+    const tier = dsStrOf(r['tier']).trim();
+    const status = dsStrOf(r['status']).trim();
+    const src = dsStrOf(r['source_plugin']).trim() || dsStrOf(meta?.['source_plugin']).trim() || 'models';
+    const av = r['available'];
+    const available = av !== false && av !== 0;
+    byId.set(id, {
+      id,
+      label,
+      source_plugin: src,
+      ...(provider ? { provider } : {}),
+      ...(tier ? { tier } : {}),
+      ...(status ? { status } : {}),
+      available,
+      sources: [src],
+    });
+  }
+  for (const n of runtimes) {
+    const src = dsStrOf(n.body['plugin_id'], 'agents').trim() || 'agents';
+    for (const raw of dsStrArr(n.body['models'])) {
+      const id = raw.trim();
+      if (!id) continue;
+      const prev = byId.get(id);
+      if (prev) {
+        const srcs = Array.isArray(prev['sources']) ? prev['sources'] as string[] : [dsStrOf(prev['source_plugin'], src)];
+        if (!srcs.includes(src)) prev['sources'] = [...srcs, src];
+      } else {
+        byId.set(id, { id, label: id, source_plugin: src, available: true, sources: [src] });
+      }
+    }
+  }
+  return [...byId.values()];
+}

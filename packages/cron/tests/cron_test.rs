@@ -628,6 +628,241 @@ fn cron_expr_parses_macros_ranges_posix_dow_and_leap_years() {
 }
 
 #[test]
+fn cron_iana_tz_dst_transitions_and_quiet_hours() {
+    use impromptu_cron::schedule::{parse_iana_tz, resolve_tz, ParsedQuietHours};
+    use impromptu_cron::trigger::{
+        encode_trigger_body, job_from_upsert_req, validate_job_config, TriggerGetReq,
+        TriggerUpsertReq,
+    };
+    use impromptu_cron::QuietHours;
+
+    // Backward-compatible defaults: None is omitted from serialized JSON & node body.
+    let legacy = CronJobConfig {
+        name: "legacy".into(),
+        cron: Some("0 * * * *".into()),
+        ..Default::default()
+    };
+    let legacy_json = serde_json::to_value(&legacy).unwrap();
+    assert!(!legacy_json.as_object().unwrap().contains_key("tz"));
+    assert!(!legacy_json.as_object().unwrap().contains_key("quiet_hours"));
+    let legacy_req = serde_json::to_value(TriggerUpsertReq {
+        name: "legacy".into(),
+        cron: Some("0 * * * *".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!legacy_req.as_object().unwrap().contains_key("tz"));
+    assert!(!legacy_req.as_object().unwrap().contains_key("quiet_hours"));
+    let legacy_body = encode_trigger_body(&legacy).unwrap();
+    assert!(!legacy_body["spec"].as_object().unwrap().contains_key("tz"));
+    assert!(!legacy_body["spec"]
+        .as_object()
+        .unwrap()
+        .contains_key("quiet_hours"));
+    let decoded_legacy: CronJobConfig =
+        serde_json::from_value(json!({ "name": "legacy", "every_secs": 60 })).unwrap();
+    assert_eq!(decoded_legacy.tz, None);
+    assert_eq!(decoded_legacy.quiet_hours, None);
+
+    // Reject invalid IANA timezones at parse, config validation, and upsert.
+    for bad_tz in ["Mars/Olympus", "", "   ", "america/los_angeles", "+08:00"] {
+        assert!(parse_iana_tz(bad_tz).is_err(), "expected error for {bad_tz:?}");
+        let bad_job = CronJobConfig {
+            name: "bad-tz".into(),
+            cron: Some("0 9 * * *".into()),
+            tz: Some(bad_tz.into()),
+            ..Default::default()
+        };
+        assert!(validate_job_config(&bad_job).is_err());
+        assert!(job_from_upsert_req(TriggerUpsertReq {
+            name: "bad-tz".into(),
+            cron: Some("0 9 * * *".into()),
+            tz: Some(bad_tz.into()),
+            ..Default::default()
+        })
+        .is_err());
+    }
+
+    // Reject invalid quiet_hours (out of range, malformed, equal start/end, unknown field).
+    for (start, end) in [
+        ("25:00", "07:00"),
+        ("22:00", "24:00"),
+        ("12:60", "13:00"),
+        ("9:00", "10:00"),
+        ("07:00", "07:00"),
+        ("00:00", "00:00"),
+        ("ab:cd", "07:00"),
+        ("07:00:00", "08:00"),
+    ] {
+        assert!(
+            ParsedQuietHours::parse(start, end).is_err(),
+            "expected error for {start}..{end}"
+        );
+        assert!(job_from_upsert_req(TriggerUpsertReq {
+            name: "bad-qh".into(),
+            every_secs: 60,
+            quiet_hours: Some(QuietHours {
+                start: start.into(),
+                end: end.into(),
+            }),
+            ..Default::default()
+        })
+        .is_err());
+    }
+    assert!(serde_json::from_value::<QuietHours>(
+        json!({ "start": "22:00", "end": "07:00", "extra": true })
+    )
+    .is_err());
+
+    // UTC default parity & impossible date.
+    let utc = resolve_tz(None).unwrap();
+    let every_15 = CronExpr::parse("*/15 9-17 * jan-dec mon-fri").unwrap();
+    assert_eq!(
+        every_15.next_fire_after_in_tz(1_709_201_705, utc, None),
+        every_15.next_fire_after(1_709_201_705)
+    );
+    assert_eq!(
+        CronExpr::parse("0 0 31 2 *")
+            .unwrap()
+            .next_fire_after_in_tz(1_709_200_800, utc, None),
+        None
+    );
+
+    // America/Los_Angeles spring-forward (2026-03-08: 01:59:59 PST -> 03:00:00 PDT).
+    let la = parse_iana_tz("America/Los_Angeles").unwrap();
+    let at_0230 = CronExpr::parse("30 2 * * *").unwrap();
+    // From 2026-03-08 01:00 PST (1772960400), 02:30 does not exist -> 2026-03-09 02:30 PDT.
+    assert_eq!(
+        at_0230.next_fire_after_in_tz(1_772_960_400, la, None),
+        Some(1_773_048_600)
+    );
+    let half_past = CronExpr::parse("30 * * * *").unwrap();
+    // 2026-03-08 01:30 PST (1772962200) -> 2026-03-08 03:30 PDT (1772965800).
+    assert_eq!(
+        half_past.next_fire_after_in_tz(1_772_962_200, la, None),
+        Some(1_772_965_800)
+    );
+    // Mon..Sat 06:35 local shifts cleanly across DST: Sat 2026-03-07 06:35 PST -> Mon 2026-03-09 06:35 PDT.
+    let morning = CronExpr::parse("35 6 * * 1-6").unwrap();
+    assert!(morning.matches_epoch_secs_in_tz(1_772_894_100, la));
+    assert_eq!(
+        morning.next_fire_after_in_tz(1_772_894_100, la, None),
+        Some(1_773_063_300)
+    );
+
+    // America/Los_Angeles fall-back (2026-11-01: 01:30 PDT = 1793521800, 01:30 PST = 1793525400).
+    let at_0130 = CronExpr::parse("30 1 * * *").unwrap();
+    assert!(at_0130.matches_epoch_secs_in_tz(1_793_521_800, la));
+    assert!(at_0130.matches_epoch_secs_in_tz(1_793_525_400, la));
+    // Picks earliest occurrence (01:30 PDT) and never double-fires on the repeated 01:30 PST.
+    assert_eq!(
+        at_0130.next_fire_after_in_tz(1_793_518_200, la, None),
+        Some(1_793_521_800)
+    );
+    assert_eq!(
+        at_0130.next_fire_after_in_tz(1_793_521_800, la, None),
+        Some(1_793_611_800)
+    );
+    // Even from inside the second fold (01:00 PST = 1793523600), advances to next day.
+    assert_eq!(
+        at_0130.next_fire_after_in_tz(1_793_523_600, la, None),
+        Some(1_793_611_800)
+    );
+    assert_eq!(
+        half_past.next_fire_after_in_tz(1_793_521_800, la, None),
+        Some(1_793_529_000)
+    );
+
+    // Same-day quiet_hours [09:00, 17:00).
+    let daytime = ParsedQuietHours::parse("09:00", "17:00").unwrap();
+    assert!(!daytime.contains_hm(8, 59));
+    assert!(daytime.contains_hm(9, 0));
+    assert!(daytime.contains_hm(16, 59));
+    assert!(!daytime.contains_hm(17, 0));
+
+    // Midnight-spanning quiet_hours [22:00, 07:00) in America/Los_Angeles across DST.
+    let overnight = ParsedQuietHours::parse("22:00", "07:00").unwrap();
+    assert!(!overnight.contains_epoch_secs(1_772_949_540, la)); // 21:59 PST
+    assert!(overnight.contains_epoch_secs(1_772_949_600, la)); // 22:00 PST
+    assert!(overnight.contains_epoch_secs(1_772_978_340, la)); // 06:59 PDT
+    assert!(!overnight.contains_epoch_secs(1_772_978_400, la)); // 07:00 PDT
+    assert_eq!(
+        overnight.next_allowed_epoch_secs(1_772_949_540, la),
+        Some(1_772_949_540)
+    );
+    assert_eq!(
+        overnight.next_allowed_epoch_secs(1_772_949_600, la),
+        Some(1_772_978_400)
+    );
+    // Quiet window ending inside the spring-forward gap (02:30) resumes at 03:00 PDT.
+    let gap_end = ParsedQuietHours::parse("22:00", "02:30").unwrap();
+    assert_eq!(
+        gap_end.next_allowed_epoch_secs(1_772_963_940, la),
+        Some(1_772_964_000)
+    );
+    // Single allowed minute skipped by spring-forward still resolves on the next day.
+    let only_0230 = ParsedQuietHours::parse("02:31", "02:30").unwrap();
+    assert_eq!(
+        only_0230.next_allowed_epoch_secs(1_772_963_940, la),
+        Some(1_773_048_600)
+    );
+    // Hourly cron at 2026-06-15 21:00 PDT skips 22:00..06:00 and fires at 2026-06-16 07:00 PDT.
+    let hourly = CronExpr::parse("0 * * * *").unwrap();
+    assert_eq!(
+        hourly.next_fire_after_in_tz(1_781_582_400, la, Some(&overnight)),
+        Some(1_781_618_400)
+    );
+    // Cron strictly inside quiet_hours returns None (never fires during quiet hours).
+    assert_eq!(
+        CronExpr::parse("0 3 * * *")
+            .unwrap()
+            .next_fire_after_in_tz(1_781_582_400, la, Some(&overnight)),
+        None
+    );
+
+    // Store-backed upsert normalizes, persists, and rejects invalid tz/quiet_hours.
+    let store = impromptu_store::in_memory_store();
+    let rt = CronRuntime::with_store(Vec::new(), 5, store.as_hooked_backend()).unwrap();
+    assert!(rt
+        .upsert_trigger(TriggerUpsertReq {
+            name: "bad".into(),
+            cron: Some("0 9 * * *".into()),
+            tz: Some("Mars/Olympus".into()),
+            ..Default::default()
+        })
+        .is_err());
+    let saved = rt
+        .upsert_trigger(TriggerUpsertReq {
+            name: "brief".into(),
+            cron: Some("35 6 * * 1-6".into()),
+            tz: Some(" America/Los_Angeles ".into()),
+            quiet_hours: Some(QuietHours {
+                start: " 22:00 ".into(),
+                end: "06:30".into(),
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(saved.job.tz.as_deref(), Some("America/Los_Angeles"));
+    assert_eq!(
+        saved.job.quiet_hours,
+        Some(QuietHours {
+            start: "22:00".into(),
+            end: "06:30".into(),
+        })
+    );
+    let fetched = rt
+        .get_trigger(TriggerGetReq {
+            name: Some("brief".into()),
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(fetched.job.tz, saved.job.tz);
+    assert_eq!(fetched.job.quiet_hours, saved.job.quiet_hours);
+}
+
+#[test]
 fn cron_runtime_deterministic_filter_and_digest_window_coalesce() {
     let rt = CronRuntime::from_jobs(
         vec![CronJobConfig {

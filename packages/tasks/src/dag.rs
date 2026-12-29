@@ -3,11 +3,9 @@
 
 use crate::blocker::{format_blocked_by_tasks, summarize_node_failure};
 use crate::config::caller_can_force_with_roles;
-use crate::engine::now_unix_ms;
 use crate::projection::{
     body_waiting_on_targets, classify_work_hold_state, is_cancelled_task, WorkHoldSignals,
 };
-use crate::pulse::decision_pulse_signal_for_node;
 use crate::schema::register_tasks_graph_schemas_into;
 use crate::types::{
     blocked_kind_of, external_hold_of, has_open_decision, has_tag, is_container_node,
@@ -1161,16 +1159,6 @@ impl TaskDag {
                                 .is_empty();
                             if is_live_container {
                                 start_parents.insert(nid.to_string());
-                            }
-                            if matches!(
-                                ev_kind,
-                                StoreEventKind::NodePut | StoreEventKind::NodeTagsAdded
-                            ) {
-                                if let Some(sig) =
-                                    decision_pulse_signal_for_node(&node, now_unix_ms())
-                                {
-                                    out = out.with_emit(sig);
-                                }
                             }
                             // `node_tags_delta_payload` stores removed tags in `delta` and the
                             // remaining post-removal set in `tags`.

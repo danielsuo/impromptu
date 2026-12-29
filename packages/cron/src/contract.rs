@@ -16,6 +16,8 @@ pub use impromptu_core::rpc::{
 pub fn contract_method_spec(method: &str) -> Option<MethodSpec> {
     find_contract_method(&core_contract_methods(), method).cloned()
 }
+use impromptu_core::state::CommitProvenance;
+use impromptu_core::types::TrustClass;
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -33,7 +35,7 @@ pub const EVENT_CRON_SIGNAL: &str = "cron.signal";
 pub const EVENT_CRON_TICK: &str = "cron.tick";
 
 pub const CONSUMED_EVENTS: &[&str] = &[EVENT_CRON_SIGNAL];
-pub const EMITTED_EVENTS: &[&str] = &[EVENT_CRON_FIRE];
+pub const EMITTED_EVENTS: &[&str] = &[EVENT_CRON_FIRE, EVENT_CRON_TICK, EVENT_CRON_SIGNAL];
 pub const CALLBACK_EVENTS: &[&str] = &[EVENT_TURN_START, EVENT_CRON_FIRE, EVENT_CRON_SIGNAL];
 
 // ── Typed `cron/*` RPC & `cron_trigger_*` tool identifiers ────────────────────────────────────────
@@ -64,6 +66,10 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 // ── Wire structs & payloads ──────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -87,6 +93,32 @@ pub struct CronTickPayload {
     pub extra: BTreeMap<String, Value>,
 }
 
+/// Typed `StoreEvent.payload` persisted via `CommitOp::EmitEvent` when `emit_to_store = true`.
+///
+/// Inbound `cron/signal_ingest` bodies stay nested under `payload` (never flattened) so untrusted
+/// callers cannot overwrite `scope_id`, `dedupe_key`, `provenance`, or `trust_class`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CronStoreEventPayload {
+    pub trigger_id: String,
+    pub node_id: String,
+    pub job: String,
+    pub tenant_id: String,
+    pub scope_id: String,
+    pub source_kind: ListenerKind,
+    pub dedupe_key: String,
+    pub provenance: CommitProvenance,
+    pub trust_class: TrustClass,
+    pub text: String,
+    pub turn: bool,
+    pub occurred_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fencing_token: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Value>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CronState {
@@ -101,6 +133,13 @@ pub struct CronState {
 impl CronState {
     pub const KEY: &'static str = "cron";
     pub const PRESENCE_KEY: &'static str = "cron.presence";
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QuietHours {
+    pub start: String,
+    pub end: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -123,6 +162,10 @@ pub struct CronJobConfig {
     #[serde(deserialize_with = "deserialize_null_default")]
     pub every_secs: u64,
     pub cron: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tz: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet_hours: Option<QuietHours>,
     pub prompt: Option<String>,
     pub cmd: Option<String>,
     #[schemars(range(min = 1))]
@@ -149,6 +192,12 @@ pub struct CronJobConfig {
     pub stale_presence_ms: Option<u64>,
     #[serde(deserialize_with = "deserialize_null_default")]
     pub auto_title: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "is_false",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub emit_to_store: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -179,6 +228,7 @@ pub enum ListenerKind {
     Mail,
     Cdc,
     Signal,
+    QuotaReset,
 }
 
 impl ListenerKind {
@@ -191,6 +241,23 @@ impl ListenerKind {
             Self::Mail => "mail",
             Self::Cdc => "cdc",
             Self::Signal => "signal",
+            Self::QuotaReset => "quota_reset",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim() {
+            "schedule" => Ok(Self::Schedule),
+            "webhook" => Ok(Self::Webhook),
+            "queue" => Ok(Self::Queue),
+            "websocket" => Ok(Self::Websocket),
+            "mail" => Ok(Self::Mail),
+            "cdc" => Ok(Self::Cdc),
+            "signal" => Ok(Self::Signal),
+            "quota_reset" => Ok(Self::QuotaReset),
+            other => Err(format!(
+                "invalid cron trigger source_kind '{other}' (expected one of schedule, webhook, queue, websocket, mail, cdc, signal, quota_reset)"
+            )),
         }
     }
 
@@ -258,6 +325,10 @@ pub struct TriggerUpsertReq {
     #[serde(deserialize_with = "deserialize_null_default")]
     pub every_secs: u64,
     pub cron: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tz: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet_hours: Option<QuietHours>,
     pub prompt: Option<String>,
     pub cmd: Option<String>,
     #[schemars(range(min = 1))]
@@ -284,6 +355,12 @@ pub struct TriggerUpsertReq {
     pub stale_presence_ms: Option<u64>,
     #[serde(deserialize_with = "deserialize_null_default")]
     pub auto_title: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "is_false",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub emit_to_store: bool,
     pub expected_version: Option<u64>,
 }
 

@@ -8431,6 +8431,221 @@ async fn github_source_handles_no_active_tool_session_for_store_only_and_live_pr
 }
 
 #[tokio::test]
+async fn github_source_pr_sync_forwards_default_scope_policy_fail_closed() {
+    use impromptu_flywheel::{load_all_bindings, FlywheelPipeline, SyncSourcesReq};
+    use impromptu_store::backend::{StoreRead, StoreReadResult};
+    use impromptu_store::{CommitResult, StoreSubscription, TableSchema};
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    const POLICY_NODE_ID: &str = "policy:scope:default:github";
+    const MODE_NORMAL: u8 = 0;
+    const MODE_READ_ERR: u8 = 1;
+    const MODE_UNEXPECTED_VARIANT: u8 = 2;
+    const MODE_DELETED_TOMBSTONE: u8 = 3;
+
+    struct PolicyReadProbeBackend {
+        inner: Arc<MemoryBackend>,
+        mode: Arc<AtomicU8>,
+    }
+
+    impl StoreBackend for PolicyReadProbeBackend {
+        fn ensure_table(&self, schema: &TableSchema) -> Result<(), String> {
+            self.inner.ensure_table(schema)
+        }
+
+        fn commit(
+            &self,
+            pre: &[impromptu_store::Precondition],
+            ops: &[CommitOp],
+        ) -> Result<CommitResult, CommitError> {
+            self.inner.commit(pre, ops)
+        }
+
+        fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
+            if let StoreRead::Node { ref id } = req {
+                if id == POLICY_NODE_ID {
+                    match self.mode.load(Ordering::Acquire) {
+                        MODE_READ_ERR => {
+                            return Err(
+                                "simulated policy read failure on postgres://u:s3cr3t@db/imp"
+                                    .into(),
+                            );
+                        }
+                        MODE_UNEXPECTED_VARIANT => return Ok(StoreReadResult::HeadSeq(99)),
+                        MODE_DELETED_TOMBSTONE => {
+                            return Ok(StoreReadResult::Node(Some(Node {
+                                id: POLICY_NODE_ID.to_string(),
+                                version: 2,
+                                tags: vec!["policy".into(), "scope_id:default".into()],
+                                owner: "human:alice".to_string(),
+                                body: json!({ "denied_repos": ["org/repo"] }),
+                                updated_at: 1,
+                                deleted: true,
+                            })));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            self.inner.read(req)
+        }
+
+        fn subscribe(&self, targets: &[Handle]) -> StoreSubscription {
+            self.inner.subscribe(targets)
+        }
+
+        fn subscribe_all(&self) -> StoreSubscription {
+            self.inner.subscribe_all()
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let tok = write_mock_token_file(tmp.path());
+    let pr_sha = "3333333333333333333333333333333333333333";
+    let gh_state = Arc::new(Mutex::new(MockGithubState {
+        issues: vec![json!({
+            "id": 701,
+            "number": 7,
+            "state": "open",
+            "title": "Policy-gated PR",
+            "body": "Body 7",
+            "user": { "login": "alice" },
+            "author_association": "OWNER",
+            "labels": [],
+            "pull_request": { "url": "https://api.github.com/repos/org/repo/pulls/7" },
+            "html_url": "https://github.com/org/repo/pull/7",
+            "created_at": "2026-12-22T00:00:00Z",
+            "updated_at": "2026-12-22T00:00:00Z",
+        })],
+        prs: BTreeMap::from([(
+            7,
+            json!({
+                "number": 7,
+                "state": "open",
+                "title": "Policy-gated PR",
+                "body": "Body 7",
+                "user": { "login": "alice" },
+                "html_url": "https://github.com/org/repo/pull/7",
+                "created_at": "2026-12-22T00:00:00Z",
+                "updated_at": "2026-12-22T00:00:00Z",
+                "head": { "sha": pr_sha, "ref": "feat" },
+                "base": { "ref": "main" },
+            }),
+        )]),
+        ..Default::default()
+    }));
+    let (api_base, srv) = start_mock_github_server(gh_state).await;
+    let cfg: FlywheelConfig = serde_json::from_value(json!({
+        "sources": [{
+            "id": "gh_policy_prs",
+            "kind": "github_prs",
+            "repo": "org/repo",
+            "github_api_base": api_base,
+            "github_token_file": tok.display().to_string(),
+        }]
+    }))
+    .unwrap();
+
+    let mode = Arc::new(AtomicU8::new(MODE_NORMAL));
+    let backend = Arc::new(PolicyReadProbeBackend {
+        inner: Arc::new(MemoryBackend::new()),
+        mode: Arc::clone(&mode),
+    });
+    let store = store_with_flywheel_backend(cfg.clone(), backend);
+    let owner = Caller::human("alice").unwrap();
+    store
+        .create_scope(&owner, "default", "human:alice")
+        .unwrap();
+    store
+        .put_scope_policy(
+            &owner,
+            "default",
+            "github",
+            json!({ "denied_repos": ["org/repo"] }),
+        )
+        .unwrap();
+
+    let (no_sess_peer, _no_sess_host) = spawn_no_active_tool_session_peer();
+    let pipe = FlywheelPipeline::new(
+        store.clone(),
+        human_caller(),
+        Arc::new(std::sync::RwLock::new(cfg)),
+    )
+    .with_rpc_peer(no_sess_peer);
+
+    // (a) Restrictive `policy:scope:default:github` in the primary Store is forwarded and
+    //     enforced (never bypassed as `None`).
+    let r_denied = pipe.sync_once(&SyncSourcesReq::default()).await.unwrap();
+    assert_eq!(r_denied.ingested, 0);
+    assert_eq!(r_denied.errors.len(), 1, "errors: {:?}", r_denied.errors);
+    assert!(
+        r_denied.errors[0].contains("denied_repos"),
+        "expected denied_repos enforcement, got: {}",
+        r_denied.errors[0]
+    );
+    assert!(load_all_bindings(&store).unwrap().is_empty());
+
+    // (b) Primary Store read error fails closed (and redacts URI passwords) even after deletion.
+    assert!(store
+        .delete_scope_policy(&owner, "default", "github")
+        .unwrap());
+    mode.store(MODE_READ_ERR, Ordering::Release);
+    let r_err = pipe.sync_once(&SyncSourcesReq::default()).await.unwrap();
+    assert_eq!(r_err.ingested, 0);
+    assert_eq!(r_err.errors.len(), 1, "errors: {:?}", r_err.errors);
+    assert!(
+        r_err.errors[0].contains("simulated policy read failure"),
+        "expected primary-store read failure, got: {}",
+        r_err.errors[0]
+    );
+    assert!(
+        !r_err.errors[0].contains("s3cr3t"),
+        "expected URI password redacted, got: {}",
+        r_err.errors[0]
+    );
+
+    // (c) Unexpected `StoreReadResult` variant also fails closed.
+    mode.store(MODE_UNEXPECTED_VARIANT, Ordering::Release);
+    let r_unexpected = pipe.sync_once(&SyncSourcesReq::default()).await.unwrap();
+    assert_eq!(r_unexpected.ingested, 0);
+    assert_eq!(
+        r_unexpected.errors.len(),
+        1,
+        "errors: {:?}",
+        r_unexpected.errors
+    );
+    assert!(
+        r_unexpected.errors[0].contains(POLICY_NODE_ID),
+        "expected policy node id in error, got: {}",
+        r_unexpected.errors[0]
+    );
+    assert!(load_all_bindings(&store).unwrap().is_empty());
+
+    // (d) Soft-deleted policy tombstone and Store-deleted policy are both treated as absent.
+    mode.store(MODE_DELETED_TOMBSTONE, Ordering::Release);
+    let r_tombstone = pipe.sync_once(&SyncSourcesReq::default()).await.unwrap();
+    assert!(
+        r_tombstone.errors.is_empty(),
+        "tombstone errors: {:?}",
+        r_tombstone.errors
+    );
+    assert_eq!(r_tombstone.ingested, 1);
+    let bindings = load_all_bindings(&store).unwrap();
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0].1.head_sha.as_deref(), Some(pr_sha));
+
+    mode.store(MODE_NORMAL, Ordering::Release);
+    let r_deleted = pipe.sync_once(&SyncSourcesReq::default()).await.unwrap();
+    assert!(
+        r_deleted.errors.is_empty(),
+        "deleted-policy errors: {:?}",
+        r_deleted.errors
+    );
+
+    srv.abort();
+}
+
+#[tokio::test]
 async fn triage_defaults_fail_closed_and_holds_github_even_for_trusted_author() {
     use impromptu_flywheel::{
         ExecutionPhase, FlywheelPipeline, FlywheelSourceConfig, SourceItemKind, SyncSourcesReq,

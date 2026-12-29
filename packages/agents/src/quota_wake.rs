@@ -16,7 +16,7 @@
 
 use crate::mcp_bridge::{
     cron_trigger_node_id, list_cron_triggers, persist_cron_trigger, CronTriggerRecord,
-    CronTriggerStatus, NODE_KIND_CRON_TRIGGER,
+    CronTriggerSourceKind, CronTriggerStatus, NODE_KIND_CRON_TRIGGER,
 };
 use crate::usage_bridge::{effective_bucket_key, validate_bucket_key_str, UsageBridge};
 use crate::wire::{AgentUsageReport, QuotaSnapshot, TurnFailure, TurnFailureCode};
@@ -27,7 +27,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-pub const QUOTA_RESET_SOURCE_KIND: &str = "quota_reset";
+pub const QUOTA_RESET_SOURCE_KIND: &str = CronTriggerSourceKind::QuotaReset.as_str();
 pub const QUOTA_RESET_TENANT_ID: &str = "agents";
 pub const DEFAULT_QUOTA_AUTO_RESUME_MAX_RETRIES: u32 = 3;
 pub const DEFAULT_QUOTA_AUTO_RESUME_MIN_JITTER_MS: u64 = 1_000;
@@ -124,7 +124,7 @@ pub struct QuotaAutoResumeRecord {
 
 impl QuotaAutoResumeRecord {
     pub fn from_trigger(trig: &CronTriggerRecord) -> Option<Self> {
-        if trig.source_kind != QUOTA_RESET_SOURCE_KIND {
+        if trig.source_kind != CronTriggerSourceKind::QuotaReset {
             return None;
         }
         let session_id = trig.target_session_id.clone()?;
@@ -216,7 +216,7 @@ pub fn quota_reset_trigger_id(session_id: &str, effective_bucket_key: &str) -> S
 }
 
 pub fn is_quota_reset_trigger(trig: &CronTriggerRecord) -> bool {
-    trig.source_kind == QUOTA_RESET_SOURCE_KIND
+    trig.source_kind == CronTriggerSourceKind::QuotaReset
 }
 
 /// Returns `true` when `code` may be woken by a scheduled `quota_reset` trigger after `reset_at_ms`.
@@ -424,7 +424,7 @@ pub fn schedule_quota_reset_wake(
             id: trig_id.clone(),
             tenant_id: QUOTA_RESET_TENANT_ID.into(),
             name: name.clone(),
-            source_kind: QUOTA_RESET_SOURCE_KIND.into(),
+            source_kind: CronTriggerSourceKind::QuotaReset,
             status: CronTriggerStatus::Active,
             every_secs: 0,
             cron: None,

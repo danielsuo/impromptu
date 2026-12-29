@@ -6,6 +6,7 @@
 pub mod client;
 pub mod config;
 pub mod guard;
+pub mod scope_policy;
 pub mod store_sync;
 
 pub use client::{
@@ -25,6 +26,13 @@ pub use guard::{
     attach_idempotency_marker, check_public_safe, evaluate_author_trust, format_idempotency_marker,
     sanitize_inline_title,
 };
+pub use scope_policy::{
+    DEFAULT_SCOPE_ID, EffectiveGithubPolicy, GITHUB_SCOPE_POLICY_KEY, GithubAction,
+    GithubHostCeiling, GithubScopePolicy, GithubScopePolicyError, GithubScopePolicyResolver,
+    RepoKey, ResolvedScopeTarget, SCOPE_POLICY_PREFIX, TRUSTED_SCOPE_ID, TRUSTED_WRITE_APPROVED,
+    extract_trusted_scope_id, extract_trusted_write_approved, github_scope_policy_node_id,
+    load_github_scope_policy, validate_scope_id,
+};
 pub use store_sync::{
     register_github_graph_schemas, CommentCursor, EDGE_REPLIES_TO, IdempotencyRecord,
     IssueIdempotencyRecord, KIND_GITHUB_COMMENT,
@@ -36,7 +44,8 @@ pub use store_sync::{
     sync_repo_into_store, upsert_comment_in_store, upsert_issue_in_store,
 };
 
-use crate::store_sync::run_store_blocking;
+use crate::scope_policy::issue_update_actions;
+use crate::store_sync::{query_store_issues_filtered, run_store_blocking};
 use impromptu_core::plugin::{
     CORE_PLUGIN_RPC_VERSION, Capability, ConfigReloadParams, ConfigReloadResult, HelloParams,
     METHOD_CONFIG_RELOAD, METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN, METHOD_TOOLS_CALL,
@@ -48,8 +57,9 @@ use impromptu_core::rpc::{
     find_contract_method,
 };
 use impromptu_core::state::{
-    BridgeStoreBackend, Caller, PERMISSION_DENIED_PREFIX, PluginStoreHost, STORE_SOCKET_ENV,
-    StoreBackend, StoreBackendExt, StoreTarget, is_noop_target, redact_uri_passwords_in_text,
+    AttachedBackend, BridgeStoreBackend, Caller, PERMISSION_DENIED_PREFIX, PluginStoreHost,
+    STORE_SOCKET_ENV, StoreBackend, StoreBackendExt, StoreTarget, is_noop_target,
+    redact_uri_passwords_in_text,
 };
 use impromptu_core::tool::{
     ContextToolExt, DoorClass, FuncToolExt, OutputTurnExt, tool_decl_from_func,
@@ -527,6 +537,9 @@ pub struct GithubEngine {
     pub caller: Caller,
     pub config: GithubPluginConfig,
     pub env: BTreeMap<String, String>,
+    scope_resolver: GithubScopePolicyResolver,
+    host_ceiling: Option<GithubHostCeiling>,
+    write_approved: bool,
     resolved_bot_logins: Arc<Mutex<BTreeMap<String, String>>>,
     last_poll_by_repo: Arc<Mutex<BTreeMap<(String, String), u64>>>,
 }
@@ -544,8 +557,89 @@ impl GithubEngine {
             caller,
             config,
             env,
+            scope_resolver: GithubScopePolicyResolver::default(),
+            host_ceiling: None,
+            write_approved: false,
             resolved_bot_logins: Arc::new(Mutex::new(BTreeMap::new())),
             last_poll_by_repo: Arc::new(Mutex::new(BTreeMap::new())),
+        }
+    }
+
+    /// Sets the active `scope_id` used to load `policy:scope:<scope_id>:github`.
+    /// When set without an attached Store, execution fails closed with
+    /// [`GithubScopePolicyError::MissingStore`].
+    pub fn with_scope_id(mut self, scope_id: impl Into<String>) -> Self {
+        self.scope_resolver = self.scope_resolver.with_scope_id(scope_id);
+        self
+    }
+
+    /// Sets a programmatic host policy ceiling. Strictly intersected (deny-wins) with
+    /// `config.policy` and the active Scope policy, so `config/reload` can never widen past it.
+    pub fn with_host_ceiling(mut self, ceiling: GithubHostCeiling) -> Self {
+        self.host_ceiling = Some(ceiling);
+        self
+    }
+
+    /// Sets a custom [`GithubScopePolicyResolver`] (for example, a dedicated policy-read Store).
+    pub fn with_scope_policy_resolver(mut self, resolver: GithubScopePolicyResolver) -> Self {
+        self.scope_resolver = resolver;
+        self
+    }
+
+    /// Marks this single-call engine clone as carrying host-verified human write approval.
+    /// Never persisted into [`Github`] plugin/RPC slot state, and never overrides repository,
+    /// `allowed_actions`, `read_only`, or `allow_*` denials.
+    pub fn with_write_approved(mut self, approved: bool) -> Self {
+        self.write_approved = approved;
+        self
+    }
+
+    /// Returns the explicitly configured `scope_id`, if any.
+    pub fn scope_id(&self) -> Option<&str> {
+        self.scope_resolver.scope_id()
+    }
+
+    fn effective_host_ceiling(&self) -> Result<GithubHostCeiling, GithubScopePolicyError> {
+        match (&self.host_ceiling, &self.config.policy) {
+            (None, None) => Ok(GithubHostCeiling::default()),
+            (Some(h), None) => Ok(h.clone()),
+            (None, Some(c)) => Ok(c.clone()),
+            (Some(h), Some(c)) => h.intersect(c),
+        }
+    }
+
+    /// Reads `policy:scope:<scope_id>:github` directly (when a Store or explicit `scope_id` is
+    /// configured, defaulting `scope_id` to [`DEFAULT_SCOPE_ID`]) and strictly intersects it with
+    /// the host policy ceiling. Fails closed on invalid `scope_id`, missing Store for an explicit
+    /// `scope_id`, Store/epoch/timeout errors, malformed JSON, or invalid rules.
+    pub async fn resolve_effective_policy(
+        &self,
+    ) -> Result<EffectiveGithubPolicy, GithubScopePolicyError> {
+        let host = self.effective_host_ceiling()?;
+        let Some((store, scope_id)) = self
+            .scope_resolver
+            .resolve_target(self.store.as_ref(), None)?
+        else {
+            return EffectiveGithubPolicy::from_host(DEFAULT_SCOPE_ID, &host);
+        };
+        let node_id = github_scope_policy_node_id(&scope_id)?;
+        let scope_c = scope_id.clone();
+        let loaded = tokio::time::timeout(
+            STORE_BRIDGE_TIMEOUT,
+            tokio::task::spawn_blocking(move || load_github_scope_policy(store.as_ref(), &scope_c)),
+        )
+        .await
+        .map_err(|_| GithubScopePolicyError::StoreRead {
+            node_id: node_id.clone(),
+            detail: format!("timed out after {}s", STORE_BRIDGE_TIMEOUT.as_secs()),
+        })?
+        .map_err(|e| GithubScopePolicyError::StoreRead {
+            node_id,
+            detail: format!("github store task failed: {e}"),
+        })??;
+        match loaded {
+            Some(policy) => policy.intersect(&scope_id, &host),
+            None => EffectiveGithubPolicy::from_host(&scope_id, &host),
         }
     }
 
@@ -587,22 +681,51 @@ impl GithubEngine {
 
     pub async fn issue_list(&self, req: GithubIssueListReq) -> Result<GithubIssueListResp, String> {
         let limit = req.limit.unwrap_or(100).clamp(1, 500);
+        let effective = self
+            .resolve_effective_policy()
+            .await
+            .map_err(|e| e.to_string())?;
         if req.from_store {
             let store = self.require_store()?;
             let slug = req.repo.as_deref().map(RepoSlug::parse).transpose()?;
+            effective
+                .check_action(GithubAction::IssueList, slug.as_ref(), false)
+                .map_err(|e| e.to_string())?;
             let state = match req.state.as_deref() {
                 Some(raw) => Some(IssueStateFilter::parse(raw)?.as_str()),
                 None => None,
             };
             let slug_c = slug.clone();
             let labels_c = req.labels.clone();
+            let (any_tags, exclude_tags) = if slug.is_none() && effective.has_repo_restrictions() {
+                effective.store_repo_tag_filters()
+            } else {
+                (Vec::new(), Vec::new())
+            };
             let raw_items = run_store_blocking(store, move |st| {
-                query_store_issues(st, slug_c.as_ref(), state, &labels_c, limit)
+                query_store_issues_filtered(
+                    st,
+                    slug_c.as_ref(),
+                    state,
+                    &labels_c,
+                    limit,
+                    any_tags,
+                    exclude_tags,
+                )
             })
             .await?;
+            let restrict_repos = effective.has_repo_restrictions();
             let mut issues = Vec::with_capacity(raw_items.len());
             for item in &raw_items {
                 let view = issue_view_from_store_val(item)?;
+                if restrict_repos {
+                    let Ok(view_slug) = RepoSlug::parse(&view.repo) else {
+                        continue;
+                    };
+                    if !effective.allows_repo(&view_slug) {
+                        continue;
+                    }
+                }
                 if let Some(ref since) = req.since {
                     if view.updated_at.as_str() < since.as_str() {
                         continue;
@@ -620,6 +743,9 @@ impl GithubEngine {
         }
 
         let repo_cfg = self.config.resolve_repo(req.repo.as_deref())?;
+        effective
+            .check_action(GithubAction::IssueList, Some(&repo_cfg.slug), false)
+            .map_err(|e| e.to_string())?;
         let token = repo_cfg.resolve_token(&self.env)?;
         if token.is_none() && !repo_cfg.allow_unauthenticated_read {
             return Err(format!(
@@ -679,7 +805,14 @@ impl GithubEngine {
         if req.issue_number == 0 {
             return Err("issue_number must be >= 1".to_string());
         }
+        let effective = self
+            .resolve_effective_policy()
+            .await
+            .map_err(|e| e.to_string())?;
         let repo_cfg = self.config.resolve_repo(req.repo.as_deref())?;
+        effective
+            .check_action(GithubAction::IssueGet, Some(&repo_cfg.slug), false)
+            .map_err(|e| e.to_string())?;
         if req.from_store {
             let store = self.require_store()?;
             let id = issue_node_id(&repo_cfg.slug, req.issue_number);
@@ -765,7 +898,18 @@ impl GithubEngine {
         if clean_title.is_empty() {
             return Err("title must not be empty".to_string());
         }
+        let effective = self
+            .resolve_effective_policy()
+            .await
+            .map_err(|e| e.to_string())?;
         let repo_cfg = self.config.resolve_repo(req.repo.as_deref())?;
+        effective
+            .check_action(
+                GithubAction::IssueCreate,
+                Some(&repo_cfg.slug),
+                self.write_approved,
+            )
+            .map_err(|e| e.to_string())?;
 
         let mut clean_labels = Vec::with_capacity(req.labels.len());
         for raw_label in &req.labels {
@@ -976,7 +1120,18 @@ impl GithubEngine {
         if req.body.trim().is_empty() {
             return Err("comment body must not be empty".to_string());
         }
+        let effective = self
+            .resolve_effective_policy()
+            .await
+            .map_err(|e| e.to_string())?;
         let repo_cfg = self.config.resolve_repo(req.repo.as_deref())?;
+        effective
+            .check_action(
+                GithubAction::IssueComment,
+                Some(&repo_cfg.slug),
+                self.write_approved,
+            )
+            .map_err(|e| e.to_string())?;
         let idem_key = req
             .idempotency_key
             .as_deref()
@@ -1166,16 +1321,23 @@ impl GithubEngine {
         if req.issue_number == 0 {
             return Err("issue_number must be >= 1".to_string());
         }
+        let effective = self
+            .resolve_effective_policy()
+            .await
+            .map_err(|e| e.to_string())?;
         let repo_cfg = self.config.resolve_repo(req.repo.as_deref())?;
 
         let mut patch = Map::new();
+        let mut norm_state = None;
         if let Some(ref st) = req.state {
             let norm = st.trim().to_ascii_lowercase();
             if !matches!(norm.as_str(), "open" | "closed") {
                 return Err(format!("invalid issue state '{st}': expected open|closed"));
             }
             patch.insert("state".into(), json!(norm));
+            norm_state = Some(norm);
         }
+        let mut norm_reason = None;
         if let Some(ref reason) = req.state_reason {
             let norm = reason.trim().to_ascii_lowercase();
             if !matches!(norm.as_str(), "completed" | "not_planned" | "reopened") {
@@ -1184,6 +1346,31 @@ impl GithubEngine {
                 ));
             }
             patch.insert("state_reason".into(), json!(norm));
+            norm_reason = Some(norm);
+        }
+        let has_content_edit = req.title.is_some()
+            || req.body.is_some()
+            || req.labels.is_some()
+            || !req.add_labels.is_empty()
+            || !req.remove_labels.is_empty();
+        let required_actions = issue_update_actions(
+            norm_state.as_deref(),
+            norm_reason.as_deref(),
+            has_content_edit,
+        );
+        // Evaluate hard repo/action denials across all sub-actions before surfacing
+        // `ApprovalRequired` so a forbidden combined update+close never asks for approval.
+        for &action in &required_actions {
+            effective
+                .check_action(action, Some(&repo_cfg.slug), true)
+                .map_err(|e| e.to_string())?;
+        }
+        if !self.write_approved {
+            for &action in &required_actions {
+                effective
+                    .check_action(action, Some(&repo_cfg.slug), false)
+                    .map_err(|e| e.to_string())?;
+            }
         }
         if let Some(ref title) = req.title {
             if title.trim().is_empty() {
@@ -1322,7 +1509,14 @@ impl GithubEngine {
         if sha_ref.is_empty() {
             return Err("sha must not be empty".to_string());
         }
+        let effective = self
+            .resolve_effective_policy()
+            .await
+            .map_err(|e| e.to_string())?;
         let repo_cfg = self.config.resolve_repo(req.repo.as_deref())?;
+        effective
+            .check_action(GithubAction::CommitLookup, Some(&repo_cfg.slug), false)
+            .map_err(|e| e.to_string())?;
         let token = repo_cfg.resolve_token(&self.env)?;
         if token.is_none() && !repo_cfg.allow_unauthenticated_read {
             return Err(format!(
@@ -1407,9 +1601,16 @@ impl GithubEngine {
         }
 
         let limit = req.limit.unwrap_or(10).clamp(1, 25);
+        let effective = self
+            .resolve_effective_policy()
+            .await
+            .map_err(|e| e.to_string())?;
 
         if let Some(raw_repo) = repo_arg {
             let repo_cfg = self.config.resolve_repo(Some(raw_repo))?;
+            effective
+                .check_action(GithubAction::RepoPreview, Some(&repo_cfg.slug), false)
+                .map_err(|e| e.to_string())?;
             let token = repo_cfg.resolve_token(&self.env)?;
             if token.is_none() && !repo_cfg.allow_unauthenticated_read {
                 return Err(format!(
@@ -1508,6 +1709,8 @@ impl GithubEngine {
         }
 
         let query = query_arg.expect("checked Some above");
+        effective.check_repo_search().map_err(|e| e.to_string())?;
+        let filter_denied = effective.has_denied_repos();
         let base_cfg = self
             .config
             .effective_repo(&GithubRepoConfig::new("search/repositories"))?;
@@ -1519,15 +1722,16 @@ impl GithubEngine {
             ));
         }
 
+        // Suppress conditional ETags when filtering denied repos so 304/200 and raw ETags cannot
+        // act as an existence or change oracle for denied repositories.
+        let search_etag = if filter_denied {
+            None
+        } else {
+            req.etag.as_deref()
+        };
         match self
             .client
-            .search_repositories(
-                &base_cfg.api_base,
-                token.as_ref(),
-                query,
-                req.etag.as_deref(),
-                limit,
-            )
+            .search_repositories(&base_cfg.api_base, token.as_ref(), query, search_etag, limit)
             .await
             .map_err(|e| e.to_string())?
         {
@@ -1540,6 +1744,11 @@ impl GithubEngine {
             PreviewFetchOutcome::Ok { data, etag } => {
                 let repos = data
                     .into_iter()
+                    .filter(|d| {
+                        !filter_denied
+                            || RepoSlug::parse(&d.full_name)
+                                .is_ok_and(|slug| effective.allows_repo(&slug))
+                    })
                     .map(|d| {
                         let slug = d.full_name.clone();
                         repo_summary_from_detail(&slug, d, None)
@@ -1547,7 +1756,7 @@ impl GithubEngine {
                     .collect();
                 Ok(GithubRepoPreviewResp {
                     not_modified: false,
-                    etag,
+                    etag: if filter_denied { None } else { etag },
                     repos,
                     releases: Vec::new(),
                 })
@@ -1556,14 +1765,42 @@ impl GithubEngine {
     }
 
     pub async fn sync_repos(&self, req: GithubSyncReq) -> Result<GithubSyncResp, String> {
+        let mut effective = self
+            .resolve_effective_policy()
+            .await
+            .map_err(|e| e.to_string())?;
         let store = self.require_store()?;
+        effective
+            .check_action(GithubAction::Sync, None, false)
+            .map_err(|e| e.to_string())?;
         let explicit_repo = req.repo.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let targets = match explicit_repo {
             Some(_) => vec![self.config.resolve_repo(req.repo.as_deref())?],
             None => self.config.effective_repos()?,
         };
         let mut reports = Vec::with_capacity(targets.len());
-        for repo_cfg in targets {
+        for (idx, repo_cfg) in targets.into_iter().enumerate() {
+            if idx > 0 {
+                effective = self
+                    .resolve_effective_policy()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                effective
+                    .check_action(GithubAction::Sync, None, false)
+                    .map_err(|e| e.to_string())?;
+            }
+            match effective.check_action(GithubAction::Sync, Some(&repo_cfg.slug), false) {
+                Ok(()) => {}
+                Err(err @ GithubScopePolicyError::RepoDenied { .. }) if explicit_repo.is_none() => {
+                    reports.push(SyncRepoReport {
+                        repo: repo_cfg.slug.full_name(),
+                        error: Some(err.to_string()),
+                        ..Default::default()
+                    });
+                    continue;
+                }
+                Err(err) => return Err(err.to_string()),
+            }
             let repo_key = repo_cfg.slug.normalized_key();
             if explicit_repo.is_none() && !req.force {
                 let slug_c = repo_cfg.slug.clone();
@@ -1643,7 +1880,7 @@ impl GithubEngine {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StoreNeed {
-    None,
+    OptionalRead,
     RequiredRead,
     OptionalWrite,
     RequiredWrite,
@@ -1654,7 +1891,7 @@ impl StoreNeed {
         if from_store {
             Self::RequiredRead
         } else {
-            Self::None
+            Self::OptionalRead
         }
     }
 }
@@ -1709,6 +1946,8 @@ struct PendingSlotSpec {
     config: GithubPluginConfig,
     caller: Caller,
     env: BTreeMap<String, String>,
+    scope_resolver: GithubScopePolicyResolver,
+    host_ceiling: Option<GithubHostCeiling>,
     bridge_can_read: bool,
     bridge_can_write: bool,
 }
@@ -1744,6 +1983,8 @@ impl GithubSlot {
                     config: engine.config,
                     caller: engine.caller,
                     env: engine.env,
+                    scope_resolver: engine.scope_resolver,
+                    host_ceiling: engine.host_ceiling,
                     ..Default::default()
                 },
             ))),
@@ -1875,10 +2116,8 @@ impl GithubSlot {
     async fn try_open_store(
         &self,
         need: StoreNeed,
+        require_policy_read: bool,
     ) -> Result<(Option<Arc<dyn StoreBackend>>, bool), String> {
-        if need == StoreNeed::None {
-            return Ok((None, false));
-        }
         let (cached, spec) = {
             let g = lock_or_recover(&self.inner);
             (g.0.clone(), g.1.clone())
@@ -1921,6 +2160,11 @@ impl GithubSlot {
             return Ok((None, false));
         }
         if !spec.bridge_can_read {
+            // Preserve unscoped REST-only OOP callers granted only `tools` (no `graph.read`),
+            // while failing closed whenever an explicit Scope requires reading its policy node.
+            if need == StoreNeed::OptionalRead && !require_policy_read {
+                return Ok((None, false));
+            }
             return Err(format!(
                 "{PERMISSION_DENIED_PREFIX}github Store bridge requires capability '{}'",
                 Capability::GraphRead.as_str()
@@ -1955,7 +2199,50 @@ impl GithubSlot {
     }
 
     async fn build_engine(&self, need: StoreNeed) -> Result<GithubEngine, String> {
-        let (store, bridged) = self.try_open_store(need).await?;
+        self.build_engine_for_input(need, None).await
+    }
+
+    async fn build_engine_for_input(
+        &self,
+        need: StoreNeed,
+        inp: Option<&Input>,
+    ) -> Result<GithubEngine, String> {
+        let ctx = inp.and_then(Input::ctx);
+        let (trusted_scope, write_approved) = match ctx {
+            Some(c) => {
+                let trusted = c.trusted();
+                let sid = extract_trusted_scope_id(&trusted).map_err(|e| e.to_string())?;
+                let approved =
+                    extract_trusted_write_approved(&trusted).map_err(|e| e.to_string())?;
+                (sid, approved)
+            }
+            None => (None, false),
+        };
+        let attached_backend = ctx
+            .and_then(|c| c.extensions.get::<AttachedBackend>())
+            .map(|att| Arc::clone(&att.backend));
+        let (explicit_scope, has_external_policy_store) = {
+            let g = lock_or_recover(&self.inner);
+            let configured = g
+                .1
+                .scope_resolver
+                .scope_id()
+                .map(|sid| validate_scope_id(sid).map(str::to_string))
+                .transpose()
+                .map_err(|e| e.to_string())?;
+            (
+                trusted_scope.clone().or(configured),
+                g.1.scope_resolver.store().is_some() || attached_backend.is_some(),
+            )
+        };
+        let (store, bridged) = self
+            .try_open_store(need, explicit_scope.is_some() && !has_external_policy_store)
+            .await?;
+        if store.is_none() && !has_external_policy_store {
+            if let Some(scope_id) = explicit_scope {
+                return Err(GithubScopePolicyError::MissingStore { scope_id }.to_string());
+            }
+        }
         if matches!(need, StoreNeed::RequiredRead | StoreNeed::RequiredWrite) && store.is_none() {
             return Err("github store not configured (missing store_target)".to_string());
         }
@@ -1965,12 +2252,24 @@ impl GithubSlot {
         } else {
             g.1.caller.clone()
         };
+        let mut scope_resolver = g.1.scope_resolver.clone();
+        if let Some(sid) = trusted_scope {
+            scope_resolver = scope_resolver.with_scope_id(sid);
+        }
+        if scope_resolver.store().is_none() && store.is_none() {
+            if let Some(att) = attached_backend {
+                scope_resolver = scope_resolver.set_store(att);
+            }
+        }
         Ok(GithubEngine {
             client: self.client.clone(),
             store,
             caller,
             config: g.1.config.clone(),
             env: g.1.env.clone(),
+            scope_resolver,
+            host_ceiling: g.1.host_ceiling.clone(),
+            write_approved,
             resolved_bot_logins: Arc::clone(&self.resolved_bot_logins),
             last_poll_by_repo: Arc::clone(&self.last_poll_by_repo),
         })
@@ -2070,6 +2369,21 @@ impl Github {
         })
     }
 
+    pub fn with_scope_id(mut self, scope_id: impl Into<String>) -> Self {
+        self.engine = self.engine.with_scope_id(scope_id);
+        self
+    }
+
+    pub fn with_host_ceiling(mut self, ceiling: GithubHostCeiling) -> Self {
+        self.engine = self.engine.with_host_ceiling(ceiling);
+        self
+    }
+
+    pub fn with_scope_policy_resolver(mut self, resolver: GithubScopePolicyResolver) -> Self {
+        self.engine = self.engine.with_scope_policy_resolver(resolver);
+        self
+    }
+
     pub fn engine(&self) -> &GithubEngine {
         &self.engine
     }
@@ -2086,6 +2400,9 @@ impl Plugin for Github {
 
     fn register(&self, ctx: &mut Context) -> Result<(), String> {
         self.engine.config.validate()?;
+        if let Some(ref ceiling) = self.engine.host_ceiling {
+            ceiling.validate().map_err(|e| e.to_string())?;
+        }
         let slot = GithubSlot::with_engine(self.engine.clone());
         for tool in build_github_tools(&slot) {
             ctx.tool(tool);
@@ -2100,10 +2417,12 @@ fn build_github_tools(slot: &GithubSlot) -> [Func; 7] {
         TOOL_GITHUB_ISSUE_LIST,
         "List GitHub issues from the GitHub REST API or synced Store nodes with state/label/trust metadata.",
         DoorClass::Read,
-        move |req: GithubIssueListReq, _inp: Input| {
+        move |req: GithubIssueListReq, inp: Input| {
             let slot = slot_list.clone();
             async move {
-                let eng = slot.build_engine(StoreNeed::for_read(req.from_store)).await?;
+                let eng = slot
+                    .build_engine_for_input(StoreNeed::for_read(req.from_store), Some(&inp))
+                    .await?;
                 let resp = eng.issue_list(req).await?;
                 Ok(Output {
                     value: serde_json::to_value(&resp)
@@ -2119,10 +2438,12 @@ fn build_github_tools(slot: &GithubSlot) -> [Func; 7] {
         TOOL_GITHUB_ISSUE_GET,
         "Fetch a single GitHub issue and its comments with author trust and self-comment provenance.",
         DoorClass::Read,
-        move |req: GithubIssueGetReq, _inp: Input| {
+        move |req: GithubIssueGetReq, inp: Input| {
             let slot = slot_get.clone();
             async move {
-                let eng = slot.build_engine(StoreNeed::for_read(req.from_store)).await?;
+                let eng = slot
+                    .build_engine_for_input(StoreNeed::for_read(req.from_store), Some(&inp))
+                    .await?;
                 let resp = eng.issue_get(req).await?;
                 Ok(Output {
                     value: serde_json::to_value(&resp)
@@ -2138,10 +2459,12 @@ fn build_github_tools(slot: &GithubSlot) -> [Func; 7] {
         TOOL_GITHUB_ISSUE_CREATE,
         "Create a new GitHub issue idempotently (create-once via idempotency_key) guarded by public_safe.",
         DoorClass::OneWay,
-        move |req: GithubIssueCreateReq, _inp: Input| {
+        move |req: GithubIssueCreateReq, inp: Input| {
             let slot = slot_create.clone();
             async move {
-                let eng = slot.build_engine(StoreNeed::OptionalWrite).await?;
+                let eng = slot
+                    .build_engine_for_input(StoreNeed::OptionalWrite, Some(&inp))
+                    .await?;
                 let resp = eng.issue_create(req).await?;
                 if resp.created {
                     emit_issue_synced(
@@ -2164,10 +2487,12 @@ fn build_github_tools(slot: &GithubSlot) -> [Func; 7] {
         TOOL_GITHUB_ISSUE_COMMENT,
         "Post a new GitHub issue comment or idempotently update an existing comment keyed by idempotency_key (guarded by public_safe).",
         DoorClass::TwoWay,
-        move |req: GithubIssueCommentReq, _inp: Input| {
+        move |req: GithubIssueCommentReq, inp: Input| {
             let slot = slot_comment.clone();
             async move {
-                let eng = slot.build_engine(StoreNeed::OptionalWrite).await?;
+                let eng = slot
+                    .build_engine_for_input(StoreNeed::OptionalWrite, Some(&inp))
+                    .await?;
                 let resp = eng.issue_comment(req).await?;
                 Ok(Output {
                     value: serde_json::to_value(&resp)
@@ -2183,10 +2508,12 @@ fn build_github_tools(slot: &GithubSlot) -> [Func; 7] {
         TOOL_GITHUB_ISSUE_UPDATE,
         "Update a GitHub issue (close/reopen with state_reason, add/remove/replace labels, title, or body) guarded by public_safe.",
         DoorClass::TwoWay,
-        move |req: GithubIssueUpdateReq, _inp: Input| {
+        move |req: GithubIssueUpdateReq, inp: Input| {
             let slot = slot_update.clone();
             async move {
-                let eng = slot.build_engine(StoreNeed::OptionalWrite).await?;
+                let eng = slot
+                    .build_engine_for_input(StoreNeed::OptionalWrite, Some(&inp))
+                    .await?;
                 let resp = eng.issue_update(req).await?;
                 Ok(Output {
                     value: serde_json::to_value(&resp)
@@ -2202,10 +2529,12 @@ fn build_github_tools(slot: &GithubSlot) -> [Func; 7] {
         TOOL_GITHUB_COMMIT_LOOKUP,
         "Lookup a commit by SHA or ref, parse git trailers, and check whether it has landed on the default or target branch.",
         DoorClass::Read,
-        move |req: GithubCommitLookupReq, _inp: Input| {
+        move |req: GithubCommitLookupReq, inp: Input| {
             let slot = slot_commit.clone();
             async move {
-                let eng = slot.build_engine(StoreNeed::None).await?;
+                let eng = slot
+                    .build_engine_for_input(StoreNeed::OptionalRead, Some(&inp))
+                    .await?;
                 let resp = eng.commit_lookup(req).await?;
                 Ok(Output {
                     value: serde_json::to_value(&resp)
@@ -2221,10 +2550,12 @@ fn build_github_tools(slot: &GithubSlot) -> [Func; 7] {
         TOOL_GITHUB_REPO_PREVIEW,
         "Fetch read-only repository metadata, bounded README.md, releases, or search repositories without exposing tokens outside impromptu-github.",
         DoorClass::Read,
-        move |req: GithubRepoPreviewReq, _inp: Input| {
+        move |req: GithubRepoPreviewReq, inp: Input| {
             let slot = slot_preview.clone();
             async move {
-                let eng = slot.build_engine(StoreNeed::None).await?;
+                let eng = slot
+                    .build_engine_for_input(StoreNeed::OptionalRead, Some(&inp))
+                    .await?;
                 let resp = eng.repo_preview(req).await?;
                 Ok(Output {
                     value: serde_json::to_value(&resp)
@@ -2263,10 +2594,14 @@ async fn invoke_github_tool(
         let slot = slot.clone();
         Box::pin(async move { slot.state_get(key).await.map_err(|e| e.message) })
     });
-    let out = func
-        .invoke(inp, Some(state_fn))
-        .await
-        .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
+    let out = func.invoke(inp, Some(state_fn)).await.map_err(|e| {
+        let code = if e.starts_with(PERMISSION_DENIED_PREFIX) {
+            RpcErrorCode::Forbidden
+        } else {
+            RpcErrorCode::InternalError
+        };
+        RpcError::new(code, e)
+    })?;
     let parts = out.parts();
     let text = match &out.value {
         Value::Null => None,
@@ -2353,9 +2688,7 @@ fn build_plugin_from_slot(mut slot: GithubSlot) -> PluginBuilder {
                     .build_engine(StoreNeed::for_read(req.from_store))
                     .await
                     .map_err(github_rpc_err)?;
-                eng.issue_list(req)
-                    .await
-                    .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))
+                eng.issue_list(req).await.map_err(github_rpc_err)
             }
         })
         .rpc_method(METHOD_GITHUB_ISSUE_GET, move |req: GithubIssueGetReq| {
@@ -2365,9 +2698,7 @@ fn build_plugin_from_slot(mut slot: GithubSlot) -> PluginBuilder {
                     .build_engine(StoreNeed::for_read(req.from_store))
                     .await
                     .map_err(github_rpc_err)?;
-                eng.issue_get(req)
-                    .await
-                    .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))
+                eng.issue_get(req).await.map_err(github_rpc_err)
             }
         })
         .rpc_method(
@@ -2380,10 +2711,7 @@ fn build_plugin_from_slot(mut slot: GithubSlot) -> PluginBuilder {
                         .build_engine(StoreNeed::OptionalWrite)
                         .await
                         .map_err(github_rpc_err)?;
-                    let resp = eng
-                        .issue_create(req)
-                        .await
-                        .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+                    let resp = eng.issue_create(req).await.map_err(github_rpc_err)?;
                     if resp.created {
                         emit_issue_synced(Some(&peer), &resp.issue.repo, resp.issue.issue_number);
                     }
@@ -2400,9 +2728,7 @@ fn build_plugin_from_slot(mut slot: GithubSlot) -> PluginBuilder {
                         .build_engine(StoreNeed::OptionalWrite)
                         .await
                         .map_err(github_rpc_err)?;
-                    eng.issue_comment(req)
-                        .await
-                        .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))
+                    eng.issue_comment(req).await.map_err(github_rpc_err)
                 }
             },
         )
@@ -2415,9 +2741,7 @@ fn build_plugin_from_slot(mut slot: GithubSlot) -> PluginBuilder {
                         .build_engine(StoreNeed::OptionalWrite)
                         .await
                         .map_err(github_rpc_err)?;
-                    eng.issue_update(req)
-                        .await
-                        .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))
+                    eng.issue_update(req).await.map_err(github_rpc_err)
                 }
             },
         )
@@ -2427,12 +2751,10 @@ fn build_plugin_from_slot(mut slot: GithubSlot) -> PluginBuilder {
                 let slot = slot_rpc_commit.clone();
                 async move {
                     let eng = slot
-                        .build_engine(StoreNeed::None)
+                        .build_engine(StoreNeed::OptionalRead)
                         .await
                         .map_err(github_rpc_err)?;
-                    eng.commit_lookup(req)
-                        .await
-                        .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))
+                    eng.commit_lookup(req).await.map_err(github_rpc_err)
                 }
             },
         )
@@ -2442,12 +2764,10 @@ fn build_plugin_from_slot(mut slot: GithubSlot) -> PluginBuilder {
                 let slot = slot_rpc_preview.clone();
                 async move {
                     let eng = slot
-                        .build_engine(StoreNeed::None)
+                        .build_engine(StoreNeed::OptionalRead)
                         .await
                         .map_err(github_rpc_err)?;
-                    eng.repo_preview(req)
-                        .await
-                        .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))
+                    eng.repo_preview(req).await.map_err(github_rpc_err)
                 }
             },
         )
@@ -2458,9 +2778,7 @@ fn build_plugin_from_slot(mut slot: GithubSlot) -> PluginBuilder {
                     .build_engine(StoreNeed::RequiredWrite)
                     .await
                     .map_err(github_rpc_err)?;
-                eng.sync_repos(req)
-                    .await
-                    .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))
+                eng.sync_repos(req).await.map_err(github_rpc_err)
             }
         })
         .source(move |_host, emitter, stop| {

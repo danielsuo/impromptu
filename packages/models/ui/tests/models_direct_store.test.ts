@@ -40,11 +40,29 @@ if (typeof globalThis.HTMLElement === 'undefined') {
 const { createImpClient } = await import('@imp/core/host/client');
 const { createHttpQuotaTransport } = await import('../quota_model.ts');
 
-function jsonRes(body: unknown, status = 200): Response {
+function jsonRes(body: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', ...extraHeaders },
   });
+}
+
+function collectTableQueries(read: unknown): string[] {
+  if (!read || typeof read !== 'object') return [];
+  const r = read as Record<string, unknown>;
+  if (r['TableQuery'] && typeof r['TableQuery'] === 'object') {
+    const t = (r['TableQuery'] as Record<string, unknown>)['table'];
+    return typeof t === 'string' ? [t] : [];
+  }
+  if (r['TableGet'] && typeof r['TableGet'] === 'object') {
+    const t = (r['TableGet'] as Record<string, unknown>)['table'];
+    return typeof t === 'string' ? [t] : [];
+  }
+  if (r['Snapshot'] && typeof r['Snapshot'] === 'object') {
+    const reads = (r['Snapshot'] as Record<string, unknown>)['reads'];
+    return Array.isArray(reads) ? reads.flatMap(collectTableQueries) : [];
+  }
+  return [];
 }
 
 describe('models Direct-Store adapter (Option B)', () => {
@@ -57,6 +75,13 @@ describe('models Direct-Store adapter (Option B)', () => {
         urls.push(u);
         const raw = typeof init?.body === 'string' ? init.body : '';
         const b = raw ? JSON.parse(raw) : null;
+        if (u === 'http://127.0.0.1:7710/api/v1/table_revs') {
+          assert.ok(Array.isArray(b?.tables), 'POST /api/v1/table_revs MUST carry tables array');
+          assert.deepEqual(Object.keys(b), ['tables']);
+          const revs: Record<string, number> = {};
+          for (const t of b.tables as string[]) revs[t] = 1;
+          return jsonRes({ revs }, 200, { 'x-imp-store-seq': '30' });
+        }
         if (u === 'http://127.0.0.1:7710/api/v1/read') {
           assert.equal(b.op, 'read', 'POST /api/v1/read MUST carry op: "read"');
           const reads = b.read?.Snapshot?.reads ?? [];
@@ -148,5 +173,279 @@ describe('models Direct-Store adapter (Option B)', () => {
     } finally {
       delete (globalThis as Record<string, unknown>)['__impDirectStoreConfig'];
     }
+  });
+
+  it('emits 0 TableQuery requests on an empty store (revs: {}) and skips /api/v1/read when all Snapshot sub-reads are absent', async () => {
+    const { getModelsViaDirectStore } = await import('../quota_direct_store.ts');
+    const cfg = { stores: [{ id: 'main', url: 'http://127.0.0.1:7710' }], activeStoreId: 'main' };
+    const queriedTables: string[] = [];
+    const revProbes: string[][] = [];
+    let readCalls = 0;
+    const client = createImpClient({
+      fetch: async (input, init) => {
+        const u = String(input);
+        const b = typeof init?.body === 'string' && init.body ? JSON.parse(init.body) : null;
+        if (u === 'http://127.0.0.1:7710/api/v1/table_revs') {
+          assert.deepEqual(Object.keys(b), ['tables']);
+          revProbes.push(b.tables);
+          return jsonRes({ revs: {} }, 200, { 'x-imp-store-seq': '42' });
+        }
+        if (u === 'http://127.0.0.1:7710/api/v1/read') {
+          readCalls += 1;
+          const tbls = collectTableQueries(b.read);
+          queriedTables.push(...tbls);
+          if (tbls.length > 0) {
+            return jsonRes({ ok: false, code: 'E_VALIDATION', error: `table '${tbls[0]}' is not registered; call ensure_table first` }, 400);
+          }
+          const reads = (b.read?.Snapshot?.reads ?? []) as Array<Record<string, unknown>>;
+          return jsonRes({
+            result: {
+              Snapshot: {
+                seq: 42,
+                results: reads.map((r) => {
+                  if (r['Node']) {
+                    return { Node: { id: 'policy:store.settings', tags: ['policy'], body: { 'models.default': 'alpha:m1' } } };
+                  }
+                  return { Nodes: [] };
+                }),
+              },
+            },
+          });
+        }
+        return jsonRes({ error: `unexpected ${u}` }, 500);
+      },
+    });
+
+    const summary = await getModelsViaDirectStore(client, cfg, '/api/quota/summary?window=5m');
+    assert.deepEqual(summary, { window: '5m', quota_profiles: [], default_model: 'alpha:m1', as_of_seq: 42 });
+
+    const catalog = await getModelsViaDirectStore(client, cfg, '/api/models/catalog?include_unavailable=true');
+    assert.deepEqual(catalog, { models: [], default_model: 'alpha:m1', as_of_seq: 42 });
+
+    const readsBeforeSeries = readCalls;
+    const series = await getModelsViaDirectStore(client, cfg, '/api/usage/series?window=7d&bucket=b1');
+    assert.equal(readCalls, readsBeforeSeries, 'all-absent series Snapshot must skip /api/v1/read');
+    assert.deepEqual(series, {
+      window: '7d',
+      quota_snapshots: [],
+      quota_profiles: [],
+      samples: [],
+      bucket_rows: [],
+      rollups: [],
+      as_of_seq: 0,
+    });
+    assert.deepEqual(queriedTables, []);
+    assert.deepEqual(revProbes, [
+      ['quota_profiles'],
+      ['models'],
+      ['quota_snapshots', 'quota_profiles', 'usage_rollup_1h'],
+    ]);
+  });
+
+  it('queries only registered tables, preserves Snapshot index alignment, and does not truncate >200 models rows', async () => {
+    const { getModelsViaDirectStore } = await import('../quota_direct_store.ts');
+    const cfg = { stores: [{ id: 'main', url: 'http://127.0.0.1:7710' }], activeStoreId: 'main' };
+    const allModels = Array.from({ length: 293 }, (_, i) => ({
+      columns: { id: { Text: `m-${String(i).padStart(3, '0')}` }, provider: { Text: 'alpha' }, available: { Bool: true } },
+    }));
+    let registered = new Set<string>(['models']);
+    const queriedTables: string[] = [];
+    let observedModelsLimit = 0;
+
+    const client = createImpClient({
+      fetch: async (input, init) => {
+        const u = String(input);
+        const b = typeof init?.body === 'string' && init.body ? JSON.parse(init.body) : null;
+        if (u === 'http://127.0.0.1:7710/api/v1/table_revs') {
+          const revs: Record<string, number> = {};
+          for (const t of b.tables as string[]) {
+            if (registered.has(t)) revs[t] = 0;
+          }
+          return jsonRes({ revs }, 200, { 'x-imp-store-seq': '55' });
+        }
+        if (u === 'http://127.0.0.1:7710/api/v1/read') {
+          const reads = (b.read?.Snapshot?.reads ?? []) as Array<Record<string, unknown>>;
+          const results = reads.map((r) => {
+            const tq = r['TableQuery'] as { table: string; query?: { limit?: number } } | undefined;
+            if (tq) {
+              queriedTables.push(tq.table);
+              assert.ok(registered.has(tq.table), `unexpected query for unregistered table ${tq.table}`);
+              if (tq.table === 'models') {
+                observedModelsLimit = tq.query?.limit ?? 0;
+                return { TableRows: allModels.slice(0, observedModelsLimit) };
+              }
+              if (tq.table === 'quota_profiles') {
+                return { TableRows: [{ columns: { bucket_key: { Text: 'b-mid' }, display_name: { Text: 'Mid Slot' } } }] };
+              }
+              if (tq.table === 'usage_rollup_1m') {
+                return { TableRows: [{ columns: { row_key: { Text: 'r-tail' }, requests: { Int: 9 } } }] };
+              }
+              return { TableRows: [] };
+            }
+            if (r['Node']) {
+              return { Node: { id: 'policy:store.settings', body: { 'models.default': 'm-292' } } };
+            }
+            const nodes = r['Nodes'] as { tags?: string[] } | undefined;
+            if (nodes?.tags?.includes('quota_profile')) {
+              return { Nodes: [{ id: 'qp:node', body: { bucket_key: 'b-node', display_name: 'Node Slot' } }] };
+            }
+            return { Nodes: [] };
+          });
+          return jsonRes({ result: { Snapshot: { seq: 55, results } } });
+        }
+        return jsonRes({ error: `unexpected ${u}` }, 500);
+      },
+    });
+
+    // models registered (even at rev 0), quota_profiles absent -> summary aligns Node (slot 1) & Nodes (slot 2).
+    const summary = await getModelsViaDirectStore(client, cfg, '/api/quota/summary?window=5m');
+    assert.equal(summary['default_model'], 'm-292');
+    assert.deepEqual(summary['quota_profiles'], [{ bucket_key: 'b-node', display_name: 'Node Slot' }]);
+
+    const catalog = await getModelsViaDirectStore(client, cfg, '/api/models/catalog');
+    assert.ok(observedModelsLimit >= 293 && observedModelsLimit <= 5000, `unexpected models limit: ${observedModelsLimit}`);
+    assert.equal((catalog['models'] as unknown[]).length, 293);
+    assert.equal(catalog['default_model'], 'm-292');
+    assert.deepEqual(queriedTables, ['models']);
+
+    // Partial series Snapshot: slot 0 (quota_snapshots) absent, slot 1 (quota_profiles) absent, slot 2 (usage_rollup_1m) present.
+    registered = new Set(['usage_rollup_1m']);
+    const seriesTail = await getModelsViaDirectStore(client, cfg, '/api/usage/series?window=5m&bucket=b-mid');
+    assert.deepEqual(seriesTail['quota_snapshots'], []);
+    assert.deepEqual(seriesTail['quota_profiles'], []);
+    assert.deepEqual(seriesTail['rollups'], [{ row_key: 'r-tail', requests: 9 }]);
+
+    // Later-registered table (quota_profiles now present at slot 1, slot 0 still absent) is picked up immediately and stays aligned.
+    registered = new Set(['quota_profiles', 'usage_rollup_1m']);
+    const seriesMid = await getModelsViaDirectStore(client, cfg, '/api/usage/series?window=5m&bucket=b-mid');
+    assert.deepEqual(seriesMid['quota_snapshots'], []);
+    assert.deepEqual(seriesMid['quota_profiles'], [{ bucket_key: 'b-mid', display_name: 'Mid Slot' }]);
+    assert.deepEqual(seriesMid['rollups'], [{ row_key: 'r-tail', requests: 9 }]);
+    assert.deepEqual(queriedTables, ['models', 'usage_rollup_1m', 'quota_profiles', 'usage_rollup_1m']);
+  });
+
+  it('scopes table_revs per storeBase, falls through on revs: null, and propagates 401/403/5xx and AbortError', async () => {
+    const { getModelsViaDirectStore } = await import('../quota_direct_store.ts');
+    const multiCfg = {
+      stores: [
+        { id: 'empty', url: 'http://127.0.0.1:7711' },
+        { id: 'full', url: 'http://127.0.0.1:7712' },
+      ],
+      activeStoreId: 'empty',
+    };
+    const seenByStore: string[] = [];
+    const multiClient = createImpClient({
+      fetch: async (input, init) => {
+        const u = String(input);
+        const b = typeof init?.body === 'string' && init.body ? JSON.parse(init.body) : null;
+        if (u === 'http://127.0.0.1:7711/api/v1/table_revs') return jsonRes({ revs: {} });
+        if (u === 'http://127.0.0.1:7712/api/v1/table_revs') return jsonRes({ revs: { models: 3 } });
+        if (u.endsWith('/api/v1/read')) {
+          const tbls = collectTableQueries(b.read);
+          seenByStore.push(`${new URL(u).port}:${tbls.join(',')}`);
+          const reads = (b.read?.Snapshot?.reads ?? []) as Array<Record<string, unknown>>;
+          return jsonRes({
+            result: {
+              Snapshot: {
+                seq: 7,
+                results: reads.map((r) =>
+                  r['TableQuery']
+                    ? { TableRows: [{ columns: { id: { Text: 'full-m1' }, provider: { Text: 'alpha' } } }] }
+                    : r['Node'] ? { Node: null } : { Nodes: [] },
+                ),
+              },
+            },
+          });
+        }
+        return jsonRes({ error: `unexpected ${u}` }, 500);
+      },
+    });
+    const emptyCat = await getModelsViaDirectStore(multiClient, multiCfg, '/api/models/catalog?store_id=empty');
+    const fullCat = await getModelsViaDirectStore(multiClient, multiCfg, '/api/models/catalog?store_id=full');
+    assert.deepEqual(emptyCat['models'], []);
+    assert.equal((fullCat['models'] as unknown[]).length, 1);
+    assert.deepEqual(seenByStore, ['7711:', '7712:models']);
+
+    // revs: null (backend without table_revs support) falls through to TableQuery, and works with json-only clients.
+    const nullCfg = { stores: [{ id: 'main', url: 'http://127.0.0.1:7713' }], activeStoreId: 'main' };
+    const nullTables: string[] = [];
+    const jsonOnlyClient = {
+      baseUrl: '',
+      async json<T>(input: string, init?: RequestInit): Promise<T> {
+        const b = typeof init?.body === 'string' && init.body ? JSON.parse(init.body) : null;
+        if (input.endsWith('/api/v1/table_revs')) return { revs: null } as T;
+        if (input.endsWith('/api/v1/read')) {
+          nullTables.push(...collectTableQueries(b.read));
+          return {
+            result: {
+              Snapshot: {
+                seq: 9,
+                results: [
+                  { TableRows: [{ columns: { id: { Text: 'null-m1' }, provider: { Text: 'alpha' } } }] },
+                  { Node: null },
+                  { Nodes: [] },
+                ],
+              },
+            },
+          } as T;
+        }
+        throw new Error(`unexpected ${input}`);
+      },
+    };
+    const nullCat = await getModelsViaDirectStore(jsonOnlyClient, nullCfg, '/api/models/catalog');
+    assert.deepEqual(nullTables, ['models']);
+    assert.equal((nullCat['models'] as unknown[]).length, 1);
+
+    // json-only client on all-absent Snapshot returns headSeq 0 and skips /api/v1/read.
+    let jsonOnlyReads = 0;
+    const emptyJsonOnly = {
+      baseUrl: '',
+      async json<T>(input: string): Promise<T> {
+        if (input.endsWith('/api/v1/table_revs')) return { revs: {} } as T;
+        jsonOnlyReads += 1;
+        throw new Error(`unexpected ${input}`);
+      },
+    };
+    const emptySeries = await getModelsViaDirectStore(emptyJsonOnly, nullCfg, '/api/usage/series?window=5m');
+    assert.equal(jsonOnlyReads, 0);
+    assert.equal(emptySeries['as_of_seq'], 0);
+
+    // 401/403/500/503 on table_revs propagate without masking as empty or calling /api/v1/read.
+    for (const status of [401, 403, 500, 503]) {
+      let readHit = false;
+      const errClient = createImpClient({
+        fetch: async (input) => {
+          if (String(input).endsWith('/api/v1/table_revs')) {
+            return jsonRes({ ok: false, code: status === 401 ? 'auth_required' : 'E_FAIL', error: `err ${status}` }, status);
+          }
+          readHit = true;
+          return jsonRes({ result: {} }, 200);
+        },
+      });
+      for (const path of ['/api/quota/summary?window=5m', '/api/models/catalog', '/api/usage/series?window=5m']) {
+        await assert.rejects(
+          () => getModelsViaDirectStore(errClient, nullCfg, path),
+          (err: unknown) => {
+            const e = err as { status?: number; name?: string };
+            return e.status === status && (status !== 401 || e.name === 'AuthRequiredError');
+          },
+        );
+      }
+      assert.equal(readHit, false, `status ${status} must not fall through to /api/v1/read`);
+    }
+
+    // AbortError propagates cleanly.
+    const ac = new AbortController();
+    const abortClient = createImpClient({
+      fetch: async (_input, init) => {
+        ac.abort();
+        if (init?.signal?.aborted) throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
+        return jsonRes({ revs: {} });
+      },
+    });
+    await assert.rejects(
+      () => getModelsViaDirectStore(abortClient, nullCfg, '/api/quota/summary?window=5m', ac.signal),
+      { name: 'AbortError' },
+    );
   });
 });

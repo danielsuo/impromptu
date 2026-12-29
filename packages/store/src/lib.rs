@@ -178,6 +178,14 @@ pub use policy::{
     POLICY_TABLE_RULES, POLICY_TAG_RULES, PRIVILEGED_ROLE_TAGS, PROTECTED_WRITES_PLUGIN,
     PROTECTED_WRITES_PRIORITY, STORE_ADMIN_TOKEN_ENV, STORE_AUTH_TOKEN_ENV,
     STORE_DELEGATED_TAG_SCOPE_PREFIX,
+    edge_scope_id, event_scope_id, is_scope_policy_node_id, is_strict_child_scope,
+    mint_child_scope_token, mint_scope_token, node_scope_id, parse_scope_descriptor,
+    parse_scope_policy_node_id, scope_descriptor_node_id, scope_id_tag, scope_policy_node_id,
+    validate_scope_id, verify_scope_token, verify_scope_token_live, ScopeDescriptor, ScopeError,
+    ScopePolicyNodeRef, ScopeReadAuthorizer, ScopeToken, ScopeTokenClaims, DEFAULT_SCOPE_ID,
+    INITIAL_SCOPE_EPOCH, MAX_SCOPE_ID_LEN, MAX_SCOPE_POLICY_KEY_LEN, MAX_SCOPE_TOKEN_ID_LEN,
+    POLICY_SCOPE_PREFIX, SCOPE_ID_FIELD, SCOPE_ID_TAG_PREFIX, SCOPE_READ_AUTHORIZER_NAME,
+    SCOPE_TOKEN_PREFIX,
 };
 pub use pubsub::{
     event_matches_handles, event_matches_handles_isolated, notify_events, PublishHub,

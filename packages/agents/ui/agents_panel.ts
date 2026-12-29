@@ -1769,14 +1769,36 @@ function unwrapSqlVal(v: unknown): unknown {
   return v;
 }
 
+async function v1ProbeTableRevs(
+  client: ImpClient,
+  cfg: AgentsResolvedDirectStore,
+  tables: readonly string[],
+  signal?: AbortSignal,
+): Promise<Record<string, unknown> | null> {
+  try {
+    const res = await v1PostJson(client, cfg, 'table_revs', { tables }, signal);
+    return isPlainRecord(res['revs']) ? res['revs'] : null;
+  } catch (err) {
+    if (err instanceof AgentsApiError && (err.status === 404 || err.status === 405)) {
+      return null;
+    }
+    throw err;
+  }
+}
+
 async function v1ReadTableRows(
   client: ImpClient,
   cfg: AgentsResolvedDirectStore,
   table: string,
   signal?: AbortSignal,
   limit = 200,
+  knownRevs?: Record<string, unknown> | null,
 ): Promise<readonly Record<string, unknown>[]> {
   const clamped = Math.max(1, Math.min(200, Math.trunc(limit)));
+  const revs = knownRevs !== undefined ? knownRevs : await v1ProbeTableRevs(client, cfg, [table], signal);
+  if (revs !== null && (!Object.hasOwn(revs, table) || revs[table] === null || revs[table] === undefined)) {
+    return [];
+  }
   try {
     const res = await v1PostJson(client, cfg, 'read', {
       op: 'read',
@@ -2437,10 +2459,11 @@ export function createDirectAgentsTransport(
       });
     },
     async fetchQuota(sid, s): Promise<QuotaOverviewResponse> {
+      const revs = await v1ProbeTableRevs(client, ds, ['quota_profiles', 'quota_snapshots', 'usage_events'], s);
       const [profiles, snapshots, events, wakeNodes] = await Promise.all([
-        v1ReadTableRows(client, ds, 'quota_profiles', s, 200),
-        v1ReadTableRows(client, ds, 'quota_snapshots', s, 200),
-        v1ReadTableRows(client, ds, 'usage_events', s, 200),
+        v1ReadTableRows(client, ds, 'quota_profiles', s, 200, revs),
+        v1ReadTableRows(client, ds, 'quota_snapshots', s, 200, revs),
+        v1ReadTableRows(client, ds, 'usage_events', s, 200, revs),
         v1QueryTaggedNodes(client, ds, ['cron_trigger'], s, 200),
       ]);
       const quota_snapshots: QuotaSnapshotView[] = snapshots.map((r) => ({

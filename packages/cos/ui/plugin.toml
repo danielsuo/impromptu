@@ -1,0 +1,81 @@
+# UI slot sub-manifest for opt-in `packages/cos` (`[slots.ui]`).
+# Declares zero `cmd`, tools, callbacks, or events; pairs the interactive
+# `imp.module@1` 5-band cockpit with the Tier-1 `imp.view@1` fallback.
+name = "cos"
+version = "0.1.0"
+rpc_version = 1
+description = "Chief of Staff 5-band executive attention cockpit and Tier-1 direct-Store fallback."
+
+[capabilities]
+allow = ["widgets"]
+
+[ui]
+entry = "ui/dist/index.js"
+styles = ["ui/cos.css"]
+
+[ui.capabilities]
+capabilities = [
+  "ui.read",
+  "ui.navigate",
+  "state.read:cos",
+  "state.write:cos",
+  "plugin.action:cos",
+]
+reads = ["cos"]
+writes = ["cos"]
+
+[[ui.blocks]]
+kind = "cos.cockpit"
+title = "Chief of Staff"
+description = "Five-band executive attention cockpit: attention & brief, staged drafts, commitments, active loops & listening triggers, and routines."
+icon = "inbox"
+cardinality = "singleton"
+
+[ui.blocks.capabilities]
+capabilities = [
+  "ui.read",
+  "ui.navigate",
+  "state.read:cos",
+  "state.write:cos",
+  "plugin.action:cos",
+]
+reads = ["cos"]
+writes = ["cos"]
+
+[[ui.blocks.representations]]
+paradigm = "imp.module@1"
+min_version = 1
+max_version = 1
+display_modes = ["pane", "drawer", "fullscreen"]
+offline = "snapshot"
+entry = "ui/dist/index.js"
+
+[[ui.blocks.representations]]
+paradigm = "imp.view@1"
+min_version = 1
+max_version = 1
+display_modes = ["pane", "inline", "glance"]
+size_slots = ["sm", "md", "lg"]
+offline = "snapshot"
+optional_features = ["redact_locked"]
+spec_ref = "ui/cos.view.json"
+
+[[ui.pages]]
+id = "cos"
+title = "Chief of Staff"
+description = "Open the Chief of Staff attention cockpit, staged drafts, commitments, and active loops."
+icon = "inbox"
+aria_label = "Chief of Staff"
+nav = "none"
+nav_order = 15
+default_priority = 20
+mode = "module"
+layout = "pane"
+widget = "cos.cockpit"
+params = ["scope", "section"]
+filter_params = ["scope"]
+unwind_params = ["section", "scope"]
+slash = "cos"
+slash_arg_param = "scope"
+omnibox = true
+focus = true

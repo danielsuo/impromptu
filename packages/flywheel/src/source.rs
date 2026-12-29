@@ -21,20 +21,22 @@ use impromptu_core::plugin::{
     Capability, CORE_PLUGIN_RPC_VERSION, METHOD_PLUGIN_HELLO, METHOD_TOOLS_CALL, PluginPeerSlot,
     ToolCallParams, ToolCallResult,
 };
+use impromptu_core::redact::redact_secrets;
 use impromptu_core::rpc::{RpcError, RpcErrorCode, RpcPeer, RpcRegistry};
 use impromptu_core::state::{
     canonical_caller_principal, commit_error_to_rpc, epoch_now_ms,
     is_effective_multi_user_backend, normalize_tag, normalize_tags,
-    parse_and_validate_bridge_request, validate_id, BridgeCommitParams, BridgeReadParams,
-    BridgeStoreRequest, Caller, CommitError, CommitOp, CommitResult, Edge, Handle, Node,
-    NodeQuery, Precondition, StoreBackend, StoreBackendExt, StoreRead, StoreReadResult,
-    StoreSnapshot, BRIDGE_METHOD_STORE_COMMIT, BRIDGE_METHOD_STORE_READ, DEFAULT_HUMAN_PRINCIPAL,
+    parse_and_validate_bridge_request, redact_uri_passwords_in_text, validate_id,
+    BridgeCommitParams, BridgeReadParams, BridgeStoreRequest, Caller, CommitError, CommitOp,
+    CommitResult, Edge, Handle, Node, NodeQuery, Precondition, StoreBackend, StoreBackendExt,
+    StoreRead, StoreReadResult, StoreSnapshot, BRIDGE_METHOD_STORE_COMMIT,
+    BRIDGE_METHOD_STORE_READ, DEFAULT_HUMAN_PRINCIPAL, MAX_SCOPE_INHERITANCE_HOPS,
     MAX_SNAPSHOT_READS, OMITTED_ACTOR, STORE_PRINCIPAL,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
@@ -1370,17 +1372,25 @@ impl GithubSource {
     /// on a one-shot `impromptu-github` `core::rpc` session so pull requests carry fresh
     /// `head_sha`/`head_ref`/`base_ref` (which GitHub's `/issues` listing omits) without mutating
     /// or requiring credentials for the primary Store.
+    ///
+    /// Pre-reads the authoritative `policy:scope:default:github` node from `store` (the only scope
+    /// policy consulted by a one-shot `impromptu-github` RPC session without an explicit
+    /// `scope_id`) into a separate read-only map on the scratch bridge, failing closed on read
+    /// errors.
     async fn sync_and_list_prs_via_github_rpc(
         &self,
+        store: &dyn StoreBackend,
         wanted_state: &str,
     ) -> Result<Vec<Value>, GithubDirectRpcError> {
+        let scope_policies = snapshot_github_scope_policies(store, &[GITHUB_DEFAULT_SCOPE_ID])
+            .map_err(GithubDirectRpcError::CallFailed)?;
         let scratch = tempfile::tempdir().map_err(|e| {
             GithubDirectRpcError::CallFailed(format!("create github PR sync scratch dir: {e}"))
         })?;
         let scratch_store = scratch.path().join("gh_pr_sync.db");
         let extra_env = self.github_plugin_extra_env();
-        let registry =
-            build_github_scratch_bridge_registry().map_err(GithubDirectRpcError::CallFailed)?;
+        let registry = build_github_scratch_bridge_registry(scope_policies)
+            .map_err(GithubDirectRpcError::CallFailed)?;
         let (peer, guard) = connect_sibling_plugin_rpc_with_registry(
             GITHUB_PLUGIN_NAME,
             GITHUB_BIN_NAME,
@@ -1515,7 +1525,8 @@ impl GithubSource {
         }
         if self.has_live_github_auth() {
             let direct = if self.is_prs {
-                self.sync_and_list_prs_via_github_rpc(wanted_state).await
+                self.sync_and_list_prs_via_github_rpc(store, wanted_state)
+                    .await
             } else {
                 self.call_github_plugin_rpc(METHOD_GITHUB_ISSUE_LIST, list_args)
                     .await
@@ -2075,12 +2086,71 @@ impl FlywheelSource for CommandSource {
 
 const GITHUB_SCRATCH_ID_PREFIX: &str = "gh:";
 const GITHUB_SCRATCH_EDGE_REPLIES_TO: &str = "replies_to";
+const GITHUB_DEFAULT_SCOPE_ID: &str = "default";
+const GITHUB_SCOPE_POLICY_PREFIX: &str = "policy:scope:";
+const GITHUB_SCOPE_POLICY_SUFFIX: &str = ":github";
+// Matches the Store and github plugin canonical scope_id byte limit inside 256-byte node IDs.
+const MAX_GITHUB_SCOPE_ID_LEN: usize = 112;
 
 fn scratch_forbid(msg: impl std::fmt::Display) -> RpcError {
     RpcError::new(
         RpcErrorCode::Forbidden,
         format!("plugin '{GITHUB_PLUGIN_NAME}': scratch Store bridge denies {msg}"),
     )
+}
+
+/// Validates a canonical `scope_id` matching the Store's `policy:scope:<scope_id>:github` grammar
+/// without taking a crate dependency on `impromptu_github` or `impromptu_store`.
+fn is_valid_github_scope_id(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > MAX_GITHUB_SCOPE_ID_LEN || raw != raw.trim() {
+        return false;
+    }
+    let mut count = 0usize;
+    for seg in raw.split('/') {
+        count += 1;
+        if count > MAX_SCOPE_INHERITANCE_HOPS
+            || seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || seg.starts_with('-')
+            || seg.ends_with('-')
+            || !seg.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+            })
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_github_scope_policy_node_id(id: &str) -> bool {
+    id.strip_prefix(GITHUB_SCOPE_POLICY_PREFIX)
+        .and_then(|rest| rest.strip_suffix(GITHUB_SCOPE_POLICY_SUFFIX))
+        .is_some_and(is_valid_github_scope_id)
+}
+
+fn snapshot_github_scope_policies(
+    store: &dyn StoreBackend,
+    scope_ids: &[&str],
+) -> Result<BTreeMap<String, Option<Node>>, String> {
+    let mut out = BTreeMap::new();
+    for &scope_id in scope_ids {
+        if !is_valid_github_scope_id(scope_id) {
+            return Err(format!("invalid github scope_id '{scope_id}'"));
+        }
+        let node_id =
+            format!("{GITHUB_SCOPE_POLICY_PREFIX}{scope_id}{GITHUB_SCOPE_POLICY_SUFFIX}");
+        let node = store
+            .node_get(&node_id)
+            .map_err(|err| {
+                let detail = redact_secrets(&redact_uri_passwords_in_text(&err));
+                format!("failed to read github scope policy '{node_id}': {detail}")
+            })?
+            .filter(|n| !n.deleted);
+        out.insert(node_id, node);
+    }
+    Ok(out)
 }
 
 fn require_github_scratch_node_id(raw: &str) -> Result<&str, RpcError> {
@@ -2090,6 +2160,15 @@ fn require_github_scratch_node_id(raw: &str) -> Result<&str, RpcError> {
         return Err(scratch_forbid(format!("non-gh:* node id '{clean}'")));
     }
     Ok(clean)
+}
+
+fn require_github_scratch_readable_node_id(raw: &str) -> Result<&str, RpcError> {
+    let clean = validate_id("node id", raw)
+        .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+    if clean.starts_with(GITHUB_SCRATCH_ID_PREFIX) || is_github_scope_policy_node_id(clean) {
+        return Ok(clean);
+    }
+    Err(scratch_forbid(format!("non-gh:* node id '{clean}'")))
 }
 
 fn resolve_github_scratch_caller(raw: Option<&str>) -> Result<String, RpcError> {
@@ -2105,7 +2184,8 @@ fn resolve_github_scratch_caller(raw: Option<&str>) -> Result<String, RpcError> 
 
 /// Parses and validates a reverse-RPC request from a one-shot OOP `impromptu-github` PR sync
 /// session against its ephemeral `gh:*` graph-only scratch Store (zero tables, sibling files,
-/// store aliases, `EmitEvent` mutations, or non-`gh:*` node/edge targets).
+/// store aliases, `EmitEvent` mutations, or non-`gh:*` node/edge targets, except read-only
+/// `StoreRead::Node` lookups for canonical `policy:scope:<scope_id>:github` IDs).
 fn parse_github_scratch_bridge_request(
     method: &str,
     params: Value,
@@ -2123,7 +2203,7 @@ fn parse_github_scratch_bridge_request(
     fn validate_read_req(req: &StoreRead, depth: usize) -> Result<(), RpcError> {
         match req {
             StoreRead::Node { id } => {
-                require_github_scratch_node_id(id)?;
+                require_github_scratch_readable_node_id(id)?;
                 Ok(())
             }
             StoreRead::Nodes { .. } | StoreRead::HeadSeq => Ok(()),
@@ -2250,19 +2330,39 @@ fn validate_github_scratch_bridge_request(method: &str, params: Value) -> Result
 #[derive(Default)]
 struct GithubScratchGraph {
     seq: u64,
-    nodes: std::collections::BTreeMap<String, Node>,
-    edges: std::collections::BTreeMap<(String, String, String), Edge>,
+    nodes: BTreeMap<String, Node>,
+    edges: BTreeMap<(String, String, String), Edge>,
+    /// Pre-loaded read-only `policy:scope:<scope_id>:github` snapshots from the primary Store,
+    /// kept separate from `nodes` so `StoreRead::Nodes` and mutations never touch them.
+    scope_policies: BTreeMap<String, Option<Node>>,
 }
 
 impl GithubScratchGraph {
+    fn with_scope_policies(scope_policies: BTreeMap<String, Option<Node>>) -> Self {
+        Self {
+            scope_policies,
+            ..Self::default()
+        }
+    }
+
     fn exec_read(&self, req: &StoreRead) -> Result<StoreReadResult, RpcError> {
         match req {
             StoreRead::HeadSeq => Ok(StoreReadResult::HeadSeq(self.seq)),
             StoreRead::Node { id } => {
-                let clean = require_github_scratch_node_id(id)?;
-                Ok(StoreReadResult::Node(
-                    self.nodes.get(clean).filter(|n| !n.deleted).cloned(),
-                ))
+                let clean = require_github_scratch_readable_node_id(id)?;
+                if clean.starts_with(GITHUB_SCRATCH_ID_PREFIX) {
+                    return Ok(StoreReadResult::Node(
+                        self.nodes.get(clean).filter(|n| !n.deleted).cloned(),
+                    ));
+                }
+                match self.scope_policies.get(clean) {
+                    Some(node) => Ok(StoreReadResult::Node(
+                        node.as_ref().filter(|n| !n.deleted).cloned(),
+                    )),
+                    None => Err(scratch_forbid(format!(
+                        "unloaded scope policy node id '{clean}'"
+                    ))),
+                }
             }
             StoreRead::Nodes {
                 owner,
@@ -2474,8 +2574,12 @@ impl GithubScratchGraph {
     }
 }
 
-fn build_github_scratch_bridge_registry() -> Result<RpcRegistry, String> {
-    let scratch = Arc::new(std::sync::Mutex::new(GithubScratchGraph::default()));
+fn build_github_scratch_bridge_registry(
+    scope_policies: BTreeMap<String, Option<Node>>,
+) -> Result<RpcRegistry, String> {
+    let scratch = Arc::new(std::sync::Mutex::new(
+        GithubScratchGraph::with_scope_policies(scope_policies),
+    ));
     let mut reg = RpcRegistry::new();
     for method in [BRIDGE_METHOD_STORE_READ, BRIDGE_METHOD_STORE_COMMIT] {
         let scratch = Arc::clone(&scratch);
@@ -2646,5 +2750,446 @@ mod tests {
             validate_github_scratch_bridge_request(BRIDGE_METHOD_STORE_ENSURE_TABLE, json!({}))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn github_scratch_bridge_scope_policy_is_read_only_preloaded_and_isolated() {
+        use impromptu_core::state::{StoreSubscription, TableSchema};
+
+        struct StubPolicyBackend {
+            inner: impromptu_store::MemoryBackend,
+            reply: Result<StoreReadResult, String>,
+        }
+
+        impl StoreBackend for StubPolicyBackend {
+            fn ensure_table(&self, schema: &TableSchema) -> Result<(), String> {
+                self.inner.ensure_table(schema)
+            }
+
+            fn commit(
+                &self,
+                pre: &[Precondition],
+                ops: &[CommitOp],
+            ) -> Result<CommitResult, CommitError> {
+                self.inner.commit(pre, ops)
+            }
+
+            fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
+                if matches!(&req, StoreRead::Node { id } if id == "policy:scope:default:github") {
+                    return self.reply.clone();
+                }
+                self.inner.read(req)
+            }
+
+            fn subscribe(&self, targets: &[Handle]) -> StoreSubscription {
+                self.inner.subscribe(targets)
+            }
+
+            fn subscribe_all(&self) -> StoreSubscription {
+                self.inner.subscribe_all()
+            }
+        }
+
+        let policy_id = "policy:scope:default:github";
+        let policy_node = Node {
+            id: policy_id.to_string(),
+            version: 3,
+            tags: vec![
+                "policy".into(),
+                "scope_id:default".into(),
+                "github_issue".into(),
+            ],
+            owner: "human:alice".to_string(),
+            body: json!({ "denied_repos": ["org/repo"] }),
+            updated_at: 42,
+            deleted: false,
+        };
+
+        // Snapshot: live node, absent node, deleted tombstone, read error, unexpected variant,
+        // and invalid scope_id.
+        let live_map = snapshot_github_scope_policies(
+            &StubPolicyBackend {
+                inner: impromptu_store::MemoryBackend::new(),
+                reply: Ok(StoreReadResult::Node(Some(policy_node.clone()))),
+            },
+            &["default", "team/sub_1.0"],
+        )
+        .unwrap();
+        assert_eq!(
+            live_map.get(policy_id).unwrap().as_ref().map(|n| n.version),
+            Some(3)
+        );
+        assert!(live_map
+            .get("policy:scope:team/sub_1.0:github")
+            .unwrap()
+            .is_none());
+
+        let mut deleted_node = policy_node.clone();
+        deleted_node.deleted = true;
+        let deleted_map = snapshot_github_scope_policies(
+            &StubPolicyBackend {
+                inner: impromptu_store::MemoryBackend::new(),
+                reply: Ok(StoreReadResult::Node(Some(deleted_node.clone()))),
+            },
+            &["default"],
+        )
+        .unwrap();
+        assert!(deleted_map.get(policy_id).unwrap().is_none());
+
+        let read_err = snapshot_github_scope_policies(
+            &StubPolicyBackend {
+                inner: impromptu_store::MemoryBackend::new(),
+                reply: Err("boom postgres://user:pw123@host/db".into()),
+            },
+            &["default"],
+        )
+        .expect_err("read error must fail closed");
+        assert!(read_err.contains(policy_id), "{read_err}");
+        assert!(read_err.contains("boom"), "{read_err}");
+        assert!(!read_err.contains("pw123"), "{read_err}");
+
+        let variant_err = snapshot_github_scope_policies(
+            &StubPolicyBackend {
+                inner: impromptu_store::MemoryBackend::new(),
+                reply: Ok(StoreReadResult::HeadSeq(7)),
+            },
+            &["default"],
+        )
+        .expect_err("unexpected StoreReadResult must fail closed");
+        assert!(variant_err.contains(policy_id), "{variant_err}");
+
+        assert!(snapshot_github_scope_policies(
+            &impromptu_store::MemoryBackend::new(),
+            &["../default"],
+        )
+        .is_err());
+
+        // Seeded `GithubScratchGraph` returns live policy (including inside top-level Snapshot),
+        // filters deleted entries even if constructed directly, omits policy from `StoreRead::Nodes`,
+        // and forbids un-seeded scopes (never synthesizing `Node(None)`).
+        let mut seeded = live_map;
+        seeded.insert(
+            "policy:scope:deleted:github".to_string(),
+            Some(deleted_node),
+        );
+        let mut graph = GithubScratchGraph::with_scope_policies(seeded);
+        let snap_req = parse_github_scratch_bridge_request(
+            BRIDGE_METHOD_STORE_READ,
+            serde_json::to_value(BridgeReadParams {
+                store: None,
+                file: None,
+                req: StoreRead::Snapshot {
+                    reads: vec![
+                        StoreRead::Node {
+                            id: policy_id.into(),
+                        },
+                        StoreRead::Node {
+                            id: "policy:scope:team/sub_1.0:github".into(),
+                        },
+                        StoreRead::Node {
+                            id: "policy:scope:deleted:github".into(),
+                        },
+                        StoreRead::Nodes {
+                            owner: None,
+                            tags: vec![],
+                            any_tags: vec![],
+                            exclude_tags: vec![],
+                            order_by: None,
+                            limit: None,
+                        },
+                    ],
+                },
+            })
+            .unwrap(),
+        )
+        .expect("top-level snapshot with canonical github scope policy reads must parse");
+        let snap_val = graph.dispatch(snap_req).unwrap();
+        let StoreReadResult::Snapshot(snap) = serde_json::from_value(snap_val).unwrap() else {
+            panic!("expected Snapshot result");
+        };
+        assert_eq!(snap.results.len(), 4);
+        assert!(matches!(
+            &snap.results[0],
+            StoreReadResult::Node(Some(n)) if n.id == policy_id && n.body == policy_node.body
+        ));
+        assert!(matches!(&snap.results[1], StoreReadResult::Node(None)));
+        assert!(matches!(&snap.results[2], StoreReadResult::Node(None)));
+        assert!(matches!(&snap.results[3], StoreReadResult::Nodes(ns) if ns.is_empty()));
+
+        // Un-seeded valid scope fails closed with Forbidden (both direct and in Snapshot).
+        for req in [
+            StoreRead::Node {
+                id: "policy:scope:other:github".into(),
+            },
+            StoreRead::Snapshot {
+                reads: vec![StoreRead::Node {
+                    id: "policy:scope:other:github".into(),
+                }],
+            },
+        ] {
+            let parsed = parse_github_scratch_bridge_request(
+                BRIDGE_METHOD_STORE_READ,
+                serde_json::to_value(BridgeReadParams {
+                    store: None,
+                    file: None,
+                    req,
+                })
+                .unwrap(),
+            )
+            .unwrap();
+            let err = graph.dispatch(parsed).expect_err("un-seeded scope must fail closed");
+            assert_eq!(err.code, RpcErrorCode::Forbidden.code(), "{err}");
+        }
+
+        // Exact-boundary canonical scope IDs (112 bytes and MAX_SCOPE_INHERITANCE_HOPS segments).
+        let max_len_id = format!("policy:scope:{}:github", "a".repeat(MAX_GITHUB_SCOPE_ID_LEN));
+        let max_hops_id = format!(
+            "policy:scope:{}:github",
+            ["a"; MAX_SCOPE_INHERITANCE_HOPS].join("/")
+        );
+        for id in [max_len_id, max_hops_id] {
+            assert!(is_github_scope_policy_node_id(&id), "{id}");
+        }
+
+        // Sibling policy IDs and malformed scope_ids are Forbidden (direct and via Snapshot).
+        let too_long_id = format!(
+            "policy:scope:{}:github",
+            "a".repeat(MAX_GITHUB_SCOPE_ID_LEN + 1)
+        );
+        let too_many_hops_id = format!(
+            "policy:scope:{}:github",
+            ["a"; MAX_SCOPE_INHERITANCE_HOPS + 1].join("/")
+        );
+        let denied_policy_ids = [
+            "policy:scope:default:shell",
+            "policy:scope:default:github:extra",
+            "policy:scope:default",
+            "policy:scope::github",
+            "policy:scope:../default:github",
+            "policy:scope:../x:github",
+            "policy:scope:./default:github",
+            "policy:scope:a//b:github",
+            "policy:scope:/default:github",
+            "policy:scope:default/:github",
+            "policy:scope:-default:github",
+            "policy:scope:default-:github",
+            "policy:scope:Default:github",
+            "policy:scope:a:b:github",
+            "policy:rbac",
+            "policy:github",
+            "task-1",
+            too_long_id.as_str(),
+            too_many_hops_id.as_str(),
+        ];
+        for bad_id in denied_policy_ids {
+            let err = validate_github_scratch_bridge_request(
+                BRIDGE_METHOD_STORE_READ,
+                serde_json::to_value(BridgeReadParams {
+                    store: None,
+                    file: None,
+                    req: StoreRead::Node { id: bad_id.into() },
+                })
+                .unwrap(),
+            )
+            .expect_err(bad_id);
+            assert_eq!(err.code, RpcErrorCode::Forbidden.code(), "{bad_id}: {err}");
+            let exec_err = graph
+                .exec_read(&StoreRead::Node { id: bad_id.into() })
+                .expect_err(bad_id);
+            assert_eq!(
+                exec_err.code,
+                RpcErrorCode::Forbidden.code(),
+                "{bad_id}: {exec_err}"
+            );
+        }
+
+        // Whitespace inside scope_id is also rejected (InvalidParams from validate_id).
+        assert!(validate_github_scratch_bridge_request(
+            BRIDGE_METHOD_STORE_READ,
+            serde_json::to_value(BridgeReadParams {
+                store: None,
+                file: None,
+                req: StoreRead::Node {
+                    id: "policy:scope: default :github".into(),
+                },
+            })
+            .unwrap(),
+        )
+        .is_err());
+
+        // Store alias, sibling file, and Edges targeting the policy node remain Forbidden.
+        let denied_policy_reads = [
+            BridgeReadParams {
+                store: Some("other".into()),
+                file: None,
+                req: StoreRead::Node {
+                    id: policy_id.into(),
+                },
+            },
+            BridgeReadParams {
+                store: None,
+                file: Some("extra.db".into()),
+                req: StoreRead::Node {
+                    id: policy_id.into(),
+                },
+            },
+            BridgeReadParams {
+                store: None,
+                file: None,
+                req: StoreRead::Edges {
+                    src: Some(policy_id.into()),
+                    dst: None,
+                    kind: Some("replies_to".into()),
+                },
+            },
+            BridgeReadParams {
+                store: None,
+                file: None,
+                req: StoreRead::Edges {
+                    src: None,
+                    dst: Some(format!("node:{policy_id}")),
+                    kind: Some("replies_to".into()),
+                },
+            },
+            BridgeReadParams {
+                store: None,
+                file: None,
+                req: StoreRead::Snapshot {
+                    reads: vec![StoreRead::Node {
+                        id: "policy:scope:default:shell".into(),
+                    }],
+                },
+            },
+        ];
+        for r in denied_policy_reads {
+            let err = validate_github_scratch_bridge_request(
+                BRIDGE_METHOD_STORE_READ,
+                serde_json::to_value(r).unwrap(),
+            )
+            .expect_err("policy read must be denied");
+            assert_eq!(err.code, RpcErrorCode::Forbidden.code(), "{err}");
+        }
+
+        // All Commit ops and NodeVersion preconditions targeting the policy node remain Forbidden.
+        let denied_policy_commits = [
+            BridgeCommitParams {
+                store: None,
+                file: None,
+                caller: Some("agent:plugin.github".into()),
+                preconditions: vec![Precondition::NodeVersion {
+                    id: policy_id.into(),
+                    expected: 3,
+                }],
+                ops: vec![],
+                client_op_id: None,
+            },
+            BridgeCommitParams {
+                store: None,
+                file: None,
+                caller: Some("agent:plugin.github".into()),
+                preconditions: vec![],
+                ops: vec![CommitOp::PutNode {
+                    id: Some(policy_id.into()),
+                    tags: vec!["policy".into()],
+                    owner: OMITTED_ACTOR.into(),
+                    body: json!({}),
+                }],
+                client_op_id: None,
+            },
+            BridgeCommitParams {
+                store: None,
+                file: None,
+                caller: Some("agent:plugin.github".into()),
+                preconditions: vec![],
+                ops: vec![CommitOp::PatchNode {
+                    id: policy_id.into(),
+                    patch: json!({ "denied_repos": [] }),
+                    actor: OMITTED_ACTOR.into(),
+                }],
+                client_op_id: None,
+            },
+            BridgeCommitParams {
+                store: None,
+                file: None,
+                caller: Some("agent:plugin.github".into()),
+                preconditions: vec![],
+                ops: vec![CommitOp::DeleteNode {
+                    id: policy_id.into(),
+                    actor: OMITTED_ACTOR.into(),
+                }],
+                client_op_id: None,
+            },
+            BridgeCommitParams {
+                store: None,
+                file: None,
+                caller: Some("agent:plugin.github".into()),
+                preconditions: vec![],
+                ops: vec![CommitOp::AddTags {
+                    id: policy_id.into(),
+                    tags: vec!["x".into()],
+                    actor: OMITTED_ACTOR.into(),
+                }],
+                client_op_id: None,
+            },
+            BridgeCommitParams {
+                store: None,
+                file: None,
+                caller: Some("agent:plugin.github".into()),
+                preconditions: vec![],
+                ops: vec![CommitOp::RemoveTags {
+                    id: policy_id.into(),
+                    tags: vec!["policy".into()],
+                    actor: OMITTED_ACTOR.into(),
+                }],
+                client_op_id: None,
+            },
+            BridgeCommitParams {
+                store: None,
+                file: None,
+                caller: Some("agent:plugin.github".into()),
+                preconditions: vec![],
+                ops: vec![CommitOp::PutEdge {
+                    actor: OMITTED_ACTOR.into(),
+                    src: policy_id.into(),
+                    dst: Handle::Node("gh:issue:org:repo:1".into()),
+                    kind: Some("replies_to".into()),
+                }],
+                client_op_id: None,
+            },
+            BridgeCommitParams {
+                store: None,
+                file: None,
+                caller: Some("agent:plugin.github".into()),
+                preconditions: vec![],
+                ops: vec![CommitOp::PutEdge {
+                    actor: OMITTED_ACTOR.into(),
+                    src: "gh:issue:org:repo:1".into(),
+                    dst: Handle::Node(policy_id.into()),
+                    kind: Some("replies_to".into()),
+                }],
+                client_op_id: None,
+            },
+            BridgeCommitParams {
+                store: None,
+                file: None,
+                caller: Some("agent:plugin.github".into()),
+                preconditions: vec![],
+                ops: vec![CommitOp::DeleteEdge {
+                    actor: OMITTED_ACTOR.into(),
+                    src: "gh:issue:org:repo:1".into(),
+                    dst: Handle::Node(policy_id.into()),
+                    kind: Some("replies_to".into()),
+                }],
+                client_op_id: None,
+            },
+        ];
+        for c in denied_policy_commits {
+            let err = validate_github_scratch_bridge_request(
+                BRIDGE_METHOD_STORE_COMMIT,
+                serde_json::to_value(c).unwrap(),
+            )
+            .expect_err("policy commit must be denied");
+            assert_eq!(err.code, RpcErrorCode::Forbidden.code(), "{err}");
+        }
     }
 }

@@ -2,7 +2,7 @@
 title: Chief of Staff Brief
 status: active
 summary: Zero-token Brief projection, overlay actions, and narrative contract.
-updated: 2026-12-25
+updated: 2026-12-28
 ---
 
 # Chief of Staff Brief
@@ -11,12 +11,20 @@ updated: 2026-12-25
 deduplicated queue (`decide`) of what waits on the viewing human (`Waiting on
 me`) or needs intervention (`Needs attention`).
 
--   **Live at HEAD:** `GET /api/brief`, `POST /api/brief/actions`,
-    per-`(store, principal)` durable snooze/dismiss overlay state, event-gated
-    `chrome_summary` `brief_decide` / `page_badges.brief`
-    (`ui/src/{brief_rpc,chrome_summary,sse,boot_seed}.rs`), and the lazy
-    `/?view=brief` primary-nav split view
-    (`plugins/swarm/ui/brief{,_detail}.ts`, `swarm_aux.ts`).
+-   **Status at HEAD (post-W5):** The lazy `/?view=brief` primary-nav split view
+    remains registered in `packages/swarm/plugin.toml`
+    (`packages/swarm/ui/brief{,_detail}.ts`, `swarm_aux.ts`), and still targets
+    the `/api/brief` and `/api/brief/actions` contract documented below.
+    However, after W5 reduced `ui/` to a bare host shell, the former
+    `ui/src/{brief_rpc,chrome_summary,sse,boot_seed}.rs` backend modules were
+    removed, and `packages/store_http/src/push.rs` currently passes
+    `brief: &[]`. In addition, `packages/swarm/src/brief_policy.rs` retired
+    per-viewer `swarm.brief.*` `snoozed`/`dismissed` overlays
+    (`MAX_BRIEF_SNOOZED_ITEMS = 0`, `MAX_BRIEF_DISMISSED_ITEMS = 0`, allowing
+    only deletion or empty clearing writes) in favor of canonical
+    `snoozed_until_ms` on the subject node. Direct-Store projection and
+    unification with the opt-in `packages/cos` cockpit are tracked in
+    [`cos.md`](cos.md) (phase `C3`).
 
 ## 1. Core Invariants
 
@@ -41,9 +49,9 @@ me`) or needs intervention (`Needs attention`).
     `body_omitted` is set, revision classification falls back to `human:owner`).
     Deserialization ignores retired watermark fields on existing state nodes
     while preserving active `snoozed` and `dismissed` maps.
-5.  **Zero new tag prefixes:** `plugins/swarm` owns the `swarm.brief.*`
+5.  **Zero new tag prefixes:** `packages/swarm` owns the `swarm.brief.*`
     state-key namespace (`brief_note` schema remains registered in
-    `plugins/swarm/src/schema.rs` for backward compatibility, unused by
+    `packages/swarm/src/schema.rs` for backward compatibility, unused by
     `/api/brief`).
 
 ## 2. `GET /api/brief`
@@ -227,7 +235,7 @@ currently suppressed `decide` items.
 
 ## 4. Primary-Nav Split UI (`/?view=brief`)
 
-`plugins/swarm/plugin.toml` declares `[[ui.pages]]` `id = "brief"`
+`packages/swarm/plugin.toml` declares `[[ui.pages]]` `id = "brief"`
 (`title = "Brief"`, `icon = "inbox"`, `nav = "primary"`, `nav_order = 21`,
 `default_priority = 21`, `layout = "split"`, `detail_param = "item"`,
 `params = ["item", "q"]`, `filter_params = ["q"]`, `unwind_params = ["item"]`,
@@ -236,7 +244,7 @@ and `[[ui.pages.aux_views]]` `id = "digest"`). `chat` (`default_priority = 10`)
 remains the default `/` view; `tasks` and `flywheel` stay pinned in primary nav.
 
 -   **Lazy loading & zero cold-boot reads:** `ui/dist/brief.js` and
-    `ui/dist/brief_detail.js` stay outside `plugins/swarm/ui/dist/index.js`'s
+    `ui/dist/brief_detail.js` stay outside `packages/swarm/ui/dist/index.js`'s
     static closure and attach `@layer widgets` CSS lazily via
     `adoptedStyleSheets` (`+0 B` cold `/` CSS). The Decide-only nav badge
     (hidden at `0`, capped at `99+`) reads `chrome_summary.brief_decide` (and
@@ -334,7 +342,7 @@ remains the default `/` view; `tasks` and `flywheel` stay pinned in primary nav.
     matching `Decide` IDs only, keeping separate per-item drafts and forwarding
     `source_view = "brief"` (`view:brief`); bare `/?view=brief` posts to `main`.
     View-scoped `[[ui.shortcuts]]` `swarm.brief.next` (`j`) and
-    `swarm.brief.prev` (`k`) in `plugins/swarm/plugin.toml` dispatch over the
+    `swarm.brief.prev` (`k`) in `packages/swarm/plugin.toml` dispatch over the
     shared Workbench `KeyEngine` across rendered `[...waiting, ...attention]`
     order outside editable inputs, overlays, `data-focus-capture`, and IME
     composition; resolving, snoozing, hiding, or replying to the open item

@@ -1,0 +1,156 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CosLoopRun",
+  "description": "Durable CAS-fenced loop execution cursor (cos.loop_run, schema:cos.loop_run@1).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "acting_mode",
+    "approved_sha256",
+    "binding_id",
+    "budget",
+    "consecutive_errors",
+    "current_step",
+    "epoch",
+    "hwm_trust_class",
+    "iteration",
+    "last_fencing_token",
+    "loop_def_id",
+    "quiet_streak",
+    "scope_id",
+    "started_at_ms",
+    "step_seq",
+    "steps_in_iter",
+    "updated_at_ms"
+  ],
+  "properties": {
+    "acting_mode": {
+      "type": "string",
+      "const": "agent_self"
+    },
+    "approved_sha256": {
+      "type": "string"
+    },
+    "binding_id": {
+      "type": "string"
+    },
+    "budget": {
+      "$ref": "#/$defs/ScopeBudget"
+    },
+    "consecutive_errors": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "current_step": {
+      "type": "string"
+    },
+    "epoch": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "hwm_trust_class": {
+      "type": "string",
+      "enum": [
+        "trusted_system",
+        "verified_human",
+        "internal_tool",
+        "model_generated",
+        "untrusted_external"
+      ]
+    },
+    "iteration": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "last_error": {
+      "type": ["string", "null"]
+    },
+    "last_fencing_token": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "loop_def_id": {
+      "type": "string"
+    },
+    "next_due_at_ms": {
+      "type": ["integer", "null"]
+    },
+    "outcome": {
+      "anyOf": [
+        {
+          "type": "string",
+          "enum": [
+            "completed",
+            "no_action",
+            "cancelled",
+            "expired",
+            "budget_exhausted"
+          ]
+        },
+        { "type": "null" }
+      ]
+    },
+    "pause_reason": {
+      "type": ["string", "null"]
+    },
+    "pending_draft_id": {
+      "type": ["string", "null"]
+    },
+    "quiet_streak": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "scope_id": {
+      "type": "string"
+    },
+    "snoozed_until_ms": {
+      "type": ["integer", "null"]
+    },
+    "started_at_ms": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "step_seq": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "steps_in_iter": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "subject_key": {
+      "type": ["string", "null"]
+    },
+    "summary": {
+      "type": ["string", "null"]
+    },
+    "updated_at_ms": {
+      "type": "integer",
+      "minimum": 0
+    }
+  },
+  "$defs": {
+    "ScopeBudget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "agents",
+        "cost_micros",
+        "deadline_ms",
+        "global_repairs",
+        "max_depth",
+        "steps",
+        "tokens"
+      ],
+      "properties": {
+        "agents": { "type": "integer", "minimum": 0 },
+        "cost_micros": { "type": "integer", "minimum": 0 },
+        "deadline_ms": { "type": "integer", "minimum": 0 },
+        "global_repairs": { "type": "integer", "minimum": 0 },
+        "max_depth": { "type": "integer", "minimum": 0 },
+        "steps": { "type": "integer", "minimum": 0 },
+        "tokens": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}

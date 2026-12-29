@@ -462,7 +462,6 @@ pub struct TasksGroupFlags {
     pub dag_enabled: bool,
     pub organize_enabled: bool,
     pub freshness_enabled: bool,
-    pub pulse_enabled: bool,
 }
 
 impl Default for TasksGroupFlags {
@@ -472,7 +471,6 @@ impl Default for TasksGroupFlags {
             dag_enabled: true,
             organize_enabled: true,
             freshness_enabled: false,
-            pulse_enabled: false,
         }
     }
 }
@@ -492,9 +490,6 @@ pub fn resolve_group_flags(
     }
     if let Some(g) = group_configs.get(crate::types::TASK_FRESHNESS_NAME) {
         flags.freshness_enabled = g.enabled;
-    }
-    if let Some(g) = group_configs.get(crate::types::TASK_PULSE_NAME) {
-        flags.pulse_enabled = g.enabled;
     }
     flags
 }

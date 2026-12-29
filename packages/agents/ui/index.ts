@@ -30,8 +30,8 @@ export const AGENTS_RUNTIMES_CAPABILITIES: CapabilityManifest = frz({
 
 export const AGENTS_RUNTIMES_PARAMS_SCHEMA: JsonSchema = frz({
   type: 'object',
-  additionalProperties: false,
-  properties: frz({ session: STR, runtime: STR }),
+  additionalProperties: true,
+  properties: frz({ view: STR, session: STR, runtime: STR, store: STR, selfId: STR }),
 });
 
 export const AGENTS_RUNTIMES_MANIFEST: WidgetManifest = frz({

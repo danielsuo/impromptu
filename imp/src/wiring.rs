@@ -153,7 +153,12 @@ pub(crate) fn attach_oop_store(oop: &OopWireState, w: &StoreWireResult) -> Resul
         let host_st = crate::swarm_store_host::recover_host_swarm_store(st);
         let actor = actor.unwrap_or_else(|| host_st.default_caller().principal.clone());
         oop.slot.attach_rpc_host(crate::default_plugin_bridge_rpc_host(host_st.clone()));
-        oop.slot.attach(&host_st, &actor, &oop.tables, &oop.widgets, &oop.layouts)?;
+        if host_st.scope_token().is_some() {
+            // Scope-bound turns must not publish global `oop_widgets`/`oop_layouts` rows.
+            oop.slot.attach(&host_st, &actor, &oop.tables, &[], &[])?;
+        } else {
+            oop.slot.attach(&host_st, &actor, &oop.tables, &oop.widgets, &oop.layouts)?;
+        }
     }
     Ok(())
 }
@@ -479,7 +484,7 @@ pub(crate) fn wire_tool_access_with_cfg(
                 .with_tier3(is_roster_admin_tier3_tool(&f.name))
         })
         .collect();
-    if !specs.is_empty() {
+    if !specs.is_empty() && host_store.scope_token().is_none() {
         if let Err(e) = sync_tools_into_store(&host_store, &impromptu_store::human_caller(), &specs) {
             if !e.starts_with("permission denied:")
                 || std::env::var_os(impromptu_store::STORE_AUTH_TOKEN_ENV).is_none()

@@ -25,7 +25,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 # Isolate from any ambient CI or host developer environment.
-unset DEVELOPER_DIR GITHUB_ENV GITHUB_OUTPUT
+unset DEVELOPER_DIR GITHUB_ENV GITHUB_OUTPUT GITHUB_ACTIONS CI
 unset DEVELOPMENT_TEAM ASC_API_KEY_ID ASC_API_ISSUER_ID
 unset ASC_API_KEY_PATH ASC_API_KEY_P8 ASC_API_KEY_P8_BASE64
 unset IMP_BUNDLE_IDENTIFIER IMP_APP_GROUP_IDENTIFIER IMP_PUSH_RELAY_URL MARKETING_VERSION CURRENT_PROJECT_VERSION OUTPUT_DIR
@@ -282,11 +282,17 @@ PLIST
 PLIST
     fi
   fi
-  exit 0
+  if [[ -n "${STUB_ARCHIVE_HOOK:-}" ]]; then
+    bash "${STUB_ARCHIVE_HOOK}"
+  fi
+  if [[ -n "${STUB_ARCHIVE_SIGNAL_PARENT:-}" ]]; then
+    kill "-${STUB_ARCHIVE_SIGNAL_PARENT}" "${PPID}"
+  fi
+  exit "${STUB_ARCHIVE_RC:-0}"
 fi
 
 if [[ "${1:-}" == "-exportArchive" ]]; then
-  exit 0
+  exit "${STUB_EXPORT_RC:-0}"
 fi
 
 printf 'unexpected xcodebuild invocation: %s\n' "$*" >&2
@@ -1487,6 +1493,741 @@ if command -v openssl >/dev/null 2>&1; then
     --dry-run 2>&1)"
   assert_contains "bootstrap_testflight.sh plans NotificationService child Bundle ID" \
     "is.suo.impromptu.NotificationService" "${out}"
+fi
+
+# 15e. Ephemeral CI Apple Development certificate snapshot & EXIT-trap revocation.
+echo "=== [ios_toolchain_test] ephemeral CI Development cert cleanup ==="
+
+REAL_PYTHON3="$(command -v python3)"
+REAL_OPENSSL="$(command -v openssl 2>/dev/null || true)"
+ASC_TEST_DIR="${WORK_DIR}/asc_cert_tests"
+ASC_STUB_BIN="${ASC_TEST_DIR}/stub_bin"
+ASC_FAKE_OSSL_BIN="${ASC_TEST_DIR}/fake_ossl_bin"
+ASC_REAL_OSSL_BIN="${ASC_TEST_DIR}/real_ossl_bin"
+mkdir -p "${ASC_STUB_BIN}" "${ASC_FAKE_OSSL_BIN}" "${ASC_REAL_OSSL_BIN}"
+
+cat > "${ASC_STUB_BIN}/security" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ -n "${STUB_SECURITY_LOG:-}" ]]; then
+  printf 'security %s\n' "$*" >> "${STUB_SECURITY_LOG}"
+fi
+if [[ "$*" != "find-certificate -a -Z -p" ]]; then
+  printf 'unexpected security invocation: %s\n' "$*" >&2
+  exit 98
+fi
+if [[ -n "${STUB_SECURITY_RC_FILE:-}" && -s "${STUB_SECURITY_RC_FILE}" ]]; then
+  rc="$(cat "${STUB_SECURITY_RC_FILE}")"
+  if [[ "${rc}" != "0" ]]; then
+    exit "${rc}"
+  fi
+fi
+if [[ -n "${STUB_KEYCHAIN_FILE:-}" && -f "${STUB_KEYCHAIN_FILE}" ]]; then
+  cat "${STUB_KEYCHAIN_FILE}"
+fi
+EOF
+
+ASC_PY_HARNESS="${ASC_TEST_DIR}/asc_py_harness.py"
+cat > "${ASC_PY_HARNESS}" <<'PY'
+import base64, io, json, os, pathlib, socket, subprocess, sys, tempfile, urllib.error, urllib.request
+
+args = sys.argv[1:]
+if (
+    os.environ.get("STUB_ASC_CRASH_REVOKE") == "1"
+    and len(args) >= 2
+    and args[0] == "-"
+    and args[1] == "revoke-ephemeral-dev-certs"
+):
+    print("simulated helper crash", file=sys.stderr)
+    raise SystemExit(99)
+
+
+def _block_network(*_args, **_kwargs):
+    raise AssertionError("live network access blocked in hermetic test")
+
+
+socket.socket.connect = _block_network
+socket.socket.connect_ex = _block_network
+socket.create_connection = _block_network
+
+
+def _b64url_decode(seg):
+    return base64.urlsafe_b64decode(seg + "=" * ((4 - len(seg) % 4) % 4))
+
+
+def _der_int(raw):
+    trimmed = raw.lstrip(b"\x00") or b"\x00"
+    if trimmed[0] & 0x80:
+        trimmed = b"\x00" + trimmed
+    return bytes([0x02, len(trimmed)]) + trimmed
+
+
+def _verify_jwt(auth_header):
+    if not auth_header or not auth_header.startswith("Bearer "):
+        return False, "missing bearer prefix"
+    token = auth_header[len("Bearer "):]
+    parts = token.split(".")
+    if len(parts) != 3:
+        return False, "expected 3 JWT segments"
+    hdr = json.loads(_b64url_decode(parts[0]).decode("ascii"))
+    pay = json.loads(_b64url_decode(parts[1]).decode("ascii"))
+    sig = _b64url_decode(parts[2])
+    if hdr != {"alg": "ES256", "kid": "KEYID12345", "typ": "JWT"}:
+        return False, f"bad header: {hdr}"
+    if (
+        pay.get("iss") != "00000000-0000-4000-8000-000000000000"
+        or pay.get("aud") != "appstoreconnect-v1"
+        or pay.get("exp") != pay.get("iat", -1) + 600
+    ):
+        return False, f"bad payload: {pay}"
+    if len(sig) != 64:
+        return False, f"bad sig len: {len(sig)}"
+    pubkey = os.environ.get("STUB_ASC_PUBKEY", "")
+    real_ossl = os.environ.get("STUB_REAL_OPENSSL", "")
+    if pubkey and real_ossl:
+        body = _der_int(sig[:32]) + _der_int(sig[32:])
+        der = bytes([0x30, len(body)]) + body
+        with tempfile.NamedTemporaryFile(delete=False) as tf:
+            tf.write(der)
+            sig_path = tf.name
+        try:
+            proc = subprocess.run(
+                [real_ossl, "dgst", "-sha256", "-verify", pubkey, "-signature", sig_path],
+                input=f"{parts[0]}.{parts[1]}".encode("ascii"),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+            if proc.returncode != 0:
+                return False, "ES256 signature verification failed"
+        finally:
+            os.unlink(sig_path)
+    return True, "ok"
+
+
+class FakeResponse:
+    def __init__(self, status, raw):
+        self.status = status
+        self._raw = raw
+
+    def read(self):
+        return self._raw
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+
+def _fake_urlopen(req, timeout=None):
+    method = req.get_method()
+    url = req.full_url
+    jwt_ok, jwt_reason = _verify_jwt(req.get_header("Authorization"))
+    entry = {"method": method, "url": url, "jwt_ok": jwt_ok, "jwt_reason": jwt_reason, "timeout": timeout}
+    req_log = os.environ.get("STUB_ASC_REQ_LOG", "")
+    if req_log:
+        with open(req_log, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry) + "\n")
+    stub_log = os.environ.get("STUB_LOG", "")
+    if stub_log:
+        with open(stub_log, "a", encoding="utf-8") as fh:
+            fh.write(f"ASC {method} {url}\n")
+    if not url.startswith("https://api.appstoreconnect.apple.com/v1/"):
+        raise AssertionError(f"unexpected ASC URL: {url}")
+    state = json.loads(pathlib.Path(os.environ["STUB_ASC_STATE_FILE"]).read_text(encoding="utf-8"))
+    key = f"{method} {url}"
+    spec = state.get("routes", {}).get(key)
+    if spec is None and method == "DELETE":
+        spec = state.get("default_delete", {"status": 204, "body": ""})
+    if spec is None:
+        raise AssertionError(f"unmapped stub ASC route: {key}")
+    if spec.get("error") == "timeout":
+        raise urllib.error.URLError("simulated timeout")
+    status = int(spec["status"])
+    body = spec.get("body", "")
+    raw = body.encode("utf-8") if isinstance(body, str) else json.dumps(body).encode("utf-8")
+    if status >= 400:
+        raise urllib.error.HTTPError(url, status, f"HTTP {status}", {}, io.BytesIO(raw))
+    return FakeResponse(status, raw)
+
+
+urllib.request.urlopen = _fake_urlopen
+sys.argv = args
+code = sys.stdin.read()
+exec(compile(code, "<stdin>", "exec"), {"__name__": "__main__"})
+PY
+
+cat > "${ASC_STUB_BIN}/python3" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "-" ]]; then
+  exec "${REAL_PYTHON3}" "${ASC_PY_HARNESS}" "\$@"
+fi
+exec "${REAL_PYTHON3}" "\$@"
+EOF
+
+ASC_FAKE_OSSL_PY="${ASC_TEST_DIR}/fake_openssl.py"
+cat > "${ASC_FAKE_OSSL_PY}" <<'PY'
+import json, os, pathlib, sys
+
+argv = sys.argv[1:]
+data = sys.stdin.buffer.read()
+if argv[:3] == ["dgst", "-sha256", "-sign"]:
+    # Deterministic valid DER ECDSA-Sig-Value (two positive 32-byte integers).
+    r = b"\x11" * 32
+    s = b"\x22" * 32
+    sys.stdout.buffer.write(b"\x30\x44\x02\x20" + r + b"\x02\x20" + s)
+    raise SystemExit(0)
+if argv == ["x509", "-noout", "-serial", "-subject"]:
+    lines = [ln.strip() for ln in data.decode("utf-8", errors="replace").splitlines() if ln.strip()]
+    body = "".join(ln for ln in lines if not ln.startswith("-----"))
+    mapping = json.loads(pathlib.Path(os.environ["STUB_X509_MAP_FILE"]).read_text(encoding="utf-8"))
+    entry = mapping.get(body)
+    if not entry or entry.get("rc", 0) != 0:
+        raise SystemExit(1)
+    print(f"serial={entry['serial']}")
+    print(entry["subject"])
+    raise SystemExit(0)
+raise SystemExit(97)
+PY
+
+cat > "${ASC_FAKE_OSSL_BIN}/openssl" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+exec "${REAL_PYTHON3}" "${ASC_FAKE_OSSL_PY}" "\$@"
+EOF
+
+chmod +x "${ASC_STUB_BIN}/security" "${ASC_STUB_BIN}/python3" "${ASC_FAKE_OSSL_BIN}/openssl"
+if [[ -n "${REAL_OPENSSL}" ]]; then
+  ln -sf "${REAL_OPENSSL}" "${ASC_REAL_OSSL_BIN}/openssl"
+fi
+
+ASC_FAKE_KEY="${ASC_TEST_DIR}/fake_ec.p8"
+printf -- '-----BEGIN %s-----\nZml4dHVyZQ==\n-----END %s-----\n' 'EC PRIVATE KEY' 'EC PRIVATE KEY' > "${ASC_FAKE_KEY}"
+chmod 0600 "${ASC_FAKE_KEY}"
+
+ASC_CERTS_URL="https://api.appstoreconnect.apple.com/v1/certificates?filter%5BcertificateType%5D=DEVELOPMENT&limit=200"
+ASC_FAKE_PATH="${ASC_STUB_BIN}:${ASC_FAKE_OSSL_BIN}:${STUB_BIN}:${NO_XCODE_BIN}"
+ASC_REAL_PATH="${ASC_STUB_BIN}:${ASC_REAL_OSSL_BIN}:${STUB_BIN}:${NO_XCODE_BIN}"
+
+write_fake_pem() {
+  local dest="$1" token="$2"
+  printf 'SHA-256 hash: 0000000000000000000000000000000000000000000000000000000000000000\n' >> "${dest}"
+  printf 'SHA-1 hash: 0000000000000000000000000000000000000000\n' >> "${dest}"
+  printf -- '-----BEGIN CERTIFICATE-----\n%s\n-----END CERTIFICATE-----\n' "${token}" >> "${dest}"
+}
+
+ASC_X509_MAP="${ASC_TEST_DIR}/x509_map.json"
+cat > "${ASC_X509_MAP}" <<'JSON'
+{
+  "TOK_LIBRESSL": {
+    "serial": "0000000a1b",
+    "subject": "subject= /UID=U1/CN=Apple Development: Created via API (L1)/OU=ABCDE12345/C=US"
+  },
+  "TOK_OSSL11": {
+    "serial": "00DEADBEEF",
+    "subject": "subject=UID = U2, CN = Apple Development: Created via API (O1), OU = ABCDE12345"
+  },
+  "TOK_ZERO": {
+    "serial": "0000",
+    "subject": "subject= /CN=Apple Development: Created via API (Z1)"
+  },
+  "TOK_SLASH_SPOOF": {
+    "serial": "1234",
+    "subject": "subject=O=Example/CN=Apple Development: Created via API (S1)"
+  },
+  "TOK_MIXED_CN": {
+    "serial": "5678",
+    "subject": "subject= /CN=Apple Development: Jane Doe (P1)/CN=Apple Development: Created via API (S2)"
+  },
+  "TOK_BAD_PEM": {
+    "rc": 1
+  },
+  "TOK_THIRD": {
+    "serial": "0000c0ffee",
+    "subject": "subject=CN=Apple Development: Created via API (T3), OU=ABCDE12345"
+  }
+}
+JSON
+
+run_archive_asc() {
+  local path_val="$1" key_path="$2" case_dir="$3"
+  shift 3
+  env \
+    PATH="${path_val}" \
+    TMPDIR="${WORK_DIR}" \
+    DEVELOPMENT_TEAM="ABCDE12345" \
+    ASC_API_KEY_ID="KEYID12345" \
+    ASC_API_ISSUER_ID="00000000-0000-4000-8000-000000000000" \
+    ASC_API_KEY_PATH="${key_path}" \
+    STUB_XCODE_VER=$'Xcode 27.2\nBuild version 27B52' \
+    STUB_SDK_VER="27.2" \
+    STUB_ASC_STATE_FILE="${case_dir}/state.json" \
+    STUB_ASC_REQ_LOG="${case_dir}/reqs.jsonl" \
+    STUB_KEYCHAIN_FILE="${case_dir}/keychain.pem" \
+    STUB_SECURITY_LOG="${case_dir}/security.log" \
+    STUB_X509_MAP_FILE="${ASC_X509_MAP}" \
+    bash "${ARCHIVE_SCRIPT}" --skip-web-sync --output-dir "${case_dir}/out" ${1+"$@"} 2>&1
+}
+
+summarize_asc_reqs() {
+  local req_log="$1" mode="$2" out_file="$3"
+  "${REAL_PYTHON3}" - "${req_log}" "${mode}" > "${out_file}" <<'PY'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+mode = sys.argv[2]
+rows = [json.loads(ln) for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()] if p.exists() else []
+if mode == "deletes":
+    print(",".join(r["url"].rsplit("/", 1)[-1] for r in rows if r["method"] == "DELETE"))
+elif mode == "count":
+    print(len(rows))
+elif mode == "methods_urls":
+    for r in rows:
+        print(f"{r['method']} {r['url']}")
+elif mode == "jwt_all_ok":
+    bad = [r["jwt_reason"] for r in rows if not r.get("jwt_ok")]
+    print("ok" if not bad else ";".join(bad))
+PY
+}
+
+# 15e-1. LibreSSL & OpenSSL 1.1 subject formats, leading-zero/case/all-zero serials,
+# spoofed/mixed CNs, unreadable PEM, and empty pre-archive snapshot (unconditional).
+c1="${ASC_TEST_DIR}/c1_formats"
+mkdir -p "${c1}"
+: > "${c1}/keychain.pem"
+: > "${c1}/reqs.jsonl"
+: > "${c1}/security.log"
+cat > "${c1}/state.json" <<JSON
+{"routes": {"GET ${ASC_CERTS_URL}": {"status": 200, "body": {"data": []}}}}
+JSON
+cat > "${c1}/post_state.json" <<JSON
+{
+  "routes": {
+    "GET ${ASC_CERTS_URL}": {
+      "status": 200,
+      "body": {
+        "data": [
+          {"type": "certificates", "id": "ID_LIBRESSL", "attributes": {"certificateType": "DEVELOPMENT", "serialNumber": "A1B"}},
+          {"type": "certificates", "id": "ID_OSSL11", "attributes": {"certificateType": "DEVELOPMENT", "serialNumber": "0000deadbeef"}},
+          {"type": "certificates", "id": "ID_ZERO_A", "attributes": {"certificateType": "DEVELOPMENT", "serialNumber": "0"}},
+          {"type": "certificates", "id": "ID_ZERO_B", "attributes": {"certificateType": "DEVELOPMENT", "serialNumber": "0000"}},
+          {"type": "certificates", "id": "ID_SLASH_SPOOF", "attributes": {"certificateType": "DEVELOPMENT", "serialNumber": "1234"}},
+          {"type": "certificates", "id": "ID_MIXED_CN", "attributes": {"certificateType": "DEVELOPMENT", "serialNumber": "5678"}},
+          {"type": "certificates", "id": "ID_CONCURRENT", "attributes": {"certificateType": "DEVELOPMENT", "serialNumber": "CAFEBABE"}},
+          {"type": "certificates", "id": "ID_DIST", "attributes": {"certificateType": "DISTRIBUTION", "serialNumber": "a1b"}}
+        ]
+      }
+    }
+  }
+}
+JSON
+: > "${c1}/post_keychain.pem"
+for tok in TOK_LIBRESSL TOK_OSSL11 TOK_ZERO TOK_SLASH_SPOOF TOK_MIXED_CN TOK_BAD_PEM; do
+  write_fake_pem "${c1}/post_keychain.pem" "${tok}"
+done
+cat > "${c1}/hook.sh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+cp "${c1}/post_keychain.pem" "${c1}/keychain.pem"
+cp "${c1}/post_state.json" "${c1}/state.json"
+EOF
+rc=0
+out="$(GITHUB_ACTIONS=true CI=true IMP_SKIP_ASC_BUNDLE_ID_PREFLIGHT=1 STUB_ARCHIVE_HOOK="${c1}/hook.sh" \
+  run_archive_asc "${ASC_FAKE_PATH}" "${ASC_FAKE_KEY}" "${c1}")" || rc=$?
+summarize_asc_reqs "${c1}/reqs.jsonl" deletes "${c1}/deletes.txt"
+summarize_asc_reqs "${c1}/reqs.jsonl" jwt_all_ok "${c1}/jwt.txt"
+assert_eq "cert cleanup (LibreSSL/OpenSSL 1.1 formats) exits 0" "0" "${rc}"
+assert_eq "cert cleanup revokes only normalized LibreSSL/OpenSSL 1.1 API dev certs" \
+  "ID_LIBRESSL,ID_OSSL11" "$(cat "${c1}/deletes.txt")"
+assert_eq "cert cleanup sends valid ES256 JWT claims" "ok" "$(cat "${c1}/jwt.txt")"
+assert_contains "cert cleanup logs revoked ID_LIBRESSL and normalized serial" \
+  "Revoked ephemeral DEVELOPMENT certificate (id=ID_LIBRESSL, serial=a1b)." "${out}"
+assert_contains "cert cleanup logs revoked ID_OSSL11 and normalized serial" \
+  "Revoked ephemeral DEVELOPMENT certificate (id=ID_OSSL11, serial=deadbeef)." "${out}"
+
+# 15e-2. Safe no-op when no local cert is minted during archive.
+c2="${ASC_TEST_DIR}/c2_noop"
+mkdir -p "${c2}"
+: > "${c2}/keychain.pem"
+: > "${c2}/reqs.jsonl"
+: > "${c2}/security.log"
+cat > "${c2}/state.json" <<JSON
+{"routes": {"GET ${ASC_CERTS_URL}": {"status": 200, "body": {"data": [{"type": "certificates", "id": "ID_EXISTING", "attributes": {"certificateType": "DEVELOPMENT", "serialNumber": "AA11"}} ]}}}}
+JSON
+rc=0
+out="$(GITHUB_ACTIONS=true CI=true IMP_SKIP_ASC_BUNDLE_ID_PREFLIGHT=1 \
+  run_archive_asc "${ASC_FAKE_PATH}" "${ASC_FAKE_KEY}" "${c2}")" || rc=$?
+summarize_asc_reqs "${c2}/reqs.jsonl" methods_urls "${c2}/reqs.txt"
+assert_eq "cert cleanup no-op exits 0" "0" "${rc}"
+assert_eq "cert cleanup no-op performs only pre-archive snapshot GET (0 DELETEs)" \
+  "GET ${ASC_CERTS_URL}" "$(cat "${c2}/reqs.txt")"
+assert_contains "cert cleanup no-op logs skip message" \
+  "No newly minted ephemeral Development certificate to revoke." "${out}"
+
+# 15e-3. Safe no-op outside GitHub Actions (unset, CI=true alone, GITHUB_ACTIONS=false) and on --dry-run.
+for guard_case in "unset" "ci_only" "gha_false" "dry_run"; do
+  cg="${ASC_TEST_DIR}/c3_${guard_case}"
+  mkdir -p "${cg}"
+  : > "${cg}/keychain.pem"
+  : > "${cg}/reqs.jsonl"
+  : > "${cg}/security.log"
+  printf '{"routes": {}}\n' > "${cg}/state.json"
+  rc=0
+  case "${guard_case}" in
+    unset)
+      out="$(IMP_SKIP_ASC_BUNDLE_ID_PREFLIGHT=1 run_archive_asc "${ASC_FAKE_PATH}" "${ASC_FAKE_KEY}" "${cg}")" || rc=$?
+      ;;
+    ci_only)
+      out="$(CI=true IMP_SKIP_ASC_BUNDLE_ID_PREFLIGHT=1 run_archive_asc "${ASC_FAKE_PATH}" "${ASC_FAKE_KEY}" "${cg}")" || rc=$?
+      ;;
+    gha_false)
+      out="$(GITHUB_ACTIONS=false CI=true IMP_SKIP_ASC_BUNDLE_ID_PREFLIGHT=1 run_archive_asc "${ASC_FAKE_PATH}" "${ASC_FAKE_KEY}" "${cg}")" || rc=$?
+      ;;
+    dry_run)
+      out="$(GITHUB_ACTIONS=true CI=true IMP_SKIP_ASC_BUNDLE_ID_PREFLIGHT=1 run_archive_asc "${ASC_FAKE_PATH}" "${ASC_FAKE_KEY}" "${cg}" --dry-run)" || rc=$?
+      ;;
+  esac
+  summarize_asc_reqs "${cg}/reqs.jsonl" count "${cg}/count.txt"
+  assert_eq "cert cleanup guard (${guard_case}) exits 0" "0" "${rc}"
+  assert_eq "cert cleanup guard (${guard_case}) makes 0 ASC requests" "0" "$(cat "${cg}/count.txt")"
+  assert_eq "cert cleanup guard (${guard_case}) makes 0 security calls" "" "$(cat "${cg}/security.log")"
+done
+
+# 15e-4. Fail-closed snapshot: HTTP 500, cross-origin links.next, and missing cert id.
+for snap_case in "http_500" "bad_next" "missing_id"; do
+  cs="${ASC_TEST_DIR}/c4_${snap_case}"
+  mkdir -p "${cs}"
+  : > "${cs}/keychain.pem"
+  : > "${cs}/reqs.jsonl"
+  : > "${cs}/security.log"
+  case "${snap_case}" in
+    http_500)
+      cat > "${cs}/state.json" <<JSON
+{"routes": {"GET ${ASC_CERTS_URL}": {"status": 500, "body": {"errors": [{"title": "Server Error"}]}}}}
+JSON
+      ;;
+    bad_next)
+      cat > "${cs}/state.json" <<JSON
+{"routes": {"GET ${ASC_CERTS_URL}": {"status": 200, "body": {"data": [], "links": {"next": "https://evil.example.com/v1/certificates?cursor=2"}}}}}
+JSON
+      ;;
+    missing_id)
+      cat > "${cs}/state.json" <<JSON
+{"routes": {"GET ${ASC_CERTS_URL}": {"status": 200, "body": {"data": [{"type": "certificates", "attributes": {"certificateType": "DEVELOPMENT", "serialNumber": "11"}}]}}}}
+JSON
+      ;;
+  esac
+  cat > "${cs}/hook.sh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+cp "${c1}/post_keychain.pem" "${cs}/keychain.pem"
+cp "${c1}/post_state.json" "${cs}/state.json"
+EOF
+  rc=0
+  out="$(GITHUB_ACTIONS=true CI=true IMP_SKIP_ASC_BUNDLE_ID_PREFLIGHT=1 STUB_ARCHIVE_HOOK="${cs}/hook.sh" \
+    run_archive_asc "${ASC_FAKE_PATH}" "${ASC_FAKE_KEY}" "${cs}")" || rc=$?
+  summarize_asc_reqs "${cs}/reqs.jsonl" methods_urls "${cs}/reqs.txt"
+  assert_eq "snapshot failure (${snap_case}) preserves exit 0" "0" "${rc}"
+  assert_eq "snapshot failure (${snap_case}) performs no follow-up GET or DELETE" \
+    "GET ${ASC_CERTS_URL}" "$(cat "${cs}/reqs.txt")"
+  assert_contains "snapshot failure (${snap_case}) logs warning" \
+    "warning: could not snapshot DEVELOPMENT certificates" "${out}"
+done
+
+# 15e-5. Preserve green upload (exit 0) across DELETE 500/404/204, post-GET 503,
+# security failure, and hard helper crash.
+c5="${ASC_TEST_DIR}/c5_delete_mixed"
+mkdir -p "${c5}"
+: > "${c5}/keychain.pem"
+: > "${c5}/reqs.jsonl"
+: > "${c5}/security.log"
+cat > "${c5}/state.json" <<JSON
+{"routes": {"GET ${ASC_CERTS_URL}": {"status": 200, "body": {"data": []}}}}
+JSON
+cat > "${c5}/post_state.json" <<JSON
+{
+  "routes": {
+    "GET ${ASC_CERTS_URL}": {
+      "status": 200,
+      "body": {
+        "data": [
+          {"type": "certificates", "id": "ID_FIRST", "attributes": {"certificateType": "DEVELOPMENT", "serialNumber": "a1b"}},
+          {"type": "certificates", "id": "ID_SECOND", "attributes": {"certificateType": "DEVELOPMENT", "serialNumber": "deadbeef"}},
+          {"type": "certificates", "id": "ID_THIRD", "attributes": {"certificateType": "DEVELOPMENT", "serialNumber": "C0FFEE"}}
+        ]
+      }
+    },
+    "DELETE https://api.appstoreconnect.apple.com/v1/certificates/ID_FIRST": {
+      "status": 500,
+      "body": {"errors": [{"title": "Upstream Error", "detail": "retry later"}]}
+    },
+    "DELETE https://api.appstoreconnect.apple.com/v1/certificates/ID_SECOND": {"status": 404, "body": ""},
+    "DELETE https://api.appstoreconnect.apple.com/v1/certificates/ID_THIRD": {"status": 204, "body": ""}
+  }
+}
+JSON
+: > "${c5}/post_keychain.pem"
+for tok in TOK_LIBRESSL TOK_OSSL11 TOK_THIRD; do
+  write_fake_pem "${c5}/post_keychain.pem" "${tok}"
+done
+cat > "${c5}/hook.sh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+cp "${c5}/post_keychain.pem" "${c5}/keychain.pem"
+cp "${c5}/post_state.json" "${c5}/state.json"
+EOF
+rc=0
+out="$(GITHUB_ACTIONS=true CI=true IMP_SKIP_ASC_BUNDLE_ID_PREFLIGHT=1 STUB_ARCHIVE_HOOK="${c5}/hook.sh" \
+  run_archive_asc "${ASC_FAKE_PATH}" "${ASC_FAKE_KEY}" "${c5}")" || rc=$?
+summarize_asc_reqs "${c5}/reqs.jsonl" deletes "${c5}/deletes.txt"
+assert_eq "DELETE 500/404/204 preserves exit 0" "0" "${rc}"
+assert_eq "DELETE continues past 500 and 404 to revoke remaining cert" \
+  "ID_FIRST,ID_SECOND,ID_THIRD" "$(cat "${c5}/deletes.txt")"
+assert_contains "DELETE 500 logs warning" "warning: could not revoke ephemeral DEVELOPMENT certificate (id=ID_FIRST" "${out}"
+assert_contains "DELETE 404 logs already absent" "already absent (id=ID_SECOND, serial=deadbeef)." "${out}"
+assert_contains "DELETE 204 logs revoked" "Revoked ephemeral DEVELOPMENT certificate (id=ID_THIRD, serial=c0ffee)." "${out}"
+
+for err_case in "post_get_503" "security_fail" "helper_crash"; do
+  ce="${ASC_TEST_DIR}/c5_${err_case}"
+  mkdir -p "${ce}"
+  : > "${ce}/keychain.pem"
+  : > "${ce}/reqs.jsonl"
+  : > "${ce}/security.log"
+  printf '0' > "${ce}/sec_rc"
+  cat > "${ce}/state.json" <<JSON
+{"routes": {"GET ${ASC_CERTS_URL}": {"status": 200, "body": {"data": []}}}}
+JSON
+  if [[ "${err_case}" == "post_get_503" ]]; then
+    cat > "${ce}/post_state.json" <<JSON
+{"routes": {"GET ${ASC_CERTS_URL}": {"status": 503, "body": {"errors": [{"title": "Unavailable"}]}}}}
+JSON
+  else
+    cp "${c1}/post_state.json" "${ce}/post_state.json"
+  fi
+  cat > "${ce}/hook.sh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+cp "${c1}/post_keychain.pem" "${ce}/keychain.pem"
+cp "${ce}/post_state.json" "${ce}/state.json"
+if [[ "${err_case}" == "security_fail" ]]; then
+  printf '44' > "${ce}/sec_rc"
+fi
+EOF
+  crash_flag=0
+  if [[ "${err_case}" == "helper_crash" ]]; then
+    crash_flag=1
+  fi
+  rc=0
+  out="$(GITHUB_ACTIONS=true CI=true IMP_SKIP_ASC_BUNDLE_ID_PREFLIGHT=1 \
+    STUB_ARCHIVE_HOOK="${ce}/hook.sh" STUB_SECURITY_RC_FILE="${ce}/sec_rc" \
+    STUB_ASC_CRASH_REVOKE="${crash_flag}" \
+    run_archive_asc "${ASC_FAKE_PATH}" "${ASC_FAKE_KEY}" "${ce}")" || rc=$?
+  summarize_asc_reqs "${ce}/reqs.jsonl" deletes "${ce}/deletes.txt"
+  assert_eq "cleanup error (${err_case}) preserves exit 0" "0" "${rc}"
+  assert_eq "cleanup error (${err_case}) performs 0 DELETEs" "" "$(cat "${ce}/deletes.txt")"
+  assert_contains "cleanup error (${err_case}) logs warning" "warning:" "${out}"
+done
+
+# 15e-6. Preserve non-zero exit codes: archive exit 65 (revoke ok & revoke 500) and SIGTERM (143).
+for fail_case in "rc65_ok" "rc65_del500" "sigterm"; do
+  cf="${ASC_TEST_DIR}/c6_${fail_case}"
+  mkdir -p "${cf}"
+  : > "${cf}/keychain.pem"
+  : > "${cf}/reqs.jsonl"
+  : > "${cf}/security.log"
+  : > "${cf}/post_keychain.pem"
+  write_fake_pem "${cf}/post_keychain.pem" "TOK_LIBRESSL"
+  cat > "${cf}/state.json" <<JSON
+{"routes": {"GET ${ASC_CERTS_URL}": {"status": 200, "body": {"data": []}}}}
+JSON
+  del_status=204
+  if [[ "${fail_case}" == "rc65_del500" ]]; then
+    del_status=500
+  fi
+  cat > "${cf}/post_state.json" <<JSON
+{
+  "default_delete": {"status": ${del_status}, "body": ""},
+  "routes": {
+    "GET ${ASC_CERTS_URL}": {
+      "status": 200,
+      "body": {"data": [{"type": "certificates", "id": "ID_FAIL_DEV", "attributes": {"certificateType": "DEVELOPMENT", "serialNumber": "0A1B"}}]}
+    }
+  }
+}
+JSON
+  cat > "${cf}/hook.sh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+cp "${cf}/post_keychain.pem" "${cf}/keychain.pem"
+cp "${cf}/post_state.json" "${cf}/state.json"
+EOF
+  rc=0
+  if [[ "${fail_case}" == "sigterm" ]]; then
+    out="$(GITHUB_ACTIONS=true CI=true IMP_SKIP_ASC_BUNDLE_ID_PREFLIGHT=1 \
+      STUB_ARCHIVE_HOOK="${cf}/hook.sh" STUB_ARCHIVE_SIGNAL_PARENT="TERM" \
+      run_archive_asc "${ASC_FAKE_PATH}" "${ASC_FAKE_KEY}" "${cf}")" || rc=$?
+    assert_eq "SIGTERM exits 143" "143" "${rc}"
+    assert_eq "SIGTERM revokes newly minted cert exactly once" "ID_FAIL_DEV" \
+      "$(summarize_asc_reqs "${cf}/reqs.jsonl" deletes "${cf}/deletes.txt" && cat "${cf}/deletes.txt")"
+  else
+    out="$(GITHUB_ACTIONS=true CI=true IMP_SKIP_ASC_BUNDLE_ID_PREFLIGHT=1 \
+      STUB_ARCHIVE_HOOK="${cf}/hook.sh" STUB_ARCHIVE_RC="65" \
+      run_archive_asc "${ASC_FAKE_PATH}" "${ASC_FAKE_KEY}" "${cf}")" || rc=$?
+    summarize_asc_reqs "${cf}/reqs.jsonl" deletes "${cf}/deletes.txt"
+    assert_eq "archive failure (${fail_case}) preserves exit 65" "65" "${rc}"
+    assert_eq "archive failure (${fail_case}) attempts DELETE of newly minted cert" \
+      "ID_FAIL_DEV" "$(cat "${cf}/deletes.txt")"
+    if [[ "${fail_case}" == "rc65_del500" ]]; then
+      assert_contains "archive failure (rc65_del500) logs revoke warning" "warning: could not revoke" "${out}"
+    fi
+  fi
+done
+
+# 15e-7. Real openssl end-to-end: real EC P-256 ES256 JWT verification, real X.509 certs,
+# paginated pre-archive snapshot, pre-local/personal/Distribution/concurrent/traversal
+# exclusions, deduplication, ordering, and ensure_extension_bundle_id regression.
+if [[ -n "${REAL_OPENSSL}" ]]; then
+  cr="${ASC_TEST_DIR}/c7_real_openssl"
+  mkdir -p "${cr}"
+  "${REAL_OPENSSL}" genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out "${cr}/key.p8" >/dev/null 2>&1
+  chmod 0600 "${cr}/key.p8"
+  "${REAL_OPENSSL}" pkey -in "${cr}/key.p8" -pubout -out "${cr}/pub.pem" >/dev/null 2>&1
+
+  append_real_cert() {
+    local dest="$1" serial_hex="$2" subj="$3"
+    local tmp_pem="${cr}/one.pem"
+    "${REAL_OPENSSL}" req -x509 -new -key "${cr}/key.p8" -sha256 -days 1 \
+      -set_serial "${serial_hex}" -subj "${subj}" -out "${tmp_pem}" >/dev/null 2>&1
+    printf 'SHA-256 hash: 1111111111111111111111111111111111111111111111111111111111111111\n' >> "${dest}"
+    printf 'SHA-1 hash: 1111111111111111111111111111111111111111\n' >> "${dest}"
+    cat "${tmp_pem}" >> "${dest}"
+    rm -f "${tmp_pem}"
+  }
+
+  : > "${cr}/keychain.pem"
+  append_real_cert "${cr}/keychain.pem" "0x00112233" "/CN=Apple Development: Created via API (PRELOC1)/OU=ABCDE12345/O=Example/C=US"
+
+  cp "${cr}/keychain.pem" "${cr}/post_keychain.pem"
+  append_real_cert "${cr}/post_keychain.pem" "0x00223344" "/CN=Apple Development: Created via API (PREASC1)/OU=ABCDE12345/O=Example/C=US"
+  append_real_cert "${cr}/post_keychain.pem" "0x00334455" "/CN=Apple Development: Created via API (PREASC2)/OU=ABCDE12345/O=Example/C=US"
+  append_real_cert "${cr}/post_keychain.pem" "0x000a1b2c3d" "/CN=Apple Development: Created via API (NEWDEV1)/OU=ABCDE12345/O=Example/C=US"
+  append_real_cert "${cr}/post_keychain.pem" "0x0000f00d42" "/CN=Apple Development: Created via API (NEWIOS1)/OU=ABCDE12345/O=Example/C=US"
+  append_real_cert "${cr}/post_keychain.pem" "0x00445566" "/CN=Apple Development: Jane Doe (PERS123)/OU=ABCDE12345/O=Example/C=US"
+  append_real_cert "${cr}/post_keychain.pem" "0x00556677" "/CN=Apple Development: Jane Doe (PERS456)/OU=ABCDE12345/O=Created via API/C=US"
+  append_real_cert "${cr}/post_keychain.pem" "0x00667788" "/CN=Apple Distribution: Created via API (DIST123)/OU=ABCDE12345/O=Example/C=US"
+
+  p2_url="https://api.appstoreconnect.apple.com/v1/certificates?cursor=p2&filter%5BcertificateType%5D=DEVELOPMENT&limit=200"
+  la_url="https://api.appstoreconnect.apple.com/v1/bundleIds?filter%5Bidentifier%5D=is.suo.impromptu.LiveActivity&limit=200"
+  nse_url="https://api.appstoreconnect.apple.com/v1/bundleIds?filter%5Bidentifier%5D=is.suo.impromptu.NotificationService&limit=200"
+  cat > "${cr}/state.json" <<JSON
+{
+  "routes": {
+    "GET ${la_url}": {
+      "status": 200,
+      "body": {"data": [{"id": "BID_LA", "attributes": {"identifier": "is.suo.impromptu.LiveActivity", "platform": "IOS"}}]}
+    },
+    "GET ${nse_url}": {"status": 200, "body": {"data": []}},
+    "POST https://api.appstoreconnect.apple.com/v1/bundleIds": {"status": 201, "body": {"data": {"id": "BID_NSE"}}},
+    "GET ${ASC_CERTS_URL}": {
+      "status": 200,
+      "body": {
+        "data": [{"type": "certificates", "id": "ID_PRE_P1", "attributes": {"certificateType": "DEVELOPMENT", "serialNumber": "223344"}}],
+        "links": {"next": "${p2_url}"}
+      }
+    },
+    "GET ${p2_url}": {
+      "status": 200,
+      "body": {
+        "data": [{"type": "certificates", "id": "ID_PRE_P2", "attributes": {"certificateType": "DEVELOPMENT", "serialNumber": "334455"}}]
+      }
+    }
+  }
+}
+JSON
+  cat > "${cr}/post_state.json" <<JSON
+{
+  "routes": {
+    "GET ${ASC_CERTS_URL}": {
+      "status": 200,
+      "body": {
+        "data": [
+          {"type": "certificates", "id": "ID_PRE_LOCAL", "attributes": {"certificateType": "DEVELOPMENT", "serialNumber": "112233"}},
+          {"type": "certificates", "id": "ID_PRE_P1", "attributes": {"certificateType": "DEVELOPMENT", "serialNumber": "223344"}},
+          {"type": "certificates", "id": "ID_PRE_P2", "attributes": {"certificateType": "DEVELOPMENT", "serialNumber": "334455"}},
+          {"type": "certificates", "id": "ID_NEW_DEV", "attributes": {"certificateType": "DEVELOPMENT", "serialNumber": "00000a1B2c3D"}},
+          {"type": "certificates", "id": "ID_NEW_DEV", "attributes": {"certificateType": "DEVELOPMENT", "serialNumber": "A1B2C3D"}},
+          {"type": "certificates", "id": "ID_NEW_IOS_DEV", "attributes": {"certificateType": "IOS_DEVELOPMENT", "serialNumber": "F00D42"}},
+          {"type": "certificates", "id": "ID_PERSONAL", "attributes": {"certificateType": "DEVELOPMENT", "serialNumber": "445566"}},
+          {"type": "certificates", "id": "ID_ORG_SPOOF", "attributes": {"certificateType": "DEVELOPMENT", "serialNumber": "556677"}},
+          {"type": "certificates", "id": "ID_DIST_SUBJ", "attributes": {"certificateType": "DEVELOPMENT", "serialNumber": "667788"}},
+          {"type": "certificates", "id": "ID_CONCURRENT", "attributes": {"certificateType": "DEVELOPMENT", "serialNumber": "99887766"}},
+          {"type": "certificates", "id": "ID_DIST", "attributes": {"certificateType": "DISTRIBUTION", "serialNumber": "a1b2c3d"}},
+          {"type": "certificates", "id": "ID_IOS_DIST", "attributes": {"certificateType": "IOS_DISTRIBUTION", "serialNumber": "a1b2c3d"}},
+          {"type": "certificates", "id": "ID_MAC_DIST", "attributes": {"certificateType": "MAC_APP_DISTRIBUTION", "serialNumber": "a1b2c3d"}},
+          {"type": "certificates", "id": "ID_DEV_ID", "attributes": {"certificateType": "DEVELOPER_ID_APPLICATION", "serialNumber": "a1b2c3d"}},
+          {"type": "profiles", "id": "ID_WRONG_TYPE", "attributes": {"certificateType": "DEVELOPMENT", "serialNumber": "a1b2c3d"}},
+          {"type": "certificates", "id": "../bundleIds/EVIL", "attributes": {"certificateType": "DEVELOPMENT", "serialNumber": "a1b2c3d"}},
+          {"type": "certificates", "id": "ID_BAD_SERIAL", "attributes": {"certificateType": "DEVELOPMENT", "serialNumber": "not-hex"}},
+          {"type": "certificates", "id": "ID_ZERO_SERIAL", "attributes": {"certificateType": "DEVELOPMENT", "serialNumber": "0000"}}
+        ]
+      }
+    }
+  }
+}
+JSON
+  cat > "${cr}/hook.sh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+cp "${cr}/post_keychain.pem" "${cr}/keychain.pem"
+cp "${cr}/post_state.json" "${cr}/state.json"
+EOF
+  : > "${cr}/reqs.jsonl"
+  : > "${cr}/security.log"
+  : > "${cr}/order.log"
+  rc=0
+  out="$(GITHUB_ACTIONS=true CI=true IMP_SKIP_ASC_BUNDLE_ID_PREFLIGHT=0 \
+    STUB_ARCHIVE_HOOK="${cr}/hook.sh" STUB_LOG="${cr}/order.log" \
+    STUB_ASC_PUBKEY="${cr}/pub.pem" STUB_REAL_OPENSSL="${REAL_OPENSSL}" \
+    run_archive_asc "${ASC_REAL_PATH}" "${cr}/key.p8" "${cr}")" || rc=$?
+  summarize_asc_reqs "${cr}/reqs.jsonl" deletes "${cr}/deletes.txt"
+  summarize_asc_reqs "${cr}/reqs.jsonl" jwt_all_ok "${cr}/jwt.txt"
+  "${REAL_PYTHON3}" - "${cr}/order.log" "${ASC_CERTS_URL}" "${p2_url}" > "${cr}/order_check.txt" <<'PY'
+import pathlib, sys
+lines = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+p1, p2 = sys.argv[2], sys.argv[3]
+def first_idx(prefix):
+    for i, ln in enumerate(lines):
+        if ln.startswith(prefix):
+            return i
+    raise AssertionError(f"missing {prefix!r} in {lines}")
+i_p1 = first_idx(f"ASC GET {p1}")
+i_p2 = first_idx(f"ASC GET {p2}")
+i_arch = first_idx("xcodebuild archive ")
+i_exp = first_idx("xcodebuild -exportArchive ")
+i_del1 = first_idx("ASC DELETE https://api.appstoreconnect.apple.com/v1/certificates/ID_NEW_DEV")
+i_del2 = first_idx("ASC DELETE https://api.appstoreconnect.apple.com/v1/certificates/ID_NEW_IOS_DEV")
+assert i_p1 < i_p2 < i_arch < i_exp < i_del1 < i_del2, (i_p1, i_p2, i_arch, i_exp, i_del1, i_del2)
+print("ok")
+PY
+  assert_eq "real-openssl cert cleanup exits 0" "0" "${rc}"
+  assert_eq "real-openssl ES256 JWT signatures verify cryptographically" "ok" "$(cat "${cr}/jwt.txt")"
+  assert_eq "real-openssl revokes strictly newly minted local API dev certs (deduped)" \
+    "ID_NEW_DEV,ID_NEW_IOS_DEV" "$(cat "${cr}/deletes.txt")"
+  assert_eq "real-openssl snapshots before archive and revokes after exportArchive" \
+    "ok" "$(cat "${cr}/order_check.txt")"
+  assert_contains "real-openssl logs paginated snapshot count" \
+    "Snapshotted 2 existing DEVELOPMENT certificate(s)" "${out}"
+  assert_contains "real-openssl logs revoked DEVELOPMENT cert" \
+    "Revoked ephemeral DEVELOPMENT certificate (id=ID_NEW_DEV, serial=a1b2c3d)." "${out}"
+  assert_contains "real-openssl logs revoked IOS_DEVELOPMENT cert" \
+    "Revoked ephemeral IOS_DEVELOPMENT certificate (id=ID_NEW_IOS_DEV, serial=f00d42)." "${out}"
+  assert_contains "shared ASC helper still verifies existing Bundle ID" \
+    "Verified Live Activity Bundle ID: is.suo.impromptu.LiveActivity (id=BID_LA)" "${out}"
+  assert_contains "shared ASC helper still registers missing Bundle ID" \
+    "Registered Notification Service Bundle ID: is.suo.impromptu.NotificationService (id=BID_NSE)" "${out}"
+  assert_not_contains "cert cleanup never logs Bearer header" "Bearer " "${out}"
+  assert_not_contains "cert cleanup never logs JWT token" "eyJ" "${out}"
 fi
 
 # 16. Ensure archive_testflight.sh and select_xcode.sh left no stray temp directories behind.

@@ -21,7 +21,19 @@ export interface PluginManifest {
   readonly ui_version?: unknown;
   readonly asset_manifest_hash?: unknown;
   readonly enabled?: unknown;
+  readonly feedback_channel?: unknown;
+  readonly feedbackChannel?: unknown;
 }
+
+const FEEDBACK_CHANNEL_RE = /^[a-z0-9][a-z0-9_-]*(?:::[a-z0-9][a-z0-9_-]*)?$/;
+const MAX_FEEDBACK_CHANNEL_LEN = 64;
+
+const normalizeFeedbackChannel = (raw: unknown): string | undefined => {
+  if (typeof raw !== 'string' || /[\x00-\x1f\x7f]/.test(raw)) return undefined;
+  const clean = raw.trim().toLowerCase();
+  if (!clean || clean.length > MAX_FEEDBACK_CHANNEL_LEN || !FEEDBACK_CHANNEL_RE.test(clean)) return undefined;
+  return clean;
+};
 
 const isRec = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -130,18 +142,17 @@ export const shouldFetchShellManifest = (opts: {
 
 const VER_TOKEN_RE = /^[A-Za-z0-9._-]{1,64}$/;
 
+const readWindowNativeHost = (w?: unknown): unknown => {
+  try {
+    const target = w !== undefined ? w : (typeof window !== 'undefined' && window.top === window ? window : null);
+    return isRec(target) ? (target['ImpHost'] ?? null) : null;
+  } catch {
+    return null;
+  }
+};
+
 const getNativeShellWarmHost = (explicit?: unknown): Record<string, unknown> | null => {
-  const raw = explicit !== undefined
-    ? explicit
-    : (() => {
-        try {
-          return typeof window !== 'undefined' && window.top === window
-            ? (window as unknown as Record<string, unknown>)['ImpHost']
-            : null;
-        } catch {
-          return null;
-        }
-      })();
+  const raw = explicit !== undefined ? explicit : readWindowNativeHost();
   if (!isRec(raw) || raw['bridgeVersion'] !== 1) return null;
   const caps = raw['capabilities'];
   if (!isRec(caps) || typeof caps['has'] !== 'function' || !(caps['has'] as (k: string) => unknown).call(caps, 'offline.shell_warm_v1')) {
@@ -173,8 +184,12 @@ export const reportNativeShellFailed = (
   }
 };
 
-const askSw = async (msg: Record<string, unknown>, timeoutMs = 150): Promise<Record<string, unknown> | null> => {
-  const sw = navigator.serviceWorker?.controller;
+const askSw = async (
+  msg: Record<string, unknown>,
+  timeoutMs = 150,
+  nav: { readonly serviceWorker?: { readonly controller?: { postMessage(m: unknown, transfer?: Transferable[]): void } | null } } = navigator,
+): Promise<Record<string, unknown> | null> => {
+  const sw = nav.serviceWorker?.controller;
   if (!sw) return null;
   return new Promise((ok) => {
     const mc = new MessageChannel();
@@ -205,29 +220,72 @@ export interface StaticDirectBootOptions {
   readonly loadDirectBoot?: () => Promise<typeof import('./direct_store_boot.js')>;
 }
 
-export const tryBootStaticDirectStore = async (opts: StaticDirectBootOptions): Promise<boolean> => {
-  if (opts.online === false) return false;
+interface HeadlessDirectBoot {
+  readonly mod: typeof import('./direct_store_boot.js');
+  readonly res: Extract<import('./direct_store_boot.js').AutoStoreBootResult, { readonly mode: 'direct' }>;
+  readonly seededCfg: Record<string, unknown>;
+  readonly dispose: () => void;
+}
+
+const seedGlobalDirectStoreConfig = (
+  basePath: string,
+  res: HeadlessDirectBoot['res'],
+  feedbackChannel?: string,
+): Record<string, unknown> => {
+  const bp = (res.basePath || basePath).replace(/\/+$/, '');
+  const bpStores = bp.startsWith('/') ? `${bp}/stores/` : '';
+  const stores = res.config.stores.map((s) => {
+    let url = s.url.trim().replace(/\/+$/, '');
+    if (bpStores && url.startsWith(bpStores)) {
+      url = url.slice(bp.length);
+    }
+    return { id: s.id, url, ...(s.label ? { label: s.label } : {}) };
+  });
+  const activeStoreId = res.getState().activeStoreId ?? res.config.activeStoreId;
+  const seeded: Record<string, unknown> = {
+    stores,
+    ...(activeStoreId ? { activeStoreId } : {}),
+    ...(feedbackChannel ? { feedbackChannel } : {}),
+  };
+  (globalThis as Record<string, unknown>)['__impDirectStoreConfig'] = seeded;
+  return seeded;
+};
+
+const initDirectStoreHeadless = async (
+  opts: Omit<StaticDirectBootOptions, 'root' | 'onBooted'>,
+): Promise<HeadlessDirectBoot | null> => {
+  if (opts.online === false || opts.signal?.aborted) return null;
   const ac = typeof AbortController === 'function' ? new AbortController() : null;
+  const onOuterAbort = ac ? () => ac.abort() : null;
+  if (onOuterAbort) opts.signal?.addEventListener('abort', onOuterAbort, { once: true });
   const t = ac ? setTimeout(() => ac.abort(), 3_000) : undefined;
   let bootRes: { close(): void } | null = null;
   try {
     let preloadedRaw: unknown = undefined;
     if (!opts.loadDirectBoot) {
       const fx = opts.fetch ?? globalThis.fetch;
-      if (typeof fx !== 'function') return false;
+      if (typeof fx !== 'function') return null;
       const bp = opts.baseUrl.replace(/\/+$/, '');
       const r = await fx(`${bp}/config.json`, {
+        cache: 'no-store',
         credentials: 'same-origin',
+        redirect: 'manual',
         headers: { accept: 'application/json' },
         ...(ac ? { signal: ac.signal } : {}),
       }).catch(() => null);
-      if (!r || !r.ok || r.status === 204) return false;
+      if (!r || !r.ok || r.status === 204 || r.status >= 300 || opts.signal?.aborted) return null;
       preloadedRaw = await r.json().catch(() => null);
-      if (!isRec(preloadedRaw) || !Array.isArray(preloadedRaw['stores']) || !preloadedRaw['stores'].length) {
-        return false;
+      if (
+        opts.signal?.aborted
+        || !isRec(preloadedRaw)
+        || !Array.isArray(preloadedRaw['stores'])
+        || !preloadedRaw['stores'].length
+      ) {
+        return null;
       }
     }
     const mod = await (opts.loadDirectBoot ? opts.loadDirectBoot() : import('./direct_store_boot.js'));
+    if (opts.signal?.aborted) return null;
     const cfg = preloadedRaw !== undefined
       ? mod.parseStoreConfigJson(preloadedRaw)
       : await mod.loadStoreConfigJson({
@@ -236,7 +294,7 @@ export const tryBootStaticDirectStore = async (opts: StaticDirectBootOptions): P
           ...(ac ? { signal: ac.signal } : {}),
         }).catch(() => null);
     if (t !== undefined) clearTimeout(t);
-    if (!cfg || !cfg.stores.length) return false;
+    if (opts.signal?.aborted || !cfg || !cfg.stores.length) return null;
     const res = await mod.bootAutoStoreShell({
       baseUrl: opts.baseUrl,
       ...(opts.doc ? { doc: opts.doc } : {}),
@@ -245,45 +303,92 @@ export const tryBootStaticDirectStore = async (opts: StaticDirectBootOptions): P
       ...(opts.signal ? { signal: opts.signal } : {}),
     });
     bootRes = res;
-    if (res.mode !== 'direct') {
+    if (res.mode !== 'direct' || opts.signal?.aborted) {
       res.close();
-      return false;
+      return null;
     }
-    let unmount: (() => void) | null = null;
-    if (opts.root) {
-      unmount = mod.mountDirectStoreShell(opts.root, res, {
-        ...(opts.doc ? { doc: opts.doc } : {}),
-        autoConnect: true,
-      });
-      void res.refreshActiveWorkspace().catch(() => undefined);
-    }
-    opts.onBooted?.(() => {
-      unmount?.();
-      res.close();
-    });
-    return true;
+    const cfgFeedbackChannel = isRec(preloadedRaw)
+      ? normalizeFeedbackChannel(preloadedRaw['feedbackChannel'] ?? preloadedRaw['feedback_channel'])
+      : undefined;
+    const seededCfg = seedGlobalDirectStoreConfig(opts.baseUrl, res, cfgFeedbackChannel);
+    return {
+      mod,
+      res,
+      seededCfg,
+      dispose: () => {
+        const g = globalThis as Record<string, unknown>;
+        if (g['__impDirectStoreConfig'] === seededCfg) {
+          delete g['__impDirectStoreConfig'];
+        }
+        res.close();
+      },
+    };
   } catch {
     bootRes?.close();
-    return false;
+    return null;
   } finally {
     if (t !== undefined) clearTimeout(t);
+    if (onOuterAbort) opts.signal?.removeEventListener('abort', onOuterAbort);
   }
 };
 
-const boot = async (): Promise<void> => {
-  const d = document;
+export const tryBootStaticDirectStore = async (opts: StaticDirectBootOptions): Promise<boolean> => {
+  const booted = await initDirectStoreHeadless(opts);
+  if (!booted) return false;
+  let unmount: (() => void) | null = null;
+  try {
+    if (opts.root) {
+      unmount = booted.mod.mountDirectStoreShell(opts.root, booted.res, {
+        ...(opts.doc ? { doc: opts.doc } : {}),
+        autoConnect: true,
+      });
+      void booted.res.refreshActiveWorkspace().catch(() => undefined);
+    }
+    opts.onBooted?.(() => {
+      unmount?.();
+      booted.dispose();
+    });
+    return true;
+  } catch {
+    unmount?.();
+    booted.dispose();
+    return false;
+  }
+};
+
+export interface BootStaticShellOptions {
+  readonly doc?: Document;
+  readonly win?: Record<string, unknown>;
+  readonly loc?: { readonly origin: string; replace(url: string): void; reload(): void };
+  readonly nav?: { readonly onLine?: boolean; readonly serviceWorker?: { readonly controller?: { postMessage(m: unknown, transfer?: Transferable[]): void } | null } };
+  readonly localStorage?: Storage;
+  readonly sessionStorage?: Storage;
+  readonly fetch?: typeof fetch;
+  readonly loadDirectBoot?: () => Promise<typeof import('./direct_store_boot.js')>;
+  readonly importModule?: (url: string) => Promise<unknown>;
+  readonly onDirectBooted?: (dispose: () => void) => void;
+}
+
+export const bootStaticShell = async (opts: BootStaticShellOptions = {}): Promise<void> => {
+  const d = opts.doc ?? document;
+  const w: Record<string, unknown> = opts.win ?? (window as unknown as Record<string, unknown>);
+  const loc = opts.loc ?? location;
+  const nav = opts.nav ?? navigator;
+  const fx: typeof fetch = opts.fetch ?? ((u, init) => fetch(u, init));
+  const importMod = opts.importModule ?? ((u: string) => import(u));
   const meta = (name: string): string =>
     d.querySelector(`meta[name="${name}"]`)?.getAttribute('content')?.trim() ?? '';
   const iid = meta('imp-instance-id') || 'default';
   const base = meta('imp-base-path').replace(/\/+$/, '');
   const ver = meta('imp-ui-build-id');
   const mhash = meta('imp-asset-manifest');
-  const origin = location.origin;
+  const origin = loc.origin;
   const pfx = `${base}/plugin-assets/`;
+  const online = nav.onLine !== false;
 
   const readSess = (): BootSession | null => {
     try {
-      const raw = localStorage.getItem(`imp.wb.v2:${iid}:session`);
+      const raw = (opts.localStorage ?? localStorage).getItem(`imp.wb.v2:${iid}:session`);
       const parsed: unknown = raw ? JSON.parse(raw) : null;
       return isRec(parsed) ? parsed : null;
     } catch {
@@ -351,10 +456,15 @@ const boot = async (): Promise<void> => {
     }
   };
 
+  const escapeAttr = (v: string): string =>
+    typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+      ? CSS.escape(v)
+      : v.replace(/["\\]/g, '\\$&');
+
   const loadCss = (mf: PluginManifest | null): Promise<unknown> => {
     const ps: Promise<void>[] = [];
     for (const { name, href, bundle } of orderShellPluginStyles(mf, origin, base)) {
-      const existing = d.querySelector<HTMLLinkElement>(`link[rel="stylesheet"][href="${CSS.escape(href)}"]`);
+      const existing = d.querySelector<HTMLLinkElement>(`link[rel="stylesheet"][href="${escapeAttr(href)}"]`);
       if (existing) {
         const state = existing.dataset['impCssState'];
         if (state !== 'error' && hasUsableSheet(existing, !bundle && state === 'loaded')) continue;
@@ -396,8 +506,9 @@ const boot = async (): Promise<void> => {
     return Promise.all(ps);
   };
 
+  const nativeHost = opts.win !== undefined ? readWindowNativeHost(w) : undefined;
   const failCard = (msg: string, reason: string): void => {
-    reportNativeShellFailed(reason, ver);
+    reportNativeShellFailed(reason, ver, nativeHost);
     const root = d.getElementById('imp-root');
     if (!root) return;
     root.replaceChildren();
@@ -409,26 +520,73 @@ const boot = async (): Promise<void> => {
     p.textContent = msg;
     b.type = 'button';
     b.textContent = 'Retry';
-    b.addEventListener('click', () => location.reload());
+    b.addEventListener('click', () => loc.reload());
     box.append(p, b);
     root.appendChild(box);
   };
 
-  let probedDirect = false;
-  const tryBootDirectStore = async (): Promise<boolean> => {
-    if (probedDirect) return false;
-    probedDirect = true;
-    return tryBootStaticDirectStore({
-      root: d.getElementById('imp-root'),
-      baseUrl: base,
-      doc: d,
-      online: navigator.onLine !== false,
-    });
+  const directInitAc = typeof AbortController === 'function' ? new AbortController() : null;
+  let directBootPromise: Promise<HeadlessDirectBoot | null> | null = null;
+  let directBooted: HeadlessDirectBoot | null = null;
+  const cancelDirectStoreInit = (): Promise<void> => {
+    directInitAc?.abort();
+    if (directBooted) {
+      const b = directBooted;
+      directBooted = null;
+      b.dispose();
+    }
+    return directBootPromise ? directBootPromise.then(() => undefined, () => undefined) : Promise.resolve();
+  };
+  const ensureDirectStoreInit = (): Promise<HeadlessDirectBoot | null> => {
+    if (!directBootPromise) {
+      directBootPromise = initDirectStoreHeadless({
+        baseUrl: base,
+        doc: d,
+        fetch: fx,
+        online,
+        ...(directInitAc ? { signal: directInitAc.signal } : {}),
+        ...(opts.loadDirectBoot ? { loadDirectBoot: opts.loadDirectBoot } : {}),
+      }).then((b) => {
+        if (directInitAc?.signal.aborted) {
+          b?.dispose();
+          return null;
+        }
+        directBooted = b;
+        if (b) opts.onDirectBooted?.(b.dispose);
+        return b;
+      });
+    }
+    return directBootPromise;
+  };
+  const mountFallbackDirectShell = async (): Promise<boolean> => {
+    const b = await ensureDirectStoreInit();
+    if (!b) return false;
+    const root = d.getElementById('imp-root');
+    if (!root) return false;
+    let unmount: (() => void) | null = null;
+    try {
+      unmount = b.mod.mountDirectStoreShell(root, b.res, {
+        doc: d,
+        autoConnect: true,
+      });
+      void b.res.refreshActiveWorkspace().catch(() => undefined);
+      opts.onDirectBooted?.(() => {
+        unmount?.();
+        b.dispose();
+      });
+      return true;
+    } catch {
+      unmount?.();
+      return false;
+    }
   };
 
   const isStaticUi =
     (meta('imp-static-shell') === '1' && !meta('imp-instance-id'))
     || d.getElementById('imp-root')?.dataset['impStaticUi'] === '1';
+  if (isStaticUi) {
+    void ensureDirectStoreInit();
+  }
   const sess = readSess();
   const [verMf, fallbackMf] = await readSnaps(sess);
   const cached = resolveCachedShellBoot({
@@ -443,39 +601,50 @@ const boot = async (): Promise<void> => {
   let mf = cached.manifest;
   let bootUrl = cached.bootUrl;
   let mismatch = cached.mismatch;
-  if (isStaticUi || (!bootUrl && !sess)) {
-    if (await tryBootDirectStore()) return;
+  const hasNativeWarm = getNativeShellWarmHost(nativeHost) !== null;
+  if (!isStaticUi && !bootUrl && !sess) {
+    void ensureDirectStoreInit();
   }
-  const hasNativeWarm = getNativeShellWarmHost() !== null;
   let sawMvp404 = false;
+  let sawMvp200 = false;
   if (shouldFetchShellManifest({
     bootUrl,
     hasManifest: mf !== null,
     hasNativeWarm,
-    online: navigator.onLine !== false,
+    online,
   })) {
-    const ac = (hasNativeWarm || Boolean(bootUrl)) && typeof AbortController === 'function' ? new AbortController() : null;
+    const ac = (hasNativeWarm || Boolean(bootUrl) || isStaticUi) && typeof AbortController === 'function' ? new AbortController() : null;
     const t = ac ? setTimeout(() => ac.abort(), 3_000) : undefined;
     try {
-      const r = await fetch(`${base}/api/mvp/plugins`, {
+      const r = await fx(`${base}/api/mvp/plugins`, {
         credentials: 'same-origin',
         headers: { accept: 'application/json' },
         ...(ac ? { signal: ac.signal } : {}),
       });
       if (r.status === 404) sawMvp404 = true;
       if (r.status === 401 || r.status === 403) {
-        if (hasNativeWarm) {
-          failCard('Signed out. Connect to sign in again.', 'no_session');
+        const settled = cancelDirectStoreInit();
+        if (t !== undefined) clearTimeout(t);
+        if (hasNativeWarm || isStaticUi) {
+          failCard(
+            r.status === 403 && isStaticUi
+              ? 'Unable to load plugin manifest (HTTP 403).'
+              : 'Signed out. Connect to sign in again.',
+            r.status === 403 && isStaticUi ? 'manifest_forbidden' : 'no_session',
+          );
+          await settled;
           return;
         }
-        await askSw({ type: 'AUTH_EXPIRED' }, 120);
-        location.replace(`${base}/`);
+        await askSw({ type: 'AUTH_EXPIRED' }, 120, nav);
+        loc.replace(`${base}/`);
+        await settled;
         return;
       }
       if (r.ok) {
         const j: unknown = await r.json();
         if (isRec(j)) {
           if (manifestMatchesShell(j, ver, mhash)) {
+            sawMvp200 = true;
             mf = j;
             bootUrl = pickBoot(j, origin, pfx) || bootUrl;
           } else {
@@ -484,13 +653,17 @@ const boot = async (): Promise<void> => {
             const guardKey = `imp.wb.v2:${iid}:shellReload`;
             let alreadyReloaded = false;
             try {
-              alreadyReloaded = sessionStorage.getItem(guardKey) === (nextVer || '1');
-              if (!alreadyReloaded) sessionStorage.setItem(guardKey, nextVer || '1');
+              const ss = opts.sessionStorage ?? sessionStorage;
+              alreadyReloaded = ss.getItem(guardKey) === (nextVer || '1');
+              if (!alreadyReloaded) ss.setItem(guardKey, nextVer || '1');
             } catch { /* ignore storage errors */ }
             if (!alreadyReloaded) {
-              const act = nextVer ? await askSw({ type: 'ACTIVATE_VERSION', uiVersion: nextVer }, 250) : null;
-              if (!act || act['ok'] !== true) await askSw({ type: 'CLEAR_CACHES' }, 200);
-              location.replace(`${base}/`);
+              const settled = cancelDirectStoreInit();
+              if (t !== undefined) clearTimeout(t);
+              const act = nextVer ? await askSw({ type: 'ACTIVATE_VERSION', uiVersion: nextVer }, 250, nav) : null;
+              if (!act || act['ok'] !== true) await askSw({ type: 'CLEAR_CACHES' }, 200, nav);
+              loc.replace(`${base}/`);
+              await settled;
               return;
             }
           }
@@ -502,30 +675,41 @@ const boot = async (): Promise<void> => {
       if (t !== undefined) clearTimeout(t);
     }
   }
+  const directBootResolved = await (directBootPromise ?? Promise.resolve<HeadlessDirectBoot | null>(null));
   if (!bootUrl) {
-    if (sawMvp404 && (await tryBootDirectStore())) return;
-    const reason = !sess ? 'no_session' : mismatch ? 'version_mismatch' : 'not_ready';
+    if ((sawMvp404 || (sawMvp200 && directBootResolved !== null)) && (await mountFallbackDirectShell())) {
+      return;
+    }
+    void cancelDirectStoreInit();
+    const reason = mismatch ? 'version_mismatch' : !sess ? 'no_session' : 'not_ready';
     failCard(
-      !sess
-        ? 'Signed out. Connect to sign in again.'
-        : mismatch
-          ? 'Cached app version does not match. Reconnect to reload.'
+      mismatch
+        ? 'Cached app version does not match. Reconnect to reload.'
+        : !sess
+          ? 'Signed out. Connect to sign in again.'
           : 'Offline — cached app shell is not ready yet.',
       reason,
     );
     return;
   }
   if (mf) {
-    (window as unknown as Record<string, unknown>)['__impBootPlugins'] = mf;
+    w['__impBootPlugins'] = mf;
+    const mfChannel = normalizeFeedbackChannel(mf.feedbackChannel ?? mf.feedback_channel);
+    const seededCfg = directBootResolved?.seededCfg;
+    if (mfChannel && seededCfg && !seededCfg['feedbackChannel']) {
+      seededCfg['feedbackChannel'] = mfChannel;
+    }
   }
   await loadCss(mf);
   try {
-    await import(bootUrl);
-  } catch {
+    await importMod(bootUrl);
+  } catch (err) {
+    void cancelDirectStoreInit();
+    console.error('[imp/shell_boot] failed to import Workbench boot module:', bootUrl, err);
     failCard('Unable to load Impromptu offline. Reconnect and retry.', 'import_failed');
   }
 };
 
 if (typeof document !== 'undefined') {
-  void boot();
+  void bootStaticShell();
 }

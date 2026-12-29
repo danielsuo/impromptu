@@ -1709,6 +1709,12 @@ pub async fn try_run_store_cli_from_env() -> Option<Result<(), String>> {
             }
             Some(run_store_server_with_opts(args.as_cli_opts(&cli.opts)).await)
         }
+        EngineCommand::Scope(args) => {
+            if cli.resume.is_some() && cli.opts.fork.is_some() {
+                return Some(Err("--resume and --fork are mutually exclusive".into()));
+            }
+            Some(crate::cli::scope::run_scope_command(args, &cli.opts).await)
+        }
         _ => None,
     }
 }

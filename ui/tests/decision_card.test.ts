@@ -19,10 +19,12 @@ import {
   ImpDecisionCard,
   buildAnsweredPingAction,
   buildCanonicalDecisionAction,
+  buildCanonicalDecisionRespondCommit,
   buildDecisionSnoozePresets,
   defineDecisionCard,
   isDuplicateDecisionText,
   normalizeDecisionText,
+  parseCanonicalDecisionRespondPath,
   renderAnsweredDecisionStrip,
   renderCanonicalDecisionCard,
   renderDecisionPacket,
@@ -754,5 +756,242 @@ describe('@imp/components/decision_card S3 canonical DecisionCard, Answered stri
     const soloPing = buildAnsweredPingAction({ ...items[1]!, links: { thread_id: 'th-9', inbox_id: 'inb-a2' } });
     assert.equal(soloPing.path, '/api/reply');
     assert.equal(soloPing.resolves, false);
+  });
+
+  it('parses canonical decision respond paths without new retired-v1 literals and builds exact decision:v1 commits', () => {
+    assert.equal(parseCanonicalDecisionRespondPath('/api/inbox/inb-dec-42/respond'), 'inb-dec-42');
+    assert.equal(parseCanonicalDecisionRespondPath('/api/inbox/inbox%3Adec%2F1/respond'), 'inbox:dec/1');
+    assert.equal(parseCanonicalDecisionRespondPath('/api/inbox/inb-dec-42/respond?store_id=s1'), 'inb-dec-42');
+    assert.equal(parseCanonicalDecisionRespondPath('/api/inbox/inb-dec-42/approve'), null);
+    assert.equal(parseCanonicalDecisionRespondPath('/api/inbox//respond'), null);
+    assert.equal(parseCanonicalDecisionRespondPath('/api/inbox/a/b/respond'), null);
+    assert.equal(parseCanonicalDecisionRespondPath('/api/tasks/t-1/respond'), null);
+
+    const bigTech = 'x'.repeat(20_000);
+    const baseNode = (over: Partial<{
+      id: string;
+      owner: string;
+      tags: string[];
+      version: number;
+      body: Record<string, unknown>;
+    }> = {}) => ({
+      id: 'inbox_decision_7',
+      owner: 'agent:lead',
+      tags: ['inbox', 'status:pending', 'attention:decision', 'decision:v1', 'waiting:human:alice', 'channel:ops'],
+      version: 4,
+      body: {
+        inbox_kind: 'decision_request',
+        status: 'pending',
+        attention_reason: 'decision',
+        blocked_kind: 'decision_request',
+        decision_status: 'open',
+        requested_by: 'agent:lead',
+        title: 'Choose rollout strategy',
+        prompt: 'Choose rollout strategy',
+        context: 'Canary vs immediate cutover.',
+        decision_packet: {
+          headline: 'Choose rollout strategy',
+          context: 'Canary vs immediate cutover.',
+          technical_details: bigTech,
+          options: [
+            { id: 'opt-a', label: 'Canary first', door: 'two_way' },
+            { id: 'opt-b', label: 'Immediate cutover', door: 'one_way' },
+          ],
+          recommended_option_id: 'opt-a',
+        },
+        ...(over.body ?? {}),
+      },
+      ...(over.id !== undefined ? { id: over.id } : {}),
+      ...(over.owner !== undefined ? { owner: over.owner } : {}),
+      ...(over.tags !== undefined ? { tags: over.tags } : {}),
+      ...(over.version !== undefined ? { version: over.version } : {}),
+    });
+
+    // 1. decide (option_id + note): status='responded', strips attention:*, preserves owner/waiting/channel & >16 KiB technical_details, emits decision.answered + decision.resolved.
+    const rOpt = buildCanonicalDecisionRespondCommit(
+      baseNode(),
+      { action: 'decide', option_id: 'opt-a', note: 'Start at 5%', expected_version: 4, client_op_id: 'op-1' },
+      'human:alice',
+      1_700_000_001_000,
+    );
+    assert.equal(rOpt.ok, true);
+    if (!rOpt.ok) return;
+    assert.equal(rOpt.decisionStatus, 'answered');
+    assert.equal(rOpt.inboxStatus, 'responded');
+    assert.equal(rOpt.changed, true);
+    assert.deepEqual(rOpt.preconditions, [{ NodeVersion: { id: 'inbox_decision_7', expected: 4 } }]);
+    assert.equal(rOpt.ops.length, 3);
+    const putOpt = rOpt.ops[0]!['PutNode'] as { id: string; owner: string; tags: string[]; body: Record<string, unknown> };
+    assert.equal(putOpt.id, 'inbox_decision_7');
+    assert.equal(putOpt.owner, 'agent:lead');
+    assert.ok(putOpt.tags.includes('inbox'));
+    assert.ok(putOpt.tags.includes('decision:v1'));
+    assert.ok(putOpt.tags.includes('status:responded'));
+    assert.ok(putOpt.tags.includes('waiting:human:alice'));
+    assert.ok(putOpt.tags.includes('channel:ops'));
+    assert.equal(putOpt.tags.some((t) => t === 'status:pending' || t.startsWith('attention:')), false);
+    assert.equal(putOpt.body['status'], 'responded');
+    assert.equal(putOpt.body['decision_status'], 'answered');
+    assert.equal(putOpt.body['chosen_option_id'], 'opt-a');
+    assert.equal(putOpt.body['answer_text'], 'Start at 5%');
+    assert.equal(putOpt.body['answered_by'], 'human:alice');
+    assert.equal(putOpt.body['answered_at_ms'], 1_700_000_001_000);
+    assert.equal(putOpt.body['answer'], 'Canary first');
+    assert.deepEqual(putOpt.body['response'], {
+      option_id: 'opt-a',
+      label: 'Canary first',
+      value: 'opt-a',
+      text: 'Canary first',
+      note: 'Start at 5%',
+    });
+    assert.equal(putOpt.body['resolved_by'], 'human:alice');
+    assert.equal(putOpt.body['resolved_at'], 1_700_000_001_000);
+    assert.equal((putOpt.body['decision_packet'] as Record<string, unknown>)['technical_details'], bigTech);
+    assert.equal(Object.hasOwn(putOpt.body, 'action'), false);
+    assert.equal(Object.hasOwn(putOpt.body, 'expected_version'), false);
+    assert.equal(Object.hasOwn(putOpt.body, 'client_op_id'), false);
+
+    const evAns = rOpt.ops[1]!['EmitEvent'] as { kind: string; actor: string; target: string; payload: Record<string, unknown> };
+    const evRes = rOpt.ops[2]!['EmitEvent'] as { kind: string; actor: string; target: string; payload: Record<string, unknown> };
+    assert.equal(evAns.kind, 'decision.answered');
+    assert.equal(evAns.actor, 'human:alice');
+    assert.equal(evAns.target, 'inbox_decision_7');
+    assert.equal(evAns.payload['prev_decision_status'], 'open');
+    assert.equal(evAns.payload['decision_status'], 'answered');
+    assert.equal(evAns.payload['status'], 'responded');
+    assert.equal(evAns.payload['chosen_option_id'], 'opt-a');
+    assert.equal(evAns.payload['answer_text'], 'Start at 5%');
+    assert.deepEqual(evAns.payload['handles'], ['node:inbox_decision_7', 'agent:lead']);
+
+    assert.equal(evRes.kind, 'decision.resolved');
+    assert.equal(evRes.payload['status'], 'responded');
+    assert.equal(evRes.payload['decision_status'], 'answered');
+    assert.equal(evRes.payload['cancelled'], false);
+    assert.equal(evRes.payload['answer'], 'Canary first');
+    assert.deepEqual(evRes.payload['response'], putOpt.body['response']);
+    assert.deepEqual(evRes.payload['handles'], ['node:inbox_decision_7', 'agent:lead']);
+
+    // 2. ask_question -> clarifying -> ask_question -> other_direction (clears chosen_option_id & handles dedupe).
+    const rAsk1 = buildCanonicalDecisionRespondCommit(
+      baseNode({ body: { requested_by: 'node:inbox_decision_7' } }),
+      { action: 'ask_question', question: '  What is the rollback time?  ', question_message_id: 'qmsg-1' },
+      'alice',
+      1_700_000_002_000,
+    );
+    assert.equal(rAsk1.ok, true);
+    if (!rAsk1.ok) return;
+    assert.equal(rAsk1.decisionStatus, 'clarifying');
+    assert.equal(rAsk1.inboxStatus, 'pending');
+    assert.equal(rAsk1.ops.length, 2);
+    const putAsk1 = rAsk1.ops[0]!['PutNode'] as { tags: string[]; body: Record<string, unknown> };
+    assert.ok(putAsk1.tags.includes('status:pending'));
+    assert.ok(putAsk1.tags.includes('attention:decision'));
+    assert.ok(putAsk1.tags.includes('waiting:human:alice'));
+    assert.equal(putAsk1.body['status'], 'pending');
+    assert.equal(putAsk1.body['decision_status'], 'clarifying');
+    assert.deepEqual(putAsk1.body['clarifications'], [{
+      question: 'What is the rollback time?',
+      asked_by: 'human:alice',
+      asked_at_ms: 1_700_000_002_000,
+      question_message_id: 'qmsg-1',
+    }]);
+    const evClar = rAsk1.ops[1]!['EmitEvent'] as { kind: string; payload: Record<string, unknown> };
+    assert.equal(evClar.kind, 'decision.clarifying');
+    assert.deepEqual(evClar.payload['handles'], ['node:inbox_decision_7']);
+
+    // Idempotent replay on matching question_message_id returns changed=false with zero ops.
+    const rAskDup = buildCanonicalDecisionRespondCommit(
+      { ...baseNode(), tags: putAsk1.tags, body: putAsk1.body, version: 5 },
+      { action: 'ask_question', question: 'Duplicate?', message_id: 'qmsg-1' },
+      'human:alice',
+      1_700_000_002_500,
+    );
+    assert.equal(rAskDup.ok, true);
+    if (rAskDup.ok) {
+      assert.equal(rAskDup.changed, false);
+      assert.equal(rAskDup.ops.length, 0);
+    }
+
+    // Second clarifying question allowed (clarifying -> clarifying), then clarifying -> answered with other_direction clearing chosen_option_id.
+    const rAsk2 = buildCanonicalDecisionRespondCommit(
+      { ...baseNode(), tags: putAsk1.tags, body: putAsk1.body, version: 5 },
+      { action: 'ask_question', question: 'Any DB schema change?' },
+      'human:alice',
+      1_700_000_003_000,
+    );
+    assert.equal(rAsk2.ok, true);
+    if (!rAsk2.ok) return;
+    const putAsk2 = rAsk2.ops[0]!['PutNode'] as { tags: string[]; body: Record<string, unknown> };
+    assert.equal((putAsk2.body['clarifications'] as unknown[]).length, 2);
+
+    const rOther = buildCanonicalDecisionRespondCommit(
+      { ...baseNode(), tags: putAsk2.tags, body: { ...putAsk2.body, chosen_option_id: 'opt-a' }, version: 6 },
+      { action: 'decide', other_direction: '  Freeze rollout until Monday  ' },
+      'human:alice',
+      1_700_000_004_000,
+    );
+    assert.equal(rOther.ok, true);
+    if (!rOther.ok) return;
+    const putOther = rOther.ops[0]!['PutNode'] as { body: Record<string, unknown> };
+    assert.equal(Object.hasOwn(putOther.body, 'chosen_option_id'), false);
+    assert.equal(putOther.body['answer_text'], 'Freeze rollout until Monday');
+    assert.equal(putOther.body['answer'], 'Freeze rollout until Monday');
+    assert.deepEqual(putOther.body['response'], {
+      other_direction: 'Freeze rollout until Monday',
+      text: 'Freeze rollout until Monday',
+      value: 'Freeze rollout until Monday',
+    });
+
+    // 3. Fail-closed errors: missing/deleted (404), CAS mismatch (409), invalid transition (409), unknown option/blank text/quorum/command_id/computer-approval/truncated (400/409).
+    const rMissing = buildCanonicalDecisionRespondCommit(null, { action: 'decide', option_id: 'opt-a' }, 'human:alice', 1000);
+    assert.deepEqual(rMissing.ok ? null : rMissing.status, 404);
+
+    const rDeleted = buildCanonicalDecisionRespondCommit({ ...baseNode(), deleted: true }, { action: 'decide', option_id: 'opt-a' }, 'human:alice', 1000);
+    assert.deepEqual(rDeleted.ok ? null : rDeleted.status, 404);
+
+    const rCas = buildCanonicalDecisionRespondCommit(baseNode(), { action: 'decide', option_id: 'opt-a', expected_version: 99 }, 'human:alice', 1000);
+    assert.equal(rCas.ok, false);
+    if (!rCas.ok) { assert.equal(rCas.status, 409); assert.equal(rCas.code, 'E_CAS_CONFLICT'); }
+
+    const rTrunc = buildCanonicalDecisionRespondCommit(baseNode({ body: { body_truncated: true } }), { action: 'decide', option_id: 'opt-a' }, 'human:alice', 1000);
+    assert.equal(rTrunc.ok, false);
+    if (!rTrunc.ok) { assert.equal(rTrunc.status, 409); assert.equal(rTrunc.code, 'E_BODY_TRUNCATED'); }
+
+    const rAlready = buildCanonicalDecisionRespondCommit(
+      baseNode({ tags: ['inbox', 'status:responded', 'decision:v1'], body: { status: 'responded', decision_status: 'answered' } }),
+      { action: 'decide', option_id: 'opt-a' },
+      'human:alice',
+      1000,
+    );
+    assert.equal(rAlready.ok, false);
+    if (!rAlready.ok) assert.equal(rAlready.status, 409);
+
+    const rBadOpt = buildCanonicalDecisionRespondCommit(baseNode(), { action: 'decide', option_id: 'opt-missing' }, 'human:alice', 1000);
+    assert.equal(rBadOpt.ok, false);
+    if (!rBadOpt.ok) assert.equal(rBadOpt.status, 400);
+
+    const rBlankOther = buildCanonicalDecisionRespondCommit(baseNode(), { action: 'decide', other_direction: '   ' }, 'human:alice', 1000);
+    assert.equal(rBlankOther.ok, false);
+    if (!rBlankOther.ok) assert.equal(rBlankOther.status, 400);
+
+    const rBlankQ = buildCanonicalDecisionRespondCommit(baseNode(), { action: 'ask_question', question: '  ' }, 'human:alice', 1000);
+    assert.equal(rBlankQ.ok, false);
+    if (!rBlankQ.ok) assert.equal(rBlankQ.status, 400);
+
+    const rCmdId = buildCanonicalDecisionRespondCommit(baseNode({ body: { command_id: 'cmd-1' } }), { action: 'decide', option_id: 'opt-a' }, 'human:alice', 1000);
+    assert.equal(rCmdId.ok, false);
+    if (!rCmdId.ok) assert.equal(rCmdId.status, 400);
+
+    const rQuorum = buildCanonicalDecisionRespondCommit(baseNode({ body: { approval_policy: { rule: 'quorum', quorum_count: 2 } } }), { action: 'decide', option_id: 'opt-a' }, 'human:alice', 1000);
+    assert.equal(rQuorum.ok, false);
+    if (!rQuorum.ok) assert.equal(rQuorum.status, 400);
+
+    const rReqApp = buildCanonicalDecisionRespondCommit(baseNode({ body: { required_approvals: 2 } }), { action: 'decide', option_id: 'opt-a' }, 'human:alice', 1000);
+    assert.equal(rReqApp.ok, false);
+    if (!rReqApp.ok) assert.equal(rReqApp.status, 400);
+
+    const rCu = buildCanonicalDecisionRespondCommit(baseNode({ body: { metadata: { trigger: 'host_session_open' } } }), { action: 'decide', option_id: 'opt-a' }, 'human:alice', 1000);
+    assert.equal(rCu.ok, false);
+    if (!rCu.ok) assert.equal(rCu.status, 400);
   });
 });
