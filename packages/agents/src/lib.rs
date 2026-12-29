@@ -10,6 +10,7 @@ pub mod config;
 pub mod coordinator;
 pub mod hook_bridge;
 pub mod inbox_broker;
+mod inbox_decision;
 pub mod maintenance_drain;
 pub mod mcp_bridge;
 pub mod queued_inputs;

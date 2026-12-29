@@ -44,6 +44,10 @@ name = "maintenance_drain_test"
 path = "tests/maintenance_drain_test.rs"
 
 [[test]]
+name = "decision_broker_test"
+path = "tests/decision_broker_test.rs"
+
+[[test]]
 name = "oop_bridge_test"
 path = "tests/oop_bridge_test.rs"
 
@@ -62,7 +66,10 @@ tokio-util.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
+impromptu_acp.workspace = true
+impromptu_services.workspace = true
 impromptu_store.workspace = true
+impromptu_swarm = { workspace = true, features = ["store"] }
 reqwest.workspace = true
 tempfile.workspace = true
 

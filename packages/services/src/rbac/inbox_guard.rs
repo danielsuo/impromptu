@@ -26,7 +26,7 @@ use crate::elevations::{tenancy_has_human_member_or_above, REVOKED_PRINCIPAL_TAG
 use crate::inbox::{
     parse_review_verdict, validate_decision_answer, CollectedHumanTargets, InboxItemKind,
     InboxItemStatus, InboxNode, DECISION_RESOLVED_EVENT, EDGE_KIND_AWAITS_READ, INBOX_KIND_DIGEST,
-    INBOX_NODE_KIND, TOOL_ACCESS_RESOLVED_EVENT,
+    INBOX_KIND_TOOL_ACCESS_REQUEST, INBOX_NODE_KIND, TOOL_ACCESS_RESOLVED_EVENT,
 };
 use crate::input_bridge::INPUT_RESPONDED_EVENT;
 
@@ -85,6 +85,7 @@ const INBOX_TOUCH_EXTRA_FIELDS: &[&str] = &[
     "decision",
     "approval",
     "inbox_kind",
+    "blocked_kind",
     "kind",
     "overridden_target",
     "metadata",
@@ -605,6 +606,14 @@ pub(crate) async fn read_state_node(
     Ok((!n.deleted).then_some(n))
 }
 
+fn is_tool_access_decision(inbox: &InboxNode) -> bool {
+    inbox.inbox_kind == InboxItemKind::DecisionRequest
+        && inbox
+            .blocked_kind
+            .trim()
+            .eq_ignore_ascii_case(INBOX_KIND_TOOL_ACCESS_REQUEST)
+}
+
 fn is_computer_approval_decision(kind: InboxItemKind, body: &Value) -> bool {
     kind == InboxItemKind::DecisionRequest
         && (is_computer_approval_inbox_body(body)
@@ -891,6 +900,9 @@ async fn validate_new_inbox_node(req: NewInboxNodeReq<'_>) -> Result<(), CommitE
                 check_tool_access_approver_state(syn, caller, auth, ops, state).await?;
             }
             InboxItemKind::DecisionRequest => {
+                if is_tool_access_decision(&inbox) {
+                    check_tool_access_approver_state(syn, caller, auth, ops, state).await?;
+                }
                 decision_quorum = check_decision_caller_state(DecisionCallerCheck {
                     nid: display_id,
                     node: syn,
@@ -1245,8 +1257,11 @@ pub(crate) async fn validate_inbox_commit_ops(
             && non_null_field(&prev.body, "metadata") != non_null_field(next_body, "metadata");
         let req_approvals_changed =
             prev.body.get("required_approvals") != next_body.get("required_approvals");
+        let ta_blocked_changed =
+            is_tool_access_decision(&prev_inbox) != is_tool_access_decision(&next_inbox);
         let other_prompt_changed = next_inbox.inbox_kind != prev_inbox.inbox_kind
             || cu_meta_changed
+            || ta_blocked_changed
             || INBOX_PROMPT_FIELDS
                 .iter()
                 .filter(|&&k| k != "required_approvals")
@@ -1302,6 +1317,9 @@ pub(crate) async fn validate_inbox_commit_ops(
             }
             InboxItemKind::DecisionRequest => {
                 check_inbox_target_state(prev, caller, auth, ot, state).await?;
+                if is_tool_access_decision(&prev_inbox) {
+                    check_tool_access_approver_state(prev, caller, auth, ops, state).await?;
+                }
                 decision_quorum = check_decision_caller_state(DecisionCallerCheck {
                     nid,
                     node: prev,
@@ -2715,6 +2733,9 @@ async fn validate_inbox_resolution_events(
                 check_tool_access_approver_state(prev, caller, auth, ops, state).await?;
             } else {
                 check_inbox_target_state(prev, caller, auth, ot, state).await?;
+                if klc == DECISION_RESOLVED_EVENT && is_tool_access_decision(&prev_inbox) {
+                    check_tool_access_approver_state(prev, caller, auth, ops, state).await?;
+                }
             }
             if !prev_inbox.status.is_pending() {
                 return Err(CommitError::Validation(format!(
@@ -3073,5 +3094,149 @@ mod tests {
         // Single unnormalized matching approval_vote + verdict:approve tag is accepted.
         override_tags(vec![" APPROVAL_VOTE ", " VERDICT:APPROVE "]);
         assert_eq!(run().unwrap(), (vec![voter.to_string()], Vec::new()));
+    }
+
+    #[test]
+    fn tool_access_blocked_decision_request_enforces_approver_and_immutability() {
+        use crate::decision::{decide_decision_node, DecisionChoice, DecisionMutationOpts};
+        use crate::inbox::{
+            register_inbox_graph_schemas, InboxResponderScope, InboxResponseValidator,
+        };
+        use impromptu_core::state::{Caller, Precondition, StoreBackendExt};
+
+        let tenancy = TenancyMode::multi_user(
+            ["human:alice"],
+            BTreeMap::from([
+                ("human:bob".into(), PrincipalRole::Admin),
+                ("human:carol".into(), PrincipalRole::Member),
+            ]),
+        );
+        let store = in_memory_store();
+        store
+            .register_graph_schemas(register_inbox_graph_schemas)
+            .unwrap();
+        store
+            .register_commit_validator(Arc::new(InboxResponseValidator::new(Some(tenancy.clone()))))
+            .unwrap();
+        let backend = store.as_hooked_backend();
+        let agent = Caller::agent("agents").unwrap();
+        let opts = DecisionMutationOpts {
+            scope: InboxResponderScope {
+                tenancy: Some(&tenancy),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let carol = Caller::human("carol").unwrap();
+        let bob = Caller::human("bob").unwrap();
+
+        // Cover both `inbox-*` and non-`inbox*` IDs so `PatchNode` on `blocked_kind` alone cannot
+        // bypass `touches_inbox_body`.
+        assert!(!looks_inbox_id("dec-perm-1"));
+        for nid in ["inbox-asess-1-perm-1", "dec-perm-1"] {
+            backend
+                .commit_as(
+                    &agent,
+                    &[Precondition::NodeVersion {
+                        id: nid.into(),
+                        expected: 0,
+                    }],
+                    &[CommitOp::PutNode {
+                        id: Some(nid.into()),
+                        owner: agent.principal.clone(),
+                        tags: vec![
+                            "inbox".into(),
+                            "decision:v1".into(),
+                            "status:pending".into(),
+                            "attention:decision".into(),
+                        ],
+                        body: json!({
+                            "inbox_kind": "decision_request",
+                            "blocked_kind": "tool_access_request",
+                            "status": "pending",
+                            "attention_reason": "decision",
+                            "decision_kind": "approval",
+                            "decision_status": "open",
+                            "principal": "agent:agents",
+                            "requested_by": "agent:agents",
+                            "decision_packet": {
+                                "headline": "Run shell command?",
+                                "context": "Agent requested permission to run 'ls'.",
+                                "options": [
+                                    { "id": "allow_once", "label": "Allow once", "door": "one_way" },
+                                    { "id": "deny", "label": "Deny", "door": "two_way" }
+                                ]
+                            }
+                        }),
+                    }],
+                )
+                .expect("open permission-backed decision:v1");
+
+            // Member cannot approve a team permission-backed decision_request.
+            let member_err = decide_decision_node(
+                backend.as_ref(),
+                &carol,
+                nid,
+                DecisionChoice::Option {
+                    option_id: "allow_once".into(),
+                    note: None,
+                },
+                opts,
+            )
+            .expect_err("member must not approve tool_access_request-backed decision");
+            assert!(
+                member_err.contains("Owner or Admin"),
+                "unexpected error for {nid}: {member_err}"
+            );
+
+            // Neither requester agent, Member, nor Admin may downgrade or clear `blocked_kind`.
+            for caller in [&agent, &carol, &bob] {
+                for next_bk in [json!("decision_request"), json!(null), json!("   ")] {
+                    let patch_err = backend
+                        .commit_as(
+                            caller,
+                            &[Precondition::NodeVersion {
+                                id: nid.into(),
+                                expected: 1,
+                            }],
+                            &[CommitOp::PatchNode {
+                                id: nid.into(),
+                                actor: caller.principal.clone(),
+                                patch: json!({ "blocked_kind": next_bk }),
+                            }],
+                        )
+                        .expect_err("blocked_kind downgrade must be rejected");
+                    assert!(!patch_err.to_string().is_empty());
+                }
+            }
+
+            // Member remains blocked after rejected downgrade attempts.
+            assert!(decide_decision_node(
+                backend.as_ref(),
+                &carol,
+                nid,
+                DecisionChoice::Option {
+                    option_id: "allow_once".into(),
+                    note: None,
+                },
+                opts,
+            )
+            .is_err());
+
+            // Admin may approve cleanly.
+            let answered = decide_decision_node(
+                backend.as_ref(),
+                &bob,
+                nid,
+                DecisionChoice::Option {
+                    option_id: "allow_once".into(),
+                    note: None,
+                },
+                opts,
+            )
+            .expect("admin may approve tool_access_request-backed decision");
+            assert_eq!(answered.body["decision_status"], "answered");
+            assert_eq!(answered.body["blocked_kind"], "tool_access_request");
+        }
     }
 }

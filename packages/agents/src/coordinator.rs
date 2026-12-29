@@ -2038,10 +2038,16 @@ impl AgentCoordinator {
                     turn_id: tid.clone(),
                 };
                 let pending = self.inner.inbox.open(ctx, req, cancel)?;
+                let inbox_node_id = pending.info().inbox_node_id.clone();
                 let (weak, s) = (Arc::downgrade(&self.inner), sid.to_string());
                 let handle = tokio::runtime::Handle::current();
                 handle.spawn(async move {
                     let d = pending.wait().await;
+                    let is_close = matches!(
+                        d.verdict,
+                        crate::wire::InteractionVerdict::Cancel
+                            | crate::wire::InteractionVerdict::Timeout
+                    );
                     if let Some(coord) = AgentCoordinator::from_weak(&weak) {
                         let _ = coord
                             .store_op(move |c| {
@@ -2050,7 +2056,13 @@ impl AgentCoordinator {
                             })
                             .await;
                     }
-                    let _ = rt.reply_interaction(&rsid, d).await;
+                    if rt.reply_interaction(&rsid, d).await.is_ok() && !is_close {
+                        if let Some(coord) = AgentCoordinator::from_weak(&weak) {
+                            let _ = coord
+                                .store_op(move |c| c.inner.inbox.mark_applied(&inbox_node_id))
+                                .await;
+                        }
+                    }
                 });
             }
         }

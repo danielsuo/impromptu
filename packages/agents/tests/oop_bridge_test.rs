@@ -405,6 +405,11 @@ async fn exercise_full_bridge_lifecycle() {
     assert_eq!(
         manifest.capabilities.emit_allow,
         vec![
+            "decision.answered".to_string(),
+            "decision.applied".to_string(),
+            "decision.closed".to_string(),
+            "decision.requested".to_string(),
+            "decision.resolved".to_string(),
             "message".to_string(),
             "task.created".to_string(),
             "task.updated".to_string(),

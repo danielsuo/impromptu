@@ -1604,12 +1604,15 @@ pub enum RequestPermissionOutcome {
 #[serde(rename_all = "camelCase")]
 pub struct RequestPermissionResponse {
     pub outcome: RequestPermissionOutcome,
+    #[serde(default, rename = "_meta", skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
 }
 
 impl RequestPermissionResponse {
     pub const fn cancelled() -> Self {
         Self {
             outcome: RequestPermissionOutcome::Cancelled,
+            meta: None,
         }
     }
 }
@@ -1717,6 +1720,28 @@ pub fn select_permission_outcome(
     }
 }
 
+fn decision_reason_meta(decision: &InteractionDecision) -> Option<Value> {
+    let reason = decision
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some(json!({ "reason": redact_secrets(reason) }))
+}
+
+/// Builds the full ACP [`RequestPermissionResponse`] for a host [`InteractionDecision`],
+/// forwarding non-empty user guidance/notes (redacted) via ACP's optional `_meta.reason`
+/// extension while omitting `_meta` when no reason is present.
+pub fn permission_decision_to_response(
+    options: &[PermissionOption],
+    decision: &InteractionDecision,
+) -> RequestPermissionResponse {
+    RequestPermissionResponse {
+        outcome: select_permission_outcome(options, decision),
+        meta: decision_reason_meta(decision),
+    }
+}
+
 /// Maps an ACP `elicitation/create` call into [`InteractionRequest`].
 pub fn elicitation_request_to_interaction(
     interaction_id: String,
@@ -1765,22 +1790,30 @@ pub fn elicitation_request_to_interaction(
 }
 
 pub fn elicitation_decision_to_response(decision: &InteractionDecision) -> Value {
+    let mut obj = Map::new();
     match decision.verdict {
         InteractionVerdict::Accept
         | InteractionVerdict::AllowOnce
         | InteractionVerdict::AlwaysAllow => {
-            let mut obj = Map::new();
             obj.insert("action".into(), Value::String("accept".into()));
             if let Some(content) = &decision.content {
                 obj.insert("content".into(), content.clone());
             }
-            Value::Object(obj)
+            if let Some(meta) = decision_reason_meta(decision) {
+                obj.insert("_meta".into(), meta);
+            }
         }
-        InteractionVerdict::Decline | InteractionVerdict::Deny => json!({ "action": "decline" }),
+        InteractionVerdict::Decline | InteractionVerdict::Deny => {
+            obj.insert("action".into(), Value::String("decline".into()));
+            if let Some(meta) = decision_reason_meta(decision) {
+                obj.insert("_meta".into(), meta);
+            }
+        }
         InteractionVerdict::Cancel | InteractionVerdict::Timeout | InteractionVerdict::Answer => {
-            json!({ "action": "cancel" })
+            obj.insert("action".into(), Value::String("cancel".into()));
         }
     }
+    Value::Object(obj)
 }
 
 // ---------------------------------------------------------------------------
@@ -2014,4 +2047,65 @@ fn map_compaction_update(update: &Value) -> Option<AgentEvent> {
         blocked: false,
         detail,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permission_and_elicitation_responses_forward_redacted_reason_meta() {
+        let secret = format!("{}{}", "sk-", "ant-api03-fixture0123456789abcdefghij");
+        let options = vec![
+            PermissionOption {
+                option_id: "allow".into(),
+                name: "Allow once".into(),
+                kind: PermissionOptionKind::AllowOnce,
+            },
+            PermissionOption {
+                option_id: "reject".into(),
+                name: "Reject".into(),
+                kind: PermissionOptionKind::RejectOnce,
+            },
+        ];
+
+        let plain = permission_decision_to_response(&options, &InteractionDecision::allow_once("i1"));
+        assert_eq!(
+            serde_json::to_value(&plain).unwrap(),
+            json!({ "outcome": { "outcome": "selected", "optionId": "allow" } })
+        );
+
+        let deny = InteractionDecision::deny("i2", format!("  use staging instead of {secret}  "));
+        let deny_val = serde_json::to_value(permission_decision_to_response(&options, &deny)).unwrap();
+        assert_eq!(deny_val["outcome"], json!({ "outcome": "selected", "optionId": "reject" }));
+        let reason = deny_val["_meta"]["reason"].as_str().unwrap();
+        assert!(reason.starts_with("use staging instead of "));
+        assert!(!reason.contains(&secret));
+
+        let blank_decline = elicitation_decision_to_response(&InteractionDecision::decline(
+            "i3",
+            Some("   ".into()),
+        ));
+        assert_eq!(blank_decline, json!({ "action": "decline" }));
+
+        let guided_decline = elicitation_decision_to_response(&InteractionDecision::decline(
+            "i4",
+            Some(format!("skip and drop {secret}")),
+        ));
+        assert_eq!(guided_decline["action"], "decline");
+        let el_reason = guided_decline["_meta"]["reason"].as_str().unwrap();
+        assert!(el_reason.starts_with("skip and drop "));
+        assert!(!el_reason.contains(&secret));
+
+        let mut accept = InteractionDecision::accept("i5", Some(json!({ "q1": "a" })));
+        accept.reason = Some("prefer minimal".into());
+        assert_eq!(
+            elicitation_decision_to_response(&accept),
+            json!({
+                "action": "accept",
+                "content": { "q1": "a" },
+                "_meta": { "reason": "prefer minimal" }
+            })
+        );
+    }
 }

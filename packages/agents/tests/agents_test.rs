@@ -24,8 +24,9 @@ use impromptu_agents::{
     AgentRegistry, AgentRuntime, Agents, AgentsConfigSet, CreateSessionRequest, ForkSessionRequest,
     IngestOutcome, InteractionContext, InteractionResolveParams, PendingInteractionInfo,
     PolicyEvaluation, ResumeSessionRequest, SessionGetParams, TapeReadParams, UsageBridge,
-    AGENTS_PLUGIN_TOML, EDGE_DERIVED_FROM, EDGE_KIND_INBOX_RELATES_TO, EDGE_RELATES_TO,
-    EDGE_WORKING_ON, INBOX_KIND_INPUT_REQUEST, INBOX_KIND_TOOL_ACCESS_REQUEST,
+    AGENTS_PLUGIN_TOML, DECISION_NODE_TAG, EDGE_DERIVED_FROM, EDGE_KIND_INBOX_RELATES_TO,
+    EDGE_RELATES_TO, EDGE_WORKING_ON, INBOX_KIND_DECISION_REQUEST, INBOX_KIND_INPUT_REQUEST,
+    INBOX_KIND_TOOL_ACCESS_REQUEST,
     METHOD_AGENTS_INTERACTION_RESOLVE, METHOD_AGENTS_PROFILES_LIST, METHOD_AGENTS_RUNTIMES_LIST,
     METHOD_AGENTS_SESSIONS_LIST, METHOD_AGENTS_SESSION_GET, METHOD_AGENTS_TAPE_READ,
     METHOD_AGENTS_USAGE_SNAPSHOT, METHOD_AGENTS_WIRE_SCHEMAS, PLUGIN_NAME,
@@ -1103,7 +1104,7 @@ async fn inbox_broker_policy_cancel_disconnect_timeout_and_elicitation() {
         .await
         .unwrap();
     let pending = wait_until_pending(&coord, &s_cancel.session_id).await;
-    assert_eq!(pending.inbox_kind, INBOX_KIND_TOOL_ACCESS_REQUEST);
+    assert_eq!(pending.inbox_kind, INBOX_KIND_DECISION_REQUEST);
     assert_eq!(
         coord
             .get_session(&s_cancel.session_id)
@@ -1126,10 +1127,13 @@ async fn inbox_broker_policy_cancel_disconnect_timeout_and_elicitation() {
         !inbox_json.contains(secret),
         "secret leaked into inbox node"
     );
+    assert_eq!(inbox_node.body["inbox_kind"], INBOX_KIND_DECISION_REQUEST);
     assert_eq!(
-        inbox_node.body["inbox_kind"],
+        inbox_node.body["blocked_kind"],
         INBOX_KIND_TOOL_ACCESS_REQUEST
     );
+    assert_eq!(inbox_node.body["decision_status"], "open");
+    assert!(inbox_node.has_tag(DECISION_NODE_TAG));
     assert_eq!(inbox_node.body["attention_reason"], "decision");
     assert!(inbox_node.has_tag("status:pending"));
     assert!(inbox_node.has_tag("attention:decision"));
@@ -1210,7 +1214,15 @@ async fn inbox_broker_policy_cancel_disconnect_timeout_and_elicitation() {
         .await
         .unwrap();
     let crash_pending = wait_until_pending(&coord, &s_crash.session_id).await;
-    assert_eq!(crash_pending.inbox_kind, INBOX_KIND_INPUT_REQUEST);
+    assert_eq!(crash_pending.inbox_kind, INBOX_KIND_DECISION_REQUEST);
+    assert_eq!(
+        store
+            .node_get(&crash_pending.inbox_node_id)
+            .unwrap()
+            .unwrap()
+            .body["blocked_kind"],
+        INBOX_KIND_INPUT_REQUEST
+    );
     // Reject invalid question option fail-closed.
     assert!(coord
         .resolve_interaction(
@@ -1281,7 +1293,9 @@ async fn inbox_broker_policy_cancel_disconnect_timeout_and_elicitation() {
         .node_get(&format!("inbox-{}-ix-to", s_to.session_id))
         .unwrap()
         .unwrap();
-    assert_eq!(to_inbox.body["status"], "expired");
+    assert_eq!(to_inbox.body["status"], "cancelled");
+    assert_eq!(to_inbox.body["decision_status"], "cancelled");
+    assert_eq!(to_inbox.body["close_reason"], "timed out after 25ms");
 
     // (d) Direct policy + scoped AlwaysAllow + MCP Elicitation schema check + external Store wakeup.
     let broker = coord.inbox_broker();
@@ -4664,7 +4678,11 @@ async fn cancel_turn_waits_for_in_flight_finish_pending_and_deferred_resolve_fai
                 op,
                 CommitOp::PutNode { id: Some(id), body, .. }
                     if id == &target_fp_inbox_id
-                        && body.get("status").and_then(|v| v.as_str()) == Some("expired")
+                        && body.get("status").and_then(|v| v.as_str()) == Some("cancelled")
+                        && body
+                            .get("close_reason")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|r| r.starts_with("timed out after "))
             )
         });
         if is_expire_commit {
@@ -4723,8 +4741,12 @@ async fn cancel_turn_waits_for_in_flight_finish_pending_and_deferred_resolve_fai
     assert_eq!(after_fp_cancel.status, SessionStatus::Interrupted);
     assert_eq!(coord.inbox_broker().pending_count(), 0);
     let dismissed_fp = store.node_get(&fp_inbox_id).unwrap().unwrap();
-    assert_eq!(dismissed_fp.body["status"], "expired");
-    assert!(dismissed_fp.has_tag("status:expired"));
+    assert_eq!(dismissed_fp.body["status"], "cancelled");
+    assert_eq!(dismissed_fp.body["decision_status"], "cancelled");
+    assert!(dismissed_fp.body["close_reason"]
+        .as_str()
+        .is_some_and(|r| r.starts_with("timed out after ")));
+    assert!(dismissed_fp.has_tag("status:cancelled"));
     assert!(!dismissed_fp.tags.iter().any(|t| t.starts_with("attention:")));
     assert_eq!(
         handle_fp.wait().await.unwrap().status,
@@ -4879,7 +4901,7 @@ async fn cancel_turn_waits_for_in_flight_finish_pending_and_deferred_resolve_fai
             matches!(
                 op,
                 CommitOp::PutNode { id: Some(id), body, .. }
-                    if id == &target_inbox_id2 && body.get("status").and_then(|v| v.as_str()) == Some("resolved")
+                    if id == &target_inbox_id2 && body.get("status").and_then(|v| v.as_str()) == Some("responded")
             )
         });
         if is_resolve_commit {

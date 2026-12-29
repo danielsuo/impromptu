@@ -3897,10 +3897,10 @@ async fn inbox_broker_finish_pending_commits_terminal_status_before_removing_wai
     backend.set_on_inbox_update(None);
     assert_eq!(dec.verdict, impromptu_agents::wire::InteractionVerdict::Timeout);
     assert!(broker.pending_for_session(sid_to).is_empty());
-    assert_eq!(
-        store.node_get(&node_to).unwrap().unwrap().body["status"],
-        "expired"
-    );
+    let to_node = store.node_get(&node_to).unwrap().unwrap();
+    assert_eq!(to_node.body["status"], "cancelled");
+    assert_eq!(to_node.body["decision_status"], "cancelled");
+    assert_eq!(to_node.body["close_reason"], "timed out after 25ms");
     assert_eq!(
         backend.inbox_update_count(),
         commits_before_to + 1,
@@ -4043,7 +4043,8 @@ async fn inbox_broker_finish_pending_commits_terminal_status_before_removing_wai
     backend.set_on_inbox_update(None);
     assert!(broker.pending_for_session(sid_win).is_empty());
     let win_node = store.node_get(&node_win).unwrap().unwrap();
-    assert_eq!(win_node.body["status"], "resolved");
+    assert_eq!(win_node.body["status"], "responded");
+    assert_eq!(win_node.body["decision_status"], "answered");
     assert_eq!(win_node.body["decision"]["verdict"], "allow_once");
 
     // Case 6: `drain_session` (`cancel_pending_for_session`) racing with an in-flight
@@ -4065,7 +4066,12 @@ async fn inbox_broker_finish_pending_commits_terminal_status_before_removing_wai
     let d_release_rx = Arc::new(Mutex::new(d_release_rx));
     let d_entered_tx = Mutex::new(Some(d_entered_tx));
     backend.set_on_inbox_update(Some(Arc::new(move |_caller, id, body| {
-        if id == "inbox-asess-finish-drain-race-ix-drain" && body["status"] == "expired" {
+        if id == "inbox-asess-finish-drain-race-ix-drain"
+            && body["status"] == "cancelled"
+            && body["close_reason"]
+                .as_str()
+                .is_some_and(|r| r.starts_with("timed out after "))
+        {
             if let Some(tx) = d_entered_tx.lock().unwrap().take() {
                 let _ = tx.send(());
                 let _ = d_release_rx
@@ -4120,10 +4126,12 @@ async fn inbox_broker_finish_pending_commits_terminal_status_before_removing_wai
         impromptu_agents::wire::InteractionVerdict::Cancel
             | impromptu_agents::wire::InteractionVerdict::Timeout
     ));
-    assert_eq!(
-        store.node_get(&node_drain).unwrap().unwrap().body["status"],
-        "expired"
-    );
+    let drain_node = store.node_get(&node_drain).unwrap().unwrap();
+    assert_eq!(drain_node.body["status"], "cancelled");
+    assert_eq!(drain_node.body["decision_status"], "cancelled");
+    assert!(drain_node.body["close_reason"]
+        .as_str()
+        .is_some_and(|r| r.starts_with("timed out after ")));
 
     // Case 7: `AlwaysAllow` decision in flight while `wait()` times out records the session
     // grant and wins over timeout without clobbering Store or losing the grant. Awaiting
@@ -4183,7 +4191,8 @@ async fn inbox_broker_finish_pending_commits_terminal_status_before_removing_wai
     backend.set_on_inbox_update(None);
     assert!(broker.pending_for_session(sid_aa).is_empty());
     let aa_node = store.node_get(&node_aa).unwrap().unwrap();
-    assert_eq!(aa_node.body["status"], "resolved");
+    assert_eq!(aa_node.body["status"], "responded");
+    assert_eq!(aa_node.body["decision_status"], "answered");
     assert_eq!(aa_node.body["decision"]["verdict"], "always_allow");
     assert!(matches!(
         broker.evaluate_policy(sid_aa, &AgentToolPolicy::default(), &aa_req),
@@ -4399,7 +4408,7 @@ async fn inbox_broker_drain_session_commit_before_remove_and_cancel_session_supp
     );
     assert_eq!(
         store.node_get(&node_cs).unwrap().unwrap().body["status"],
-        "resolved"
+        "responded"
     );
     assert_eq!(
         broker.evaluate_policy(sid_cs, &AgentToolPolicy::default(), &cs_req),

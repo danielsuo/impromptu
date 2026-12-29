@@ -22,7 +22,7 @@ use crate::elevations::{
     same_human_or_exact_principal, tenancy_has_human_admin, tenancy_has_human_member_or_above,
     tenancy_has_human_owner, REVOKED_PRINCIPAL_TAGS,
 };
-use crate::inbox::INBOX_KIND_TOOL_ACCESS_REQUEST;
+use crate::inbox::{InboxItemKind, INBOX_KIND_TOOL_ACCESS_REQUEST};
 use crate::policy::auto_mode::AUTO_MODE_AUDIT_TABLE;
 
 use super::commit_checks::{
@@ -1467,14 +1467,25 @@ fn is_guest_restricted_owner_fallback_id(id: &str, principal: &str) -> bool {
 }
 
 fn is_tool_access_inbox_node(node: &Node) -> bool {
-    has_inbox_tag(&node.tags)
-        && node
+    if !has_inbox_tag(&node.tags) {
+        return false;
+    }
+    let kind = node
+        .body
+        .get("inbox_kind")
+        .filter(|v| !v.is_null())
+        .or_else(|| node.body.get("kind").filter(|v| !v.is_null()))
+        .and_then(Value::as_str)
+        .and_then(|k| InboxItemKind::parse(k).ok());
+    match kind {
+        Some(InboxItemKind::ToolAccessRequest) => true,
+        Some(InboxItemKind::DecisionRequest) => node
             .body
-            .get("inbox_kind")
-            .filter(|v| !v.is_null())
-            .or_else(|| node.body.get("kind").filter(|v| !v.is_null()))
+            .get("blocked_kind")
             .and_then(Value::as_str)
-            .is_some_and(|k| k.trim().eq_ignore_ascii_case(INBOX_KIND_TOOL_ACCESS_REQUEST))
+            .is_some_and(|bk| bk.trim().eq_ignore_ascii_case(INBOX_KIND_TOOL_ACCESS_REQUEST)),
+        _ => false,
+    }
 }
 
 fn effective_controller_via_read(

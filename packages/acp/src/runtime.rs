@@ -17,7 +17,8 @@ use crate::config::{
 use crate::presets::BuiltinPreset;
 use crate::protocol::{
     classify_acp_error, elicitation_decision_to_response, elicitation_request_to_interaction,
-    mcp_mounts_to_acp_with_bearer, permission_request_to_interaction, select_permission_outcome,
+    mcp_mounts_to_acp_with_bearer, permission_decision_to_response,
+    permission_request_to_interaction,
     turn_input_to_acp_prompt, validate_negotiated_version, AcpAgentCapabilities,
     AcpClientCapabilities, AcpContentBlock, AcpImplementation, AcpRpcError, AcpStopReason,
     AcpSystemPrompt, CloseSessionRequest, ForkSessionRequest, InitializeRequest,
@@ -1327,11 +1328,10 @@ fn handle_inbound_request(
                 permission_request_to_interaction(iid.clone(), &req, ctx.interaction_timeout_ms);
 
             // Fail-closed: any timeout, cancellation, or sink error yields `cancelled`.
-            let outcome = match await_interaction_decision(transport, interaction, ctx) {
-                Some(decision) => select_permission_outcome(&req.options, &decision),
-                None => crate::protocol::RequestPermissionOutcome::Cancelled,
+            let resp = match await_interaction_decision(transport, interaction, ctx) {
+                Some(decision) => permission_decision_to_response(&req.options, &decision),
+                None => RequestPermissionResponse::cancelled(),
             };
-            let resp = RequestPermissionResponse { outcome };
             let resp_val =
                 serde_json::to_value(&resp).map_err(|e| CallFailure::Protocol(e.to_string()))?;
             transport

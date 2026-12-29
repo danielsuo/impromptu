@@ -1687,9 +1687,17 @@ async fn authorize_mcp_tool(
                 on_wait: state.on_inbox_wait.as_ref(),
                 completed: false,
             };
+            let inbox_node_id = pending.info().inbox_node_id.clone();
             let dec = pending.wait().await;
             wait_guard.completed = true;
             drop(wait_guard);
+            if !matches!(
+                dec.verdict,
+                InteractionVerdict::Cancel | InteractionVerdict::Timeout
+            ) {
+                let inbox = state.inbox.clone();
+                let _ = crate::run_store_blocking(move || inbox.mark_applied(&inbox_node_id)).await;
+            }
             dec
         }
     };

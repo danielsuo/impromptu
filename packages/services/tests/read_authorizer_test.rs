@@ -994,6 +994,130 @@ fn run_read_auth_and_rbac_parity(label: &str, store: &Store) {
         authz.can_read_node(&ctx_for("agent:team-ci", false), &team_aod, Some(&read)),
         Ok(true)
     );
+
+    // Permission-backed canonical `decision:v1` nodes (`inbox_kind = "decision_request"` +
+    // `blocked_kind = "tool_access_request"`) inherit the same MultiUser controller/team scoping,
+    // while non-permission `input_request`-backed decisions remain readable to Members.
+    let perm_dec_body = |principal: &str, blocked_kind: &str| {
+        json!({
+            "inbox_kind": "decision_request",
+            "blocked_kind": blocked_kind,
+            "status": "pending",
+            "attention_reason": "decision",
+            "decision_kind": "approval",
+            "decision_status": "open",
+            "principal": principal,
+            "requested_by": principal,
+            "decision_packet": {
+                "headline": "Run shell command?",
+                "context": "Agent requested permission to run a command.",
+                "options": [
+                    { "id": "allow_once", "label": "Allow once", "door": "one_way" },
+                    { "id": "deny", "label": "Deny", "door": "two_way" }
+                ]
+            }
+        })
+    };
+    let alice_perm_dec = store
+        .node_put(
+            &Caller::new("agent:alice--runner"),
+            NodePutReq {
+                id: Some("inbox-asess-alice-perm".into()),
+                tags: vec![
+                    INBOX_NODE_KIND.into(),
+                    "decision:v1".into(),
+                    "status:pending".into(),
+                    "attention:decision".into(),
+                ],
+                body: perm_dec_body("agent:alice--runner", "tool_access_request"),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let alice_perm_dec_legacy_case = Node {
+        id: "dec-alice-perm-legacy".into(),
+        tags: vec![INBOX_NODE_KIND.into(), "decision:v1".into(), "status:pending".into()],
+        owner: "agent:alice--runner".into(),
+        body: json!({
+            "inbox_kind": null,
+            "kind": "decision",
+            "blocked_kind": " TOOL_ACCESS_REQUEST ",
+            "status": "pending",
+            "principal": "agent:alice--runner",
+        }),
+        version: 1,
+        updated_at: 1,
+        deleted: false,
+    };
+    for node in [&alice_perm_dec, &alice_perm_dec_legacy_case] {
+        for (who, want) in [
+            ("human:alice", true),
+            ("agent:alice--runner", true),
+            ("human:bob", false),
+            ("human:carol", false),
+            ("agent:bob--runner", false),
+            ("agent:team-ci", false),
+        ] {
+            assert_eq!(
+                authz.can_read_node(&ctx_for(who, false), node, Some(&read)),
+                Ok(want),
+                "[{label}] {who} reading {}",
+                node.id
+            );
+        }
+    }
+    let team_perm_dec = store
+        .node_put(
+            &Caller::new("agent:team-ci"),
+            NodePutReq {
+                id: Some("inbox-asess-team-perm".into()),
+                tags: vec![
+                    INBOX_NODE_KIND.into(),
+                    "decision:v1".into(),
+                    "status:pending".into(),
+                    "attention:decision".into(),
+                ],
+                body: perm_dec_body("agent:team-ci", "tool_access_request"),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    for (who, want) in [
+        ("human:alice", true),
+        ("human:carol", true),
+        ("agent:team-ci", true),
+        ("human:bob", false),
+        ("agent:bob--runner", false),
+        ("agent:alice--runner", false),
+    ] {
+        assert_eq!(
+            authz.can_read_node(&ctx_for(who, false), &team_perm_dec, Some(&read)),
+            Ok(want),
+            "[{label}] {who} reading {}",
+            team_perm_dec.id
+        );
+    }
+    let team_input_dec = store
+        .node_put(
+            &Caller::new("agent:team-ci"),
+            NodePutReq {
+                id: Some("inbox-asess-team-input".into()),
+                tags: vec![
+                    INBOX_NODE_KIND.into(),
+                    "decision:v1".into(),
+                    "status:pending".into(),
+                    "attention:decision".into(),
+                ],
+                body: perm_dec_body("agent:team-ci", "input_request"),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        authz.can_read_node(&ctx_for("human:bob", false), &team_input_dec, Some(&read)),
+        Ok(true),
+        "[{label}] member should still read non-permission decision_request"
+    );
 }
 
 #[test]

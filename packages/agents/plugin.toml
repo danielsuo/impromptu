@@ -11,7 +11,16 @@ reads_edges = ["assigned_to", "depends_on", "derived_from", "leads", "relates_to
 [capabilities]
 allow = ["events.emit", "graph.read", "graph.write"]
 allow_in_subagent = true
-emit_allow = ["message", "task.created", "task.updated"]
+emit_allow = [
+    "decision.answered",
+    "decision.applied",
+    "decision.closed",
+    "decision.requested",
+    "decision.resolved",
+    "message",
+    "task.created",
+    "task.updated",
+]
 
 [[groups]]
 name = "agents"

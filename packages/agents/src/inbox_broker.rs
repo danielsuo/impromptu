@@ -3,6 +3,18 @@
 
 use crate::config::validate_runtime_config;
 use crate::coordinator::{AgentSessionRecord, NODE_KIND_AGENT_SESSION};
+use crate::inbox_decision::{
+    build_decision_spec, decode_canonical_answer, encode_canonical_answer,
+    is_canonical_decision_body, DECISION_STATUS_ANSWERED,
+    DECISION_STATUS_CANCELLED, DECISION_STATUS_OPEN,
+    DECISION_STATUS_RESOLVED, DECISION_STATUS_SUPERSEDED, EVENT_DECISION_ANSWERED,
+    EVENT_DECISION_APPLIED, EVENT_DECISION_CLOSED, EVENT_DECISION_REQUESTED,
+    EVENT_DECISION_RESOLVED, INBOX_STATUS_CANCELLED, INBOX_STATUS_PENDING,
+    INBOX_STATUS_RESPONDED,
+};
+pub use crate::inbox_decision::{
+    DECISION_NODE_TAG, DECISION_PACKET_FIELD, DECISION_STATUS_FIELD, INBOX_KIND_DECISION_REQUEST,
+};
 use crate::wire::{
     agent_origin, AgentToolPolicy, DoorClass, ElicitationMode, InteractionDecision,
     InteractionPayload, InteractionRequest, InteractionVerdict, PolicyAction, SessionStatus,
@@ -10,8 +22,8 @@ use crate::wire::{
 use impromptu_core::lock_or_recover;
 use impromptu_core::redact::{redact_json, redact_secrets};
 use impromptu_core::state::{
-    epoch_now_ms, Caller, CommitError, CommitOp, Handle, Precondition, StoreBackend,
-    StoreBackendExt, StoreSubscription, TypedNode, DEFAULT_STORE_POLL_MS,
+    epoch_now_ms, normalize_tags, Caller, CommitError, CommitOp, Handle, Precondition,
+    StoreBackend, StoreBackendExt, StoreSubscription, TypedNode, DEFAULT_STORE_POLL_MS,
     PERMISSION_DENIED_PREFIX,
 };
 use schemars::JsonSchema;
@@ -304,31 +316,40 @@ impl InboxBroker {
         }
         let (opening_guard, def_ms) = OpeningGuard::enter(&self.state, &ctx.session_id, &iid)?;
         let timeout_ms = request.timeout_ms.unwrap_or(def_ms).max(1);
-        let inbox_kind = match &request.payload {
-            InteractionPayload::Permission { .. } => INBOX_KIND_TOOL_ACCESS_REQUEST,
-            _ => INBOX_KIND_INPUT_REQUEST,
-        };
+        let inbox_kind = INBOX_KIND_DECISION_REQUEST;
+        let spec = build_decision_spec(&ctx, &request, timeout_ms);
         let inbox_node_id = format!("inbox-{}-{iid}", ctx.session_id);
         let now = epoch_now_ms();
         let store_sub = self
             .store
             .subscribe(&[Handle::Node(inbox_node_id.clone())]);
         let pval = redact_json(&serde_json::to_value(&request.payload).map_err(|e| e.to_string())?);
-        let inbox_tags = vec![
+        let inbox_tags = normalize_tags(&[
             INBOX_NODE_KIND.into(),
+            DECISION_NODE_TAG.into(),
             format!("inbox_kind:{inbox_kind}"),
-            "status:pending".into(),
+            format!("status:{INBOX_STATUS_PENDING}"),
             format!("attention:{INBOX_ATTENTION_DECISION}"),
             format!("agent_session:{}", ctx.session_id),
             format!("runtime:{}", ctx.runtime_id),
-        ];
-        let inbox_body = json!({
+        ])?;
+        let mut base_inbox_body = json!({
             "inbox_kind": inbox_kind,
-            "status": "pending",
+            "status": INBOX_STATUS_PENDING,
             "attention_reason": INBOX_ATTENTION_DECISION,
-            "blocked_kind": inbox_kind,
+            "blocked_kind": spec.blocked_kind,
+            "request_id": inbox_node_id,
+            "decision_kind": spec.decision_kind,
+            "title": spec.headline,
+            "prompt": spec.headline,
+            "context": spec.context,
+            "principal": self.caller.principal,
+            "requested_by": self.caller.principal,
+            "created_at": now,
+            DECISION_PACKET_FIELD: spec.packet,
+            DECISION_STATUS_FIELD: DECISION_STATUS_OPEN,
+            "target_ref": ctx.session_id,
             "interaction_id": iid,
-            "title": redact_secrets(&request.title),
             "session_id": ctx.session_id,
             "agent_id": ctx.agent_id,
             "runtime_id": ctx.runtime_id,
@@ -338,26 +359,24 @@ impl InboxBroker {
             "created_at_ms": now,
             "updated_at_ms": now,
             "payload": pval,
+            "metadata": {
+                "interaction_id": iid,
+                "interaction_kind": spec.interaction_kind,
+                "session_id": ctx.session_id,
+                "agent_id": ctx.agent_id,
+                "runtime_id": ctx.runtime_id,
+            },
         });
+        if let (Some(opts), Some(obj)) = (spec.options, base_inbox_body.as_object_mut()) {
+            obj.insert("options".into(), opts);
+        }
         for attempt in 0..SESSION_CAS_RETRIES {
             let mut preconditions = vec![Precondition::NodeVersion {
                 id: inbox_node_id.clone(),
                 expected: 0,
             }];
-            let mut ops = vec![
-                CommitOp::PutNode {
-                    id: Some(inbox_node_id.clone()),
-                    owner: self.caller.principal.clone(),
-                    tags: inbox_tags.clone(),
-                    body: inbox_body.clone(),
-                },
-                CommitOp::PutEdge {
-                    actor: self.caller.principal.clone(),
-                    src: inbox_node_id.clone(),
-                    dst: Handle::Node(ctx.session_id.clone()),
-                    kind: Some(EDGE_KIND_INBOX_RELATES_TO.into()),
-                },
-            ];
+            let mut inbox_body = base_inbox_body.clone();
+            let mut session_op = None;
             let mut bundled_session = false;
             if let Some(session_node) = self
                 .store
@@ -365,6 +384,24 @@ impl InboxBroker {
                 .filter(|n| !n.deleted && n.has_tag(NODE_KIND_AGENT_SESSION))
             {
                 let mut rec = AgentSessionRecord::from_node(&session_node)?;
+                if let Some(obj) = inbox_body.as_object_mut() {
+                    if let Some(tid) = rec
+                        .task_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        obj.insert("task_id".into(), tid.into());
+                    }
+                    if let Some(th) = rec
+                        .thread_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        obj.insert("thread_id".into(), th.into());
+                    }
+                }
                 if matches!(
                     rec.status,
                     SessionStatus::Running | SessionStatus::WaitingInteraction
@@ -377,7 +414,7 @@ impl InboxBroker {
                         id: ctx.session_id.clone(),
                         expected: session_node.version,
                     });
-                    ops.push(CommitOp::PutNode {
+                    session_op = Some(CommitOp::PutNode {
                         id: Some(ctx.session_id.clone()),
                         tags,
                         owner: session_node.owner,
@@ -385,6 +422,41 @@ impl InboxBroker {
                     });
                     bundled_session = true;
                 }
+            }
+            let mut ev_payload = inbox_body.clone();
+            if let Some(ev_obj) = ev_payload.as_object_mut() {
+                ev_obj.insert("node_id".into(), inbox_node_id.clone().into());
+                ev_obj.insert(
+                    "handles".into(),
+                    json!([
+                        "role:human",
+                        self.caller.principal,
+                        format!("node:{inbox_node_id}")
+                    ]),
+                );
+            }
+            let mut ops = vec![
+                CommitOp::PutNode {
+                    id: Some(inbox_node_id.clone()),
+                    owner: self.caller.principal.clone(),
+                    tags: inbox_tags.clone(),
+                    body: inbox_body,
+                },
+                CommitOp::PutEdge {
+                    actor: self.caller.principal.clone(),
+                    src: inbox_node_id.clone(),
+                    dst: Handle::Node(ctx.session_id.clone()),
+                    kind: Some(EDGE_KIND_INBOX_RELATES_TO.into()),
+                },
+                CommitOp::EmitEvent {
+                    kind: EVENT_DECISION_REQUESTED.into(),
+                    actor: self.caller.principal.clone(),
+                    target: inbox_node_id.clone(),
+                    payload: ev_payload,
+                },
+            ];
+            if let Some(op) = session_op {
+                ops.push(op);
             }
             match self.store.commit_as(&self.caller, &preconditions, &ops) {
                 Ok(_) => break,
@@ -474,7 +546,7 @@ impl InboxBroker {
             e.info.clone()
         };
         let mut guard = ResolvingGuard::new(&self.state, &self.drain_notify, iid);
-        if let Err(err) = self.mark_terminal(caller, &info.inbox_node_id, &d, false) {
+        if let Err(err) = self.mark_terminal(caller, &info, &d, false) {
             let deferred = {
                 let mut g = lock_or_recover(&self.state);
                 if let Some(e) = g.pending.get_mut(iid) {
@@ -491,7 +563,7 @@ impl InboxBroker {
                 }
             };
             if let Some(pending_finish) = deferred {
-                let _ = self.mark_terminal(&self.caller, &info.inbox_node_id, &pending_finish, true);
+                let _ = self.mark_terminal(&self.caller, &info, &pending_finish, true);
                 let tx = lock_or_recover(&self.state)
                     .pending
                     .remove(iid)
@@ -511,7 +583,9 @@ impl InboxBroker {
                 let ext_tx = {
                     let mut g = lock_or_recover(&self.state);
                     if g.pending.get(iid).is_some_and(|e| !e.resolving) {
-                        g.pending.remove(iid).and_then(|mut e| e.tx.take())
+                        let mut entry = g.pending.remove(iid);
+                        record_always_allow_if_eligible(&mut g, entry.as_ref(), &info, &ed);
+                        entry.as_mut().and_then(|e| e.tx.take())
                     } else {
                         None
                     }
@@ -526,24 +600,7 @@ impl InboxBroker {
         let tx = {
             let mut g = lock_or_recover(&self.state);
             let mut entry = g.pending.remove(iid);
-            if entry.as_ref().is_some_and(|e| !e.suppress_always_allow)
-                && d.verdict == InteractionVerdict::AlwaysAllow
-            {
-                if let InteractionPayload::Permission {
-                    tool_name,
-                    door,
-                    scope,
-                    ..
-                } = &info.request.payload
-                {
-                    if *door != DoorClass::OneWay {
-                        g.always_allow
-                            .entry(info.session_id.clone())
-                            .or_default()
-                            .insert(scope_key(tool_name, scope.as_deref()));
-                    }
-                }
-            }
+            record_always_allow_if_eligible(&mut g, entry.as_ref(), &info, &d);
             entry.as_mut().and_then(|e| e.tx.take())
         };
         guard.disarm();
@@ -645,7 +702,7 @@ impl InboxBroker {
         }
         let mut first_err: Option<String> = None;
         for (info, d, mut guard) in to_commit {
-            if let Err(err) = self.mark_terminal(&self.caller, &info.inbox_node_id, &d, true) {
+            if let Err(err) = self.mark_terminal(&self.caller, &info, &d, true) {
                 if first_err.is_none() {
                     first_err = Some(err);
                 }
@@ -691,7 +748,7 @@ impl InboxBroker {
         d: &InteractionDecision,
     ) -> bool {
         let mut guard = ResolvingGuard::new(&self.state, &self.drain_notify, &info.interaction_id);
-        let _ = self.mark_terminal(&self.caller, &info.inbox_node_id, d, true);
+        let _ = self.mark_terminal(&self.caller, info, d, true);
         let removed = lock_or_recover(&self.state)
             .pending
             .remove(&info.interaction_id)
@@ -743,29 +800,68 @@ impl InboxBroker {
 
     fn read_external_decision(&self, info: &PendingInteractionInfo) -> Option<InteractionDecision> {
         let node = self.store.node_get(&info.inbox_node_id).ok().flatten()?;
+        if node.deleted {
+            return Some(InteractionDecision::cancelled(
+                &info.interaction_id,
+                "inbox_deleted",
+            ));
+        }
         let status = node
             .body
             .get("status")
             .and_then(Value::as_str)
-            .filter(|s| *s != "pending")?;
-        let d = node
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(INBOX_STATUS_PENDING))?;
+        let decision_status = node
+            .body
+            .get(DECISION_STATUS_FIELD)
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase());
+        let close_reason = |fallback: &'static str| {
+            node.body
+                .get("close_reason")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(fallback)
+        };
+        if matches!(
+            decision_status.as_deref(),
+            Some(DECISION_STATUS_CANCELLED | "canceled")
+        ) {
+            return Some(InteractionDecision::cancelled(
+                &info.interaction_id,
+                close_reason("decision_cancelled"),
+            ));
+        }
+        if decision_status.as_deref() == Some(DECISION_STATUS_SUPERSEDED) {
+            return Some(InteractionDecision::cancelled(
+                &info.interaction_id,
+                close_reason("decision_superseded"),
+            ));
+        }
+        let explicit = node
             .body
             .get("decision")
             .and_then(|v| serde_json::from_value::<InteractionDecision>(v.clone()).ok())
-            .filter(|d| validate_decision(&info.request, d).is_ok())
-            .unwrap_or_else(|| match status {
-                "cancelled" => {
-                    let reason = node
-                        .body
-                        .get("close_reason")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or("inbox_cancelled");
-                    InteractionDecision::cancelled(&info.interaction_id, reason)
-                }
-                "expired" => InteractionDecision::timed_out(&info.interaction_id, info.timeout_ms),
-                _ => InteractionDecision::deny(&info.interaction_id, format!("inbox_{status}")),
-            });
+            .filter(|d| validate_decision(&info.request, d).is_ok());
+        if let Some(d) = explicit {
+            return Some(d);
+        }
+        if matches!(
+            decision_status.as_deref(),
+            Some(DECISION_STATUS_ANSWERED | DECISION_STATUS_RESOLVED)
+        ) {
+            if let Some(d) = decode_canonical_answer(&info.request, &node.body) {
+                return Some(d);
+            }
+        }
+        let d = match status {
+            INBOX_STATUS_CANCELLED | "canceled" => {
+                InteractionDecision::cancelled(&info.interaction_id, close_reason("inbox_cancelled"))
+            }
+            "expired" => InteractionDecision::timed_out(&info.interaction_id, info.timeout_ms),
+            _ => InteractionDecision::deny(&info.interaction_id, format!("inbox_{status}")),
+        };
         Some(d)
     }
 
@@ -779,7 +875,9 @@ impl InboxBroker {
             {
                 return None;
             }
-            g.pending.remove(&info.interaction_id).map(|_| d)
+            let entry = g.pending.remove(&info.interaction_id);
+            record_always_allow_if_eligible(&mut g, entry.as_ref(), info, &d);
+            entry.map(|_| d)
         };
         if removed.is_some() {
             self.drain_notify.notify_waiters();
@@ -787,14 +885,92 @@ impl InboxBroker {
         removed
     }
 
+    /// Advances an `answered` canonical `decision:v1` node to `resolved` (`decision.applied`)
+    /// after the waiting agent has received the decision, leaving the human response envelope
+    /// and `discussion_thread_id` untouched and clearing any stale `attention:*` tags (wait tags
+    /// are reconciled by the swarm waiting hook).
+    pub(crate) fn mark_applied(&self, node_id: &str) -> Result<(), String> {
+        for _ in 0..SESSION_CAS_RETRIES {
+            let Some(n) = self.store.node_get(node_id)?.filter(|n| !n.deleted) else {
+                return Ok(());
+            };
+            if !is_canonical_decision_body(&n.body) {
+                return Ok(());
+            }
+            let inbox_st = n.body.get("status").and_then(Value::as_str).map(str::trim);
+            let dec_st = n
+                .body
+                .get(DECISION_STATUS_FIELD)
+                .and_then(Value::as_str)
+                .map(str::trim);
+            if !inbox_st.is_some_and(|s| s.eq_ignore_ascii_case(INBOX_STATUS_RESPONDED))
+                || !dec_st.is_some_and(|s| s.eq_ignore_ascii_case(DECISION_STATUS_ANSWERED))
+            {
+                return Ok(());
+            }
+            let now = epoch_now_ms().max(1);
+            let actor = self.caller.principal.clone();
+            let raw_tags: Vec<String> = n
+                .tags
+                .iter()
+                .filter(|t| !t.starts_with("attention:"))
+                .cloned()
+                .collect();
+            let tags = normalize_tags(&raw_tags)?;
+            let mut body = n.body;
+            if let Some(m) = body.as_object_mut() {
+                m.insert(DECISION_STATUS_FIELD.into(), DECISION_STATUS_RESOLVED.into());
+                m.insert("decision_resolved_at_ms".into(), now.into());
+                m.insert("decision_resolved_by".into(), actor.clone().into());
+                m.insert("updated_at_ms".into(), now.into());
+            }
+            let ops = [
+                CommitOp::PutNode {
+                    id: Some(node_id.into()),
+                    tags,
+                    owner: n.owner,
+                    body,
+                },
+                CommitOp::EmitEvent {
+                    kind: EVENT_DECISION_APPLIED.into(),
+                    actor: actor.clone(),
+                    target: node_id.into(),
+                    payload: json!({
+                        "node_id": node_id,
+                        "request_id": node_id,
+                        "status": INBOX_STATUS_RESPONDED,
+                        "prev_decision_status": DECISION_STATUS_ANSWERED,
+                        "decision_status": DECISION_STATUS_RESOLVED,
+                        "actor": actor,
+                        "at_ms": now,
+                        "handles": [format!("node:{node_id}")],
+                    }),
+                },
+            ];
+            match self.store.commit_as(
+                &self.caller,
+                &[Precondition::NodeVersion {
+                    id: node_id.into(),
+                    expected: n.version,
+                }],
+                &ops,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(CommitError::PreconditionFailed(_)) => continue,
+                Err(e) => return Err(format!("mark decision '{node_id}' applied: {e}")),
+            }
+        }
+        Err(format!("CAS contention marking decision '{node_id}' applied"))
+    }
+
     fn mark_terminal(
         &self,
         caller: &Caller,
-        node_id: &str,
+        info: &PendingInteractionInfo,
         d: &InteractionDecision,
         allow_already_terminal: bool,
     ) -> Result<(), String> {
-        let st = d.verdict.inbox_status();
+        let node_id = info.inbox_node_id.as_str();
         let is_close = matches!(
             d.verdict,
             InteractionVerdict::Cancel | InteractionVerdict::Timeout
@@ -815,7 +991,7 @@ impl InboxBroker {
                     .map(redact_secrets)
             })
             .flatten();
-        for _ in 0..8 {
+        for _ in 0..SESSION_CAS_RETRIES {
             let Some(n) = self.store.node_get(node_id)?.filter(|n| !n.deleted) else {
                 return if allow_already_terminal {
                     Ok(())
@@ -831,7 +1007,7 @@ impl InboxBroker {
                 .filter(|s| !s.is_empty())
                 .or_else(|| n.tag_value("status:"))
             {
-                if cur != "pending" {
+                if cur != INBOX_STATUS_PENDING {
                     return if allow_already_terminal {
                         Ok(())
                     } else {
@@ -839,15 +1015,147 @@ impl InboxBroker {
                     };
                 }
             }
-            let mut tags: Vec<String> = n
+            let is_canonical = is_canonical_decision_body(&n.body);
+            let st = if is_canonical {
+                if is_close {
+                    INBOX_STATUS_CANCELLED
+                } else {
+                    INBOX_STATUS_RESPONDED
+                }
+            } else {
+                d.verdict.inbox_status()
+            };
+            let mut raw_tags: Vec<String> = n
                 .tags
                 .iter()
                 .filter(|t| !t.starts_with("status:") && !t.starts_with("attention:"))
                 .cloned()
                 .collect();
-            tags.push(format!("status:{st}"));
+            raw_tags.push(format!("status:{st}"));
+            if is_canonical && !raw_tags.iter().any(|t| t == DECISION_NODE_TAG) {
+                raw_tags.push(DECISION_NODE_TAG.into());
+            }
+            let tags = normalize_tags(&raw_tags)?;
+            let now = epoch_now_ms().max(1);
+            let actor = caller.principal.clone();
+            let prev_dec_status = n
+                .body
+                .get(DECISION_STATUS_FIELD)
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| DECISION_STATUS_OPEN.to_string());
             let mut body = n.body;
-            if let Some(m) = body.as_object_mut() {
+            let mut events = Vec::new();
+            if is_canonical {
+                let mut handles = vec![format!("node:{node_id}"), actor.clone()];
+                if !n.owner.trim().is_empty() && n.owner != actor {
+                    handles.push(n.owner.clone());
+                }
+                if let Some((ref dv, ref resp)) = resolution_payload {
+                    let encoded = encode_canonical_answer(&info.request, &body, d);
+                    if let Some(m) = body.as_object_mut() {
+                        m.insert("status".into(), st.into());
+                        m.insert(DECISION_STATUS_FIELD.into(), DECISION_STATUS_ANSWERED.into());
+                        match &encoded.chosen_option_id {
+                            Some(oid) => {
+                                m.insert("chosen_option_id".into(), oid.clone().into());
+                            }
+                            None => {
+                                m.remove("chosen_option_id");
+                            }
+                        }
+                        match &encoded.answer_text {
+                            Some(txt) => {
+                                m.insert("answer_text".into(), txt.clone().into());
+                            }
+                            None => {
+                                m.remove("answer_text");
+                            }
+                        }
+                        m.insert("answered_at_ms".into(), now.into());
+                        m.insert("answered_by".into(), actor.clone().into());
+                        m.insert("answer".into(), encoded.legacy_answer.clone().into());
+                        m.insert("resolved_by".into(), actor.clone().into());
+                        m.insert("resolved_at".into(), now.into());
+                        m.insert("decision".into(), dv.clone());
+                        m.insert("response".into(), resp.clone());
+                        m.insert("updated_at_ms".into(), now.into());
+                    }
+                    let mut answered_ev = json!({
+                        "node_id": node_id,
+                        "request_id": node_id,
+                        "status": st,
+                        "prev_decision_status": prev_dec_status,
+                        "decision_status": DECISION_STATUS_ANSWERED,
+                        "actor": actor,
+                        "at_ms": now,
+                        "handles": handles,
+                    });
+                    if let Some(ref oid) = encoded.chosen_option_id {
+                        answered_ev["chosen_option_id"] = oid.clone().into();
+                    }
+                    if let Some(ref txt) = encoded.answer_text {
+                        answered_ev["answer_text"] = txt.clone().into();
+                    }
+                    events.push(CommitOp::EmitEvent {
+                        kind: EVENT_DECISION_ANSWERED.into(),
+                        actor: actor.clone(),
+                        target: node_id.into(),
+                        payload: answered_ev,
+                    });
+                    events.push(CommitOp::EmitEvent {
+                        kind: EVENT_DECISION_RESOLVED.into(),
+                        actor: actor.clone(),
+                        target: node_id.into(),
+                        payload: json!({
+                            "node_id": node_id,
+                            "request_id": node_id,
+                            "status": st,
+                            "decision_status": DECISION_STATUS_ANSWERED,
+                            "cancelled": false,
+                            "answer": encoded.legacy_answer,
+                            "response": resp,
+                            "chosen_option_id": encoded.chosen_option_id,
+                            "answer_text": encoded.answer_text,
+                            "resolved_by": actor,
+                            "resolved_at": now,
+                            "handles": handles,
+                        }),
+                    });
+                } else {
+                    if let Some(m) = body.as_object_mut() {
+                        m.insert("status".into(), st.into());
+                        m.insert(DECISION_STATUS_FIELD.into(), DECISION_STATUS_CANCELLED.into());
+                        if let Some(ref reason) = close_reason {
+                            m.insert("close_reason".into(), reason.clone().into());
+                        }
+                        m.insert("closed_at_ms".into(), now.into());
+                        m.insert("closed_by".into(), actor.clone().into());
+                        m.insert("updated_at_ms".into(), now.into());
+                    }
+                    let mut closed_ev = json!({
+                        "node_id": node_id,
+                        "request_id": node_id,
+                        "status": st,
+                        "prev_decision_status": prev_dec_status,
+                        "decision_status": DECISION_STATUS_CANCELLED,
+                        "actor": actor,
+                        "closed_by": actor,
+                        "at_ms": now,
+                        "handles": handles,
+                    });
+                    if let Some(ref reason) = close_reason {
+                        closed_ev["close_reason"] = reason.clone().into();
+                    }
+                    events.push(CommitOp::EmitEvent {
+                        kind: EVENT_DECISION_CLOSED.into(),
+                        actor,
+                        target: node_id.into(),
+                        payload: closed_ev,
+                    });
+                }
+            } else if let Some(m) = body.as_object_mut() {
                 m.insert("status".into(), st.into());
                 if let Some((ref dv, ref resp)) = resolution_payload {
                     m.insert("decision".into(), dv.clone());
@@ -855,20 +1163,23 @@ impl InboxBroker {
                 } else if let Some(ref reason) = close_reason {
                     m.insert("close_reason".into(), reason.clone().into());
                 }
-                m.insert("updated_at_ms".into(), epoch_now_ms().into());
+                m.insert("updated_at_ms".into(), now.into());
             }
+            let mut ops = Vec::with_capacity(1 + events.len());
+            ops.push(CommitOp::PutNode {
+                id: Some(node_id.into()),
+                tags,
+                owner: n.owner,
+                body,
+            });
+            ops.extend(events);
             match self.store.commit_as(
                 caller,
                 &[Precondition::NodeVersion {
                     id: node_id.into(),
                     expected: n.version,
                 }],
-                &[CommitOp::PutNode {
-                    id: Some(node_id.into()),
-                    tags,
-                    owner: n.owner,
-                    body,
-                }],
+                &ops,
             ) {
                 Ok(_) => return Ok(()),
                 Err(CommitError::PreconditionFailed(_)) => continue,
@@ -965,6 +1276,34 @@ impl Drop for PendingInteraction {
     }
 }
 
+fn record_always_allow_if_eligible(
+    state: &mut BrokerState,
+    entry: Option<&PendingEntry>,
+    info: &PendingInteractionInfo,
+    d: &InteractionDecision,
+) {
+    if entry.is_none_or(|e| e.suppress_always_allow)
+        || d.verdict != InteractionVerdict::AlwaysAllow
+    {
+        return;
+    }
+    if let InteractionPayload::Permission {
+        tool_name,
+        door,
+        scope,
+        ..
+    } = &info.request.payload
+    {
+        if *door != DoorClass::OneWay {
+            state
+                .always_allow
+                .entry(info.session_id.clone())
+                .or_default()
+                .insert(scope_key(tool_name, scope.as_deref()));
+        }
+    }
+}
+
 fn scope_key(tool: &str, scope: Option<&str>) -> String {
     scope
         .map(str::trim)
@@ -990,7 +1329,10 @@ fn canonical_response_value(
     }
 }
 
-fn validate_decision(req: &InteractionRequest, d: &InteractionDecision) -> Result<(), String> {
+pub(crate) fn validate_decision(
+    req: &InteractionRequest,
+    d: &InteractionDecision,
+) -> Result<(), String> {
     use InteractionVerdict as V;
     match (&req.payload, d.verdict) {
         (
@@ -1107,7 +1449,7 @@ mod tests {
         }
         let cancel = InteractionDecision::cancelled(&info.interaction_id, "waiter_dropped");
         broker
-            .mark_terminal(&caller, &info.inbox_node_id, &cancel, true)
+            .mark_terminal(&caller, &info, &cancel, true)
             .unwrap();
         assert!(
             broker.external_decision(&info).is_none(),
