@@ -8,7 +8,7 @@ import CoreFoundation
 public enum ImpromptuConstants {
     public static let defaultBundleIdentifier = "is.suo.impromptu"
     public static let defaultAppGroupIdentifier = "group.is.suo.impromptu"
-    public static let defaultAppVersion = "0.0.2554"
+    public static let defaultAppVersion = "0.0.2555"
     public static let platformName = "ios"
     public static let serviceName = "impromptu"
     public static let urlScheme = "impromptu"
@@ -186,8 +186,10 @@ public enum ImpromptuConstants {
     /// (custom domain directly, avoiding `danielsuo.github.io`'s cross-origin 301 redirect).
     public static let defaultUIBundleManifestURL =
         "https://www.danielsuo.com/impromptu/ui-bundle/ui-bundle-manifest.json"
-    /// Minimum cooldown between unattended foreground OTA UI bundle checks (60 s).
-    public static let uiBundleAutoCheckMinIntervalSeconds: TimeInterval = 60.0
+    /// Minimum cooldown between unattended foreground OTA UI bundle checks (30 s).
+    public static let uiBundleAutoCheckMinIntervalSeconds: TimeInterval = 30.0
+    /// Bounded concurrency for downloading verified OTA UI bundle assets.
+    public static let maxUIBundleFetchConcurrency = 6
 
     /// Maximum JavaScript safe integer (`2^53 - 1`).
     public static let maxSafeJSInteger: Int64 = 9_007_199_254_740_991

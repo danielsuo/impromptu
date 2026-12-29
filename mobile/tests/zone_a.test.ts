@@ -108,6 +108,7 @@ const {
 
 const { ZoneAController } = await import('../src/controller.ts');
 const {
+  UI_BUNDLE_AUTO_CHECK_MIN_INTERVAL_MS,
   UiBundleHotReloadController,
   canonicalUiBundleSigningPayload,
   compareSemver,
@@ -2257,6 +2258,198 @@ describe('Atomic offline-safe Disconnect & Revoke and ephemeral Try Demo', () =>
     assert.equal(ctrl.state.uiBundle?.pinnedToBundled, true);
     await ctrl.resetUiBundle();
     assert.equal(ctrl.state.uiBundle?.activeSource, 'bundled');
+    ctrl.dispose();
+  });
+
+  it('surfaces staged pendingUpdateVersion, enforces 30s cooldown parity, and applies via uiBundle.apply', async () => {
+    assert.equal(UI_BUNDLE_AUTO_CHECK_MIN_INTERVAL_MS, 30_000);
+
+    // Default fallback adapter supports uiBundle.apply with full parity and no Tier 1 keys.
+    const defaultFallback = createFallbackZoneABridge();
+    assert.equal(Object.isFrozen(defaultFallback), true);
+    const defaultApplied = await defaultFallback.applyUiBundle();
+    assert.deepEqual(defaultApplied, {
+      activeSource: 'bundled',
+      activeVersion: 'bundled',
+      bundledVersion: 'bundled',
+      pinnedToBundled: false,
+    });
+    assert.equal(Object.isFrozen(defaultApplied), true);
+    await defaultFallback.setUiBundlePinned(true);
+    assert.equal((await defaultFallback.applyUiBundle()).pinnedToBundled, true);
+
+    // WebKit bridge preserves valid pendingUpdateVersion, forwards uiBundle.apply envelope,
+    // and rejects malformed pendingUpdateVersion or Tier 1 secret keys fail-closed.
+    const sent: ZoneARequestEnvelope[] = [];
+    let nextReply: unknown = null;
+    const wkBridge = createWebKitZoneABridge({
+      postMessage: async (msg: unknown) => {
+        sent.push(msg as ZoneARequestEnvelope);
+        return nextReply;
+      },
+    });
+
+    nextReply = {
+      activeSource: 'bundled',
+      activeVersion: 'v1-bundled',
+      bundledVersion: 'v1-bundled',
+      pinnedToBundled: false,
+      pendingUpdateVersion: 'v2-staged',
+    };
+    const stagedStatus = await wkBridge.getUiBundleStatus();
+    assert.equal(stagedStatus.pendingUpdateVersion, 'v2-staged');
+    assert.equal(Object.isFrozen(stagedStatus), true);
+
+    nextReply = {
+      activeSource: 'hot_reload',
+      activeVersion: 'v2-staged',
+      bundledVersion: 'v1-bundled',
+      pinnedToBundled: false,
+    };
+    const wkApplied = await wkBridge.applyUiBundle();
+    assert.equal(wkApplied.activeVersion, 'v2-staged');
+    assert.equal(wkApplied.pendingUpdateVersion, undefined);
+    const lastEnv = sent[sent.length - 1]!;
+    assert.equal(lastEnv.op, 'uiBundle.apply');
+    assert.deepEqual(lastEnv.args, {});
+
+    for (const badPending of ['../evil', 'v1..v2', '', 'v2/slash', 42, null]) {
+      nextReply = {
+        activeSource: 'bundled',
+        activeVersion: 'v1-bundled',
+        bundledVersion: 'v1-bundled',
+        pinnedToBundled: false,
+        pendingUpdateVersion: badPending,
+      };
+      await assert.rejects(
+        () => wkBridge.getUiBundleStatus(),
+        (err: unknown) => err instanceof ZoneABridgeError && err.code === 'invalid_response',
+        `expected invalid pendingUpdateVersion rejection for ${String(badPending)}`,
+      );
+      assert.equal(
+        parseZoneANativeEvent({ type: 'ui_bundle_updated', status: nextReply }),
+        null,
+      );
+    }
+
+    nextReply = {
+      activeSource: 'hot_reload',
+      activeVersion: 'v2-staged',
+      bundledVersion: 'v1-bundled',
+      pinnedToBundled: false,
+      access_token: 'must-never-cross-bridge',
+    };
+    await assert.rejects(
+      () => wkBridge.applyUiBundle(),
+      (err: unknown) => err instanceof ZoneABridgeError && err.code === 'token_leak_rejected',
+    );
+
+    // ZoneAController reports honest staged notices (both initial 'updated' and 304 'up_to_date'),
+    // updates on native ui_bundle_updated events, and activates in 1 tap via applyUiBundle().
+    const events = new EventTarget();
+    let checkCount = 0;
+    let applyMode: 'ok' | 'noop' | 'pinned' | 'fail' = 'ok';
+    let releaseApply: (() => void) | null = null;
+    const bridge = createFallbackZoneABridge({
+      eventTarget: events,
+      onUiBundleCheck: async () => {
+        checkCount += 1;
+        return {
+          outcome: checkCount === 1 ? 'updated' : 'up_to_date',
+          status: {
+            activeSource: 'bundled',
+            activeVersion: 'v1-bundled',
+            bundledVersion: 'v1-bundled',
+            pinnedToBundled: false,
+            pendingUpdateVersion: 'v2-staged',
+          },
+        };
+      },
+      onUiBundleApply: async () => {
+        if (applyMode === 'ok') {
+          await new Promise<void>((resolve) => {
+            releaseApply = resolve;
+          });
+          return {
+            activeSource: 'hot_reload',
+            activeVersion: 'v2-staged',
+            bundledVersion: 'v1-bundled',
+            pinnedToBundled: false,
+          };
+        }
+        if (applyMode === 'pinned') {
+          return {
+            activeSource: 'bundled',
+            activeVersion: 'v1-bundled',
+            bundledVersion: 'v1-bundled',
+            pinnedToBundled: true,
+          };
+        }
+        if (applyMode === 'fail') {
+          throw new ZoneABridgeError('bridge_error', 'UI bundle integrity verification failed.');
+        }
+        return {
+          activeSource: 'hot_reload',
+          activeVersion: 'v2-staged',
+          bundledVersion: 'v1-bundled',
+          pinnedToBundled: false,
+        };
+      },
+    });
+
+    const ctrl = new ZoneAController({ bridge, now: () => NOW });
+    await ctrl.boot();
+
+    const firstCheck = await ctrl.checkUiBundle();
+    assert.equal(firstCheck?.outcome, 'updated');
+    assert.equal(ctrl.state.uiBundle?.activeVersion, 'v1-bundled');
+    assert.equal(ctrl.state.uiBundle?.pendingUpdateVersion, 'v2-staged');
+    assert.equal(ctrl.state.notice?.message, 'UI update v2-staged is ready — tap Update UI to reload.');
+
+    // HTTP 304 conditional check while v2-staged is still pending must not claim up-to-date.
+    const secondCheck = await ctrl.checkUiBundle();
+    assert.equal(secondCheck?.outcome, 'up_to_date');
+    assert.equal(ctrl.state.notice?.message, 'UI update v2-staged is ready — tap Update UI to reload.');
+
+    // 1-tap apply guards against concurrent double-taps and promotes activeVersion.
+    const pendingApply = ctrl.applyUiBundle();
+    assert.equal(ctrl.state.uiBundleBusy, true);
+    assert.equal(await ctrl.applyUiBundle(), null);
+    assert.ok(releaseApply);
+    (releaseApply as () => void)();
+    const applied = await pendingApply;
+    assert.equal(applied?.activeVersion, 'v2-staged');
+    assert.equal(ctrl.state.uiBundleBusy, false);
+    assert.equal(ctrl.state.uiBundle?.pendingUpdateVersion, undefined);
+    assert.equal(ctrl.state.notice?.message, 'Updated Impromptu UI to v2-staged.');
+
+    applyMode = 'noop';
+    await ctrl.applyUiBundle();
+    assert.equal(ctrl.state.notice?.message, 'Impromptu UI is up to date (v2-staged).');
+
+    // Out-of-band foreground check event hydrates pendingUpdateVersion.
+    events.dispatchEvent(new CustomEvent(ZONE_A_EVENT_NAME, {
+      detail: {
+        type: 'ui_bundle_updated',
+        status: {
+          activeSource: 'hot_reload',
+          activeVersion: 'v2-staged',
+          bundledVersion: 'v1-bundled',
+          pinnedToBundled: false,
+          pendingUpdateVersion: 'v3-staged',
+        },
+      },
+    }));
+    assert.equal(ctrl.state.uiBundle?.pendingUpdateVersion, 'v3-staged');
+
+    applyMode = 'fail';
+    assert.equal(await ctrl.applyUiBundle(), null);
+    assert.equal(ctrl.state.notice?.tone, 'danger');
+    assert.equal(ctrl.state.notice?.message, 'UI bundle integrity verification failed.');
+
+    applyMode = 'pinned';
+    await ctrl.applyUiBundle();
+    assert.equal(ctrl.state.notice?.message, 'Pinned to bundled UI (v1-bundled).');
     ctrl.dispose();
   });
 });

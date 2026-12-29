@@ -230,6 +230,10 @@ export interface ZoneAOpMap {
     readonly args: UiBundleCheckArgs;
     readonly result: UiBundleCheckResult;
   };
+  readonly 'uiBundle.apply': {
+    readonly args: Record<string, never>;
+    readonly result: UiBundleStatus;
+  };
   readonly 'uiBundle.setPinned': {
     readonly args: { readonly pinned: boolean };
     readonly result: UiBundleStatus;
@@ -340,6 +344,7 @@ export interface ZoneAHostBridge {
   exitDemo(): Promise<{ readonly ok: true }>;
   getUiBundleStatus(): Promise<UiBundleStatus>;
   checkUiBundle(args?: UiBundleCheckArgs): Promise<UiBundleCheckResult>;
+  applyUiBundle(): Promise<UiBundleStatus>;
   setUiBundlePinned(pinned: boolean): Promise<UiBundleStatus>;
   resetUiBundle(): Promise<UiBundleStatus>;
   onEvent(listener: (event: ZoneANativeEvent) => void, signal?: AbortSignal): () => void;
@@ -378,6 +383,7 @@ export interface FallbackZoneABridgeOptions {
   readonly onExitDemo?: () => Promise<void> | void;
   readonly onUiBundleStatus?: () => Promise<UiBundleStatus>;
   readonly onUiBundleCheck?: (args: UiBundleCheckArgs) => Promise<UiBundleCheckResult>;
+  readonly onUiBundleApply?: () => Promise<UiBundleStatus>;
   readonly onUiBundleSetPinned?: (pinned: boolean) => Promise<UiBundleStatus>;
   readonly onUiBundleReset?: () => Promise<UiBundleStatus>;
 }
@@ -401,6 +407,7 @@ const VALID_OPS: ReadonlySet<string> = new Set<ZoneAOp>([
   'demo.exit',
   'uiBundle.status',
   'uiBundle.check',
+  'uiBundle.apply',
   'uiBundle.setPinned',
   'uiBundle.reset',
 ]);
@@ -446,6 +453,10 @@ function parseUiBundleStatus(raw: unknown, label: string): UiBundleStatus {
   if (!isValidUiVersion(activeVersion) || !isValidUiVersion(bundledVersion) || typeof pinnedToBundled !== 'boolean') {
     throw new ZoneABridgeError('invalid_response', `${label} returned invalid version or pin fields.`);
   }
+  const pendingUpdateVersion = rec['pendingUpdateVersion'];
+  if (pendingUpdateVersion !== undefined && !isValidUiVersion(pendingUpdateVersion)) {
+    throw new ZoneABridgeError('invalid_response', `${label} returned an invalid pendingUpdateVersion.`);
+  }
   const lastError = typeof rec['lastError'] === 'string' && rec['lastError'] ? rec['lastError'] : undefined;
   const manifestUrl = typeof rec['manifestUrl'] === 'string' && rec['manifestUrl'] ? rec['manifestUrl'] : undefined;
   return Object.freeze({
@@ -455,6 +466,7 @@ function parseUiBundleStatus(raw: unknown, label: string): UiBundleStatus {
     pinnedToBundled,
     ...(lastError !== undefined ? { lastError } : {}),
     ...(manifestUrl !== undefined ? { manifestUrl } : {}),
+    ...(pendingUpdateVersion !== undefined ? { pendingUpdateVersion } : {}),
   });
 }
 
@@ -867,6 +879,7 @@ function validateResponse<K extends ZoneAOp>(
       }
       return { ok: true } as ZoneAOpMap[K]['result'];
     case 'uiBundle.status':
+    case 'uiBundle.apply':
     case 'uiBundle.setPinned':
     case 'uiBundle.reset':
       return parseUiBundleStatus(rec, op) as ZoneAOpMap[K]['result'];
@@ -1088,6 +1101,7 @@ function buildFrozenBridge(
     exitDemo: () => call('demo.exit', {}),
     getUiBundleStatus: () => call('uiBundle.status', {}),
     checkUiBundle: (args = {}) => call('uiBundle.check', args),
+    applyUiBundle: () => call('uiBundle.apply', {}),
     setUiBundlePinned: (pinned) => call('uiBundle.setPinned', { pinned }),
     resetUiBundle: () => call('uiBundle.reset', {}),
     onEvent,
@@ -1511,6 +1525,15 @@ export function createFallbackZoneABridge(opts: FallbackZoneABridgeOptions = {})
             pinnedToBundled: pinnedBundle,
           },
         } satisfies UiBundleCheckResult;
+      }
+      case 'uiBundle.apply': {
+        if (opts.onUiBundleApply) return opts.onUiBundleApply();
+        return {
+          activeSource: 'bundled',
+          activeVersion: 'bundled',
+          bundledVersion: 'bundled',
+          pinnedToBundled: pinnedBundle,
+        } satisfies UiBundleStatus;
       }
       case 'uiBundle.setPinned': {
         const { pinned } = envelope.args as ZoneAOpMap['uiBundle.setPinned']['args'];

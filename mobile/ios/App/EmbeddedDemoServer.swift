@@ -181,6 +181,11 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
     private(set) var isActive = false
     private(set) var loadedUIVersion: String?
     private(set) var statusBarAppearance: StatusBarAppearance?
+    #if DEBUG
+    /// Active Debug-only live-host URL (`--live-url` / `IMP_DEV_LIVE_URL`) when running without
+    /// the embedded loopback SQLite demo server.
+    private(set) var debugLiveServerURL: NormalizedServerURL?
+    #endif
 
     init(
         appVersion: String,
@@ -237,6 +242,9 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
         lifecycleBusy = true
         sessionEpoch &+= 1
         let epoch = sessionEpoch
+        #if DEBUG
+        debugLiveServerURL = nil
+        #endif
         defer { lifecycleBusy = false }
         do {
             let activeSession: EmbeddedDemoSession
@@ -306,6 +314,9 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
         lifecycleBusy = true
         sessionEpoch &+= 1
         let epoch = sessionEpoch
+        #if DEBUG
+        debugLiveServerURL = nil
+        #endif
         defer { lifecycleBusy = false }
         do {
             let updated: EmbeddedDemoSession
@@ -372,6 +383,61 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
         loadURL(targetURL, in: wv, expectedVersion: expectedVersion)
     }
 
+    #if DEBUG
+    /// Opens a validated live Impromptu host directly in the isolated `.nonPersistent()` Zone B
+    /// `WKWebView` (Debug builds only), exposing safe-area insets, haptics, status-bar sync, host
+    /// constraints, local Live Activities, share out, switcher, and `ImpNativeIntake` without
+    /// starting the embedded `demo.sqlite` server or touching `UIBundleManager` OTA state.
+    @discardableResult
+    func openDebugLiveHost(_ serverURL: NormalizedServerURL) async -> Bool {
+        guard !lifecycleBusy, let entryURL = DebugLiveHostConfig.entryURL(for: serverURL) else {
+            return false
+        }
+        lifecycleBusy = true
+        sessionEpoch &+= 1
+        let epoch = sessionEpoch
+        defer { lifecycleBusy = false }
+
+        bootWatchdogTask?.cancel()
+        bootWatchdogTask = nil
+        demoLiveActivityStartTask?.cancel()
+        demoLiveActivityStartTask = nil
+        if let prior = session {
+            session = nil
+            await EmbeddedDemoFFI.stop(handleId: prior.handleId)
+            guard sessionEpoch == epoch else { return false }
+        }
+
+        debugLiveServerURL = serverURL
+        didAttemptRollbackForLoad = false
+        pendingDeepLink = nil
+        loadedUIVersion = nil
+        isActive = true
+        let wv = ensureWebView()
+        configureImpHostBridge(for: serverURL, in: wv, rotateEventChannel: true)
+        wv.isHidden = false
+        hostContainer?.bringSubviewToFront(wv)
+        loadGeneration &+= 1
+        currentLoadCommitted = false
+        isNativeIntakeReady = false
+        currentNavigation = wv.load(URLRequest(url: entryURL, cachePolicy: .reloadIgnoringLocalCacheData))
+        return true
+    }
+
+    /// Reloads the active Debug live host from origin, bypassing local HTTP caches.
+    func reloadDebugLiveHost() {
+        guard isActive, let serverURL = debugLiveServerURL, let wv = webView else { return }
+        loadGeneration &+= 1
+        currentLoadCommitted = false
+        isNativeIntakeReady = false
+        if let currentURL = wv.url, serverURL.contains(currentURL) {
+            currentNavigation = wv.reloadFromOrigin()
+        } else if let entryURL = DebugLiveHostConfig.entryURL(for: serverURL) {
+            currentNavigation = wv.load(URLRequest(url: entryURL, cachePolicy: .reloadIgnoringLocalCacheData))
+        }
+    }
+    #endif
+
     /// Hides the demo `WKWebView` and stops the embedded loopback server cleanly.
     func close() async {
         sessionEpoch &+= 1
@@ -384,6 +450,9 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
         isNativeIntakeReady = false
         loadGeneration &+= 1
         isActive = false
+        #if DEBUG
+        debugLiveServerURL = nil
+        #endif
         nativeIntakeController?.revokeSurface(.demo)
         loadedUIVersion = nil
         statusBarAppearance = nil
@@ -423,6 +492,11 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
         if let session, let wv = webView {
             configureImpHostBridge(for: session, in: wv, rotateEventChannel: false)
         }
+        #if DEBUG
+        if session == nil, let live = debugLiveServerURL, let wv = webView {
+            configureImpHostBridge(for: live, in: wv, rotateEventChannel: false)
+        }
+        #endif
         applyInsetsIfLoaded()
     }
 
@@ -436,6 +510,11 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
             if let session, let wv = webView {
                 configureImpHostBridge(for: session, in: wv, rotateEventChannel: false)
             }
+            #if DEBUG
+            if session == nil, let live = debugLiveServerURL, let wv = webView {
+                configureImpHostBridge(for: live, in: wv, rotateEventChannel: false)
+            }
+            #endif
         }
         applyConstraintsIfLoaded()
     }
@@ -487,12 +566,17 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
         }
         let frame = message.frameInfo.makeFrameContext(webViewURL: webView?.url)
         let request: ImpHostRequest
+        #if DEBUG
+        let gateIsOnline = debugLiveServerURL != nil
+        #else
+        let gateIsOnline = false
+        #endif
         do {
             request = try gate.authorize(
                 frame: frame,
                 body: message.body,
                 now: ProcessInfo.processInfo.systemUptime,
-                isOnline: false
+                isOnline: gateIsOnline
             )
             impHostGate = gate
         } catch let err as BridgeError {
@@ -591,13 +675,31 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         applyConstraintsIfLoaded()
+        #if DEBUG
+        if debugLiveServerURL != nil {
+            // Allow page-initiated reloads (e.g. SSE `frontend_reload`) to stay committed.
+            if navigation != currentNavigation {
+                loadGeneration &+= 1
+                isNativeIntakeReady = false
+            }
+            currentNavigation = navigation
+            currentLoadCommitted = true
+            return
+        }
+        #endif
         guard let current = currentNavigation, navigation == current else { return }
         currentLoadCommitted = true
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         applyConstraintsIfLoaded()
+        #if DEBUG
+        let isTrackedNavigation = debugLiveServerURL != nil
+            || (currentNavigation != nil && navigation == currentNavigation)
+        guard isTrackedNavigation else { return }
+        #else
         guard let current = currentNavigation, navigation == current else { return }
+        #endif
         currentLoadCommitted = true
         applyInsetsIfLoaded()
         if let queued = pendingDeepLink {
@@ -849,6 +951,13 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
     private func handleBootFailure(reason: String) {
         bootWatchdogTask?.cancel()
         bootWatchdogTask = nil
+        #if DEBUG
+        if debugLiveServerURL != nil {
+            // Never roll back or quarantine an OTA bundle when a Debug live host fails or restarts.
+            clearSnapshotOverlay(animated: false)
+            return
+        }
+        #endif
         guard isActive, !didAttemptRollbackForLoad else {
             clearSnapshotOverlay(animated: false)
             return
@@ -913,6 +1022,11 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
     }
 
     private func isSameDemoOrigin(_ url: URL) -> Bool {
+        #if DEBUG
+        if let live = debugLiveServerURL {
+            return live.contains(url)
+        }
+        #endif
         guard let session else { return false }
         return url.scheme?.lowercased() == "http" &&
             url.host == "127.0.0.1" &&
@@ -930,6 +1044,14 @@ final class EmbeddedDemoController: NSObject, WKNavigationDelegate, WKUIDelegate
         ) else {
             return
         }
+        configureImpHostBridge(for: serverURL, in: webView, rotateEventChannel: rotateEventChannel)
+    }
+
+    private func configureImpHostBridge(
+        for serverURL: NormalizedServerURL,
+        in webView: WKWebView,
+        rotateEventChannel: Bool
+    ) {
         let demoCapabilities = liveActivityManager.capabilities(
             extending: ImpromptuConstants.impHostDemoCapabilities
         )

@@ -163,6 +163,9 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         networkMonitor.onConnectivityChanged = { [weak self] online in
             guard let self else { return }
             Task { @MainActor in
+                if online, UIApplication.shared.applicationState == .active {
+                    self.scheduleAutomaticUIBundleCheck(trigger: .foreground)
+                }
                 await self.instanceManager.handleConnectivityChanged(online: online)
                 await self.directStoreCoordinator.handleConnectivityChanged(online: online)
             }
@@ -188,13 +191,27 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         nativeIntakeController.sweepAndIngestPendingShares()
         Task { @MainActor [weak self] in
             guard let self else { return }
+            #if DEBUG
+            let openedDebugLiveHost = await self.openDebugLiveHostIfConfigured()
+            if openedDebugLiveHost {
+                // Defer loading Zone A while the Debug live host covers it so
+                // `auto_open_last_instance` cannot race it or prompt biometrics.
+                self.zoneAReloadPendingOnShow = true
+            } else {
+                await self.reloadZoneAForActiveBundle(force: true)
+            }
+            #else
             await self.reloadZoneAForActiveBundle(force: true)
+            #endif
             let initialBundleStatus = await self.uiBundleManager.status()
             self.uiBundleUpdateCoordinator.recordExternalStatus(
                 initialBundleStatus,
                 isWebViewActive: self.demoController.isActive,
                 loadedVersion: self.demoController.loadedUIVersion
             )
+            if initialBundleStatus.pendingUpdateVersion != nil {
+                self.emitZoneAEvent(.uiBundleUpdated(status: initialBundleStatus))
+            }
             self.syncUIBundleBanner()
             await self.liveActivityManager.reconcileOnLaunch()
             _ = await self.directStoreCoordinator.restoreSavedProfilesIfPresent()
@@ -764,6 +781,11 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private func showZoneA() {
         cancelActiveOpen(advanceToken: true)
         let wasDemoActive = demoController.isActive
+        #if DEBUG
+        let wasDebugLive = demoController.debugLiveServerURL != nil
+        #else
+        let wasDebugLive = false
+        #endif
         if wasDemoActive {
             Task { @MainActor [weak self] in
                 await self?.demoController.close()
@@ -771,7 +793,7 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         }
         instanceManager.deactivateActiveSlot()
         hideZoneBContainer()
-        if wasDemoActive {
+        if wasDemoActive && !wasDebugLive {
             emitZoneAEvent(.demoExited)
         }
     }
@@ -1096,6 +1118,12 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     private func presentDemoEscapeSheet() {
+        #if DEBUG
+        if let liveURL = demoController.debugLiveServerURL {
+            presentDebugLiveHostEscapeSheet(serverURL: liveURL)
+            return
+        }
+        #endif
         Task { @MainActor [weak self] in
             guard let self,
                   self.demoController.isActive,
@@ -1248,31 +1276,79 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         showingManualUIBundleFeedback = false
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let applied = await self.uiBundleUpdateCoordinator.applyPendingUpdate { activated in
-                self.emitZoneAEvent(.uiBundleUpdated(status: activated))
-                if !self.zoneBContainer.isHidden {
-                    self.zoneAReloadPendingOnShow = true
-                    self.syncUIBundleBanner()
-                    if self.demoController.isActive {
-                        await self.demoController.hotReloadActiveBundle(expectedVersion: activated.activeVersion)
-                    }
+            _ = try? await self.applyPendingUIBundleUpdate(
+                yieldZoneAReload: false,
+                showBannerFeedback: true
+            )
+        }
+    }
+
+    /// Re-verifies, activates, and hot-reloads a staged OTA UI bundle after explicit user opt-in
+    /// (from the native Update/Reload pill, Demo escape sheet, or Zone A `uiBundle.apply`).
+    @discardableResult
+    private func applyPendingUIBundleUpdate(
+        yieldZoneAReload: Bool,
+        showBannerFeedback: Bool
+    ) async throws -> UIBundleStatus {
+        uiBundleBannerHideTask?.cancel()
+        uiBundleBannerHideTask = nil
+        showingManualUIBundleFeedback = false
+        if uiBundleUpdateCoordinator.pendingReloadVersion == nil {
+            let current = await uiBundleManager.status()
+            uiBundleUpdateCoordinator.recordExternalStatus(
+                current,
+                isWebViewActive: demoController.isActive,
+                loadedVersion: demoController.loadedUIVersion
+            )
+            if uiBundleUpdateCoordinator.pendingReloadVersion == nil {
+                syncUIBundleBanner()
+                return current
+            }
+        }
+        let applied = await uiBundleUpdateCoordinator.applyPendingUpdate { activated in
+            self.emitZoneAEvent(.uiBundleUpdated(status: activated))
+            if !self.zoneBContainer.isHidden {
+                self.zoneAReloadPendingOnShow = true
+                self.syncUIBundleBanner()
+                if self.demoController.isActive {
+                    await self.demoController.hotReloadActiveBundle(expectedVersion: activated.activeVersion)
+                }
+            } else {
+                if yieldZoneAReload {
+                    self.scheduleZoneAReloadForActiveBundle(force: false, yieldFirst: true)
                 } else {
                     await self.reloadZoneAForActiveBundle(force: false)
-                    if self.demoController.isActive {
-                        await self.demoController.hotReloadActiveBundle(expectedVersion: activated.activeVersion)
-                    }
+                }
+                if self.demoController.isActive {
+                    await self.demoController.hotReloadActiveBundle(expectedVersion: activated.activeVersion)
+                }
+                if showBannerFeedback {
                     self.showingManualUIBundleFeedback = true
                     self.scheduleTransientUIBundleBannerDismissIfNeeded()
-                    self.syncUIBundleBanner()
                 }
+                self.syncUIBundleBanner()
             }
-            if applied == nil, case .error = self.uiBundleUpdateCoordinator.inlineStatus {
-                self.emitZoneAEvent(.uiBundleUpdated(status: await self.uiBundleManager.status()))
-                self.showingManualUIBundleFeedback = true
-                self.scheduleTransientUIBundleBannerDismissIfNeeded()
-            }
-            self.syncUIBundleBanner()
         }
+        if let applied {
+            syncUIBundleBanner()
+            return applied
+        }
+        let current = await uiBundleManager.status()
+        if case let .error(message) = uiBundleUpdateCoordinator.inlineStatus {
+            emitZoneAEvent(.uiBundleUpdated(status: current))
+            if showBannerFeedback {
+                showingManualUIBundleFeedback = true
+                scheduleTransientUIBundleBannerDismissIfNeeded()
+            }
+            syncUIBundleBanner()
+            throw NSError(
+                domain: "\(configuration.bundleIdentifier).ui-bundle",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: message]
+            )
+        }
+        syncUIBundleBanner()
+        return current
     }
 
     @objc private func handleUIBundleDismissTapped() {
@@ -1302,7 +1378,12 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     private var canShowUIBundleBanner: Bool {
-        zoneBContainer.isHidden || demoController.isActive
+        #if DEBUG
+        if !zoneBContainer.isHidden, demoController.debugLiveServerURL != nil {
+            return false
+        }
+        #endif
+        return zoneBContainer.isHidden || demoController.isActive
     }
 
     private func scheduleTransientUIBundleBannerDismissIfNeeded() {
@@ -1618,6 +1699,13 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
 
         case let .uiBundleCheck(manifestURL):
             return (await performManualUIBundleCheck(manifestURL: manifestURL, showBannerFeedback: false)).toJSONValue()
+
+        case .uiBundleApply:
+            let updated = try await applyPendingUIBundleUpdate(
+                yieldZoneAReload: true,
+                showBannerFeedback: false
+            )
+            return updated.toJSONValue()
 
         case let .uiBundleSetPinned(pinned):
             let updated = try await uiBundleManager.setPinnedToBundled(pinned)
@@ -2133,6 +2221,71 @@ final class RootViewController: UIViewController, WKNavigationDelegate, WKUIDele
         }
         return reply
     }
+
+    #if DEBUG
+    /// Opens `--live-url` / `IMP_DEV_LIVE_URL` on launch (Debug builds only).
+    /// Reuses an existing paired instance when `baseURL` matches (preserving its Keychain session,
+    /// APNs push, and persistent partition while honoring `biometricLock`); otherwise opens the
+    /// host directly in `EmbeddedDemoController`'s isolated `.nonPersistent()` Zone B `WKWebView`.
+    private func openDebugLiveHostIfConfigured() async -> Bool {
+        guard let liveURL = DebugLiveHostConfig.resolve() else { return false }
+        if let snapshot = try? await coordinator.loadReconciledRegistry(),
+           let matched = snapshot.registry.instances.first(where: { instance in
+               (try? NormalizedServerURL.parse(instance.baseURL, requireExplicitScheme: true)) == liveURL
+           }) {
+            applyTheme(snapshot.registry.prefs.theme)
+            if snapshot.registry.prefs.biometricLock {
+                let unlocked = await evaluateBiometric(reason: "Unlock Impromptu to open live dev host")
+                guard unlocked else { return false }
+            }
+            if let outcome = try? await openInstance(pairingId: matched.pairingId, mode: .online, route: nil),
+               !outcome.superseded,
+               !zoneBContainer.isHidden {
+                return true
+            }
+            return false
+        }
+        isOpeningDemo = true
+        defer {
+            isOpeningDemo = false
+            nativeIntakeController.scheduleFlush()
+        }
+        cancelActiveOpen(advanceToken: true)
+        instanceManager.deactivateActiveSlot(endLiveActivity: true)
+        activeZoneBStatusBar = nil
+        demoController.updateInsets(currentSafeInsets())
+        demoController.updateConstraints(networkMonitor.currentConstraints())
+        guard await demoController.openDebugLiveHost(liveURL) else {
+            return false
+        }
+        activeZoneBStatusBar = demoController.statusBarAppearance
+        showZoneB()
+        return true
+    }
+
+    private func presentDebugLiveHostEscapeSheet(serverURL: NormalizedServerURL) {
+        guard demoController.isActive, presentedViewController == nil else { return }
+        let sheet = UIAlertController(
+            title: "Debug Live Host",
+            message: serverURL.baseURLString,
+            preferredStyle: .actionSheet
+        )
+        sheet.addAction(UIAlertAction(title: "Reload Live Host", style: .default) { [weak self] _ in
+            self?.demoController.reloadDebugLiveHost()
+        })
+        if liveActivityManager.isSupported {
+            sheet.addAction(UIAlertAction(title: "Dynamic Island Preview…", style: .default) { [weak self] _ in
+                self?.presentDemoLiveActivityPreviewSheet()
+            })
+        }
+        sheet.addAction(UIAlertAction(title: "Exit to Servers", style: .destructive) { [weak self] _ in
+            self?.showZoneA()
+        })
+        sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        configurePopover(sheet, sourceView: view)
+        present(sheet, animated: true)
+    }
+    #endif
 
     private func emitRegistryUpdated(_ registry: InstanceRegistry) async {
         instanceManager.refreshInstanceMetadata(from: registry)

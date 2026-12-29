@@ -407,7 +407,7 @@ public struct UIBundleManifest: Codable, Equatable, Sendable {
     }
 }
 
-/// Wire snapshot returned by `uiBundle.{status,setPinned,reset}` and `ui_bundle_updated`.
+/// Wire snapshot returned by `uiBundle.{status,apply,setPinned,reset}` and `ui_bundle_updated`.
 public struct UIBundleStatus: Equatable, Sendable {
     public let activeSource: UIBundleSource
     public let activeVersion: String
@@ -1344,24 +1344,42 @@ public actor UIBundleManager {
                 return UIBundleCheckResult(outcome: .updated, status: currentStatus())
             }
 
-            var fetchedFiles: [String: Data] = [:]
-            fetchedFiles.reserveCapacity(manifest.files.count)
-            for rel in manifest.files.keys.sorted() {
+            let sortedKeys = manifest.files.keys.sorted()
+            var fetchPlan: [(String, UIBundleFileEntry, URL)] = []
+            fetchPlan.reserveCapacity(sortedKeys.count)
+            for rel in sortedKeys {
                 let entry = manifest.files[rel]!
                 guard let fileURL = Self.resolveAssetURL(relativePath: rel, manifestURL: manifestURL) else {
                     throw UIBundleError.insecureManifestURL("cross-origin asset path '\(rel)'")
                 }
-                let data = try await fetcher.fetchData(from: fileURL)
-                guard UInt64(data.count) == entry.bytes else {
-                    throw UIBundleError.integrityFailure(
-                        "size mismatch for '\(rel)': expected \(entry.bytes), got \(data.count)"
-                    )
+                fetchPlan.append((rel, entry, fileURL))
+            }
+            let fetcher = self.fetcher
+            let fetchedFiles = try await withThrowingTaskGroup(
+                of: (String, Data).self,
+                returning: [String: Data].self
+            ) { group in
+                let initialCount = min(max(1, ImpromptuConstants.maxUIBundleFetchConcurrency), fetchPlan.count)
+                for idx in 0..<initialCount {
+                    let item = fetchPlan[idx]
+                    group.addTask {
+                        try await Self.fetchAndVerifyAsset(rel: item.0, entry: item.1, url: item.2, fetcher: fetcher)
+                    }
                 }
-                let sha = UIBundleManifest.sha256Hex(data)
-                guard sha == entry.sha256 else {
-                    throw UIBundleError.integrityFailure("sha256 mismatch for '\(rel)'")
+                var nextIndex = initialCount
+                var collected: [String: Data] = [:]
+                collected.reserveCapacity(fetchPlan.count)
+                while let (rel, data) = try await group.next() {
+                    collected[rel] = data
+                    if nextIndex < fetchPlan.count {
+                        let item = fetchPlan[nextIndex]
+                        nextIndex += 1
+                        group.addTask {
+                            try await Self.fetchAndVerifyAsset(rel: item.0, entry: item.1, url: item.2, fetcher: fetcher)
+                        }
+                    }
                 }
-                fetchedFiles[rel] = data
+                return collected
             }
 
             if state.pinnedToBundled {
@@ -1397,6 +1415,25 @@ public actor UIBundleManager {
         } catch {
             return reject("\(error)")
         }
+    }
+
+    private static func fetchAndVerifyAsset(
+        rel: String,
+        entry: UIBundleFileEntry,
+        url: URL,
+        fetcher: UIBundleFetching
+    ) async throws -> (String, Data) {
+        let data = try await fetcher.fetchData(from: url)
+        guard UInt64(data.count) == entry.bytes else {
+            throw UIBundleError.integrityFailure(
+                "size mismatch for '\(rel)': expected \(entry.bytes), got \(data.count)"
+            )
+        }
+        let sha = UIBundleManifest.sha256Hex(data)
+        guard sha == entry.sha256 else {
+            throw UIBundleError.integrityFailure("sha256 mismatch for '\(rel)'")
+        }
+        return (rel, data)
     }
 
     /// Atomically stages a manifest + file map into `.staging-<uuid>/`, runs full
@@ -2155,7 +2192,7 @@ public enum UIBundleInlineStatus: Equatable, Sendable {
     }
 }
 
-/// Coordinates the 3 OTA UI bundle check triggers (cold launch, foreground with a 60 s wall-clock
+/// Coordinates the 3 OTA UI bundle check triggers (cold launch, foreground with a 30 s wall-clock
 /// cooldown, and manual cooldown-bypassing check), deduplicates concurrent in-flight checks, and
 /// stages verified updates for explicit user opt-in (never silently activating or force-reloading
 /// a live `WKWebView` mid-session; once applied via `applyPendingUpdate`, persisted on disk for

@@ -14,8 +14,8 @@ export const UI_BUNDLE_MANIFEST_FILE = 'ui-bundle-manifest.json';
 /** Default single-origin HTTPS OTA `ui-bundle-manifest.json` URL (GitHub Pages custom domain). */
 export const DEFAULT_UI_BUNDLE_MANIFEST_URL =
   'https://www.danielsuo.com/impromptu/ui-bundle/ui-bundle-manifest.json';
-/** Minimum cooldown between unattended launch/foreground OTA UI bundle checks (5 min). */
-export const UI_BUNDLE_AUTO_CHECK_MIN_INTERVAL_MS = 300_000;
+/** Minimum cooldown between unattended launch/foreground OTA UI bundle checks (30 s). */
+export const UI_BUNDLE_AUTO_CHECK_MIN_INTERVAL_MS = 30_000;
 /** Supported `ui-bundle-manifest.json` schema version. */
 export const UI_BUNDLE_SCHEMA_VERSION = 1;
 /** Bounded `WKWebView` boot-ready handshake timeout before auto-rollback. */
@@ -62,6 +62,8 @@ export interface UiBundleStatus {
   readonly pinnedToBundled: boolean;
   readonly lastError?: string;
   readonly manifestUrl?: string;
+  /** Verified OTA bundle version staged on disk awaiting explicit user opt-in via `uiBundle.apply`. */
+  readonly pendingUpdateVersion?: string;
 }
 
 /** Outcome of a fail-closed live UI bundle check and atomic hot-reload attempt. */

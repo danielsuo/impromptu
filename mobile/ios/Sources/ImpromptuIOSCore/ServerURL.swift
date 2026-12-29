@@ -1233,3 +1233,67 @@ public enum ImpromptuURI: Equatable, Sendable {
         return .pair(rawURI: trimmed, serverURL: targetURL, code: code, instanceId: instanceId)
     }
 }
+
+#if DEBUG
+/// Debug-only launch override (`--live-url <url>` or `IMP_DEV_LIVE_URL`) pointing the native iOS
+/// shell straight at a live Impromptu host for rapid UI iteration.
+///
+/// Strictly excluded from Release and TestFlight builds. Reuses
+/// `NormalizedServerURL.parse(_:requireExplicitScheme:)` so only explicit `http://` (loopback/LAN,
+/// matching ATS `NSAllowsLocalNetworking`) and `https://` base URLs without credentials, query,
+/// fragment, or path traversal are accepted.
+public enum DebugLiveHostConfig {
+    public static let environmentKey = "IMP_DEV_LIVE_URL"
+    public static let launchArgumentFlag = "--live-url"
+
+    /// Resolves and validates a live-host override from process arguments (preferred) or
+    /// environment variables. When `--live-url` is explicitly supplied, a missing or invalid value
+    /// returns `nil` instead of silently falling back to `IMP_DEV_LIVE_URL`.
+    public static func resolve(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        arguments: [String] = ProcessInfo.processInfo.arguments
+    ) -> NormalizedServerURL? {
+        var explicitArgValue: String?
+        var sawExplicitFlag = false
+        let args = Array(arguments.dropFirst())
+        var idx = 0
+        while idx < args.count {
+            let arg = args[idx]
+            if arg == launchArgumentFlag {
+                sawExplicitFlag = true
+                if idx + 1 < args.count {
+                    explicitArgValue = args[idx + 1]
+                    idx += 2
+                } else {
+                    explicitArgValue = nil
+                    idx += 1
+                }
+            } else if arg.hasPrefix(launchArgumentFlag + "=") {
+                sawExplicitFlag = true
+                explicitArgValue = String(arg.dropFirst(launchArgumentFlag.count + 1))
+                idx += 1
+            } else {
+                idx += 1
+            }
+        }
+
+        let raw: String?
+        if sawExplicitFlag {
+            raw = explicitArgValue
+        } else {
+            raw = environment[environmentKey]
+        }
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed.utf8.count <= 2_048 else {
+            return nil
+        }
+        return try? NormalizedServerURL.parse(trimmed, requireExplicitScheme: true)
+    }
+
+    /// Canonical root `URL` (`<origin><basePath>/`) loaded into the Debug live-host `WKWebView`.
+    public static func entryURL(for serverURL: NormalizedServerURL) -> URL? {
+        URL(string: serverURL.baseURLString + "/")
+    }
+}
+#endif

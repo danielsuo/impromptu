@@ -293,6 +293,7 @@ public enum ZoneARequest: Equatable, Sendable {
     case demoExit
     case uiBundleStatus
     case uiBundleCheck(manifestURL: String?)
+    case uiBundleApply
     case uiBundleSetPinned(pinned: Bool)
     case uiBundleReset
 
@@ -473,6 +474,9 @@ public enum ZoneARequest: Equatable, Sendable {
                 manifestURL = str.trimmingCharacters(in: .whitespacesAndNewlines)
             }
             return .uiBundleCheck(manifestURL: manifestURL)
+
+        case "uiBundle.apply":
+            return .uiBundleApply
 
         case "uiBundle.setPinned":
             guard let pinned = args["pinned"]?.boolValue else {

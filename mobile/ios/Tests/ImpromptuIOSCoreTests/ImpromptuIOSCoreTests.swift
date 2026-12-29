@@ -1598,9 +1598,67 @@ final class ImpromptuIOSCoreTests: XCTestCase {
             .uiBundleCheck(manifestURL: "https://imp.example.com/ui-bundle-manifest.json")
         )
         XCTAssertThrowsError(try decode("uiBundle.check", ["manifestUrl": "http://imp.example.com/ui-bundle-manifest.json"]))
+        XCTAssertEqual(try decode("uiBundle.apply", [:]), .uiBundleApply)
         XCTAssertEqual(try decode("uiBundle.setPinned", ["pinned": true]), .uiBundleSetPinned(pinned: true))
         XCTAssertEqual(try decode("uiBundle.reset", [:]), .uiBundleReset)
     }
+
+    #if DEBUG
+    func testDebugLiveHostConfigResolution() {
+        XCTAssertNil(DebugLiveHostConfig.resolve(environment: [:], arguments: ["Impromptu"]))
+        XCTAssertNil(DebugLiveHostConfig.resolve(environment: ["IMP_DEV_LIVE_URL": "   "], arguments: ["Impromptu"]))
+
+        let fromEnv = DebugLiveHostConfig.resolve(
+            environment: ["IMP_DEV_LIVE_URL": "http://macbook.local:7700/"],
+            arguments: ["Impromptu"]
+        )
+        XCTAssertEqual(fromEnv?.baseURLString, "http://macbook.local:7700")
+        XCTAssertEqual(fromEnv.flatMap(DebugLiveHostConfig.entryURL)?.absoluteString, "http://macbook.local:7700/")
+
+        let fromArg = DebugLiveHostConfig.resolve(
+            environment: ["IMP_DEV_LIVE_URL": "http://127.0.0.1:7700"],
+            arguments: ["Impromptu", "--live-url", "https://dev.example.ts.net/sub/"]
+        )
+        XCTAssertEqual(fromArg?.baseURLString, "https://dev.example.ts.net/sub")
+        XCTAssertEqual(fromArg.flatMap(DebugLiveHostConfig.entryURL)?.absoluteString, "https://dev.example.ts.net/sub/")
+
+        let fromEqArg = DebugLiveHostConfig.resolve(
+            environment: [:],
+            arguments: ["Impromptu", "--live-url=http://192.168.1.42:7700"]
+        )
+        XCTAssertEqual(fromEqArg?.baseURLString, "http://192.168.1.42:7700")
+
+        // Explicit missing or invalid --live-url fails closed without falling back to env.
+        XCTAssertNil(DebugLiveHostConfig.resolve(
+            environment: ["IMP_DEV_LIVE_URL": "http://127.0.0.1:7700"],
+            arguments: ["Impromptu", "--live-url"]
+        ))
+        XCTAssertNil(DebugLiveHostConfig.resolve(
+            environment: ["IMP_DEV_LIVE_URL": "http://127.0.0.1:7700"],
+            arguments: ["Impromptu", "--live-url", "javascript:alert(1)"]
+        ))
+
+        for rejected in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,hi",
+            "impromptu://pair?v=1",
+            "macbook.local:7700",
+            "http://user:pass@127.0.0.1:7700",
+            "http://127.0.0.1:7700/?token=secret",
+            "http://127.0.0.1:7700/#frag",
+            "http://127.0.0.1:7700/../etc",
+            "http://example.com:7700",
+            "http://100.64.0.1:7700",
+            "http://dev.example.ts.net:7700",
+        ] {
+            XCTAssertNil(
+                DebugLiveHostConfig.resolve(environment: ["IMP_DEV_LIVE_URL": rejected], arguments: ["Impromptu"]),
+                "Expected DebugLiveHostConfig to reject \(rejected)"
+            )
+        }
+    }
+    #endif
 
     func testUIBundleHotReloadAllowlistSignaturesAtomicSwapAndRollback() async throws {
         // Apple Guideline 2.5.2 allowlist rejects native binaries, WASM, scripts, and traversal.
@@ -2256,7 +2314,7 @@ final class ImpromptuIOSCoreTests: XCTestCase {
 
     @MainActor
     func testUIBundleUpdateCoordinatorTriggersCooldownDedupeAndDeferredReload() async throws {
-        XCTAssertEqual(ImpromptuConstants.uiBundleAutoCheckMinIntervalSeconds, 60.0)
+        XCTAssertEqual(ImpromptuConstants.uiBundleAutoCheckMinIntervalSeconds, 30.0)
 
         let signingKey = Curve25519.Signing.PrivateKey()
         let pubHex = signingKey.publicKey.rawRepresentation.map { String(format: "%02x", $0) }.joined()
@@ -2335,8 +2393,8 @@ final class ImpromptuIOSCoreTests: XCTestCase {
         )
         XCTAssertEqual(repeatCold, .skipped(.coldLaunchAlreadyTriggered))
 
-        // (b) Foreground toggles strictly under 60s are skipped; >= 60s triggers a check.
-        for offset: Int64 in [1_000, 30_000, 59_999] {
+        // (b) Foreground toggles strictly under 30s are skipped; >= 30s triggers a check.
+        for offset: Int64 in [1_000, 15_000, 29_999] {
             clock.set(1_000_000 + offset)
             let skipped = await coord.triggerCheck(
                 .foreground,
@@ -2349,11 +2407,11 @@ final class ImpromptuIOSCoreTests: XCTestCase {
         let reqsDuringCooldown = await fetcher.manifestRequests()
         XCTAssertEqual(reqsDuringCooldown.count, 1)
 
-        // (e) At exactly +60s, foreground downloads & stages signed v2 for explicit user opt-in
+        // (e) At exactly +30s, foreground downloads & stages signed v2 for explicit user opt-in
         // WITHOUT silently activating it or auto-reloading the active WebView.
         await fetcher.setManifest(url: feedURL, stub: .response(data: v2Man, etag: "\"etag-v2\""))
         await fetcher.setAssets(baseURL: baseURL, files: v2Files)
-        clock.set(1_060_000)
+        clock.set(1_030_000)
         let fgUpdate = await coord.triggerCheck(
             .foreground,
             isOnline: true,
@@ -2361,7 +2419,7 @@ final class ImpromptuIOSCoreTests: XCTestCase {
             loadedVersion: { viewState.loadedVersion }
         )
         guard case let .completed(fgRes, fgDedup, fgPending) = fgUpdate else {
-            return XCTFail("Expected foreground check at +60s to complete, got \(fgUpdate)")
+            return XCTFail("Expected foreground check at +30s to complete, got \(fgUpdate)")
         }
         XCTAssertEqual(fgRes.outcome, .updated)
         XCTAssertEqual(fgRes.status.activeSource, .bundled)
@@ -2377,7 +2435,7 @@ final class ImpromptuIOSCoreTests: XCTestCase {
         XCTAssertEqual(coord.visibleReloadBannerVersion, "v2-live")
         XCTAssertEqual(coord.inlineStatus, .updateReady(version: "v2-live"))
         XCTAssertEqual(coord.inlineStatus.displayText, "UI update ready — Reload")
-        XCTAssertEqual(coord.lastCheckedAtMs, 1_060_000)
+        XCTAssertEqual(coord.lastCheckedAtMs, 1_030_000)
         XCTAssertEqual(viewState.reloads, [])
         let assetsAfterV2 = await fetcher.assetRequests()
         XCTAssertEqual(assetsAfterV2.count, 2)
@@ -2400,9 +2458,9 @@ final class ImpromptuIOSCoreTests: XCTestCase {
         XCTAssertEqual(nextLaunchStatus.activeVersion, "v1-bundled")
         XCTAssertEqual(nextLaunchStatus.pendingUpdateVersion, "v2-live")
 
-        // (c) & (d) Manual check at +5s bypasses the 60s cooldown, hits HTTP 304 with zero asset
+        // (c) & (d) Manual check at +5s bypasses the 30s cooldown, hits HTTP 304 with zero asset
         // redownload, deduplicates concurrent manual/foreground checks, and re-surfaces the pill.
-        clock.set(1_065_000)
+        clock.set(1_035_000)
         let reqsBeforeManual = await fetcher.manifestRequests()
         await fetcher.armManifestGate()
         let t1 = Task { @MainActor in
@@ -2456,7 +2514,7 @@ final class ImpromptuIOSCoreTests: XCTestCase {
         XCTAssertEqual(pend2, "v2-live")
         XCTAssertEqual(pend3, "v2-live")
         XCTAssertEqual(coord.visibleReloadBannerVersion, "v2-live")
-        XCTAssertEqual(coord.lastCheckedAtMs, 1_065_000)
+        XCTAssertEqual(coord.lastCheckedAtMs, 1_035_000)
         let reqsAfterManual = await fetcher.manifestRequests()
         XCTAssertEqual(reqsAfterManual.count, reqsBeforeManual.count + 1)
         XCTAssertEqual(reqsAfterManual.last?.ifNoneMatch, "\"etag-v2\"")

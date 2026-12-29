@@ -99,9 +99,48 @@ workspace and compiles strictly against `@imp/theme`, `@imp/core`, and
 cargo test --manifest-path mobile/rust/Cargo.toml
 node --experimental-strip-types --no-warnings mobile/tests/zone_a.test.ts
 ./mobile/tests/ios_toolchain_test.sh
+./mobile/tests/ios_dev_run_test.sh
 ./mobile/tests/mobile_release_test.sh
 ./mobile/tests/ota_bundle_publish_test.sh
 ```
+
+## Fast Mac-to-iPhone Dev Loop (No TestFlight)
+
+Use `mobile/ios/scripts/dev_run.sh` on macOS (Xcode 27+) to build, install, and
+launch directly onto a paired USB or wireless iPhone via `xcodebuild` +
+`xcrun devicectl`, reusing warm gitignored `DerivedData/` (under `mobile/ios/`)
+and `rust/target/` (under `mobile/`) for ~15–45s incremental builds (~10–15s
+Swift-only). Set `DEVELOPMENT_TEAM` once in untracked `Config/Local.xcconfig`
+(alongside `mobile/ios/Config/Signing.xcconfig`, or via the environment) for
+physical devices; `--simulator` builds unsigned with zero signing secrets.
+
+```sh
+# Auto-detect connected USB/wireless iPhone (prefers connected, wired, iPhone)
+./mobile/ios/scripts/dev_run.sh
+
+# Fast Swift-only rebuild to a named iPhone or UDID
+./mobile/ios/scripts/dev_run.sh --device "My iPhone" --skip-rust --skip-web
+
+# Debug-only live-host reload (< 1s UI iteration inside the real native shell)
+./mobile/ios/scripts/dev_run.sh --skip-rust --skip-web --live-url http://macbook.local:7700
+
+# Unsigned iOS Simulator fallback or preview planned commands without building
+./mobile/ios/scripts/dev_run.sh --simulator --live-url http://127.0.0.1:7700
+./mobile/ios/scripts/dev_run.sh --simulator --dry-run
+```
+
+- `--live-url` (or `IMP_DEV_LIVE_URL`, forwarded via
+  `DEVICECTL_CHILD_IMP_DEV_LIVE_URL` / `SIMCTL_CHILD_IMP_DEV_LIVE_URL`) is
+  compiled strictly under `#if DEBUG` and rejected with `--release`; Release and
+  TestFlight builds ignore it completely. It accepts explicit `http://` on
+  loopback/LAN (matching ATS `NSAllowsLocalNetworking`) and `https://` for
+  remote/Tailscale hosts, with no credentials, query, or fragment. If the URL
+  matches a paired server in `InstanceRegistry`, it opens that paired instance
+  online (preserving Keychain session and APNs, honoring biometric lock);
+  otherwise it loads inside an isolated non-persistent Zone B `WKWebView` with
+  safe-area insets, haptics, status bar sync, Live Activities, Share/native
+  intake, and a **Reload Live Host** / **Exit to Servers** sheet without
+  touching OTA bundle state.
 
 ## Pairing iOS With a Local OSS Host
 
@@ -195,9 +234,17 @@ node --experimental-strip-types --no-warnings mobile/tests/zone_a.test.ts
   cross-origin `301` redirect to `http://www.danielsuo.com` and GitHub Releases'
   cross-origin `302` redirects, both blocked by
   `SameOriginBundleRedirectGuard`). Installed TestFlight apps automatically
-  verify and hot-reload on launch / foreground (5-minute cooldown) with instant
-  rollback to the app-bundled UI and one-tap **Pin / Reset to Bundled UI**—no
-  TestFlight rebuild required.
+  check `ui-bundle-manifest.json` on cold launch, foreground resume, and active
+  reconnect (30-second debounce, `ETag`/`If-None-Match` conditional `GET` so
+  `304 Not Modified` checks download zero bytes, skipped while offline), plus
+  on-demand via **Check for UI update** in Zone A Settings or the Demo menu.
+  Verified updates (Ed25519 signature, `min_app_version`, bounded 6-way
+  concurrent per-file SHA-256) stage atomically on disk and surface a
+  non-blocking one-tap **Update** / **Reload** pill (and **Update UI** in Zone A
+  Settings via `uiBundle.apply`) rather than silently swapping mid-session; once
+  applied, the bundle persists locally with the 5-second boot-handshake rollback
+  to the app-bundled UI and one-tap **Pin / Reset to Bundled UI**—no TestFlight
+  rebuild required.
 - **Native / Store / server pushes (`mobile/ios/**`, `mobile/rust/**`,
   `mobile/src/**`, `store/**`, `packages/store/src/**`, `ui/src/**`):**
   `.github/workflows/ios.yml` cross-compiles `libimpromptu_mobile.a`, embeds the

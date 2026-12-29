@@ -2287,7 +2287,16 @@ export class ZoneAController {
       if (this.#disposed) return res;
       this.#uiBundle = res.status;
       this.#uiBundleBusy = false;
-      if (res.outcome === 'updated') {
+      if (
+        (res.outcome === 'updated' || res.outcome === 'up_to_date') &&
+        res.status.pendingUpdateVersion &&
+        !res.status.pinnedToBundled
+      ) {
+        this.#notice = {
+          tone: 'info',
+          message: `UI update ${res.status.pendingUpdateVersion} is ready — tap Update UI to reload.`,
+        };
+      } else if (res.outcome === 'updated') {
         this.#notice = {
           tone: 'info',
           message: `Updated Impromptu UI to ${res.status.activeVersion}.`,
@@ -2321,6 +2330,57 @@ export class ZoneAController {
       this.#notice = {
         tone: 'danger',
         message: err instanceof ZoneABridgeError ? err.message : 'UI update check failed.',
+      };
+      this.#emit();
+      return null;
+    }
+  }
+
+  /** Explicitly activates and hot-reloads a verified staged OTA UI bundle (`uiBundle.apply`). */
+  async applyUiBundle(): Promise<UiBundleStatus | null> {
+    if (this.#disposed || this.#uiBundleBusy) return null;
+    const prevActive = this.#uiBundle?.activeVersion;
+    const prevPending = this.#uiBundle?.pendingUpdateVersion;
+    this.#uiBundleBusy = true;
+    this.#notice = null;
+    this.#emit();
+    try {
+      const status = await this.#bridge.applyUiBundle();
+      if (this.#disposed) return status;
+      this.#uiBundle = status;
+      this.#uiBundleBusy = false;
+      if (status.pinnedToBundled) {
+        this.#notice = {
+          tone: 'info',
+          message: `Pinned to bundled UI (${status.bundledVersion}).`,
+        };
+      } else if (status.pendingUpdateVersion) {
+        this.#notice = {
+          tone: 'info',
+          message: `UI update ${status.pendingUpdateVersion} is ready — tap Update UI to reload.`,
+        };
+      } else if (
+        (prevPending !== undefined && status.activeVersion === prevPending) ||
+        (prevActive !== undefined && status.activeVersion !== prevActive)
+      ) {
+        this.#notice = {
+          tone: 'info',
+          message: `Updated Impromptu UI to ${status.activeVersion}.`,
+        };
+      } else {
+        this.#notice = {
+          tone: 'info',
+          message: `Impromptu UI is up to date (${status.activeVersion}).`,
+        };
+      }
+      this.#emit();
+      return status;
+    } catch (err) {
+      if (this.#disposed) return null;
+      this.#uiBundleBusy = false;
+      this.#notice = {
+        tone: 'danger',
+        message: err instanceof ZoneABridgeError ? err.message : 'Unable to apply UI update.',
       };
       this.#emit();
       return null;

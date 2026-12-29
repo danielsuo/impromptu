@@ -1894,6 +1894,7 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
     );
     const uiStatus = state.uiBundle;
     const isHot = uiStatus?.activeSource === 'hot_reload';
+    const pendingVersion = uiStatus && !uiStatus.pinnedToBundled ? uiStatus.pendingUpdateVersion : undefined;
     const sourceBadge = badge(
       doc,
       isHot ? 'Live update' : 'Bundled',
@@ -1914,6 +1915,31 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
     versionText.dataset['testid'] = 'settings-ui-bundle-version';
     const bundleMeta = el(doc, 'div', 'imp-za-bundle-meta');
     bundleMeta.append(sourceBadge, versionText);
+    if (pendingVersion) {
+      const pendingBadge = badge(doc, `Ready: ${pendingVersion}`, 'accent', { size: 'sm' });
+      pendingBadge.dataset['testid'] = 'settings-ui-bundle-pending';
+      bundleMeta.appendChild(pendingBadge);
+    }
+
+    const bundleControls: HTMLElement[] = [bundleMeta];
+    if (pendingVersion) {
+      const pendingActions = el(doc, 'div', 'imp-za-btn-row');
+      pendingActions.appendChild(
+        button(
+          doc,
+          state.uiBundleBusy ? 'Updating…' : 'Update UI',
+          () => void controller.applyUiBundle(),
+          {
+            variant: 'primary',
+            size: 'sm',
+            leadingIcon: 'refresh-cw',
+            disabled: state.uiBundleBusy,
+            testId: 'settings-ui-bundle-apply',
+          },
+        ),
+      );
+      bundleControls.push(pendingActions);
+    }
 
     const bundleActions = el(doc, 'div', 'imp-za-btn-row');
     bundleActions.append(
@@ -1969,15 +1995,19 @@ export function mountZoneA(opts: MountZoneAOptions): () => void {
       }),
     );
 
+    bundleControls.push(bundleActions);
+
     bundleCat.append(
       settingRow(
         'Active UI bundle',
         'ui.bundle',
         uiStatus?.lastError
           ? `Last check kept current UI: ${uiStatus.lastError}`
-          : 'Auto-synced with every app update; SHA-256 verified before activation.',
-        [bundleMeta, bundleActions],
-        isHot,
+          : pendingVersion
+            ? `Verified UI update ${pendingVersion} is staged and ready to reload.`
+            : 'Auto-synced with every app update; SHA-256 verified before activation.',
+        bundleControls,
+        isHot || Boolean(pendingVersion),
       ),
       settingRow(
         'Pin bundled UI',
