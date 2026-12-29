@@ -21,11 +21,13 @@ use impromptu_store::{
     StoreFileAction, StoreFileResult, StoreRead, StoreReadFn, StoreServerAuth, POLICY_RBAC,
 };
 use impromptu_store_http::{
-    parse_weak_etag, AuthConfig, AuthScope, DeviceAuthStore, DeviceScope, DigestTokenAuthBackend,
-    LeaseAcquireRequest, OidcAuthConfig, Principal, ProxyAuthConfig, ReadProjectionOpts,
-    ReadRequest, ScopeTokenResponse, StoreHttpConfig, StoreHttpServer, TailscaleIdentityConfig,
-    TailscaleServeUnixListener, TokenGrant, DEFAULT_MOBILE_OIDC_REDIRECT_URI, PRINCIPAL_HEADER,
-    SCOPE_TOKEN_HEADER,
+    parse_weak_etag, AuthConfig, AuthScope, CloudBootstrapInput, DeviceAuthStore, DeviceScope,
+    DigestTokenAuthBackend, LeaseAcquireRequest, OidcAuthConfig, PairStartInput, Principal,
+    ProxyAuthConfig, PushConfig, ReadProjectionOpts, ReadRequest, ScopeTokenResponse,
+    StoreHttpConfig, StoreHttpHandle, StoreHttpServer, TailscaleIdentityConfig,
+    TailscaleServeUnixListener, TokenGrant, TokenPairOutput, DEFAULT_MOBILE_OIDC_REDIRECT_URI,
+    DEVICES_DB_FILENAME, HOST_DEVICE_COOKIE_NAME, HOST_SESSION_COOKIE_NAME, PRINCIPAL_HEADER,
+    PUSH_DB_FILENAME, SCOPE_TOKEN_HEADER,
 };
 use p256::ecdsa::signature::Signer as _;
 use p256::ecdsa::{Signature, SigningKey};
@@ -1119,7 +1121,10 @@ async fn proxy_auth_and_x_impromptu_principal_lockdown_in_multi_user() {
     h2.shutdown().await.unwrap();
 }
 
-async fn send_raw_unix_http(sock: &std::path::Path, req_str: &str) -> (u16, String) {
+async fn send_raw_unix_http_full(
+    sock: &std::path::Path,
+    req_str: &str,
+) -> (u16, String, String) {
     let mut stream = UnixStream::connect(sock).await.unwrap();
     stream.write_all(req_str.as_bytes()).await.unwrap();
     let mut buf = Vec::new();
@@ -1131,7 +1136,15 @@ async fn send_raw_unix_http(sock: &std::path::Path, req_str: &str) -> (u16, Stri
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
-    let body = txt.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default();
+    let (headers, body) = txt
+        .split_once("\r\n\r\n")
+        .map(|(h, b)| (h.to_string(), b.to_string()))
+        .unwrap_or_else(|| (txt, String::new()));
+    (status, headers, body)
+}
+
+async fn send_raw_unix_http(sock: &std::path::Path, req_str: &str) -> (u16, String) {
+    let (status, _, body) = send_raw_unix_http_full(sock, req_str).await;
     (status, body)
 }
 
@@ -1276,6 +1289,7 @@ struct NodeFaultBackend {
     faults: Mutex<HashMap<String, NodeFault>>,
     file_actions: Mutex<Vec<(String, &'static str)>>,
     on_commit_put_node: Mutex<HashMap<String, CommitHook>>,
+    on_read_node: Mutex<HashMap<String, CommitHook>>,
 }
 
 impl NodeFaultBackend {
@@ -1285,6 +1299,7 @@ impl NodeFaultBackend {
             faults: Mutex::new(HashMap::new()),
             file_actions: Mutex::new(Vec::new()),
             on_commit_put_node: Mutex::new(HashMap::new()),
+            on_read_node: Mutex::new(HashMap::new()),
         })
     }
 
@@ -1306,6 +1321,13 @@ impl NodeFaultBackend {
 
     fn on_next_put_node(&self, id: &str, hook: impl FnOnce(&MemoryBackend) + Send + 'static) {
         self.on_commit_put_node
+            .lock()
+            .unwrap()
+            .insert(id.to_string(), Box::new(hook));
+    }
+
+    fn on_next_read_node(&self, id: &str, hook: impl FnOnce(&MemoryBackend) + Send + 'static) {
+        self.on_read_node
             .lock()
             .unwrap()
             .insert(id.to_string(), Box::new(hook));
@@ -1354,6 +1376,10 @@ impl StoreBackend for NodeFaultBackend {
 
     fn read(&self, req: StoreRead) -> Result<impromptu_store::StoreReadResult, String> {
         if let StoreRead::Node { ref id } = req {
+            let hook = self.on_read_node.lock().unwrap().remove(id);
+            if let Some(f) = hook {
+                f(&self.inner);
+            }
             if let Some(fault) = self.faults.lock().unwrap().get(id).cloned() {
                 return match fault {
                     NodeFault::Err(msg) => Err(msg.to_string()),
@@ -3745,4 +3771,1169 @@ async fn empty_roster_multi_user_separates_weak_etag_viewer_segment_on_read() {
 
     su_handle.shutdown().await.unwrap();
     mu_handle.shutdown().await.unwrap();
+}
+
+const SSO_TEST_RELAY_URL: &str = "https://relay.example.com/push";
+
+fn upsert_full_member(backend: &MemoryBackend, principal: &str, role: &str, status: &str) {
+    let now_ms = epoch_now_ms();
+    let values = std::collections::BTreeMap::from([
+        ("principal".into(), SqlVal::Text(principal.into())),
+        ("external_iss".into(), SqlVal::Null),
+        ("external_sub".into(), SqlVal::Null),
+        ("role".into(), SqlVal::Text(role.into())),
+        ("status".into(), SqlVal::Text(status.into())),
+        ("invited_by".into(), SqlVal::Text(principal.into())),
+        ("joined_at_ms".into(), SqlVal::Int(now_ms)),
+        ("updated_at_ms".into(), SqlVal::Int(now_ms)),
+    ]);
+    backend
+        .commit(
+            &[],
+            &[CommitOp::TablePut {
+                table: "store_members".into(),
+                pk: SqlVal::Text(principal.into()),
+                values,
+                actor: "store".into(),
+                silent: false,
+            }],
+        )
+        .expect("upsert full store_members");
+}
+
+fn read_device_json(db_path: &std::path::Path, device_id: &str) -> Value {
+    let db: Value = serde_json::from_slice(&std::fs::read(db_path).unwrap()).unwrap();
+    db["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["device_id"] == device_id)
+        .unwrap_or_else(|| panic!("device {device_id} missing from devices.db"))
+        .clone()
+}
+
+fn mutate_device_json(
+    db_path: &std::path::Path,
+    device_id: &str,
+    edit: impl FnOnce(&mut Value),
+) {
+    let mut db: Value = serde_json::from_slice(&std::fs::read(db_path).unwrap()).unwrap();
+    let dev = db["devices"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|d| d["device_id"] == device_id)
+        .unwrap_or_else(|| panic!("device {device_id} missing from devices.db"));
+    edit(dev);
+    let mut raw = serde_json::to_vec(&db).unwrap();
+    raw.push(b'\n');
+    std::fs::write(db_path, raw).unwrap();
+}
+
+fn device_is_revoked(dev: &DeviceAuthStore, device_id: &str) -> bool {
+    dev.list_devices(None)
+        .unwrap()
+        .into_iter()
+        .find(|d| d.device_id == device_id)
+        .unwrap_or_else(|| panic!("device {device_id} missing"))
+        .revoked_at_ms
+        .is_some()
+}
+
+async fn post_token_refresh(http: &Client, base: &str, refresh_token: &str) -> reqwest::Response {
+    http.post(format!("{base}/api/auth/token"))
+        .json(&json!({
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+        }))
+        .send()
+        .await
+        .unwrap()
+}
+
+async fn assert_member_revoked_403(resp: reqwest::Response, ctx: &str) -> Value {
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{ctx}: status");
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(
+        body,
+        json!({
+            "ok": false,
+            "code": "E_PERMISSION_DENIED",
+            "error": "member_revoked",
+        }),
+        "{ctx}: body"
+    );
+    assert!(body.get("access_token").is_none(), "{ctx}: unexpected access_token");
+    assert!(body.get("refresh_token").is_none(), "{ctx}: unexpected refresh_token");
+    body
+}
+
+async fn put_test_push_sub(http: &Client, base: &str, tok: &str, sub_id: &str) {
+    let resp = http
+        .put(format!("{base}/api/push/subscriptions/{sub_id}"))
+        .bearer_auth(tok)
+        .json(&json!({
+            "transport": "relay",
+            "relay_url": SSO_TEST_RELAY_URL,
+            "relay_token": format!("relay-tok-{sub_id}"),
+            "route_id": format!("route-{sub_id}"),
+            "mode": "wake",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED, "put push sub {sub_id}");
+}
+
+fn read_push_sub_ids(path: &std::path::Path) -> Vec<String> {
+    let db: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let mut ids: Vec<String> = db["subscriptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap().to_string())
+        .collect();
+    ids.sort();
+    ids
+}
+
+fn append_test_push_sub(
+    path: &std::path::Path,
+    sub_id: &str,
+    principal: &str,
+    device_id: &str,
+) {
+    let mut db: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let subs = db["subscriptions"].as_array_mut().unwrap();
+    let mut rec = subs[0].clone();
+    rec["id"] = json!(sub_id);
+    rec["principal"] = json!(principal);
+    rec["route_id"] = json!(format!("route-{sub_id}"));
+    rec["device_id"] = json!(device_id);
+    subs.push(rec);
+    std::fs::write(path, serde_json::to_vec(&db).unwrap()).unwrap();
+}
+
+async fn open_sse_with_cookie(http: &Client, base: &str, cookie: &str) -> reqwest::Response {
+    let mut resp = http
+        .get(format!("{base}/api/v1/events"))
+        .header(reqwest::header::COOKIE, cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "open SSE with cookie");
+    let first = tokio::time::timeout(Duration::from_secs(2), resp.chunk())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&first).contains("event: hello"));
+    resp
+}
+
+fn extract_raw_set_cookie(raw_headers: &str, name: &str) -> String {
+    let prefix = format!("{name}=");
+    raw_headers
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(k, _)| k.trim().eq_ignore_ascii_case("set-cookie"))
+        .map(|(_, v)| v.trim())
+        .find(|v| v.starts_with(&prefix) && !v.contains("Max-Age=0"))
+        .unwrap_or_else(|| panic!("missing Set-Cookie {name} in:\n{raw_headers}"))
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+async fn bridge_device_session_cookie(http: &Client, base: &str, access_token: &str) -> String {
+    let resp = http
+        .post(format!("{base}/api/auth/session"))
+        .bearer_auth(access_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "POST /api/auth/session");
+    extract_session_cookie(&resp)
+}
+
+async fn mint_oidc_device_pair(
+    http: &Client,
+    base: &str,
+    idp: &MockIdpState,
+    code_name: &str,
+) -> TokenPairOutput {
+    let resp = run_oidc_direct_exchange(http, base, idp, code_name).await;
+    assert_eq!(resp.status(), StatusCode::OK, "oidc exchange {code_name}");
+    resp.json().await.unwrap()
+}
+
+async fn pair_standard_device(
+    http: &Client,
+    base: &str,
+    dev: &DeviceAuthStore,
+    principal: &str,
+    scope: DeviceScope,
+    tailscale_login: Option<&str>,
+) -> TokenPairOutput {
+    let offer = dev
+        .start_pairing(PairStartInput {
+            principal: principal.to_string(),
+            scope,
+            label: Some("Paired Laptop".into()),
+            ttl_secs: 300,
+            base_url: None,
+            instance_id: dev.instance_id().to_string(),
+        })
+        .unwrap();
+    let mut req = http
+        .post(format!("{base}/api/auth/pair/exchange"))
+        .json(&json!({ "code": offer.code, "platform": "linux" }));
+    if let Some(login) = tailscale_login {
+        req = req.header("tailscale-user-login", login);
+    }
+    let resp = req.send().await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "pair exchange for {principal}");
+    resp.json().await.unwrap()
+}
+
+async fn spawn_oidc_device_server(
+    backend: Arc<dyn StoreBackend>,
+    dev: &DeviceAuthStore,
+    issuer: &str,
+    server_mu: bool,
+    with_push: bool,
+    grants: &[(&str, &str, AuthScope)],
+) -> StoreHttpHandle {
+    let auth = Arc::new(DigestTokenAuthBackend::new(dev.instance_id()));
+    for &(tok, principal, scope) in grants {
+        auth.insert(tok, TokenGrant::bearer(Principal::parse(principal).unwrap(), scope))
+            .unwrap();
+    }
+    let cfg = StoreHttpConfig {
+        sse_revocation_poll_ms: 50,
+        trusted_proxies: vec!["127.0.0.1/32".parse().unwrap()],
+        auth: AuthConfig {
+            oidc: make_test_oidc_config(issuer),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut builder = StoreHttpServer::builder(backend)
+        .config(cfg)
+        .server_auth(StoreServerAuth::with_secret([0x61u8; 32], None).with_multi_user(server_mu))
+        .auth_backend(auth)
+        .device_auth(dev.clone());
+    if with_push {
+        builder = builder.push_config(PushConfig {
+            enabled: true,
+            allowed_relays: vec![SSO_TEST_RELAY_URL.into()],
+            vapid_subject: None,
+        });
+    }
+    builder
+        .build()
+        .unwrap()
+        .spawn(TcpListener::bind("127.0.0.1:0").await.unwrap())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn oidc_and_tailscale_mode_a_device_tokens_revoke_on_roster_and_mode_transitions() {
+    let (issuer, idp) = spawn_mock_idp().await;
+    let http = no_redirect_client();
+    let mut seq = 0usize;
+
+    #[derive(Clone, Copy)]
+    enum Transition {
+        PopulatedRemoval,
+        SoleMemberDeletion { server_mu: bool, meta_mu: bool },
+        SingleToMultiFlip { ensure_empty: bool },
+    }
+
+    let cases = [
+        ("pop-owner", Transition::PopulatedRemoval, "owner", false),
+        ("pop-guest-ro", Transition::PopulatedRemoval, "guest", false),
+        ("pop-dev-ro", Transition::PopulatedRemoval, "owner", true),
+        (
+            "sole-srv-owner",
+            Transition::SoleMemberDeletion { server_mu: true, meta_mu: false },
+            "owner",
+            false,
+        ),
+        (
+            "sole-meta-guest-ro",
+            Transition::SoleMemberDeletion { server_mu: false, meta_mu: true },
+            "guest",
+            false,
+        ),
+        (
+            "su-flip-absent-full",
+            Transition::SingleToMultiFlip { ensure_empty: false },
+            "",
+            false,
+        ),
+        (
+            "su-flip-empty-ro",
+            Transition::SingleToMultiFlip { ensure_empty: true },
+            "",
+            true,
+        ),
+    ];
+
+    for (ctx, transition, alice_role, narrow_device_ro) in cases {
+        let backend = MemoryBackend::new();
+        let server_mu = match transition {
+            Transition::PopulatedRemoval => {
+                ensure_and_upsert_member(&backend, "human:carol", "owner", "active");
+                ensure_and_upsert_member(&backend, "human:alice", alice_role, "active");
+                true
+            }
+            Transition::SoleMemberDeletion { server_mu, meta_mu } => {
+                if meta_mu {
+                    put_node(&backend, "store:meta", &[], json!({ "tenancy": "multi_user" }));
+                }
+                ensure_and_upsert_member(&backend, "human:alice", alice_role, "active");
+                server_mu
+            }
+            Transition::SingleToMultiFlip { ensure_empty } => {
+                if ensure_empty {
+                    backend.ensure_table_spec(&store_members_table()).unwrap();
+                }
+                false
+            }
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join(DEVICES_DB_FILENAME);
+        let dev = DeviceAuthStore::open(dir.path()).unwrap();
+        let handle = spawn_oidc_device_server(
+            Arc::new(backend.clone()),
+            &dev,
+            &issuer,
+            server_mu,
+            false,
+            &[],
+        )
+        .await;
+        let base = handle.base_url();
+
+        seq += 1;
+        let pair = mint_oidc_device_pair(&http, &base, &idp, &format!("dev_sso_{seq}")).await;
+        if narrow_device_ro {
+            mutate_device_json(&db_path, &pair.device_id, |d| {
+                d["scopes"] = json!(["read_only"]);
+            });
+        }
+        let bridged_cookie = bridge_device_session_cookie(&http, &base, &pair.access_token).await;
+
+        let want_scope = if narrow_device_ro || alice_role == "guest" {
+            "read_only"
+        } else {
+            "owner"
+        };
+        let st_bearer: Value = http
+            .get(format!("{base}/api/auth/status"))
+            .bearer_auth(&pair.access_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(st_bearer["scope"], want_scope, "{ctx} initial bearer scope");
+        let st_cookie: Value = http
+            .get(format!("{base}/api/auth/status"))
+            .header(reqwest::header::COOKIE, &bridged_cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(st_cookie["scope"], want_scope, "{ctx} initial cookie scope");
+
+        let sse_bearer = open_sse(&http, &base, &pair.access_token).await;
+        let sse_cookie = open_sse_with_cookie(&http, &base, &bridged_cookie).await;
+
+        match transition {
+            Transition::PopulatedRemoval => {
+                delete_member(&backend, "human:alice");
+                assert_eq!(store_members_is_populated(&backend), Ok(true), "{ctx}");
+            }
+            Transition::SoleMemberDeletion { .. } => {
+                delete_member(&backend, "human:alice");
+                assert_eq!(store_members_is_populated(&backend), Ok(false), "{ctx}");
+            }
+            Transition::SingleToMultiFlip { .. } => {
+                put_node(&backend, "store:meta", &[], json!({ "tenancy": "multi_user" }));
+                assert_eq!(store_members_is_populated(&backend), Ok(false), "{ctx}");
+            }
+        }
+
+        let bearer_after = http
+            .get(format!("{base}/api/auth/status"))
+            .bearer_auth(&pair.access_token)
+            .send()
+            .await
+            .unwrap();
+        assert_not_active_member_403(bearer_after, &format!("{ctx} bearer after")).await;
+
+        let cookie_after = http
+            .get(format!("{base}/api/auth/status"))
+            .header(reqwest::header::COOKIE, &bridged_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_not_active_member_403(cookie_after, &format!("{ctx} cookie after")).await;
+
+        let bridge_after = http
+            .post(format!("{base}/api/auth/session"))
+            .bearer_auth(&pair.access_token)
+            .send()
+            .await
+            .unwrap();
+        assert_not_active_member_403(bridge_after, &format!("{ctx} bridge after")).await;
+
+        assert_sse_closes(sse_bearer, format!("{ctx} bearer sse")).await;
+        assert_sse_closes(sse_cookie, format!("{ctx} cookie sse")).await;
+        handle.shutdown().await.unwrap();
+    }
+
+    // Tailscale Mode A web cookies (session + device) stay active while the claimed owner is
+    // in store_members, then return 403 once deleted (both empty and populated rosters).
+    let ts_dir = tempfile::tempdir().unwrap();
+    let uid = std::fs::metadata(ts_dir.path()).unwrap().uid();
+    let tailscaled_sock = ts_dir.path().join("ts.sock");
+    spawn_mock_tailscaled(&tailscaled_sock);
+    let claim_req = "GET /api/auth/status HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 100.64.0.1\r\nTailscale-User-Login: alice@example.com\r\nConnection: close\r\n\r\n";
+
+    for (idx, keep_other_member) in [false, true].into_iter().enumerate() {
+        let ctx = format!("ts-mode-a keep_other={keep_other_member}");
+        let serve_sock = ts_dir.path().join(format!("m{idx}.sock"));
+        let auth_dir = ts_dir.path().join(format!("auth{idx}"));
+        let dev = DeviceAuthStore::open(&auth_dir).unwrap();
+        let backend = MemoryBackend::new();
+        let cfg = StoreHttpConfig {
+            sse_revocation_poll_ms: 50,
+            auth: AuthConfig {
+                tailscale: TailscaleIdentityConfig {
+                    identity_auth: true,
+                    serve_socket: serve_sock.display().to_string(),
+                    tailscaled_socket: tailscaled_sock.display().to_string(),
+                    expected_daemon_uid: Some(uid),
+                    auto_claim_owner: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let srv = StoreHttpServer::builder(Arc::new(backend.clone()))
+            .config(cfg)
+            .server_auth(StoreServerAuth::with_secret([0x62u8; 32], None).with_multi_user(true))
+            .device_auth(dev.clone())
+            .build()
+            .unwrap();
+        let unix_h = srv
+            .clone()
+            .spawn_tailscale_unix(TailscaleServeUnixListener::bind(&serve_sock, uid).unwrap())
+            .unwrap();
+        let tcp_h = srv.spawn(TcpListener::bind("127.0.0.1:0").await.unwrap()).unwrap();
+        let base = tcp_h.base_url();
+
+        let (st, raw_headers, body) = send_raw_unix_http_full(&serve_sock, claim_req).await;
+        assert_eq!(st, 200, "{ctx} claim: {body}");
+        let sess_cookie = extract_raw_set_cookie(&raw_headers, HOST_SESSION_COOKIE_NAME);
+        let dev_cookie = extract_raw_set_cookie(&raw_headers, HOST_DEVICE_COOKIE_NAME);
+
+        let listed = dev.list_devices(None).unwrap();
+        assert_eq!(listed.len(), 1, "{ctx} claimed device count");
+        let rec = read_device_json(&auth_dir.join(DEVICES_DB_FILENAME), &listed[0].device_id);
+        assert_eq!(rec.get("is_external_sso"), Some(&json!(true)), "{ctx} persisted sso flag");
+
+        for (kind, cookie) in [("session", &sess_cookie), ("device", &dev_cookie)] {
+            let ok = http
+                .get(format!("{base}/api/auth/status"))
+                .header(reqwest::header::COOKIE, cookie)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(ok.status(), StatusCode::OK, "{ctx} active {kind}");
+            let v: Value = ok.json().await.unwrap();
+            assert_eq!(v["principal"], "human:alice", "{ctx} {kind}");
+            assert_eq!(v["scope"], "owner", "{ctx} {kind}");
+        }
+        let sse = open_sse_with_cookie(&http, &base, &dev_cookie).await;
+
+        if keep_other_member {
+            upsert_full_member(&backend, "human:carol", "owner", "active");
+        }
+        delete_member(&backend, "human:alice");
+        assert_eq!(store_members_is_populated(&backend), Ok(keep_other_member), "{ctx}");
+
+        for (kind, cookie) in [("session", &sess_cookie), ("device", &dev_cookie)] {
+            let after = http
+                .get(format!("{base}/api/auth/status"))
+                .header(reqwest::header::COOKIE, cookie)
+                .send()
+                .await
+                .unwrap();
+            assert_not_active_member_403(after, &format!("{ctx} {kind} after")).await;
+        }
+        assert_sse_closes(sse, format!("{ctx} device cookie sse")).await;
+
+        unix_h.shutdown().await.unwrap();
+        tcp_h.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn sso_device_refresh_is_scoped_on_empty_roster_and_revokes_principal_when_revoked() {
+    let (issuer, idp) = spawn_mock_idp().await;
+    let http = no_redirect_client();
+    let mut seq = 0usize;
+
+    // 1. Empty-roster MultiUser (active token + grace-window replay): revokes only the SSO
+    //    device and its push subscription, leaving sibling non-SSO device + unbound push sub
+    //    and pending pairing offer intact.
+    for (server_mu, meta_mu) in [(true, false), (false, true)] {
+        let ctx = format!("empty-refresh server_mu={server_mu} meta_mu={meta_mu}");
+        let fb = NodeFaultBackend::new();
+        if meta_mu {
+            put_node(&fb.inner, "store:meta", &[], json!({ "tenancy": "multi_user" }));
+        }
+        ensure_and_upsert_member(&fb.inner, "human:alice", "owner", "active");
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join(DEVICES_DB_FILENAME);
+        let push_path = dir.path().join(PUSH_DB_FILENAME);
+        let dev = DeviceAuthStore::open(dir.path()).unwrap();
+        let handle = spawn_oidc_device_server(
+            Arc::clone(&fb) as Arc<dyn StoreBackend>,
+            &dev,
+            &issuer,
+            server_mu,
+            true,
+            &[("tok-alice", "human:alice", AuthScope::Owner)],
+        )
+        .await;
+        let base = handle.base_url();
+
+        seq += 1;
+        let sso_active = mint_oidc_device_pair(&http, &base, &idp, &format!("ref_a_{seq}")).await;
+        seq += 1;
+        let sso_grace_1 = mint_oidc_device_pair(&http, &base, &idp, &format!("ref_g_{seq}")).await;
+        let sibling =
+            pair_standard_device(&http, &base, &dev, "human:alice", DeviceScope::Owner, None).await;
+        let pending_offer = dev
+            .start_pairing(PairStartInput {
+                principal: "human:alice".into(),
+                scope: DeviceScope::Owner,
+                label: Some("Pending".into()),
+                ttl_secs: 300,
+                base_url: None,
+                instance_id: dev.instance_id().to_string(),
+            })
+            .unwrap();
+
+        put_test_push_sub(&http, &base, &sso_active.access_token, "sso-active").await;
+        put_test_push_sub(&http, &base, &sso_grace_1.access_token, "sso-grace").await;
+        put_test_push_sub(&http, &base, &sibling.access_token, "sibling-dev").await;
+        put_test_push_sub(&http, &base, "tok-alice", "alice-unbound").await;
+
+        // Rotate sso_grace_1 while alice is still active so its old token sits in the grace cache.
+        let rot = post_token_refresh(&http, &base, &sso_grace_1.refresh_token).await;
+        assert_eq!(rot.status(), StatusCode::OK, "{ctx} initial grace rotation");
+        let sso_grace_2: TokenPairOutput = rot.json().await.unwrap();
+
+        delete_member(&fb.inner, "human:alice");
+        assert_eq!(store_members_is_populated(&fb.inner), Ok(false));
+
+        // Principal-node read error fails closed with 500 without rotating or revoking.
+        let before_err = read_device_json(&db_path, &sso_active.device_id);
+        fb.set_fault("human:alice", NodeFault::Err("SECRET_NODE_READ_ERR"));
+        assert_sanitized_500(
+            post_token_refresh(&http, &base, &sso_active.refresh_token).await,
+            "SECRET_NODE_READ_ERR",
+            &format!("{ctx} node read 500"),
+        )
+        .await;
+        fb.clear_faults();
+        assert_eq!(
+            read_device_json(&db_path, &sso_active.device_id)["refresh_token_hash"],
+            before_err["refresh_token_hash"],
+            "{ctx} 500 must not rotate"
+        );
+        assert!(!device_is_revoked(&dev, &sso_active.device_id));
+
+        // Active SSO refresh -> 403 member_revoked, revokes only sso_active.
+        let active_body = assert_member_revoked_403(
+            post_token_refresh(&http, &base, &sso_active.refresh_token).await,
+            &format!("{ctx} active"),
+        )
+        .await;
+        assert!(device_is_revoked(&dev, &sso_active.device_id), "{ctx} sso_active revoked");
+        assert!(!device_is_revoked(&dev, &sso_grace_1.device_id), "{ctx} sso_grace untouched");
+        assert!(!device_is_revoked(&dev, &sibling.device_id), "{ctx} sibling untouched");
+        assert_eq!(
+            read_device_json(&db_path, &sso_active.device_id)["refresh_token_hash"],
+            json!("")
+        );
+        assert_eq!(
+            read_push_sub_ids(&push_path),
+            vec!["alice-unbound", "sibling-dev", "sso-grace"],
+            "{ctx} push after active"
+        );
+
+        // Grace-window replay of sso_grace_1 -> uniform 403 member_revoked, revokes only sso_grace.
+        let grace_body = assert_member_revoked_403(
+            post_token_refresh(&http, &base, &sso_grace_1.refresh_token).await,
+            &format!("{ctx} grace"),
+        )
+        .await;
+        assert_eq!(grace_body, active_body, "{ctx} uniform 403 body");
+        assert!(device_is_revoked(&dev, &sso_grace_1.device_id), "{ctx} sso_grace revoked");
+        assert!(!device_is_revoked(&dev, &sibling.device_id), "{ctx} sibling still active");
+        assert_eq!(
+            read_push_sub_ids(&push_path),
+            vec!["alice-unbound", "sibling-dev"],
+            "{ctx} push after grace"
+        );
+        // Rotated sso_grace_2 token is also dead (401), not re-usable.
+        assert_eq!(
+            post_token_refresh(&http, &base, &sso_grace_2.refresh_token).await.status(),
+            StatusCode::UNAUTHORIZED,
+            "{ctx} grace rotated token revoked"
+        );
+
+        // Sibling non-SSO device stays usable and refreshable, and pending offer was not burned.
+        let sib_st = http
+            .get(format!("{base}/api/auth/status"))
+            .bearer_auth(&sibling.access_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sib_st.status(), StatusCode::OK, "{ctx} sibling status");
+        assert_eq!(sib_st.json::<Value>().await.unwrap()["scope"], "owner");
+        let sib_rot = post_token_refresh(&http, &base, &sibling.refresh_token).await;
+        assert_eq!(sib_rot.status(), StatusCode::OK, "{ctx} sibling refresh");
+        let offer_ex = http
+            .post(format!("{base}/api/auth/pair/exchange"))
+            .json(&json!({ "code": pending_offer.code }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(offer_ex.status(), StatusCode::OK, "{ctx} pending offer intact");
+
+        handle.shutdown().await.unwrap();
+    }
+
+    // 2. Concurrent is_external_sso flip (active + grace) and device_id change are re-verified,
+    //    and a revoke_device error propagates as sanitized 500 while pruning push and preserving
+    //    the sibling device.
+    {
+        let fb = NodeFaultBackend::new();
+        ensure_and_upsert_member(&fb.inner, "human:alice", "owner", "active");
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join(DEVICES_DB_FILENAME);
+        let push_path = dir.path().join(PUSH_DB_FILENAME);
+        let dev = DeviceAuthStore::open(dir.path()).unwrap();
+        let handle = spawn_oidc_device_server(
+            Arc::clone(&fb) as Arc<dyn StoreBackend>,
+            &dev,
+            &issuer,
+            true,
+            true,
+            &[],
+        )
+        .await;
+        let base = handle.base_url();
+
+        let sibling =
+            pair_standard_device(&http, &base, &dev, "human:alice", DeviceScope::Owner, None).await;
+        let flip_active =
+            pair_standard_device(&http, &base, &dev, "human:alice", DeviceScope::Owner, None).await;
+        let flip_grace_1 =
+            pair_standard_device(&http, &base, &dev, "human:alice", DeviceScope::Owner, None).await;
+        let flip_grace_rot = post_token_refresh(&http, &base, &flip_grace_1.refresh_token).await;
+        assert_eq!(flip_grace_rot.status(), StatusCode::OK);
+        let rename_dev =
+            pair_standard_device(&http, &base, &dev, "human:alice", DeviceScope::Owner, None).await;
+        seq += 1;
+        let sso_err = mint_oidc_device_pair(&http, &base, &idp, &format!("ref_err_{seq}")).await;
+        put_test_push_sub(&http, &base, &sibling.access_token, "sib").await;
+        put_test_push_sub(&http, &base, &sso_err.access_token, "sso-err").await;
+
+        delete_member(&fb.inner, "human:alice");
+
+        // Flip is_external_sso false -> true during active refresh check.
+        let (db_c, did_c) = (db_path.clone(), flip_active.device_id.clone());
+        fb.on_next_read_node("human:alice", move |_| {
+            mutate_device_json(&db_c, &did_c, |d| d["is_external_sso"] = json!(true));
+        });
+        assert_member_revoked_403(
+            post_token_refresh(&http, &base, &flip_active.refresh_token).await,
+            "concurrent sso flip active",
+        )
+        .await;
+        assert!(device_is_revoked(&dev, &flip_active.device_id));
+        assert!(!device_is_revoked(&dev, &sibling.device_id));
+
+        // Flip is_external_sso false -> true during grace-window replay check.
+        let (db_c, did_c) = (db_path.clone(), flip_grace_1.device_id.clone());
+        fb.on_next_read_node("human:alice", move |_| {
+            mutate_device_json(&db_c, &did_c, |d| d["is_external_sso"] = json!(true));
+        });
+        assert_member_revoked_403(
+            post_token_refresh(&http, &base, &flip_grace_1.refresh_token).await,
+            "concurrent sso flip grace",
+        )
+        .await;
+        assert!(device_is_revoked(&dev, &flip_grace_1.device_id));
+        assert!(!device_is_revoked(&dev, &sibling.device_id));
+
+        // Rename device_id during check triggers a second check (observed via queued fault).
+        let (db_c, did_c, fb_c) = (db_path.clone(), rename_dev.device_id.clone(), Arc::clone(&fb));
+        let new_did = "dev_0123456789abcdef0123456789abcdef".to_string();
+        let new_did_c = new_did.clone();
+        fb.on_next_read_node("human:alice", move |_| {
+            mutate_device_json(&db_c, &did_c, |d| d["device_id"] = json!(new_did_c));
+            let fb_inner = Arc::clone(&fb_c);
+            fb_c.on_next_read_node("human:alice", move |_| {
+                fb_inner.set_fault("human:alice", NodeFault::Err("SECRET_RECHECK_ERR"));
+            });
+        });
+        assert_sanitized_500(
+            post_token_refresh(&http, &base, &rename_dev.refresh_token).await,
+            "SECRET_RECHECK_ERR",
+            "concurrent device_id change re-checked",
+        )
+        .await;
+        fb.clear_faults();
+        assert!(!device_is_revoked(&dev, &new_did));
+
+        // Remove sso_err from devices.db during check so revoke_device returns NotFound -> 500.
+        let (db_c, did_c) = (db_path.clone(), sso_err.device_id.clone());
+        fb.on_next_read_node("human:alice", move |_| {
+            let mut db: Value = serde_json::from_slice(&std::fs::read(&db_c).unwrap()).unwrap();
+            db["devices"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|d| d["device_id"] != did_c);
+            std::fs::write(&db_c, serde_json::to_vec(&db).unwrap()).unwrap();
+        });
+        assert_sanitized_500(
+            post_token_refresh(&http, &base, &sso_err.refresh_token).await,
+            &sso_err.device_id,
+            "revoke_device Err -> 500",
+        )
+        .await;
+        assert_eq!(read_push_sub_ids(&push_path), vec!["sib"]);
+        assert!(!device_is_revoked(&dev, &sibling.device_id));
+
+        handle.shutdown().await.unwrap();
+    }
+
+    // 3. Revoked principal node (even when !has_members) and populated-roster removal/suspension
+    //    still revoke ALL devices and push subscriptions for that principal.
+    for mode in ["empty-node-revoked", "pop-removed", "pop-suspended"] {
+        let backend = MemoryBackend::new();
+        ensure_and_upsert_member(&backend, "human:alice", "owner", "active");
+        if mode != "empty-node-revoked" {
+            ensure_and_upsert_member(&backend, "human:carol", "owner", "active");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let push_path = dir.path().join(PUSH_DB_FILENAME);
+        let dev = DeviceAuthStore::open(dir.path()).unwrap();
+        let handle = spawn_oidc_device_server(
+            Arc::new(backend.clone()),
+            &dev,
+            &issuer,
+            true,
+            true,
+            &[("tok-alice", "human:alice", AuthScope::Owner)],
+        )
+        .await;
+        let base = handle.base_url();
+
+        seq += 1;
+        let sso = mint_oidc_device_pair(&http, &base, &idp, &format!("ref_all_{seq}")).await;
+        let sibling =
+            pair_standard_device(&http, &base, &dev, "human:alice", DeviceScope::Owner, None).await;
+        put_test_push_sub(&http, &base, &sso.access_token, "sso").await;
+        put_test_push_sub(&http, &base, &sibling.access_token, "sib").await;
+        put_test_push_sub(&http, &base, "tok-alice", "unbound").await;
+
+        match mode {
+            "empty-node-revoked" => {
+                delete_member(&backend, "human:alice");
+                assert_eq!(store_members_is_populated(&backend), Ok(false));
+                put_node(&backend, "human:alice", &["role:revoked"], json!({}));
+            }
+            "pop-removed" => {
+                delete_member(&backend, "human:alice");
+                assert_eq!(store_members_is_populated(&backend), Ok(true));
+            }
+            "pop-suspended" => {
+                ensure_and_upsert_member(&backend, "human:alice", "owner", "suspended");
+            }
+            _ => unreachable!(),
+        }
+
+        assert_member_revoked_403(
+            post_token_refresh(&http, &base, &sso.refresh_token).await,
+            mode,
+        )
+        .await;
+        assert!(device_is_revoked(&dev, &sso.device_id), "{mode} sso revoked");
+        assert!(device_is_revoked(&dev, &sibling.device_id), "{mode} sibling revoked");
+        assert!(read_push_sub_ids(&push_path).is_empty(), "{mode} all push subs pruned");
+        assert_eq!(
+            post_token_refresh(&http, &base, &sibling.refresh_token).await.status(),
+            StatusCode::UNAUTHORIZED,
+            "{mode} sibling refresh rejected"
+        );
+        handle.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn non_sso_device_parity_single_user_oidc_and_unprefixed_sso_agent_guard() {
+    let (issuer, idp) = spawn_mock_idp().await;
+    let http = no_redirect_client();
+
+    // 1. SingleUser OIDC device auth, session bridge, and refresh stay green.
+    {
+        let backend = MemoryBackend::new();
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join(DEVICES_DB_FILENAME);
+        let dev = DeviceAuthStore::open(dir.path()).unwrap();
+        let handle =
+            spawn_oidc_device_server(Arc::new(backend), &dev, &issuer, false, false, &[]).await;
+        let base = handle.base_url();
+
+        let p1 = mint_oidc_device_pair(&http, &base, &idp, "su_oidc_1").await;
+        assert_eq!(
+            read_device_json(&db_path, &p1.device_id).get("is_external_sso"),
+            Some(&json!(true))
+        );
+        let st = http
+            .get(format!("{base}/api/auth/status"))
+            .bearer_auth(&p1.access_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(st.status(), StatusCode::OK);
+        assert_eq!(st.json::<Value>().await.unwrap()["scope"], "owner");
+        let rot = post_token_refresh(&http, &base, &p1.refresh_token).await;
+        assert_eq!(rot.status(), StatusCode::OK);
+        let p2: TokenPairOutput = rot.json().await.unwrap();
+        assert_eq!(
+            read_device_json(&db_path, &p2.device_id).get("is_external_sso"),
+            Some(&json!(true))
+        );
+        let cookie = bridge_device_session_cookie(&http, &base, &p2.access_token).await;
+        assert_eq!(
+            http.get(format!("{base}/api/auth/status"))
+                .header(reqwest::header::COOKIE, &cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        handle.shutdown().await.unwrap();
+    }
+
+    // 2. Non-SSO devices (cloud-bootstrap, operator-paired with tailscale_login, and
+    //    pub issue_direct_device_tokens) omit is_external_sso and keep empty-roster MultiUser
+    //    bootstrap/refresh behavior, plus populated-roster unprefixed agent guard.
+    {
+        let backend = MemoryBackend::new();
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join(DEVICES_DB_FILENAME);
+        let push_path = dir.path().join(PUSH_DB_FILENAME);
+        let dev = DeviceAuthStore::open(dir.path()).unwrap();
+        let cloud_offer = dev
+            .start_cloud_bootstrap(CloudBootstrapInput {
+                principal: "human:alice".into(),
+                ttl_secs: 900,
+                label: Some("Cloud Box".into()),
+                base_url: Some("https://imp.example.com".into()),
+                instance_id: dev.instance_id().to_string(),
+                allow_add_device: false,
+            })
+            .unwrap();
+        let handle = spawn_oidc_device_server(
+            Arc::new(backend.clone()),
+            &dev,
+            &issuer,
+            true,
+            true,
+            &[("tok-carol", "human:carol", AuthScope::Owner)],
+        )
+        .await;
+        let base = handle.base_url();
+
+        let cloud_resp = http
+            .post(format!("{base}/api/auth/pair/exchange"))
+            .header("X-Forwarded-Proto", "https")
+            .header("tailscale-user-login", "alice@example.com")
+            .json(&json!({ "code": cloud_offer.token, "mode": "cloud_bootstrap" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cloud_resp.status(), StatusCode::OK, "cloud bootstrap exchange");
+        let cloud_pair: TokenPairOutput = cloud_resp.json().await.unwrap();
+
+        let paired_ts = pair_standard_device(
+            &http,
+            &base,
+            &dev,
+            "human:alice",
+            DeviceScope::Owner,
+            Some("alice@example.com"),
+        )
+        .await;
+        let direct = dev
+            .issue_direct_device_tokens(
+                "human:alice",
+                DeviceScope::Full,
+                None,
+                Some("tailscale-web"),
+                None,
+                dev.instance_id(),
+            )
+            .unwrap();
+
+        assert_eq!(
+            read_device_json(&db_path, &paired_ts.device_id)["tailscale_login"],
+            json!("alice@example.com")
+        );
+        assert_eq!(
+            read_device_json(&db_path, &cloud_pair.device_id)["tailscale_login"],
+            json!("alice@example.com")
+        );
+
+        // Remove the sole member inserted by cloud bootstrap so MultiUser roster is empty.
+        delete_member(&backend, "human:alice");
+        assert_eq!(store_members_is_populated(&backend), Ok(false));
+
+        for (label, pair) in [
+            ("cloud_bootstrap", &cloud_pair),
+            ("paired_with_ts_login", &paired_ts),
+            ("issue_direct_device_tokens", &direct),
+        ] {
+            let rec = read_device_json(&db_path, &pair.device_id);
+            assert!(
+                rec.get("is_external_sso").is_none(),
+                "{label} must omit is_external_sso: {rec}"
+            );
+            let st = http
+                .get(format!("{base}/api/auth/status"))
+                .bearer_auth(&pair.access_token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(st.status(), StatusCode::OK, "{label} empty-roster status");
+            assert_eq!(st.json::<Value>().await.unwrap()["scope"], "owner", "{label} scope");
+            let rot = post_token_refresh(&http, &base, &pair.refresh_token).await;
+            assert_eq!(rot.status(), StatusCode::OK, "{label} empty-roster refresh");
+            assert!(
+                read_device_json(&db_path, &pair.device_id).get("is_external_sso").is_none(),
+                "{label} must still omit is_external_sso after refresh"
+            );
+        }
+
+        // Populated MultiUser: unprefixed Principal::Agent with is_external_sso = true gets 403
+        // on auth and device-scoped 403 member_revoked on refresh; non-SSO sibling stays Peer.
+        upsert_full_member(&backend, "human:carol", "owner", "active");
+        let agent_sso = dev
+            .issue_direct_device_tokens(
+                "agent:team",
+                DeviceScope::Peer,
+                Some("Agent SSO"),
+                None,
+                None,
+                dev.instance_id(),
+            )
+            .unwrap();
+        let agent_non_sso = dev
+            .issue_direct_device_tokens(
+                "agent:team",
+                DeviceScope::Peer,
+                Some("Agent Local"),
+                None,
+                None,
+                dev.instance_id(),
+            )
+            .unwrap();
+        mutate_device_json(&db_path, &agent_sso.device_id, |d| {
+            d["is_external_sso"] = json!(true);
+        });
+        put_test_push_sub(&http, &base, "tok-carol", "carol-seed").await;
+        append_test_push_sub(&push_path, "agent-sso", "agent:team", &agent_sso.device_id);
+        append_test_push_sub(&push_path, "agent-local", "agent:team", &agent_non_sso.device_id);
+
+        let sso_st = http
+            .get(format!("{base}/api/auth/status"))
+            .bearer_auth(&agent_sso.access_token)
+            .send()
+            .await
+            .unwrap();
+        assert_not_active_member_403(sso_st, "populated unprefixed sso agent").await;
+
+        assert_member_revoked_403(
+            post_token_refresh(&http, &base, &agent_sso.refresh_token).await,
+            "populated unprefixed sso agent refresh",
+        )
+        .await;
+        assert!(device_is_revoked(&dev, &agent_sso.device_id));
+        assert!(!device_is_revoked(&dev, &agent_non_sso.device_id));
+        assert_eq!(read_push_sub_ids(&push_path), vec!["agent-local", "carol-seed"]);
+
+        let local_st = http
+            .get(format!("{base}/api/auth/status"))
+            .bearer_auth(&agent_non_sso.access_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(local_st.status(), StatusCode::OK);
+        assert_eq!(local_st.json::<Value>().await.unwrap()["scope"], "peer");
+        assert_eq!(
+            post_token_refresh(&http, &base, &agent_non_sso.refresh_token).await.status(),
+            StatusCode::OK
+        );
+
+        handle.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn devices_db_persists_is_external_sso_loads_legacy_false_and_rejects_non_bool() {
+    let (issuer, idp) = spawn_mock_idp().await;
+    let http = no_redirect_client();
+    let backend = MemoryBackend::new();
+    ensure_and_upsert_member(&backend, "human:alice", "owner", "active");
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join(DEVICES_DB_FILENAME);
+    let (sso_pair, legacy_pair, non_sso_pair) = {
+        let dev = DeviceAuthStore::open(dir.path()).unwrap();
+        let handle = spawn_oidc_device_server(
+            Arc::new(backend.clone()),
+            &dev,
+            &issuer,
+            true,
+            false,
+            &[],
+        )
+        .await;
+        let base = handle.base_url();
+        let sso = mint_oidc_device_pair(&http, &base, &idp, "persist_sso").await;
+        let legacy = mint_oidc_device_pair(&http, &base, &idp, "persist_legacy").await;
+        let non_sso = dev
+            .issue_direct_device_tokens(
+                "human:alice",
+                DeviceScope::Owner,
+                Some("Local"),
+                Some("linux"),
+                None,
+                dev.instance_id(),
+            )
+            .unwrap();
+        handle.shutdown().await.unwrap();
+        (sso, legacy, non_sso)
+    };
+
+    assert_eq!(
+        read_device_json(&db_path, &sso_pair.device_id).get("is_external_sso"),
+        Some(&json!(true))
+    );
+    assert!(read_device_json(&db_path, &non_sso_pair.device_id)
+        .get("is_external_sso")
+        .is_none());
+
+    // Simulate a legacy row omitting is_external_sso even with SSO-looking metadata.
+    mutate_device_json(&db_path, &legacy_pair.device_id, |d| {
+        d.as_object_mut().unwrap().remove("is_external_sso");
+        d["label"] = json!("OIDC Device");
+        d["platform"] = json!("tailscale-web");
+        d["tailscale_login"] = json!("alice@example.com");
+    });
+
+    // Reopen from disk after deleting the sole member: sso stays true (403), legacy loads false.
+    delete_member(&backend, "human:alice");
+    let reopened = DeviceAuthStore::open(dir.path()).expect("reopen devices.db");
+    let handle = spawn_oidc_device_server(
+        Arc::new(backend.clone()),
+        &reopened,
+        &issuer,
+        true,
+        false,
+        &[],
+    )
+    .await;
+    let base = handle.base_url();
+
+    assert_not_active_member_403(
+        http.get(format!("{base}/api/auth/status"))
+            .bearer_auth(&sso_pair.access_token)
+            .send()
+            .await
+            .unwrap(),
+        "reopened sso bearer",
+    )
+    .await;
+    assert_member_revoked_403(
+        post_token_refresh(&http, &base, &sso_pair.refresh_token).await,
+        "reopened sso refresh",
+    )
+    .await;
+    assert_eq!(
+        read_device_json(&db_path, &sso_pair.device_id).get("is_external_sso"),
+        Some(&json!(true)),
+        "persisted true survives rewrite"
+    );
+
+    let legacy_st = http
+        .get(format!("{base}/api/auth/status"))
+        .bearer_auth(&legacy_pair.access_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(legacy_st.status(), StatusCode::OK, "legacy row loads as false");
+    assert_eq!(legacy_st.json::<Value>().await.unwrap()["scope"], "owner");
+    assert_eq!(
+        post_token_refresh(&http, &base, &legacy_pair.refresh_token).await.status(),
+        StatusCode::OK,
+        "legacy row refreshes as non-SSO"
+    );
+    assert!(
+        read_device_json(&db_path, &legacy_pair.device_id)
+            .get("is_external_sso")
+            .is_none(),
+        "legacy false remains omitted on rewrite"
+    );
+
+    // Non-boolean is_external_sso fails closed as corrupt devices.db on open and live reload.
+    for bad in [json!("yes"), json!(1), json!(null)] {
+        mutate_device_json(&db_path, &non_sso_pair.device_id, |d| {
+            d["is_external_sso"] = bad.clone();
+        });
+        let err = DeviceAuthStore::open(dir.path()).expect_err(&format!("bad={bad}"));
+        assert!(err.contains("corrupt devices.db"), "bad={bad}: {err}");
+        assert_eq!(
+            http.get(format!("{base}/api/auth/status"))
+                .bearer_auth(&non_sso_pair.access_token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED,
+            "live auth must fail closed for bad={bad}"
+        );
+    }
+
+    handle.shutdown().await.unwrap();
 }

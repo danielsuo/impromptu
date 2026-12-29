@@ -2650,4 +2650,11 @@ describe('packages/swarm/ui Direct-Store (/api/v1/* + agent_command)', () => {
     assert.ok(b2.active?.some((a) => a.id === 'task-dec-2'));
     assert.equal(JSON.stringify(commits).includes('swarm.brief.default'), false, 'zero writes to retired overlay silo');
   });
+
+  it('sha256HexCanonicalJson matches @imp/core/commands.js on Object.prototype keys', async () => {
+    const { sha256HexCanonicalJson: coreHash } = await import('@imp/core/commands.js');
+    const payload = JSON.parse('{"b":2,"a":1,"__proto__":{"x":1},"constructor":1,"prototype":2,"toString":3,"valueOf":4,"hasOwnProperty":5}') as Record<string, unknown>;
+    assert.equal(await directMod.sha256HexCanonicalJson(payload), await coreHash(payload));
+    assert.equal(await directMod.sha256HexCanonicalJson(payload), await coreHash({ a: 1, b: 2 }));
+  });
 });

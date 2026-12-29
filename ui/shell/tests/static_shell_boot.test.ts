@@ -31,7 +31,13 @@ registerHooks({
 });
 
 const { createImpClient } = await import('../../core/host/client.ts');
-const { bootAutoStoreShell, getStaticShellContext, mountDirectStoreShell, setStaticShellContext } = await import('../direct_store_boot.ts');
+const {
+  bootAutoStoreShell,
+  getStaticShellContext,
+  mountDirectStoreShell,
+  parseStoreConfigJson: parseBootStoreConfigJson,
+  setStaticShellContext,
+} = await import('../direct_store_boot.ts');
 const { parseStoreConfigJson } = await import('../store_http_client.ts');
 const { bootStaticShell, tryBootStaticDirectStore } = await import('../shell_boot.ts');
 
@@ -471,8 +477,45 @@ describe('W1b StaticUiHost Direct-Store /config.json & base_path boot', () => {
   });
 
   it('(b2) validates base_path strictly against open redirects and honors <meta name="imp-base-path"> when baseUrl is omitted', async () => {
-    assert.throws(() => parseStoreConfigJson({ base_path: '//evil.example', stores: [{ id: 'main', url: '/stores/main' }] }));
-    assert.throws(() => parseStoreConfigJson({ basePath: '/imp/../evil', stores: [{ id: 'main', url: '/stores/main' }] }));
+    const badConfigs: readonly unknown[] = [
+      null,
+      [],
+      {},
+      { base_path: 42, stores: [{ id: 'main', url: '/stores/main' }] },
+      { base_path: '//evil.example', stores: [{ id: 'main', url: '/stores/main' }] },
+      { basePath: '/imp/../evil', stores: [{ id: 'main', url: '/stores/main' }] },
+      { basePath: '/imp/%2e%2e/evil', stores: [{ id: 'main', url: '/stores/main' }] },
+      { basePath: 'imp', stores: [{ id: 'main', url: '/stores/main' }] },
+      { basePath: '/imp?q=1', stores: [{ id: 'main', url: '/stores/main' }] },
+      { basePath: '/imp\n/x', stores: [{ id: 'main', url: '/stores/main' }] },
+      { stores: [null] },
+      { stores: [{ id: 'BadId', url: 'https://example.com' }] },
+      { stores: [{ id: 'a', url: 'https://a.example.com' }, { id: 'a', url: 'https://b.example.com' }] },
+      { stores: [{ id: 's1', url: 'javascript:alert(1)' }] },
+      { stores: [{ id: 's1', url: 'file:///etc/passwd' }] },
+      { stores: [{ id: 's1', url: 'https://user:pass@example.com' }] },
+      { stores: [{ id: 's1', url: 'https://example.com?q=1' }] },
+      { stores: [{ id: 's1', url: 'https://example.com#frag' }] },
+      { stores: [{ id: 's1', url: '/stores/../secret' }] },
+      { stores: [{ id: 's1', url: '/api/v1' }] },
+    ];
+    for (const bad of badConfigs) {
+      let refMsg = '';
+      assert.throws(() => parseStoreConfigJson(bad), (err: unknown) => {
+        refMsg = err instanceof Error ? err.message : String(err);
+        return true;
+      });
+      assert.throws(() => parseBootStoreConfigJson(bad), { message: refMsg });
+    }
+    const validConfigs: readonly unknown[] = [
+      { stores: [] },
+      { active_store_id: 'work', stores: [{ id: 'main', url: '/stores/main' }, { id: 'work', url: '/stores/work' }] },
+      { base_path: '/imp/', default_store: 'main', stores: [{ id: 'main', url: 'https://store.example.com/', label: ' Main ', proxied: true }] },
+      { activeStoreId: 'missing', default_store: 'primary', stores: [{ id: 'primary', url: '/stores/primary/' }] },
+    ];
+    for (const ok of validConfigs) {
+      assert.deepEqual(parseBootStoreConfigJson(ok), parseStoreConfigJson(ok));
+    }
     const parsed = parseStoreConfigJson({ active_store_id: 'work', stores: [{ id: 'main', url: '/stores/main' }, { id: 'work', url: '/stores/work' }] });
     assert.equal(parsed?.activeStoreId, 'work');
 

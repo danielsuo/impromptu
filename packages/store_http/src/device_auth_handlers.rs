@@ -822,20 +822,27 @@ pub(crate) async fn handle_post_pair_web(
     Ok(resp)
 }
 
+enum DevicePrincipalStatus {
+    Active,
+    ActiveNonSsoOnly,
+    Revoked,
+}
+
 enum RefreshPrincipalReject {
     Revoked(String),
+    RevokedDevice(String),
     Error(ApiError),
 }
 
-fn is_device_refresh_principal_active(
+fn evaluate_device_principal_status(
     backend: &dyn StoreBackend,
     server_mu: bool,
     raw_principal: &str,
-) -> Result<bool, ApiError> {
+) -> Result<DevicePrincipalStatus, ApiError> {
     let has_members = store_members_is_populated(backend).map_err(|_| ApiError::internal())?;
     let meta_mu = is_multi_user_store_meta(backend)?;
     if !(server_mu || has_members || meta_mu) {
-        return Ok(true);
+        return Ok(DevicePrincipalStatus::Active);
     }
     let principal = validate_multi_user_principal("device principal", raw_principal)
         .ok()
@@ -847,20 +854,26 @@ fn is_device_refresh_principal_active(
         Principal::Human(h) => Some(h.clone()),
         Principal::Agent(a) => owned_agent_namespace_owner(a),
     };
-    let active_member = match lookup_human.as_deref() {
+    let member_status = match lookup_human.as_deref() {
         Some(human) if has_members => {
             match lookup_store_member_row(backend, human).map_err(|_| ApiError::internal())? {
                 Some((role, status)) => {
                     parse_member_role(&role).ok_or_else(ApiError::internal)?;
-                    parse_member_status(&status).ok_or_else(ApiError::internal)? == "active"
+                    if parse_member_status(&status).ok_or_else(ApiError::internal)? == "active" {
+                        DevicePrincipalStatus::Active
+                    } else {
+                        DevicePrincipalStatus::Revoked
+                    }
                 }
-                None => false,
+                None => DevicePrincipalStatus::Revoked,
             }
         }
-        _ => true,
+        _ => DevicePrincipalStatus::ActiveNonSsoOnly,
     };
-    let active_node = principal_node_revoked_reason(backend, &principal)?.is_none();
-    Ok(active_member && active_node)
+    if principal_node_revoked_reason(backend, &principal)?.is_some() {
+        return Ok(DevicePrincipalStatus::Revoked);
+    }
+    Ok(member_status)
 }
 
 fn check_active_device_principal(
@@ -868,9 +881,25 @@ fn check_active_device_principal(
     server_mu: bool,
     principal: &str,
 ) -> Result<(), RefreshPrincipalReject> {
-    match is_device_refresh_principal_active(backend, server_mu, principal) {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(RefreshPrincipalReject::Revoked(principal.to_string())),
+    check_device_refresh_subject(backend, server_mu, "", principal, false)
+}
+
+fn check_device_refresh_subject(
+    backend: &dyn StoreBackend,
+    server_mu: bool,
+    device_id: &str,
+    principal: &str,
+    is_external_sso: bool,
+) -> Result<(), RefreshPrincipalReject> {
+    match evaluate_device_principal_status(backend, server_mu, principal) {
+        Ok(DevicePrincipalStatus::Active) => Ok(()),
+        Ok(DevicePrincipalStatus::ActiveNonSsoOnly) if is_external_sso => {
+            Err(RefreshPrincipalReject::RevokedDevice(device_id.to_string()))
+        }
+        Ok(DevicePrincipalStatus::ActiveNonSsoOnly) => Ok(()),
+        Ok(DevicePrincipalStatus::Revoked) => {
+            Err(RefreshPrincipalReject::Revoked(principal.to_string()))
+        }
         Err(err) => Err(RefreshPrincipalReject::Error(err)),
     }
 }
@@ -888,6 +917,14 @@ fn finish_checked_device_auth<T>(
                 .revoke_devices_for_principal(&principal)
                 .map_err(|_| ApiError::internal());
             crate::push::prune_push_on_member_revoked(state, &principal);
+            revoke_res?;
+            Err(ApiError::forbidden_reason("member_revoked"))
+        }
+        Err(RefreshPrincipalReject::RevokedDevice(device_id)) => {
+            let revoke_res = store
+                .revoke_device(&device_id)
+                .map_err(|_| ApiError::internal());
+            crate::push::prune_push_on_device_revoked(state, &device_id);
             revoke_res?;
             Err(ApiError::forbidden_reason("member_revoked"))
         }
@@ -942,10 +979,20 @@ pub(crate) async fn handle_post_token(
         resolve_checked_store_uid(&state_clone.store, &headers, None)?;
         let store = require_device_store(&state_clone)?;
         let backend = state_clone.store.backend().as_ref();
-        let outcome =
-            store.refresh_token_checked(&refresh_tok, client_ip, &instance_id, |principal| {
-                check_active_device_principal(backend, server_mu, principal)
-            });
+        let outcome = store.refresh_token_checked(
+            &refresh_tok,
+            client_ip,
+            &instance_id,
+            |device_id, principal, is_external_sso| {
+                check_device_refresh_subject(
+                    backend,
+                    server_mu,
+                    device_id,
+                    principal,
+                    is_external_sso,
+                )
+            },
+        );
         finish_checked_device_auth(&state_clone, &store, outcome)
     })
     .await?

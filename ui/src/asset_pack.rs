@@ -1,15 +1,19 @@
 //! Content-hashed embedded UI asset registry, manifest validation, confined file I/O,
 //! strict static-shell CSP helpers, weak ETag matching, and plugin asset pack descriptors.
 
+use axum::body::Bytes;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue};
 use base64::Engine as _;
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use impromptu_core::lock_or_recover;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
-use std::io::{ErrorKind, Read as _};
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
 /// Minimum client Store schema version compatible with this server (`GET /api/version`).
@@ -33,6 +37,7 @@ const LAZY_SHARE_INTAKE_JS: &str = "ui/components/share_intake.js";
 const LAZY_VOICE_RECORDER_JS: &str = "ui/components/voice_recorder.js";
 const LAZY_WEBMCP_SERVER_JS: &str = "ui/shell/webmcp_server.js";
 const LAZY_SW_JS: &str = "ui/core/sw.js";
+const LAZY_COMMANDS_JS: &str = "ui/core/commands.js";
 pub const LAZY_UI_CSS: &[&str] = &[LAZY_ANNOTATOR_CSS, LAZY_DIFF_VIEW_CSS];
 pub const LAZY_UI_JS: &[&str] = &[
     LAZY_ANNOTATOR_JS,
@@ -42,6 +47,7 @@ pub const LAZY_UI_JS: &[&str] = &[
     LAZY_VOICE_RECORDER_JS,
     LAZY_WEBMCP_SERVER_JS,
     LAZY_SW_JS,
+    LAZY_COMMANDS_JS,
 ];
 /// Secondary UI components and core helpers kept off the cold `/` shell path and packed into
 /// `@imp/components-extra` + `ui/components-extra.css` (`skeleton` stays in shell so slow-feed
@@ -104,7 +110,6 @@ pub const EXTRA_UI_JS: &[&str] = &[
     "ui/components/tabs.js",
     "ui/components/textarea.js",
     "ui/components/toolbar.js",
-    "ui/core/commands.js",
     "ui/core/plot_math.js",
     "ui/core/transports/frame.js",
     "ui/core/transports/memory.js",
@@ -151,6 +156,17 @@ pub fn csp_sha256_source(content: &str) -> String {
 
 /// Builds the canonical `@imp/*` ES module importmap JSON (with `<` escaped as `\u003c`).
 pub fn build_importmap_json(base_path: &str, hash: &str) -> Result<String, String> {
+    build_importmap_json_with_esm(base_path, hash, None)
+}
+
+/// Builds the canonical `@imp/*` ES module importmap JSON, optionally overlaying packed UI ESM
+/// chunk aliases and module redirects (both bare `@imp/*` and root-relative URLs so relative
+/// imports from standalone/lazy modules share the single chunk instance).
+pub(crate) fn build_importmap_json_with_esm(
+    base_path: &str,
+    hash: &str,
+    ui_esm: Option<&crate::esm_bundle::PackedUiPlan>,
+) -> Result<String, String> {
     let mut imports = BTreeMap::new();
     imports.insert(
         "@imp/theme".to_string(),
@@ -164,9 +180,187 @@ pub fn build_importmap_json(base_path: &str, hash: &str) -> Result<String, Strin
         "@imp/components/".to_string(),
         format!("{base_path}/assets/{hash}/ui/components/"),
     );
+    if let Some(plan) = ui_esm {
+        for (alias, target) in &plan.entry_aliases {
+            imports.insert(
+                alias.clone(),
+                format!("{base_path}/assets/{hash}/{target}"),
+            );
+        }
+        for (orig, target) in &plan.module_map {
+            let target_url = format!("{base_path}/assets/{hash}/{target}");
+            imports.insert(
+                format!("{base_path}/assets/{hash}/{orig}"),
+                target_url.clone(),
+            );
+            if orig == "ui/theme/index.js" {
+                imports.insert("@imp/theme".to_string(), target_url);
+            } else if let Some(rel) = orig.strip_prefix("ui/core/") {
+                imports.insert(format!("@imp/core/{rel}"), target_url);
+            } else if let Some(rel) = orig.strip_prefix("ui/components/") {
+                imports.insert(format!("@imp/components/{rel}"), target_url);
+            }
+        }
+    }
     serde_json::to_string(&serde_json::json!({ "imports": imports }))
         .map(|s| s.replace('<', "\\u003c"))
         .map_err(|e| format!("serialize importmap: {e}"))
+}
+
+pub(crate) const GZIP_MIN_BYTES: usize = 512;
+const MAX_GZIP_ASSET_CACHE_ENTRIES: usize = 512;
+const MAX_GZIP_ASSET_CACHE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Parses RFC 9110 `Accept-Encoding` headers for `gzip` / `x-gzip` (honoring `q=0` and `*`).
+pub(crate) fn accepts_gzip(headers: &HeaderMap) -> bool {
+    let mut explicit_gzip: Option<bool> = None;
+    let mut wildcard: Option<bool> = None;
+    for val in headers.get_all(header::ACCEPT_ENCODING) {
+        let Ok(raw) = val.to_str() else { continue };
+        for item in raw.split(',') {
+            let mut parts = item.split(';');
+            let coding = parts.next().unwrap_or("").trim();
+            if coding.is_empty() {
+                continue;
+            }
+            let mut allowed = true;
+            for param in parts {
+                if let Some((k, v)) = param.split_once('=') {
+                    if k.trim().eq_ignore_ascii_case("q") {
+                        allowed = matches!(
+                            v.trim().parse::<f32>(),
+                            Ok(q) if q.is_finite() && q > 0.0 && q <= 1.0
+                        );
+                    }
+                }
+            }
+            if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
+                explicit_gzip = Some(allowed);
+            } else if coding == "*" {
+                wildcard = Some(allowed);
+            }
+        }
+    }
+    explicit_gzip.or(wildcard).unwrap_or(false)
+}
+
+/// Returns `true` for textual/JSON/SVG/XML media types eligible for gzip (never SSE or binaries).
+pub(crate) fn is_compressible_content_type(ct: &str) -> bool {
+    let media = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if media.is_empty() || media == "text/event-stream" {
+        return false;
+    }
+    media.starts_with("text/")
+        || matches!(
+            media.as_str(),
+            "application/javascript"
+                | "application/x-javascript"
+                | "application/json"
+                | "application/manifest+json"
+                | "application/xml"
+                | "image/svg+xml"
+        )
+        || media.ends_with("+json")
+        || media.ends_with("+xml")
+}
+
+/// Appends `Accept-Encoding` to `Vary` unless already listed (or `Vary: *`).
+pub(crate) fn append_vary_accept_encoding(headers: &mut HeaderMap) {
+    let already = headers.get_all(header::VARY).iter().any(|v| {
+        v.to_str().ok().is_some_and(|s| {
+            s.split(',')
+                .any(|tok| tok.trim() == "*" || tok.trim().eq_ignore_ascii_case("accept-encoding"))
+        })
+    });
+    if !already {
+        headers.append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
+}
+
+fn gzip_bytes(raw: &[u8], level: Compression) -> Option<Bytes> {
+    if raw.len() < GZIP_MIN_BYTES {
+        return None;
+    }
+    let mut enc = GzEncoder::new(Vec::with_capacity(raw.len() / 3), level);
+    enc.write_all(raw).ok()?;
+    let gz = enc.finish().ok()?;
+    (gz.len() < raw.len()).then(|| Bytes::from(gz))
+}
+
+struct BoundedContentGzipCache {
+    entries: HashMap<[u8; 32], Option<Bytes>>,
+    order: VecDeque<[u8; 32]>,
+    total_bytes: usize,
+}
+
+impl BoundedContentGzipCache {
+    fn get(&mut self, key: [u8; 32]) -> Option<Option<Bytes>> {
+        let val = self.entries.get(&key)?.clone();
+        if self.order.back().copied() != Some(key) {
+            if let Some(pos) = self.order.iter().position(|k| *k == key) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(key);
+        }
+        Some(val)
+    }
+
+    fn insert(&mut self, key: [u8; 32], value: Option<Bytes>) {
+        let entry_bytes = value.as_ref().map_or(0, Bytes::len);
+        if entry_bytes > MAX_GZIP_ASSET_CACHE_BYTES {
+            return;
+        }
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.as_ref().map_or(0, Bytes::len));
+            if let Some(pos) = self.order.iter().position(|k| *k == key) {
+                self.order.remove(pos);
+            }
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= MAX_GZIP_ASSET_CACHE_ENTRIES
+                || self.total_bytes.saturating_add(entry_bytes) > MAX_GZIP_ASSET_CACHE_BYTES)
+        {
+            let Some(oldest) = self.order.pop_front() else { break };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.total_bytes = self
+                    .total_bytes
+                    .saturating_sub(removed.as_ref().map_or(0, Bytes::len));
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
+        self.entries.insert(key, value);
+        self.order.push_back(key);
+    }
+}
+
+fn content_gzip_cache() -> &'static Mutex<BoundedContentGzipCache> {
+    static GZIP_CACHE: OnceLock<Mutex<BoundedContentGzipCache>> = OnceLock::new();
+    GZIP_CACHE.get_or_init(|| {
+        Mutex::new(BoundedContentGzipCache {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            total_bytes: 0,
+        })
+    })
+}
+
+/// Returns uncached gzip bytes for `raw` (for unbounded query-parameterized responses that must
+/// not churn the global gzip LRU cache).
+pub(crate) fn gzip_bytes_uncached(raw: &[u8]) -> Option<Bytes> {
+    gzip_bytes(raw, Compression::fast())
+}
+
+/// Returns gzip-9 bytes for `raw` cached in a bounded LRU keyed by its full SHA-256 digest.
+pub(crate) fn cached_gzip_for_digest(content_sha256: [u8; 32], raw: &[u8]) -> Option<Bytes> {
+    if raw.len() < GZIP_MIN_BYTES {
+        return None;
+    }
+    if let Some(hit) = lock_or_recover(content_gzip_cache()).get(content_sha256) {
+        return hit;
+    }
+    let compressed = gzip_bytes(raw, Compression::best());
+    lock_or_recover(content_gzip_cache()).insert(content_sha256, compressed.clone());
+    compressed
 }
 
 /// Returns `true` when `bytes` is UTF-8 CSS free of `@import`, `@namespace`, and relative `url(...)`
@@ -1271,5 +1465,14 @@ mod tests {
             assert!(stat_confined_file(&canon, &["link.js"], 1024).is_err());
             assert!(read_confined_file_checked(&canon, &["link.js"], 1024).is_err());
         }
+    }
+
+    #[test]
+    fn gzip_bytes_uncached_does_not_populate_global_lru() {
+        let payload = format!("<svg>{}</svg>", "uncached-favicon-probe-".repeat(40));
+        let digest: [u8; 32] = Sha256::digest(payload.as_bytes()).into();
+        let gz = gzip_bytes_uncached(payload.as_bytes()).expect("compressed svg");
+        assert!(gz.len() < payload.len());
+        assert!(!lock_or_recover(content_gzip_cache()).entries.contains_key(&digest));
     }
 }

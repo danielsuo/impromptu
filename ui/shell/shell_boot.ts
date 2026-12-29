@@ -222,26 +222,27 @@ export interface StaticDirectBootOptions {
 
 interface HeadlessDirectBoot {
   readonly mod: typeof import('./direct_store_boot.js');
-  readonly res: Extract<import('./direct_store_boot.js').AutoStoreBootResult, { readonly mode: 'direct' }>;
+  readonly ctx: import('./direct_store_boot.js').DirectStoreContextHandle;
   readonly seededCfg: Record<string, unknown>;
+  readonly bootFallback: () => Promise<Extract<import('./direct_store_boot.js').AutoStoreBootResult, { readonly mode: 'direct' }> | null>;
   readonly dispose: () => void;
 }
 
 const seedGlobalDirectStoreConfig = (
   basePath: string,
-  res: HeadlessDirectBoot['res'],
+  ctx: HeadlessDirectBoot['ctx'],
   feedbackChannel?: string,
 ): Record<string, unknown> => {
-  const bp = (res.basePath || basePath).replace(/\/+$/, '');
+  const bp = (ctx.basePath || basePath).replace(/\/+$/, '');
   const bpStores = bp.startsWith('/') ? `${bp}/stores/` : '';
-  const stores = res.config.stores.map((s) => {
+  const stores = ctx.config.stores.map((s) => {
     let url = s.url.trim().replace(/\/+$/, '');
     if (bpStores && url.startsWith(bpStores)) {
       url = url.slice(bp.length);
     }
     return { id: s.id, url, ...(s.label ? { label: s.label } : {}) };
   });
-  const activeStoreId = res.getState().activeStoreId ?? res.config.activeStoreId;
+  const activeStoreId = ctx.activeStoreId ?? ctx.config.activeStoreId;
   const seeded: Record<string, unknown> = {
     stores,
     ...(activeStoreId ? { activeStoreId } : {}),
@@ -295,32 +296,52 @@ const initDirectStoreHeadless = async (
         }).catch(() => null);
     if (t !== undefined) clearTimeout(t);
     if (opts.signal?.aborted || !cfg || !cfg.stores.length) return null;
-    const res = await mod.bootAutoStoreShell({
+    const ctx = mod.initDirectStoreContext({
       baseUrl: opts.baseUrl,
       ...(opts.doc ? { doc: opts.doc } : {}),
       config: cfg,
-      ...(opts.fetch ? { fetch: opts.fetch } : {}),
-      ...(opts.signal ? { signal: opts.signal } : {}),
     });
-    bootRes = res;
-    if (res.mode !== 'direct' || opts.signal?.aborted) {
-      res.close();
+    bootRes = ctx;
+    if (opts.signal?.aborted) {
+      ctx.close();
       return null;
     }
     const cfgFeedbackChannel = isRec(preloadedRaw)
       ? normalizeFeedbackChannel(preloadedRaw['feedbackChannel'] ?? preloadedRaw['feedback_channel'])
       : undefined;
-    const seededCfg = seedGlobalDirectStoreConfig(opts.baseUrl, res, cfgFeedbackChannel);
+    const seededCfg = seedGlobalDirectStoreConfig(opts.baseUrl, ctx, cfgFeedbackChannel);
+    let fallbackRes: Extract<import('./direct_store_boot.js').AutoStoreBootResult, { readonly mode: 'direct' }> | null = null;
+    let disposed = false;
     return {
       mod,
-      res,
+      ctx,
       seededCfg,
+      bootFallback: async () => {
+        if (disposed || opts.signal?.aborted) return null;
+        if (fallbackRes) return fallbackRes;
+        const res = await mod.bootAutoStoreShell({
+          baseUrl: opts.baseUrl,
+          ...(opts.doc ? { doc: opts.doc } : {}),
+          config: cfg,
+          ...(opts.fetch ? { fetch: opts.fetch } : {}),
+          ...(opts.signal ? { signal: opts.signal } : {}),
+        });
+        if (res.mode !== 'direct' || disposed || opts.signal?.aborted) {
+          res.close();
+          return null;
+        }
+        fallbackRes = res;
+        return res;
+      },
       dispose: () => {
+        disposed = true;
         const g = globalThis as Record<string, unknown>;
         if (g['__impDirectStoreConfig'] === seededCfg) {
           delete g['__impDirectStoreConfig'];
         }
-        res.close();
+        fallbackRes?.close();
+        fallbackRes = null;
+        ctx.close();
       },
     };
   } catch {
@@ -338,11 +359,16 @@ export const tryBootStaticDirectStore = async (opts: StaticDirectBootOptions): P
   let unmount: (() => void) | null = null;
   try {
     if (opts.root) {
-      unmount = booted.mod.mountDirectStoreShell(opts.root, booted.res, {
+      const res = await booted.bootFallback();
+      if (!res) {
+        booted.dispose();
+        return false;
+      }
+      unmount = booted.mod.mountDirectStoreShell(opts.root, res, {
         ...(opts.doc ? { doc: opts.doc } : {}),
         autoConnect: true,
       });
-      void booted.res.refreshActiveWorkspace().catch(() => undefined);
+      void res.refreshActiveWorkspace().catch(() => undefined);
     }
     opts.onBooted?.(() => {
       unmount?.();
@@ -580,11 +606,13 @@ export const bootStaticShell = async (opts: BootStaticShellOptions = {}): Promis
     if (!root) return false;
     let unmount: (() => void) | null = null;
     try {
-      unmount = b.mod.mountDirectStoreShell(root, b.res, {
+      const res = await b.bootFallback();
+      if (!res) return false;
+      unmount = b.mod.mountDirectStoreShell(root, res, {
         doc: d,
         autoConnect: true,
       });
-      void b.res.refreshActiveWorkspace().catch(() => undefined);
+      void res.refreshActiveWorkspace().catch(() => undefined);
       opts.onDirectBooted?.(() => {
         unmount?.();
         b.dispose();

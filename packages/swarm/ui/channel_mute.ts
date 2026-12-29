@@ -29,7 +29,7 @@ export function swarmFetch(
   const r = c as unknown as Record<string, unknown>;
   if (r['directStore'] !== false && (r['directStore'] || r['mode'] === 'direct' || (typeof r['baseUrl'] === 'string' && r['baseUrl'].includes('/stores/'))
     || hasStaticShellWithoutInstance())) {
-    return import('./channel_crud.js').then((m) => m.swarmDirectFetch(c, u, i, fx)).then((d) => d ?? (fx ? fx(u, i) : c.fetch(u, i)));
+    return import('./swarm_direct.js').then((m) => m.swarmDirectFetch(c, u, i, fx)).then((d) => d ?? (fx ? fx(u, i) : c.fetch(u, i)));
   }
   return fx ? fx(u, i) : c.fetch(u, i);
 }

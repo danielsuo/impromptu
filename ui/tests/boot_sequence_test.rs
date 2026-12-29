@@ -16,7 +16,12 @@ async fn boot_shell_html_contract_and_cached_version() {
         format!("<link rel=\"stylesheet\" href=\"{bundle_href}\" data-imp-ui-bundle=\"1\">");
     assert!(body.contains(&bundle_link), "missing bundled stylesheet link: {body}");
     assert!(
-        !body.contains(&extra_href),
+        !body.contains(&format!("href=\"{extra_href}\""))
+            && !body.contains(&format!("href='{extra_href}'"))
+            && !body
+                .split("<link")
+                .skip(1)
+                .any(|seg| seg.split('>').next().is_some_and(|tag| tag.contains("components-extra.css"))),
         "cold boot shell must not eagerly link components-extra.css: {body}"
     );
     for unbundled in ["ui/theme.css", "ui/boot.css"] {

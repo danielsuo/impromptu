@@ -162,6 +162,7 @@
     EmbeddedUiAsset { path: "ui/core/webmcp/registry.js", bytes: include_bytes!("../core/webmcp/dist/registry.js") },
     EmbeddedUiAsset { path: "ui/core/widgets.js", bytes: include_bytes!("../core/dist/widgets.js") },
     EmbeddedUiAsset { path: "ui/shell/direct_store_boot.js", bytes: include_bytes!("../shell/dist/direct_store_boot.js") },
+    EmbeddedUiAsset { path: "ui/shell/direct_store_fallback.js", bytes: include_bytes!("../shell/dist/direct_store_fallback.js") },
     EmbeddedUiAsset { path: "ui/shell/direct_store_transport.js", bytes: include_bytes!("../shell/dist/direct_store_transport.js") },
     EmbeddedUiAsset { path: "ui/shell/store_http_client.js", bytes: include_bytes!("../shell/dist/store_http_client.js") },
     EmbeddedUiAsset { path: "ui/shell/webmcp_server.js", bytes: include_bytes!("../shell/dist/webmcp_server.js") },

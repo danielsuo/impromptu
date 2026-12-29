@@ -368,11 +368,23 @@ async fn all_embedded_plugin_ui_assets_cover_dist_and_relative_imports_and_serve
         let entry_url = entry["entryUrl"].as_str().expect("entryUrl");
         let idx = entry_url.find("ui/").unwrap_or_else(|| panic!("entryUrl={entry_url}"));
         let prefix = &entry_url[..idx];
+        let mut dist_js = std::collections::BTreeMap::new();
+        for &(rel, bytes) in *assets {
+            if rel.starts_with("ui/dist/") && (rel.ends_with(".js") || rel.ends_with(".mjs")) {
+                dist_js.insert(rel.to_string(), std::str::from_utf8(bytes).expect("utf8 dist js"));
+            }
+        }
+        let packed = impromptu_ui::asset_pack::pack_plugin_esm_chunks("0000000000000000", &dist_js)
+            .unwrap_or(None);
         for &(rel, expected) in *assets {
             if rel.starts_with("ui/dist/") && (rel.ends_with(".js") || rel.ends_with(".css")) {
                 let r = ui.http("GET", &format!("{prefix}{rel}"), &[], None).await;
                 assert_eq!(r.status, 200, "{plugin}: GET {prefix}{rel} returned {}", r.status);
-                assert_eq!(r.bytes.as_slice(), expected, "{plugin}: {rel} bytes mismatch");
+                let want = packed
+                    .as_ref()
+                    .and_then(|p| p.chunks.get(rel))
+                    .map_or(expected, |c| c.bytes.as_slice());
+                assert_eq!(r.bytes.as_slice(), want, "{plugin}: {rel} bytes mismatch");
             }
         }
         assert_eq!(

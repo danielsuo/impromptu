@@ -46,8 +46,10 @@ const EMPTY_JSON_B64: &str = "e30=";
 
 /// Returns `true` iff an intercepted `/api/*` request is strictly read-only.
 ///
-/// Only `GET`, `HEAD`, `OPTIONS`, and `POST /api/read` are permitted through; every other method
-/// or `POST` endpoint is fulfilled locally with `200 {}` so the probe never mutates the Store.
+/// Only `GET`, `HEAD`, `OPTIONS`, and verified read-only `POST` endpoints (`/api/read`,
+/// `/api/v1/{read,table_revs,query}`, and single-segment `/stores/<id>/api/v1/{read,table_revs,query}`)
+/// over `http(s)` are permitted through; every other method or `POST` endpoint is fulfilled locally
+/// with `200 {}` so the probe never mutates the Store.
 pub fn is_readonly_api_request(method: &str, url: &str) -> bool {
     let m = method.trim();
     if m.eq_ignore_ascii_case("GET")
@@ -56,12 +58,47 @@ pub fn is_readonly_api_request(method: &str, url: &str) -> bool {
     {
         return true;
     }
-    if m.eq_ignore_ascii_case("POST") {
-        if let Ok(parsed) = reqwest::Url::parse(url) {
-            return parsed.path() == "/api/read";
-        }
+    if !m.eq_ignore_ascii_case("POST") {
+        return false;
     }
-    false
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") || raw_path_has_traversal(url) {
+        return false;
+    }
+    let path = parsed.path();
+    if path == "/api/read" {
+        return true;
+    }
+    let api_path = match path.strip_prefix("/stores/") {
+        Some(rest) => match rest.split_once('/') {
+            Some((id, tail))
+                if !id.is_empty()
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) =>
+            {
+                tail
+            }
+            _ => return false,
+        },
+        None => path.strip_prefix('/').unwrap_or(path),
+    };
+    matches!(api_path, "api/v1/read" | "api/v1/table_revs" | "api/v1/query")
+}
+
+fn raw_path_has_traversal(url: &str) -> bool {
+    let Some((_, after_scheme)) = url.split_once("://") else {
+        return true;
+    };
+    let raw_path = after_scheme
+        .find('/')
+        .map_or("", |i| &after_scheme[i..])
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("");
+    raw_path.contains(['%', '\\']) || raw_path.split('/').any(|s| matches!(s, "." | ".."))
 }
 
 /// Runs the bounded, strictly read-only HTTP + headless Chromium CDP latency probe.
@@ -1652,12 +1689,15 @@ const INIT_PROBE_JS: &str = r#"
         }
       }
       if (r.initiatorType === 'fetch' || r.initiatorType === 'xmlhttprequest') {
-        if (p.startsWith('/api/') && p !== '/api/events') {
+        const apiPath = p.startsWith('/api/')
+          ? p
+          : (/^\/stores\/[A-Za-z0-9_-]+\/api\//.test(p) ? p.slice(p.indexOf('/api/')) : null);
+        if (apiPath && apiPath !== '/api/events' && apiPath !== '/api/v1/events' && apiPath !== '/api/v1/traces/stream') {
           apiWireBytes += wire;
-        }
-        if (ttfe !== null && p.startsWith('/api/') && r.responseEnd > 0 && r.responseEnd <= ttfe) {
-          prePaintApiAwaits++;
-          if (prePaintApiUrls.length < 8) prePaintApiUrls.push('api:' + p);
+          if (ttfe !== null && r.responseEnd > 0 && r.responseEnd <= ttfe) {
+            prePaintApiAwaits++;
+            if (prePaintApiUrls.length < 8) prePaintApiUrls.push('api:' + p);
+          }
         }
       }
     }
@@ -1847,9 +1887,12 @@ mod tests {
                         for (rid, m, u) in [
                             ("r1", "GET", "http://127.0.0.1:7701/api/state"),
                             ("r2", "POST", "http://127.0.0.1:7701/api/read"),
-                            ("r3", "POST", "http://127.0.0.1:7701/api/commit"),
-                            ("r4", "DELETE", "http://127.0.0.1:7701/api/tasks/1"),
-                            ("r5", "", "http://127.0.0.1:7701/api/state"),
+                            ("r3", "POST", "http://127.0.0.1:7701/stores/default/api/v1/read"),
+                            ("r4", "POST", "http://127.0.0.1:7701/stores/default/api/v1/table_revs"),
+                            ("r5", "POST", "http://127.0.0.1:7701/stores/default/api/v1/query"),
+                            ("r6", "POST", "http://127.0.0.1:7701/stores/default/api/v1/commit"),
+                            ("r7", "DELETE", "http://127.0.0.1:7701/api/tasks/1"),
+                            ("r8", "", "http://127.0.0.1:7701/api/state"),
                         ] {
                             let ev = json!({
                                 "method": "Fetch.requestPaused",
@@ -1877,7 +1920,7 @@ mod tests {
                             .unwrap_or("")
                             .to_string();
                         seen_fetch.push((rid, method.to_string()));
-                        if seen_fetch.len() == 5 {
+                        if seen_fetch.len() == 8 {
                             break;
                         }
                     }
@@ -1908,9 +1951,12 @@ mod tests {
             vec![
                 ("r1".to_string(), "Fetch.continueRequest".to_string()),
                 ("r2".to_string(), "Fetch.continueRequest".to_string()),
-                ("r3".to_string(), "Fetch.fulfillRequest".to_string()),
-                ("r4".to_string(), "Fetch.fulfillRequest".to_string()),
-                ("r5".to_string(), "Fetch.fulfillRequest".to_string()),
+                ("r3".to_string(), "Fetch.continueRequest".to_string()),
+                ("r4".to_string(), "Fetch.continueRequest".to_string()),
+                ("r5".to_string(), "Fetch.continueRequest".to_string()),
+                ("r6".to_string(), "Fetch.fulfillRequest".to_string()),
+                ("r7".to_string(), "Fetch.fulfillRequest".to_string()),
+                ("r8".to_string(), "Fetch.fulfillRequest".to_string()),
             ]
         );
         assert_eq!(blocked.load(Ordering::Relaxed), 3);
@@ -2441,5 +2487,13 @@ mod tests {
         assert!(!saw_bypass_sw);
         assert_eq!(blocked.load(Ordering::Relaxed), 1);
         cdp.shutdown().await;
+    }
+
+    #[test]
+    fn init_probe_js_api_classification_covers_stores_and_sse() {
+        assert!(INIT_PROBE_JS.contains(r"/^\/stores\/[A-Za-z0-9_-]+\/api\//"));
+        for excluded in ["/api/events", "/api/v1/events", "/api/v1/traces/stream"] {
+            assert!(INIT_PROBE_JS.contains(excluded), "missing SSE exclusion {excluded}");
+        }
     }
 }

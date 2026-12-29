@@ -799,6 +799,89 @@ async fn readonly_guard_and_builtin_config_validation() {
     assert!(!is_readonly_api_request("PATCH", "http://127.0.0.1:8080/api/tasks/1"));
     assert!(!is_readonly_api_request("DELETE", "http://127.0.0.1:8080/api/tasks/1"));
 
+    // Direct-Store read-only POST routes (bare & single-segment /stores/<id>, http & https, with query).
+    for allowed_url in [
+        "http://127.0.0.1:7700/api/read",
+        "https://example.test/api/read?store=main",
+        "http://127.0.0.1:7700/api/v1/read",
+        "http://127.0.0.1:7700/api/v1/read?foo=bar",
+        "https://example.test/api/v1/table_revs",
+        "http://127.0.0.1:7700/api/v1/query?cursor=1",
+        "http://127.0.0.1:7700/stores/default/api/v1/read",
+        "https://example.test/stores/default/api/v1/read?foo=bar",
+        "http://127.0.0.1:7700/stores/team_1-alpha/api/v1/table_revs",
+        "https://example.test/stores/Store_09-A/api/v1/query?x=1&y=2",
+    ] {
+        assert!(
+            is_readonly_api_request("POST", allowed_url),
+            "expected read-only POST allowed: {allowed_url}"
+        );
+    }
+
+    // Mutating, DDL, scratch, ops/leases/auth/tokens/relay/traces, traversal, bad <store_id>, and wrong schemes/methods.
+    for blocked_url in [
+        "http://127.0.0.1:7700/api/v1/commit",
+        "http://127.0.0.1:7700/api/v1/tables/ensure",
+        "http://127.0.0.1:7700/api/v1/scratch",
+        "http://127.0.0.1:7700/api/v1/ops/reserve",
+        "http://127.0.0.1:7700/api/v1/leases/acquire",
+        "http://127.0.0.1:7700/api/v1/auth/exchange",
+        "http://127.0.0.1:7700/api/v1/tokens",
+        "http://127.0.0.1:7700/api/v1/invites",
+        "http://127.0.0.1:7700/api/v1/scopes",
+        "http://127.0.0.1:7700/api/v1/relay/call",
+        "http://127.0.0.1:7700/api/v1/traces",
+        "http://127.0.0.1:7700/api/v1/admin/export",
+        "http://127.0.0.1:7700/api/v1/admin/prune-events",
+        "http://127.0.0.1:7700/stores/default/api/v1/commit",
+        "http://127.0.0.1:7700/stores/default/api/v1/tables/ensure",
+        "http://127.0.0.1:7700/stores/default/api/v1/scratch",
+        "http://127.0.0.1:7700/stores/default/api/v1/ops/reserve",
+        "http://127.0.0.1:7700/stores/default/api/v1/leases/acquire",
+        "http://127.0.0.1:7700/stores/default/api/v1/auth/exchange",
+        "http://127.0.0.1:7700/stores/default/api/v1/tokens",
+        "http://127.0.0.1:7700/stores/default/api/v1/relay/call",
+        "http://127.0.0.1:7700/stores/default/api/v1/traces",
+        "http://127.0.0.1:7700/stores/default/api/read",
+        "http://127.0.0.1:7700/stores/default/api/v1/read/",
+        "http://127.0.0.1:7700/stores/default/api/v1/read/extra",
+        "http://127.0.0.1:7700/stores/default/api/v1/query/extra",
+        "http://127.0.0.1:7700/stores/default/api/v1/table_revs/",
+        "http://127.0.0.1:7700/api/v1/read/",
+        "http://127.0.0.1:7700/api/v1/read/extra",
+        "http://127.0.0.1:7700/stores//api/v1/read",
+        "http://127.0.0.1:7700/stores/a/b/api/v1/read",
+        "http://127.0.0.1:7700/stores/./api/v1/read",
+        "http://127.0.0.1:7700/stores/../api/v1/read",
+        "http://127.0.0.1:7700/stores/..%2f/api/v1/read",
+        "http://127.0.0.1:7700/stores/default%2fextra/api/v1/read",
+        "http://127.0.0.1:7700/stores/def.ault/api/v1/read",
+        "http://127.0.0.1:7700/stores/default/api/v1/read/../commit",
+        "http://127.0.0.1:7700/other/default/api/v1/read",
+        "http://127.0.0.1:7700/prefix/stores/default/api/v1/read",
+        "file:///stores/default/api/v1/read",
+        "ws://127.0.0.1:7700/stores/default/api/v1/read",
+        "not-a-url",
+    ] {
+        assert!(
+            !is_readonly_api_request("POST", blocked_url),
+            "expected POST blocked: {blocked_url}"
+        );
+    }
+    for method in ["PUT", "PATCH", "DELETE", ""] {
+        for url in [
+            "http://127.0.0.1:7700/api/v1/read",
+            "http://127.0.0.1:7700/stores/default/api/v1/read",
+            "http://127.0.0.1:7700/stores/default/api/v1/table_revs",
+            "http://127.0.0.1:7700/stores/default/api/v1/query",
+        ] {
+            assert!(
+                !is_readonly_api_request(method, url),
+                "expected {method} blocked on {url}"
+            );
+        }
+    }
+
     assert!(cycle_time_health_suite_config(HealthGateMode::Triage).validate().is_ok());
     assert!(cycle_time_health_suite_config(HealthGateMode::Blocking).validate().is_err());
     assert!(ui_latency_health_suite_config(Some("http://127.0.0.1:8080"), HealthGateMode::Triage).validate().is_ok());
@@ -4337,5 +4420,297 @@ fn cycle_time_exec_promote_ready_invalid_timestamps_containers_and_parity() {
         desc_of("cycle_time_ready_p50_min").contains("n=3/11"),
         "expected n=3/11 in ready desc: {}",
         desc_of("cycle_time_ready_p50_min")
+    );
+}
+
+#[tokio::test]
+async fn direct_store_cdp_probe_allows_readonly_v1_posts_and_counts_api_wire_excluding_sse() {
+    use axum::routing::post;
+    use std::sync::atomic::AtomicUsize;
+
+    let read_hits = Arc::new(AtomicUsize::new(0));
+    let table_revs_hits = Arc::new(AtomicUsize::new(0));
+    let query_hits = Arc::new(AtomicUsize::new(0));
+    let commit_hits = Arc::new(AtomicUsize::new(0));
+
+    let rh = Arc::clone(&read_hits);
+    let th = Arc::clone(&table_revs_hits);
+    let qh = Arc::clone(&query_hits);
+    let ch = Arc::clone(&commit_hits);
+
+    let read_payload = "x".repeat(2048);
+    let query_payload = "q".repeat(1024);
+    let sse_payload = format!("data: {}\n\n", "e".repeat(8192));
+    let trace_payload = format!("data: {}\n\n", "t".repeat(8192));
+
+    let app = Router::new()
+        .route(
+            "/readyz",
+            get(|| async { Json(json!({ "ok": true, "ui_version": "0.0.99", "boot_id": "b-ds" })) }),
+        )
+        .route(
+            "/",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                    r#"<!doctype html><html><head></head><body>
+<div id="imp-root"><nav class="imp-wb-nav"></nav><div class="imp-wb-topbar">ok</div><button data-slot-id="chat">Chat</button><div data-widget="swarm.feed"></div></div>
+<script>
+window.__impWorkbench = {};
+(async () => {
+  const r1 = await fetch('/stores/default/api/v1/read?t=1', { method: 'POST', body: '{}' }).then(r => r.json());
+  await fetch('/stores/default/api/v1/table_revs', { method: 'POST', body: '{}' }).then(r => r.json());
+  await fetch('/stores/default/api/v1/query', { method: 'POST', body: '{}' }).then(r => r.json());
+  await fetch('/stores/default/api/v1/events', { method: 'GET' }).then(r => r.text());
+  await fetch('/stores/default/api/v1/traces/stream', { method: 'GET' }).then(r => r.text());
+  await fetch('/api/v1/events', { method: 'GET' }).then(r => r.text());
+  await fetch('/api/v1/traces/stream', { method: 'GET' }).then(r => r.text());
+  await fetch('/stores/default/api/v1/commit', { method: 'POST', body: '{}' }).then(r => r.json());
+  if (r1 && r1.ok === true) {
+    const feed = document.querySelector('[data-widget="swarm.feed"]');
+    const m = document.createElement('imp-message');
+    m.textContent = 'hello direct-store';
+    feed.appendChild(m);
+  }
+})();
+</script>
+</body></html>"#,
+                )
+            }),
+        )
+        .route(
+            "/stores/default/api/v1/read",
+            post(move || {
+                let p = read_payload.clone();
+                let h = Arc::clone(&rh);
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({ "ok": true, "pad": p }))
+                }
+            }),
+        )
+        .route(
+            "/stores/default/api/v1/table_revs",
+            post(move || {
+                let h = Arc::clone(&th);
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({ "revs": {} }))
+                }
+            }),
+        )
+        .route(
+            "/stores/default/api/v1/query",
+            post(move || {
+                let p = query_payload.clone();
+                let h = Arc::clone(&qh);
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({ "result": p }))
+                }
+            }),
+        )
+        .route(
+            "/stores/default/api/v1/commit",
+            post(move || {
+                let h = Arc::clone(&ch);
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({ "mutated": true }))
+                }
+            }),
+        )
+        .route(
+            "/stores/default/api/v1/events",
+            get({
+                let p = sse_payload.clone();
+                move || {
+                    let body = p.clone();
+                    async move { ([(header::CONTENT_TYPE, "text/event-stream")], body) }
+                }
+            }),
+        )
+        .route(
+            "/stores/default/api/v1/traces/stream",
+            get({
+                let p = trace_payload.clone();
+                move || {
+                    let body = p.clone();
+                    async move { ([(header::CONTENT_TYPE, "text/event-stream")], body) }
+                }
+            }),
+        )
+        .route(
+            "/api/v1/events",
+            get({
+                let p = sse_payload.clone();
+                move || {
+                    let body = p.clone();
+                    async move { ([(header::CONTENT_TYPE, "text/event-stream")], body) }
+                }
+            }),
+        )
+        .route(
+            "/api/v1/traces/stream",
+            get({
+                let p = trace_payload.clone();
+                move || {
+                    let body = p.clone();
+                    async move { ([(header::CONTENT_TYPE, "text/event-stream")], body) }
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let opts = UiLatencyAuditOptions {
+        warm_load_samples: 0,
+        views: vec![],
+        timeout_secs: 20,
+        ..Default::default()
+    };
+    let probe = run_ui_latency_probe(&format!("http://{addr}"), &opts)
+        .await
+        .expect("probe");
+    server.abort();
+    let _ = server.await;
+
+    if !probe.cdp_available || probe.probe_error.is_some() {
+        return;
+    }
+
+    assert!(read_hits.load(Ordering::SeqCst) >= 1, "POST /stores/default/api/v1/read must pass through");
+    assert!(table_revs_hits.load(Ordering::SeqCst) >= 1, "POST /stores/default/api/v1/table_revs must pass through");
+    assert!(query_hits.load(Ordering::SeqCst) >= 1, "POST /stores/default/api/v1/query must pass through");
+    assert_eq!(commit_hits.load(Ordering::SeqCst), 0, "POST /stores/default/api/v1/commit must be blocked");
+    assert_eq!(probe.blocked_mutations, 1, "only commit must be blocked: {probe:?}");
+
+    let cold = probe.cold_loads.first().expect("cold load");
+    assert!(cold.first_msg_ms.is_some(), "first_msg_ms must populate once /stores/default/api/v1/read passes through: {cold:?}");
+    let wire = cold.api_wire_bytes.expect("api_wire_bytes");
+    assert!(
+        (3_000..8_000).contains(&wire),
+        "apiWireBytes must count /stores/default/api/v1/{{read,table_revs,query}} (~3.1 KiB) and exclude 8 KiB SSE/trace streams, got {wire}"
+    );
+}
+
+#[test]
+fn init_probe_js_api_resource_classification_handles_stores_prefix_and_sse_exclusions() {
+    let cdp_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ui_latency_health/cdp.rs");
+    let Ok(cdp_src) = fs::read_to_string(&cdp_path) else {
+        // Hermetic remote test sandboxes may omit `src/` from integration-test runfiles;
+        // the INIT_PROBE_JS contract is also checked in `cdp.rs` unit tests and live CDP.
+        return;
+    };
+    let start = cdp_src
+        .find("const INIT_PROBE_JS: &str = r#\"")
+        .expect("INIT_PROBE_JS start")
+        + "const INIT_PROBE_JS: &str = r#\"".len();
+    let end = cdp_src[start..]
+        .find("\"#;")
+        .expect("INIT_PROBE_JS end")
+        + start;
+    let probe_js = &cdp_src[start..end];
+
+    let mut node_cands: Vec<std::path::PathBuf> = vec![
+        std::path::PathBuf::from("node"),
+        std::path::PathBuf::from("/usr/bin/node"),
+        std::path::PathBuf::from("/usr/local/bin/node"),
+    ];
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let home = std::path::PathBuf::from(home);
+        node_cands.push(home.join(".linuxbrew/bin/node"));
+        node_cands.push(home.join(".linuxbrew/opt/node/bin/node"));
+    }
+    let node_bin = node_cands
+        .into_iter()
+        .find(|b| std::process::Command::new(b).arg("--version").output().is_ok());
+    let Some(node) = node_bin else {
+        return;
+    };
+
+    let harness = r#"
+const probeSrc = process.env.PROBE_JS;
+const resources = JSON.parse(process.env.RESOURCES_JSON);
+const fcpMs = Number(process.env.FCP_MS);
+const listeners = {};
+globalThis.location = { origin: 'http://127.0.0.1:7700', href: 'http://127.0.0.1:7700/' };
+globalThis.window = globalThis;
+globalThis.addEventListener = (k, fn) => { listeners[k] = fn; };
+globalThis.requestAnimationFrame = (fn) => { fn(fcpMs); return 1; };
+globalThis.MutationObserver = class { observe() {} };
+globalThis.document = {
+  getElementById: () => null,
+  querySelector: () => null,
+  querySelectorAll: () => [],
+};
+globalThis.performance = {
+  now: () => fcpMs + 50,
+  getEntriesByType: (t) => {
+    if (t === 'navigation') return [{ responseStart: 5 }];
+    if (t === 'paint') return [{ name: 'first-contentful-paint', startTime: fcpMs }];
+    if (t === 'resource') return resources;
+    return [];
+  },
+};
+new Function(probeSrc)();
+const snap = window.__impLatProbe.snapshot();
+process.stdout.write(JSON.stringify({
+  apiWireBytes: snap.apiWireBytes,
+  prePaintApiAwaits: snap.prePaintApiAwaits,
+  prePaintApiUrls: snap.prePaintApiUrls,
+}));
+"#;
+
+    let resources = json!([
+        { "name": "http://127.0.0.1:7700/stores/default/api/v1/read?x=1", "initiatorType": "fetch", "encodedBodySize": 1200, "transferSize": 1200, "responseEnd": 40 },
+        { "name": "http://127.0.0.1:7700/stores/team_1-a/api/v1/query", "initiatorType": "fetch", "encodedBodySize": 800, "transferSize": 800, "responseEnd": 120 },
+        { "name": "http://127.0.0.1:7700/api/v1/table_revs", "initiatorType": "xmlhttprequest", "encodedBodySize": 300, "transferSize": 300, "responseEnd": 150 },
+        { "name": "http://127.0.0.1:7700/api/mvp/plugins", "initiatorType": "fetch", "encodedBodySize": 500, "transferSize": 500, "responseEnd": 30 },
+        { "name": "http://127.0.0.1:7700/api/events", "initiatorType": "fetch", "encodedBodySize": 9000, "transferSize": 9000, "responseEnd": 20 },
+        { "name": "http://127.0.0.1:7700/api/v1/events", "initiatorType": "fetch", "encodedBodySize": 9000, "transferSize": 9000, "responseEnd": 20 },
+        { "name": "http://127.0.0.1:7700/api/v1/traces/stream", "initiatorType": "fetch", "encodedBodySize": 9000, "transferSize": 9000, "responseEnd": 20 },
+        { "name": "http://127.0.0.1:7700/stores/default/api/events", "initiatorType": "fetch", "encodedBodySize": 9000, "transferSize": 9000, "responseEnd": 20 },
+        { "name": "http://127.0.0.1:7700/stores/default/api/v1/events", "initiatorType": "fetch", "encodedBodySize": 9000, "transferSize": 9000, "responseEnd": 20 },
+        { "name": "http://127.0.0.1:7700/stores/default/api/v1/traces/stream", "initiatorType": "fetch", "encodedBodySize": 9000, "transferSize": 9000, "responseEnd": 20 },
+        { "name": "http://127.0.0.1:7700/stores/a/b/api/v1/read", "initiatorType": "fetch", "encodedBodySize": 7777, "transferSize": 7777, "responseEnd": 20 },
+        { "name": "http://127.0.0.1:7700/assets/app.js", "initiatorType": "fetch", "encodedBodySize": 4444, "transferSize": 4444, "responseEnd": 20 }
+    ]);
+
+    let out = std::process::Command::new(node)
+        .arg("-e")
+        .arg(harness)
+        .env("PROBE_JS", probe_js)
+        .env("RESOURCES_JSON", resources.to_string())
+        .env("FCP_MS", "50")
+        .output()
+        .expect("run node harness");
+    assert!(
+        out.status.success(),
+        "node harness failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("parse harness output");
+    // 1200 (/stores/default/api/v1/read) + 800 (/stores/team_1-a/api/v1/query) + 300 (/api/v1/table_revs) + 500 (/api/mvp/plugins) = 2800.
+    assert_eq!(parsed["apiWireBytes"].as_u64(), Some(2800), "parsed={parsed}");
+    // Pre-paint (responseEnd <= 50) non-SSE API fetches: /stores/default/api/v1/read (40) + /api/mvp/plugins (30) = 2.
+    assert_eq!(parsed["prePaintApiAwaits"].as_u64(), Some(2), "parsed={parsed}");
+    let urls: Vec<&str> = parsed["prePaintApiUrls"]
+        .as_array()
+        .expect("prePaintApiUrls")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(
+        urls,
+        vec![
+            "api:/stores/default/api/v1/read",
+            "api:/api/mvp/plugins"
+        ]
     );
 }

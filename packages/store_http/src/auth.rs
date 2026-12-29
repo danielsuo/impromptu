@@ -1932,6 +1932,8 @@ fn role_to_auth_scope_ceiling(role: &str, is_human: bool) -> Result<AuthScope, A
     }
 }
 
+const NOT_ACTIVE_MEMBER_REASON: &str = "principal is not an active store member";
+
 /// Evaluates `MultiUser` principal constraints, principal-node revocation, and
 /// `store_members` role clamping for `identity`. Rejects unlisted external SSO
 /// callers with `403` on both empty and populated `MultiUser` rosters. Mutates
@@ -1972,9 +1974,7 @@ pub(crate) fn evaluate_store_member_access(
 
     if !has_members {
         if identity.is_external_sso {
-            return Err(ApiError::forbidden_reason(
-                "principal is not an active store member",
-            ));
+            return Err(ApiError::forbidden_reason(NOT_ACTIVE_MEMBER_REASON));
         }
         let clamped = if identity.principal.is_human() {
             base_ceiling
@@ -1991,6 +1991,9 @@ pub(crate) fn evaluate_store_member_access(
         Principal::Agent(a) => match owned_agent_namespace_owner(a) {
             Some(owner) => (owner, false),
             None => {
+                if identity.is_external_sso {
+                    return Err(ApiError::forbidden_reason(NOT_ACTIVE_MEMBER_REASON));
+                }
                 // Unprefixed team agent in a populated MultiUser store: clamp to <= Peer.
                 let clamped = min_auth_scope(base_ceiling, AuthScope::Peer);
                 identity.scope = clamped;
@@ -2004,9 +2007,7 @@ pub(crate) fn evaluate_store_member_access(
         lookup_store_member_row(backend, &lookup_human).map_err(|_| ApiError::internal())?
     else {
         if identity.is_external_sso {
-            return Err(ApiError::forbidden_reason(
-                "principal is not an active store member",
-            ));
+            return Err(ApiError::forbidden_reason(NOT_ACTIVE_MEMBER_REASON));
         }
         let clamped = min_auth_scope(base_ceiling, AuthScope::ReadOnly);
         identity.scope = clamped;
@@ -3041,6 +3042,62 @@ mod tests {
                         assert_eq!(digests.len(), 3, "{ctx} distinct digests {p} prev={prev:?}");
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn populated_multi_user_rejects_external_sso_unprefixed_agent_only() {
+        use {AuthScope as A, DeviceScope as D};
+        let pop = MemoryBackend::new();
+        seed_owner(&pop, "human:carol");
+
+        for server_mu in [false, true] {
+            for (scope, ds, mode, want_scope, want_tag) in [
+                (A::Owner, None, None, A::Peer, "mu:team-agent:Peer"),
+                (A::Peer, Some(D::Peer), None, A::Peer, "mu:team-agent:Peer"),
+                (A::Owner, Some(D::Full), None, A::Peer, "mu:team-agent:Peer"),
+                (A::ReadOnly, Some(D::ReadOnly), None, A::ReadOnly, "mu:team-agent:ReadOnly"),
+                (
+                    A::Peer,
+                    Some(D::Peer),
+                    Some(TokenAccessMode::Ro),
+                    A::ReadOnly,
+                    "mu:team-agent:ReadOnly",
+                ),
+            ] {
+                let ctx = format!("server_mu={server_mu} {scope:?} {ds:?} {mode:?}");
+                let mut sso = mk_sso_id("agent:team", scope, ds, mode);
+                let err = evaluate_store_member_access(&pop, server_mu, &mut sso)
+                    .expect_err(&format!("{ctx} sso"));
+                assert_eq!(
+                    (err.status, err.code, err.message.as_str()),
+                    (
+                        StatusCode::FORBIDDEN,
+                        ErrorCode::PermissionDenied,
+                        "principal is not an active store member",
+                    ),
+                    "{ctx} sso"
+                );
+                assert_eq!(sso.viewer_acl_tag, None, "{ctx} sso tag");
+                assert_eq!(
+                    is_store_member_active_for_identity(&pop, server_mu, &sso),
+                    Ok(false),
+                    "{ctx} sso active"
+                );
+
+                let mut non_sso = mk_id("agent:team", scope, ds, mode);
+                assert!(
+                    evaluate_store_member_access(&pop, server_mu, &mut non_sso).unwrap(),
+                    "{ctx} non-sso"
+                );
+                assert_eq!(non_sso.scope, want_scope, "{ctx} non-sso scope");
+                assert_eq!(non_sso.viewer_acl_tag.as_deref(), Some(want_tag), "{ctx} non-sso tag");
+                assert_eq!(
+                    is_store_member_active_for_identity(&pop, server_mu, &non_sso),
+                    Ok(true),
+                    "{ctx} non-sso active"
+                );
             }
         }
     }

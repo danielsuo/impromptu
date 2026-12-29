@@ -289,6 +289,7 @@ pub(crate) struct DeviceAuthContext {
     pub(crate) via: AuthTransport,
     pub(crate) expires_at_ms: i64,
     pub(crate) session_hash: Option<String>,
+    pub(crate) is_external_sso: bool,
 }
 
 impl fmt::Debug for DeviceAuthContext {
@@ -299,6 +300,7 @@ impl fmt::Debug for DeviceAuthContext {
             .field("scopes", &self.scopes)
             .field("via", &self.via)
             .field("expires_at_ms", &self.expires_at_ms)
+            .field("is_external_sso", &self.is_external_sso)
             .finish_non_exhaustive()
     }
 }
@@ -617,6 +619,8 @@ struct DeviceRecord {
     app_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tailscale_login: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    is_external_sso: bool,
     principal: String,
     scopes: Vec<DeviceScope>,
     created_at_ms: i64,
@@ -657,14 +661,21 @@ struct GraceEntry {
 
 const MAX_PRINCIPAL_CHECKS: usize = 4;
 
+#[derive(PartialEq, Eq)]
+struct RefreshSubject {
+    device_id: String,
+    principal: String,
+    is_external_sso: bool,
+}
+
 enum RefreshGate<'a> {
     Skip,
-    Verified(Option<&'a str>),
+    Verified(Option<&'a RefreshSubject>),
 }
 
 enum RefreshStep {
     Issued(TokenPairOutput),
-    NeedsCheck(String),
+    NeedsCheck(RefreshSubject),
 }
 
 enum PairingGate<'a> {
@@ -702,6 +713,16 @@ struct PreparedCloudExchange<'a> {
     client_ip: IpAddr,
     instance_id: &'a str,
     web_cookie: bool,
+}
+
+struct DirectDeviceTokenParams<'a> {
+    principal: &'a str,
+    scope: DeviceScope,
+    device_label: Option<&'a str>,
+    platform: Option<&'a str>,
+    app_version: Option<&'a str>,
+    instance_id: &'a str,
+    is_external_sso: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2290,6 +2311,7 @@ impl DeviceAuthStore {
             platform: req.meta.platform.clone(),
             app_version: req.meta.app_version.clone(),
             tailscale_login: req.meta.tailscale_login.clone(),
+            is_external_sso: false,
             principal: principal.clone(),
             scopes: scopes.clone(),
             created_at_ms: now_ms,
@@ -2333,8 +2355,10 @@ impl DeviceAuthStore {
         )))
     }
 
-    /// Directly provisions a paired device token pair for an externally
-    /// authenticated principal (e.g. OIDC PKCE exchange) under the exclusive lock.
+    /// Directly provisions a non-SSO paired device token pair (e.g. local
+    /// operator bootstrap or CLI tooling) under the exclusive lock, keeping
+    /// `is_external_sso = false`. External SSO exchanges must use
+    /// `issue_direct_sso_device_tokens` instead.
     pub fn issue_direct_device_tokens(
         &self,
         principal: &str,
@@ -2344,11 +2368,51 @@ impl DeviceAuthStore {
         app_version: Option<&str>,
         instance_id: &str,
     ) -> Result<TokenPairOutput, DeviceAuthError> {
+        self.issue_direct_device_tokens_inner(DirectDeviceTokenParams {
+            principal,
+            scope,
+            device_label,
+            platform,
+            app_version,
+            instance_id,
+            is_external_sso: false,
+        })
+    }
+
+    /// Directly provisions a paired device token pair for an externally
+    /// authenticated SSO principal (e.g. OIDC PKCE exchange) under the
+    /// exclusive lock, persisting `is_external_sso = true`.
+    pub(crate) fn issue_direct_sso_device_tokens(
+        &self,
+        principal: &str,
+        scope: DeviceScope,
+        device_label: Option<&str>,
+        platform: Option<&str>,
+        app_version: Option<&str>,
+        instance_id: &str,
+    ) -> Result<TokenPairOutput, DeviceAuthError> {
+        self.issue_direct_device_tokens_inner(DirectDeviceTokenParams {
+            principal,
+            scope,
+            device_label,
+            platform,
+            app_version,
+            instance_id,
+            is_external_sso: true,
+        })
+    }
+
+    fn issue_direct_device_tokens_inner(
+        &self,
+        params: DirectDeviceTokenParams<'_>,
+    ) -> Result<TokenPairOutput, DeviceAuthError> {
         let now_ms = epoch_now_ms();
-        let canon_principal = validate_pairing_principal(principal, scope)?;
-        let req_label = clean_opt_meta(device_label, MAX_LABEL_CHARS, "invalid device_label")?;
-        let plat = clean_opt_meta(platform, MAX_PLATFORM_CHARS, "invalid platform")?;
-        let app_ver = clean_opt_meta(app_version, MAX_APP_VERSION_CHARS, "invalid app_version")?;
+        let canon_principal = validate_pairing_principal(params.principal, params.scope)?;
+        let req_label =
+            clean_opt_meta(params.device_label, MAX_LABEL_CHARS, "invalid device_label")?;
+        let plat = clean_opt_meta(params.platform, MAX_PLATFORM_CHARS, "invalid platform")?;
+        let app_ver =
+            clean_opt_meta(params.app_version, MAX_APP_VERSION_CHARS, "invalid app_version")?;
 
         let mut inner = self.lock_inner();
         let _flock = self.reload_under_exclusive_lock(&mut inner, now_ms)?;
@@ -2370,7 +2434,7 @@ impl DeviceAuthStore {
             now_ms.saturating_add((REFRESH_TOKEN_TTL_SECS as i64).saturating_mul(1000));
         let expires_at_ms =
             now_ms.saturating_add((ACCESS_TOKEN_TTL_SECS as i64).saturating_mul(1000));
-        let scopes = vec![scope];
+        let scopes = vec![params.scope];
 
         inner.db.devices.push(DeviceRecord {
             device_id: device_id.clone(),
@@ -2378,6 +2442,7 @@ impl DeviceAuthStore {
             platform: plat,
             app_version: app_ver,
             tailscale_login: None,
+            is_external_sso: params.is_external_sso,
             principal: canon_principal.clone(),
             scopes: scopes.clone(),
             created_at_ms: now_ms,
@@ -2399,7 +2464,7 @@ impl DeviceAuthStore {
 
         Ok(TokenPairOutput {
             device_id,
-            instance_id: instance_id.to_string(),
+            instance_id: params.instance_id.to_string(),
             principal: canon_principal,
             scopes,
             access_token,
@@ -2831,6 +2896,7 @@ impl DeviceAuthStore {
             platform: req.meta.platform.clone(),
             app_version: req.meta.app_version.clone(),
             tailscale_login: req.meta.tailscale_login.clone(),
+            is_external_sso: false,
             principal: principal.clone(),
             scopes: scopes.clone(),
             created_at_ms: now_ms,
@@ -2951,6 +3017,7 @@ impl DeviceAuthStore {
             platform: plat,
             app_version: None,
             tailscale_login,
+            is_external_sso: true,
             principal: canon_principal.clone(),
             scopes: scopes.clone(),
             created_at_ms: now_ms,
@@ -3011,9 +3078,11 @@ impl DeviceAuthStore {
         self.refresh_token_at(raw_refresh_token, client_ip, instance_id, epoch_now_ms())
     }
 
-    /// Like [`Self::refresh_token`], but runs `check_principal` after dropping
-    /// the in-memory mutex and `devices.db` file lock, before rotating an
-    /// active token or returning a grace-window replay.
+    /// Like [`Self::refresh_token`], but runs
+    /// `check_principal(device_id, principal, is_external_sso)` after dropping
+    /// the in-memory mutex and `devices.db` file lock, re-verifying all three
+    /// fields before rotating an active token or returning a grace-window
+    /// replay.
     pub(crate) fn refresh_token_checked<E, F>(
         &self,
         raw_refresh_token: &str,
@@ -3022,7 +3091,7 @@ impl DeviceAuthStore {
         mut check_principal: F,
     ) -> Result<Result<TokenPairOutput, DeviceAuthError>, E>
     where
-        F: FnMut(&str) -> Result<(), E>,
+        F: FnMut(&str, &str, bool) -> Result<(), E>,
     {
         let now_ms = epoch_now_ms();
         let mut inner = self.lock_inner();
@@ -3031,7 +3100,7 @@ impl DeviceAuthStore {
                 Ok(h) => h,
                 Err(e) => return Ok(Err(e)),
             };
-        let mut verified: Option<String> = None;
+        let mut verified: Option<RefreshSubject> = None;
         for attempt in 0..=MAX_PRINCIPAL_CHECKS {
             let step = self.refresh_token_step(
                 &mut inner,
@@ -3039,18 +3108,22 @@ impl DeviceAuthStore {
                 client_ip,
                 instance_id,
                 now_ms,
-                RefreshGate::Verified(verified.as_deref()),
+                RefreshGate::Verified(verified.as_ref()),
             );
             drop(inner);
             match step {
                 Ok(RefreshStep::Issued(out)) => return Ok(Ok(out)),
                 Err(e) => return Ok(Err(e)),
-                Ok(RefreshStep::NeedsCheck(principal)) => {
+                Ok(RefreshStep::NeedsCheck(subject)) => {
                     if attempt == MAX_PRINCIPAL_CHECKS {
                         break;
                     }
-                    check_principal(&principal)?;
-                    verified = Some(principal);
+                    check_principal(
+                        &subject.device_id,
+                        &subject.principal,
+                        subject.is_external_sso,
+                    )?;
+                    verified = Some(subject);
                     inner = self.lock_inner();
                 }
             }
@@ -3133,13 +3206,16 @@ impl DeviceAuthStore {
         }
 
         if let Some(idx) = active_idx {
-            let (is_revoked, is_expired, device_id, principal, scopes, old_hash, old_exp) = {
+            let (is_revoked, is_expired, subject, scopes, old_hash, old_exp) = {
                 let dev = &inner.db.devices[idx];
                 (
                     dev.revoked_at_ms.is_some(),
                     now_ms >= dev.refresh_expires_at_ms,
-                    dev.device_id.clone(),
-                    dev.principal.clone(),
+                    RefreshSubject {
+                        device_id: dev.device_id.clone(),
+                        principal: dev.principal.clone(),
+                        is_external_sso: dev.is_external_sso,
+                    },
                     dev.scopes.clone(),
                     dev.refresh_token_hash.clone(),
                     dev.refresh_expires_at_ms,
@@ -3155,9 +3231,14 @@ impl DeviceAuthStore {
                     },
                 ));
             }
-            if matches!(gate, RefreshGate::Verified(v) if v != Some(principal.as_str())) {
-                return Ok(RefreshStep::NeedsCheck(principal));
+            if matches!(gate, RefreshGate::Verified(v) if v != Some(&subject)) {
+                return Ok(RefreshStep::NeedsCheck(subject));
             }
+            let RefreshSubject {
+                device_id,
+                principal,
+                ..
+            } = subject;
 
             let new_access = mint_b64url::<OPAQUE_TOKEN_BYTES>()?;
             let new_refresh = mint_b64url::<OPAQUE_TOKEN_BYTES>()?;
@@ -3216,11 +3297,14 @@ impl DeviceAuthStore {
         }
 
         if let Some(idx) = retired_idx {
-            let (device_id, principal, scopes, is_revoked, cur_refresh_hash) = {
+            let (subject, scopes, is_revoked, cur_refresh_hash) = {
                 let dev = &inner.db.devices[idx];
                 (
-                    dev.device_id.clone(),
-                    dev.principal.clone(),
+                    RefreshSubject {
+                        device_id: dev.device_id.clone(),
+                        principal: dev.principal.clone(),
+                        is_external_sso: dev.is_external_sso,
+                    },
                     dev.scopes.clone(),
                     dev.revoked_at_ms.is_some(),
                     dev.refresh_token_hash.clone(),
@@ -3231,7 +3315,7 @@ impl DeviceAuthStore {
                 return Err(DeviceAuthError::Unauthorized("invalid refresh token"));
             }
             if let Some(grace) = inner.grace_cache.get(supplied_hash) {
-                if grace.device_id == device_id
+                if grace.device_id == subject.device_id
                     && now_ms < grace.grace_until_ms
                     && now_ms < grace.access_expires_at_ms
                     && ct_eq(
@@ -3239,13 +3323,13 @@ impl DeviceAuthStore {
                         grace.refresh_token_hash.as_bytes(),
                     )
                 {
-                    if matches!(gate, RefreshGate::Verified(v) if v != Some(principal.as_str())) {
-                        return Ok(RefreshStep::NeedsCheck(principal));
+                    if matches!(gate, RefreshGate::Verified(v) if v != Some(&subject)) {
+                        return Ok(RefreshStep::NeedsCheck(subject));
                     }
                     let out = TokenPairOutput {
-                        device_id,
+                        device_id: subject.device_id,
                         instance_id: instance_id.to_string(),
-                        principal,
+                        principal: subject.principal,
                         scopes,
                         access_token: grace.access_token.clone(),
                         access_expires_in: remaining_secs(grace.access_expires_at_ms, now_ms),
@@ -3256,6 +3340,7 @@ impl DeviceAuthStore {
                     return Ok(RefreshStep::Issued(out));
                 }
             }
+            let device_id = subject.device_id;
             revoke_device_in_db(&mut inner.db, &device_id, now_ms, "refresh_token_reuse");
             cancel_device_handles(inner, &device_id);
             let db_gen = inner.db.revocation_gen;
@@ -3612,12 +3697,17 @@ impl DeviceAuthStore {
             }
             (tok.device_id.clone(), tok.expires_at_ms)
         };
-        let (principal, scopes, dev_gen) = {
+        let (principal, scopes, dev_gen, is_external_sso) = {
             let dev = inner.db.devices.iter().find(|d| d.device_id == device_id)?;
             if dev.revoked_at_ms.is_some() || now_ms >= dev.refresh_expires_at_ms {
                 return None;
             }
-            (dev.principal.clone(), dev.scopes.clone(), dev.revocation_gen)
+            (
+                dev.principal.clone(),
+                dev.scopes.clone(),
+                dev.revocation_gen,
+                dev.is_external_sso,
+            )
         };
         inner.last_seen_mem.insert(device_id.clone(), now_ms);
         inner
@@ -3640,6 +3730,7 @@ impl DeviceAuthStore {
             via,
             expires_at_ms,
             session_hash,
+            is_external_sso,
         })
     }
 
@@ -3689,6 +3780,7 @@ impl DeviceAuthStore {
         id.session_id = ctx.session_hash;
         id.expires_at_ms = Some(ctx.expires_at_ms);
         id.device_scope = Some(device_scope);
+        id.is_external_sso = ctx.is_external_sso;
         id.from_device_auth = true;
         Ok(id)
     }

@@ -11,6 +11,7 @@
     "./store_http_client.ts",
     "./direct_store_transport.ts",
     "./direct_store_boot.ts",
+    "./direct_store_fallback.ts",
     "./webmcp_server.ts"
   ]
 }

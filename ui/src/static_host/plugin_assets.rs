@@ -1,13 +1,14 @@
 use super::{
     build_probe_json, build_version_json, has_bad_percent_escape, if_none_match_weak,
-    lookup_embedded, proxy, serve_bytes_cached, weak_etag, HostState, Lookup, StaticUiHostError,
-    JSON_MIME, MAX_DOC_BYTES, MAX_DISK_ETAG_CACHE,
+    lookup_embedded, lookup_pair, proxy, serve_bytes_cached, weak_etag, HostState, Lookup,
+    StaticUiHostError, JSON_MIME, MAX_DOC_BYTES, MAX_DISK_ETAG_CACHE,
 };
 use crate::asset_pack::{
     compute_asset_manifest_hash, is_racy_mtime, is_sha16, map_logical_ui_path_to_disk,
-    parse_strict_prefixed_path, read_confined_file_checked, stat_confined_file, strict_asset_mime,
-    AssetManifest, AssetManifestEntry, EmbeddedPluginAssetPack, MvpPluginOmniboxManifest,
-    UiCssBundleKind, MAX_UI_ASSET_BYTES, UI_CSS_BUNDLE_LOGICAL,
+    pack_plugin_esm_chunks, parse_strict_prefixed_path, read_confined_file_checked,
+    stat_confined_file, strict_asset_mime, AssetManifest, AssetManifestEntry,
+    EmbeddedPluginAssetPack, MvpPluginOmniboxManifest, UiCssBundleKind, MAX_UI_ASSET_BYTES,
+    UI_CSS_BUNDLE_LOGICAL,
 };
 use crate::config::host_io::plugin_spec_from_manifest_toml;
 use crate::settings::prefix_base_path;
@@ -91,9 +92,131 @@ pub(super) struct EmbeddedRing1PackMeta {
     pub(super) attachment_sources: Vec<AttachmentSourceDescriptor>,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct CachedPluginEsmPack {
+    pub(super) raw_sha16: String,
+    pub(super) packed_sha16: String,
+    pub(super) chunks: BTreeMap<String, (Bytes, HeaderValue)>,
+    pub(super) inlined: BTreeSet<String>,
+}
+
+impl CachedPluginEsmPack {
+    fn filter_asset_files(
+        &self,
+        files: Vec<String>,
+        meta: Option<&EmbeddedRing1PackMeta>,
+    ) -> Vec<String> {
+        let mut out: Vec<String> = files
+            .into_iter()
+            .filter(|f| {
+                !self.inlined.contains(f)
+                    || self.chunks.contains_key(f)
+                    || meta.is_some_and(|m| {
+                        m.pages.iter().any(|p| p.frame_entry.as_deref() == Some(f.as_str()))
+                    })
+            })
+            .collect();
+        for k in self.chunks.keys() {
+            if !out.iter().any(|f| f == k) {
+                out.push(k.clone());
+            }
+        }
+        out
+    }
+}
+
+fn build_plugin_esm_pack(
+    name: &str,
+    raw_sha16: &str,
+    dist_sources: &BTreeMap<String, String>,
+) -> Option<Arc<CachedPluginEsmPack>> {
+    if dist_sources.len() < 2 {
+        return None;
+    }
+    let refs: BTreeMap<String, &str> = dist_sources
+        .iter()
+        .map(|(k, v)| (k.clone(), v.as_str()))
+        .collect();
+    let plan = match pack_plugin_esm_chunks(raw_sha16, &refs) {
+        Ok(Some(p)) => p,
+        Ok(None) => return None,
+        Err(err) => {
+            eprintln!("[impromptu-ui] plugin '{name}' esm pack fallback: {err}");
+            return None;
+        }
+    };
+    let mut chunks = BTreeMap::new();
+    for (rel, ch) in plan.chunks {
+        if (ch.bytes.len() as u64) > MAX_UI_ASSET_BYTES {
+            return None;
+        }
+        let etag = weak_etag(&ch.bytes)?;
+        chunks.insert(rel, (Bytes::from(ch.bytes), etag));
+    }
+    Some(Arc::new(CachedPluginEsmPack {
+        raw_sha16: raw_sha16.to_string(),
+        packed_sha16: plan.packed_sha16,
+        chunks,
+        inlined: plan.inlined,
+    }))
+}
+
+fn pack_overlaid_plugin(
+    state: &HostState,
+    name: &str,
+    base_sha: &str,
+    sha16: &str,
+    all_files: &BTreeSet<String>,
+    disk_files: &HashMap<String, OverlayFileRef>,
+) -> Option<Arc<CachedPluginEsmPack>> {
+    let mut dist_sources = BTreeMap::new();
+    for rel in all_files {
+        if !(rel.starts_with("ui/dist/") && (rel.ends_with(".js") || rel.ends_with(".mjs"))) {
+            continue;
+        }
+        if let Some(fref) = disk_files.get(rel) {
+            let refs: Vec<&str> = fref.segs.iter().map(String::as_str).collect();
+            let data = read_confined_file_checked(&fref.base_dir, &refs, MAX_UI_ASSET_BYTES).ok()??;
+            if hex::encode(Sha256::digest(&data)) != fref.sha256 {
+                return None;
+            }
+            dist_sources.insert(rel.clone(), String::from_utf8(data).ok()?);
+        } else {
+            let (b, _) = state.embedded.get(&format!("plugin-assets/{name}/{base_sha}/{rel}"))?;
+            dist_sources.insert(rel.clone(), std::str::from_utf8(b).ok()?.to_string());
+        }
+    }
+    build_plugin_esm_pack(name, sha16, &dist_sources)
+}
+
+pub(super) fn lookup_embedded_plugin_asset(
+    state: &HostState,
+    plugin: &str,
+    sha16: &str,
+    tail: &str,
+    cond: Option<&HeaderMap>,
+    for_frame: bool,
+) -> Lookup {
+    let key = (plugin.to_string(), sha16.to_string());
+    if let Some(pack) = state.embedded_packed_plugins.get(&key) {
+        if !for_frame {
+            if let Some((bytes, etag)) = pack.chunks.get(tail) {
+                return lookup_pair(bytes, etag, cond);
+            }
+        }
+        let raw_key = format!("plugin-assets/{plugin}/{}/{tail}", pack.raw_sha16);
+        return lookup_embedded(state, &raw_key, cond);
+    }
+    Lookup::Absent
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct EmbeddedPackState {
     pub(super) metas: BTreeMap<(String, String), EmbeddedRing1PackMeta>,
+    /// Keyed by `(plugin, packed_sha16)` for first-party Ring-1a packs with `>= 2` eager modules.
+    pub(super) packed_plugins: BTreeMap<(String, String), Arc<CachedPluginEsmPack>>,
+    /// Keyed by `(plugin, raw_sha16)` -> `packed_sha16`.
+    pub(super) packed_by_raw: BTreeMap<(String, String), String>,
     pub(super) manifest_only_attachment_sources: BTreeMap<String, Vec<AttachmentSourceDescriptor>>,
     pub(super) manifest_only_toml_sha256: BTreeMap<String, String>,
     pub(super) disabled: BTreeSet<String>,
@@ -946,6 +1069,30 @@ pub(super) fn ingest_embedded_plugin_packs(
                 .map_err(StaticUiHostError::InvalidAsset)?,
             None => EmbeddedRing1PackMeta::default(),
         };
+        if !meta.frame_only {
+            let mut dist_sources = BTreeMap::new();
+            let mut all_utf8 = true;
+            for (rel, bytes) in &files {
+                if rel.starts_with("ui/dist/") && (rel.ends_with(".js") || rel.ends_with(".mjs")) {
+                    match std::str::from_utf8(bytes) {
+                        Ok(s) => {
+                            dist_sources.insert(rel.clone(), s.to_string());
+                        }
+                        Err(_) => {
+                            all_utf8 = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if all_utf8 {
+                if let Some(packed) = build_plugin_esm_pack(name, &sha16, &dist_sources) {
+                    let psha = packed.packed_sha16.clone();
+                    state.packed_by_raw.insert((name.to_string(), sha16.clone()), psha.clone());
+                    state.packed_plugins.insert((name.to_string(), psha), packed);
+                }
+            }
+        }
         for (rel, bytes) in files {
             let full = format!("plugin-assets/{name}/{sha16}/{rel}");
             let etag = weak_etag(&bytes)
@@ -973,6 +1120,20 @@ pub(super) fn collect_embedded_plugins(
             }
         }
     }
+    for (name, psha) in pack_state.packed_plugins.keys() {
+        if !pack_state.disabled.contains(name) {
+            keys.insert((name.clone(), psha.clone()));
+        }
+    }
+    let meta_grants_mic = |k: &(String, String)| {
+        pack_state.metas.get(k).is_some_and(|m| m.grants_microphone)
+            || pack_state.packed_plugins.get(k).is_some_and(|p| {
+                pack_state
+                    .metas
+                    .get(&(k.0.clone(), p.raw_sha16.clone()))
+                    .is_some_and(|m| m.grants_microphone)
+            })
+    };
     if let Some((emb_mvp, _)) = embedded.get("mvp_plugins.json") {
         let parsed = validate_mvp_plugins_manifest(emb_mvp, &keys, base_path, true)?;
         let mut disabled = parsed.disabled;
@@ -988,9 +1149,7 @@ pub(super) fn collect_embedded_plugins(
                 continue;
             }
             if p.ring.is_first_party_plugin() {
-                if p.grants_microphone
-                    || pack_state.metas.get(&k).is_some_and(|m| m.grants_microphone)
-                {
+                if p.grants_microphone || meta_grants_mic(&k) {
                     out.ring1_microphone.insert(k.clone());
                 }
                 out.ring1.insert(k);
@@ -1000,11 +1159,7 @@ pub(super) fn collect_embedded_plugins(
         }
         return Ok(out);
     }
-    let ring1_microphone = keys
-        .iter()
-        .filter(|k| pack_state.metas.get(*k).is_some_and(|m| m.grants_microphone))
-        .cloned()
-        .collect();
+    let ring1_microphone = keys.iter().filter(|k| meta_grants_mic(k)).cloned().collect();
     Ok(EmbeddedPlugins {
         ring1: keys,
         ring1_microphone,
@@ -1992,8 +2147,18 @@ pub(super) fn build_mvp_plugins_json(
         }
     }
     let items = plugins.into_iter().map(|((name, sha16), files)| {
-        let meta = pack_state.metas.get(&(name.clone(), sha16.clone())).cloned();
-        (name, sha16, files, meta)
+        let key = (name.clone(), sha16.clone());
+        let meta = pack_state.metas.get(&key).cloned();
+        if let Some(packed) = pack_state
+            .packed_by_raw
+            .get(&key)
+            .and_then(|psha| pack_state.packed_plugins.get(&(name.clone(), psha.clone())))
+        {
+            let filtered = packed.filter_asset_files(files, meta.as_ref());
+            (name, packed.packed_sha16.clone(), filtered, meta)
+        } else {
+            (name, sha16, files, meta)
+        }
     });
     let no_rejected = BTreeSet::new();
     render_mvp_plugins_json(
@@ -2041,29 +2206,45 @@ pub(super) async fn shell_allows_microphone(state: &HostState) -> bool {
     }
 }
 
-pub(super) async fn resolve_inline_mvp_plugins(
+async fn resolve_non_disk_mvp_plugins(
+    state: &Arc<HostState>,
+    ov: Option<&OverlaySnapshot>,
+) -> Result<(Bytes, HeaderValue), StatusCode> {
+    let (base_bytes, base_etag, is_synthesized) = if let Some(snap) = ov {
+        (snap.mvp_plugins_json.0.clone(), snap.mvp_plugins_json.1.clone(), true)
+    } else {
+        (
+            state.mvp_plugins_json.0.clone(),
+            state.mvp_plugins_json.1.clone(),
+            !state.embedded.contains_key("mvp_plugins.json"),
+        )
+    };
+    if !is_synthesized {
+        return Ok((base_bytes, base_etag));
+    }
+    rewrite_mvp_ui_assets_for_esm(state, ov, base_bytes, base_etag).await
+}
+
+async fn resolve_disk_mvp_plugins(
     state: &HostState,
+) -> Result<Option<(Bytes, HeaderValue)>, StatusCode> {
+    let Some(raw) = read_disk_mvp_plugins(state).await? else {
+        return Ok(None);
+    };
+    validate_mvp_plugins_manifest(&raw, &state.embedded_plugins.ring1, &state.base_path, false)
+        .map_err(|_| StatusCode::FORBIDDEN)?;
+    let b = Bytes::from(raw);
+    let etag = weak_etag(&b).ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Some((b, etag)))
+}
+
+pub(super) async fn resolve_inline_mvp_plugins(
+    state: &Arc<HostState>,
     ov: Option<&OverlaySnapshot>,
 ) -> Option<(Bytes, HeaderValue)> {
-    match read_disk_mvp_plugins(state).await {
-        Ok(Some(raw)) => {
-            validate_mvp_plugins_manifest(
-                &raw,
-                &state.embedded_plugins.ring1,
-                &state.base_path,
-                false,
-            )
-            .ok()?;
-            let b = Bytes::from(raw);
-            let etag = weak_etag(&b)?;
-            Some((b, etag))
-        }
-        Ok(None) => Some(
-            ov.map_or_else(
-                || state.mvp_plugins_json.clone(),
-                |o| o.mvp_plugins_json.clone(),
-            ),
-        ),
+    match resolve_disk_mvp_plugins(state).await {
+        Ok(Some(disk)) => Some(disk),
+        Ok(None) => resolve_non_disk_mvp_plugins(state, ov).await.ok(),
         Err(_) => None,
     }
 }
@@ -2073,34 +2254,90 @@ pub(super) async fn handle_mvp_plugins(
     method: Method,
     headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
-    if let Some(raw) = read_disk_mvp_plugins(&s).await? {
-        validate_mvp_plugins_manifest(&raw, &s.embedded_plugins.ring1, &s.base_path, false)
-            .map_err(|_| StatusCode::FORBIDDEN)?;
-        let b = Bytes::from(raw);
-        let etag = weak_etag(&b).ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
-        if etag.to_str().is_ok_and(|e| if_none_match_weak(&headers, e)) {
-            return serve_bytes_cached(&method, &headers, Bytes::new(), JSON_MIME, "no-cache", Some(etag));
+    let (out_bytes, out_etag) = match resolve_disk_mvp_plugins(&s).await? {
+        Some(disk) => disk,
+        None => {
+            let ov = refresh_overlay(&s).await;
+            resolve_non_disk_mvp_plugins(&s, ov.as_deref()).await?
         }
-        return serve_bytes_cached(&method, &headers, b, JSON_MIME, "no-cache", Some(etag));
+    };
+    serve_bytes_cached(&method, &headers, out_bytes, JSON_MIME, "no-cache", Some(out_etag))
+}
+
+async fn rewrite_mvp_ui_assets_for_esm(
+    state: &Arc<HostState>,
+    ov: Option<&OverlaySnapshot>,
+    base_bytes: Bytes,
+    base_etag: HeaderValue,
+) -> Result<(Bytes, HeaderValue), StatusCode> {
+    let active_hash = ov.map_or(&state.manifest, |o| &o.manifest).asset_manifest_hash.as_str();
+    if ov.is_some_and(|o| o.ui_rejected) || !is_sha16(active_hash) {
+        return Ok((base_bytes, base_etag));
     }
-    if let Some(ov) = refresh_overlay(&s).await {
-        return serve_bytes_cached(
-            &method,
-            &headers,
-            ov.mvp_plugins_json.0.clone(),
-            JSON_MIME,
-            "no-cache",
-            Some(ov.mvp_plugins_json.1.clone()),
-        );
+    let has_extra_css = super::is_ui_css_bundled(state, ov).await.unwrap_or(false);
+    let cacheable = state.ui_dir.is_none();
+    if cacheable {
+        if let Some(hit) = lock_or_recover(&state.mvp_esm_cache)
+            .as_ref()
+            .filter(|c| {
+                c.base_etag == base_etag
+                    && c.manifest_hash == active_hash
+                    && c.has_extra_css == has_extra_css
+            })
+            .map(|c| c.payload.clone())
+        {
+            return Ok(hit);
+        }
     }
-    serve_bytes_cached(
-        &method,
-        &headers,
-        s.mvp_plugins_json.0.clone(),
-        JSON_MIME,
-        "no-cache",
-        Some(s.mvp_plugins_json.1.clone()),
-    )
+    let Some(pack) = super::resolve_synthesized_ui_esm_pack(state, ov, has_extra_css).await? else {
+        return Ok((base_bytes, base_etag));
+    };
+    if pack.chunks.is_empty() && !has_extra_css {
+        return Ok((base_bytes, base_etag));
+    }
+    let payload = apply_packed_ui_assets(&base_bytes, &state.base_path, active_hash, has_extra_css, &pack)
+        .unwrap_or_else(|| (base_bytes, base_etag.clone()));
+    if cacheable {
+        *lock_or_recover(&state.mvp_esm_cache) = Some(super::CachedMvpPlugins {
+            base_etag,
+            manifest_hash: active_hash.to_string(),
+            has_extra_css,
+            payload: payload.clone(),
+        });
+    }
+    Ok(payload)
+}
+
+fn apply_packed_ui_assets(
+    raw: &[u8],
+    base_path: &str,
+    hash: &str,
+    has_extra_css: bool,
+    pack: &super::CachedUiEsmPack,
+) -> Option<(Bytes, HeaderValue)> {
+    let mut doc: serde_json::Value = serde_json::from_slice(raw).ok()?;
+    let arr = doc.get_mut("ui_assets")?.as_array_mut()?;
+    let prefix = prefix_base_path(base_path, &format!("/assets/{hash}/"));
+    let mut urls = BTreeSet::new();
+    for item in arr.iter().filter_map(serde_json::Value::as_str) {
+        if let Some(logical) = item.strip_prefix(&prefix) {
+            if pack.replaced_modules.contains(logical) {
+                continue;
+            }
+        }
+        urls.insert(item.to_string());
+    }
+    for chunk_lp in pack.chunks.keys() {
+        urls.insert(format!("{prefix}{chunk_lp}"));
+    }
+    if has_extra_css {
+        urls.insert(format!("{prefix}{UI_CSS_BUNDLE_LOGICAL}"));
+        urls.insert(format!("{prefix}ui/{}", UiCssBundleKind::Extra.file_name()));
+    }
+    *arr = urls.into_iter().map(serde_json::Value::String).collect();
+    let out = Bytes::from(doc.to_string());
+    let etag = weak_etag(&out)?;
+    Some((out, etag))
 }
 
 pub(super) async fn read_disk_mvp_plugins(state: &HostState) -> Result<Option<Vec<u8>>, StatusCode> {
@@ -2150,7 +2387,8 @@ pub(super) async fn authorize_plugin_asset_segs(
             return Err(StatusCode::FORBIDDEN);
         }
         if let Some(pack) = ov.overlaid_plugins.get(plugin) {
-            if pack.sha16 != *sha16 {
+            let matches_packed = pack.packed.as_ref().is_some_and(|p| p.packed_sha16 == *sha16);
+            if pack.sha16 != *sha16 && !matches_packed {
                 return Err(StatusCode::FORBIDDEN);
             }
             let base_key = (plugin.clone(), pack.base_sha16.clone());
@@ -2213,6 +2451,7 @@ pub(super) struct OverlaidPluginPack {
     all_files: BTreeSet<String>,
     disk_files: HashMap<String, OverlayFileRef>,
     overlaid_meta: Option<EmbeddedRing1PackMeta>,
+    packed: Option<Arc<CachedPluginEsmPack>>,
 }
 
 pub(super) struct OverlaySnapshot {
@@ -2695,18 +2934,32 @@ fn build_overlay_mvp_plugins_json(
         if rejected.contains(name) || ov_state.pack_state.disabled.contains(name) {
             continue;
         }
-        let base_meta = ov_state.pack_state.metas.get(&(name.clone(), base_sha.clone())).cloned();
+        let base_key = (name.clone(), base_sha.clone());
+        let base_meta = ov_state.pack_state.metas.get(&base_key).cloned();
         if let Some(pack) = overlaid.get(name).filter(|p| p.base_sha16 == *base_sha) {
             let meta = pack.overlaid_meta.clone().or(base_meta);
-            plugins.insert(
-                (name.clone(), pack.sha16.clone()),
-                (pack.all_files.iter().cloned().collect(), meta),
-            );
+            let files: Vec<String> = pack.all_files.iter().cloned().collect();
+            if let Some(ref packed) = pack.packed {
+                let filtered = packed.filter_asset_files(files, meta.as_ref());
+                plugins.insert((name.clone(), packed.packed_sha16.clone()), (filtered, meta));
+            } else {
+                plugins.insert((name.clone(), pack.sha16.clone()), (files, meta));
+            }
         } else {
-            plugins.insert(
-                (name.clone(), base_sha.clone()),
-                (base_files.keys().cloned().collect(), base_meta),
-            );
+            let files: Vec<String> = base_files.keys().cloned().collect();
+            if let Some(packed) = ov_state
+                .pack_state
+                .packed_by_raw
+                .get(&base_key)
+                .and_then(|psha| {
+                    ov_state.pack_state.packed_plugins.get(&(name.clone(), psha.clone()))
+                })
+            {
+                let filtered = packed.filter_asset_files(files, base_meta.as_ref());
+                plugins.insert((name.clone(), packed.packed_sha16.clone()), (filtered, base_meta));
+            } else {
+                plugins.insert((name.clone(), base_sha.clone()), (files, base_meta));
+            }
         }
     }
     let mut manifest_att = BTreeMap::new();
@@ -3360,14 +3613,36 @@ fn refresh_overlay_sync(state: &HostState, ov: &OverlayState) -> Option<Arc<Over
                     ver_h.update(format!("pt:{name}:{tsha}\n").as_bytes());
                 }
                 if !disk_files.is_empty() || overlaid_meta.is_some() {
+                    let all_files: BTreeSet<String> = merged.into_keys().collect();
+                    let base_key = (name.clone(), base_sha.clone());
+                    let is_ring1 = state.embedded_plugins.ring1.contains(&base_key);
+                    let frame_only = overlaid_meta
+                        .as_ref()
+                        .or_else(|| ov.pack_state.metas.get(&base_key))
+                        .is_some_and(|m| m.frame_only);
+                    let packed = if is_ring1 && !frame_only {
+                        if let Some(prev_pack) = cache
+                            .snapshot
+                            .as_ref()
+                            .and_then(|s| s.overlaid_plugins.get(&name))
+                            .filter(|p| p.sha16 == sha16 && p.packed.is_some())
+                        {
+                            prev_pack.packed.clone()
+                        } else {
+                            pack_overlaid_plugin(state, &name, base_sha, &sha16, &all_files, &disk_files)
+                        }
+                    } else {
+                        None
+                    };
                     overlaid_plugins.insert(
                         name,
                         OverlaidPluginPack {
                             sha16,
                             base_sha16: base_sha.clone(),
-                            all_files: merged.into_keys().collect(),
+                            all_files,
                             disk_files,
                             overlaid_meta,
+                            packed,
                         },
                     );
                 }
@@ -3555,6 +3830,7 @@ pub(super) async fn load_overlay_asset(
     segs: &[String],
     cap: u64,
     cond: Option<&HeaderMap>,
+    for_frame: bool,
 ) -> Result<Lookup, StatusCode> {
     if segs.first().map(String::as_str) == Some("plugin-assets") {
         if segs.len() < 4 {
@@ -3564,16 +3840,26 @@ pub(super) async fn load_overlay_asset(
         if ov.rejected_plugins.contains(plugin) {
             return Ok(Lookup::Absent);
         }
+        let tail = segs[3..].join("/");
         if let Some(pack) = ov.overlaid_plugins.get(plugin) {
-            if pack.sha16 != *sha16 {
+            let matched_packed = pack.packed.as_ref().filter(|p| p.packed_sha16 == *sha16);
+            if pack.sha16 != *sha16 && matched_packed.is_none() {
                 return Ok(Lookup::Absent);
             }
-            let tail = segs[3..].join("/");
+            if !for_frame {
+                if let Some((bytes, etag)) = matched_packed.and_then(|p| p.chunks.get(&tail)) {
+                    return Ok(lookup_pair(bytes, etag, cond));
+                }
+            }
             if let Some(file) = pack.disk_files.get(&tail) {
                 return read_verified_overlay_file(file.clone(), cap, cond).await;
             }
             let base_key = format!("plugin-assets/{plugin}/{}/{tail}", pack.base_sha16);
             return Ok(lookup_embedded(state, &base_key, cond));
+        }
+        let packed = lookup_embedded_plugin_asset(state, plugin, sha16, &tail, cond, for_frame);
+        if !matches!(packed, Lookup::Absent) {
+            return Ok(packed);
         }
         return Ok(lookup_embedded(state, rel, cond));
     }

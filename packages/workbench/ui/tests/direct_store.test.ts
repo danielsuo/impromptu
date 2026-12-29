@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, '..', '..', '..', '..');
 
+let approvalsResolveCount = 0;
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === '@imp/theme') {
@@ -26,7 +27,10 @@ registerHooks({
       const base = specifier.endsWith('.js') ? specifier.slice(0, -3) : !extname(specifier) ? specifier : '';
       if (base) {
         const candidate = resolve(dirname(fileURLToPath(context.parentURL)), `${base}.ts`);
-        if (existsSync(candidate)) return nextResolve(pathToFileURL(candidate).href, context);
+        if (existsSync(candidate)) {
+          if (candidate === resolve(HERE, '..', 'approvals.ts')) approvalsResolveCount += 1;
+          return nextResolve(pathToFileURL(candidate).href, context);
+        }
       }
     }
     return nextResolve(specifier, context);
@@ -1734,5 +1738,67 @@ describe('workbench Direct-Store adapter (Option B)', () => {
     const beforeCount = commits.length;
     assert.equal((await patchSettingsDirect(client, binding, 'v0', [{ op: 'unset', path: 'ui.nav_rail' }])).ok, true);
     assert.equal(commits.length, beforeCount);
+  });
+
+  it('skips loading approvals.js on zero-pending or failed direct-store fetchPendingApprovals and loads it when pending', async () => {
+    let mode: 'empty' | 'error' | 'pending' = 'empty';
+    const client = createImpClient({
+      fetch: async (input) => {
+        if (String(input) === 'http://127.0.0.1:7710/api/v1/read') {
+          if (mode === 'error') return jsonRes({ error: 'unavailable' }, 503);
+          if (mode === 'empty') {
+            return jsonRes({
+              result: {
+                Nodes: [
+                  { id: 'inb-other', version: 1, updated_at: 10, body: { kind: 'input_request' } },
+                ],
+              },
+            });
+          }
+          return jsonRes({
+            result: {
+              Nodes: [
+                {
+                  id: 'inb-apr-1',
+                  version: 2,
+                  updated_at: 20,
+                  body: {
+                    kind: 'tool_access_request',
+                    tool: 'run_shell_command',
+                    action: 'net',
+                    target: 'example.com',
+                    domain: 'example.com',
+                    reason: 'fetch docs',
+                    requester: 'agent:worker-1',
+                  },
+                },
+              ],
+            },
+          });
+        }
+        return jsonRes({ error: 'not found' }, 404);
+      },
+    });
+    const binding = bindDirectStoreConfig(client, { stores: [{ id: 'main', url: 'http://127.0.0.1:7710' }], activeStoreId: 'main' });
+    const backend = createHttpWorkbenchBackend(client, binding.config);
+    const ac = new AbortController();
+
+    assert.equal(approvalsResolveCount, 0, 'approvals.ts must not be loaded before probe');
+    const empty = await backend.fetchPendingApprovals!({ storeId: 'main', signal: ac.signal });
+    assert.deepEqual(empty, { ok: true, status: 200, items: [] });
+    assert.equal(approvalsResolveCount, 0, 'zero pending approvals must skip importing approvals.ts');
+
+    mode = 'error';
+    const failed = await backend.fetchPendingApprovals!({ storeId: 'main', signal: ac.signal });
+    assert.equal(failed.ok, false);
+    assert.deepEqual(failed.items, []);
+    assert.equal(approvalsResolveCount, 0, 'failed probe must skip importing approvals.ts');
+
+    mode = 'pending';
+    const pending = await backend.fetchPendingApprovals!({ storeId: 'main', signal: ac.signal });
+    assert.equal(pending.ok, true);
+    assert.equal(pending.items.length, 1);
+    assert.equal(pending.items[0]?.id, 'inb-apr-1');
+    assert.equal(approvalsResolveCount, 1, 'non-empty pending approvals must load approvals.ts');
   });
 });

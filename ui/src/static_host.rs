@@ -4,17 +4,20 @@
 //! allowlisted `/stores/{store_id}/*` HTTP/SSE pass-through proxy.
 
 use crate::asset_pack::{
-    build_importmap_json, build_v2_static_shell_csp, csp_sha256_source, css_chunk_is_bundle_safe,
-    is_racy_mtime, is_sha16, map_logical_ui_path_to_disk, minify_css_bundle, ordered_ui_css_keys,
-    parse_strict_prefixed_path, read_confined_file_checked, stamp_public_cors_headers,
-    stat_confined_file, strict_asset_mime, substitute_sw_placeholders,
+    accepts_gzip, append_vary_accept_encoding, build_importmap_json, build_importmap_json_with_esm,
+    build_v2_static_shell_csp, cached_gzip_for_digest, csp_sha256_source,
+    css_chunk_is_bundle_safe, gzip_bytes_uncached, is_compressible_content_type, is_racy_mtime,
+    is_sha16,
+    map_logical_ui_path_to_disk, minify_css_bundle, ordered_ui_css_keys,
+    pack_default_ui_esm_chunks, parse_strict_prefixed_path, read_confined_file_checked,
+    stamp_public_cors_headers, stat_confined_file, strict_asset_mime, substitute_sw_placeholders,
     try_embedded_ui_assets_bundle, AssetManifest, CspNonce, EmbeddedPluginAssetPack,
-    FileMetaStamp, UiCssBundleKind, EXTRA_UI_JS, MAX_UI_ASSET_BYTES, MIN_CLIENT_SCHEMA_VERSION,
-    SANDBOX_ASSET_CSP, SHELL_SKELETON_CSS, SHELL_SKELETON_HTML, UI_ASSETS_ROOT_ENV,
-    UI_CSS_BUNDLE_LOGICAL,
+    FileMetaStamp, UiCssBundleKind, EXTRA_UI_JS, GZIP_MIN_BYTES, MAX_UI_ASSET_BYTES,
+    MIN_CLIENT_SCHEMA_VERSION, SANDBOX_ASSET_CSP, SHELL_SKELETON_CSS, SHELL_SKELETON_HTML,
+    UI_ASSETS_ROOT_ENV, UI_CSS_BUNDLE_LOGICAL,
 };
 use crate::auth::TrustedProxy;
-use crate::esm_bundle::EXTRA_CSS_PREAMBLE;
+use crate::esm_bundle::{is_ui_esm_chunk_path, EXTRA_CSS_PREAMBLE};
 use crate::frame::{
     build_static_asset_manifest, cap_asset_options_response, escape_html,
     finalize_static_frame_scoped_src_url, frame_err, is_cap_scoped_asset_path,
@@ -395,9 +398,11 @@ impl StaticUiHostBuilder {
             )
         });
         let mvp_etag = weak_etag(&mvp_raw).ok_or_else(|| StaticUiHostError::InvalidConfig("bad mvp etag".into()))?;
+        let embedded_packed_plugins = pack_state.packed_plugins;
         let proxy_client = (!cfg.proxy_stores.is_empty()).then(|| Client::builder().redirect(Policy::none()).no_proxy().connect_timeout(cfg.proxy_connect_timeout).build().map_err(|e| StaticUiHostError::HttpClient(e.to_string()))).transpose()?;
         Ok(StaticUiHost { state: Arc::new(HostState {
             base_path, ui_dir, overlay, boot_id, probe_json, embedded, embedded_plugins,
+            embedded_packed_plugins,
             shell_csp, shell_csp_connect, shell_script_hashes, pair_csp_connect,
             stores, default_store: cfg.default_store, hello_json, config_json, version_json,
             mvp_plugins_json: (mvp_raw, mvp_etag), manifest, frames: FrameRegistry::default(),
@@ -406,6 +411,8 @@ impl StaticUiHostBuilder {
             disk_etags: Mutex::new(DiskEtagCache::default()),
             css_bundle_cache: Mutex::new(None),
             inline_index_cache: Mutex::new(None),
+            ui_esm_cache: Mutex::new(None),
+            mvp_esm_cache: Mutex::new(None),
         }) })
     }
 }
@@ -478,10 +485,27 @@ struct CachedInlineIndex {
     etag: HeaderValue,
 }
 
+#[derive(Clone)]
+struct CachedUiEsmPack {
+    manifest_hash: String,
+    has_extra_css: bool,
+    chunks: BTreeMap<String, (Bytes, HeaderValue)>,
+    replaced_modules: BTreeSet<String>,
+    importmap_json: Option<String>,
+}
+
+struct CachedMvpPlugins {
+    base_etag: HeaderValue,
+    manifest_hash: String,
+    has_extra_css: bool,
+    payload: (Bytes, HeaderValue),
+}
+
 pub(super) struct HostState {
     base_path: String, ui_dir: Option<PathBuf>, overlay: Option<plugin_assets::OverlayState>,
     boot_id: String, probe_json: Bytes, embedded: HashMap<String, (Bytes, HeaderValue)>,
     embedded_plugins: plugin_assets::EmbeddedPlugins,
+    embedded_packed_plugins: BTreeMap<(String, String), Arc<plugin_assets::CachedPluginEsmPack>>,
     shell_csp: HeaderValue, shell_csp_connect: String, shell_script_hashes: Vec<String>,
     pair_csp_connect: String, stores: Vec<StoreEndpoint>, default_store: Option<String>,
     hello_json: Bytes, config_json: Bytes, version_json: Bytes, mvp_plugins_json: (Bytes, HeaderValue),
@@ -491,6 +515,8 @@ pub(super) struct HostState {
     frame_limiter: Mutex<rate_limit::FrameRateLimiter>, disk_etags: Mutex<DiskEtagCache>,
     css_bundle_cache: Mutex<Option<CachedCssBundles>>,
     inline_index_cache: Mutex<Option<CachedInlineIndex>>,
+    ui_esm_cache: Mutex<Option<Arc<CachedUiEsmPack>>>,
+    mvp_esm_cache: Mutex<Option<CachedMvpPlugins>>,
 }
 
 #[derive(Clone, Copy)]
@@ -558,15 +584,22 @@ async fn load_asset(state: &Arc<HostState>, rel: &str, segs: Vec<String>, cap: u
 }
 
 async fn load_asset_with_overlay(state: &Arc<HostState>, ov: Option<&plugin_assets::OverlaySnapshot>, rel: &str, segs: Vec<String>, cap: u64, cond: Option<&HeaderMap>) -> Result<Lookup, StatusCode> {
+    load_asset_with_overlay_mode(state, ov, rel, segs, cap, cond, false).await
+}
+
+async fn load_asset_with_overlay_mode(state: &Arc<HostState>, ov: Option<&plugin_assets::OverlaySnapshot>, rel: &str, segs: Vec<String>, cap: u64, cond: Option<&HeaderMap>, for_frame: bool) -> Result<Lookup, StatusCode> {
     if let Some(ov) = ov {
-        let hit = plugin_assets::load_overlay_asset(state, ov, rel, &segs, cap, cond).await?;
+        let hit = plugin_assets::load_overlay_asset(state, ov, rel, &segs, cap, cond, for_frame).await?;
         if !matches!(hit, Lookup::Absent) { return Ok(hit); }
-        return try_load_synthesized_ui_css_bundle(state, Some(ov), &segs, cond).await;
+        let css = try_load_synthesized_ui_css_bundle(state, Some(ov), &segs, cond).await?;
+        if !matches!(css, Lookup::Absent) || for_frame { return Ok(css); }
+        return try_load_synthesized_ui_esm_chunk(state, Some(ov), &segs, cond).await;
     }
     let embedded_plugin_asset = segs.len() >= 4 && segs[0] == "plugin-assets" && {
         let key = (segs[1].clone(), segs[2].clone());
         state.embedded_plugins.ring1.contains(&key)
             || state.embedded_plugins.sandboxed.contains_key(&key)
+            || state.embedded_packed_plugins.contains_key(&key)
             || state.embedded.contains_key(rel)
     };
     if !embedded_plugin_asset {
@@ -576,9 +609,15 @@ async fn load_asset_with_overlay(state: &Arc<HostState>, ov: Option<&plugin_asse
             if !matches!(res, Lookup::Absent) { return Ok(res); }
         }
     }
+    if segs.len() >= 4 && segs[0] == "plugin-assets" {
+        let packed = plugin_assets::lookup_embedded_plugin_asset(state, &segs[1], &segs[2], &segs[3..].join("/"), cond, for_frame);
+        if !matches!(packed, Lookup::Absent) { return Ok(packed); }
+    }
     let emb = lookup_embedded(state, rel, cond);
     if !matches!(emb, Lookup::Absent) { return Ok(emb); }
-    try_load_synthesized_ui_css_bundle(state, None, &segs, cond).await
+    let css = try_load_synthesized_ui_css_bundle(state, None, &segs, cond).await?;
+    if !matches!(css, Lookup::Absent) || for_frame { return Ok(css); }
+    try_load_synthesized_ui_esm_chunk(state, None, &segs, cond).await
 }
 
 fn parse_ui_css_bundle_request(segs: &[String], active_hash: &str) -> Option<UiCssBundleKind> {
@@ -604,7 +643,7 @@ async fn load_raw_ui_asset_bytes(
     segs.extend(logical_key.split('/').map(str::to_string));
     let rel = segs.join("/");
     if let Some(ov_snap) = ov {
-        return match plugin_assets::load_overlay_asset(state, ov_snap, &rel, &segs, MAX_UI_ASSET_BYTES, None).await? {
+        return match plugin_assets::load_overlay_asset(state, ov_snap, &rel, &segs, MAX_UI_ASSET_BYTES, None, false).await? {
             Lookup::Found(b, _) => Ok(Some(b)),
             _ => Ok(None),
         };
@@ -708,9 +747,158 @@ async fn try_load_synthesized_ui_css_bundle(
     }
 }
 
+async fn resolve_synthesized_ui_esm_pack(
+    state: &Arc<HostState>,
+    ov: Option<&plugin_assets::OverlaySnapshot>,
+    has_extra_css: bool,
+) -> Result<Option<Arc<CachedUiEsmPack>>, StatusCode> {
+    let active_mf = ov.map_or(&state.manifest, |o| &o.manifest);
+    let active_hash = active_mf.asset_manifest_hash.as_str();
+    if !is_sha16(active_hash) {
+        return Ok(None);
+    }
+    let cacheable = state.ui_dir.is_none();
+    if cacheable {
+        if let Some(hit) = lock_or_recover(&state.ui_esm_cache)
+            .as_ref()
+            .filter(|c| c.manifest_hash == active_hash && c.has_extra_css == has_extra_css)
+            .map(Arc::clone)
+        {
+            return Ok(Some(hit));
+        }
+    }
+    let mut keys: BTreeSet<String> = active_mf
+        .assets
+        .keys()
+        .filter(|k| k.ends_with(".js") || k.ends_with(".mjs"))
+        .cloned()
+        .collect();
+    if ov.is_none() {
+        let pfx = format!("assets/{active_hash}/");
+        for k in state.embedded.keys() {
+            if let Some(logical) = k.strip_prefix(&pfx) {
+                if logical.ends_with(".js") || logical.ends_with(".mjs") {
+                    keys.insert(logical.to_string());
+                }
+            }
+        }
+    }
+    let mut sources = BTreeMap::new();
+    for key in &keys {
+        if key.starts_with("ui/gallery/") {
+            continue;
+        }
+        if let Ok(Some(b)) = load_raw_ui_asset_bytes(state, ov, active_hash, key).await {
+            if let Ok(txt) = std::str::from_utf8(&b) {
+                sources.insert(key.clone(), txt.to_string());
+            }
+        }
+    }
+    let packable = sources.keys().filter(|k| {
+        k.starts_with("ui/theme/") || k.starts_with("ui/core/") || k.starts_with("ui/components/")
+    }).count();
+    if packable < 2 {
+        let empty = Arc::new(CachedUiEsmPack {
+            manifest_hash: active_hash.to_string(),
+            has_extra_css,
+            chunks: BTreeMap::new(),
+            replaced_modules: BTreeSet::new(),
+            importmap_json: None,
+        });
+        if cacheable {
+            *lock_or_recover(&state.ui_esm_cache) = Some(Arc::clone(&empty));
+        }
+        return Ok(Some(empty));
+    }
+    let base_path = state.base_path.clone();
+    let hash_owned = active_hash.to_string();
+    let built = tokio::task::spawn_blocking(move || {
+        let mut plan = pack_default_ui_esm_chunks(&sources, has_extra_css, &keys);
+        for err in &plan.fallbacks {
+            eprintln!("[impromptu-ui] ui esm chunk fallback: {err}");
+        }
+        let mut chunks = BTreeMap::new();
+        for (lp, ch) in std::mem::take(&mut plan.chunks) {
+            if (ch.bytes.len() as u64) > MAX_UI_ASSET_BYTES {
+                return CachedUiEsmPack {
+                    manifest_hash: hash_owned,
+                    has_extra_css,
+                    chunks: BTreeMap::new(),
+                    replaced_modules: BTreeSet::new(),
+                    importmap_json: None,
+                };
+            }
+            let Some(etag) = weak_etag(&ch.bytes) else {
+                return CachedUiEsmPack {
+                    manifest_hash: hash_owned,
+                    has_extra_css,
+                    chunks: BTreeMap::new(),
+                    replaced_modules: BTreeSet::new(),
+                    importmap_json: None,
+                };
+            };
+            chunks.insert(lp, (Bytes::from(ch.bytes), etag));
+        }
+        let importmap_json = (!chunks.is_empty() && !plan.module_map.is_empty())
+            .then(|| build_importmap_json_with_esm(&base_path, &hash_owned, Some(&plan)).ok())
+            .flatten();
+        let replaced_modules = if importmap_json.is_some() {
+            plan.replaced_modules
+        } else {
+            BTreeSet::new()
+        };
+        CachedUiEsmPack {
+            manifest_hash: hash_owned,
+            has_extra_css,
+            chunks,
+            replaced_modules,
+            importmap_json,
+        }
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let arc = Arc::new(built);
+    if cacheable {
+        *lock_or_recover(&state.ui_esm_cache) = Some(Arc::clone(&arc));
+    }
+    Ok(Some(arc))
+}
+
+async fn try_load_synthesized_ui_esm_chunk(
+    state: &Arc<HostState>,
+    ov: Option<&plugin_assets::OverlaySnapshot>,
+    segs: &[String],
+    cond: Option<&HeaderMap>,
+) -> Result<Lookup, StatusCode> {
+    let active_mf = ov.map_or(&state.manifest, |o| &o.manifest);
+    if segs.len() < 4 || segs[0] != "assets" || segs[1] != active_mf.asset_manifest_hash {
+        return Ok(Lookup::Absent);
+    }
+    let logical = segs[2..].join("/");
+    if !is_ui_esm_chunk_path(&logical) {
+        return Ok(Lookup::Absent);
+    }
+    let has_extra_css = is_ui_css_bundled(state, ov).await?;
+    let Some(pack) = resolve_synthesized_ui_esm_pack(state, ov, has_extra_css).await? else {
+        return Ok(Lookup::Absent);
+    };
+    let Some((bytes, etag)) = pack.chunks.get(&logical) else {
+        return Ok(Lookup::Absent);
+    };
+    Ok(lookup_pair(bytes, etag, cond))
+}
+
+pub(super) fn lookup_pair(bytes: &Bytes, etag: &HeaderValue, cond: Option<&HeaderMap>) -> Lookup {
+    if cond.is_some_and(|h| etag.to_str().is_ok_and(|s| if_none_match_weak(h, s))) {
+        Lookup::NotModified(etag.clone())
+    } else {
+        Lookup::Found(bytes.clone(), etag.clone())
+    }
+}
+
 pub(super) fn lookup_embedded(state: &HostState, rel: &str, cond: Option<&HeaderMap>) -> Lookup {
     let Some((bytes, etag)) = state.embedded.get(rel) else { return Lookup::Absent };
-    if cond.is_some_and(|h| etag.to_str().is_ok_and(|s| if_none_match_weak(h, s))) { Lookup::NotModified(etag.clone()) } else { Lookup::Found(bytes.clone(), etag.clone()) }
+    lookup_pair(bytes, etag, cond)
 }
 
 fn load_disk(state: &HostState, root: &Path, rel: &str, segs: &[String], cap: u64, cond: Option<&HeaderMap>) -> Result<Lookup, StatusCode> {
@@ -731,18 +919,67 @@ fn load_disk(state: &HostState, root: &Path, rel: &str, segs: &[String], cap: u6
     Ok(if matches(&etag) { Lookup::NotModified(etag) } else { Lookup::Found(Bytes::from(data), etag) })
 }
 
+fn etag_sha256_digest(etag: &HeaderValue, bytes: &[u8]) -> [u8; 32] {
+    if let Some(hex_str) = etag
+        .to_str()
+        .ok()
+        .and_then(|s| s.strip_prefix("W/\""))
+        .and_then(|s| s.strip_suffix('"'))
+    {
+        let mut out = [0u8; 32];
+        if hex_str.len() == 64 && hex::decode_to_slice(hex_str, &mut out).is_ok() {
+            return out;
+        }
+    }
+    Sha256::digest(bytes).into()
+}
+
 fn serve_bytes_cached(method: &Method, headers: &HeaderMap, bytes: Bytes, mime: &'static str, cc: &'static str, etag: Option<HeaderValue>) -> Result<Response, StatusCode> {
-    let len = bytes.len();
+    serve_bytes_with_gzip_policy(method, headers, bytes, mime, cc, etag, true)
+}
+
+fn serve_bytes_with_gzip_policy(
+    method: &Method,
+    headers: &HeaderMap,
+    bytes: Bytes,
+    mime: &'static str,
+    cc: &'static str,
+    etag: Option<HeaderValue>,
+    cache_gzip: bool,
+) -> Result<Response, StatusCode> {
     let etag = match etag { Some(e) => e, None => weak_etag(&bytes).ok_or(StatusCode::INTERNAL_SERVER_ERROR)? };
-    let (status, body) = if etag.to_str().is_ok_and(|s| if_none_match_weak(headers, s)) { (StatusCode::NOT_MODIFIED, Body::empty()) }
-        else if *method == Method::HEAD { (StatusCode::OK, Body::empty()) } else { (StatusCode::OK, Body::from(bytes)) };
+    let compressible = is_compressible_content_type(mime);
+    let not_modified = etag.to_str().is_ok_and(|s| if_none_match_weak(headers, s));
+    let (status, body, len, gzipped) = if not_modified {
+        (StatusCode::NOT_MODIFIED, Body::empty(), 0, false)
+    } else {
+        let gz = if compressible && bytes.len() >= GZIP_MIN_BYTES && accepts_gzip(headers) {
+            if cache_gzip {
+                cached_gzip_for_digest(etag_sha256_digest(&etag, &bytes), &bytes)
+            } else {
+                gzip_bytes_uncached(&bytes)
+            }
+        } else {
+            None
+        };
+        let (payload, is_gz) = match gz { Some(g) => (g, true), None => (bytes, false) };
+        let plen = payload.len();
+        let b = if *method == Method::HEAD { Body::empty() } else { Body::from(payload) };
+        (StatusCode::OK, b, plen, is_gz)
+    };
     let mut resp = (status, body).into_response();
     let h = resp.headers_mut();
     h.insert(header::ETAG, etag); h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cc));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")); h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    if compressible {
+        append_vary_accept_encoding(h);
+    }
     if status == StatusCode::OK {
         h.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
-        if *method == Method::HEAD {
+        if gzipped {
+            h.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        }
+        if *method == Method::HEAD || gzipped {
             if let Ok(cl) = HeaderValue::from_str(&len.to_string()) {
                 h.insert(header::CONTENT_LENGTH, cl);
             }
@@ -856,12 +1093,12 @@ fn enrich_static_shell_html(
     base_path: &str,
     active_mf: &AssetManifest,
     ui_css_bundled: bool,
-) -> (Bytes, Vec<String>, Vec<String>) {
+) -> (Bytes, Vec<String>, Vec<String>, bool) {
     let Ok(txt) = std::str::from_utf8(&raw) else {
-        return (raw, Vec::new(), Vec::new());
+        return (raw, Vec::new(), Vec::new(), false);
     };
     if !is_static_shell_html(txt) {
-        return (raw, Vec::new(), Vec::new());
+        return (raw, Vec::new(), Vec::new(), false);
     }
     if txt.contains("<script type=\"importmap\">") || txt.contains("<script type='importmap'>") {
         let hash = active_mf.asset_manifest_hash.as_str();
@@ -895,18 +1132,18 @@ fn enrich_static_shell_html(
         let (script_hashes, style_hashes) =
             canonical_shell_hashes_in_html(&out_txt, base_path, active_mf);
         return if out_txt == txt {
-            (raw, script_hashes, style_hashes)
+            (raw, script_hashes, style_hashes, false)
         } else {
-            (Bytes::from(out_txt), script_hashes, style_hashes)
+            (Bytes::from(out_txt), script_hashes, style_hashes, true)
         };
     }
     let hash = active_mf.asset_manifest_hash.as_str();
     let ver = active_mf.ui_version.as_str();
     let Ok(importmap_json) = build_importmap_json(base_path, hash) else {
-        return (raw, Vec::new(), Vec::new());
+        return (raw, Vec::new(), Vec::new(), false);
     };
     if !(txt.contains("</head>") || txt.to_ascii_lowercase().contains("</head>")) {
-        return (raw, Vec::new(), Vec::new());
+        return (raw, Vec::new(), Vec::new(), false);
     }
     let has_shell_boot = txt.contains("ui/shell_boot.js") || !txt.contains("ui/boot.js");
     let esc_base = escape_html(base_path);
@@ -943,7 +1180,157 @@ fn enrich_static_shell_html(
         Bytes::from(enriched),
         vec![csp_sha256_source(&importmap_json)],
         vec![csp_sha256_source(SHELL_SKELETON_CSS)],
+        true,
     )
+}
+
+struct ParsedMetaTag {
+    end: usize,
+    is_csp: bool,
+    content: Option<(usize, usize)>,
+}
+
+/// Scans `<meta ...>` attributes starting at `attrs_start` (just after `<meta`), returning `None`
+/// if the tag is unclosed.
+fn parse_meta_tag(html: &str, attrs_start: usize) -> Option<ParsedMetaTag> {
+    let b = html.as_bytes();
+    let mut i = attrs_start;
+    let mut is_csp = false;
+    let mut content_range = None;
+    while i < b.len() {
+        while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b'/') {
+            i += 1;
+        }
+        if i >= b.len() {
+            return None;
+        }
+        if b[i] == b'>' {
+            return Some(ParsedMetaTag { end: i + 1, is_csp, content: content_range });
+        }
+        let name_start = i;
+        while i < b.len() && !b[i].is_ascii_whitespace() && !matches!(b[i], b'=' | b'>' | b'/') {
+            i += 1;
+        }
+        let name = &html[name_start..i];
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= b.len() || b[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= b.len() {
+            return None;
+        }
+        let (val_start, val_end) = if matches!(b[i], b'"' | b'\'') {
+            let quote = b[i];
+            i += 1;
+            let vs = i;
+            while i < b.len() && b[i] != quote {
+                i += 1;
+            }
+            if i >= b.len() {
+                return None;
+            }
+            let ve = i;
+            i += 1;
+            (vs, ve)
+        } else {
+            let vs = i;
+            while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'>' {
+                i += 1;
+            }
+            (vs, i)
+        };
+        if name.eq_ignore_ascii_case("http-equiv")
+            && html[val_start..val_end]
+                .trim_ascii()
+                .eq_ignore_ascii_case("content-security-policy")
+        {
+            is_csp = true;
+        } else if name.eq_ignore_ascii_case("content") && content_range.is_none() {
+            content_range = Some((val_start, val_end));
+        }
+    }
+    None
+}
+
+/// Replaces `old_hash` with `new_hash` strictly inside every `<meta http-equiv="Content-Security-Policy">`
+/// tag's `content` attribute (case-insensitive). Returns `None` if any such `<meta>` CSP tag is
+/// malformed or omits `old_hash` so callers leave the importmap un-upgraded under conjunctive CSP.
+fn rewrite_meta_csp_importmap_hash(html: &str, old_hash: &str, new_hash: &str) -> Option<String> {
+    let b = html.as_bytes();
+    let mut out = String::with_capacity(html.len());
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if b[i..].starts_with(b"<!--") {
+            let Some(rel) = html[i + 4..].find("-->") else { break };
+            i += 4 + rel + 3;
+            continue;
+        }
+        if b.len() - i >= 6
+            && b[i..i + 5].eq_ignore_ascii_case(b"<meta")
+            && (b[i + 5].is_ascii_whitespace() || matches!(b[i + 5], b'/' | b'>'))
+        {
+            let meta = parse_meta_tag(html, i + 5)?;
+            if meta.is_csp {
+                let (vs, ve) = meta.content?;
+                let content = &html[vs..ve];
+                if !content.contains(old_hash) {
+                    return None;
+                }
+                out.push_str(&html[copied..vs]);
+                out.push_str(&content.replace(old_hash, new_hash));
+                copied = ve;
+            }
+            i = meta.end;
+            continue;
+        }
+        i += 1;
+    }
+    out.push_str(&html[copied..]);
+    Some(out)
+}
+
+fn upgrade_canonical_importmap(
+    raw: Bytes,
+    base_path: &str,
+    hash: &str,
+    packed_im: &str,
+    extra_hashes: &mut Vec<String>,
+) -> (Bytes, bool) {
+    let Ok(txt) = std::str::from_utf8(&raw) else { return (raw, false) };
+    if !is_static_shell_html(txt) {
+        return (raw, false);
+    }
+    let Some(old_im) = extract_inline_importmap_body(txt) else { return (raw, false) };
+    if old_im == packed_im || !canonical_importmap_matches(old_im, base_path, hash) {
+        return (raw, false);
+    }
+    for tag in ["<script type=\"importmap\">", "<script type='importmap'>"] {
+        let needle = format!("{tag}{old_im}</script>");
+        if txt.contains(&needle) {
+            let old_hash = csp_sha256_source(old_im);
+            let new_hash = csp_sha256_source(packed_im);
+            let Some(meta_updated) = rewrite_meta_csp_importmap_hash(txt, &old_hash, &new_hash)
+            else {
+                return (raw, false);
+            };
+            let replacement = format!("<script type=\"importmap\">{packed_im}</script>");
+            extra_hashes.retain(|h| h != &old_hash);
+            extra_hashes.push(new_hash);
+            return (Bytes::from(meta_updated.replacen(&needle, &replacement, 1)), true);
+        }
+    }
+    (raw, false)
 }
 
 fn is_extra_ui_js_asset(rel: &str) -> bool {
@@ -955,8 +1342,7 @@ fn is_extra_ui_js_asset(rel: &str) -> bool {
         .filter(|(h, _)| is_sha16(h))
         .map_or(rest, |(_, r)| r);
     // Only `ui/components/*` entries in `EXTRA_UI_JS` render `EXTRA_UI_CSS` components;
-    // pure `ui/core/*` helpers (such as `ui/core/commands.js`, imported during direct-store
-    // boot on cold `/`) carry no stylesheet dependency and must not trigger `components-extra.css`.
+    // pure `ui/core/*` helpers stay untouched so they never pull `components-extra.css`.
     logical.starts_with("ui/components/") && EXTRA_UI_JS.contains(&logical)
 }
 
@@ -1094,24 +1480,32 @@ async fn serve_resolved_asset(state: &Arc<HostState>, method: &Method, headers: 
     let mut resp = match load_asset_with_overlay(state, ov.as_deref(), &rel, segs, MAX_UI_ASSET_BYTES, cond).await? {
         Lookup::NotModified(e) => serve_bytes_cached(method, headers, Bytes::new(), mime, cc, Some(e))?,
         Lookup::Found(b, e) if matches!(kind, AssetKind::Shell) => {
-            let needs_bundle_check = std::str::from_utf8(&b).ok().is_some_and(|txt| {
-                is_static_shell_html(txt)
-                    && ((!txt.contains("<script type=\"importmap\">")
-                        && !txt.contains("<script type='importmap'>"))
-                        || txt.contains("data-imp-ui-bundle=\"1\""))
-            });
-            let ui_css_bundled = if needs_bundle_check {
+            let is_static_shell = std::str::from_utf8(&b).ok().is_some_and(is_static_shell_html);
+            let ui_css_bundled = if is_static_shell {
                 is_ui_css_bundled(state, ov.as_deref()).await?
             } else {
                 false
             };
-            let raw_ptr = b.as_ptr();
-            let raw_len = b.len();
-            let (mut out_bytes, extra_script_hashes, extra_style_hashes) =
+            let (mut out_bytes, mut extra_script_hashes, extra_style_hashes, mut changed) =
                 enrich_static_shell_html(b, &state.base_path, active_mf, ui_css_bundled);
+            if is_static_shell {
+                if let Some(pack) = resolve_synthesized_ui_esm_pack(state, ov.as_deref(), ui_css_bundled).await? {
+                    if let Some(ref packed_im) = pack.importmap_json {
+                        let (upgraded, im_changed) = upgrade_canonical_importmap(
+                            out_bytes,
+                            &state.base_path,
+                            &active_mf.asset_manifest_hash,
+                            packed_im,
+                            &mut extra_script_hashes,
+                        );
+                        out_bytes = upgraded;
+                        changed |= im_changed;
+                    }
+                }
+            }
             shell_extra_script_hashes = extra_script_hashes;
             shell_extra_style_hashes = extra_style_hashes;
-            let mut reuse_etag = (out_bytes.as_ptr() == raw_ptr && out_bytes.len() == raw_len).then_some(e);
+            let mut reuse_etag = (!changed).then_some(e);
             if rel == "index.html"
                 && std::str::from_utf8(&out_bytes).ok().is_some_and(is_static_shell_html)
             {
@@ -1178,7 +1572,10 @@ async fn serve_resolved_asset(state: &Arc<HostState>, method: &Method, headers: 
     };
     let h = resp.headers_mut();
     if rel == "sw.js" { if let Ok(v) = HeaderValue::from_str(&format!("{}/", state.base_path)) { h.insert("service-worker-allowed", v); } }
-    else if rel == "manifest.webmanifest" { h.insert(header::VARY, HeaderValue::from_static("Cookie, Sec-CH-Prefers-Color-Scheme")); }
+    else if rel == "manifest.webmanifest" {
+        h.insert(header::VARY, HeaderValue::from_static("Cookie, Sec-CH-Prefers-Color-Scheme"));
+        append_vary_accept_encoding(h);
+    }
     match kind {
         AssetKind::Shell => {
             let csp = build_shell_csp_with_extra_hashes(
@@ -1259,7 +1656,7 @@ async fn resolve_static_src_url(state: &Arc<HostState>, raw: &str, origin: &str)
                     return Err((st, "frame srcUrl plugin asset rejected".into()));
                 }
             }
-            match load_asset_with_overlay(state, ov.as_deref(), &segs.join("/"), segs, MAX_UI_ASSET_BYTES, None).await {
+            match load_asset_with_overlay_mode(state, ov.as_deref(), &segs.join("/"), segs, MAX_UI_ASSET_BYTES, None, true).await {
                 Ok(Lookup::Found(_, _)) => finalize_static_frame_scoped_src_url(&state.frames, &scope, existing_cap, &rel, origin, &state.base_path),
                 Ok(_) => Err((StatusCode::BAD_REQUEST, "frame srcUrl asset not found".into())),
                 Err(st) => Err((st, "frame srcUrl asset rejected".into())),
@@ -1302,7 +1699,7 @@ async fn cap_asset_mw(State(state): State<Arc<HostState>>, req: Request, next: N
     {
         return frame_err(StatusCode::NOT_FOUND, "not found");
     }
-    let lookup = match load_asset_with_overlay(&state, ov.as_deref(), &segs.join("/"), segs, MAX_UI_ASSET_BYTES, Some(req.headers())).await {
+    let lookup = match load_asset_with_overlay_mode(&state, ov.as_deref(), &segs.join("/"), segs, MAX_UI_ASSET_BYTES, Some(req.headers()), true).await {
         Ok(v) if !matches!(v, Lookup::Absent) => v,
         _ => return frame_err(StatusCode::NOT_FOUND, "not found"),
     };
@@ -1351,9 +1748,13 @@ async fn serve_dist_doc(state: &Arc<HostState>, method: &Method, headers: &Heade
     serve_bytes_cached(method, headers, Bytes::from_static(bundled.ok_or(StatusCode::NOT_FOUND)?.as_bytes()), mime, "no-cache", None)
 }
 
-fn resolve_logo_bytes(asset: LogoAsset, rel_path: &str, query: Option<&str>) -> Bytes {
-    if rel_path == "/favicon.svg" { if let Some(live) = LogoColors::from_favicon_query(query) { return Bytes::from(render_logo_svg(live).into_bytes()); } }
-    Bytes::copy_from_slice(&render_logo_asset(asset, LogoColors::default()))
+fn resolve_logo_bytes(asset: LogoAsset, rel_path: &str, query: Option<&str>) -> (Bytes, bool) {
+    if rel_path == "/favicon.svg" {
+        if let Some(live) = LogoColors::from_favicon_query(query) {
+            return (Bytes::from(render_logo_svg(live).into_bytes()), true);
+        }
+    }
+    (Bytes::copy_from_slice(&render_logo_asset(asset, LogoColors::default())), false)
 }
 
 pub(super) fn has_bad_percent_escape(p: &str) -> bool {
@@ -1374,7 +1775,10 @@ async fn handle_fallback(State(state): State<Arc<HostState>>, method: Method, Or
         let mut resp = match load_asset(&state, file, vec![file.into()], MAX_UI_ASSET_BYTES, Some(&headers)).await? {
             Lookup::NotModified(e) => serve_bytes_cached(&method, &headers, Bytes::new(), asset.content_type(), "no-cache", Some(e))?,
             Lookup::Found(b, e) => serve_bytes_cached(&method, &headers, b, asset.content_type(), "no-cache", Some(e))?,
-            Lookup::Absent => serve_bytes_cached(&method, &headers, resolve_logo_bytes(asset, rel_path, uri.query()), asset.content_type(), "no-cache", None)?,
+            Lookup::Absent => {
+                let (bytes, dynamic) = resolve_logo_bytes(asset, rel_path, uri.query());
+                serve_bytes_with_gzip_policy(&method, &headers, bytes, asset.content_type(), "no-cache", None, !dynamic)?
+            }
         };
         if asset.is_svg() { resp.headers_mut().insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(SANDBOX_ASSET_CSP)); }
         return Ok(resp);

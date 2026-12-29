@@ -1188,6 +1188,7 @@ assets = [
     "ui/dist/waiting.js",
     "ui/dist/search_tags.js",
     "ui/dist/swarm_aux.js",
+    "ui/dist/swarm_direct.js",
     "ui/dist/task_blocker.js",
     "ui/dist/feed.js",
     "ui/dist/feed_read.js",

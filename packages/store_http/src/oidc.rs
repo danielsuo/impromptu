@@ -1105,7 +1105,7 @@ pub(crate) async fn handle_oidc_exchange(
         let app_version = req.app_version;
         let pair = run_blocking(move || {
             dev_store
-                .issue_direct_device_tokens(
+                .issue_direct_sso_device_tokens(
                     &p_str,
                     device_scope,
                     label.as_deref(),

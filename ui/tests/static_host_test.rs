@@ -3493,7 +3493,16 @@ async fn static_host_extra_ui_js_lazily_attaches_components_extra_css_preamble()
             )),
             "{path}: {html}"
         );
-        assert!(!html.contains("components-extra.css"), "{path} must not eagerly link extra CSS: {html}");
+        let has_extra_link = html.contains(&format!("href=\"/imp/assets/{hash}/ui/components-extra.css\""))
+            || html.contains(&format!("href='/imp/assets/{hash}/ui/components-extra.css'"))
+            || html
+                .split("<link")
+                .skip(1)
+                .any(|seg| seg.split('>').next().is_some_and(|tag| tag.contains("components-extra.css")));
+        assert!(!has_extra_link, "{path} must not eagerly link extra CSS: {html}");
+        if path == "/imp/shell.html" {
+            assert!(!html.contains("components-extra.css"), "{path} must omit extra CSS: {html}");
+        }
         assert!(!html.contains("data-imp-ui-extra-bundle"), "{path}: {html}");
     }
 
@@ -4384,5 +4393,580 @@ async fn static_shell_inlines_mvp_plugins_on_index_only_and_fails_closed() {
             .await
             .unwrap();
         assert!(!ov_shell_body.contains("imp-mvp-plugins"));
+    }
+}
+
+fn gunzip_bytes(raw: &[u8]) -> Vec<u8> {
+    use std::io::Read as _;
+    let mut dec = flate2::read::GzDecoder::new(raw);
+    let mut out = Vec::new();
+    dec.read_to_end(&mut out).expect("valid gzip payload");
+    out
+}
+
+fn has_vary_token(headers: &HeaderMap, token: &str) -> bool {
+    headers.get_all(header::VARY).iter().any(|v| {
+        v.to_str()
+            .ok()
+            .is_some_and(|s| s.split(',').any(|t| t.trim().eq_ignore_ascii_case(token)))
+    })
+}
+
+#[tokio::test]
+async fn static_host_gzip_negotiation_honors_rfc9110_head_etag_and_vary() {
+    let hash = "0123456789abcdef";
+    let big_js = format!("export const DATA = {:?};\n", "impromptu-boot-payload-".repeat(200));
+    let tiny_js = "export const x = 1;\n";
+    let fake_png = vec![0x89u8; 2048];
+    let host = StaticUiHost::builder(StaticUiConfig {
+        ui_version: hash.into(),
+        asset_manifest_hash: hash.into(),
+        ..StaticUiConfig::default()
+    })
+    .embedded_asset(format!("assets/{hash}/ui/big.js"), Bytes::from(big_js.clone()))
+    .embedded_asset(format!("assets/{hash}/ui/tiny.js"), Bytes::from_static(tiny_js.as_bytes()))
+    .embedded_asset(format!("assets/{hash}/ui/pic.png"), Bytes::from(fake_png.clone()))
+    .embedded_asset(
+        "mvp_plugins.json",
+        Bytes::from(format!(
+            "{{\"ui_version\":\"{hash}\",\"asset_manifest_hash\":\"{hash}\",\"enabled\":[],\"disabled\":[],\"ui_assets\":{}}}",
+            serde_json::to_string(
+                &(0..40).map(|i| format!("/assets/{hash}/ui/mod_{i}.js")).collect::<Vec<_>>()
+            )
+            .unwrap()
+        )),
+    )
+    .build()
+    .expect("build host");
+    let srv = spawn_router(host.router()).await;
+    let client = http_client();
+    let big_url = format!("http://{}/assets/{hash}/ui/big.js", srv.addr);
+
+    // 1. Accept-Encoding: gzip serves compressed bytes, weak ETag, matching Content-Length, Vary.
+    let gz_resp = client
+        .get(&big_url)
+        .header(header::ACCEPT_ENCODING, "br, gzip;q=0.8, deflate")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gz_resp.status(), StatusCode::OK);
+    assert_eq!(
+        gz_resp.headers().get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()),
+        Some("gzip")
+    );
+    assert!(has_vary_token(gz_resp.headers(), "Accept-Encoding"));
+    let etag = gz_resp.headers()[header::ETAG].to_str().unwrap().to_string();
+    assert!(etag.starts_with("W/\""), "expected weak ETag: {etag}");
+    let gz_cl: usize = gz_resp.headers()[header::CONTENT_LENGTH].to_str().unwrap().parse().unwrap();
+    let gz_body = gz_resp.bytes().await.unwrap();
+    assert_eq!(gz_body.len(), gz_cl);
+    assert!(gz_body.len() < big_js.len() / 4, "expected gzip shrink: {} vs {}", gz_body.len(), big_js.len());
+    assert_eq!(gunzip_bytes(&gz_body), big_js.as_bytes());
+
+    // 2. HEAD with gzip reports compressed Content-Length and empty body; 304 keeps ETag + Vary.
+    let head_gz = client
+        .head(&big_url)
+        .header(header::ACCEPT_ENCODING, "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head_gz.status(), StatusCode::OK);
+    assert_eq!(
+        head_gz.headers().get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()),
+        Some("gzip")
+    );
+    assert_eq!(head_gz.headers()[header::CONTENT_LENGTH].to_str().unwrap(), gz_cl.to_string());
+    assert!(head_gz.bytes().await.unwrap().is_empty());
+
+    let r304 = client
+        .get(&big_url)
+        .header(header::ACCEPT_ENCODING, "gzip")
+        .header(header::IF_NONE_MATCH, &etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r304.status(), StatusCode::NOT_MODIFIED);
+    assert!(r304.headers().get(header::CONTENT_ENCODING).is_none());
+    assert!(has_vary_token(r304.headers(), "Accept-Encoding"));
+
+    // 3. Omitted, gzip;q=0, and *;q=0 return raw bytes with identical weak ETag and Vary.
+    for ae in [None, Some("gzip;q=0, *"), Some("*;q=0"), Some("br")] {
+        let mut req = client.get(&big_url);
+        if let Some(v) = ae {
+            req = req.header(header::ACCEPT_ENCODING, v);
+        }
+        let r = req.send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(r.headers().get(header::CONTENT_ENCODING).is_none(), "ae={ae:?}");
+        assert!(has_vary_token(r.headers(), "Accept-Encoding"), "ae={ae:?}");
+        assert_eq!(r.headers()[header::ETAG].to_str().unwrap(), etag);
+        assert_eq!(r.text().await.unwrap(), big_js);
+    }
+
+    // 4. Tiny JS (< 512 B) and binary PNG stay uncompressed.
+    let tiny = client
+        .get(format!("http://{}/assets/{hash}/ui/tiny.js", srv.addr))
+        .header(header::ACCEPT_ENCODING, "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert!(tiny.headers().get(header::CONTENT_ENCODING).is_none());
+    assert_eq!(tiny.text().await.unwrap(), tiny_js);
+
+    let png = client
+        .get(format!("http://{}/assets/{hash}/ui/pic.png", srv.addr))
+        .header(header::ACCEPT_ENCODING, "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert!(png.headers().get(header::CONTENT_ENCODING).is_none());
+    assert!(!has_vary_token(png.headers(), "Accept-Encoding"));
+    assert_eq!(png.bytes().await.unwrap().as_ref(), fake_png.as_slice());
+
+    // 5. /api/mvp/plugins compresses and manifest.webmanifest preserves all Vary tokens.
+    let mvp = client
+        .get(format!("http://{}/api/mvp/plugins", srv.addr))
+        .header(header::ACCEPT_ENCODING, "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        mvp.headers().get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()),
+        Some("gzip")
+    );
+    let mvp_json: Value = serde_json::from_slice(&gunzip_bytes(&mvp.bytes().await.unwrap())).unwrap();
+    assert_eq!(mvp_json["ui_assets"].as_array().unwrap().len(), 40);
+
+    let fav = client
+        .get(format!("http://{}/favicon.svg?v=abcdef-102030-fedcba-r3", srv.addr))
+        .header(header::ACCEPT_ENCODING, "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fav.status(), StatusCode::OK);
+    assert!(has_vary_token(fav.headers(), "Accept-Encoding"));
+    let fav_is_gz = fav.headers().get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()) == Some("gzip");
+    let fav_raw = fav.bytes().await.unwrap();
+    let fav_svg = if fav_is_gz { gunzip_bytes(&fav_raw) } else { fav_raw.to_vec() };
+    assert!(String::from_utf8(fav_svg).unwrap().contains("#abcdef"));
+
+    let mf = client
+        .get(format!("http://{}/manifest.webmanifest", srv.addr))
+        .header(header::ACCEPT_ENCODING, "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mf.status(), StatusCode::OK);
+    assert!(has_vary_token(mf.headers(), "Cookie"));
+    assert!(has_vary_token(mf.headers(), "Sec-CH-Prefers-Color-Scheme"));
+    assert!(has_vary_token(mf.headers(), "Accept-Encoding"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn static_host_packs_ui_and_first_party_plugin_esm_chunks_with_csp_and_frame_isolation() {
+    let hash = "abcdef0123456789";
+    let shell_html = build_static_shell_html(hash, hash, true, "/imp");
+    static DEMO_PACK: &[(&str, &[u8])] = &[
+        (
+            "plugin.toml",
+            b"name = \"demo\"\nversion = \"0.1.0\"\n[ui]\nentry = \"ui/dist/index.js\"\n",
+        ),
+        ("ui/dist/helper.js", b"export const HELPER_MARK = 'packed-helper-value';\n"),
+        (
+            "ui/dist/index.js",
+            b"import { HELPER_MARK } from './helper.js';\nexport const ENTRY = HELPER_MARK;\nexport const loadLazy = () => import('./lazy.js');\n",
+        ),
+        (
+            "ui/dist/lazy.js",
+            b"import { HELPER_MARK } from './helper.js';\nexport const LAZY_MARK = HELPER_MARK + '-lazy';\n",
+        ),
+    ];
+    let host = seed_ui_css_assets(
+        StaticUiHost::builder(StaticUiConfig {
+            base_path: "/imp".into(),
+            ui_version: hash.into(),
+            asset_manifest_hash: hash.into(),
+            ..StaticUiConfig::default()
+        })
+        .embedded_asset("index.html", Bytes::from(shell_html))
+        .embedded_asset(
+            format!("assets/{hash}/ui/core/reactive.js"),
+            "export const sig = (v) => v;\n",
+        )
+        .embedded_asset(
+            format!("assets/{hash}/ui/core/format.js"),
+            "export const fmt = (v) => String(v);\n",
+        )
+        .embedded_asset(
+            format!("assets/{hash}/ui/core/host/client.js"),
+            "import { sig } from '../reactive.js';\nexport const mkClient = () => sig('host');\n",
+        )
+        .embedded_asset(
+            format!("assets/{hash}/ui/core/commands.js"),
+            "export const runCmd = () => 'cmd';\n",
+        )
+        .embedded_plugin_packs([impromptu_ui::EmbeddedPluginAssetPack {
+            plugin: "demo",
+            assets: DEMO_PACK,
+        }]),
+        hash,
+    )
+    .build()
+    .expect("build packed host");
+    let srv = spawn_router(host.router()).await;
+    let client = http_client();
+    let origin = format!("http://{}", srv.addr);
+
+    // 1. Canonical importmap is upgraded to map @imp/core/* (incl. host-only client.js) to one
+    //    coarse chunk, keeps ui/core/commands.js standalone, and matches CSP SHA-256.
+    let resp = client.get(format!("{origin}/imp/")).send().await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let csp = resp.headers()[header::CONTENT_SECURITY_POLICY].to_str().unwrap().to_string();
+    let body = resp.text().await.unwrap();
+    let im_json = extract_importmap_json(&body).expect("importmap");
+    assert!(csp.contains(&sha256_csp_hash(im_json)), "CSP missing packed importmap hash: {csp}");
+    let im: Value = serde_json::from_str(im_json).unwrap();
+    let core_chunk = im["imports"]["@imp/core/reactive.js"]
+        .as_str()
+        .expect("reactive.js mapped to packed chunk");
+    assert!(core_chunk.contains("/ui/core/host/chunk-"), "unexpected chunk path: {core_chunk}");
+    assert_eq!(im["imports"]["@imp/core/host/client.js"].as_str(), Some(core_chunk));
+    assert_eq!(
+        im["imports"][format!("/imp/assets/{hash}/ui/core/host/client.js")].as_str(),
+        Some(core_chunk)
+    );
+    assert!(
+        im["imports"].get("@imp/core/commands.js").is_none(),
+        "ui/core/commands.js must stay standalone outside components-extra"
+    );
+
+    // 2. Packed UI chunk is served immutable, same-origin CORP (no public CORS), and rejected as frame srcUrl.
+    let ch_resp = client.get(format!("{origin}{core_chunk}")).send().await.unwrap();
+    assert_eq!(ch_resp.status(), StatusCode::OK);
+    assert_eq!(ch_resp.headers()[header::CACHE_CONTROL], "public, max-age=31536000, immutable");
+    assert!(ch_resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+    assert_eq!(ch_resp.headers()["cross-origin-resource-policy"], "same-origin");
+    let ch_txt = ch_resp.text().await.unwrap();
+    assert!(ch_txt.contains("mkClient") && ch_txt.contains("fmt"), "{ch_txt}");
+
+    let raw_reactive = client
+        .get(format!("{origin}/imp/assets/{hash}/ui/core/reactive.js"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(raw_reactive.status(), StatusCode::OK);
+    assert_eq!(raw_reactive.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+
+    let mint_chunk = client
+        .post(format!("{origin}/imp/api/frame"))
+        .header(header::ORIGIN, &origin)
+        .header("sec-fetch-site", "same-origin")
+        .json(&serde_json::json!({ "srcUrl": core_chunk }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mint_chunk.status(), StatusCode::BAD_REQUEST);
+
+    // 3. First-party plugin eager closure is packed into index.js under packed_sha16, lazy.js stays
+    //    separate (rewritten off ./helper.js), raw helper.js still serves 200, and frame-scoped
+    //    cap reads receive raw (unpacked) index.js.
+    let mvp: Value =
+        client.get(format!("{origin}/imp/api/mvp/plugins")).send().await.unwrap().json().await.unwrap();
+    let inline_mvp: Value = serde_json::from_str(
+        extract_inline_mvp_plugins(&body).expect("packed index shell must inline #imp-mvp-plugins"),
+    )
+    .expect("valid inline #imp-mvp-plugins JSON");
+    assert_eq!(inline_mvp, mvp, "inline #imp-mvp-plugins must match /api/mvp/plugins 1:1");
+    let demo = mvp["enabled"].as_array().unwrap().iter().find(|p| p["name"] == "demo").unwrap();
+    let demo_sha = demo["sha16"].as_str().unwrap();
+    let entry_url = demo["entryUrl"].as_str().unwrap();
+    let entry_txt = client.get(format!("{origin}{entry_url}")).send().await.unwrap().text().await.unwrap();
+    assert!(entry_txt.contains("packed-helper-value"), "helper must be inlined: {entry_txt}");
+    assert!(!entry_txt.contains("LAZY_MARK"), "lazy module must not be inlined: {entry_txt}");
+    let lazy_txt = client
+        .get(format!("{origin}/imp/plugin-assets/demo/{demo_sha}/ui/dist/lazy.js"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!lazy_txt.contains("./helper.js"), "lazy module should import shared entry: {lazy_txt}");
+    let helper_resp = client
+        .get(format!("{origin}/imp/plugin-assets/demo/{demo_sha}/ui/dist/helper.js"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(helper_resp.status(), StatusCode::OK);
+    let asset_urls: Vec<&str> = demo["assetUrls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(!asset_urls.iter().any(|u| u.ends_with("/helper.js")), "inlined helper omitted from assetUrls: {asset_urls:?}");
+    let mvp_ui_assets: Vec<&str> = mvp["ui_assets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(mvp_ui_assets.contains(&core_chunk), "SW precache ui_assets must include packed chunk: {mvp_ui_assets:?}");
+    assert!(
+        inline_mvp["ui_assets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u.as_str() == Some(core_chunk)),
+        "inline #imp-mvp-plugins ui_assets must include packed chunk: {inline_mvp}"
+    );
+    assert!(!mvp_ui_assets.iter().any(|u| u.ends_with("/ui/core/reactive.js")), "replaced module omitted from ui_assets: {mvp_ui_assets:?}");
+    assert!(mvp_ui_assets.iter().any(|u| u.ends_with("/ui/core/commands.js")), "lazy commands.js retained in ui_assets: {mvp_ui_assets:?}");
+    assert!(mvp_ui_assets.iter().any(|u| u.ends_with("/ui/bundle.css")), "bundle.css included in ui_assets: {mvp_ui_assets:?}");
+    assert!(mvp_ui_assets.iter().any(|u| u.ends_with("/ui/components-extra.css")), "components-extra.css included in ui_assets: {mvp_ui_assets:?}");
+
+    let mint_plugin = client
+        .post(format!("{origin}/imp/api/frame"))
+        .header(header::ORIGIN, &origin)
+        .header("sec-fetch-site", "same-origin")
+        .json(&serde_json::json!({ "srcUrl": entry_url }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mint_plugin.status(), StatusCode::CREATED);
+    let p_url = mint_plugin.json::<Value>().await.unwrap()["url"].as_str().unwrap().to_string();
+    let p_doc = client
+        .get(format!("{origin}{p_url}"))
+        .header("sec-fetch-dest", "iframe")
+        .header("sec-fetch-site", "same-origin")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let marker = format!("/imp/plugin-assets/demo/{demo_sha}/");
+    let start = p_doc.find(&marker).expect("scoped plugin URL in frame doc");
+    let scoped_entry = &p_doc[start..p_doc[start..].find('"').unwrap() + start];
+    let frame_entry = client
+        .get(format!("{origin}{scoped_entry}"))
+        .header(header::ORIGIN, "null")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        frame_entry.contains("from './helper.js'"),
+        "frame_cap read must receive raw unpacked plugin module: {frame_entry}"
+    );
+
+    // 4. Overlay swap repacks both UI and first-party plugin ESM chunks and invalidates stale hash.
+    let tmp = tempfile::tempdir().unwrap();
+    let ov_link = tmp.path().join("ui-assets");
+    let ov_host = seed_ui_css_assets(
+        StaticUiHost::builder(StaticUiConfig {
+            ui_version: hash.into(),
+            asset_manifest_hash: hash.into(),
+            ui_assets_root: Some(ov_link.clone()),
+            ui_assets_plugin_subdirs: vec![std::path::PathBuf::from("packages")],
+            ..StaticUiConfig::default()
+        })
+        .embedded_asset("index.html", Bytes::from(build_static_shell_html(hash, hash, true, "")))
+        .embedded_asset(format!("assets/{hash}/ui/core/reactive.js"), "export const sig = (v) => v;\n")
+        .embedded_asset(format!("assets/{hash}/ui/core/format.js"), "export const fmt = () => 'v1';\n")
+        .embedded_plugin_packs([impromptu_ui::EmbeddedPluginAssetPack {
+            plugin: "demo",
+            assets: DEMO_PACK,
+        }]),
+        hash,
+    )
+    .build()
+    .expect("build overlay packed host");
+    let ov_srv = spawn_router(ov_host.router()).await;
+    let ov_origin = format!("http://{}", ov_srv.addr);
+    let _ = client.get(format!("{ov_origin}/")).send().await.unwrap();
+    let rel1 = tmp.path().join("rel1");
+    std::fs::create_dir_all(rel1.join("ui/core/dist")).unwrap();
+    std::fs::create_dir_all(rel1.join("packages/demo/ui/dist")).unwrap();
+    std::fs::write(rel1.join("ui/core/dist/format.js"), "export const fmt = () => 'v2-ov';\n").unwrap();
+    std::fs::write(
+        rel1.join("packages/demo/ui/dist/helper.js"),
+        "export const HELPER_MARK = 'overlaid-helper-v2';\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&rel1, &ov_link).unwrap();
+    let ov_html = client.get(format!("{ov_origin}/")).send().await.unwrap();
+    let ov_csp = ov_html.headers()[header::CONTENT_SECURITY_POLICY].to_str().unwrap().to_string();
+    let ov_body = ov_html.text().await.unwrap();
+    let ov_im_str = extract_importmap_json(&ov_body).expect("overlay importmap");
+    assert!(ov_csp.contains(&sha256_csp_hash(ov_im_str)));
+    let ov_im: Value = serde_json::from_str(ov_im_str).unwrap();
+    let ov_chunk = ov_im["imports"]["@imp/core/format.js"].as_str().expect("ov chunk");
+    let ov_chunk_txt = client.get(format!("{ov_origin}{ov_chunk}")).send().await.unwrap().text().await.unwrap();
+    assert!(ov_chunk_txt.contains("v2-ov"), "{ov_chunk_txt}");
+    let ov_mvp: Value = client.get(format!("{ov_origin}/api/mvp/plugins")).send().await.unwrap().json().await.unwrap();
+    let ov_inline_mvp: Value = serde_json::from_str(
+        extract_inline_mvp_plugins(&ov_body).expect("overlay index shell must inline #imp-mvp-plugins"),
+    )
+    .expect("valid overlay inline #imp-mvp-plugins JSON");
+    assert_eq!(ov_inline_mvp, ov_mvp, "overlay inline #imp-mvp-plugins must match /api/mvp/plugins");
+    let ov_ui_assets: Vec<&str> = ov_mvp["ui_assets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(ov_ui_assets.contains(&ov_chunk), "overlay ui_assets must include repacked chunk: {ov_ui_assets:?}");
+    assert!(!ov_ui_assets.iter().any(|u| u.ends_with("/ui/core/format.js")), "overlay replaced module omitted: {ov_ui_assets:?}");
+    let ov_entry = ov_mvp["enabled"][0]["entryUrl"].as_str().unwrap();
+    let ov_entry_txt = client.get(format!("{ov_origin}{ov_entry}")).send().await.unwrap().text().await.unwrap();
+    assert!(ov_entry_txt.contains("overlaid-helper-v2"), "{ov_entry_txt}");
+}
+
+#[tokio::test]
+async fn static_host_prebuilt_shell_meta_csp_tracks_upgraded_importmap_or_stays_raw() {
+    let hash = "fedcba9876543210";
+    let prebuilt_im = format!(
+        "{{\"imports\":{{\"@imp/theme\":\"./assets/{hash}/ui/theme/index.js\",\"@imp/core/\":\"./assets/{hash}/ui/core/\",\"@imp/components/\":\"./assets/{hash}/ui/components/\"}}}}"
+    );
+    let old_hash = sha256_csp_hash(&prebuilt_im);
+    let other_hash = sha256_csp_hash("console.log('theme')");
+    let make_shell = |meta_csp: &str| {
+        format!(
+            "<!doctype html>\n\
+<html lang=\"en\">\n\
+<head>\n\
+  <meta charset=\"utf-8\">\n\
+  {meta_csp}\n\
+  <meta name=\"imp-note\" content=\"keep {old_hash}\">\n\
+  <meta name=\"imp-asset-manifest\" content=\"{hash}\">\n\
+  <meta name=\"imp-static-shell\" content=\"1\">\n\
+  <script type=\"importmap\">{prebuilt_im}</script>\n\
+  <link rel=\"stylesheet\" href=\"./assets/{hash}/ui/bundle.css\" data-imp-ui-bundle=\"1\">\n\
+</head>\n\
+<body>\n\
+  <div id=\"imp-root\" data-imp-shell=\"mvp\"></div>\n\
+  <script type=\"module\" src=\"./assets/{hash}/ui/shell_boot.js\"></script>\n\
+</body>\n\
+</html>\n"
+        )
+    };
+    let build_host = |shell: String| {
+        seed_ui_css_assets(
+            StaticUiHost::builder(StaticUiConfig {
+                ui_version: hash.into(),
+                asset_manifest_hash: hash.into(),
+                ..StaticUiConfig::default()
+            })
+            .embedded_asset("shell.html", Bytes::from(shell.clone()))
+            .embedded_asset("index.html", Bytes::from(shell))
+            .embedded_asset(
+                format!("assets/{hash}/ui/core/reactive.js"),
+                "export const sig = (v) => v;\n",
+            )
+            .embedded_asset(
+                format!("assets/{hash}/ui/core/format.js"),
+                "export const fmt = (v) => String(v);\n",
+            ),
+            hash,
+        )
+        .build()
+        .expect("build prebuilt meta-csp host")
+    };
+    let client = http_client();
+
+    // 1. Prebuilt shell whose `<meta http-equiv="Content-Security-Policy">` (including
+    //    case-insensitive `HTTP-EQUIV`) carries `old_hash` upgrades both `<meta>` and HTTP CSP
+    //    to `new_hash`, leaving unrelated `<meta>` tags and other hashes untouched.
+    for attr in [
+        "http-equiv=\"Content-Security-Policy\"",
+        "HTTP-EQUIV='content-security-policy'",
+    ] {
+        let meta_tag = format!(
+            "<meta {attr} content=\"default-src 'self'; script-src 'self' {other_hash} {old_hash}; object-src 'none'\">"
+        );
+        let raw_shell = make_shell(&meta_tag);
+        let srv = spawn_router(build_host(raw_shell.clone()).router()).await;
+        let resp = client.get(format!("http://{}/shell.html", srv.addr)).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let http_csp = resp.headers()[header::CONTENT_SECURITY_POLICY].to_str().unwrap().to_string();
+        let etag = resp.headers()[header::ETAG].to_str().unwrap().to_string();
+        let body = resp.text().await.unwrap();
+        let new_im = extract_importmap_json(&body).expect("upgraded importmap");
+        assert_ne!(new_im, prebuilt_im, "importmap must be upgraded for {attr}");
+        let new_hash = sha256_csp_hash(new_im);
+        assert!(http_csp.contains(&new_hash), "HTTP CSP missing new hash: {http_csp}");
+        assert!(!http_csp.contains(&old_hash), "HTTP CSP retained old hash: {http_csp}");
+        let expected_meta = format!(
+            "<meta {attr} content=\"default-src 'self'; script-src 'self' {other_hash} {new_hash}; object-src 'none'\">"
+        );
+        assert!(body.contains(&expected_meta), "meta CSP not upgraded: {body}");
+        assert!(
+            body.contains(&format!("<meta name=\"imp-note\" content=\"keep {old_hash}\">")),
+            "non-CSP meta tag must not be rewritten: {body}"
+        );
+        let raw_host = seed_ui_css_assets(
+            StaticUiHost::builder(StaticUiConfig {
+                ui_version: hash.into(),
+                asset_manifest_hash: hash.into(),
+                ..StaticUiConfig::default()
+            })
+            .embedded_asset("shell.html", Bytes::from(raw_shell.clone())),
+            hash,
+        )
+        .build()
+        .expect("build unpacked prebuilt host");
+        let raw_srv = spawn_router(raw_host.router()).await;
+        let raw_etag = client
+            .get(format!("http://{}/shell.html", raw_srv.addr))
+            .send()
+            .await
+            .unwrap()
+            .headers()[header::ETAG]
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(etag, raw_etag, "upgraded shell must not reuse raw ETag");
+        let gz_resp = client
+            .get(format!("http://{}/shell.html", srv.addr))
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(gz_resp.headers()[header::ETAG].to_str().unwrap(), etag);
+        let gz_bytes = gz_resp.bytes().await.unwrap();
+        assert_eq!(String::from_utf8(gunzip_bytes(&gz_bytes)).unwrap(), body);
+
+        // Index shell also gets the upgraded meta CSP plus inline #imp-mvp-plugins with a fresh ETag.
+        let idx = client.get(format!("http://{}/", srv.addr)).send().await.unwrap();
+        assert_eq!(idx.status(), StatusCode::OK);
+        let idx_etag = idx.headers()[header::ETAG].to_str().unwrap().to_string();
+        let idx_body = idx.text().await.unwrap();
+        assert!(idx_body.contains(&expected_meta), "index meta CSP not upgraded: {idx_body}");
+        assert!(extract_inline_mvp_plugins(&idx_body).is_some());
+        assert_ne!(idx_etag, etag);
+        assert_ne!(idx_etag, raw_etag);
+    }
+
+    // 2. Prebuilt shell whose `<meta>` CSP omits `old_hash` (or has a second `<meta>` CSP
+    //    omitting it) stays un-upgraded so conjunctive CSP cannot block the importmap.
+    for meta_tag in [
+        format!("<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self'; script-src 'self' {other_hash}\">"),
+        format!(
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'self' {old_hash}\">\n  \
+             <meta http-equiv=\"content-security-policy\" content=\"script-src 'self' {other_hash}\">"
+        ),
+    ] {
+        let raw_shell = make_shell(&meta_tag);
+        let srv = spawn_router(build_host(raw_shell.clone()).router()).await;
+        let resp = client.get(format!("http://{}/shell.html", srv.addr)).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let http_csp = resp.headers()[header::CONTENT_SECURITY_POLICY].to_str().unwrap().to_string();
+        let body = resp.text().await.unwrap();
+        assert_eq!(body, raw_shell, "shell lacking old_hash in meta CSP must remain raw");
+        assert!(http_csp.contains(&old_hash), "HTTP CSP must keep old hash: {http_csp}");
     }
 }

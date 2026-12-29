@@ -1,5 +1,5 @@
 // Pure 6-primitive Option B Direct-Store adapter for packages/workbench/ui (lazy-loaded).
-import { type CommandApprovalInput, awaitCommandResult, dispatchCommand } from '@imp/core/commands';
+import type { CommandApprovalInput } from '@imp/core/commands';
 import { type ImpClient, getDefaultImpClient } from '@imp/core/host/client';
 import type { SyncTransport } from '@imp/core/state';
 import { normalizeWorkbenchNavLayout } from './pages';
@@ -755,6 +755,7 @@ export async function dispatchAgentCommand<T = Record<string, unknown>>(
     },
   };
 
+  const { awaitCommandResult, dispatchCommand } = await import('@imp/core/commands');
   const dispatched = await dispatchCommand(transport, {
     storeId,
     op: opts.op,

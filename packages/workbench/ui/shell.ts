@@ -7760,8 +7760,9 @@ export function createHttpWorkbenchBackend(
       const ds = await dsReady();
       if (ds) {
         const r = await ds.m.fetchPendingApprovalsDirect(client, ds.b, opts.storeId, opts.signal);
+        if (!r.ok || !r.items.length) return { ok: r.ok, status: r.ok ? 200 : r.status, items: [] };
         const mod = await loadApprovalsModule();
-        return r.ok ? { ok: true, status: 200, items: mod.parsePendingApprovalsPayload({ items: r.items }) } : { ok: false, status: r.status, items: [] };
+        return { ok: true, status: 200, items: mod.parsePendingApprovalsPayload({ items: r.items }) };
       }
       return loadApprovalsModule().then((m) => m.fetchPendingApprovalsHttp(client, opts));
     },
@@ -14269,6 +14270,9 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   let stopApprovalsBridge: (() => void) | null = null;
   const approvalsPendingOps: Array<(ctrl: WorkbenchApprovalsController) => void> = [];
 
+  const getApprovalsStoreId = () => shouldShowSpaceFilter(spacesSignal.peek(), linkedWorkbenchesSignal.peek())
+    ? (activeSpaceId.peek() || 'all')
+    : (state.sync.peek().storeId || storeId);
   const ensureApprovalsController = (): Promise<WorkbenchApprovalsController | null> => {
     if (approvalsReal) return Promise.resolve(approvalsReal);
     if (approvalsDisposed || ac.signal.aborted) return Promise.resolve(null);
@@ -14280,9 +14284,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
             doc,
             signal: ac.signal,
             enabled: approvalsEnabled,
-            getStoreId: () => shouldShowSpaceFilter(spacesSignal.peek(), linkedWorkbenchesSignal.peek())
-              ? (activeSpaceId.peek() || 'all')
-              : (state.sync.peek().storeId || storeId),
+            getStoreId: getApprovalsStoreId,
             getSpaceMeta: (sid) => {
               const hit = spacesSignal.peek().find((s) => s.id === sid);
               return hit
@@ -14328,7 +14330,11 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     items: approvalsItemsSig,
     activeId: approvalsActiveIdSig,
     async refresh(opts?: ApprovalRefreshOptions) {
-      if (approvalsDisposed || ac.signal.aborted) return;
+      if (approvalsDisposed || !approvalsEnabled || ac.signal.aborted) return;
+      if (!approvalsReal && !approvalsLoadP && dsBinding && !options.backend?.fetchPendingApprovals && !isClientOffline()) {
+        const probe = await httpBackend.fetchPendingApprovals!({ storeId: getApprovalsStoreId(), signal: ac.signal }).catch(() => null);
+        if (approvalsDisposed || ac.signal.aborted || (!probe?.items.length && !approvalsReal && !approvalsLoadP)) return;
+      }
       const real = approvalsReal ?? await ensureApprovalsController();
       if (real && !approvalsDisposed) await real.refresh(opts);
     },
