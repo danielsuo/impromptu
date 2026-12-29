@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Iterable
+import hashlib
 import importlib
 import json
 import os
@@ -53,19 +54,26 @@ SHARED_MOBILE_PREFIXES = (
 SHARED_MOBILE_FILES = frozenset({
     "mobile/tsconfig.json",
 })
-# Embedded Rust core/Store/UI paths compiled into `libimpromptu_mobile.a` (and
-# its `demo` runtime verified in `ios.yml`), requiring a full iOS TestFlight
-# rebuild + matching OTA bundle.
+# Embedded Rust library paths compiled into `libimpromptu_mobile.a` (`core`)
+# and its opt-in `demo` seeder/runtime verified in `ios.yml`, requiring a full
+# iOS TestFlight rebuild + matching OTA bundle. Scoped strictly to `src/`
+# (excluding standalone `src/bin/` CLIs and docs/tests) plus explicit crate
+# manifests so package metadata, agent configs, and plugin UI assets stay off
+# the TestFlight track.
 IOS_EMBEDDED_RUST_PREFIXES = (
-    "core/",
-    "packages/insights/",
-    "packages/store/",
-    "store/",
+    "core/src/",
+    "packages/insights/src/",
+    "packages/store/src/",
     "ui/src/",
-    "ui/embedded_assets/",
+    "ui/embedded_assets/src/",
 )
 IOS_EMBEDDED_RUST_FILES = frozenset({
+    "core/Cargo.toml",
+    "packages/insights/Cargo.toml",
+    "packages/store/Cargo.toml",
+    "packages/store/plugin.toml",
     "ui/Cargo.toml",
+    "ui/embedded_assets/Cargo.toml",
 })
 # Shared Zone A `@imp/{theme,core,components}` inputs bundled into Android APKs
 # (delivered to installed iOS apps via OTA `ui-bundle`, no TestFlight rebuild).
@@ -80,7 +88,17 @@ ANDROID_ZONE_A_UI_FILES = frozenset({
 IOS_PREFIXES = ("mobile/ios/",)
 IOS_FILES = frozenset({".github/workflows/ios.yml"})
 ANDROID_PREFIXES = ("mobile/android/",)
-ANDROID_FILES = frozenset({".github/workflows/android.yml"})
+ANDROID_FILES = frozenset({
+    ".github/workflows/android.yml",
+    "mobile/scripts/build_android.sh",
+})
+
+# OTA-only workflow/publisher files: stay on the fast `ui-only` track (no
+# TestFlight or Android rebuild), while still triggering OTA contract tests.
+OTA_CONTRACT_FILES = frozenset({
+    ".github/workflows/ui-bundle.yml",
+    "mobile/scripts/publish_ota_bundle.sh",
+})
 
 # Interpreted Web UI paths (Apple Guideline 2.5.2 allowlist + frontend compiler)
 # delivered live to installed iOS builds via atomic OTA `ui-bundle` hot-reload
@@ -95,9 +113,10 @@ UI_BUNDLE_PREFIXES = (
     "ui/dist/",
     "ui/scripts/",
     "ui/tools/",
+    "ui/embedded_assets/src/plugins/",
 )
 UI_BUNDLE_FILES = frozenset({
-    ".github/workflows/ui-bundle.yml",
+    *OTA_CONTRACT_FILES,
     "ui/scripts/build_frontend.sh",
 })
 _UI_ROOT_EXTS = frozenset({
@@ -117,9 +136,33 @@ _UI_ROOT_EXTS = frozenset({
     "woff",
     "woff2",
 })
+_NON_RUNTIME_LEAF_NAMES = frozenset({
+    "BUILD",
+    "BUILD.bazel",
+    "OWNERS",
+    "METADATA",
+})
 _PLUGIN_ID_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
 _TEST_FILE_RE = re.compile(
     r"(?:^|.+[._])(?:test|spec)\.[A-Za-z0-9]+$", re.IGNORECASE
+)
+_SKIP_CI_RE = re.compile(
+    r"\[(?:skip ci|ci skip|no ci|skip actions|actions skip)\]"
+    r"|skip-checks:\s*true\b",
+    re.IGNORECASE,
+)
+_GIT_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
+_RUST_CACHE_SCOPES = ("ios-lib-deps", "deps", "bundle-tool", "demo-tool")
+_OPTIONAL_CARGO_CONFIGS = (
+    "rust-toolchain.toml",
+    "rust-toolchain",
+    ".cargo/config.toml",
+    "mobile/rust/.cargo/config.toml",
+)
+_BUNDLE_TOOL_SRCS = (
+    "mobile/rust/src/bundle.rs",
+    "mobile/rust/src/lib.rs",
+    "mobile/rust/src/bin/imp_mobile_demo.rs",
 )
 _MAX_OTA_HISTORY_DEPTH = 500
 
@@ -348,11 +391,15 @@ def _normalize_rel_path(rel: str) -> str | None:
   return clean
 
 
+def _is_doc_or_meta_leaf(leaf: str) -> bool:
+  return leaf.lower().endswith(".md") or leaf in _NON_RUNTIME_LEAF_NAMES
+
+
 def _is_doc_or_test_subpath(sub_segs: list[str]) -> bool:
   if not sub_segs:
     return True
   leaf = sub_segs[-1]
-  if leaf.lower().endswith(".md"):
+  if _is_doc_or_meta_leaf(leaf):
     return True
   if any(seg in ("tests", "verifiers", "skills") for seg in sub_segs):
     return True
@@ -366,7 +413,16 @@ def _is_ios_embedded_rust_path(clean: str) -> bool:
   for prefix in IOS_EMBEDDED_RUST_PREFIXES:
     if clean.startswith(prefix):
       rest = clean[len(prefix) :].split("/")
-      if prefix == "packages/store/" and rest[0] in ("ui", "assets"):
+      # Standalone CLI binaries are never linked into the mobile lib or demo.
+      if rest[0] == "bin":
+        return False
+      # Per-plugin `include_bytes!` fallback packs track OTA UI assets; keep
+      # `plugins/mod.rs` and `lib.rs` native so pack-registry API changes gate.
+      if (
+          prefix == "ui/embedded_assets/src/"
+          and rest[0] == "plugins"
+          and rest != ["plugins", "mod.rs"]
+      ):
         return False
       return not _is_doc_or_test_subpath(rest)
   return False
@@ -417,6 +473,15 @@ def classify_path_detail(rel: str) -> tuple[bool, bool, bool]:
   clean = _normalize_rel_path(rel)
   if clean is None:
     return (False, False, False)
+  if clean in ANDROID_FILES:
+    return (False, True, False)
+  if clean in OTA_CONTRACT_FILES:
+    return (False, False, True)
+  segs = clean.split("/")
+  if clean.startswith("mobile/") and _is_doc_or_meta_leaf(segs[-1]):
+    return (False, False, False)
+  if clean.startswith("mobile/scripts/") and _is_doc_or_test_subpath(segs[2:]):
+    return (False, False, False)
   shared = (
       clean.startswith(SHARED_MOBILE_PREFIXES) or clean in SHARED_MOBILE_FILES
   )
@@ -429,7 +494,6 @@ def classify_path_detail(rel: str) -> tuple[bool, bool, bool]:
   android = (
       shared
       or clean.startswith(ANDROID_PREFIXES)
-      or clean in ANDROID_FILES
       or _is_android_zone_a_ui_path(clean)
   )
   ui_bundle = ios or _is_ui_only_path(clean)
@@ -1023,10 +1087,14 @@ def cmd_stamp_export(args: argparse.Namespace) -> int:
 _HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40,64}$")
 
 
-def _try_fetch_commit(root: pathlib.Path, sha: str) -> None:
-  """Best-effort shallow fetch of a missing commit (e.g. force-push)."""
-  if not _HEX_SHA_RE.fullmatch(sha):
-    return
+def _try_fetch_ref(
+    root: pathlib.Path, remote: str, refspec: str, *, depth: int = 1
+) -> bool:
+  """Best-effort shallow fetch of a remote ref or commit SHA."""
+  if depth < 1 or not _GIT_REF_RE.fullmatch(remote):
+    return False
+  if not _GIT_REF_RE.fullmatch(refspec):
+    return False
   env = os.environ.copy()
   env["GIT_TERMINAL_PROMPT"] = "0"
   tmp_dir: tempfile.TemporaryDirectory[str] | None = None
@@ -1047,16 +1115,16 @@ def _try_fetch_commit(root: pathlib.Path, sha: str) -> None:
       )
       os.chmod(askpass, 0o700)
       env["GIT_ASKPASS"] = str(askpass)
-    subprocess.run(
+    proc = subprocess.run(
         [
             "git",
             "-C",
             str(root),
             "fetch",
             "--no-tags",
-            "--depth=1",
-            "origin",
-            sha,
+            f"--depth={depth}",
+            remote,
+            refspec,
         ],
         env=env,
         stdout=subprocess.DEVNULL,
@@ -1064,11 +1132,19 @@ def _try_fetch_commit(root: pathlib.Path, sha: str) -> None:
         timeout=30,
         check=False,
     )
+    return proc.returncode == 0
   except (OSError, subprocess.SubprocessError):
-    pass
+    return False
   finally:
     if tmp_dir is not None:
       tmp_dir.cleanup()
+
+
+def _try_fetch_commit(root: pathlib.Path, sha: str) -> None:
+  """Best-effort shallow fetch of a missing commit (e.g. force-push)."""
+  if not _HEX_SHA_RE.fullmatch(sha):
+    return
+  _try_fetch_ref(root, "origin", sha, depth=1)
 
 
 def cmd_detect_changes(args: argparse.Namespace) -> int:
@@ -1131,6 +1207,10 @@ def cmd_detect_changes(args: argparse.Namespace) -> int:
   ios_touched = "ios" in targets
   android_touched = "android" in targets
   ui_bundle_touched = bool(m_ui)
+  ota_contract_touched = ios_touched or any(
+      rel in OTA_CONTRACT_FILES or rel.startswith("mobile/tests/")
+      for rel in substantive
+  )
   has_gradlew = (root / ANDROID_GRADLEW_REL).is_file()
   matched = sorted(set(m_ios) | set(m_android))
   after_ver = _read_tree_cargo_version(root, after_tree)
@@ -1155,6 +1235,7 @@ def cmd_detect_changes(args: argparse.Namespace) -> int:
       "matched_ui_bundle_count": len(m_ui),
       "mobile_targets": targets,
       "mode": mode,
+      "ota_contract_touched": ota_contract_touched,
       "ota_min_app_version": ota_min_ver,
       "ui_bundle_touched": ui_bundle_touched,
   }
@@ -1166,6 +1247,10 @@ def cmd_detect_changes(args: argparse.Namespace) -> int:
       fh.write(
           f"ui_bundle_touched={'true' if ui_bundle_touched else 'false'}\n"
       )
+      fh.write(
+          "ota_contract_touched="
+          f"{'true' if ota_contract_touched else 'false'}\n"
+      )
       fh.write(f"ios_delivery={ios_delivery}\n")
       fh.write(f"ota_min_app_version={ota_min_ver or ''}\n")
       fh.write(f"mobile_targets={','.join(targets)}\n")
@@ -1174,6 +1259,255 @@ def cmd_detect_changes(args: argparse.Namespace) -> int:
       fh.write(f"matched_count={len(matched)}\n")
       fh.write(f"matched_ui_bundle_count={len(m_ui)}\n")
   print(json.dumps(payload, sort_keys=True))
+  return 0
+
+
+def _emit_superseded(
+    args: argparse.Namespace,
+    *,
+    superseded: bool,
+    reason: str,
+    sha: str | None,
+    head_sha: str | None,
+    matched_ios_count: int = 0,
+) -> int:
+  """Write and print the `check-superseded` result payload."""
+  payload: dict[str, object] = {
+      "head_sha": head_sha,
+      "matched_ios_count": matched_ios_count,
+      "reason": reason,
+      "sha": sha,
+      "superseded": superseded,
+  }
+  if args.github_output:
+    out_path = pathlib.Path(args.github_output)
+    with out_path.open("a", encoding="utf-8") as fh:
+      fh.write(f"superseded={'true' if superseded else 'false'}\n")
+      fh.write(f"reason={reason}\n")
+      fh.write(f"head_sha={head_sha or ''}\n")
+  print(json.dumps(payload, sort_keys=True))
+  return 0
+
+
+def cmd_check_superseded(args: argparse.Namespace) -> int:
+  """Return whether a newer descendant commit supersedes this iOS `main` run.
+
+  Fails open (`superseded=false`, exit 0) on fetch errors, non-ancestor refs,
+  skip-CI commit markers, or missing git objects so the latest native iOS push
+  is never dropped. Follow-up `ui-only` or non-mobile commits also return
+  `superseded=false` because they do not schedule a replacement TestFlight run.
+
+  Args:
+    args: Parsed CLI arguments for `check-superseded`.
+
+  Returns:
+    Process exit code (always 0).
+  """
+  root = pathlib.Path(args.root).resolve()
+  cur = _resolve_rev(root, args.sha, "commit")
+  if cur is None:
+    return _emit_superseded(
+        args, superseded=False, reason="unresolved", sha=None, head_sha=None
+    )
+  target_ref = args.ref
+  if not args.no_fetch:
+    if not _try_fetch_ref(
+        root, args.remote, args.ref, depth=max(1, args.fetch_depth)
+    ):
+      return _emit_superseded(
+          args, superseded=False, reason="fetch-failed", sha=cur, head_sha=None
+      )
+    target_ref = "FETCH_HEAD"
+  head = _resolve_rev(root, target_ref, "commit")
+  if head is None:
+    return _emit_superseded(
+        args, superseded=False, reason="unresolved", sha=cur, head_sha=None
+    )
+  if cur == head:
+    return _emit_superseded(
+        args, superseded=False, reason="at-head", sha=cur, head_sha=head
+    )
+  anc = _run_git(
+      root, ["merge-base", "--is-ancestor", cur, head], check=False
+  )
+  if anc.returncode != 0:
+    return _emit_superseded(
+        args, superseded=False, reason="not-ancestor", sha=cur, head_sha=head
+    )
+  log_proc = _run_git(
+      root, ["log", "--format=%B%x00", f"{cur}..{head}"], check=False
+  )
+  if log_proc.returncode != 0:
+    return _emit_superseded(
+        args, superseded=False, reason="log-failed", sha=cur, head_sha=head
+    )
+  messages = log_proc.stdout.decode("utf-8", errors="replace")
+  if _SKIP_CI_RE.search(messages):
+    return _emit_superseded(
+        args,
+        superseded=False,
+        reason="skip-ci-in-range",
+        sha=cur,
+        head_sha=head,
+    )
+  cur_tree = _resolve_rev(root, cur, "tree")
+  head_tree = _resolve_rev(root, head, "tree")
+  if cur_tree is None or head_tree is None:
+    return _emit_superseded(
+        args, superseded=False, reason="unresolved", sha=cur, head_sha=head
+    )
+  try:
+    substantive, _ = diff_trees_substantive(
+        root, cur_tree, head_tree, require_lockstep=True
+    )
+  except MetadataError:
+    return _emit_superseded(
+        args, superseded=False, reason="diff-failed", sha=cur, head_sha=head
+    )
+  targets, m_ios, _ = classify_paths(substantive)
+  if "ios" not in targets:
+    return _emit_superseded(
+        args,
+        superseded=False,
+        reason="no-newer-ios-change",
+        sha=cur,
+        head_sha=head,
+    )
+  return _emit_superseded(
+      args,
+      superseded=True,
+      reason="newer-ios-commit",
+      sha=cur,
+      head_sha=head,
+      matched_ios_count=len(m_ios),
+  )
+
+
+def _collect_runtime_files(
+    root: pathlib.Path, rel_dir: str, out: set[str]
+) -> None:
+  """Add sorted-friendly non-doc, non-test regular files under `rel_dir`."""
+  base = root / rel_dir
+  if not base.is_dir():
+    return
+  for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+    dirnames[:] = sorted(
+        d
+        for d in dirnames
+        if d not in ("tests", "verifiers", "skills", "target")
+        and not d.startswith(".")
+    )
+    cur = pathlib.Path(dirpath)
+    for name in filenames:
+      if name.startswith("."):
+        continue
+      fp = cur / name
+      if fp.is_symlink() or not fp.is_file():
+        continue
+      sub_segs = list(fp.relative_to(base).parts)
+      if _is_doc_or_test_subpath(sub_segs):
+        continue
+      out.add(fp.relative_to(root).as_posix())
+
+
+def compute_rust_cache_key(root: pathlib.Path, scope: str) -> str:
+  """Compute a version-normalized SHA-256 cache key for mobile Rust inputs.
+
+  Normalizes `[workspace.package].version` in `Cargo.toml` and
+  `mobile/rust/Cargo.toml` to `0.0.0` so monotonic lockstep version bumps on
+  every export push reuse exact CI cache keys instead of snowballing caches.
+
+  Args:
+    root: Repository root directory.
+    scope: One of `ios-lib-deps`, `deps`, `bundle-tool`, or `demo-tool`.
+
+  Returns:
+    Lowercase 64-character hex SHA-256 digest.
+
+  Raises:
+    MetadataError: If `scope` is invalid or a required manifest/source is
+      missing.
+  """
+  if scope not in _RUST_CACHE_SCOPES:
+    raise MetadataError(
+        f"invalid rust-cache-key scope {scope!r}; expected one of "
+        f"{', '.join(_RUST_CACHE_SCOPES)}"
+    )
+  for req in (CARGO_TOML_REL, MOBILE_RUST_CARGO_REL):
+    if not (root / req).is_file():
+      raise MetadataError(f"missing required file: {req}")
+
+  rels: set[str] = {CARGO_TOML_REL, MOBILE_RUST_CARGO_REL}
+  for opt in (*_OPTIONAL_CARGO_CONFIGS, "core/Cargo.toml"):
+    if (root / opt).is_file():
+      rels.add(opt)
+
+  if scope == "bundle-tool":
+    for req in _BUNDLE_TOOL_SRCS:
+      if not (root / req).is_file():
+        raise MetadataError(f"missing required file: {req}")
+      rels.add(req)
+  elif scope in ("deps", "demo-tool"):
+    for opt in (
+        "ui/Cargo.toml",
+        "ui/embedded_assets/Cargo.toml",
+        "ui/manifest/Cargo.toml",
+        "imp/tests/common/Cargo.toml",
+    ):
+      if (root / opt).is_file():
+        rels.add(opt)
+    pkg_root = root / "packages"
+    pkg_names: list[str] = []
+    if pkg_root.is_dir():
+      pkg_names = sorted(
+          p.name
+          for p in pkg_root.iterdir()
+          if p.is_dir() and not p.is_symlink() and not p.name.startswith(".")
+      )
+    for pname in pkg_names:
+      cargo_rel = f"packages/{pname}/Cargo.toml"
+      if (root / cargo_rel).is_file():
+        rels.add(cargo_rel)
+    if scope == "demo-tool":
+      for src_dir in (
+          "mobile/rust/src",
+          "core/src",
+          "ui/src",
+          "ui/embedded_assets/src",
+          "ui/manifest/src",
+      ):
+        _collect_runtime_files(root, src_dir, rels)
+      if (root / "ui/static/manifest.webmanifest").is_file():
+        rels.add("ui/static/manifest.webmanifest")
+      for pname in pkg_names:
+        _collect_runtime_files(root, f"packages/{pname}/src", rels)
+        _collect_runtime_files(root, f"packages/{pname}/agent", rels)
+        for meta_name in ("plugin.toml", "package.toml"):
+          meta_rel = f"packages/{pname}/{meta_name}"
+          if (root / meta_rel).is_file():
+            rels.add(meta_rel)
+
+  digest = hashlib.sha256()
+  digest.update(f"v1\0{scope}\n".encode("utf-8"))
+  for rel in sorted(rels):
+    path = root / rel
+    if rel in (CARGO_TOML_REL, MOBILE_RUST_CARGO_REL):
+      _, norm = parse_or_replace_version_file(
+          rel, _read_text(path, rel), _SENTINEL_VERSION
+      )
+      data = norm.encode("utf-8")
+    else:
+      data = path.read_bytes()
+    digest.update(f"{rel}\0{len(data)}\0".encode("utf-8"))
+    digest.update(data)
+    digest.update(b"\n")
+  return digest.hexdigest()
+
+
+def cmd_rust_cache_key(args: argparse.Namespace) -> int:
+  """Print the version-normalized SHA-256 cache key for `--scope`."""
+  root = pathlib.Path(args.root).resolve()
+  print(compute_rust_cache_key(root, args.scope))
   return 0
 
 
@@ -1245,6 +1579,30 @@ def build_parser() -> argparse.ArgumentParser:
   p_ota.add_argument("--root", default=".")
   p_ota.add_argument("--rev", default="HEAD")
   p_ota.set_defaults(func=cmd_ota_min_version)
+
+  p_sup = sub.add_parser(
+      "check-superseded",
+      help=(
+          "Check whether a newer descendant commit on --ref supersedes this "
+          "native iOS push (fails open to superseded=false)"
+      ),
+  )
+  p_sup.add_argument("--root", default=".")
+  p_sup.add_argument("--sha", required=True)
+  p_sup.add_argument("--ref", default="refs/heads/main")
+  p_sup.add_argument("--remote", default="origin")
+  p_sup.add_argument("--fetch-depth", type=int, default=50)
+  p_sup.add_argument("--no-fetch", action="store_true")
+  p_sup.add_argument("--github-output", default="")
+  p_sup.set_defaults(func=cmd_check_superseded)
+
+  p_key = sub.add_parser(
+      "rust-cache-key",
+      help="Print version-normalized SHA-256 cache key for mobile Rust inputs",
+  )
+  p_key.add_argument("--root", default=".")
+  p_key.add_argument("--scope", choices=_RUST_CACHE_SCOPES, required=True)
+  p_key.set_defaults(func=cmd_rust_cache_key)
 
   return parser
 

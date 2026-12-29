@@ -8,13 +8,18 @@ on:
     branches: [main]
     paths:
       - 'mobile/**'
-      - 'core/**'
-      - 'packages/insights/**'
-      - 'store/**'
-      - 'packages/store/**'
+      - 'core/src/**'
+      - 'core/Cargo.toml'
+      - 'packages/insights/src/**'
+      - 'packages/insights/Cargo.toml'
+      - 'packages/store/src/**'
+      - 'packages/store/Cargo.toml'
+      - 'packages/store/plugin.toml'
       - 'ui/src/**'
       - 'ui/Cargo.toml'
-      - 'ui/embedded_assets/**'
+      - 'ui/embedded_assets/src/lib.rs'
+      - 'ui/embedded_assets/src/plugins/mod.rs'
+      - 'ui/embedded_assets/Cargo.toml'
       - '.github/workflows/ios.yml'
   workflow_dispatch:
     inputs:
@@ -91,17 +96,254 @@ jobs:
           fi
 
   build-and-test:
-    name: Web Sync, Swift Tests & Simulator Build
+    name: Bundle, Rust Tests & Contract Checks
     needs: [changes]
     if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/mobile-v') || (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.ios_touched == 'true')
-    # GA GitHub-hosted macOS 27 / Xcode 27 arm64 runner (one major Xcode per image; no macos-27 label).
-    runs-on: xcode-27
-    timeout-minutes: 30
+    # Build the frontend, Zone A, signed ui-bundle, and demo.sqlite ONCE on fast
+    # Linux (plus portable Rust/TS/shell suites) so macOS xcode-27 never repeats
+    # Node/tsc or host `--features demo` compilation.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
     permissions:
       contents: read
     concurrency:
+      # 1 running + 1 pending FIFO coalescing on main (keeps newest push in order
+      # before ios-testflight-release; paired with check-superseded below).
       group: ios-build-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main' || github.run_id }}
       cancel-in-progress: false
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    outputs:
+      superseded: ${{ steps.supersede.outputs.superseded }}
+      bundle_sha256: ${{ steps.bundle.outputs.bundle_sha256 }}
+      marketing_version: ${{ steps.bundle.outputs.marketing_version }}
+      bundle_signed: ${{ steps.bundle.outputs.bundle_signed }}
+      bundle_public_key_hex: ${{ steps.bundle.outputs.bundle_public_key_hex }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Skip if superseded by a newer native-iOS main push
+        id: supersede
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RAW_REF: ${{ github.ref }}
+          AFTER_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          export PYTHONDONTWRITEBYTECODE=1
+          if [[ "${EVENT_NAME}" == "push" && "${RAW_REF}" == "refs/heads/main" ]]; then
+            RES="$(python3 ./mobile/scripts/release_meta.py check-superseded \
+              --root . \
+              --sha "${AFTER_SHA}" \
+              --ref refs/heads/main \
+              --github-output "${GITHUB_OUTPUT}")"
+            printf '%s\n' "${RES}"
+            if [[ "${RES}" == *'"superseded": true'* ]]; then
+              echo "::notice::Skipping superseded main iOS build for ${AFTER_SHA}; a newer native-iOS commit is already on refs/heads/main."
+            fi
+          else
+            echo "superseded=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Setup Node.js
+        if: steps.supersede.outputs.superseded != 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+
+      - name: Cache pinned TypeScript compiler
+        if: steps.supersede.outputs.superseded != 'true'
+        id: tsc_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/tsc
+          key: v1-tsc-6.0.3-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install pinned TypeScript compiler outside workspace
+        if: steps.supersede.outputs.superseded != 'true' && steps.tsc_cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/tsc"
+          npm --prefix "${RUNNER_TEMP}/tsc" install --no-save --no-audit --no-fund typescript@6.0.3
+
+      - name: Setup Rust stable toolchain
+        if: steps.supersede.outputs.superseded != 'true'
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Compute version-normalized Rust cache key
+        if: steps.supersede.outputs.superseded != 'true'
+        id: rust_key
+        run: |
+          set -euo pipefail
+          export PYTHONDONTWRITEBYTECODE=1
+          DEPS_KEY="$(python3 ./mobile/scripts/release_meta.py rust-cache-key --root . --scope deps)"
+          RUSTC_HASH="$(rustc -vV | awk '/^commit-hash:/ {print substr($2, 1, 12)}')"
+          {
+            printf 'deps_key=%s\n' "${DEPS_KEY}"
+            printf 'rustc_hash=%s\n' "${RUSTC_HASH}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Cache third-party mobile Rust dependencies
+        if: steps.supersede.outputs.superseded != 'true'
+        id: rust_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            mobile/rust/Cargo.lock
+            mobile/rust/target
+          key: v1-mobile-rust-deps-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust_key.outputs.rustc_hash }}-${{ steps.rust_key.outputs.deps_key }}
+          restore-keys: |
+            v1-mobile-rust-deps-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust_key.outputs.rustc_hash }}-
+
+      - name: Build frontend, sync Zone A & pack verified UI + demo.sqlite
+        if: steps.supersede.outputs.superseded != 'true'
+        id: bundle
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RAW_REF: ${{ github.ref }}
+          RAW_MARKETING_VERSION: ${{ inputs.marketing_version }}
+          IMP_UI_BUNDLE_ED25519_PRIVATE_KEY: ${{ github.event_name != 'pull_request' && secrets.IMP_UI_BUNDLE_ED25519_PRIVATE_KEY || '' }}
+          IMP_UI_BUNDLE_PUBLIC_KEY_HEX: ${{ vars.IMP_UI_BUNDLE_PUBLIC_KEY_HEX }}
+          IMP_UI_BUNDLE_KEY_ID: ${{ vars.IMP_UI_BUNDLE_KEY_ID }}
+        run: |
+          set -euo pipefail
+          set +x
+          export PYTHONDONTWRITEBYTECODE=1
+          export TSC_BIN="${RUNNER_TEMP}/tsc/node_modules/.bin/tsc"
+          export IMP_SYNC_DEMO_STORE=1
+          BUNDLE_SIGNED="false"
+          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
+            # Never touch OTA signing secrets on pull_request.
+            unset IMP_UI_BUNDLE_ED25519_PRIVATE_KEY IMP_UI_BUNDLE_PUBLIC_KEY_HEX IMP_UI_BUNDLE_KEY_ID
+          else
+            if [[ -n "${IMP_UI_BUNDLE_PUBLIC_KEY_HEX}" ]]; then
+              if [[ ! "${IMP_UI_BUNDLE_PUBLIC_KEY_HEX}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+                echo "error: IMP_UI_BUNDLE_PUBLIC_KEY_HEX must be 64 hex characters (32-byte Ed25519 public key)." >&2
+                exit 1
+              fi
+              # Fail closed before archiving if the pinned OTA verifying key is set
+              # without its matching Ed25519 signing seed.
+              export IMP_REQUIRE_BUNDLE_SIGNATURE=1
+              BUNDLE_SIGNED="true"
+            fi
+            if [[ -n "${IMP_UI_BUNDLE_ED25519_PRIVATE_KEY}" && -z "${IMP_UI_BUNDLE_PUBLIC_KEY_HEX}" ]]; then
+              echo "error: IMP_UI_BUNDLE_ED25519_PRIVATE_KEY is set without vars.IMP_UI_BUNDLE_PUBLIC_KEY_HEX; pin the matching 64-hex public key before archiving." >&2
+              exit 1
+            fi
+          fi
+          ./mobile/ios/scripts/sync_web_phase.sh --sync-only --force-build
+          test -s mobile/www/index.html
+          test -s mobile/bundle/demo.sqlite
+          test -s mobile/bundle/ui-bundle/ui-bundle-manifest.json
+          test -s mobile/bundle/ui-bundle/ui/dist/asset_manifest.json
+
+          VERSION="${RAW_MARKETING_VERSION}"
+          if [[ -z "${VERSION}" && "${RAW_REF}" == refs/tags/mobile-v* ]]; then
+            TAG_VER="${RAW_REF#refs/tags/mobile-v}"
+            VERSION="${TAG_VER%%-*}"
+          fi
+          if [[ -z "${VERSION}" ]]; then
+            VERSION="$(python3 ./mobile/scripts/release_meta.py read-version --root . --source ios)"
+          fi
+          # Verify bundled UI manifest integrity, SHA-256 parity, Ed25519 signature
+          # (when pinned on non-PR runs), and min_app_version <= archive MARKETING_VERSION.
+          DEMO_BIN="${PWD}/mobile/rust/target/debug/imp-mobile-demo"
+          test -x "${DEMO_BIN}"
+          VERIFY_ARGS=(verify-bundle --dir mobile/bundle/ui-bundle --app-version "${VERSION}")
+          if [[ "${BUNDLE_SIGNED}" == "true" ]]; then
+            VERIFY_ARGS+=(--public-key-hex "${IMP_UI_BUNDLE_PUBLIC_KEY_HEX}")
+          fi
+          "${DEMO_BIN}" "${VERIFY_ARGS[@]}" >/dev/null
+          "${DEMO_BIN}" verify-store --db mobile/bundle/demo.sqlite >/dev/null
+
+          # Snapshot the exact verified bundle immediately and pin its SHA-256
+          # for the downstream xcode-27 job (uploaded only after tests pass).
+          TAR_PATH="${RUNNER_TEMP}/ios-bundle.tar.gz"
+          tar -czf "${TAR_PATH}" mobile/www mobile/bundle
+          BUNDLE_SHA256="$(sha256sum "${TAR_PATH}" | awk '{print $1}')"
+          BUNDLE_PUB_HEX=""
+          if [[ "${BUNDLE_SIGNED}" == "true" ]]; then
+            BUNDLE_PUB_HEX="$(printf '%s' "${IMP_UI_BUNDLE_PUBLIC_KEY_HEX}" | tr '[:upper:]' '[:lower:]')"
+          fi
+          {
+            printf 'bundle_sha256=%s\n' "${BUNDLE_SHA256}"
+            printf 'marketing_version=%s\n' "${VERSION}"
+            printf 'bundle_signed=%s\n' "${BUNDLE_SIGNED}"
+            printf 'bundle_public_key_hex=%s\n' "${BUNDLE_PUB_HEX}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Validate scripts, embedded Rust tests & contract suites
+        if: steps.supersede.outputs.superseded != 'true'
+        run: |
+          set -euo pipefail
+          bash -n mobile/ios/scripts/select_xcode.sh
+          bash -n mobile/ios/scripts/sync_web_phase.sh
+          bash -n mobile/ios/scripts/build_rust_phase.sh
+          bash -n mobile/ios/scripts/archive_testflight.sh
+          bash -n mobile/ios/scripts/bootstrap_testflight.sh
+          bash -n mobile/ios/scripts/dev_run.sh
+          bash -n mobile/scripts/sync_bundle.sh
+          bash -n mobile/scripts/publish_ota_bundle.sh
+          bash -n mobile/tests/ios_dev_run_test.sh
+          bash -n mobile/tests/ios_toolchain_test.sh
+          bash -n mobile/tests/mobile_release_test.sh
+          bash -n mobile/tests/ota_bundle_publish_test.sh
+          bash -n mobile/tests/theme_parity_test.sh
+          export TSC_BIN="${RUNNER_TEMP}/tsc/node_modules/.bin/tsc"
+          python3 ./mobile/scripts/sync_theme.py --root . --check --check-bundle
+          cargo test --manifest-path mobile/rust/Cargo.toml --target-dir mobile/rust/target
+          cargo test --manifest-path mobile/rust/Cargo.toml --target-dir mobile/rust/target --features demo
+          export IMP_MOBILE_DEMO_BIN="${PWD}/mobile/rust/target/debug/imp-mobile-demo"
+          test -x "${IMP_MOBILE_DEMO_BIN}"
+          ./mobile/tests/ios_dev_run_test.sh
+          ./mobile/tests/mobile_release_test.sh
+          ./mobile/tests/ota_bundle_publish_test.sh
+          ./mobile/tests/theme_parity_test.sh
+          python3 ./mobile/scripts/sync_theme_test.py
+          node --experimental-strip-types --no-warnings ./mobile/tests/zone_a.test.ts
+          node --experimental-strip-types --no-warnings ./mobile/tests/multi_user_m61.test.ts
+
+      - name: Upload verified iOS web & demo bundle artifact
+        if: steps.supersede.outputs.superseded != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-bundle
+          path: ${{ runner.temp }}/ios-bundle.tar.gz
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Prune first-party Rust artifacts before cache save
+        if: steps.supersede.outputs.superseded != 'true' && steps.rust_cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          if [[ -d mobile/rust/target ]]; then
+            find mobile/rust/target -maxdepth 5 \
+              \( -name '*impromptu_*' -o -name '*impromptu-*' -o -name '*agent_test_common*' \
+                 -o -name 'imp-mobile-demo*' -o -name 'imp_mobile_demo*' -o -name 'mobile_demo_test*' -o -name 'mobile_fallback_test*' \) \
+              -prune -exec rm -rf {} +
+            rm -rf mobile/rust/target/*/incremental mobile/rust/target/*/*/incremental
+          fi
+
+  simulator-check:
+    name: Swift Tests & Simulator Build
+    needs: [changes, build-and-test]
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && !inputs.upload_testflight && !startsWith(github.ref, 'refs/tags/mobile-v'))
+    # GA GitHub-hosted macOS 27 / Xcode 27 arm64 runner (one major Xcode per image; no macos-27 label).
+    runs-on: xcode-27
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    concurrency:
+      group: ios-sim-${{ github.event_name == 'pull_request' && format('pr-{0}', github.ref) || github.run_id }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -113,39 +355,82 @@ jobs:
           set -euo pipefail
           ./mobile/ios/scripts/select_xcode.sh --xcode-select --github-env "${GITHUB_ENV}"
 
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: '22'
-
-      - name: Install pinned TypeScript compiler outside workspace
-        run: |
-          set -euo pipefail
-          mkdir -p "${RUNNER_TEMP}/tsc"
-          npm --prefix "${RUNNER_TEMP}/tsc" install --no-save --no-audit --no-fund typescript@6.0.3
-
       - name: Setup Rust stable toolchain (iOS Simulator target)
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: aarch64-apple-ios-sim
 
-      - name: Cache embedded mobile Rust dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: mobile/rust -> target
-          cache-on-failure: true
-
-      - name: Build frontend, sync Zone A & seed bundled UI + demo.sqlite
+      - name: Compute Xcode & Rust cache keys
+        id: cache_keys
         run: |
           set -euo pipefail
-          export TSC_BIN="${RUNNER_TEMP}/tsc/node_modules/.bin/tsc"
-          export IMP_SYNC_DEMO_STORE=1
-          ./mobile/ios/scripts/sync_web_phase.sh --sync-only --force-build
+          export PYTHONDONTWRITEBYTECODE=1
+          IOS_DEPS_KEY="$(python3 ./mobile/scripts/release_meta.py rust-cache-key --root . --scope ios-lib-deps)"
+          RUSTC_HASH="$(rustc -vV | awk '/^commit-hash:/ {print substr($2, 1, 12)}')"
+          XCODE_BUILD="$(xcodebuild -version | awk '/^Build version / {print $3}')"
+          {
+            printf 'ios_deps_key=%s\n' "${IOS_DEPS_KEY}"
+            printf 'rustc_hash=%s\n' "${RUSTC_HASH}"
+            printf 'xcode_build=%s\n' "${XCODE_BUILD}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Cache third-party iOS Rust dependencies
+        id: rust_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            mobile/rust/Cargo.lock
+            mobile/rust/target
+          key: v1-ios-rust-deps-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache_keys.outputs.rustc_hash }}-${{ steps.cache_keys.outputs.ios_deps_key }}-sim
+          restore-keys: |
+            v1-ios-rust-deps-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache_keys.outputs.rustc_hash }}-${{ steps.cache_keys.outputs.ios_deps_key }}-
+            v1-ios-rust-deps-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache_keys.outputs.rustc_hash }}-
+
+      - name: Cache Xcode DerivedData module cache & SwiftPM
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/Library/Developer/Xcode/DerivedData/ModuleCache.noindex
+            ~/Library/Developer/Xcode/DerivedData/SDKStatCaches.noindex
+            ${{ runner.temp }}/DerivedData/ModuleCache.noindex
+            ${{ runner.temp }}/DerivedData/SDKStatCaches.noindex
+            ~/Library/Caches/org.swift.swiftpm
+            ${{ runner.temp }}/swiftpm-build/arm64-apple-macosx/debug/ModuleCache
+            ${{ runner.temp }}/swiftpm-build/checkouts
+            ${{ runner.temp }}/swiftpm-build/repositories
+            ${{ runner.temp }}/swiftpm-build/manifests
+          key: v1-ios-xcode-${{ steps.cache_keys.outputs.xcode_build }}-${{ hashFiles('mobile/ios/Impromptu.xcodeproj/project.pbxproj', 'mobile/ios/Package.swift') }}-sim
+          restore-keys: |
+            v1-ios-xcode-${{ steps.cache_keys.outputs.xcode_build }}-${{ hashFiles('mobile/ios/Impromptu.xcodeproj/project.pbxproj', 'mobile/ios/Package.swift') }}-
+            v1-ios-xcode-${{ steps.cache_keys.outputs.xcode_build }}-
+
+      - name: Download verified iOS web & demo bundle artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ios-bundle
+          path: ${{ runner.temp }}
+
+      - name: Verify and unpack iOS web & demo bundle
+        env:
+          EXPECTED_SHA256: ${{ needs.build-and-test.outputs.bundle_sha256 }}
+        run: |
+          set -euo pipefail
+          TAR_PATH="${RUNNER_TEMP}/ios-bundle.tar.gz"
+          ACTUAL_SHA256="$(shasum -a 256 "${TAR_PATH}" | awk '{print $1}')"
+          if [[ -z "${EXPECTED_SHA256}" || "${ACTUAL_SHA256}" != "${EXPECTED_SHA256}" ]]; then
+            echo "error: ios-bundle.tar.gz SHA-256 mismatch (got ${ACTUAL_SHA256}, expected ${EXPECTED_SHA256})." >&2
+            exit 1
+          fi
+          rm -rf mobile/www mobile/bundle
+          tar -xzf "${TAR_PATH}"
+          test -s mobile/www/index.html
           test -s mobile/bundle/demo.sqlite
           test -s mobile/bundle/ui-bundle/ui-bundle-manifest.json
           test -s mobile/bundle/ui-bundle/ui/dist/asset_manifest.json
 
-      - name: Validate plists, entitlements, scripts & embedded Rust tests
+      - name: Validate plists, entitlements & macOS toolchain tests
         run: |
           set -euo pipefail
           plutil -lint \
@@ -160,30 +445,7 @@ jobs:
             mobile/ios/Impromptu.entitlements \
             mobile/ios/ExportOptions.plist \
             mobile/ios/Impromptu.xcodeproj/project.pbxproj
-          bash -n mobile/ios/scripts/select_xcode.sh
-          bash -n mobile/ios/scripts/sync_web_phase.sh
-          bash -n mobile/ios/scripts/build_rust_phase.sh
-          bash -n mobile/ios/scripts/archive_testflight.sh
-          bash -n mobile/ios/scripts/bootstrap_testflight.sh
-          bash -n mobile/scripts/sync_bundle.sh
-          bash -n mobile/scripts/publish_ota_bundle.sh
-          bash -n mobile/tests/ios_toolchain_test.sh
-          bash -n mobile/tests/mobile_release_test.sh
-          bash -n mobile/tests/ota_bundle_publish_test.sh
-          bash -n mobile/tests/theme_parity_test.sh
-          export TSC_BIN="${RUNNER_TEMP}/tsc/node_modules/.bin/tsc"
-          python3 ./mobile/scripts/sync_theme.py --root . --check --check-bundle
-          cargo test --manifest-path mobile/rust/Cargo.toml --target-dir mobile/rust/target
-          cargo test --manifest-path mobile/rust/Cargo.toml --target-dir mobile/rust/target --features demo
-          export IMP_MOBILE_DEMO_BIN="${PWD}/mobile/rust/target/debug/imp-mobile-demo"
-          test -x "${IMP_MOBILE_DEMO_BIN}"
           ./mobile/tests/ios_toolchain_test.sh
-          ./mobile/tests/mobile_release_test.sh
-          ./mobile/tests/ota_bundle_publish_test.sh
-          ./mobile/tests/theme_parity_test.sh
-          python3 ./mobile/scripts/sync_theme_test.py
-          node --experimental-strip-types --no-warnings ./mobile/tests/zone_a.test.ts
-          node --experimental-strip-types --no-warnings ./mobile/tests/multi_user_m61.test.ts
 
       - name: Run ImpromptuIOSCore Swift package tests
         run: |
@@ -200,7 +462,9 @@ jobs:
             -sdk iphonesimulator \
             -destination 'generic/platform=iOS Simulator' \
             -derivedDataPath "${RUNNER_TEMP}/DerivedData" \
+            MODULE_CACHE_DIR="${HOME}/Library/Developer/Xcode/DerivedData/ModuleCache.noindex" \
             ARCHS=arm64 \
+            CARGO_PROFILE_DEV_DEBUG=0 \
             IMP_SKIP_WEB_SYNC=1 \
             IMP_SKIP_BUNDLE_SYNC=1 \
             CODE_SIGNING_ALLOWED=NO \
@@ -220,19 +484,66 @@ jobs:
           test -s "${APP_BUNDLE}/PlugIns/ImpromptuShare.appex/Info.plist"
           test -s "${APP_BUNDLE}/PlugIns/ImpromptuShare.appex/PrivacyInfo.xcprivacy"
 
+      - name: Prune first-party Rust artifacts before cache save
+        if: steps.rust_cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          if [[ -d mobile/rust/target ]]; then
+            find mobile/rust/target -maxdepth 5 \
+              \( -name '*impromptu_*' -o -name '*impromptu-*' -o -name '*agent_test_common*' \
+                 -o -name 'imp-mobile-demo*' -o -name 'imp_mobile_demo*' -o -name 'mobile_demo_test*' -o -name 'mobile_fallback_test*' \) \
+              -prune -exec rm -rf {} +
+            rm -rf mobile/rust/target/*/incremental mobile/rust/target/*/*/incremental
+          fi
+
   testflight:
-    name: Archive & Upload to TestFlight
+    name: Swift Tests, Simulator, Archive & Upload to TestFlight
     needs: [changes, build-and-test]
-    if: startsWith(github.ref, 'refs/tags/mobile-v') || (github.event_name == 'workflow_dispatch' && inputs.upload_testflight) || (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.ios_touched == 'true')
+    if: needs.build-and-test.outputs.superseded != 'true' && (startsWith(github.ref, 'refs/tags/mobile-v') || (github.event_name == 'workflow_dispatch' && inputs.upload_testflight) || (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.ios_touched == 'true'))
+    # Single warm xcode-27 VM: runs macOS verification (plutil, ios_toolchain_test,
+    # swift test, unsigned Simulator build) directly before archive_testflight.sh,
+    # reusing the SHA-256-pinned bundle from build-and-test and warm module caches.
     runs-on: xcode-27
     timeout-minutes: 40
     permissions:
       contents: read
     concurrency:
+      # Never cancel an active archive/ASC upload; GitHub Actions keeps at most
+      # 1 running + 1 pending release job, replacing older queued runs with the newest.
       group: ios-testflight-release
       cancel-in-progress: false
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Skip if superseded by a newer native-iOS main push
+        id: supersede
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RAW_REF: ${{ github.ref }}
+          AFTER_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          export PYTHONDONTWRITEBYTECODE=1
+          if [[ "${EVENT_NAME}" == "push" && "${RAW_REF}" == "refs/heads/main" ]]; then
+            RES="$(python3 ./mobile/scripts/release_meta.py check-superseded \
+              --root . \
+              --sha "${AFTER_SHA}" \
+              --ref refs/heads/main \
+              --github-output "${GITHUB_OUTPUT}")"
+            printf '%s\n' "${RES}"
+            if [[ "${RES}" == *'"superseded": true'* ]]; then
+              echo "::notice::Skipping superseded main TestFlight job for ${AFTER_SHA}; a newer native-iOS commit is already on refs/heads/main."
+            fi
+          else
+            echo "superseded=false" >> "${GITHUB_OUTPUT}"
+          fi
+
       - name: Check App Store Connect signing secrets
+        if: steps.supersede.outputs.superseded != 'true'
         id: secrets_check
         env:
           DEVELOPMENT_TEAM: ${{ secrets.APPLE_DEVELOPMENT_TEAM }}
@@ -250,71 +561,177 @@ jobs:
             echo "configured=false" >> "${GITHUB_OUTPUT}"
           fi
 
-      - name: Checkout repository
-        if: steps.secrets_check.outputs.configured == 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
       - name: Select and verify Xcode 27+ (iOS 27+ SDK)
-        if: steps.secrets_check.outputs.configured == 'true'
+        if: steps.supersede.outputs.superseded != 'true'
         run: |
           set -euo pipefail
           ./mobile/ios/scripts/select_xcode.sh --xcode-select --github-env "${GITHUB_ENV}"
 
-      - name: Setup Node.js
-        if: steps.secrets_check.outputs.configured == 'true'
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: '22'
-
-      - name: Install pinned TypeScript compiler outside workspace
-        if: steps.secrets_check.outputs.configured == 'true'
-        run: |
-          set -euo pipefail
-          mkdir -p "${RUNNER_TEMP}/tsc"
-          npm --prefix "${RUNNER_TEMP}/tsc" install --no-save --no-audit --no-fund typescript@6.0.3
-
-      - name: Setup Rust stable toolchain (iOS device target)
-        if: steps.secrets_check.outputs.configured == 'true'
+      - name: Setup Rust stable toolchain (iOS Simulator & device targets)
+        if: steps.supersede.outputs.superseded != 'true'
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          targets: aarch64-apple-ios
+          targets: aarch64-apple-ios-sim, aarch64-apple-ios
 
-      - name: Cache embedded mobile Rust dependencies
-        if: steps.secrets_check.outputs.configured == 'true'
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: mobile/rust -> target
-          cache-on-failure: true
-
-      - name: Build frontend, sync Zone A & pack verified UI + demo.sqlite
-        if: steps.secrets_check.outputs.configured == 'true'
-        env:
-          IMP_UI_BUNDLE_ED25519_PRIVATE_KEY: ${{ secrets.IMP_UI_BUNDLE_ED25519_PRIVATE_KEY }}
-          IMP_UI_BUNDLE_PUBLIC_KEY_HEX: ${{ vars.IMP_UI_BUNDLE_PUBLIC_KEY_HEX }}
-          IMP_UI_BUNDLE_KEY_ID: ${{ vars.IMP_UI_BUNDLE_KEY_ID }}
+      - name: Compute Xcode & Rust cache keys
+        if: steps.supersede.outputs.superseded != 'true'
+        id: cache_keys
         run: |
           set -euo pipefail
-          set +x
-          export TSC_BIN="${RUNNER_TEMP}/tsc/node_modules/.bin/tsc"
-          export IMP_SYNC_DEMO_STORE=1
-          if [[ -n "${IMP_UI_BUNDLE_PUBLIC_KEY_HEX}" ]]; then
-            # Fail closed before archiving if the pinned OTA verifying key is set
-            # without its matching Ed25519 signing seed.
-            export IMP_REQUIRE_BUNDLE_SIGNATURE=1
-          fi
-          if [[ -n "${IMP_UI_BUNDLE_ED25519_PRIVATE_KEY}" && -z "${IMP_UI_BUNDLE_PUBLIC_KEY_HEX}" ]]; then
-            echo "error: IMP_UI_BUNDLE_ED25519_PRIVATE_KEY is set without vars.IMP_UI_BUNDLE_PUBLIC_KEY_HEX; pin the matching 64-hex public key before archiving." >&2
+          export PYTHONDONTWRITEBYTECODE=1
+          IOS_DEPS_KEY="$(python3 ./mobile/scripts/release_meta.py rust-cache-key --root . --scope ios-lib-deps)"
+          RUSTC_HASH="$(rustc -vV | awk '/^commit-hash:/ {print substr($2, 1, 12)}')"
+          XCODE_BUILD="$(xcodebuild -version | awk '/^Build version / {print $3}')"
+          {
+            printf 'ios_deps_key=%s\n' "${IOS_DEPS_KEY}"
+            printf 'rustc_hash=%s\n' "${RUSTC_HASH}"
+            printf 'xcode_build=%s\n' "${XCODE_BUILD}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Restore third-party iOS Rust dependencies cache
+        if: steps.supersede.outputs.superseded != 'true'
+        id: rust_cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            mobile/rust/Cargo.lock
+            mobile/rust/target
+          key: v1-ios-rust-deps-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache_keys.outputs.rustc_hash }}-${{ steps.cache_keys.outputs.ios_deps_key }}-${{ steps.secrets_check.outputs.configured == 'true' && 'all' || 'sim' }}
+          restore-keys: |
+            v1-ios-rust-deps-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache_keys.outputs.rustc_hash }}-${{ steps.cache_keys.outputs.ios_deps_key }}-
+            v1-ios-rust-deps-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache_keys.outputs.rustc_hash }}-
+
+      - name: Cache Xcode DerivedData module cache & SwiftPM
+        if: steps.supersede.outputs.superseded != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/Library/Developer/Xcode/DerivedData/ModuleCache.noindex
+            ~/Library/Developer/Xcode/DerivedData/SDKStatCaches.noindex
+            ${{ runner.temp }}/DerivedData/ModuleCache.noindex
+            ${{ runner.temp }}/DerivedData/SDKStatCaches.noindex
+            ~/Library/Caches/org.swift.swiftpm
+            ${{ runner.temp }}/swiftpm-build/arm64-apple-macosx/debug/ModuleCache
+            ${{ runner.temp }}/swiftpm-build/checkouts
+            ${{ runner.temp }}/swiftpm-build/repositories
+            ${{ runner.temp }}/swiftpm-build/manifests
+          key: v1-ios-xcode-${{ steps.cache_keys.outputs.xcode_build }}-${{ hashFiles('mobile/ios/Impromptu.xcodeproj/project.pbxproj', 'mobile/ios/Package.swift') }}-${{ steps.secrets_check.outputs.configured == 'true' && 'all' || 'sim' }}
+          restore-keys: |
+            v1-ios-xcode-${{ steps.cache_keys.outputs.xcode_build }}-${{ hashFiles('mobile/ios/Impromptu.xcodeproj/project.pbxproj', 'mobile/ios/Package.swift') }}-
+            v1-ios-xcode-${{ steps.cache_keys.outputs.xcode_build }}-
+
+      - name: Download verified iOS web & demo bundle artifact
+        if: steps.supersede.outputs.superseded != 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ios-bundle
+          path: ${{ runner.temp }}
+
+      - name: Verify and unpack iOS web & demo bundle
+        if: steps.supersede.outputs.superseded != 'true'
+        env:
+          EXPECTED_SHA256: ${{ needs.build-and-test.outputs.bundle_sha256 }}
+        run: |
+          set -euo pipefail
+          TAR_PATH="${RUNNER_TEMP}/ios-bundle.tar.gz"
+          ACTUAL_SHA256="$(shasum -a 256 "${TAR_PATH}" | awk '{print $1}')"
+          if [[ -z "${EXPECTED_SHA256}" || "${ACTUAL_SHA256}" != "${EXPECTED_SHA256}" ]]; then
+            echo "error: ios-bundle.tar.gz SHA-256 mismatch (got ${ACTUAL_SHA256}, expected ${EXPECTED_SHA256})." >&2
             exit 1
           fi
-          ./mobile/ios/scripts/sync_web_phase.sh --sync-only --force-build
+          rm -rf mobile/www mobile/bundle
+          tar -xzf "${TAR_PATH}"
+          test -s mobile/www/index.html
           test -s mobile/bundle/demo.sqlite
           test -s mobile/bundle/ui-bundle/ui-bundle-manifest.json
           test -s mobile/bundle/ui-bundle/ui/dist/asset_manifest.json
 
+      - name: Validate plists, entitlements & macOS toolchain tests
+        if: steps.supersede.outputs.superseded != 'true'
+        run: |
+          set -euo pipefail
+          plutil -lint \
+            mobile/ios/Info.plist \
+            mobile/ios/LiveActivity/Info.plist \
+            mobile/ios/LiveActivity/ImpromptuLiveActivity.entitlements \
+            mobile/ios/NotificationService/Info.plist \
+            mobile/ios/NotificationService/ImpromptuNotificationService.entitlements \
+            mobile/ios/Share/Info.plist \
+            mobile/ios/Share/ImpromptuShare.entitlements \
+            mobile/ios/PrivacyInfo.xcprivacy \
+            mobile/ios/Impromptu.entitlements \
+            mobile/ios/ExportOptions.plist \
+            mobile/ios/Impromptu.xcodeproj/project.pbxproj
+          ./mobile/tests/ios_toolchain_test.sh
+
+      - name: Run ImpromptuIOSCore Swift package tests
+        if: steps.supersede.outputs.superseded != 'true'
+        run: |
+          set -euo pipefail
+          swift test --package-path mobile/ios --scratch-path "${RUNNER_TEMP}/swiftpm-build"
+
+      - name: Build unsigned iOS Simulator app
+        if: steps.supersede.outputs.superseded != 'true'
+        run: |
+          set -euo pipefail
+          xcodebuild build \
+            -project mobile/ios/Impromptu.xcodeproj \
+            -scheme Impromptu \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "${RUNNER_TEMP}/DerivedData" \
+            MODULE_CACHE_DIR="${HOME}/Library/Developer/Xcode/DerivedData/ModuleCache.noindex" \
+            ARCHS=arm64 \
+            CARGO_PROFILE_DEV_DEBUG=0 \
+            IMP_SKIP_WEB_SYNC=1 \
+            IMP_SKIP_BUNDLE_SYNC=1 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO
+          APP_BUNDLE="${RUNNER_TEMP}/DerivedData/Build/Products/Debug-iphonesimulator/Impromptu.app"
+          test -s "${APP_BUNDLE}/www/index.html"
+          test -s "${APP_BUNDLE}/ui-bundle/ui-bundle-manifest.json"
+          test -s "${APP_BUNDLE}/ui-bundle/ui/dist/asset_manifest.json"
+          test -s "${APP_BUNDLE}/demo.sqlite"
+          test -d "${APP_BUNDLE}/PlugIns/ImpromptuLiveActivityExtension.appex"
+          test -s "${APP_BUNDLE}/PlugIns/ImpromptuLiveActivityExtension.appex/Info.plist"
+          test -s "${APP_BUNDLE}/PlugIns/ImpromptuLiveActivityExtension.appex/PrivacyInfo.xcprivacy"
+          test -d "${APP_BUNDLE}/PlugIns/ImpromptuNotificationService.appex"
+          test -s "${APP_BUNDLE}/PlugIns/ImpromptuNotificationService.appex/Info.plist"
+          test -s "${APP_BUNDLE}/PlugIns/ImpromptuNotificationService.appex/PrivacyInfo.xcprivacy"
+          test -d "${APP_BUNDLE}/PlugIns/ImpromptuShare.appex"
+          test -s "${APP_BUNDLE}/PlugIns/ImpromptuShare.appex/Info.plist"
+          test -s "${APP_BUNDLE}/PlugIns/ImpromptuShare.appex/PrivacyInfo.xcprivacy"
+
+      - name: Re-check supersede before starting TestFlight archive & upload
+        if: steps.supersede.outputs.superseded != 'true' && steps.secrets_check.outputs.configured == 'true'
+        id: pre_archive_supersede
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RAW_REF: ${{ github.ref }}
+          AFTER_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          export PYTHONDONTWRITEBYTECODE=1
+          if [[ "${EVENT_NAME}" == "push" && "${RAW_REF}" == "refs/heads/main" ]]; then
+            RES="$(python3 ./mobile/scripts/release_meta.py check-superseded \
+              --root . \
+              --sha "${AFTER_SHA}" \
+              --ref refs/heads/main \
+              --github-output "${GITHUB_OUTPUT}")"
+            printf '%s\n' "${RES}"
+            if [[ "${RES}" == *'"superseded": true'* ]]; then
+              echo "::notice::Skipping superseded TestFlight archive for ${AFTER_SHA} before upload; a newer native-iOS commit is already on refs/heads/main."
+            fi
+          else
+            echo "superseded=false" >> "${GITHUB_OUTPUT}"
+          fi
+
       - name: Archive and upload to TestFlight
-        if: steps.secrets_check.outputs.configured == 'true'
+        if: steps.supersede.outputs.superseded != 'true' && steps.secrets_check.outputs.configured == 'true' && steps.pre_archive_supersede.outputs.superseded != 'true'
         env:
           DEVELOPMENT_TEAM: ${{ secrets.APPLE_DEVELOPMENT_TEAM }}
           ASC_API_KEY_ID: ${{ secrets.ASC_API_KEY_ID }}
@@ -324,31 +741,87 @@ jobs:
           IMP_BUNDLE_IDENTIFIER: ${{ vars.IMP_IOS_BUNDLE_IDENTIFIER }}
           IMP_UI_BUNDLE_MANIFEST_URL: ${{ vars.IMP_UI_BUNDLE_MANIFEST_URL }}
           IMP_UI_BUNDLE_PUBLIC_KEY_HEX: ${{ vars.IMP_UI_BUNDLE_PUBLIC_KEY_HEX }}
+          EXPECTED_MARKETING_VERSION: ${{ needs.build-and-test.outputs.marketing_version }}
+          BUNDLE_SIGNED: ${{ needs.build-and-test.outputs.bundle_signed }}
+          BUNDLE_PUBLIC_KEY_HEX: ${{ needs.build-and-test.outputs.bundle_public_key_hex }}
           RAW_REF: ${{ github.ref }}
           RAW_MARKETING_VERSION: ${{ inputs.marketing_version }}
           CURRENT_PROJECT_VERSION: ${{ github.run_number }}
         run: |
           set -euo pipefail
           set +x
+          export PYTHONDONTWRITEBYTECODE=1
           VERSION="${RAW_MARKETING_VERSION}"
           if [[ -z "${VERSION}" && "${RAW_REF}" == refs/tags/mobile-v* ]]; then
             TAG_VER="${RAW_REF#refs/tags/mobile-v}"
             VERSION="${TAG_VER%%-*}"
           fi
           if [[ -z "${VERSION}" ]]; then
-            VERSION="$(PYTHONDONTWRITEBYTECODE=1 python3 ./mobile/scripts/release_meta.py read-version --root . --source ios)"
+            VERSION="$(python3 ./mobile/scripts/release_meta.py read-version --root . --source ios)"
           fi
-          # Verify bundled UI manifest integrity, SHA-256 parity, and min_app_version <= archive MARKETING_VERSION
-          # (the in-IPA bundle is Apple code-signed; IMP_UI_BUNDLE_PUBLIC_KEY_HEX pins remote release-feed OTA manifests).
-          cargo run --manifest-path mobile/rust/Cargo.toml --target-dir mobile/rust/target \
-            --features demo --bin imp-mobile-demo -- verify-bundle \
-            --dir mobile/bundle/ui-bundle \
-            --app-version "${VERSION}" >/dev/null
-          if [[ -n "${IMP_UI_BUNDLE_PUBLIC_KEY_HEX}" && ! "${IMP_UI_BUNDLE_PUBLIC_KEY_HEX}" =~ ^[0-9a-fA-F]{64}$ ]]; then
-            echo "error: IMP_UI_BUNDLE_PUBLIC_KEY_HEX must be 64 hex characters (32-byte Ed25519 public key)." >&2
+          if [[ "${VERSION}" != "${EXPECTED_MARKETING_VERSION}" ]]; then
+            echo "error: archive MARKETING_VERSION (${VERSION}) != verified bundle version (${EXPECTED_MARKETING_VERSION})." >&2
             exit 1
           fi
+          if [[ -n "${IMP_UI_BUNDLE_PUBLIC_KEY_HEX}" ]]; then
+            if [[ ! "${IMP_UI_BUNDLE_PUBLIC_KEY_HEX}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+              echo "error: IMP_UI_BUNDLE_PUBLIC_KEY_HEX must be 64 hex characters (32-byte Ed25519 public key)." >&2
+              exit 1
+            fi
+            if [[ "${BUNDLE_SIGNED}" != "true" ]]; then
+              echo "error: IMP_UI_BUNDLE_PUBLIC_KEY_HEX is pinned, but the pre-verified bundle artifact was not Ed25519-signed." >&2
+              exit 1
+            fi
+            PINNED_LOWER="$(printf '%s' "${IMP_UI_BUNDLE_PUBLIC_KEY_HEX}" | tr '[:upper:]' '[:lower:]')"
+            if [[ "${PINNED_LOWER}" != "${BUNDLE_PUBLIC_KEY_HEX}" ]]; then
+              echo "error: IMP_UI_BUNDLE_PUBLIC_KEY_HEX (${PINNED_LOWER}) != key verified in build-and-test (${BUNDLE_PUBLIC_KEY_HEX})." >&2
+              exit 1
+            fi
+          elif [[ "${BUNDLE_SIGNED}" == "true" ]]; then
+            echo "error: bundle artifact was Ed25519-signed in build-and-test, but vars.IMP_UI_BUNDLE_PUBLIC_KEY_HEX is now unset." >&2
+            exit 1
+          fi
+          # Defense-in-depth parity check on the unpacked manifest (full Ed25519 +
+          # SHA-256 + allowlist verify-bundle ran in build-and-test before pinning
+          # ios-bundle.tar.gz's SHA-256).
+          python3 - "${VERSION}" "${BUNDLE_SIGNED}" <<'PY'
+          import importlib.util, json, pathlib, re, sys
+          spec = importlib.util.spec_from_file_location("_rm", "mobile/scripts/release_meta.py")
+          assert spec and spec.loader
+          rm = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(rm)
+          m = json.loads(pathlib.Path("mobile/bundle/ui-bundle/ui-bundle-manifest.json").read_text(encoding="utf-8"))
+          if rm.parse_semver(str(m["min_app_version"]), "min_app_version") > rm.parse_semver(sys.argv[1], "app_version"):
+              raise SystemExit(f"error: bundled min_app_version ({m['min_app_version']}) > MARKETING_VERSION ({sys.argv[1]})")
+          if sys.argv[2] == "true" and not re.fullmatch(r"[0-9a-fA-F]{128}", str(m.get("signature", ""))):
+              raise SystemExit("error: expected 128-hex Ed25519 signature in bundled ui-bundle-manifest.json")
+          PY
           export MARKETING_VERSION="${VERSION}"
           ./mobile/ios/scripts/archive_testflight.sh \
             --skip-web-sync \
             --output-dir "${RUNNER_TEMP}/ios-release"
+
+      - name: Prune first-party Rust artifacts before cache save
+        if: steps.supersede.outputs.superseded != 'true' && steps.pre_archive_supersede.outputs.superseded != 'true' && steps.rust_cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          if [[ -d mobile/rust/target ]]; then
+            find mobile/rust/target -maxdepth 5 \
+              \( -name '*impromptu_*' -o -name '*impromptu-*' -o -name '*agent_test_common*' \
+                 -o -name 'imp-mobile-demo*' -o -name 'imp_mobile_demo*' -o -name 'mobile_demo_test*' -o -name 'mobile_fallback_test*' \) \
+              -prune -exec rm -rf {} +
+            rm -rf mobile/rust/target/*/incremental mobile/rust/target/*/*/incremental
+          fi
+
+      - name: Save third-party iOS Rust dependencies cache
+        # Skip saving when pre_archive_supersede skipped the device archive so a
+        # simulator-only target/ is never stored under the `-all` cache key.
+        if: steps.supersede.outputs.superseded != 'true' && steps.pre_archive_supersede.outputs.superseded != 'true' && steps.rust_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            mobile/rust/Cargo.lock
+            mobile/rust/target
+          key: ${{ steps.rust_cache.outputs.cache-primary-key }}

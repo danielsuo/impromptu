@@ -271,41 +271,74 @@ det="$("${PYTHON_BIN}" "${RELEASE_META}" detect-changes --root "${STAMP_DIR}" --
 assert_eq "detect substantive Signing.xcconfig edit" "ios" "$(json_get "${det}" mobile_targets)"
 git -C "${STAMP_DIR}" reset -q --hard "${c3}"
 
-# Path matrix: mobile_targets | ui_bundle_touched | ios_delivery.
+# Path matrix: rel | ui_bundle_touched | ios_delivery | mobile_targets.
 prev="${c3}"
 for case_spec in \
   "imp/src/lib.rs|false|none|" \
+  "packages/agents/src/lib.rs|false|none|" \
+  "packages/agents/ui/index.ts|true|ui-only|" \
+  "downstream/scripts/tool.sh|false|none|" \
+  "docs/guide.md|false|none|" \
   "core/src/rpc.rs|true|native-ios|ios" \
+  "core/Cargo.toml|true|native-ios|ios" \
+  "core/src/bin/tool.rs|false|none|" \
+  "core/BUILD|false|none|" \
   "core/tests/pkg_test.rs|false|none|" \
   "packages/insights/src/lib.rs|true|native-ios|ios" \
+  "packages/insights/Cargo.toml|true|native-ios|ios" \
+  "packages/insights/package.toml|false|none|" \
+  "packages/insights/agent/insights/plugin.toml|false|none|" \
+  "packages/insights/src/bin/insights.rs|false|none|" \
+  "packages/insights/BUILD|false|none|" \
+  "packages/insights/ui/index.ts|true|ui-only|" \
+  "packages/insights/assets/icon.svg|true|ui-only|" \
   "packages/feed/src/lib.rs|false|none|" \
   "packages/store/src/lib.rs|true|native-ios|ios" \
+  "packages/store/Cargo.toml|true|native-ios|ios" \
+  "packages/store/plugin.toml|true|native-ios|ios" \
+  "packages/store/src/bin/impromptu_store.rs|false|none|" \
+  "packages/store/package.toml|false|none|" \
+  "packages/store/BUILD|false|none|" \
   "packages/store/ui/dist/index.js|true|ui-only|" \
-  "store/src/lib.rs|true|native-ios|ios" \
+  "store/src/lib.rs|false|none|" \
   "packages/workbench/ui/topbar.ts|true|ui-only|" \
   "packages/workbench/plugin.toml|true|ui-only|" \
   "packages/workbench/ui/topbar.test.ts|false|none|" \
   "ui/src/server.rs|true|native-ios|ios" \
+  "ui/src/bin/imp_ui.rs|false|none|" \
+  "ui/src/device_auth_test.rs|false|none|" \
   "ui/Cargo.toml|true|native-ios|ios" \
+  "ui/BUILD|false|none|" \
+  "ui/SPEC.md|false|none|" \
   "ui/embedded_assets/src/lib.rs|true|native-ios|ios" \
+  "ui/embedded_assets/src/plugins/mod.rs|true|native-ios|ios" \
+  "ui/embedded_assets/Cargo.toml|true|native-ios|ios" \
+  "ui/embedded_assets/src/plugins/swarm.rs|true|ui-only|" \
   "ui/shell/main.ts|true|ui-only|" \
   "ui/tools/build_ui.mjs|true|ui-only|" \
   "ui/index.html|true|ui-only|" \
   "ui/theme.css|true|ui-only|" \
   "ui/tests/invariants.test.ts|false|none|" \
   "mobile/README.md|false|none|" \
+  "mobile/ios/README.md|false|none|" \
+  "mobile/rust/BUILD|false|none|" \
+  "mobile/scripts/BUILD|false|none|" \
+  "mobile/scripts/sync_theme_test.py|false|none|" \
   "mobile/tests/zone_a.test.ts|false|none|" \
   "mobile/tests/ota_bundle_publish_test.sh|false|none|" \
   ".github/workflows/ui-bundle.yml|true|ui-only|" \
   "mobile/ios/App/Main.swift|true|native-ios|ios" \
+  "mobile/ios/Tests/ImpromptuIOSCoreTests/SampleTests.swift|true|native-ios|ios" \
   ".github/workflows/ios.yml|true|native-ios|ios" \
   "mobile/android/app/Main.kt|false|none|android" \
+  "mobile/scripts/build_android.sh|false|none|android" \
   ".github/workflows/android.yml|false|none|android" \
   "mobile/src/app.ts|true|native-ios|android,ios" \
   "mobile/rust/src/lib.rs|true|native-ios|android,ios" \
+  "mobile/rust/tests/mobile_demo_test.rs|true|native-ios|android,ios" \
   "mobile/scripts/sync_web.sh|true|native-ios|android,ios" \
   "mobile/scripts/sync_bundle.sh|true|native-ios|android,ios" \
-  "mobile/scripts/publish_ota_bundle.sh|true|native-ios|android,ios" \
+  "mobile/scripts/publish_ota_bundle.sh|true|ui-only|" \
   "mobile/scripts/sync_theme.py|true|native-ios|android,ios" \
   "mobile/tsconfig.json|true|native-ios|android,ios" \
   "ui/theme/theme.ts|true|ui-only|android" \
@@ -322,6 +355,14 @@ for case_spec in \
   assert_eq "detect path ${rel} mobile_targets" "${want}" "$(json_get "${det}" mobile_targets)"
   assert_eq "detect path ${rel} ui_bundle_touched" "${want_ui}" "$(json_get "${det}" ui_bundle_touched)"
   assert_eq "detect path ${rel} ios_delivery" "${want_delivery}" "$(json_get "${det}" ios_delivery)"
+  case "${rel}" in
+    ".github/workflows/ui-bundle.yml"|"mobile/scripts/publish_ota_bundle.sh"|"mobile/ios/App/Main.swift")
+      assert_eq "detect path ${rel} ota_contract_touched" "true" "$(json_get "${det}" ota_contract_touched)"
+      ;;
+    "ui/components/button.ts"|"packages/workbench/ui/topbar.ts"|"packages/insights/ui/index.ts")
+      assert_eq "detect path ${rel} ota_contract_touched" "false" "$(json_get "${det}" ota_contract_touched)"
+      ;;
+  esac
   prev="${cur}"
 done
 
@@ -723,7 +764,54 @@ for path, build_job, rel_job, touched in specs:
         assert "aarch64-apple-ios" in raw_text, "ios.yml must install device Rust target"
         assert "IMP_UI_BUNDLE_MANIFEST_URL" in raw_text
         assert "IMP_UI_BUNDLE_PUBLIC_KEY_HEX" in raw_text
+        assert "IMP_REQUIRE_BUNDLE_SIGNATURE=1" in raw_text
+        assert "verify-bundle" in raw_text
         assert "demo.sqlite" in raw_text and "ui-bundle-manifest.json" in raw_text
+        # Single-build pipeline: build frontend/Zone A/ui-bundle/demo.sqlite ONCE
+        # on Linux and never re-install Node/tsc or run --force-build on xcode-27.
+        assert raw_text.count("sync_web_phase.sh --sync-only --force-build") == 1
+        assert raw_text.count("actions/setup-node@") == 1
+        assert "Swatinem/rust-cache" not in raw_text, "use version-normalized actions/cache"
+        assert "store/**" not in triggers["pull_request"]["paths"]
+        assert jobs["build-and-test"]["runs-on"] == "ubuntu-24.04"
+        assert jobs["build-and-test"]["env"]["CARGO_PROFILE_DEV_DEBUG"] == "0"
+        assert jobs["simulator-check"]["runs-on"] == "xcode-27"
+        assert jobs["testflight"]["runs-on"] == "xcode-27"
+        assert "startsWith(github.ref, 'refs/tags/mobile-v')" in jobs["testflight"]["if"]
+        assert "github.event_name == 'workflow_dispatch' && inputs.upload_testflight" in jobs["testflight"]["if"]
+        assert "pull_request" not in jobs["testflight"]["if"]
+        assert "needs.build-and-test.outputs.superseded != 'true'" in jobs["testflight"]["if"]
+        sim_dump = yaml.safe_dump(jobs["simulator-check"])
+        assert "secrets." not in sim_dump and "archive_testflight.sh" not in sim_dump
+        assert "setup-node" not in sim_dump and "--force-build" not in sim_dump
+        tf_dump = yaml.safe_dump(jobs["testflight"])
+        assert "setup-node" not in tf_dump and "--force-build" not in tf_dump
+        assert "bundle_sha256" in tf_dump and "bundle_public_key_hex" in tf_dump
+        assert "github.run_attempt" not in raw_text, "artifact name must survive partial job re-runs"
+        tf_runs = [s.get("run", "") for s in jobs["testflight"]["steps"]]
+        swift_idx = next(i for i, r in enumerate(tf_runs) if "swift test " in r)
+        sim_idx = next(i for i, r in enumerate(tf_runs) if "xcodebuild build " in r)
+        arch_idx = next(i for i, r in enumerate(tf_runs) if "archive_testflight.sh" in r)
+        assert swift_idx < sim_idx < arch_idx, (swift_idx, sim_idx, arch_idx)
+        for jn in ("simulator-check", "testflight"):
+            xb = next(s["run"] for s in jobs[jn]["steps"] if "xcodebuild build " in s.get("run", ""))
+            assert "IMP_SKIP_BUNDLE_SYNC=1" in xb and "ARCHS=arm64" in xb, jn
+        save_step = next(
+            s for s in jobs["testflight"]["steps"]
+            if s.get("uses", "").startswith("actions/cache/save@")
+        )
+        assert "pre_archive_supersede.outputs.superseded != 'true'" in save_step["if"]
+        for needle in (
+            "v1-tsc-6.0.3-",
+            "v1-mobile-rust-deps-",
+            "v1-ios-rust-deps-",
+            "v1-ios-xcode-",
+            "ModuleCache.noindex",
+            "swiftpm-build",
+            "check-superseded",
+            "github.event_name != 'pull_request' && secrets.IMP_UI_BUNDLE_ED25519_PRIVATE_KEY",
+        ):
+            assert needle in raw_text, f"ios.yml missing {needle}"
     elif rel_job == "deploy-pages":
         # Single-origin GitHub Pages only (never GitHub Releases 302 redirects).
         assert "releases/download" not in raw_text and "gh release upload" not in raw_text
@@ -733,6 +821,29 @@ for path, build_job, rel_job, touched in specs:
         assert "--max-redirs 0" in raw_text
         assert "variable IMP_UI_BUNDLE_PUBLIC_KEY_HEX is missing" in raw_text
         assert "secret IMP_UI_BUNDLE_ED25519_PRIVATE_KEY is missing" in raw_text
+        assert "Swatinem/rust-cache" not in raw_text, "use version-normalized actions/cache"
+        assert jobs["build-and-verify"]["env"]["CARGO_PROFILE_DEV_DEBUG"] == "0"
+        assert "ota_contract_touched" in jobs["changes"]["outputs"]
+        bv_steps = jobs["build-and-verify"]["steps"]
+        demo_cache = next(s for s in bv_steps if s.get("id") == "demo_bin_cache")
+        assert demo_cache["uses"].startswith("actions/cache@")
+        assert "restore-keys" not in demo_cache["with"], "demo_bin_cache must be exact-key only"
+        for s in bv_steps:
+            if (
+                s.get("uses", "").startswith("dtolnay/rust-toolchain@")
+                or s.get("id") in ("rustc_key", "rust_cache")
+                or "cargo build" in s.get("run", "")
+            ):
+                assert "steps.demo_bin_cache.outputs.cache-hit != 'true'" in s.get("if", ""), s.get("name")
+        for needle in (
+            "v1-tsc-6.0.3-",
+            "v1-mobile-rust-deps-",
+            "v1-imp-mobile-demo-",
+            "build_frontend.sh --no-check",
+            "--skip-store",
+            "github.event_name != 'pull_request' && secrets.IMP_UI_BUNDLE_ED25519_PRIVATE_KEY",
+        ):
+            assert needle in raw_text, f"ui-bundle.yml missing {needle}"
     else:
         assert "has_gradlew == 'true'" in jobs[rel_job]["if"]
 PY
@@ -934,6 +1045,189 @@ for bad in ("0.0.1000000000", "123456.123456.12345", " 0.1.1"):
     assert res.returncode != 0, f"expected failure for {bad!r}"
 PY
 pass "stamp-export --version: unified jump, zero-diff noop, minor preserve, rollback/equal reject, mobile bounds"
+
+# check-superseded: fail-open coalescing on main (including shallow --depth=1 fetch).
+"${PYTHON_BIN}" - "${RELEASE_META}" "${WORK_DIR}/superseded" <<'PY'
+import json, pathlib, subprocess, sys
+
+meta = sys.argv[1]
+base = pathlib.Path(sys.argv[2])
+repo = base / "repo"
+remote = base / "origin.git"
+repo.mkdir(parents=True)
+
+def git(cwd: pathlib.Path, *args: str) -> str:
+    return subprocess.check_output(["git", "-C", str(cwd), *args], text=True).strip()
+
+def commit(msg: str) -> str:
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", msg)
+    return git(repo, "rev-parse", "HEAD")
+
+def check(cwd: pathlib.Path, sha: str, *extra: str) -> dict[str, object]:
+    proc = subprocess.run(
+        [sys.executable, meta, "check-superseded", "--root", str(cwd), "--sha", sha, *extra],
+        text=True,
+        capture_output=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    return json.loads(proc.stdout)
+
+git(repo, "init", "-q", "-b", "main")
+git(repo, "config", "user.name", "Test")
+git(repo, "config", "user.email", "test@example.com")
+(repo / "Cargo.toml").write_text('[workspace.package]\nversion = "0.0.1"\n', encoding="utf-8")
+(repo / "mobile/ios/Config").mkdir(parents=True)
+(repo / "mobile/ios/Config/Signing.xcconfig").write_text("MARKETING_VERSION = 0.0.1\n", encoding="utf-8")
+(repo / "mobile/ios/App").mkdir(parents=True)
+(repo / "mobile/ios/App/Main.swift").write_text("let v = 1\n", encoding="utf-8")
+c0 = commit("native 1")
+
+r = check(repo, c0, "--no-fetch", "--ref", c0)
+assert r["superseded"] is False and r["reason"] == "at-head", r
+
+# Newer non-mobile + lockstep version bump does NOT supersede.
+(repo / "Cargo.toml").write_text('[workspace.package]\nversion = "0.0.2"\n', encoding="utf-8")
+(repo / "mobile/ios/Config/Signing.xcconfig").write_text("MARKETING_VERSION = 0.0.2\n", encoding="utf-8")
+(repo / "imp/src").mkdir(parents=True)
+(repo / "imp/src/lib.rs").write_text("pub fn x() {}\n", encoding="utf-8")
+c_imp = commit("imp only")
+r = check(repo, c0, "--no-fetch", "--ref", c_imp)
+assert r["superseded"] is False and r["reason"] == "no-newer-ios-change", r
+
+# Newer ui-only + packages/insights/package.toml do NOT supersede.
+(repo / "ui/components").mkdir(parents=True)
+(repo / "ui/components/button.ts").write_text("export const b = 1;\n", encoding="utf-8")
+(repo / "packages/insights").mkdir(parents=True)
+(repo / "packages/insights/package.toml").write_text('name = "insights"\n', encoding="utf-8")
+c_ui = commit("ui + insights metadata")
+r = check(repo, c0, "--no-fetch", "--ref", c_ui)
+assert r["superseded"] is False and r["reason"] == "no-newer-ios-change", r
+
+# Seed bare remote + shallow --depth=1 clone at c_ui before pushing native 2.
+subprocess.check_call(["git", "init", "-q", "--bare", str(remote)])
+git(repo, "remote", "add", "origin", remote.as_uri())
+git(repo, "push", "-q", "origin", "main")
+shallow = base / "shallow"
+subprocess.check_call(["git", "clone", "-q", "--depth=1", "--branch", "main", remote.as_uri(), str(shallow)])
+
+# Newer native-iOS commit DOES supersede (and writes --github-output).
+(repo / "mobile/ios/App/Main.swift").write_text("let v = 2\n", encoding="utf-8")
+c_ios2 = commit("native 2")
+gh_out = base / "sup.out"
+r = check(repo, c0, "--no-fetch", "--ref", c_ios2, "--github-output", str(gh_out))
+assert r["superseded"] is True and r["reason"] == "newer-ios-commit" and r["matched_ios_count"] == 1, r
+out_txt = gh_out.read_text(encoding="utf-8")
+assert "superseded=true\n" in out_txt and f"head_sha={c_ios2}\n" in out_txt, out_txt
+
+# Shallow clone fetches origin refs/heads/main and detects superseding commit.
+git(repo, "push", "-q", "origin", "main")
+r = check(shallow, c_ui, "--ref", "refs/heads/main")
+assert r["superseded"] is True and r["reason"] == "newer-ios-commit", r
+
+# Missing remote fails open.
+r = check(shallow, c_ui, "--remote", "nonexistent", "--ref", "refs/heads/main")
+assert r["superseded"] is False and r["reason"] == "fetch-failed", r
+
+# Reverted native-iOS change does NOT supersede.
+(repo / "mobile/ios/App/Main.swift").write_text("let v = 1\n", encoding="utf-8")
+c_rev = commit("revert native 2")
+r = check(repo, c0, "--no-fetch", "--ref", c_rev)
+assert r["superseded"] is False and r["reason"] == "no-newer-ios-change", r
+
+# Skip-CI markers fail open so a skipped push never drops the prior native build.
+for idx, marker in enumerate(("[skip ci]", "skip-checks: true")):
+    git(repo, "reset", "-q", "--hard", c_ui)
+    (repo / "mobile/ios/App/Main.swift").write_text(f"let v = {10 + idx}\n", encoding="utf-8")
+    c_skip = commit(f"native skip {marker}")
+    r = check(repo, c_ui, "--no-fetch", "--ref", c_skip)
+    assert r["superseded"] is False and r["reason"] == "skip-ci-in-range", (marker, r)
+
+# Non-ancestor (force-push / orphan) fails open.
+tree = git(repo, "write-tree")
+orphan = git(repo, "commit-tree", tree, "-m", "orphan native")
+r = check(repo, c_ui, "--no-fetch", "--ref", orphan)
+assert r["superseded"] is False and r["reason"] == "not-ancestor", r
+PY
+pass "check-superseded: at-head, non-mobile/ui-only, native-ios, shallow fetch, revert, skip-ci, non-ancestor, fetch-failed"
+
+# rust-cache-key: version-normalized scoping + bundle.rs self-containment guard.
+"${PYTHON_BIN}" - "${RELEASE_META}" "${WORK_DIR}/cache_key" "${REPO_ROOT}" <<'PY'
+import pathlib, re, subprocess, sys
+
+meta = sys.argv[1]
+fx = pathlib.Path(sys.argv[2])
+live_root = pathlib.Path(sys.argv[3])
+scopes = ("ios-lib-deps", "deps", "bundle-tool", "demo-tool")
+hex64 = re.compile(r"^[0-9a-f]{64}$")
+
+def keys(root: pathlib.Path) -> dict[str, str]:
+    out = {}
+    for sc in scopes:
+        val = subprocess.check_output(
+            [sys.executable, meta, "rust-cache-key", "--root", str(root), "--scope", sc],
+            text=True,
+        ).strip()
+        assert hex64.fullmatch(val), (sc, val)
+        out[sc] = val
+    return out
+
+def write(rel: str, content: str) -> None:
+    p = fx / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(content, encoding="utf-8")
+
+write("Cargo.toml", '[workspace.package]\nversion = "0.0.10"\n')
+write("mobile/rust/Cargo.toml", '[workspace.package]\nversion = "0.0.10"\n[dependencies]\nsha2 = "0.10"\n')
+write("core/Cargo.toml", '[package]\nname = "impromptu_core"\n')
+write("core/src/lib.rs", "pub fn c() {}\n")
+write("mobile/rust/src/bundle.rs", "pub fn verify() {}\n")
+write("mobile/rust/src/lib.rs", "pub mod bundle;\n")
+write("mobile/rust/src/bin/imp_mobile_demo.rs", "fn main() {}\n")
+write("packages/agents/Cargo.toml", '[package]\nname = "impromptu_agents"\n')
+write("packages/agents/src/lib.rs", "pub fn a() {}\n")
+write("ui/components/button.ts", "export const b = 1;\n")
+
+k0 = keys(fx)
+assert len(set(k0.values())) == 4, k0
+
+# Lockstep version bump + pure UI edits preserve every single cache key.
+write("Cargo.toml", '[workspace.package]\nversion = "0.0.11"\n')
+write("mobile/rust/Cargo.toml", '[workspace.package]\nversion = "0.0.11"\n[dependencies]\nsha2 = "0.10"\n')
+write("ui/components/button.ts", "export const b = 2;\n")
+write("packages/workbench/ui/shell.ts", "export const s = 2;\n")
+k1 = keys(fx)
+assert k1 == k0, (k0, k1)
+
+# Package Rust source edit changes only demo-tool.
+write("packages/agents/src/lib.rs", "pub fn a() -> u8 { 2 }\n")
+k2 = keys(fx)
+assert {s for s in scopes if k2[s] != k1[s]} == {"demo-tool"}, (k1, k2)
+
+# Package Cargo.toml edit changes deps + demo-tool only.
+write("packages/agents/Cargo.toml", '[package]\nname = "impromptu_agents"\n[dependencies]\nhex = "0.4"\n')
+k3 = keys(fx)
+assert {s for s in scopes if k3[s] != k2[s]} == {"deps", "demo-tool"}, (k2, k3)
+
+# bundle.rs edit changes bundle-tool + demo-tool only.
+write("mobile/rust/src/bundle.rs", "pub fn verify() -> bool { true }\n")
+k4 = keys(fx)
+assert {s for s in scopes if k4[s] != k3[s]} == {"bundle-tool", "demo-tool"}, (k3, k4)
+
+# mobile/rust/Cargo.toml dependency edit invalidates all 4 scopes.
+write("mobile/rust/Cargo.toml", '[workspace.package]\nversion = "0.0.11"\n[dependencies]\nsha2 = "0.11"\n')
+k5 = keys(fx)
+assert {s for s in scopes if k5[s] != k4[s]} == set(scopes), (k4, k5)
+
+# Live repo keys succeed, and bundle.rs stays free of internal crate/env/include
+# deps so the bundle-tool cache key cannot silently go stale.
+live_keys = keys(live_root)
+assert len(set(live_keys.values())) == 4, live_keys
+bundle_rs = (live_root / "mobile/rust/src/bundle.rs").read_text(encoding="utf-8")
+for forbidden in ("crate::", "super::", "impromptu_", "include_str!", "include_bytes!", "env!"):
+    assert forbidden not in bundle_rs, f"mobile/rust/src/bundle.rs references {forbidden}; widen bundle-tool scope"
+PY
+pass "rust-cache-key: version-normalized across all 4 scopes + live bundle.rs isolation guard"
 
 echo "=== [mobile_release_test] ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="
 if (( FAIL_COUNT > 0 )); then

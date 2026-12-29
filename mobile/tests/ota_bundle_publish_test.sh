@@ -500,6 +500,52 @@ for rel in (
         assert rel in files, f"missing declarative spec_ref in ui-bundle: {rel}"
 PY
   pass "real-repo signed OTA site + Zone A www/** + declarative *.view.json specs + seeded demo.sqlite pass imp-mobile-demo verification"
+
+  # 5b. Fast ui-only path (--skip-frontend-build --skip-store, matching ui-bundle.yml):
+  #     must invoke ONLY bundle-tool subcommands (public-key/sign-bundle/verify-bundle),
+  #     emit zero demo.sqlite, and match the full signed manifest byte-for-byte.
+  BUNDLE_ONLY_TOOL="${WORK_DIR}/bundle-only-demo-tool.sh"
+  cat > "${BUNDLE_ONLY_TOOL}" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-}" in
+  public-key|sign-bundle|verify-bundle)
+    exec "${REAL_DEMO_TOOL}" "$@"
+    ;;
+  *)
+    echo "error: forbidden subcommand in fast ui-only OTA path: ${1:-<empty>}" >&2
+    exit 91
+    ;;
+esac
+EOF
+  chmod 0755 "${BUNDLE_ONLY_TOOL}"
+  FAST_SITE="${WORK_DIR}/fast_site"
+  FAST_BUNDLE="${WORK_DIR}/fast_bundle"
+  fast_out="$(env \
+    REAL_DEMO_TOOL="${DEMO_TOOL}" \
+    IMP_UI_BUNDLE_ED25519_PRIVATE_KEY="${SEED_A}" \
+    IMP_UI_BUNDLE_PUBLIC_KEY_HEX="${PUB_A}" \
+    IMP_UI_BUNDLE_KEY_ID="ci-dry-run" \
+    bash "${PUBLISH_OTA}" \
+      --root "${REPO_ROOT}" \
+      --site-dir "${FAST_SITE}" \
+      --bundle-out "${FAST_BUNDLE}" \
+      --demo-tool "${BUNDLE_ONLY_TOOL}" \
+      --skip-frontend-build \
+      --skip-store)"
+  assert_eq "fast ui-only OTA signed=true" "true" "$(json_get "${fast_out}" signed)"
+  assert_eq "fast ui-only OTA demo_sqlite_bytes=0" "0" "$(json_get "${fast_out}" demo_sqlite_bytes)"
+  assert_eq "fast ui-only OTA preserves Zone A count" "$(json_get "${real_out}" zone_a_files)" "$(json_get "${fast_out}" zone_a_files)"
+  if [[ -e "${FAST_BUNDLE}/demo.sqlite" || -e "${FAST_SITE}/demo.sqlite" ]]; then
+    fail "fast ui-only OTA skips demo.sqlite" "unexpected demo.sqlite created"
+  else
+    pass "fast ui-only OTA skips demo.sqlite and calls only bundle-tool subcommands"
+  fi
+  if cmp -s "${REAL_SITE}/ui-bundle/ui-bundle-manifest.json" "${FAST_SITE}/ui-bundle/ui-bundle-manifest.json"; then
+    pass "fast ui-only OTA manifest is byte-for-byte identical to full signed publish"
+  else
+    fail "fast ui-only OTA manifest is byte-for-byte identical to full signed publish" "manifests differ"
+  fi
 fi
 
 echo "=== [ota_bundle_publish_test] ${PASS_COUNT} passed, ${FAIL_COUNT} failed ==="

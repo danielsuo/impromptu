@@ -50,6 +50,7 @@ jobs:
       contents: read
     outputs:
       ui_bundle_touched: ${{ steps.detect.outputs.ui_bundle_touched }}
+      ota_contract_touched: ${{ steps.detect.outputs.ota_contract_touched }}
       ios_delivery: ${{ steps.detect.outputs.ios_delivery }}
       ota_min_app_version: ${{ steps.detect.outputs.ota_min_app_version }}
       mode: ${{ steps.detect.outputs.mode }}
@@ -98,6 +99,7 @@ jobs:
             fi
             {
               echo "ui_bundle_touched=true"
+              echo "ota_contract_touched=true"
               echo "ios_delivery=native-ios"
               printf 'ota_min_app_version=%s\n' "${TAG_MIN}"
               echo "mode=tag"
@@ -106,6 +108,7 @@ jobs:
             MIN_VER="$(python3 ./mobile/scripts/release_meta.py ota-min-version --root . --rev HEAD)"
             {
               echo "ui_bundle_touched=true"
+              echo "ota_contract_touched=true"
               printf 'ios_delivery=%s\n' "${EVENT_NAME}"
               printf 'ota_min_app_version=%s\n' "${MIN_VER}"
               printf 'mode=%s\n' "${EVENT_NAME}"
@@ -123,6 +126,9 @@ jobs:
     concurrency:
       group: ui-bundle-build-${{ github.event_name == 'pull_request' && format('pr-{0}', github.ref) || 'channel' }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
     outputs:
       should_deploy: ${{ steps.publish.outputs.should_deploy }}
       ui_version: ${{ steps.publish.outputs.ui_version }}
@@ -145,22 +151,82 @@ jobs:
         with:
           node-version: '22'
 
+      - name: Cache pinned TypeScript compiler
+        id: tsc_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/tsc
+          key: v1-tsc-6.0.3-${{ runner.os }}-${{ runner.arch }}
+
       - name: Install pinned TypeScript compiler outside workspace
+        if: steps.tsc_cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           mkdir -p "${RUNNER_TEMP}/tsc"
           npm --prefix "${RUNNER_TEMP}/tsc" install --no-save --no-audit --no-fund typescript@6.0.3
 
+      - name: Compute version-normalized imp-mobile-demo cache keys
+        id: cache_keys
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RAW_REF: ${{ github.ref }}
+          IOS_DELIVERY: ${{ needs.changes.outputs.ios_delivery }}
+          OTA_CONTRACT_TOUCHED: ${{ needs.changes.outputs.ota_contract_touched }}
+        run: |
+          set -euo pipefail
+          export PYTHONDONTWRITEBYTECODE=1
+          FAST_UI_ONLY="false"
+          TOOL_SCOPE="demo-tool"
+          if [[ "${EVENT_NAME}" == "push" && "${RAW_REF}" == "refs/heads/main" && "${IOS_DELIVERY}" == "ui-only" && "${OTA_CONTRACT_TOUCHED}" != "true" ]]; then
+            FAST_UI_ONLY="true"
+            TOOL_SCOPE="bundle-tool"
+          fi
+          TOOL_KEY="$(python3 ./mobile/scripts/release_meta.py rust-cache-key --root . --scope "${TOOL_SCOPE}")"
+          DEPS_KEY="$(python3 ./mobile/scripts/release_meta.py rust-cache-key --root . --scope deps)"
+          {
+            printf 'fast_ui_only=%s\n' "${FAST_UI_ONLY}"
+            printf 'tool_scope=%s\n' "${TOOL_SCOPE}"
+            printf 'tool_key=%s\n' "${TOOL_KEY}"
+            printf 'deps_key=%s\n' "${DEPS_KEY}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Cache prebuilt imp-mobile-demo verifier & signer
+        id: demo_bin_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          # Exact key only (no restore-keys) so a stale verifier/signer is never
+          # reused; skips Rust toolchain setup and cargo build completely on hit.
+          path: ${{ runner.temp }}/imp-mobile-demo-bin/imp-mobile-demo
+          key: v1-imp-mobile-demo-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache_keys.outputs.tool_scope }}-${{ steps.cache_keys.outputs.tool_key }}
+
       - name: Setup Rust stable toolchain
+        if: steps.demo_bin_cache.outputs.cache-hit != 'true'
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
-      - name: Cache mobile Rust build dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Record rustc commit hash
+        if: steps.demo_bin_cache.outputs.cache-hit != 'true'
+        id: rustc_key
+        run: |
+          set -euo pipefail
+          RUSTC_HASH="$(rustc -vV | awk '/^commit-hash:/ {print substr($2, 1, 12)}')"
+          printf 'rustc_hash=%s\n' "${RUSTC_HASH}" >> "${GITHUB_OUTPUT}"
+
+      - name: Cache third-party mobile Rust dependencies
+        if: steps.demo_bin_cache.outputs.cache-hit != 'true'
+        id: rust_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          workspaces: mobile/rust -> target
-          cache-on-failure: true
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            mobile/rust/Cargo.lock
+            mobile/rust/target
+          key: v1-mobile-rust-deps-${{ runner.os }}-${{ runner.arch }}-${{ steps.rustc_key.outputs.rustc_hash }}-${{ steps.cache_keys.outputs.deps_key }}
+          restore-keys: |
+            v1-mobile-rust-deps-${{ runner.os }}-${{ runner.arch }}-${{ steps.rustc_key.outputs.rustc_hash }}-
 
       - name: Build imp-mobile-demo verifier & signer
+        if: steps.demo_bin_cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           cargo build \
@@ -168,12 +234,17 @@ jobs:
             --features demo \
             --bin imp-mobile-demo \
             --target-dir mobile/rust/target
+          mkdir -p "${RUNNER_TEMP}/imp-mobile-demo-bin"
+          cp -f mobile/rust/target/debug/imp-mobile-demo "${RUNNER_TEMP}/imp-mobile-demo-bin/imp-mobile-demo"
+          chmod 0755 "${RUNNER_TEMP}/imp-mobile-demo-bin/imp-mobile-demo"
 
       - name: Run OTA bundle publish & release classification contract tests
+        if: steps.cache_keys.outputs.fast_ui_only != 'true'
         run: |
           set -euo pipefail
           export TSC_BIN="${RUNNER_TEMP}/tsc/node_modules/.bin/tsc"
-          export IMP_MOBILE_DEMO_BIN="${PWD}/mobile/rust/target/debug/imp-mobile-demo"
+          export IMP_MOBILE_DEMO_BIN="${RUNNER_TEMP}/imp-mobile-demo-bin/imp-mobile-demo"
+          chmod 0755 "${IMP_MOBILE_DEMO_BIN}"
           bash -n mobile/scripts/sync_bundle.sh
           bash -n mobile/scripts/publish_ota_bundle.sh
           bash -n mobile/tests/mobile_release_test.sh
@@ -185,18 +256,22 @@ jobs:
         id: publish
         env:
           EVENT_NAME: ${{ github.event_name }}
+          RAW_REF: ${{ github.ref }}
+          FAST_UI_ONLY: ${{ steps.cache_keys.outputs.fast_ui_only }}
           DEPLOY_INPUT: ${{ inputs.deploy_pages }}
           INPUT_MIN_APP_VERSION: ${{ inputs.min_app_version }}
           INPUT_UI_VERSION: ${{ inputs.ui_version }}
           DETECTED_MIN_APP_VERSION: ${{ needs.changes.outputs.ota_min_app_version }}
-          IMP_UI_BUNDLE_ED25519_PRIVATE_KEY: ${{ secrets.IMP_UI_BUNDLE_ED25519_PRIVATE_KEY }}
+          IMP_UI_BUNDLE_ED25519_PRIVATE_KEY: ${{ github.event_name != 'pull_request' && secrets.IMP_UI_BUNDLE_ED25519_PRIVATE_KEY || '' }}
           IMP_UI_BUNDLE_PUBLIC_KEY_HEX: ${{ vars.IMP_UI_BUNDLE_PUBLIC_KEY_HEX }}
           IMP_UI_BUNDLE_KEY_ID: ${{ vars.IMP_UI_BUNDLE_KEY_ID }}
         run: |
           set -euo pipefail
           set +x
           export TSC_BIN="${RUNNER_TEMP}/tsc/node_modules/.bin/tsc"
-          DEMO_BIN="${PWD}/mobile/rust/target/debug/imp-mobile-demo"
+          DEMO_BIN="${RUNNER_TEMP}/imp-mobile-demo-bin/imp-mobile-demo"
+          chmod 0755 "${DEMO_BIN}"
+          test -x "${DEMO_BIN}"
           SITE_DIR="${RUNNER_TEMP}/ota-site"
 
           MIN_VER="${INPUT_MIN_APP_VERSION:-${DETECTED_MIN_APP_VERSION}}"
@@ -207,6 +282,12 @@ jobs:
             --min-app-version "${MIN_VER}"
             --github-output "${GITHUB_OUTPUT}"
           )
+          if [[ "${FAST_UI_ONLY}" == "true" ]]; then
+            # The OTA Pages site ships strictly interpreted web assets (never
+            # demo.sqlite); skip seeding on pure ui-only pushes so only the
+            # bundle-tool-scoped signer/verifier code path runs.
+            ARGS+=(--skip-store)
+          fi
           if [[ -n "${INPUT_UI_VERSION}" ]]; then
             ARGS+=(--ui-version "${INPUT_UI_VERSION}")
           fi
@@ -245,6 +326,14 @@ jobs:
             fi
           fi
 
+          if [[ "${EVENT_NAME}" == "push" && "${RAW_REF}" == "refs/heads/main" ]]; then
+            # Freshly emit all TS -> dist/ + CEM + asset_manifest.json; full
+            # strict `tsc` typecheck runs in parallel in ci.yml (and stays
+            # inline for mobile-v* tags, PRs, and workflow_dispatch).
+            ./ui/scripts/build_frontend.sh --no-check
+            ARGS+=(--skip-frontend-build)
+          fi
+
           SUMMARY="$(./mobile/scripts/publish_ota_bundle.sh "${ARGS[@]}")"
           printf 'should_deploy=%s\n' "${SHOULD_DEPLOY}" >> "${GITHUB_OUTPUT}"
           python3 - "${SUMMARY}" "${SHOULD_DEPLOY}" >> "${GITHUB_STEP_SUMMARY}" <<'PY'
@@ -264,6 +353,18 @@ jobs:
         uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4.0.0
         with:
           path: ${{ runner.temp }}/ota-site
+
+      - name: Prune first-party Rust artifacts before cache save
+        if: steps.demo_bin_cache.outputs.cache-hit != 'true' && steps.rust_cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          if [[ -d mobile/rust/target ]]; then
+            find mobile/rust/target -maxdepth 5 \
+              \( -name '*impromptu_*' -o -name '*impromptu-*' -o -name '*agent_test_common*' \
+                 -o -name 'imp-mobile-demo*' -o -name 'imp_mobile_demo*' -o -name 'mobile_demo_test*' -o -name 'mobile_fallback_test*' \) \
+              -prune -exec rm -rf {} +
+            rm -rf mobile/rust/target/*/incremental mobile/rust/target/*/*/incremental
+          fi
 
   deploy-pages:
     name: Publish Signed OTA UI Bundle to GitHub Pages
